@@ -1,0 +1,19 @@
+m=2  (nodes 3, unknowns 8, states 2)
+all symbolic     solve=0.045 s   maxLeaf=137   totalLeaf=898   bytes=2224   check=6.21e-17
+R,L,C numeric    solve=0.004 s   maxLeaf=138   totalLeaf=730   bytes=3488   check=6.21e-17
+all numeric      solve=0.003 s   maxLeaf=15   totalLeaf=106   bytes=1048   check=6.21e-17
+
+m=3  (nodes 4, unknowns 11, states 3)
+all symbolic     solve=0.286 s   maxLeaf=580   totalLeaf=4954   bytes=11328   check=1.57e-16
+R,L,C numeric    solve=0.022 s   maxLeaf=399   totalLeaf=3243   bytes=14176   check=1.39e-16
+all numeric      solve=0.006 s   maxLeaf=20   totalLeaf=201   bytes=2040   check=6.21e-17
+
+m=4  (nodes 5, unknowns 14, states 4)
+all symbolic     solve=1.423 s   maxLeaf=2426   totalLeaf=26874   bytes=64288   check=1.35e-16
+R,L,C numeric    solve=0.067 s   maxLeaf=1271   totalLeaf=10743   bytes=46240   check=2.78e-16
+all numeric      solve=0.012 s   maxLeaf=25   totalLeaf=326   bytes=3456   check=1.86e-16
+
+m=5  (nodes 6, unknowns 17, states 5)
+all symbolic     solve=9.246 s   maxLeaf=7706   totalLeaf=107812   bytes=254496   check=3.86e-16
+R,L,C numeric    solve=0.241 s   maxLeaf=2890   totalLeaf=32787   bytes=139552   check=1.43e-15
+all numeric      solve=0.017 s   maxLeaf=30   totalLeaf=481   bytes=5136   check=2.29e-16
