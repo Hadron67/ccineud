@@ -151,18 +151,17 @@ type Entry<T> =
 
 ### 线性元件契约
 
-线性元件不进界面：它在编译层声明自己引入的未知量，在结构化规划时生成方程，在数值层把方程装进 $\mathbf K$、$\mathbf C$、$\mathbf E$。它向 core 提供四件事：
+线性元件不进界面：它在编译层声明自己引入的未知量，在结构化规划时生成方程，在数值层把方程装进 $\mathbf K$、$\mathbf C$、$\mathbf E$。它向 core 提供三件事：
 
 - **声明**：单通道的一份清单——完整展开的端子表（含哪些端子可悬空）、参与哪些通道、未知量与状态量的条数、参数元数据、开关标记。
 - **结构计划**：生成这个元件的线性方程，并把它们编译成装配计划——每条 K/C/E 系数的位置、支路电流在 KCL 行里的贡献、电压定义边（供结构检查）、E 的源槽。只依赖拓扑与填出的声明，与数值无关，结构不变时可以跨数值分解、跨步复用。
-- **数值系数**：按 R、L、C、$\Delta t$、积分格式、$\omega$ 与开关状态，把数值写进计划里的 K/C 位置。
-- **激励值**：含源槽的元件在每步给出 $s(t)$；被动元件没有这一项。
+- **数值系数**：按 R、L、C、$\Delta t$、积分格式、$\omega$、开关状态与 $t$，把 K/C 数值和 E 列上的源值写进计划；含源槽的元件每步刷新一次源值。
 
 清单只描述单通道的一份。无源元件的 `channels` 是两个通道，编译层按通道各复制一份槽位与计划；独立源只声明一个通道。每个通道上，元件新增的未知量数等于它新增的方程数。
 
 ### 线性元件的统一定义
 
-与器件同构：一个 tagged union、一个对象安全的 `LinearElementOp`、一份由实例填写的 `ElementSpec`。`ElementData` 只做「线性 / 器件」的二分，动态变体在各自 union 内部。接口不照搬 `DeviceOp` 的 `sources`/`residual`：线性元件不参与界面 Newton，它的方程由 `compile_plan` 变成 K/C/E 的计划，再由 `fill_coefficients` 填数值。接口只有四类动作——声明条数、生成方程、填数值、采样激励；`equations`/`excitations`/`checkEdges` 没有各自的声明方法，它们都是 `compile_plan` 生成方程时的副产物。`excitation` 默认为空，被动元件不必覆盖；`clone_box` 只是对象复制的样板。
+与器件同构：一个 tagged union、一个对象安全的 `LinearElementOp`、一份由实例填写的 `ElementSpec`。`ElementData` 只做「线性 / 器件」的二分，动态变体在各自 union 内部。接口不照搬 `DeviceOp` 的 `sources`/`residual`：线性元件不参与界面 Newton，它的方程由 `compile_plan` 变成 K/C/E 的计划，再由 `fill_coefficients` 填数值。接口只有三类动作——声明条数、生成方程、填数值；`equations`/`excitations`/`checkEdges` 没有各自的声明方法，它们都是 `compile_plan` 生成方程时的副产物，源值也只是 E 列上的一个系数。`clone_box` 只是对象复制的样板。
 
 ```
 type LinearElement =
@@ -180,7 +179,6 @@ interface LinearElementOp {
     fill_element_spec(&self, spec: &mut ElementSpec)
     compile_plan(&self, spec: &ElementSpec, ctx: PlanCtx, plan: &mut ElementPlan)
     fill_coefficients(&self, ctx: StampCtx, plan: &ElementPlan, out: &mut Coefficients)
-    excitation(&self, t: f64, out: &mut ExcitationOut)
     clone_box(&self) → Box<dyn LinearElementOp>       # 让 Netlist 仍可复制
 }
 ```
@@ -201,7 +199,7 @@ ElementSpec = {
 }
 ```
 
-`unknowns + states` 就是每通道的方程条数：每个未知量/状态各生成一条方程，不在这里逐条列出。方程、激励槽与检查边都由 `compile_plan` 生成：它写线性方程时顺带记下哪些行是零阻抗边或理想电压源边、哪些列是 E 的源槽。于是 `ElementSpec` 里没有 `equations`、`excitations`、`checkEdges` 三张表，core 也不需要知道每条方程是什么形式。
+`unknowns + states` 就是每通道的方程条数：每个未知量/状态各生成一条方程，不在这里逐条列出。方程、E 源槽与检查边都由 `compile_plan` 生成：它写线性方程时顺带记下哪些行是零阻抗边或理想电压源边、哪些列是 E 的源槽。于是 `ElementSpec` 里没有 `equations`、`excitations`、`checkEdges` 三张表，core 也不需要知道每条方程是什么形式。
 
 填写约定与 `fill_device_spec` 相同：进入时 `spec` 内容未定义，实现先 `spec.clear()`，再按固定顺序 push；`spec` 是跨元件复用的暂存，容量增长一次后不再分配。`fill` 是纯函数，只读 `self`，不读网表、不取时间；检查由 `check` 拿填好的清单统一做（参数范围、容量上限、端子能否悬空）。`fill` 只做容量防御：会决定条数的参数超限时不展开，置溢出标记，避免先把暂存撑大。
 
@@ -214,7 +212,7 @@ ElementSpec = {
 1. 第一遍按 `ElementId` 对每个元件 `fill` 一次，只读端子数与各条数，给未知量、状态、方程行编号；
 2. 第二遍再 `fill` 一次，随即对每个参与的通道调用 `compile_plan`。它在给定的行/列槽位上直接生成这个元件的线性方程，并把 K/C/E 的位置、电压定义边的标记与 E 的源槽写进 `ElementPlan`；声明用完即弃，只留下计划。
 
-`PlanCtx` 给出该元件在块内的端子节点电压槽、电流/状态槽、方程行槽、通道与一个源槽分配器；`StampCtx` 再给出 $\Delta t$、格式、$\omega$ 与开关状态。`compile_plan` 只依赖拓扑与填出的声明，换 $\Delta t$、格式、$\omega$ 时不重做。`fill_coefficients` 在数值分解时调用，按参数与当前积分格式把数值写进计划的 K/C 位置；E 的系数（0/$\pm1$）在计划阶段就定下。`excitation(t)` 每步只对含源槽的元件调用，值写进计划拿到的 $s$ 槽；被动元件的实现为空。激励值按该槽的通道写成标量（直流实数、交流复数）。动态变体的调用次数与内置变体相同：虚调用发生在每次计划/系数遍历与每步的激励采样，不在逐未知量处。
+`PlanCtx` 给出该元件在块内的端子节点电压槽、电流/状态槽、方程行槽、通道与一个源槽分配器；`StampCtx` 再给出 $\Delta t$、格式、$\omega$、开关状态与当前 $t$。`compile_plan` 只依赖拓扑与填出的声明，换 $\Delta t$、格式、$\omega$ 时不重做。`fill_coefficients` 在数值分解时调用，按参数与当前积分格式把数值写进计划的 K/C 位置；E 的系数（0/$\pm1$）在计划阶段就定下，E 列的源值也由它按 $t$ 写入。含源槽的元件在每步再调用一次 `fill_coefficients` 刷新源值（只重写该元件的少量固定项），不含源槽的元件不在每步出现；计划把这些元件标出来，`Compiled` 收成一张小表，每步只遍历它。动态变体的虚调用因此只与元件数、源数成正比，不在逐未知量处。
 
 各变体的条数如下（$n$ 为端口数；每个未知量/状态各生成一条方程，无源元件的清单在两个通道各复制一份）：
 
@@ -241,9 +239,9 @@ ElementSpec = {
 
 1. 内置变体加一个 `LinearElement` 变体（参数内联），外部类型直接实现 `LinearElementOp`；
 2. 实现 `fill_element_spec`：端子、通道、未知量/状态条数、参数元数据、开关标记，顺序固定且只依赖参数；
-3. 实现 `compile_plan`：生成线性方程，标出电压定义边与 E 源槽；再实现 `fill_coefficients` 与 `excitation`；
+3. 实现 `compile_plan`：生成线性方程，标出电压定义边与 E 源槽；再实现 `fill_coefficients`，同时填 K/C 与源值；
 4. 内置变体在 `LinearElement` 的 match 里接上——漏接一个变体编译不过；外部类型用 `Dynamic` 包起来；
-5. 补单测：计划行数 = `unknowns + states`、端子数、计划位置与数值、检查边/源槽、独立源值、`clone_box`，以及 $R=0$ 之类的边。
+5. 补单测：计划行数 = `unknowns + states`、端子数、计划位置与数值、检查边/源槽、源值、`clone_box`，以及 $R=0$ 之类的边。
 
 求解层、界面层、步进层都不用改：它们只认计划、系数向量与 `ElementData` 的顶层分类。
 
@@ -381,11 +379,11 @@ type World = {
 | 成员 | 内容 | 生命周期 |
 |:--|:--|:--|
 | `netlist` | 节点与元件（含器件）、参数 | 每次编辑立即写入；结构检查与产物更新在 `finish_edits`（见「编辑」） |
-| `Compiled` | 岛与参考点、求解块划分、未知量编号、行编号、装配计划、源槽/测量/界面槽的全局槽位、每块的符号分解、跳空判定 | `finish_edits` 提交拓扑变化时重做（按受影响的岛细化） |
+| `Compiled` | 岛与参考点、求解块划分、未知量编号、行编号、装配计划、含源槽元件表、源槽/测量/界面槽的全局槽位、每块的符号分解、跳空判定 | `finish_edits` 提交拓扑变化时重做（按受影响的岛细化） |
 | `Numeric` | 每块的 $K$、$C$、$E$、$B$ 系数、数值 LU、$H_y$ | RLC、$\Delta t$、$\omega$、格式变化时重做（可按块、按通道细化） |
 | `State` | $\vec x$、$\vec u$、$\vec z$、$t$、$\varphi$、$\omega$、$\Delta t$、格式、开关状态、事件游标 | 每步更新 |
 
-这个划分决定存档与重建的边界：`Compiled` 与 `Numeric` 随时可以由网表与配置重建，`State` 是仿真进度、只能保存或从初值重来，所以存档 = `netlist` + `State`（网表含动态变体时还需要上层的重建工厂，见「网表」）。三份产物分开存放，步进代码只读 `Compiled` 的编号与 `Numeric` 的系数，从不回看网表。
+这个划分决定存档与重建的边界：`Compiled` 与 `Numeric` 随时可以由网表与配置重建，`State` 是仿真进度、只能保存或从初值重来，所以存档 = `netlist` + `State`（网表含动态变体时还需要上层的重建工厂，见「网表」）。三份产物分开存放，步进代码只读 `Compiled` 的编号与 `Numeric` 的系数，不回看网表拓扑；含源槽元件的源值刷新只按 `Compiled` 的源表读取少量参数，不遍历网络。
 
 ## 编译与线性部分
 
@@ -424,7 +422,7 @@ type World = {
 ### 编号、装配计划与跳空
 
 - 每块内按「节点电压、支路电流、状态」编号未知量，按「KCL 行、元件方程行、源约束行」编号方程。符号排序只做块内重排，不改变这种逻辑分段。
-- 线性元件的计划由 `compile_plan` 生成：把每个元件的每条方程编译成「往 K 的哪些位置、C 的哪些位置写哪些系数，往 E 的哪一列写 0/$\pm1$」，同时分配 E 的源槽并标记电压定义边。计划只依赖拓扑与填出的声明，与数值无关。数值由 `fill_coefficients` 按 $\Delta t$、$\omega$、格式与开关状态填入，所以换格式、换步长只重跑系数填充，不重新生成计划。
+- 线性元件的计划由 `compile_plan` 生成：把每个元件的每条方程编译成「往 K 的哪些位置、C 的哪些位置写哪些系数，往 E 的哪一列写 0/$\pm1$」，同时分配 E 的源槽并标记电压定义边。计划只依赖拓扑与填出的声明，与数值无关。数值由 `fill_coefficients` 按 $\Delta t$、$\omega$、格式、开关状态与 $t$ 填入（含 E 列的源值），所以换格式、换步长只重跑系数填充，不重新生成计划。
 - 源槽来自两处：线性元件在 `compile_plan` 里分配的 E 槽，与器件 `DeviceSpec` 的源槽；测量只来自 `DeviceSpec`。两者都在编译层解析成具体列/行（复数量解析成相邻两行）。
 - **跳空判据是结构性的**：某块上不存在任何源槽（独立源或器件源）、也没有任何测量引用它，且该通道初值为零，则该块恒为零，不装配、不分解、不占槽位。纯交流岛没有直流源槽（发电机的内电势只有交流通道的源槽），直流块被跳过；纯直流线路的交流块同理。按「有没有源槽、有没有测量」而不是「源值是否为零」判断，是为了不在源值穿过零时改变语义；代价只是少数恒零块仍被装配。跳空只在拓扑层决定，因此不会在步进中变化。
 
@@ -449,10 +447,10 @@ $$\vec b = \vec b_0 + \mathbf B\vec z, \qquad \vec b_0 = \mathbf C\vec x_n + \ma
 
 - $K$：左端系数，含 $R$、$2L/\Delta t$、$2C/\Delta t$、$j\omega C$、$j\omega L$。
 - $C$：上一步解 → 本步右端。梯形法要同时用上一步的电压和电流，两者都在 $\vec x_n$ 里，所以 $C$ 是一个稀疏映射而不是一组特例。
-- $E$：外部激励（独立源值，由 `LinearElementOp::excitation` 每步给出）→ 右端。
+- $E$：外部激励 → 右端；E 列的源值由 `fill_coefficients` 每步刷新。
 - $B$：器件源值 $\vec z$ → 右端，每行至多一个非零元。
 
-把右端编译成矩阵，每步就只剩一次稀疏乘法 $\mathbf C\vec x_n$；只有独立源要采样自己的时间函数（每源每步一次），不需要重新遍历元件做装配，也不需要在装配时做类型分派。这是「只分解一次、每步只回代」在代码上的落点。
+把右端编译成矩阵，每步就只剩一次稀疏乘法 $\mathbf C\vec x_n$ 与一次小幅源值刷新（只碰含源槽的元件）；不需要重新做装配，也不需要在装配时做类型分派。这是「只分解一次、每步只回代」在代码上的落点。
 
 ### 解与灵敏度
 
@@ -530,7 +528,7 @@ function tick():
     for attempt ← 1 … MAX_ATTEMPTS:
         dirty ← join(dirty, invalidation(dt, scheme))   # 事件、ω 更新、上次失败留下的失效
         rebuild(dirty)                                  # 按等级重建编译层 / 数值层
-        s ← sample_excitations(t + dt)                  # 独立源时间值
+        refresh_sources(t + dt)                         # 对含源槽的元件重填 s
         b0 ← C·x + E·s                                  # 每块一次稀疏乘
         x0 ← solveLU(b0)                                # 每块一次三角回代
         y0 ← gather(M, x0); y_prev ← gather(M, x)
@@ -577,7 +575,7 @@ function advance(until):
 
 几点说明：
 
-- 每步的线性代数只有一次稀疏乘法、两次三角回代和界面上的小 Newton，没有元件级遍历，也没有系统内外的交错迭代。
+- 每步的线性代数只有一次稀疏乘法、两次三角回代、界面上的小 Newton，以及只对含源槽元件的少量源值刷新；没有整网络的元件遍历，也没有系统内外的交错迭代。
 - 所有重建集中在 `rebuild`，步进代码只问「现在是否最新」。事件、$\omega$ 更新与失败留下的失效都在下一次 `tick` 开头被吸收。
 - 提交点唯一。「先算 $x_0$、再解界面、最后补第二次回代」的结构使得界面未知量只影响源值，而源值对网络是仿射的，所以网络部分不需要在 Newton 里重解。
 
@@ -830,7 +828,7 @@ core/
 
 ## 扩展点
 
-- **新线性元件**：加一个 `LinearElement` 变体（参数内联）并实现 `LinearElementOp`（`fill_element_spec` + `compile_plan` + `fill_coefficients`，有源时加 `excitation`）；外部类型实现后放进 `Dynamic`。求解层、界面层、步进层都不动。
+- **新线性元件**：加一个 `LinearElement` 变体（参数内联）并实现 `LinearElementOp`（`fill_element_spec` + `compile_plan` + `fill_coefficients`）；外部类型实现后放进 `Dynamic`。求解层、界面层、步进层都不动。
 - **新器件**：加一个 `Device` 变体（参数内联）并实现 `DeviceOp`（`fill_device_spec` + `sources` + `residual`）；外部类型实现后放进 `Dynamic`。线性层、编译层、步进层都不动。
 - **TR-BDF2 等新格式**：同时改 $K$、$C$ 的系数与器件残差的离散，接口已有 `scheme` 参数，编号不变。
 - **界面规模变大**：Jacobian 从每分量稠密改为分量的块稀疏，契约不变。
