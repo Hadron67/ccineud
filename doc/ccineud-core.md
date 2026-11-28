@@ -1,6 +1,6 @@
 # ccineud-core 架构
 
-本文记录计算核心 `ccineud-core` 的代码架构。数学模型与仿真方法见 `simulation.md`，前端、渲染与 wasm 边界见 `implementations.md`。本文不含具体语言的代码：伪代码只描述结构，类型名与模块名在实现时可以调整。类型用类typescript语法描述。
+本文记录计算核心 `ccineud-core` 的代码架构。数学模型与仿真方法见 `simulation.md`，前端、渲染与 wasm 边界见 `implementations.md`。本文不含具体语言的代码：伪代码只描述结构，类型名与模块名在实现时可以调整。类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法（可见性一类的修饰一律省略），`&self`、`&mut self` 就是接收者（其它语言里的 `this`），不依赖 Rust 特有的运行期机制，在多数系统级语言里都能照原样实现。其中 `f64`、`&'static str`、`Mat`、`SourceFn`、`Vec`、`Option<T>`、`Box<dyn Trait>` 只是占位：标量、静态字符串、小稠密矩阵、源函数、动态列表、可空值与虚表，实现按自己的类型替换。
 
 ## 定位与约束
 
@@ -46,7 +46,7 @@ flowchart TB
 
 | `simulation.md` | 代码 |
 |:--|:--|
-| 通道（直/交） | `Channel` = 直流 \| 交流 |
+| 通道（直/交） | `Channel` = `Dc` \| `Ac`（直流 / 交流） |
 | 岛 | `Island` |
 | 线性系统 $\mathbf K$ | **求解块** `Block`，一块 = (岛, 通道)，见「求解块」 |
 | 状态量、$\vec S$ | `State.x` 中的状态段 |
@@ -80,54 +80,64 @@ flowchart TB
 
 ### 网表
 
-```
-type NodeId = { index: u32, generation: u32 }
-type ElementId = { index: u32, generation: u32 }
-type Netlist = { nodes: Slab<Node>, elements: Slab<Element> }
-type Node = { terminals: Set<ElementTerminal> }
-type Element = { terminals: (NodeId | null)[], data: ElementData }
-type ElementData =
-    | Linear(LinearElement)     # 线性分支；Dynamic(Box<dyn LinearElementOp>) 在其中
-    | Device(Device)            # 器件分支；Dynamic(Box<dyn DeviceOp>) 在其中
-type ElementTerminal = { element_id: ElementId, terminal_id: u32 }
-type TerminalSpec = { name, floating }   # 声明里的端子；位置即端子序号
+```rust
+struct NodeId { index: u32, generation: u32 }
+struct ElementId { index: u32, generation: u32 }
 
-type LinearElement =
-    | Resistor         { R }
-    | Capacitor        { C }
-    | ResistorNetwork  { R }            # n 端口：参考端 + n 个输入
-    | CapacitorNetwork { C }
-    | MutualNetwork    { l0, L0 }            # 构造时完成 L0 消元
-    | VoltageSource    { channel, e(t) }
-    | CurrentSource    { channel, j(t) }
-    | Dynamic(Box<dyn LinearElementOp>)
+struct Netlist { nodes: Slab<Node>, elements: Slab<Element> }
+struct Node { terminals: Set<ElementTerminal> }
+struct Element { terminals: Vec<Option<NodeId>>, data: ElementData }
 
-type Device =                          # tagged union，变体自带参数
-    | Generator | Vsc | Lcc
-    | Dynamic(Box<dyn DeviceOp>)
-
-type Slab<T> = {
-    entries: Entry<T>[],      # 槽位；下标就是句柄里的 index
-    generations: u32[],       # 每个槽位当前的代数，槽位复用时 +1
-    free_head: u32 | null,    # 空闲链头；每个空位的 next 指向下一个空位，链尾为 null
-    len: u32,                 # 占用槽位数
+enum ElementData {
+    Linear(LinearElement),      // 线性分支；Dynamic(Box<dyn LinearElementOp>) 在其中
+    Device(Device),             // 器件分支；Dynamic(Box<dyn DeviceOp>) 在其中
 }
-type Entry<T> =
-    | Vacant   { next: u32 | null }
-    | Occupied { value: T }
+
+struct ElementTerminal { element_id: ElementId, terminal_id: u32 }
+struct TerminalSpec { name: &'static str, floating: bool }   // 声明里的端子；位置即端子序号
+
+enum LinearElement {
+    Resistor { R: f64 },
+    Capacitor { C: f64 },
+    ResistorNetwork { R: Mat },                 // n 端口：参考端 + n 个输入
+    CapacitorNetwork { C: Mat },
+    MutualNetwork { l0: f64, L0: Mat },         // 构造时完成 L0 消元
+    VoltageSource { channel: Channel, e: SourceFn },
+    CurrentSource { channel: Channel, j: SourceFn },
+    Dynamic(Box<dyn LinearElementOp>),
+}
+
+enum Device {                      // tagged union，变体自带参数；这里只写相数，其余参数见「器件的统一定义」
+    Generator { n: u32 },
+    Vsc { n: u32 },
+    Lcc { n: u32 },
+    Dynamic(Box<dyn DeviceOp>),
+}
+
+struct Slab<T> {
+    entries: Vec<Entry<T>>,      // 槽位；下标就是句柄里的 index
+    generations: Vec<u32>,       // 每个槽位当前的代数，槽位复用时 +1
+    free_head: Option<u32>,      // 空闲链头；每个空位的 next 指向下一个空位，链尾为 None
+    len: u32,                    // 占用槽位数
+}
+
+enum Entry<T> {
+    Vacant { next: Option<u32> },
+    Occupied { value: T },
+}
 ```
 
 `ElementData` 只分「线性元件」与「器件」两类，编译层的顶层分支因此仍可穷举。`Box<dyn LinearElementOp>` 变体在 `LinearElement` 里、`Box<dyn DeviceOp>` 在 `Device` 里：顶层只做「线性 / 器件」二分，动态扩展在各自 union 内部，外层不感知具体扩展类型。
 
 只含内置变体时，`Netlist` 是纯数据：`Netlist`、`Slab`、`Node`、`Element` 的成员全公有，库里库外都能直接构造、读写与序列化；`World` 内部那一份只经编辑方法修改（见「编辑」）。`Dynamic(Box<dyn ...>)` 是进程内扩展：trait object 不能直接序列化，含动态变体的网表要存档，必须由上层按「类型 id + 参数 blob + 工厂」重建；没有工厂时，导出接口应返回诊断，而不是写出坏档。接口上的 `clone_box` 保证网表仍可按值复制。
 
-节点与元件放在 `Slab` 里而不是普通数组里，是因为编辑器会大量删除。空位用索引链串成空闲表（与 Rust 的 slab 容器同一套做法）：插入弹空闲链头（链空时追加），删除把槽位推回链头；`generations[]` 在分配时自增，因此删除后复用的槽位不会让旧句柄命中新对象。遍历一律按索引升序，确定性不依赖哈希或分配顺序。`Slab` 与句柄代数一起放在 `ids/` 里；编译期产物每次重建都重新排紧，用稠密数组即可，不需要空闲链。
+节点与元件放在 `Slab` 里而不是普通数组里，是因为编辑器会大量删除。空位用索引链串成空闲表（与 Rust 的 slab 容器同一套做法）：插入弹空闲链头（链空时追加），删除把槽位推回链头；`generations` 在分配时自增，因此删除后复用的槽位不会让旧句柄命中新对象。遍历一律按索引升序，确定性不依赖哈希或分配顺序。`Slab` 与句柄代数一起放在 `ids/` 里；编译期产物每次重建都重新排紧，用稠密数组即可，不需要空闲链。
 
-端子是元件与网络的接口，不是独立对象：`ElementTerminal` = (元件, 端子序号)，`terminal_id` 就是 `Element.terminals` 的下标。`Element.terminals[i]` 给出第 $i$ 个端子接的节点，`Node.terminals` 反向给出节点上挂了哪些端子；未连接的端子取 `null`，且只有 `TerminalSpec.floating` 为真的端子（如接地网络的参考端子）允许如此；器件端子恒不可悬空。端子个数与含义由 `ElementData` 的类型决定：线性元件由 `fill_element_spec` 填出的端子表给出（电阻与独立源 2 个；电阻网络、电容网络 $n+1$ 个，即参考端 + $n$ 个输入；互感网络 $2n$ 个，即 $n$ 对），器件由 `fill_device_spec` 填出的端子表给出；两种声明都以 `spec.terminals.len()` 为准（见「线性元件的统一定义」「器件的统一定义」）。多端口网络的端口电压与端口电流就是它的未知量与方程。
+端子是元件与网络的接口，不是独立对象：`ElementTerminal` = (元件, 端子序号)，`terminal_id` 就是 `Element.terminals` 的下标。`Element.terminals[i]` 给出第 $i$ 个端子接的节点，`Node.terminals` 反向给出节点上挂了哪些端子；未连接的端子取 `None`，且只有 `TerminalSpec.floating` 为真的端子（如接地网络的参考端子）允许如此；器件端子恒不可悬空。端子个数与含义由 `ElementData` 的类型决定：线性元件由 `fill_element_spec` 填出的端子表给出（电阻与独立源 2 个；电阻网络、电容网络 $n+1$ 个，即参考端 + $n$ 个输入；互感网络 $2n$ 个，即 $n$ 对），器件由 `fill_device_spec` 填出的端子表给出；两种声明都以 `spec.terminals.len()` 为准（见「线性元件的统一定义」「器件的统一定义」）。多端口网络的端口电压与端口电流就是它的未知量与方程。
 
 **参考方向。** 端子的参考电流方向一律向内：端子的电流定义为从所接节点流入元件。两端元件的电流未知量就是端子 0 上的向内电流（从端子 0 经元件流向端子 1），装配时它在端子 0 的节点行取 $+1$、在端子 1 的节点行取 $-1$；KCL 行即「从该节点流入各元件的电流之和为零」，每个元件的各端子电流之和自动为零、不另列方程。$n$ 端口网络的第 $k$ 个端口电流以流入第 $k$ 个输入端子、经参考端子返回为正，参考端子不另设未知量。快照 `branches` 的支路电流沿用同一方向。源值不属于端子电流：恒流源槽的 $z$ 按「注入网络」为正（见 `simulation.md` 的换流器一节），所以它在正端的向内电流是 $-z$。
 
-**化简。** 删除留下的空洞使句柄稀疏，需要连续编号时调 `netlist.compact() → Remap` 做碎片整理：节点与元件各自按现有索引顺序把占用槽位重排为 `0…n-1`，同步改写 `Node.terminals` 与 `Element.terminals` 里的双向句柄，清空空闲链。改写后节点上的 `Set<ElementTerminal>` 按键重排，维持有序不变式。被移动的对象落到目标槽位后，代数取该槽位原代数 + 1——这样目标槽位以前发过的句柄（包括上一个占用者的）都不会命中新对象；没被移动的保持原代数，空位消失。`Remap` 由旧 `index` 索引：该 index 当前占用则给出新句柄，是空位则为 `null`，调用方据此更新自己持有的句柄。化简只改编号，不改拓扑与参数。`World` 里的网表只暴露只读引用，对内部网表做化简要走 `world.compact()`（见「编辑」）。
+**化简。** 删除留下的空洞使句柄稀疏，需要连续编号时调 `netlist.compact() → Remap` 做碎片整理：节点与元件各自按现有索引顺序把占用槽位重排为 `0…n-1`，同步改写 `Node.terminals` 与 `Element.terminals` 里的双向句柄，清空空闲链。改写后节点上的 `Set<ElementTerminal>` 按键重排，维持有序不变式。被移动的对象落到目标槽位后，代数取该槽位原代数 + 1——这样目标槽位以前发过的句柄（包括上一个占用者的）都不会命中新对象；没被移动的保持原代数，空位消失。`Remap` 由旧 `index` 索引：该 index 当前占用则给出新句柄，是空位则为 `None`，调用方据此更新自己持有的句柄。化简只改编号，不改拓扑与参数。`World` 里的网表只暴露只读引用，对内部网表做化简要走 `world.compact()`（见「编辑」）。
 
 元件按「进入哪一个矩阵」分类：
 
@@ -152,7 +162,13 @@ core 没有开关变体，也没有开关状态槽或开关表。开关是上层
 
 ### 通道
 
-`Channel` 目前是 `直流 | 交流` 两个实例。直流通道就是取 $\omega = 0$、限制在实数域的同构系统；交流通道是复数系统。装配与求解代码对「实/复标量」各实例化一次（见「两个通道」）。
+`Channel` 目前是直流与交流两个实例：
+
+```rust
+enum Channel { Dc, Ac }
+```
+
+直流通道就是取 $\omega = 0$、限制在实数域的同构系统；交流通道是复数系统。装配与求解代码对「实/复标量」各实例化一次（见「两个通道」）。
 
 若将来要加谐波分量，把 `Channel` 从枚举扩展成「频率偏移 + 实数/复数 + 是否激活」的描述子即可，装配代码本来就是对通道实例化的。
 
@@ -170,22 +186,23 @@ core 没有开关变体，也没有开关状态槽或开关表。开关是上层
 
 与器件同构：一个 tagged union、一个对象安全的 `LinearElementOp`、一份由实例填写的 `ElementSpec`。`ElementData` 只做「线性 / 器件」的二分，动态变体在各自 union 内部。接口不照搬 `DeviceOp` 的 `sources`/`residual`：线性元件不参与界面 Newton，它的方程由 `compile_plan` 变成 K/C/E 的计划，再由 `fill_coefficients` 填数值。接口只有三类动作——声明条数、生成方程、填数值；`equations`/`excitations`/`checkEdges` 没有各自的声明方法，它们都是 `compile_plan` 生成方程时的副产物，源值也只是 E 列上的一个系数。`clone_box` 只是对象复制的样板。
 
-```
-type LinearElement =
-    | Resistor         { R }
-    | Capacitor        { C }
-    | ResistorNetwork  { R }
-    | CapacitorNetwork { C }
-    | MutualNetwork    { l0, L0 }       # 构造时完成 L0 消元
-    | VoltageSource    { channel, e(t) }
-    | CurrentSource    { channel, j(t) }
-    | Dynamic(Box<dyn LinearElementOp>)
+```rust
+enum LinearElement {
+    Resistor { R: f64 },
+    Capacitor { C: f64 },
+    ResistorNetwork { R: Mat },
+    CapacitorNetwork { C: Mat },
+    MutualNetwork { l0: f64, L0: Mat },         // 构造时完成 L0 消元
+    VoltageSource { channel: Channel, e: SourceFn },
+    CurrentSource { channel: Channel, j: SourceFn },
+    Dynamic(Box<dyn LinearElementOp>),
+}
 
-interface LinearElementOp {
-    fill_element_spec(&self, spec: &mut ElementSpec)
-    compile_plan(&self, spec: &ElementSpec, ctx: PlanCtx, plan: &mut ElementPlan)
-    fill_coefficients(&self, ctx: StampCtx, plan: &ElementPlan, out: &mut Coefficients)
-    clone_box(&self) → Box<dyn LinearElementOp>       # 让 Netlist 仍可复制
+trait LinearElementOp {
+    fn fill_element_spec(&self, spec: &mut ElementSpec);
+    fn compile_plan(&self, spec: &ElementSpec, ctx: PlanCtx, plan: &mut ElementPlan);
+    fn fill_coefficients(&self, ctx: StampCtx, plan: &ElementPlan, out: &mut Coefficients);
+    fn clone_box(&self) -> Box<dyn LinearElementOp>;   // 让 Netlist 仍可复制
 }
 ```
 
@@ -193,14 +210,14 @@ interface LinearElementOp {
 
 `ElementSpec` 只描述「这个元件有几个端子、在哪些通道、多少条未知量/状态、参数是什么」：
 
-```
-ElementSpec = {
-  name,
-  terminals: [TerminalSpec],     # 完整展开；位置即端子序号
-  channels:  ChannelMask,        # 直流 | 交流 | 两者
-  params:    [ParamMeta],        # (name, Type, bounds)：校验与表单，不存值
-  unknowns:  u32,                # 每通道支路/端口电流条数
-  states:    u32,                # 每通道状态量条数（互感网络）
+```rust
+struct ElementSpec {
+    name: &'static str,
+    terminals: Vec<TerminalSpec>,     // 完整展开；位置即端子序号
+    channels: ChannelMask,            // 直流 | 交流 | 两者
+    params: Vec<ParamMeta>,           // (name, Type, bounds)：校验与表单，不存值
+    unknowns: u32,                    // 每通道支路/端口电流条数
+    states: u32,                      // 每通道状态量条数（互感网络）
 }
 ```
 
@@ -271,22 +288,52 @@ ElementSpec = {
 
 **类型与接口。**
 
-```
-type Device =
-    | Generator { n, Φ, p, J, D, k_g, P_m, T_max, … }
-    | Vsc       { n, β, K_I, τ_i, P_max, I_max, P_loss, U_dc_ref, … }
-    | Lcc       { n, N, α_min, α_max, I_max, P_loss, γ_ref, … }
-    | Dynamic(Box<dyn DeviceOp>)
+```rust
+enum Device {                        // tagged union，变体自带参数
+    Generator {
+        n: u32,
+        Φ: f64,
+        p: u32,
+        J: f64,
+        D: f64,
+        k_g: f64,
+        P_m: f64,
+        T_max: f64,
+        // 其余参数略
+    },
+    Vsc {
+        n: u32,
+        β: f64,
+        K_I: f64,
+        τ_i: f64,
+        P_max: f64,
+        I_max: f64,
+        P_loss: f64,
+        U_dc_ref: f64,
+        // 其余参数略
+    },
+    Lcc {
+        n: u32,
+        N: u32,
+        α_min: f64,
+        α_max: f64,
+        I_max: f64,
+        P_loss: f64,
+        γ_ref: f64,
+        // 其余参数略
+    },
+    Dynamic(Box<dyn DeviceOp>),
+}
 
-interface DeviceOp {
-    fill_device_spec(&self, spec: &mut DeviceSpec)
-    sources(ctx: SourceCtx)    → (z, ∂g/∂u)
-    residual(ctx: ResidualCtx) → (F, ∂F/∂u, ∂F/∂y)
-    clone_box(&self) → Box<dyn DeviceOp>      # 让 Netlist 仍可复制
+trait DeviceOp {
+    fn fill_device_spec(&self, spec: &mut DeviceSpec);
+    fn sources<'a>(&self, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat);              // z、∂g/∂u
+    fn residual<'a>(&self, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat);  // F、∂F/∂u、∂F/∂y
+    fn clone_box(&self) -> Box<dyn DeviceOp>;      // 让 Netlist 仍可复制
 }
 ```
 
-文档伪代码用 `interface`，Rust 中就是对象安全的 trait `DeviceOp`，下文按代码名写。`SourceCtx`、`ResidualCtx` 见「求值接口」。
+`DeviceOp` 是对象安全的 trait，下文按代码名写。`SourceCtx`、`ResidualCtx` 见「求值接口」。
 
 每个变体各实现一份 `DeviceOp`；`Device` 自身也实现它，方法体就是按变体穷举分派，`Dynamic` 变体直接转发给内层对象。于是编译层与界面层只认 `DeviceOp` 的方法，不问具体变体。
 
@@ -294,15 +341,15 @@ interface DeviceOp {
 
 **声明：由器件填写，不是静态模板。**
 
-```
-DeviceSpec = {
-  name,
-  terminals: [TerminalSpec],           # 完整展开；位置即端子序号
-  params:    [ParamMeta],              # (name, Type, bounds)：校验与表单，不存值
-  unknowns:  [Unknown],                # 每维：(name, 实|复, 初值规则)
-  sources:   [SourceSlotSpec],         # 每槽：(name, 通道, 恒压|恒流, 正端, 参考端, 独立|未知量)
-  measures:  [MeasureSpec],            # 每项：(节点电压|支路电流, 通道, 端子对/源槽)
-  snapshot:  [ColumnSpec],             # 每列：(code, 实|复, 单位)
+```rust
+struct DeviceSpec {
+    name: &'static str,
+    terminals: Vec<TerminalSpec>,      // 完整展开；位置即端子序号
+    params: Vec<ParamMeta>,            // (name, Type, bounds)：校验与表单，不存值
+    unknowns: Vec<Unknown>,            // 每维：(name, 实|复, 初值规则)
+    sources: Vec<SourceSlotSpec>,      // 每槽：(name, 通道, 恒压|恒流, 正端, 参考端, 独立|未知量)
+    measures: Vec<MeasureSpec>,        // 每项：(节点电压|支路电流, 通道, 端子对/源槽)
+    snapshot: Vec<ColumnSpec>,         // 每列：(code, 实|复, 单位)
 }
 ```
 
@@ -316,8 +363,8 @@ DeviceSpec = {
 
 编译层对每个器件：填写声明 → 读端子数与各维 → 检查不超过容量上限 → 按 `ElementId` 顺序编号得到 `DeviceSlots`；同时把 `sources` 解析成 $\mathbf B$ 的列（写哪块、跨哪两个端子），把 `measures` 解析成 $H_y$ 的行（复量占相邻两行），把快照列的 code 与单位按顺序拷进 `Compiled`。声明本身是编译期暂存，不进快照、不随步进保留。槽位长度由填出的清单决定，所以不同相数、不同端子结构的器件天然有不同的 $n_u$、$n_z$、$n_y$：
 
-```
-type DeviceSlots = { u: Range, z: Range, y: Range, snapshot: Range }
+```rust
+struct DeviceSlots { u: Range<u32>, z: Range<u32>, y: Range<u32>, snapshot: Range<u32> }
 ```
 
 界面的耦合图因此完全由声明导出：两个器件是否耦合，看它们的槽位落在哪些块上，不问器件代码。声明还顺带承担三件原本散在代码里的事：参数上下界校验、快照列的顺序、上层表单的字段清单（表单用一份默认参数的实例填一份声明即可）。
@@ -326,12 +373,24 @@ type DeviceSlots = { u: Range, z: Range, y: Range, snapshot: Range }
 
 两个函数共享同一份只读上下文，但上下文类型分两级——第一遍拿不到本步的 $\vec y$，所以「源值不许依赖本步测量值」在类型层面就成立：
 
+```rust
+struct SourceCtx<'a> {              // 无本步 y
+    t: f64,
+    dt: f64,
+    scheme: Scheme,
+    u: &'a [f64],
+    u_prev: &'a [f64],
+    work: &'a mut Work,             // 求值暂存
+}
+
+struct ResidualCtx<'a> {            // SourceCtx 再加上本步的 y
+    source: SourceCtx<'a>,
+    y: &'a [f64],
+    y_prev: &'a [f64],
+}
 ```
-type SourceCtx   = { t, dt, scheme, u, u_prev, work }         # 无本步 y
-type ResidualCtx = SourceCtx & { y, y_prev }
-sources(ctx: SourceCtx)    → (z, ∂g/∂u)                       # 源值及其对 u 的导数
-residual(ctx: ResidualCtx) → (F, ∂F/∂u, ∂F/∂y)
-```
+
+两个求值函数把结果写进上下文的 `work`，返回的是指向其中源值/残差与局部导数的借用视图，所以这两遍求值不分配。
 
 `self` 已经带上了器件参数，上下文里不再放 `device`。求值由 `DeviceOp` 的方法给出：同一份上下文交给具体变体的实现，只有一层分派，函数体里没有标签判断。
 
@@ -369,14 +428,14 @@ $n=1$ 时 VSC 为 5、LCC 为 4。发电机只有 2 个未知量却有 $n$ 个�
 
 `World` 就是「一张电路图 + 它的仿真现场」。网表是它的内容，其余全是派生缓存：
 
-```
-type World = {
-  netlist: Netlist,          # 内容：用户编辑的对象；只含内置变体时可序列化
-  config: Config,            # 步长档位、容差、迭代上限等
-  topoEpoch: u32,            # 网表结构版本，Layout 与句柄的有效性靠它
-  compiled: Compiled,        # 以下三份是缓存，可从网表重建
-  numeric: Numeric,
-  state: State,              # 仿真进度：时间、解、界面量、事件游标
+```rust
+struct World {
+    netlist: Netlist,          // 内容：用户编辑的对象；只含内置变体时可序列化
+    config: Config,            // 步长档位、容差、迭代上限等
+    topoEpoch: u32,            // 网表结构版本，Layout 与句柄的有效性靠它
+    compiled: Compiled,        // 以下三份是缓存，可从网表重建
+    numeric: Numeric,
+    state: State,              // 仿真进度：时间、解、界面量、事件游标
 }
 ```
 
@@ -411,7 +470,7 @@ type World = {
 
 - 方阵性：每个元件「新增未知量 = 新增方程」按声明与计划核对。线性元件在 `check` 生成的临时计划里比较行数与 `unknowns + states`；器件由声明保证，残差条数的一致性由调试断言与单测核对。内置变体由构造保证，动态变体在运行期核对。
 - 理想电压源回路与零阻抗回路：边来自各元件 `compile_plan` 写进计划的电压定义边，以及器件源槽里的恒压源槽；$R=0$ 的元件把这些边标成零阻抗。理想开关合闸后表现为零阻抗连接（通常是一条 `R=0` 支路），因此走同一条检查；它没有独立的开关状态，不存在按状态切换的边。`check` 为拿这些边会生成一份临时计划（编号用临时槽位），用完丢弃，`finish_edits` 正式重建时再生成一次。在「零阻抗边 + 电压源边」构成的图上找环，报错并给出环上的元件。两台不带定子电阻/电抗的发电机并接同一母线就属于这种情况。
-- 端子与索引：端子个数与声明一致（线性元件取 `fill_element_spec`、器件取 `fill_device_spec` 填出的端子表，并检查各维在容量上限以内）、端子引用的节点存在、`Node.terminals` 与 `Element.terminals` 双向一致、可悬空端子之外不得取 `null`；句柄代数有效、参数在各自的 `params` 声明范围内。这类基本检查一律汇总成诊断列表而不是遇错即停，便于上层一次性高亮所有问题。
+- 端子与索引：端子个数与声明一致（线性元件取 `fill_element_spec`、器件取 `fill_device_spec` 填出的端子表，并检查各维在容量上限以内）、端子引用的节点存在、`Node.terminals` 与 `Element.terminals` 双向一致、可悬空端子之外不得取 `None`；句柄代数有效、参数在各自的 `params` 声明范围内。这类基本检查一律汇总成诊断列表而不是遇错即停，便于上层一次性高亮所有问题。
 
 ### 静态元件分析
 
@@ -698,6 +757,16 @@ world.import_state(blob)    → Result<(), Diagnostics>
 
 编辑不走指令队列，而是 `World` 上的一组方法。每次调用立即写网表，只保证方法自身的前提；结构检查、重编译与状态对齐推迟到 `finish_edits`。一次搭图或一次批量改图因此只付一次检查与重建的成本。
 
+返回值与失效等级：
+
+```rust
+enum DirtyLevel { Structure, Numeric, Rhs, None }   // 结构 > 数值 > 右端 > 无
+struct EditReport { topoEpoch: u32, structureChanged: bool, level: DirtyLevel }
+struct Remap { nodes: Vec<Option<NodeId>>, elements: Vec<Option<ElementId>> }   // 下标 = 旧 index
+```
+
+方法清单：
+
 ```
 world.add_node()                                     → NodeId
 world.remove_node(node)                              → Result<(), Diagnostics>
@@ -709,21 +778,17 @@ world.disconnect(element, terminal: u32, node)       → Result<(), Diagnostics>
 
 world.finish_edits()                                 → Result<EditReport, Diagnostics>
 world.compact()                                      → Result<Remap, Diagnostics>
-
-type DirtyLevel = 结构 | 数值 | 右端 | 无
-EditReport = { topoEpoch: u32, structureChanged: bool, level: DirtyLevel }
-Remap = { nodes: (NodeId | null)[], elements: (ElementId | null)[] }   # 下标 = 旧 index
 ```
 
 - `add_node` 追加一个端子集为空的节点，返回新句柄。
-- `add_element` 按 `data` 的声明建元件：`Linear` 用 `fill_element_spec`、`Device` 用 `fill_device_spec` 填出的端子表决定端子数，端子初值全为 `null`，返回新句柄。参数范围、端子能否悬空等此时都不查。
+- `add_element` 按 `data` 的声明建元件：`Linear` 用 `fill_element_spec`、`Device` 用 `fill_device_spec` 填出的端子表决定端子数，端子初值全为 `None`，返回新句柄。参数范围、端子能否悬空等此时都不查。
 - `remove_node` 只允许删没有端子的节点（先 `disconnect`），否则返回诊断；`remove_element` 同时清掉各节点上的反向索引，它自己的状态与槽位在 `finish_edits` 丢弃。
 - `modify_element` 原地替换 `ElementData`，要求新数据的端子数与被替换的一致；端子数变了就走「删掉 + 重加」（改器件的相数就属于这一类）。它不要求调用方说明改动等级：库按「结构指纹与改动分级」比较新旧数据，自动累计结构/数值/右端/无。改 RLC、改器件数值参数、换变体都走它；开关合分不在这里，它是上层的拓扑编辑（`connect` / `disconnect` / 增删元件，见「开关」）。换变体（如电阻→恒压源）若声明与计划骨架相同就仍是数值级，骨架不同才是结构级，`Linear` 与 `Device` 顶层分支互换一律结构级。动态变体如果换了一份声明维数不同的实现，按「删掉 + 重加」处理；声明与计划骨架不变时与内置变体同规则。
 - `connect` 要求该端子当前未连接，把 `Element.terminals[t]` 指向 `node`，并往 `Node.terminals` 插入反向项。两个元件直连就是「建一个节点，两个端子都连上去」——节点即网络，不为直连另设捷径。
-- `disconnect` 要求该端子当前正连着给定节点，清掉两侧索引，端子变回 `null`。
+- `disconnect` 要求该端子当前正连着给定节点，清掉两侧索引，端子变回 `None`。
 - 局部前提不成立时（句柄无效或过期、节点/元件不存在、端子越界、端子已连接或未连接、给定节点与当前连接不符、删节点时上面还挂着端子），方法立即返回诊断且不做任何修改。这些是方法语义的前提，不是结构检查。
 
-`EditReport.level` 是这一批编辑累计判定的最高等级，`structureChanged` 等价于 `level == 结构`。上层据此决定是否需要重新取 `Layout`（只有结构级会推进 `topoEpoch`）或只等下一步重分解。
+`EditReport.level` 是这一批编辑累计判定的最高等级，`structureChanged` 等价于 `level == DirtyLevel::Structure`。上层据此决定是否需要重新取 `Layout`（只有结构级会推进 `topoEpoch`）或只等下一步重分解。
 
 **延迟检查与提交。** 编辑期间网表允许暂时不合法：必接端子可以悬空、参数可以越界、岛可以暂时没有参考点。`finish_edits` 做三件事，全部成功才提交：
 
@@ -747,7 +812,7 @@ world.advance_for(dt)  → Result<StepReport, Diagnostics>   # 相对推进
 world.step()           → Result<StepReport, Diagnostics>   # 只走一步
 ```
 
-`StepReport` = { $t$, $\Delta t$, 步数, 被拒步数, 当前格式, 警告 }。`advance` 内部就是「一个仿真刻」的循环，不产生快照、不拷贝历史（除非登记了采集器）。被拒步只计数不报错；只有「重试到底仍不收敛」或「出现非有限值」才返回诊断，此时状态停在最后一个被接受的刻。`step` 给单步调试、事件前精确定位与测试用，语义与 `advance` 内部的一刻完全相同。
+`StepReport` 给出 $t$、$\Delta t$、步数、被拒步数、当前格式与警告。`advance` 内部就是「一个仿真刻」的循环，不产生快照、不拷贝历史（除非登记了采集器）。被拒步只计数不报错；只有「重试到底仍不收敛」或「出现非有限值」才返回诊断，此时状态停在最后一个被接受的刻。`step` 给单步调试、事件前精确定位与测试用，语义与 `advance` 内部的一刻完全相同。
 
 ### 快照与布局
 
@@ -785,12 +850,18 @@ world.take_records()             → Records
 
 ### 诊断
 
-```
-Diagnostic = { severity, code, nodes[], elements[], message }
+```rust
+struct Diagnostic {
+    severity: Severity,          // 错误 / 警告 / 提示
+    code: Code,                  // 稳定枚举，不是字符串拼出来的
+    nodes: Vec<NodeId>,
+    elements: Vec<ElementId>,
+    message: String,             // 只作兜底，界面按 code 本地化
+}
 ```
 
 - `severity` 为错误 / 警告 / 提示。错误阻止装载或提交编辑（`finish_edits` 不通过时不提交产物）；警告不阻止（例如限幅持续到底、某刻被拒后重试成功）。
-- 器件与线性元件的问题都报在它所在的元件上：`elements[]` 里就是那个 `ElementId`，界面按 `ElementData` 的 `Linear`/`Device` 分支区分两者。
+- 器件与线性元件的问题都报在它所在的元件上：`elements` 里就是那个 `ElementId`，界面按 `ElementData` 的 `Linear`/`Device` 分支区分两者。
 - 相关句柄供界面高亮；`message` 只作兜底，界面按 `code` 本地化，所以 code 是稳定的枚举而不是字符串拼出来的。
 - 编译期错误（「结构检查」）、编辑错误与运行期告警共用这一个结构，上层只需要一套展示逻辑。
 
