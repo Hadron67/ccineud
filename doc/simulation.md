@@ -99,7 +99,7 @@ $$\begin{align*}
 $$T_e \approx \frac12 p\Phi\mathrm{Re}(I^\ast e^{j\delta})$$
 三相时，还需要加上另外两相
 $$T_e \approx \frac12 p\Phi\mathrm{Re}(I_A^\ast e^{j\delta} + I_B^\ast e^{j(\delta - (2/3)\pi)} + I_C^\ast e^{j(\delta + (2/3)\pi)})$$
-当三相对称时，瞬态项相互抵消，上式变为精确等式。
+当三相对称时，瞬态项相互抵消，上式变为精确等式。实际实现中$T_e$应直接使用上式而不是$T_e = P_e / \Omega$，因为后者在$\Omega = 0$时是0/0。
 
 发电机状态量为$\Omega, \delta$。发电机是纯交流设备：电动势不含直流分量，上述各式中的电流均指交流通道的包络（如$I = I_{\rm ac}$）。
 

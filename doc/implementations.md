@@ -2,11 +2,18 @@
 
 整个游戏在web前端实现。计算核心用Rust实现，编译成wasm。前端用typescript。
 
-目录：
+关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
-- `ccineud-wasm/`：实现所有需要从javascript端调用的绑定函数的crate
+- `ccineud-wasm/`：游戏核心代码的wasm部分
 - `web/js/`：typescript前端代码
 - `doc/`：文档
+- `dist/`：构建输出目录
+- `build.js`：构建脚本，支持运行本地服务器。
+
+## 代码总架构
+游戏主程序用wasm实现，typescript只实现基本的游戏启动，和为wasm提供绑定函数（如canvas渲染/webgl/webgpu）。
+
+计算核心`ccineud-core`的架构见`doc/ccineud-core.md`：core不含I/O、渲染与平台依赖，只接受网表与指令、推进时间、产出快照与诊断；线性网络与非线性器件分属两层，靠界面方程精确联立。
 
 ## 界面渲染
 
