@@ -5,9 +5,9 @@
 ## 定位与约束
 
 - 纯计算库。不读文件、不取系统时间、不起线程、不用随机数、不碰 DOM 与平台 API。同一份代码编译为 wasm 和原生静态库，后者供关卡外的批处理测试、参数扫描与回归使用。
-- 对外只有两个方向：进网表与指令，出快照与诊断。仿真语义在 core 内闭合，上层只做编辑与显示。
-- 对外的对象是 `World`：一份网表加它的仿真状态，提供装载、检查、编辑、推进与取值。`Netlist` 是纯数据，可以在库外构造、单独检查后再交给 `World`；也可以先开一个空白 `World`，再用编辑指令把图建出来。`World` 不是「库对象」而是那张电路图本身，持有它即持有整个仿真现场。
-- 确定性。同一网表 + 同一指令序列给出逐位相同的轨迹；`t` 是仿真状态而不是墙壁时钟，所以重放、录像与回归测试都只需要指令日志。
+- 对外只有两个方向：进网表与编辑调用，出快照与诊断。仿真语义在 core 内闭合，上层只做编辑与显示。
+- 对外的对象是 `World`：一份网表加它的仿真状态，提供装载、检查、编辑、推进与取值。`Netlist` 是纯数据，可以在库外构造、单独检查后再交给 `World`；也可以先开一个空白 `World`，再用编辑方法把图建出来。`World` 不是「库对象」而是那张电路图本身，持有它即持有整个仿真现场。
+- 确定性。同一网表 + 同一编辑与推进序列给出逐位相同的轨迹；`t` 是仿真状态而不是墙壁时钟，所以重放、录像与回归测试都只需要编辑与推进日志。
 - 不 panic。用户网表的任何错误都以诊断返回，诊断带元件/节点句柄，供上层高亮。
 - 热路径零分配。所有工作缓冲按编译期上界分配并逐步复用；一步之内不产生临时容器。
 - 规模目标：$N\approx 2.5\times10^4$ 的稀疏系统可解，单步开销约两次三角回代、与 $\mathrm{nnz}$ 成正比；重分解只在失效时发生（见「失效与重建」）。
@@ -22,7 +22,7 @@
 | 编译层 `compile` | 岛与参考点、未知量编号、装配计划、符号分解 | 拓扑变化 |
 | 数值层 `solve` | $K$、$C$、$E$、$B$ 的系数，数值 LU，测量灵敏度 $H_y$ | R、L、C、$\Delta t$、$\omega$、积分格式变化 |
 | 运行层 `run` | $\vec x$、$\vec u$、$\vec z$、$t$、$\varphi$、$\omega$、开关状态、事件游标 | 每步 |
-| 边界层 `api` | 指令、布局、快照、诊断 | 每帧 |
+| 边界层 `api` | 编辑、布局、快照、诊断 | 每帧 |
 
 界面（非线性耦合，见「界面」）贯穿运行层与数值层，但它只读写运行层状态和数值层的小矩阵，不向下修改编译产物。
 
@@ -30,7 +30,7 @@
 
 ```mermaid
 flowchart TB
-    input["网表 / 指令"] --> model["model<br/>网表、元件（含器件）、参数"]
+    input["网表 / 编辑"] --> model["model<br/>网表、元件（含器件）、参数"]
     model -- "拓扑变化" --> compile["compile<br/>编号、装配计划、符号分解"]
     compile -- "RLC / Δt / ω / 格式变化" --> solve["solve<br/>K / C / E / B、数值 LU、H_y"]
     solve -- "每步读取" --> run["run<br/>x、u、z、t、φ、ω"]
@@ -64,7 +64,7 @@ flowchart TB
 
 ### 句柄与容器
 
-所有对象都用整型句柄在扁平数组（arena）中索引，不使用指针或互相引用的对象图。句柄只有节点与元件两类，各自带代数（generation），编辑后过期句柄可被拒绝而不是静默指向别人。器件是元件的一种，用 `ElementId` 指代，没有独立的器件句柄；端子不是对象而是 (元件, 端子序号) 索引对，源槽、测量、界面槽则是编译产物里的槽位编号。
+所有对象都用整型句柄在扁平容器（arena）中索引，不使用指针或互相引用的对象图。句柄只有节点与元件两类，各自带代数（generation），编辑后过期句柄可被拒绝而不是静默指向别人。节点与元件会被删除，所以放在带空闲链的 `Slab` 里；编译期产物每次重建都重新排紧，用稠密数组即可。器件是元件的一种，用 `ElementId` 指代，没有独立的器件句柄；端子不是对象而是 (元件, 端子序号) 索引对，源槽、测量、界面槽则是编译产物里的槽位编号。
 
 理由：网表可以整体序列化；增量编译时可以按键比较新旧结构；跨 wasm 边界没有生命周期问题；同一类的数据放在连续数组里，便于编译期一遍扫描。
 
@@ -73,11 +73,11 @@ flowchart TB
 ### 网表
 
 ```
-type NodeId = { id: u32 }
-type ElementId = { id: u32 }
-type Netlist = { nodes: Node[], elements: Element[] }
-type Node = { id: NodeId, terminals: Set<ElementTerminal> }
-type Element = { id: ElementId, terminals: (NodeId | null)[], data: ElementData }
+type NodeId = { index: u32, generation: u32 }
+type ElementId = { index: u32, generation: u32 }
+type Netlist = { nodes: Slab<Node>, elements: Slab<Element> }
+type Node = { terminals: Set<ElementTerminal> }
+type Element = { terminals: (NodeId | null)[], data: ElementData }
 type ElementData =
     | Resistor
     | Capacitor
@@ -90,9 +90,25 @@ type ElementData =
     | Device
 type ElementTerminal = { element_id: ElementId, terminal_id: u32 }
 type Device = Generator | Vsc | Lcc            # tagged union，变体自带参数，见「器件的统一定义」
+
+type Slab<T> = {
+    entries: Entry<T>[],      # 槽位；下标就是句柄里的 index
+    generations: u32[],       # 每个槽位当前的代数，槽位复用时 +1
+    free_head: u32 | null,    # 空闲链头；每个空位的 next 指向下一个空位，链尾为 null
+    len: u32,                 # 占用槽位数
+}
+type Entry<T> =
+    | Vacant   { next: u32 | null }
+    | Occupied { value: T }
 ```
 
+`Netlist` 是纯数据：`Netlist`、`Slab`、`Node`、`Element` 的成员全公有，库里库外都能直接构造、读写与序列化；`World` 内部那一份只经编辑方法修改（见「编辑」）。
+
+节点与元件放在 `Slab` 里而不是普通数组里，是因为编辑器会大量删除。空位用索引链串成空闲表（与 Rust 的 slab 容器同一套做法）：插入弹空闲链头（链空时追加），删除把槽位推回链头；`generations[]` 在分配时自增，因此删除后复用的槽位不会让旧句柄命中新对象。遍历一律按索引升序，确定性不依赖哈希或分配顺序。`Slab` 与句柄代数一起放在 `ids/` 里；编译期产物每次重建都重新排紧，用稠密数组即可，不需要空闲链。
+
 端子是元件与网络的接口，不是独立对象：`ElementTerminal` = (元件, 端子序号)，`terminal_id` 就是 `Element.terminals` 的下标。`Element.terminals[i]` 给出第 $i$ 个端子接的节点，`Node.terminals` 反向给出节点上挂了哪些端子；未连接的端子取 `null`，且只有声明为可悬空的端子（如接地网络的参考端子）允许如此。端子个数与含义由 `ElementData` 的类型决定：电阻两个、$n$ 相网络 $2n$ 个（一组参考端口 + $n$ 组输入端口），器件由 `DeviceSpec` 的端子声明给出。多端口网络的端口电压与端口电流就是它的未知量与方程。
+
+**化简。** 删除留下的空洞使句柄稀疏，需要连续编号时调 `netlist.compact() → Remap` 做碎片整理：节点与元件各自按现有索引顺序把占用槽位重排为 `0…n-1`，同步改写 `Node.terminals` 与 `Element.terminals` 里的双向句柄，清空空闲链。改写后节点上的 `Set<ElementTerminal>` 按键重排，维持有序不变式。被移动的对象落到目标槽位后，代数取该槽位原代数 + 1——这样目标槽位以前发过的句柄（包括上一个占用者的）都不会命中新对象；没被移动的保持原代数，空位消失。`Remap` 由旧 `index` 索引：该 index 当前占用则给出新句柄，是空位则为 `null`，调用方据此更新自己持有的句柄。化简只改编号，不改拓扑与参数。`World` 里的网表只暴露只读引用，对内部网表做化简要走 `world.compact()`（见「编辑」）。
 
 元件按「进入哪一个矩阵」分类：
 
@@ -103,7 +119,7 @@ type Device = Generator | Vsc | Lcc            # tagged union，变体自带参�
 | 器件 | 发电机、换流器（`data` 为 `Device` 的元件） | 由器件自己的源槽决定 | 无 | 界面 |
 
 - 无源元件的定律与通道无关，同一份参数在两个通道各进一次系统；源必须显式声明通道，因为同一源值在两个通道上的物理意义不同。
-- 断路器不是原语，由「理想开关 + 小电阻 + 并联小电容」组合而成。组合发生在 core 之上的关卡/编辑层，core 只认原语，并接受「按开关句柄开合」的指令。
+- 断路器不是原语，由「理想开关 + 小电阻 + 并联小电容」组合而成。组合发生在 core 之上的关卡/编辑层，core 只认原语，并接受「按开关句柄开合」的编辑。
 - 理想开关是线性元件，电阻随开合状态改变。它只改变系数、不改变稀疏模式，因此开合只需要重做数值分解（见「失效与重建」）。
 
 ### 通道
@@ -141,7 +157,7 @@ type Device =
     | Lcc       { N, α_min, α_max, I_max, P_loss, γ_ref, … }
 ```
 
-`Device` 是 tagged union，参数内联在变体里，标签与参数由类型本身绑死：不另设 `kind` 与 `params` 两个字段，就不存在「标签与参数对不上」或序列化时两份数据各自校验的问题。变体里只放参数值；字段含义、上下界与表单标签由 `DeviceSpec` 逐项声明，`DeviceSpec` 不参与存数据。参数分两类，失效等级不同（与「失效与重建」一致）：**结构类**（端子、相数、端口通道）改动置结构失效；**数值类**（增益、限幅、惯量、给定值）只改界面残差，不触发任何分解、不动槽位——「编辑与指令」里的 `SetControl` 走的就是这一条。
+`Device` 是 tagged union，参数内联在变体里，标签与参数由类型本身绑死：不另设 `kind` 与 `params` 两个字段，就不存在「标签与参数对不上」或序列化时两份数据各自校验的问题。变体里只放参数值；字段含义、上下界与表单标签由 `DeviceSpec` 逐项声明，`DeviceSpec` 不参与存数据。参数分两类，失效等级不同（与「失效与重建」一致）：**结构类**（端子、相数、端口通道）改动置结构失效，其中改变端子数的（如相数）不能原地替换，需删掉重加；**数值类**（增益、限幅、惯量、给定值）只改界面残差，不触发任何分解、不动槽位——「编辑」里用 `modify_element` 换一份 `Device` 数据走的就是这一条。
 
 **声明表。**
 
@@ -227,8 +243,8 @@ type World = {
 
 | 成员 | 内容 | 生命周期 |
 |:--|:--|:--|
-| `netlist` | 节点与元件（含器件）、参数 | 每次编辑（`apply` 的事务性保证整体生效或整体不生效） |
-| `Compiled` | 岛与参考点、求解块划分、未知量编号、行编号、装配计划、源槽/测量/界面槽的全局槽位、每块的符号分解、跳空判定 | 拓扑变化时重做（按受影响的岛细化） |
+| `netlist` | 节点与元件（含器件）、参数 | 每次编辑立即写入；结构检查与产物更新在 `finish_edits`（见「编辑」） |
+| `Compiled` | 岛与参考点、求解块划分、未知量编号、行编号、装配计划、源槽/测量/界面槽的全局槽位、每块的符号分解、跳空判定 | `finish_edits` 提交拓扑变化时重做（按受影响的岛细化） |
 | `Numeric` | 每块的 $K$、$C$、$E$、$B$ 系数、数值 LU、$H_y$ | RLC、$\Delta t$、$\omega$、格式变化时重做（可按块、按通道细化） |
 | `State` | $\vec x$、$\vec u$、$\vec z$、$t$、$\varphi$、$\omega$、$\Delta t$、格式、开关状态、事件游标 | 每步更新 |
 
@@ -413,7 +429,7 @@ function newton(u_guess, y_prev, u_prev, y0, dt, scheme):
 ```
 function advance(until):
     while t < until:
-        if 有事件到期:      apply_event()       # 只改状态与失效等级，不推进时间
+        if 有事件到期:      handle_event()     # 只改状态与失效等级，不推进时间
         elif 到 ω 更新时刻: update_omega()      # 只失效交流块
         else:
             r ← tick()
@@ -441,44 +457,51 @@ function advance(until):
 
 建一个 `World` 有两条路，结果等价：
 
-- **外部构造网表**：自己把 `Netlist` 建好（编辑器、关卡加载器、测试夹具），需要时先 `World::check` 单独检查，再 `world.load(netlist)` 装进来。
-- **空白 World + 编辑**：`World::new(config)` 得到一张空网表，用 `apply(Edit(...))` 逐步搭出电路。编辑与装载走同一条编译流水线，所以两条路得到的 `World` 没有区别。
+- **外部构造网表**：自己把 `Netlist` 建好（编辑器、关卡加载器、测试夹具），需要时先 `World::check(&netlist)` 单独检查，再把所有权交给 `world.load(netlist)`。
+- **空白 World + 编辑**：`World::new(config)` 得到一张空网表，用 `add_node` / `add_element` / `connect` 逐步搭出电路，最后 `finish_edits()` 提交。编辑与装载走同一条编译流水线，所以两条路得到的 `World` 没有区别。
 
 ### 约定
 
 - **单线程独占**：`World` 不是线程安全的，也不需要——它在 wasm worker 里独占一个实例，所有调用顺序发生。
 - **同步、无回调**：调用返回即完成，没有 observer 与异步句柄。
-- **事务性**：`load` 与 `apply` 要么整体生效、要么整体不生效；失败时网表、仿真状态与 `topoEpoch` 都不动，错误以诊断返回。
-- **确定性**：相同 (配置, 网表, 指令序列) 得到逐位相同的结果。实现内部不得依赖哈希遍历顺序或分配地址，编译产物按句柄排序。
+- **事务性**：`load` 要么整体生效、要么整体不生效；失败时网表、仿真状态与 `topoEpoch` 都不动。编辑不是逐条事务：单条编辑只做局部前提检查，结构性错误在 `finish_edits` 一次性报告，未通过时 `topoEpoch` 与产物都不提交（见「编辑」）。
+- **确定性**：相同 (配置, 网表, 编辑与推进序列) 得到逐位相同的结果。实现内部不得依赖哈希遍历顺序或分配地址，编译产物按句柄排序。
 - **时间由调用者驱动**：`t` 只被 `advance` / `step` 推进，`World` 不读墙壁时钟；加速仿真就是一次 `advance` 走很长一段。
 - **句柄带代数**：删除对象或 `load` 之后旧句柄失效，再用它返回诊断，而不是静默改指到新对象。
 
 一次典型调用：
 
 ```
-World::check(netlist)                    # 先检查外部构造的网表，不产生 World
+World::check(&netlist)                    # 先检查外部构造的网表，不产生 World
 world ← World::new(config)
-world.load(netlist)                      # 装载：编译 + 首次分解
+world.load(netlist)                       # 装载：编译 + 首次分解
 world.advance_for(10ms); world.snapshot()
-world.apply(Operate(breaker, 合闸))      # 只置脏，不立即重分解
-world.advance_for(20ms)                  # 下一步开头统一重建
+world.modify_element(breaker, 合闸)        # 只改网表，不检查
+world.finish_edits()                      # 结构检查 + 重编译；数值分解留到下一步
+world.advance_for(20ms)                   # 下一步开头重做数值分解
 ```
 
-空白 World 只是把 `load` 换成几条 `apply(Edit(...))`：
+空白 World 只是把 `load` 换成一组编辑方法，最后 `finish_edits`：
 
 ```
 world ← World::new(config)               # 空网表，Compiled/Numeric 为空
-world.apply(Edit([...]))                 # 建节点与元件
-world.advance_for(10ms)                  # 第一次推进前统一编译
+g ← world.add_node()                     # 参考节点
+n ← world.add_node()                     # 建节点
+e ← world.add_element(Resistor { r })    # 建元件
+world.connect(e, 0, n); world.connect(e, 1, g)
+world.finish_edits()                     # 检查并编译，第一次推进前必须调用
+world.advance_for(10ms)
 ```
 
 ### 生命周期
 
 ```
 World::new(config)          → World                        # 空白 World，可直接编辑
-World::check(netlist)       → Diagnostics                  # 关联函数，不是方法
+World::check(&netlist)      → Diagnostics                  # 关联函数，不是方法
 world.load(netlist)         → Result<ModelInfo, Diagnostics>
-world.netlist()             → Netlist                      # 读回，供存档/序列化
+world.netlist()             → &Netlist                     # 只读借用，供存档/序列化
+world.finish_edits()        → Result<EditReport, Diagnostics>
+world.compact()             → Result<Remap, Diagnostics>
 world.reset()               → ()
 world.state()               → StateInfo
 world.export_state()        → StateBlob
@@ -487,31 +510,56 @@ world.import_state(blob)    → Result<(), Diagnostics>
 
 - `config` 只含仿真参数：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、隐式欧拉窗口、$\omega$ 更新间隔、`H` 的存储模式、事件表容量。不含墙钟、随机种子或线程数。
 - `World::new` 得到空网表（无节点、无元件）的 World：`Compiled`、`Numeric` 为空，`State` 归零，`topoEpoch` 从 0 开始。空网表没有未知量，推进只走时间与事件，所以「先建空 World、编辑完再推进」与「装载后推进」不会出现两套初始化路径。
-- `World::check` 是关联函数而不是方法：它不读也不写任何 World，编辑器拿它做「检查」按钮；`check` 与 `load` 走同一段编译流水线（见「编译与线性部分」），只是前者把结果丢掉。
-- `load` 全量替换网表（语义上相当于一次原子的巨型 `EditBatch`），成功后旧句柄全部失效，`ModelInfo` 带回新句柄清单与 `topoEpoch`。
-- `netlist()` 读回当前网表；存档 = `netlist()` + `export_state()`（见「World 的组成」）。
+- `World::check` 是关联函数而不是方法：它只读一份 `&Netlist`，不碰任何 World，编辑器拿它做「检查」按钮；`check` 与 `finish_edits` 走同一段检查流水线（见「编译与线性部分」），只是前者把编译结果丢掉、也不合法化任何状态。
+- `load` 全量替换网表（语义上相当于一次原子的整体替换），成功后旧句柄全部失效，`ModelInfo` 带回新句柄清单与 `topoEpoch`。
+- `netlist()` 返回当前网表的只读借用而不是拷贝：外层拿到的引用在任意编辑方法之后即失效（借用检查器会挡住「拿着旧视图继续编辑」）；存档 = `netlist()` + `export_state()`（见「World 的组成」）。确实需要一份可独立修改的副本时由调用方显式 clone。
+- `finish_edits` 是编辑的提交点：跑结构检查与增量重编译，见「编辑」。
+- `compact` 把网表里的空洞消掉并重编号，见「网表」的「化简」与「编辑」。
 - `reset` 把仿真状态归零（$t$、$\vec x$、$\vec u$、事件表），`Compiled` 与 `Numeric` 保留。
-- `StateInfo` 是只读摘要：$t$、$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、步数/被拒步数/重分解次数。
+- `StateInfo` 是只读摘要：$t$、$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、是否有待提交编辑、步数/被拒步数/重分解次数。
 - `export_state` / `import_state` 供存档与回归：blob 带格式版本与 `topoEpoch`，不匹配就拒绝，不做静默迁移。
 
-### 编辑与指令
+### 编辑
+
+编辑不走指令队列，而是 `World` 上的一组方法。每次调用立即写网表，只保证方法自身的前提；结构检查、重编译与状态对齐推迟到 `finish_edits`。一次搭图或一次批量改图因此只付一次检查与重建的成本。
 
 ```
-world.apply(command) → Result<ApplyResult, Diagnostics>
+world.add_node()                                     → NodeId
+world.remove_node(node)                              → Result<(), Diagnostics>
+world.add_element(data: ElementData)                 → Result<ElementId, Diagnostics>
+world.remove_element(element)                        → Result<(), Diagnostics>
+world.modify_element(element, data: ElementData)     → Result<(), Diagnostics>
+world.connect(element, terminal: u32, node)          → Result<(), Diagnostics>
+world.disconnect(element, terminal: u32, node)       → Result<(), Diagnostics>
 
-Command = Edit(EditBatch)
-        | Operate(switch, 合闸 | 分闸)
-        | SetSourceValue(source, Value)
-        | SetControl(device, ControlSet)
-        | Schedule(at, Command)              # 到点才生效
+world.finish_edits()                                 → Result<EditReport, Diagnostics>
+world.compact()                                      → Result<Remap, Diagnostics>
+
+EditReport = { topoEpoch: u32, structureChanged: bool }
+Remap = { nodes: (NodeId | null)[], elements: (ElementId | null)[] }   # 下标 = 旧 index
 ```
 
-- `apply` 既是运行期指令入口，也是空白 World 的建图入口：编辑改的是网表本身，产物只按 `dirty` 等级在下一步开头统一重建。
-- `EditBatch` 是一批原子的编辑操作，新对象用批内局部句柄引用，已有对象用全局句柄：增删节点与元件（器件就是以 `Device` 为 `data` 的元件）、改参数、改接线、改端口通道。全部成功才生效，返回「局部句柄 → 全局句柄」的映射与新的 `topoEpoch`；失败时一条都不生效，诊断带操作序号。增删元件时按 `ElementTerminal` 成对维护节点上的反向索引。
-- `switch`、`source`、`device` 这些句柄都是 `ElementId`；器件没有独立句柄，`SetControl` 直接作用在承载该 `Device` 的元件上。
-- `Value` 是 `实数 | 复数`，合法形式由源槽的通道决定（直流通道只接受实数）。
-- 编辑的保留规则：只改参数时能保留的状态一律保留（按句柄 + 槽位对齐）；被删对象的状态丢弃，引用它的测量与源槽随编译产物一起消失；新增对象从零初值开始（见「初值与清零」）。改接线、增删对象把结构置脏；改 R、L、C 把数值置脏；开合开关按「失效与重建」只把数值置脏。
-- `Schedule` 把一条指令挂到未来时刻，用于故障投切、联锁动作；时间到点在 `advance` 内部执行，与手工调用 `apply` 走同一个入口，因此失效语义完全一致。
+- `add_node` 追加一个端子集为空的节点，返回新句柄。
+- `add_element` 按 `data` 的声明建元件：端子数由 `ElementData` 定（器件按 `DeviceSpec`），端子初值全为 `null`，返回新句柄。参数范围、端子能否悬空等此时都不查。
+- `remove_node` 只允许删没有端子的节点（先 `disconnect`），否则返回诊断；`remove_element` 同时清掉各节点上的反向索引，它自己的状态与槽位在 `finish_edits` 丢弃。
+- `modify_element` 原地替换 `ElementData`，要求新数据的端子数与被替换的一致；端子数变了就走「删掉 + 重加」。分闸/合闸、改 RLC、改器件数值参数都是它；换变体（如电阻→恒压源）按结构级失效，但端子数仍须一致。
+- `connect` 要求该端子当前未连接，把 `Element.terminals[t]` 指向 `node`，并往 `Node.terminals` 插入反向项。两个元件直连就是「建一个节点，两个端子都连上去」——节点即网络，不为直连另设捷径。
+- `disconnect` 要求该端子当前正连着给定节点，清掉两侧索引，端子变回 `null`。
+- 局部前提不成立时（句柄无效或过期、节点/元件不存在、端子越界、端子已连接或未连接、给定节点与当前连接不符、删节点时上面还挂着端子），方法立即返回诊断且不做任何修改。这些是方法语义的前提，不是结构检查。
+
+**延迟检查与提交。** 编辑期间网表允许暂时不合法：必接端子可以悬空、参数可以越界、岛可以暂时没有参考点。`finish_edits` 做三件事，全部成功才提交：
+
+1. 跑完整结构检查（「结构检查」），汇总成诊断列表；
+2. 按累计的失效等级增量重建：结构级重做岛与参考点、未知量编号、装配计划、器件槽位与 `Layout`；数值级、右端级只记录，交给下一步统一重算（脏等级按「失效与重建」由编辑累计：增删、改接线、换元件变体与结构类参数为结构级，RLC 与开关为数值级，源值与器件数值参数为右端级）；
+3. 对齐状态：被删对象的记录丢弃，存活对象按句柄 + 槽位保留状态，新增对象从零初值开始（见「初值与清零」）。只有结构真的变了才递增 `topoEpoch`。
+
+数值分解不在 `finish_edits` 里做，留到下一次 `advance` / `step` 开头，所以一次批量编辑无论多大都只分解一次。没有待提交编辑时调 `finish_edits` 是空操作。
+
+**待提交状态。** 只要还有编辑没有收尾，`World` 就处于「编辑中」：`Compiled`、`Numeric`、`State`、`Layout` 都可能与网表对不上。这期间只允许继续编辑、读网表（`netlist()`）与读摘要（`state()`）；`advance` / `step` / `reset` / `snapshot` / `layout` / `export_state` / `import_state` / `set_recording` 一律返回 `EditsPending` 诊断，不做隐式提交。一次 `finish_edits` 只结算它之前累积的编辑，之后再调编辑方法又回到编辑中。忘记收尾会立刻暴露，而不是拿错位的状态继续算。
+
+`finish_edits` 失败时网表保持编辑后的样子，`topoEpoch` 与产物不动，`World` 仍在编辑中；调用方可以继续编辑修正后再调一次，或者 `load` 一份完整网表覆盖。不做逐条回滚——这是批量编辑换取低成本检查的代价。
+
+**化简。** `netlist.compact()` 直接作用于 `Netlist`（见「网表」）。对 `World` 内部的网表只能走 `world.compact()`：它要求没有待提交编辑（否则返回 `EditsPending`），化简后按 `Remap` 重排 `Compiled` 的槽位、`State` 与采集选择，递增 `topoEpoch`，`Remap` 之外的旧句柄全部失效。化简不是热路径，实现上可以整体重编译。
 
 ### 推进
 
@@ -530,6 +578,8 @@ world.layout()   → Layout     # 句柄 → SoA 下标，topoEpoch 不变时不
 world.snapshot() → Snapshot   # 只读视图，无副作用
 ```
 
+两者都以「没有待提交编辑」为前提，编辑中调用返回 `EditsPending`。
+
 `Layout` 给出所有槽位：节点 → 电压下标、线性元件 → 支路电流下标（开关另有状态下标）、器件 → 快照各量的下标（器件以 `ElementId` 索引）。它随编译产物更新，界面只在 `topoEpoch` 变化时重取一次。句柄是稀疏的（编辑器删过东西），所以必须经 `Layout` 才能读写快照数组。
 
 `Snapshot` 是 SoA 结构，数组按 `Layout` 的下标稠密排列，跳过的通道填零：
@@ -543,7 +593,7 @@ world.snapshot() → Snapshot   # 只读视图，无副作用
 | `devices` | 器件电气量：$P$、$Q$、$U_d$、$I_d$、$\alpha$、$\Omega$、$\delta$ 等，列由 `DeviceSpec` 声明（「器件的统一定义」），行按承载器件的 `ElementId` 排列 |
 | `warnings` | 本刻产生的告警（限幅到底、近奇异等） |
 
-快照只给原始电气量与句柄，不给派生视觉量（模值、潮流方向、越限颜色）——那些由上层用 `Layout` 与快照算，`World` 不关心相机与配色。缓冲复用：`snapshot()` 的视图在下一次会改状态的调用（`advance`、`step`、`apply`、`load`、`reset`）之前有效；跨过这条线要自己拷贝，wasm 边界就是在这里做一次 typed array 拷贝。
+快照只给原始电气量与句柄，不给派生视觉量（模值、潮流方向、越限颜色）——那些由上层用 `Layout` 与快照算，`World` 不关心相机与配色。缓冲复用：`snapshot()` 的视图在下一次会改状态的调用（`advance`、`step`、任一编辑方法、`finish_edits`、`compact`、`load`、`reset`）之前有效；跨过这条线要自己拷贝，wasm 边界就是在这里做一次 typed array 拷贝。
 
 ### 采集
 
@@ -560,20 +610,20 @@ world.take_records()             → Records
 Diagnostic = { severity, code, nodes[], elements[], message }
 ```
 
-- `severity` 为错误 / 警告 / 提示。错误阻止装载或编辑；警告不阻止（例如限幅持续到底、某刻被拒后重试成功）。
+- `severity` 为错误 / 警告 / 提示。错误阻止装载或提交编辑（`finish_edits` 不通过时不提交产物）；警告不阻止（例如限幅持续到底、某刻被拒后重试成功）。
 - 器件的问题报在它所在的元件上：`elements[]` 里就是那个 `ElementId`，界面按 `data` 的变体区分器件与线性元件。
 - 相关句柄供界面高亮；`message` 只作兜底，界面按 `code` 本地化，所以 code 是稳定的枚举而不是字符串拼出来的。
 - 编译期错误（「结构检查」）、编辑错误与运行期告警共用这一个结构，上层只需要一套展示逻辑。
 
 ### wasm 边界
 
-`ccineud-wasm` 是这组入口的扁平化封装：网表与指令走 JSON（或等价的紧凑二进制），快照、布局与记录走 typed array，句柄是 (index, generation) 两个 `u32`。core 内部不出现 `JsValue`、`wasm_bindgen` 或任何平台类型；绑定层只做「参数解码、`Result` 拆成返回值与诊断侧信道、借用换成拷贝」，不加业务逻辑（见 `implementations.md`）。
+`ccineud-wasm` 是这组入口的扁平化封装：网表与编辑调用走 JSON（或等价的紧凑二进制），快照、布局与记录走 typed array，句柄是 (index, generation) 两个 `u32`。编辑方法逐个映射为导出函数，`finish_edits` 一次返回批量结构性诊断。core 内部不出现 `JsValue`、`wasm_bindgen` 或任何平台类型；绑定层只做「参数解码、`Result` 拆成返回值与诊断侧信道、借用换成拷贝」，不加业务逻辑（见 `implementations.md`）。
 
 ## 模块划分
 
 ```
 core/
-  ids/          句柄与 arena
+  ids/          句柄、代数与 Slab（含空闲链）
   field/        实/复标量抽象（只在编译与求解层使用）
   linalg/
     sparse      稀疏存储与稀疏乘法
@@ -608,7 +658,7 @@ core/
     loop        主循环、参考频率更新
   world/        World：组合根，持有网表与三份产物，生命周期、编辑与推进入口
   snapshot/     快照与采集器
-  api/          对外入口：指令收参、布局与快照导出（薄层）
+  api/          对外入口：编辑收参、布局与快照导出（薄层）
 ```
 
 依赖方向：`ids`、`field`、`linalg` 是底座；`model` 只依赖 `ids`；`compile` 依赖 `model` 与 `linalg`；`solve`、`interface`、`run` 依次向上；`world` 依赖 `model`、`compile`、`solve`、`interface`、`run`，把它们拼成一个对象；`api` 依赖 `world`，只做收参与导出。`field` 不向上泄漏，界面层与快照层只看见实标量。
@@ -625,8 +675,11 @@ core/
 - 界面收敛后换流器的 $P_{\rm ac} + P_{\rm dc} + P_{\rm loss} = 0$（由构造保证，作为回归检查）。
 - 器件 Jacobian 与中心差分一致（器件级单元测试）。
 - 失效计数：只改源值不触发分解；$\omega$ 更新不碰直流块；改一个岛不分解其他岛。
-- 事务性：失败的 `apply` 不改网表也不推进 `topoEpoch`；失败的 `advance` 让状态停在最后一个被接受的刻。
-- 确定性重放：同一指令日志给出逐位相同的快照序列。
+- 编辑门禁：有待提交编辑时 `advance` / `snapshot` / `layout` 返回 `EditsPending`；`finish_edits` 是唯一提交点，成功后 `topoEpoch` 才前进。
+- `Slab` 一致：`len` 等于占用槽位数，空闲链无环且覆盖全部空位，代数在槽位复用时严格递增。
+- 化简：`compact` 后网表无空位，`Remap` 覆盖所有存活对象，未列出的旧句柄一律失效；化简前后拓扑与参数逐项相同。
+- 事务性：失败的 `load` 不改网表也不推进 `topoEpoch`；失败的 `finish_edits` 不提交产物、不推进 `topoEpoch`；失败的 `advance` 让状态停在最后一个被接受的刻。
+- 确定性重放：同一份编辑序列 + 推进序列给出逐位相同的快照序列。
 
 对照测试用 `doc/experiments/` 下的 Python 参考实现（线性规模、耦合方式与交错迭代的对比），必要时同一电路在两处各跑一遍比对轨迹。
 
