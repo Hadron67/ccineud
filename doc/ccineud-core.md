@@ -60,7 +60,7 @@ flowchart TB
 | 端子 | `ElementTerminal` = (元件, 端子序号) |
 | 相数 $n$ | 器件变体（发电机、换流器）的参数 `n`；网络层没有相数概念，$n$ 相导线就是 $n$ 条导线 |
 | 器件的声明（端子、未知量、源槽、测量） | `DeviceSpec`，由器件实例经 `fill_device_spec` 在编译层填写，见「器件的统一定义」 |
-| 线性元件的声明（端子、未知量、方程、激励） | `ElementSpec`，由元件实例经 `fill_element_spec` 在编译层填写，见「线性元件的统一定义」 |
+| 线性元件的声明（端子、未知量/状态、参数） | `ElementSpec`，由元件实例经 `fill_element_spec` 在编译层填写，见「线性元件的统一定义」 |
 | 器件的行为 | `DeviceOp`，见「器件的统一定义」 |
 | 线性元件的行为 | `LinearElementOp`，见「线性元件的统一定义」 |
 | 器件在编译产物里的槽位 | `DeviceSlots`，按 `ElementId` 索引，见「器件的统一定义」 |
@@ -96,7 +96,7 @@ type LinearElement =
     | Capacitor        { C }
     | ResistorNetwork  { R }            # n 端口：参考端 + n 个输入
     | CapacitorNetwork { C }
-    | MutualNetwork    { l0, L0 }
+    | MutualNetwork    { l0, L0 }            # 构造时完成 L0 消元
     | IdealSwitch      { R_on, R_off }
     | VoltageSource    { channel, e(t) }
     | CurrentSource    { channel, j(t) }
@@ -136,7 +136,7 @@ type Entry<T> =
 | 器件 | 发电机、换流器（`ElementData::Device`） | 由器件自己的源槽决定 | 无 | 界面 |
 
 - 无源元件的定律与通道无关，同一份参数在两个通道各进一次系统；源必须显式声明通道，因为同一源值在两个通道上的物理意义不同。
-- 动态变体没有固定类别：`LinearElement::Dynamic` 由 `fill_element_spec` 的 `channels` 与 `excitations` 决定落在上表的哪一类，`Device::Dynamic` 仍只进界面。
+- 动态变体没有固定类别：`LinearElement::Dynamic` 由 `channels` 与 `compile_plan` 生成的 E 源槽决定落在上表的哪一类，`Device::Dynamic` 仍只进界面。
 - 线性元件的清单、计划与系数都由 `LinearElementOp` 给出：内置变体与 `Dynamic` 变体走同一条编译路径，求解层不按变体分支。
 - 断路器不是原语，由「理想开关 + 小电阻 + 并联小电容」组合而成。组合发生在 core 之上的关卡/编辑层，core 只认原语，并接受「按开关句柄开合」的编辑。
 - 理想开关是线性元件，电阻随开合状态改变。它只改变系数、不改变稀疏模式，因此开合只需要重做数值分解（见「失效与重建」）。
@@ -149,18 +149,18 @@ type Entry<T> =
 
 ### 线性元件契约
 
-线性元件不进界面：它在编译层声明自己引入的未知量与方程，在数值层把方程装进 $\mathbf K$、$\mathbf C$、$\mathbf E$。它向 core 提供四件事：
+线性元件不进界面：它在编译层声明自己引入的未知量，在结构化规划时生成方程，在数值层把方程装进 $\mathbf K$、$\mathbf C$、$\mathbf E$。它向 core 提供四件事：
 
-- **声明**：单通道的一份清单——完整展开的端子表（含哪些端子可悬空）、参与哪些通道、未知量（支路/端口电流与状态量）、本元件贡献的方程行（元件方程或源约束）、外部激励槽、参数元数据，以及用于结构检查的零阻抗边与理想电压源边。
-- **结构计划**：把清单编译成装配计划——每条 K/C/E 系数的位置、支路电流在 KCL 行里的贡献、激励列。只依赖拓扑与填出的声明，与数值无关，结构不变时可以跨数值分解、跨步复用。
+- **声明**：单通道的一份清单——完整展开的端子表（含哪些端子可悬空）、参与哪些通道、未知量与状态量的条数、参数元数据、开关标记。
+- **结构计划**：生成这个元件的线性方程，并把它们编译成装配计划——每条 K/C/E 系数的位置、支路电流在 KCL 行里的贡献、电压定义边（供结构检查）、E 的源槽。只依赖拓扑与填出的声明，与数值无关，结构不变时可以跨数值分解、跨步复用。
 - **数值系数**：按 R、L、C、$\Delta t$、积分格式、$\omega$ 与开关状态，把数值写进计划里的 K/C 位置。
-- **激励值**：独立源在每步给出 $s(t)$；被动元件没有这一项。
+- **激励值**：含源槽的元件在每步给出 $s(t)$；被动元件没有这一项。
 
 清单只描述单通道的一份。无源元件的 `channels` 是两个通道，编译层按通道各复制一份槽位与计划；独立源只声明一个通道。每个通道上，元件新增的未知量数等于它新增的方程数。
 
 ### 线性元件的统一定义
 
-与器件同构：一个 tagged union、一个对象安全的 `LinearElementOp`、一份由实例填写的 `ElementSpec`。`ElementData` 只做「线性 / 器件」的二分，动态变体在各自 union 内部。接口不照搬 `DeviceOp` 的 `sources`/`residual`：线性元件不参与界面 Newton，它的方程由 `compile_plan` 变成 K/C/E 的计划，再由 `fill_coefficients` 填数值。
+与器件同构：一个 tagged union、一个对象安全的 `LinearElementOp`、一份由实例填写的 `ElementSpec`。`ElementData` 只做「线性 / 器件」的二分，动态变体在各自 union 内部。接口不照搬 `DeviceOp` 的 `sources`/`residual`：线性元件不参与界面 Newton，它的方程由 `compile_plan` 变成 K/C/E 的计划，再由 `fill_coefficients` 填数值。接口只有四类动作——声明条数、生成方程、填数值、采样激励；`equations`/`excitations`/`checkEdges` 没有各自的声明方法，它们都是 `compile_plan` 生成方程时的副产物。`excitation` 默认为空，被动元件不必覆盖；`clone_box` 只是对象复制的样板。
 
 ```
 type LinearElement =
@@ -168,7 +168,7 @@ type LinearElement =
     | Capacitor        { C }
     | ResistorNetwork  { R }
     | CapacitorNetwork { C }
-    | MutualNetwork    { l0, L0 }
+    | MutualNetwork    { l0, L0 }       # 构造时完成 L0 消元
     | IdealSwitch      { R_on, R_off }
     | VoltageSource    { channel, e(t) }
     | CurrentSource    { channel, j(t) }
@@ -185,7 +185,7 @@ interface LinearElementOp {
 
 `clone_box` 是对象安全的克隆（`Clone` 本身不能用于 `dyn`）。动态变体的存档限制见「网表」。
 
-`ElementSpec` 的字段：
+`ElementSpec` 只描述「这个元件有几个端子、在哪些通道、多少条未知量/状态、参数是什么」：
 
 ```
 ElementSpec = {
@@ -193,44 +193,41 @@ ElementSpec = {
   terminals: [TerminalSpec],     # 完整展开；位置即端子序号
   channels:  ChannelMask,        # 直流 | 交流 | 两者
   params:    [ParamMeta],        # (name, Type, bounds)：校验与表单，不存值
-  unknowns:  [Unknown],          # 每通道一份：(name, 初值规则)
-  states:    [StateSpec],        # 每通道一份：(name, 初值规则)
-  equations: [EquationSpec],     # 每通道一份：(name, 元件方程|源约束)
-  excitations: [ExcitationSpec], # 每槽：(name, 通道, 电压|电流)
-  checkEdges: [Edge],            # (正端, 参考端, 零阻抗|理想电压源)
+  unknowns:  u32,                # 每通道支路/端口电流条数
+  states:    u32,                # 每通道状态量条数（互感网络）
   switch:    bool,               # 是否可开合；开合只改数值
 }
 ```
 
-`unknowns` 与 `states` 的条数之和必须等于 `equations` 的条数；每个通道的标量域（直流为实数、交流为复数）里，一条未知量对一条方程，不按实/复再拆。`checkEdges` 只给结构检查用，不进入装配：电阻 $R=0$ 给一条零阻抗边，理想电压源给一条电压源边，普通元件为空；动态元件由实现自行声明，core 不需要知道它是什么元件。
+`unknowns + states` 就是每通道的方程条数：每个未知量/状态各生成一条方程，不在这里逐条列出。方程、激励槽与检查边都由 `compile_plan` 生成：它写线性方程时顺带记下哪些行是零阻抗边或理想电压源边、哪些列是 E 的源槽。于是 `ElementSpec` 里没有 `equations`、`excitations`、`checkEdges` 三张表，core 也不需要知道每条方程是什么形式。
 
-填写约定与 `fill_device_spec` 相同：进入时 `spec` 内容未定义，实现先 `spec.clear()`，再按固定顺序 push；`spec` 是跨元件、跨编译复用的暂存，容量增长一次后不再分配。`fill` 是纯函数，只读 `self`，不读网表、不取时间；检查由 `check` 拿填好的清单统一做（参数范围、容量上限、`unknowns`/`states` 条数 = `equations` 条数、端子能否悬空）。`fill` 只做容量防御：会决定清单长度的参数超限时不展开，置溢出标记，避免先把暂存撑大。
+填写约定与 `fill_device_spec` 相同：进入时 `spec` 内容未定义，实现先 `spec.clear()`，再按固定顺序 push；`spec` 是跨元件复用的暂存，容量增长一次后不再分配。`fill` 是纯函数，只读 `self`，不读网表、不取时间；检查由 `check` 拿填好的清单统一做（参数范围、容量上限、端子能否悬空）。`fill` 只做容量防御：会决定条数的参数超限时不展开，置溢出标记，避免先把暂存撑大。
 
-只有电阻-互感网络需要额外的结构分析：它在 `fill` 里用 `spec` 的暂存对 $\mathbf L_0$ 做消元，结果决定状态量与方程条数（见「静态元件分析」）；消元得到的系数模板随该元件的计划保存，`fill_coefficients` 只按 $l_0$ 与 $\mathbf L_0$ 填数值。电阻网络、电容网络、单端口元件的条数都是常数。
+初始值统一取零，不在声明里带初值规则；互感网络的磁通状态也从零开始。电阻-互感网络在构造时完成静态分析（见「静态元件分析」），`fill_element_spec` 只读它算好的状态条数；`compile_plan` 直接消费分析结果生成方程，`fill` 里不做线性代数。
 
 **计划与系数。**
 
 编译层分两遍用同一份暂存：
 
-1. 第一遍按 `ElementId` 对每个元件 `fill` 一次，只读端子数与各条数，给未知量、状态、方程行、激励槽编号；
-2. 第二遍再 `fill` 一次，随即对每个参与的通道调用 `compile_plan`，把清单变成 `ElementPlan`。计划记录 K/C/E 的位置（含支路电流在 KCL 行里的 $\pm1$ 与激励列），并持有该元件在块内的局部—全局映射。声明用完即弃，只留下计划。
+1. 第一遍按 `ElementId` 对每个元件 `fill` 一次，只读端子数与各条数，给未知量、状态、方程行编号；
+2. 第二遍再 `fill` 一次，随即对每个参与的通道调用 `compile_plan`。它在给定的行/列槽位上直接生成这个元件的线性方程，并把 K/C/E 的位置、电压定义边的标记与 E 的源槽写进 `ElementPlan`；声明用完即弃，只留下计划。
 
-`PlanCtx` 给出该元件在块内的端子节点电压槽、电流/状态槽、方程行槽、激励列与通道；`StampCtx` 再给出 $\Delta t$、格式、$\omega$ 与开关状态。`compile_plan` 只依赖拓扑与填出的声明，换 $\Delta t$、格式、$\omega$ 时不重做。`fill_coefficients` 在数值分解时调用，按参数与当前积分格式把数值写进计划的 K/C 位置；E 的系数（0/$\pm1$）在计划阶段就定下。`excitation(t)` 每步只对独立源调用一次，值进入该通道的 $s$ 向量，再由 $\mathbf E s$ 进入右端；被动元件的实现为空。激励值按声明的通道写成该通道的标量（直流实数、交流复数）。动态变体的调用次数与内置变体相同：虚调用发生在每次计划/系数遍历与每步的激励采样，不在逐未知量处。
+`PlanCtx` 给出该元件在块内的端子节点电压槽、电流/状态槽、方程行槽、通道与一个源槽分配器；`StampCtx` 再给出 $\Delta t$、格式、$\omega$ 与开关状态。`compile_plan` 只依赖拓扑与填出的声明，换 $\Delta t$、格式、$\omega$ 时不重做。`fill_coefficients` 在数值分解时调用，按参数与当前积分格式把数值写进计划的 K/C 位置；E 的系数（0/$\pm1$）在计划阶段就定下。`excitation(t)` 每步只对含源槽的元件调用，值写进计划拿到的 $s$ 槽；被动元件的实现为空。激励值按该槽的通道写成标量（直流实数、交流复数）。动态变体的调用次数与内置变体相同：虚调用发生在每次计划/系数遍历与每步的激励采样，不在逐未知量处。
 
-各变体的清单如下（$n$ 为端口数；无源元件的清单——未知量、状态、方程——在两个通道各复制一份）：
+各变体的条数如下（$n$ 为端口数；每个未知量/状态各生成一条方程，无源元件的清单在两个通道各复制一份）：
 
-| 变体 | 端子 | 每通道未知量 | 每通道方程 | 通道 |
+| 变体 | 端子 | 每通道未知量 | 每通道状态 | 通道 |
 |:--|:--|:--|:--|:--|
-| `Resistor` | 2 | 1 电流 | 1：$u_a-u_b=Ri$ | 两通道 |
-| `Capacitor` | 2 | 1 电流 | 1：$i=C\,\mathrm d(u_a-u_b)/\mathrm dt$ | 两通道 |
-| `ResistorNetwork` | $n+1$ | $n$ 电流 | $n$：$\vec u=\mathbf R\vec i$ | 两通道 |
-| `CapacitorNetwork` | $n+1$ | $n$ 电流 | $n$：$\vec i=\mathbf C\dot{\vec u}$ | 两通道 |
-| `MutualNetwork` | $2n$ | $n$ 电流 + $\mathrm{rnk}(\mathbf L)$ 状态 | $n+\mathrm{rnk}(\mathbf L)$：电压约束与状态方程 | 两通道 |
-| `IdealSwitch` | 2 | 1 电流 | 1：$u_a-u_b=Ri$，$R$ 取 $R_{\rm on/off}$ | 两通道 |
-| `VoltageSource` | 2 | 1 电流 | 1 源约束：$u_a-u_b=e(t)$ | 参数指定一个 |
-| `CurrentSource` | 2 | 1 电流 | 1 源约束：$i=j(t)$ | 参数指定一个 |
+| `Resistor` | 2 | 1 电流 | 0 | 两通道 |
+| `Capacitor` | 2 | 1 电流 | 0 | 两通道 |
+| `ResistorNetwork` | $n+1$ | $n$ 电流 | 0 | 两通道 |
+| `CapacitorNetwork` | $n+1$ | $n$ 电流 | 0 | 两通道 |
+| `MutualNetwork` | $2n$ | $n$ 电流 | 额外状态量（构造分析给出；$\mathbf L$ 可逆时为 0） | 两通道 |
+| `IdealSwitch` | 2 | 1 电流 | 0 | 两通道 |
+| `VoltageSource` | 2 | 1 电流 | 0 | 参数指定一个 |
+| `CurrentSource` | 2 | 1 电流 | 0 | 参数指定一个 |
 
-`MutualNetwork` 的 $n+\mathrm{rnk}(\mathbf L)$ 条方程是 $(n-\mathrm{rnk})$ 条电压约束加 $\mathrm{rnk}$ 条状态-电压方程、$\mathrm{rnk}$ 条状态-电流约束（见 `simulation.md` 的「电阻-互感网络」）。`IdealSwitch` 的 `switch` 为真，开合只改 `fill_coefficients` 读到的 $R$，不改计划。
+`MutualNetwork` 的状态数与方程模板由构造函数里的消元得到（见「静态元件分析」）；`IdealSwitch` 的 `switch` 为真，开合只改 `fill_coefficients` 读到的 $R$，不改计划。
 
 **扩展。**
 
@@ -241,10 +238,10 @@ ElementSpec = {
 **新增一个线性元件。**
 
 1. 内置变体加一个 `LinearElement` 变体（参数内联），外部类型直接实现 `LinearElementOp`；
-2. 实现 `fill_element_spec`：端子、通道、未知量、状态、方程、激励、检查边、参数元数据，顺序固定且只依赖参数；
-3. 实现 `compile_plan` 与 `fill_coefficients`，把方程的位置与数值分开给出；独立源再实现 `excitation`；
+2. 实现 `fill_element_spec`：端子、通道、未知量/状态条数、参数元数据、开关标记，顺序固定且只依赖参数；
+3. 实现 `compile_plan`：生成线性方程，标出电压定义边与 E 源槽；再实现 `fill_coefficients` 与 `excitation`；
 4. 内置变体在 `LinearElement` 的 match 里接上——漏接一个变体编译不过；外部类型用 `Dynamic` 包起来；
-5. 补单测：`unknowns = equations`、端子数、计划位置与数值、独立源值、`clone_box`，以及 $R=0$ 之类的检查边。
+5. 补单测：计划行数 = `unknowns + states`、端子数、计划位置与数值、检查边/源槽、独立源值、`clone_box`，以及 $R=0$ 之类的边。
 
 求解层、界面层、步进层都不用改：它们只认计划、系数向量与 `ElementData` 的顶层分类。
 
@@ -408,13 +405,13 @@ type World = {
 
 ### 结构检查
 
-- 方阵性：每个元件「新增未知量 = 新增方程」按声明核对。线性元件比较 `unknowns`/`states` 的条数与 `equations` 的条数；器件由声明保证，残差条数的一致性由调试断言与单测核对。内置变体由构造保证，动态变体在运行期核对。
-- 理想电压源回路与零阻抗回路：边来自线性元件的 `checkEdges`（零阻抗边、理想电压源边）与器件源槽里的恒压源槽；在「零阻抗边 + 电压源边」构成的图上找环，报错并给出环上的元件。两台不带定子电阻/电抗的发电机并接同一母线就属于这种情况。
+- 方阵性：每个元件「新增未知量 = 新增方程」按声明与计划核对。线性元件在 `check` 生成的临时计划里比较行数与 `unknowns + states`；器件由声明保证，残差条数的一致性由调试断言与单测核对。内置变体由构造保证，动态变体在运行期核对。
+- 理想电压源回路与零阻抗回路：边来自各元件 `compile_plan` 写进计划的电压定义边，以及器件源槽里的恒压源槽；`check` 为拿这些边会生成一份临时计划（编号用临时槽位），用完丢弃，`finish_edits` 正式重建时再生成一次。在「零阻抗边 + 电压源边」构成的图上找环，报错并给出环上的元件。两台不带定子电阻/电抗的发电机并接同一母线就属于这种情况。
 - 端子与索引：端子个数与声明一致（线性元件取 `fill_element_spec`、器件取 `fill_device_spec` 填出的端子表，并检查各维在容量上限以内）、端子引用的节点存在、`Node.terminals` 与 `Element.terminals` 双向一致、可悬空端子之外不得取 `null`；句柄代数有效、参数在各自的 `params` 声明范围内。这类基本检查一律汇总成诊断列表而不是遇错即停，便于上层一次性高亮所有问题。
 
 ### 静态元件分析
 
-只对电阻-互感网络做。参数以 $l_0$ 与 $\mathbf L_0$ 的形式输入（$\mathbf L = l_0\mathbf L_0$），消元只对 $\mathbf L_0$ 做，避免浮点误差混进变比这类整数关系。该分析在 `MutualNetwork::fill_element_spec` 里完成（用 `ElementSpec` 的暂存），所以它的声明条数不是常数；`compile_plan` 再消费分析结果。消元结果给出该网络的「未知量与方程清单」：
+只对电阻-互感网络做。参数以 $l_0$ 与 $\mathbf L_0$ 的形式输入（$\mathbf L = l_0\mathbf L_0$），消元只对 $\mathbf L_0$ 做，避免浮点误差混进变比这类整数关系。该分析在 `MutualNetwork` 的构造函数里完成（用稠密消元），结果（状态条数、方程模板）保存在元件里；`fill_element_spec` 只读条数，`compile_plan` 直接消费模板，构造与检查都不再重做消元。反序列化或直接替换数据时也走同一构造函数（或把分析结果一并存下），保证声明与计划一致。消元结果给出该网络的「未知量与方程清单」：
 
 - 秩亏部分每行给一条电压约束；
 - 满秩部分每行给一个状态量与一条状态-电压方程、一条状态-电流约束；
@@ -425,8 +422,8 @@ type World = {
 ### 编号、装配计划与跳空
 
 - 每块内按「节点电压、支路电流、状态」编号未知量，按「KCL 行、元件方程行、源约束行」编号方程。符号排序只做块内重排，不改变这种逻辑分段。
-- 线性元件的计划由 `compile_plan` 生成：把每个元件的每条方程编译成「往 K 的哪些位置、C 的哪些位置写哪些系数，往 E 的哪一列写 0/$\pm1$」。计划只依赖拓扑与填出的声明，与数值无关。数值由 `fill_coefficients` 按 $\Delta t$、$\omega$、格式与开关状态填入，所以换格式、换步长只重跑系数填充，不重新生成计划。
-- 源槽与测量来自器件填出的 `DeviceSpec`（「器件的统一定义」），在编译层解析成 $\mathbf B$ 的具体列与 $H_y$ 的具体行（复数量解析成相邻两行）。
+- 线性元件的计划由 `compile_plan` 生成：把每个元件的每条方程编译成「往 K 的哪些位置、C 的哪些位置写哪些系数，往 E 的哪一列写 0/$\pm1$」，同时分配 E 的源槽并标记电压定义边。计划只依赖拓扑与填出的声明，与数值无关。数值由 `fill_coefficients` 按 $\Delta t$、$\omega$、格式与开关状态填入，所以换格式、换步长只重跑系数填充，不重新生成计划。
+- 源槽来自两处：线性元件在 `compile_plan` 里分配的 E 槽，与器件 `DeviceSpec` 的源槽；测量只来自 `DeviceSpec`。两者都在编译层解析成具体列/行（复数量解析成相邻两行）。
 - **跳空判据是结构性的**：某块上不存在任何源槽（独立源或器件源）、也没有任何测量引用它，且该通道初值为零，则该块恒为零，不装配、不分解、不占槽位。纯交流岛没有直流源槽（发电机的内电势只有交流通道的源槽），直流块被跳过；纯直流线路的交流块同理。按「有没有源槽、有没有测量」而不是「源值是否为零」判断，是为了不在源值穿过零时改变语义；代价只是少数恒零块仍被装配。跳空只在拓扑层决定，因此不会在步进中变化。
 
 ### 失效与重建
@@ -440,7 +437,7 @@ type World = {
 | $\omega$ | | | 只交流块 | 只交流块 |
 | 独立源值、器件设定值 | | | | |
 
-开关以外的各行与 `simulation.md` 的重分解表一致；开关一行是该表的细化：只要稀疏模式不变，符号分解可以复用。互感网络的 $\mathbf L$ 改动若改变 $\mathbf L_0$ 的零模式或秩，状态选择与方程条数随之改变，属于结构级；只缩放 $l_0$ 或保持零模式与秩的改动仍是数值级。线性元件与器件的参数变化按声明输出分级：`fill_element_spec` / `fill_device_spec` 给出的端子、未知量、方程、激励槽都不变时是数值级，任何一项变了按结构级；端子数变了只能删掉重加。动态变体也按同一规则判定，core 不查具体类型。所有失效都由运行层记成 `dirty` 等级（结构 / 数值 / 右端 / 无），在下一步开始前统一重建，步进代码里没有零散的重建调用。
+开关以外的各行与 `simulation.md` 的重分解表一致；开关一行是该表的细化：只要稀疏模式不变，符号分解可以复用。互感网络的 $\mathbf L$ 改动若改变 $\mathbf L_0$ 的零模式或秩，构造出的状态选择与方程条数随之改变，属于结构级；只缩放 $l_0$ 或保持零模式与秩的改动仍是数值级。线性元件与器件的参数变化按声明输出分级：`fill_element_spec` / `fill_device_spec` 给出的端子、通道、未知量/状态条数、开关标记都不变时是数值级，任何一项变了按结构级；端子数变了只能删掉重加。动态变体也按同一规则判定，core 不查具体类型。所有失效都由运行层记成 `dirty` 等级（结构 / 数值 / 右端 / 无），在下一步开始前统一重建，步进代码里没有零散的重建调用。
 
 ### 右端的仿射分解
 
@@ -471,7 +468,7 @@ $$\vec b = \vec b_0 + \mathbf B\vec z, \qquad \vec b_0 = \mathbf C\vec x_n + \ma
 
 - $\vec x = 0$、$\vec u = 0$、$\vec z = 0$、$t = 0$、$\varphi = 0$；$\omega$ 取配置里的额定参考频率；开关取网表声明的初始状态。
 - 元件与器件都没有「上一步」，所以残差里引用上一步的项按零处理，第一步的 $\vec b_0$ 就是零，$\vec x_0 = 0$。
-- 「物理初值 → 直/交两通道初值」的分配规则还没有在仿真文档里定下来（它决定衰减直流分量是否真的出现）。架构上把这件事留成一个可替换的初始化策略：输入是物理初值与选定的工作点，输出是两通道的 $\vec x$ 与 $\vec u$；默认实现是全零，不动其他层。$\vec u$ 各槽的初值规则由器件的 `DeviceSpec` 声明，$\vec x$ 中线性元件的状态初值由 `ElementSpec.states` 声明（「线性元件的统一定义」「器件的统一定义」），策略只决定通道分配。
+- 「物理初值 → 直/交两通道初值」的分配规则还没有在仿真文档里定下来（它决定衰减直流分量是否真的出现）。架构上把这件事留成一个可替换的初始化策略：输入是物理初值与选定的工作点，输出是两通道的 $\vec x$ 与 $\vec u$；默认实现是全零，不动其他层。$\vec u$ 各槽的初值规则由器件的 `DeviceSpec` 声明，线性元件的状态初值默认为零（「线性元件的统一定义」「器件的统一定义」），策略只决定通道分配。
 - 初始化必须在编译完成之后、第一步之前执行：跳空判据（「编号、装配计划与跳空」）要读通道初值，初值非零的通道不能被跳过。
 
 
@@ -774,7 +771,7 @@ core/
     linear/      线性元件：LinearElement、LinearElementOp、声明与计划
       spec        ElementSpec、fill_element_spec、compile_plan、系数填充
       passive     电阻、电容、电阻/电容网络
-      mutual      电阻-互感网络与 L 静态分析
+      mutual      电阻-互感网络与构造时的 L 静态分析
       switch      理想开关
       source      独立源
     device/     器件：Device 变体、DeviceOp 接口与求值
@@ -805,13 +802,13 @@ core/
   api/          对外入口：编辑收参、布局与快照导出（薄层）
 ```
 
-依赖方向：`ids`、`field`、`linalg` 是底座；`model` 依赖 `ids` 与 `linalg`（互感网络的静态分析要用稠密消元）；`compile` 依赖 `model` 与 `linalg`；`solve`、`interface`、`run` 依次向上；`world` 依赖 `model`、`compile`、`solve`、`interface`、`run`，把它们拼成一个对象；`api` 依赖 `world`，只做收参与导出。`field` 不向上泄漏，界面层与快照层只看见实标量。
+依赖方向：`ids`、`field`、`linalg` 是底座；`model` 依赖 `ids` 与 `linalg`（互感网络的构造函数要用稠密消元）；`compile` 依赖 `model` 与 `linalg`；`solve`、`interface`、`run` 依次向上；`world` 依赖 `model`、`compile`、`solve`、`interface`、`run`，把它们拼成一个对象；`api` 依赖 `world`，只做收参与导出。`field` 不向上泄漏，界面层与快照层只看见实标量。
 
 ## 不变量与测试
 
 架构层面必须守住的不变量（都可测试）：
 
-- 每块的未知量数 = 方程数；线性元件每个通道的 `unknowns`/`states` 条数 = `equations` 条数；每器件残差条数 = 其填出的声明算出的未知量维数（「器件的统一定义」，调试断言与单测检查）。
+- 每块的未知量数 = 方程数；线性元件每个通道的 `unknowns + states` 条数 = 计划生成的行数（`check`/调试断言）；每器件残差条数 = 其填出的声明算出的未知量维数（「器件的统一定义」，调试断言与单测检查）。
 - `ElementData` 顶层只有 `Linear` 与 `Device` 两支。`LinearElement` 与 `Device` 的每个内置变体都接到各自 trait 的分派上（穷举匹配），`Dynamic` 变体转发；声明与求值一致：器件的源槽维数 = $\vec z$ 维数、测量项数 = $\vec y$ 项数、残差条数 = $\vec u$ 维数，线性元件的计划位置/系数与声明一致。动态变体的这些一致性只能在运行期与单测检查。
 - 动态变体（`Dynamic(Box<dyn ...>)`）对象安全、可 `clone_box`、确定性；含动态变体的网表不能按纯数据序列化/存档，除非上层提供「类型 id + 参数 + 工厂」的重建路径（「网表」）。
 - 相数无关：core 内没有全局相数常量，网络层没有按相分支；端子数与 $n_u$、$n_z$、$n_y$ 只从各元件填出的声明推出。取同一器件的 $n=1$ 与 $n=3$ 各跑一遍，$n=3$ 的轨迹与把三相写死的参考器件实现逐位一致；改相数通常改变端子数，会被 `modify_element` 拒绝，只能删掉重加。
