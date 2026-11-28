@@ -21,7 +21,7 @@
 | 编译层 `compile` | 岛与参考点、未知量编号、装配计划、符号分解 | 拓扑变化 |
 | 数值层 `solve` | $K$、$C$、$E$、$B$ 的系数，数值 LU，测量灵敏度 $H_y$ | R、L、C、$\Delta t$、$\omega$、积分格式变化 |
 | 运行层 `run` | $\vec x$、$\vec u$、$\vec z$、$t$、$\varphi$、$\omega$、开关状态、事件游标 | 每步 |
-| 边界层 `api` | 指令、快照、诊断 | 每帧 |
+| 边界层 `api` | 指令、布局、快照、诊断 | 每帧 |
 
 界面（非线性耦合，第 6 节）贯穿运行层与数值层，但它只读写运行层状态和数值层的小矩阵，不向下修改编译产物。
 
@@ -192,6 +192,16 @@ $$\vec b = \vec b_0 + \mathbf B\vec z, \qquad \vec b_0 = \mathbf C\vec x_n + \ma
 
 直流通道是交流通道取 $\omega = 0$、限制在实数域的同构系统，系数是实数（$2L/\Delta t$、$2C/\Delta t$、$R$）。装配、分解、回代都按同一个「标量域」抽象各实例化一次；界面层不看通道，只用实向量（见 6.1）。
 
+### 5.10 初值与清零
+
+`load` 之后与 `reset` 之后，运行层按同一套规则初始化：
+
+- $\vec x = 0$、$\vec u = 0$、$\vec z = 0$、$t = 0$、$\varphi = 0$；$\omega$ 取配置里的额定参考频率；开关取网表声明的初始状态。
+- 元件与器件都没有「上一步」，所以残差里引用上一步的项按零处理，第一步的 $\vec b_0$ 就是零，$\vec x_0 = 0$。
+- 「物理初值 → 直/交两通道初值」的分配规则还没有在仿真文档里定下来（它决定衰减直流分量是否真的出现）。架构上把这件事留成一个可替换的初始化策略：输入是物理初值与选定的工作点，输出是两通道的 $\vec x$ 与 $\vec u$；默认实现是全零，不动其他层。
+- 初始化必须在编译完成之后、第一步之前执行：跳空判据（5.5）要读通道初值，初值非零的通道不能被跳过。
+
+
 ## 6. 界面
 
 ### 6.1 三个实向量
@@ -306,12 +316,120 @@ function advance(until):
 - 事件之后的一段时间切隐式欧拉（梯形法在突变与刚性问题上的非物理振荡），期满切回梯形法；切换点重做一次数值分解。界面状态方程的离散格式跟 $\mathbf K$ 用同一个枚举，所以换格式只改残差与系数，不涉及编号。
 - 参考频率每固定仿真时长（或步数）更新一次，取各器件上报频率的平均；只改 $\omega$，$\varphi$ 与其他量都不动，交流块重做数值分解。$\Delta t$ 与 $\omega$ 的更新节奏分开，避免两者互相触发重分解。
 
-## 9. 边界与快照
+## 9. 对外 API
 
-- 指令：装载网表、编辑（增删元件/改参数/改接线）、开合开关、改独立源、改器件设定值、推进到某时刻、取快照。每条指令只声明自己的失效等级，运行层记 `dirty`，不立即重建。
-- `Advance` 内部只推进时间，不产生快照；加速仿真时由上层按显示帧率显式取「最新快照」，与仿真步长解耦。
-- 快照是只读的派生结构，SoA typed array、缓冲区复用、不分配：节点电压（直流量、交流实/虚部）、支路电流、开关状态、器件量（P、Q、$U_d$、$I_d$、$\alpha$、$\Omega$、$\delta$……）、时间、步号、诊断摘要。core 只给物理量与句柄，不给布局、配色和文字（见 `implementations.md` 的「界面渲染」）。
-- 采集器（曲线面板用）是按需登记的：每步把选定槽位的值写进环形缓冲，不登记就不产生开销。
+对外接口是一组同步函数，形状是「装载 → 编辑 → 推进 → 取快照」；没有回调、没有异步句柄、不抛异常。上层只碰这些入口与句柄，不接触内部类型。
+
+### 9.1 约定
+
+- **单线程独占**：core 不是线程安全的，也不需要——它在 wasm worker 里独占一个实例，所有调用顺序发生。
+- **同步、无回调**：调用返回即完成，没有 observer 与异步句柄。
+- **事务性**：`load` 与 `apply` 要么整体生效、要么整体不生效；失败时模型、仿真状态与 `topoEpoch` 都不动，错误以诊断返回。
+- **确定性**：相同 (配置, 网表, 指令序列) 得到逐位相同的结果。实现内部不得依赖哈希遍历顺序或分配地址，编译产物按句柄排序。
+- **时间由调用者驱动**：`t` 只被 `advance` / `step` 推进，core 不读墙壁时钟；加速仿真就是一次 `advance` 走很长一段。
+- **句柄带代数**：删除对象或 `load` 之后旧句柄失效，再用它返回诊断，而不是静默改指到新对象。
+
+一次典型调用：
+
+```
+core ← Core::new(config)
+core.load(netlist)                        # 编译 + 首次分解
+core.advance_for(10ms); core.snapshot()
+core.apply(Operate(breaker, 合闸))        # 只置脏，不立即重分解
+core.advance_for(20ms)                    # 下一步开头统一重建
+```
+
+### 9.2 生命周期
+
+```
+Core::new(config)           → Core
+core.check(netlist)         → Diagnostics                  # 只校验，不装载
+core.load(netlist)          → Result<ModelInfo, Diagnostics>
+core.netlist()              → Netlist                      # 读回，供存档/序列化
+core.reset()                → ()
+core.state()                → StateInfo
+core.export_state()         → StateBlob
+core.import_state(blob)     → Result<(), Diagnostics>
+```
+
+- `config` 只含仿真参数：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、隐式欧拉窗口、$\omega$ 更新间隔、$H$ 的存储模式、事件表容量。不含墙钟、随机种子或线程数。
+- `check` 与 `load` 走同一段编译流水线（第 5 节），编辑器拿它做「检查」按钮；`check` 不改任何状态。
+- `load` 全量替换网表，成功后旧句柄全部失效，`ModelInfo` 带回新句柄清单与 `topoEpoch`。
+- `reset` 把仿真状态归零（$t$、$\vec x$、$\vec u$、事件表），`Compiled` 与 `Numeric` 保留。
+- `StateInfo` 是只读摘要：$t$、$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、步数/被拒步数/重分解次数。
+- `export_state` / `import_state` 供存档与回归：blob 带格式版本与 `topoEpoch`，不匹配就拒绝，不做静默迁移。
+
+### 9.3 编辑与指令
+
+```
+core.apply(command) → Result<ApplyResult, Diagnostics>
+
+Command = Edit(EditBatch)
+        | Operate(switch, 合闸 | 分闸)
+        | SetSourceValue(source, Value)
+        | SetControl(device, ControlSet)
+        | Schedule(at, Command)              # 到点才生效
+```
+
+- `EditBatch` 是一批原子的编辑操作，新对象用批内局部句柄引用，已有对象用全局句柄：增删节点/元件/器件、改参数、改接线、改端口通道。全部成功才生效，返回「局部句柄 → 全局句柄」的映射与新的 `topoEpoch`；失败时一条都不生效，诊断带操作序号。
+- `Value` 是 `实数 | 复数`，合法形式由源槽的通道决定（直流通道只接受实数）。
+- 编辑的保留规则：只改参数时能保留的状态一律保留（按句柄 + 槽位对齐）；被删对象的状态丢弃，引用它的测量与源槽随编译产物一起消失；新增对象从零初值开始（见 5.10）。改接线、增删对象把结构置脏；改 R、L、C 把数值置脏；开合开关按 5.6 只把数值置脏。
+- `Schedule` 把一条指令挂到未来时刻，用于故障投切、联锁动作；时间到点在 `advance` 内部执行，与手工调用 `apply` 走同一个入口，因此失效语义完全一致。
+
+### 9.4 推进
+
+```
+core.advance(until)   → Result<StepReport, Diagnostics>   # 推进到绝对时刻
+core.advance_for(dt)  → Result<StepReport, Diagnostics>   # 相对推进
+core.step()           → Result<StepReport, Diagnostics>   # 只走一步
+```
+
+`StepReport` = { $t$, $\Delta t$, 步数, 被拒步数, 当前格式, 警告 }。`advance` 内部就是第 7 节的循环，不产生快照、不拷贝历史（除非登记了采集器）。被拒步只计数不报错；只有「重试到底仍不收敛」或「出现非有限值」才返回诊断，此时状态停在最后一个被接受的刻。`step` 给单步调试、事件前精确定位与测试用，语义与 `advance` 内部的一刻完全相同。
+
+### 9.5 快照与布局
+
+```
+core.layout()   → Layout     # 句柄 → SoA 下标，topoEpoch 不变时不变
+core.snapshot() → Snapshot   # 只读视图，无副作用
+```
+
+`Layout` 给出所有槽位：节点 → 电压下标、支路 → 电流下标、器件 → 各量的下标、开关 → 状态下标。它随编译产物更新，界面只在 `topoEpoch` 变化时重取一次。句柄是稀疏的（编辑器删过东西），所以必须经 `Layout` 才能读写快照数组。
+
+`Snapshot` 是 SoA 结构，数组按 `Layout` 的下标稠密排列，跳过的通道填零：
+
+| 段 | 内容 |
+|:--|:--|
+| `meta` | $t$、步号、`topoEpoch`、当前格式 |
+| `nodes` | $U_{\rm dc}$、$U_{\rm ac}$ 的实部/虚部 |
+| `branches` | $I_{\rm dc}$、$I_{\rm ac}$ 的实部/虚部 |
+| `switches` | 合/分 |
+| `devices` | 器件电气量：$P$、$Q$、$U_d$、$I_d$、$\alpha$、$\Omega$、$\delta$ 等，列由器件类型声明 |
+| `warnings` | 本刻产生的告警（限幅到底、近奇异等） |
+
+快照只给原始电气量与句柄，不给派生视觉量（模值、潮流方向、越限颜色）——那些由上层用 `Layout` 与快照算，core 不关心相机与配色。缓冲复用：`snapshot()` 的视图在下一次会改状态的调用（`advance`、`step`、`apply`、`load`、`reset`）之前有效；跨过这条线要自己拷贝，wasm 边界就是在这里做一次 typed array 拷贝。
+
+### 9.6 采集
+
+```
+core.set_recording(selection)   → Result<(), Diagnostics>
+core.take_records()             → Records
+```
+
+`selection` 是一组 (量, 句柄) 或 (器件量, 器件)。登记后每刻把值写进环形缓冲；`take_records` 拷出后继续采集。曲线面板、录像与回归比对都用它，core 自身不保存历史。
+
+### 9.7 诊断
+
+```
+Diagnostic = { severity, code, nodes[], elements[], devices[], message }
+```
+
+- `severity` 为错误 / 警告 / 提示。错误阻止装载或编辑；警告不阻止（例如限幅持续到底、某刻被拒后重试成功）。
+- 相关句柄供界面高亮；`message` 只作兜底，界面按 `code` 本地化，所以 code 是稳定的枚举而不是字符串拼出来的。
+- 编译期错误（5.3）、编辑错误与运行期告警共用这一个结构，上层只需要一套展示逻辑。
+
+### 9.8 wasm 边界
+
+`ccineud-wasm` 是这组入口的扁平化封装：网表与指令走 JSON（或等价的紧凑二进制），快照、布局与记录走 typed array，句柄是 (index, generation) 两个 `u32`。core 内部不出现 `JsValue`、`wasm_bindgen` 或任何平台类型；绑定层只做「参数解码、`Result` 拆成返回值与诊断侧信道、借用换成拷贝」，不加业务逻辑（见 `implementations.md`）。
 
 ## 10. 模块划分
 
@@ -347,7 +465,7 @@ core/
     controller  步长档位、退避、事件表
     loop        主循环、参考频率更新
   snapshot/     快照与采集器
-  api/          对外入口（薄层，只做转换）
+  api/          对外入口：指令收参、布局与快照导出（薄层）
 ```
 
 依赖方向：`ids`、`field`、`linalg` 是底座；`model` 只依赖 `ids`；`compile` 依赖 `model` 与 `linalg`；`solve`、`interface`、`run` 依次向上；`api` 依赖全部但不被依赖。`field` 不向上泄漏，界面层与快照层只看见实标量。
@@ -361,6 +479,7 @@ core/
 - 界面收敛后换流器的 $P_{\rm ac} + P_{\rm dc} + P_{\rm loss} = 0$（由构造保证，作为回归检查）。
 - 器件 Jacobian 与中心差分一致（器件级单元测试）。
 - 失效计数：只改源值不触发分解；$\omega$ 更新不碰直流块；改一个岛不分解其他岛。
+- 事务性：失败的 `apply` 不改模型也不推进 `topoEpoch`；失败的 `advance` 让状态停在最后一个被接受的刻。
 - 确定性重放：同一指令日志给出逐位相同的快照序列。
 
 对照测试用 `doc/experiments/` 下的 Python 参考实现（线性规模、耦合方式与交错迭代的对比），必要时同一电路在两处各跑一遍比对轨迹。
