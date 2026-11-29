@@ -1,0 +1,16 @@
+[package]
+name = "ccineud-core"
+description = "ccineud simulation core: netlist, compilation, linear solve and interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+# `rlib` for native tests/regression batches, `cdylib` for wasm,
+# `staticlib` for the native static library used by offline parameter sweeps.
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+
+[dev-dependencies]
