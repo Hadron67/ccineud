@@ -8,7 +8,7 @@
 
 ## 定位与约束
 
-`ccineud-ui` 是 main 与平台之间的薄层。它不知道电路、不知道快照、不知道游戏状态，也不知道「界面」长什么样；它把平台能力与文字渲染收成一组同步、显式、可测试的调用。
+`ccineud-ui` 是 main 与平台之间的薄层。它不知道电路、不知道快照、不知道游戏状态，也不知道「界面」长什么样；它把平台能力与文字渲染收成一组显式、可测试的调用。除了存档是「提交请求、经事件收结果」的异步形态（见「存档」），其余调用都是同步的。
 
 - **不是 UI 工具包。** 没有控件、界面布局、主题、焦点树、z 序、动画、菜单、对话框、弹窗、消息框、通知。所有这些都在 main 里，用本库的三角形与纹理画出来。
 - **文字是渲染原语，不是控件。** 字体解析、字形光栅化、图集、断行与对齐在本库；main 只给字体字节、文本、样式与位置。输入框、光标、选区、文本编辑与输入法候选窗仍不在本库（IME 只作为输入事件透传）。文字断行是排版，不是界面布局。
@@ -17,11 +17,11 @@
 - **显式资源。** 纹理用 `TextureId` 标识，显式创建、上传、销毁；没有自动回收、没有 GC、没有引用计数。
 - **帧内顺序即绘制顺序。** `Gfx` 不合批、不重排、不延迟提交；几何合批是 main 的事。`Text` 只把一次 `draw_batch` 内的字形按图集页合并，不改变调用顺序。
 - **错误返回，不 panic。** 可失败调用返回 `Result`；非法参数在 debug 构建断言，release 下忽略或返回错误。OOM 与后端不可恢复错误除外。
-- **单线程。** 全部公开调用都在创建窗口的线程上；后端内部可以有音频线程，但它只读写环形缓冲，不回调 main，不碰 main 的状态。
+- **单线程。** 全部公开调用都在创建窗口的线程上；后端内部可以有音频线程与存档 I/O 线程：音频线程只读写环形缓冲，I/O 线程只按序执行文件读写，两者都不回调 main、不碰 main 的状态，存档结果经本库的队列在帧边界交付。
 - **平台无关的公开 API。** 公开类型里没有 DOM、GL、winit、cpal 的类型；平台相关的 crate 只出现在 `backend` 内部，字体光栅器是跨平台的、放在 `text`；wasm 端只有 Rust 侧的导入声明，DOM/WebGL 代码在 TypeScript 侧。
 - **规模目标**：1920×1080、60 fps；单帧 draw 数在百量级，顶点上传在万级四边形量级。超过这个量级依靠 main 的分层缓存与 LOD，扩展点见「扩展点」。
 
-线程模型：main 的「处理输入 + 推进仿真 + 绘制」发生在同一个线程、同一帧里。core 的单步开销已足够小（见 `progress.md` 的性能数字），本库不提供跨线程渲染或 worker 抽象；如果将来把仿真放进 worker，那是 main 的跨线程通道问题，本库的 API 不变。
+线程模型：main 的「处理输入 + 推进仿真 + 绘制」发生在同一个线程、同一帧里。core 的单步开销已足够小（见 `progress.md` 的性能数字），本库不提供跨线程渲染或 worker 抽象；如果将来把仿真放进 worker，那是 main 的跨线程通道问题，本库的 API 不变。存档的 I/O 线程是内部实现细节：它不属于帧逻辑，只是把帧内提交的请求按序做完，再把结果交回队列。
 
 ## 分层
 
@@ -33,9 +33,9 @@
 | `text` | 字体解析、字形光栅化、图集、断行、对齐、文字绘制 | 图集按需增长，每帧提交 |
 | `input` | 事件类型与平台事件规范化 | 每帧 |
 | `audio` | PCM 环形缓冲、设备输出 | 每帧 |
-| `storage` | 键值 blob | 低频 |
-| `backend/native` | winit + GL + cpal + 文件系统 | 不出现于公开类型 |
-| `backend/web` | wasm 导入声明；`web/` 的 TypeScript 实现 DOM / WebGL2 / AudioWorklet / localStorage | 同上 |
+| `storage` | 异步键值 blob：请求队列、完成事件、键规则 | 低频 |
+| `backend/native` | winit + GL + cpal + 文件系统（存档 I/O 线程） | 不出现于公开类型 |
+| `backend/web` | wasm 导入声明；`web/` 的 TypeScript 实现 DOM / WebGL2 / AudioWorklet / IndexedDB | 同上 |
 | `backend/null` | 记录型空后端：内存存档、捕获绘制、注入事件 | 测试 |
 
 ```mermaid
@@ -45,7 +45,7 @@ flowchart TB
     driver --> services["服务<br/>window / gfx / text / input / audio / storage"]
     services --> native["backend/native<br/>winit + GL + cpal + fs"]
     services --> web["backend/web<br/>wasm 导入声明"]
-    web --> ts["web/ 的 TypeScript<br/>DOM / WebGL2 / AudioWorklet / localStorage"]
+    web --> ts["web/ 的 TypeScript<br/>DOM / WebGL2 / AudioWorklet / IndexedDB"]
     services --> null["backend/null<br/>记录绘制、内存存档、注入事件"]
 ```
 
@@ -57,7 +57,7 @@ flowchart TB
 |:--|:--|
 | 平台实例（组合根） | `Platform` |
 | 帧回调 | `FrameHandler::frame(&mut self, ctx: &mut FrameCtx<'_>) -> Flow` |
-| 一帧的上下文 | `FrameCtx`：事件切片、`time`、`dt` 与各服务 |
+| 一帧的上下文 | `FrameCtx`：输入事件与存档完成事件的切片、`time`、`dt` 与各服务 |
 | 窗口 | `Window` |
 | 渲染 | `Gfx` |
 | 文字渲染 | `Text`：字体、光栅化、图集、断行、绘制 |
@@ -72,7 +72,8 @@ flowchart TB
 | 绘制批次 | `Draw`：一段三角形 + 纹理 + 变换 + 裁剪 + 混合 |
 | 离屏目标 | `target = true` 的 `Rgba8` 纹理，由 `FrameDesc.target` 指定 |
 | 音频 | `Audio`：PCM 输出，不做合成与混音 |
-| 存档 | `Storage`：键值 blob |
+| 存档 | `Storage`：异步键值 blob，提交请求并拿 `OpId` |
+| 存档完成事件 | `StorageEvent`：随 `FrameCtx.storage_events` 交付的读、写、删除与列表结果 |
 | 空后端 | `backend::null` 与 `Headless`：记录绘制、内存存档、注入事件 |
 
 ## 平台对象与主循环
@@ -105,6 +106,7 @@ enum Flow { Continue, Exit }
 
 struct FrameCtx<'a> {
     events: &'a [Event],       // 自上一帧以来的全部事件，按发生顺序
+    storage_events: &'a [StorageEvent], // 自上一帧以来完成的存档请求，按完成顺序
     time: f64,                 // 平台单调时钟，秒，自启动起算
     dt: f32,                   // 上一帧到本帧的墙钟差，未钳制
     window: &'a mut Window,
@@ -115,7 +117,9 @@ struct FrameCtx<'a> {
 }
 ```
 
-启动失败的处理：窗口或 GPU 上下文创建失败是致命的（`Error::Init`）；音频失败降级为静音，不阻止启动；存档服务在首次调用时返回错误（例如浏览器禁用了存储），不阻止启动。`Config.audio = false` 直接得到静音后端。`Text` 随 `Platform` 创建，初始没有字体；main 在首帧通过 `load_font` 载入字体字节，然后用 `ctx.text.draw(ctx.gfx, …)` 绘制（`text` 与 `gfx` 是 `FrameCtx` 的两个独立字段，可以直接这样借用）。
+存档完成事件不混进 `Event`：`Event` 是平台输入（窗口、键盘、指针、IME），存档是 main 自己发起的请求的回执；分成两个切片后，输入处理不需要匹配与自己无关的变体，回执也能带着 `Vec<u8>` 这类自有数据不必塞进输入队列。两者的交付时机相同：都在帧开始时取定、帧后清空，都没有回调。
+
+启动失败的处理：窗口或 GPU 上下文创建失败是致命的（`Error::Init`）；音频失败降级为静音，不阻止启动；存档不可用（浏览器禁用存储、数据目录不可写）同样不阻止启动——提交照常被接受，错误从完成事件返回（见「存档」）。`Config.audio = false` 直接得到静音后端。`Text` 随 `Platform` 创建，初始没有字体；main 在首帧通过 `load_font` 载入字体字节，然后用 `ctx.text.draw(ctx.gfx, …)` 绘制（`text` 与 `gfx` 是 `FrameCtx` 的两个独立字段，可以直接这样借用）。
 
 ### 主循环在谁手里
 
@@ -127,21 +131,22 @@ main 不写 `loop`，只实现 `frame`。原生平台上 `run` 阻塞循环，�
 run:
   loop:
     事件 ← 平台事件规范化 + 注入事件（仅测试/工具），按序入队
+    存档完成 ← 自上一帧以来完成的存档请求，按完成顺序入队
     time, dt ← 单调时钟
-    flow ← handler.frame(FrameCtx { events, time, dt, window, gfx, text, audio, storage })
-        ├─ main 消费事件、更新状态、推进仿真
+    flow ← handler.frame(FrameCtx { events, storage_events, time, dt, window, gfx, text, audio, storage })
+        ├─ main 消费事件、更新状态、推进仿真、提交存档请求
         ├─ [可选] gfx.begin_frame({ target: 离屏 }) … end_frame   （可多次）
         └─ gfx.begin_frame({ target: None, clear })
              → 几何 draw… → text.draw / text.draw_batch… → end_frame（呈现）
-    if flow == Exit: 退出
+    if flow == Exit: 退出、冲刷已提交的存档写
 ```
 
 - 本库不自动调用 `begin_frame` / `end_frame`：离屏 pass 与多 pass 需要 main 自己排；debug 构建检查配对与「一帧最多一次默认目标」。
-- 服务只在 `frame` 期间可用：`Gfx`、`Text`、`Audio`、`Storage`、`Window` 都经 `FrameCtx` 访问，`run` 之前没有它们的入口。启动期的资源加载与加载页绘制放在首帧。
-- 事件只在 `frame` 期间可见，帧结束后队列清空。没有事件回调，因此没有重入。
+- 服务只在 `frame` 期间可用：`Gfx`、`Text`、`Audio`、`Storage`、`Window` 都经 `FrameCtx` 访问，`run` 之前没有它们的入口。启动期的资源加载与加载页绘制放在首帧；存档请求也只在帧内提交。
+- 事件只在 `frame` 期间可见，帧结束后队列清空。没有事件回调，因此没有重入。存档完成事件同理：本帧发起的请求不会在本帧看到结果，最早下一帧。
 - 没有固定步长、没有插值、没有暂停语义；`dt` 是墙钟差，钳制与暂停由 main 按 `Focus` 等事件自己处理。
 - 原生后端可以因最小化或遮挡暂停出帧（等待事件）；恢复后的 `dt` 可能很大。
-- `Flow::Exit` 由 main 决定：`Event::Close`（点关闭按钮、Alt+F4）只是「请求关闭」，本库不自行销毁窗口，main 可以拦截下来弹确认框；main 返回 `Exit` 才真正退出。退出前要落盘的存档必须在返回 `Exit` 的那一帧里写完——`run` 返回后没有服务入口。
+- `Flow::Exit` 由 main 决定：`Event::Close`（点关闭按钮、Alt+F4）只是「请求关闭」，本库不自行销毁窗口，main 可以拦截下来弹确认框；main 返回 `Exit` 才真正退出。退出后不再交付完成事件，所以「保存后退出」应当先提交写、等 `StorageEvent::Write` 成功再返回 `Exit`（期间照常出帧、画「保存中」）。即使不等，已经提交的写与删除也会被冲刷：原生在 `Platform` 析构时让 I/O 线程按序做完队列，web 的事务已交给浏览器、与 wasm 是否继续运行无关；未完成的读与 `list` 直接丢弃。`run` 返回后没有服务入口。
 
 ### 窗口
 
@@ -435,24 +440,46 @@ impl Audio {
 
 ## 存档
 
+存档是异步服务：main 在帧内提交请求，拿到一个 `OpId`，结果在后续帧经 `FrameCtx.storage_events` 交付。这样 web 后端可以直接用 IndexedDB 的异步事务，原生后端用 I/O 线程，两端的 API、错误路径与 main 的代码完全一致。
+
 ```rust
 impl Storage {
-    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError>;
-    fn write(&mut self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
-    fn remove(&mut self, key: &str) -> Result<(), StorageError>;
-    fn list(&self) -> Result<Vec<EntryInfo>, StorageError>;
+    fn read(&mut self, key: &str) -> Result<OpId, StorageError>;
+    fn write(&mut self, key: &str, bytes: &[u8]) -> Result<OpId, StorageError>;
+    fn remove(&mut self, key: &str) -> Result<OpId, StorageError>;
+    fn list(&mut self) -> Result<OpId, StorageError>;
 }
 
+struct OpId(u64);          // 不透明请求句柄；由 Storage 单调分配，同一会话内不复用
+
 struct EntryInfo { key: String, size: u64 }
+
+enum StorageEvent {
+    Read { op: OpId, key: String, result: Result<Option<Vec<u8>>, StorageError> },
+    Write { op: OpId, key: String, result: Result<(), StorageError> },
+    Remove { op: OpId, key: String, result: Result<(), StorageError> },
+    List { op: OpId, result: Result<Vec<EntryInfo>, StorageError> },
+}
 ```
 
+- 提交只做校验与入队：`write` 当场把字节拷进本库，之后 main 可以立刻复用缓冲区；提交只在键非法时返回 `InvalidKey`（debug 构建还会断言），配额、不可用与 IO 错误都从完成事件返回。
+- 每个被接受的请求在 `run` 结束前恰好产生一个完成事件，且最早在提交之后的下一帧可见：`storage_events` 在帧开始时取定，本帧提交的请求不可能出现在本帧的切片里。main 用 `OpId` 关联请求与结果。`Flow::Exit` 之后不再交付，未完成的读与 `list` 丢弃（写与删除仍会落盘，见「主循环」）。
+- 完成的顺序等于提交的顺序：请求按全局 FIFO 串行执行，跨键也一样。所以「先提交写内容块、再提交写索引」是安全的，依赖「先写后读」也能读到新值；但这不是事务，只是顺序保证。
+- `list` 结果按键的字节序升序，原生与 web 一致，便于测试与 UI 稳定排序。
+- 请求不能取消；不再需要的读结果仍会到达，由 main 丢弃。没有「等待全部完成」的阻塞入口：等待就是继续出帧直到收齐。
 - 键是 `[a-z0-9._-]` 的 1–63 字节串；main 用前缀分层（`save/…`、`settings`、`replay/…`），本库不解释语义。
 - 值是任意字节；存档格式、版本号、迁移、校验、压缩与加密都是 main 的事。
-- 单键写入是原子的：要么旧值，要么新值。没有跨键事务；main 用「先写内容块，再写索引」保证多键一致。
-- web：`localStorage`，键名加 `Config.namespace` 前缀，值用 base64；容量约 5 MB，超限返回 `Quota`。私密模式或禁用存储时返回 `Unavailable`。
-- 原生：数据目录（目录名取自 `Config.namespace`）下每个键一个文件，键字符集保证文件名安全；写到临时文件再 rename 覆盖；`list` 扫目录。不做 fsync。
+- 单键写入是原子的：要么旧值，要么新值。没有跨键事务；多键一致性靠上面的提交顺序。
+- 读取不存在的键给 `Ok(None)`；其它失败给错误，完成事件仍带 `OpId`，不 panic。
+- 读档流程：提交 `read` → 记下 `OpId` → 帧照常跑（main 画加载页）→ 收到 `Read` 完成事件后解析并 `import_state`，失败则提示。主循环不因等待存档停下，loading 状态是 main 自己的状态机。
+
+为什么是异步：`localStorage` 虽是同步 API，但容量只有几 MB、只能存字符串、写大 blob 会卡住渲染；IndexedDB 容量大、直接存字节、但只有异步事务。把接口统一成「请求 + 完成事件」后，web 用 IDB、原生用 I/O 线程即可，公开 API 里没有 `async fn`、`Future`、`Promise` 与异步运行时依赖——完成事件就是普通的帧内事件，和输入一样在帧边界拉取。
+
+两端的实现：
+
+- web：IndexedDB。数据库名取自 `Config.namespace`（数据库本身按 namespace 隔离），一个对象存储 `kv`，键是 key 字符串，值是 `ArrayBuffer`（不 base64、不转字符串）。数据库在第一次存档请求时异步打开；打开失败（禁用存储、私密模式、配额为 0）时该请求及之后的请求都以 `Unavailable` 完成，不阻止启动。配额不足（`QuotaExceededError`）以 `Quota` 完成；`list` 扫整个对象存储；`size` 取值的字节长度。本库只保证单个 `Platform` 内的提交顺序，不跨标签页加锁；浏览器在存储压力下可能清除站点数据，本库不申请持久化。标签页隐藏时 rAF 暂停，完成事件要等恢复出帧才交付，但事务在后台照常提交。
+- 原生：数据目录（目录名取自 `Config.namespace`）下每个键一个文件，键字符集保证文件名安全；写到临时文件再 rename 覆盖；`list` 扫目录。I/O 在专属线程上按提交顺序执行，结果经通道回到帧边界；完成后用 `EventLoopProxy` 唤醒事件循环，避免最小化或遮挡时完成事件滞留。不引入异步运行时。不做 fsync。
 - 没有文件选择器、导入/导出、云同步与目录 API；这些涉及平台对话框，等 main 需要时另加。
-- 读取不存在的键返回 `Ok(None)`；其它失败返回错误，不 panic。
 
 ## 时间与帧率
 
@@ -471,14 +498,14 @@ struct Caps {
     ime: bool,
 }
 
-enum Error { Init(String), Window(WindowError), Gfx(GfxError), Audio(AudioError), Storage(StorageError) }
+enum Error { Init(String), Window(WindowError), Gfx(GfxError), Audio(AudioError) }
 enum WindowError { NotAllowed, Backend(String) }
 enum GfxError { Unsupported, InvalidTexture, OutOfMemory, Lost, Backend(String) }
 enum AudioError { Unavailable, Backend(String) }
 enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
 ```
 
-- 启动失败：窗口或 GPU 上下文创建失败是致命的（`Error::Init`）；音频失败降级；存档服务在首次调用时返回错误。
+- 启动失败：窗口或 GPU 上下文创建失败是致命的（`Error::Init`）；音频失败降级；存档不可用不阻止启动，它以 `StorageEvent` 里的 `Unavailable` 报给 main（见「存档」）。顶层 `Error` 里没有存档：提交时的键错误直接由 `Storage` 的方法返回，运行期错误经完成事件返回。
 - 文字失败用 `TextError`（见「文字」）：字体解析失败由 main 决定回退或报错；缺字只回退 `.notdef`，不算错误；图集页满时按 LRU 淘汰，也不报错。
 - 绘制期间的后端错误（GL 错误、非法纹理）在 debug 构建断言并记录，release 下尽量继续；`begin_frame` / `end_frame` 可以返回 `GfxError`。公开 API 不因绘制失败而 panic。
 - web 上下文丢失：发 `GfxLost`，全部纹理失效；浏览器恢复后发 `GfxRestored`，本库重建内部管线，main 重建自己的纹理，文字图集由 `Text` 按代计数自动重建。丢失期间 `draw` 调用被丢弃。
@@ -545,7 +572,7 @@ ccineud-ui/
       draw.rs         字形四边形与 Draw 提交
     input.rs          Event、Key、Mods、Pointer、IME 事件
     audio.rs          Audio、AudioFormat、AudioState
-    storage.rs        Storage、键规则、EntryInfo
+    storage.rs        Storage、OpId、StorageEvent、键规则、EntryInfo、请求队列
     clock.rs          单调时钟、vsync 与 max_fps 的帧 pacing
     error.rs          Error 与各服务的错误类型
     backend/
@@ -554,7 +581,7 @@ ccineud-ui/
       web/            wasm 导入声明、事件解码、线性内存、导出的帧入口
       null/           记录型空后端
 web/
-  src/ui/             TypeScript 的平台绑定：DOM / WebGL2 / 输入 / IME / AudioWorklet / localStorage
+  src/ui/             TypeScript 的平台绑定：DOM / WebGL2 / 输入 / IME / AudioWorklet / IndexedDB
 ```
 
 依赖方向：`platform` 依赖各服务类型；`text` 依赖 `gfx` 与纯 Rust 字体光栅器，`gfx` 不依赖 `text`；`backend/native` 与 `backend/web` 按 `cfg(target_arch)` 互斥选择，`backend/null` 常驻；公开类型不泄露后端。`unsafe` 只允许出现在 `backend/native`（GL 上下文与 FFI）；公开 API 全部安全。
@@ -562,6 +589,7 @@ web/
 ### 原生后端
 
 - `winit`（窗口、事件、IME）+ `glutin` 或等价（GL 上下文）+ `glow`（GL 函数）+ `cpal`（音频）+ `std::fs`（存档）。这些依赖只出现在 `backend/native`，不向上泄漏。
+- 存档 I/O 线程：`std::thread` + 通道，按提交顺序执行读、写、删除与列表；结果经 `std::sync::mpsc` 回到窗口线程，在帧开始时并入 `storage_events`，并靠 `EventLoopProxy` 唤醒事件循环。`Platform` 析构时先停止接收新请求，再让线程把队列做完（写与删除不丢）后 join。
 - 文字用同一份纯 Rust 光栅器，不链接 FreeType / CoreText / DirectWrite，也不读系统字体；字形位图只取决于 main 传入的字体字节。
 - OpenGL 3.3 core 或 GLES 3.0；创建失败时启动报明确错误，不静默降级。
 - macOS 的事件循环必须在主线程上运行，`Platform::run` 的阻塞形态与它一致；Wayland/X11 的 DPI 与输入法差异只落在后端。
@@ -574,9 +602,9 @@ web/
 - 绘制：Rust 侧每次 `draw` 调一次 `js_gfx_draw(...)`，参数是状态与顶点区间的 `(ptr, count)`；TS 用 `Float32Array` / `Uint8Array` 视图读取后调 WebGL2。纹理创建与更新同理。
 - 文字：字体字节由 main 传进 wasm，本库在 wasm 内光栅化字形，并用同一套 `js_gfx_*` 上传 `R8` 图集；TS 不参与文字光栅化，也不使用 Canvas2D 文本。
 - 输入：TS 在 DOM 事件里立即调 `ui_push_*`，Rust 按到达顺序入队；字符串以 UTF-8 指针加长度传入。rAF 每次调 `ui_frame(ptr, timestamp_ms)`，Rust 侧跑一帧。
-- 运行状态：`Platform::run` 在 web 上把「`Platform` + 装箱 handler」的所有权交给 TS 保存的指针，TS 每次帧回调把它传回来；`Flow::Exit` 后 TS 停掉 rAF 并销毁该状态。
+- 运行状态：`Platform::run` 在 web 上把「`Platform` + 装箱 handler」的所有权交给 TS 保存的指针，TS 每次帧回调把它传回来；`Flow::Exit` 后 TS 停掉 rAF 并销毁该状态，但已发起给 IndexedDB 的事务不因状态销毁而取消（字节在提交时已拷进 JS 堆）。
 - 音频：一次 `js_audio_push(ptr, frames)`，TS 复制后 `postMessage` 给 AudioWorklet；不依赖 SharedArrayBuffer，因而不需要 COOP/COEP 响应头。
-- 存档：`localStorage` 加 base64；禁用存储时返回 `Unavailable`。
+- 存档：四个导入 `js_storage_read(key)` / `js_storage_write(key, ptr, len)` / `js_storage_remove(key)` / `js_storage_list()`，外加一个导出 `ui_storage_result(op, status, ptr, len)`。TS 在导入里立即把键与字节拷成 JS 值、开 IndexedDB 事务，事务结束（`onsuccess` / `onerror` / `onabort`）时把结果或错误码经导出交回 Rust 的完成队列；字节不经 base64、不转字符串。禁用存储、打开失败映射为 `Unavailable`，配额错误映射为 `Quota`。`Flow::Exit` 之后状态被销毁，TS 不再调用 `ui_storage_result`（事务照常提交，结果丢弃）。Rust 侧不直接触 DOM。
 - 自动播放：TS 在第一个 `pointerdown` / `keydown` 里尝试 `AudioContext.resume()`。
 - 上下文丢失：TS 监听 `webglcontextlost` / `webglcontextrestored`，转发 `GfxLost` / `GfxRestored` 并在恢复后重建 GL 对象；main 自己的纹理由 main 重建，文字图集由 `Text` 自动重建。
 - 启动错误与 wasm trap：TS 捕获后显示加载页错误，停掉 rAF；不把异常抛回 Rust。
@@ -592,10 +620,13 @@ impl Headless {
     fn new(config: Config) -> Headless;
     fn step<H: FrameHandler>(&mut self, handler: &mut H, events: &[Event]) -> Flow;
     fn frames(&self) -> &[FrameRecord];      // 每帧的 Draw 拷贝（含顶点）
+    fn fail_next_storage(&mut self, err: StorageError);  // 下一个请求以该错误完成，测 main 的错误路径
 }
 ```
 
 固定窗口尺寸、内存存档、丢弃音频、记录纹理创建与绘制。文字光栅化在 CPU 侧完成，`Text` 的图集与字形四边形同样记录进 `Draw` 列表，可以直接断言文字布局。main 的单元测试、UI 布局快照与绘制清单比对都跑在它上面，不需要 GPU 与窗口。
+
+内存存档同样是异步的：`step` 结束时按提交顺序执行本帧的请求，完成事件入队，下一次 `step` 交付。于是测试里「提交 → `step` 一次 → 断言没有结果 → 再 `step` 一次 → 收到完成事件」与真实后端一致，也可以注入「配额不足」与「不可用」的完成事件来测 main 的错误路径。
 
 ## 不变量与测试
 
@@ -603,7 +634,7 @@ impl Headless {
 
 - **依赖边界**：`ccineud-ui` 不依赖 `ccineud-core` 与 `ccineud-main`；公开 API 不出现平台类型；main 只经公开 API。
 - **API 面**：公开类型里没有控件、界面布局、对话框、菜单、文件选择器；文字只有 `Text` / `TextStyle` / `TextRun` 这类渲染原语，没有输入框、编辑、选区与控件焦点；`FrameHandler` 只有一个方法。
-- **无生命周期**：除 `FrameHandler::frame` 外没有回调；事件只经 `FrameCtx.events` 拉取，帧后清空；没有 start/stop/resume/pause 事件。
+- **无生命周期**：除 `FrameHandler::frame` 外没有回调；输入事件只经 `FrameCtx.events`、存档完成只经 `FrameCtx.storage_events` 拉取，都在帧后清空；没有 start/stop/resume/pause 事件。
 - **帧**：`begin_frame` 与 `end_frame` 配对；`draw` 只在帧内；一帧最多一次默认目标且必须是最后一次；同一帧不得采样正在渲染的目标；离屏目标尺寸与 `FrameDesc` 一致。
 - **坐标**：全部事件、裁剪与默认目标尺寸用物理像素、y 向下；`Window::size()` 等于默认目标尺寸；`scale_factor` 与后缓冲尺寸一致。
 - **顺序**：`Gfx` 的调用顺序等于绘制顺序，不合批、不重排；`Text::draw_batch` 只在一次调用内按图集页合并字形，不跨调用重排。
@@ -613,15 +644,15 @@ impl Headless {
 - **输入**：每帧一次、按序、不丢；resize 在帧前生效；`Event::Text` 仅在文本输入激活时发；指针捕获与释放正确；多指 `id` 稳定。
 - **IME**：组合串与光标下标正确；关闭后不再发 `Event::Text` 与 `Event::Ime`；候选窗位置随 `caret`。
 - **音频**：`push` 记账正确（返回写入帧数，不越界）；欠载静音；暂停与静音后端不阻塞；音频线程不回调、不碰 main 状态。
-- **存档**：键规则；单键原子；往返一致；配额与不可用错误可恢复；原生写入不留临时文件。
-- **空后端**：能完整跑 main 的一帧；`Draw` 列表快照稳定；可注入事件。
+- **存档**：键规则；单键原子；请求按提交顺序（全局 FIFO）执行；`run` 结束前每个被接受的请求恰好一个完成事件、`OpId` 不复用不混淆；完成不早于提交的下一帧；往返一致；`write` 提交后即可复用调用方的缓冲区；配额与不可用错误经完成事件可恢复；退出后已提交的写与删除不丢；原生写入不留临时文件。
+- **空后端**：能完整跑 main 的一帧；`Draw` 列表快照稳定；可注入事件与存档故障（配额、不可用）。
 - **不 panic**：非法参数在 debug 断言，release 返回错误或忽略；绘制失败不 panic。
-- **线程**：公开调用都在窗口线程；音频线程只碰环形缓冲。
-- **web 绑定**：Rust 不触 DOM；TS 无游戏逻辑；不要求 SharedArrayBuffer；base64 往返；上下文丢失与恢复；内存增长后重建视图。
+- **线程**：公开调用都在窗口线程；音频线程只碰环形缓冲；存档 I/O 线程只碰自己的队列与文件，完成结果经队列回窗口线程。
+- **web 绑定**：Rust 不触 DOM；TS 无游戏逻辑；不要求 SharedArrayBuffer；IndexedDB 字节往返（不经 base64）；存档请求-完成配对与配额错误映射；上下文丢失与恢复；内存增长后重建视图。
 - **性能**：draw 数与顶点量在预算内；staging 复用，稳态无堆分配（ui 侧）；不因每帧创建纹理而增长。
 - **单窗口、单上下文**：一个 `Platform` 对应一个窗口与一个 GPU 上下文。
 
-测试手段：空后端跑 main 的 UI 场景并比对 `Draw` 列表；原生的开窗冒烟（画一帧、人工看）；web 端用浏览器手工或端到端脚本验证输入、IME、音频、存档、resize 与上下文丢失（`WEBGL_lose_context`）；音频记账与存档往返用空后端单测；文字用空后端做断行、对齐、省略号与缺字的单测，以及字形 `Draw` 列表快照；固定 `Draw` 列表在原生与 web 上截图比对。
+测试手段：空后端跑 main 的 UI 场景并比对 `Draw` 列表；原生的开窗冒烟（画一帧、人工看）；web 端用浏览器手工或端到端脚本验证输入、IME、音频、存档（含异步完成与配额拒绝）、resize 与上下文丢失（`WEBGL_lose_context`）；音频记账与存档往返（多步 `step` + 完成事件）用空后端单测；文字用空后端做断行、对齐、省略号与缺字的单测，以及字形 `Draw` 列表快照；固定 `Draw` 列表在原生与 web 上截图比对。
 
 ## 扩展点
 
@@ -630,6 +661,7 @@ impl Headless {
 - **更多纹理格式**：sRGB、RGBA4444、A8、mipmap、压缩纹理。
 - **文字能力**：字体回退链、复杂文种 shaping（阿拉伯文、天城文等）、双向文本、竖排与旋转、富文本 span、下划线 / 删除线、subpixel 定位、hinting、SDF/MSDF、可变字体、系统字体后端。
 - **剪贴板、文件选择器、通知**：作为独立平台服务加，不混进窗口与绘制。
+- **存档扩展**：批量提交与多键事务、导入/导出文件、云同步、容量查询（`navigator.storage.estimate`）与持久化申请（`navigator.storage.persist`）；都可以在现有「请求 + 完成事件」之上加请求类型与事件变体，不改已有调用。
 - **手柄、震动与触觉**：输入事件与设备服务扩展。
 - **截图与回读**：`read_pixels(target)` 一类只读入口，供 golden test 与截图功能。
 - **多窗口**：目前明确不做；单窗口单上下文是当前的约束。
