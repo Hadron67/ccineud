@@ -376,8 +376,11 @@ fn c_coefficient(
                 Complex64::new(-(dt / l0) * beta * w.at(k as usize, j) * network.r[j], 0.0)
             }
             VarRef::TerminalVoltage(terminal) => {
+                // The previous-level voltage term enters with the opposite sign
+                // to the new-level one: `K x' = C x + b` encodes
+                // `s' - s = (dt/l0)(alpha W u' + beta W u)`.
                 let (j, sign) = port_of_voltage(terminal);
-                Complex64::new((dt / l0) * beta * w.at(k as usize, j) * sign, 0.0)
+                Complex64::new(-(dt / l0) * beta * w.at(k as usize, j) * sign, 0.0)
             }
             _ => Complex64::ZERO,
         },
@@ -392,14 +395,13 @@ fn c_coefficient(
             }
             VarRef::TerminalVoltage(terminal) => {
                 let (j, sign) = port_of_voltage(terminal);
-                Complex64::new(beta * w.at(k as usize, j) * sign, 0.0)
+                Complex64::new(-beta * w.at(k as usize, j) * sign, 0.0)
             }
             _ => Complex64::ZERO,
         },
-        RowKind::StateCurrent(k) => match var {
-            VarRef::Extra(index) if index == k => Complex64::ONE,
-            _ => Complex64::ZERO,
-        },
+        // `s = A i` is an algebraic definition of the state, so it has no
+        // previous-level term.
+        RowKind::StateCurrent(_) => Complex64::ZERO,
     }
 }
 

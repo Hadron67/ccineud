@@ -137,7 +137,7 @@ impl Builder<'_> {
     /// measurement references it, and the initial-value plan does not declare
     /// that the channel may carry a non-zero initial value.
     pub(crate) fn decide_skips(&mut self) {
-        let cluster_elements = elements_by_cluster(&self.elements);
+        let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
         for cluster in 0..self.clusters.len() {
             for channel in Channel::iter() {
                 let mut skip = !self.init_channels[channel.index()];
@@ -177,7 +177,7 @@ impl Builder<'_> {
             .topology
             .clone()
             .expect("topology is built before numbering");
-        let cluster_elements = elements_by_cluster(&self.elements);
+        let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
         let mut numbering: Vec<Option<ClusterNumbering>> = vec![None; self.clusters.len()];
 
         for (cluster_index, cluster) in self.clusters.iter().enumerate() {
@@ -287,7 +287,7 @@ impl Builder<'_> {
     /// Assigns block/`x`/row starts to the blocks that exist and records the
     /// per-channel slot ranges of nodes and elements.
     fn assign_global_starts(&mut self) {
-        let cluster_elements = elements_by_cluster(&self.elements);
+        let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
         for cluster_index in 0..self.clusters.len() {
             let Some(number) = self.numbering[cluster_index].clone() else {
                 continue;

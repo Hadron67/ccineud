@@ -225,6 +225,7 @@ impl ElementData {
                     generator.p_m,
                     generator.t_max,
                     generator.omega_ref,
+                    generator.freq_weight,
                 ] {
                     check_finite(&mut codes, value);
                 }
@@ -238,6 +239,7 @@ impl ElementData {
                     || generator.t_max < 0.0
                     || generator.d < 0.0
                     || generator.k_g < 0.0
+                    || generator.freq_weight < 0.0
                 {
                     codes.push(Code::ParamOutOfRange);
                 }

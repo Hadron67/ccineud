@@ -292,20 +292,24 @@ impl UnionFind {
 }
 
 /// Collects elements per cluster, in element order.
+///
+/// The result always has one entry per cluster: a cluster can exist without any
+/// element (for example the private-node island of an unconnected terminal
+/// group), and callers index the result by cluster id.
 pub(crate) fn elements_by_cluster(
     elements: &[Option<super::ElementCompiled>],
+    clusters: usize,
 ) -> Vec<Vec<ElementId>> {
-    let mut result: Vec<Vec<ElementId>> = Vec::new();
+    let mut result: Vec<Vec<ElementId>> = vec![Vec::new(); clusters];
     for (index, compiled) in elements.iter().enumerate() {
         let Some(compiled) = compiled else { continue };
         let Some(cluster) = compiled.cluster else {
             continue;
         };
         let cluster = cluster as usize;
-        if result.len() <= cluster {
-            result.resize_with(cluster + 1, Vec::new);
+        if cluster < result.len() {
+            result[cluster].push(ElementId::new(index as u32));
         }
-        result[cluster].push(ElementId::new(index as u32));
     }
     result
 }

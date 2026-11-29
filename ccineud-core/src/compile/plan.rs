@@ -71,7 +71,7 @@ impl Builder<'_> {
             .topology
             .clone()
             .expect("topology is built before patterns");
-        let cluster_elements = elements_by_cluster(&self.elements);
+        let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
 
         for cluster_index in 0..self.clusters.len() {
             let Some(number) = self.numbering[cluster_index].as_ref() else {
@@ -204,7 +204,7 @@ impl Builder<'_> {
     /// Maps the local positions onto pattern slots and builds the `Data` /
     /// `Interface` column tables of the blocks.
     pub(crate) fn resolve_plans(&mut self) {
-        let cluster_elements = elements_by_cluster(&self.elements);
+        let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
 
         for cluster_index in 0..self.clusters.len() {
             let k_pattern = match self.clusters[cluster_index].k_pattern.clone() {

@@ -88,7 +88,8 @@ pub struct AcceptedStep {
 ///
 /// `scheme_hint` is the starting scheme (the implicit-Euler window after an
 /// event). On success the state is committed and the snapshot columns are
-/// refreshed; on failure the state is untouched.
+/// refreshed; on failure the state is untouched. Rejected attempts that are
+/// retried are reported through `warnings` (`StepRejectedRetry`).
 #[allow(clippy::too_many_arguments)]
 pub fn tick(
     compiled: &Compiled,
@@ -99,6 +100,7 @@ pub fn tick(
     state: &mut State,
     numeric: &mut Numeric,
     workspace: &mut RunWorkspace,
+    warnings: &mut Diagnostics,
 ) -> Result<AcceptedStep, Diagnostics> {
     let remaining = until - state.t;
     if !(remaining > 0.0) {
@@ -213,6 +215,7 @@ pub fn tick(
                     if !backoff(&controller, remaining, &mut dt, &mut scheme) {
                         break;
                     }
+                    warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
                     continue;
                 }
 
@@ -264,6 +267,7 @@ pub fn tick(
                 if !backoff(&controller, remaining, &mut dt, &mut scheme) {
                     break;
                 }
+                warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
             }
         }
     }
@@ -392,6 +396,7 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
+            &mut Diagnostics::new(),
         )
         .expect("first step");
         assert_eq!(first.attempts, 1);
@@ -408,6 +413,7 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
+            &mut Diagnostics::new(),
         )
         .expect("second step");
         let expected = (20.0 / 21.0) * (1.0 - 0.1 / 2.0) / (1.0 + 0.1 / 2.0);
@@ -432,6 +438,7 @@ mod tests {
                 &mut state_a,
                 &mut numeric_a,
                 &mut workspace_a,
+                &mut Diagnostics::new(),
             )
             .unwrap();
             tick(
@@ -443,6 +450,7 @@ mod tests {
                 &mut state_b,
                 &mut numeric_b,
                 &mut workspace_b,
+                &mut Diagnostics::new(),
             )
             .unwrap();
         }
@@ -510,14 +518,14 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
+            &mut Diagnostics::new(),
         )
         .expect("generator step");
         assert_eq!(accepted.attempts, 1);
-        // First trapezoidal step: Omega = 1 / 1.0025, delta = 0.005*(Omega-1).
-        // First trapezoidal step: the electrical torque `-0.5*Omega` gives
-        // `Omega = 1/0.9975` and `delta = 0.005*(Omega-1)`.
-        assert!((state.u[1] - 1.0 / 0.9975).abs() < 1e-7);
-        assert!((state.u[0] - 1.2531328e-5).abs() < 1e-8);
+        // First trapezoidal step: the loaded generator brakes, so
+        // `Omega = 1/1.0025` and `delta = 0.005*(Omega-1)`.
+        assert!((state.u[1] - 1.0 / 1.0025).abs() < 1e-7);
+        assert!((state.u[0] + 1.2468826e-5).abs() < 1e-8);
         assert_eq!(state.step_count, 1);
         assert!(state.columns.iter().all(|value| value.is_finite()));
     }
@@ -537,6 +545,7 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
+            &mut Diagnostics::new(),
         )
         .expect("capped step");
         assert!((accepted.dt - 0.03).abs() < 1e-12);

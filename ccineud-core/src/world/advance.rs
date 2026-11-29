@@ -162,6 +162,7 @@ impl World {
                 &mut self.state,
                 numeric,
                 &mut self.workspace,
+                &mut self.pending_warnings,
             )?;
             self.set_snapshot_dirty();
         }
@@ -239,6 +240,7 @@ impl World {
             &mut self.state,
             numeric,
             &mut self.workspace,
+            &mut self.pending_warnings,
         )?;
         self.set_snapshot_dirty();
         warnings.extend(self.take_pending_warnings());

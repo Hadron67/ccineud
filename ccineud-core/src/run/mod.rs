@@ -11,5 +11,8 @@ pub mod stepper;
 
 pub use controller::Controller;
 pub use scheme::Scheme;
-pub use state::{reported_frequency, validate_initial_plan, validate_initial_plan_lenient, State};
+pub use state::{
+    frequency_samples, reported_frequency, validate_initial_plan, validate_initial_plan_lenient,
+    weighted_frequency, FreqSample, State,
+};
 pub use stepper::{tick, AcceptedStep, RunWorkspace};

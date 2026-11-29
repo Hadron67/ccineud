@@ -28,17 +28,50 @@ pub(crate) fn theta(k: u32, n: u32) -> f64 {
     -TAU * k as f64 / n as f64
 }
 
-/// Smooth saturation of the real axis onto `(a, b)`.
+/// Relative width of the smooth transition of [`sat_real`] at the bounds.
+const SAT_TRANSITION: f64 = 1.0e-2;
+
+/// Numerically stable `k * ln(1 + exp(v / k))`.
+#[inline]
+fn softplus(v: f64, k: f64) -> f64 {
+    let z = v / k;
+    if z > 30.0 {
+        v
+    } else {
+        k * (z.max(0.0) + (-z.abs()).exp().ln_1p())
+    }
+}
+
+/// Smooth clamp of `x` onto `[a, b]`.
+///
+/// The linear region is `[a, b]`; the transition at each bound is smooth with
+/// width `SAT_TRANSITION * (b - a)`, so Newton gets a continuous derivative.
 #[inline]
 pub(crate) fn sat_real(x: f64, a: f64, b: f64) -> f64 {
-    a + (b - a) * 0.5 * (1.0 + x.tanh())
+    if !(b > a) {
+        return a;
+    }
+    let k = (b - a) * SAT_TRANSITION;
+    a + softplus(x - a, k) - softplus(x - b, k)
 }
 
 /// Value and derivative of [`sat_real`].
 #[inline]
 pub(crate) fn sat_real_with_derivative(x: f64, a: f64, b: f64) -> (f64, f64) {
-    let t = x.tanh();
-    (a + (b - a) * 0.5 * (1.0 + t), (b - a) * 0.5 * (1.0 - t * t))
+    if !(b > a) {
+        return (a, 0.0);
+    }
+    let k = (b - a) * SAT_TRANSITION;
+    let sigmoid = |v: f64| {
+        let z = v / k;
+        if z > 0.0 {
+            1.0 / (1.0 + (-z).exp())
+        } else {
+            let e = z.exp();
+            e / (1.0 + e)
+        }
+    };
+    (sat_real(x, a, b), sigmoid(x - a) - sigmoid(x - b))
 }
 
 /// Smooth magnitude limiter: `L*tanh(|x|/L)` along the direction of `x`.
@@ -142,6 +175,9 @@ pub struct Generator {
     pub t_max: f64,
     /// Governor reference mechanical speed.
     pub omega_ref: f64,
+    /// Weight of this machine's frequency report in the reference-frequency
+    /// average (non-negative; `0` excludes it from the average).
+    pub freq_weight: f64,
 }
 
 impl Generator {
@@ -168,7 +204,14 @@ impl Generator {
             p_m,
             t_max,
             omega_ref,
+            freq_weight: 1.0,
         }
+    }
+
+    /// Sets the weight of this machine's frequency report.
+    pub fn with_freq_weight(mut self, weight: f64) -> Generator {
+        self.freq_weight = weight;
+        self
     }
 
     fn overflow(&self) -> bool {
@@ -176,6 +219,12 @@ impl Generator {
     }
 
     /// Electromagnetic torque and its derivative with respect to `delta`.
+    ///
+    /// `currents` are the group currents measured by the element, i.e. the
+    /// inward current at the positive terminals. The machine convention of
+    /// `simulation.md` uses the stator current flowing *out* of the machine, so
+    /// the measured current enters the torque with a minus sign: a loaded
+    /// generator then has a positive (braking) torque.
     fn torque(&self, delta: f64, currents: &[f64]) -> (f64, f64) {
         let mut sum = Complex64::ZERO;
         for k in 0..self.n {
@@ -184,7 +233,7 @@ impl Generator {
         }
         let rotated = sum * Complex64::exp_i(delta);
         let scale = 0.5 * self.p as f64 * self.flux;
-        (scale * rotated.re, -scale * rotated.im)
+        (-scale * rotated.re, scale * rotated.im)
     }
 
     /// Mechanical torque and its derivative with respect to `Omega`.
@@ -233,6 +282,11 @@ pub(crate) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec)
     spec.params
         .push(ParamMeta::real("t_max", Some(0.0), Some(f64::INFINITY)));
     spec.params.push(ParamMeta::real("omega_ref", None, None));
+    spec.params.push(ParamMeta::real(
+        "freq_weight",
+        Some(0.0),
+        Some(f64::INFINITY),
+    ));
     for k in 0..n {
         spec.terminals.push(TerminalSpec::new("+", k, k));
         spec.terminals.push(TerminalSpec::new("-", k, k));
@@ -248,7 +302,7 @@ pub(crate) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec)
     }
     spec.freq = Some(super::FreqReport {
         measure: 0,
-        weight: 1.0,
+        weight: generator.freq_weight,
     });
     spec.snapshot
         .push(ColumnSpec::real(ColumnCode::Delta, Unit::Radian));
@@ -369,8 +423,10 @@ pub(crate) fn generator_residual<'a>(
     // The previous-step terms do not depend on the current `Omega`.
     work.dfdu
         .set(1, 1, generator.j - dt * alpha * (dmechanical - generator.d));
-    // Only the current measurement feeds back into `F_Omega`.
-    let scale = dt * alpha * 0.5 * p * generator.flux;
+    // Only the current measurement feeds back into `F_Omega`. The measured
+    // current is inward, while `Te` uses the outgoing stator current, hence the
+    // minus sign.
+    let scale = -dt * alpha * 0.5 * p * generator.flux;
     for k in 0..generator.n {
         let psi = delta + theta(k, generator.n);
         work.dfdy.set(1, 2 * k as usize, scale * psi.cos());
@@ -394,15 +450,25 @@ pub(crate) fn generator_outputs<'a>(
     let omega = u.get(1).copied().unwrap_or(0.0);
     let omega_e = generator.p as f64 * omega;
     let amplitude = omega_e * generator.flux;
+    work.clear_warnings();
+    // The mechanical torque is capped at `T_max`; report it while that
+    // limiter is active.
+    let torque_limited =
+        generator.p_m > 0.0 && (omega <= 0.0 || generator.p_m / omega >= generator.t_max);
+    if torque_limited {
+        work.warnings.push(crate::diag::Code::LimitSaturated);
+    }
     let mut active = 0.0;
     let mut reactive = 0.0;
     for k in 0..generator.n {
         let psi = delta + theta(k, generator.n);
         let voltage = Complex64::from_polar(amplitude, psi);
         let current = complex_at(y, 2 * k as usize);
+        // The measurement is the inward stator current; the machine convention
+        // reports the power flowing out of the generator.
         let power = voltage * current.conj();
-        active += 0.5 * power.re;
-        reactive += 0.5 * power.im;
+        active -= 0.5 * power.re;
+        reactive -= 0.5 * power.im;
     }
     work.out[0] = delta;
     work.out[1] = omega;
@@ -527,9 +593,9 @@ pub(crate) fn vsc_plan(vsc: &Vsc, channel: Channel, plan: &mut ElementPlan) {
     plan.k_terms
         .push(PlanTerm::new(n, VarRef::GroupCurrent(2 * n)));
     if channel == Channel::Dc {
-        let mut column = SourceColumn::interface(n);
-        column.coeff = -1.0;
-        plan.rhs.push(column);
+        // `i_dc = z_dc`: positive `P` is delivered to the AC grid, so the DC
+        // side must absorb it (no double injection).
+        plan.rhs.push(SourceColumn::interface(n));
     }
 }
 
@@ -553,14 +619,17 @@ pub(crate) fn vsc_sources<'a>(vsc: &Vsc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a 
         return (&work.z, &work.dgdu);
     }
     let n = vsc.n as usize;
-    for k in 0..n {
-        set_complex(&mut work.z, 2 * k, complex_at(u, 2 + 2 * k));
-        work.dgdu.set(2 * k, 2 + 2 * k, 1.0);
-        work.dgdu.set(2 * k + 1, 3 + 2 * k, 1.0);
-    }
+    // Interface slots are numbered DC plan first, then AC plan (see
+    // `ElementSlots::z`): slot 0 is the DC current, `1+2k` / `2+2k` the AC
+    // current of phase `k`.
     let dc = 2 + 2 * n;
-    work.z[2 * n] = u[dc];
-    work.dgdu.set(2 * n, dc, 1.0);
+    work.z[0] = u[dc];
+    work.dgdu.set(0, dc, 1.0);
+    for k in 0..n {
+        set_complex(&mut work.z, 1 + 2 * k, complex_at(u, 2 + 2 * k));
+        work.dgdu.set(1 + 2 * k, 2 + 2 * k, 1.0);
+        work.dgdu.set(2 + 2 * k, 3 + 2 * k, 1.0);
+    }
     (&work.z, &work.dgdu)
 }
 
@@ -585,13 +654,15 @@ pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     let x_i_prev = u_prev[0];
     let power_prev = u_prev[1];
 
-    // DC-voltage loop with smooth anti-windup.
-    let control = vsc.beta * (u_ref - u_dc) + x_i;
+    // DC-voltage loop with smooth anti-windup. `P > 0` is power delivered to
+    // the AC grid (so the converter draws it from the DC bus); holding `U_dc`
+    // up therefore requires a negative `P`, hence `u_dc - u_ref` below.
+    let control = vsc.beta * (u_dc - u_ref) + x_i;
     let (p_star, p_star_derivative) = sat_real_with_derivative(control, -vsc.p_max, vsc.p_max);
-    let loop_term = vsc.k_i * (u_ref - u_dc) + vsc.k_aw * (p_star - control);
-    let control_prev = vsc.beta * (u_ref - u_dc_prev) + x_i_prev;
+    let loop_term = vsc.k_i * (u_dc - u_ref) + vsc.k_aw * (p_star - control);
+    let control_prev = vsc.beta * (u_dc_prev - u_ref) + x_i_prev;
     let p_star_prev = sat_real(control_prev, -vsc.p_max, vsc.p_max);
-    let loop_prev = vsc.k_i * (u_ref - u_dc_prev) + vsc.k_aw * (p_star_prev - control_prev);
+    let loop_prev = vsc.k_i * (u_dc_prev - u_ref) + vsc.k_aw * (p_star_prev - control_prev);
 
     work.f[0] = x_i - x_i_prev - dt * (beta * loop_prev + alpha * loop_term);
     work.f[1] = vsc.tau_i * (power - power_prev)
@@ -610,10 +681,10 @@ pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     work.dfdy.set(
         0,
         2 * n,
-        -dt * alpha * (-vsc.k_i + vsc.k_aw * vsc.beta * (1.0 - p_star_derivative)),
+        -dt * alpha * (vsc.k_i - vsc.k_aw * vsc.beta * (1.0 - p_star_derivative)),
     );
     work.dfdy
-        .set(1, 2 * n, dt * alpha * vsc.beta * p_star_derivative);
+        .set(1, 2 * n, -dt * alpha * vsc.beta * p_star_derivative);
 
     let reactive_per_phase = vsc.q_ref / vsc.n as f64;
     for k in 0..n {
@@ -662,6 +733,25 @@ pub(crate) fn vsc_outputs<'a>(
         return (&work.out, &work.warnings);
     }
     let n = vsc.n as usize;
+    work.clear_warnings();
+    // DC-voltage loop: report the active-power limiter while it is pinned.
+    let u_dc = real_at(y, 2 * n).max(1e-9);
+    let control = vsc.beta * (u_dc - vsc.u_dc_ref) + u[0];
+    if control.abs() > vsc.p_max {
+        work.warnings.push(crate::diag::Code::LimitSaturated);
+    }
+    // Per-phase current limiter: recompute the requested current magnitude.
+    let power = u.get(1).copied().unwrap_or(0.0);
+    let reactive_per_phase = vsc.q_ref / vsc.n as f64;
+    for k in 0..n {
+        let voltage = complex_at(y, 2 * k);
+        let reactive = Complex64::new(power / vsc.n as f64, reactive_per_phase);
+        let (current, _, _, _) = ratio_sensitivities(reactive, voltage, vsc.n);
+        if current.abs() >= vsc.i_max {
+            work.warnings.push(crate::diag::Code::LimitSaturated);
+            break;
+        }
+    }
     work.out[0] = u[1];
     work.out[1] = vsc.q_ref;
     work.out[2] = real_at(y, 2 * n);
@@ -867,13 +957,14 @@ pub(crate) fn lcc_sources<'a>(lcc: &Lcc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a 
         return (&work.z, &work.dgdu);
     }
     let n = lcc.n as usize;
+    // Interface slots are numbered DC plan first, then AC plan.
+    work.z[0] = u[2 * n + 1];
+    work.dgdu.set(0, 2 * n + 1, 1.0);
     for k in 0..n {
-        set_complex(&mut work.z, 2 * k, complex_at(u, 1 + 2 * k));
-        work.dgdu.set(2 * k, 1 + 2 * k, 1.0);
-        work.dgdu.set(2 * k + 1, 2 + 2 * k, 1.0);
+        set_complex(&mut work.z, 1 + 2 * k, complex_at(u, 1 + 2 * k));
+        work.dgdu.set(1 + 2 * k, 1 + 2 * k, 1.0);
+        work.dgdu.set(2 + 2 * k, 2 + 2 * k, 1.0);
     }
-    work.z[2 * n] = u[2 * n + 1];
-    work.dgdu.set(2 * n, 2 * n + 1, 1.0);
     (&work.z, &work.dgdu)
 }
 
@@ -909,11 +1000,15 @@ pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     let ud0 = ideal_dc_voltage_factor(n, lcc.n_bridges) * u_ll;
     let ud0_per_magnitude = ideal_dc_voltage_factor(n, lcc.n_bridges) * line_voltage_factor(n) / nf;
 
+    // Rectifier current loop: the error is `id - i_d_ref`, because the firing
+    // angle has to *increase* to reduce the DC voltage (and hence the current).
+    let error = id - lcc.i_d_ref;
+    let error_prev = id_prev - lcc.i_d_ref;
     let (alpha, gamma, alpha_raw, sat_derivative, d_alpha_d_xr, d_alpha_d_id) = if lcc.inverter {
         let gamma = lcc.gamma_ref;
         (pi - gamma, gamma, 0.0, 0.0, 0.0, 0.0)
     } else {
-        let raw = x_r + lcc.beta_r * (lcc.i_d_ref - id);
+        let raw = x_r + lcc.beta_r * error;
         let (alpha, derivative) = sat_real_with_derivative(raw, lcc.alpha_min, lcc.alpha_max);
         (
             alpha,
@@ -921,7 +1016,7 @@ pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
             raw,
             derivative,
             derivative,
-            -lcc.beta_r * derivative,
+            lcc.beta_r * derivative,
         )
     };
 
@@ -969,18 +1064,18 @@ pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
         work.f[0] = x_r - x_r_prev;
         work.dfdu.set(0, 0, 1.0);
     } else {
-        let loop_term = lcc.k_r * (lcc.i_d_ref - id) + lcc.k_aw * (alpha - alpha_raw);
-        let raw_prev = x_r_prev + lcc.beta_r * (lcc.i_d_ref - id_prev);
+        let loop_term = lcc.k_r * error + lcc.k_aw * (alpha - alpha_raw);
+        let raw_prev = x_r_prev + lcc.beta_r * error_prev;
         let alpha_prev = sat_real(raw_prev, lcc.alpha_min, lcc.alpha_max);
-        let loop_prev = lcc.k_r * (lcc.i_d_ref - id_prev) + lcc.k_aw * (alpha_prev - raw_prev);
+        let loop_prev = lcc.k_r * error_prev + lcc.k_aw * (alpha_prev - raw_prev);
         work.f[0] = x_r - x_r_prev - dt * (beta_weight * loop_prev + alpha_weight * loop_term);
         work.dfdu.set(
             0,
             0,
             1.0 - dt * alpha_weight * lcc.k_aw * (sat_derivative - 1.0),
         );
-        let d_loop_d_id = -lcc.k_r + lcc.k_aw * lcc.beta_r * (1.0 - sat_derivative);
-        // `y[Id] = -id`.
+        // `d(loop)/d(id) = k_r + k_aw*beta_r*(sat' - 1)`; `y[Id] = -id`.
+        let d_loop_d_id = lcc.k_r + lcc.k_aw * lcc.beta_r * (sat_derivative - 1.0);
         work.dfdy
             .set(0, 2 * n as usize + 1, dt * alpha_weight * d_loop_d_id);
     }
@@ -1103,15 +1198,16 @@ pub(crate) fn lcc_outputs<'a>(
     mean_magnitude /= nf;
     let ud0 = ideal_dc_voltage_factor(n, lcc.n_bridges) * line_voltage_factor(n) * mean_magnitude;
     let gamma = lcc.gamma_ref;
+    work.clear_warnings();
+    let raw_alpha = u[0] + lcc.beta_r * (id - lcc.i_d_ref);
     let alpha = if lcc.inverter {
         pi - gamma
     } else {
-        sat_real(
-            u[0] + lcc.beta_r * (lcc.i_d_ref - id),
-            lcc.alpha_min,
-            lcc.alpha_max,
-        )
+        sat_real(raw_alpha, lcc.alpha_min, lcc.alpha_max)
     };
+    if !lcc.inverter && (raw_alpha < lcc.alpha_min || raw_alpha > lcc.alpha_max) {
+        work.warnings.push(crate::diag::Code::LimitSaturated);
+    }
     let ud = if lcc.inverter {
         -ud0 * gamma.cos()
     } else {

@@ -195,7 +195,7 @@ impl Builder<'_> {
     /// Checks that need the densified topology and the numbering.
     pub(crate) fn check_topology(&mut self) {
         let topology = self.topology.clone().expect("topology built");
-        let cluster_elements = elements_by_cluster(&self.elements);
+        let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
         check_rows_span_islands(
             &mut self.diags,
             &topology,

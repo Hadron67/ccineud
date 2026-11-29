@@ -1,0 +1,638 @@
+//! Shared circuit builders and reference solvers for the integration tests.
+//!
+//! The core's own unit tests check plans and local Jacobians; these helpers are
+//! for *behaviour*: building the circuits a game actually contains, reading the
+//! snapshot by handle, and comparing against an independent dense phasor
+//! solution.
+
+#![allow(dead_code)]
+#![allow(clippy::needless_range_loop)]
+
+use ccineud_core::api::{
+    Channel, Config, ElementData, ElementId, NodeId, Snapshot, Waveform, World,
+};
+use ccineud_core::field::Complex64;
+use ccineud_core::linalg::Mat;
+
+/// `2π`.
+pub const TAU: f64 = std::f64::consts::TAU;
+
+/// Nominal 50 Hz line frequency in rad/s.
+pub const OMEGA_50: f64 = TAU * 50.0;
+
+/// A test configuration with one step level and (by default) no reference
+/// frequency updates.
+pub fn config(step: f64) -> Config {
+    Config {
+        step_levels: vec![step],
+        atol: 1e-10,
+        rtol: 1e-10,
+        max_iter: 40,
+        omega_update_interval: 1.0e9,
+        ..Config::default()
+    }
+}
+
+/// A test configuration at a given reference frequency.
+pub fn config_at(step: f64, omega: f64) -> Config {
+    Config {
+        omega_ref: omega,
+        ..config(step)
+    }
+}
+
+/// Loads a netlist into a fresh world.
+pub fn loaded(netlist: ccineud_core::api::Netlist, config: Config) -> World {
+    let mut world = World::new(config);
+    world.load(netlist).expect("netlist loads");
+    world
+}
+
+/// Netlist builder with convenience constructors for the built-in elements.
+pub struct Circuit {
+    /// The netlist under construction.
+    pub netlist: ccineud_core::api::Netlist,
+    /// Number of explicitly created nodes (their handles are `0..nodes`).
+    pub nodes: u32,
+}
+
+impl Default for Circuit {
+    fn default() -> Self {
+        Circuit::new()
+    }
+}
+
+impl Circuit {
+    /// Empty circuit.
+    pub fn new() -> Circuit {
+        Circuit {
+            netlist: ccineud_core::api::Netlist::new(),
+            nodes: 0,
+        }
+    }
+
+    /// Adds a node.
+    pub fn node(&mut self) -> NodeId {
+        let node = self.netlist.add_node();
+        self.nodes += 1;
+        node
+    }
+
+    /// Adds the reference node (the first one should be preferred).
+    pub fn ground(&mut self) -> NodeId {
+        let node = self.node();
+        self.netlist
+            .set_preferred_reference(node, true)
+            .expect("reference");
+        node
+    }
+
+    /// Adds an arbitrary element.
+    pub fn element(&mut self, data: ElementData) -> ElementId {
+        self.netlist.add_element(data)
+    }
+
+    /// Connects a terminal.
+    pub fn connect(&mut self, element: ElementId, terminal: u32, node: NodeId) {
+        self.netlist
+            .connect(element, terminal, node)
+            .expect("terminal connects");
+    }
+
+    /// Two-terminal resistor.
+    pub fn resistor(&mut self, r: f64, a: NodeId, b: NodeId) -> ElementId {
+        let element = self.element(ElementData::resistor(r));
+        self.connect(element, 0, a);
+        self.connect(element, 1, b);
+        element
+    }
+
+    /// Two-terminal capacitor.
+    pub fn capacitor(&mut self, c: f64, a: NodeId, b: NodeId) -> ElementId {
+        let element = self.element(ElementData::capacitor(c));
+        self.connect(element, 0, a);
+        self.connect(element, 1, b);
+        element
+    }
+
+    /// Series RL branch through a one-port mutual network.
+    ///
+    /// `l` is the inductance in henry (`l0 = l`, `L0 = [[1]]`).
+    pub fn inductor(&mut self, r: f64, l: f64, a: NodeId, b: NodeId) -> ElementId {
+        let element = self.element(ElementData::mutual_network(
+            vec![r],
+            l,
+            Mat::from_rows(&[&[1.0]]).expect("1x1"),
+        ));
+        self.connect(element, 0, a);
+        self.connect(element, 1, b);
+        element
+    }
+
+    /// Two-winding transformer with a magnetising inductance and leakage.
+    ///
+    /// `l0 = 1`, `L0 = [[lm*n1^2 + leak, lm*n1*n2], [lm*n1*n2, lm*n2^2 + leak]]`.
+    /// A full-rank `L0` keeps the port currents as states, so the AC behaviour
+    /// is the ordinary coupled-inductor model `u = R i + jωL i`; the ratio is
+    /// close to `n1 : n2` when `leak` is small compared with `lm*n^2`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transformer(
+        &mut self,
+        n1: f64,
+        n2: f64,
+        lm: f64,
+        leak: f64,
+        r1: f64,
+        r2: f64,
+        primary: (NodeId, NodeId),
+        secondary: (NodeId, NodeId),
+    ) -> ElementId {
+        let l11 = lm * n1 * n1 + leak;
+        let l22 = lm * n2 * n2 + leak;
+        let l12 = lm * n1 * n2;
+        let l0 = Mat::from_rows(&[&[l11, l12], &[l12, l22]]).expect("2x2");
+        let element = self.element(ElementData::mutual_network(vec![r1, r2], 1.0, l0));
+        self.connect(element, 0, primary.0);
+        self.connect(element, 1, primary.1);
+        self.connect(element, 2, secondary.0);
+        self.connect(element, 3, secondary.1);
+        element
+    }
+
+    /// Ideal-transformer-shaped mutual network (`L0 = N Nᵀ`, rank one).
+    pub fn ideal_transformer(
+        &mut self,
+        n1: f64,
+        n2: f64,
+        primary: (NodeId, NodeId),
+        secondary: (NodeId, NodeId),
+    ) -> ElementId {
+        let l0 = Mat::from_rows(&[&[n1 * n1, n1 * n2], &[n1 * n2, n2 * n2]]).expect("2x2");
+        let element = self.element(ElementData::mutual_network(vec![0.0, 0.0], 1.0, l0));
+        self.connect(element, 0, primary.0);
+        self.connect(element, 1, primary.1);
+        self.connect(element, 2, secondary.0);
+        self.connect(element, 3, secondary.1);
+        element
+    }
+
+    /// DC voltage source.
+    pub fn voltage_source_dc(&mut self, value: f64, a: NodeId, b: NodeId) -> ElementId {
+        let element = self.element(ElementData::voltage_source(
+            Some(Waveform::Const(value)),
+            None,
+        ));
+        self.connect(element, 0, a);
+        self.connect(element, 1, b);
+        element
+    }
+
+    /// AC voltage source (constant envelope).
+    pub fn voltage_source_ac(&mut self, value: f64, a: NodeId, b: NodeId) -> ElementId {
+        let element = self.element(ElementData::voltage_source(
+            None,
+            Some(Waveform::Const(value)),
+        ));
+        self.connect(element, 0, a);
+        self.connect(element, 1, b);
+        element
+    }
+
+    /// DC current source injecting `value` into node `a`.
+    pub fn current_source_dc(&mut self, value: f64, a: NodeId, b: NodeId) -> ElementId {
+        let element = self.element(ElementData::current_source(
+            Some(Waveform::Const(value)),
+            None,
+        ));
+        self.connect(element, 0, a);
+        self.connect(element, 1, b);
+        element
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot accessors
+// ---------------------------------------------------------------------------
+
+/// Index of a node in the snapshot arrays.
+pub fn node_slot(world: &mut World, node: NodeId) -> usize {
+    let layout = world.layout().expect("layout");
+    layout.nodes[node.index as usize]
+        .expect("node in layout")
+        .snapshot as usize
+}
+
+/// DC node voltage.
+pub fn node_dc(world: &mut World, node: NodeId) -> f64 {
+    let slot = node_slot(world, node);
+    world.snapshot().expect("snapshot").nodes_dc[slot]
+}
+
+/// AC node voltage envelope (relative to the reference frame).
+pub fn node_ac(world: &mut World, node: NodeId) -> Complex64 {
+    let slot = node_slot(world, node);
+    let snapshot = world.snapshot().expect("snapshot");
+    Complex64::new(snapshot.nodes_ac_re[slot], snapshot.nodes_ac_im[slot])
+}
+
+/// One branch (group current) of an element on the DC channel.
+pub fn branch_dc(world: &mut World, element: ElementId, offset: usize) -> f64 {
+    let slot = branch_slot(world, element, offset);
+    world.snapshot().expect("snapshot").branches_dc[slot]
+}
+
+/// One branch (group current) of an element on the AC channel.
+pub fn branch_ac(world: &mut World, element: ElementId, offset: usize) -> Complex64 {
+    let slot = branch_slot(world, element, offset);
+    let snapshot = world.snapshot().expect("snapshot");
+    Complex64::new(
+        snapshot.branches_ac_re[slot],
+        snapshot.branches_ac_im[slot],
+    )
+}
+
+fn branch_slot(world: &mut World, element: ElementId, offset: usize) -> usize {
+    let layout = world.layout().expect("layout");
+    let range = layout.elements[element.index as usize]
+        .as_ref()
+        .expect("element in layout")
+        .branch
+        .clone()
+        .expect("element has branches");
+    range.start as usize + offset
+}
+
+/// One declared snapshot column of an element.
+pub fn column(world: &mut World, element: ElementId, offset: usize) -> f64 {
+    let slot = column_slot(world, element, offset);
+    world.snapshot().expect("snapshot").columns[slot]
+}
+
+fn column_slot(world: &mut World, element: ElementId, offset: usize) -> usize {
+    let layout = world.layout().expect("layout");
+    let range = layout.elements[element.index as usize]
+        .as_ref()
+        .expect("element in layout")
+        .columns
+        .clone()
+        .expect("element declares columns");
+    range.start as usize + offset
+}
+
+/// Generator columns: `(delta, omega, omega_e, p_e, q_e)`.
+pub fn generator_columns(world: &mut World, generator: ElementId) -> (f64, f64, f64, f64, f64) {
+    let slot = column_slot(world, generator, 0);
+    let snapshot = world.snapshot().expect("snapshot");
+    (
+        snapshot.columns[slot],
+        snapshot.columns[slot + 1],
+        snapshot.columns[slot + 2],
+        snapshot.columns[slot + 3],
+        snapshot.columns[slot + 4],
+    )
+}
+
+/// VSC columns: `(p, q, u_dc, i_dc, x_i)`.
+pub fn vsc_columns(world: &mut World, vsc: ElementId) -> (f64, f64, f64, f64, f64) {
+    let slot = column_slot(world, vsc, 0);
+    let snapshot = world.snapshot().expect("snapshot");
+    (
+        snapshot.columns[slot],
+        snapshot.columns[slot + 1],
+        snapshot.columns[slot + 2],
+        snapshot.columns[slot + 3],
+        snapshot.columns[slot + 4],
+    )
+}
+
+/// LCC columns: `(alpha, gamma, u_d, i_d, p_ac, q_ac)`.
+pub fn lcc_columns(world: &mut World, lcc: ElementId) -> (f64, f64, f64, f64, f64, f64) {
+    let slot = column_slot(world, lcc, 0);
+    let snapshot = world.snapshot().expect("snapshot");
+    (
+        snapshot.columns[slot],
+        snapshot.columns[slot + 1],
+        snapshot.columns[slot + 2],
+        snapshot.columns[slot + 3],
+        snapshot.columns[slot + 4],
+        snapshot.columns[slot + 5],
+    )
+}
+
+/// Copies the current snapshot so it can be compared after advancing.
+pub fn snapshot_copy(world: &mut World) -> Snapshot {
+    world.snapshot().expect("snapshot").clone()
+}
+
+/// Samples the AC envelope of a waveform at the current state.
+pub fn envelope(world: &World, waveform: &Waveform) -> Complex64 {
+    let state = world.state();
+    waveform.ac_value(state.t, state.phi)
+}
+
+// ---------------------------------------------------------------------------
+// Assertions
+// ---------------------------------------------------------------------------
+
+/// Asserts a relative/absolute tolerance.
+#[track_caller]
+pub fn assert_close(actual: f64, expected: f64, tolerance: f64, label: &str) {
+    let scale = actual.abs().max(expected.abs()).max(1.0);
+    let error = (actual - expected).abs();
+    assert!(
+        error <= tolerance * scale,
+        "{label}: got {actual}, want {expected} (error {error}, tolerance {tolerance})"
+    );
+}
+
+/// Asserts a complex relative/absolute tolerance.
+#[track_caller]
+pub fn assert_complex_close(actual: Complex64, expected: Complex64, tolerance: f64, label: &str) {
+    let error = (actual - expected).abs();
+    let scale = actual.abs().max(expected.abs()).max(1.0);
+    assert!(
+        error <= tolerance * scale,
+        "{label}: got {actual:?}, want {expected:?} (error {error}, tolerance {tolerance})"
+    );
+}
+
+/// Asserts that every snapshot value is finite.
+#[track_caller]
+pub fn assert_finite(world: &mut World, label: &str) {
+    let snapshot = world.snapshot().expect("snapshot");
+    assert!(
+        snapshot.nodes_dc.iter().all(|value| value.is_finite())
+            && snapshot.nodes_ac_re.iter().all(|value| value.is_finite())
+            && snapshot.nodes_ac_im.iter().all(|value| value.is_finite())
+            && snapshot.branches_dc.iter().all(|value| value.is_finite())
+            && snapshot.branches_ac_re.iter().all(|value| value.is_finite())
+            && snapshot.branches_ac_im.iter().all(|value| value.is_finite())
+            && snapshot.columns.iter().all(|value| value.is_finite()),
+        "{label}: non-finite value in the snapshot"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Dense phasor reference solver
+// ---------------------------------------------------------------------------
+
+/// Small dense complex linear algebra for the reference solver.
+pub mod cplx {
+    use ccineud_core::field::Complex64;
+
+    /// Solves `A x = b` with partial pivoting; `None` when singular.
+    pub fn solve(matrix: &mut [Vec<Complex64>], rhs: &mut [Complex64]) -> Option<Vec<Complex64>> {
+        let n = rhs.len();
+        for column in 0..n {
+            let mut pivot = column;
+            for row in column + 1..n {
+                if matrix[row][column].abs() > matrix[pivot][column].abs() {
+                    pivot = row;
+                }
+            }
+            if matrix[pivot][column].abs() < 1e-15 {
+                return None;
+            }
+            if pivot != column {
+                matrix.swap(pivot, column);
+                rhs.swap(pivot, column);
+            }
+            let pivot_value = matrix[column][column];
+            for row in column + 1..n {
+                let factor = matrix[row][column] / pivot_value;
+                if factor == Complex64::ZERO {
+                    continue;
+                }
+                for col in column..n {
+                    let value = matrix[column][col] * factor;
+                    matrix[row][col] -= value;
+                }
+                let value = rhs[column] * factor;
+                rhs[row] -= value;
+            }
+        }
+        let mut x = vec![Complex64::ZERO; n];
+        for row in (0..n).rev() {
+            let mut sum = rhs[row];
+            for col in row + 1..n {
+                sum -= matrix[row][col] * x[col];
+            }
+            x[row] = sum / matrix[row][row];
+        }
+        Some(x)
+    }
+
+    /// Inverts a square complex matrix; `None` when singular.
+    pub fn inverse(matrix: &[Vec<Complex64>]) -> Option<Vec<Vec<Complex64>>> {
+        let n = matrix.len();
+        let mut augmented: Vec<Vec<Complex64>> = Vec::with_capacity(n);
+        for row in 0..n {
+            let mut line = matrix[row].clone();
+            for col in 0..n {
+                line.push(if col == row {
+                    Complex64::ONE
+                } else {
+                    Complex64::ZERO
+                });
+            }
+            augmented.push(line);
+        }
+        for column in 0..n {
+            let mut pivot = column;
+            for row in column + 1..n {
+                if augmented[row][column].abs() > augmented[pivot][column].abs() {
+                    pivot = row;
+                }
+            }
+            if augmented[pivot][column].abs() < 1e-15 {
+                return None;
+            }
+            augmented.swap(pivot, column);
+            let pivot_value = augmented[column][column];
+            for col in 0..2 * n {
+                augmented[column][col] = augmented[column][col] / pivot_value;
+            }
+            for row in 0..n {
+                if row == column {
+                    continue;
+                }
+                let factor = augmented[row][column];
+                if factor == Complex64::ZERO {
+                    continue;
+                }
+                for col in 0..2 * n {
+                    let value = augmented[column][col] * factor;
+                    augmented[row][col] -= value;
+                }
+            }
+        }
+        Some(
+            augmented
+                .into_iter()
+                .map(|line| line[n..].to_vec())
+                .collect(),
+        )
+    }
+}
+
+/// A dense complex MNA reference for the AC envelope (or DC) equations.
+///
+/// The model is the same one the core solves at steady state: `R`, `C` at the
+/// reference frequency, `n`-port mutual networks as `Y = (R + jωL)^{-1}`, ideal
+/// voltage sources and injected currents. Use it to assert a whole circuit, not
+/// just one element.
+pub struct Phasor {
+    nodes: usize,
+    reference: usize,
+    admittance: Vec<Vec<Complex64>>,
+    voltage_sources: Vec<(usize, usize, Complex64)>,
+    current_sources: Vec<(usize, usize, Complex64)>,
+}
+
+impl Phasor {
+    /// New reference network on `nodes` nodes; `reference` is the voltage zero.
+    pub fn new(nodes: usize, reference: usize) -> Phasor {
+        Phasor {
+            nodes,
+            reference,
+            admittance: vec![vec![Complex64::ZERO; nodes]; nodes],
+            voltage_sources: Vec::new(),
+            current_sources: Vec::new(),
+        }
+    }
+
+    /// Admittance between two nodes (current from `a` to `b` is `y*(Va-Vb)`).
+    pub fn admittance(&mut self, a: usize, b: usize, y: Complex64) {
+        self.admittance[a][a] += y;
+        self.admittance[b][b] += y;
+        self.admittance[a][b] -= y;
+        self.admittance[b][a] -= y;
+    }
+
+    /// Resistor.
+    pub fn resistor(&mut self, a: usize, b: usize, r: f64) {
+        self.admittance(a, b, Complex64::new(1.0 / r, 0.0));
+    }
+
+    /// Capacitor at angular frequency `omega`.
+    pub fn capacitor(&mut self, a: usize, b: usize, c: f64, omega: f64) {
+        self.admittance(a, b, Complex64::new(0.0, omega * c));
+    }
+
+    /// One-port series RL branch (`r + jωl`).
+    pub fn inductor(&mut self, a: usize, b: usize, r: f64, l: f64, omega: f64) {
+        let z = Complex64::new(r, omega * l);
+        self.admittance(a, b, Complex64::ONE / z);
+    }
+
+    /// `n`-port mutual network from its `R`, `l0` and `L0` parameters.
+    pub fn mutual(
+        &mut self,
+        ports: &[(usize, usize)],
+        r: &[f64],
+        l0: f64,
+        l0m: &Mat,
+        omega: f64,
+    ) {
+        let n = ports.len();
+        assert_eq!(r.len(), n, "one series resistor per port");
+        assert_eq!(l0m.rows as usize, n, "L0 dimension");
+        let mut z = vec![vec![Complex64::ZERO; n]; n];
+        for row in 0..n {
+            for col in 0..n {
+                z[row][col] = Complex64::new(0.0, omega * l0 * l0m.at(row, col));
+            }
+            z[row][row] += Complex64::new(r[row], 0.0);
+        }
+        let y = cplx::inverse(&z).expect("full-rank mutual network");
+        self.port_admittance(ports, &y);
+    }
+
+    /// Stamps a dense `n`-port admittance matrix `i = Y u`.
+    pub fn port_admittance(&mut self, ports: &[(usize, usize)], y: &[Vec<Complex64>]) {
+        for row in 0..ports.len() {
+            for col in 0..ports.len() {
+                let value = y[row][col];
+                let (a1, b1) = ports[row];
+                let (a2, b2) = ports[col];
+                self.admittance[a1][a2] += value;
+                self.admittance[a1][b2] -= value;
+                self.admittance[b1][a2] -= value;
+                self.admittance[b1][b2] += value;
+            }
+        }
+    }
+
+    /// Ideal voltage source `V(a) - V(b) = e`.
+    pub fn voltage_source(&mut self, a: usize, b: usize, e: Complex64) {
+        self.voltage_sources.push((a, b, e));
+    }
+
+    /// Current source injecting `i` into node `a` (and removing it from `b`).
+    pub fn current_source(&mut self, a: usize, b: usize, i: Complex64) {
+        self.current_sources.push((a, b, i));
+    }
+
+    /// Solves the network; returns one node voltage per node (reference = 0).
+    pub fn solve(&self) -> Vec<Complex64> {
+        let keep: Vec<usize> = (0..self.nodes).filter(|n| *n != self.reference).collect();
+        let position: Vec<Option<usize>> = {
+            let mut map = vec![None; self.nodes];
+            for (index, node) in keep.iter().enumerate() {
+                map[*node] = Some(index);
+            }
+            map
+        };
+        let m = keep.len() + self.voltage_sources.len();
+        let mut matrix = vec![vec![Complex64::ZERO; m]; m];
+        let mut rhs = vec![Complex64::ZERO; m];
+        for (row, node) in keep.iter().enumerate() {
+            for (col, other) in keep.iter().enumerate() {
+                matrix[row][col] = self.admittance[*node][*other];
+            }
+            let mut injection = Complex64::ZERO;
+            for (a, b, value) in &self.current_sources {
+                if *a == *node {
+                    injection += *value;
+                }
+                if *b == *node {
+                    injection -= *value;
+                }
+            }
+            rhs[row] = injection;
+        }
+        for (k, (a, b, e)) in self.voltage_sources.iter().enumerate() {
+            let row = keep.len() + k;
+            if let Some(col) = position[*a] {
+                matrix[row][col] = Complex64::ONE;
+                matrix[col][row] = Complex64::ONE;
+            }
+            if let Some(col) = position[*b] {
+                matrix[row][col] = -Complex64::ONE;
+                matrix[col][row] = -Complex64::ONE;
+            }
+            rhs[row] = *e;
+        }
+        let solution = cplx::solve(&mut matrix, &mut rhs).expect("reference network is solvable");
+        let mut voltages = vec![Complex64::ZERO; self.nodes];
+        for (index, node) in keep.iter().enumerate() {
+            voltages[*node] = solution[index];
+        }
+        voltages
+    }
+}
+
+/// Reads the AC envelope of a node as a phasor for the reference solver.
+pub fn ac_node_voltage(world: &mut World, node: NodeId) -> Complex64 {
+    node_ac(world, node)
+}
+
+/// Phasor value of a DC-channel voltage (imaginary part is zero).
+pub fn dc_node_voltage(world: &mut World, node: NodeId) -> Complex64 {
+    Complex64::new(node_dc(world, node), 0.0)
+}
+
+/// Whether the reference frame channel is active for a source.
+pub fn channel_value(waveform: &Waveform, channel: Channel, t: f64, phi: f64) -> Complex64 {
+    waveform.value(channel, t, phi)
+}

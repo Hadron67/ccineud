@@ -9,6 +9,8 @@
 pub mod advance;
 pub mod archive;
 pub mod edit;
+#[cfg(test)]
+mod invariants;
 
 use std::collections::BTreeSet;
 
@@ -82,6 +84,9 @@ pub struct StateInfo {
     pub rejected_steps: u64,
     /// Numeric refactorisation counter.
     pub refactorizations: u64,
+    /// Per-element frequency reports of the current step (the inputs of the
+    /// weighted reference-frequency average); empty when nothing reports.
+    pub frequencies: Vec<crate::run::FreqSample>,
 }
 
 /// Information returned by `load`.
@@ -283,6 +288,7 @@ impl World {
             step_count: self.state.step_count,
             rejected_steps: self.state.rejected_steps,
             refactorizations: self.state.refactorizations,
+            frequencies: crate::run::frequency_samples(&self.compiled, &self.state),
         }
     }
 

@@ -1,0 +1,823 @@
+#![allow(clippy::needless_range_loop)]
+//! Element behaviour in a complete circuit.
+//!
+//! The unit tests in `src/model` check plans and local derivatives; these tests
+//! check what each built-in variant actually does to the network solution,
+//! against a dense phasor reference (`common::Phasor`) or a closed-form
+//! transient response.
+
+mod common;
+
+use ccineud_core::api::{
+    Code, ElementData, Generator, InitTarget, InitialPlan, InitialValue, Lcc, Segment, Vsc,
+    Waveform, World,
+};
+use ccineud_core::field::Complex64;
+use ccineud_core::linalg::Mat;
+use common::*;
+
+fn matrices(rows: &[&[f64]]) -> Mat {
+    Mat::from_rows(rows).expect("matrix")
+}
+
+// ---------------------------------------------------------------------------
+// R, C and the multiport networks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resistor_dc_divider_and_current_sign() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let b = circuit.node();
+    circuit.voltage_source_dc(3.0, a, g);
+    let r1 = circuit.resistor(1.0, a, b);
+    let r2 = circuit.resistor(2.0, b, g);
+    let mut world = loaded(circuit.netlist, config_at(1e-3, 0.0));
+    world.advance_for(1e-3).expect("advance");
+    assert_close(node_dc(&mut world, b), 2.0, 1e-9, "divider voltage");
+    assert_close(branch_dc(&mut world, r1, 0), 1.0, 1e-9, "r1 current");
+    assert_close(branch_dc(&mut world, r2, 0), 1.0, 1e-9, "r2 current");
+}
+
+#[test]
+fn current_source_injects_positive() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let source = circuit.current_source_dc(1.0, a, g);
+    let resistor = circuit.resistor(2.0, a, g);
+    let mut world = loaded(circuit.netlist, config_at(1e-3, 0.0));
+    world.advance_for(1e-3).expect("advance");
+    // `z = 1` is injected into the network; the inward terminal current is -z.
+    assert_close(node_dc(&mut world, a), 2.0, 1e-9, "injected node voltage");
+    assert_close(branch_dc(&mut world, source, 0), -1.0, 1e-9, "source branch");
+    assert_close(branch_dc(&mut world, resistor, 0), 1.0, 1e-9, "load branch");
+}
+
+#[test]
+fn capacitor_matches_a_dense_phasor_reference() {
+    let omega = OMEGA_50;
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let b = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(10.0)),
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    let resistor = circuit.resistor(10.0, a, b);
+    let capacitor = circuit.capacitor(1.0e-4, b, g);
+
+    let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
+    world.advance_for(0.05).expect("settle");
+
+    let mut reference = Phasor::new(3, g.index as usize);
+    reference.voltage_source(a.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
+    reference.resistor(a.index as usize, b.index as usize, 10.0);
+    reference.capacitor(b.index as usize, g.index as usize, 1.0e-4, omega);
+    let solution = reference.solve();
+
+    assert_complex_close(
+        node_ac(&mut world, b),
+        solution[b.index as usize],
+        1e-6,
+        "capacitor node voltage",
+    );
+    let voltage_b = solution[b.index as usize];
+    assert_complex_close(
+        branch_ac(&mut world, capacitor, 0),
+        voltage_b * Complex64::new(0.0, omega * 1.0e-4),
+        1e-6,
+        "capacitor current",
+    );
+    assert_complex_close(
+        branch_ac(&mut world, resistor, 0),
+        (Complex64::new(10.0, 0.0) - voltage_b) / Complex64::new(10.0, 0.0),
+        1e-6,
+        "resistor current",
+    );
+    assert_finite(&mut world, "capacitor");
+}
+
+#[test]
+fn capacitor_discharge_loses_energy_monotonically() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let capacitor = circuit.capacitor(1.0, a, g);
+    let resistor = circuit.resistor(1.0, a, g);
+    let mut config = config_at(0.01, 0.0);
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![InitialValue {
+            channel: Some(ccineud_core::api::Channel::Dc),
+            target: InitTarget::Node(a),
+            segment: Segment::NodeVoltage,
+            index: 0,
+            value: 1.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    let mut previous_energy = f64::INFINITY;
+    for _ in 0..10 {
+        world.step().expect("step");
+        let voltage = node_dc(&mut world, a);
+        let energy = 0.5 * voltage * voltage;
+        assert!(energy <= previous_energy + 1e-12, "energy increased");
+        previous_energy = energy;
+    }
+    assert!(node_dc(&mut world, a).abs() < 1.0);
+    let _ = (capacitor, resistor);
+}
+
+#[test]
+fn resistor_network_follows_its_matrix() {
+    let omega = OMEGA_50;
+    let r = matrices(&[&[1.0, 0.5], &[0.5, 2.0]]);
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let bus1 = circuit.node();
+    let bus2 = circuit.node();
+    let network = circuit.element(ElementData::resistor_network(r.clone()));
+    circuit.connect(network, 0, bus1);
+    circuit.connect(network, 1, bus2);
+    circuit.connect(network, 2, g);
+    let source = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(10.0)),
+    ));
+    circuit.connect(source, 0, bus1);
+    circuit.connect(source, 1, g);
+    let load = circuit.resistor(1.0, bus2, g);
+
+    let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
+    world.advance_for(0.05).expect("settle");
+
+    let y = cplx::inverse(&[
+        vec![Complex64::new(1.0, 0.0), Complex64::new(0.5, 0.0)],
+        vec![Complex64::new(0.5, 0.0), Complex64::new(2.0, 0.0)],
+    ])
+    .expect("inverse");
+    let mut reference = Phasor::new(3, g.index as usize);
+    reference.voltage_source(bus1.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
+    reference.port_admittance(
+        &[
+            (bus1.index as usize, g.index as usize),
+            (bus2.index as usize, g.index as usize),
+        ],
+        &y,
+    );
+    reference.resistor(bus2.index as usize, g.index as usize, 1.0);
+    let solution = reference.solve();
+    let solution = [solution[bus1.index as usize], solution[bus2.index as usize]];
+
+    let u = [
+        node_ac(&mut world, bus1),
+        node_ac(&mut world, bus2),
+    ];
+    for (index, expected) in solution.iter().enumerate() {
+        assert_complex_close(u[index], *expected, 1e-6, "network port voltage");
+    }
+    let currents = [
+        branch_ac(&mut world, network, 0),
+        branch_ac(&mut world, network, 1),
+    ];
+    for row in 0..2 {
+        // The reference terminal is at zero, so the port voltages are `u`.
+        let expected = (0..2).fold(Complex64::ZERO, |sum, col| sum + y[row][col] * u[col]);
+        assert_complex_close(currents[row], expected, 1e-6, "port current");
+    }
+    let _ = load;
+}
+
+#[test]
+fn capacitor_network_follows_its_matrix() {
+    let omega = OMEGA_50;
+    let c = matrices(&[&[1.0e-4, 0.2e-4], &[0.2e-4, 2.0e-4]]);
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let bus1 = circuit.node();
+    let bus2 = circuit.node();
+    let network = circuit.element(ElementData::capacitor_network(c.clone()));
+    circuit.connect(network, 0, bus1);
+    circuit.connect(network, 1, bus2);
+    circuit.connect(network, 2, g);
+    let source = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(10.0)),
+    ));
+    circuit.connect(source, 0, bus1);
+    circuit.connect(source, 1, g);
+    circuit.resistor(10.0, bus2, g);
+
+    let mut world = loaded(circuit.netlist, config_at(1e-5, omega));
+    world.advance_for(0.03).expect("settle");
+
+    let mut y = vec![vec![Complex64::ZERO; 2]; 2];
+    for row in 0..2 {
+        for col in 0..2 {
+            y[row][col] = Complex64::new(0.0, omega * c.at(row, col));
+        }
+    }
+    let mut reference = Phasor::new(3, g.index as usize);
+    reference.voltage_source(bus1.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
+    reference.port_admittance(
+        &[
+            (bus1.index as usize, g.index as usize),
+            (bus2.index as usize, g.index as usize),
+        ],
+        &y,
+    );
+    reference.resistor(bus2.index as usize, g.index as usize, 10.0);
+    let solution = reference.solve();
+    assert_complex_close(
+        node_ac(&mut world, bus2),
+        solution[bus2.index as usize],
+        1e-5,
+        "capacitor-network node voltage",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mutual network: inductor and transformer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn one_port_rl_matches_the_closed_form_step_response() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let b = circuit.node();
+    circuit.voltage_source_dc(10.0, a, g);
+    circuit.resistor(10.0, a, b);
+    let inductor = circuit.inductor(0.0, 0.05, b, g); // tau = 5 ms
+    let mut world = loaded(circuit.netlist, config_at(1e-4, 0.0));
+    world.advance_for(0.005).expect("one tau");
+    let expected = 1.0 - (-1.0f64).exp();
+    // The source is sampled at the step end, so the discrete step response lags
+    // the continuous one by half a step; allow for that offset.
+    assert_close(branch_dc(&mut world, inductor, 0), expected, 6e-3, "i(tau)");
+    world.advance_for(0.045).expect("settle");
+    assert_close(branch_dc(&mut world, inductor, 0), 1.0, 1e-4, "steady current");
+}
+
+#[test]
+fn one_port_rl_matches_a_dense_phasor_reference() {
+    let omega = OMEGA_50;
+    let l = 10.0 / omega; // reactance 10 ohm
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let b = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(10.0)),
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    let resistor = circuit.resistor(10.0, a, b);
+    let inductor = circuit.inductor(0.0, l, b, g);
+    let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
+    world.advance_for(0.1).expect("settle");
+
+    let mut reference = Phasor::new(3, g.index as usize);
+    reference.voltage_source(a.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
+    reference.resistor(a.index as usize, b.index as usize, 10.0);
+    reference.inductor(b.index as usize, g.index as usize, 0.0, l, omega);
+    let solution = reference.solve();
+    assert_complex_close(
+        node_ac(&mut world, b),
+        solution[b.index as usize],
+        1e-6,
+        "inductor voltage",
+    );
+    assert_complex_close(
+        branch_ac(&mut world, inductor, 0),
+        solution[b.index as usize] / Complex64::new(0.0, omega * l),
+        1e-6,
+        "inductor current",
+    );
+    assert_complex_close(
+        branch_ac(&mut world, resistor, 0),
+        (Complex64::new(10.0, 0.0) - solution[b.index as usize]) / Complex64::new(10.0, 0.0),
+        1e-6,
+        "resistor current",
+    );
+}
+
+#[test]
+fn two_winding_transformer_steps_the_voltage_up() {
+    let omega = OMEGA_50;
+    let n1 = 10.0;
+    let n2 = 1.0;
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let primary = circuit.node();
+    let secondary = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(100.0)),
+    ));
+    circuit.connect(source, 0, primary);
+    circuit.connect(source, 1, g);
+    let transformer = circuit.transformer(
+        n1,
+        n2,
+        1.0e-4,
+        1.0e-5,
+        0.05,
+        0.05,
+        (primary, g),
+        (secondary, g),
+    );
+    let load = circuit.resistor(1.0, secondary, g);
+
+    let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
+    world.advance_for(2.0).expect("settle");
+    let _ = load;
+
+    let u1 = node_ac(&mut world, primary);
+    let u2 = node_ac(&mut world, secondary);
+    assert_close(u1.re, 100.0, 1e-6, "primary voltage");
+    let ratio = (u1 / u2).re;
+    assert!(
+        (ratio - 10.0).abs() < 1.0,
+        "step-up ratio {ratio} is not close to 10"
+    );
+    let i1 = branch_ac(&mut world, transformer, 0);
+    let i2 = branch_ac(&mut world, transformer, 1);
+    // Power in equals power out (both currents are inward at the + terminals).
+    let power_in = u1 * i1.conj();
+    let power_out = u2 * i2.conj();
+    // The port currents are peak envelopes, so `Re(U I*)` carries the same
+    // factor on both sides and the winding copper loss is `r*|I|^2`.
+    let copper_loss = 0.05 * i1.norm_sqr() + 0.05 * i2.norm_sqr();
+    let scale = power_in.re.abs().max(1.0);
+    assert!(
+        (power_in.re + power_out.re - copper_loss).abs() <= 1e-1 * scale,
+        "transformer power: {} + {} + {copper_loss} (scale {scale})",
+        power_in.re,
+        power_out.re
+    );
+    // A dense phasor reference of the same coupled-inductor model.
+    let l0 = matrices(&[
+        &[1.0e-4 * n1 * n1 + 1.0e-5, 1.0e-4 * n1 * n2],
+        &[1.0e-4 * n1 * n2, 1.0e-4 * n2 * n2 + 1.0e-5],
+    ]);
+    let mut reference = Phasor::new(3, g.index as usize);
+    reference.voltage_source(
+        primary.index as usize,
+        g.index as usize,
+        Complex64::new(100.0, 0.0),
+    );
+    reference.mutual(
+        &[
+            (primary.index as usize, g.index as usize),
+            (secondary.index as usize, g.index as usize),
+        ],
+        &[0.05, 0.05],
+        1.0,
+        &l0,
+        omega,
+    );
+    reference.resistor(secondary.index as usize, g.index as usize, 1.0);
+    let solution = reference.solve();
+    assert_complex_close(u2, solution[secondary.index as usize], 1e-4, "transformer");
+}
+
+#[test]
+fn zero_inductance_mutual_network_is_a_resistor() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let b = circuit.node();
+    circuit.voltage_source_dc(10.0, a, g);
+    let element = circuit.element(ElementData::mutual_network(
+        vec![5.0],
+        0.0,
+        matrices(&[&[1.0]]),
+    ));
+    circuit.connect(element, 0, b);
+    circuit.connect(element, 1, g);
+    circuit.resistor(5.0, a, b);
+    let mut world = loaded(circuit.netlist, config_at(1e-3, 0.0));
+    world.advance_for(1e-3).expect("advance");
+    assert_close(node_dc(&mut world, b), 5.0, 1e-9, "half of the divider");
+    assert_close(branch_dc(&mut world, element, 0), 1.0, 1e-9, "current");
+}
+
+/// A DC current trapped in a one-port inductor decays with `L/R`.
+#[test]
+fn dc_current_in_an_inductor_decays_with_l_over_r() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let inductor = circuit.inductor(0.0, 0.1, a, g);
+    let resistor = circuit.resistor(10.0, a, g);
+    let mut config = config_at(5e-4, 0.0);
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![InitialValue {
+            channel: Some(ccineud_core::api::Channel::Dc),
+            target: InitTarget::Element(inductor),
+            segment: Segment::GroupCurrent,
+            index: 0,
+            value: 1.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(0.01).expect("one tau");
+    let expected = (-1.0f64).exp();
+    assert_close(
+        branch_dc(&mut world, inductor, 0),
+        expected,
+        2e-2,
+        "i(tau)",
+    );
+    // The resistor current is equal and opposite.
+    assert_close(
+        branch_dc(&mut world, resistor, 0),
+        -branch_dc(&mut world, inductor, 0),
+        1e-9,
+        "return current",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sources and waveforms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn voltage_source_uses_both_channels() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        Some(Waveform::Const(3.0)),
+        Some(Waveform::Const(5.0)),
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    circuit.resistor(1.0, a, g);
+    let mut world = loaded(circuit.netlist, config_at(1e-4, OMEGA_50));
+    world.advance_for(1e-4).expect("advance");
+    assert_close(node_dc(&mut world, a), 3.0, 1e-12, "dc value");
+    assert_complex_close(
+        node_ac(&mut world, a),
+        Complex64::new(5.0, 0.0),
+        1e-12,
+        "ac envelope",
+    );
+}
+
+#[test]
+fn sine_on_the_ac_channel_uses_the_reference_phase() {
+    let omega = OMEGA_50;
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Sine {
+            amp: 2.0,
+            freq: 50.0,
+            phase: std::f64::consts::FRAC_PI_2,
+        }),
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    circuit.resistor(1.0, a, g);
+    let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
+    world.advance_for(0.01).expect("advance");
+    // freq = omega/2pi, phi = omega*t: the envelope is amp*exp(j*phase).
+    assert_complex_close(
+        node_ac(&mut world, a),
+        Complex64::new(0.0, 2.0),
+        1e-9,
+        "constant envelope",
+    );
+    // A different absolute frequency rotates in the reference frame.
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Sine {
+            amp: 2.0,
+            freq: 60.0,
+            phase: 0.0,
+        }),
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    circuit.resistor(1.0, a, g);
+    let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
+    world.step().expect("step");
+    let first = node_ac(&mut world, a);
+    world.step().expect("step");
+    let second = node_ac(&mut world, a);
+    let rate = (second / first).arg() / world.state().dt;
+    assert_close(rate, TAU * 60.0 - omega, 1e-2, "envelope rotation");
+}
+
+#[test]
+fn sine_on_the_dc_channel_is_a_real_sine() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        Some(Waveform::Sine {
+            amp: 1.0,
+            freq: 1.0,
+            phase: 0.0,
+        }),
+        None,
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    circuit.resistor(1.0, a, g);
+    let mut world = loaded(circuit.netlist, config_at(0.01, 0.0));
+    // sin(2*pi*1*0.25) = 1; the source is sampled at the step end.
+    for _ in 0..25 {
+        world.step().expect("step");
+    }
+    assert_close(node_dc(&mut world, a), 1.0, 1e-9, "sine at t=0.25");
+}
+
+#[test]
+fn step_and_pwl_waveforms_are_sampled_at_the_step_end() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        Some(Waveform::Step {
+            t0: 0.045,
+            before: 0.0,
+            after: 2.0,
+        }),
+        None,
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    circuit.resistor(1.0, a, g);
+    let mut world = loaded(circuit.netlist, config_at(0.01, 0.0));
+    for _ in 0..4 {
+        world.step().expect("step");
+    }
+    assert_close(node_dc(&mut world, a), 0.0, 1e-12, "before the step");
+    world.step().expect("step");
+    assert_close(node_dc(&mut world, a), 2.0, 1e-12, "at the step");
+
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let source = circuit.element(ElementData::voltage_source(
+        Some(Waveform::Pwl(vec![(0.0, 0.0), (0.1, 1.0)])),
+        None,
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    circuit.resistor(1.0, a, g);
+    let mut world = loaded(circuit.netlist, config_at(0.01, 0.0));
+    for _ in 0..5 {
+        world.step().expect("step");
+    }
+    assert_close(node_dc(&mut world, a), 0.5, 1e-9, "pwl midpoint");
+}
+
+#[test]
+fn complex_waveform_is_rejected_on_the_dc_channel() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let a = circuit.node();
+    let real = Box::new(Waveform::Const(1.0));
+    let imag = Box::new(Waveform::Const(2.0));
+    let source = circuit.element(ElementData::voltage_source(
+        Some(Waveform::Complex(real, imag)),
+        None,
+    ));
+    circuit.connect(source, 0, a);
+    circuit.connect(source, 1, g);
+    circuit.resistor(1.0, a, g);
+    let diagnostics = World::check(&circuit.netlist);
+    assert!(diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == Code::ComplexWaveformOnDc));
+}
+
+// ---------------------------------------------------------------------------
+// Generator
+// ---------------------------------------------------------------------------
+
+fn three_phase_generator() -> (Circuit, ccineud_core::api::ElementId, [ccineud_core::api::NodeId; 3])
+{
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let mut buses = [g; 3];
+    let generator = circuit.element(ElementData::generator(Generator::new(
+        3, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, 200.0,
+    )));
+    for k in 0..3u32 {
+        let bus = circuit.node();
+        buses[k as usize] = bus;
+        circuit.connect(generator, 2 * k, bus);
+        circuit.connect(generator, 2 * k + 1, g);
+        circuit.resistor(10.0, bus, g);
+    }
+    (circuit, generator, buses)
+}
+
+#[test]
+fn three_phase_generator_is_balanced() {
+    let (circuit, generator, buses) = three_phase_generator();
+    let mut config = config_at(1e-4, 200.0);
+    config.init = InitialPlan {
+        channels: [false, false],
+        values: vec![InitialValue {
+            channel: None,
+            target: InitTarget::Element(generator),
+            segment: Segment::InterfaceUnknown,
+            index: 1,
+            value: 200.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(0.01).expect("advance");
+    let voltages: Vec<Complex64> = buses.iter().map(|bus| node_ac(&mut world, *bus)).collect();
+    let magnitude = voltages[0].abs();
+    for (index, voltage) in voltages.iter().enumerate() {
+        assert_close(voltage.abs(), magnitude, 1e-9, "phase magnitude");
+        let expected = voltages[0].arg() - TAU * index as f64 / 3.0;
+        let mut error = voltage.arg() - expected;
+        while error > std::f64::consts::PI {
+            error -= TAU;
+        }
+        while error < -std::f64::consts::PI {
+            error += TAU;
+        }
+        assert!(error.abs() < 1e-6, "phase {index} offset {error}");
+    }
+    let (_, rotor, _, _, _) = generator_columns(&mut world, generator);
+    assert_close(rotor, 200.0, 1e-6, "rotor speed");
+}
+
+#[test]
+fn two_zero_impedance_generators_on_one_bus_are_rejected() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let bus = circuit.node();
+    for _ in 0..2 {
+        let generator = circuit.element(ElementData::generator(Generator::new(
+            1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 0.0, OMEGA_50,
+        )));
+        circuit.connect(generator, 0, bus);
+        circuit.connect(generator, 1, g);
+    }
+    let diagnostics = World::check(&circuit.netlist);
+    assert!(diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == Code::IdealVoltageSourceLoop));
+}
+
+/// On the DC channel the generator core is a zero voltage source (a short), so
+/// a trapped current decays through the stator resistance and reactance.
+#[test]
+fn generator_core_is_a_short_on_the_dc_channel() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let internal = circuit.node();
+    let mid = circuit.node();
+    let generator = circuit.element(ElementData::generator(Generator::new(
+        1, 1.0, 1, 1.0e6, 0.0, 0.0, 0.0, 0.0, OMEGA_50,
+    )));
+    circuit.connect(generator, 0, internal);
+    circuit.connect(generator, 1, g);
+    circuit.resistor(10.0, internal, mid);
+    let stator = circuit.inductor(0.0, 0.1, mid, g);
+    let mut config = config_at(5e-4, 0.0);
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![InitialValue {
+            channel: Some(ccineud_core::api::Channel::Dc),
+            target: InitTarget::Element(stator),
+            segment: Segment::GroupCurrent,
+            index: 0,
+            value: 1.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(0.01).expect("one tau");
+    assert_close(
+        branch_dc(&mut world, stator, 0),
+        (-1.0f64).exp(),
+        2e-2,
+        "decaying stator current",
+    );
+    // The internal node is held at the reference potential by the short.
+    assert_close(node_dc(&mut world, internal), 0.0, 1e-6, "short");
+}
+
+// ---------------------------------------------------------------------------
+// Converters
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vsc_holds_its_dc_voltage_reference() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let ac_bus = circuit.node();
+    let dc_bus = circuit.node();
+    let grid = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(1000.0)),
+    ));
+    circuit.connect(grid, 0, ac_bus);
+    circuit.connect(grid, 1, g);
+    let vsc = circuit.element(ElementData::vsc(Vsc {
+        n: 1,
+        beta: 1.0,
+        k_i: 20.0,
+        tau_i: 0.01,
+        p_max: 1.0e6,
+        i_max: 1.0e3,
+        p_loss: 0.0,
+        u_dc_ref: 1000.0,
+        q_ref: 0.0,
+        k_aw: 1.0,
+    }));
+    circuit.connect(vsc, 0, ac_bus);
+    circuit.connect(vsc, 1, g);
+    circuit.connect(vsc, 2, dc_bus);
+    circuit.connect(vsc, 3, g);
+    circuit.capacitor(0.01, dc_bus, g);
+    circuit.resistor(1000.0, dc_bus, g);
+    let mut config = config_at(2e-4, OMEGA_50);
+    // Start the DC bus at its reference: the current-source equation is
+    // singular at zero DC voltage, and a converter station would be
+    // pre-charged before it takes over.
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![InitialValue {
+            channel: Some(ccineud_core::api::Channel::Dc),
+            target: InitTarget::Node(dc_bus),
+            segment: Segment::NodeVoltage,
+            index: 0,
+            value: 1000.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(4.0).expect("advance");
+    let (p, q, u_dc, i_dc, _x_i) = vsc_columns(&mut world, vsc);
+    assert_close(u_dc, 1000.0, 5e-2, "dc voltage");
+    assert_close(q, 0.0, 1e-9, "reactive set point");
+    assert!(p.abs() > 1.0 && p.is_finite(), "vsc transfers active power");
+    // The converter delivers `u_dc^2 / R` to the DC load (zero losses):
+    // `P + (-Udc * Id_inward) = 0`.
+    assert_close(p - u_dc * i_dc, 0.0, 5e-2, "converter power balance");
+    assert_finite(&mut world, "vsc");
+}
+
+#[test]
+fn lcc_rectifier_regulates_the_dc_current() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let ac_bus = circuit.node();
+    let dc_bus = circuit.node();
+    let grid = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(1000.0)),
+    ));
+    circuit.connect(grid, 0, ac_bus);
+    circuit.connect(grid, 1, g);
+    let lcc = circuit.element(ElementData::lcc(Lcc {
+        n: 1,
+        n_bridges: 1,
+        alpha_min: 0.1,
+        alpha_max: 1.5,
+        i_max: 1.0e3,
+        p_loss: 0.0,
+        gamma_ref: 0.5,
+        i_d_ref: 1.0,
+        k_r: 20.0,
+        beta_r: 0.1,
+        k_aw: 1.0,
+        inverter: false,
+    }));
+    circuit.connect(lcc, 0, ac_bus);
+    circuit.connect(lcc, 1, g);
+    circuit.connect(lcc, 2, dc_bus);
+    circuit.connect(lcc, 3, g);
+    circuit.resistor(500.0, dc_bus, g);
+    let mut world = loaded(circuit.netlist, config_at(2e-4, OMEGA_50));
+    world.advance_for(1.0).expect("advance");
+    let (alpha, _gamma, _u_d, i_d, _p_ac, _q_ac) = lcc_columns(&mut world, lcc);
+    assert_close(i_d, 1.0, 5e-2, "regulated dc current");
+    assert!(
+        (0.1..=1.5).contains(&alpha),
+        "firing angle {alpha} outside its bounds"
+    );
+    assert_finite(&mut world, "lcc");
+}

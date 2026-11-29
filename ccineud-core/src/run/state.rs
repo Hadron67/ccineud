@@ -579,18 +579,36 @@ pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) ->
     diagnostics
 }
 
-/// Weighted reference-frequency update from the frequency reports.
+/// One element's frequency report at the current step.
 ///
-/// Returns the new angular frequency, or `None` when no element reports (the
-/// frequency then stays unchanged).
-pub fn reported_frequency(compiled: &Compiled, state: &State) -> Option<f64> {
+/// `StateInfo::frequencies` exposes these to the boundary layer, so tests and
+/// the UI can see which element contributed what to the reference-frequency
+/// average instead of only the blended `omega`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FreqSample {
+    /// Element that declared the report.
+    pub element: ElementId,
+    /// Index into the element's measurements.
+    pub measure: u32,
+    /// Extrapolated absolute angular frequency of the measurement.
+    pub frequency: f64,
+    /// Weight of this report in the weighted average.
+    pub weight: f64,
+}
+
+/// Collects the per-element frequency reports of the current step.
+///
+/// A report is skipped when its measurement envelope is (numerically) zero —
+/// its frequency is then undefined — or when the extrapolated frequency or the
+/// weight is not finite. The list is ordered by `ElementId`.
+pub fn frequency_samples(compiled: &Compiled, state: &State) -> Vec<FreqSample> {
+    let mut samples = Vec::new();
     let dt = state.dt;
     if !(dt > 0.0) {
-        return None;
+        return samples;
     }
-    let mut total_weight = 0.0f64;
-    let mut total = 0.0f64;
-    for element in compiled.elements.iter().flatten() {
+    for (index, element) in compiled.elements.iter().enumerate() {
+        let Some(element) = element else { continue };
         let Some(report) = element.freq else {
             continue;
         };
@@ -618,13 +636,36 @@ pub fn reported_frequency(compiled: &Compiled, state: &State) -> Option<f64> {
         if !frequency.is_finite() || !report.weight.is_finite() {
             continue;
         }
-        total += frequency * report.weight;
-        total_weight += report.weight;
+        samples.push(FreqSample {
+            element: ElementId::new(index as u32),
+            measure: report.measure,
+            frequency,
+            weight: report.weight,
+        });
+    }
+    samples
+}
+
+/// Weighted average of the frequency reports.
+pub fn weighted_frequency(samples: &[FreqSample]) -> Option<f64> {
+    let mut total_weight = 0.0f64;
+    let mut total = 0.0f64;
+    for sample in samples {
+        total += sample.frequency * sample.weight;
+        total_weight += sample.weight;
     }
     if total_weight <= 0.0 {
         return None;
     }
     Some(total / total_weight)
+}
+
+/// Weighted reference-frequency update from the frequency reports.
+///
+/// Returns the new angular frequency, or `None` when no element reports (the
+/// frequency then stays unchanged).
+pub fn reported_frequency(compiled: &Compiled, state: &State) -> Option<f64> {
+    weighted_frequency(&frequency_samples(compiled, state))
 }
 
 /// New node index -> old handle, when compacting.

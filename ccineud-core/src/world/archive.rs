@@ -41,7 +41,7 @@ impl StateBlob {
     }
 }
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 impl World {
     /// Exports the archive blob.
@@ -446,6 +446,7 @@ fn encode_element_data(data: &ElementData, writer: &mut Writer) -> Result<(), Co
             writer.f64(generator.p_m);
             writer.f64(generator.t_max);
             writer.f64(generator.omega_ref);
+            writer.f64(generator.freq_weight);
         }
         ElementData::Vsc(vsc) => {
             writer.u8(TAG_VSC);
@@ -524,6 +525,7 @@ fn decode_element_data(reader: &mut Reader<'_>) -> Result<ElementData, Code> {
             let p_m = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
             let t_max = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
             let omega_ref = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+            let freq_weight = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
             Ok(ElementData::Generator(Generator {
                 n,
                 flux,
@@ -534,6 +536,7 @@ fn decode_element_data(reader: &mut Reader<'_>) -> Result<ElementData, Code> {
                 p_m,
                 t_max,
                 omega_ref,
+                freq_weight,
             }))
         }
         TAG_VSC => Ok(ElementData::Vsc(Vsc {

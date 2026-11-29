@@ -19,6 +19,7 @@ pub use crate::model::{
     Channel, Coefficients, Element, ElementData, ElementOp, ElementPlan, ElementSpec, Generator,
     Lcc, MeasureSpec, Netlist, Node, Remap, SourceColumn, SourceForm, TerminalSpec, Vsc, Waveform,
 };
+pub use crate::run::FreqSample;
 pub use crate::scheme::Scheme;
 pub use crate::snapshot::{Snapshot, SnapshotMeta};
 pub use crate::world::{
