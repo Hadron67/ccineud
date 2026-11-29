@@ -162,27 +162,19 @@ impl Topology {
             });
         }
 
-        // Clusters: union the islands touched by one `coupling_id` group.
+        // Clusters: union the islands touched by one element. An element's
+        // equations, group currents and extra unknowns are numbered in exactly
+        // one block, so all of its terminals must share a cluster; islands are
+        // therefore connected by "being terminals of the same element".
         let mut cluster_union = UnionFind::new(islands.len());
         for (index, _) in netlist.elements.iter() {
-            let Some(spec) = specs.get(index as usize).and_then(|value| value.as_ref()) else {
-                continue;
-            };
             let mapping = &terminal_node[index as usize];
-            let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for (terminal, terminal_spec) in spec.terminals.iter().enumerate() {
-                if terminal >= mapping.len() {
-                    break;
-                }
-                let island = nodes[mapping[terminal] as usize].island;
-                groups
-                    .entry(terminal_spec.coupling_id)
-                    .or_default()
-                    .push(island);
-            }
-            for (_, members) in groups {
-                for pair in members.windows(2) {
-                    cluster_union.union(pair[0], pair[1]);
+            let mut first = None;
+            for &node in mapping {
+                let island = nodes[node as usize].island;
+                match first {
+                    Some(root) => cluster_union.union(root, island),
+                    None => first = Some(island),
                 }
             }
         }
@@ -293,9 +285,10 @@ impl UnionFind {
 
 /// Collects elements per cluster, in element order.
 ///
-/// The result always has one entry per cluster: a cluster can exist without any
-/// element (for example the private-node island of an unconnected terminal
-/// group), and callers index the result by cluster id.
+/// The result has one entry per cluster. Every cluster is built from islands,
+/// every island carries at least one terminal and every element merges the
+/// islands of its terminals, so a cluster always owns at least one element;
+/// elements without terminals (`cluster == None`) belong to no cluster.
 pub(crate) fn elements_by_cluster(
     elements: &[Option<super::ElementCompiled>],
     clusters: usize,
@@ -317,7 +310,7 @@ pub(crate) fn elements_by_cluster(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ElementData, ElementOp, Netlist};
+    use crate::model::{ElementData, ElementOp, Generator, Netlist};
 
     #[test]
     fn unconnected_terminals_become_private_nodes() {
@@ -370,8 +363,47 @@ mod tests {
         specs[element.index as usize] = Some(spec);
         let topology = Topology::build(&netlist, &specs);
         assert_eq!(topology.islands.len(), 2, "two windings, two islands");
-        // Both islands are merged into one cluster by coupling_id.
+        // One element merges both islands into one cluster.
         assert_eq!(topology.cluster_islands.len(), 1);
+        assert_eq!(topology.cluster_islands[0].len(), 2);
+    }
+
+    #[test]
+    fn one_element_merges_its_islands_into_one_cluster() {
+        let mut netlist = Netlist::new();
+        let a = netlist.add_node();
+        let b = netlist.add_node();
+        let c = netlist.add_node();
+        let d = netlist.add_node();
+        // A two-phase generator: each phase is its own electrical network, so
+        // the two pairs of nodes are two islands, but the element still owns a
+        // single cluster.
+        let element = netlist.add_element(ElementData::generator(Generator::new(
+            2,
+            1.0,
+            1,
+            1.0e4,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            314.1592653589793,
+        )));
+        for (terminal, node) in [(0, a), (1, b), (2, c), (3, d)] {
+            netlist.connect(element, terminal, node).unwrap();
+        }
+        let mut specs = vec![None; netlist.elements.capacity()];
+        let mut spec = ElementSpec::new();
+        netlist
+            .elements
+            .get(element.index)
+            .unwrap()
+            .data
+            .fill_element_spec(&mut spec);
+        specs[element.index as usize] = Some(spec);
+        let topology = Topology::build(&netlist, &specs);
+        assert_eq!(topology.islands.len(), 2, "one island per phase");
+        assert_eq!(topology.cluster_islands.len(), 1, "one cluster");
         assert_eq!(topology.cluster_islands[0].len(), 2);
     }
 

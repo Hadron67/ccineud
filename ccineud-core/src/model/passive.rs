@@ -22,8 +22,8 @@ use super::spec::{
 fn two_terminal_spec(name: &'static str, param: ParamMeta) -> ElementSpec {
     let mut spec = ElementSpec::new();
     spec.name = name.into();
-    spec.terminals.push(TerminalSpec::new("+", 0, 0));
-    spec.terminals.push(TerminalSpec::new("-", 0, 0));
+    spec.terminals.push(TerminalSpec::new("+", 0));
+    spec.terminals.push(TerminalSpec::new("-", 0));
     spec.params.push(param);
     spec
 }
@@ -142,9 +142,9 @@ fn fill_network_terminals(spec: &mut ElementSpec, ports: u32) {
         return;
     }
     for _ in 0..ports {
-        spec.terminals.push(TerminalSpec::new("p", 0, 0));
+        spec.terminals.push(TerminalSpec::new("p", 0));
     }
-    spec.terminals.push(TerminalSpec::new("ref", 0, 0));
+    spec.terminals.push(TerminalSpec::new("ref", 0));
 }
 
 /// Declaration of a resistor network.

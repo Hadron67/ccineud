@@ -720,6 +720,61 @@ fn generator_core_is_a_short_on_the_dc_channel() {
     assert_close(node_dc(&mut world, internal), 0.0, 1e-6, "short");
 }
 
+/// A generator whose first phase is left entirely unconnected: its private
+/// nodes are numbered and the machine still runs.
+#[test]
+fn generator_with_an_unconnected_phase_runs() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let bus_a = circuit.node();
+    let bus_b = circuit.node();
+    let generator = circuit.element(ElementData::generator(Generator::new(
+        3, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, 200.0,
+    )));
+    // Phase 0 (terminals 0 and 1) is left unconnected.
+    circuit.connect(generator, 2, bus_a);
+    circuit.connect(generator, 3, g);
+    circuit.connect(generator, 4, bus_b);
+    circuit.connect(generator, 5, g);
+    circuit.resistor(10.0, bus_a, g);
+    circuit.resistor(10.0, bus_b, g);
+
+    let diagnostics = World::check(&circuit.netlist);
+    assert!(
+        diagnostics.is_empty(),
+        "an unconnected phase is legal: {diagnostics:?}"
+    );
+    let mut config = config_at(1e-4, 200.0);
+    config.init = InitialPlan {
+        channels: [false, false],
+        values: vec![InitialValue {
+            channel: None,
+            target: InitTarget::Element(generator),
+            segment: Segment::InterfaceUnknown,
+            index: 1,
+            value: 200.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(0.01).expect("advance");
+
+    let (_, rotor, _, p_e, _q_e) = generator_columns(&mut world, generator);
+    assert_close(rotor, 200.0, 1e-6, "rotor speed");
+    assert!(p_e.abs() > 1.0 && p_e.is_finite(), "the machine is loaded");
+    // Phase 0 is open, the wired phases carry current.
+    assert_complex_close(
+        branch_ac(&mut world, generator, 0),
+        Complex64::ZERO,
+        1e-9,
+        "open phase",
+    );
+    assert!(
+        branch_ac(&mut world, generator, 1).abs() > 1.0,
+        "the wired phases deliver current"
+    );
+    assert_finite(&mut world, "generator");
+}
+
 // ---------------------------------------------------------------------------
 // Converters
 // ---------------------------------------------------------------------------
@@ -780,6 +835,70 @@ fn vsc_holds_its_dc_voltage_reference() {
     assert_finite(&mut world, "vsc");
 }
 
+/// The AC side and the DC side are grounded independently (a converter station
+/// between two networks without a common ground). The two sides stay separate
+/// islands with their own reference nodes, but they share one cluster, so the
+/// DC side is numbered, carries KCL rows and regulates its bus.
+#[test]
+fn vsc_with_an_isolated_dc_side_holds_the_dc_bus() {
+    let mut circuit = Circuit::new();
+    let g_ac = circuit.ground();
+    let ac_bus = circuit.node();
+    let g_dc = circuit.ground();
+    let dc_bus = circuit.node();
+    let grid = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(1000.0)),
+    ));
+    circuit.connect(grid, 0, ac_bus);
+    circuit.connect(grid, 1, g_ac);
+    let vsc = circuit.element(ElementData::vsc(Vsc {
+        n: 1,
+        beta: 1.0,
+        k_i: 20.0,
+        tau_i: 0.01,
+        p_max: 1.0e6,
+        i_max: 1.0e3,
+        p_loss: 0.0,
+        u_dc_ref: 1000.0,
+        q_ref: 0.0,
+        k_aw: 1.0,
+    }));
+    circuit.connect(vsc, 0, ac_bus);
+    circuit.connect(vsc, 1, g_ac);
+    circuit.connect(vsc, 2, dc_bus);
+    circuit.connect(vsc, 3, g_dc);
+    circuit.capacitor(0.01, dc_bus, g_dc);
+    let load = circuit.resistor(1000.0, dc_bus, g_dc);
+
+    let diagnostics = World::check(&circuit.netlist);
+    assert!(
+        diagnostics.is_empty(),
+        "an isolated DC side is legal: {diagnostics:?}"
+    );
+    let mut config = config_at(2e-4, OMEGA_50);
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![InitialValue {
+            channel: Some(ccineud_core::api::Channel::Dc),
+            target: InitTarget::Node(dc_bus),
+            segment: Segment::NodeVoltage,
+            index: 0,
+            value: 1000.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(2.0).expect("advance");
+    let (_p, _q, u_dc, _i_dc, _x_i) = vsc_columns(&mut world, vsc);
+    assert_close(u_dc, 1000.0, 5e-2, "dc bus voltage");
+    // The DC network is actually connected to the converter: the load carries
+    // the bus current instead of being skipped.
+    let load_current = branch_dc(&mut world, load, 0);
+    assert_close(load_current, u_dc / 1000.0, 5e-2, "dc load current");
+    assert!(load_current.abs() > 0.5, "the dc side carries current");
+    assert_finite(&mut world, "vsc");
+}
+
 #[test]
 fn lcc_rectifier_regulates_the_dc_current() {
     let mut circuit = Circuit::new();
@@ -818,6 +937,65 @@ fn lcc_rectifier_regulates_the_dc_current() {
     assert!(
         (0.1..=1.5).contains(&alpha),
         "firing angle {alpha} outside its bounds"
+    );
+    assert_finite(&mut world, "lcc");
+}
+
+/// A rectifier whose DC side is grounded separately from the AC side: the two
+/// islands share one cluster, so the DC load is solved and the current loop
+/// still regulates.
+#[test]
+fn lcc_with_an_isolated_dc_side_regulates_the_dc_current() {
+    let mut circuit = Circuit::new();
+    let g_ac = circuit.ground();
+    let ac_bus = circuit.node();
+    let g_dc = circuit.ground();
+    let dc_bus = circuit.node();
+    let grid = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(1000.0)),
+    ));
+    circuit.connect(grid, 0, ac_bus);
+    circuit.connect(grid, 1, g_ac);
+    let lcc = circuit.element(ElementData::lcc(Lcc {
+        n: 1,
+        n_bridges: 1,
+        alpha_min: 0.1,
+        alpha_max: 1.5,
+        i_max: 1.0e3,
+        p_loss: 0.0,
+        gamma_ref: 0.5,
+        i_d_ref: 1.0,
+        k_r: 20.0,
+        beta_r: 0.1,
+        k_aw: 1.0,
+        inverter: false,
+    }));
+    circuit.connect(lcc, 0, ac_bus);
+    circuit.connect(lcc, 1, g_ac);
+    circuit.connect(lcc, 2, dc_bus);
+    circuit.connect(lcc, 3, g_dc);
+    let load = circuit.resistor(500.0, dc_bus, g_dc);
+
+    let diagnostics = World::check(&circuit.netlist);
+    assert!(
+        diagnostics.is_empty(),
+        "an isolated DC side is legal: {diagnostics:?}"
+    );
+    let mut world = loaded(circuit.netlist, config_at(2e-4, OMEGA_50));
+    world.advance_for(1.0).expect("advance");
+    let (alpha, _gamma, _u_d, i_d, _p_ac, _q_ac) = lcc_columns(&mut world, lcc);
+    assert_close(i_d, 1.0, 5e-2, "regulated dc current");
+    assert!(
+        (0.1..=1.5).contains(&alpha),
+        "firing angle {alpha} outside its bounds"
+    );
+    // The load carries the regulated current instead of being skipped.
+    assert_close(
+        branch_dc(&mut world, load, 0).abs(),
+        i_d.abs(),
+        5e-2,
+        "dc load current",
     );
     assert_finite(&mut world, "lcc");
 }

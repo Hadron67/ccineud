@@ -196,14 +196,6 @@ impl Builder<'_> {
     pub(crate) fn check_topology(&mut self) {
         let topology = self.topology.clone().expect("topology built");
         let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
-        check_rows_span_islands(
-            &mut self.diags,
-            &topology,
-            &self.specs,
-            &self.raw_plans,
-            &self.clusters,
-            &cluster_elements,
-        );
         check_measure_targets(
             &mut self.diags,
             &topology,
@@ -480,63 +472,6 @@ fn chosen_plan<'b>(
         Channel::Ac
     };
     Some(&plans[channel.index()])
-}
-
-fn check_rows_span_islands(
-    diagnostics: &mut Diagnostics,
-    topology: &Topology,
-    specs: &[Option<ElementSpec>],
-    plans: &[Option<[ElementPlan; 2]>],
-    clusters: &[Cluster],
-    cluster_elements: &[Vec<ElementId>],
-) {
-    for (cluster, elements) in cluster_elements.iter().enumerate() {
-        if clusters[cluster].blocks.iter().all(|block| block.is_none()) {
-            continue;
-        }
-        for element in elements {
-            let Some(spec) = specs[element.index as usize].as_ref() else {
-                continue;
-            };
-            let Some(plan) = chosen_plan(plans, clusters, element.index as usize, cluster as u32)
-            else {
-                continue;
-            };
-            for row in 0..plan.rows {
-                let mut islands: Vec<u32> = Vec::new();
-                let mut coupling: Vec<u32> = Vec::new();
-                for term in plan
-                    .k_terms
-                    .iter()
-                    .chain(plan.c_terms.iter())
-                    .filter(|term| term.row == row)
-                {
-                    let terminal = match term.var {
-                        VarRef::TerminalVoltage(terminal) | VarRef::GroupCurrent(terminal) => {
-                            terminal
-                        }
-                        VarRef::Extra(_) | VarRef::Constant => continue,
-                    };
-                    let Some(node) = topology.node_of_terminal(*element, terminal) else {
-                        continue;
-                    };
-                    let island = topology.nodes[node as usize].island;
-                    if !islands.contains(&island) {
-                        islands.push(island);
-                        coupling.push(spec.terminals[terminal as usize].coupling_id);
-                    }
-                }
-                if islands.len() > 1 && coupling.windows(2).any(|pair| pair[0] != pair[1]) {
-                    push_element_error(
-                        diagnostics,
-                        *element,
-                        Code::RowSpansIslands,
-                        "an equation row spans islands that do not share a coupling group",
-                    );
-                }
-            }
-        }
-    }
 }
 
 fn check_measure_targets(

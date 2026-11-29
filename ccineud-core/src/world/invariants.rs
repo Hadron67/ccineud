@@ -419,10 +419,11 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     assert_eq!(extra_before, extra_after, "flux state moved");
 }
 
-/// A multi-terminal element whose terminal group forms a private-node island
-/// must not panic the compiler.
+/// A multi-terminal element whose terminal group forms a private-node island:
+/// the island joins the element's cluster, so the unwired phase is numbered and
+/// its KCL row is stamped instead of the compiler rejecting the netlist.
 #[test]
-fn cluster_without_elements_does_not_panic() {
+fn an_unwired_terminal_group_stays_in_its_element_cluster() {
     let mut netlist = Netlist::new();
     let g = reference(&mut netlist);
     let bus1 = netlist.add_node();
@@ -431,7 +432,7 @@ fn cluster_without_elements_does_not_panic() {
         3, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, OMEGA_50,
     )));
     // Phase 0 (terminals 0 and 1) is left unconnected: its private nodes form
-    // an island with no element assigned to it.
+    // an island of the generator's cluster.
     netlist.connect(generator, 2, bus1).unwrap();
     netlist.connect(generator, 3, g).unwrap();
     netlist.connect(generator, 4, bus2).unwrap();
@@ -443,9 +444,25 @@ fn cluster_without_elements_does_not_panic() {
     netlist.connect(load2, 0, bus2).unwrap();
     netlist.connect(load2, 1, g).unwrap();
 
-    // The result may be a diagnostic (the generator equations span clusters),
-    // but it must never panic.
-    let _ = World::check(&netlist);
+    assert!(World::check(&netlist).is_empty(), "the netlist is legal");
+    let mut config = test_config();
+    config.init = InitialPlan {
+        channels: [false, false],
+        values: vec![crate::config::InitialValue {
+            channel: None,
+            target: crate::config::InitTarget::Element(generator),
+            segment: crate::config::Segment::InterfaceUnknown,
+            index: 1,
+            value: OMEGA_50,
+        }],
+    };
+    let mut world = World::new(config);
+    world.load(netlist).expect("loads");
+    world.advance(1e-3).expect("advances");
+    let snapshot = world.snapshot().expect("snapshot");
+    assert!(snapshot.nodes_dc.iter().all(|value| value.is_finite()));
+    assert!(snapshot.nodes_ac_re.iter().all(|value| value.is_finite()));
+    assert!(snapshot.nodes_ac_im.iter().all(|value| value.is_finite()));
 }
 
 /// The generator's torque limiter is reported as a `LimitSaturated` warning.

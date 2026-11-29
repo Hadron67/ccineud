@@ -288,8 +288,8 @@ pub(crate) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec)
         Some(f64::INFINITY),
     ));
     for k in 0..n {
-        spec.terminals.push(TerminalSpec::new("+", k, k));
-        spec.terminals.push(TerminalSpec::new("-", k, k));
+        spec.terminals.push(TerminalSpec::new("+", k));
+        spec.terminals.push(TerminalSpec::new("-", k));
     }
     spec.unknowns
         .push(InterfaceUnknown::real("delta").with_init_re(InitRule::Zero));
@@ -528,11 +528,11 @@ pub(crate) fn vsc_fill_spec(vsc: &Vsc, spec: &mut ElementSpec) {
     }
     let n = vsc.n;
     for k in 0..n {
-        spec.terminals.push(TerminalSpec::new("ac+", k, k));
-        spec.terminals.push(TerminalSpec::new("ac-", k, k));
+        spec.terminals.push(TerminalSpec::new("ac+", k));
+        spec.terminals.push(TerminalSpec::new("ac-", k));
     }
-    spec.terminals.push(TerminalSpec::new("dc+", n, n));
-    spec.terminals.push(TerminalSpec::new("dc-", n, n));
+    spec.terminals.push(TerminalSpec::new("dc+", n));
+    spec.terminals.push(TerminalSpec::new("dc-", n));
     spec.unknowns.push(InterfaceUnknown::real("x_I"));
     spec.unknowns.push(InterfaceUnknown::real("P"));
     for _ in 0..n {
@@ -860,11 +860,11 @@ pub(crate) fn lcc_fill_spec(lcc: &Lcc, spec: &mut ElementSpec) {
         .push(ParamMeta::real("gamma_ref", Some(0.0), Some(1.4)));
     spec.params.push(ParamMeta::real("i_d_ref", None, None));
     for k in 0..n {
-        spec.terminals.push(TerminalSpec::new("ac+", k, k));
-        spec.terminals.push(TerminalSpec::new("ac-", k, k));
+        spec.terminals.push(TerminalSpec::new("ac+", k));
+        spec.terminals.push(TerminalSpec::new("ac-", k));
     }
-    spec.terminals.push(TerminalSpec::new("dc+", n, n));
-    spec.terminals.push(TerminalSpec::new("dc-", n, n));
+    spec.terminals.push(TerminalSpec::new("dc+", n));
+    spec.terminals.push(TerminalSpec::new("dc-", n));
     spec.unknowns.push(InterfaceUnknown::real("x_r"));
     for _ in 0..n {
         spec.unknowns.push(InterfaceUnknown::complex("i_ac"));

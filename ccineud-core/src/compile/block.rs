@@ -237,6 +237,14 @@ impl Builder<'_> {
                             Some(local - compiled.group_current_local_start);
                         let node = topology.terminal_node[index][terminal as usize];
                         let return_node = topology.terminal_node[index][return_terminal as usize];
+                        debug_assert_eq!(
+                            topology.nodes[node as usize].cluster, cluster_index as u32,
+                            "a group current cannot leave its element's cluster"
+                        );
+                        debug_assert_eq!(
+                            topology.nodes[return_node as usize].cluster, cluster_index as u32,
+                            "a group current cannot leave its element's cluster"
+                        );
                         if let Some(row) = self.node_local[node as usize] {
                             number.kcl.push((row, node_count + local, 1.0));
                         }

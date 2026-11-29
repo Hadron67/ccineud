@@ -222,8 +222,8 @@ fn eval_pwl(points: &[(f64, f64)], t: f64) -> f64 {
 pub(crate) fn source_fill_spec(spec: &mut ElementSpec) {
     spec.clear();
     spec.name = "source".into();
-    spec.terminals.push(TerminalSpec::new("+", 0, 0));
-    spec.terminals.push(TerminalSpec::new("-", 0, 0));
+    spec.terminals.push(TerminalSpec::new("+", 0));
+    spec.terminals.push(TerminalSpec::new("-", 0));
     spec.params.push(ParamMeta::real("amplitude", None, None));
     spec.params.push(ParamMeta::real("frequency", None, None));
     spec.params.push(ParamMeta::real("phase", None, None));

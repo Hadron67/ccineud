@@ -52,23 +52,14 @@ pub struct TerminalSpec {
     /// `connection_id` form one connection group; the last terminal of a group
     /// is the return terminal.
     pub connection_id: u32,
-    /// Internal equation coupling group. Terminals with the same
-    /// `coupling_id` have their islands merged into one cluster, and the
-    /// element's `K` equations may couple them.
-    pub coupling_id: u32,
 }
 
 impl TerminalSpec {
     /// Builds a terminal declaration.
-    pub fn new(
-        name: impl Into<Cow<'static, str>>,
-        connection_id: u32,
-        coupling_id: u32,
-    ) -> TerminalSpec {
+    pub fn new(name: impl Into<Cow<'static, str>>, connection_id: u32) -> TerminalSpec {
         TerminalSpec {
             name: name.into(),
             connection_id,
-            coupling_id,
         }
     }
 }
@@ -486,11 +477,6 @@ impl ElementSpec {
         distinct_group_count(self.terminals.iter().map(|t| t.connection_id))
     }
 
-    /// Number of coupling groups, i.e. distinct `coupling_id` values.
-    pub fn coupling_groups(&self) -> u32 {
-        distinct_group_count(self.terminals.iter().map(|t| t.coupling_id))
-    }
-
     /// Group currents per channel: `terminals - connection groups`.
     pub fn group_current_count(&self) -> u32 {
         self.terminals.len() as u32 - self.connection_groups()
@@ -766,11 +752,10 @@ mod tests {
     #[test]
     fn spec_dimensions_are_counted() {
         let mut spec = ElementSpec::new();
-        spec.terminals.push(TerminalSpec::new("a", 0, 0));
-        spec.terminals.push(TerminalSpec::new("b", 0, 0));
-        spec.terminals.push(TerminalSpec::new("c", 1, 0));
+        spec.terminals.push(TerminalSpec::new("a", 0));
+        spec.terminals.push(TerminalSpec::new("b", 0));
+        spec.terminals.push(TerminalSpec::new("c", 1));
         assert_eq!(spec.connection_groups(), 2);
-        assert_eq!(spec.coupling_groups(), 1);
         assert_eq!(spec.group_current_count(), 1);
         spec.unknowns.push(InterfaceUnknown::complex("i"));
         spec.unknowns.push(InterfaceUnknown::real("x"));

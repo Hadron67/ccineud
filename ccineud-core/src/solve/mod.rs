@@ -207,8 +207,8 @@ mod tests {
         fn fill_element_spec(&self, spec: &mut ElementSpec) {
             spec.clear();
             spec.name = "interface_source".into();
-            spec.terminals.push(TerminalSpec::new("+", 0, 0));
-            spec.terminals.push(TerminalSpec::new("-", 0, 0));
+            spec.terminals.push(TerminalSpec::new("+", 0));
+            spec.terminals.push(TerminalSpec::new("-", 0));
             spec.unknowns.push(InterfaceUnknown::real("z"));
             spec.measures.push(MeasureSpec::real(
                 Channel::Dc,

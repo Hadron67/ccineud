@@ -174,10 +174,10 @@ pub(crate) fn mutual_fill_spec(network: &MutualNetwork, spec: &mut ElementSpec) 
     let ports = network.ports();
     for j in 0..ports {
         // Each winding pair is its own electrical network (only magnetic
-        // coupling between pairs) but all pairs share one equation coupling
-        // group, so the islands are merged into one block.
-        spec.terminals.push(TerminalSpec::new("in", j, 0));
-        spec.terminals.push(TerminalSpec::new("out", j, 0));
+        // coupling between pairs), so the pairs are separate islands. The whole
+        // element still lives in one cluster, so one block holds them all.
+        spec.terminals.push(TerminalSpec::new("in", j));
+        spec.terminals.push(TerminalSpec::new("out", j));
     }
     spec.extra_unknowns = network.extra_unknowns();
     for _ in 0..network.extra_unknowns() {

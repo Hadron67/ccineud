@@ -78,54 +78,52 @@ pub enum Code {
     MeasureInvalid = 24,
 
     // --- topology and structure ---------------------------------------
-    /// A node equation row spans islands without a shared `coupling_id`.
-    RowSpansIslands = 25,
     /// The island's voltage-difference graph does not connect every node.
-    PotentialNotConnected = 26,
+    PotentialNotConnected = 25,
     /// A cycle of ideal voltage sources.
-    IdealVoltageSourceLoop = 27,
+    IdealVoltageSourceLoop = 26,
     /// A cycle of zero-impedance edges.
-    ZeroImpedanceLoop = 28,
+    ZeroImpedanceLoop = 27,
     /// Node / element two-way index mismatch.
-    IndexMismatch = 29,
+    IndexMismatch = 28,
     /// Block has no unknowns but is not skipped (internal invariant).
-    BlockInconsistent = 30,
+    BlockInconsistent = 29,
     /// Symbolic factorisation failed (structurally singular block).
-    SymbolicSingular = 31,
+    SymbolicSingular = 30,
     /// Numeric factorisation failed (zero pivot).
-    NumericSingular = 32,
+    NumericSingular = 31,
 
     // --- initial values and state --------------------------------------
     /// Initial value table entry does not match the netlist.
-    InitialValueInvalid = 33,
+    InitialValueInvalid = 32,
     /// Initial value on a channel not declared in `channels`.
-    InitialValueChannelUndeclared = 34,
+    InitialValueChannelUndeclared = 33,
     /// Edited state does not match the compiled numbering.
-    StateVersionMismatch = 35,
+    StateVersionMismatch = 34,
     /// Imported state blob does not match the current netlist/config digest.
-    StateDigestMismatch = 36,
+    StateDigestMismatch = 35,
     /// State blob cannot be encoded (e.g. dynamic variant without factory).
-    StateEncodingUnsupported = 37,
+    StateEncodingUnsupported = 36,
     /// Event table is invalid (time order, missing element, capacity).
-    EventTableInvalid = 38,
+    EventTableInvalid = 37,
     /// Event dropped because its element disappeared.
-    EventDropped = 39,
+    EventDropped = 38,
 
     // --- run-time warnings --------------------------------------------
     /// A limiter is pinned at its bound.
-    LimitSaturated = 40,
+    LimitSaturated = 39,
     /// Interface Newton did not converge within the iteration limit.
-    NewtonNotConverged = 41,
+    NewtonNotConverged = 40,
     /// Step rejected and retried with a smaller time step.
-    StepRejectedRetry = 42,
+    StepRejectedRetry = 41,
     /// Numeric value went non-finite and the step was rejected.
-    NonFiniteValue = 43,
+    NonFiniteValue = 42,
     /// Reference frequency averaged over no reporting element.
-    FrequencyUpdateSkipped = 44,
+    FrequencyUpdateSkipped = 43,
     /// Dynamic element needed for serialization but no factory is installed.
-    DynamicFactoryMissing = 45,
+    DynamicFactoryMissing = 44,
     /// Waveform exceeds the point-count limit.
-    WaveformTooLong = 46,
+    WaveformTooLong = 45,
 }
 
 impl Code {
@@ -158,7 +156,6 @@ impl Code {
             PlanSlotOutOfRange => "plan_slot_out_of_range",
             MeasureWithoutInterface => "measure_without_interface",
             MeasureInvalid => "measure_invalid",
-            RowSpansIslands => "row_spans_islands",
             PotentialNotConnected => "potential_not_connected",
             IdealVoltageSourceLoop => "ideal_voltage_source_loop",
             ZeroImpedanceLoop => "zero_impedance_loop",

@@ -390,8 +390,6 @@ fn same_declaration(a: &ElementSpec, b: &ElementSpec) -> bool {
     }
     if partition_signature(a.terminals.iter().map(|terminal| terminal.connection_id))
         != partition_signature(b.terminals.iter().map(|terminal| terminal.connection_id))
-        || partition_signature(a.terminals.iter().map(|terminal| terminal.coupling_id))
-            != partition_signature(b.terminals.iter().map(|terminal| terminal.coupling_id))
     {
         return false;
     }

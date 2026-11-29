@@ -28,8 +28,14 @@ use crate::model::{Channel, ElementOp, ElementSpec, Netlist, PlanCtx};
 
 use plan::LocalPlan;
 
-/// One coupled cluster: islands merged by `coupling_id`, with its shared
+/// One cluster: islands merged by the elements that own them, with the shared
 /// symbolic factorisation.
+///
+/// Islands are joined when they carry terminals of the same element, so an
+/// element's equations, group currents and extra unknowns all live in one
+/// block. Islands that only interact through interface equations (the AC and DC
+/// sides of a converter) stay separate islands with their own reference nodes,
+/// but they share a cluster.
 #[derive(Debug)]
 pub struct Cluster {
     /// Islands of this cluster, ascending.
@@ -496,12 +502,20 @@ impl<'a> Builder<'a> {
             if self.elements[index].is_none() {
                 continue;
             }
-            let cluster = self.netlist.elements.get(index as u32).and_then(|element| {
-                element.terminals.iter().flatten().find_map(|node| {
-                    topology.node_index[node.index as usize]
-                        .map(|compiled| topology.nodes[compiled as usize].cluster)
-                })
-            });
+            // `Topology::build` merges all islands touched by one element into
+            // one cluster, so any terminal names the element's cluster; private
+            // nodes of unconnected terminals count too. An element without
+            // terminals belongs to no block.
+            let mapping = &topology.terminal_node[index];
+            let cluster = mapping
+                .first()
+                .map(|node| topology.nodes[*node as usize].cluster);
+            debug_assert!(
+                mapping
+                    .iter()
+                    .all(|node| Some(topology.nodes[*node as usize].cluster) == cluster),
+                "all terminals of an element share one cluster"
+            );
             if let Some(compiled) = self.elements[index].as_mut() {
                 compiled.cluster = cluster;
             }
@@ -797,7 +811,7 @@ mod tests {
     use super::*;
     use crate::diag::Code;
     use crate::ids::NodeId;
-    use crate::model::{ElementData, Waveform};
+    use crate::model::{ElementData, Generator, Vsc, Waveform};
 
     fn codes(diagnostics: &Diagnostics) -> Vec<Code> {
         diagnostics
@@ -1040,8 +1054,8 @@ mod tests {
             fn fill_element_spec(&self, spec: &mut ElementSpec) {
                 spec.clear();
                 spec.name = "bad".into();
-                spec.terminals.push(TerminalSpec::new("a", 0, 0));
-                spec.terminals.push(TerminalSpec::new("b", 0, 0));
+                spec.terminals.push(TerminalSpec::new("a", 0));
+                spec.terminals.push(TerminalSpec::new("b", 0));
             }
             fn compile_plan(&self, _spec: &ElementSpec, _ctx: PlanCtx<'_>, plan: &mut ElementPlan) {
                 plan.clear();
@@ -1165,5 +1179,135 @@ mod tests {
         let compiled = compile(&netlist, [false, false], 1).expect("single source is fine");
         assert!(compiled.clusters[0].symbolic.is_some());
         assert!(compiled.clusters[0].k_pattern.is_some());
+    }
+
+    /// A converter whose AC and DC sides are grounded separately: two islands
+    /// with their own reference nodes, one cluster, so the DC side is numbered
+    /// and has KCL rows.
+    fn isolated_dc_converter() -> (Netlist, ElementId, NodeId, ElementId, ElementId) {
+        let mut netlist = Netlist::new();
+        let g_ac = reference_node(&mut netlist);
+        let ac_bus = netlist.add_node();
+        let g_dc = reference_node(&mut netlist);
+        let dc_bus = netlist.add_node();
+        let grid = netlist.add_element(ElementData::voltage_source(
+            None,
+            Some(Waveform::Const(1000.0)),
+        ));
+        netlist.connect(grid, 0, ac_bus).unwrap();
+        netlist.connect(grid, 1, g_ac).unwrap();
+        let vsc = netlist.add_element(ElementData::vsc(Vsc {
+            n: 1,
+            beta: 1.0,
+            k_i: 20.0,
+            tau_i: 0.01,
+            p_max: 1.0e6,
+            i_max: 1.0e3,
+            p_loss: 0.0,
+            u_dc_ref: 1000.0,
+            q_ref: 0.0,
+            k_aw: 1.0,
+        }));
+        netlist.connect(vsc, 0, ac_bus).unwrap();
+        netlist.connect(vsc, 1, g_ac).unwrap();
+        netlist.connect(vsc, 2, dc_bus).unwrap();
+        netlist.connect(vsc, 3, g_dc).unwrap();
+        let capacitor = netlist.add_element(ElementData::capacitor(0.01));
+        netlist.connect(capacitor, 0, dc_bus).unwrap();
+        netlist.connect(capacitor, 1, g_dc).unwrap();
+        let resistor = netlist.add_element(ElementData::resistor(1000.0));
+        netlist.connect(resistor, 0, dc_bus).unwrap();
+        netlist.connect(resistor, 1, g_dc).unwrap();
+        (netlist, vsc, dc_bus, capacitor, resistor)
+    }
+
+    #[test]
+    fn isolated_converter_sides_share_one_cluster() {
+        let (netlist, vsc, dc_bus, _, _) = isolated_dc_converter();
+        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
+        assert_eq!(compiled.topology.islands.len(), 2, "AC and DC islands");
+        assert_eq!(compiled.clusters.len(), 1, "one block per channel");
+        assert_eq!(compiled.topology.cluster_islands[0].len(), 2);
+        assert_eq!(compiled.element(vsc).unwrap().cluster, Some(0));
+        // Both blocks exist and neither is skipped.
+        assert_eq!(compiled.blocks.len(), 2);
+        assert_eq!(compiled.skipped_blocks, 0);
+        // The DC current unknown has a KCL row on the isolated DC island.
+        let element = compiled.element(vsc).unwrap();
+        let column = element.group_current_local_start
+            + element.terminal_current_local[2].expect("dc+ carries a current");
+        let block = compiled.block(0, Channel::Dc).expect("the DC block exists");
+        assert!(column < block.x_len);
+        assert!(
+            block.kcl_stamps.iter().any(|stamp| stamp.col == column),
+            "the DC terminal current must be stamped into the KCL row"
+        );
+        let dc_node = compiled.topology.node_index[dc_bus.index as usize].expect("dc bus node");
+        assert!(
+            !compiled.topology.is_reference(dc_node),
+            "the preferred DC ground is the reference, not the bus"
+        );
+    }
+
+    #[test]
+    fn every_element_terminal_shares_one_cluster() {
+        let (netlist, _, _, _, _) = isolated_dc_converter();
+        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
+        for (index, _) in netlist.elements.iter() {
+            let element = compiled
+                .element(ElementId::new(index))
+                .expect("compiled element");
+            let mapping = &compiled.topology.terminal_node[index as usize];
+            assert!(
+                mapping
+                    .iter()
+                    .all(|node| Some(compiled.topology.nodes[*node as usize].cluster)
+                        == element.cluster),
+                "element {index} spans clusters"
+            );
+        }
+    }
+
+    #[test]
+    fn generator_with_an_unconnected_phase_compiles() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let bus_a = netlist.add_node();
+        let bus_b = netlist.add_node();
+        let generator = netlist.add_element(ElementData::generator(Generator::new(
+            3,
+            1.0,
+            1,
+            1.0e4,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            314.1592653589793,
+        )));
+        // Phase 0 (terminals 0 and 1) stays unconnected: its private nodes form
+        // their own island inside the generator's cluster.
+        for (terminal, node) in [(2, bus_a), (3, g), (4, bus_b), (5, g)] {
+            netlist.connect(generator, terminal, node).unwrap();
+        }
+        for bus in [bus_a, bus_b] {
+            let load = netlist.add_element(ElementData::resistor(10.0));
+            netlist.connect(load, 0, bus).unwrap();
+            netlist.connect(load, 1, g).unwrap();
+        }
+        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
+        assert_eq!(compiled.topology.islands.len(), 2, "the unwired phase");
+        assert_eq!(compiled.clusters.len(), 1);
+        assert_eq!(compiled.element(generator).unwrap().cluster, Some(0));
+        // The unwired phase still owns a group current and a KCL stamp on the
+        // private island's non-reference node.
+        let element = compiled.element(generator).unwrap();
+        let column = element.group_current_local_start
+            + element.terminal_current_local[0].expect("phase 0 current");
+        let block = compiled.block(0, Channel::Ac).expect("the AC block exists");
+        assert!(
+            block.kcl_stamps.iter().any(|stamp| stamp.col == column),
+            "the unwired phase current must reach its private island's KCL row"
+        );
     }
 }

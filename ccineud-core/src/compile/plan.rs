@@ -348,6 +348,11 @@ fn resolve_term(
             let Some(node) = topology.node_of_terminal(element, terminal) else {
                 return LocalPosition::Dropped;
             };
+            debug_assert_eq!(
+                compiled.cluster,
+                Some(topology.nodes[node as usize].cluster),
+                "a plan term left the element's cluster"
+            );
             match node_local[node as usize] {
                 Some(local) => local,
                 // Reference node: the coefficient multiplies zero.

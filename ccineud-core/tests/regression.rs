@@ -272,9 +272,9 @@ fn random_resistor_grid_is_solvable() {
 
 #[test]
 fn mutual_network_with_a_voltage_drive_is_solvable() {
-    // Two coupled windings: each winding is its own island, joined into one
-    // coupling cluster. The branch laws of a mutual network write dense local
-    // blocks; the MNA ordering must factor them (branch laws first).
+    // Two coupled windings share their reference node, so they are one island;
+    // the branch laws of a mutual network write dense local blocks, and the MNA
+    // ordering must factor them (branch laws first).
     let mut netlist = Netlist::new();
     let g = netlist.add_node();
     netlist.set_preferred_reference(g, true).expect("reference");
