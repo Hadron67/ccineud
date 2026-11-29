@@ -74,6 +74,29 @@ impl SymbolicLu {
 
     /// Analyses the non-zero pattern of a square matrix.
     pub fn analyze(pattern: &Pattern) -> Result<SymbolicLu, SymbolicError> {
+        let pivot_of_col = maximum_matching(pattern).ok_or(SymbolicError::StructurallySingular)?;
+        SymbolicLu::analyze_with_matching(pattern, pivot_of_col)
+    }
+
+    /// Analyses the pattern with a matching chosen from numeric magnitudes.
+    ///
+    /// `weights` is aligned with the pattern slots; larger magnitudes are
+    /// preferred as pivots, which keeps the static-pivot LU away from exact
+    /// cancellations on ill-scaled circuit matrices.
+    pub fn analyze_weighted(
+        pattern: &Pattern,
+        weights: &[f64],
+    ) -> Result<SymbolicLu, SymbolicError> {
+        let pivot_of_col = maximum_matching_weighted(pattern, weights)
+            .ok_or(SymbolicError::StructurallySingular)?;
+        SymbolicLu::analyze_with_matching(pattern, pivot_of_col)
+    }
+
+    /// Analyses the pattern with an explicit column -> pivot row matching.
+    pub fn analyze_with_matching(
+        pattern: &Pattern,
+        pivot_of_col: Vec<u32>,
+    ) -> Result<SymbolicLu, SymbolicError> {
         if pattern.rows() != pattern.cols() {
             return Err(SymbolicError::NotSquare);
         }
@@ -93,8 +116,6 @@ impl SymbolicLu {
                 u_pos: Vec::new(),
             });
         }
-
-        let pivot_of_col = maximum_matching(pattern).ok_or(SymbolicError::StructurallySingular)?;
 
         // Row structure of the original matrix (ascending column indices).
         let mut row: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -122,7 +143,7 @@ impl SymbolicLu {
                 }
             }
         }
-        let col_order = minimum_degree_order(n, edges);
+        let col_order = nested_dissection_order(n, edges);
 
         let mut col_pos = vec![0u32; n];
         for (k, &c) in col_order.iter().enumerate() {
@@ -316,6 +337,108 @@ fn remove_sorted(values: &mut Vec<u32>, value: u32) -> bool {
     }
 }
 
+/// Whether the pattern is structurally symmetric.
+fn pattern_is_symmetric(pattern: &Pattern) -> bool {
+    for (row, column, _) in pattern.entries() {
+        if pattern.find(column, row).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Maximum bipartite matching with a magnitude preference: candidate rows are
+/// tried in descending `|weight|`.
+fn maximum_matching_weighted(pattern: &Pattern, weights: &[f64]) -> Option<Vec<u32>> {
+    let n = pattern.cols() as usize;
+    let mut candidates: Vec<Vec<u32>> = Vec::with_capacity(n);
+    let mut magnitude: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for column in 0..n as u32 {
+        let mut rows: Vec<u32> = pattern.column_rows(column).to_vec();
+        rows.sort_by(|a, b| {
+            let wa = weights[pattern.find(*a, column).expect("pattern row") as usize].abs();
+            let wb = weights[pattern.find(*b, column).expect("pattern row") as usize].abs();
+            wb.total_cmp(&wa).then(a.cmp(b))
+        });
+        let values = rows
+            .iter()
+            .map(|row| weights[pattern.find(*row, column).expect("pattern row") as usize].abs())
+            .collect();
+        candidates.push(rows);
+        magnitude.push(values);
+    }
+    let mut match_row: Vec<Option<u32>> = vec![None; n];
+    let mut match_col: Vec<Option<u32>> = vec![None; n];
+    for root in 0..n as u32 {
+        if !augment_weighted(
+            root,
+            &candidates,
+            &magnitude,
+            &mut match_row,
+            &mut match_col,
+        ) {
+            return None;
+        }
+    }
+    let mut result = vec![0u32; n];
+    for column in 0..n {
+        result[column] = match_col[column]?;
+    }
+    Some(result)
+}
+
+fn augment_weighted(
+    root: u32,
+    candidates: &[Vec<u32>],
+    _magnitude: &[Vec<f64>],
+    match_row: &mut [Option<u32>],
+    match_col: &mut [Option<u32>],
+) -> bool {
+    let n = candidates.len();
+    let mut visited = vec![false; n];
+    let mut path: Vec<u32> = vec![root];
+    let mut chosen: Vec<u32> = vec![0];
+    let mut next_row: Vec<usize> = vec![0];
+    while let Some(&current) = path.last() {
+        let rows = &candidates[current as usize];
+        let depth = path.len() - 1;
+        let mut advanced = false;
+        while next_row[depth] < rows.len() {
+            let row = rows[next_row[depth]];
+            next_row[depth] += 1;
+            if visited[row as usize] {
+                continue;
+            }
+            visited[row as usize] = true;
+            chosen[depth] = row;
+            match match_row[row as usize] {
+                None => {
+                    for level in (0..=depth).rev() {
+                        let column = path[level];
+                        let matched_row = chosen[level];
+                        match_col[column as usize] = Some(matched_row);
+                        match_row[matched_row as usize] = Some(column);
+                    }
+                    return true;
+                }
+                Some(next_column) => {
+                    path.push(next_column);
+                    chosen.push(0);
+                    next_row.push(0);
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+        if !advanced {
+            path.pop();
+            chosen.pop();
+            next_row.pop();
+        }
+    }
+    false
+}
+
 /// Maximum bipartite matching of columns to rows.
 ///
 /// Iterative augmenting-path search: no recursion, deterministic by column
@@ -325,6 +448,19 @@ fn maximum_matching(pattern: &Pattern) -> Option<Vec<u32>> {
     let n = pattern.cols() as usize;
     let mut match_row: Vec<Option<u32>> = vec![None; n];
     let mut match_col: Vec<Option<u32>> = vec![None; n];
+
+    // For structurally symmetric systems (SPD-like mass/stiffness matrices)
+    // keep the diagonal pivots: it avoids gratuitous cancellation in the
+    // static-pivoting LU. Circuit tableau matrices are not symmetric and are
+    // matched structurally instead.
+    if pattern_is_symmetric(pattern) {
+        for diagonal in 0..n as u32 {
+            if pattern.find(diagonal, diagonal).is_some() {
+                match_col[diagonal as usize] = Some(diagonal);
+                match_row[diagonal as usize] = Some(diagonal);
+            }
+        }
+    }
 
     for root in 0..n as u32 {
         if match_col[root as usize].is_some() {
@@ -397,91 +533,246 @@ fn augment(
     false
 }
 
-/// Greedy minimum-degree ordering over the symmetrised structure.
+/// Deterministic fill-reducing ordering by nested dissection.
 ///
-/// Ties are broken by the node index, so the ordering is deterministic. The
-/// result only influences the amount of fill, never correctness: the exact
-/// fill pattern is computed afterwards.
-fn minimum_degree_order(n: usize, edges: Vec<(u32, u32)>) -> Vec<u32> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
+/// The order only reduces fill; correctness never depends on it (the exact
+/// fill pattern is computed by the symbolic elimination below). Each partition
+/// is split by a middle BFS level, which is a vertex separator for BFS levels,
+/// then the two halves are ordered recursively and the separator last. This is
+/// a good fit for the grid-like structures of a power network and is much
+/// cheaper than an exact minimum-degree ordering, whose fill-graph clique
+/// update dominates the compile time even at a thousand unknowns. The whole
+/// traversal is an explicit stack, so deep partitions cannot overflow the
+/// native stack.
+fn nested_dissection_order(n: usize, edges: Vec<(u32, u32)>) -> Vec<u32> {
+    use std::collections::VecDeque;
 
     if n == 0 {
         return Vec::new();
     }
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); n];
     for (a, b) in edges {
         if a == b {
             continue;
         }
-        adj[a as usize].push(b);
-        adj[b as usize].push(a);
+        adjacency[a as usize].push(b);
+        adjacency[b as usize].push(a);
     }
-    for list in &mut adj {
-        list.sort_unstable();
-        list.dedup();
+    for neighbours in &mut adjacency {
+        neighbours.sort_unstable();
+        neighbours.dedup();
+    }
+    let degree: Vec<u32> = adjacency.iter().map(|list| list.len() as u32).collect();
+
+    // Connected components first, so each partition below is connected.
+    let mut seen = vec![false; n];
+    let mut components: Vec<Vec<u32>> = Vec::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for root in 0..n {
+        if seen[root] {
+            continue;
+        }
+        let mut component = Vec::new();
+        seen[root] = true;
+        queue.push_back(root as u32);
+        while let Some(node) = queue.pop_front() {
+            component.push(node);
+            for &neighbour in &adjacency[node as usize] {
+                if !seen[neighbour as usize] {
+                    seen[neighbour as usize] = true;
+                    queue.push_back(neighbour);
+                }
+            }
+        }
+        components.push(component);
     }
 
-    let mut removed = vec![false; n];
-    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::with_capacity(n);
-    for v in 0..n {
-        heap.push(Reverse((adj[v].len() as u32, v as u32)));
+    enum Frame {
+        Partition(Vec<u32>),
+        Append(Vec<u32>),
     }
 
-    let mut order = Vec::with_capacity(n);
-    while order.len() < n {
-        let candidate = loop {
-            match heap.pop() {
-                Some(Reverse((degree, v))) => {
-                    if !removed[v as usize] && degree as usize == adj[v as usize].len() {
-                        break Some(v);
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut mark = vec![u32::MAX; n];
+    let mut generation: u32 = 0;
+    let mut visit_mark = vec![u32::MAX; n];
+    let mut visit_generation: u32 = 0;
+    let mut level = vec![u32::MAX; n];
+
+    for component in components {
+        stack.push(Frame::Partition(component));
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Append(mut nodes) => {
+                    nodes.sort_unstable();
+                    order.extend(nodes);
+                }
+                Frame::Partition(nodes) => {
+                    if nodes.len() <= 8 {
+                        order.extend(nodes.iter().copied());
+                        continue;
+                    }
+                    generation += 1;
+                    for &node in &nodes {
+                        mark[node as usize] = generation;
+                    }
+                    let start = peripheral_start_in(
+                        &nodes,
+                        &adjacency,
+                        &degree,
+                        &mark,
+                        generation,
+                        &mut visit_mark,
+                        &mut visit_generation,
+                    );
+                    let mut reached: Vec<u32> = Vec::new();
+                    let mut max_level = 0u32;
+                    for &node in &nodes {
+                        level[node as usize] = u32::MAX;
+                    }
+                    mark[node_index(start)] = generation;
+                    queue.clear();
+                    queue.push_back(start);
+                    level[node_index(start)] = 0;
+                    while let Some(node) = queue.pop_front() {
+                        let node_level = level[node_index(node)];
+                        reached.push(node);
+                        max_level = max_level.max(node_level);
+                        for &neighbour in &adjacency[node_index(node)] {
+                            if mark[neighbour as usize] == generation
+                                && level[neighbour as usize] == u32::MAX
+                            {
+                                level[neighbour as usize] = node_level + 1;
+                                queue.push_back(neighbour);
+                            }
+                        }
+                    }
+                    if reached.len() < nodes.len() {
+                        // Disconnected partition: order the reached component
+                        // first, then handle the remainder.
+                        let mut remaining = Vec::new();
+                        for &node in &nodes {
+                            if level[node as usize] == u32::MAX {
+                                remaining.push(node);
+                            }
+                        }
+                        stack.push(Frame::Partition(remaining));
+                        stack.push(Frame::Partition(reached));
+                        continue;
+                    }
+                    if max_level <= 2 {
+                        let mut sorted = nodes;
+                        sorted.sort_unstable();
+                        order.extend(sorted);
+                        continue;
+                    }
+                    let low = (max_level / 3).max(1);
+                    let high = ((max_level * 2) / 3).min(max_level - 1);
+                    let mut counts = vec![0u32; max_level as usize + 1];
+                    for &node in &nodes {
+                        counts[level[node as usize] as usize] += 1;
+                    }
+                    let mut separator_level = low;
+                    let mut best = u32::MAX;
+                    for candidate in low..=high {
+                        if counts[candidate as usize] < best {
+                            best = counts[candidate as usize];
+                            separator_level = candidate;
+                        }
+                    }
+                    let mut left = Vec::new();
+                    let mut right = Vec::new();
+                    let mut separator = Vec::new();
+                    for &node in &nodes {
+                        let node_level = level[node as usize];
+                        if node_level < separator_level {
+                            left.push(node);
+                        } else if node_level > separator_level {
+                            right.push(node);
+                        } else {
+                            separator.push(node);
+                        }
+                    }
+                    stack.push(Frame::Append(separator));
+                    if !right.is_empty() {
+                        stack.push(Frame::Partition(right));
+                    }
+                    if !left.is_empty() {
+                        stack.push(Frame::Partition(left));
                     }
                 }
-                None => break None,
             }
-        };
-        let v = match candidate {
-            Some(v) => v,
-            None => {
-                // Fall back to a linear scan if the lazy heap was exhausted.
-                match (0..n).find(|&i| !removed[i]) {
-                    Some(v) => v as u32,
-                    None => break,
-                }
-            }
-        };
-        let vi = v as usize;
-        removed[vi] = true;
-        order.push(v);
-
-        let neighbours: Vec<u32> = core::mem::take(&mut adj[vi])
-            .into_iter()
-            .filter(|&u| !removed[u as usize])
-            .collect();
-        if neighbours.len() > 1 {
-            let mut union: Vec<u32> = neighbours.clone();
-            for &u in &neighbours {
-                union.extend(
-                    adj[u as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&w| !removed[w as usize]),
-                );
-            }
-            union.sort_unstable();
-            union.dedup();
-            for &u in &neighbours {
-                let ui = u as usize;
-                adj[ui] = union.iter().copied().filter(|&w| w != u).collect();
-                heap.push(Reverse((adj[ui].len() as u32, u)));
-            }
-        } else if let Some(&u) = neighbours.first() {
-            // The single neighbour loses the edge to `v`.
-            adj[u as usize].retain(|&w| w != v);
-            heap.push(Reverse((adj[u as usize].len() as u32, u)));
         }
     }
     order
+}
+
+#[inline]
+fn node_index(node: u32) -> usize {
+    node as usize
+}
+
+/// Picks a peripheral start of one partition: two BFS passes within the
+/// marked partition, then the smallest-degree node of the last level.
+fn peripheral_start_in(
+    nodes: &[u32],
+    adjacency: &[Vec<u32>],
+    degree: &[u32],
+    mark: &[u32],
+    generation: u32,
+    visit_mark: &mut [u32],
+    visit_generation: &mut u32,
+) -> u32 {
+    use std::collections::VecDeque;
+
+    let start = nodes[0];
+    *visit_generation = visit_generation.wrapping_add(1);
+    let visit = *visit_generation;
+    let mut queue = VecDeque::new();
+    visit_mark[node_index(start)] = visit;
+    queue.push_back(start);
+    let mut last_level = Vec::new();
+    run_bfs_levels(
+        &mut queue,
+        adjacency,
+        mark,
+        generation,
+        visit_mark,
+        visit,
+        &mut last_level,
+    );
+    last_level
+        .into_iter()
+        .min_by_key(|node| (degree[node_index(*node)], *node))
+        .unwrap_or(start)
+}
+
+fn run_bfs_levels(
+    queue: &mut std::collections::VecDeque<u32>,
+    adjacency: &[Vec<u32>],
+    mark: &[u32],
+    generation: u32,
+    visit_mark: &mut [u32],
+    visit: u32,
+    last_level: &mut Vec<u32>,
+) {
+    while !queue.is_empty() {
+        let count = queue.len();
+        last_level.clear();
+        for _ in 0..count {
+            let node = queue.pop_front().expect("non-empty level");
+            last_level.push(node);
+            for &neighbour in &adjacency[node_index(node)] {
+                if mark[neighbour as usize] == generation
+                    && visit_mark[node_index(neighbour)] != visit
+                {
+                    visit_mark[node_index(neighbour)] = visit;
+                    queue.push_back(neighbour);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

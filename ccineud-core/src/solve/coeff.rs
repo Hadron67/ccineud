@@ -1,10 +1,9 @@
 //! Coefficient assembly: `fill_coefficients` into the plan positions, KCL
 //! stamping, and the `Data` source refresh.
 //!
-//! `K` is block diagonal; each cluster owns one `K`/`C` matrix per channel with
-//! local (block) row/column indices. Assembly is done once per numeric
-//! rebuild; per step only the `Data` source values of the affected elements are
-//! refreshed.
+//! Assembly is block scoped: `assemble_block` builds one `(cluster, channel)`
+//! pair, so a numeric-level edit only redoes the blocks of the edited
+//! element's cluster and an `omega` update only redoes the AC blocks.
 
 use crate::compile::{Compiled, Position};
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
@@ -42,10 +41,18 @@ pub struct TimeCtx {
     pub t: f64,
 }
 
-/// Intermediate result of coefficient assembly.
-pub(crate) struct Assembled {
-    pub clusters: Vec<ClusterNumeric>,
-    pub coefficients: Vec<Option<[Coefficients; 2]>>,
+/// Matrices of one freshly assembled block.
+pub(crate) enum BlockMatrices {
+    Dc {
+        k: SparseMatrix<f64>,
+        c: SparseMatrix<f64>,
+        bias: Vec<f64>,
+    },
+    Ac {
+        k: SparseMatrix<Complex64>,
+        c: SparseMatrix<Complex64>,
+        bias: Vec<Complex64>,
+    },
 }
 
 fn stamp_ctx(channel: Channel, ctx: BuildCtx, t: f64, phi: f64) -> StampCtx {
@@ -59,18 +66,17 @@ fn stamp_ctx(channel: Channel, ctx: BuildCtx, t: f64, phi: f64) -> StampCtx {
     }
 }
 
-/// Fills every element's coefficients and stamps `K`/`C`/bias per cluster.
+/// Fills every element's coefficients.
 ///
 /// The `Data` values written here use `t = 0`, `phi = 0` and are provisional;
 /// `refresh_sources` overwrites them before the first step.
-pub(crate) fn assemble(
+pub(crate) fn fill_all_coefficients(
     compiled: &Compiled,
     netlist: &Netlist,
     ctx: BuildCtx,
-) -> Result<Assembled, Diagnostics> {
+) -> Result<Vec<Option<[Coefficients; 2]>>, Diagnostics> {
     let mut diagnostics: Diagnostics = Vec::new();
     let mut coefficients: Vec<Option<[Coefficients; 2]>> = vec![None; compiled.elements.len()];
-
     for (index, element) in compiled.elements.iter().enumerate() {
         let Some(element) = element else {
             continue;
@@ -104,119 +110,123 @@ pub(crate) fn assemble(
     if has_error(&diagnostics) {
         return Err(diagnostics);
     }
+    Ok(coefficients)
+}
 
-    let mut clusters: Vec<ClusterNumeric> = (0..compiled.clusters.len())
-        .map(|_| ClusterNumeric::default())
-        .collect();
+/// Re-fills one element's coefficients on one channel.
+pub(crate) fn refresh_element(
+    compiled: &Compiled,
+    netlist: &Netlist,
+    index: usize,
+    channel: Channel,
+    ctx: BuildCtx,
+) -> Option<Coefficients> {
+    let element = compiled.elements.get(index)?.as_ref()?;
+    let plan = element.plans[channel.index()].as_ref()?;
+    let netlist_element = netlist.elements.get(index as u32)?;
+    let mut coefficients = Coefficients::new();
+    netlist_element.data.fill_coefficients(
+        stamp_ctx(channel, ctx, 0.0, 0.0),
+        &plan.raw,
+        &mut coefficients,
+    );
+    Some(coefficients)
+}
 
-    for cluster_index in 0..compiled.clusters.len() {
-        for channel in Channel::iter() {
-            let Some(block) = compiled.block(cluster_index as u32, channel) else {
-                continue;
-            };
-            let cluster = &compiled.clusters[cluster_index];
-            let k_pattern = cluster
-                .k_pattern
-                .as_ref()
-                .expect("a block implies a K pattern")
-                .clone();
-            let c_pattern = cluster
-                .c_pattern
-                .as_ref()
-                .expect("a block implies a C pattern")
-                .clone();
-
-            match channel {
-                Channel::Dc => {
-                    let mut k = SparseMatrix::<f64>::zeroed(k_pattern);
-                    let mut c = SparseMatrix::<f64>::zeroed(c_pattern);
-                    let mut bias = vec![0.0f64; block.bias_count as usize];
-                    for stamp in &block.kcl_stamps {
-                        k.add(stamp.row, stamp.col, stamp.sign);
-                    }
-                    for (index, element) in compiled.elements.iter().enumerate() {
-                        let Some(element) = element else { continue };
-                        if element.cluster != Some(cluster_index as u32) {
-                            continue;
-                        }
-                        let Some(plan) = element.plans[Channel::Dc.index()].as_ref() else {
-                            continue;
-                        };
-                        let Some(coefficients) = coefficients[index].as_ref() else {
-                            continue;
-                        };
-                        let coefficients = &coefficients[Channel::Dc.index()];
-                        for (term, position) in plan.k_positions.iter().enumerate() {
-                            match position {
-                                Position::Slot(slot) => {
-                                    k.add_slot(*slot, dc_value(coefficients.k[term]));
-                                }
-                                Position::Bias(index) => {
-                                    bias[*index as usize] += dc_value(coefficients.k[term]);
-                                }
-                                Position::Dropped => {}
-                            }
-                        }
-                        for (term, position) in plan.c_positions.iter().enumerate() {
-                            if let Position::Slot(slot) = position {
-                                c.add_slot(*slot, dc_value(coefficients.c[term]));
-                            }
-                        }
-                    }
-                    let numeric = &mut clusters[cluster_index];
-                    numeric.k_dc = Some(k);
-                    numeric.c_dc = Some(c);
-                    numeric.bias_dc = bias;
+/// Assembles one block's `K`, `C` and bias vector.
+pub(crate) fn assemble_block(
+    compiled: &Compiled,
+    coefficients: &[Option<[Coefficients; 2]>],
+    block_index: usize,
+) -> BlockMatrices {
+    let block = &compiled.blocks[block_index];
+    let cluster = &compiled.clusters[block.cluster as usize];
+    let k_pattern = cluster
+        .k_pattern
+        .as_ref()
+        .expect("a block implies a K pattern")
+        .clone();
+    let c_pattern = cluster
+        .c_pattern
+        .as_ref()
+        .expect("a block implies a C pattern")
+        .clone();
+    match block.channel {
+        Channel::Dc => {
+            let mut k = SparseMatrix::<f64>::zeroed(k_pattern);
+            let mut c = SparseMatrix::<f64>::zeroed(c_pattern);
+            let mut bias = vec![0.0f64; block.bias_count as usize];
+            for stamp in &block.kcl_stamps {
+                k.add(stamp.row, stamp.col, stamp.sign);
+            }
+            for (index, element) in compiled.elements.iter().enumerate() {
+                let Some(element) = element else { continue };
+                if element.cluster != Some(block.cluster) {
+                    continue;
                 }
-                Channel::Ac => {
-                    let mut k = SparseMatrix::<Complex64>::zeroed(k_pattern);
-                    let mut c = SparseMatrix::<Complex64>::zeroed(c_pattern);
-                    let mut bias = vec![Complex64::ZERO; block.bias_count as usize];
-                    for stamp in &block.kcl_stamps {
-                        k.add(stamp.row, stamp.col, Complex64::new(stamp.sign, 0.0));
+                let Some(plan) = element.plans[Channel::Dc.index()].as_ref() else {
+                    continue;
+                };
+                let Some(coefficients) = coefficients[index].as_ref() else {
+                    continue;
+                };
+                let coefficients = &coefficients[Channel::Dc.index()];
+                for (term, position) in plan.k_positions.iter().enumerate() {
+                    match position {
+                        Position::Slot(slot) => {
+                            k.add_slot(*slot, dc_value(coefficients.k[term]));
+                        }
+                        Position::Bias(index) => {
+                            bias[*index as usize] += dc_value(coefficients.k[term]);
+                        }
+                        Position::Dropped => {}
                     }
-                    for (index, element) in compiled.elements.iter().enumerate() {
-                        let Some(element) = element else { continue };
-                        if element.cluster != Some(cluster_index as u32) {
-                            continue;
-                        }
-                        let Some(plan) = element.plans[Channel::Ac.index()].as_ref() else {
-                            continue;
-                        };
-                        let Some(coefficients) = coefficients[index].as_ref() else {
-                            continue;
-                        };
-                        let coefficients = &coefficients[Channel::Ac.index()];
-                        for (term, position) in plan.k_positions.iter().enumerate() {
-                            match position {
-                                Position::Slot(slot) => {
-                                    k.add_slot(*slot, coefficients.k[term]);
-                                }
-                                Position::Bias(index) => {
-                                    bias[*index as usize] += coefficients.k[term];
-                                }
-                                Position::Dropped => {}
-                            }
-                        }
-                        for (term, position) in plan.c_positions.iter().enumerate() {
-                            if let Position::Slot(slot) = position {
-                                c.add_slot(*slot, coefficients.c[term]);
-                            }
-                        }
+                }
+                for (term, position) in plan.c_positions.iter().enumerate() {
+                    if let Position::Slot(slot) = position {
+                        c.add_slot(*slot, dc_value(coefficients.c[term]));
                     }
-                    let numeric = &mut clusters[cluster_index];
-                    numeric.k_ac = Some(k);
-                    numeric.c_ac = Some(c);
-                    numeric.bias_ac = bias;
                 }
             }
+            BlockMatrices::Dc { k, c, bias }
+        }
+        Channel::Ac => {
+            let mut k = SparseMatrix::<Complex64>::zeroed(k_pattern);
+            let mut c = SparseMatrix::<Complex64>::zeroed(c_pattern);
+            let mut bias = vec![Complex64::ZERO; block.bias_count as usize];
+            for stamp in &block.kcl_stamps {
+                k.add(stamp.row, stamp.col, Complex64::new(stamp.sign, 0.0));
+            }
+            for (index, element) in compiled.elements.iter().enumerate() {
+                let Some(element) = element else { continue };
+                if element.cluster != Some(block.cluster) {
+                    continue;
+                }
+                let Some(plan) = element.plans[Channel::Ac.index()].as_ref() else {
+                    continue;
+                };
+                let Some(coefficients) = coefficients[index].as_ref() else {
+                    continue;
+                };
+                let coefficients = &coefficients[Channel::Ac.index()];
+                for (term, position) in plan.k_positions.iter().enumerate() {
+                    match position {
+                        Position::Slot(slot) => k.add_slot(*slot, coefficients.k[term]),
+                        Position::Bias(index) => {
+                            bias[*index as usize] += coefficients.k[term];
+                        }
+                        Position::Dropped => {}
+                    }
+                }
+                for (term, position) in plan.c_positions.iter().enumerate() {
+                    if let Position::Slot(slot) = position {
+                        c.add_slot(*slot, coefficients.c[term]);
+                    }
+                }
+            }
+            BlockMatrices::Ac { k, c, bias }
         }
     }
-
-    Ok(Assembled {
-        clusters,
-        coefficients,
-    })
 }
 
 impl Numeric {
@@ -268,4 +278,25 @@ pub(crate) fn dc_value(value: Complex64) -> f64 {
         "DC-channel coefficients must be real, got {value:?}"
     );
     value.re
+}
+
+/// Installs assembled matrices into one cluster's numeric record.
+pub(crate) fn install_block(
+    cluster: &mut ClusterNumeric,
+    channel: Channel,
+    matrices: BlockMatrices,
+) {
+    match (channel, matrices) {
+        (Channel::Dc, BlockMatrices::Dc { k, c, bias }) => {
+            cluster.k_dc = Some(k);
+            cluster.c_dc = Some(c);
+            cluster.bias_dc = bias;
+        }
+        (Channel::Ac, BlockMatrices::Ac { k, c, bias }) => {
+            cluster.k_ac = Some(k);
+            cluster.c_ac = Some(c);
+            cluster.bias_ac = bias;
+        }
+        _ => unreachable!("block matrices must match the channel"),
+    }
 }

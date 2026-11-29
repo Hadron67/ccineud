@@ -10,6 +10,8 @@ pub mod advance;
 pub mod archive;
 pub mod edit;
 
+use std::collections::BTreeSet;
+
 pub use advance::{Event, StepReport};
 pub use archive::StateBlob;
 pub use edit::EditReport;
@@ -17,7 +19,7 @@ pub use edit::EditReport;
 use crate::compile::{self, Compiled, Layout};
 use crate::config::Config;
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
-use crate::ids::NodeId;
+use crate::ids::{ElementId, NodeId};
 use crate::model::{ElementData, Netlist};
 use crate::run::{RunWorkspace, State};
 use crate::snapshot::Snapshot;
@@ -113,6 +115,10 @@ pub struct World {
     workspace: RunWorkspace,
     snapshot: Snapshot,
     snapshot_dirty: bool,
+    /// Blocks whose numeric coefficients are stale (numeric-level edits).
+    numeric_dirty: BTreeSet<(u32, crate::model::Channel)>,
+    /// Elements waiting for a numeric-level commit.
+    numeric_edits: Vec<ElementId>,
     next_omega_update: f64,
     implicit_until: f64,
     pending_warnings: Diagnostics,
@@ -138,6 +144,8 @@ impl World {
             workspace: RunWorkspace::new(&compiled),
             snapshot: Snapshot::new(&compiled),
             snapshot_dirty: true,
+            numeric_dirty: BTreeSet::new(),
+            numeric_edits: Vec::new(),
             next_omega_update: config.omega_update_interval,
             implicit_until: 0.0,
             numeric: None,
@@ -200,6 +208,8 @@ impl World {
         self.snapshot = Snapshot::new(&compiled);
         self.snapshot_dirty = true;
         self.numeric = None;
+        self.numeric_dirty.clear();
+        self.numeric_edits.clear();
         self.state = state;
         self.compiled = compiled;
         self.implicit_until = self.state.t;
@@ -231,6 +241,8 @@ impl World {
         self.events.clear();
         self.state.event_cursor = 0;
         self.numeric = None;
+        self.numeric_dirty.clear();
+        self.numeric_edits.clear();
         self.snapshot_dirty = true;
         self.implicit_until = self.state.t;
         self.next_omega_update = self.state.t + self.config.omega_update_interval;
@@ -343,21 +355,80 @@ impl World {
         &mut self.netlist
     }
 
-    pub(crate) fn numeric_mut(&mut self) -> &mut Option<Numeric> {
-        &mut self.numeric
-    }
-
     /// Ensures the numeric product exists for the current state.
     pub(crate) fn ensure_numeric(&mut self) -> Result<(), Diagnostics> {
+        let build = BuildCtx {
+            dt: self.state.dt,
+            scheme: self.state.scheme,
+            omega: self.state.omega,
+        };
         if self.numeric.is_none() {
-            let build = BuildCtx {
-                dt: self.state.dt,
-                scheme: self.state.scheme,
-                omega: self.state.omega,
-            };
             self.numeric = Some(Numeric::build(&self.compiled, &self.netlist, build)?);
+            self.numeric_dirty.clear();
+            self.numeric_edits.clear();
+            return Ok(());
+        }
+        let needs_full = {
+            let numeric = self.numeric.as_ref().expect("checked");
+            numeric.dt != build.dt || numeric.scheme != build.scheme
+        };
+        if needs_full {
+            self.numeric = Some(Numeric::build(&self.compiled, &self.netlist, build)?);
+            self.numeric_dirty.clear();
+            self.numeric_edits.clear();
+            return Ok(());
+        }
+        // An omega change only redoes the AC blocks.
+        let omega_changed = self
+            .numeric
+            .as_ref()
+            .is_some_and(|numeric| numeric.omega != build.omega);
+        if omega_changed {
+            for (cluster_index, cluster) in self.compiled.clusters.iter().enumerate() {
+                if cluster.blocks[crate::model::Channel::Ac.index()].is_some() {
+                    self.numeric_dirty
+                        .insert((cluster_index as u32, crate::model::Channel::Ac));
+                }
+            }
+        }
+        if !self.numeric_dirty.is_empty() {
+            let blocks = core::mem::take(&mut self.numeric_dirty);
+            let numeric = self.numeric.as_mut().expect("checked");
+            numeric.rebuild_blocks(&self.compiled, &self.netlist, build, &blocks)?;
+            self.state.refactorizations += 1;
+        }
+        if let Some(numeric) = self.numeric.as_mut() {
+            numeric.omega = build.omega;
         }
         Ok(())
+    }
+
+    /// Marks the blocks of one element as numeric-stale.
+    pub(crate) fn mark_element_numeric(&mut self, element: ElementId) {
+        let Some(compiled_element) = self.compiled.element(element) else {
+            return;
+        };
+        let Some(cluster) = compiled_element.cluster else {
+            return;
+        };
+        for channel in crate::model::Channel::iter() {
+            if self.compiled.block(cluster, channel).is_some() {
+                self.numeric_dirty.insert((cluster, channel));
+            }
+        }
+    }
+
+    /// Clears the pending numeric-edit bookkeeping after a commit.
+    pub(crate) fn clear_numeric_dirty_edits(&mut self) {
+        self.numeric_edits.clear();
+    }
+
+    pub(crate) fn push_numeric_edit(&mut self, element: ElementId) {
+        self.numeric_edits.push(element);
+    }
+
+    pub(crate) fn take_numeric_edits(&mut self) -> Vec<ElementId> {
+        core::mem::take(&mut self.numeric_edits)
     }
 
     pub(crate) fn events_ref(&self) -> &[Event] {
@@ -409,6 +480,8 @@ impl World {
         self.snapshot = Snapshot::new(&self.compiled);
         self.snapshot_dirty = true;
         self.numeric = None;
+        self.numeric_dirty.clear();
+        self.numeric_edits.clear();
     }
 
     pub(crate) fn set_compiled(&mut self, compiled: Compiled) {
@@ -807,6 +880,54 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.code == Code::FrequencyUpdateSkipped));
+    }
+
+    #[test]
+    fn numeric_edit_only_rebuilds_the_affected_cluster() {
+        let mut config = test_config();
+        config.init = InitialPlan::default();
+        let mut world = World::new(config);
+        let mut netlist = Netlist::new();
+        // Two independent voltage dividers -> two islands/clusters.
+        let mut elements = Vec::new();
+        for _ in 0..2 {
+            let g = netlist.add_node();
+            netlist.set_preferred_reference(g, true).unwrap();
+            let a = netlist.add_node();
+            let b = netlist.add_node();
+            let source = netlist.add_element(ElementData::voltage_source(
+                Some(Waveform::Const(0.0)),
+                None,
+            ));
+            netlist.connect(source, 0, a).unwrap();
+            netlist.connect(source, 1, g).unwrap();
+            let r1 = netlist.add_element(ElementData::resistor(1.0));
+            netlist.connect(r1, 0, a).unwrap();
+            netlist.connect(r1, 1, b).unwrap();
+            let r2 = netlist.add_element(ElementData::resistor(2.0));
+            netlist.connect(r2, 0, b).unwrap();
+            netlist.connect(r2, 1, g).unwrap();
+            elements.push((source, r1, r2));
+        }
+        world.load(netlist).expect("loads");
+        world.advance_for(0.1).expect("first step");
+        let numeric = world.numeric.as_ref().expect("numeric");
+        let untouched_before = numeric.clusters[1].k_dc.as_ref().unwrap().values().to_vec();
+        let untouched_rebuilds = numeric.clusters[1].rebuilds;
+
+        let (_, r1, _) = elements[0];
+        world
+            .modify_element(r1, ElementData::resistor(3.0))
+            .expect("numeric edit");
+        let report = world.finish_edits().expect("commits");
+        assert_eq!(report.level, DirtyLevel::Numeric);
+        world.advance_for(0.1).expect("second step");
+
+        let numeric = world.numeric.as_ref().expect("numeric");
+        let untouched_after = numeric.clusters[1].k_dc.as_ref().unwrap().values();
+        assert_eq!(untouched_before, untouched_after);
+        assert_eq!(numeric.clusters[1].rebuilds, untouched_rebuilds);
+        assert!(numeric.clusters[0].rebuilds[0] > 1);
     }
 
     #[test]

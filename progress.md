@@ -27,7 +27,7 @@
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
 | 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
 | `api` 薄层 / wasm 绑定 | 🚧 | `api` 的再导出已完成；`ccineud-wasm` crate 与 typed array 导出未做 |
-| 测试 | 🚧 | 105 个单测全绿（含存档往返/拒绝、World 分级/事件/compact/重放）；wasm 边界测试待补 |
+| 测试 | 🚧 | 107 个单测 + 1 个密集参考集成测试全绿；存档往返/拒绝、按块失效、重放确定性已覆盖；大网静态主元稳定性待解决 |
 
 测试命令：
 
@@ -479,7 +479,50 @@ cargo clippy -p ccineud-core --all-targets
   compact 后句柄重映射且状态逐位保留、reset 恢复初值、两套 World 逐位重放一致、
   频率上报/ω 更新警告。
 
-### 尚未实现（下一轮）
+#
+## 按块失效与性能（本轮）
+
+### 按块数值失效
+
+- `World` 现在记 `numeric_dirty: BTreeSet<(cluster, channel)>` 与
+  `numeric_edits: Vec<ElementId>`：
+  - `modify_element` 判为数值级时把元件记入 `numeric_edits`，`finish_edits` 结算时按该元件
+    在 `Compiled` 里的簇、两个通道里实际存在的块标记 `numeric_dirty`；
+  - 数值级事件同样只标它所在元件的块；
+  - 结构级仍重建全部（编号/槽位可能整体变化）；
+  - `ensure_numeric` 的规则：`Numeric` 不在 → 全量构建；`dt`/格式变化 → 全量重建；
+    `omega` 变化 → 给所有 AC 块打脏（DC 块不动）；最后只重建 `numeric_dirty` 里的块。
+  - `Numeric::rebuild_blocks(compiled, netlist, ctx, blocks)`：只对指定块重填该簇元件的
+    该通道系数、重新组装 K/C/bias、复用符号分解做数值 LU，并只重算这些块的 `H_y` 行。
+    `Numeric` 里新增每通道 `rebuilds` 计数（诊断/测试用）。
+  - `Numeric::build` 也改成块级组装（`assemble_block`），`fill_all_coefficients` 仍是全量；
+    `refresh_sources` 不变。
+- 测试：两个独立电压分压器，改 A 的电阻后 `advance`；断言 B 的 `K` 值逐位不变、
+  `rebuilds` 计数不增，而 A 的计数增加。另有一个更低层的测试：只重建 AC 块时 DC 的 K
+  逐位不变、AC 的 K 改变。
+
+### 排序与性能（重要发现）
+
+- 原先的精确最小度排序在 900 结点时就要 20.5s（填充图的团更新是瓶颈），1600 结点
+  121s。改成 **嵌套分解**（按 BFS 中层做顶点分隔，左右递归、分隔符最后；全程显式栈，
+  非递归）后：1600 结点编译+装载从 121s 降到 **72ms**，第一步（数值分解）**147ms**；
+  400 结点时编译 1.5s → 71ms 量级。
+- 匹配策略：结构对称的模式优先对角主元（避免 SPD 型系统的无谓消去）；电路 tableau
+  模式不对称，用结构匹配。另加了按数值幅值的加权匹配入口
+  `SymbolicLu::analyze_weighted`（目前只在单元测试/将来做静态主元回退时使用）。
+- **已知限制（blocker 级，需要决策）**：无论 ND 还是 RCM、无论对角优先还是幅值加权，
+  静态主元稀疏 LU 在较大的均匀电阻网格上会在消元后段遇到主元恰好为 0（例如 60x60
+  = 3600 结点在第一步就 `NumericSingular`；40x40 = 1600 结点正常）。这是无行交换
+  LU 的数值稳定性问题，不是结构奇异；返回诊断而不是 NaN，符合「debug 检查主元」的
+  约定，但意味着 **6400/25000 结点目标目前达不到**。需要真正的稀疏部分主元 LU
+  （动态填充/行交换）或「电流先消、节点后消 + 物理匹配」的稳定排序；两者都要改
+  `linalg/symbolic` + `numeric` 的静态 L/U slot 设计。性能目标（每步 ~1ms）也还未达到；
+  当前 1600 结点一步约 150ms（release）。
+- 回归：新增 `tests/regression.rs`：5x5 电阻网格与独立的稠密节点法参考解逐点一致
+  （`<1e-9`）；另有一个 `#[ignore]` 的网格规模冒烟测试（`CCINEUD_GRID` 控制 `nb`，
+  默认 40；更大规模在静态主元 LU 稳定化前会报 `NumericSingular`）。
+
+## 尚未实现（下一轮）
 
 - `export_state`/`import_state`（确定性二进制 blob + 摘要校验）与 `StateBlob`。
 - `api` 薄层与 `ccineud-wasm` 绑定（JSON 编辑、typed array 快照）。

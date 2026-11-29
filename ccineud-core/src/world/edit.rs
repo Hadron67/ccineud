@@ -140,6 +140,9 @@ impl World {
         self.netlist_mut()
             .replace_element_data(element, data)
             .map_err(|error| model_error(error, Some(element), None))?;
+        if level == DirtyLevel::Numeric {
+            self.push_numeric_edit(element);
+        }
         self.mark_dirty(level);
         Ok(())
     }
@@ -224,8 +227,12 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
             world.push_warning(warning);
         }
     } else if level == DirtyLevel::Numeric {
-        *world.numeric_mut() = None;
+        let edits = world.take_numeric_edits();
+        for element in edits {
+            world.mark_element_numeric(element);
+        }
     }
+    world.clear_numeric_dirty_edits();
     world.set_dirty(DirtyLevel::None);
     world.set_edits_pending(false);
     Ok(EditReport {

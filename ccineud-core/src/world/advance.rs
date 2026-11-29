@@ -325,7 +325,7 @@ impl World {
                     vec![Diagnostic::error(error.code()).with_element(event.element)]
                 })?;
             if level == DirtyLevel::Numeric {
-                *self.numeric_mut() = None;
+                self.mark_element_numeric(event.element);
             }
         }
         self.set_event_cursor(cursor + 1);
@@ -341,7 +341,8 @@ impl World {
             Some(omega) => {
                 if omega != self.state().omega {
                     self.state_mut().omega = omega;
-                    *self.numeric_mut() = None;
+                    // `ensure_numeric` notices the frequency change and redoes
+                    // only the AC blocks.
                 }
             }
             None => warnings.push(Diagnostic::warning(Code::FrequencyUpdateSkipped)),

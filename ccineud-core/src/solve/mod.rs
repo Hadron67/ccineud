@@ -39,6 +39,8 @@ pub struct ClusterNumeric {
     pub bias_dc: Vec<f64>,
     /// Right-hand-side constants on the AC channel.
     pub bias_ac: Vec<Complex64>,
+    /// Numeric rebuild counters per channel (diagnostics/tests only).
+    pub rebuilds: [u64; 2],
 }
 
 #[cfg(test)]
