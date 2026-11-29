@@ -20,7 +20,7 @@
 | `model`：无源与源元件 | ✅ | 电阻、电容、电阻/电容网络、互感网络（含静态分析）、独立源（两通道） |
 | `model`：界面元件 | ✅ | 发电机、VSC、LCC 的声明/计划/系数/残差/快照列 |
 | `compile` | ✅ | 私有节点、岛/参考点、耦合族/块、跳空、编号、K/C 模式、符号分解、结构检查 |
-| `solve` | ✅ | K/C/E/B 组装、数值 LU、`H_y`、b0 与两次回代 |
+| `solve` | ✅ | K/C/E/B 组装、数值 LU、`H_y`/完整 `H`、b0 与两次回代（完整 `H` 模式省掉第二次） |
 | `interface` | ✅ | `u`/`z`/`y` 槽位、两级链式法则、按耦合分量的 Newton、快照列求值 |
 | `run` | ✅ | 状态/初值、步长档位与退避、单步 tick、参考频率上报 |
 | `world` | ✅ | 生命周期、编辑与自动分级、事件、`advance`/`step`、`layout`/`snapshot`/`state` |
@@ -57,6 +57,10 @@ cargo clippy -p ccineud-core --all-targets
   分解约 38–40ms、稳定步长约 0.5–0.75ms（两次三角回代合计）；16641 结点
   （4.97 万未知量）编译约 244ms、数值分解约 209ms、稳定步长约 2.1ms。
   文档的 6400 母线 / 2.5 万未知量、单步约 1ms 目标已达到。
+- `HMode::Full` 已实现：`Numeric::build_with(..., HMode::Full)` 额外保存完整
+  `H = K^{-1}B`（行 = `x_dc` 实槽 + `x_ac` 相邻 re/im 槽，列 = 实 `z` 槽），
+  步进里用 `x = x0 + H z` 代替第二次回代；`H_y` 仍然是测量行，接口层两种模式
+  完全相同。见「完整 H 模式」。
 - 回归：`tests/regression.rs` 的 5x5 电阻网格与独立的稠密节点法逐点一致（`<1e-9`）；
   新增 `R=0` 支路、中度均匀网格（24x24）、随机阻值网格（16x16，1mΩ–1kΩ）、
   互感网络带电压源驱动的集成测试；`#[ignore]` 的网格冒烟/剖面测试默认 `nb=80`，
@@ -64,10 +68,7 @@ cargo clippy -p ccineud-core --all-targets
 
 ### 已知未完成项（按优先级）
 
-1. **`HMode::Full` 未实现**（只有 `MeasurementRows`）：完整 `H` 可以省掉每步的
-   第二次回代，接口不变；需要按实槽展开成 `n_x × n_z` 并接到 `step` 的提交路径，
-   同时在按块重建时刷新整块行。
-2. **退化参数下的元件局部块仍会报数值奇异**：MNA 消元序要求每个元件局部块
+1. **退化参数下的元件局部块仍会报数值奇异**：MNA 消元序要求每个元件局部块
    （元件自己的方程行 × 它的组电流/额外未知量列）有可用的主元。`Resistor` 的
    `R=0` 已由「`R==0` 时计划省略支路电流项」解决（`R==0` 本来就是结构谓词，
    该支路按理想电压源处理，零阻抗边检查不变）。其余变体若因参数恰为零而让整个
@@ -75,9 +76,9 @@ cargo clippy -p ccineud-core --all-targets
    对角为零），数值分解会返回 `NumericSingular` 而不是 NaN。这类输入物理上本就
    退化；若以后要支持，需要给局部块加数值部分主元（小稠密 LU + 行置换）或在
    检测到零主元时把该元件降级到 Phase 2 重新选主元（要能重建 symbolics）。
-3. 尚未按 `doc/experiments/` 做 Python 参考轨迹对照；目前只有解析解/稠密节点法与
+2. 尚未按 `doc/experiments/` 做 Python 参考轨迹对照；目前只有解析解/稠密节点法与
    自测界面 Jacobian 的回归。
-4. 新架构的 `ccineud-main` / `ccineud-ui` / `web/` 尚未创建；`ccineud-core` 的
+3. 新架构的 `ccineud-main` / `ccineud-ui` / `web/` 尚未创建；`ccineud-core` 的
    `api` 已经是 `ccineud-main` 直接可用的入口（不再需要 wasm 绑定层）。
 
 ### 常用命令
@@ -228,8 +229,8 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
    按 `doc/implementations.md` 的「相机 + 场景数据 + 快照」接口；先做 Canvas2D
    后端，WebGL2 由基准触发。
 3. **`web/`**：HTML/TS 外壳与 `build.js`；TypeScript 只做启动与浏览器能力绑定。
-4. core 侧余项：`HMode::Full`、`doc/experiments/` 的 Python 参考轨迹对照、
-   退化局部块的数值部分主元（见「已知未完成项」）。
+4. core 侧余项：`doc/experiments/` 的 Python 参考轨迹对照、退化局部块的数值部分
+   主元（见「已知未完成项」）。
 
 ## 编译层（compile）的决定
 
@@ -624,7 +625,7 @@ elem  [     A^T      |      D        ]   元件方程行
   让系数错位。
 - 已知边界：若某个元件的局部块因参数整体奇异（秩亏互感网络且 `r` 全 0、
   `ResistorNetwork` 的 `R` 矩阵对角为零等），仍会在数值分解时报
-  `NumericSingular`（不产生 NaN）。见「已知未完成项」第 2 条。
+  `NumericSingular`（不产生 NaN）。见「已知未完成项」第 1 条。
 
 ### 规模与耗时（release，本机 aarch64）
 
@@ -639,6 +640,23 @@ elem  [     A^T      |      D        ]   元件方程行
 界面层空转），`omega_update_interval` 设得足够大以避免步长被频率更新边界切碎。
 步长目标（每步约 1ms）在文档的 6400 母线规模上已达到；再大一个数量级时仍与填充
 非零元成正比。
+
+## 完整 H 模式（本轮）
+
+- `HMode::Full` 在默认的 `MeasurementRows` 之上额外保存 `H = K^{-1}B` 的全部行：
+  行 = `x_dc` 的实槽，后接 `x_ac` 每个复槽的相邻 re/im 两行；列 = 实 `z` 槽
+  （复源列占相邻两列，按 2×2 实块展开）。
+- `Numeric::build_with(compiled, netlist, ctx, h_mode)` 是带模式的构建入口；
+  `Numeric::build` 仍是 `MeasurementRows` 的便捷版本。`Numeric` 存 `h_mode` 与
+  `Option<Mat> full_h`；`rebuild_blocks` 在完整模式下同时清空/重填被重建块的
+  全部行，其它块的行保持不动。
+- 步进：完整模式下 `numeric.apply_full_h(...)` 用 `x = x0 + H z` 直接得到提交解，
+  跳过 `b0 + B z` 的第二次回代；`MeasurementRows` 仍走原路径。两种模式的 `H_y`
+  与接口层完全相同。
+- 测试：`solve` 里的 `full_sensitivity_reproduces_the_second_solve`（完整 H 的
+  `x0 + Hz` 与解 `K^{-1}(b0+Bz)` 逐行一致），以及回归里的
+  `full_h_mode_matches_the_second_solve`（发电机 + 负荷跑 5 步，两种模式的节点
+  电压与快照列一致到 `1e-9`）。
 
 ## 存档与 API（本轮）
 
