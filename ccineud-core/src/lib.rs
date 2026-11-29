@@ -32,6 +32,9 @@
 // NaN); the negated comparison is intentional.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+pub mod diag;
 pub mod field;
 pub mod ids;
 pub mod linalg;
+pub mod model;
+pub mod scheme;

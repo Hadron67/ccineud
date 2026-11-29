@@ -260,6 +260,18 @@ impl Mat {
         Some(out)
     }
 
+    /// Swaps two rows in place.
+    pub fn swap_rows(&mut self, a: usize, b: usize) {
+        debug_assert!(a < self.nrows() && b < self.nrows());
+        if a == b {
+            return;
+        }
+        let ncols = self.ncols();
+        for j in 0..ncols {
+            self.data.swap(a * ncols + j, b * ncols + j);
+        }
+    }
+
     /// Scales every entry by `factor` in place.
     pub fn scale(&mut self, factor: f64) {
         for v in &mut self.data {

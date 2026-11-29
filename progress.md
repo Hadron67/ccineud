@@ -15,13 +15,16 @@
 | `linalg::sparse`（`Pattern`、`SparseMatrix`） | ✅ | CSC 模式 + 固定模式数值矩阵 |
 | `linalg::symbolic`（结构主元、消元序、填充） | ✅ | 完美匹配 + 最小度 + 精确符号消元 |
 | `linalg::numeric`（数值 LU、三角回代） | ✅ | 无行交换的静态主元 LU |
-| `model` | ⬜ | 下一阶段：网表、元件、声明、波形、内置变体 |
-| `compile` | ⬜ | 岛/参考点、块划分、编号、装配计划、结构检查 |
-| `solve` | ⬜ | K/C/E/B、数值分解、`H_y`、回代 |
+| `model`：网表 / 句柄 / 通道 | ✅ | `Netlist`、`Node`、`Element`、双向索引、`compact`/`Remap` |
+| `model`：声明与计划契约 | ✅ | `ElementSpec`、`ElementPlan`、`PlanCtx`/`StampCtx`、`Work` 与三个求值上下文 |
+| `model`：无源与源元件 | ✅ | 电阻、电容、电阻/电容网络、互感网络（含静态分析）、独立源（两通道） |
+| `model`：界面元件 | ⬜ | `Generator`/`Vsc`/`Lcc` 及其 `sources`/`residual`/`outputs`，下一轮与界面层一起做 |
+| `compile` | ⬜ | 岛/参考点、耦合族/块、跳空、编号、装配计划、结构检查、诊断 |
+| `solve` | ⬜ | K/C/E/B 组装、数值分解、`H_y`、回代 |
 | `interface` | ⬜ | `u`/`z`/`y` 槽位、两级链式法则、Newton |
-| `run` | ⬜ | 状态、格式、步长控制、事件、参考频率 |
-| `world` / `api` / `snapshot` | ⬜ | `World`、编辑与分级、快照、诊断 |
-| 测试 | 🚧 | 底座 23 个单测全绿；各层补齐后加集成测试 |
+| `run` | ⬜ | 状态、格式切换、步长控制、事件、参考频率 |
+| `world` / `api` / `snapshot` | ⬜ | `World`、编辑与分级、快照、诊断流水线 |
+| 测试 | 🚧 | 50 个单测全绿（底座 + 模型层）；集成测试待各层接上后补 |
 
 测试命令：
 
@@ -30,7 +33,7 @@ cargo test -p ccineud-core
 cargo clippy -p ccineud-core --all-targets
 ```
 
-## 本轮完成的决定
+## 已完成的决定
 
 ### 工程结构
 
@@ -39,16 +42,16 @@ cargo clippy -p ccineud-core --all-targets
 - crate 类型 `rlib` + `cdylib` + `staticlib`：`rlib` 给原生测试与批处理，`cdylib`
   给 wasm，`staticlib` 给原生静态库（参数扫描/回归）。
 - 零运行时依赖。复数、矩阵、稀疏 LU 全部自己实现，不引入 `num-complex`、
-  `nalgebra`、`serde` 等；存档格式后面自己写确定性二进制编码（见「后续决定项」）。
+  `nalgebra`、`serde` 等；存档格式后面自己写确定性二进制编码。
 - edition 2021，`rust-version = "1.75"`；`#![forbid(unsafe_code)]`，复杂量按
   `rust.md` 的要求在快照/接口上拆成相邻 `f64`，不做切片重解释。
 - `release` 开 `lto = "thin"`、`codegen-units = 1`（wasm 体积与跨模块内联）。
 
-### 命名与类型
+### 命名与容器
 
-- 文档里的数学式字段名在 Rust 里改成 snake_case：`R → r`、`C → c`、`L0 → l0m`
-  （矩阵）、`Φ → phi`、`J → j`、`D → d`、`P_m → p_m`、`T_max → t_max`、
-  `β → beta`、`τ_i → tau_i` 等。类型名、变体名、模块名按文档。
+- 文档里的数学式字段名在 Rust 里改成 snake_case：`R → r`、`C → c`、`Φ → phi`、
+  `J → j`、`D → d`、`P_m → p_m`、`T_max → t_max`、`β → beta`、`τ_i → tau_i`
+  等。类型名、变体名、模块名按文档。
 - `Mat` 只存 `f64`（`rust.md` 的 `Mat` 就是 `Vec<f64>`）。复数量只用
   `Complex64` 存在于通道泛型的装配/求解路径里，界面层与快照层只看见实标量。
 - `Mat`/`MatView`/`ArrayView` 的字段按 `rust.md` 保持公有；`MatView::as_slice`
@@ -57,40 +60,86 @@ cargo clippy -p ccineud-core --all-targets
   访问（文档说「成员全公有」，这里刻意收紧：公有 `entries`/`free_head` 会让空闲
   链不变式随时可被破坏）。`Node`、`Element` 等纯数据结构的字段仍按文档公有。
 - `Set<T>` 实现成通用的有序 `Vec`，端子集合用 `Set<ElementTerminal>`。
+- `Scheme` 放在 crate 根的 `scheme` 模块（文档放在 `run`）：`model` 填 K/C 系数
+  需要它，而 `run` 依赖 `model`。后面 `run::scheme` 只做 re-export。
 
-### 稀疏 LU 的策略（关键决定）
+### 稀疏 LU（底座）
 
-文档允许「静态主元或固定消元顺序」（`simulation.md` 的 LU 一节）。实现取静态
-主元，理由与做法：
+文档允许「静态主元或固定消元顺序」。实现对 K 的非零模式做列→行完美匹配得到每个
+列的结构主元行（KCL 行和恒压源行的对角线本来是零，没有匹配无法无交换消元），再
+用确定性贪心最小度排序减少填充，最后做**精确符号消元**得到 L/U 的 slot 表。
 
-1. 对 K 的**非零模式**做一次列→行完美匹配（迭代式 Kuhn 增广路），得到每个列
-   一个结构上非零的主元行。K 的对角线很多位置本来就是零（KCL 行的对节点电压
-   列全零、恒压源的方程行对自己的电流列全零），没有匹配就无法无交换地消元。
-2. 在对称化结构上做确定性贪心最小度排序（度相同按节点下标），只用于减少填充；
-   正确性不依赖它。
-3. 用排序结果做**精确符号消元**（有序行集合，遇填充即记录 L/U 位置），得到
-   完整填充模式与 L/U 的 slot 表。填充模式是模式的函数，所以：
-   - 两个通道（直流/交流）共用一份符号分解；
-   - `R`、`L`、`C`、`Δt`、`ω`、格式变化只重做数值分解，直接复用符号结构；
-   - 稀疏模式一变（增删、改接线、参考点变化）才重做符号。
-4. 数值分解不做行交换，主元为零/非有限即返回 `FactorError { step }`，由上层
-   转成诊断，不产生 NaN。debug 断言覆盖「主元 slot 必须存在」。
+- 填充模式只由模式决定，所以两个通道共用一份符号分解，`R`/`L`/`C`/`Δt`/`ω`/格式
+  变化只重做数值分解。
+- 数值分解不做行交换，主元为零/非有限返回 `FactorError { step }`，上层转诊断。
+- 已知代价：符号消元用有序 `Vec` 行结构、最小度用邻接团更新，2.5 万节点规模可能
+  偏慢；等有基准再优化，优化不改接口。
 
-已知代价：符号消元的行结构用排好序的 `Vec<u32>`，最坏复杂度是填充量乘列长；
-最小度用邻接集的团更新。对 2.5 万节点目标规模可能偏慢（大约要到后面的性能阶段
-才测）。**先保证正确性与复用语义，性能优化留到有基准之后**；优化不会改接口
-（匹配 + 消元序 + 填充模式这三件事的产物不变）。
+### 模型层：声明、计划与系数
 
-### 其他实现细节
-
-- `Pattern` 的 slot 编号就是数值数组下标；`SparseMatrix::set/add` 在模式外写入
-  返回 `false`（调试断言与单测用；热路径用 `set_slot`/`add_slot`）。
-- 稠密 LU 用部分主元；行交换只换右端，**不解**未知量顺序（只有稀疏 LU 同时有
-  行、列置换，解出后要按 `col_order` 还原）。
-- 测试里的随机数用自写 LCG，保证确定性且不引依赖。
-- `run/loop` 是 Rust 关键字，模块名改为 `run/stepper.rs`（语义不变）。
-- 诊断、`Code` 枚举、`Diagnostics` 等对外类型还没定义，放到 `compile` 阶段一起
-  定，避免先定一套再返工。
+- **`ElementData` 是单一 tagged union**，无源/源元件先实现；界面元件
+  （`Generator`/`Vsc`/`Lcc`）下一轮加。`Dynamic(Box<dyn ElementOp>)` 的
+  `Clone` 走 `clone_box`，`Debug` 手写（不要求 `ElementOp: Debug`）。
+- **计划只写位置**：`PlanTerm { row, var }`，`var` 是
+  `TerminalVoltage`/`GroupCurrent`/`Extra`/`Constant`；系数在
+  `Coefficients { k, c, e }` 里按 slot 对齐。`VarRef::Constant` 的系数在组装时
+  加到右端（偏置项），不出现在 K/C 稀疏模式里。
+- `PlanCtx`/`StampCtx` 按值传递（都是 Copy 的小结构）。`sources`/`residual`
+  的签名按 `rust.md` 绑定到上下文生命周期，返回预分配 `Work` 的借用；
+  无界面侧时返回 `&[]` 与静态 `EMPTY_MAT`（不 panic）。
+- `ElementSpec`、`ElementPlan`、`Coefficients` 都是可复用缓冲：`fill`/`compile`/
+  `fill_coefficients` 入口先 `clear()`/`prepare()`，编译层按元件复用一份。
+- **容量常量**：`MAX_TERMINALS=64`、`MAX_EXTRA_UNKNOWNS=64`、
+  `MAX_INTERFACE_UNKNOWNS=256`、`MAX_MEASURES=64`、`MAX_SNAPSHOT_COLUMNS=32`、
+  `MAX_PLAN_ROWS=1024`、`MAX_PLAN_TERMS=8192`、`MAX_MUTUAL_PORTS=64`、
+  `MAX_WAVEFORM_POINTS=8192`。`fill_element_spec` 只在会决定清单长度的参数
+  （相数、端口数、PWL 点数）上做防御，超限置 `spec.overflow` 并由 `check` 报
+  `ElementOverflow`/`WaveformTooLong`。
+- **名称**：`ElementSpec.name` 与端子名是稳定的英文标识符（`"resistor"`、
+  `"p"`、`"in"`/`"out"`、`"+"`/`"-"`），不做逐端口动态字符串，保证 `fill`
+  不分配；UI 按 `ElementData` 变体/`ColumnCode` 本地化。
+- **测量只能引用本元件自己的端子**：`MeasureSpec { channel, target, complex }`，
+  `target` 是 `Voltage { a, b }` 或 `GroupCurrent { terminal }`。原因：
+  `fill_element_spec` 是纯函数，不知道自己的 `ElementId`，也无法引用别的元件；
+  界面元件测的都是自己的端子（母线电压 / 组电流）。动态元件若要测别的量，后续
+  可加显式句柄形式并让 `check` 校验。
+- **快照列**：`ColumnSpec { code: ColumnCode, kind, unit }`；`ColumnCode`/`Unit`
+  是带固定判别式的稳定枚举，顺序即声明顺序，复列占两槽。
+- **两个通道**：`compile_plan` 每通道调用一次；系数只由 `StampCtx.channel/dt/
+  scheme/omega/phi/t` 决定。电容与网络用 theta 格式统一写成
+  `g = C/(αΔt)`、`-(1-α)/α` 作上一步电流系数；`α=1/2` 即梯形法、`α=1` 即隐式
+  欧拉。隐式欧拉下「上一步电流」的槽仍在（系数取 0），所以换格式不改计划骨架。
+- **网络元件的计划只依赖维数**：`ResistorNetwork`/`CapacitorNetwork` 把全部
+  `n²` 个端口项都写进计划（值为零也写），改矩阵数值不会改计划；有单测断言
+  不同数值矩阵的 plan 相等。
+- **互感网络**：
+  - `MutualNetwork` 是结构体，构造函数里做 `[L0 | I]` 的 Gauss–Jordan 消元，
+    主元取「该列第一个结构非零项」而不是模最大项，以保住 `L0` 的整数关系；
+    结果 `W`、`A` 与 `rank` 私有，`fill_element_spec` 只读条数，`compile_plan`
+    只读 `ports`/`rank`。参数变化若 `rank` 不变，计划逐项相同（有单测）。
+  - `rank == ports`：端口电流即状态量，不占额外未知量槽；
+    `rank < ports`：每个满秩行一个额外状态 `s_k = A_k·i`，一条状态电压方程 +
+    一条状态电流约束，秩亏行给电压约束；行数 = 端口数 + `rank`。
+  - `l0 == 0` 视为 `rank = 0`（无电感，退化为对角电阻网络）。这是「`L0` 零模式
+    或秩」谓词的一部分。
+  - 每对绕组的两个端子同 `connection_id`（自成岛），全部端子同 `coupling_id`
+    （并回一个块）；额外未知量的快照列是 `ColumnCode::Flux`（韦伯）。
+  - 尺寸/容量非法时构造函数只置 overflow，不做消元，由 `check` 报
+    `ParamDimension`/`ElementOverflow`。
+- **参数校验**：内置变体的范围/维数/有限性检查收在
+  `ElementData::param_codes() -> Vec<Code>`（`check` 调它再补句柄）；动态变体
+  不在此检查，靠它自己的契约与单测。
+- `Waveform`：`Const`/`Sine`/`Step`/`Pwl`/`Complex` 封闭枚举；
+  `Complex` 的两个分量按实数语义求值（`Sine` 分量取 `amp·sin`），嵌套
+  `Complex` 与直流通道上的 `Complex` 由 `check` 报错。求值是 `t` 与 `φ` 的纯
+  函数，不分配、不读时钟。
+- 独立源两个通道各自决定是否分配源列：`Some` 才分配 `Data` 源列，`None` 就是
+  该通道右端为零（恒压源短路、恒流源开路）。电压源写电压定义边并标 `ideal`，
+  恒流源不写边。
+- 编辑方法只查局部前提，返回 `ModelError`（映射到 `Code`）；结构检查延后到
+  `World::finish_edits`。`Netlist::replace_element_data` 拒绝端子数变化。
+- `compact` 同时重排两个 arena、改写双向索引、重建每个节点的有序端子集，返回
+  `Remap { nodes, elements }`（`Vec<Option<Handle>>`，下标是旧 index）。
 
 ## 待确认 / 后续决定项
 
@@ -98,23 +147,24 @@ cargo clippy -p ccineud-core --all-targets
 
 - 存档编码：`export_state`/`import_state` 的 blob 编码格式（自写二进制，带格式
   版本与确定性摘要）。
-- `MeasureSpec` 如何表达「本元件自己的端子」：`fill_element_spec` 是纯函数、
-  不知道自己的 `ElementId`，所以测量大概率要写成「本元件端子号」
-  （见下一阶段）。
-- `ElementSpec.overflow` 溢出标记的具体形态与检查路径。
+- `ElementSpec.overflow` 之外的「声明与计划一致性」检查细节，在 `check` 里落。
 - 符号/数值分解的性能优化（最小度实现、填充结构、slot 预计算）在基准之后再定。
+- 界面元件（发电机/换流器）的参数与残差离散细节，下一轮按 `simulation.md`
+  逐式实现并补单元测试。
+- 动态变体的测量引用外部节点的扩展形式（首版只支持本元件端子）。
 
 ## 下一步
 
-1. `model`：`Netlist`/`Node`/`Element`/`ElementData`、`Channel`、`Waveform`、
-   `ElementSpec`/`ElementPlan`/各上下文类型、`ElementOp` 接口。
-2. 内置变体：`Resistor`、`Capacitor`、`ResistorNetwork`、`CapacitorNetwork`、
-   `MutualNetwork`（含构造期 `L0` 静态分析）、`Source`；随后是 `Generator`、
-   `Vsc`、`Lcc`。
-3. `compile`：私有节点实例化、岛/参考点、耦合族/块、跳空、编号与组电流表、
-   装配计划、结构检查与诊断。
-4. `solve` → `interface` → `run` → `world`/`api`/`snapshot`，最后补集成测试与
-   wasm 目标检查。
+1. `compile`：私有节点实例化、岛/参考点、耦合族/块、跳空判定、编号（组电流表）、
+   装配计划解析、结构检查（方阵、覆盖、源列、测量、电位连通、零阻抗/理想电压源
+   回路、跨岛行、参数与容量）与诊断。
+2. `solve`：调用 `fill_coefficients` 组装 K/C/E/B 与偏置，数值分解、`H_y`、
+   `b0` 与两次回代。
+3. `interface`：发电机、VSC、LCC 的模型（`sources`/`residual`/`outputs`）与
+   `u`/`z`/`y` 槽位、两级链式法则、按耦合分量的 Newton。
+4. `run` → `world`/`api`/`snapshot`：状态、格式与步长、事件、参考频率、
+   `World` 生命周期与编辑分级、快照、存档。
+5. 集成测试（确定性重放、分级用例、状态搬运、存档往返）与 wasm 目标检查。
 
 > 环境备注：本机只装了 `aarch64-apple-darwin` 目标，`wasm32-unknown-unknown`
 > 未安装，wasm 编译验证等装了目标再做（`rustup target add
