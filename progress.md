@@ -20,11 +20,11 @@
 | `model`：无源与源元件 | ✅ | 电阻、电容、电阻/电容网络、互感网络（含静态分析）、独立源（两通道） |
 | `model`：界面元件 | ⬜ | `Generator`/`Vsc`/`Lcc` 及其 `sources`/`residual`/`outputs`，下一轮与界面层一起做 |
 | `compile` | ✅ | 私有节点、岛/参考点、耦合族/块、跳空、编号、K/C 模式、符号分解、结构检查 |
-| `solve` | ⬜ | K/C/E/B 组装、数值分解、`H_y`、回代 |
+| `solve` | ✅ | K/C/E/B 组装、数值 LU、`H_y`、b0 与两次回代 |
 | `interface` | ⬜ | `u`/`z`/`y` 槽位、两级链式法则、Newton |
 | `run` | ⬜ | 状态、格式切换、步长控制、事件、参考频率 |
 | `world` / `api` / `snapshot` | ⬜ | `World`、编辑与分级、快照、诊断流水线 |
-| 测试 | 🚧 | 67 个单测全绿（底座 + 模型 + 编译层）；集成测试待各层接上后补 |
+| 测试 | 🚧 | 76 个单测全绿（底座 + 模型 + 编译 + 求解层）；集成测试待各层接上后补 |
 
 测试命令：
 
@@ -220,3 +220,40 @@ cargo clippy -p ccineud-core --all-targets
   报 `PotentialNotConnected`（与文档的口径一致）。
 - **符号分解失败**报 `SymbolicSingular`（带簇内元件）；在数值分解之前就返回，不做无用功。
 - **`Compiled` 的便捷访问**：`block(cluster, ch)`、`element(id)`、`x_len(ch)`、`row_len(ch)`。
+
+## 求解层（solve）的决定
+
+- **`Numeric` 的组成**：每簇一组 `K`/`C` 矩阵与数值 LU、每通道的偏置向量，加上每元件每
+  通道的 `Coefficients`，以及全局 `H_y`（`n_y x n_z` 实矩阵，只存测量行）。`K`/`C`
+  的符号模式来自 `Compiled.clusters`，两个通道共用一份；跳过通道的矩阵/分解为 `None`。
+- **块内局部坐标**：`K`/`C`/LU 都是块内局部编号（行、列都从块起点算 0）。全局 `b0`/`x`
+  由各块切片拼装：`b0` 的块段拷进局部向量、用 `C` 乘上一步解、加偏置与 `Data` 值、
+  回填全局；回代同样按块取出右端、解完写回全局。这样求解层不需要全局稀疏矩阵。
+- **E 不物化成矩阵**：`Data` 源列的值在 `fill_coefficients` 里已经把结构系数折进
+  `Coefficients::e[rhs_slot]`，`b0` 时直接加在对应行；`B` 也不物化，接口源列是一张
+  `(row, coeff, z_slot, complex)` 的表，`b += B z` 由 `add_interface_rhs_dc/ac` 完成。
+  `z` 一律是实槽向量（复源占相邻两槽）；`H_y` 的列与 `z` 槽一一对应。
+- **`H_y`**：对每条 `Interface` 源列解一次 `K h = B_j`（直流实、交流复），把
+  `h` 的测量行按 2x2 实块展开：复源 + 复测量是
+  `[[Re, -Im], [Im, Re]]`，实源/实测量只填对应的一行一列。只存测量行（文档默认模式）。
+- **`j*omega` 项（本轮补的关键遗漏）**：交流通道的电容、电容网络、互感网络的系数都带
+  `j*omega`；直流通道强制 `omega = 0`（`dc_value` 在 debug 下断言系数虚部为 0）。
+  电容/网络用 `g = C/(alpha*dt)` 的 theta 格式，交流下 K 电压系数为 `-(g + j*w*C)`、
+  C 电压系数为 `-(g - j*w*C*beta/alpha)`；互感网络的状态方程与“电流即状态”方程按
+  `ds/dt + j*w*s = W(u - R i)/l0` 离散，状态项系数变成 `1 +- j*w*alpha*dt`，约束行
+  不带 `omega`（`j*w*L0*i` 只落在满秩行）。模型层单测覆盖了这两处。
+- **偏移约定（重要）**：`ElementCompiled.group_current_local_start` 与
+  `extra_local_start` 是**块内绝对**偏移（已经包含结点电压段），而
+  `terminal_current_local` 仍是元件内局部序号。之前少加结点段导致直流分压器解错，已由
+  求解层测试暴露并修正；`KCL` 打点、测量项、槽位范围现在都按同一约定。
+- **逐源刷新**：`Numeric::build` 里的 `Data` 值用 `t = 0, phi = 0` 先填一份占位；
+  每步开头 `refresh_sources` 只对含 `Data` 列的元件重调 `fill_coefficients`。契约上
+  `K`/`C` 不依赖 `t`，所以不重新打点；若某元件违反契约，由分级探针与单测兜住。
+- **错误**：`Numeric::build` 是原子的；数值主元为零报 `NumericSingular`（带簇内元件）。
+- **数值匹配**：`Numeric::matches(dt, scheme, omega)` 供 `World` 判断能否复用；`H_y`
+  与 LU 同生命周期。
+- **已测**：直流分压器、交流恒压源、RC 梯形衰减（含 `C x_n` 与两步递推）、界面源列
+  `z -> b -> x` 的平移、`H_y = 1`（自测的界面电压源）、`Data` 源值按时刻刷新、
+  `matches` 判定。
+- **待优化**：`build_hy` 每条接口列分配一个局部 `Vec`；不在每步热路径，但可以在
+  `Numeric` 里复用一个缓冲。

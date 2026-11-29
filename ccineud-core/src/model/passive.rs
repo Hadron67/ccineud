@@ -82,6 +82,12 @@ pub(crate) fn capacitor_plan(plan: &mut ElementPlan) {
 }
 
 /// Coefficients of a capacitor.
+///
+/// On the AC channel the substitution `d/dt -> d/dt + j*omega` adds a
+/// `j*omega*C` term to the voltage coefficients; on the DC channel `omega` is
+/// zero. The theta discretisation is
+/// `i+ = g*(u+ - u-) - (beta/alpha)*i- + j*omega*C*(u+ + (beta/alpha)*u-)`
+/// with `g = C/(alpha*dt)`.
 pub(crate) fn capacitor_coefficients(
     c: f64,
     ctx: &StampCtx,
@@ -90,14 +96,21 @@ pub(crate) fn capacitor_coefficients(
 ) {
     out.prepare(plan);
     let alpha = ctx.scheme.alpha();
+    let beta = ctx.scheme.beta();
+    let omega = if ctx.channel.is_ac() { ctx.omega } else { 0.0 };
     let g = c / (alpha * ctx.dt);
-    let prev = -(1.0 - alpha) / alpha;
+    let prev = -beta / alpha;
+    let jwc = Complex64::new(0.0, omega * c);
+    // K: i - (g + j*w*C)*(v0 - v1).
+    let k_voltage = Complex64::new(-g, 0.0) - jwc;
     out.k[0] = Complex64::new(1.0, 0.0);
-    out.k[1] = Complex64::new(-g, 0.0);
-    out.k[2] = Complex64::new(g, 0.0);
+    out.k[1] = k_voltage;
+    out.k[2] = -k_voltage;
+    // C: -(beta/alpha)*i_n + (-g + j*w*C*beta/alpha)*(v0_n - v1_n).
+    let c_voltage = Complex64::new(-g, 0.0) + jwc.scale(beta / alpha);
     out.c[0] = Complex64::new(prev, 0.0);
-    out.c[1] = Complex64::new(-g, 0.0);
-    out.c[2] = Complex64::new(g, 0.0);
+    out.c[1] = c_voltage;
+    out.c[2] = -c_voltage;
 }
 
 fn network_spec(name: &'static str, param_name: &'static str) -> ElementSpec {
@@ -204,37 +217,51 @@ pub(crate) fn capacitor_network_coefficients(
     let ports = if c.rows == c.cols { c.rows } else { 0 };
     let reference = ports;
     let alpha = ctx.scheme.alpha();
+    let beta = ctx.scheme.beta();
+    let omega = if ctx.channel.is_ac() { ctx.omega } else { 0.0 };
     let scale = 1.0 / (alpha * ctx.dt);
-    let prev = -(1.0 - alpha) / alpha;
+    let prev = -beta / alpha;
 
-    let mut row_sum = vec![0.0f64; ports as usize];
+    let mut row_sum_k = vec![Complex64::ZERO; ports as usize];
+    let mut row_sum_c = vec![Complex64::ZERO; ports as usize];
     for k in 0..ports {
         for j in 0..ports {
-            row_sum[k as usize] += c.at(k as usize, j as usize) * scale;
+            let value = c.at(k as usize, j as usize);
+            let jwc = Complex64::new(0.0, omega * value);
+            row_sum_k[k as usize] += Complex64::new(value * scale, 0.0) + jwc;
+            row_sum_c[k as usize] += Complex64::new(value * scale, 0.0) - jwc.scale(beta / alpha);
         }
     }
 
-    // K: i_k - sum_j M[k][j] v_j + ref_sum v_ref = 0.
+    // K: i_k - sum_j (M + j*w*C)[k][j] v_j + row_sum v_ref = 0.
     for (slot, term) in plan.k_terms.iter().enumerate() {
         let value = match term.var {
-            VarRef::GroupCurrent(t) if t == term.row => 1.0,
-            VarRef::GroupCurrent(_) => 0.0,
-            VarRef::TerminalVoltage(t) if t == reference => row_sum[term.row as usize],
-            VarRef::TerminalVoltage(t) => -c.at(term.row as usize, t as usize) * scale,
-            VarRef::Extra(_) | VarRef::Constant => 0.0,
+            VarRef::GroupCurrent(t) if t == term.row => Complex64::new(1.0, 0.0),
+            VarRef::GroupCurrent(_) => Complex64::ZERO,
+            VarRef::TerminalVoltage(t) if t == reference => row_sum_k[term.row as usize],
+            VarRef::TerminalVoltage(t) => {
+                let entry = c.at(term.row as usize, t as usize);
+                let jwc = Complex64::new(0.0, omega * entry);
+                -(Complex64::new(entry * scale, 0.0) + jwc)
+            }
+            VarRef::Extra(_) | VarRef::Constant => Complex64::ZERO,
         };
-        out.k[slot] = Complex64::new(value, 0.0);
+        out.k[slot] = value;
     }
     // C: previous current and previous port voltages.
     for (slot, term) in plan.c_terms.iter().enumerate() {
         let value = match term.var {
-            VarRef::GroupCurrent(t) if t == term.row => prev,
-            VarRef::GroupCurrent(_) => 0.0,
-            VarRef::TerminalVoltage(t) if t == reference => row_sum[term.row as usize],
-            VarRef::TerminalVoltage(t) => -c.at(term.row as usize, t as usize) * scale,
-            VarRef::Extra(_) | VarRef::Constant => 0.0,
+            VarRef::GroupCurrent(t) if t == term.row => Complex64::new(prev, 0.0),
+            VarRef::GroupCurrent(_) => Complex64::ZERO,
+            VarRef::TerminalVoltage(t) if t == reference => row_sum_c[term.row as usize],
+            VarRef::TerminalVoltage(t) => {
+                let entry = c.at(term.row as usize, t as usize);
+                let jwc = Complex64::new(0.0, omega * entry);
+                -(Complex64::new(entry * scale, 0.0) - jwc.scale(beta / alpha))
+            }
+            VarRef::Extra(_) | VarRef::Constant => Complex64::ZERO,
         };
-        out.c[slot] = Complex64::new(value, 0.0);
+        out.c[slot] = value;
     }
 }
 
@@ -330,6 +357,31 @@ mod tests {
         let g = 0.002 / 0.01;
         assert_eq!(out.k[1], Complex64::new(-g, 0.0));
         assert_eq!(out.c[0], Complex64::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn capacitor_ac_coefficients_carry_omega() {
+        let plan = build_plan(capacitor_plan);
+        let ctx = StampCtx {
+            channel: Channel::Ac,
+            dt: 0.01,
+            scheme: Scheme::Trapezoidal,
+            omega: 100.0,
+            phi: 0.0,
+            t: 0.01,
+        };
+        let mut out = Coefficients::new();
+        capacitor_coefficients(0.001, &ctx, &plan, &mut out);
+        // g = 0.2, j*w*C = 0.1j.
+        assert!((out.k[1].re + 0.2).abs() < 1e-12);
+        assert!((out.k[1].im + 0.1).abs() < 1e-12);
+        assert!((out.k[2].re - 0.2).abs() < 1e-12);
+        assert!((out.k[2].im - 0.1).abs() < 1e-12);
+        assert_eq!(out.c[0], Complex64::new(-1.0, 0.0));
+        assert!((out.c[1].re + 0.2).abs() < 1e-12);
+        assert!((out.c[1].im - 0.1).abs() < 1e-12);
+        assert!((out.c[2].re - 0.2).abs() < 1e-12);
+        assert!((out.c[2].im + 0.1).abs() < 1e-12);
     }
 
     #[test]

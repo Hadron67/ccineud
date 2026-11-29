@@ -26,6 +26,9 @@ pub enum Position {
 /// A plan resolved into block coordinates.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledElementPlan {
+    /// The raw plan: positions, source columns and edges as the element wrote
+    /// them. `fill_coefficients` reads this.
+    pub raw: crate::model::ElementPlan,
     /// Number of equation rows.
     pub rows: u32,
     /// `K` positions, aligned with the raw plan's `k_terms`.
@@ -210,6 +213,7 @@ impl Builder<'_> {
                         interface_z_slot(&plan, channel, dc_interface_slots, z_range.start);
 
                     let mut compiled_plan = CompiledElementPlan {
+                        raw: plan.clone(),
                         rows: plan.rows,
                         k_positions: Vec::with_capacity(local.k.len()),
                         c_positions: Vec::with_capacity(local.c.len()),

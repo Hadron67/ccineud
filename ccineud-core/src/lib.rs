@@ -39,3 +39,4 @@ pub mod ids;
 pub mod linalg;
 pub mod model;
 pub mod scheme;
+pub mod solve;

@@ -253,13 +253,12 @@ pub(crate) fn mutual_coefficients(
     }
     let alpha = ctx.scheme.alpha();
     let beta = ctx.scheme.beta();
+    let omega = if ctx.channel.is_ac() { ctx.omega } else { 0.0 };
     for (slot, term) in plan.k_terms.iter().enumerate() {
-        let value = k_coefficient(network, term.row, term.var, alpha, ctx.dt);
-        out.k[slot] = Complex64::new(value, 0.0);
+        out.k[slot] = k_coefficient(network, term.row, term.var, alpha, omega, ctx.dt);
     }
     for (slot, term) in plan.c_terms.iter().enumerate() {
-        let value = c_coefficient(network, term.row, term.var, beta, ctx.dt);
-        out.c[slot] = Complex64::new(value, 0.0);
+        out.c[slot] = c_coefficient(network, term.row, term.var, beta, omega, ctx.dt);
     }
 }
 
@@ -292,91 +291,114 @@ fn row_kind(network: &MutualNetwork, row: u32) -> RowKind {
     }
 }
 
-fn k_coefficient(network: &MutualNetwork, row: u32, var: VarRef, alpha: f64, dt: f64) -> f64 {
+fn k_coefficient(
+    network: &MutualNetwork,
+    row: u32,
+    var: VarRef,
+    alpha: f64,
+    omega: f64,
+    dt: f64,
+) -> Complex64 {
     let analysis = &network.analysis;
     let l0 = network.l0;
     let w = &analysis.w;
     let a = &analysis.a;
+    let jw = Complex64::new(0.0, omega);
     match row_kind(network, row) {
         RowKind::StateVoltage(k) => match var {
-            VarRef::Extra(index) if index == k => 1.0,
+            VarRef::Extra(index) if index == k => Complex64::ONE + jw.scale(alpha * dt),
             VarRef::GroupCurrent(terminal) => {
                 let j = port_of_current(terminal);
-                (dt / l0) * alpha * w.at(k as usize, j) * network.r[j]
+                Complex64::new((dt / l0) * alpha * w.at(k as usize, j) * network.r[j], 0.0)
             }
             VarRef::TerminalVoltage(terminal) => {
                 let (j, sign) = port_of_voltage(terminal);
-                (dt / l0) * alpha * w.at(k as usize, j) * sign
+                Complex64::new((dt / l0) * alpha * w.at(k as usize, j) * sign, 0.0)
             }
-            _ => 0.0,
+            _ => Complex64::ZERO,
         },
         RowKind::Constraint(k) => match var {
             VarRef::GroupCurrent(terminal) => {
                 let j = port_of_current(terminal);
-                -w.at(k as usize, j) * network.r[j]
+                Complex64::new(-w.at(k as usize, j) * network.r[j], 0.0)
             }
             VarRef::TerminalVoltage(terminal) => {
-                // `W_k · (v_even - v_odd - R i) = 0`.
+                // `W_k · (v_even - v_odd - R i) = 0`, with no omega term: the
+                // `j*omega*L0*i` part lies entirely in the state rows.
                 let (j, sign) = port_of_voltage(terminal);
-                -w.at(k as usize, j) * sign
+                Complex64::new(-w.at(k as usize, j) * sign, 0.0)
             }
-            _ => 0.0,
+            _ => Complex64::ZERO,
         },
         RowKind::CurrentAsState(k) => match var {
             VarRef::GroupCurrent(terminal) => {
                 let j = port_of_current(terminal);
-                (l0 / dt) * a.at(k as usize, j) + alpha * w.at(k as usize, j) * network.r[j]
+                Complex64::new(
+                    (l0 / dt) * a.at(k as usize, j) + alpha * w.at(k as usize, j) * network.r[j],
+                    l0 * omega * alpha * a.at(k as usize, j),
+                )
             }
             VarRef::TerminalVoltage(terminal) => {
                 let (j, sign) = port_of_voltage(terminal);
-                alpha * w.at(k as usize, j) * sign
+                Complex64::new(alpha * w.at(k as usize, j) * sign, 0.0)
             }
-            _ => 0.0,
+            _ => Complex64::ZERO,
         },
         RowKind::StateCurrent(k) => match var {
-            VarRef::Extra(index) if index == k => 1.0,
+            VarRef::Extra(index) if index == k => Complex64::ONE,
             VarRef::GroupCurrent(terminal) => {
                 let j = port_of_current(terminal);
-                -a.at(k as usize, j)
+                Complex64::new(-a.at(k as usize, j), 0.0)
             }
-            _ => 0.0,
+            _ => Complex64::ZERO,
         },
     }
 }
 
-fn c_coefficient(network: &MutualNetwork, row: u32, var: VarRef, beta: f64, dt: f64) -> f64 {
+fn c_coefficient(
+    network: &MutualNetwork,
+    row: u32,
+    var: VarRef,
+    beta: f64,
+    omega: f64,
+    dt: f64,
+) -> Complex64 {
     let analysis = &network.analysis;
     let l0 = network.l0;
     let w = &analysis.w;
     let a = &analysis.a;
+    let jw = Complex64::new(0.0, omega);
     match row_kind(network, row) {
         RowKind::StateVoltage(k) => match var {
-            VarRef::Extra(index) if index == k => 1.0,
+            VarRef::Extra(index) if index == k => Complex64::ONE - jw.scale(beta * dt),
             VarRef::GroupCurrent(terminal) => {
                 let j = port_of_current(terminal);
-                -(dt / l0) * beta * w.at(k as usize, j) * network.r[j]
+                Complex64::new(-(dt / l0) * beta * w.at(k as usize, j) * network.r[j], 0.0)
             }
             VarRef::TerminalVoltage(terminal) => {
                 let (j, sign) = port_of_voltage(terminal);
-                (dt / l0) * beta * w.at(k as usize, j) * sign
+                Complex64::new((dt / l0) * beta * w.at(k as usize, j) * sign, 0.0)
             }
-            _ => 0.0,
+            _ => Complex64::ZERO,
         },
-        RowKind::Constraint(_) => 0.0,
+        RowKind::Constraint(_) => Complex64::ZERO,
         RowKind::CurrentAsState(k) => match var {
             VarRef::GroupCurrent(terminal) => {
                 let j = port_of_current(terminal);
-                (l0 / dt) * a.at(k as usize, j) - beta * w.at(k as usize, j) * network.r[j]
+                Complex64::new(
+                    (l0 / dt) * a.at(k as usize, j) - beta * w.at(k as usize, j) * network.r[j],
+                    -l0 * omega * beta * a.at(k as usize, j),
+                )
             }
             VarRef::TerminalVoltage(terminal) => {
                 let (j, sign) = port_of_voltage(terminal);
-                beta * w.at(k as usize, j) * sign
+                Complex64::new(beta * w.at(k as usize, j) * sign, 0.0)
             }
-            _ => 0.0,
+            _ => Complex64::ZERO,
         },
         RowKind::StateCurrent(k) => match var {
-            VarRef::Extra(index) if index == k => 1.0,
-            _ => 0.0,
+            VarRef::Extra(index) if index == k => Complex64::ONE,
+            _ => Complex64::ZERO,
         },
     }
 }
@@ -570,6 +592,46 @@ mod tests {
         let mut out = Coefficients::new();
         mutual_coefficients(&network, &stamp(0.01, Scheme::Trapezoidal), &plan, &mut out);
         assert!(out.is_finite());
+    }
+
+    #[test]
+    fn single_port_ac_coefficients_carry_omega() {
+        let l0m = Mat::from_rows(&[&[1.0]]).unwrap();
+        let network = MutualNetwork::new(vec![0.0], 1.0, l0m);
+        assert_eq!(network.rank(), 1);
+        assert_eq!(network.extra_unknowns(), 0);
+        let mut plan = ElementPlan::new();
+        mutual_plan(&network, &mut plan);
+        let ctx = StampCtx {
+            channel: Channel::Ac,
+            dt: 0.01,
+            scheme: Scheme::Trapezoidal,
+            omega: 100.0,
+            phi: 0.0,
+            t: 0.01,
+        };
+        let mut out = Coefficients::new();
+        mutual_coefficients(&network, &ctx, &plan, &mut out);
+        // Current-as-state row: K current = l0/dt + j*w*alpha*l0, C current =
+        // l0/dt - j*w*beta*l0; terminals +-alpha / +-beta.
+        let mut k_current = None;
+        let mut c_current = None;
+        for (slot, term) in plan.k_terms.iter().enumerate() {
+            if matches!(term.var, VarRef::GroupCurrent(_)) {
+                k_current = Some(out.k[slot]);
+            }
+        }
+        for (slot, term) in plan.c_terms.iter().enumerate() {
+            if matches!(term.var, VarRef::GroupCurrent(_)) {
+                c_current = Some(out.c[slot]);
+            }
+        }
+        let k_current = k_current.expect("current term");
+        let c_current = c_current.expect("current term");
+        assert!((k_current.re - 100.0).abs() < 1e-9);
+        assert!((k_current.im - 50.0).abs() < 1e-9);
+        assert!((c_current.re - 100.0).abs() < 1e-9);
+        assert!((c_current.im + 50.0).abs() < 1e-9);
     }
 
     #[test]

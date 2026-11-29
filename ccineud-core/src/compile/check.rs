@@ -277,6 +277,14 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: ElementId, spec
             MeasureTarget::Voltage { a, b } => a < terminal_count && b < terminal_count && a != b,
             MeasureTarget::GroupCurrent { terminal } => terminal < terminal_count,
         };
+        if measure.complex && measure.channel == Channel::Dc {
+            push_element_error(
+                diagnostics,
+                id,
+                Code::MeasureInvalid,
+                "a DC-channel measurement must be real",
+            );
+        }
         if !valid {
             push_element_error(
                 diagnostics,

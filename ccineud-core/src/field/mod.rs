@@ -214,6 +214,8 @@ pub trait Scalar:
     fn from_f64(value: f64) -> Self;
     /// Real part.
     fn real(self) -> f64;
+    /// Imaginary part (`0` for reals).
+    fn imag(self) -> f64;
     /// Magnitude (`|x|` for reals, `hypot(re, im)` for complexes).
     fn magnitude(self) -> f64;
     /// Complex conjugate (`x` for reals).
@@ -247,6 +249,11 @@ impl Scalar for f64 {
     #[inline]
     fn real(self) -> f64 {
         self
+    }
+
+    #[inline]
+    fn imag(self) -> f64 {
+        0.0
     }
 
     #[inline]
@@ -286,6 +293,11 @@ impl Scalar for Complex64 {
     #[inline]
     fn real(self) -> f64 {
         self.re
+    }
+
+    #[inline]
+    fn imag(self) -> f64 {
+        self.im
     }
 
     #[inline]

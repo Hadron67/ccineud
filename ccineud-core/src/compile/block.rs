@@ -264,6 +264,16 @@ impl Builder<'_> {
                 row_cursor += rows;
             }
 
+            // Element offsets were collected segment-relative; make them
+            // block-local so that plan resolution and slot assignment share one
+            // convention.
+            for element in &cluster_elements[cluster_index] {
+                if let Some(compiled) = self.elements[element.index as usize].as_mut() {
+                    compiled.group_current_local_start += node_count;
+                    compiled.extra_local_start += node_count + number.group_current_count;
+                }
+            }
+
             number.extra_count = extra_cursor;
             number.rows = row_cursor;
             number.x_len = number.node_voltage_count + number.group_current_count + extra_cursor;
@@ -353,12 +363,8 @@ impl Builder<'_> {
                         .as_ref()
                         .map(|plans| plans[channel.index()].rows)
                         .unwrap_or(0);
-                    let group_current_start =
-                        x_start + number.node_voltage_count + compiled.group_current_local_start;
-                    let extra_start = x_start
-                        + number.node_voltage_count
-                        + number.group_current_count
-                        + compiled.extra_local_start;
+                    let group_current_start = x_start + compiled.group_current_local_start;
+                    let extra_start = x_start + compiled.extra_local_start;
                     compiled.slots.per_channel[channel.index()] =
                         Some(super::ElementChannelSlots {
                             block: block_index,
