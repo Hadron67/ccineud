@@ -219,6 +219,29 @@ impl<T> Slab<T> {
         self.entries.get(index as usize)
     }
 
+    /// Rebuilds a slab from raw entries (used by the archive decoder).
+    ///
+    /// The free list is recomputed from the vacant entries, so the encoded
+    /// `next` pointers do not have to match.
+    pub fn from_entries(mut entries: Vec<Entry<T>>) -> Slab<T> {
+        let len = entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Occupied { .. }))
+            .count() as u32;
+        let mut free_head = None;
+        for index in (0..entries.len()).rev() {
+            if let Entry::Vacant { next } = &mut entries[index] {
+                *next = free_head;
+                free_head = Some(index as u32);
+            }
+        }
+        Slab {
+            entries,
+            free_head,
+            len,
+        }
+    }
+
     /// Compacts the slab so that occupied slots occupy `0..len` in their
     /// current index order.
     ///

@@ -7,9 +7,11 @@
 //! caller never declares them.
 
 pub mod advance;
+pub mod archive;
 pub mod edit;
 
 pub use advance::{Event, StepReport};
+pub use archive::StateBlob;
 pub use edit::EditReport;
 
 use crate::compile::{self, Compiled, Layout};
@@ -111,7 +113,6 @@ pub struct World {
     workspace: RunWorkspace,
     snapshot: Snapshot,
     snapshot_dirty: bool,
-    event_cursor: usize,
     next_omega_update: f64,
     implicit_until: f64,
     pending_warnings: Diagnostics,
@@ -137,7 +138,6 @@ impl World {
             workspace: RunWorkspace::new(&compiled),
             snapshot: Snapshot::new(&compiled),
             snapshot_dirty: true,
-            event_cursor: 0,
             next_omega_update: config.omega_update_interval,
             implicit_until: 0.0,
             numeric: None,
@@ -192,7 +192,6 @@ impl World {
         };
         self.netlist = netlist;
         self.events.clear();
-        self.event_cursor = 0;
         self.topo_epoch = self.topo_epoch.wrapping_add(1);
         self.numbering_version = self.numbering_version.wrapping_add(1);
         self.dirty = DirtyLevel::None;
@@ -230,7 +229,7 @@ impl World {
             .ok();
         self.numbering_version = self.numbering_version.wrapping_add(1);
         self.events.clear();
-        self.event_cursor = 0;
+        self.state.event_cursor = 0;
         self.numeric = None;
         self.snapshot_dirty = true;
         self.implicit_until = self.state.t;
@@ -370,11 +369,11 @@ impl World {
     }
 
     pub(crate) fn event_cursor(&self) -> usize {
-        self.event_cursor
+        self.state.event_cursor
     }
 
     pub(crate) fn set_event_cursor(&mut self, cursor: usize) {
-        self.event_cursor = cursor;
+        self.state.event_cursor = cursor;
     }
 
     pub(crate) fn implicit_until(&self) -> f64 {

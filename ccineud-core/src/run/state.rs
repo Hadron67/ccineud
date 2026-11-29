@@ -50,6 +50,8 @@ pub struct State {
     pub refactorizations: u64,
     /// Numbering version of the compiled product this state belongs to.
     pub numbering_version: u32,
+    /// Event cursor (index of the next pending event).
+    pub event_cursor: usize,
     /// Whether the snapshot column buffer needs a rebuild.
     pub columns_dirty: bool,
     /// Warnings of the last accepted step.
@@ -82,6 +84,7 @@ impl State {
             rejected_steps: 0,
             refactorizations: 0,
             numbering_version,
+            event_cursor: 0,
             columns_dirty: true,
             warnings: Vec::new(),
         };
@@ -113,6 +116,7 @@ impl State {
         self.rejected_steps = 0;
         self.refactorizations = 0;
         self.numbering_version = numbering_version;
+        self.event_cursor = 0;
         self.columns_dirty = true;
         self.warnings.clear();
         self.initialize(compiled, config, numbering_version, false)
@@ -141,6 +145,7 @@ impl State {
             rejected_steps: 0,
             refactorizations: 0,
             numbering_version,
+            event_cursor: 0,
             columns_dirty: true,
             warnings: Vec::new(),
         };
@@ -172,6 +177,7 @@ impl State {
         new.rejected_steps = old.rejected_steps;
         new.refactorizations = old.refactorizations;
         new.warnings = old.warnings.clone();
+        new.event_cursor = old.event_cursor;
         new.columns_dirty = true;
 
         let node_inverse = inverse_nodes(remap);

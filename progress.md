@@ -25,9 +25,9 @@
 | `run` | ✅ | 状态/初值、步长档位与退避、单步 tick、参考频率上报 |
 | `world` | ✅ | 生命周期、编辑与自动分级、事件、`advance`/`step`、`layout`/`snapshot`/`state` |
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
-| 存档 `export_state`/`import_state` | ⬜ | 确定性 blob + 摘要 |
-| `api` 薄层 / wasm 绑定 | ⬜ | `ccineud-wasm` 与 typed array 导出 |
-| 测试 | 🚧 | 101 个单测全绿（含 World 的编辑分级、事件、compact、重放确定性）；存档往返与 wasm 边界测试待补 |
+| 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
+| `api` 薄层 / wasm 绑定 | 🚧 | `api` 的再导出已完成；`ccineud-wasm` crate 与 typed array 导出未做 |
+| 测试 | 🚧 | 105 个单测全绿（含存档往返/拒绝、World 分级/事件/compact/重放）；wasm 边界测试待补 |
 
 测试命令：
 
@@ -485,3 +485,43 @@ cargo clippy -p ccineud-core --all-targets
 - `api` 薄层与 `ccineud-wasm` 绑定（JSON 编辑、typed array 快照）。
 - 按块/按通道的 `Dirty` 细化、完整 `H` 模式、`Dynamic` 存档工厂注册表。
 - `doc/experiments/` 的 Python 参考轨迹对照与更大规模的回归/性能测试。
+
+## 存档与 API（本轮）
+
+### 存档
+
+- `StateBlob` 是透明字节包装（`from_bytes` / `as_bytes`），`World::export_state` /
+  `import_state` 在「有未提交编辑」时返回 `EditsPending`。
+- blob 布局固定（小端）：`version:u8 | digest:16 | netlist | events | state`。
+  **配置不进 blob，但进摘要**：摘要 = 两次独立 FNV-1a（正序/逆序）对
+  「规范化网表字节 + 整份配置字节」；`import_state` 要求摘要与当前
+  (网表, 配置) 一致，否则 `StateDigestMismatch`，不做静默迁移。摘要不是密码学哈希，
+  只用于存档/回归绑定；需要抗碰撞时替换实现不影响布局。
+- **规范化网表**：按 slab 槽位顺序编码所有槽（占用/空位），保留句柄的槽位布局（不先
+  compact），节点记录参考偏好与反向端子表，元件记录每个端子的 `Option<NodeId>` 与
+  `ElementData`。空位用 `Entry::Vacant` 编码、导入时 `Slab::from_entries` 重建空闲链。
+- **`ElementData`**：内置变体全部可编码（含 `Waveform` 递归、`Mat` 行优先、发电机/
+  VSC/LCC 参数、互感网络的 `r/l0/l0m`，导入时重新构造 `MutualNetwork` 以重跑静态分析）；
+  `Dynamic` 返回 `StateEncodingUnsupported`（需要宿主工厂，文档要求）。
+- **events**：时间 + `ElementId` + 数据；导入时重新校验时间严格递增、元件存在、端子数
+  不变、条数不超过容量。
+- **State**：`t/phi/omega/dt/scheme`、步数/被拒/重分解计数、`event_cursor`、
+  `x_dc/x_ac/u/u_prev/z/y/y_prev/columns`。导入时逐项核对向量长度与当前编译产物一致，
+  不一致返回 `StateVersionMismatch`；`numbering_version` 用当前 World 的版本，不存进
+  blob；`columns` 存了但导入后标脏（会按当前 `x` 重建），告警不存。
+- **事件游标**：按文档放进 `State.event_cursor`（World 通过方法委托），`carry_over`/
+  `reset`/`compact` 都维护它；导入时随之恢复。
+- **测试**：导出→导入后继续推进逐位一致（含未到期事件）；改配置或改网表后导入被
+  `StateDigestMismatch` 拒绝；截断/版本号损坏返回错误不 panic；含 `Dynamic` 的网表
+  导出返回 `StateEncodingUnsupported`。
+- 上一轮 `State` 没有 `event_cursor` 字段、World 自己存游标，这轮按文档收回 `State`。
+
+### API 薄层
+
+- `api` 只做再导出：`World`、`Config`、`StateBlob`、`EditReport`/`StepReport`/
+  `ModelInfo`/`StateInfo`、`Code`/`Diagnostic`/`Diagnostics`/`Severity`、句柄、
+  网表构造类型（`Netlist`/`Node`/`Element`/`ElementData`/`ElementOp`/`Waveform` 等）、
+  `Layout`/`Snapshot`/`SnapshotMeta`、`Scheme`、`DirtyLevel`。另加 `api::version()`。
+  绑定层不得在其中加业务逻辑（文档要求），所以这里不写包装函数。
+- `ccineud-wasm` crate 仍未创建：它需要 JSON（或紧凑二进制）编辑入口与 typed array
+  快照导出，按 `doc/implementations.md` 是独立 crate；建议下一轮做。
