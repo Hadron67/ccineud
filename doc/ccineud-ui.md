@@ -1,0 +1,534 @@
+# ccineud-ui 架构
+
+本文记录跨平台底层库 `ccineud-ui` 的代码架构。游戏逻辑与全部游戏内界面（菜单、对话框、表单、表格、日志）都由 `ccineud-main` 自己绘制，本库只提供平台能力：窗口、GPU 绘制、输入、音频输出、存档与时钟。
+
+`ccineud-core` 的架构见 `doc/ccineud-core.md`；各 crate 的分工与整体架构见 `doc/implementations.md`。本文修订了后者「界面渲染」一节的若干结论，冲突处以本文为准，明细见「与现有文档的关系」。本文是初稿：接口形状与职责边界按此确定，实现时补出的细节记到进度文档。
+
+类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法，可见性修饰一律省略，`&mut self` 就是接收者。`u32`、`f32`、`String`、`Vec`、`Option<T>`、`&'static str` 只是占位：整数、浮点、字符串、动态列表、可空值、静态字符串，实现按自己的类型替换。后端类型不出现在公开 API 里。
+
+## 定位与约束
+
+`ccineud-ui` 是 main 与平台之间的薄层。它不知道电路、不知道快照、不知道游戏状态，也不知道「界面」长什么样；它把平台能力收成一组同步、显式、可测试的调用。
+
+- **不是 UI 工具包。** 没有控件、布局、主题、焦点树、z 序、动画、菜单、对话框、弹窗、消息框、通知。所有这些都在 main 里，用本库的三角形与纹理画出来。
+- **没有文字。** 没有字体、字形、度量、排版、断行、光标、选区、输入框。main 自带字体数据与光栅器，把字形位图上传成纹理再画四边形；本库只认位图。
+- **没有生命周期。** 宿主只实现一个 `FrameHandler::frame`。没有 `on_start` / `on_resume` / `on_pause` / `on_destroy`，没有事件回调，没有「控件获得焦点」一类的状态机。
+- **没有隐藏状态。** 没有全局单例、线程局部与静态可变状态；一个 `Platform` 持有全部服务。按键状态由 main 自己维护，本库不提供「某个键是否按下」的查询。
+- **显式资源。** 纹理用 `TextureId` 标识，显式创建、上传、销毁；没有自动回收、没有 GC、没有引用计数。
+- **帧内顺序即绘制顺序。** 本库不合批、不重排、不延迟提交；合批是 main 的事，因为只有 main 知道纹理、裁剪与变换怎样分组。
+- **错误返回，不 panic。** 可失败调用返回 `Result`；非法参数在 debug 构建断言，release 下忽略或返回错误。OOM 与后端不可恢复错误除外。
+- **单线程。** 全部公开调用都在创建窗口的线程上；后端内部可以有音频线程，但它只读写环形缓冲，不回调 main，不碰 main 的状态。
+- **平台无关的公开 API。** 公开类型里没有 DOM、GL、winit、cpal 的类型；平台 crate 只出现在 `backend` 内部，wasm 端只有 Rust 侧的导入声明，DOM/WebGL 代码在 TypeScript 侧。
+- **规模目标**：1920×1080、60 fps；单帧 draw 数在百量级，顶点上传在万级四边形量级。超过这个量级依靠 main 的分层缓存与 LOD，扩展点见「扩展点」。
+
+线程模型：main 的「处理输入 + 推进仿真 + 绘制」发生在同一个线程、同一帧里。core 的单步开销已足够小（见 `progress.md` 的性能数字），本库不提供跨线程渲染或 worker 抽象；如果将来把仿真放进 worker，那是 main 的跨线程通道问题，本库的 API 不变。
+
+## 分层
+
+| 层 | 内容 | 变化频率 |
+|:--|:--|:--|
+| `platform` | `Platform`、`FrameCtx`、帧序、事件队列、服务组装 | 每帧 |
+| `window` | 尺寸、DPI、标题、全屏、光标、IME 定位 | 低频 |
+| `gfx` | 纹理、顶点批次、帧与离屏目标、呈现 | 每帧 |
+| `input` | 事件类型与平台事件规范化 | 每帧 |
+| `audio` | PCM 环形缓冲、设备输出 | 每帧 |
+| `storage` | 键值 blob | 低频 |
+| `backend/native` | winit + GL + cpal + 文件系统 | 不出现于公开类型 |
+| `backend/web` | wasm 导入声明；`web/` 的 TypeScript 实现 DOM / WebGL2 / AudioWorklet / localStorage | 同上 |
+| `backend/null` | 记录型空后端：内存存档、捕获绘制、注入事件 | 测试 |
+
+```mermaid
+flowchart TB
+    main["ccineud-main<br/>游戏逻辑、UI、文字、合批"] --> api["ccineud-ui 公开 API<br/>Platform / FrameCtx / 服务类型"]
+    api --> driver["platform<br/>主循环、帧序、事件队列"]
+    driver --> services["服务<br/>window / gfx / input / audio / storage"]
+    services --> native["backend/native<br/>winit + GL + cpal + fs"]
+    services --> web["backend/web<br/>wasm 导入声明"]
+    web --> ts["web/ 的 TypeScript<br/>DOM / WebGL2 / AudioWorklet / localStorage"]
+    services --> null["backend/null<br/>记录绘制、内存存档、注入事件"]
+```
+
+依赖方向：`platform` 依赖各服务的类型；`backend/*` 实现它们；`window`、`gfx`、`input`、`audio`、`storage` 只依赖标准库与彼此的数据类型；公开 API 不向 core/main 反向依赖（main 依赖 ui，ui 不依赖 main 与 core）。`backend/web` 的 Rust 部分只做 ABI 与编解码，真正的平台代码在 TypeScript。
+
+## 术语映射
+
+| 概念 | 代码 |
+|:--|:--|
+| 平台实例（组合根） | `Platform` |
+| 帧回调 | `FrameHandler::frame(&mut self, ctx: &mut FrameCtx<'_>) -> Flow` |
+| 一帧的上下文 | `FrameCtx`：事件切片、`time`、`dt` 与各服务 |
+| 窗口 | `Window` |
+| 渲染 | `Gfx` |
+| 输入事件 | `Event` |
+| 物理像素 | 事件坐标、裁剪与默认目标尺寸的单位 |
+| 缩放因子 | `Window::scale_factor`，逻辑点到物理像素 |
+| 纹理 | `TextureId` + `TextureDesc` |
+| 绘制批次 | `Draw`：一段三角形 + 纹理 + 变换 + 裁剪 + 混合 |
+| 离屏目标 | `target = true` 的 `Rgba8` 纹理，由 `FrameDesc.target` 指定 |
+| 音频 | `Audio`：PCM 输出，不做合成与混音 |
+| 存档 | `Storage`：键值 blob |
+| 空后端 | `backend::null` 与 `Headless`：记录绘制、内存存档、注入事件 |
+
+## 平台对象与主循环
+
+### 构造
+
+```rust
+struct Config {
+    title: String,
+    size: (u32, u32),          // 逻辑点
+    min_size: (u32, u32),      // 逻辑点
+    resizable: bool,
+    vsync: bool,
+    max_fps: Option<u32>,      // 原生限帧；web 由 rAF 限制，忽略此项
+    namespace: String,         // 存档命名空间
+    audio: bool,
+}
+
+impl Platform {
+    fn new(config: Config) -> Result<Platform, Error>;
+    fn caps(&self) -> Caps;
+    fn run<H: FrameHandler + 'static>(self, handler: H) -> Result<(), Error>;
+}
+
+trait FrameHandler {
+    fn frame(&mut self, ctx: &mut FrameCtx<'_>) -> Flow;
+}
+
+enum Flow { Continue, Exit }
+
+struct FrameCtx<'a> {
+    events: &'a [Event],       // 自上一帧以来的全部事件，按发生顺序
+    time: f64,                 // 平台单调时钟，秒，自启动起算
+    dt: f32,                   // 上一帧到本帧的墙钟差，未钳制
+    window: &'a mut Window,
+    gfx: &'a mut Gfx,
+    audio: &'a mut Audio,
+    storage: &'a mut Storage,
+}
+```
+
+启动失败的处理：窗口或 GPU 上下文创建失败是致命的（`Error::Init`）；音频失败降级为静音，不阻止启动；存档服务在首次调用时返回错误（例如浏览器禁用了存储），不阻止启动。`Config.audio = false` 直接得到静音后端。
+
+### 主循环在谁手里
+
+main 不写 `loop`，只实现 `frame`。原生平台上 `run` 阻塞循环，直到 `Flow::Exit`、窗口关闭或不可恢复错误；web 平台上 `run` 把「`Platform` + handler」装箱交给浏览器，注册 rAF 后立即返回，之后每次动画帧由 TypeScript 调本库导出的入口跑一帧。这样 main 的循环代码只有一份，不用按目标平台分叉。
+
+一次 `FrameHandler::frame` 调用就是本文说的「一帧」：
+
+```
+run:
+  loop:
+    事件 ← 平台事件规范化 + 注入事件（仅测试/工具），按序入队
+    time, dt ← 单调时钟
+    flow ← handler.frame(FrameCtx { events, time, dt, window, gfx, audio, storage })
+        ├─ main 消费事件、更新状态、推进仿真
+        ├─ [可选] gfx.begin_frame({ target: 离屏 }) … end_frame   （可多次）
+        └─ gfx.begin_frame({ target: None, clear }) → draw… → end_frame（呈现）
+    if flow == Exit: 退出
+```
+
+- 本库不自动调用 `begin_frame` / `end_frame`：离屏 pass 与多 pass 需要 main 自己排；debug 构建检查配对与「一帧最多一次默认目标」。
+- 服务只在 `frame` 期间可用：`Gfx`、`Audio`、`Storage`、`Window` 都经 `FrameCtx` 访问，`run` 之前没有它们的入口。启动期的资源加载与加载页绘制放在首帧。
+- 事件只在 `frame` 期间可见，帧结束后队列清空。没有事件回调，因此没有重入。
+- 没有固定步长、没有插值、没有暂停语义；`dt` 是墙钟差，钳制与暂停由 main 按 `Focus` 等事件自己处理。
+- 原生后端可以因最小化或遮挡暂停出帧（等待事件）；恢复后的 `dt` 可能很大。
+- `Flow::Exit` 由 main 决定：`Event::Close`（点关闭按钮、Alt+F4）只是「请求关闭」，本库不自行销毁窗口，main 可以拦截下来弹确认框；main 返回 `Exit` 才真正退出。退出前要落盘的存档必须在返回 `Exit` 的那一帧里写完——`run` 返回后没有服务入口。
+
+### 窗口
+
+```rust
+struct Window { ... }
+
+impl Window {
+    fn size(&self) -> (u32, u32);              // 物理像素，等于默认目标的尺寸
+    fn scale_factor(&self) -> f32;             // 逻辑点 → 物理像素
+    fn focused(&self) -> bool;
+    fn set_title(&mut self, title: &str);
+    fn set_size(&mut self, size: (u32, u32));  // 逻辑点
+    fn set_fullscreen(&mut self, on: bool) -> Result<(), WindowError>;
+    fn set_cursor(&mut self, cursor: Cursor);
+    fn set_cursor_visible(&mut self, visible: bool);
+    fn set_ime_active(&mut self, active: bool, caret: Option<Rect>);
+}
+
+enum Cursor { Default, Pointer, Text, Grab, Grabbing, Crosshair, Move,
+              ResizeH, ResizeV, ResizeNWSE, ResizeNESW, NotAllowed, Wait }
+```
+
+- 尺寸单位：`Config` 与 `set_size` 用逻辑点（用户视角的窗口大小），`size()`、事件坐标、裁剪矩形与默认目标尺寸用物理像素。web 上物理尺寸是画布缓冲尺寸、逻辑尺寸是 CSS 尺寸；原生上物理尺寸是后缓冲尺寸。
+- `set_title` 在 web 上是 `document.title`。
+- 全屏是 best-effort：web 需要用户手势，失败返回 `WindowError::NotAllowed`。
+- 光标形状供电路编辑的抓手与十字准星使用；没有自定义光标图片。
+- `set_ime_active` 打开或关闭文本输入，并给出光标的物理像素位置，用于候选窗与隐藏输入框定位（见「输入」）。
+- 没有最小化、最大化、置顶、多窗口、自定义装饰、图标与拖放。
+
+## 渲染
+
+### 契约
+
+```rust
+struct Gfx { ... }
+
+impl Gfx {
+    fn max_texture_size(&self) -> u32;
+    fn create_texture(&mut self, desc: TextureDesc, pixels: Option<&[u8]>) -> Result<TextureId, GfxError>;
+    fn write_texture(&mut self, id: TextureId, origin: (u32, u32), size: (u32, u32), pixels: &[u8]) -> Result<(), GfxError>;
+    fn destroy_texture(&mut self, id: TextureId);
+    fn begin_frame(&mut self, desc: FrameDesc) -> Result<(), GfxError>;
+    fn draw(&mut self, draw: Draw<'_>);
+    fn end_frame(&mut self) -> Result<(), GfxError>;
+}
+
+struct TextureId(u32);       // 不透明句柄；实现可带代计数，供 debug 校验
+struct Rect { x: f32, y: f32, w: f32, h: f32 }
+struct Color { r: u8, g: u8, b: u8, a: u8 }
+struct Affine([f32; 6]);     // x' = m0·x + m1·y + m2；y' = m3·x + m4·y + m5
+
+struct TextureDesc {
+    size: (u32, u32),
+    format: TexFormat,
+    filter: Filter,
+    wrap: Wrap,
+    target: bool,        // 可作离屏渲染目标
+}
+
+enum TexFormat { Rgba8, R8 }
+enum Filter { Nearest, Linear }
+enum Wrap { Clamp, Repeat }
+
+struct FrameDesc {
+    clear: Option<Color>,
+    target: Option<TextureId>,   // None = 窗口后缓冲
+}
+
+struct Draw<'a> {
+    transform: Affine,
+    clip: Option<Rect>,
+    texture: Option<TextureId>,
+    blend: Blend,
+    vertices: &'a [Vertex],
+}
+
+struct Vertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [u8; 4],
+}
+
+enum Blend { None, Alpha, Premultiplied, Additive }
+```
+
+- `Rgba8` 每像素 4 字节、`R8` 每像素 1 字节，行优先、紧凑。`pixels` 的长度必须等于 `宽 × 高 × 每像素字节`；`write_texture` 的 `pixels` 只覆盖给定矩形。
+- `R8` 专给字形与覆盖率图集：采样时取 `.r` 当透明度，RGB 由顶点色给出，不来自纹理。`Rgba8` 的采样结果与顶点色逐通道相乘（直通 alpha）。
+- `target = true` 的纹理可作离屏目标，只支持 `Rgba8`。
+- `Draw` 是值，`vertices` 的借用只在 `draw` 调用期间有效：后端当场上传或拷进暂存，不保存切片。销毁后继续使用 `TextureId` 在 debug 构建断言，release 下该次绘制被丢弃。
+- 没有 mipmap、sRGB 纹理、压缩格式、数组纹理与立方体纹理。
+
+### 坐标与变换
+
+- 屏幕坐标：原点左上、y 向下、单位物理像素；内部顶点着色器把它转成裁剪空间。
+- `Draw.transform` 是 2D 仿射（6 个 `f32`），把顶点坐标映射到当前目标的像素坐标；`Affine::IDENTITY` 表示顶点已是像素坐标。所有 `Draw` 共用同一个顶点格式，没有「世界坐标」「屏幕坐标」之分。
+- `clip` 是目标像素坐标下的矩形，后端用 scissor 实现：与目标边界求交后按包含式取整（左/上向下取整，右/下向上取整）。没有圆角、任意形状裁剪与模板。
+- 相机是 main 的；为避免 `f32` 精度问题，main 应以相机相对坐标提交顶点。
+- 缩放因子只影响 main 的布局与字号选择，本库不做 DPI 缩放。
+
+### 颜色与混合
+
+- `Color` 与顶点色是 8 位 sRGB 数值，不做线性化（与 Canvas2D 的表现一致），混合在 sRGB 空间做。
+- 四个混合模式：不混合（覆盖）、直通 alpha（`src·a + dst·(1−a)`）、预乘 alpha（`src + dst·(1−a)`）、加法（`src + dst`）。
+- 没有深度、模板与多重采样；一切按提交顺序画（画家算法）。线的抗锯齿是 main 的几何问题（四边形羽化），字形抗锯齿来自图集，本库不做。
+- 颜色空间、HDR 与色调映射不在本库范围。
+
+### 帧与离屏目标
+
+- `begin_frame` 的 `target = None` 是窗口后缓冲（尺寸等于 `Window::size()`），`Some(id)` 是离屏纹理。
+- `clear = Some(c)` 清成该颜色；`None` 保留上一帧内容（只对后缓冲有意义，离屏目标通常应清）。
+- 一帧内离屏 pass 可以任意多次；默认目标的 pass 最多一次，且必须是最后一次。`end_frame` 对默认目标呈现（原生交换缓冲，web 让出给浏览器合成），对离屏目标只是结束。
+- 同一帧里不得采样正在被渲染的目标（GL 的反馈回路）；需要「先渲染、后使用」时，把它放到下一帧。
+- 目标纹理不随窗口尺寸自动重建；resize 后由 main 销毁重建。
+- 典型用途：main 的静态层缓存（网格、母线、符号几何）渲染到离屏纹理，之后每帧采样；字形图集不在这里——它只被采样，不会被渲染。
+
+### 后端内部
+
+- 单一条内部管线：2D 仿射 + UV + 8 位顶点色 + 单纹理槽 + scissor + 固定混合。没有可编程管线的公开入口。
+- 原生后端用 OpenGL 3.3 core（或 GLES 3.0）经 `glow` 调用；web 后端用 WebGL2 与 GLSL ES 3.0。两条着色器语义相同：位置乘仿射、采样纹理、乘顶点色、按模式混合。
+- 每次 `draw` = 设置状态 + 流式上传顶点 + 一次 draw call。本库不缓存顶点、不合并批次；main 按 (texture, blend, clip, transform) 分组后才会有少的 draw。
+- 顶点暂存缓冲按最大批次增长并复用，稳态不再分配。
+- 纹理创建与上传同步执行，不走 PBO/fence；字形图集的小块更新在 draw 之前按调用顺序生效。
+- 只暴露能力数值（`max_texture_size`），不暴露扩展字符串与驱动信息。
+
+### 性能与责任划分
+
+- 每次 draw 的固定成本是状态切换与一次上传；draw 数是第一成本，顶点量第二。目标是每帧数百次 draw 以内。
+- 一个四边形 = 2 个三角形 = 6 个顶点 × 20 字节 = 120 字节；万级四边形约 1.2 MB/帧。到十万级就要索引或实例化（见「扩展点」）。
+- 合批、静态层缓存、LOD、字形图集与调度都在 main；本库只保证「按调用顺序、低成本地执行」。
+- 不做 GPU 计时与 draw call 统计 API；需要时用平台的 GPU 调试器，debug 构建可以在后端内部计数。
+
+### 为什么不暴露更多
+
+- 不暴露 shader/GLSL：暴露后每个后端都要实现两套 GLSL，main 也得写 GLSL；2D 单管线已覆盖全部需求，换后端（未来的 wgpu/Metal）只需重写内部管线。
+- 不暴露 VBO/VAO：顶点批次是一次性的；句柄化的缓冲会把 main 的批处理与 GPU 生命周期绑在一起，收益在这个规模上为零。
+- 不暴露 framebuffer 句柄：离屏目标就是「带 target 标记的纹理」，没有额外对象。
+- 不做 3D、深度、实例化与计算：不在需求内；需要时按扩展点加，不塞进主接口。
+
+## 输入
+
+### 事件
+
+```rust
+enum Event {
+    Close,
+    Resize { size: (u32, u32), scale: f32 },
+    Focus(bool),
+    Key { code: Key, pressed: bool, repeat: bool, mods: Mods },
+    Text(String),
+    Ime { preedit: String, cursor: Option<u32> },
+    Pointer { id: u32, source: PointerSource, phase: PointerPhase,
+              pos: (f32, f32), button: Option<Button>, mods: Mods },
+    Wheel { delta: (f32, f32), pos: (f32, f32) },
+    GfxLost,
+    GfxRestored,
+}
+
+enum PointerSource { Mouse, Touch, Pen }
+enum PointerPhase { Down, Move, Up, Cancel, Enter, Leave }
+enum Button { Primary, Secondary, Middle, Back, Forward }
+struct Mods { shift: bool, ctrl: bool, alt: bool, logo: bool }
+enum Key { KeyA, KeyW, KeyS, KeyD, Digit1, Escape, Enter, Tab, Space, ... }   // 物理位置
+```
+
+- 事件按发生顺序进入队列，在下一帧一次性交付；`Resize` 在 `frame` 之前已作用到窗口尺寸与后缓冲，`Window::size()` 返回新值。
+- `Key` 用物理位置（按 US 布局命名，如 `KeyW`、`Digit1`、`ArrowLeft`），与键盘布局无关；字符输入走 `Text`。`repeat` 是自动重复。
+- `Text` 只在文本输入激活时发送；按键事件照常发送（取消、确认与快捷键仍走 `Key`）。
+- `Ime` 给出组合中的串与光标（`preedit` 的 UTF-8 字节下标）；提交后发 `Text`。后端不支持组合输入时退回「按键 → ASCII 字符」。
+- 指针事件统一鼠标、触摸与笔：`id` 区分多指，`source` 区分设备；`phase` 为 `Down/Move/Up/Cancel/Enter/Leave`；`button` 在按下与抬起时给出，移动时为 `None`（触摸按下算主键）。按下即捕获该指针，抬起或取消时释放，拖出窗口仍能收到移动。
+- `Wheel` 归一化为像素，正值表示向下/向右：网页的行模式乘以行高常量、页模式乘以窗口高度，原生行增量按同一常量换算。捏合的 `ctrl` 保留在 `mods` 里，由 main 解释。
+- `Focus` 只表示窗口级焦点；没有控件焦点树。
+- `GfxLost` / `GfxRestored` 只在 web 上出现：丢失后全部 `TextureId` 失效，main 在恢复后重建纹理与图集。
+- 没有键盘状态查询、手柄、剪贴板、拖放与 OS 级输入法候选窗控制（候选窗由平台画）。
+
+### 文本输入与输入法
+
+- `Window::set_ime_active(true, caret)` 打开文本输入：web 后端把隐藏输入框聚焦并移到 `caret`（物理像素），浏览器据此弹出软键盘与候选窗；原生后端把 `caret` 交给平台 IME。
+- 关闭（`false`）时清掉组合串，停止发送 `Text` 与 `Ime`。
+- `Caps.ime` 表示后端是否真正支持组合输入；为 `false` 时 main 只能得到 ASCII 的 `Text`，中文输入需要 main 自己提供方案。
+- 平台弹窗（输入法候选窗）是唯一不由 main 绘制的 UI。
+
+## 声音
+
+本库是 PCM 输出端，不是声音引擎。解码、合成、混音、限幅、声道处理与音乐流式播放都在 main。
+
+```rust
+struct AudioFormat { sample_rate: u32, channels: u16 }   // 立体声交织 f32，channels 固定为 2
+enum AudioState { Running, Suspended, Unavailable }
+
+impl Audio {
+    fn format(&self) -> AudioFormat;
+    fn state(&self) -> AudioState;
+    fn free_frames(&self) -> usize;                   // 环形缓冲还能写多少帧
+    fn push(&mut self, samples: &[f32]) -> usize;     // 返回实际写入的帧数
+    fn set_volume(&mut self, gain: f32);
+    fn set_paused(&mut self, paused: bool);
+    fn resume(&mut self) -> Result<(), AudioError>;
+}
+```
+
+- 采样率在启动时由设备决定并保持不变；main 以 `format().sample_rate` 合成，不假设 48 kHz。单声道素材由 main 展开成立体声。
+- 缓冲：后端维持约 150–200 ms 的环形缓冲；main 每帧 push 一帧的量（约 `dt × rate` 帧）。写不下就少写，main 保留余量下一帧再写；欠载补静音，不阻塞、不回调。
+- `free_frames` 是近似值（web 上跨 worklet 的队列长度异步更新），只用于限流，不作精确同步。
+- `set_paused` 用于失焦与菜单暂停；`resume` 用于 web 的自动播放策略（后端在第一个用户手势里也会自动尝试）。
+- web 后端：AudioWorklet 通过 `postMessage` 收 PCM 分块，不要求 SharedArrayBuffer 与 COOP/COEP；没有 AudioWorklet 的环境退化为 `ScriptProcessorNode`（可用，延迟更大）。
+- 原生后端：设备回调线程从无锁 SPSC 环形缓冲取数据；音频线程不碰 main 的任何状态，也不回调。
+- 音频初始化失败不阻止游戏启动：`state` 为 `Unavailable`，`push` 直接丢弃并返回 0；`Config.audio = false` 得到同样的静音后端。
+- 不支持设备热切换、声道定位、滤波、混响与录音。
+
+## 存档
+
+```rust
+impl Storage {
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError>;
+    fn write(&mut self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    fn remove(&mut self, key: &str) -> Result<(), StorageError>;
+    fn list(&self) -> Result<Vec<EntryInfo>, StorageError>;
+}
+
+struct EntryInfo { key: String, size: u64 }
+```
+
+- 键是 `[a-z0-9._-]` 的 1–63 字节串；main 用前缀分层（`save/…`、`settings`、`replay/…`），本库不解释语义。
+- 值是任意字节；存档格式、版本号、迁移、校验、压缩与加密都是 main 的事。
+- 单键写入是原子的：要么旧值，要么新值。没有跨键事务；main 用「先写内容块，再写索引」保证多键一致。
+- web：`localStorage`，键名加 `Config.namespace` 前缀，值用 base64；容量约 5 MB，超限返回 `Quota`。私密模式或禁用存储时返回 `Unavailable`。
+- 原生：数据目录（目录名取自 `Config.namespace`）下每个键一个文件，键字符集保证文件名安全；写到临时文件再 rename 覆盖；`list` 扫目录。不做 fsync。
+- 没有文件选择器、导入/导出、云同步与目录 API；这些涉及平台对话框，等 main 需要时另加。
+- 读取不存在的键返回 `Ok(None)`；其它失败返回错误，不 panic。
+
+## 时间与帧率
+
+- `FrameCtx.time` 是平台单调时钟的秒数（自启动起算），只用于动画与计时；仿真时间由 core 的 `t` 决定，本库不参与。
+- `FrameCtx.dt` 是上一帧到本帧的墙钟差，未钳制；main 自己钳制（比如上限 0.25 s）并处理失焦暂停。
+- 原生默认开 vsync（交换间隔 1）；`vsync = false` 且给了 `max_fps` 时后端在帧间休眠限速。web 由 rAF 限速，`max_fps` 忽略。
+- 最小化或遮挡时原生可能不出帧（等待事件），恢复后 `dt` 会很大；web 标签页隐藏时 rAF 暂停。没有定时器与动画 API。
+
+## 错误、能力与上下文丢失
+
+```rust
+struct Caps {
+    backend: &'static str,      // "webgl2" / "gl3.3" / "null"，用于日志
+    max_texture_size: u32,
+    touch: bool,
+    ime: bool,
+}
+
+enum Error { Init(String), Window(WindowError), Gfx(GfxError), Audio(AudioError), Storage(StorageError) }
+enum WindowError { NotAllowed, Backend(String) }
+enum GfxError { Unsupported, InvalidTexture, OutOfMemory, Lost, Backend(String) }
+enum AudioError { Unavailable, Backend(String) }
+enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
+```
+
+- 启动失败：窗口或 GPU 上下文创建失败是致命的（`Error::Init`）；音频失败降级；存档服务在首次调用时返回错误。
+- 绘制期间的后端错误（GL 错误、非法纹理）在 debug 构建断言并记录，release 下尽量继续；`begin_frame` / `end_frame` 可以返回 `GfxError`。公开 API 不因绘制失败而 panic。
+- web 上下文丢失：发 `GfxLost`，全部纹理失效；浏览器恢复后发 `GfxRestored`，本库重建内部管线，main 重建纹理与字形图集。丢失期间 `draw` 调用被丢弃。
+- 日志：本库不写日志文件、不输出到控制台（后端断言除外）；错误带稳定错误码与文本，由 main 决定展示与本地化。
+- 没有遥测、崩溃上报与性能统计 API。
+
+## 与 main 的边界
+
+| 职责 | main | ui |
+|:--|:--:|:--:|
+| 窗口、全屏、标题、光标、DPI | 调用 | 实现 |
+| GPU 管线、纹理上传、呈现 | 提交 `Draw` | 实现 |
+| 2D 图元、合批、静态层缓存、相机、命中测试 | ✅ | ❌ |
+| 文字：字体、光栅化、图集、排版、断行 | ✅ | ❌（只收位图纹理） |
+| 控件、菜单、对话框、表单、表格、焦点、z 序 | ✅ | ❌ |
+| 输入解释、快捷键映射、拖拽状态机 | ✅ | 只发原始事件 |
+| 声音合成、混音、解码 | ✅ | 只输出 PCM |
+| 存档格式、版本、迁移、校验、槽位管理 | ✅ | 只存字节 |
+| 仿真时间与快照 | core / main | 只给墙钟 `dt` |
+| 本地化、主题、无障碍 | ✅ | ❌ |
+
+**文字。** main 负责字体数据、光栅化、字形缓存、DPI 适配、断行与排版、图集更新；本库只收 `R8` 或 `Rgba8` 纹理与带 UV 的三角形。理由：本库要保持「GL 子集」的最小面，平台字体差异（系统字体、hinting、CJK 子集）会把字体引擎的全部复杂度拉进来；统一的光栅器还能让各平台的文字像素一致。代价：main 要带字体数据与光栅器，web 端首次下载变大（按需子集化），上下文丢失后要重建图集。
+
+**对话框。** main 自己的控件、布局、焦点、模态与弹窗栈；本库没有 `show_dialog`、没有消息框、没有文件选择器。唯一的平台弹窗是输入法候选窗（见「输入」）。这样对话框的排版、动画、快捷键与游戏状态在同一处，不需要跨语言或跨线程同步 UI 状态。
+
+**批处理。** main 的 2D 层负责把图元转成三角形、按状态分组、维护静态层缓存；本库按调用顺序执行，不重排。
+
+**仿真。** main 在帧回调里推进 core，把快照转成顶点也在 main；本库不接触 netlist、snapshot 与句柄。
+
+### 与现有文档的关系
+
+`implementations.md` 的「界面渲染」一节是在「HTML 外壳 + canvas 主视图」的前提下写的。全部游戏内 UI 改由 main 自绘之后，其中几条结论随之修订：
+
+| `implementations.md` | 本文 |
+|:--|:--|
+| 外壳用 HTML + CSS + 前端框架，主视图用 canvas | 页面只保留画布、启动与加载页；游戏内 UI 全部由 main 绘制 |
+| 主视图先用 Canvas2D，WebGL2 作为后备 | 统一为 WebGL2 上的 GL 子集；没有 Canvas2D 后端 |
+| 主视图与外壳两套技术 | 一套绘制栈：main 的 2D 层 + 本库的三角形批次 |
+| 中文文本靠 Canvas2D 吃系统字体与 hinting | 文字由 main 光栅化进图集，本库不含字体 |
+| wasm 在 worker 中跑，每帧投递快照 | 本库不提供跨线程；是否用 worker 由 main 决定，ui 始终在窗口线程 |
+| 渲染器把一帧的绘制命令列表暴露出来做快照测试 | 保留：空后端记录每帧的 `Draw` 列表 |
+
+理由：文本与对话框都由 main 自绘后，Canvas2D 的唯一优势（系统字体与 hinting）不再属于本库；而「顶点批次」的契约在 Canvas2D 上没有对等物——只能逐三角形拼路径，批次与批处理接口全部失效。所以 web 端只做 WebGL2，`web/` 目录仍然存在，但只装启动、加载页与绑定代码，不含游戏 UI。`implementations.md` 的目录结构与 crate 分工不受影响。
+
+## 模块划分
+
+```
+ccineud-ui/
+  Cargo.toml          平台 crate 只出现在 backend 的依赖里
+  src/
+    lib.rs
+    platform.rs       Platform、Config、FrameCtx、FrameHandler、Flow、事件队列
+    window.rs         Window、Cursor、全屏与 IME 定位
+    gfx/
+      mod.rs          Gfx、TextureDesc、Draw、Vertex、Affine、Blend、FrameDesc
+      affine.rs       2D 仿射的最小实现
+    input.rs          Event、Key、Mods、Pointer、IME 事件
+    audio.rs          Audio、AudioFormat、AudioState
+    storage.rs        Storage、键规则、EntryInfo
+    clock.rs          单调时钟、vsync 与 max_fps 的帧 pacing
+    error.rs          Error 与各服务的错误类型
+    backend/
+      mod.rs
+      native/         winit + GL 上下文 + glow + cpal + std::fs
+      web/            wasm 导入声明、事件解码、线性内存、导出的帧入口
+      null/           记录型空后端
+web/
+  src/ui/             TypeScript 的平台绑定：DOM / WebGL2 / 输入 / IME / AudioWorklet / localStorage
+```
+
+依赖方向：`platform` 依赖各服务类型；`backend/native` 与 `backend/web` 按 `cfg(target_arch)` 互斥选择，`backend/null` 常驻；公开类型不泄露后端。`unsafe` 只允许出现在 `backend/native`（GL 上下文与 FFI）；公开 API 全部安全。
+
+### 原生后端
+
+- `winit`（窗口、事件、IME）+ `glutin` 或等价（GL 上下文）+ `glow`（GL 函数）+ `cpal`（音频）+ `std::fs`（存档）。这些依赖只出现在 `backend/native`，不向上泄漏。
+- OpenGL 3.3 core 或 GLES 3.0；创建失败时启动报明确错误，不静默降级。
+- macOS 的事件循环必须在主线程上运行，`Platform::run` 的阻塞形态与它一致；Wayland/X11 的 DPI 与输入法差异只落在后端。
+- GL 上下文丢失按致命错误处理（原生平台很少发生）；音频设备线程与窗口线程通过环形缓冲通信。
+
+### web 绑定
+
+- 不用 `wasm-bindgen`：Rust 侧用 `extern "C"` 声明导入、用 `#[no_mangle] extern "C"` 导出入口；TypeScript 用 `WebAssembly.instantiateStreaming` 组装 imports，并把导出的函数接到 DOM 与 rAF 上。TS 只做「启动 + 平台绑定」，不含游戏逻辑。
+- 数据通道：所有 `(指针, 长度)` 对只在本次调用期间有效；TS 每次调用都重新取 `memory.buffer` 的视图（内存增长会让旧视图失效）。顶点与像素数据直接在 wasm 线性内存里读，不先复制到 JS 堆。
+- 绘制：Rust 侧每次 `draw` 调一次 `js_gfx_draw(...)`，参数是状态与顶点区间的 `(ptr, count)`；TS 用 `Float32Array` / `Uint8Array` 视图读取后调 WebGL2。纹理创建与更新同理。
+- 输入：TS 在 DOM 事件里立即调 `ui_push_*`，Rust 按到达顺序入队；字符串以 UTF-8 指针加长度传入。rAF 每次调 `ui_frame(ptr, timestamp_ms)`，Rust 侧跑一帧。
+- 运行状态：`Platform::run` 在 web 上把「`Platform` + 装箱 handler」的所有权交给 TS 保存的指针，TS 每次帧回调把它传回来；`Flow::Exit` 后 TS 停掉 rAF 并销毁该状态。
+- 音频：一次 `js_audio_push(ptr, frames)`，TS 复制后 `postMessage` 给 AudioWorklet；不依赖 SharedArrayBuffer，因而不需要 COOP/COEP 响应头。
+- 存档：`localStorage` 加 base64；禁用存储时返回 `Unavailable`。
+- 自动播放：TS 在第一个 `pointerdown` / `keydown` 里尝试 `AudioContext.resume()`。
+- 上下文丢失：TS 监听 `webglcontextlost` / `webglcontextrestored`，转发 `GfxLost` / `GfxRestored` 并在恢复后重建 GL 对象；纹理由 main 重建。
+- 启动错误与 wasm trap：TS 捕获后显示加载页错误，停掉 rAF；不把异常抛回 Rust。
+
+### 空后端
+
+`Headless` 由 `headless` 特性启用（接口测试与工具用），提供 `step(handler, events)` 跑一帧与 `frames()` 取每帧的 `Draw` 记录：
+
+```rust
+struct Headless { ... }
+
+impl Headless {
+    fn new(config: Config) -> Headless;
+    fn step<H: FrameHandler>(&mut self, handler: &mut H, events: &[Event]) -> Flow;
+    fn frames(&self) -> &[FrameRecord];      // 每帧的 Draw 拷贝（含顶点）
+}
+```
+
+固定窗口尺寸、内存存档、丢弃音频、记录纹理创建与绘制。main 的单元测试、UI 布局快照与绘制清单比对都跑在它上面，不需要 GPU 与窗口。
+
+## 不变量与测试
+
+架构层面必须守住的不变量（都可测试）：
+
+- **依赖边界**：`ccineud-ui` 不依赖 `ccineud-core` 与 `ccineud-main`；公开 API 不出现平台类型；main 只经公开 API。
+- **API 面**：公开类型里没有控件、布局、字体、文本、弹窗、菜单、文件选择器；`FrameHandler` 只有一个方法。
+- **无生命周期**：除 `FrameHandler::frame` 外没有回调；事件只经 `FrameCtx.events` 拉取，帧后清空；没有 start/stop/resume/pause 事件。
+- **帧**：`begin_frame` 与 `end_frame` 配对；`draw` 只在帧内；一帧最多一次默认目标且必须是最后一次；同一帧不得采样正在渲染的目标；离屏目标尺寸与 `FrameDesc` 一致。
+- **坐标**：全部事件、裁剪与默认目标尺寸用物理像素、y 向下；`Window::size()` 等于默认目标尺寸；`scale_factor` 与后缓冲尺寸一致。
+- **顺序**：调用顺序等于绘制顺序；本库不合批、不重排。
+- **纹理**：`TextureId` 有明确生命周期；写越界、格式不符与未初始化目标返回错误；上下文丢失后全部失效；`R8` 与 `Rgba8` 的采样语义与本文一致。
+- **颜色与混合**：各后端公式一致；同一 `Draw` 列表在原生与 web 上得到同一画面（截图或人工比对）。
+- **输入**：每帧一次、按序、不丢；resize 在帧前生效；`Text` 仅在 IME 激活时发；指针捕获与释放正确；多指 `id` 稳定。
+- **IME**：组合串与光标下标正确；关闭后不再发 `Text` 与 `Ime`；候选窗位置随 `caret`。
+- **音频**：`push` 记账正确（返回写入帧数，不越界）；欠载静音；暂停与静音后端不阻塞；音频线程不回调、不碰 main 状态。
+- **存档**：键规则；单键原子；往返一致；配额与不可用错误可恢复；原生写入不留临时文件。
+- **空后端**：能完整跑 main 的一帧；`Draw` 列表快照稳定；可注入事件。
+- **不 panic**：非法参数在 debug 断言，release 返回错误或忽略；绘制失败不 panic。
+- **线程**：公开调用都在窗口线程；音频线程只碰环形缓冲。
+- **web 绑定**：Rust 不触 DOM；TS 无游戏逻辑；不要求 SharedArrayBuffer；base64 往返；上下文丢失与恢复；内存增长后重建视图。
+- **性能**：draw 数与顶点量在预算内；staging 复用，稳态无堆分配（ui 侧）；不因每帧创建纹理而增长。
+- **单窗口、单上下文**：一个 `Platform` 对应一个窗口与一个 GPU 上下文。
+
+测试手段：空后端跑 main 的 UI 场景并比对 `Draw` 列表；原生的开窗冒烟（画一帧、人工看）；web 端用浏览器手工或端到端脚本验证输入、IME、音频、存档、resize 与上下文丢失（`WEBGL_lose_context`）；音频记账与存档往返用空后端单测；固定 `Draw` 列表在原生与 web 上截图比对。
+
+## 扩展点
+
+- **新后端**：实现同一组服务即可（wgpu、Metal、Direct3D、EGL/ANGLE、移动端、主机）。公开契约与 GL 解耦，后端可以换实现方式。
+- **索引与实例化**：`Draw` 增加索引或 `DrawInstanced`，现有的无索引批次接口不变。
+- **更多纹理格式**：sRGB、RGBA4444、A8、mipmap、压缩纹理。
+- **字体服务**：若将来把光栅器移进 ui，新增一个服务，`gfx` 不动。
+- **剪贴板、文件选择器、通知**：作为独立平台服务加，不混进窗口与绘制。
+- **手柄、震动与触觉**：输入事件与设备服务扩展。
+- **截图与回读**：`read_pixels(target)` 一类只读入口，供 golden test 与截图功能。
+- **多窗口**：目前明确不做；单窗口单上下文是当前的约束。
+- **WebGPU 后端**：实现同一契约即可，不需要改公开 API。
