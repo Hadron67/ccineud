@@ -22,7 +22,7 @@ use super::ctx::{OutputCtx, ResidualCtx, SourceCtx, EMPTY_MAT};
 use super::interface::{Generator, Lcc, Vsc};
 use super::mutual::MutualNetwork;
 use super::source::{SourceForm, Waveform};
-use super::spec::{Coefficients, ElementPlan, ElementSpec, PlanCtx, StampCtx};
+use super::spec::{Coefficients, ElementPlan, ElementSpec, ParamValue, PlanCtx, StampCtx};
 
 /// The element contract.
 ///
@@ -51,6 +51,17 @@ pub trait ElementOp {
 
     /// Snapshot column values and warnings; empty when no column is declared.
     fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]);
+
+    /// Current values of the element's real parameters, keyed by the names in
+    /// its declaration.
+    ///
+    /// `check` enforces every real `ParamMeta` against this list, so the
+    /// declaration is the single source of truth for bounds. A missing entry
+    /// is not an error: the parameter may live inside a composite value (or a
+    /// dynamic implementation may not expose it).
+    fn parameter_values(&self) -> Vec<ParamValue> {
+        Vec::new()
+    }
 
     /// Object-safe clone, so a netlist stays cloneable.
     fn clone_box(&self) -> Box<dyn ElementOp>;
@@ -171,25 +182,18 @@ impl ElementData {
 
     /// Structural parameter diagnostics of the built-in variants.
     ///
-    /// Only codes are returned; `check` turns them into diagnostics carrying
-    /// the element handle. Dynamic variants are not inspected here: their
-    /// consistency is the implementation's own contract.
+    /// Scalar range and finiteness checks are driven by the declaration
+    /// (`ElementSpec::params` plus [`ElementOp::parameter_values`]); this
+    /// method only keeps the checks metadata cannot express: matrix
+    /// dimensions, capacity limits and cross-parameter relations. Only codes
+    /// are returned; `check` turns them into diagnostics carrying the element
+    /// handle. Dynamic variants are not inspected here: their consistency is
+    /// the implementation's own contract.
     pub fn param_codes(&self) -> Vec<Code> {
         use super::spec::{MAX_MUTUAL_PORTS, MAX_TERMINALS};
         let mut codes = Vec::new();
         match self {
-            ElementData::Resistor { r } => {
-                check_finite(&mut codes, *r);
-                if *r < 0.0 {
-                    codes.push(Code::ParamOutOfRange);
-                }
-            }
-            ElementData::Capacitor { c } => {
-                check_finite(&mut codes, *c);
-                if *c < 0.0 {
-                    codes.push(Code::ParamOutOfRange);
-                }
-            }
+            ElementData::Resistor { .. } | ElementData::Capacitor { .. } => {}
             ElementData::ResistorNetwork { r } | ElementData::CapacitorNetwork { c: r } => {
                 check_matrix(&mut codes, r);
             }
@@ -204,86 +208,29 @@ impl ElementData {
                 {
                     codes.push(Code::ElementOverflow);
                 }
+                // The winding resistances are a vector parameter without
+                // per-entry metadata.
                 for value in network.r() {
                     check_finite(&mut codes, *value);
                     if *value < 0.0 {
                         codes.push(Code::ParamOutOfRange);
                     }
                 }
-                check_finite(&mut codes, network.l0());
-                if network.l0() < 0.0 {
-                    codes.push(Code::ParamOutOfRange);
-                }
                 check_matrix(&mut codes, network.l0m());
             }
             ElementData::Generator(generator) => {
-                for value in [
-                    generator.flux,
-                    generator.j,
-                    generator.d,
-                    generator.k_g,
-                    generator.p_m,
-                    generator.t_max,
-                    generator.omega_ref,
-                    generator.freq_weight,
-                ] {
-                    check_finite(&mut codes, value);
-                }
                 if generator.n == 0 || generator.n > super::interface::MAX_PHASES {
                     codes.push(Code::ElementOverflow);
                 }
-                if generator.p == 0 {
-                    codes.push(Code::ParamOutOfRange);
-                }
-                if generator.j <= 0.0
-                    || generator.t_max < 0.0
-                    || generator.d < 0.0
-                    || generator.k_g < 0.0
-                    || generator.freq_weight < 0.0
-                {
-                    codes.push(Code::ParamOutOfRange);
-                }
             }
             ElementData::Vsc(vsc) => {
-                for value in [
-                    vsc.beta,
-                    vsc.k_i,
-                    vsc.tau_i,
-                    vsc.p_max,
-                    vsc.i_max,
-                    vsc.p_loss,
-                    vsc.u_dc_ref,
-                    vsc.q_ref,
-                    vsc.k_aw,
-                ] {
-                    check_finite(&mut codes, value);
-                }
                 if vsc.n == 0 || vsc.n > super::interface::MAX_PHASES {
                     codes.push(Code::ElementOverflow);
                 }
-                if vsc.tau_i <= 0.0 || vsc.p_max < 0.0 || vsc.i_max <= 0.0 {
-                    codes.push(Code::ParamOutOfRange);
-                }
             }
             ElementData::Lcc(lcc) => {
-                for value in [
-                    lcc.alpha_min,
-                    lcc.alpha_max,
-                    lcc.i_max,
-                    lcc.p_loss,
-                    lcc.gamma_ref,
-                    lcc.i_d_ref,
-                    lcc.k_r,
-                    lcc.beta_r,
-                    lcc.k_aw,
-                ] {
-                    check_finite(&mut codes, value);
-                }
                 if lcc.n == 0 || lcc.n > super::interface::MAX_PHASES {
                     codes.push(Code::ElementOverflow);
-                }
-                if lcc.n_bridges == 0 || lcc.i_max <= 0.0 {
-                    codes.push(Code::ParamOutOfRange);
                 }
                 if lcc.alpha_min >= lcc.alpha_max {
                     codes.push(Code::ParamOutOfRange);
@@ -300,10 +247,8 @@ impl ElementData {
                         codes.push(code);
                     }
                 }
-                if dc.is_none() && ac.is_none() {
-                    // A source with no value on either channel is legal (it is
-                    // simply a short / open), so this is not an error.
-                }
+                // A source with no value on either channel is legal (it is
+                // simply a short / open), so this is not an error.
             }
             ElementData::Dynamic(_) => {}
         }
@@ -455,6 +400,9 @@ impl ElementOp for ElementData {
     }
 
     fn sources<'a>(&self, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
+        // No wildcard: every variant is listed, so adding a variant without
+        // deciding its source values is a compile error (the interface
+        // methods are the ones where a silent empty default is dangerous).
         match self {
             ElementData::Dynamic(op) => op.sources(ctx),
             ElementData::Generator(generator) => {
@@ -462,7 +410,12 @@ impl ElementOp for ElementData {
             }
             ElementData::Vsc(vsc) => super::interface::vsc_sources(vsc, ctx),
             ElementData::Lcc(lcc) => super::interface::lcc_sources(lcc, ctx),
-            _ => {
+            ElementData::Resistor { .. }
+            | ElementData::Capacitor { .. }
+            | ElementData::ResistorNetwork { .. }
+            | ElementData::CapacitorNetwork { .. }
+            | ElementData::MutualNetwork(_)
+            | ElementData::Source { .. } => {
                 let _ = ctx;
                 (&[], &EMPTY_MAT)
             }
@@ -477,7 +430,12 @@ impl ElementOp for ElementData {
             }
             ElementData::Vsc(vsc) => super::interface::vsc_residual(vsc, ctx),
             ElementData::Lcc(lcc) => super::interface::lcc_residual(lcc, ctx),
-            _ => {
+            ElementData::Resistor { .. }
+            | ElementData::Capacitor { .. }
+            | ElementData::ResistorNetwork { .. }
+            | ElementData::CapacitorNetwork { .. }
+            | ElementData::MutualNetwork(_)
+            | ElementData::Source { .. } => {
                 let _ = ctx;
                 (&[], &EMPTY_MAT, &EMPTY_MAT)
             }
@@ -487,9 +445,11 @@ impl ElementOp for ElementData {
     fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
         match self {
             ElementData::MutualNetwork(network) => {
-                let OutputCtx { source, x, .. } = ctx;
+                let OutputCtx {
+                    source, channel, x, ..
+                } = ctx;
                 let work = source.work;
-                super::mutual::mutual_outputs(network, x, &mut work.out);
+                super::mutual::mutual_outputs(network, channel, x, &mut work.out);
                 (&work.out, &work.warnings)
             }
             ElementData::Generator(generator) => {
@@ -498,10 +458,64 @@ impl ElementOp for ElementData {
             ElementData::Vsc(vsc) => super::interface::vsc_outputs(vsc, ctx),
             ElementData::Lcc(lcc) => super::interface::lcc_outputs(lcc, ctx),
             ElementData::Dynamic(op) => op.outputs(ctx),
-            _ => {
+            ElementData::Resistor { .. }
+            | ElementData::Capacitor { .. }
+            | ElementData::ResistorNetwork { .. }
+            | ElementData::CapacitorNetwork { .. }
+            | ElementData::Source { .. } => {
                 let _ = ctx;
                 (&[], &[])
             }
+        }
+    }
+
+    fn parameter_values(&self) -> Vec<ParamValue> {
+        match self {
+            ElementData::Resistor { r } => vec![ParamValue::new("r", *r)],
+            ElementData::Capacitor { c } => vec![ParamValue::new("c", *c)],
+            ElementData::ResistorNetwork { .. } | ElementData::CapacitorNetwork { .. } => {
+                // Only the matrix parameter is declared.
+                Vec::new()
+            }
+            ElementData::MutualNetwork(network) => {
+                vec![ParamValue::new("l0", network.l0())]
+            }
+            ElementData::Generator(generator) => vec![
+                ParamValue::new("flux", generator.flux),
+                ParamValue::new("p", generator.p as f64),
+                ParamValue::new("j", generator.j),
+                ParamValue::new("d", generator.d),
+                ParamValue::new("k_g", generator.k_g),
+                ParamValue::new("p_m", generator.p_m),
+                ParamValue::new("t_max", generator.t_max),
+                ParamValue::new("omega_ref", generator.omega_ref),
+                ParamValue::new("freq_weight", generator.freq_weight),
+            ],
+            ElementData::Vsc(vsc) => vec![
+                ParamValue::new("beta", vsc.beta),
+                ParamValue::new("k_i", vsc.k_i),
+                ParamValue::new("tau_i", vsc.tau_i),
+                ParamValue::new("p_max", vsc.p_max),
+                ParamValue::new("i_max", vsc.i_max),
+                ParamValue::new("p_loss", vsc.p_loss),
+                ParamValue::new("u_dc_ref", vsc.u_dc_ref),
+                ParamValue::new("q_ref", vsc.q_ref),
+                ParamValue::new("k_aw", vsc.k_aw),
+            ],
+            ElementData::Lcc(lcc) => vec![
+                ParamValue::new("n_bridges", lcc.n_bridges as f64),
+                ParamValue::new("alpha_min", lcc.alpha_min),
+                ParamValue::new("alpha_max", lcc.alpha_max),
+                ParamValue::new("i_max", lcc.i_max),
+                ParamValue::new("p_loss", lcc.p_loss),
+                ParamValue::new("gamma_ref", lcc.gamma_ref),
+                ParamValue::new("i_d_ref", lcc.i_d_ref),
+                ParamValue::new("k_r", lcc.k_r),
+                ParamValue::new("beta_r", lcc.beta_r),
+                ParamValue::new("k_aw", lcc.k_aw),
+            ],
+            ElementData::Source { .. } => Vec::new(),
+            ElementData::Dynamic(op) => op.parameter_values(),
         }
     }
 
@@ -625,6 +639,51 @@ mod tests {
         let mut spec = ElementSpec::new();
         cloned.fill_element_spec(&mut spec);
         assert_eq!(spec.name, "dummy");
+    }
+
+    #[test]
+    fn declared_real_parameters_have_values() {
+        use crate::model::spec::ParamType;
+        use crate::model::Vsc;
+        let variants = vec![
+            ElementData::resistor(1.0),
+            ElementData::capacitor(1.0e-3),
+            ElementData::mutual_network(vec![0.1], 1.0, Mat::from_rows(&[&[1.0]]).expect("1x1")),
+            ElementData::generator(Generator::new(1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)),
+            ElementData::vsc(Vsc {
+                n: 1,
+                beta: 1.0,
+                k_i: 1.0,
+                tau_i: 1.0e-3,
+                p_max: 1.0e6,
+                i_max: 1.0e3,
+                p_loss: 0.0,
+                u_dc_ref: 1000.0,
+                q_ref: 0.0,
+                k_aw: 1.0,
+            }),
+        ];
+        for data in variants {
+            let mut spec = ElementSpec::new();
+            data.fill_element_spec(&mut spec);
+            assert!(
+                !spec.params.is_empty(),
+                "{} declares no parameters",
+                spec.name
+            );
+            let values = data.parameter_values();
+            for meta in &spec.params {
+                if meta.ty != ParamType::Real && meta.ty != ParamType::Integer {
+                    continue;
+                }
+                assert!(
+                    values.iter().any(|value| value.name == meta.name),
+                    "{} declares `{}` but does not provide its value",
+                    spec.name,
+                    meta.name
+                );
+            }
+        }
     }
 
     #[test]

@@ -170,6 +170,17 @@ fn two_generators_average_their_frequencies() {
 
     let state = world.state();
     assert_eq!(state.frequencies.len(), 2);
+    // Each report is the machine's own speed, not a blend: map the sample back
+    // to its generator and compare with the injected initial speed.
+    for (generator, speed) in &generators {
+        let sample = state
+            .frequencies
+            .iter()
+            .find(|sample| sample.element == *generator)
+            .expect("one report per machine");
+        assert_close(sample.frequency, *speed, 2e-2, "per-machine frequency");
+        assert_close(sample.weight, 1.0, 1e-12, "per-machine weight");
+    }
     let average = state
         .frequencies
         .iter()
@@ -392,7 +403,7 @@ fn reset_and_replay_restore_the_reference_frequency() {
     let mut world = loaded(circuit.netlist.clone(), config.clone());
     world.advance_for(0.05).expect("advance");
     assert!((world.state().omega - rated).abs() > 1.0);
-    world.reset();
+    world.reset().expect("reset");
     assert_eq!(world.state().omega, rated);
     assert_eq!(world.state().phi, 0.0);
     assert_eq!(world.state().t, 0.0);

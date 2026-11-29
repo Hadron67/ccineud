@@ -343,8 +343,11 @@ fn two_winding_transformer_steps_the_voltage_up() {
     let u2 = node_ac(&mut world, secondary);
     assert_close(u1.re, 100.0, 1e-6, "primary voltage");
     let ratio = (u1 / u2).re;
+    // Coarse ratio sanity check; the exact comparison is the dense phasor
+    // reference below (the magnetising inductance and the load make the actual
+    // ratio a few percent lower than the turns ratio).
     assert!(
-        (ratio - 10.0).abs() < 1.0,
+        (ratio - 10.0).abs() / 10.0 < 0.07,
         "step-up ratio {ratio} is not close to 10"
     );
     let i1 = branch_ac(&mut world, transformer, 0);
@@ -386,6 +389,51 @@ fn two_winding_transformer_steps_the_voltage_up() {
     reference.resistor(secondary.index as usize, g.index as usize, 1.0);
     let solution = reference.solve();
     assert_complex_close(u2, solution[secondary.index as usize], 1e-4, "transformer");
+}
+
+/// The declared flux column of a rank-deficient mutual network reads the
+/// complex flux state `s = A i`, not a neighbouring group-current slot.
+#[test]
+fn mutual_flux_column_reports_the_transformer_state() {
+    let omega = OMEGA_50;
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let drive = circuit.node();
+    let primary = circuit.node();
+    let secondary = circuit.node();
+    circuit.voltage_source_ac(100.0, drive, g);
+    circuit.resistor(0.5, drive, primary);
+    // `L0 = N N^T` with `N = (1, 2)`: rank 1, one extra (flux) unknown. A
+    // small winding resistance keeps the reduced local block non-singular.
+    let transformer = circuit.element(ElementData::mutual_network(
+        vec![0.1, 0.1],
+        1.0,
+        matrices(&[&[1.0, 2.0], &[2.0, 4.0]]),
+    ));
+    circuit.connect(transformer, 0, primary);
+    circuit.connect(transformer, 1, g);
+    circuit.connect(transformer, 2, secondary);
+    circuit.connect(transformer, 3, g);
+    circuit.resistor(10.0, secondary, g);
+
+    let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
+    world.advance_for(0.05).expect("advance");
+
+    let i1 = branch_ac(&mut world, transformer, 0);
+    let i2 = branch_ac(&mut world, transformer, 1);
+    // The state equation is `s_k = A_k . i`; the Gauss-Jordan reduction of
+    // `L0` gives `A = (1, n2/n1) = (1, 2)`.
+    let expected = i1 + i2.scale(2.0);
+    let flux = Complex64::new(
+        column(&mut world, transformer, 0),
+        column(&mut world, transformer, 1),
+    );
+    assert!(
+        flux.abs() > 1.0e-3,
+        "the flux is non-trivial: {flux:?}"
+    );
+    assert_complex_close(flux, expected, 1e-9, "flux equals A i");
+    assert_ne!(flux, i1, "the flux must not echo the first group current");
 }
 
 #[test]
@@ -793,14 +841,14 @@ fn vsc_holds_its_dc_voltage_reference() {
     circuit.connect(grid, 1, g);
     let vsc = circuit.element(ElementData::vsc(Vsc {
         n: 1,
-        beta: 1.0,
-        k_i: 20.0,
-        tau_i: 0.01,
+        beta: 1.0e3,
+        k_i: 2.0e3,
+        tau_i: 2.0e-3,
         p_max: 1.0e6,
         i_max: 1.0e3,
         p_loss: 0.0,
         u_dc_ref: 1000.0,
-        q_ref: 0.0,
+        q_ref: 200.0,
         k_aw: 1.0,
     }));
     circuit.connect(vsc, 0, ac_bus);
@@ -824,15 +872,157 @@ fn vsc_holds_its_dc_voltage_reference() {
         }],
     };
     let mut world = loaded(circuit.netlist, config);
-    world.advance_for(4.0).expect("advance");
+    world.advance_for(1.0).expect("advance");
     let (p, q, u_dc, i_dc, _x_i) = vsc_columns(&mut world, vsc);
     assert_close(u_dc, 1000.0, 5e-2, "dc voltage");
-    assert_close(q, 0.0, 1e-9, "reactive set point");
-    assert!(p.abs() > 1.0 && p.is_finite(), "vsc transfers active power");
-    // The converter delivers `u_dc^2 / R` to the DC load (zero losses):
-    // `P + (-Udc * Id_inward) = 0`.
-    assert_close(p - u_dc * i_dc, 0.0, 5e-2, "converter power balance");
+    assert_close(q, 200.0, 1e-9, "reactive set point");
+
+    // The DC load draws `u_dc^2 / R` from the converter, so the converter must
+    // absorb the same power from the AC side (zero losses): `P > 0` is
+    // rectifier operation under the documented convention.
+    let load_power = u_dc * u_dc / 1000.0;
+    assert!(p > 1.0 && p.is_finite(), "rectifier draws AC power: {p}");
+    assert_close(p, load_power, 5e-2, "P equals the DC load power");
+    // Check the AC side against an independent quantity: the grid source's
+    // branch current (solved by KCL, not by the converter's P state).
+    let bus_voltage = node_ac(&mut world, ac_bus);
+    let source_current = branch_ac(&mut world, grid, 0);
+    let ac_source_power = -0.5 * (bus_voltage * source_current.conj()).re;
+    assert_close(
+        ac_source_power,
+        load_power,
+        5e-2,
+        "AC source power equals the DC load power",
+    );
+    // Reactive power is independently visible in the grid source's current:
+    // the converter absorbs `q_ref`, so the source delivers the same amount.
+    let ac_source_reactive = -0.5 * (bus_voltage * source_current.conj()).im;
+    assert_close(
+        ac_source_reactive,
+        q,
+        5e-2,
+        "AC source reactive power equals the converter set point",
+    );
+    // Both sides are measured inward here, so their sum is zero with no losses.
+    assert_close(p + u_dc * i_dc, 0.0, 5e-2, "absorbed power balance");
     assert_finite(&mut world, "vsc");
+}
+
+/// The mirrored station: the DC bus is held *above* the reference by a stiff
+/// source, so the converter absorbs DC power and delivers it to the AC grid
+/// (`P < 0`, inverter operation).
+#[test]
+fn vsc_inverter_delivers_power_from_dc_to_ac() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let ac_bus = circuit.node();
+    let dc_bus = circuit.node();
+    let source_bus = circuit.node();
+    let grid = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(1000.0)),
+    ));
+    circuit.connect(grid, 0, ac_bus);
+    circuit.connect(grid, 1, g);
+    let vsc = circuit.element(ElementData::vsc(Vsc {
+        n: 1,
+        beta: 1.0e3,
+        k_i: 2.0e3,
+        tau_i: 2.0e-3,
+        p_max: 1.0e6,
+        i_max: 1.0e3,
+        p_loss: 0.0,
+        u_dc_ref: 800.0,
+        q_ref: 0.0,
+        k_aw: 1.0,
+    }));
+    circuit.connect(vsc, 0, ac_bus);
+    circuit.connect(vsc, 1, g);
+    circuit.connect(vsc, 2, dc_bus);
+    circuit.connect(vsc, 3, g);
+    circuit.capacitor(0.01, dc_bus, g);
+    // A 1200 V source with internal resistance holds the DC bus above the
+    // 800 V reference, so the converter must pump power into the AC grid.
+    circuit.voltage_source_dc(1200.0, source_bus, g);
+    circuit.resistor(10.0, source_bus, dc_bus);
+
+    let mut config = config_at(2e-4, OMEGA_50);
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![InitialValue {
+            channel: Some(ccineud_core::api::Channel::Dc),
+            target: InitTarget::Node(dc_bus),
+            segment: Segment::NodeVoltage,
+            index: 0,
+            value: 800.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(1.0).expect("advance");
+    let (p, _q, u_dc, i_dc, _x_i) = vsc_columns(&mut world, vsc);
+    assert_close(u_dc, 800.0, 5e-2, "dc voltage reference");
+    assert!(p < -1.0, "inverter delivers AC power: P = {p}");
+    // The converter absorbs from the DC bus (`U_dc * Id > 0`) and delivers to
+    // the AC bus (`P < 0`): the two measured quantities cancel.
+    assert_close(p + u_dc * i_dc, 0.0, 5e-2, "absorbed power balance");
+    let bus_voltage = node_ac(&mut world, ac_bus);
+    let source_current = branch_ac(&mut world, grid, 0);
+    let ac_source_power = -0.5 * (bus_voltage * source_current.conj()).re;
+    // The grid source absorbs what the converter delivers.
+    assert_close(ac_source_power, p, 5e-2, "AC source absorbs the exported power");
+    assert_finite(&mut world, "vsc inverter");
+}
+
+/// Losses shift the DC-side power: the converter must absorb `P_loss` on top of
+/// what it delivers to the DC load.
+#[test]
+fn vsc_power_balance_includes_losses() {
+    let mut circuit = Circuit::new();
+    let g = circuit.ground();
+    let ac_bus = circuit.node();
+    let dc_bus = circuit.node();
+    let grid = circuit.element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(1000.0)),
+    ));
+    circuit.connect(grid, 0, ac_bus);
+    circuit.connect(grid, 1, g);
+    let vsc = circuit.element(ElementData::vsc(Vsc {
+        n: 1,
+        beta: 1.0e3,
+        k_i: 2.0e3,
+        tau_i: 2.0e-3,
+        p_max: 1.0e6,
+        i_max: 1.0e3,
+        p_loss: 50.0,
+        u_dc_ref: 1000.0,
+        q_ref: 0.0,
+        k_aw: 1.0,
+    }));
+    circuit.connect(vsc, 0, ac_bus);
+    circuit.connect(vsc, 1, g);
+    circuit.connect(vsc, 2, dc_bus);
+    circuit.connect(vsc, 3, g);
+    circuit.capacitor(0.01, dc_bus, g);
+    circuit.resistor(1000.0, dc_bus, g);
+    let mut config = config_at(2e-4, OMEGA_50);
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![InitialValue {
+            channel: Some(ccineud_core::api::Channel::Dc),
+            target: InitTarget::Node(dc_bus),
+            segment: Segment::NodeVoltage,
+            index: 0,
+            value: 1000.0,
+        }],
+    };
+    let mut world = loaded(circuit.netlist, config);
+    world.advance_for(1.0).expect("advance");
+    let (p, _q, u_dc, i_dc, _x_i) = vsc_columns(&mut world, vsc);
+    let load_power = u_dc * u_dc / 1000.0;
+    assert_close(p, load_power + 50.0, 5e-2, "P covers load plus losses");
+    assert_close(p + u_dc * i_dc, 50.0, 5e-2, "absorbed balance equals losses");
+    assert_finite(&mut world, "vsc losses");
 }
 
 /// The AC side and the DC side are grounded independently (a converter station
@@ -854,9 +1044,9 @@ fn vsc_with_an_isolated_dc_side_holds_the_dc_bus() {
     circuit.connect(grid, 1, g_ac);
     let vsc = circuit.element(ElementData::vsc(Vsc {
         n: 1,
-        beta: 1.0,
-        k_i: 20.0,
-        tau_i: 0.01,
+        beta: 1.0e3,
+        k_i: 2.0e3,
+        tau_i: 2.0e-3,
         p_max: 1.0e6,
         i_max: 1.0e3,
         p_loss: 0.0,
@@ -932,12 +1122,23 @@ fn lcc_rectifier_regulates_the_dc_current() {
     circuit.resistor(500.0, dc_bus, g);
     let mut world = loaded(circuit.netlist, config_at(2e-4, OMEGA_50));
     world.advance_for(1.0).expect("advance");
-    let (alpha, _gamma, _u_d, i_d, _p_ac, _q_ac) = lcc_columns(&mut world, lcc);
+    let (alpha, _gamma, u_d, i_d, p_ac, q_ac) = lcc_columns(&mut world, lcc);
     assert_close(i_d, 1.0, 5e-2, "regulated dc current");
     assert!(
         (0.1..=1.5).contains(&alpha),
         "firing angle {alpha} outside its bounds"
     );
+    // The rectifier absorbs active power from the AC side and the DC load
+    // absorbs `Ud * Id` on the other side (zero losses).
+    assert_close(-u_d * i_d, p_ac, 5e-2, "rectifier power balance");
+    // Independent AC check through the grid source's branch current.
+    let bus_voltage = node_ac(&mut world, ac_bus);
+    let source_current = branch_ac(&mut world, grid, 0);
+    let s_injected = (bus_voltage * source_current.conj()).scale(0.5);
+    assert_close(p_ac, s_injected.re, 5e-2, "rectifier active power from AC");
+    assert_close(q_ac, s_injected.im, 5e-2, "rectifier reactive power from AC");
+    assert_close(q_ac, -(u_d * i_d).abs() * alpha.tan(), 5e-6, "Q_ac");
+    assert!(q_ac < 0.0, "the rectifier absorbs reactive power: {q_ac}");
     assert_finite(&mut world, "lcc");
 }
 

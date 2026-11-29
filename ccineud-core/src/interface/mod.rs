@@ -214,6 +214,9 @@ pub fn evaluate_outputs(
         let u_range = slots.u.start as usize..slots.u.end as usize;
         let y_range = slots.y.start as usize..slots.y.end as usize;
         let ctx = crate::model::OutputCtx {
+            // An element without per-channel `x` slots has no
+            // channel-dependent column values; `Dc` is the neutral default.
+            channel: channel.unwrap_or(Channel::Dc),
             source: crate::model::SourceCtx {
                 t: step.t,
                 dt: step.dt,
@@ -231,6 +234,11 @@ pub fn evaluate_outputs(
         let (values, codes) = netlist_element.data.outputs(ctx);
         let snapshot = slots.snapshot.start as usize..slots.snapshot.end as usize;
         if let Some(target) = columns.get_mut(snapshot) {
+            debug_assert_eq!(
+                values.len(),
+                target.len(),
+                "outputs must return exactly one value per declared snapshot slot"
+            );
             let count = target.len().min(values.len());
             target[..count].copy_from_slice(&values[..count]);
         }

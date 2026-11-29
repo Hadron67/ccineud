@@ -527,6 +527,27 @@ pub(crate) fn vsc_fill_spec(vsc: &Vsc, spec: &mut ElementSpec) {
         return;
     }
     let n = vsc.n;
+    // Declared parameters: `check` enforces these bounds, and the form layer
+    // reads this list instead of hard-coding a field table.
+    spec.params.push(ParamMeta::real("beta", None, None));
+    spec.params.push(ParamMeta::real("k_i", None, None));
+    spec.params.push(ParamMeta::real(
+        "tau_i",
+        Some(f64::MIN_POSITIVE),
+        Some(f64::INFINITY),
+    ));
+    spec.params
+        .push(ParamMeta::real("p_max", Some(0.0), Some(f64::INFINITY)));
+    spec.params.push(ParamMeta::real(
+        "i_max",
+        Some(f64::MIN_POSITIVE),
+        Some(f64::INFINITY),
+    ));
+    spec.params
+        .push(ParamMeta::real("p_loss", Some(0.0), Some(f64::INFINITY)));
+    spec.params.push(ParamMeta::real("u_dc_ref", None, None));
+    spec.params.push(ParamMeta::real("q_ref", None, None));
+    spec.params.push(ParamMeta::real("k_aw", None, None));
     for k in 0..n {
         spec.terminals.push(TerminalSpec::new("ac+", k));
         spec.terminals.push(TerminalSpec::new("ac-", k));
@@ -593,9 +614,11 @@ pub(crate) fn vsc_plan(vsc: &Vsc, channel: Channel, plan: &mut ElementPlan) {
     plan.k_terms
         .push(PlanTerm::new(n, VarRef::GroupCurrent(2 * n)));
     if channel == Channel::Dc {
-        // `i_dc = z_dc`: positive `P` is delivered to the AC grid, so the DC
-        // side must absorb it (no double injection).
-        plan.rhs.push(SourceColumn::interface(n));
+        // `i_dc = -z_dc`: `z_dc = (P - P_loss)/U_dc` is injected into the DC
+        // network, while `i_dc` is the current drawn from the DC bus.
+        let mut column = SourceColumn::interface(n);
+        column.coeff = -1.0;
+        plan.rhs.push(column);
     }
 }
 
@@ -654,15 +677,15 @@ pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     let x_i_prev = u_prev[0];
     let power_prev = u_prev[1];
 
-    // DC-voltage loop with smooth anti-windup. `P > 0` is power delivered to
-    // the AC grid (so the converter draws it from the DC bus); holding `U_dc`
-    // up therefore requires a negative `P`, hence `u_dc - u_ref` below.
-    let control = vsc.beta * (u_dc - u_ref) + x_i;
+    // DC-voltage loop with smooth anti-windup. `P > 0` is power absorbed from
+    // the AC grid and injected into the DC network, so holding `U_dc` up with
+    // a positive `P` needs the error `u_ref - u_dc`.
+    let control = vsc.beta * (u_ref - u_dc) + x_i;
     let (p_star, p_star_derivative) = sat_real_with_derivative(control, -vsc.p_max, vsc.p_max);
-    let loop_term = vsc.k_i * (u_dc - u_ref) + vsc.k_aw * (p_star - control);
-    let control_prev = vsc.beta * (u_dc_prev - u_ref) + x_i_prev;
+    let loop_term = vsc.k_i * (u_ref - u_dc) + vsc.k_aw * (p_star - control);
+    let control_prev = vsc.beta * (u_ref - u_dc_prev) + x_i_prev;
     let p_star_prev = sat_real(control_prev, -vsc.p_max, vsc.p_max);
-    let loop_prev = vsc.k_i * (u_dc_prev - u_ref) + vsc.k_aw * (p_star_prev - control_prev);
+    let loop_prev = vsc.k_i * (u_ref - u_dc_prev) + vsc.k_aw * (p_star_prev - control_prev);
 
     work.f[0] = x_i - x_i_prev - dt * (beta * loop_prev + alpha * loop_term);
     work.f[1] = vsc.tau_i * (power - power_prev)
@@ -677,14 +700,15 @@ pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     work.dfdu.set(1, 1, vsc.tau_i + dt * alpha);
 
     // DC voltage is a measurement: the control loop and the DC current balance
-    // depend on it.
+    // depend on it. The loop error is `u_ref - u_dc`, so both rows flip sign
+    // compared with an error of `u_dc - u_ref`.
     work.dfdy.set(
         0,
         2 * n,
-        -dt * alpha * (vsc.k_i - vsc.k_aw * vsc.beta * (1.0 - p_star_derivative)),
+        dt * alpha * (vsc.k_i - vsc.k_aw * vsc.beta * (1.0 - p_star_derivative)),
     );
     work.dfdy
-        .set(1, 2 * n, -dt * alpha * vsc.beta * p_star_derivative);
+        .set(1, 2 * n, dt * alpha * vsc.beta * p_star_derivative);
 
     let reactive_per_phase = vsc.q_ref / vsc.n as f64;
     for k in 0..n {
@@ -711,7 +735,8 @@ pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
         work.dfdy.set(3 + 2 * k, 2 * k + 1, d_v[1]);
     }
 
-    // DC-side current: `z_dc = (P - P_loss)/U_dc`.
+    // DC-side current: `z_dc = (P - P_loss)/U_dc` is injected into the DC
+    // network; the element row is `i_dc = -z_dc`.
     let dc_index = 2 + 2 * n;
     work.f[dc_index] = u[dc_index] - (power - vsc.p_loss) / u_dc;
     work.dfdu.set(dc_index, dc_index, 1.0);
@@ -736,7 +761,7 @@ pub(crate) fn vsc_outputs<'a>(
     work.clear_warnings();
     // DC-voltage loop: report the active-power limiter while it is pinned.
     let u_dc = real_at(y, 2 * n).max(1e-9);
-    let control = vsc.beta * (u_dc - vsc.u_dc_ref) + u[0];
+    let control = vsc.beta * (vsc.u_dc_ref - u_dc) + u[0];
     if control.abs() > vsc.p_max {
         work.warnings.push(crate::diag::Code::LimitSaturated);
     }
@@ -852,13 +877,29 @@ pub(crate) fn lcc_fill_spec(lcc: &Lcc, spec: &mut ElementSpec) {
     let n = lcc.n;
     spec.params
         .push(ParamMeta::real("n_bridges", Some(1.0), Some(64.0)));
-    spec.params
-        .push(ParamMeta::real("i_max", Some(0.0), Some(f64::INFINITY)));
+    spec.params.push(ParamMeta::real(
+        "alpha_min",
+        Some(0.0),
+        Some(std::f64::consts::FRAC_PI_2),
+    ));
+    spec.params.push(ParamMeta::real(
+        "alpha_max",
+        Some(0.0),
+        Some(std::f64::consts::FRAC_PI_2),
+    ));
+    spec.params.push(ParamMeta::real(
+        "i_max",
+        Some(f64::MIN_POSITIVE),
+        Some(f64::INFINITY),
+    ));
     spec.params
         .push(ParamMeta::real("p_loss", Some(0.0), Some(f64::INFINITY)));
     spec.params
         .push(ParamMeta::real("gamma_ref", Some(0.0), Some(1.4)));
     spec.params.push(ParamMeta::real("i_d_ref", None, None));
+    spec.params.push(ParamMeta::real("k_r", None, None));
+    spec.params.push(ParamMeta::real("beta_r", None, None));
+    spec.params.push(ParamMeta::real("k_aw", None, None));
     for k in 0..n {
         spec.terminals.push(TerminalSpec::new("ac+", k));
         spec.terminals.push(TerminalSpec::new("ac-", k));
@@ -1052,12 +1093,21 @@ pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     let tan_phi = phi.tan();
     let sec2_phi = 1.0 + tan_phi * tan_phi;
     let product = ud * id;
-    let reactive = -product * tan_phi;
+    // `Q_ac = -|U_d I_d| tan(phi)`: a converter always absorbs reactive power,
+    // so the sign comes from the magnitude, not from `U_d I_d`, which is
+    // negative on the inverter side (`U_d = -U_d0 cos(gamma)`).
+    let product_sign = if product < 0.0 { -1.0 } else { 1.0 };
+    let reactive = -product.abs() * tan_phi;
     let d_phi_d_xr = if lcc.inverter { 0.0 } else { d_alpha_d_xr };
     let d_phi_d_id = if lcc.inverter { 0.0 } else { d_alpha_d_id };
-    let d_reactive_d_xr = -(id * d_ud_d_xr * tan_phi + product * sec2_phi * d_phi_d_xr);
-    let d_reactive_d_id = -((ud + id * d_ud_d_id) * tan_phi + product * sec2_phi * d_phi_d_id);
-    let d_reactive_d_magnitude = -id * d_ud_d_magnitude * tan_phi;
+    let d_product_d_xr = id * d_ud_d_xr;
+    let d_product_d_id = ud + id * d_ud_d_id;
+    let d_product_d_magnitude = id * d_ud_d_magnitude;
+    let d_reactive_d_xr =
+        -product_sign * (d_product_d_xr * tan_phi + product * sec2_phi * d_phi_d_xr);
+    let d_reactive_d_id =
+        -product_sign * (d_product_d_id * tan_phi + product * sec2_phi * d_phi_d_id);
+    let d_reactive_d_magnitude = -product_sign * d_product_d_magnitude * tan_phi;
 
     // Control state equation.
     if lcc.inverter {
@@ -1215,7 +1265,7 @@ pub(crate) fn lcc_outputs<'a>(
     };
     let active = -(ud * id + lcc.p_loss);
     let phi = if lcc.inverter { gamma } else { alpha };
-    let reactive = -(ud * id) * phi.tan();
+    let reactive = -(ud * id).abs() * phi.tan();
     work.out[0] = alpha;
     work.out[1] = gamma;
     work.out[2] = ud;

@@ -16,31 +16,31 @@
 | ID | 级别 | 摘要 | 状态 |
 |:--|:--:|:--|:--:|
 | CORE-001 | P0 | 跨岛元件只归入一个簇：VSC 隔离直流侧静默错算，发电机悬空相被拒 | fixed |
-| CORE-002 | P0 | VSC 功率平衡符号错误（`P_ac + P_dc + P_loss ≠ 0`） | open |
-| CORE-003 | P1 | 互感网络磁通快照列在交流通道读到电流 | open |
-| CORE-004 | P1 | LCC 逆变侧 `Q_ac` 符号与文档相反 | open |
-| CORE-005 | P1 | `State`/`Compiled` 编号版本一致性检查未实现 | open |
-| CORE-006 | P1 | Newton 收敛判据逐分量；残差/源值条数用 `min` 静默截断 | open |
-| CORE-007 | P1 | `ElementOp` 未逐变体实现，通配符返回空残差 | open |
-| CORE-008 | P1 | `World::check` 用固定 `[false,false]` 初值通道，与 `load` 不同口径 | open |
-| CORE-009 | P1 | 计划项/电压定义边越界被静默 `Dropped` | open |
-| CORE-010 | P1 | `import_state` 丢失 ω 更新/隐式欧拉调度与 `warnings` | open |
-| CORE-011 | P1 | 组电流状态搬运按偏移且未取 `min`，非语义键 | open |
-| CORE-012 | P2 | `Dirty` 是标量，不是文档要求的按块等级；事件/ω 不累计 | open |
-| CORE-013 | P2 | 结构级重建全量丢弃 `Numeric`，无按块细化与符号分解复用 | open |
-| CORE-014 | P2 | 界面 Newton 组装每轮分配内存，违反热路径零分配 | open |
-| CORE-015 | P2 | 参数元数据不驱动校验，与 `param_codes` 两套真值 | open |
-| CORE-016 | P2 | 组电流编号序与组电流表未按文档实现 | open |
-| CORE-017 | P2 | 非结构级 `finish_edits` 不标脏快照 | open |
-| CORE-018 | P2 | `reset()` 吞诊断/不受编辑门禁；`World::new` 用 `expect` | open |
-| TEST-001 | P1 | VSC/LCC「功率平衡」「gamma」「q」为空转断言，掩盖 CORE-002/004 | open |
-| TEST-002 | P2 | 部分测试名不副实或只断言有限性 | open |
-| TEST-003 | P2 | 链路容差 `5e-2`，文档承诺 2% | open |
-| TEST-004 | P2 | 文档承诺的多项测试不存在 | open |
-| TEST-005 | P2 | KCL debug 检查被从文档删除而非实现 | open |
-| DOC-001 | P1 | VSC 符号约定与 `simulation.md`、文档表格互相矛盾 | open |
-| DOC-002 | P2 | `Dirty`、`reset` 门禁、跨岛元件归属等文档自身不一致/未定 | open |
-| DOC-003 | P2 | 测试章节的覆盖率/精度声明与测试实际不符 | open |
+| CORE-002 | P0 | VSC 功率平衡符号错误（`P_ac + P_dc + P_loss ≠ 0`） | fixed |
+| CORE-003 | P1 | 互感网络磁通快照列在交流通道读到电流 | fixed |
+| CORE-004 | P1 | LCC 逆变侧 `Q_ac` 符号与文档相反 | fixed |
+| CORE-005 | P1 | `State`/`Compiled` 编号版本一致性检查未实现 | fixed |
+| CORE-006 | P1 | Newton 收敛判据逐分量；残差/源值条数用 `min` 静默截断 | fixed |
+| CORE-007 | P1 | `ElementOp` 未逐变体实现，通配符返回空残差 | fixed |
+| CORE-008 | P1 | `World::check` 用固定 `[false,false]` 初值通道，与 `load` 不同口径 | fixed |
+| CORE-009 | P1 | 计划项/电压定义边越界被静默 `Dropped` | fixed |
+| CORE-010 | P1 | `import_state` 丢失 ω 更新/隐式欧拉调度与 `warnings` | fixed |
+| CORE-011 | P1 | 组电流状态搬运按偏移且未取 `min`，非语义键 | fixed |
+| CORE-012 | P2 | `Dirty` 是标量，不是文档要求的按块等级；事件/ω 不累计 | deferred |
+| CORE-013 | P2 | 结构级重建全量丢弃 `Numeric`，无按块细化与符号分解复用 | deferred |
+| CORE-014 | P2 | 界面 Newton 组装每轮分配内存，违反热路径零分配 | deferred |
+| CORE-015 | P2 | 参数元数据不驱动校验，与 `param_codes` 两套真值 | fixed |
+| CORE-016 | P2 | 组电流编号序与组电流表未按文档实现 | deferred |
+| CORE-017 | P2 | 非结构级 `finish_edits` 不标脏快照 | fixed |
+| CORE-018 | P2 | `reset()` 吞诊断/不受编辑门禁；`World::new` 用 `expect` | fixed |
+| TEST-001 | P1 | VSC/LCC「功率平衡」「gamma」「q」为空转断言，掩盖 CORE-002/004 | fixed |
+| TEST-002 | P2 | 部分测试名不副实或只断言有限性 | fixed |
+| TEST-003 | P2 | 链路容差 `5e-2`，文档承诺 2% | fixed |
+| TEST-004 | P2 | 文档承诺的多项测试不存在 | partial |
+| TEST-005 | P2 | KCL debug 检查被从文档删除而非实现 | fixed |
+| DOC-001 | P1 | VSC 符号约定与 `simulation.md`、文档表格互相矛盾 | fixed |
+| DOC-002 | P2 | `Dirty`、`reset` 门禁、跨岛元件归属等文档自身不一致/未定 | fixed |
+| DOC-003 | P2 | 测试章节的覆盖率/精度声明与测试实际不符 | fixed |
 
 ---
 
@@ -360,6 +360,10 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 - 把 `dirty` 改成按 `(cluster, channel)` 的等级表，`join` 取最大值；`apply_event`/`update_omega` 也累加；`EditReport.level` 仍取最大值。
 
+**评估（2026-11-30，本轮未做）**
+
+这是失效模型的数据结构改动：`World.dirty`、`StateInfo.dirty`、`EditReport` 的语义、事件与 `omega` 更新的累计点都要一起动，并牵动 `invariants` 里的分级用例；不属于「局部小缺陷」。`ccineud-core.md` 与本文件已改成与当前实现一致的描述（累计标量 + 按 `(簇, 通道)` 的数值脏块表），按块等级表作为后续项保留。
+
 ---
 
 ### CORE-013 结构级重建全量丢弃数值产物
@@ -377,6 +381,10 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 - 保持现有「全量编译」作为正确性后备，但至少复用未变簇的 `symbolic` 与数值 LU；或在文档里明确首版不做该优化并下调承诺。
 
+**评估（2026-11-30，本轮未做）**
+
+典型性能架构项：要在 `finish_edits` 的结构级路径上按块比较新旧簇/模式并挑选可复用的 `symbolic`/`Numeric`，还要处理槽位整体平移；正确性风险与工作量都远超局部修补。文档已把「首版全量重建」写成现状（`ccineud-core.md` 的「结构级重建」与测试章节的覆盖缺口），该优化作为后续性能工作保留。
+
 ---
 
 ### CORE-014 界面 Newton 组装每轮分配
@@ -391,6 +399,10 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 - 按分量预分配 Jacobian/RHS/中间矩阵，复用 `InterfaceWorkspace`；`apply_hy` 也不应每轮扫全量列。
 - 让分配剖析对热路径断言 0 次分配（或断言上界）。
+
+**评估（2026-11-30，本轮未做）**
+
+需要重做 `assemble_component`/`submatrix`/`apply_hy` 的暂存布局（按分量上界预分配、稀疏行复用），并把 `tests/alloc_profile.rs` 从「打印」改成「断言上界」；这是热路径工程项，牵动求解器的内部布局。`tests/alloc_profile.rs` 已随本次提交纳入仓库（仍是 `#[ignore]` 的剖析工具），文档不再把它当作零分配断言。
 
 ---
 
@@ -426,6 +438,10 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 **修复方向**
 
 - 按端子序生成组电流；组电流表补节点字段，并让 KCL、Layout、测量解析统一读它。
+
+**评估（2026-11-30，本轮未做）**
+
+会改变编号顺序与 `Layout`/快照下标的对外口径，并要把 KCL 打点、测量解析、状态搬运统一到组电流表上；属于编译编号层的重排。内置变体的 `connection_id` 恰好递增，行为不变，所以风险主要在外来 `Dynamic` 元件。本轮补上了按端子键的状态搬运（CORE-011），次序问题与组电流表字段仍按本项保留。
 
 ---
 
@@ -546,3 +562,25 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 - 本清单只记录问题，不包含修复；所有复现均在临时测试中完成并已删除。
 - 工作区当前另有与本清单无关的改动：`doc/ccineud-ui.md` 的未提交修改，以及未跟踪的 `ccineud-core/tests/alloc_profile.rs`。
+
+## 修复记录（2026-11-30）
+
+本轮按「先修不影响架构的项」处理：CORE-002~011、015、017、018 与其测试/文档项已修；CORE-012/013/014/016 经复核确实属于失效模型、按块重建、热路径分配与编译编号的重排，单列「评估」保留。存档格式因此升到 `FORMAT_VERSION = 3`（pre-alpha，不保留旧 blob 兼容），诊断码新增 `Code::ElementContractViolation = 46`。
+
+- **CORE-002**：统一采用 `simulation.md` 的约定（`P` = 从交流侧吸收，`z_dc` = 注入直流网络）。`vsc_plan` 的直流行改成 `i_dc = -z_dc`（源列系数 `-1`），电压环误差改成 `u_ref - u_dc` 并同步 `dfdy` 符号。测试：整流站用 `Udc²/R` 与电网支路电流核对 `P` 并覆盖无功；新增逆变方向（直流源高于参考）与含 `P_loss` 的两个用例，断言 `P + Udc·Id + P_loss = 0`。
+- **CORE-003**：`OutputCtx` 增加 `channel`；互感网络的 `Flux` 列改为复列（两槽），`mutual_outputs` 在交流通道按 `2·ports + 2k` 取复状态、直流通道补零。测试：内部单测核对两通道取槽，集成测试核对 `flux = A·i` 且不等于组电流。
+- **CORE-004**：`Q_ac = -|U_d I_d| tanφ`（含导数按 `sign(U_d I_d)` 处理），快照列同步。测试：逆变侧断言 `Q_ac < 0`、等于 `-|Ud Id| tanγ`，并用电网支路电流独立核对 `P_ac/Q_ac`；整流侧同样核对。
+- **CORE-005**：`Compiled` 增加 `numbering_version` 与 `with_numbering_version`；`advance`/`step`/`ensure_numeric` 前置比较 `State` 与 `Compiled` 的版本，不一致返回 `StateVersionMismatch`；`reset` 同时给产物打版本。测试：注入错位版本后两种推进都被拒且状态不变。
+- **CORE-006**：收敛判据改为全局 `‖F‖∞ ≤ atol + rtol‖u‖∞`（抽出 `converged` 并加单测）；`sources`/`residual` 的条数与 Jacobian 维数改为精确校验，不符即 `ElementContractViolation`（不再用 `min` 截断）；`n_u == 0` 时仍求值源值并合成 `y = y0 + H_y z`。测试：缺残差/缺源值的 `Dynamic` 元件被拒并给出该码；无未知量的界面源仍然生效。
+- **CORE-007**：`ElementData` 的 `sources`/`residual`/`outputs` 不再有通配分支，逐变体穷举；运行期兜底即 CORE-006 的长度校验。加一个只有声明、残差为空的假界面变体测试（release/debug 都拒绝）。
+- **CORE-008**：新增 `compile::check_with`/`World::check_with(&netlist, channels)`，`check` 仍按空方案。测试：同一网表下 `check_with` 与 `load` 的跳空块数一致，空方案多跳一块。
+- **CORE-009**：电压定义边的端点下标越界在 `check_plan_terms` 报 `PlanSlotOutOfRange`；`resolve_term` 对越界行/列加 `debug_assert!`，`Dropped` 只剩「参考节点系数为零」。测试：故意返回越界端子与越界边的 `Dynamic` 元件必须报诊断。
+- **CORE-010**：存档（v3）纳入 `next_omega_update`、`implicit_until` 与 `State.warnings`；`Code` 增加 `as_u16`/`from_u16` 与全枚举往返测试。测试：导出后导入的调度、告警与快照逐项一致；事件后位于隐式欧拉窗口内时，续跑与不中断推进逐位一致。
+- **CORE-011**：结构级状态搬运按 `terminal_current_local` 把组电流映射到相同端子（不再按偏移），额外未知量仍按段内序号取 `min`。测试：交换两个连接组的声明顺序并强制重编译后，端子 0 与端子 2 的电流不变。
+- **CORE-015**：`ElementOp` 增加默认空实现的 `parameter_values`；`ParamValue` 与声明里的 `ParamMeta` 成为唯一真值，`check` 按声明校验有限性与上下界；VSC/LCC 补齐参数声明，`param_codes` 只保留矩阵维数、容量与跨参数关系。测试：每个内置变体的真实参数都有值；`tau_i = 0`、`p = 513` 报 `ParamOutOfRange`，`NaN` 报 `ParamNonFinite`。
+- **CORE-017**：`finish_edits` 与非结构提交改为 `mark_snapshot_stale`（同时标脏列缓冲），`set_events`/`clear_events` 也标脏快照。测试：提交 `q_ref` 修改后不推进也能在 `snapshot()` 看到新的 `Q` 列。
+- **CORE-018**：`reset` 改为 `Result<(), Diagnostics>`，先在副本上按 `finish_edits` 的口径校验初值方案再整体替换（失败时状态不动），并补上编辑门禁；`World::new` 用 `Compiled::empty` 作为显式兜底，删除 `expect`。测试：非法方案下 `reset` 返回诊断且 `t`/版本/节点值不变；编辑中 `reset` 返回 `EditsPending`。
+- **TEST-001/002/003**：VSC 的无功改为非零给定并对照电网支路电流；LCC 两侧都加交流功率的独立核对，逆变侧核对 `α = π − γ`；随机电阻网补上独立稠密节点参考；编译确定性改为逐字段比较；`two_generators` 逐台核对上报频率；`symbolic_failure` 真的建两个并联理想源并断言结构错误先于分解；变压器变比断言收紧到 7%，输配电链逐节点容差收紧到 2%。
+- **TEST-004**：补上 `l0` 缩放（数值）/`L0` 秩变（结构）、右端编辑不推进 `topo_epoch`、失败的 `load`/`finish_edits` 事务性、`load` 清空事件、删除元件丢弃事件并告警、`compact` 重映射事件等用例。仍缺：$n=1$↔$n=3$ 逐位一致、统一前后逐位一致、`H_y` 复量参考、按块重建的性能断言（见 DOC-003 的更新）。
+- **TEST-005**：debug 构建在每次接受步后逐块重算 `K x − b` 的 KCL 行并与编号阶段的打点表比对（打点错位立即断言）；物理残差留给 LU 精度，文档已改成这个口径。
+- **DOC-001/002/003**：`ccineud-core.md` 的 VSC 符号约定改成与 `simulation.md` 一致，`check`/`check_with`、`reset` 签名、`Dirty` 现状、KCL 检查与测试章节同步；`progress.md` 的测试计数与缺口更新。

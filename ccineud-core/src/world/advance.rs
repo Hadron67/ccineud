@@ -92,6 +92,7 @@ impl World {
             .position(|event| event.time >= self.state().t)
             .unwrap_or(self.events_ref().len());
         self.set_event_cursor(cursor);
+        self.set_snapshot_dirty();
         Ok(())
     }
 
@@ -99,6 +100,7 @@ impl World {
     pub fn clear_events(&mut self) {
         self.events_mut().clear();
         self.set_event_cursor(0);
+        self.set_snapshot_dirty();
     }
 
     /// Time of the next pending event, if any.
@@ -111,6 +113,7 @@ impl World {
     /// Advances to the absolute time `until`.
     pub fn advance(&mut self, until: f64) -> Result<StepReport, Diagnostics> {
         self.ensure_not_editing()?;
+        self.ensure_numbering()?;
         let config_diagnostics = self.config_ref().validate();
         if has_error(&config_diagnostics) {
             return Err(config_diagnostics);
@@ -186,6 +189,7 @@ impl World {
     /// Performs one step (or applies one due event / frequency update).
     pub fn step(&mut self) -> Result<StepReport, Diagnostics> {
         self.ensure_not_editing()?;
+        self.ensure_numbering()?;
         let config_diagnostics = self.config_ref().validate();
         if has_error(&config_diagnostics) {
             return Err(config_diagnostics);
@@ -300,13 +304,14 @@ impl World {
                     vec![Diagnostic::error(error.code()).with_element(event.element)]
                 })?;
             let epoch = self.topo_epoch_value().wrapping_add(1);
-            let compiled = crate::compile::compile(&netlist, self.config.init.channels, epoch)?;
+            let version = self.numbering_version().wrapping_add(1);
+            let compiled = crate::compile::compile(&netlist, self.config.init.channels, epoch)?
+                .with_numbering_version(version);
             let diagnostics =
                 crate::run::validate_initial_plan_lenient(&compiled, &self.config.init);
             if has_error(&diagnostics) {
                 return Err(diagnostics);
             }
-            let version = self.numbering_version().wrapping_add(1);
             let state = State::carry_over(
                 self.compiled_ref(),
                 self.state_ref(),

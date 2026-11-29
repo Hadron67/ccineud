@@ -56,7 +56,11 @@ fn generator_circuit(omega: f64) -> (Netlist, ElementId) {
     (netlist, generator)
 }
 
-fn plan_of(data: &ElementData, spec: &crate::model::ElementSpec, channel: Channel) -> crate::model::ElementPlan {
+fn plan_of(
+    data: &ElementData,
+    spec: &crate::model::ElementSpec,
+    channel: Channel,
+) -> crate::model::ElementPlan {
     let mut plan = crate::model::ElementPlan::new();
     data.compile_plan(spec, PlanCtx { channel, spec }, &mut plan);
     plan
@@ -71,9 +75,7 @@ fn both_channels_generate_isomorphic_plans() {
         ("capacitor", ElementData::capacitor(1.0e-3)),
         (
             "resistor_network",
-            ElementData::resistor_network(
-                Mat::from_rows(&[&[1.0, 0.2], &[0.2, 2.0]]).unwrap(),
-            ),
+            ElementData::resistor_network(Mat::from_rows(&[&[1.0, 0.2], &[0.2, 2.0]]).unwrap()),
         ),
         (
             "capacitor_network",
@@ -200,11 +202,7 @@ fn both_channels_generate_isomorphic_plans() {
     ];
     variants.push((
         "mutual_1",
-        ElementData::mutual_network(
-            vec![0.0],
-            0.01,
-            Mat::from_rows(&[&[1.0]]).unwrap(),
-        ),
+        ElementData::mutual_network(vec![0.0], 0.01, Mat::from_rows(&[&[1.0]]).unwrap()),
     ));
 
     for (name, data) in variants {
@@ -319,8 +317,7 @@ fn omega_update_rebuilds_only_the_ac_block() {
         "the DC block was rebuilt"
     );
     assert!(
-        numeric.clusters[0].rebuilds[Channel::Ac.index()]
-            > rebuilds_before[Channel::Ac.index()],
+        numeric.clusters[0].rebuilds[Channel::Ac.index()] > rebuilds_before[Channel::Ac.index()],
         "the AC block was not rebuilt"
     );
     assert!(world.state.refactorizations > refactorizations_before);
@@ -389,8 +386,8 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
             .as_ref()
             .unwrap()
             .extra[Channel::Ac.index()]
-            .clone()
-            .expect("flux extra unknown");
+        .clone()
+        .expect("flux extra unknown");
         world.state.x_ac[range.start as usize..range.end as usize].to_vec()
     };
     assert_eq!(extra_before.len(), 1);
@@ -412,8 +409,8 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
             .as_ref()
             .unwrap()
             .extra[Channel::Ac.index()]
-            .clone()
-            .expect("flux extra unknown");
+        .clone()
+        .expect("flux extra unknown");
         world.state.x_ac[range.start as usize..range.end as usize].to_vec()
     };
     assert_eq!(extra_before, extra_after, "flux state moved");
@@ -496,12 +493,453 @@ fn compile_is_deterministic() {
     let (netlist, _) = generator_circuit(OMEGA_50);
     let a = compile(&netlist, [false, false], 7).expect("compiles");
     let b = compile(&netlist, [false, false], 7).expect("compiles");
+    // Byte-for-byte determinism of the whole product, including the K/C
+    // patterns, the numbering, the resolved plans and the layouts. Debug
+    // formatting covers every stored field, so a change anywhere shows up.
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
     assert_eq!(a.x_len, b.x_len);
-    assert_eq!(a.row_len, b.row_len);
-    assert_eq!(a.n_z, b.n_z);
     assert_eq!(a.blocks.len(), b.blocks.len());
     assert_eq!(a.skipped_blocks, b.skipped_blocks);
-    assert_eq!(a.layout.n_nodes, b.layout.n_nodes);
-    assert_eq!(a.layout.n_branches, b.layout.n_branches);
-    assert_eq!(a.layout.n_columns, b.layout.n_columns);
+    // Spot-check the semantic parts as well, so a failure points at the layer.
+    for (left, right) in a.clusters.iter().zip(&b.clusters) {
+        assert_eq!(left.blocks, right.blocks);
+        assert_eq!(
+            left.k_pattern
+                .as_ref()
+                .map(|pattern| pattern.entries().collect::<Vec<_>>()),
+            right
+                .k_pattern
+                .as_ref()
+                .map(|pattern| pattern.entries().collect::<Vec<_>>())
+        );
+    }
+    for (left, right) in a.blocks.iter().zip(&b.blocks) {
+        assert_eq!(left.kcl_stamps, right.kcl_stamps);
+        assert_eq!(left.group_currents, right.group_currents);
+    }
+}
+
+/// A dynamic element whose two connection groups can be declared in either
+/// order, without changing which terminal carries which current.
+#[derive(Debug)]
+struct SwappedGroups {
+    swap: bool,
+}
+
+impl ElementOp for SwappedGroups {
+    fn fill_element_spec(&self, spec: &mut crate::model::ElementSpec) {
+        use crate::model::TerminalSpec;
+        spec.clear();
+        spec.name = "swapped_groups".into();
+        let groups: [u32; 4] = if self.swap {
+            [1, 1, 0, 0]
+        } else {
+            [0, 0, 1, 1]
+        };
+        for (terminal, group) in groups.iter().enumerate() {
+            spec.terminals.push(TerminalSpec::new(
+                if terminal % 2 == 0 { "in" } else { "out" },
+                *group,
+            ));
+        }
+    }
+
+    fn compile_plan(
+        &self,
+        _spec: &crate::model::ElementSpec,
+        _ctx: PlanCtx<'_>,
+        plan: &mut crate::model::ElementPlan,
+    ) {
+        use crate::model::spec::{PlanTerm, VarRef, VoltageEdge};
+        plan.clear();
+        plan.rows = 2;
+        for j in 0..2u32 {
+            plan.k_terms
+                .push(PlanTerm::new(j, VarRef::TerminalVoltage(2 * j)));
+            plan.k_terms
+                .push(PlanTerm::new(j, VarRef::TerminalVoltage(2 * j + 1)));
+            plan.k_terms
+                .push(PlanTerm::new(j, VarRef::GroupCurrent(2 * j)));
+            plan.edges
+                .push(VoltageEdge::between(2 * j, 2 * j + 1, false, false));
+        }
+    }
+
+    fn fill_coefficients(
+        &self,
+        _ctx: crate::model::StampCtx,
+        plan: &crate::model::ElementPlan,
+        out: &mut crate::model::Coefficients,
+    ) {
+        use crate::field::Complex64;
+        use crate::model::{Coefficients, VarRef};
+        Coefficients::prepare(out, plan);
+        for (slot, term) in plan.k_terms.iter().enumerate() {
+            out.k[slot] = match term.var {
+                VarRef::TerminalVoltage(terminal) if terminal % 2 == 0 => Complex64::ONE,
+                VarRef::TerminalVoltage(_) => Complex64::new(-1.0, 0.0),
+                VarRef::GroupCurrent(_) => Complex64::new(-1.0, 0.0),
+                _ => Complex64::ZERO,
+            };
+        }
+    }
+
+    fn sources<'a>(
+        &self,
+        _ctx: crate::model::SourceCtx<'a>,
+    ) -> (&'a [f64], &'a crate::linalg::Mat) {
+        (&[], &crate::model::ctx::EMPTY_MAT)
+    }
+
+    fn residual<'a>(
+        &self,
+        _ctx: crate::model::ResidualCtx<'a>,
+    ) -> (&'a [f64], &'a crate::linalg::Mat, &'a crate::linalg::Mat) {
+        (
+            &[],
+            &crate::model::ctx::EMPTY_MAT,
+            &crate::model::ctx::EMPTY_MAT,
+        )
+    }
+
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+        (&[], &[])
+    }
+
+    fn clone_box(&self) -> Box<dyn ElementOp> {
+        Box::new(SwappedGroups { swap: self.swap })
+    }
+}
+
+/// Group currents are carried over by terminal, not by offset: reordering the
+/// connection groups must not move a current to another terminal.
+#[test]
+fn group_currents_are_carried_over_by_terminal() {
+    use crate::config::{InitTarget, InitialValue, Segment};
+    use crate::model::Channel;
+
+    let mut netlist = Netlist::new();
+    let g = reference(&mut netlist);
+    let a = netlist.add_node();
+    let b = netlist.add_node();
+    let element = netlist.add_element(ElementData::dynamic(Box::new(SwappedGroups {
+        swap: false,
+    })));
+    netlist.connect(element, 0, a).unwrap();
+    netlist.connect(element, 1, g).unwrap();
+    netlist.connect(element, 2, b).unwrap();
+    netlist.connect(element, 3, g).unwrap();
+
+    let mut config = test_config();
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![
+            InitialValue {
+                channel: Some(Channel::Dc),
+                target: InitTarget::Element(element),
+                segment: Segment::GroupCurrent,
+                index: 0,
+                value: 2.0,
+            },
+            InitialValue {
+                channel: Some(Channel::Dc),
+                target: InitTarget::Element(element),
+                segment: Segment::GroupCurrent,
+                index: 2,
+                value: -3.0,
+            },
+        ],
+    };
+    let mut world = World::new(config);
+    world.load(netlist).expect("loads");
+
+    let slot_of = |world: &World, terminal: u32| -> usize {
+        let compiled = world.compiled_ref().element(element).expect("element");
+        let slots = compiled.slots.per_channel[Channel::Dc.index()]
+            .as_ref()
+            .expect("dc block");
+        let local = compiled.terminal_current_local[terminal as usize].expect("carrier");
+        slots.group_current.start as usize + local as usize
+    };
+    assert_eq!(world.state_ref().x_dc[slot_of(&world, 0)], 2.0);
+    assert_eq!(world.state_ref().x_dc[slot_of(&world, 2)], -3.0);
+    let old_local_0 = world
+        .compiled_ref()
+        .element(element)
+        .unwrap()
+        .terminal_current_local[0]
+        .unwrap();
+
+    // Same terminals, swapped connection-group ids. Relabelling keeps the
+    // declaration's partition signature, so the edit itself is not graded as
+    // structural; add a real structural edit to force a recompilation (and
+    // hence a fresh numbering order).
+    world
+        .modify_element(
+            element,
+            ElementData::dynamic(Box::new(SwappedGroups { swap: true })),
+        )
+        .expect("modify");
+    let extra = world.add_element(ElementData::resistor(10.0)).expect("add");
+    world.connect(extra, 0, a).expect("connect");
+    world.connect(extra, 1, g).expect("connect");
+    let report = world.finish_edits().expect("commit");
+    assert!(report.structure_changed, "the extra element is structural");
+
+    let new_local_0 = world
+        .compiled_ref()
+        .element(element)
+        .unwrap()
+        .terminal_current_local[0]
+        .unwrap();
+    assert_ne!(
+        old_local_0, new_local_0,
+        "the test must actually reorder the group currents"
+    );
+    assert_eq!(
+        world.state_ref().x_dc[slot_of(&world, 0)],
+        2.0,
+        "the current of terminal 0 moved"
+    );
+    assert_eq!(
+        world.state_ref().x_dc[slot_of(&world, 2)],
+        -3.0,
+        "the current of terminal 2 moved"
+    );
+}
+
+/// A dynamic interface element that violates its declaration in exactly one
+/// evaluation, used to check the runtime fallback for CORE-007/CORE-006.
+#[derive(Debug, Clone, Copy)]
+enum BrokenEvaluation {
+    /// Declares a residual but returns none.
+    Residual,
+    /// Declares an interface source column but returns no source values.
+    Sources,
+}
+
+#[derive(Debug)]
+struct BrokenInterface {
+    broken: BrokenEvaluation,
+}
+
+impl ElementOp for BrokenInterface {
+    fn fill_element_spec(&self, spec: &mut crate::model::ElementSpec) {
+        use crate::model::spec::{InterfaceUnknown, TerminalSpec};
+        spec.clear();
+        spec.name = "broken_interface".into();
+        spec.terminals.push(TerminalSpec::new("a", 0));
+        spec.terminals.push(TerminalSpec::new("b", 0));
+        spec.unknowns.push(InterfaceUnknown::real("x"));
+    }
+
+    fn compile_plan(
+        &self,
+        _spec: &crate::model::ElementSpec,
+        _ctx: PlanCtx<'_>,
+        plan: &mut crate::model::ElementPlan,
+    ) {
+        use crate::model::spec::{PlanTerm, SourceColumn, VarRef, VoltageEdge};
+        plan.clear();
+        plan.rows = 1;
+        plan.k_terms
+            .push(PlanTerm::new(0, VarRef::TerminalVoltage(0)));
+        plan.k_terms
+            .push(PlanTerm::new(0, VarRef::TerminalVoltage(1)));
+        plan.k_terms.push(PlanTerm::new(0, VarRef::GroupCurrent(0)));
+        plan.edges.push(VoltageEdge::between(0, 1, false, false));
+        if matches!(self.broken, BrokenEvaluation::Sources) {
+            plan.rhs.push(SourceColumn::interface(0));
+        }
+    }
+
+    fn fill_coefficients(
+        &self,
+        _ctx: crate::model::StampCtx,
+        plan: &crate::model::ElementPlan,
+        out: &mut crate::model::Coefficients,
+    ) {
+        use crate::field::Complex64;
+        crate::model::Coefficients::prepare(out, plan);
+        out.k[0] = Complex64::ONE;
+        out.k[1] = Complex64::new(-1.0, 0.0);
+        out.k[2] = Complex64::new(-1.0, 0.0);
+    }
+
+    fn sources<'a>(
+        &self,
+        _ctx: crate::model::SourceCtx<'a>,
+    ) -> (&'a [f64], &'a crate::linalg::Mat) {
+        (&[], &crate::model::ctx::EMPTY_MAT)
+    }
+
+    fn residual<'a>(
+        &self,
+        _ctx: crate::model::ResidualCtx<'a>,
+    ) -> (&'a [f64], &'a crate::linalg::Mat, &'a crate::linalg::Mat) {
+        (
+            &[],
+            &crate::model::ctx::EMPTY_MAT,
+            &crate::model::ctx::EMPTY_MAT,
+        )
+    }
+
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+        (&[], &[])
+    }
+
+    fn clone_box(&self) -> Box<dyn ElementOp> {
+        Box::new(BrokenInterface {
+            broken: self.broken,
+        })
+    }
+}
+
+fn broken_interface_world(broken: BrokenEvaluation) -> World {
+    let mut netlist = Netlist::new();
+    let g = reference(&mut netlist);
+    let a = netlist.add_node();
+    let element = netlist.add_element(ElementData::dynamic(Box::new(BrokenInterface { broken })));
+    netlist.connect(element, 0, a).unwrap();
+    netlist.connect(element, 1, g).unwrap();
+    let mut config = test_config();
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: Vec::new(),
+    };
+    let mut world = World::new(config);
+    world.load(netlist).expect("loads");
+    world
+}
+
+#[test]
+fn an_element_with_a_missing_residual_is_rejected() {
+    let mut world = broken_interface_world(BrokenEvaluation::Residual);
+    let error = world
+        .advance_for(0.01)
+        .expect_err("a short residual must fail the step");
+    assert!(
+        error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::ElementContractViolation),
+        "{error:?}"
+    );
+    assert_eq!(world.state().t, 0.0, "a rejected step does not advance");
+}
+
+#[test]
+fn an_element_with_missing_source_values_is_rejected() {
+    let mut world = broken_interface_world(BrokenEvaluation::Sources);
+    let error = world
+        .advance_for(0.01)
+        .expect_err("a short source slice must fail the step");
+    assert!(
+        error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::ElementContractViolation),
+        "{error:?}"
+    );
+    assert_eq!(world.state().t, 0.0, "a rejected step does not advance");
+}
+
+/// A dynamic element with an interface source column but no interface
+/// unknowns: its source values must still be evaluated (and folded into `y`),
+/// even though the Newton loop itself has nothing to solve.
+#[derive(Debug)]
+struct ConstantInterfaceSource;
+
+impl ElementOp for ConstantInterfaceSource {
+    fn fill_element_spec(&self, spec: &mut crate::model::ElementSpec) {
+        use crate::model::spec::TerminalSpec;
+        spec.clear();
+        spec.name = "constant_interface_source".into();
+        spec.terminals.push(TerminalSpec::new("a", 0));
+        spec.terminals.push(TerminalSpec::new("b", 0));
+    }
+
+    fn compile_plan(
+        &self,
+        _spec: &crate::model::ElementSpec,
+        ctx: PlanCtx<'_>,
+        plan: &mut crate::model::ElementPlan,
+    ) {
+        use crate::model::spec::{PlanTerm, SourceColumn, VarRef};
+        plan.clear();
+        plan.rows = 1;
+        plan.k_terms.push(PlanTerm::new(0, VarRef::GroupCurrent(0)));
+        if ctx.channel == Channel::Dc {
+            let mut column = SourceColumn::interface(0);
+            column.coeff = -1.0;
+            plan.rhs.push(column);
+        }
+    }
+
+    fn fill_coefficients(
+        &self,
+        _ctx: crate::model::StampCtx,
+        plan: &crate::model::ElementPlan,
+        out: &mut crate::model::Coefficients,
+    ) {
+        crate::model::Coefficients::prepare(out, plan);
+        out.k[0] = crate::field::Complex64::ONE;
+    }
+
+    fn sources<'a>(&self, ctx: crate::model::SourceCtx<'a>) -> (&'a [f64], &'a crate::linalg::Mat) {
+        let work = ctx.work;
+        // `z = 1`: one ampere injected into the DC network (no unknowns).
+        work.z[0] = 1.0;
+        work.dgdu = crate::linalg::Mat::zeros(1, 0);
+        (&work.z, &work.dgdu)
+    }
+
+    fn residual<'a>(
+        &self,
+        _ctx: crate::model::ResidualCtx<'a>,
+    ) -> (&'a [f64], &'a crate::linalg::Mat, &'a crate::linalg::Mat) {
+        (
+            &[],
+            &crate::model::ctx::EMPTY_MAT,
+            &crate::model::ctx::EMPTY_MAT,
+        )
+    }
+
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+        (&[], &[])
+    }
+
+    fn clone_box(&self) -> Box<dyn ElementOp> {
+        Box::new(ConstantInterfaceSource)
+    }
+}
+
+#[test]
+fn an_interface_source_without_unknowns_is_still_evaluated() {
+    let mut netlist = Netlist::new();
+    let g = reference(&mut netlist);
+    let a = netlist.add_node();
+    let source = netlist.add_element(ElementData::dynamic(Box::new(ConstantInterfaceSource)));
+    netlist.connect(source, 0, a).unwrap();
+    netlist.connect(source, 1, g).unwrap();
+    netlist.add_element(ElementData::resistor(1.0));
+    netlist.connect(ElementId::new(1), 0, a).unwrap();
+    netlist.connect(ElementId::new(1), 1, g).unwrap();
+
+    let mut world = World::new(test_config());
+    world.load(netlist).expect("loads");
+    assert_eq!(world.compiled_ref().layout.n_u, 0, "no interface unknowns");
+    assert_eq!(
+        world.compiled_ref().layout.n_z,
+        1,
+        "one interface source slot"
+    );
+    world.advance_for(1e-3).expect("step");
+
+    let slot = world.compiled_ref().layout.nodes[a.index as usize]
+        .expect("node")
+        .snapshot as usize;
+    let voltage = world.snapshot().expect("snapshot").nodes_dc[slot];
+    assert!(
+        (voltage - 1.0).abs() < 1e-9,
+        "the source value was not applied: V = {voltage}"
+    );
 }

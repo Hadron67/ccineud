@@ -21,7 +21,7 @@ use super::{Builder, ClusterNumbering};
 
 /// One group current: it flows in `terminal` and returns through
 /// `return_terminal`.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GroupCurrent {
     /// Owning element.
     pub element: ElementId,
@@ -32,7 +32,7 @@ pub struct GroupCurrent {
 }
 
 /// One KCL coefficient of the block's `K` matrix (local row / column).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct KclStamp {
     /// Local row (the node's KCL row).
     pub row: u32,

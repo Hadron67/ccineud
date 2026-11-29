@@ -233,23 +233,23 @@ fn random_resistor_grid_is_solvable() {
     netlist
         .set_preferred_reference(nodes[0], true)
         .expect("reference");
+    let mut edges = Vec::new();
     for row in 0..nb {
         for col in 0..nb {
             let index = row * nb + col;
-            let mut edge = |a: usize, b: usize, netlist: &mut Netlist| {
-                // 1 mOhm .. 1 kOhm, log-uniform.
-                let r = 10f64.powf(-3.0 + 6.0 * rng.next_f64());
-                let resistor = netlist.add_element(ElementData::resistor(r));
-                netlist.connect(resistor, 0, nodes[a]).unwrap();
-                netlist.connect(resistor, 1, nodes[b]).unwrap();
-            };
             if col + 1 < nb {
-                edge(index, index + 1, &mut netlist);
+                // 1 mOhm .. 1 kOhm, log-uniform.
+                edges.push((index, index + 1, 10f64.powf(-3.0 + 6.0 * rng.next_f64())));
             }
             if row + 1 < nb {
-                edge(index, index + nb, &mut netlist);
+                edges.push((index, index + nb, 10f64.powf(-3.0 + 6.0 * rng.next_f64())));
             }
         }
+    }
+    for &(a, b, r) in &edges {
+        let resistor = netlist.add_element(ElementData::resistor(r));
+        netlist.connect(resistor, 0, nodes[a]).unwrap();
+        netlist.connect(resistor, 1, nodes[b]).unwrap();
     }
     let source = netlist.add_element(ElementData::voltage_source(
         Some(Waveform::Const(10.0)),
@@ -266,8 +266,57 @@ fn random_resistor_grid_is_solvable() {
     });
     world.load(netlist).expect("loads");
     world.advance_for(1.0).expect("advances");
+
+    // Independent dense nodal reference of the same resistive network: node 0
+    // is the reference and the 10 V source pins the last node to -10 V.
+    let n = nb * nb;
+    let mut g = Mat::zeros(n as u32, n as u32);
+    for &(a, b, r) in &edges {
+        let conductance = 1.0 / r;
+        g.add_at(a, a, conductance);
+        g.add_at(b, b, conductance);
+        g.add_at(a, b, -conductance);
+        g.add_at(b, a, -conductance);
+    }
+    let unknown: Vec<usize> = (1..n - 1).collect();
+    let mut reduced = Mat::zeros(unknown.len() as u32, unknown.len() as u32);
+    let mut rhs = vec![0.0f64; unknown.len()];
+    for (i, &row) in unknown.iter().enumerate() {
+        for (j, &col) in unknown.iter().enumerate() {
+            reduced.set(i, j, g.at(row, col));
+        }
+        // `V[0] = 0`, `V[n-1] = -10`.
+        rhs[i] -= g.at(row, n - 1) * -10.0;
+    }
+    let lu = DenseLu::factor(&reduced).expect("dense reference");
+    lu.solve(&mut rhs).expect("dense solve");
+    let mut expected = vec![0.0; n];
+    expected[0] = 0.0;
+    expected[n - 1] = -10.0;
+    for (i, &index) in unknown.iter().enumerate() {
+        expected[index] = rhs[i];
+    }
+
+    let slots: Vec<usize> = {
+        let layout = world.layout().expect("layout");
+        nodes
+            .iter()
+            .map(|node| {
+                layout.nodes[node.index as usize]
+                    .expect("node in layout")
+                    .snapshot as usize
+            })
+            .collect()
+    };
     let snapshot = world.snapshot().expect("snapshot");
-    assert!(snapshot.nodes_dc.iter().all(|value| value.is_finite()));
+    for (node, slot) in slots.iter().enumerate() {
+        let value = snapshot.nodes_dc[*slot];
+        assert!(
+            (value - expected[node]).abs() <= 1e-6 * (1.0 + expected[node].abs()),
+            "node {node}: got {value}, want {}",
+            expected[node]
+        );
+    }
 }
 
 #[test]

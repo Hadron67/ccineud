@@ -206,6 +206,10 @@ pub struct ElementLayout {
 pub struct Compiled {
     /// Structural version the product belongs to.
     pub topo_epoch: u32,
+    /// Numbering version the product was built for. A `State` may only be
+    /// advanced with the `Compiled` product carrying the same version; see
+    /// [`crate::run::State::numbering_version`].
+    pub numbering_version: u32,
     /// Densified node table, islands and clusters.
     pub topology: Topology,
     /// Clusters in ascending order.
@@ -235,6 +239,34 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    /// A deterministic empty product: no nodes, elements, blocks or unknowns.
+    ///
+    /// This is the product of the empty netlist. `World::new` uses it as an
+    /// explicit fallback so the constructor has no panic path even if the
+    /// empty-netlist pipeline ever regresses.
+    pub fn empty(topo_epoch: u32, numbering_version: u32) -> Compiled {
+        Compiled {
+            topo_epoch,
+            numbering_version,
+            topology: Topology::default(),
+            clusters: Vec::new(),
+            blocks: Vec::new(),
+            elements: Vec::new(),
+            measures: Vec::new(),
+            layout: Layout {
+                topo_epoch,
+                ..Layout::default()
+            },
+            x_len: [0; 2],
+            row_len: [0; 2],
+            n_z: 0,
+            n_u: 0,
+            warnings: Vec::new(),
+            skipped_blocks: 0,
+            interface_components: Vec::new(),
+        }
+    }
+
     /// Block of `(cluster, channel)`, if it exists.
     pub fn block(&self, cluster: u32, channel: Channel) -> Option<&Block> {
         self.clusters.get(cluster as usize)?.blocks[channel.index()]
@@ -256,6 +288,16 @@ impl Compiled {
     #[inline]
     pub fn row_len(&self, channel: Channel) -> u32 {
         self.row_len[channel.index()]
+    }
+
+    /// Tags the product with the numbering version of the state it pairs with.
+    ///
+    /// `compile` is a pure function of the netlist, so it cannot know the
+    /// state's version; the `World` stamps the product right after building.
+    #[must_use]
+    pub fn with_numbering_version(mut self, version: u32) -> Compiled {
+        self.numbering_version = version;
+        self
     }
 }
 
@@ -312,8 +354,19 @@ pub fn compile(
 }
 
 /// Structural check of a netlist without keeping the compiled product.
+///
+/// Uses the empty initial-value plan; use [`check_with`] to run the same
+/// pipeline the `World` will run when loading with a real plan.
 pub fn check(netlist: &Netlist) -> Diagnostics {
-    match compile(netlist, [false, false], 0) {
+    check_with(netlist, [false, false])
+}
+
+/// Structural check with the initial-value plan's channel flags.
+///
+/// The block-skip criterion depends on `init_channels`, so a check that hard
+/// codes them can skip a block that [`compile`] would actually build.
+pub fn check_with(netlist: &Netlist, init_channels: InitChannels) -> Diagnostics {
+    match compile(netlist, init_channels, 0) {
         Ok(compiled) => compiled.warnings,
         Err(diagnostics) => diagnostics,
     }
@@ -750,6 +803,7 @@ impl<'a> Builder<'a> {
             .sum();
         Ok(Compiled {
             topo_epoch: self.topo_epoch,
+            numbering_version: 0,
             topology,
             clusters: self.clusters,
             blocks: self.blocks,
@@ -1103,6 +1157,124 @@ mod tests {
     }
 
     #[test]
+    fn declared_parameter_bounds_are_enforced() {
+        fn vsc(beta: f64, tau_i: f64) -> ElementData {
+            ElementData::vsc(Vsc {
+                n: 1,
+                beta,
+                k_i: 1.0,
+                tau_i,
+                p_max: 1.0e6,
+                i_max: 1.0e3,
+                p_loss: 0.0,
+                u_dc_ref: 1000.0,
+                q_ref: 0.0,
+                k_aw: 1.0,
+            })
+        }
+
+        // `tau_i` is declared with `MIN_POSITIVE` as its lower bound.
+        let mut netlist = Netlist::new();
+        reference_node(&mut netlist);
+        netlist.add_element(vsc(1.0, 0.0));
+        let found = codes(&check(&netlist));
+        assert!(found.contains(&Code::ParamOutOfRange), "{found:?}");
+
+        // Finiteness comes from the same declaration.
+        let mut netlist = Netlist::new();
+        reference_node(&mut netlist);
+        netlist.add_element(vsc(f64::NAN, 1.0e-3));
+        let found = codes(&check(&netlist));
+        assert!(found.contains(&Code::ParamNonFinite), "{found:?}");
+
+        // `p` is declared in `[1, 512]` (pole pairs).
+        let mut netlist = Netlist::new();
+        reference_node(&mut netlist);
+        netlist.add_element(ElementData::generator(Generator::new(
+            1, 1.0, 513, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        )));
+        let found = codes(&check(&netlist));
+        assert!(found.contains(&Code::ParamOutOfRange), "{found:?}");
+    }
+
+    #[test]
+    fn out_of_range_plan_terms_and_edges_are_reported() {
+        use crate::diag::Diagnostics;
+        use crate::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
+        use crate::model::spec::{
+            Coefficients, ElementPlan, ElementSpec, PlanCtx, PlanTerm, SourceColumn, StampCtx,
+            TerminalSpec, VarRef, VoltageEdge,
+        };
+        use crate::model::ElementOp;
+
+        #[derive(Debug)]
+        struct BadPlan;
+        impl ElementOp for BadPlan {
+            fn fill_element_spec(&self, spec: &mut ElementSpec) {
+                spec.clear();
+                spec.name = "bad_plan".into();
+                spec.terminals.push(TerminalSpec::new("a", 0));
+                spec.terminals.push(TerminalSpec::new("b", 1));
+            }
+            fn compile_plan(&self, _spec: &ElementSpec, _ctx: PlanCtx<'_>, plan: &mut ElementPlan) {
+                plan.clear();
+                plan.rows = 1;
+                // A term on a terminal that does not exist...
+                plan.k_terms
+                    .push(PlanTerm::new(0, VarRef::TerminalVoltage(7)));
+                // ... and a voltage edge with an out-of-range endpoint.
+                plan.edges.push(VoltageEdge::between(0, 9, false, false));
+                plan.rhs.push(SourceColumn::data(0, 1.0));
+            }
+            fn fill_coefficients(
+                &self,
+                _ctx: StampCtx,
+                plan: &ElementPlan,
+                out: &mut Coefficients,
+            ) {
+                out.prepare(plan);
+            }
+            fn sources<'a>(&self, _ctx: SourceCtx<'a>) -> (&'a [f64], &'a crate::linalg::Mat) {
+                (&[], &crate::model::ctx::EMPTY_MAT)
+            }
+            fn residual<'a>(
+                &self,
+                _ctx: ResidualCtx<'a>,
+            ) -> (&'a [f64], &'a crate::linalg::Mat, &'a crate::linalg::Mat) {
+                (
+                    &[],
+                    &crate::model::ctx::EMPTY_MAT,
+                    &crate::model::ctx::EMPTY_MAT,
+                )
+            }
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+                (&[], &[])
+            }
+            fn clone_box(&self) -> Box<dyn ElementOp> {
+                Box::new(BadPlan)
+            }
+        }
+
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let bad = netlist.add_element(ElementData::dynamic(Box::new(BadPlan)));
+        netlist.connect(bad, 0, a).unwrap();
+        netlist.connect(bad, 1, g).unwrap();
+        let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
+        let found = codes(&diagnostics);
+        let out_of_range = found
+            .iter()
+            .filter(|code| **code == Code::PlanSlotOutOfRange)
+            .count();
+        assert!(
+            out_of_range >= 2,
+            "the out-of-range term and edge must both be reported: {found:?}"
+        );
+        let _: Diagnostics = diagnostics;
+    }
+
+    #[test]
     fn mutual_transformer_merges_two_islands_into_one_block() {
         use crate::linalg::Mat;
 
@@ -1165,8 +1337,31 @@ mod tests {
 
     #[test]
     fn symbolic_failure_is_reported_before_numeric_work() {
-        // Two ideal voltage sources in parallel are rejected by the loop check;
-        // this test documents that the structural error comes first.
+        // Two ideal voltage sources in parallel are rejected by the loop check,
+        // before any symbolic/numeric factorisation work.
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        for value in [1.0, 2.0] {
+            let source = netlist.add_element(ElementData::voltage_source(
+                Some(Waveform::Const(value)),
+                None,
+            ));
+            netlist.connect(source, 0, a).unwrap();
+            netlist.connect(source, 1, g).unwrap();
+        }
+        let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
+        let found = codes(&diagnostics);
+        assert!(
+            found.contains(&Code::IdealVoltageSourceLoop),
+            "the structural loop error must be reported: {found:?}"
+        );
+        assert!(
+            !found.contains(&Code::SymbolicSingular) && !found.contains(&Code::NumericSingular),
+            "no factorisation error should be reached: {found:?}"
+        );
+
+        // A single source is fine and does reach the symbolic product.
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();

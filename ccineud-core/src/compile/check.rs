@@ -14,10 +14,10 @@ use std::collections::BTreeMap;
 use crate::diag::{Code, Diagnostic, Diagnostics};
 use crate::ids::{ElementId, ElementTerminal, NodeId};
 use crate::model::spec::{
-    ElementSpec, MeasureTarget, Origin, VarRef, MAX_INTERFACE_UNKNOWNS, MAX_MEASURES, MAX_PARAMS,
-    MAX_PLAN_ROWS, MAX_PLAN_TERMS, MAX_SNAPSHOT_COLUMNS, MAX_TERMINALS,
+    param_in_bounds, ElementSpec, MeasureTarget, Origin, ParamType, VarRef, MAX_INTERFACE_UNKNOWNS,
+    MAX_MEASURES, MAX_PARAMS, MAX_PLAN_ROWS, MAX_PLAN_TERMS, MAX_SNAPSHOT_COLUMNS, MAX_TERMINALS,
 };
-use crate::model::{Channel, ElementPlan};
+use crate::model::{Channel, ElementOp, ElementPlan};
 
 use super::topology::{elements_by_cluster, Topology};
 use super::{Builder, Cluster, ElementCompiled};
@@ -68,6 +68,7 @@ impl Builder<'_> {
                 continue;
             };
             check_declaration_shape(&mut self.diags, id, spec);
+            check_parameter_metadata(&mut self.diags, id, spec, element);
 
             if spec.terminals.len() != element.terminals.len() {
                 push_element_error(
@@ -246,6 +247,46 @@ fn check_declaration_shape(diagnostics: &mut Diagnostics, id: ElementId, spec: &
     }
 }
 
+/// Enforces the declared parameter metadata against the element's values.
+///
+/// The declaration (`ElementSpec::params`) is the single source of truth for
+/// names and bounds; the element only supplies the current scalar values. A
+/// declared parameter without a value entry is skipped: its value may live in a
+/// composite (for example a source waveform).
+fn check_parameter_metadata(
+    diagnostics: &mut Diagnostics,
+    id: ElementId,
+    spec: &ElementSpec,
+    element: &crate::model::Element,
+) {
+    let values = element.data.parameter_values();
+    for meta in &spec.params {
+        if meta.ty != ParamType::Real && meta.ty != ParamType::Integer {
+            continue;
+        }
+        let Some(value) = values
+            .iter()
+            .find(|value| value.name == meta.name)
+            .map(|value| value.value)
+        else {
+            continue;
+        };
+        if !value.is_finite() {
+            diagnostics.push(
+                Diagnostic::error(Code::ParamNonFinite)
+                    .with_element(id)
+                    .with_message("declared parameter is not finite"),
+            );
+        } else if !param_in_bounds(meta, value) {
+            diagnostics.push(
+                Diagnostic::error(Code::ParamOutOfRange)
+                    .with_element(id)
+                    .with_message("declared parameter is outside its bounds"),
+            );
+        }
+    }
+}
+
 fn check_measure_declarations(diagnostics: &mut Diagnostics, id: ElementId, spec: &ElementSpec) {
     let terminal_count = spec.terminals.len() as u32;
     if !spec.measures.is_empty() && spec.unknowns.is_empty() {
@@ -334,13 +375,22 @@ fn check_plan_terms(
     }
     for edge in &plan.edges {
         for var in [edge.a, edge.b] {
-            if !matches!(var, VarRef::TerminalVoltage(_) | VarRef::Constant) {
-                push_element_error(
+            match var {
+                // An out-of-range endpoint would silently vanish from the
+                // potential-connectivity graph, so it is an error, not a drop.
+                VarRef::TerminalVoltage(terminal) if terminal >= terminals => push_element_error(
+                    diagnostics,
+                    id,
+                    Code::PlanSlotOutOfRange,
+                    "voltage edge terminal is out of range",
+                ),
+                VarRef::TerminalVoltage(_) => {}
+                _ => push_element_error(
                     diagnostics,
                     id,
                     Code::PlanSlotOutOfRange,
                     "voltage edge must connect terminal voltages",
-                );
+                ),
             }
         }
     }

@@ -69,7 +69,7 @@ flowchart TB
 | 顶层对象（电路图 + 仿真现场） | `World`，见「World 的组成」 |
 | 源波形 | `Waveform`，封闭可序列化枚举，见「网表」 |
 | 事件 | `Event`，见「时间、步长与事件」 |
-| 失效等级（结构 / 数值 / 右端 / 无） | `DirtyLevel`，由编辑方法自动判定并按块记录，见「结构指纹与改动分级」 |
+| 失效等级（结构 / 数值 / 右端 / 无） | `DirtyLevel`，由编辑方法自动判定并累计（当前实现另按 `(簇, 通道)` 记录数值脏块，按块等级见 `issues.md` CORE-012），见「结构指纹与改动分级」 |
 | $H = \mathbf K^{-1}\mathbf B$ | `Sensitivity`，只保留测量行、按实槽展开，即 $H_y$ |
 
 ## 数据模型
@@ -419,7 +419,7 @@ $n=1$ 时 VSC 为 5、LCC 为 4。发电机只有 2 个未知量却有 $n$ 条�
 
 快照列同样由声明给出（「快照与布局」的元件列段）：发电机 $\delta,\Omega,\omega_e,P_e,Q_e$，VSC $P,Q,U_{\rm dc},I_d,x_I$，LCC $\alpha,\gamma,U_d,I_d,P_{\rm ac},Q_{\rm ac}$。顺序即声明顺序，上层按 code 本地化，不解析字符串。
 
-**符号约定（测试与上层按此解释列值与接线）。** 发电机：测量到的定子电流是向内的端子电流，而摆动方程里的 $T_e$ 用流出机组的电流，所以转矩带一次负号；$P_e,Q_e$ 报的是送出功率（$P_e>0$ 表示发电）。VSC：$P>0$ 表示向交流网送出有功，同时从直流侧吸收 $P-P_{\rm loss}$，直流电流为正表示从直流母线吸收；定直流电压的闭环在 $U_{\rm dc}$ 低于参考时把 $P$ 推向负值（整流），所以单站测试要先用 `InitialPlan` 把直流母线预充到参考电压附近，否则 $I_{\rm dc}=(P-P_{\rm loss})/U_{\rm dc}$ 在 $U_{\rm dc}\to0$ 处奇异。LCC：整流侧 $U_d=U_{d0}\cos\alpha$、$\alpha$ 增大使直流电压（和电流）下降；逆变侧 $U_d=-U_{d0}\cos\gamma$，直流端子按反极性接入（正端接回流/地，线路侧接负端），$P_{\rm ac}=-U_d I_d-P_{\rm loss}$，整流时 $P_{\rm ac}<0$。三个器件的 $\vec z$ 槽位都按计划顺序「先直流、后交流」排列，`sources` 必须按这个顺序写。
+**符号约定（测试与上层按此解释列值与接线）。** 唯一约定沿用 `simulation.md`：界面元件的两侧功率都以「注入网络为正」，$P_{\rm ac}+P_{\rm dc}+P_{\rm loss}=0$。发电机：测量到的定子电流是向内的端子电流，而摆动方程里的 $T_e$ 用流出机组的电流，所以转矩带一次负号；$P_e,Q_e$ 报的是送出功率（$P_e>0$ 表示发电）。VSC：$P$ 是**从交流侧吸收**的有功（整流为正）、$Q$ 是从交流侧吸收的无功，交流源值 $z_{{\rm ac},k}=-\mathrm{sat}(2S_k^\ast/U_k^\ast)$ 因此是注入交流网络的电流；直流行是 $i_{\rm dc}=-z_{\rm dc}$，其中 $z_{\rm dc}=(P-P_{\rm loss})/U_{\rm dc}$ 注入直流网络、$i_{\rm dc}$ 是从直流母线取用的电流（快照的 $I_d$ 列即这个向内电流，注入时取负值）。定直流电压的闭环在 $U_{\rm dc}$ 低于参考时把 $P$ 推向正值（多吸收交流、多注入直流），所以单站测试要先用 `InitialPlan` 把直流母线预充到参考电压附近，否则 $z_{\rm dc}=(P-P_{\rm loss})/U_{\rm dc}$ 在 $U_{\rm dc}\to0$ 处奇异。LCC：整流侧 $U_d=U_{d0}\cos\alpha$、$\alpha$ 增大使直流电压（和电流）下降；逆变侧 $U_d=-U_{d0}\cos\gamma$，直流端子按反极性接入（正端接回流/地，线路侧接负端）；两种方向下 $Q_{\rm ac}=-|U_dI_d|\tan\varphi<0$（换流器始终吸收无功），$P_{\rm ac}=-(U_dI_d+P_{\rm loss})$，整流时 $P_{\rm ac}<0$。三个器件的 $\vec z$ 槽位都按计划顺序「先直流、后交流」排列，`sources` 必须按这个顺序写。
 
 编译层对每个元件：填写声明 → 读端子数与各维 → 检查不超过容量上限 → 按 `ElementId` 顺序编号；随后生成计划，把计划里的源列解析成 $\mathbf E$/$\mathbf B$ 的列（写哪块、进 E 还是 B），把 `measures` 解析成 $H_y$ 的行（复量占相邻两行），把快照列的 code 与单位按顺序拷进 `Compiled`。`u`/`y`/`snapshot` 的长度由填出的清单决定，`z` 的长度由计划决定，所以不同相数、不同端子结构的元件天然有不同的 $n_u$、$n_z$、$n_y$：
 
@@ -457,7 +457,7 @@ struct World {
     config: Config,            // 步长档位、容差、迭代上限、初值方案等
     events: Vec<Event>,        // 事件表；与网表一起构成存档的内容
     topoEpoch: u32,            // 网表结构版本（缓存版本号，不进存档），Layout 的有效性靠它
-    dirty: Dirty,              // 每块的失效等级，下一步开头统一重建
+    dirty: DirtyLevel,         // 累计失效等级；按块明细见 issues.md CORE-012
     compiled: Compiled,        // 以下三份是缓存，可从网表与配置重建
     numeric: Numeric,
     state: State,              // 仿真进度：时间、解、界面量、事件游标
@@ -468,7 +468,7 @@ struct World {
 |:--|:--|:--|
 | `netlist` | 节点与元件（含界面元件）、参数 | 每次编辑立即写入；结构检查与产物更新在 `finish_edits`（见「编辑」） |
 | `events` | 事件表 `(time, ElementId, ElementData)`，按 `time` 严格递增 | `set_events` 整体替换、`clear_events` 清空、`load` 清空、`compact` 按 `Remap` 重映射（落在空位上的事件丢弃）；编辑不改它 |
-| `dirty` | 每块一个失效等级（结构 / 数值 / 右端 / 无），见「编辑」的 `Dirty` | 编辑方法与事件、$\omega$ 更新累计；`rebuild` 消费后清零 |
+| `dirty` | 累计失效等级（结构 / 数值 / 右端 / 无）；当前实现另有按 `(簇, 通道)` 的数值脏块集合 | 编辑方法累计；`rebuild` 消费后清零（事件与 $\omega$ 更新由数值产品自己的 `dt`/格式/$\omega$ 比较兜底，按块等级见 `issues.md` CORE-012） |
 | `Compiled` | 岛与参考节点（含 `None` 端子的私有节点实例化）、簇与块划分、未知量编号（含组电流表与额外未知量槽）、行编号、编号版本与上一版编号的语义键（供状态搬运）、装配计划（每通道一份）、有 `Data` 源列的元件表（按通道）、源列/测量/界面槽/快照列的全局槽位、每簇一份符号分解、跳空判定 | `finish_edits` 判定为结构级时重做（按受影响的块细化）；判为数值/右端/无时不动 |
 | `Numeric` | 每块的 $K$、$C$、$E$、$B$ 系数、数值 LU、$H_y$ | 结构不变时的 RLC、$\Delta t$、$\omega$、格式变化（可按块、按通道细化） |
 | `State` | $\vec x$、$\vec u$、$\vec z$、$t$、$\varphi$、$\omega$、$\Delta t$、格式、事件游标、编号版本、上一步的告警 | 每步更新 |
@@ -579,7 +579,7 @@ struct World {
 
 与 `simulation.md` 的重分解表一致，区别只在分级方式：哪些变化落到哪一行由「结构指纹与改动分级」自动判定，不靠调用方或硬编码的编辑类别。结构级一行涵盖任何声明/计划骨架变化：端子与连接分组、源列的来源与分配、电流/额外未知量条数（电流随端子表与分组变，额外未知量由声明给出）、方程位置、测量、快照列、零阻抗边图。互感网络的 $\mathbf L$ 改动若改变 $\mathbf L_0$ 的零模式或秩，状态选择与方程条数随之改变，属结构级；只缩放 $l_0$ 仍是数值级。电阻在 0 与非 0 之间改变零阻抗边图，也归结构级；其余 RLC 变化只重做数值分解。开关合分是上层的拓扑编辑，直接落在第一行；非理想开关就是普通电阻，只有阻值变化时按 R 的分级处理。改参考点偏好同样直接落在第一行：参考节点可能换，编号与 K 的稀疏模式随之变化。端子数变了 `modify_element` 直接拒绝，只能删掉重加。
 
-结构级重建内部仍按块细化：若编号与装配计划给 K 分配的稀疏模式都没变（例如只改了零阻抗标记），只重生成计划与检查边，复用已有的符号分解；只有分布到块上的未知量编号或 K 的稀疏模式变了才重排符号。两个通道的模式相同，所以符号分解按簇共用一份：模式一变，两个通道一起重排；某通道的块跳空时它没有符号分解，另一个通道照常有。core 没有开关表，开关位置由网表拓扑表示。动态变体也按同一规则判定，core 不查具体类型。失效不是一个标量等级，而是每块一个 `DirtyLevel`（见「编辑」的 `Dirty`）：一块 = (簇, 通道)，所以 $\omega$ 只标交流块、改一个岛只标它所在的块（块里其余的岛一起重建）；`rebuild` 在下一步开始前按块重建，步进代码里没有零散的重建调用。分级在编辑方法里累计：元件替换走 `modify_element` 的逐层比较并按元件所在的块落地，其余拓扑编辑（连接、增删、参考点偏好）直接置结构级；`finish_edits` 提交（见「编辑」）。
+结构级重建内部仍按块细化：若编号与装配计划给 K 分配的稀疏模式都没变（例如只改了零阻抗标记），只重生成计划与检查边，复用已有的符号分解；只有分布到块上的未知量编号或 K 的稀疏模式变了才重排符号。两个通道的模式相同，所以符号分解按簇共用一份：模式一变，两个通道一起重排；某通道的块跳空时它没有符号分解，另一个通道照常有。core 没有开关表，开关位置由网表拓扑表示。动态变体也按同一规则判定，core 不查具体类型。当前实现的失效记录是一个累计 `DirtyLevel` 加一张按 `(簇, 通道)` 的数值脏块表（见 `issues.md` CORE-012 的按块细化）：$\omega$ 只标交流块、改一个岛只标它所在的块（块里其余的岛一起重建）；`rebuild` 在下一步开始前按块重建，步进代码里没有零散的重建调用。分级在编辑方法里累计：元件替换走 `modify_element` 的逐层比较并按元件所在的块落地，其余拓扑编辑（连接、增删、参考点偏好）直接置结构级；`finish_edits` 提交（见「编辑」）。
 
 ### 右端的仿射分解
 
@@ -804,7 +804,8 @@ world.advance_for(10ms)
 
 ```
 World::new(config)          → World                        # 空白 World，可直接编辑
-World::check(&netlist)      → Diagnostics                  # 关联函数，不是方法
+World::check(&netlist)      → Diagnostics                  # 关联函数，按空初值方案检查
+World::check_with(&netlist, channels) → Diagnostics          # 按给定通道声明跑同一条流水线
 world.load(netlist)         → Result<ModelInfo, Diagnostics>
 world.netlist()             → &Netlist                     # 只读借用；内置变体可存档/序列化
 world.finish_edits()        → Result<EditReport, Diagnostics>
@@ -812,7 +813,7 @@ world.compact()             → Result<Remap, Diagnostics>
 world.set_events(events)    → Result<(), Diagnostics>      # 整体替换事件表
 world.clear_events()        → ()
 world.next_event_time()     → Option<f64>
-world.reset()               → ()
+world.reset()               → Result<(), Diagnostics>
 world.state()               → StateInfo
 world.export_state()        → StateBlob
 world.import_state(blob)    → Result<(), Diagnostics>
@@ -820,14 +821,14 @@ world.import_state(blob)    → Result<(), Diagnostics>
 
 - `config` 只含仿真参数与初值方案：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、隐式欧拉窗口、$\omega$ 更新间隔、`H` 的存储模式、初值方案 `init`（通道声明 + 初值表，纯数据，见「初值与清零」）、事件表容量。不含墙钟、随机种子或线程数，也不含回调：`init` 是纯数据，因此 `Compiled` 只是「网表 + 配置」的函数，整份配置也能进存档摘要（见下）。
 - `World::new` 得到空网表（无节点、无元件）的 World：`Compiled`、`Numeric` 为空，`State` 归零，`topoEpoch` 从 0 开始。空网表没有未知量，推进只走时间与事件，所以「先建空 World、编辑完再推进」与「装载后推进」不会出现两套初始化路径。
-- `World::check` 是关联函数而不是方法：它只读一份 `&Netlist`，不碰任何 World，编辑器拿它做「检查」按钮；`check` 与 `finish_edits` 走同一段检查流水线（见「编译与线性部分」），只是前者把编译结果丢掉、也不合法化任何状态。
+- `World::check` 是关联函数而不是方法：它只读一份 `&Netlist`，不碰任何 World，编辑器拿它做「检查」按钮；`check` 与 `finish_edits` 走同一段检查流水线（见「编译与线性部分」），只是前者把编译结果丢掉、也不合法化任何状态。跳空判据依赖初值方案的 `channels`，所以 `check` 默认按空方案检查；要精确复现 `load` 会建的块，用 `check_with(&netlist, config.init.channels)`。
 - `load` 全量替换网表（语义上相当于一次原子的整体替换），成功后旧句柄全部失效，`ModelInfo` 带回新句柄清单与 `topoEpoch`。句柄不带代数，实现只能拒绝越界与空槽位，旧下标若恰好落在新网表的占用槽位上会被当成新对象；上层必须用 `ModelInfo` 里的清单整体换掉自己保存的句柄。`load` 同时清空事件表：事件里的 `ElementId` 属于旧网表，留着只会命中别的对象。装载时按「初值与清零」校验初值方案里的句柄并初始化（不通过则整体失败，`load` 的事务性覆盖它）。
 - `ModelInfo` 是 `load` 的返回值：`topoEpoch`、`nodes` 与 `elements` 两张按新槽位排好的句柄表（空位为 `None`）、本次编译的块数与跳空块数。上层据此整体换掉自己保存的句柄，不要复用旧下标。
 - `netlist()` 返回当前网表的只读借用而不是拷贝：外层拿到的引用在任意编辑方法之后即失效（借用检查器会挡住「拿着旧视图继续编辑」）；存档 = `netlist()` + `export_state()`（见「World 的组成」）。确实需要一份可独立修改的副本时由调用方显式 clone；动态变体经 `clone_box` 复制，但含动态变体的网表不能直接序列化（见「网表」）。
 - `finish_edits` 是编辑的提交点：跑结构检查，按编辑累计、自动判定的失效等级决定是否重编译，见「编辑」。
 - `compact` 把网表里的空洞消掉并重编号，见「网表」的「化简」与「编辑」。
 - `set_events` 整体替换事件表（见「时间、步长与事件」）：条数受 `Config` 的事件表容量限制，`time` 必须严格递增，引用的元件必须存在；整体替换而不是逐个增删，避免事件表与网表版本对不上。`clear_events` 清空事件表。`next_event_time` 给出下一个事件的时刻（没有则 `None`），上层据此安排 `advance` 的终点。
-- `reset` 把仿真状态归零（$t$、$\vec x$、$\vec u$、事件表），按「初值与清零」重新初始化，`Compiled` 保留。`Numeric` 只在 $\omega$、$\Delta t$ 与格式都和它一致时才算数：`reset` 结束后按 `invalidation` 重新累计 `dirty`（$\omega$ 与额定值不同则交流块数值级；$\Delta t$、格式被复位时相应块数值级），下一次 `advance` 开头重做数值分解。`Compiled` 不受影响，不需要重编译。
+- `reset` 把仿真状态归零（$t$、$\vec x$、$\vec u$、事件表），先按 `finish_edits` 的口径校验初值方案（非有限值、未声明的通道、越界序号都报错；目标已被删除的条目按「事后编辑」跳过）再整体应用，失败时状态完全不变，`Compiled` 保留；有待提交编辑时返回 `EditsPending`。`Numeric` 只在 $\omega$、$\Delta t$ 与格式都和它一致时才算数：`reset` 结束后按 `invalidation` 重新累计 `dirty`（$\omega$ 与额定值不同则交流块数值级；$\Delta t$、格式被复位时相应块数值级），下一次 `advance` 开头重做数值分解。`Compiled` 不受影响，不需要重编译。
 - `StateInfo` 是只读摘要：$t$、$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、是否有待提交编辑、步数/被拒步数/重分解次数，以及当前步的频率上报项 `frequencies`（`FreqSample`：元件、测量下标、频率、权重）。
 - `export_state` / `import_state` 供存档与回归。blob = 格式版本 + 规范化网表 + 事件表 + `State`，并带一份对「规范化网表 + 整份配置」逐字节取出的确定性摘要；`import_state` 与当前 `World` 的摘要比对，不匹配就拒绝，不做静默迁移。事件表进 blob 是必须的：事件改变轨迹，只存「事件游标」会让续跑在上层没有重放 `set_events` 时静默丢掉事件；导入时事件表从 blob 安装，游标随之恢复。由于 `Config` 是纯数据（初值方案也是表，见「初值与清零」），摘要能覆盖整份配置；含动态变体的网表不能按纯数据序列化，需要上层提供 `(factory id, params blob)` 才能参与摘要（事件表里的替换数据若含动态变体同理），缺失时 `export_state` 返回诊断而不是写出坏档（见「网表」）。`topoEpoch` 只是缓存版本号，不进 blob，所以同一份网表在另一个会话里 `load` 之后仍能导入当时导出的状态。导入后 `dirty` 从空开始：步长、格式与 $\omega$ 的差异由下一步的 `invalidation` 自动补上，不需要用 blob 里的缓存状态。
 
@@ -839,8 +840,9 @@ world.import_state(blob)    → Result<(), Diagnostics>
 
 ```rust
 enum DirtyLevel { Structure, Numeric, Rhs, None }   // 结构 > 数值 > 右端 > 无
-struct Dirty { blocks: Vec<DirtyLevel> }            // 每块一个等级；join = 逐块取最大值
-struct EditReport { topoEpoch: u32, structureChanged: bool, level: DirtyLevel }   // level = 各块最大值
+// 当前实现：World 持有累计等级 + 按 (簇, 通道) 的数值脏块集合；
+// 每块一个等级的明细表是后续项（issues.md CORE-012）。
+struct EditReport { topoEpoch: u32, structureChanged: bool, level: DirtyLevel }   // level = 累计最大值
 struct Remap { nodes: Vec<Option<NodeId>>, elements: Vec<Option<ElementId>> }   // 下标 = 旧 index
 ```
 
@@ -1014,7 +1016,7 @@ core/
 - 符号分解共享：同一簇在两个通道上的符号分解（消元顺序与非零模式）只有一份；模式不变时只重做数值 LU，跳空的块不占符号分解。
 - 电位连通与非奇异：每个岛的「电压差图」都把岛内每个节点（含私有节点）连到参考节点（「结构检查」），两个通道的图相同、只判一次；debug 构建里对每块 LU 检查主元非零，把结构检查漏掉的情形变成诊断而不是 NaN。
 - `fill`/`plan`/`stamp` 与界面求值不分配内存、不越界：暂存按编译层算出的声明与计划上界预分配，debug 构建中检查槽位边界。
-- 每步之后 KCL 残差为零：KCL 行由编号阶段按组电流表打点，构造上成立；集成测试再用节点电压、支路电流与功率平衡对照独立参考解抽查（`tests/elements.rs`、`tests/circuits.rs`）。
+- 每步之后 KCL 残差为零：KCL 行由编号阶段按组电流表打点，构造上成立；debug 构建在每次接受步之后重算每个块的 KCL 行（`K x - b`）并与打点表逐行比对，把编号/打点错位（跨簇下标一类）变成断言失败；物理残差留给 LU 精度，不在这里断言。集成测试再用节点电压、支路电流与功率平衡对照独立参考解抽查（`tests/elements.rs`、`tests/circuits.rs`）。
 - $H_y$ 维数：$H_y$ 是 $n_y\times n_z$ 的实矩阵，与元件的 $\partial F/\partial y$（$n_u\times n_y$）、$\partial g/\partial u$（$n_z\times n_u$）同用「复量算两槽」的口径；复量一律展开成 2×2 实块。单测用一组复源 + 复测量与复数域参考结果比对。
 - 界面收敛后换流器的 $P_{\rm ac} + P_{\rm dc} + P_{\rm loss} = 0$（由构造保证，作为回归检查）。
 - 界面元件的 Jacobian 与中心差分一致（元件级单元测试）。
@@ -1043,12 +1045,12 @@ core/
 | 位置 | 内容 |
 |:--|:--|
 | `src/model/*`、`src/compile/*`、`src/linalg/*`、`src/solve/*`、`src/interface/*` 内联单测 | 声明维数、计划骨架、系数、静态 L0 分析、波形求值、符号/数值分解、$H_y$、三个器件的局部 Jacobian（中心差分）与 Newton 收敛 |
-| `src/world/invariants.rs` | 跨层不变量：两通道计划同构、跳空翻转、$\omega$ 只重建交流块、状态搬运（界面未知量与互感磁通）、空端子组并入元件所在簇、限幅告警、编译确定性 |
+| `src/world/invariants.rs` | 跨层不变量：两通道计划同构、跳空翻转、$\omega$ 只重建交流块、状态搬运（界面未知量、互感磁通、按端子搬运组电流）、空端子组并入元件所在簇、限幅告警、编译产物的逐字段确定性、元件声明违约（残差/源值条数不符）被拒、无未知量的界面源仍被求值 |
 | `tests/common/mod.rs` | 电路构造器（电阻/电容/单端口 RL/双绕组变压器）、按句柄读快照、稠密复数 MNA 参考求解器、容差断言 |
 | `tests/frequency.rs` | 参考频率与相位 |
 | `tests/elements.rs` | 每个内置变体的端到端行为 |
 | `tests/circuits.rs` | 真实电路：输配电链、换流器、解列孤岛 |
-| `tests/regression.rs` | 电阻网与独立稠密节点参考比对、零阻抗、规模冒烟 |
+| `tests/regression.rs` | 电阻网（均匀与随机阻值）与独立稠密节点参考比对、零阻抗、互感网络、规模冒烟 |
 | `tests/alloc_profile.rs` | 热路径分配剖析 |
 
 ### 参考频率与相位
@@ -1072,8 +1074,8 @@ core/
 | `MutualNetwork` | 单端口 RL 的阶跃响应与 AC 阻抗、直流俘获电流按 $L/R$ 衰减、零 $L_0$ 退化为电阻、双绕组变压器的变比/功率/铜损与稠密参考比对 |
 | `Source` | 双通道、交流 `Sine` 在 $f=\omega$ 与 $f\ne\omega$ 下的包络、直流的实正弦、`Step`/`Pwl` 在步末采样、`Complex` 在直流通道报诊断 |
 | `Generator` | $n=3$ 的对称性与相序、无阻抗并机的 `IdealVoltageSourceLoop`、直流通道内电势短路后定子 $LR$ 衰减、转矩限幅告警 |
-| `Vsc` | 单站定直流电压（预充初值）、无功给定、直流侧功率平衡 |
-| `Lcc` | 整流侧按 `i_d_ref` 定电流、触发角在界内、逆变侧定熄弧角与直流源内阻的功率平衡 |
+| `Vsc` | 单站定直流电压（预充初值）；整流/逆变两个方向都用独立量核对：交流侧取自电网支路电流的 $P$、$Q$，直流侧取 $U_{\rm dc}^2/R$；$P+P_{\rm loss}$ 覆盖损耗项；$P+U_{\rm dc}I_d+P_{\rm loss}=0$ |
+| `Lcc` | 整流侧按 `i_d_ref` 定电流、逆变侧定熄弧角（$\alpha=\pi-\gamma$）；两侧都用交流源支路电流独立核对 $P_{\rm ac},Q_{\rm ac}$，并检查 $Q_{\rm ac}=-|U_dI_d|\tan\varphi<0$ |
 
 ### 真实电路
 
@@ -1085,11 +1087,11 @@ core/
 
 - **半步采样**：源值在步末采样，第一步的离散阶跃响应比连续解滞后约半步。瞬态测试按此设定容差（$t=\tau$ 处约差 0.37%），或用更小的 $\Delta t$。
 - **频率估计偏差**：一步包络差分在幅值快速变化时有偏；起动测试因此把额定频率取在机组转速附近，或只要求 10% 级吻合，稳定后再要求 1% 级。
-- **VSC 直流母线预充**：$I_{\rm dc}=(P-P_{\rm loss})/U_{\rm dc}$ 在零电压处奇异，测试用 `InitialPlan` 的直流通道与节点电压把母线预充到参考附近；工程上换流站也是先充电再解锁。
+- **VSC 直流母线预充**：$z_{\rm dc}=(P-P_{\rm loss})/U_{\rm dc}$ 在零电压处奇异，测试用 `InitialPlan` 的直流通道与节点电压把母线预充到参考附近；工程上换流站也是先充电再解锁。测试参数取 $\beta=10^3$、$k_i=2\times10^3$，闭环在 1 s 内收敛，不需要长推进。
 - **无阻尼模式**：理想变压器与零电阻互感网络的磁通偏移不衰减，相量比对要么等暂态（或选合适的励磁电感），要么把功率平衡的容差留给这一分量；铜损必须计入功率平衡。
 - **参考解**：线性 AC 稳态用测试侧复数 MNA（逐节点比对）；一阶瞬态用解析解；更大的电路与 `doc/experiments/` 的 Python 参考对照。
 - **确定性与逐位比较**：逐位比较只用于同一编辑/推进序列（重放、状态搬运、存档续跑）；与解析/相量参考比较一律用相对容差。
-- 默认调试构建下整个测试集在亚秒级；长时仿真（LCC 1 s、VSC 4 s、输配电链 0.5 s）也直接跑，不设 `#[ignore]`，规模冒烟与分配剖析保留 `#[ignore]`。
+- 默认调试构建下整个测试集在亚秒级；长时仿真（LCC 1 s、VSC 1 s、输配电链 0.5 s）也直接跑，不设 `#[ignore]`，规模冒烟与分配剖析保留 `#[ignore]`。
 
 ### 覆盖缺口
 
@@ -1097,7 +1099,9 @@ core/
 - 两端 VSC 直流输电：两站都只有定直流电压环会争抢，需要功率/下垂控制模式，或一端用带内阻的直流源；当前只测单站。
 - 两端 LCC 直流输电：双端均为电压源型的直流方程在测试中不易预热，当前用「整流站 + 直流负载」与「逆变站 + 带内阻直流源」分开覆盖。
 - `Dynamic` 元件的 World 级行为（转发、事件替换、快照列）目前只有单元级覆盖。
-- 全局逐步 KCL 断言目前由集成测试的参考解与功率平衡覆盖，未放进热路径。
+- 逐块 KCL 断言只在 debug 构建里做（见「不变量与测试」），release 由集成测试的参考解与功率平衡覆盖。
+- $n=1$ 与 $n=3$ 的轨迹逐位一致、统一前后逐位一致、$H_y$ 的复源+复测量与复数域参考比对目前没有独立用例；$H_y$ 由元件级中心差分 Jacobian 与 VSC/LCC 的 Newton 收敛用例间接覆盖。
+- 按块重编号的性能承诺（结构级只重做受影响的块、复用未变簇的符号分解）尚未实现，见 `issues.md` CORE-013；界面 Newton 的热路径零分配见 CORE-014。
 
 ## 扩展点
 

@@ -136,8 +136,18 @@ impl World {
     /// netlist is loaded or built by editing.
     pub fn new(config: Config) -> World {
         let netlist = Netlist::new();
-        let compiled = compile::compile(&netlist, [false, false], 0)
-            .expect("the empty netlist always compiles");
+        // The empty netlist always compiles; fall back to the explicit empty
+        // product instead of panicking if that invariant ever regresses.
+        let compiled = match compile::compile(&netlist, [false, false], 0) {
+            Ok(compiled) => compiled,
+            Err(diagnostics) => {
+                debug_assert!(
+                    false,
+                    "the empty netlist failed to compile: {diagnostics:?}"
+                );
+                Compiled::empty(0, 0)
+            }
+        };
         let state = State::blank(&compiled, &config, 0);
         World {
             netlist,
@@ -162,8 +172,18 @@ impl World {
     }
 
     /// Structural check of an external netlist, without creating a world.
+    ///
+    /// Uses the empty initial-value plan. Pass the configuration's channel
+    /// flags to [`World::check_with`] to check exactly the blocks `load` will
+    /// build.
     pub fn check(netlist: &Netlist) -> Diagnostics {
         compile::check(netlist)
+    }
+
+    /// Structural check with the initial-value plan's channel flags, matching
+    /// the block-skip decision `load` would take for the same netlist.
+    pub fn check_with(netlist: &Netlist, init_channels: compile::InitChannels) -> Diagnostics {
+        compile::check_with(netlist, init_channels)
     }
 
     /// Configuration.
@@ -182,20 +202,18 @@ impl World {
         if has_error(&config_diagnostics) {
             return Err(config_diagnostics);
         }
+        let version = self.numbering_version.wrapping_add(1);
         let compiled = compile::compile(
             &netlist,
             self.config.init.channels,
             self.topo_epoch.wrapping_add(1),
-        )?;
+        )?
+        .with_numbering_version(version);
         let plan_diagnostics = crate::run::validate_initial_plan(&compiled, &self.config.init);
         if has_error(&plan_diagnostics) {
             return Err(plan_diagnostics);
         }
-        let state = State::new(
-            &compiled,
-            &self.config,
-            self.numbering_version.wrapping_add(1),
-        )?;
+        let state = State::new(&compiled, &self.config, version)?;
         let info = ModelInfo {
             topo_epoch: self.topo_epoch.wrapping_add(1),
             nodes: occupied_nodes(&netlist),
@@ -206,7 +224,7 @@ impl World {
         self.netlist = netlist;
         self.events.clear();
         self.topo_epoch = self.topo_epoch.wrapping_add(1);
-        self.numbering_version = self.numbering_version.wrapping_add(1);
+        self.numbering_version = version;
         self.dirty = DirtyLevel::None;
         self.edits_pending = false;
         self.workspace = RunWorkspace::new(&compiled);
@@ -234,15 +252,27 @@ impl World {
     }
 
     /// Resets the simulation state and the event table.
-    pub fn reset(&mut self) {
-        self.state
-            .reset(
-                &self.compiled,
-                &self.config,
-                self.numbering_version.wrapping_add(1),
-            )
-            .ok();
-        self.numbering_version = self.numbering_version.wrapping_add(1);
+    ///
+    /// The initial-value plan is validated *before* anything is applied, so an
+    /// invalid plan leaves the world untouched. Returns `EditsPending` while
+    /// edits are pending, like every other state-changing entry point.
+    pub fn reset(&mut self) -> Result<(), Diagnostics> {
+        self.ensure_not_editing()?;
+        let config_diagnostics = self.config.validate();
+        if has_error(&config_diagnostics) {
+            return Err(config_diagnostics);
+        }
+        let version = self.numbering_version.wrapping_add(1);
+        // Reset a clone and only swap it in on success, so a failure cannot
+        // leave a half-reset state. The plan is validated leniently, exactly
+        // like `finish_edits`: an entry whose target was deleted by a later
+        // edit is skipped, while non-finite values and undeclared channels
+        // still fail.
+        let mut state = self.state.clone();
+        state.reset(&self.compiled, &self.config, version)?;
+        self.state = state;
+        self.numbering_version = version;
+        self.compiled.numbering_version = version;
         self.events.clear();
         self.state.event_cursor = 0;
         self.numeric = None;
@@ -252,6 +282,7 @@ impl World {
         self.implicit_until = self.state.t;
         self.next_omega_update = self.state.t + self.config.omega_update_interval;
         self.pending_warnings.clear();
+        Ok(())
     }
 
     /// Read-only layout.
@@ -336,6 +367,22 @@ impl World {
         }
     }
 
+    /// Rejects a state whose numbering does not match the compiled product.
+    ///
+    /// The state may only be advanced against the numbering it was created
+    /// for; carrying `x`/`u` into another numbering would silently reinterpret
+    /// slots.
+    pub(crate) fn ensure_numbering(&self) -> Result<(), Diagnostics> {
+        if self.state.numbering_version != self.compiled.numbering_version {
+            Err(vec![Diagnostic::error(Code::StateVersionMismatch)
+                .with_message(
+                    "state and compiled numbering versions differ",
+                )])
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn mark_dirty(&mut self, level: DirtyLevel) {
         self.dirty = self.dirty.max(level);
         self.edits_pending = true;
@@ -363,6 +410,7 @@ impl World {
 
     /// Ensures the numeric product exists for the current state.
     pub(crate) fn ensure_numeric(&mut self) -> Result<(), Diagnostics> {
+        self.ensure_numbering()?;
         let build = BuildCtx {
             dt: self.state.dt,
             scheme: self.state.scheme,
@@ -491,6 +539,16 @@ impl World {
         self.snapshot_dirty = true;
     }
 
+    /// Marks both the snapshot view and its element-column buffer stale.
+    ///
+    /// Edits can change parameters that `outputs` reads (for example a
+    /// converter's reactive set point), so a commit outside a step must
+    /// recompute the columns, not only re-copy them.
+    pub(crate) fn mark_snapshot_stale(&mut self) {
+        self.snapshot_dirty = true;
+        self.state.columns_dirty = true;
+    }
+
     pub(crate) fn resize_products(&mut self) {
         self.workspace = RunWorkspace::new(&self.compiled);
         self.snapshot = Snapshot::new(&self.compiled);
@@ -574,6 +632,7 @@ mod tests {
     use super::*;
     use crate::config::{InitTarget, InitialPlan, InitialValue, Segment};
     use crate::ids::NodeId;
+    use crate::linalg::Mat;
     use crate::model::{ElementData, Generator, Waveform};
     use crate::scheme::Scheme;
 
@@ -701,6 +760,8 @@ mod tests {
             .unwrap();
         let report = world.finish_edits().expect("commits");
         assert_eq!(report.level, DirtyLevel::Rhs);
+        assert_eq!(report.topo_epoch, epoch + 1, "an RHS edit keeps the epoch");
+        assert!(!report.structure_changed);
     }
 
     #[test]
@@ -815,12 +876,343 @@ mod tests {
         let mut world = World::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
-        world.reset();
+        world.reset().expect("reset");
         assert_eq!(world.state().t, 0.0);
         assert_eq!(world.state().step_count, 0);
         assert!((node_value(&mut world, NodeId::new(2)) - 1.0).abs() < 1e-12);
         world.advance_for(0.1).unwrap();
         assert!((node_value(&mut world, NodeId::new(2)) - 20.0 / 21.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn advancing_with_a_mismatched_numbering_is_rejected() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        world.advance_for(0.1).unwrap();
+        let t = world.state().t;
+        let steps = world.state().step_count;
+        // Simulate a state carried over from another numbering (the import /
+        // carry-over path that has no structural check of its own).
+        let version = world.compiled_ref().numbering_version;
+        world.state_mut().numbering_version = version.wrapping_add(1);
+
+        let error = world.advance_for(0.1).expect_err("mismatch is rejected");
+        assert_eq!(error[0].code, Code::StateVersionMismatch);
+        assert_eq!(world.state().t, t);
+        assert_eq!(world.state().step_count, steps);
+
+        let error = world.step().expect_err("mismatch is rejected");
+        assert_eq!(error[0].code, Code::StateVersionMismatch);
+        assert_eq!(world.state().t, t);
+    }
+
+    #[test]
+    fn reset_rejects_an_invalid_plan_and_keeps_the_state() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        world.advance_for(0.2).unwrap();
+        let t = world.state().t;
+        let steps = world.state().step_count;
+        let version = world.state_ref().numbering_version;
+        let value = node_value(&mut world, NodeId::new(2));
+
+        let mut config = world.config_ref().clone();
+        config.init.values[0].value = f64::NAN;
+        world.replace_config(config);
+        let error = world.reset().expect_err("invalid plan");
+        assert!(error.iter().any(|item| item.code == Code::ParamNonFinite));
+        // Nothing was applied: the state keeps running from where it was.
+        assert_eq!(world.state().t, t);
+        assert_eq!(world.state().step_count, steps);
+        assert_eq!(world.state_ref().numbering_version, version);
+        assert_eq!(node_value(&mut world, NodeId::new(2)), value);
+    }
+
+    #[test]
+    fn reset_is_gated_while_edits_are_pending() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        world
+            .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
+            .unwrap();
+        let error = world.reset().expect_err("gated");
+        assert_eq!(error[0].code, Code::EditsPending);
+        world.finish_edits().unwrap();
+        world.reset().expect("reset after the commit");
+    }
+
+    fn vsc_world(q_ref: f64) -> (World, crate::ids::ElementId) {
+        let mut netlist = Netlist::new();
+        let g = netlist.add_node();
+        netlist.set_preferred_reference(g, true).unwrap();
+        let ac_bus = netlist.add_node();
+        let dc_bus = netlist.add_node();
+        let grid = netlist.add_element(ElementData::voltage_source(
+            None,
+            Some(Waveform::Const(1000.0)),
+        ));
+        netlist.connect(grid, 0, ac_bus).unwrap();
+        netlist.connect(grid, 1, g).unwrap();
+        let vsc = netlist.add_element(ElementData::vsc(crate::model::Vsc {
+            n: 1,
+            beta: 1.0e3,
+            k_i: 2.0e3,
+            tau_i: 2.0e-3,
+            p_max: 1.0e6,
+            i_max: 1.0e3,
+            p_loss: 0.0,
+            u_dc_ref: 1000.0,
+            q_ref,
+            k_aw: 1.0,
+        }));
+        netlist.connect(vsc, 0, ac_bus).unwrap();
+        netlist.connect(vsc, 1, g).unwrap();
+        netlist.connect(vsc, 2, dc_bus).unwrap();
+        netlist.connect(vsc, 3, g).unwrap();
+        let capacitor = netlist.add_element(ElementData::capacitor(0.01));
+        netlist.connect(capacitor, 0, dc_bus).unwrap();
+        netlist.connect(capacitor, 1, g).unwrap();
+        let load = netlist.add_element(ElementData::resistor(1000.0));
+        netlist.connect(load, 0, dc_bus).unwrap();
+        netlist.connect(load, 1, g).unwrap();
+        let config = Config {
+            step_levels: vec![2e-4],
+            omega_update_interval: 1.0e9,
+            init: InitialPlan {
+                channels: [true, false],
+                values: vec![InitialValue {
+                    channel: Some(crate::model::Channel::Dc),
+                    target: InitTarget::Node(dc_bus),
+                    segment: Segment::NodeVoltage,
+                    index: 0,
+                    value: 1000.0,
+                }],
+            },
+            ..test_config()
+        };
+        let mut world = World::new(config);
+        world.load(netlist).unwrap();
+        (world, vsc)
+    }
+
+    fn column_value(world: &mut World, element: crate::ids::ElementId, offset: usize) -> f64 {
+        let start = world.layout().unwrap().elements[element.index as usize]
+            .as_ref()
+            .unwrap()
+            .columns
+            .as_ref()
+            .unwrap()
+            .start as usize;
+        world.snapshot().unwrap().columns[start + offset]
+    }
+
+    #[test]
+    fn a_committed_edit_recomputes_the_snapshot_columns() {
+        let (mut world, vsc) = vsc_world(0.0);
+        world.advance_for(0.2).unwrap();
+        assert_eq!(column_value(&mut world, vsc, 1), 0.0, "Q echoes q_ref");
+
+        // Interface-only edit: nothing in `K`/`C` changes, but the `Q` column
+        // must reflect the new set point immediately, without a step.
+        let mut data = world
+            .netlist()
+            .elements
+            .get(vsc.index)
+            .unwrap()
+            .data
+            .clone();
+        if let ElementData::Vsc(ref mut vsc) = data {
+            vsc.q_ref = 500.0;
+        }
+        world.modify_element(vsc, data).unwrap();
+        let report = world.finish_edits().unwrap();
+        assert_eq!(report.level, DirtyLevel::None);
+        assert_eq!(column_value(&mut world, vsc, 1), 500.0);
+    }
+
+    #[test]
+    fn mutual_network_parameters_are_graded_numerically_and_structurally() {
+        let mut world = World::new(test_config());
+        let g = world.add_node();
+        world.set_preferred_reference(g, true).unwrap();
+        let p = world.add_node();
+        let s = world.add_node();
+        let full = Mat::from_rows(&[&[1.0, 0.5], &[0.5, 1.0]]).unwrap();
+        let element = world
+            .add_element(ElementData::mutual_network(
+                vec![0.1, 0.1],
+                1.0,
+                full.clone(),
+            ))
+            .unwrap();
+        world.connect(element, 0, p).unwrap();
+        world.connect(element, 1, g).unwrap();
+        world.connect(element, 2, s).unwrap();
+        world.connect(element, 3, g).unwrap();
+        let report = world.finish_edits().unwrap();
+        assert_eq!(report.level, DirtyLevel::Structure);
+        let epoch = report.topo_epoch;
+
+        // Scaling `l0` changes only the coefficients.
+        world
+            .modify_element(
+                element,
+                ElementData::mutual_network(vec![0.1, 0.1], 2.0, full.clone()),
+            )
+            .unwrap();
+        let report = world.finish_edits().unwrap();
+        assert_eq!(report.level, DirtyLevel::Numeric);
+        assert_eq!(report.topo_epoch, epoch);
+
+        // A rank change adds an extra unknown: the declaration changes.
+        let rank_one = Mat::from_rows(&[&[1.0, 1.0], &[1.0, 1.0]]).unwrap();
+        world
+            .modify_element(
+                element,
+                ElementData::mutual_network(vec![0.1, 0.1], 2.0, rank_one),
+            )
+            .unwrap();
+        let report = world.finish_edits().unwrap();
+        assert_eq!(report.level, DirtyLevel::Structure);
+        assert!(report.structure_changed);
+        assert_eq!(report.topo_epoch, epoch + 1);
+    }
+
+    #[test]
+    fn failed_load_and_failed_commit_are_transactional() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        let epoch = world.state().topo_epoch;
+        let before = format!("{:?}", world.netlist().elements.get(1).unwrap().data);
+
+        // A netlist with two ideal sources in parallel fails the structural loop
+        // check; the world keeps its netlist and epoch.
+        let mut bad = Netlist::new();
+        let g = bad.add_node();
+        bad.set_preferred_reference(g, true).unwrap();
+        let a = bad.add_node();
+        for value in [1.0, 2.0] {
+            let source = bad.add_element(ElementData::voltage_source(
+                Some(Waveform::Const(value)),
+                None,
+            ));
+            bad.connect(source, 0, a).unwrap();
+            bad.connect(source, 1, g).unwrap();
+        }
+        let error = world.load(bad).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::IdealVoltageSourceLoop));
+        assert_eq!(world.state().topo_epoch, epoch);
+        assert_eq!(
+            before,
+            format!("{:?}", world.netlist().elements.get(1).unwrap().data)
+        );
+
+        // A failing structural commit leaves the product and the epoch alone.
+        let bad_element = world.add_element(ElementData::resistor(-1.0)).unwrap();
+        let error = world.finish_edits().unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::ParamOutOfRange));
+        assert_eq!(world.state().topo_epoch, epoch);
+        assert!(world.state().edits_pending);
+
+        // Dropping the bad element commits normally.
+        world.remove_element(bad_element).unwrap();
+        let report = world.finish_edits().unwrap();
+        assert!(report.structure_changed);
+        assert_eq!(report.topo_epoch, epoch + 1);
+    }
+
+    #[test]
+    fn load_clears_the_event_table() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        world
+            .set_events(vec![Event {
+                time: 1.0,
+                element: crate::ids::ElementId::new(0),
+                data: ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
+            }])
+            .unwrap();
+        assert_eq!(world.next_event_time(), Some(1.0));
+        world.load(rc_netlist()).unwrap();
+        assert_eq!(world.next_event_time(), None);
+    }
+
+    #[test]
+    fn deleting_an_element_drops_its_event_with_a_warning() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        let resistor = crate::ids::ElementId::new(1);
+        world
+            .set_events(vec![Event {
+                time: 1.0,
+                element: resistor,
+                data: ElementData::resistor(2.0),
+            }])
+            .unwrap();
+        world.remove_element(resistor).unwrap();
+        world.finish_edits().unwrap();
+        assert_eq!(world.next_event_time(), None);
+        assert!(world
+            .snapshot()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|warning| warning.code == Code::EventDropped));
+    }
+
+    #[test]
+    fn compact_remaps_the_event_table() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        // Leaving a hole in front of the resistor makes `compact` renumber it.
+        world.remove_element(crate::ids::ElementId::new(0)).unwrap();
+        world.finish_edits().unwrap();
+        let resistor = crate::ids::ElementId::new(1);
+        world
+            .set_events(vec![Event {
+                time: 1.0,
+                element: resistor,
+                data: ElementData::resistor(2.0),
+            }])
+            .unwrap();
+        let remap = world.compact().unwrap();
+        let moved = remap.element(1).expect("the resistor survives");
+        assert_eq!(moved, crate::ids::ElementId::new(0));
+        assert_eq!(
+            world.events_ref()[0].element,
+            crate::ids::ElementId::new(0),
+            "the event follows the remapped handle"
+        );
+        assert_eq!(world.next_event_time(), Some(1.0));
+    }
+
+    #[test]
+    fn check_with_matches_load_on_the_skipped_blocks() {
+        let mut netlist = rc_netlist();
+        // A floating capacitor island has no source and no measurement, so its
+        // DC block is skipped unless the initial-value plan declares the
+        // channel. `World::check` alone would take the empty plan.
+        let a = netlist.add_node();
+        let b = netlist.add_node();
+        let floating = netlist.add_element(ElementData::capacitor(1.0));
+        netlist.connect(floating, 0, a).unwrap();
+        netlist.connect(floating, 1, b).unwrap();
+
+        let plain = compile::compile(&netlist, [false, false], 0).unwrap();
+        let declared = compile::compile(&netlist, [true, false], 0).unwrap();
+        assert_eq!(declared.skipped_blocks + 1, plain.skipped_blocks);
+
+        assert!(World::check(&netlist).is_empty());
+        assert!(World::check_with(&netlist, [true, false]).is_empty());
+
+        let mut world = World::new(rc_config());
+        let info = world.load(netlist).unwrap();
+        assert_eq!(info.skipped_blocks, declared.skipped_blocks);
+        assert_eq!(info.blocks as usize, declared.blocks.len());
     }
 
     #[test]

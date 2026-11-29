@@ -24,6 +24,7 @@ use super::spec::{
     Coefficients, ColumnCode, ColumnSpec, ElementPlan, ElementSpec, ParamMeta, PlanTerm, StampCtx,
     TerminalSpec, Unit, VarRef, VoltageEdge, MAX_MUTUAL_PORTS, MAX_TERMINALS,
 };
+use super::Channel;
 
 /// Resistance–mutual network.
 ///
@@ -181,8 +182,10 @@ pub(crate) fn mutual_fill_spec(network: &MutualNetwork, spec: &mut ElementSpec) 
     }
     spec.extra_unknowns = network.extra_unknowns();
     for _ in 0..network.extra_unknowns() {
+        // The state is complex on the AC channel, so the column is declared
+        // complex (two slots) and the DC channel leaves the imaginary part 0.
         spec.snapshot
-            .push(ColumnSpec::real(ColumnCode::Flux, Unit::Weber));
+            .push(ColumnSpec::complex(ColumnCode::Flux, Unit::Weber));
     }
 }
 
@@ -421,10 +424,29 @@ fn port_of_voltage(terminal: u32) -> (usize, f64) {
 }
 
 /// Flux column values: the element's extra unknowns, in declaration order.
-pub(crate) fn mutual_outputs(network: &MutualNetwork, x: &[f64], out: &mut [f64]) {
-    let ports = network.ports();
-    for k in 0..network.extra_unknowns() {
-        out[k as usize] = x[ports as usize + k as usize];
+///
+/// The flux is a complex state on the AC channel, so `x` there holds every
+/// complex group current and extra unknown as adjacent re/im slots; the
+/// declared `Flux` column is complex and occupies two slots on both channels
+/// (the imaginary part is zero on the DC channel).
+pub(crate) fn mutual_outputs(
+    network: &MutualNetwork,
+    channel: Channel,
+    x: &[f64],
+    out: &mut [f64],
+) {
+    let ports = network.ports() as usize;
+    let extra = network.extra_unknowns() as usize;
+    for k in 0..extra {
+        let (re, im) = match channel {
+            Channel::Dc => (x.get(ports + k).copied().unwrap_or(0.0), 0.0),
+            Channel::Ac => (
+                x.get(2 * ports + 2 * k).copied().unwrap_or(0.0),
+                x.get(2 * ports + 2 * k + 1).copied().unwrap_or(0.0),
+            ),
+        };
+        out[2 * k] = re;
+        out[2 * k + 1] = im;
     }
 }
 
@@ -672,5 +694,33 @@ mod tests {
         mutual_plan(&network, &mut plan);
         assert_eq!(plan.rows, 0);
         let _ = SourceColumn::data(0, 1.0);
+    }
+
+    #[test]
+    fn flux_column_reads_the_extra_unknown_on_both_channels() {
+        // `L0 = N N^T` with `N = (1, 2)`: rank 1, so the flux is an extra
+        // unknown after the two group currents.
+        let l0m = Mat::from_rows(&[&[1.0, 2.0], &[2.0, 4.0]]).unwrap();
+        let network = MutualNetwork::new(vec![0.0, 0.0], 1.0, l0m);
+        assert_eq!(network.extra_unknowns(), 1);
+
+        // DC: `x = [group currents..., extra unknowns...]`.
+        let dc_x = [1.5, -0.5, 7.25];
+        let mut out = [0.0; 2];
+        mutual_outputs(&network, Channel::Dc, &dc_x, &mut out);
+        assert_eq!(out, [7.25, 0.0]);
+
+        // AC: every complex slot is an adjacent re/im pair, so the extra
+        // unknown sits at `2*ports + 2*k`, not at `ports + k`.
+        let ac_x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut out = [0.0; 2];
+        mutual_outputs(&network, Channel::Ac, &ac_x, &mut out);
+        assert_eq!(out, [5.0, 6.0]);
+
+        // The declaration is a complex column (two snapshot slots).
+        let mut spec = ElementSpec::new();
+        mutual_fill_spec(&network, &mut spec);
+        assert_eq!(spec.snapshot.len(), 1);
+        assert_eq!(spec.snapshot_slots(), 2);
     }
 }

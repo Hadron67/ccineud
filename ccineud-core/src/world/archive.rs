@@ -12,7 +12,7 @@
 //! instead of writing a bad blob.
 
 use crate::config::{Config, HMode, InitTarget, Segment};
-use crate::diag::{Code, Diagnostic, Diagnostics};
+use crate::diag::{Code, Diagnostic, Diagnostics, Severity};
 use crate::field::Complex64;
 use crate::ids::{ElementId, Entry, NodeId, Slab};
 use crate::linalg::Mat;
@@ -41,7 +41,7 @@ impl StateBlob {
     }
 }
 
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 
 impl World {
     /// Exports the archive blob.
@@ -58,7 +58,12 @@ impl World {
         writer.bytes(&digest);
         writer.bytes(&netlist_bytes.bytes);
         encode_events(&self.events, &mut writer).map_err(encoding_error)?;
-        encode_state(&self.state, &mut writer);
+        encode_state(
+            &self.state,
+            self.next_omega_update(),
+            self.implicit_until(),
+            &mut writer,
+        );
         Ok(StateBlob {
             bytes: writer.bytes,
         })
@@ -97,7 +102,7 @@ impl World {
         }
 
         let events = decode_events(&mut reader).map_err(encoding_error)?;
-        let decoded_state = decode_state(&mut reader).map_err(encoding_error)?;
+        let decoded = decode_state(&mut reader).map_err(encoding_error)?;
         if !reader.at_end() {
             return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
                 .with_message("trailing bytes in the archive blob")]);
@@ -127,7 +132,7 @@ impl World {
 
         // Restore the state; every vector must match the compiled layout.
         let compiled = self.compiled_ref();
-        let mut state = decoded_state;
+        let mut state = decoded.state;
         if state.x_dc.len() != compiled.x_len(crate::model::Channel::Dc) as usize
             || state.x_ac.len() != compiled.x_len(crate::model::Channel::Ac) as usize
             || state.u.len() != compiled.layout.n_u as usize
@@ -143,10 +148,19 @@ impl World {
         if state.event_cursor > events.len() {
             return Err(vec![Diagnostic::error(Code::StateVersionMismatch)]);
         }
+        if !decoded.next_omega_update.is_finite() || !decoded.implicit_until.is_finite() {
+            return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
+                .with_message("archive schedule is not finite")]);
+        }
         state.numbering_version = self.numbering_version();
         state.columns_dirty = true;
         *self.state_mut() = state;
         *self.events_mut() = events;
+        // The frequency-update schedule and the implicit-Euler window are part
+        // of the run trajectory: restoring them keeps "resume" bit-identical
+        // to an uninterrupted run.
+        self.set_next_omega_update(decoded.next_omega_update);
+        self.set_implicit_until(decoded.implicit_until);
         self.set_snapshot_dirty();
         self.set_dirty(super::DirtyLevel::None);
         Ok(())
@@ -165,7 +179,12 @@ fn encoding_error(code: Code) -> Diagnostics {
 // State encoding
 // ---------------------------------------------------------------------------
 
-fn encode_state(state: &crate::run::State, writer: &mut Writer) {
+fn encode_state(
+    state: &crate::run::State,
+    next_omega_update: f64,
+    implicit_until: f64,
+    writer: &mut Writer,
+) {
     writer.f64(state.t);
     writer.f64(state.phi);
     writer.f64(state.omega);
@@ -190,9 +209,21 @@ fn encode_state(state: &crate::run::State, writer: &mut Writer) {
     encode_f64_slice(&state.y, writer);
     encode_f64_slice(&state.y_prev, writer);
     encode_f64_slice(&state.columns, writer);
+    // Run-schedule state (`State` itself does not own these two fields).
+    writer.f64(next_omega_update);
+    writer.f64(implicit_until);
+    // Warnings of the last accepted step.
+    encode_diagnostics(&state.warnings, writer);
 }
 
-fn decode_state(reader: &mut Reader<'_>) -> Result<crate::run::State, Code> {
+/// A decoded state plus the two schedule fields owned by the `World`.
+struct DecodedState {
+    state: crate::run::State,
+    next_omega_update: f64,
+    implicit_until: f64,
+}
+
+fn decode_state(reader: &mut Reader<'_>) -> Result<DecodedState, Code> {
     let t = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
     let phi = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
     let omega = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
@@ -214,28 +245,108 @@ fn decode_state(reader: &mut Reader<'_>) -> Result<crate::run::State, Code> {
         let im = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
         x_ac.push(Complex64::new(re, im));
     }
-    Ok(crate::run::State {
-        x_dc,
-        x_ac,
-        u: decode_f64_slice(reader)?,
-        u_prev: decode_f64_slice(reader)?,
-        z: decode_f64_slice(reader)?,
-        y: decode_f64_slice(reader)?,
-        y_prev: decode_f64_slice(reader)?,
-        columns: decode_f64_slice(reader)?,
-        t,
-        phi,
-        omega,
-        dt,
-        scheme,
-        step_count,
-        rejected_steps,
-        refactorizations,
-        numbering_version: 0,
-        columns_dirty: true,
-        warnings: Vec::new(),
-        event_cursor,
+    let u = decode_f64_slice(reader)?;
+    let u_prev = decode_f64_slice(reader)?;
+    let z = decode_f64_slice(reader)?;
+    let y = decode_f64_slice(reader)?;
+    let y_prev = decode_f64_slice(reader)?;
+    let columns = decode_f64_slice(reader)?;
+    let next_omega_update = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+    let implicit_until = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+    let warnings = decode_diagnostics(reader)?;
+    Ok(DecodedState {
+        state: crate::run::State {
+            x_dc,
+            x_ac,
+            u,
+            u_prev,
+            z,
+            y,
+            y_prev,
+            columns,
+            t,
+            phi,
+            omega,
+            dt,
+            scheme,
+            step_count,
+            rejected_steps,
+            refactorizations,
+            numbering_version: 0,
+            columns_dirty: true,
+            warnings,
+            event_cursor,
+        },
+        next_omega_update,
+        implicit_until,
     })
+}
+
+fn encode_diagnostics(items: &[Diagnostic], writer: &mut Writer) {
+    writer.u32(items.len() as u32);
+    for item in items {
+        writer.u8(item.severity as u8);
+        writer.u16(item.code.as_u16());
+        writer.u32(item.nodes.len() as u32);
+        for node in &item.nodes {
+            writer.u32(node.index);
+        }
+        writer.u32(item.elements.len() as u32);
+        for element in &item.elements {
+            writer.u32(element.index);
+        }
+        writer.u32(item.message.len() as u32);
+        writer.bytes(item.message.as_bytes());
+    }
+}
+
+fn decode_diagnostics(reader: &mut Reader<'_>) -> Result<Vec<Diagnostic>, Code> {
+    let count = reader.u32().ok_or(Code::StateEncodingUnsupported)? as usize;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let severity = severity_from_u8(reader.u8().ok_or(Code::StateEncodingUnsupported)?)?;
+        let code = Code::from_u16(reader.u16().ok_or(Code::StateEncodingUnsupported)?)
+            .ok_or(Code::StateEncodingUnsupported)?;
+        let node_count = reader.u32().ok_or(Code::StateEncodingUnsupported)? as usize;
+        let mut nodes = Vec::with_capacity(node_count);
+        for _ in 0..node_count {
+            nodes.push(crate::ids::NodeId::new(
+                reader.u32().ok_or(Code::StateEncodingUnsupported)?,
+            ));
+        }
+        let element_count = reader.u32().ok_or(Code::StateEncodingUnsupported)? as usize;
+        let mut elements = Vec::with_capacity(element_count);
+        for _ in 0..element_count {
+            elements.push(crate::ids::ElementId::new(
+                reader.u32().ok_or(Code::StateEncodingUnsupported)?,
+            ));
+        }
+        let message_len = reader.u32().ok_or(Code::StateEncodingUnsupported)? as usize;
+        let message = core::str::from_utf8(
+            reader
+                .take(message_len)
+                .ok_or(Code::StateEncodingUnsupported)?,
+        )
+        .map_err(|_| Code::StateEncodingUnsupported)?
+        .to_string();
+        items.push(Diagnostic {
+            severity,
+            code,
+            nodes,
+            elements,
+            message,
+        });
+    }
+    Ok(items)
+}
+
+fn severity_from_u8(value: u8) -> Result<Severity, Code> {
+    match value {
+        0 => Ok(Severity::Error),
+        1 => Ok(Severity::Warning),
+        2 => Ok(Severity::Info),
+        _ => Err(Code::StateEncodingUnsupported),
+    }
 }
 
 fn encode_f64_slice(values: &[f64], writer: &mut Writer) {
@@ -767,6 +878,10 @@ impl Writer {
         self.u8(u8::from(value));
     }
 
+    fn u16(&mut self, value: u16) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
     fn u32(&mut self, value: u32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
@@ -811,6 +926,11 @@ impl<'a> Reader<'a> {
 
     fn bool(&mut self) -> Option<bool> {
         Some(self.u8()? != 0)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let bytes: [u8; 2] = self.take(2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(bytes))
     }
 
     fn u32(&mut self) -> Option<u32> {
@@ -910,6 +1030,138 @@ mod tests {
 
         world.advance_for(0.1).unwrap();
         imported.advance_for(0.1).unwrap();
+        assert_eq!(
+            node_value(&mut world, NodeId::new(2)).to_bits(),
+            node_value(&mut imported, NodeId::new(2)).to_bits()
+        );
+    }
+
+    fn vsc_netlist() -> Netlist {
+        let mut netlist = Netlist::new();
+        let g = netlist.add_node();
+        netlist.set_preferred_reference(g, true).unwrap();
+        let ac_bus = netlist.add_node();
+        let dc_bus = netlist.add_node();
+        let grid = netlist.add_element(ElementData::voltage_source(
+            None,
+            Some(Waveform::Const(1000.0)),
+        ));
+        netlist.connect(grid, 0, ac_bus).unwrap();
+        netlist.connect(grid, 1, g).unwrap();
+        let vsc = netlist.add_element(ElementData::vsc(Vsc {
+            n: 1,
+            beta: 1.0e3,
+            k_i: 2.0e3,
+            tau_i: 2.0e-3,
+            p_max: 1.0e6,
+            i_max: 1.0e3,
+            p_loss: 0.0,
+            u_dc_ref: 1000.0,
+            q_ref: 0.0,
+            k_aw: 1.0,
+        }));
+        netlist.connect(vsc, 0, ac_bus).unwrap();
+        netlist.connect(vsc, 1, g).unwrap();
+        netlist.connect(vsc, 2, dc_bus).unwrap();
+        netlist.connect(vsc, 3, g).unwrap();
+        let capacitor = netlist.add_element(ElementData::capacitor(0.01));
+        netlist.connect(capacitor, 0, dc_bus).unwrap();
+        netlist.connect(capacitor, 1, g).unwrap();
+        let load = netlist.add_element(ElementData::resistor(1000.0));
+        netlist.connect(load, 0, dc_bus).unwrap();
+        netlist.connect(load, 1, g).unwrap();
+        netlist
+    }
+
+    fn vsc_config() -> Config {
+        Config {
+            step_levels: vec![2e-4],
+            omega_update_interval: 1.0e9,
+            init: InitialPlan {
+                channels: [true, false],
+                values: vec![InitialValue {
+                    channel: Some(crate::model::Channel::Dc),
+                    target: InitTarget::Node(NodeId::new(2)),
+                    segment: Segment::NodeVoltage,
+                    index: 0,
+                    value: 1000.0,
+                }],
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn archive_round_trips_the_schedule_and_the_warnings() {
+        let vsc = ElementId::new(1);
+        let mut pressed = vsc_netlist().elements.get(vsc.index).unwrap().data.clone();
+        if let ElementData::Vsc(ref mut data) = pressed {
+            data.u_dc_ref = 1.0e6;
+        }
+
+        let build = || {
+            let mut world = World::new(vsc_config());
+            world.load(vsc_netlist()).unwrap();
+            world.modify_element(vsc, pressed.clone()).unwrap();
+            world.finish_edits().unwrap();
+            world
+        };
+        let mut world = build();
+        world.advance_for(4e-4).unwrap();
+        let warnings = world.snapshot().unwrap().warnings.clone();
+        assert!(
+            warnings
+                .iter()
+                .any(|diagnostic| diagnostic.code == Code::LimitSaturated),
+            "the DC-voltage loop must be pinned: {warnings:?}"
+        );
+        let next_omega_update = world.next_omega_update();
+        let implicit_until = world.implicit_until();
+        let blob = world.export_state().expect("exports");
+
+        let mut imported = build();
+        imported.import_state(blob).expect("imports");
+        assert_eq!(imported.next_omega_update(), next_omega_update);
+        assert_eq!(imported.implicit_until(), implicit_until);
+        assert_eq!(imported.snapshot().unwrap().warnings, warnings);
+    }
+
+    #[test]
+    fn resume_inside_the_implicit_window_matches_an_uninterrupted_run() {
+        let source = ElementId::new(0);
+        let mut world = World::new(config());
+        world.load(netlist()).unwrap();
+        world
+            .set_events(vec![Event {
+                time: 0.05,
+                element: source,
+                data: ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
+            }])
+            .unwrap();
+        // Past the event, still inside the implicit-Euler window.
+        world.advance_for(0.06).unwrap();
+        assert!(world.state().t < world.implicit_until());
+        let blob = world.export_state().expect("exports");
+
+        // The digest binds the *current* netlist, which the applied event has
+        // already replaced; rebuild a world whose netlist carries the new data.
+        let mut after = netlist();
+        after
+            .replace_element_data(
+                source,
+                ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
+            )
+            .unwrap();
+        let mut imported = World::new(config());
+        imported.load(after).unwrap();
+        imported.import_state(blob).expect("imports");
+        assert_eq!(imported.implicit_until(), world.implicit_until());
+        assert_eq!(imported.next_omega_update(), world.next_omega_update());
+
+        world.advance_for(0.1).unwrap();
+        imported.advance_for(0.1).unwrap();
+        assert_eq!(world.state().t.to_bits(), imported.state().t.to_bits());
+        assert_eq!(world.state().phi.to_bits(), imported.state().phi.to_bits());
         assert_eq!(
             node_value(&mut world, NodeId::new(2)).to_bits(),
             node_value(&mut imported, NodeId::new(2)).to_bits()

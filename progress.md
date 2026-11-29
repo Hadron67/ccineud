@@ -27,7 +27,7 @@
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
 | 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
 | `api` 薄层 | ✅ | 再导出完成；跨平台接入见「跨平台边界」（新架构不再有独立 wasm 绑层） |
-| 测试 | ✅ | 121 个单测 + 46 个集成测试（另 3 个 `#[ignore]`）全绿；存档往返/拒绝、按块失效、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖 |
+| 测试 | ✅ | 143 个单测 + 49 个集成测试（另 3 个 `#[ignore]`）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对 |
 
 测试命令：
 
@@ -35,6 +35,8 @@
 cargo test -p ccineud-core
 cargo clippy -p ccineud-core --all-targets
 ```
+
+**2026-11-30 修复轮**：`doc/issues.md` 里的 CORE-002~011、015、017、018 与 TEST/DOC 项已修（VSC 符号约定统一、LCC 无功符号、互感磁通列、编号版本校验、Newton 全局判据与条数校验、`check_with`、计划边越界、存档调度/告警、按端子搬运组电流、参数元数据驱动校验、快照标脏、`reset` 事务性）。CORE-012/013/014/016 复核为架构/性能项，连同 CORE-014 的分配断言留待后续；存档格式升到 v3，新增诊断码 `ElementContractViolation`。
 
 ## 停止点摘要（2026-11-29，第二轮）
 
@@ -47,7 +49,7 @@ cargo clippy -p ccineud-core --all-targets
   + `ccineud-ui`（跨平台 UI：渲染、键盘/鼠标/触屏输入、声音、存档）+ `web/`。
   web 端把 Rust 的 core/main/ui 整体编译到 wasm，TypeScript 只做启动与
   `ccineud-ui` 的平台绑定（见 `doc/implementations.md`）。`api` 保持薄再导出层不变。
-- 测试：`cargo test -p ccineud-core` → **109 个单测 + 5 个集成测试全绿**；
+- 测试：`cargo test -p ccineud-core` → 当轮 **109 个单测 + 5 个集成测试全绿**（2026-11-30 修复后为 143 + 49）；
   `cargo clippy -p ccineud-core --all-targets` 无警告；`cargo build -p ccineud-core
   --target wasm32-unknown-unknown` 通过。
 - **原 blocker（大网静态主元 LU 不稳定）已解决**：见下节「稀疏 LU 的 MNA 消元序」。

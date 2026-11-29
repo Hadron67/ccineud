@@ -36,7 +36,7 @@ pub struct Island {
 }
 
 /// Densified topology.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Topology {
     /// Compiled nodes.
     pub nodes: Vec<CompiledNode>,

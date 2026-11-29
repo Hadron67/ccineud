@@ -11,6 +11,8 @@ use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::scheme::Scheme;
 
+use super::Channel;
+
 /// Shared empty matrix returned when an element has no interface side.
 pub(crate) static EMPTY_MAT: Mat = Mat {
     rows: 0,
@@ -119,6 +121,9 @@ pub struct ResidualCtx<'a> {
 pub struct OutputCtx<'a> {
     /// Lower-level context.
     pub source: SourceCtx<'a>,
+    /// Channel the `x` slice belongs to. On the AC channel every complex
+    /// group current and extra unknown is flattened into adjacent re/im slots.
+    pub channel: Channel,
     /// The element's own `x` slice: group currents then extra unknowns.
     pub x: &'a [f64],
     /// Measured values at this step.

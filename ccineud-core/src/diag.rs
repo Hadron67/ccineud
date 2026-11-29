@@ -124,6 +124,9 @@ pub enum Code {
     DynamicFactoryMissing = 44,
     /// Waveform exceeds the point-count limit.
     WaveformTooLong = 45,
+    /// An element's evaluation does not match its declaration (source or
+    /// residual length, local Jacobian dimensions).
+    ElementContractViolation = 46,
 }
 
 impl Code {
@@ -177,7 +180,72 @@ impl Code {
             FrequencyUpdateSkipped => "frequency_update_skipped",
             DynamicFactoryMissing => "dynamic_factory_missing",
             WaveformTooLong => "waveform_too_long",
+            ElementContractViolation => "element_contract_violation",
         }
+    }
+}
+
+impl Code {
+    /// Numeric discriminant, used by the deterministic archive encoding.
+    ///
+    /// The discriminants are stable: new variants are only appended.
+    pub fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Inverse of [`Code::as_u16`]; `None` for a discriminant this build does
+    /// not know (a forward-versioned archive).
+    pub fn from_u16(value: u16) -> Option<Code> {
+        Some(match value {
+            0 => Code::NodeVacant,
+            1 => Code::ElementVacant,
+            2 => Code::TerminalOutOfRange,
+            3 => Code::TerminalAlreadyConnected,
+            4 => Code::TerminalNotConnected,
+            5 => Code::NodeNotEmpty,
+            6 => Code::TerminalCountChanged,
+            7 => Code::ElementDataInvalid,
+            8 => Code::EditsPending,
+            9 => Code::NotCompiled,
+            10 => Code::ElementOverflow,
+            11 => Code::ParamOutOfRange,
+            12 => Code::ParamDimension,
+            13 => Code::ParamNonFinite,
+            14 => Code::WaveformInvalid,
+            15 => Code::ComplexWaveformOnDc,
+            16 => Code::PwlNotIncreasing,
+            17 => Code::PlanRowMismatch,
+            18 => Code::PlanDuplicateSourceColumn,
+            19 => Code::ChannelPlanMismatch,
+            20 => Code::UnusedExtraUnknown,
+            21 => Code::PlanInvalidCurrent,
+            22 => Code::PlanSlotOutOfRange,
+            23 => Code::MeasureWithoutInterface,
+            24 => Code::MeasureInvalid,
+            25 => Code::PotentialNotConnected,
+            26 => Code::IdealVoltageSourceLoop,
+            27 => Code::ZeroImpedanceLoop,
+            28 => Code::IndexMismatch,
+            29 => Code::BlockInconsistent,
+            30 => Code::SymbolicSingular,
+            31 => Code::NumericSingular,
+            32 => Code::InitialValueInvalid,
+            33 => Code::InitialValueChannelUndeclared,
+            34 => Code::StateVersionMismatch,
+            35 => Code::StateDigestMismatch,
+            36 => Code::StateEncodingUnsupported,
+            37 => Code::EventTableInvalid,
+            38 => Code::EventDropped,
+            39 => Code::LimitSaturated,
+            40 => Code::NewtonNotConverged,
+            41 => Code::StepRejectedRetry,
+            42 => Code::NonFiniteValue,
+            43 => Code::FrequencyUpdateSkipped,
+            44 => Code::DynamicFactoryMissing,
+            45 => Code::WaveformTooLong,
+            46 => Code::ElementContractViolation,
+            _ => return None,
+        })
     }
 }
 
@@ -264,4 +332,23 @@ pub fn err(code: Code) -> Result<(), Diagnostics> {
 /// Whether a diagnostic list contains an error.
 pub fn has_error(diagnostics: &[Diagnostic]) -> bool {
     diagnostics.iter().any(Diagnostic::is_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Code, Severity};
+
+    #[test]
+    fn code_discriminants_round_trip() {
+        // The archive encodes codes by discriminant, so the forward and inverse
+        // conversions must agree and the discriminants must stay stable.
+        for value in 0..=46u16 {
+            let code = Code::from_u16(value).unwrap_or_else(|| panic!("code {value} missing"));
+            assert_eq!(code.as_u16(), value);
+            assert!(!code.as_str().is_empty());
+        }
+        assert_eq!(Code::from_u16(47), None);
+        assert_eq!(Code::ElementContractViolation.as_u16(), 46);
+        assert_eq!(Severity::Warning as u8, 1);
+    }
 }

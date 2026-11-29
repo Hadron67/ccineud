@@ -11,7 +11,7 @@
 //! into return value plus diagnostics, and borrow-to-copy where a frame buffer
 //! crosses the rendering boundary.
 
-pub use crate::compile::Layout;
+pub use crate::compile::{InitChannels, Layout};
 pub use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};
 pub use crate::diag::{Code, Diagnostic, Diagnostics, Severity};
 pub use crate::ids::{ElementId, ElementTerminal, NodeId};

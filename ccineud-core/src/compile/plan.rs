@@ -180,21 +180,19 @@ impl Builder<'_> {
 
             let k_pattern = Pattern::from_pairs(rows, x_len, k_pairs);
             let c_pattern = Pattern::from_pairs(rows, x_len, c_pairs);
-            let symbolic =
-                match SymbolicLu::analyze_mna(&k_pattern, node_count, &local_blocks) {
-                    Ok(symbolic) => Some(symbolic),
-                    Err(_) => {
-                        let mut diagnostic =
-                            Diagnostic::error(Code::SymbolicSingular).with_message(
-                                "K pattern is structurally singular: no stable pivot ordering exists",
-                            );
-                        for element in &cluster_elements[cluster_index] {
-                            diagnostic = diagnostic.with_element(*element);
-                        }
-                        self.diags.push(diagnostic);
-                        None
+            let symbolic = match SymbolicLu::analyze_mna(&k_pattern, node_count, &local_blocks) {
+                Ok(symbolic) => Some(symbolic),
+                Err(_) => {
+                    let mut diagnostic = Diagnostic::error(Code::SymbolicSingular).with_message(
+                        "K pattern is structurally singular: no stable pivot ordering exists",
+                    );
+                    for element in &cluster_elements[cluster_index] {
+                        diagnostic = diagnostic.with_element(*element);
                     }
-                };
+                    self.diags.push(diagnostic);
+                    None
+                }
+            };
             self.clusters[cluster_index].k_pattern = Some(k_pattern);
             self.clusters[cluster_index].c_pattern = Some(c_pattern);
             self.clusters[cluster_index].symbolic = symbolic;
@@ -340,6 +338,9 @@ fn resolve_term(
     x_len: u32,
 ) -> LocalPosition {
     let row = compiled.row_local_start + term.row;
+    // `check_plans` rejects every out-of-range row/term before plans are
+    // resolved; only a reference-node coefficient may be dropped.
+    debug_assert!(row < rows, "an out-of-range plan row reached resolution");
     if row >= rows {
         return LocalPosition::Dropped;
     }
@@ -373,6 +374,10 @@ fn resolve_term(
         VarRef::Extra(index) => compiled.extra_local_start + index,
         VarRef::Constant => return LocalPosition::Bias,
     };
+    debug_assert!(
+        col < x_len,
+        "an out-of-range plan column reached resolution"
+    );
     if col >= x_len {
         return LocalPosition::Dropped;
     }

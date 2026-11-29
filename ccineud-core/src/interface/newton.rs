@@ -2,21 +2,31 @@
 //!
 //! One iteration is: evaluate every element's sources `z = g(u)`, compose
 //! `y = y0 + H_y z`, evaluate the residuals and local Jacobians, check the
-//! component-wise convergence norm, then solve each component's dense Jacobian
-//! and update `u`. Convergence is `||F||_inf <= atol + rtol*||u||_inf`.
+//! global convergence norm `||F||_inf <= atol + rtol*||u||_inf`, then solve
+//! each component's dense Jacobian and update `u`.
 
 use crate::compile::Compiled;
+use crate::diag::Code;
 use crate::linalg::{DenseLu, Mat};
 use crate::model::{ElementOp, Netlist, ResidualCtx, SourceCtx};
 
 use super::residual::assemble_component;
 use super::{InterfaceStep, InterfaceWorkspace};
 
-/// Newton did not converge (or hit a singular Jacobian / non-finite value).
+/// Newton did not converge (or hit a singular Jacobian / non-finite value /
+/// an element that violated its declaration).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct NewtonFailure {
     /// Iterations performed.
     pub iterations: u32,
+    /// Stable failure code for the caller's diagnostic.
+    pub code: Code,
+}
+
+impl NewtonFailure {
+    fn new(iterations: u32, code: Code) -> NewtonFailure {
+        NewtonFailure { iterations, code }
+    }
 }
 
 impl InterfaceWorkspace {
@@ -42,39 +52,24 @@ impl InterfaceWorkspace {
     ) -> Result<(), NewtonFailure> {
         z.fill(0.0);
         if compiled.interface_components.is_empty() || compiled.layout.n_u == 0 {
-            for (target, value) in y.iter_mut().zip(y0.iter()) {
-                *target = *value;
-            }
+            // No interface unknowns to solve, but source values may still
+            // depend on time / omega, and `y` must include `H_y z`.
+            self.evaluate_sources(compiled, netlist, step, u, u_prev, z, 0)?;
+            apply_hy(hy, y0, z, y);
             return Ok(());
         }
         let max_iterations = step.max_iter.max(1);
         for iteration in 0..max_iterations {
-            self.evaluate_sources(compiled, netlist, step, u, u_prev, z);
+            self.evaluate_sources(compiled, netlist, step, u, u_prev, z, iteration + 1)?;
             apply_hy(hy, y0, z, y);
-            self.evaluate_residual(compiled, netlist, step, u, u_prev, y, y_prev);
+            self.evaluate_residual(compiled, netlist, step, u, u_prev, y, y_prev, iteration + 1)?;
             if self.f.iter().any(|value| !value.is_finite()) {
-                return Err(NewtonFailure {
-                    iterations: iteration + 1,
-                });
+                return Err(NewtonFailure::new(iteration + 1, Code::NonFiniteValue));
             }
 
-            let mut converged = true;
-            for component in &compiled.interface_components {
-                if component.u_len == 0 {
-                    continue;
-                }
-                let mut norm_f = 0.0f64;
-                let mut norm_u = 0.0f64;
-                for &slot in &component.u_global {
-                    norm_f = norm_f.max(self.f[slot as usize].abs());
-                    norm_u = norm_u.max(u[slot as usize].abs());
-                }
-                if norm_f > step.atol + step.rtol * norm_u {
-                    converged = false;
-                    break;
-                }
-            }
-            if converged {
+            // The documented criterion is global: one infinite norm for the
+            // whole interface vector, not one test per Newton component.
+            if converged(&self.f, u, step.atol, step.rtol) {
                 return Ok(());
             }
 
@@ -93,27 +88,20 @@ impl InterfaceWorkspace {
                 );
                 let lu = match DenseLu::factor(&self.jacobian) {
                     Ok(lu) => lu,
-                    Err(_) => {
-                        return Err(NewtonFailure {
-                            iterations: iteration + 1,
-                        })
-                    }
+                    Err(_) => return Err(NewtonFailure::new(iteration + 1, Code::NumericSingular)),
                 };
                 if lu.solve(&mut self.rhs).is_err() {
-                    return Err(NewtonFailure {
-                        iterations: iteration + 1,
-                    });
+                    return Err(NewtonFailure::new(iteration + 1, Code::NumericSingular));
                 }
                 for (local, &slot) in component.u_global.iter().enumerate() {
                     u[slot as usize] -= self.rhs[local];
                 }
             }
         }
-        Err(NewtonFailure {
-            iterations: max_iterations,
-        })
+        Err(NewtonFailure::new(max_iterations, Code::NewtonNotConverged))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_sources(
         &mut self,
         compiled: &Compiled,
@@ -122,7 +110,8 @@ impl InterfaceWorkspace {
         u: &[f64],
         u_prev: &[f64],
         z: &mut [f64],
-    ) {
+        iteration: u32,
+    ) -> Result<(), NewtonFailure> {
         z.fill(0.0);
         for (index, element) in compiled.elements.iter().enumerate() {
             let Some(element) = element else { continue };
@@ -148,10 +137,21 @@ impl InterfaceWorkspace {
                 work,
             };
             let (values, dgdu) = netlist_element.data.sources(ctx);
-            let count = values.len().min(z_range.len());
-            z[z_range.start..z_range.start + count].copy_from_slice(&values[..count]);
-            debug_assert_eq!(dgdu.rows as usize, z_range.len());
+            // The declaration fixes the counts; a short or long slice would
+            // leave stale zeros in `z` and let Newton "converge" on a wrong
+            // residual. Reject it in every build profile.
+            if values.len() != z_range.len()
+                || dgdu.rows as usize != z_range.len()
+                || dgdu.cols as usize != u_range.len()
+            {
+                return Err(NewtonFailure::new(
+                    iteration,
+                    Code::ElementContractViolation,
+                ));
+            }
+            z[z_range.clone()].copy_from_slice(values);
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -164,7 +164,8 @@ impl InterfaceWorkspace {
         u_prev: &[f64],
         y: &[f64],
         y_prev: &[f64],
-    ) {
+        iteration: u32,
+    ) -> Result<(), NewtonFailure> {
         self.f.fill(0.0);
         for (index, element) in compiled.elements.iter().enumerate() {
             let Some(element) = element else { continue };
@@ -191,13 +192,37 @@ impl InterfaceWorkspace {
                     work,
                 },
                 y: y.get(y_range.clone()).unwrap_or(&[]),
-                y_prev: y_prev.get(y_range).unwrap_or(&[]),
+                y_prev: y_prev.get(y_range.clone()).unwrap_or(&[]),
             };
-            let (values, _, _) = netlist_element.data.residual(ctx);
-            let count = values.len().min(u_range.len());
-            self.f[u_range.start..u_range.start + count].copy_from_slice(&values[..count]);
+            let (values, dfdu, dfdy) = netlist_element.data.residual(ctx);
+            // The residual length must equal the declared interface-unknown
+            // dimension; truncating would silently drop equations.
+            if values.len() != u_range.len()
+                || dfdu.rows as usize != u_range.len()
+                || dfdu.cols as usize != u_range.len()
+                || dfdy.rows as usize != u_range.len()
+                || dfdy.cols as usize != y_range.len()
+            {
+                return Err(NewtonFailure::new(
+                    iteration,
+                    Code::ElementContractViolation,
+                ));
+            }
+            self.f[u_range.clone()].copy_from_slice(values);
         }
+        Ok(())
     }
+}
+
+/// Global convergence test: `||F||_inf <= atol + rtol*||u||_inf`.
+///
+/// One norm over the whole interface vector, as documented; a per-component
+/// test would make components with a large `u` looser than components with a
+/// small one.
+fn converged(f: &[f64], u: &[f64], atol: f64, rtol: f64) -> bool {
+    let norm_f = f.iter().fold(0.0f64, |norm, value| norm.max(value.abs()));
+    let norm_u = u.iter().fold(0.0f64, |norm, value| norm.max(value.abs()));
+    norm_f <= atol + rtol * norm_u
 }
 
 /// `y = y0 + H_y z`.
@@ -210,5 +235,25 @@ fn apply_hy(hy: &Mat, y0: &[f64], z: &[f64], y: &mut [f64]) {
             }
         }
         *target = value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::converged;
+
+    #[test]
+    fn the_convergence_norm_is_global_not_per_component() {
+        // Component A has a huge `u` and a tiny residual, component B has a
+        // zero `u` and the same residual. A per-component test would reject B;
+        // the documented global norm accepts the whole vector.
+        let f = [0.0, 1.0e-3];
+        let u = [1.0e9, 0.0];
+        assert!(converged(&f, &u, 1.0e-10, 1.0e-10));
+        // The same vector treated alone (one component) is rejected: the
+        // threshold then only carries `atol`.
+        assert!(!converged(&[1.0e-3], &[0.0], 1.0e-10, 1.0e-10));
+        // Without the large component the global norm also rejects it.
+        assert!(!converged(&[0.0, 1.0e-3], &[1.0, 0.0], 1.0e-10, 1.0e-10));
     }
 }

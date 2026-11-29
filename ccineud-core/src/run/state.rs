@@ -234,10 +234,19 @@ impl State {
                 else {
                     continue;
                 };
-                let count = new_slots.group_current.len();
-                for offset in 0..count {
-                    let new_slot = new_slots.group_current.start as usize + offset;
-                    let old_slot = old_slots.group_current.start as usize + offset;
+                // Group currents are keyed by `(channel, element, terminal)`:
+                // the terminal-to-current map is the only stable identity when
+                // the numbering of the connection groups changes. Copying by
+                // offset would move a current to another terminal.
+                for (terminal, new_local) in element.terminal_current_local.iter().enumerate() {
+                    let Some(new_local) = new_local else { continue };
+                    let Some(Some(old_local)) =
+                        old_element.terminal_current_local.get(terminal).copied()
+                    else {
+                        continue;
+                    };
+                    let new_slot = new_slots.group_current.start as usize + *new_local as usize;
+                    let old_slot = old_slots.group_current.start as usize + old_local as usize;
                     copy_x(channel, old, old_slot, &mut new, new_slot);
                 }
                 let extras = new_slots.extra.len().min(old_slots.extra.len());

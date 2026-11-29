@@ -77,6 +77,26 @@ pub enum ParamType {
     Matrix,
 }
 
+/// Current value of one declared real parameter, keyed by its name.
+///
+/// `ParamMeta` declares the name, type and bounds; this is the value the
+/// element actually holds, so the structural check can enforce the declaration
+/// instead of repeating the table.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ParamValue {
+    /// Name as declared in [`ElementSpec::params`].
+    pub name: &'static str,
+    /// Current value.
+    pub value: f64,
+}
+
+impl ParamValue {
+    /// Builds a value entry.
+    pub fn new(name: &'static str, value: f64) -> ParamValue {
+        ParamValue { name, value }
+    }
+}
+
 /// Parameter metadata: name, type and bounds. Values are not stored here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamMeta {

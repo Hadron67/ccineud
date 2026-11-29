@@ -119,7 +119,7 @@ fn single_phase_transformer_line_chain_matches_a_phasor_reference() {
         assert_complex_close(
             node_ac(&mut world, node),
             solution[node.index as usize],
-            5e-2,
+            2e-2,
             label,
         );
     }
@@ -193,8 +193,16 @@ fn lcc_inverter_feeds_the_ac_grid_from_a_dc_source() {
     world.advance_for(1.0).expect("advance");
     assert_finite(&mut world, "lcc inverter");
 
-    let (alpha, gamma, u_d, i_d, p_ac, _q_ac) = lcc_columns(&mut world, inverter);
+    let (alpha, gamma, u_d, i_d, p_ac, q_ac) = lcc_columns(&mut world, inverter);
     assert_close(gamma, 0.98, 1e-9, "extinction angle");
+    // Constant-extinction-angle control degenerates to an algebraic firing
+    // angle: `alpha = pi - gamma`, with `Ud = -Ud0 cos(gamma)`.
+    assert_close(
+        alpha,
+        std::f64::consts::PI - gamma,
+        1e-12,
+        "firing angle from the extinction angle",
+    );
     assert!(alpha > 0.0 && alpha < std::f64::consts::PI);
     assert!(i_d > 0.1, "the inverter draws DC current: {i_d}");
     assert!(p_ac > 0.0, "the inverter delivers AC power: {p_ac}");
@@ -205,6 +213,18 @@ fn lcc_inverter_feeds_the_ac_grid_from_a_dc_source() {
     assert_close(i_d, expected_current, 5e-2, "dc source current");
     // `-Ud * Id` is the DC-side power; it enters the AC side as `P_ac`.
     assert_close(-u_d * i_d, p_ac, 5e-2, "inverter power balance");
+    // Independent AC check: the grid source is the only other AC branch, so
+    // the converter's injected complex power is `U_bus * conj(I_source)/2`.
+    let bus_voltage = node_ac(&mut world, ac_bus);
+    let source_current = branch_ac(&mut world, grid, 0);
+    let s_injected = (bus_voltage * source_current.conj()).scale(0.5);
+    assert_close(p_ac, s_injected.re, 5e-2, "inverter active power from AC");
+    assert_close(q_ac, s_injected.im, 5e-2, "inverter reactive power from AC");
+    // A converter absorbs reactive power in both directions, so the inverter's
+    // `Q_ac` is negative even though `Ud * Id < 0`.
+    let expected_reactive = -(u_d * i_d).abs() * gamma.tan();
+    assert_close(q_ac, expected_reactive, 5e-6, "Q_ac = -|Ud Id| tan(gamma)");
+    assert!(q_ac < 0.0, "the inverter absorbs reactive power: {q_ac}");
 }
 
 /// Splitting a tie line forms two islands; both keep a reference and stay

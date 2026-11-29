@@ -187,7 +187,9 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
     }
     if level == DirtyLevel::Structure {
         let epoch = world.topo_epoch_value().wrapping_add(1);
-        let compiled = compile(world.netlist(), world.config_ref().init.channels, epoch)?;
+        let version = world.numbering_version().wrapping_add(1);
+        let compiled = compile(world.netlist(), world.config_ref().init.channels, epoch)?
+            .with_numbering_version(version);
         let diagnostics = validate_initial_plan_lenient(&compiled, &world.config_ref().init);
         if has_error(&diagnostics) {
             return Err(diagnostics);
@@ -208,7 +210,6 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
                 warnings.push(Diagnostic::warning(Code::EventDropped).with_element(event.element));
             }
         }
-        let version = world.numbering_version().wrapping_add(1);
         let state = State::carry_over(
             world.compiled_ref(),
             world.state_ref(),
@@ -235,6 +236,9 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
     world.clear_numeric_dirty_edits();
     world.set_dirty(DirtyLevel::None);
     world.set_edits_pending(false);
+    // A committed edit is a state change outside a step: the snapshot buffer
+    // (which includes element columns) must be rebuilt on the next read.
+    world.mark_snapshot_stale();
     Ok(EditReport {
         topo_epoch: world.topo_epoch_value(),
         structure_changed: level == DirtyLevel::Structure,
@@ -247,7 +251,9 @@ pub(crate) fn compact(world: &mut World) -> Result<Remap, Diagnostics> {
     let mut netlist = world.netlist().clone();
     let remap = netlist.compact();
     let epoch = world.topo_epoch_value().wrapping_add(1);
-    let compiled = compile(&netlist, world.config_ref().init.channels, epoch)?;
+    let version = world.numbering_version().wrapping_add(1);
+    let compiled =
+        compile(&netlist, world.config_ref().init.channels, epoch)?.with_numbering_version(version);
     // Remap the initial-value plan and the event table.
     let mut config = world.config_ref().clone();
     remap_initial_plan(&mut config.init, &remap);
@@ -257,7 +263,6 @@ pub(crate) fn compact(world: &mut World) -> Result<Remap, Diagnostics> {
     }
     let mut cursor = world.event_cursor();
     let events = remap_events(world.events_ref(), &mut cursor, &remap);
-    let version = world.numbering_version().wrapping_add(1);
     let state = State::carry_over(
         world.compiled_ref(),
         world.state_ref(),
