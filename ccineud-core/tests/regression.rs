@@ -126,21 +126,212 @@ fn resistor_grid_matches_dense_nodal_reference() {
 }
 
 #[test]
+fn zero_impedance_branch_is_solved() {
+    // g (reference) - V(5) - a -[R=0]- b -R(1)- g. The short makes the two
+    // node voltages equal; `R=0` has no branch impedance, so its current is
+    // determined by KCL (`analyze_mna`'s phase-2 pivots).
+    let mut netlist = Netlist::new();
+    let g = netlist.add_node();
+    netlist.set_preferred_reference(g, true).expect("reference");
+    let a = netlist.add_node();
+    let b = netlist.add_node();
+    let source = netlist.add_element(ElementData::voltage_source(
+        Some(Waveform::Const(5.0)),
+        None,
+    ));
+    netlist.connect(source, 0, a).unwrap();
+    netlist.connect(source, 1, g).unwrap();
+    let short = netlist.add_element(ElementData::resistor(0.0));
+    netlist.connect(short, 0, a).unwrap();
+    netlist.connect(short, 1, b).unwrap();
+    let load = netlist.add_element(ElementData::resistor(1.0));
+    netlist.connect(load, 0, b).unwrap();
+    netlist.connect(load, 1, g).unwrap();
+
+    let mut world = World::new(Config {
+        step_levels: vec![1.0],
+        omega_update_interval: 1.0e9,
+        omega_ref: 0.0,
+        ..Config::default()
+    });
+    world.load(netlist).expect("loads");
+    world.advance_for(1.0).expect("advances");
+    let (slot_a, slot_b) = {
+        let layout = world.layout().expect("layout");
+        (
+            layout.nodes[a.index as usize].expect("a in layout").snapshot as usize,
+            layout.nodes[b.index as usize].expect("b in layout").snapshot as usize,
+        )
+    };
+    let snapshot = world.snapshot().expect("snapshot");
+    let voltage_a = snapshot.nodes_dc[slot_a];
+    let voltage_b = snapshot.nodes_dc[slot_b];
+    assert!((voltage_a - 5.0).abs() < 1e-9, "a = {voltage_a}");
+    assert!((voltage_b - 5.0).abs() < 1e-9, "b = {voltage_b}");
+}
+
+/// A grid much larger than the old 5x5 reference, but still solvable in a
+/// debug test: both corner voltages are fixed by the source and every other
+/// node must be finite and inside the source's potential band.
+#[test]
+fn medium_uniform_grid_is_solvable() {
+    let nb = 24;
+    let (netlist, nodes) = grid(nb);
+    let mut world = World::new(Config {
+        step_levels: vec![1.0],
+        omega_update_interval: 1.0e9,
+        omega_ref: 0.0,
+        ..Config::default()
+    });
+    world.load(netlist).expect("loads");
+    world.advance_for(1.0).expect("advances");
+    let slots: Vec<usize> = {
+        let layout = world.layout().expect("layout");
+        nodes
+            .iter()
+            .map(|node| layout.nodes[node.index as usize].expect("node in layout").snapshot as usize)
+            .collect()
+    };
+    let snapshot = world.snapshot().expect("snapshot");
+    let last = nodes[nb * nb - 1];
+    let _ = last;
+    assert!(snapshot.nodes_dc[slots[0]].abs() < 1e-9);
+    assert!((snapshot.nodes_dc[slots[nb * nb - 1]] + 10.0).abs() < 1e-9);
+    for slot in &slots {
+        let value = snapshot.nodes_dc[*slot];
+        assert!(value.is_finite(), "non-finite node voltage");
+        assert!(
+            (-10.0 - 1e-9..=1e-9).contains(&value),
+            "node voltage {value} outside the source band"
+        );
+    }
+}
+
+/// Random (but deterministic) branch resistances spread over several decades:
+/// the MNA ordering must not depend on uniform coefficients.
+#[test]
+fn random_resistor_grid_is_solvable() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_f64(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f64) / (u32::MAX as f64)
+        }
+    }
+    let nb = 16;
+    let mut rng = Lcg(0x5eed);
+    let mut netlist = Netlist::new();
+    let mut nodes = Vec::new();
+    for _ in 0..nb * nb {
+        nodes.push(netlist.add_node());
+    }
+    netlist
+        .set_preferred_reference(nodes[0], true)
+        .expect("reference");
+    for row in 0..nb {
+        for col in 0..nb {
+            let index = row * nb + col;
+            let mut edge = |a: usize, b: usize, netlist: &mut Netlist| {
+                // 1 mOhm .. 1 kOhm, log-uniform.
+                let r = 10f64.powf(-3.0 + 6.0 * rng.next_f64());
+                let resistor = netlist.add_element(ElementData::resistor(r));
+                netlist.connect(resistor, 0, nodes[a]).unwrap();
+                netlist.connect(resistor, 1, nodes[b]).unwrap();
+            };
+            if col + 1 < nb {
+                edge(index, index + 1, &mut netlist);
+            }
+            if row + 1 < nb {
+                edge(index, index + nb, &mut netlist);
+            }
+        }
+    }
+    let source = netlist.add_element(ElementData::voltage_source(
+        Some(Waveform::Const(10.0)),
+        None,
+    ));
+    netlist.connect(source, 0, nodes[0]).unwrap();
+    netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
+
+    let mut world = World::new(Config {
+        step_levels: vec![1.0],
+        omega_update_interval: 1.0e9,
+        omega_ref: 0.0,
+        ..Config::default()
+    });
+    world.load(netlist).expect("loads");
+    world.advance_for(1.0).expect("advances");
+    let snapshot = world.snapshot().expect("snapshot");
+    assert!(snapshot.nodes_dc.iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn mutual_network_with_a_voltage_drive_is_solvable() {
+    // Two coupled windings: each winding is its own island, joined into one
+    // coupling cluster. The branch laws of a mutual network write dense local
+    // blocks; the MNA ordering must factor them (branch laws first).
+    let mut netlist = Netlist::new();
+    let g = netlist.add_node();
+    netlist.set_preferred_reference(g, true).expect("reference");
+    let a = netlist.add_node();
+    let b = netlist.add_node();
+    let matrix = Mat::from_rows(&[&[1.0, 0.5], &[0.5, 1.0]]).unwrap();
+    let transformer =
+        netlist.add_element(ElementData::mutual_network(vec![0.1, 0.1], 1.0, matrix));
+    netlist.connect(transformer, 0, a).unwrap();
+    netlist.connect(transformer, 1, g).unwrap();
+    netlist.connect(transformer, 2, b).unwrap();
+    netlist.connect(transformer, 3, g).unwrap();
+    let source = netlist.add_element(ElementData::voltage_source(
+        Some(Waveform::Const(5.0)),
+        None,
+    ));
+    netlist.connect(source, 0, a).unwrap();
+    netlist.connect(source, 1, g).unwrap();
+    for node in [a, b] {
+        let load = netlist.add_element(ElementData::resistor(1.0));
+        netlist.connect(load, 0, node).unwrap();
+        netlist.connect(load, 1, g).unwrap();
+    }
+
+    let mut world = World::new(Config {
+        step_levels: vec![1.0e-3],
+        omega_update_interval: 1.0e9,
+        omega_ref: 0.0,
+        ..Config::default()
+    });
+    world.load(netlist).expect("loads");
+    world.advance_for(1.0e-3).expect("advances");
+    let slot = {
+        let layout = world.layout().expect("layout");
+        layout.nodes[a.index as usize].expect("a in layout").snapshot as usize
+    };
+    let snapshot = world.snapshot().expect("snapshot");
+    assert!((snapshot.nodes_dc[slot] - 5.0).abs() < 1e-6);
+    assert!(snapshot.nodes_dc.iter().all(|value| value.is_finite()));
+}
+
+#[test]
 #[ignore = "performance smoke test; run in release with --ignored --nocapture"]
 fn grid_scale_smoke() {
-    // `nb=40` (1600 unknowns) is the largest size that currently factors
-    // reliably with the static-pivot sparse LU; larger uniform grids can hit a
-    // zero pivot and report `NumericSingular` instead of producing NaNs. See
-    // `progress.md` for the pending pivoting-LU work.
+    // `nb=80` (6400 unknowns) is the largest grid covered so far; the static
+    // MNA-ordered sparse LU stays stable well beyond the old tableau matching.
+    // See `progress.md`.
     let nb: usize = std::env::var("CCINEUD_GRID")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(40);
+        .unwrap_or(80);
     let start = std::time::Instant::now();
     let (netlist, _nodes) = grid(nb);
     let built = start.elapsed();
+    // Keep the frequency-update boundary out of the measured interval, so the
+    // step size stays at one level and the numeric factorisation is reused.
     let mut world = World::new(Config {
         step_levels: vec![1.0],
+        omega_update_interval: 1.0e9,
         omega_ref: 0.0,
         ..Config::default()
     });
@@ -156,5 +347,80 @@ fn grid_scale_smoke() {
     );
     let repeated = std::time::Instant::now();
     world.advance_for(1.0).expect("advances again");
-    println!("second step {repeated:?}");
+    println!("second step {:?}", repeated.elapsed());
+}
+
+/// Prints the sparse-LU profile of the compiled grid (fill, ordering and
+/// factorisation time) so the hot-path cost can be attributed.
+#[test]
+#[ignore = "profiling helper; run in release with --ignored --nocapture"]
+fn grid_profile() {
+    use ccineud_core::compile::compile;
+    use ccineud_core::solve::{BuildCtx, Numeric};
+
+    let nb: usize = std::env::var("CCINEUD_GRID")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(80);
+    let (netlist, _nodes) = grid(nb);
+    let start = std::time::Instant::now();
+    let compiled = compile(&netlist, [false, false], 0).expect("compiles");
+    println!("compile {:?}", start.elapsed());
+    for (index, cluster) in compiled.clusters.iter().enumerate() {
+        if let Some(symbolic) = &cluster.symbolic {
+            let k = cluster.k_pattern.as_ref().expect("k pattern");
+            println!(
+                "cluster {index}: n={} k_nnz={} fill_nnz={}",
+                symbolic.n(),
+                k.nnz(),
+                symbolic.fill_nnz()
+            );
+        }
+    }
+    println!(
+        "x_len={:?} rows={:?} blocks={}",
+        compiled.x_len,
+        compiled.row_len,
+        compiled.blocks.len()
+    );
+    let start = std::time::Instant::now();
+    let numeric = Numeric::build(
+        &compiled,
+        &netlist,
+        BuildCtx {
+            dt: 1.0,
+            scheme: ccineud_core::scheme::Scheme::Trapezoidal,
+            omega: 0.0,
+        },
+    )
+    .expect("factors");
+    println!("numeric build {:?}", start.elapsed());
+    let block = &compiled.blocks[0];
+    let mut rhs = vec![0.0; block.rows as usize];
+    rhs[0] = 1.0;
+    let mut lu = numeric.lu_dc(0).expect("dc lu").clone();
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        let mut b = rhs.clone();
+        lu.solve(&mut b);
+    }
+    println!("one solve {:?}", start.elapsed() / 10);
+
+    let mut world = World::new(Config {
+        step_levels: vec![1.0],
+        omega_update_interval: 1.0e9,
+        omega_ref: 0.0,
+        ..Config::default()
+    });
+    let start = std::time::Instant::now();
+    world.load(netlist).expect("loads");
+    println!("world load {:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    world.advance_for(1.0).expect("advances");
+    println!("world first step {:?}", start.elapsed());
+    for step in 0..3 {
+        let start = std::time::Instant::now();
+        world.advance_for(1.0).expect("advances again");
+        println!("world step {step} {:?}", start.elapsed());
+    }
 }

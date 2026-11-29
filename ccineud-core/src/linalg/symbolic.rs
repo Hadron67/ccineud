@@ -1,27 +1,63 @@
 //! Symbolic LU: structural pivots, elimination order and fill pattern.
 //!
-//! Static pivoting. A perfect matching of columns to rows gives every column a
-//! structurally non-zero pivot row, so the elimination needs no row
-//! interchange and the fill pattern is a function of the non-zero pattern
-//! alone. That is what lets the two channels share one symbolic factorisation
-//! and lets numeric re-factorisation reuse it when `R`, `L`, `C`, `dt` or
-//! `omega` change.
+//! Static pivoting. Every column is paired with a pivot row so the elimination
+//! needs no row interchange and the fill pattern is a function of the non-zero
+//! pattern alone. That is what lets the two channels share one symbolic
+//! factorisation and lets numeric re-factorisation reuse it when `R`, `L`, `C`,
+//! `dt` or `omega` change. The fill pattern is computed by exact symbolic
+//! elimination over sorted row sets, so it is correct for any pairing and any
+//! order.
 //!
-//! The ordering is a deterministic greedy minimum degree on the symmetrised
-//! structure. The fill pattern is then computed by exact symbolic elimination
-//! over sorted row sets. Both steps are compile-time work, not part of the
-//! simulation hot path.
+//! Two strategies choose the pairing and order:
+//!
+//! * [`SymbolicLu::analyze_mna`] knows the circuit tableau
+//!   `[0 A; A^T D]`: node voltages first, then group currents and extra
+//!   unknowns, with KCL rows first and element equation rows after them. It
+//!   eliminates the element-local currents and extra unknowns first, pivoting
+//!   on the element rows that define them (the branch laws), which condenses
+//!   the tableau into the nodal matrix. The node voltages are then eliminated
+//!   in nested-dissection order, pivoting on their own KCL rows, and finally
+//!   the remaining current unknowns (ideal voltage sources and zero-impedance
+//!   branches) are eliminated on the KCL rows left over. This mirrors the
+//!   classic modified-nodal-analysis elimination: passive pivots are branch
+//!   impedances, node pivots are condensed conductances, source-current pivots
+//!   are condensed source equations. It keeps every pivot structurally sound,
+//!   where a pattern-only matching mixes node voltages and branch currents and
+//!   can produce exact cancellations on large uniform grids.
+//! * [`SymbolicLu::analyze`] is the generic pattern-only fallback: a maximum
+//!   matching on the pattern and a nested-dissection order of the whole
+//!   symmetrised structure. It is used for matrices that are not in tableau
+//!   form (tests, standalone callers).
+//!
+//! Both steps are compile-time work, not part of the simulation hot path.
+
+use std::ops::Range;
 
 use crate::field::Scalar;
 use crate::linalg::numeric::{FactorError, SparseLu};
 use crate::linalg::sparse::{Pattern, SparseMatrix};
+
+/// One element-local block of the circuit tableau: the element's equation rows
+/// and the group-current / extra-unknown columns it owns.
+///
+/// Used by [`SymbolicLu::analyze_mna`] to eliminate the branch laws before the
+/// node voltages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalBlock {
+    /// Rows of the element's equations.
+    pub rows: Range<u32>,
+    /// Column ranges owned by the element: group currents first, then extra
+    /// unknowns.
+    pub columns: Vec<Range<u32>>,
+}
 
 /// Symbolic analysis failure.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SymbolicError {
     /// The matrix is not square.
     NotSquare,
-    /// No perfect matching exists: the pattern is structurally singular.
+    /// No stable column/row pairing exists: the pattern is structurally
+    /// singular for the chosen elimination order.
     StructurallySingular,
 }
 
@@ -92,7 +128,26 @@ impl SymbolicLu {
         SymbolicLu::analyze_with_matching(pattern, pivot_of_col)
     }
 
+    fn empty() -> SymbolicLu {
+        SymbolicLu {
+            n: 0,
+            col_order: Vec::new(),
+            pivot_row: Vec::new(),
+            filled: Pattern::empty(0, 0),
+            pivot_slot: Vec::new(),
+            l_rows: Vec::new(),
+            l_slots: Vec::new(),
+            l_pos: Vec::new(),
+            u_cols: Vec::new(),
+            u_slots: Vec::new(),
+            u_pos: Vec::new(),
+        }
+    }
+
     /// Analyses the pattern with an explicit column -> pivot row matching.
+    ///
+    /// The elimination order is the generic nested-dissection order of the
+    /// symmetrised structure.
     pub fn analyze_with_matching(
         pattern: &Pattern,
         pivot_of_col: Vec<u32>,
@@ -102,52 +157,251 @@ impl SymbolicLu {
         }
         let n = pattern.rows() as usize;
         if n == 0 {
-            return Ok(SymbolicLu {
-                n: 0,
-                col_order: Vec::new(),
-                pivot_row: Vec::new(),
-                filled: Pattern::empty(0, 0),
-                pivot_slot: Vec::new(),
-                l_rows: Vec::new(),
-                l_slots: Vec::new(),
-                l_pos: Vec::new(),
-                u_cols: Vec::new(),
-                u_slots: Vec::new(),
-                u_pos: Vec::new(),
-            });
+            return Ok(SymbolicLu::empty());
         }
+        if pivot_of_col.len() != n {
+            return Err(SymbolicError::StructurallySingular);
+        }
+        let col_order = generic_order(pattern);
+        SymbolicLu::analyze_with_order(pattern, pivot_of_col, col_order)
+    }
 
-        // Row structure of the original matrix (ascending column indices).
-        let mut row: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for c in 0..n {
-            for &r in pattern.column_rows(c as u32) {
-                row[r as usize].push(c as u32);
+    /// Analyses the `K` pattern of a circuit tableau.
+    ///
+    /// `node_count` node voltages and their KCL rows come first; `blocks`
+    /// describe the element-local equation rows and the group-current /
+    /// extra-unknown columns each element owns. See the module documentation
+    /// for the elimination strategy.
+    pub fn analyze_mna(
+        pattern: &Pattern,
+        node_count: u32,
+        blocks: &[LocalBlock],
+    ) -> Result<SymbolicLu, SymbolicError> {
+        if pattern.rows() != pattern.cols() {
+            return Err(SymbolicError::NotSquare);
+        }
+        let n = pattern.rows() as usize;
+        let nodes = node_count as usize;
+        if n == 0 {
+            return Ok(SymbolicLu::empty());
+        }
+        debug_assert!(nodes <= n, "node count exceeds the matrix order");
+
+        // Original row structure (ascending columns per row).
+        let mut rows_of: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for column in 0..n as u32 {
+            for &row in pattern.column_rows(column) {
+                rows_of[row as usize].push(column);
             }
         }
 
-        // Minimum-degree ordering on the symmetrised structure. This is only a
-        // heuristic; the fill pattern below is exact.
-        let mut edges: Vec<(u32, u32)> = Vec::new();
-        for cols in &row {
-            for i in 0..cols.len() {
-                for j in (i + 1)..cols.len() {
-                    edges.push((cols[i], cols[j]));
+        let mut match_col: Vec<Option<u32>> = vec![None; n];
+        let mut match_row: Vec<Option<u32>> = vec![None; n];
+        let mut visited = vec![u32::MAX; n];
+        let mut generation = 0u32;
+        let mut local_matched = vec![false; n];
+
+        // Phase 1: element-local branch laws. Each element's equations are
+        // square in its own columns, so eliminating them first condenses the
+        // tableau into the nodal matrix.
+        for block in blocks {
+            let rows = &block.rows;
+            if rows.start >= rows.end || rows.end as usize > n {
+                continue;
+            }
+            let mut columns: Vec<u32> = Vec::new();
+            for range in &block.columns {
+                for column in range.clone() {
+                    if (column as usize) < n {
+                        columns.push(column);
+                    }
+                }
+            }
+            columns.sort_unstable();
+            columns.dedup();
+            if columns.is_empty() {
+                continue;
+            }
+            // Prefer the diagonal pairing: a branch law's own current (or extra
+            // unknown) on its own row.
+            let base = rows.start as i64 - columns[0] as i64;
+            for &column in &columns {
+                if match_col[column as usize].is_some() {
+                    continue;
+                }
+                let preferred = base + column as i64;
+                if preferred >= rows.start as i64 && preferred < rows.end as i64 {
+                    let row = preferred as u32;
+                    if match_row[row as usize].is_none() && pattern.find(row, column).is_some() {
+                        match_col[column as usize] = Some(row);
+                        match_row[row as usize] = Some(column);
+                    }
+                }
+            }
+            for &column in &columns {
+                if match_col[column as usize].is_some() {
+                    continue;
+                }
+                generation = generation.wrapping_add(1);
+                augment_local(
+                    column,
+                    pattern,
+                    rows,
+                    &mut match_col,
+                    &mut match_row,
+                    &mut visited,
+                    generation,
+                );
+            }
+            for &column in &columns {
+                if let Some(row) = match_col[column as usize] {
+                    if rows.contains(&row) {
+                        local_matched[column as usize] = true;
+                    }
                 }
             }
         }
-        for c in 0..n {
-            let rows = pattern.column_rows(c as u32);
-            for i in 0..rows.len() {
-                for j in (i + 1)..rows.len() {
-                    edges.push((rows[i], rows[j]));
+
+        // Eliminating a phase-1 current that appears in KCL row `v` with a
+        // pivot row that carries voltage `v` leaves a structural non-zero on
+        // `(v, v)`: that is the condensed nodal diagonal which lets the node
+        // voltage pivot on its own KCL row.
+        let mut diagonal_fill = vec![false; nodes];
+        for (column, &pivot_row) in match_col.iter().enumerate() {
+            if !local_matched[column] {
+                continue;
+            }
+            let Some(pivot_row) = pivot_row else { continue };
+            let pivot_columns = &rows_of[pivot_row as usize];
+            for &row in pattern.column_rows(column as u32) {
+                if (row as usize) >= nodes {
+                    continue;
+                }
+                if pivot_columns.binary_search(&row).is_ok() {
+                    diagonal_fill[row as usize] = true;
                 }
             }
         }
-        let col_order = nested_dissection_order(n, edges);
+
+        // Phase 2: pair the remaining columns with the remaining rows.
+        // Candidate rows are the pattern rows plus, for a node voltage, its own
+        // KCL row when phase 1 left a diagonal there.
+        let mut candidates: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for node in 0..nodes as u32 {
+            if diagonal_fill[node as usize] {
+                candidates[node as usize].push(node);
+            }
+            for &row in pattern.column_rows(node) {
+                if (row as usize) >= nodes && match_row[row as usize].is_none() {
+                    candidates[node as usize].push(row);
+                }
+            }
+        }
+        for column in nodes as u32..n as u32 {
+            if local_matched[column as usize] {
+                continue;
+            }
+            for &row in pattern.column_rows(column) {
+                if match_row[row as usize].is_none() {
+                    candidates[column as usize].push(row);
+                }
+            }
+        }
+        for node in 0..nodes as u32 {
+            if match_col[node as usize].is_some() {
+                continue;
+            }
+            generation = generation.wrapping_add(1);
+            augment_candidates(
+                node,
+                &candidates,
+                &mut match_col,
+                &mut match_row,
+                &mut visited,
+                generation,
+            );
+        }
+        for column in nodes as u32..n as u32 {
+            if local_matched[column as usize] || match_col[column as usize].is_some() {
+                continue;
+            }
+            generation = generation.wrapping_add(1);
+            augment_candidates(
+                column,
+                &candidates,
+                &mut match_col,
+                &mut match_row,
+                &mut visited,
+                generation,
+            );
+        }
+
+        let mut pivot_of_col = vec![0u32; n];
+        for (column, value) in pivot_of_col.iter_mut().enumerate() {
+            *value = match_col[column].ok_or(SymbolicError::StructurallySingular)?;
+        }
+
+        // Elimination order: branch laws first (ascending), then node voltages
+        // by nested dissection of the voltage-difference graph, then the
+        // remaining current unknowns.
+        let mut col_order: Vec<u32> = Vec::with_capacity(n);
+        for column in nodes as u32..n as u32 {
+            if local_matched[column as usize] {
+                col_order.push(column);
+            }
+        }
+        let mut node_edges: Vec<(u32, u32)> = Vec::new();
+        for row in nodes..n {
+            let node_columns: Vec<u32> = rows_of[row]
+                .iter()
+                .copied()
+                .filter(|&column| (column as usize) < nodes)
+                .collect();
+            for i in 0..node_columns.len() {
+                for j in (i + 1)..node_columns.len() {
+                    node_edges.push((node_columns[i], node_columns[j]));
+                }
+            }
+        }
+        col_order.extend(nested_dissection_order(nodes, node_edges));
+        for column in nodes as u32..n as u32 {
+            if !local_matched[column as usize] {
+                col_order.push(column);
+            }
+        }
+        debug_assert_eq!(col_order.len(), n);
+        SymbolicLu::analyze_with_order(pattern, pivot_of_col, col_order)
+    }
+
+    /// Builds the factors from a pivot pairing and an elimination order.
+    ///
+    /// The pivot entry of a column may be structural fill created by earlier
+    /// eliminations (a node voltage pivoting on its KCL row); the exact
+    /// symbolic elimination below materialises it, and a missing entry means
+    /// the pairing is not realisable for this pattern.
+    fn analyze_with_order(
+        pattern: &Pattern,
+        pivot_of_col: Vec<u32>,
+        col_order: Vec<u32>,
+    ) -> Result<SymbolicLu, SymbolicError> {
+        let n = pattern.rows() as usize;
+        if n == 0 {
+            return Ok(SymbolicLu::empty());
+        }
+        debug_assert_eq!(pivot_of_col.len(), n);
+        debug_assert_eq!(col_order.len(), n);
 
         let mut col_pos = vec![0u32; n];
         for (k, &c) in col_order.iter().enumerate() {
             col_pos[c as usize] = k as u32;
+        }
+
+        // Row structure of the original matrix (ascending column indices).
+        let mut row: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for c in 0..n as u32 {
+            for &r in pattern.column_rows(c) {
+                row[r as usize].push(c);
+            }
         }
 
         let mut col: Vec<Vec<u32>> = (0..n)
@@ -166,18 +420,19 @@ impl SymbolicLu {
         for k in 0..n {
             let c = col_order[k];
             let r = pivot_of_col[c as usize];
+            if r as usize >= n {
+                return Err(SymbolicError::StructurallySingular);
+            }
             pivot_row[k] = r;
             row_pos[r as usize] = k as u32;
 
-            let pivot_cols_other: Vec<u32> = {
-                let mut cols = row[r as usize].clone();
-                debug_assert!(
-                    cols.binary_search(&c).is_ok(),
-                    "matched pivot entry must be structurally present"
-                );
-                let _ = remove_sorted(&mut cols, c);
-                cols
-            };
+            let mut pivot_cols_other: Vec<u32> = row[r as usize].clone();
+            if !remove_sorted(&mut pivot_cols_other, c) {
+                // The pivot may be structural fill that earlier eliminations
+                // were expected to create; its absence means this pairing is
+                // not realisable for this pattern.
+                return Err(SymbolicError::StructurallySingular);
+            }
 
             let rows_c = core::mem::take(&mut col[c as usize]);
             let mut l_rows_k: Vec<u32> = Vec::new();
@@ -335,6 +590,142 @@ fn remove_sorted(values: &mut Vec<u32>, value: u32) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Generic fill-reducing order: nested dissection on the symmetrised structure.
+fn generic_order(pattern: &Pattern) -> Vec<u32> {
+    let n = pattern.rows() as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut row: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for c in 0..n as u32 {
+        for &r in pattern.column_rows(c) {
+            row[r as usize].push(c);
+        }
+    }
+    for cols in &row {
+        for i in 0..cols.len() {
+            for j in (i + 1)..cols.len() {
+                edges.push((cols[i], cols[j]));
+            }
+        }
+    }
+    for c in 0..n as u32 {
+        let rows = pattern.column_rows(c);
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                edges.push((rows[i], rows[j]));
+            }
+        }
+    }
+    nested_dissection_order(n, edges)
+}
+
+/// Augmenting-path search inside one element-local block.
+fn augment_local(
+    root: u32,
+    pattern: &Pattern,
+    block_rows: &Range<u32>,
+    match_col: &mut [Option<u32>],
+    match_row: &mut [Option<u32>],
+    visited: &mut [u32],
+    generation: u32,
+) -> bool {
+    let mut path: Vec<u32> = vec![root];
+    let mut chosen: Vec<u32> = vec![0];
+    let mut next: Vec<usize> = vec![0];
+    while let Some(&current) = path.last() {
+        let rows = pattern.column_rows(current);
+        let depth = path.len() - 1;
+        let mut advanced = false;
+        while next[depth] < rows.len() {
+            let row = rows[next[depth]];
+            next[depth] += 1;
+            if !block_rows.contains(&row) || visited[row as usize] == generation {
+                continue;
+            }
+            visited[row as usize] = generation;
+            chosen[depth] = row;
+            match match_row[row as usize] {
+                None => {
+                    for level in (0..=depth).rev() {
+                        let column = path[level];
+                        let matched_row = chosen[level];
+                        match_col[column as usize] = Some(matched_row);
+                        match_row[matched_row as usize] = Some(column);
+                    }
+                    return true;
+                }
+                Some(next_column) => {
+                    path.push(next_column);
+                    chosen.push(0);
+                    next.push(0);
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+        if !advanced {
+            path.pop();
+            chosen.pop();
+            next.pop();
+        }
+    }
+    false
+}
+
+/// Augmenting-path search over precomputed candidate rows.
+fn augment_candidates(
+    root: u32,
+    candidates: &[Vec<u32>],
+    match_col: &mut [Option<u32>],
+    match_row: &mut [Option<u32>],
+    visited: &mut [u32],
+    generation: u32,
+) -> bool {
+    let mut path: Vec<u32> = vec![root];
+    let mut chosen: Vec<u32> = vec![0];
+    let mut next: Vec<usize> = vec![0];
+    while let Some(&current) = path.last() {
+        let rows = &candidates[current as usize];
+        let depth = path.len() - 1;
+        let mut advanced = false;
+        while next[depth] < rows.len() {
+            let row = rows[next[depth]];
+            next[depth] += 1;
+            if visited[row as usize] == generation {
+                continue;
+            }
+            visited[row as usize] = generation;
+            chosen[depth] = row;
+            match match_row[row as usize] {
+                None => {
+                    for level in (0..=depth).rev() {
+                        let column = path[level];
+                        let matched_row = chosen[level];
+                        match_col[column as usize] = Some(matched_row);
+                        match_row[matched_row as usize] = Some(column);
+                    }
+                    return true;
+                }
+                Some(next_column) => {
+                    path.push(next_column);
+                    chosen.push(0);
+                    next.push(0);
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+        if !advanced {
+            path.pop();
+            chosen.pop();
+            next.pop();
+        }
+    }
+    false
 }
 
 /// Whether the pattern is structurally symmetric.
@@ -986,6 +1377,51 @@ mod tests {
             .factor(&SparseMatrix::<f64>::zeroed(pattern))
             .unwrap();
         assert_eq!(lu.n(), 0);
+    }
+
+    #[test]
+    fn mna_analysis_eliminates_branch_laws_before_nodes() {
+        // One node voltage (column 0), one branch current (column 1); the
+        // tableau is [[0, 1], [1, -R]] with `R = 1`. The branch law must be
+        // eliminated first, and the node voltage pivots on the KCL row, whose
+        // diagonal appears as fill.
+        let pattern = Pattern::from_pairs(2, 2, vec![(0, 1), (1, 0), (1, 1)]);
+        let columns = std::iter::once(1..2).collect();
+        let blocks = vec![LocalBlock { rows: 1..2, columns }];
+        let symbolic = SymbolicLu::analyze_mna(&pattern, 1, &blocks).expect("mna analysis");
+        assert_eq!(symbolic.column_order(), &[1, 0]);
+        assert_eq!(symbolic.pivot_row(0), 1);
+        assert_eq!(symbolic.pivot_row(1), 0);
+
+        let mut a = SparseMatrix::<f64>::zeroed(pattern);
+        a.set(0, 1, 1.0);
+        a.set(1, 0, 1.0);
+        a.set(1, 1, -1.0);
+        let mut lu = symbolic.factor(&a).expect("factors");
+        // K [v, i]^T = [1, 0.5]^T gives i = 1, v = 1.5.
+        let mut b = vec![1.0, 0.5];
+        lu.solve(&mut b);
+        assert_close(&b, &[1.5, 1.0]);
+    }
+
+    #[test]
+    fn mna_analysis_handles_a_branch_without_a_local_pivot() {
+        // Ideal voltage source: KCL row 0 has the current, the source row 1 has
+        // the voltage, so the pairing falls back to the phase-2 graph.
+        let pattern = Pattern::from_pairs(2, 2, vec![(0, 1), (1, 0)]);
+        let columns = std::iter::once(1..2).collect();
+        let blocks = vec![LocalBlock { rows: 1..2, columns }];
+        let symbolic = SymbolicLu::analyze_mna(&pattern, 1, &blocks).expect("mna analysis");
+        assert_eq!(symbolic.column_order(), &[0, 1]);
+
+        let mut a = SparseMatrix::<f64>::zeroed(pattern);
+        a.set(0, 1, 1.0);
+        a.set(1, 0, 1.0);
+        let mut lu = symbolic.factor(&a).expect("factors");
+        // [[0, 1], [1, 0]] [v, i]^T = [1, 0.5]^T -> v = 0.5, i = 1.
+        let mut b = vec![1.0, 0.5];
+        lu.solve(&mut b);
+        assert_close(&b, &[0.5, 1.0]);
     }
 }
 

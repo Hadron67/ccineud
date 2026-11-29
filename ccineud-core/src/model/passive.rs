@@ -37,6 +37,13 @@ pub(crate) fn resistor_fill_spec(spec: &mut ElementSpec) {
 }
 
 /// Plan of a resistor.
+///
+/// `r == 0` is a structure predicate (the branch is a zero-impedance
+/// connection), so the plan drops the branch-current term: the equation becomes
+/// `v0 - v1 = 0` and the current is determined by KCL, exactly like an ideal
+/// voltage source with a zero value. Keeping a structurally present but
+/// numerically zero diagonal would make the static pivot choice pick a zero
+/// pivot.
 pub(crate) fn resistor_plan(r: f64, plan: &mut ElementPlan) {
     plan.clear();
     plan.rows = 1;
@@ -44,16 +51,24 @@ pub(crate) fn resistor_plan(r: f64, plan: &mut ElementPlan) {
         .push(PlanTerm::new(0, VarRef::TerminalVoltage(0)));
     plan.k_terms
         .push(PlanTerm::new(0, VarRef::TerminalVoltage(1)));
-    plan.k_terms.push(PlanTerm::new(0, VarRef::GroupCurrent(0)));
+    if r != 0.0 {
+        plan.k_terms.push(PlanTerm::new(0, VarRef::GroupCurrent(0)));
+    }
     plan.edges.push(VoltageEdge::between(0, 1, r == 0.0, false));
 }
 
 /// Coefficients of a resistor.
 pub(crate) fn resistor_coefficients(r: f64, plan: &ElementPlan, out: &mut Coefficients) {
     out.prepare(plan);
-    out.k[0] = Complex64::new(1.0, 0.0);
-    out.k[1] = Complex64::new(-1.0, 0.0);
-    out.k[2] = Complex64::new(-r, 0.0);
+    for (slot, term) in plan.k_terms.iter().enumerate() {
+        let value = match term.var {
+            VarRef::TerminalVoltage(0) => Complex64::new(1.0, 0.0),
+            VarRef::TerminalVoltage(1) => Complex64::new(-1.0, 0.0),
+            VarRef::GroupCurrent(0) => Complex64::new(-r, 0.0),
+            _ => Complex64::ZERO,
+        };
+        out.k[slot] = value;
+    }
 }
 
 /// Declaration of a capacitor.

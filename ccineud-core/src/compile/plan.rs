@@ -3,7 +3,7 @@
 //! factorisation shared by both channels.
 
 use crate::diag::{Code, Diagnostic};
-use crate::linalg::{Pattern, SymbolicLu};
+use crate::linalg::{LocalBlock, Pattern, SymbolicLu};
 use crate::model::spec::{Origin, PlanTerm, VarRef};
 use crate::model::Channel;
 
@@ -86,12 +86,14 @@ impl Builder<'_> {
             };
             let rows = number.rows;
             let x_len = number.x_len;
+            let node_count = number.node_voltage_count;
             let mut k_pairs: Vec<(u32, u32)> = number
                 .kcl
                 .iter()
                 .map(|(row, col, _)| (*row, *col))
                 .collect();
             let mut c_pairs: Vec<(u32, u32)> = Vec::new();
+            let mut local_blocks: Vec<LocalBlock> = Vec::new();
 
             for element in &cluster_elements[cluster_index] {
                 let index = element.index as usize;
@@ -103,6 +105,34 @@ impl Builder<'_> {
                     Some(compiled) => compiled,
                     None => continue,
                 };
+                // The element-local block used to pick stable pivots: its own
+                // equation rows and its own group-current / extra-unknown
+                // columns.
+                let plan_rows = raw[chosen.index()].rows;
+                let group_current_count = compiled
+                    .terminal_current_local
+                    .iter()
+                    .filter(|value| value.is_some())
+                    .count() as u32;
+                let extra_count = self.specs[index]
+                    .as_ref()
+                    .map(|spec| spec.extra_unknowns)
+                    .unwrap_or(0);
+                let mut columns = Vec::new();
+                if group_current_count > 0 {
+                    let start = compiled.group_current_local_start;
+                    columns.push(start..start + group_current_count);
+                }
+                if extra_count > 0 {
+                    let start = compiled.extra_local_start;
+                    columns.push(start..start + extra_count);
+                }
+                if plan_rows > 0 || !columns.is_empty() {
+                    local_blocks.push(LocalBlock {
+                        rows: compiled.row_local_start..compiled.row_local_start + plan_rows,
+                        columns,
+                    });
+                }
                 let mut local = [LocalPlan::default(), LocalPlan::default()];
                 for channel in Channel::iter() {
                     let plan = &raw[channel.index()];
@@ -150,19 +180,21 @@ impl Builder<'_> {
 
             let k_pattern = Pattern::from_pairs(rows, x_len, k_pairs);
             let c_pattern = Pattern::from_pairs(rows, x_len, c_pairs);
-            let symbolic = match SymbolicLu::analyze(&k_pattern) {
-                Ok(symbolic) => Some(symbolic),
-                Err(_) => {
-                    let mut diagnostic = Diagnostic::error(Code::SymbolicSingular).with_message(
-                        "K pattern is structurally singular: no non-zero transversal exists",
-                    );
-                    for element in &cluster_elements[cluster_index] {
-                        diagnostic = diagnostic.with_element(*element);
+            let symbolic =
+                match SymbolicLu::analyze_mna(&k_pattern, node_count, &local_blocks) {
+                    Ok(symbolic) => Some(symbolic),
+                    Err(_) => {
+                        let mut diagnostic =
+                            Diagnostic::error(Code::SymbolicSingular).with_message(
+                                "K pattern is structurally singular: no stable pivot ordering exists",
+                            );
+                        for element in &cluster_elements[cluster_index] {
+                            diagnostic = diagnostic.with_element(*element);
+                        }
+                        self.diags.push(diagnostic);
+                        None
                     }
-                    self.diags.push(diagnostic);
-                    None
-                }
-            };
+                };
             self.clusters[cluster_index].k_pattern = Some(k_pattern);
             self.clusters[cluster_index].c_pattern = Some(c_pattern);
             self.clusters[cluster_index].symbolic = symbolic;
