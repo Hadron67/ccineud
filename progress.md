@@ -13,7 +13,7 @@
 | `field`（`Complex`、`Scalar`） | ✅ | Smith 除法、`hypot` 模、`f64`/`Complex64` 两个标量域 |
 | `linalg::dense`（`Mat`、视图、稠密 LU） | ✅ | 行优先 `Mat`、`MatView`/`ArrayView`、部分主元 LU、多右端 |
 | `linalg::sparse`（`Pattern`、`SparseMatrix`） | ✅ | CSC 模式 + 固定模式数值矩阵 |
-| `linalg::symbolic`（结构主元、消元序、填充） | ✅ | 完美匹配 + 最小度 + 精确符号消元 |
+| `linalg::symbolic`（结构主元、消元序、填充） | ✅ | 完美匹配（对称模式优先对角）+ 嵌套分解排序 + 精确符号消元 |
 | `linalg::numeric`（数值 LU、三角回代） | ✅ | 无行交换的静态主元 LU |
 | `model`：网表 / 句柄 / 通道 | ✅ | `Netlist`、`Node`、`Element`、双向索引、`compact`/`Remap` |
 | `model`：声明与计划契约 | ✅ | `ElementSpec`、`ElementPlan`、`PlanCtx`/`StampCtx`、`Work` 与三个求值上下文 |
@@ -34,6 +34,47 @@
 ```bash
 cargo test -p ccineud-core
 cargo clippy -p ccineud-core --all-targets
+```
+
+## 停止点摘要（2026-11-29）
+
+**主链路已完成**：`ccineud-core` 从网表/编辑到编译、数值求解、界面 Newton、单步推进、
+`World` 生命周期/事件/快照、确定性存档与 API 再导出，全部可运行；`wasm32-unknown-unknown`
+目标可编译（本机已安装该 target）。
+
+- 测试：`cargo test -p ccineud-core` → **107 个单测 + 1 个密集节点法参考集成测试全绿**；
+  `cargo clippy -p ccineud-core --all-targets` 无警告；`cargo build -p ccineud-core
+  --target wasm32-unknown-unknown` 通过。
+- 回归：`tests/regression.rs` 的 5x5 电阻网格与独立的稠密节点法逐点一致（`<1e-9`）；
+  `#[ignore]` 的网格规模冒烟测试默认 `nb=40`（1600 结点，release 下编译约 72ms、
+  第一步约 147ms），可用 `CCINEUD_GRID=<nb>` 调整。
+- 最后一次提交见 `git log` 最新一条；本文件随该提交一起收尾。
+
+### 已知 blocker / 未完成项（按优先级）
+
+1. **大网稀疏 LU 的数值稳定性（blocker）**：静态主元（无行交换）LU 在 60x60=3600
+   结点的均匀电阻网格上会命中零主元并返回 `NumericSingular`（不产生 NaN，但该步被拒）；
+   40x40=1600 结点正常。文档的 6400/25000 结点目标因此尚未达到。可选方向：
+   - 「电流/额外未知量先消、元件行作主元」的物理匹配 + 节点子图嵌套分解（不改 LU 数据结构，
+     先试，最可能修好被动电路）；
+   - 或实现带行交换/动态填充的稀疏部分主元 LU（通用，但要把 symbolic/numeric 的静态
+     L/U slot 设计重做）。
+2. **性能**：嵌套分解把 1600 结点的编译从 121s 降到约 72ms，但第一步数值分解仍约 147ms
+   （release），离文档「每步约 1ms、只做两次回代」的目标还远；主因是填充排序质量与
+   数值分解实现，需要在 1 的基础上继续。
+3. **`ccineud-wasm` crate 与 typed array 快照导出**未做；`api` 目前只是再导出薄层。
+4. **`HMode::Full`** 未实现（只有 `MeasurementRows`）；动态变体的存档需要宿主工厂注册表。
+5. 尚未按 `doc/experiments/` 做 Python 参考轨迹对照；目前只有解析解/稠密节点法与
+   自测界面 Jacobian 的回归。
+
+### 常用命令
+
+```bash
+cargo test -p ccineud-core
+cargo clippy -p ccineud-core --all-targets
+cargo build -p ccineud-core --target wasm32-unknown-unknown
+cargo test -p ccineud-core --release --test regression -- --ignored --nocapture
+CCINEUD_GRID=40 cargo test -p ccineud-core --release --test regression grid_scale_smoke -- --ignored --nocapture
 ```
 
 ## 已完成的决定
@@ -521,13 +562,6 @@ cargo clippy -p ccineud-core --all-targets
 - 回归：新增 `tests/regression.rs`：5x5 电阻网格与独立的稠密节点法参考解逐点一致
   （`<1e-9`）；另有一个 `#[ignore]` 的网格规模冒烟测试（`CCINEUD_GRID` 控制 `nb`，
   默认 40；更大规模在静态主元 LU 稳定化前会报 `NumericSingular`）。
-
-## 尚未实现（下一轮）
-
-- `export_state`/`import_state`（确定性二进制 blob + 摘要校验）与 `StateBlob`。
-- `api` 薄层与 `ccineud-wasm` 绑定（JSON 编辑、typed array 快照）。
-- 按块/按通道的 `Dirty` 细化、完整 `H` 模式、`Dynamic` 存档工厂注册表。
-- `doc/experiments/` 的 Python 参考轨迹对照与更大规模的回归/性能测试。
 
 ## 存档与 API（本轮）
 
