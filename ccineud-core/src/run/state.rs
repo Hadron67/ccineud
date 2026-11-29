@@ -10,7 +10,7 @@ use crate::config::{Config, InitTarget, InitialPlan, Segment};
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::ids::{ElementId, NodeId};
-use crate::model::{Channel, UnknownKind};
+use crate::model::{Channel, Remap, UnknownKind};
 use crate::scheme::Scheme;
 
 /// Simulation state.
@@ -85,7 +85,7 @@ impl State {
             columns_dirty: true,
             warnings: Vec::new(),
         };
-        state.initialize(compiled, config, numbering_version)?;
+        state.initialize(compiled, config, numbering_version, true)?;
         Ok(state)
     }
 
@@ -115,7 +115,140 @@ impl State {
         self.numbering_version = numbering_version;
         self.columns_dirty = true;
         self.warnings.clear();
-        self.initialize(compiled, config, numbering_version)
+        self.initialize(compiled, config, numbering_version, false)
+    }
+
+    /// Creates an all-default state without applying the initial-value plan.
+    ///
+    /// Used by `World::new` (an empty netlist cannot satisfy a user plan) and
+    /// by structural state carry-over, which must not replay the plan.
+    pub fn blank(compiled: &Compiled, config: &Config, numbering_version: u32) -> State {
+        let mut state = State {
+            x_dc: vec![0.0; compiled.x_len(Channel::Dc) as usize],
+            x_ac: vec![Complex64::ZERO; compiled.x_len(Channel::Ac) as usize],
+            u: vec![0.0; compiled.layout.n_u as usize],
+            u_prev: vec![0.0; compiled.layout.n_u as usize],
+            z: vec![0.0; compiled.n_z as usize],
+            y: vec![0.0; compiled.layout.n_y as usize],
+            y_prev: vec![0.0; compiled.layout.n_y as usize],
+            columns: vec![0.0; compiled.layout.n_columns as usize],
+            t: 0.0,
+            phi: 0.0,
+            omega: config.omega_ref,
+            dt: config.sorted_levels().last().copied().unwrap_or(1e-3),
+            scheme: Scheme::Trapezoidal,
+            step_count: 0,
+            rejected_steps: 0,
+            refactorizations: 0,
+            numbering_version,
+            columns_dirty: true,
+            warnings: Vec::new(),
+        };
+        state.apply_interface_defaults(compiled);
+        state
+    }
+
+    /// Carries the surviving values of `old` into a state for `new`.
+    ///
+    /// Matching is by semantic key (channel + node voltage / element segment +
+    /// index), never by slot; for a compaction pass `remap` translates the new
+    /// handles back to the old ones. Slots that do not match take their
+    /// defaults (interface unknowns) or zero, and the initial-value plan is not
+    /// replayed.
+    pub fn carry_over(
+        old_compiled: &Compiled,
+        old: &State,
+        new_compiled: &Compiled,
+        remap: Option<&Remap>,
+        numbering_version: u32,
+    ) -> State {
+        let mut new = State::blank(new_compiled, &Config::default(), numbering_version);
+        new.t = old.t;
+        new.phi = old.phi;
+        new.omega = old.omega;
+        new.dt = old.dt;
+        new.scheme = old.scheme;
+        new.step_count = old.step_count;
+        new.rejected_steps = old.rejected_steps;
+        new.refactorizations = old.refactorizations;
+        new.warnings = old.warnings.clone();
+        new.columns_dirty = true;
+
+        let node_inverse = inverse_nodes(remap);
+        let element_inverse = inverse_elements(remap);
+
+        // Node voltages, keyed by `NodeId`; private nodes have no key.
+        for (index, node) in new_compiled.layout.nodes.iter().enumerate() {
+            let Some(node) = node else { continue };
+            let new_id = NodeId::new(index as u32);
+            let old_id = match &node_inverse {
+                None => new_id,
+                Some(map) => match map.get(index).copied().flatten() {
+                    Some(id) => id,
+                    None => continue,
+                },
+            };
+            let Some(old_layout) = old_compiled
+                .layout
+                .nodes
+                .get(old_id.index as usize)
+                .and_then(|value| value.as_ref())
+            else {
+                continue;
+            };
+            for channel in Channel::iter() {
+                if let (Some(old_slot), Some(new_slot)) = (
+                    old_layout.voltage[channel.index()],
+                    node.voltage[channel.index()],
+                ) {
+                    copy_x(channel, old, old_slot as usize, &mut new, new_slot as usize);
+                }
+            }
+        }
+
+        // Group currents, extra unknowns and interface unknowns.
+        for (index, element) in new_compiled.elements.iter().enumerate() {
+            let Some(element) = element else { continue };
+            let new_id = ElementId::new(index as u32);
+            let old_id = match &element_inverse {
+                None => new_id,
+                Some(map) => match map.get(index).copied().flatten() {
+                    Some(id) => id,
+                    None => continue,
+                },
+            };
+            let Some(old_element) = old_compiled.element(old_id) else {
+                continue;
+            };
+            for channel in Channel::iter() {
+                let Some(new_slots) = element.slots.per_channel[channel.index()].as_ref() else {
+                    continue;
+                };
+                let Some(old_slots) = old_element.slots.per_channel[channel.index()].as_ref()
+                else {
+                    continue;
+                };
+                let count = new_slots.group_current.len();
+                for offset in 0..count {
+                    let new_slot = new_slots.group_current.start as usize + offset;
+                    let old_slot = old_slots.group_current.start as usize + offset;
+                    copy_x(channel, old, old_slot, &mut new, new_slot);
+                }
+                let extras = new_slots.extra.len().min(old_slots.extra.len());
+                for offset in 0..extras {
+                    let new_slot = new_slots.extra.start as usize + offset;
+                    let old_slot = old_slots.extra.start as usize + offset;
+                    copy_x(channel, old, old_slot, &mut new, new_slot);
+                }
+            }
+            let u = element.slots.u.len().min(old_element.slots.u.len());
+            for offset in 0..u {
+                let new_slot = element.slots.u.start as usize + offset;
+                let old_slot = old_element.slots.u.start as usize + offset;
+                new.u[new_slot] = old.u[old_slot];
+            }
+        }
+        new
     }
 
     fn initialize(
@@ -123,9 +256,14 @@ impl State {
         compiled: &Compiled,
         config: &Config,
         numbering_version: u32,
+        strict: bool,
     ) -> Result<(), Diagnostics> {
         self.apply_interface_defaults(compiled);
-        let diagnostics = validate_initial_plan(compiled, &config.init);
+        let diagnostics = if strict {
+            validate_initial_plan(compiled, &config.init)
+        } else {
+            validate_initial_plan_lenient(compiled, &config.init)
+        };
         if has_error(&diagnostics) {
             return Err(diagnostics);
         }
@@ -383,6 +521,58 @@ pub fn validate_initial_plan(compiled: &Compiled, plan: &InitialPlan) -> Diagnos
     diagnostics
 }
 
+/// Lenient initial-plan check used after edits.
+///
+/// Entries whose target object disappeared are simply dropped at replay time
+/// (the document requires that), so they are not errors here; surviving
+/// entries are still checked for slot ranges and channel declarations.
+pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) -> Diagnostics {
+    let mut diagnostics = Diagnostics::new();
+    for value in &plan.values {
+        if !value.value.is_finite() {
+            diagnostics.push(
+                Diagnostic::error(Code::ParamNonFinite).with_message("initial value is not finite"),
+            );
+            continue;
+        }
+        match value.segment {
+            Segment::InterfaceUnknown => {
+                let InitTarget::Element(element) = value.target else {
+                    continue;
+                };
+                let Some(compiled_element) = compiled.element(element) else {
+                    continue;
+                };
+                if value.index as usize >= compiled_element.slots.u.len() {
+                    diagnostics.push(
+                        Diagnostic::error(Code::InitialValueInvalid)
+                            .with_message("interface-unknown index out of range"),
+                    );
+                }
+            }
+            Segment::NodeVoltage | Segment::GroupCurrent | Segment::ExtraUnknown => {
+                let Some(channel) = value.channel else {
+                    diagnostics.push(
+                        Diagnostic::error(Code::InitialValueInvalid)
+                            .with_message("an x initial value needs a channel"),
+                    );
+                    continue;
+                };
+                if x_slot(compiled, channel, value).is_none() {
+                    continue;
+                }
+                if value.value != 0.0 && !plan.channels[channel.index()] {
+                    diagnostics.push(
+                        Diagnostic::error(Code::InitialValueChannelUndeclared)
+                            .with_message("non-zero initial value on an undeclared channel"),
+                    );
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
 /// Weighted reference-frequency update from the frequency reports.
 ///
 /// Returns the new angular frequency, or `None` when no element reports (the
@@ -429,4 +619,43 @@ pub fn reported_frequency(compiled: &Compiled, state: &State) -> Option<f64> {
         return None;
     }
     Some(total / total_weight)
+}
+
+/// New node index -> old handle, when compacting.
+fn inverse_nodes(remap: Option<&Remap>) -> Option<Vec<Option<NodeId>>> {
+    let remap = remap?;
+    let mut map: Vec<Option<NodeId>> = vec![None; remap.nodes.len()];
+    for (old, new) in remap.nodes.iter().enumerate() {
+        if let Some(new) = new {
+            if (new.index as usize) < map.len() {
+                map[new.index as usize] = Some(NodeId::new(old as u32));
+            }
+        }
+    }
+    Some(map)
+}
+
+/// New element index -> old handle, when compacting.
+fn inverse_elements(remap: Option<&Remap>) -> Option<Vec<Option<ElementId>>> {
+    let remap = remap?;
+    let mut map: Vec<Option<ElementId>> = vec![None; remap.elements.len()];
+    for (old, new) in remap.elements.iter().enumerate() {
+        if let Some(new) = new {
+            if (new.index as usize) < map.len() {
+                map[new.index as usize] = Some(ElementId::new(old as u32));
+            }
+        }
+    }
+    Some(map)
+}
+
+fn copy_x(channel: Channel, old: &State, old_slot: usize, new: &mut State, new_slot: usize) {
+    match channel {
+        Channel::Dc => {
+            new.x_dc[new_slot] = old.x_dc[old_slot];
+        }
+        Channel::Ac => {
+            new.x_ac[new_slot] = old.x_ac[old_slot];
+        }
+    }
 }

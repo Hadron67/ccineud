@@ -1,0 +1,363 @@
+//! Advancing time, events and the reference-frequency update.
+//!
+//! Event application is an atomic netlist replacement: a structural
+//! replacement is compiled on a temporary clone first and only committed when
+//! the structural check passes. `advance` stops at event times, so an event is
+//! always applied at a step boundary.
+
+use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
+use crate::ids::ElementId;
+use crate::model::spec::ElementSpec;
+use crate::model::{ElementData, ElementOp};
+use crate::run::{reported_frequency, State};
+use crate::scheme::Scheme;
+
+use super::edit::{grade, GradeCtx};
+use super::{DirtyLevel, World};
+
+/// One scheduled element replacement.
+#[derive(Clone, Debug)]
+pub struct Event {
+    /// Time of the replacement.
+    pub time: f64,
+    /// Element to replace.
+    pub element: ElementId,
+    /// New data; its terminal count must equal the element's.
+    pub data: ElementData,
+}
+
+/// Summary of one `advance` / `advance_for` / `step` call.
+#[derive(Clone, Debug)]
+pub struct StepReport {
+    /// Time after the call.
+    pub t: f64,
+    /// Step size of the last accepted step.
+    pub dt: f64,
+    /// Cumulative accepted step count.
+    pub steps: u64,
+    /// Cumulative rejected step count.
+    pub rejected: u64,
+    /// Current integration scheme.
+    pub scheme: Scheme,
+    /// Events applied during this call.
+    pub events_applied: u32,
+    /// Warnings produced during this call.
+    pub warnings: Diagnostics,
+}
+
+impl World {
+    /// Replaces the whole event table.
+    pub fn set_events(&mut self, events: Vec<Event>) -> Result<(), Diagnostics> {
+        self.ensure_not_editing()?;
+        if events.len() > self.config_ref().event_capacity {
+            return Err(vec![Diagnostic::error(Code::EventTableInvalid)
+                .with_message("event table exceeds the configured capacity")]);
+        }
+        let mut diagnostics = Diagnostics::new();
+        let mut previous = f64::NEG_INFINITY;
+        for event in &events {
+            if !event.time.is_finite() || event.time <= previous {
+                diagnostics.push(
+                    Diagnostic::error(Code::EventTableInvalid)
+                        .with_message("event times must be finite and strictly increasing"),
+                );
+            }
+            previous = event.time;
+            let Some(element) = self.netlist().elements.get(event.element.index) else {
+                diagnostics.push(
+                    Diagnostic::error(Code::EventTableInvalid)
+                        .with_element(event.element)
+                        .with_message("event references a vacant element"),
+                );
+                continue;
+            };
+            let mut spec = ElementSpec::new();
+            event.data.fill_element_spec(&mut spec);
+            if spec.terminals.len() != element.terminals.len() {
+                diagnostics.push(
+                    Diagnostic::error(Code::EventTableInvalid)
+                        .with_element(event.element)
+                        .with_message("event data changes the terminal count"),
+                );
+            }
+        }
+        if has_error(&diagnostics) {
+            return Err(diagnostics);
+        }
+        self.events_mut().clear();
+        self.events_mut().extend(events);
+        let cursor = self
+            .events_ref()
+            .iter()
+            .position(|event| event.time >= self.state().t)
+            .unwrap_or(self.events_ref().len());
+        self.set_event_cursor(cursor);
+        Ok(())
+    }
+
+    /// Clears the event table.
+    pub fn clear_events(&mut self) {
+        self.events_mut().clear();
+        self.set_event_cursor(0);
+    }
+
+    /// Time of the next pending event, if any.
+    pub fn next_event_time(&self) -> Option<f64> {
+        self.events_ref()
+            .get(self.event_cursor())
+            .map(|event| event.time)
+    }
+
+    /// Advances to the absolute time `until`.
+    pub fn advance(&mut self, until: f64) -> Result<StepReport, Diagnostics> {
+        self.ensure_not_editing()?;
+        let config_diagnostics = self.config_ref().validate();
+        if has_error(&config_diagnostics) {
+            return Err(config_diagnostics);
+        }
+        let mut events_applied = 0u32;
+        let mut warnings = Diagnostics::new();
+        while self.state().t < until {
+            // A due event is applied before the next step.
+            if let Some(time) = self.next_event_time() {
+                if due(time, self.state().t) {
+                    self.apply_event()?;
+                    events_applied += 1;
+                    continue;
+                }
+            }
+            if self.state().t >= self.next_omega_update() - 1e-12 * (1.0 + self.state().t.abs()) {
+                self.update_omega(&mut warnings);
+            }
+            self.ensure_numeric()?;
+            // The step is truncated at the next event or frequency-update
+            // boundary, so both land exactly on a step boundary.
+            let mut stop = until;
+            if let Some(time) = self.next_event_time() {
+                if time < stop {
+                    stop = time;
+                }
+            }
+            if self.next_omega_update() < stop {
+                stop = self.next_omega_update();
+            }
+            if stop <= self.state().t {
+                stop = until;
+            }
+            let scheme = if self.state().t < self.implicit_until() {
+                Scheme::ImplicitEuler
+            } else {
+                Scheme::Trapezoidal
+            };
+            let numeric = self
+                .numeric
+                .as_mut()
+                .expect("numeric product must exist after ensure_numeric");
+            crate::run::tick(
+                &self.compiled,
+                &self.netlist,
+                &self.config,
+                scheme,
+                stop,
+                &mut self.state,
+                numeric,
+                &mut self.workspace,
+            )?;
+            self.set_snapshot_dirty();
+        }
+        warnings.extend(self.take_pending_warnings());
+        Ok(StepReport {
+            t: self.state().t,
+            dt: self.state().dt,
+            steps: self.state().step_count,
+            rejected: self.state().rejected_steps,
+            scheme: self.state().scheme,
+            events_applied,
+            warnings,
+        })
+    }
+
+    /// Advances by a relative amount.
+    pub fn advance_for(&mut self, dt: f64) -> Result<StepReport, Diagnostics> {
+        self.advance(self.state().t + dt)
+    }
+
+    /// Performs one step (or applies one due event / frequency update).
+    pub fn step(&mut self) -> Result<StepReport, Diagnostics> {
+        self.ensure_not_editing()?;
+        let config_diagnostics = self.config_ref().validate();
+        if has_error(&config_diagnostics) {
+            return Err(config_diagnostics);
+        }
+        let mut events_applied = 0u32;
+        let mut warnings = Diagnostics::new();
+        if let Some(time) = self.next_event_time() {
+            if due(time, self.state().t) {
+                self.apply_event()?;
+                events_applied += 1;
+                warnings.extend(self.take_pending_warnings());
+                return Ok(StepReport {
+                    t: self.state().t,
+                    dt: 0.0,
+                    steps: self.state().step_count,
+                    rejected: self.state().rejected_steps,
+                    scheme: self.state().scheme,
+                    events_applied,
+                    warnings,
+                });
+            }
+        }
+        if self.state().t >= self.next_omega_update() - 1e-12 * (1.0 + self.state().t.abs()) {
+            self.update_omega(&mut warnings);
+        }
+        self.ensure_numeric()?;
+        let max_step = self.config.step_levels.iter().copied().fold(0.0, f64::max);
+        let mut stop = self.state().t + max_step;
+        if let Some(time) = self.next_event_time() {
+            if time < stop {
+                stop = time;
+            }
+        }
+        if self.next_omega_update() < stop {
+            stop = self.next_omega_update();
+        }
+        let scheme = if self.state().t < self.implicit_until() {
+            Scheme::ImplicitEuler
+        } else {
+            Scheme::Trapezoidal
+        };
+        let numeric = self
+            .numeric
+            .as_mut()
+            .expect("numeric product must exist after ensure_numeric");
+        crate::run::tick(
+            &self.compiled,
+            &self.netlist,
+            &self.config,
+            scheme,
+            stop,
+            &mut self.state,
+            numeric,
+            &mut self.workspace,
+        )?;
+        self.set_snapshot_dirty();
+        warnings.extend(self.take_pending_warnings());
+        Ok(StepReport {
+            t: self.state().t,
+            dt: self.state().dt,
+            steps: self.state().step_count,
+            rejected: self.state().rejected_steps,
+            scheme: self.state().scheme,
+            events_applied,
+            warnings,
+        })
+    }
+
+    /// Applies the next due event.
+    fn apply_event(&mut self) -> Result<(), Diagnostics> {
+        let cursor = self.event_cursor();
+        let Some(event) = self.events_ref().get(cursor).cloned() else {
+            return Ok(());
+        };
+        let Some(old) = self
+            .netlist()
+            .elements
+            .get(event.element.index)
+            .map(|value| value.data.clone())
+        else {
+            // The element disappeared; drop the event with a warning.
+            self.set_event_cursor(cursor + 1);
+            self.push_warning(
+                Diagnostic::warning(Code::EventDropped)
+                    .with_element(event.element)
+                    .with_message("event dropped: element vanished"),
+            );
+            return Ok(());
+        };
+        let mut spec = ElementSpec::new();
+        event.data.fill_element_spec(&mut spec);
+        if spec.terminals.len() != old.terminal_count() as usize {
+            return Err(vec![Diagnostic::error(Code::EventTableInvalid)
+                .with_element(event.element)
+                .with_message("event data changes the terminal count")]);
+        }
+        let grade_ctx = GradeCtx {
+            dt: self.state().dt,
+            scheme: self.state().scheme,
+            omega: self.state().omega,
+            phi: self.state().phi,
+            t: self.state().t,
+        };
+        let level = grade(&old, &event.data, &grade_ctx);
+        if level == DirtyLevel::Structure {
+            // Compile a temporary netlist first: no write on failure.
+            let mut netlist = self.netlist().clone();
+            netlist
+                .replace_element_data(event.element, event.data.clone())
+                .map_err(|error| {
+                    vec![Diagnostic::error(error.code()).with_element(event.element)]
+                })?;
+            let epoch = self.topo_epoch_value().wrapping_add(1);
+            let compiled = crate::compile::compile(&netlist, self.config.init.channels, epoch)?;
+            let diagnostics =
+                crate::run::validate_initial_plan_lenient(&compiled, &self.config.init);
+            if has_error(&diagnostics) {
+                return Err(diagnostics);
+            }
+            let version = self.numbering_version().wrapping_add(1);
+            let state = State::carry_over(
+                self.compiled_ref(),
+                self.state_ref(),
+                &compiled,
+                None,
+                version,
+            );
+            self.replace_netlist(netlist);
+            self.set_compiled(compiled);
+            self.set_topo_epoch(epoch);
+            self.set_numbering_version(version);
+            *self.state_mut() = state;
+            self.resize_products();
+        } else {
+            self.netlist
+                .replace_element_data(event.element, event.data.clone())
+                .map_err(|error| {
+                    vec![Diagnostic::error(error.code()).with_element(event.element)]
+                })?;
+            if level == DirtyLevel::Numeric {
+                *self.numeric_mut() = None;
+            }
+        }
+        self.set_event_cursor(cursor + 1);
+        // A window of implicit Euler follows every event.
+        let until = self.state().t + self.config.implicit_euler_window;
+        self.set_implicit_until(until);
+        Ok(())
+    }
+
+    /// Weighted reference-frequency update; only the AC channel is affected.
+    fn update_omega(&mut self, warnings: &mut Diagnostics) {
+        match reported_frequency(self.compiled_ref(), self.state_ref()) {
+            Some(omega) => {
+                if omega != self.state().omega {
+                    self.state_mut().omega = omega;
+                    *self.numeric_mut() = None;
+                }
+            }
+            None => warnings.push(Diagnostic::warning(Code::FrequencyUpdateSkipped)),
+        }
+        let interval = self.config.omega_update_interval;
+        let mut next = self.next_omega_update();
+        let now = self.state().t;
+        let tolerance = 1e-12 * (1.0 + now.abs());
+        while next <= now + tolerance {
+            next += interval;
+        }
+        self.set_next_omega_update(next);
+    }
+}
+
+/// Due-time test tolerant of floating-point step accumulation.
+fn due(event_time: f64, t: f64) -> bool {
+    event_time <= t + 1e-12 * (1.0 + t.abs())
+}

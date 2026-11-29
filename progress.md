@@ -22,9 +22,12 @@
 | `compile` | ✅ | 私有节点、岛/参考点、耦合族/块、跳空、编号、K/C 模式、符号分解、结构检查 |
 | `solve` | ✅ | K/C/E/B 组装、数值 LU、`H_y`、b0 与两次回代 |
 | `interface` | ✅ | `u`/`z`/`y` 槽位、两级链式法则、按耦合分量的 Newton、快照列求值 |
-| `run` | 🚧 | 状态/初值、步长档位与退避、单步 tick 已完成；事件表、参考频率更新与 `advance`/`step` 主循环随 `World` 一起接 |
-| `world` / `api` / `snapshot` | ⬜ | `World`、编辑与分级、快照、诊断流水线 |
-| 测试 | 🚧 | 89 个单测全绿（含界面 Jacobian/Newton 与 RC、发电机的单步集成）；`World` 生命周期/事件/存档测试待补 |
+| `run` | ✅ | 状态/初值、步长档位与退避、单步 tick、参考频率上报 |
+| `world` | ✅ | 生命周期、编辑与自动分级、事件、`advance`/`step`、`layout`/`snapshot`/`state` |
+| `snapshot` | ✅ | SoA 快照与惰性重建 |
+| 存档 `export_state`/`import_state` | ⬜ | 确定性 blob + 摘要 |
+| `api` 薄层 / wasm 绑定 | ⬜ | `ccineud-wasm` 与 typed array 导出 |
+| 测试 | 🚧 | 101 个单测全绿（含 World 的编辑分级、事件、compact、重放确定性）；存档往返与 wasm 边界测试待补 |
 
 测试命令：
 
@@ -403,3 +406,82 @@ cargo clippy -p ccineud-core --all-targets
 - **测试**：RC 梯形衰减两步（含 `C x_prev` 与 `20/21`、`19/21` 递推）、多步确定性
   （两次运行逐位相同）、发电机单步摆动方程（`Ω=1/0.9975`、`δ=1.253e-5`）、
   事件式步长截断（剩余跨度 0.03 < 最小档 0.1）。
+
+## World 层（world / snapshot）的决定
+
+- **组合根**：`World` 持有 `netlist`、`config`、`events`、`topo_epoch`、
+  `numbering_version`、`dirty`、`edits_pending`、`Compiled`、`Option<Numeric>`、
+  `State`、`RunWorkspace`、`Snapshot`、事件游标、下一个 ω 更新时刻、
+  `implicit_until` 与待上报警告。`Compiled` 始终有效（空网表也编译一份），`Numeric`
+  惰性构建。
+- **失效粒度是全局**：`DirtyLevel` 只记一个最高等级，没有按块记录 `Dirty`。语义正确，
+  但 `ω` 更新、数值级编辑会重做所有块的数值分解（文档要求只动交流块/受影响块）。这是
+  有意的保守实现，留到有性能基准后再细化；`StateInfo.dirty` 与 `EditReport` 仍给出
+  等级。
+- **`World::new`**：空网表、`State::blank`（不重放用户初值方案——空网表里的句柄没法
+  对应），`Numeric` 为空，`topo_epoch = 0`。`load`/编辑后才有内容。
+- **`load`**：先校验 `Config` 与 `InitialPlan`（严格：句柄必须在占用槽位、段/序号对得
+  上），再编译，全部成功才一次性替换；失败时网表/状态/事件都不动。成功后
+  `topo_epoch += 1`、清空事件、重建 `State`（应用初值方案）、`Numeric` 置空、
+  `RunWorkspace`/`Snapshot` 重建。
+- **`check`**：`World::check(netlist)` 直接走 `compile::check`（`init_channels` 取
+  `[false,false]`，因为 check 没有 config）；与 `finish_edits` 共用同一段检查流水线。
+- **编辑**：方法立即写网表并累计 `dirty`；局部前提失败映射成带句柄的 `Diagnostic`；
+  结构检查与重编译推迟到 `finish_edits`。编辑中 `advance/step/reset/snapshot/layout/
+  set_events/import` 返回 `EditsPending`；`load` 允许（整体替换）。
+- **自动分级**（`modify_element`，`world/edit.rs::grade`）：
+  1. 两份 `ElementData` 各 `fill_element_spec`；溢出即结构级；
+  2. 声明比较：端子数、`connection_id`/`coupling_id` 的分区签名（按等价关系，不看原始
+     编号）、`extra_unknowns`、界面未知量的 kind/初值规则、测量的 channel/target/
+     complex、频率上报、快照列的 code/kind/unit；
+  3. 计划比较：两个通道各 `compile_plan`，逐项比较 `ElementPlan`（行、K/C 位置与变量、
+     源列、电压边标记）——**含源列**，所以 `Data`↔`Interface`、换通道都是结构级；
+  4. 系数比较：同一 `StampCtx`（当前 `dt/scheme/omega/phi/t`）下各 `fill_coefficients`，
+     K/C 按位比较，不同即数值级；
+  5. `Data` 源值（`e`）按位比较，不同即右端级；否则无。
+  端子数变化不走分级：`modify_element` 直接拒绝（`TerminalCountChanged`）。
+- **`finish_edits`**：结构级时用**当前网表**编译新产物（失败则整体不提交、`topo_epoch`
+  不动），做宽松初值方案检查（被删对象的条目允许丢弃，不报错），保留仍存在的元件事件，
+  按语义键把 `State` 搬到新编号（不重放初值方案），递增 `topo_epoch`/编号版本并重建
+  `Numeric`/`RunWorkspace`/`Snapshot`；数值级只丢 `Numeric`；右端/无不动产物。
+  未调用 `finish_edits` 时直接返回空报告。
+- **状态搬运**（`State::carry_over`）：键是 `(channel, node, voltage)`、
+  `(channel, element, group current terminal)`、`(channel, element, extra index)` 与
+  `(element, u index)`；不按键槽位，所以岛/块/编号变化不影响存活量。新增槽取默认值
+  （`u` 用声明初值规则、其它为零），不重放方案。`compact` 时传入 `Remap` 做新旧句柄
+  反查。
+- **`compact`**：在网表副本上化简并编译，成功才提交；同时重映射初值方案里的句柄、
+  事件表里的 `element` 与事件游标（丢掉的事件不计入游标），按语义键搬 `State`，
+  `topo_epoch += 1`。旧句柄全部失效，返回 `Remap`。
+- **事件**（`Event { time, element, data }`）：`set_events` 校验容量、时间严格递增、
+  元件存在、端子数不变；`advance` 把步长截在事件时刻，事件在步界应用。应用时先按
+  `modify_element` 同一套分级：结构级先在**网表副本**上编译并做检查，通过才写网表、
+  递增 `topo_epoch`、搬运状态；失败不写网表、不消耗事件、返回诊断。非结构级只替换数据，
+  数值级丢 `Numeric`。事件之后设置 `implicit_until = t + implicit_euler_window`，
+  下一步起切隐式欧拉。
+- **参考频率**：`advance` 把步长截在下一次 ω 更新时刻；到点用
+  `run::reported_frequency`（加权平均）更新 `state.omega`，变化时丢 `Numeric`
+  （保守，文档要求只动交流块）；没有上报项记 `FrequencyUpdateSkipped` 警告。
+  `phi` 只在接受步里按 `omega*dt` 推进，不参与 Newton。
+- **推进**：`advance(until)` 循环「到期事件 → ω 更新 → 截断到事件/ω 边界的 tick」；
+  `advance_for(dt)` 是相对版本；`step()` 是一次同样的迭代（遇事件只应用事件并返回）。
+  每个接受步后把快照标脏；`snapshot()` 惰性重建节点/支路/列段（列值标脏时先按当前
+  `x` 装配 `y` 再调一次 `outputs`）。`StepReport` 给出 `t/dt/steps/rejected/scheme/
+  events_applied/warnings`。
+- **`snapshot`**：SoA，含 `meta`（t、步号、`topo_epoch`、格式）、`nodes_dc`、
+  `nodes_ac_re/im`、`branches_dc`、`branches_ac_re/im`、`columns`、`warnings`。
+  节点段按 `Layout` 的稠密下标（参考结点与跳空通道填 0）；支路段按元件顺序、组电流
+  顺序。`Layout` 仍是 `Compiled` 的一部分，`world.layout()` 直接借用。
+- **`reset`**：状态归零并按宽松方案重放初值、清空事件表与待上报警告、`Numeric` 置空；
+  文档说 reset 不因方案本身报诊断，这里对 `State::reset` 的错误静默忽略（零状态仍成立）。
+- **测试**：空/装载/推进与快照、编辑门禁与四级分级（数值、结构、右端、无）、界面参数
+  改动判为「无」、结构编辑后节点电压逐位保留、事件在步界应用并钳位电压、事件表校验、
+  compact 后句柄重映射且状态逐位保留、reset 恢复初值、两套 World 逐位重放一致、
+  频率上报/ω 更新警告。
+
+### 尚未实现（下一轮）
+
+- `export_state`/`import_state`（确定性二进制 blob + 摘要校验）与 `StateBlob`。
+- `api` 薄层与 `ccineud-wasm` 绑定（JSON 编辑、typed array 快照）。
+- 按块/按通道的 `Dirty` 细化、完整 `H` 模式、`Dynamic` 存档工厂注册表。
+- `doc/experiments/` 的 Python 参考轨迹对照与更大规模的回归/性能测试。

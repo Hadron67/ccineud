@@ -42,4 +42,6 @@ pub mod linalg;
 pub mod model;
 pub mod run;
 pub mod scheme;
+pub mod snapshot;
 pub mod solve;
+pub mod world;
