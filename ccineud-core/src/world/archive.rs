@@ -41,7 +41,8 @@ impl StateBlob {
     }
 }
 
-const FORMAT_VERSION: u8 = 3;
+// Note: the project is pre-alpha, not considering backwards compat, so do not modify this until first stable version
+const FORMAT_VERSION: u8 = 1;
 
 impl World {
     /// Exports the archive blob.
