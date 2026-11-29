@@ -1,14 +1,15 @@
 //! Thin public API layer.
 //!
-//! `ccineud-core` is consumed by the wasm binding crate; this module is the
-//! curated surface it re-exports: the `World` and its reports, the netlist
-//! construction types, the configuration, diagnostics, ids, layout and
-//! snapshot. It adds no behaviour of its own — every entry point lives on
-//! `World` or the data types.
+//! `ccineud-core` is consumed as a Rust crate by the platform-independent game
+//! logic (`ccineud-main`) on every target, including web (where the whole Rust
+//! tree compiles to wasm). This module is the curated surface it re-exports:
+//! the `World` and its reports, the netlist construction types, the
+//! configuration, diagnostics, ids, layout and snapshot. It adds no behaviour
+//! of its own — every entry point lives on `World` or the data types.
 //!
-//! The binding layer is expected to do only parameter decoding, `Result`
-//! splitting into return value plus diagnostics, and borrow-to-copy at the
-//! wasm boundary.
+//! The consumer is expected to do only parameter decoding, `Result` splitting
+//! into return value plus diagnostics, and borrow-to-copy where a frame buffer
+//! crosses the rendering boundary.
 
 pub use crate::compile::Layout;
 pub use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};

@@ -689,6 +689,7 @@ fn encode_config(config: &Config, writer: &mut Writer) {
     writer.f64(config.omega_ref);
     writer.u8(match config.h_mode {
         HMode::MeasurementRows => 0,
+        HMode::Full => 1,
     });
     writer.bool(config.init.channels[0]);
     writer.bool(config.init.channels[1]);

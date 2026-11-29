@@ -363,7 +363,12 @@ impl World {
             omega: self.state.omega,
         };
         if self.numeric.is_none() {
-            self.numeric = Some(Numeric::build(&self.compiled, &self.netlist, build)?);
+            self.numeric = Some(Numeric::build_with(
+                &self.compiled,
+                &self.netlist,
+                build,
+                self.config.h_mode,
+            )?);
             self.numeric_dirty.clear();
             self.numeric_edits.clear();
             return Ok(());
@@ -373,7 +378,12 @@ impl World {
             numeric.dt != build.dt || numeric.scheme != build.scheme
         };
         if needs_full {
-            self.numeric = Some(Numeric::build(&self.compiled, &self.netlist, build)?);
+            self.numeric = Some(Numeric::build_with(
+                &self.compiled,
+                &self.netlist,
+                build,
+                self.config.h_mode,
+            )?);
             self.numeric_dirty.clear();
             self.numeric_edits.clear();
             return Ok(());

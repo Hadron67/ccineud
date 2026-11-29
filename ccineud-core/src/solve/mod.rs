@@ -47,6 +47,7 @@ pub struct ClusterNumeric {
 mod tests {
     use super::*;
     use crate::compile::{compile, Compiled};
+    use crate::config::HMode;
     use crate::diag::Code;
     use crate::field::Complex64;
     use crate::ids::{ElementId, NodeId};
@@ -282,6 +283,46 @@ mod tests {
         assert_eq!(numeric.hy().rows, 1);
         assert_eq!(numeric.hy().cols, 1);
         assert!((numeric.hy().at(0, 0) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn full_sensitivity_reproduces_the_second_solve() {
+        let (netlist, _g, _a, _device, _resistor) = interface_circuit();
+        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
+        let ctx = build_ctx(0.1);
+        let mut numeric = Numeric::build_with(&compiled, &netlist, ctx, HMode::Full)
+            .expect("factors");
+        assert!(numeric.full_h().is_some());
+        // The interface still reads the same measurement rows.
+        assert_eq!(numeric.hy().rows, 1);
+        assert!((numeric.hy().at(0, 0) - 1.0).abs() < 1e-12);
+
+        let len = compiled.x_len[Channel::Dc.index()] as usize;
+        let x_previous = vec![0.0; len];
+        let mut b0 = vec![0.0; len];
+        numeric.b0_dc(&compiled, &x_previous, &mut b0);
+        let mut x0 = vec![0.0; len];
+        numeric.solve_dc(&compiled, &b0, &mut x0);
+        let ac_len = compiled.x_len[Channel::Ac.index()] as usize;
+        let x0_ac = vec![Complex64::ZERO; ac_len];
+        for value in [0.0, 1.0, -2.5] {
+            let z = [value];
+            let mut b = b0.clone();
+            numeric.add_interface_rhs_dc(&compiled, &z, &mut b);
+            let mut want = vec![0.0; len];
+            numeric.solve_dc(&compiled, &b, &mut want);
+
+            let mut got = vec![0.0; len];
+            let mut got_ac = vec![Complex64::ZERO; ac_len];
+            numeric.apply_full_h(&compiled, &z, &x0, &x0_ac, &mut got, &mut got_ac);
+            for index in 0..len {
+                assert!(
+                    (got[index] - want[index]).abs() < 1e-12,
+                    "row {index}: full {got:?}, solve {want:?}"
+                );
+            }
+            assert!(got_ac.iter().all(|value| value.re == 0.0 && value.im == 0.0));
+        }
     }
 
     #[test]

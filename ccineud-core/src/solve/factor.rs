@@ -1,14 +1,17 @@
-//! Numeric factorisation and `H_y`.
+//! Numeric factorisation and the sensitivity matrix.
 //!
 //! Each cluster's `K` is factorised per channel by reusing the shared symbolic
-//! factorisation. `H_y` is assembled from the interface source columns and the
-//! measurement rows. Rebuilds are block scoped: a numeric-level edit only
-//! redoes the blocks of the edited element's cluster, and an `omega` update
-//! only redoes the AC blocks.
+//! factorisation. The sensitivity is assembled from the interface source
+//! columns: `H_y` keeps the measurement rows (the interface always needs those),
+//! and [`HMode::Full`] additionally keeps every `x` row so the step can commit
+//! `x = x0 + H z` without a second triangular solve. Rebuilds are block scoped:
+//! a numeric-level edit only redoes the blocks of the edited element's cluster,
+//! and an `omega` update only redoes the AC blocks.
 
 use std::collections::BTreeSet;
 
 use crate::compile::{Compiled, CompiledMeasure, InterfaceColumn};
+use crate::config::HMode;
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::linalg::{Mat, SparseLu, SymbolicLu};
@@ -29,6 +32,11 @@ pub struct Numeric {
     pub coefficients: Vec<Option<[Coefficients; 2]>>,
     /// `n_y x n_z` real sensitivity matrix.
     pub hy: Mat,
+    /// Full `x`-row sensitivity matrix when [`HMode::Full`] is selected: rows
+    /// are `x_dc` slots followed by adjacent re/im pairs of `x_ac` slots.
+    pub full_h: Option<Mat>,
+    /// Sensitivity storage mode this product was built for.
+    pub h_mode: HMode,
     /// Step size the product was built for.
     pub dt: f64,
     /// Scheme the product was built for.
@@ -40,11 +48,22 @@ pub struct Numeric {
 }
 
 impl Numeric {
-    /// Builds the whole numeric product from a compiled product and a netlist.
+    /// Builds the whole numeric product with the default
+    /// [`HMode::MeasurementRows`].
     pub fn build(
         compiled: &Compiled,
         netlist: &crate::model::Netlist,
         ctx: BuildCtx,
+    ) -> Result<Numeric, Diagnostics> {
+        Numeric::build_with(compiled, netlist, ctx, HMode::MeasurementRows)
+    }
+
+    /// Builds the whole numeric product from a compiled product and a netlist.
+    pub fn build_with(
+        compiled: &Compiled,
+        netlist: &crate::model::Netlist,
+        ctx: BuildCtx,
+        h_mode: HMode,
     ) -> Result<Numeric, Diagnostics> {
         let coefficients = fill_all_coefficients(compiled, netlist, ctx)?;
         let mut clusters: Vec<ClusterNumeric> = (0..compiled.clusters.len())
@@ -77,13 +96,26 @@ impl Numeric {
             clusters[block.cluster as usize].rebuilds[block.channel.index()] += 1;
         }
         let mut hy = Mat::zeros(compiled.layout.n_y, compiled.layout.n_z);
+        let mut full_h = if h_mode == HMode::Full {
+            Some(Mat::zeros(full_h_rows(compiled), compiled.layout.n_z))
+        } else {
+            None
+        };
         for block_index in 0..compiled.blocks.len() {
-            fill_hy_block(compiled, &mut clusters, block_index, &mut hy);
+            fill_hy_block(
+                compiled,
+                &mut clusters,
+                block_index,
+                &mut hy,
+                full_h.as_mut(),
+            );
         }
         Ok(Numeric {
             clusters,
             coefficients,
             hy,
+            full_h,
+            h_mode,
             dt: ctx.dt,
             scheme: ctx.scheme,
             omega: ctx.omega,
@@ -149,7 +181,16 @@ impl Numeric {
             self.clusters[cluster_index as usize].rebuilds[channel.index()] += 1;
             let block = &compiled.blocks[block_index];
             clear_hy_rows(&mut self.hy, compiled, block);
-            fill_hy_block(compiled, &mut self.clusters, block_index, &mut self.hy);
+            if let Some(full) = self.full_h.as_mut() {
+                clear_full_h_block(full, compiled, block);
+            }
+            fill_hy_block(
+                compiled,
+                &mut self.clusters,
+                block_index,
+                &mut self.hy,
+                self.full_h.as_mut(),
+            );
         }
         if has_error(&diagnostics) {
             return Err(diagnostics);
@@ -161,6 +202,58 @@ impl Numeric {
     #[inline]
     pub fn hy(&self) -> &Mat {
         &self.hy
+    }
+
+    /// Full sensitivity matrix, present only in [`HMode::Full`].
+    #[inline]
+    pub fn full_h(&self) -> Option<&Mat> {
+        self.full_h.as_ref()
+    }
+
+    /// Sensitivity storage mode.
+    #[inline]
+    pub fn h_mode(&self) -> HMode {
+        self.h_mode
+    }
+
+    /// Applies the full sensitivity: `x = x0 + H z`, without a second
+    /// triangular solve. Does nothing when the product stores measurement rows
+    /// only (the caller then falls back to the second solve).
+    pub fn apply_full_h(
+        &self,
+        compiled: &Compiled,
+        z: &[f64],
+        x0_dc: &[f64],
+        x0_ac: &[Complex64],
+        out_dc: &mut [f64],
+        out_ac: &mut [Complex64],
+    ) {
+        let Some(h) = self.full_h.as_ref() else {
+            return;
+        };
+        let n_dc = compiled.x_len(Channel::Dc) as usize;
+        let n_ac = compiled.x_len(Channel::Ac) as usize;
+        debug_assert_eq!(h.nrows(), n_dc + 2 * n_ac);
+        debug_assert_eq!(out_dc.len(), n_dc);
+        debug_assert_eq!(out_ac.len(), n_ac);
+        let columns = h.ncols();
+        for row in 0..n_dc {
+            let mut acc = x0_dc[row];
+            for column in 0..columns {
+                acc += h.at(row, column) * z[column];
+            }
+            out_dc[row] = acc;
+        }
+        for slot in 0..n_ac {
+            let real_row = n_dc + 2 * slot;
+            let mut real = x0_ac[slot].re;
+            let mut imag = x0_ac[slot].im;
+            for column in 0..columns {
+                real += h.at(real_row, column) * z[column];
+                imag += h.at(real_row + 1, column) * z[column];
+            }
+            out_ac[slot] = Complex64::new(real, imag);
+        }
     }
 
     /// Whether the product matches `(dt, scheme, omega)`.
@@ -246,15 +339,24 @@ fn clear_hy_rows(hy: &mut Mat, compiled: &Compiled, block: &crate::compile::Bloc
     }
 }
 
-/// Computes the `H_y` block of one `(cluster, channel)` pair.
+/// Number of rows of the full sensitivity matrix.
+fn full_h_rows(compiled: &Compiled) -> u32 {
+    compiled.x_len(Channel::Dc) + 2 * compiled.x_len(Channel::Ac)
+}
+
+/// Computes the `H_y` block of one `(cluster, channel)` pair, and the full
+/// `H` rows when `full` is given.
 fn fill_hy_block(
     compiled: &Compiled,
     clusters: &mut [ClusterNumeric],
     block_index: usize,
     hy: &mut Mat,
+    mut full: Option<&mut Mat>,
 ) {
     let block = &compiled.blocks[block_index];
-    if block.measurements.is_empty() || block.interface_columns.is_empty() {
+    if block.interface_columns.is_empty()
+        || (block.measurements.is_empty() && full.is_none())
+    {
         return;
     }
     let cluster_index = block.cluster as usize;
@@ -277,6 +379,13 @@ fn fill_hy_block(
                         .sum();
                     write_hy(hy, measure, column, value, 0.0);
                 }
+                if let Some(full) = full.as_deref_mut() {
+                    let z = column.z_slot as usize;
+                    debug_assert!(!column.complex, "DC interface columns are real");
+                    for local in 0..block.x_len as usize {
+                        full.set(block.x_start as usize + local, z, rhs[local]);
+                    }
+                }
             }
         }
         Channel::Ac => {
@@ -284,6 +393,7 @@ fn fill_hy_block(
                 return;
             };
             let mut rhs = vec![Complex64::ZERO; block.rows as usize];
+            let real_base = compiled.x_len(Channel::Dc) as usize;
             for column in &block.interface_columns {
                 rhs.fill(Complex64::ZERO);
                 rhs[column.row as usize] = Complex64::new(column.coeff, 0.0);
@@ -294,6 +404,45 @@ fn fill_hy_block(
                         acc + rhs[term.x_local as usize].scale(term.sign)
                     });
                     write_hy(hy, measure, column, value.re, value.im);
+                }
+                if let Some(full) = full.as_deref_mut() {
+                    let z = column.z_slot as usize;
+                    for local in 0..block.x_len as usize {
+                        let re_row = real_base + 2 * (block.x_start as usize + local);
+                        let value = rhs[local];
+                        if column.complex {
+                            full.set(re_row, z, value.re);
+                            full.set(re_row, z + 1, -value.im);
+                            full.set(re_row + 1, z, value.im);
+                            full.set(re_row + 1, z + 1, value.re);
+                        } else {
+                            full.set(re_row, z, value.re);
+                            full.set(re_row + 1, z, value.im);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Clears the full-`H` rows of one block before recomputing them.
+fn clear_full_h_block(full: &mut Mat, compiled: &Compiled, block: &crate::compile::Block) {
+    match block.channel {
+        Channel::Dc => {
+            let start = block.x_start as usize;
+            for row in start..start + block.x_len as usize {
+                for column in 0..full.ncols() {
+                    full.set(row, column, 0.0);
+                }
+            }
+        }
+        Channel::Ac => {
+            let base = compiled.x_len(Channel::Dc) as usize;
+            let start = base + 2 * block.x_start as usize;
+            for row in start..start + 2 * block.x_len as usize {
+                for column in 0..full.ncols() {
+                    full.set(row, column, 0.0);
                 }
             }
         }

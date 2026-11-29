@@ -7,7 +7,7 @@
 //! failed attempt needs no rollback.
 
 use crate::compile::Compiled;
-use crate::config::Config;
+use crate::config::{Config, HMode};
 use crate::diag::{Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::interface::{self, InterfaceStep, InterfaceWorkspace, OutputStep};
@@ -121,7 +121,7 @@ pub fn tick(
             omega: state.omega,
         };
         if !numeric.matches(build) {
-            *numeric = Numeric::build(compiled, netlist, build)?;
+            *numeric = Numeric::build_with(compiled, netlist, build, numeric.h_mode())?;
             state.refactorizations += 1;
         }
 
@@ -174,12 +174,32 @@ pub fn tick(
         );
         match newton {
             Ok(()) => {
-                workspace.b_dc.copy_from_slice(&workspace.b0_dc);
-                workspace.b_ac.copy_from_slice(&workspace.b0_ac);
-                numeric.add_interface_rhs_dc(compiled, &workspace.z_scratch, &mut workspace.b_dc);
-                numeric.add_interface_rhs_ac(compiled, &workspace.z_scratch, &mut workspace.b_ac);
-                numeric.solve_dc(compiled, &workspace.b_dc, &mut workspace.x_new_dc);
-                numeric.solve_ac(compiled, &workspace.b_ac, &mut workspace.x_new_ac);
+                if numeric.h_mode() == HMode::Full {
+                    // `x = x0 + H z`, no second triangular solve.
+                    numeric.apply_full_h(
+                        compiled,
+                        &workspace.z_scratch,
+                        &workspace.x0_dc,
+                        &workspace.x0_ac,
+                        &mut workspace.x_new_dc,
+                        &mut workspace.x_new_ac,
+                    );
+                } else {
+                    workspace.b_dc.copy_from_slice(&workspace.b0_dc);
+                    workspace.b_ac.copy_from_slice(&workspace.b0_ac);
+                    numeric.add_interface_rhs_dc(
+                        compiled,
+                        &workspace.z_scratch,
+                        &mut workspace.b_dc,
+                    );
+                    numeric.add_interface_rhs_ac(
+                        compiled,
+                        &workspace.z_scratch,
+                        &mut workspace.b_ac,
+                    );
+                    numeric.solve_dc(compiled, &workspace.b_dc, &mut workspace.x_new_dc);
+                    numeric.solve_ac(compiled, &workspace.b_ac, &mut workspace.x_new_ac);
+                }
 
                 if !solution_is_finite(
                     &workspace.x_new_dc,

@@ -9,7 +9,9 @@
 //! cargo test -p ccineud-core --release --test regression -- --ignored --nocapture
 //! ```
 
-use ccineud_core::api::{Config, ElementData, Netlist, NodeId, Waveform, World};
+use ccineud_core::api::{
+    Config, ElementData, Generator, HMode, Netlist, NodeId, Waveform, World,
+};
 use ccineud_core::linalg::{DenseLu, Mat};
 
 fn grid(nb: usize) -> (Netlist, Vec<NodeId>) {
@@ -312,6 +314,56 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
     let snapshot = world.snapshot().expect("snapshot");
     assert!((snapshot.nodes_dc[slot] - 5.0).abs() < 1e-6);
     assert!(snapshot.nodes_dc.iter().all(|value| value.is_finite()));
+}
+
+/// Both `H` storage modes must produce the same trajectory: the full matrix
+/// only replaces the second triangular solve with `x = x0 + H z`.
+#[test]
+fn full_h_mode_matches_the_second_solve() {
+    fn build(mode: HMode) -> World {
+        let mut netlist = Netlist::new();
+        let g = netlist.add_node();
+        netlist.set_preferred_reference(g, true).expect("reference");
+        let a = netlist.add_node();
+        let generator = netlist.add_element(ElementData::generator(Generator::new(
+            1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+        )));
+        netlist.connect(generator, 0, a).unwrap();
+        netlist.connect(generator, 1, g).unwrap();
+        let load = netlist.add_element(ElementData::resistor(1.0));
+        netlist.connect(load, 0, a).unwrap();
+        netlist.connect(load, 1, g).unwrap();
+        let mut world = World::new(Config {
+            step_levels: vec![0.01],
+            omega_update_interval: 1.0e9,
+            omega_ref: 1.0,
+            h_mode: mode,
+            ..Config::default()
+        });
+        world.load(netlist).expect("loads");
+        world
+    }
+
+    let mut rows = build(HMode::MeasurementRows);
+    let mut full = build(HMode::Full);
+    for step in 0..5 {
+        rows.step().expect("measurement-rows step");
+        full.step().expect("full-h step");
+        let a = rows.snapshot().expect("snapshot");
+        let b = full.snapshot().expect("snapshot");
+        for (index, (left, right)) in a.nodes_dc.iter().zip(&b.nodes_dc).enumerate() {
+            assert!(
+                (left - right).abs() < 1e-9,
+                "step {step}, node {index}: {left} vs {right}"
+            );
+        }
+        for (index, (left, right)) in a.columns.iter().zip(&b.columns).enumerate() {
+            assert!(
+                (left - right).abs() < 1e-9,
+                "step {step}, column {index}: {left} vs {right}"
+            );
+        }
+    }
 }
 
 #[test]
