@@ -1,0 +1,1130 @@
+//! Interface elements: generator, VSC and LCC.
+//!
+//! These elements have a non-empty interface side. The K side is a set of
+//! source rows plus group currents; the interface side contributes the
+//! unknowns `u`, residuals `F(u, y)`, local Jacobians and snapshot columns.
+//! All of them use complex arithmetic internally and expand to real slots only
+//! at the contract boundary.
+
+use std::f64::consts::TAU;
+
+use crate::field::Complex64;
+use crate::linalg::Mat;
+
+use super::ctx::{OutputCtx, ResidualCtx, SourceCtx};
+use super::spec::{
+    Coefficients, ColumnCode, ColumnSpec, ElementPlan, ElementSpec, InitRule, InterfaceUnknown,
+    MeasureSpec, MeasureTarget, ParamMeta, PlanTerm, SourceColumn, TerminalSpec, Unit, VarRef,
+    VoltageEdge, MAX_TERMINALS,
+};
+use super::Channel;
+
+/// Maximum supported number of phases of one interface element.
+pub const MAX_PHASES: u32 = 16;
+
+/// Phase offset of phase `k`.
+#[inline]
+pub(crate) fn theta(k: u32, n: u32) -> f64 {
+    -TAU * k as f64 / n as f64
+}
+
+/// Smooth saturation of the real axis onto `(a, b)`.
+#[inline]
+pub(crate) fn sat_real(x: f64, a: f64, b: f64) -> f64 {
+    a + (b - a) * 0.5 * (1.0 + x.tanh())
+}
+
+/// Value and derivative of [`sat_real`].
+#[inline]
+pub(crate) fn sat_real_with_derivative(x: f64, a: f64, b: f64) -> (f64, f64) {
+    let t = x.tanh();
+    (a + (b - a) * 0.5 * (1.0 + t), (b - a) * 0.5 * (1.0 - t * t))
+}
+
+/// Smooth magnitude limiter: `L*tanh(|x|/L)` along the direction of `x`.
+#[inline]
+pub(crate) fn sat_magnitude(x: Complex64, limit: f64) -> Complex64 {
+    let magnitude = x.abs();
+    if magnitude == 0.0 || limit <= 0.0 {
+        return Complex64::ZERO;
+    }
+    let factor = limit * (magnitude / limit).tanh() / magnitude;
+    x.scale(factor)
+}
+
+/// Real 2x2 Jacobian of [`sat_magnitude`] with respect to `(re, im)`.
+pub(crate) fn sat_magnitude_jacobian(x: Complex64, limit: f64) -> [[f64; 2]; 2] {
+    let magnitude = x.abs();
+    if magnitude == 0.0 || limit <= 0.0 {
+        // `h(x) = L*tanh(|x|/L)*x/|x|`; the limit at zero is the identity map
+        // scaled by 1 (tanh'(0) = 1), so the directional derivative is the
+        // identity.
+        return [[1.0, 0.0], [0.0, 1.0]];
+    }
+    let r = magnitude;
+    let ratio = r / limit;
+    let t = ratio.tanh();
+    let sech2 = 1.0 - t * t;
+    let phi = limit * t / r;
+    // d(phi)/dr = (sech^2 * r - limit * tanh(r/limit)) / r^2.
+    let dphi = (sech2 * r - limit * t) / (r * r);
+    let ur = x.re / r;
+    let ui = x.im / r;
+    // h = phi(r) * x, so dh_i/dx_j = phi*delta_ij + r*dphi*(x_i/r)*(x_j/r).
+    let radial = dphi * r;
+    [
+        [phi + radial * ur * ur, radial * ur * ui],
+        [radial * ui * ur, phi + radial * ui * ui],
+    ]
+}
+
+/// Applies a real 2x2 Jacobian to a 2-vector.
+#[inline]
+pub(crate) fn apply2(j: [[f64; 2]; 2], v: [f64; 2]) -> [f64; 2] {
+    [
+        j[0][0] * v[0] + j[0][1] * v[1],
+        j[1][0] * v[0] + j[1][1] * v[1],
+    ]
+}
+
+/// Reads a complex value from a real-slot buffer (re, im).
+#[inline]
+pub(crate) fn complex_at(buffer: &[f64], index: usize) -> Complex64 {
+    Complex64::new(
+        buffer.get(index).copied().unwrap_or(0.0),
+        buffer.get(index + 1).copied().unwrap_or(0.0),
+    )
+}
+
+/// Writes a complex value into a real-slot buffer.
+#[inline]
+pub(crate) fn set_complex(buffer: &mut [f64], index: usize, value: Complex64) {
+    if let Some(slot) = buffer.get_mut(index) {
+        *slot = value.re;
+    }
+    if let Some(slot) = buffer.get_mut(index + 1) {
+        *slot = value.im;
+    }
+}
+
+/// Reads a real value from a real-slot buffer.
+#[inline]
+pub(crate) fn real_at(buffer: &[f64], index: usize) -> f64 {
+    buffer.get(index).copied().unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Generator
+// ---------------------------------------------------------------------------
+
+/// Classic second-order synchronous generator.
+///
+/// Parameters are the ones of the architecture document plus the governor's
+/// reference mechanical speed, which the document leaves in "remaining
+/// parameters".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generator {
+    /// Number of stator phases.
+    pub n: u32,
+    /// Flux amplitude.
+    pub flux: f64,
+    /// Pole pairs.
+    pub p: u32,
+    /// Rotor inertia.
+    pub j: f64,
+    /// Damping coefficient.
+    pub d: f64,
+    /// Governor droop.
+    pub k_g: f64,
+    /// Mechanical power order.
+    pub p_m: f64,
+    /// Maximum mechanical torque.
+    pub t_max: f64,
+    /// Governor reference mechanical speed.
+    pub omega_ref: f64,
+}
+
+impl Generator {
+    /// Builds a generator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        n: u32,
+        flux: f64,
+        p: u32,
+        j: f64,
+        d: f64,
+        k_g: f64,
+        p_m: f64,
+        t_max: f64,
+        omega_ref: f64,
+    ) -> Generator {
+        Generator {
+            n,
+            flux,
+            p,
+            j,
+            d,
+            k_g,
+            p_m,
+            t_max,
+            omega_ref,
+        }
+    }
+
+    fn overflow(&self) -> bool {
+        self.n == 0 || self.n > MAX_PHASES || self.n as usize * 2 > MAX_TERMINALS
+    }
+
+    /// Electromagnetic torque and its derivative with respect to `delta`.
+    fn torque(&self, delta: f64, currents: &[f64]) -> (f64, f64) {
+        let mut sum = Complex64::ZERO;
+        for k in 0..self.n {
+            let current = complex_at(currents, 2 * k as usize);
+            sum += current.conj() * Complex64::exp_i(theta(k, self.n));
+        }
+        let rotated = sum * Complex64::exp_i(delta);
+        let scale = 0.5 * self.p as f64 * self.flux;
+        (scale * rotated.re, -scale * rotated.im)
+    }
+
+    /// Mechanical torque and its derivative with respect to `Omega`.
+    fn mechanical(&self, omega: f64) -> (f64, f64) {
+        let (cap, dcap) = if omega > 0.0 {
+            let torque = self.p_m / omega;
+            if torque < self.t_max {
+                (torque, -self.p_m / (omega * omega))
+            } else {
+                (self.t_max, 0.0)
+            }
+        } else {
+            // Below standstill the power law is not usable; cap at the maximum
+            // torque with zero slope. The document's `min(P_m/Omega, T_max)`
+            // needs this guard to stay finite.
+            (self.t_max, 0.0)
+        };
+        let governor = -self.k_g * (omega - self.omega_ref);
+        (cap + governor, dcap - self.k_g)
+    }
+}
+
+/// Declaration of a generator.
+pub(crate) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec) {
+    spec.clear();
+    spec.name = "generator".into();
+    if generator.overflow() {
+        spec.overflow = true;
+        return;
+    }
+    let n = generator.n;
+    spec.params
+        .push(ParamMeta::real("flux", Some(0.0), Some(f64::INFINITY)));
+    spec.params
+        .push(ParamMeta::real("p", Some(1.0), Some(512.0)));
+    spec.params.push(ParamMeta::real(
+        "j",
+        Some(f64::MIN_POSITIVE),
+        Some(f64::INFINITY),
+    ));
+    spec.params
+        .push(ParamMeta::real("d", Some(0.0), Some(f64::INFINITY)));
+    spec.params
+        .push(ParamMeta::real("k_g", Some(0.0), Some(f64::INFINITY)));
+    spec.params.push(ParamMeta::real("p_m", None, None));
+    spec.params
+        .push(ParamMeta::real("t_max", Some(0.0), Some(f64::INFINITY)));
+    spec.params.push(ParamMeta::real("omega_ref", None, None));
+    for k in 0..n {
+        spec.terminals.push(TerminalSpec::new("+", k, k));
+        spec.terminals.push(TerminalSpec::new("-", k, k));
+    }
+    spec.unknowns
+        .push(InterfaceUnknown::real("delta").with_init_re(InitRule::Zero));
+    spec.unknowns.push(InterfaceUnknown::real("omega"));
+    for k in 0..n {
+        spec.measures.push(MeasureSpec::complex(
+            Channel::Ac,
+            MeasureTarget::GroupCurrent { terminal: 2 * k },
+        ));
+    }
+    spec.freq = Some(super::FreqReport {
+        measure: 0,
+        weight: 1.0,
+    });
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Delta, Unit::Radian));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Omega, Unit::RadianPerSecond));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::OmegaE, Unit::RadianPerSecond));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Pe, Unit::Watt));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Qe, Unit::Var));
+}
+
+/// Plan of a generator: one voltage-source row per phase.
+pub(crate) fn generator_plan(generator: &Generator, channel: Channel, plan: &mut ElementPlan) {
+    plan.clear();
+    if generator.overflow() {
+        return;
+    }
+    let n = generator.n;
+    plan.rows = n;
+    for k in 0..n {
+        plan.k_terms
+            .push(PlanTerm::new(k, VarRef::TerminalVoltage(2 * k)));
+        plan.k_terms
+            .push(PlanTerm::new(k, VarRef::TerminalVoltage(2 * k + 1)));
+        plan.edges
+            .push(VoltageEdge::between(2 * k, 2 * k + 1, false, true));
+        if channel == Channel::Ac {
+            plan.rhs.push(SourceColumn::interface(k).with_complex(true));
+        }
+    }
+}
+
+/// Coefficients of a generator.
+pub(crate) fn generator_coefficients(
+    generator: &Generator,
+    plan: &ElementPlan,
+    out: &mut Coefficients,
+) {
+    out.prepare(plan);
+    if generator.overflow() {
+        return;
+    }
+    for (slot, term) in plan.k_terms.iter().enumerate() {
+        let value = match term.var {
+            VarRef::TerminalVoltage(terminal) if terminal % 2 == 0 => Complex64::ONE,
+            VarRef::TerminalVoltage(_) => -Complex64::ONE,
+            _ => Complex64::ZERO,
+        };
+        out.k[slot] = value;
+    }
+}
+
+/// Interface sources of a generator: `z_k = omega_e*flux*exp(j*(delta+theta_k))`.
+pub(crate) fn generator_sources<'a>(
+    generator: &Generator,
+    ctx: SourceCtx<'a>,
+) -> (&'a [f64], &'a Mat) {
+    let SourceCtx { u, work, .. } = ctx;
+    if generator.overflow() {
+        return (&work.z, &work.dgdu);
+    }
+    let delta = u.first().copied().unwrap_or(0.0);
+    let omega = u.get(1).copied().unwrap_or(0.0);
+    let omega_e = generator.p as f64 * omega;
+    let amplitude = omega_e * generator.flux;
+    let p_flux = generator.p as f64 * generator.flux;
+    for k in 0..generator.n {
+        let psi = delta + theta(k, generator.n);
+        let value = Complex64::from_polar(amplitude, psi);
+        set_complex(&mut work.z, 2 * k as usize, value);
+        work.dgdu.set(2 * k as usize, 0, -amplitude * psi.sin());
+        work.dgdu.set(2 * k as usize + 1, 0, amplitude * psi.cos());
+        work.dgdu.set(2 * k as usize, 1, p_flux * psi.cos());
+        work.dgdu.set(2 * k as usize + 1, 1, p_flux * psi.sin());
+    }
+    (&work.z, &work.dgdu)
+}
+
+/// Discrete swing equations of a generator.
+pub(crate) fn generator_residual<'a>(
+    generator: &Generator,
+    ctx: ResidualCtx<'a>,
+) -> (&'a [f64], &'a Mat, &'a Mat) {
+    let ResidualCtx { source, y, y_prev } = ctx;
+    let u = source.u;
+    let u_prev = source.u_prev;
+    let dt = source.dt;
+    let alpha = source.scheme.alpha();
+    let beta = source.scheme.beta();
+    let omega_ref = source.omega;
+    let work = source.work;
+    if generator.overflow() {
+        return (&work.f, &work.dfdu, &work.dfdy);
+    }
+    let p = generator.p as f64;
+    let delta = u.first().copied().unwrap_or(0.0);
+    let omega = u.get(1).copied().unwrap_or(0.0);
+    let delta_prev = u_prev.first().copied().unwrap_or(0.0);
+    let omega_prev = u_prev.get(1).copied().unwrap_or(0.0);
+
+    let (torque, dtorque_ddelta) = generator.torque(delta, y);
+    let (torque_prev, _) = generator.torque(delta_prev, y_prev);
+    let (mechanical, dmechanical) = generator.mechanical(omega);
+    let (mechanical_prev, _) = generator.mechanical(omega_prev);
+
+    work.f[0] = delta
+        - delta_prev
+        - dt * (beta * (p * omega_prev - omega_ref) + alpha * (p * omega - omega_ref));
+    work.f[1] = generator.j * (omega - omega_prev)
+        - dt * (beta * (mechanical_prev - torque_prev - generator.d * omega_prev)
+            + alpha * (mechanical - torque - generator.d * omega));
+
+    work.dfdu.set(0, 0, 1.0);
+    work.dfdu.set(0, 1, -dt * alpha * p);
+    work.dfdu.set(1, 0, dt * alpha * dtorque_ddelta);
+    // The previous-step terms do not depend on the current `Omega`.
+    work.dfdu
+        .set(1, 1, generator.j - dt * alpha * (dmechanical - generator.d));
+    // Only the current measurement feeds back into `F_Omega`.
+    let scale = dt * alpha * 0.5 * p * generator.flux;
+    for k in 0..generator.n {
+        let psi = delta + theta(k, generator.n);
+        work.dfdy.set(1, 2 * k as usize, scale * psi.cos());
+        work.dfdy.set(1, 2 * k as usize + 1, scale * psi.sin());
+    }
+    (&work.f, &work.dfdu, &work.dfdy)
+}
+
+/// Snapshot columns of a generator.
+pub(crate) fn generator_outputs<'a>(
+    generator: &Generator,
+    ctx: OutputCtx<'a>,
+) -> (&'a [f64], &'a [crate::diag::Code]) {
+    let OutputCtx { source, y, .. } = ctx;
+    let u = source.u;
+    let work = source.work;
+    if generator.overflow() {
+        return (&work.out, &work.warnings);
+    }
+    let delta = u.first().copied().unwrap_or(0.0);
+    let omega = u.get(1).copied().unwrap_or(0.0);
+    let omega_e = generator.p as f64 * omega;
+    let amplitude = omega_e * generator.flux;
+    let mut active = 0.0;
+    let mut reactive = 0.0;
+    for k in 0..generator.n {
+        let psi = delta + theta(k, generator.n);
+        let voltage = Complex64::from_polar(amplitude, psi);
+        let current = complex_at(y, 2 * k as usize);
+        let power = voltage * current.conj();
+        active += 0.5 * power.re;
+        reactive += 0.5 * power.im;
+    }
+    work.out[0] = delta;
+    work.out[1] = omega;
+    work.out[2] = omega_e;
+    work.out[3] = active;
+    work.out[4] = reactive;
+    (&work.out, &work.warnings)
+}
+
+// ---------------------------------------------------------------------------
+// VSC
+// ---------------------------------------------------------------------------
+
+/// Average-value voltage-source converter.
+///
+/// The state is the DC-voltage PI integrator `x_I` and the filtered active
+/// power `P`; the per-phase AC current and the DC current are interface
+/// unknowns by themselves (the source values are unknowns). `Q` is a given
+/// set point in this first version.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vsc {
+    /// Number of AC phases.
+    pub n: u32,
+    /// Proportional gain of the DC-voltage loop.
+    pub beta: f64,
+    /// Integral gain of the DC-voltage loop.
+    pub k_i: f64,
+    /// Power-filter time constant.
+    pub tau_i: f64,
+    /// Active-power limit.
+    pub p_max: f64,
+    /// Per-phase current limit.
+    pub i_max: f64,
+    /// Converter losses.
+    pub p_loss: f64,
+    /// DC-voltage reference.
+    pub u_dc_ref: f64,
+    /// Reactive-power set point (absorbed positive).
+    pub q_ref: f64,
+    /// Anti-windup gain.
+    pub k_aw: f64,
+}
+
+impl Vsc {
+    fn overflow(&self) -> bool {
+        self.n == 0 || self.n > MAX_PHASES || self.n as usize * 2 + 2 > MAX_TERMINALS
+    }
+}
+
+/// Declaration of a VSC.
+pub(crate) fn vsc_fill_spec(vsc: &Vsc, spec: &mut ElementSpec) {
+    spec.clear();
+    spec.name = "vsc".into();
+    if vsc.overflow() {
+        spec.overflow = true;
+        return;
+    }
+    let n = vsc.n;
+    for k in 0..n {
+        spec.terminals.push(TerminalSpec::new("ac+", k, k));
+        spec.terminals.push(TerminalSpec::new("ac-", k, k));
+    }
+    spec.terminals.push(TerminalSpec::new("dc+", n, n));
+    spec.terminals.push(TerminalSpec::new("dc-", n, n));
+    spec.unknowns.push(InterfaceUnknown::real("x_I"));
+    spec.unknowns.push(InterfaceUnknown::real("P"));
+    for _ in 0..n {
+        spec.unknowns.push(InterfaceUnknown::complex("i_ac"));
+    }
+    spec.unknowns.push(InterfaceUnknown::real("i_dc"));
+    for k in 0..n {
+        spec.measures.push(MeasureSpec::complex(
+            Channel::Ac,
+            MeasureTarget::Voltage {
+                a: 2 * k,
+                b: 2 * k + 1,
+            },
+        ));
+    }
+    spec.measures.push(MeasureSpec::real(
+        Channel::Dc,
+        MeasureTarget::Voltage {
+            a: 2 * n,
+            b: 2 * n + 1,
+        },
+    ));
+    spec.measures.push(MeasureSpec::real(
+        Channel::Dc,
+        MeasureTarget::GroupCurrent { terminal: 2 * n },
+    ));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::P, Unit::Watt));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Q, Unit::Var));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Udc, Unit::Volt));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Id, Unit::Ampere));
+    spec.snapshot.push(ColumnSpec::real(
+        ColumnCode::Integrator,
+        Unit::Dimensionless,
+    ));
+}
+
+/// Plan of a VSC: current-source rows with interface source columns.
+pub(crate) fn vsc_plan(vsc: &Vsc, channel: Channel, plan: &mut ElementPlan) {
+    plan.clear();
+    if vsc.overflow() {
+        return;
+    }
+    let n = vsc.n;
+    plan.rows = n + 1;
+    for k in 0..n {
+        plan.k_terms
+            .push(PlanTerm::new(k, VarRef::GroupCurrent(2 * k)));
+        if channel == Channel::Ac {
+            let mut column = SourceColumn::interface(k).with_complex(true);
+            column.coeff = -1.0;
+            plan.rhs.push(column);
+        }
+    }
+    plan.k_terms
+        .push(PlanTerm::new(n, VarRef::GroupCurrent(2 * n)));
+    if channel == Channel::Dc {
+        let mut column = SourceColumn::interface(n);
+        column.coeff = -1.0;
+        plan.rhs.push(column);
+    }
+}
+
+/// Coefficients of a VSC.
+pub(crate) fn vsc_coefficients(vsc: &Vsc, plan: &ElementPlan, out: &mut Coefficients) {
+    out.prepare(plan);
+    if vsc.overflow() {
+        return;
+    }
+    for (slot, term) in plan.k_terms.iter().enumerate() {
+        if matches!(term.var, VarRef::GroupCurrent(_)) {
+            out.k[slot] = Complex64::ONE;
+        }
+    }
+}
+
+/// Interface sources of a VSC: the current unknowns copied straight into `z`.
+pub(crate) fn vsc_sources<'a>(vsc: &Vsc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
+    let SourceCtx { u, work, .. } = ctx;
+    if vsc.overflow() {
+        return (&work.z, &work.dgdu);
+    }
+    let n = vsc.n as usize;
+    for k in 0..n {
+        set_complex(&mut work.z, 2 * k, complex_at(u, 2 + 2 * k));
+        work.dgdu.set(2 * k, 2 + 2 * k, 1.0);
+        work.dgdu.set(2 * k + 1, 3 + 2 * k, 1.0);
+    }
+    let dc = 2 + 2 * n;
+    work.z[2 * n] = u[dc];
+    work.dgdu.set(2 * n, dc, 1.0);
+    (&work.z, &work.dgdu)
+}
+
+/// Interface residual of a VSC.
+pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
+    let ResidualCtx { source, y, y_prev } = ctx;
+    let u = source.u;
+    let u_prev = source.u_prev;
+    let work = source.work;
+    if vsc.overflow() {
+        return (&work.f, &work.dfdu, &work.dfdy);
+    }
+    let n = vsc.n as usize;
+    let dt = source.dt;
+    let alpha = source.scheme.alpha();
+    let beta = source.scheme.beta();
+    let u_ref = vsc.u_dc_ref;
+    let u_dc = real_at(y, 2 * n).max(1e-9);
+    let u_dc_prev = real_at(y_prev, 2 * n).max(1e-9);
+    let x_i = u[0];
+    let power = u[1];
+    let x_i_prev = u_prev[0];
+    let power_prev = u_prev[1];
+
+    // DC-voltage loop with smooth anti-windup.
+    let control = vsc.beta * (u_ref - u_dc) + x_i;
+    let (p_star, p_star_derivative) = sat_real_with_derivative(control, -vsc.p_max, vsc.p_max);
+    let loop_term = vsc.k_i * (u_ref - u_dc) + vsc.k_aw * (p_star - control);
+    let control_prev = vsc.beta * (u_ref - u_dc_prev) + x_i_prev;
+    let p_star_prev = sat_real(control_prev, -vsc.p_max, vsc.p_max);
+    let loop_prev = vsc.k_i * (u_ref - u_dc_prev) + vsc.k_aw * (p_star_prev - control_prev);
+
+    work.f[0] = x_i - x_i_prev - dt * (beta * loop_prev + alpha * loop_term);
+    work.f[1] = vsc.tau_i * (power - power_prev)
+        - dt * (beta * (p_star_prev - power_prev) + alpha * (p_star - power));
+
+    work.dfdu.set(
+        0,
+        0,
+        1.0 - dt * alpha * vsc.k_aw * (p_star_derivative - 1.0),
+    );
+    work.dfdu.set(1, 0, -dt * alpha * p_star_derivative);
+    work.dfdu.set(1, 1, vsc.tau_i + dt * alpha);
+
+    // DC voltage is a measurement: the control loop and the DC current balance
+    // depend on it.
+    work.dfdy.set(
+        0,
+        2 * n,
+        -dt * alpha * (-vsc.k_i + vsc.k_aw * vsc.beta * (1.0 - p_star_derivative)),
+    );
+    work.dfdy
+        .set(1, 2 * n, dt * alpha * vsc.beta * p_star_derivative);
+
+    let reactive_per_phase = vsc.q_ref / vsc.n as f64;
+    for k in 0..n {
+        let voltage = complex_at(y, 2 * k);
+        let z = complex_at(u, 2 + 2 * k);
+        let reactive = Complex64::new(power / vsc.n as f64, reactive_per_phase);
+        let (s, ds_du, ds_dv, ds_dp) = ratio_sensitivities(reactive, voltage, vsc.n);
+        let jacobian = sat_magnitude_jacobian(s, vsc.i_max);
+        let h = sat_magnitude(s, vsc.i_max);
+        work.f[2 + 2 * k] = z.re + h.re;
+        work.f[3 + 2 * k] = z.im + h.im;
+        // Unknowns: z itself and P.
+        work.dfdu.set(2 + 2 * k, 2 + 2 * k, 1.0);
+        work.dfdu.set(3 + 2 * k, 3 + 2 * k, 1.0);
+        let d_p = apply2(jacobian, [ds_dp.re, ds_dp.im]);
+        work.dfdu.set(2 + 2 * k, 1, d_p[0]);
+        work.dfdu.set(3 + 2 * k, 1, d_p[1]);
+        // Measurements: this phase's voltage.
+        let d_u = apply2(jacobian, [ds_du.re, ds_du.im]);
+        let d_v = apply2(jacobian, [ds_dv.re, ds_dv.im]);
+        work.dfdy.set(2 + 2 * k, 2 * k, d_u[0]);
+        work.dfdy.set(3 + 2 * k, 2 * k, d_u[1]);
+        work.dfdy.set(2 + 2 * k, 2 * k + 1, d_v[0]);
+        work.dfdy.set(3 + 2 * k, 2 * k + 1, d_v[1]);
+    }
+
+    // DC-side current: `z_dc = (P - P_loss)/U_dc`.
+    let dc_index = 2 + 2 * n;
+    work.f[dc_index] = u[dc_index] - (power - vsc.p_loss) / u_dc;
+    work.dfdu.set(dc_index, dc_index, 1.0);
+    work.dfdu.set(dc_index, 1, -1.0 / u_dc);
+    work.dfdy
+        .set(dc_index, 2 * n, (power - vsc.p_loss) / (u_dc * u_dc));
+    (&work.f, &work.dfdu, &work.dfdy)
+}
+
+/// Snapshot columns of a VSC.
+pub(crate) fn vsc_outputs<'a>(
+    vsc: &Vsc,
+    ctx: OutputCtx<'a>,
+) -> (&'a [f64], &'a [crate::diag::Code]) {
+    let OutputCtx { source, y, .. } = ctx;
+    let u = source.u;
+    let work = source.work;
+    if vsc.overflow() {
+        return (&work.out, &work.warnings);
+    }
+    let n = vsc.n as usize;
+    work.out[0] = u[1];
+    work.out[1] = vsc.q_ref;
+    work.out[2] = real_at(y, 2 * n);
+    work.out[3] = real_at(y, 2 * n + 1);
+    work.out[4] = u[0];
+    (&work.out, &work.warnings)
+}
+
+/// Computes `s = 2*conj(S)/conj(U)` and its derivatives.
+///
+/// `sk` is the per-phase complex power, `voltage` the phase voltage and `n`
+/// the phase count; the last return value is `ds/dP_total`.
+fn ratio_sensitivities(
+    sk: Complex64,
+    voltage: Complex64,
+    n: u32,
+) -> (Complex64, Complex64, Complex64, Complex64) {
+    let d = (voltage.re * voltage.re + voltage.im * voltage.im).max(1e-12);
+    let a = sk.conj();
+    let s = (a * voltage).scale(2.0 / d);
+    let ds_du =
+        (a * Complex64::new(d, 0.0) - (a * voltage).scale(2.0 * voltage.re)).scale(2.0 / (d * d));
+    let ds_dv =
+        (a * Complex64::new(0.0, d) - (a * voltage).scale(2.0 * voltage.im)).scale(2.0 / (d * d));
+    let ds_dp = voltage.scale(2.0 / (d * n as f64));
+    (s, ds_du, ds_dv, ds_dp)
+}
+
+// ---------------------------------------------------------------------------
+// LCC
+// ---------------------------------------------------------------------------
+
+/// Quasi-steady line-commutated converter.
+///
+/// The rectifier controls the DC current with a PI integrator `x_r` and a
+/// smoothly limited firing angle; the inverter holds the extinction angle at
+/// `gamma_ref` (no integrator, the control state is held constant). The
+/// commutation overlap is ignored, so the AC current is given directly by the
+/// power balance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lcc {
+    /// Number of valve-side phases.
+    pub n: u32,
+    /// Number of series bridges.
+    pub n_bridges: u32,
+    /// Minimum firing angle.
+    pub alpha_min: f64,
+    /// Maximum firing angle.
+    pub alpha_max: f64,
+    /// Per-phase AC current limit.
+    pub i_max: f64,
+    /// Converter losses.
+    pub p_loss: f64,
+    /// Extinction-angle reference (inverter) and reported value.
+    pub gamma_ref: f64,
+    /// DC current reference (rectifier).
+    pub i_d_ref: f64,
+    /// Integral gain of the rectifier current loop.
+    pub k_r: f64,
+    /// Proportional gain of the rectifier current loop.
+    pub beta_r: f64,
+    /// Anti-windup gain.
+    pub k_aw: f64,
+    /// `true` for the inverter side.
+    pub inverter: bool,
+}
+
+impl Lcc {
+    fn overflow(&self) -> bool {
+        self.n == 0 || self.n > MAX_PHASES || self.n as usize * 2 + 2 > MAX_TERMINALS
+    }
+}
+
+fn line_voltage_factor(n: u32) -> f64 {
+    if n >= 2 {
+        2.0 * (std::f64::consts::PI / n as f64).sin()
+    } else {
+        1.0
+    }
+}
+
+fn ideal_dc_voltage_factor(n: u32, bridges: u32) -> f64 {
+    let nf = n as f64;
+    (2.0 * nf / std::f64::consts::PI)
+        * std::f64::consts::SQRT_2
+        * bridges as f64
+        * (std::f64::consts::PI / (2.0 * nf)).sin()
+}
+
+/// Declaration of a LCC.
+pub(crate) fn lcc_fill_spec(lcc: &Lcc, spec: &mut ElementSpec) {
+    spec.clear();
+    spec.name = "lcc".into();
+    if lcc.overflow() {
+        spec.overflow = true;
+        return;
+    }
+    let n = lcc.n;
+    spec.params
+        .push(ParamMeta::real("n_bridges", Some(1.0), Some(64.0)));
+    spec.params
+        .push(ParamMeta::real("i_max", Some(0.0), Some(f64::INFINITY)));
+    spec.params
+        .push(ParamMeta::real("p_loss", Some(0.0), Some(f64::INFINITY)));
+    spec.params
+        .push(ParamMeta::real("gamma_ref", Some(0.0), Some(1.4)));
+    spec.params.push(ParamMeta::real("i_d_ref", None, None));
+    for k in 0..n {
+        spec.terminals.push(TerminalSpec::new("ac+", k, k));
+        spec.terminals.push(TerminalSpec::new("ac-", k, k));
+    }
+    spec.terminals.push(TerminalSpec::new("dc+", n, n));
+    spec.terminals.push(TerminalSpec::new("dc-", n, n));
+    spec.unknowns.push(InterfaceUnknown::real("x_r"));
+    for _ in 0..n {
+        spec.unknowns.push(InterfaceUnknown::complex("i_ac"));
+    }
+    spec.unknowns.push(InterfaceUnknown::real("u_dc"));
+    for k in 0..n {
+        spec.measures.push(MeasureSpec::complex(
+            Channel::Ac,
+            MeasureTarget::Voltage {
+                a: 2 * k,
+                b: 2 * k + 1,
+            },
+        ));
+    }
+    spec.measures.push(MeasureSpec::real(
+        Channel::Dc,
+        MeasureTarget::Voltage {
+            a: 2 * n,
+            b: 2 * n + 1,
+        },
+    ));
+    spec.measures.push(MeasureSpec::real(
+        Channel::Dc,
+        MeasureTarget::GroupCurrent { terminal: 2 * n },
+    ));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Alpha, Unit::Radian));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Gamma, Unit::Radian));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Ud, Unit::Volt));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Id, Unit::Ampere));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Pac, Unit::Watt));
+    spec.snapshot
+        .push(ColumnSpec::real(ColumnCode::Qac, Unit::Var));
+}
+
+/// Plan of a LCC.
+pub(crate) fn lcc_plan(lcc: &Lcc, channel: Channel, plan: &mut ElementPlan) {
+    plan.clear();
+    if lcc.overflow() {
+        return;
+    }
+    let n = lcc.n;
+    plan.rows = n + 1;
+    for k in 0..n {
+        plan.k_terms
+            .push(PlanTerm::new(k, VarRef::GroupCurrent(2 * k)));
+        if channel == Channel::Ac {
+            let mut column = SourceColumn::interface(k).with_complex(true);
+            column.coeff = -1.0;
+            plan.rhs.push(column);
+        }
+    }
+    plan.k_terms
+        .push(PlanTerm::new(n, VarRef::TerminalVoltage(2 * n)));
+    plan.k_terms
+        .push(PlanTerm::new(n, VarRef::TerminalVoltage(2 * n + 1)));
+    plan.edges
+        .push(VoltageEdge::between(2 * n, 2 * n + 1, false, true));
+    if channel == Channel::Dc {
+        plan.rhs.push(SourceColumn::interface(n));
+    }
+}
+
+/// Coefficients of a LCC.
+pub(crate) fn lcc_coefficients(lcc: &Lcc, plan: &ElementPlan, out: &mut Coefficients) {
+    out.prepare(plan);
+    if lcc.overflow() {
+        return;
+    }
+    let n = lcc.n;
+    for (slot, term) in plan.k_terms.iter().enumerate() {
+        let value = match term.var {
+            VarRef::GroupCurrent(_) => Complex64::ONE,
+            VarRef::TerminalVoltage(terminal) if terminal == 2 * n => Complex64::ONE,
+            VarRef::TerminalVoltage(_) => -Complex64::ONE,
+            _ => Complex64::ZERO,
+        };
+        out.k[slot] = value;
+    }
+}
+
+/// Interface sources of a LCC: current unknowns and the DC voltage unknown.
+pub(crate) fn lcc_sources<'a>(lcc: &Lcc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
+    let SourceCtx { u, work, .. } = ctx;
+    if lcc.overflow() {
+        return (&work.z, &work.dgdu);
+    }
+    let n = lcc.n as usize;
+    for k in 0..n {
+        set_complex(&mut work.z, 2 * k, complex_at(u, 1 + 2 * k));
+        work.dgdu.set(2 * k, 1 + 2 * k, 1.0);
+        work.dgdu.set(2 * k + 1, 2 + 2 * k, 1.0);
+    }
+    work.z[2 * n] = u[2 * n + 1];
+    work.dgdu.set(2 * n, 2 * n + 1, 1.0);
+    (&work.z, &work.dgdu)
+}
+
+/// Interface residual of a LCC.
+pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
+    let ResidualCtx { source, y, y_prev } = ctx;
+    let u = source.u;
+    let u_prev = source.u_prev;
+    let work = source.work;
+    if lcc.overflow() {
+        return (&work.f, &work.dfdu, &work.dfdy);
+    }
+    let n = lcc.n;
+    let nf = n as f64;
+    let pi = std::f64::consts::PI;
+    let dt = source.dt;
+    let alpha_weight = source.scheme.alpha();
+    let beta_weight = source.scheme.beta();
+
+    let x_r = u[0];
+    let x_r_prev = u_prev[0];
+    // The measured group current is inward; the converter equations use the
+    // DC current flowing out of the converter into the DC network.
+    let id = -real_at(y, 2 * n as usize + 1);
+    let id_prev = -real_at(y_prev, 2 * n as usize + 1);
+
+    let mut mean_magnitude = 0.0;
+    for k in 0..n as usize {
+        mean_magnitude += complex_at(y, 2 * k).abs();
+    }
+    mean_magnitude /= nf;
+    let u_ll = line_voltage_factor(n) * mean_magnitude;
+    let ud0 = ideal_dc_voltage_factor(n, lcc.n_bridges) * u_ll;
+    let ud0_per_magnitude = ideal_dc_voltage_factor(n, lcc.n_bridges) * line_voltage_factor(n) / nf;
+
+    let (alpha, gamma, alpha_raw, sat_derivative, d_alpha_d_xr, d_alpha_d_id) = if lcc.inverter {
+        let gamma = lcc.gamma_ref;
+        (pi - gamma, gamma, 0.0, 0.0, 0.0, 0.0)
+    } else {
+        let raw = x_r + lcc.beta_r * (lcc.i_d_ref - id);
+        let (alpha, derivative) = sat_real_with_derivative(raw, lcc.alpha_min, lcc.alpha_max);
+        (
+            alpha,
+            lcc.gamma_ref,
+            raw,
+            derivative,
+            derivative,
+            -lcc.beta_r * derivative,
+        )
+    };
+
+    let cos_alpha = alpha.cos();
+    let sin_alpha = alpha.sin();
+    let ud = if lcc.inverter {
+        -ud0 * gamma.cos()
+    } else {
+        ud0 * cos_alpha
+    };
+    let d_ud_d_xr = if lcc.inverter {
+        0.0
+    } else {
+        -ud0 * sin_alpha * d_alpha_d_xr
+    };
+    let d_ud_d_id = if lcc.inverter {
+        0.0
+    } else {
+        -ud0 * sin_alpha * d_alpha_d_id
+    };
+    let d_ud_d_magnitude = if lcc.inverter {
+        -ud0_per_magnitude * gamma.cos()
+    } else {
+        ud0_per_magnitude * cos_alpha
+    };
+
+    let active = -(ud * id + lcc.p_loss);
+    let d_active_d_xr = -id * d_ud_d_xr;
+    let d_active_d_id = -(ud + id * d_ud_d_id);
+    let d_active_d_magnitude = -id * d_ud_d_magnitude;
+
+    let phi = if lcc.inverter { gamma } else { alpha };
+    let tan_phi = phi.tan();
+    let sec2_phi = 1.0 + tan_phi * tan_phi;
+    let product = ud * id;
+    let reactive = -product * tan_phi;
+    let d_phi_d_xr = if lcc.inverter { 0.0 } else { d_alpha_d_xr };
+    let d_phi_d_id = if lcc.inverter { 0.0 } else { d_alpha_d_id };
+    let d_reactive_d_xr = -(id * d_ud_d_xr * tan_phi + product * sec2_phi * d_phi_d_xr);
+    let d_reactive_d_id = -((ud + id * d_ud_d_id) * tan_phi + product * sec2_phi * d_phi_d_id);
+    let d_reactive_d_magnitude = -id * d_ud_d_magnitude * tan_phi;
+
+    // Control state equation.
+    if lcc.inverter {
+        work.f[0] = x_r - x_r_prev;
+        work.dfdu.set(0, 0, 1.0);
+    } else {
+        let loop_term = lcc.k_r * (lcc.i_d_ref - id) + lcc.k_aw * (alpha - alpha_raw);
+        let raw_prev = x_r_prev + lcc.beta_r * (lcc.i_d_ref - id_prev);
+        let alpha_prev = sat_real(raw_prev, lcc.alpha_min, lcc.alpha_max);
+        let loop_prev = lcc.k_r * (lcc.i_d_ref - id_prev) + lcc.k_aw * (alpha_prev - raw_prev);
+        work.f[0] = x_r - x_r_prev - dt * (beta_weight * loop_prev + alpha_weight * loop_term);
+        work.dfdu.set(
+            0,
+            0,
+            1.0 - dt * alpha_weight * lcc.k_aw * (sat_derivative - 1.0),
+        );
+        let d_loop_d_id = -lcc.k_r + lcc.k_aw * lcc.beta_r * (1.0 - sat_derivative);
+        // `y[Id] = -id`.
+        work.dfdy
+            .set(0, 2 * n as usize + 1, dt * alpha_weight * d_loop_d_id);
+    }
+
+    // AC current rows and DC voltage row.
+    for k in 0..n as usize {
+        let voltage = complex_at(y, 2 * k);
+        let z = complex_at(u, 1 + 2 * k);
+        let sk = Complex64::new(active / nf, reactive / nf);
+        let (s, ds_du, ds_dv, _) = ratio_sensitivities(sk, voltage, n);
+        let jacobian = sat_magnitude_jacobian(s, lcc.i_max);
+        let h = sat_magnitude(s, lcc.i_max);
+        work.f[1 + 2 * k] = z.re - h.re;
+        work.f[2 + 2 * k] = z.im - h.im;
+        work.dfdu.set(1 + 2 * k, 1 + 2 * k, 1.0);
+        work.dfdu.set(2 + 2 * k, 2 + 2 * k, 1.0);
+
+        // `2/conj(U) = 2*U/|U|^2`.
+        let d = (voltage.re * voltage.re + voltage.im * voltage.im).max(1e-12);
+        let factor = voltage.scale(2.0 / d);
+        let d_s_d_xr = factor * Complex64::new(d_active_d_xr / nf, -d_reactive_d_xr / nf);
+        let d_s_d_id = factor * Complex64::new(d_active_d_id / nf, -d_reactive_d_id / nf);
+        let d_s_d_magnitude =
+            factor * Complex64::new(d_active_d_magnitude / nf, -d_reactive_d_magnitude / nf);
+
+        let d_xr = apply2(jacobian, [d_s_d_xr.re, d_s_d_xr.im]);
+        work.dfdu.set(1 + 2 * k, 0, -d_xr[0]);
+        work.dfdu.set(2 + 2 * k, 0, -d_xr[1]);
+
+        let magnitude_u = (d).sqrt();
+        let unit = if magnitude_u > 0.0 {
+            [voltage.re / magnitude_u, voltage.im / magnitude_u]
+        } else {
+            [0.0, 0.0]
+        };
+        let d_s_d_ur = ds_du + d_s_d_magnitude.scale(unit[0]);
+        let d_s_d_ui = ds_dv + d_s_d_magnitude.scale(unit[1]);
+        let d_ur = apply2(jacobian, [d_s_d_ur.re, d_s_d_ur.im]);
+        let d_ui = apply2(jacobian, [d_s_d_ui.re, d_s_d_ui.im]);
+        work.dfdy.set(1 + 2 * k, 2 * k, -d_ur[0]);
+        work.dfdy.set(2 + 2 * k, 2 * k, -d_ur[1]);
+        work.dfdy.set(1 + 2 * k, 2 * k + 1, -d_ui[0]);
+        work.dfdy.set(2 + 2 * k, 2 * k + 1, -d_ui[1]);
+
+        // `U_d0` depends on the mean of all phase magnitudes, so this phase's
+        // residual also reacts to every other phase's voltage. The phase's own
+        // column already carries the direct term above.
+        for other in 0..n as usize {
+            if other == k {
+                continue;
+            }
+            let other_voltage = complex_at(y, 2 * other);
+            let other_magnitude = other_voltage.abs().max(1e-12);
+            let other_unit = [
+                other_voltage.re / other_magnitude,
+                other_voltage.im / other_magnitude,
+            ];
+            let d_s = apply2(
+                jacobian,
+                [
+                    d_s_d_magnitude.re * other_unit[0],
+                    d_s_d_magnitude.im * other_unit[0],
+                ],
+            );
+            work.dfdy.set(1 + 2 * k, 2 * other, -d_s[0]);
+            work.dfdy.set(2 + 2 * k, 2 * other, -d_s[1]);
+            let d_s = apply2(
+                jacobian,
+                [
+                    d_s_d_magnitude.re * other_unit[1],
+                    d_s_d_magnitude.im * other_unit[1],
+                ],
+            );
+            work.dfdy.set(1 + 2 * k, 2 * other + 1, -d_s[0]);
+            work.dfdy.set(2 + 2 * k, 2 * other + 1, -d_s[1]);
+        }
+
+        let d_id = apply2(jacobian, [d_s_d_id.re, d_s_d_id.im]);
+        // `y[Id] = -id`, hence the extra sign.
+        work.dfdy.set(1 + 2 * k, 2 * n as usize + 1, d_id[0]);
+        work.dfdy.set(2 + 2 * k, 2 * n as usize + 1, d_id[1]);
+    }
+
+    let dc_row = 2 * n as usize + 1;
+    work.f[dc_row] = u[dc_row] - ud;
+    work.dfdu.set(dc_row, dc_row, 1.0);
+    work.dfdu.set(dc_row, 0, -d_ud_d_xr);
+    // `y[Id] = -id`, so the sign flips once more.
+    work.dfdy.set(dc_row, 2 * n as usize + 1, d_ud_d_id);
+    for k in 0..n as usize {
+        let voltage = complex_at(y, 2 * k);
+        let magnitude_k = voltage.abs().max(1e-12);
+        let d_ud_d_ur = -d_ud_d_magnitude * voltage.re / magnitude_k;
+        let d_ud_d_ui = -d_ud_d_magnitude * voltage.im / magnitude_k;
+        work.dfdy.set(dc_row, 2 * k, d_ud_d_ur);
+        work.dfdy.set(dc_row, 2 * k + 1, d_ud_d_ui);
+    }
+    (&work.f, &work.dfdu, &work.dfdy)
+}
+
+/// Snapshot columns of a LCC.
+pub(crate) fn lcc_outputs<'a>(
+    lcc: &Lcc,
+    ctx: OutputCtx<'a>,
+) -> (&'a [f64], &'a [crate::diag::Code]) {
+    let OutputCtx { source, y, .. } = ctx;
+    let u = source.u;
+    let work = source.work;
+    if lcc.overflow() {
+        return (&work.out, &work.warnings);
+    }
+    let n = lcc.n;
+    let nf = n as f64;
+    let pi = std::f64::consts::PI;
+    let id = -real_at(y, 2 * n as usize + 1);
+    let mut mean_magnitude = 0.0;
+    for k in 0..n as usize {
+        mean_magnitude += complex_at(y, 2 * k).abs();
+    }
+    mean_magnitude /= nf;
+    let ud0 = ideal_dc_voltage_factor(n, lcc.n_bridges) * line_voltage_factor(n) * mean_magnitude;
+    let gamma = lcc.gamma_ref;
+    let alpha = if lcc.inverter {
+        pi - gamma
+    } else {
+        sat_real(
+            u[0] + lcc.beta_r * (lcc.i_d_ref - id),
+            lcc.alpha_min,
+            lcc.alpha_max,
+        )
+    };
+    let ud = if lcc.inverter {
+        -ud0 * gamma.cos()
+    } else {
+        ud0 * alpha.cos()
+    };
+    let active = -(ud * id + lcc.p_loss);
+    let phi = if lcc.inverter { gamma } else { alpha };
+    let reactive = -(ud * id) * phi.tan();
+    work.out[0] = alpha;
+    work.out[1] = gamma;
+    work.out[2] = ud;
+    work.out[3] = id;
+    work.out[4] = active;
+    work.out[5] = reactive;
+    (&work.out, &work.warnings)
+}

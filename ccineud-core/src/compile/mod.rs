@@ -15,6 +15,7 @@ pub use block::{Block, DataColumn, GroupCurrent, InterfaceColumn, KclStamp};
 pub use plan::{CompiledElementPlan, Position};
 pub use topology::{CompiledNode, Island, Topology};
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::diag::{has_error, Diagnostics};
@@ -123,6 +124,20 @@ pub struct MeasureTerm {
     pub sign: f64,
 }
 
+/// One Newton component of the interface: elements that share at least one
+/// block (read through measurements, write through interface source columns).
+#[derive(Clone, Debug)]
+pub struct InterfaceComponent {
+    /// Interface elements of the component, ascending.
+    pub elements: Vec<ElementId>,
+    /// `u` range of each element, aligned with `elements`.
+    pub u_ranges: Vec<Range<u32>>,
+    /// Total number of real `u` slots.
+    pub u_len: u32,
+    /// Local component slot -> global `u` slot.
+    pub u_global: Vec<u32>,
+}
+
 /// Snapshot layout: handle -> dense SoA index.
 ///
 /// It only changes when `topo_epoch` changes, so the UI can fetch it once per
@@ -206,6 +221,8 @@ pub struct Compiled {
     pub warnings: Diagnostics,
     /// Number of skipped blocks.
     pub skipped_blocks: u32,
+    /// Interface Newton components.
+    pub interface_components: Vec<InterfaceComponent>,
 }
 
 impl Compiled {
@@ -281,6 +298,7 @@ pub fn compile(
     }
     builder.resolve_plans();
     builder.resolve_measures();
+    builder.build_interface_components();
     builder.finish()
 }
 
@@ -323,6 +341,7 @@ pub(crate) struct Builder<'a> {
     pub n_z: u32,
     pub n_y: u32,
     pub n_columns: u32,
+    pub interface_components: Vec<InterfaceComponent>,
 }
 
 /// Local numbering of one cluster.
@@ -368,6 +387,7 @@ impl<'a> Builder<'a> {
             n_z: 0,
             n_y: 0,
             n_columns: 0,
+            interface_components: Vec::new(),
         }
     }
 
@@ -551,6 +571,98 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Groups the interface elements into Newton components.
+    ///
+    /// Two interface elements are coupled when they read or write the same
+    /// block: measurements read blocks, interface source columns write them.
+    fn build_interface_components(&mut self) {
+        let interface_elements: Vec<usize> = (0..self.elements.len())
+            .filter(|&index| {
+                self.elements[index]
+                    .as_ref()
+                    .map(|element| !element.unknowns.is_empty())
+                    .unwrap_or(false)
+            })
+            .collect();
+        if interface_elements.is_empty() {
+            self.interface_components.clear();
+            return;
+        }
+        let mut parent: Vec<u32> = (0..self.elements.len() as u32).collect();
+        fn find(parent: &mut [u32], mut value: u32) -> u32 {
+            while parent[value as usize] != value {
+                let grandparent = parent[parent[value as usize] as usize];
+                parent[value as usize] = grandparent;
+                value = grandparent;
+            }
+            value
+        }
+        fn union(parent: &mut [u32], a: u32, b: u32) {
+            let root_a = find(parent, a);
+            let root_b = find(parent, b);
+            if root_a != root_b {
+                parent[root_b as usize] = root_a;
+            }
+        }
+
+        let mut owner: BTreeMap<u32, u32> = BTreeMap::new();
+        for &index in &interface_elements {
+            let element = self.elements[index].as_ref().expect("interface element");
+            let mut blocks: BTreeSet<u32> = BTreeSet::new();
+            for measure in &self.measures {
+                if measure.element.index as usize == index {
+                    blocks.insert(measure.block);
+                }
+            }
+            for channel in Channel::iter() {
+                let Some(slots) = element.slots.per_channel[channel.index()].as_ref() else {
+                    continue;
+                };
+                let Some(plan) = element.plans[channel.index()].as_ref() else {
+                    continue;
+                };
+                if !plan.interface_columns.is_empty() {
+                    blocks.insert(slots.block);
+                }
+            }
+            for block in blocks {
+                match owner.get(&block) {
+                    Some(&other) => union(&mut parent, other, index as u32),
+                    None => {
+                        owner.insert(block, index as u32);
+                    }
+                }
+            }
+        }
+
+        let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for &index in &interface_elements {
+            let root = find(&mut parent, index as u32);
+            groups.entry(root).or_default().push(index);
+        }
+        let mut group_list: Vec<Vec<usize>> = groups.into_values().collect();
+        group_list.sort_by_key(|list| *list.first().expect("non-empty component"));
+        let mut components = Vec::with_capacity(group_list.len());
+        for list in group_list {
+            let mut elements = Vec::with_capacity(list.len());
+            let mut u_ranges = Vec::with_capacity(list.len());
+            let mut u_global: Vec<u32> = Vec::new();
+            for index in list {
+                let element = self.elements[index].as_ref().expect("interface element");
+                elements.push(ElementId::new(index as u32));
+                u_ranges.push(element.slots.u.clone());
+                u_global.extend(element.slots.u.clone());
+            }
+            components.push(InterfaceComponent {
+                elements,
+                u_ranges,
+                u_len: u_global.len() as u32,
+                u_global,
+            });
+        }
+        self.interface_components = components;
+    }
+
     /// Builds the snapshot layout and returns the product.
     fn finish(mut self) -> Result<Compiled, Diagnostics> {
         let topology = self.topology.take().expect("topology built");
@@ -630,6 +742,7 @@ impl<'a> Builder<'a> {
             n_u: self.n_u,
             warnings,
             skipped_blocks,
+            interface_components: self.interface_components,
         })
     }
 }

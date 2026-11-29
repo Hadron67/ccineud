@@ -36,6 +36,7 @@ pub mod compile;
 pub mod diag;
 pub mod field;
 pub mod ids;
+pub mod interface;
 pub mod linalg;
 pub mod model;
 pub mod scheme;

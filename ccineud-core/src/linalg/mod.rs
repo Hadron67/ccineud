@@ -9,7 +9,7 @@ pub mod numeric;
 pub mod sparse;
 pub mod symbolic;
 
-pub use dense::{ArrayView, ArrayViewMut, Mat, MatView, MatViewMut};
+pub use dense::{ArrayView, ArrayViewMut, DenseError, DenseLu, Mat, MatView, MatViewMut};
 pub use numeric::{FactorError, SparseLu};
 pub use sparse::{Pattern, SparseMatrix};
 pub use symbolic::{SymbolicError, SymbolicLu};

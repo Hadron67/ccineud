@@ -18,13 +18,13 @@
 | `model`：网表 / 句柄 / 通道 | ✅ | `Netlist`、`Node`、`Element`、双向索引、`compact`/`Remap` |
 | `model`：声明与计划契约 | ✅ | `ElementSpec`、`ElementPlan`、`PlanCtx`/`StampCtx`、`Work` 与三个求值上下文 |
 | `model`：无源与源元件 | ✅ | 电阻、电容、电阻/电容网络、互感网络（含静态分析）、独立源（两通道） |
-| `model`：界面元件 | ⬜ | `Generator`/`Vsc`/`Lcc` 及其 `sources`/`residual`/`outputs`，下一轮与界面层一起做 |
+| `model`：界面元件 | ✅ | 发电机、VSC、LCC 的声明/计划/系数/残差/快照列 |
 | `compile` | ✅ | 私有节点、岛/参考点、耦合族/块、跳空、编号、K/C 模式、符号分解、结构检查 |
 | `solve` | ✅ | K/C/E/B 组装、数值 LU、`H_y`、b0 与两次回代 |
-| `interface` | ⬜ | `u`/`z`/`y` 槽位、两级链式法则、Newton |
+| `interface` | ✅ | `u`/`z`/`y` 槽位、两级链式法则、按耦合分量的 Newton、快照列求值 |
 | `run` | ⬜ | 状态、格式切换、步长控制、事件、参考频率 |
 | `world` / `api` / `snapshot` | ⬜ | `World`、编辑与分级、快照、诊断流水线 |
-| 测试 | 🚧 | 76 个单测全绿（底座 + 模型 + 编译 + 求解层）；集成测试待各层接上后补 |
+| 测试 | 🚧 | 85 个单测全绿（含界面元件的有限差分 Jacobian 与 Newton）；集成/回归测试待 `run`、`World` 接上后补 |
 
 测试命令：
 
@@ -257,3 +257,106 @@ cargo clippy -p ccineud-core --all-targets
   `matches` 判定。
 - **待优化**：`build_hy` 每条接口列分配一个局部 `Vec`；不在每步热路径，但可以在
   `Numeric` 里复用一个缓冲。
+
+## 界面层（interface）与界面元件的决定
+
+### 界面元件的形态
+
+- `ElementData` 新增 `Generator(Generator)`、`Vsc(Vsc)`、`Lcc(Lcc)`，参数放在公开的
+  参数结构体里（不是内联字段）。与 `MutualNetwork` 同样的理由：参数校验、clone 与分派
+  更清晰；文档说「参数内联在变体里」，这是有意的偏差。
+- 三个变体的公共约定：端子按相优先排列（第 `k` 相交流端子在 `2k`、`2k+1`，LCC/VSC
+  的直流端子在 `2n`、`2n+1`）；每对端子自成一个 `connection_id`（自成岛）和一个
+  `coupling_id`（不因共用元件把相间/交直流并岛）。`phase grain` 只出现在元件内部：
+  `θ_k = -2πk/n`。
+- 发电机参数补了文档「其余参数略」里的 `omega_ref`（调速器参考机械角速度）；VSC 补了
+  `q_ref`（首版无功给定，不做交流电压外环）与 `k_aw`（抗饱和增益）；LCC 补了
+  `i_d_ref`、`k_r`、`beta_r`、`k_aw` 与 `inverter`（整流/逆变）。
+- 参数码检查（`param_codes`）覆盖：相数上限 `MAX_PHASES = 16`、惯性/时间常数必须为正、
+  限幅非负、LCC `alpha_min < alpha_max < π/2`（避免 `tan` 发散）、`n_bridges > 0` 等。
+
+### 发电机
+
+- K 侧每相一条 `v_even - v_odd = z_k`，交流通道带 `Interface` 源列、直流通道不分配
+  （零值电压源 → 短路）；电压定义边标 `ideal`。
+- `sources`：`z_k = ω_e Φ e^{j(δ+θ_k)}`，`ω_e = pΩ`；`∂g/∂u` 解析给出
+  （对 `δ` 是 `j z_k`，对 `Ω` 是 `pΦ e^{j(δ+θ_k)}`）。
+- `residual`：两阶摆动方程的 theta 离散（`α=1/2` 梯形、`α=1` 隐式欧拉）；
+  `T_e = ½pΦ Re Σ conj(I_k)e^{j(δ+θ_k)}` 按 `simulation.md` 略去倍频项（`n≥3` 对称
+  时精确，`n=1,2` 是模型近似）；`T_m = min(P_m/Ω, T_max) - k_g(Ω-ω_ref)`，`Ω≤0` 时
+  取 `T_max` 且导数为 0（避免 `P_m/Ω` 发散）。`∂T_e/∂Ω = 0`（近似式的 Ω 已抵消）。
+- 快照列：δ、Ω、ω_e、P_e、Q_e；P/Q 由 `U_k = ω_eΦe^{j(δ+θ_k)}` 与测量电流算
+  `½ΣRe/Im(U_k I_k^*)`。
+
+### VSC
+
+- 未知量 `u = [x_I, P, i_ac (每相复), i_dc]`（`2n+3`）；源值 `z` 就是这些电流未知量
+  本身（`sources` 直接拷贝，`∂g/∂u` 是选择矩阵）；K 侧每相 `i_k = -z_k`、直流
+  `i_dc = -z_dc`，全为 `Interface` 源列；无电压定义边（电流源）。
+- 残差（`2n+3` 条）：
+  - `x_I` 的 PI 环：`ẋ_I = K_I(U_dc^ref-U_dc) + k_aw(sat(u)-u)`，
+    `u = β(U_dc^ref-U_dc)+x_I`，`sat` 是文档的光滑限幅；
+  - `τ_i Ṗ = P* - P`，`P* = sat_{[-Pmax,Pmax]}(u)`；
+  - 每相：`z_k + sat_{Imax}(2 conj(S_k)/conj(U_k)) = 0`，`S_k=(P+jQ_ref)/n`；
+  - 直流：`z_dc - (P - P_loss)/U_dc = 0`。
+- `sat_magnitude(x,L) = L·tanh(|x|/L)·x/|x|`，其 2x2 实 Jacobian 解析给出
+  （`φI + r φ' u u^T`，`φ'=(sech²r - L tanh(r/L))/r²`）；`|U|` 用
+  `max(1e-12)` 保护，`U_dc` 同理。
+- 解析 Jacobian 覆盖：抗饱和、`U_dc` 测量、逐相 `U_k`、`P` 与 `z`；有有限差分测试。
+- 快照列：P、Q、U_dc、I_d、x_I。
+
+### LCC
+
+- 未知量 `u = [x_r, i_ac (每相复), U_dc]`（`2n+2`）；`z` 是每相交流电流与直流电压
+  （`2n+1`）；K 侧交流每相 `i_k=-z_k`（`Interface`，交流通道），直流
+  `V_dc = z_dc`（`Interface`，直流通道）并写 `ideal` 电压边。
+- `U_d0 = (2n/π)√2 N U_LL sin(π/2n)`，`U_LL = 2 sin(π/n)·mean|U_k|`
+  （`n=1` 时 `U_LL=|U_0|`）；整流 `U_d=U_d0 cos α`，逆变 `U_d=-U_d0 cos γ`。
+- 整流控制：`α_raw = x_r + β_r(i_d_ref - I_d)`，`α = sat_{[αmin,αmax]}(α_raw)`，
+  `ẋ_r = K_r(i_d_ref - I_d) + k_aw(α-α_raw)`；逆变恒熄弧角：`γ=γ_ref`、
+  `α=π-γ`，`x_r` 没有物理含义，残差取 `x_r - x_r_prev` 把它钉住（文档说逆变侧
+  不需要积分器，但计数要求 1 个控制状态；这是有意的取舍）。
+- 功率：`P_ac = -(U_d I_d + P_loss)`，`Q_ac = -|U_d I_d| tan φ`（按注入交流网络为
+  正）；逐相 `S_ac,k=S_ac/n`，电流源值 `z_ac,k = sat_{Imax}(2 conj(S_ac,k)/conj(U_k))`。
+- **直流电流方向**：测量到的组电流是「流入元件」的，而 LCC 方程里的 `I_d` 是「流出
+  换流器送进直流网络」的电流，所以残差与快照里取 `I_d = -y[Id]`；对应的
+  `dfdy[.., Id]` 符号在解析 Jacobian 里一并翻转（有限差分测试抓到了这个）。
+- 解析 Jacobian 覆盖：`U_d0` 对**所有**相电压幅值的依赖（交叉项）、`α`/`γ` 控制、
+  `P/Q`、直流电压行；`U_d` 对 `x_r`/`I_d`（经控制）的依赖都在。`U_k→0` 用
+  `max(1e-12)` 保护。
+- 快照列：α、γ、U_d、I_d、P_ac、Q_ac。
+
+### 界面求解
+
+- `Compiled.interface_components`：按「共享求解块」把界面元件并成 Newton 分量
+  （测量读块、`Interface` 源列写块）；分量按最小元件号排序，`u` 槽位保持全局编号，
+  同时记一份分量内局部 → 全局映射。
+- `InterfaceWorkspace`：每个元件一份 `Work`（按声明上界预分配），外加 `f`、分量
+  Jacobian、右端与 `x` 缓冲；`InterfaceWorkspace::new(compiled)` 一次建好，步内不分配。
+- 一次 Newton 迭代：算全部 `z = g(u)` → `y = y0 + H_y z` → 算全部 `F`、`∂F/∂u`、
+  `∂F/∂y` → 按分量判收敛（`||F||∞ ≤ atol + rtol||u||∞`）→ 未收敛则逐分量组
+  `J = ∂F/∂u + ∂F/∂y · H_y · ∂g/∂u`、稠密 LU、回代、更新 `u`。
+  Jacobian 的块间耦合 `J[e,f] = (∂F/∂y)_e · H_y[y_e, z_f] · (∂g/∂u)_f` 在
+  `interface/residual.rs` 组装；分量内是稠密小矩阵，规模只随该分量元件数增长。
+- 失败（迭代超限、Jacobian 奇异、出现非有限值）返回 `NewtonFailure { iterations }`，
+  由 `run` 的失败阶梯处理；失败时调用方不提交状态。
+- 测量装配 `gather_measurements`：测量是局部 `x` 项的带符号线性组合，复量写相邻两槽；
+  线性解 `x0` 与上一步 `x` 各装配一次（`y0`、`y_prev`）。
+- 快照列求值 `evaluate_outputs`：按元件升序调用 `outputs`；给 `outputs` 的 `x` 切片
+  取「有交流块就用交流、否则直流」的元件自身 `x`（复量展开成相邻实槽）。界面元件只从
+  `y`/`u` 取值，所以这个选择只影响线性元件的列（互感磁通）；两个通道都有块时快照显示
+  交流通道的磁通，这是文档没规定处的实现取舍。
+- `H_y` 由 `solve` 提供，界面层不重算；`u`/`z`/`y` 都是实槽向量。
+
+### 测试与修正
+
+- 三个界面元件（发电机、VSC、LCC 整流/逆变）的 `∂F/∂u`、`∂F/∂y`、`∂g/∂u` 都用
+  中心差分逐项核对（`h=1e-6`，容差 `1e-5`）；这抓到了几处真实错误：
+  - `sat_magnitude` 的 Jacobian 少了径向因子 `r`；
+  - 发电机 `∂F_Ω/∂Ω` 误把上一步的 `T_m` 也算进当前 `Ω` 的导数；
+  - LCC 的测量索引把 `U_dc` 当成 `I_d`（y 布局是 `U_k…, U_dc, I_d`）；
+  - LCC 的 `U_d0` 依赖所有相电压幅值，原先漏了交叉项；
+  - LCC 的 `I_d` 方向与组电流方向相反。
+- Newton 集成测试：单机 + 电阻网络收敛并满足网络关系 `y = -z`；VSC 跨交流/直流两个块
+  收敛（理想源钳位电压）；LCC 整流带直流电阻收敛；两个发电机经支路耦合时并成一个
+  分量、两个独立岛则分成两个分量。

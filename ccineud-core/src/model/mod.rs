@@ -5,6 +5,7 @@
 
 pub mod ctx;
 pub mod element;
+pub mod interface;
 pub mod mutual;
 pub mod netlist;
 pub mod passive;
@@ -13,6 +14,7 @@ pub mod spec;
 
 pub use ctx::{OutputCtx, ResidualCtx, SourceCtx, Work};
 pub use element::{ElementData, ElementOp};
+pub use interface::{Generator, Lcc, Vsc};
 pub use mutual::MutualNetwork;
 pub use netlist::{Element, ModelError, Netlist, Node, Remap};
 pub use source::{SourceForm, Waveform};

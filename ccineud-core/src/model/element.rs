@@ -19,6 +19,7 @@ use crate::diag::Code;
 use crate::linalg::Mat;
 
 use super::ctx::{OutputCtx, ResidualCtx, SourceCtx, EMPTY_MAT};
+use super::interface::{Generator, Lcc, Vsc};
 use super::mutual::MutualNetwork;
 use super::source::{SourceForm, Waveform};
 use super::spec::{Coefficients, ElementPlan, ElementSpec, PlanCtx, StampCtx};
@@ -79,6 +80,12 @@ pub enum ElementData {
     },
     /// Resistance–mutual network with its static `L0` analysis.
     MutualNetwork(MutualNetwork),
+    /// Classic second-order synchronous generator (interface element).
+    Generator(Generator),
+    /// Voltage-source converter (interface element).
+    Vsc(Vsc),
+    /// Line-commutated converter (interface element).
+    Lcc(Lcc),
     /// Independent source; the waveform of each channel is decided
     /// independently.
     Source {
@@ -117,6 +124,21 @@ impl ElementData {
     /// Builds a mutual network.
     pub fn mutual_network(r: Vec<f64>, l0: f64, l0m: Mat) -> ElementData {
         ElementData::MutualNetwork(MutualNetwork::new(r, l0, l0m))
+    }
+
+    /// Builds a generator.
+    pub fn generator(generator: Generator) -> ElementData {
+        ElementData::Generator(generator)
+    }
+
+    /// Builds a VSC.
+    pub fn vsc(vsc: Vsc) -> ElementData {
+        ElementData::Vsc(vsc)
+    }
+
+    /// Builds a LCC.
+    pub fn lcc(lcc: Lcc) -> ElementData {
+        ElementData::Lcc(lcc)
     }
 
     /// Builds an independent voltage source.
@@ -194,6 +216,77 @@ impl ElementData {
                 }
                 check_matrix(&mut codes, network.l0m());
             }
+            ElementData::Generator(generator) => {
+                for value in [
+                    generator.flux,
+                    generator.j,
+                    generator.d,
+                    generator.k_g,
+                    generator.p_m,
+                    generator.t_max,
+                    generator.omega_ref,
+                ] {
+                    check_finite(&mut codes, value);
+                }
+                if generator.n == 0 || generator.n > super::interface::MAX_PHASES {
+                    codes.push(Code::ElementOverflow);
+                }
+                if generator.p == 0 {
+                    codes.push(Code::ParamOutOfRange);
+                }
+                if generator.j <= 0.0
+                    || generator.t_max < 0.0
+                    || generator.d < 0.0
+                    || generator.k_g < 0.0
+                {
+                    codes.push(Code::ParamOutOfRange);
+                }
+            }
+            ElementData::Vsc(vsc) => {
+                for value in [
+                    vsc.beta,
+                    vsc.k_i,
+                    vsc.tau_i,
+                    vsc.p_max,
+                    vsc.i_max,
+                    vsc.p_loss,
+                    vsc.u_dc_ref,
+                    vsc.q_ref,
+                    vsc.k_aw,
+                ] {
+                    check_finite(&mut codes, value);
+                }
+                if vsc.n == 0 || vsc.n > super::interface::MAX_PHASES {
+                    codes.push(Code::ElementOverflow);
+                }
+                if vsc.tau_i <= 0.0 || vsc.p_max < 0.0 || vsc.i_max <= 0.0 {
+                    codes.push(Code::ParamOutOfRange);
+                }
+            }
+            ElementData::Lcc(lcc) => {
+                for value in [
+                    lcc.alpha_min,
+                    lcc.alpha_max,
+                    lcc.i_max,
+                    lcc.p_loss,
+                    lcc.gamma_ref,
+                    lcc.i_d_ref,
+                    lcc.k_r,
+                    lcc.beta_r,
+                    lcc.k_aw,
+                ] {
+                    check_finite(&mut codes, value);
+                }
+                if lcc.n == 0 || lcc.n > super::interface::MAX_PHASES {
+                    codes.push(Code::ElementOverflow);
+                }
+                if lcc.n_bridges == 0 || lcc.i_max <= 0.0 {
+                    codes.push(Code::ParamOutOfRange);
+                }
+                if lcc.alpha_min >= lcc.alpha_max {
+                    codes.push(Code::ParamOutOfRange);
+                }
+            }
             ElementData::Source { dc, ac, .. } => {
                 if let Some(dc) = dc {
                     if let Err(code) = dc.validate_real() {
@@ -246,6 +339,9 @@ impl Clone for ElementData {
             ElementData::ResistorNetwork { r } => ElementData::ResistorNetwork { r: r.clone() },
             ElementData::CapacitorNetwork { c } => ElementData::CapacitorNetwork { c: c.clone() },
             ElementData::MutualNetwork(network) => ElementData::MutualNetwork(network.clone()),
+            ElementData::Generator(generator) => ElementData::Generator(generator.clone()),
+            ElementData::Vsc(vsc) => ElementData::Vsc(vsc.clone()),
+            ElementData::Lcc(lcc) => ElementData::Lcc(lcc.clone()),
             ElementData::Source { form, dc, ac } => ElementData::Source {
                 form: *form,
                 dc: dc.clone(),
@@ -271,6 +367,12 @@ impl fmt::Debug for ElementData {
                 .debug_struct("MutualNetwork")
                 .field("network", network)
                 .finish(),
+            ElementData::Generator(generator) => f
+                .debug_struct("Generator")
+                .field("generator", generator)
+                .finish(),
+            ElementData::Vsc(vsc) => f.debug_struct("Vsc").field("vsc", vsc).finish(),
+            ElementData::Lcc(lcc) => f.debug_struct("Lcc").field("lcc", lcc).finish(),
             ElementData::Source { form, dc, ac } => f
                 .debug_struct("Source")
                 .field("form", form)
@@ -294,6 +396,11 @@ impl ElementOp for ElementData {
                 super::passive::capacitor_network_fill_spec(c, spec)
             }
             ElementData::MutualNetwork(network) => super::mutual::mutual_fill_spec(network, spec),
+            ElementData::Generator(generator) => {
+                super::interface::generator_fill_spec(generator, spec)
+            }
+            ElementData::Vsc(vsc) => super::interface::vsc_fill_spec(vsc, spec),
+            ElementData::Lcc(lcc) => super::interface::lcc_fill_spec(lcc, spec),
             ElementData::Source { .. } => super::source::source_fill_spec(spec),
             ElementData::Dynamic(op) => op.fill_element_spec(spec),
         }
@@ -306,6 +413,11 @@ impl ElementOp for ElementData {
             ElementData::ResistorNetwork { r } => super::passive::resistor_network_plan(r, plan),
             ElementData::CapacitorNetwork { c } => super::passive::capacitor_network_plan(c, plan),
             ElementData::MutualNetwork(network) => super::mutual::mutual_plan(network, plan),
+            ElementData::Generator(generator) => {
+                super::interface::generator_plan(generator, ctx.channel, plan)
+            }
+            ElementData::Vsc(vsc) => super::interface::vsc_plan(vsc, ctx.channel, plan),
+            ElementData::Lcc(lcc) => super::interface::lcc_plan(lcc, ctx.channel, plan),
             ElementData::Source { form, dc, ac } => {
                 super::source::source_plan(*form, dc.as_ref(), ac.as_ref(), &ctx, plan)
             }
@@ -328,6 +440,11 @@ impl ElementOp for ElementData {
             ElementData::MutualNetwork(network) => {
                 super::mutual::mutual_coefficients(network, &ctx, plan, out)
             }
+            ElementData::Generator(generator) => {
+                super::interface::generator_coefficients(generator, plan, out)
+            }
+            ElementData::Vsc(vsc) => super::interface::vsc_coefficients(vsc, plan, out),
+            ElementData::Lcc(lcc) => super::interface::lcc_coefficients(lcc, plan, out),
             ElementData::Source { form, dc, ac } => {
                 super::source::source_coefficients(*form, dc.as_ref(), ac.as_ref(), &ctx, plan, out)
             }
@@ -338,6 +455,11 @@ impl ElementOp for ElementData {
     fn sources<'a>(&self, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
         match self {
             ElementData::Dynamic(op) => op.sources(ctx),
+            ElementData::Generator(generator) => {
+                super::interface::generator_sources(generator, ctx)
+            }
+            ElementData::Vsc(vsc) => super::interface::vsc_sources(vsc, ctx),
+            ElementData::Lcc(lcc) => super::interface::lcc_sources(lcc, ctx),
             _ => {
                 let _ = ctx;
                 (&[], &EMPTY_MAT)
@@ -348,6 +470,11 @@ impl ElementOp for ElementData {
     fn residual<'a>(&self, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
         match self {
             ElementData::Dynamic(op) => op.residual(ctx),
+            ElementData::Generator(generator) => {
+                super::interface::generator_residual(generator, ctx)
+            }
+            ElementData::Vsc(vsc) => super::interface::vsc_residual(vsc, ctx),
+            ElementData::Lcc(lcc) => super::interface::lcc_residual(lcc, ctx),
             _ => {
                 let _ = ctx;
                 (&[], &EMPTY_MAT, &EMPTY_MAT)
@@ -363,6 +490,11 @@ impl ElementOp for ElementData {
                 super::mutual::mutual_outputs(network, x, &mut work.out);
                 (&work.out, &work.warnings)
             }
+            ElementData::Generator(generator) => {
+                super::interface::generator_outputs(generator, ctx)
+            }
+            ElementData::Vsc(vsc) => super::interface::vsc_outputs(vsc, ctx),
+            ElementData::Lcc(lcc) => super::interface::lcc_outputs(lcc, ctx),
             ElementData::Dynamic(op) => op.outputs(ctx),
             _ => {
                 let _ = ctx;
