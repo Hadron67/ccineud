@@ -19,12 +19,12 @@
 | `model`：声明与计划契约 | ✅ | `ElementSpec`、`ElementPlan`、`PlanCtx`/`StampCtx`、`Work` 与三个求值上下文 |
 | `model`：无源与源元件 | ✅ | 电阻、电容、电阻/电容网络、互感网络（含静态分析）、独立源（两通道） |
 | `model`：界面元件 | ⬜ | `Generator`/`Vsc`/`Lcc` 及其 `sources`/`residual`/`outputs`，下一轮与界面层一起做 |
-| `compile` | ⬜ | 岛/参考点、耦合族/块、跳空、编号、装配计划、结构检查、诊断 |
+| `compile` | ✅ | 私有节点、岛/参考点、耦合族/块、跳空、编号、K/C 模式、符号分解、结构检查 |
 | `solve` | ⬜ | K/C/E/B 组装、数值分解、`H_y`、回代 |
 | `interface` | ⬜ | `u`/`z`/`y` 槽位、两级链式法则、Newton |
 | `run` | ⬜ | 状态、格式切换、步长控制、事件、参考频率 |
 | `world` / `api` / `snapshot` | ⬜ | `World`、编辑与分级、快照、诊断流水线 |
-| 测试 | 🚧 | 50 个单测全绿（底座 + 模型层）；集成测试待各层接上后补 |
+| 测试 | 🚧 | 67 个单测全绿（底座 + 模型 + 编译层）；集成测试待各层接上后补 |
 
 测试命令：
 
@@ -169,3 +169,54 @@ cargo clippy -p ccineud-core --all-targets
 > 环境备注：本机只装了 `aarch64-apple-darwin` 目标，`wasm32-unknown-unknown`
 > 未安装，wasm 编译验证等装了目标再做（`rustup target add
 > wasm32-unknown-unknown`）。当前代码没有平台相关分支，风险很低。
+
+## 编译层（compile）的决定
+
+- **入口**：`compile::compile(netlist, init_channels, topo_epoch) -> Result<Compiled, Diagnostics>`；
+  `compile::check(netlist)` 用默认 `init_channels = [false,false]` 走同一段流水线再把产物
+  丢掉（文档要求 check 与 finish_edits 共用检查流水线）。有错误时返回 `Err`，警告放在
+  `Compiled.warnings`；**检查失败时同时产生的警告会被丢掉**（错误优先，后续需要的话
+  可以把 `(warnings, errors)` 一起返回）。
+- **保留声明**：`Builder` 为每个元件保留一份 `ElementSpec`（文档是「一份暂存、用完即弃」）。
+  编译是冷路径，保留声明让 pass 2 与检查不必反复 `fill`，内存是 O(元件数 × 声明)；
+  `Compiled` 只留后续层需要的东西：槽位、`columns`、`unknowns`（含初值规则）、`freq`。
+- **结点致密化**：参与结点 = 被元件端子引用的真实结点，按 `NodeId` 升序编号；随后按
+  (元件, 端子) 升序为每个 `None` 端子实例化私有结点。没有端子接入的真实结点不参与岛、
+  不进入 `Layout` 与快照。
+- **编号顺序**（块内）：结点电压（按簇内岛序、岛内结点升序、跳过参考结点）→ 组电流
+  （元件按 `ElementId` 升序；元件内按 `connection_id` 升序；组内端子升序，最后一个为
+  回流端）→ 额外未知量（元件升序、段内序号）。行顺序：KCL 行与结点电压一一对应，然后
+  是元件方程行（元件升序）。KCL 打点由这份组电流表生成，元件不声明打点。
+- **跳空**：按文档判据实现（无源列 && 无测量引用 && `init_channels[ch] == false`）。
+  两个通道都跳空的簇没有模式与符号分解，也不做电位连通/回路检查。
+- **装配计划解析**：每个元件的每个通道生成 `CompiledElementPlan`：
+  - `k_positions` / `c_positions` 与原始 `plan.k_terms` / `c_terms` 一一对应，取值
+    `Position::Slot(slot)` / `Position::Bias(index)` / `Position::Dropped`；
+  - 落在参考结点电压上的项直接 `Dropped`（系数乘 0），这样 K 的未知量/行与编号一致；
+  - `VarRef::Constant` 变成块内偏置槽（`Block.bias_count`）；
+  - `Data` 列记 `(element, rhs_slot, row)`，`Interface` 列记 `(element, rhs_slot, row,
+    coeff, complex, z_slot)`；`n_z` **只数 `Interface` 列**，独立源的 `Data` 列不进 `z`
+    （它们的值在每一步写进 `E`）。
+  - `z` 槽位按元件、先直流计划后交流计划、计划内分配顺序编号；复源列占两个实槽。
+- **K/C 模式**：`K` 模式 = KCL 打点 + 计划 `K` 位置；`C` 单独一份模式（位置可以不同）。
+  模式是簇级、两个通道共用；`SymbolicLu::analyze` 每簇一份。只在至少一个通道的块存在时
+  才建模式/符号分解。
+- **测量**：声明阶段分配 `y` 槽位；编号后解析成块内局部 `x` 项的带符号线性组合
+  （电压 = `V(a) - V(b)`，参考结点项省略；组电流 = 单列）。有测量的块不会被跳空。
+- **`Layout` 暂放在 `compile`**：文档把 `u/z/y` 槽位放在 `interface/layout`，但快照
+  `Layout` 完全由编译产物派生，先放在 `compile` 里，`world.layout()` 直接借用；后续如果
+  `interface` 需要另一套视图再拆。
+- **结构检查已实现**：句柄/双向索引、声明容量与参数码、测量与频率上报声明、计划行数
+  （`组电流 + 额外未知量`）、计划项范围、每行至多一条源列、双通道计划同形、额外未知量
+  覆盖、跨岛方程行的 `coupling_id`、按岛的电位连通、理想电压源回路、零阻抗回路、测量
+  目标有效性。尚未做（属于数值层/运行期）：`Data` 源值按通道覆盖的数值核对、界面侧
+  `sources` 条数与 `z` 槽数的运行期断言、每步 KCL 残差检查。
+- **回路检查顺序**：先把 `ideal` 边并入并查集（闭合即 `IdealVoltageSourceLoop`），再把
+  `zero_impedance` 边并入同一并查集（闭合即 `ZeroImpedanceLoop`）。两个通道的边图相同，
+  每簇只查一次。
+- **跨岛行检查**按文档保守实现：一行引用的端子若跨岛，要求它们的 `coupling_id` 全部相同；
+  即使这些岛已经因别的元件并进同一簇也报错（多检查一次，不会漏）。
+- **`|G| = 1` 的组**没有单独的检查：它不产生组电流、也不产生电压边，最后由电位连通性
+  报 `PotentialNotConnected`（与文档的口径一致）。
+- **符号分解失败**报 `SymbolicSingular`（带簇内元件）；在数值分解之前就返回，不做无用功。
+- **`Compiled` 的便捷访问**：`block(cluster, ch)`、`element(id)`、`x_len(ch)`、`row_len(ch)`。

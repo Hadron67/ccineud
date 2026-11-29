@@ -4,7 +4,7 @@
 
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
-- `ccineud-wasm/`：游戏核心代码的wasm部分
+- `ccineud-main/`：游戏逻辑核心crate
 - `web/js/`：typescript前端代码
 - `doc/`：文档
 - `dist/`：构建输出目录

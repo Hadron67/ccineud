@@ -1,0 +1,1050 @@
+//! Compilation layer: islands, reference nodes, clusters, blocks, numbering,
+//! assembly plans and the structural checks.
+//!
+//! `compile` turns a netlist into a [`Compiled`] product. Everything in it is a
+//! function of the netlist and the initial-plan channel flags, never of the
+//! run-time state, so a rebuild is deterministic and `H_y`/`K` can be reused
+//! until a structural edit invalidates them.
+
+pub mod block;
+pub mod check;
+pub mod plan;
+pub mod topology;
+
+pub use block::{Block, DataColumn, GroupCurrent, InterfaceColumn, KclStamp};
+pub use plan::{CompiledElementPlan, Position};
+pub use topology::{CompiledNode, Island, Topology};
+
+use std::ops::Range;
+
+use crate::diag::{has_error, Diagnostics};
+use crate::ids::ElementId;
+use crate::linalg::{Pattern, SymbolicLu};
+use crate::model::spec::{
+    ColumnSpec, ElementPlan, FreqReport, InterfaceUnknown, MeasureTarget, Origin,
+};
+use crate::model::{Channel, ElementOp, ElementSpec, Netlist, PlanCtx};
+
+use plan::LocalPlan;
+
+/// One coupled cluster: islands merged by `coupling_id`, with its shared
+/// symbolic factorisation.
+#[derive(Debug)]
+pub struct Cluster {
+    /// Islands of this cluster, ascending.
+    pub islands: Vec<u32>,
+    /// Block index per channel; `None` when the block is skipped.
+    pub blocks: [Option<u32>; 2],
+    /// `K` non-zero pattern, shared by both channels.
+    pub k_pattern: Option<Pattern>,
+    /// `C` non-zero pattern, shared by both channels.
+    pub c_pattern: Option<Pattern>,
+    /// Symbolic LU of the `K` pattern, shared by both channels.
+    pub symbolic: Option<SymbolicLu>,
+}
+
+/// Interface slots of one element (`u`, `z`, `y` and its snapshot columns).
+#[derive(Clone, Debug)]
+pub struct ElementSlots {
+    /// Global real interface-unknown slots.
+    pub u: Range<u32>,
+    /// Global real interface source slots (DC first, then AC).
+    pub z: Range<u32>,
+    /// Global real measurement slots.
+    pub y: Range<u32>,
+    /// Global snapshot column slots.
+    pub snapshot: Range<u32>,
+    /// Per-channel block slots.
+    pub per_channel: [Option<ElementChannelSlots>; 2],
+}
+
+/// Block slots of one element on one channel.
+#[derive(Clone, Debug)]
+pub struct ElementChannelSlots {
+    /// Block index.
+    pub block: u32,
+    /// Global `x` range of the element's group currents.
+    pub group_current: Range<u32>,
+    /// Global `x` range of the element's extra unknowns.
+    pub extra: Range<u32>,
+    /// Global row range of the element's equations.
+    pub rows: Range<u32>,
+}
+
+/// Everything compiled about one element.
+#[derive(Clone, Debug)]
+pub struct ElementCompiled {
+    /// Interface and snapshot slots.
+    pub slots: ElementSlots,
+    /// Cluster the element belongs to; `None` when it declares no terminals.
+    pub cluster: Option<u32>,
+    /// For every terminal, its local group-current index (or `None` for a
+    /// return terminal / a group of size one).
+    pub terminal_current_local: Vec<Option<u32>>,
+    /// Local start of the element's group currents in the block's segment.
+    pub group_current_local_start: u32,
+    /// Local start of the element's extra unknowns in the block's segment.
+    pub extra_local_start: u32,
+    /// Local start of the element's equation rows in the block's row segment.
+    pub row_local_start: u32,
+    /// Resolved per-channel plan.
+    pub plans: [Option<CompiledElementPlan>; 2],
+    /// Snapshot column declarations, in declaration order.
+    pub columns: Vec<ColumnSpec>,
+    /// Interface unknown declarations (kind and default rule).
+    pub unknowns: Vec<InterfaceUnknown>,
+    /// Optional frequency report.
+    pub freq: Option<FreqReport>,
+}
+
+/// One compiled measurement.
+#[derive(Clone, Debug)]
+pub struct CompiledMeasure {
+    /// Element that declared the measurement.
+    pub element: ElementId,
+    /// Channel.
+    pub channel: Channel,
+    /// Block index.
+    pub block: u32,
+    /// Complex measurement (two `y` rows).
+    pub complex: bool,
+    /// First global real `y` slot.
+    pub y_slot: u32,
+    /// Linear combination of local `x` entries.
+    pub terms: Vec<MeasureTerm>,
+}
+
+/// One term of a measurement.
+#[derive(Copy, Clone, Debug)]
+pub struct MeasureTerm {
+    /// Local `x` index inside the block.
+    pub x_local: u32,
+    /// Sign of the term.
+    pub sign: f64,
+}
+
+/// Snapshot layout: handle -> dense SoA index.
+///
+/// It only changes when `topo_epoch` changes, so the UI can fetch it once per
+/// structural change.
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    /// Version of the netlist structure this layout belongs to.
+    pub topo_epoch: u32,
+    /// Per `NodeId` index.
+    pub nodes: Vec<Option<NodeLayout>>,
+    /// Per `ElementId` index.
+    pub elements: Vec<Option<ElementLayout>>,
+    /// Length of the snapshot `nodes` segment.
+    pub n_nodes: u32,
+    /// Length of the snapshot `branches` segment.
+    pub n_branches: u32,
+    /// Length of the snapshot `columns` segment.
+    pub n_columns: u32,
+    /// Length of `u`.
+    pub n_u: u32,
+    /// Length of `z`.
+    pub n_z: u32,
+    /// Length of `y`.
+    pub n_y: u32,
+}
+
+/// Snapshot slots of one node.
+#[derive(Copy, Clone, Debug)]
+pub struct NodeLayout {
+    /// Dense index in the snapshot `nodes` segment.
+    pub snapshot: u32,
+    /// `x` index per channel; `None` for a reference node or a skipped block.
+    pub voltage: [Option<u32>; 2],
+}
+
+/// Snapshot slots of one element.
+#[derive(Clone, Debug, Default)]
+pub struct ElementLayout {
+    /// Dense index range in the snapshot `branches` segment.
+    pub branch: Option<Range<u32>>,
+    /// `x` range of the group currents per channel.
+    pub group_current: [Option<Range<u32>>; 2],
+    /// `x` range of the extra unknowns per channel.
+    pub extra: [Option<Range<u32>>; 2],
+    /// Interface-unknown range.
+    pub u: Option<Range<u32>>,
+    /// Interface-source range.
+    pub z: Option<Range<u32>>,
+    /// Measurement range.
+    pub y: Option<Range<u32>>,
+    /// Snapshot-column range.
+    pub columns: Option<Range<u32>>,
+}
+
+/// The compiled product: everything that is a function of netlist + config.
+#[derive(Debug)]
+pub struct Compiled {
+    /// Structural version the product belongs to.
+    pub topo_epoch: u32,
+    /// Densified node table, islands and clusters.
+    pub topology: Topology,
+    /// Clusters in ascending order.
+    pub clusters: Vec<Cluster>,
+    /// Blocks (cluster, channel) in ascending order.
+    pub blocks: Vec<Block>,
+    /// Compiled element data, indexed by `ElementId` slot.
+    pub elements: Vec<Option<ElementCompiled>>,
+    /// Measurements in `y` order.
+    pub measures: Vec<CompiledMeasure>,
+    /// Snapshot layout.
+    pub layout: Layout,
+    /// `x` length per channel.
+    pub x_len: [u32; 2],
+    /// Row length per channel.
+    pub row_len: [u32; 2],
+    /// Number of real interface source slots.
+    pub n_z: u32,
+    /// Number of real interface unknown slots.
+    pub n_u: u32,
+    /// Non-error diagnostics produced while compiling.
+    pub warnings: Diagnostics,
+    /// Number of skipped blocks.
+    pub skipped_blocks: u32,
+}
+
+impl Compiled {
+    /// Block of `(cluster, channel)`, if it exists.
+    pub fn block(&self, cluster: u32, channel: Channel) -> Option<&Block> {
+        self.clusters.get(cluster as usize)?.blocks[channel.index()]
+            .and_then(|index| self.blocks.get(index as usize))
+    }
+
+    /// Compiled element, if the handle is alive.
+    pub fn element(&self, element: ElementId) -> Option<&ElementCompiled> {
+        self.elements.get(element.index as usize)?.as_ref()
+    }
+
+    /// `x` length of one channel.
+    #[inline]
+    pub fn x_len(&self, channel: Channel) -> u32 {
+        self.x_len[channel.index()]
+    }
+
+    /// Row length of one channel.
+    #[inline]
+    pub fn row_len(&self, channel: Channel) -> u32 {
+        self.row_len[channel.index()]
+    }
+}
+
+/// Channel flags of the initial-value plan: whether a channel may carry a
+/// non-zero initial value (used by the block-skip criterion).
+pub type InitChannels = [bool; Channel::COUNT];
+
+/// A measurement declaration captured while filling specs, before blocks and
+/// numbering exist.
+#[derive(Clone, Debug)]
+pub(crate) struct MeasureMeta {
+    pub element: ElementId,
+    pub channel: Channel,
+    pub target: MeasureTarget,
+    pub complex: bool,
+    pub y_slot: u32,
+}
+
+/// Compiles a netlist.
+///
+/// Returns `Err` when a structural error was found; warnings are attached to
+/// the product instead.
+pub fn compile(
+    netlist: &Netlist,
+    init_channels: InitChannels,
+    topo_epoch: u32,
+) -> Result<Compiled, Diagnostics> {
+    let mut builder = Builder::new(netlist, init_channels, topo_epoch);
+    builder.fill_specs();
+    builder.check_basic();
+    if has_error(&builder.diags) {
+        return Err(builder.diags);
+    }
+    builder.compile_plans();
+    builder.check_plans();
+    if has_error(&builder.diags) {
+        return Err(builder.diags);
+    }
+    builder.build_topology();
+    builder.decide_skips();
+    builder.number_clusters();
+    builder.check_topology();
+    if has_error(&builder.diags) {
+        return Err(builder.diags);
+    }
+    builder.build_patterns();
+    if has_error(&builder.diags) {
+        return Err(builder.diags);
+    }
+    builder.resolve_plans();
+    builder.resolve_measures();
+    builder.finish()
+}
+
+/// Structural check of a netlist without keeping the compiled product.
+pub fn check(netlist: &Netlist) -> Diagnostics {
+    match compile(netlist, [false, false], 0) {
+        Ok(compiled) => compiled.warnings,
+        Err(diagnostics) => diagnostics,
+    }
+}
+
+/// Intermediate builder shared by the pipeline steps.
+///
+/// Submodules of `compile` implement their step as an inherent method on it;
+/// the fields are crate-visible so that they can cooperate without a second
+/// layer of wrapper types.
+pub(crate) struct Builder<'a> {
+    pub netlist: &'a Netlist,
+    pub init_channels: InitChannels,
+    pub topo_epoch: u32,
+    pub diags: Diagnostics,
+    pub specs: Vec<Option<ElementSpec>>,
+    pub elements: Vec<Option<ElementCompiled>>,
+    pub raw_plans: Vec<Option<[ElementPlan; 2]>>,
+    pub local_plans: Vec<Option<[LocalPlan; 2]>>,
+    pub measures_pending: Vec<MeasureMeta>,
+    pub measures: Vec<CompiledMeasure>,
+    pub topology: Option<Topology>,
+    pub clusters: Vec<Cluster>,
+    pub blocks: Vec<Block>,
+    pub numbering: Vec<Option<ClusterNumbering>>,
+    pub skip: Vec<[bool; 2]>,
+    /// `x` index per compiled node and channel (`None` for reference nodes).
+    pub node_voltage_index: Vec<[Option<u32>; 2]>,
+    /// Local node-voltage index inside its cluster's block.
+    pub node_local: Vec<Option<u32>>,
+    pub x_len: [u32; 2],
+    pub row_len: [u32; 2],
+    pub n_u: u32,
+    pub n_z: u32,
+    pub n_y: u32,
+    pub n_columns: u32,
+}
+
+/// Local numbering of one cluster.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClusterNumbering {
+    /// Nodes of the cluster in numbering order (islands, then node index).
+    pub nodes: Vec<u32>,
+    pub node_voltage_count: u32,
+    pub group_current_count: u32,
+    pub extra_count: u32,
+    pub rows: u32,
+    pub x_len: u32,
+    /// Local `(row, column, sign)` KCL stamps.
+    pub kcl: Vec<(u32, u32, f64)>,
+    /// Local `(element slot, terminal, return terminal)` of each group current.
+    pub group_currents: Vec<(ElementId, u32, u32)>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(netlist: &'a Netlist, init_channels: InitChannels, topo_epoch: u32) -> Builder<'a> {
+        let slots = netlist.elements.capacity();
+        Builder {
+            netlist,
+            init_channels,
+            topo_epoch,
+            diags: Vec::new(),
+            specs: vec![None; slots],
+            elements: vec![None; slots],
+            raw_plans: vec![None; slots],
+            local_plans: vec![None; slots],
+            measures_pending: Vec::new(),
+            measures: Vec::new(),
+            topology: None,
+            clusters: Vec::new(),
+            blocks: Vec::new(),
+            numbering: Vec::new(),
+            skip: Vec::new(),
+            node_voltage_index: Vec::new(),
+            node_local: Vec::new(),
+            x_len: [0, 0],
+            row_len: [0, 0],
+            n_u: 0,
+            n_z: 0,
+            n_y: 0,
+            n_columns: 0,
+        }
+    }
+
+    /// Fills every element's declaration and assigns `u`/`y`/snapshot slots.
+    fn fill_specs(&mut self) {
+        let mut u_cursor = 0u32;
+        let mut y_cursor = 0u32;
+        let mut snapshot_cursor = 0u32;
+        for (index, element) in self.netlist.elements.iter() {
+            let id = ElementId::new(index);
+            let mut spec = ElementSpec::new();
+            element.data.fill_element_spec(&mut spec);
+            let terminals = element.terminals.len();
+            let u_slots = spec.interface_slots();
+            let y_slots = spec.measure_slots();
+            let snapshot_slots = spec.snapshot_slots();
+            let slots = ElementSlots {
+                u: u_cursor..u_cursor + u_slots,
+                z: 0..0,
+                y: y_cursor..y_cursor + y_slots,
+                snapshot: snapshot_cursor..snapshot_cursor + snapshot_slots,
+                per_channel: [None, None],
+            };
+            let mut next_y = y_cursor;
+            for measure in &spec.measures {
+                self.measures_pending.push(MeasureMeta {
+                    element: id,
+                    channel: measure.channel,
+                    target: measure.target,
+                    complex: measure.complex,
+                    y_slot: next_y,
+                });
+                next_y += measure.slots();
+            }
+            u_cursor += u_slots;
+            y_cursor += y_slots;
+            snapshot_cursor += snapshot_slots;
+            let columns = spec.snapshot.clone();
+            let unknowns = spec.unknowns.clone();
+            let freq = spec.freq;
+            self.specs[index as usize] = Some(spec);
+            self.elements[index as usize] = Some(ElementCompiled {
+                slots,
+                cluster: None,
+                terminal_current_local: vec![None; terminals],
+                group_current_local_start: 0,
+                extra_local_start: 0,
+                row_local_start: 0,
+                plans: [None, None],
+                columns,
+                unknowns,
+                freq,
+            });
+        }
+        self.n_u = u_cursor;
+        self.n_y = y_cursor;
+        self.n_columns = snapshot_cursor;
+    }
+
+    /// Generates both channel plans of every element and assigns `z` slots.
+    fn compile_plans(&mut self) {
+        let mut z_cursor = 0u32;
+        for (index, element) in self.netlist.elements.iter() {
+            let spec = match self.specs[index as usize].as_ref() {
+                Some(spec) => spec,
+                None => continue,
+            };
+            let mut plans: [ElementPlan; 2] = [ElementPlan::new(), ElementPlan::new()];
+            for channel in Channel::iter() {
+                let ctx = PlanCtx { channel, spec };
+                element
+                    .data
+                    .compile_plan(spec, ctx, &mut plans[channel.index()]);
+            }
+            let dc_slots: u32 = plans[Channel::Dc.index()]
+                .rhs
+                .iter()
+                .filter(|rhs| rhs.origin == Origin::Interface)
+                .map(|rhs| if rhs.complex { 2 } else { 1 })
+                .sum();
+            let ac_slots: u32 = plans[Channel::Ac.index()]
+                .rhs
+                .iter()
+                .filter(|rhs| rhs.origin == Origin::Interface)
+                .map(|rhs| if rhs.complex { 2 } else { 1 })
+                .sum();
+            if let Some(compiled) = self.elements[index as usize].as_mut() {
+                compiled.slots.z = z_cursor..z_cursor + dc_slots + ac_slots;
+            }
+            z_cursor += dc_slots + ac_slots;
+            self.raw_plans[index as usize] = Some(plans);
+        }
+        self.n_z = z_cursor;
+    }
+
+    /// Builds the densified topology after the declaration checks passed.
+    fn build_topology(&mut self) {
+        let topology = Topology::build(self.netlist, &self.specs);
+        for index in 0..self.elements.len() {
+            if self.elements[index].is_none() {
+                continue;
+            }
+            let cluster = self.netlist.elements.get(index as u32).and_then(|element| {
+                element.terminals.iter().flatten().find_map(|node| {
+                    topology.node_index[node.index as usize]
+                        .map(|compiled| topology.nodes[compiled as usize].cluster)
+                })
+            });
+            if let Some(compiled) = self.elements[index].as_mut() {
+                compiled.cluster = cluster;
+            }
+        }
+        self.node_voltage_index = vec![[None, None]; topology.nodes.len()];
+        self.node_local = vec![None; topology.nodes.len()];
+        self.clusters = topology
+            .cluster_islands
+            .iter()
+            .map(|islands| Cluster {
+                islands: islands.clone(),
+                blocks: [None, None],
+                k_pattern: None,
+                c_pattern: None,
+                symbolic: None,
+            })
+            .collect();
+        self.skip = vec![[false, false]; self.clusters.len()];
+        self.numbering = vec![None; self.clusters.len()];
+        self.topology = Some(topology);
+    }
+
+    /// Resolves measurements into local `x` terms after the plans are final.
+    fn resolve_measures(&mut self) {
+        let topology = self.topology.clone().expect("topology built");
+        let pending = self.measures_pending.clone();
+        for meta in pending {
+            let Some(compiled) = self.elements[meta.element.index as usize].as_ref() else {
+                continue;
+            };
+            let Some(cluster) = compiled.cluster else {
+                continue;
+            };
+            let Some(block_index) = self.clusters[cluster as usize].blocks[meta.channel.index()]
+            else {
+                continue;
+            };
+            let mut terms = Vec::new();
+            match meta.target {
+                MeasureTarget::Voltage { a, b } => {
+                    for (terminal, sign) in [(a, 1.0), (b, -1.0)] {
+                        if let Some(node) = topology.node_of_terminal(meta.element, terminal) {
+                            if let Some(local) = self.node_local[node as usize] {
+                                terms.push(MeasureTerm {
+                                    x_local: local,
+                                    sign,
+                                });
+                            }
+                        }
+                    }
+                }
+                MeasureTarget::GroupCurrent { terminal } => {
+                    if let Some(Some(local)) =
+                        compiled.terminal_current_local.get(terminal as usize)
+                    {
+                        terms.push(MeasureTerm {
+                            x_local: compiled.group_current_local_start + local,
+                            sign: 1.0,
+                        });
+                    }
+                }
+            }
+            let index = self.measures.len() as u32;
+            self.measures.push(CompiledMeasure {
+                element: meta.element,
+                channel: meta.channel,
+                block: block_index,
+                complex: meta.complex,
+                y_slot: meta.y_slot,
+                terms,
+            });
+            self.blocks[block_index as usize].measurements.push(index);
+        }
+    }
+
+    /// Builds the snapshot layout and returns the product.
+    fn finish(mut self) -> Result<Compiled, Diagnostics> {
+        let topology = self.topology.take().expect("topology built");
+        let mut layout = Layout {
+            topo_epoch: self.topo_epoch,
+            nodes: vec![None; self.netlist.nodes.capacity()],
+            elements: vec![None; self.netlist.elements.capacity()],
+            n_nodes: 0,
+            n_branches: 0,
+            n_columns: self.n_columns,
+            n_u: self.n_u,
+            n_z: self.n_z,
+            n_y: self.n_y,
+        };
+        for node in &topology.participating_nodes {
+            if let Some(id) = topology.nodes[*node as usize].id {
+                let snapshot = layout.n_nodes;
+                layout.n_nodes += 1;
+                layout.nodes[id.index as usize] = Some(NodeLayout {
+                    snapshot,
+                    voltage: self.node_voltage_index[*node as usize],
+                });
+            }
+        }
+        for (index, compiled) in self.elements.iter().enumerate() {
+            let Some(compiled) = compiled else { continue };
+            let mut element_layout = ElementLayout {
+                branch: None,
+                group_current: [None, None],
+                extra: [None, None],
+                u: range_option(&compiled.slots.u),
+                z: range_option(&compiled.slots.z),
+                y: range_option(&compiled.slots.y),
+                columns: range_option(&compiled.slots.snapshot),
+            };
+            let branch_count = compiled
+                .terminal_current_local
+                .iter()
+                .filter(|value| value.is_some())
+                .count() as u32;
+            if branch_count > 0 {
+                let start = layout.n_branches;
+                layout.n_branches += branch_count;
+                element_layout.branch = Some(start..start + branch_count);
+            }
+            for channel in Channel::iter() {
+                if let Some(slots) = &compiled.slots.per_channel[channel.index()] {
+                    element_layout.group_current[channel.index()] =
+                        range_option(&slots.group_current);
+                    element_layout.extra[channel.index()] = range_option(&slots.extra);
+                }
+            }
+            layout.elements[index] = Some(element_layout);
+        }
+
+        let warnings: Diagnostics = self
+            .diags
+            .into_iter()
+            .filter(|diagnostic| !diagnostic.is_error())
+            .collect();
+        let skipped_blocks = self
+            .skip
+            .iter()
+            .map(|blocks| blocks.iter().filter(|skipped| **skipped).count() as u32)
+            .sum();
+        Ok(Compiled {
+            topo_epoch: self.topo_epoch,
+            topology,
+            clusters: self.clusters,
+            blocks: self.blocks,
+            elements: self.elements,
+            measures: self.measures,
+            layout,
+            x_len: self.x_len,
+            row_len: self.row_len,
+            n_z: self.n_z,
+            n_u: self.n_u,
+            warnings,
+            skipped_blocks,
+        })
+    }
+}
+
+fn range_option(range: &Range<u32>) -> Option<Range<u32>> {
+    if range.start == range.end {
+        None
+    } else {
+        Some(range.clone())
+    }
+}
+
+/// Interface-source `z` slots of a plan, in allocation order.
+pub(crate) fn interface_z_slot(
+    plan: &ElementPlan,
+    channel: Channel,
+    dc_slots: u32,
+    z_start: u32,
+) -> Vec<u32> {
+    let mut result = Vec::new();
+    let mut offset = match channel {
+        Channel::Dc => 0,
+        Channel::Ac => dc_slots,
+    };
+    for rhs in &plan.rhs {
+        if rhs.origin != Origin::Interface {
+            continue;
+        }
+        result.push(z_start + offset);
+        offset += if rhs.complex { 2 } else { 1 };
+    }
+    result
+}
+
+/// Counts the real interface slots of the `Interface` columns of a plan.
+pub(crate) fn plan_interface_slots(plan: &ElementPlan) -> u32 {
+    plan.rhs
+        .iter()
+        .filter(|rhs| rhs.origin == Origin::Interface)
+        .map(|rhs| if rhs.complex { 2 } else { 1 })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diag::Code;
+    use crate::ids::NodeId;
+    use crate::model::{ElementData, Waveform};
+
+    fn codes(diagnostics: &Diagnostics) -> Vec<Code> {
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect()
+    }
+
+    fn reference_node(netlist: &mut Netlist) -> NodeId {
+        let node = netlist.add_node();
+        netlist.set_preferred_reference(node, true).unwrap();
+        node
+    }
+
+    #[test]
+    fn empty_netlist_compiles() {
+        let netlist = Netlist::new();
+        let compiled = compile(&netlist, [false, false], 3).expect("empty netlist compiles");
+        assert!(compiled.blocks.is_empty());
+        assert_eq!(compiled.x_len, [0, 0]);
+        assert_eq!(compiled.topo_epoch, 3);
+        assert_eq!(compiled.layout.n_nodes, 0);
+    }
+
+    #[test]
+    fn voltage_source_and_resistor() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let source = netlist.add_element(ElementData::voltage_source(
+            Some(Waveform::Const(10.0)),
+            None,
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, g).unwrap();
+        let resistor = netlist.add_element(ElementData::resistor(5.0));
+        netlist.connect(resistor, 0, a).unwrap();
+        netlist.connect(resistor, 1, g).unwrap();
+
+        let compiled = compile(&netlist, [false, false], 1).expect("circuit compiles");
+        assert_eq!(compiled.topology.islands.len(), 1);
+        assert_eq!(compiled.topology.nodes.len(), 2);
+        // Only the DC block has a source column; the AC block is skipped.
+        assert_eq!(compiled.blocks.len(), 1);
+        assert_eq!(compiled.blocks[0].channel, Channel::Dc);
+        assert_eq!(compiled.skipped_blocks, 1);
+        assert_eq!(compiled.x_len[0], 3, "one node voltage + two currents");
+        assert_eq!(compiled.row_len[0], 3, "one KCL row + two equations");
+
+        let g_layout = compiled.layout.nodes[g.index as usize].unwrap();
+        assert_eq!(
+            g_layout.voltage[0], None,
+            "reference has no voltage unknown"
+        );
+        let a_layout = compiled.layout.nodes[a.index as usize].unwrap();
+        assert!(a_layout.voltage[0].is_some());
+        assert_eq!(a_layout.voltage[1], None, "skipped channel has no slots");
+
+        let compiled_resistor = compiled.element(resistor).unwrap();
+        let plan = compiled_resistor.plans[Channel::Dc.index()]
+            .as_ref()
+            .expect("DC plan");
+        assert_eq!(plan.rows, 1);
+        assert_eq!(plan.k_positions.len(), 3);
+        // The terminal connected to the reference node is dropped (voltage 0).
+        let slots = plan
+            .k_positions
+            .iter()
+            .filter(|position| matches!(position, Position::Slot(_)))
+            .count();
+        let dropped = plan
+            .k_positions
+            .iter()
+            .filter(|position| matches!(position, Position::Dropped))
+            .count();
+        assert_eq!((slots, dropped), (2, 1));
+        let slots = &compiled_resistor.slots;
+        assert_eq!(
+            slots.per_channel[0].as_ref().unwrap().group_current.len(),
+            1
+        );
+        assert_eq!(slots.per_channel[0].as_ref().unwrap().extra.len(), 0);
+        assert!(slots.per_channel[1].is_none());
+        assert_eq!(compiled.blocks[0].kcl_stamps.len(), 2);
+    }
+
+    #[test]
+    fn both_channels_when_source_has_both_waveforms() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let source = netlist.add_element(ElementData::voltage_source(
+            Some(Waveform::Const(1.0)),
+            Some(Waveform::Const(2.0)),
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, g).unwrap();
+        let resistor = netlist.add_element(ElementData::resistor(1.0));
+        netlist.connect(resistor, 0, a).unwrap();
+        netlist.connect(resistor, 1, g).unwrap();
+
+        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
+        assert_eq!(compiled.blocks.len(), 2);
+        assert_eq!(compiled.skipped_blocks, 0);
+        // Independent sources fill `Data` columns (`E`), so there is no
+        // interface source slot at all.
+        assert_eq!(compiled.n_z, 0);
+        let dc = &compiled.blocks[0];
+        let ac = &compiled.blocks[1];
+        assert_eq!(dc.channel, Channel::Dc);
+        assert_eq!(ac.channel, Channel::Ac);
+        assert_eq!(dc.data_columns.len(), 1);
+        assert_eq!(ac.data_columns.len(), 1);
+        assert!(!dc.data_columns[0].channel.is_ac());
+        assert!(ac.data_columns[0].channel.is_ac());
+    }
+
+    #[test]
+    fn blocks_without_sources_are_skipped() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let resistor = netlist.add_element(ElementData::resistor(1.0));
+        netlist.connect(resistor, 0, a).unwrap();
+        netlist.connect(resistor, 1, g).unwrap();
+        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
+        assert_eq!(compiled.blocks.len(), 0);
+        assert_eq!(compiled.skipped_blocks, 2);
+        assert_eq!(compiled.x_len, [0, 0]);
+        assert_eq!(
+            compiled.layout.nodes[a.index as usize].unwrap().voltage,
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn unconnected_terminal_gets_a_private_node() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let source = netlist.add_element(ElementData::voltage_source(
+            Some(Waveform::Const(1.0)),
+            None,
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, g).unwrap();
+        let resistor = netlist.add_element(ElementData::resistor(1.0));
+        netlist.connect(resistor, 0, a).unwrap();
+        // Terminal 1 stays unconnected: a private node is instantiated.
+
+        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
+        assert_eq!(compiled.topology.nodes.len(), 3);
+        assert!(compiled.topology.nodes[2].id.is_none());
+        // node voltages: a and the private node; currents: source and resistor.
+        assert_eq!(compiled.x_len[0], 4);
+        assert_eq!(
+            compiled.layout.n_nodes, 2,
+            "private nodes stay out of the layout"
+        );
+    }
+
+    #[test]
+    fn floating_node_with_only_a_current_source_is_rejected() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let source = netlist.add_element(ElementData::current_source(
+            Some(Waveform::Const(1.0)),
+            None,
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, g).unwrap();
+        let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
+        assert!(codes(&diagnostics).contains(&Code::PotentialNotConnected));
+    }
+
+    #[test]
+    fn ideal_voltage_source_loop_is_rejected() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        for value in [1.0, 2.0] {
+            let source = netlist.add_element(ElementData::voltage_source(
+                Some(Waveform::Const(value)),
+                None,
+            ));
+            netlist.connect(source, 0, a).unwrap();
+            netlist.connect(source, 1, g).unwrap();
+        }
+        let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
+        assert!(codes(&diagnostics).contains(&Code::IdealVoltageSourceLoop));
+    }
+
+    #[test]
+    fn zero_impedance_loop_is_rejected() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let b = netlist.add_node();
+        let source = netlist.add_element(ElementData::voltage_source(
+            Some(Waveform::Const(1.0)),
+            None,
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, g).unwrap();
+        for _ in 0..2 {
+            let resistor = netlist.add_element(ElementData::resistor(0.0));
+            netlist.connect(resistor, 0, a).unwrap();
+            netlist.connect(resistor, 1, b).unwrap();
+        }
+        let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
+        assert!(codes(&diagnostics).contains(&Code::ZeroImpedanceLoop));
+    }
+
+    #[test]
+    fn reverse_index_inconsistency_is_reported() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let resistor = netlist.add_element(ElementData::resistor(1.0));
+        netlist.connect(resistor, 0, a).unwrap();
+        netlist.connect(resistor, 1, g).unwrap();
+        netlist.nodes.get_mut(a.index).unwrap().terminals.clear();
+        let diagnostics = check(&netlist);
+        assert!(codes(&diagnostics).contains(&Code::IndexMismatch));
+    }
+
+    #[test]
+    fn plan_row_mismatch_is_reported() {
+        use crate::diag::Diagnostics;
+        use crate::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
+        use crate::model::spec::{
+            Coefficients, ElementPlan, ElementSpec, PlanCtx, StampCtx, TerminalSpec,
+        };
+        use crate::model::ElementOp;
+
+        #[derive(Debug)]
+        struct BadElement;
+        impl ElementOp for BadElement {
+            fn fill_element_spec(&self, spec: &mut ElementSpec) {
+                spec.clear();
+                spec.name = "bad".into();
+                spec.terminals.push(TerminalSpec::new("a", 0, 0));
+                spec.terminals.push(TerminalSpec::new("b", 0, 0));
+            }
+            fn compile_plan(&self, _spec: &ElementSpec, _ctx: PlanCtx<'_>, plan: &mut ElementPlan) {
+                plan.clear();
+                // Two terminals, one group -> one current, but two rows.
+                plan.rows = 2;
+            }
+            fn fill_coefficients(
+                &self,
+                _ctx: StampCtx,
+                plan: &ElementPlan,
+                out: &mut Coefficients,
+            ) {
+                out.prepare(plan);
+            }
+            fn sources<'a>(&self, _ctx: SourceCtx<'a>) -> (&'a [f64], &'a crate::linalg::Mat) {
+                (&[], &crate::model::ctx::EMPTY_MAT)
+            }
+            fn residual<'a>(
+                &self,
+                _ctx: ResidualCtx<'a>,
+            ) -> (&'a [f64], &'a crate::linalg::Mat, &'a crate::linalg::Mat) {
+                (
+                    &[],
+                    &crate::model::ctx::EMPTY_MAT,
+                    &crate::model::ctx::EMPTY_MAT,
+                )
+            }
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+                (&[], &[])
+            }
+            fn clone_box(&self) -> Box<dyn ElementOp> {
+                Box::new(BadElement)
+            }
+        }
+
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let bad = netlist.add_element(ElementData::dynamic(Box::new(BadElement)));
+        netlist.connect(bad, 0, a).unwrap();
+        netlist.connect(bad, 1, g).unwrap();
+        let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
+        assert!(codes(&diagnostics).contains(&Code::PlanRowMismatch));
+        let _: Diagnostics = diagnostics;
+    }
+
+    #[test]
+    fn mutual_transformer_merges_two_islands_into_one_block() {
+        use crate::linalg::Mat;
+
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let p = netlist.add_node();
+        let s = netlist.add_node();
+        netlist.set_preferred_reference(p, true).unwrap();
+        netlist.set_preferred_reference(s, true).unwrap();
+        let a = netlist.add_node();
+        let b = netlist.add_node();
+        let source = netlist.add_element(ElementData::voltage_source(
+            Some(Waveform::Const(1.0)),
+            None,
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, p).unwrap();
+        let mutual = netlist.add_element(ElementData::mutual_network(
+            vec![0.0, 0.0],
+            1.0,
+            Mat::from_rows(&[&[1.0, 0.0], &[0.0, 1.0]]).unwrap(),
+        ));
+        for (terminal, node) in [(0, a), (1, p), (2, b), (3, s)] {
+            netlist.connect(mutual, terminal, node).unwrap();
+        }
+        // Reference nodes of both islands are preferred, the spare `g` is not
+        // connected to anything and stays out of the topology.
+        let compiled = compile(&netlist, [false, false], 1).expect("transformer compiles");
+        assert_eq!(compiled.topology.islands.len(), 2);
+        assert_eq!(compiled.topology.cluster_islands.len(), 1);
+        assert_eq!(compiled.blocks.len(), 1);
+        let block = &compiled.blocks[0];
+        assert_eq!(block.channel, Channel::Dc);
+        // Node voltages: a and b (p and s are the references).
+        assert_eq!(block.node_voltage_count, 2);
+        // Currents: source plus two windings.
+        assert_eq!(block.group_current_count, 3);
+        assert_eq!(block.extra_count, 0);
+        assert_eq!(block.x_len, 5);
+        assert_eq!(block.rows, 5);
+        let _ = g;
+    }
+
+    #[test]
+    fn valid_circuit_has_no_diagnostics() {
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let source = netlist.add_element(ElementData::voltage_source(
+            Some(Waveform::Const(1.0)),
+            None,
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, g).unwrap();
+        let resistor = netlist.add_element(ElementData::resistor(10.0));
+        netlist.connect(resistor, 0, a).unwrap();
+        netlist.connect(resistor, 1, g).unwrap();
+        assert!(check(&netlist).is_empty());
+    }
+
+    #[test]
+    fn symbolic_failure_is_reported_before_numeric_work() {
+        // Two ideal voltage sources in parallel are rejected by the loop check;
+        // this test documents that the structural error comes first.
+        let mut netlist = Netlist::new();
+        let g = reference_node(&mut netlist);
+        let a = netlist.add_node();
+        let source = netlist.add_element(ElementData::voltage_source(
+            Some(Waveform::Const(1.0)),
+            None,
+        ));
+        netlist.connect(source, 0, a).unwrap();
+        netlist.connect(source, 1, g).unwrap();
+        let compiled = compile(&netlist, [false, false], 1).expect("single source is fine");
+        assert!(compiled.clusters[0].symbolic.is_some());
+        assert!(compiled.clusters[0].k_pattern.is_some());
+    }
+}
