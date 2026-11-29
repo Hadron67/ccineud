@@ -1,6 +1,6 @@
 # ccineud-core 架构
 
-本文记录计算核心 `ccineud-core` 的代码架构。数学模型与仿真方法见 `simulation.md`，前端、渲染与 wasm 边界见 `implementations.md`。本文不含具体语言的代码：伪代码只描述结构，类型名与模块名在实现时可以调整。类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法（可见性一类的修饰一律省略），`&self`、`&mut self` 就是接收者（其它语言里的 `this`），不依赖 Rust 特有的运行期机制，在多数系统级语言里都能照原样实现。其中 `f64`、`&'static str`、`Mat`、`Waveform`、`Vec`、`Option<T>`、`Box<dyn Trait>` 只是占位：标量、静态字符串、小稠密矩阵、源波形描述、动态列表、可空值与虚表，实现按自己的类型替换。
+本文记录计算核心 `ccineud-core` 的代码架构。数学模型与仿真方法见 `simulation.md`，前端、渲染与跨平台边界见 `implementations.md`。本文不含具体语言的代码：伪代码只描述结构，类型名与模块名在实现时可以调整。类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法（可见性一类的修饰一律省略），`&self`、`&mut self` 就是接收者（其它语言里的 `this`），不依赖 Rust 特有的运行期机制，在多数系统级语言里都能照原样实现。其中 `f64`、`&'static str`、`Mat`、`Waveform`、`Vec`、`Option<T>`、`Box<dyn Trait>` 只是占位：标量、静态字符串、小稠密矩阵、源波形描述、动态列表、可空值与虚表，实现按自己的类型替换。
 
 ## 定位与约束
 
@@ -918,7 +918,7 @@ world.snapshot() → Result<&Snapshot, Diagnostics>   # 只读视图，无副作
 
 core 不包含开关，所以快照没有开关状态段；上层按自己的开关模型（触点接在哪个节点、是否在显式私有节点、多掷的选中位置）生成开关显示。
 
-快照只给原始电气量与句柄，不给派生视觉量（模值、潮流方向、越限颜色）——那些由上层用 `Layout` 与快照算，`World` 不关心相机与配色。缓冲复用：`snapshot()` 的视图在下一次会改状态的调用（`advance`、`step`、任一编辑方法、`finish_edits`、`compact`、`load`、`reset`、`import_state`）之前有效；跨过这条线要自己拷贝，wasm 边界就是在这里做一次 typed array 拷贝。步以外的状态改变（`load`、`reset`、`import_state`、`finish_edits`、`compact`、结构级事件的应用）只把缓冲标脏，下一次 `snapshot()` 按当前状态重建一次（节点与支路段从 $\vec x$ 读，$\vec y$ 先由 $M\vec x$ 取，列值调一次 `outputs`），之后恢复只读。
+快照只给原始电气量与句柄，不给派生视觉量（模值、潮流方向、越限颜色）——那些由上层用 `Layout` 与快照算，`World` 不关心相机与配色。缓冲复用：`snapshot()` 的视图在下一次会改状态的调用（`advance`、`step`、任一编辑方法、`finish_edits`、`compact`、`load`、`reset`、`import_state`）之前有效；跨过这条线要自己拷贝，跨渲染边界时就是在这里做一次 typed array 拷贝。步以外的状态改变（`load`、`reset`、`import_state`、`finish_edits`、`compact`、结构级事件的应用）只把缓冲标脏，下一次 `snapshot()` 按当前状态重建一次（节点与支路段从 $\vec x$ 读，$\vec y$ 先由 $M\vec x$ 取，列值调一次 `outputs`），之后恢复只读。
 
 曲线、录像与回归比对都由上层自己做：它在每个接受的刻调一次 `snapshot()`，只拷自己需要的段。core 不保存历史，也没有采集器或环形缓冲（`advance` 与 `step` 都不返回快照视图，只维护当前刻的缓冲）。
 
@@ -939,9 +939,14 @@ struct Diagnostic {
 - 相关句柄供界面高亮；`message` 只作兜底，界面按 `code` 本地化，所以 code 是稳定的枚举而不是字符串拼出来的。
 - 编译期错误（「结构检查」）、编辑错误与运行期告警共用这一个结构，上层只需要一套展示逻辑。
 
-### wasm 边界
+### 跨平台边界
 
-`ccineud-wasm` 是这组入口的扁平化封装：网表与编辑调用走 JSON（或等价的紧凑二进制），快照与布局走 typed array，句柄是一个 `u32` 槽位下标。编辑方法逐个映射为导出函数，`finish_edits` 一次返回批量结构性诊断。内置变体的激励是 `Waveform` 数据，所以能随网表一起走 JSON；动态变体无法用 JSON 描述，wasm 边界只接受内置变体，需要动态元件的宿主在原生侧构建网表。core 内部不出现 `JsValue`、`wasm_bindgen` 或任何平台类型；绑定层只做「参数解码、`Result` 拆成返回值与诊断侧信道、借用换成拷贝」，不加业务逻辑（见 `implementations.md`）。
+core 是纯 Rust 计算库，由平台无关的游戏逻辑层 `ccineud-main` 直接以 crate 依赖使用；`ccineud-main` 再被各平台的 `ccineud-ui` 与 `web/` 宿主调用（见 `implementations.md`）。没有独立的 wasm 绑定 crate：
+
+- 原生平台：core + main + ui 链接成一个可执行程序，core 以 `rlib` 形式参与；`staticlib` 供关卡外的批处理测试、参数扫描与回归使用。
+- web：同一套 Rust 代码（core + main 与 ui 的 wasm 后端）编译到 `wasm32-unknown-unknown`；TypeScript 只做启动与为 `ccineud-ui` 提供浏览器能力绑定（canvas / WebGL / WebGPU、输入、声音），不承载业务逻辑。
+- 快照与布局跨渲染边界时由 `ccineud-main` / `ccineud-ui` 拷贝成 typed array（SoA），句柄是 `u32` 槽位下标；core 内部不出现 `JsValue`、`wasm_bindgen` 或任何平台类型。
+- 内置变体的激励是 `Waveform` 数据，能随网表一起序列化/存档；动态变体需要宿主按「类型 id + 参数 blob + 工厂」重建，没有工厂时导出返回诊断（见「网表」）。
 
 ## 模块划分
 

@@ -4,7 +4,7 @@
 
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
-- `ccineud-ui/`：跨平台ui库
+- `ccineud-ui/`：跨平台ui库，实现渲染，键盘/鼠标/触屏输入，声音，存档
 - `ccineud-main/`：游戏逻辑核心crate
 - `web/`：web端主目录，包括html，js，css，静态资源
 - `doc/`：文档

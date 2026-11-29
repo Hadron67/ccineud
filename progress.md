@@ -13,7 +13,7 @@
 | `field`（`Complex`、`Scalar`） | ✅ | Smith 除法、`hypot` 模、`f64`/`Complex64` 两个标量域 |
 | `linalg::dense`（`Mat`、视图、稠密 LU） | ✅ | 行优先 `Mat`、`MatView`/`ArrayView`、部分主元 LU、多右端 |
 | `linalg::sparse`（`Pattern`、`SparseMatrix`） | ✅ | CSC 模式 + 固定模式数值矩阵 |
-| `linalg::symbolic`（结构主元、消元序、填充） | ✅ | 完美匹配（对称模式优先对角）+ 嵌套分解排序 + 精确符号消元 |
+| `linalg::symbolic`（结构主元、消元序、填充） | ✅ | MNA 消元序（元件局部块先消 → 节点嵌套分解 → 剩余源电流）+ 通用模式匹配回退 |
 | `linalg::numeric`（数值 LU、三角回代） | ✅ | 无行交换的静态主元 LU |
 | `model`：网表 / 句柄 / 通道 | ✅ | `Netlist`、`Node`、`Element`、双向索引、`compact`/`Remap` |
 | `model`：声明与计划契约 | ✅ | `ElementSpec`、`ElementPlan`、`PlanCtx`/`StampCtx`、`Work` 与三个求值上下文 |
@@ -26,8 +26,8 @@
 | `world` | ✅ | 生命周期、编辑与自动分级、事件、`advance`/`step`、`layout`/`snapshot`/`state` |
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
 | 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
-| `api` 薄层 / wasm 绑定 | 🚧 | `api` 的再导出已完成；`ccineud-wasm` crate 与 typed array 导出未做 |
-| 测试 | 🚧 | 107 个单测 + 1 个密集参考集成测试全绿；存档往返/拒绝、按块失效、重放确定性已覆盖；大网静态主元稳定性待解决 |
+| `api` 薄层 | ✅ | 再导出完成；跨平台接入见「跨平台边界」（新架构不再有独立 wasm 绑层） |
+| 测试 | ✅ | 109 个单测 + 5 个集成测试全绿；存档往返/拒绝、按块失效、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖 |
 
 测试命令：
 
@@ -36,36 +36,49 @@ cargo test -p ccineud-core
 cargo clippy -p ccineud-core --all-targets
 ```
 
-## 停止点摘要（2026-11-29）
+## 停止点摘要（2026-11-29，第二轮）
 
-**主链路已完成**：`ccineud-core` 从网表/编辑到编译、数值求解、界面 Newton、单步推进、
-`World` 生命周期/事件/快照、确定性存档与 API 再导出，全部可运行；`wasm32-unknown-unknown`
-目标可编译（本机已安装该 target）。
+**主链路已完成且大网可用**：`ccineud-core` 从网表/编辑到编译、数值求解、界面 Newton、
+单步推进、`World` 生命周期/事件/快照、确定性存档与 API 再导出，全部可运行；
+`wasm32-unknown-unknown` 目标可编译（本机已安装该 target）。
 
-- 测试：`cargo test -p ccineud-core` → **107 个单测 + 1 个密集节点法参考集成测试全绿**；
+- **游戏架构调整（2026-11-29）**：不再规划 `ccineud-wasm` 独立 crate。新架构为
+  `ccineud-core`（纯计算，必须能编译到 wasm）+ `ccineud-main`（平台无关的游戏逻辑）
+  + `ccineud-ui`（跨平台 UI：渲染、键盘/鼠标/触屏输入、声音、存档）+ `web/`。
+  web 端把 Rust 的 core/main/ui 整体编译到 wasm，TypeScript 只做启动与
+  `ccineud-ui` 的平台绑定（见 `doc/implementations.md`）。`api` 保持薄再导出层不变。
+- 测试：`cargo test -p ccineud-core` → **109 个单测 + 5 个集成测试全绿**；
   `cargo clippy -p ccineud-core --all-targets` 无警告；`cargo build -p ccineud-core
   --target wasm32-unknown-unknown` 通过。
+- **原 blocker（大网静态主元 LU 不稳定）已解决**：见下节「稀疏 LU 的 MNA 消元序」。
+  均匀电阻网格不再命中零主元：60x60=3600 结点、80x80=6400 结点、
+  129x129=16641 结点（约 4.97 万未知量）都可编译并推进。
+- 性能（release，本机）：6400 结点（1.9 万未知量）编译+装载约 70–96ms、首次数值
+  分解约 38–40ms、稳定步长约 0.5–0.75ms（两次三角回代合计）；16641 结点
+  （4.97 万未知量）编译约 244ms、数值分解约 209ms、稳定步长约 2.1ms。
+  文档的 6400 母线 / 2.5 万未知量、单步约 1ms 目标已达到。
 - 回归：`tests/regression.rs` 的 5x5 电阻网格与独立的稠密节点法逐点一致（`<1e-9`）；
-  `#[ignore]` 的网格规模冒烟测试默认 `nb=40`（1600 结点，release 下编译约 72ms、
-  第一步约 147ms），可用 `CCINEUD_GRID=<nb>` 调整。
-- 最后一次提交见 `git log` 最新一条；本文件随该提交一起收尾。
+  新增 `R=0` 支路、中度均匀网格（24x24）、随机阻值网格（16x16，1mΩ–1kΩ）、
+  互感网络带电压源驱动的集成测试；`#[ignore]` 的网格冒烟/剖面测试默认 `nb=80`，
+  可用 `CCINEUD_GRID=<nb>` 调整。
 
-### 已知 blocker / 未完成项（按优先级）
+### 已知未完成项（按优先级）
 
-1. **大网稀疏 LU 的数值稳定性（blocker）**：静态主元（无行交换）LU 在 60x60=3600
-   结点的均匀电阻网格上会命中零主元并返回 `NumericSingular`（不产生 NaN，但该步被拒）；
-   40x40=1600 结点正常。文档的 6400/25000 结点目标因此尚未达到。可选方向：
-   - 「电流/额外未知量先消、元件行作主元」的物理匹配 + 节点子图嵌套分解（不改 LU 数据结构，
-     先试，最可能修好被动电路）；
-   - 或实现带行交换/动态填充的稀疏部分主元 LU（通用，但要把 symbolic/numeric 的静态
-     L/U slot 设计重做）。
-2. **性能**：嵌套分解把 1600 结点的编译从 121s 降到约 72ms，但第一步数值分解仍约 147ms
-   （release），离文档「每步约 1ms、只做两次回代」的目标还远；主因是填充排序质量与
-   数值分解实现，需要在 1 的基础上继续。
-3. **`ccineud-wasm` crate 与 typed array 快照导出**未做；`api` 目前只是再导出薄层。
-4. **`HMode::Full`** 未实现（只有 `MeasurementRows`）；动态变体的存档需要宿主工厂注册表。
-5. 尚未按 `doc/experiments/` 做 Python 参考轨迹对照；目前只有解析解/稠密节点法与
+1. **`HMode::Full` 未实现**（只有 `MeasurementRows`）：完整 `H` 可以省掉每步的
+   第二次回代，接口不变；需要按实槽展开成 `n_x × n_z` 并接到 `step` 的提交路径，
+   同时在按块重建时刷新整块行。
+2. **退化参数下的元件局部块仍会报数值奇异**：MNA 消元序要求每个元件局部块
+   （元件自己的方程行 × 它的组电流/额外未知量列）有可用的主元。`Resistor` 的
+   `R=0` 已由「`R==0` 时计划省略支路电流项」解决（`R==0` 本来就是结构谓词，
+   该支路按理想电压源处理，零阻抗边检查不变）。其余变体若因参数恰为零而让整个
+   局部块奇异（例如秩亏互感网络且 `r` 全为 0、`ResistorNetwork` 的 `R` 矩阵
+   对角为零），数值分解会返回 `NumericSingular` 而不是 NaN。这类输入物理上本就
+   退化；若以后要支持，需要给局部块加数值部分主元（小稠密 LU + 行置换）或在
+   检测到零主元时把该元件降级到 Phase 2 重新选主元（要能重建 symbolics）。
+3. 尚未按 `doc/experiments/` 做 Python 参考轨迹对照；目前只有解析解/稠密节点法与
    自测界面 Jacobian 的回归。
+4. 新架构的 `ccineud-main` / `ccineud-ui` / `web/` 尚未创建；`ccineud-core` 的
+   `api` 已经是 `ccineud-main` 直接可用的入口（不再需要 wasm 绑定层）。
 
 ### 常用命令
 
@@ -74,15 +87,17 @@ cargo test -p ccineud-core
 cargo clippy -p ccineud-core --all-targets
 cargo build -p ccineud-core --target wasm32-unknown-unknown
 cargo test -p ccineud-core --release --test regression -- --ignored --nocapture
-CCINEUD_GRID=40 cargo test -p ccineud-core --release --test regression grid_scale_smoke -- --ignored --nocapture
+CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ -- --ignored --nocapture
 ```
 
 ## 已完成的决定
 
 ### 工程结构
 
-- 仓库根是 workspace，成员目前只有 `ccineud-core`（`doc/implementations.md` 还
-  规划了 `ccineud-wasm`，留到后面加成员）。
+- 仓库根是 workspace，成员目前只有 `ccineud-core`。按调整后的架构，后续成员是
+  `ccineud-main`（平台无关游戏逻辑）与 `ccineud-ui`（跨平台 UI），**不再有
+  `ccineud-wasm`**：web 端把整棵 Rust 依赖树编译到 wasm，TypeScript 只启动并给
+  `ccineud-ui` 提供浏览器绑定（见 `doc/implementations.md`）。
 - crate 类型 `rlib` + `cdylib` + `staticlib`：`rlib` 给原生测试与批处理，`cdylib`
   给 wasm，`staticlib` 给原生静态库（参数扫描/回归）。
 - 零运行时依赖。复数、矩阵、稀疏 LU 全部自己实现，不引入 `num-complex`、
@@ -109,15 +124,19 @@ CCINEUD_GRID=40 cargo test -p ccineud-core --release --test regression grid_scal
 
 ### 稀疏 LU（底座）
 
-文档允许「静态主元或固定消元顺序」。实现对 K 的非零模式做列→行完美匹配得到每个
-列的结构主元行（KCL 行和恒压源行的对角线本来是零，没有匹配无法无交换消元），再
-用确定性贪心最小度排序减少填充，最后做**精确符号消元**得到 L/U 的 slot 表。
+文档允许「静态主元或固定消元顺序」。实现对 K 的非零模式做列→行配对得到每个列的
+结构主元行（KCL 行和恒压源行的对角线本来是零，没有配对无法无交换消元），再用
+确定性排序减少填充，最后做**精确符号消元**得到 L/U 的 slot 表。配对与排序有两套：
 
-- 填充模式只由模式决定，所以两个通道共用一份符号分解，`R`/`L`/`C`/`Δt`/`ω`/格式
-  变化只重做数值分解。
-- 数值分解不做行交换，主元为零/非有限返回 `FactorError { step }`，上层转诊断。
-- 已知代价：符号消元用有序 `Vec` 行结构、最小度用邻接团更新，2.5 万节点规模可能
-  偏慢；等有基准再优化，优化不改接口。
+- **MNA 消元序**（编译层实际使用，`SymbolicLu::analyze_mna`）：见下节
+  「稀疏 LU 的 MNA 消元序」。它按电路 tableau 的分块结构选主元，数值上稳定。
+- **通用回退**（`SymbolicLu::analyze`）：列→行完美匹配 + 整个对称化结构的嵌套
+  分解排序。只给非 tableau 形式的方阵/单测使用；大网上会把节点电压与支路电流
+  交错消元，可能遇到精确消去导致的零主元。
+
+共同点：填充模式只由模式与消元序决定，所以两个通道共用一份符号分解，
+`R`/`L`/`C`/`Δt`/`ω`/格式变化只重做数值分解；数值分解不做行交换，主元为零/非
+有限返回 `FactorError { step }`，上层转诊断（不产生 NaN）。
 
 ### 模型层：声明、计划与系数
 
@@ -192,27 +211,25 @@ CCINEUD_GRID=40 cargo test -p ccineud-core --release --test regression grid_scal
 - 存档编码：`export_state`/`import_state` 的 blob 编码格式（自写二进制，带格式
   版本与确定性摘要）。
 - `ElementSpec.overflow` 之外的「声明与计划一致性」检查细节，在 `check` 里落。
-- 符号/数值分解的性能优化（最小度实现、填充结构、slot 预计算）在基准之后再定。
+- 符号/数值分解的进一步性能优化（数值 LU 的 slot 预计算/超节点、符号消元的数据结构）
+  在需要时再做；MNA 消元序已经把大网稳定解掉，接口不再改。
 - 界面元件（发电机/换流器）的参数与残差离散细节，下一轮按 `simulation.md`
   逐式实现并补单元测试。
 - 动态变体的测量引用外部节点的扩展形式（首版只支持本元件端子）。
 
 ## 下一步
 
-1. `compile`：私有节点实例化、岛/参考点、耦合族/块、跳空判定、编号（组电流表）、
-   装配计划解析、结构检查（方阵、覆盖、源列、测量、电位连通、零阻抗/理想电压源
-   回路、跨岛行、参数与容量）与诊断。
-2. `solve`：调用 `fill_coefficients` 组装 K/C/E/B 与偏置，数值分解、`H_y`、
-   `b0` 与两次回代。
-3. `interface`：发电机、VSC、LCC 的模型（`sources`/`residual`/`outputs`）与
-   `u`/`z`/`y` 槽位、两级链式法则、按耦合分量的 Newton。
-4. `run` → `world`/`api`/`snapshot`：状态、格式与步长、事件、参考频率、
-   `World` 生命周期与编辑分级、快照、存档。
-5. 集成测试（确定性重放、分级用例、状态搬运、存档往返）与 wasm 目标检查。
+`ccineud-core` 的主链路与规模目标已完成，剩下的按新架构排：
 
-> 环境备注：本机只装了 `aarch64-apple-darwin` 目标，`wasm32-unknown-unknown`
-> 未安装，wasm 编译验证等装了目标再做（`rustup target add
-> wasm32-unknown-unknown`）。当前代码没有平台相关分支，风险很低。
+1. **`ccineud-main`**：平台无关的游戏逻辑 crate（关卡、沙盒、开关/保护等上层模型、
+   存档读取、把编辑与推进指令翻译成 `ccineud-core` 的 `World` 调用）。core 的
+   `api` 再导出直接可用，不需要 wasm 绑定层。
+2. **`ccineud-ui`**：跨平台 UI crate（渲染、键鼠/触屏输入、声音、存档界面），
+   按 `doc/implementations.md` 的「相机 + 场景数据 + 快照」接口；先做 Canvas2D
+   后端，WebGL2 由基准触发。
+3. **`web/`**：HTML/TS 外壳与 `build.js`；TypeScript 只做启动与浏览器能力绑定。
+4. core 侧余项：`HMode::Full`、`doc/experiments/` 的 Python 参考轨迹对照、
+   退化局部块的数值部分主元（见「已知未完成项」）。
 
 ## 编译层（compile）的决定
 
@@ -542,26 +559,86 @@ CCINEUD_GRID=40 cargo test -p ccineud-core --release --test regression grid_scal
   `rebuilds` 计数不增，而 A 的计数增加。另有一个更低层的测试：只重建 AC 块时 DC 的 K
   逐位不变、AC 的 K 改变。
 
-### 排序与性能（重要发现）
+### 排序与性能（上一轮的发现，本轮已解决）
 
 - 原先的精确最小度排序在 900 结点时就要 20.5s（填充图的团更新是瓶颈），1600 结点
   121s。改成 **嵌套分解**（按 BFS 中层做顶点分隔，左右递归、分隔符最后；全程显式栈，
-  非递归）后：1600 结点编译+装载从 121s 降到 **72ms**，第一步（数值分解）**147ms**；
-  400 结点时编译 1.5s → 71ms 量级。
-- 匹配策略：结构对称的模式优先对角主元（避免 SPD 型系统的无谓消去）；电路 tableau
-  模式不对称，用结构匹配。另加了按数值幅值的加权匹配入口
-  `SymbolicLu::analyze_weighted`（目前只在单元测试/将来做静态主元回退时使用）。
-- **已知限制（blocker 级，需要决策）**：无论 ND 还是 RCM、无论对角优先还是幅值加权，
-  静态主元稀疏 LU 在较大的均匀电阻网格上会在消元后段遇到主元恰好为 0（例如 60x60
-  = 3600 结点在第一步就 `NumericSingular`；40x40 = 1600 结点正常）。这是无行交换
-  LU 的数值稳定性问题，不是结构奇异；返回诊断而不是 NaN，符合「debug 检查主元」的
-  约定，但意味着 **6400/25000 结点目标目前达不到**。需要真正的稀疏部分主元 LU
-  （动态填充/行交换）或「电流先消、节点后消 + 物理匹配」的稳定排序；两者都要改
-  `linalg/symbolic` + `numeric` 的静态 L/U slot 设计。性能目标（每步 ~1ms）也还未达到；
-  当前 1600 结点一步约 150ms（release）。
-- 回归：新增 `tests/regression.rs`：5x5 电阻网格与独立的稠密节点法参考解逐点一致
-  （`<1e-9`）；另有一个 `#[ignore]` 的网格规模冒烟测试（`CCINEUD_GRID` 控制 `nb`，
-  默认 40；更大规模在静态主元 LU 稳定化前会报 `NumericSingular`）。
+  非递归）后：1600 结点编译+装载从 121s 降到 **72ms**，第一步（数值分解）**147ms**。
+- **上一轮的 blocker**：静态主元 + 整张 tableau 的完美匹配会把节点电压与支路电流
+  交错消元，60x60=3600 结点的均匀电阻网格在消元后段遇到主元恰好为 0
+  （`NumericSingular`；40x40 正常）。这不是结构奇异，而是配对/消元序导致的精确消去；
+  返回诊断而不是 NaN 是正确的，但 6400/25000 结点目标达不到。
+- **本轮解决**：换成 MNA 消元序（见下节）。同一张网表不再命中零主元，
+  6400 结点稳定步长约 0.5ms、1.9 万未知量；16641 结点（4.97 万未知量）也可解、
+  稳定步长约 2.1ms。
+- 匹配策略保留：`SymbolicLu::analyze`（通用）在结构对称的模式上优先对角主元，
+  电路 tableau 走结构匹配；`analyze_weighted` 留给将来的数值加权实验。
+- 回归：`tests/regression.rs` 的 5x5 电阻网格与独立的稠密节点法参考解逐点一致
+  （`<1e-9`）；`#[ignore]` 的网格规模冒烟测试默认 `nb=80`，`CCINEUD_GRID` 可调；
+  另有 `grid_profile` 打印 `k_nnz`/`fill_nnz`/分解与回代耗时。
+
+## 稀疏 LU 的 MNA 消元序（本轮）
+
+`SymbolicLu::analyze_mna(pattern, node_count, &blocks)` 接收编译层给出的
+「元件局部块」：每个块是某元件自己的方程行区间，加上它的组电流列与额外未知量列。
+于是它知道 tableau 的分块布局：
+
+```
+        node cols        local cols
+node  [      0       |      A        ]   KCL 行
+elem  [     A^T      |      D        ]   元件方程行
+```
+
+消元序与配对：
+
+1. **Phase 1（元件局部块先消）**：对每个元件，在它自己的行×列子块里做配对，优先
+   「对角线」（`row = first_row + col - first_col`，即支路定律的自身电流落在自身行），
+   再用块内增广路补全。局部列按列号升序消元，主元是
+   `-R`、`1`、`g = C/(αΔt)`、互感网络的 `(l0/Δt)A + ...` 这类支路系数。
+   消元把 KCL 行填成凝聚后的节点导纳矩阵（`KCL 行 × 节点列` 的填充由精确符号
+   消元产生，是**填充主元**，不在原始模式里）。
+2. **Phase 2（剩余列的配对）**：剩下的列是节点电压，以及没有局部主元的组电流
+   （恒压源、`R=0` 支路、发电机/LCC 的电压定义行）。候选行 = 原始模式行；
+   节点电压另有「自己 KCL 行」这个填充候选——仅当 Phase 1 的某个消元会在该行
+   产生对角线时（结构判断：KCL 行含该电流列，且该电流的主元行含该节点列）。
+   先给节点电压配对（优先自己的 KCL 行），再给剩余电流配对，靠增广路重排。
+3. **消元序**：Phase 1 列（升序）→ 节点电压（电压差图上的嵌套分解，边 = 同一
+   元件方程行里共同出现的节点列）→ 剩余电流（升序）。
+   数值上：被动支路的主元是支路阻抗、节点的主元是凝聚电导（SPD 型，无精确消去）、
+   源电流的主元是凝聚后的源方程——与经典 MNA 消元一致。
+4. **符号消元**改造为允许「主元来自填充」：`analyze_with_order` 在每一步要求
+   主元项出现在当前行结构里，否则返回 `StructurallySingular`（不会 panic）。
+   配对是一次性、与数值无关的，所以符号分解仍由模式决定、两个通道共用、
+   数值变化只重做数值 LU。
+
+配套改动：
+
+- `compile/plan.rs` 从编号结果构造 `LocalBlock`（`group_current_local_start`、
+  `extra_local_start`、`row_local_start` 与 `spec.extra_unknowns`），
+  再调用 `analyze_mna`；`SymbolicLu::analyze_with_order` 复用原来的符号消元与
+  slot 表构造。
+- **`Resistor` 的 `R == 0`**：`R==0` 是结构谓词（零阻抗边），现在计划在
+  `R==0` 时省略支路电流项，方程退化为 `v0 - v1 = 0`，电流像恒压源一样由 KCL
+  决定。这避免了「模式里有结构项、数值上恰为零」的对角主元。
+  计划的其它项与 `fill_coefficients` 都按 `k_terms` 逐项填写，所以省略一项不会
+  让系数错位。
+- 已知边界：若某个元件的局部块因参数整体奇异（秩亏互感网络且 `r` 全 0、
+  `ResistorNetwork` 的 `R` 矩阵对角为零等），仍会在数值分解时报
+  `NumericSingular`（不产生 NaN）。见「已知未完成项」第 2 条。
+
+### 规模与耗时（release，本机 aarch64）
+
+| 网格 | 结点 | 未知量 | `k_nnz` | `fill_nnz` | 编译+装载 | 数值分解 | 稳定步长 |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| 40x40 | 1600 | 4720 | 15598 | 62k | 约 17–30ms | 约 6.8ms | 约 0.13ms |
+| 80x80 | 6400 | 19040 | 63198 | 304k | 约 68–96ms | 约 38–40ms | 约 0.5–0.75ms |
+| 100x100 | 10000 | 29800 | 98998 | 500k | 约 120–149ms | 约 80–83ms | 约 1.0–1.1ms |
+| 129x129 | 16641 | 49665 | 165118 | 890k | 约 244–274ms | 约 209ms | 约 2.1–2.3ms |
+
+「稳定步长」是一次 `advance_for` 里一个 tick 的总耗时（两次三角回代 + 组装右端 +
+界面层空转），`omega_update_interval` 设得足够大以避免步长被频率更新边界切碎。
+步长目标（每步约 1ms）在文档的 6400 母线规模上已达到；再大一个数量级时仍与填充
+非零元成正比。
 
 ## 存档与 API（本轮）
 
@@ -600,5 +677,6 @@ CCINEUD_GRID=40 cargo test -p ccineud-core --release --test regression grid_scal
   网表构造类型（`Netlist`/`Node`/`Element`/`ElementData`/`ElementOp`/`Waveform` 等）、
   `Layout`/`Snapshot`/`SnapshotMeta`、`Scheme`、`DirtyLevel`。另加 `api::version()`。
   绑定层不得在其中加业务逻辑（文档要求），所以这里不写包装函数。
-- `ccineud-wasm` crate 仍未创建：它需要 JSON（或紧凑二进制）编辑入口与 typed array
-  快照导出，按 `doc/implementations.md` 是独立 crate；建议下一轮做。
+- 架构调整后不再需要 `ccineud-wasm` crate：`ccineud-main` 直接依赖 core 的 Rust
+  API 并保持平台无关；web 端把 core + main + ui 整棵 Rust 编译到 wasm。
+  快照跨渲染边界时的 typed array 拷贝由 `ccineud-main`/`ccineud-ui` 负责。
