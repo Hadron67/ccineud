@@ -92,6 +92,9 @@ pub struct ElementCompiled {
     pub plans: [Option<CompiledElementPlan>; 2],
     /// Snapshot column declarations, in declaration order.
     pub columns: Vec<ColumnSpec>,
+    /// Real slot offset of each measurement inside the element's `y` range,
+    /// in declaration order (used by the frequency reports).
+    pub measure_y_offsets: Vec<u32>,
     /// Interface unknown declarations (kind and default rule).
     pub unknowns: Vec<InterfaceUnknown>,
     /// Optional frequency report.
@@ -412,7 +415,9 @@ impl<'a> Builder<'a> {
                 per_channel: [None, None],
             };
             let mut next_y = y_cursor;
+            let mut measure_y_offsets = Vec::with_capacity(spec.measures.len());
             for measure in &spec.measures {
+                measure_y_offsets.push(next_y - y_cursor);
                 self.measures_pending.push(MeasureMeta {
                     element: id,
                     channel: measure.channel,
@@ -440,6 +445,7 @@ impl<'a> Builder<'a> {
                 columns,
                 unknowns,
                 freq,
+                measure_y_offsets,
             });
         }
         self.n_u = u_cursor;

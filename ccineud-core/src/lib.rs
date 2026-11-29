@@ -33,11 +33,13 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 pub mod compile;
+pub mod config;
 pub mod diag;
 pub mod field;
 pub mod ids;
 pub mod interface;
 pub mod linalg;
 pub mod model;
+pub mod run;
 pub mod scheme;
 pub mod solve;

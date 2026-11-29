@@ -22,9 +22,9 @@
 | `compile` | ✅ | 私有节点、岛/参考点、耦合族/块、跳空、编号、K/C 模式、符号分解、结构检查 |
 | `solve` | ✅ | K/C/E/B 组装、数值 LU、`H_y`、b0 与两次回代 |
 | `interface` | ✅ | `u`/`z`/`y` 槽位、两级链式法则、按耦合分量的 Newton、快照列求值 |
-| `run` | ⬜ | 状态、格式切换、步长控制、事件、参考频率 |
+| `run` | 🚧 | 状态/初值、步长档位与退避、单步 tick 已完成；事件表、参考频率更新与 `advance`/`step` 主循环随 `World` 一起接 |
 | `world` / `api` / `snapshot` | ⬜ | `World`、编辑与分级、快照、诊断流水线 |
-| 测试 | 🚧 | 85 个单测全绿（含界面元件的有限差分 Jacobian 与 Newton）；集成/回归测试待 `run`、`World` 接上后补 |
+| 测试 | 🚧 | 89 个单测全绿（含界面 Jacobian/Newton 与 RC、发电机的单步集成）；`World` 生命周期/事件/存档测试待补 |
 
 测试命令：
 
@@ -360,3 +360,46 @@ cargo clippy -p ccineud-core --all-targets
 - Newton 集成测试：单机 + 电阻网络收敛并满足网络关系 `y = -z`；VSC 跨交流/直流两个块
   收敛（理想源钳位电压）；LCC 整流带直流电阻收敛；两个发电机经支路耦合时并成一个
   分量、两个独立岛则分成两个分量。
+
+## run 层的决定（本轮）
+
+- **`Config` 放在 crate 根**（`src/config.rs`），不放在 `world`：`run` 与 `world` 都要读它，
+  而且它必须是纯数据（`Compiled` 只是「网表 + 配置」的函数、整份配置能进存档摘要）。
+  文档把它写成 `World` 的成员，这里只是换了模块位置，`World` 仍持有 `Config`。
+- `Config` 字段：`step_levels`（秒，内部排序）、`atol/rtol`、`max_iter`、
+  `max_attempts`、`implicit_euler_window`、`omega_update_interval`、`omega_ref`、
+  `HMode`、`init: InitialPlan`、`event_capacity`。`Config::validate()` 汇总参数错误。
+- **`InitialPlan`**：`channels: [bool;2]` + `values`。`InitialValue` 的 `index` 按「实槽」
+  解释：节点电压必须为 0；组电流是端子序号；额外未知量是元件段内序号；界面未知量是
+  元件 `u` 段内实槽序号。**复量用相邻两条 `InitialValue`**（相同 channel/target/
+  segment/index，先实部后虚部）表示——文档说「复量占相邻两项」，这是实现上的落地方式；
+  校验里同一键最多两条。`values` 为空即全默认（`u` 取 `ElementSpec` 初值规则、其余为零）。
+- **状态初始化**：`State::new/reset` 先清零、按声明写 `u` 默认值、校验初值方案、再写方案；
+  校验不过整体失败（`load` 事务性由 `World` 保证）。非零 `x` 初值出现在
+  `channels` 未声明的通道上报 `InitialValueChannelUndeclared`；`u` 不参与通道声明。
+- **`State` 的成员**：两通道 `x`（交流是 `Vec<Complex64>`）、`u/u_prev`、`z`、
+  `y/y_prev`、`columns`、`t/phi/omega/dt/scheme`、步数/被拒步数/重分解数、
+  `numbering_version`、`columns_dirty`、上一步告警。`columns_dirty` 供快照在步外状态变化后
+  重建列值（`World` 用）。
+- **步长控制**：`Controller` 按升序档位选「不超过剩余跨度的最大档」；事件/推进终点截断
+  步长（剩余跨度小于最小档时直接用剩余跨度）。失败阶梯：`dt` 连续减半到最小档；再失败
+  切隐式欧拉；再失败则整步拒绝。被拒步数只在整步最终失败时 +1。
+- **单步 `tick`**（`run/stepper.rs`）：每次尝试都先按 `(dt, scheme, omega)` 判断
+  `Numeric` 是否要重建（重建计数 +1），然后刷新 `Data` 源值、算 `b0`、回代 `x0`、
+  装配 `y0/y_prev`、跑界面 Newton、算 `b = b0 + B z`、第二次回代。任何一步失败都只是
+  重试，**提交前状态不动**；提交时交换 `x_new`、写 `u/z/y`、推进 `t` 与 `phi`
+  （`phi += omega*dt`，用本步开始时的 `omega`），再调 `evaluate_outputs` 刷新快照列。
+- **非有限值**：`x/u/z/y` 任何一个出现 NaN/Inf 都按失败尝试处理（回退档位），整步失败
+  时返回 `NonFiniteValue` 诊断，不静默接受。
+- **时变源求值时刻**：`b0/E` 与界面上下文用 `t_end = t+dt`、`phi_end = phi + omega*dt`
+  （文档的 `s(t+dt)` 与「与 t 同一时刻的参考相角」）。
+- **参考频率**：`run::reported_frequency` 按 `ElementSpec.freq` 的加权平均给出
+  `omega + Im((A_now-A_prev)/(dt*A_now))`；没有上报项返回 `None`（ω 不变）。
+  为拿到测量槽，`Compiled` 的 `ElementCompiled` 增加了 `measure_y_offsets`。
+  何时调用、如何标脏交流块由 `World::advance` 负责（下一轮）。
+- **`advance`/`step` 暂未实现**：它们要处理事件表、结构级事件的结构检查与状态搬运、
+  `dirty` 消费与 `finish_edits` 共用的提交点；这些都需要 `World`，所以放到下一轮
+  `world`/`advance`。`tick` 已经是「一个仿真刻」的全部数值内容。
+- **测试**：RC 梯形衰减两步（含 `C x_prev` 与 `20/21`、`19/21` 递推）、多步确定性
+  （两次运行逐位相同）、发电机单步摆动方程（`Ω=1/0.9975`、`δ=1.253e-5`）、
+  事件式步长截断（剩余跨度 0.03 < 最小档 0.1）。
