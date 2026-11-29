@@ -595,7 +595,7 @@ $$\vec b = \vec b_0 + \mathbf B\vec z, \qquad \vec b_0 = \mathbf C\vec x_n + \ma
 ### 解与灵敏度
 
 - $\vec x_0 = \mathbf K^{-1}\vec b_0$：每块一次三角回代。
-- $H_y$：只保留测量行的 $\mathbf K^{-1}\mathbf B$，按实槽展开成 $n_y\times n_z$ 的小稠密矩阵。行按 `measures` 声明顺序（一个复测量占相邻两行）、列按界面源列的计划顺序（同一元件先直流后交流，复量占相邻两列），每个复元素展开成 $\left[\begin{smallmatrix}\mathrm{Re}&-\mathrm{Im}\\ \mathrm{Im}&\mathrm{Re}\end{smallmatrix}\right]$ 的 2×2 块，所以它可以直接乘在实向量 $\vec z$ 上，与元件按实块给出的 $\partial\vec F/\partial\vec y$、$\partial\vec g/\partial\vec u$ 对得上。每个数值分解算一次（$m$ 次复回代，即 $2m$ 次实回代；或按转置方向做 $2r$ 次）。默认只存测量行；若想省掉每步的第二次回代，可改为存完整 $H$，代价是 $O(Nn_z)$ 内存。两种模式是同一个接口的两种实现。
+- $H_y$：只保留测量行的 $\mathbf K^{-1}\mathbf B$，按实槽展开成 $n_y\times n_z$ 的小稠密矩阵。行按 `measures` 声明顺序（一个复测量占相邻两行）、列按界面源列的计划顺序（同一元件先直流后交流，复量占相邻两列），每个复元素展开成 $\left[\begin{smallmatrix}\mathrm{Re}&-\mathrm{Im}\\ \mathrm{Im}&\mathrm{Re}\end{smallmatrix}\right]$ 的 2×2 块，所以它可以直接乘在实向量 $\vec z$ 上，与元件按实块给出的 $\partial\vec F/\partial\vec y$、$\partial\vec g/\partial\vec u$ 对得上。每个数值分解算一次（$m$ 次复回代，即 $2m$ 次实回代；或按转置方向做 $2r$ 次）。两种模式由 `Config.h_mode` 选择：`MeasurementRows` 只存测量行（默认），`Full` 另存完整 $H$ 以省掉每步的第二次回代，代价是 $O(Nn_z)$ 内存。两种模式是同一个接口的两种实现，界面层看到的 $H_y$ 相同。
 - 步末 $\vec x_{n+1} = \mathbf K^{-1}(\vec b_0 + \mathbf B\vec z)$：紧凑模式下用第二次回代得到完整解。
 
 ### 两个通道
