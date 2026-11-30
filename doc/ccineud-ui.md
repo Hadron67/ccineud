@@ -15,7 +15,7 @@
 - **没有生命周期。** 宿主只实现一个 `FrameHandler::frame`。没有 `on_start` / `on_resume` / `on_pause` / `on_destroy`，没有事件回调，没有「控件获得焦点」一类的状态机。
 - **没有隐藏状态。** 没有全局单例、线程局部与静态可变状态；一个 `Platform` 持有全部服务。按键状态由 main 自己维护，本库不提供「某个键是否按下」的查询。Web 绑定的实例指针 `inst` 由 TypeScript 保存并显式传给每个入口，不放进 Rust 全局或线程局部。
 - **显式资源。** 纹理用 `TextureId` 标识，显式创建、上传、销毁；没有自动回收、没有 GC、没有引用计数。
-- **帧内顺序即绘制顺序。** `Gfx` 不合批、不重排、不延迟提交；几何合批是 main 的事。`Text` 只把一次 `draw_batch` 内的字形按 `(图集页, clip)` 合并，不改变调用顺序。
+- **帧内顺序即绘制顺序。** `Gfx` 不合批、不重排、不延迟提交；几何合批是 main 的事。开启深度测试后，同一像素的遮挡由深度决定，但半透明混合仍按提交顺序。`Text` 只把一次 `draw_batch` 内的字形按 `(图集页, clip)` 合并，不改变调用顺序。
 - **错误返回，不 panic。** 可失败调用返回 `Result`；非法参数在 debug 构建断言，release 下忽略或返回错误。OOM 与后端不可恢复错误除外。
 - **单线程。** 全部公开调用都在创建窗口的线程上；后端内部可以有音频线程与存档 I/O 线程：音频线程只读写环形缓冲，I/O 线程只按序执行文件读写，两者都不回调 main、不碰 main 的状态，存档结果经本库的队列在帧边界交付。
 - **平台无关的公开 API。** 公开类型里没有 DOM、GL、winit、cpal 的类型；平台相关的 crate 只出现在 `backend` 内部，字体光栅器是跨平台的、放在 `text`；wasm 端只有 Rust 侧的导入声明，DOM/WebGL 代码在 TypeScript 侧。
@@ -70,8 +70,10 @@ flowchart TB
 | 物理像素 | 事件坐标、裁剪与默认目标尺寸的单位 |
 | 缩放因子 | `Window::scale_factor`，逻辑点到物理像素 |
 | 纹理 | `TextureId` + `TextureDesc` |
-| 绘制批次 | `Draw`：一段三角形 + 纹理 + 变换 + 裁剪 + 混合 |
-| 离屏目标 | `target = true` 的 `Rgba8` 纹理，由 `FrameDesc.target` 指定 |
+| 绘制批次 | `Draw`：一段三角形 + 纹理 + 变换 + 裁剪 + 深度 + 混合 |
+| 变换 | `Mat4x4f`：列主序 4×4 矩阵，把顶点映到裁剪空间 |
+| 深度测试 | `DepthMode`：不测试 / 只测试 / 测试并写 |
+| 离屏目标 | `target = true` 的 `Rgba8` 纹理（可带深度附件），由 `FrameDesc.target` 指定 |
 | 音频 | `Audio`：PCM 输出，不做合成与混音 |
 | 存档 | `Storage`：异步键值 blob，提交请求并拿 `OpId` |
 | 存档完成事件 | `StorageEvent`：随 `FrameCtx.storage_events` 交付的读、写、删除与列表结果 |
@@ -202,7 +204,14 @@ impl Gfx {
 struct TextureId(u32);       // 不透明句柄；实现可带代计数，供 debug 校验
 struct Rect { x: f32, y: f32, w: f32, h: f32 }
 struct Color { r: u8, g: u8, b: u8, a: u8 }
-struct Affine([f32; 6]);     // x' = m0·x + m1·y + m2；y' = m3·x + m4·y + m5
+struct Mat4x4f([f32; 16]);   // 4×4 列主序，m[列 × 4 + 行]，与 GLSL mat4 的内存布局一致
+
+impl Mat4x4f {
+    const IDENTITY: Mat4x4f;
+    fn from_cols(cols: [[f32; 4]; 4]) -> Mat4x4f;
+    fn mul(self, rhs: Mat4x4f) -> Mat4x4f;             // self × rhs：先应用 rhs，再应用 self
+    fn pixel_projection(width: f32, height: f32) -> Mat4x4f;  // 目标像素坐标 → 裁剪空间
+}
 
 struct TextureDesc {
     size: (u32, u32),
@@ -210,6 +219,7 @@ struct TextureDesc {
     filter: Filter,
     wrap: Wrap,
     target: bool,        // 可作离屏渲染目标
+    depth: bool,         // 作目标时附带 24 位深度缓冲；target = false 时无意义
 }
 
 enum TexFormat { Rgba8, R8 }
@@ -218,38 +228,47 @@ enum Wrap { Clamp, Repeat }
 
 struct FrameDesc {
     clear: Option<Color>,        // 默认目标必须 Some；None 只用于离屏目标（保留上次内容，首次未定义）
+    clear_depth: Option<f32>,    // Some = 清深度到该值（窗口空间 [0, 1]，1 最远）；None = 保留
     target: Option<TextureId>,   // None = 窗口后缓冲
 }
 
 struct Draw<'a> {
-    transform: Affine,
-    clip: Option<Rect>,
+    transform: Mat4x4f,          // 对象坐标 → 裁剪空间，相当于 gl_Position 的矩阵
+    clip: Option<Rect>,          // 目标像素坐标的 scissor，与 transform 无关
     texture: Option<TextureId>,
     blend: Blend,
+    depth: DepthMode,
     vertices: &'a [Vertex],
 }
 
 struct Vertex {
-    pos: [f32; 2],
+    pos: [f32; 3],       // 对象坐标；齐次分量 w 隐含为 1
     uv: [f32; 2],
     color: [u8; 4],
 }
 
 enum Blend { None, Alpha, Premultiplied, Additive }
+enum DepthMode { Off, Test, TestWrite }
 ```
 
 - `Rgba8` 每像素 4 字节、`R8` 每像素 1 字节，行优先、紧凑。`pixels` 的长度必须等于 `宽 × 高 × 每像素字节`；`write_texture` 的 `pixels` 只覆盖给定矩形。
 - `R8` 供文字图集与其它覆盖率纹理使用：采样时取 `.r` 当透明度，RGB 由顶点色给出，不来自纹理，最终 alpha = `tex.r × 顶点色.a`。`Rgba8` 的采样结果与顶点色逐通道相乘（直通 alpha）。
 - `Draw.texture = None` 等价于采样白色 `(1,1,1,1)`，因此只输出顶点色；main 画纯色几何时不必创建 1×1 纹理。
-- `target = true` 的纹理可作离屏目标，只支持 `Rgba8`。
+- `Mat4x4f` 是列主序的 4×4 `f32` 矩阵（`m[列 × 4 + 行]`）；`mul` 是矩阵乘法，`a.mul(b)` 先应用 `b` 再应用 `a`。`IDENTITY` 不改变顶点，即顶点直接给在裁剪空间，通常只用于全屏矩形与调试；常规 2D 绘制用 `Mat4x4f::pixel_projection(w, h)`。
+- `Mat4x4f::pixel_projection(w, h)` 把目标像素坐标映到裁剪空间：`(0, 0)` 在左上、`(w, h)` 在右下，`z ∈ [0, 1]` 原样成为窗口深度（`0` 最近）。这正是「顶点已是像素坐标」的矩阵，没有单独的仿射类型。
+- `DepthMode::Off` 不测试也不写深度；`Test` 只测试不写（覆盖层）；`TestWrite` 测试并写（普通几何）。深度函数固定 `LessEqual`（同深度按提交顺序覆盖），不暴露其它比较函数。
+- `target = true` 的纹理可作离屏目标，只支持 `Rgba8`；`depth = true` 时同时分配与颜色同尺寸的 24 位深度缓冲，随纹理销毁。`target = false` 时 `depth` 无意义，debug 断言。
+- `clear_depth = Some(v)` 把深度清成 `v`（窗口空间，`0` 最近、`1` 最远）；`None` 保留上一次内容。`Some` 要求目标带深度缓冲。在没有深度缓冲的目标上给 `clear_depth = Some`（`begin_frame`）或使用 `Test` / `TestWrite`（`draw`）在 debug 构建断言，release 下返回 `GfxError::InvalidTarget`。
 - `Draw` 是值，`vertices` 的借用只在 `draw` 调用期间有效：后端当场上传或拷进暂存，不保存切片。销毁后继续使用 `TextureId` 在 debug 构建断言，release 下 `draw` 返回 `GfxError::InvalidTexture`。
 - 没有 mipmap、sRGB 纹理、压缩格式、数组纹理与立方体纹理。
 
 ### 坐标与变换
 
-- 屏幕坐标：原点左上、y 向下、单位物理像素；内部顶点着色器把它转成裁剪空间。
-- `Draw.transform` 是 2D 仿射（6 个 `f32`），把顶点坐标映射到当前目标的像素坐标；`Affine::IDENTITY` 表示顶点已是像素坐标。所有 `Draw` 共用同一个顶点格式，没有「世界坐标」「屏幕坐标」之分。
-- `clip` 是目标像素坐标下的矩形，后端用 scissor 实现：与目标边界求交后按包含式取整（左/上向下取整，右/下向上取整）。没有圆角、任意形状裁剪与模板。
+- 顶点位置 `pos` 是 3 个 `f32` 的对象坐标，齐次分量 `w` 隐含为 1；`Draw.transform` 是 4×4 列主序矩阵，后端在顶点着色器里算出 `transform × vec4(pos, 1)` 作为四维齐次裁剪坐标（`gl_Position` 语义）。透视除法（除以 `w`）、`-w ≤ x, y, z ≤ w` 的裁剪与视口变换都由 GL 完成，本库不另写一套。
+- 裁剪空间 `x, y ∈ [-1, 1]`（原点在中心、y 向上）映射到目标的物理像素（原点左上、y 向下），`z ∈ [-1, 1]` 映射到窗口深度 `[0, 1]`；视口总是整个目标，没有子视口。
+- 以目标像素坐标绘制（main 与 `Text` 的常规路径）用 `Mat4x4f::pixel_projection(w, h)`：它把 `(0, 0)` 映到左上、`(w, h)` 映到右下，并把 `z ∈ [0, 1]` 当作窗口深度。main 自己的模型矩阵（平移、缩放、旋转、相机、透视）与它相乘后作为 `transform`，例如 `Mat4x4f::pixel_projection(w, h).mul(model)`。
+- 所有 `Draw` 共用同一个顶点格式；没有「世界坐标」「屏幕坐标」类型，两者只差一个 `transform`。
+- `clip` 是目标像素坐标下的矩形，与 `transform` 无关，后端用 scissor 实现：与目标边界求交后按包含式取整（左/上向下取整，右/下向上取整）。注意这里的「裁剪」是 scissor，与顶点的裁剪空间（clip space）是两件事；没有圆角、任意形状裁剪与模板。
 - 相机是 main 的；为避免 `f32` 精度问题，main 应以相机相对坐标提交顶点。
 - 缩放因子只影响 main 的布局与字号选择，本库不做 DPI 缩放。
 
@@ -258,43 +277,56 @@ enum Blend { None, Alpha, Premultiplied, Additive }
 - `Color` 与顶点色是 8 位 sRGB 数值，不做线性化（与 Canvas2D 的表现一致），混合在 sRGB 空间做。
 - 两端使用同一色彩管线：不做线性化；WebGL2 使用默认 sRGB 绘制缓冲（`drawingBufferColorSpace = 'srgb'`），原生默认 framebuffer 为 RGBA8 且关闭 `GL_FRAMEBUFFER_SRGB`；关闭 `GL_DITHER` 与默认 framebuffer 的 MSAA。
 - 四个混合模式：不混合（覆盖）、直通 alpha（`src·a + dst·(1−a)`）、预乘 alpha（`src + dst·(1−a)`）、加法（`src + dst`）。
-- 没有深度、模板与多重采样；一切按提交顺序画（画家算法）。线的抗锯齿是 main 的几何问题（四边形羽化），字形抗锯齿由 `Text` 的光栅化给出，`Gfx` 不做。
+- 没有模板与多重采样；深度测试可选（见「深度测试」）。关闭深度时一切按提交顺序画（画家算法）；开启后遮挡由窗口空间深度决定，但半透明混合仍按提交顺序做，深度测试不替 main 排序透明几何。线的抗锯齿是 main 的几何问题（四边形羽化），字形抗锯齿由 `Text` 的光栅化给出，`Gfx` 不做。
 - 颜色空间、HDR 与色调映射不在本库范围。
+
+### 深度测试
+
+- 深度函数固定为 `LessEqual`（窗口空间深度越小越近；相等时后来者通过并覆盖，所以共面几何仍按提交顺序），深度范围固定 `[0, 1]`；不暴露 `glDepthFunc`、深度范围、`gl_FragDepth` 与深度回读。
+- `Draw.depth = Off` 不测试也不写深度，适合文字、覆盖层与已经按顺序排好的 2D 内容；`Test` 只测试不写，适合要被已有几何遮挡、但不遮挡后续绘制的覆盖层；`TestWrite` 测试并写，适合普通几何。三种模式分别对应 `GL_DEPTH_TEST` 与 `glDepthMask` 的组合，后端在每次 `draw` 时按需切换。
+- 深度缓冲与颜色缓冲同尺寸：默认目标随窗口创建（24 位），由窗口系统提供；离屏目标在 `TextureDesc.depth = true` 时创建，销毁纹理时一并销毁。目标被采样时只采样颜色，深度不暴露为纹理。
+- `begin_frame` 的 `clear_depth = Some(v)` 清深度，`None` 保留；清深度只影响深度缓冲。默认目标交换后深度内容未定义，因此其中使用深度测试的 pass 必须给 `Some`（debug 断言，release 下画面不保证）。离屏目标首次使用前内容未定义，main 应先清。
+- 深度测试只解决像素级遮挡，不替 main 排序半透明几何；需要「先写深度、再着色」时，main 用深度预 pass 或自己排绘制顺序。
+- 没有模板测试、深度纹理、深度回读与可配置深度函数；这些是扩展点。
 
 ### 帧与离屏目标
 
 - `begin_frame` 的 `target = None` 是窗口后缓冲（尺寸等于 `Window::size()`），`Some(id)` 是离屏纹理。
 - `clear = Some(c)` 清成该颜色。默认目标必须给 `Some`：后缓冲在交换后的内容按规范未定义，WebGL 默认 `preserveDrawingBuffer: false` 也会在合成后清空，所以「保留上一帧」不可移植；默认目标传 `None` 返回 `GfxError::InvalidTarget`。`None` 只对离屏目标有意义，表示不清空、保留它上一次的内容；离屏目标首次使用前内容未定义，main 应先清。
+- 深度缓冲与 `clear_depth` 的规则见「深度测试」：默认目标的深度随窗口创建，离屏目标只有 `TextureDesc.depth = true` 才有；`clear_depth` 只对带深度缓冲的目标有效。
 - 一帧内离屏 pass 可以任意多次；默认目标的 pass 最多一次，且必须是最后一次。`end_frame` 对默认目标呈现（原生交换缓冲，web 让出给浏览器合成），对离屏目标只是结束。
 - 同一帧里不得采样正在被渲染的目标（GL 的反馈回路）；需要「先渲染、后使用」时，把它放到下一帧。
-- 目标纹理不随窗口尺寸自动重建；resize 后由 main 销毁重建。
-- 典型用途：main 的静态层缓存（网格、母线、符号几何）渲染到离屏纹理，之后每帧采样；文字图集由 `Text` 管理，只被采样、不会被渲染。
+- 默认目标的颜色与深度缓冲随窗口尺寸自动重建；离屏目标（含深度附件）不随窗口尺寸自动重建，resize 后由 main 销毁重建。
+- 典型用途：main 的静态层缓存（网格、母线、符号几何）渲染到离屏纹理，之后每帧采样；需要深度比较的分层场景渲染到带 `depth` 的离屏目标；文字图集由 `Text` 管理，只被采样、不会被渲染。
 
 ### 后端内部
 
-- 单一条内部管线：2D 仿射 + UV + 8 位顶点色 + 单纹理槽 + scissor + 固定混合。没有可编程管线的公开入口。
-- 原生后端用 OpenGL 3.3 core（或 GLES 3.0）经 `glow` 调用；web 后端用 WebGL2 与 GLSL ES 3.0。两条着色器语义相同：位置乘仿射、采样纹理、乘顶点色、按模式混合。
-- WebGL2 上下文用 `alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false` 创建，绘制缓冲色彩空间为 sRGB（`drawingBufferColorSpace = 'srgb'`）；原生关闭 `GL_FRAMEBUFFER_SRGB`、`GL_DITHER` 与默认 framebuffer 的 MSAA。两端混合公式与 8 位量化一致。
-- 每次 `draw` = 设置状态 + 流式上传顶点 + 一次 draw call。`Gfx` 不缓存顶点、不合并批次；main 按 (texture, blend, clip, transform) 分组后才会有少的 draw。
+- 单一条内部管线：4×4 变换 → 裁剪空间 + UV + 8 位顶点色 + 单纹理槽 + scissor + 固定混合 + 可选深度。没有可编程管线的公开入口。
+- 原生后端用 OpenGL 3.3 core（或 GLES 3.0）经 `glow` 调用；web 后端用 WebGL2 与 GLSL ES 3.0。两条着色器语义相同：`gl_Position = u_transform * vec4(pos, 1.0)`（矩阵按列主序上传，不做转置），采样纹理、乘顶点色、按模式混合；深度由 `GL_DEPTH_TEST` + `glDepthFunc(GL_LEQUAL)` + `glDepthMask` 完成，片元着色器不写深度。
+- WebGL2 上下文用 `alpha: false, antialias: false, depth: true, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false` 创建，绘制缓冲色彩空间为 sRGB（`drawingBufferColorSpace = 'srgb'`）；原生 GL 配置要求 24 位深度，关闭 `GL_FRAMEBUFFER_SRGB`、`GL_DITHER` 与默认 framebuffer 的 MSAA。两端的混合公式、深度函数、深度范围与 8 位量化一致。
+- 离屏目标的深度用 `DEPTH_COMPONENT24` 的 renderbuffer 附到 FBO 上，只在 `TextureDesc.depth = true` 时创建；默认目标的深度由窗口系统提供。清颜色与清深度分别按 `glClear` 的位掩码进行。
+- 每次 `draw` = 设置状态 + 流式上传顶点 + 一次 draw call。`Gfx` 不缓存顶点、不合并批次；main 按 (texture, blend, clip, transform, depth) 分组后才会有少的 draw。
 - 顶点暂存缓冲按最大批次增长并复用，稳态不再分配。
 - 纹理创建与上传同步执行，不走 PBO/fence；文字图集的小块更新在 draw 之前按调用顺序生效。
 - 只暴露能力数值（`max_texture_size`），不暴露扩展字符串与驱动信息。
 
 ### 性能与责任划分
 
-- 每次 draw 的固定成本是状态切换与一次上传；draw 数是第一成本，顶点量第二。目标是每帧数百次 draw 以内。
-- 一个四边形 = 2 个三角形 = 6 个顶点 × 20 字节 = 120 字节；万级四边形约 1.2 MB/帧。到十万级就要索引或实例化（见「扩展点」）。
+- 每次 draw 的固定成本是状态切换与一次上传；draw 数是第一成本，顶点量第二。目标是每帧数百次 draw 以内。深度测试与深度写入的开关包含在状态切换里，不额外增加 draw。
+- 一个四边形 = 2 个三角形 = 6 个顶点 × 24 字节 = 144 字节（`pos` 12 + `uv` 8 + 颜色 4）；万级四边形约 1.44 MB/帧。到十万级就要索引或实例化（见「扩展点」）。
+- 深度缓冲每像素 4 字节：1080p 约 8.3 MB。默认目标固定付这份内存；离屏目标只在 `TextureDesc.depth = true` 时付。
 - 合批、静态层缓存、LOD 与调度在 main；字形图集与文字绘制在 `Text`。`Gfx` 只保证「按调用顺序、低成本地执行」。
 - 文字的成本是字形光栅化（首次出现或页淘汰后）、图集上传（只在新字形）与每组 `(图集页, clip)` 一次 draw；`draw_batch` 把大量短标签合批。预热见「文字」。
 - 不做 GPU 计时与 draw call 统计 API；需要时用平台的 GPU 调试器，debug 构建可以在后端内部计数。
 
 ### 为什么不暴露更多
 
-- 不暴露 shader/GLSL：暴露后每个后端都要实现两套 GLSL，main 也得写 GLSL；2D 单管线已覆盖全部需求，换后端（未来的 wgpu/Metal）只需重写内部管线。
+- 不暴露 shader/GLSL：暴露后每个后端都要实现两套 GLSL，main 也得写 GLSL；单管线（4×4 变换 + 纹理 + 顶点色 + 混合 + 可选深度）已覆盖全部需求，换后端（未来的 wgpu/Metal）只需重写内部管线。
 - 不暴露 VBO/VAO：顶点批次是一次性的；句柄化的缓冲会把 main 的批处理与 GPU 生命周期绑在一起，收益在这个规模上为零。
-- 不暴露 framebuffer 句柄：离屏目标就是「带 target 标记的纹理」，没有额外对象。
+- 不暴露 framebuffer 句柄：离屏目标就是「带 target / depth 标记的纹理」，没有额外对象。
 - 文字不进 `Gfx` 的 GL 契约：字体解析、断行与图集是建在 `Gfx` 之上的独立 `Text` 服务，后端只需要 R8 纹理与三角形批次，不需要知道文字。
-- 不做 3D、深度、实例化与计算：不在需求内；需要时按扩展点加，不塞进主接口。
+- 不做可编程管线、实例化、计算与可配置深度状态（深度函数、模板、深度纹理、深度回读）：需要时按扩展点加，不塞进主接口。
+- 3D 只是矩阵：本库提供 4×4 变换与深度测试，但不提供相机、光照、视锥裁剪、3D 图元与模型加载；这些在 main 或扩展点。
 
 ## 文字
 
@@ -335,7 +367,7 @@ main 的输入框、光标、选区与点击命中需要行级布局，`Text` �
 
 ### 绘制
 
-- `draw` / `draw_batch` 把字形转成带 UV 的三角形，用 `Draw { transform: Affine::IDENTITY, texture: Some(图集页), blend: Alpha, clip }` 提交；`draw` 的 `clip` 是 `None`，`draw_batch` 按 `TextRun.clip` 分组。颜色写成顶点色，所以一批里可以混颜色与字号。
+- `draw` / `draw_batch` 把字形转成带 UV 的三角形（`pos.z = 0`），用 `Draw { transform: Mat4x4f::pixel_projection(目标宽, 目标高), texture: Some(图集页), blend: Alpha, depth: DepthMode::Off, clip }` 提交；文字是 2D 覆盖层，不测试也不写深度，与几何的先后由调用顺序决定。`draw` 的 `clip` 是 `None`，`draw_batch` 按 `TextRun.clip` 分组。颜色写成顶点色，所以一批里可以混颜色与字号。需要文字参与 3D 遮挡时，main 先把文字画进带深度的离屏层，再把它作为纹理绘制。
 - `draw_batch` 把多个 run 按 `(图集页, clip)` 合并成每组一次 draw，适合电路标签与表格；同一个 run 的字形可能分布在多页。合并会改变同一批内跨页/跨 clip 的绘制次序，main 不应在同一批里放相互重叠且依赖顺序的文字。
 - 文字在调用处按画家顺序插入；main 先画几何再画文字，或按控件层次交错调用。
 - 字号、行高、位置都是物理像素；main 用 `scale_factor` 换算。
@@ -556,7 +588,7 @@ enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
 |:--|:--:|:--:|
 | 窗口、全屏、标题、光标、DPI | 调用 | 实现 |
 | GPU 管线、纹理上传、呈现 | 提交 `Draw` | 实现 |
-| 2D 图元、合批、静态层缓存、相机、命中测试 | ✅ | ❌ |
+| 图元与顶点生成、合批、静态层缓存、相机、命中测试 | ✅ | ❌ |
 | 文字：字体选择与字节、文本内容、样式、位置、z 序 | ✅ | ❌ |
 | 文字：字体解析、光栅化、图集、断行、对齐、绘制 | ❌ | ✅ |
 | 控件、菜单、对话框、表单、表格、焦点、z 序 | ✅ | ❌ |
@@ -566,11 +598,11 @@ enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
 | 仿真时间与快照 | core / main | 只给墙钟 `dt` |
 | 本地化、主题、无障碍 | ✅ | ❌ |
 
-**文字。** main 负责选择字体、提供字体字节（可子集化）、组织文本与样式、决定位置与 z 序；本库负责解析字体、光栅化字形、维护图集、断行、对齐与提交绘制。字体不经过平台字体 API：web 与原生用同一份纯 Rust 光栅器，字形位图一致。这样 main 不必带字体引擎与图集，文字也与其他 2D 绘制走同一条 GL 管线；代价是本库多一个字体光栅器依赖与图集管理，字体字节的来源（编译进二进制、宿主资源、下载）仍属于 main 的资源管理。
+**文字。** main 负责选择字体、提供字体字节（可子集化）、组织文本与样式、决定位置与 z 序；本库负责解析字体、光栅化字形、维护图集、断行、对齐与提交绘制。字体不经过平台字体 API：web 与原生用同一份纯 Rust 光栅器，字形位图一致。这样 main 不必带字体引擎与图集，文字也与其他绘制走同一条 GL 管线；代价是本库多一个字体光栅器依赖与图集管理，字体字节的来源（编译进二进制、宿主资源、下载）仍属于 main 的资源管理。
 
 **对话框。** main 自己的控件、布局、焦点、模态与弹窗栈；本库没有 `show_dialog`、没有消息框、没有文件选择器。唯一的平台弹窗是输入法候选窗（见「输入」）。这样对话框的排版、动画、快捷键与游戏状态在同一处，不需要跨语言或跨线程同步 UI 状态。
 
-**批处理。** main 的 2D 层负责把几何图元转成三角形、按状态分组、维护静态层缓存；`Gfx` 按调用顺序执行、不重排。文字由 `Text` 按 `(图集页, clip)` 合并，仍在调用点插入。
+**批处理。** main 的几何层负责把几何图元转成三角形、按状态分组、维护静态层缓存；`Gfx` 按调用顺序执行、不重排。文字由 `Text` 按 `(图集页, clip)` 合并，仍在调用点插入。
 
 **仿真。** main 在帧回调里推进 core，把快照转成顶点也在 main；本库不接触 netlist、snapshot 与句柄。
 
@@ -582,7 +614,7 @@ enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
 |:--|:--|
 | 外壳用 HTML + CSS + 前端框架，主视图用 canvas | 页面只保留画布、启动与加载页；游戏内界面由 main 绘制，文字由本库渲染 |
 | 主视图先用 Canvas2D，WebGL2 作为后备 | 统一为 WebGL2 上的 GL 子集；没有 Canvas2D 后端 |
-| 主视图与外壳两套技术 | 一套绘制栈：main 的 2D 层 + 本库的三角形批次与文字渲染 |
+| 主视图与外壳两套技术 | 一套绘制栈：main 的几何层 + 本库的三角形批次与文字渲染 |
 | 中文文本靠 Canvas2D 吃系统字体与 hinting | 文字由本库的纯 Rust 光栅器渲染进 R8 图集；不依赖系统字体，也不需要 Canvas2D |
 | wasm 在 worker 中跑，每帧投递快照 | 本库不提供跨线程；是否用 worker 由 main 决定，ui 始终在窗口线程 |
 | 渲染器把一帧的绘制命令列表暴露出来做快照测试 | 保留：空后端记录每帧的 `Draw` 列表 |
@@ -599,8 +631,8 @@ ccineud-ui/
     platform.rs       Platform、Config、FrameCtx、FrameHandler、Flow、事件队列
     window.rs         Window、Cursor、全屏与 IME 定位
     gfx/
-      mod.rs          Gfx、TextureDesc、Draw、Vertex、Affine、Blend、FrameDesc
-      affine.rs       2D 仿射的最小实现
+      mod.rs          Gfx、TextureDesc、Draw、Vertex、Mat4x4f、Blend、DepthMode、FrameDesc
+      mat.rs          4×4 矩阵、乘法、像素投影
     text/
       mod.rs          Text、TextStyle、TextRun、TextMetrics、TextLayout、LineMetrics、TextError
       font.rs         字体解析、cmap、度量
@@ -640,7 +672,7 @@ web/
 - 窗口与帧：`js_window_set_title(inst, ptr, len)`、`js_window_set_size(inst, w, h)`、`js_window_set_fullscreen(inst, on)`、`js_window_set_cursor(inst, cursor)`、`js_window_set_cursor_visible(inst, visible)`、`js_window_set_ime_active(inst, active, caret_ptr)`；`js_gfx_begin_frame(inst, desc_ptr)`、`js_gfx_end_frame(inst)`、`js_gfx_create_texture(inst, desc_ptr, pixels_ptr, len)`、`js_gfx_write_texture(...)`、`js_gfx_destroy_texture(...)`。签名细节以实现为准，但都必须带 `inst`；完整签名表由 `backend/web` 的 `abi.rs` 与 `web/src/ui/abi.ts` 共同维护。
 - 数据通道：所有 `(指针, 长度)` 对只在本次调用期间有效；TS 每次调用都重新取 `memory.buffer` 的视图（内存增长会让旧视图失效）。顶点与像素数据直接在 wasm 线性内存里读，不先复制到 JS 堆。
 - 内存分配：TS → Rust 的字符串与字节（输入事件、存档结果）通过导出 `ui_alloc(inst, len) -> ptr` / `ui_free(inst, ptr, len)` 写入 wasm 线性内存；也可以使用 Rust 提供的单次调用暂存区（`ui_scratch(inst, len) -> ptr`），指针在本次导入/导出调用期间有效。`ui_storage_result` 在返回前把结果拷进 Rust 的 `Vec<u8>`；TS 随后即可释放。Rust → TS 的数据（`Draw` 顶点、纹理像素、PCM）仍只在调用期间有效。
-- 绘制：Rust 侧每次 `draw` 调一次 `js_gfx_draw(inst, ...)`，参数是状态与顶点区间的 `(ptr, count)`；TS 用 `Float32Array` / `Uint8Array` 视图读取后调 WebGL2。纹理创建与更新同理。
+- 绘制：Rust 侧每次 `draw` 调一次 `js_gfx_draw(inst, ...)`，参数是状态（含 16 个 `f32` 的变换矩阵与深度模式）与顶点区间的 `(ptr, count)`；TS 用 `Float32Array` / `Uint8Array` 视图读取后调 WebGL2。纹理创建与更新同理。
 - 文字：字体字节由 main 传进 wasm，本库在 wasm 内光栅化字形，并用同一套 `js_gfx_*` 上传 `R8` 图集；TS 不参与文字光栅化，也不使用 Canvas2D 文本。
 - 输入：TS 在 DOM 事件里立即调 `ui_push_*(inst, ...)`，Rust 按到达顺序入队；字符串以 UTF-8 指针加长度传入。rAF 每次调 `ui_frame(inst, timestamp_ms)`，Rust 侧跑一帧。
 - 运行状态：TS 保存 `js_attach(inst)` 交出的指针，每次帧回调把它传回来；`Flow::Exit` 后 TS 停掉 rAF 并调用 `ui_destroy(inst)` 释放状态，之后忽略所有 DOM 与 IDB 回调。已发起给 IndexedDB 的事务不因状态销毁而取消（字节在提交时已拷进 JS 堆）。
@@ -676,12 +708,13 @@ impl Headless {
 - **依赖边界**：`ccineud-ui` 不依赖 `ccineud-core` 与 `ccineud-main`；公开 API 不出现平台类型；main 只经公开 API。
 - **API 面**：公开类型里没有控件、界面布局、对话框、菜单、文件选择器；文字只有 `Text` / `TextStyle` / `TextRun` / `TextLayout` 这类渲染原语（排版查询是只读的），没有输入框、编辑、选区与控件焦点；`FrameHandler` 只有一个方法。
 - **无生命周期**：除 `FrameHandler::frame` 外没有回调；输入事件只经 `FrameCtx.events`、存档完成只经 `FrameCtx.storage_events` 拉取，都在帧后清空；没有 start/stop/resume/pause 事件。
-- **帧**：`begin_frame` 与 `end_frame` 配对；`draw` 只在帧内；一帧最多一次默认目标且必须是最后一次；同一帧不得采样正在渲染的目标；离屏目标尺寸等于目标纹理尺寸且其 `TextureDesc.target = true`；默认目标的 `clear` 必须是 `Some`。
-- **坐标**：全部事件、裁剪与默认目标尺寸用物理像素、y 向下；`Window::size()` 等于默认目标尺寸；`scale_factor` 与后缓冲尺寸一致。
-- **顺序**：`Gfx` 的调用顺序等于绘制顺序，不合批、不重排；`Text::draw_batch` 只在一次调用内按 `(图集页, clip)` 合并字形，不跨调用重排。
-- **纹理**：`TextureId` 有明确生命周期；写越界、格式不符与未初始化目标返回错误；上下文丢失后全部失效；`R8` 与 `Rgba8` 的采样语义与本文一致。
-- **颜色与混合**：各后端公式、sRGB 状态与 dither/MSAA 设置一致；同一 `Draw` 列表在原生与 web 上得到同一画面（截图比对允许 ≤1 LSB 的颜色误差）。
-- **文字**：`Text` 建在 `Gfx` 之上，`Gfx` 没有字体 / 文字 API；图集是 `R8`，文字一律 `Blend::Alpha` + 顶点色；字形上传在引用它的 `draw` 之前；`measure` / `layout` / `caret_rect` / `hit_test` 不产生纹理与绘制，且与 `draw` 使用同一套断行与取整规则；同一字体字节加同一取整字号在各平台得到同一字形位图；缺字回退 `.notdef`，不 panic；图集淘汰延后到本次 `draw` / `draw_batch` 提交之后，批内可临时超页但同一批已引用的页不回收；CPU 位图缓存有上限，淘汰后可从字体字节重光栅化；上下文丢失后按 `Gfx` 代计数自动重建，不留失效 `TextureId`。
+- **帧**：`begin_frame` 与 `end_frame` 配对；`draw` 只在帧内；一帧最多一次默认目标且必须是最后一次；同一帧不得采样正在渲染的目标；离屏目标尺寸等于目标纹理尺寸且其 `TextureDesc.target = true`；默认目标的 `clear` 必须是 `Some`；使用深度测试的默认目标 pass 必须给 `clear_depth`。
+- **坐标**：全部事件、裁剪与默认目标尺寸用物理像素、y 向下；`Window::size()` 等于默认目标尺寸；`scale_factor` 与后缓冲尺寸一致；`Mat4x4f::pixel_projection(w, h)` 与后端的视口变换一致（像素 `(0, 0)` 在左上，`z ∈ [0, 1]` 即窗口深度）。
+- **顺序**：`Gfx` 的调用顺序等于绘制顺序，不合批、不重排；深度测试开启时遮挡由深度决定，但混合仍按提交顺序；`Text::draw_batch` 只在一次调用内按 `(图集页, clip)` 合并字形，不跨调用重排。
+- **深度**：深度缓冲只存在于默认目标与 `TextureDesc.depth = true` 的离屏目标上，尺寸与颜色一致、随目标销毁；深度函数固定 `LessEqual`，`Off` / `Test` / `TestWrite` 与 `glDepthMask` 的组合一致；无深度目标上的深度操作在 debug 断言、release 返回 `InvalidTarget`。
+- **纹理**：`TextureId` 有明确生命周期；写越界、格式不符与未初始化目标返回错误；上下文丢失后全部失效；`R8` 与 `Rgba8` 的采样语义与本文一致；离屏目标的深度附件随 `target + depth` 创建与销毁。
+- **颜色与混合**：各后端公式、sRGB 状态、深度函数与深度范围、dither/MSAA 设置一致；同一 `Draw` 列表在原生与 web 上得到同一画面（截图比对允许 ≤1 LSB 的颜色误差）。
+- **文字**：`Text` 建在 `Gfx` 之上，`Gfx` 没有字体 / 文字 API；图集是 `R8`，文字一律 `Blend::Alpha` + 顶点色 + `DepthMode::Off`；字形上传在引用它的 `draw` 之前；`measure` / `layout` / `caret_rect` / `hit_test` 不产生纹理与绘制，且与 `draw` 使用同一套断行与取整规则；同一字体字节加同一取整字号在各平台得到同一字形位图；缺字回退 `.notdef`，不 panic；图集淘汰延后到本次 `draw` / `draw_batch` 提交之后，批内可临时超页但同一批已引用的页不回收；CPU 位图缓存有上限，淘汰后可从字体字节重光栅化；上下文丢失后按 `Gfx` 代计数自动重建，不留失效 `TextureId`。
 - **输入**：每帧一次、按序、不丢；resize 在帧前生效；`Event::Text` 仅在文本输入激活时发；指针捕获与释放正确；多指 `id` 稳定。
 - **IME**：组合串与光标下标正确；关闭后不再发 `Event::Text` 与 `Event::Ime`；候选窗位置随 `caret`。
 - **音频**：`push` 记账正确（返回写入帧数，不越界）；欠载静音；暂停与静音后端不阻塞；音频线程不回调、不碰 main 状态。
@@ -699,6 +732,7 @@ impl Headless {
 
 - **新后端**：实现同一组服务即可（wgpu、Metal、Direct3D、EGL/ANGLE、移动端、主机）。公开契约与 GL 解耦，后端可以换实现方式。
 - **索引与实例化**：`Draw` 增加索引或 `DrawInstanced`，现有的无索引批次接口不变。
+- **深度扩展**：可配置深度函数、模板测试、深度纹理与回读、MSAA 目标、子视口与多视口。
 - **更多纹理格式**：sRGB、RGBA4444、A8、mipmap、压缩纹理。
 - **文字能力**：字体回退链、复杂文种 shaping（阿拉伯文、天城文等）、双向文本、竖排与旋转、富文本 span、下划线 / 删除线、subpixel 定位、hinting、SDF/MSDF、可变字体、系统字体后端。
 - **剪贴板、文件选择器、通知**：作为独立平台服务加，不混进窗口与绘制。
