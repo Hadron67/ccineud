@@ -38,11 +38,11 @@ cargo clippy -p ccineud-core --all-targets
 
 **2026-11-30 修复轮**：`doc/issues.md` 里的 CORE-002~011、015、017、018 与 TEST/DOC 项已修（VSC 符号约定统一、LCC 无功符号、互感磁通列、编号版本校验、Newton 全局判据与条数校验、`check_with`、计划边越界、存档调度/告警、按端子搬运组电流、参数元数据驱动校验、快照标脏、`reset` 事务性）。CORE-012/013/014/016 复核为架构/性能项，连同 CORE-014 的分配断言留待后续；存档格式升到 v3，新增诊断码 `ElementContractViolation`。
 
-**2026-11-30 后续轮**：CORE-012 已修——`dirty` 改为按 `(簇, 通道)` 的 `Dirty` 表（结构级为全局标记），编辑、事件与 ω 更新都累计，`finish_edits` 消费结构级、`ensure_numeric` 只重建表里的数值块；见 `doc/issues.md` CORE-012。
+**2026-11-30 后续轮**：CORE-012 已修——`dirty` 改为按 `(簇, 通道)` 的 `Dirty` 表（结构级为全局标记），编辑、事件与 ω 更新都累计，`finish_edits` 消费结构级、`ensure_numeric` 只重建表里的数值块；见 `doc/issues-archived.md` CORE-012。
 
 **2026-12-01**：CORE-013 部分修复——结构级重建复用未变簇的符号分解（`Cluster.symbolic` 按所有权转移复用，`PendingCompiled` 在校验后搬移，不含智能指针；新增 `compile::compile_reusing`，`finish_edits` 与结构级事件接入）；数值 LU 与 `H_y` 仍随 `Numeric` 整份重做，见 `doc/issues.md` CORE-013。
 
-**2026-12-01 后续**：CORE-014 已修——`InterfaceWorkspace` 预分配 Jacobian/RHS/`H_y` 块与中间矩阵、`DenseLu` 复用缓冲（`Mat::resize_zeroed`、`mul_add_into`、`DenseLu::refactor`/`solve_with`），`Controller` 不再每步收集/排序步长表，`advance`/`step` 内部改用 `state_ref()`；新增 `tests/alloc_hot_path.rs`（release）断言预热后连续推进零分配。符号/数值 LU 的嵌套 `Vec` 结构复制分配另记为 CORE-019，用 `tests/alloc_profile.rs` 量化。详见 `doc/issues.md`。
+**2026-12-01 后续**：CORE-014 已修——`InterfaceWorkspace` 预分配 Jacobian/RHS/`H_y` 块与中间矩阵、`DenseLu` 复用缓冲（`Mat::resize_zeroed`、`mul_add_into`、`DenseLu::refactor`/`solve_with`），`Controller` 不再每步收集/排序步长表，`advance`/`step` 内部改用 `state_ref()`；新增 `tests/alloc_hot_path.rs`（release）断言预热后连续推进零分配。符号/数值 LU 的嵌套 `Vec` 结构复制分配另记为 CORE-019，用 `tests/alloc_profile.rs` 量化。详见 `doc/issues-archived.md`。
 
 ## 停止点摘要（2026-11-29，第二轮）
 

@@ -1051,7 +1051,7 @@ core/
 | `tests/elements.rs` | 每个内置变体的端到端行为 |
 | `tests/circuits.rs` | 真实电路：输配电链、换流器、解列孤岛 |
 | `tests/regression.rs` | 电阻网（均匀与随机阻值）与独立稠密节点参考比对、零阻抗、互感网络、规模冒烟 |
-| `tests/alloc_profile.rs` | 符号/数值 LU 的分配剖析：量化重建期结构复制的次数，并断言 `factor`/`clone` 的分配数是常数（列结构为扁平缓冲，见 `issues.md` CORE-019）；不是热路径断言 |
+| `tests/alloc_profile.rs` | 符号/数值 LU 的分配剖析：量化重建期结构复制的次数，并断言 `factor`/`clone` 的分配数是常数（列结构为扁平缓冲，见 `issues-archived.md` CORE-019）；不是热路径断言 |
 | `tests/alloc_hot_path.rs` | 热路径零分配：预热后连续 `World::step` 断言 0 次分配（release；debug 下跳过，因为 debug 的 KCL 检查自身分配） |
 
 ### 参考频率与相位
@@ -1102,7 +1102,7 @@ core/
 - `Dynamic` 元件的 World 级行为（转发、事件替换、快照列）目前只有单元级覆盖。
 - 逐块 KCL 断言只在 debug 构建里做（见「不变量与测试」），release 由集成测试的参考解与功率平衡覆盖。
 - $n=1$ 与 $n=3$ 的轨迹逐位一致、统一前后逐位一致、$H_y$ 的复源+复测量与复数域参考比对目前没有独立用例；$H_y$ 由元件级中心差分 Jacobian 与 VSC/LCC 的 Newton 收敛用例间接覆盖。
-- 结构级重建已复用未变簇的符号分解（单测用「旧产物被搬空 + `symbolic_reuses` 计数」与「与重新分析逐字段相同」核对），但数值 LU 与 $H_y$ 仍随 `Numeric` 整份重做，按块重建数值分解尚未实现，见 `issues.md` CORE-013；界面 Newton 的热路径零分配已由 `tests/alloc_hot_path.rs` 覆盖（见 CORE-014）；符号/数值 LU 的列结构已改为扁平缓冲，重建期的结构复制是常数次大块拷贝（见 CORE-019）。
+- 结构级重建已复用未变簇的符号分解（单测用「旧产物被搬空 + `symbolic_reuses` 计数」与「与重新分析逐字段相同」核对），但数值 LU 与 $H_y$ 仍随 `Numeric` 整份重做，按块重建数值分解尚未实现，见 `issues.md` CORE-013；界面 Newton 的热路径零分配已由 `tests/alloc_hot_path.rs` 覆盖（见 `issues-archived.md` CORE-014）；符号/数值 LU 的列结构已改为扁平缓冲，重建期的结构复制是常数次大块拷贝（见 `issues-archived.md` CORE-019）。
 
 ## 扩展点
 
