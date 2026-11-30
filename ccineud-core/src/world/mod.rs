@@ -3,21 +3,21 @@
 //! It owns the netlist, the configuration, the event table and the three
 //! products (`Compiled`, `Numeric`, `State`), and exposes the lifecycle,
 //! editing, advancing and snapshot entry points. Rebuild and invalidation
-//! decisions are made automatically from the accumulated [`DirtyLevel`]; the
-//! caller never declares them.
+//! decisions are made automatically from the accumulated per-block
+//! [`DirtyLevel`] record; the caller never declares them.
 
 pub mod advance;
 pub mod archive;
+mod dirty;
 pub mod edit;
 #[cfg(test)]
 mod invariants;
-
-use std::collections::BTreeSet;
 
 pub use advance::{Event, StepReport};
 pub use archive::StateBlob;
 pub use edit::EditReport;
 
+use self::dirty::Dirty;
 use crate::compile::{self, Compiled, Layout};
 use crate::config::Config;
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
@@ -27,7 +27,8 @@ use crate::run::{RunWorkspace, State};
 use crate::snapshot::Snapshot;
 use crate::solve::{BuildCtx, Numeric};
 
-/// Failure level accumulated by editing, ordered so that `max` is the join.
+/// Failure level accumulated by edits, events and the frequency update,
+/// ordered so that `max` is the join.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum DirtyLevel {
     /// Nothing needs to be redone.
@@ -74,7 +75,7 @@ pub struct StateInfo {
     pub phi: f64,
     /// Structural version.
     pub topo_epoch: u32,
-    /// Accumulated dirty level.
+    /// Accumulated dirty level (the maximum over the blocks).
     pub dirty: DirtyLevel,
     /// Whether edits are waiting for `finish_edits`.
     pub edits_pending: bool,
@@ -112,7 +113,8 @@ pub struct World {
     events: Vec<Event>,
     topo_epoch: u32,
     numbering_version: u32,
-    dirty: DirtyLevel,
+    /// Invalidation accumulated by edits, events and the frequency update.
+    dirty: Dirty,
     edits_pending: bool,
     compiled: Compiled,
     numeric: Option<Numeric>,
@@ -120,10 +122,6 @@ pub struct World {
     workspace: RunWorkspace,
     snapshot: Snapshot,
     snapshot_dirty: bool,
-    /// Blocks whose numeric coefficients are stale (numeric-level edits).
-    numeric_dirty: BTreeSet<(u32, crate::model::Channel)>,
-    /// Elements waiting for a numeric-level commit.
-    numeric_edits: Vec<ElementId>,
     next_omega_update: f64,
     implicit_until: f64,
     pending_warnings: Diagnostics,
@@ -154,13 +152,11 @@ impl World {
             events: Vec::new(),
             topo_epoch: 0,
             numbering_version: 0,
-            dirty: DirtyLevel::None,
+            dirty: Dirty::default(),
             edits_pending: false,
             workspace: RunWorkspace::new(&compiled),
             snapshot: Snapshot::new(&compiled),
             snapshot_dirty: true,
-            numeric_dirty: BTreeSet::new(),
-            numeric_edits: Vec::new(),
             next_omega_update: config.omega_update_interval,
             implicit_until: 0.0,
             numeric: None,
@@ -225,14 +221,12 @@ impl World {
         self.events.clear();
         self.topo_epoch = self.topo_epoch.wrapping_add(1);
         self.numbering_version = version;
-        self.dirty = DirtyLevel::None;
+        self.dirty.clear();
         self.edits_pending = false;
         self.workspace = RunWorkspace::new(&compiled);
         self.snapshot = Snapshot::new(&compiled);
         self.snapshot_dirty = true;
         self.numeric = None;
-        self.numeric_dirty.clear();
-        self.numeric_edits.clear();
         self.state = state;
         self.compiled = compiled;
         self.implicit_until = self.state.t;
@@ -276,8 +270,7 @@ impl World {
         self.events.clear();
         self.state.event_cursor = 0;
         self.numeric = None;
-        self.numeric_dirty.clear();
-        self.numeric_edits.clear();
+        self.dirty.clear();
         self.snapshot_dirty = true;
         self.implicit_until = self.state.t;
         self.next_omega_update = self.state.t + self.config.omega_update_interval;
@@ -314,7 +307,7 @@ impl World {
             omega: self.state.omega,
             phi: self.state.phi,
             topo_epoch: self.topo_epoch,
-            dirty: self.dirty,
+            dirty: self.dirty.level(),
             edits_pending: self.edits_pending,
             step_count: self.state.step_count,
             rejected_steps: self.state.rejected_steps,
@@ -383,9 +376,54 @@ impl World {
         }
     }
 
-    pub(crate) fn mark_dirty(&mut self, level: DirtyLevel) {
-        self.dirty = self.dirty.max(level);
+    /// Accumulates one graded edit and arms the edit gate.
+    ///
+    /// A structural change invalidates the whole compilation; a numeric or
+    /// right-hand-side change is recorded on the blocks of the edited
+    /// element's cluster.
+    pub(crate) fn mark_edit(&mut self, element: Option<ElementId>, level: DirtyLevel) {
         self.edits_pending = true;
+        match level {
+            DirtyLevel::Structure => self.dirty.mark_structure(),
+            DirtyLevel::Numeric | DirtyLevel::Rhs => {
+                if let Some(element) = element {
+                    self.mark_element_dirty(element, level);
+                }
+            }
+            DirtyLevel::None => {}
+        }
+    }
+
+    /// Joins `level` into the blocks of one element's cluster.
+    ///
+    /// The level is recorded even when a block is skipped: the report still
+    /// describes the edit, while `ensure_numeric` rebuilds only live blocks.
+    /// Also used for events, which invalidate without arming the edit gate.
+    fn mark_element_dirty(&mut self, element: ElementId, level: DirtyLevel) {
+        let Some(cluster) = self
+            .compiled
+            .element(element)
+            .and_then(|compiled| compiled.cluster)
+        else {
+            return;
+        };
+        for channel in crate::model::Channel::ALL {
+            self.dirty.join(cluster, channel, level);
+        }
+    }
+
+    /// Marks every live AC block numeric-stale; a frequency change only
+    /// affects the AC coefficients.
+    pub(crate) fn mark_omega_dirty(&mut self) {
+        for (cluster_index, cluster) in self.compiled.clusters.iter().enumerate() {
+            if cluster.blocks[crate::model::Channel::Ac.index()].is_some() {
+                self.dirty.join(
+                    cluster_index as u32,
+                    crate::model::Channel::Ac,
+                    DirtyLevel::Numeric,
+                );
+            }
+        }
     }
 
     pub(crate) fn config_ref(&self) -> &Config {
@@ -423,8 +461,7 @@ impl World {
                 build,
                 self.config.h_mode,
             )?);
-            self.numeric_dirty.clear();
-            self.numeric_edits.clear();
+            self.dirty.clear();
             return Ok(());
         }
         let needs_full = {
@@ -438,27 +475,34 @@ impl World {
                 build,
                 self.config.h_mode,
             )?);
-            self.numeric_dirty.clear();
-            self.numeric_edits.clear();
+            self.dirty.clear();
             return Ok(());
         }
-        // An omega change only redoes the AC blocks.
+        // Edits are gated and structural events recompile before returning, so
+        // a structural invalidation must never reach this point.
+        debug_assert!(
+            !self.dirty.is_structure(),
+            "a structural rebuild must run before the numeric one"
+        );
+        // An omega change only redoes the AC blocks; note it before taking the
+        // queued blocks so both sources land in one rebuild.
         let omega_changed = self
             .numeric
             .as_ref()
             .is_some_and(|numeric| numeric.omega != build.omega);
         if omega_changed {
-            for (cluster_index, cluster) in self.compiled.clusters.iter().enumerate() {
-                if cluster.blocks[crate::model::Channel::Ac.index()].is_some() {
-                    self.numeric_dirty
-                        .insert((cluster_index as u32, crate::model::Channel::Ac));
-                }
-            }
+            self.mark_omega_dirty();
         }
-        if !self.numeric_dirty.is_empty() {
-            let blocks = core::mem::take(&mut self.numeric_dirty);
+        // A skipped block has nothing to rebuild; its entry is just consumed.
+        let live: std::collections::BTreeSet<(u32, crate::model::Channel)> = self
+            .dirty
+            .take_numeric()
+            .into_iter()
+            .filter(|&(cluster, channel)| self.compiled.block(cluster, channel).is_some())
+            .collect();
+        if !live.is_empty() {
             let numeric = self.numeric.as_mut().expect("checked");
-            numeric.rebuild_blocks(&self.compiled, &self.netlist, build, &blocks)?;
+            numeric.rebuild_blocks(&self.compiled, &self.netlist, build, &live)?;
             self.state.refactorizations += 1;
         }
         if let Some(numeric) = self.numeric.as_mut() {
@@ -467,32 +511,14 @@ impl World {
         Ok(())
     }
 
-    /// Marks the blocks of one element as numeric-stale.
-    pub(crate) fn mark_element_numeric(&mut self, element: ElementId) {
-        let Some(compiled_element) = self.compiled.element(element) else {
-            return;
-        };
-        let Some(cluster) = compiled_element.cluster else {
-            return;
-        };
-        for channel in crate::model::Channel::iter() {
-            if self.compiled.block(cluster, channel).is_some() {
-                self.numeric_dirty.insert((cluster, channel));
-            }
-        }
+    /// Drops the entries after a full rebuild.
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty.clear();
     }
 
-    /// Clears the pending numeric-edit bookkeeping after a commit.
-    pub(crate) fn clear_numeric_dirty_edits(&mut self) {
-        self.numeric_edits.clear();
-    }
-
-    pub(crate) fn push_numeric_edit(&mut self, element: ElementId) {
-        self.numeric_edits.push(element);
-    }
-
-    pub(crate) fn take_numeric_edits(&mut self) -> Vec<ElementId> {
-        core::mem::take(&mut self.numeric_edits)
+    /// Drops the right-hand-side entries, which need no rebuild.
+    pub(crate) fn clear_rhs_dirty(&mut self) {
+        self.dirty.clear_rhs();
     }
 
     pub(crate) fn events_ref(&self) -> &[Event] {
@@ -554,8 +580,7 @@ impl World {
         self.snapshot = Snapshot::new(&self.compiled);
         self.snapshot_dirty = true;
         self.numeric = None;
-        self.numeric_dirty.clear();
-        self.numeric_edits.clear();
+        self.dirty.clear();
     }
 
     pub(crate) fn set_compiled(&mut self, compiled: Compiled) {
@@ -570,12 +595,8 @@ impl World {
         self.numbering_version
     }
 
-    pub(crate) fn set_dirty(&mut self, level: DirtyLevel) {
-        self.dirty = level;
-    }
-
     pub(crate) fn dirty_level(&self) -> DirtyLevel {
-        self.dirty
+        self.dirty.level()
     }
 
     pub(crate) fn set_edits_pending(&mut self, pending: bool) {
@@ -1327,6 +1348,15 @@ mod tests {
         world
             .modify_element(r1, ElementData::resistor(3.0))
             .expect("numeric edit");
+        assert_eq!(
+            world.dirty.block(0, crate::model::Channel::Dc),
+            DirtyLevel::Numeric,
+            "only the edited cluster's block is queued"
+        );
+        assert_eq!(
+            world.dirty.block(1, crate::model::Channel::Dc),
+            DirtyLevel::None
+        );
         let report = world.finish_edits().expect("commits");
         assert_eq!(report.level, DirtyLevel::Numeric);
         world.advance_for(0.1).expect("second step");
@@ -1336,6 +1366,70 @@ mod tests {
         assert_eq!(untouched_before, untouched_after);
         assert_eq!(numeric.clusters[1].rebuilds, untouched_rebuilds);
         assert!(numeric.clusters[0].rebuilds[0] > 1);
+        assert!(world.dirty.is_empty(), "the step consumes the record");
+    }
+
+    #[test]
+    fn edits_are_recorded_on_the_affected_blocks() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        let resistor = crate::ids::ElementId::new(1);
+        world
+            .modify_element(resistor, ElementData::resistor(2.0))
+            .unwrap();
+        assert_eq!(
+            world.dirty.block(0, crate::model::Channel::Dc),
+            DirtyLevel::Numeric,
+            "the resistor's cluster must be queued"
+        );
+        assert_eq!(
+            world.dirty.block(0, crate::model::Channel::Ac),
+            DirtyLevel::Numeric,
+            "the level is recorded per block even when a block is skipped"
+        );
+        assert_eq!(world.state().dirty, DirtyLevel::Numeric);
+
+        let report = world.finish_edits().unwrap();
+        assert_eq!(report.level, DirtyLevel::Numeric);
+        assert_eq!(
+            world.state().dirty,
+            DirtyLevel::Numeric,
+            "the numeric invalidation stays queued until the next step"
+        );
+        assert!(!world.state().edits_pending);
+
+        world.advance_for(0.1).unwrap();
+        assert_eq!(world.state().dirty, DirtyLevel::None);
+    }
+
+    #[test]
+    fn events_are_recorded_on_the_element_blocks() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        let resistor = crate::ids::ElementId::new(1);
+        world
+            .set_events(vec![Event {
+                time: 0.0,
+                element: resistor,
+                data: ElementData::resistor(2.0),
+            }])
+            .unwrap();
+        let report = world.step().expect("applies the event");
+        assert_eq!(report.events_applied, 1);
+        assert!(
+            !world.state().edits_pending,
+            "an event is not a pending edit"
+        );
+        assert_eq!(
+            world.dirty.block(0, crate::model::Channel::Dc),
+            DirtyLevel::Numeric,
+            "the event's numeric change must be queued on its block"
+        );
+        assert_eq!(world.state().dirty, DirtyLevel::Numeric);
+
+        world.step().expect("rebuilds the block");
+        assert_eq!(world.state().dirty, DirtyLevel::None);
+        assert!(world.dirty.is_empty());
     }
 
     #[test]

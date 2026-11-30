@@ -323,6 +323,48 @@ fn omega_update_rebuilds_only_the_ac_block() {
     assert!(world.state.refactorizations > refactorizations_before);
 }
 
+/// An `omega` update records only the AC blocks; the next numeric build
+/// consumes exactly those entries.
+#[test]
+fn the_frequency_update_records_the_ac_blocks() {
+    let (netlist, generator) = generator_circuit(OMEGA_50);
+    let mut config = test_config();
+    // The machine spins at the rated frequency while the reference starts near
+    // standstill, so the first real update changes `omega`.
+    config.omega_ref = 1.0;
+    // Keep the DC block alive so the test can tell the channels apart.
+    config.init = InitialPlan {
+        channels: [true, false],
+        values: vec![crate::config::InitialValue {
+            channel: None,
+            target: crate::config::InitTarget::Element(generator),
+            segment: crate::config::Segment::InterfaceUnknown,
+            index: 1,
+            value: OMEGA_50,
+        }],
+    };
+    let mut world = World::new(config);
+    world.load(netlist).expect("loads");
+    world.advance_for(2e-3).expect("lets the envelope turn");
+    let mut warnings = Diagnostics::new();
+    world.update_omega(&mut warnings);
+    assert!(
+        world.state().omega > 1.0 && world.state().omega.is_finite(),
+        "the generator reports a frequency: {warnings:?}"
+    );
+    assert_eq!(
+        world.dirty.block(0, Channel::Ac),
+        DirtyLevel::Numeric,
+        "the AC block must be queued for a numeric rebuild"
+    );
+    assert_eq!(world.dirty.block(0, Channel::Dc), DirtyLevel::None);
+    world.ensure_numeric().expect("rebuilds");
+    assert!(
+        world.dirty.is_empty(),
+        "the numeric build must consume the record"
+    );
+}
+
 /// A structural edit carries the interface unknowns and the extra unknowns
 /// (the transformer flux state) to the new numbering.
 #[test]

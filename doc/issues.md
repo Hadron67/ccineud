@@ -26,7 +26,7 @@
 | CORE-009 | P1 | 计划项/电压定义边越界被静默 `Dropped` | fixed |
 | CORE-010 | P1 | `import_state` 丢失 ω 更新/隐式欧拉调度与 `warnings` | fixed |
 | CORE-011 | P1 | 组电流状态搬运按偏移且未取 `min`，非语义键 | fixed |
-| CORE-012 | P2 | `Dirty` 是标量，不是文档要求的按块等级；事件/ω 不累计 | deferred |
+| CORE-012 | P2 | `Dirty` 是标量，不是文档要求的按块等级；事件/ω 不累计 | fixed |
 | CORE-013 | P2 | 结构级重建全量丢弃 `Numeric`，无按块细化与符号分解复用 | deferred |
 | CORE-014 | P2 | 界面 Newton 组装每轮分配内存，违反热路径零分配 | deferred |
 | CORE-015 | P2 | 参数元数据不驱动校验，与 `param_codes` 两套真值 | fixed |
@@ -360,9 +360,22 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 - 把 `dirty` 改成按 `(cluster, channel)` 的等级表，`join` 取最大值；`apply_event`/`update_omega` 也累加；`EditReport.level` 仍取最大值。
 
-**评估（2026-11-30，本轮未做）**
+**状态**：已修复（2026-11-30）。
 
-这是失效模型的数据结构改动：`World.dirty`、`StateInfo.dirty`、`EditReport` 的语义、事件与 `omega` 更新的累计点都要一起动，并牵动 `invariants` 里的分级用例；不属于「局部小缺陷」。`ccineud-core.md` 与本文件已改成与当前实现一致的描述（累计标量 + 按 `(簇, 通道)` 的数值脏块表），按块等级表作为后续项保留。
+**修复**
+
+- `World.dirty` 改为 `world::dirty::Dirty`：结构级是一个全局标记（整份 `Compiled` 失效，块级明细没有意义），其余等级按 `(簇, 通道)` 存 `DirtyLevel`，同一块 `join` 取最大值；`DirtyLevel` 的偏序与 `Display` 不变。
+- 编辑方法经 `mark_edit` 记账：结构级置全局标记，数值/右端级按元件所在的簇落到两个通道上；跳空块也记（`EditReport` 仍反映编辑判定），`ensure_numeric` 只重建实际存在的块。`modify_element` 在编辑当下就记账，删除了 `numeric_dirty`/`numeric_edits` 两套重复记账。
+- 事件在 `apply_event` 里按同一分级落块，不再只处理数值级；`update_omega` 按 `Dirty` 表标所有交流块。两者都不触碰编辑门禁（`edits_pending`）。
+- 消费点：`finish_edits` 消费结构级（重编译后清空），数值级留在表里由 `ensure_numeric` 在下一步开头按 `rebuild_blocks` 重建并清掉；右端级在提交时或下一次数值构建时直接丢弃。`EditReport.level` 仍是表内最大值；`StateInfo.dirty` 也是最大值，但现在能反映事件/ω 引起的失效。
+
+**验收测试**
+
+- `world/dirty.rs` 单测：同一块 `join` 取最大值、结构级覆盖所有块、`clear_rhs`/`take_numeric` 的取舍。
+- `world/mod.rs::edits_are_recorded_on_the_affected_blocks`：数值级编辑只落在元件的簇上；提交后仍标待重分解，下一步消费后归零。
+- `world/mod.rs::events_are_recorded_on_the_element_blocks`：事件按同一规则落块且不置 `edits_pending`，下一步消费。
+- `world/mod.rs::numeric_edit_only_rebuilds_the_affected_cluster`：两个独立簇，只有被编辑的块被记录/重建，另一个簇的 `K` 与重建计数逐位不变。
+- `world/invariants.rs::the_frequency_update_records_the_ac_blocks`：频率更新只标交流块，下一次数值构建清空记录。
 
 ---
 
@@ -567,6 +580,8 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 本轮按「先修不影响架构的项」处理：CORE-002~011、015、017、018 与其测试/文档项已修；CORE-012/013/014/016 经复核确实属于失效模型、按块重建、热路径分配与编译编号的重排，单列「评估」保留。存档格式因此升到 `FORMAT_VERSION = 3`（pre-alpha，不保留旧 blob 兼容），诊断码新增 `Code::ElementContractViolation = 46`。
 
+**2026-11-30 后续轮**：CORE-012 按「修复方向」落地（按 `(簇, 通道)` 的 `Dirty` 表，编辑/事件/ω 累计），详见该节的「修复」与 `ccineud-core.md` 的「失效与重建」「编辑」。
+
 - **CORE-002**：统一采用 `simulation.md` 的约定（`P` = 从交流侧吸收，`z_dc` = 注入直流网络）。`vsc_plan` 的直流行改成 `i_dc = -z_dc`（源列系数 `-1`），电压环误差改成 `u_ref - u_dc` 并同步 `dfdy` 符号。测试：整流站用 `Udc²/R` 与电网支路电流核对 `P` 并覆盖无功；新增逆变方向（直流源高于参考）与含 `P_loss` 的两个用例，断言 `P + Udc·Id + P_loss = 0`。
 - **CORE-003**：`OutputCtx` 增加 `channel`；互感网络的 `Flux` 列改为复列（两槽），`mutual_outputs` 在交流通道按 `2·ports + 2k` 取复状态、直流通道补零。测试：内部单测核对两通道取槽，集成测试核对 `flux = A·i` 且不等于组电流。
 - **CORE-004**：`Q_ac = -|U_d I_d| tanφ`（含导数按 `sign(U_d I_d)` 处理），快照列同步。测试：逆变侧断言 `Q_ac < 0`、等于 `-|Ud Id| tanγ`，并用电网支路电流独立核对 `P_ac/Q_ac`；整流侧同样核对。
@@ -577,6 +592,7 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 - **CORE-009**：电压定义边的端点下标越界在 `check_plan_terms` 报 `PlanSlotOutOfRange`；`resolve_term` 对越界行/列加 `debug_assert!`，`Dropped` 只剩「参考节点系数为零」。测试：故意返回越界端子与越界边的 `Dynamic` 元件必须报诊断。
 - **CORE-010**：存档（v3）纳入 `next_omega_update`、`implicit_until` 与 `State.warnings`；`Code` 增加 `as_u16`/`from_u16` 与全枚举往返测试。测试：导出后导入的调度、告警与快照逐项一致；事件后位于隐式欧拉窗口内时，续跑与不中断推进逐位一致。
 - **CORE-011**：结构级状态搬运按 `terminal_current_local` 把组电流映射到相同端子（不再按偏移），额外未知量仍按段内序号取 `min`。测试：交换两个连接组的声明顺序并强制重编译后，端子 0 与端子 2 的电流不变。
+- **CORE-012**：`World.dirty` 改成按 `(簇, 通道)` 的 `Dirty` 表（结构级为全局标记）；编辑、事件与 ω 更新都累计，`finish_edits` 消费结构级、`ensure_numeric` 按表只重建数值块并清掉记录；删除 `numeric_dirty`/`numeric_edits` 的重复记账。测试见该节的验收测试。
 - **CORE-015**：`ElementOp` 增加默认空实现的 `parameter_values`；`ParamValue` 与声明里的 `ParamMeta` 成为唯一真值，`check` 按声明校验有限性与上下界；VSC/LCC 补齐参数声明，`param_codes` 只保留矩阵维数、容量与跨参数关系。测试：每个内置变体的真实参数都有值；`tau_i = 0`、`p = 513` 报 `ParamOutOfRange`，`NaN` 报 `ParamNonFinite`。
 - **CORE-017**：`finish_edits` 与非结构提交改为 `mark_snapshot_stale`（同时标脏列缓冲），`set_events`/`clear_events` 也标脏快照。测试：提交 `q_ref` 修改后不推进也能在 `snapshot()` 看到新的 `Q` 列。
 - **CORE-018**：`reset` 改为 `Result<(), Diagnostics>`，先在副本上按 `finish_edits` 的口径校验初值方案再整体替换（失败时状态不动），并补上编辑门禁；`World::new` 用 `Compiled::empty` 作为显式兜底，删除 `expect`。测试：非法方案下 `reset` 返回诊断且 `t`/版本/节点值不变；编辑中 `reset` 返回 `EditsPending`。

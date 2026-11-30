@@ -163,7 +163,12 @@ impl World {
         self.set_next_omega_update(decoded.next_omega_update);
         self.set_implicit_until(decoded.implicit_until);
         self.set_snapshot_dirty();
-        self.set_dirty(super::DirtyLevel::None);
+        // The imported state may carry a different step size, scheme or
+        // frequency, and edits may have made the coefficients stale since the
+        // product was built. Drop the numeric product and the record; the next
+        // `advance` rebuilds both from the current netlist and state.
+        self.numeric = None;
+        self.clear_dirty();
         Ok(())
     }
 }

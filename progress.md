@@ -27,7 +27,7 @@
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
 | 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
 | `api` 薄层 | ✅ | 再导出完成；跨平台接入见「跨平台边界」（新架构不再有独立 wasm 绑层） |
-| 测试 | ✅ | 143 个单测 + 49 个集成测试（另 3 个 `#[ignore]`）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对 |
+| 测试 | ✅ | 149 个单测 + 49 个集成测试（另 3 个 `#[ignore]`）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对 |
 
 测试命令：
 
@@ -37,6 +37,8 @@ cargo clippy -p ccineud-core --all-targets
 ```
 
 **2026-11-30 修复轮**：`doc/issues.md` 里的 CORE-002~011、015、017、018 与 TEST/DOC 项已修（VSC 符号约定统一、LCC 无功符号、互感磁通列、编号版本校验、Newton 全局判据与条数校验、`check_with`、计划边越界、存档调度/告警、按端子搬运组电流、参数元数据驱动校验、快照标脏、`reset` 事务性）。CORE-012/013/014/016 复核为架构/性能项，连同 CORE-014 的分配断言留待后续；存档格式升到 v3，新增诊断码 `ElementContractViolation`。
+
+**2026-11-30 后续轮**：CORE-012 已修——`dirty` 改为按 `(簇, 通道)` 的 `Dirty` 表（结构级为全局标记），编辑、事件与 ω 更新都累计，`finish_edits` 消费结构级、`ensure_numeric` 只重建表里的数值块；见 `doc/issues.md` CORE-012。
 
 ## 停止点摘要（2026-11-29，第二轮）
 
@@ -475,10 +477,12 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
   `State`、`RunWorkspace`、`Snapshot`、事件游标、下一个 ω 更新时刻、
   `implicit_until` 与待上报警告。`Compiled` 始终有效（空网表也编译一份），`Numeric`
   惰性构建。
-- **失效粒度是全局**：`DirtyLevel` 只记一个最高等级，没有按块记录 `Dirty`。语义正确，
-  但 `ω` 更新、数值级编辑会重做所有块的数值分解（文档要求只动交流块/受影响块）。这是
-  有意的保守实现，留到有性能基准后再细化；`StateInfo.dirty` 与 `EditReport` 仍给出
-  等级。
+- **按块失效**：`World` 持有 `world::dirty::Dirty`——结构级是一个全局标记（整份
+  `Compiled` 失效），其余等级按 `(簇, 通道)` 存 `DirtyLevel`，同一块 `join` 取最大值。
+  编辑、事件与 ω 更新都累计到这张表；`finish_edits` 消费结构级，数值级留给
+  `ensure_numeric` 在下一步开头按 `rebuild_blocks` 重建并清掉，右端级不需要动作。
+  `StateInfo.dirty` 与 `EditReport.level` 都取表内最大值（提交后仍可能显示待重分解）。
+  结构级重建仍是全量（CORE-013）。
 - **`World::new`**：空网表、`State::blank`（不重放用户初值方案——空网表里的句柄没法
   对应），`Numeric` 为空，`topo_epoch = 0`。`load`/编辑后才有内容。
 - **`load`**：先校验 `Config` 与 `InitialPlan`（严格：句柄必须在占用槽位、段/序号对得
@@ -545,17 +549,16 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
 
 ### 按块数值失效
 
-- `World` 现在记 `numeric_dirty: BTreeSet<(cluster, channel)>` 与
-  `numeric_edits: Vec<ElementId>`：
-  - `modify_element` 判为数值级时把元件记入 `numeric_edits`，`finish_edits` 结算时按该元件
-    在 `Compiled` 里的簇、两个通道里实际存在的块标记 `numeric_dirty`；
-  - 数值级事件同样只标它所在元件的块；
-  - 结构级仍重建全部（编号/槽位可能整体变化）；
-  - `ensure_numeric` 的规则：`Numeric` 不在 → 全量构建；`dt`/格式变化 → 全量重建；
-    `omega` 变化 → 给所有 AC 块打脏（DC 块不动）；最后只重建 `numeric_dirty` 里的块。
+- `World` 记一张按 `(簇, 通道)` 的 `Dirty` 表：
+  - 结构级用一个全局标记表示（整份 `Compiled` 失效，编号/槽位可能整体变化，仍全量重建）；
+  - `modify_element` 在编辑当下按判定等级落块（数值/右端；跳空块也记，报告仍反映编辑）；
+  - 事件按同一分级落块；`omega` 更新只给所有 AC 块打脏（DC 块不动）；
+  - `finish_edits` 消费结构级，数值级留在表里；`ensure_numeric` 的规则：`Numeric` 不在 →
+    全量构建；`dt`/格式变化 → 全量重建；`omega` 变化 → 再补 AC 块；最后只重建表里
+    实际存在的块（跳空块只消费条目），右端级直接丢弃。
   - `Numeric::rebuild_blocks(compiled, netlist, ctx, blocks)`：只对指定块重填该簇元件的
     该通道系数、重新组装 K/C/bias、复用符号分解做数值 LU，并只重算这些块的 `H_y` 行。
-    `Numeric` 里新增每通道 `rebuilds` 计数（诊断/测试用）。
+    `Numeric` 里保留每通道 `rebuilds` 计数（诊断/测试用）。
   - `Numeric::build` 也改成块级组装（`assemble_block`），`fill_all_coefficients` 仍是全量；
     `refresh_sources` 不变。
 - 测试：两个独立电压分压器，改 A 的电阻后 `advance`；断言 B 的 `K` 值逐位不变、

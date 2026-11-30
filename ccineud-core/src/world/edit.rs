@@ -40,7 +40,7 @@ impl World {
     /// Adds a node.
     pub fn add_node(&mut self) -> NodeId {
         let node = self.netlist_mut().add_node();
-        self.mark_dirty(DirtyLevel::Structure);
+        self.mark_edit(None, DirtyLevel::Structure);
         node
     }
 
@@ -49,7 +49,7 @@ impl World {
         self.netlist_mut()
             .remove_node(node)
             .map_err(|error| model_error(error, None, Some(node)))?;
-        self.mark_dirty(DirtyLevel::Structure);
+        self.mark_edit(None, DirtyLevel::Structure);
         Ok(())
     }
 
@@ -64,7 +64,7 @@ impl World {
             .set_preferred_reference(node, preferred)
             .map_err(|error| model_error(error, None, Some(node)))?;
         if changed {
-            self.mark_dirty(DirtyLevel::Structure);
+            self.mark_edit(None, DirtyLevel::Structure);
         }
         Ok(())
     }
@@ -72,7 +72,7 @@ impl World {
     /// Adds an element.
     pub fn add_element(&mut self, data: ElementData) -> Result<ElementId, Diagnostics> {
         let element = self.netlist_mut().add_element(data);
-        self.mark_dirty(DirtyLevel::Structure);
+        self.mark_edit(None, DirtyLevel::Structure);
         Ok(element)
     }
 
@@ -108,7 +108,7 @@ impl World {
                     .with_message("event dropped because its element was removed"),
             );
         }
-        self.mark_dirty(DirtyLevel::Structure);
+        self.mark_edit(None, DirtyLevel::Structure);
         Ok(())
     }
 
@@ -140,10 +140,7 @@ impl World {
         self.netlist_mut()
             .replace_element_data(element, data)
             .map_err(|error| model_error(error, Some(element), None))?;
-        if level == DirtyLevel::Numeric {
-            self.push_numeric_edit(element);
-        }
-        self.mark_dirty(level);
+        self.mark_edit(Some(element), level);
         Ok(())
     }
 
@@ -157,7 +154,7 @@ impl World {
         self.netlist_mut()
             .connect(element, terminal, node)
             .map_err(|error| model_error(error, Some(element), Some(node)))?;
-        self.mark_dirty(DirtyLevel::Structure);
+        self.mark_edit(None, DirtyLevel::Structure);
         Ok(())
     }
 
@@ -171,7 +168,7 @@ impl World {
         self.netlist_mut()
             .disconnect(element, terminal, node)
             .map_err(|error| model_error(error, Some(element), Some(node)))?;
-        self.mark_dirty(DirtyLevel::Structure);
+        self.mark_edit(None, DirtyLevel::Structure);
         Ok(())
     }
 }
@@ -224,17 +221,17 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
         *world.events_mut() = kept;
         world.set_event_cursor(new_cursor);
         world.resize_products();
+        world.clear_dirty();
         for warning in warnings {
             world.push_warning(warning);
         }
-    } else if level == DirtyLevel::Numeric {
-        let edits = world.take_numeric_edits();
-        for element in edits {
-            world.mark_element_numeric(element);
-        }
+    } else {
+        // The numeric entries were recorded when the element was edited and
+        // stay queued for the next `ensure_numeric`; the right-hand-side
+        // entries need no rebuild, because the source values are re-read every
+        // step.
+        world.clear_rhs_dirty();
     }
-    world.clear_numeric_dirty_edits();
-    world.set_dirty(DirtyLevel::None);
     world.set_edits_pending(false);
     // A committed edit is a state change outside a step: the snapshot buffer
     // (which includes element columns) must be rebuilt on the next read.
@@ -279,7 +276,7 @@ pub(crate) fn compact(world: &mut World) -> Result<Remap, Diagnostics> {
     *world.events_mut() = events;
     world.set_event_cursor(cursor);
     world.resize_products();
-    world.set_dirty(DirtyLevel::None);
+    world.clear_dirty();
     world.set_edits_pending(false);
     Ok(remap)
 }

@@ -331,9 +331,9 @@ impl World {
                 .map_err(|error| {
                     vec![Diagnostic::error(error.code()).with_element(event.element)]
                 })?;
-            if level == DirtyLevel::Numeric {
-                self.mark_element_numeric(event.element);
-            }
+            // Record the event's invalidation on the element's blocks; the next
+            // `ensure_numeric` consumes it. The edit gate stays untouched.
+            self.mark_element_dirty(event.element, level);
         }
         self.set_event_cursor(cursor + 1);
         // A window of implicit Euler follows every event.
@@ -343,13 +343,14 @@ impl World {
     }
 
     /// Weighted reference-frequency update; only the AC channel is affected.
-    fn update_omega(&mut self, warnings: &mut Diagnostics) {
+    pub(crate) fn update_omega(&mut self, warnings: &mut Diagnostics) {
         match reported_frequency(self.compiled_ref(), self.state_ref()) {
             Some(omega) => {
                 if omega != self.state().omega {
                     self.state_mut().omega = omega;
-                    // `ensure_numeric` notices the frequency change and redoes
-                    // only the AC blocks.
+                    // A frequency change only redoes the AC coefficients; the
+                    // record lets `ensure_numeric` rebuild exactly those blocks.
+                    self.mark_omega_dirty();
                 }
             }
             None => warnings.push(Diagnostic::warning(Code::FrequencyUpdateSkipped)),
