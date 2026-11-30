@@ -34,6 +34,7 @@
 use std::ops::Range;
 
 use crate::field::Scalar;
+use crate::linalg::columns::Columns;
 use crate::linalg::numeric::{FactorError, SparseLu};
 use crate::linalg::sparse::{Pattern, SparseMatrix};
 
@@ -62,6 +63,11 @@ pub enum SymbolicError {
 }
 
 /// Symbolic LU of one pattern.
+///
+/// The per-step access structure is kept in flat column tables (see
+/// [`Columns`]): a factorisation appends into those buffers instead of
+/// allocating one `Vec` per elimination step, and handing the structure to the
+/// numeric factors is a bulk copy.
 #[derive(Clone, Debug)]
 pub struct SymbolicLu {
     n: u32,
@@ -69,12 +75,12 @@ pub struct SymbolicLu {
     pivot_row: Vec<u32>,
     filled: Pattern,
     pivot_slot: Vec<u32>,
-    l_rows: Vec<Vec<u32>>,
-    l_slots: Vec<Vec<u32>>,
-    l_pos: Vec<Vec<u32>>,
-    u_cols: Vec<Vec<u32>>,
-    u_slots: Vec<Vec<u32>>,
-    u_pos: Vec<Vec<u32>>,
+    l_rows: Columns,
+    l_slots: Columns,
+    l_pos: Columns,
+    u_cols: Columns,
+    u_slots: Columns,
+    u_pos: Columns,
 }
 
 impl SymbolicLu {
@@ -135,12 +141,12 @@ impl SymbolicLu {
             pivot_row: Vec::new(),
             filled: Pattern::empty(0, 0),
             pivot_slot: Vec::new(),
-            l_rows: Vec::new(),
-            l_slots: Vec::new(),
-            l_pos: Vec::new(),
-            u_cols: Vec::new(),
-            u_slots: Vec::new(),
-            u_pos: Vec::new(),
+            l_rows: Columns::default(),
+            l_slots: Columns::default(),
+            l_pos: Columns::default(),
+            u_cols: Columns::default(),
+            u_slots: Columns::default(),
+            u_pos: Columns::default(),
         }
     }
 
@@ -414,8 +420,10 @@ impl SymbolicLu {
 
         let mut pivot_row = vec![0u32; n];
         let mut row_pos = vec![0u32; n];
-        let mut l_rows: Vec<Vec<u32>> = Vec::with_capacity(n);
-        let mut u_cols: Vec<Vec<u32>> = Vec::with_capacity(n);
+        // The two factor columns are appended to flat buffers as the
+        // elimination proceeds: no per-step `Vec` is created for them.
+        let mut l_rows = Columns::with_capacity(n, pattern.nnz());
+        let mut u_cols = Columns::with_capacity(n, pattern.nnz());
 
         for k in 0..n {
             let c = col_order[k];
@@ -426,7 +434,9 @@ impl SymbolicLu {
             pivot_row[k] = r;
             row_pos[r as usize] = k as u32;
 
-            let mut pivot_cols_other: Vec<u32> = row[r as usize].clone();
+            // The pivot row is consumed: it becomes the column of `U`, so it
+            // must not be read in place afterwards (it is eliminated).
+            let mut pivot_cols_other = core::mem::take(&mut row[r as usize]);
             if !remove_sorted(&mut pivot_cols_other, c) {
                 // The pivot may be structural fill that earlier eliminations
                 // were expected to create; its absence means this pairing is
@@ -435,13 +445,13 @@ impl SymbolicLu {
             }
 
             let rows_c = core::mem::take(&mut col[c as usize]);
-            let mut l_rows_k: Vec<u32> = Vec::new();
+            l_rows.begin_column(k);
 
             for &r2 in &rows_c {
                 if r2 == r {
                     continue;
                 }
-                l_rows_k.push(r2);
+                l_rows.push(k, r2);
                 remove_sorted(&mut row[r2 as usize], c);
                 for &c2 in &pivot_cols_other {
                     if insert_sorted(&mut row[r2 as usize], c2) {
@@ -454,19 +464,20 @@ impl SymbolicLu {
             for &c2 in &pivot_cols_other {
                 remove_sorted(&mut col[c2 as usize], r);
             }
-            row[r as usize].clear();
 
-            l_rows.push(l_rows_k);
-            u_cols.push(pivot_cols_other);
+            u_cols.begin_column(k);
+            for &c2 in &pivot_cols_other {
+                u_cols.push(k, c2);
+            }
         }
 
         let filled = Pattern::from_pairs(n as u32, n as u32, pairs);
 
         let mut pivot_slot = vec![0u32; n];
-        let mut l_slots: Vec<Vec<u32>> = Vec::with_capacity(n);
-        let mut l_pos: Vec<Vec<u32>> = Vec::with_capacity(n);
-        let mut u_slots: Vec<Vec<u32>> = Vec::with_capacity(n);
-        let mut u_pos: Vec<Vec<u32>> = Vec::with_capacity(n);
+        let mut l_slots = Columns::with_capacity(n, filled.nnz());
+        let mut l_pos = Columns::with_capacity(n, filled.nnz());
+        let mut u_slots = Columns::with_capacity(n, filled.nnz());
+        let mut u_pos = Columns::with_capacity(n, filled.nnz());
 
         for k in 0..n {
             let c = col_order[k];
@@ -474,30 +485,28 @@ impl SymbolicLu {
             pivot_slot[k] = filled
                 .find(r, c)
                 .expect("pivot entry must be in the filled pattern");
-            let mut lk = Vec::with_capacity(l_rows[k].len());
-            let mut lpk = Vec::with_capacity(l_rows[k].len());
-            for &r2 in &l_rows[k] {
-                lk.push(
+            l_slots.begin_column(k);
+            l_pos.begin_column(k);
+            for &r2 in l_rows.column(k) {
+                l_slots.push(
+                    k,
                     filled
                         .find(r2, c)
                         .expect("L entry must be in the filled pattern"),
                 );
-                lpk.push(row_pos[r2 as usize]);
+                l_pos.push(k, row_pos[r2 as usize]);
             }
-            let mut uk = Vec::with_capacity(u_cols[k].len());
-            let mut upk = Vec::with_capacity(u_cols[k].len());
-            for &c2 in &u_cols[k] {
-                uk.push(
+            u_slots.begin_column(k);
+            u_pos.begin_column(k);
+            for &c2 in u_cols.column(k) {
+                u_slots.push(
+                    k,
                     filled
                         .find(r, c2)
                         .expect("U entry must be in the filled pattern"),
                 );
-                upk.push(col_pos[c2 as usize]);
+                u_pos.push(k, col_pos[c2 as usize]);
             }
-            l_slots.push(lk);
-            l_pos.push(lpk);
-            u_slots.push(uk);
-            u_pos.push(upk);
         }
 
         Ok(SymbolicLu {
@@ -520,6 +529,13 @@ impl SymbolicLu {
     pub fn factor<S: Scalar>(&self, matrix: &SparseMatrix<S>) -> Result<SparseLu<S>, FactorError> {
         let n = self.n as usize;
         debug_assert_eq!(matrix.pattern().nnz(), matrix.nnz());
+        debug_assert_eq!(self.l_rows.columns(), n);
+        debug_assert_eq!(self.l_slots.columns(), n);
+        debug_assert_eq!(
+            self.l_slots.len() + self.u_slots.len() + n,
+            self.filled.nnz(),
+            "pivots, L and U must partition the filled pattern"
+        );
         let mut values = vec![S::zero(); self.filled.nnz()];
         for (row, col, slot) in matrix.pattern().entries() {
             let target = self
@@ -534,24 +550,25 @@ impl SymbolicLu {
             if !(pivot.magnitude() > 0.0) || !pivot.is_scalar_finite() {
                 return Err(FactorError { step: k as u32 });
             }
-            let l_rows_k = &self.l_rows[k];
-            for i in 0..l_rows_k.len() {
-                let slot = self.l_slots[k][i] as usize;
+            let l_rows_k = self.l_rows.column(k);
+            let l_slots_k = self.l_slots.column(k);
+            let u_cols_k = self.u_cols.column(k);
+            let u_slots_k = self.u_slots.column(k);
+            debug_assert_eq!(l_rows_k.len(), l_slots_k.len());
+            debug_assert_eq!(u_cols_k.len(), u_slots_k.len());
+            for (&r2, &l_slot) in l_rows_k.iter().zip(l_slots_k) {
+                let slot = l_slot as usize;
                 let l = values[slot] / pivot;
                 values[slot] = l;
                 if l.is_zero() {
                     continue;
                 }
-                let r2 = l_rows_k[i];
-                let u_slots_k = &self.u_slots[k];
-                for j in 0..u_slots_k.len() {
-                    let u_slot = u_slots_k[j] as usize;
-                    let c2 = self.u_cols[k][j];
+                for (&c2, &u_slot) in u_cols_k.iter().zip(u_slots_k) {
                     let target = self
                         .filled
                         .find(r2, c2)
                         .expect("update target must be in the fill pattern");
-                    values[target as usize] = values[target as usize] - l * values[u_slot];
+                    values[target as usize] = values[target as usize] - l * values[u_slot as usize];
                 }
             }
         }
@@ -1366,6 +1383,65 @@ mod tests {
         let mut got = b.clone();
         lu.solve(&mut got);
         assert_close(&got, &want);
+    }
+
+    #[test]
+    fn flat_factor_columns_agree_with_the_filled_pattern() {
+        // Every filled entry is exactly one pivot, one `L` entry or one `U`
+        // entry, and the flat column tables keep one slice per step.
+        for side in [2u32, 5, 9] {
+            let mut matrix: Vec<(u32, u32, f64)> = Vec::new();
+            for row in 0..side {
+                for col in 0..side {
+                    let index = row * side + col;
+                    matrix.push((index, index, 4.0));
+                    if row + 1 < side {
+                        let other = (row + 1) * side + col;
+                        matrix.push((index, other, -1.0));
+                        matrix.push((other, index, -1.0));
+                    }
+                    if col + 1 < side {
+                        let other = index + 1;
+                        matrix.push((index, other, -1.0));
+                        matrix.push((other, index, -1.0));
+                    }
+                }
+            }
+            let n = (side * side) as usize;
+            let a = build(&matrix, n as u32);
+            let symbolic = SymbolicLu::analyze(a.pattern()).expect("symbolic");
+            assert_eq!(symbolic.l_rows.columns(), n);
+            assert_eq!(symbolic.u_cols.columns(), n);
+            assert_eq!(symbolic.l_slots.columns(), n);
+            assert_eq!(
+                symbolic.l_rows.len() + symbolic.u_cols.len() + n,
+                symbolic.filled.nnz(),
+                "L, U and the pivots must partition the filled pattern"
+            );
+            for step in 0..n {
+                let c = symbolic.col_order[step];
+                let r = symbolic.pivot_row[step];
+                assert_eq!(
+                    symbolic.filled.find(r, c),
+                    Some(symbolic.pivot_slot[step]),
+                    "pivot slot of step {step}"
+                );
+                let l_rows = symbolic.l_rows.column(step);
+                let l_slots = symbolic.l_slots.column(step);
+                assert_eq!(l_rows.len(), l_slots.len());
+                assert_eq!(l_rows.len(), symbolic.l_pos.column(step).len());
+                for (&r2, &slot) in l_rows.iter().zip(l_slots) {
+                    assert_eq!(symbolic.filled.find(r2, c), Some(slot));
+                }
+                let u_cols = symbolic.u_cols.column(step);
+                let u_slots = symbolic.u_slots.column(step);
+                assert_eq!(u_cols.len(), u_slots.len());
+                assert_eq!(u_cols.len(), symbolic.u_pos.column(step).len());
+                for (&c2, &slot) in u_cols.iter().zip(u_slots) {
+                    assert_eq!(symbolic.filled.find(r, c2), Some(slot));
+                }
+            }
+        }
     }
 
     #[test]

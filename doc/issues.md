@@ -33,7 +33,7 @@
 | CORE-016 | P2 | 组电流编号序与组电流表未按文档实现 | deferred |
 | CORE-017 | P2 | 非结构级 `finish_edits` 不标脏快照 | fixed |
 | CORE-018 | P2 | `reset()` 吞诊断/不受编辑门禁；`World::new` 用 `expect` | fixed |
-| CORE-019 | P2 | 符号/数值 LU 的列结构是嵌套 `Vec`，每次分解复制 O(n) 次分配 | open |
+| CORE-019 | P2 | 符号/数值 LU 的列结构是嵌套 `Vec`，每次分解复制 O(n) 次分配 | fixed |
 | TEST-001 | P1 | VSC/LCC「功率平衡」「gamma」「q」为空转断言，掩盖 CORE-002/004 | fixed |
 | TEST-002 | P2 | 部分测试名不副实或只断言有限性 | fixed |
 | TEST-003 | P2 | 链路容差 `5e-2`，文档承诺 2% | fixed |
@@ -533,6 +533,16 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 - 可选：给 `tests/alloc_profile.rs` 增加 `factor` 的分配上界断言（如 ≤ 1 次/未知量）作为性能回归门槛；它不是热路径，不要求 0。
 
 **评估**：pre-alpha 的纯性能项，不改变结果。验收前提是拍平前后 `factor`/`solve` 的结果逐位一致（现有单测与 `tests/elements.rs`/`tests/circuits.rs` 已覆盖），并用 `tests/alloc_profile.rs` 记录前后分配数。
+
+**修复（2026-12-01）**
+
+- 新增 `linalg/columns.rs` 的 `Columns`：一份扁平 `Vec<u32>` 加每列起始偏移（`offsets[n] == values.len()`），`begin_column`/`push` 直接向同一缓冲追加，`column(k)` 按偏移取切片。`SymbolicLu` 的 `l_rows`/`l_slots`/`l_pos`/`u_cols`/`u_slots`/`u_pos` 与 `SparseLu` 的 `l_slots`/`l_pos`/`u_slots`/`u_pos` 全部改用它；`SparseLu` 不再复制 `l_rows`/`u_cols`（`solve` 用不到，`factor` 从符号结构读）。
+- 分析阶段不再逐消元步新建 `lk`/`lpk`/`uk`/`upk`；`row[r].clone()` 改成 `mem::take`（这一行本来随后就被 `clear`）。`factor`/`solve` 按 `column(k)` 切片访问，前代/回代改用 `zip` 迭代。
+- 新增单测 `linalg::symbolic::tests::flat_factor_columns_agree_with_the_filled_pattern`：对 2/5/9 阶五点网格核对「填充模式 = 主元 ∪ L ∪ U」，并核对每个 L/U 槽按偏移切片读出的 `(行, 列)` 与 `filled.find` 一致；`factor` 里加了同一条不变量的 debug 断言（debug 全量测试通过，说明 MNA 与通用分析两条路径都满足）。
+- 分配（release，与 CORE-014 同一台机器）。`CCINEUD_GRID=40`（`n = 4720`，三次重复相同）：`factor` 18882 → 14 次（4.00 → 0.00 次/未知量，1695 → 1326 KiB），`SparseLu::clone` 18882 → 14 次，`numeric build` 22010 → 3142，`compile` 164338 → 133439。`CCINEUD_GRID=80`（`n = 19040`，单次）：`factor` 与 `clone` 都是 76162 → 14 次，`numeric build` 88810 → 12662，`compile` 665556 → 539530。分配数与未知量数无关，只剩缓冲区。
+- 耗时（同机、同 release）：`CCINEUD_GRID=40` 三次稳态 `factor` 4.02–4.08 → 3.65–3.73 ms、`clone` 366–390 → 129–146 µs、一次 `solve` 278–279 → 98–100 µs；`CCINEUD_GRID=80` 单次 `factor` 44.9 → 35.6 ms、`clone` 1.50 → 0.59 ms、`solve` 1.35 → 0.60 ms。回代变快主要是切片访问替代了逐层 `Vec` 指针追踪与下标越界检查。
+- 逐位一致：用临时测试在混合交直流电路（7×7 电阻网格 + 每节点对地电容 + 正弦电压源 + 一台发电机，256 步、`omega_update_interval = 0.05` 触发交流重建与频率更新）上哈希全部快照列的 `f64::to_bits`，改动前后 8 个采样点与最终指纹完全相同；临时测试已删除。
+- `tests/alloc_profile.rs` 保留剖析工具身份，并加了两条断言：`factor` 与 `clone` 的分配数都 ≤ 24（当前 14）。它比「≤ 1 次/未知量」更严：结构复制是常数次大块 `memcpy`，若逐列容器再回来就会立刻失败。
 
 ---
 

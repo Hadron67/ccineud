@@ -7,6 +7,11 @@
 //! `factor` copies. Comparison of the last two isolates structure copying from
 //! the numeric elimination.
 //!
+//! The access structure is stored in flat column tables (`linalg::columns`), so
+//! `factor` copies a fixed handful of buffers instead of allocating one column
+//! per elimination step. The two structure copies therefore assert a constant
+//! bound, which fails again if a nested per-column container comes back.
+//!
 //! ```text
 //! CCINEUD_GRID=80 cargo test -p ccineud-core --release --test alloc_profile \
 //!     -- --ignored --nocapture
@@ -144,10 +149,21 @@ fn allocation_profile() {
         "  {:.2} allocations per unknown (n = {n})",
         allocations as f64 / n as f64
     );
+    // The structure copy is a fixed set of flat buffers: factor must not
+    // allocate per elimination step any more.
+    assert!(
+        allocations <= 24,
+        "factor must allocate a constant number of buffers, got {allocations} for n = {n}"
+    );
 
     let (copied, allocations, bytes, elapsed) = measure(|| lu.clone());
     report("clone of the factors", allocations, bytes, elapsed);
     assert_eq!(copied.nnz(), lu.nnz());
+    assert!(
+        allocations <= 24,
+        "cloning the factors must allocate a constant number of buffers, got {allocations} \
+         for n = {n}"
+    );
 
     let (_, allocations, bytes, elapsed) = measure(|| {
         let mut b = vec![1.0; n];

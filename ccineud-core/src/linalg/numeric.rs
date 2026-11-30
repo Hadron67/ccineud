@@ -8,6 +8,7 @@
 //! factorisation error instead of producing a NaN.
 
 use crate::field::Scalar;
+use crate::linalg::columns::Columns;
 use crate::linalg::sparse::Pattern;
 
 /// Pivot vanished during numeric factorisation.
@@ -18,6 +19,11 @@ pub struct FactorError {
 }
 
 /// Numeric LU factors of one matrix, reusing a symbolic structure.
+///
+/// The access structure is owned (the symbolic factors live in `Compiled`, the
+/// numeric ones in the per-step products) but stored in flat column tables, so
+/// taking it over from the symbolic factors is a handful of bulk copies rather
+/// than one allocation per elimination step.
 #[derive(Clone, Debug)]
 pub struct SparseLu<S> {
     pub(crate) n: u32,
@@ -26,10 +32,10 @@ pub struct SparseLu<S> {
     pub(crate) col_order: Vec<u32>,
     pub(crate) pivot_row: Vec<u32>,
     pub(crate) pivot_slot: Vec<u32>,
-    pub(crate) l_slots: Vec<Vec<u32>>,
-    pub(crate) l_pos: Vec<Vec<u32>>,
-    pub(crate) u_slots: Vec<Vec<u32>>,
-    pub(crate) u_pos: Vec<Vec<u32>>,
+    pub(crate) l_slots: Columns,
+    pub(crate) l_pos: Columns,
+    pub(crate) u_slots: Columns,
+    pub(crate) u_pos: Columns,
     pub(crate) scratch: Vec<S>,
 }
 
@@ -67,11 +73,11 @@ impl<S: Scalar> SparseLu<S> {
             if zk.is_zero() {
                 continue;
             }
-            let slots = &self.l_slots[k];
-            let positions = &self.l_pos[k];
-            for i in 0..slots.len() {
-                let l = self.values[slots[i] as usize];
-                let pos = positions[i] as usize;
+            let slots = self.l_slots.column(k);
+            let positions = self.l_pos.column(k);
+            for (&slot, &pos) in slots.iter().zip(positions) {
+                let l = self.values[slot as usize];
+                let pos = pos as usize;
                 let updated = self.scratch[pos] - l * zk;
                 self.scratch[pos] = updated;
             }
@@ -79,10 +85,10 @@ impl<S: Scalar> SparseLu<S> {
         // U x = z, back substitution.
         for k in (0..n).rev() {
             let mut acc = self.scratch[k];
-            let slots = &self.u_slots[k];
-            let positions = &self.u_pos[k];
-            for i in 0..slots.len() {
-                acc -= self.values[slots[i] as usize] * self.scratch[positions[i] as usize];
+            let slots = self.u_slots.column(k);
+            let positions = self.u_pos.column(k);
+            for (&slot, &pos) in slots.iter().zip(positions) {
+                acc -= self.values[slot as usize] * self.scratch[pos as usize];
             }
             self.scratch[k] = acc / self.values[self.pivot_slot[k] as usize];
         }
