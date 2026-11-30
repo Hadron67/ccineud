@@ -282,7 +282,7 @@ pub fn tick(
 
 /// Halves the step or switches to implicit Euler; returns `false` when the
 /// failure ladder is exhausted.
-fn backoff(controller: &Controller, remaining: f64, dt: &mut f64, scheme: &mut Scheme) -> bool {
+fn backoff(controller: &Controller<'_>, remaining: f64, dt: &mut f64, scheme: &mut Scheme) -> bool {
     if let Some(smaller) = controller.halve(*dt) {
         *dt = smaller;
         return true;

@@ -27,7 +27,7 @@
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
 | 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
 | `api` 薄层 | ✅ | 再导出完成；跨平台接入见「跨平台边界」（新架构不再有独立 wasm 绑层） |
-| 测试 | ✅ | 153 个单测 + 49 个集成测试（另 3 个 `#[ignore]`）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、结构级重建的符号分解复用、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对 |
+| 测试 | ✅ | 156 个单测 + 49 个集成测试（另 4 个 `#[ignore]`，其中热路径零分配需 release 跑）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、结构级重建的符号分解复用、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对；界面 Newton 与步进的零分配有回归测试 |
 
 测试命令：
 
@@ -41,6 +41,8 @@ cargo clippy -p ccineud-core --all-targets
 **2026-11-30 后续轮**：CORE-012 已修——`dirty` 改为按 `(簇, 通道)` 的 `Dirty` 表（结构级为全局标记），编辑、事件与 ω 更新都累计，`finish_edits` 消费结构级、`ensure_numeric` 只重建表里的数值块；见 `doc/issues.md` CORE-012。
 
 **2026-12-01**：CORE-013 部分修复——结构级重建复用未变簇的符号分解（`Cluster.symbolic` 按所有权转移复用，`PendingCompiled` 在校验后搬移，不含智能指针；新增 `compile::compile_reusing`，`finish_edits` 与结构级事件接入）；数值 LU 与 `H_y` 仍随 `Numeric` 整份重做，见 `doc/issues.md` CORE-013。
+
+**2026-12-01 后续**：CORE-014 已修——`InterfaceWorkspace` 预分配 Jacobian/RHS/`H_y` 块与中间矩阵、`DenseLu` 复用缓冲（`Mat::resize_zeroed`、`mul_add_into`、`DenseLu::refactor`/`solve_with`），`Controller` 不再每步收集/排序步长表，`advance`/`step` 内部改用 `state_ref()`；新增 `tests/alloc_hot_path.rs`（release）断言预热后连续推进零分配。符号/数值 LU 的嵌套 `Vec` 结构复制分配另记为 CORE-019，用 `tests/alloc_profile.rs` 量化。详见 `doc/issues.md`。
 
 ## 停止点摘要（2026-11-29，第二轮）
 

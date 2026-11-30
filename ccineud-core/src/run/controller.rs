@@ -4,41 +4,58 @@
 //! next event time and by the requested end time; on a failed attempt the step
 //! is halved (bounded by the smallest level) and, once halving is no longer
 //! possible, the scheme switches to implicit Euler.
+//!
+//! The controller borrows the ladder from the configuration and evaluates the
+//! extrema on demand, so constructing it on the step path does not allocate.
 
 use crate::config::Config;
 use crate::scheme::Scheme;
 
+/// Fallback ladder level when the configuration declares none.
+const FALLBACK_LEVEL: f64 = 1e-3;
+
 /// Step-size ladder of one simulation.
-#[derive(Clone, Debug)]
-pub struct Controller {
-    levels: Vec<f64>,
+#[derive(Copy, Clone, Debug)]
+pub struct Controller<'a> {
+    levels: &'a [f64],
 }
 
-impl Controller {
-    /// Builds the controller; invalid levels are dropped and a single fallback
-    /// level is used if none remain (the config validator reports the error).
-    pub fn new(config: &Config) -> Controller {
-        let mut levels: Vec<f64> = config
-            .step_levels
+impl<'a> Controller<'a> {
+    /// Builds the controller; invalid levels are dropped on evaluation and a
+    /// single fallback level is used if none remain (the config validator
+    /// reports the error).
+    pub fn new(config: &'a Config) -> Controller<'a> {
+        Controller {
+            levels: &config.step_levels,
+        }
+    }
+
+    /// Whether `level` is usable.
+    fn valid(level: f64) -> bool {
+        level.is_finite() && level > 0.0
+    }
+
+    /// The largest (or smallest) usable level, or [`FALLBACK_LEVEL`].
+    fn extreme(&self, keep: fn(f64, f64) -> f64) -> f64 {
+        let mut levels = self
+            .levels
             .iter()
             .copied()
-            .filter(|level| level.is_finite() && *level > 0.0)
-            .collect();
-        levels.sort_by(f64::total_cmp);
-        if levels.is_empty() {
-            levels.push(1e-3);
-        }
-        Controller { levels }
+            .filter(|level| Self::valid(*level));
+        let Some(first) = levels.next() else {
+            return FALLBACK_LEVEL;
+        };
+        levels.fold(first, keep)
     }
 
     /// Smallest allowed step.
     pub fn min_step(&self) -> f64 {
-        self.levels[0]
+        self.extreme(f64::min)
     }
 
     /// Largest allowed step.
     pub fn max_step(&self) -> f64 {
-        self.levels[self.levels.len() - 1]
+        self.extreme(f64::max)
     }
 
     /// Proposes a step not exceeding `remaining`.
@@ -50,14 +67,17 @@ impl Controller {
         if !(remaining > 0.0) {
             return 0.0;
         }
-        let level = self
-            .levels
-            .iter()
-            .rev()
-            .find(|level| **level <= remaining)
-            .copied()
-            .unwrap_or(self.min_step());
-        level.min(remaining)
+        let mut level: Option<f64> = None;
+        for &candidate in self.levels {
+            if Self::valid(candidate) && candidate <= remaining {
+                level = Some(match level {
+                    Some(level) => level.max(candidate),
+                    None => candidate,
+                });
+            }
+        }
+        let base = level.unwrap_or_else(|| self.min_step());
+        base.min(remaining)
     }
 
     /// Halves a step, bounded below by the smallest level.

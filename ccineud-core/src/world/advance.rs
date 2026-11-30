@@ -89,7 +89,7 @@ impl World {
         let cursor = self
             .events_ref()
             .iter()
-            .position(|event| event.time >= self.state().t)
+            .position(|event| event.time >= self.state_ref().t)
             .unwrap_or(self.events_ref().len());
         self.set_event_cursor(cursor);
         self.set_snapshot_dirty();
@@ -120,16 +120,18 @@ impl World {
         }
         let mut events_applied = 0u32;
         let mut warnings = Diagnostics::new();
-        while self.state().t < until {
+        while self.state_ref().t < until {
             // A due event is applied before the next step.
             if let Some(time) = self.next_event_time() {
-                if due(time, self.state().t) {
+                if due(time, self.state_ref().t) {
                     self.apply_event()?;
                     events_applied += 1;
                     continue;
                 }
             }
-            if self.state().t >= self.next_omega_update() - 1e-12 * (1.0 + self.state().t.abs()) {
+            if self.state_ref().t
+                >= self.next_omega_update() - 1e-12 * (1.0 + self.state_ref().t.abs())
+            {
                 self.update_omega(&mut warnings);
             }
             self.ensure_numeric()?;
@@ -144,10 +146,10 @@ impl World {
             if self.next_omega_update() < stop {
                 stop = self.next_omega_update();
             }
-            if stop <= self.state().t {
+            if stop <= self.state_ref().t {
                 stop = until;
             }
-            let scheme = if self.state().t < self.implicit_until() {
+            let scheme = if self.state_ref().t < self.implicit_until() {
                 Scheme::ImplicitEuler
             } else {
                 Scheme::Trapezoidal
@@ -171,11 +173,11 @@ impl World {
         }
         warnings.extend(self.take_pending_warnings());
         Ok(StepReport {
-            t: self.state().t,
-            dt: self.state().dt,
-            steps: self.state().step_count,
-            rejected: self.state().rejected_steps,
-            scheme: self.state().scheme,
+            t: self.state_ref().t,
+            dt: self.state_ref().dt,
+            steps: self.state_ref().step_count,
+            rejected: self.state_ref().rejected_steps,
+            scheme: self.state_ref().scheme,
             events_applied,
             warnings,
         })
@@ -183,7 +185,7 @@ impl World {
 
     /// Advances by a relative amount.
     pub fn advance_for(&mut self, dt: f64) -> Result<StepReport, Diagnostics> {
-        self.advance(self.state().t + dt)
+        self.advance(self.state_ref().t + dt)
     }
 
     /// Performs one step (or applies one due event / frequency update).
@@ -197,27 +199,28 @@ impl World {
         let mut events_applied = 0u32;
         let mut warnings = Diagnostics::new();
         if let Some(time) = self.next_event_time() {
-            if due(time, self.state().t) {
+            if due(time, self.state_ref().t) {
                 self.apply_event()?;
                 events_applied += 1;
                 warnings.extend(self.take_pending_warnings());
                 return Ok(StepReport {
-                    t: self.state().t,
+                    t: self.state_ref().t,
                     dt: 0.0,
-                    steps: self.state().step_count,
-                    rejected: self.state().rejected_steps,
-                    scheme: self.state().scheme,
+                    steps: self.state_ref().step_count,
+                    rejected: self.state_ref().rejected_steps,
+                    scheme: self.state_ref().scheme,
                     events_applied,
                     warnings,
                 });
             }
         }
-        if self.state().t >= self.next_omega_update() - 1e-12 * (1.0 + self.state().t.abs()) {
+        if self.state_ref().t >= self.next_omega_update() - 1e-12 * (1.0 + self.state_ref().t.abs())
+        {
             self.update_omega(&mut warnings);
         }
         self.ensure_numeric()?;
         let max_step = self.config.step_levels.iter().copied().fold(0.0, f64::max);
-        let mut stop = self.state().t + max_step;
+        let mut stop = self.state_ref().t + max_step;
         if let Some(time) = self.next_event_time() {
             if time < stop {
                 stop = time;
@@ -226,7 +229,7 @@ impl World {
         if self.next_omega_update() < stop {
             stop = self.next_omega_update();
         }
-        let scheme = if self.state().t < self.implicit_until() {
+        let scheme = if self.state_ref().t < self.implicit_until() {
             Scheme::ImplicitEuler
         } else {
             Scheme::Trapezoidal
@@ -249,11 +252,11 @@ impl World {
         self.set_snapshot_dirty();
         warnings.extend(self.take_pending_warnings());
         Ok(StepReport {
-            t: self.state().t,
-            dt: self.state().dt,
-            steps: self.state().step_count,
-            rejected: self.state().rejected_steps,
-            scheme: self.state().scheme,
+            t: self.state_ref().t,
+            dt: self.state_ref().dt,
+            steps: self.state_ref().step_count,
+            rejected: self.state_ref().rejected_steps,
+            scheme: self.state_ref().scheme,
             events_applied,
             warnings,
         })
@@ -288,11 +291,11 @@ impl World {
                 .with_message("event data changes the terminal count")]);
         }
         let grade_ctx = GradeCtx {
-            dt: self.state().dt,
-            scheme: self.state().scheme,
-            omega: self.state().omega,
-            phi: self.state().phi,
-            t: self.state().t,
+            dt: self.state_ref().dt,
+            scheme: self.state_ref().scheme,
+            omega: self.state_ref().omega,
+            phi: self.state_ref().phi,
+            t: self.state_ref().t,
         };
         let level = grade(&old, &event.data, &grade_ctx);
         if level == DirtyLevel::Structure {
@@ -345,7 +348,7 @@ impl World {
         }
         self.set_event_cursor(cursor + 1);
         // A window of implicit Euler follows every event.
-        let until = self.state().t + self.config.implicit_euler_window;
+        let until = self.state_ref().t + self.config.implicit_euler_window;
         self.set_implicit_until(until);
         Ok(())
     }
@@ -354,7 +357,7 @@ impl World {
     pub(crate) fn update_omega(&mut self, warnings: &mut Diagnostics) {
         match reported_frequency(self.compiled_ref(), self.state_ref()) {
             Some(omega) => {
-                if omega != self.state().omega {
+                if omega != self.state_ref().omega {
                     self.state_mut().omega = omega;
                     // A frequency change only redoes the AC coefficients; the
                     // record lets `ensure_numeric` rebuild exactly those blocks.
@@ -365,7 +368,7 @@ impl World {
         }
         let interval = self.config.omega_update_interval;
         let mut next = self.next_omega_update();
-        let now = self.state().t;
+        let now = self.state_ref().t;
         let tolerance = 1e-12 * (1.0 + now.abs());
         while next <= now + tolerance {
             next += interval;

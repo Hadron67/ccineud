@@ -16,7 +16,7 @@ pub use newton::NewtonFailure;
 use crate::compile::Compiled;
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::field::Complex64;
-use crate::linalg::Mat;
+use crate::linalg::{DenseLu, Mat};
 use crate::model::{Channel, ElementOp, Netlist, Work};
 
 /// Preallocated evaluation buffers of the interface.
@@ -31,6 +31,18 @@ pub struct InterfaceWorkspace {
     pub(crate) jacobian: Mat,
     pub(crate) rhs: Vec<f64>,
     pub(crate) x_buffer: Vec<f64>,
+    /// Row offsets of the component being assembled.
+    pub(crate) offsets: Vec<usize>,
+    /// `H_y` block between one element's measurements and another's sources.
+    pub(crate) hy_block: Mat,
+    /// `dF/dy * H_y` of the block pair being assembled.
+    pub(crate) intermediate: Mat,
+    /// `intermediate * dg/du` written into the Jacobian.
+    pub(crate) product: Mat,
+    /// Dense LU of the current component, refactored in place.
+    pub(crate) lu: DenseLu,
+    /// Permutation scratch of `lu.solve_with`.
+    pub(crate) lu_scratch: Vec<f64>,
 }
 
 impl InterfaceWorkspace {
@@ -62,6 +74,12 @@ impl InterfaceWorkspace {
             jacobian: Mat::zeros(0, 0),
             rhs: Vec::new(),
             x_buffer: Vec::new(),
+            offsets: Vec::new(),
+            hy_block: Mat::zeros(0, 0),
+            intermediate: Mat::zeros(0, 0),
+            product: Mat::zeros(0, 0),
+            lu: DenseLu::empty(),
+            lu_scratch: Vec::new(),
         }
     }
 }

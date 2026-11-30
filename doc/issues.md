@@ -28,11 +28,12 @@
 | CORE-011 | P1 | 组电流状态搬运按偏移且未取 `min`，非语义键 | fixed |
 | CORE-012 | P2 | `Dirty` 是标量，不是文档要求的按块等级；事件/ω 不累计 | fixed |
 | CORE-013 | P2 | 结构级重建全量丢弃 `Numeric`，无按块细化与符号分解复用 | partial |
-| CORE-014 | P2 | 界面 Newton 组装每轮分配内存，违反热路径零分配 | deferred |
+| CORE-014 | P2 | 界面 Newton 组装每轮分配内存，违反热路径零分配 | fixed |
 | CORE-015 | P2 | 参数元数据不驱动校验，与 `param_codes` 两套真值 | fixed |
 | CORE-016 | P2 | 组电流编号序与组电流表未按文档实现 | deferred |
 | CORE-017 | P2 | 非结构级 `finish_edits` 不标脏快照 | fixed |
 | CORE-018 | P2 | `reset()` 吞诊断/不受编辑门禁；`World::new` 用 `expect` | fixed |
+| CORE-019 | P2 | 符号/数值 LU 的列结构是嵌套 `Vec`，每次分解复制 O(n) 次分配 | open |
 | TEST-001 | P1 | VSC/LCC「功率平衡」「gamma」「q」为空转断言，掩盖 CORE-002/004 | fixed |
 | TEST-002 | P2 | 部分测试名不副实或只断言有限性 | fixed |
 | TEST-003 | P2 | 链路容差 `5e-2`，文档承诺 2% | fixed |
@@ -415,18 +416,29 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 **证据**
 
-- `assemble_component` 每轮 `Mat::zeros`，[interface/residual.rs:29-31](../ccineud-core/src/interface/residual.rs#L29-L31)；`submatrix`、`dfdy.mul`、`dgdu.mul` 每次分配，[residual.rs:81-93](../ccineud-core/src/interface/residual.rs#L81-L93)。
-- 文档：热路径零分配、暂存按上界预分配，[ccineud-core.md:13](ccineud-core.md#L13)、[#L1017](ccineud-core.md#L1017)。
-- `tests/alloc_profile.rs` 只打印分配次数、从不断言为 0，且被 `#[ignore]`，[alloc_profile.rs:97](../ccineud-core/tests/alloc_profile.rs#L97)。
+- `assemble_component` 每个分量每轮用 `Mat::zeros` 重建 Jacobian、按分量新建 `offsets` 向量，[interface/residual.rs:29-37](../ccineud-core/src/interface/residual.rs#L29-L37)；每一对 (测量元件, 源元件) 都走 `submatrix` + 两次 `mul`，各分配一个矩阵，[residual.rs:81-87](../ccineud-core/src/interface/residual.rs#L81-L87)；`DenseLu::factor` 克隆 Jacobian 并分配置换向量，[newton.rs:89](../ccineud-core/src/interface/newton.rs#L89)、[dense.rs:679-686](../ccineud-core/src/linalg/dense.rs#L679-L686)；`DenseLu::solve` 再分配一个右端副本，[dense.rs:741](../ccineud-core/src/linalg/dense.rs#L741)。
+- 每个分量每轮的分配数约为 `5 + 3P`（`P` 为该分量内「有测量 × 有源」的元件对数）；单个 VSC 分量约 8 次/迭代。`InterfaceWorkspace` 本来就持有 `jacobian`/`rhs` 字段，却被整体覆盖，等于没有复用。
+- 文档：热路径零分配、暂存按上界预分配，[ccineud-core.md:13](ccineud-core.md#L13)、[ccineud-core.md:1018](ccineud-core.md#L1018)。
+
+**与 `tests/alloc_profile.rs` 无关**
+
+本项原先引用 [alloc_profile.rs:97](../ccineud-core/tests/alloc_profile.rs#L97) 的「只打印分配次数、不断言为 0、被 `#[ignore]`」，属于误读。该文件剖析的是 `compile`、`Numeric::build`、`SymbolicLu::factor` 与 `SparseLu::clone` 的分配（`factor` 约 4 次/未知量，clone 与之同数同字节），是为「把 `SymbolicLu` 的嵌套 `Vec` 拍平」做的前后对比实验，代码路径不经过 `World`、界面层或 Newton；它的 `#[ignore]` 与「只打印」是剖析工具的合理形态。热路径的零分配断言应新增在世界推进层，而不是改造这个工具——它测的 `compile`/`factor` 是重建期产物，本来就会分配。
 
 **修复方向**
 
-- 按分量预分配 Jacobian/RHS/中间矩阵，复用 `InterfaceWorkspace`；`apply_hy` 也不应每轮扫全量列。
-- 让分配剖析对热路径断言 0 次分配（或断言上界）。
+- `InterfaceWorkspace` 增加按分量上界的 Jacobian/RHS、`hy_block`/`intermediate`/`product` 暂存与 `DenseLu` 的复用缓冲；`assemble_component` 改用 `Mat::resize_zeroed` + `mul_add_into` 就地累加。`apply_hy` 保持稠密乘：它不是分配点，`Mat` 里 `H_y` 本来就是稠密的。
+- 新增 release 下的热路径零分配回归测试（计数 allocator，预热后连续 `World::step` 断言 0 次分配）；`tests/alloc_profile.rs` 保持剖析工具身份。
 
 **评估（2026-11-30，本轮未做）**
 
-需要重做 `assemble_component`/`submatrix`/`apply_hy` 的暂存布局（按分量上界预分配、稀疏行复用），并把 `tests/alloc_profile.rs` 从「打印」改成「断言上界」；这是热路径工程项，牵动求解器的内部布局。`tests/alloc_profile.rs` 已随本次提交纳入仓库（仍是 `#[ignore]` 的剖析工具），文档不再把它当作零分配断言。
+需要重做 `assemble_component`/`submatrix` 的暂存布局（按分量上界预分配、就地乘加），并把 `DenseLu` 的分解/回代缓冲提到工作区；这是热路径工程项，牵动界面层的内部布局，但不改变任何接口。叠加在步进层：`Controller::new` 每步重建排序后的步长表，也需要一并消除才能让「一步零分配」成立。
+
+**修复（2026-12-01）**
+
+- `InterfaceWorkspace` 增加 `offsets`、`hy_block`/`intermediate`/`product` 暂存与 `DenseLu` 的复用缓冲；新增 `Mat::resize_zeroed`（复用容量并清零），`assemble_component` 改为就地写 Jacobian/RHS、用 `mul_add_into` 做两级链式乘加，`DenseLu::refactor`/`solve_with` 在既有缓冲上分解与回代。每轮 Newton 的分配从 `5 + 3P` 降到 0，只在首次装配时按分量上界增长一次缓冲。
+- 步进层随之消除两处热路径分配：`Controller` 改为借用配置、按需求极值，不再每步收集/排序步长表；`World::advance`/`step` 内部改用 `state_ref()`，不再为读 `t`/`dt` 构造带 `frequencies` 向量的 `StateInfo`。
+- 新增 `tests/alloc_hot_path.rs`：release 下预热后连续 `World::advance` 覆盖 32 步，断言 0 次分配、0 次数值重建；步长取 `1/4096`（精确二进制分数）使 `t` 保持步长整数倍，否则浮点舍入会改变 `dt` 并触发合法的重分解。debug 下该测试标 `ignored`，因为 debug 的逐块 KCL 检查自身分配。
+- `tests/alloc_profile.rs` 保持剖析工具身份（原「断言 0」方向作废）；符号/数值 LU 结构复制造成的重建期分配另记为 CORE-019。
 
 ---
 
@@ -503,6 +515,25 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 - 先修文档签名（`reset` 是否可失败）；若保持 `()`，至少把 `reset` 分成「校验 + 应用」并在失败时保持旧状态；`World::new` 改 `expect` 为显式不变量或返回空 `Compiled` 的确定路径。
 
+### CORE-019 符号/数值 LU 的列结构是嵌套 `Vec`，每次分解复制 O(n) 次分配
+
+**证据**
+
+- `SymbolicLu` 用六个 `Vec<Vec<u32>>` 存列结构（`l_rows`/`l_slots`/`l_pos`/`u_cols`/`u_slots`/`u_pos`），[symbolic.rs:66-78](../ccineud-core/src/linalg/symbolic.rs#L66-L78)；`SparseLu` 的 `l_slots`/`l_pos`/`u_slots`/`u_pos` 同样是嵌套结构，[numeric.rs:22-34](../ccineud-core/src/linalg/numeric.rs#L22-L34)。
+- `factor` 把这些列结构逐列克隆进 `SparseLu`，[symbolic.rs:562-573](../ccineud-core/src/linalg/symbolic.rs#L562-L573)；符号分析阶段也逐消元步新建 `lk`/`lpk`/`uk`/`upk`，[symbolic.rs:477-500](../ccineud-core/src/linalg/symbolic.rs#L477-L500)。
+- 实测（release，`CCINEUD_GRID=40`，`n = 4720`）：`factor` 共 18882 次分配，恰为 4.00 次/未知量；`SparseLu::clone` 的分配次数与字节数都与 `factor` 完全相同，说明这部分分配就是结构复制，数值消元本身几乎不分配。
+
+**影响**
+
+- 每次数值重建付 O(n) 次小分配，而不是常数次大分配；CORE-013 复用符号分解之后，`factor` 的这一段成本仍在。它是重建期成本，不属于「热路径零分配」契约（见 CORE-014）。
+
+**修复方向**
+
+- 把 `SymbolicLu` 与 `SparseLu` 的列结构改成「扁平 `Vec<u32>` + 每列偏移」，分析阶段直接向扁平缓冲追加；`factor`/`solve` 按偏移切片访问，克隆变成少量大块 `memcpy`。
+- 可选：给 `tests/alloc_profile.rs` 增加 `factor` 的分配上界断言（如 ≤ 1 次/未知量）作为性能回归门槛；它不是热路径，不要求 0。
+
+**评估**：pre-alpha 的纯性能项，不改变结果。验收前提是拍平前后 `factor`/`solve` 的结果逐位一致（现有单测与 `tests/elements.rs`/`tests/circuits.rs` 已覆盖），并用 `tests/alloc_profile.rs` 记录前后分配数。
+
 ---
 
 ## 测试与文档
@@ -543,7 +574,7 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 - 事务性（失败 `load`/`finish_edits` 不推进 `topo_epoch`、失败 `load` 不改网表）。
 - `load` 清空事件、`compact` 重映射事件、删除元件后事件丢弃并告警。
 - 存档往返的「事件表与状态逐位一致」、改初值方案后导入被拒。
-- 零分配断言（见 CORE-014）。
+- 零分配断言（见 CORE-014；已由 `tests/alloc_hot_path.rs` 覆盖）。
 - KCL debug 断言（见 TEST-005）。
 
 ### TEST-005 KCL debug 检查被文档删除
@@ -570,7 +601,7 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 - 文档声称的 2% 链路精度、`H_y` 复量参考、`n=1↔n=3` 逐位一致、事务性、事件重映射、存档逐位续跑等均无对应测试（TEST-003/004）。
 - `progress.md` 仍写「109 个单测 + 5 个集成测试」，实际为 117 + 43（另 3 ignored），已过时。
-- `tests/alloc_profile.rs` 未跟踪但已被文档列为测试文件；要么提交，要么从文档移除。
+- `tests/alloc_profile.rs` 曾未跟踪但已被文档列为测试文件；现随 `e7e83f5` 纳入仓库，文档也改为按「符号/数值 LU 分配剖析」描述（CORE-019），不再当作热路径零分配断言。
 
 ---
 
@@ -615,3 +646,4 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 ## 修复记录（2026-12-01）
 
 - **CORE-013（部分）**：结构级重建复用未变簇的符号分解——`Cluster.symbolic` 按所有权转移复用（`PendingCompiled`，不含智能指针），新增 `symbolic_key` 与 `compile_reusing`，`finish_edits` 与结构级事件接入；数值 LU 与 $H_y$ 仍全量重做，本项保持 `partial`（详见该节）。
+- **CORE-014**：界面 Newton 的组装与稠密 LU 全部改到 `InterfaceWorkspace` 的复用缓冲上（`Mat::resize_zeroed`、`mul_add_into`、`DenseLu::refactor`/`solve_with`）；`Controller` 不再每步分配，`advance`/`step` 内部改用 `state_ref()`；新增 release 下的 `tests/alloc_hot_path.rs` 断言预热后连续 32 步零分配、零数值重建（debug 下因 debug KCL 检查分配而标 `ignored`）。原先「把 `tests/alloc_profile.rs` 改成零分配断言」的方向作废：该文件是符号/数值 LU 的剖析工具，结构复制分配另记 CORE-019（open）。

@@ -7,10 +7,9 @@
 
 use crate::compile::Compiled;
 use crate::diag::Code;
-use crate::linalg::{DenseLu, Mat};
+use crate::linalg::Mat;
 use crate::model::{ElementOp, Netlist, ResidualCtx, SourceCtx};
 
-use super::residual::assemble_component;
 use super::{InterfaceStep, InterfaceWorkspace};
 
 /// Newton did not converge (or hit a singular Jacobian / non-finite value /
@@ -77,20 +76,15 @@ impl InterfaceWorkspace {
                 if component.u_len == 0 {
                     continue;
                 }
-                assemble_component(
-                    compiled,
-                    &self.works,
-                    hy,
-                    component_index,
-                    &self.f,
-                    &mut self.jacobian,
-                    &mut self.rhs,
-                );
-                let lu = match DenseLu::factor(&self.jacobian) {
-                    Ok(lu) => lu,
-                    Err(_) => return Err(NewtonFailure::new(iteration + 1, Code::NumericSingular)),
-                };
-                if lu.solve(&mut self.rhs).is_err() {
+                self.assemble_component(compiled, hy, component_index);
+                if self.lu.refactor(&self.jacobian).is_err() {
+                    return Err(NewtonFailure::new(iteration + 1, Code::NumericSingular));
+                }
+                if self
+                    .lu
+                    .solve_with(&mut self.rhs, &mut self.lu_scratch)
+                    .is_err()
+                {
                     return Err(NewtonFailure::new(iteration + 1, Code::NumericSingular));
                 }
                 for (local, &slot) in component.u_global.iter().enumerate() {

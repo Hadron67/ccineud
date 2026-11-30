@@ -41,6 +41,18 @@ impl Mat {
         m
     }
 
+    /// Resizes to `rows x cols` and zeroes every entry, reusing the existing
+    /// buffer. This is the in-place counterpart of [`Mat::zeros`] for scratch
+    /// matrices: once the buffer has grown to the largest size seen, later
+    /// calls do not allocate.
+    pub fn resize_zeroed(&mut self, rows: u32, cols: u32) {
+        let len = Mat::len_of(rows, cols).expect("matrix dimensions overflow usize");
+        self.data.resize(len, 0.0);
+        self.data.fill(0.0);
+        self.rows = rows;
+        self.cols = cols;
+    }
+
     /// Identity matrix.
     pub fn identity(n: u32) -> Mat {
         let mut m = Mat::zeros(n, n);
@@ -675,19 +687,39 @@ pub struct DenseLu {
 }
 
 impl DenseLu {
+    /// Empty factorisation; [`DenseLu::refactor`] fills it.
+    pub fn empty() -> DenseLu {
+        DenseLu {
+            lu: Mat::zeros(0, 0),
+            perm: Vec::new(),
+        }
+    }
+
     /// Factorises a square matrix.
     pub fn factor(matrix: &Mat) -> Result<DenseLu, DenseError> {
+        let mut lu = DenseLu::empty();
+        lu.refactor(matrix)?;
+        Ok(lu)
+    }
+
+    /// Factorises `matrix` into the existing buffers.
+    ///
+    /// The counterpart of [`DenseLu::factor`] for scratch storage: once the
+    /// buffers have grown to the matrix size, repeated calls do not allocate.
+    pub fn refactor(&mut self, matrix: &Mat) -> Result<(), DenseError> {
         if matrix.rows != matrix.cols {
             return Err(DenseError::NotSquare);
         }
         let n = matrix.nrows();
-        let mut lu = matrix.clone();
-        let mut perm: Vec<u32> = (0..n as u32).collect();
+        self.lu.resize_zeroed(matrix.rows, matrix.cols);
+        self.lu.data.copy_from_slice(&matrix.data);
+        self.perm.clear();
+        self.perm.extend(0..n as u32);
         for k in 0..n {
             let mut pivot = k;
-            let mut best = lu.at(k, k).abs();
+            let mut best = self.lu.at(k, k).abs();
             for i in (k + 1)..n {
-                let v = lu.at(i, k).abs();
+                let v = self.lu.at(i, k).abs();
                 if v > best {
                     best = v;
                     pivot = i;
@@ -697,27 +729,27 @@ impl DenseLu {
                 return Err(DenseError::Singular);
             }
             if pivot != k {
-                perm.swap(pivot, k);
+                self.perm.swap(pivot, k);
                 for j in 0..n {
                     let a = k * n + j;
                     let b = pivot * n + j;
-                    lu.data.swap(a, b);
+                    self.lu.data.swap(a, b);
                 }
             }
-            let pivot_value = lu.at(k, k);
+            let pivot_value = self.lu.at(k, k);
             for i in (k + 1)..n {
-                let factor = lu.at(i, k) / pivot_value;
-                lu.set(i, k, factor);
+                let factor = self.lu.at(i, k) / pivot_value;
+                self.lu.set(i, k, factor);
                 if factor == 0.0 {
                     continue;
                 }
                 for j in (k + 1)..n {
-                    let updated = lu.at(i, j) - factor * lu.at(k, j);
-                    lu.set(i, j, updated);
+                    let updated = self.lu.at(i, j) - factor * self.lu.at(k, j);
+                    self.lu.set(i, j, updated);
                 }
             }
         }
-        Ok(DenseLu { lu, perm })
+        Ok(())
     }
 
     /// Dimension of the factored system.
@@ -734,32 +766,42 @@ impl DenseLu {
 
     /// Solves `A x = b` in place.
     pub fn solve(&self, b: &mut [f64]) -> Result<(), DenseError> {
+        let mut scratch = Vec::new();
+        self.solve_with(b, &mut scratch)
+    }
+
+    /// Solves `A x = b` in place, using `scratch` as the permutation buffer.
+    ///
+    /// The counterpart of [`DenseLu::solve`] for scratch storage: the caller
+    /// keeps `scratch` across calls and repeated solves do not allocate.
+    pub fn solve_with(&self, b: &mut [f64], scratch: &mut Vec<f64>) -> Result<(), DenseError> {
         let n = self.n();
         if b.len() != n {
             return Err(DenseError::DimensionMismatch);
         }
-        let mut x = vec![0.0; n];
+        scratch.clear();
+        scratch.resize(n, 0.0);
         for i in 0..n {
-            x[i] = b[self.perm[i] as usize];
+            scratch[i] = b[self.perm[i] as usize];
         }
         // Forward substitution, L unit lower triangular.
         for i in 0..n {
-            let mut acc = x[i];
+            let mut acc = scratch[i];
             for j in 0..i {
-                acc -= self.lu.at(i, j) * x[j];
+                acc -= self.lu.at(i, j) * scratch[j];
             }
-            x[i] = acc;
+            scratch[i] = acc;
         }
         // Back substitution, U upper triangular.
         for i in (0..n).rev() {
-            let mut acc = x[i];
+            let mut acc = scratch[i];
             for j in (i + 1)..n {
-                acc -= self.lu.at(i, j) * x[j];
+                acc -= self.lu.at(i, j) * scratch[j];
             }
-            x[i] = acc / self.lu.at(i, i);
+            scratch[i] = acc / self.lu.at(i, i);
         }
         for i in 0..n {
-            b[i] = x[i];
+            b[i] = scratch[i];
         }
         Ok(())
     }
@@ -864,6 +906,55 @@ mod tests {
     fn dense_lu_singular() {
         let a = Mat::from_rows(&[&[1.0, 2.0], &[2.0, 4.0]]).unwrap();
         assert!(matches!(DenseLu::factor(&a), Err(DenseError::Singular)));
+    }
+
+    #[test]
+    fn resize_zeroed_reuses_the_buffer() {
+        let mut m = Mat::zeros(2, 3);
+        let capacity = m.data.capacity();
+        m.data[0] = 7.0;
+        m.resize_zeroed(3, 2);
+        assert_eq!((m.rows, m.cols), (3, 2));
+        assert_eq!(m.data.len(), 6);
+        assert!(m.data.iter().all(|value| *value == 0.0));
+        assert_eq!(m.data.capacity(), capacity, "the buffer must be reused");
+        m.resize_zeroed(1, 1);
+        assert_eq!((m.rows, m.cols), (1, 1));
+        assert_eq!(m.data, vec![0.0]);
+        assert_eq!(m.data.capacity(), capacity);
+    }
+
+    #[test]
+    fn refactor_into_existing_buffers_matches_factor() {
+        let a = Mat::from_rows(&[&[4.0, 3.0], &[6.0, 3.0]]).unwrap();
+        let b = Mat::from_rows(&[&[2.0, -1.0], &[-1.0, 2.0]]).unwrap();
+        let reference = DenseLu::factor(&a).unwrap();
+        let mut lu = DenseLu::empty();
+        lu.refactor(&a).unwrap();
+        assert_eq!(lu.n(), reference.n());
+        assert_eq!(lu.lu(), reference.lu());
+        let mut scratch = Vec::new();
+        for matrix in [&a, &a, &b] {
+            lu.refactor(matrix).unwrap();
+            let mut rhs = vec![8.0, -11.0];
+            let mut expected = rhs.clone();
+            DenseLu::factor(matrix)
+                .unwrap()
+                .solve(&mut expected)
+                .unwrap();
+            lu.solve_with(&mut rhs, &mut scratch).unwrap();
+            for (got, want) in rhs.iter().zip(&expected) {
+                assert!(approx(*got, *want), "got {got}, want {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_lu_singular_after_refactor() {
+        let mut lu = DenseLu::empty();
+        lu.refactor(&Mat::identity(2)).unwrap();
+        let singular = Mat::from_rows(&[&[1.0, 2.0], &[2.0, 4.0]]).unwrap();
+        assert!(matches!(lu.refactor(&singular), Err(DenseError::Singular)));
     }
 
     #[test]
