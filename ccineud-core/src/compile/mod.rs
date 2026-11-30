@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use crate::diag::{has_error, Diagnostics};
 use crate::ids::ElementId;
-use crate::linalg::{Pattern, SymbolicLu};
+use crate::linalg::{LocalBlock, Pattern, SymbolicLu};
 use crate::model::spec::{
     ColumnSpec, ElementPlan, FreqReport, InterfaceUnknown, MeasureTarget, Origin,
 };
@@ -47,7 +47,99 @@ pub struct Cluster {
     /// `C` non-zero pattern, shared by both channels.
     pub c_pattern: Option<Pattern>,
     /// Symbolic LU of the `K` pattern, shared by both channels.
+    ///
+    /// A structural rebuild moves this value out of the previous product when
+    /// the cluster did not change; it is owned, never shared.
     pub symbolic: Option<SymbolicLu>,
+    /// Inputs of the symbolic analysis besides the `K` pattern itself, kept so
+    /// that a rebuild can tell whether this cluster's factorisation still
+    /// applies; see [`PendingCompiled`].
+    pub(crate) symbolic_key: Option<SymbolicKey>,
+}
+
+/// Everything the symbolic analysis reads besides the `K` pattern.
+///
+/// [`SymbolicLu::analyze_mna`] is a pure function of the pattern, the number of
+/// node-voltage columns and the element-local blocks ([`LocalBlock`]), so two
+/// clusters with equal keys and equal patterns have bit-identical
+/// factorisations. The global block slots are not part of it: their numbering
+/// never reaches the analysis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SymbolicKey {
+    /// Number of node-voltage columns (the leading tableau columns/rows).
+    node_count: u32,
+    /// Element-local equation blocks, in numbering order.
+    local_blocks: Vec<LocalBlock>,
+}
+
+/// A product whose unchanged clusters have not received their symbolic LU yet.
+///
+/// Handing a factorisation over is destructive for the previous product (it is
+/// moved, not copied or shared), so it may only happen once every fallible step
+/// of the caller succeeded — in particular the initial-value-plan validation,
+/// which runs *after* compilation. This type makes that order mandatory: the
+/// [`Compiled`] can only be obtained through [`PendingCompiled::into_compiled`],
+/// which performs the transfer.
+#[derive(Debug)]
+pub(crate) struct PendingCompiled {
+    compiled: Compiled,
+    /// `(new cluster, previous cluster)` pairs whose factorisation is still
+    /// owned by the previous product.
+    transfers: Vec<(usize, usize)>,
+}
+
+impl PendingCompiled {
+    /// The product being built, without the transferred factorisations.
+    ///
+    /// Everything that runs before finalisation (the initial-value-plan check
+    /// and the state carry-over) only reads numbering, slots and measurements,
+    /// never the symbolic LU, so a missing factorisation is not observable
+    /// there.
+    pub(crate) fn compiled(&self) -> &Compiled {
+        &self.compiled
+    }
+
+    /// Clusters whose factorisation still lives in the previous product.
+    ///
+    /// Tests only.
+    #[cfg(test)]
+    pub(crate) fn transfers(&self) -> &[(usize, usize)] {
+        &self.transfers
+    }
+
+    /// Stamps the numbering version before the product leaves the builder.
+    #[must_use]
+    pub(crate) fn with_numbering_version(mut self, version: u32) -> PendingCompiled {
+        self.compiled.numbering_version = version;
+        self
+    }
+
+    /// Moves the pending factorisations out of `previous` and returns the
+    /// product.
+    ///
+    /// `previous` must be the product this compilation matched against. The
+    /// transfer runs after the caller accepted the product, so a failed
+    /// compilation or a failed plan check never emptied the old one.
+    pub(crate) fn into_compiled(mut self, previous: &mut Compiled) -> Compiled {
+        let transfers = core::mem::take(&mut self.transfers);
+        for (new_cluster, old_cluster) in &transfers {
+            let symbolic = previous
+                .clusters
+                .get_mut(*old_cluster)
+                .and_then(|cluster| cluster.symbolic.take())
+                .expect("the previous product still owns the transferred symbolic LU");
+            self.compiled.clusters[*new_cluster].symbolic = Some(symbolic);
+        }
+        self.compiled.symbolic_reuses = transfers.len() as u32;
+        debug_assert!(
+            self.compiled
+                .clusters
+                .iter()
+                .all(|cluster| cluster.blocks == [None, None] || cluster.symbolic.is_some()),
+            "every live block needs a symbolic LU after the transfer"
+        );
+        self.compiled
+    }
 }
 
 /// Interface slots of one element (`u`, `z`, `y` and its snapshot columns).
@@ -236,6 +328,9 @@ pub struct Compiled {
     pub skipped_blocks: u32,
     /// Interface Newton components.
     pub interface_components: Vec<InterfaceComponent>,
+    /// Number of cluster symbolic factorisations taken over from the previous
+    /// product during this compilation (diagnostics/tests only).
+    pub symbolic_reuses: u32,
 }
 
 impl Compiled {
@@ -264,6 +359,7 @@ impl Compiled {
             warnings: Vec::new(),
             skipped_blocks: 0,
             interface_components: Vec::new(),
+            symbolic_reuses: 0,
         }
     }
 
@@ -325,7 +421,46 @@ pub fn compile(
     init_channels: InitChannels,
     topo_epoch: u32,
 ) -> Result<Compiled, Diagnostics> {
-    let mut builder = Builder::new(netlist, init_channels, topo_epoch);
+    let (compiled, transfers) = compile_inner(netlist, init_channels, topo_epoch, None)?;
+    debug_assert!(
+        transfers.is_empty(),
+        "a fresh compilation cannot inherit a factorisation"
+    );
+    Ok(compiled)
+}
+
+/// Recompiles a netlist, taking the symbolic LU of the clusters that the change
+/// did not touch over from `previous`.
+///
+/// A cluster's factorisation still applies when its `K` pattern and the
+/// analysis inputs (node-voltage count and element-local blocks) are unchanged,
+/// so the product is bit-identical to a fresh [`compile`]; only the analysis
+/// work is skipped. Global `x`/row slots may shift: they never reach the
+/// analysis.
+///
+/// The result is a [`PendingCompiled`]: the factorisations still live in
+/// `previous` until [`PendingCompiled::into_compiled`] moves them over, which
+/// must happen *after* the caller's own checks (see the type documentation).
+pub(crate) fn compile_reusing(
+    netlist: &Netlist,
+    init_channels: InitChannels,
+    topo_epoch: u32,
+    previous: &Compiled,
+) -> Result<PendingCompiled, Diagnostics> {
+    let (compiled, transfers) = compile_inner(netlist, init_channels, topo_epoch, Some(previous))?;
+    Ok(PendingCompiled {
+        compiled,
+        transfers,
+    })
+}
+
+fn compile_inner(
+    netlist: &Netlist,
+    init_channels: InitChannels,
+    topo_epoch: u32,
+    previous: Option<&Compiled>,
+) -> Result<(Compiled, Vec<(usize, usize)>), Diagnostics> {
+    let mut builder = Builder::new(netlist, init_channels, topo_epoch, previous);
     builder.fill_specs();
     builder.check_basic();
     if has_error(&builder.diags) {
@@ -381,6 +516,15 @@ pub(crate) struct Builder<'a> {
     pub netlist: &'a Netlist,
     pub init_channels: InitChannels,
     pub topo_epoch: u32,
+    /// Product this compilation may hand unchanged symbolic factorisations
+    /// over from.
+    pub previous: Option<&'a Compiled>,
+    /// Previous clusters whose factorisation is already claimed by this build;
+    /// twins must pair up one to one, because the transfer is destructive.
+    pub claimed: Vec<bool>,
+    /// `(new cluster, previous cluster)` transfers, executed once the caller
+    /// accepts the product.
+    pub transfers: Vec<(usize, usize)>,
     pub diags: Diagnostics,
     pub specs: Vec<Option<ElementSpec>>,
     pub elements: Vec<Option<ElementCompiled>>,
@@ -423,12 +567,21 @@ pub(crate) struct ClusterNumbering {
 }
 
 impl<'a> Builder<'a> {
-    fn new(netlist: &'a Netlist, init_channels: InitChannels, topo_epoch: u32) -> Builder<'a> {
+    fn new(
+        netlist: &'a Netlist,
+        init_channels: InitChannels,
+        topo_epoch: u32,
+        previous: Option<&'a Compiled>,
+    ) -> Builder<'a> {
         let slots = netlist.elements.capacity();
+        let claims = previous.map_or(0, |previous| previous.clusters.len());
         Builder {
             netlist,
             init_channels,
             topo_epoch,
+            previous,
+            claimed: vec![false; claims],
+            transfers: Vec::new(),
             diags: Vec::new(),
             specs: vec![None; slots],
             elements: vec![None; slots],
@@ -584,6 +737,7 @@ impl<'a> Builder<'a> {
                 k_pattern: None,
                 c_pattern: None,
                 symbolic: None,
+                symbolic_key: None,
             })
             .collect();
         self.skip = vec![[false, false]; self.clusters.len()];
@@ -736,9 +890,11 @@ impl<'a> Builder<'a> {
         self.interface_components = components;
     }
 
-    /// Builds the snapshot layout and returns the product.
-    fn finish(mut self) -> Result<Compiled, Diagnostics> {
+    /// Builds the snapshot layout and returns the product plus the pending
+    /// factorisation transfers.
+    fn finish(mut self) -> Result<(Compiled, Vec<(usize, usize)>), Diagnostics> {
         let topology = self.topology.take().expect("topology built");
+        let transfers = core::mem::take(&mut self.transfers);
         let mut layout = Layout {
             topo_epoch: self.topo_epoch,
             nodes: vec![None; self.netlist.nodes.capacity()],
@@ -801,23 +957,27 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|blocks| blocks.iter().filter(|skipped| **skipped).count() as u32)
             .sum();
-        Ok(Compiled {
-            topo_epoch: self.topo_epoch,
-            numbering_version: 0,
-            topology,
-            clusters: self.clusters,
-            blocks: self.blocks,
-            elements: self.elements,
-            measures: self.measures,
-            layout,
-            x_len: self.x_len,
-            row_len: self.row_len,
-            n_z: self.n_z,
-            n_u: self.n_u,
-            warnings,
-            skipped_blocks,
-            interface_components: self.interface_components,
-        })
+        Ok((
+            Compiled {
+                topo_epoch: self.topo_epoch,
+                numbering_version: 0,
+                topology,
+                clusters: self.clusters,
+                blocks: self.blocks,
+                elements: self.elements,
+                measures: self.measures,
+                layout,
+                x_len: self.x_len,
+                row_len: self.row_len,
+                n_z: self.n_z,
+                n_u: self.n_u,
+                warnings,
+                skipped_blocks,
+                interface_components: self.interface_components,
+                symbolic_reuses: 0,
+            },
+            transfers,
+        ))
     }
 }
 
@@ -864,7 +1024,9 @@ pub(crate) fn plan_interface_slots(plan: &ElementPlan) -> u32 {
 mod tests {
     use super::*;
     use crate::diag::Code;
+    use crate::ids::ElementId;
     use crate::ids::NodeId;
+    use crate::linalg::SymbolicLu;
     use crate::model::{ElementData, Generator, Vsc, Waveform};
 
     fn codes(diagnostics: &Diagnostics) -> Vec<Code> {
@@ -878,6 +1040,135 @@ mod tests {
         let node = netlist.add_node();
         netlist.set_preferred_reference(node, true).unwrap();
         node
+    }
+
+    /// Two independent voltage dividers. The second one has a parallel branch,
+    /// so the two clusters carry different patterns and can be told apart.
+    ///
+    /// Returns `(a, b)` of each divider (the midpoint relayed to `b`) and one
+    /// element per divider, used to look the cluster index up.
+    fn two_dividers() -> (Netlist, Vec<(NodeId, NodeId)>, Vec<ElementId>) {
+        let mut netlist = Netlist::new();
+        let mut nodes = Vec::new();
+        let mut elements = Vec::new();
+        for extra_branch in [false, true] {
+            let g = reference_node(&mut netlist);
+            let a = netlist.add_node();
+            let b = netlist.add_node();
+            let source = netlist.add_element(ElementData::voltage_source(
+                Some(Waveform::Const(0.0)),
+                None,
+            ));
+            netlist.connect(source, 0, a).unwrap();
+            netlist.connect(source, 1, g).unwrap();
+            let r1 = netlist.add_element(ElementData::resistor(1.0));
+            netlist.connect(r1, 0, a).unwrap();
+            netlist.connect(r1, 1, b).unwrap();
+            let r2 = netlist.add_element(ElementData::resistor(2.0));
+            netlist.connect(r2, 0, b).unwrap();
+            netlist.connect(r2, 1, g).unwrap();
+            if extra_branch {
+                let r3 = netlist.add_element(ElementData::resistor(3.0));
+                netlist.connect(r3, 0, b).unwrap();
+                netlist.connect(r3, 1, g).unwrap();
+            }
+            nodes.push((a, b));
+            elements.push(r1);
+        }
+        (netlist, nodes, elements)
+    }
+
+    fn cluster_of(compiled: &Compiled, element: ElementId) -> usize {
+        compiled
+            .element(element)
+            .expect("element")
+            .cluster
+            .expect("cluster") as usize
+    }
+
+    /// Two symbolic factorisations are interchangeable only if every field the
+    /// numeric factor reads matches.
+    fn assert_same_symbolic(left: &SymbolicLu, right: &SymbolicLu) {
+        assert_eq!(left.n(), right.n());
+        assert_eq!(left.filled_pattern(), right.filled_pattern());
+        assert_eq!(left.column_order(), right.column_order());
+        assert_eq!(left.fill_nnz(), right.fill_nnz());
+        for step in 0..left.n() {
+            assert_eq!(left.pivot_row(step), right.pivot_row(step), "pivot {step}");
+        }
+    }
+
+    #[test]
+    fn a_structural_rebuild_reuses_the_unchanged_cluster_symbolic() {
+        let (mut netlist, nodes, elements) = two_dividers();
+        let mut before = compile(&netlist, [false, false], 1).expect("compiles");
+        assert_eq!(before.clusters.len(), 2);
+        assert_eq!(before.symbolic_reuses, 0);
+        let changed_before = cluster_of(&before, elements[0]);
+        let unchanged_before = cluster_of(&before, elements[1]);
+        assert_ne!(changed_before, unchanged_before);
+
+        // A new branch in the first cluster: its pattern gains a row/column.
+        let (a, b) = nodes[0];
+        let extra = netlist.add_element(ElementData::resistor(4.0));
+        netlist.connect(extra, 0, a).unwrap();
+        netlist.connect(extra, 1, b).unwrap();
+
+        let pending = compile_reusing(&netlist, [false, false], 2, &before).expect("compiles");
+        let changed = cluster_of(pending.compiled(), elements[0]);
+        let unchanged = cluster_of(pending.compiled(), elements[1]);
+        // Only the untouched cluster is taken over; the edited one is analysed
+        // again (its pattern changed). The transferred value is still owned by
+        // the previous product at this point.
+        assert_eq!(pending.transfers(), &[(unchanged, unchanged_before)]);
+        assert!(!pending.transfers().iter().any(|(new, _)| *new == changed));
+        assert!(pending.compiled().clusters[changed].symbolic.is_some());
+        assert!(pending.compiled().clusters[unchanged].symbolic.is_none());
+        assert!(before.clusters[unchanged_before].symbolic.is_some());
+
+        let rebuilt = pending.into_compiled(&mut before);
+        assert_eq!(rebuilt.symbolic_reuses, 1);
+        // The factorisation changed hands: the old product no longer owns it.
+        assert!(before.clusters[unchanged_before].symbolic.is_none());
+        assert!(rebuilt.clusters[unchanged].symbolic.is_some());
+
+        // The whole product matches a compilation without any reuse.
+        let fresh = compile(&netlist, [false, false], 2).expect("compiles");
+        for index in 0..rebuilt.clusters.len() {
+            assert_same_symbolic(
+                rebuilt.clusters[index].symbolic.as_ref().expect("symbolic"),
+                fresh.clusters[index].symbolic.as_ref().expect("symbolic"),
+            );
+        }
+        assert_eq!(rebuilt.topo_epoch, 2);
+    }
+
+    #[test]
+    fn a_structural_change_that_keeps_the_pattern_reuses_every_symbolic() {
+        let (mut netlist, _, _) = two_dividers();
+        let mut before = compile(&netlist, [false, false], 1).expect("compiles");
+        // A free node is a structural change (a new `NodeId`), but it carries no
+        // terminal: clusters, numbers and patterns stay the same.
+        netlist.add_node();
+        let pending = compile_reusing(&netlist, [false, false], 2, &before).expect("compiles");
+        assert_eq!(pending.compiled().clusters.len(), before.clusters.len());
+        assert_eq!(pending.transfers().len(), before.clusters.len());
+        assert!(pending
+            .compiled()
+            .clusters
+            .iter()
+            .all(|cluster| cluster.symbolic.is_none()));
+
+        let rebuilt = pending.into_compiled(&mut before);
+        assert_eq!(rebuilt.symbolic_reuses, before.clusters.len() as u32);
+        assert!(before
+            .clusters
+            .iter()
+            .all(|cluster| cluster.symbolic.is_none()));
+        assert!(rebuilt
+            .clusters
+            .iter()
+            .all(|cluster| cluster.symbolic.is_some()));
     }
 
     #[test]

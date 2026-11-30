@@ -9,7 +9,7 @@ use crate::model::Channel;
 
 use super::block::{DataColumn, InterfaceColumn};
 use super::topology::elements_by_cluster;
-use super::{interface_z_slot, plan_interface_slots, Builder, ElementCompiled};
+use super::{interface_z_slot, plan_interface_slots, Builder, ElementCompiled, SymbolicKey};
 
 /// Position of one plan term in a local block matrix.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -180,23 +180,66 @@ impl Builder<'_> {
 
             let k_pattern = Pattern::from_pairs(rows, x_len, k_pairs);
             let c_pattern = Pattern::from_pairs(rows, x_len, c_pairs);
-            let symbolic = match SymbolicLu::analyze_mna(&k_pattern, node_count, &local_blocks) {
-                Ok(symbolic) => Some(symbolic),
-                Err(_) => {
-                    let mut diagnostic = Diagnostic::error(Code::SymbolicSingular).with_message(
-                        "K pattern is structurally singular: no stable pivot ordering exists",
-                    );
-                    for element in &cluster_elements[cluster_index] {
-                        diagnostic = diagnostic.with_element(*element);
-                    }
-                    self.diags.push(diagnostic);
+            let key = SymbolicKey {
+                node_count,
+                local_blocks,
+            };
+            // An unchanged cluster hands its factorisation over; the analysis
+            // is a pure function of the pattern and the key, so the inherited
+            // factor is bit-identical to a fresh one. The value itself stays in
+            // the previous product until the caller accepts this one.
+            let symbolic = match self.reusable_partner(&k_pattern, &key) {
+                Some(previous_cluster) => {
+                    self.claimed[previous_cluster] = true;
+                    self.transfers.push((cluster_index, previous_cluster));
                     None
                 }
+                None => match SymbolicLu::analyze_mna(&k_pattern, node_count, &key.local_blocks) {
+                    Ok(symbolic) => Some(symbolic),
+                    Err(_) => {
+                        let mut diagnostic = Diagnostic::error(Code::SymbolicSingular)
+                            .with_message(
+                            "K pattern is structurally singular: no stable pivot ordering exists",
+                        );
+                        for element in &cluster_elements[cluster_index] {
+                            diagnostic = diagnostic.with_element(*element);
+                        }
+                        self.diags.push(diagnostic);
+                        None
+                    }
+                },
             };
             self.clusters[cluster_index].k_pattern = Some(k_pattern);
             self.clusters[cluster_index].c_pattern = Some(c_pattern);
             self.clusters[cluster_index].symbolic = symbolic;
+            self.clusters[cluster_index].symbolic_key = Some(key);
         }
+    }
+
+    /// Previous cluster whose factorisation still applies to the cluster being
+    /// built, if any.
+    ///
+    /// [`SymbolicLu::analyze_mna`] is a pure function of the `K` pattern, the
+    /// node-voltage count and the element-local blocks, so equality of those
+    /// three makes the previous factorisation exactly the one a fresh analysis
+    /// would build; comparing the pattern itself (rather than a hash) keeps the
+    /// test exact. Global `x`/row slots never reach the analysis, so a rebuild
+    /// that only shifts other clusters still matches. Clusters that are
+    /// structurally identical must pair up one to one, because taking a
+    /// factorisation over is destructive.
+    fn reusable_partner(&self, k_pattern: &Pattern, key: &SymbolicKey) -> Option<usize> {
+        let previous = self.previous?;
+        previous
+            .clusters
+            .iter()
+            .enumerate()
+            .find(|(index, cluster)| {
+                !self.claimed[*index]
+                    && cluster.symbolic.is_some()
+                    && cluster.symbolic_key.as_ref() == Some(key)
+                    && cluster.k_pattern.as_ref() == Some(k_pattern)
+            })
+            .map(|(index, _)| index)
     }
 
     /// Maps the local positions onto pattern slots and builds the `Data` /

@@ -27,7 +27,7 @@
 | CORE-010 | P1 | `import_state` 丢失 ω 更新/隐式欧拉调度与 `warnings` | fixed |
 | CORE-011 | P1 | 组电流状态搬运按偏移且未取 `min`，非语义键 | fixed |
 | CORE-012 | P2 | `Dirty` 是标量，不是文档要求的按块等级；事件/ω 不累计 | fixed |
-| CORE-013 | P2 | 结构级重建全量丢弃 `Numeric`，无按块细化与符号分解复用 | deferred |
+| CORE-013 | P2 | 结构级重建全量丢弃 `Numeric`，无按块细化与符号分解复用 | partial |
 | CORE-014 | P2 | 界面 Newton 组装每轮分配内存，违反热路径零分配 | deferred |
 | CORE-015 | P2 | 参数元数据不驱动校验，与 `param_codes` 两套真值 | fixed |
 | CORE-016 | P2 | 组电流编号序与组电流表未按文档实现 | deferred |
@@ -398,6 +398,17 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 
 典型性能架构项：要在 `finish_edits` 的结构级路径上按块比较新旧簇/模式并挑选可复用的 `symbolic`/`Numeric`，还要处理槽位整体平移；正确性风险与工作量都远超局部修补。文档已把「首版全量重建」写成现状（`ccineud-core.md` 的「结构级重建」与测试章节的覆盖缺口），该优化作为后续性能工作保留。
 
+**部分修复（2026-12-01）**：符号分解复用已落地；数值 LU、$H_y$ 的按块重建仍未做，本项保持 `partial`。
+
+- `Cluster.symbolic` 保持 `Option<SymbolicLu>`（不引入 `Arc`/`Rc`）；新增 `Cluster.symbolic_key`（节点电压列数 + 元件局部块的行/列区间），与 `Cluster.k_pattern` 一起构成符号分析的**精确输入**。`analyze_mna` 只依赖这三项，所以键相等即结果逐字段相同，编号平移（别的簇的 `x_start`/`row_start` 变化）不影响判定。
+- 新增 `compile::compile_reusing(netlist, init_channels, epoch, previous)`：`build_patterns` 先在 `previous` 的簇里找「`K` 模式与 `symbolic_key` 都相等、且本次编译尚未占用」的簇（同构簇必须一对一配对，因为转移是破坏性的），命中就只记下 `(新簇, 旧簇)` 转移并把该簇留空，否则照旧 `analyze_mna`。`compile` 保留为无复用入口。
+- 返回值是 `PendingCompiled`：转移在 `into_compiled(&mut previous)` 里用 `mem::take` 完成，调用方**必须**在全部可能失败的操作之后调用它（`finish_edits` 与结构级事件都要先过 `validate_initial_plan_lenient`）。类型上拿不到未转移的 `Compiled`，「忘记转移」被排除；失败的编译或失败的初值方案校验都不会掏空旧产物。
+- 接线：`finish_edits` 的结构级提交与 `advance` 的结构级事件改走 `compile_reusing`（后者此前也在重编译）；`load` / `compact` 仍走 `compile`，行为不变。
+- 因为继承的因子化与重新分析逐字段相同，`Compiled` 仍是「网表 + 配置」的确定函数，确定性/重放测试不受影响；`Compiled.symbolic_reuses` 记录本次继承了几个簇（诊断/测试用）。
+- 验收测试：`compile/mod.rs::a_structural_rebuild_reuses_the_unchanged_cluster_symbolic`（变化簇重新分析、未变簇只记一条转移并在 `into_compiled` 后搬空旧产物，且整个产物与无复用编译的符号分解逐字段一致）、`compile/mod.rs::a_structural_change_that_keeps_the_pattern_reuses_every_symbolic`（只加无端子节点这类结构级但模式不变的编辑全部复用并搬空旧产物）；`world/mod.rs::a_structural_edit_reuses_the_untouched_cluster_symbolic` 与 `world/mod.rs::a_structural_event_reuses_the_untouched_cluster_symbolic` 覆盖两条提交路径，用 `symbolic_reuses` 断言只继承了未变簇。
+- 仍缺：结构级提交后 `Numeric` 整份丢弃，下一步对所有块重做数值 LU 与 $H_y$；按块复用数值产物、以及让未变簇跳过数值分解，是后续工作。
+- 实测（release，3600 节点网格 + 一个独立小分压器，改动小分压器后提交）：整份重编译约 30 ms，`finish_edits` 的结构级提交约 9 ms（含状态搬运与快照/工作区重建，`symbolic_reuses = 1`，即只继承了未变的大簇）；剩余时间主要是装配计划/模式重建、状态搬运与被改动小簇的分析。改动落在最大的簇上时复用不生效，这也是「按块细化」后续要解决的部分。
+
 ---
 
 ### CORE-014 界面 Newton 组装每轮分配
@@ -600,3 +611,7 @@ flux 列 = -9.900010      // 等于 i1.re，不是磁通
 - **TEST-004**：补上 `l0` 缩放（数值）/`L0` 秩变（结构）、右端编辑不推进 `topo_epoch`、失败的 `load`/`finish_edits` 事务性、`load` 清空事件、删除元件丢弃事件并告警、`compact` 重映射事件等用例。仍缺：$n=1$↔$n=3$ 逐位一致、统一前后逐位一致、`H_y` 复量参考、按块重建的性能断言（见 DOC-003 的更新）。
 - **TEST-005**：debug 构建在每次接受步后逐块重算 `K x − b` 的 KCL 行并与编号阶段的打点表比对（打点错位立即断言）；物理残差留给 LU 精度，文档已改成这个口径。
 - **DOC-001/002/003**：`ccineud-core.md` 的 VSC 符号约定改成与 `simulation.md` 一致，`check`/`check_with`、`reset` 签名、`Dirty` 现状、KCL 检查与测试章节同步；`progress.md` 的测试计数与缺口更新。
+
+## 修复记录（2026-12-01）
+
+- **CORE-013（部分）**：结构级重建复用未变簇的符号分解——`Cluster.symbolic` 按所有权转移复用（`PendingCompiled`，不含智能指针），新增 `symbolic_key` 与 `compile_reusing`，`finish_edits` 与结构级事件接入；数值 LU 与 $H_y$ 仍全量重做，本项保持 `partial`（详见该节）。

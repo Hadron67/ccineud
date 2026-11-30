@@ -27,7 +27,7 @@
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
 | 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
 | `api` 薄层 | ✅ | 再导出完成；跨平台接入见「跨平台边界」（新架构不再有独立 wasm 绑层） |
-| 测试 | ✅ | 149 个单测 + 49 个集成测试（另 3 个 `#[ignore]`）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对 |
+| 测试 | ✅ | 153 个单测 + 49 个集成测试（另 3 个 `#[ignore]`）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、结构级重建的符号分解复用、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对 |
 
 测试命令：
 
@@ -39,6 +39,8 @@ cargo clippy -p ccineud-core --all-targets
 **2026-11-30 修复轮**：`doc/issues.md` 里的 CORE-002~011、015、017、018 与 TEST/DOC 项已修（VSC 符号约定统一、LCC 无功符号、互感磁通列、编号版本校验、Newton 全局判据与条数校验、`check_with`、计划边越界、存档调度/告警、按端子搬运组电流、参数元数据驱动校验、快照标脏、`reset` 事务性）。CORE-012/013/014/016 复核为架构/性能项，连同 CORE-014 的分配断言留待后续；存档格式升到 v3，新增诊断码 `ElementContractViolation`。
 
 **2026-11-30 后续轮**：CORE-012 已修——`dirty` 改为按 `(簇, 通道)` 的 `Dirty` 表（结构级为全局标记），编辑、事件与 ω 更新都累计，`finish_edits` 消费结构级、`ensure_numeric` 只重建表里的数值块；见 `doc/issues.md` CORE-012。
+
+**2026-12-01**：CORE-013 部分修复——结构级重建复用未变簇的符号分解（`Cluster.symbolic` 按所有权转移复用，`PendingCompiled` 在校验后搬移，不含智能指针；新增 `compile::compile_reusing`，`finish_edits` 与结构级事件接入）；数值 LU 与 `H_y` 仍随 `Numeric` 整份重做，见 `doc/issues.md` CORE-013。
 
 ## 停止点摘要（2026-11-29，第二轮）
 
@@ -482,7 +484,8 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
   编辑、事件与 ω 更新都累计到这张表；`finish_edits` 消费结构级，数值级留给
   `ensure_numeric` 在下一步开头按 `rebuild_blocks` 重建并清掉，右端级不需要动作。
   `StateInfo.dirty` 与 `EditReport.level` 都取表内最大值（提交后仍可能显示待重分解）。
-  结构级重建仍是全量（CORE-013）。
+  结构级重建仍整份重编译，但未被改动的簇直接继承上一份符号分解（所有权转移，见下）；
+  数值 LU 与 `H_y` 仍随 `Numeric` 整份重做（CORE-013 的剩余部分）。
 - **`World::new`**：空网表、`State::blank`（不重放用户初值方案——空网表里的句柄没法
   对应），`Numeric` 为空，`topo_epoch = 0`。`load`/编辑后才有内容。
 - **`load`**：先校验 `Config` 与 `InitialPlan`（严格：句柄必须在占用槽位、段/序号对得
@@ -550,7 +553,8 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
 ### 按块数值失效
 
 - `World` 记一张按 `(簇, 通道)` 的 `Dirty` 表：
-  - 结构级用一个全局标记表示（整份 `Compiled` 失效，编号/槽位可能整体变化，仍全量重建）；
+  - 结构级用一个全局标记表示（整份 `Compiled` 失效，编号/槽位可能整体变化，仍全量重建；
+    未被改动的簇复用上一份符号分解，见下）；
   - `modify_element` 在编辑当下按判定等级落块（数值/右端；跳空块也记，报告仍反映编辑）；
   - 事件按同一分级落块；`omega` 更新只给所有 AC 块打脏（DC 块不动）；
   - `finish_edits` 消费结构级，数值级留在表里；`ensure_numeric` 的规则：`Numeric` 不在 →
@@ -564,6 +568,24 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
 - 测试：两个独立电压分压器，改 A 的电阻后 `advance`；断言 B 的 `K` 值逐位不变、
   `rebuilds` 计数不增，而 A 的计数增加。另有一个更低层的测试：只重建 AC 块时 DC 的 K
   逐位不变、AC 的 K 改变。
+
+### 结构级重建复用符号分解（CORE-013 部分）
+
+- `Cluster.symbolic` 保持 `Option<SymbolicLu>`（所有权），`Cluster.symbolic_key` 记下符号分析
+  的其余输入（节点电压列数、元件局部块的行/列区间）；`K` 模式仍在 `Cluster.k_pattern`。
+- `compile::compile_reusing(netlist, init_channels, epoch, previous)` 在 `build_patterns` 里先按
+  「`K` 模式与 `symbolic_key` 都相等、且未被占用」在 `previous` 中找同构簇（同构簇一对一配对，
+  因为转移是破坏性的），命中只记 `(新簇, 旧簇)` 转移并留空，否则照旧 `analyze_mna`。全局槽位
+  （`x_start`/`row_start`）不进判定，别的簇平移不影响复用；继承结果与重新分析逐字段相同，
+  产物因此与 `compile` 位相同。
+- 返回 `PendingCompiled`：`into_compiled(&mut previous)` 在校验之后用 `mem::take` 把旧簇的分解搬
+  过来，类型上拿不到未转移的 `Compiled`，失败路径不会掏空旧产物；`Compiled.symbolic_reuses`
+  记录本次继承了几个簇（诊断/测试用）。
+- `finish_edits` 的结构级提交与 `advance` 的结构级事件改走 `compile_reusing`；
+  `load`/`compact` 仍用无复用的 `compile`。`Numeric` 照旧整份丢弃，下一步全量数值分解。
+- 测试：`compile` 两个用例核对「变化簇重新分析、未变簇只记一条转移并搬空旧产物、结果与重新
+  分析逐字段一致」与「模式不变的纯结构编辑全部复用」；`world` 的两个用例覆盖编辑提交与结构级
+  事件，用 `symbolic_reuses` 断言只继承了未变簇。
 
 ### 排序与性能（上一轮的发现，本轮已解决）
 

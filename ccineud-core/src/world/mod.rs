@@ -587,6 +587,12 @@ impl World {
         self.compiled = compiled;
     }
 
+    /// Mutable access to the product, used when a rebuild moves the unchanged
+    /// clusters' symbolic LU out of it (see [`crate::compile::compile_reusing`]).
+    pub(crate) fn compiled_mut(&mut self) -> &mut Compiled {
+        &mut self.compiled
+    }
+
     pub(crate) fn set_numbering_version(&mut self, version: u32) {
         self.numbering_version = version;
     }
@@ -1367,6 +1373,112 @@ mod tests {
         assert_eq!(numeric.clusters[1].rebuilds, untouched_rebuilds);
         assert!(numeric.clusters[0].rebuilds[0] > 1);
         assert!(world.dirty.is_empty(), "the step consumes the record");
+    }
+
+    /// Two independent voltage dividers, hence two clusters; the second one
+    /// carries a parallel branch, so the two clusters' patterns differ and a
+    /// cluster index can be attributed to one of them through `r1`.
+    fn two_divider_netlist() -> (Netlist, Vec<(NodeId, NodeId)>, Vec<crate::ids::ElementId>) {
+        let mut netlist = Netlist::new();
+        let mut nodes = Vec::new();
+        let mut elements = Vec::new();
+        for extra_branch in [false, true] {
+            let g = netlist.add_node();
+            netlist.set_preferred_reference(g, true).unwrap();
+            let a = netlist.add_node();
+            let b = netlist.add_node();
+            let source = netlist.add_element(ElementData::voltage_source(
+                Some(Waveform::Const(0.0)),
+                None,
+            ));
+            netlist.connect(source, 0, a).unwrap();
+            netlist.connect(source, 1, g).unwrap();
+            let r1 = netlist.add_element(ElementData::resistor(1.0));
+            netlist.connect(r1, 0, a).unwrap();
+            netlist.connect(r1, 1, b).unwrap();
+            let r2 = netlist.add_element(ElementData::resistor(2.0));
+            netlist.connect(r2, 0, b).unwrap();
+            netlist.connect(r2, 1, g).unwrap();
+            if extra_branch {
+                let r3 = netlist.add_element(ElementData::resistor(3.0));
+                netlist.connect(r3, 0, b).unwrap();
+                netlist.connect(r3, 1, g).unwrap();
+            }
+            nodes.push((a, b));
+            elements.push(r1);
+        }
+        (netlist, nodes, elements)
+    }
+
+    fn cluster_of(world: &World, element: crate::ids::ElementId) -> usize {
+        world
+            .compiled_ref()
+            .element(element)
+            .and_then(|element| element.cluster)
+            .expect("cluster") as usize
+    }
+
+    #[test]
+    fn a_structural_edit_reuses_the_untouched_cluster_symbolic() {
+        let mut config = test_config();
+        config.init = InitialPlan::default();
+        let mut world = World::new(config);
+        let (netlist, nodes, elements) = two_divider_netlist();
+        world.load(netlist).expect("loads");
+        assert_eq!(world.compiled_ref().symbolic_reuses, 0);
+        world.advance_for(0.1).expect("first step");
+
+        let changed = cluster_of(&world, elements[0]);
+        let unchanged = cluster_of(&world, elements[1]);
+        assert_ne!(changed, unchanged);
+
+        // A new branch in the first cluster; the second cluster is untouched.
+        let (a, b) = nodes[0];
+        let extra = world.add_element(ElementData::resistor(4.0)).unwrap();
+        world.connect(extra, 0, a).unwrap();
+        world.connect(extra, 1, b).unwrap();
+        let report = world.finish_edits().expect("commits");
+        assert!(report.structure_changed);
+
+        // Exactly the untouched cluster handed its factorisation over.
+        assert_eq!(world.compiled_ref().symbolic_reuses, 1);
+        assert!(world.compiled_ref().clusters[unchanged].symbolic.is_some());
+        assert!(world.compiled_ref().clusters[changed].symbolic.is_some());
+        // The reused factor is a usable one: the next step still solves.
+        world.advance_for(0.1).expect("second step");
+    }
+
+    #[test]
+    fn a_structural_event_reuses_the_untouched_cluster_symbolic() {
+        let mut config = test_config();
+        config.init = InitialPlan::default();
+        let mut world = World::new(config);
+        let (netlist, _nodes, elements) = two_divider_netlist();
+        world.load(netlist).expect("loads");
+
+        let changed = cluster_of(&world, elements[0]);
+        let unchanged = cluster_of(&world, elements[1]);
+        assert_ne!(changed, unchanged);
+        let epoch = world.state().topo_epoch;
+
+        // Changing `R` to zero moves the branch onto the zero-impedance edge
+        // graph, which `grade` reports as a structural change.
+        world
+            .set_events(vec![Event {
+                time: 0.05,
+                element: elements[0],
+                data: ElementData::resistor(0.0),
+            }])
+            .expect("events");
+        let report = world.advance_for(0.1).expect("advance");
+        assert_eq!(report.events_applied, 1);
+        assert!(world.state().topo_epoch > epoch, "the event is structural");
+
+        // The event recompiled the product; only the untouched cluster kept its
+        // factorisation.
+        assert_eq!(world.compiled_ref().symbolic_reuses, 1);
+        assert!(world.compiled_ref().clusters[unchanged].symbolic.is_some());
+        assert!(world.compiled_ref().clusters[changed].symbolic.is_some());
     }
 
     #[test]

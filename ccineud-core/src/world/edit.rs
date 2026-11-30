@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::compile::compile;
+use crate::compile::{compile, compile_reusing};
 use crate::config::InitialPlan;
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
@@ -185,9 +185,19 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
     if level == DirtyLevel::Structure {
         let epoch = world.topo_epoch_value().wrapping_add(1);
         let version = world.numbering_version().wrapping_add(1);
-        let compiled = compile(world.netlist(), world.config_ref().init.channels, epoch)?
-            .with_numbering_version(version);
-        let diagnostics = validate_initial_plan_lenient(&compiled, &world.config_ref().init);
+        // The clusters the edit did not touch keep their symbolic
+        // factorisation (CORE-013); it is still owned by the current product
+        // until the commit, so no failed check can leave that product without
+        // it.
+        let pending = compile_reusing(
+            world.netlist(),
+            world.config_ref().init.channels,
+            epoch,
+            world.compiled_ref(),
+        )?
+        .with_numbering_version(version);
+        let diagnostics =
+            validate_initial_plan_lenient(pending.compiled(), &world.config_ref().init);
         if has_error(&diagnostics) {
             return Err(diagnostics);
         }
@@ -210,10 +220,13 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
         let state = State::carry_over(
             world.compiled_ref(),
             world.state_ref(),
-            &compiled,
+            pending.compiled(),
             None,
             version,
         );
+        // Every fallible step is done: move the unchanged clusters' symbolic LU
+        // out of the old product and commit the new one.
+        let compiled = pending.into_compiled(world.compiled_mut());
         world.set_compiled(compiled);
         world.set_topo_epoch(epoch);
         world.set_numbering_version(version);

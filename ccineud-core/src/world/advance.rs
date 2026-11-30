@@ -305,20 +305,28 @@ impl World {
                 })?;
             let epoch = self.topo_epoch_value().wrapping_add(1);
             let version = self.numbering_version().wrapping_add(1);
-            let compiled = crate::compile::compile(&netlist, self.config.init.channels, epoch)?
-                .with_numbering_version(version);
+            let pending = crate::compile::compile_reusing(
+                &netlist,
+                self.config.init.channels,
+                epoch,
+                self.compiled_ref(),
+            )?
+            .with_numbering_version(version);
             let diagnostics =
-                crate::run::validate_initial_plan_lenient(&compiled, &self.config.init);
+                crate::run::validate_initial_plan_lenient(pending.compiled(), &self.config.init);
             if has_error(&diagnostics) {
                 return Err(diagnostics);
             }
             let state = State::carry_over(
                 self.compiled_ref(),
                 self.state_ref(),
-                &compiled,
+                pending.compiled(),
                 None,
                 version,
             );
+            // The event is accepted: hand the unchanged clusters' symbolic LU
+            // over, then commit the recompiled product.
+            let compiled = pending.into_compiled(self.compiled_mut());
             self.replace_netlist(netlist);
             self.set_compiled(compiled);
             self.set_topo_epoch(epoch);
