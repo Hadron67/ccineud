@@ -2,6 +2,8 @@
 
 本文是渲染与交互 crate `ccineud-render` 的架构文档。游戏逻辑、世界模型、仿真与存档见 `doc/ccineud-main.md`（下称「main 文档」）；底层库（窗口、绘制、文字、输入、音频）见 `doc/ccineud-lib.md`；计算核心见 `doc/ccineud-core.md`；crate 级分工见 `doc/implementations.md`，冲突时以后者为准。
 
+内容（元件、线路、站址、地图物、材质、符号、参数 schema、度量与告警文本）由 main 下发的注册表定义；render 不硬编码任何内容种类，只消费 `RegistryMeta` 并把它三角化、排版、填表。
+
 本文是初稿：页面、绘制分层、交互状态机与对 main 的依赖按此确定，实现时补出的细节记到进度文档。字号、间距与 LOD 阈值的具体数值是首版标定值，调整它们不改变本文的结构。
 
 类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法，可见性修饰省略，`&mut self` 就是接收者。`u32`、`f32`、`String`、`Vec`、`Option<T>`、`u64` 只是占位。按仓库约定，实现不使用 `Rc`、`Arc`、`Cell`、`RefCell` 与 `unsafe`；渲染侧的共享状态只有一处所有权，缓存与索引都是普通容器。
@@ -12,10 +14,11 @@
 
 - **没有游戏规则。** 电压是否越限、负载率是否超标、负荷是否取电，都由 main 判定并给出（显示表里的量与告警）；render 只决定颜色、符号、动画与文字。唯一「本地判定」是纯几何与纯界面的事：命中测试、吸附、碰撞、布局、可点击性。
 - **没有电气计算。** 不做潮流、不做连通性、不推断开关后果；渲染只画 main 给的数，画不出来就不画（值为 0 或无意义时显示占位）。
+- **内容由数据定义。** 元件/线路/站址/地图物的种类、参数 schema、符号与地图外观、度量单位、告警文本键都来自 `RegistryMeta`；render 里没有元件类型枚举，也没有「按类型选图」的代码。新增内容只要注册表里有数据，render 自动能画、能填表、能命中。
 - **不阻塞等待 main。** 所有命令异步：本地先给即时反馈（预览、悬停、临时的开关外观），等 main 的模型增量与快照回来再校正；不等待同步回执，也不假设回执在一帧内到达。
 - **只经 `ccineud-proto` 通信。** 不共享内存、不读 main 的状态、不反向调用 main 的函数；消息在帧首成批取用（`FrameCtx.messages`），帧末由 `Outbox` 投递。
 - **只使用 `ccineud-lib` 的 render 部分。** `Platform`、`FrameCtx`、`Window`、`Gfx`、`Text`、`Audio`、`Event`；存档只发命令给 main，不碰 `Storage`。
-- **资源自带。** 字体、符号、图标、纹理都在 crate 内：字体字节经 `include_bytes!` 编译进去（或由 `assets` 模块提供子集），其余纹理在启动时程序化生成。没有运行时文件、网络与平台字体。
+- **平台资源自带。** 字体字节经 `include_bytes!` 编译进去（或由 `assets` 模块提供子集），程序化纹理与图元模板在启动时生成；符号与地图外观本身是注册表数据，不是硬编码资源。没有运行时文件、网络与平台字体。
 - **不 panic。** 协议错误、失效的对象编号、缺失资源都走占位与错误页；OOM 与上下文丢失按 lib 的错误路径处理。
 
 ### 规模与预算
@@ -27,7 +30,7 @@
 | 单帧 draw | 数百次 | lib 的 `Gfx` 不合批，合批是 render 的事 |
 | 单帧顶点 | 十万级四边形以内 | 超出的部分靠静态缓存与 LOD |
 | 快照 | 10 Hz、数万–数十万行 | 按表索引取值，不逐行遍历 |
-| 世界规模 | 数百站址、数千元件、数千楼栋 | 与首版验收场景一致 |
+| 世界规模 | 数百站址、数千元件、数千负荷 | 与首版验收场景一致 |
 
 ## 分层
 
@@ -60,7 +63,7 @@ flowchart TB
 | `app` | `Platform` 装配、`FrameHandler::frame`、页面栈、全局状态、帧阶段 |
 | `client` | 会话状态机、消息编解码、世界镜像与编号映射、显示表、快照值、待确认命令、重同步 |
 | `view` | 两个主视图、视图切换、共享相机接口 |
-| `view/map` | 地形块网格、站址外观、平面布置块、线路与杆塔、楼栋、叠层 |
+| `view/map` | 地形块网格、站址外观、平面布置块、线路与杆塔、地图元件与地图物、叠层 |
 | `view/diagram` | 站框、符号、母线、导线走线、线路走线、标签、叠层、折叠 |
 | `scene2d` | 顶点批次、变换、裁剪、缓存（静态层、地形、符号）、LOD、动画 |
 | `symbols` | 符号表与状态变体（开关分合、机组、变压器接法）、端口位置 |
@@ -82,12 +85,15 @@ flowchart TB
 | 相机 | `Camera`：中心、缩放、视口；两个视图各一份 |
 | 世界镜像 | `Mirror`：`GameWorld` 的只读副本（字段一致；本地句柄存对象，`ObjId` 只做同步与索引） |
 | 对象编号 | `ObjId`：main 分配的同步编号，运行时唯一、不复用、不进存档 |
-| 显示表 | `Table`：行集合（对象 × 量），由 main 下发 |
+| 注册表 | `Registry`：main 下发的原型、材质、符号、度量、单位、标签与规则（表现子集），只读 |
+| 原型 | `Proto`：一种元件/线路/站址/地图物的数据定义；`ProtoId` 是它的下标 |
+| 度量 | `Metric`：一条可取值的量定义（单位、小数位、取值来源）；`MetricId` 是它的下标 |
+| 显示表 | `Table`：行集合（对象 × 度量），由 main 下发 |
 | 快照值 | `Values`：与表行对齐的 `f32` 数组，10 Hz 更新 |
 | 待确认命令 | `Pending`：已发给 main 但尚未见到模型增量的编辑与操作 |
 | 图形批次 | `Batch`：一次 `Gfx::draw` 的顶点与状态 |
 | 静态层 | `Layer`：按对象/块缓存的顶点数组，结构或状态变化时重建 |
-| 符号 | `Symbol`：按元件类型 + 预设 + 状态选出的矢量图元 |
+| 符号 | `Symbol`：由注册表的 `SymbolDef` 三角化出的矢量图元；按状态槽、详细度选变体 |
 | 标签 | `Label`：世界坐标锚点 + 文本 + 优先级 + 避让结果 |
 | 工具 | `Tool`：选择、移动、拉线、放置、删除等状态机 |
 | 吸附 | `Snap`：网格、引脚、对齐线的候选点 |
@@ -103,7 +109,8 @@ enum Session { Boot, WaitWelcome, Menu, Running, Failed, Error(ErrorKind) }
 enum ErrorKind { ProtocolMismatch, MainExited, SaveFailed, GfxLost }
 ```
 
-- 首帧：`Platform::run` 进入 `frame`，render 发 `Ready`，载入字体与程序化纹理，画加载页；收到 `Welcome` 与 `Catalog` 后进入 `Menu`，等 `WorldFull + Table + Snapshot` 到齐才允许开始交互（此前画加载进度，由 `Busy` 驱动）。菜单里的「新建世界」发 `SessionCmd::NewWorld`，读档发 `StorageCmd::Load`。
+- 首帧：`Platform::run` 进入 `frame`，render 发 `Ready`，载入字体与程序化纹理，画加载页；收到 `Welcome` 与 `RegistryMeta` 后进入 `Menu`，等 `WorldFull + Table + Snapshot` 到齐才允许开始交互（此前画加载进度，由 `Busy` 驱动）。菜单里的「新建世界」发 `SessionCmd::NewWorld`，读档发 `StorageCmd::Load`。
+- `RegistryMeta` 的 `schema` 与 render 自身的解码实现不相容时进入错误页（`content` 只透传：内容由 main 构造并校验，render 不独立持有内容）。
 - main 退出或消息通道断开：显示错误页并提供「返回主菜单」（会重启会话，首版只能刷新页面/重开进程，视平台而定）。
 - 协议错误：`Fatal` 消息或解码失败达到阈值时进入 `Error(ProtocolMismatch)`，不再发命令，只显示版本信息。
 
@@ -114,19 +121,19 @@ main 是唯一权威，render 保存一份只读镜像用于绘制与命中测�
 ```rust
 struct Mirror {
     world_version: u64,
-    catalog: Catalog,
+    registry: Registry,             // 表现子集：原型、材质、符号、度量、规则
     map: MapMirror,                 // 种子、预设、已收到的地形块
     sites: Arena<Site>,             // 本地竞技场；句柄是 render 自己的槽位下标
     lines: Arena<Line>,
-    elements: Arena<Element>,
-    buildings: Arena<Building>,
+    elements: Arena<Element>,       // 含居民楼等带地图占地的元件
+    props: Arena<Prop>,             // 纯地图外观
     pins: Arena<Pin>,
     wires: Arena<Wire>,
     bundles: Arena<Bundle>,
     subboxes: Arena<SubBox>,
     objects: BTreeMap<ObjId, ObjSlot>,  // main 的同步编号 → 本地句柄
 }
-enum ObjSlot { Site(SiteId), Line(LineId), Building(BuildingId), Element(ElementId),
+enum ObjSlot { Site(SiteId), Line(LineId), Element(ElementId), Prop(PropId),
                Pin(PinId), Wire(WireId), Bundle(BundleId), SubBox(SubBoxId) }
 ```
 
@@ -135,7 +142,8 @@ enum ObjSlot { Site(SiteId), Line(LineId), Building(BuildingId), Element(Element
 - 入站增量分两遍应用：先按 `Add`/`Remove` 一次性分配或释放本地槽位、登记编号，再把线格式对象里的 `ObjId` 引用逐字段换成本地句柄，所以同一增量内对象互相引用时与到达顺序无关。`WorldFull` 走同一段转换，范围是整个世界。
 - 选择、待确认、派生缓存的键与跨帧保存的引用一律用 `ObjId`：撤销后对象重新出现时编号不变，本地换了槽位也不影响；读档后 main 重新发号，旧编号自然失效，不需要逐个清理。
 - 镜像变化驱动派生缓存失效：站址外观、平面布置块、符号几何、导线走线、标签集合、命中索引。缓存以编号为键、按对象版本（每个对象带 `rev`）失效，没变的对象不重建。
-- 跨模块常量（地块边长 16 m、单线图 0.25 单位网格、符号尺寸）由 `theme`/`symbols` 提供，不散落在视图代码里。
+- 元件没有独立的「建筑」类型：居民楼、配电房等带地图占地的对象就是 `Element`，镜像只按 `Placement.map` 过滤出地图层要画的集合；单线图按 `Placement.diagram` 过滤。符号、图面尺寸与端口布局都由原型的 `visuals` 给出。
+- 跨模块常量（地块边长 16 m、单线图 0.25 单位网格、符号基准尺寸）由 `theme`/`symbols` 提供，不散落在视图代码里。
 
 ### 显示表与快照
 
@@ -146,13 +154,13 @@ struct Table {
     rows: Vec<Row>,                 // 来自 main，顺序即快照顺序
     by_subject: SubjectIndex,       // 由 rows 派生的只读索引
 }
-struct Row { subject: Subject, quant: Quant, idx: u8 }
+struct Row { subject: Subject, metric: MetricId, idx: u16 }
 struct Values { table_version: u64, sim_time: f64, data: Vec<f32> }
 ```
 
-- 表到达时重建 `by_subject`：按 `Subject` 分组、组内按 `(quant, idx)` 排序，查询用二分。`Value(subject, quant, idx)` 是唯一的取数入口，越界返回 `None` 而不是 0，调用方决定占位。
+- 表到达时重建 `by_subject`：按 `Subject` 分组、组内按 `(metric, idx)` 排序，查询用二分。`Value(subject, metric, idx)` 是唯一的取数入口，越界返回 `None` 而不是 0，调用方决定占位。
 - 快照与表严格对齐：`data.len() == rows.len()`；`table_version` 不匹配的帧丢弃（见 main 文档「渲染侧的重同步」）。
-- 值由 `Quant` 决定单位与格式：`theme::format(quant, value)` 负责 kV、A、MW、Mvar、%、Hz、deg、pu、Ω 的显示与小数位。
+- 值由注册表的 `Metric` 定义决定单位与格式：`theme::format(metric, value)` 按 `unit` 与 `decimals` 负责 kV、A、MW、Mvar、%、Hz、deg、pu、Ω 的显示与小数位；单位表与小数位来自 `RegistryMeta`，不在 render 里写死。
 - 旧的快照值保留一份（上一发）只用于动画的平滑（如颜色渐变）；不做仿真插值（main 已按 10 Hz 采样，见 main 文档）。
 
 ### 待确认命令
@@ -230,11 +238,11 @@ LOD 只影响显示与命中精度，不改变模型；切换阈值带 10% 迟�
 
 内容自上而下：
 
-1. **地形层**：地块网格。每个地形块由 main 的地形块消息解码成 `TerrainChunk`，按 LOD 生成顶点（LOD0 每地块一块，LOD1 抽稀成 4×4 合并）。
-2. **土地利用与道路**：同一批顶点里用颜色与简单图案表达（路面用较亮的窄条四边形）。
-3. **站址层**：占地轮廓（围墙/街区）、平面布置块（开关场分区、主变、主控楼、冷却塔、烟囱、道路）、电压标签、告警徽标。平面布置块来自镜像的 `Site.plan`，render 只做拉伸与配色。
+1. **地形层**：地块网格。每个地形块由 main 的地形块消息解码成 `TerrainChunk`（材质、高程、变体），按 LOD 生成顶点（LOD0 每地块一块，LOD1 抽稀成 4×4 合并）。颜色与图案来自注册表的材质外观；没有「地形类型」枚举。
+2. **土地利用与道路**：同一批顶点里用材质颜色与图案表达；路面、水面、桥、保护区都是带不同属性位的材质，不是单独图层。
+3. **站址层**：占地轮廓（围墙/街区）、平面布置块（开关场分区、主变、主控楼、冷却塔、烟囱、道路）、电压标签、告警徽标。平面布置块来自镜像的 `Site.plan`，render 只按原型的地图外观做拉伸与配色。
 4. **线路层**：按路径与杆塔画悬链线（架空）或暗色折线（电缆）；按电压配色；三相线路按显示分组只画一条并标「3×型号」，展开后画三条。
-5. **楼栋层**：居民楼轮廓；`ServedPct` 低时变暗并画「未取电」图标。缩放足够近时，站内的断路器可点击分合（近景命中，直接发 `SetSwitch`）。
+5. **地图元件层**：所有 `Placement.map` 有值的元件（居民楼、户外设备等）按原型的 `MapShape` 画轮廓/挤出体/广告牌；纯装饰走 `Prop`，画法相同但没有端口与电气状态。`ServedPct` 低时负荷元件变暗并画「未取电」图标。缩放足够近时，站内的开关类元件可点击分合（近景命中，直接发 `SetState`）。
 6. **叠加层**：端口电压着色、潮流方向箭头、负载率条、告警轮廓。
 7. **标签层**：站名、电压、容量/负荷、线路名与导体数；按缩放分级与碰撞剔除。
 8. **交互层**：悬停高亮、选择框、放置预览、编辑手柄（旋转、扩地）、框选矩形。
@@ -244,7 +252,7 @@ LOD 只影响显示与命中精度，不改变模型；切换阈值带 10% 迟�
 ### 单线图视图
 
 1. **画布层**：背景网格（可关）、台区子框、站框底与标题栏。
-2. **站内层**：母线（粗线 + 抽头）、开关、变压器、发电机、负荷、无功设备、接地符号；符号状态（开关分合、机组运行）来自镜像。
+2. **站内层**：所有 `Placement.diagram` 有值的元件，按原型 `visuals` 里的符号、端口布局与图面尺寸绘制；符号变体由状态槽（开关分合、机组运行、接法展开）与 LOD 选出。`Placement.diagram` 为空的元件按原型尺寸自动放进站框/子框的空位。母线、导线、抽头是结构对象，不是元件。
 3. **站间层**：站框之间的线路（细线 + 名称/电压/长度/导体数）、线路端子在站框边缘的符号。
 4. **连线层**：站内的理想导线（折线，水平/垂直优先，必要时 45° 斜段）；连接处画实心节点；交叉不连接。引脚按接线状态画实心/空心（未接线是空心 + 告警徽标），线路端子在站框边缘用箭头/端子符号表示「这条线路进入本站」。
 5. **叠加层**：电压着色、潮流箭头、负载率、告警徽标、测量标签、选中高亮、端子热点。
@@ -286,16 +294,27 @@ struct BatchList { batches: Vec<Batch>, scratch: Vec<Vertex> }
 
 ### 符号库
 
+符号是注册表里的数据，render 只负责三角化与选变体：
+
 ```rust
-struct Symbol { id: SymbolId, paths: Vec<Path>, ports: Vec<PortGeom>, bounds: Rect }
-struct PortGeom { pos: (f32, f32), dir: Dir }       // 单位坐标，转成引脚屏幕位置与拉线起点
-enum SymbolState { Norm, Open, Closed, Running, Stopped }   // 首版无保护跳闸状态
+struct Symbol {
+    id: SymbolId,
+    anchor: (i16, i16),
+    variants: Vec<SymbolTemplate>,  // 注册表的变体，已三角化
+    ports: Vec<PortGeom>,           // 单位坐标，转成引脚屏幕位置与拉线起点
+    bounds: Rect,
+}
+struct SymbolTemplate { key: SymbolVariantKey, geometry: Vec<Path>, bounds: Rect }
+struct PortGeom { pos: (f32, f32), dir: Dir }
+enum SymbolVariantKey { Always, State { slot: u16, value: StateValue }, Detail(DetailLevel) }
 ```
 
-- 符号是矢量路径（单位坐标），在启动时展开成三角形模板；每种状态一份模板（断路器空心方块：合闸实心/分闸留隙；隔离开关刀闸角度；接地开关加接地符号；机组圆内 G 与旋转指示）。
-- 符号 id 来自 proto 的 `Catalog`；`symbols` 维护 `SymbolId -> Symbol`，未知 id 画占位方块并记一次日志（便于发现目录与渲染不同步）。
-- 引脚位置来自镜像的 `Pin.frame`：元件端子是显式坐标（创建时取自目录的端口布局，之后可拖动），线路端由架设点推导。`symbols` 只提供符号本体图形，端口相对位置仅用于绘制调试标记（引脚与符号端口偏差过大时提示目录不同步）。
-- 符号尺寸按 LOD：间隔级放大 1.5 倍以便点选，端子级再放大并显示导体编号。
+- `RegistryMeta.symbols` 给出 `SymbolDef`：`Polyline` / `Polygon` / `Circle` / `Arc` / `Rect` / `Group` 六种矢量图元，颜色用 `Solid` / `Theme(槽位)` / `ByVoltage` / `ByState` / `Hatch`。render 在注册表到达时把每个变体展开成三角形模板并缓存；形状本身不参与每帧构建。
+- **变体由数据选择**：`when` 可以引用任意状态槽（开关分合、机组运行、接法展开）或 `Detail(Full|Compact|Glyph)`；匹配顺序按注册表声明顺序，首个命中生效。render 没有 `SymbolState` 枚举，也不按元件类型分支。
+- 符号 id 来自原型的 `visuals`；`symbols` 维护 `SymbolId -> Symbol`，未知 id 画占位方块并记一次日志（便于发现注册表与渲染实现不同步）。
+- **图面尺寸也来自数据**：原型的 `visuals` 给出默认占位矩形与端口布局，自动布局与命中框都用它；引脚位置仍以镜像的 `Pin.frame` 为准（创建时取自端口布局，之后可拖动），端口相对位置只用于绘制调试标记。
+- **地图外观**：同一份注册表里的 `MapShape` 用轮廓 + 挤出高度 + 屋顶/墙面颜色 + `Extrude`/`Cylinder`/`Cone`/`Billboard` 组合表达；没有「建筑类型」分支，居民楼与烟囱都是数据。
+- 符号尺寸按 LOD：间隔级放宽以便点选，端子级再放大并显示导体编号；具体倍率是 `theme` 的首版标定值，不进入内容契约。
 
 ### 文字与标签
 
@@ -318,7 +337,7 @@ struct Label {
 
 ### 颜色与主题
 
-- 标称电压配色（`features.md`）：500 kV 紫、220 kV 红、110 kV 橙、35 kV 黄、10 kV 绿、0.4 kV 蓝；未列出的电压用中性色或按色相自动分配。颜色不是唯一信息：线宽、标签、图例同时表达。
+- 标称电压配色（`features.md`）：500 kV 紫、220 kV 红、110 kV 橙、35 kV 黄、10 kV 绿、0.4 kV 蓝；这张表来自注册表，未列出的电压用中性色或按色相自动分配。颜色不是唯一信息：线宽、标签、图例同时表达。
 - 负载率：绿 < 80%，黄 80–100%，红 > 100%；端口电压接近零：灰；未取电负荷：暗色 + 图标。
 - 告警：错误红、警告黄、信息蓝灰；徽标用图形（三角/圆）而不只靠颜色；色盲模式换成图案与线型（虚线密度、点线）。
 - 主题是数据：`Theme` 里是颜色表、字号表、线宽与间距；深浅两套「图纸」风格（单线图默认浅色）。主题切换不重建几何（颜色在顶点色里，切主题时重建缓存一次）。
@@ -366,7 +385,7 @@ frame(ctx):
 ```rust
 struct HitIndex { cell: f32, cells: BTreeMap<(i32, i32), Vec<HitEntry>> }
 enum HitEntry { Site(SiteId), Element(ElementId), Line(LineId), Pin(PinId),
-                Wire(WireId), Building(BuildingId), SubBox(SubBoxId) }
+                Wire(WireId), Prop(PropId), SubBox(SubBoxId) }
 ```
 
 - 地图：单元 8 地块；查询给世界矩形；结果按图层优先级与屏幕距离排序（站点轮廓先于线路，杆塔点先于线）。
@@ -380,19 +399,19 @@ enum HitEntry { Site(SiteId), Element(ElementId), Line(LineId), Pin(PinId),
 enum Tool {
     Select,
     Pan,
-    PlaceSite { ty: SiteType, size: TileRect, rot: u8 },
-    PlaceElement { kind: ElementKind, preset: u16 },
-    PlaceBuilding { preset: u16 },
-    DrawLine { conductors: u8, conductor_type: ConductorType },
+    Place { proto: ProtoId, preset: u16 },
+    DrawLine { proto: ProtoId, dims: Dims, conductor: ConductorType },
     DrawWire,
     MoveSelection, RotateSelection, Delete, FrameSubBox,
 }
 ```
 
+工具只带原型与预设，不带「站址/元件/建筑」的类型分支：放置站址、线路、元件、地图物都走 `Place`，角色与默认放置位置由原型决定。
+
 - **选择**：单击选中，`Shift` 加选，空白拖拽框选；`Esc` 清空/取消工具；双击聚焦。
-- **移动**：拖拽对象，吸附见下；多选整体移动；站址移动时其楼栋与线路端点跟随（main 侧一并提交）。
-- **拉线**：从引脚/端子按下拖动，预览一条导线（吸附到最近的引脚，显示连接点），松开提交 `AddWire`；`Esc` 取消。从站框边缘拖出则按 `DrawLine` 处理（先选导体数与型号）。
-- **放置**：从建造面板选类型后进入放置工具，幽灵预览跟随光标，按住 `R` 旋转；地块不可建设时幽灵变红并禁止提交（本地读 `TileFlags`）。
+- **移动**：拖拽对象，吸附见下；多选整体移动；站址移动时其元件与线路端点跟随（main 侧一并提交）。移动地图占地与移动单线图位置是两条命令（`MoveMap` / `MoveDiagram`），因为两者独立。
+- **拉线**：从引脚/端子按下拖动，预览一条导线（吸附到最近的引脚，显示连接点），松开提交 `AddWire`；`Esc` 取消。从站框边缘拖出则按 `DrawLine` 处理（先选原型、导体数与型号）。
+- **放置**：从建造面板选原型与预设后进入放置工具，幽灵预览跟随光标，按住 `R` 旋转；幽灵尺寸来自原型的图面/占地数据。放置合法性用注册表的 `place_on` 谓词在本地求值（与 main 共享同一份数据），不合法时幽灵变红并禁止提交；main 仍是权威校验。
 - **删除**：`Delete` 删除选择；删除站址会连带其内容，二次确认（模态）。
 - **相机**：中键/`Alt` 拖动平移；滚轮缩放；触摸单指平移、双指缩放；`F` 适应。
 - **右键**：上下文菜单（删除、复制、旋转、查看参数、查看诊断）；菜单项按对象类型过滤，不可用的项置灰。
@@ -447,8 +466,8 @@ enum Tool {
 ```
 
 - 顶栏数据来自 `SimStatus` 与 `Stats`；流速按钮直接发 `SetSpeed`/`SetPaused`。菜单里有沙盒设置（负荷水平、目标清单、术语表、快捷键表）与存档入口；新建世界对话框收集地图、开局、负荷水平与起始时刻，编码成 `SessionCmd::NewWorld`。
-- 左侧建造面板按视图切换内容：地图是「站址/线路/建筑」，单线图是「母线/开关/变压器/电源/无功/负荷/接地」；条目来自 `Catalog`，图标来自 `symbols`。
-- 右侧检查器按选择显示：单对象显示参数、状态、测量、可执行操作；多选显示批量操作（改参数、删除、成组）。表单由 `Catalog` 的 `ParamSchema` 生成（见「表单」）。
+- 左侧建造面板按视图切换内容：地图列出来自注册表的站址、线路与带地图占地的原型，单线图列出站内元件原型；分组与顺序由 `RegistryMeta` 里的角色、标签与 `panel_group` 决定，图标来自 `symbols`。没有硬编码的「母线/开关/变压器」清单。
+- 右侧检查器按选择显示：单对象显示原型参数、状态槽、度量与可执行操作；多选显示批量操作（改参数、删除、成组）。表单由原型的 `params` 与 `states` 生成（见「表单」）。
 - 底部日志与告警：告警按级别与时间，点击定位；日志是 main 推来的事件条目（操作、编辑、诊断）。界面事件也由 main 记录，保证存档与回放一致，render 不维护自己的日志。
 - 地图视图右下角：区域导航与图层开关；单线图右下角：缩放条、适应视图/选中对象、站框列表。
 
@@ -484,9 +503,10 @@ enum Widget {
 
 检查器与「新建元件」对话框共用一套 schema 驱动的表单：
 
-- 字段顺序、标签、单位、范围、步长、枚举项来自 `Catalog` 的 `ParamSchema`；render 按类型选控件（实数 → 滑块 + 数字输入；枚举 → 下拉；布尔 → 开关；文本 → 输入框）。
+- 字段顺序、标签、单位、范围、步长、枚举项来自原型的 `params` schema；render 按类型选控件（实数 → 滑块 + 数字输入；整数 → 数字输入；枚举/数据表 → 下拉；布尔 → 开关；文本 → 输入框）。
+- 状态槽同样由 schema 生成控件：布尔 → 开关（分/合、投/退），整数 → 档位选择（分接头），实数 → 数值输入（出力、励磁）。状态操作发 `SetState`，不进撤销栈；参数操作发 `SetParams`，进撤销栈，两者在界面上分区显示。
 - 本地校验只做「明显输入错误」（空、越界、非法数字），并显示 schema 的提示；**权威校验在 main**，被拒时在字段旁显示错误码对应的文本。
-- 参数表单提交是 `SetElementParams`（整份 ParamSet），不做字段级命令，保证批量与撤销一致。
+- 参数表单提交是 `SetParams`（整份 ParamSet），不做字段级命令，保证批量与撤销一致。
 - 表单里的单位换算（kV、MW、Mvar、kA、Ω、km）在 render 做，提交前换回内部单位（main 的 `ParamValue` 是内部单位）。
 
 ### 表格、曲线与提示
@@ -506,7 +526,7 @@ enum Widget {
 lib 只提供 PCM 输出，render 自带合成器：
 
 - 合成：正弦/锯齿振荡器、白噪声、包络（ADSR）与单极低通；不用采样文件。
-- 事件映射：断路器合闸（低频冲击 + 短噪声）、分闸（更高频的咔哒）、隔离开关（更轻）、接地开关（金属声）、分接头（电机声 0.3 s）、告警（三级不同音高）、放置/拆除（短促点击）、错误（下行两音）。
+- 事件映射：状态槽变化按原型 `visuals.audio` 引用的声音键发声（首版内容包给开关类、分接头、机组、投切各配一种），加上告警（三级不同音高）、放置/拆除（短促点击）、错误（下行两音）。合成器是封闭集合，内容只引用声音键，不写合成代码。
 - 环境音：按视图给一层极低音量的底噪（地图风声、单线图静默），可关。
 - 混音：按事件同时发声数限幅（最多 8 个并发），总音量与分类音量在设置里；暂停/失焦 `Audio::set_paused(true)`。
 - 声音只做辅助：所有信息在界面上有对应（`features.md`）。
@@ -515,7 +535,8 @@ lib 只提供 PCM 输出，render 自带合成器：
 
 ### 消息处理
 
-- 帧首把 `FrameCtx.messages` 按顺序解码：`Welcome/Catalog/SessionState/WorldFull/WorldDelta/Table/Snapshot/Diag/Alarms/Stats/History/Log/Objectives/Storage/RestoreUi/Busy/Ack/Fatal`。顺序敏感的消息（`Table` 必须先于对应 `Snapshot`）按 arrival order 应用；乱序只在重同步时出现（main 侧保证 FIFO）。`Diag` 直接并入事件日志（渲染不重复判定），可见的告警由 `Alarms` 维护。
+- 帧首把 `FrameCtx.messages` 按顺序解码：`Welcome/RegistryMeta/SessionState/WorldFull/WorldDelta/Table/Snapshot/Diag/Alarms/Stats/History/Log/Objectives/Storage/RestoreUi/Busy/Ack/Fatal`。顺序敏感的消息（`Table` 必须先于对应 `Snapshot`）按 arrival order 应用；乱序只在重同步时出现（main 侧保证 FIFO）。`Diag` 直接并入事件日志（渲染不重复判定），可见的告警由 `Alarms` 维护。
+- `RegistryMeta` 只带表现子集（原型、材质、符号、度量、单位、标签、规则文本键）；电气构建计划与表达式不进入消息。注册表到达后三角化全部符号与材质外观，之后的镜像与表都按 `ProtoId`/`MetricId` 解释。
 - 启动顺序：`Ready` 之后立刻发 `LoadSettings`，拿到 `SettingsResult` 再应用 UI 缩放、音量与键位；世界消息可能先在队列里，先缓存、不动界面，等设置在 `Menu` 画出来之后一起生效。
 - 解码失败：计一次协议错误；连续 3 次或单帧超阈值 → 错误页。
 - `WorldFull` 触发镜像整体替换、编号索引重建、派生缓存全清、地形缓存保留（种子不变时复用）、选择按编号重新校验（读档后编号全部换新，等于清空）。
@@ -576,7 +597,9 @@ struct UiBlob {
 
 - **领域边界**：render 不做电气判定、不推进时间、不写存档；只经 `ccineud-proto` 与 main 通信；不引用 `ccineud-core`；不使用 `ccineud-lib` 的 `Storage`。
 - **镜像一致性**：增量只在版本连续时应用；`WorldFull` 后镜像与表、快照严格对齐；编号在本次运行内不复用，旧编号不会命中新对象；读档后镜像与编号索引整体重建。
-- **表与快照**：行数对齐、版本匹配；越界取值返回 `None`；单位与格式由 `Quant` 决定。
+- **表与快照**：行数对齐、版本匹配；越界取值返回 `None`；单位与格式由 `RegistryMeta` 的度量定义决定。
+- **内容边界**：render 里没有元件/地块/建筑的种类枚举，符号、地图外观、参数表单、面板条目、度量格式都由注册表驱动；未知 `ProtoId`/`SymbolId`/`MetricId` 用占位并记一次日志，不 panic。
+- **注册表一致性**：`RegistryMeta` 的 schema 与 render 的解码实现相容才进入世界；镜像里的 `ProtoId`、表中的 `MetricId`、符号 id 都必须能在注册表里解析；解析失败用占位并记一次日志，不 panic。
 - **坐标**：地图投影是固定正交基，缩放不改变基向量；单线图坐标是 0.25 单位网格；屏幕坐标与物理像素、`scale_factor` 的换算只在一处（`theme::to_screen`）。
 - **绘制顺序**：不透明几何先于文字与徽标；半透明按提交顺序；深度只用于地图立体块；`Text` 只在 `begin_frame` 之后调用。
 - **命中**：命中顺序固定（模态 → 手柄 → 引脚 → 符号 → 导线 → 空）；命中半径按屏幕像素算，任何缩放下可点中；引脚优先级高于符号本体。
@@ -598,8 +621,10 @@ struct UiBlob {
 
 ## 扩展点
 
+- **内容扩展（无需改 render）**：加元件/线路/站址/地图物/材质/装饰，只要注册表里有原型、符号与地图外观；render 自动画、自动出表单、自动命中。
 - **更多语言**：`theme` 与文案表分离；目前文案是中文常量，替换成资源表即可。
-- **主题与皮肤**：`Theme` 数据化后可以加夜间/高对比/纸质风格。
+- **主题与皮肤**：`Theme` 数据化后可以加夜间/高对比/纸质风格；内容通过 `ThemeSlot` 引用颜色，切主题不重建内容数据。
+- **图元集合扩展**：渐变、贴图、3D 网格、粒子需要改 render；内容只能用封闭的矢量与挤出图元组合。
 - **控件扩展**：树、表格列排序与过滤、富文本、多行输入、颜色选择器；都加在 `ui/widget`，lib 不动。
 - **剪贴板与文件导出**：需要平台能力时由 lib 增加（render 侧服务），不影响本层结构。
 - **标签算法**：换成更好的避让/引导线策略；接口不变。
@@ -612,8 +637,9 @@ struct UiBlob {
 与 `features.md` 的「首版包含」对齐，render 首版交付：
 
 - 两个主视图（地图、单线图）与视图切换、相机、LOD、折叠。
+- 注册表消费：原型/材质/符号/度量/规则的表现子集解码、符号与地图外观三角化、表单与面板按 schema 生成。
 - 建造面板、检查器（schema 表单）、告警列表与事件日志、顶栏、统计面板（基础曲线）、设置、存档/读档对话框、术语表、教学卡。
-- 地图的放置/移动/删除/旋转站址、画线、放楼；单线图的放置/移动/删除/旋转元件、拉导线、画站间线路、分合开关、调分接头、机组操作、切换电压/潮流/负载率叠加。
+- 地图的放置/移动/删除/旋转站址、画线、放置带地图占地的元件与地图物；单线图的放置/移动/删除/旋转元件、拉导线、画站间线路、分合开关、调分接头、机组操作、切换电压/潮流/负载率叠加。所有放置都按原型与预设进行，没有按类型的工具。
 - 选择同步、告警定位、撤销/重做的界面入口、快捷键、网格吸附、框选与复制粘贴（经 main 的命令）。
 - 声音（基础事件音与环境底噪）、深浅两套主题、色盲配色、UI 缩放。
 
