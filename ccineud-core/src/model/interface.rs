@@ -15,12 +15,9 @@ use super::ctx::{OutputCtx, ResidualCtx, SourceCtx};
 use super::spec::{
     Coefficients, ColumnCode, ColumnSpec, ElementPlan, ElementSpec, InitRule, InterfaceUnknown,
     MeasureSpec, MeasureTarget, ParamMeta, PlanTerm, SourceColumn, TerminalSpec, Unit, VarRef,
-    VoltageEdge, MAX_TERMINALS,
+    VoltageEdge,
 };
 use super::Channel;
-
-/// Maximum supported number of phases of one interface element.
-pub const MAX_PHASES: u32 = 16;
 
 /// Phase offset of phase `k`.
 #[inline]
@@ -215,7 +212,7 @@ impl Generator {
     }
 
     fn overflow(&self) -> bool {
-        self.n == 0 || self.n > MAX_PHASES || self.n as usize * 2 > MAX_TERMINALS
+        self.n == 0
     }
 
     /// Electromagnetic torque and its derivative with respect to `delta`.
@@ -268,7 +265,7 @@ pub(crate) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec)
     spec.params
         .push(ParamMeta::real("flux", Some(0.0), Some(f64::INFINITY)));
     spec.params
-        .push(ParamMeta::real("p", Some(1.0), Some(512.0)));
+        .push(ParamMeta::real("p", Some(1.0), Some(f64::INFINITY)));
     spec.params.push(ParamMeta::real(
         "j",
         Some(f64::MIN_POSITIVE),
@@ -514,7 +511,7 @@ pub struct Vsc {
 
 impl Vsc {
     fn overflow(&self) -> bool {
-        self.n == 0 || self.n > MAX_PHASES || self.n as usize * 2 + 2 > MAX_TERMINALS
+        self.n == 0
     }
 }
 
@@ -846,7 +843,7 @@ pub struct Lcc {
 
 impl Lcc {
     fn overflow(&self) -> bool {
-        self.n == 0 || self.n > MAX_PHASES || self.n as usize * 2 + 2 > MAX_TERMINALS
+        self.n == 0
     }
 }
 
@@ -876,7 +873,7 @@ pub(crate) fn lcc_fill_spec(lcc: &Lcc, spec: &mut ElementSpec) {
     }
     let n = lcc.n;
     spec.params
-        .push(ParamMeta::real("n_bridges", Some(1.0), Some(64.0)));
+        .push(ParamMeta::real("n_bridges", Some(1.0), Some(f64::INFINITY)));
     spec.params.push(ParamMeta::real(
         "alpha_min",
         Some(0.0),

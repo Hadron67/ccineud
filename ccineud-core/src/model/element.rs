@@ -185,12 +185,11 @@ impl ElementData {
     /// Scalar range and finiteness checks are driven by the declaration
     /// (`ElementSpec::params` plus [`ElementOp::parameter_values`]); this
     /// method only keeps the checks metadata cannot express: matrix
-    /// dimensions, capacity limits and cross-parameter relations. Only codes
+    /// dimensions and cross-parameter relations. Only codes
     /// are returned; `check` turns them into diagnostics carrying the element
     /// handle. Dynamic variants are not inspected here: their consistency is
     /// the implementation's own contract.
     pub fn param_codes(&self) -> Vec<Code> {
-        use super::spec::{MAX_MUTUAL_PORTS, MAX_TERMINALS};
         let mut codes = Vec::new();
         match self {
             ElementData::Resistor { .. } | ElementData::Capacitor { .. } => {}
@@ -203,10 +202,6 @@ impl ElementData {
                 }
                 if !network.has_valid_dimensions() {
                     codes.push(Code::ParamDimension);
-                } else if network.ports() > MAX_MUTUAL_PORTS
-                    || network.ports() as usize * 2 > MAX_TERMINALS
-                {
-                    codes.push(Code::ElementOverflow);
                 }
                 // The winding resistances are a vector parameter without
                 // per-entry metadata.
@@ -219,17 +214,17 @@ impl ElementData {
                 check_matrix(&mut codes, network.l0m());
             }
             ElementData::Generator(generator) => {
-                if generator.n == 0 || generator.n > super::interface::MAX_PHASES {
+                if generator.n == 0 {
                     codes.push(Code::ElementOverflow);
                 }
             }
             ElementData::Vsc(vsc) => {
-                if vsc.n == 0 || vsc.n > super::interface::MAX_PHASES {
+                if vsc.n == 0 {
                     codes.push(Code::ElementOverflow);
                 }
             }
             ElementData::Lcc(lcc) => {
-                if lcc.n == 0 || lcc.n > super::interface::MAX_PHASES {
+                if lcc.n == 0 {
                     codes.push(Code::ElementOverflow);
                 }
                 if lcc.alpha_min >= lcc.alpha_max {
@@ -550,6 +545,48 @@ mod tests {
         assert!(format!("{cloned:?}").contains("Resistor"));
         assert!(!data.has_dynamic());
         assert_eq!(data.terminal_count(), 2);
+    }
+
+    #[test]
+    fn phase_counts_are_not_capped() {
+        // Wide machines used to be rejected by `MAX_PHASES`.
+        let phases = 40u32;
+        let generator = ElementData::generator(Generator::new(
+            phases, 1.0, 2, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ));
+        let vsc = ElementData::vsc(Vsc {
+            n: phases,
+            beta: 1.0,
+            k_i: 1.0,
+            tau_i: 1e-3,
+            p_max: 1.0e6,
+            i_max: 1.0e3,
+            p_loss: 0.0,
+            u_dc_ref: 1000.0,
+            q_ref: 0.0,
+            k_aw: 1.0,
+        });
+        let lcc = ElementData::lcc(Lcc {
+            n: phases,
+            n_bridges: 4,
+            alpha_min: 0.1,
+            alpha_max: 0.5,
+            i_max: 1.0e3,
+            p_loss: 0.0,
+            gamma_ref: 0.9,
+            i_d_ref: 1.0,
+            k_r: 1.0,
+            beta_r: 1.0,
+            k_aw: 1.0,
+            inverter: false,
+        });
+        for data in [generator, vsc, lcc] {
+            assert!(!data.param_codes().contains(&Code::ElementOverflow));
+            let mut spec = ElementSpec::new();
+            data.fill_element_spec(&mut spec);
+            assert!(!spec.overflow);
+            assert!(spec.terminals.len() >= phases as usize);
+        }
     }
 
     #[test]

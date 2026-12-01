@@ -9,9 +9,7 @@
 use crate::diag::Code;
 use crate::field::Complex64;
 
-use super::spec::{
-    ElementPlan, ElementSpec, ParamMeta, SourceColumn, TerminalSpec, VarRef, MAX_WAVEFORM_POINTS,
-};
+use super::spec::{ElementPlan, ElementSpec, ParamMeta, SourceColumn, TerminalSpec, VarRef};
 
 /// Closed enumeration of independent-source waveforms.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,9 +167,6 @@ impl Waveform {
 fn validate_pwl(points: &[(f64, f64)]) -> Result<(), Code> {
     if points.is_empty() {
         return Err(Code::WaveformInvalid);
-    }
-    if points.len() > MAX_WAVEFORM_POINTS {
-        return Err(Code::WaveformTooLong);
     }
     let mut previous = f64::NEG_INFINITY;
     for &(t, v) in points {
@@ -351,6 +346,9 @@ mod tests {
         assert_eq!(empty.validate(), Err(Code::WaveformInvalid));
         let bad_value = Waveform::Pwl(vec![(0.0, f64::NAN)]);
         assert_eq!(bad_value.validate(), Err(Code::ParamNonFinite));
+        // No point-count cap: a long but well-formed table is accepted.
+        let long: Vec<(f64, f64)> = (0..20_000).map(|k| (k as f64, k as f64)).collect();
+        assert_eq!(Waveform::Pwl(long).validate(), Ok(()));
     }
 
     #[test]

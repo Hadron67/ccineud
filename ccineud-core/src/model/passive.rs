@@ -16,7 +16,7 @@ use crate::linalg::Mat;
 
 use super::spec::{
     Coefficients, ElementPlan, ElementSpec, ParamMeta, PlanTerm, StampCtx, TerminalSpec, VarRef,
-    VoltageEdge, MAX_TERMINALS,
+    VoltageEdge,
 };
 
 fn two_terminal_spec(name: &'static str, param: ParamMeta) -> ElementSpec {
@@ -137,10 +137,6 @@ fn network_spec(name: &'static str, param_name: &'static str) -> ElementSpec {
 
 /// Fill a network declaration: `n` input terminals then the reference terminal.
 fn fill_network_terminals(spec: &mut ElementSpec, ports: u32) {
-    if ports as usize + 1 > MAX_TERMINALS {
-        spec.overflow = true;
-        return;
-    }
     for _ in 0..ports {
         spec.terminals.push(TerminalSpec::new("p", 0));
     }
@@ -317,6 +313,20 @@ mod tests {
         capacitor_network_plan(&a, &mut plan_c);
         capacitor_network_plan(&b, &mut plan_d);
         assert_eq!(plan_c, plan_d);
+    }
+
+    #[test]
+    fn network_declarations_have_no_terminal_cap() {
+        // 100 ports would have exceeded the old `MAX_TERMINALS`; the
+        // declaration now expands exactly the requested size.
+        let n = 100u32;
+        let r = Mat::identity(n);
+        let mut spec = ElementSpec::new();
+        resistor_network_fill_spec(&r, &mut spec);
+        assert!(!spec.overflow);
+        assert_eq!(spec.terminals.len(), n as usize + 1);
+        let plan = build_plan(|plan| resistor_network_plan(&r, plan));
+        assert_eq!(plan.rows, n);
     }
 
     #[test]

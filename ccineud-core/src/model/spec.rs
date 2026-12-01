@@ -7,9 +7,11 @@
 //! itself only depends on topology, the declaration, the channel and the
 //! structural predicates of the parameters.
 //!
-//! Capacity constants bound every expanded dimension. `fill_element_spec`
-//! checks them before expanding and sets [`ElementSpec::overflow`] instead of
-//! allocating beyond the bound; the diagnostic itself comes from `check`.
+//! Declarations are not bounded by capacity constants: `fill_element_spec`
+//! expands exactly the dimensions the parameters ask for. It still sets
+//! [`ElementSpec::overflow`] when the parameters cannot produce a valid
+//! declaration (invalid dimensions, a zero phase count); the diagnostic itself
+//! comes from `check`.
 
 use std::borrow::Cow;
 
@@ -17,31 +19,6 @@ use crate::field::Complex64;
 use crate::scheme::Scheme;
 
 use super::Channel;
-
-/// Maximum number of expanded terminals of one element.
-pub const MAX_TERMINALS: usize = 64;
-/// Maximum number of extra unknowns (K-side internal unknowns) per element.
-pub const MAX_EXTRA_UNKNOWNS: u32 = 64;
-/// Maximum number of interface unknowns (real slots) per element.
-pub const MAX_INTERFACE_UNKNOWNS: usize = 256;
-/// Maximum number of measurements per element.
-pub const MAX_MEASURES: usize = 64;
-/// Maximum number of snapshot columns per element.
-pub const MAX_SNAPSHOT_COLUMNS: usize = 32;
-/// Maximum number of declared parameters per element.
-pub const MAX_PARAMS: usize = 32;
-/// Maximum number of plan rows per element.
-pub const MAX_PLAN_ROWS: usize = 1024;
-/// Maximum number of K/C terms per element plan.
-pub const MAX_PLAN_TERMS: usize = 8192;
-/// Maximum number of source columns per element plan (one per row).
-pub const MAX_SOURCE_COLUMNS: usize = 1024;
-/// Maximum number of voltage definition edges per element.
-pub const MAX_VOLTAGE_EDGES: usize = 256;
-/// Maximum number of ports of a [`super::MutualNetwork`].
-pub const MAX_MUTUAL_PORTS: u32 = 64;
-/// Maximum number of points of a PWL waveform.
-pub const MAX_WAVEFORM_POINTS: usize = 8192;
 
 /// A terminal of the element's expanded terminal table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,7 +412,8 @@ pub struct ElementSpec {
     pub freq: Option<FreqReport>,
     /// Snapshot columns.
     pub snapshot: Vec<ColumnSpec>,
-    /// Set when a capacity constant was hit; `check` reports it.
+    /// Set when the parameters cannot produce a valid declaration; `check`
+    /// reports it.
     pub overflow: bool,
 }
 

@@ -13,10 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::diag::{Code, Diagnostic, Diagnostics};
 use crate::ids::{ElementId, ElementTerminal, NodeId};
-use crate::model::spec::{
-    param_in_bounds, ElementSpec, MeasureTarget, Origin, ParamType, VarRef, MAX_INTERFACE_UNKNOWNS,
-    MAX_MEASURES, MAX_PARAMS, MAX_PLAN_ROWS, MAX_PLAN_TERMS, MAX_SNAPSHOT_COLUMNS, MAX_TERMINALS,
-};
+use crate::model::spec::{param_in_bounds, ElementSpec, MeasureTarget, ParamType, VarRef};
 use crate::model::{Channel, ElementOp, ElementPlan};
 
 use super::topology::{elements_by_cluster, Topology};
@@ -168,16 +165,6 @@ impl Builder<'_> {
                         "plan rows do not match group currents + extra unknowns",
                     );
                 }
-                if plan.rows as usize > MAX_PLAN_ROWS
-                    || plan.k_terms.len() + plan.c_terms.len() > MAX_PLAN_TERMS
-                {
-                    push_element_error(
-                        &mut self.diags,
-                        id,
-                        Code::ElementOverflow,
-                        "plan exceeds a capacity constant",
-                    );
-                }
                 check_plan_terms(&mut self.diags, id, spec, plan, &roles);
                 check_source_columns(&mut self.diags, id, plan, channel);
                 check_extra_coverage(&mut self.diags, id, spec, plan);
@@ -222,19 +209,12 @@ impl Builder<'_> {
 }
 
 fn check_declaration_shape(diagnostics: &mut Diagnostics, id: ElementId, spec: &ElementSpec) {
-    let mut overflow = spec.overflow;
-    overflow |= spec.terminals.len() > MAX_TERMINALS;
-    overflow |= spec.extra_unknowns > crate::model::spec::MAX_EXTRA_UNKNOWNS;
-    overflow |= spec.interface_slots() as usize > MAX_INTERFACE_UNKNOWNS;
-    overflow |= spec.measures.len() > MAX_MEASURES;
-    overflow |= spec.snapshot.len() > MAX_SNAPSHOT_COLUMNS;
-    overflow |= spec.params.len() > MAX_PARAMS;
-    if overflow {
+    if spec.overflow {
         push_element_error(
             diagnostics,
             id,
             Code::ElementOverflow,
-            "element declaration exceeds a capacity constant",
+            "element declaration is structurally invalid",
         );
     }
     if spec.terminals.is_empty() && spec.extra_unknowns > 0 {
@@ -467,20 +447,6 @@ fn check_source_columns(
             id,
             Code::PlanDuplicateSourceColumn,
             "an equation row carries more than one source column",
-        );
-    }
-    let interface_slots: u32 = plan
-        .rhs
-        .iter()
-        .filter(|column| column.origin == Origin::Interface)
-        .map(|column| if column.complex { 2 } else { 1 })
-        .sum();
-    if interface_slots as usize > MAX_INTERFACE_UNKNOWNS {
-        push_element_error(
-            diagnostics,
-            id,
-            Code::ElementOverflow,
-            "interface source slots exceed the capacity constant",
         );
     }
 }

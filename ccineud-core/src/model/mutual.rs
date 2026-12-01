@@ -22,7 +22,7 @@ use crate::linalg::Mat;
 
 use super::spec::{
     Coefficients, ColumnCode, ColumnSpec, ElementPlan, ElementSpec, ParamMeta, PlanTerm, StampCtx,
-    TerminalSpec, Unit, VarRef, VoltageEdge, MAX_MUTUAL_PORTS, MAX_TERMINALS,
+    TerminalSpec, Unit, VarRef, VoltageEdge,
 };
 use super::Channel;
 
@@ -47,7 +47,8 @@ struct MutualAnalysis {
     w: Mat,
     /// Reduced `L0` rows that carry the states (`rank x ports`).
     a: Mat,
-    /// Set when dimensions or capacity were violated; `check` reports it.
+    /// Set when the dimensions or values make the analysis impossible;
+    /// `check` reports it.
     overflow: bool,
 }
 
@@ -76,16 +77,13 @@ impl MutualAnalysis {
 impl MutualNetwork {
     /// Builds a mutual network, running the static analysis.
     ///
-    /// Invalid dimensions or capacity overflow are recorded in the analysis
-    /// and reported later by `check`; they never panic and never run an
-    /// unbounded elimination.
+    /// Invalid dimensions are recorded in the analysis and reported later by
+    /// `check`; they never panic and never run an elimination.
     pub fn new(r: Vec<f64>, l0: f64, l0m: Mat) -> MutualNetwork {
         let square = l0m.rows == l0m.cols;
         let ports = if square { l0m.rows } else { 0 };
         let mut overflow = !square
             || ports == 0
-            || ports > MAX_MUTUAL_PORTS
-            || ports as usize * 2 > MAX_TERMINALS
             || r.len() != ports as usize
             || !l0.is_finite()
             || r.iter().any(|v| !v.is_finite())
@@ -147,7 +145,7 @@ impl MutualNetwork {
         self.analysis.extra_unknowns()
     }
 
-    /// Whether the declaration had to be clamped by a capacity constant.
+    /// Whether the parameters made the static analysis impossible.
     pub fn overflow(&self) -> bool {
         self.analysis.overflow
     }
@@ -168,7 +166,7 @@ pub(crate) fn mutual_fill_spec(network: &MutualNetwork, spec: &mut ElementSpec) 
     spec.params
         .push(ParamMeta::real("l0", Some(0.0), Some(f64::INFINITY)));
     spec.params.push(ParamMeta::matrix("r"));
-    if network.overflow() || network.ports() as usize * 2 > MAX_TERMINALS {
+    if network.overflow() {
         spec.overflow = true;
         return;
     }

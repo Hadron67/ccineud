@@ -161,12 +161,10 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
   无界面侧时返回 `&[]` 与静态 `EMPTY_MAT`（不 panic）。
 - `ElementSpec`、`ElementPlan`、`Coefficients` 都是可复用缓冲：`fill`/`compile`/
   `fill_coefficients` 入口先 `clear()`/`prepare()`，编译层按元件复用一份。
-- **容量常量**：`MAX_TERMINALS=64`、`MAX_EXTRA_UNKNOWNS=64`、
-  `MAX_INTERFACE_UNKNOWNS=256`、`MAX_MEASURES=64`、`MAX_SNAPSHOT_COLUMNS=32`、
-  `MAX_PLAN_ROWS=1024`、`MAX_PLAN_TERMS=8192`、`MAX_MUTUAL_PORTS=64`、
-  `MAX_WAVEFORM_POINTS=8192`。`fill_element_spec` 只在会决定清单长度的参数
-  （相数、端口数、PWL 点数）上做防御，超限置 `spec.overflow` 并由 `check` 报
-  `ElementOverflow`/`WaveformTooLong`。
+- **无容量上限**：`spec.rs` 里曾经的一组 `MAX_*` 常量（端子、额外未知量、界面
+  未知量、测量、快照列、参数、计划行/项、互感端口、PWL 点数）已全部取消，
+  `fill_element_spec` 按参数展开实际维数；它仍只在参数无法构成合法声明时
+  （维数不合法、相数为 0 等）置 `spec.overflow`，由 `check` 报 `ElementOverflow`。
 - **名称**：`ElementSpec.name` 与端子名是稳定的英文标识符（`"resistor"`、
   `"p"`、`"in"`/`"out"`、`"+"`/`"-"`），不做逐端口动态字符串，保证 `fill`
   不分配；UI 按 `ElementData` 变体/`ColumnCode` 本地化。
@@ -342,8 +340,9 @@ CCINEUD_GRID=129 cargo test -p ccineud-core --release --test regression grid_ --
 - 发电机参数补了文档「其余参数略」里的 `omega_ref`（调速器参考机械角速度）；VSC 补了
   `q_ref`（首版无功给定，不做交流电压外环）与 `k_aw`（抗饱和增益）；LCC 补了
   `i_d_ref`、`k_r`、`beta_r`、`k_aw` 与 `inverter`（整流/逆变）。
-- 参数码检查（`param_codes`）覆盖：相数上限 `MAX_PHASES = 16`、惯性/时间常数必须为正、
-  限幅非负、LCC `alpha_min < alpha_max < π/2`（避免 `tan` 发散）、`n_bridges > 0` 等。
+- 参数码检查（`param_codes`）覆盖：相数必须非零（相数上限 `MAX_PHASES` 已取消）、
+  惯性/时间常数必须为正、限幅非负、LCC `alpha_min < alpha_max < π/2`（避免 `tan`
+  发散）、`n_bridges > 0` 等；极对数 `p` 与桥数 `n_bridges` 只保留下界。
 
 ### 发电机
 

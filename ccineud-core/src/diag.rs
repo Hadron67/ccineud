@@ -46,7 +46,8 @@ pub enum Code {
     NotCompiled = 9,
 
     // --- declarations and plans ---------------------------------------
-    /// An element's declaration exceeded a capacity constant.
+    /// An element's declaration is structurally invalid (bad dimensions or
+    /// parameter values that cannot be expanded).
     ElementOverflow = 10,
     /// Parameter outside the declared bounds.
     ParamOutOfRange = 11,
@@ -123,6 +124,8 @@ pub enum Code {
     /// Dynamic element needed for serialization but no factory is installed.
     DynamicFactoryMissing = 44,
     /// Waveform exceeds the point-count limit.
+    ///
+    /// Kept as a stable code; no capacity limit produces it any more.
     WaveformTooLong = 45,
     /// An element's evaluation does not match its declaration (source or
     /// residual length, local Jacobian dimensions).

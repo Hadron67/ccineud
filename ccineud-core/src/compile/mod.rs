@@ -1478,14 +1478,23 @@ mod tests {
         let found = codes(&check(&netlist));
         assert!(found.contains(&Code::ParamNonFinite), "{found:?}");
 
-        // `p` is declared in `[1, 512]` (pole pairs).
+        // `p` is declared with `1` as its lower bound (pole pairs) and no
+        // upper cap.
+        let mut netlist = Netlist::new();
+        reference_node(&mut netlist);
+        netlist.add_element(ElementData::generator(Generator::new(
+            1, 1.0, 0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        )));
+        let found = codes(&check(&netlist));
+        assert!(found.contains(&Code::ParamOutOfRange), "{found:?}");
+
         let mut netlist = Netlist::new();
         reference_node(&mut netlist);
         netlist.add_element(ElementData::generator(Generator::new(
             1, 1.0, 513, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         )));
         let found = codes(&check(&netlist));
-        assert!(found.contains(&Code::ParamOutOfRange), "{found:?}");
+        assert!(!found.contains(&Code::ParamOutOfRange), "{found:?}");
     }
 
     #[test]
