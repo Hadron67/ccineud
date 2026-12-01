@@ -4,7 +4,7 @@
 
 本文是初稿：接口形状、职责边界与消息结构按此确定，实现时补出的细节记到进度文档。目录里的具体数值（杆塔档距、布置风格参数、限额的细分）是首版标定值，调整它们不改变本文的结构。
 
-类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法，可见性修饰一律省略，`&mut self` 就是接收者。`u32`、`f64`、`String`、`Vec`、`Option<T>`、`u64` 只是占位：整数、浮点、字符串、动态列表、可空值与 64 位标识，实现按自己的类型替换。`Id<T>` 一类的类型参数只是句柄的类型标记，不表示泛型容器。本文里 core 的 `World` 一律写 `core::World`，游戏世界写 `GameWorld`。按仓库约定，本文的实现不使用 `Rc`、`Arc`、`Cell`、`RefCell` 与 `unsafe`；共享只经消息，所有权单向。
+类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法，可见性修饰一律省略，`&mut self` 就是接收者。`u32`、`f64`、`String`、`Vec`、`Option<T>`、`u64` 只是占位：整数、浮点、字符串、动态列表、可空值与 64 位标识，实现按自己的类型替换。`Id<T>` 是 main 内部的槽位句柄（`u32` 下标），`ObjId` 是跨 crate 的对象编号（`u64` 自增），两者都不是泛型容器，`T` 只是类型标记；分工见「句柄与竞技场」与「对象编号（ObjId）」。本文里 core 的 `World` 一律写 `core::World`，游戏世界写 `GameWorld`。按仓库约定，本文的实现不使用 `Rc`、`Arc`、`Cell`、`RefCell` 与 `unsafe`；共享只经消息，所有权单向。
 
 ## 定位与约束
 
@@ -13,9 +13,9 @@
 - **平台无关。** 不引用窗口、绘制、输入、音频与 DOM，也不直接读写文件、线程与系统时钟；web 上整棵 Rust 依赖编译进 Worker 的 wasm 实例（`ccineud-lib` 的 main 部分 + `ccineud-core` + `ccineud-main`）。所有平台能力经 `ccineud-lib` 的 `MainLoop` / `MainCtx` / `Storage` 与 `ccineud-proto` 的消息取得。
 - **只实现 `MainHandler::step`。** 没有其它生命周期回调；`step` 在 Worker 线程上被 `MainLoop` 调用（原生是 main 线程），一 tick 处理一批消息、若干仿真刻与一批出站消息。
 - **不吃电气规则。** 电压、潮流、连通性、参考点、孤岛、求解与诊断全部由 `ccineud-core` 给出；main 不判断「这样接行不行」，也不在操作前做电气检查。main 只做「装配」：把游戏对象翻译成 core 的节点、元件与端子，并在编辑时维护这层映射。
-- **确定性。** 同一份存档 + 同一串输入（命令、运行操作、流速）给出逐位相同的轨迹。为此装配顺序、id 分配、遍历顺序与刷新顺序都只由模型决定，不依赖哈希表遍历、地址、墙钟或随机数；地图生成用种子上的纯哈希函数，不用系统随机。
+- **确定性。** 同一份存档 + 同一串输入（命令、运行操作、流速）给出逐位相同的轨迹。为此装配顺序、槽位与 `ObjId` 的分配、遍历顺序与刷新顺序都只由模型决定，不依赖哈希表遍历、地址、墙钟或随机数；地图生成用种子上的纯哈希函数，不用系统随机。
 - **暂停不冻结编辑。** 暂停只停止推进仿真，编辑、开关操作、参数查看照常生效；恢复后从当前状态继续。
-- **不 panic。** 非法输入、过期句柄、无法求解的网表都以诊断或错误消息返回；OOM 与 lib 的致命错误除外。
+- **不 panic。** 非法输入、失效的对象编号、无法求解的网表都以诊断或错误消息返回；OOM 与 lib 的致命错误除外。
 
 ### 规模与预算
 
@@ -67,7 +67,7 @@ flowchart TB
 
 | 模块 | 内容 |
 |:--|:--|
-| `id` | 句柄、代计数竞技场（arena）、墓碑 |
+| `id` | 句柄、竞技场（arena）、`ObjId` 分配与反查、墓碑 |
 | `model/map` | 地块块、地形生成、可建设性、覆盖编辑 |
 | `model/site` | 站址、负荷区、平面布置派生、站框 |
 | `model/element` | 元件实例、母线抽头、接地网 |
@@ -103,6 +103,7 @@ flowchart TB
 | 显示表 | `SceneTable`：给渲染的量表（行 = 对象 × 量） |
 | 快照值 | `SceneValues`：与显示表逐行对齐的一组 `f32` |
 | 绑定表 | `Binding`：网络/部件 ↔ core 句柄的读数索引与所有权表，随存档保存 |
+| 对象编号 | `ObjId`：跨 crate 的对象身份，全局自增、永不复用；main 内部仍用槽位句柄 |
 | 命令 | `EditCmd`：建造/接线/参数/改名等进入撤销栈的编辑 |
 | 运行操作 | `RuntimeOp`：开关、分接头、机组、流速等不进撤销栈的操作 |
 | 诊断 | `Diag`（core 的 `Diagnostic` 映射）与 `Alarm`（main 判定） |
@@ -126,20 +127,35 @@ struct ConductorType(u16)                   // 导线/电缆型号索引，参�
 
 ### 句柄与竞技场
 
-core 的 `NodeId` / `ElementId` 是槽位下标，不带代数：槽位复用后旧句柄会静默指向新对象。main 自己的对象被渲染引用、被撤销栈引用、被异步存档引用，不能承受这种静默错配，所以 main 用带代计数的句柄：
+main 的句柄与 `ccineud-core` 同形：一个 `u32` 槽位下标，不带代数（generation）。无代数的代价是槽位复用后旧句柄会静默指向新对象，所以句柄只在 main 内部短距离使用，生命周期由 main 自己维护；跨 crate 的对象身份另用 `ObjId`（见下节）。
 
 ```rust
-struct Id<T> { index: u32, gen: u32 }        // 打包成 u64 进消息与存档；T 只是类型标记
-struct Slot<T> { gen: u32, value: Option<T> }
+struct Id<T>(u32)                            // 槽位下标；T 只是类型标记
+struct Slot<T> { obj: ObjId, value: Option<T> }   // 空槽的 obj 无意义
 struct Arena<T> { slots: Vec<Slot<T>>, free: Vec<u32> }
-
-enum HandleError { Stale, Missing }
 ```
 
-- 分配优先复用空闲槽位并把该槽位的 `gen + 1`，新句柄带新代计数；删除只清 `value`、保留 `gen`。旧句柄的 `gen` 与槽位不符时一律返回 `Stale`，不做「猜测」。
-- 竞技场按类型分开（站址、元件、线路、居民楼、引脚、导线、显示分组、子框），句柄类型互不通用。
+- 分配优先复用空闲槽位（空闲链，后进先出），新对象带着 `GameWorld` 分配的 `ObjId` 写进该槽；删除只清 `value`、把槽位推回空闲链。竞技场自己不发号。
+- 句柄不带代数：槽位空时解引用被拒绝（越界或空槽都算「不存在」），槽位一旦被复用就无从分辨旧句柄。main 自己的规则是**删除对象时同步清掉模型里对它的全部句柄与引用**，撤销与异步存档各自持有完整快照，不靠句柄判活（见「撤销与重做」）。
+- 各对象的句柄都是 `Id<T>` 的别名：`SiteId = Id<Site>`、`ElementId = Id<Element>`、`PinId`、`WireId`、`LineId`、`BuildingId`、`BundleId`、`SubBoxId` 同理。竞技场按类型分开（站址、元件、线路、居民楼、引脚、导线、显示分组、子框），句柄类型互不通用。
 - 遍历一律按 `index` 升序；需要「按内容排序」时用显式排序键（如 `(site, element)`），不用哈希。
-- 不提供跨竞技场的对象图；引用一律是句柄，解引用时判 `Stale`/`Missing` 并转成诊断或忽略。
+- 不提供跨竞技场的对象图；引用一律是句柄，解引用时只判越界/空槽并转成诊断或忽略。
+
+### 对象编号（ObjId）
+
+渲染不能持有 main 的槽位句柄：槽位会被复用，渲染发出的旧下标在 main 侧无法分辨。因此 main 给每个对象另发一个自增编号，作用与 Minecraft 实体的 networkId 相同：
+
+```rust
+struct ObjId(u64)                            // 全局自增、永不复用
+enum ObjSlot { Site(SiteId), Line(LineId), Building(BuildingId), Element(ElementId),
+               Pin(PinId), Wire(WireId), Bundle(BundleId), SubBox(SubBoxId) }
+```
+
+- **分配**：对象创建时从 `GameWorld.next_obj` 取号并 +1。删除不退号，撤销不换号，读档不重算；分配顺序只由模型决定，所以确定性不受影响。
+- **存址**：每个槽位记住自己对象的 `ObjId`（`Slot.obj`），`GameWorld.objects` 是 `ObjId → ObjSlot` 的反查索引。它只服务消息边界，是派生结构，读档后按竞技场扫描重建。
+- **边界**：出站消息（`WorldFull` / `WorldDelta` / `Table` 的 `Subject` / `Ack` / `Diag` / `Alarms` / `Log`）与入站命令（`EditCmd` / `RuntimeOp`）一律用 `ObjId` 指代对象；`runtime` 做 `ObjId ↔ 句柄` 的翻译，其余模块只见句柄。渲染侧同理：对外只认 `ObjId`，内部用自己竞技场的普通句柄（见 `ccineud-render.md`）。
+- **撤销保留编号**：撤销重建对象时沿用墓碑里的 `ObjId`，槽位空闲就写回原槽位、否则分配新槽位并重写模型内引用；渲染手里的编号与选择因此一直有效，不需要重同步。
+- **解析失败即报错**：编号不复用，所以渲染发来的已删除对象的 `ObjId` 一定查不到，返回 `UnknownObject` 而不会命中新对象。
 
 骨架：
 
@@ -155,7 +171,9 @@ struct GameWorld {
     wires: Arena<Wire>,
     bundles: Arena<Bundle>,
     subboxes: Arena<SubBox>,
-    version: u64,                 // 内容版本：任何一次成功提交 +1
+    next_obj: u64,                       // 下一个 `ObjId`；随存档保存
+    objects: BTreeMap<ObjId, ObjSlot>,   // 派生反查索引，读档时重建
+    version: u64,                        // 内容版本：任何一次成功提交 +1
 }
 ```
 
@@ -342,11 +360,11 @@ enum ElementState {
 ```rust
 struct UndoStack { undo: Vec<UndoEntry>, redo: Vec<UndoEntry>, limit: usize }
 struct UndoEntry { label: String, forward: Vec<Tombstone>, inverse: Vec<Tombstone> }
-struct Tombstone { kind: ObjKind, id: u64, value: Option<ObjBlob> }   // None = 当时不存在
+struct Tombstone { kind: ObjKind, slot: u32, obj: ObjId, value: Option<ObjBlob> }   // None = 当时不存在
 ```
 
-- 每条命令在应用时把它触及的对象（含新分配的 id 与整个子图：站址 + 元件 + 引脚 + 导线 + 线路）记成墓碑；撤销把墓碑按反向顺序写回，重做再写一次。
-- 撤销重建对象时沿用原 id 与代计数：竞技场记录墓碑里保留 `(index, gen)`，写回时若槽位仍空且代计数吻合就直接复用，这样渲染的选择与未撤销对象里的引用都保持有效；槽位若已被别的对象占用（撤销栈跨过删除后又被分配），则分配新 id，并按引用重写点更新引用（装配会整体重建那一片，引用只在模型内）。
+- 每条命令在应用时把它触及的对象（含新分配的对象与整个子图：站址 + 元件 + 引脚 + 导线 + 线路）记成墓碑，墓碑同时记下槽位下标与 `ObjId`；撤销把墓碑按反向顺序写回，重做再写一次。
+- 撤销重建对象时沿用原 `ObjId`（渲染的选择与编号保持有效），槽位若仍空就直接写回原下标，模型内引用不必重写；槽位若已被别的对象占用（撤销栈跨过删除后又被分配），则分配新槽位、写回同一 `ObjId`，并按墓碑里的「旧槽位 → 新槽位」映射改写指向它的引用（装配会整体重建那一片，引用只在模型内）。
 - 栈深 100 条、总内存上限 16 MB；超出丢最旧的。撤销/重做各触发一次装配提交与一次模型增量。
 
 ## 电气装配
@@ -417,7 +435,7 @@ $n$ 为导体数/相数，$U_N$ 为该侧额定电压（RMS），下表里的常
 - 站址/线路的新增与删除、跨站搬移都按上面两条组合；`finish_edits` 只在批末调一次；重写范围同时落在该单位的 `UnitBinding` 上。
 - 目标是把「一次连线/一次放元件」的重编译范围限制在一个站内（首版验收规模下通常 < 50 个节点），而不是全网。
 
-core 句柄可能被复用的风险由「重建后整片重写映射」消除：重建的站/线路对应的映射项全部替换，其它映射项不动；core 诊断里的句柄先经反查表转成游戏 id，找不到时只保留文本。
+core 句柄可能被复用的风险由「重建后整片重写映射」消除：重建的站/线路对应的映射项全部替换，其它映射项不动；core 诊断里的句柄先经反查表转成游戏对象与 `ObjId`，找不到时只保留文本。
 
 ### 开关为什么不是拓扑编辑
 
@@ -532,13 +550,13 @@ z_k = -I_k
 main 不把 core 的 `Snapshot` 原样发给渲染：渲染关心的是「这个游戏对象在那个量上是多少」，而不是 core 的槽位布局。于是 main 维护一张**显示表**：
 
 ```rust
-struct SceneTable {
+struct SceneTable {                 // proto 形状；main 另存一份按行对齐的内部取值索引
     version: u64,                      // 结构版本：行集合变化时 +1
     world_version: u64,                // 对应 GameWorld.version
     rows: Vec<SceneRow>,
 }
 struct SceneRow { subject: Subject, quant: Quant, idx: u8 }
-enum Subject { System, Site(SiteId), Element(ElementId), Pin(PinId), Line(LineId), Building(BuildingId) }
+enum Subject { System, Site(ObjId), Element(ObjId), Pin(ObjId), Line(ObjId), Building(ObjId) }   // proto 类型
 enum Quant {                    // 首版量代码；单位固定，渲染按代码格式化
     VoltageKv, VoltageDevPct, VoltageAngleDeg, CurrentA,
     ActivePowerMw, ReactivePowerMvar, LoadingPct, LossMw,
@@ -548,6 +566,7 @@ enum Quant {                    // 首版量代码；单位固定，渲染按代
 }
 ```
 
+- 表是 proto 类型：`Subject` 里的对象一律是 `ObjId`。main 另外保存一份与行对齐的内部取值索引（每行的句柄与取值入口），建表时一次算出；快照抽取只走这份索引，不逐行查编号。渲染的 `subject -> 行区间` 索引按 `ObjId` 建，撤销换槽位不影响它。
 - 行集合只在结构变化（模型增量、线路/元件增减、显示分组变化）时重建。渲染拿到表后建立 `subject -> 行区间` 的索引，快照只是一段与行对齐的 `f32`。
 - 取值为 `Vec<f32>`，顺序 = 行顺序；单位由 `Quant` 固定（kV、A、MW、Mvar、%、Hz、deg、pu、Ω），数值一律非 NaN（无意义时写 0 并在告警里说明）。交流量由 core 的峰值复相量换算成 RMS：$U_{\rm rms} = |U|/\sqrt2$、$I_{\rm rms} = |I|/\sqrt2$，功率 $P = \tfrac12\mathrm{Re}(UI^\ast)$。
 - 表里出现的量（首版）：
@@ -592,43 +611,44 @@ struct Alarm { id: u32, level: AlarmLevel, code: u16, subjects: Vec<Subject>, si
 渲染把一次用户动作（或一串合并的动作）编成一批命令，带请求号；main 按顺序应用，整批共享一次 `finish_edits`：
 
 ```rust
-struct EditCmd { req: u32, op: CmdOp }
+struct EditCmd { req: u32, op: CmdOp }      // proto 类型：对象引用一律是 ObjId
 enum CmdOp {
     PlaceSite { kind: SiteKind, ty: SiteType, tiles: TileRect, rot: u8 },
-    RemoveSite { site: SiteId },
-    MoveSite { site: SiteId, tiles: TileRect, rot: u8 },
-    RenameSite { site: SiteId, name: String },
-    SetSiteStyle { site: SiteId, style: PlanStyle },
-    PlaceElement { site: SiteId, kind: ElementKind, preset: u16, params: ParamSet,
+    RemoveSite { site: ObjId },
+    MoveSite { site: ObjId, tiles: TileRect, rot: u8 },
+    RenameSite { site: ObjId, name: String },
+    SetSiteStyle { site: ObjId, style: PlanStyle },
+    PlaceElement { site: ObjId, kind: ElementKind, preset: u16, params: ParamSet,
                    frame: DiagramPos, rot: u8 },
-    RemoveElement { element: ElementId },
-    MoveElement { element: ElementId, frame: DiagramPos, rot: u8 },
-    SetElementParams { element: ElementId, params: ParamSet },
-    CreateTap { element: ElementId, frame: DiagramPos },
-    RemoveTap { tap: PinId },
-    PlaceBuilding { site: SiteId, tiles: TileRect, params: ParamSet },
-    RemoveBuilding { building: BuildingId },
-    MoveBuilding { building: BuildingId, tiles: TileRect },
-    SetBuildingParams { building: BuildingId, params: ParamSet },
-    DrawLine { from: SiteId, to: SiteId, conductors: u8, conductor_type: ConductorType,
+    RemoveElement { element: ObjId },
+    MoveElement { element: ObjId, frame: DiagramPos, rot: u8 },
+    SetElementParams { element: ObjId, params: ParamSet },
+    CreateTap { element: ObjId, frame: DiagramPos },
+    RemoveTap { tap: ObjId },
+    PlaceBuilding { site: ObjId, tiles: TileRect, params: ParamSet },
+    RemoveBuilding { building: ObjId },
+    MoveBuilding { building: ObjId, tiles: TileRect },
+    SetBuildingParams { building: ObjId, params: ParamSet },
+    DrawLine { from: ObjId, to: ObjId, conductors: u8, conductor_type: ConductorType,
                path: Vec<GeoPos>, attach: [Attach; 2], params: ParamSet },
-    RemoveLine { line: LineId },
-    SetLineParams { line: LineId, params: ParamSet },
-    SetLinePath { line: LineId, path: Vec<GeoPos>, towers: Vec<Tower> },
-    SetLineAttach { line: LineId, attach: [Attach; 2] },
-    AddWire { a: PinId, b: PinId },
-    RemoveWire { wire: WireId },
+    RemoveLine { line: ObjId },
+    SetLineParams { line: ObjId, params: ParamSet },
+    SetLinePath { line: ObjId, path: Vec<GeoPos>, towers: Vec<Tower> },
+    SetLineAttach { line: ObjId, attach: [Attach; 2] },
+    AddWire { a: ObjId, b: ObjId },
+    RemoveWire { wire: ObjId },
     CopySelection { members: Vec<Subject> },       // 写入 main 的剪贴板
     Paste { at: DiagramPos },                       // 粘贴剪贴板，整体平移到 at
-    SetBundle { members: Vec<BundleMember>, expanded: bool },   // 成组
-    DissolveBundle { bundle: BundleId },                        // 拆组
-    SetSubBox { site: SiteId, rect: DiagramPos, label: String },
-    RemoveSubBox { subbox: SubBoxId },
+    SetBundle { members: Vec<ObjRef>, expanded: bool },   // 成组
+    DissolveBundle { bundle: ObjId },                     // 拆组
+    SetSubBox { site: ObjId, rect: DiagramPos, label: String },
+    RemoveSubBox { subbox: ObjId },
     Undo { count: u32 }, Redo { count: u32 },
 }
 ```
 
-- **校验只在 main**：句柄有效且未过期、站址/元件归属、地块不重叠、可建设性、端子存在、导线两端不重复、母线与抽头的导体数匹配、参数在 schema 范围内。电气合理性一律不查。
+- **编号先换成句柄**：main 收到一批命令后先逐条把 `ObjId` 经 `GameWorld.objects` 换成内部句柄，再做校验与应用；编号查不到或类型不符（例如拿元件编号当站址用）就是该条命令失败。渲染侧发的编号只会来自它镜像里的对象，正常情况下不会出现这种错误。
+- **校验只在 main**：对象存在、站址/元件归属、地块不重叠、可建设性、端子存在、导线两端不重复、母线与抽头的导体数匹配、参数在 schema 范围内。电气合理性一律不查。
 - **失败语义**：批内命令按顺序应用，遇到第一条失败即停止，返回 `Ack { req, result: Err { cmd_index, code } }`；已应用的命令**不回滚**（与 `features.md` 的「自由与后果」一致），但会提交并回一个模型增量，渲染刷新到实际状态。渲染对可预判的错误（地块占用、端子不存在）在本地先拦，减少往返回合。
 - **一次用户动作 = 一批命令**：例如「删除站址」展开成删楼栋 → 删线路 → 删导线 → 删元件 → 删抽头 → 删站址，共享一次装配提交。
 
@@ -637,17 +657,17 @@ enum CmdOp {
 1. 命令应用后，按触及的站址/线路标脏。
 2. 装配增量：删旧 core 对象 → 重建这些站/线路的网络与元件 → `finish_edits()`。
 3. `finish_edits` 成功后：重算脏站址的 `plan`、重建 `SceneTable`（结构变化）、重算统计口径、`GameWorld.version + 1`。
-4. 出站：`ModelDelta`（模型增量，含新 id 与更新对象）→ `Table`（若结构变化）→ 下一发 `Snapshot` 带新 `table_version`。
+4. 出站：`WorldDelta`（模型增量，含新对象的 `ObjId` 与更新对象）→ `Table`（若结构变化）→ 下一发 `Snapshot` 带新 `table_version`。
 5. `finish_edits` 失败：模型保留编辑后的样子（与 core 的语义一致），`Ack` 带诊断；渲染显示错误并允许继续修改。
 
 ### 运行操作
 
 ```rust
-enum RuntimeOp {
-    SetSwitch { element: ElementId, closed: bool },
-    SetTap { element: ElementId, position: i32 },
-    SetMachine { element: ElementId, running: bool, p_m: f64, excitation: f64 },
-    SetBank { element: ElementId, groups_in: u32 },
+enum RuntimeOp {                    // proto 类型：对象引用一律是 ObjId
+    SetSwitch { element: ObjId, closed: bool },
+    SetTap { element: ObjId, position: i32 },
+    SetMachine { element: ObjId, running: bool, p_m: f64, excitation: f64 },
+    SetBank { element: ObjId, groups_in: u32 },
     SetSpeed { speed: u16 },
     SetPaused { paused: bool },
     SetLoadLevel { scale: f64 },          // 0.5–2.0
@@ -683,7 +703,7 @@ struct SaveFile {
     load_level: f32,         // 负荷水平 0.5–2.0
     objectives: Vec<u16>,    // 已完成的目标清单条目
     config: SimConfig,       // 与 core 的 Config 一一对应，纯数据
-    world: GameWorld,        // 地图覆盖、站址、线路、元件、引脚、导线、楼栋、分组、子框
+    world: GameWorld,        // 地图覆盖、站址、线路、元件、引脚、导线、楼栋、分组、子框、ObjId 计数
     binding: Binding,        // 游戏对象 ↔ core 句柄（见下）
     core_len: u32, core_state: Vec<u8>,   // core::World::export_state() 的 StateBlob
     ui_blob_len: u32, ui_blob: Vec<u8>,   // 渲染的 UI 状态，main 不解释
@@ -696,6 +716,7 @@ struct SaveFile {
 - **绑定表把两边对上。** 见下。
 - **`SimConfig` 一起存。** `export_state` 的摘要覆盖「规范化网表 + 整份 `Config`」，读档时用存档里的配置还原，摘要才可能一致。配置是纯数据（步长档位、容差、迭代上限、`H` 模式、初值方案、事件容量），没有墙钟、随机种子、线程数与回调；首版初值方案为空。
 - 编码顺序固定：字段按结构声明顺序写，容器按 id/索引升序写，不依赖哈希遍历；同一状态重复保存得到相同字节（与 core 的确定性摘要一起保证存档可回归）。
+- **`ObjId` 随世界存。** 每个槽位的 `ObjId` 与 `next_obj` 都写进 `world`：读档后编号与存档前一致，录下来的命令流（里面是编号）可以直接重放；不重算就不会与已删除对象的历史编号冲突。
 - 渲染的 UI blob（相机、视图、面板、设置快照）由渲染编码，main 只存放；读档后原样发回。
 - 存档不含显示表、告警、历史与装配缓存：引脚到网络的对应关系由导线重新推导，绑定表只保存这个推导结果对到 core 的句柄，见下。
 
@@ -742,7 +763,7 @@ enum PartKey {                              // 部件键：站点单位带元件
 2. Read 完成事件：校验 magic/version/proto/digest → 失败则 LoadResult::Err
 3. 解码 SimConfig、GameWorld、Binding、core_state、ui_blob
 4. World::restore(config, core_state) → 失败则 LoadResult::Err，旧世界不动（事务性）
-5. 用 Binding 校验句柄并重建内存里的 Assembly（网络、部件、反查表）；读 world.layout()
+5. 用 Binding 校验句柄并重建内存里的 Assembly（网络、部件、反查表）；按竞技场扫描重建 `GameWorld.objects`（`ObjId` 反查）；读 world.layout()
 6. 重建 Session（时钟、流速、暂停、负荷水平）、统计、告警、显示表
 7. 发 WorldFull → Table → Snapshot；再发 RestoreUi(ui_blob)
 ```
@@ -760,7 +781,7 @@ enum PartKey {                              // 部件键：站点单位带元件
 
 ## 消息协议（ccineud-proto）
 
-`ccineud-proto` 只放消息与模型的**数据结构与编解码**，不含语义：main 与 render 各自把消息翻译成自己的类型。本文的类型就是 proto 的公开类型；实现时两边共用一份定义，代码生成或手写均可。
+`ccineud-proto` 只放消息与模型的**数据结构与编解码**，不含语义：main 与 render 各自把消息翻译成自己的类型。本文「世界模型」一节写的是 main 的内存形状；proto 的公开类型是它的线格式镜像——字段一一对应，对象引用一律换成 `ObjId`（见下）。两份定义由同一份字段表生成（宏或代码生成），手写两份也可以。
 
 ### 编码与分帧
 
@@ -769,6 +790,20 @@ enum PartKey {                              // 部件键：站点单位带元件
 - 浮点一律 finite；NaN 不编码（main 侧保证不产生，render 侧解码后按 0 处理并计一次协议警告）。
 - `seq` 每方向独立单调递增，从 1 开始；渲染发现序号跳变就请求重同步（见下）。
 - 编解码必须是纯函数、无分配池、可 fuzz：解码失败返回错误，不 panic，不部分应用。
+
+### 对象编号
+
+proto 里不出现 main 的槽位句柄，所有对象引用都是 `ObjId`：
+
+```rust
+struct ObjId(u64)                   // 全局自增、永不复用；main 在对象创建时分配
+struct ObjRef { kind: ObjKind, obj: ObjId }
+```
+
+- 单值引用直接写 `ObjId`（命令里的站址、元件、导线两端……）；需要自带类型的引用用 `ObjRef`（显示分组成员、剪贴板成员等）。
+- `runtime` 只在边界上翻译：出站从槽位里取 `ObjId`，入站经 `GameWorld.objects` 反查句柄；查不到就返回 `UnknownObject`。
+- 渲染侧为每类对象维护自己的竞技场（普通句柄）与 `ObjId → 本地句柄` 的映射；镜像、绘制、命中测试与缓存都用本地句柄，`ObjId` 只出现在消息与索引里。
+- 编号在删除后不复用，所以「渲染拿着已删除对象的编号发命令」是确定的失败，而「旧编号命中新对象」不可能发生——这正是 main 的槽位句柄不必带代计数的原因。
 
 ### 会话状态机
 
@@ -797,7 +832,7 @@ stateDiagram-v2
 | `Welcome` | 首次 tick | 协议版本、会话号、构建号 |
 | `Catalog` | 连接后一次；目录版本变化 | 元件目录、预设、端子拓扑、参数 schema、导线型号、负荷曲线、限额表、符号 id、地形图例 |
 | `SessionState` | 状态变化 | `Boot/Menu/Running/Paused/Failed/Fatal` + 原因 |
-| `WorldFull` | 新建/读档/重同步 | `GameWorld` 全量（含地形种子与预设）+ `world_version` |
+| `WorldFull` | 新建/读档/重同步 | 世界全量（线格式对象、引用为 `ObjId`，含地形种子与预设）+ `world_version` |
 | `WorldDelta` | 提交后 | `Vec<ModelOp>`（Add/Remove/Update，Update 带完整对象）+ `world_version` |
 | `Table` | 结构变化后 | `SceneTable`（`table_version`、`world_version`、行集合） |
 | `Snapshot` | ≥ 100 ms 墙钟 | `table_version`、`sim_time`、`Vec<f32>` 值 |
@@ -812,11 +847,11 @@ stateDiagram-v2
 | `Storage` | 响应请求 | `SaveList` / `SaveResult` / `LoadResult` / `SettingsResult` |
 | `RestoreUi` | 读档后 | 渲染的 UI blob 原样返回 |
 | `Busy` | 长操作 | 阶段（生成世界、装配、读档）+ 进度 |
-| `Ack` | 每批命令与运行操作 | 请求号、成功/失败（失败带 `cmd_index` 与错误码）、新建对象 id |
+| `Ack` | 每批命令与运行操作 | 请求号、成功/失败（失败带 `cmd_index` 与错误码）、新建对象（`Vec<ObjRef>`） |
 
 ```rust
-struct ModelOp { kind: ObjKind, id: u64, op: Op }        // ObjKind = Site/Line/Element/Pin/Wire/Building/Bundle/SubBox
-enum Op { Add, Remove, Update }                          // Add/Update 带完整对象；Remove 只带 id
+struct ModelOp { kind: ObjKind, obj: ObjId, op: Op }     // ObjKind = Site/Line/Element/Pin/Wire/Building/Bundle/SubBox
+enum Op { Add, Remove, Update }                          // Add/Update 带完整对象；Remove 只带 obj
 ```
 
 模型增量用完整对象而非字段补丁：对象小、增量少、应用简单，出错时整对象替换，不会出现「半更新」状态。`WorldFull` 与 `WorldDelta` 都带 `world_version`，渲染据此拒绝过期增量。
@@ -883,7 +918,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 ccineud-main/
   src/
     lib.rs
-    id.rs            句柄、代计数竞技场、墓碑
+    id.rs            句柄、竞技场、`ObjId` 分配与反查、墓碑
     catalog/
       mod.rs         目录、预设索引、符号 id
       elements.rs    各元件类型的参数 schema 与端子拓扑
@@ -929,8 +964,8 @@ ccineud-main/
 架构层面必须守住的不变量（都可测试）：
 
 - **领域边界**：main 不引用任何渲染/平台类型；不读写文件、线程、系统时钟；只经 `MainHandler::step` 被调用；所有出站数据经 `ccineud-proto`。
-- **确定性**：同一存档 + 同一命令/操作序列 → 逐位相同的模型、网表、快照序列；装配顺序、id 分配、遍历顺序与刷新轮转全部可复现；哈希表不参与顺序决定。
-- **句柄**：过期句柄返回 `Stale`；撤销后对象 id 与代计数保持（槽位空闲时）；渲染发来的旧 id 不会命中新对象。
+- **确定性**：同一存档 + 同一命令/操作序列 → 逐位相同的模型、网表、快照序列；装配顺序、槽位与 `ObjId` 分配、遍历顺序与刷新轮转全部可复现；哈希表不参与顺序决定。
+- **句柄**：main 内部句柄不带代数、与 core 同形；删除后立即从模型里摘除，越界与空槽被拒绝。跨 crate 一律用 `ObjId`：单调递增、删除与撤销都不复用，渲染发来的已删编号解析失败而不会命中新对象；撤销后对象沿用原 `ObjId`，渲染的选择不失效。
 - **引脚与网络**：网络等价关系与「按站址重建」结果一致；悬空引脚不产生 core 节点；每站网络的 `seed_pin` 稳定；地节点唯一且是偏好参考点。
 - **装配**：同一模型整体装配与增量维护结果逐项一致；变压器按满秩装配，带额外未知量的元件（若将来引入）随 core 状态一起存档、不破坏绑定；不生成 `R = 0` 支路；不使用 `Dynamic`；不使用直流源列。
 - **开关**：分合只产生数值级失效（core 的 `EditReport.level == Numeric`），不推进 `topoEpoch`；任意分合组合都不触发结构检查错误；分合后请求隐式欧拉窗口。
@@ -939,10 +974,10 @@ ccineud-main/
 - **显示表**：行与快照一一对齐；行数、单位、量代码稳定；结构变化后 `table_version` 前进；`Snapshot` 不出现 NaN/Inf。
 - **告警**：id 由 `(code, 主体集合)` 决定、条件持续时不抖动；聚合规则生效（不逐栋发未取电告警）；阈值与 `features.md` 一致。
 - **编辑**：命令短路时已应用部分不回滚且模型增量如实反映；撤销/重做只覆盖建造类命令；运行操作不产生撤销项。
-- **存档**：往返后 core 世界、模型、绑定表、时钟与开关状态逐位一致（同一份 `core_state` 应还原出同一网表与状态）；两次「无编辑、无推进」的保存得到相同字节；损坏的 digest/版本被拒；`World::restore` 失败或绑定表任一句柄不合法时整次读档失败、当前世界不变；配置变化（`SimConfig` 或 core 的 `Config`）导致摘要不符时被拒而不是静默迁移；读档后继续推进与存档前的同一推进序列逐位一致。
-- **绑定表**：每条网络绑定与部件绑定唯一、覆盖该单位应当创建的全部节点与元件（允许空单位）；`compact` 与站址/线路增量重建之后句柄全部有效；任何过期句柄都不会被当成新对象使用；绑定表与内存里的 `Assembly` 逐项相同。
+- **存档**：往返后 core 世界、模型、绑定表、时钟、开关状态与全部 `ObjId` 逐位一致（同一份 `core_state` 应还原出同一网表与状态）；两次「无编辑、无推进」的保存得到相同字节；损坏的 digest/版本被拒；`World::restore` 失败或绑定表任一句柄不合法时整次读档失败、当前世界不变；配置变化（`SimConfig` 或 core 的 `Config`）导致摘要不符时被拒而不是静默迁移；读档后继续推进与存档前的同一推进序列逐位一致。
+- **绑定表**：每条网络绑定与部件绑定唯一、覆盖该单位应当创建的全部节点与元件（允许空单位）；`compact` 与站址/线路增量重建之后句柄全部有效；任何已删除对象的 `ObjId` 都不会被当成新对象使用；绑定表与内存里的 `Assembly` 逐项相同。
 - **消息**：编解码往返逐字节一致；非法帧不 panic；序号跳变触发重同步；增量版本不连续被拒绝；重同步后状态一致。
-- **资源**：单 tick 消息处理与仿真在预算内；竞技场无泄漏（删除后槽位在空闲链里、代计数单调）；撤销栈有上限。
+- **资源**：单 tick 消息处理与仿真在预算内；竞技场无泄漏（删除后槽位回到空闲链、空闲链无环且覆盖全部空槽）；`ObjId` 单调递增且不复用；撤销栈有上限。
 
 测试手段：模型与装配用纯单测（构造小世界、比对网表与映射）；仿真语义用「固定小世界 + 固定操作序列」的逐位重放；存档用往返与损坏注入；消息用编解码 fuzz 与「两端对接」的空实现（无渲染时用一份桩 render 回放命令）；与 `features.md` 的验收场景对照做一条端到端脚本（建站 → 架线 → 送电 → 存档 → 读档）。
 
@@ -954,7 +989,7 @@ ccineud-main/
 | `ccineud-core` | `export_state` 已能整份导出网表、事件与状态；需要 `World::restore(config, blob)` 在空 World 上整体还原（含网表） | `export_state` ✅；`restore` 待加 |
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象与开关状态；`Dynamic` 变体不可存档，main 不使用 | ✅ |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx`（messages、storage_events、time、dt）/ `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
-| `ccineud-proto` | 本文「消息协议」与「世界模型」里的类型；只依赖 `std`；编解码确定性、可 fuzz | 新建 |
+| `ccineud-proto` | 本文「消息协议」里的消息类型与线格式对象（对象引用一律 `ObjId`）；只依赖 `std`；编解码确定性、可 fuzz | 新建 |
 | `ccineud-render` | 只经 proto；不共享内存、不互相依赖；渲染侧不得假设 main 的 tick 与帧对齐 | — |
 
 ## 扩展点
