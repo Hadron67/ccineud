@@ -26,7 +26,7 @@
 | 单 tick 预算 | ≤ 8 ms | 用户操作到可见反馈的延迟上限（含消息编解码） |
 | 世界规模 | 数百站址、数千元件、数千居民楼 | 与首版验收场景一致 |
 | 快照尺寸 | 数万–数十万行 × 4 B | 显示表行数 = 显示对象 × 量；10 Hz 出帧 |
-| 存档 | 单文件数 MB 量级 | 模型 + 检查点 + 渲染 UI blob |
+| 存档 | 单文件数 MB 量级 | core 世界 + 模型 + 绑定表 + 渲染 UI blob |
 
 主循环与仿真的时间都由 main 决定：core 的 `t` 是仿真时间，`MainCtx.time` / `dt` 是墙钟；main 用墙钟决定「本 tick 该推进几个仿真刻」，见「仿真与时序」。
 
@@ -50,7 +50,7 @@
 flowchart TB
     runtime["runtime<br/>MainHandler、会话状态机、消息分发"] --> edit["edit<br/>命令批、校验、撤销"]
     runtime --> sim["sim<br/>时钟、推进、负荷刷新、显示表、统计"]
-    runtime --> store["store<br/>存档、设置、检查点"]
+    runtime --> store["store<br/>存档、设置、core 世界"]
     edit --> model["model<br/>世界模型：地图、站址、线路、元件、引脚"]
     sim --> assemble["assemble<br/>网表装配与映射"]
     edit --> assemble
@@ -61,7 +61,7 @@ flowchart TB
     proto --> lib
 ```
 
-依赖单向向下：`model` 与 `catalog` 是纯数据；`assemble` 依赖 `model` 与 `core`；`sim` 依赖 `assemble`、`core` 与 `catalog`；`edit` 依赖 `model`、`assemble` 与 `core`；`store` 依赖 `model`、`sim`、`proto` 与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换。
+依赖单向向下：`model` 与 `catalog` 是纯数据；`assemble` 依赖 `model` 与 `core`；`sim` 依赖 `assemble`、`core` 与 `catalog`；`edit` 依赖 `model`、`assemble` 与 `core`；`store` 依赖 `model`、`assemble`（绑定表）、`sim`（导出 core 状态）、`core`（`export_state` / `restore`）、`proto` 与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换。
 
 ### 模块清单
 
@@ -77,7 +77,7 @@ flowchart TB
 | `model/params` | 参数表与参数值 |
 | `model/state` | 开关、分接头、机组等运行状态 |
 | `catalog` | 元件目录、预设、导线/电缆型号、负荷曲线、限额表 |
-| `assemble` | 网表装配、站址级增量维护、检查点 |
+| `assemble` | 网表装配、站址级增量维护、绑定表 |
 | `sim` | 时钟与流速、推进、负荷刷新、显示表、告警、统计、历史 |
 | `edit` | 命令批、校验、提交、撤销栈 |
 | `store` | 存档编码、槽位、设置、读档 |
@@ -90,7 +90,7 @@ flowchart TB
 |:--|:--|
 | 游戏世界（内容） | `GameWorld`：地图、站址、线路、元件、引脚、导线、居民楼、显示分组 |
 | 会话（时钟与运行状态） | `Session`：仿真时间、流速、暂停、统计、告警、撤销栈 |
-| 仿真器 | `Simulator`：持有一份 `core::World`、装配映射与检查点 |
+| 仿真器 | `Simulator`：持有一份 `core::World`、装配映射与绑定表 |
 | 装配 | `assemble(&GameWorld) -> Netlist` 与增量维护的 `Assembly` |
 | 元件实例 | `Element`（目录类型 + 预设 + 参数 + 状态 + 引脚） |
 | 引脚 | `Pin`：端子、母线抽头、线路端、楼栋端口的统一连接点 |
@@ -102,7 +102,7 @@ flowchart TB
 | 显示分组 | `Bundle`：三相回路、单线/展开、成组/拆组的显示单位 |
 | 显示表 | `SceneTable`：给渲染的量表（行 = 对象 × 量） |
 | 快照值 | `SceneValues`：与显示表逐行对齐的一组 `f32` |
-| 检查点 | `Checkpoint`：按模型 id 记录的电工状态，用于读档复原 |
+| 绑定表 | `Binding`：网络/部件 ↔ core 句柄的读数索引与所有权表，随存档保存 |
 | 命令 | `EditCmd`：建造/接线/参数/改名等进入撤销栈的编辑 |
 | 运行操作 | `RuntimeOp`：开关、分接头、机组、流速等不进撤销栈的操作 |
 | 诊断 | `Diag`（core 的 `Diagnostic` 映射）与 `Alarm`（main 判定） |
@@ -356,7 +356,7 @@ struct Tombstone { kind: ObjKind, id: u64, value: Option<ObjBlob> }   // None = 
 ### 原则
 
 - **纯函数优先。** `assemble(&GameWorld) -> (Netlist, Assembly)` 用于新建与读档；运行时编辑走增量维护（按站址/线路为单位删除重建），结果必须与「重新整体装配」逐项一致（可测试）。
-- **确定性。** 节点与元件按固定顺序创建：先地节点，再按 `SiteId` 升序逐站、站内按「网络 → 元件」，线路在全部站之后按 `LineId` 升序。同一份模型永远得到逐字节相同的网表，读档时的检查点才能按模型 id 对上 core 槽位。
+- **确定性。** 节点与元件按固定顺序创建：先地节点，再按 `SiteId` 升序逐站、站内按「网络 → 元件」，线路在全部站之后按 `LineId` 升序。同一份模型永远得到逐字节相同的网表；读档不重新装配（见「存档」），但重放、回归与增量维护的等价性测试仍依赖它。
 - **网络层无相。** 每根导体一条独立链路；三相元件只是「同样的装配做三遍 + 内部按接法连线」。装配代码里没有「相」的判断，只有导体下标与接法表。
 - **地唯一。** 全局一个地节点（core 参考节点，`is_prefered_reference = true`）；每站一个站接地网节点；接地网元件是一条从站接地网到地节点的 `Resistor`。设备接地端子、变压器/发电机中性点、接地开关都接到站接地网。
 - **理想连接不进 core。** 导线与母线的抽头只决定节点合并，不产生 core 元件。
@@ -368,10 +368,10 @@ struct Tombstone { kind: ObjKind, id: u64, value: Option<ObjBlob> }   // None = 
 3. 按 `SiteId` 升序：跑引脚并查集（导线 + 母线/接地网抽头），只保留至少挂了**一个设备端子**的等价类，每个等价类建一个 core 节点；每站记录 `NetKey -> NodeId`。
 4. 按 `SiteId` 升序、站内按 `ElementId` 升序：按「元件映射表」生成 core 元件（含内部节点、内部连线），把各端子连到所属网络的节点上；未接线的端子不 `connect`（core 在编译时实例化为私有节点）。
 5. 按 `LineId` 升序：每根导体生成 π 型（串联 `MutualNetwork` + 两端各一只对地 `Capacitor`），两端接到线路引脚所在网络。
-6. 记录 `Assembly`：`NetKey -> NodeId`、`(ElementId, Part) -> core 句柄`、`PinId -> NetKey`、反查表（core 句柄 → 模型对象，用于把 core 诊断映射回游戏对象）。`Part` 是部件编号（绕组、极、导体、电容器组、定子支路、接地电阻……），由映射表规定，装配、显示表与检查点共用同一个编号。
-7. `world.finish_edits()`（首次则 `world.load(netlist)`），把诊断映射成 `Diag`。
+6. 记录 `Assembly`：`NetKey -> NodeId`、`(ElementId, Part) -> core 句柄`、`PinId -> NetKey`、反查表（core 句柄 → 模型对象，用于把 core 诊断映射回游戏对象），以及**所有权表**——每个站址/线路创建了哪些 core 节点与元件（增量重建要按它删除与重写，存档时它就是绑定表）。`Part` 是部件编号（绕组、极、导体、电容器组、定子支路、接地电阻……），由映射表规定，装配、显示表与绑定表共用同一个编号。
+7. `world.finish_edits()`（新建世界时用 `world.load(netlist)`；读档不走这里，见「存档」），把诊断映射成 `Diag`。
 
-`NetKey` 是网络的稳定键，只由模型决定：`NetKey::Earth` 或 `NetKey::Pins(PinId)`，后者取该网络里 id 最小的引脚作为种子（引脚 id 全局唯一，所以不需要再带站址）。它进检查点，读档时用它把电学量对回新装配出的节点。
+`NetKey` 是网络的稳定键，只由模型决定：`NetKey::Earth` 或 `NetKey::Pins(PinId)`，后者取该网络里 id 最小的引脚作为种子（引脚 id 全局唯一，所以不需要再带站址）。它进绑定表，读档后用它把电学量对回 core 节点。
 
 ### 元件映射表
 
@@ -397,9 +397,9 @@ $n$ 为导体数/相数，$U_N$ 为该侧额定电压（RMS），下表里的常
 
 补充：
 
-- **变压器电感矩阵必须满秩。** 装配时总给每侧留漏抗与励磁支路，使 $\mathbf L_0$ 可逆、`MutualNetwork` 不产生额外未知量（磁通状态）。这既是物理事实（没有理想耦合的变压器），也是首版检查点方案的要求：额外未知量不在快照里，读档无法复原（见「存档」）。
+- **变压器默认满秩。** 装配给每侧留漏抗与励磁支路，`MutualNetwork` 的端口电流本身就是状态量，不产生额外未知量；物理上也更接近真实变压器。core 世界整份存档，所以将来若引入带额外未知量的元件，读档同样能原样复原。
 - **不生成 `R = 0` 的支路。** core 把 `R = 0` 当零阻抗连接并做零阻抗回路检查，也会把失效等级升到结构级；main 的开关与接地开关都用「小电阻 / 大电阻」两档，避免结构级重建与零欧环。
-- **不使用 `Dynamic` 变体。** 游戏元件全部由 core 的内置变体拼出：存档只需要模型与检查点，不依赖 core 的 `ElementData` 序列化与动态工厂。
+- **不使用 `Dynamic` 变体。** 游戏元件全部由 core 的内置变体拼出。这条是硬约束：core 的 `export_state` 不能序列化含 `Dynamic` 的网表（需要上层工厂），而首版存档直接用 `export_state`，所以装配不引入动态变体。
 - **不使用 `Source` 的直流通道。** 首版网络是纯交流的；直流通道块按 core 的跳空判据整块跳过（没有直流源列与直流测量，初值方案不声明直流通道）。
 
 ### 地节点与参考点
@@ -414,7 +414,7 @@ $n$ 为导体数/相数，$U_N$ 为该侧额定电压（RMS），下表里的常
 
 - 站址内的一切（元件、母线抽头、站内导线、站接地网）只连到本站网络，或经线路端子的引脚连到线路元件；因此改一个站只影响它的核心对象。重建一个站 = 删掉该站的 core 节点/元件、重跑该站的引脚合并、重新创建并 `connect`，其它站的对象与 core 句柄不变。
 - 一条线路的两端引脚属于两个站；线缆元件本身是全局的。改线路 = 删/建该线路的 core 元件，并重建两端站（因为网络可能因该引脚变化而改变）。
-- 站址/线路的新增与删除、跨站搬移都按上面两条组合；`finish_edits` 只在批末调一次。
+- 站址/线路的新增与删除、跨站搬移都按上面两条组合；`finish_edits` 只在批末调一次；重写范围同时落在该单位的 `UnitBinding` 上。
 - 目标是把「一次连线/一次放元件」的重编译范围限制在一个站内（首版验收规模下通常 < 50 个节点），而不是全网。
 
 core 句柄可能被复用的风险由「重建后整片重写映射」消除：重建的站/线路对应的映射项全部替换，其它映射项不动；core 诊断里的句柄先经反查表转成游戏 id，找不到时只保留文本。
@@ -430,7 +430,7 @@ core 句柄可能被复用的风险由「重建后整片重写映射」消除：
 
 ### 维护与整理
 
-- 删除留下的空洞不主动整理：core 的槽位空洞不影响正确性，只影响快照数组的稀疏度，而 main 通过自己的映射读取，不依赖稠密下标。空洞比例超过 1/4 时，在暂停状态下、没有待提交编辑时调 `world.compact()`（它会整体重编译，不要放在运行中的 tick 里），按返回的 `Remap` 重写 `Assembly` 的 core 句柄；模型 id 不变，渲染无感。
+- 删除留下的空洞不主动整理：core 的槽位空洞不影响正确性，只影响快照数组的稀疏度，而 main 通过自己的映射读取，不依赖稠密下标。空洞比例超过 1/4 时，在暂停状态下、没有待提交编辑时调 `world.compact()`（它会整体重编译，不要放在运行中的 tick 里），按返回的 `Remap` 重写 `Assembly` 与 `Binding` 里的 core 句柄；模型 id 不变，渲染无感。
 - `world.load` 只在读档与新建世界时调用；运行期一律用编辑方法 + `finish_edits`。
 
 ## 仿真与时序
@@ -449,8 +449,20 @@ struct Session {
     achieved_speed: f32,        // 最近一秒实际完成的仿真秒数 / 墙钟秒
     solver: SolverState,        // Ok | Failed(Diag)
 }
+
+struct SimConfig {              // core::Config 在 main 侧的镜像，一一对应
+    step_levels: Vec<f64>,      // [0.1, 0.05, 0.025, 0.0125]
+    atol: f64, rtol: f64,
+    max_iter: u32, max_attempts: u32,
+    implicit_euler_window: f64,
+    omega_update_interval: f64,
+    omega_ref: f64,
+    h_mode: HMode,
+    event_capacity: u32,
+}
 ```
 
+- `SimConfig` 是纯数据，与 core 的 `Config` 一一对应（初值方案固定为空，不单列；首版 main 不使用 core 事件表，`event_capacity` 只为与 `Config` 对齐而保留）；它在会话开始时确定，随存档保存，读档时据此还原 core 的 `Config`（摘要覆盖配置，所以改了仿真参数就等于换了一份配置，旧存档会被拒绝而不是静默迁移）。
 - **仿真刻恒为 0.1 s。** 一个仿真刻 = `core::World::advance_for(0.1)`；core 内部可以退到更小的步长档位（`Config.step_levels = [0.1, 0.05, 0.025, 0.0125]`），但游戏时间与显示节拍以 0.1 s 为单位。
 - **流速是「每个墙钟秒跑多少个仿真刻」**：1× → 10，10× → 100，60× → 600，600× → 6000。main 每 tick 用 `MainCtx.dt` 累加墙钟，按流速算出应跑的刻数，受预算限制（见下）。
 - **预算与降速。** 每个 `step` 最多用 8 ms 跑仿真刻（其余留给消息与渲染节拍），单次上限 512 刻（只防病态情况长时间占用，不是正常约束；600× 时每个回调约需 100 刻）。跑不完就少跑：`achieved_speed` 下降并随 `SimStatus` 上报，渲染显示「实际流速」。约 1500 个未知量以下 600× 可维持；大网跑不满是预期行为，不是错误。
@@ -657,7 +669,7 @@ enum RuntimeOp {
 
 ### 存档内容
 
-存档是 main 一侧的二进制文件，经 `Storage` 存成键 `save/<slot>`：
+存档是 main 一侧的二进制文件，经 `Storage` 存成键 `save/<slot>`。核心是两部分：**一份完整的 `core::World`**（core 的 `StateBlob`，含网表、事件表与运行状态），以及 **main 自己的世界模型与绑定表**；另加仿真配置与渲染 UI blob：
 
 ```rust
 struct SaveFile {
@@ -666,60 +678,85 @@ struct SaveFile {
     proto: u16,              // 协议版本
     mode: u8,                // Sandbox（首版唯一）
     start_of_day: f64,       // 秒
-    sim_time: f64,           // 仿真的游戏秒数
+    sim_time: f64,           // 仿真的游戏秒数；与 core 的 t 同源
     speed: u16, paused: bool,
     load_level: f32,         // 负荷水平 0.5–2.0
     objectives: Vec<u16>,    // 已完成的目标清单条目
+    config: SimConfig,       // 与 core 的 Config 一一对应，纯数据
     world: GameWorld,        // 地图覆盖、站址、线路、元件、引脚、导线、楼栋、分组、子框
-    checkpoint: Checkpoint,  // 电学检查点（见下）
+    binding: Binding,        // 游戏对象 ↔ core 句柄（见下）
+    core_len: u32, core_state: Vec<u8>,   // core::World::export_state() 的 StateBlob
     ui_blob_len: u32, ui_blob: Vec<u8>,   // 渲染的 UI 状态，main 不解释
-    digest: u64,             // 载荷的确定性摘要（FNV-1a），防损坏
+    digest: u64,             // 整份载荷的确定性摘要（FNV-1a），防损坏
 }
 ```
 
-- 存档不含派生数据（网络、显示表、告警、历史、装配映射），读档时重算。
+- **core 世界整份存。** 存档时调 `world.export_state()`，得到 `StateBlob`：网表（含槽位布局）、事件表与 `State`（`t`、`φ`、`ω`、`x`、`u`、`z` 等运行量）。main 不翻译、不裁剪它，读档时整份装回，因此电压、电流、功角、磁通、参考相角与频率节奏都原样接上——不需要另做「物理检查点」，也不需要把状态翻译成另一套形式。
+- **main 的世界另存。** 站址、元件、线路、引脚、导线、楼栋与显示分组按 main 的模型存；运行状态（开关位置、分接头、机组、投切）既在 `world` 的 `state` 里，也体现在 core 网表的元件参数里（开关改的是 `Resistor.R`），两边由绑定表对应，读档后不重放。
+- **绑定表把两边对上。** 见下。
+- **`SimConfig` 一起存。** `export_state` 的摘要覆盖「规范化网表 + 整份 `Config`」，读档时用存档里的配置还原，摘要才可能一致。配置是纯数据（步长档位、容差、迭代上限、`H` 模式、初值方案、事件容量），没有墙钟、随机种子、线程数与回调；首版初值方案为空。
+- 编码顺序固定：字段按结构声明顺序写，容器按 id/索引升序写，不依赖哈希遍历；同一状态重复保存得到相同字节（与 core 的确定性摘要一起保证存档可回归）。
 - 渲染的 UI blob（相机、视图、面板、设置快照）由渲染编码，main 只存放；读档后原样发回。
+- 存档不含显示表、告警、历史与装配缓存：引脚到网络的对应关系由导线重新推导，绑定表只保存这个推导结果对到 core 的句柄，见下。
 
-### 检查点
+### core 世界的保存与还原
 
-读档不能让电网「重启一次」：电压、电流、功角、分接头位置都要接上。core 的 `export_state` 要求网表逐字节一致（含槽位布局），而 main 的网表是按站址增量维护的、布局与读档时的重建顺序不一定相同，所以不用它，改用 core 的**初值方案**（`InitialPlan`）复原：
+- **保存**：先把本 tick 的编辑批提交完（`export_state` 要求没有待提交编辑，否则返回 `EditsPending`），再调 `export_state`；它在网表含 `Dynamic` 变体时返回诊断（首版装配不产生 `Dynamic`，见「元件映射表」），main 把这条诊断当成存档失败上报，不写坏档。编码是同步的，大网下要几十毫秒：手动存档允许这一次卡顿，自动存档只在暂停或 1× 流速时触发。
+- **还原**：core 提供按 `StateBlob` 整体还原的入口 `World::restore(config, blob)`：在空 World 上装入 blob 里的网表、事件表与状态，并用传入配置做摘要校验；失败时整体不生效，返回诊断。它内部要对这份网表做一次编译（与 `load` 同一段流水线），所以 `layout()`、`snapshot()` 与后续推进立即可用；编译产物只是缓存，状态仍以 blob 为准。这是 main 对 core 唯一新增的存档侧接口（见「与其它 crate 的接口要求」）。有了它，读档不重建网表、不重放编辑，core 句柄与存档时逐位相同，绑定表可以直接使用。
+- 事件表：main 不使用 core 的事件表（编辑与运行操作都在 tick 边界直接提交），所以 blob 里的事件表为空；还原后仍为空。若将来用事件表做定时投切，它随 blob 往返，main 无需另存。
+- `sim_time` 与 core 的 `t`：一次仿真刻恰好推进 0.1 s、失败不提交，所以两者在存档时同源；读档后以 `sim_time` 作为游戏时钟显示，core 用 blob 里的 `t` 继续推进，二者由 main 的 tick 记账保持同步。
+
+### 绑定表
+
+装配在内存里维护三样东西：网络到 `NodeId`、部件到 `ElementId` 的读数索引，以及按站址/线路归属的**所有权表**（增量重建按它删除旧对象）。读档不重新装配，所以这三样都要从存档里恢复，统一放在绑定表里：
 
 ```rust
-struct Checkpoint {
-    world_version: u64,                       // 与 world 的版本一致，否则丢弃
-    nets: Vec<(NetKey, ChanValue)>,           // 每个网络的节点电压
-    currents: Vec<(ElecKey, ChanValue)>,      // 每个元件的组电流（按导体/支路）
-    machines: Vec<(ElementId, [f64; 2])>,     // 发电机 (δ, Ω)
+struct Binding {
+    world_version: u64,                     // 与 world 的版本一致，用作健全性检查
+    earth: NodeId,                          // 地节点
+    units: Vec<UnitBinding>,                // 按装配单位分组，顺序即装配顺序
 }
-struct ChanValue { dc: f64, ac_re: f64, ac_im: f64 }
-enum ElecKey { Element { element: ElementId, part: u8, conductor: u8 } }
+struct UnitBinding {
+    unit: UnitKey,                          // 站址或线路
+    nodes: Vec<(NodeRole, NodeId)>,         // 该单位创建的全部 core 节点
+    parts: Vec<(PartKey, ElementId)>,       // 该单位创建的全部 core 元件
+}
+enum UnitKey { Site(SiteId), Line(LineId) }
+enum NodeRole { Net(PinId), Neutral, Internal(u16) }   // 网络（种子引脚）、中性点、元件内部节点
+enum PartKey {                              // 部件键：站点单位带元件，线路单位带线路
+    Element { element: ElementId, part: u8, conductor: u8 },
+    Line { conductor: u8, part: u8 },
+}
 ```
 
-- 采集：存档时从 `Snapshot` 与 `Layout` 读出每个网络（`NetKey`）的节点电压、每个元件每条组电流的值，以及发电机快照列里的 $\delta$、$\Omega$；`NetKey` 与 `ElecKey` 都由模型 id 决定，不依赖 core 槽位。`part` 是装配给出的部件编号（双绕组变压器的每相绕组、线路的每根导体、断路器的每极、并联电容的每组……），它与该部件在 core 元件里的端子序一起决定 `InitialPlan` 的 `(segment, index)`。
-- 复原时的组电流按「端子 0」写：装配把每个部件建模成以端子 0 为正端的 core 元件，组电流就是端子 0 的向内电流，所以一个部件只需要一条 `GroupCurrent` 初值。
-- 复原：读档时先按模型整体装配出网表（此时已知每个 `NetKey` 的 `NodeId`、每个 `ElecKey` 的 (core 元件, 端子序)），把检查点翻译成 `InitialPlan`：节点电压（`Segment::NodeVoltage`）、组电流（`Segment::GroupCurrent`，`index` 取端子序）、界面未知量（`Segment::InterfaceUnknown`，发电机 0 = δ、1 = Ω）。然后 `World::new(config_with_plan)` + `load(netlist)`，仿真从这批初值开始。
-- 通道声明：只声明交流通道（`channels = [false, true]`），直流通道块照常跳过。
-- 额外未知量必须为零：装配保证所有 `MutualNetwork` 的 $\mathbf L_0$ 满秩（见「元件映射表」），因此没有磁通状态；若将来引入带额外未知量的元件，检查点方案要一并扩展。
-- 参考相角与 core 内部时间不恢复：core 的 `t` 与 `φ` 从零开始（参考频率的刷新节奏也从头计时，只是刷新时机，不影响物理量），检查点里的交流量按原样写入。这等价于把交流参考系整体旋转了一个固定角度——节点电压、电流、功角、功率都由包络之间的相对关系决定，物理量不变。前提是 main 不使用「按绝对频率定义」的波形（首版全是常量复包络与直流量）。这一点写在装配约束里。
-- 一致性校验：`world_version` 不匹配、`NetKey`/`ElecKey` 解析失败、值非有限，都丢弃整份检查点（回到零初值）并记一条警告，不拒绝读档。
+- 读档时由 `units` 一次性建出内存里的「网络 → `NodeId`」「部件 → `ElementId`」映射与所有权表：`UnitBinding.unit` 与 `NodeRole::Net(seed)` 一起还原出网络（种子引脚即内存里的 `NetKey`），`PartKey::Element` / `PartKey::Line` 还原出部件（站点单位里同一台变压器、断路器各占不同的元件；线路单位由 `unit` 指定线路）；这些键只由模型 id 决定，与 core 槽位无关，`NodeId`/`ElementId` 才是槽位下标，读档后原样使用。
+- `NodeRole::Internal(u16)` 是元件内部节点（Δ 接法、中性点之外的内部连线等）的装配序号；读档不需要解释它，只要所有权表完整，增量重建就能按原样删掉再建。空站址（没有电气内容）允许 `UnitBinding` 的两张表都为空。
+- **校验**：逐条检查句柄在界内且槽位占用、节点确实是节点、元件确实是元件，且元件的端子数与连接分组符合该 `Part` 的期望；每个站址/线路都有一条 `UnitBinding`，覆盖该单位应当创建的全部节点与元件。任何一条不符都视为「模型与 core 世界不一致」，整次读档失败（事务性），不做「尽量恢复」。
+- **维护**：站址/线路的增量重建只重写该单位的 `UnitBinding`，其它单位不动（`Assembly` 与 `Binding` 同一次写入）；`world.compact()` 返回 `Remap`，按它重写全部 `NodeId`/`ElementId`；两者都保证绑定表与 core 网表一致。
+- 绑定表只存句柄与少量角色信息，不存参数：电气参数以 core 网表（blob）为准；main 的 `GameWorld` 存玩家可见的建造参数与运行状态，每次编辑同时写两边，保存时两边一致。
 
 ### 读档流程
 
 ```
 1. 收到渲染的 LoadSlot 请求 → Storage::read("save/<slot>") → 记 OpId
-2. 收到的 Read 完成事件：校验 magic/version/digest/proto → 失败则回 LoadResult::Err
-3. 反序列化 GameWorld，重置所有竞技场与撤销栈
-4. 整体装配 netlist（assemble），把 checkpoint 翻成 InitialPlan
-5. World::new(config_with_plan)；world.load(netlist)
-6. 若 load 失败：回 LoadResult::Err(diags)，保留旧世界不变（事务性）
-7. 重建 Session（时钟、流速、暂停）、统计、告警、显示表；发 WorldFull → Table → Snapshot
-8. 发 RestoreUi(ui_blob)，渲染恢复相机与面板
+2. Read 完成事件：校验 magic/version/proto/digest → 失败则 LoadResult::Err
+3. 解码 SimConfig、GameWorld、Binding、core_state、ui_blob
+4. World::restore(config, core_state) → 失败则 LoadResult::Err，旧世界不动（事务性）
+5. 用 Binding 校验句柄并重建内存里的 Assembly（网络、部件、反查表）；读 world.layout()
+6. 重建 Session（时钟、流速、暂停、负荷水平）、统计、告警、显示表
+7. 发 WorldFull → Table → Snapshot；再发 RestoreUi(ui_blob)
 ```
+
+- 读档不装配、不重编译、不重放编辑与运行操作：core 世界与 main 模型都是存档时的样子，绑定表把它们接起来。之后的结构性编辑走「装配的增量维护」，从当前 core 世界继续。
+- 还原后比较 core 的 `state().t` 与存档的 `sim_time`（两者在存档时同源，正常应相等或差在一个步长内）：不一致以 core 的 `t` 为准、把 `sim_time` 对齐，并记一条诊断；这说明存档写入过程被打断过。
+- 若 core 暂不提供 `World::restore`，退路是：按绑定表把网表按原槽位重建后 `load` 再 `import_state`；这条退路要保证槽位布局逐字节一致，代价高，首版不采用。
+
+### 槽位、设置与版本
 
 - 存档槽位：`save/0` 起，最多 8 个手动槽 + `save/auto`；列表经 `Storage::list` 过滤前缀，按槽号排序（`Storage` 的 `list` 已是字节序，槽号补零后即自然序）。
 - 设置单独一个键 `settings`：主体是渲染的 UI blob（音量、缩放、键位、色盲模式等），main 自己的少量项（上次流速、上次地图预设）作为 `SaveSettings` / `LoadSettings` 消息的独立字段，不混进渲染编码的 blob。
 - 版本迁移：首版不做；`version` 或 `proto` 不符直接拒绝并提示（pre-alpha 策略）。
-- 自动存档：每 5 分钟游戏时间写一次 `save/auto`，不阻塞 tick（`Storage` 本来就是异步）。
+- 自动存档：每 5 分钟游戏时间写一次 `save/auto`；`export_state` 的编码在 tick 内完成，`Storage` 的写本身异步，所以只有编码占用预算。大网时把自动存档放在暂停或 1× 流速的 tick 上，并且失败（平台存储不可用）只记日志、不打断游戏。
 
 ## 消息协议（ccineud-proto）
 
@@ -835,7 +872,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 - 站址与负荷区、元件库（母线、开关、变压器、发电机、无功设备、线路、负荷、接地网）、引脚与导线、显示分组、台区子框。
 - 装配与仿真：站址级增量装配、10 Hz 推进、流速与暂停、负荷注入、显示表与快照、告警、统计与历史。
 - 编辑：命令批、校验、撤销/重做、开关/分接头/机组/投切等运行操作。
-- 存档：8 个手动槽 + 自动存档、检查点复原、设置、渲染 UI blob 透传。
+- 存档：8 个手动槽 + 自动存档；core 世界用 `export_state` 整份保存、`World::restore` 整份还原，main 的模型与绑定表一起存；设置与渲染 UI blob 透传。
 - 消息协议：本文定义的全部消息、增量与重同步、地形块按需生成。
 
 不做（与 `features.md` 的首版排除项一致）：任务与生涯、经济与合同、保护与故障、AVR/AGC、HVDC/FACTS、新能源与储能、商业/工业负荷、站内逐台平面布置、同塔双回与 T 接、多人。
@@ -868,7 +905,7 @@ ccineud-main/
       mod.rs         装配入口、增量维护、映射表
       device.rs      元件映射表
       net.rs         引脚并查集与节点
-      checkpoint.rs  检查点采集与复原
+      binding.rs     绑定表（网络/部件 ↔ core 句柄、所有权）、校验与重映射
     sim/
       mod.rs         Simulator、会话时钟
       tick.rs        tick 顺序与预算
@@ -881,11 +918,11 @@ ccineud-main/
     store/
       mod.rs         存档、槽位、设置
       codec.rs       二进制编解码
-      load.rs        读档与检查点重放
+      load.rs        读档：core 世界还原、绑定校验、会话重建
     runtime.rs       MainHandler、会话状态机、消息分发
 ```
 
-依赖方向：`id`、`model`、`catalog` 是底座；`assemble` 依赖 `model`/`catalog`/`core`；`sim` 依赖 `assemble`/`catalog`/`core`；`edit` 依赖 `model`/`assemble`；`store` 依赖 `model`/`sim`/`proto`/`lib`；`runtime` 依赖全部。`main` 不依赖 `ccineud-render`，通过 `ccineud-proto` 解耦。
+依赖方向：`id`、`model`、`catalog` 是底座；`assemble` 依赖 `model`/`catalog`/`core`（并产出绑定表）；`sim` 依赖 `assemble`/`catalog`/`core`；`edit` 依赖 `model`/`assemble`；`store` 依赖 `model`/`assemble`/`sim`/`core`/`proto`/`lib`；`runtime` 依赖全部。`main` 不依赖 `ccineud-render`，通过 `ccineud-proto` 解耦。
 
 ## 不变量与测试
 
@@ -895,14 +932,15 @@ ccineud-main/
 - **确定性**：同一存档 + 同一命令/操作序列 → 逐位相同的模型、网表、快照序列；装配顺序、id 分配、遍历顺序与刷新轮转全部可复现；哈希表不参与顺序决定。
 - **句柄**：过期句柄返回 `Stale`；撤销后对象 id 与代计数保持（槽位空闲时）；渲染发来的旧 id 不会命中新对象。
 - **引脚与网络**：网络等价关系与「按站址重建」结果一致；悬空引脚不产生 core 节点；每站网络的 `seed_pin` 稳定；地节点唯一且是偏好参考点。
-- **装配**：同一模型整体装配与增量维护结果逐项一致；`MutualNetwork` 的 $\mathbf L_0$ 满秩（无额外未知量）；不生成 `R = 0` 支路；不使用 `Dynamic`；不使用直流源列。
+- **装配**：同一模型整体装配与增量维护结果逐项一致；变压器按满秩装配，带额外未知量的元件（若将来引入）随 core 状态一起存档、不破坏绑定；不生成 `R = 0` 支路；不使用 `Dynamic`；不使用直流源列。
 - **开关**：分合只产生数值级失效（core 的 `EditReport.level == Numeric`），不推进 `topoEpoch`；任意分合组合都不触发结构检查错误；分合后请求隐式欧拉窗口。
 - **时间**：仿真刻恒 0.1 s；`achieved_speed` 与实际一致；暂停不推进但编辑生效；高流速下快照仍 10 Hz；求解失败时时间停住、状态不被静默推进。
 - **负荷注入**：刷新在预算内、轮转覆盖所有脏负荷；注入功率符号正确（负荷取负）；低电压保护生效；`modify_element` 的失效等级恒为右端级。
 - **显示表**：行与快照一一对齐；行数、单位、量代码稳定；结构变化后 `table_version` 前进；`Snapshot` 不出现 NaN/Inf。
 - **告警**：id 由 `(code, 主体集合)` 决定、条件持续时不抖动；聚合规则生效（不逐栋发未取电告警）；阈值与 `features.md` 一致。
 - **编辑**：命令短路时已应用部分不回滚且模型增量如实反映；撤销/重做只覆盖建造类命令；运行操作不产生撤销项。
-- **存档**：往返后模型、时钟、开关状态、检查点逐字段一致（浮点允许按位相等）；损坏的 digest/版本被拒；读档失败不破坏当前世界；`world_version` 不匹配的检查点被丢弃而非误用；读档后继续推进与存档前同版本对比在容差内一致。
+- **存档**：往返后 core 世界、模型、绑定表、时钟与开关状态逐位一致（同一份 `core_state` 应还原出同一网表与状态）；两次「无编辑、无推进」的保存得到相同字节；损坏的 digest/版本被拒；`World::restore` 失败或绑定表任一句柄不合法时整次读档失败、当前世界不变；配置变化（`SimConfig` 或 core 的 `Config`）导致摘要不符时被拒而不是静默迁移；读档后继续推进与存档前的同一推进序列逐位一致。
+- **绑定表**：每条网络绑定与部件绑定唯一、覆盖该单位应当创建的全部节点与元件（允许空单位）；`compact` 与站址/线路增量重建之后句柄全部有效；任何过期句柄都不会被当成新对象使用；绑定表与内存里的 `Assembly` 逐项相同。
 - **消息**：编解码往返逐字节一致；非法帧不 panic；序号跳变触发重同步；增量版本不连续被拒绝；重同步后状态一致。
 - **资源**：单 tick 消息处理与仿真在预算内；竞技场无泄漏（删除后槽位在空闲链里、代计数单调）；撤销栈有上限。
 
@@ -913,7 +951,8 @@ ccineud-main/
 | 对象 | 要求 | 现状 |
 |:--|:--|:--|
 | `ccineud-core` | 显式请求「隐式欧拉窗口」（`set_scheme_window`）；过渡方案用事件表触发 | 待加；过渡方案可用 |
-| `ccineud-core` | `Snapshot` / `Layout` / `InitialPlan` 已够用；不需要动态变体、开关状态或游戏对象知识 | ✅ |
+| `ccineud-core` | `export_state` 已能整份导出网表、事件与状态；需要 `World::restore(config, blob)` 在空 World 上整体还原（含网表） | `export_state` ✅；`restore` 待加 |
+| `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象与开关状态；`Dynamic` 变体不可存档，main 不使用 | ✅ |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx`（messages、storage_events、time、dt）/ `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
 | `ccineud-proto` | 本文「消息协议」与「世界模型」里的类型；只依赖 `std`；编解码确定性、可 fuzz | 新建 |
 | `ccineud-render` | 只经 proto；不共享内存、不互相依赖；渲染侧不得假设 main 的 tick 与帧对齐 | — |
@@ -925,6 +964,6 @@ ccineud-main/
 - **更多元件**：目录加类型 + 映射表加一行；若需要非线性元件，先评估界面分量的规模，再决定是否引入 `Dynamic` 与对应的存档工厂。
 - **同塔双回、T 接**：模型上增加「线路分支点」与共享路径，装配不变（仍是单导体链路）。
 - **地图生成**：换成更复杂的地形算法时只改 `model/map`，种子与覆盖格式不变。
-- **存档直读**：若 core 将来提供「按初值/状态直接导入」的正式接口，`checkpoint` 可替换，其余不变。
+- **存档压缩与分片**：`core_state` 是体积主体，可在不改变语义的前提下压缩或分片；若将来启用 core 事件表，它随 blob 往返，main 不需要另存。
 - **回放与录像**：命令与操作流本身就是确定性输入，按 `(存档, 输入序列)` 重放即可；不需要额外格式。
 - **多人/云端**：main 是唯一权威，命令流是天然的同步单位。
