@@ -1,4 +1,8 @@
 //! Slot arena with a free list.
+//!
+//! [`Slab`] owns the objects that [`Id`](crate::Id) handles index. Deleting an
+//! object returns its slot to the free list, and the next insert reuses the
+//! head of that list.
 
 use core::fmt;
 
@@ -17,7 +21,8 @@ pub enum Entry<T> {
     },
 }
 
-/// Arena indexed by `u32` slots, with a free list for deleted slots.
+/// Arena indexed by `u32` slots (callers wrap them in [`Id`](crate::Id)), with
+/// a free list for deleted slots.
 ///
 /// The public API only hands out `u32` indices; the internal representation is
 /// kept private so that the free-list invariant can never be broken from the

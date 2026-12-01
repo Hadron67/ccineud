@@ -123,14 +123,14 @@ struct Mirror {
     world_version: u64,
     registry: Registry,             // 表现子集：原型、材质、符号、度量、规则
     map: MapMirror,                 // 种子、预设、已收到的地形块
-    sites: Arena<Site>,             // 本地竞技场；句柄是 render 自己的槽位下标
-    lines: Arena<Line>,
-    elements: Arena<Element>,       // 含居民楼等带地图占地的元件
-    props: Arena<Prop>,             // 纯地图外观
-    pins: Arena<Pin>,
-    wires: Arena<Wire>,
-    bundles: Arena<Bundle>,
-    subboxes: Arena<SubBox>,
+    sites: Slab<Slot<Site>>,        // 本地竞技场；句柄是 render 自己的槽位下标
+    lines: Slab<Slot<Line>>,
+    elements: Slab<Slot<Element>>,  // 含居民楼等带地图占地的元件
+    props: Slab<Slot<Prop>>,        // 纯地图外观
+    pins: Slab<Slot<Pin>>,
+    wires: Slab<Slot<Wire>>,
+    bundles: Slab<Slot<Bundle>>,
+    subboxes: Slab<Slot<SubBox>>,
     objects: BTreeMap<ObjId, ObjSlot>,  // main 的同步编号 → 本地句柄
 }
 enum ObjSlot { Site(SiteId), Line(LineId), Element(ElementId), Prop(PropId),
@@ -138,7 +138,7 @@ enum ObjSlot { Site(SiteId), Line(LineId), Element(ElementId), Prop(PropId),
 ```
 
 - 镜像只应用 `world_version == 当前 + 1` 的增量；版本不连续就丢弃增量并 `RequestResync`。
-- 镜像内部用 render 自己的竞技场（`Arena<T>` 与 `Id<T>` 槽位句柄，形状与 main 文档「句柄与竞技场」相同，不带代数）；`ObjId` 只出现在消息与 `objects` 索引里。每个槽位记下它对应的编号（`Slot.obj`），出站命令再把句柄换回编号。
+- 镜像内部用 render 自己的竞技场（`ccineud-util` 的 `Slab<Slot<T>>` 与 `Id<T>` 槽位句柄，形状与 main 文档「句柄与竞技场」相同，不带代数）；`ObjId` 只出现在消息与 `objects` 索引里。每个槽位载荷记下它对应的编号（`Slot.obj`），出站命令再把句柄换回编号。
 - 入站增量分两遍应用：先按 `Add`/`Remove` 一次性分配或释放本地槽位、登记编号，再把线格式对象里的 `ObjId` 引用逐字段换成本地句柄，所以同一增量内对象互相引用时与到达顺序无关。`WorldFull` 走同一段转换，范围是整个世界。
 - 选择、待确认、派生缓存的键与跨帧保存的引用一律用 `ObjId`：撤销后对象重新出现时编号不变，本地换了槽位也不影响；读档后 main 重新发号，旧编号自然失效，不需要逐个清理。
 - 镜像变化驱动派生缓存失效：站址外观、平面布置块、符号几何、导线走线、标签集合、命中索引。缓存以编号为键、按对象版本（每个对象带 `rev`）失效，没变的对象不重建。
@@ -595,7 +595,7 @@ struct UiBlob {
 
 架构层面必须守住的不变量（都可测试）：
 
-- **领域边界**：render 不做电气判定、不推进时间、不写存档；只经 `ccineud-common` 与 main 通信；不引用 `ccineud-core`；不使用 `ccineud-lib` 的 `Storage`。
+- **领域边界**：render 不做电气判定、不推进时间、不写存档；只经 `ccineud-common` 与 main 通信；不引用 `ccineud-core`；不使用 `ccineud-lib` 的 `Storage`；底层容器用平台无关的 `ccineud-util`（`Slab`、`Id`）。
 - **镜像一致性**：增量只在版本连续时应用；`WorldFull` 后镜像与表、快照严格对齐；编号在本次运行内不复用，旧编号不会命中新对象；读档后镜像与编号索引整体重建。
 - **表与快照**：行数对齐、版本匹配；越界取值返回 `None`；单位与格式由 `RegistryMeta` 的度量定义决定。
 - **内容边界**：render 里没有元件/地块/建筑的种类枚举，符号、地图外观、参数表单、面板条目、度量格式都由注册表驱动；未知 `ProtoId`/`SymbolId`/`MetricId` 用占位并记一次日志，不 panic。

@@ -1,0 +1,9 @@
+[package]
+name = "ccineud-util"
+description = "ccineud low-level containers shared by the simulation core and the game crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -4,7 +4,7 @@
 
 本文是初稿：接口形状、职责边界与消息结构按此确定，实现时补出的细节记到进度文档。文中的具体数值（杆塔档距、布置风格参数、限额的细分）是首版标定值，调整它们不改变本文的结构。
 
-类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法，可见性修饰一律省略，`&mut self` 就是接收者。`u32`、`f64`、`String`、`Vec`、`Option<T>`、`u64` 只是占位：整数、浮点、字符串、动态列表、可空值与 64 位标识，实现按自己的类型替换。`Id<T>` 是 main 内部的槽位句柄（`u32` 下标），`ObjId` 是跨 crate 的对象编号（`u64` 自增，只在运行时有效、不进存档），两者都不是泛型容器，`T` 只是类型标记；分工见「句柄与竞技场」与「对象编号（ObjId）」。`ProtoId`、`DimId`、`ParamId`、`StateId`、`MetricId`、`MaterialId` 都是注册表内的稠密下标（`u16`），由内容按稳定键排序后分配。本文里 core 的 `World` 一律写 `core::World`，游戏世界写 `GameWorld`。按仓库约定，本文的实现不使用 `Rc`、`Arc`、`Cell`、`RefCell` 与 `unsafe`；共享只经消息，所有权单向。
+类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法，可见性修饰一律省略，`&mut self` 就是接收者。`u32`、`f64`、`String`、`Vec`、`Option<T>`、`u64` 只是占位：整数、浮点、字符串、动态列表、可空值与 64 位标识，实现按自己的类型替换。`Id<T>` 是 main 内部的槽位句柄（`u32` 下标，定义在 `ccineud-util`），`ObjId` 是跨 crate 的对象编号（`u64` 自增，只在运行时有效、不进存档），两者都不是泛型容器，`T` 只是类型标记；分工见「句柄与竞技场」与「对象编号（ObjId）」。`ProtoId`、`DimId`、`ParamId`、`StateId`、`MetricId`、`MaterialId` 都是注册表内的稠密下标（`u16`），由内容按稳定键排序后分配。本文里 core 的 `World` 一律写 `core::World`，游戏世界写 `GameWorld`。按仓库约定，本文的实现不使用 `Rc`、`Arc`、`Cell`、`RefCell` 与 `unsafe`；共享只经消息，所有权单向。
 
 本文的核心约定是**内容与引擎分离**：main 的引擎只认识对象角色、原语、计划与规则求值器，不知道有哪些元件、哪种地块、哪个建筑；全部内容定义在注册表里：注册表的数据结构定义在 `ccineud-common`，同 crate 的 `content` 模块负责构造它，main 负责校验与解释。新增一种元件、建筑、装饰、材质或符号属于**内容改动**，不修改 main 与 render 的代码；只有新增原语或新增状态行为才需要改引擎（见「注册表与原型」与「扩展点」）。
 
@@ -88,7 +88,7 @@ flowchart TB
 
 | 模块 | 内容 |
 |:--|:--|
-| `id` | 句柄、竞技场（arena）、`ObjId` 分配与反查、墓碑 |
+| `id` | 句柄、竞技场（`Slab<Slot<T>>`）、`ObjId` 分配与反查、墓碑 |
 | `registry` | 注册表、原型索引、材质/度量/标签/数据表、规则、内容哈希、启动校验 |
 | `prim` | 原语定义、表达式 AST 与栈式程序、维度展开辅助 |
 | `plan` | 原型 × 维度 → `BuildPlan`、计划缓存、部件编号 |
@@ -171,18 +171,18 @@ struct MaterialId(u16)
 
 ### 句柄与竞技场
 
-main 的句柄与 `ccineud-core` 同形：一个 `u32` 槽位下标，不带代数（generation）。无代数的代价是槽位复用后旧句柄会静默指向新对象，所以句柄只在 main 内部短距离使用，生命周期由 main 自己维护；跨 crate 的对象身份另用 `ObjId`（见下节）。
+main 的句柄与 `ccineud-core` 同形：一个 `u32` 槽位下标，不带代数（generation）；两侧的句柄与槽位容器都来自 `ccineud-util`。无代数的代价是槽位复用后旧句柄会静默指向新对象，所以句柄只在 main 内部短距离使用，生命周期由 main 自己维护；跨 crate 的对象身份另用 `ObjId`（见下节）。
 
 ```rust
-struct Id<T>(u32)                            // 槽位下标；T 只是类型标记
-struct Slot<T> { obj: ObjId, value: Option<T> }   // 空槽的 obj 无意义
-struct Arena<T> { slots: Vec<Slot<T>>, free: Vec<u32> }
+struct Id<T> { index: u32 }                  // 槽位下标；T 只是类型标记（`ccineud-util`）
+struct Slot<T> { obj: ObjId, value: T }      // `Slab` 槽位里的载荷：对象 + 它的编号
+// 每个对象类一个竞技场：`sites: Slab<Slot<Site>>` 等（`Slab` 来自 `ccineud-util`）
 ```
 
-- 分配优先复用空闲槽位（空闲链，后进先出），新对象带着 `GameWorld` 分配的 `ObjId` 写进该槽；删除只清 `value`、把槽位推回空闲链。竞技场自己不发号。
+- 分配优先复用空闲槽位（空闲链，后进先出），新对象带着 `GameWorld` 分配的 `ObjId` 一起作为 `Slot<T>` 写进 `Slab`；删除把整个槽位交还空闲链。`Slab` 自己不发号。
 - 句柄不带代数：槽位空时解引用被拒绝（越界或空槽都算「不存在」），槽位一旦被复用就无从分辨旧句柄。main 自己的规则是**删除对象时同步清掉模型里对它的全部句柄与引用**，撤销与异步存档各自持有完整快照，不靠句柄判活（见「撤销与重做」）。
-- 各对象的句柄都是 `Id<T>` 的别名：`SiteId = Id<Site>`、`ElementId = Id<Element>`、`LineId`、`PropId`、`PinId`、`WireId`、`BundleId`、`SubBoxId` 同理。竞技场按类型分开（站址、元件、线路、地图物、引脚、导线、显示分组、子框），句柄类型互不通用。
-- 遍历一律按 `index` 升序；需要「按内容排序」时用显式排序键（如 `(site, element)`），不用哈希。
+- 各对象的句柄都是 `Id<T>` 的别名：`SiteId = Id<Site>`、`ElementId = Id<Element>`、`LineId`、`PropId`、`PinId`、`WireId`、`BundleId`、`SubBoxId` 同理。竞技场按类型分开（站址、元件、线路、地图物、引脚、导线、显示分组、子框），每个是独立的 `Slab`，句柄类型互不通用。
+- 遍历一律按 `index` 升序（`Slab` 的迭代器天然如此）；需要「按内容排序」时用显式排序键（如 `(site, element)`），不用哈希。
 - 不提供跨竞技场的对象图；引用一律是句柄，解引用时只判越界/空槽并转成诊断或忽略。
 
 ### 对象编号（ObjId）
@@ -196,7 +196,7 @@ enum ObjSlot { Site(SiteId), Line(LineId), Element(ElementId), Prop(PropId),
 ```
 
 - **分配**：对象创建时从 `GameWorld.next_obj` 取号并 +1；计数器在 main 实例存续期间只增不减，新建世界与读档都不重置（进程刚起时从 0 开始）。删除不退号，撤销不换号；读档按固定顺序给读入的对象重新发号。这样实例存续期间用过的编号永远不会落到另一个对象上，跨过读档的旧命令也只会解析失败。分配顺序只由模型决定（新建按创建顺序、读档按竞技场类型顺序 + 槽位升序）。
-- **存址**：每个槽位记住自己对象的 `ObjId`（`Slot.obj`），`GameWorld.objects` 是 `ObjId → ObjSlot` 的反查索引。两者都只服务消息边界、都是运行期状态：不存进存档，读档时随发号一起重建。
+- **存址**：每个占用槽位记住自己对象的 `ObjId`（槽位载荷 `Slot.obj`），`GameWorld.objects` 是 `ObjId → ObjSlot` 的反查索引。两者都只服务消息边界、都是运行期状态：不存进存档，读档时随发号一起重建。
 - **边界**：出站消息（`WorldFull` / `WorldDelta` / `Table` 的 `Subject` / `Ack` / `Diag` / `Alarms` / `Log`）与入站命令（`EditCmd` / `RuntimeOp`）一律用 `ObjId` 指代对象；`runtime` 做 `ObjId ↔ 句柄` 的翻译，其余模块只见句柄。渲染侧同理：对外只认 `ObjId`，内部用自己竞技场的普通句柄（见 `ccineud-render.md`）。
 - **撤销保留编号**：撤销重建对象时沿用墓碑里的 `ObjId`，槽位空闲就写回原槽位、否则分配新槽位并重写模型内引用；渲染手里的编号与选择因此一直有效，不需要重同步。
 - **解析失败即报错**：编号在本次运行内不复用（跨读档也不复用），所以渲染发来的已删除对象的 `ObjId` 一定查不到，返回 `UnknownObject` 而不会命中新对象。
@@ -207,14 +207,14 @@ enum ObjSlot { Site(SiteId), Line(LineId), Element(ElementId), Prop(PropId),
 struct GameWorld {
     seed: u64,
     map: TileMap,
-    sites: Arena<Site>,
-    lines: Arena<Line>,
-    elements: Arena<Element>,           // 含站址内的全部电气对象与居民楼
-    props: Arena<Prop>,                 // 纯地图外观
-    pins: Arena<Pin>,
-    wires: Arena<Wire>,
-    bundles: Arena<Bundle>,
-    subboxes: Arena<SubBox>,
+    sites: Slab<Slot<Site>>,             // 竞技场 = Slab<Slot<T>>；槽位载荷含 ObjId
+    lines: Slab<Slot<Line>>,
+    elements: Slab<Slot<Element>>,       // 含站址内的全部电气对象与居民楼
+    props: Slab<Slot<Prop>>,             // 纯地图外观
+    pins: Slab<Slot<Pin>>,
+    wires: Slab<Slot<Wire>>,
+    bundles: Slab<Slot<Bundle>>,
+    subboxes: Slab<Slot<SubBox>>,
     next_obj: u64,                       // 下一个 `ObjId`；运行期状态，不进存档
     objects: BTreeMap<ObjId, ObjSlot>,   // 派生反查索引，读档时重建
     version: u64,                        // 内容版本：任何一次成功提交 +1
@@ -1300,7 +1300,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 ccineud-main/
   src/
     lib.rs
-    id.rs            句柄、竞技场、`ObjId` 分配与反查、墓碑
+    id.rs            句柄、竞技场（`Slab<Slot<T>>`）、`ObjId` 分配与反查、墓碑
     registry/
       mod.rs         注册表、原型索引、内容哈希、查询
       proto.rs       原型、参数/状态/维度 schema、预设
@@ -1379,6 +1379,7 @@ ccineud-main/
 | `ccineud-core` | `export_state` 已能整份导出网表、事件与状态；需要 `World::restore(config, blob)` 在空 World 上整体还原（含网表） | `export_state` ✅；`restore` 待加 |
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象、原型与状态；`Dynamic` 不可存档，main 不使用 | ✅ |
 | `ccineud-core` | 不设容量上限；规模由上层内容与参数决定，非法声明以诊断返回 | ✅ |
+| `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |
 | `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、材质、度量、符号、规则、表达式、原语与地图预设数据）；`content` 模块的 `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx` / `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
 | `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号/材质/度量；用同一份放置谓词做预览；不假设 main 的 tick 与帧对齐 | — |

@@ -8,8 +8,9 @@
 
 | 层 / 模块 | 状态 | 说明 |
 |:--|:--:|:--|
-| crate 骨架 / workspace | ✅ | 根 `Cargo.toml` + `ccineud-core/`；零外部依赖 |
-| `ids`（`NodeId`、`ElementId`、`Slab`、`Set`） | ✅ | 空闲链不变式、`compact` 重编号、有序 `Set` |
+| crate 骨架 / workspace | ✅ | 根 `Cargo.toml` + `ccineud-core/` + `ccineud-util/`；无第三方依赖 |
+| `ccineud-util`（`Id`、`Slab`、`Entry`） | ✅ | 类型化槽位句柄、空闲链不变式、`compact` 重编号；core 的 `ids` 再导出 |
+| `ids`（`NodeId`、`ElementId`、`Set`） | ✅ | 句柄与有序 `Set` |
 | `field`（`Complex`、`Scalar`） | ✅ | Smith 除法、`hypot` 模、`f64`/`Complex64` 两个标量域 |
 | `linalg::dense`（`Mat`、视图、稠密 LU） | ✅ | 行优先 `Mat`、`MatView`/`ArrayView`、部分主元 LU、多右端 |
 | `linalg::sparse`（`Pattern`、`SparseMatrix`） | ✅ | CSC 模式 + 固定模式数值矩阵 |
@@ -43,6 +44,8 @@ cargo clippy -p ccineud-core --all-targets
 **2026-12-01**：CORE-013 部分修复——结构级重建复用未变簇的符号分解（`Cluster.symbolic` 按所有权转移复用，`PendingCompiled` 在校验后搬移，不含智能指针；新增 `compile::compile_reusing`，`finish_edits` 与结构级事件接入）；数值 LU 与 `H_y` 仍随 `Numeric` 整份重做，见 `doc/issues.md` CORE-013。
 
 **2026-12-01 后续**：CORE-014 已修——`InterfaceWorkspace` 预分配 Jacobian/RHS/`H_y` 块与中间矩阵、`DenseLu` 复用缓冲（`Mat::resize_zeroed`、`mul_add_into`、`DenseLu::refactor`/`solve_with`），`Controller` 不再每步收集/排序步长表，`advance`/`step` 内部改用 `state_ref()`；新增 `tests/alloc_hot_path.rs`（release）断言预热后连续推进零分配。符号/数值 LU 的嵌套 `Vec` 结构复制分配另记为 CORE-019，用 `tests/alloc_profile.rs` 量化。详见 `doc/issues-archived.md`。
+
+**2026-12-02**：`Slab`/`Entry` 从 `ccineud-core/src/ids/` 抽到新 crate `ccineud-util`，并在那里新增类型化槽位句柄 `Id<T>`（`u32` 下标 + 类型标记，手工实现 `Copy`/`Ord`/`Hash` 等，不对 `T` 加约束）。core 的 `ids` 改为再导出 `ccineud_util::{Entry, Slab}`，其余调用点不变；`cargo test -p ccineud-core` 与 clippy 全绿。
 
 ## 停止点摘要（2026-11-29，第二轮）
 

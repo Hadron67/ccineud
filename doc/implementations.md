@@ -4,6 +4,7 @@
 
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
+- `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>` 与带空闲链的槽位容器 `Slab<T>`（含 `Entry`）。只依赖标准库，平台无关，可编译成wasm
 - `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（原型、材质、符号、度量、规则、表达式与原语数据）的数据结构，以及首版内容包：构造注册表（元件/线路/站址/地图物原型，材质与地图预设，符号与地图外观，度量、告警规则、数据表与预设、开局场景）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
@@ -17,8 +18,11 @@
 游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：
 ```mermaid
 flowchart
-    core[ccineud-core] --> main[ccineud-main]
-    lib[ccineud-lib] --> render[ccineud-render]
+    util[ccineud-util] --> core[ccineud-core]
+    util --> main[ccineud-main]
+    util --> render[ccineud-render]
+    core --> main
+    lib[ccineud-lib] --> render
     lib --> main
     common[ccineud-common] --> main
     common --> render

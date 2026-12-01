@@ -1,15 +1,17 @@
-//! Integer handles and the arena containers that own the objects they index.
+//! Integer handles and the slot containers that own the objects they index.
 //!
 //! Handles are plain slot indices into a [`Slab`]; they carry no generation.
 //! Deleting an object and then inserting a new one may reuse the slot, so an
 //! old handle can silently address the new object. Lifetime bookkeeping is the
 //! caller's job (see the "约定" section of `doc/ccineud-core.md`).
+//!
+//! [`Slab`] and [`Entry`] live in `ccineud-util` (shared with the game crates)
+//! and are re-exported here, next to the handle types that index them.
 
 mod set;
-mod slab;
 
+pub use ccineud_util::{Entry, Slab};
 pub use set::Set;
-pub use slab::{Entry, Slab};
 
 use core::fmt;
 

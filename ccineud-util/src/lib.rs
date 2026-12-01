@@ -1,0 +1,22 @@
+//! Low-level containers shared by the ccineud crates.
+//!
+//! The crate only depends on the standard library and is platform independent.
+//! It currently provides:
+//!
+//! * [`Id<T>`]: a typed slot handle, a plain `u32` index tagged with `T`;
+//! * [`Slab<T>`]: a slot arena with a free list that owns the objects the
+//!   handles index, plus its [`Entry`] type for invariant checks and
+//!   (de)serialisation.
+//!
+//! Handles carry no generation counter: deleting an object and inserting a new
+//! one may reuse its slot, so an old handle can silently address the new
+//! object. Lifetime bookkeeping is the caller's job.
+
+#![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+
+mod id;
+mod slab;
+
+pub use id::Id;
+pub use slab::{Entry, Slab};
