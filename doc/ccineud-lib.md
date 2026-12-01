@@ -1,6 +1,6 @@
-# ccineud-ui 架构
+# ccineud-lib 架构
 
-本文记录跨平台底层库 `ccineud-ui` 的代码架构。游戏逻辑、界面结构与交互由 `ccineud-main` 负责；本库提供底层能力：窗口、GPU 绘制、文字渲染、输入、音频输出、存档与时钟。游戏内 UI（菜单、对话框、表单、表格、日志）的控件与布局由 main 自己绘制，其中的文字由本库渲染。
+本文记录跨平台底层库 `ccineud-lib` 的代码架构。游戏逻辑由 `ccineud-main` 负责，界面结构由`ccineud-render`负责；本库提供底层能力：窗口、GPU 绘制、文字渲染、输入、音频输出、存档与时钟。游戏内 UI（菜单、对话框、表单、表格、日志）的控件与布局由 main 自己绘制，其中的文字由本库渲染。
 
 `ccineud-core` 的架构见 `doc/ccineud-core.md`；各 crate 的分工与整体架构见 `doc/implementations.md`。本文修订了后者「界面渲染」一节的若干结论，冲突处以本文为准，明细见「与现有文档的关系」。本文是初稿：接口形状与职责边界按此确定，实现时补出的细节记到进度文档。
 
@@ -8,7 +8,7 @@
 
 ## 定位与约束
 
-`ccineud-ui` 是 main 与平台之间的薄层。它不知道电路、不知道快照、不知道游戏状态，也不知道「界面」长什么样；它把平台能力与文字渲染收成一组显式、可测试的调用。除了存档是「提交请求、经事件收结果」的异步形态（见「存档」），其余调用都是同步的。
+`ccineud-lib` 是 main 与平台之间的薄层。它不知道电路、不知道快照、不知道游戏状态，也不知道「界面」长什么样；它把平台能力与文字渲染收成一组显式、可测试的调用。除了存档是「提交请求、经事件收结果」的异步形态（见「存档」），其余调用都是同步的。
 
 - **不是 UI 工具包。** 没有控件、界面布局、主题、焦点树、z 序、动画、菜单、对话框、弹窗、消息框、通知。所有这些都在 main 里，用本库的三角形与纹理画出来。
 - **文字是渲染原语，不是控件。** 字体解析、字形光栅化、图集、断行与对齐在本库；main 只给字体字节、文本、样式与位置。输入框、光标、选区、文本编辑与输入法候选窗仍不在本库（IME 只作为输入事件透传）。文字断行是排版，不是界面布局。
@@ -40,7 +40,7 @@
 
 ```mermaid
 flowchart TB
-    main["ccineud-main<br/>游戏逻辑、界面、合批"] --> api["ccineud-ui 公开 API<br/>Platform / FrameCtx / 服务类型"]
+    main["ccineud-main<br/>游戏逻辑、界面、合批"] --> api["ccineud-lib 公开 API<br/>Platform / FrameCtx / 服务类型"]
     api --> driver["platform<br/>主循环、帧序、事件队列"]
     driver --> services["服务<br/>window / gfx / text / input / audio / storage"]
     services --> native["backend/native<br/>winit + GL + cpal + fs"]
@@ -624,7 +624,7 @@ enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
 ## 模块划分
 
 ```
-ccineud-ui/
+ccineud-lib/
   Cargo.toml          平台 crate 只在 backend；字体光栅器只在 text
   src/
     lib.rs
@@ -705,7 +705,7 @@ impl Headless {
 
 架构层面必须守住的不变量（都可测试）：
 
-- **依赖边界**：`ccineud-ui` 不依赖 `ccineud-core` 与 `ccineud-main`；公开 API 不出现平台类型；main 只经公开 API。
+- **依赖边界**：`ccineud-lib` 不依赖 `ccineud-core` 与 `ccineud-main`；公开 API 不出现平台类型；main 只经公开 API。
 - **API 面**：公开类型里没有控件、界面布局、对话框、菜单、文件选择器；文字只有 `Text` / `TextStyle` / `TextRun` / `TextLayout` 这类渲染原语（排版查询是只读的），没有输入框、编辑、选区与控件焦点；`FrameHandler` 只有一个方法。
 - **无生命周期**：除 `FrameHandler::frame` 外没有回调；输入事件只经 `FrameCtx.events`、存档完成只经 `FrameCtx.storage_events` 拉取，都在帧后清空；没有 start/stop/resume/pause 事件。
 - **帧**：`begin_frame` 与 `end_frame` 配对；`draw` 只在帧内；一帧最多一次默认目标且必须是最后一次；同一帧不得采样正在渲染的目标；离屏目标尺寸等于目标纹理尺寸且其 `TextureDesc.target = true`；默认目标的 `clear` 必须是 `Some`；使用深度测试的默认目标 pass 必须给 `clear_depth`。

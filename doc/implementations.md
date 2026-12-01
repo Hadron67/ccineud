@@ -4,10 +4,10 @@
 
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
-- `ccineud-main/`：游戏逻辑核心crate
-- `ccineud-render/`：渲染线程的crate
-- `ccineud-proto/`：用于`ccineud-main`和`ccineud-render`之间通信的数据定义
-- `ccineud-ui/`：跨平台ui库，实现渲染，键盘/鼠标/触屏输入，声音，存档
+- `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker
+- `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
+- `ccineud-proto`：用于`ccineud-main`和`ccineud-render`之间通信的数据定义。
+- `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
 - `web/`：web端主目录，包括html，js，css，静态资源
 - `doc/`：文档
 - `dist/`：构建输出目录
@@ -18,17 +18,17 @@
 ```mermaid
 flowchart
     core[ccineud-core] --> main[ccineud-main]
+    lib[ccineud-lib] --> render[ccineud-render]
+    lib --> main
     proto[ccineud-proto] --> main
-    ui[ccineud-ui] --> render[ccineud-render]
     proto --> render
     main <-.->|通信| render
-    ui --> main
 ```
-`ccineud-main`也依赖`ccineud-ui`，因为有些功能，比如存档，可以直接在worker中操作，还有主消息循环也要`ccineud-ui`提供实现。
+除了`ccineud-lib`以外的crate要做到平台无关。
 
-除了`ccineud-ui`以外的crate要做到平台无关。
+`ccineud-main`不直接调用`ccineud-lib`中的渲染、用户输入、声音控制，这部分通过通信实现，只调用存档和主消息循环。`ccineud-render`类似于B/S架构中的前端，`ccineud-main`类似于后端。各个页面的具体内容用`ccineud-render`来控制和决定，游戏行为由`ccineud-main`决定。
 
-对于wasm，typescript只实现基本的游戏启动，和为`ccineud-ui`提供绑定函数（如canvas渲染/webgl/webgpu）。
+对于wasm，typescript只实现基本的游戏启动，和为`ccineud-lib`提供绑定函数（如canvas渲染/webgl/webgpu）。
 
 计算核心`ccineud-core`的架构见`doc/ccineud-core.md`：core不含I/O、渲染与平台依赖，只接受网表与指令、推进时间、产出快照与诊断；线性网络与非线性器件分属两层，靠界面方程精确联立。
 
