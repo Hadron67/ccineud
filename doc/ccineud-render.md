@@ -83,7 +83,7 @@ flowchart TB
 | 页面 | `Page`：Boot、Menu、Game、Error |
 | 主视图 | `View`：Map、Diagram |
 | 相机 | `Camera`：中心、缩放、视口；两个视图各一份 |
-| 世界镜像 | `Mirror`：`GameWorld` 的只读副本（字段一致；本地句柄存对象，`ObjId` 只做同步与索引） |
+| 世界镜像 | `Mirror`：main 世界模型（`WorldModel`）的只读副本（字段一致；本地句柄存对象，`ObjId` 只做同步与索引） |
 | 对象编号 | `ObjId`：main 分配的同步编号，运行时唯一、不复用、不进存档 |
 | 注册表 | `Registry`：main 下发的原型、材质、符号、度量、单位、标签与规则（表现子集），只读 |
 | 原型 | `Proto`：一种元件/线路/站址/地图物的数据定义；`ProtoId` 是它的下标 |
