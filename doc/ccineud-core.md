@@ -943,15 +943,6 @@ struct Diagnostic {
 - 相关句柄供界面高亮；`message` 只作兜底，界面按 `code` 本地化，所以 code 是稳定的枚举而不是字符串拼出来的。
 - 编译期错误（「结构检查」）、编辑错误与运行期告警共用这一个结构，上层只需要一套展示逻辑。
 
-### 跨平台边界
-
-core 是纯 Rust 计算库，由平台无关的游戏逻辑层 `ccineud-main` 直接以 crate 依赖使用；`ccineud-main` 再被各平台的 `ccineud-ui` 与 `web/` 宿主调用（见 `implementations.md`）。没有独立的 wasm 绑定 crate：
-
-- 原生平台：core + main + ui 链接成一个可执行程序，core 以 `rlib` 形式参与；`staticlib` 供关卡外的批处理测试、参数扫描与回归使用。
-- web：同一套 Rust 代码（core + main 与 ui 的 wasm 后端）编译到 `wasm32-unknown-unknown`；TypeScript 只做启动与为 `ccineud-ui` 提供浏览器能力绑定（canvas / WebGL / WebGPU、输入、声音），不承载业务逻辑。
-- 快照与布局跨渲染边界时由 `ccineud-main` / `ccineud-ui` 拷贝成 typed array（SoA），句柄是 `u32` 槽位下标；core 内部不出现 `JsValue`、`wasm_bindgen` 或任何平台类型。
-- 内置变体的激励是 `Waveform` 数据，能随网表一起序列化/存档；动态变体需要宿主按「类型 id + 参数 blob + 工厂」重建，没有工厂时导出返回诊断（见「网表」）。
-
 ## 模块划分
 
 ```
