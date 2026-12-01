@@ -16,7 +16,7 @@
 - **只经 `ccineud-proto` 通信。** 不共享内存、不读 main 的状态、不反向调用 main 的函数；消息在帧首成批取用（`FrameCtx.messages`），帧末由 `Outbox` 投递。
 - **只使用 `ccineud-lib` 的 render 部分。** `Platform`、`FrameCtx`、`Window`、`Gfx`、`Text`、`Audio`、`Event`；存档只发命令给 main，不碰 `Storage`。
 - **资源自带。** 字体、符号、图标、纹理都在 crate 内：字体字节经 `include_bytes!` 编译进去（或由 `assets` 模块提供子集），其余纹理在启动时程序化生成。没有运行时文件、网络与平台字体。
-- **不 panic。** 协议错误、过期 id、缺失资源都走占位与错误页；OOM 与上下文丢失按 lib 的错误路径处理。
+- **不 panic。** 协议错误、失效的对象编号、缺失资源都走占位与错误页；OOM 与上下文丢失按 lib 的错误路径处理。
 
 ### 规模与预算
 
@@ -58,7 +58,7 @@ flowchart TB
 | 模块 | 内容 |
 |:--|:--|
 | `app` | `Platform` 装配、`FrameHandler::frame`、页面栈、全局状态、帧阶段 |
-| `client` | 会话状态机、消息编解码、世界镜像、显示表、快照值、待确认命令、重同步 |
+| `client` | 会话状态机、消息编解码、世界镜像与编号映射、显示表、快照值、待确认命令、重同步 |
 | `view` | 两个主视图、视图切换、共享相机接口 |
 | `view/map` | 地形块网格、站址外观、平面布置块、线路与杆塔、楼栋、叠层 |
 | `view/diagram` | 站框、符号、母线、导线走线、线路走线、标签、叠层、折叠 |
@@ -80,7 +80,8 @@ flowchart TB
 | 页面 | `Page`：Boot、Menu、Game、Error |
 | 主视图 | `View`：Map、Diagram |
 | 相机 | `Camera`：中心、缩放、视口；两个视图各一份 |
-| 世界镜像 | `Mirror`：`GameWorld` 的只读副本（与 main 的模型逐字段一致） |
+| 世界镜像 | `Mirror`：`GameWorld` 的只读副本（字段一致；本地句柄存对象，`ObjId` 只做同步与索引） |
+| 对象编号 | `ObjId`：main 分配的同步编号，运行时唯一、不复用、不进存档 |
 | 显示表 | `Table`：行集合（对象 × 量），由 main 下发 |
 | 快照值 | `Values`：与表行对齐的 `f32` 数组，10 Hz 更新 |
 | 待确认命令 | `Pending`：已发给 main 但尚未见到模型增量的编辑与操作 |
@@ -115,20 +116,25 @@ struct Mirror {
     world_version: u64,
     catalog: Catalog,
     map: MapMirror,                 // 种子、预设、已收到的地形块
-    sites: SlotMap<SiteId, Site>,   // 与 proto 的 WorldFull/WorldDelta 一致
-    lines: SlotMap<LineId, Line>,
-    elements: SlotMap<ElementId, Element>,
-    buildings: SlotMap<BuildingId, Building>,
-    pins: SlotMap<PinId, Pin>,
-    wires: SlotMap<WireId, Wire>,
-    bundles: SlotMap<BundleId, Bundle>,
-    subboxes: SlotMap<SubBoxId, SubBox>,
+    sites: Arena<Site>,             // 本地竞技场；句柄是 render 自己的槽位下标
+    lines: Arena<Line>,
+    elements: Arena<Element>,
+    buildings: Arena<Building>,
+    pins: Arena<Pin>,
+    wires: Arena<Wire>,
+    bundles: Arena<Bundle>,
+    subboxes: Arena<SubBox>,
+    objects: BTreeMap<ObjId, ObjSlot>,  // main 的同步编号 → 本地句柄
 }
+enum ObjSlot { Site(SiteId), Line(LineId), Building(BuildingId), Element(ElementId),
+               Pin(PinId), Wire(WireId), Bundle(BundleId), SubBox(SubBoxId) }
 ```
 
 - 镜像只应用 `world_version == 当前 + 1` 的增量；版本不连续就丢弃增量并 `RequestResync`。
-- 对象用稠密的「id → 槽」映射（`SlotMap` 是 render 自己的小容器，槽位复用带代计数校验），不直接拿 main 的竞技场下标。
-- 镜像变化驱动派生缓存失效：站址外观、平面布置块、符号几何、导线走线、标签集合、命中索引。失效粒度按对象版本（每个对象带 `rev`），没变的对象不重建。
+- 镜像内部用 render 自己的竞技场（`Arena<T>` 与 `Id<T>` 槽位句柄，形状与 main 文档「句柄与竞技场」相同，不带代数）；`ObjId` 只出现在消息与 `objects` 索引里。每个槽位记下它对应的编号（`Slot.obj`），出站命令再把句柄换回编号。
+- 入站增量分两遍应用：先按 `Add`/`Remove` 一次性分配或释放本地槽位、登记编号，再把线格式对象里的 `ObjId` 引用逐字段换成本地句柄，所以同一增量内对象互相引用时与到达顺序无关。`WorldFull` 走同一段转换，范围是整个世界。
+- 选择、待确认、派生缓存的键与跨帧保存的引用一律用 `ObjId`：撤销后对象重新出现时编号不变，本地换了槽位也不影响；读档后 main 重新发号，旧编号自然失效，不需要逐个清理。
+- 镜像变化驱动派生缓存失效：站址外观、平面布置块、符号几何、导线走线、标签集合、命中索引。缓存以编号为键、按对象版本（每个对象带 `rev`）失效，没变的对象不重建。
 - 跨模块常量（地块边长 16 m、单线图 0.25 单位网格、符号尺寸）由 `theme`/`symbols` 提供，不散落在视图代码里。
 
 ### 显示表与快照
@@ -157,6 +163,7 @@ render 发出的编辑与运行操作在 main 回增量之前处于「待确认�
 struct Pending { commands: Vec<PendingCmd>, ops: Vec<PendingOp>, since: f64 }
 ```
 
+- 待确认里存命令原文（对象编号与参数），不存本地句柄：增量或 `Ack` 到达时按编号对账，撤销换了槽位也仍能对上。
 - **不做乐观拓扑编辑。** 新增/删除/接线只在 main 的增量到达后才出现；本地只画预览（幽灵站址、预览导线、吸附点）。这样镜像与真实世界不会分叉。
 - **开关操作做乐观外观。** 点击断路器立即翻转本地 `closed` 显示并标 `pending`；增量到达后用 main 的状态覆盖；若 2 s 内没有增量或状态不符，回退并提示「同步中」。
 - 待确认超时（2 s）或 `Ack` 缺失时，显示同步提示并 `RequestResync`；不做重发（命令不幂等，重发会重复建对象）。
@@ -170,7 +177,7 @@ struct Pending { commands: Vec<PendingCmd>, ops: Vec<PendingOp>, since: f64 }
 | `WorldFull` 后缺 `Table` | 画世界但不画量（电压/颜色用灰），等表 |
 | main 报 `Fatal` | 错误页，停止发消息 |
 | 存档失败 | 对话框内显示错误码，不退出 |
-| 模型里 id 找不到（如撤销后被替换） | 从选择与待确认里剔除，请求重同步 |
+| 编号在镜像里找不到（对象已删，或撤销的重建增量未到） | 待确认里剔除该条；选择与缓存只记编号，编号随增量回来即恢复；超过 2 s 仍缺则 `RequestResync` |
 
 ## 坐标与相机
 
@@ -511,16 +518,16 @@ lib 只提供 PCM 输出，render 自带合成器：
 - 帧首把 `FrameCtx.messages` 按顺序解码：`Welcome/Catalog/SessionState/WorldFull/WorldDelta/Table/Snapshot/Diag/Alarms/Stats/History/Log/Objectives/Storage/RestoreUi/Busy/Ack/Fatal`。顺序敏感的消息（`Table` 必须先于对应 `Snapshot`）按 arrival order 应用；乱序只在重同步时出现（main 侧保证 FIFO）。`Diag` 直接并入事件日志（渲染不重复判定），可见的告警由 `Alarms` 维护。
 - 启动顺序：`Ready` 之后立刻发 `LoadSettings`，拿到 `SettingsResult` 再应用 UI 缩放、音量与键位；世界消息可能先在队列里，先缓存、不动界面，等设置在 `Menu` 画出来之后一起生效。
 - 解码失败：计一次协议错误；连续 3 次或单帧超阈值 → 错误页。
-- `WorldFull` 触发镜像整体替换、派生缓存全清、地形缓存保留（种子不变时复用）、选择按 id 重新校验。
+- `WorldFull` 触发镜像整体替换、编号索引重建、派生缓存全清、地形缓存保留（种子不变时复用）、选择按编号重新校验（读档后编号全部换新，等于清空）。
 - `Snapshot` 只写 `Values` 缓冲，不做布局工作；视图在构建时读值。
 - `Alarms` 是增量：新增/更新/删除；render 维护告警 id → 条目的表，列表按级别排序。
 
 ### 编辑闭环
 
 1. 用户动作 → 本地校验（几何、地块、端子存在）→ 组 `Cmd` 批 → 入 `outbox`、记 `Pending`；画预览/乐观外观。
-2. main 回 `Ack`（失败带 `cmd_index` 与错误码）+ `ModelDelta`。
+2. main 回 `Ack`（失败带 `cmd_index` 与错误码）+ `WorldDelta`。
 3. 失败：把对应预览撤掉、在检查器或浮层显示错误、保留其他已成功部分（main 不回滚）。
-4. 成功：增量应用，新对象若被命令「选中」则由 `Ack` 里的新 id 选中（例如刚放置的元件）。
+4. 成功：增量应用，新对象若被命令「选中」则由 `Ack` 里的新对象编号选中（例如刚放置的元件）。
 5. 撤销/重做同样走 `Cmd`（`Undo`/`Redo`），结果以增量回来；render 不做本地撤销栈。
 
 ### 时间与仿真状态
@@ -544,11 +551,11 @@ struct UiBlob {
     colorblind: bool, theme: ThemeKind,
     audio: AudioSettings,             // 总音量、分类音量、静音
     keymap: KeyMap,
-    last_selection: Option<u64>,      // 可选：恢复选择
     tutorial: TutorialUiState,
 }
 ```
 
+- `UiBlob` 不存选择：`ObjId` 只在运行时有效，读档后重新发号，恢复旧编号没有意义；`RestoreUi` 之后选择为空。
 - 设置变更写 `SaveSettings(blob)`；进入世界、存档、退出前各写一次（节流：最多每 2 s 一次）。main 自己的设置项（上次流速、上次地图预设）由它随消息一并带上，不在 `UiBlob` 里。
 - 存档时 `SaveSlot { slot, ui_blob }` 把 UI 状态与 main 的内容一起存；读档成功后 main 回 `RestoreUi(blob)`，render 恢复相机与面板；平时的设置变化用 `SaveUi` 发回去。
 - 没有独立的渲染侧文件；所有持久化都经 main 的 `Storage`。
@@ -568,7 +575,7 @@ struct UiBlob {
 架构层面必须守住的不变量（都可测试）：
 
 - **领域边界**：render 不做电气判定、不推进时间、不写存档；只经 `ccineud-proto` 与 main 通信；不引用 `ccineud-core`；不使用 `ccineud-lib` 的 `Storage`。
-- **镜像一致性**：增量只在版本连续时应用；`WorldFull` 后镜像与表、快照严格对齐；过期 id 不命中新对象。
+- **镜像一致性**：增量只在版本连续时应用；`WorldFull` 后镜像与表、快照严格对齐；编号在本次运行内不复用，旧编号不会命中新对象；读档后镜像与编号索引整体重建。
 - **表与快照**：行数对齐、版本匹配；越界取值返回 `None`；单位与格式由 `Quant` 决定。
 - **坐标**：地图投影是固定正交基，缩放不改变基向量；单线图坐标是 0.25 单位网格；屏幕坐标与物理像素、`scale_factor` 的换算只在一处（`theme::to_screen`）。
 - **绘制顺序**：不透明几何先于文字与徽标；半透明按提交顺序；深度只用于地图立体块；`Text` 只在 `begin_frame` 之后调用。
