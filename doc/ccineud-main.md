@@ -1,18 +1,18 @@
 # ccineud-main 架构文档
 
-本文是游戏逻辑 crate `ccineud-main` 的架构文档，同时也包含 `ccineud-proto` 与 `ccineud-content` 需要定义的结构。渲染与交互见 `doc/ccineud-render.md`；计算核心见 `doc/ccineud-core.md`；底层库（主循环、消息、存档）见 `doc/ccineud-lib.md`；crate 级分工与依赖方向见 `doc/implementations.md`，冲突时以后者为准。
+本文是游戏逻辑 crate `ccineud-main` 的架构文档，同时也包含 `ccineud-common`（消息与注册表数据结构、内容包）需要定义的结构。渲染与交互见 `doc/ccineud-render.md`；计算核心见 `doc/ccineud-core.md`；底层库（主循环、消息、存档）见 `doc/ccineud-lib.md`；crate 级分工与依赖方向见 `doc/implementations.md`，冲突时以后者为准。
 
 本文是初稿：接口形状、职责边界与消息结构按此确定，实现时补出的细节记到进度文档。文中的具体数值（杆塔档距、布置风格参数、限额的细分）是首版标定值，调整它们不改变本文的结构。
 
 类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法，可见性修饰一律省略，`&mut self` 就是接收者。`u32`、`f64`、`String`、`Vec`、`Option<T>`、`u64` 只是占位：整数、浮点、字符串、动态列表、可空值与 64 位标识，实现按自己的类型替换。`Id<T>` 是 main 内部的槽位句柄（`u32` 下标），`ObjId` 是跨 crate 的对象编号（`u64` 自增，只在运行时有效、不进存档），两者都不是泛型容器，`T` 只是类型标记；分工见「句柄与竞技场」与「对象编号（ObjId）」。`ProtoId`、`DimId`、`ParamId`、`StateId`、`MetricId`、`MaterialId` 都是注册表内的稠密下标（`u16`），由内容按稳定键排序后分配。本文里 core 的 `World` 一律写 `core::World`，游戏世界写 `GameWorld`。按仓库约定，本文的实现不使用 `Rc`、`Arc`、`Cell`、`RefCell` 与 `unsafe`；共享只经消息，所有权单向。
 
-本文的核心约定是**内容与引擎分离**：main 的引擎只认识对象角色、原语、计划与规则求值器，不知道有哪些元件、哪种地块、哪个建筑；全部内容定义在注册表里，注册表由 `ccineud-content` 构造、由 `ccineud-proto` 定义数据结构、由 main 校验与解释。新增一种元件、建筑、装饰、材质或符号属于**内容改动**，不修改 main 与 render 的代码；只有新增原语或新增状态行为才需要改引擎（见「注册表与原型」与「扩展点」）。
+本文的核心约定是**内容与引擎分离**：main 的引擎只认识对象角色、原语、计划与规则求值器，不知道有哪些元件、哪种地块、哪个建筑；全部内容定义在注册表里：注册表的数据结构定义在 `ccineud-common`，同 crate 的 `content` 模块负责构造它，main 负责校验与解释。新增一种元件、建筑、装饰、材质或符号属于**内容改动**，不修改 main 与 render 的代码；只有新增原语或新增状态行为才需要改引擎（见「注册表与原型」与「扩展点」）。
 
 ## 定位与约束
 
 `ccineud-main` 是游戏规则的唯一权威：它持有世界（地图、站址、线路、元件、端口、导线、地图物）、时钟、开关与分接头状态、统计、告警、撤销栈与存档内容，把玩家的编辑翻译成 `ccineud-core` 的网表编辑与推进，把结果整理成给渲染的显示数据。
 
-- **平台无关。** 不引用窗口、绘制、输入、音频与 DOM，也不直接读写文件、线程与系统时钟；web 上整棵 Rust 依赖编译进 Worker 的 wasm 实例（`ccineud-lib` 的 main 部分 + `ccineud-core` + `ccineud-main` + `ccineud-content`）。所有平台能力经 `ccineud-lib` 的 `MainLoop` / `MainCtx` / `Storage` 与 `ccineud-proto` 的消息取得。
+- **平台无关。** 不引用窗口、绘制、输入、音频与 DOM，也不直接读写文件、线程与系统时钟；web 上整棵 Rust 依赖编译进 Worker 的 wasm 实例（`ccineud-lib` 的 main 部分 + `ccineud-core` + `ccineud-main` + `ccineud-common` 及其 `content` feature）。所有平台能力经 `ccineud-lib` 的 `MainLoop` / `MainCtx` / `Storage` 与 `ccineud-common` 的消息取得。
 - **只实现 `MainHandler::step`。** 没有其它生命周期回调；`step` 在 Worker 线程上被 `MainLoop` 调用（原生是 main 线程），一 tick 处理一批消息、若干仿真刻与一批出站消息。
 - **不吃电气规则。** 电压、潮流、连通性、参考点、孤岛、求解与诊断全部由 `ccineud-core` 给出；main 不判断「这样接行不行」，也不在操作前做电气检查。main 只做「装配」：把游戏对象翻译成 core 的节点、元件与端子，并在编辑时维护这层映射。
 - **内容与引擎分离。** 引擎里没有 `ElementKind`、`TileKind`、`Building`、`SiteType` 这类内容枚举。元件、线路、站址、地图物、材质、符号、参数 schema、度量与告警规则都是注册表里的数据；装配是「原型 → 原语子图」的通用解释，编辑与显示按 `ProtoId + 参数 + 状态` 处理。引擎保留的闭集只有四样：对象角色、电气/结构/空间/数值原语、状态行为、规则求值器。
@@ -50,7 +50,7 @@
 | 键鼠/触屏输入的解释 | 只收语义命令 | ✅ | ❌ | 只发原始事件 |
 | 元件/地块/符号的**种类与数据** | 只解释 | 只消费 | ❌ | ❌ |
 
-内容层是独立 crate `ccineud-content`，它只依赖 `ccineud-proto` 的数据结构，负责构造注册表：
+内容层是 `ccineud-common` 的 `content` 模块：它与消息、注册表数据结构在同一个 crate 里（三者共享同一份 schema），由 Cargo feature `content` 门控、只有 main 启用；它只依赖同 crate 的 `proto`/`registry` 数据结构，负责构造注册表：
 
 | 内容 | 例子 | 消费者 |
 |:--|:--|:--|
@@ -78,13 +78,11 @@ flowchart TB
     plan --> registry
     assemble --> core["ccineud-core::World"]
     prim --> core
-    runtime --> proto["ccineud-proto<br/>消息与注册表数据结构"]
+    runtime --> common["ccineud-common<br/>proto 消息 · registry 注册表结构 · content 内容包"]
     store --> lib["ccineud-lib<br/>MainLoop / MainCtx / Storage"]
-    content["ccineud-content<br/>原型/材质/符号/规则"] --> proto
-    runtime --> content
 ```
 
-依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`edit` 依赖 `model`、`assemble`、`registry`；`store` 依赖 `model`、`assemble`（绑定表）、`sim`（导出 core 状态）、`core`（`export_state` / `restore`）、`proto` 与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖 `proto`，main 依赖 `content`，render 不依赖 `content`（它从消息里拿注册表）。
+依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`edit` 依赖 `model`、`assemble`、`registry`；`store` 依赖 `model`、`assemble`（绑定表）、`sim`（导出 core 状态）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由 main 在启动时调用 `content::build()`；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。
 
 ### 模块清单
 
@@ -110,7 +108,7 @@ flowchart TB
 | `edit` | 命令批、校验、提交、撤销栈 |
 | `store` | 存档编码、槽位、设置、读档 |
 | `runtime` | `MainHandler`、会话状态机、消息路由、出站队列 |
-| `proto` | 消息语义与注册表数据结构（类型定义在 `ccineud-proto`） |
+| `common` | `ccineud-common` 的再导出、注册表适配与 `ObjId` ↔ 句柄转换（消息与注册表类型定义在 `ccineud-common`） |
 
 ## 术语映射
 
@@ -408,7 +406,7 @@ struct Tombstone { kind: ObjKind, slot: u32, obj: ObjId, value: Option<ObjBlob> 
 
 ## 注册表与原型
 
-注册表是全部游戏内容的唯一来源，也是 main 与 render 的「内容契约」。它是不可变数据：启动时由 `ccineud-content` 构造、main 校验并算内容哈希，之后只读；引擎不按名字分支，只按 `ProtoId`、标签、度量与规则工作。
+注册表是全部游戏内容的唯一来源，也是 main 与 render 的「内容契约」。它是不可变数据：启动时由 `ccineud-common` 的 `content` 模块构造、main 校验并算内容哈希，之后只读；引擎不按名字分支，只按 `ProtoId`、标签、度量与规则工作。
 
 ```rust
 struct Registry {
@@ -441,7 +439,7 @@ struct DataTable { key: Key, columns: Vec<u8>, rows: Vec<Vec<f64>> }
 struct ExprProgram { instrs: Vec<Instr> }
 ```
 
-**内容形态待定。** 首版用 `ccineud-content` 里的构造器（Rust 代码）生成注册表；注册表本身是纯数据，可以作为内嵌数据文件（JSON/RON 等）加载，具体形式留待实现时决定。无论哪种形式，schema 里都不出现闭包、函数指针或平台类型，内容哈希覆盖同一份数据。
+**内容形态待定。** 首版用 `ccineud-common` 的 `content` 模块里的构造器（Rust 代码）生成注册表；注册表本身是纯数据，可以作为内嵌数据文件（JSON/RON 等）加载，具体形式留待实现时决定。无论哪种形式，schema 里都不出现闭包、函数指针或平台类型，内容哈希覆盖同一份数据。
 
 ### 原型
 
@@ -965,7 +963,7 @@ core 只在「事件替换」之后自动切一段隐式欧拉，用来压掉拓
 main 不把 core 的 `Snapshot` 原样发给渲染：渲染关心的是「这个游戏对象在那个量上是多少」，而不是 core 的槽位布局。于是 main 维护一张**显示表**：
 
 ```rust
-struct SceneTable {                 // proto 形状；main 另存一份按行对齐的内部取值索引
+struct SceneTable {                 // `proto` 线格式；main 另存一份按行对齐的内部取值索引
     version: u64,                      // 结构版本：行集合变化时 +1
     world_version: u64,                // 对应 GameWorld.version
     rows: Vec<SceneRow>,
@@ -974,7 +972,7 @@ struct SceneRow { subject: Subject, metric: MetricId, idx: u16 }
 enum Subject { System, Site(ObjId), Element(ObjId), Pin(ObjId), Line(ObjId) }   // proto 类型
 ```
 
-- 行集合由「原型声明的度量 × 实例」「端口通用度量 × 端口/抽头」「站址与系统汇总」生成。表是 proto 类型：`Subject` 里的对象一律是 `ObjId`，`metric` 是注册表下标。
+- 行集合由「原型声明的度量 × 实例」「端口通用度量 × 端口/抽头」「站址与系统汇总」生成。表是 `proto` 类型：`Subject` 里的对象一律是 `ObjId`，`metric` 是注册表下标。
 - main 另外保存一份与行对齐的内部取值索引（每行的句柄、部件/网络局部编号与取值入口），建表时一次算出；快照抽取只走这份索引，不逐行查编号。
 - 行集合只在结构变化（模型增量、元件/线路增减、显示分组变化）时重建；渲染拿到表后建立 `subject -> 行区间` 的索引，快照只是一段与行对齐的 `f32`。
 - 取值为 `Vec<f32>`，顺序 = 行顺序；单位由注册表的 `UnitDef` 固定，数值一律非 NaN（无意义时写 0 并在告警里说明）。交流量由 core 的峰值复相量换算成 RMS：$U_{\rm rms} = |U|/\sqrt2$、$I_{\rm rms} = |I|/\sqrt2$，功率 $P = \tfrac12\mathrm{Re}(UI^\ast)$。
@@ -1158,9 +1156,9 @@ struct SaveFile {
 - 版本迁移：首版不做；`version`、`proto`、`registry.schema` 或 `registry.content` 不符直接拒绝并提示（pre-alpha 策略），缺键时列出缺的原型键。
 - 自动存档：每 5 分钟游戏时间写一次 `save/auto`；大网时放在暂停或 1× 流速的 tick 上，失败（平台存储不可用）只记日志、不打断游戏。
 
-## 消息协议（ccineud-proto）
+## 消息协议（ccineud-common）
 
-`ccineud-proto` 只放消息、注册表数据结构与编解码，不含语义：main 与 render 各自把消息翻译成自己的类型。本文「世界模型」与「注册表与原型」写的是 main 的数据形状；proto 的公开类型是它的线格式镜像——字段一一对应，对象引用一律换成 `ObjId`。两份定义由同一份字段表生成（宏或代码生成），手写两份也可以。
+`ccineud-common` 的 `proto` 模块只放消息、线格式对象与编解码，不含语义：main 与 render 各自把消息翻译成自己的类型。本文「世界模型」与「注册表与原型」写的是 main 的数据形状；`proto` 的公开类型是它的线格式镜像——字段一一对应，对象引用一律换成 `ObjId`。两份定义由同一份字段表生成（宏或代码生成），手写两份也可以。注册表的数据结构放在同一 crate 的 `registry` 模块（原型、材质、度量、符号、规则、表达式、原语与地图预设数据），`RegistryMeta` 等消息按需引用它们；`content` 模块放首版内容包。`content` 不参与编解码，render 只需要 `registry` 里的表现子集类型。
 
 ### 编码与分帧
 
@@ -1172,7 +1170,7 @@ struct SaveFile {
 
 ### 对象编号
 
-proto 里不出现 main 的槽位句柄，所有对象引用都是 `ObjId`：
+`proto` 模块里不出现 main 的槽位句柄，所有对象引用都是 `ObjId`：
 
 ```rust
 struct ObjId(u64)                   // main 实例内自增、永不复用、不进存档
@@ -1286,7 +1284,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 
 与 `features.md` 的「首版包含」对齐，main 首版交付：
 
-- 注册表与内容包：原型、材质、符号、度量、规则、数据表、预设；启动校验与内容哈希；内容形态待定（首版用 `ccineud-content` 构造器）。
+- 注册表与内容包：原型、材质、符号、度量、规则、数据表、预设；启动校验与内容哈希；内容形态待定（首版用 `ccineud-common` 的 `content` 模块构造器）。
 - 沙盒模式：两张起始地图的确定性生成、地面覆盖编辑、三种开局（空地/种子电网/示例电网）。
 - 站址与负荷区、元件库（母线、开关、变压器、发电机、无功设备、线路、负荷、接地网）、端口与导线、显示分组、台区子框、地图物；居民楼合并为元件。
 - 装配与仿真：原型计划编译、站址级增量装配、10 Hz 推进、流速与暂停、负荷注入、显示表与快照、告警规则、统计与历史。
@@ -1343,16 +1341,17 @@ ccineud-main/
       codec.rs       二进制编解码
       load.rs        读档：core 世界还原、注册表/绑定校验、会话重建
     runtime.rs       MainHandler、会话状态机、消息分发
+    common.rs        `ccineud-common` 的再导出、注册表适配、`ObjId` ↔ 句柄转换
 ```
 
-依赖方向：`id`、`registry`、`prim` 是底座；`plan` 依赖前两者；`model` 依赖 `registry`；`assemble` 依赖 `model`/`plan`/`core`（并产出绑定表）；`sim` 依赖 `assemble`/`registry`/`core`；`edit` 依赖 `model`/`assemble`/`registry`；`store` 依赖 `model`/`assemble`/`sim`/`core`/`proto`/`lib`；`runtime` 依赖全部。`main` 不依赖 `ccineud-render`，通过 `ccineud-proto` 解耦；`ccineud-content` 只依赖 `ccineud-proto`，由 main 在启动时调用 `build()` 取得注册表。
+依赖方向：`id`、`registry`、`prim` 是底座；`plan` 依赖前两者；`model` 依赖 `registry`；`assemble` 依赖 `model`/`plan`/`core`（并产出绑定表）；`sim` 依赖 `assemble`/`registry`/`core`；`edit` 依赖 `model`/`assemble`/`registry`；`store` 依赖 `model`/`assemble`/`sim`/`core`/`common`/`lib`；`runtime` 依赖全部。`main` 不依赖 `ccineud-render`，通过 `ccineud-common` 的线格式解耦；`ccineud-common` 的 `content` 模块只依赖同 crate 的 `proto`/`registry`，由 main 在启动时调用 `content::build()` 取得注册表，render 只用 `proto`/`registry`。
 
 ## 不变量与测试
 
 架构层面必须守住的不变量（都可测试）：
 
-- **领域边界**：main 不引用任何渲染/平台类型；不读写文件、线程、系统时钟；只经 `MainHandler::step` 被调用；所有出站数据经 `ccineud-proto`。
-- **内容边界**：引擎代码里没有元件/地块/建筑/符号的具体种类分支；新增一种元件、建筑、装饰、材质或符号只改 `ccineud-content`。验收测试：给内容包加一个「避雷器」原型与一个新装饰、一个新材质，放置、接线、仿真、告警、存档、渲染全部可用，main 与 render 的代码零改动。
+- **领域边界**：main 不引用任何渲染/平台类型；不读写文件、线程、系统时钟；只经 `MainHandler::step` 被调用；所有出站数据经 `ccineud-common` 的 `proto` 类型。
+- **内容边界**：引擎代码里没有元件/地块/建筑/符号的具体种类分支；新增一种元件、建筑、装饰、材质或符号只改 `ccineud-common` 的 `content` 模块。验收测试：给内容包加一个「避雷器」原型与一个新装饰、一个新材质，放置、接线、仿真、告警、存档、渲染全部可用，main 与 render 的代码零改动。
 - **注册表确定性**：同一份内容两次构造得到同一 `content` 哈希；原型按稳定键排序，`ProtoId` 分配可复现；`schema`/`content` 不符的存档与注册表被拒绝；缺键时列出键名。
 - **原语边界**：装配只生成 core 内置变体；不生成 `Dynamic`；不生成 `R = 0`；任何内容都无法绕过注册表校验把任意表达式送进 core。
 - **确定性**：同一存档 + 同一命令/操作序列 → 逐位相同的模型、网表、快照序列；装配顺序、计划展开顺序、槽位与 `ObjId` 分配、遍历顺序与刷新轮转全部可复现；哈希表不参与顺序决定。
@@ -1380,10 +1379,9 @@ ccineud-main/
 | `ccineud-core` | `export_state` 已能整份导出网表、事件与状态；需要 `World::restore(config, blob)` 在空 World 上整体还原（含网表） | `export_state` ✅；`restore` 待加 |
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象、原型与状态；`Dynamic` 不可存档，main 不使用 | ✅ |
 | `ccineud-core` | 不设容量上限；规模由上层内容与参数决定，非法声明以诊断返回 | ✅ |
-| `ccineud-proto` | 消息类型、注册表数据结构（原型、材质、度量、符号、规则）与线格式对象；只依赖 `std`；编解码确定性、可 fuzz | 新建 |
-| `ccineud-content` | `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）；只依赖 `proto`，平台无关、确定性 | 新建 |
+| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、材质、度量、符号、规则、表达式、原语与地图预设数据）；`content` 模块的 `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx` / `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
-| `ccineud-render` | 只经 proto；消费 `RegistryMeta` 的符号/材质/度量；用同一份放置谓词做预览；不假设 main 的 tick 与帧对齐 | — |
+| `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号/材质/度量；用同一份放置谓词做预览；不假设 main 的 tick 与帧对齐 | — |
 
 ## 扩展点
 

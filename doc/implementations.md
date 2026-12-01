@@ -6,8 +6,7 @@
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
-- `ccineud-proto`：用于`ccineud-main`和`ccineud-render`之间通信的数据定义，以及注册表（原型、材质、符号、度量、规则）的数据结构。
-- `ccineud-content`：内容包crate，构造注册表：元件/线路/站址/地图物原型，材质与地图预设，符号与地图外观，度量、告警规则、数据表与预设、开局场景。只依赖`ccineud-proto`，平台无关、确定性。
+- `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（原型、材质、符号、度量、规则、表达式与原语数据）的数据结构，以及首版内容包：构造注册表（元件/线路/站址/地图物原型，材质与地图预设，符号与地图外观，度量、告警规则、数据表与预设、开局场景）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
 - `web/`：web端主目录，包括html，js，css，静态资源
 - `doc/`：文档
@@ -15,29 +14,29 @@
 - `build.js`：构建脚本，支持运行本地服务器。
 
 ## 代码总架构
-游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-proto`中定义的消息交互。crate的依赖关系：
+游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：
 ```mermaid
 flowchart
     core[ccineud-core] --> main[ccineud-main]
     lib[ccineud-lib] --> render[ccineud-render]
     lib --> main
-    proto[ccineud-proto] --> main
-    proto --> render
-    proto --> content[ccineud-content]
-    content --> main
+    common[ccineud-common] --> main
+    common --> render
     main <-.->|通信| render
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
 
 ### 内容与注册表
 
-游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-content` 在启动时构造为一份不可变的 `Registry`（带 schema 版本与内容哈希）：
+游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块在启动时构造为一份不可变的 `Registry`（带 schema 版本与内容哈希）：
 
-- 注册表的数据结构定义在 `ccineud-proto`，因此 `ccineud-content` 只依赖 `ccineud-proto`；main 依赖 content 并在启动时构造注册表，render 不依赖 content（从 `RegistryMeta` 拿表现子集）。
+- 消息、线格式对象与注册表的数据结构定义在 `ccineud-common` 的 `proto`/`registry` 模块；main 依赖它并在启动时构造注册表（启用 `content` feature），render 只依赖 `proto`/`registry`、不启用 `content`（从 `RegistryMeta` 拿表现子集）。
 - 原型用「原语子图 + 参数/状态表达式」描述电气行为：电气原语来自 `ccineud-core` 的内置变体，结构原语（内部网络、端口、抽头、地）由 main 解释；main 负责把原型 × 维度编译成构建计划并装配。
 - 地图由「瓦片材质 + 图层 + 材质规则 + 地图物原型」描述；符号与地图外观由注册表里的矢量图元描述，render 只做三角化与变体选择。
 - 度量、告警、统计与目标都是注册表里的规则，引擎按标签、度量与表达式求值，不按元件类型分支。
 - 内容形态（首版用 Rust 构造器，将来可能是数据文件或外部内容包）待定；无论哪种形式，schema 与内容哈希不变，新增内容不修改 main/render 的代码。只有新增电气原语或状态行为才需要改 `ccineud-core` 或 main。
+
+`ccineud-proto` 与 `ccineud-content` 因此合并成一个 crate `ccineud-common`：内容作者构造的数据就是注册表与消息里下发的数据，两者共享同一份 schema，拆成两个 crate 只会让同形类型在两处重复声明。合并后用 Cargo feature `content` 隔离内容包：render 依赖同一个 crate，但只编译消息与注册表结构，二进制与构建里都没有内容包代码。
 
 内容包的构造与校验是确定性的：原型按稳定键排序、参数按 schema 顺序、浮点按位模式，同一份内容两次构造得到同一哈希；存档与消息都带 schema/content，不一致时拒绝而不是静默错位。
 

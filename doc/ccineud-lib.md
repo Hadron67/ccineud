@@ -1,6 +1,6 @@
 # ccineud-lib 架构
 
-本文记录跨平台底层库 `ccineud-lib` 的代码架构。游戏逻辑由 `ccineud-main` 负责（web 端运行于 worker），界面与交互由 `ccineud-render` 负责（运行于窗口线程），两者经 `ccineud-proto` 的消息通信。本库提供底层能力：消息主循环、窗口、GPU 绘制、文字渲染、输入、音频输出、存档与时钟；并按宿主拆成两部分——窗口、绘制、文字、输入与音频只属于 render 侧，存档只属于 main 侧，消息通道两侧共用。游戏内 UI（菜单、对话框、表单、表格、日志）的控件与布局由 render 绘制，其中的文字由本库渲染；main 只使用本库的存档与消息循环。
+本文记录跨平台底层库 `ccineud-lib` 的代码架构。游戏逻辑由 `ccineud-main` 负责（web 端运行于 worker），界面与交互由 `ccineud-render` 负责（运行于窗口线程），两者经 `ccineud-common` 的消息通信。本库提供底层能力：消息主循环、窗口、GPU 绘制、文字渲染、输入、音频输出、存档与时钟；并按宿主拆成两部分——窗口、绘制、文字、输入与音频只属于 render 侧，存档只属于 main 侧，消息通道两侧共用。游戏内 UI（菜单、对话框、表单、表格、日志）的控件与布局由 render 绘制，其中的文字由本库渲染；main 只使用本库的存档与消息循环。
 
 `ccineud-core` 的架构见 `doc/ccineud-core.md`；各 crate 的分工、线程划分与依赖方向见 `doc/implementations.md`。后者给出 crate 级结论，本文细化 `ccineud-lib` 的内部结构、公开 API 与两部分的边界；两者冲突时以 `doc/implementations.md` 为准。本文是初稿：接口形状与职责边界按此确定，实现时补出的细节记到进度文档。
 
@@ -21,7 +21,7 @@
 - **平台无关的公开 API。** 公开类型里没有 DOM、GL、winit、cpal 的类型；平台相关的 crate 只出现在 `backend` 内部，字体光栅器是跨平台的、放在 `text`；wasm 端只有 Rust 侧的导入声明，DOM/WebGL 代码在 TypeScript 侧。
 - **规模目标**：1920×1080、60 fps；单帧 draw 数在百量级，顶点上传在万级四边形量级。超过这个量级依靠 render 的分层缓存与 LOD，扩展点见「扩展点」。
 
-线程模型：render 的「取输入、收消息、绘制」发生在窗口线程的同一帧里；main 的「收消息、推进仿真、提交存档」发生在 worker 线程的循环里。两侧唯一的数据通道是 `ccineud-proto` 定义消息的编码字节——本库只搬运，不解释内容、不持有共享状态。这样 web 上 main 可以直接跑在 Web Worker 自己的 wasm 实例里，原生上也可以用同一个线程布局（render 在窗口线程，main 在后台线程）；core 的单步开销见 `progress.md` 的性能数字。存档 I/O 线程属于 main 侧：它把 main 提交的请求按序做完，再把结果交回 main 的队列。
+线程模型：render 的「取输入、收消息、绘制」发生在窗口线程的同一帧里；main 的「收消息、推进仿真、提交存档」发生在 worker 线程的循环里。两侧唯一的数据通道是 `ccineud-common` 定义消息的编码字节——本库只搬运，不解释内容、不持有共享状态。这样 web 上 main 可以直接跑在 Web Worker 自己的 wasm 实例里，原生上也可以用同一个线程布局（render 在窗口线程，main 在后台线程）；core 的单步开销见 `progress.md` 的性能数字。存档 I/O 线程属于 main 侧：它把 main 提交的请求按序做完，再把结果交回 main 的队列。
 
 ## 分层
 
@@ -44,7 +44,7 @@
 flowchart TB
     render["ccineud-render<br/>页面、输入解释、合批"] --> rapi["ccineud-lib render 部分<br/>Platform / FrameCtx / window·gfx·text·input·audio"]
     main["ccineud-main<br/>游戏逻辑、推进仿真、存档"] --> mapi["ccineud-lib main 部分<br/>MainLoop / MainCtx / storage"]
-    render <-->|"ccineud-proto 消息（本库只搬字节）"| main
+    render <-->|"ccineud-common 消息（本库只搬字节）"| main
     rapi --> rsvc["render 侧服务<br/>window / gfx / text / input / audio"]
     mapi --> msvc["main 侧服务<br/>storage / 消息通道"]
     rsvc --> native["backend/native<br/>winit + GL + cpal"]
@@ -57,7 +57,7 @@ flowchart TB
     msvc --> null
 ```
 
-依赖方向：`runtime` 依赖各服务的类型；`backend/*` 实现它们；`window`、`gfx`、`input`、`audio`、`storage` 只依赖标准库与彼此的数据类型；`text` 建在 `gfx` 之上，`gfx` 不依赖 `text`，后端也不需要知道文字的存在。`ccineud-lib` 不依赖 `ccineud-core`、`ccineud-main`、`ccineud-render` 与 `ccineud-proto`：消息通道只搬不透明字节，编解码由 `ccineud-proto` 负责，两侧各自依赖它。render 依赖 lib 与 proto，main 依赖 lib、proto 与 core，main 与 render 互不依赖。`backend/web` 的 Rust 部分只做 ABI 与编解码，真正的平台代码在 TypeScript。
+依赖方向：`runtime` 依赖各服务的类型；`backend/*` 实现它们；`window`、`gfx`、`input`、`audio`、`storage` 只依赖标准库与彼此的数据类型；`text` 建在 `gfx` 之上，`gfx` 不依赖 `text`，后端也不需要知道文字的存在。`ccineud-lib` 不依赖 `ccineud-core`、`ccineud-main`、`ccineud-render` 与 `ccineud-common`：消息通道只搬不透明字节，编解码由 `ccineud-common` 负责，两侧各自依赖它。render 依赖 lib 与 common，main 依赖 lib、common 与 core，main 与 render 互不依赖。`backend/web` 的 Rust 部分只做 ABI 与编解码，真正的平台代码在 TypeScript。
 
 ## 术语映射
 
@@ -69,7 +69,7 @@ flowchart TB
 | main 循环回调 | `MainHandler::step(&mut self, ctx: &mut MainCtx<'_>) -> Flow` |
 | render 一帧的上下文 | `FrameCtx`：输入事件、来自 main 的消息、`time`、`dt` 与各服务 |
 | main 一 tick 的上下文 | `MainCtx`：来自 render 的消息、存档完成事件、`time`、`dt` 与 `Storage` |
-| 消息通道 | `Outbox` / `Inbox`：只搬不透明字节，编解码在 `ccineud-proto` |
+| 消息通道 | `Outbox` / `Inbox`：只搬不透明字节，编解码在 `ccineud-common` |
 | 窗口 | `Window` |
 | 渲染 | `Gfx` |
 | 文字渲染 | `Text`：字体、光栅化、图集、断行、绘制 |
@@ -158,10 +158,10 @@ struct MainCtx<'a> {
     outbox: &'a mut Outbox,        // 发往 render 的消息；tick 末按 push 顺序投递
 }
 
-struct Message(Vec<u8>);           // 一条 proto 消息的编码字节；本库不解释内容
+struct Message(Vec<u8>);           // 一条 `ccineud-common` 消息的编码字节；本库不解释内容
 ```
 
-平台事件不混进 `FrameCtx.messages`，存档完成事件也不混进 `Event`：`Event` 是平台输入（窗口、键盘、指针、IME），消息是两侧之间经 proto 交换的数据，存档是 main 自己发起的请求的回执。三者的交付时机相同：都在各自回调开始时取定、回调结束后清空，都没有回调。`Message` 只在本库内部搬运，main 与 render 用 `ccineud-proto` 的编解码把它变成各自的消息类型。
+平台事件不混进 `FrameCtx.messages`，存档完成事件也不混进 `Event`：`Event` 是平台输入（窗口、键盘、指针、IME），消息是两侧之间经 `ccineud-common` 交换的数据，存档是 main 自己发起的请求的回执。三者的交付时机相同：都在各自回调开始时取定、回调结束后清空，都没有回调。`Message` 只在本库内部搬运，main 与 render 用 `ccineud-common` 的编解码把它变成各自的消息类型。
 
 启动失败的处理：窗口或 GPU 上下文创建失败是致命的（`Error::Init`）；音频失败降级为静音，不阻止启动；`MainLoop::new` 只校验配置，`namespace` 非法（空、超长、含路径分隔符或 `.` / `..`）返回 `MainError::Init`；存档不可用（浏览器禁用存储、数据目录不可写）不阻止启动——提交照常被接受，错误从完成事件返回（见「存档」），`data_dir` 不可写时存档请求以 `Unavailable` 完成。`Config.audio = false` 直接得到静音后端。`Text` 随 `Platform` 创建，初始没有字体；render 在首帧通过 `load_font` 载入字体字节，然后用 `ctx.text.draw(ctx.gfx, …)` 绘制（`text` 与 `gfx` 是 `FrameCtx` 的两个独立字段，可以直接这样借用）。main 侧没有窗口、绘制与音频服务，它的 `MainLoop::spawn` 失败（线程或 Worker 起不来）返回 `MainError`。
 
@@ -210,7 +210,7 @@ main 每 tick:
 
 ### 消息通道
 
-两侧各有一个发送队列（`Outbox`）与接收队列（`Inbox`），由本库在构造时接好；消息是不透明字节（`Message`），内容由 `ccineud-proto` 编解码：
+两侧各有一个发送队列（`Outbox`）与接收队列（`Inbox`），由本库在构造时接好；消息是不透明字节（`Message`），内容由 `ccineud-common` 编解码：
 
 - `FrameCtx.messages` / `MainCtx.messages` 是本次回调要处理的入站消息，按对方 push 的顺序排列；回调结束后清空，本帧 / 本 tick 不会再看到新消息。
 - `ctx.outbox.push(msg)` 入队，本库在回调结束时按 push 顺序一次性投递；投递期间对方新 push 的消息排在下一批。
@@ -662,7 +662,7 @@ enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
 | 快照与场景数据的绘制组织（图元、LOD、缓存） | ✅ | 只产出快照与状态 | ❌ |
 | 仿真推进、游戏规则、存档格式与迁移 | ❌ | ✅ | 只存字节 |
 | 声音合成、混音、解码、播放 | ✅ | 只发播放/停止消息 | 只输出 PCM |
-| 消息编解码 | `ccineud-proto` | `ccineud-proto` | 只搬运字节 |
+| 消息编解码 | `ccineud-common` | `ccineud-common` | 只搬运字节 |
 | 本地化、主题、无障碍 | ✅ | 提供文本与状态 | ❌ |
 
 **文字。** render 负责选择字体、提供字体字节（可子集化）、组织文本与样式、决定位置与 z 序；本库负责解析字体、光栅化字形、维护图集、断行、对齐与提交绘制。字体不经过平台字体 API：web 与原生用同一份纯 Rust 光栅器，字形位图一致。这样 render 不必带字体引擎与图集，文字也与其他绘制走同一条 GL 管线；代价是本库多一个字体光栅器依赖与图集管理，字体字节的来源（编译进二进制、宿主资源、下载）仍属于 render 的资源管理。main 不接触字体与文字。
@@ -675,7 +675,7 @@ enum StorageError { InvalidKey, Quota, Unavailable, Io(String) }
 
 ### 与 `implementations.md` 的关系
 
-本文的初稿按「main 在窗口线程里同时做仿真与绘制、界面由 main 自绘」写；`implementations.md` 后来把架构改成 B/S 式：`ccineud-main`（worker）与 `ccineud-render`（窗口线程）分离，经 `ccineud-proto` 通信，main 不直接调用渲染、输入与声音。本文据此改写，原来的「界面渲染」一节已被 `implementations.md` 删除，不再作为对照。
+本文的初稿按「main 在窗口线程里同时做仿真与绘制、界面由 main 自绘」写；`implementations.md` 后来把架构改成 B/S 式：`ccineud-main`（worker）与 `ccineud-render`（窗口线程）分离，经 `ccineud-common` 通信，main 不直接调用渲染、输入与声音。本文据此改写，原来的「界面渲染」一节已被 `implementations.md` 删除，不再作为对照。
 
 | 初稿的说法 | 现在 |
 |:--|:--|
@@ -782,7 +782,7 @@ impl Headless {
 
 架构层面必须守住的不变量（都可测试）：
 
-- **依赖边界**：`ccineud-lib` 不依赖 `ccineud-core`、`ccineud-main`、`ccineud-render` 与 `ccineud-proto`；公开 API 不出现平台类型；两侧只经公开 API 使用本库，render 与 main 互不依赖。
+- **依赖边界**：`ccineud-lib` 不依赖 `ccineud-core`、`ccineud-main`、`ccineud-render` 与 `ccineud-common`；公开 API 不出现平台类型；两侧只经公开 API 使用本库，render 与 main 互不依赖。
 - **API 面**：公开类型里没有控件、界面布局、对话框、菜单、文件选择器；文字只有 `Text` / `TextStyle` / `TextRun` / `TextLayout` 这类渲染原语（排版查询是只读的），没有输入框、编辑、选区与控件焦点；`FrameHandler` 与 `MainHandler` 各只有一个方法；main 侧没有 `Gfx` / `Text` / `Window` / `Audio`。
 - **无生命周期**：除 `FrameHandler::frame` 与 `MainHandler::step` 外没有回调；输入事件只经 `FrameCtx.events`、消息只经 `FrameCtx.messages` / `MainCtx.messages`、存档完成只经 `MainCtx.storage_events` 拉取，都在回调后清空；没有 start/stop/resume/pause 事件。
 - **帧与 tick**：`begin_frame` 与 `end_frame` 配对；`draw` 只在帧内；一帧最多一次默认目标且必须是最后一次；同一帧不得采样正在渲染的目标；离屏目标尺寸等于目标纹理尺寸且其 `TextureDesc.target = true`；默认目标的 `clear` 必须是 `Some`；使用深度测试的默认目标 pass 必须给 `clear_depth`。

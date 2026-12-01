@@ -16,7 +16,7 @@
 - **没有电气计算。** 不做潮流、不做连通性、不推断开关后果；渲染只画 main 给的数，画不出来就不画（值为 0 或无意义时显示占位）。
 - **内容由数据定义。** 元件/线路/站址/地图物的种类、参数 schema、符号与地图外观、度量单位、告警文本键都来自 `RegistryMeta`；render 里没有元件类型枚举，也没有「按类型选图」的代码。新增内容只要注册表里有数据，render 自动能画、能填表、能命中。
 - **不阻塞等待 main。** 所有命令异步：本地先给即时反馈（预览、悬停、临时的开关外观），等 main 的模型增量与快照回来再校正；不等待同步回执，也不假设回执在一帧内到达。
-- **只经 `ccineud-proto` 通信。** 不共享内存、不读 main 的状态、不反向调用 main 的函数；消息在帧首成批取用（`FrameCtx.messages`），帧末由 `Outbox` 投递。
+- **只经 `ccineud-common` 通信。** 只用它的 `proto` 消息与 `registry` 类型，不启用 `content` feature（内容由 main 构造并下发）；不共享内存、不读 main 的状态、不反向调用 main 的函数；消息在帧首成批取用（`FrameCtx.messages`），帧末由 `Outbox` 投递。
 - **只使用 `ccineud-lib` 的 render 部分。** `Platform`、`FrameCtx`、`Window`、`Gfx`、`Text`、`Audio`、`Event`；存档只发命令给 main，不碰 `Storage`。
 - **平台资源自带。** 字体字节经 `include_bytes!` 编译进去（或由 `assets` 模块提供子集），程序化纹理与图元模板在启动时生成；符号与地图外观本身是注册表数据，不是硬编码资源。没有运行时文件、网络与平台字体。
 - **不 panic。** 协议错误、失效的对象编号、缺失资源都走占位与错误页；OOM 与上下文丢失按 lib 的错误路径处理。
@@ -49,12 +49,12 @@ flowchart TB
     app --> input["input<br/>事件、命中、工具、手势"]
     app --> audio["audio<br/>合成与混音"]
     app --> theme["theme<br/>配色、字体、字号"]
-    client --> proto["ccineud-proto"]
+    client --> common["ccineud-common"]
     input --> view
     input --> ui
 ```
 
-依赖方向：`theme`、`symbols`、`scene2d`、`text` 是底座；`view` 依赖它们与 `client` 的镜像；`ui` 依赖控件与主题；`input` 依赖 `view`/`ui` 的命中接口；`app` 组装全部；`client` 只依赖 `proto`。
+依赖方向：`theme`、`symbols`、`scene2d`、`text` 是底座；`view` 依赖它们与 `client` 的镜像；`ui` 依赖控件与主题；`input` 依赖 `view`/`ui` 的命中接口；`app` 组装全部；`client` 只依赖 `ccineud-common` 的 `proto`/`registry`（不启用 `content` feature）。
 
 ### 模块清单
 
@@ -595,7 +595,7 @@ struct UiBlob {
 
 架构层面必须守住的不变量（都可测试）：
 
-- **领域边界**：render 不做电气判定、不推进时间、不写存档；只经 `ccineud-proto` 与 main 通信；不引用 `ccineud-core`；不使用 `ccineud-lib` 的 `Storage`。
+- **领域边界**：render 不做电气判定、不推进时间、不写存档；只经 `ccineud-common` 与 main 通信；不引用 `ccineud-core`；不使用 `ccineud-lib` 的 `Storage`。
 - **镜像一致性**：增量只在版本连续时应用；`WorldFull` 后镜像与表、快照严格对齐；编号在本次运行内不复用，旧编号不会命中新对象；读档后镜像与编号索引整体重建。
 - **表与快照**：行数对齐、版本匹配；越界取值返回 `None`；单位与格式由 `RegistryMeta` 的度量定义决定。
 - **内容边界**：render 里没有元件/地块/建筑的种类枚举，符号、地图外观、参数表单、面板条目、度量格式都由注册表驱动；未知 `ProtoId`/`SymbolId`/`MetricId` 用占位并记一次日志，不 panic。
