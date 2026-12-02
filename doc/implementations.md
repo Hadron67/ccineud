@@ -5,7 +5,7 @@
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>` 与带空闲链的槽位容器 `Slab<T>`（含 `Entry`）。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker
+- `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker；实现 `MainHandler` 的组合根是 `Game`，一局游戏由 `GameSession`（世界 + 注册表 + 会话配置）表示，主菜单没有世界
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（原型、材质、符号、度量、规则、表达式与原语数据）的数据结构，纯函数的地图生成与放置谓词求值（`mapgen`）和线路几何（`line_geometry`），以及首版内容包：构造注册表（元件/线路/站址/地图物原型，材质与地图预设，符号与地图外观，度量、告警规则、数据表与预设、开局场景）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
@@ -33,7 +33,7 @@ flowchart
 
 ### 内容与注册表
 
-游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块在启动时构造为一份不可变的 `Registry`（带 schema 版本与内容哈希）：
+游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块经 `ContentSource` 在启动时构造为一份不可变的 `Registry`（带 schema 版本与内容哈希），由 `Game` 校验；进入游戏后注册表由 `GameSession` 独占，退出到主菜单时移回 `Game`：
 
 - 消息、线格式对象与注册表的数据结构定义在 `ccineud-common` 的 `proto`/`registry` 模块；main 依赖它并在启动时构造注册表（启用 `content` feature），render 只依赖 `proto`/`registry`、不启用 `content`（从 `RegistryMeta` 拿表现子集）。
 - 原型用「原语子图 + 参数/状态表达式」描述电气行为：电气原语来自 `ccineud-core` 的内置变体，结构原语（内部网络、端口、抽头、地）由 main 解释；main 负责把原型 × 维度编译成构建计划并装配。

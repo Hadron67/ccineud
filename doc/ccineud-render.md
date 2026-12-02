@@ -105,12 +105,15 @@ flowchart TB
 ### 会话生命周期
 
 ```rust
-enum Session { Boot, WaitWelcome, Menu, Running, Failed, Error(ErrorKind) }
+enum Session { Boot, WaitWelcome, Menu, Loading, Running, Failed, Error(ErrorKind) }
 enum ErrorKind { ProtocolMismatch, MainExited, SaveFailed, GfxLost }
 ```
 
-- 首帧：`Platform::run` 进入 `frame`，render 发 `Ready`，载入字体与程序化纹理，画加载页；收到 `Welcome` 与 `RegistryMeta` 后进入 `Menu`，等 `WorldFull + Table + Snapshot` 到齐才允许开始交互（此前画加载进度，由 `Busy` 驱动）。菜单里的「新建世界」发 `SessionCmd::NewWorld`，读档发 `StorageCmd::Load`。
-- `RegistryMeta` 的 `schema` 与 render 自身的解码实现不相容时进入错误页（`content` 只透传：内容由 main 构造并校验，render 不独立持有内容）。
+- 首帧：`Platform::run` 进入 `frame`，render 发 `Ready`，载入字体与程序化纹理，画加载页；收到 `Welcome` 与 `RegistryMeta` 后进入 `Menu`。主菜单没有世界：镜像为空，`WorldFull/Table/Snapshot` 不应出现，菜单交互（存档列表、新建世界、设置）立即可用。
+- 开始游戏：主菜单的「新建世界」发 `SessionCmd::NewWorld`，读档发 `StorageCmd::Load`；两者都进入 `Loading`，等 `WorldFull + Table + Snapshot` 到齐（读档还有 `RestoreUi`）才进入 `Running`。加载进度由 `Busy` 驱动。
+- `RegistryMeta` 可以在 `Menu` 中重发（main 内容刷新）：整体替换 `Mirror.registry` 并重建菜单的注册表派生数据；`Running` 中收到视为协议错误。`schema` 与 render 自身的解码实现不相容时进入错误页（`content` 只透传：内容由 main 构造并校验，render 不独立持有内容）。
+- 退出到主菜单：游戏中菜单发 `SessionCmd::BackToMenu`；main 先写退出存档、销毁会话，再发 `SessionState::Menu`。render 收到后清空镜像、表、快照与地形缓存，回到 `Menu`；退出存档失败只提示，不阻止回主菜单。
+- `Quit`/`Exit` 只在主菜单提供；游戏中不直接退出程序。
 - `SessionState::CoreInvalid` 不切换 `Session`：它只置一个状态标志并显示「结构未提交」横幅，编辑与退出照常；下一次 `SessionState::Running` 清除它。
 - main 退出或消息通道断开：显示错误页并提供「返回主菜单」（会重启会话，首版只能刷新页面/重开进程，视平台而定）。
 - 协议错误：`Fatal` 消息或解码失败达到阈值时进入 `Error(ProtocolMismatch)`，不再发命令，只显示版本信息。
@@ -443,7 +446,8 @@ enum Tool {
 | `Ctrl+Z` / `Ctrl+Y` | 撤销/重做 |
 | `G` | 网格吸附 |
 | `F` | 适应选中/全图 |
-| `Ctrl+S` / `Ctrl+O` | 存档/读档对话框 |
+| `Ctrl+S` | 游戏中存档对话框 |
+| `Ctrl+O` | 主菜单读档对话框 |
 | `Ctrl+Shift+S` | 另存 |
 | `Shift+Tab` | 反向遍历焦点（焦点在面板内时优先面板） |
 | `?` | 快捷键表 |
@@ -454,7 +458,7 @@ enum Tool {
 
 ### 页面与覆盖层
 
-- `Page::{Boot, Menu, Game, Error}` 是整页；`Game` 内叠加层：设置、存档/读档、统计、术语表、教学卡、确认框、二级菜单。
+- `Page::{Boot, Menu, Game, Error}` 是整页；主菜单提供新世界、打开存档、删除存档、设置与退出；`Game` 内叠加层只有设置、存档、统计、术语表、教学卡、确认框与「退出到主菜单」，不提供新建/读档。
 - 叠加层是模态或非模态：模态置灰背景并独占输入；非模态（统计、术语表）可移动、不挡住主要操作。
 - 页面栈：`Vec<Layer>`，每层有 `id`、`opaque`、`dismiss_on_esc`；焦点在栈顶模态。
 
@@ -472,7 +476,7 @@ enum Tool {
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- 顶栏数据来自 `SimStatus` 与 `Stats`；流速按钮直接发 `SetSpeed`/`SetPaused`。菜单里有沙盒设置（负荷水平、目标清单、术语表、快捷键表）与存档入口；新建世界对话框收集地图、开局、负荷水平与起始时刻，把起始时刻换算成 0..86400 秒后编码成 `SessionCmd::NewWorld { map, start, load_level, start_of_day }`。
+- 顶栏数据来自 `SimStatus` 与 `Stats`；流速按钮直接发 `SetSpeed`/`SetPaused`。游戏内菜单有沙盒设置（负荷水平、目标清单、术语表、快捷键表）、存档入口与「退出到主菜单」；新建世界与打开存档属于主菜单。新建世界对话框收集地图、开局、负荷水平与起始时刻，把起始时刻换算成 0..86400 秒后编码成 `SessionCmd::NewWorld { map, start, load_level, start_of_day }`；主菜单打开存档发 `StorageCmd::Load`。
 - 左侧建造面板按视图切换内容：地图列出来自注册表的站址、线路与带地图占地的原型，单线图列出站内元件原型；分组与顺序由 `RegistryMeta` 里的角色、标签与 `panel_group` 决定，图标来自 `symbols`。没有硬编码的「母线/开关/变压器」清单。
 - 右侧检查器按选择显示：单对象显示原型参数、状态槽、度量与可执行操作；多选显示批量操作（改参数、删除、成组）。表单由原型的 `params` 与 `states` 生成（见「表单」）。
 - 底部日志与告警：告警按级别与时间，点击定位；日志是 main 推来的事件条目（操作、编辑、诊断）。界面事件也由 main 记录，保证存档与回放一致，render 不维护自己的日志。
@@ -543,8 +547,8 @@ lib 只提供 PCM 输出，render 自带合成器：
 ### 消息处理
 
 - 帧首把 `FrameCtx.messages` 按顺序解码：`Welcome/RegistryMeta/SessionState/WorldFull/WorldDelta/Table/Snapshot/SimStatus/Terrain/Diag/Alarms/Stats/History/Log/Objectives/Storage/RestoreUi/Busy/Ack/Fatal`。新 `Table` 必须先于使用它的 `Snapshot` 到达；旧表期间快照照常（见「显示表与快照」）。`Diag` 直接并入事件日志（渲染不重复判定），可见的告警由 `Alarms` 维护。
-- `RegistryMeta` 只带表现子集（原型、材质、**地图预设与图层**、符号、度量、单位、标签、规则文本键）；电气构建计划与表达式不进入消息。注册表到达后三角化全部符号与材质外观，之后的镜像、放置预览与表都按 `ProtoId`/`MetricId`/`MapPresetId` 解释。
-- 启动顺序：`Ready` 之后立刻发 `LoadSettings`，拿到 `SettingsResult` 再应用 UI 缩放、音量与键位；世界消息可能先在队列里，先缓存、不动界面，等设置在 `Menu` 画出来之后一起生效。
+- `RegistryMeta` 只带表现子集（原型、材质、**地图预设与图层**、符号、度量、单位、标签、规则文本键）；电气构建计划与表达式不进入消息。注册表到达后三角化全部符号与材质外观，之后的镜像、放置预览与表都按 `ProtoId`/`MetricId`/`MapPresetId` 解释。`Menu` 中收到新的 `RegistryMeta` 时整体替换并重建菜单内容；`Running` 中收到按协议错误处理。
+- 启动顺序：`Ready` 之后立刻发 `LoadSettings`，拿到 `SettingsResult` 再应用 UI 缩放、音量与键位。主菜单没有世界消息；`NewWorld`/`Load` 后的世界消息在 `Loading` 中缓存，等 `WorldFull + Table + Snapshot`（读档还有 `RestoreUi`）到齐再切到 `Running`。
 - 解码失败：计一次协议错误；连续 3 次或单帧超阈值 → 错误页。
 - `WorldFull` 触发镜像整体替换、编号索引重建、派生缓存全清、地形缓存保留（种子不变时复用）、选择按编号重新校验（读档后编号全部换新，等于清空）。
 - `Snapshot` 只写 `Values` 缓冲，不做布局工作；视图在构建时读值。
@@ -587,8 +591,9 @@ struct UiBlob {
 ```
 
 - `UiBlob` 不存选择：`ObjId` 只在运行时有效，读档后重新发号，恢复旧编号没有意义；`RestoreUi` 之后选择为空。单体与站框的本地展开集合也不进 `UiBlob`，读档清空。
-- 设置同步发 `SaveUi(blob)`：进入世界、存档、退出前各发一次，平时节流到最多每 2 s 一次；main 把它写进 `settings` 键。main 自己的设置项（上次流速、上次地图预设）由 main 写进同一个键，不在 `UiBlob` 里。
-- 存档发 `StorageCmd::Save { slot, ui_blob }`，把 UI 状态与 main 的内容一起存；读档成功后 main 回 `RestoreUi(blob)`，render 恢复相机与面板。
+- 设置同步发 `SaveUi(blob)`：进入世界、存档、退出到主菜单前各发一次，平时节流到最多每 2 s 一次；main 把它写进 `settings` 键。main 自己的设置项（上次流速、上次地图预设、默认仿真配置）由 main 写进同一个键，不在 `UiBlob` 里。
+- 存档发 `StorageCmd::Save { slot, ui_blob }`（仅 `Running`），把 UI 状态与 main 的内容一起存；主菜单读档成功后 main 回 `RestoreUi(blob)`，render 恢复相机与面板。
+- 退出到主菜单：先发一次 `SaveUi`，再发 `SessionCmd::BackToMenu`；main 负责写退出存档并销毁会话，render 收到 `SessionState::Menu` 后清空镜像。
 - 没有独立的渲染侧文件；所有持久化都经 main 的 `Storage`。
 
 ## 性能
@@ -652,7 +657,7 @@ struct UiBlob {
 
 - 两个主视图（地图、单线图）与视图切换、相机、LOD、折叠。
 - 注册表消费：原型/材质/符号/度量/规则的表现子集解码、符号与地图外观三角化、表单与面板按 schema 生成。
-- 建造面板、检查器（schema 表单）、告警列表与事件日志、顶栏、统计面板（基础曲线）、设置、存档/读档对话框、术语表、教学卡。
+- 建造面板、检查器（schema 表单）、告警列表与事件日志、顶栏、统计面板（基础曲线）、设置、主菜单的读档对话框、游戏内的存档对话框、术语表、教学卡。
 - 地图的放置/移动/删除/旋转站址、画线、放置带地图占地的元件与地图物；生成装饰物只读地形数据，拆房与铺地发 `SetMapEdit`；单线图的放置/移动/删除/旋转元件、拉导线、画站间线路、分合开关、调分接头、机组操作、切换电压/潮流/负载率叠加。所有放置都按原型与预设进行，没有按类型的工具。
 - 选择同步、告警定位、撤销/重做的界面入口、快捷键、网格吸附、框选与复制粘贴（经 main 的命令）。
 - 声音（基础事件音与环境底噪）、深浅两套主题、色盲配色、UI 缩放。

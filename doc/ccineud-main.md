@@ -31,7 +31,7 @@
 | 单 tick 预算 | ≤ 8 ms | 用户操作到可见反馈的延迟上限（含消息编解码）；其中仿真刻子预算 ≤ 6 ms |
 | 世界规模 | 数百站址、数千元件、数千负荷 | 与首版验收场景一致 |
 | 快照尺寸 | 数万–数十万行 × 4 B | 显示表行数 = 显示对象 × 声明量；10 Hz 出帧 |
-| 存档 | 单文件数 MB 量级 | `GameWorld` 直接编码：core 世界 + 模型 + 绑定表 + 会话 + 渲染 UI blob |
+| 存档 | 单文件数 MB 量级 | `GameSession` 直接编码：core 世界 + 模型 + 绑定表 + 运行状态 + 会话配置 + 渲染 UI blob |
 
 主循环与仿真的时间都由 main 决定：core 的 `t` 是仿真时间，`MainCtx.time` / `dt` 是墙钟；main 用墙钟决定「本 tick 该推进几个仿真刻」，见「仿真与时序」。
 
@@ -65,10 +65,11 @@
 
 ```mermaid
 flowchart TB
-    runtime["runtime<br/>MainHandler、会话状态机、消息分发"] --> edit["edit<br/>命令批、校验、撤销"]
+    runtime["runtime<br/>Game、模式状态机、消息分发"] --> edit["edit<br/>命令批、校验、撤销"]
     runtime --> sim["sim<br/>时钟、推进、注入刷新、显示表、统计"]
-    runtime --> store["store<br/>存档、设置、GameWorld 字节流"]
-    runtime --> game["game<br/>GameWorld 状态根、存档转换"]
+    runtime --> session["session<br/>GameSession、GameMode、ContentSource、GameConfig"]
+    runtime --> store["store<br/>存档、设置、GameSession 字节流"]
+    session --> game["game<br/>GameWorld 状态根"]
     edit --> model["model<br/>WorldModel：地图、站址、元件、线路、端口、导线"]
     edit --> assemble["assemble<br/>装配、增量维护、绑定表"]
     edit --> game
@@ -83,11 +84,13 @@ flowchart TB
     assemble --> core["ccineud-core::World"]
     prim --> core
     runtime --> common["ccineud-common<br/>proto 消息 · registry 注册表结构 · content 内容包"]
+    session --> registry
+    store --> session
     store --> game
     store --> lib["ccineud-lib<br/>MainLoop / MainCtx / Storage"]
 ```
 
-依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`/`assemble`/`sim` 并定义状态根 `GameWorld`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `game`（`GameWorld` 编码入口）、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由 main 在启动时调用 `content::build()`；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、材质规则、地图物生成与放置谓词求值）与 `line_geometry`（挂点解析、路由骨架、线路端点、折线与长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
+依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`/`assemble`/`sim` 并定义状态根 `GameWorld`；`session` 在 `game` 之上加 `Registry`、`SessionConfig`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `session`/`game`、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()`，`Game` 负责加载、校验与刷新；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、材质规则、地图物生成与放置谓词求值）与 `line_geometry`（挂点解析、路由骨架、线路端点、折线与长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
 
 ### 模块清单
 
@@ -113,20 +116,26 @@ flowchart TB
 | `sim` | 时钟与流速、推进、注入刷新、显示表、告警、统计、历史 |
 | `sim/scene` | 显示表与快照抽取（度量访问器） |
 | `edit` | 命令批、校验、提交、撤销栈 |
-| `game` | `GameWorld` 状态根、`to_bytes` / `from_bytes` 存档转换 |
-| `store` | 存档入口、槽位、设置、读档流程 |
-| `runtime` | `MainHandler`、会话状态机、消息路由、出站队列 |
+| `game` | `GameWorld` 状态根 |
+| `session` | `GameSession`、`SessionConfig`、`GameMode`、`GameConfig`、`ContentSource` 与会话生命周期 |
+| `store` | 存档入口、槽位、设置、`GameSession` 编解码与读档流程 |
+| `runtime` | `Game`（`MainHandler`）、模式状态机、消息路由、出站队列 |
 | `common` | `ccineud-common` 的再导出、注册表适配、`mapgen`/`line_geometry` 的再导出与 `ObjId` ↔ 句柄转换（消息与注册表类型定义在 `ccineud-common`） |
 
 ## 术语映射
 
 | 概念 | 代码 |
 |:--|:--|
-| 状态根 | `GameWorld`：`WorldModel` + `Simulator` + `Session` + 渲染 UI blob；存档就是它的直接编码 |
+| 游戏实例（组合根） | `Game`：实现 `MainHandler`；持有内容来源、`GameConfig`、编号高水位、协议状态与当前 `GameMode`；不直接持有世界 |
+| 游戏模式 | `GameMode`：`Boot { registry }` / `Menu { registry }` / `Playing { session, slot }` / `Fatal` |
+| 游戏会话 | `GameSession`：一次「开局/读档 → 退出到主菜单」的生命周期；持有世界、注册表与会话配置 |
+| 状态根 | `GameWorld`：`WorldModel` + `Simulator` + `RunState` + 渲染 UI blob；是存档的主体 |
 | 世界模型（内容） | `WorldModel`：地图、站址、元件、线路、地图物、引脚、导线、显示分组与模型版本 |
-| 会话（时钟与运行状态） | `Session`：仿真时间、流速、暂停、统计、告警、撤销栈；由 `GameWorld` 持有 |
-| 仿真器 | `Simulator`：持有一份 `core::World`、装配映射、绑定表与 `SimConfig`；由 `GameWorld` 持有 |
-| 注册表 | `Registry`：原型、材质、度量、单位、标签、数据表、规则；不可变，带内容哈希 |
+| 运行状态（时钟与运行） | `RunState`：仿真时间、流速、暂停、统计、告警、撤销栈；由 `GameWorld` 持有 |
+| 会话配置 | `SessionConfig`：`SimConfig` 等随存档保存的解释参数；由 `GameSession` 持有 |
+| 游戏配置 | `GameConfig`：默认仿真配置与上次流速/地图等；从 `settings` 刷新，不进存档；由 `Game` 持有 |
+| 仿真器 | `Simulator`：持有一份 `core::World`、装配映射与绑定表；由 `GameWorld` 持有 |
+| 注册表 | `Registry`：原型、材质、度量、单位、标签、数据表、规则；不可变，带内容哈希；`Menu` 时由 `Game` 持有，`Playing` 时移入 `GameSession` |
 | 原型 | `Proto`：一种元件/线路/站址/地图物的数据定义；`ProtoId` 是它的稠密下标 |
 | 预设 | `Preset`：原型的参数默认值集合（如「220 kV 户外」「Dyn11」） |
 | 维度 | `Dims`：原型声明的结构维度（导体数、相数……）的取值 |
@@ -161,7 +170,7 @@ flowchart TB
 | 命令 | `EditCmd`：建造/接线/参数/改名等进入撤销栈的编辑 |
 | 运行操作 | `RuntimeOp`：状态槽、流速等不进撤销栈的操作 |
 | 诊断 | `Diag`（core 的 `Diagnostic` 映射）与 `Alarm`（main 按规则判定） |
-| 会话状态 | `SessionState`：引导、菜单、运行、错误 |
+| 会话状态（线协议） | `SessionState`：引导、菜单、运行、错误；由 `GameMode` 与 `RunState` 派生 |
 
 ## 世界模型
 
@@ -194,7 +203,7 @@ struct Slot<T> { obj: ObjId, value: T }      // `Slab` 槽位里的载荷：对�
 ```
 
 - 分配优先复用空闲槽位（空闲链，后进先出），新对象带着 `WorldModel` 分配的 `ObjId` 一起作为 `Slot<T>` 写进 `Slab`；删除把整个槽位交还空闲链。`Slab` 自己不发号。
-- 句柄不带代数：槽位空时解引用被拒绝（越界或空槽都算「不存在」），槽位一旦被复用就无从分辨旧句柄。main 自己的规则是**删除对象时同步清掉模型里对它的全部句柄与引用**，撤销持有对象快照、异步存档持有 `GameWorld::to_bytes` 编出的字节，不靠句柄判活（见「撤销与重做」）。
+- 句柄不带代数：槽位空时解引用被拒绝（越界或空槽都算「不存在」），槽位一旦被复用就无从分辨旧句柄。main 自己的规则是**删除对象时同步清掉模型里对它的全部句柄与引用**，撤销持有对象快照、异步存档持有 `GameSession::to_bytes` 编出的字节，不靠句柄判活（见「撤销与重做」）。
 - 各对象的句柄都是 `Id<T>` 的别名：`SiteId = Id<Site>`、`ElementId = Id<Element>`、`LineId`、`PropId`、`PinId`、`WireId`、`BundleId`、`SubBoxId` 同理。竞技场按类型分开（站址、元件、线路、地图物、引脚、导线、显示分组、子框），每个是独立的 `Slab`，句柄类型互不通用。
 - 遍历一律按 `index` 升序（`Slab` 的迭代器天然如此）；需要「按内容排序」时用显式排序键（如 `(site, element)`），不用哈希。
 - 不提供跨竞技场的对象图；引用一律是句柄，解引用时只判越界/空槽并转成诊断或忽略。
@@ -209,7 +218,7 @@ enum ObjSlot { Site(SiteId), Line(LineId), Element(ElementId), Prop(PropId),
                Pin(PinId), Wire(WireId), Bundle(BundleId), SubBox(SubBoxId) }
 ```
 
-- **分配**：对象创建时从 `WorldModel.next_obj` 取号并 +1；计数器在 main 实例存续期间只增不减，新建世界与读档都不重置（进程刚起时从 0 开始）。删除不退号，撤销不换号；读档按固定顺序给读入的对象重新发号，并从当前实例的 `next_obj`（`from_bytes` 的 `id_base`）起算。一个编号在本实例内只属于一个逻辑对象：撤销恢复同一对象是唯一的重现，其余情况下编号永不落到另一个对象上，跨过读档的旧命令也只会解析失败。分配顺序只由模型决定（新建按创建顺序、读档按竞技场类型顺序 + 槽位升序）。
+- **分配**：对象创建时从会话的 `WorldModel.next_obj` 取号并 +1；`Game.ids` 是跨会话的高水位，进程刚起时为 0，新建世界与读档都以它为 `id_base`，会话销毁也不回退。删除不退号，撤销不换号；读档按固定顺序给读入的对象重新发号，结束后 `next_obj = id_base + 读入对象数`，并把 `Game.ids` 推到该值。一个编号在本实例内只属于一个逻辑对象：撤销恢复同一对象是唯一的重现，其余情况下编号永不落到另一个对象上，跨过读档/跨会话的旧命令也只会解析失败。分配顺序只由模型决定（新建按创建顺序、读档按竞技场类型顺序 + 槽位升序）。
 - **存址**：每个占用槽位记住自己对象的 `ObjId`（槽位载荷 `Slot.obj`），`WorldModel.objects` 是 `ObjId → ObjSlot` 的反查索引。两者都只服务消息边界、都是运行期状态：不存进存档，读档时随发号一起重建。
 - **边界**：出站消息（`WorldFull` / `WorldDelta` / `Table` 的 `Subject` / `Ack` / `Diag` / `Alarms` / `Log`）与入站命令（`EditCmd` / `RuntimeOp`）一律用 `ObjId` 指代对象；`runtime` 做 `ObjId ↔ 句柄` 的翻译，其余模块只见句柄。渲染侧同理：对外只认 `ObjId`，内部用自己竞技场的普通句柄（见 `ccineud-render.md`）。
 - **撤销保留编号**：撤销重建对象时沿用墓碑里的 `ObjId`，槽位空闲就写回原槽位、否则分配新槽位并重写模型内引用；渲染手里的编号与选择因此一直有效，不需要重同步。
@@ -235,7 +244,7 @@ struct WorldModel {
 }
 ```
 
-`WorldModel.version` 是**模型版本**而不是 core 提交版本：只要模型有改动就递增，消息里带它用于重同步与「显示表是否过期」的判定（见「消息协议」）。`finish_edits` 被拒时版本仍前进、增量照发，但 `Table` 延迟到下一次成功提交；失败语义见「提交与重建」。`GameWorld` 是包住 `WorldModel`、`Simulator`、`Session` 与 UI blob 的状态根，见「存档与设置」。
+`WorldModel.version` 是**模型版本**而不是 core 提交版本：只要模型有改动就递增，消息里带它用于重同步与「显示表是否过期」的判定（见「消息协议」）。`finish_edits` 被拒时版本仍前进、增量照发，但 `Table` 延迟到下一次成功提交；失败语义见「提交与重建」。`GameWorld` 是包住 `WorldModel`、`Simulator`、`RunState` 与 UI blob 的状态根，见「存档与设置」。
 
 ### 地块与地图
 
@@ -982,8 +991,8 @@ enum PartKey {
 ### 时钟与流速
 
 ```rust
-struct Session {
-    mode: Mode,                 // Sandbox（首版唯一）；后续加 Mission/Career
+struct RunState {               // 原 Session
+    mode: RunMode,              // Sandbox（首版唯一）；后续加 Mission/Career
     start_of_day: f64,          // 秒，0..86400；默认 06:00
     sim_time: f64,              // 自开局起的仿真秒数（core 的 t 之外的另一份记账）
     speed: u16,                 // 0/1/10/60/600
@@ -995,7 +1004,7 @@ struct Session {
     solver: SolverState,        // Ok | Failed(Diag) | CoreInvalid(Diag)
 }
 
-struct SimConfig {              // core::Config 在 main 侧的镜像，字段与 core 一一对应
+struct SimConfig {              // core::Config 在 main 侧的镜像；由 GameSession.config.sim 持有
     step_levels: Vec<f64>,      // [0.1, 0.05, 0.025, 0.0125]
     atol: f64, rtol: f64,
     max_iter: u32,
@@ -1195,7 +1204,7 @@ enum RuntimeOp {                    // proto 类型：对象引用一律是 ObjI
 
 - 开关、分接头、机组、投切都只是「写状态槽」：main 重算该元件计划的数值，调 `modify_element`，失效等级由 core 自动判定；随后按「隐式欧拉窗口」请求格式切换（只对数值突变的状态变化）。
 - 参数与状态分离不变：`SetParams` 是建造参数（进撤销栈），`SetState` 是运行设定（不进撤销栈）。
-- 流速与暂停只改 `Session`，不动网表；`SetLoadLevel` 写 `Session.load_level`，改的是全部负荷请求功率的全局缩放，下一批刷新时生效。
+- 流速与暂停只改 `RunState`，不动网表；`SetLoadLevel` 写 `RunState.load_level`，改的是全部负荷请求功率的全局缩放，下一批刷新时生效。
 - 运行操作不进撤销栈。
 
 ### 撤销栈的边界
@@ -1204,25 +1213,136 @@ enum RuntimeOp {                    // proto 类型：对象引用一律是 ObjI
 - 不进栈：状态槽（开关、分接头、机组出力/励磁、投切）、流速、暂停、选择、相机、面板。
 - 撤销不会倒回游戏时间，也不会恢复开关位置。
 
+## 组合根、模式与会话
+
+### `Game` 与 `GameMode`
+
+main 侧实现 lib `MainHandler` 的唯一类型叫 `Game`，它是整个 main crate 的组合根：从 `ContentSource` 取得注册表、从设置刷新 `GameConfig`、维护跨会话单调的编号高水位，并持有当前 `GameMode`。它不把注册表或配置作为构造参数接收，也不在 `Playing` 之外持有世界。
+
+```rust
+struct Game {
+    build: BuildInfo,                 // 协议版本、构建号，进 Welcome
+    content: Box<dyn ContentSource>,  // 唯一内容来源
+    config: GameConfig,               // 游戏级配置，从 settings 刷新
+    mode: GameMode,                   // 见下
+    ids: NextObj,                     // 跨会话单调的 ObjId 高水位
+    wire: WireState,                  // 序号、待 Ack、出站队列等协议状态
+    pending: PendingStorage,          // 已提交、尚未完成的存储请求
+}
+
+enum GameMode {
+    Boot { registry: Registry },                       // 已完成加载与校验，等握手
+    Menu { registry: Registry },                       // 主菜单：有注册表，没有世界
+    Playing { session: GameSession, slot: Option<SaveSlot> },
+    Fatal { error: BootError },
+}
+
+struct GameConfig {
+    default_sim: SimConfig,           // 新会话的默认仿真配置
+    last_speed: u16,                  // 上次流速，来自 settings
+    last_map: MapPresetId,            // 上次地图预设，来自 settings
+}
+```
+
+- `Game::new()` 使用内置内容与默认配置；`Game::with_env(GameEnv)` 供工具、测试与将来的外部内容包使用。两者都先 `ContentSource::load`、再调用 main 的启动校验；失败进入 `Fatal`，不 panic，也不进入菜单。
+- `GameMode` 的不变量：`Boot`/`Menu` 恰有注册表、没有会话；`Playing` 恰有一个会话、没有独立注册表；`Fatal` 两者都没有。退出到主菜单时注册表从会话移回 `Menu`，`ObjId` 高水位留在 `Game`，所以下一局不会复用上一局的编号。
+- `SessionState` 是线协议上的七值枚举，由 `GameMode` 与 `RunState` 派生：`Boot → Boot`、`Menu → Menu`、`Playing` 按 `RunState.solver` 与暂停状态给出 `Running/Paused/Failed/CoreInvalid`、`Fatal → Fatal`。
+
+### `ContentSource` 与内容刷新
+
+```rust
+trait ContentSource {
+    fn stamp(&self) -> ContentStamp;                    // schema + content 哈希，便宜且确定
+    fn load(&self) -> Result<Registry, ContentError>;   // 只产数据；语义校验由 main 做
+}
+struct ContentStamp { schema: u16, content: u64 }
+struct GameEnv {                  // 工具/测试/未来外部内容包的注入面
+    content: Box<dyn ContentSource>,
+    config: GameConfig,
+    build: BuildInfo,
+}
+```
+
+| 阶段 | 行为 |
+|:--|:--|
+| 启动 | `load` + `Registry::validate`；失败 `Fatal`。校验通过后注册表随 `GameMode::Boot` 持有 |
+| `Menu` | 每 tick 检查 `stamp()`（实现可节流）。变化时重新 `load + validate`；成功则替换菜单里的注册表并重发 `RegistryMeta`；失败 `Fatal` |
+| `Playing` | 不检查、不换注册表。内容在游戏中被外部改动时，退出到主菜单后按 `Menu` 规则刷新 |
+
+- `RegistryMeta` 不是「连接后只发一次」：启动发一次，之后只在 `Menu` 中注册表变化时重发；`Playing` 中永远不发。渲染把它当作整体替换，清空旧的注册表派生缓存；此时没有世界，所以不需要重建镜像。
+- `Welcome` 只带协议版本、会话号与构建号；schema/content 由 `RegistryMeta` 携带，避免内容刷新后 `Welcome` 里的标识过期。
+- 同一份 `RegistryMeta` 之后建立的世界，其 `WorldFull/Table/Snapshot` 必须来自同一注册表；每个 `GameSession` 建立时都检查这一点。
+
+### `GameSession` 与 `SessionConfig`
+
+```rust
+struct GameSession {
+    world: GameWorld,
+    registry: Registry,               // 本会话恒定；存档头的 schema/content 来源
+    config: SessionConfig,            // 本会话的 SimConfig 等
+}
+struct SessionConfig {
+    sim: SimConfig,
+}
+struct SessionParts {                 // 读档解码产物：注册表在成功后才移入会话
+    world: GameWorld,
+    config: SessionConfig,
+}
+struct GameWorld {
+    model: WorldModel,
+    sim: Simulator,
+    run: RunState,                    // 原 Session
+    ui_blob: Vec<u8>,
+}
+struct Simulator {                    // 不再持有 SimConfig
+    core: core::World,
+    assembly: Assembly,
+    binding: Binding,
+}
+```
+
+- 一个 `GameSession` 对应一次「主菜单开局/读档 → 退出回到主菜单」。`GameSession` 只在 `GameMode::Playing` 中存在；主菜单不保留世界，也不保留上一局会话。
+- 会话内 `registry` 不可变；`SessionConfig` 只在构造/读档时确定，产品路径不在运行期改它，只有 testkit 的显式注入会在当前会话上改 `SessionConfig`。运行期只通过命令与运行操作修改 `WorldModel`、`Simulator` 与 `RunState`。
+- `Playing { slot }` 记录会话绑定的存档槽：读档时为读入的槽，手动保存成功后更新为该槽，新游戏为 `None`。`slot` 不进存档；退出时写 `slot`，没有绑定则写 `save/auto`。
+- 世界、注册表与会话配置同生共死，从类型上保证「一个世界只被一份注册表解释」；建会话失败（新世界参数非法、读档失败）时注册表留在主菜单，当前状态完全不动。
+
+### 主菜单、进入游戏与退出
+
+- 启动：首个 tick 发 `Welcome`；收到 `Ready` 后发 `RegistryMeta`，随后进入 `Menu` 并发 `SessionState::Menu`。主菜单没有 `WorldFull/Table/Snapshot`；渲染收到 `SessionState::Menu` 时清空世界镜像。
+- 主菜单接受 `NewWorld` 与 `Load`，两者都会新建 `GameSession`：
+  - `NewWorld`：从 `GameConfig.default_sim` 派生 `SessionConfig`，`slot = None`，`id_base = Game.ids`；
+  - `Load`：先读档字节，用菜单里的注册表校验并解码出 `SessionParts`；成功后才把注册表移入新会话，`slot = Some(slot)`；
+  - 进入 `Playing` 后发 `WorldFull + Table + Snapshot`（读档再发 `RestoreUi`）。
+- `NewWorld` 与 `Load` 只在 `Menu` 接受；`Playing` 中发送按非法迁移拒绝，当前会话不变。要换游戏必须先 `BackToMenu`。
+- `BackToMenu` 只在 `Playing` 接受：先按当前会话编码并提交到绑定槽或 `save/auto`，然后销毁 `GameSession`、把注册表移回 `Menu`、发 `SessionState::Menu`。保存失败（`EditsPending`、存储错误）只记日志/诊断，仍然回主菜单，会话不保留。
+- `Quit` 只在 `Menu` 接受；`Playing` 中拒绝。游戏内只有「退出到主菜单」，程序退出是主菜单的动作。退出时已提交的写由存储层完成，未完成的读/列表丢弃。
+- 退出写档的完成事件在主菜单到达；`Game` 用 `PendingStorage` 继续对账，失败只记日志，不会把已经销毁的会话重新建出来。
+
 ## 存档与设置
 
 ### 存档内容
 
-存档就是 `GameWorld` 本身：`GameWorld::to_bytes(registry) -> Result<Vec<u8>, SaveError>` 把整个状态根直接编码成字节，`GameWorld::from_bytes(registry, bytes, id_base) -> Result<GameWorld, LoadError>` 把它解回一个新的 `GameWorld`。没有为存档另设镜像结构；字节流按 `GameWorld` 的组成与固定顺序写出，运行期字段在编码时跳过。
+存档由 `GameSession` 编码：`GameSession::to_bytes(&self) -> Result<Vec<u8>, SaveError>` 把世界、运行状态与会话配置一起写成字节；读档先按借用校验并解码出 `SessionParts`（世界 + 会话配置），成功后才把注册表移入新的 `GameSession`，失败时注册表仍留在主菜单手里。没有为存档另设镜像结构；注册表只写标识（schema/content），不写内容本身。
 
 ```rust
-struct GameWorld {                   // 状态根：存档 = 它的直接编码
+struct GameSession {
+    world: GameWorld,
+    registry: Registry,              // Menu 中由 Game 持有；进入 Playing 后移到这里
+    config: SessionConfig,
+}
+struct SessionConfig {
+    sim: SimConfig,
+}
+struct GameWorld {                   // 状态根：世界状态的主体
     model: WorldModel,               // 地图、站址、元件、线路、地图物、引脚、导线、显示分组与模型版本
-    sim: Simulator,                  // core::World、装配映射、绑定表、SimConfig
-    session: Session,                // 时钟、流速、暂停、负荷水平、目标状态
+    sim: Simulator,                  // core::World、装配映射、绑定表
+    run: RunState,                   // 时钟、流速、暂停、负荷水平、目标状态
     ui_blob: Vec<u8>,                // 渲染的 UI 状态，main 只存放与回发
 }
-
 struct Simulator {
     core: core::World,
     assembly: Assembly,              // 网络/部件读数索引、线路组与反查表；读档时从 Binding 重建
     binding: Binding,
-    config: SimConfig,
 }
 ```
 
@@ -1230,52 +1350,56 @@ struct Simulator {
 
 ```
 magic | version | proto | schema | content
-| WorldModel | Session | SimConfig | Binding | core_len + core_state
+| WorldModel | RunState | SessionConfig | Binding | core_len + core_state
 | ui_len + ui_blob | digest
 ```
 
 - **字段顺序固定。** 每段按声明顺序写，容器按槽位/索引升序写，不依赖哈希遍历；同一状态重复保存得到相同字节。`digest` 覆盖它之前的全部字节，用于防损坏。
-- **`WorldModel` 直接编码。** 每个竞技场按槽位顺序写占用标记与对象载荷（含元件解析后的挂点几何——读档不重新求值内容表达式）；`Slot.obj` 不写，`WorldModel.next_obj` 与 `WorldModel.objects` 也不写。读档时按「竞技场类型顺序 + 槽位升序」从 `id_base` 起重新发号，重建反查索引，结束后 `next_obj = id_base + 读入对象数`；`id_base` 由 runtime 传入当前实例的 `next_obj`，保证读档后不会重新使用本实例已经用过的编号。
-- **`Simulator` 直接编码。** `SimConfig` 按字段写；`Binding` 按 `UnitKey`、`NodeKey`、`PartKey` 的稳定顺序写；core 世界调 `sim.core.export_state()` 得到 `StateBlob`，整份写进 `core_state`，main 不翻译、不裁剪。
-- **`Session` 只写持久字段。** `mode`、`start_of_day`、`sim_time`、`speed`、`paused`、`load_level`、已完成的目标等写入；`wall_acc`、`achieved_speed`、`solver`、统计、告警、历史、撤销/重做栈都是运行期状态，不写，读档后按默认值重建。
+- **`WorldModel` 直接编码。** 每个竞技场按槽位顺序写占用标记与对象载荷（含元件解析后的挂点几何——读档不重新求值内容表达式）；`Slot.obj` 不写，`WorldModel.next_obj` 与 `WorldModel.objects` 也不写。读档时按「竞技场类型顺序 + 槽位升序」从 `id_base` 起重新发号，重建反查索引，结束后 `next_obj = id_base + 读入对象数`；`id_base` 由 `Game.ids` 传入当前实例的高水位，保证读档后不会重新使用本实例已经用过的编号。
+- **`Simulator` 只编码世界侧。** `Binding` 按 `UnitKey`、`NodeKey`、`PartKey` 的稳定顺序写；core 世界调 `sim.core.export_state()` 得到 `StateBlob`，整份写进 `core_state`，main 不翻译、不裁剪。`SimConfig` 从 `GameSession.config.sim` 单独写出，写在原来的位置。
+- **`RunState` 只写持久字段。** `mode`、`start_of_day`、`sim_time`、`speed`、`paused`、`load_level`、已完成的目标等写入；`wall_acc`、`achieved_speed`、`solver`、统计、告警、历史、撤销/重做栈都是运行期状态，不写，读档后按默认值重建。
 - **`ui_blob` 直接写。** 渲染编码、main 不解释；读档后原样回发。
-- **注册表标识在头部。** `schema` 与 `content` 由传入的注册表写入；读档时逐项与当前注册表比较，不符整体拒绝。原型以 `ProtoId` 直接编码：内容哈希不符时整档拒绝，所以同一份可接受的存档里 `ProtoId` 与原对象一一对应，不再另存原型键表。
+- **注册表标识在头部。** `schema` 与 `content` 由 `session.registry` 写入；读档时逐项与主菜单当前注册表比较，不符整体拒绝。原型以 `ProtoId` 直接编码：内容哈希不符时整档拒绝，所以同一份可接受的存档里 `ProtoId` 与原对象一一对应，不再另存原型键表。
 - **编号不进存档。** `ObjId` 只服务 main 与渲染之间的同步，读档后按「对象编号」一节的规则重新发号，再发 `WorldFull`。
-- **存档不含显示表、告警、历史与装配缓存。** 绑定表只保存推导结果对到 core 的句柄；网络、线路组（由模型重新识别）、显示表与反查表在 `from_bytes` 里由模型与绑定表重建。
+- **存档不含显示表、告警、历史与装配缓存。** 绑定表只保存推导结果对到 core 的句柄；网络、线路组（由模型重新识别）、显示表与反查表在读档时由模型与绑定表重建。
 
 ### 保存与还原
 
-- **保存**：先把本 tick 的编辑批提交完（`to_bytes` 要求没有待提交编辑，否则以 `EditsPending` 失败），再把渲染随 `StorageCmd::Save` 发来的 `ui_blob` 放进 `GameWorld.ui_blob`，调用 `to_bytes(registry)`。它内部调 `sim.core.export_state()`；网表含 `Dynamic` 时 core 返回诊断（首版装配不产生 `Dynamic`），`to_bytes` 把这条诊断当成存档失败上报，不写坏档。编码是同步的，大网下要几十毫秒：手动存档允许这一次卡顿；自动存档在墙钟节流下触发，见「槽位、设置与版本」。若 `solver = CoreInvalid`（上一次 `finish_edits` 被拒），`export_state` 返回 `EditsPending`，本次存档直接失败并提示先修复结构。
-- **还原**：`from_bytes` 在内部先还原 core 世界：用解码出的 `SimConfig` 调 `core::World::restore(config, core_state)`，在空 World 上装入 blob 里的网表、事件表与状态，并用传入配置做摘要校验；失败时整体不生效，返回诊断。它内部要对这份网表做一次编译，所以 `layout()`、`snapshot()` 与后续推进立即可用；编译产物只是缓存，状态仍以 blob 为准。这是 main 对 core 唯一新增的存档侧接口（见「与其它 crate 的接口要求」）。
+- **保存**：先把本 tick 的编辑批提交完（`to_bytes` 要求没有待提交编辑，否则以 `EditsPending` 失败），再把渲染随 `StorageCmd::Save` 发来的 `ui_blob` 放进 `GameWorld.ui_blob`，调用 `session.to_bytes()`。它内部调 `sim.core.export_state()`；网表含 `Dynamic` 时 core 返回诊断（首版装配不产生 `Dynamic`），`to_bytes` 把这条诊断当成存档失败上报，不写坏档。编码是同步的，大网下要几十毫秒：手动存档与退出存档允许这一次卡顿；自动存档在墙钟节流下触发，见「槽位、设置与版本」。若 `solver = CoreInvalid`（上一次 `finish_edits` 被拒），`export_state` 返回 `EditsPending`，本次存档直接失败并提示先修复结构。
+- **还原**：先按菜单里的注册表校验头部，再在内部还原 core 世界：用解码出的 `SessionConfig.sim` 调 `core::World::restore(config, core_state)`，在空 World 上装入 blob 里的网表、事件表与状态，并用传入配置做摘要校验；失败时整体不生效，返回诊断。它内部要对这份网表做一次编译，所以 `layout()`、`snapshot()` 与后续推进立即可用；编译产物只是缓存，状态仍以 blob 为准。这是 main 对 core 唯一新增的存档侧接口（见「与其它 crate 的接口要求」）。
 - 事件表：main 不使用 core 的事件表（编辑与运行操作都在 tick 边界直接提交），所以 blob 里的事件表为空；还原后仍为空。
 - `sim_time` 与 core 的 `t`：一次仿真刻恰好推进 0.1 s、失败不提交，所以两者在存档时同源；读档后以 `sim_time` 作为游戏时钟显示，core 用 blob 里的 `t` 继续推进。
-- 读档是事务性的：`from_bytes` 先构造新 `GameWorld`，任何一步失败（头部校验、模型解码、core 还原、绑定校验、注册表不符）都返回错误，当前世界不动。
+- 读档是事务性的：先解码出一个 `SessionParts`，任何一步失败（头部校验、模型解码、core 还原、绑定校验、注册表不符）都返回错误，主菜单与其注册表不动，也不会产生半个会话。
 
 ### 读档流程
 
 ```
-1. 收到渲染的 LoadSlot 请求 → Storage::read("save/<slot>") → 记 OpId
-2. Read 完成事件：调用 GameWorld::from_bytes(registry, bytes, 当前 next_obj)
-3. from_bytes 校验 magic/version/proto/schema/content/digest → 失败则 LoadResult::Err
-4. 解码 WorldModel（按固定顺序重新发号）、Session、SimConfig、Binding、core_state、ui_blob
-5. World::restore(config, core_state) → 失败则 LoadResult::Err，旧世界不动
+1. 主菜单收到 StorageCmd::Load { slot } → Storage::read("save/<slot>") → 记 OpId
+2. Read 完成事件：确认仍处于 Menu；用当前注册表校验 magic/version/proto/schema/content/digest
+3. 失败 → LoadResult::Err，主菜单与注册表不动
+4. 解码 WorldModel（按固定顺序重新发号）、RunState、SessionConfig、Binding、core_state、ui_blob
+5. World::restore(session_config.sim, core_state) → 失败则 LoadResult::Err
 6. 用 Binding 校验句柄并重建内存里的 Assembly（网络、线路组、部件、反查表）；
    校验 Binding.world_version 与 WorldModel.version 一致，按模型重算一次网络等价类与线路组，
    确认每个 NodeKey、组键与 PartKey 都对得上
-7. 用 from_bytes 返回的新 GameWorld 整体替换旧 GameWorld
-8. 发 WorldFull → Table → Snapshot；再发 RestoreUi(game.ui_blob)
+7. 成功：把菜单里的注册表移入新 GameSession，进入 Playing { slot: Some(slot) }
+8. 发 WorldFull → Table → Snapshot；再发 RestoreUi(game.ui_blob)；SessionState 按 RunState 给出
 ```
 
 - 读档不重建 core 网表、不重放编辑与运行操作：core 世界与 main 模型都是存档时的样子，绑定表把它们接起来。校验绑定表时会按模型重算一次网络等价类与线路组（只算模型侧的引脚/网络与成员集合，不创建 core 对象），用来确认每个 `NodeKey`、`UnitKey::LineGroup` 的键/成员数与 `PartKey` 都还对得上。线路组不存档，读档后重新识别，所以「存档时的分组」与「读档后的分组」必须逐项相同；不同即视为模型与绑定表不一致，整次读档失败。
 - 还原后比较 core 的 `state().t` 与存档的 `sim_time`：不一致以 core 的 `t` 为准、把 `sim_time` 对齐，并记一条诊断。
 - 若 core 暂不提供 `World::restore`，退路是：按绑定表把网表按原槽位重建后 `load` 再 `import_state`；这条退路要保证槽位布局逐字节一致，首版不采用。
+- 读档只在主菜单接受；`Playing` 中发 `Load` 按非法迁移拒绝，当前会话不变。
 
 ### 槽位、设置与版本
 
 - 存档槽位：`save/0` 起，最多 8 个手动槽 + `save/auto`；列表经 `Storage::list` 过滤前缀，按槽号排序。
-- 设置单独一个键 `settings`：主体是渲染的 UI blob（音量、缩放、键位、色盲模式等）；main 自己的少量项（上次流速、上次地图预设）由 main 写进同一个键的独立段。设置同步用 `SaveUi(blob)`（渲染每 2 s 一次、进入世界/存档/退出前各一次），读取用 `LoadSettings`。
+- 设置单独一个键 `settings`：主体是渲染的 UI blob（音量、缩放、键位、色盲模式等）；main 自己的少量项（上次流速、上次地图预设、默认仿真配置）由 main 写进同一个键的独立段，读入后刷新 `GameConfig`。设置同步用 `SaveUi(blob)`（渲染每 2 s 一次、进入世界/存档/退出前各一次），读取用 `LoadSettings`。
 - 版本迁移：首版不做；`version`、`proto`、`schema` 或 `content` 不符直接拒绝并提示（pre-alpha 策略）。
-- 自动存档：按**墙钟**每 5 分钟触发一次，只在「没有待提交编辑、`solver != CoreInvalid`」的 tick 上写 `save/auto`；`to_bytes` 同步完成，允许这一次卡顿。失败（平台存储不可用或 `EditsPending`）只记日志、不打断游戏。
+- 自动存档：只在 `Playing` 生效，按**墙钟**每 5 分钟触发一次，只在「没有待提交编辑、`solver != CoreInvalid`」的 tick 上写 `save/auto`；`to_bytes` 同步完成，允许这一次卡顿。失败（平台存储不可用或 `EditsPending`）只记日志、不打断游戏；自动存档不改变 `Playing.slot`。
+- 手动存档：成功后把 `Playing.slot` 更新为该槽；失败保持原绑定。
+- 退出存档：`BackToMenu` 时写 `Playing.slot`，没有绑定则写 `save/auto`。编码或提交失败只记日志/诊断，仍然销毁会话并回主菜单；写完成事件在主菜单到达，失败只记日志。
+- `Quit` 只在主菜单接受，返回 `Exit`；已提交的写由存储层完成，未完成的读/列表丢弃。
 
 ## 消息协议（ccineud-common）
 
@@ -1309,29 +1433,31 @@ struct ObjRef { kind: ObjKind, obj: ObjId }
 ```mermaid
 stateDiagram-v2
     [*] --> Boot
-    Boot --> Menu: Welcome + Registry
-    Menu --> Running: NewWorld / LoadSlot 成功
-    Running --> Menu: 返回主菜单
+    Boot --> Menu: Ready + Welcome + RegistryMeta
+    Menu --> Running: NewWorld / LoadSlot 成功（新建 GameSession）
+    Running --> Menu: BackToMenu（保存并销毁 GameSession）
     Running --> Paused: SetPaused(true)
     Paused --> Running: SetPaused(false)
     Running --> Failed: 求解失败
     Failed --> Running: 编辑后重试成功
     Running --> CoreInvalid: finish_edits 被拒
     CoreInvalid --> Running: 下一次 finish_edits 成功
-    Boot --> Fatal: 协议/schema 不符 / 致命错误
+    Boot --> Fatal: 协议/schema 不符 / 内容校验失败
+    Menu --> Fatal: 内容刷新校验失败 / 不可恢复错误
     Running --> Fatal: 不可恢复错误
 ```
 
 - 两侧启动：web 上 TS 先起 Worker 的 main 实例、再起主线程 render 实例；原生上 main 在 `MainLoop::spawn` 起的后台线程。main 在第一次 `step` 发 `Welcome`；渲染第一帧发 `Ready`。
 - 版本不符：main 回 `Fatal { code }`，渲染显示错误页并停止发命令。
-- 进入 `Menu` 前 main 会先造一个默认世界（沙盒「江湾、空地起家、暂停」），这样渲染拿到的是完整世界而不是空场景。
+- 主菜单没有世界：`Menu` 下不发 `WorldFull/Table/Snapshot`，渲染收到 `SessionState::Menu` 时清空世界镜像。进入游戏（`NewWorld` 或 `Load` 成功）才新建 `GameSession` 并发世界数据。
+- `Running → Menu` 只由 `BackToMenu` 触发，且先保存再销毁会话；`Menu → Paused/Failed/CoreInvalid` 与 `Running → Menu` 之外的非法迁移全部拒绝，状态不变。
 
 ### main → render
 
 | 消息 | 时机 | 内容 |
 |:--|:--|:--|
-| `Welcome` | 首次 tick | 协议版本、注册表 schema/content、会话号、构建号 |
-| `RegistryMeta` | 连接后一次 | 注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口、挂点的键/文本键/回路相号、度量、符号与地图外观、放置规则）、材质、**地图预设（图层、材质规则、装饰规则）**、单位、标签、数据表、渲染需要的规则与文本键 |
+| `Welcome` | 首次 tick | 协议版本、会话号、构建号 |
+| `RegistryMeta` | 启动一次；`Menu` 中内容刷新时重发；`Playing` 中不发 | `schema`/`content` 与注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口、挂点的键/文本键/回路相号、度量、符号与地图外观、放置规则）、材质、**地图预设（图层、材质规则、装饰规则）**、单位、标签、数据表、渲染需要的规则与文本键 |
 | `SessionState` | 状态变化 | `Boot/Menu/Running/Paused/Failed/CoreInvalid/Fatal` + 原因 |
 | `WorldFull` | 新建/读档/重同步 | 世界全量（线格式对象、引用为 `ObjId`，含地形种子与预设）+ `world_version` |
 | `WorldDelta` | 模型有改动时（含 `finish_edits` 失败的批） | `Vec<ModelOp>`（Add/Remove/Update，Update 带完整对象）+ `world_version` |
@@ -1356,7 +1482,9 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 ```
 
 - 模型增量用完整对象而非字段补丁：对象小、增量少、应用简单，出错时整对象替换，不会出现「半更新」状态。
+- `Welcome` 不携带注册表标识：`RegistryMeta` 可能在主菜单内容刷新时重发，schema/content 以最近一次 `RegistryMeta` 为准；`WorldFull/Table/Snapshot` 必须与它配对。
 - `RegistryMeta` 只带表现子集：电气构建计划、表达式程序（含挂点位置表达式）、矩阵规格、媒体数据不进入消息；元件的线格式载荷带解析好的挂点几何（`RoutePort.pos`/`height`，顺序即 `route_port` 下标），挂点的键、文本键与回路/相号随原型的静态描述下发，render 不必求值内容表达式。地图预设与图层必须下发，render 的本地放置预览要用同一份 `mapgen`。
+- 渲染收到新的 `RegistryMeta` 时整体替换注册表并清空所有注册表派生缓存；`Playing` 中收到 `RegistryMeta` 视为协议错误（main 不得发送）。
 - `WorldFull` 与 `WorldDelta` 都带 `world_version`，渲染据此拒绝过期增量。模型增量可以先于新表到达（见「提交与重建」的失败语义）：渲染继续使用旧表，新增对象在表里没有行时取不到值、旧表中已删对象的行忽略，`Table` 迟到不触发重同步。
 - 两侧用 `schema/content` 校验一致性；render 只校验 `schema` 与它的解码实现，`content` 由 main 在会话与读档时校验。
 
@@ -1365,18 +1493,19 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 | 消息 | 时机 | 内容 |
 |:--|:--|:--|
 | `Ready` | 首帧 | 协议版本 |
-| `SessionCmd` | 菜单 | `NewWorld { map, start, load_level, start_of_day }` / `BackToMenu` / `Quit` |
-| `Cmd` | 用户编辑 | `Vec<EditCmd>`（见「编辑」） |
-| `Ops` | 用户操作/时间控制 | `Vec<RuntimeOp>` |
+| `SessionCmd` | `Menu` 或 `Playing` | `NewWorld { map, start, load_level, start_of_day }`（仅 `Menu`）/ `BackToMenu`（仅 `Playing`）/ `Quit`（仅 `Menu`） |
+| `Cmd` | 用户编辑 | `Vec<EditCmd>`（见「编辑」）；仅 `Playing` |
+| `Ops` | 用户操作/时间控制 | `Vec<RuntimeOp>`；仅 `Playing` |
 | `TerrainRequest` | 视口变化 | 可见块列表（带请求号）；main 固定返回 LOD0，抽稀由 render 做 |
 | `RequestHistory` | 打开统计面板 | 曲线范围 |
-| `StorageCmd` | 菜单操作 | `Save { slot, ui_blob }` / `Load` / `ListSaves` / `DeleteSave` / `LoadSettings` |
+| `StorageCmd` | 主菜单或游戏内菜单 | `Save { slot, ui_blob }`（仅 `Playing`）/ `Load`（仅 `Menu`）/ `ListSaves` / `DeleteSave` / `LoadSettings` |
 | `SaveUi` | 设置变化/定时 | UI blob（相机、面板、音量、键位）；main 存进 `settings` 键 |
-| `RequestResync` | 序号跳变/版本不符 | 期望的 `world_version` |
-| `Exit` | 用户退出 | 无 |
+| `RequestResync` | 序号跳变/版本不符 | 期望的 `world_version`；仅 `Playing` |
+| `Exit` | 用户退出 | 无；仅 `Menu` |
 
 ### 渲染侧的重同步
 
+- 重同步只在 `Playing` 有意义；`Menu` 中没有世界，收到 `WorldDelta/Table/Snapshot` 或发出 `RequestResync` 都按协议错误或忽略处理。
 - 渲染维护 `world_version` 与 `table_version`。`WorldDelta` 的版本必须是当前 +1；否则丢弃全部增量并 `RequestResync`。
 - `Table` 与 `Snapshot` 按版本配对：`Snapshot.table_version` 小于渲染手里的表版本就丢弃这一帧；大于说明表丢失，请求重同步；`Table` 的版本比手里的新就整体替换并重建索引（模型增量可以先于新表到达，此时旧表继续服务）。
 - `Snapshot` 的行数必须等于表行数；否则按「表-快照不匹配」处理。
@@ -1386,7 +1515,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 
 | 消息 | 典型大小 | 频率 |
 |:--|:--|:--|
-| `RegistryMeta` | 数十 KB–数百 KB（含符号与材质） | 连接后一次 |
+| `RegistryMeta` | 数十 KB–数百 KB（含符号与材质） | 启动一次；主菜单内容刷新时重发 |
 | `WorldFull` | 数百 KB–数十 MB（随世界规模线性增长） | 新建/读档/重同步 |
 | `WorldDelta` | 数百 B–数 KB | 每次提交 |
 | `Table` | 数十–数百 KB | 结构变化且成功提交 |
@@ -1402,7 +1531,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 - **开局**：`NewWorld { map, start, load_level, start_of_day }`。`start` 为空地起家、种子电网、示例电网三种；`start_of_day` 是秒（0..86400），渲染把对话框里的起始时刻换算成它。种子与示例世界由内容包里的场景构造器搭出来（同一套原型与命令，不走特殊路径），所以它们也能被玩家拆改。
 - **目标清单**：注册表里一组声明式规则（如「给 1000 户居民供电」「建成一条 500 kV 线路」「连续 1 小时电压合格」），由统计值与模型事件求值，随 `Objectives` 下发；完成只记录，不强制。
 - **教学**：教学脚本是渲染侧的一串卡片与高亮，判断条件用目标清单的同一套条件；main 不做教学状态机。
-- **任务/生涯**（后续）：在 `GameWorld` 外增加预算、合同、工期等层，不改变世界与仿真；预留 `Session.mode` 与 `GameWorld` 的扩展段。
+- **任务/生涯**（后续）：在 `GameWorld` 外增加预算、合同、工期等层，不改变世界与仿真；预留 `RunState.mode` 与 `GameSession` 的扩展段。
 
 ## 首版范围
 
@@ -1413,7 +1542,8 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 - 站址与负荷区、元件库（母线、开关、变压器、发电机、无功设备、线路、负荷、接地网）、杆塔这类站外结构及其架空线挂点、端口与导线、显示分组、台区子框、地图物；居民楼合并为元件。
 - 装配与仿真：原型计划编译、线路组的多相 π 型装配、站址级与线路组级增量装配、10 Hz 推进、流速与暂停、负荷注入、显示表与快照、告警规则、统计与历史。
 - 编辑：通用命令批、注册表驱动的校验、撤销/重做、状态槽运行操作。
-- 存档：8 个手动槽 + 自动存档；`GameWorld::to_bytes` / `from_bytes` 直接往返，core 世界用 `export_state` 整份保存、`World::restore` 整份还原，模型、会话、绑定表与 UI blob 一起编码。
+- 组合根与会话：启动进入主菜单（无世界）；主菜单新建/读档建立 `GameSession`；退出到主菜单先保存再销毁会话；注册表可在主菜单按内容 stamp 刷新，`Playing` 中不换。
+- 存档：8 个手动槽 + 自动存档 + 退出存档；`GameSession::to_bytes` / 读档解码直接往返，core 世界用 `export_state` 整份保存、`World::restore` 整份还原，模型、运行状态、会话配置、绑定表与 UI blob 一起编码。
 - 消息协议：本文定义的全部消息、增量与重同步、地形块按需生成、注册表表现子集下发。
 
 不做（与 `features.md` 的首版排除项一致）：任务与生涯、经济与合同、保护与故障、AVR/AGC、HVDC/FACTS、新能源与储能、商业/工业负荷、站内逐台平面布置、T 接与跨回路互感（同塔两回之间的耦合）、多人。
@@ -1453,7 +1583,7 @@ ccineud-main/
       net.rs         引脚并查集与节点
       binding.rs     绑定表（网络/部件 ↔ core 句柄、所有权）、校验与重映射
     sim/
-      mod.rs         Simulator、会话时钟
+      mod.rs         Simulator、RunState 推进
       tick.rs        tick 顺序与预算
       load.rs        注入刷新
       scene.rs       显示表与快照抽取
@@ -1463,20 +1593,25 @@ ccineud-main/
       undo.rs        撤销栈
     store/
       mod.rs         存档入口、槽位、设置
-      codec.rs       GameWorld / WorldModel / Binding 的二进制编解码
-      load.rs        读档：GameWorld 解码、core 世界还原、注册表/绑定校验
-    game.rs          GameWorld 状态根、`to_bytes` / `from_bytes`
-    runtime.rs       MainHandler、会话状态机、消息分发
+      codec.rs       GameSession / WorldModel / Binding 的二进制编解码
+      load.rs        读档：GameSession 解码、core 世界还原、注册表/绑定校验
+    game.rs          GameWorld 状态根
+    session.rs       GameSession、SessionConfig、GameMode、GameConfig、ContentSource
+    runtime.rs       Game（MainHandler）、模式状态机、消息分发
     common.rs        `ccineud-common` 的再导出、注册表适配、`ObjId` ↔ 句柄转换
 ```
 
-依赖方向：`id`、`registry`、`prim` 是底座；`plan` 依赖前两者；`model` 里的 `WorldModel` 依赖 `registry`；`assemble` 依赖 `model`/`plan`/`core`（并产出绑定表）；`sim` 依赖 `assemble`/`registry`/`core`；`game` 组合 `model`/`assemble`/`sim` 并定义 `GameWorld`；`edit` 依赖 `game`/`model`/`assemble`/`registry`；`store` 依赖 `game`、`model`/`assemble`/`sim`（codec）、`core`、`common`、`lib`；`runtime` 依赖全部。`main` 不依赖 `ccineud-render`，通过 `ccineud-common` 的线格式解耦；`ccineud-common` 的 `content` 模块只依赖同 crate 的 `proto`/`registry`，由 main 在启动时调用 `content::build()` 取得注册表，render 只用 `proto`/`registry`。
+依赖方向：`id`、`registry`、`prim` 是底座；`plan` 依赖前两者；`model` 里的 `WorldModel` 依赖 `registry`；`assemble` 依赖 `model`/`plan`/`core`（并产出绑定表）；`sim` 依赖 `assemble`/`registry`/`core`；`game` 组合 `model`/`assemble`/`sim` 并定义 `GameWorld`；`session` 在 `game` 之上加 `Registry`、`SessionConfig`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`/`model`/`assemble`/`registry`；`store` 依赖 `game`/`session`、`model`/`assemble`/`sim`（codec）、`core`、`common`、`lib`；`runtime` 依赖全部并实现 `MainHandler`。`main` 不依赖 `ccineud-render`，通过 `ccineud-common` 的线格式解耦；`ccineud-common` 的 `content` 模块只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()` 取得注册表，`Game` 负责加载、校验与刷新；render 只用 `proto`/`registry`。
 
 ## 不变量与测试
 
 架构层面必须守住的不变量（都可测试）：
 
 - **领域边界**：main 不引用任何渲染/平台类型；不读写文件、线程、系统时钟；只经 `MainHandler::step` 被调用；所有出站数据经 `ccineud-common` 的 `proto` 类型。
+- **组合根与会话**：`Game` 是唯一 `MainHandler`，构造不接收现成的 registry/config；`Menu` 没有 `GameSession`/世界，`Playing` 恰有一个会话；`NewWorld`/`Load` 只在 `Menu` 接受，`BackToMenu` 先保存再销毁会话；`ObjId` 高水位跨会话单调。
+- **注册表-会话绑定**：一个 `GameSession` 内 `registry` 不变；`RegistryMeta` 只在 `Boot`/`Menu` 内容刷新时发，`Playing` 中不发；`WorldFull/Table/Snapshot` 的 schema/content 与最近一次 `RegistryMeta` 一致。
+- **配置分层**：`GameConfig` 不进存档、只影响下一次 `NewWorld`；`SessionConfig` 随存档、在会话内只通过显式注入改变。
+- **内容刷新**：`Menu` 中 `ContentSource` stamp 变化时重载并重发 `RegistryMeta`；`Playing` 中不换，退出到主菜单后生效；刷新失败进入 `Fatal`。
 - **内容边界**：引擎代码里没有元件/地块/建筑/符号的具体种类分支；新增一种元件、站外结构、建筑、装饰、材质或符号只改 `ccineud-common` 的 `content` 模块。验收测试：给内容包加一个「避雷器」原型、一个「杆塔」原型（含多个挂点）、一个新装饰、一个新材质，放置、接线、架线、仿真、告警、存档、渲染全部可用，main 与 render 的代码零改动。
 - **注册表确定性**：同一份内容两次构造得到同一 `content` 哈希；原型按稳定键排序，`ProtoId` 分配可复现；`schema`/`content` 不符的存档与注册表被拒绝。
 - **原语边界**：装配只生成 core 内置变体；不生成 `Dynamic`；不生成 `R = 0`；任何内容都无法绕过注册表校验把任意表达式送进 core。
@@ -1494,7 +1629,7 @@ ccineud-main/
 - **显示表**：行与快照一一对齐；行数、单位、度量编号稳定；结构变化且 `finish_edits` 成功后 `table_version` 前进；`finish_edits` 失败时保留旧表、模型增量照发、表中失效行取 0；`Snapshot` 不出现 NaN/Inf。
 - **告警**：规则求值不按类型分支；id 由 `(code, 主体集合)` 决定、条件持续时不抖动；聚合规则生效（不逐栋发未取电告警）；阈值与 `features.md` 一致。
 - **编辑**：命令短路时已应用部分不回滚且模型增量如实反映；撤销/重做只覆盖建造类命令；状态操作不产生撤销项；跨站导线、跨站抽头与第二个 grounding 元件被拒绝。线路路由按 `RouteNode` 顺序应用，挂点下标越界即拒绝；移动、旋转、改参数或删除杆塔后引用它的线路长度与数值同步更新，组的成员不变；改一条成员的 route 让骨架或端锚点变化时，批末重识别会拆组/并组，旧的 `UnitBinding` 按键删除、新的按键写入，撤销后恢复原分组。
-- **存档**：`GameWorld::to_bytes` → `from_bytes` 往返后模型、core 世界、绑定表、会话与 UI blob 逐位一致；`ObjId` 不参与比较，读档后按固定顺序重新发号且撤销栈清空；两次「无编辑、无推进」的保存得到相同字节；损坏的 digest/版本/内容哈希被拒；`core 处编辑中` 时 `to_bytes` 以 `EditsPending` 失败；`World::restore` 失败或绑定表任一句柄不合法时 `from_bytes` 整体失败、当前世界不变。线路组不进存档：读档后按模型重新识别，必须与 `Binding` 里的组键、成员数与 3 个 `PartKey` 逐项一致，不一致即整档失败。
+- **存档**：`GameSession::to_bytes` → 读档解码往返后模型、core 世界、绑定表、运行状态、会话配置与 UI blob 逐位一致；`ObjId` 不参与比较，读档后按固定顺序重新发号且撤销栈清空；两次「无编辑、无推进」的保存得到相同字节；损坏的 digest/版本/内容哈希被拒；`core 处编辑中` 时 `to_bytes` 以 `EditsPending` 失败；`World::restore` 失败或绑定表任一句柄不合法时读档整体失败、主菜单不动。线路组不进存档：读档后按模型重新识别，必须与 `Binding` 里的组键、成员数与 3 个 `PartKey` 逐项一致，不一致即整档失败。
 - **绑定表**：每个节点的归属唯一；每个单位只列自己拥有的节点与元件（允许空单位）；每个部件的端子都指向存在的节点或 `None`；线路组单位不拥有节点、恰有 3 个部件，键等于组内最小 `LineId`；`compact`、站址/线路组增量重建与站重建时的线路组端子重连之后句柄全部有效；绑定表与内存里的 `Assembly` 逐项相同。
 - **消息**：编解码往返逐字节一致；非法帧不 panic；序号跳变触发重同步；增量版本不连续被拒绝；模型增量先于 `Table` 到达时旧表继续可用；重同步后状态一致；对象里的 `ProtoId`、表中的 `MetricId` 必须在注册表里解析得到，失败时整条对象/消息被拒绝而不是猜测。
 - **资源**：单 tick 消息处理与仿真在预算内（仿真刻子预算 6 ms）；竞技场无泄漏；`ObjId` 单调递增且一个编号只对应一个逻辑对象；撤销栈有上限。引擎不设容量常量，但计划编译、符号三角化、图层求值都必须是线性或近线性的，不能因为一个巨大维度预分配定长表。
@@ -1514,7 +1649,7 @@ ccineud-main/
 | `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |
 | `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、材质、度量、符号、规则、表达式、原语、地图预设与图层、站外结构的挂点定义）；纯函数 `mapgen`（图层/材质/装饰生成与放置谓词求值）与 `line_geometry`（挂点解析、路由骨架、线路端点与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx` / `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
-| `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号/材质/度量/地图预设与挂点描述；用同一份 `mapgen`/`line_geometry`（含 `route_point`）做预览；不假设 main 的 tick 与帧对齐 | — |
+| `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号/材质/度量/地图预设与挂点描述；把 `RegistryMeta` 当作可整体替换的注册表（启动一次，主菜单内容刷新时重发），在 `Menu` 中清空世界镜像；用同一份 `mapgen`/`line_geometry`（含 `route_point`）做预览；不假设 main 的 tick 与帧对齐 | — |
 
 ## 扩展点
 
@@ -1525,6 +1660,6 @@ ccineud-main/
 - **更多元件**：新元件 = 新原型的原语组合；只有无法用内置原语表达时（真非线性、新界面元件）才需要 core 变体。
 - **保护与故障**：在内容层加继电器原型与规则；故障用 `Source`/`Resistor` 的切换实现，事件表可用于定时投切。
 - **同塔双回、T 接**：杆塔已是可共享元件且每座塔可声明多个挂点，多回共塔只需内容提供多回塔型（挂点按 `circuit` 分组），把各回线路的 `route` 指向同一批塔的不同挂点并加显示分组；两回两端接在同一对元件上时按「多相线路组」整体成组（双回塔上的六相），接在不同元件上时各自成组、组间互感不建模。T 接需要在线路上增加分支点（线路仍是两端元件），每组自己仍是两端 π 型。
-- **存档压缩与分片**：`GameWorld::to_bytes` 的输出里 `core_state` 是体积主体，可在不改变语义的前提下压缩或分片。
+- **存档压缩与分片**：`GameSession::to_bytes` 的输出里 `core_state` 是体积主体，可在不改变语义的前提下压缩或分片。
 - **回放与录像**：命令与操作流本身就是确定性输入；`schema`/`content` 哈希保证重放时原型解析一致。
 - **多人/云端**：main 是唯一权威，命令流是天然的同步单位。
