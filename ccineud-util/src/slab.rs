@@ -21,6 +21,15 @@ pub enum Entry<T> {
     },
 }
 
+/// Error returned by [`Slab::insert_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlabError {
+    /// The index is outside the allocated slot range.
+    OutOfRange,
+    /// The slot is already occupied.
+    Occupied,
+}
+
 /// Arena indexed by `u32` slots (callers wrap them in [`Id`](crate::Id)), with
 /// a free list for deleted slots.
 ///
@@ -143,6 +152,46 @@ impl<T> Slab<T> {
                 index as u32
             }
         }
+    }
+
+    /// Inserts a value into a specific vacant slot.
+    ///
+    /// Used by undo/redo to write an object back into its original slot when
+    /// that slot has not been taken by another object. `index` must exist and
+    /// be vacant; the slot is unlinked from the free list. The free-list
+    /// invariant is preserved, so later [`insert`](Self::insert) calls skip
+    /// the newly occupied slot.
+    pub fn insert_at(&mut self, index: u32, value: T) -> Result<(), SlabError> {
+        let next = match self.entries.get(index as usize) {
+            None => return Err(SlabError::OutOfRange),
+            Some(Entry::Occupied { .. }) => return Err(SlabError::Occupied),
+            Some(Entry::Vacant { next }) => *next,
+        };
+        if self.free_head == Some(index) {
+            self.free_head = next;
+        } else {
+            let mut cursor = self.free_head;
+            loop {
+                let current = match cursor {
+                    Some(current) => current,
+                    None => unreachable!("free list does not contain the vacant slot"),
+                };
+                let after = match self.entries[current as usize] {
+                    Entry::Vacant { next } => next,
+                    Entry::Occupied { .. } => {
+                        unreachable!("free list points at an occupied slot")
+                    }
+                };
+                if after == Some(index) {
+                    self.entries[current as usize] = Entry::Vacant { next };
+                    break;
+                }
+                cursor = after;
+            }
+        }
+        self.entries[index as usize] = Entry::Occupied { value };
+        self.len += 1;
+        Ok(())
     }
 
     /// Removes and returns the value at `index`.
@@ -317,6 +366,63 @@ mod tests {
         assert_eq!(slab.remove(b), Some("d"));
         check_free_list(&slab);
         assert_eq!(slab.keys().collect::<Vec<_>>(), vec![a, c]);
+    }
+
+    #[test]
+    fn insert_at_restores_a_vacant_slot() {
+        let mut slab = Slab::new();
+        let a = slab.insert("a");
+        let b = slab.insert("b");
+        let c = slab.insert("c");
+        assert_eq!(slab.remove(b), Some("b"));
+        check_free_list(&slab);
+
+        assert_eq!(slab.insert_at(b, "B"), Ok(()));
+        assert_eq!(slab.get(b), Some(&"B"));
+        assert_eq!(slab.len(), 3);
+        check_free_list(&slab);
+
+        // The restored slot is no longer in the free list.
+        assert_eq!(slab.insert("d"), 3);
+        assert_eq!(slab.keys().collect::<Vec<_>>(), vec![a, b, c, 3]);
+        check_free_list(&slab);
+    }
+
+    #[test]
+    fn insert_at_rejects_occupied_and_out_of_range_slots() {
+        let mut slab = Slab::new();
+        assert_eq!(slab.insert_at(0, "x"), Err(SlabError::OutOfRange));
+
+        let a = slab.insert("a");
+        assert_eq!(slab.insert_at(a, "b"), Err(SlabError::Occupied));
+        assert_eq!(slab.get(a), Some(&"a"));
+        assert_eq!(slab.len(), 1);
+        check_free_list(&slab);
+    }
+
+    #[test]
+    fn insert_at_unlinks_head_middle_and_tail_of_the_free_list() {
+        let mut slab = Slab::new();
+        for i in 0..4 {
+            slab.insert(i);
+        }
+        // Free list is LIFO: remove 0, then 2, then 3 -> 3 -> 2 -> 0.
+        slab.remove(0);
+        slab.remove(2);
+        slab.remove(3);
+        check_free_list(&slab);
+
+        assert_eq!(slab.insert_at(2, 20), Ok(())); // middle
+        check_free_list(&slab);
+        assert_eq!(slab.insert_at(0, 10), Ok(())); // tail
+        check_free_list(&slab);
+        assert_eq!(slab.insert_at(3, 30), Ok(())); // head
+        check_free_list(&slab);
+
+        assert_eq!(slab.len(), 4);
+        assert_eq!(slab.keys().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(slab.insert(40), 4);
+        check_free_list(&slab);
     }
 
     #[test]

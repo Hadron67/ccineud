@@ -84,7 +84,7 @@ $$\vec u = \mathbf R\vec i$$
 将大地视为电阻率恒为$\rho$的均匀导体。将接地点视为半径为$a$的球体，则注入电流为$i$时电位为
 $$u(r) = \frac{i\rho}{2\pi r}$$
 考虑两个相距为$r$的接地点，电极半径分别为$a$和$b$，则有
-$$u_a = \frac{i\rho}{2\pi a} - \frac{i\rho}{2\pi r}, \qquad u_b = -\frac{i\rho}{2\pi b} + \frac{i\rho}{2\pi r}$$
+$$u_a = \frac{i_a\rho}{2\pi a} + \frac{i_b\rho}{2\pi r}, \qquad u_b = \frac{i_b\rho}{2\pi b} + \frac{i_a\rho}{2\pi r}$$
 即
 $$\begin{align*}
     \begin{pmatrix}
@@ -94,13 +94,13 @@ $$\begin{align*}
         \frac{1}{a} & \frac{1}{r}\\
         \frac{1}{r} & \frac{1}{b}
     \end{pmatrix}\begin{pmatrix}
-        i\\
-        -i
+        i_a\\
+        i_b
     \end{pmatrix}
 \end{align*}$$
 参考点则位于无穷远/深处。因此矩阵$\mathbf R$的对角元为$\rho / (2\pi a_i)$，非对角元为$\rho / (2\pi r_{ij})$，其中$a_i$为电极半径，$r_{ij}$为接地点间的距离。
 
-但是这样得到的矩阵为稠密的，而且这个稠密会扩散到整个簇，导致计算成本过高。见[grouding-density.py](experiments/grounding-density.py)。所以实际仿真中取对角阵，这等价于将所有接地点通过一个电阻接到一个公共的节点，并选该节点为偏好参考点。
+但是这样得到的矩阵为稠密的，而且这个稠密会扩散到整个簇，导致计算成本过高，见[grouding-density.py](experiments/grounding-density.py)。而且在实际中$r_{ij}$通常远大于$a_i$。所以实际仿真中$\mathbf R$取对角阵，这等价于将所有接地点通过一个电阻接到一个公共的节点，并选该节点为偏好参考点。
 
 注意接地与电压参考点是两回事。本文显式区分两者，「接地」一律指接到上面说的接地网络。电压参考点是代数上的规范选择，不是物理接地点：含接地点的岛以接地网络参考端子所接的节点为参考点，不含接地点的浮地岛任选一个节点为参考点——每个岛恰好一个，浮空岛也必须选一个（见「线性部分」）。岛的划分只看电学通路：互感网络的两个绕组之间只有磁耦合、没有电流通路，所以是两个岛，各有自己的参考节点。
 

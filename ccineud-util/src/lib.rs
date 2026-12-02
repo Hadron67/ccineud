@@ -6,7 +6,8 @@
 //! * [`Id<T>`]: a typed slot handle, a plain `u32` index tagged with `T`;
 //! * [`Slab<T>`]: a slot arena with a free list that owns the objects the
 //!   handles index, plus its [`Entry`] type for invariant checks and
-//!   (de)serialisation;
+//!   (de)serialisation and [`Slab::insert_at`] for restoring an object into a
+//!   specific free slot;
 //! * [`io`]: little-endian byte codecs and the [`io::Read`] / [`io::Write`]
 //!   traits they are generic over.
 //!
@@ -22,4 +23,4 @@ pub mod io;
 mod slab;
 
 pub use id::Id;
-pub use slab::{Entry, Slab};
+pub use slab::{Entry, Slab, SlabError};

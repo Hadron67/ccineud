@@ -419,7 +419,7 @@ struct Wire { a: PinId, b: PinId, bundle: Option<BundleId> }
 - **线路端**：`PortClass::LineEnd` 的引脚没有站址字段，端 0 属于 `Line.from`、端 1 属于 `Line.to`（由 `Line.ports` 的顺序决定）。`AddWire` 只允许同一站址内的两个引脚，或一端为落在该站的线路端引脚；跨站、跨线路或接到别站线路端的导线由校验拒绝（`CrossSiteWire`），这是「站址内的一切只连本站网络」的前提。线路组的端锚点读的就是这条线路端引脚所在的等价类（见「多相线路组」）。
 - 电气网络是引脚在「导线 + 同网络抽头 + 端口绑定」下的等价类；每个等价类对应一个 core 节点。固定端口的引脚通过它的 `PortBind` 与内部网络同类，所以母线的固定端口与同一导体的抽头必然合并。元件内部连接（变压器接法、星形中性点、发电机定子接法）只在计划里表达，不在这里。
 - 网络是派生结构，不是存档内容；每次装配重建（或按站址增量更新）。
-- 没有接线的固定端口仍与其内部网络同类，因此照常得到一个 core 节点（core 侧对应私有节点），只是没有电流，界面上给出「未接线端子」告警；空抽头不产生节点。
+- 没有接线的固定端口仍与其内部网络同类，因此照常得到第 3 步建的 core 节点，只是没有电流，界面上给出「未接线端子」告警；空抽头不产生节点。
 - **挂点不是引脚。** 站外结构的架空线挂点（`RoutePort`）只是线路路由的几何锚点：不产生 `Pin`、不参与导线与网络合并、不产生 core 节点，也不进显示表；`AddWire` 只认引脚，不能接到挂点上。挂点与引脚的唯一共同点是「都在元件上、编号稳定」。
 
 ### 显示分组
@@ -444,18 +444,41 @@ struct ParamSet { values: Vec<ParamValue> }        // 顺序 = 原型参数顺�
 enum StateValue { Bool(bool), Int(i32), Enum(u16), Real(f64) }
 struct StateSet { values: Vec<StateValue> }        // 顺序 = 原型状态槽顺序
 
-enum Expr {
-    Lit(f64), Param(ParamId), State(StateId), Dim(DimId),
+enum Expr {                                       // 建造期表达式：参数/状态/维度/全局量/常数
+    Lit(f64), Int(i32), Bool(bool),
+    Param(ParamId), State(StateId), Dim(DimId), Global(GlobalId),
     Add(Box<Expr>, Box<Expr>), Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>), Div(Box<Expr>, Box<Expr>),
     Min(Box<Expr>, Box<Expr>), Max(Box<Expr>, Box<Expr>),
-    Select(Box<Expr>, Box<Expr>, Box<Expr>),          // 条件 / 真值 / 假值
-    Table { table: u16, row: ParamId, col: u8 },      // 数据表：行由参数给出
+    Neg(Box<Expr>),
+    Cmp(CmpOp, Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>), Or(Box<Expr>, Box<Expr>), Not(Box<Expr>),
+    Select(Box<Expr>, Box<Expr>, Box<Expr>),          // 条件 / 真值 / 假值；条件必须是 bool
+    Table { table: u16, row: Box<Expr>, col: u8 },    // 行由整数表达式给出
+}
+
+enum CmpOp { Lt, Le, Gt, Ge, Eq, Ne }
+enum GlobalId { LoadLevel }                          // 闭集；首版只有负荷水平，新增属于引擎改动
+enum LimitKind {                                     // 规则程序读取 RuleSet.thresholds 的闭集
+    VoltagePlus, VoltageMinus,                       // 弹出额定电压 f64，返回该区间的 +/− 限额
+    FrequencyLow, FrequencyHigh, LoadingWarn, LoadingError,
+}
+
+enum Instr {                                       // 扁平栈式程序的一条指令；计划、派生度量与规则共用
+    Push(f64), PushInt(i32), PushBool(bool),
+    Param(u16), State(u16), Dim(u16), Global(GlobalId),
+    Arg(u16), Stat(StatId),                          // 规则/派生度量：args 的第 n 项 / RuleSet.stats 的下标
+    Limit(LimitKind),                                // 规则程序：按额定电压或全局常量读阈值
+    ToReal, Neg, Add, Sub, Mul, Div, Min, Max,
+    Cmp(CmpOp), And, Or, Not, Select,
+    Table { table: u16, col: u8 },                   // 弹出整数行号，压入 f64
 }
 ```
 
 - `ParamSet` 只存值；单位、上下界、步长、枚举标签、文本键都在原型 schema 里。渲染按 schema 生成表单，并按 schema 做输入过滤；main 校验后再写入。
-- `Table(u16)` 是数据表行号（导线型号、曲线、外观变体……）；它在表达式里以 `Table { row: Param, col }` 出现，正好覆盖「型号 → 单位参数/载流量」「曲线 → 系数」这类查表。
+- `Table(u16)` 是数据表行号（导线型号、曲线、外观变体……）；它在表达式里以 `Table { row, col }` 出现，`row` 是整数表达式（通常是 `Param(Table)` 或整数参数），正好覆盖「型号 → 单位参数/载流量」「曲线 → 系数」这类查表。
+- **类型只有三种**：`f64`、`i32`、`bool`。`Lit` 是 `f64`、`Int` 是 `i32`、`Bool` 是 `bool`；`Param` 的类型由 `ParamType` 决定（`Real → f64`、`Int/Enum/Table → i32`、`Bool → bool`、`Text` 不参与表达式），`State` 的类型由状态槽决定，`Dim` 与表行是 `i32`，`Global(LoadLevel)` 是 `f64`。数值运算允许把 `i32` 在另一侧为 `f64` 时提升为 `f64`（结果 `f64`；程序里由 `ToReal` 完成），两侧都是 `i32` 时结果为 `i32`（`Div` 向零截断）；`Cmp` 同样按提升规则比较，`Eq/Ne` 也允许 `bool`；`And/Or/Not` 只接受 `bool`；`Select` 的条件必须是 `bool`、两个分支按同一提升规则取同类型。`Table` 的行必须是整数结果（不做截断）。除数为 0 是内容/参数错误：编译期报内容错误，运行期以诊断返回并按 0 处理，不产生 NaN/Inf。
+- **两套程序共用一个指令集**：`BuildPlan.program` 只允许计划子集（`Param/State/Dim/Global` 与算术/比较/逻辑/表，不含 `Arg`/`Stat`/`Limit`）；`Registry.programs` 里的派生度量程序只允许 `Arg`（按 `args: Vec<MetricId>` 取度量），规则程序允许 `Arg`/`Stat`/`Limit`，二者都可使用常数、算术、比较、逻辑与表。程序执行到末尾时栈上恰好一个值；固定栈、迭代、不分配。
 - **没有 `ElementState` 枚举**：状态槽由原型声明（bool/int/enum/real），开关、分接头、机组、投切都只是「状态槽 + 表达式」；引擎只负责把状态值交给表达式，再按表达式结果调 `modify_element`。
 - 参数分两类：**建造参数**（容量、电压比、户数……）进撤销栈；**运行设定**（机组出力、励磁、投切组数）与状态槽一起作为运行操作，不进撤销栈。分接头在 `features.md` 里明确不进撤销栈。
 - 参数改动与状态改动都走同一条路径：重算该元件计划的数值，比较后调 `modify_element`；失效等级由 core 自动判定（见「电气装配」），main 不需要按类型分类。
@@ -473,7 +496,7 @@ struct Tombstone { kind: ObjKind, slot: u32, obj: ObjId, value: Option<ObjBlob> 
 - 每条命令在应用时把它触及的对象（含新分配的对象与整个子图：站址 + 元件（含杆塔） + 引脚 + 导线 + 线路 + 地图物）记成墓碑，墓碑同时记下槽位下标与 `ObjId`；撤销把墓碑按反向顺序写回，重做再写一次。
 - `ObjBlob` 是对象的通用编码：原型键、预设、维度、参数、状态、放置、解析后的挂点几何，以及它对其它对象与槽位的**全部**引用（`Site.elements`/`subboxes`、`Element.site`/`ports`/`taps`/`bundle`、`Line.from`/`to`/`ports`/`route` 里的塔与挂点下标、`Pin.owner`、`Wire.a`/`b`、`Bundle.members`、`SubBox.site`）。引擎不按对象的语义解释它，但字段级恢复必须覆盖所有字段；原型键与维度决定恢复后如何重新装配，全部引用按墓碑里的「旧槽位 → 新槽位」映射改写。挂点几何虽可由原型与参数重算，墓碑仍按快照写回，避免撤销跨越参数改动时与重算结果不一致。
 - 移动/旋转/改参数/删除杆塔时，引用它的线路也记进墓碑（`route`、`length_km` 与数值一起恢复），所以撤销杆塔操作会把受影响线路的状态一并写回。
-- 撤销重建对象时沿用原 `ObjId`（渲染的选择与编号保持有效），槽位若仍空就直接写回原下标，模型内引用不必重写；槽位若已被别的对象占用，则分配新槽位、写回同一 `ObjId`，并按墓碑里的「旧槽位 → 新槽位」映射改写指向它的引用（装配会整体重建那一片）。
+- 撤销重建对象时沿用原 `ObjId`（渲染的选择与编号保持有效），槽位若仍空就用 `Slab::insert_at` 写回原下标，模型内引用不必重写；槽位若已被别的对象占用，则分配新槽位、写回同一 `ObjId`，并按墓碑里的「旧槽位 → 新槽位」映射改写指向它的引用（装配会整体重建那一片）。
 - 栈深 100 条、总内存上限 16 MB；超出丢最旧的。撤销/重做各触发一次模型提交与增量；受影响的对象若没有拓扑变化，就只做数值更新（见「提交与重建」）。
 - 撤销栈不存档：墓碑带 `ObjId`，而读档会按固定顺序重新发号，所以读档成功后撤销栈与重做栈都清空。
 
@@ -510,7 +533,7 @@ struct TagDef { key: Key, name_key: L10nKey }
 
 struct UnitDef { key: Key, decimals: u8 }
 struct DataTable { key: Key, columns: Vec<u8>, rows: Vec<Vec<f64>> }
-struct ExprProgram { instrs: Vec<Instr> }
+struct ExprProgram { instrs: Vec<Instr> }   // 指令集与栈类型见「参数、状态与表达式」
 ```
 
 **内容形态待定。** 首版用 `ccineud-common` 的 `content` 模块里的构造器（Rust 代码）生成注册表；注册表本身是纯数据，可以作为内嵌数据文件（JSON/RON 等）加载，具体形式留待实现时决定。无论哪种形式，schema 里都不出现闭包、函数指针或平台类型，内容哈希覆盖同一份数据。
@@ -653,32 +676,38 @@ struct Metric {
     unit: UnitId,
     decimals: u8,
     source: MetricSource,
+    display: bool,                       // 是否进显示表；Param/State 等规则专用量为 false
 }
 
 struct ProtoNetRef { net: u16 }                       // 原型内部网络
 struct ProtoPartRef { prim: u16, sub: u8 }            // 原型原语部件
 struct ExprId(u32)                                    // 表达式程序下标
+struct StatId(u16)                                    // 统计规则下标（RuleSet.stats 的稠密下标）
 
 enum MetricSource {
     NodeVoltage   { net: ProtoNetRef, qty: VoltageQty },       // RMS / 偏差 / 相角
     PinVoltage    { qty: VoltageQty },                          // 端口/抽头自身的电压
     PinCurrent,                                                // 端口/抽头的流入电流
+    PinConnected,                                              // 1 = 引脚至少接一条导线，0 = 未接线
     LineVoltage   { end: End, qty: VoltageQty },               // 线路端所在网络的节点电压
     LineCurrent   { end: End },                                // 该线路导体的串联端口组电流
     BranchCurrent { part: ProtoPartRef, terminal: u16 },
     CoreColumn    { part: ProtoPartRef, column: u16 },         // core 快照列
     Param         { param: ParamId },
+    State         { slot: StateId },                           // 状态槽：Bool→0/1，Int/Enum→数值，Real→值
+    ObjectCount   { role: Role, filter: TagFilter },           // 声明范围内匹配的对象数
     System        { qty: SystemQty },                          // 频率、总发电/总负荷/损耗
-    Derived       { program: ExprId, args: Vec<MetricId> },     // 负载率、损耗、比例
+    Derived       { program: ExprId, args: Vec<MetricId> },     // 负载率、损耗、比例；程序用 Arg(k) 取 args[k]
     Aggregate     { filter: TagFilter, metric: MetricId, op: Sum | Max | Min | Avg | Count },
 }
 
 struct TagFilter { all: TagSet, any: TagSet, none: TagSet }
 ```
 
-- **度量分三层**：原型声明的量（`Proto.metrics`，引用原型内的网络/部件/参数）、端口/抽头的通用量（`port_metrics`，引擎对每个端口各出一行）、站址与系统汇总（`site_metrics`/`system_metrics`，用 `Aggregate`/`System` 求值）。同一份定义对所有实例生效。
+- **度量分三层**：原型声明的量（`Proto.metrics`，引用原型内的网络/部件/参数/状态）、端口/抽头的通用量（`port_metrics`，引擎对每个端口各出一行）、站址与系统汇总（`site_metrics`/`system_metrics`，用 `Aggregate`/`ObjectCount`/`System` 求值）。同一份定义对所有实例生效。
+- **规则只读度量与统计量。** 告警与目标程序通过 `Arg(k)` 读 `args[k]` 的度量、通过 `Stat(s)` 读统计量；`arg` 的度量为 `Proto.metrics` 声明的量或该主体的通用/汇总量（见「规则」）。`PinConnected` 与 `ObjectCount` 是首版「未接线端子」「无接地」「总户数」这类规则的输入；状态类告警（如机组停机）用 `State` 把状态槽暴露成度量。`display = false` 的度量（如 `State`）只服务规则程序，不生成显示表行；参数与状态仍只随模型增量同步。
 - **线路的量按成员解析。** 线路的电气部件属于线路组，端口序号随组成员排序变化，所以线路原型不用 `ProtoPartRef`：`LineVoltage { end }` 取该端所在网络的节点电压，`LineCurrent { end }` 在解析时查出该线路在所属组里的相序号 $k$ 与规范方向，取组串联网络端口 $k$ 的组电流；有功/无功/负载率由 `Derived` 组合这两条与型号载流量；线路端引脚上的通用端口量（`PinVoltage`/`PinCurrent`）也按同一解析走该引脚所属线路的那一端，不按等价类汇总。$n$ 相组里每条线路仍是独立的 `Subject::Line` 行。
-- 聚合的求值范围由声明位置决定：站址原型上的聚合只统计本站对象，系统级聚合统计全网；`TagFilter` 再按标签筛选。
+- 聚合的求值范围由声明位置决定：站址原型上的聚合只统计本站对象，系统级聚合统计全网；`TagFilter` 再按标签筛选。`ObjectCount` 数匹配的对象个数，`Aggregate` 的 `Count` 数该度量在该范围内的行数；「总户数」用前者，「未取电 N 户」用带 `load`/`dwelling` 标签的 `ObjectCount` 或聚合计数。
 - 建显示表时把来源解析成**访问器**（带具体 core 句柄/列下标），快照抽取只走访问器，不做字符串或表查找。
 - 派生量用同一套表达式程序；10 Hz 路径上只跑定长小程序，不分配。
 - 系统级量（频率、总发电/总负荷、损耗）由规则集里的聚合定义给出，不写死在代码里。
@@ -789,22 +818,30 @@ enum Predicate {
 ```rust
 struct RuleSet {
     alarms: Vec<AlarmRule>,
-    stats: Vec<StatRule>,
+    stats: Vec<StatRule>,              // 下标即 StatId，规则程序用 Stat(s) 读取
     objectives: Vec<ObjectiveRule>,
     thresholds: Thresholds,            // 电压/频率/负载率的阈值表（纯数据）
 }
 
 struct AlarmRule {
     code: u16, level: AlarmLevel,
-    subject: Role,
+    subject: AlarmSubject,
     filter: TagFilter,                 // 例如「标签含 load」
-    when: Expr,                        // 引用该主体的度量、参数、限额
+    program: ExprId,                   // 返回 bool；Arg(k) 绑定 args[k]
+    args: Vec<MetricId>,               // 按主体解析的度量；Arg 下标不得越界
     group: Option<GroupBy>,            // 按站址等聚合
     text_key: L10nKey,
 }
+enum AlarmSubject { Site, Element, Line, Pin, System }   // Pin 用于「未接线端子」，System 用于频率等系统级规则
 
 struct StatRule { key: Key, filter: TagFilter, metric: MetricId, op: AggOp }
-struct ObjectiveRule { code: u16, when: Expr, text_key: L10nKey }
+struct ObjectiveRule {
+    code: u16,
+    program: ExprId,                   // 返回 bool；Arg(k) 绑定 args[k]
+    args: Vec<MetricId>,
+    duration: Option<f64>,             // 条件连续为真的秒数；None = 即时
+    text_key: L10nKey,
+}
 enum GroupBy { Site, Proto, None }
 enum AggOp { Sum, Max, Min, Avg, Count }
 
@@ -817,7 +854,9 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 
 ```
 
-- 告警、统计、目标都是规则求值，不写「居民楼专用」分支；「无接地」「未取电 N 户」「总户数」「线路总长」都只是对标签 + 度量 + 参数的不同组合。
+- 告警、统计、目标都是规则求值，不写「居民楼专用」分支；「无接地」「未取电 N 户」「总户数」「线路总长」都只是对标签 + 度量 + 参数的不同组合。规则程序只能通过 `Arg(k)` 读度量、通过 `Stat(s)` 读统计量、通过 `Limit(kind)` 读阈值，比较与逻辑在程序里表达；`AlarmRule`/`ObjectiveRule` 不再携带 `when: Expr` 这样的 AST。
+- 规则程序返回 `bool`；`args` 的来源由主体决定：`Site` 用 `site_metrics`，`Element`/`Line` 用匹配原型的 `Proto.metrics`，`Pin` 用端口通用量（`filter` 作用于引脚所属元件/线路的原型），`System` 用 `system_metrics`；`ObjectiveRule` 的 `args` 可用系统/站址汇总量，统计量另经 `Stat`。`ObjectCount` 按声明范围（站址或系统）计数，`Aggregate` 的 `Count` 统计度量行数，二者分工见「度量」。
+- 阈值只经 `Limit(kind)` 读取：`VoltagePlus`/`VoltageMinus` 先从栈上取额定电压，其余四项直接返回全局阈值；额定电压不落在任何 `VoltageLimit` 区间时是内容/参数错误。目标用 `duration` 表达「连续 N 秒」；`None` 表示瞬时条件。`StatRule` 在 `RuleSet.stats` 里的下标就是 `StatId`，规则程序用 `Stat(s)` 读取。
 - `code` 由内容分配并保持稳定；渲染按 code + 文本键本地化。core 的诊断码是另一段保留空间，两者不混用。
 - 去重、聚合、`since` 与 id 规则与现在的设计一致（`hash(code, 主体集合)`），实现不变。
 
@@ -826,9 +865,9 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 启动时对注册表做一次校验，失败就 `Fatal`（不 panic，不进入菜单）：
 
 1. 端口/网络：`port_binds.len() == Proto.ports.len()`（`Role::Line` 例外：`port_binds` 为空，两个 `LineEnd` 端口由线路组装配直接使用）；每个固定端口恰好绑到一个存在的内部网络；每个内部网络至少有一个原语端子或一个端口绑定；每个原语端子恰好出现在一个 `NetDef.conns` 里（或有明确的悬空标记）；`Proto.taps` 指向存在的网络；`PortBind` 只指向网络，不存在别名环。
-2. 表达式：类型正确（f64/i32/bool）、引用存在、无环；使用同一套确定性算子。
+2. 表达式与程序：`Expr` 类型正确（f64/i32/bool）、引用存在、无环；编译成 `Instr` 后逐指令检查栈类型、栈深与最终栈顶唯一；计划程序只能使用 `Param/State/Dim/Global` 与算术/比较/逻辑/表（不含 `Arg`/`Stat`/`Limit`），派生度量程序只能使用 `Arg`；规则程序只能使用 `Arg/Stat/Limit`；二者都可使用常数/算术/比较/逻辑/表，`Arg`/`Stat` 下标在界内；使用同一套确定性算子。
 3. 状态：每个槽位有默认值；被表达式引用的槽位存在；状态默认值在 schema 范围内。
-4. 度量/规则：引用的原型、网络、部件、参数、表、标签、单位存在；聚合不跨角色。
+4. 度量/规则：引用的原型、网络、部件、参数、表、标签、单位存在；聚合不跨角色；度量引用（`Derived.args`、`Aggregate.metric`、`ObjectCount` 的过滤）无环；`ObjectCount`/`System` 只能出现在站址/系统汇总或规则 `args`，不进入 `Proto.metrics`；`Param`/`State` 来源的度量必须 `display = false`；规则的 `args` 必须按 `subject` 在对应来源里可解析（`Element`/`Line` 还要在所有可能匹配 `filter` 的原型上都有该度量，`Pin` 只引用端口通用量），不能靠默认 0 兜底；规则程序返回 bool，`ObjectiveRule.duration` 非负有限。
 5. 放置：占地非空、谓词只引用定义的叶子（材质属性位/高程/坡度/占用/距离/图层）、图层引用无环。
 6. 符号：图元结构合法、颜色与状态引用存在、`owner` 存在且被引用的原型与之一致、地图外观可挤出。
 7. 不存在跨实例引用（元件只能引用自己的原语与网络）。
@@ -860,14 +899,14 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 
 1. 预扫描：按 `SiteId` 升序登记每站的站接地网种子 `StationGround(site)`（每站都有，与是否有 grounding 元件无关），并记下该站 grounding 实例的 `(element, ground_net)`（每站至多一个，由编辑校验保证）。
 2. 建地节点。
-3. 按 `SiteId` 升序跑并查集。每站的成员是本站全部元件的固定端口/抽头引脚、本站的站接地网，以及 `from`/`to` 落在本站的线路端引脚；内部网络 `(owner, net)` 随其引脚一起入集。边是：导线连接两个引脚；固定端口引脚 ↔ 它的 `PortBind` 指向的内部网络；抽头引脚 ↔ `(owner, net)`；`Ground` 类端口 ↔ `StationGround(site)`；grounding 实例的 `ground_net` ↔ `StationGround(site)`。跑完后每个含站接地网、内部网络或至少两个引脚的等价类建一个 core 节点；只有一个未接线引脚且不含内部网络的类不建节点。每站记录 `NetKey -> NodeId` 与每个 `(owner, net)` 对应的节点。
-4. 按 `SiteId` 升序、站内按 `ElementId` 升序：对每个元件取 `(proto, dims)` 的计划，求值参数/状态/维度，按计划创建原语；每个原语端子按 `(prim, terminal)` 找到它所属的 `NetDef`，再取该网络的节点 `connect`（该网络没有等价类节点时新建一个只属于该元件的私有节点）。固定端口与抽头都只用第 3 步建好的节点，不再新建。
+3. 按 `SiteId` 升序跑并查集。每站的成员是本站全部元件的**全部内部网络** `(owner, net)`（无论有没有引脚）、本站全部固定端口/抽头引脚、本站的站接地网，以及 `from`/`to` 落在本站的线路端引脚。边是：导线连接两个引脚；固定端口引脚 ↔ 它的 `PortBind` 指向的内部网络；抽头引脚 ↔ `(owner, net)`；`Ground` 类端口 ↔ `StationGround(site)`；grounding 实例的 `ground_net` ↔ `StationGround(site)`。跑完后每个含站接地网、内部网络或至少两个引脚的等价类建一个 core 节点；只有「单个未接线引脚、不含内部网络、也不含站接地网」的类不建节点。每个内部网络因此都确定地得到一个节点，记入 `(owner, net) -> NodeId` 与 `NetKey -> NodeId`。
+4. 按 `SiteId` 升序、站内按 `ElementId` 升序：对每个元件取 `(proto, dims)` 的计划，求值参数/状态/维度，按计划创建原语；每个原语端子按 `(prim, terminal)` 找到它所属的 `NetDef`，再取该网络的节点 `connect`（每个 `NetDef` 都在第 3 步入集并已建节点，这里不新建节点）。固定端口与抽头都只用第 3 步建好的节点。
 5. 先按第 3 步的网络识别线路组（规则见「元件与线路」的「多相线路组」），再按组键（组内最小 `LineId`）升序装配。设组有 $n$ 个成员（按 `LineId` 升序编号 $0..n-1$；规范方向下 0 端取 `SiteId` 较小的一端）：
    - 串联部分是一只 `MutualNetwork`：$2n$ 个端子，端口 $k$ 的端子 $2k$（输入）接成员 $k$ 的 0 端网络节点、端子 $2k+1$（回流端）接 1 端网络节点；
    - 两端各一只 `CapacitorNetwork`：$n+1$ 个端子，前 $n$ 个接该端各成员的网络节点、最后一个（参考端、回流端）接地节点；$\mathbf C$ 取 $\mathbf C_{\rm mat}/2$。
 
-   线路端网络不单独建节点：每个端子 `connect` 到该端线路端引脚所在的节点（$n=1$ 且引脚没有导线时端子为 `None`，由 core 实例化私有节点；按识别规则 $n\ge2$ 时两端必定都已接线）。组内部没有非端口网络，所以线路组只拥有上面的 3 只 core 元件、不拥有任何节点。
-6. 记录 `Assembly`：`NetKey -> NodeId`（含内部网络的 `(owner, net)` 键）、`(ElementId, prim, sub) -> core 句柄`、`(组键, prim) -> core 句柄`（`prim` 0 = 串联互感网络、1 = 0 端电容网络、2 = 1 端电容网络）、`PinId -> NetKey`、线路组成员与组长度（度量与数值重算用）、反查表（core 句柄 → 模型对象，用于把 core 诊断映射回游戏对象），以及**所有权表**——按「含站接地网或线路端引脚的等价类归该站址，线路组只拥有自己的 3 个部件、不拥有节点」的规则，记录每个站址/线路组拥有哪些 core 节点与元件（增量重建要按它删除与重写，存档时它就是绑定表）。
+   线路端网络不单独建节点：每个端子 `connect` 到该端线路端引脚所在的节点（$n=1$ 且引脚没有导线时端子为 `None`，由 core 实例化私有节点；$n\ge2$ 时两端必定都已接线）。组内部没有非端口网络，所以线路组只拥有上面的 3 只 core 元件、不拥有任何节点。
+6. 记录 `Assembly`：`NetKey -> NodeId`（含每个内部网络的 `(owner, net)` 键）、`(ElementId, prim, sub) -> core 句柄`、`(组键, prim) -> core 句柄`（`prim` 0 = 串联互感网络、1 = 0 端电容网络、2 = 1 端电容网络）、`PinId -> NetKey`、线路组成员与组长度（度量与数值重算用）、反查表（core 句柄 → 模型对象，用于把 core 诊断映射回游戏对象），以及**所有权表**——按「站址拥有本站全部 `StationGround`、`ProtoNet` 与 `Net` 节点，线路组只拥有自己的 3 个部件、不拥有节点」的规则，记录每个站址/线路组拥有哪些 core 节点与元件（增量重建要按它删除与重写，存档时它就是绑定表）。
 7. `world.finish_edits()`（新建世界时用 `world.load(netlist)`；读档不走这里，见「存档」），把诊断映射成 `Diag`。
 
 ```rust
@@ -879,7 +918,7 @@ enum NetKey {
 }
 ```
 
-`NetKey` 是网络的稳定键，只由模型决定，按以下优先级取：`Earth`；`StationGround(SiteId)`；类内唯一的内部网络 `ProtoNet { owner, net }`；否则 `Pins(PinId)`（取该类里 id 最小的引脚；引脚 id 全局唯一）。它进绑定表：`Earth` 单独存为 `Binding.earth`，`Pins` 写作 `NodeKey::Net`，其余与 `NodeKey` 同名。读档后用它把电学量对回 core 节点。
+`NetKey` 是网络的稳定键，只由模型决定，按以下优先级取：`Earth`；`StationGround(SiteId)`；类内唯一的内部网络 `ProtoNet { owner, net }`（没有引脚的内部网络必然只含它自己，因此也取 `ProtoNet`）；否则 `Pins(PinId)`（取该类里 id 最小的引脚；引脚 id 全局唯一）。它进绑定表：`Earth` 单独存为 `Binding.earth`，`Pins` 写作 `NodeKey::Net`，其余与 `NodeKey` 同名。读档后用它把电学量对回 core 节点。
 
 ### 原型的原语组合（首版内容包示例）
 
@@ -932,7 +971,7 @@ enum NetKey {
 
 - 站址内的一切（元件、抽头、站内导线、站接地网）只连到本站网络，或经线路端引脚连到线路组的 π 型网络；跨站导线由编辑校验拒绝（见「命令批」），所以站与站之间不会共享 core 节点。重建一个站 = 删掉本站拥有的 core 节点/元件 → 对每个在本站落点的线路组成员端，把组在该端的两个端子（串联网络的该端口 + 该端电容网络的输入）`disconnect` → 重跑本站引脚合并 → 重新执行站内每个元件的计划并 `connect` → 把这些端子重新 `connect` 到新节点；其它站的对象与 core 句柄不变。
 - 一个线路组的两端引脚分属两个站，组的 core 元件是全局的。线路组单位只拥有自己的 3 个 π 型部件、不拥有节点。改线路 = 重识别受影响的组：删旧组 → 按新组键建 π 型网络 → 把各成员两端的端子接到两站已有的节点上（$n=1$ 且引脚没有导线时保持 `None`）；**不重建站**。识别结果变化（组成员、组键或 $n$ 变了）走同一条路径：按旧 `UnitBinding` 的键删除、按新键写入，所以「拆组/并组」与「改一条线路」是同一种操作。
-- 归属规则只有一条：等价类含 `StationGround(site)` 或线路端引脚时归该落点站址，线路组不拥有站侧节点（组内部没有非端口网络，也就没有私有节点）。`UnitBinding.nodes` 只列该单位拥有的节点，线路组单位恒为空。
+- 归属规则只有一条：站址拥有本站全部 core 节点（`StationGround`、未被合并的 `ProtoNet`、合并出来的 `Net(PinId)`），线路组不拥有节点；组内部没有非端口网络，只有 $n=1$ 且某端没有导线时 core 自己实例化的私有节点（没有 `NodeId`，不进绑定表）。`UnitBinding.nodes` 只列该单位拥有的节点，线路组单位恒为空。
 - 站址/线路的新增与删除、跨站搬移都按上面两条组合；`finish_edits` 只在批末调一次；重写范围同时落在该单位的 `UnitBinding` 上。
 - 原型的原语不能跨实例共享（注册表校验的第 7 条），所以「删掉这个单位拥有的 core 对象」就是完整的回收；被重新 `connect` 的线路组端子不改组的 `PartKey`，因此不用重写它的 `UnitBinding`。
 - 目标是把「一次连线/一次放元件」的重编译范围限制在一个站或一个线路组内，而不是全网。
@@ -968,9 +1007,9 @@ enum PartKey {
 
 - 键只由模型与原型局部编号决定，与 core 槽位无关；`NodeId`/`ElementId` 才是槽位下标，读档后原样使用。
 - `UnitKey::LineGroup` 的键是组内最小的 `LineId`：组成员由模型重新识别得到，键随成员集合变化（删掉最小的成员就会换键），所以拆分/合并/改成员都表现为「删旧键、写新键」。
-- 线路组单位的 `nodes` 恒为空：组的端子都接在站侧节点上（只有 $n=1$ 且某端没有导线时才退化为 core 私有节点，私有节点不进绑定表）；`parts` 恒为 3 条。
-- `NodeKey::ProtoNet` 是元件内部网络（母线网络、变压器内部节点、中性点等）的槽号；读档不需要解释它的语义，只要所有权表完整，增量重建就能按原样删掉再建。
-- **校验**：逐条检查句柄在界内且槽位占用、节点确实是节点、元件确实是元件；每个单位的节点/部件都按原型与模型可重算（端口顺序、原语数、内部网络数；只算模型侧集合，不创建 core 对象），且每个 `PartKey` 的每个端子都指向存在的节点或 `None`；每个站址/线路组都有一条 `UnitBinding`（允许空），但**不要求**它覆盖别的单位拥有的节点。线路组另按模型重识别一次，组键（= 组内最小 `LineId`）、成员集合、$n$ 与端子表都必须逐项对上。任何一条不符都视为「模型与 core 世界不一致」，整次读档失败（事务性）。
+- 线路组单位的 `nodes` 恒为空：组的端子都接在站侧节点上（只有 $n=1$ 且某端没有导线时才退化为 core 私有节点，私有节点没有 `NodeId`、不进绑定表）；`parts` 恒为 3 条。
+- `NodeKey::ProtoNet` 是元件内部网络（母线网络、变压器内部节点、中性点等）的键；**每个 `NetDef` 都必有一个节点**：没有被导线合并时键是 `ProtoNet`，与引脚合并但仍是类内唯一内部网络时也取 `ProtoNet`，多个网络合并时归入 `Net(PinId)`。读档不需要解释它的语义，只要所有权表完整，增量重建就能按原样删掉再建。
+- **校验**：逐条检查句柄在界内且槽位占用、节点确实是节点、元件确实是元件；每个单位的节点/部件都按原型与模型可重算（端口顺序、原语数、内部网络数；每个 `NetDef` 恰有一个 `ProtoNet` 节点或归入该站的 `Net`/`StationGround`；只算模型侧集合，不创建 core 对象），且每个 `PartKey` 的每个端子都指向存在的节点或 `None`；每个站址/线路组都有一条 `UnitBinding`（允许空），但**不要求**它覆盖别的单位拥有的节点。线路组另按模型重识别一次，组键（= 组内最小 `LineId`）、成员集合、$n$ 与端子表都必须逐项对上。任何一条不符都视为「模型与 core 世界不一致」，整次读档失败（事务性）。
 - **维护**：站址/线路组的增量重建只重写该单位的 `UnitBinding`，其它单位不动；站重建时被重新 `connect` 的线路组端子只改 core 网表，不改 `Binding`。`world.compact()` 返回 `Remap`，按它重写全部 `NodeId`/`ElementId`。
 - 绑定表只存句柄与局部编号，不存参数：电气参数以 core 网表为准；main 的 `WorldModel` 存玩家可见的参数与状态，每次编辑同时写两边。
 
@@ -1062,7 +1101,7 @@ core 只在「事件替换」之后自动切一段隐式欧拉，用来压掉拓
 
 负荷按 `features.md` 的「恒功率」处理，但**不做界面元件**。这是 main 里唯一的反馈回路，做成注册表里的闭集行为 `Behavior::Injection`（定义见「原语与构建计划」）。
 
-- 每个负荷原型在计划里声明一组注入原语（首版是每相一只 `Source`，`form = Current`，直流通道为空）；注入的 P/Q 由参数与负荷水平表达式给出。
+- 每个负荷原型在计划里声明一组注入原语（首版是每相一只 `Source`，`form = Current`，直流通道为空）；注入的 P/Q 由参数与负荷水平表达式给出，表达式用 `Global(LoadLevel)` 读取 `RunState.load_level`，由 `SetLoadLevel` 改变后下一批刷新生效。
 - 刷新公式与现在一致：`S_k = (P + jQ)/n`；`U_k` 取上一次接受步的节点交流包络（峰值复相量）；`I_k = 2·conj(S_k)/conj(U_k)`；注入网络为正，负荷取负。写回该 `Source` 的交流源值为 `Complex(Const(Re(I_k)), Const(Im(I_k)))`、`dc = None`——**不能写 `Const` 单值**：core 的 `Const(f64)` 在交流通道只有实部，会把负荷的无功分量静默丢掉。换波形变体只改右端源值，`modify_element` 的失效等级必须仍是右端级；用一条黄金用例（给定电压相量与 S = P + jQ）断言注入电流的实部/虚部与功率因数。
 - 刷新时机：请求功率变化超过 0.5%、上次电压变化超过 5%、开关/拓扑提交之后、或每 50 个仿真刻（5 s）无条件刷一次。
 - 刷新预算：每 tick 最多 256 次 `modify_element`，其余按元件/原语轮转，跨 tick 分摊；大网与高流速下注入会滞后几刻，表现为负荷功率慢几拍跟随电压，不产生错误解。
@@ -1085,7 +1124,7 @@ struct SceneRow { subject: Subject, metric: MetricId, idx: u16 }
 enum Subject { System, Site(ObjId), Element(ObjId), Pin(ObjId), Line(ObjId) }   // proto 类型
 ```
 
-- 行集合由「原型声明的度量 × 实例」「端口通用度量 × 端口/抽头」「站址与系统汇总」生成。表是 `proto` 类型：`Subject` 里的对象一律是 `ObjId`，`metric` 是注册表下标。
+- 行集合由「原型声明的 `display = true` 度量 × 实例」「端口通用度量 × 端口/抽头」「站址与系统汇总」生成；规则专用的度量（`display = false`）不产生行。表是 `proto` 类型：`Subject` 里的对象一律是 `ObjId`，`metric` 是注册表下标。
 - main 另外保存一份与行对齐的内部取值索引（每行的句柄、部件/网络局部编号与取值入口），建表时一次算出；快照抽取只走这份索引，不逐行查编号。
 - 行集合只在结构变化且 `finish_edits` 成功后重建；失败时保留旧表（见「提交与重建」）。渲染拿到表后建立 `subject -> 行区间` 的索引，快照只是一段与行对齐的 `f32`。
 - 取值为 `Vec<f32>`，顺序 = 行顺序；单位由注册表的 `UnitDef` 固定，数值一律非 NaN（无意义时写 0 并在告警里说明）。交流量由 core 的峰值复相量换算成 RMS：$U_{\rm rms} = |U|/\sqrt2$、$I_{\rm rms} = |I|/\sqrt2$，功率 $P = \tfrac12\mathrm{Re}(UI^\ast)$。
@@ -1112,7 +1151,7 @@ struct Diag { severity: Severity, code: u16, subjects: Vec<Subject>, params: Vec
 struct Alarm { id: u32, level: AlarmLevel, code: u16, subjects: Vec<Subject>, since: f64, params: Vec<f64> }
 ```
 
-- **来源**：core 的 `Diagnostic`（装配/结构/求解）经反查表映射到游戏对象；main 自己的判定完全由注册表规则给出（电压越限、过载、频率、未取电、无接地、悬空端子、机组停机……都是 `AlarmRule`）。
+- **来源**：core 的 `Diagnostic`（装配/结构/求解）经反查表映射到游戏对象；main 自己的判定完全由注册表规则给出（电压越限、过载、频率、未取电、无接地、悬空端子、机组停机……都是 `AlarmRule`，主体是 `AlarmSubject`，条件由规则程序表达）。
 - **阈值**（`features.md`）：0.4 kV 侧 +7%/−10%，10 kV ±7%，35/110/220/500 kV ±10%；频率 49.8–50.2 Hz；负载率 80% 黄、100% 红。这些是注册表 `thresholds` 数据表，规则按额定电压查表。
 - **去重与稳定 id**：告警 id = 哈希 `(code, 主体集合)`，条件持续时沿用同一 id 只更新 `since`；条件消失即删除。渲染按 id 做增删，不重排列表。
 - **聚合**：每个对象最多一条「最高级别」告警行显示在对象上；完整列表按级别与时间排序。数千负荷同时失电时不逐栋发告警——按站址聚合成一条「未取电 N 户」。
@@ -1289,7 +1328,7 @@ struct Simulator {
 
 - 一个 `GameSession` 对应一次「主菜单开局/读档 → 退出回到主菜单」。`GameSession` 只在 `GameMode::Playing` 中存在；主菜单不保留世界，也不保留上一局会话。
 - 会话内 `registry` 不可变；仿真配置由 `world.sim.core` 持有，产品路径不在运行期改它。只有 testkit 的显式注入会通过 `World::set_config` 改运行时可调项（`atol`/`rtol`/`max_iter`/`max_attempts`/`implicit_euler_window`/`omega_update_interval`/`h_mode`/`event_capacity`）；`step_levels`、`omega_ref` 与 `init` 是构造期字段，注入时不能改。运行期只通过命令与运行操作修改 `WorldModel`、`Simulator` 与 `RunState`。
-- `Playing { slot }` 记录会话绑定的存档槽：读档时为读入的槽，手动保存成功后更新为该槽，新游戏为 `None`。`slot` 不进存档；退出时写 `slot`，没有绑定则写 `save/auto`。
+- `Playing { slot }` 记录会话绑定的存档槽：读档时为读入的槽，手动保存成功后更新为该槽，新游戏为 `None`。`slot` 不进存档；退出时写 `slot`，没有绑定则写 `save.auto`。
 - 世界与注册表同生共死（配置在 world 的 core 里），从类型上保证「一个世界只被一份注册表与一份配置解释」；建会话失败（新世界参数非法、配置非法、读档失败）时注册表留在主菜单，当前状态完全不动。
 - 读档解码产物就是 `GameWorld`：core 的 `StateBlob` 自带配置，成功后才把注册表移入新的 `GameSession`，不再有单独的 `SessionParts`。
 
@@ -1301,7 +1340,7 @@ struct Simulator {
   - `Load`：先读档字节，用菜单里的注册表校验并解码出 `GameWorld`（core 的 `StateBlob` 自带配置）；成功后才把注册表移入新会话，`slot = Some(slot)`；
   - 进入 `Playing` 后发 `WorldFull + Table + Snapshot`（读档再发 `RestoreUi`）。
 - `NewWorld` 与 `Load` 只在 `Menu` 接受；`Playing` 中发送按非法迁移拒绝，当前会话不变。要换游戏必须先 `BackToMenu`。
-- `BackToMenu` 只在 `Playing` 接受：先按当前会话编码并提交到绑定槽或 `save/auto`，然后销毁 `GameSession`、把注册表移回 `Menu`、发 `SessionState::Menu`。保存失败（`EditsPending`、存储错误）只记日志/诊断，仍然回主菜单，会话不保留。
+- `BackToMenu` 只在 `Playing` 接受：先按当前会话编码并提交到绑定槽或 `save.auto`，然后销毁 `GameSession`、把注册表移回 `Menu`、发 `SessionState::Menu`。保存失败（`EditsPending`、存储错误）只记日志/诊断，仍然回主菜单，会话不保留。
 - `Quit` 只在 `Menu` 接受；`Playing` 中拒绝。游戏内只有「退出到主菜单」，程序退出是主菜单的动作。退出时已提交的写由存储层完成，未完成的读/列表丢弃。
 - 退出写档的完成事件在主菜单到达；`Game` 用 `PendingStorage` 继续对账，失败只记日志，不会把已经销毁的会话重新建出来。
 
@@ -1446,7 +1485,7 @@ magic | version | proto | schema | content
 ### 读档流程
 
 ```
-1. 主菜单收到 StorageCmd::Load { slot } → Storage::read("save/<slot>") → 记 OpId
+1. 主菜单收到 StorageCmd::Load { slot } → Storage::read("save.<slot>") → 记 OpId
 2. Read 完成事件：确认仍处于 Menu；用当前注册表校验 magic/version/proto/schema/content/digest
 3. 失败 → LoadResult::Err，主菜单与注册表不动
 4. 解码 WorldModel（按固定顺序重新发号）、RunState、Binding、core_state、ui_blob
@@ -1465,12 +1504,12 @@ magic | version | proto | schema | content
 
 ### 槽位、设置与版本
 
-- 存档槽位：`save/0` 起，最多 8 个手动槽 + `save/auto`；列表经 `Storage::list` 过滤前缀，按槽号排序。
+- 存档槽位：`save.0` 起，最多 8 个手动槽 + `save.auto`；列表经 `Storage::list` 过滤 `save.` 前缀，按槽号排序。
 - 设置单独一个键 `settings`：主体是渲染的 UI blob（音量、缩放、键位、色盲模式等）；main 自己的少量项（上次流速、上次地图预设）由 main 写进同一个键的独立段，读入后刷新 `GameConfig`。默认仿真配置不进 settings：它由 `Config::default()` + 游戏覆盖在构造期确定。设置同步用 `SaveUi(blob)`（渲染每 2 s 一次、进入世界/存档/退出前各一次），读取用 `LoadSettings`。
 - 版本迁移：首版不做；`version`、`proto`、`schema` 或 `content` 不符直接拒绝并提示（pre-alpha 策略）。
-- 自动存档：只在 `Playing` 生效，按**墙钟**每 5 分钟触发一次，只在「没有待提交编辑、`solver != CoreInvalid`」的 tick 上写 `save/auto`；`to_bytes` 同步完成，允许这一次卡顿。失败（平台存储不可用或 `EditsPending`）只记日志、不打断游戏；自动存档不改变 `Playing.slot`。
+- 自动存档：只在 `Playing` 生效，按**墙钟**每 5 分钟触发一次，只在「没有待提交编辑、`solver != CoreInvalid`」的 tick 上写 `save.auto`；`to_bytes` 同步完成，允许这一次卡顿。失败（平台存储不可用或 `EditsPending`）只记日志、不打断游戏；自动存档不改变 `Playing.slot`。
 - 手动存档：成功后把 `Playing.slot` 更新为该槽；失败保持原绑定。
-- 退出存档：`BackToMenu` 时写 `Playing.slot`，没有绑定则写 `save/auto`。编码或提交失败只记日志/诊断，仍然销毁会话并回主菜单；写完成事件在主菜单到达，失败只记日志。
+- 退出存档：`BackToMenu` 时写 `Playing.slot`，没有绑定则写 `save.auto`。编码或提交失败只记日志/诊断，仍然销毁会话并回主菜单；写完成事件在主菜单到达，失败只记日志。
 - `Quit` 只在主菜单接受，返回 `Exit`；已提交的写由存储层完成，未完成的读/列表丢弃。
 
 ## 消息协议（ccineud-common）
@@ -1692,7 +1731,7 @@ ccineud-main/
 - **原语边界**：装配只生成 core 内置变体；不生成 `Dynamic`；不生成 `R = 0`；任何内容都无法绕过注册表校验把任意表达式送进 core。
 - **确定性**：同一存档 + 同一命令/操作序列 → 逐位相同的模型、网表、快照序列；装配顺序、计划展开顺序、槽位与 `ObjId` 分配、遍历顺序与刷新轮转全部可复现；哈希表不参与顺序决定。
 - **句柄**：main 内部句柄不带代数、与 core 同形；删除后立即从模型里摘除，越界与空槽被拒绝。跨 crate 一律用 `ObjId`：一个编号只属于一个逻辑对象；撤销恢复同一对象时编号重现，删除后到恢复前解析失败，恢复后仍是同一对象而不会命中新对象；读档后按固定顺序重新发号。
-- **端口与网络**：固定端口顺序与原型的声明一致；每个固定端口恰好一条 `PortBind`，抽头只挂在 `Proto.taps` 声明的内部网络上；端口引脚与其绑定的内部网络同类，所以母线端口与同一导体的抽头必然合并；含内部网络或站接地网的等价类总建节点，只有「单引脚且无内部网络」的类不建；每站一个合成的站接地网节点，与 grounding 元件无关；地节点唯一且是偏好参考点。
+- **端口与网络**：固定端口顺序与原型的声明一致；每个固定端口恰好一条 `PortBind`，抽头只挂在 `Proto.taps` 声明的内部网络上；端口引脚与其绑定的内部网络同类，所以母线端口与同一导体的抽头必然合并；每个 `NetDef` 都入并查集并得到一个节点（无引脚的网络取 `ProtoNet`，多个网络合并时取 `Net`），含内部网络或站接地网的等价类总建节点，只有「单引脚且无内部网络、也不含站接地网」的类不建；每站一个合成的站接地网节点，与 grounding 元件无关；地节点唯一且是偏好参考点。
 - **线路几何**：`line_geometry` 是 main 与 render 共用的纯函数；`length_km` 等于两端点折线长度、非负；端点、退化情形与 `from == to` 的拒绝规则可测试。`route_port` 解析出的挂点位置随放置旋转变化（`route_point` 是同一份实现），`Waypoint` 与挂点混排时折线顺序不变。路由骨架与组骨架长度用同一套端点规则，骨架里不含挂点下标，同一条线路换挂点（`route_port`）不改变骨架。
 - **地图生成**：`mapgen` 是 main 与 render 共用的纯函数；同一 `(preset, seed, chunk)` 得到同一地块与装饰数组；`ChunkEdit` 只含材质覆盖与装饰下标，不含世界对象。
 - **装配**：同一模型整体装配与增量维护结果逐项一致；计划编译与手写「黄金网表」逐项一致；变压器按满秩装配；站外元件（杆塔）不产生 core 节点或元件，挂点也不产生引脚或节点，移动/旋转/改参数/删除杆塔不改变拓扑（只重算线路组的 $\ell$ 与矩阵）；带额外未知量的原型（若将来引入）随 core 状态一起存档、不破坏绑定。
@@ -1705,7 +1744,7 @@ ccineud-main/
 - **告警**：规则求值不按类型分支；id 由 `(code, 主体集合)` 决定、条件持续时不抖动；聚合规则生效（不逐栋发未取电告警）；阈值与 `features.md` 一致。
 - **编辑**：命令短路时已应用部分不回滚且模型增量如实反映；撤销/重做只覆盖建造类命令；状态操作不产生撤销项；跨站导线、跨站抽头与第二个 grounding 元件被拒绝。线路路由按 `RouteNode` 顺序应用，挂点下标越界即拒绝；移动、旋转、改参数或删除杆塔后引用它的线路长度与数值同步更新，组的成员不变；改一条成员的 route 让骨架或端锚点变化时，批末重识别会拆组/并组，旧的 `UnitBinding` 按键删除、新的按键写入，撤销后恢复原分组。
 - **存档**：`GameSession::to_bytes` → 读档解码往返后模型、core 世界（含配置）、绑定表、运行状态与 UI blob 逐位一致；`ObjId` 不参与比较，读档后按固定顺序重新发号且撤销栈清空；两次「无编辑、无推进」的保存得到相同字节；损坏的 digest/版本/内容哈希被拒；`core 处编辑中` 时 `to_bytes` 以 `EditsPending` 失败；`World::restore` 失败或绑定表任一句柄不合法时读档整体失败、主菜单不动。线路组不进存档：读档后按模型重新识别，必须与 `Binding` 里的组键、成员数与 3 个 `PartKey` 逐项一致，不一致即整档失败。
-- **绑定表**：每个节点的归属唯一；每个单位只列自己拥有的节点与元件（允许空单位）；每个部件的端子都指向存在的节点或 `None`；线路组单位不拥有节点、恰有 3 个部件，键等于组内最小 `LineId`；`compact`、站址/线路组增量重建与站重建时的线路组端子重连之后句柄全部有效；绑定表与内存里的 `Assembly` 逐项相同。
+- **绑定表**：每个节点的归属唯一；每个单位只列自己拥有的节点与元件（允许空单位）；站址拥有本站全部 `StationGround`/`ProtoNet`/`Net` 节点，线路组不拥有节点；每个 `NetDef` 对应的节点都在其所属站址的 `UnitBinding` 里；每个部件的端子都指向存在的节点或 `None`；线路组单位恰有 3 个部件，键等于组内最小 `LineId`；`compact`、站址/线路组增量重建与站重建时的线路组端子重连之后句柄全部有效；绑定表与内存里的 `Assembly` 逐项相同。
 - **消息**：编解码往返逐字节一致；非法帧不 panic；序号跳变触发重同步；增量版本不连续被拒绝；模型增量先于 `Table` 到达时旧表继续可用；重同步后状态一致；对象里的 `ProtoId`、表中的 `MetricId` 必须在注册表里解析得到，失败时整条对象/消息被拒绝而不是猜测。
 - **资源**：单 tick 消息处理与仿真在预算内（仿真刻子预算 6 ms）；竞技场无泄漏；`ObjId` 单调递增且一个编号只对应一个逻辑对象；撤销栈有上限。引擎不设容量常量，但计划编译、符号三角化、图层求值都必须是线性或近线性的，不能因为一个巨大维度预分配定长表。
 
@@ -1721,8 +1760,8 @@ ccineud-main/
 | `ccineud-core` | `export_state` 已能整份导出配置、网表、事件与状态；需要 `World::restore(blob)` 在空 World 上整体还原（配置与网表都在 blob 内）与 `World::set_config` 受控改写运行时可调项 | `export_state` ✅；`restore(blob)` ✅；`set_config` ✅ |
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象、原型与状态；`Dynamic` 不可存档，main 不使用 | ✅ |
 | `ccineud-core` | 不设容量上限；规模由上层内容与参数决定，非法声明以诊断返回 | ✅ |
-| `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |
-| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、材质、度量、符号、规则、表达式、原语、地图预设与图层、站外结构的挂点定义）；纯函数 `mapgen`（图层/材质/装饰生成与放置谓词求值）与 `line_geometry`（挂点解析、路由骨架、线路端点与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
+| `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry` 与按指定空闲槽位写回的 `insert_at`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |
+| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、材质、度量、符号、规则与规则程序、表达式与 `Instr` 指令集、原语、地图预设与图层、站外结构的挂点定义）；纯函数 `mapgen`（图层/材质/装饰生成与放置谓词求值）与 `line_geometry`（挂点解析、路由骨架、线路端点与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx` / `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
 | `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号/材质/度量/地图预设与挂点描述；把 `RegistryMeta` 当作可整体替换的注册表（启动一次，主菜单内容刷新时重发），在 `Menu` 中清空世界镜像；用同一份 `mapgen`/`line_geometry`（含 `route_point`）做预览；不假设 main 的 tick 与帧对齐 | — |
 

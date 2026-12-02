@@ -4,7 +4,7 @@
 
 语义冲突时以 [`ccineud-main.md`](ccineud-main.md) 为准，crate 级分工以 [`implementations.md`](implementations.md) 为准；本文只规定「怎么测」，不改变被测定语义。文中 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息名、错误码、`GameWorld`、`Binding`、`UnitKey`、`PartKey`、`NodeKey` 等均沿用 main 文档的定义。
 
-本文共给出 448 条具体用例（`IT-*` 441 条、`E2E-*` 7 条）与 21 条通用负例/后置模板，覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息与会话状态。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
+本文共给出 449 条具体用例（`IT-*` 442 条、`E2E-*` 7 条）与 21 条通用负例/后置模板，覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息与会话状态。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
 
 ## 定位与范围
 
@@ -430,10 +430,10 @@ impl Rng {
 |:--|:--|
 | `INV-ASM-01` | 绑定表覆盖每个站址与每个线路组各一条 `UnitBinding`（允许空）；不重复 |
 | `INV-ASM-02` | 每个 `NodeKey`/`PartKey` 的句柄在界内且槽位占用、类型正确 |
-| `INV-ASM-03` | 每个节点的所有权唯一（站接地网/线路端等价类归落点站，线路组不拥有节点） |
+| `INV-ASM-03` | 每个节点的所有权唯一（站址拥有 `StationGround`/`ProtoNet`/`Net` 节点，线路组不拥有节点） |
 | `INV-ASM-04` | 每个线路组单位恰有 3 个 `PartKey`（0 串联互感、1/2 端电容网络），键 = 组内最小 `LineId`；成员按 `LineId` 升序 |
 | `INV-ASM-05` | 每个部件的每个端子指向存在的节点或 `None`；`n=1` 且端引脚无导线时允许 `None` |
-| `INV-ASM-06` | 地节点唯一、`is_prefered_reference`；每站一个合成站接地网节点；含内部网络或站接地网的等价类必建节点，单引脚无内部网络不建 |
+| `INV-ASM-06` | 地节点唯一、`is_prefered_reference`；每站一个合成站接地网节点；每个 `NetDef`（含无引脚的网络）都有节点；含内部网络或站接地网的等价类必建节点，单引脚无内部网络不建 |
 | `INV-ASM-07` | 装配顺序确定：地 → 站址升序 → 站内网络/元件/原语 → 线路组按键升序；同一模型两次整体装配逐字节相同 |
 | `INV-ASM-08` | 增量维护结果与 `assemble(&WorldModel, &Registry)` 整体重装逐项一致（`Sim::rebuild_and_compare`） |
 | `INV-ASM-09` | 不生成 `Dynamic`、不生成 `R = 0` 支路；生成的原语只属于 core 内置变体 |
@@ -449,7 +449,7 @@ impl Rng {
 | `INV-LIFE-02` | `Boot`/`Menu` 不出现 `WorldFull`/`WorldDelta`/`Table`/`Snapshot`；`SessionState::Menu` 后镜像为空 |
 | `INV-LIFE-03` | 一个 `GameSession` 内 `registry` 与 `world.sim.core` 的配置不变（testkit 注入除外）；`Playing` 中不发 `RegistryMeta` |
 | `INV-LIFE-04` | `NewWorld`/`Load` 只在 `Menu` 接受；`Quit`/`Exit` 只在 `Menu` 接受；非法迁移拒绝且状态不变 |
-| `INV-LIFE-05` | `BackToMenu` 先写绑定槽或 `save/auto`，再销毁会话并回 `Menu`；编码/存储失败仍回 `Menu`，只记日志/诊断 |
+| `INV-LIFE-05` | `BackToMenu` 先写绑定槽或 `save.auto`，再销毁会话并回 `Menu`；编码/存储失败仍回 `Menu`，只记日志/诊断 |
 | `INV-LIFE-06` | `GameConfig` 只影响下一次 `NewWorld`；会话的 `core::Config` 随 `StateBlob` 存档、只经显式注入改运行时可调项 |
 | `INV-LIFE-07` | `Game.ids` 跨会话单调；`NewWorld`/读档都不复用上一会话的 `ObjId` |
 | `INV-LIFE-08` | `Menu` 中 `ContentSource` stamp 变化 → 重载并重发 `RegistryMeta`；校验失败 → `Fatal`；`Playing` 中不换 |
@@ -477,7 +477,7 @@ impl Rng {
 | `INV-SCENE-02` | 快照长度 = 表行数；`table_version` 配对；值全 finite，无意义写 0 |
 | `INV-SCENE-03` | 结构变化且 `finish_edits` 成功后表版本 +1；失败时保留旧表，失效行取 0，模型增量照发 |
 | `INV-SCENE-04` | 表中主体可用 `ObjId` 解析；撤销恢复的同一对象行继续有效；读档后按新编号重建 |
-| `INV-SCENE-05` | 告警 id = `hash(code, 主体集合)`，条件持续时不抖动；消失即删；级别取主体最高级 |
+| `INV-SCENE-05` | 告警 id = `hash(code, 主体集合)`，条件持续时不抖动；消失即删；级别取主体最高级；规则程序只读 `Arg`/`Stat`/`Limit` 并返回 bool |
 | `INV-SCENE-06` | 阈值来自注册表：0.4 kV +7%/−10%、10 kV ±7%、35/110/220/500 kV ±10%；频率 49.8–50.2 Hz；负载率 80/100% |
 | `INV-SCENE-07` | 未取电按站址聚合，不逐栋发告警；聚合计数与逐对象求和一致 |
 | `INV-SCENE-08` | `Snapshot` 里交流量是 RMS（峰值 /√2），功率 `½Re(UI*)`；线路电流取所属组端口 $k$ 且按规范方向 |
@@ -510,7 +510,7 @@ impl Rng {
 | `INV-SAVE-06` | 每次写入/读取恰好一个完成事件；FIFO；退出时已提交的写不丢、未完成的读/列表丢弃 |
 | `INV-SAVE-07` | 单键写入进程内原子：只读到旧值或新值；`list` 按字节序升序 |
 | `INV-SAVE-08` | 自动存档只在 `Playing` 且「无待提交编辑、非 `CoreInvalid`」的 tick 触发；失败只记日志 |
-| `INV-SAVE-09` | 退出存档写绑定槽或 `save/auto`；保存失败仍销毁会话并回主菜单；写完成事件在 `Menu` 交付且只记日志 |
+| `INV-SAVE-09` | 退出存档写绑定槽或 `save.auto`；保存失败仍销毁会话并回主菜单；写完成事件在 `Menu` 交付且只记日志 |
 
 ## 确定性与重放测试
 
@@ -675,7 +675,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SESS-004` | 主菜单 `NewWorld` 覆盖两张地图 × 三种开局 × `load_level` 边界（0.5、1.0、2.0）× `start_of_day`（0、21600、86399） | 每次成功新建 `GameSession` 并进入 `Running`；`WorldFull + Table + Snapshot`；种子电网/示例电网对象数与内容声明一致 |
 | `IT-SESS-005` | 主菜单 `NewWorld` 参数非法：地图/开局未知、`load_level` 越界、`start_of_day` 越界或 NaN、`GameConfig.default_sim` 非法（如空 `step_levels`） | 拒绝并保持 `Menu`；不创建会话；注册表与存档列表不变 |
 | `IT-SESS-006` | `Playing` 中发 `NewWorld` 或 `Load` | 拒绝（非法迁移）；当前会话、模型、表与时间全部不变；旧 `ObjId` 仍有效；要换游戏必须先 `BackToMenu` |
-| `IT-SESS-007` | `BackToMenu`：运行中、暂停中、失败中、`CoreInvalid` 中 | 先写绑定槽或 `save/auto`，再销毁 `GameSession` 并进入 `Menu`；世界不再推进；命令被拒；`session()` 不可用；退出存档失败仍回 `Menu`，只记日志/诊断 |
+| `IT-SESS-007` | `BackToMenu`：运行中、暂停中、失败中、`CoreInvalid` 中 | 先写绑定槽或 `save.auto`，再销毁 `GameSession` 并进入 `Menu`；世界不再推进；命令被拒；`session()` 不可用；退出存档失败仍回 `Menu`，只记日志/诊断 |
 | `IT-SESS-008` | `Quit` / `Exit`：主菜单正常、有待完成写；`Playing` 中发送 | `Menu` 中返回 `Exit`，已提交的写完成、未完成的读/列表丢弃；`Playing` 中拒绝且状态不变 |
 | `IT-SESS-009` | 协议版本不符 | `Fatal`；渲染进入错误页；`Peer` 断言此后不再发命令 |
 | `IT-SESS-010` | 注册表 schema 不符 / content 校验失败 | 启动时 `Fatal`；错误码区分两者；不进入 `Menu`，不建会话 |
@@ -691,7 +691,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SESS-020` | `Menu` 中内容刷新：用 `replace_content_source` 换内容并 tick | 重新加载 + 校验后重发 `RegistryMeta`，注册表整体替换；没有世界消息；`ListSaves` 等菜单操作继续可用；校验失败进 `Fatal` |
 | `IT-SESS-021` | `Playing` 中 `replace_content_source` 入队新内容，随后 `BackToMenu` | `Playing` 中不发 `RegistryMeta`、不换注册表；退出存档按旧注册表写入；回 `Menu` 后应用新来源、刷新并重发 `RegistryMeta`；用新注册表读旧档按 content 不符拒绝 |
 | `IT-SESS-022` | 连续两局：`NewWorld` A → 建对象 → `BackToMenu` → `NewWorld` B | 第二局不继承 A 的世界；`Game.ids` 单调，B 的编号从 A 的高水位继续；A 的旧 `ObjId` 在 B 中 `UnknownObject` |
-| `IT-SESS-023` | 手动存档绑定与退出存档 | `Playing` 中手动保存 `save/3` 成功后，`BackToMenu` 写 `save/3`；未手动保存的新游戏退出写 `save/auto`；自动存档不改变绑定 |
+| `IT-SESS-023` | 手动存档绑定与退出存档 | `Playing` 中手动保存 `save.3` 成功后，`BackToMenu` 写 `save.3`；未手动保存的新游戏退出写 `save.auto`；自动存档不改变绑定 |
 
 ### 注册表与内容 `IT-REG`
 
@@ -716,7 +716,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-REG-017` | 计划缓存：重复 `(ProtoId,dims)` 不新增；不同 dims 各一条；内容哈希变化后旧缓存失效 | 缓存条目数与组合数一致；哈希变化触发 `ContentError` 拒绝旧档 |
 | `IT-REG-018` | `stress` 夹具：64 相、128 端口、64 挂点、16 内部网络 | 计划展开与装配线性完成（时间上限宽松，只防二次方）；无容量常量截断 |
 | `IT-REG-019` | 单位/小数位/标签/文本键完整性 | 每条度量引用的单位存在；每个规则 `text_key` 存在；未知标签引用被校验拒绝 |
-| `IT-REG-020` | 表达式程序：类型正确、引用存在、无环；栈式程序求值与 AST 参考求值一致 | 随机表达式 1000 例结果一致（容差 1e-12） |
+| `IT-REG-020` | 表达式与程序：`Expr` 类型正确、引用存在、无环；编译成 `Instr` 后栈类型与栈深正确；计划程序不含 `Arg`/`Stat`/`Limit`，派生度量只经 `Arg`，规则程序只经 `Arg`/`Stat`/`Limit`；`Arg`/`Stat` 下标与规则返回类型正确 | 随机表达式/程序 1000 例与 AST 参考求值一致（容差 1e-12）；越界 `Arg`/`Stat`、类型错与规则返回非 bool 在启动校验期拒绝 |
 | `IT-REG-021` | `ContentSource` 生命周期：启动加载一次；`Menu` 中 stamp 变化才重载 | 未变化时不重复 `load`；变化时重新加载 + 校验并重发 `RegistryMeta`；失败进 `Fatal` |
 | `IT-REG-022` | 内容刷新前后计划缓存 | 内容哈希变化后旧计划缓存作废；新注册表下同一 `(ProtoId, dims)` 重新编译；不跨注册表复用计划 |
 
@@ -998,7 +998,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-ASM-001` | `minimal` 单站单元件整体装配 | 与手写黄金网表逐项一致：节点、元件、端子、地节点、私有节点 |
+| `IT-ASM-001` | `minimal` 单站单元件整体装配 | 与手写黄金网表逐项一致：节点、元件、端子、地节点、每个内部网络的节点（含无引脚网络） |
 | `IT-ASM-002` | 站址升序装配顺序 | 节点/元件创建顺序与 `SiteId` 升序一致；同站网络→元件→原语顺序 |
 | `IT-ASM-003` | 线路组在全部站之后装配，按组键升序 | 顺序与 `LineId` 升序一致；与组内成员顺序区分 |
 | `IT-ASM-004` | 同一模型两次整体装配 | 网表逐字节相同；绑定表逐项相同 |
@@ -1008,14 +1008,15 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ASM-008` | 增量维护 vs 整体重装 | `Sim::rebuild_and_compare` 对每个随机编辑序列返回相等（节点/部件/端子/所有权） |
 | `IT-ASM-009` | 站外结构装配 | 不产生 core 节点/元件；移动/旋转/改参/删除只改长度/矩阵，不改拓扑 |
 | `IT-ASM-010` | 地节点与站接地网 | 全局地唯一且偏好参考；每站一个合成站接地网节点；无接地网元件时节点存在但不连地 |
-| `IT-ASM-011` | 含内部网络/站接地网/≥2 引脚的等价类 | 建 core 节点；单引脚无内部网络不建；空抽头不建 |
+| `IT-ASM-011` | 含内部网络/站接地网/≥2 引脚的等价类 | 建 core 节点；每个 `NetDef`（含无引脚网络）都建节点；单引脚无内部网络不建；空抽头不建 |
 | `IT-ASM-012` | 不生成 `Dynamic` / `R = 0` | 遍历网表断言；若内容试图生成则装配拒绝并 `CoreInvalid` |
 | `IT-ASM-013` | 变压器满秩、互感网络端口 | 每相 2/3 端口；励磁与漏抗存在；额外未知量正确 |
 | `IT-ASM-014` | 线路组矩阵：`L = (1-k_x)D_L + k_x√D_L 11ᵀ√D_L`、`C` 同理 | 与公式逐元素一致；对称正定；`n=1` 退化为对角 |
 | `IT-ASM-015` | 组端子接法 | 串联网络 `2k`/`2k+1` 接成员 `k` 两端；电容网络前 `n` 接各端、最后接同一个地节点 |
-| `IT-ASM-016` | `n=1` 且端引脚无导线 | 端子为 `None`，由 core 实例化私有节点；不进绑定表节点 |
+| `IT-ASM-016` | `n=1` 且端引脚无导线 | 端子为 `None`，由 core 实例化私有节点（无 `NodeId`）；不进绑定表节点；与站内 `NetDef` 的节点无关 |
+| `IT-ASM-017` | 无引脚的内部网络（变压器中性点等）的节点归属与回收 | 每个 `NetDef` 恰有一个节点、归属该站址的 `UnitBinding.nodes`；重建/删除站后旧节点被删除、新节点重建；`compact` 后句柄有效 |
 | `IT-BIND-001` | 每个站址/线路组一条 `UnitBinding` | 数量与模型单位数一致；允许空；不重复 |
-| `IT-BIND-002` | 节点所有权 | 每个 `NodeKey` 只属于一个单位；线路组单位 `nodes` 为空 |
+| `IT-BIND-002` | 节点所有权 | 每个 `NodeKey` 只属于一个单位；站址拥有本站全部 `StationGround`/`ProtoNet`/`Net` 节点；线路组单位 `nodes` 为空 |
 | `IT-BIND-003` | 部件所有权 | 站内 `PartKey::Prim(element, prim, sub)`；线路组恰 3 个 `LineGroupPrim`（0/1/2） |
 | `IT-BIND-004` | 句柄有效性 | 所有 `NodeId`/`ElementId` 在界内且槽位占用、类型正确；每个部件端子指向存在节点或 `None` |
 | `IT-BIND-005` | `Binding.world_version` | 与 `WorldModel.version` 一致（失败批也更新） |
@@ -1042,7 +1043,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-SCENE-001` | 各对象类型的行集合 | 原型度量 × 实例、端口/抽头通用度量、站址/系统汇总都出现；数量与夹具声明一致 |
+| `IT-SCENE-001` | 各对象类型的行集合 | 原型 `display = true` 的度量 × 实例、端口/抽头通用度量、站址/系统汇总都出现；`display = false` 的规则专用度量不成行；数量与夹具声明一致 |
 | `IT-SCENE-002` | 行顺序 | 按主体编号与 `MetricId` 升序；同一模型重复建表顺序相同 |
 | `IT-SCENE-003` | 快照对齐 | `values.len() == rows.len()`；`table_version` 配对；行数变化时表先到 |
 | `IT-SCENE-004` | 数值有限 | 全部 finite；无意义写 0；无 NaN/Inf |
@@ -1059,7 +1060,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SCENE-015` | 空世界/菜单 | 表为空或只有系统行；快照长度匹配；无 panic |
 | `IT-SCENE-016` | 50000 行快照 | 编码/解码在预算内；值缓冲复用；10 Hz 不分配增长（release） |
 | `IT-SCENE-017` | 表-快照版本异常 | 旧快照被丢弃；表丢失触发 `RequestResync`；行数不符按协议错误处理 |
-| `IT-SCENE-018` | `MetricSource` 解析 | 每条度量都能解析为访问器；引用不存在的网络/部件/参数在启动校验期拒绝 |
+| `IT-SCENE-018` | `MetricSource` 解析 | 每条进入显示表的度量都能解析为访问器；规则专用的 `State`/`PinConnected`/`ObjectCount` 在规则上下文解析；引用不存在的网络/部件/参数在启动校验期拒绝 |
 
 ### 告警、诊断、日志、统计与目标 `IT-ALARM`
 
@@ -1068,8 +1069,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ALARM-001` | 电压上/下限：0.4 kV（+7%/−10%）、10 kV（±7%）、35/110/220/500 kV（±10%） | 等于边界不告警；超过/低于才告警；级别按规则；按额定电压查表 |
 | `IT-ALARM-002` | 频率 49.8/50.2 Hz 边界 | 内不告警，外告警；持续时 id 稳定 |
 | `IT-ALARM-003` | 负载率 80%/100% 边界（线路、变压器、母线） | <80 无；80 ≤ x < 100 黄；≥100 红；不自动跳闸 |
-| `IT-ALARM-004` | 未接线端子、线路末端悬空 | 对应告警；接线后消失；同一对象只显示最高级 |
-| `IT-ALARM-005` | 无接地站址 | 信息/警告级提示；不阻止运行；加接地网后消失 |
+| `IT-ALARM-004` | 未接线端子、线路末端悬空 | 由 `AlarmSubject::Pin` + `PinConnected` 规则判定；接线后消失；同一对象只显示最高级 |
+| `IT-ALARM-005` | 无接地站址 | `Site` 规则用 `ObjectCount` 判定站内 grounding 元件数为 0；信息/警告级提示；不阻止运行；加接地网后消失 |
 | `IT-ALARM-006` | 负荷未取电 | 按站址聚合成一条「未取电 N 户」；计数 = 逐栋求和；不逐栋发 |
 | `IT-ALARM-007` | 告警去重与生命周期 | 条件持续时同一 id、`since` 不变；消失即删；再次出现 id 相同或按规则重算（固定并测试） |
 | `IT-ALARM-008` | 告警主体与参数 | `subjects` 是 `ObjId`；`params` 是数字；`text_key` 可在注册表解析 |
@@ -1132,11 +1133,11 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SAVE-016` | 线路组不存档、读档重识别 | 组键/成员/3 个部件与 `Binding` 一致；不一致整档失败 |
 | `IT-SAVE-017` | `sim_time` 与 core `t` 不一致 | 以 core `t` 为准对齐 `sim_time`，记诊断；不崩溃 |
 | `IT-SAVE-018` | `core_state` 损坏 | `World::restore` 失败；整档拒绝；主菜单不动 |
-| `IT-SAVE-019` | 槽位：`save/0`..`save/7`、`save/auto` | 8 个手动 + 自动；键名合法；互相不覆盖；删除/覆盖正确 |
+| `IT-SAVE-019` | 槽位：`save.0`..`save.7`、`save.auto` | 8 个手动 + 自动；键名合法；互相不覆盖；删除/覆盖正确 |
 | `IT-SAVE-020` | `ListSaves` | 按槽号/键字节序升序；过滤前缀；只含存档不含设置；带大小；主菜单与游戏中都可用 |
 | `IT-SAVE-021` | `DeleteSave` 存在/不存在 | 存在删除并回执；不存在成功或明确错误（固定）；列表更新 |
 | `IT-SAVE-022` | 主菜单读不存在的槽 | 明确错误；主菜单与注册表不动，不产生会话 |
-| `IT-SAVE-023` | 自动存档：5 分钟墙钟 | 只在 `Playing`；到点且无待提交编辑、非 `CoreInvalid` 时写 `save/auto`；失败只记日志、不打断；不改变绑定槽 |
+| `IT-SAVE-023` | 自动存档：5 分钟墙钟 | 只在 `Playing`；到点且无待提交编辑、非 `CoreInvalid` 时写 `save.auto`；失败只记日志、不打断；不改变绑定槽 |
 | `IT-SAVE-024` | 自动存档跳过条件 | 有待提交编辑/`CoreInvalid`/在 `Menu` 时不写；下一次满足条件再写 |
 | `IT-SAVE-025` | 设置键 `settings` | UI blob + main 小项（上次流速/地图预设）分段；不含默认仿真配置；与存档键互不影响 |
 | `IT-SAVE-026` | `LoadSettings`/`SaveUi` 时序 | 启动先读设置再应用；`SaveUi` 每 2 s 节流；进世界/存档/退出前各一次；只影响 `GameConfig.last_speed`/`last_map` 与下一局 |
@@ -1144,7 +1145,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SAVE-028` | 大世界存档 | 数 MB 量级；`export_state` 成功；保存/读档在允许的卡顿内；字节可复现 |
 | `IT-SAVE-029` | 存储错误注入：`Quota`/`Unavailable`/`Io` | `StorageResult` 对应错误；`Save` 失败不产生坏档；`Load` 失败主菜单不动；可重试 |
 | `IT-SAVE-030` | 退出时未完成的请求 | 写/删除落盘；读/列表丢弃；不产生完成事件；重进可读到 |
-| `IT-SAVE-031` | 退出存档目标 | 从 `save/3` 读入的会话退出写 `save/3`；新游戏未手动保存退出写 `save/auto`；手动保存成功后绑定更新 |
+| `IT-SAVE-031` | 退出存档目标 | 从 `save.3` 读入的会话退出写 `save.3`；新游戏未手动保存退出写 `save.auto`；手动保存成功后绑定更新 |
 | `IT-SAVE-032` | 退出存档失败 | `EditsPending`/`Quota`/`Unavailable` 时仍销毁会话并回 `Menu`；只记日志/诊断；旧档仍可读；无坏档 |
 | `IT-SAVE-033` | 退出存档完成事件 | 写完成在 `Menu` 到达；`Game` 继续对账；失败只记日志；不重建会话 |
 | `IT-STOR-001` | 每个被接受的请求恰好一个完成事件 | 无重复、无丢失；`OpId` 不复用 |
@@ -1444,7 +1445,7 @@ lib 文档的「空后端」小节已按本节同步接口形状与语义；两�
 | `storage() -> StorageView` | 内存存档只读访问：`get(key) -> Option<&[u8]>`、`entries() -> Vec<EntryInfo>` | 存档字节比较、损坏档构造、列表与往返断言 | P0 |
 | `storage_mut() -> StorageMut` | 内存存档直写：`inject(key, bytes) -> Result<(), StorageError>`，只在两次 tick 之间调用 | 读档前注入任意字节（含损坏档、空值） | P0 |
 | `fail_next_storage(err)` | 下一个被接受的请求以 `Quota`/`Unavailable`/`Io` 完成；请求仍被接受、完成仍恰一次且仍在下一 tick | 失败路径与可重试性 | P0 |
-| `fail_storage(fault, err)` / `clear_storage_faults()` | 按 `StorageFault { kind, key_prefix }` 持续匹配；只改完成结果，不改提交校验与键规则 | 只让 `save/…` 的写失败、只让 `list` 不可用等定向故障 | P0 |
+| `fail_storage(fault, err)` / `clear_storage_faults()` | 按 `StorageFault { kind, key_prefix }` 持续匹配；只改完成结果，不改提交校验与键规则 | 只让 `save.` 前缀的写失败、只让 `list` 不可用等定向故障 | P0 |
 | `set_completion_order(CompletionOrder)` | 改变后端**通知完成**的顺序（默认 `Fifo`；`Reverse` 为确定性倒序），执行与可见性仍严格按提交顺序；交付顺序始终按提交顺序 | `IT-STOR-003` 的乱序完成后端 | P1 |
 | `storage_trace()` / `take_storage_trace()` | `(tick, OpId, kind, key, phase)` 的提交/完成/交付/丢弃日志；`take_*` 取走并清空 | FIFO、恰好一次、下一 tick、退出丢弃的显式断言 | P1 |
 | 退出后只读查询 | `tick` 返回 `Exit` 后写/删除已落盘，未交付的完成事件被丢弃；之后只能读 `storage()`/`storage_trace()`/`frames()`/`to_*`/`clock()` | `IT-SESS-008/017`、`IT-SAVE-030/032/033` | P1 |
