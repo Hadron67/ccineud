@@ -1,6 +1,6 @@
 //! Simulation configuration: pure data, so the compiled product is a function
-//! of `(netlist, config)` and the whole configuration can enter an archive
-//! digest.
+//! of `(netlist, config)` and the whole configuration can be stored in an
+//! archive and enter its digest.
 //!
 //! It lives at the crate root (rather than inside `world`) because both `run`
 //! and `world` consume it and it must stay below both.

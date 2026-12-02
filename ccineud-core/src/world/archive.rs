@@ -1,18 +1,20 @@
-//! Deterministic archive of `(netlist, events, state)`.
+//! Deterministic archive of `(config, netlist, events, state)`.
 //!
 //! The blob layout is fixed and little-endian:
 //!
-//! `version:u8 | digest:16 | netlist | events | state`
+//! `version:u8 | digest:16 | config | netlist | events | state`
 //!
-//! The digest covers the canonical netlist encoding plus the whole
-//! configuration (the configuration itself is not stored). `import_state`
-//! rejects a blob whose digest does not match the current netlist and config;
-//! there is no silent migration. Netlists containing `Dynamic` variants cannot
-//! be archived without a host-side factory, and `export_state` reports that
-//! instead of writing a bad blob.
+//! The blob carries the whole configuration, so a restored world is
+//! self-contained: the caller no longer supplies the configuration that was
+//! used to write it. The digest covers the canonical netlist encoding plus the
+//! canonical configuration encoding, and `import_state` rejects a blob whose
+//! stored configuration or netlist differs from the current world; there is no
+//! silent migration. Netlists containing `Dynamic` variants cannot be archived
+//! without a host-side factory, and `export_state` reports that instead of
+//! writing a bad blob.
 
-use crate::config::{Config, HMode, InitTarget, Segment};
-use crate::diag::{Code, Diagnostic, Diagnostics, Severity};
+use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};
+use crate::diag::{has_error, Code, Diagnostic, Diagnostics, Severity};
 use crate::field::Complex64;
 use crate::ids::{ElementId, Entry, NodeId, Slab};
 use crate::linalg::Mat;
@@ -41,13 +43,18 @@ impl StateBlob {
     }
 }
 
-// Note: the project is pre-alpha, not considering backwards compat, so do not modify this until first stable version
-const FORMAT_VERSION: u8 = 1;
+// Pre-alpha: the layout may change and old blobs are rejected by version.
+// Bump this whenever the byte layout changes; there is no migration path.
+const FORMAT_VERSION: u8 = 2;
 
 impl World {
     /// Exports the archive blob.
     pub fn export_state(&self) -> Result<StateBlob, Diagnostics> {
         self.ensure_not_editing()?;
+        let config_diagnostics = self.config_ref().validate();
+        if has_error(&config_diagnostics) {
+            return Err(config_diagnostics);
+        }
         let mut netlist_bytes = Writer::new();
         encode_netlist(self.netlist(), &mut netlist_bytes).map_err(encoding_error)?;
         let mut config_bytes = Writer::new();
@@ -57,6 +64,7 @@ impl World {
         let mut writer = Writer::new();
         writer.u8(FORMAT_VERSION);
         writer.bytes(&digest);
+        writer.bytes(&config_bytes.bytes);
         writer.bytes(&netlist_bytes.bytes);
         encode_events(&self.events, &mut writer).map_err(encoding_error)?;
         encode_state(
@@ -70,21 +78,19 @@ impl World {
         })
     }
 
-    /// Restores a world from an archive blob and the configuration it was
-    /// written with.
+    /// Restores a world from an archive blob.
     ///
     /// This is the save-game entry point: unlike [`World::import_state`], which
-    /// installs a blob into a world that already carries the same netlist, the
-    /// blob here supplies the netlist too, so the returned world is built from
-    /// scratch (compile included) and is immediately usable. `config` is the
-    /// configuration the archive was written with; the blob only binds it into
-    /// the digest, it does not store it. The digest is checked before the
-    /// netlist is compiled, and any failure leaves no world behind.
+    /// installs a blob into a world that already carries the same netlist and
+    /// configuration, the blob here supplies the configuration and the netlist
+    /// too, so the returned world is built from scratch (compile included) and
+    /// is immediately usable. The digest is checked before the netlist is
+    /// compiled, and any failure leaves no world behind.
     ///
     /// `topo_epoch` is a cache version, not part of the blob: the restored world
     /// starts at epoch 1 (the `load` it performs internally), exactly like a
     /// freshly loaded netlist.
-    pub fn restore(config: Config, blob: StateBlob) -> Result<World, Diagnostics> {
+    pub fn restore(blob: StateBlob) -> Result<World, Diagnostics> {
         let mut reader = Reader::new(&blob.bytes);
         let version = reader.u8().ok_or_else(truncated)?;
         if version != FORMAT_VERSION {
@@ -93,10 +99,15 @@ impl World {
         let stored = reader.take(16).ok_or_else(truncated)?;
         let stored_digest: [u8; 16] = stored.try_into().expect("16 bytes");
 
+        let config = decode_config(&mut reader).map_err(encoding_error)?;
+        let config_diagnostics = config.validate();
+        if has_error(&config_diagnostics) {
+            return Err(config_diagnostics);
+        }
         let netlist = decode_netlist(&mut reader).map_err(encoding_error)?;
-        // Bind the netlist carried by the blob to the supplied configuration
-        // before paying for a compile; `import_state` checks the same digest
-        // again against the netlist it decodes from the blob.
+        // Bind the configuration and netlist carried by the blob before paying
+        // for a compile; `import_state` checks the same digest again against
+        // the values it decodes from the blob.
         let mut netlist_bytes = Writer::new();
         encode_netlist(&netlist, &mut netlist_bytes).map_err(encoding_error)?;
         let mut config_bytes = Writer::new();
@@ -122,11 +133,23 @@ impl World {
         let stored = reader.take(16).ok_or_else(truncated)?;
         let stored_digest: [u8; 16] = stored.try_into().expect("16 bytes");
 
+        // The blob carries its configuration. Importing it into a world with a
+        // different configuration would install a state that was produced under
+        // other solver parameters, so reject it explicitly before the digest
+        // check (which would reject it anyway).
+        let stored_config = decode_config(&mut reader).map_err(encoding_error)?;
+        let mut stored_config_bytes = Writer::new();
+        encode_config(&stored_config, &mut stored_config_bytes);
+        let mut current_config_bytes = Writer::new();
+        encode_config(self.config_ref(), &mut current_config_bytes);
+        if stored_config_bytes.bytes != current_config_bytes.bytes {
+            return Err(vec![Diagnostic::error(Code::StateDigestMismatch)
+                .with_message("archive configuration does not match the world")]);
+        }
+
         let mut netlist_bytes = Writer::new();
         encode_netlist(self.netlist(), &mut netlist_bytes).map_err(encoding_error)?;
-        let mut config_bytes = Writer::new();
-        encode_config(self.config_ref(), &mut config_bytes);
-        let current = digest(&netlist_bytes.bytes, &config_bytes.bytes);
+        let current = digest(&netlist_bytes.bytes, &stored_config_bytes.bytes);
         if current != stored_digest {
             return Err(vec![Diagnostic::error(Code::StateDigestMismatch)]);
         }
@@ -836,9 +859,38 @@ fn decode_waveform(reader: &mut Reader<'_>) -> Result<Waveform, Code> {
 // Configuration
 // ---------------------------------------------------------------------------
 
+/// Canonical field order inside one initial-value table: target kind and
+/// index, segment, channel, slot index. Entries that share a key (the real and
+/// imaginary parts of one complex value) keep their relative order, which is
+/// the order in which the plan applies them.
+fn init_value_key(value: &InitialValue) -> (u8, u32, u8, u8, u32) {
+    let (kind, target) = match value.target {
+        InitTarget::Node(node) => (0u8, node.index),
+        InitTarget::Element(element) => (1u8, element.index),
+    };
+    let segment = match value.segment {
+        Segment::NodeVoltage => 0u8,
+        Segment::GroupCurrent => 1,
+        Segment::ExtraUnknown => 2,
+        Segment::InterfaceUnknown => 3,
+    };
+    let channel = match value.channel {
+        None => 0u8,
+        Some(crate::model::Channel::Dc) => 1,
+        Some(crate::model::Channel::Ac) => 2,
+    };
+    (kind, target, segment, channel, value.index)
+}
+
+/// Encodes the configuration in a canonical order: sorted step levels and
+/// initial-value entries. The encoding is used both for the blob and for the
+/// digest, so two configurations that differ only in table order produce the
+/// same bytes.
 fn encode_config(config: &Config, writer: &mut Writer) {
-    writer.u32(config.step_levels.len() as u32);
-    for level in &config.step_levels {
+    let mut levels = config.step_levels.clone();
+    levels.sort_by(f64::total_cmp);
+    writer.u32(levels.len() as u32);
+    for level in &levels {
         writer.f64(*level);
     }
     writer.f64(config.atol);
@@ -854,8 +906,10 @@ fn encode_config(config: &Config, writer: &mut Writer) {
     });
     writer.bool(config.init.channels[0]);
     writer.bool(config.init.channels[1]);
-    writer.u32(config.init.values.len() as u32);
-    for value in &config.init.values {
+    let mut values: Vec<&InitialValue> = config.init.values.iter().collect();
+    values.sort_by_key(|value| init_value_key(value));
+    writer.u32(values.len() as u32);
+    for value in values {
         writer.u8(match value.channel {
             None => 0,
             Some(crate::model::Channel::Dc) => 1,
@@ -881,6 +935,79 @@ fn encode_config(config: &Config, writer: &mut Writer) {
         writer.f64(value.value);
     }
     writer.u32(config.event_capacity as u32);
+}
+
+fn decode_config(reader: &mut Reader<'_>) -> Result<Config, Code> {
+    let level_count = reader.u32().ok_or(Code::StateEncodingUnsupported)? as usize;
+    let mut step_levels = Vec::new();
+    for _ in 0..level_count {
+        step_levels.push(reader.f64().ok_or(Code::StateEncodingUnsupported)?);
+    }
+    let atol = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+    let rtol = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+    let max_iter = reader.u32().ok_or(Code::StateEncodingUnsupported)?;
+    let max_attempts = reader.u32().ok_or(Code::StateEncodingUnsupported)?;
+    let implicit_euler_window = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+    let omega_update_interval = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+    let omega_ref = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+    let h_mode = match reader.u8().ok_or(Code::StateEncodingUnsupported)? {
+        0 => HMode::MeasurementRows,
+        1 => HMode::Full,
+        _ => return Err(Code::StateEncodingUnsupported),
+    };
+    let channels = [
+        reader.bool().ok_or(Code::StateEncodingUnsupported)?,
+        reader.bool().ok_or(Code::StateEncodingUnsupported)?,
+    ];
+    let value_count = reader.u32().ok_or(Code::StateEncodingUnsupported)? as usize;
+    let mut values = Vec::new();
+    for _ in 0..value_count {
+        let channel = match reader.u8().ok_or(Code::StateEncodingUnsupported)? {
+            0 => None,
+            1 => Some(crate::model::Channel::Dc),
+            2 => Some(crate::model::Channel::Ac),
+            _ => return Err(Code::StateEncodingUnsupported),
+        };
+        let target = match reader.u8().ok_or(Code::StateEncodingUnsupported)? {
+            0 => InitTarget::Node(NodeId::new(
+                reader.u32().ok_or(Code::StateEncodingUnsupported)?,
+            )),
+            1 => InitTarget::Element(ElementId::new(
+                reader.u32().ok_or(Code::StateEncodingUnsupported)?,
+            )),
+            _ => return Err(Code::StateEncodingUnsupported),
+        };
+        let segment = match reader.u8().ok_or(Code::StateEncodingUnsupported)? {
+            0 => Segment::NodeVoltage,
+            1 => Segment::GroupCurrent,
+            2 => Segment::ExtraUnknown,
+            3 => Segment::InterfaceUnknown,
+            _ => return Err(Code::StateEncodingUnsupported),
+        };
+        let index = reader.u32().ok_or(Code::StateEncodingUnsupported)?;
+        let value = reader.f64().ok_or(Code::StateEncodingUnsupported)?;
+        values.push(InitialValue {
+            channel,
+            target,
+            segment,
+            index,
+            value,
+        });
+    }
+    let event_capacity = reader.u32().ok_or(Code::StateEncodingUnsupported)? as usize;
+    Ok(Config {
+        step_levels,
+        atol,
+        rtol,
+        max_iter,
+        max_attempts,
+        implicit_euler_window,
+        omega_update_interval,
+        omega_ref,
+        h_mode,
+        init: InitialPlan { channels, values },
+        event_capacity,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,7 +1356,7 @@ mod tests {
             .unwrap();
         let blob = world.export_state().expect("exports");
 
-        let mut restored = World::restore(config(), blob.clone()).expect("restores");
+        let mut restored = World::restore(blob.clone()).expect("restores");
         assert_eq!(restored.state().t.to_bits(), world.state().t.to_bits());
         assert_eq!(restored.state().phi.to_bits(), world.state().phi.to_bits());
         assert_eq!(restored.state().step_count, world.state().step_count);
@@ -1238,6 +1365,8 @@ mod tests {
         assert_eq!(restored.next_event_time(), Some(0.35));
         assert_eq!(restored.implicit_until(), world.implicit_until());
         assert_eq!(restored.next_omega_update(), world.next_omega_update());
+        // The configuration travels with the blob and is restored verbatim.
+        assert_eq!(restored.config(), world.config());
         // The compile and the layout are already in place.
         let _ = restored.layout().expect("layout");
         let _ = restored.snapshot().expect("snapshot");
@@ -1262,24 +1391,23 @@ mod tests {
     }
 
     #[test]
-    fn restore_rejects_a_foreign_config_or_a_damaged_blob() {
-        let mut world = World::new(config());
+    fn restore_carries_the_config_and_rejects_a_damaged_blob() {
+        let mut source_config = config();
+        source_config.atol = 1e-12;
+        source_config.h_mode = HMode::Full;
+        let mut world = World::new(source_config.clone());
         world.load(netlist()).unwrap();
         world.advance_for(0.1).unwrap();
         let blob = world.export_state().unwrap();
 
-        // The configuration is not stored: it must match the digest.
-        let mut other_config = config();
-        other_config.atol = 1e-12;
-        let error = World::restore(other_config, blob.clone()).unwrap_err();
-        assert!(error
-            .iter()
-            .any(|diagnostic| diagnostic.code == Code::StateDigestMismatch));
+        // The configuration is part of the blob; restore needs no caller copy.
+        let restored = World::restore(blob.clone()).unwrap();
+        assert_eq!(restored.config(), &source_config);
 
         // A damaged digest is rejected before anything is compiled.
         let mut damaged_digest = blob.clone();
         damaged_digest.bytes[1] ^= 0xff;
-        let error = World::restore(config(), damaged_digest).unwrap_err();
+        let error = World::restore(damaged_digest).unwrap_err();
         assert!(error
             .iter()
             .any(|diagnostic| diagnostic.code == Code::StateDigestMismatch));
@@ -1287,7 +1415,7 @@ mod tests {
         // A bad format version is rejected up front.
         let mut bad_version = blob.clone();
         bad_version.bytes[0] = 99;
-        let error = World::restore(config(), bad_version).unwrap_err();
+        let error = World::restore(bad_version).unwrap_err();
         assert!(error
             .iter()
             .any(|diagnostic| diagnostic.code == Code::StateVersionMismatch));
@@ -1295,13 +1423,33 @@ mod tests {
         // A truncated or garbage blob fails with diagnostics, never a panic.
         let mut truncated = blob.clone();
         truncated.bytes.truncate(20);
-        let error = World::restore(config(), truncated).unwrap_err();
+        let error = World::restore(truncated).unwrap_err();
         assert!(error.iter().all(|diagnostic| diagnostic.is_error()));
-        let error = World::restore(config(), StateBlob::from_bytes(vec![1, 2, 3])).unwrap_err();
+        let error = World::restore(StateBlob::from_bytes(vec![1, 2, 3])).unwrap_err();
         assert!(error.iter().all(|diagnostic| diagnostic.is_error()));
 
         // The source world is untouched and still exports.
         assert!(world.export_state().is_ok());
+    }
+
+    #[test]
+    fn config_encoding_is_canonical() {
+        let mut source = config();
+        source.step_levels = vec![0.05, 0.1];
+        let mut world = World::new(source.clone());
+        world.load(netlist()).unwrap();
+        let blob = world.export_state().unwrap();
+
+        let restored = World::restore(blob.clone()).unwrap();
+        assert_eq!(restored.config().step_levels, vec![0.05, 0.1]);
+
+        // A world with the same configuration in a different table order
+        // accepts the blob: the encoding (and the digest) are canonical.
+        let mut unsorted = source;
+        unsorted.step_levels = vec![0.1, 0.05];
+        let mut other = World::new(unsorted);
+        other.load(netlist()).unwrap();
+        other.import_state(blob).expect("canonical config matches");
     }
 
     #[test]

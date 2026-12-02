@@ -5,7 +5,7 @@
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>` 与带空闲链的槽位容器 `Slab<T>`（含 `Entry`）。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker；实现 `MainHandler` 的组合根是 `Game`，一局游戏由 `GameSession`（世界 + 注册表 + 会话配置）表示，主菜单没有世界
+- `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker；实现 `MainHandler` 的组合根是 `Game`，一局游戏由 `GameSession`（世界 + 注册表，仿真配置在 `world.sim.core` 内）表示，主菜单没有世界
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（原型、材质、符号、度量、规则、表达式与原语数据）的数据结构，纯函数的地图生成与放置谓词求值（`mapgen`）和线路几何（`line_geometry`），以及首版内容包：构造注册表（元件/线路/站址/地图物原型，材质与地图预设，符号与地图外观，度量、告警规则、数据表与预设、开局场景）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用

@@ -49,10 +49,18 @@ cargo clippy -p ccineud-core --all-targets
 
 **2026-12-02 后续（集成测试钩子）**：按 `doc/integration-test.md`「对其它 crate 的测试钩子要求」的 `ccineud-core` 小节补齐两项，都是新增入口，不改 `World` 的状态/产物结构与失效分级，因此不涉及架构调整：
 
-- `World::restore(config, StateBlob) -> Result<World, Diagnostics>`（`world/archive.rs`）：读档用，blob 自带网表。先按传入配置与 blob 里的网表复核摘要，再 `load` + `import_state`，返回已编译、`layout()`/`snapshot()`/推进立即可用的 World；失败只丢弃局部 World，不产生半还原。`import_state` 仍是「目标 World 已装载同一网表」的入口，两者语义不重叠。
+- `World::restore(config, StateBlob) -> Result<World, Diagnostics>`（`world/archive.rs`）：读档用，blob 自带网表。先按传入配置与 blob 里的网表复核摘要，再 `load` + `import_state`，返回已编译、`layout()`/`snapshot()`/推进立即可用的 World；失败只丢弃局部 World，不产生半还原。`import_state` 仍是「目标 World 已装载同一网表」的入口，两者语义不重叠。（2026-12-03 起改为 `World::restore(blob)`，配置进入 blob，见下。）
 - `World::set_scheme_window(Scheme, window) -> Result<(), Diagnostics>`（`world/advance.rs`）：显式请求隐式欧拉窗口，窗口从当前 `t` 起算（起点早于 `t + window` 的步都走隐式欧拉），`Scheme::Trapezoidal` 或零窗口清除；负值/非有限窗口返回 `ParamOutOfRange` 且保留现有窗口，待提交编辑返回 `EditsPending`；只改推进计划，不推进时间、不重编译、不改上一步的 `StateInfo.scheme`。
 - 测试：`restore` 的往返、外来配置/坏版本/坏摘要/截断拒绝与还原后继续推进逐位一致；`export_state`/`import_state` 的 `EditsPending` 拒绝（`Dynamic` 拒绝此前已有）；`set_scheme_window` 覆盖 5 刻窗口、清除方式、非法值与编辑门禁；极端 `max_iter`/`atol` 稳定触发 `NewtonNotConverged` 且失败步不提交（`IT-OPS-018` 的注入手段）。
 - 「可选计数」不新增钩子：`StateInfo.topo_epoch`/`refactorizations` 已可读，`numeric.rebuilds` 等由 main 侧镜像（`topo_epoch`/`binding` 版本）满足 `IT-OPS-001/008`、`IT-ASM-005`。
+
+**2026-12-03（配置归属）**：按 `doc/ccineud-main.md` 的新约定，`core::Config` 只由 `World` 持有，随存档 blob 保存；main 不再有 `SimConfig`/`SessionConfig` 镜像。core 侧改动：
+
+- 存档格式升到 `FORMAT_VERSION = 2`（此前 `638d3f7` 已重置为 1；本次从 1 升到 2）：`version | digest | config | netlist | events | state`，配置进入 blob，摘要覆盖「规范化配置 + 规范化网表」；配置编码对步长档位与初值表做稳定排序，表顺序不同的同义配置得到相同字节。
+- `World::restore(blob)` 不再接收外部配置；`import_state` 先比较 blob 里的配置与当前 World 的配置，再复核摘要。
+- 新增 `World::set_config(config)`：只允许运行时可调项（容差、迭代/尝试上限、欧拉窗口、ω 更新间隔、`h_mode`、不缩小的 `event_capacity`）；`step_levels`/`omega_ref`/`init` 返回新增诊断码 `ConfigImmutable`，世界不变；`h_mode` 改变标全部块数值级失效，`omega_update_interval` 改变重排下一次 ω 更新。
+- 测试：配置随 blob 往返、外来配置/坏摘要/坏版本/截断拒绝、`set_config` 的可调项与不可调项、规范化编码、编辑门禁；`cargo test -p ccineud-core` 全绿。
+- 文档：`doc/ccineud-main.md`、`doc/ccineud-core.md`、`doc/integration-test.md` 同步改为「配置由 `World` 持有、随 `StateBlob` 存档、`set_solver_config` 只改运行时可调项」，并删除 `SessionConfig` 段与设置里的「默认仿真配置」。
 
 ## 停止点摘要（2026-11-29，第二轮）
 

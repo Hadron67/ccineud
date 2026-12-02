@@ -187,6 +187,59 @@ impl World {
         &self.config
     }
 
+    /// Replaces the runtime-tunable part of the configuration.
+    ///
+    /// Construction-time fields cannot change after the world is built:
+    /// `step_levels` fixes the current `State.dt`, `omega_ref` is the initial
+    /// reference frequency and `init` participates in the compiled block-skip
+    /// decision. When one of them differs this returns `ConfigImmutable` and
+    /// leaves the world untouched; so does an invalid configuration or a
+    /// shrinking `event_capacity` below the current event count.
+    ///
+    /// Runtime fields are `atol`, `rtol`, `max_iter`, `max_attempts`,
+    /// `implicit_euler_window`, `omega_update_interval`, `h_mode` and a
+    /// non-shrinking `event_capacity`. Changing `h_mode` marks every block
+    /// numeric-stale so the next `ensure_numeric` rebuilds the sensitivity
+    /// storage; changing `omega_update_interval` re-arms the next frequency
+    /// update at `t + interval`.
+    pub fn set_config(&mut self, config: Config) -> Result<(), Diagnostics> {
+        self.ensure_not_editing()?;
+        let config_diagnostics = config.validate();
+        if has_error(&config_diagnostics) {
+            return Err(config_diagnostics);
+        }
+        let immutable = |field: &str| {
+            vec![
+                Diagnostic::error(Code::ConfigImmutable).with_message(format!(
+                    "configuration field is fixed at construction: {field}"
+                )),
+            ]
+        };
+        if config.sorted_levels() != self.config.sorted_levels() {
+            return Err(immutable("step_levels"));
+        }
+        if config.omega_ref != self.config.omega_ref {
+            return Err(immutable("omega_ref"));
+        }
+        if config.init != self.config.init {
+            return Err(immutable("init"));
+        }
+        if config.event_capacity < self.events.len() {
+            return Err(vec![Diagnostic::error(Code::EventTableInvalid)
+                .with_message(
+                    "event capacity is smaller than the current event table",
+                )]);
+        }
+        if config.h_mode != self.config.h_mode {
+            self.mark_all_numeric_dirty();
+        }
+        if config.omega_update_interval != self.config.omega_update_interval {
+            self.next_omega_update = self.state.t + config.omega_update_interval;
+        }
+        self.config = config;
+        Ok(())
+    }
+
     /// Read-only netlist.
     pub fn netlist(&self) -> &Netlist {
         &self.netlist
@@ -426,6 +479,19 @@ impl World {
         }
     }
 
+    /// Marks every live block numeric-stale. Used when a configuration change
+    /// invalidates the sensitivity storage for both channels.
+    pub(crate) fn mark_all_numeric_dirty(&mut self) {
+        for (cluster_index, cluster) in self.compiled.clusters.iter().enumerate() {
+            for channel in crate::model::Channel::ALL {
+                if cluster.blocks[channel.index()].is_some() {
+                    self.dirty
+                        .join(cluster_index as u32, channel, DirtyLevel::Numeric);
+                }
+            }
+        }
+    }
+
     pub(crate) fn config_ref(&self) -> &Config {
         &self.config
     }
@@ -657,7 +723,7 @@ fn occupied_elements(netlist: &Netlist) -> Vec<Option<crate::ids::ElementId>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{InitTarget, InitialPlan, InitialValue, Segment};
+    use crate::config::{HMode, InitTarget, InitialPlan, InitialValue, Segment};
     use crate::ids::NodeId;
     use crate::linalg::Mat;
     use crate::model::{ElementData, Generator, Waveform};
@@ -732,6 +798,75 @@ mod tests {
         assert_eq!(report.dt, 0.1);
         assert!((world.state().t - 0.1).abs() < 1e-12);
         assert!((node_value(&mut world, NodeId::new(2)) - 20.0 / 21.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn set_config_updates_runtime_fields_and_rejects_construction_fields() {
+        let mut world = World::new(test_config());
+        world.load(rc_netlist()).expect("loads");
+        world.advance_for(0.1).expect("advance");
+
+        let mut config = world.config().clone();
+        config.atol = 1e-8;
+        config.max_iter = 10;
+        config.max_attempts = 4;
+        config.omega_update_interval = 0.05;
+        world
+            .set_config(config.clone())
+            .expect("runtime knobs change");
+        assert_eq!(world.config(), &config);
+        assert_eq!(world.next_omega_update(), world.state().t + 0.05);
+
+        // Construction-time fields are rejected without touching the world.
+        let mut bad = config.clone();
+        bad.step_levels = vec![0.2];
+        let error = world.set_config(bad).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::ConfigImmutable));
+        let mut bad = config.clone();
+        bad.omega_ref = 1.0;
+        let error = world.set_config(bad).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::ConfigImmutable));
+        let mut bad = config.clone();
+        bad.init.channels[0] = !bad.init.channels[0];
+        let error = world.set_config(bad).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::ConfigImmutable));
+        assert_eq!(world.config(), &config);
+
+        // A sensitivity-mode change invalidates every numeric block.
+        let mut config = world.config().clone();
+        config.h_mode = HMode::Full;
+        world
+            .set_config(config.clone())
+            .expect("sensitivity mode changes");
+        assert_eq!(world.config(), &config);
+        assert_eq!(world.state().dirty, DirtyLevel::Numeric);
+
+        // Invalid values are rejected as such, not as immutable fields.
+        let mut bad = world.config().clone();
+        bad.atol = -1.0;
+        let error = world.set_config(bad).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::ParamOutOfRange));
+    }
+
+    #[test]
+    fn set_config_is_gated_while_edits_are_pending() {
+        let mut world = World::new(test_config());
+        world.load(rc_netlist()).expect("loads");
+        world
+            .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
+            .expect("edits");
+        let error = world.set_config(world.config().clone()).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::EditsPending));
     }
 
     #[test]

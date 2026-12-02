@@ -264,11 +264,20 @@ impl<'a> Sim<'a> {
     pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence; // 整体重装 vs 当前增量
     pub fn world(&self) -> &GameWorld;                           // 产品只读视图，oracle 在此之上
     pub fn force_solver_failure(&mut self);
-    pub fn set_sim_config(&mut self, patch: SimConfigPatch);
+    pub fn set_solver_config(&mut self, patch: SolverConfigPatch);
+}
+// 仅运行时可调项；`None` 保持原值。构造期的 step_levels/omega_ref/init 不在 patch 里。
+pub struct SolverConfigPatch {
+    pub atol: Option<f64>, pub rtol: Option<f64>,
+    pub max_iter: Option<u32>, pub max_attempts: Option<u32>,
+    pub implicit_euler_window: Option<f64>,
+    pub omega_update_interval: Option<f64>,
+    pub h_mode: Option<HMode>,
+    pub event_capacity: Option<usize>,
 }
 ```
 
-`Sim::world()` 返回产品只读视图（即 `GameSession::world`），oracle 与组识别只经它读模型，不再有 `ModelView` 投影；getter 清单见 [`ccineud-main.md`](ccineud-main.md)「只读世界视图（mod API）」。`apply`/`advance`/`assembly`/`rebuild_and_compare` 与注入方法来自 main 的 `testkit` feature（「对其它 crate 的测试钩子要求」的 main 小节），其中 `apply`/`advance` 必须复用 `step` 的同一条命令应用与推进函数，不能是第二套语义。`Sim` 不做消息编解码，因此**不能**用来验证 `Ack`/`Table`/`Snapshot`/协议版本；那些必须走 `Harness`。`set_sim_config` 改的是 `session.config.sim`，只影响当前会话。
+`Sim::world()` 返回产品只读视图（即 `GameSession::world`），oracle 与组识别只经它读模型，不再有 `ModelView` 投影；getter 清单见 [`ccineud-main.md`](ccineud-main.md)「只读世界视图（mod API）」。`apply`/`advance`/`assembly`/`rebuild_and_compare` 与注入方法来自 main 的 `testkit` feature（「对其它 crate 的测试钩子要求」的 main 小节），其中 `apply`/`advance` 必须复用 `step` 的同一条命令应用与推进函数，不能是第二套语义。`Sim` 不做消息编解码，因此**不能**用来验证 `Ack`/`Table`/`Snapshot`/协议版本；那些必须走 `Harness`。`set_solver_config` 经 `World::set_config` 改的是当前会话 `world.sim.core` 的运行时可调项，只影响当前会话；配置不再存在于 `GameSession` 的字段里。
 
 ## Harness 组件详设
 
@@ -438,10 +447,10 @@ impl Rng {
 |:--|:--|
 | `INV-LIFE-01` | `Boot`/`Menu` 没有 `GameSession` 与世界；`Playing` 恰有一个会话；`Fatal` 两者都没有 |
 | `INV-LIFE-02` | `Boot`/`Menu` 不出现 `WorldFull`/`WorldDelta`/`Table`/`Snapshot`；`SessionState::Menu` 后镜像为空 |
-| `INV-LIFE-03` | 一个 `GameSession` 内 `registry` 与 `SessionConfig` 不变；`Playing` 中不发 `RegistryMeta` |
+| `INV-LIFE-03` | 一个 `GameSession` 内 `registry` 与 `world.sim.core` 的配置不变（testkit 注入除外）；`Playing` 中不发 `RegistryMeta` |
 | `INV-LIFE-04` | `NewWorld`/`Load` 只在 `Menu` 接受；`Quit`/`Exit` 只在 `Menu` 接受；非法迁移拒绝且状态不变 |
 | `INV-LIFE-05` | `BackToMenu` 先写绑定槽或 `save/auto`，再销毁会话并回 `Menu`；编码/存储失败仍回 `Menu`，只记日志/诊断 |
-| `INV-LIFE-06` | `GameConfig` 只影响下一次 `NewWorld`；`SessionConfig` 随存档、只经显式注入改变 |
+| `INV-LIFE-06` | `GameConfig` 只影响下一次 `NewWorld`；会话的 `core::Config` 随 `StateBlob` 存档、只经显式注入改运行时可调项 |
 | `INV-LIFE-07` | `Game.ids` 跨会话单调；`NewWorld`/读档都不复用上一会话的 `ObjId` |
 | `INV-LIFE-08` | `Menu` 中 `ContentSource` stamp 变化 → 重载并重发 `RegistryMeta`；校验失败 → `Fatal`；`Playing` 中不换 |
 
@@ -494,7 +503,7 @@ impl Rng {
 | 编号 | 断言 |
 |:--|:--|
 | `INV-SAVE-01` | `GameSession::to_bytes → 读档解码 → to_bytes` 字节相同（同一状态、同一注册表、无编辑无推进） |
-| `INV-SAVE-02` | 往返后模型、core 世界、绑定表、运行状态、会话配置与 UI blob 逐位一致；运行期字段重置 |
+| `INV-SAVE-02` | 往返后模型、core 世界（含配置）、绑定表、运行状态与 UI blob 逐位一致；运行期字段重置 |
 | `INV-SAVE-03` | 头部 magic/version/proto/schema/content/digest 任一不符整体拒绝，主菜单与注册表不动 |
 | `INV-SAVE-04` | 绑定表校验：句柄、单位覆盖、组键/成员数/部件、`world_version` 任一不符整档失败 |
 | `INV-SAVE-05` | 读档后 `next_obj = Game.ids + 读入对象数`；旧 `ObjId` 不会命中新对象；撤销栈清空；跨会话编号不复用 |
@@ -550,9 +559,11 @@ impl Rng {
 
 ```
 magic | version | proto | schema | content
-| WorldModel | RunState | SessionConfig | Binding | core_len + core_state
+| WorldModel | RunState | Binding | core_len + core_state
 | ui_len + ui_blob | digest
 ```
+
+`core_state` 内部自带配置（`version | digest | config | netlist | events | state`）；main 损坏器只按段翻转，不解析 core 段内部。
 
 提供：
 
@@ -662,7 +673,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SESS-002` | `Ready` 之前渲染发 `Cmd`/`Ops` | 拒绝（错误码）；保持 `Boot`；不 panic |
 | `IT-SESS-003` | 重复 `Ready` | 幂等处理；不得重复发 `Welcome`、不得建会话；已发的 `RegistryMeta` 不因重复 `Ready` 重发 |
 | `IT-SESS-004` | 主菜单 `NewWorld` 覆盖两张地图 × 三种开局 × `load_level` 边界（0.5、1.0、2.0）× `start_of_day`（0、21600、86399） | 每次成功新建 `GameSession` 并进入 `Running`；`WorldFull + Table + Snapshot`；种子电网/示例电网对象数与内容声明一致 |
-| `IT-SESS-005` | 主菜单 `NewWorld` 参数非法：地图/开局未知、`load_level` 越界、`start_of_day` 越界或 NaN | 拒绝并保持 `Menu`；不创建会话；注册表与存档列表不变 |
+| `IT-SESS-005` | 主菜单 `NewWorld` 参数非法：地图/开局未知、`load_level` 越界、`start_of_day` 越界或 NaN、`GameConfig.default_sim` 非法（如空 `step_levels`） | 拒绝并保持 `Menu`；不创建会话；注册表与存档列表不变 |
 | `IT-SESS-006` | `Playing` 中发 `NewWorld` 或 `Load` | 拒绝（非法迁移）；当前会话、模型、表与时间全部不变；旧 `ObjId` 仍有效；要换游戏必须先 `BackToMenu` |
 | `IT-SESS-007` | `BackToMenu`：运行中、暂停中、失败中、`CoreInvalid` 中 | 先写绑定槽或 `save/auto`，再销毁 `GameSession` 并进入 `Menu`；世界不再推进；命令被拒；`session()` 不可用；退出存档失败仍回 `Menu`，只记日志/诊断 |
 | `IT-SESS-008` | `Quit` / `Exit`：主菜单正常、有待完成写；`Playing` 中发送 | `Menu` 中返回 `Exit`，已提交的写完成、未完成的读/列表丢弃；`Playing` 中拒绝且状态不变 |
@@ -1104,14 +1115,14 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `IT-SAVE-001` | 空世界：`Playing` 中 `save → leave_game → load → save` | 两次字节相同；读档后空世界可编辑、可推进 |
-| `IT-SAVE-002` | `save_corpus` 每个夹具状态往返（`save → leave_game → load`） | 模型、core、绑定、运行状态、会话配置与 UI blob 逐位一致；运行期字段重置 |
+| `IT-SAVE-002` | `save_corpus` 每个夹具状态往返（`save → leave_game → load`） | 模型、core（含配置）、绑定、运行状态与 UI blob 逐位一致；运行期字段重置 |
 | `IT-SAVE-003` | 运行中存档 → `leave_game` → `load` 续跑，对比另一实例原地续跑 | `sim_time`/core `t` 同源；快照逐位相同 |
 | `IT-SAVE-004` | 暂停中存档 | `paused`/`speed` 持久化；读档后仍暂停 |
 | `IT-SAVE-005` | 求解失败中存档 | 成功（状态停在最后接受刻）；`solver` 是运行期状态不进存档，读档后为 `Ok` 并从 blob 的 `t` 继续；不重放失败步 |
 | `IT-SAVE-006` | `CoreInvalid` 中存档 | 失败 `EditsPending`；提示先修复；不写坏档；旧档仍可读 |
 | `IT-SAVE-007` | 有未提交编辑时 `to_bytes` | 失败 `EditsPending`；修复/提交后可存 |
 | `IT-SAVE-008` | 同一状态保存两次 | 字节相同；与实例的 `ObjId` 基数无关 |
-| `IT-SAVE-009` | 字节布局：按段单字节翻转 | 每段翻转都被拒绝（magic/version/proto/schema/content/WorldModel/RunState/SessionConfig/Binding/core/ui/digest） |
+| `IT-SAVE-009` | 字节布局：按段单字节翻转 | 每段翻转都被拒绝（magic/version/proto/schema/content/WorldModel/RunState/Binding/core/ui/digest）；core 段内部的 config 翻转由 core 的 `restore` 诊断覆盖 |
 | `IT-SAVE-010` | 截断/追加/超长 `core_len`/`ui_len` | 拒绝；不读越界；不 panic |
 | `IT-SAVE-011` | 头部版本/schema/content 不符 | 拒绝并指出不符项；主菜单、注册表与 `Game.ids` 不动 |
 | `IT-SAVE-012` | `ui_blob` | 空、1 B、1 MB 往返一致；main 不解释内容；读档后原样 `RestoreUi` |
@@ -1127,8 +1138,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SAVE-022` | 主菜单读不存在的槽 | 明确错误；主菜单与注册表不动，不产生会话 |
 | `IT-SAVE-023` | 自动存档：5 分钟墙钟 | 只在 `Playing`；到点且无待提交编辑、非 `CoreInvalid` 时写 `save/auto`；失败只记日志、不打断；不改变绑定槽 |
 | `IT-SAVE-024` | 自动存档跳过条件 | 有待提交编辑/`CoreInvalid`/在 `Menu` 时不写；下一次满足条件再写 |
-| `IT-SAVE-025` | 设置键 `settings` | UI blob + main 小项（上次流速/地图预设/默认仿真配置）分段；与存档键互不影响 |
-| `IT-SAVE-026` | `LoadSettings`/`SaveUi` 时序 | 启动先读设置再应用；`SaveUi` 每 2 s 节流；进世界/存档/退出前各一次；只影响 `GameConfig` 与下一局 |
+| `IT-SAVE-025` | 设置键 `settings` | UI blob + main 小项（上次流速/地图预设）分段；不含默认仿真配置；与存档键互不影响 |
+| `IT-SAVE-026` | `LoadSettings`/`SaveUi` 时序 | 启动先读设置再应用；`SaveUi` 每 2 s 节流；进世界/存档/退出前各一次；只影响 `GameConfig.last_speed`/`last_map` 与下一局 |
 | `IT-SAVE-027` | `Playing` 中连续两次 `Save`；`Menu` 中连续两次 `Load` | 请求按 FIFO 完成；后发起的覆盖；无半写；`OpId` 不混淆 |
 | `IT-SAVE-028` | 大世界存档 | 数 MB 量级；`export_state` 成功；保存/读档在允许的卡顿内；字节可复现 |
 | `IT-SAVE-029` | 存储错误注入：`Quota`/`Unavailable`/`Io` | `StorageResult` 对应错误；`Save` 失败不产生坏档；`Load` 失败主菜单不动；可重试 |
@@ -1204,7 +1215,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-BND-004` | 禁用特性 grep 门禁 | main 与 testkit 不含 `Rc`/`Arc`/`Cell`/`RefCell`/`UnsafeCell`/`unsafe`（`#[forbid(unsafe_code)]`） |
 | `IT-BND-005` | wasm 构建 | `cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过；测试 harness 不进入 wasm 产物 |
 | `IT-BND-006` | 依赖方向 | `cargo tree` 无环；`common` 不依赖 main/render；`lib` 不依赖 main/render/common |
-| `IT-BND-007` | 公开 API 面 | 产品 API = 构造面（`Game::new()`/`Game::with_env(GameEnv)`、`MainHandler`、`ContentSource`）+ 只读查询面（`Game::session/registry/mode`、`GameSession::world/registry/config`、`GameWorld` getter 族）；只读 getter 全部 `&self`、不对外提供 `&mut GameWorld`；testkit 的原始借用、派生报告与注入只在 `testkit` feature 下可见，不另设 `new(registry, config)` |
+| `IT-BND-007` | 公开 API 面 | 产品 API = 构造面（`Game::new()`/`Game::with_env(GameEnv)`、`MainHandler`、`ContentSource`）+ 只读查询面（`Game::session/registry/mode`、`GameSession::world/registry`、`GameWorld` getter 族）；只读 getter 全部 `&self`、不对外提供 `&mut GameWorld`，也不暴露 `core::Config`（其 `init` 带 core 句柄）；testkit 的原始借用、派生报告与注入只在 `testkit` feature 下可见，不另设 `new(registry, config)` |
 | `IT-BND-008` | 文档一致性 | 本文每条用例编号都有对应测试函数；`cargo test` 列表与「编号与文件」的前缀一致 |
 
 ## 端到端验收场景 `E2E`
@@ -1531,7 +1542,7 @@ pub struct StorageTraceEntry {
 
 ### `ccineud-main`（`testkit` feature）
 
-只读世界视图（`Game::session/registry/mode`、`GameSession::world/registry/config`、`GameWorld` 的 getter 族）是**产品 API**，不受 `testkit` 门控；getter 清单与语义见 [`ccineud-main.md`](ccineud-main.md)「只读世界视图（mod API）」。下表把这些读取入口与 testkit 钩子放在一起列出，只为说明测试用哪一条；只有标注「仅测试」的行才受 `testkit` feature 约束。
+只读世界视图（`Game::session/registry/mode`、`GameSession::world/registry`、`GameWorld` 的 getter 族）是**产品 API**，不受 `testkit` 门控；配置不进产品读 API，测试用 testkit 的 `core().config()`。getter 清单与语义见 [`ccineud-main.md`](ccineud-main.md)「只读世界视图（mod API）」。下表把这些读取入口与 testkit 钩子放在一起列出，只为说明测试用哪一条；只有标注「仅测试」的行才受 `testkit` feature 约束。
 
 | 钩子 | 内容 | 用途 |
 |:--|:--|:--|
@@ -1540,7 +1551,7 @@ pub struct StorageTraceEntry {
 | `Game::session() -> Option<&GameSession>` | 产品只读 API；仅 `Playing` 返回会话，`Menu`/`Boot`/`Fatal` 为 `None` | `Sim`、oracle |
 | `Game::registry() -> Option<&Registry>` | 产品只读 API；`Boot`/`Menu`/`Playing` 的当前注册表，`Fatal` 为 `None` | `Scenario`、oracle |
 | `Game::mode() -> GameModeView` | 产品只读 API；`Boot/Menu/Playing/Fatal` 与 `slot` 的可查询视图 | `INV-LIFE-*`、`IT-SESS` |
-| `GameSession::world/registry/config` | 产品只读 API；会话的世界视图、注册表与会话配置 | `Sim`、oracle |
+| `GameSession::world/registry` | 产品只读 API；会话的世界视图与注册表；配置不暴露（`core::Config.init` 带 core 句柄，配置断言走 testkit 的 `core().config()`） | `Sim`、oracle |
 | `GameWorld` getter 族 | 产品只读 API；定义见 main 文档「只读世界视图（mod API）」 | oracle、组识别、镜像对照 |
 | `Game::session_mut() -> &mut GameSession` | 仅测试；只作为 `Sim` 的接收者，测试不得直接改会话字段 | `Sim` |
 | `Game::replace_content_source(Box<dyn ContentSource>)` | 仅测试；`Menu` 立即替换并让下一个 tick 触发 stamp 检查与可能的 `RegistryMeta` 重发；`Playing` 只入队，`BackToMenu` 后应用 | `IT-SESS-020/021`、`IT-REG-021` |
@@ -1552,7 +1563,7 @@ pub struct StorageTraceEntry {
 | `GameSession::rebuild_and_compare() -> AssemblyEquivalence` | 仅测试；整体重装 vs 当前增量，返回差异列表（需要会话里的注册表） | `IT-ASM-008` |
 | `GameSession::model() -> &WorldModel` / `GameSession::core() -> &core::World` | 仅测试；原始借用，只用于 `assemble_only`、等价检查与 core 状态断言；字段布局不是产品契约 | `IT-DET-004/005`、`IT-ASM-010` |
 | `GameSession::force_solver_failure(bool)` | 仅测试；让下一次推进失败一次，诊断来自 core（见下「一次性注入的语义」） | `IT-OPS-018..021` |
-| `GameSession::set_sim_config(SimConfigPatch)` | 仅测试；patch 作用于当前会话的 `SessionConfig`，产品路径不改它 | `IT-OPS-*` |
+| `GameSession::set_solver_config(SolverConfigPatch)` | 仅测试；patch 经 `World::set_config` 作用于当前会话 core 的运行时可调项，构造期字段不在 patch 里，产品路径不改配置 | `IT-OPS-*` |
 | `GameSession::set_pending_edit(bool)` / `GameSession::force_core_invalid(bool)` | 仅测试；一次性注入，构造 core「编辑中」与「提交被拒」（见下） | `IT-SAVE-006/007`、`IT-OPS-020` |
 | `assemble_only(model, registry)` | 纯函数整体装配（若 `assemble` 已公开则不需要钩子） | `IT-DET-004/005` |
 | `Game::set_next_obj(base)` | 仅测试；设置 `Game.ids` 的起点，只在 `Boot`/`Menu` 合法 | `IT-DET-002` |
@@ -1571,7 +1582,7 @@ pub struct StorageTraceEntry {
 
 - `set_pending_edit(true)`：本批只写模型、跳过 `finish_edits`，core 停在「编辑中」，`to_bytes` 由 core 返回 `EditsPending`；
 - `force_core_invalid(true)`：本批跳过 `finish_edits` 并置 `solver = CoreInvalid(testkit 固定诊断码)`，用于无法用内容构造真实拒绝的用例；真实拒绝路径由 `IT-OPS-020` 的内容夹具覆盖；
-- `force_solver_failure(true)`：下一次推进临时套用一组稳定失败的极端 `SimConfig`（`max_iter`/`atol`），返回后恢复原配置，所以失败状态与 `Diag` 都来自 core，不是伪造；
+- `force_solver_failure(true)`：下一次推进临时通过 `World::set_config` 套用一组稳定失败的极端运行时可调项（`max_iter`/`atol`/`max_attempts`），`advance` 返回后无论成败都恢复原配置，所以失败状态与 `Diag` 都来自 core，不是伪造；
 - 三个标志在各自作用的那一批/那一次推进之后清除；`false` 用于在触发前撤销。
 
 #### `ccineud-main` 只读视图与用例的对应
@@ -1608,7 +1619,8 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 
 | 需求 | 用途 | 现状 |
 |:--|:--|:--|
-| `World::restore(config, blob)` | 读档 | 已有 |
+| `World::restore(blob)`（配置在 blob 内） | 读档 | 已有 |
+| `World::set_config(config)`，构造期字段返回 `ConfigImmutable` | `IT-OPS-018/019`、`set_solver_config`/`force_solver_failure` | 已有 |
 | `set_scheme_window(scheme, window)` | 隐式欧拉窗口断言 | 已有（窗口从当前时刻起算；`Trapezoidal` 或零窗口清除） |
 | `export_state` 拒绝 `Dynamic`/`EditsPending` 的诊断可断言 | `IT-ASM-012`、`IT-OPS-020` | 已有（两种拒绝均有单测） |
 | 求解失败可被 `max_iter`/`atol` 稳定触发 | `IT-OPS-018` | 已有（`NewtonNotConverged`，失败步不提交） |
@@ -1670,7 +1682,7 @@ pub trait ContentSource {
     fn stamp(&self) -> ContentStamp;
     fn load(&self) -> Result<Registry, ContentError>;
 }
-pub struct GameSession { pub world: GameWorld, pub registry: Registry, pub config: SessionConfig }
+pub struct GameSession { pub world: GameWorld, pub registry: Registry }
 impl Game {
     pub fn new() -> Game;
     pub fn with_env(env: GameEnv) -> Game;
@@ -1682,7 +1694,6 @@ impl Game {
 impl GameSession {
     pub fn world(&self) -> &GameWorld;
     pub fn registry(&self) -> &Registry;
-    pub fn config(&self) -> &SessionConfig;
 }
 // GameWorld 的只读 getter 族见 main 文档「只读世界视图（mod API）」
 
@@ -1735,7 +1746,7 @@ impl<'a> Sim<'a> {
     pub fn assembly(&self) -> AssemblySummary;
     pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence;
     pub fn force_solver_failure(&mut self);
-    pub fn set_sim_config(&mut self, patch: SimConfigPatch);
+    pub fn set_solver_config(&mut self, patch: SolverConfigPatch);
 }
 
 // ---- 轨迹 ----

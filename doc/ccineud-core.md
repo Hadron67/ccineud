@@ -819,13 +819,16 @@ world.clear_events()        → ()
 world.next_event_time()     → Option<f64>
 world.reset()               → Result<(), Diagnostics>
 world.state()               → StateInfo
+world.config()              → &Config
+world.set_config(config)    → Result<(), Diagnostics>        # 只改运行时可调项
 world.export_state()        → StateBlob
 world.import_state(blob)    → Result<(), Diagnostics>
-World::restore(config, blob) → Result<World, Diagnostics>   # 从 blob 整体还原（含网表）
+World::restore(blob)        → Result<World, Diagnostics>     # 从 blob 整体还原（配置、网表、事件与状态）
 world.set_scheme_window(scheme, window) → Result<(), Diagnostics>
 ```
 
-- `config` 只含仿真参数与初值方案：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、隐式欧拉窗口、$\omega$ 更新间隔、`H` 的存储模式、初值方案 `init`（通道声明 + 初值表，纯数据，见「初值与清零」）、事件表容量。不含墙钟、随机种子或线程数，也不含回调：`init` 是纯数据，因此 `Compiled` 只是「网表 + 配置」的函数，整份配置也能进存档摘要（见下）。
+- `config` 只含仿真参数与初值方案：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、最大尝试次数、隐式欧拉窗口、$\omega$ 更新间隔、$\omega$ 参考值、`H` 的存储模式、初值方案 `init`（通道声明 + 初值表，纯数据，见「初值与清零」）、事件表容量。不含墙钟、随机种子或线程数，也不含回调：`init` 是纯数据，因此 `Compiled` 只是「网表 + 配置」的函数，整份配置能进存档摘要，也随存档保存（见下）。
+- `config()` 是只读借用。`set_config` 只接受运行时可调项（`atol`/`rtol`/`max_iter`/`max_attempts`/`implicit_euler_window`/`omega_update_interval`/`h_mode`/不减小的 `event_capacity`）；`step_levels`、`omega_ref` 与 `init` 在构造后固定，改了返回 `ConfigImmutable` 且世界不变。`h_mode` 改变会把所有块标为数值级失效，`omega_update_interval` 改变会把下一次频率更新重排到 `t + interval`。配置先在完整校验通过后才整体替换；有待提交编辑时返回 `EditsPending`。
 - `World::new` 得到空网表（无节点、无元件）的 World：`Compiled`、`Numeric` 为空，`State` 归零，`topoEpoch` 从 0 开始。空网表没有未知量，推进只走时间与事件，所以「先建空 World、编辑完再推进」与「装载后推进」不会出现两套初始化路径。
 - `World::check` 是关联函数而不是方法：它只读一份 `&Netlist`，不碰任何 World，编辑器拿它做「检查」按钮；`check` 与 `finish_edits` 走同一段检查流水线（见「编译与线性部分」），只是前者把编译结果丢掉、也不合法化任何状态。跳空判据依赖初值方案的 `channels`，所以 `check` 默认按空方案检查；要精确复现 `load` 会建的块，用 `check_with(&netlist, config.init.channels)`。
 - `load` 全量替换网表（语义上相当于一次原子的整体替换），成功后旧句柄全部失效，`ModelInfo` 带回新句柄清单与 `topoEpoch`。句柄不带代数，实现只能拒绝越界与空槽位，旧下标若恰好落在新网表的占用槽位上会被当成新对象；上层必须用 `ModelInfo` 里的清单整体换掉自己保存的句柄。`load` 同时清空事件表：事件里的 `ElementId` 属于旧网表，留着只会命中别的对象。装载时按「初值与清零」校验初值方案里的句柄并初始化（不通过则整体失败，`load` 的事务性覆盖它）。
@@ -836,8 +839,8 @@ world.set_scheme_window(scheme, window) → Result<(), Diagnostics>
 - `set_events` 整体替换事件表（见「时间、步长与事件」）：条数受 `Config` 的事件表容量限制，`time` 必须严格递增，引用的元件必须存在；整体替换而不是逐个增删，避免事件表与网表版本对不上。`clear_events` 清空事件表。`next_event_time` 给出下一个事件的时刻（没有则 `None`），上层据此安排 `advance` 的终点。
 - `reset` 把仿真状态归零（$t$、$\vec x$、$\vec u$、事件表），先按 `finish_edits` 的口径校验初值方案（非有限值、未声明的通道、越界序号都报错；目标已被删除的条目按「事后编辑」跳过）再整体应用，失败时状态完全不变，`Compiled` 保留；有待提交编辑时返回 `EditsPending`。`reset` 把 `Numeric` 置空、`dirty` 清空，下一次 `advance` 开头按当时的 $\Delta t$、格式与 $\omega$ 全量重做数值分解。`Compiled` 不受影响，不需要重编译。
 - `StateInfo` 是只读摘要：$t$、$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、是否有待提交编辑、步数/被拒步数/重分解次数，以及当前步的频率上报项 `frequencies`（`FreqSample`：元件、测量下标、频率、权重）。
-- `export_state` / `import_state` 供存档与回归。blob = 格式版本 + 规范化网表 + 事件表 + `State`，并带一份对「规范化网表 + 整份配置」逐字节取出的确定性摘要；`import_state` 与当前 `World` 的摘要比对，不匹配就拒绝，不做静默迁移。事件表进 blob 是必须的：事件改变轨迹，只存「事件游标」会让续跑在上层没有重放 `set_events` 时静默丢掉事件；导入时事件表从 blob 安装，游标随之恢复。由于 `Config` 是纯数据（初值方案也是表，见「初值与清零」），摘要能覆盖整份配置；含动态变体的网表不能按纯数据序列化，需要上层提供 `(factory id, params blob)` 才能参与摘要（事件表里的替换数据若含动态变体同理），缺失时 `export_state` 返回诊断而不是写出坏档（见「网表」）。`topoEpoch` 只是缓存版本号，不进 blob，所以同一份网表在另一个会话里 `load` 之后仍能导入当时导出的状态。导入后 `Numeric` 置空、`dirty` 从空开始：导入的状态可能带着不同的步长、格式与 $\omega$，编辑也可能让系数失效，下一次 `advance` 会按当前网表与状态全量重做数值分解，不需要用 blob 里的缓存状态。
-- `World::restore(config, blob)` 是读档入口：`import_state` 要求目标 World 已经装载同一份网表，而 blob 本身带着网表，所以还原时由它从空 World 起步——先用传入配置与 blob 里的网表复核摘要，再 `load` 这份网表并安装事件表与状态。返回的 World 已编译完，`layout()`、`snapshot()` 与下一次 `advance` 立即可用；任何一步失败都只丢弃这个局部 World，不改变调用方状态，也不做半还原。`topoEpoch` 与 `import_state` 一样只是缓存版本号，还原后从 1 重新开始。`config` 由调用方按存档里的会话配置给出，blob 不存它、只把它计入摘要。
+- `export_state` / `import_state` 供存档与回归。blob = 格式版本 + 摘要 + 规范化配置 + 规范化网表 + 事件表 + `State`；摘要覆盖「规范化配置 + 规范化网表」。配置编码会排序步长档位与初值表，因此只有表顺序不同的两份配置得到相同字节与摘要。`import_state` 先要求 blob 里的配置与当前 `World` 的配置逐字节一致，再与当前 `World` 的摘要比对，不匹配就拒绝，不做静默迁移。事件表进 blob 是必须的：事件改变轨迹，只存「事件游标」会让续跑在上层没有重放 `set_events` 时静默丢掉事件；导入时事件表从 blob 安装，游标随之恢复。含动态变体的网表不能按纯数据序列化，需要上层提供 `(factory id, params blob)` 才能参与摘要（事件表里的替换数据若含动态变体同理），缺失时 `export_state` 返回诊断而不是写出坏档（见「网表」）。`topoEpoch` 只是缓存版本号，不进 blob，所以同一份网表在另一个会话里 `load` 之后仍能导入当时导出的状态。导入后 `Numeric` 置空、`dirty` 从空开始：导入的状态可能带着不同的步长、格式与 $\omega$，编辑也可能让系数失效，下一次 `advance` 会按当前网表与状态全量重做数值分解，不需要用 blob 里的缓存状态。
+- `World::restore(blob)` 是读档入口：`import_state` 要求目标 World 已经装载同一份网表与配置，而 blob 本身带着配置和网表，所以还原时由它从空 World 起步——先解码并校验配置，再解码网表，用 blob 里的配置与网表复核摘要，然后 `World::new(config)` + `load` 并安装事件表与状态。返回的 World 已编译完，`layout()`、`snapshot()` 与下一次 `advance` 立即可用；任何一步失败都只丢弃这个局部 World，不改变调用方状态，也不做半还原。`topoEpoch` 与 `import_state` 一样只是缓存版本号，还原后从 1 重新开始。配置是 blob 的一部分，调用方不再单独持有或传入它。
 - `set_scheme_window(scheme, window)` 是显式请求积分格式窗口的入口：core 只在事件替换之后自动切一段隐式欧拉，游戏里的开关是数值级编辑、不是事件，所以由上层在投切后主动请求。`Scheme::ImplicitEuler` 加正的 `window` 让所有「起点早于 `t + window`」的步都走隐式欧拉（含从 `t` 起步的那一步），`Scheme::Trapezoidal` 或零窗口立即清掉窗口；再次调用从当前时刻重新计时。负值与非有限窗口返回诊断且不动现有窗口；有待提交编辑时返回 `EditsPending`。它只改推进计划，不推进时间、不重编译，也不改「上一步的格式」`StateInfo.scheme`。
 
 ### 编辑
