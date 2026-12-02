@@ -15,7 +15,7 @@
 | 层 | 被测对象 | 驱动方式 | 主要断言来源 |
 |:--|:--|:--|:--|
 | L0 单元 | 各 crate 内模块 | 直接调用 | 模块内部状态（各 crate 自己的 `#[cfg(test)]`） |
-| **L1 main 内部集成** | `GameSession` + `GameWorld` + `WorldModel` + `Assembler` + `Simulator` + `RunState` | main 的 testkit 入口 | 模型快照、绑定表报告、core 状态、装配等价检查 |
+| **L1 main 内部集成** | `GameSession` + `GameWorld` + `WorldModel` + `Assembler` + `Simulator` + `RunState` | main 的只读视图与 testkit 入口 | 只读世界视图、绑定表报告、core 状态、装配等价检查 |
 | **L2 协议集成** | `MainHandler` + `ccineud-common` 协议 + `ccineud-lib` 主循环 | `Headless` + 假渲染端 | 收发的消息、镜像、显示表、快照、存档字节 |
 | **L3 双端契约** | main 与 render 共用的 proto/registry 线格式 | 用 render 共用的、不含 `content` 的解码路径解码 main 消息 | 解码成功、字段、`RegistryMeta` 表现子集 |
 | **L4 验收** | 完整游戏会话 | L2 harness 跑脚本 | 电压/频率/负载率/统计/告警/存档续跑 |
@@ -132,7 +132,7 @@ flowchart TB
 | 路径 | 入口 | 用途 | 何时用 |
 |:--|:--|:--|:--|
 | **`Harness`（协议路径）** | `Headless::tick(MainHandler)` | 全部 L2/L4 用例：命令、消息、会话状态机、存档请求、告警、显示表 | 默认；也是验收脚本的唯一入口 |
-| **`Sim`（直连路径）** | main testkit 的 `GameSession`/`GameWorld` 入口（先进入 `Playing`） | L1 用例：装配等价、绑定表、内部计数、极端规模、强制求解失败 | 需要看协议之外的内部状态时 |
+| **`Sim`（直连路径）** | main 的产品只读视图与 testkit 直连入口（先进入 `Playing`） | L1 用例：装配等价、绑定表、内部计数、极端规模、强制求解失败 | 需要看协议之外的内部状态时 |
 
 两条路径共用 `Fixture`、`Scenario`、`Oracle` 与 `Trace`。**同一语义必须只在一个层次断言一次**：能用协议断言的不下沉到 `Sim`；`Sim` 只用于协议看不到的东西（装配等价、绑定所有权、topo epoch、计划缓存大小）。
 
@@ -257,18 +257,18 @@ pub struct VirtualClock { wall: f64, dt: f64, tick: u64, sim_origin: f64 }
 ```rust
 pub struct Sim<'a> { session: &'a mut GameSession, tick: u64 }
 impl<'a> Sim<'a> {
-    pub fn new(session: &'a mut GameSession, spec: &WorldSpec) -> Sim<'a>;
-    pub fn apply(&mut self, cmds: &[CmdOp]) -> EditReportView;   // 直接走编辑入口
-    pub fn advance(&mut self, sim_secs: f64) -> SimSummary;
+    pub fn new(session: &'a mut GameSession) -> Sim<'a>;         // 世界已由 new_world/load 建好
+    pub fn apply(&mut self, cmds: &[CmdOp]) -> EditReportView;   // 与 step 共用同一命令应用函数
+    pub fn advance(&mut self, sim_secs: f64) -> SimSummary;      // 与 tick 内推进共用同一函数
     pub fn assembly(&self) -> AssemblySummary;                   // 见「对其它 crate 的测试钩子要求」的 main 小节
     pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence; // 整体重装 vs 当前增量
-    pub fn model(&self) -> ModelView;                            // 归一化只读视图
+    pub fn world(&self) -> &GameWorld;                           // 产品只读视图，oracle 在此之上
     pub fn force_solver_failure(&mut self);
     pub fn set_sim_config(&mut self, patch: SimConfigPatch);
 }
 ```
 
-`Sim` 的参数构造、`GameSession`/`GameWorld` 访问与 `rebuild_and_compare` 都来自 main 的 `testkit` feature（「对其它 crate 的测试钩子要求」的 main 小节）。`Sim` 不做消息编解码，因此**不能**用来验证 `Ack`/`Table`/`Snapshot`/协议版本；那些必须走 `Harness`。`set_sim_config` 改的是 `session.config.sim`，只影响当前会话。
+`Sim::world()` 返回产品只读视图（即 `GameSession::world`），oracle 与组识别只经它读模型，不再有 `ModelView` 投影；getter 清单见 [`ccineud-main.md`](ccineud-main.md)「只读世界视图（mod API）」。`apply`/`advance`/`assembly`/`rebuild_and_compare` 与注入方法来自 main 的 `testkit` feature（「对其它 crate 的测试钩子要求」的 main 小节），其中 `apply`/`advance` 必须复用 `step` 的同一条命令应用与推进函数，不能是第二套语义。`Sim` 不做消息编解码，因此**不能**用来验证 `Ack`/`Table`/`Snapshot`/协议版本；那些必须走 `Harness`。`set_sim_config` 改的是 `session.config.sim`，只影响当前会话。
 
 ## Harness 组件详设
 
@@ -486,7 +486,7 @@ impl Rng {
 | `INV-PROTO-08` | `ObjId` 在消息里永不复用；同号必指同一逻辑对象；读档后按固定顺序重新发号 |
 | `INV-PROTO-09` | `RegistryMeta` 只含表现子集；render 侧类型可独立解码，不依赖 `content` feature |
 | `INV-PROTO-10` | 消息大小在预算内（`WorldFull` 随规模线性、`Delta` 数百 B–数 KB、`Snapshot` 行数 × 4 B） |
-| `INV-PROTO-11` | `Playing` 中镜像与 `DebugSummary`/模型视图一致：对象集合、版本、`next_obj`、表行集合逐项相同；`Menu` 中镜像为空 |
+| `INV-PROTO-11` | `Playing` 中镜像与 `DebugSummary`/`GameWorld` 只读视图一致：对象集合、版本、`next_obj`、表行集合逐项相同；`Menu` 中镜像为空 |
 
 ### 存档与存储不变量（`INV-SAVE-*`）
 
@@ -1203,7 +1203,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-BND-004` | 禁用特性 grep 门禁 | main 与 testkit 不含 `Rc`/`Arc`/`Cell`/`RefCell`/`UnsafeCell`/`unsafe`（`#[forbid(unsafe_code)]`） |
 | `IT-BND-005` | wasm 构建 | `cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过；测试 harness 不进入 wasm 产物 |
 | `IT-BND-006` | 依赖方向 | `cargo tree` 无环；`common` 不依赖 main/render；`lib` 不依赖 main/render/common |
-| `IT-BND-007` | 公开 API 面 | 产品构造面只有 `Game::new()`/`Game::with_env(GameEnv)`、`MainHandler` 实现与 `ContentSource`；testkit 的观察/注入钩子只在 `testkit` feature 下可见，不另设 `new(registry, config)` |
+| `IT-BND-007` | 公开 API 面 | 产品 API = 构造面（`Game::new()`/`Game::with_env(GameEnv)`、`MainHandler`、`ContentSource`）+ 只读查询面（`Game::session/registry/mode`、`GameSession::world/registry/config`、`GameWorld` getter 族）；只读 getter 全部 `&self`、不对外提供 `&mut GameWorld`；testkit 的原始借用、派生报告与注入只在 `testkit` feature 下可见，不另设 `new(registry, config)` |
 | `IT-BND-008` | 文档一致性 | 本文每条用例编号都有对应测试函数；`cargo test` 列表与「编号与文件」的前缀一致 |
 
 ## 端到端验收场景 `E2E`
@@ -1432,25 +1432,69 @@ cargo test --workspace
 
 ### `ccineud-main`（`testkit` feature）
 
+只读世界视图（`Game::session/registry/mode`、`GameSession::world/registry/config`、`GameWorld` 的 getter 族）是**产品 API**，不受 `testkit` 门控；getter 清单与语义见 [`ccineud-main.md`](ccineud-main.md)「只读世界视图（mod API）」。下表把这些读取入口与 testkit 钩子放在一起列出，只为说明测试用哪一条；只有标注「仅测试」的行才受 `testkit` feature 约束。
+
 | 钩子 | 内容 | 用途 |
 |:--|:--|:--|
 | `Game::new()` / `Game::with_env(GameEnv)` | 产品组合根；测试用 `GameEnv` 注入 `ContentSource` 与 `GameConfig`，不接收现成 registry/config | 全部 L2/L1 |
 | `GameEnv { content: Box<dyn ContentSource>, config: GameConfig, build: BuildInfo }` | 正常产品 API（非 testkit 钩子）；测试提供 `FixedContent` | `Harness::new`、`IT-REG-*` |
-| `replace_content_source(Box<dyn ContentSource>)` | 仅测试；`Menu` 立即替换并让下一个 tick 触发 stamp 检查与可能的 `RegistryMeta` 重发；`Playing` 只入队，`BackToMenu` 后应用 | `IT-SESS-020/021`、`IT-REG-021` |
-| `Game::session() -> Option<&GameSession>` / `session_mut()` | `Playing` 时的会话视图；`Menu` 返回 `None` | `Sim`、oracle |
-| `Game::registry() -> &Registry` | `Menu`（或 `Playing`）的当前注册表 | `Scenario`、oracle |
-| `Game::mode() -> GameModeView` | `Boot/Menu/Playing/Fatal` 与 `slot` 的可查询视图 | `INV-LIFE-*`、`IT-SESS` |
-| `debug_summary() -> DebugSummary` | 模式、注册表 stamp、模型版本、`next_obj`、各竞技场占用、`topo_epoch`、求解器状态、仿真时间/流速/实际流速、表版本、绑定版本、计划缓存条目数、每 tick 计数 | oracle 与 `POST` |
-| `binding_report() -> BindingReport` | 单位、节点、部件、地、所有权、绑定校验结果（仅 `Playing`） | `IT-BIND-*` |
-| `model_view() -> ModelView` | 归一化只读模型（对象、引用、放置、状态、路线、分组、地块覆盖；仅 `Playing`） | oracle、组识别、镜像对照 |
-| `assembly_summary() -> AssemblySummary` | 网络键→节点、部件→句柄、组键/成员/长度 | `IT-ASM-*`、`IT-BIND-*` |
-| `rebuild_and_compare() -> AssemblyEquivalence` | 整体重装 vs 当前增量，返回差异列表 | `IT-ASM-008` |
-| `force_solver_failure(bool)` / `set_sim_config(SimConfigPatch)` | 求解失败路径；patch 作用于当前 `SessionConfig` | `IT-OPS-018..021` |
-| `set_pending_edit(bool)` / `force_core_invalid(bool)` | `EditsPending`/`CoreInvalid` 路径 | `IT-SAVE-006/007`、`IT-OPS-020` |
-| `assemble_only(model, registry)` | 纯函数整体装配（若已公开则不需要钩子） | `IT-DET-004/005` |
-| `set_next_obj(base)` | 设置 `Game.ids` 的起点（仅测试；用于不同编号起点的确定性用例） | `IT-DET-002` |
+| `Game::session() -> Option<&GameSession>` | 产品只读 API；仅 `Playing` 返回会话，`Menu`/`Boot`/`Fatal` 为 `None` | `Sim`、oracle |
+| `Game::registry() -> Option<&Registry>` | 产品只读 API；`Boot`/`Menu`/`Playing` 的当前注册表，`Fatal` 为 `None` | `Scenario`、oracle |
+| `Game::mode() -> GameModeView` | 产品只读 API；`Boot/Menu/Playing/Fatal` 与 `slot` 的可查询视图 | `INV-LIFE-*`、`IT-SESS` |
+| `GameSession::world/registry/config` | 产品只读 API；会话的世界视图、注册表与会话配置 | `Sim`、oracle |
+| `GameWorld` getter 族 | 产品只读 API；定义见 main 文档「只读世界视图（mod API）」 | oracle、组识别、镜像对照 |
+| `Game::session_mut() -> &mut GameSession` | 仅测试；只作为 `Sim` 的接收者，测试不得直接改会话字段 | `Sim` |
+| `Game::replace_content_source(Box<dyn ContentSource>)` | 仅测试；`Menu` 立即替换并让下一个 tick 触发 stamp 检查与可能的 `RegistryMeta` 重发；`Playing` 只入队，`BackToMenu` 后应用 | `IT-SESS-020/021`、`IT-REG-021` |
+| `GameSession::apply_cmd_batch(&[CmdOp]) -> EditReportView` | 仅测试；与 `step` 共用同一命令应用函数（校验、写模型、墓碑、标脏、增量、`finish_edits`），不另写一套 | `Sim::apply` |
+| `GameSession::advance_sim(sim_secs) -> SimSummary` | 仅测试；与 tick 内推进共用同一函数，不读墙钟、不改流速与暂停 | `Sim::advance` |
+| `Game::debug_summary() -> DebugSummary` | 仅测试；模式、注册表 stamp、跨会话编号高水位、模型版本、`next_obj`、各竞技场占用、`topo_epoch`、求解器状态、仿真时间/流速/实际流速、表版本、绑定版本、计划缓存条目数、每 tick 计数 | oracle 与 `POST` |
+| `GameSession::binding_report() -> BindingReport` | 仅测试；拥有所有权的诊断：单位、节点、部件与端子、地、所有权与绑定校验结果（仅 `Playing`） | `IT-BIND-*` |
+| `GameSession::assembly_summary() -> AssemblySummary` | 仅测试；网络键→节点、部件→句柄、组键/成员/长度 | `IT-ASM-*`、`IT-BIND-*` |
+| `GameSession::rebuild_and_compare() -> AssemblyEquivalence` | 仅测试；整体重装 vs 当前增量，返回差异列表（需要会话里的注册表） | `IT-ASM-008` |
+| `GameSession::model() -> &WorldModel` / `GameSession::core() -> &core::World` | 仅测试；原始借用，只用于 `assemble_only`、等价检查与 core 状态断言；字段布局不是产品契约 | `IT-DET-004/005`、`IT-ASM-010` |
+| `GameSession::force_solver_failure(bool)` | 仅测试；让下一次推进失败一次，诊断来自 core（见下「一次性注入的语义」） | `IT-OPS-018..021` |
+| `GameSession::set_sim_config(SimConfigPatch)` | 仅测试；patch 作用于当前会话的 `SessionConfig`，产品路径不改它 | `IT-OPS-*` |
+| `GameSession::set_pending_edit(bool)` / `GameSession::force_core_invalid(bool)` | 仅测试；一次性注入，构造 core「编辑中」与「提交被拒」（见下） | `IT-SAVE-006/007`、`IT-OPS-020` |
+| `assemble_only(model, registry)` | 纯函数整体装配（若 `assemble` 已公开则不需要钩子） | `IT-DET-004/005` |
+| `Game::set_next_obj(base)` | 仅测试；设置 `Game.ids` 的起点，只在 `Boot`/`Menu` 合法 | `IT-DET-002` |
 
-约束：`testkit` feature 只增加**只读观察、编号起点设置与显式故障注入**，不改变默认语义；release 构建不启用；钩子函数不得被产品路径调用（`IT-BND-007` 静态检查）。`Game::with_env`/`ContentSource` 是正常产品构造面，不属于 testkit 钩子；测试通过它注入内容，不引入第二套构造语义。
+约束：
+
+- 只读视图是产品 API，不属于 testkit：`IT-BND-007` 的公开 API 面因此是「构造面 + 只读查询面」两项白名单，并且要求 getter 全部 `&self`、不对外提供 `&mut GameWorld`。
+- `testkit` feature 只增加**原始借用、派生报告、编号起点设置与显式故障注入**，不改变默认语义；release 构建不启用；钩子函数不得被产品路径调用（`IT-BND-007` 静态检查）。
+- 不提供 `&mut GameWorld`：需要改模型时只能走 `apply_cmd_batch`，它与 `step` 是同一条实现；`Sim` 因此也不能绕过命令校验直接改模型。
+- `TestOverrides`、计数器与报告结构都用 `#[cfg(feature = "testkit")]`，不进存档；`to_bytes` 的字节序列在 feature 开/关两种构建下必须逐位相同，`INV-SAVE-01` 在两种构建下各跑一次。
+- `Game::with_env`/`ContentSource` 是正常产品构造面，不属于 testkit 钩子；测试通过它注入内容，不引入第二套构造语义。
+
+#### 一次性注入的语义
+
+`set_pending_edit`、`force_core_invalid`、`force_solver_failure` 都是**只影响下一个批次或下一次推进**的一次性注入，触发后自动清除，不做持久开关；三者由 `#[cfg(feature = "testkit")] TestOverrides { skip_commit, reject_commit, fail_next_advance }` 承载：
+
+- `set_pending_edit(true)`：本批只写模型、跳过 `finish_edits`，core 停在「编辑中」，`to_bytes` 由 core 返回 `EditsPending`；
+- `force_core_invalid(true)`：本批跳过 `finish_edits` 并置 `solver = CoreInvalid(testkit 固定诊断码)`，用于无法用内容构造真实拒绝的用例；真实拒绝路径由 `IT-OPS-020` 的内容夹具覆盖；
+- `force_solver_failure(true)`：下一次推进临时套用一组稳定失败的极端 `SimConfig`（`max_iter`/`atol`），返回后恢复原配置，所以失败状态与 `Diag` 都来自 core，不是伪造；
+- 三个标志在各自作用的那一批/那一次推进之后清除；`false` 用于在触发前撤销。
+
+#### `ccineud-main` 只读视图与用例的对应
+
+getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 getter 被哪些用例用」，避免在本文重复接口定义。
+
+| getter 组 | 用例 |
+|:--|:--|
+| 身份与版本（`Game::id_high_water`、`model_version`/`next_obj`/`objects`/`obj`） | `INV-MODEL-01/02/03`、`INV-SCENE-04`、`INV-SAVE-05`、`NEG-01..04` |
+| 地图（`map_preset`/`chunk_edit(s)`） | `INV-MODEL-09`、`IT-MAP-004..008` |
+| 站址（`sites`/`site`） | `INV-MODEL-04/06/08`、`IT-PLACE`、`IT-MOVE` |
+| 元件（`elements`/`element`） | `INV-MODEL-04..08/10/11`、`IT-PLACE`、`IT-ATTR`、`IT-BUNDLE` |
+| 线路（`lines`/`line`） | `INV-MODEL-04/06`、`IT-LINE`、`E2E-002/003` |
+| 地图物（`props`/`prop`） | `INV-MODEL-06`、`IT-PLACE-016/020` |
+| 连接（`pins`/`pin`/`wires`/`wire`） | `INV-MODEL-05/10`、`IT-WIRE` |
+| 分组与子框（`bundles`/`bundle`/`subboxes`/`subbox`） | `INV-MODEL-05`、`IT-BUNDLE`、`IT-ATTR-011` |
+| 线路组（`line_groups`） | `INV-ASM-04`、`IT-LINE-009/025`、`IT-DET-005`、`E2E-003` |
+| 运行状态（`run`） | `INV-SIM-01..09`、`IT-OPS` |
+
+绑定表与装配等价（`INV-ASM-*`、`IT-BIND-*`）不走 getter：它们看的是 core 句柄与增量对照，用 `testkit` 的 `binding_report`/`assembly_summary`/`rebuild_and_compare`；这些报告是拥有所有权的快照，不暴露 `&Binding`，避免把 core 句柄命名空间带进产品 API。
+
+同一语义只在一个层次断言：能在协议消息里看到的（对象集合、`version`、表与快照）用 `Mirror` 断言，`GameWorld` 只读视图用于协议看不到的部分（引用闭合、组识别、线路组骨架、运行状态）；`debug_summary` 只补计数与版本号，不复制模型内容。
 
 ### `ccineud-common`
 
@@ -1531,7 +1575,17 @@ pub struct GameSession { pub world: GameWorld, pub registry: Registry, pub confi
 impl Game {
     pub fn new() -> Game;
     pub fn with_env(env: GameEnv) -> Game;
+    // 只读 API（产品）：模式、会话与注册表
+    pub fn session(&self) -> Option<&GameSession>;
+    pub fn registry(&self) -> Option<&Registry>;
+    pub fn mode(&self) -> GameModeView;
 }
+impl GameSession {
+    pub fn world(&self) -> &GameWorld;
+    pub fn registry(&self) -> &Registry;
+    pub fn config(&self) -> &SessionConfig;
+}
+// GameWorld 的只读 getter 族见 main 文档「只读世界视图（mod API）」
 
 // ---- 驱动 ----
 pub struct Harness { /* fixture, headless, game, clock, peer, req, trace */ }
@@ -1575,9 +1629,10 @@ impl Peer {
 // ---- 直连路径 ----
 pub struct Sim<'a> { /* session: &'a mut GameSession, tick */ }
 impl<'a> Sim<'a> {
-    pub fn new(session: &'a mut GameSession, spec: &WorldSpec) -> Sim<'a>;
+    pub fn new(session: &'a mut GameSession) -> Sim<'a>;
     pub fn apply(&mut self, cmds: &[CmdOp]) -> EditReportView;
     pub fn advance(&mut self, sim_secs: f64) -> SimSummary;
+    pub fn world(&self) -> &GameWorld;                     // 产品只读视图
     pub fn assembly(&self) -> AssemblySummary;
     pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence;
     pub fn force_solver_failure(&mut self);

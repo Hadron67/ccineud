@@ -69,7 +69,7 @@ flowchart TB
     runtime --> sim["sim<br/>时钟、推进、注入刷新、显示表、统计"]
     runtime --> session["session<br/>GameSession、GameMode、ContentSource、GameConfig"]
     runtime --> store["store<br/>存档、设置、GameSession 字节流"]
-    session --> game["game<br/>GameWorld 状态根"]
+    session --> game["game<br/>GameWorld 状态根与只读视图"]
     edit --> model["model<br/>WorldModel：地图、站址、元件、线路、端口、导线"]
     edit --> assemble["assemble<br/>装配、增量维护、绑定表"]
     edit --> game
@@ -90,7 +90,7 @@ flowchart TB
     store --> lib["ccineud-lib<br/>MainLoop / MainCtx / Storage"]
 ```
 
-依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`/`assemble`/`sim` 并定义状态根 `GameWorld`；`session` 在 `game` 之上加 `Registry`、`SessionConfig`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `session`/`game`、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()`，`Game` 负责加载、校验与刷新；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、材质规则、地图物生成与放置谓词求值）与 `line_geometry`（挂点解析、路由骨架、线路端点、折线与长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
+依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`/`assemble`/`sim` 并定义状态根 `GameWorld`；`game/view` 只读借用 `model`/`assemble`/`sim` 的字段、不提供可变入口，也不被 `edit`/`store`/`runtime` 依赖；`session` 在 `game` 之上加 `Registry`、`SessionConfig`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `session`/`game`、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()`，`Game` 负责加载、校验与刷新；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、材质规则、地图物生成与放置谓词求值）与 `line_geometry`（挂点解析、路由骨架、线路端点、折线与长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
 
 ### 模块清单
 
@@ -117,6 +117,7 @@ flowchart TB
 | `sim/scene` | 显示表与快照抽取（度量访问器） |
 | `edit` | 命令批、校验、提交、撤销栈 |
 | `game` | `GameWorld` 状态根 |
+| `game/view` | `GameWorld` 的只读 getter 族与 `ObjId` 反查（mod API 面） |
 | `session` | `GameSession`、`SessionConfig`、`GameMode`、`GameConfig`、`ContentSource` 与会话生命周期 |
 | `store` | 存档入口、槽位、设置、`GameSession` 编解码与读档流程 |
 | `runtime` | `Game`（`MainHandler`）、模式状态机、消息路由、出站队列 |
@@ -130,6 +131,7 @@ flowchart TB
 | 游戏模式 | `GameMode`：`Boot { registry }` / `Menu { registry }` / `Playing { session, slot }` / `Fatal` |
 | 游戏会话 | `GameSession`：一次「开局/读档 → 退出到主菜单」的生命周期；持有世界、注册表与会话配置 |
 | 状态根 | `GameWorld`：`WorldModel` + `Simulator` + `RunState` + 渲染 UI blob；是存档的主体 |
+| 只读世界视图 | `GameWorld` 的 getter 族（`game/view`）：世界元素、线路组、绑定表与运行状态的只读入口，测试与 mod API 共用 |
 | 世界模型（内容） | `WorldModel`：地图、站址、元件、线路、地图物、引脚、导线、显示分组与模型版本 |
 | 运行状态（时钟与运行） | `RunState`：仿真时间、流速、暂停、统计、告警、撤销栈；由 `GameWorld` 持有 |
 | 会话配置 | `SessionConfig`：`SimConfig` 等随存档保存的解释参数；由 `GameSession` 持有 |
@@ -1318,6 +1320,94 @@ struct Simulator {                    // 不再持有 SimConfig
 - `Quit` 只在 `Menu` 接受；`Playing` 中拒绝。游戏内只有「退出到主菜单」，程序退出是主菜单的动作。退出时已提交的写由存储层完成，未完成的读/列表丢弃。
 - 退出写档的完成事件在主菜单到达；`Game` 用 `PendingStorage` 继续对账，失败只记日志，不会把已经销毁的会话重新建出来。
 
+## 只读世界视图（mod API）
+
+`GameWorld` 是状态根，也是引擎对外的**唯一产品只读访问面**（`testkit` 的 `model()`/`core()` 原始借用是测试专用例外）：集成测试的 oracle 与将来的 mod API 都只经这套 getter 读世界，**不再有 `ModelView` 这类归一化投影**。投影会引入第二份字段布局，模型每改一处就要同步两处，mod 拿到的也不是活数据；getter 直接借用 `GameWorld` 里的活结构。
+
+### 原则
+
+- **只读。** 全部 `&self`、返回借用；不提供 `&mut GameWorld`，也不返回可写句柄。改世界的唯一入口仍是命令批与运行操作，确定性、撤销栈与模型增量因此不会被绕开；mod 将来的写入路径也只能是「发命令」，不是直接改模型。
+- **不分配、不排序、不 panic。** 迭代按槽位下标升序（`Slab` 天然如此）或按 `ObjId`/`ChunkKey` 升序；不建临时 `Vec`、不按内容排序、不做哈希遍历；越界与空槽返回 `None` 或空迭代器。需要内容序的调用方自己排。
+- **借用期限。** 返回值与 `&GameWorld` 同寿，下一次 `&mut GameWorld`（下一条命令批、下一 tick）后失效；与 `core::World::netlist()` 的约定一致，跨 tick 使用要自己拷贝。
+- **稳定契约。** 这些类型与 getter 是公开 API：只加字段与方法，不删、不改已有语义。新增元件、地块、建筑或装饰种类不需要新 getter——种类是注册表数据，getter 只回 `ProtoId`、`MaterialId`、`MetricId` 这类下标。
+- 只读视图集中在 `game/view.rs`，写成 `GameWorld` 的固有方法，不另设包装类型，也不为测试单开一套读法。
+
+### 世界元素
+
+```rust
+impl GameWorld {
+    // 身份与版本
+    fn model_version(&self) -> u64;
+    fn next_obj(&self) -> u64;
+    fn seed(&self) -> u64;
+    fn objects(&self) -> impl Iterator<Item = (ObjId, ObjSlot)>;          // 按 ObjId 升序
+    fn obj(&self, id: ObjId) -> Option<ObjSlot>;                          // 唯一的 ObjId 反查入口
+
+    // 地图
+    fn map_preset(&self) -> MapPresetId;
+    fn chunk_edit(&self, key: ChunkKey) -> Option<&ChunkEdit>;
+    fn chunk_edits(&self) -> impl Iterator<Item = (ChunkKey, &ChunkEdit)>;  // 按 (cx, cy) 升序
+
+    // 站址、元件、线路、地图物
+    fn sites(&self) -> impl Iterator<Item = (SiteId, &Site)>;
+    fn site(&self, id: SiteId) -> Option<&Site>;
+    fn elements(&self) -> impl Iterator<Item = (ElementId, &Element)>;
+    fn element(&self, id: ElementId) -> Option<&Element>;
+    fn lines(&self) -> impl Iterator<Item = (LineId, &Line)>;
+    fn line(&self, id: LineId) -> Option<&Line>;
+    fn props(&self) -> impl Iterator<Item = (PropId, &Prop)>;
+    fn prop(&self, id: PropId) -> Option<&Prop>;
+
+    // 连接：引脚与导线
+    fn pins(&self) -> impl Iterator<Item = (PinId, &Pin)>;
+    fn pin(&self, id: PinId) -> Option<&Pin>;
+    fn wires(&self) -> impl Iterator<Item = (WireId, &Wire)>;
+    fn wire(&self, id: WireId) -> Option<&Wire>;
+
+    // 显示分组与子框
+    fn bundles(&self) -> impl Iterator<Item = (BundleId, &Bundle)>;
+    fn bundle(&self, id: BundleId) -> Option<&Bundle>;
+    fn subboxes(&self) -> impl Iterator<Item = (SubBoxId, &SubBox)>;
+    fn subbox(&self, id: SubBoxId) -> Option<&SubBox>;
+
+    // 派生结构：线路组（与装配同一份实现，不重算）
+    fn line_groups(&self) -> &[LineGroup];
+
+    // 运行状态：时钟、流速、暂停、负荷水平、求解器状态、目标
+    fn run(&self) -> &RunState;
+}
+
+impl GameSession {
+    fn world(&self) -> &GameWorld;
+    fn registry(&self) -> &Registry;
+    fn config(&self) -> &SessionConfig;
+}
+
+impl Game {
+    fn session(&self) -> Option<&GameSession>;   // 仅 Playing
+    fn registry(&self) -> Option<&Registry>;     // Boot/Menu/Playing；Fatal 为 None
+    fn mode(&self) -> GameModeView;
+    fn id_high_water(&self) -> u64;              // 跨会话的 `ObjId` 高水位 `Game.ids`
+}
+```
+
+- `line_groups()` 返回装配增量维护的那份识别结果，不在 getter 里重算：组识别只有一份实现（见「多相线路组」），测试、mod、装配与绑定校验读到的必须是同一份结果。
+- 绑定表不进产品读 API：它的键与值都带 core 的 `NodeId`/`core::ElementId`，直接暴露会把 core 的句柄命名空间带进 mod 契约；读电气结果的产品路径是显示表与快照，测试用 `testkit` 的 `binding_report()` 看单位、节点、部件与所有权。
+- `run()` 只暴露运行状态的只读字段；计数与 `testkit` 注入字段不属于存档，也不在这套 getter 里。
+- 地形、显示表与快照不进这套 getter：地形由 `mapgen` 纯函数按 `(preset, seed, chunk)` 重算，显示表与快照是消息契约，测试分别经 `TerrainRequest` 与 `Table`/`Snapshot` 断言，同一语义不在两处各留一份。
+- `core::World` 不进产品读 API：它带第二套句柄命名空间，读电气结果的产品路径是显示表与快照；测试要直接看 core 时走 `testkit` 的 `core()`（见 [integration-test.md](integration-test.md)）。
+- 只读视图不随数据复制：`Site.elements`、`Element.ports`、`Line.route`、`Pin.owner` 这些引用字段以句柄形式直接暴露，调用方按需二次查表；越界引用由模型不变量保证不会出现，getter 不做额外校验。
+
+### 与 testkit 的分工
+
+`testkit` feature 只加三样东西，不重复只读视图：
+
+1. **原始借用**：`model()`（`&WorldModel`）与 `core()`（`&core::World`），只用于整体/增量等价检查与 core 状态断言；字段布局不是产品契约。
+2. **派生报告**：`debug_summary`（计数与版本号）、`binding_report`（单位、节点、部件与端子、地、所有权与校验结果）、`assembly_summary`（网络/部件/组键）与 `rebuild_and_compare`（整体 vs 增量）。报告是拥有所有权的诊断结构，放在数据所属模块（`runtime`、`assemble`、`sim` 等），feature 关闭时不编译。
+3. **注入**：内容源替换、故障注入（`TestOverrides`）、编号起点，以及 `Sim` 的直连入口（`apply_cmd_batch`/`advance_sim`）。
+
+派生报告与注入点都不进存档：`TestOverrides`、计数器与报告结构都用 `#[cfg(feature = "testkit")]`，关闭时不存在；`to_bytes` 的字节序列在两种 feature 设置下必须逐位相同（`INV-SAVE-01`）。直连入口必须复用 `step` 的同一条命令应用与推进函数，不得出现第二套编辑或推进语义。
+
 ## 存档与设置
 
 ### 存档内容
@@ -1595,13 +1685,15 @@ ccineud-main/
       mod.rs         存档入口、槽位、设置
       codec.rs       GameSession / WorldModel / Binding 的二进制编解码
       load.rs        读档：GameSession 解码、core 世界还原、注册表/绑定校验
-    game.rs          GameWorld 状态根
+    game/
+      mod.rs         GameWorld 状态根
+      view.rs        GameWorld 只读 getter 与 ObjId 反查（mod API 面）
     session.rs       GameSession、SessionConfig、GameMode、GameConfig、ContentSource
     runtime.rs       Game（MainHandler）、模式状态机、消息分发
     common.rs        `ccineud-common` 的再导出、注册表适配、`ObjId` ↔ 句柄转换
 ```
 
-依赖方向：`id`、`registry`、`prim` 是底座；`plan` 依赖前两者；`model` 里的 `WorldModel` 依赖 `registry`；`assemble` 依赖 `model`/`plan`/`core`（并产出绑定表）；`sim` 依赖 `assemble`/`registry`/`core`；`game` 组合 `model`/`assemble`/`sim` 并定义 `GameWorld`；`session` 在 `game` 之上加 `Registry`、`SessionConfig`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`/`model`/`assemble`/`registry`；`store` 依赖 `game`/`session`、`model`/`assemble`/`sim`（codec）、`core`、`common`、`lib`；`runtime` 依赖全部并实现 `MainHandler`。`main` 不依赖 `ccineud-render`，通过 `ccineud-common` 的线格式解耦；`ccineud-common` 的 `content` 模块只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()` 取得注册表，`Game` 负责加载、校验与刷新；render 只用 `proto`/`registry`。
+依赖方向：`id`、`registry`、`prim` 是底座；`plan` 依赖前两者；`model` 里的 `WorldModel` 依赖 `registry`；`assemble` 依赖 `model`/`plan`/`core`（并产出绑定表）；`sim` 依赖 `assemble`/`registry`/`core`；`game` 组合 `model`/`assemble`/`sim` 并定义 `GameWorld`，其 `view` 子模块只读借用这些字段（不提供可变入口）；`session` 在 `game` 之上加 `Registry`、`SessionConfig`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`/`model`/`assemble`/`registry`；`store` 依赖 `game`/`session`、`model`/`assemble`/`sim`（codec）、`core`、`common`、`lib`；`runtime` 依赖全部并实现 `MainHandler`。`main` 不依赖 `ccineud-render`，通过 `ccineud-common` 的线格式解耦；`ccineud-common` 的 `content` 模块只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()` 取得注册表，`Game` 负责加载、校验与刷新；render 只用 `proto`/`registry`。
 
 ## 不变量与测试
 
@@ -1609,6 +1701,7 @@ ccineud-main/
 
 - **领域边界**：main 不引用任何渲染/平台类型；不读写文件、线程、系统时钟；只经 `MainHandler::step` 被调用；所有出站数据经 `ccineud-common` 的 `proto` 类型。
 - **组合根与会话**：`Game` 是唯一 `MainHandler`，构造不接收现成的 registry/config；`Menu` 没有 `GameSession`/世界，`Playing` 恰有一个会话；`NewWorld`/`Load` 只在 `Menu` 接受，`BackToMenu` 先保存再销毁会话；`ObjId` 高水位跨会话单调。
+- **只读视图**：`GameWorld` 的 getter 全部 `&self`、无分配、不排序、不 panic，失效句柄返回 `None`；不对外提供 `&mut GameWorld`；`line_groups()` 与装配、绑定校验是同一份识别结果；`obj(ObjId)` 与 `objects()` 互相一致；测试与 mod 只经这套 getter 读模型，`testkit` 的 `model()`/`core()` 只用于等价检查与 core 断言。公开的读 API 与公开的构造 API 一样受 `IT-BND-007` 静态门禁约束。
 - **注册表-会话绑定**：一个 `GameSession` 内 `registry` 不变；`RegistryMeta` 只在 `Boot`/`Menu` 内容刷新时发，`Playing` 中不发；`WorldFull/Table/Snapshot` 的 schema/content 与最近一次 `RegistryMeta` 一致。
 - **配置分层**：`GameConfig` 不进存档、只影响下一次 `NewWorld`；`SessionConfig` 随存档、在会话内只通过显式注入改变。
 - **内容刷新**：`Menu` 中 `ContentSource` stamp 变化时重载并重发 `RegistryMeta`；`Playing` 中不换，退出到主菜单后生效；刷新失败进入 `Fatal`。
@@ -1657,6 +1750,7 @@ ccineud-main/
 - **新原语或新行为**：需要新的电气变体时改 `ccineud-core`（并升存档版本）；需要新的状态驱动器时改 main 的闭集 `Behavior`（首版只有注入）。这是有意的边界，不做脚本化。
 - **图元集合扩展**：渐变、贴图、3D 网格、粒子属于 render 扩展；内容只能用封闭的矢量与挤出图元组合。
 - **内容形态**：首版是 Rust 构造器；将来可以换成内嵌数据文件或外部内容包（仍走同一份 schema 与哈希），该决定待定。
+- **mod API**：首版先落地只读世界视图（`GameWorld` 的 getter 族）与命令流，二者合起来就是完整的 mod 接口：读走 getter，写走 `EditCmd`/`RuntimeOp`，不开放可变借用；动态库或 wasm 插件那类外部打包方式在这层之上再加序列化边界，不改 getter 的语义。
 - **更多元件**：新元件 = 新原型的原语组合；只有无法用内置原语表达时（真非线性、新界面元件）才需要 core 变体。
 - **保护与故障**：在内容层加继电器原型与规则；故障用 `Source`/`Resistor` 的切换实现，事件表可用于定时投切。
 - **同塔双回、T 接**：杆塔已是可共享元件且每座塔可声明多个挂点，多回共塔只需内容提供多回塔型（挂点按 `circuit` 分组），把各回线路的 `route` 指向同一批塔的不同挂点并加显示分组；两回两端接在同一对元件上时按「多相线路组」整体成组（双回塔上的六相），接在不同元件上时各自成组、组间互感不建模。T 接需要在线路上增加分支点（线路仍是两端元件），每组自己仍是两端 π 型。
