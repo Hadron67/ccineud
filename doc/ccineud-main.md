@@ -87,7 +87,7 @@ flowchart TB
     store --> lib["ccineud-lib<br/>MainLoop / MainCtx / Storage"]
 ```
 
-依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`/`assemble`/`sim` 并定义状态根 `GameWorld`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `game`（`GameWorld` 编码入口）、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由 main 在启动时调用 `content::build()`；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、材质规则、地图物生成与放置谓词求值）与 `line_geometry`（线路端点、折线与长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
+依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读）；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`/`assemble`/`sim` 并定义状态根 `GameWorld`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `game`（`GameWorld` 编码入口）、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由 main 在启动时调用 `content::build()`；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、材质规则、地图物生成与放置谓词求值）与 `line_geometry`（挂点解析、线路端点、折线与长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
 
 ### 模块清单
 
@@ -100,8 +100,8 @@ flowchart TB
 | `model` | `WorldModel`、模型版本、对象注册与 `ObjId` 反查 |
 | `model/map` | 地形块缓存、`ChunkEdit` 应用、材质查询；图层求值与放置谓词委托给 `common::registry::mapgen` |
 | `model/site` | 站址、地块、平面布置块与通用打包 |
-| `model/element` | 元件实例（含居民楼与杆塔等站外结构）、端口、抽头、放置 |
-| `model/line` | 线路、路由节点、导线型号、架设点 |
+| `model/element` | 元件实例（含居民楼与杆塔等站外结构）、端口、抽头、架空线挂点、放置 |
+| `model/line` | 线路、路由节点（含挂点引用）、导线型号、架设点 |
 | `model/prop` | 地图物（装饰、外观件） |
 | `model/connect` | 端口、引脚、导线、电气网络推导 |
 | `model/bundle` | 显示分组、台区子框 |
@@ -134,10 +134,11 @@ flowchart TB
 | 原语 | 电气原语（core 的 `ElementData` 变体）、结构原语、空间原语、数值原语 |
 | 构建计划 | `BuildPlan`：原型 × 维度展开出的扁平原语序列与表达式程序 |
 | 装配 | `assemble(&WorldModel, &Registry) -> Netlist` 与增量维护的 `Assembly` |
-| 元件实例 | `Element`：原型 + 维度 + 参数 + 状态 + 端口 + 两个视图的放置；站内元件与站外结构（杆塔）同构 |
-| 线路 | `Line`：跨站址的单导线两端元件，路由由拐点与杆塔元件给出 |
-| 杆塔 | `Element`：站外结构，没有端口与电气原语；被线路的路由节点引用，可多回共用 |
-| 路由节点 | `RouteNode`：线路路径上的一项，无杆塔的拐点或对杆塔元件的引用 |
+| 元件实例 | `Element`：原型 + 维度 + 参数 + 状态 + 端口 + 挂点 + 两个视图的放置；站内元件与站外结构（杆塔）同构 |
+| 线路 | `Line`：跨站址的单导线两端元件，路由由拐点与「杆塔 + 挂点」给出 |
+| 杆塔 | `Element`：站外结构，没有电气端口与电气原语，但有架空线挂点；被线路的路由节点引用，可多回共用 |
+| 路由节点 | `RouteNode`：线路路径上的一项，无杆塔的拐点，或对杆塔元件上某个挂点的引用 |
+| 挂点 | `RoutePort`：站外结构上的架空线几何锚点（不是引脚、不导电）；一站外元件可有多个，`route_port` 是它在元件内的下标 |
 | 地图物 | `Prop`：纯地图外观对象（树、围栏、车辆） |
 | 端口 | `Port`：元件/线路的对外连接点；分固定端口、抽头、线路端 |
 | 引脚 | `Pin`：端口的运行时连接点，导线接在引脚上 |
@@ -170,6 +171,7 @@ struct GeoPos { x: f64, y: f64 }            // 地图连续坐标，米；地块
 struct TileRect { x: i32, y: i32, w: i32, h: i32 }
 enum End { From, To }
 struct Attach { side: u8, offset: f32 }     // 站框边缘的架设点：边号 + 沿边偏移（0..1）
+struct RoutePort { pos: GeoPos, height: f32 }  // 架空线挂点：相对塔位（占地中心）的未旋转偏移 + 离地高度
 struct ConductorType(u16)                   // 导线/电缆型号：注册表数据表的行号
 struct ProtoId(u16)
 struct MapPresetId(u16)                     // 地图预设下标
@@ -290,7 +292,7 @@ struct SubBox { site: SiteId, pos: DiagramPos, size: DiagramPos, label: String }
 
 ### 元件与线路
 
-**元件实例。** 一个 `Element` 就是「原型 + 维度 + 参数 + 状态 + 端口 + 两个视图的位置」。居民楼、站用变、分布式电源与站外杆塔都走同一套结构：
+**元件实例。** 一个 `Element` 就是「原型 + 维度 + 参数 + 状态 + 端口 + 挂点 + 两个视图的位置」。居民楼、站用变、分布式电源与站外杆塔都走同一套结构：
 
 ```rust
 struct Element {
@@ -303,6 +305,7 @@ struct Element {
     states: StateSet,                 // 运行状态，按原型状态槽
     ports: Vec<PinId>,                // 固定端口，按原型端口顺序
     taps: Vec<PinId>,                 // 抽头：挂在原型声明的内部网络上
+    route_ports: Vec<RoutePort>,      // 架空线挂点（站外结构），按原型顺序即 `route_port` 下标
     bundle: Option<BundleId>,         // 显示分组
 }
 
@@ -315,7 +318,8 @@ struct Placement {
 - `dims` 决定结构（导体数/相数），与 `features.md` 的「端子而非相」一致：引擎只认维度值，不认「三相」这个语义；三相只是「维度 = 3 + 原型的接法展开」。线路不在此列：一条 `Line` 是单导线，三相线路是三条独立的 `Line`。
 - `params` 是建造参数（容量、电压比、阻抗、户数、曲线……），进撤销栈；`states` 是运行状态（开关位置、分接头、机组出力/励磁、投切组数），不进撤销栈。
 - 居民楼就是「带地图占地与 `load`/`dwelling` 标签的元件」：地图视图画建筑轮廓，单线图在 `Placement.diagram` 或自动布局位置画负荷符号；电气上就是每相一只电流注入。合并后不再有独立的 `Building` 类型，`Site.elements` 与消息、存档、显示表里都只有一种元件。
-- **站外结构也是元件。** `site = None` 的元件（首版是杆塔）没有端口、抽头与电气原语，不参与任何站的装配，也不进单线图（`Placement.diagram = None`）；它只有地图占地、参数（塔型、高度、横担）与外观。放置、移动、删除、参数、撤销、存档与消息全部走元件与 `Place`/`MoveMap`/`Remove` 的通用路径，引擎里没有「杆塔」分支，`tower` 只是内容里的标签。
+- **站外结构也是元件。** `site = None` 的元件（首版是杆塔）没有电气端口、抽头与电气原语，不参与任何站的装配，也不进单线图（`Placement.diagram = None`）；它只有地图占地、参数（塔型、高度、横担）、外观与**架空线挂点**（`route_ports`）。放置、移动、旋转、改参数、删除、撤销、存档与消息全部走元件与 `Place`/`MoveMap`/`SetParams`/`Remove` 的通用路径，引擎里没有「杆塔」分支，`tower` 只是内容里的标签。
+- **挂点只属于站外结构。** `route_ports` 在元件创建时按原型 `route_ports` 的顺序解析成形（偏移与高度由参数表达式求值），顺序即 `route_port` 下标，`SetParams` 后重新求值；挂点的条数与顺序是原型结构，与端口一样是稳定契约，参数只能改位置与高度、不能增删挂点，不同塔型用不同原型或预设表达。挂点不是引脚：不参与网络合并、不产生 core 节点、不能接导线，也不进显示表与告警主体；它只是「架空线挂在塔上哪个点」的几何锚点。站内原型声明挂点是内容错误（见「校验、哈希与版本」）。
 - 单线图表示完全由数据决定：原型的 `visuals` 给出符号 id、状态变体、端口布局与默认图面尺寸；`Placement.diagram` 为空时按原型尺寸在该站/子框内自动找空位。引擎不按类型选图形，也没有「居民楼画法」这类代码。
 - 端口顺序由原型声明且稳定：装配、绑定表、显示表都按这个顺序编号，读档与增量重建依赖它不变。
 
@@ -326,7 +330,7 @@ struct Line {
     proto: ProtoId,                   // 线路原型：单导线的原语计划 + 端口约定
     from: SiteId, to: SiteId,
     conductor: ConductorType,         // 导线/电缆型号（注册表数据表行号）
-    route: Vec<RouteNode>,            // From → To 的路由：拐点与杆塔元件
+    route: Vec<RouteNode>,            // From → To 的路由：拐点与「杆塔 + 挂点」
     attach: [Attach; 2],              // 两端在站框边缘的架设点（边 + 沿边偏移）
     params: ParamSet,                 // 高级参数覆盖：单位电阻/电抗/电容/载流量
     ports: Vec<PinId>,                // [From, To]
@@ -336,16 +340,18 @@ struct Line {
 
 enum RouteNode {
     Waypoint(GeoPos),                 // 无杆塔的路径拐点（电缆沟、架空线拐弯）
-    Tower(ElementId),                 // 杆塔元件；塔位取该元件地图占地的中心
+    Tower { tower: ElementId, route_port: u32 },   // 杆塔元件 + 该元件上的挂点下标（`Element.route_ports` 的下标）
 }
 ```
 
 - 一条 `Line` 是一根单导线；三相线路是三条独立的 `Line`，同一回路的三个 `Line` 默认放进同一个 `Bundle`，单线图按分组只画一条。线路没有 `dims`，装配不按导体展开。
-- 线路的地图几何由 `ccineud-common::registry::line_geometry` 纯函数给出，main 与 render 调用同一份实现；`length_km` 与电气参数都从它求出。规则：每端取「站址中心 → 第一个外部路由节点（没有 route 时取另一端站址中心）」的线段，与站址足迹矩形求交，多次相交取参数最小者作为端点；`from == to` 与「首节点落在足迹内」报诊断并拒绝建造；线段完全落在足迹内时按退化规则取最近的边界点。弧垂不计入电气长度，`length_km` 是两端点之间折线的长度。`attach` 只是单线图站框边缘的接线点，不参与长度。`RouteNode::Tower` 只保存对普通元件（杆塔）的引用，不复制塔位。
-- 弧垂与档距的显示参数属于导线型号的数据表（`ConductorType` 行的 `sag_ratio` 等列），只用于 render 画悬链线，不改电气参数；具体列由内容定义。
-- 杆塔是站外元件（`site = None`），没有端口与原语；一个杆塔元件可以被多条线路的 `route` 引用，所以三相塔（以及将来的多回共塔）是「一个结构、多个路由节点」，不需要线路内部的杆塔数组。塔的放置/旋转/删除走 `Place`/`MoveMap`/`Remove`，引擎里没有杆塔类型分支。
-- 自动立塔是编辑工具的行为：按内容里的档距与塔型沿临时路径调用 `Place` 放好杆塔元件，再把它们的编号写进 `DrawLine`/`SetLineRoute` 的 `route`；三相工具只放一次塔，三条线路共用。main 只校验结构（站外元件、可立塔谓词、route 无重复），不生成杆塔。
-- 移动或删除一个杆塔会改变所有引用它的线路的 `route` 几何与 `length_km`，这些线路随之重算数值（仍是数值级失效，不动拓扑）；删除塔时 main 把该节点从各线路的 `route` 里摘掉。
+- **路由节点的坐标由挂点给出。** 先把每个路由节点解析成地图坐标与高度（`Vec<(GeoPos, f32)>`）：`Waypoint` 就是自身坐标、离地高度记 0；`Tower { tower, route_port }` 是「塔位（该元件 `Placement.map` 占地的中心）+ 按放置旋转后的挂点偏移」，由共享的 `line_geometry::route_point` 求出，高度取挂点的 `height`。`route_port` 越界（或该元件没有挂点）即拒绝该批命令（`BadRoutePort`）。`line_geometry` 吃这份序列，返回带各点高度的折线与长度；render 用同一份折线与高度画悬链线。
+- 线路的地图几何由 `ccineud-common::registry::line_geometry` 纯函数给出，main 与 render 调用同一份实现；`length_km` 与电气参数都从它求出。规则：每端取「站址中心 → 第一个外部路由节点（没有 route 时取另一端站址中心）」的线段，与站址足迹矩形求交，多次相交取参数最小者作为端点；`from == to` 与「首节点落在足迹内」报诊断并拒绝建造；线段完全落在足迹内时按退化规则取最近的边界点。弧垂不计入电气长度，`length_km` 是两端点之间二维折线的长度（挂点高度不参与电气长度）。`attach` 只是单线图站框边缘的接线点，不参与长度。`RouteNode::Tower` 只保存对普通元件（杆塔）的引用与挂点下标，不复制塔位与挂点几何。
+- 弧垂与档距的显示参数属于导线型号的数据表（`ConductorType` 行的 `sag_ratio` 等列），只用于 render 画悬链线，不改电气参数；具体列由内容定义。相邻两个挂点之间的档按两端高度悬垂，档内含 `Waypoint` 时首版按地面高度处理。
+- 杆塔是站外元件（`site = None`），没有电气端口与原语，只有挂点；一个杆塔元件可以被多条线路的 `route` 引用，各条线路按 `route_port` 挂到不同的挂点上，所以三相塔（以及将来的多回共塔）是「一个结构、多个挂点、多条线路」，不需要线路内部的杆塔数组。挂点不是引脚，不做占用校验（同一挂点被两条线路引用只在几何上重叠），由工具挑选未用的挂点。塔的放置/旋转/移动/改参数/删除走 `Place`/`MoveMap`/`SetParams`/`Remove`，引擎里没有杆塔类型分支。
+- 自动立塔是编辑工具的行为：按内容里的档距与塔型沿临时路径调用 `Place` 放好杆塔元件，再把它们的编号与挑好的挂点下标写进 `DrawLine`/`SetLineRoute` 的 `route`；三相工具只放一次塔，三条线路共用，各自挂到塔型给出的三个相挂点上。main 只校验结构（站外元件、挂点下标存在、可立塔谓词、一条线路里同一座塔只出现一次），不生成杆塔、也不替工具挑挂点。
+- 移动、旋转或改参数（塔型、高度、横担）会改变所有引用它的线路的挂点位置，从而改变它们的 `route` 几何与 `length_km`，这些线路随之重算数值（仍是数值级失效，不动拓扑）；删除塔时 main 把该节点从各线路的 `route` 里摘掉。
+- 一条线路的 `route` 里同一座塔至多出现一次；同一座塔的不同挂点留给不同线路（三相、多回）。
 - 电缆的 `route` 只含 `Waypoint`，没有杆塔；架空线一般只以 `Tower` 节点转折，`Waypoint` 留给没有杆塔的拐点。
 - `bundle` 只影响显示；展开/收起由 `Bundle.expanded` 决定，`Line` 自己不再有 `expanded`。
 
@@ -355,7 +361,7 @@ enum RouteNode {
 struct Prop { proto: ProtoId, placement: (TileRect, u8), params: ParamSet }
 ```
 
-地图物与元件共用原型机制（参数 schema、外观、放置谓词），只是没有端口、不参与装配；存档与消息按对象角色分开，避免给电气路径增加分支。杆塔不是地图物：它被线路引用，是站外元件。
+地图物与元件共用原型机制（参数 schema、外观、放置谓词），只是没有端口、挂点、不参与装配；存档与消息按对象角色分开，避免给电气路径增加分支。杆塔不是地图物：它被线路引用，是站外元件。
 
 ### 端口、引脚与电气网络
 
@@ -379,6 +385,7 @@ struct Wire { a: PinId, b: PinId, bundle: Option<BundleId> }
 - 电气网络是引脚在「导线 + 同网络抽头 + 端口绑定」下的等价类；每个等价类对应一个 core 节点。固定端口的引脚通过它的 `PortBind` 与内部网络同类，所以母线的固定端口与同一导体的抽头必然合并。元件内部连接（变压器接法、星形中性点、发电机定子接法）只在计划里表达，不在这里。
 - 网络是派生结构，不是存档内容；每次装配重建（或按站址增量更新）。
 - 没有接线的固定端口仍与其内部网络同类，因此照常得到一个 core 节点（core 侧对应私有节点），只是没有电流，界面上给出「未接线端子」告警；空抽头不产生节点。
+- **挂点不是引脚。** 站外结构的架空线挂点（`RoutePort`）只是线路路由的几何锚点：不产生 `Pin`、不参与导线与网络合并、不产生 core 节点，也不进显示表；`AddWire` 只认引脚，不能接到挂点上。挂点与引脚的唯一共同点是「都在元件上、编号稳定」。
 
 ### 显示分组
 
@@ -389,7 +396,7 @@ struct Bundle { label: String, expanded: bool, members: Vec<BundleMember> }
 enum BundleMember { Element(ElementId), Line(LineId), Wire(WireId), Pin(PinId) }
 ```
 
-- 三相断路器 = 一个 `Element` 带三个导体，天然是同一对象；三相线路 = 三个独立的 `Line`（各自单导线），默认放进同一个 `Bundle` 并共享杆塔元件；跨对象的成组/拆组用 `Bundle`。
+- 三相断路器 = 一个 `Element` 带三个导体，天然是同一对象；三相线路 = 三个独立的 `Line`（各自单导线），默认放进同一个 `Bundle` 并共享杆塔元件（各自挂在塔上不同的挂点）；跨对象的成组/拆组用 `Bundle`。
 - 单线/展开只是显示切换：`Bundle.expanded` 决定渲染画单线还是逐条线路/逐导体，不改变引脚、导线与装配。不属于任何 `Bundle` 的单体（母线、开关）与站框的展开是 render 本地的显示状态（按 `ObjId` 记，读档清空），不进模型、不进存档。
 - 删除分组不删除成员：`Bundle` 是可随便删的显示对象。
 
@@ -429,8 +436,8 @@ struct Tombstone { kind: ObjKind, slot: u32, obj: ObjId, value: Option<ObjBlob> 
 ```
 
 - 每条命令在应用时把它触及的对象（含新分配的对象与整个子图：站址 + 元件（含杆塔） + 引脚 + 导线 + 线路 + 地图物）记成墓碑，墓碑同时记下槽位下标与 `ObjId`；撤销把墓碑按反向顺序写回，重做再写一次。
-- `ObjBlob` 是对象的通用编码：原型键、预设、维度、参数、状态、放置，以及它对其它对象与槽位的**全部**引用（`Site.elements`/`subboxes`、`Element.site`/`ports`/`taps`/`bundle`、`Line.from`/`to`/`ports`/`route` 里的杆塔、`Pin.owner`、`Wire.a`/`b`、`Bundle.members`、`SubBox.site`）。引擎不按对象的语义解释它，但字段级恢复必须覆盖所有字段；原型键与维度决定恢复后如何重新装配，全部引用按墓碑里的「旧槽位 → 新槽位」映射改写。
-- 移动/删除杆塔时，引用它的线路也记进墓碑（`route`、`length_km` 与数值一起恢复），所以撤销杆塔操作会把受影响线路的状态一并写回。
+- `ObjBlob` 是对象的通用编码：原型键、预设、维度、参数、状态、放置、解析后的挂点几何，以及它对其它对象与槽位的**全部**引用（`Site.elements`/`subboxes`、`Element.site`/`ports`/`taps`/`bundle`、`Line.from`/`to`/`ports`/`route` 里的塔与挂点下标、`Pin.owner`、`Wire.a`/`b`、`Bundle.members`、`SubBox.site`）。引擎不按对象的语义解释它，但字段级恢复必须覆盖所有字段；原型键与维度决定恢复后如何重新装配，全部引用按墓碑里的「旧槽位 → 新槽位」映射改写。挂点几何虽可由原型与参数重算，墓碑仍按快照写回，避免撤销跨越参数改动时与重算结果不一致。
+- 移动/旋转/改参数/删除杆塔时，引用它的线路也记进墓碑（`route`、`length_km` 与数值一起恢复），所以撤销杆塔操作会把受影响线路的状态一并写回。
 - 撤销重建对象时沿用原 `ObjId`（渲染的选择与编号保持有效），槽位若仍空就直接写回原下标，模型内引用不必重写；槽位若已被别的对象占用，则分配新槽位、写回同一 `ObjId`，并按墓碑里的「旧槽位 → 新槽位」映射改写指向它的引用（装配会整体重建那一片）。
 - 栈深 100 条、总内存上限 16 MB；超出丢最旧的。撤销/重做各触发一次模型提交与增量；受影响的对象若没有拓扑变化，就只做数值更新（见「提交与重建」）。
 - 撤销栈不存档：墓碑带 `ObjId`，而读档会按固定顺序重新发号，所以读档成功后撤销栈与重做栈都清空。
@@ -491,6 +498,7 @@ struct Proto {
     behaviors: Vec<Behavior>,        // 闭集行为（首版只有注入）
     ports: Vec<PortDef>,             // 对外端口：类别、名字键（顺序即下标）
     taps: Vec<u16>,                  // 可动态接线的内部网络下标
+    route_ports: Vec<RoutePortDef>,  // 架空线挂点（站外结构；顺序即 `route_port` 下标，站内原型必须为空）
     ground_net: Option<u16>,         // 与该站合成站接地网同网的内部网络（带 grounding 标签时）
     metrics: Vec<MetricId>,          // 该原型声明的度量
     visuals: Visuals,                // 符号 id、状态变体、端口布局、地图外观
@@ -501,7 +509,8 @@ struct Proto {
 ```
 
 - **角色是闭集。** `Site`/`Element`/`Line`/`Prop` 决定对象存在哪个竞技场、是否进装配、是否参与显示表；内容不能新增角色（这是引擎结构，不是内容）。
-- **站外结构用同一套原型。** 杆塔原型是 `Role::Element`：`build`/`ports`/`taps`/`ground_net` 为空，只有 `visuals`、`place` 与参数；放置时 `site = None`，不进任何站址的元件表，也不参与装配。引擎不按 `tower` 标签分支，只按「站外元件没有端口与原语」这条结构规则校验。
+- **站外结构用同一套原型。** 杆塔原型是 `Role::Element`：`build`/`ports`/`taps`/`ground_net` 为空，有 `visuals`、`place`、参数与 `route_ports`；放置时 `site = None`，不进任何站址的元件表，也不参与装配。引擎不按 `tower` 标签分支，只按「站外元件没有端口与原语、可以有挂点」这条结构规则校验。
+- **挂点是内容数据，不是连接点。** `RoutePortDef` 只描述几何（局部偏移与离地高度）；`circuit`/`phase` 供自动立塔与三相工具挑选挂点，引擎不解释它的电路与相别。挂点不进 `build`，不产生引脚、内部网络或 core 元件；站内原型（有 `ports`/`build` 的）声明挂点属于内容错误。
 - **维度没有上下限。** `dims` 只声明名字与默认值；玩家/内容给多少就展开多少。这要求计划展开是线性的，不能按维度预分配巨大的定长表。
 - **参数区间是内容，不是引擎限制。** `ParamDef` 的上下界决定玩家能输入什么，引擎不另设全局上限。
 - **预设**是参数的具名默认值集合，例如「220 kV 户外站」「Dyn11 配变」「三相三线负荷」；预设不改变原型结构，只改参数与显示名。
@@ -517,6 +526,8 @@ struct StateSlotDef { key: L10nKey, ty: StateType, default: StateValue }
 struct PartMeta { prim: u16, sub: u8, kind: PartKind }
 struct PlaceRules { footprint: (u8, u8), diagram: Option<(i16, i16)>,
                     predicate: Predicate, rotate: bool }
+struct RoutePortDef { key: Key, name_key: L10nKey, circuit: u16, phase: u8,
+                      pos: (Expr, Expr, Expr) }   // x/y 局部偏移（米，未旋转）+ 离地高度
 struct Visuals { symbol: SymbolId, map: Option<MapShape>, ports: Vec<PortMark>,
                  size: (i16, i16), audio: Option<AudioKey> }
 struct PlanBlockDef { block: u16, size: (u8, u8), priority: u8, anchor: Anchor, when: Option<Expr> }
@@ -594,6 +605,7 @@ struct BuildPlan {
 - 地端口（`Ground`）不需要玩家拉线：装配时同站全部地端口自动并入该站合成的站接地网节点。站接地网节点**与接地网元件是否存在无关**；带 `grounding` 标签的原型的 `ground_net` 只是声明「它的哪个内部网络与该站接地网同网」，再由它的 `Resistor` 把站接地网连到地。没有接地网元件时该节点不连地，main 给「无接地」告警（与 `features.md` 一致）。
 - 每个原型的端口顺序是稳定契约：装配、绑定、度量、存档、消息都按它编号；`PortBind` 的条数必须等于 `Proto.ports.len()`。
 - 抽头的动态创建/删除只影响所在站址的装配（网络合并变了），不改原型结构。
+- **挂点不在端口与网络体系里。** `Proto.route_ports` 不参与 `port_binds`、不建 `NetDef`、不产生 `Pin`；装配、绑定表、显示表都不知道挂点的存在，只有模型（`Element.route_ports`）与 `line_geometry` 用它。
 
 ### 度量
 
@@ -781,8 +793,9 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 6. 符号：图元结构合法、颜色与状态引用存在、`owner` 存在且被引用的原型与之一致、地图外观可挤出。
 7. 不存在跨实例引用（元件只能引用自己的原语与网络）。
 8. 地图预设：图层依赖有序无环、材质与装饰原型存在、`PropRule.proto` 的角色为 `Prop`（生成物不是世界对象）。
-9. `ground_net` 指向存在的网络；内容层不允许多个原型同时给同一个站址提供接地网语义（运行期「每站至多一个 grounding 实例」由编辑校验保证）。
-10. 规范编码稳定：按稳定键排序、参数按 schema 顺序、浮点按位模式，FNV-1a 得到 `content` 哈希；同一份内容两次构造得到同一哈希。
+9. 挂点：只有站外结构原型（`build`/`ports`/`taps`/`ground_net` 皆空）可以声明 `route_ports`，站内原型声明即内容错误；挂点键在原型内唯一，`pos` 的三个表达式类型为 f64、只引用本原型的参数、不引用状态与维度；站外结构原型至少要有一个挂点（没有挂点的站外结构无法被线路引用）。
+10. `ground_net` 指向存在的网络；内容层不允许多个原型同时给同一个站址提供接地网语义（运行期「每站至多一个 grounding 实例」由编辑校验保证）。
+11. 规范编码稳定：按稳定键排序、参数按 schema 顺序、浮点按位模式，FNV-1a 得到 `content` 哈希；同一份内容两次构造得到同一哈希。
 
 **版本策略**：`schema` 是注册表数据结构版本，`content` 是内容哈希。存档同时记录两者；读档时 schema 或 content 不符就拒绝（pre-alpha 策略），并指出不符项。`RegistryMeta` 也带两者：render 只校验 `schema` 与它的解码实现相容（不相容进入错误页），`content` 由 main 在会话与读档时校验。
 
@@ -797,7 +810,7 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 - **纯函数优先。** `assemble(&WorldModel, &Registry) -> (Netlist, Assembly)` 用于新建世界；读档不重新装配（见「存档」）。运行时编辑走增量维护（按站址/线路为单位删除重建），结果必须与「重新整体装配」逐项一致（可测试）。
 - **确定性。** 节点与元件按固定顺序创建：先地节点，再按 `SiteId` 升序逐站、站内按「网络 → 元件 → 原语顺序」，线路在全部站之后按 `LineId` 升序。原语顺序是原型里的声明顺序（内容决定、固定不变），所以同一份注册表与模型永远得到逐字节相同的网表。
 - **网络层无相。** 每根导体一条独立链路；多相元件只是「同样的计划做 n 遍 + 内部按接法连线」。引擎里没有「相」的判断，只有维度值与原型内部的网络表。线路是单导线，三相线路本来就是三条独立链路。
-- **站外结构不参与装配。** 站外元件（`site = None`，首版是杆塔）不在任何站址的元件表里，装配按站址遍历时天然跳过；它们的原型没有端口与电气原语，也不会产生 core 节点或元件。移动/删除杆塔只改模型的 `route` 几何与线路长度，不触发结构重建。
+- **站外结构不参与装配。** 站外元件（`site = None`，首版是杆塔）不在任何站址的元件表里，装配按站址遍历时天然跳过；它们的原型没有电气端口与电气原语，也不会产生 core 节点或元件。挂点同样不是引脚，不进并查集、不产生节点。移动/旋转/改参数/删除杆塔只改模型的挂点几何与线路长度，不触发结构重建。
 - **地唯一。** 全局一个地节点（core 参考节点，`is_prefered_reference = true`）；每站一个**合成的**站接地网节点，与是否有接地网元件无关。带 `grounding` 标签的原型用 `ground_net` 把它的一个内部网络与该站接地网同网，并由一条从站接地网到地节点的 `Resistor` 表示。设备接地端子、变压器/发电机中性点、接地开关都接到站接地网。
 - **理想连接不进 core。** 导线与抽头只决定节点合并，不产生 core 元件。
 - **只用内置变体。** 装配只生成 core 的固定变体；不使用 `Dynamic`（不可存档），不生成 `R = 0` 的支路（core 会按零阻抗处理并做回路检查，且升到结构级）。
@@ -843,7 +856,7 @@ enum NetKey {
 | 并联电抗器 | `MutualNetwork`（1 端口，相 ↔ 地） | 2 × $n$ | $L = U_N^2/(\omega Q)$ |
 | 接地网 | `Resistor`（站接地网 ↔ 地） | 2 | $R_g$ 由土壤电阻率、面积与网格数按简化公式算，可在参数里覆盖；`ground_net` 把它自己的一个内部网络并进站接地网；抽头是站接地网上的连接点 |
 | 居民楼/辅助负荷 | 每相一只 `Source`（`form = Current`，直流通道为空） | 相 ↔ 中性（2 × $n$） | 恒功率电流注入，见「负荷注入」；居民楼的参数与 `load`/`dwelling` 标签由原型给出 |
-| 杆塔 | 无（站外结构） | 无 | 只有地图占地、`MapShape` 与塔型/高度参数；`site = None`，没有端口与原语；线路的 `route` 引用它，多个线路（三相、多回）可共用同一座塔 |
+| 杆塔 | 无（站外结构） | 无电气端口 | 只有地图占地、`MapShape`、塔型/高度参数与架空线挂点（`route_ports`）；`site = None`，没有电气端口与原语、只有挂点；线路的 `route` 用「塔 + 挂点」引用它，三相/多回线路共用一座塔的不同挂点 |
 | 站址、站框、台区子框、显示分组、地图物 | 无 | — | 纯容器/布局/外观 |
 
 补充：
@@ -1112,20 +1125,20 @@ enum CmdOp {
     Undo { count: u32 }, Redo { count: u32 },
 }
 
-enum RouteNodeRef { Waypoint(GeoPos), Tower(ObjId) }   // 命令里的路由节点；main 换成 RouteNode
+enum RouteNodeRef { Waypoint(GeoPos), Tower { tower: ObjId, route_port: u32 } }   // 命令里的路由节点；main 换成 RouteNode
 ```
 
 - **没有「放置某种元件」的命令**：`Place` 只带原型、预设、维度、参数与两个视图的位置；角色与合法性由原型决定。放置站址、元件、地图物走同一条命令，线路走 `DrawLine`；站外结构（杆塔）也是 `Place`，只是 `site = None`、没有单线图位置。
-- **杆塔没有专用命令**：放置、移动、旋转、删除分别走 `Place`/`MoveMap`/`Remove`；把塔挂到线路上是 `SetLineRoute`。`Remove` 一座被线路引用的塔会同时改写这些线路的 `route`（模型引用清理），撤销时塔与线路一起恢复。
-- **线路路由**：`DrawLine` 与 `SetLineRoute` 里的 `RouteNodeRef` 按 From → To 排列；`Tower` 引用已经存在的站外元件，`Waypoint` 是无杆塔的拐点。删除线路不删除杆塔（塔是普通结构）；自动立塔的塔由工具在不再被引用时另行删除。
+- **杆塔没有专用命令**：放置、移动、旋转、改参数、删除分别走 `Place`/`MoveMap`/`SetParams`/`Remove`；把塔挂到线路上是 `SetLineRoute`，每条线路要指明挂在哪个挂点。`Remove` 一座被线路引用的塔会同时改写这些线路的 `route`（模型引用清理），撤销时塔与线路一起恢复。
+- **线路路由**：`DrawLine` 与 `SetLineRoute` 里的 `RouteNodeRef` 按 From → To 排列；`Tower` 引用已经存在的站外元件并带挂点下标，`Waypoint` 是无杆塔的拐点。删除线路不删除杆塔（塔是普通结构）；自动立塔的塔由工具在不再被引用时另行删除。
 - **编号先换成句柄**：main 收到一批命令后先逐条把 `ObjId` 经 `WorldModel.objects` 换成内部句柄，再做校验与应用；编号查不到或类型不符（例如拿元件编号当站址用）就是该条命令失败。
-- **校验只在 main，且由注册表驱动**：对象存在、角色匹配、站址归属（站内元件必须有站址，站外结构必须没有）、地块不重叠、放置谓词（材质属性/坡度/占用）、维度与参数在 schema 范围内、端口存在、抽头网络存在、导线两端不重复、**导线两端属于同一站址或一端是落在该站的线路端引脚（否则 `CrossSiteWire`）**、抽头只能建在所属元件所在站址内、站外元件没有端口与原语且只有地图放置、每站至多一个 grounding 元件、`route` 里的塔存在且不重复、站框尺寸不小于 plan 打包的最小值、`SetMapEdit` 的材质存在且装饰下标在该块的生成数组范围内。电气合理性一律不查。
+- **校验只在 main，且由注册表驱动**：对象存在、角色匹配、站址归属（站内元件必须有站址，站外结构必须没有）、地块不重叠、放置谓词（材质属性/坡度/占用）、维度与参数在 schema 范围内、端口存在、抽头网络存在、导线两端不重复、**导线两端属于同一站址或一端是落在该站的线路端引脚（否则 `CrossSiteWire`）**、抽头只能建在所属元件所在站址内、站外元件没有电气端口与原语且只有地图放置、每站至多一个 grounding 元件、`route` 里的塔存在且是站外结构（`site = None`）、`route_port` 是它的挂点下标（否则 `BadRoutePort`）、同一条线路里同一座塔不重复、站框尺寸不小于 plan 打包的最小值、`SetMapEdit` 的材质存在且装饰下标在该块的生成数组范围内。电气合理性一律不查；挂点是否已被别的线路占用也不查。
 - **失败语义**：批内命令按顺序应用，遇到第一条失败即停止，返回 `Ack { req, result: Err { cmd_index, code } }`；已应用的命令**不回滚**（与 `features.md` 的「自由与后果」一致），但会提交并回一个模型增量，渲染刷新到实际状态。渲染对可预判的错误在本地先拦，减少往返回合。
 - **一次用户动作 = 一批命令**：例如「删除站址」展开成删元件 → 删线路 → 删导线 → 删抽头 → 删站址，共享一次装配提交。
 
 ### 提交与重建
 
-1. 命令应用后，按触及的站址/线路标脏；线路路由或杆塔的变化只改变 `length_km` 与计划数值，标为**数值脏**，不重建线路单元。
+1. 命令应用后，按触及的站址/线路标脏；线路路由的变化与杆塔的移动/旋转/改参数（挂点几何变了）只改变 `length_km` 与计划数值，标为**数值脏**，不重建线路单元。
 2. 装配增量：删旧 core 对象 → 重建这些站/拓扑变化的线路 → `finish_edits()`；数值脏的线路按新长度重算数值并 `modify_element`（数值级），不动拓扑。
 3. 只要批内有模型改动，`WorldModel.version + 1` 并累计本批的 `ModelOp`；`Binding.world_version` 同步更新。
 4. 出站：先发 `WorldDelta`（模型增量，含新对象的 `ObjId` 与更新对象）。`finish_edits` 成功且结构变化时，再重算脏站址的 `plan`、重建 `SceneTable`、重算统计口径并发 `Table`；之后下一发 `Snapshot` 带新 `table_version`。
@@ -1149,7 +1162,7 @@ enum RuntimeOp {                    // proto 类型：对象引用一律是 ObjI
 
 ### 撤销栈的边界
 
-- 进栈：放置/删除/移动/改名/改参数（建造参数）、接线、抽头、线路路由（含杆塔引用）、杆塔的放置与移动、显示分组、子框、地图物、地图铺地/拆房（`SetMapEdit`）。
+- 进栈：放置/删除/移动/旋转/改名/改参数（建造参数）、接线、抽头、线路路由（含杆塔与挂点）、杆塔的放置、移动与旋转、显示分组、子框、地图物、地图铺地/拆房（`SetMapEdit`）。
 - 不进栈：状态槽（开关、分接头、机组出力/励磁、投切）、流速、暂停、选择、相机、面板。
 - 撤销不会倒回游戏时间，也不会恢复开关位置。
 
@@ -1184,7 +1197,7 @@ magic | version | proto | schema | content
 ```
 
 - **字段顺序固定。** 每段按声明顺序写，容器按槽位/索引升序写，不依赖哈希遍历；同一状态重复保存得到相同字节。`digest` 覆盖它之前的全部字节，用于防损坏。
-- **`WorldModel` 直接编码。** 每个竞技场按槽位顺序写占用标记与对象载荷；`Slot.obj` 不写，`WorldModel.next_obj` 与 `WorldModel.objects` 也不写。读档时按「竞技场类型顺序 + 槽位升序」从 `id_base` 起重新发号，重建反查索引，结束后 `next_obj = id_base + 读入对象数`；`id_base` 由 runtime 传入当前实例的 `next_obj`，保证读档后不会重新使用本实例已经用过的编号。
+- **`WorldModel` 直接编码。** 每个竞技场按槽位顺序写占用标记与对象载荷（含元件解析后的挂点几何——读档不重新求值内容表达式）；`Slot.obj` 不写，`WorldModel.next_obj` 与 `WorldModel.objects` 也不写。读档时按「竞技场类型顺序 + 槽位升序」从 `id_base` 起重新发号，重建反查索引，结束后 `next_obj = id_base + 读入对象数`；`id_base` 由 runtime 传入当前实例的 `next_obj`，保证读档后不会重新使用本实例已经用过的编号。
 - **`Simulator` 直接编码。** `SimConfig` 按字段写；`Binding` 按 `UnitKey`、`NodeKey`、`PartKey` 的稳定顺序写；core 世界调 `sim.core.export_state()` 得到 `StateBlob`，整份写进 `core_state`，main 不翻译、不裁剪。
 - **`Session` 只写持久字段。** `mode`、`start_of_day`、`sim_time`、`speed`、`paused`、`load_level`、已完成的目标等写入；`wall_acc`、`achieved_speed`、`solver`、统计、告警、历史、撤销/重做栈都是运行期状态，不写，读档后按默认值重建。
 - **`ui_blob` 直接写。** 渲染编码、main 不解释；读档后原样回发。
@@ -1280,7 +1293,7 @@ stateDiagram-v2
 | 消息 | 时机 | 内容 |
 |:--|:--|:--|
 | `Welcome` | 首次 tick | 协议版本、注册表 schema/content、会话号、构建号 |
-| `RegistryMeta` | 连接后一次 | 注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口、度量、符号与地图外观、放置规则）、材质、**地图预设（图层、材质规则、装饰规则）**、单位、标签、数据表、渲染需要的规则与文本键 |
+| `RegistryMeta` | 连接后一次 | 注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口、挂点的键/文本键/回路相号、度量、符号与地图外观、放置规则）、材质、**地图预设（图层、材质规则、装饰规则）**、单位、标签、数据表、渲染需要的规则与文本键 |
 | `SessionState` | 状态变化 | `Boot/Menu/Running/Paused/Failed/CoreInvalid/Fatal` + 原因 |
 | `WorldFull` | 新建/读档/重同步 | 世界全量（线格式对象、引用为 `ObjId`，含地形种子与预设）+ `world_version` |
 | `WorldDelta` | 模型有改动时（含 `finish_edits` 失败的批） | `Vec<ModelOp>`（Add/Remove/Update，Update 带完整对象）+ `world_version` |
@@ -1305,7 +1318,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 ```
 
 - 模型增量用完整对象而非字段补丁：对象小、增量少、应用简单，出错时整对象替换，不会出现「半更新」状态。
-- `RegistryMeta` 只带表现子集：电气构建计划、表达式程序、矩阵规格、媒体数据不进入消息；地图预设与图层必须下发，render 的本地放置预览要用同一份 `mapgen`。
+- `RegistryMeta` 只带表现子集：电气构建计划、表达式程序（含挂点位置表达式）、矩阵规格、媒体数据不进入消息；元件的线格式载荷带解析好的挂点几何（`RoutePort.pos`/`height`，顺序即 `route_port` 下标），挂点的键、文本键与回路/相号随原型的静态描述下发，render 不必求值内容表达式。地图预设与图层必须下发，render 的本地放置预览要用同一份 `mapgen`。
 - `WorldFull` 与 `WorldDelta` 都带 `world_version`，渲染据此拒绝过期增量。模型增量可以先于新表到达（见「提交与重建」的失败语义）：渲染继续使用旧表，新增对象在表里没有行时取不到值、旧表中已删对象的行忽略，`Table` 迟到不触发重同步。
 - 两侧用 `schema/content` 校验一致性；render 只校验 `schema` 与它的解码实现，`content` 由 main 在会话与读档时校验。
 
@@ -1359,7 +1372,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 
 - 注册表与内容包：原型、材质、符号、度量、规则、数据表、预设；启动校验与内容哈希；内容形态待定（首版用 `ccineud-common` 的 `content` 模块构造器）。
 - 沙盒模式：两张起始地图的确定性生成、地面覆盖编辑（拆房/铺地）、生成装饰物、三种开局（空地/种子电网/示例电网）。
-- 站址与负荷区、元件库（母线、开关、变压器、发电机、无功设备、线路、负荷、接地网）、杆塔这类站外结构、端口与导线、显示分组、台区子框、地图物；居民楼合并为元件。
+- 站址与负荷区、元件库（母线、开关、变压器、发电机、无功设备、线路、负荷、接地网）、杆塔这类站外结构及其架空线挂点、端口与导线、显示分组、台区子框、地图物；居民楼合并为元件。
 - 装配与仿真：原型计划编译、站址级增量装配、10 Hz 推进、流速与暂停、负荷注入、显示表与快照、告警规则、统计与历史。
 - 编辑：通用命令批、注册表驱动的校验、撤销/重做、状态槽运行操作。
 - 存档：8 个手动槽 + 自动存档；`GameWorld::to_bytes` / `from_bytes` 直接往返，core 世界用 `export_state` 整份保存、`World::restore` 整份还原，模型、会话、绑定表与 UI blob 一起编码。
@@ -1390,8 +1403,8 @@ ccineud-main/
       mod.rs         WorldModel、版本、对象注册
       map.rs         地块块、图层求值、材质查询、覆盖编辑
       site.rs        站址、地块、平面布置块与打包
-      element.rs     元件实例（含居民楼与站外结构）、端口、抽头、放置
-      line.rs        线路、路由节点、导线型号、架设点
+      element.rs     元件实例（含居民楼与站外结构）、端口、抽头、架空线挂点、放置
+      line.rs        线路、路由节点（含挂点引用）、导线型号、架设点
       prop.rs        地图物
       connect.rs     引脚、导线、网络推导
       bundle.rs      显示分组、子框
@@ -1425,22 +1438,22 @@ ccineud-main/
 架构层面必须守住的不变量（都可测试）：
 
 - **领域边界**：main 不引用任何渲染/平台类型；不读写文件、线程、系统时钟；只经 `MainHandler::step` 被调用；所有出站数据经 `ccineud-common` 的 `proto` 类型。
-- **内容边界**：引擎代码里没有元件/地块/建筑/符号的具体种类分支；新增一种元件、站外结构、建筑、装饰、材质或符号只改 `ccineud-common` 的 `content` 模块。验收测试：给内容包加一个「避雷器」原型、一个「杆塔」原型、一个新装饰、一个新材质，放置、接线、仿真、告警、存档、渲染全部可用，main 与 render 的代码零改动。
+- **内容边界**：引擎代码里没有元件/地块/建筑/符号的具体种类分支；新增一种元件、站外结构、建筑、装饰、材质或符号只改 `ccineud-common` 的 `content` 模块。验收测试：给内容包加一个「避雷器」原型、一个「杆塔」原型（含多个挂点）、一个新装饰、一个新材质，放置、接线、架线、仿真、告警、存档、渲染全部可用，main 与 render 的代码零改动。
 - **注册表确定性**：同一份内容两次构造得到同一 `content` 哈希；原型按稳定键排序，`ProtoId` 分配可复现；`schema`/`content` 不符的存档与注册表被拒绝。
 - **原语边界**：装配只生成 core 内置变体；不生成 `Dynamic`；不生成 `R = 0`；任何内容都无法绕过注册表校验把任意表达式送进 core。
 - **确定性**：同一存档 + 同一命令/操作序列 → 逐位相同的模型、网表、快照序列；装配顺序、计划展开顺序、槽位与 `ObjId` 分配、遍历顺序与刷新轮转全部可复现；哈希表不参与顺序决定。
 - **句柄**：main 内部句柄不带代数、与 core 同形；删除后立即从模型里摘除，越界与空槽被拒绝。跨 crate 一律用 `ObjId`：一个编号只属于一个逻辑对象；撤销恢复同一对象时编号重现，删除后到恢复前解析失败，恢复后仍是同一对象而不会命中新对象；读档后按固定顺序重新发号。
 - **端口与网络**：固定端口顺序与原型的声明一致；每个固定端口恰好一条 `PortBind`，抽头只挂在 `Proto.taps` 声明的内部网络上；端口引脚与其绑定的内部网络同类，所以母线端口与同一导体的抽头必然合并；含内部网络或站接地网的等价类总建节点，只有「单引脚且无内部网络」的类不建；每站一个合成的站接地网节点，与 grounding 元件无关；地节点唯一且是偏好参考点。
-- **线路几何**：`line_geometry` 是 main 与 render 共用的纯函数；`length_km` 等于两端点折线长度、非负；端点、退化情形与 `from == to` 的拒绝规则可测试。
+- **线路几何**：`line_geometry` 是 main 与 render 共用的纯函数；`length_km` 等于两端点折线长度、非负；端点、退化情形与 `from == to` 的拒绝规则可测试。`route_port` 解析出的挂点位置随放置旋转变化（`route_point` 是同一份实现），`Waypoint` 与挂点混排时折线顺序不变。
 - **地图生成**：`mapgen` 是 main 与 render 共用的纯函数；同一 `(preset, seed, chunk)` 得到同一地块与装饰数组；`ChunkEdit` 只含材质覆盖与装饰下标，不含世界对象。
-- **装配**：同一模型整体装配与增量维护结果逐项一致；计划编译与手写「黄金网表」逐项一致；变压器按满秩装配；站外元件（杆塔）不产生 core 节点或元件，移动/删除杆塔不改变拓扑；带额外未知量的原型（若将来引入）随 core 状态一起存档、不破坏绑定。
-- **杆塔与三相**：杆塔是独立 `Element`（`site = None`），`Line` 只通过 `route` 的 `Tower` 节点引用它；同一杆塔可被多条线路引用，三相线路是三条各自单导线的 `Line`，共享塔不产生额外电气对象；删除塔会从所有引用它的 `route` 里摘除，删除线路不删除共享塔。
+- **装配**：同一模型整体装配与增量维护结果逐项一致；计划编译与手写「黄金网表」逐项一致；变压器按满秩装配；站外元件（杆塔）不产生 core 节点或元件，挂点也不产生引脚或节点，移动/旋转/改参数/删除杆塔不改变拓扑；带额外未知量的原型（若将来引入）随 core 状态一起存档、不破坏绑定。
+- **杆塔与三相**：杆塔是独立 `Element`（`site = None`），`Line` 只通过 `route` 的 `Tower` 节点引用它，并带挂点下标；同一杆塔可被多条线路引用，各条线路挂在不同的挂点上，三相线路是三条各自单导线的 `Line`，共享塔不同挂点不产生额外电气对象；越界或不存在的 `route_port` 被拒绝（`BadRoutePort`），一条线路里同一座塔至多出现一次；删除塔会从所有引用它的 `route` 里摘除，删除线路不删除共享塔。
 - **开关**：状态变化只产生数值级失效（core 的 `EditReport.level == Numeric`），不推进 `topoEpoch`；任意分合组合都不触发结构检查错误；分合后请求隐式欧拉窗口。
 - **时间**：仿真刻恒 0.1 s；`achieved_speed` 与实际一致；暂停不推进但编辑生效；高流速下快照仍 10 Hz；求解失败时时间停住、状态不被静默推进。
 - **负荷注入**：刷新在预算内、轮转覆盖所有脏负荷；注入电流以 `Complex(Const(re), Const(im))` 写入，实部/虚部都与给定 S 一致（不是实值 `Const`）；注入功率符号正确（负荷取负）；低电压保护生效；`modify_element` 的失效等级恒为右端级。
 - **显示表**：行与快照一一对齐；行数、单位、度量编号稳定；结构变化且 `finish_edits` 成功后 `table_version` 前进；`finish_edits` 失败时保留旧表、模型增量照发、表中失效行取 0；`Snapshot` 不出现 NaN/Inf。
 - **告警**：规则求值不按类型分支；id 由 `(code, 主体集合)` 决定、条件持续时不抖动；聚合规则生效（不逐栋发未取电告警）；阈值与 `features.md` 一致。
-- **编辑**：命令短路时已应用部分不回滚且模型增量如实反映；撤销/重做只覆盖建造类命令；状态操作不产生撤销项；跨站导线、跨站抽头与第二个 grounding 元件被拒绝。线路路由按 `RouteNode` 顺序应用；移动/删除杆塔后引用它的线路长度与数值同步更新，拓扑不变。
+- **编辑**：命令短路时已应用部分不回滚且模型增量如实反映；撤销/重做只覆盖建造类命令；状态操作不产生撤销项；跨站导线、跨站抽头与第二个 grounding 元件被拒绝。线路路由按 `RouteNode` 顺序应用，挂点下标越界即拒绝；移动、旋转、改参数或删除杆塔后引用它的线路长度与数值同步更新，拓扑不变。
 - **存档**：`GameWorld::to_bytes` → `from_bytes` 往返后模型、core 世界、绑定表、会话与 UI blob 逐位一致；`ObjId` 不参与比较，读档后按固定顺序重新发号且撤销栈清空；两次「无编辑、无推进」的保存得到相同字节；损坏的 digest/版本/内容哈希被拒；`core 处编辑中` 时 `to_bytes` 以 `EditsPending` 失败；`World::restore` 失败或绑定表任一句柄不合法时 `from_bytes` 整体失败、当前世界不变。
 - **绑定表**：每个节点的归属唯一；每个单位只列自己拥有的节点与元件（允许空单位）；每个部件的端子都指向存在的节点或 `None`；`compact`、站址/线路增量重建与站重建时的线路端子重连之后句柄全部有效；绑定表与内存里的 `Assembly` 逐项相同。
 - **消息**：编解码往返逐字节一致；非法帧不 panic；序号跳变触发重同步；增量版本不连续被拒绝；模型增量先于 `Table` 到达时旧表继续可用；重同步后状态一致；对象里的 `ProtoId`、表中的 `MetricId` 必须在注册表里解析得到，失败时整条对象/消息被拒绝而不是猜测。
@@ -1457,9 +1470,9 @@ ccineud-main/
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象、原型与状态；`Dynamic` 不可存档，main 不使用 | ✅ |
 | `ccineud-core` | 不设容量上限；规模由上层内容与参数决定，非法声明以诊断返回 | ✅ |
 | `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |
-| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、材质、度量、符号、规则、表达式、原语、地图预设与图层）；纯函数 `mapgen`（图层/材质/装饰生成与放置谓词求值）与 `line_geometry`（线路端点与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
+| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、材质、度量、符号、规则、表达式、原语、地图预设与图层、站外结构的挂点定义）；纯函数 `mapgen`（图层/材质/装饰生成与放置谓词求值）与 `line_geometry`（挂点解析、线路端点与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、材质、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx` / `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
-| `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号/材质/度量/地图预设；用同一份 `mapgen`/`line_geometry` 做预览；不假设 main 的 tick 与帧对齐 | — |
+| `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号/材质/度量/地图预设与挂点描述；用同一份 `mapgen`/`line_geometry`（含 `route_point`）做预览；不假设 main 的 tick 与帧对齐 | — |
 
 ## 扩展点
 
@@ -1469,7 +1482,7 @@ ccineud-main/
 - **内容形态**：首版是 Rust 构造器；将来可以换成内嵌数据文件或外部内容包（仍走同一份 schema 与哈希），该决定待定。
 - **更多元件**：新元件 = 新原型的原语组合；只有无法用内置原语表达时（真非线性、新界面元件）才需要 core 变体。
 - **保护与故障**：在内容层加继电器原型与规则；故障用 `Source`/`Resistor` 的切换实现，事件表可用于定时投切。
-- **同塔双回、T 接**：杆塔已是可共享元件，同塔双回只需把多回线路的 `route` 指向同一批塔并加显示分组；T 接需要在线路上增加分支点；装配仍是单导体链路。
+- **同塔双回、T 接**：杆塔已是可共享元件且每座塔可声明多个挂点，同塔双回只需内容提供多回塔型（挂点按 `circuit` 分组），把多回线路的 `route` 指向同一批塔的不同挂点并加显示分组；T 接需要在线路上增加分支点；装配仍是单导体链路。
 - **存档压缩与分片**：`GameWorld::to_bytes` 的输出里 `core_state` 是体积主体，可在不改变语义的前提下压缩或分片。
 - **回放与录像**：命令与操作流本身就是确定性输入；`schema`/`content` 哈希保证重放时原型解析一致。
 - **多人/云端**：main 是唯一权威，命令流是天然的同步单位。
