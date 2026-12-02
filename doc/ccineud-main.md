@@ -1478,7 +1478,7 @@ magic | version | proto | schema | content
 
 - 读档不重建 core 网表、不重放编辑与运行操作：core 世界与 main 模型都是存档时的样子，绑定表把它们接起来。校验绑定表时会按模型重算一次网络等价类与线路组（只算模型侧的引脚/网络与成员集合，不创建 core 对象），用来确认每个 `NodeKey`、`UnitKey::LineGroup` 的键/成员数与 `PartKey` 都还对得上。线路组不存档，读档后重新识别，所以「存档时的分组」与「读档后的分组」必须逐项相同；不同即视为模型与绑定表不一致，整次读档失败。
 - 还原后比较 core 的 `state().t` 与存档的 `sim_time`：不一致以 core 的 `t` 为准、把 `sim_time` 对齐，并记一条诊断。
-- 若 core 暂不提供 `World::restore`，退路是：按绑定表把网表按原槽位重建后 `load` 再 `import_state`；这条退路要保证槽位布局逐字节一致，首版不采用。
+- core 已提供 `World::restore`，读档走它在空 World 上整体还原；不再使用「按绑定表重建网表→`load`→`import_state`」的退路。
 - 读档只在主菜单接受；`Playing` 中发 `Load` 按非法迁移拒绝，当前会话不变。
 
 ### 槽位、设置与版本
@@ -1735,8 +1735,8 @@ ccineud-main/
 
 | 对象 | 要求 | 现状 |
 |:--|:--|:--|
-| `ccineud-core` | 提供内置电气原语与自动失效分级；显式请求「隐式欧拉窗口」（`set_scheme_window`） | 原语 ✅；窗口待加 |
-| `ccineud-core` | `export_state` 已能整份导出网表、事件与状态；需要 `World::restore(config, blob)` 在空 World 上整体还原（含网表） | `export_state` ✅；`restore` 待加 |
+| `ccineud-core` | 提供内置电气原语与自动失效分级；显式请求「隐式欧拉窗口」（`set_scheme_window`） | 原语 ✅；窗口 ✅ |
+| `ccineud-core` | `export_state` 已能整份导出网表、事件与状态；需要 `World::restore(config, blob)` 在空 World 上整体还原（含网表） | `export_state` ✅；`restore` ✅ |
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象、原型与状态；`Dynamic` 不可存档，main 不使用 | ✅ |
 | `ccineud-core` | 不设容量上限；规模由上层内容与参数决定，非法声明以诊断返回 | ✅ |
 | `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |

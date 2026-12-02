@@ -821,6 +821,8 @@ world.reset()               → Result<(), Diagnostics>
 world.state()               → StateInfo
 world.export_state()        → StateBlob
 world.import_state(blob)    → Result<(), Diagnostics>
+World::restore(config, blob) → Result<World, Diagnostics>   # 从 blob 整体还原（含网表）
+world.set_scheme_window(scheme, window) → Result<(), Diagnostics>
 ```
 
 - `config` 只含仿真参数与初值方案：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、隐式欧拉窗口、$\omega$ 更新间隔、`H` 的存储模式、初值方案 `init`（通道声明 + 初值表，纯数据，见「初值与清零」）、事件表容量。不含墙钟、随机种子或线程数，也不含回调：`init` 是纯数据，因此 `Compiled` 只是「网表 + 配置」的函数，整份配置也能进存档摘要（见下）。
@@ -835,6 +837,8 @@ world.import_state(blob)    → Result<(), Diagnostics>
 - `reset` 把仿真状态归零（$t$、$\vec x$、$\vec u$、事件表），先按 `finish_edits` 的口径校验初值方案（非有限值、未声明的通道、越界序号都报错；目标已被删除的条目按「事后编辑」跳过）再整体应用，失败时状态完全不变，`Compiled` 保留；有待提交编辑时返回 `EditsPending`。`reset` 把 `Numeric` 置空、`dirty` 清空，下一次 `advance` 开头按当时的 $\Delta t$、格式与 $\omega$ 全量重做数值分解。`Compiled` 不受影响，不需要重编译。
 - `StateInfo` 是只读摘要：$t$、$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、是否有待提交编辑、步数/被拒步数/重分解次数，以及当前步的频率上报项 `frequencies`（`FreqSample`：元件、测量下标、频率、权重）。
 - `export_state` / `import_state` 供存档与回归。blob = 格式版本 + 规范化网表 + 事件表 + `State`，并带一份对「规范化网表 + 整份配置」逐字节取出的确定性摘要；`import_state` 与当前 `World` 的摘要比对，不匹配就拒绝，不做静默迁移。事件表进 blob 是必须的：事件改变轨迹，只存「事件游标」会让续跑在上层没有重放 `set_events` 时静默丢掉事件；导入时事件表从 blob 安装，游标随之恢复。由于 `Config` 是纯数据（初值方案也是表，见「初值与清零」），摘要能覆盖整份配置；含动态变体的网表不能按纯数据序列化，需要上层提供 `(factory id, params blob)` 才能参与摘要（事件表里的替换数据若含动态变体同理），缺失时 `export_state` 返回诊断而不是写出坏档（见「网表」）。`topoEpoch` 只是缓存版本号，不进 blob，所以同一份网表在另一个会话里 `load` 之后仍能导入当时导出的状态。导入后 `Numeric` 置空、`dirty` 从空开始：导入的状态可能带着不同的步长、格式与 $\omega$，编辑也可能让系数失效，下一次 `advance` 会按当前网表与状态全量重做数值分解，不需要用 blob 里的缓存状态。
+- `World::restore(config, blob)` 是读档入口：`import_state` 要求目标 World 已经装载同一份网表，而 blob 本身带着网表，所以还原时由它从空 World 起步——先用传入配置与 blob 里的网表复核摘要，再 `load` 这份网表并安装事件表与状态。返回的 World 已编译完，`layout()`、`snapshot()` 与下一次 `advance` 立即可用；任何一步失败都只丢弃这个局部 World，不改变调用方状态，也不做半还原。`topoEpoch` 与 `import_state` 一样只是缓存版本号，还原后从 1 重新开始。`config` 由调用方按存档里的会话配置给出，blob 不存它、只把它计入摘要。
+- `set_scheme_window(scheme, window)` 是显式请求积分格式窗口的入口：core 只在事件替换之后自动切一段隐式欧拉，游戏里的开关是数值级编辑、不是事件，所以由上层在投切后主动请求。`Scheme::ImplicitEuler` 加正的 `window` 让所有「起点早于 `t + window`」的步都走隐式欧拉（含从 `t` 起步的那一步），`Scheme::Trapezoidal` 或零窗口立即清掉窗口；再次调用从当前时刻重新计时。负值与非有限窗口返回诊断且不动现有窗口；有待提交编辑时返回 `EditsPending`。它只改推进计划，不推进时间、不重编译，也不改「上一步的格式」`StateInfo.scheme`。
 
 ### 编辑
 
@@ -887,7 +891,7 @@ world.compact()                                      → Result<Remap, Diagnosti
 
 数值分解不在 `finish_edits` 里做，留到下一次 `advance` / `step` 开头，所以一次批量编辑无论多大都只分解一次。没有待提交编辑时调 `finish_edits` 是空操作。
 
-**待提交状态。** 只要还有编辑没有收尾，`World` 就处于「编辑中」：`Compiled`、`Numeric`、`State`、`Layout` 都可能与网表对不上。这期间只允许继续编辑、读网表（`netlist()`）、读摘要（`state()`）与读下一个事件时刻；`advance` / `step` / `reset` / `snapshot` / `layout` / `set_events` / `export_state` / `import_state` 一律返回 `EditsPending` 诊断，不做隐式提交。一次 `finish_edits` 只结算它之前累积的编辑，之后再调编辑方法又回到编辑中。忘记收尾会立刻暴露，而不是拿错位的状态继续算。
+**待提交状态。** 只要还有编辑没有收尾，`World` 就处于「编辑中」：`Compiled`、`Numeric`、`State`、`Layout` 都可能与网表对不上。这期间只允许继续编辑、读网表（`netlist()`）、读摘要（`state()`）与读下一个事件时刻；`advance` / `step` / `reset` / `snapshot` / `layout` / `set_events` / `set_scheme_window` / `export_state` / `import_state` 一律返回 `EditsPending` 诊断，不做隐式提交。一次 `finish_edits` 只结算它之前累积的编辑，之后再调编辑方法又回到编辑中。忘记收尾会立刻暴露，而不是拿错位的状态继续算。
 
 `finish_edits` 失败时网表保持编辑后的样子，`topoEpoch` 与产物不动，`World` 仍在编辑中；调用方可以继续编辑修正后再调一次，或者 `load` 一份完整网表覆盖。不做逐条回滚——这是批量编辑换取低成本检查的代价。
 

@@ -1554,4 +1554,112 @@ mod tests {
         world.advance(0.3).unwrap();
         assert!((world.state().t - 0.3).abs() < 1e-12);
     }
+
+    fn windowed_config() -> Config {
+        let mut config = test_config();
+        config.step_levels = vec![0.1];
+        config.omega_update_interval = 1.0e9;
+        config
+    }
+
+    #[test]
+    fn a_requested_implicit_window_covers_its_span() {
+        let mut world = World::new(windowed_config());
+        world.load(rc_netlist()).unwrap();
+        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
+        for index in 0..5 {
+            let report = world.advance_for(0.1).unwrap();
+            assert_eq!(report.scheme, Scheme::ImplicitEuler, "step {index}");
+        }
+        let report = world.advance_for(0.1).unwrap();
+        assert_eq!(
+            report.scheme,
+            Scheme::Trapezoidal,
+            "the window ends after its span"
+        );
+        assert_eq!(world.state().scheme, Scheme::Trapezoidal);
+    }
+
+    #[test]
+    fn clearing_the_scheme_window_takes_effect_on_the_next_step() {
+        let mut world = World::new(windowed_config());
+        world.load(rc_netlist()).unwrap();
+        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
+        assert_eq!(
+            world.advance_for(0.1).unwrap().scheme,
+            Scheme::ImplicitEuler
+        );
+
+        // Explicit trapezoidal clears an active window.
+        world.set_scheme_window(Scheme::Trapezoidal, 0.5).unwrap();
+        assert_eq!(world.advance_for(0.1).unwrap().scheme, Scheme::Trapezoidal);
+
+        // A zero window means "no window" as well.
+        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
+        assert_eq!(
+            world.advance_for(0.1).unwrap().scheme,
+            Scheme::ImplicitEuler
+        );
+        world.set_scheme_window(Scheme::ImplicitEuler, 0.0).unwrap();
+        assert_eq!(world.advance_for(0.1).unwrap().scheme, Scheme::Trapezoidal);
+    }
+
+    #[test]
+    fn an_invalid_scheme_window_is_rejected_without_clearing_the_active_one() {
+        let mut world = World::new(windowed_config());
+        world.load(rc_netlist()).unwrap();
+        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
+        for window in [f64::NAN, f64::INFINITY, -0.1] {
+            let error = world
+                .set_scheme_window(Scheme::ImplicitEuler, window)
+                .unwrap_err();
+            assert_eq!(error[0].code, Code::ParamOutOfRange, "window {window}");
+        }
+        // The rejected calls left the active window in place.
+        assert_eq!(
+            world.advance_for(0.1).unwrap().scheme,
+            Scheme::ImplicitEuler
+        );
+
+        // The call is gated while edits are pending, like the run schedule.
+        world
+            .modify_element(ElementId::new(1), ElementData::resistor(2.0))
+            .unwrap();
+        let error = world
+            .set_scheme_window(Scheme::Trapezoidal, 0.0)
+            .unwrap_err();
+        assert_eq!(error[0].code, Code::EditsPending);
+        world.finish_edits().unwrap();
+        world
+            .set_scheme_window(Scheme::Trapezoidal, 0.0)
+            .expect("usable after the commit");
+    }
+
+    #[test]
+    fn solver_failure_is_triggerable_by_extreme_tolerances() {
+        let (mut world, _vsc) = vsc_world(0.0);
+        let t = world.state().t;
+        let steps = world.state().step_count;
+        let mut config = world.config_ref().clone();
+        // One Newton iteration with a zero convergence threshold cannot pass the
+        // implicit solve, so every attempt fails and the step is rejected. This
+        // is the stable failure injection the main harness relies on.
+        config.max_iter = 1;
+        config.atol = 0.0;
+        config.rtol = 0.0;
+        world.replace_config(config);
+
+        let error = world.advance_for(0.2).expect_err("the step must fail");
+        assert!(
+            error
+                .iter()
+                .any(|diagnostic| diagnostic.code == Code::NewtonNotConverged),
+            "unexpected diagnostics: {error:?}"
+        );
+        // The failed step is not committed: time and step count stay put, and
+        // the failure is accounted for.
+        assert_eq!(world.state().t, t);
+        assert_eq!(world.state().step_count, steps);
+        assert!(world.state().rejected_steps > 0);
+    }
 }

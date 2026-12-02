@@ -28,7 +28,7 @@
 | `snapshot` | ✅ | SoA 快照与惰性重建 |
 | 存档 `export_state`/`import_state` | ✅ | 确定性二进制 blob、摘要校验、事件/状态往返 |
 | `api` 薄层 | ✅ | 再导出完成；跨平台接入见「跨平台边界」（新架构不再有独立 wasm 绑层） |
-| 测试 | ✅ | 156 个单测 + 49 个集成测试（另 4 个 `#[ignore]`，其中热路径零分配需 release 跑）全绿；存档往返/拒绝（含 ω 调度与告警）、按块失效、结构级重建的符号分解复用、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对；界面 Newton 与步进的零分配有回归测试 |
+| 测试 | ✅ | 164 个单测 + 52 个集成测试（另 4 个 `#[ignore]`，其中热路径零分配需 release 跑）全绿；存档往返/拒绝（含 ω 调度与告警、`restore` 整体还原、`EditsPending` 门禁）、按块失效、结构级重建的符号分解复用、重放确定性、`R=0` 支路、互感网络与随机阻值大网已覆盖；VSC/LCC 的功率平衡用独立量核对；界面 Newton 与步进的零分配有回归测试 |
 
 测试命令：
 
@@ -46,6 +46,13 @@ cargo clippy -p ccineud-core --all-targets
 **2026-12-01 后续**：CORE-014 已修——`InterfaceWorkspace` 预分配 Jacobian/RHS/`H_y` 块与中间矩阵、`DenseLu` 复用缓冲（`Mat::resize_zeroed`、`mul_add_into`、`DenseLu::refactor`/`solve_with`），`Controller` 不再每步收集/排序步长表，`advance`/`step` 内部改用 `state_ref()`；新增 `tests/alloc_hot_path.rs`（release）断言预热后连续推进零分配。符号/数值 LU 的嵌套 `Vec` 结构复制分配另记为 CORE-019，用 `tests/alloc_profile.rs` 量化。详见 `doc/issues-archived.md`。
 
 **2026-12-02**：`Slab`/`Entry` 从 `ccineud-core/src/ids/` 抽到新 crate `ccineud-util`，并在那里新增类型化槽位句柄 `Id<T>`（`u32` 下标 + 类型标记，手工实现 `Copy`/`Ord`/`Hash` 等，不对 `T` 加约束）。core 的 `ids` 改为再导出 `ccineud_util::{Entry, Slab}`，其余调用点不变；`cargo test -p ccineud-core` 与 clippy 全绿。
+
+**2026-12-02 后续（集成测试钩子）**：按 `doc/integration-test.md`「对其它 crate 的测试钩子要求」的 `ccineud-core` 小节补齐两项，都是新增入口，不改 `World` 的状态/产物结构与失效分级，因此不涉及架构调整：
+
+- `World::restore(config, StateBlob) -> Result<World, Diagnostics>`（`world/archive.rs`）：读档用，blob 自带网表。先按传入配置与 blob 里的网表复核摘要，再 `load` + `import_state`，返回已编译、`layout()`/`snapshot()`/推进立即可用的 World；失败只丢弃局部 World，不产生半还原。`import_state` 仍是「目标 World 已装载同一网表」的入口，两者语义不重叠。
+- `World::set_scheme_window(Scheme, window) -> Result<(), Diagnostics>`（`world/advance.rs`）：显式请求隐式欧拉窗口，窗口从当前 `t` 起算（起点早于 `t + window` 的步都走隐式欧拉），`Scheme::Trapezoidal` 或零窗口清除；负值/非有限窗口返回 `ParamOutOfRange` 且保留现有窗口，待提交编辑返回 `EditsPending`；只改推进计划，不推进时间、不重编译、不改上一步的 `StateInfo.scheme`。
+- 测试：`restore` 的往返、外来配置/坏版本/坏摘要/截断拒绝与还原后继续推进逐位一致；`export_state`/`import_state` 的 `EditsPending` 拒绝（`Dynamic` 拒绝此前已有）；`set_scheme_window` 覆盖 5 刻窗口、清除方式、非法值与编辑门禁；极端 `max_iter`/`atol` 稳定触发 `NewtonNotConverged` 且失败步不提交（`IT-OPS-018` 的注入手段）。
+- 「可选计数」不新增钩子：`StateInfo.topo_epoch`/`refactorizations` 已可读，`numeric.rebuilds` 等由 main 侧镜像（`topo_epoch`/`binding` 版本）满足 `IT-OPS-001/008`、`IT-ASM-005`。
 
 ## 停止点摘要（2026-11-29，第二轮）
 

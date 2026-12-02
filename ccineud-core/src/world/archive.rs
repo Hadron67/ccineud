@@ -70,6 +70,47 @@ impl World {
         })
     }
 
+    /// Restores a world from an archive blob and the configuration it was
+    /// written with.
+    ///
+    /// This is the save-game entry point: unlike [`World::import_state`], which
+    /// installs a blob into a world that already carries the same netlist, the
+    /// blob here supplies the netlist too, so the returned world is built from
+    /// scratch (compile included) and is immediately usable. `config` is the
+    /// configuration the archive was written with; the blob only binds it into
+    /// the digest, it does not store it. The digest is checked before the
+    /// netlist is compiled, and any failure leaves no world behind.
+    ///
+    /// `topo_epoch` is a cache version, not part of the blob: the restored world
+    /// starts at epoch 1 (the `load` it performs internally), exactly like a
+    /// freshly loaded netlist.
+    pub fn restore(config: Config, blob: StateBlob) -> Result<World, Diagnostics> {
+        let mut reader = Reader::new(&blob.bytes);
+        let version = reader.u8().ok_or_else(truncated)?;
+        if version != FORMAT_VERSION {
+            return Err(vec![Diagnostic::error(Code::StateVersionMismatch)]);
+        }
+        let stored = reader.take(16).ok_or_else(truncated)?;
+        let stored_digest: [u8; 16] = stored.try_into().expect("16 bytes");
+
+        let netlist = decode_netlist(&mut reader).map_err(encoding_error)?;
+        // Bind the netlist carried by the blob to the supplied configuration
+        // before paying for a compile; `import_state` checks the same digest
+        // again against the netlist it decodes from the blob.
+        let mut netlist_bytes = Writer::new();
+        encode_netlist(&netlist, &mut netlist_bytes).map_err(encoding_error)?;
+        let mut config_bytes = Writer::new();
+        encode_config(&config, &mut config_bytes);
+        if digest(&netlist_bytes.bytes, &config_bytes.bytes) != stored_digest {
+            return Err(vec![Diagnostic::error(Code::StateDigestMismatch)]);
+        }
+
+        let mut world = World::new(config);
+        world.load(netlist)?;
+        world.import_state(blob)?;
+        Ok(world)
+    }
+
     /// Imports an archive blob into a world with the same netlist and config.
     pub fn import_state(&mut self, blob: StateBlob) -> Result<(), Diagnostics> {
         self.ensure_not_editing()?;
@@ -1172,6 +1213,111 @@ mod tests {
             node_value(&mut world, NodeId::new(2)).to_bits(),
             node_value(&mut imported, NodeId::new(2)).to_bits()
         );
+    }
+
+    #[test]
+    fn restore_rebuilds_an_immediately_usable_world() {
+        let mut world = World::new(config());
+        world.load(netlist()).unwrap();
+        world.advance_for(0.2).unwrap();
+        world
+            .set_events(vec![Event {
+                time: 0.35,
+                element: ElementId::new(0),
+                data: ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
+            }])
+            .unwrap();
+        let blob = world.export_state().expect("exports");
+
+        let mut restored = World::restore(config(), blob.clone()).expect("restores");
+        assert_eq!(restored.state().t.to_bits(), world.state().t.to_bits());
+        assert_eq!(restored.state().phi.to_bits(), world.state().phi.to_bits());
+        assert_eq!(restored.state().step_count, world.state().step_count);
+        assert_eq!(restored.state().scheme, world.state().scheme);
+        assert!(!restored.state().edits_pending);
+        assert_eq!(restored.next_event_time(), Some(0.35));
+        assert_eq!(restored.implicit_until(), world.implicit_until());
+        assert_eq!(restored.next_omega_update(), world.next_omega_update());
+        // The compile and the layout are already in place.
+        let _ = restored.layout().expect("layout");
+        let _ = restored.snapshot().expect("snapshot");
+        // The blob round-trips through the restore path unchanged.
+        assert_eq!(
+            restored.export_state().expect("re-exports").as_bytes(),
+            blob.as_bytes()
+        );
+
+        // The restored world continues on the same trajectory.
+        world.advance_for(0.1).unwrap();
+        restored.advance_for(0.1).unwrap();
+        assert_eq!(
+            node_value(&mut world, NodeId::new(2)).to_bits(),
+            node_value(&mut restored, NodeId::new(2)).to_bits()
+        );
+        assert_eq!(
+            world.state().step_count,
+            restored.state().step_count,
+            "the restore must not replay or skip steps"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_a_foreign_config_or_a_damaged_blob() {
+        let mut world = World::new(config());
+        world.load(netlist()).unwrap();
+        world.advance_for(0.1).unwrap();
+        let blob = world.export_state().unwrap();
+
+        // The configuration is not stored: it must match the digest.
+        let mut other_config = config();
+        other_config.atol = 1e-12;
+        let error = World::restore(other_config, blob.clone()).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::StateDigestMismatch));
+
+        // A damaged digest is rejected before anything is compiled.
+        let mut damaged_digest = blob.clone();
+        damaged_digest.bytes[1] ^= 0xff;
+        let error = World::restore(config(), damaged_digest).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::StateDigestMismatch));
+
+        // A bad format version is rejected up front.
+        let mut bad_version = blob.clone();
+        bad_version.bytes[0] = 99;
+        let error = World::restore(config(), bad_version).unwrap_err();
+        assert!(error
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::StateVersionMismatch));
+
+        // A truncated or garbage blob fails with diagnostics, never a panic.
+        let mut truncated = blob.clone();
+        truncated.bytes.truncate(20);
+        let error = World::restore(config(), truncated).unwrap_err();
+        assert!(error.iter().all(|diagnostic| diagnostic.is_error()));
+        let error = World::restore(config(), StateBlob::from_bytes(vec![1, 2, 3])).unwrap_err();
+        assert!(error.iter().all(|diagnostic| diagnostic.is_error()));
+
+        // The source world is untouched and still exports.
+        assert!(world.export_state().is_ok());
+    }
+
+    #[test]
+    fn export_and_import_are_gated_while_edits_are_pending() {
+        let mut world = World::new(config());
+        world.load(netlist()).unwrap();
+        let blob = world.export_state().unwrap();
+        world
+            .modify_element(ElementId::new(1), ElementData::resistor(2.0))
+            .unwrap();
+        let error = world.export_state().unwrap_err();
+        assert_eq!(error[0].code, Code::EditsPending);
+        let error = world.import_state(blob).unwrap_err();
+        assert_eq!(error[0].code, Code::EditsPending);
+        world.finish_edits().unwrap();
+        world.export_state().expect("exports after the commit");
     }
 
     #[test]

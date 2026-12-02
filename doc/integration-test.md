@@ -1509,11 +1509,11 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 
 | 需求 | 用途 | 现状 |
 |:--|:--|:--|
-| `World::restore(config, blob)` | 读档 | 待加（main 文档已列为接口要求） |
-| `set_scheme_window(...)` | 隐式欧拉窗口断言 | 待加 |
-| `export_state` 拒绝 `Dynamic`/`EditsPending` 的诊断可断言 | `IT-ASM-012`、`IT-OPS-020` | 已有 |
-| 求解失败可被 `max_iter`/`atol` 稳定触发 | `IT-OPS-018` | 已有 |
-| 可选：`topo_epoch`/`numeric.rebuilds` 等计数 | `IT-OPS-001/008`、`IT-ASM-005` | main 侧镜像 |
+| `World::restore(config, blob)` | 读档 | 已有 |
+| `set_scheme_window(scheme, window)` | 隐式欧拉窗口断言 | 已有（窗口从当前时刻起算；`Trapezoidal` 或零窗口清除） |
+| `export_state` 拒绝 `Dynamic`/`EditsPending` 的诊断可断言 | `IT-ASM-012`、`IT-OPS-020` | 已有（两种拒绝均有单测） |
+| 求解失败可被 `max_iter`/`atol` 稳定触发 | `IT-OPS-018` | 已有（`NewtonNotConverged`，失败步不提交） |
+| 可选：`topo_epoch`/`numeric.rebuilds` 等计数 | `IT-OPS-001/008`、`IT-ASM-005` | main 侧镜像（`StateInfo.topo_epoch`/`refactorizations` 可用） |
 
 ## 分阶段落地计划
 
@@ -1540,7 +1540,7 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 | `OPEN-05` | `MakeBundle` 对「成员已在别的分组」的替换语义 | 用例二义 | 在 main 文档固定；本文按「整体替换/移出旧组」写 |
 | `OPEN-06` | `Undo/Redo` 的粒度是一条命令还是一批 | 撤销栈用例 | 按 main 文档「每条命令记墓碑」写；若改成批级需同步 |
 | `OPEN-07` | 自动存档 5 分钟是墙钟，测试需要虚拟时钟快进 | 用例无法在真实时间等待 | 依赖 `OPEN-01`；或注入「自动存档计时器」测试钩子 |
-| `OPEN-08` | `core` 的 `World::restore`、`set_scheme_window` 未实现 | M4/欧拉窗口用例阻塞 | 按 main 文档接口要求推进 |
+| `OPEN-08` | ~~`core` 的 `World::restore`、`set_scheme_window` 未实现~~ | M4/欧拉窗口用例阻塞 | 已解决：`ccineud-core` 已提供两者，见上「`ccineud-core`」小节 |
 | `OPEN-09` | 大世界性能阈值依机器而异 | CI 不稳定 | 只断言预算与相对退化；绝对数值记录不门禁 |
 | `OPEN-10` | `n=6` 双回共塔是否真的并成一组 | 语义分歧 | 以 main 文档「两端元件相同即同组」为准；若不希望，需在文档改识别键 |
 | `OPEN-11` | `speed = 0` 与暂停的关系 | 用例二义 | 在 main 文档固定；本文两种都测并标记 |

@@ -103,6 +103,42 @@ impl World {
         self.set_snapshot_dirty();
     }
 
+    /// Requests an integration-scheme window starting at the current time.
+    ///
+    /// The core installs an implicit-Euler window automatically after every
+    /// applied event. This entry point lets the upper layer request the same
+    /// window for a change that is not a core event — the game's switches and
+    /// grounding switches are numeric-only edits that can ring under the
+    /// trapezoidal rule.
+    ///
+    /// A positive window under [`Scheme::ImplicitEuler`] switches every step
+    /// that starts before `t + window` to implicit Euler, including the step
+    /// starting exactly at `t`. [`Scheme::Trapezoidal`] or a zero window clears
+    /// an active window immediately. Calling it again replaces the window from
+    /// the current time. A negative or non-finite window is rejected and leaves
+    /// the schedule untouched.
+    ///
+    /// Like the other calls that touch the run schedule, it is gated while
+    /// edits are pending. It does not advance time, rebuild anything or change
+    /// the scheme reported by the last accepted step.
+    pub fn set_scheme_window(&mut self, scheme: Scheme, window: f64) -> Result<(), Diagnostics> {
+        self.ensure_not_editing()?;
+        if !window.is_finite() || window < 0.0 {
+            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
+                .with_message("the scheme window must be finite and non-negative")]);
+        }
+        let until = match scheme {
+            Scheme::ImplicitEuler => self.state_ref().t + window,
+            Scheme::Trapezoidal => self.state_ref().t,
+        };
+        if !until.is_finite() {
+            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
+                .with_message("the scheme window end is not representable")]);
+        }
+        self.set_implicit_until(until);
+        Ok(())
+    }
+
     /// Time of the next pending event, if any.
     pub fn next_event_time(&self) -> Option<f64> {
         self.events_ref()
