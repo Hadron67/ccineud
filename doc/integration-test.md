@@ -192,7 +192,7 @@ impl Harness {
 
 - 一次 `cmd` 调用 = 一条 `Cmd { req, ops }` 消息 = 一个 tick 内的一个命令批；内部循环 `tick` 直到收到对应 `Ack`（上限 16 tick，超时即失败），并收齐同一 `step` 投递的 `WorldDelta`/`Table`/`Snapshot`：以「收到答案后再连续两个 tick 无新消息」为静止条件，兼容「表/快照在下一 step 才发」的实现。这样用例不需要手写 tick 次数，也天然覆盖「消息在下一 tick 才可见」。
 - `cmd` 返回的 `AckView` 同时携带该批触发的 `WorldDelta`、`Table`、`Snapshot`（若有），用例直接断言，不必再翻消息日志；需要断言「失败批没有新表」时用 `AckView.table == None`。
-- `tick` 的语义与 lib 一致：入站消息在 tick 开始取定，出站消息在 tick 末投递。**测试不得在一个 tick 内看到本 tick 发出的消息**；harness 的 `tick_until` 会把「消息延迟」断言成不变量，防止把同步语义写错。
+- `tick` 的语义与 lib 一致：入站消息在 tick 开始取定，出站消息在 tick 末投递。**测试不得在一个 tick 内看到本 tick 发出的消息**；harness 的 `tick_until` 会把「消息延迟」断言成不变量，防止把同步语义写错。时间只经 `Headless::set_clock` 注入（见 lib 小节），不读系统时钟。
 - `boot` 先 `Ready`，再等 `Welcome + RegistryMeta + SessionState::Menu`；**菜单没有世界**，此时 `WorldFull/Table/Snapshot` 一条都不允许出现。
 - `new_world` 只能在 `Menu` 调用：先 `SessionCmd::NewWorld`，再等 `Running/Paused` + `WorldFull + Table + Snapshot`。`load` 只能在 `Menu` 调用：先 `StorageCmd::Load`，再等 `WorldFull + Table + Snapshot + RestoreUi`。
 - `leave_game` 发 `SessionCmd::BackToMenu`，等 `SessionState::Menu` 与退出存档的 `Storage` 完成事件；返回退出存档结果。退出后 `session()/session_mut()` 不可调用，`registry()` 仍可用。
@@ -246,7 +246,7 @@ pub struct VirtualClock { wall: f64, dt: f64, tick: u64, sim_origin: f64 }
 ```
 
 - 默认 `dt = 1.0 / 60.0`，每次 `tick` 精确加这个值；`tick_dt` 用于测试大 dt（标签页恢复、卡顿）、零 dt、负 dt（lib 未钳制时的防御路径）。
-- harness 通过 lib 的 `Headless` 注入 `time`/`dt`，不读系统时钟。**若 `Headless` 当前不暴露时间注入，这是对 lib 的硬要求**（见「对其它 crate 的测试钩子要求」的 lib 小节），不能用 `std::thread::sleep` 绕过。
+- harness 通过 lib 的 `Headless::set_clock(time, dt)` 注入 `time`/`dt`，不读系统时钟，也不能用 `std::thread::sleep` 绕过；接口与语义见「对其它 crate 的测试钩子要求」的 lib 小节。
 - 时间断言：一次仿真刻恰为 0.1 s；1× 流速约 10 刻/墙钟秒；暂停时 `sim_time` 不变；失败步不计入；高流速下快照仍按墙钟 10 Hz。
 - 预算断言只记录、不在默认 CI 卡死：`DebugSummary` 暴露每 tick 的消息数、仿真刻数、耗时（release 下用 `Instant` 采样，仅 perf 用例外层比较），默认测试只断言「不超 512 刻」「不超 256 次注入刷新」「8 ms 预算」的配置上限与计数，不按机器绝对时间判定。
 
@@ -331,12 +331,13 @@ s.tick_until_ack();
 
 ### `MemStorage` 与存档字节访问
 
-`Headless` 自带内存存档；harness 需要四件事，全部通过 lib 的 headless 扩展取得（「对其它 crate 的测试钩子要求」的 lib 小节）：
+`Headless` 自带内存存档；harness 需要五件事，全部通过 lib 的 headless 扩展取得（「对其它 crate 的测试钩子要求」的 lib 小节）：
 
-1. `storage().get(key) -> Option<&[u8]>`：读出 `to_bytes` 的原始字节，用于字节级比较与损坏注入；
-2. `storage_mut().inject(key, bytes)`：在 `Load` 之前塞入任意字节（含损坏档）；
-3. `fail_next(err) / fail_op(op, err)`：让下一个或指定存档请求以 `Quota`/`Unavailable`/`Io` 完成；
-4. `set_clock(time, dt)`：虚拟时钟。
+1. `storage().get(key) -> Option<&[u8]>` / `storage().entries()`：读出 `to_bytes` 的原始字节并按字节序枚举键，用于字节级比较与损坏注入；
+2. `storage_mut().inject(key, bytes)`：在 `Load` 之前塞入任意字节（含损坏档、空值）；
+3. `fail_next_storage(err) / fail_storage(fault, err)`：让下一个或按 `kind`/键前缀匹配的存档请求以 `Quota`/`Unavailable`/`Io` 完成；
+4. `set_clock(time, dt)`：虚拟时钟；harness 的 `tick`/`tick_dt` 每次推进前调用它；
+5. `storage_trace()` / `take_storage_trace()`：观察提交、完成、交付与退出丢弃的顺序，断言 FIFO 与「完成不早于下一 tick」。
 
 存档用例的固定节奏（与真实后端一致）：
 
@@ -1422,13 +1423,111 @@ cargo test --workspace
 
 ### `ccineud-lib`
 
-| 需求 | 用途 | 优先级 |
-|:--|:--|:--|
-| `Headless` 虚拟时钟注入（`time`、`dt`，含大/零/负值） | 全部时间、流速、预算用例 | P0，阻塞 L2 |
-| `Headless` 内存存储只读访问（`get(key)`、`entries()`） | 存档字节比较、读档前注入 | P0 |
-| `Headless` 存储故障注入（`fail_next`/`fail_op(Quota/Unavailable/Io)`） | `IT-SAVE-029`、`IT-STOR-*` | P0 |
-| 完成事件按提交顺序交付的显式断言入口（或可观测日志） | `IT-STOR-001..003` | P1 |
-| 退出冲刷语义可测（`tick` 返回 `Exit` 后可查已落盘键） | `IT-SESS-008/017`、`IT-SAVE-030` | P1 |
+lib 的钩子全部落在 `headless` 特性下的空后端 `Headless` 上：给空后端补「可注入的时间、可直接读写的内存存档、可注入的故障、可观察的完成顺序与退出冲刷」。产品的 `Platform`/`MainLoop`/`Storage`、`FrameCtx`/`MainCtx` 的字段、消息与存档协议、tick 的投递时序都不变，真实后端仍用单调时钟、IndexedDB 与 I/O 线程；这些钩子只扩展空后端，**不构成架构变更**。实现时若发现必须改产品路径（例如给 `MainLoop` 也加时钟或存储访问），先停下来改本节并向架构确认，不得在 lib 里另写一套语义。
+
+lib 文档的「空后端」小节已按本节同步接口形状与语义；两处冲突时以更严格者为准，并在实现时回写两侧。
+
+| 钩子 | 内容 | 用途 | 优先级 |
+|:--|:--|:--|:--|
+| `set_clock(time, dt)` / `clock()` | 注入下一次 `frame`/`tick` 的 `time`/`dt`（`f64`/`f32`）；不钳制、不自动推进、不读系统时钟 | 全部时间、流速、暂停、预算用例 | P0，阻塞 L2 |
+| `storage() -> StorageView` | 内存存档只读访问：`get(key) -> Option<&[u8]>`、`entries() -> Vec<EntryInfo>` | 存档字节比较、损坏档构造、列表与往返断言 | P0 |
+| `storage_mut() -> StorageMut` | 内存存档直写：`inject(key, bytes) -> Result<(), StorageError>`，只在两次 tick 之间调用 | 读档前注入任意字节（含损坏档、空值） | P0 |
+| `fail_next_storage(err)` | 下一个被接受的请求以 `Quota`/`Unavailable`/`Io` 完成；请求仍被接受、完成仍恰一次且仍在下一 tick | 失败路径与可重试性 | P0 |
+| `fail_storage(fault, err)` / `clear_storage_faults()` | 按 `StorageFault { kind, key_prefix }` 持续匹配；只改完成结果，不改提交校验与键规则 | 只让 `save/…` 的写失败、只让 `list` 不可用等定向故障 | P0 |
+| `set_completion_order(CompletionOrder)` | 改变后端**通知完成**的顺序（默认 `Fifo`；`Reverse` 为确定性倒序），执行与可见性仍严格按提交顺序；交付顺序始终按提交顺序 | `IT-STOR-003` 的乱序完成后端 | P1 |
+| `storage_trace()` / `take_storage_trace()` | `(tick, OpId, kind, key, phase)` 的提交/完成/交付/丢弃日志；`take_*` 取走并清空 | FIFO、恰好一次、下一 tick、退出丢弃的显式断言 | P1 |
+| 退出后只读查询 | `tick` 返回 `Exit` 后写/删除已落盘，未交付的完成事件被丢弃；之后只能读 `storage()`/`storage_trace()`/`frames()`/`to_*`/`clock()` | `IT-SESS-008/017`、`IT-SAVE-030/032/033` | P1 |
+
+#### 虚拟时钟
+
+```rust
+impl Headless {
+    fn set_clock(&mut self, time: f64, dt: f32);
+    fn clock(&self) -> (f64, f32);
+    fn tick_index(&self) -> u64;
+}
+```
+
+- `frame` 与 `tick` 都从最近一次 `set_clock` 取值填 `FrameCtx.time/dt` 与 `MainCtx.time/dt`；`tick` 不自行累加时间，由 harness 每次推进前显式设定，`run_wall`/`run_sim` 才能自由选择步长。
+- 原样传递：`dt = 0`、负值、极大值、`NaN`/`Inf` 都不得被空后端钳制、取整或拒绝；钳制、暂停与失败步由 main 处理，lib 只负责搬运。这是 `IT-OPS-010` 能测「lib 未钳制时的防御路径」的前提。
+- `tick_index` 从 0 开始、每次 `tick` 加一（`frame` 不计），`StorageTraceEntry.tick` 用它；断言只看相对关系（`Delivered.tick > Submitted.tick`、同一 tick 内的顺序），不依赖它与 `VirtualClock.tick` 的绝对起点。
+- 空后端不得调用 `Instant::now`、`std::time` 或 sleep；测试超时由测试框架负责，不在 lib 里造时间。`Headless::new` 的初始时钟为 `(0.0, 0.0)`。
+
+#### 内存存档访问与故障注入
+
+```rust
+pub struct StorageView<'a> { /* 借用内存存档，不复制整份 */ }
+impl<'a> StorageView<'a> {
+    pub fn get(&self, key: &str) -> Option<&[u8]>;
+    pub fn entries(&self) -> Vec<EntryInfo>;
+}
+pub struct StorageMut<'a> { /* ... */ }
+impl<'a> StorageMut<'a> {
+    pub fn inject(&mut self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+}
+pub struct StorageFault {
+    pub kind: Option<StorageOpKind>,       // None = 任意请求
+    pub key_prefix: Option<&'static str>,  // 只匹配 Read/Write/Remove 的键；List 不匹配
+}
+pub enum StorageOpKind { Read, Write, Remove, List }
+impl Headless {
+    fn fail_next_storage(&mut self, err: StorageError);
+    fn fail_storage(&mut self, fault: StorageFault, err: StorageError);
+    fn clear_storage_faults(&mut self);
+}
+```
+
+- `get` 区分 `Some(&[])` 与 `None`；`entries` 与 `Storage::list` 同序（键字节序升序）、`size` 是字节长度、`key`/`size` 可直接读，内存后端没有临时文件可忽略。每个 `Headless` 一份独立内存存档，`new` 时为空，不跨实例共享、不落盘。
+- `inject` 立即改内存存档：按字节拷贝、不产生完成事件、不进 trace；它绕过「请求 + 完成事件」只为摆好初始状态，不能让用例跳过存档协议。只允许在两次 tick 之间调用：此时本 tick 的请求已在 tick 末执行完，注入不会改写已生成的完成事件。非法键返回 `InvalidKey`，不走后门（键规则仍由 `IT-STOR-004` 经 `Storage` 请求测）。
+- `fail_next_storage(err)` 是「下一个被接受的请求」的一次性形式；`fail_storage` 的匹配按提交顺序逐个消费、不限次数，匹配不到就保留到 `clear_storage_faults()`。故障只改**请求的完成结果**：提交仍成功、`OpId` 仍分配、完成仍恰一次且仍在提交的下一 tick。
+- 失败的事务性：`Write` 失败不改旧值、不产生半写；`Remove` 失败不删键；`Read`/`List` 失败不回退到旧值或空列表。清除故障后同一请求必须能成功（`IT-SAVE-029`、`IT-STOR-007`）。
+- 错误按变体比较（`Quota`/`Unavailable`/`Io`），不比较 `Io(String)` 的文本；协议只传稳定码。
+
+#### 完成顺序、交付顺序与退出冲刷
+
+```rust
+pub enum CompletionOrder { Fifo, Reverse }
+pub enum StorageTracePhase {
+    Submitted,
+    Completed { result: Result<(), StorageError> },  // 后端通知完成的顺序
+    Delivered,                                        // 进入 MainCtx.storage_events 的顺序
+    Discarded,                                        // Exit 丢弃
+}
+pub struct StorageTraceEntry {
+    pub tick: u64,
+    pub op: OpId,
+    pub kind: StorageOpKind,
+    pub key: Option<String>,   // List 为 None
+    pub phase: StorageTracePhase,
+}
+```
+
+- 每个被接受的请求按阶段记一条或多条：`Submitted`（提交 tick）、`Completed`（tick 末执行）、`Delivered`（下一次 tick 开始时交付）、`Discarded`（退出丢弃）。`OpId` 仍是不透明句柄，trace 是测试唯一需要读它的地方。
+- `Reverse` 只改变「后端通知完成」的顺序：执行与可见性仍严格按提交顺序（同 tick 内先 `Write` 后 `Read` 必须读到新值），`Delivered` 也必须按提交顺序。空后端必须复用产品侧「按 `OpId` 缓冲、按提交序交付」的同一段完成队列逻辑，不得在空后端另写一条直接按提交序放过的路径，否则 `IT-STOR-003` 会退化成空断言。
+- 三条断言：每个请求的 `Delivered` 恰一次且 `Delivered.tick > Submitted.tick`（`IT-STOR-001/002`）；`Delivered` 顺序等于 `Submitted` 顺序，即使 `Completed` 在 `Reverse` 下相反（`IT-STOR-003`）。
+- `Exit`：`tick` 返回前执行本 tick 已提交的写与删除（因此 `storage()` 能看到它们），本 tick 的完成事件一律记 `Discarded` 而不交付；内存后端在 tick 末同步执行，所以不存在「尚未执行」的请求，「未完成」表现为完成事件未交付、读/列表结果消失。之后只允许只读查询；harness 不再调用 `tick`/`frame`，`Headless` 在 debug 构建断言、release 返回 `Exit` 且不再回调 handler。
+- 长跑用例（`IT-SESS-015`）用 `take_storage_trace()` 在每个断言窗口取走并清空；trace 不设隐式上限，避免「日志截断」变成新的不确定性来源。
+
+#### 约束与归属
+
+- 全部钩子只在 `#[cfg(feature = "headless")]` 下编译，不用 `#[cfg(test)]`（testkit 是外部 crate，需要真实链接）；产品构建与真实后端不出现这些类型，`IT-BND-007` 的 main 公开面白名单不因本节变化，`IT-BND-006` 的依赖方向也不变。
+- 不改变产品 API 与语义：`Platform`、`MainLoop`、`Storage` 的签名、键规则、FIFO、完成事件时序与退出冲刷都与 lib 文档一致；真实后端仍用单调时钟与真实存储，故障注入只存在于空后端。
+- 不用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`；内存存档用 `BTreeMap<String, Vec<u8>>`，trace 用 `Vec`，`StorageView` 只借用；`inject` 拷入调用方字节，调用方可立即复用缓冲区。
+- 确定性：不读系统时钟、不起线程、不遍历哈希容器；全部顺序由提交序与 tick 序定义，`Reverse` 也是确定性倒序。
+- 钩子不得改变 main 可见的协议消息、错误码与 `StorageError` 到稳定码的换算；这些仍属于 main 与 `ccineud-common`。
+
+#### 与用例的对应
+
+| 钩子 | 用例 |
+|:--|:--|
+| `set_clock` / `clock` / `tick_index` | `INV-SIM-01/02/05/06/07`、`IT-OPS-010`、`IT-DET-010`、`IT-PERF-002`、`IT-ROBUST-*`（dt 极端） |
+| `storage().get` | `IT-SAVE-001/002/008/009..012/018/028/031`、`INV-SAVE-01` |
+| `storage().entries` | `IT-SAVE-019/020/021`、`IT-STOR-006/008` |
+| `storage_mut().inject` | `IT-SAVE-009..012/014..016/018`、`IT-STOR-008` |
+| `fail_next_storage` / `fail_storage` | `IT-SAVE-029/032`、`IT-STOR-007` |
+| `set_completion_order` | `IT-SAVE-027`、`IT-STOR-001/002/003/005` |
+| `storage_trace` | `IT-STOR-001..003/005`、`IT-SESS-017`、`IT-SAVE-030/033` |
+| 退出后只读查询 | `IT-SESS-008/017`、`IT-SAVE-030/031/032/033` |
 
 ### `ccineud-main`（`testkit` feature）
 
@@ -1533,7 +1632,7 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 
 | 编号 | 问题 | 影响 | 建议 |
 |:--|:--|:--|:--|
-| `OPEN-01` | `Headless` 当前没有可注入的虚拟时钟与存储访问 | 时间/存档用例无法确定性地跑 | 作为 lib 的 P0 测试钩子实现（「对其它 crate 的测试钩子要求」的 lib 小节） |
+| `OPEN-01` | `Headless` 的时钟、存储字节访问、定向故障与完成顺序接口已有文档（`ccineud-lib.md`「空后端」），但 lib 尚未实现 | 时间/存档用例无法确定性地跑 | 按「对其它 crate 的测试钩子要求」的 lib 小节实现（P0） |
 | `OPEN-02` | `main` 尚无 `Game`/`GameMode` 组合根、`ContentSource`/`GameEnv` 与 `GameSession` 生命周期 | L2 无法启动，L1 无会话可驱动 | M0 先实现 `Game::new/with_env` + 启动→主菜单；M1 实现 `GameSession`；M5 完成退出/读档保存语义 |
 | `OPEN-03` | `Pin.frame` 拖动没有对应 `CmdOp` | 端子位置无法编辑 | 在 main 文档补命令或明确不可拖动；本文按 `IT-WIRE-020` 标记缺口 |
 | `OPEN-04` | `SetParams` 是否接受线路、是否允许改 `dims` | 用例二义 | 在 main 文档固定；本文按「拒绝、用 `SetLineParams`」写，若改变需同步 |

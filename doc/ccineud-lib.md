@@ -38,7 +38,7 @@
 | `storage` | 异步键值 blob：请求队列、完成事件、键规则 | main | 低频 |
 | `backend/native` | winit + GL + cpal + 文件系统（存档 I/O 线程）+ 线程唤醒 | 不出现于公开类型 | — |
 | `backend/web` | wasm 导入声明；`web/` 的 TypeScript 实现 DOM / WebGL2 / AudioWorklet（render 实例）与 Worker 消息 / IndexedDB（main 实例） | 同上 | — |
-| `backend/null` | 记录型空后端：内存存档、捕获绘制、注入事件与消息 | 测试 | — |
+| `backend/null` | 记录型空后端：虚拟时钟、内存存档与故障注入、捕获绘制、注入事件与消息、完成顺序日志 | 测试 | — |
 
 ```mermaid
 flowchart TB
@@ -89,7 +89,7 @@ flowchart TB
 | 音频 | `Audio`：PCM 输出，不做合成与混音 |
 | 存档 | `Storage`：异步键值 blob，提交请求并拿 `OpId`（main 侧） |
 | 存档完成事件 | `StorageEvent`：随 `MainCtx.storage_events` 交付的读、写、删除与列表结果 |
-| 空后端 | `backend::null` 与 `Headless`：记录绘制、内存存档、注入事件与消息 |
+| 空后端 | `backend::null` 与 `Headless`：记录绘制、内存存档与虚拟时钟、注入事件、存档故障与完成顺序日志 |
 
 ## 运行时对象与主循环
 
@@ -758,25 +758,89 @@ web 上有两个独立的 wasm 实例：主线程的 render 实例（链接 lib 
 
 ### 空后端
 
-`Headless` 由 `headless` 特性启用（接口测试与工具用），在同一进程里同时提供 render 与 main 两侧的空实现：`frame` 跑 render 的一帧，`tick` 跑 main 的一 tick，消息在两者之间手动传递：
+`Headless` 由 `headless` 特性启用（接口测试与工具用），在同一进程里同时提供 render 与 main 两侧的空实现：`frame` 跑 render 的一帧，`tick` 跑 main 的一 tick，消息在两者之间手动传递。驱动之外，它还提供虚拟时钟、内存存档的字节级访问、存档故障注入与完成顺序日志，让时间、存档、故障与投递时序都能被确定性地驱动：
 
 ```rust
 struct Headless { ... }
 
 impl Headless {
     fn new(render: Config, main: MainConfig) -> Headless;
+
+    // 驱动
     fn frame<H: FrameHandler>(&mut self, handler: &mut H, events: &[Event], to_render: &[Message]) -> Flow;
     fn tick<H: MainHandler>(&mut self, handler: &mut H, to_main: &[Message]) -> Flow;
+
+    // 虚拟时钟
+    fn set_clock(&mut self, time: f64, dt: f32);
+    fn clock(&self) -> (f64, f32);
+    fn tick_index(&self) -> u64;
+
+    // 内存存档访问
+    fn storage(&self) -> StorageView<'_>;
+    fn storage_mut(&mut self) -> StorageMut<'_>;
+
+    // 存档故障注入与完成顺序
+    fn fail_next_storage(&mut self, err: StorageError);
+    fn fail_storage(&mut self, fault: StorageFault, err: StorageError);
+    fn clear_storage_faults(&mut self);
+    fn set_completion_order(&mut self, order: CompletionOrder);
+
+    // 观察
     fn frames(&self) -> &[FrameRecord];      // 每帧的 Draw 拷贝（含顶点）
     fn to_main(&self) -> &[Message];         // 最近一次 frame 期间 push 的消息
     fn to_render(&self) -> &[Message];       // 最近一次 tick 期间 push 的消息
-    fn fail_next_storage(&mut self, err: StorageError);  // 下一个存档请求以该错误完成
+    fn storage_trace(&self) -> &[StorageTraceEntry];
+    fn take_storage_trace(&mut self) -> Vec<StorageTraceEntry>;
+}
+
+struct StorageView<'a> { ... }
+impl<'a> StorageView<'a> {
+    fn get(&self, key: &str) -> Option<&[u8]>;
+    fn entries(&self) -> Vec<EntryInfo>;     // 键字节序升序，size = 字节长度
+}
+
+struct StorageMut<'a> { ... }
+impl<'a> StorageMut<'a> {
+    fn inject(&mut self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+}
+
+struct StorageFault {
+    kind: Option<StorageOpKind>,       // None = 任意请求
+    key_prefix: Option<&'static str>,  // 只匹配 Read/Write/Remove 的键
+}
+
+enum StorageOpKind { Read, Write, Remove, List }
+enum CompletionOrder { Fifo, Reverse }
+
+enum StorageTracePhase {
+    Submitted,                                      // 提交
+    Completed { result: Result<(), StorageError> }, // 后端通知完成（可能乱序）
+    Delivered,                                      // 进入 MainCtx.storage_events
+    Discarded,                                      // 退出时丢弃
+}
+
+struct StorageTraceEntry {
+    tick: u64,
+    op: OpId,
+    kind: StorageOpKind,
+    key: Option<String>,   // List 为 None
+    phase: StorageTracePhase,
 }
 ```
 
 固定窗口尺寸、内存存档、丢弃音频、记录纹理创建与绘制。文字光栅化在 CPU 侧完成，`Text` 的图集与字形四边形同样记录进 `Draw` 列表，可以直接断言文字布局。render 的单元测试与 UI 布局快照跑在 `frame` 上；main 的存档与状态机测试跑在 `tick` 上；两侧联调时把一侧的 `to_*` 喂给另一侧，不需要 GPU、线程与窗口。
 
-内存存档同样是异步的：`tick` 结束时按提交顺序执行本 tick 的请求，完成事件入队，下一次 `tick` 交付。于是测试里「提交 → `tick` 一次 → 断言没有结果 → 再 `tick` 一次 → 收到完成事件」与真实后端一致，也可以注入「配额不足」与「不可用」的完成事件来测 main 的错误路径。
+内存存档同样是异步的：`tick` 结束时按提交顺序执行本 tick 的请求，完成事件入队，下一次 `tick` 交付。于是测试里「提交 → `tick` 一次 → 断言没有结果 → 再 `tick` 一次 → 收到完成事件」与真实后端一致。执行与可见性始终严格按提交顺序（同一 tick 内先 `Write` 后 `Read` 必须读到新值）；`set_completion_order(Reverse)` 只把「后端通知完成」的顺序倒过来，用来验证按 `OpId` 缓冲、按提交序交付的完成队列：空后端必须复用与真实后端同一段队列逻辑，不得在空后端另写一条直接按提交序放过的路径，否则乱序用例会退化成空断言。
+
+虚拟时钟是空后端唯一的时间来源：`frame` 与 `tick` 都把最近一次 `set_clock` 的 `time`/`dt` 填进 `FrameCtx`/`MainCtx`，`tick` 不自行累加时间，也不读系统时钟；`time` 是自启动起的秒数，`dt` 是墙钟差。原样传递，不钳制、不取整、不拒绝 `dt = 0`、负值、极大值与 `NaN`/`Inf`，钳制与暂停仍由宿主（这里是测试）处理。`tick_index` 从 0 开始、每次 `tick` 加一（`frame` 不计），`StorageTraceEntry.tick` 用它；断言只看相对关系，不依赖绝对起点。`Headless::new` 的初始时钟为 `(0.0, 0.0)`。
+
+内存存档的读写：`get` 区分 `Some(&[])` 与 `None`，`entries` 与 `Storage::list` 同序；每个 `Headless` 一份独立存档，`new` 时为空，不跨实例共享、不落盘。`inject` 立即改内存存档，按字节拷贝、不产生完成事件、不进 trace，只为在读档前摆好初始状态；它绕过「请求 + 完成事件」但仍在 `Storage` 的键规则内，非法键返回 `InvalidKey`，且只能在 tick 之间（含首 tick 之前）调用（此时本 tick 的请求已执行完，不会改写已生成的完成事件）。
+
+存档故障只改请求的完成结果，不改提交校验：`fail_next_storage` 只作用于下一个被接受的请求；`fail_storage` 按 `kind` 与 `key_prefix` 匹配、按提交顺序逐个消费、不限次数，直到 `clear_storage_faults()`。请求仍被接受、`OpId` 仍分配、完成仍恰一次且仍在提交的下一 tick。失败保持事务性：`Write` 失败不改旧值与不产生半写，`Remove` 失败不删键，`Read`/`List` 失败不回退到旧值或空列表；清除故障后同一请求必须能成功。错误按变体比较，不比较 `Io(String)` 的文本。
+
+`storage_trace` 记录每个请求的阶段：`Submitted`、`Completed`（tick 末执行，`Reverse` 时同 tick 内倒序）、`Delivered`（下一次 tick 开始交付）、`Discarded`（退出丢弃）。`Delivered` 恰好一次、晚于 `Submitted`、且顺序等于提交顺序。`tick` 返回 `Exit` 时，本 tick 已提交的写与删除照常执行并落盘，但完成事件不交付、一律记 `Discarded`；内存后端在 tick 末同步执行，所以不存在「尚未执行」的请求，「未完成」表现为完成事件未交付、读/列表结果消失。退出后只允许只读查询（`storage()`、`storage_trace()`、`frames()`、`to_*`、`clock()`），不再调用 `tick`/`frame`。长跑测试用 `take_storage_trace()` 取走并清空日志，避免无界增长。
+
+这些钩子与产品的 `Platform`/`MainLoop`/`Storage`、`FrameCtx`/`MainCtx`、消息与存档协议、tick 时序完全隔离：它们只在 `#[cfg(feature = "headless")]` 下编译，真实后端仍用单调时钟与真实存储，产品路径不因空后端而多出分支，也不引入 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`。集成测试使用的具体接口与语义见 `doc/integration-test.md` 的 lib 小节，两处冲突时以那边的测试要求与本文的产品语义中更严格者为准，并在实现时收口。
 
 ## 不变量与测试
 
@@ -797,14 +861,14 @@ impl Headless {
 - **IME**：组合串与光标下标正确；关闭后不再发 `Event::Text` 与 `Event::Ime`；候选窗位置随 `caret`。
 - **音频**：只在 render 侧；`push` 记账正确（返回写入帧数，不越界）；欠载静音；暂停与静音后端不阻塞；音频线程不回调、不碰 render 状态。
 - **存档**：只在 main 侧；键规则；进程内单键原子；请求按提交顺序（全局 FIFO）执行；main 结束前除 Exit 丢弃的未完成 Read/List 与已产生未交付的完成事件外，每个被接受的请求恰好一个完成事件、`OpId` 不复用不混淆；完成不早于提交的下一 tick；往返一致；`write` 提交后即可复用调用方的缓冲区；配额与不可用错误经完成事件可恢复；退出后已提交的写与删除不丢；原生正常退出时不留临时文件（崩溃除外）。
-- **空后端**：能跑 render 的一帧与 main 的一 tick，两侧消息可以手动串联；`Draw` 与消息列表快照稳定；可注入事件与存档故障（配额、不可用）。
+- **空后端**：能跑 render 的一帧与 main 的一 tick，两侧消息可以手动串联；`Draw` 与消息列表快照稳定；时间与 `dt` 完全由 `set_clock` 注入、不读系统时钟；内存存档可字节级读写并注入损坏档；可注入定向存档故障（配额、不可用、IO）；完成、交付与丢弃的顺序可观察，且复用产品同一条完成队列；退出后写与删除已落盘、未交付的完成事件被丢弃；全部钩子只在 `headless` 特性下。
 - **不 panic**：非法参数在 debug 断言，release 返回错误或忽略；绘制失败不 panic。
 - **线程**：render 的公开调用都在窗口线程，main 的都在自己的 worker 线程；音频线程只碰环形缓冲；存档 I/O 线程只碰自己的队列与文件，完成结果经队列回 main；两侧之间只有消息字节。
 - **web 绑定**：Rust 不触 DOM / Worker API；TS 无游戏逻辑、不解释消息；所有导出/导入都以 `inst` 显式传递，Rust 无全局/线程局部实例；两侧各经 `js_attach` 交指针、各自的 `destroy` 释放；TS→Rust 的字符串/字节经 `alloc`/`free` 或调用期暂存区，Rust→TS 的指针只在调用期有效；不要求 SharedArrayBuffer；消息经 `postMessage` 转移；IndexedDB 字节往返（不经 base64）；Read 用 `has_value` 区分 `None` 与空值；存档按 `op` 乱序完成、按提交顺序交付，配额错误映射；上下文丢失与恢复；内存增长后重建视图。
 - **性能**：draw 数与顶点量在预算内；staging 复用，稳态无堆分配（render 侧）；不因每帧创建纹理而增长；存档的搬运不阻塞 render 的帧。
 - **单窗口、单上下文**：一个 `Platform` 对应一个窗口与一个 GPU 上下文；一个进程只有一个 `MainLoop`。
 
-测试手段：空后端跑 render 的 UI 场景并比对 `Draw` 列表，跑 main 的状态机并比对消息；原生的开窗冒烟（画一帧、人工看）；web 端用浏览器手工或端到端脚本验证输入、IME、音频、存档（含异步完成与配额拒绝）、resize、上下文丢失（`WEBGL_lose_context`）与两侧消息往返；音频记账与存档往返（多步 `tick` + 完成事件）用空后端单测；文字用空后端做断行、对齐、省略号、缺字、光标矩形与命中测试的单测，以及字形 `Draw` 列表快照；固定 `Draw` 列表在原生与 web 上截图比对，颜色误差允许 ≤1 LSB。
+测试手段：空后端跑 render 的 UI 场景并比对 `Draw` 列表，跑 main 的状态机并比对消息；main 的时间、存档字节、故障与完成顺序用空后端的虚拟时钟与内存存档钩子验证；原生的开窗冒烟（画一帧、人工看）；web 端用浏览器手工或端到端脚本验证输入、IME、音频、存档（含异步完成与配额拒绝）、resize、上下文丢失（`WEBGL_lose_context`）与两侧消息往返；音频记账与存档往返（多步 `tick` + 完成事件）用空后端单测；文字用空后端做断行、对齐、省略号、缺字、光标矩形与命中测试的单测，以及字形 `Draw` 列表快照；固定 `Draw` 列表在原生与 web 上截图比对，颜色误差允许 ≤1 LSB。
 
 ## 扩展点
 
