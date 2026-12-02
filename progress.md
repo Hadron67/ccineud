@@ -62,6 +62,14 @@ cargo clippy -p ccineud-core --all-targets
 - 测试：配置随 blob 往返、外来配置/坏摘要/坏版本/截断拒绝、`set_config` 的可调项与不可调项、规范化编码、编辑门禁；`cargo test -p ccineud-core` 全绿。
 - 文档：`doc/ccineud-main.md`、`doc/ccineud-core.md`、`doc/integration-test.md` 同步改为「配置由 `World` 持有、随 `StateBlob` 存档、`set_solver_config` 只改运行时可调项」，并删除 `SessionConfig` 段与设置里的「默认仿真配置」。
 
+**2026-12-03（存档 io 泛型化）**：存档编解码不再自带 `Reader`/`Writer` 结构体，改为对 `ccineud_util::io` 的 `Read`/`Write` trait 泛型，字节布局与 `FORMAT_VERSION = 2` 不变：
+
+- `ccineud-util` 新增 `io` 模块：`Read`/`Write`（各带关联错误类型 `Err`，`std::io` 类型由 blanket impl 覆盖，`read` 重试 `Interrupted`）与 `read_u8`…`read_f64`、`read_bool`、`read_bytes`、`read_vec`、`at_end`、`read_to_end`、`write_*` 等小端 helper，全部是普通函数、按 `&mut R`/`&mut W` 借用。
+- `archive.rs` 的 `encode_*`/`decode_*` 改为 `fn …<W: Write + ?Sized>(…, w: &mut W)` / `<R: Read + ?Sized>(…, r: &mut R)`，函数体直接 `write_x()?` / `read_x()?`；新增私有 `CodeOrIoError<E> { Code(Code), IoError(E) }` 与 `From` 实现把 io 失败统一映射到新增诊断码 `MalformedState`（追加在 `Code` 末尾，discriminant 48），语义解码错误仍是 `StateEncodingUnsupported`（截断按 io 失败处理）。
+- 新增对外入口 `World::export_state_to(&mut W)`、`World::import_state_from(&mut R)`、`World::restore_from(&mut R)`；`export_state`/`import_state`/`restore` 内部走它们，行为不变。`restore_from` 先把整段读入内存（blob 要解码两遍）。
+- 顺带把输入长度驱动的 `Vec::with_capacity` 改为按实际读到的数据增长（`read_vec`/`Vec::new`），坏 blob 的 `u32::MAX` 计数不再直接触发大块分配。
+- 测试：`export_state_to` 与 `export_state().as_bytes()` 逐字节一致、`restore_from(Cursor)` 续跑一致、读写中途失败与截断都返回 `MalformedState`；`cargo test -p ccineud-core -p ccineud-util` 全绿，`wasm32-unknown-unknown` 可编译。
+
 ## 停止点摘要（2026-11-29，第二轮）
 
 **主链路已完成且大网可用**：`ccineud-core` 从网表/编辑到编译、数值求解、界面 Newton、

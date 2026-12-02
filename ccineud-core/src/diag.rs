@@ -132,6 +132,10 @@ pub enum Code {
     ElementContractViolation = 46,
     /// `World::set_config` tried to change a construction-time field.
     ConfigImmutable = 47,
+    /// The archive could not be read from or written to its byte source/sink.
+    ///
+    /// Covers every I/O failure, including a truncated blob.
+    MalformedState = 48,
 }
 
 impl Code {
@@ -187,6 +191,7 @@ impl Code {
             WaveformTooLong => "waveform_too_long",
             ElementContractViolation => "element_contract_violation",
             ConfigImmutable => "config_immutable",
+            MalformedState => "malformed_state",
         }
     }
 }
@@ -251,6 +256,7 @@ impl Code {
             45 => Code::WaveformTooLong,
             46 => Code::ElementContractViolation,
             47 => Code::ConfigImmutable,
+            48 => Code::MalformedState,
             _ => return None,
         })
     }
@@ -349,14 +355,15 @@ mod tests {
     fn code_discriminants_round_trip() {
         // The archive encodes codes by discriminant, so the forward and inverse
         // conversions must agree and the discriminants must stay stable.
-        for value in 0..=47u16 {
+        for value in 0..=48u16 {
             let code = Code::from_u16(value).unwrap_or_else(|| panic!("code {value} missing"));
             assert_eq!(code.as_u16(), value);
             assert!(!code.as_str().is_empty());
         }
-        assert_eq!(Code::from_u16(48), None);
+        assert_eq!(Code::from_u16(49), None);
         assert_eq!(Code::ElementContractViolation.as_u16(), 46);
         assert_eq!(Code::ConfigImmutable.as_u16(), 47);
+        assert_eq!(Code::MalformedState.as_u16(), 48);
         assert_eq!(Severity::Warning as u8, 1);
     }
 }

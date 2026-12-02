@@ -6,7 +6,9 @@
 //! * [`Id<T>`]: a typed slot handle, a plain `u32` index tagged with `T`;
 //! * [`Slab<T>`]: a slot arena with a free list that owns the objects the
 //!   handles index, plus its [`Entry`] type for invariant checks and
-//!   (de)serialisation.
+//!   (de)serialisation;
+//! * [`io`]: little-endian byte codecs and the [`io::Read`] / [`io::Write`]
+//!   traits they are generic over.
 //!
 //! Handles carry no generation counter: deleting an object and inserting a new
 //! one may reuse its slot, so an old handle can silently address the new
@@ -16,6 +18,7 @@
 #![warn(missing_debug_implementations)]
 
 mod id;
+pub mod io;
 mod slab;
 
 pub use id::Id;
