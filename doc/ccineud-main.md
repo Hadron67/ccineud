@@ -1,6 +1,6 @@
 # ccineud-main 架构文档
 
-本文是游戏逻辑 crate `ccineud-main` 的架构文档，同时也包含 `ccineud-common`（消息与注册表数据结构、内容包）需要定义的结构。渲染与交互见 `doc/ccineud-render.md`；计算核心见 `doc/ccineud-core.md`；底层库（主循环、消息、存档）见 `doc/ccineud-lib.md`；crate 级分工与依赖方向见 `doc/implementations.md`，冲突时以后者为准。
+本文是游戏逻辑 crate `ccineud-main` 的架构文档，同时也包含 `ccineud-common`（消息与注册表数据结构、内容包）需要定义的结构。渲染与交互见 `doc/ccineud-render.md`；计算核心见 `doc/ccineud-core.md`；底层库（主循环、消息、存档）见 `doc/ccineud-lib.md`；集成测试方案与 test harness 见 `doc/integration-test.md`；crate 级分工与依赖方向见 `doc/implementations.md`，冲突时以后者为准。
 
 本文是初稿：接口形状、职责边界与消息结构按此确定，实现时补出的细节记到进度文档。文中的具体数值（杆塔档距、布置风格参数、限额的细分）是首版标定值，调整它们不改变本文的结构。
 
@@ -1500,6 +1500,8 @@ ccineud-main/
 - **资源**：单 tick 消息处理与仿真在预算内（仿真刻子预算 6 ms）；竞技场无泄漏；`ObjId` 单调递增且一个编号只对应一个逻辑对象；撤销栈有上限。引擎不设容量常量，但计划编译、符号三角化、图层求值都必须是线性或近线性的，不能因为一个巨大维度预分配定长表。
 
 测试手段：注册表用「构造 → 校验 → 哈希稳定」的纯单测；装配用「原型 + 手写黄金网表」对照与「整体 vs 增量」对照；内容边界用一条端到端用例（只改内容包加原型/材质/符号）；仿真语义用「固定小世界 + 固定操作序列」的逐位重放；存档用往返与损坏注入；消息用编解码 fuzz 与「两端对接」的空实现；与 `features.md` 的验收场景对照做一条端到端脚本（建站 → 架线 → 送电 → 存档 → 读档）。
+
+上述手段的 test harness 架构、测试夹具、不变量 oracle、全部游戏操作对应的用例编号与执行策略见 [integration-test.md](integration-test.md)；本文只规定必须守住的不变量，不重复展开用例。
 
 ## 与其它 crate 的接口要求
 

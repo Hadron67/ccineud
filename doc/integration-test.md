@@ -1,0 +1,1534 @@
+# ccineud 集成测试方案与 test harness 架构
+
+本文定义 `ccineud-main` 的集成测试方案：test harness 的分层与接口、测试夹具与 oracle、确定性与故障注入手段、全部游戏操作对应的测试用例清单、端到端验收场景、执行与 CI 策略、以及对其它 crate 的测试钩子要求。
+
+语义冲突时以 [`ccineud-main.md`](ccineud-main.md) 为准，crate 级分工以 [`implementations.md`](implementations.md) 为准；本文只规定「怎么测」，不改变被测定语义。文中 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息名、错误码、`GameWorld`、`Binding`、`UnitKey`、`PartKey`、`NodeKey` 等均沿用 main 文档的定义。
+
+本文共给出 438 条具体用例（`IT-*` 431 条、`E2E-*` 7 条）与 21 条通用负例/后置模板，覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息与会话状态。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
+
+## 定位与范围
+
+### 测什么
+
+集成测试验证的是**跨模块契约**，不是单个函数的实现细节：
+
+| 层 | 被测对象 | 驱动方式 | 主要断言来源 |
+|:--|:--|:--|:--|
+| L0 单元 | 各 crate 内模块 | 直接调用 | 模块内部状态（各 crate 自己的 `#[cfg(test)]`） |
+| **L1 main 内部集成** | `GameWorld` + `WorldModel` + `Assembler` + `Simulator` + `Session` | main 的 testkit 入口 | 模型快照、绑定表报告、core 状态、装配等价检查 |
+| **L2 协议集成** | `MainHandler` + `ccineud-common` 协议 + `ccineud-lib` 主循环 | `Headless` + 假渲染端 | 收发的消息、镜像、显示表、快照、存档字节 |
+| **L3 双端契约** | main 与 render 共用的 proto/registry 线格式 | 用 render 共用的、不含 `content` 的解码路径解码 main 消息 | 解码成功、字段、`RegistryMeta` 表现子集 |
+| **L4 验收** | 完整游戏会话 | L2 harness 跑脚本 | 电压/频率/负载率/统计/告警/存档续跑 |
+
+集成测试**不**验证：
+
+- core 的数值正确性（由 `ccineud-core` 自己的回归与解析解对照负责，见 [`ccineud-core.md`](ccineud-core.md)）；
+- render 的像素、布局、命中测试与输入解释（由 render 自己的测试与空后端 `Draw` 列表快照负责，见 [`ccineud-render.md`](ccineud-render.md)）；
+- lib 的窗口、GPU、音频与真实文件系统（由 lib 的空后端与平台冒烟负责）。
+
+render 本地的纯界面动作（相机、选择、面板、LOD、悬停）不产生协议消息，不属于本文的用例；它们与 main 的**边界**（哪些动作发哪条消息）由「操作覆盖矩阵」核对。
+
+### 与 main 文档不变量章节的关系
+
+[`ccineud-main.md`](ccineud-main.md) 的「不变量与测试」列出 22 条架构不变量。本文为每条不变量指定可执行载体：
+
+| 不变量组 | 本文载体 |
+|:--|:--|
+| 领域边界、内容边界、原语边界 | `IT-BND`、`IT-REG-012`、`IT-REG-018` |
+| 注册表确定性、内容哈希 | `IT-REG-001/002/013` |
+| 确定性、句柄与 `ObjId` | `IT-DET`、`IT-UNDO-007/010`、`IT-SAVE-013` |
+| 端口与网络、地节点 | `IT-WIRE`、`IT-ASM-010/011` |
+| 线路几何、多相线路组 | `IT-LINE`、`IT-GEO` |
+| 地图生成 | `IT-MAP`、`IT-REG-015/016` |
+| 装配、绑定表、增量等价 | `IT-ASM`、`IT-BIND` |
+| 开关、时间、负荷注入 | `IT-OPS` |
+| 显示表、告警、统计 | `IT-SCENE`、`IT-ALARM` |
+| 编辑、撤销 | `IT-PLACE`..`IT-CLIP`、`IT-UNDO` |
+| 存档 | `IT-SAVE` |
+| 消息 | `IT-PROTO`、`IT-SESS` |
+| 资源与预算 | `IT-PERF`、`IT-ROBUST` |
+
+## 测试目标与门禁
+
+### 量化目标
+
+| 目标 | 指标 | 门禁 |
+|:--|:--|:--|
+| 操作覆盖 | 「操作覆盖矩阵」中每个 `CmdOp`/`RuntimeOp`/`SessionCmd`/消息至少一条正例、一条负例 | 100%，缺项即失败 |
+| 不变量覆盖 | 「断言与不变量 oracle」每条 `INV-*` 至少被一个用例显式断言 | 100% |
+| 错误路径 | 每个稳定错误码至少一条用例触发 | 100% |
+| 确定性 | 同一脚本两次运行的归一化轨迹逐位相同 | 每个用例组至少一条 |
+| 存档 | 每个世界夹具 `save→load→save` 字节相同；读档续跑与原地续跑逐位相同 | 全夹具 |
+| 装配等价 | 增量维护结果与整体重装逐项相同 | 每个随机编辑序列 |
+| 无 panic | fuzz 解码、畸形消息、极端命令不 panic | 全部 |
+| 预算 | 目标规模下单 tick ≤ 8 ms、仿真子预算 ≤ 6 ms（release，参考机） | nightly，记录数值 |
+
+### 通过标准
+
+一个用例只有同时满足下列条件才算通过：
+
+1. 命令/操作的 `Ack` 与请求号一一对应，结果码符合期望；
+2. 出站消息的版本、序号、表-快照配对满足「断言与不变量 oracle」的 `INV-PROTO-*`；
+3. 「断言与不变量 oracle」的 `INV-*` 全量检查通过；
+4. 用例声明的模型、电气、显示、告警、存档后置条件全部命中；
+5. 同一用例重复运行两次（或按「确定性与重放测试」重放）得到相同归一化轨迹；
+6. 测试进程内没有未捕获 panic、没有断言外的日志/Warning（`ContentError`、`FrequencyUpdateSkipped` 等预期警告需在用例里显式登记）。
+
+## Harness 总体架构
+
+### 组成与依赖
+
+```mermaid
+flowchart TB
+    subgraph suites["测试套件（ccineud-testkit/tests/*.rs）"]
+        it1["it_edit / it_line / it_ops / it_save ..."]
+        e2e["e2e_acceptance / e2e_three_phase ..."]
+        fuzz["it_random / it_perf"]
+    end
+    subgraph kit["ccineud-testkit（dev-only 库）"]
+        driver["Harness 驱动<br/>虚拟时钟 · tick · 消息泵"]
+        peer["Peer 假渲染端<br/>编解码 · 镜像 · 待确认对账"]
+        store["MemStorage 适配<br/>字节注入 · 故障注入"]
+        fixture["Fixture 内容夹具<br/>baseline / minimal / extended / stress / invalid"]
+        scenario["Scenario 场景构造器<br/>世界/站/元件/线路/杆塔 DSL"]
+        oracle["Oracle 不变量检查<br/>模型 · 装配 · 表 · 协议"]
+        trace["Trace 轨迹与摘要<br/>golden · 确定性重放"]
+        rng["确定性 RNG<br/>随机编辑序列 + 前缀收缩"]
+    end
+    subgraph sut["被测系统"]
+        main["ccineud-main<br/>MainHandler + GameWorld"]
+        common["ccineud-common<br/>proto + registry + content"]
+        core["ccineud-core<br/>World + restore/export"]
+        lib["ccineud-lib<br/>Headless + Storage"]
+    end
+    it1 --> driver
+    e2e --> driver
+    fuzz --> rng
+    fuzz --> driver
+    driver --> peer
+    driver --> store
+    driver --> fixture
+    driver --> scenario
+    driver --> oracle
+    driver --> trace
+    driver --> lib
+    peer --> common
+    fixture --> common
+    scenario --> common
+    driver --> main
+    main --> common
+    main --> core
+    main --> lib
+```
+
+- `ccineud-testkit` 是 **workspace 成员、`publish = false` 的 dev-only crate**，不被任何产品 crate 依赖；产品依赖方向不变。
+- 依赖：`ccineud-main`（启用 `testkit` feature）、`ccineud-common`（启用 `content`）、`ccineud-core`、`ccineud-util`、`ccineud-lib`（启用 `headless`）。不使用第三方测试框架与随机库；断言用 `std`，RNG 自写。
+- harness 本身不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`；夹具与镜像用拥有所有权的 `Vec`/`BTreeMap` 和下标引用。
+
+### 两条驱动路径
+
+| 路径 | 入口 | 用途 | 何时用 |
+|:--|:--|:--|:--|
+| **`Harness`（协议路径）** | `Headless::tick(MainHandler)` | 全部 L2/L4 用例：命令、消息、会话状态机、存档请求、告警、显示表 | 默认；也是验收脚本的唯一入口 |
+| **`Sim`（直连路径）** | main testkit 的 `GameWorld` 入口 | L1 用例：装配等价、绑定表、内部计数、极端规模、强制求解失败 | 需要看协议之外的内部状态时 |
+
+两条路径共用 `Fixture`、`Scenario`、`Oracle` 与 `Trace`。**同一语义必须只在一个层次断言一次**：能用协议断言的不下沉到 `Sim`；`Sim` 只用于协议看不到的东西（装配等价、绑定所有权、topo epoch、计划缓存大小）。
+
+不把真实 `ccineud-render` 拉进集成测试的原因：
+
+- render 需要窗口、GPU 上下文与帧循环，测试会变成平台冒烟，且结果不可逐位比较；
+- main 与 render 的契约是 `ccineud-common` 的消息，用同一个编解码器构造/解析就能覆盖字段、版本与顺序，不需要绘制；
+- 假渲染端可以主动构造畸形消息、跳号与重同步，真实 render 不会产生这些输入；
+- 需要验证真实 render 的镜像与绘制时，另设浏览器/原生端到端冒烟（不属于本文门禁）。
+
+### `Harness` 生命周期
+
+```rust
+pub struct Harness {
+    fixture: Fixture,          // 注册表不可变，整个测试期间借用
+    headless: Headless,        // 虚拟时钟 + 内存存档 + 消息队列
+    main: Main,                // ccineud-main 的 MainHandler 实现
+    clock: VirtualClock,
+    peer: Peer,                // 假渲染端：编码入站、解码出站、维护镜像
+    req: u32,                  // 命令批请求号，从 1 开始
+    trace: Trace,
+}
+
+impl Harness {
+    pub fn new(fixture: Fixture) -> Harness;
+    pub fn new_with_id_base(fixture: Fixture, id_base: u64) -> Harness;  // 测试用编号起点
+    pub fn boot(&mut self) -> BootInfo;                    // Welcome / RegistryMeta / Menu
+    pub fn new_world(&mut self, spec: &NewWorldSpec);
+    pub fn cmd(&mut self, cmds: &[CmdOp]) -> AckView;      // 一批命令，一条 Cmd 消息
+    pub fn ops(&mut self, ops: &[RuntimeOp]) -> AckView;   // 一批运行操作，一条 Ops 消息
+    pub fn tick(&mut self);                                // dt = 1/60 s
+    pub fn tick_dt(&mut self, dt: f64);                    // 指定墙钟差
+    pub fn tick_until(&mut self, pred: impl Fn(&Mirror) -> bool, max_ticks: u32);
+    pub fn run_wall(&mut self, secs: f64);                 // 按当前 dt 推进墙钟
+    pub fn run_sim(&mut self, sim_secs: f64);              // 推进到 `sim_time` 增长指定值
+    pub fn terrain(&mut self, chunks: &[ChunkKey]) -> Vec<TerrainChunk>;
+    pub fn history(&mut self, range: HistoryRange) -> History;
+    pub fn save(&mut self, slot: SaveSlot) -> SaveResultView;
+    pub fn load(&mut self, slot: SaveSlot) -> LoadResultView;
+    pub fn list_saves(&mut self) -> Vec<EntryInfo>;
+    pub fn delete_save(&mut self, slot: SaveSlot);
+    pub fn save_ui(&mut self, blob: &[u8]);
+    pub fn resync(&mut self);
+    pub fn quit(&mut self) -> bool;                        // 返回 main 是否 Exit
+    pub fn peer(&self) -> &Peer;
+    pub fn debug(&self) -> DebugSummary;                   // testkit feature 钩子
+    pub fn assert_invariants(&self);
+}
+```
+
+约定：
+
+- 一次 `cmd` 调用 = 一条 `Cmd { req, ops }` 消息 = 一个 tick 内的一个命令批；内部循环 `tick` 直到收到对应 `Ack`（上限 16 tick，超时即失败），并收齐同一 `step` 投递的 `WorldDelta`/`Table`/`Snapshot`：以「收到答案后再连续两个 tick 无新消息」为静止条件，兼容「表/快照在下一 step 才发」的实现。这样用例不需要手写 tick 次数，也天然覆盖「消息在下一 tick 才可见」。
+- `cmd` 返回的 `AckView` 同时携带该批触发的 `WorldDelta`、`Table`、`Snapshot`（若有），用例直接断言，不必再翻消息日志；需要断言「失败批没有新表」时用 `AckView.table == None`。
+- `tick` 的语义与 lib 一致：入站消息在 tick 开始取定，出站消息在 tick 末投递。**测试不得在一个 tick 内看到本 tick 发出的消息**；harness 的 `tick_until` 会把「消息延迟」断言成不变量，防止把同步语义写错。
+- `new_world` 先 `SessionCmd::NewWorld`，再等 `WorldFull + Table + Snapshot`；`boot` 先 `Ready`，再等 `Welcome + RegistryMeta + SessionState::Menu`。缺失任一条消息即失败。
+- `run_sim` 是唯一允许「按仿真时间推进」的入口：它按 `SimStatus.speed` 换算墙钟并 tick，同时断言 `sim_time` 的步进是 0.1 s 的整数倍、暂停时不前进。
+
+### `Peer` 假渲染端
+
+`Peer` 不是「随便发消息的客户端」，它是一个**检查型对端**：入站消息由 testkit 用 `ccineud-common` 的编码器生成，出站消息用 `ccineud-common` 的解码器解码，并在解码前后验证协议不变量。
+
+```rust
+pub struct Peer {
+    mirror: Mirror,                       // 对象、表、快照、告警、统计、日志、会话
+    out_seq: u32,                         // 发往 main 的 seq
+    in_seq: u32,                          // 收到的 main seq（必须连续）
+    pending: Pending,                     // 已发未 Ack 的命令批/操作批
+    acks: BTreeMap<u32, AckRecord>,
+    protocol: ProtocolLog,
+}
+
+impl Peer {
+    pub fn send(&mut self, msg: RenderMsg);          // 编码后交给 harness
+    pub fn ingest(&mut self, bytes: &[u8]);          // 解码 + 校验 + 更新镜像
+    pub fn mirror(&self) -> &Mirror;
+    pub fn object(&self, id: ObjId) -> Option<&ObjView>;
+    pub fn rows(&self, subject: SubjectRef) -> &[SceneRow];
+    pub fn value(&self, subject: SubjectRef, metric: MetricId) -> Option<f32>;
+    pub fn assert_no_pending(&self);                 // 每个请求都有 Ack
+}
+```
+
+`Mirror` 的职责与 render 的「世界镜像」一致，但断言更严：
+
+- `WorldFull` 整体替换，并重建 `ObjId → ObjView` 索引；`WorldDelta` 只接受 `version == 当前 + 1` 的增量，逐条应用 `Add/Update/Remove`（`Update` 整对象替换）；
+- `Table` 按 `table_version` 整体替换并重建 `Subject → 行区间`；
+- `Snapshot` 断言 `values.len() == 表行数`、`table_version == 当前表版本`、所有值 finite；
+- `SessionState`、`SimStatus`、`Alarms`、`Stats`、`Log`、`Objectives`、`Storage`、`RestoreUi` 各维护一份可查询视图；
+- 收到未知 `ObjKind`/`ProtoId`/`MetricId` 立即失败（不是跳过），对应 main 文档的「解析失败即拒绝」；
+- 记录每个出站消息的 `(tick, kind, seq)`，供 `Trace` 与「先 delta 后 table」「先 table 后 snapshot」断言使用。
+
+镜像不是权威状态：用例可以先断言消息，再用 `debug()` 断言模型。两者不一致就是失败（这条本身是 `INV-PROTO-11`）。
+
+### 虚拟时钟与 tick 预算
+
+`VirtualClock` 是确定性的唯一时间来源：
+
+```rust
+pub struct VirtualClock { wall: f64, dt: f64, tick: u64, sim_origin: f64 }
+```
+
+- 默认 `dt = 1.0 / 60.0`，每次 `tick` 精确加这个值；`tick_dt` 用于测试大 dt（标签页恢复、卡顿）、零 dt、负 dt（lib 未钳制时的防御路径）。
+- harness 通过 lib 的 `Headless` 注入 `time`/`dt`，不读系统时钟。**若 `Headless` 当前不暴露时间注入，这是对 lib 的硬要求**（见「对其它 crate 的测试钩子要求」的 lib 小节），不能用 `std::thread::sleep` 绕过。
+- 时间断言：一次仿真刻恰为 0.1 s；1× 流速约 10 刻/墙钟秒；暂停时 `sim_time` 不变；失败步不计入；高流速下快照仍按墙钟 10 Hz。
+- 预算断言只记录、不在默认 CI 卡死：`DebugSummary` 暴露每 tick 的消息数、仿真刻数、耗时（release 下用 `Instant` 采样，仅 perf 用例外层比较），默认测试只断言「不超 512 刻」「不超 256 次注入刷新」「8 ms 预算」的配置上限与计数，不按机器绝对时间判定。
+
+### `Sim` 直连路径
+
+`Sim` 绕过消息，直接持有 `GameWorld`，用于测试协议不可见的性质：
+
+```rust
+pub struct Sim<'a> { game: GameWorld, registry: &'a Fixture, tick: u64 }
+impl<'a> Sim<'a> {
+    pub fn new(fixture: &'a Fixture, spec: &WorldSpec) -> Sim<'a>;
+    pub fn apply(&mut self, cmds: &[CmdOp]) -> EditReportView;   // 直接走编辑入口
+    pub fn advance(&mut self, sim_secs: f64) -> SimSummary;
+    pub fn assembly(&self) -> AssemblySummary;                   // 见「对其它 crate 的测试钩子要求」的 main 小节
+    pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence; // 整体重装 vs 当前增量
+    pub fn model(&self) -> ModelView;                            // 归一化只读视图
+    pub fn force_solver_failure(&mut self);
+    pub fn set_sim_config(&mut self, patch: SimConfigPatch);
+}
+```
+
+`Sim` 的参数构造、`GameWorld` 访问与 `rebuild_and_compare` 都来自 main 的 `testkit` feature（「对其它 crate 的测试钩子要求」的 main 小节）。`Sim` 不做消息编解码，因此**不能**用来验证 `Ack`/`Table`/`Snapshot`/协议版本；那些必须走 `Harness`。
+
+## Harness 组件详设
+
+### `Fixture`：注册表与内容夹具
+
+```rust
+pub struct Fixture {
+    pub name: &'static str,
+    pub registry: Registry,        // 不可变
+    pub meta: RegistryMeta,        // render 表现子集，供 Peer 解码用
+}
+```
+
+| 夹具 | 内容 | 用途 |
+|:--|:--|:--|
+| `baseline()` | `ccineud-common::content::build()` 的完整首版内容 | 绝大多数用例；与真实内容一致 |
+| `minimal()` | 1 个站址原型、1 个元件原型、1 个线路原型、1 个地图物、1 材质、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
+| `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新材质 + 新装饰 + 新符号 + 新度量/规则 | 内容边界验收：只改内容，main/render 零改动 |
+| `stress()` | `baseline` + 高维原型（64 相、128 固定端口、64 挂点、16 内部网络） | 无容量上限、线性展开、计划缓存 |
+| `invalid(rule)` | 对 12 条启动校验各造一份违规注册表 | `IT-REG` 负例；每份只违反一条，便于定位 |
+| `alternate_thresholds()` | `baseline` + 改过的电压/频率/负载阈值表 | 告警规则数据驱动 |
+
+- `Fixture` 每次构造都调用 `Registry::validate` 并要求哈希稳定；`minimal`/`invalid` 用 `ccineud-common` 的**构造器 API**直接搭数据，不经过 `content::build()` 的校验（main 的启动校验才是被测对象）。
+- 夹具按值传给 `Harness`（内部持有所有权），测试之间没有共享可变状态；`baseline` 的构造如果测下来太慢，允许用 `std::sync::OnceLock<Fixture>` 缓存**不可变**结果，但不得在测试间共享可变引用。
+- 每个夹具记录 `content` 哈希与 `schema`，`IT-REG-001` 断言同一份内容两次构造哈希相同、`ProtoId` 顺序相同。
+
+### `Scenario`：世界构造 DSL
+
+`Scenario` 把「用户动作序列」写成可读的 Rust 构建器，所有方法都返回 `ObjId`，内部只发协议命令：
+
+```rust
+let mut s = Scenario::new(&mut h);
+let gen_site = s.site("gen", "element.site.gen", tiles(10, 10, 8, 8));
+let bus = s.element(gen_site, "element.bus", preset("220kV"), dims(&[3]), params(...));
+let brk = s.element(gen_site, "element.breaker", preset("220kV"), dims(&[3]), params(...));
+s.wire(bus, 0, brk, 0);                      // 按端口序号接线
+s.wire_tap(bus, 0, brk, 1);
+let line = s.line(gen_site, load_site, "line.overhead", "LGJ-240", route(&[waypoint(...)]));
+s.state(brk, "closed", true);
+s.tick_until_ack();
+```
+
+约定：
+
+- 每个构造方法展开成**一条** `CmdOp`（`site`/`element` 是 `Place`，`wire` 是 `AddWire`，`line` 是 `DrawLine`，`state` 是 `SetState`），并立即断言 `Ack` 成功；失败时打印命令原文与错误码，便于定位。
+- 需要测「一条命令失败」时不用 `Scenario`，直接调 `Harness::cmd` 拿 `AckView`。
+- 提供标准世界夹具（也是验收场景的积木）：
+  - `empty(fixture, map)`：只有地形的空世界；
+  - `island(fixture)`：1 台发电机 + 母线 + 负荷 + 接地网，单站可解；
+  - `two_site_line(fixture)`：两站一条 220 kV 单导线，含两端隔离开关/断路器/母线；
+  - `three_phase_feeder(fixture)`：发电站 → 三绕组变 → 10 kV 三回馈线 → 3 个台区，含 3 相线路组与居民楼；
+  - `double_circuit_tower(fixture)`：一座塔、6 个挂点、两组三相挂同一塔（两端元件不同）；
+  - `scale(fixture, sites, elements, loads)`：目标规模世界（默认 200 站 / 3000 元件 / 2000 负荷）；
+  - `save_corpus(fixture)`：一组状态（空、建好、运行中、暂停、求解失败、撤销栈非空、含塔/线路组/子框/地图改动），供存档往返遍历；另有一份「损坏/不合法档」语料（含 `CoreInvalid` 时保存失败的期望），供读档失败遍历。
+
+### `MemStorage` 与存档字节访问
+
+`Headless` 自带内存存档；harness 需要四件事，全部通过 lib 的 headless 扩展取得（「对其它 crate 的测试钩子要求」的 lib 小节）：
+
+1. `storage().get(key) -> Option<&[u8]>`：读出 `to_bytes` 的原始字节，用于字节级比较与损坏注入；
+2. `storage_mut().inject(key, bytes)`：在 `Load` 之前塞入任意字节（含损坏档）；
+3. `fail_next(err) / fail_op(op, err)`：让下一个或指定存档请求以 `Quota`/`Unavailable`/`Io` 完成；
+4. `set_clock(time, dt)`：虚拟时钟。
+
+存档用例的固定节奏（与真实后端一致）：
+
+```
+save():  send StorageCmd::Save → tick()（提交，无结果）→ tick()（收到 StorageResult）
+load():  inject 字节 → send StorageCmd::Load → tick() → tick()（收到 LoadResult + WorldFull/Table/Snapshot）
+```
+
+`Harness::save`/`load` 把这些 tick 封装起来，同时断言「完成事件不早于提交的下一 tick」「每个请求恰好一个完成事件」「完成顺序等于提交顺序」。
+
+### `Trace`：轨迹、归一化与 golden
+
+```rust
+pub struct Trace { events: Vec<Ev>, digest: u64 }
+pub enum Ev {
+    Msg { tick: u64, dir: Dir, kind: MsgKind, seq: u32 },
+    Ack { tick: u64, req: u32, ok: bool, cmd_index: u32 },
+    Delta { tick: u64, version: u64, ops: Vec<OpSummary> },
+    Table { tick: u64, version: u64, rows: u32 },
+    Snapshot { tick: u64, table: u64, len: u32, digest: u64 },
+    Debug { tick: u64, summary: DebugSummary },
+    Alarm { tick: u64, add: u16, update: u16, del: u16 },
+}
+```
+
+- 归一化：`ObjId` 按**首次出现顺序**映射成 `#1,#2,…`；`Table`/`Snapshot` 的数值按 `f32::to_bits` 参与摘要（不做浮点文本化）；容器遍历一律升序，不依赖哈希。
+- `Trace::digest()` 用 FNV-1a 累计；`Trace::dump()` 输出逐行文本，供 golden 文件与失败 diff。
+- golden 文件放在 `ccineud-testkit/tests/golden/<case>.txt`，默认比较；`UPDATE_GOLDEN=1` 时重写，且更新必须在 review 中单独可见。
+- golden 只用于**小世界**（`minimal` + 1–2 个元件）与协议形状；大世界用摘要与不变量，不存逐帧 golden，避免测试脆弱。
+
+### `Rng` 与随机编辑序列测试
+
+不引入 `proptest`/`rand`，自写 splitmix64：
+
+```rust
+pub struct Rng(u64);
+impl Rng {
+    pub fn next_u64(&mut self) -> u64;
+    pub fn below(&mut self, n: u32) -> u32;
+    pub fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T;
+}
+```
+
+随机序列测试（`IT-RAND`）的流程：
+
+1. 从 `Scenario` 建一个通过 `INV-*` 的初始世界；
+2. 生成 `N` 个「合法形状」的操作：从当前镜像里任选仍存在的对象，按角色挑可用 `CmdOp`，参数在 schema 范围内随机取值，偶尔故意越界；
+3. 每步之后跑 oracle；每 8 步跑一次 `Sim::rebuild_and_compare`（装配等价）；
+4. 记录这些操作，失败时用「前缀减半 + 单步最小化」收缩到最小复现序列并打印成 `Scenario` 代码；
+5. 同一 seed 在两条独立 `Harness` 上重放，轨迹摘要相同。
+
+随机测试默认跑固定 seed 集（例如 `0..64`，每个 200 步），CI 全跑；另有一个 `#[ignore]` 的长跑（`0..4096`，每 1000 步），nightly 执行。**不使用系统随机**，种子写进用例名与失败信息。
+
+## 断言与不变量 oracle
+
+`Oracle` 在**每个 tick 之后**、每次命令批之后、每次读档之后运行；开销大的检查（整体重装对照、全量绑定校验）只在用例显式调用时跑。
+
+### 模型不变量（`INV-MODEL-*`）
+
+| 编号 | 断言 |
+|:--|:--|
+| `INV-MODEL-01` | 每个占用槽位的 `ObjId` 唯一；一个 `ObjId` 只对应一个逻辑对象 |
+| `INV-MODEL-02` | `next_obj` 大于本实例发出过的任何 `ObjId`；删除/撤销不使其回退 |
+| `INV-MODEL-03` | `objects` 反查表与竞技场双向一致：`ObjId → ObjSlot → 槽位.obj` 闭合 |
+| `INV-MODEL-04` | 引用全部有效：`Site.elements` 的元件 `site == 本站`、`Element.site` 指向的站存在、`Line.from/to` 存在、`Line.route` 里的 `Tower` 是 `site = None` 的元件且挂点下标在界内 |
+| `INV-MODEL-05` | `Pin.owner` 指向存在的元件/线路；`Wire.a/b` 是存在的引脚且不相同；`Bundle.members` 的句柄类型与成员标记一致；`SubBox.site` 存在 |
+| `INV-MODEL-06` | 角色结构：`Site` 有 `tiles`/`frame`；站内元件有 `site`；站外结构 `site = None`、`Placement.diagram = None`、无端口/抽头/原语；`Line.ports.len() == 2`；`Prop` 无端口 |
+| `INV-MODEL-07` | `model.version` 单调；一批有模型改动时恰好 +1；纯运行操作/暂停/流速不改版本 |
+| `INV-MODEL-08` | 每站至多一个 `grounding` 标签的元件；抽头只挂在 `Proto.taps` 声明的内部网络上；挂点只出现在站外结构上 |
+| `INV-MODEL-09` | 地图 `ChunkEdit` 的材质存在、装饰下标在生成数组范围内；地块覆盖不产生世界对象 |
+| `INV-MODEL-10` | 删除对象后，模型里不再有指向它的句柄（墓碑除外）；撤销只经墓碑恢复 |
+| `INV-MODEL-11` | 每个站/线路组的 `ObjId` 在删除后到撤销前解析失败，撤销后仍是同一编号 |
+
+### 装配与绑定不变量（`INV-ASM-*`）
+
+| 编号 | 断言 |
+|:--|:--|
+| `INV-ASM-01` | 绑定表覆盖每个站址与每个线路组各一条 `UnitBinding`（允许空）；不重复 |
+| `INV-ASM-02` | 每个 `NodeKey`/`PartKey` 的句柄在界内且槽位占用、类型正确 |
+| `INV-ASM-03` | 每个节点的所有权唯一（站接地网/线路端等价类归落点站，线路组不拥有节点） |
+| `INV-ASM-04` | 每个线路组单位恰有 3 个 `PartKey`（0 串联互感、1/2 端电容网络），键 = 组内最小 `LineId`；成员按 `LineId` 升序 |
+| `INV-ASM-05` | 每个部件的每个端子指向存在的节点或 `None`；`n=1` 且端引脚无导线时允许 `None` |
+| `INV-ASM-06` | 地节点唯一、`is_prefered_reference`；每站一个合成站接地网节点；含内部网络或站接地网的等价类必建节点，单引脚无内部网络不建 |
+| `INV-ASM-07` | 装配顺序确定：地 → 站址升序 → 站内网络/元件/原语 → 线路组按键升序；同一模型两次整体装配逐字节相同 |
+| `INV-ASM-08` | 增量维护结果与 `assemble(&WorldModel, &Registry)` 整体重装逐项一致（`Sim::rebuild_and_compare`） |
+| `INV-ASM-09` | 不生成 `Dynamic`、不生成 `R = 0` 支路；生成的原语只属于 core 内置变体 |
+| `INV-ASM-10` | 线路组矩阵对称正定；`n` 端口网络端子数 = `2n`，电容网络 `n+1` 且参考端接同一个地节点 |
+| `INV-ASM-11` | 站外结构不产生 core 节点/元件；挂点不产生引脚、节点或装配对象 |
+| `INV-ASM-12` | `compact` 后全部句柄经 `Remap` 重写、绑定校验通过、状态逐位保留 |
+
+### 会话与仿真不变量（`INV-SIM-*`）
+
+| 编号 | 断言 |
+|:--|:--|
+| `INV-SIM-01` | 仿真刻恒 0.1 s；`sim_time` 是 0.1 的整数倍（浮点按容差） |
+| `INV-SIM-02` | 暂停时 `sim_time` 不变；暂停期间的编辑、开关、参数、存档全部生效 |
+| `INV-SIM-03` | 求解失败时时间停住、`solver = Failed`、不静默推进；编辑成功后自动重试一次并可能恢复 |
+| `INV-SIM-04` | `finish_edits` 被拒时 `solver = CoreInvalid`；本 tick 推进 0 刻；`to_bytes` 返回 `EditsPending`；修复后恢复 |
+| `INV-SIM-05` | 每 tick 至多 512 刻；仿真子预算 6 ms；注入刷新每 tick 至多 256 次且轮转覆盖 |
+| `INV-SIM-06` | 快照按墙钟 10 Hz，与流速无关；结构提交成功后立即补一发 |
+| `INV-SIM-07` | 统计每 1 s 墙钟一发；历史每 10 刻（1 s 仿真）一个样本；环形缓冲按容量覆盖 |
+| `INV-SIM-08` | 状态变化只产生数值级失效；开关任意分合都不产生结构错误；数值突变后请求 0.5 s 隐式欧拉窗口 |
+| `INV-SIM-09` | 负荷注入写 `Complex(Const(re), Const(im))`，符号正确；`abs(U) < 0.05 U_N` 时冻结并告警 |
+| `INV-SIM-10` | 编辑先于推进：同一 tick 内先提交编辑再推进；`finish_edits` 是唯一提交点 |
+
+### 显示与告警不变量（`INV-SCENE-*`）
+
+| 编号 | 断言 |
+|:--|:--|
+| `INV-SCENE-01` | 行集合 = 原型度量 × 实例 + 端口通用度量 + 站址/系统汇总；行顺序确定（主体编号、度量编号升序） |
+| `INV-SCENE-02` | 快照长度 = 表行数；`table_version` 配对；值全 finite，无意义写 0 |
+| `INV-SCENE-03` | 结构变化且 `finish_edits` 成功后表版本 +1；失败时保留旧表，失效行取 0，模型增量照发 |
+| `INV-SCENE-04` | 表中主体可用 `ObjId` 解析；撤销恢复的同一对象行继续有效；读档后按新编号重建 |
+| `INV-SCENE-05` | 告警 id = `hash(code, 主体集合)`，条件持续时不抖动；消失即删；级别取主体最高级 |
+| `INV-SCENE-06` | 阈值来自注册表：0.4 kV +7%/−10%、10 kV ±7%、35/110/220/500 kV ±10%；频率 49.8–50.2 Hz；负载率 80/100% |
+| `INV-SCENE-07` | 未取电按站址聚合，不逐栋发告警；聚合计数与逐对象求和一致 |
+| `INV-SCENE-08` | `Snapshot` 里交流量是 RMS（峰值 /√2），功率 `½Re(UI*)`；线路电流取所属组端口 $k$ 且按规范方向 |
+
+### 协议与会话不变量（`INV-PROTO-*`）
+
+| 编号 | 断言 |
+|:--|:--|
+| `INV-PROTO-01` | 每方向 `seq` 从 1 单调 +1；跳变触发 `RequestResync` |
+| `INV-PROTO-02` | `WorldDelta.version == 当前 + 1`；`WorldFull` 可任意重置；过期增量被拒 |
+| `INV-PROTO-03` | `Table` 先于依赖它的 `Snapshot`；模型增量可先于新表，此时旧表继续服务 |
+| `INV-PROTO-04` | 每个 `Cmd`/`Ops` 批恰好一个 `Ack`；失败带 `cmd_index` 与稳定错误码；`Ack` 中的新建对象与增量一致 |
+| `INV-PROTO-05` | 消息编解码往返逐字节一致；非法帧不 panic、不部分应用 |
+| `INV-PROTO-06` | 会话状态机的合法迁移与非法迁移（见 main 文档 stateDiagram） |
+| `INV-PROTO-07` | `Welcome`/`RegistryMeta` 只在连接后一次；`Fatal` 后不再发命令 |
+| `INV-PROTO-08` | `ObjId` 在消息里永不复用；同号必指同一逻辑对象；读档后按固定顺序重新发号 |
+| `INV-PROTO-09` | `RegistryMeta` 只含表现子集；render 侧类型可独立解码，不依赖 `content` feature |
+| `INV-PROTO-10` | 消息大小在预算内（`WorldFull` 随规模线性、`Delta` 数百 B–数 KB、`Snapshot` 行数 × 4 B） |
+| `INV-PROTO-11` | 镜像与 `DebugSummary`/模型视图一致：对象集合、版本、`next_obj`、表行集合逐项相同；不一致即失败 |
+
+### 存档与存储不变量（`INV-SAVE-*`）
+
+| 编号 | 断言 |
+|:--|:--|
+| `INV-SAVE-01` | `to_bytes → from_bytes → to_bytes` 字节相同（同一状态、同一注册表、无编辑无推进） |
+| `INV-SAVE-02` | 往返后模型、core 世界、绑定表、会话持久字段、UI blob 逐位一致；运行期字段重置 |
+| `INV-SAVE-03` | 头部 magic/version/proto/schema/content/digest 任一不符整体拒绝，当前世界不动 |
+| `INV-SAVE-04` | 绑定表校验：句柄、单位覆盖、组键/成员数/部件、`world_version` 任一不符整档失败 |
+| `INV-SAVE-05` | 读档后 `next_obj = id_base + 读入对象数`；旧 `ObjId` 不会命中新对象；撤销栈清空 |
+| `INV-SAVE-06` | 每次写入/读取恰好一个完成事件；FIFO；退出时已提交的写不丢、未完成的读/列表丢弃 |
+| `INV-SAVE-07` | 单键写入进程内原子：只读到旧值或新值；`list` 按字节序升序 |
+| `INV-SAVE-08` | 自动存档只在「无待提交编辑且非 `CoreInvalid`」的 tick 触发；失败只记日志 |
+
+## 确定性与重放测试
+
+### 三条确定性通道
+
+1. **同实例重复**：同一 `Harness` 上把同一脚本跑两遍（中间 `new_world` 重置），轨迹摘要相同。
+2. **跨实例**：两个独立 `Harness`（`new_with_id_base(.., 0)` 与 `new_with_id_base(.., 10000)`）跑同一脚本，归一化轨迹相同、最终 `save` 字节相同（`ObjId` 不进存档）。
+3. **存档续跑**：A 世界跑脚本一半 → 存档 → 读档 → 继续；B 世界原地继续。两者的后续快照序列逐位相同（`sim_time` 对齐、`ObjId` 归一化）。
+
+### 确定性用例
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-DET-001` | `minimal` 夹具建两站一线路，执行 100 条混合命令后重复重置重跑 | 两次 `Trace::digest()` 相同 |
+| `IT-DET-002` | 同一脚本在两个 `Harness`（`ObjId` 基数 0/10000）上运行 | 归一化轨迹相同；`to_bytes` 相同 |
+| `IT-DET-003` | 运行中存档，读档续跑 300 tick 对比原地续跑 | `Snapshot` 摘要逐位相同 |
+| `IT-DET-004` | 同一模型连续两次整体装配 | 网表逐字节相同 |
+| `IT-DET-005` | 同一模型「整体装配」与「逐站/逐线路组增量维护」 | 按 `NodeKey`/`PartKey` 归属与端子连接逐项相同（不比较槽位下标） |
+| `IT-DET-006` | 随机编辑序列固定 64 个 seed，每 seed 200 步 | 每步 oracle 通过；最终模型/表/存档一致 |
+| `IT-DET-007` | 计划展开：同一 `(ProtoId, dims)` 编译两次、不同实例各一次 | 程序与部件编号逐项相同 |
+| `IT-DET-008` | 地图生成：同一 `(preset, seed, chunk)` 在 main 与 render 侧 `mapgen` 各求一次 | 地块与装饰数组逐项相同 |
+| `IT-DET-009` | 线路几何：main 与 render 侧 `line_geometry` 各求一次 | 端点、折线、长度、骨架逐项相同 |
+| `IT-DET-010` | 高流速 600× 下连续 10 s 墙钟 | 快照仍 10 Hz；`sim_time` 与 `achieved_speed` 一致；无 NaN |
+| `IT-DET-011` | 录制完整会话的命令/操作流，在全新实例上重放 | 每步 `Ack` 与轨迹摘要相同；最终存档字节相同 |
+
+### 重放与回放
+
+命令与操作流本身就是回放输入（main 文档「扩展点」）。harness 提供 `ReplayFile`：记录 `(tick, req, msg)`，重放时忽略 `tick` 只按顺序重发，并在每步核对 `Ack`。用例 `IT-DET-011` 断言「录制 → 重放 → 轨迹相同」。回放文件不进存档、不参与产品协议，只是测试/工具格式。
+
+## 故障注入
+
+### 注入点
+
+| 类别 | 注入手段 | 用例 |
+|:--|:--|:--|
+| 传输 | 丢帧、重排、重复、截断、改 `seq`、改 `kind`、超长 payload | `IT-PROTO-005/013/017`、`IT-ROBUST-*` |
+| 存储 | `Quota`/`Unavailable`/`Io`；`inject` 损坏档；缺失键；空字节 | `IT-SAVE-029`、`IT-STOR-007` |
+| 注册表 | schema/content 不符；`invalid` 夹具；`RegistryMeta` 截断 | `IT-REG-*`、`IT-SESS-009/010` |
+| core | `max_iter`/`atol` 极端值强制失败；测试内容造 `CoreInvalid`；篡改 `core_state` | `IT-OPS-015/016`、`IT-SAVE-014` |
+| 时钟 | `dt = 0`、极大 `dt`、负 `dt`、长时间不 tick 后一次大 `dt` | `IT-OPS-010`、`IT-ROBUST-*` |
+| 规模 | 一次 tick 灌 10k 消息、10k 命令、64 相元件 | `IT-PERF-*`、`IT-ROBUST-*` |
+
+### 损坏档的构造
+
+`SaveCorruptor` 按 main 文档的字节流顺序定位每一段：
+
+```
+magic | version | proto | schema | content
+| WorldModel | Session | SimConfig | Binding | core_len + core_state
+| ui_len + ui_blob | digest
+```
+
+提供：
+
+```rust
+pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
+                   BadMagic, BadVersion(u32), BadProto(u32), BadSchema(u16),
+                   BadContent(u64), BadDigest, BadCoreLen, BadUiLen,
+                   TamperBinding(BindingField), TamperObjId... }
+```
+
+用例要求：**每一个段至少一次单字节翻转**都被拒绝；拒绝后 `Harness` 的当前世界摘要不变（事务性），会话状态不变，随后一次合法 `Load` 仍成功。
+
+### 失败语义的断言
+
+- 命令批：失败即停，已应用不回滚；`Ack { cmd_index, code }`；增量如实反映已应用部分；撤销栈只记已应用命令。
+- `finish_edits` 失败：`CoreInvalid`；旧表保留；失效行取 0；`Snapshot` 仍用旧 `table_version`；存档失败 `EditsPending`；修复后表重建。
+- 求解失败：`Failed`；时间停；诊断→错误告警；编辑成功后自动重试一次；恢复或继续失败。
+- 读档失败：旧世界字节摘要、会话状态、`ObjId` 计数器都不变。
+- 存档失败：不写坏档；已存在旧档保持可读。
+
+## 用例组织、命名与通用模板
+
+### 编号与文件
+
+| 前缀 | 主题 | 目录 |
+|:--|:--|:--|
+| `IT-SESS` | 会话、握手、状态机、重同步 | `tests/it_session.rs` |
+| `IT-REG` | 注册表、校验、哈希、内容夹具 | `tests/it_registry.rs` |
+| `IT-MAP` | 地形、地图编辑、生成确定性 | `tests/it_map.rs` |
+| `IT-PLACE` | 放置（站址/元件/站外结构/地图物） | `tests/it_place_remove.rs` |
+| `IT-REMOVE` | 删除与级联 | `tests/it_place_remove.rs` |
+| `IT-MOVE` | 移动、旋转、站框、地块 | `tests/it_move.rs` |
+| `IT-ATTR` | 改名、参数、布局、子框 | `tests/it_attr.rs` |
+| `IT-WIRE` | 端口、抽头、导线、网络、接地 | `tests/it_wire.rs` |
+| `IT-LINE` | 线路、杆塔、路由、多相线路组 | `tests/it_line.rs` |
+| `IT-GEO` | `line_geometry`/`mapgen` 与 render 共源 | `tests/it_geo.rs` |
+| `IT-BUNDLE` | 显示分组、台区子框 | `tests/it_bundle.rs` |
+| `IT-CLIP` | 复制、粘贴、剪贴板 | `tests/it_clipboard.rs` |
+| `IT-UNDO` | 撤销/重做与墓碑 | `tests/it_undo.rs` |
+| `IT-OPS` | 运行操作、时钟、注入、失败恢复 | `tests/it_ops.rs` |
+| `IT-ASM` | 装配、增量等价、黄金网表 | `tests/it_assembly.rs` |
+| `IT-BIND` | 绑定表校验与所有权 | `tests/it_assembly.rs` |
+| `IT-SCENE` | 显示表、快照、度量 | `tests/it_scene.rs` |
+| `IT-ALARM` | 告警、诊断、日志、统计、目标 | `tests/it_alarm.rs` |
+| `IT-PROTO` | 消息编解码、版本、重同步 | `tests/it_proto.rs` |
+| `IT-SAVE` | 存档往返、损坏、槽位、设置 | `tests/it_save.rs` |
+| `IT-STOR` | 存储请求完成、FIFO、退出冲刷 | `tests/it_storage.rs` |
+| `IT-PERF` | 规模、预算、泄漏、compact | `tests/it_perf.rs`（`#[ignore]` 长跑） |
+| `IT-ROBUST` | 极端输入、不 panic、fuzz | `tests/it_robust.rs` |
+| `IT-RAND` | 随机编辑序列 | `tests/it_random.rs` |
+| `IT-BND` | crate 依赖边界、无禁用特性 | `tests/it_boundary.rs` |
+| `E2E-*` | 验收场景 | `tests/e2e_*.rs` |
+
+测试函数名：`it_line_012_reversed_members_join_group`——编号在前、短英文描述在后；一个用例函数只对应本文一行。允许一个测试函数驱动多组参数（例如所有 `ParamType`），但失败信息必须打印当前参数。
+
+### 通用负例模板 `NEG`
+
+所有接受对象的命令都必须过一遍下面这组负例，本文后续用例表只列**特有**负例，不重复这 14 条：
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `NEG-01` | 引用从未分配过的 `ObjId`（0、`u64::MAX`、本实例未用号） | `Ack` 失败，错误码 `UnknownObject`，`cmd_index` 正确 |
+| `NEG-02` | 类型不符：拿站址编号当元件、拿元件当线路、拿引脚当对象等 | `UnknownObject` 或角色错误码；不 panic、不误用 |
+| `NEG-03` | 引用上一会话/读档前的旧 `ObjId` | `UnknownObject`；不会命中新对象 |
+| `NEG-04` | 指向已删除对象的编号（撤销窗口内） | `UnknownObject`；撤销恢复后可再用 |
+| `NEG-05` | `params` 条数不等于 schema、类型不符、越界、步长不符、NaN/Inf、枚举 tag 越界、表行越界、文本超长 | 对应参数错误码；对象不创建/不改 |
+| `NEG-06` | `rot` 不是 0/90/180/270 | 错误码；状态不变 |
+| `NEG-07` | 坐标为 `i32::MIN/MAX`、宽高为 0/负、矩形溢出 | 错误码或饱和规则（以 main 校验为准）；不 panic |
+| `NEG-08` | 同一批 10 000 条命令 | 在预算内逐条处理；失败即停；不改语义 |
+| `NEG-09` | 重复发完全相同的命令 | 第二次按正常校验结果处理（允许创建第二个对象或按角色拒绝），不得静默去重 |
+| `NEG-10` | 会话在 `Menu`/`Boot`/`Fatal` 时发编辑命令 | 拒绝并保持原状态；`Fatal` 后不再响应 |
+| `NEG-11` | 未知 `ProtoId`/`preset`/`ConductorType`/`MaterialId`/`MetricId` | 拒绝；不猜测、不默认 0 |
+| `NEG-12` | 批内前一条命令删除了后一条要引用的对象 | 后一条失败；已应用部分保留；`cmd_index` 指向后一条 |
+| `NEG-13` | 同一批内对同一对象做两次互斥操作（删除两次、改两次） | 第一次生效，第二次按已删除/已更新语义失败或生效（按 main 规则），结果确定 |
+| `NEG-14` | 命令引用的对象在批内被前一条命令移动后，后一条仍用旧坐标/旧引用 | 按当前模型状态校验；不 read-ahead |
+
+### 通用后置模板 `POST`
+
+每条成功的编辑命令都断言：
+
+| ID | 期望 |
+|:--|:--|
+| `POST-01` | 恰好一个 `Ack`，`req` 匹配；成功结果 |
+| `POST-02` | `model.version + 1`；`WorldDelta` 版本连续、只含本批改动；新增对象带 `ObjRef` |
+| `POST-03` | 模型不变量 `INV-MODEL-*` 全过 |
+| `POST-04` | 若结构变化且 `finish_edits` 成功：`Table` 新版本、`Snapshot` 在下一 tick 前补发；否则表版本不变 |
+| `POST-05` | 若命令可撤销：撤销栈 +1（粒度为一条命令），墓碑覆盖全部触及对象 |
+| `POST-06` | 镜像与 `DebugSummary` 一致（对象数、版本、`next_obj`） |
+| `POST-07` | 同一命令重放在另一实例上得到相同模型（`ObjId` 归一化） |
+
+### 通用运行操作后置 `POST-OP`
+
+- 每个 `Ops` 批恰好一个 `Ack`；状态写入模型/仿真，`model.version` **不**变；
+- 不进撤销栈；
+- 数值变化后下一 tick 的快照反映新值；开关类操作会请求隐式欧拉窗口；
+- 失败只影响该条操作，`Ack` 带索引与错误码，前面的操作保留。
+
+## 用例清单（一）：会话、注册表、地图
+
+### 会话与生命周期 `IT-SESS`
+
+前置：`baseline` 夹具，空存档。
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-SESS-001` | 启动握手：首 tick 发 `Welcome`，`Ready` 后发 `RegistryMeta`，进入 `Menu` | 字段齐全（协议版本、schema/content、会话号、构建号）；`RegistryMeta` 可被 render 子集类型解码；默认世界（江湾、空地、暂停）已建好，`WorldFull/Table` 存在 |
+| `IT-SESS-002` | `Ready` 之前渲染发 `Cmd`/`Ops` | 拒绝（错误码）；会话保持 `Boot`；不 panic |
+| `IT-SESS-003` | 重复 `Ready` | 按幂等处理或回 `Fatal`，二者择一并固定；不得重建世界/重发 `Welcome` |
+| `IT-SESS-004` | `NewWorld` 覆盖两张地图 × 三种开局 × `load_level` 边界（0.5、1.0、2.0）× `start_of_day`（0、21600、86399） | 每次成功进入 `Running`；`WorldFull + Table + Snapshot`；种子电网/示例电网对象数与内容声明一致 |
+| `IT-SESS-005` | `NewWorld` 参数非法：地图/开局未知、`load_level` 越界、`start_of_day` 越界或 NaN | 拒绝并保持当前世界；不进入 `Running`；当前世界摘要不变 |
+| `IT-SESS-006` | `NewWorld` 在 `Running` 中执行 | 整体替换世界；旧 `ObjId` 全部失效（后续命令 `UnknownObject`）；新 `ObjId` 从当前 `next_obj` 继续，不复用 |
+| `IT-SESS-007` | `BackToMenu`：运行中、暂停中、失败中、`CoreInvalid` 中 | 进入 `Menu`；世界不再推进；命令被拒；世界是否保留按实现固定并在 main 文档补记（测试按该语义断言） |
+| `IT-SESS-008` | `Quit` / `Exit`：正常、存档中、`CoreInvalid` | main 返回 `Exit`；已提交的写完成、未完成的读/列表丢弃；渲染收到退出通知；之后无 tick |
+| `IT-SESS-009` | 协议版本不符 | `Fatal`；渲染进入错误页；`Peer` 断言此后不再发命令 |
+| `IT-SESS-010` | 注册表 schema 不符 / content 不符 | `Fatal`；错误码区分两者；不进入 `Menu` |
+| `IT-SESS-011` | 状态机合法迁移：`Running ↔ Paused`、`Running → Failed → Running`、`Running → CoreInvalid → Running` | `SessionState` 逐次正确；原因字段正确 |
+| `IT-SESS-012` | 非法迁移：`Boot → Running`、`Menu → Paused`、`Fatal → Running` | 拒绝或忽略；状态不变；无副作用 |
+| `IT-SESS-013` | `RequestResync`（运行中、暂停中、`CoreInvalid` 中） | 回 `WorldFull + Table + 立即 Snapshot`；镜像整体替换后与 `DebugSummary` 一致；编辑解冻 |
+| `IT-SESS-014` | 序号跳变（注入 `seq + 2`） | 渲染侧协议检查失败并 `RequestResync`；main 回应全量；会话不崩 |
+| `IT-SESS-015`（长跑） | 连续 100 000 tick（含暂停/恢复/流速切换） | 无泄漏、`sim_time` 无漂移、告警/历史/统计缓冲有界、`u32` 请求号回绕规则明确 |
+| `IT-SESS-016` | 同一 tick 收到 `NewWorld` 与 `Cmd` | 按消息顺序处理；命令作用于新世界或失败，结果确定；不串世界 |
+| `IT-SESS-017` | 退出时仍有未完成的 `Load` | 读结果丢弃；不产生完成事件；已提交的写落盘 |
+| `IT-SESS-018` | 长会话中连续 `RequestResync` 100 次 | 每次都一致；无状态泄漏；无消息风暴（有节流或幂等） |
+| `IT-SESS-019` | 长操作：新建大世界、读档、整体重建 | 发 `Busy`（阶段：生成世界/装配/读档 + 进度）；进度单调、结束清除；期间不阻塞已排队的消息；完成后 `SessionState` 正确 |
+
+### 注册表与内容 `IT-REG`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-REG-001` | `baseline` 构造两次、校验、比较哈希 | 两次 `content` 相同；`ProtoId` 分配顺序相同；`by_key` 一致 |
+| `IT-REG-002` | main 文档「校验、哈希与版本」的 12 条启动校验逐条用 `invalid(rule)` | 每条都 `Fatal` 且错误定位到该条；不进入菜单；不 panic |
+| `IT-REG-003` | 原型排序：键乱序输入 | 按稳定键排序后 `ProtoId` 稠密；同一内容不同构造顺序得到同序 |
+| `IT-REG-004` | 线路原型约束：`ports` 非 2、含 `Fixed`、有 `build`/`taps`/`ground_net`/`dims`/`route_ports` | 逐条拒绝（校验第 11 条） |
+| `IT-REG-005` | 挂点约束：站内原型声明挂点、挂点键重复、位置表达式引用状态/维度、站外结构 0 挂点 | 逐条拒绝（校验第 9 条） |
+| `IT-REG-006` | 型号数据表：`r0/x0/c0` 为负、两者同时为 0、`k_x/k_c` 为负或 ≥1、列缺失 | 逐条拒绝（校验第 11 条） |
+| `IT-REG-007` | 接地网：两个原型同时声明同站接地语义、`ground_net` 不存在 | 拒绝（校验第 10 条） |
+| `IT-REG-008` | 地图预设：图层依赖成环、材质/装饰原型不存在、`PropRule.proto` 非 `Prop` 角色 | 逐条拒绝（校验第 8 条） |
+| `IT-REG-009` | 符号：多边形不闭合、颜色引用不存在、`owner` 不存在/不匹配、变体引用不存在状态槽 | 逐条拒绝（校验第 6 条） |
+| `IT-REG-010` | 全部原型 × 预设 × 维度组合编译计划 | 无 `ContentError`；计划缓存的键覆盖全部组合 |
+| `IT-REG-011` | 同一 `(ProtoId, dims)` 编译两次 | 程序、部件编号、端子数逐项相同 |
+| `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新材质/装饰/符号/度量 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
+| `IT-REG-013` | `RegistryMeta` 编解码：用 render 子集类型 + 无 `content` feature 的解码器 | 成功；不含构建计划/表达式程序/矩阵规格/媒体数据；含地图预设、图层、挂点描述 |
+| `IT-REG-014` | 存档的 content/schema 与当前注册表不符 | 读档整体拒绝并指出不符项；世界不动 |
+| `IT-REG-015` | 地图生成确定性：`(preset, seed, chunk)` 两次、负坐标块、跨块边界 | 地块数组与装饰数组逐项相同；装饰不可编辑、不进存档 |
+| `IT-REG-016` | `line_geometry` 黄金值：端点裁剪、`from == to`、首节点在足迹内、线段全在足迹内、`Waypoint`/`Tower` 混排、旋转 90/180/270 | 与手算值一致（容差 1e-9）；拒绝规则返回诊断 |
+| `IT-REG-017` | 计划缓存：重复 `(ProtoId,dims)` 不新增；不同 dims 各一条；内容哈希变化后旧缓存失效 | 缓存条目数与组合数一致；哈希变化触发 `ContentError` 拒绝旧档 |
+| `IT-REG-018` | `stress` 夹具：64 相、128 端口、64 挂点、16 内部网络 | 计划展开与装配线性完成（时间上限宽松，只防二次方）；无容量常量截断 |
+| `IT-REG-019` | 单位/小数位/标签/文本键完整性 | 每条度量引用的单位存在；每个规则 `text_key` 存在；未知标签引用被校验拒绝 |
+| `IT-REG-020` | 表达式程序：类型正确、引用存在、无环；栈式程序求值与 AST 参考求值一致 | 随机表达式 1000 例结果一致（容差 1e-12） |
+
+### 地图与地块 `IT-MAP`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-MAP-001` | `TerrainRequest` 单块/多块/重复块 | 每块恰好一条 `Terrain`（请求号、`ChunkKey`、32×32 LOD0、装饰数组）；顺序确定 |
+| `IT-MAP-002` | 负坐标块、远离原点块、`i32::MIN/MAX` 块键 | 正常生成；不 panic；不溢出 |
+| `IT-MAP-003` | 同一块连续请求两次 | 内容相同；缓存命中；不重复生成 |
+| `IT-MAP-004` | `SetMapEdit`：材质覆盖单块/多块、同一块多次 | 覆盖生效；`Terrain` 重发反映；撤销恢复上一覆盖集合 |
+| `IT-MAP-005` | `SetMapEdit` 删除装饰：合法下标、越界下标、重复删除 | 合法生效；越界拒绝；重复删除幂等或报错（固定一种） |
+| `IT-MAP-006` | 覆盖材质为水面/道路后放置站址 | 放置谓词按新材质拒绝/允许；不读生成原值 |
+| `IT-MAP-007` | `SetMapEdit` 的 `chunk` 与 `edit` 不匹配（编辑越出块内下标范围） | 拒绝；世界不变 |
+| `IT-MAP-008` | 地表修改与存档：改材质后存档读档 | 覆盖保留；生成装饰与 `removed` 集合保留；地图对象不混入 |
+| `IT-MAP-009` | 站址/元件占用与 `Free` 谓词 | 占用由模型派生（不进地形）；删除后地块可再放置 |
+| `IT-MAP-010` | 地形装饰不可选中/不可编辑 | 无命令可引用生成装饰；`EraseDecor` 只作用于生成数组 |
+
+## 用例清单（二）：编辑命令
+
+> 本节每条命令默认还要叠加 `NEG-01..14` 与 `POST-01..07`；只在有特有负例/后置时另列。
+
+### 放置 `IT-PLACE`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-PLACE-001` | 在可建设地块放置站址，四个旋转角 | 成功；`Site` 有 `tiles/frame/style/plan`；镜像出现；表出现站址汇总行 |
+| `IT-PLACE-002` | 在不可建设地块（水面/道路/保护区/坡度过大）放置站址 | 拒绝；错误码；不创建任何对象 |
+| `IT-PLACE-003` | 站址与既有站址/元件/地图物占地重叠 | 拒绝；占用由模型派生 |
+| `IT-PLACE-004` | 站址放在负坐标、远离原点、跨 chunk 边界 | 允许（地图无界）；chunk 覆盖完整；不越界 |
+| `IT-PLACE-005` | 站址 `style` 参数合法/越界/条数不符 | 合法成功；越界拒绝 |
+| `IT-PLACE-006` | 站址内元件超出地块，触发自动扩建 | 扩建并记一条信息告警；`plan` 重排；占地满足 |
+| `IT-PLACE-007` | 站内元件只给 `diagram` / 只给 `map` / 都给 / 都不给 | 前三种成功（按原型角色允许的组合）；都缺省按原型默认/拒绝（固定一种并写进 main 文档） |
+| `IT-PLACE-008` | 站内元件 `site = None` | 拒绝（有端口/原语的元件必须有站址） |
+| `IT-PLACE-009` | 站外结构（杆塔）`site = None` + `map` | 成功；无端口/抽头/引脚/电气原语；`route_ports` 数量与原型一致、几何由参数求值 |
+| `IT-PLACE-010` | 站外结构带 `diagram` 或带电气端口 | 拒绝 |
+| `IT-PLACE-011` | 元件放在不存在的站址、或同批前一条已删除的站址 | 拒绝；`cmd_index` 正确 |
+| `IT-PLACE-012` | 元件占地与站界/其他元件/道路重叠 | 按放置谓词拒绝；不部分创建 |
+| `IT-PLACE-013` | 预设索引非法、`dims` 条数不符、维度为 0、维度超大（如 64） | 条数不符/维度 0 拒绝；预设非法拒绝；超大维度成功且线性展开、不预分配巨大表；不 panic |
+| `IT-PLACE-014` | 每种 `ParamType` 的边界：实数 min/max/step、整数、布尔、枚举 tag、表行、文本 | 合法值成功；越界/类型错拒绝；`ParamSet` 顺序 = schema 顺序 |
+| `IT-PLACE-015` | `Place` 携带初始 `states`：合法、越界、类型错 | 合法成功；非法拒绝整条命令 |
+| `IT-PLACE-016` | 地图物 `Prop`：只有 `map`、带 `diagram`、参数边界 | 只有 `map` 成功；带 `diagram` 拒绝；不产生端口/表电气行 |
+| `IT-PLACE-017` | 每站第一个/第二个接地网元件 | 第一个成功；第二个拒绝；删除后可再放 |
+| `IT-PLACE-018` | `Place` 的 `proto` 是 `Role::Site` 却带 `site` 宿主；或 `Role::Element` 不带宿主 | 角色/宿主不匹配，拒绝；站址走「无宿主」路径（正例见 `IT-PLACE-001`） |
+| `IT-PLACE-019` | 未知 `ProtoId`/`preset` | 拒绝；不默认 0 |
+| `IT-PLACE-020` | 居民楼（load 元件）放在负荷区/厂站 | 允许；地图有建筑轮廓、单线图有自动位置；`load` 标签生效 |
+| `IT-PLACE-021` | 原型的 `rotate = false` 仍传 90° | 拒绝或忽略旋转（固定一种）；不产生不一致 |
+| `IT-PLACE-022` | n 导体母线（n = 1、3、64） | 每导体一个网络；无抽头时固定端口仍建节点；表行数 = n × 端口度量 |
+| `IT-PLACE-023` | `Ack.created` 与 `WorldDelta.Add` 一一对应 | 主对象（站址/元件/地图物）必在 `created` 中，且与增量一致；引脚/抽头是否列入按实现固定并记录 |
+| `IT-PLACE-024` | 连续放置 1000 个元件（一批/多批） | 在预算内；版本逐批 +1；表在成功批末重建一次（不是每对象一次） |
+| `IT-PLACE-025` | 撤销放置 | 对象与引脚/表行消失；`redo` 恢复同一 `ObjId` 与同一槽位（若空闲） |
+| `IT-PLACE-026` | 在 `Menu`/`Fatal` 状态 `Place` | 拒绝；不建对象 |
+| `IT-PLACE-027` | 空站址（无元件） | 允许；不产生电气节点；表只有站址汇总行 |
+
+### 删除与级联 `IT-REMOVE`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-REMOVE-001` | 删除站内元件 | 引脚/抽头/相关导线级联删除；`Site.elements` 移除；分组/子框成员移除；表行移除 |
+| `IT-REMOVE-002` | 删除被导线连到线路端的元件 | 导线删除；线路端变悬空；组可能拆分；无悬空引用 |
+| `IT-REMOVE-003` | 删除被线路引用的杆塔 | 所有引用它的 `route` 摘除该节点；`length_km` 重算；组重识别；塔对象删除 |
+| `IT-REMOVE-004` | 删除未被引用的杆塔 | 直接删除；其他对象不变 |
+| `IT-REMOVE-005` | 删除线路 | 线路端引脚删除；塔保留；组解散/成员减少；表行删除 |
+| `IT-REMOVE-006` | 删除线路组中 `LineId` 最小的成员 | 组键换成新最小成员；旧 `UnitBinding` 删除、新键写入；端口相序重排 |
+| `IT-REMOVE-007` | 删除含元件/线路/子框/导线的站址 | 按「删元件 → 删线路 → 删导线 → 删抽头 → 删站址」级联；跨站线路删除；杆塔保留 |
+| `IT-REMOVE-008` | 删除空站址 | 成功；地块释放；无电气变化 |
+| `IT-REMOVE-009` | 删除地图物 | 成功；地块释放；不触发装配 |
+| `IT-REMOVE-010` | 删除显示分组 | 只删分组；成员保留；装配与表不变 |
+| `IT-REMOVE-011` | 删除子框 | 成功；站址/元件不变 |
+| `IT-REMOVE-012` | 删除导线/抽头 | 节点合并重建；电压/电流下一 tick 反映；表行更新 |
+| `IT-REMOVE-013` | 删除最后一个接地网 | 站接地网节点仍存在但不连地；「无接地」告警出现 |
+| `IT-REMOVE-014` | 删除站内全部元件 | 站保留；`plan` 清空；站汇总行保留 |
+| `IT-REMOVE-015` | 删除座上的最后一个引用后自动立塔的塔 | 按普通对象删除；不自动连锁（自动立塔的清理是工具行为，不在 main） |
+| `IT-REMOVE-016` | 删除后撤销，引用恢复顺序随机 | 全部引用按墓碑映射写回；`ObjId` 相同；装配等价 |
+| `IT-REMOVE-017` | 一批删除 1000 个元件的站址 | 预算内；一次 `finish_edits`；增量只发一次 |
+| `IT-REMOVE-018` | 求解失败/`CoreInvalid` 时删除 | 模型照改；`CoreInvalid` 下仍保留编辑；修复后恢复；存档仍不可用直到修复 |
+| `IT-REMOVE-019` | 删除不存在的对象/已删除对象 | `UnknownObject`；无副作用 |
+| `IT-REMOVE-020` | 删除线路的杆塔节点（`SetLineRoute` 移除）与删除塔对象 | 前者只改路由（塔保留），后者删塔并改所有线路；两条路径结果一致 |
+
+### 移动、旋转与几何 `IT-MOVE`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-MOVE-001` | `MoveDiagram` 站内元件（单/多选） | 只改 `Placement.diagram`；引脚 `Pin.frame` 随元件平移/旋转（或按原型布局重算，固定一种）；不改电气 |
+| `IT-MOVE-002` | `MoveDiagram` 站址 | 只改 `frame.pos`（render 文档语义）；不影响 `tiles` 与装配 |
+| `IT-MOVE-003` | `MoveDiagram` 作用于线路/导线/地图物 | 拒绝（无单线图放置）；引脚若支持拖动见 `IT-WIRE-020` |
+| `IT-MOVE-004` | `MoveMap` 元件在地块内/跨地块 | 成功；占地谓词重查；与站界/其他元件重叠拒绝 |
+| `IT-MOVE-005` | `MoveMap` 站址（`MoveSite`） | 站与内容整体移动；与线路端点求交重算长度；未通过谓词/重叠拒绝 |
+| `IT-MOVE-006` | `MoveMap` 杆塔 | 引用线路的挂点世界坐标变化 → `length_km` 与矩阵重算；**拓扑不变**（`topo_epoch` 不前进，组键/成员不变） |
+| `IT-MOVE-007` | 旋转杆塔 90/180/270 | 挂点按放置旋转；线路长度变化；`route_port` 下标不变 |
+| `IT-MOVE-008` | 旋转站址 | `plan` 按新朝向重排；站框方向更新；线路长度可能变化 |
+| `IT-MOVE-009` | `MoveSite` 到不可建设地块/与其他站重叠/旋转非法 | 拒绝；原位置不变 |
+| `IT-MOVE-010` | `SetSiteFrame`：放大、缩小到 plan 最小尺寸以下、负尺寸、巨大尺寸 | 放大成功；低于最小值拒绝；负/溢出拒绝；站框 `pos + size` 正确 |
+| `IT-MOVE-011` | `SetMapEdit` 移动式铺地：同一 chunk 多次覆盖 | 后写覆盖前写；撤销回到上一状态；`removed` 集合并集 |
+| `IT-MOVE-012` | 移动/旋转到相同位置（no-op） | 按正常命令接受；版本 +1、撤销 +1（固定语义），但模型/装配结果相同 |
+| `IT-MOVE-013` | 拖动过程的 20 条 `MoveDiagram` 作为一批/多批 | 每条一个 `Ack`；多批各一个撤销项；最终位置正确；无中间态泄漏 |
+| `IT-MOVE-014` | 站外结构与站内元件混选移动 | `MoveMap`/`MoveDiagram` 分别只作用于有对应放置的对象；角色不符的条目失败并给出索引 |
+| `IT-MOVE-015` | 移动后移动回原位 | 模型/长度/表值恢复到原值（逐位，浮点按容差）；撤销栈各记两项 |
+
+### 改名、参数、布局、子框 `IT-ATTR`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-ATTR-001` | `Rename` 站址/元件/线路/地图物：普通、空串、超长、中文、控制字符 | 成功或按长度/字符规则拒绝；名字允许重复；不触发装配 |
+| `IT-ATTR-002` | `Rename` 未知对象/类型不符 | `UnknownObject` |
+| `IT-ATTR-003` | `SetSiteLayout`：换站址原型、换 `style`、非法参数 | 成功则重算 plan/外观；角色不符/参数越界拒绝；撤销恢复 |
+| `IT-ATTR-004` | `SetParams` 元件：每种参数类型、边界、越界、步长、条数、只读参数 | 成功则重算计划数值并 `modify_element`；失效等级由 core 判；撤销 +1 |
+| `IT-ATTR-005` | `SetParams` 杆塔：塔型/高度/横担变化 | 挂点重新求值；引用线路长度/矩阵更新；组不变；拓扑不变 |
+| `IT-ATTR-006` | `SetParams` 应用到线路 | 拒绝并提示用 `SetLineParams`（或按 main 文档接受，固定一种） |
+| `IT-ATTR-007` | `SetParams` 发电机容量/阻抗等建造参数 | 成功；状态槽（P/Φ）不变；仿真值更新 |
+| `IT-ATTR-008` | 尝试改 `dims`（导体数/相数） | 没有命令支持 → 拒绝；需删除重建（写进文档）；测试断言不会静默改结构 |
+| `IT-ATTR-009` | `SetLineParams`：导线型号、单位参数覆盖、`k_x/k_c` 边界、载流量、弧垂比 | 合法成功；负值/越界拒绝；矩阵重算；组不拆；撤销恢复 |
+| `IT-ATTR-010` | `SetLineParams` 把 `k_x` 从 0 改为非 0 | main 只 `modify_element`；core 判结构级时 `Numeric` 重建；网表与组不变 |
+| `IT-ATTR-011` | `SetSubBox` 新建/更新/删除；`label` 空/超长；`pos/size` 边界 | 成功只改布局；不参与装配；撤销 +1 |
+| `IT-ATTR-012` | 参数改动后存档读档 | 新参数保留；派生长度/矩阵由 core 状态保留；读档后继续推进一致 |
+| `IT-ATTR-013` | 同一批改两个参数（一次 `SetParams` 整份） | 只产生一个撤销项；只提交一次；不出现半更新 |
+
+### 端口、抽头、导线与网络 `IT-WIRE`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-WIRE-001` | `AddTap` 在母线每个导体、接地网、电缆接头上 | 成功；抽头是引脚；同一 `(owner, net)` 的抽头同类；表出现抽头端口行 |
+| `IT-WIRE-002` | `AddTap` 到未声明可抽头的内部网络/越界 net/角色不符/跨站 | 逐条拒绝；不建引脚 |
+| `IT-WIRE-003` | `RemoveTap`：无导线、带导线 | 无导线直接删；带导线级联删导线；撤销恢复抽头与导线（同 `ObjId`） |
+| `IT-WIRE-004` | `AddWire` 同站两个固定端口 | 成功；两引脚同类成一个节点；表值更新；撤销后节点拆分 |
+| `IT-WIRE-005` | `AddWire` 一端为落在本站的线路端引脚 | 成功；线路端与站内网络合并；组端锚点随之变化 |
+| `IT-WIRE-006` | `AddWire` 跨站两个站内引脚 | 拒绝 `CrossSiteWire` |
+| `IT-WIRE-007` | `AddWire` 到别站线路端、线路端到线路端（跨线路） | 拒绝；不产生跨站节点 |
+| `IT-WIRE-008` | `AddWire` 同一引脚自连、重复连同一对引脚 | 拒绝（或幂等，固定一种）；不产生重复边 |
+| `IT-WIRE-009` | `AddWire` 抽头↔抽头（同一网络） | 允许但电气上等价（或拒绝，固定一种）；节点数不变 |
+| `IT-WIRE-010` | `AddWire` 同一元件两侧端口（人为短路） | main 接受；core 给出大电流/告警；不 panic、不结构错误（非零阻抗） |
+| `IT-WIRE-011` | `RemoveWire` 后重新添加 | 节点先拆后合；电压/电流恢复；每次一个撤销项 |
+| `IT-WIRE-012`（deferred） | 母线导体数变化 | 当前无改 `dims` 的命令（`OPEN-04`）；若后续补命令，则抽头随计划重建并告警、引用更新、无悬空；首版由删除重建覆盖 |
+| `IT-WIRE-013` | 未接线的固定端口 | 仍建节点（私有）；「未接线端子」告警；表行存在、值为 0 |
+| `IT-WIRE-014` | 带 `Ground` 类端口的元件接线 | 自动并入站接地网节点；无需玩家拉线；不重复建节点 |
+| `IT-WIRE-015` | 站有/无接地网元件 | 两种情况都有站接地网节点；有则经电阻连地，无则「无接地」告警；设备接地端子行为一致 |
+| `IT-WIRE-016` | 删除元件级联引脚/抽头/导线 | 全部删除；撤销恢复全部且网络键一致；表行恢复 |
+| `IT-WIRE-017` | `MakeBundle` 包含导线/引脚成员 | 分组只影响显示；装配不变；删除分组不删成员 |
+| `IT-WIRE-018` | 批内先 `AddWire` 成功、后一条非法 | 前者保留；`Ack.cmd_index` 指向后者；增量只含前者 |
+| `IT-WIRE-019` | 一批添加 100 条星形导线 | 预算内；一次 `finish_edits`；节点等价类与并查集 oracle 一致 |
+| `IT-WIRE-020` | 引脚 `Pin.frame` 拖动（若协议支持） | 只改图面坐标；不改电气；撤销恢复；否则记为协议缺口 |
+| `IT-WIRE-021` | 抽头建在站外结构上 | 拒绝（站外结构无内部网络/抽头） |
+| `IT-WIRE-022` | 导线两端为同一线路的两端（短路线路） | 允许；core 给出结果；组识别端锚点为空/相同的行为确定 |
+| `IT-WIRE-023` | 网络 oracle：从镜像重算并查集，与 `DebugSummary` 的节点数/`NodeKey` 集合比较 | 逐项相同（`IT-ASM` 配合） |
+
+### 线路、杆塔与多相线路组 `IT-LINE`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-LINE-001` | 两站之间 `DrawLine`，`route` 只有 `Waypoint` | 成功；`length_km` = 站点裁剪后折线长度；两端 `LineEnd` 引脚；表出现线路行 |
+| `IT-LINE-002` | 无 `route` 的直线连接 | 长度按两端站心裁剪；非负；与黄金值一致 |
+| `IT-LINE-003` | `from == to`、首节点落在站址足迹内、线路完全在足迹内 | 按 main 规则拒绝或退化处理；诊断明确；不创建 |
+| `IT-LINE-004` | `route` 含杆塔：合法挂点、混合 `Waypoint`/`Tower`、重复 `Waypoint` | 几何 = 塔位（占地中心）+ 旋转后挂点偏移；顺序保持；长度正确 |
+| `IT-LINE-005` | `route` 非法：塔不存在、塔是站内元件、`route_port` 越界、同一塔出现两次、塔无挂点、跨世界编号 | 逐条拒绝（`BadRoutePort` 等）；不创建线路 |
+| `IT-LINE-006` | `attach` 边号/偏移越界；`attach` 与长度关系 | 越界拒绝；`attach` 只影响单线图架设点，不改长度 |
+| `IT-LINE-007` | `conductor` 型号非法/越界；高级参数覆盖 | 非法拒绝；覆盖合法值成功，矩阵按覆盖值算 |
+| `IT-LINE-008` | `DrawLine` 的 `proto` 非 `Role::Line` | 拒绝 |
+| `IT-LINE-009` | 三条单导线、同两端元件、同塔、不同挂点 | 识别成 1 组 3 相；3 只 core 元件；串联网络 6 端子、两个电容网络各 4 端子；成员按 `LineId` 升序 |
+| `IT-LINE-010` | 三条中一条 `from/to` 反向绘制 | 规范方向后仍成组；组端口对端正确；成员 `length_km` 各自正确 |
+| `IT-LINE-011` | 三条两端接不同元件 / 中间塔不同 / 骨架不同 | 各自成组（n=1）；不误并 |
+| `IT-LINE-012` | 三条中某端未接线（端锚点为空） | 不成组；各自 n=1；接线后下一批重识别成组 |
+| `IT-LINE-013` | 双回共塔：两组三相、两端元件不同 | 两组各 n=3；不合并成 6；组间互感不建模 |
+| `IT-LINE-014` | 两组三相两端元件相同、共塔 | 允许按 6 端口成组（main 文档语义）；矩阵 6×6 正定 |
+| `IT-LINE-015` | `n=1` 组与单导线 π 型黄金等值 | 3 只 core 元件；每端电容网络 1 输入 + 参考端；数值与黄金一致 |
+| `IT-LINE-016` | `SetLineRoute` 改 `Waypoint`，骨架不变 | 组不拆；长度重算；数值级失效；表值更新 |
+| `IT-LINE-017` | `SetLineRoute` 增加/删除塔节点，骨架变化 | 组重识别：旧 `UnitBinding` 删除、新键写入；可能拆/并组；成员相序重排 |
+| `IT-LINE-018` | `SetLineRoute` 同一塔换 `route_port` | 骨架不变（不含挂点下标）、组不变；成员 `length_km` 因挂点偏移略变；矩阵重算 |
+| `IT-LINE-019` | `SetLineAttach` | 只改单线图架设点；长度/矩阵/组不变；撤销恢复 |
+| `IT-LINE-020` | `RemoveLine`：组中非最小/最小成员、组唯一成员 | 非最小：组收缩、相序重排；最小：组键变化；唯一：组删除、3 只部件回收 |
+| `IT-LINE-021` | 删除线路不删除共享塔 | 塔保留；其他线路路由不变 |
+| `IT-LINE-022` | 塔 `MoveMap`/旋转/`SetParams` | 所有引用线路长度与矩阵更新；拓扑不变；表刷新；撤销恢复全部受影响线路 |
+| `IT-LINE-023` | 塔 `Remove` | 所有线路摘除该节点并重算；组可能拆；撤销恢复塔与全部线路路由/长度 |
+| `IT-LINE-024` | 电缆 `route` 只含 `Waypoint`；给电缆加 `Tower` | 电缆允许纯折线；加塔按 main 规则拒绝或接受（固定一种）；长度按折线 |
+| `IT-LINE-025` | 自动立塔模拟：一批 `Place` 5 座塔 + 3 条 `DrawLine` | 塔共享一次；三条用不同挂点；同批末成组；预算内；撤销一批恢复 |
+| `IT-LINE-026` | 线路跨越水面/道路/其他线路 | 允许（交叉不连接）；长度按路径；无碰撞拒绝 |
+| `IT-LINE-027` | 路由自交、共线、重复点 | 允许；长度为折线长度；不 panic；几何预览与 main 一致 |
+| `IT-LINE-028` | 线路两端站址之一被删除 | 线路级联删除；另一端与塔保留；组重识别 |
+| `IT-LINE-029` | 线路组属性：`L`/`C` 对称正定，`k_x/k_c ∈ [0,1)` | 随机 1000 组参数性质测试通过；越界在内容校验阶段拒绝 |
+| `IT-LINE-030` | 组内成员型号不同、`k` 不同 | 组取成员中较小的 `k`（保守）；矩阵仍正定；测试断言该规则 |
+| `IT-LINE-031` | 组骨架长度 vs 成员长度 | 组长度用「站心 + Waypoint + 塔位中心」；成员长度用挂点折线；二者差值 = 挂点偏移量级 |
+| `IT-LINE-032` | `Line.length_km` 在删除塔/改路径后更新 | 非负；与 `line_geometry` 重算值一致（容差 1e-9）；表值同步 |
+| `IT-LINE-033` | 组识别是纯函数 | 同一模型连续两次识别结果逐项相同；顺序按组内最小 `LineId` 升序 |
+| `IT-LINE-034` | 组在存档/读档后重新识别 | 与 `Binding` 的组键、成员数、3 个 `PartKey` 逐项一致；不一致则拒绝整档 |
+| `IT-LINE-035` | 撤销并组/拆组 | 恢复原组键、成员、端口相序、3 只部件句柄语义；装配等价 |
+| `IT-LINE-036` | 线路端锚点 oracle：从镜像重算等价类 | `line_groups(&model)` 与 `DebugSummary` 的组集合逐项相同 |
+
+### 显示分组与子框 `IT-BUNDLE`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-BUNDLE-001` | `MakeBundle`：元件、线路、导线、引脚成员，`expanded = false/true` | 成功；一个 `Bundle` 对象；`expanded` 随模型存档；装配不变 |
+| `IT-BUNDLE-002` | `MakeBundle` 成员已在别的分组 | 按「新建或替换成组」语义：旧分组移除该成员或整体替换（固定并记录）；无重复成员 |
+| `IT-BUNDLE-003` | `MakeBundle` 空成员/重复成员/非法 `ObjRef` 种类 | 空或拒绝（固定）；重复去重；种类不符拒绝 |
+| `IT-BUNDLE-004` | `SetBundleExpanded` 切换 | 只改显示字段；版本 +1；装配/表不变；撤销 +1 |
+| `IT-BUNDLE-005` | `DissolveBundle` | 分组删除；成员保留；装配/表不变；撤销恢复分组 |
+| `IT-BUNDLE-006` | 删除成员对象 | 分组自动去掉该成员；空分组自动删除或保留（固定一种） |
+| `IT-BUNDLE-007` | 删除分组 | 不删除成员（显式） |
+| `IT-BUNDLE-008` | 三相工具一批：3 条线路 + 1 个分组 | 分组只影响显示；线路组识别独立于分组；拆组不影响多相 π 型 |
+| `IT-BUNDLE-009` | 分组与存档 | 成员/`expanded`/`label` 往返一致；读档后渲染本地展开状态清空（模型字段保留） |
+| `IT-BUNDLE-010` | 分组引用线路后删除线路 | 成员自动清理；无悬空 |
+
+### 复制、粘贴与剪贴板 `IT-CLIP`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-CLIP-001` | 复制「站址 + 元件 + 导线 + 抽头 + 子框」并粘贴到新位置 | 新站址/元件/引脚/导线/子框；`ObjId` 全新；内部引用重映射；位置平移到 `at` |
+| `IT-CLIP-002` | 复制含线路的选择 | 两端站址都在选择内才粘贴线路；否则线路跳过或整批失败（固定并记录）；不产生悬空 |
+| `IT-CLIP-003` | 复制「塔 + 引用它的线路」 | 塔只复制一次；线路路由指向新塔；组关系保持 |
+| `IT-CLIP-004` | 未复制就 `Paste`；连续 `Paste` 两次 | 前者拒绝；后者产生两套结构、`ObjId` 互不相同 |
+| `IT-CLIP-005` | 粘贴到已占用位置 | 按 `Place` 谓词失败；已应用部分保留；`cmd_index` 指向失败条目 |
+| `IT-CLIP-006` | `CopySelection` 空/未知/已删除编号 | 空选择拒绝或清空（固定）；未知对象忽略或报错（固定），不 panic |
+| `IT-CLIP-007` | `CopySelection` 顺序与去重 | 成员按输入顺序保存；重复去重；不依赖哈希 |
+| `IT-CLIP-008` | 撤销/重做粘贴 | 撤销删除整批新对象；重做恢复同一批 `ObjId` |
+| `IT-CLIP-009` | 剪贴板与存档 | 剪贴板不存档；读档后清空；`Paste` 在另一个世界不产生跨世界引用 |
+| `IT-CLIP-010` | 粘贴到负坐标、跨 `chunk`、单线图远端 | 正常；坐标不溢出；站框/占地合法 |
+| `IT-CLIP-011` | 复制三相组/双回塔 | 复制的线路重新识别成组；挂点 → 新塔挂点；组键按新 `LineId` |
+
+### 撤销与重做 `IT-UNDO`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-UNDO-001` | 每种可撤销命令各一次 `Undo`：`Place`、`Remove`、`MoveDiagram`、`MoveMap`、`MoveSite`、`SetSiteFrame`、`SetMapEdit`、`Rename`、`SetSiteLayout`、`SetParams`、`AddTap`、`RemoveTap`、`DrawLine`、`RemoveLine`、`SetLineParams`、`SetLineRoute`、`SetLineAttach`、`AddWire`、`RemoveWire`、`Paste`、`MakeBundle`、`SetBundleExpanded`、`DissolveBundle`、`SetSubBox`、`RemoveSubBox` | 每次 `Undo` 精确回退一条命令；模型、表、绑定、告警、镜像全部回到命令前状态；`redo` 再前进 |
+| `IT-UNDO-002` | 运行操作：`SetState`、`SetSpeed`、`SetPaused`、`SetLoadLevel` | 不产生撤销项；`Undo` 跳过它们 |
+| `IT-UNDO-003` | `Undo { count }` 大于栈深 | 按可用条数撤销（或拒绝，固定一种）；不 panic；重做栈正确 |
+| `IT-UNDO-004` | 撤销若干步后执行新命令 | 重做栈清空；旧重做项不可达 |
+| `IT-UNDO-005` | 连续 101 条命令后 `Undo` | 最多保留 100 条；最旧一条不可撤销；栈内存不增长 |
+| `IT-UNDO-006` | 大批量命令（总墓碑 > 16 MB） | 超出内存上限时丢最旧项；不 OOM；仍可撤销最近命令 |
+| `IT-UNDO-007` | 槽位复用：删除对象 A → 放置对象 B 占其槽 → `Undo` 恢复 A | A 分配新槽位、沿用原 `ObjId`；所有指向 A 的引用改写；B 不受影响 |
+| `IT-UNDO-008` | 批内第 2 条命令失败 | 只有第 1 条进撤销栈；`Undo` 只回退第 1 条；`Redo` 只重放第 1 条 |
+| `IT-UNDO-009` | 塔移动/旋转/改参/删除的撤销 | 受影响线路的 `route`/`length_km`/数值一并恢复；组键/成员恢复 |
+| `IT-UNDO-010` | 线路路由变化导致拆组/并组后的撤销 | 旧 `UnitBinding` 重建；组键/成员/相序与原状态一致；3 只部件语义正确 |
+| `IT-UNDO-011` | 撤销 `SetMapEdit` / `Paste` / `MakeBundle` / `SetSubBox` | 地块覆盖、复制对象、分组、子框精确回退 |
+| `IT-UNDO-012` | 撤销不倒退时间/状态 | `sim_time` 不变；开关/分接头/出力不变；流速/暂停不变 |
+| `IT-UNDO-013` | 暂停中、求解失败中、`CoreInvalid` 中撤销 | 撤销可用；`CoreInvalid` 下仍保留编辑；修复后恢复；存档仍不可用 |
+| `IT-UNDO-014` | 读档后撤销栈/重做栈 | 两者清空；`Undo` 无操作；旧墓碑不可用 |
+| `IT-UNDO-015` | 无编辑时 `Undo` | 无操作；不报错、不推进版本 |
+| `IT-UNDO-016` | 放置后撤销，再重做 | 表行随对象出现/消失；同一 `ObjId` 行号区间稳定（行位置可重排但语义正确） |
+| `IT-UNDO-017` | 1000 次「放置→撤销→重做」循环 | 竞技场无泄漏；`next_obj` 单调；表版本合法；内存不增长 |
+| `IT-UNDO-018` | 一批移动多个对象后撤销 | 按墓碑反向顺序写回；最终位置与批前逐位相同 |
+
+## 用例清单（三）：运行、装配、显示、存档
+
+### 运行操作、时钟与仿真 `IT-OPS`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-OPS-001` | `SetState` 断路器分/合 | 状态槽写入；`model.version` 不变；无撤销项；`modify_element` 判数值级、`topo_epoch` 不前进；下一 tick 电压/电流变化 |
+| `IT-OPS-002` | 隔离开关分/合、带负荷拉开 | 同断路器；不模拟电弧；无结构错误；电流按新拓扑 |
+| `IT-OPS-003` | 接地开关在带电导体上合闸 | 合闸成功；出现大电流/电压异常与告警；不 `CoreInvalid`、不 panic |
+| `IT-OPS-004` | 发电机状态槽：机械功率、励磁、投退 | 频率/电压按物理响应；退出后不出力；不检查同期；无撤销项 |
+| `IT-OPS-005` | 电容器/电抗器分组投切（int 槽） | 投切组数变化；无功变化；表值更新；无撤销项 |
+| `IT-OPS-006` | 分接头状态（int/enum 档位） | 变比变化；电压变化；边界档拒绝；无撤销项 |
+| `IT-OPS-007` | `SetState` 非法：槽不存在、类型错、值越界、对象角色不符、未知对象 | 逐条 `Ack` 失败（含索引与错误码）；前面合法操作保留 |
+| `IT-OPS-008` | 开关状态变化后的隐式欧拉窗口 | `DebugSummary` 显示随后 0.5 s（5 刻）为 `ImplicitEuler`，之后回梯形法；无操作时不请求 |
+| `IT-OPS-009` | 任意分合组合（2^N 组合，N ≤ 4） | 全部可执行；无结构错误；无非有限值；电流/电压符合网络方程 |
+| `IT-OPS-010` | `SetSpeed`：0、1、10、60、600、非法值 | 合法集合生效；`SimStatus` 上报；非法拒绝；0 与暂停语义固定并测试 |
+| `IT-OPS-011` | `SetPaused`：暂停/恢复/重复暂停 | `sim_time` 冻结；编辑/开关/参数/存档照常；恢复从当前状态继续；`SimStatus` 正确 |
+| `IT-OPS-012` | `SetLoadLevel`：0.5、1.0、2.0、越界 | 全部负荷请求功率按全局比例缩放；下一批注入刷新生效；越界拒绝 |
+| `IT-OPS-013` | 1×/10×/60×/600× 各跑 1 s 墙钟 | 低流速达到标称；高流速受预算限制时 `sim_time` 增量 ≈ `achieved_speed` × 墙钟且不超过标称；`achieved_speed` 与实际一致；单 tick ≤ 512 刻 |
+| `IT-OPS-014` | 600× 下快照/统计/历史节奏 | 快照仍墙钟 10 Hz；统计 1 Hz；历史 10 刻一个样本；不随流速稀疏 |
+| `IT-OPS-015` | 负荷注入黄金用例：给定 `U`、`S = P + jQ`、`n` | `z = 2·conj(S/n)/conj(U)` 的实部/虚部正确；负荷取负；功率因数正确；写 `Complex(Const,Const)` 且 `dc = None` |
+| `IT-OPS-016` | 注入刷新触发：请求功率变化 > 0.5%、电压变化 > 5%、拓扑提交后、每 50 刻 | 各自触发；无变化不刷新；预算 256 次/ tick，剩余轮转；不超过 256 |
+| `IT-OPS-017` | 低电压保护：`abs(U) < 0.05 U_N` | 注入冻结为上次电流；标「负荷失电」；恢复电压后解冻 |
+| `IT-OPS-018` | 强制求解失败（`max_iter`/`atol` 极端） | `solver = Failed`；时间停；诊断→错误告警；`SimStatus` 带失败；编辑后自动重试一次 |
+| `IT-OPS-019` | 失败后做一次成功编辑 | 清失败、重试推进；成功则恢复 `Running`；时间从最后接受刻继续 |
+| `IT-OPS-020` | 构造 `finish_edits` 被拒（测试内容/结构错误） | `solver = CoreInvalid`；本 tick 0 刻；`advance` 返回 `EditsPending`；存档失败；旧表保留；修复后恢复 |
+| `IT-OPS-021` | `CoreInvalid` 期间继续编辑并修复 | 模型与 core 保留编辑；下一次成功提交重建表并清状态；`Snapshot` 用新表版本 |
+| `IT-OPS-022` | 暂停中批量 `SetState` 20 条 | 全部写入；一次 `Ack`；恢复后一次推进；无撤销项 |
+| `IT-OPS-023` | 同一状态重复设置（no-op） | 不产生数值失效、不请求欧拉窗口、`SimStatus` 不变 |
+| `IT-OPS-024` | 运行操作与编辑同 tick 到达 | 按消息顺序：先应用的先提交；同一 tick 先提交编辑再推进；结果确定 |
+| `IT-OPS-025` | 大 `dt`（标签页恢复 10 s） | 按流速补刻但受 512 刻上限；不会一次跑到 `sim_time` 爆炸；`achieved_speed` 下降并上报 |
+| `IT-OPS-026` | `dt = 0` / 负 `dt` | 不推进或按 0 处理；不 panic；不影响后续 |
+| `IT-OPS-027` | 仿真时间与 core `t` 一致性 | 存档时二者同源；读档后以 `sim_time` 显示、core 用 blob `t` 继续；不一致时对齐并诊断 |
+| `IT-OPS-028` | 求解失败时存档/撤销 | 存档成功（状态停在最后接受刻）；撤销照常；不静默推进 |
+| `IT-OPS-029` | 事件表不被 main 使用 | 存档中事件表为空；读档后为空；`event_capacity` 只与 core 配置对齐 |
+| `IT-OPS-030` | 注入符号回归：负荷与发电机同时存在 | 系统总功率平衡 `ΣP_gen − ΣP_load − P_loss ≈ 0`（容差按 core）；负荷符号为负 |
+
+### 装配、绑定与增量维护 `IT-ASM` / `IT-BIND`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-ASM-001` | `minimal` 单站单元件整体装配 | 与手写黄金网表逐项一致：节点、元件、端子、地节点、私有节点 |
+| `IT-ASM-002` | 站址升序装配顺序 | 节点/元件创建顺序与 `SiteId` 升序一致；同站网络→元件→原语顺序 |
+| `IT-ASM-003` | 线路组在全部站之后装配，按组键升序 | 顺序与 `LineId` 升序一致；与组内成员顺序区分 |
+| `IT-ASM-004` | 同一模型两次整体装配 | 网表逐字节相同；绑定表逐项相同 |
+| `IT-ASM-005` | 改一个站内的一个元件后增量维护 | 只重建该站；其他站 core 句柄不变（`DebugSummary` 对比） |
+| `IT-ASM-006` | 改一条线路的挂点后增量维护 | 只重建该线路组；两端站节点不变；组的 3 只部件替换；绑定按键重写 |
+| `IT-ASM-007` | 拆组/并组 | 旧 `UnitKey` 删除、新键写入；组部件数变化；节点所有权不变 |
+| `IT-ASM-008` | 增量维护 vs 整体重装 | `Sim::rebuild_and_compare` 对每个随机编辑序列返回相等（节点/部件/端子/所有权） |
+| `IT-ASM-009` | 站外结构装配 | 不产生 core 节点/元件；移动/旋转/改参/删除只改长度/矩阵，不改拓扑 |
+| `IT-ASM-010` | 地节点与站接地网 | 全局地唯一且偏好参考；每站一个合成站接地网节点；无接地网元件时节点存在但不连地 |
+| `IT-ASM-011` | 含内部网络/站接地网/≥2 引脚的等价类 | 建 core 节点；单引脚无内部网络不建；空抽头不建 |
+| `IT-ASM-012` | 不生成 `Dynamic` / `R = 0` | 遍历网表断言；若内容试图生成则装配拒绝并 `CoreInvalid` |
+| `IT-ASM-013` | 变压器满秩、互感网络端口 | 每相 2/3 端口；励磁与漏抗存在；额外未知量正确 |
+| `IT-ASM-014` | 线路组矩阵：`L = (1-k_x)D_L + k_x√D_L 11ᵀ√D_L`、`C` 同理 | 与公式逐元素一致；对称正定；`n=1` 退化为对角 |
+| `IT-ASM-015` | 组端子接法 | 串联网络 `2k`/`2k+1` 接成员 `k` 两端；电容网络前 `n` 接各端、最后接同一个地节点 |
+| `IT-ASM-016` | `n=1` 且端引脚无导线 | 端子为 `None`，由 core 实例化私有节点；不进绑定表节点 |
+| `IT-BIND-001` | 每个站址/线路组一条 `UnitBinding` | 数量与模型单位数一致；允许空；不重复 |
+| `IT-BIND-002` | 节点所有权 | 每个 `NodeKey` 只属于一个单位；线路组单位 `nodes` 为空 |
+| `IT-BIND-003` | 部件所有权 | 站内 `PartKey::Prim(element, prim, sub)`；线路组恰 3 个 `LineGroupPrim`（0/1/2） |
+| `IT-BIND-004` | 句柄有效性 | 所有 `NodeId`/`ElementId` 在界内且槽位占用、类型正确；每个部件端子指向存在节点或 `None` |
+| `IT-BIND-005` | `Binding.world_version` | 与 `WorldModel.version` 一致（失败批也更新） |
+| `IT-BIND-006` | 篡改绑定表逐字段 | `NodeId`/`ElementId` 越界、空槽、类型错、单位缺失/重复、组键错、成员数错、`world_version` 错 → 读档整体失败 |
+| `IT-BIND-007` | `compact` | 空洞比例 > 1/4、暂停、无待提交编辑时触发；`Remap` 重写全部句柄；校验通过；状态逐位保留 |
+| `IT-BIND-008` | 空洞比例不足时 `compact` | 不触发（或触发但无副作用，固定一种）；不改变语义 |
+| `IT-BIND-009` | 站重建后线路组端子重连 | 只改 core 网表，不改 `Binding` 的 `PartKey`；校验通过 |
+| `IT-BIND-010` | core 句柄复用风险 | 重建后该单位映射整片重写；其他单位不动；诊断里的旧句柄经反查表映射到游戏对象或只保留文本 |
+| `IT-BIND-011` | 绑定表与内存 `Assembly` 一致 | `DebugSummary.assembly` 与 `Binding` 逐项相同（单位、节点、部件、地） |
+| `IT-BIND-012` | 读档绑定校验的模型侧重算 | 重算网络等价类与组集合，与 `Binding` 对照；不一致整档失败 |
+
+**几何共源用例 `IT-GEO`**（main 与 render 调用同一份纯函数；render 侧只做只读调用，不依赖 main）：
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-GEO-001` | 端点规则：站心 → 首个外部路由节点的线段与站址足迹求交 | 多次相交取参数最小者；与手算一致 |
+| `IT-GEO-002` | `from == to`、首节点在足迹内、线段全在足迹内 | 前两者拒绝并诊断；退化情形取最近边界点（固定规则） |
+| `IT-GEO-003` | `route_point`：塔位 + 未旋转挂点偏移 + 放置旋转 | 90/180/270 与手算一致；与 render 预览一致 |
+| `IT-GEO-004` | 路由骨架：`Waypoint` 坐标 + `Tower` 只取塔编号 | 同一线路换 `route_port` 骨架不变；组骨架长度不变 |
+| `IT-GEO-005` | 组骨架长度：站心 + 全部 `Waypoint` + 全部塔位中心 | 与成员挂点折线长度只差挂点偏移量级；`length_km` 非负 |
+| `IT-GEO-006` | `attach` 与线路长度/组识别 | `attach` 只影响单线图架设点；不参与长度、骨架与分组 |
+
+### 显示表与快照 `IT-SCENE`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-SCENE-001` | 各对象类型的行集合 | 原型度量 × 实例、端口/抽头通用度量、站址/系统汇总都出现；数量与夹具声明一致 |
+| `IT-SCENE-002` | 行顺序 | 按主体编号与 `MetricId` 升序；同一模型重复建表顺序相同 |
+| `IT-SCENE-003` | 快照对齐 | `values.len() == rows.len()`；`table_version` 配对；行数变化时表先到 |
+| `IT-SCENE-004` | 数值有限 | 全部 finite；无意义写 0；无 NaN/Inf |
+| `IT-SCENE-005` | 交流量换算 | 电压/电流为 RMS；功率 `½Re(UI*)`；相角单位/小数位符合注册表 |
+| `IT-SCENE-006` | 结构提交后立即补发快照 | 不等待 100 ms；新表版本与新快照同时/紧邻到达 |
+| `IT-SCENE-007` | 数值/状态操作后 | 表版本不变；下一发快照值更新 |
+| `IT-SCENE-008` | `finish_edits` 失败期间 | 旧表保留；已删对象的行取 0；新增对象无行；模型增量照发；`Snapshot` 仍用旧表版本 |
+| `IT-SCENE-009` | 撤销/重做后的行 | 同一 `ObjId` 行恢复；删除对象行消失；行区间重建但值正确 |
+| `IT-SCENE-010` | 读档后的行 | 按新 `ObjId` 重建；行集合与存档前语义相同；旧编号行不再可见 |
+| `IT-SCENE-011` | 线路组成员电流 | 每条线路取所属组串联网络端口 `k` 的电流；方向按规范方向；与 core 快照逐项一致 |
+| `IT-SCENE-012` | 站址汇总 | 总负荷/总出力/最高最低电压/告警级别与站内对象聚合一致 |
+| `IT-SCENE-013` | 系统量 | 频率、总发电/总负荷/总损耗、极值、计数与 core `StateInfo` + 聚合一致 |
+| `IT-SCENE-014` | 参数/状态不进表 | 表中没有参数/状态行；它们只在模型增量里同步 |
+| `IT-SCENE-015` | 空世界/菜单 | 表为空或只有系统行；快照长度匹配；无 panic |
+| `IT-SCENE-016` | 50000 行快照 | 编码/解码在预算内；值缓冲复用；10 Hz 不分配增长（release） |
+| `IT-SCENE-017` | 表-快照版本异常 | 旧快照被丢弃；表丢失触发 `RequestResync`；行数不符按协议错误处理 |
+| `IT-SCENE-018` | `MetricSource` 解析 | 每条度量都能解析为访问器；引用不存在的网络/部件/参数在启动校验期拒绝 |
+
+### 告警、诊断、日志、统计与目标 `IT-ALARM`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-ALARM-001` | 电压上/下限：0.4 kV（+7%/−10%）、10 kV（±7%）、35/110/220/500 kV（±10%） | 等于边界不告警；超过/低于才告警；级别按规则；按额定电压查表 |
+| `IT-ALARM-002` | 频率 49.8/50.2 Hz 边界 | 内不告警，外告警；持续时 id 稳定 |
+| `IT-ALARM-003` | 负载率 80%/100% 边界（线路、变压器、母线） | <80 无；80 ≤ x < 100 黄；≥100 红；不自动跳闸 |
+| `IT-ALARM-004` | 未接线端子、线路末端悬空 | 对应告警；接线后消失；同一对象只显示最高级 |
+| `IT-ALARM-005` | 无接地站址 | 信息/警告级提示；不阻止运行；加接地网后消失 |
+| `IT-ALARM-006` | 负荷未取电 | 按站址聚合成一条「未取电 N 户」；计数 = 逐栋求和；不逐栋发 |
+| `IT-ALARM-007` | 告警去重与生命周期 | 条件持续时同一 id、`since` 不变；消失即删；再次出现 id 相同或按规则重算（固定并测试） |
+| `IT-ALARM-008` | 告警主体与参数 | `subjects` 是 `ObjId`；`params` 是数字；`text_key` 可在注册表解析 |
+| `IT-ALARM-009` | core 诊断映射 | 诊断里的 core 句柄经反查表映射到元件/线路/引脚；找不到时保留文本；不误映射到新对象 |
+| `IT-ALARM-010` | `finish_edits` 失败诊断 | `Diag` 带结构错误；`Ack` 带同码；对象高亮主体正确；`CoreInvalid` 状态 |
+| `IT-ALARM-011` | 求解失败诊断 | 错误级告警；主体为问题区域；时间停；恢复后告警消失 |
+| `IT-ALARM-012` | 日志 | 每次编辑/操作/存档/告警产生日志条目（时间、主体、结果）；顺序正确；不重复；读档后运行期日志清空 |
+| `IT-ALARM-013` | 统计：每墙钟秒 | 总负荷/总出力/频率/极值/过载数/未取电户数；结构变化后沙盒计数重算一次 |
+| `IT-ALARM-014` | 历史：每 10 刻一个样本 | 10 分钟范围请求返回正确点数；环形缓冲覆盖最旧；暂停时不新增 |
+| `IT-ALARM-015` | 目标清单 | 规则就绪时完成；完成只记录不强制；`Objectives` 增量正确；随存档保存 |
+| `IT-ALARM-016` | 阈值数据驱动 | `alternate_thresholds` 夹具下同一世界告警结果随表变化；main 无硬编码阈值 |
+| `IT-ALARM-017` | 告警级别聚合 | 对象上最多一条最高级；列表按级别与时间排序；删除告警后徽标清除 |
+| `IT-ALARM-018` | 告警风暴 | 1000 个负荷同时失电：按站址聚合后消息量有界；不卡 tick；id 稳定 |
+
+### 消息协议与编解码 `IT-PROTO`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-PROTO-001` | main→render 全部消息各一条 | 编码→解码→再编码逐字节一致；字段值保留 |
+| `IT-PROTO-002` | render→main 全部消息各一条 | 同上 |
+| `IT-PROTO-003` | 字符串/列表/枚举/可选值边界 | 空串/最长串、0 项/超大 count、未知 tag、`None`/`Some` 正确 |
+| `IT-PROTO-004` | 浮点：`-0.0`、极值、NaN、Inf | 编码侧拒绝 NaN/Inf（debug 断言、release 返回错误）；解码侧 NaN 按 0 + 协议警告；不 panic |
+| `IT-PROTO-005` | 帧头：长度不足/超出、零长、未知 kind、未知 flags、`seq = 0` | 拒绝并计协议错误；不部分应用；不 panic |
+| `IT-PROTO-006` | 超 16 MiB 单消息 | 记警告（软阈值），不截断；`WorldFull` 仍可送达 |
+| `IT-PROTO-007` | `seq` 跳变/重复 | 跳变触发 `RequestResync`；重复按协议错误；顺序仍确定 |
+| `IT-PROTO-008` | `WorldDelta` 版本：+1、跳号、重复、回退 | 只有 +1 接受；其余拒绝并请求重同步 |
+| `IT-PROTO-009` | `WorldDelta` 整对象 `Add/Update` | `Update` 带完整对象；应用后镜像与模型一致；无半更新 |
+| `IT-PROTO-010` | 增量先于新表 | 旧表继续服务；新增对象取不到值时按 0；`Table` 迟到不触发重同步 |
+| `IT-PROTO-011` | 表/快照顺序：表先于快照、快照先到、表丢失 | 第一种正常；第二种丢弃；第三种请求重同步 |
+| `IT-PROTO-012` | `WorldFull` 重同步 | 镜像整体替换；选择/派生缓存按新编号校验；地形缓存种子不变时复用 |
+| `IT-PROTO-013` | 未知 `ProtoId`/`MetricId`/`MaterialId`/`ObjKind` | 整条对象/消息拒绝；不猜测、不默认 0 |
+| `IT-PROTO-014` | `Ack` 对账 | 每个 `Cmd`/`Ops` 一个 `Ack`；`req` 匹配；超时未到按同步错误处理 |
+| `IT-PROTO-015` | `ObjRef` 种类不符 | 错误码；不应用到错误竞技场 |
+| `IT-PROTO-016` | `RegistryMeta` 表现子集 | 用 render 类型解码；无 `content` feature；符号/材质/地图预设/挂点描述齐全 |
+| `IT-PROTO-017` | 随机字节 fuzz 10 000 例 | 解码不 panic；错误有界；内存不爆炸 |
+| `IT-PROTO-018` | 随机「形状合法、内容非法」消息 fuzz 5 000 例 | main 不 panic；错误码稳定；会话状态不乱 |
+| `IT-PROTO-019` | 消息量预算 | `WorldDelta` 数百 B–数 KB；`Table` 数十–数百 KB；`Snapshot` 行数 × 4 B；`WorldFull` 线性 |
+| `IT-PROTO-020` | `Fatal` 后行为 | 不再处理命令/操作；不重复发 `Fatal`；渲染停止发消息 |
+
+### 存档、读档、设置与存储 `IT-SAVE` / `IT-STOR`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-SAVE-001` | 空世界 `save → load → save` | 两次字节相同；读档后空世界可编辑、可推进 |
+| `IT-SAVE-002` | `save_corpus` 每个夹具状态往返 | 模型、core、绑定、会话持久字段、UI blob 逐位一致；运行期字段重置 |
+| `IT-SAVE-003` | 运行中存档后继续 | `sim_time`/core `t` 同源；读档续跑与原地续跑快照逐位相同 |
+| `IT-SAVE-004` | 暂停中存档 | `paused`/`speed` 持久化；读档后仍暂停 |
+| `IT-SAVE-005` | 求解失败中存档 | 成功（状态停在最后接受刻）；`solver` 是运行期状态不进存档，读档后为 `Ok` 并从 blob 的 `t` 继续；不重放失败步 |
+| `IT-SAVE-006` | `CoreInvalid` 中存档 | 失败 `EditsPending`；提示先修复；不写坏档；旧档仍可读 |
+| `IT-SAVE-007` | 有未提交编辑时 `to_bytes` | 失败 `EditsPending`；修复/提交后可存 |
+| `IT-SAVE-008` | 同一状态保存两次 | 字节相同；与实例的 `ObjId` 基数无关 |
+| `IT-SAVE-009` | 字节布局：按段单字节翻转 | 每段翻转都被拒绝（magic/version/proto/schema/content/WorldModel/Session/SimConfig/Binding/core/ui/digest） |
+| `IT-SAVE-010` | 截断/追加/超长 `core_len`/`ui_len` | 拒绝；不读越界；不 panic |
+| `IT-SAVE-011` | 头部版本/schema/content 不符 | 拒绝并指出不符项；当前世界不动 |
+| `IT-SAVE-012` | `ui_blob` | 空、1 B、1 MB 往返一致；main 不解释内容；读档后原样 `RestoreUi` |
+| `IT-SAVE-013` | `ObjId` 与 `id_base` | 读档后从 `id_base` 起重新发号；旧编号 `UnknownObject`；新对象编号继续增长；撤销栈清空 |
+| `IT-SAVE-014` | 绑定表篡改（第 `IT-BIND-006` 的字段） | 整档失败、事务性；错误定位到单位/键 |
+| `IT-SAVE-015` | 绑定表 `world_version` 与模型不符 | 拒绝 |
+| `IT-SAVE-016` | 线路组不存档、读档重识别 | 组键/成员/3 个部件与 `Binding` 一致；不一致整档失败 |
+| `IT-SAVE-017` | `sim_time` 与 core `t` 不一致 | 以 core `t` 为准对齐 `sim_time`，记诊断；不崩溃 |
+| `IT-SAVE-018` | `core_state` 损坏 | `World::restore` 失败；整档拒绝；旧世界不动 |
+| `IT-SAVE-019` | 槽位：`save/0`..`save/7`、`save/auto` | 8 个手动 + 自动；键名合法；互相不覆盖；删除/覆盖正确 |
+| `IT-SAVE-020` | `ListSaves` | 按槽号/键字节序升序；过滤前缀；只含存档不含量设置；带大小 |
+| `IT-SAVE-021` | `DeleteSave` 存在/不存在 | 存在删除并回执；不存在成功或明确错误（固定）；列表更新 |
+| `IT-SAVE-022` | 读不存在的槽 | 明确错误；当前世界不动 |
+| `IT-SAVE-023` | 自动存档：5 分钟墙钟 | 到点且无待提交编辑、非 `CoreInvalid` 时写 `save/auto`；失败只记日志、不打断 |
+| `IT-SAVE-024` | 自动存档跳过条件 | 有待提交编辑/`CoreInvalid` 时不写；下一次满足条件再写 |
+| `IT-SAVE-025` | 设置键 `settings` | UI blob + main 小项（上次流速/地图预设）分段；与存档键互不影响 |
+| `IT-SAVE-026` | `LoadSettings`/`SaveUi` 时序 | 启动先读设置再应用；`SaveUi` 每 2 s 节流；进世界/存档/退出前各一次 |
+| `IT-SAVE-027` | 存档中读档/再存档 | 请求按 FIFO 完成；后发起的覆盖；无半写；`OpId` 不混淆 |
+| `IT-SAVE-028` | 大世界存档 | 数 MB 量级；`export_state` 成功；保存/读档在允许的卡顿内；字节可复现 |
+| `IT-SAVE-029` | 存储错误注入：`Quota`/`Unavailable`/`Io` | `StorageResult` 对应错误；`Save` 失败不产生坏档；`Load` 失败世界不动；可重试 |
+| `IT-SAVE-030` | 退出时未完成的请求 | 写/删除落盘；读/列表丢弃；不产生完成事件；重进可读到 |
+| `IT-STOR-001` | 每个被接受的请求恰好一个完成事件 | 无重复、无丢失；`OpId` 不复用 |
+| `IT-STOR-002` | 完成不早于提交的下一 tick | 本 tick 提交、下 tick 可见；与真实后端一致 |
+| `IT-STOR-003` | 完成顺序 = 提交顺序 | 跨键、乱序完成的后端下仍 FIFO 交付 |
+| `IT-STOR-004` | 键规则 | `[a-z0-9._-]`、1–63 字节；非法键 `InvalidKey`；`..`/路径分隔符拒绝 |
+| `IT-STOR-005` | 单键进程内原子 | 读只看到旧值或新值；不读半写 |
+| `IT-STOR-006` | `list` 排序 | 字节序升序；原生与 web 一致；忽略临时文件 |
+| `IT-STOR-007` | 存储不可用时启动 | 不阻止启动；请求以 `Unavailable` 完成；游戏可玩（存档失败） |
+| `IT-STOR-008` | 空值 vs `None` | `Some(空字节)` 与 `None` 可区分；读档把空字节当损坏档拒绝 |
+
+## 用例清单（四）：规模、边界与健壮性
+
+### 性能与资源 `IT-PERF`（`#[ignore]`，nightly）
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-PERF-001` | `scale(200 站, 3000 元件, 2000 负荷)` 建世界 + 1× 运行 60 s | 单 tick ≤ 8 ms（p99，release，参考机）；仿真子预算 ≤ 6 ms |
+| `IT-PERF-002` | 600× 高流速 | 预算内尽量推进；`achieved_speed` 如实；快照仍 10 Hz |
+| `IT-PERF-003` | 50000 行表 + 快照 | 建表/编码在预算内；每帧无堆增长（release 分配计数） |
+| `IT-PERF-004` | 大世界存档/读档 | 数 MB；时间记录；往返字节相同 |
+| `IT-PERF-005` | 10000 次放置/删除循环 | 竞技场占用回到基线；`next_obj` 单调；无内存增长趋势 |
+| `IT-PERF-006` | 计划缓存 | 条目数 = 不同 `(ProtoId, dims)` 组合；不随实例增长；哈希变化清空 |
+| `IT-PERF-007` | 256 次/ tick 注入刷新 | 2000 个脏负荷在 8 tick 内全部刷新；无饥饿；顺序按元件/原语轮转 |
+| `IT-PERF-008` | `compact` | 空洞 > 1/4、暂停、无待提交时触发；`Remap` 全量重写；语义不变 |
+| `IT-PERF-009` | 64 相 × 128 端口 × 64 挂点原型 | 计划展开与装配近线性；无预分配巨表；时间上限防二次方 |
+| `IT-PERF-010` | 单 tick 10 000 条消息 | 有界队列处理；不丢关键消息；超预算时消息处理不完留到下 tick（不 panic） |
+| `IT-PERF-011` | 1000 个站址的地形请求 | 每 tick 有界；缓存复用；不阻塞仿真推进 |
+| `IT-PERF-012` | 长时间运行 1 h 仿真 | 历史/告警/日志/统计有界；无累积泄漏；确定性不漂移 |
+
+### 健壮性与不 panic `IT-ROBUST`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-ROBUST-001` | 每条命令用 `i32::MIN/MAX` 坐标、`u64::MAX` 编号、`u16::MAX` 索引、空字符串、1 MB 字符串 | 拒绝或按规则处理；不 panic；不越界 |
+| `IT-ROBUST-002` | NaN/Inf 出现在参数/状态/坐标/attach/路由 | 拒绝该条；错误码；不污染模型 |
+| `IT-ROBUST-003` | 空列表/空批命令/空 `route`/空 `members`/空 `new_world` 字段 | 按规则拒绝或空操作；不 panic；`Ack` 正常 |
+| `IT-ROBUST-004` | 10 000 条消息一次性灌入 | 有界处理；不 OOM；会话状态不乱 |
+| `IT-ROBUST-005` | 重复/乱序/回绕的请求号与序号 | 明确规则；不串批、不把结果给错请求 |
+| `IT-ROBUST-006` | 未知错误码/新增枚举变体的解码 | 拒绝并计协议错误；不 panic |
+| `IT-ROBUST-007` | 空世界/空注册表子集/无地图预设 | 启动校验拒绝或安全空世界（固定一种）；不崩溃 |
+| `IT-ROBUST-008` | 32 位/wasm 指针与 `usize` 假设 | `cargo build --target wasm32-unknown-unknown` 通过；无平台类型泄漏 |
+| `IT-ROBUST-009` | 所有错误路径 | 错误码稳定；本地化键存在；无 unwrap/expect 触发 panic |
+| `IT-ROBUST-010`（长跑） | fuzz 随机命令序列 4096 seed × 1000 步 | oracle 每步通过；失败可收缩；无 panic |
+| `IT-ROBUST-011` | 极端 `dt` 序列（0、1e-9、10、负）交替 | 时间记账不溢出；`sim_time` 单调；不 panic |
+| `IT-ROBUST-012` | 对象编号回绕（构造 `u64::MAX` 附近） | 按 main 规则饱和/拒绝；不重复发号；文档记录 |
+
+### 随机编辑序列 `IT-RAND`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-RAND-001` | 固定 seed 0–63，每 seed 200 步合法形状操作 | 每步 oracle 通过；最终装配等价 |
+| `IT-RAND-002` | 同一 seed 混入 10% 越界参数 | 越界命令被拒；后续操作仍作用于正确模型；无 panic |
+| `IT-RAND-003` | 失败序列前缀减半 + 单步最小化 | 收缩后仍复现，且打印成可编译的 `Scenario` 代码 |
+| `IT-RAND-004` | 随机序列中穿插撤销/重做 | 撤销/重做后的模型与另一条「只做净效果」的序列一致 |
+| `IT-RAND-005` | 随机序列包含运行操作（开关/分接头/流速） | 不产生撤销项；仿真不崩；时间语义正确 |
+| `IT-RAND-006` | 同一 seed 在两个实例上重放 | 归一化轨迹与存档字节相同 |
+| `IT-RAND-007` | `#[ignore]` 长跑：4096 seed × 1000 步 | nightly 通过；内存/竞技场有界 |
+| `IT-RAND-008` | 随机切换 `baseline`/`extended`/`stress` 夹具（按内容可用的原型） | 跨内容夹具的用例各自通过；不依赖原型键名 |
+
+### crate 边界与工程门禁 `IT-BND`
+
+| ID | 场景 | 期望 |
+|:--|:--|:--|
+| `IT-BND-001` | `ccineud-main` 依赖 | 只依赖 `ccineud-core`/`ccineud-common`/`ccineud-lib`/`ccineud-util`；不依赖 render；不引用窗口/绘制/输入/音频/文件/线程/系统时钟 |
+| `IT-BND-002` | `ccineud-testkit` 依赖 | 独立 workspace 成员、`publish = false`；产品 crate 的 normal/build 依赖不出现它；不形成依赖环 |
+| `IT-BND-003` | 内容边界 grep 门禁 | main 源码不含元件/地块/建筑/符号具体种类名（白名单：键名常量只出现在测试夹具与内容包）；新增内容只改 `content` |
+| `IT-BND-004` | 禁用特性 grep 门禁 | main 与 testkit 不含 `Rc`/`Arc`/`Cell`/`RefCell`/`UnsafeCell`/`unsafe`（`#[forbid(unsafe_code)]`） |
+| `IT-BND-005` | wasm 构建 | `cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过；测试 harness 不进入 wasm 产物 |
+| `IT-BND-006` | 依赖方向 | `cargo tree` 无环；`common` 不依赖 main/render；`lib` 不依赖 main/render/common |
+| `IT-BND-007` | 公开 API 面 | main 对外只有 `MainHandler` 实现与构造入口；testkit 钩子只在 `testkit` feature 下可见 |
+| `IT-BND-008` | 文档一致性 | 本文每条用例编号都有对应测试函数；`cargo test` 列表与「编号与文件」的前缀一致 |
+
+## 端到端验收场景 `E2E`
+
+E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」。每个场景都要额外断言：**同脚本重跑轨迹一致**、**存档往返后继续一致**。
+
+### `E2E-001` 首版验收链路（`features.md` 的「验收场景」）
+
+步骤与断言：
+
+1. 江湾地图、空地起家、06:00、负荷水平 1.0；
+2. 建 220 kV 发电站：发电机、升压变、母线、出线间隔、厂用负荷、接地网；断言站内元件数、端口数、接地网唯一；
+3. 架 220 kV 架空线到 220/110/10 kV 变电站（三绕组变、母线、进出线间隔、无功补偿、接地网）；断言线路长度非零、组 n=1、两端站框架设点；
+4. 从变电站送两条 10 kV 线路到两个负荷区，每个至少两个台区、若干居民楼与低压网络；断言 3 相线路组识别（若用三相工具）、台区子框、居民楼 `load` 端口；
+5. 合闸（发电机出口、线路断路器、配变高压侧、低压馈线）；推进 10 s 仿真；
+6. 断言：所有居民楼端口电压在限值内、负荷电流非零、主要设备负载率 < 80%、频率 49.8–50.2 Hz、无错误级告警；
+7. 调分接头或投电容器，把一处电压偏差调回限值；断言操作不进撤销栈、告警消失；
+8. 分合一条馈线断路器，断言负荷端电压/电流/告警变化、无结构错误、欧拉窗口请求；
+9. 存档 → 退出 → 重新加载；断言世界、时间、表与存档前一致（告警/历史是运行期状态，读档后按规则重算并收敛到等价集合），继续推进 10 s 与原地一致。
+
+### `E2E-002` 三相配电台区
+
+发电机 → GSU → 3 条 220 kV 同塔线路（组 n=3）→ 变电站 → 10 kV 三相馈线 → 3 个台区（Dyn11 配变）→ 低压母线 → 居民楼。断言：
+
+- 组 n=3 的 3 只 core 元件、6/4/4 端子、矩阵正定；
+- 配变低压侧 4 线（3 相 + 中性点）接线正确，中性点接地方式生效；
+- 每栋居民楼取电比例 > 0，未取电告警不出现；
+- 系统功率平衡在容差内；
+- 存档读档后组重新识别一致。
+
+### `E2E-003` 双回共塔（6 相）
+
+一座塔 6 个挂点、两组三相、两端元件不同。断言：
+
+- 两组各 n=3，不合并为 6；
+- 两组的 `route` 都引用同一塔的不同挂点；
+- 移动/旋转塔后两条线路长度都更新、组不变；
+- 删除塔后两组都摘除该路由节点、长度重算，组键/成员按新骨架重新识别；撤销恢复。
+
+### `E2E-004` 内容扩展（零引擎改动）
+
+`extended` 夹具：新增避雷器、新塔型（64 挂点）、新材质、新装饰、新符号、新度量/规则。断言：
+
+- 启动校验通过、`content` 哈希不同；
+- 放置、接线、架线、仿真、告警、显示表、存档、读档、`RegistryMeta` 解码全部可用；
+- 旧 `baseline` 存档被拒绝（内容不符）；
+- main/render 源码无改动（以 `IT-BND-003` 配合）。
+
+### `E2E-005` 故障与恢复
+
+`CoreInvalid` → 修结构 → 恢复 → 存档成功；求解失败 → 编辑 → 自动重试 → 恢复；存档损坏 → 拒绝 → 旧世界可继续；存储 `Quota` → 提示 → 换槽成功。断言：状态机、时间、告警、日志、表版本全部正确。
+
+### `E2E-006` 三种开局 × 两张地图
+
+`NewWorld` 6 种组合，各跑 60 s 仿真（空地可能无电源，允许电压为零）：
+
+- 种子电网/示例电网：对象数、拓扑、初始告警与内容声明一致；
+- 空地：只有城镇与居民楼装饰，无电气对象；
+- 全部可存档、读档、继续；地形种子/preset 相同则地形一致。
+
+### `E2E-007` 时间、流速与暂停
+
+1× → 10× → 60× → 600× → 暂停 → 编辑 → 恢复：断言 `sim_time` 与墙钟关系、快照 10 Hz、统计 1 Hz、暂停编辑生效、恢复后连续。
+
+## 操作覆盖矩阵
+
+下表把 [`features.md`](features.md) 与 [`ccineud-render.md`](ccineud-render.md) 里的每个游戏操作映射到协议命令与用例组。**render 本地动作**（相机、选择、面板、LOD、提示、声音）不产生协议消息，只列边界。
+
+### 编辑操作
+
+| 游戏操作 | 命令/消息 | 用例组 |
+|:--|:--|:--|
+| 放置站址 / 扩建 / 旋转 | `Place`（`Role::Site`）、`MoveSite`、`SetSiteFrame` | `IT-PLACE-001..005`、`IT-MOVE-005/009/010` |
+| 删除站址（含内容） | `Remove`（站址级联） | `IT-REMOVE-007` |
+| 放置站内元件 | `Place` | `IT-PLACE-007..015/022/024` |
+| 放置站外结构（杆塔） | `Place`（`site = None`） | `IT-PLACE-009/010`、`IT-LINE-022/023` |
+| 放置居民楼 / 地图物 | `Place`（`Role::Element`/`Prop`） | `IT-PLACE-016/020` |
+| 移动/旋转元件（单线图） | `MoveDiagram` | `IT-MOVE-001/003/013` |
+| 移动/旋转元件（地图） | `MoveMap` | `IT-MOVE-004/006/007` |
+| 拖动站框 / 改尺寸 | `MoveDiagram`（站址）、`SetSiteFrame` | `IT-MOVE-002/010` |
+| 拖动端子位置 | 协议缺口（`Pin.frame`），若支持则 `MoveDiagram` | `IT-WIRE-020` |
+| 铺地 / 拆房 / 删装饰 | `SetMapEdit` | `IT-MAP-004..008` |
+| 画单导线线路 | `DrawLine` | `IT-LINE-001..008` |
+| 画三相线路 / 自动立塔 | `Place` × N + `DrawLine` × 3 | `IT-LINE-009/025` |
+| 调整线路路径 / 挂点 | `SetLineRoute` | `IT-LINE-016..019` |
+| 调整线路架设点 | `SetLineAttach` | `IT-LINE-006/019` |
+| 改导线型号 / 高级参数 | `SetLineParams` | `IT-LINE-007`、`IT-ATTR-009/010` |
+| 删除线路 | `RemoveLine` | `IT-REMOVE-005/006`、`IT-LINE-020/021` |
+| 拉导线 | `AddWire` | `IT-WIRE-004..010/022` |
+| 删除导线 | `RemoveWire` | `IT-WIRE-011` |
+| 加/删抽头 | `AddTap`/`RemoveTap` | `IT-WIRE-001..003/012` |
+| 改元件参数（容量/变比/阻抗/户数/曲线） | `SetParams` | `IT-ATTR-004..008` |
+| 改站址样式 / 布局风格 | `SetSiteLayout` | `IT-ATTR-003` |
+| 改名 | `Rename` | `IT-ATTR-001/002` |
+| 成组 / 拆组 / 展开 | `MakeBundle`/`DissolveBundle`/`SetBundleExpanded` | `IT-BUNDLE-001..010` |
+| 台区子框 | `SetSubBox`/`RemoveSubBox` | `IT-ATTR-011` |
+| 框选复制 / 粘贴 | `CopySelection`/`Paste` | `IT-CLIP-001..011` |
+| 撤销 / 重做 | `Undo`/`Redo` | `IT-UNDO-001..018` |
+
+### 运行操作
+
+| 游戏操作 | 命令/消息 | 用例组 |
+|:--|:--|:--|
+| 断路器分/合（单线图、地图近景） | `SetState` | `IT-OPS-001/009` |
+| 隔离开关分/合 | `SetState` | `IT-OPS-002` |
+| 接地开关分/合 | `SetState` | `IT-OPS-003` |
+| 分接头调整 | `SetState` | `IT-OPS-006` |
+| 发电机接入/退出/出力/励磁 | `SetState` | `IT-OPS-004` |
+| 电容器/电抗器投切 | `SetState` | `IT-OPS-005` |
+| 暂停/继续 | `SetPaused` | `IT-OPS-011` |
+| 流速 1/10/60/600 | `SetSpeed` | `IT-OPS-010/013/014` |
+| 负荷水平 0.5–2.0 | `SetLoadLevel` | `IT-OPS-012` |
+
+### 会话、查询与存档
+
+| 游戏操作 | 命令/消息 | 用例组 |
+|:--|:--|:--|
+| 新世界（地图/开局/负荷/时刻） | `SessionCmd::NewWorld` | `IT-SESS-004/005/006`、`E2E-006` |
+| 返回主菜单 | `SessionCmd::BackToMenu` | `IT-SESS-007` |
+| 退出 | `SessionCmd::Quit` / `Exit` | `IT-SESS-008/017` |
+| 视口移动取地形 | `TerrainRequest` → `Terrain` | `IT-MAP-001..003`、`IT-PERF-011` |
+| 打开统计面板 | `RequestHistory` → `History` | `IT-ALARM-014` |
+| 存档 / 读档 / 删除 / 列表 | `StorageCmd` + `Storage` | `IT-SAVE-001..030`、`IT-STOR-*` |
+| UI 设置保存 | `SaveUi` / `LoadSettings` | `IT-SAVE-025/026` |
+| 序号跳变/版本不符 | `RequestResync` | `IT-SESS-013/014`、`IT-PROTO-012` |
+| 首次帧 | `Ready` | `IT-SESS-001/002` |
+| 长操作进度 | `Busy` | `IT-SESS-019` |
+
+### 覆盖检查规则
+
+CI 跑 `IT-BND-008`：解析本文表格中所有 `IT-*` 编号，与测试二进制里的测试函数名集合双向比对；缺函数或函数无编号即失败。新增 `CmdOp`/`RuntimeOp`/消息变体时，必须同时在本矩阵与用例表中加行，否则评审不通过。
+
+## 执行策略、目录与 CI
+
+### 目录
+
+```
+ccineud-testkit/
+  Cargo.toml                 # publish = false; dev-only
+  src/
+    lib.rs
+    fixture.rs               # Fixture 与内容夹具
+    scenario.rs              # 世界构造 DSL 与标准场景
+    driver.rs                # Harness、VirtualClock、Sim
+    peer.rs                  # Peer、Mirror、Pending、协议对账
+    storage.rs               # MemStorage 适配与损坏注入
+    oracle.rs                # INV-* 全量检查
+    trace.rs                 # Trace、摘要、golden
+    rng.rs                   # splitmix64 与随机序列
+    corrupt.rs               # SaveCorruptor
+    assert.rs                # 断言宏与失败打印
+  tests/
+    it_session.rs  it_registry.rs  it_map.rs  it_place_remove.rs
+    it_move.rs  it_attr.rs  it_wire.rs  it_line.rs  it_geo.rs
+    it_bundle.rs  it_clipboard.rs  it_undo.rs  it_ops.rs
+    it_assembly.rs  it_scene.rs  it_alarm.rs  it_proto.rs
+    it_save.rs  it_storage.rs  it_perf.rs  it_robust.rs
+    it_random.rs  it_boundary.rs
+    e2e_acceptance.rs  e2e_three_phase.rs  e2e_double_circuit.rs
+    e2e_content.rs  e2e_recovery.rs  e2e_start_maps.rs  e2e_time.rs
+    golden/                  # Trace::dump 的文本 golden
+  data/
+    corrupt/                 # 固定损坏档样本（可选，主要由 SaveCorruptor 生成）
+```
+
+根 `Cargo.toml` 的 `workspace.members` 增加 `ccineud-testkit`，`default-members` 不变；它只被测试目标使用，不进入 `dist/` 与 wasm 产物。
+
+### 命令
+
+```bash
+# 日常（PR）：全部集成测试；长跑/性能用例标了 #[ignore]，默认不跑
+cargo test -p ccineud-testkit
+
+# 单组
+cargo test -p ccineud-testkit --test it_line
+cargo test -p ccineud-testkit it_line_009
+
+# golden 更新（必须单独提交并 review diff）
+UPDATE_GOLDEN=1 cargo test -p ccineud-testkit --test it_line
+
+# 随机序列（固定 seed 集）
+cargo test -p ccineud-testkit --test it_random
+CCINEUD_FUZZ_SEEDS=0..4096 cargo test -p ccineud-testkit --test it_random -- --ignored --nocapture
+
+# 性能与长跑（nightly，release）
+cargo test -p ccineud-testkit --release --test it_perf -- --ignored --nocapture
+
+# 工程门禁
+cargo clippy --workspace --all-targets --all-features
+cargo build -p ccineud-main --target wasm32-unknown-unknown
+cargo test --workspace
+```
+
+### CI 阶段
+
+| 阶段 | 内容 | 触发 |
+|:--|:--|:--|
+| `check` | fmt、clippy、`IT-BND-*` 静态门禁、wasm 构建 | 每个 PR |
+| `test-fast` | 全部 `it_*`（`#[ignore]` 的长跑/性能默认不跑）、golden 比对 | 每个 PR |
+| `test-random` | 固定 64 seed × 200 步 | 每个 PR |
+| `test-nightly` | 4096 seed 长跑、perf、1 h 仿真、大世界存档 | 每日 |
+| `test-release` | release 下零分配与预算断言 | 每周/发布前 |
+
+失败处理：打印用例编号、seed、命令序列、最近 20 条消息、`DebugSummary`、`Trace::dump()` 尾部；随机失败必须能收缩成最小序列并加入回归用例。
+
+### 测试隔离与并行
+
+- 每个测试拥有独立 `Fixture`、`Harness`、内存存储与进程内无全局可变状态；`cargo test` 默认并行安全。
+- 静态只读夹具允许 `OnceLock` 缓存；测试不得修改它。
+- 性能/内存测量用例使用 `--test-threads=1` 或独立进程（`#[ignore]` + CI 单跑），避免相互干扰。
+- 测试超时：默认用例 10 s，随机/长跑 120 s；超时视为失败并打印当前步骤。
+
+## 对其它 crate 的测试钩子要求
+
+### `ccineud-lib`
+
+| 需求 | 用途 | 优先级 |
+|:--|:--|:--|
+| `Headless` 虚拟时钟注入（`time`、`dt`，含大/零/负值） | 全部时间、流速、预算用例 | P0，阻塞 L2 |
+| `Headless` 内存存储只读访问（`get(key)`、`entries()`） | 存档字节比较、读档前注入 | P0 |
+| `Headless` 存储故障注入（`fail_next`/`fail_op(Quota/Unavailable/Io)`） | `IT-SAVE-029`、`IT-STOR-*` | P0 |
+| 完成事件按提交顺序交付的显式断言入口（或可观测日志） | `IT-STOR-001..003` | P1 |
+| 退出冲刷语义可测（`tick` 返回 `Exit` 后可查已落盘键） | `IT-SESS-008/017`、`IT-SAVE-030` | P1 |
+
+### `ccineud-main`（`testkit` feature）
+
+| 钩子 | 内容 | 用途 |
+|:--|:--|:--|
+| `Main::new(registry, config)` | 从外部构造 `MainHandler`；不读全局注册表 | 全部 L2 |
+| `debug_summary() -> DebugSummary` | 模型版本、`next_obj`、各竞技场占用、`topo_epoch`、求解器状态、仿真时间/流速/实际流速、表版本、绑定版本、计划缓存条目数、每 tick 计数 | oracle 与 `POST` |
+| `binding_report() -> BindingReport` | 单位、节点、部件、地、所有权、绑定校验结果 | `IT-BIND-*` |
+| `model_view() -> ModelView` | 归一化只读模型（对象、引用、放置、状态、路线、分组、地块覆盖） | oracle、组识别、镜像对照 |
+| `assembly_summary() -> AssemblySummary` | 网络键→节点、部件→句柄、组键/成员/长度 | `IT-ASM-*`、`IT-BIND-*` |
+| `rebuild_and_compare() -> AssemblyEquivalence` | 整体重装 vs 当前增量，返回差异列表 | `IT-ASM-008` |
+| `force_solver_failure(bool)` / `set_sim_config(SimConfigPatch)` | 求解失败路径 | `IT-OPS-018..021` |
+| `set_pending_edit(bool)` / `force_core_invalid(bool)` | `EditsPending`/`CoreInvalid` 路径 | `IT-SAVE-006/007`、`IT-OPS-020` |
+| `assemble_only(model, registry)` | 纯函数整体装配（若已公开则不需要钩子） | `IT-DET-004/005` |
+| `set_next_obj(base)` | 设置 `WorldModel.next_obj`（仅测试；用于不同编号起点的确定性用例） | `IT-DET-002` |
+
+约束：`testkit` feature 只增加**只读观察、编号起点设置与显式故障注入**，不改变默认语义；release 构建不启用；钩子函数不得被产品路径调用（`IT-BND-007` 静态检查）。
+
+### `ccineud-common`
+
+| 需求 | 用途 |
+|:--|:--|
+| `RegistryBuilder`（不做语义校验，允许构造非法夹具） | `Fixture::minimal/invalid/extended` |
+| `RegistryMeta` 的独立解码路径（不依赖 `content` feature） | `IT-PROTO-016`、`IT-REG-013` |
+| 纯函数 `mapgen`/`line_geometry` 可从测试直接调用 | `IT-REG-015/016`、`IT-DET-008/009` |
+| 稳定的错误码/文本键枚举 | `IT-ALARM-008`、`IT-ROBUST-009` |
+
+### `ccineud-core`
+
+| 需求 | 用途 | 现状 |
+|:--|:--|:--|
+| `World::restore(config, blob)` | 读档 | 待加（main 文档已列为接口要求） |
+| `set_scheme_window(...)` | 隐式欧拉窗口断言 | 待加 |
+| `export_state` 拒绝 `Dynamic`/`EditsPending` 的诊断可断言 | `IT-ASM-012`、`IT-OPS-020` | 已有 |
+| 求解失败可被 `max_iter`/`atol` 稳定触发 | `IT-OPS-018` | 已有 |
+| 可选：`topo_epoch`/`numeric.rebuilds` 等计数 | `IT-OPS-001/008`、`IT-ASM-005` | main 侧镜像 |
+
+## 分阶段落地计划
+
+| 里程碑 | 前置 | 交付 | 退出门槛 |
+|:--|:--|:--|:--|
+| **M0 Harness 骨架** | `ccineud-common` 有 `proto`/`registry`/`content`；lib `headless` 可跑 `tick` | `ccineud-testkit` 骨架、`Fixture::baseline/minimal`、`Peer` 编解码、`Trace`、`Harness::boot`、`IT-PROTO-001..020`、`IT-REG-001..020` | 握手与注册表用例全绿；golden 机制可用 |
+| **M1 模型与编辑** | main 有 `GameWorld`、`model`、`edit` 最小闭环 | `Scenario`、`Sim`、`Oracle` 模型不变量、`IT-PLACE/REMOVE/MOVE/ATTR/WIRE/BUNDLE/CLIP/UNDO` | 每条 `CmdOp` 正负例可跑；撤销/重做往返 |
+| **M2 装配与线路组** | main 有 `assemble`、`line_groups`、绑定表 | `IT-ASM/BIND/LINE/GEO`、黄金网表、增量等价、组矩阵性质 | 整体 vs 增量逐项一致；组识别全覆盖 |
+| **M3 仿真与显示** | core 推进可用、`Simulator`、显示表、告警 | `IT-OPS/SCENE/ALARM`、注入黄金用例、失败恢复 | 时间/流速/注入/表/告警全绿 |
+| **M4 存档** | `to_bytes/from_bytes`、core `restore` | `IT-SAVE/STOR`、`SaveCorruptor`、`save_corpus` | 往返字节相同；每段损坏被拒；事务性 |
+| **M5 会话与协议** | `MainHandler`、runtime 状态机、消息全量 | `IT-SESS`、`E2E-001..007`、重同步 | 验收链路全绿；重同步一致 |
+| **M6 规模与长跑** | M1–M5 | `IT-PERF/ROBUST/RAND`、CI 分阶段、golden 回归 | 预算达标；4096 seed 长跑；1 h 无泄漏 |
+
+每个里程碑结束时把新增的「文档没写死、实现定下来」的取舍补进 `progress.md`，并把本文件里标记「固定一种并记录」的语义（如 `Place` 两种放置都缺省、`MakeBundle` 替换语义、`MoveDiagram` 站址、`SetParams` 作用于线路、抽头自连）收口到 main 文档。
+
+## 开放问题与风险
+
+| 编号 | 问题 | 影响 | 建议 |
+|:--|:--|:--|:--|
+| `OPEN-01` | `Headless` 当前没有可注入的虚拟时钟与存储访问 | 时间/存档用例无法确定性地跑 | 作为 lib 的 P0 测试钩子实现（「对其它 crate 的测试钩子要求」的 lib 小节） |
+| `OPEN-02` | `main` 尚无外部可构造的 `Main` 入口与 `testkit` 钩子 | L2 无法启动 | M0 同步实现最小构造入口 |
+| `OPEN-03` | `Pin.frame` 拖动没有对应 `CmdOp` | 端子位置无法编辑 | 在 main 文档补命令或明确不可拖动；本文按 `IT-WIRE-020` 标记缺口 |
+| `OPEN-04` | `SetParams` 是否接受线路、是否允许改 `dims` | 用例二义 | 在 main 文档固定；本文按「拒绝、用 `SetLineParams`」写，若改变需同步 |
+| `OPEN-05` | `MakeBundle` 对「成员已在别的分组」的替换语义 | 用例二义 | 在 main 文档固定；本文按「整体替换/移出旧组」写 |
+| `OPEN-06` | `Undo/Redo` 的粒度是一条命令还是一批 | 撤销栈用例 | 按 main 文档「每条命令记墓碑」写；若改成批级需同步 |
+| `OPEN-07` | 自动存档 5 分钟是墙钟，测试需要虚拟时钟快进 | 用例无法在真实时间等待 | 依赖 `OPEN-01`；或注入「自动存档计时器」测试钩子 |
+| `OPEN-08` | `core` 的 `World::restore`、`set_scheme_window` 未实现 | M4/欧拉窗口用例阻塞 | 按 main 文档接口要求推进 |
+| `OPEN-09` | 大世界性能阈值依机器而异 | CI 不稳定 | 只断言预算与相对退化；绝对数值记录不门禁 |
+| `OPEN-10` | `n=6` 双回共塔是否真的并成一组 | 语义分歧 | 以 main 文档「两端元件相同即同组」为准；若不希望，需在文档改识别键 |
+| `OPEN-11` | `speed = 0` 与暂停的关系 | 用例二义 | 在 main 文档固定；本文两种都测并标记 |
+| `OPEN-12` | 告警再次出现时 id 是否复用 | 去重用例 | main 文档已定 `hash(code, subjects)`；本文按同 id 写 |
+
+## 附：harness 关键接口汇总
+
+```rust
+// ---- 夹具 ----
+pub struct Fixture { pub name: &'static str, pub registry: Registry, pub meta: RegistryMeta }
+pub fn baseline() -> Fixture;
+pub fn minimal() -> Fixture;
+pub fn extended() -> Fixture;
+pub fn stress() -> Fixture;
+pub fn invalid(rule: RuleId) -> Fixture;
+
+// ---- 驱动 ----
+pub struct Harness { /* fixture, headless, main, clock, peer, req, trace */ }
+impl Harness {
+    pub fn new(fixture: Fixture) -> Harness;
+    pub fn new_with_id_base(fixture: Fixture, id_base: u64) -> Harness;  // 测试用编号起点
+    pub fn boot(&mut self) -> BootInfo;
+    pub fn new_world(&mut self, spec: &NewWorldSpec);
+    pub fn cmd(&mut self, cmds: &[CmdOp]) -> AckView;
+    pub fn ops(&mut self, ops: &[RuntimeOp]) -> AckView;
+    pub fn tick(&mut self);
+    pub fn tick_dt(&mut self, dt: f64);
+    pub fn run_wall(&mut self, secs: f64);
+    pub fn run_sim(&mut self, sim_secs: f64);
+    pub fn save(&mut self, slot: SaveSlot) -> SaveResultView;
+    pub fn load(&mut self, slot: SaveSlot) -> LoadResultView;
+    pub fn save_ui(&mut self, blob: &[u8]);
+    pub fn resync(&mut self);
+    pub fn quit(&mut self) -> bool;
+    pub fn peer(&self) -> &Peer;
+    pub fn debug(&self) -> DebugSummary;
+    pub fn assert_invariants(&self);
+}
+
+// ---- 假渲染端 ----
+pub struct Peer { /* mirror, pending, seqs, protocol */ }
+impl Peer {
+    pub fn send(&mut self, msg: RenderMsg);
+    pub fn ingest(&mut self, bytes: &[u8]);
+    pub fn mirror(&self) -> &Mirror;
+    pub fn object(&self, id: ObjId) -> Option<&ObjView>;
+    pub fn value(&self, subject: SubjectRef, metric: MetricId) -> Option<f32>;
+    pub fn assert_no_pending(&self);
+}
+
+// ---- 直连路径 ----
+pub struct Sim<'a> { /* game, registry: &'a Fixture, tick */ }
+impl<'a> Sim<'a> {
+    pub fn new(fixture: &'a Fixture, spec: &WorldSpec) -> Sim<'a>;
+    pub fn apply(&mut self, cmds: &[CmdOp]) -> EditReportView;
+    pub fn advance(&mut self, sim_secs: f64) -> SimSummary;
+    pub fn assembly(&self) -> AssemblySummary;
+    pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence;
+    pub fn force_solver_failure(&mut self);
+    pub fn set_sim_config(&mut self, patch: SimConfigPatch);
+}
+
+// ---- 轨迹 ----
+pub struct Trace { /* events, digest */ }
+impl Trace {
+    pub fn digest(&self) -> u64;
+    pub fn dump(&self) -> String;
+    pub fn assert_same(&self, other: &Trace);
+}
+
+// ---- 损坏注入 ----
+pub struct SaveCorruptor;
+impl SaveCorruptor {
+    pub fn flip_byte(bytes: &mut [u8], section: Section, offset: usize);
+    pub fn truncate(bytes: &mut Vec<u8>, at: usize);
+    pub fn bad_header(bytes: &mut [u8], field: HeaderField);
+    pub fn tamper_binding(bytes: &mut [u8], field: BindingField);
+}
+```
+
+实现约定：
+
+1. 所有测试断言失败信息必须包含用例编号、当前 tick、最近一条请求号、失败命令原文与期望/实际码。
+2. `Harness` 的每个公开方法都在内部跑 `assert_invariants` 的轻量版（模型不变量 + 协议版本），重量版由用例显式调用；这样失败定位在第一个违反点。
+3. 不在 harness 里使用 `unwrap`/`expect` 处理用户输入路径；错误一律转成带错误码的断言失败。
+4. 新增 `CmdOp`/`RuntimeOp`/消息时，先在本文「操作覆盖矩阵」加行，再实现 harness 方法，最后写用例；顺序反了会在评审被打回。
+

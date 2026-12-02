@@ -9,6 +9,7 @@
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（原型、材质、符号、度量、规则、表达式与原语数据）的数据结构，纯函数的地图生成与放置谓词求值（`mapgen`）和线路几何（`line_geometry`），以及首版内容包：构造注册表（元件/线路/站址/地图物原型，材质与地图预设，符号与地图外观，度量、告警规则、数据表与预设、开局场景）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
+- `ccineud-testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`
 - `web/`：web端主目录，包括html，js，css，静态资源
 - `doc/`：文档
 - `dist/`：构建输出目录
