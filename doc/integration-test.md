@@ -170,7 +170,7 @@ impl Harness {
     pub fn tick_until(&mut self, pred: impl Fn(&Mirror) -> bool, max_ticks: u32);
     pub fn run_wall(&mut self, secs: f64);                 // 按当前 dt 推进墙钟
     pub fn run_sim(&mut self, sim_secs: f64);              // 推进到 `sim_time` 增长指定值
-    pub fn terrain(&mut self, chunks: &[ChunkKey]) -> Vec<TerrainChunk>;
+    pub fn terrain(&mut self, chunks: &[ChunkKey]) -> Vec<ChunkTerrain>;
     pub fn history(&mut self, range: HistoryRange) -> History;
     pub fn save(&mut self, slot: SaveSlot) -> SaveResultView;  // 仅 Playing
     pub fn list_saves(&mut self) -> Vec<EntryInfo>;
@@ -298,8 +298,8 @@ pub struct FixtureView {          // Harness 保留的部分
 | 夹具 | 内容 | 用途 |
 |:--|:--|:--|
 | `baseline()` | `ccineud-common::content::build()` 的完整首版内容 | 绝大多数用例；与真实内容一致 |
-| `minimal()` | 1 个元件原型（含单线图符号、地图模型与端子锚点）、1 个结构元件原型（2 挂点）、1 个线路原型、1 个地图物、1 材质、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
-| `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新材质 + 新装饰 + 新符号 + 新地图模型/端子锚点 + 新度量/规则 | 内容边界验收：只改内容，main/render 零改动 |
+| `minimal()` | 1 个元件原型（含单线图符号、地图模型与端子锚点）、1 个结构元件原型（2 挂点）、1 个线路原型、1 个地图物、1 地块类型、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
+| `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新地块类型 + 新地图物 + 新符号 + 新地图模型/端子锚点 + 新度量/规则 | 内容边界验收：只改内容，main/render 零改动 |
 | `stress()` | `baseline` + 高维原型（64 相、128 固定端口、64 挂点、16 内部网络） | 无容量上限、线性展开、计划缓存 |
 | `invalid(rule)` | 对 12 条启动校验各造一份违规注册表 | `IT-REG` 负例；每份只违反一条，便于定位 |
 | `alternate_thresholds()` | `baseline` + 改过的电压/频率/负载阈值表 | 告警规则数据驱动 |
@@ -421,7 +421,7 @@ impl Rng {
 | `INV-MODEL-06` | 角色结构：电气元件有端口、`dims` 与 `Placement.diagram`；结构元件没有端口/抽头/电气原语、`Placement.diagram = None`、`route_ports` 非空；`Line` 两端是不同元件的引脚；`Prop` 无端口、无单线图位置；模型里没有站址/子框/导线这类容器对象或连接对象 |
 | `INV-MODEL-07` | `model.version` 单调；一批有模型改动时恰好 +1；纯运行操作/暂停/流速不改版本 |
 | `INV-MODEL-08` | 抽头只挂在 `Proto.taps` 声明的网络槽上（`Internal` 或 `WorldGround`）；挂点只出现在结构元件上；`grounding` 原型可有多个实例（并联接地），每个实例的计划恰有一个 `WorldGround` 与一个 `Earth` 槽 |
-| `INV-MODEL-09` | 地图 `ChunkEdit` 的材质存在、装饰下标在生成数组范围内；地块覆盖不产生世界对象 |
+| `INV-MODEL-09` | 地图 `ChunkEdit` 的地块类型存在、块内下标在 `0..TILES_PER_CHUNK` 内；地块覆盖不产生世界对象 | 越界/未知类型拒绝；对象数不变 |
 | `INV-MODEL-10` | 删除对象后，模型里不再有指向它的句柄（墓碑除外）；撤销只经墓碑恢复 |
 | `INV-MODEL-11` | 每个对象（元件、线路、引脚、地图物、显示分组）的 `ObjId` 在删除后到撤销前解析失败，撤销后仍是同一编号 |
 | `INV-MODEL-12` | 每个元件都有且只有一个地图位置（`Placement.map` 必填），有电气端口的元件还有一个单线图位置；元件之间没有自动排版，位置只由命令决定；`group_id` 只是元件上的整数，不是对象 |
@@ -534,7 +534,7 @@ impl Rng {
 | `IT-DET-005` | 同一模型「整体装配」与「逐元件/逐线路组增量维护」 | 按 `NodeKey`/`PartKey` 归属与端子连接逐项相同（不比较槽位下标） |
 | `IT-DET-006` | 随机编辑序列固定 64 个 seed，每 seed 200 步 | 每步 oracle 通过；最终模型/表/存档一致 |
 | `IT-DET-007` | 计划展开：同一 `(ProtoId, dims)` 编译两次、不同实例各一次 | 程序与部件编号逐项相同 |
-| `IT-DET-008` | 地图生成：同一 `(preset, seed, chunk)` 在 main 与 render 侧 `mapgen` 各求一次 | 地块与装饰数组逐项相同 |
+| `IT-DET-008` | 地图生成：同一 `(preset, seed, chunk)` 在 main 与 render 侧 `mapgen` 各求一次 | `ChunkTerrain` 逐位相同；起始场景放置逐项相同，无装饰数组 |
 | `IT-DET-009` | 线路几何：main 与 render 侧 `line_geometry` 各求一次 | 端点、折线、长度、骨架逐项相同 |
 | `IT-DET-010` | 高流速 600× 下连续 10 s 墙钟 | 快照仍 10 Hz；`sim_time` 与 `achieved_speed` 一致；无 NaN |
 | `IT-DET-011` | 录制「主菜单 → 新世界/读档 → 完整会话 → 退出」的消息与命令/操作流，在全新实例上重放 | 每步 `Ack`、`RegistryMeta`/世界消息序列与轨迹摘要相同；最终存档字节相同 |
@@ -638,7 +638,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `NEG-08` | 同一批 10 000 条命令 | 在预算内逐条处理；失败即停；不改语义 |
 | `NEG-09` | 重复发完全相同的命令 | 第二次按正常校验结果处理（允许创建第二个对象或按角色拒绝），不得静默去重 |
 | `NEG-10` | 会话在 `Menu`/`Boot`/`Fatal` 时发编辑命令 | 拒绝并保持原状态；`Fatal` 后不再响应 |
-| `NEG-11` | 未知 `ProtoId`/`preset`/`ConductorType`/`MaterialId`/`MetricId` | 拒绝；不猜测、不默认 0 |
+| `NEG-11` | 未知 `ProtoId`/`preset`/`ConductorType`/`TileId`/`MetricId` | 拒绝；不猜测、不默认 0 |
 | `NEG-12` | 批内前一条命令删除了后一条要引用的对象 | 后一条失败；已应用部分保留；`cmd_index` 指向后一条 |
 | `NEG-13` | 同一批内对同一对象做两次互斥操作（删除两次、改两次） | 第一次生效，第二次按已删除/已更新语义失败或生效（按 main 规则），结果确定 |
 | `NEG-14` | 命令引用的对象在批内被前一条命令移动后，后一条仍用旧坐标/旧引用 | 按当前模型状态校验；不 read-ahead |
@@ -707,14 +707,14 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-REG-005` | 挂点约束：带电气端口或原语的原型声明挂点、挂点键重复、位置表达式引用状态/维度、结构元件 0 挂点 | 逐条拒绝（校验第 9 条） |
 | `IT-REG-006` | 型号数据表：`r0/x0/c0` 为负、两者同时为 0、`k_x/k_c` 为负或 ≥1、列缺失 | 逐条拒绝（校验第 11 条） |
 | `IT-REG-007` | 接地网：`Earth` 槽出现在非 `grounding` 原型上、`grounding` 原型缺 `WorldGround`↔`Earth` 的 `Resistor`、同一计划出现两个 `Earth` 或两个 `WorldGround` 槽 | 拒绝（校验第 10 条） |
-| `IT-REG-008` | 地图预设：图层依赖成环、材质/装饰原型不存在、`PropRule.proto` 非 `Prop` 角色 | 逐条拒绝（校验第 8 条） |
+| `IT-REG-008` | 地图预设：图层依赖成环、`elevation` 层不存在、`tiles`/`fallback` 地块类型不存在、`SceneRule.proto` 非 `Element`/`Prop`、有端口原型缺 `diagram` | 逐条拒绝（校验第 8 条） |
 | `IT-REG-009` | 符号：多边形不闭合、颜色引用不存在、`owner` 不存在/不匹配、变体引用不存在状态槽 | 逐条拒绝（校验第 6 条） |
 | `IT-REG-010` | 全部元件原型 × 预设 × 维度组合编译计划 | 无 `ContentError`；计划缓存的键覆盖全部组合 |
 | `IT-REG-011` | 同一 `(ProtoId, dims)` 编译两次 | 程序、部件编号、端子数逐项相同 |
-| `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新材质/装饰/符号/地图模型/端子锚点/度量 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
+| `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新地块类型/新地图物/新符号/地图模型/端子锚点/度量 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
 | `IT-REG-013` | `RegistryMeta` 编解码：用 render 子集类型 + 无 `content` feature 的解码器 | 成功；不含构建计划/表达式程序（含地图端口锚点表达式）/矩阵规格/媒体数据；含 schema/content、地图预设、图层、挂点描述、单线图符号与地图模型；同一注册表重发字节相同 |
 | `IT-REG-014` | 存档的 content/schema 与当前注册表不符 | 读档整体拒绝并指出不符项；主菜单与注册表不动，无会话产生 |
-| `IT-REG-015` | 地图生成确定性：`(preset, seed, chunk)` 两次、负坐标块、跨块边界 | 地块数组与装饰数组逐项相同；装饰不可编辑、不进存档 |
+| `IT-REG-015` | 地图生成确定性：`(preset, seed, chunk)` 两次、负坐标块、跨块边界 | `ChunkTerrain` 逐位相同；起始场景产物是普通对象、随存档保存，不随区块 |
 | `IT-REG-016` | `line_geometry` 黄金值：端点取两端 `Pin.map`、抽头端退化到元件占地中心、`Waypoint`/`Tower` 混排、旋转 90/180/270 | 与手算值一致（容差 1e-9）；`BadRoutePort` 等拒绝规则返回诊断 |
 | `IT-REG-017` | 计划缓存：重复 `(ProtoId,dims)` 不新增；不同 dims 各一条；内容哈希变化后旧缓存失效 | 缓存条目数与组合数一致；哈希变化触发 `ContentError` 拒绝旧档 |
 | `IT-REG-018` | `stress` 夹具：64 相、128 端口、64 挂点、16 内部网络 | 计划展开与装配线性完成（时间上限宽松，只防二次方）；无容量常量截断 |
@@ -728,18 +728,20 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-MAP-001` | `TerrainRequest` 单块/多块/重复块 | 每块恰好一条 `Terrain`（请求号、`ChunkKey`、32×32 LOD0、装饰数组）；顺序确定 |
+| `IT-MAP-001` | `TerrainRequest` 单块/多块/重复块 | 每块恰好一条 `Terrain`（请求号、`ChunkKey`、32×32 LOD0 `TileCell` 数组）；顺序确定 |
 | `IT-MAP-002` | 负坐标块、远离原点块、`i32::MIN/MAX` 块键 | 正常生成；不 panic；不溢出 |
 | `IT-MAP-003` | 同一块连续请求两次 | 内容相同；缓存命中；不重复生成 |
-| `IT-MAP-004` | `SetMapEdit`：材质覆盖单块/多块、同一块多次 | 覆盖生效；`Terrain` 重发反映；撤销恢复上一覆盖集合 |
-| `IT-MAP-005` | `SetMapEdit` 删除装饰：合法下标、越界下标、重复删除 | 合法生效；越界拒绝；重复删除幂等或报错（固定一种） |
-| `IT-MAP-006` | 覆盖材质为水面/道路后放置元件与地图物 | 放置谓词按新材质拒绝/允许；不读生成原值 |
+| `IT-MAP-004` | `SetMapEdit`：`set` 写单块/多块、同一块多次、`clear` 删除覆盖 | 覆盖按补丁合并生效；`clear` 回到生成值；`Terrain` 重发反映；撤销恢复旧覆盖集合 |
+| `IT-MAP-005` | `SetMapEdit` 非法下标/未知地块类型：越界下标、未注册 `TileId` | 拒绝；世界不变 |
+| `IT-MAP-006` | 覆盖地块类型为水面/道路后放置元件与地图物 | 地块闸门按新地块类型与原型标签拒绝/允许；不读生成原值 |
 | `IT-MAP-007` | `SetMapEdit` 的 `chunk` 与 `edit` 不匹配（编辑越出块内下标范围） | 拒绝；世界不变 |
-| `IT-MAP-008` | 地表修改与存档：改材质后存档读档 | 覆盖保留；生成装饰与 `removed` 集合保留；地图对象不混入 |
+| `IT-MAP-008` | 地表修改与存档：改地块类型后存档读档 | 覆盖保留；区块缓存重建后与存档前逐位一致；地图对象都在 `WorldModel`、不混入区块 |
 | `IT-MAP-009` | 元件/地图物占用与 `Free` 谓词 | 占用由模型派生（不进地形）；删除后地块可再放置 |
-| `IT-MAP-010` | 地形装饰不可选中/不可编辑 | 无命令可引用生成装饰；`EraseDecor` 只作用于生成数组 |
+| `IT-MAP-010` | 区块加载/卸载不影响对象：加载区块、卸载再重载、清空缓存 | `WorldModel` 对象与仿真结果不变；重载后 `ChunkTerrain` 逐位相同 |
 | `IT-MAP-011` | 元件地图放置与 `Pin.map` 更新：`Place` 给矩形、`MoveMap`/`MoveDiagram`/旋转/`SetParams` 之后 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；抽头保持 `None`；引用它的线路 `length_km` 同步更新；没有自动排版 |
 | `IT-MAP-012` | 地图模型与端子投影：`Visuals.map` 三角化、`Pin.map` 投到屏幕 | 元件模型按 `Placement.map` 绘制；端子屏幕位置与 `Pin.map` 投影一致；没有地图锚点的引脚（抽头）不画 |
+| `IT-MAP-013` | `PackedIntArray` 与调色板容器：单值、局部调色板、直接模式、跨字读写、调色板增长/转直接模式、`compact` | 每一步读出的 `TileCell` 与逐项写入一致；`compact` 前后语义不变；同一块导出字节固定 |
+| `IT-MAP-014` | 起始场景：同一 `(preset, seed)` 生成两次；换种子；读档 | 放置列表逐项相同（原型/预设/占地/单线图位置/发号顺序）；产物是普通 `Element`/`Prop`、可删除、随存档往返；读档不重跑 |
 
 ## 用例清单（二）：编辑命令
 
@@ -803,7 +805,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-MOVE-004` | `MoveMap` 杆塔 | 引用线路的挂点世界坐标变化 → `length_km`、组骨架长度与矩阵重算；塔位中心进骨架，变化足以拆并组时按结构脏重建 |
 | `IT-MOVE-005` | 旋转杆塔 90/180/270 | 挂点按放置旋转；线路长度变化；`route_port` 下标不变 |
 | `IT-MOVE-006` | `MoveMap`/`MoveDiagram` 后 `Pin.map` 重算 | 每个固定端口的新 `Pin.map` 与锚点表达式 + 新放置一致（容差 1e-9）；引用它的线路端点与之相同 |
-| `IT-MOVE-007` | `SetMapEdit` 移动式铺地：同一 chunk 多次覆盖 | 后写覆盖前写；撤销回到上一状态；`removed` 集合并集 |
+| `IT-MOVE-007` | `SetMapEdit` 移动式铺地：同一 chunk 多次 `set`/`clear` | 后写覆盖前写、`clear` 删除对应覆盖；撤销回到上一状态；区块缓存重发一致 |
 | `IT-MOVE-008` | 移动/旋转到相同位置（no-op） | 按正常命令接受；版本 +1、撤销 +1（固定语义），但模型/装配结果相同 |
 | `IT-MOVE-009` | 拖动过程的 20 条 `MoveDiagram` 作为一批/多批 | 每条一个 `Ack`；多批各一个撤销项；最终位置正确；无中间态泄漏 |
 | `IT-MOVE-010` | 混合选择元件/结构元件/地图物移动 | `MoveMap`/`MoveDiagram` 分别只作用于有对应放置的对象；角色不符的条目失败并给出索引 |
@@ -1097,10 +1099,10 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-PROTO-010` | 增量先于新表 | 旧表继续服务；新增对象取不到值时按 0；`Table` 迟到不触发重同步 |
 | `IT-PROTO-011` | 表/快照顺序：表先于快照、快照先到、表丢失 | 第一种正常；第二种丢弃；第三种请求重同步 |
 | `IT-PROTO-012` | `WorldFull` 重同步 | 镜像整体替换；选择/派生缓存按新编号校验；地形缓存种子不变时复用 |
-| `IT-PROTO-013` | 未知 `ProtoId`/`MetricId`/`MaterialId`/`ObjKind` | 整条对象/消息拒绝；不猜测、不默认 0 |
+| `IT-PROTO-013` | 未知 `ProtoId`/`MetricId`/`TileId`/`ObjKind` | 整条对象/消息拒绝；不猜测、不默认 0 |
 | `IT-PROTO-014` | `Ack` 对账 | 每个 `Cmd`/`Ops` 一个 `Ack`；`req` 匹配；超时未到按同步错误处理 |
 | `IT-PROTO-015` | `ObjRef` 种类不符 | 错误码；不应用到错误竞技场 |
-| `IT-PROTO-016` | `RegistryMeta` 表现子集 | 用 render 类型解码；无 `content` feature；含 schema/content、符号/材质/地图预设/挂点描述；同一注册表重复编码字节相同 |
+| `IT-PROTO-016` | `RegistryMeta` 表现子集 | 用 render 类型解码；无 `content` feature；含 schema/content、符号/地块类型/地图预设/挂点描述；同一注册表重复编码字节相同 |
 | `IT-PROTO-017` | 随机字节 fuzz 10 000 例 | 解码不 panic；错误有界；内存不爆炸 |
 | `IT-PROTO-018` | 随机「形状合法、内容非法」消息 fuzz 5 000 例 | main 不 panic；错误码稳定；会话状态不乱 |
 | `IT-PROTO-019` | 消息量预算 | `WorldDelta` 数百 B–数 KB；`Table` 数十–数百 KB；`Snapshot` 行数 × 4 B；`WorldFull` 线性 |
@@ -1254,7 +1256,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 ### `E2E-004` 内容扩展（零引擎改动）
 
-`extended` 夹具：新增避雷器、新塔型（64 挂点）、新材质、新装饰、新符号、新地图模型/端子锚点、新度量/规则。断言：
+`extended` 夹具：新增避雷器、新塔型（64 挂点）、新地块类型、新地图物、新符号、新地图模型/端子锚点、新度量/规则。断言：
 
 - 启动校验通过、`content` 哈希不同；
 - 放置、接线、架线、仿真、告警、显示表、存档、读档、`RegistryMeta` 解码全部可用；
@@ -1270,7 +1272,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 主菜单 `NewWorld` 6 种组合，每种各跑 60 s 仿真后 `leave_game` 再开下一种（空地可能无电源，允许电压为零）：
 
 - 种子电网/示例电网：对象数、拓扑、初始告警与内容声明一致；
-- 空地：只有城镇与居民楼装饰，无电气对象；
+- 空地：只有城镇与居民楼对象，无电气对象；
 - 全部可存档、退出、从主菜单读档、继续；地形种子/preset 相同则地形一致；跨局 `ObjId` 不复用。
 
 ### `E2E-007` 时间、流速与暂停
@@ -1291,7 +1293,8 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 | 移动/旋转元件（单线图） | `MoveDiagram` | `IT-MOVE-001/002/009` |
 | 移动/旋转元件（地图） | `MoveMap` | `IT-MOVE-003/004/005/006`、`IT-MAP-011/012` |
 | 拖动端子位置 | 协议缺口（`Pin.frame`），若支持则 `MoveDiagram` | `IT-WIRE-017` |
-| 铺地 / 拆房 / 删装饰 | `SetMapEdit` | `IT-MAP-004..008` |
+| 铺地 | `SetMapEdit` | `IT-MAP-004..008` |
+| 拆房 / 删装饰 | `Remove` | `IT-MOVE-001..` |
 | 画单导线线路（地图或单线图） | `DrawLine`（`a`/`b` 是引脚） | `IT-LINE-001..008`、`IT-WIRE-020` |
 | 画三相线路 / 自动立塔 | `Place` × N + `DrawLine` × 3 | `IT-LINE-009/028` |
 | 调整线路路径 / 挂点 | `SetLineRoute` | `IT-LINE-018..020` |
