@@ -298,8 +298,8 @@ pub struct FixtureView {          // Harness 保留的部分
 | 夹具 | 内容 | 用途 |
 |:--|:--|:--|
 | `baseline()` | `ccineud-common::content::build()` 的完整首版内容 | 绝大多数用例；与真实内容一致 |
-| `minimal()` | 1 个站址原型、1 个元件原型、1 个线路原型、1 个地图物、1 材质、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
-| `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新材质 + 新装饰 + 新符号 + 新度量/规则 | 内容边界验收：只改内容，main/render 零改动 |
+| `minimal()` | 1 个站址原型、1 个元件原型（含单线图符号、地图模型与端子锚点）、1 个线路原型、1 个地图物、1 材质、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
+| `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新材质 + 新装饰 + 新符号 + 新地图模型/端子锚点 + 新度量/规则 | 内容边界验收：只改内容，main/render 零改动 |
 | `stress()` | `baseline` + 高维原型（64 相、128 固定端口、64 挂点、16 内部网络） | 无容量上限、线性展开、计划缓存 |
 | `invalid(rule)` | 对 12 条启动校验各造一份违规注册表 | `IT-REG` 负例；每份只违反一条，便于定位 |
 | `alternate_thresholds()` | `baseline` + 改过的电压/频率/负载阈值表 | 告警规则数据驱动 |
@@ -423,6 +423,8 @@ impl Rng {
 | `INV-MODEL-09` | 地图 `ChunkEdit` 的材质存在、装饰下标在生成数组范围内；地块覆盖不产生世界对象 |
 | `INV-MODEL-10` | 删除对象后，模型里不再有指向它的句柄（墓碑除外）；撤销只经墓碑恢复 |
 | `INV-MODEL-11` | 每个站/线路组的 `ObjId` 在删除后到撤销前解析失败，撤销后仍是同一编号 |
+| `INV-MODEL-12` | 每个站内元件恰有一个地图位置：`Placement.map` 显式放置，或 `Site.plan` 里 `element` 指向它的设备块；设备块互不重叠；显式放置是打包的固定障碍，`plan` 重建不移动它 |
+| `INV-MODEL-13` | 每个固定端口（或线路端）的 `Pin.map` 与 `Visuals.map_ports`（线路端为 `line_geometry` 落点）+ 元件放置一致，随 `MoveMap`/旋转/`SetParams`/站址移动/`plan` 重建更新；抽头的 `Pin.map = None`；没有地图锚点的引脚不参与地图显示，但不影响 `AddWire` 的合法性 |
 
 ### 装配与绑定不变量（`INV-ASM-*`）
 
@@ -708,8 +710,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-REG-009` | 符号：多边形不闭合、颜色引用不存在、`owner` 不存在/不匹配、变体引用不存在状态槽 | 逐条拒绝（校验第 6 条） |
 | `IT-REG-010` | 全部原型 × 预设 × 维度组合编译计划 | 无 `ContentError`；计划缓存的键覆盖全部组合 |
 | `IT-REG-011` | 同一 `(ProtoId, dims)` 编译两次 | 程序、部件编号、端子数逐项相同 |
-| `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新材质/装饰/符号/度量 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
-| `IT-REG-013` | `RegistryMeta` 编解码：用 render 子集类型 + 无 `content` feature 的解码器 | 成功；不含构建计划/表达式程序/矩阵规格/媒体数据；含 schema/content、地图预设、图层、挂点描述；同一注册表重发字节相同 |
+| `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新材质/装饰/符号/地图模型/端子锚点/度量 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
+| `IT-REG-013` | `RegistryMeta` 编解码：用 render 子集类型 + 无 `content` feature 的解码器 | 成功；不含构建计划/表达式程序（含地图端口锚点表达式）/矩阵规格/媒体数据；含 schema/content、地图预设、图层、挂点描述、单线图符号与地图模型；同一注册表重发字节相同 |
 | `IT-REG-014` | 存档的 content/schema 与当前注册表不符 | 读档整体拒绝并指出不符项；主菜单与注册表不动，无会话产生 |
 | `IT-REG-015` | 地图生成确定性：`(preset, seed, chunk)` 两次、负坐标块、跨块边界 | 地块数组与装饰数组逐项相同；装饰不可编辑、不进存档 |
 | `IT-REG-016` | `line_geometry` 黄金值：端点裁剪、`from == to`、首节点在足迹内、线段全在足迹内、`Waypoint`/`Tower` 混排、旋转 90/180/270 | 与手算值一致（容差 1e-9）；拒绝规则返回诊断 |
@@ -719,6 +721,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-REG-020` | 表达式与程序：`Expr` 类型正确、引用存在、无环；编译成 `Instr` 后栈类型与栈深正确；计划程序不含 `Arg`/`Stat`/`Limit`，派生度量只经 `Arg`，规则程序只经 `Arg`/`Stat`/`Limit`；`Arg`/`Stat` 下标与规则返回类型正确 | 随机表达式/程序 1000 例与 AST 参考求值一致（容差 1e-12）；越界 `Arg`/`Stat`、类型错与规则返回非 bool 在启动校验期拒绝 |
 | `IT-REG-021` | `ContentSource` 生命周期：启动加载一次；`Menu` 中 stamp 变化才重载 | 未变化时不重复 `load`；变化时重新加载 + 校验并重发 `RegistryMeta`；失败进 `Fatal` |
 | `IT-REG-022` | 内容刷新前后计划缓存 | 内容哈希变化后旧计划缓存作废；新注册表下同一 `(ProtoId, dims)` 重新编译；不跨注册表复用计划 |
+| `IT-REG-023` | 地图模型与端子锚点：元件缺 `Visuals.map`、`map_ports.len() != ports.len()`、锚点表达式引用状态/维度、锚点非有限值、`PlaceRules.priority/anchor` 非法 | 逐条拒绝（校验第 5/6 条）；合法内容的地图模型与锚点通过，进入 `RegistryMeta` 的表现子集不含 `map_ports` 表达式 |
 
 ### 地图与地块 `IT-MAP`
 
@@ -734,6 +737,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-MAP-008` | 地表修改与存档：改材质后存档读档 | 覆盖保留；生成装饰与 `removed` 集合保留；地图对象不混入 |
 | `IT-MAP-009` | 站址/元件占用与 `Free` 谓词 | 占用由模型派生（不进地形）；删除后地块可再放置 |
 | `IT-MAP-010` | 地形装饰不可选中/不可编辑 | 无命令可引用生成装饰；`EraseDecor` 只作用于生成数组 |
+| `IT-MAP-011` | 站内元件逐台落图：自动设备块、`MoveMap` 改显式放置、再放新元件触发重打包 | 每个元件恰有一个地图位置；显式放置不随重打包移动；设备块不重叠；`Pin.map` 与增量一起更新 |
+| `IT-MAP-012` | 地图模型与端子投影：`Visuals.map` 三角化、`Pin.map` 投到屏幕 | 元件模型按设备块/显式矩形绘制；端子屏幕位置与 `Pin.map` 投影一致；没有地图锚点的引脚不画 |
 
 ## 用例清单（二）：编辑命令
 
@@ -861,6 +866,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-WIRE-021` | 抽头建在站外结构上 | 拒绝（站外结构无内部网络/抽头） |
 | `IT-WIRE-022` | 导线两端为同一线路的两端（短路线路） | 允许；core 给出结果；组识别端锚点为空/相同的行为确定 |
 | `IT-WIRE-023` | 网络 oracle：从镜像重算并查集，与 `DebugSummary` 的节点数/`NodeKey` 集合比较 | 逐项相同（`IT-ASM` 配合） |
+| `IT-WIRE-024` | 同一对引脚分别在地图与单线图拉线 | 两次发出的 `AddWire` 逐字段相同；main 的校验不看视图；`WorldDelta` 只产生一条导线 |
+| `IT-WIRE-025` | 地图端子锚点更新：移动/旋转/改参数/移动站址/重打包 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；线路端锚点等于 `line_geometry` 落点；抽头保持 `None` |
 
 ### 线路、杆塔与多相线路组 `IT-LINE`
 
@@ -1258,7 +1265,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 ### `E2E-004` 内容扩展（零引擎改动）
 
-`extended` 夹具：新增避雷器、新塔型（64 挂点）、新材质、新装饰、新符号、新度量/规则。断言：
+`extended` 夹具：新增避雷器、新塔型（64 挂点）、新材质、新装饰、新符号、新地图模型/端子锚点、新度量/规则。断言：
 
 - 启动校验通过、`content` 哈希不同；
 - 放置、接线、架线、仿真、告警、显示表、存档、读档、`RegistryMeta` 解码全部可用；
@@ -1295,7 +1302,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 | 放置站外结构（杆塔） | `Place`（`site = None`） | `IT-PLACE-009/010`、`IT-LINE-022/023` |
 | 放置居民楼 / 地图物 | `Place`（`Role::Element`/`Prop`） | `IT-PLACE-016/020` |
 | 移动/旋转元件（单线图） | `MoveDiagram` | `IT-MOVE-001/003/013` |
-| 移动/旋转元件（地图） | `MoveMap` | `IT-MOVE-004/006/007` |
+| 移动/旋转元件（地图） | `MoveMap`（站内元件改为显式放置） | `IT-MOVE-004/006/007`、`IT-MAP-011/012` |
 | 拖动站框 / 改尺寸 | `MoveDiagram`（站址）、`SetSiteFrame` | `IT-MOVE-002/010` |
 | 拖动端子位置 | 协议缺口（`Pin.frame`），若支持则 `MoveDiagram` | `IT-WIRE-020` |
 | 铺地 / 拆房 / 删装饰 | `SetMapEdit` | `IT-MAP-004..008` |
@@ -1305,7 +1312,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 | 调整线路架设点 | `SetLineAttach` | `IT-LINE-006/019` |
 | 改导线型号 / 高级参数 | `SetLineParams` | `IT-LINE-007`、`IT-ATTR-009/010` |
 | 删除线路 | `RemoveLine` | `IT-REMOVE-005/006`、`IT-LINE-020/021` |
-| 拉导线 | `AddWire` | `IT-WIRE-004..010/022` |
+| 拉导线（地图或单线图） | `AddWire`（同一命令，视图只影响交互） | `IT-WIRE-004..010/022/024/025` |
 | 删除导线 | `RemoveWire` | `IT-WIRE-011` |
 | 加/删抽头 | `AddTap`/`RemoveTap` | `IT-WIRE-001..003/012` |
 | 改元件参数（容量/变比/阻抗/户数/曲线） | `SetParams` | `IT-ATTR-004..008` |
