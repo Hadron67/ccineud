@@ -4,7 +4,7 @@
 
 语义冲突时以 [`ccineud-main.md`](ccineud-main.md) 为准，crate 级分工以 [`implementations.md`](implementations.md) 为准；本文只规定「怎么测」，不改变被测定语义。文中 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息名、错误码、`GameWorld`、`Binding`、`UnitKey`、`PartKey`、`NodeKey` 等均沿用 main 文档的定义。
 
-本文共给出 449 条具体用例（`IT-*` 442 条、`E2E-*` 7 条）与 21 条通用负例/后置模板，覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息与会话状态。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
+本文共给出 442 条具体用例（`IT-*` 435 条、`E2E-*` 7 条）与 21 条通用负例/后置模板，覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息与会话状态。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
 
 ## 定位与范围
 
@@ -298,7 +298,7 @@ pub struct FixtureView {          // Harness 保留的部分
 | 夹具 | 内容 | 用途 |
 |:--|:--|:--|
 | `baseline()` | `ccineud-common::content::build()` 的完整首版内容 | 绝大多数用例；与真实内容一致 |
-| `minimal()` | 1 个站址原型、1 个元件原型（含单线图符号、地图模型与端子锚点）、1 个线路原型、1 个地图物、1 材质、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
+| `minimal()` | 1 个元件原型（含单线图符号、地图模型与端子锚点）、1 个结构元件原型（2 挂点）、1 个线路原型、1 个地图物、1 材质、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
 | `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新材质 + 新装饰 + 新符号 + 新地图模型/端子锚点 + 新度量/规则 | 内容边界验收：只改内容，main/render 零改动 |
 | `stress()` | `baseline` + 高维原型（64 相、128 固定端口、64 挂点、16 内部网络） | 无容量上限、线性展开、计划缓存 |
 | `invalid(rule)` | 对 12 条启动校验各造一份违规注册表 | `IT-REG` 负例；每份只违反一条，便于定位 |
@@ -315,28 +315,29 @@ pub struct FixtureView {          // Harness 保留的部分
 
 ```rust
 let mut s = Scenario::new(&mut h);
-let gen_site = s.site("gen", "element.site.gen", tiles(10, 10, 8, 8));
-let bus = s.element(gen_site, "element.bus", preset("220kV"), dims(&[3]), params(...));
-let brk = s.element(gen_site, "element.breaker", preset("220kV"), dims(&[3]), params(...));
-s.wire(bus, 0, brk, 0);                      // 按端口序号接线
-s.wire_tap(bus, 0, brk, 1);
-let line = s.line(gen_site, load_site, "line.overhead", "LGJ-240", route(&[waypoint(...)]));
+let bus = s.element("element.bus", preset("220kV"), dims(&[3]), map(tiles(10, 10, 8, 8)), params(...));
+let brk = s.element("element.breaker", preset("220kV"), dims(&[3]), map(tiles(20, 10, 2, 2)), params(...));
+let tw = s.tower("element.tower.double", params(...), map(tiles(60, 10, 2, 2)));
+s.line(bus, 0, brk, 0, "line.overhead", "LGJ-240", route(&[tower(&tw, 0)]));
+s.tap(bus, 0);                                   // 母线第 0 个导体上开抽头
 s.state(brk, "closed", true);
+s.group(&[bus, brk], Some(1));                   // SetGroup
 s.tick_until_ack();
 ```
 
 约定：
 
-- 每个构造方法展开成**一条** `CmdOp`（`site`/`element` 是 `Place`，`wire` 是 `AddWire`，`line` 是 `DrawLine`，`state` 是 `SetState`），并立即断言 `Ack` 成功；失败时打印命令原文与错误码，便于定位。
+- 每个构造方法展开成**一条** `CmdOp`：`element`/`tower` 是 `Place`（杆塔是无单线图位置的结构元件），`line` 是 `DrawLine`，`tap` 是 `AddTap`，`state` 是 `SetState`，`group` 是 `SetGroup`；并立即断言 `Ack` 成功；失败时打印命令原文与错误码，便于定位。
+- `line(a, a_port, b, b_port, …)` 按「元件 + 端口序号」定位引脚（经只读视图的 `Element.ports` 与 `Pin.owner` 取到 `ObjId`），再发一条两端引脚分属不同元件的 `DrawLine`；需要直接给引脚编号时用 `line_by_pins(...)`。
 - 需要测「一条命令失败」时不用 `Scenario`，直接调 `Harness::cmd` 拿 `AckView`。
-- 提供标准世界夹具（也是验收场景的积木；`h` 是已经 `boot` 到主菜单的 `&mut Harness`）：
+- 标准世界夹具（也是验收场景的积木；`h` 是已经 `boot` 到主菜单的 `&mut Harness`）：
   - `empty(h, map)`：从主菜单 `NewWorld` 建只有地形的空世界；
-  - `island(h)`：1 台发电机 + 母线 + 负荷 + 接地网，单站可解；
-  - `two_site_line(h)`：两站一条 220 kV 单导线，含两端隔离开关/断路器/母线；
-  - `three_phase_feeder(h)`：发电站 → 三绕组变 → 10 kV 三回馈线 → 3 个台区，含 3 相线路组与居民楼；
+  - `island(h)`：1 台发电机 + 母线 + 断路器 + 居民楼负荷 + 接地网，全部元件靠 `Line` 相连，单连通片可解；
+  - `two_bus_line(h)`：两组「母线 + 断路器」，一条 220 kV 架空线跨接；长度低于阈值时按 `Resistive` 装配；
+  - `three_phase_feeder(h)`：发电站元件组 → 升压变 → 10 kV 三回馈线（每条 3 相线路组）→ 3 个台区的配变与居民楼；
   - `double_circuit_tower(h)`：一座塔、6 个挂点、两组三相挂同一塔（两端元件不同）；
-  - `scale(h, sites, elements, loads)`：目标规模世界（默认 200 站 / 3000 元件 / 2000 负荷）；
-  - `save_corpus(h)`：一组状态（空、建好、运行中、暂停、求解失败、撤销栈非空、含塔/线路组/子框/地图改动），每个状态都经「`Playing` 存档 → `leave_game` → 主菜单」得到字节，供存档往返遍历；另有一份「损坏/不合法档」语料（含 `CoreInvalid` 时保存失败的期望），供读档失败遍历。
+  - `scale(h, elements, loads)`：目标规模世界（默认 3000 元件 / 2000 负荷，没有站址容器）；
+  - `save_corpus(h)`：一组状态（空、建好、运行中、暂停、求解失败、撤销栈非空、含塔/线路组/分组框/地图改动），每个状态都经「`Playing` 存档 → `leave_game` → 主菜单」得到字节，供存档往返遍历；另有一份「损坏/不合法档」语料（含 `CoreInvalid` 时保存失败的期望），供读档失败遍历。
 
 ### `MemStorage` 与存档字节访问
 
@@ -414,34 +415,34 @@ impl Rng {
 |:--|:--|
 | `INV-MODEL-01` | 每个占用槽位的 `ObjId` 唯一；一个 `ObjId` 只对应一个逻辑对象 |
 | `INV-MODEL-02` | `Game.ids` 大于本实例发出过的任何 `ObjId`，跨会话单调；会话内 `WorldModel.next_obj` 与它一致；删除/撤销不使其回退 |
-| `INV-MODEL-03` | `objects` 反查表与竞技场双向一致：`ObjId → ObjSlot → 槽位.obj` 闭合 |
-| `INV-MODEL-04` | 引用全部有效：`Site.elements` 的元件 `site == 本站`、`Element.site` 指向的站存在、`Line.from/to` 存在、`Line.route` 里的 `Tower` 是 `site = None` 的元件且挂点下标在界内 |
-| `INV-MODEL-05` | `Pin.owner` 指向存在的元件/线路；`Wire.a/b` 是存在的引脚且不相同；`Bundle.members` 的句柄类型与成员标记一致；`SubBox.site` 存在 |
-| `INV-MODEL-06` | 角色结构：`Site` 有 `tiles`/`frame`；站内元件有 `site`；站外结构 `site = None`、`Placement.diagram = None`、无端口/抽头/原语；`Line.ports.len() == 2`；`Prop` 无端口 |
+| `INV-MODEL-03` | `objects` 反查表与竞技场双向一致：`ObjId → ObjSlot → 槽位.obj` 闭合；`ObjSlot` 只有 `Element/Line/Prop/Pin/Bundle` 五类 |
+| `INV-MODEL-04` | 引用全部有效：`Element.ports`/`taps` 是引脚且 `Pin.owner` 指回本元件、`Pin.at` 与端口/抽头下标一致；`Line.a`/`b` 是存在的引脚且属于**不同**元件；`Line.route` 里的 `Tower` 是结构元件、`route_port` 在它的 `route_ports` 界内且同一条线路里同一座塔至多一次；`Bundle.members` 的句柄类型与成员标记一致 |
+| `INV-MODEL-05` | `Pin.owner` 指向存在的元件；`Pin.map` 只有固定端口有值（抽头为 `None`）；每个固定端口恰有一个引脚；`Element.group`/`bundle` 只在存在时为 `Some`；地图物没有端口与引脚 |
+| `INV-MODEL-06` | 角色结构：电气元件有端口、`dims` 与 `Placement.diagram`；结构元件没有端口/抽头/电气原语、`Placement.diagram = None`、`route_ports` 非空；`Line` 两端是不同元件的引脚；`Prop` 无端口、无单线图位置；模型里没有站址/子框/导线这类容器对象或连接对象 |
 | `INV-MODEL-07` | `model.version` 单调；一批有模型改动时恰好 +1；纯运行操作/暂停/流速不改版本 |
-| `INV-MODEL-08` | 每站至多一个 `grounding` 标签的元件；抽头只挂在 `Proto.taps` 声明的内部网络上；挂点只出现在站外结构上 |
+| `INV-MODEL-08` | 抽头只挂在 `Proto.taps` 声明的网络槽上（`Internal` 或 `WorldGround`）；挂点只出现在结构元件上；`grounding` 原型可有多个实例（并联接地），每个实例的计划恰有一个 `WorldGround` 与一个 `Earth` 槽 |
 | `INV-MODEL-09` | 地图 `ChunkEdit` 的材质存在、装饰下标在生成数组范围内；地块覆盖不产生世界对象 |
 | `INV-MODEL-10` | 删除对象后，模型里不再有指向它的句柄（墓碑除外）；撤销只经墓碑恢复 |
-| `INV-MODEL-11` | 每个站/线路组的 `ObjId` 在删除后到撤销前解析失败，撤销后仍是同一编号 |
-| `INV-MODEL-12` | 每个站内元件恰有一个地图位置：`Placement.map` 显式放置，或 `Site.plan` 里 `element` 指向它的设备块；设备块互不重叠；显式放置是打包的固定障碍，`plan` 重建不移动它 |
-| `INV-MODEL-13` | 每个固定端口（或线路端）的 `Pin.map` 与 `Visuals.map_ports`（线路端为 `line_geometry` 落点）+ 元件放置一致，随 `MoveMap`/旋转/`SetParams`/站址移动/`plan` 重建更新；抽头的 `Pin.map = None`；没有地图锚点的引脚不参与地图显示，但不影响 `AddWire` 的合法性 |
+| `INV-MODEL-11` | 每个对象（元件、线路、引脚、地图物、显示分组）的 `ObjId` 在删除后到撤销前解析失败，撤销后仍是同一编号 |
+| `INV-MODEL-12` | 每个元件都有且只有一个地图位置（`Placement.map` 必填），有电气端口的元件还有一个单线图位置；元件之间没有自动排版，位置只由命令决定；`group_id` 只是元件上的整数，不是对象 |
+| `INV-MODEL-13` | 每个固定端口的 `Pin.map` 与 `Visuals.map_ports[port]` + 元件放置（矩形、旋转、高度）一致，随 `MoveMap`/`MoveDiagram`/旋转/`SetParams` 更新；抽头的 `Pin.map = None`；线路端点的地图几何取该端引脚的 `Pin.map`，抽头端取所属元件占地中心 |
 
 ### 装配与绑定不变量（`INV-ASM-*`）
 
 | 编号 | 断言 |
 |:--|:--|
-| `INV-ASM-01` | 绑定表覆盖每个站址与每个线路组各一条 `UnitBinding`（允许空）；不重复 |
+| `INV-ASM-01` | 绑定表覆盖每个元件与每个线路组各一条 `UnitBinding`（允许空）；不重复；`UnitKey` 只有 `Element`/`LineGroup` 两种 |
 | `INV-ASM-02` | 每个 `NodeKey`/`PartKey` 的句柄在界内且槽位占用、类型正确 |
-| `INV-ASM-03` | 每个节点的所有权唯一（站址拥有 `StationGround`/`ProtoNet`/`Net` 节点，线路组不拥有节点） |
-| `INV-ASM-04` | 每个线路组单位恰有 3 个 `PartKey`（0 串联互感、1/2 端电容网络），键 = 组内最小 `LineId`；成员按 `LineId` 升序 |
-| `INV-ASM-05` | 每个部件的每个端子指向存在的节点或 `None`；`n=1` 且端引脚无导线时允许 `None` |
-| `INV-ASM-06` | 地节点唯一、`is_prefered_reference`；每站一个合成站接地网节点；每个 `NetDef`（含无引脚的网络）都有节点；含内部网络或站接地网的等价类必建节点，单引脚无内部网络不建 |
-| `INV-ASM-07` | 装配顺序确定：地 → 站址升序 → 站内网络/元件/原语 → 线路组按键升序；同一模型两次整体装配逐字节相同 |
+| `INV-ASM-03` | 所有权唯一：每个元件拥有自己的全部 `ProtoNet` 节点与计划部件；线路组只拥有部件、`nodes` 恒为空；`earth`/`ground` 两个全局节点不归任何单位 |
+| `INV-ASM-04` | `Mutual` 组恰有 3 个 `PartKey`（`Series`、`CapFrom`、`CapTo`），`Resistive` 组的部件数等于成员数（`Resistor(0..n-1)`）；组键 = 组内最小 `LineId`；成员按 `LineId` 升序 |
+| `INV-ASM-05` | 每个部件的每个端子都指向存在的节点（引脚总有节点，不存在 `None` 端子）；端子顺序与 `LinePart`/原型原语声明一致 |
+| `INV-ASM-06` | 地节点与接地网节点各唯一，地节点是偏好参考点；每个 `Internal` 网络槽恰有一个 `ProtoNet` 节点（含无引脚的内部网络）；`WorldGround`/`Earth` 槽分别映射到 `Binding.ground`/`Binding.earth`；空抽头不建节点 |
+| `INV-ASM-07` | 装配顺序确定：两个全局节点 → 元件按 `ElementId` 升序（网络槽 → 原语顺序）→ 线路组按组键升序；同一模型两次整体装配逐字节相同 |
 | `INV-ASM-08` | 增量维护结果与 `assemble(&WorldModel, &Registry)` 整体重装逐项一致（`Sim::rebuild_and_compare`） |
-| `INV-ASM-09` | 不生成 `Dynamic`、不生成 `R = 0` 支路；生成的原语只属于 core 内置变体 |
-| `INV-ASM-10` | 线路组矩阵对称正定；`n` 端口网络端子数 = `2n`，电容网络 `n+1` 且参考端接同一个地节点 |
-| `INV-ASM-11` | 站外结构不产生 core 节点/元件；挂点不产生引脚、节点或装配对象 |
-| `INV-ASM-12` | `compact` 后全部句柄经 `Remap` 重写、绑定校验通过、状态逐位保留 |
+| `INV-ASM-09` | 不生成 `Dynamic`、不生成 `R = 0` 支路（开关用小/大电阻，短线路电阻有 1e-6 Ω 下限）；生成的原语只属于 core 内置变体 |
+| `INV-ASM-10` | `Mutual` 组矩阵对称正定；`n` 端口网络端子数 = `2n`，电容网络 `n+1` 且参考端接同一个地节点；`Resistive` 组每个成员一只 `Resistor` 且 `R ≥ 1e-6 Ω` |
+| `INV-ASM-11` | 结构元件不产生 core 节点、元件或引脚；挂点不产生装配对象；移动/旋转/改参/删除结构元件只重算线路几何与线路组的 $\ell$、模式与矩阵 |
+| `INV-ASM-12` | `compact` 后全部句柄经 `Remap` 重写（含 `earth`/`ground`）、绑定校验通过、状态逐位保留 |
 
 ### 生命周期与组合根不变量（`INV-LIFE-*`）
 
@@ -475,14 +476,14 @@ impl Rng {
 
 | 编号 | 断言 |
 |:--|:--|
-| `INV-SCENE-01` | 行集合 = 原型度量 × 实例 + 端口通用度量 + 站址/系统汇总；行顺序确定（主体编号、度量编号升序） |
+| `INV-SCENE-01` | 行集合 = 原型度量 × 实例 + 端口通用度量 + 系统汇总；行顺序确定（主体编号、度量编号升序） |
 | `INV-SCENE-02` | 快照长度 = 表行数；`table_version` 配对；值全 finite，无意义写 0 |
 | `INV-SCENE-03` | 结构变化且 `finish_edits` 成功后表版本 +1；失败时保留旧表，失效行取 0，模型增量照发 |
 | `INV-SCENE-04` | 表中主体可用 `ObjId` 解析；撤销恢复的同一对象行继续有效；读档后按新编号重建 |
 | `INV-SCENE-05` | 告警 id = `hash(code, 主体集合)`，条件持续时不抖动；消失即删；级别取主体最高级；规则程序只读 `Arg`/`Stat`/`Limit` 并返回 bool |
 | `INV-SCENE-06` | 阈值来自注册表：0.4 kV +7%/−10%、10 kV ±7%、35/110/220/500 kV ±10%；频率 49.8–50.2 Hz；负载率 80/100% |
-| `INV-SCENE-07` | 未取电按站址聚合，不逐栋发告警；聚合计数与逐对象求和一致 |
-| `INV-SCENE-08` | `Snapshot` 里交流量是 RMS（峰值 /√2），功率 `½Re(UI*)`；线路电流取所属组端口 $k$ 且按规范方向 |
+| `INV-SCENE-07` | 未取电按原型（`GroupBy::Proto`）+ `load`/`dwelling` 标签聚合，不逐栋发告警；聚合计数与逐对象求和一致 |
+| `INV-SCENE-08` | `Snapshot` 里交流量是 RMS（峰值 /√2），功率 `½Re(UI*)`；线路电流在 `Mutual` 组取所属组串联网络的端口 $k$、在 `Resistive` 组取该成员电阻的支路电流，方向按规范方向 |
 
 ### 协议与会话不变量（`INV-PROTO-*`）
 
@@ -507,7 +508,7 @@ impl Rng {
 | `INV-SAVE-01` | `GameSession::to_bytes → 读档解码 → to_bytes` 字节相同（同一状态、同一注册表、无编辑无推进） |
 | `INV-SAVE-02` | 往返后模型、core 世界（含配置）、绑定表、运行状态与 UI blob 逐位一致；运行期字段重置 |
 | `INV-SAVE-03` | 头部 magic/version/proto/schema/content/digest 任一不符整体拒绝，主菜单与注册表不动 |
-| `INV-SAVE-04` | 绑定表校验：句柄、单位覆盖、组键/成员数/部件、`world_version` 任一不符整档失败 |
+| `INV-SAVE-04` | 绑定表校验：句柄、单位覆盖、组键/成员数/模式/部件、`world_version` 任一不符整档失败 |
 | `INV-SAVE-05` | 读档后 `next_obj = Game.ids + 读入对象数`；旧 `ObjId` 不会命中新对象；撤销栈清空；跨会话编号不复用 |
 | `INV-SAVE-06` | 每次写入/读取恰好一个完成事件；FIFO；退出时已提交的写不丢、未完成的读/列表丢弃 |
 | `INV-SAVE-07` | 单键写入进程内原子：只读到旧值或新值；`list` 按字节序升序 |
@@ -526,11 +527,11 @@ impl Rng {
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-DET-001` | `minimal` 夹具建两站一线路，执行 100 条混合命令后 `leave_game` + `new_world` 重跑 | 两次 `Trace::digest()` 相同 |
+| `IT-DET-001` | `minimal` 夹具建两个元件一条线路，执行 100 条混合命令后 `leave_game` + `new_world` 重跑 | 两次 `Trace::digest()` 相同 |
 | `IT-DET-002` | 同一脚本在两个 `Harness`（`ObjId` 基数 0/10000，各自一份夹具）上运行 | 归一化轨迹相同；`to_bytes` 相同 |
 | `IT-DET-003` | 运行中存档 → `leave_game` → 从主菜单读档续跑 300 tick，对比另一实例原地续跑 | `Snapshot` 摘要逐位相同 |
 | `IT-DET-004` | 同一模型连续两次整体装配 | 网表逐字节相同 |
-| `IT-DET-005` | 同一模型「整体装配」与「逐站/逐线路组增量维护」 | 按 `NodeKey`/`PartKey` 归属与端子连接逐项相同（不比较槽位下标） |
+| `IT-DET-005` | 同一模型「整体装配」与「逐元件/逐线路组增量维护」 | 按 `NodeKey`/`PartKey` 归属与端子连接逐项相同（不比较槽位下标） |
 | `IT-DET-006` | 随机编辑序列固定 64 个 seed，每 seed 200 步 | 每步 oracle 通过；最终模型/表/存档一致 |
 | `IT-DET-007` | 计划展开：同一 `(ProtoId, dims)` 编译两次、不同实例各一次 | 程序与部件编号逐项相同 |
 | `IT-DET-008` | 地图生成：同一 `(preset, seed, chunk)` 在 main 与 render 侧 `mapgen` 各求一次 | 地块与装饰数组逐项相同 |
@@ -595,14 +596,14 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SESS` | 会话、握手、状态机、重同步 | `tests/it_session.rs` |
 | `IT-REG` | 注册表、校验、哈希、内容夹具 | `tests/it_registry.rs` |
 | `IT-MAP` | 地形、地图编辑、生成确定性 | `tests/it_map.rs` |
-| `IT-PLACE` | 放置（站址/元件/站外结构/地图物） | `tests/it_place_remove.rs` |
+| `IT-PLACE` | 放置（元件、结构元件、地图物） | `tests/it_place_remove.rs` |
 | `IT-REMOVE` | 删除与级联 | `tests/it_place_remove.rs` |
-| `IT-MOVE` | 移动、旋转、站框、地块 | `tests/it_move.rs` |
-| `IT-ATTR` | 改名、参数、布局、子框 | `tests/it_attr.rs` |
-| `IT-WIRE` | 端口、抽头、导线、网络、接地 | `tests/it_wire.rs` |
+| `IT-MOVE` | 移动、旋转、引脚锚点、地块 | `tests/it_move.rs` |
+| `IT-ATTR` | 改名、参数、单线图分组 | `tests/it_attr.rs` |
+| `IT-WIRE` | 端口、抽头、网络、接地 | `tests/it_wire.rs` |
 | `IT-LINE` | 线路、杆塔、路由、多相线路组 | `tests/it_line.rs` |
 | `IT-GEO` | `line_geometry`/`mapgen` 与 render 共源 | `tests/it_geo.rs` |
-| `IT-BUNDLE` | 显示分组、台区子框 | `tests/it_bundle.rs` |
+| `IT-BUNDLE` | 显示分组 | `tests/it_bundle.rs` |
 | `IT-CLIP` | 复制、粘贴、剪贴板 | `tests/it_clipboard.rs` |
 | `IT-UNDO` | 撤销/重做与墓碑 | `tests/it_undo.rs` |
 | `IT-OPS` | 运行操作、时钟、注入、失败恢复 | `tests/it_ops.rs` |
@@ -628,7 +629,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `NEG-01` | 引用从未分配过的 `ObjId`（0、`u64::MAX`、本实例未用号） | `Ack` 失败，错误码 `UnknownObject`，`cmd_index` 正确 |
-| `NEG-02` | 类型不符：拿站址编号当元件、拿元件当线路、拿引脚当对象等 | `UnknownObject` 或角色错误码；不 panic、不误用 |
+| `NEG-02` | 类型不符：拿元件编号当引脚、拿引脚编号当线路、拿线路编号当元件、拿地图物编号当元件等 | `UnknownObject` 或角色错误码；不 panic、不误用 |
 | `NEG-03` | 引用上一会话/读档前的旧 `ObjId` | `UnknownObject`；不会命中新对象 |
 | `NEG-04` | 指向已删除对象的编号（撤销窗口内） | `UnknownObject`；撤销恢复后可再用 |
 | `NEG-05` | `params` 条数不等于 schema、类型不符、越界、步长不符、NaN/Inf、枚举 tag 越界、表行越界、文本超长 | 对应参数错误码；对象不创建/不改 |
@@ -702,26 +703,26 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-REG-001` | `baseline` 构造两次、校验、比较哈希 | 两次 `content` 相同；`ProtoId` 分配顺序相同；`by_key` 一致 |
 | `IT-REG-002` | main 文档「校验、哈希与版本」的 12 条启动校验逐条用 `invalid(rule)`，经 `Game::with_env` 正常启动 | 每条都 `Fatal` 且错误定位到该条；不进入菜单、不建会话；不 panic。fixture 自身不做校验，走的是产品同一条启动校验路径 |
 | `IT-REG-003` | 原型排序：键乱序输入 | 按稳定键排序后 `ProtoId` 稠密；同一内容不同构造顺序得到同序 |
-| `IT-REG-004` | 线路原型约束：`ports` 非 2、含 `Fixed`、有 `build`/`taps`/`ground_net`/`dims`/`route_ports` | 逐条拒绝（校验第 11 条） |
-| `IT-REG-005` | 挂点约束：站内原型声明挂点、挂点键重复、位置表达式引用状态/维度、站外结构 0 挂点 | 逐条拒绝（校验第 9 条） |
+| `IT-REG-004` | 线路原型约束：`build`/`ports`/`taps` 非空、声明 `dims`/`route_ports`、型号表缺 `mutual_min_km` | 逐条拒绝（校验第 11 条） |
+| `IT-REG-005` | 挂点约束：带电气端口或原语的原型声明挂点、挂点键重复、位置表达式引用状态/维度、结构元件 0 挂点 | 逐条拒绝（校验第 9 条） |
 | `IT-REG-006` | 型号数据表：`r0/x0/c0` 为负、两者同时为 0、`k_x/k_c` 为负或 ≥1、列缺失 | 逐条拒绝（校验第 11 条） |
-| `IT-REG-007` | 接地网：两个原型同时声明同站接地语义、`ground_net` 不存在 | 拒绝（校验第 10 条） |
+| `IT-REG-007` | 接地网：`Earth` 槽出现在非 `grounding` 原型上、`grounding` 原型缺 `WorldGround`↔`Earth` 的 `Resistor`、同一计划出现两个 `Earth` 或两个 `WorldGround` 槽 | 拒绝（校验第 10 条） |
 | `IT-REG-008` | 地图预设：图层依赖成环、材质/装饰原型不存在、`PropRule.proto` 非 `Prop` 角色 | 逐条拒绝（校验第 8 条） |
 | `IT-REG-009` | 符号：多边形不闭合、颜色引用不存在、`owner` 不存在/不匹配、变体引用不存在状态槽 | 逐条拒绝（校验第 6 条） |
-| `IT-REG-010` | 全部原型 × 预设 × 维度组合编译计划 | 无 `ContentError`；计划缓存的键覆盖全部组合 |
+| `IT-REG-010` | 全部元件原型 × 预设 × 维度组合编译计划 | 无 `ContentError`；计划缓存的键覆盖全部组合 |
 | `IT-REG-011` | 同一 `(ProtoId, dims)` 编译两次 | 程序、部件编号、端子数逐项相同 |
 | `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新材质/装饰/符号/地图模型/端子锚点/度量 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
 | `IT-REG-013` | `RegistryMeta` 编解码：用 render 子集类型 + 无 `content` feature 的解码器 | 成功；不含构建计划/表达式程序（含地图端口锚点表达式）/矩阵规格/媒体数据；含 schema/content、地图预设、图层、挂点描述、单线图符号与地图模型；同一注册表重发字节相同 |
 | `IT-REG-014` | 存档的 content/schema 与当前注册表不符 | 读档整体拒绝并指出不符项；主菜单与注册表不动，无会话产生 |
 | `IT-REG-015` | 地图生成确定性：`(preset, seed, chunk)` 两次、负坐标块、跨块边界 | 地块数组与装饰数组逐项相同；装饰不可编辑、不进存档 |
-| `IT-REG-016` | `line_geometry` 黄金值：端点裁剪、`from == to`、首节点在足迹内、线段全在足迹内、`Waypoint`/`Tower` 混排、旋转 90/180/270 | 与手算值一致（容差 1e-9）；拒绝规则返回诊断 |
+| `IT-REG-016` | `line_geometry` 黄金值：端点取两端 `Pin.map`、抽头端退化到元件占地中心、`Waypoint`/`Tower` 混排、旋转 90/180/270 | 与手算值一致（容差 1e-9）；`BadRoutePort` 等拒绝规则返回诊断 |
 | `IT-REG-017` | 计划缓存：重复 `(ProtoId,dims)` 不新增；不同 dims 各一条；内容哈希变化后旧缓存失效 | 缓存条目数与组合数一致；哈希变化触发 `ContentError` 拒绝旧档 |
 | `IT-REG-018` | `stress` 夹具：64 相、128 端口、64 挂点、16 内部网络 | 计划展开与装配线性完成（时间上限宽松，只防二次方）；无容量常量截断 |
 | `IT-REG-019` | 单位/小数位/标签/文本键完整性 | 每条度量引用的单位存在；每个规则 `text_key` 存在；未知标签引用被校验拒绝 |
 | `IT-REG-020` | 表达式与程序：`Expr` 类型正确、引用存在、无环；编译成 `Instr` 后栈类型与栈深正确；计划程序不含 `Arg`/`Stat`/`Limit`，派生度量只经 `Arg`，规则程序只经 `Arg`/`Stat`/`Limit`；`Arg`/`Stat` 下标与规则返回类型正确 | 随机表达式/程序 1000 例与 AST 参考求值一致（容差 1e-12）；越界 `Arg`/`Stat`、类型错与规则返回非 bool 在启动校验期拒绝 |
 | `IT-REG-021` | `ContentSource` 生命周期：启动加载一次；`Menu` 中 stamp 变化才重载 | 未变化时不重复 `load`；变化时重新加载 + 校验并重发 `RegistryMeta`；失败进 `Fatal` |
 | `IT-REG-022` | 内容刷新前后计划缓存 | 内容哈希变化后旧计划缓存作废；新注册表下同一 `(ProtoId, dims)` 重新编译；不跨注册表复用计划 |
-| `IT-REG-023` | 地图模型与端子锚点：元件缺 `Visuals.map`、`map_ports.len() != ports.len()`、锚点表达式引用状态/维度、锚点非有限值、`PlaceRules.priority/anchor` 非法 | 逐条拒绝（校验第 5/6 条）；合法内容的地图模型与锚点通过，进入 `RegistryMeta` 的表现子集不含 `map_ports` 表达式 |
+| `IT-REG-023` | 地图模型与端子锚点：元件缺 `Visuals.map`、`map_ports.len() != ports.len()`、某个固定端口缺锚点、锚点表达式引用状态/维度、锚点非有限值 | 逐条拒绝（校验第 5/6 条）；合法内容的地图模型与锚点通过，`RegistryMeta` 的表现子集不含 `map_ports` 表达式 |
 
 ### 地图与地块 `IT-MAP`
 
@@ -732,13 +733,13 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-MAP-003` | 同一块连续请求两次 | 内容相同；缓存命中；不重复生成 |
 | `IT-MAP-004` | `SetMapEdit`：材质覆盖单块/多块、同一块多次 | 覆盖生效；`Terrain` 重发反映；撤销恢复上一覆盖集合 |
 | `IT-MAP-005` | `SetMapEdit` 删除装饰：合法下标、越界下标、重复删除 | 合法生效；越界拒绝；重复删除幂等或报错（固定一种） |
-| `IT-MAP-006` | 覆盖材质为水面/道路后放置站址 | 放置谓词按新材质拒绝/允许；不读生成原值 |
+| `IT-MAP-006` | 覆盖材质为水面/道路后放置元件与地图物 | 放置谓词按新材质拒绝/允许；不读生成原值 |
 | `IT-MAP-007` | `SetMapEdit` 的 `chunk` 与 `edit` 不匹配（编辑越出块内下标范围） | 拒绝；世界不变 |
 | `IT-MAP-008` | 地表修改与存档：改材质后存档读档 | 覆盖保留；生成装饰与 `removed` 集合保留；地图对象不混入 |
-| `IT-MAP-009` | 站址/元件占用与 `Free` 谓词 | 占用由模型派生（不进地形）；删除后地块可再放置 |
+| `IT-MAP-009` | 元件/地图物占用与 `Free` 谓词 | 占用由模型派生（不进地形）；删除后地块可再放置 |
 | `IT-MAP-010` | 地形装饰不可选中/不可编辑 | 无命令可引用生成装饰；`EraseDecor` 只作用于生成数组 |
-| `IT-MAP-011` | 站内元件逐台落图：自动设备块、`MoveMap` 改显式放置、再放新元件触发重打包 | 每个元件恰有一个地图位置；显式放置不随重打包移动；设备块不重叠；`Pin.map` 与增量一起更新 |
-| `IT-MAP-012` | 地图模型与端子投影：`Visuals.map` 三角化、`Pin.map` 投到屏幕 | 元件模型按设备块/显式矩形绘制；端子屏幕位置与 `Pin.map` 投影一致；没有地图锚点的引脚不画 |
+| `IT-MAP-011` | 元件地图放置与 `Pin.map` 更新：`Place` 给矩形、`MoveMap`/`MoveDiagram`/旋转/`SetParams` 之后 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；抽头保持 `None`；引用它的线路 `length_km` 同步更新；没有自动排版 |
+| `IT-MAP-012` | 地图模型与端子投影：`Visuals.map` 三角化、`Pin.map` 投到屏幕 | 元件模型按 `Placement.map` 绘制；端子屏幕位置与 `Pin.map` 投影一致；没有地图锚点的引脚（抽头）不画 |
 
 ## 用例清单（二）：编辑命令
 
@@ -748,173 +749,160 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-PLACE-001` | 在可建设地块放置站址，四个旋转角 | 成功；`Site` 有 `tiles/frame/style/plan`；镜像出现；表出现站址汇总行 |
-| `IT-PLACE-002` | 在不可建设地块（水面/道路/保护区/坡度过大）放置站址 | 拒绝；错误码；不创建任何对象 |
-| `IT-PLACE-003` | 站址与既有站址/元件/地图物占地重叠 | 拒绝；占用由模型派生 |
-| `IT-PLACE-004` | 站址放在负坐标、远离原点、跨 chunk 边界 | 允许（地图无界）；chunk 覆盖完整；不越界 |
-| `IT-PLACE-005` | 站址 `style` 参数合法/越界/条数不符 | 合法成功；越界拒绝 |
-| `IT-PLACE-006` | 站址内元件超出地块，触发自动扩建 | 扩建并记一条信息告警；`plan` 重排；占地满足 |
-| `IT-PLACE-007` | 站内元件只给 `diagram` / 只给 `map` / 都给 / 都不给 | 前三种成功（按原型角色允许的组合）；都缺省按原型默认/拒绝（固定一种并写进 main 文档） |
-| `IT-PLACE-008` | 站内元件 `site = None` | 拒绝（有端口/原语的元件必须有站址） |
-| `IT-PLACE-009` | 站外结构（杆塔）`site = None` + `map` | 成功；无端口/抽头/引脚/电气原语；`route_ports` 数量与原型一致、几何由参数求值 |
-| `IT-PLACE-010` | 站外结构带 `diagram` 或带电气端口 | 拒绝 |
-| `IT-PLACE-011` | 元件放在不存在的站址、或同批前一条已删除的站址 | 拒绝；`cmd_index` 正确 |
-| `IT-PLACE-012` | 元件占地与站界/其他元件/道路重叠 | 按放置谓词拒绝；不部分创建 |
-| `IT-PLACE-013` | 预设索引非法、`dims` 条数不符、维度为 0、维度超大（如 64） | 条数不符/维度 0 拒绝；预设非法拒绝；超大维度成功且线性展开、不预分配巨大表；不 panic |
-| `IT-PLACE-014` | 每种 `ParamType` 的边界：实数 min/max/step、整数、布尔、枚举 tag、表行、文本 | 合法值成功；越界/类型错拒绝；`ParamSet` 顺序 = schema 顺序 |
-| `IT-PLACE-015` | `Place` 携带初始 `states`：合法、越界、类型错 | 合法成功；非法拒绝整条命令 |
-| `IT-PLACE-016` | 地图物 `Prop`：只有 `map`、带 `diagram`、参数边界 | 只有 `map` 成功；带 `diagram` 拒绝；不产生端口/表电气行 |
-| `IT-PLACE-017` | 每站第一个/第二个接地网元件 | 第一个成功；第二个拒绝；删除后可再放 |
-| `IT-PLACE-018` | `Place` 的 `proto` 是 `Role::Site` 却带 `site` 宿主；或 `Role::Element` 不带宿主 | 角色/宿主不匹配，拒绝；站址走「无宿主」路径（正例见 `IT-PLACE-001`） |
-| `IT-PLACE-019` | 未知 `ProtoId`/`preset` | 拒绝；不默认 0 |
-| `IT-PLACE-020` | 居民楼（load 元件）放在负荷区/厂站 | 允许；地图有建筑轮廓、单线图有自动位置；`load` 标签生效 |
-| `IT-PLACE-021` | 原型的 `rotate = false` 仍传 90° | 拒绝或忽略旋转（固定一种）；不产生不一致 |
-| `IT-PLACE-022` | n 导体母线（n = 1、3、64） | 每导体一个网络；无抽头时固定端口仍建节点；表行数 = n × 端口度量 |
-| `IT-PLACE-023` | `Ack.created` 与 `WorldDelta.Add` 一一对应 | 主对象（站址/元件/地图物）必在 `created` 中，且与增量一致；引脚/抽头是否列入按实现固定并记录 |
-| `IT-PLACE-024` | 连续放置 1000 个元件（一批/多批） | 在预算内；版本逐批 +1；表在成功批末重建一次（不是每对象一次） |
-| `IT-PLACE-025` | 撤销放置 | 对象与引脚/表行消失；`redo` 恢复同一 `ObjId` 与同一槽位（若空闲） |
-| `IT-PLACE-026` | 在 `Menu`/`Fatal` 状态 `Place` | 拒绝；不建对象 |
-| `IT-PLACE-027` | 空站址（无元件） | 允许；不产生电气节点；表只有站址汇总行 |
+| `IT-PLACE-001` | 在可建设地块放置电气元件（母线/断路器/居民楼），四个旋转角 | 成功；`Element` 有 `placement.map`/`placement.diagram`/`ports`；镜像出现；表出现原型度量行与端口行 |
+| `IT-PLACE-002` | 在不可建设地块（水面/道路/保护区/坡度过大）放置元件 | 拒绝；错误码；不创建任何对象 |
+| `IT-PLACE-003` | 与既有元件/地图物占地重叠 | 拒绝；占用由模型派生 |
+| `IT-PLACE-004` | 放在负坐标、远离原点、跨 chunk 边界 | 允许（地图无界）；chunk 覆盖完整；不越界 |
+| `IT-PLACE-005` | 维度 `dims`：条数不符、0、64 | 条数不符与 0 拒绝；64 成功且线性展开、不预分配巨大表；不 panic |
+| `IT-PLACE-006` | 电气元件只给 `diagram`、只给 `map`、两者都给 | 前两者拒绝（两个视图位置都必填）；都给成功 |
+| `IT-PLACE-007` | `Place` 的 `map` 矩形越界/宽高为 0/为负 | 拒绝；不创建对象 |
+| `IT-PLACE-008` | 结构元件（杆塔）：只给 `map`、给 `diagram` | 前者成功且 `placement.diagram = None`；后者拒绝 |
+| `IT-PLACE-009` | 结构元件的 `route_ports` | 数量与原型一致、几何由参数表达式求值；没有端口/抽头/引脚/电气原语；不产生 core 对象 |
+| `IT-PLACE-010` | 地图物 `Prop`：只有 `map`、带 `diagram`、参数边界 | 只有 `map` 成功；带 `diagram` 拒绝；不产生端口/表电气行 |
+| `IT-PLACE-011` | 预设索引非法、`ParamType` 边界：实数 min/max/step、整数、布尔、枚举 tag、表行、文本 | 合法成功；越界/类型错拒绝；`ParamSet` 顺序 = schema 顺序 |
+| `IT-PLACE-012` | `Place` 携带初始 `states`：合法、越界、类型错 | 合法成功；非法拒绝整条命令 |
+| `IT-PLACE-013` | `Place` 携带 `group`：`Some(id)`、`None`、与既有元件同 id | 成功；`Element.group` 写入；同 id 不报错、不去重（只影响绘制） |
+| `IT-PLACE-014` | 未知 `ProtoId`/`preset` | 拒绝；不默认 0 |
+| `IT-PLACE-015` | 原型的 `rotate = false` 仍传 90° | 拒绝或忽略旋转（固定一种）；不产生不一致 |
+| `IT-PLACE-016` | n 导体母线（n = 1、3、64） | 每导体一个网络槽与引脚；无抽头时固定端口仍建节点；表行数 = n × 端口度量 + 原型度量 |
+| `IT-PLACE-017` | `Ack.created` 与 `WorldDelta.Add` 一一对应 | 元件与它的引脚都在增量里且带 `ObjRef`；`created` 与增量一致 |
+| `IT-PLACE-018` | 连续放置 1000 个元件（一批/多批） | 在预算内；版本逐批 +1；表在成功批末重建一次（不是每对象一次） |
+| `IT-PLACE-019` | 撤销放置 | 元件与引脚/表行消失；`redo` 恢复同一 `ObjId` 与同一槽位（若空闲） |
+| `IT-PLACE-020` | 在 `Menu`/`Fatal` 状态 `Place` | 拒绝；不建对象 |
+| `IT-PLACE-021` | 居民楼（`load`/`dwelling` 标签的元件） | 允许；地图有建筑轮廓、单线图有负荷符号；`load` 标签规则生效；世界里没有站址容器 |
 
 ### 删除与级联 `IT-REMOVE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-REMOVE-001` | 删除站内元件 | 引脚/抽头/相关导线级联删除；`Site.elements` 移除；分组/子框成员移除；表行移除 |
-| `IT-REMOVE-002` | 删除被导线连到线路端的元件 | 导线删除；线路端变悬空；组可能拆分；无悬空引用 |
-| `IT-REMOVE-003` | 删除被线路引用的杆塔 | 所有引用它的 `route` 摘除该节点；`length_km` 重算；组重识别；塔对象删除 |
+| `IT-REMOVE-001` | 删除带线路的元件 | 先删接在它引脚上的全部线路，再删它的抽头与引脚；`Element` 移除；分组成员移除；表行移除 |
+| `IT-REMOVE-002` | 删除被线路接到的元件（另一端元件保留） | 该端线路全部级联删除；另一端元件与其网络不变；组解散或收缩；无悬空引用 |
+| `IT-REMOVE-003` | 删除被线路路由引用的杆塔 | 所有引用它的 `route` 摘除该 `Tower` 节点；线路保留；`length_km` 重算；组重识别；塔对象删除 |
 | `IT-REMOVE-004` | 删除未被引用的杆塔 | 直接删除；其他对象不变 |
-| `IT-REMOVE-005` | 删除线路 | 线路端引脚删除；塔保留；组解散/成员减少；表行删除 |
-| `IT-REMOVE-006` | 删除线路组中 `LineId` 最小的成员 | 组键换成新最小成员；旧 `UnitBinding` 删除、新键写入；端口相序重排 |
-| `IT-REMOVE-007` | 删除含元件/线路/子框/导线的站址 | 按「删元件 → 删线路 → 删导线 → 删抽头 → 删站址」级联；跨站线路删除；杆塔保留 |
-| `IT-REMOVE-008` | 删除空站址 | 成功；地块释放；无电气变化 |
-| `IT-REMOVE-009` | 删除地图物 | 成功；地块释放；不触发装配 |
-| `IT-REMOVE-010` | 删除显示分组 | 只删分组；成员保留；装配与表不变 |
-| `IT-REMOVE-011` | 删除子框 | 成功；站址/元件不变 |
-| `IT-REMOVE-012` | 删除导线/抽头 | 节点合并重建；电压/电流下一 tick 反映；表行更新 |
-| `IT-REMOVE-013` | 删除最后一个接地网 | 站接地网节点仍存在但不连地；「无接地」告警出现 |
-| `IT-REMOVE-014` | 删除站内全部元件 | 站保留；`plan` 清空；站汇总行保留 |
-| `IT-REMOVE-015` | 删除座上的最后一个引用后自动立塔的塔 | 按普通对象删除；不自动连锁（自动立塔的清理是工具行为，不在 main） |
-| `IT-REMOVE-016` | 删除后撤销，引用恢复顺序随机 | 全部引用按墓碑映射写回；`ObjId` 相同；装配等价 |
-| `IT-REMOVE-017` | 一批删除 1000 个元件的站址 | 预算内；一次 `finish_edits`；增量只发一次 |
-| `IT-REMOVE-018` | 求解失败/`CoreInvalid` 时删除 | 模型照改；`CoreInvalid` 下仍保留编辑；修复后恢复；存档仍不可用直到修复 |
-| `IT-REMOVE-019` | 删除不存在的对象/已删除对象 | `UnknownObject`；无副作用 |
-| `IT-REMOVE-020` | 删除线路的杆塔节点（`SetLineRoute` 移除）与删除塔对象 | 前者只改路由（塔保留），后者删塔并改所有线路；两条路径结果一致 |
+| `IT-REMOVE-005` | 删除线路 | 两端引脚保留（属于元件）；塔保留；组解散/成员减少；表行删除 |
+| `IT-REMOVE-006` | 删除线路组中 `LineId` 最小的成员 | 组键换成新最小成员；旧 `UnitBinding` 删除、新键写入；端口相序与 `Resistor(k)` 重排 |
+| `IT-REMOVE-007` | 删除抽头 | 接在它上面的线路先删；抽头引脚删除；所属元件其余网络与其它线路不变 |
+| `IT-REMOVE-008` | 删除地图物 | 成功；地块释放；不触发装配 |
+| `IT-REMOVE-009` | 删除显示分组 | 只删分组；成员保留；装配与表不变 |
+| `IT-REMOVE-010` | 删除最后一个接地网元件 | 接地网节点仍存在且合并全部地接引脚，但不连地；「无接地」告警出现 |
+| `IT-REMOVE-011` | 删除元件的全部线路后 | 元件仍有自己的 `ProtoNet` 节点与部件；只是没有电流；表行值与告警更新 |
+| `IT-REMOVE-012` | 删除后撤销，引用恢复顺序随机 | 全部引用按墓碑映射写回；`ObjId` 相同；装配等价 |
+| `IT-REMOVE-013` | 一批删除 1000 个元件 | 预算内；一次 `finish_edits`；增量只发一次 |
+| `IT-REMOVE-014` | 求解失败/`CoreInvalid` 时删除 | 模型照改；`CoreInvalid` 下仍保留编辑；修复后恢复；存档仍不可用直到修复 |
+| `IT-REMOVE-015` | 删除不存在的对象/已删除对象 | `UnknownObject`；无副作用 |
+| `IT-REMOVE-016` | 删除线路的杆塔节点（`SetLineRoute` 移除）与删除塔对象 | 前者只改路由（塔保留），后者删塔并改所有线路；两条路径的线路几何与组一致 |
+| `IT-REMOVE-017` | 删除一条线路一端的最后一个元件 | 线路级联删除；没有「悬空端」状态；组删除 |
 
 ### 移动、旋转与几何 `IT-MOVE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-MOVE-001` | `MoveDiagram` 站内元件（单/多选） | 只改 `Placement.diagram`；引脚 `Pin.frame` 随元件平移/旋转（或按原型布局重算，固定一种）；不改电气 |
-| `IT-MOVE-002` | `MoveDiagram` 站址 | 只改 `frame.pos`（render 文档语义）；不影响 `tiles` 与装配 |
-| `IT-MOVE-003` | `MoveDiagram` 作用于线路/导线/地图物 | 拒绝（无单线图放置）；引脚若支持拖动见 `IT-WIRE-020` |
-| `IT-MOVE-004` | `MoveMap` 元件在地块内/跨地块 | 成功；占地谓词重查；与站界/其他元件重叠拒绝 |
-| `IT-MOVE-005` | `MoveMap` 站址（`MoveSite`） | 站与内容整体移动；与线路端点求交重算长度；未通过谓词/重叠拒绝 |
-| `IT-MOVE-006` | `MoveMap` 杆塔 | 引用线路的挂点世界坐标变化 → `length_km` 与矩阵重算；**拓扑不变**（`topo_epoch` 不前进，组键/成员不变） |
-| `IT-MOVE-007` | 旋转杆塔 90/180/270 | 挂点按放置旋转；线路长度变化；`route_port` 下标不变 |
-| `IT-MOVE-008` | 旋转站址 | `plan` 按新朝向重排；站框方向更新；线路长度可能变化 |
-| `IT-MOVE-009` | `MoveSite` 到不可建设地块/与其他站重叠/旋转非法 | 拒绝；原位置不变 |
-| `IT-MOVE-010` | `SetSiteFrame`：放大、缩小到 plan 最小尺寸以下、负尺寸、巨大尺寸 | 放大成功；低于最小值拒绝；负/溢出拒绝；站框 `pos + size` 正确 |
-| `IT-MOVE-011` | `SetMapEdit` 移动式铺地：同一 chunk 多次覆盖 | 后写覆盖前写；撤销回到上一状态；`removed` 集合并集 |
-| `IT-MOVE-012` | 移动/旋转到相同位置（no-op） | 按正常命令接受；版本 +1、撤销 +1（固定语义），但模型/装配结果相同 |
-| `IT-MOVE-013` | 拖动过程的 20 条 `MoveDiagram` 作为一批/多批 | 每条一个 `Ack`；多批各一个撤销项；最终位置正确；无中间态泄漏 |
-| `IT-MOVE-014` | 站外结构与站内元件混选移动 | `MoveMap`/`MoveDiagram` 分别只作用于有对应放置的对象；角色不符的条目失败并给出索引 |
-| `IT-MOVE-015` | 移动后移动回原位 | 模型/长度/表值恢复到原值（逐位，浮点按容差）；撤销栈各记两项 |
+| `IT-MOVE-001` | `MoveDiagram` 元件（单/多选） | 只改 `Placement.diagram`；`Pin.frame` 随元件平移/旋转（或按原型布局重算，固定一种）；不改电气与 `Pin.map` |
+| `IT-MOVE-002` | `MoveDiagram` 作用于结构元件/地图物 | 拒绝（没有单线图位置）；状态不变 |
+| `IT-MOVE-003` | `MoveMap` 元件在地块内/跨地块 | 成功；占地谓词重查；与其他元件/地图物重叠拒绝 |
+| `IT-MOVE-004` | `MoveMap` 杆塔 | 引用线路的挂点世界坐标变化 → `length_km`、组骨架长度与矩阵重算；塔位中心进骨架，变化足以拆并组时按结构脏重建 |
+| `IT-MOVE-005` | 旋转杆塔 90/180/270 | 挂点按放置旋转；线路长度变化；`route_port` 下标不变 |
+| `IT-MOVE-006` | `MoveMap`/`MoveDiagram` 后 `Pin.map` 重算 | 每个固定端口的新 `Pin.map` 与锚点表达式 + 新放置一致（容差 1e-9）；引用它的线路端点与之相同 |
+| `IT-MOVE-007` | `SetMapEdit` 移动式铺地：同一 chunk 多次覆盖 | 后写覆盖前写；撤销回到上一状态；`removed` 集合并集 |
+| `IT-MOVE-008` | 移动/旋转到相同位置（no-op） | 按正常命令接受；版本 +1、撤销 +1（固定语义），但模型/装配结果相同 |
+| `IT-MOVE-009` | 拖动过程的 20 条 `MoveDiagram` 作为一批/多批 | 每条一个 `Ack`；多批各一个撤销项；最终位置正确；无中间态泄漏 |
+| `IT-MOVE-010` | 混合选择元件/结构元件/地图物移动 | `MoveMap`/`MoveDiagram` 分别只作用于有对应放置的对象；角色不符的条目失败并给出索引 |
+| `IT-MOVE-011` | 移动后移动回原位 | 模型/长度/表值恢复到原值（逐位，浮点按容差）；撤销栈各记两项 |
+| `IT-MOVE-012` | 移动元件改变组骨架长度，跨过 `mutual_min_km` | 模式翻转、组按结构脏重建；旧键删除、新键写入；表版本前进 |
 
-### 改名、参数、布局、子框 `IT-ATTR`
+### 参数、分组与属性 `IT-ATTR`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-ATTR-001` | `Rename` 站址/元件/线路/地图物：普通、空串、超长、中文、控制字符 | 成功或按长度/字符规则拒绝；名字允许重复；不触发装配 |
+| `IT-ATTR-001` | `Rename` 元件/线路/地图物：普通、空串、超长、中文、控制字符 | 成功或按长度/字符规则拒绝；名字允许重复；不触发装配 |
 | `IT-ATTR-002` | `Rename` 未知对象/类型不符 | `UnknownObject` |
-| `IT-ATTR-003` | `SetSiteLayout`：换站址原型、换 `style`、非法参数 | 成功则重算 plan/外观；角色不符/参数越界拒绝；撤销恢复 |
-| `IT-ATTR-004` | `SetParams` 元件：每种参数类型、边界、越界、步长、条数、只读参数 | 成功则重算计划数值并 `modify_element`；失效等级由 core 判；撤销 +1 |
-| `IT-ATTR-005` | `SetParams` 杆塔：塔型/高度/横担变化 | 挂点重新求值；引用线路长度/矩阵更新；组不变；拓扑不变 |
-| `IT-ATTR-006` | `SetParams` 应用到线路 | 拒绝并提示用 `SetLineParams`（或按 main 文档接受，固定一种） |
-| `IT-ATTR-007` | `SetParams` 发电机容量/阻抗等建造参数 | 成功；状态槽（P/Φ）不变；仿真值更新 |
-| `IT-ATTR-008` | 尝试改 `dims`（导体数/相数） | 没有命令支持 → 拒绝；需删除重建（写进文档）；测试断言不会静默改结构 |
-| `IT-ATTR-009` | `SetLineParams`：导线型号、单位参数覆盖、`k_x/k_c` 边界、载流量、弧垂比 | 合法成功；负值/越界拒绝；矩阵重算；组不拆；撤销恢复 |
-| `IT-ATTR-010` | `SetLineParams` 把 `k_x` 从 0 改为非 0 | main 只 `modify_element`；core 判结构级时 `Numeric` 重建；网表与组不变 |
-| `IT-ATTR-011` | `SetSubBox` 新建/更新/删除；`label` 空/超长；`pos/size` 边界 | 成功只改布局；不参与装配；撤销 +1 |
+| `IT-ATTR-003` | `SetParams` 元件：每种参数类型、边界、越界、步长、条数、只读参数 | 成功则重算计划数值并 `modify_element`；失效等级由 core 判；撤销 +1 |
+| `IT-ATTR-004` | `SetParams` 杆塔：塔型/高度/横担变化 | 挂点重新求值；引用线路长度/矩阵更新；组可能跨阈值变模式；拓扑按 core 判定 |
+| `IT-ATTR-005` | `SetParams` 应用到线路 | 拒绝并提示用 `SetLineParams`（固定一种） |
+| `IT-ATTR-006` | `SetParams` 发电机容量/阻抗等建造参数 | 成功；状态槽（P/Φ）不变；仿真值更新 |
+| `IT-ATTR-007` | 尝试改 `dims`（导体数/相数） | 没有命令支持 → 拒绝；需删除重建；测试断言不会静默改结构 |
+| `IT-ATTR-008` | `SetLineParams`：导体型号、单位参数覆盖、`k_x/k_c` 边界、载流量、弧垂比、`mutual_min_km` | 合法成功；负值/越界拒绝；矩阵重算；模式可能翻转；撤销恢复 |
+| `IT-ATTR-009` | `SetLineParams` 把 `k_x` 从 0 改为非 0 | main 只 `modify_element`；core 判结构级时自行重建数值；网表与组不变 |
+| `IT-ATTR-010` | `SetGroup` 给一组元件指定/清除 `group_id`；成员混入线路/引脚/地图物 | 元件成功只改字段；非元件成员拒绝并给出索引；撤销 +1；不触发装配与表版本 |
+| `IT-ATTR-011` | `SetGroup` 空成员、重复成员、`group = None` | 空成员拒绝或空操作（固定）；重复去重；`None` 清除全部成员的组；不删对象 |
 | `IT-ATTR-012` | 参数改动后存档读档 | 新参数保留；派生长度/矩阵由 core 状态保留；读档后继续推进一致 |
 | `IT-ATTR-013` | 同一批改两个参数（一次 `SetParams` 整份） | 只产生一个撤销项；只提交一次；不出现半更新 |
 
-### 端口、抽头、导线与网络 `IT-WIRE`
+### 端口、抽头与网络 `IT-WIRE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-WIRE-001` | `AddTap` 在母线每个导体、接地网、电缆接头上 | 成功；抽头是引脚；同一 `(owner, net)` 的抽头同类；表出现抽头端口行 |
-| `IT-WIRE-002` | `AddTap` 到未声明可抽头的内部网络/越界 net/角色不符/跨站 | 逐条拒绝；不建引脚 |
-| `IT-WIRE-003` | `RemoveTap`：无导线、带导线 | 无导线直接删；带导线级联删导线；撤销恢复抽头与导线（同 `ObjId`） |
-| `IT-WIRE-004` | `AddWire` 同站两个固定端口 | 成功；两引脚同类成一个节点；表值更新；撤销后节点拆分 |
-| `IT-WIRE-005` | `AddWire` 一端为落在本站的线路端引脚 | 成功；线路端与站内网络合并；组端锚点随之变化 |
-| `IT-WIRE-006` | `AddWire` 跨站两个站内引脚 | 拒绝 `CrossSiteWire` |
-| `IT-WIRE-007` | `AddWire` 到别站线路端、线路端到线路端（跨线路） | 拒绝；不产生跨站节点 |
-| `IT-WIRE-008` | `AddWire` 同一引脚自连、重复连同一对引脚 | 拒绝（或幂等，固定一种）；不产生重复边 |
-| `IT-WIRE-009` | `AddWire` 抽头↔抽头（同一网络） | 允许但电气上等价（或拒绝，固定一种）；节点数不变 |
-| `IT-WIRE-010` | `AddWire` 同一元件两侧端口（人为短路） | main 接受；core 给出大电流/告警；不 panic、不结构错误（非零阻抗） |
-| `IT-WIRE-011` | `RemoveWire` 后重新添加 | 节点先拆后合；电压/电流恢复；每次一个撤销项 |
-| `IT-WIRE-012`（deferred） | 母线导体数变化 | 当前无改 `dims` 的命令（`OPEN-04`）；若后续补命令，则抽头随计划重建并告警、引用更新、无悬空；首版由删除重建覆盖 |
-| `IT-WIRE-013` | 未接线的固定端口 | 仍建节点（私有）；「未接线端子」告警；表行存在、值为 0 |
-| `IT-WIRE-014` | 带 `Ground` 类端口的元件接线 | 自动并入站接地网节点；无需玩家拉线；不重复建节点 |
-| `IT-WIRE-015` | 站有/无接地网元件 | 两种情况都有站接地网节点；有则经电阻连地，无则「无接地」告警；设备接地端子行为一致 |
-| `IT-WIRE-016` | 删除元件级联引脚/抽头/导线 | 全部删除；撤销恢复全部且网络键一致；表行恢复 |
-| `IT-WIRE-017` | `MakeBundle` 包含导线/引脚成员 | 分组只影响显示；装配不变；删除分组不删成员 |
-| `IT-WIRE-018` | 批内先 `AddWire` 成功、后一条非法 | 前者保留；`Ack.cmd_index` 指向后者；增量只含前者 |
-| `IT-WIRE-019` | 一批添加 100 条星形导线 | 预算内；一次 `finish_edits`；节点等价类与并查集 oracle 一致 |
-| `IT-WIRE-020` | 引脚 `Pin.frame` 拖动（若协议支持） | 只改图面坐标；不改电气；撤销恢复；否则记为协议缺口 |
-| `IT-WIRE-021` | 抽头建在站外结构上 | 拒绝（站外结构无内部网络/抽头） |
-| `IT-WIRE-022` | 导线两端为同一线路的两端（短路线路） | 允许；core 给出结果；组识别端锚点为空/相同的行为确定 |
-| `IT-WIRE-023` | 网络 oracle：从镜像重算并查集，与 `DebugSummary` 的节点数/`NodeKey` 集合比较 | 逐项相同（`IT-ASM` 配合） |
-| `IT-WIRE-024` | 同一对引脚分别在地图与单线图拉线 | 两次发出的 `AddWire` 逐字段相同；main 的校验不看视图；`WorldDelta` 只产生一条导线 |
-| `IT-WIRE-025` | 地图端子锚点更新：移动/旋转/改参数/移动站址/重打包 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；线路端锚点等于 `line_geometry` 落点；抽头保持 `None` |
+| `IT-WIRE-001` | `AddTap` 在母线每个导体、接地网、电缆接头上 | 成功；抽头是引脚（`Pin.at = TapNet(net)`、`Pin.map = None`）；同一 `(owner, net)` 的抽头同属该元件的同一个 `ProtoNet` 节点；表出现抽头端口行 |
+| `IT-WIRE-002` | `AddTap` 到未声明可抽头的网络槽/越界 net/角色不符 | 逐条拒绝；不建引脚 |
+| `IT-WIRE-003` | `RemoveTap`：无线路、带线路 | 无线路直接删；带线路级联删线路；撤销恢复抽头与线路（同 `ObjId`） |
+| `IT-WIRE-004` | 两个元件之间用 `DrawLine` 连接端口 | 不产生共享节点：两个元件各保留自己的 `ProtoNet` 节点，连接只是一只核心支路（线路组）；表值更新 |
+| `IT-WIRE-005` | 同一元件的两个引脚之间 `DrawLine` | 拒绝（`SameElementLine`）；不创建线路 |
+| `IT-WIRE-006` | 线路两端分别是固定端口与抽头、但同属一个元件 | 拒绝；同一元件的任意两个引脚都不能直接建线 |
+| `IT-WIRE-007` | 同一个引脚接多条线路 | 允许（并联支路）；每条一个组/成员，端口节点不复制；删除一条不影响其它 |
+| `IT-WIRE-008` | 线路两端为同一引脚 | 拒绝；不产生自环 |
+| `IT-WIRE-009` | 未接线的固定端口 | 仍有自己的节点与表行；「未接线端子」告警；值为 0 |
+| `IT-WIRE-010` | 带 `Ground` 类端口（`NetDef::WorldGround`）的元件 | 引脚直接落在全局接地网节点上；无需玩家拉线；不重复建节点；抽头也可开在接地网上 |
+| `IT-WIRE-011` | 世界有/无接地网元件 | 两种情况都有全局接地网节点；有则经 `Resistor` 连地，无则「无接地」告警；地接端口行为一致 |
+| `IT-WIRE-012` | 多个接地网元件 | 允许；多个并联 `Resistor`；每个元件单位各拥有自己的 `WorldGround`↔`Earth` 部件 |
+| `IT-WIRE-013` | 删除元件级联引脚/抽头/线路 | 全部删除；撤销恢复全部且网络键一致；表行恢复 |
+| `IT-WIRE-014` | `MakeBundle` 包含引脚成员 | 分组只影响显示；装配不变；删除分组不删成员 |
+| `IT-WIRE-015` | 批内先 `AddTap` 成功、后一条非法 | 前者保留；`Ack.cmd_index` 指向后者；增量只含前者 |
+| `IT-WIRE-016` | 一批添加 100 个抽头 | 预算内；一次 `finish_edits`；每个 `Internal` 网络槽仍恰有一个节点 |
+| `IT-WIRE-017` | 引脚 `Pin.frame` 拖动（若协议支持） | 只改图面坐标；不改电气与 `Pin.map`；撤销恢复；否则记为协议缺口 |
+| `IT-WIRE-018` | 结构元件上没有可抽头网络与引脚 | `AddTap`/`DrawLine` 引用它即拒绝；挂点不能当引脚用 |
+| `IT-WIRE-019` | 网络 oracle：从镜像重算「每个元件的网络槽 → 节点 + 两个全局节点」 | 与 `DebugSummary` 的节点数/`NodeKey` 集合逐项相同（`IT-ASM` 配合） |
+| `IT-WIRE-020` | 同一对引脚分别在地图与单线图拉线 | 两次发出的 `DrawLine` 逐字段相同；main 的校验不看视图；`WorldDelta` 只产生一条线路 |
+| `IT-WIRE-021` | 地图端子锚点更新：移动/旋转/改参数/改单线图位置 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；线路端点与之一致；抽头保持 `None` |
 
 ### 线路、杆塔与多相线路组 `IT-LINE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-LINE-001` | 两站之间 `DrawLine`，`route` 只有 `Waypoint` | 成功；`length_km` = 站点裁剪后折线长度；两端 `LineEnd` 引脚；表出现线路行 |
-| `IT-LINE-002` | 无 `route` 的直线连接 | 长度按两端站心裁剪；非负；与黄金值一致 |
-| `IT-LINE-003` | `from == to`、首节点落在站址足迹内、线路完全在足迹内 | 按 main 规则拒绝或退化处理；诊断明确；不创建 |
-| `IT-LINE-004` | `route` 含杆塔：合法挂点、混合 `Waypoint`/`Tower`、重复 `Waypoint` | 几何 = 塔位（占地中心）+ 旋转后挂点偏移；顺序保持；长度正确 |
-| `IT-LINE-005` | `route` 非法：塔不存在、塔是站内元件、`route_port` 越界、同一塔出现两次、塔无挂点、跨世界编号 | 逐条拒绝（`BadRoutePort` 等）；不创建线路 |
-| `IT-LINE-006` | `attach` 边号/偏移越界；`attach` 与长度关系 | 越界拒绝；`attach` 只影响单线图架设点，不改长度 |
+| `IT-LINE-001` | 两个元件的端口之间 `DrawLine`，`route` 只有 `Waypoint` | 成功；`length_km` = 两端 `Pin.map` 加拐点折线的二维长度；`Line.a`/`b` 是两端引脚；表出现线路行 |
+| `IT-LINE-002` | 无 `route` 的直线连接 | 长度 = 两个引脚锚点之间的距离；非负；与黄金值一致 |
+| `IT-LINE-003` | 一端引脚的 `Pin.map = None`（抽头） | 该端点取所属元件占地中心、高度 0；长度非负；不拒绝 |
+| `IT-LINE-004` | 两端引脚属于同一元件 / 是同一个引脚 | 拒绝（`SameElementLine` 或同义稳定码）；不创建 |
+| `IT-LINE-005` | `route` 含杆塔：合法挂点、混合 `Waypoint`/`Tower`、重复 `Waypoint` | 几何 = 塔位（`Placement.map` 占地中心）+ 按放置旋转后的挂点偏移；高度取挂点；顺序保持；长度正确 |
+| `IT-LINE-006` | `route` 非法：塔不存在、塔是电气元件（有端口/原语）、`route_port` 越界、同一塔出现两次、塔无挂点、跨世界编号 | 逐条拒绝（`BadRoutePort` 等）；不创建线路 |
 | `IT-LINE-007` | `conductor` 型号非法/越界；高级参数覆盖 | 非法拒绝；覆盖合法值成功，矩阵按覆盖值算 |
 | `IT-LINE-008` | `DrawLine` 的 `proto` 非 `Role::Line` | 拒绝 |
-| `IT-LINE-009` | 三条单导线、同两端元件、同塔、不同挂点 | 识别成 1 组 3 相；3 只 core 元件；串联网络 6 端子、两个电容网络各 4 端子；成员按 `LineId` 升序 |
-| `IT-LINE-010` | 三条中一条 `from/to` 反向绘制 | 规范方向后仍成组；组端口对端正确；成员 `length_km` 各自正确 |
+| `IT-LINE-009` | 三条单导线、同两端元件、同塔、不同挂点，长度 ≥ 阈值 | 识别成 1 组 3 相 `Mutual`；3 只 core 元件（`Series`/`CapFrom`/`CapTo`）；串联网络 6 端子、两个电容网络各 4 端子；成员按 `LineId` 升序 |
+| `IT-LINE-010` | 三条中一条 `a/b` 反向绘制 | 规范方向后仍成组；组端口对端正确；成员 `length_km` 各自正确 |
 | `IT-LINE-011` | 三条两端接不同元件 / 中间塔不同 / 骨架不同 | 各自成组（n=1）；不误并 |
-| `IT-LINE-012` | 三条中某端未接线（端锚点为空） | 不成组；各自 n=1；接线后下一批重识别成组 |
+| `IT-LINE-012` | 两条线路端锚点相同、骨架相同、型号不同 | 并组；`mode` 取成员阈值的最大值；`k_x`/`k_c` 取较小者 |
 | `IT-LINE-013` | 双回共塔：两组三相、两端元件不同 | 两组各 n=3；不合并成 6；组间互感不建模 |
 | `IT-LINE-014` | 两组三相两端元件相同、共塔 | 允许按 6 端口成组（main 文档语义）；矩阵 6×6 正定 |
-| `IT-LINE-015` | `n=1` 组与单导线 π 型黄金等值 | 3 只 core 元件；每端电容网络 1 输入 + 参考端；数值与黄金一致 |
-| `IT-LINE-016` | `SetLineRoute` 改 `Waypoint`，骨架不变 | 组不拆；长度重算；数值级失效；表值更新 |
-| `IT-LINE-017` | `SetLineRoute` 增加/删除塔节点，骨架变化 | 组重识别：旧 `UnitBinding` 删除、新键写入；可能拆/并组；成员相序重排 |
-| `IT-LINE-018` | `SetLineRoute` 同一塔换 `route_port` | 骨架不变（不含挂点下标）、组不变；成员 `length_km` 因挂点偏移略变；矩阵重算 |
-| `IT-LINE-019` | `SetLineAttach` | 只改单线图架设点；长度/矩阵/组不变；撤销恢复 |
-| `IT-LINE-020` | `RemoveLine`：组中非最小/最小成员、组唯一成员 | 非最小：组收缩、相序重排；最小：组键变化；唯一：组删除、3 只部件回收 |
-| `IT-LINE-021` | 删除线路不删除共享塔 | 塔保留；其他线路路由不变 |
-| `IT-LINE-022` | 塔 `MoveMap`/旋转/`SetParams` | 所有引用线路长度与矩阵更新；拓扑不变；表刷新；撤销恢复全部受影响线路 |
-| `IT-LINE-023` | 塔 `Remove` | 所有线路摘除该节点并重算；组可能拆；撤销恢复塔与全部线路路由/长度 |
-| `IT-LINE-024` | 电缆 `route` 只含 `Waypoint`；给电缆加 `Tower` | 电缆允许纯折线；加塔按 main 规则拒绝或接受（固定一种）；长度按折线 |
-| `IT-LINE-025` | 自动立塔模拟：一批 `Place` 5 座塔 + 3 条 `DrawLine` | 塔共享一次；三条用不同挂点；同批末成组；预算内；撤销一批恢复 |
-| `IT-LINE-026` | 线路跨越水面/道路/其他线路 | 允许（交叉不连接）；长度按路径；无碰撞拒绝 |
-| `IT-LINE-027` | 路由自交、共线、重复点 | 允许；长度为折线长度；不 panic；几何预览与 main 一致 |
-| `IT-LINE-028` | 线路两端站址之一被删除 | 线路级联删除；另一端与塔保留；组重识别 |
-| `IT-LINE-029` | 线路组属性：`L`/`C` 对称正定，`k_x/k_c ∈ [0,1)` | 随机 1000 组参数性质测试通过；越界在内容校验阶段拒绝 |
-| `IT-LINE-030` | 组内成员型号不同、`k` 不同 | 组取成员中较小的 `k`（保守）；矩阵仍正定；测试断言该规则 |
-| `IT-LINE-031` | 组骨架长度 vs 成员长度 | 组长度用「站心 + Waypoint + 塔位中心」；成员长度用挂点折线；二者差值 = 挂点偏移量级 |
-| `IT-LINE-032` | `Line.length_km` 在删除塔/改路径后更新 | 非负；与 `line_geometry` 重算值一致（容差 1e-9）；表值同步 |
-| `IT-LINE-033` | 组识别是纯函数 | 同一模型连续两次识别结果逐项相同；顺序按组内最小 `LineId` 升序 |
-| `IT-LINE-034` | 组在存档/读档后重新识别 | 与 `Binding` 的组键、成员数、3 个 `PartKey` 逐项一致；不一致则拒绝整档 |
-| `IT-LINE-035` | 撤销并组/拆组 | 恢复原组键、成员、端口相序、3 只部件句柄语义；装配等价 |
-| `IT-LINE-036` | 线路端锚点 oracle：从镜像重算等价类 | `line_groups(&model)` 与 `DebugSummary` 的组集合逐项相同 |
+| `IT-LINE-015` | `n=1` 组与单导线 π 型黄金等值（`Mutual`） | 3 只 core 元件；每端电容网络 1 输入 + 参考端；数值与黄金一致 |
+| `IT-LINE-016` | 组长度低于 `mutual_min_km`（`Resistive`） | 每组 n 只 `Resistor`、不建互感与电容；`R = max(r_0 ℓ_k, 1e-6)`；没有 `Series`/`Cap*` 部件 |
+| `IT-LINE-017` | 组长度跨过阈值（改路由、改参数或移动塔改变 ℓ） | 模式翻转、组按结构脏重建：旧 `UnitBinding` 按旧键删除、新键写入；部件从 3 只变 n 只（或反之） |
+| `IT-LINE-018` | `SetLineRoute` 改 `Waypoint`，骨架不变 | 组不拆；长度重算；数值级失效；表值更新 |
+| `IT-LINE-019` | `SetLineRoute` 增加/删除塔节点，骨架变化 | 组重识别：旧 `UnitBinding` 删除、新键写入；可能拆/并组；成员相序重排 |
+| `IT-LINE-020` | `SetLineRoute` 同一塔换 `route_port` | 骨架不变（不含挂点下标）、组不变；成员 `length_km` 因挂点偏移略变；矩阵重算 |
+| `IT-LINE-021` | `SetLineEnds` 改接一端引脚 | 旧端组可能解散、新端可能并组；两端仍必须不同元件；`line_groups` 与绑定按键重写 |
+| `IT-LINE-022` | `SetLineEnds` 改到同一元件或同一引脚 | 拒绝；原线路不变 |
+| `IT-LINE-023` | `RemoveLine`：组中非最小/最小成员、组唯一成员 | 非最小：组收缩、相序重排；最小：组键变化；唯一：组删除、部件回收 |
+| `IT-LINE-024` | 删除线路不删除共享塔 | 塔保留；其他线路路由不变 |
+| `IT-LINE-025` | 塔 `MoveMap`/旋转/`SetParams` | 所有引用线路长度与矩阵更新；骨架塔位变化可能拆并组；表刷新；撤销恢复全部受影响线路 |
+| `IT-LINE-026` | 塔 `Remove` | 所有线路摘除该节点并重算；组可能拆；撤销恢复塔与全部线路路由/长度 |
+| `IT-LINE-027` | 电缆 `route` 只含 `Waypoint`；给电缆加 `Tower` | 电缆允许纯折线；加塔按 main 规则拒绝或接受（固定一种）；长度按折线 |
+| `IT-LINE-028` | 自动立塔模拟：一批 `Place` 5 座塔 + 3 条 `DrawLine` | 塔共享一次；三条用不同挂点；同批末成组；预算内；撤销一批恢复 |
+| `IT-LINE-029` | 线路跨越水面/道路/其他线路 | 允许（交叉不连接）；长度按路径；无碰撞拒绝 |
+| `IT-LINE-030` | 路由自交、共线、重复点 | 允许；长度为折线长度；不 panic；几何预览与 main 一致 |
+| `IT-LINE-031` | 线路一端元件被删除 | 线路级联删除；另一端与塔保留；组重识别 |
+| `IT-LINE-032` | 线路组属性：`L`/`C` 对称正定，`k_x/k_c ∈ [0,1)` | 随机 1000 组参数性质测试通过；越界在内容校验阶段拒绝 |
+| `IT-LINE-033` | 组内成员型号不同、`k` 不同 | 组取成员中较小的 `k`（保守）；矩阵仍正定；测试断言该规则 |
+| `IT-LINE-034` | 组骨架长度 vs 成员长度 | 组长度用「两端元件占地中心 + Waypoint + 塔位中心」；成员长度用挂点折线；二者差值 = 挂点偏移量级 |
+| `IT-LINE-035` | `Line.length_km` 在删除塔/改路径后更新 | 非负；与 `line_geometry` 重算值一致（容差 1e-9）；表值同步 |
+| `IT-LINE-036` | 组识别是纯函数 | 同一模型连续两次识别结果逐项相同；顺序按组内最小 `LineId` 升序；`line_groups(&model, &registry)` 与装配、绑定校验是同一份结果 |
+| `IT-LINE-037` | 组在存档/读档后重新识别 | 与 `Binding` 的组键、成员数、模式与 `PartKey` 逐项一致；不一致则拒绝整档 |
+| `IT-LINE-038` | 撤销并组/拆组/跨阈值 | 恢复原组键、成员、模式、端口相序与部件；装配等价 |
+| `IT-LINE-039` | 端锚点 oracle：从镜像取两端元件编号 | `line_groups()` 与 `DebugSummary` 的组集合逐项相同 |
 
-### 显示分组与子框 `IT-BUNDLE`
+### 显示分组 `IT-BUNDLE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-BUNDLE-001` | `MakeBundle`：元件、线路、导线、引脚成员，`expanded = false/true` | 成功；一个 `Bundle` 对象；`expanded` 随模型存档；装配不变 |
+| `IT-BUNDLE-001` | `MakeBundle`：元件、线路、引脚成员，`expanded = false/true` | 成功；一个 `Bundle` 对象；`expanded` 随模型存档；装配不变 |
 | `IT-BUNDLE-002` | `MakeBundle` 成员已在别的分组 | 按「新建或替换成组」语义：旧分组移除该成员或整体替换（固定并记录）；无重复成员 |
 | `IT-BUNDLE-003` | `MakeBundle` 空成员/重复成员/非法 `ObjRef` 种类 | 空或拒绝（固定）；重复去重；种类不符拒绝 |
 | `IT-BUNDLE-004` | `SetBundleExpanded` 切换 | 只改显示字段；版本 +1；装配/表不变；撤销 +1 |
@@ -929,8 +917,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-CLIP-001` | 复制「站址 + 元件 + 导线 + 抽头 + 子框」并粘贴到新位置 | 新站址/元件/引脚/导线/子框；`ObjId` 全新；内部引用重映射；位置平移到 `at` |
-| `IT-CLIP-002` | 复制含线路的选择 | 两端站址都在选择内才粘贴线路；否则线路跳过或整批失败（固定并记录）；不产生悬空 |
+| `IT-CLIP-001` | 复制「元件 + 抽头 + 线路 + `group_id`」并粘贴到新位置 | 新元件/引脚/抽头/线路；`ObjId` 全新；内部引用重映射；位置平移到 `at`；`group_id` 按剪贴板里的值写回 |
+| `IT-CLIP-002` | 复制含线路的选择（另一端元件不在选择内） | 线路跳过或整批失败（固定并记录）；不产生悬空端 |
 | `IT-CLIP-003` | 复制「塔 + 引用它的线路」 | 塔只复制一次；线路路由指向新塔；组关系保持 |
 | `IT-CLIP-004` | 未复制就 `Paste`；连续 `Paste` 两次 | 前者拒绝；后者产生两套结构、`ObjId` 互不相同 |
 | `IT-CLIP-005` | 粘贴到已占用位置 | 按 `Place` 谓词失败；已应用部分保留；`cmd_index` 指向失败条目 |
@@ -938,14 +926,15 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-CLIP-007` | `CopySelection` 顺序与去重 | 成员按输入顺序保存；重复去重；不依赖哈希 |
 | `IT-CLIP-008` | 撤销/重做粘贴 | 撤销删除整批新对象；重做恢复同一批 `ObjId` |
 | `IT-CLIP-009` | 剪贴板与存档 | 剪贴板不存档；读档后清空；`Paste` 在另一个世界不产生跨世界引用 |
-| `IT-CLIP-010` | 粘贴到负坐标、跨 `chunk`、单线图远端 | 正常；坐标不溢出；站框/占地合法 |
-| `IT-CLIP-011` | 复制三相组/双回塔 | 复制的线路重新识别成组；挂点 → 新塔挂点；组键按新 `LineId` |
+| `IT-CLIP-010` | 粘贴到负坐标、跨 `chunk`、单线图远端 | 正常；坐标不溢出；两个视图的位置都合法 |
+| `IT-CLIP-011` | 复制三相组/双回塔 | 复制的线路重新识别成组；挂点 → 新塔挂点；组键按新 `LineId`；模式按新的 ℓ 重算 |
+| `IT-CLIP-012` | 复制一组同 `group_id` 的元件 | 新元件沿用同一 `group_id`（或按剪贴板整体平移，固定并记录）；分组框仍是派生几何 |
 
 ### 撤销与重做 `IT-UNDO`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-UNDO-001` | 每种可撤销命令各一次 `Undo`：`Place`、`Remove`、`MoveDiagram`、`MoveMap`、`MoveSite`、`SetSiteFrame`、`SetMapEdit`、`Rename`、`SetSiteLayout`、`SetParams`、`AddTap`、`RemoveTap`、`DrawLine`、`RemoveLine`、`SetLineParams`、`SetLineRoute`、`SetLineAttach`、`AddWire`、`RemoveWire`、`Paste`、`MakeBundle`、`SetBundleExpanded`、`DissolveBundle`、`SetSubBox`、`RemoveSubBox` | 每次 `Undo` 精确回退一条命令；模型、表、绑定、告警、镜像全部回到命令前状态；`redo` 再前进 |
+| `IT-UNDO-001` | 每种可撤销命令各一次 `Undo`：`Place`、`Remove`、`MoveDiagram`、`MoveMap`、`SetMapEdit`、`Rename`、`SetParams`、`SetGroup`、`AddTap`、`RemoveTap`、`DrawLine`、`RemoveLine`、`SetLineParams`、`SetLineRoute`、`SetLineEnds`、`Paste`、`MakeBundle`、`SetBundleExpanded`、`DissolveBundle` | 每次 `Undo` 精确回退一条命令；模型、表、绑定、告警、镜像全部回到命令前状态；`redo` 再前进 |
 | `IT-UNDO-002` | 运行操作：`SetState`、`SetSpeed`、`SetPaused`、`SetLoadLevel` | 不产生撤销项；`Undo` 跳过它们 |
 | `IT-UNDO-003` | `Undo { count }` 大于栈深 | 按可用条数撤销（或拒绝，固定一种）；不 panic；重做栈正确 |
 | `IT-UNDO-004` | 撤销若干步后执行新命令 | 重做栈清空；旧重做项不可达 |
@@ -954,8 +943,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-UNDO-007` | 槽位复用：删除对象 A → 放置对象 B 占其槽 → `Undo` 恢复 A | A 分配新槽位、沿用原 `ObjId`；所有指向 A 的引用改写；B 不受影响 |
 | `IT-UNDO-008` | 批内第 2 条命令失败 | 只有第 1 条进撤销栈；`Undo` 只回退第 1 条；`Redo` 只重放第 1 条 |
 | `IT-UNDO-009` | 塔移动/旋转/改参/删除的撤销 | 受影响线路的 `route`/`length_km`/数值一并恢复；组键/成员恢复 |
-| `IT-UNDO-010` | 线路路由变化导致拆组/并组后的撤销 | 旧 `UnitBinding` 重建；组键/成员/相序与原状态一致；3 只部件语义正确 |
-| `IT-UNDO-011` | 撤销 `SetMapEdit` / `Paste` / `MakeBundle` / `SetSubBox` | 地块覆盖、复制对象、分组、子框精确回退 |
+| `IT-UNDO-010` | 线路路由变化导致拆组/并组后的撤销 | 旧 `UnitBinding` 重建；组键/成员/模式与原状态一致；部件集合正确 |
+| `IT-UNDO-011` | 撤销 `SetMapEdit` / `Paste` / `MakeBundle` / `SetGroup` | 地块覆盖、复制对象、显示分组、单线图分组标记精确回退 |
 | `IT-UNDO-012` | 撤销不倒退时间/状态 | `sim_time` 不变；开关/分接头/出力不变；流速/暂停不变 |
 | `IT-UNDO-013` | 暂停中、求解失败中、`CoreInvalid` 中撤销 | 撤销可用；`CoreInvalid` 下仍保留编辑；修复后恢复；存档仍不可用 |
 | `IT-UNDO-014` | 读档后撤销栈/重做栈 | 两者清空；`Undo` 无操作；旧墓碑不可用 |
@@ -1005,52 +994,52 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-ASM-001` | `minimal` 单站单元件整体装配 | 与手写黄金网表逐项一致：节点、元件、端子、地节点、每个内部网络的节点（含无引脚网络） |
-| `IT-ASM-002` | 站址升序装配顺序 | 节点/元件创建顺序与 `SiteId` 升序一致；同站网络→元件→原语顺序 |
-| `IT-ASM-003` | 线路组在全部站之后装配，按组键升序 | 顺序与 `LineId` 升序一致；与组内成员顺序区分 |
+| `IT-ASM-001` | `minimal` 单元件整体装配 | 与手写黄金网表逐项一致：两个全局节点、每个 `Internal` 网络槽一个节点、每个原语的端子连接 |
+| `IT-ASM-002` | 元件升序装配顺序 | 节点/元件创建顺序与 `ElementId` 升序一致；元件内「网络槽 → 原语顺序」 |
+| `IT-ASM-003` | 线路组在全部元件之后装配，按组键升序 | 顺序与组内最小 `LineId` 升序一致；与成员顺序区分 |
 | `IT-ASM-004` | 同一模型两次整体装配 | 网表逐字节相同；绑定表逐项相同 |
-| `IT-ASM-005` | 改一个站内的一个元件后增量维护 | 只重建该站；其他站 core 句柄不变（`DebugSummary` 对比） |
-| `IT-ASM-006` | 改一条线路的挂点后增量维护 | 只重建该线路组；两端站节点不变；组的 3 只部件替换；绑定按键重写 |
-| `IT-ASM-007` | 拆组/并组 | 旧 `UnitKey` 删除、新键写入；组部件数变化；节点所有权不变 |
+| `IT-ASM-005` | 改一个元件后增量维护 | 只重建该元件单位；其他元件与线路组的 core 句柄不变（`DebugSummary` 对比） |
+| `IT-ASM-006` | 改一条线路的挂点后增量维护 | 只重建该线路组；两端元件节点不变；组的部件替换；绑定按键重写 |
+| `IT-ASM-007` | 拆组/并组/跨阈值 | 旧 `UnitKey` 删除、新键写入；部件数与类型变化；节点所有权不变 |
 | `IT-ASM-008` | 增量维护 vs 整体重装 | `Sim::rebuild_and_compare` 对每个随机编辑序列返回相等（节点/部件/端子/所有权） |
-| `IT-ASM-009` | 站外结构装配 | 不产生 core 节点/元件；移动/旋转/改参/删除只改长度/矩阵，不改拓扑 |
-| `IT-ASM-010` | 地节点与站接地网 | 全局地唯一且偏好参考；每站一个合成站接地网节点；无接地网元件时节点存在但不连地 |
-| `IT-ASM-011` | 含内部网络/站接地网/≥2 引脚的等价类 | 建 core 节点；每个 `NetDef`（含无引脚网络）都建节点；单引脚无内部网络不建；空抽头不建 |
-| `IT-ASM-012` | 不生成 `Dynamic` / `R = 0` | 遍历网表断言；若内容试图生成则装配拒绝并 `CoreInvalid` |
+| `IT-ASM-009` | 结构元件装配 | 不产生 core 节点/元件/引脚；移动/旋转/改参/删除只改长度、模式与矩阵 |
+| `IT-ASM-010` | 两个全局节点 | 地节点唯一且偏好参考；接地网节点唯一；`Binding.earth`/`Binding.ground` 指向它们；没有接地网元件时接地网节点存在但不连地 |
+| `IT-ASM-011` | `Internal` 网络槽 | 每个槽恰有一个 `ProtoNet` 节点（含无引脚的内部网络）；`WorldGround`/`Earth` 槽不建自己的节点；空抽头不建节点 |
+| `IT-ASM-012` | 不生成 `Dynamic` / `R = 0` | 遍历网表断言；若内容试图生成则装配拒绝并 `CoreInvalid`；`Resistive` 电阻不低于 1e-6 Ω |
 | `IT-ASM-013` | 变压器满秩、互感网络端口 | 每相 2/3 端口；励磁与漏抗存在；额外未知量正确 |
-| `IT-ASM-014` | 线路组矩阵：`L = (1-k_x)D_L + k_x√D_L 11ᵀ√D_L`、`C` 同理 | 与公式逐元素一致；对称正定；`n=1` 退化为对角 |
-| `IT-ASM-015` | 组端子接法 | 串联网络 `2k`/`2k+1` 接成员 `k` 两端；电容网络前 `n` 接各端、最后接同一个地节点 |
-| `IT-ASM-016` | `n=1` 且端引脚无导线 | 端子为 `None`，由 core 实例化私有节点（无 `NodeId`）；不进绑定表节点；与站内 `NetDef` 的节点无关 |
-| `IT-ASM-017` | 无引脚的内部网络（变压器中性点等）的节点归属与回收 | 每个 `NetDef` 恰有一个节点、归属该站址的 `UnitBinding.nodes`；重建/删除站后旧节点被删除、新节点重建；`compact` 后句柄有效 |
-| `IT-BIND-001` | 每个站址/线路组一条 `UnitBinding` | 数量与模型单位数一致；允许空；不重复 |
-| `IT-BIND-002` | 节点所有权 | 每个 `NodeKey` 只属于一个单位；站址拥有本站全部 `StationGround`/`ProtoNet`/`Net` 节点；线路组单位 `nodes` 为空 |
-| `IT-BIND-003` | 部件所有权 | 站内 `PartKey::Prim(element, prim, sub)`；线路组恰 3 个 `LineGroupPrim`（0/1/2） |
-| `IT-BIND-004` | 句柄有效性 | 所有 `NodeId`/`ElementId` 在界内且槽位占用、类型正确；每个部件端子指向存在节点或 `None` |
+| `IT-ASM-014` | `Mutual` 组矩阵：`L = (1-k_x)D_L + k_x√D_L 11ᵀ√D_L`、`C` 同理 | 与公式逐元素一致；对称正定；`n=1` 退化为对角 |
+| `IT-ASM-015` | 组端子接法 | 串联网络 `2k`/`2k+1` 接成员 `k` 两端的元件节点；电容网络前 `n` 接各端、最后接同一个地节点；所有端子都非 `None` |
+| `IT-ASM-016` | `Resistive` 组装配 | 每成员一只 `Resistor`，接在自己两个引脚节点上；阻值与 `max(r_0ℓ_k, 1e-6)` 一致；不产生耦合矩阵与电容 |
+| `IT-ASM-017` | 无引脚的内部网络（变压器中性点等）的节点归属与回收 | 每个 `Internal` 槽恰有一个节点、归属该元件的 `UnitBinding.nodes`；重建/删除元件后旧节点被删除、新节点重建；`compact` 后句柄有效 |
+| `IT-BIND-001` | 每个元件/线路组一条 `UnitBinding` | 数量与模型单位数一致；允许空；不重复 |
+| `IT-BIND-002` | 节点所有权 | 每个 `NodeKey` 只属于一个元件；元件拥有自己全部 `ProtoNet` 节点；线路组单位 `nodes` 为空；`earth`/`ground` 不归任何单位 |
+| `IT-BIND-003` | 部件所有权 | 元件 `PartKey::Prim(element, prim, sub)`；`Mutual` 组恰 3 个 `LineGroupPart`（`Series`/`CapFrom`/`CapTo`）；`Resistive` 组等于成员数（`Resistor(k)`） |
+| `IT-BIND-004` | 句柄有效性 | 所有 `NodeId`/`ElementId` 在界内且槽位占用、类型正确；每个部件端子指向存在节点 |
 | `IT-BIND-005` | `Binding.world_version` | 与 `WorldModel.version` 一致（失败批也更新） |
-| `IT-BIND-006` | 篡改绑定表逐字段 | `NodeId`/`ElementId` 越界、空槽、类型错、单位缺失/重复、组键错、成员数错、`world_version` 错 → 读档整体失败 |
-| `IT-BIND-007` | `compact` | 空洞比例 > 1/4、暂停、无待提交编辑时触发；`Remap` 重写全部句柄；校验通过；状态逐位保留 |
+| `IT-BIND-006` | 篡改绑定表逐字段 | `NodeId`/`ElementId` 越界、空槽、类型错、单位缺失/重复、组键错、成员数错、模式错、`world_version` 错 → 读档整体失败 |
+| `IT-BIND-007` | `compact` | 空洞比例 > 1/4、暂停、无待提交编辑时触发；`Remap` 重写全部句柄（含 `earth`/`ground`）；校验通过；状态逐位保留 |
 | `IT-BIND-008` | 空洞比例不足时 `compact` | 不触发（或触发但无副作用，固定一种）；不改变语义 |
-| `IT-BIND-009` | 站重建后线路组端子重连 | 只改 core 网表，不改 `Binding` 的 `PartKey`；校验通过 |
+| `IT-BIND-009` | 元件重建后线路组端子重连 | 只改 core 网表，不改 `Binding` 的 `PartKey`；校验通过 |
 | `IT-BIND-010` | core 句柄复用风险 | 重建后该单位映射整片重写；其他单位不动；诊断里的旧句柄经反查表映射到游戏对象或只保留文本 |
-| `IT-BIND-011` | 绑定表与内存 `Assembly` 一致 | `DebugSummary.assembly` 与 `Binding` 逐项相同（单位、节点、部件、地） |
-| `IT-BIND-012` | 读档绑定校验的模型侧重算 | 重算网络等价类与组集合，与 `Binding` 对照；不一致整档失败 |
+| `IT-BIND-011` | 绑定表与内存 `Assembly` 一致 | `DebugSummary.assembly` 与 `Binding` 逐项相同（单位、节点、部件、地、接地网） |
+| `IT-BIND-012` | 读档绑定校验的模型侧重算 | 按模型重算网络键与线路组（含模式），与 `Binding` 对照；不一致整档失败 |
 
 **几何共源用例 `IT-GEO`**（main 与 render 调用同一份纯函数；render 侧只做只读调用，不依赖 main）：
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-GEO-001` | 端点规则：站心 → 首个外部路由节点的线段与站址足迹求交 | 多次相交取参数最小者；与手算一致 |
-| `IT-GEO-002` | `from == to`、首节点在足迹内、线段全在足迹内 | 前两者拒绝并诊断；退化情形取最近边界点（固定规则） |
+| `IT-GEO-001` | 线路端点：两端取 `Pin.map` | 折线首末点等于两个引脚锚点；与手算一致 |
+| `IT-GEO-002` | 抽头端点的退化规则 | 端点取所属元件占地中心、高度 0；长度非负；不拒绝 |
 | `IT-GEO-003` | `route_point`：塔位 + 未旋转挂点偏移 + 放置旋转 | 90/180/270 与手算一致；与 render 预览一致 |
-| `IT-GEO-004` | 路由骨架：`Waypoint` 坐标 + `Tower` 只取塔编号 | 同一线路换 `route_port` 骨架不变；组骨架长度不变 |
-| `IT-GEO-005` | 组骨架长度：站心 + 全部 `Waypoint` + 全部塔位中心 | 与成员挂点折线长度只差挂点偏移量级；`length_km` 非负 |
-| `IT-GEO-006` | `attach` 与线路长度/组识别 | `attach` 只影响单线图架设点；不参与长度、骨架与分组 |
+| `IT-GEO-004` | 线路骨架：`Waypoint` 坐标 + `Tower` 只取塔编号 | 同一线路换 `route_port` 骨架不变；组骨架长度不变 |
+| `IT-GEO-005` | 组骨架长度：两端元件占地中心 + 全部 `Waypoint` + 全部塔位中心 | 与成员挂点折线长度只差挂点偏移量级；`length_km` 非负 |
+| `IT-GEO-006` | 弧垂与挂点高度 | 弧垂/挂点高度不参与电气长度；`length_km` 是二维折线长度；组长度用同一规则 |
 
 ### 显示表与快照 `IT-SCENE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-SCENE-001` | 各对象类型的行集合 | 原型 `display = true` 的度量 × 实例、端口/抽头通用度量、站址/系统汇总都出现；`display = false` 的规则专用度量不成行；数量与夹具声明一致 |
+| `IT-SCENE-001` | 各对象类型的行集合 | 原型 `display = true` 的度量 × 实例、端口/抽头通用度量、系统汇总都出现；`display = false` 的规则专用度量不成行；数量与夹具声明一致 |
 | `IT-SCENE-002` | 行顺序 | 按主体编号与 `MetricId` 升序；同一模型重复建表顺序相同 |
 | `IT-SCENE-003` | 快照对齐 | `values.len() == rows.len()`；`table_version` 配对；行数变化时表先到 |
 | `IT-SCENE-004` | 数值有限 | 全部 finite；无意义写 0；无 NaN/Inf |
@@ -1060,8 +1049,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SCENE-008` | `finish_edits` 失败期间 | 旧表保留；已删对象的行取 0；新增对象无行；模型增量照发；`Snapshot` 仍用旧表版本 |
 | `IT-SCENE-009` | 撤销/重做后的行 | 同一 `ObjId` 行恢复；删除对象行消失；行区间重建但值正确 |
 | `IT-SCENE-010` | 读档后的行 | 按新 `ObjId` 重建；行集合与存档前语义相同；旧编号行不再可见 |
-| `IT-SCENE-011` | 线路组成员电流 | 每条线路取所属组串联网络端口 `k` 的电流；方向按规范方向；与 core 快照逐项一致 |
-| `IT-SCENE-012` | 站址汇总 | 总负荷/总出力/最高最低电压/告警级别与站内对象聚合一致 |
+| `IT-SCENE-011` | 线路组成员电流 | `Mutual` 组每条线路取所属组串联网络端口 `k` 的组电流，`Resistive` 组取该成员电阻的支路电流；方向按规范方向；与 core 快照逐项一致 |
+| `IT-SCENE-012` | 元件汇总与派生量 | `Derived`/`Aggregate` 程序按注册表求值（负载率、总加）；`ObjectCount`/`Aggregate` 统计全网，不按站聚合；结果与逐量计算一致 |
 | `IT-SCENE-013` | 系统量 | 频率、总发电/总负荷/总损耗、极值、计数与 core `StateInfo` + 聚合一致 |
 | `IT-SCENE-014` | 参数/状态不进表 | 表中没有参数/状态行；它们只在模型增量里同步 |
 | `IT-SCENE-015` | 空世界/菜单 | 表为空或只有系统行；快照长度匹配；无 panic |
@@ -1077,8 +1066,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ALARM-002` | 频率 49.8/50.2 Hz 边界 | 内不告警，外告警；持续时 id 稳定 |
 | `IT-ALARM-003` | 负载率 80%/100% 边界（线路、变压器、母线） | <80 无；80 ≤ x < 100 黄；≥100 红；不自动跳闸 |
 | `IT-ALARM-004` | 未接线端子、线路末端悬空 | 由 `AlarmSubject::Pin` + `PinConnected` 规则判定；接线后消失；同一对象只显示最高级 |
-| `IT-ALARM-005` | 无接地站址 | `Site` 规则用 `ObjectCount` 判定站内 grounding 元件数为 0；信息/警告级提示；不阻止运行；加接地网后消失 |
-| `IT-ALARM-006` | 负荷未取电 | 按站址聚合成一条「未取电 N 户」；计数 = 逐栋求和；不逐栋发 |
+| `IT-ALARM-005` | 无接地 | `System` 规则用 `ObjectCount`（`grounding` 标签）判定全网接地网元件数为 0；信息/警告级提示；不阻止运行；加接地网后消失 |
+| `IT-ALARM-006` | 负荷未取电 | 按原型（`GroupBy::Proto`）聚合成一条「未取电 N 户」；计数 = 逐栋求和；不逐栋发 |
 | `IT-ALARM-007` | 告警去重与生命周期 | 条件持续时同一 id、`since` 不变；消失即删；再次出现 id 相同或按规则重算（固定并测试） |
 | `IT-ALARM-008` | 告警主体与参数 | `subjects` 是 `ObjId`；`params` 是数字；`text_key` 可在注册表解析 |
 | `IT-ALARM-009` | core 诊断映射 | 诊断里的 core 句柄经反查表映射到元件/线路/引脚；找不到时保留文本；不误映射到新对象 |
@@ -1090,7 +1079,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ALARM-015` | 目标清单 | 规则就绪时完成；完成只记录不强制；`Objectives` 增量正确；随存档保存 |
 | `IT-ALARM-016` | 阈值数据驱动 | `alternate_thresholds` 夹具下同一世界告警结果随表变化；main 无硬编码阈值 |
 | `IT-ALARM-017` | 告警级别聚合 | 对象上最多一条最高级；列表按级别与时间排序；删除告警后徽标清除 |
-| `IT-ALARM-018` | 告警风暴 | 1000 个负荷同时失电：按站址聚合后消息量有界；不卡 tick；id 稳定 |
+| `IT-ALARM-018` | 告警风暴 | 1000 个负荷同时失电：按原型聚合后消息量有界；不卡 tick；id 稳定 |
 
 ### 消息协议与编解码 `IT-PROTO`
 
@@ -1137,7 +1126,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SAVE-013` | `ObjId` 与 `id_base` | 读档从 `Game.ids` 起重新发号；旧编号 `UnknownObject`；新对象编号继续增长；撤销栈清空；连续两局编号不复用 |
 | `IT-SAVE-014` | 绑定表篡改（第 `IT-BIND-006` 的字段） | 整档失败、事务性；错误定位到单位/键 |
 | `IT-SAVE-015` | 绑定表 `world_version` 与模型不符 | 拒绝 |
-| `IT-SAVE-016` | 线路组不存档、读档重识别 | 组键/成员/3 个部件与 `Binding` 一致；不一致整档失败 |
+| `IT-SAVE-016` | 线路组不存档、读档重识别 | 组键/成员数/模式与部件集合（`Mutual` 3 个、`Resistive` 等于成员数）和 `Binding` 一致；不一致整档失败 |
 | `IT-SAVE-017` | `sim_time` 与 core `t` 不一致 | 以 core `t` 为准对齐 `sim_time`，记诊断；不崩溃 |
 | `IT-SAVE-018` | `core_state` 损坏 | `World::restore` 失败；整档拒绝；主菜单不动 |
 | `IT-SAVE-019` | 槽位：`save.0`..`save.7`、`save.auto` | 8 个手动 + 自动；键名合法；互相不覆盖；删除/覆盖正确 |
@@ -1170,7 +1159,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-PERF-001` | `scale(200 站, 3000 元件, 2000 负荷)` 建世界 + 1× 运行 60 s | 单 tick ≤ 8 ms（p99，release，参考机）；仿真子预算 ≤ 6 ms |
+| `IT-PERF-001` | `scale(3000 元件, 2000 负荷)` 建世界 + 1× 运行 60 s | 单 tick ≤ 8 ms（p99，release，参考机）；仿真子预算 ≤ 6 ms |
 | `IT-PERF-002` | 600× 高流速 | 预算内尽量推进；`achieved_speed` 如实；快照仍 10 Hz |
 | `IT-PERF-003` | 50000 行表 + 快照 | 建表/编码在预算内；每帧无堆增长（release 分配计数） |
 | `IT-PERF-004` | 大世界存档/读档 | 数 MB；时间记录；往返字节相同 |
@@ -1180,7 +1169,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-PERF-008` | `compact` | 空洞 > 1/4、暂停、无待提交时触发；`Remap` 全量重写；语义不变 |
 | `IT-PERF-009` | 64 相 × 128 端口 × 64 挂点原型 | 计划展开与装配近线性；无预分配巨表；时间上限防二次方 |
 | `IT-PERF-010` | 单 tick 10 000 条消息 | 有界队列处理；不丢关键消息；超预算时消息处理不完留到下 tick（不 panic） |
-| `IT-PERF-011` | 1000 个站址的地形请求 | 每 tick 有界；缓存复用；不阻塞仿真推进 |
+| `IT-PERF-011` | 1000 个地形块请求 | 每 tick 有界；缓存复用；不阻塞仿真推进 |
 | `IT-PERF-012` | 长时间运行 1 h 仿真 | 历史/告警/日志/统计有界；无累积泄漏；确定性不漂移 |
 
 ### 健壮性与不 panic `IT-ROBUST`
@@ -1188,7 +1177,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `IT-ROBUST-001` | 每条命令用 `i32::MIN/MAX` 坐标、`u64::MAX` 编号、`u16::MAX` 索引、空字符串、1 MB 字符串 | 拒绝或按规则处理；不 panic；不越界 |
-| `IT-ROBUST-002` | NaN/Inf 出现在参数/状态/坐标/attach/路由 | 拒绝该条；错误码；不污染模型 |
+| `IT-ROBUST-002` | NaN/Inf 出现在参数/状态/坐标/路由 | 拒绝该条；错误码；不污染模型 |
 | `IT-ROBUST-003` | 空列表/空批命令/空 `route`/空 `members`/空 `new_world` 字段 | 按规则拒绝或空操作；不 panic；`Ack` 正常 |
 | `IT-ROBUST-004` | 10 000 条消息一次性灌入 | 有界处理；不 OOM；会话状态不乱 |
 | `IT-ROBUST-005` | 重复/乱序/回绕的请求号与序号 | 明确规则；不串批、不把结果给错请求 |
@@ -1235,9 +1224,9 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 步骤与断言：
 
 1. 启动进入主菜单，再 `NewWorld`：江湾地图、空地起家、06:00、负荷水平 1.0；
-2. 建 220 kV 发电站：发电机、升压变、母线、出线间隔、厂用负荷、接地网；断言站内元件数、端口数、接地网唯一；
-3. 架 220 kV 架空线到 220/110/10 kV 变电站（三绕组变、母线、进出线间隔、无功补偿、接地网）；断言线路长度非零、组 n=1、两端站框架设点；
-4. 从变电站送两条 10 kV 线路到两个负荷区，每个至少两个台区、若干居民楼与低压网络；断言 3 相线路组识别（若用三相工具）、台区子框、居民楼 `load` 端口；
+2. 建 220 kV 发电站：发电机、升压变、母线、出线断路器、厂用负荷、接地网逐个 `Place`，厂站外观（围墙、道路、主控楼）用普通元件与地图物手工摆放；断言元件数、端口数、接地网元件存在、世界里没有任何站址容器；
+3. 架 220 kV 架空线到 220/110/10 kV 变电站侧（三绕组变、母线、进出线断路器、无功补偿、接地网）；断言线路长度非零、组 n=1、两端引脚锚点在地图上有位置；
+4. 从变电站送两条 10 kV 线路到两个负荷区，各若干居民楼与低压网络；断言 3 相线路组识别（若用三相工具）、同 `group_id` 的元件画在一个框里、居民楼 `load` 标签与端口；
 5. 合闸（发电机出口、线路断路器、配变高压侧、低压馈线）；推进 10 s 仿真；
 6. 断言：所有居民楼端口电压在限值内、负荷电流非零、主要设备负载率 < 80%、频率 49.8–50.2 Hz、无错误级告警；
 7. 调分接头或投电容器，把一处电压偏差调回限值；断言操作不进撤销栈、告警消失；
@@ -1248,7 +1237,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 发电机 → GSU → 3 条 220 kV 同塔线路（组 n=3）→ 变电站 → 10 kV 三相馈线 → 3 个台区（Dyn11 配变）→ 低压母线 → 居民楼。断言：
 
-- 组 n=3 的 3 只 core 元件、6/4/4 端子、矩阵正定；
+- 组 n=3 的 `Mutual` 装配（长度 ≥ `mutual_min_km`）：3 只 core 元件、6/4/4 端子、矩阵正定；
 - 配变低压侧 4 线（3 相 + 中性点）接线正确，中性点接地方式生效；
 - 每栋居民楼取电比例 > 0，未取电告警不出现；
 - 系统功率平衡在容差内；
@@ -1260,7 +1249,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 - 两组各 n=3，不合并为 6；
 - 两组的 `route` 都引用同一塔的不同挂点；
-- 移动/旋转塔后两条线路长度都更新、组不变；
+- 移动/旋转塔后两条线路长度都更新；旋转不改变骨架与组，移动后按骨架重识别；
 - 删除塔后两组都摘除该路由节点、长度重算，组键/成员按新骨架重新识别；撤销恢复。
 
 ### `E2E-004` 内容扩展（零引擎改动）
@@ -1296,31 +1285,25 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 | 游戏操作 | 命令/消息 | 用例组 |
 |:--|:--|:--|
-| 放置站址 / 扩建 / 旋转 | `Place`（`Role::Site`）、`MoveSite`、`SetSiteFrame` | `IT-PLACE-001..005`、`IT-MOVE-005/009/010` |
-| 删除站址（含内容） | `Remove`（站址级联） | `IT-REMOVE-007` |
-| 放置站内元件 | `Place` | `IT-PLACE-007..015/022/024` |
-| 放置站外结构（杆塔） | `Place`（`site = None`） | `IT-PLACE-009/010`、`IT-LINE-022/023` |
-| 放置居民楼 / 地图物 | `Place`（`Role::Element`/`Prop`） | `IT-PLACE-016/020` |
-| 移动/旋转元件（单线图） | `MoveDiagram` | `IT-MOVE-001/003/013` |
-| 移动/旋转元件（地图） | `MoveMap`（站内元件改为显式放置） | `IT-MOVE-004/006/007`、`IT-MAP-011/012` |
-| 拖动站框 / 改尺寸 | `MoveDiagram`（站址）、`SetSiteFrame` | `IT-MOVE-002/010` |
-| 拖动端子位置 | 协议缺口（`Pin.frame`），若支持则 `MoveDiagram` | `IT-WIRE-020` |
+| 放置元件（电气设备 / 居民楼） | `Place`（`Role::Element`，`map` 与 `diagram` 都必填） | `IT-PLACE-001..007/011..021` |
+| 放置结构元件（杆塔） | `Place`（无端口与原语，`diagram = None`） | `IT-PLACE-008/009`、`IT-LINE-025/026` |
+| 放置地图物 | `Place`（`Role::Prop`，只有 `map`） | `IT-PLACE-010` |
+| 移动/旋转元件（单线图） | `MoveDiagram` | `IT-MOVE-001/002/009` |
+| 移动/旋转元件（地图） | `MoveMap` | `IT-MOVE-003/004/005/006`、`IT-MAP-011/012` |
+| 拖动端子位置 | 协议缺口（`Pin.frame`），若支持则 `MoveDiagram` | `IT-WIRE-017` |
 | 铺地 / 拆房 / 删装饰 | `SetMapEdit` | `IT-MAP-004..008` |
-| 画单导线线路 | `DrawLine` | `IT-LINE-001..008` |
-| 画三相线路 / 自动立塔 | `Place` × N + `DrawLine` × 3 | `IT-LINE-009/025` |
-| 调整线路路径 / 挂点 | `SetLineRoute` | `IT-LINE-016..019` |
-| 调整线路架设点 | `SetLineAttach` | `IT-LINE-006/019` |
-| 改导线型号 / 高级参数 | `SetLineParams` | `IT-LINE-007`、`IT-ATTR-009/010` |
-| 删除线路 | `RemoveLine` | `IT-REMOVE-005/006`、`IT-LINE-020/021` |
-| 拉导线（地图或单线图） | `AddWire`（同一命令，视图只影响交互） | `IT-WIRE-004..010/022/024/025` |
-| 删除导线 | `RemoveWire` | `IT-WIRE-011` |
-| 加/删抽头 | `AddTap`/`RemoveTap` | `IT-WIRE-001..003/012` |
-| 改元件参数（容量/变比/阻抗/户数/曲线） | `SetParams` | `IT-ATTR-004..008` |
-| 改站址样式 / 布局风格 | `SetSiteLayout` | `IT-ATTR-003` |
+| 画单导线线路（地图或单线图） | `DrawLine`（`a`/`b` 是引脚） | `IT-LINE-001..008`、`IT-WIRE-020` |
+| 画三相线路 / 自动立塔 | `Place` × N + `DrawLine` × 3 | `IT-LINE-009/028` |
+| 调整线路路径 / 挂点 | `SetLineRoute` | `IT-LINE-018..020` |
+| 改接线路两端 | `SetLineEnds` | `IT-LINE-021/022` |
+| 改导体型号 / 高级参数 | `SetLineParams` | `IT-LINE-007`、`IT-ATTR-008/009` |
+| 删除线路 | `RemoveLine` | `IT-REMOVE-005/006`、`IT-LINE-023/024` |
+| 加/删抽头 | `AddTap`/`RemoveTap` | `IT-WIRE-001..003` |
+| 改元件参数（容量/变比/阻抗/户数/曲线） | `SetParams` | `IT-ATTR-003..007` |
+| 设置单线图分组框 | `SetGroup` | `IT-ATTR-010/011`、`IT-PLACE-013` |
 | 改名 | `Rename` | `IT-ATTR-001/002` |
 | 成组 / 拆组 / 展开 | `MakeBundle`/`DissolveBundle`/`SetBundleExpanded` | `IT-BUNDLE-001..010` |
-| 台区子框 | `SetSubBox`/`RemoveSubBox` | `IT-ATTR-011` |
-| 框选复制 / 粘贴 | `CopySelection`/`Paste` | `IT-CLIP-001..011` |
+| 框选复制 / 粘贴 | `CopySelection`/`Paste` | `IT-CLIP-001..012` |
 | 撤销 / 重做 | `Undo`/`Redo` | `IT-UNDO-001..018` |
 
 ### 运行操作
@@ -1356,7 +1339,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 ### 覆盖检查规则
 
-CI 跑 `IT-BND-008`：解析本文表格中所有 `IT-*` 编号，与测试二进制里的测试函数名集合双向比对；缺函数或函数无编号即失败。新增 `CmdOp`/`RuntimeOp`/消息变体时，必须同时在本矩阵与用例表中加行，否则评审不通过。
+CI 跑 `IT-BND-008`：解析本文表格中所有 `IT-*` 编号，与测试二进制里的测试函数名集合双向比对；缺函数或函数无编号即失败。新增 `CmdOp`/`RuntimeOp`/消息变体时，必须同时在本矩阵与用例表中加行，否则评审不通过。已从协议删除的命令（`MoveSite`/`SetSiteFrame`/`SetSiteLayout`/`SetSubBox`/`RemoveSubBox`/`AddWire`/`RemoveWire`/`SetLineAttach`）不得在本文与源码里出现，一并纳入 `IT-BND-003` 的源码 grep 门禁。
 
 ## 执行策略、目录与 CI
 
@@ -1566,8 +1549,8 @@ pub struct StorageTraceEntry {
 | `GameSession::apply_cmd_batch(&[CmdOp]) -> EditReportView` | 仅测试；与 `step` 共用同一命令应用函数（校验、写模型、墓碑、标脏、增量、`finish_edits`），不另写一套 | `Sim::apply` |
 | `GameSession::advance_sim(sim_secs) -> SimSummary` | 仅测试；与 tick 内推进共用同一函数，不读墙钟、不改流速与暂停 | `Sim::advance` |
 | `Game::debug_summary() -> DebugSummary` | 仅测试；模式、注册表 stamp、跨会话编号高水位、模型版本、`next_obj`、各竞技场占用、`topo_epoch`、求解器状态、仿真时间/流速/实际流速、表版本、绑定版本、计划缓存条目数、每 tick 计数 | oracle 与 `POST` |
-| `GameSession::binding_report() -> BindingReport` | 仅测试；拥有所有权的诊断：单位、节点、部件与端子、地、所有权与绑定校验结果（仅 `Playing`） | `IT-BIND-*` |
-| `GameSession::assembly_summary() -> AssemblySummary` | 仅测试；网络键→节点、部件→句柄、组键/成员/长度 | `IT-ASM-*`、`IT-BIND-*` |
+| `GameSession::binding_report() -> BindingReport` | 仅测试；拥有所有权的诊断：单位、节点、部件与端子、地/接地网、所有权与绑定校验结果（仅 `Playing`） | `IT-BIND-*` |
+| `GameSession::assembly_summary() -> AssemblySummary` | 仅测试；网络键→节点、部件→句柄、组键/成员/长度/模式 | `IT-ASM-*`、`IT-BIND-*` |
 | `GameSession::rebuild_and_compare() -> AssemblyEquivalence` | 仅测试；整体重装 vs 当前增量，返回差异列表（需要会话里的注册表） | `IT-ASM-008` |
 | `GameSession::model() -> &WorldModel` / `GameSession::core() -> &core::World` | 仅测试；原始借用，只用于 `assemble_only`、等价检查与 core 状态断言；字段布局不是产品契约 | `IT-DET-004/005`、`IT-ASM-010` |
 | `GameSession::force_solver_failure(bool)` | 仅测试；让下一次推进失败一次，诊断来自 core（见下「一次性注入的语义」） | `IT-OPS-018..021` |
@@ -1601,13 +1584,12 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 |:--|:--|
 | 身份与版本（`Game::id_high_water`、`model_version`/`next_obj`/`objects`/`obj`） | `INV-MODEL-01/02/03`、`INV-SCENE-04`、`INV-SAVE-05`、`NEG-01..04` |
 | 地图（`map_preset`/`chunk_edit(s)`） | `INV-MODEL-09`、`IT-MAP-004..008` |
-| 站址（`sites`/`site`） | `INV-MODEL-04/06/08`、`IT-PLACE`、`IT-MOVE` |
-| 元件（`elements`/`element`） | `INV-MODEL-04..08/10/11`、`IT-PLACE`、`IT-ATTR`、`IT-BUNDLE` |
+| 元件（`elements`/`element`） | `INV-MODEL-04..08/10..13`、`IT-PLACE`、`IT-MOVE`、`IT-ATTR`、`IT-BUNDLE` |
 | 线路（`lines`/`line`） | `INV-MODEL-04/06`、`IT-LINE`、`E2E-002/003` |
-| 地图物（`props`/`prop`） | `INV-MODEL-06`、`IT-PLACE-016/020` |
-| 连接（`pins`/`pin`/`wires`/`wire`） | `INV-MODEL-05/10`、`IT-WIRE` |
-| 分组与子框（`bundles`/`bundle`/`subboxes`/`subbox`） | `INV-MODEL-05`、`IT-BUNDLE`、`IT-ATTR-011` |
-| 线路组（`line_groups`） | `INV-ASM-04`、`IT-LINE-009/025`、`IT-DET-005`、`E2E-003` |
+| 地图物（`props`/`prop`） | `INV-MODEL-05/06`、`IT-PLACE-010` |
+| 连接（`pins`/`pin`） | `INV-MODEL-04/05/10/13`、`IT-WIRE` |
+| 显示分组（`bundles`/`bundle`） | `INV-MODEL-04/05`、`IT-BUNDLE` |
+| 线路组（`line_groups`） | `INV-ASM-04`、`IT-LINE-009/014/028`、`IT-DET-005`、`E2E-003` |
 | 运行状态（`run`） | `INV-SIM-01..09`、`IT-OPS` |
 
 绑定表与装配等价（`INV-ASM-*`、`IT-BIND-*`）不走 getter：它们看的是 core 句柄与增量对照，用 `testkit` 的 `binding_report`/`assembly_summary`/`rebuild_and_compare`；这些报告是拥有所有权的快照，不暴露 `&Binding`，避免把 core 句柄命名空间带进产品 API。
@@ -1646,7 +1628,7 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 | **M5 会话与协议** | `Game`、`GameMode`/`GameSession` 生命周期、消息全量 | `IT-SESS`、`E2E-001..007`、重同步、主菜单内容刷新 | 验收链路全绿；主菜单无世界；退出保存并销毁会话；重同步一致 |
 | **M6 规模与长跑** | M1–M5 | `IT-PERF/ROBUST/RAND`、CI 分阶段、golden 回归 | 预算达标；4096 seed 长跑；1 h 无泄漏 |
 
-每个里程碑结束时把新增的「文档没写死、实现定下来」的取舍补进 `progress.md`，并把本文件里标记「固定一种并记录」的语义（如 `Place` 两种放置都缺省、`MakeBundle` 替换语义、`MoveDiagram` 站址、`SetParams` 作用于线路、抽头自连）收口到 main 文档。
+每个里程碑结束时把新增的「文档没写死、实现定下来」的取舍补进 `progress.md`，并把本文件里标记「固定一种并记录」的语义（如 `MakeBundle` 替换语义、`SetGroup` 对非元件成员的处理、`SetParams` 作用于线路、抽头自连）收口到 main 文档。
 
 ## 开放问题与风险
 
@@ -1654,7 +1636,7 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 |:--|:--|:--|:--|
 | `OPEN-01` | `Headless` 的时钟、存储字节访问、定向故障与完成顺序接口已有文档（`ccineud-lib.md`「空后端」），但 lib 尚未实现 | 时间/存档用例无法确定性地跑 | 按「对其它 crate 的测试钩子要求」的 lib 小节实现（P0） |
 | `OPEN-02` | `main` 尚无 `Game`/`GameMode` 组合根、`ContentSource`/`GameEnv` 与 `GameSession` 生命周期 | L2 无法启动，L1 无会话可驱动 | M0 先实现 `Game::new/with_env` + 启动→主菜单；M1 实现 `GameSession`；M5 完成退出/读档保存语义 |
-| `OPEN-03` | `Pin.frame` 拖动没有对应 `CmdOp` | 端子位置无法编辑 | 在 main 文档补命令或明确不可拖动；本文按 `IT-WIRE-020` 标记缺口 |
+| `OPEN-03` | `Pin.frame` 拖动没有对应 `CmdOp` | 端子位置无法编辑 | 在 main 文档补命令或明确不可拖动；本文按 `IT-WIRE-017` 标记缺口 |
 | `OPEN-04` | `SetParams` 是否接受线路、是否允许改 `dims` | 用例二义 | 在 main 文档固定；本文按「拒绝、用 `SetLineParams`」写，若改变需同步 |
 | `OPEN-05` | `MakeBundle` 对「成员已在别的分组」的替换语义 | 用例二义 | 在 main 文档固定；本文按「整体替换/移出旧组」写 |
 | `OPEN-06` | `Undo/Redo` 的粒度是一条命令还是一批 | 撤销栈用例 | 按 main 文档「每条命令记墓碑」写；若改成批级需同步 |
@@ -1678,7 +1660,7 @@ pub fn stress() -> Fixture;
 pub fn invalid(rule: RuleId) -> Fixture;
 
 // ---- 组合根与会话 ----
-pub struct Game { /* build, content, config, mode, ids, wire, pending */ }
+pub struct Game { /* build, content, config, mode, ids, link, pending */ }
 pub enum GameMode {
     Boot { registry: Registry },
     Menu { registry: Registry },
