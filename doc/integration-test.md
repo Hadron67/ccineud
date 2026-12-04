@@ -4,7 +4,7 @@
 
 语义冲突时以 [`ccineud-main.md`](ccineud-main.md) 为准，crate 级分工以 [`implementations.md`](implementations.md) 为准；本文只规定「怎么测」，不改变被测定语义。文中 `CmdOp`、`RuntimeOp`、`FileCmd`、`DocId`、`FileId`、消息名、错误码、`GameWorld`、`Binding`、`UnitKey`、`PartKey`、`NodeKey` 等均沿用 main 文档的定义。
 
-本文共给出 481 条具体用例（`IT-*` 473 条、`E2E-*` 8 条）与 21 条通用负例/后置模板（`NEG` 14 条、`POST` 7 条），覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`FileCmd`、消息与文档状态；计数由 `IT-BND-008` 的脚本按表格编号核对，增删用例时同步更新本行。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
+本文共给出 482 条具体用例（`IT-*` 474 条、`E2E-*` 8 条）与 21 条通用负例/后置模板（`NEG` 14 条、`POST` 7 条，其中 `POST-02` 按 `POST-02a/02b` 两种批语义展开），覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`FileCmd`、消息与文档状态；计数由 `IT-BND-008` 的脚本按表格编号核对，增删用例时同步更新本行。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
 
 ## 定位与范围
 
@@ -64,7 +64,7 @@ render 本地的纯界面动作（标签切换、相机、选择、面板、LOD�
 | 文件 | 每个世界夹具 `save→close→open→save` 字节相同；打开后续跑与原地续跑逐位相同；文件索引与数据一致 | 全夹具 |
 | 装配等价 | 增量维护结果与整体重装逐项相同 | 每个随机编辑序列 |
 | 无 panic | fuzz 解码、畸形消息、极端命令不 panic | 全部 |
-| 预算 | 单文档目标规模下仿真子预算 ≤ 6 ms（release，参考机）；多文档总开销随打开数线性增长，记录数值 | nightly，记录数值 |
+| 预算 | 单文档目标规模下单 tick 耗时目标 ≤ 8 ms、其中仿真 ≤ 6 ms（release，参考机）；多文档总开销随打开数线性增长。**只记录数值，不作门禁，也不参与任何语义断言** | nightly，记录数值 |
 
 ### 通过标准
 
@@ -280,7 +280,7 @@ pub struct VirtualClock { wall: f64, dt: f64, tick: u64, sim_origin: f64 }
 - 默认 `dt = 1.0 / 60.0`，每次 `tick` 精确加这个值；`tick_dt` 用于测试大 dt（标签页恢复、卡顿）、零 dt、负 dt（lib 未钳制时的防御路径）。
 - harness 通过 lib 的 `Headless::set_clock(time, dt)` 注入 `time`/`dt`，不读系统时钟，也不能用 `std::thread::sleep` 绕过；接口与语义见「对其它 crate 的测试钩子要求」的 lib 小节。
 - 时间断言：一次仿真刻恰为 0.1 s；1× 流速约 10 刻/墙钟秒；暂停时 `sim_time` 不变；失败步不计入；高流速下快照仍按墙钟 10 Hz。
-- 预算断言只记录、不在默认 CI 卡死：`DebugSummary` 暴露每 tick 的消息数、仿真刻数、耗时（release 下用 `Instant` 采样，仅 perf 用例外层比较），默认测试只断言「不超 512 刻」「不超 256 次注入刷新」「8 ms 预算」的配置上限与计数，不按机器绝对时间判定。
+- 预算只记录、不门禁：`DebugSummary` 与 `LatencyStats` 暴露每 tick 的消息数、仿真刻数、耗时（release 下用 `Instant` 采样，仅 perf 用例比较），默认测试只断言**确定性**的量——推进刻数等于 `f(dt 序列, speed)`、注入刷新不超过 256 次 / tick、消息编码字节数——不按机器绝对时间判定，也不断言「8 ms / 6 ms」。
 
 ### `Sim` 直连路径
 
@@ -333,7 +333,7 @@ pub struct FixtureView {          // Harness 保留的部分
 | `minimal()` | 1 个元件定义（含单线图符号、地图模型与端子锚点）、1 个结构元件定义（2 挂点）、1 个线路定义、1 个地图物、1 地块类型、1 个 `Uniform` 地图规格、1 个场景预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
 | `extended()` | `baseline` + 避雷器元件定义 + 新塔型（64 挂点）+ 新地块类型 + 新地图物 + 新符号 + 新地图模型/端子锚点 + 新度量/规则 + 新场景预设 | 内容边界验收：只改内容，main/render 零改动 |
 | `stress()` | `baseline` + 高维元件定义（64 相、128 固定端口、64 挂点、16 内部网络） | 无容量上限、线性展开、计划缓存 |
-| `invalid(rule)` | 对 12 条启动校验各造一份违规注册表 | `IT-REG` 负例；每份只违反一条，便于定位 |
+| `invalid(rule)` | 对 11 条启动校验各造一份违规注册表（`rule: RuleId`，1..=11；「规范编码稳定」不是校验项，见 main 文档） | `IT-REG` 负例；每份只违反一条，便于定位 |
 | `alternate_thresholds()` | `baseline` + 改过的电压/频率/负载阈值表 | 告警规则数据驱动 |
 
 - `Fixture` 只负责构造数据并记录哈希，**不调用 `Registry::validate`**；语义校验由 `Game` 在启动时统一执行（`ContentSource::load` 之后）。`minimal`/`invalid` 用 `ccineud-common` 的**构造器 API**直接搭数据，不经过 `content::build()`，所以它们和产品内容走同一条 `Game` 启动校验路径；`IT-REG-002` 测的是真正的启动校验。
@@ -500,7 +500,7 @@ impl Rng {
 | `INV-LIFE-01` | `Boot` 没有文档与世界；`Workspace` 有 0..n 个文档，每个 `Loaded` 文档恰有一个 `GameSession`，`Loading` 文档的构造产物只在 `LoadingJob` 里；`Fatal` 两者都没有 |
 | `INV-LIFE-02` | 每个文档的 `SessionState` 与 `DocState`/`RunState` 一致；激活项必须是存在的文档；`Loading` 文档不出现该文档的 `WorldFull/Table/Snapshot`（完成 tick 除外）；已关闭 `DocId` 之后不再出现任何带它的消息 |
 | `INV-LIFE-03` | `RegistryMeta` 只在启动与空工作区 `ReloadContent` 后发；有文档打开时不发；所有已打开文档的 `content` 哈希相同；一个 `GameSession` 内 `registry` 与 `world.sim.core` 的配置不变（testkit 注入除外） |
-| `INV-LIFE-04` | `New`/`Open` 只改一个文档并自动激活；`Activate` 对存在的文档合法（含 `Loading`）；`Close` 对任意存在的文档合法；`Quit` 任意时刻可受理（脏文档需 `force` 或先保存）；`Loading` 文档除 `Close`/`Activate`/`DocUi`/`Ready`/`Quit` 外的命令被拒；非法迁移拒绝且状态不变 |
+| `INV-LIFE-04` | `New`/`Open` 只改一个文档并自动激活；`Activate` 对存在的文档合法（含 `Loading`）；`Close` 对任意存在的文档合法；`Quit` 任意时刻可受理（脏文档需 `force` 或先保存）；`Loading` 文档的消息结果严格等于 main 的「消息在各状态下的唯一结果」表（`Close`/`Activate`/`DocUi`/`Quit` 受理，`Save`/`SaveAs` → `InvalidTransition`，`Cmd`/`Ops` → `NotLoaded`，查询类消息静默丢弃）；非法迁移拒绝且状态不变 |
 | `INV-LIFE-05` | `Quit` 在任一文档有未保存修改时返回 `DirtyDocuments`（除非 `force`）；`force` 丢弃未保存修改、取消 `Loading` 文档；已提交的写由 lib 冲刷 |
 | `INV-LIFE-06` | `GameConfig` 只影响下一次 `New`；每个文档的 `core::Config` 随自己的 `StateBlob` 保存、只经显式注入改运行时可调项 |
 | `INV-LIFE-07` | `DocId`/`FileId`/`ObjId` 在实例内单调且不复用；打开文件与新建文件都从当前高水位续号；关闭文档不回退任何编号 |
@@ -544,7 +544,7 @@ impl Rng {
 | `INV-SIM-02` | 暂停只停该文档：暂停时该文档 `sim_time` 不变；暂停期间的编辑、开关、参数、保存全部生效；其它文档照常推进 |
 | `INV-SIM-03` | 某文档求解失败时该文档时间停住、`solver = Failed`、不静默推进；编辑成功后自动重试一次并可能恢复；其它文档不受影响 |
 | `INV-SIM-04` | `finish_edits` 被拒时该文档 `solver = CoreInvalid`；本 tick 该文档推进 0 刻；`to_bytes` 返回 `EditsPending`；修复后恢复 |
-| `INV-SIM-05` | 每个文档每 tick 至多 512 刻、仿真子预算 6 ms；注入刷新每 tick 至多 256 次且轮转覆盖；多文档总开销随打开数线性增长，不因总预算跳过应推进刻 |
+| `INV-SIM-05` | 推进刻数只由规范化后的 `dt` 序列与 `speed` 决定（`dt` 为负或 `NaN` 按 0，超过 `MAX_TICK_DT` 按 `MAX_TICK_DT` 计），不因耗时截断、不留欠账：Σ 刻数 = `f(Σdt)`；注入刷新每 tick 至多 256 次，且按 `(sim_time, Id<Element>, prim, sub)` 升序确定性轮转；耗时与多文档总开销只记录，不进断言 |
 | `INV-SIM-06` | 只有激活文档按墙钟 10 Hz 出快照，与流速无关；结构提交成功后立即补一发；激活切换时立即补发 |
 | `INV-SIM-07` | 激活文档统计每 1 s 墙钟一发；历史每 10 刻（1 s 仿真）一个样本；`DocStatus` 每秒覆盖全部已加载文档 |
 | `INV-SIM-08` | 状态变化只产生数值级失效；开关任意分合都不产生结构错误；数值突变后请求 0.5 s 隐式欧拉窗口 |
@@ -577,7 +577,7 @@ impl Rng {
 | `INV-PROTO-07` | `Welcome` 只在连接后一次；`RegistryMeta` 只在启动与空工作区内容重载时发；`Fatal` 后不再发命令 |
 | `INV-PROTO-08` | `ObjId` 在消息里全进程永不复用；同号必指同一逻辑对象；打开文件后按固定顺序重新发号，旧编号只可能在该文档里失效 |
 | `INV-PROTO-09` | `RegistryMeta` 只含表现子集；render 侧类型可独立解码，不依赖 `content` feature |
-| `INV-PROTO-10` | 消息大小在预算内（`WorldFull` 随规模线性、`Delta` 数百 B–数 KB、`Snapshot` 行数 × 4 B、`Workspace` 随文档数线性） |
+| `INV-PROTO-10` | 消息编码字节数在预算内（`WorldFull` 随规模线性、`Delta` 数百 B–数 KB、`Snapshot` 行数 × 4 B、`Workspace` 随文档数线性）；只断言编码字节数，不断言耗时 |
 | `INV-PROTO-11` | 每个已加载文档的镜像与 `DebugSummary`/`GameWorld` 只读视图逐项一致：对象集合、版本、`next_obj`、表行集合；`Loading` 文档没有镜像；空工作区没有镜像 |
 | `INV-PROTO-12` | 入站积压：每 tick 把 `MainCtx.messages` 全量拷入 `link.inbox`；`FileCmd`/`Cmd`/`Ops` 批不跨 tick 拆分；除幂等的 `TerrainRequest` 外不丢消息、不改相对顺序；`Ack`/`FileResult` 与被处理批次同 tick |
 | `INV-PROTO-13` | `Workspace` 与 `FileResult` 一致：`Open` 成功必有文档、失败必无；`Close` 成功必移除；`SaveAs` 成功必更新绑定与标题；`Quit` 被拒时不退出且文档不变 |
@@ -656,6 +656,11 @@ magic | version | proto | schema | content
 
 `core_state` 内部自带配置（`version | digest | config | netlist | events | state`）；main 损坏器只按段翻转，不解析 core 段内部。
 
+**有意改字段必须先重算 `digest`。** main 的 `digest` 覆盖它之前的全部字节（含头部、`WorldModel`、`Binding`、`core_state`），所以任何字段篡改在未重算 `digest` 时都会先被 `SaveCorrupt` 拦下，达不到后面的层。因此用例分两类：
+
+- **digest 层**：单字节翻转、截断、追加、`BadDigest`——不重算 `digest`，期望一律 `SaveCorrupt`，只验证「整档避雷」与事务性，不验证具体段；
+- **字段层**：`BadMagic`/`BadVersion`/`BadSchema`/`BadContent`/`BadElementDef`/`BadCoreLen`/`BadUiLen`/`TamperBinding`/`TamperObjId`——改字段后**重算 `digest`**（`SaveCorruptor::reseal`），才可能得到 `SaveKindMismatch`/`SaveIncompatible`/`BindingInvalid`/`CoreRestoreFailed` 这些目标码。
+
 提供：
 
 ```rust
@@ -664,9 +669,12 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
                    BadContent(u64), BadDigest, BadCoreLen, BadUiLen,
                    TamperBinding(BindingField), TamperObjId,
                    BadIndex, IndexMissingEntry, IndexDanglingEntry }
+impl SaveCorruptor {
+    pub fn reseal(bytes: &mut [u8]);   // 按 main 的 digest 规则重算末段，用于「字段层」篡改
+}
 ```
 
-用例要求：**每一个段至少一次单字节翻转**都被拒绝；拒绝后 `Harness` 的工作区摘要不变（事务性），`Game.ids` 不变，其它标签页不受影响，随后一次合法 `Open` 仍成功。索引损坏/缺失/悬空条目按 `INV-FILE-03` 处理：不 panic、不误开、可继续工作。
+用例要求：**digest 层的每一种改动都被拒绝并报 `SaveCorrupt`**；**字段层的每一种篡改（已 reseal）都命中各自的错误码**；两类拒绝后 `Harness` 的工作区摘要不变（事务性），`Game.ids` 不变，其它标签页不受影响，随后一次合法 `Open` 仍成功。索引损坏/缺失/悬空条目按 `INV-FILE-03` 处理：不 panic、不误开、可继续工作。
 
 ### 失败语义的断言
 
@@ -721,28 +729,29 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `NEG-01` | 引用从未分配过的 `ObjId`（0、`u64::MAX`、本实例未用号） | `Ack` 失败，错误码 `UnknownObject`，`cmd_index` 正确 |
-| `NEG-02` | 类型不符：拿元件编号当引脚、拿引脚编号当线路、拿线路编号当元件、拿地图物编号当元件等 | `ObjKindMismatch` 或 `RoleMismatch`；不 panic、不误用 |
+| `NEG-02` | 类型不符：拿元件编号当引脚、拿引脚编号当线路、拿线路编号当元件、拿地图物编号当元件等 | 按 main 的判定顺序给**唯一**码：`ObjRef.kind` 与实际类型不符 → `ObjKindMismatch`；`ObjRef.kind` 相符但命令角色不对（如对地图物发只接受元件的命令） → `RoleMismatch`；不 panic、不误用 |
 | `NEG-03` | 引用上一会话/打开文件前的旧 `ObjId` | `UnknownObject`；不会命中新对象 |
 | `NEG-04` | 指向已删除对象的编号（撤销窗口内） | `UnknownObject`；撤销恢复后可再用 |
 | `NEG-05` | `params` 条数不等于 schema、类型不符、越界、步长不符、NaN/Inf、枚举 tag 越界、表行越界、文本超长 | `ParamCount`/`ParamType`/`ParamRange`/`ParamStep`/`ParamNotFinite`/`ParamValueInvalid`；对象不创建/不改 |
 | `NEG-06` | `rot` 不是 0/90/180/270 | `RotationInvalid`；状态不变 |
-| `NEG-07` | 坐标为 `i32::MIN/MAX`、宽高为 0/负、矩形溢出 | `CoordinateOutOfRange`/`FootprintInvalid`，或饱和规则（以 main 校验为准）；不 panic |
+| `NEG-07` | 坐标为 `i32::MIN/MAX`、宽高为 0/负、矩形溢出 | `CoordinateOutOfRange`（越出 `i32` 地块坐标）/`FootprintInvalid`（宽高为 0、负或矩形溢出）；不 panic |
 | `NEG-08` | 同一批 10 000 条命令 | 在预算内逐条处理；失败即停；不改语义 |
-| `NEG-09` | 重复发完全相同的命令 | 第二次按正常校验结果处理（允许创建第二个对象或按角色拒绝），不得静默去重 |
-| `NEG-10` | 文档在 `Loading`/已关闭、全局在 `Boot`/`Fatal` 时发编辑命令 | `NotLoaded`/`UnknownDoc`/`NotReady`/`InvalidTransition`；保持原状态，`Fatal` 后不再响应 |
+| `NEG-09` | 重复发完全相同的命令 | 不幂等去重：重复的 `Place` 第二次因占地重叠返回 `FootprintOverlap`；重复的 `Rename` 两次都成功且结果相同；结果确定 |
+| `NEG-10` | 文档在 `Loading`/已关闭、全局在 `Boot`/`Fatal` 时发编辑命令 | 按 main 的状态表：`Loading` → `NotLoaded`；已关闭 → `UnknownDoc`；`Boot` → `NotReady`（有回执的回执该码，无回执的静默丢弃）；`Fatal` → 静默丢弃、不再回任何消息；全部保持原状态 |
 | `NEG-11` | 未知 `ElementDefId`/`preset`/`ConductorType`/`TileId`/`MetricId` | `UnknownElementDef`/`UnknownPreset`/`UnknownConductor`/`UnknownTile`/`UnknownMetric`；不猜测、不默认 0 |
 | `NEG-12` | 批内前一条命令删除了后一条要引用的对象 | 后一条失败；已应用部分保留；`cmd_index` 指向后一条 |
-| `NEG-13` | 同一批内对同一对象做两次互斥操作（删除两次、改两次） | 第一次生效，第二次按已删除/已更新语义失败或生效（按 main 规则），结果确定 |
+| `NEG-13` | 同一批内对同一对象做两次互斥操作（删除两次、改两次） | 第一次生效；第二次按「对象已不存在」返回 `UnknownObject`，改两次则两条都按当前状态成功；结果确定、不依赖顺序猜测 |
 | `NEG-14` | 命令引用的对象在批内被前一条命令移动后，后一条仍用旧坐标/旧引用 | 按当前模型状态校验；不 read-ahead |
 
 ### 通用后置模板 `POST`
 
-每条成功的编辑命令都断言：
+每条成功的编辑命令都断言（`POST-02` 按批语义分两支：纯 `SetMapEdit` 用 `POST-02b`，其余用 `POST-02a`）：
 
 | ID | 期望 |
 |:--|:--|
 | `POST-01` | 恰好一个 `Ack`，`req` 匹配；成功结果 |
-| `POST-02` | `model.version + 1`；`WorldDelta` 版本连续、只含本批改动；新增对象带 `ObjRef` |
+| `POST-02a` | 批内有对象/装配相关改动或状态槽写入时：`model.version + 1`、`Binding.world_version` 同步；`WorldDelta` 版本连续、只含本批改动；新增对象带 `ObjRef` |
+| `POST-02b` | 纯 `SetMapEdit` 批：`TileMap.edit_epoch + 1`，`model.version` 与 `Binding.world_version` **不变**，**不发** `WorldDelta`，只回发受影响区块的 `Terrain`（`req = 0`） |
 | `POST-03` | 模型不变量 `INV-MODEL-*` 全过 |
 | `POST-04` | 若结构变化且 `finish_edits` 成功：`Table` 新版本、`Snapshot` 在下一 tick 前补发；否则表版本不变 |
 | `POST-05` | 若命令可撤销：撤销栈 +1（粒度为一条命令），墓碑覆盖全部触及对象 |
@@ -767,8 +776,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SESS-001` | 启动握手：首 tick 发 `Welcome`，`Ready` 后发 `RegistryMeta` 与 `Workspace { docs: [], active: None }` | 字段齐全（协议版本、会话号、构建号；`RegistryMeta` 带 schema/content）；`RegistryMeta` 可被 render 子集类型解码；**空工作区没有世界**，`WorldFull/Table/Snapshot` 一条都没有；`ListFiles` 可用 |
 | `IT-SESS-002` | `Ready` 之前渲染发 `Cmd`/`Ops`/`FileCmd` | 拒绝，错误码 `NotReady`；保持 `Boot`；不 panic；不创建文档 |
 | `IT-SESS-003` | 重复 `Ready` | 幂等；不得重复发 `Welcome`、不得建文档；已发的 `RegistryMeta` 不因重复 `Ready` 重发 |
-| `IT-SESS-004` | 空工作区下发送 `DocUi`/`Cmd`/`Ops`/`TerrainRequest`/`RequestResync` | 分别按 `UnknownDoc`/`NotLoaded` 拒绝或忽略；不发世界消息；空工作区保持 |
-| `IT-SESS-005` | 内容校验失败（启动、`invalid` 夹具） | `Fatal { ContentInvalid }`；不进入工作区；不建文档；不 panic |
+| `IT-SESS-004` | 空工作区下发送 `DocUi`/`Cmd`/`Ops`/`TerrainRequest`/`RequestResync` | `Cmd`/`Ops` 回 `Ack { Err: UnknownDoc }`；`DocUi`/`TerrainRequest`/`RequestResync` 静默丢弃（无任何出站消息、状态不变）；不发世界消息；空工作区保持 |
+| `IT-SESS-005` | 内容校验失败（启动、`invalid(rule)` 夹具） | `Fatal { code: ContentInvalid, items }`：`items` 非空、`items[0].rule` 指向被违反的 `RuleId`、`detail` 非空；不进入工作区；不建文档；不 panic |
 | `IT-SESS-006` | 协议版本不符 / `Ready` 协议版本不符 | `Fatal`；渲染进入错误页；此后不再发命令 |
 | `IT-SESS-007` | 注册表 schema 不符 / content 与实现不符 | 启动时 `Fatal`；错误码区分 `SchemaMismatch` 与内容校验；不进入工作区 |
 | `IT-SESS-008` | 空工作区 `ReloadContent`：成功、失败、有文档时 | 成功：重新加载 + 校验并重发 `RegistryMeta`，无世界消息；失败：`Fatal`；有文档：`DocumentsOpen`，不换注册表 |
@@ -786,7 +795,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-DOC-003` | `Open` 合法文件 | 标签页以 `Loading` 出现；四阶段各至少一 tick；完成后 `Running/Paused` + `WorldFull/Table/Snapshot/RestoreUi`；文档成为激活项 |
 | `IT-DOC-004` | 同一 tick 受理 `New`、`Open`、`Activate` | 按消息顺序处理；每个文档独立构造；`Workspace` 反映最新集合与激活项；无串世界 |
 | `IT-DOC-005` | `Open` 失败：文件不存在、坏 magic、坏 digest、schema/content 不符、绑定校验失败 | 只移除该标签页；`FileResult` 给出对应错误；其它文档、注册表与 `Game.ids` 不变 |
-| `IT-DOC-006` | `Loading` 文档发 `Cmd`/`Ops`/`Save`/`SaveAs`/`RequestResync` | `NotLoaded` 或 `InvalidTransition`；不改变加载进度；`Activate`/`Close`/`DocUi` 仍可用 |
+| `IT-DOC-006` | `Loading` 文档发 `Cmd`/`Ops`/`Save`/`SaveAs`/`RequestResync` | `Cmd`/`Ops` → `Ack { Err: NotLoaded }`；`Save`/`SaveAs` → `FileResult { Err: InvalidTransition }`；`RequestResync` 静默丢弃；三者都不改变加载进度；`Activate`/`Close`/`DocUi` 仍可用 |
 | `IT-DOC-007` | 关闭激活文档（运行中、暂停中、失败中、`CoreInvalid`） | 先按 `save` 决定保存/丢弃，再移除标签页；新激活项按「`DocId` 更大的最小者 → 更小的最大者 → `None`」；`Workspace` 与标签页一致 |
 | `IT-DOC-008` | 关闭非激活文档 / 关闭 `Loading` 文档 | 非激活项关闭不改变 `active`；`Loading` 文档取消构造并移除；其它文档照常推进 |
 | `IT-DOC-009` | 关闭最后一个文档 | `Workspace.docs` 为空、`active = None`；之后不允许出现任何世界消息；起始页可用 |
@@ -799,7 +808,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-DOC-016` | 同时打开 8 个文档并各推进 600 tick | 无泄漏、无 panic；每个文档编号/时间正确；总耗时线性增长；只出一份快照 |
 | `IT-DOC-017` | 重发 `Workspace`（标题/脏标记/激活变化） | 渲染侧标签页集合、标题、脏标记与激活项更新；已有标签的镜像、相机、选择、待确认不重置 |
 | `IT-DOC-018` | 某文档序号跳变/增量版本跳号，另一文档正常 | 只对该文档 `RequestResync`，回它的 `WorldFull + Table + Snapshot`；另一文档消息不受影响 |
-| `IT-DOC-019` | 连续 `RequestResync` 100 次（激活文档/后台文档） | 每次一致；无状态泄漏；有节流或幂等；只替换该文档镜像 |
+| `IT-DOC-019` | 连续 `RequestResync` 100 次（激活文档/后台文档） | 每次一致（幂等，不节流）；无状态泄漏；只替换该文档镜像；除该文档的 `WorldFull/Table/Snapshot` 序列外不改变任何状态 |
 | `IT-DOC-020` | `DocUi`/`RestoreUi` 往返：相机、面板、视图 | 关闭后重开恢复；激活切换不丢；选择与展开清空；不影响世界与表 |
 | `IT-DOC-021`（长跑） | 连续 100 000 tick，反复新建/打开/关闭/切换，含暂停/恢复/流速切换 | 无泄漏；`sim_time` 无漂移；告警/历史/统计缓冲有界；文档与 `Workspace` 一致；`ObjId` 单调 |
 
@@ -815,7 +824,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-FILE-004` | 打开地图文件 / 未知 magic | `EditorUnavailable` / `UnsupportedFileKind`；不创建标签页；列表仍显示地图文件 |
 | `IT-FILE-005` | `New` 找不到场景预设（空内容） | `UnknownMapPreset`；不创建文档；`Open` 仍可用 |
 | `IT-FILE-006` | `ListFiles`（全部/按类型） | 按 `FileId` 升序；只含索引条目；`kind` 过滤正确；不混入 `settings`/`file.*` 原始键 |
-| `IT-FILE-007` | `DeleteFile` 存在/不存在；删除后打开 | 存在：索引与最近文件清理，数据删除；不存在：`FileNotFound`（或幂等，按 main 规则）；随后 `Open` 返回 `FileNotFound` |
+| `IT-FILE-007` | `DeleteFile` 存在/不存在；删除后打开 | 存在：索引与最近文件清理，数据删除；不存在：`FileNotFound`（不做幂等删除，索引与最近文件不变）；随后 `Open` 返回 `FileNotFound` |
 | `IT-FILE-008` | `Quit`：无脏、有脏、`force` | 无脏返回 `Exit`；有脏返回 `DirtyDocuments` 且不退出；`force` 丢弃修改并退出；`Loading` 被取消 |
 | `IT-FILE-009` | 文件名：空、超长、控制字符、路径分隔符、重名 | `FileNameInvalid`/`FileNameTaken`；索引不变；不写坏文件 |
 | `IT-FILE-010` | 未命名文档 `Save` / `Close { save: true }` | `UntitledDocument`；文档保留；渲染应先走另存为；保存成功后才关闭 |
@@ -837,7 +846,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `IT-REG-001` | `baseline` 构造两次、校验、比较哈希 | 两次 `content` 相同；`ElementDefId` 分配顺序相同；`by_key` 一致 |
-| `IT-REG-002` | main 文档「校验、哈希与版本」的 12 条启动校验逐条用 `invalid(rule)`，经 `Game::with_env` 正常启动 | 每条都 `Fatal` 且错误定位到该条；不进入菜单、不建会话；不 panic。fixture 自身不做校验，走的是产品同一条启动校验路径 |
+| `IT-REG-002` | main 文档「校验、哈希与版本」的 11 条启动校验逐条用 `invalid(rule)`，经 `Game::with_env` 正常启动 | 每条都 `Fatal { code: ContentInvalid }`，`items` 恰含一条且 `items[0].rule` 等于该条编号；不进入工作区、不建会话；不 panic。fixture 自身不做校验，走的是产品同一条启动校验路径 |
 | `IT-REG-003` | 元件定义排序：键乱序输入 | 按稳定键排序后 `ElementDefId` 稠密；同一内容不同构造顺序得到同序 |
 | `IT-REG-004` | 线路定义约束：`build`/`ports`/`taps` 非空、声明 `dims`/`route_ports`、型号表缺 `mutual_min_km` | 逐条拒绝（校验第 11 条） |
 | `IT-REG-005` | 挂点约束：带电气端口或原语的元件定义声明挂点、挂点键重复、位置表达式引用状态/维度、结构元件 0 挂点 | 逐条拒绝（校验第 9 条） |
@@ -867,10 +876,10 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-MAP-001` | `TerrainRequest` 单块/多块/重复块 | 每个可见块恰好一条 `Terrain`（`req` 回显、`ChunkKey`、32×32 LOD0 `TileCell` 数组）；焦点余量块可能额外推送（`req` 同）；顺序确定；`visible` 里的重复块只生成一次 |
 | `IT-MAP-002` | 负坐标块、远离原点块、`i32::MIN/MAX` 块键 | 正常生成；不 panic；不溢出 |
 | `IT-MAP-003` | 同一块连续请求两次 | 内容相同；缓存命中、不重复生成；两次请求各自至少一条 `Terrain`（`req` 分别回显），非请求触发的推送 `req = 0` |
-| `IT-MAP-004` | `SetMapEdit`：`set` 写单块/多块、同一块多次、`clear` 删除覆盖 | 覆盖按补丁合并生效；`clear` 回到生成值；`Terrain` 重发反映；撤销恢复旧覆盖集合 |
-| `IT-MAP-005` | `SetMapEdit` 非法下标/未知地块类型：越界下标、未注册 `TileId` | 拒绝；世界不变 |
+| `IT-MAP-004` | `SetMapEdit`：`set` 写单块/多块、同一块多次、`clear` 删除覆盖 | 覆盖按补丁合并生效；`clear` 回到生成值；`Terrain` 重发反映；撤销恢复旧覆盖集合；全程按 `POST-02b`：`edit_epoch` 递增、`model.version`/`Binding.world_version` 不变、不发 `WorldDelta` |
+| `IT-MAP-005` | `SetMapEdit` 非法下标/未知地块类型：越界下标、未注册 `TileId` | 越界下标 → `MapEditIndexOutOfRange`；未注册地块 → `UnknownTile`；世界不变 |
 | `IT-MAP-006` | 覆盖地块类型为水面/道路后放置元件与地图物 | 地块闸门按新地块类型与元件定义的标签拒绝/允许；不读生成原值 |
-| `IT-MAP-007` | `SetMapEdit` 的 `chunk` 与 `edit` 不匹配（编辑越出块内下标范围） | 拒绝；世界不变 |
+| `IT-MAP-007` | `SetMapEdit` 的 `chunk` 与 `edit` 不匹配（编辑越出块内下标范围） | 拒绝（`MapEditIndexOutOfRange`）；世界不变 |
 | `IT-MAP-008` | 地表修改与存档：改地块类型后保存打开 | 覆盖保留；区块缓存重建后与存档前逐位一致；地图对象都在 `WorldModel`、不混入区块 |
 | `IT-MAP-009` | 元件/地图物占用与 `Free` 谓词 | 占用由模型派生（不进地形）；删除后地块可再放置 |
 | `IT-MAP-010` | 区块加载/卸载不影响对象：加载区块、卸载再重载、清空缓存 | `WorldModel` 对象与仿真结果不变；重载后 `ChunkTerrain` 逐位相同 |
@@ -881,22 +890,22 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 ## 用例清单（二）：编辑命令
 
-> 本节每条命令默认还要叠加 `NEG-01..14` 与 `POST-01..07`；只在有特有负例/后置时另列。
+> 本节每条命令默认还要叠加 `NEG-01..14`、`POST-01`、`POST-03..07`；纯 `SetMapEdit` 叠加 `POST-02b`，其余命令叠加 `POST-02a`；只在有特有负例/后置时另列。
 
 ### 放置 `IT-PLACE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `IT-PLACE-001` | 在可建设地块放置电气元件（母线/断路器/居民楼），四个旋转角 | 成功；`Element` 有 `placement.map`/`placement.diagram`/`ports`；镜像出现；表出现元件定义的度量行与端口行 |
-| `IT-PLACE-002` | 在不可建设地块（水面/道路/保护区/坡度过大）放置元件 | 拒绝；错误码；不创建任何对象 |
-| `IT-PLACE-003` | 与既有元件/地图物占地重叠 | 拒绝；占用由模型派生 |
+| `IT-PLACE-002` | 在不可建设地块（水面/道路/保护区/坡度过大）放置元件 | 拒绝，`TileDenied`；不创建任何对象 |
+| `IT-PLACE-003` | 与既有元件/地图物占地重叠 | 拒绝，`FootprintOverlap`；占用由模型派生 |
 | `IT-PLACE-004` | 放在负坐标、远离原点、跨 chunk 边界 | 允许（地图无界）；chunk 覆盖完整；不越界 |
-| `IT-PLACE-005` | 维度 `dims`：条数不符、0、64 | 条数不符与 0 拒绝；64 成功且线性展开、不预分配巨大表；不 panic |
-| `IT-PLACE-006` | 电气元件只给 `diagram`、只给 `map`、两者都给 | 前两者拒绝（两个视图位置都必填）；都给成功 |
-| `IT-PLACE-007` | `Place` 的 `map` 矩形越界/宽高为 0/为负 | 拒绝；不创建对象 |
-| `IT-PLACE-008` | 结构元件（杆塔）：只给 `map`、给 `diagram` | 前者成功且 `placement.diagram = None`；后者拒绝 |
+| `IT-PLACE-005` | 维度 `dims`：条数不符、某一项为 0、64 | 条数不符与某一项为 0 都拒绝（`DimsInvalid`）；64 成功且线性展开、不预分配巨大表；不 panic |
+| `IT-PLACE-006` | 电气元件只给 `diagram`、只给 `map`、两者都给 | 前两者拒绝（`PlacementMissing`：两个视图位置都必填）；都给成功 |
+| `IT-PLACE-007` | `Place` 的 `map` 矩形越界/宽高为 0/为负 | 宽高为 0 或负 → `FootprintInvalid`；矩形溢出 `i32` → `CoordinateOutOfRange`；不创建对象 |
+| `IT-PLACE-008` | 结构元件（杆塔）：只给 `map`、给 `diagram` | 前者成功且 `placement.diagram = None`；后者拒绝（`PlacementForbidden`） |
 | `IT-PLACE-009` | 结构元件的 `route_ports` | 数量与元件定义一致、几何由参数表达式求值；没有端口/抽头/引脚/电气原语；不产生 core 对象 |
-| `IT-PLACE-010` | 地图物 `Prop`：只有 `map`、带 `diagram`、参数边界 | 只有 `map` 成功；带 `diagram` 拒绝；不产生端口/表电气行 |
+| `IT-PLACE-010` | 地图物 `Prop`：只有 `map`、带 `diagram`、参数边界 | 只有 `map` 成功；带 `diagram` 拒绝（`PlacementForbidden`）；不产生端口/表电气行 |
 | `IT-PLACE-011` | 预设索引非法、`ParamType` 边界：实数 min/max/step、整数、布尔、枚举 tag、表行、文本 | 合法成功；越界/类型错拒绝；`ParamSet` 顺序 = schema 顺序 |
 | `IT-PLACE-012` | `Place` 携带初始 `states`：合法、越界、类型错 | 合法成功；非法拒绝整条命令 |
 | `IT-PLACE-013` | `Place` 携带 `group`：`Some(id)`、`None`、与既有元件同 id | 成功；`Element.group` 写入；同 id 不报错、不去重（只影响绘制） |
@@ -952,7 +961,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-ATTR-001` | `Rename` 元件/线路/地图物：普通、空串、超长、中文、控制字符 | 成功或按长度/字符规则拒绝；名字允许重复；不触发装配 |
+| `IT-ATTR-001` | `Rename` 元件/线路/地图物：普通、空串、64 字符、中文、65 字符、控制字符 | 普通/空串/64 字符/中文都成功；65 字符或含控制字符返回 `NameInvalid`；**允许重名**（两个同名对象并存）；不触发装配 |
 | `IT-ATTR-002` | `Rename` 未知对象/类型不符 | `UnknownObject` |
 | `IT-ATTR-003` | `SetParams` 元件：每种参数类型、边界、越界、步长、条数、只读参数 | 成功则重算计划数值并 `modify_element`；失效等级由 core 判；撤销 +1 |
 | `IT-ATTR-004` | `SetParams` 杆塔：塔型/高度/横担变化 | 挂点重新求值；引用线路长度/矩阵更新；组可能跨阈值变模式；拓扑按 core 判定 |
@@ -971,10 +980,10 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `IT-WIRE-001` | `AddTap` 在母线每个导体、接地网、电缆接头上 | 成功；抽头是引脚（`Pin.at = TapNet(net)`、`Pin.map = None`）；同一 `(owner, net)` 的抽头同属该元件的同一个 `ElementDefNet` 节点；表出现抽头端口行 |
-| `IT-WIRE-002` | `AddTap` 到未声明可抽头的网络槽/越界 net/角色不符 | 逐条拒绝；不建引脚 |
+| `IT-WIRE-002` | `AddTap` 到未声明可抽头的网络槽/越界 net/角色不符 | 分别拒绝：未声明的网络 → `TapNotDeclared`；下标越界 → `TapNetOutOfRange`；对非元件对象 → `RoleMismatch`；不建引脚 |
 | `IT-WIRE-003` | `RemoveTap`：无线路、带线路 | 无线路直接删；带线路级联删线路；撤销恢复抽头与线路（同 `ObjId`） |
 | `IT-WIRE-004` | 两个元件之间用 `DrawLine` 连接端口 | 不产生共享节点：两个元件各保留自己的 `ElementDefNet` 节点，连接只是一只核心支路（线路组）；表值更新 |
-| `IT-WIRE-005` | 同一元件的两个引脚之间 `DrawLine` | 拒绝（`SameElementLine`）；不创建线路 |
+| `IT-WIRE-005` | 同一元件的两个引脚之间 `DrawLine` | 拒绝（`LineSameElement`）；不创建线路 |
 | `IT-WIRE-006` | 线路两端分别是固定端口与抽头、但同属一个元件 | 拒绝；同一元件的任意两个引脚都不能直接建线 |
 | `IT-WIRE-007` | 同一个引脚接多条线路 | 允许（并联支路）；每条一个组/成员，端口节点不复制；删除一条不影响其它 |
 | `IT-WIRE-008` | 线路两端为同一引脚 | 拒绝；不产生自环 |
@@ -999,11 +1008,11 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-LINE-001` | 两个元件的端口之间 `DrawLine`，`route` 只有 `Waypoint` | 成功；`length_km` = 两端 `Pin.map` 加拐点折线的二维长度；`Line.a`/`b` 是两端引脚；表出现线路行 |
 | `IT-LINE-002` | 无 `route` 的直线连接 | 长度 = 两个引脚锚点之间的距离；非负；与黄金值一致 |
 | `IT-LINE-003` | 一端引脚的 `Pin.map = None`（抽头） | 该端点取所属元件占地中心、高度 0；长度非负；不拒绝 |
-| `IT-LINE-004` | 两端引脚属于同一元件 / 是同一个引脚 | 拒绝（`SameElementLine` 或同义稳定码）；不创建 |
+| `IT-LINE-004` | 两端引脚属于同一元件 / 是同一个引脚 | 分别拒绝：`LineSameElement` / `LineSamePin`；不创建 |
 | `IT-LINE-005` | `route` 含杆塔：合法挂点、混合 `Waypoint`/`Tower`、重复 `Waypoint` | 几何 = 塔位（`Placement.map` 占地中心）+ 按放置旋转后的挂点偏移；高度取挂点；顺序保持；长度正确 |
-| `IT-LINE-006` | `route` 非法：塔不存在、塔是电气元件（有端口/原语）、`route_port` 越界、同一塔出现两次、塔无挂点、跨世界编号 | 逐条拒绝（`BadRoutePort` 等）；不创建线路 |
+| `IT-LINE-006` | `route` 非法：塔不存在、塔是电气元件（有端口/原语）、`route_port` 越界、同一塔出现两次、塔无挂点、跨世界编号 | 逐条拒绝：塔不存在/跨世界 → `UnknownObject`；塔是电气元件 → `RoleMismatch`；`route_port` 越界或塔无挂点 → `BadRoutePort`；同塔两次 → `DuplicateTower`；不创建线路 |
 | `IT-LINE-007` | `conductor` 型号非法/越界；高级参数覆盖 | 非法拒绝；覆盖合法值成功，矩阵按覆盖值算 |
-| `IT-LINE-008` | `DrawLine` 的 `def` 非 `Role::Line` | 拒绝 |
+| `IT-LINE-008` | `DrawLine` 的 `def` 非 `Role::Line` | 拒绝（`BadLineDef`） |
 | `IT-LINE-009` | 三条单导线、同两端元件、同塔、不同挂点，长度 ≥ 阈值 | 识别成 1 组 3 相 `Mutual`；3 只 core 元件（`Series`/`CapFrom`/`CapTo`）；串联网络 6 端子、两个电容网络各 4 端子；成员按 `LineId` 升序 |
 | `IT-LINE-010` | 三条中一条 `a/b` 反向绘制 | 规范方向后仍成组；组端口对端正确；成员 `length_km` 各自正确 |
 | `IT-LINE-011` | 三条两端接不同元件 / 中间塔不同 / 骨架不同 | 各自成组（n=1）；不误并 |
@@ -1068,6 +1077,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-CLIP-010` | 粘贴到负坐标、跨 `chunk`、单线图远端 | 两个视图分别按 `at`/`at_map` 平移；坐标不溢出；两个视图的位置都合法 |
 | `IT-CLIP-011` | 复制三相组/双回塔 | 复制的线路重新识别成组；挂点 → 新塔挂点；组键按新 `LineId`；模式按新的 ℓ 重算 |
 | `IT-CLIP-012` | 复制一组同 `group_id` 的元件 | 新元件沿用同一 `group_id`（与原体同框，符合「同 id 不报错」）；分组框仍是派生几何 |
+| `IT-CLIP-013` | 复制含显示分组（`Bundle`）的选择并粘贴 | 新 `Bundle` 按「旧成员下标 → 新 `ObjId`」重建、`label` 沿用、`expanded` 取命令给的值；`Bundle` 不参与平移；出现在 `Ack.created`（`ObjRef`）；成员映射后为空的分组不创建；装配与表行不受影响 |
 
 ### 撤销与重做 `IT-UNDO`
 
@@ -1110,10 +1120,10 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-OPS-010` | `SetSpeed`：0、1、10、60、600、非法值 | 合法集合生效；`SimStatus` 上报；非法拒绝；`speed = 0` 不推进且不改 `paused`（与 `SetPaused(true)` 区分） |
 | `IT-OPS-011` | `SetPaused`：暂停/恢复/重复暂停 | `sim_time` 冻结；编辑/开关/参数/存档照常；恢复从当前状态继续；`SimStatus` 正确 |
 | `IT-OPS-012` | `SetLoadLevel`：0.5、1.0、2.0、越界 | 全部负荷请求功率按全局比例缩放；下一批注入刷新生效；越界拒绝 |
-| `IT-OPS-013` | 1×/10×/60×/600× 各跑 1 s 墙钟 | 低流速达到标称；高流速受预算限制时 `sim_time` 增量 ≈ `achieved_speed` × 墙钟且不超过标称；`achieved_speed` 与实际一致；单 tick ≤ 512 刻 |
+| `IT-OPS-013` | 1×/10×/60×/600× 各跑 1 s 墙钟（注入固定 `dt` 序列） | 每个档位的推进刻数等于 `f(dt 序列, speed)`（不因耗时少跑、不留欠账）；`achieved_speed` 与实际完成一致；同一 `dt` 序列重跑刻数逐 tick 相同 |
 | `IT-OPS-014` | 600× 下快照/统计/历史节奏 | 快照仍墙钟 10 Hz；统计 1 Hz；历史 10 刻一个样本；不随流速稀疏 |
 | `IT-OPS-015` | 负荷注入黄金用例：给定 `U`、`S = P + jQ`、`n` | `z = 2·conj(S/n)/conj(U)` 的实部/虚部正确；负荷取负；功率因数正确；写 `Complex(Const,Const)` 且 `dc = None` |
-| `IT-OPS-016` | 注入刷新触发：请求功率变化 > 0.5%、电压变化 > 5%、拓扑提交后、每 50 刻 | 各自触发；无变化不刷新；预算 256 次/ tick，剩余轮转；不超过 256 |
+| `IT-OPS-016` | 注入刷新触发：理想电流与现存源值差 > 0.5%、拓扑提交后、`floor(sim_time/0.1) % 50 == 0` | 各自触发；无变化不刷新；判定只依赖 core 状态、参数与 `sim_time`（不保存游标与「上次电压」）；预算 256 次 / tick，其余按 `(sim_time, Id<Element>, prim, sub)` 升序顺延，不超过 256 |
 | `IT-OPS-017` | 低电压保护：`abs(U) < 0.05 U_N` | 注入冻结为上次电流；标「负荷失电」；恢复电压后解冻 |
 | `IT-OPS-018` | 强制求解失败（`max_iter`/`atol` 极端） | `solver = Failed`；时间停；诊断→错误告警；`SimStatus` 带失败；编辑后自动重试一次 |
 | `IT-OPS-019` | 失败后做一次成功编辑 | 清失败、重试推进；成功则恢复 `Running`；时间从最后接受刻继续 |
@@ -1122,8 +1132,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-OPS-022` | 暂停中批量 `SetState` 20 条 | 全部写入；一次 `Ack`；恢复后一次推进；无撤销项 |
 | `IT-OPS-023` | 同一状态重复设置（no-op） | 不产生数值失效、不请求欧拉窗口、`SimStatus` 不变、`model.version` 不变、不发 `WorldDelta` |
 | `IT-OPS-024` | 运行操作与编辑同 tick 到达 | 按消息顺序：先应用的先提交；同一 tick 先提交编辑再推进；结果确定 |
-| `IT-OPS-025` | 大 `dt`（标签页恢复 10 s） | 按流速补刻但受 512 刻上限；不会一次跑到 `sim_time` 爆炸；`achieved_speed` 下降并上报 |
-| `IT-OPS-026` | `dt = 0` / 负 `dt` | 不推进或按 0 处理；不 panic；不影响后续 |
+| `IT-OPS-025` | 大 `dt`（标签页恢复 10 s） | `dt` 先按 `MAX_TICK_DT`（0.25 s）截断：只按 0.25 s 补刻，多余墙钟丢弃、不补刻，`sim_time` 不会爆炸；刻数确定且可复现；`achieved_speed` 下降并上报；tick 耗时只记录 |
+| `IT-OPS-026` | `dt = 0` / 负 `dt` / `NaN` | 一律按 0 处理（不推进）；不 panic；不影响后续 tick |
 | `IT-OPS-027` | 仿真时间与 core `t` 一致性 | 存档时二者同源；打开文件后以 `sim_time` 显示、core 用 blob `t` 继续；不一致时对齐并诊断 |
 | `IT-OPS-028` | 求解失败时存档/撤销 | 存档成功（状态停在最后接受刻）；撤销照常；不静默推进 |
 | `IT-OPS-029` | 事件表不被 main 使用 | 存档中事件表为空；打开文件后为空；`event_capacity` 只与 core 配置对齐 |
@@ -1207,7 +1217,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ALARM-004` | 未接线端子、线路末端悬空 | 由 `AlarmSubject::Pin` + `PinConnected` 规则判定；接线后消失；同一对象只显示最高级 |
 | `IT-ALARM-005` | 无接地 | `System` 规则用 `ObjectCount`（`grounding` 标签）判定全网接地网元件数为 0；信息/警告级提示；不阻止运行；加接地网后消失 |
 | `IT-ALARM-006` | 负荷未取电 | 按元件定义（`GroupBy::ElementDef`）聚合成一条「未取电 N 户」；计数 = 逐栋求和；不逐栋发 |
-| `IT-ALARM-007` | 告警去重与生命周期 | 条件持续时同一 id、`since` 不变；消失即删；再次出现 id 相同或按规则重算（固定并测试） |
+| `IT-ALARM-007` | 告警去重与生命周期 | 条件持续时同一 id、`since` 不变；消失即删；再次出现得到同一 id（id 只由 `(code, 主体集合)` 决定）、`since` 为新出现时刻 |
 | `IT-ALARM-008` | 告警主体与参数 | `subjects` 是 `ObjId`；`params` 是数字；`text_key` 可在注册表解析 |
 | `IT-ALARM-009` | core 诊断映射 | 诊断里的 core 句柄经反查表映射到元件/线路/引脚；找不到时保留文本；不误映射到新对象 |
 | `IT-ALARM-010` | `finish_edits` 失败诊断 | `Diag` 带结构错误；`Ack` 带同码；对象高亮主体正确；`CoreInvalid` 状态 |
@@ -1238,7 +1248,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-PROTO-012` | `WorldFull` 重同步 | 镜像整体替换；选择/派生缓存按新编号校验；地形缓存种子不变时复用 |
 | `IT-PROTO-013` | 未知 `ElementDefId`/`MetricId`/`TileId`/`ObjKind` | 整条对象/消息拒绝；不猜测、不默认 0 |
 | `IT-PROTO-014` | `Ack` 对账 | 每条 `Cmd`/`Ops` 恰好一个 `Ack`；`Ack.req` 等于该消息的 `req`，`cmd_index` 是批内 `ops` 下标；超时未到按同步错误处理 |
-| `IT-PROTO-015` | `ObjRef` 种类不符 | 错误码；不应用到错误竞技场 |
+| `IT-PROTO-015` | `ObjRef` 种类不符 | `ObjKindMismatch`；不应用到错误竞技场 |
 | `IT-PROTO-016` | `RegistryMeta` 表现子集 | 用 render 类型解码；无 `content` feature；含 schema/content、符号/地块类型/`MapSpec`/`MapPreset` 列表/挂点描述，不含 `StartupScene`；同一注册表重复编码字节相同 |
 | `IT-PROTO-017` | 随机字节 fuzz 10 000 例 | 解码不 panic；错误有界；内存不爆炸 |
 | `IT-PROTO-018` | 随机「形状合法、内容非法」消息 fuzz 5 000 例 | main 不 panic；错误码稳定；会话状态不乱 |
@@ -1258,19 +1268,19 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SAVE-006` | `CoreInvalid` 中保存 | 失败 `EditsPending`；提示先修复；不写坏档；旧档仍可读 |
 | `IT-SAVE-007` | 有未提交编辑时 `to_bytes` | 失败 `EditsPending`；修复/提交后可存 |
 | `IT-SAVE-008` | 同一状态保存两次 | 字节相同；与实例的 `DocId`/`FileId`/`ObjId` 基数无关 |
-| `IT-SAVE-009` | 字节布局：按段单字节翻转 | 每段翻转都被拒绝（magic/version/proto/schema/content/WorldModel/RunState/Binding/core/ui/digest）；core 段内部的 config 翻转由 core 的 `restore` 诊断覆盖 |
-| `IT-SAVE-010` | 截断/追加/超长 `core_len`/`ui_len` | 拒绝；不读越界；不 panic |
-| `IT-SAVE-011` | 头部版本/schema/content 不符 | 拒绝并指出不符项；只关该标签页，工作区、注册表与 `Game.ids` 不动 |
+| `IT-SAVE-009` | 字节布局：按段单字节翻转（不重算 `digest`） | 每一段至少翻转一次，全部以 `SaveCorrupt` 拒绝（digest 在段解码之前，不做段内解释）；事务性不变，随后合法 `Open` 仍成功 |
+| `IT-SAVE-010` | 截断/追加/超长 `core_len`/`ui_len`（不重算 `digest`；重算后长度仍不符） | 一律 `SaveCorrupt`；不读越界；不 panic |
+| `IT-SAVE-011` | 头部版本/schema/content 不符（改字段后 `SaveCorruptor::reseal`） | 按字段给出 `SaveIncompatible`/`SaveKindMismatch` 并指出不符项；只关该标签页，工作区、注册表与 `Game.ids` 不动 |
 | `IT-SAVE-012` | `ui_blob` | 空、1 B、1 MB 往返一致；main 不解释内容；打开后原样 `RestoreUi` |
 | `IT-SAVE-013` | `ObjId` 与全局高水位 | 打开从 `Game.ids` 起重新发号；该文档旧编号 `UnknownObject`；新对象编号继续增长；撤销栈清空；跨文档/跨打开不复用 |
-| `IT-SAVE-014` | 绑定表篡改（第 `IT-BIND-006` 的字段） | 整档失败、事务性；错误定位到单位/键；其它文档不受影响 |
-| `IT-SAVE-015` | 绑定表 `world_version` 与模型不符 | 拒绝 |
+| `IT-SAVE-014` | 绑定表篡改（第 `IT-BIND-006` 的字段，改后 `reseal`） | `BindingInvalid`，整档失败、事务性；错误定位到单位/键；其它文档不受影响 |
+| `IT-SAVE-015` | 绑定表 `world_version` 与模型不符（改后 `reseal`） | `BindingInvalid` 拒绝 |
 | `IT-SAVE-016` | 线路组不存档、打开重识别 | 组键/成员数/模式与部件集合（`Mutual` 3 个、`Resistive` 等于成员数）和 `Binding` 一致；不一致整档失败 |
 | `IT-SAVE-017` | `sim_time` 与 core `t` 不一致 | 以 core `t` 为准对齐 `sim_time`，记诊断；不崩溃 |
-| `IT-SAVE-018` | `core_state` 损坏 | `World::restore` 失败；整档拒绝；只关该标签页 |
+| `IT-SAVE-018` | `core_state` 损坏（翻转 core 段内部并 `reseal`，否则先被 digest 拦成 `SaveCorrupt`） | `World::restore` 失败 → `CoreRestoreFailed`；整档拒绝；只关该标签页 |
 | `IT-SAVE-019` | 文件索引：`SaveAs` 新文件、覆盖保存、改名 | `files` 索引每次更新 `name`/`size`/`kind`；`next` 只前进；`FileId` 不变（改名）或新增（另存）；无重复条目 |
 | `IT-SAVE-020` | `ListFiles` | 按 `FileId` 升序；只含索引条目；带类型/名称/大小；空工作区与有文档时都可用 |
-| `IT-SAVE-021` | `DeleteFile` 存在/不存在 | 存在：先索引后数据，回执成功；不存在：`FileNotFound` 或幂等；列表与最近文件更新 |
+| `IT-SAVE-021` | `DeleteFile` 存在/不存在 | 存在：先索引后数据，回执成功；不存在：`FileNotFound`（不做幂等删除）；列表与最近文件只在实际删除时更新 |
 | `IT-SAVE-022` | 打开不存在的文件/已被删除的文件 | `FileNotFound`；不产生标签页；工作区不变 |
 | `IT-SAVE-023` | 自动保存：5 分钟墙钟 | 只在已绑定文件、`Loaded`、无待提交编辑、非 `CoreInvalid` 时写回；失败只记日志、不打断；不改变绑定 |
 | `IT-SAVE-024` | 自动保存跳过条件 | 未命名/有待提交编辑/`CoreInvalid`/有进行中写入时不写；下一次满足条件再写；每 tick 最多一份 |
@@ -1300,13 +1310,13 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-PERF-001` | `scale(3000 元件, 2000 负荷)` 建世界 + 1× 运行 60 s | 单 tick ≤ 8 ms（p99，release，参考机）；仿真子预算 ≤ 6 ms |
-| `IT-PERF-002` | 600× 高流速 | 预算内尽量推进；`achieved_speed` 如实；快照仍 10 Hz |
+| `IT-PERF-001` | `scale(3000 元件, 2000 负荷)` 建世界 + 1× 运行 60 s | 记录单 tick 耗时 p99 与仿真耗时 p99（release，参考机），与基线比较后打印差值；**超目标只告警、不失败** |
+| `IT-PERF-002` | 600× 高流速 | 刻数由 `dt` 序列与 `speed` 决定、完整推进（不截断）；`achieved_speed` 如实；快照仍 10 Hz；tick 耗时只记录 |
 | `IT-PERF-003` | 50000 行表 + 快照 | 建表/编码在预算内；每帧无堆增长（release，独立进程 + 全局分配计数，`--test-threads=1`） |
 | `IT-PERF-004` | 大世界存档/打开文件 | 数 MB；时间记录；往返字节相同 |
 | `IT-PERF-005` | 10000 次放置/删除循环 | 竞技场占用回到基线；`next_obj` 单调；无内存增长趋势 |
 | `IT-PERF-006` | 计划缓存 | 条目数 = 不同 `(ElementDefId, dims)` 组合；不随实例增长；哈希变化清空 |
-| `IT-PERF-007` | 256 次/ tick 注入刷新 | 2000 个脏负荷在 8 tick 内全部刷新；无饥饿；顺序按元件/原语轮转 |
+| `IT-PERF-007` | 256 次 / tick 注入刷新 | 2000 个脏负荷在 8 tick 内全部刷新；无饥饿；顺序按 `(sim_time, Id<Element>, prim, sub)` 升序、跨 tick 不重复不跳过；同一 `dt` 序列重跑得到相同刷新顺序 |
 | `IT-PERF-008` | `compact` | 空洞 > 1/4、暂停、无待提交时触发；`Remap` 全量重写；语义不变 |
 | `IT-PERF-009` | 64 相 × 128 端口 × 64 挂点元件定义 | 计划展开与装配近线性；无预分配巨表；时间上限防二次方 |
 | `IT-PERF-010` | 单 tick 10 000 条消息 | 全部拷入 `link.inbox`；按预算消费，剩余顺延到下一 tick；`Cmd`/`Ops` 批不拆分；除 `TerrainRequest` 外不丢、不乱序；不 panic（`INV-PROTO-12`） |
@@ -1317,17 +1327,17 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-ROBUST-001` | 每条命令用 `i32::MIN/MAX` 坐标、`u64::MAX` 编号、`u16::MAX` 索引、空字符串、1 MB 字符串 | 拒绝或按规则处理；不 panic；不越界 |
-| `IT-ROBUST-002` | NaN/Inf 出现在参数/状态/坐标/路由 | 拒绝该条；错误码；不污染模型 |
-| `IT-ROBUST-003` | 空列表/空批命令/空 `route`/空 `members`/空 `new_file` 字段 | 按规则拒绝或空操作；不 panic；`Ack` 正常 |
+| `IT-ROBUST-001` | 每条命令用 `i32::MIN/MAX` 坐标、`u64::MAX` 编号、`u16::MAX` 索引、空字符串、1 MB 字符串 | 一律按对应校验码拒绝（坐标 → `CoordinateOutOfRange`、名字 → `NameInvalid`、编号 → `UnknownObject` 等）；不 panic；不越界；不留下部分对象 |
+| `IT-ROBUST-002` | NaN/Inf 出现在参数/状态/坐标/路由 | 按字段拒绝该条（`ParamNotFinite`/`FootprintInvalid` 等）；不污染模型 |
+| `IT-ROBUST-003` | 空列表/空批命令/空 `route`/空 `members`/空 `new_file` 字段 | 空 `Cmd`/`Ops` 批 → `BadRequest`；`SetGroup` 空成员 = 空操作成功；`MakeBundle` 去重后为空 → `BadRequest`；空 `route` = 两引脚直线段；不 panic；`Ack` 正常 |
 | `IT-ROBUST-004` | 10 000 条消息一次性灌入 | 进 `link.inbox` 后跨多个 tick 消费；不丢失、不乱序；不 OOM；会话状态不乱（`INV-PROTO-12`） |
-| `IT-ROBUST-005` | 重复/乱序/回绕的请求号与序号 | 请求号 `u32::MAX` 后回绕到 1（不回到 0）；重复/乱序以 `BadRequest` 拒绝或按规则忽略；不串批、不把结果给错请求 |
+| `IT-ROBUST-005` | 重复/乱序/回绕的请求号与序号 | 请求号 `u32::MAX` 后回绕到 1（不回到 0）；重复/乱序的请求号一律 `BadRequest` 拒绝（不忽略）、不串批、不把结果给错请求 |
 | `IT-ROBUST-006` | 未知错误码/新增枚举变体的解码 | 拒绝并计协议错误；不 panic |
 | `IT-ROBUST-007` | 空世界/空注册表子集/无场景预设 | 空内容合法：可进入 `空工作区`；没有 `MapPreset` 时 `New` 以 `UnknownMapPreset` 拒绝、`Load` 仍可用；不崩溃 |
 | `IT-ROBUST-008` | 32 位/wasm 指针与 `usize` 假设 | `cargo build --target wasm32-unknown-unknown` 通过；无平台类型泄漏 |
 | `IT-ROBUST-009` | 所有错误路径 | 每个失败结果都是「错误码」表里的 `ErrorCode`；文本键 `err.*` 存在；无 unwrap/expect 触发 panic |
 | `IT-ROBUST-010`（长跑） | fuzz 随机命令序列 4096 seed × 1000 步 | oracle 每步通过；失败可收缩；无 panic |
-| `IT-ROBUST-011` | 极端 `dt` 序列（0、1e-9、10、负）交替 | 时间记账不溢出；`sim_time` 单调；不 panic |
+| `IT-ROBUST-011` | 极端 `dt` 序列（0、1e-9、10、负、`NaN`）交替 | 负值与 `NaN` 按 0、超过 `MAX_TICK_DT` 按 0.25 s；时间记账不溢出；`sim_time` 单调不减；刻数确定、可复现；不 panic |
 | `IT-ROBUST-012` | 对象编号回绕（`next_obj` 构造到 `u64::MAX` 附近） | 新对象创建以 `IdExhausted` 拒绝；不回绕、不复用；已存在对象仍可编辑/撤销/存档 |
 
 ### 随机编辑序列 `IT-RAND`
