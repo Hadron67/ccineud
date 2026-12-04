@@ -5,7 +5,7 @@
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>` 与带空闲链的槽位容器 `Slab<T>`（含 `Entry`）。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心crate，对于web端运行于worker；实现 `MainHandler` 的组合根是 `Game`，一局游戏由 `GameSession`（世界 + 注册表，仿真配置在 `world.sim.core` 内）表示，主菜单没有世界
+- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；实现 `MainHandler` 的组合根是 `Game`，它持有 `Workspace`（打开的文档与激活项）；每个打开的文件对应一个 `Document`，`Loaded` 文档持有一个 `GameSession`（世界 + 注册表克隆 + 剪贴板，仿真配置在 `world.sim.core` 内）。工作区可以为空（起始页），可以同时打开多个文档
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（原型、地块类型、标签、单线图符号、地图模型与端子锚点、度量、规则、表达式、原语、地图规格与场景预设数据）的数据结构，纯函数的地图生成与放置谓词求值（`mapgen`，含区块生成与起始场景，起始场景支持 `SceneOp` 精确对象与连线）和线路几何（`line_geometry`），以及首版内容包：构造注册表（元件/线路/地图物原型，地块类型、地图规格与场景预设，单线图符号与地图三维模型/端子锚点，度量、告警规则、数据表与预设、场景预设的起始场景）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
@@ -33,7 +33,7 @@ flowchart
 
 ### 内容与注册表
 
-游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块经 `ContentSource` 在启动时构造为一份不可变的 `Registry`（带 schema 版本与内容哈希），由 `Game` 校验；进入游戏后注册表由 `GameSession` 独占，退出到主菜单时移回 `Game`：
+游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块经 `ContentSource` 在启动时构造为一份不可变的 `Registry`（带 schema 版本与内容哈希），由 `Game` 校验并持有主副本；打开文档时克隆给 `GameSession`，同一进程内所有打开的文档共享同一 `content` 哈希；内容重载只在空工作区受理：
 
 - 消息、线格式对象与注册表的数据结构定义在 `ccineud-common` 的 `proto`/`registry` 模块；main 依赖它并在启动时构造注册表（启用 `content` feature），render 只依赖 `proto`/`registry`、不启用 `content`（从 `RegistryMeta` 拿表现子集）。
 - 原型用「原语子图 + 参数/状态表达式」描述电气行为：电气原语来自 `ccineud-core` 的内置变体，结构原语（内部网络、端口、抽头、地）由 main 解释；main 负责把原型 × 维度编译成构建计划并装配。
@@ -45,7 +45,7 @@ flowchart
 
 内容包的构造与校验是确定性的：原型按稳定键排序、参数按 schema 顺序、浮点按位模式，同一份内容两次构造得到同一哈希；存档与消息都带 schema/content，不一致时拒绝而不是静默错位。
 
-`ccineud-main`不直接调用`ccineud-lib`中的渲染、用户输入、声音控制，这部分通过通信实现，只调用存档和主消息循环。`ccineud-render`类似于B/S架构中的前端，`ccineud-main`类似于后端。各个页面的具体内容用`ccineud-render`来控制和决定，游戏行为由`ccineud-main`决定。
+`ccineud-main`不直接调用`ccineud-lib`中的渲染、用户输入、声音控制，这部分通过通信实现，只调用存档和主消息循环。`ccineud-render`类似于 B/S 架构中的前端，`ccineud-main` 类似于后端。render 决定标签页、起始页、对话框与主视图的具体呈现，main 决定文档/文件生命周期、世界与仿真行为。
 
 对于wasm，typescript只实现基本的游戏启动，和为`ccineud-lib`提供绑定函数（如canvas渲染/webgl/webgpu）。
 

@@ -572,7 +572,7 @@ impl Audio {
 
 ## 存档
 
-存档是 main 侧的服务：main 在 `step` 内提交请求，拿到一个 `OpId`，结果在后续 tick 经 `MainCtx.storage_events` 交付。这样 web 后端可以在 Worker 里直接用 IndexedDB 的异步事务，原生后端用 main 侧的 I/O 线程，两端的 API、错误路径与 main 的代码完全一致。render 不接触存档，也不经手它的字节；存档数据要出现在界面上时，由 main 把需要的片段编成消息发给 render。
+文件与存档是 main 侧的服务：main 在 `step` 内提交请求，拿到一个 `OpId`，结果在后续 tick 经 `MainCtx.storage_events` 交付。这样 web 后端可以在 Worker 里直接用 IndexedDB 的异步事务，原生后端用 main 侧的 I/O 线程，两端的 API、错误路径与 main 的代码完全一致。render 不接触文件/存档，也不经手字节；文件列表、最近文件与错误码由 main 编成消息发给 render。
 
 ```rust
 impl Storage {
@@ -599,11 +599,11 @@ enum StorageEvent {
 - 完成的顺序等于提交的顺序：请求按全局 FIFO 执行（Web 后端允许 IndexedDB 事务乱序完成，但 Rust 按 `OpId` 缓冲后按提交顺序交付），跨键也一样。所以「先提交写内容块、再提交写索引」是安全的，依赖「先写后读」也能读到新值；但这不是事务，只是顺序保证。
 - `list` 结果按键的字节序升序，原生与 web 一致，便于测试与 UI 稳定排序。
 - 请求不能取消；不再需要的读结果仍会到达，由 main 丢弃。没有「等待全部完成」的阻塞入口：等待就是继续跑 tick 直到收齐。
-- 键是 `[a-z0-9._-]` 的 1–63 字节串；main 用前缀分层（`save.<槽号>`/`save.auto`、`settings`、`replay.<…>`），本库不解释语义。
+- 键是 `[a-z0-9._-]` 的 1–63 字节串；main 用固定键（文件索引 `files`、文件数据 `file.<id>`、设置 `settings`、回放 `replay.<…>`），本库不解释语义。
 - 值是任意字节；存档格式、版本号、迁移、校验、压缩与加密都是 main 的事。
 - 单键写入在进程内是原子的：正常运行时只会读到旧值或新值，不会读到半写值。没有跨键事务；多键一致性靠上面的提交顺序。不做 fsync，断电/崩溃时可能丢失最近一次写或留下临时文件（见「两端的实现」）。
 - 读取不存在的键给 `Ok(None)`；其它失败给错误，完成事件仍带 `OpId`，不 panic。
-- 读档流程：提交 `read` → 记下 `OpId` → main 照常跑 tick（并通过消息让 render 画加载页）→ 收到 `Read` 完成事件后解析并 `import_state`，失败则提示。主循环不因等待存档停下，loading 状态是 main 自己的状态机。
+- 打开文件流程：提交 `read` → 记下 `OpId` → main 照常跑 tick（并通过消息让 render 画标签页的加载页）→ 收到 `Read` 完成事件后解析并 `import_state`，失败则关闭该标签页并提示。主循环不因等待文件停下，loading 是 main 自己的文档状态。
 
 为什么是异步：`localStorage` 虽是同步 API，但容量只有几 MB、只能存字符串、写大 blob 会卡住渲染；IndexedDB 容量大、直接存字节、但只有异步事务。把接口统一成「请求 + 完成事件」后，web 用 IDB、原生用 I/O 线程即可，公开 API 里没有 `async fn`、`Future`、`Promise` 与异步运行时依赖——完成事件就是普通的 tick 内事件，和消息一样在回调边界拉取。存档放在 main 侧还保证了写大文件时不占用窗口线程，render 的帧预算不受存档影响。
 
@@ -611,7 +611,7 @@ enum StorageEvent {
 
 - web：IndexedDB，跑在 main 所在的 Worker 里。数据库名取自 `MainConfig.namespace`（已按上面的字符集校验，数据库本身按 namespace 隔离），一个对象存储 `kv`，键是 key 字符串，值是 `ArrayBuffer`（不 base64、不转字符串）。数据库在第一次存档请求时异步打开；打开失败（禁用存储、私密模式、配额为 0）时该请求及之后的请求都以 `Unavailable` 完成，不阻止启动。配额不足（`QuotaExceededError`）以 `Quota` 完成；`list` 扫整个对象存储；`size` 取值的字节长度。Rust 侧按 `OpId` 暂存乱序完成的结果，按提交序号交付，因而单个 `MainLoop` 内保证提交顺序；不跨标签页加锁；浏览器在存储压力下可能清除站点数据，本库不申请持久化。worker 的定时器被降频或暂停时 tick 变慢，完成事件要等恢复后才交付，但事务在后台照常提交。
 - 原生：`MainConfig.data_dir = Some(dir)` 时直接把 `dir` 作为存档根目录（不再拼 namespace）；为 `None` 时用平台数据目录下的 `ccineud/<namespace>`。`namespace` 必须是 `[A-Za-z0-9._-]` 的 1–63 字节串，显式拒绝 `.` / `..` 与路径分隔符，避免越出数据目录。目录下每个键一个文件，键字符集保证文件名安全；写到同目录临时文件再 rename 覆盖；`list` 扫目录并忽略临时文件。I/O 在 main 侧的专属线程上按提交顺序执行，结果经通道回到 main 的 tick 循环；完成后唤醒 main 的线程，避免窗口最小化或遮挡带来的卡顿扩散到 worker。不引入异步运行时。不做 fsync，因此崩溃/断电可能丢失最近一次写或留下临时文件；进程内单键写入仍是原子的。
-- 没有文件选择器、导入/导出、云同步与目录 API；这些涉及平台对话框（属于 render），等 main 需要时经消息协议另加。
+- 没有系统文件选择器、导入/导出、云同步与目录 API；首版的「文件」是 `Storage` 里的应用内文档（`files` 索引 + `file.<id>`），由 main 负责命名、索引与读写，render 只经消息展示。真实文件对话框与导入/导出留给后续版本。
 
 ## 时间与帧率
 
@@ -834,7 +834,7 @@ struct StorageTraceEntry {
 
 虚拟时钟是空后端唯一的时间来源：`frame` 与 `tick` 都把最近一次 `set_clock` 的 `time`/`dt` 填进 `FrameCtx`/`MainCtx`，`tick` 不自行累加时间，也不读系统时钟；`time` 是自启动起的秒数，`dt` 是墙钟差。原样传递，不钳制、不取整、不拒绝 `dt = 0`、负值、极大值与 `NaN`/`Inf`，钳制与暂停仍由宿主（这里是测试）处理。`tick_index` 从 0 开始、每次 `tick` 加一（`frame` 不计），`StorageTraceEntry.tick` 用它；断言只看相对关系，不依赖绝对起点。`Headless::new` 的初始时钟为 `(0.0, 0.0)`。
 
-内存存档的读写：`get` 区分 `Some(&[])` 与 `None`，`entries` 与 `Storage::list` 同序；每个 `Headless` 一份独立存档，`new` 时为空，不跨实例共享、不落盘。`inject` 立即改内存存档，按字节拷贝、不产生完成事件、不进 trace，只为在读档前摆好初始状态；它绕过「请求 + 完成事件」但仍在 `Storage` 的键规则内，非法键返回 `InvalidKey`，且只能在 tick 之间（含首 tick 之前）调用（此时本 tick 的请求已执行完，不会改写已生成的完成事件）。
+内存存档的读写：`get` 区分 `Some(&[])` 与 `None`，`entries` 与 `Storage::list` 同序；每个 `Headless` 一份独立存档，`new` 时为空，不跨实例共享、不落盘。`inject` 立即改内存存档，按字节拷贝、不产生完成事件、不进 trace，只为在打开文件前摆好初始状态；它绕过「请求 + 完成事件」但仍在 `Storage` 的键规则内，非法键返回 `InvalidKey`，且只能在 tick 之间（含首 tick 之前）调用（此时本 tick 的请求已执行完，不会改写已生成的完成事件）。
 
 存档故障只改请求的完成结果，不改提交校验：`fail_next_storage` 只作用于下一个被接受的请求；`fail_storage` 按 `kind` 与 `key_prefix` 匹配、按提交顺序逐个消费、不限次数，直到 `clear_storage_faults()`。请求仍被接受、`OpId` 仍分配、完成仍恰一次且仍在提交的下一 tick。失败保持事务性：`Write` 失败不改旧值与不产生半写，`Remove` 失败不删键，`Read`/`List` 失败不回退到旧值或空列表；清除故障后同一请求必须能成功。错误按变体比较，不比较 `Io(String)` 的文本。
 
