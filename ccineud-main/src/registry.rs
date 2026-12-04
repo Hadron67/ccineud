@@ -81,6 +81,13 @@ fn validate_ports_nets(
         for net in prim_nets(prim) {
             if (net as usize) < net_has_terminal.len() {
                 net_has_terminal[net as usize] = true;
+            } else {
+                rule(
+                    1,
+                    Some(key),
+                    "a primitive terminal refers to a missing net".to_owned(),
+                    errors,
+                );
             }
         }
     }
@@ -166,15 +173,25 @@ fn validate_expressions(
         match prim {
             PrimDef::Resistor { r, .. } => failed |= compile(r).is_err(),
             PrimDef::Capacitor { c, .. } => failed |= compile(c).is_err(),
-            PrimDef::MutualNetwork { r, l0, l0_mat, .. } => {
+            PrimDef::MutualNetwork { r, l0, l0_mat, ports, .. } => {
                 for expr in r {
                     failed |= compile(expr).is_err();
                 }
                 failed |= compile(l0).is_err();
-                failed |= matrix_arity_ok(l0_mat).is_err();
+                // A mutual network has `ports.len() / 2` ports: input and return
+                // terminal per port, and the inductance matrix is square.
+                if ports.is_empty() || ports.len() % 2 != 0 {
+                    failed = true;
+                }
+                failed |= matrix_arity_ok(l0_mat, (ports.len() / 2) as usize).is_err();
             }
-            PrimDef::ResistorNetwork { r, .. } | PrimDef::CapacitorNetwork { c: r, .. } => {
-                failed |= matrix_arity_ok(r).is_err();
+            PrimDef::ResistorNetwork { r, ports } | PrimDef::CapacitorNetwork { c: r, ports } => {
+                // `ports.len() - 1` ports plus the common reference terminal.
+                let n = ports.len().saturating_sub(1);
+                if n == 0 {
+                    failed = true;
+                }
+                failed |= matrix_arity_ok(r, n).is_err();
             }
             PrimDef::Source { .. } => {}
             PrimDef::Generator {
@@ -226,21 +243,23 @@ fn validate_expressions(
     }
 }
 
-fn matrix_arity_ok(spec: &MatSpec) -> Result<(), ()> {
+fn matrix_arity_ok(spec: &MatSpec, n: usize) -> Result<(), ()> {
+    if n == 0 {
+        return Err(());
+    }
     match spec {
         MatSpec::Explicit(entries) => {
-            let n = (entries.len() as f64).sqrt() as usize;
-            if n * n == entries.len() && n > 0 {
+            if entries.len() == n * n {
                 Ok(())
             } else {
                 Err(())
             }
         }
         MatSpec::Symmetric(entries) => {
-            if entries.is_empty() {
-                Err(())
-            } else {
+            if entries.len() == n * (n + 1) / 2 {
                 Ok(())
+            } else {
+                Err(())
             }
         }
     }
@@ -584,6 +603,7 @@ fn validate_symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ccineud_util::Id;
 
     #[test]
     fn the_baseline_content_pack_validates() {
@@ -600,4 +620,28 @@ mod tests {
         let registry = ccineud_common::content::build();
         assert_eq!(registry.schema, SCHEMA);
     }
+
+    #[test]
+    fn every_definition_and_preset_compiles_a_plan() {
+        let registry = ccineud_common::content::build();
+        for (index, def) in registry.element_defs.iter().enumerate() {
+            let id = Id::new(index as u32);
+            let dims: Vec<Vec<u32>> = if def.presets.is_empty() {
+                vec![def.default_dims().0]
+            } else {
+                def.presets.iter().map(|p| p.dims.0.clone()).collect()
+            };
+            for dim in dims {
+                let plan = crate::plan::compile(id, def, &dim).unwrap_or_else(|code| {
+                    panic!(
+                        "{} with dims {:?} does not compile: {code:?}",
+                        def.key.as_str(),
+                        dim
+                    )
+                });
+                assert_eq!(plan.def, id);
+            }
+        }
+    }
 }
+

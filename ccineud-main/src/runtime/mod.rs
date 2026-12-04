@@ -1,0 +1,1244 @@
+//! The composition root: `Game`, the `MainHandler` of the main side.
+//!
+//! `Game` owns the content source, the registry master copy, the game
+//! configuration, the workspace, the file index, the global settings and the
+//! process-wide `ObjId` high-water mark. It routes inbound messages by `DocId`
+//! (by global state for file messages), drives the loading jobs and emits the
+//! outbound queue. It never owns a world: every world lives in a document's
+//! session.
+//!
+//! The library hands storage to `step` only, so the `files` and `settings` keys
+//! are read on the first tick instead of in the constructor; content loading and
+//! validation happen in the constructor, exactly as the architecture document
+//! describes.
+
+use std::collections::BTreeMap;
+
+use ccineud_common::proto::{
+    self, DocId, DocState, EditorKind, ErrorCode, FileId, FileKind, FileOp, MainMsg, ObjKind,
+    ObjRef, PortRefWire, RenderMsg, RouteNodeWire, RoutePortWire, SolverView,
+};
+use ccineud_common::registry::{ChunkKey, MapPreset, Registry};
+use ccineud_lib::message::Message;
+use ccineud_lib::runtime::main::{Flow, MainCtx, MainHandler};
+use ccineud_lib::storage::{OpId, Storage, StorageEvent};
+use ccineud_util::Id;
+
+use crate::error::{BootError, ContentError};
+use crate::file::{self, AppSettings, FileIndex};
+use crate::game::{GameWorld, SolverState};
+use crate::loading::{LoadingJob, LoadingStep};
+use crate::model::WorldModel;
+use crate::session::GameSession;
+use crate::workspace::{DocBody, Document, Workspace};
+
+/// Build identity reported by `Welcome`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BuildInfo {
+    /// Protocol version.
+    pub proto: u16,
+    /// Session number inside the process.
+    pub session: u32,
+    /// Build number.
+    pub build: u32,
+}
+
+impl Default for BuildInfo {
+    fn default() -> BuildInfo {
+        BuildInfo {
+            proto: proto::PROTO,
+            session: 1,
+            build: 1,
+        }
+    }
+}
+
+/// Where a registry comes from. The source only produces data; the semantic
+/// validation is main's.
+pub trait ContentSource {
+    /// Loads a registry.
+    fn load(&self) -> Result<Registry, ContentError>;
+}
+
+/// A fixed registry, used by tools and integration tests.
+#[derive(Clone, Debug)]
+pub struct FixedContent {
+    /// The registry to hand out.
+    pub registry: Registry,
+}
+
+impl FixedContent {
+    /// Wraps a registry.
+    pub fn new(registry: Registry) -> FixedContent {
+        FixedContent { registry }
+    }
+}
+
+impl ContentSource for FixedContent {
+    fn load(&self) -> Result<Registry, ContentError> {
+        Ok(self.registry.clone())
+    }
+}
+
+/// The built-in content pack.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BuiltinContent;
+
+impl ContentSource for BuiltinContent {
+    fn load(&self) -> Result<Registry, ContentError> {
+        Ok(ccineud_common::content::build())
+    }
+}
+
+/// The injection surface of tools, tests and future external content packs.
+pub struct GameEnv {
+    /// Content source.
+    pub content: Box<dyn ContentSource>,
+    /// New-file configuration template.
+    pub config: GameConfig,
+    /// Build identity.
+    pub build: BuildInfo,
+}
+
+impl std::fmt::Debug for GameEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameEnv")
+            .field("config", &self.config)
+            .field("build", &self.build)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The configuration of the next new file.
+#[derive(Clone, Debug)]
+pub struct GameConfig {
+    /// Simulation configuration template.
+    pub default_sim: ccineud_core::config::Config,
+    /// Last chosen scene preset (from settings).
+    pub last_map: Option<Id<MapPreset>>,
+}
+
+impl Default for GameConfig {
+    fn default() -> GameConfig {
+        GameConfig {
+            default_sim: crate::game::default_core_config(),
+            last_map: None,
+        }
+    }
+}
+
+/// The global application state.
+#[derive(Debug)]
+pub enum AppMode {
+    /// Content loaded and validated, waiting for the handshake.
+    Boot,
+    /// The workspace, with zero or more documents.
+    Workspace,
+    /// Unrecoverable failure.
+    Fatal {
+        /// The boot failure.
+        error: BootError,
+    },
+}
+
+impl AppMode {
+    /// Whether the application is in `Fatal`.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, AppMode::Fatal { .. })
+    }
+}
+
+/// A storage request tracked until its completion arrives.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Request {
+    /// Read the `files` index.
+    ReadFiles,
+    /// Read `settings`.
+    ReadSettings,
+    /// Write the `files` index.
+    WriteFiles,
+    /// Write `settings`.
+    WriteSettings,
+}
+
+/// The composition root.
+pub struct Game {
+    build: BuildInfo,
+    content: Box<dyn ContentSource>,
+    registry: Option<Registry>,
+    config: GameConfig,
+    workspace: Workspace,
+    files: FileIndex,
+    ids: u64,
+    settings: AppSettings,
+    mode: AppMode,
+    pending: BTreeMap<OpId, Request>,
+    started: bool,
+    index_ready: bool,
+    ready_received: bool,
+    welcome_sent: bool,
+    settings_dirty: bool,
+    files_dirty: bool,
+    next_seq: u32,
+    outbox: Vec<MainMsg>,
+    want_exit: bool,
+}
+
+impl std::fmt::Debug for Game {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Game")
+            .field("build", &self.build)
+            .field("mode", &self.mode)
+            .field("docs", &self.workspace.len())
+            .field("files", &self.files.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Game {
+    fn default() -> Game {
+        Game::new()
+    }
+}
+
+impl Game {
+    /// The game with the built-in content pack and defaults.
+    pub fn new() -> Game {
+        Game::with_env(GameEnv {
+            content: Box::new(BuiltinContent),
+            config: GameConfig::default(),
+            build: BuildInfo::default(),
+        })
+    }
+
+    /// The game with injected content and configuration.
+    pub fn with_env(env: GameEnv) -> Game {
+        let GameEnv {
+            content,
+            mut config,
+            build,
+        } = env;
+        let last_map = config.last_map.take();
+        let mut game = Game {
+            build,
+            content,
+            registry: None,
+            config: GameConfig {
+                default_sim: config.default_sim.clone(),
+                last_map,
+            },
+            workspace: Workspace::new(),
+            files: FileIndex::new(),
+            ids: 0,
+            settings: AppSettings::default(),
+            mode: AppMode::Boot,
+            pending: BTreeMap::new(),
+            started: false,
+            index_ready: false,
+            ready_received: false,
+            welcome_sent: false,
+            settings_dirty: false,
+            files_dirty: false,
+            next_seq: 0,
+            outbox: Vec::new(),
+            want_exit: false,
+        };
+        match game.load_and_validate() {
+            Ok(registry) => game.registry = Some(registry),
+            Err(error) => game.mode = AppMode::Fatal { error },
+        }
+        game
+    }
+
+    fn load_and_validate(&mut self) -> Result<Registry, BootError> {
+        let registry = self
+            .content
+            .load()
+            .map_err(|error| BootError::content(vec![error.into()]))?;
+        if registry.schema != crate::registry::SCHEMA {
+            return Err(BootError {
+                code: ErrorCode::SCHEMA_MISMATCH,
+                items: Vec::new(),
+            });
+        }
+        let items = crate::registry::validate(&registry);
+        if items.is_empty() {
+            Ok(registry)
+        } else {
+            Err(BootError::content(items))
+        }
+    }
+
+    /// The current global mode.
+    pub fn mode(&self) -> &AppMode {
+        &self.mode
+    }
+
+    /// The registry master copy.
+    pub fn registry(&self) -> Option<&Registry> {
+        self.registry.as_ref()
+    }
+
+    /// The workspace.
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    /// The file index.
+    pub fn files(&self) -> &FileIndex {
+        &self.files
+    }
+
+    /// The global settings.
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    /// The process-wide `ObjId` high-water mark.
+    pub fn next_obj(&self) -> u64 {
+        self.ids
+    }
+
+    /// The session of a loaded document.
+    pub fn session(&self, doc: DocId) -> Option<&GameSession> {
+        self.workspace
+            .get(doc)
+            .and_then(|document| document.session())
+    }
+
+    /// The session of a loaded document, mutably.
+    pub fn session_mut(&mut self, doc: DocId) -> Option<&mut GameSession> {
+        self.workspace
+            .get_mut(doc)
+            .and_then(|document| document.session_mut())
+    }
+
+    /// The build identity.
+    pub fn build_info(&self) -> BuildInfo {
+        self.build
+    }
+
+    /// Whether the loop is about to exit.
+    pub fn wants_exit(&self) -> bool {
+        self.want_exit
+    }
+
+    // ---- outbound ----
+
+    fn send(&mut self, message: MainMsg) {
+        self.outbox.push(message);
+    }
+
+    fn flush(&mut self, outbox: &mut ccineud_lib::message::Outbox) {
+        for message in self.outbox.drain(..) {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let bytes = proto::encode_main(&message, self.next_seq);
+            outbox.push(Message::new(bytes));
+        }
+    }
+
+    fn send_registry_meta(&mut self) {
+        if let Some(registry) = self.registry.as_ref() {
+            let schema = registry.schema;
+            let content = registry.content;
+            let view = registry.view();
+            self.send(MainMsg::RegistryMeta {
+                schema,
+                content,
+                view,
+            });
+        }
+    }
+
+    fn send_workspace(&mut self) {
+        self.send(MainMsg::Workspace {
+            docs: self.workspace.infos(),
+            active: self.workspace.active(),
+        });
+    }
+
+    fn send_file_result(
+        &mut self,
+        req: u32,
+        op: FileOp,
+        doc: Option<DocId>,
+        file: Option<FileId>,
+        result: Result<(), ErrorCode>,
+    ) {
+        self.send(MainMsg::FileResult {
+            req,
+            op,
+            doc,
+            file,
+            result,
+        });
+    }
+
+    fn send_fatal(&mut self, error: BootError) {
+        let items = error
+            .items
+            .iter()
+            .map(|item| proto::ContentErrorItem {
+                rule: item.rule,
+                key: item.key.clone(),
+                detail: item.detail.clone(),
+            })
+            .collect();
+        self.send(MainMsg::Fatal {
+            code: error.code,
+            items,
+        });
+        self.mode = AppMode::Fatal { error };
+    }
+
+    fn send_settings(&mut self) {
+        let recent = self
+            .settings
+            .recent
+            .iter()
+            .filter_map(|id| self.files.get(*id).cloned())
+            .collect();
+        self.send(MainMsg::Settings {
+            blob: if self.settings.ui_blob.is_empty() {
+                None
+            } else {
+                Some(self.settings.ui_blob.clone())
+            },
+            recent,
+        });
+    }
+
+    // ---- storage ----
+
+    fn submit(&mut self, storage: &mut Storage, request: Request) {
+        let result = match request {
+            Request::ReadFiles => storage.read(file::INDEX_KEY),
+            Request::ReadSettings => storage.read(file::SETTINGS_KEY),
+            Request::WriteFiles => {
+                let bytes = self.files.encode();
+                storage.write(file::INDEX_KEY, &bytes)
+            }
+            Request::WriteSettings => {
+                let bytes = self.settings.encode();
+                storage.write(file::SETTINGS_KEY, &bytes)
+            }
+        };
+        if let Ok(op) = result {
+            self.pending.insert(op, request);
+        }
+    }
+
+    fn handle_storage_events(&mut self, events: &[StorageEvent]) {
+        for event in events {
+            let pending = match self.pending.remove(&event.op()) {
+                Some(pending) => pending,
+                None => continue,
+            };
+            match (pending, event) {
+                (Request::ReadFiles, StorageEvent::Read { result, .. }) => {
+                    self.files = match result {
+                        Ok(Some(bytes)) => FileIndex::decode(bytes).unwrap_or_default(),
+                        _ => FileIndex::new(),
+                    };
+                    self.config.last_map =
+                        self.config
+                            .last_map
+                            .or(self.settings.last_map)
+                            .filter(|map| {
+                                self.registry
+                                    .as_ref()
+                                    .map(|r| r.map_preset(*map).is_some())
+                                    .unwrap_or(false)
+                            });
+                    self.index_ready = true;
+                    self.enter_workspace();
+                }
+                (Request::ReadSettings, StorageEvent::Read { result, .. }) => {
+                    self.settings = match result {
+                        Ok(Some(bytes)) => AppSettings::decode(bytes),
+                        _ => AppSettings::default(),
+                    };
+                    self.config.last_map = self.config.last_map.or(self.settings.last_map);
+                }
+                (Request::WriteSettings, StorageEvent::Write { result, .. }) => {
+                    if result.is_ok() {
+                        self.send_settings();
+                    }
+                }
+                (Request::WriteFiles, StorageEvent::Write { .. }) => {}
+                _ => {}
+            }
+        }
+    }
+
+    // ---- inbound ----
+
+    fn ingest(&mut self, messages: &[Message]) {
+        for message in messages {
+            let decoded = match proto::decode_render(message.as_bytes()) {
+                Ok((_seq, decoded)) => decoded,
+                Err(_) => continue,
+            };
+            self.handle(decoded);
+        }
+    }
+
+    fn handle(&mut self, message: RenderMsg) {
+        if self.mode.is_fatal() {
+            return;
+        }
+        match message {
+            RenderMsg::Ready { proto: version } => self.on_ready(version),
+            RenderMsg::LoadSettings { req: _ } => self.send_settings(),
+            RenderMsg::SaveSettings { blob } => {
+                self.settings.ui_blob = blob;
+                self.settings_dirty = true;
+            }
+            RenderMsg::FileCmd { req, op } => self.on_file_cmd(req, op),
+            RenderMsg::Cmd { doc, req, .. } => self.on_ack_failure(
+                doc,
+                req,
+                self.loaded_error(doc, ErrorCode::FIELD_NOT_SUPPORTED),
+            ),
+            RenderMsg::Ops { doc, req, .. } => self.on_ack_failure(
+                doc,
+                req,
+                self.loaded_error(doc, ErrorCode::FIELD_NOT_SUPPORTED),
+            ),
+            RenderMsg::DocUi { doc, blob } => {
+                if let Some(document) = self.workspace.get_mut(doc) {
+                    if let Some(session) = document.body.session_mut() {
+                        session.world.ui_blob = blob;
+                    } else {
+                        document.ui_blob = blob;
+                    }
+                }
+            }
+            RenderMsg::TerrainRequest {
+                doc,
+                req,
+                focus,
+                visible,
+            } => self.on_terrain_request(doc, req, focus, visible),
+            RenderMsg::RequestHistory { doc, range } => {
+                if self.workspace.get(doc).and_then(|d| d.session()).is_some() {
+                    self.send(MainMsg::History {
+                        doc,
+                        range,
+                        samples: Vec::new(),
+                    });
+                }
+            }
+            RenderMsg::RequestResync { doc, .. } => self.on_resync(doc),
+        }
+    }
+
+    fn loaded_error(&self, doc: DocId, code: ErrorCode) -> ErrorCode {
+        match self.workspace.get(doc) {
+            None => ErrorCode::UNKNOWN_DOC,
+            Some(document) if !document.body.is_loaded() => ErrorCode::NOT_LOADED,
+            Some(_) => code,
+        }
+    }
+
+    fn on_ack_failure(&mut self, doc: DocId, req: u32, code: ErrorCode) {
+        self.send(MainMsg::Ack {
+            doc,
+            req,
+            created: Vec::new(),
+            error: Some(proto::AckError { cmd_index: 0, code }),
+        });
+    }
+
+    fn on_ready(&mut self, version: u16) {
+        if version != proto::PROTO {
+            let error = BootError {
+                code: ErrorCode::PROTOCOL_VERSION_MISMATCH,
+                items: Vec::new(),
+            };
+            self.send_fatal(error);
+            return;
+        }
+        self.ready_received = true;
+        self.enter_workspace();
+    }
+
+    /// Enters the workspace once the handshake is done and the file index has
+    /// been read (the index is loaded at startup, before the start page is
+    /// usable).
+    fn enter_workspace(&mut self) {
+        if !matches!(self.mode, AppMode::Boot) || !self.ready_received || !self.index_ready {
+            return;
+        }
+        self.mode = AppMode::Workspace;
+        self.send_registry_meta();
+        self.send_workspace();
+    }
+
+    fn on_file_cmd(&mut self, req: u32, op: FileOp) {
+        if matches!(self.mode, AppMode::Boot) {
+            self.send_file_result(req, op, None, None, Err(ErrorCode::NOT_READY));
+            return;
+        }
+        match op.clone() {
+            FileOp::Quit { force } => self.on_quit(req, op, force),
+            FileOp::ReloadContent => self.on_reload(req, op),
+            FileOp::ListFiles { kind } => {
+                self.send(MainMsg::FileList {
+                    req,
+                    entries: self.files.listed(kind),
+                });
+                self.send_file_result(req, op, None, None, Ok(()));
+            }
+            FileOp::New {
+                kind,
+                map,
+                load_level,
+                start_of_day,
+            } => self.on_new(req, op, kind, map, load_level, start_of_day),
+            FileOp::Open { file } => self.on_open(req, op, file),
+            FileOp::Activate { doc } => self.on_activate(req, op, doc),
+            FileOp::Close { doc, save } => self.on_close(req, op, doc, save),
+            FileOp::Save { doc } => self.on_save(req, op, doc),
+            FileOp::SaveAs { doc, name } => self.on_save_as(req, op, doc, &name),
+            FileOp::DeleteFile { file } => self.on_delete(req, op, file),
+            FileOp::RenameFile { file, name } => self.on_rename(req, op, file, &name),
+        }
+    }
+
+    fn on_quit(&mut self, req: u32, op: FileOp, force: bool) {
+        if !force && self.workspace.any_dirty() {
+            self.send_file_result(req, op, None, None, Err(ErrorCode::DIRTY_DOCUMENTS));
+            return;
+        }
+        self.workspace = Workspace::new();
+        self.want_exit = true;
+    }
+
+    fn on_reload(&mut self, req: u32, op: FileOp) {
+        if !self.workspace.is_empty() {
+            self.send_file_result(req, op, None, None, Err(ErrorCode::DOCUMENTS_OPEN));
+            return;
+        }
+        match self.load_and_validate() {
+            Ok(registry) => {
+                self.registry = Some(registry);
+                self.send_registry_meta();
+                self.send_file_result(req, op, None, None, Ok(()));
+            }
+            Err(error) => self.send_fatal(error),
+        }
+    }
+
+    fn on_new(
+        &mut self,
+        req: u32,
+        op: FileOp,
+        kind: FileKind,
+        map: Id<MapPreset>,
+        load_level: f64,
+        start_of_day: f64,
+    ) {
+        if kind != FileKind::Save {
+            self.send_file_result(req, op, None, None, Err(ErrorCode::EDITOR_UNAVAILABLE));
+            return;
+        }
+        if !(0.5..=2.0).contains(&load_level) || !(0.0..=86400.0).contains(&start_of_day) {
+            self.send_file_result(req, op, None, None, Err(ErrorCode::INVALID_NEW_FILE_PARAM));
+            return;
+        }
+        let registry = match self.registry.as_ref() {
+            Some(registry) => registry,
+            None => {
+                self.send_file_result(req, op, None, None, Err(ErrorCode::NOT_READY));
+                return;
+            }
+        };
+        if registry.map_preset(map).is_none() {
+            self.send_file_result(req, op, None, None, Err(ErrorCode::UNKNOWN_MAP_PRESET));
+            return;
+        }
+        let doc_id = self.workspace.alloc_id();
+        let seed = session_seed(doc_id);
+        let run = crate::game::RunState {
+            load_level: load_level as f32,
+            start_of_day,
+            ..crate::game::RunState::default()
+        };
+        let request = (req, op.clone());
+        let job = match LoadingJob::new_file(
+            map,
+            seed,
+            self.config.default_sim.clone(),
+            run,
+            Some(request),
+            registry,
+        ) {
+            Ok(job) => job,
+            Err(code) => {
+                self.send_file_result(req, op, None, None, Err(code));
+                return;
+            }
+        };
+        self.settings.last_map = Some(map);
+        self.settings_dirty = true;
+        self.workspace.insert(Document {
+            id: doc_id,
+            kind,
+            editor: EditorKind::Game,
+            title: format!("未命名-{}", doc_id.0 + 1),
+            file: None,
+            state: DocState::Loading,
+            dirty_epoch: 0,
+            saved_epoch: 0,
+            ui_blob: Vec::new(),
+            body: DocBody::Loading { job },
+        });
+        self.workspace.activate(doc_id);
+        self.send_workspace();
+        self.send(MainMsg::SessionState {
+            doc: doc_id,
+            state: DocState::Loading,
+        });
+    }
+
+    fn on_open(&mut self, req: u32, op: FileOp, file: FileId) {
+        if self.files.get(file).is_none() {
+            self.send_file_result(req, op, None, None, Err(ErrorCode::FILE_NOT_FOUND));
+            return;
+        }
+        // Opening a file needs the binary save decoder; until it lands the
+        // request is rejected instead of creating a half-built tab.
+        self.send_file_result(req, op, None, Some(file), Err(ErrorCode::BAD_REQUEST));
+    }
+
+    fn on_activate(&mut self, req: u32, op: FileOp, doc: DocId) {
+        if !self.workspace.activate(doc) {
+            self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC));
+            return;
+        }
+        self.send_workspace();
+        self.send_file_result(req, op, Some(doc), None, Ok(()));
+    }
+
+    fn on_close(&mut self, req: u32, op: FileOp, doc: DocId, save: bool) {
+        let (bound, loaded) = match self.workspace.get(doc) {
+            Some(document) => (document.file, document.body.is_loaded()),
+            None => {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC));
+                return;
+            }
+        };
+        // Closing a loading document cancels its construction; the request that
+        // created it still gets its single result.
+        let cancelled = self
+            .workspace
+            .get(doc)
+            .and_then(|document| document.body.job())
+            .and_then(|job| job.request.clone());
+        if save {
+            if !loaded {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION));
+                return;
+            }
+            match bound {
+                None => {
+                    self.send_file_result(
+                        req,
+                        op,
+                        Some(doc),
+                        None,
+                        Err(ErrorCode::UNTITLED_DOCUMENT),
+                    );
+                    return;
+                }
+                Some(file) => {
+                    // Saving needs the binary save encoder (save milestone).
+                    self.send_file_result(
+                        req,
+                        op,
+                        Some(doc),
+                        Some(file),
+                        Err(ErrorCode::BAD_REQUEST),
+                    );
+                    return;
+                }
+            }
+        }
+        self.workspace.remove(doc);
+        self.send_workspace();
+        if let Some((cancelled_req, cancelled_op)) = cancelled {
+            self.send_file_result(cancelled_req, cancelled_op, Some(doc), None, Ok(()));
+        }
+        self.send_file_result(req, op, Some(doc), None, Ok(()));
+    }
+
+    fn on_save(&mut self, req: u32, op: FileOp, doc: DocId) {
+        match self.workspace.get(doc) {
+            None => self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC)),
+            Some(document) if !document.body.is_loaded() => {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION))
+            }
+            Some(document) if document.file.is_none() => {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNTITLED_DOCUMENT))
+            }
+            Some(document) => self.send_file_result(
+                req,
+                op,
+                Some(doc),
+                document.file,
+                Err(ErrorCode::BAD_REQUEST),
+            ),
+        }
+    }
+
+    fn on_save_as(&mut self, req: u32, op: FileOp, doc: DocId, name: &str) {
+        match self.workspace.get(doc) {
+            None => self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC)),
+            Some(document) if !document.body.is_loaded() => {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION))
+            }
+            Some(_) => match file::validate_name(name) {
+                Err(code) => self.send_file_result(req, op, Some(doc), None, Err(code)),
+                Ok(()) if self.files.name_taken(name, None) => {
+                    self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::FILE_NAME_TAKEN))
+                }
+                Ok(()) => {
+                    self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::BAD_REQUEST))
+                }
+            },
+        }
+    }
+
+    fn on_delete(&mut self, req: u32, op: FileOp, file: FileId) {
+        if self.files.remove(file).is_none() {
+            self.send_file_result(req, op, None, Some(file), Err(ErrorCode::FILE_NOT_FOUND));
+            return;
+        }
+        self.settings.forget(file);
+        self.settings_dirty = true;
+        self.files_dirty = true;
+        self.send_file_result(req, op, None, Some(file), Ok(()));
+    }
+
+    fn on_rename(&mut self, req: u32, op: FileOp, file: FileId, name: &str) {
+        if let Err(code) = file::validate_name(name) {
+            self.send_file_result(req, op, None, Some(file), Err(code));
+            return;
+        }
+        if self.files.get(file).is_none() {
+            self.send_file_result(req, op, None, Some(file), Err(ErrorCode::FILE_NOT_FOUND));
+            return;
+        }
+        if self.files.name_taken(name, Some(file)) {
+            self.send_file_result(req, op, None, Some(file), Err(ErrorCode::FILE_NAME_TAKEN));
+            return;
+        }
+        let mut entry = match self.files.get(file).cloned() {
+            Some(entry) => entry,
+            None => return,
+        };
+        entry.name = name.to_owned();
+        self.files.upsert(entry);
+        self.files_dirty = true;
+        self.send_file_result(req, op, None, Some(file), Ok(()));
+    }
+
+    fn on_terrain_request(
+        &mut self,
+        doc: DocId,
+        req: u32,
+        focus: ChunkKey,
+        visible: Vec<ChunkKey>,
+    ) {
+        let (seed, spec, edits) = match self.workspace.get(doc).and_then(|d| d.session()) {
+            Some(session) => (
+                session.world.model.seed,
+                session.world.model.map.map.clone(),
+                session.world.model.map.edits.clone(),
+            ),
+            None => return,
+        };
+        let mut keys = visible;
+        if !keys.contains(&focus) {
+            keys.push(focus);
+        }
+        keys.sort_by_key(|key| (key.cy, key.cx));
+        keys.dedup();
+        let chunks: Vec<_> = {
+            let registry = match self.registry.as_ref() {
+                Some(registry) => registry,
+                None => return,
+            };
+            keys.into_iter()
+                .map(|key| {
+                    let mut terrain = ccineud_common::registry::mapgen::generate_chunk(
+                        &spec, seed, key, registry,
+                    );
+                    if let Some(edit) = edits.get(&key) {
+                        for (index, tile) in edit.tiles.iter() {
+                            terrain.tiles.set(*index, *tile);
+                        }
+                    }
+                    (key, terrain)
+                })
+                .collect()
+        };
+        for (chunk, terrain) in chunks {
+            self.send(MainMsg::Terrain {
+                doc,
+                req,
+                chunk,
+                cells: terrain.cells(),
+            });
+        }
+    }
+
+    fn on_resync(&mut self, doc: DocId) {
+        let message = match self.workspace.get(doc).and_then(|d| d.session()) {
+            Some(session) => world_full(doc, &session.world.model),
+            None => return,
+        };
+        self.send(message);
+    }
+
+    // ---- loading ----
+
+    fn advance_loading(&mut self) {
+        let ids = self.workspace.ids();
+        for doc in ids {
+            let step = {
+                let registry = match self.registry.as_ref() {
+                    Some(registry) => registry,
+                    None => return,
+                };
+                let next_obj = self.ids;
+                self.workspace
+                    .get_mut(doc)
+                    .and_then(|document| document.body.job_mut())
+                    .map(|job| job.step(registry, next_obj))
+            };
+            let step = match step {
+                Some(step) => step,
+                None => continue,
+            };
+            // Every phase that allocated objects advances the process-wide
+            // high-water mark before the next document takes ids.
+            if let Some(high_water) = self
+                .workspace
+                .get(doc)
+                .and_then(|document| document.body.job())
+                .and_then(|job| job.high_water())
+            {
+                self.ids = self.ids.max(high_water);
+            }
+            match step {
+                LoadingStep::Working => {
+                    if let Some(document) = self.workspace.get(doc) {
+                        if let Some(job) = document.body.job() {
+                            self.send(MainMsg::Busy {
+                                doc,
+                                phase: job.phase,
+                                progress: job.progress,
+                            });
+                        }
+                    }
+                }
+                LoadingStep::Done(world) => self.finish_loading(doc, *world),
+                LoadingStep::Failed(code) => self.fail_loading(doc, code),
+            }
+        }
+    }
+
+    fn finish_loading(&mut self, doc: DocId, world: GameWorld) {
+        let registry = match self.registry.as_ref() {
+            Some(registry) => registry.clone(),
+            None => return,
+        };
+        let (request, ui_blob) = match self.workspace.get(doc) {
+            Some(document) => (
+                document.body.job().and_then(|job| job.request.clone()),
+                document.ui_blob.clone(),
+            ),
+            None => return,
+        };
+        self.ids = self.ids.max(world.model.next_obj);
+        let session = GameSession::new(world, registry);
+        let state = session.world.doc_state();
+        let message = world_full(doc, &session.world.model);
+        let status = sim_status(doc, &session.world);
+        let ui_blob = if ui_blob.is_empty() {
+            session.world.ui_blob.clone()
+        } else {
+            ui_blob
+        };
+        let document = match self.workspace.get_mut(doc) {
+            Some(document) => document,
+            None => return,
+        };
+        document.state = state;
+        document.ui_blob = ui_blob;
+        document.body = DocBody::Loaded { session };
+        self.send(message);
+        self.send(MainMsg::SessionState { doc, state });
+        self.send(status);
+        if let Some((req, op)) = request {
+            self.send_file_result(req, op, Some(doc), None, Ok(()));
+        }
+        self.send_workspace();
+    }
+
+    fn fail_loading(&mut self, doc: DocId, code: ErrorCode) {
+        let request = self
+            .workspace
+            .get(doc)
+            .and_then(|document| document.body.job())
+            .and_then(|job| job.request.clone());
+        self.workspace.remove(doc);
+        if let Some((req, op)) = request {
+            self.send_file_result(req, op, Some(doc), None, Err(code));
+        }
+        self.send_workspace();
+    }
+}
+
+impl MainHandler for Game {
+    fn step(&mut self, ctx: &mut MainCtx<'_>) -> Flow {
+        if !self.started {
+            self.started = true;
+            self.submit(ctx.storage, Request::ReadFiles);
+            self.submit(ctx.storage, Request::ReadSettings);
+        }
+        if !self.welcome_sent {
+            self.welcome_sent = true;
+            let build = self.build;
+            self.send(MainMsg::Welcome {
+                proto: build.proto,
+                session: build.session,
+                build: build.build,
+            });
+        }
+        self.ingest(ctx.messages);
+        if self.settings_dirty {
+            self.settings_dirty = false;
+            self.submit(ctx.storage, Request::WriteSettings);
+        }
+        if self.files_dirty {
+            self.files_dirty = false;
+            self.submit(ctx.storage, Request::WriteFiles);
+        }
+        self.handle_storage_events(ctx.storage_events);
+        self.advance_loading();
+        self.flush(ctx.outbox);
+        if self.want_exit {
+            Flow::Exit
+        } else {
+            Flow::Continue
+        }
+    }
+}
+
+/// A deterministic seed for a new world; the document id is the only input.
+fn session_seed(doc: DocId) -> u64 {
+    let mut z = doc.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn world_full(doc: DocId, model: &WorldModel) -> MainMsg {
+    let mut elements = Vec::new();
+    for (handle, element) in model.elements() {
+        let _ = handle;
+        elements.push(proto::ElementWire {
+            def: element.def,
+            preset: element.preset,
+            name: element.name.clone(),
+            dims: element.dims.clone(),
+            diagram: element.placement.diagram,
+            map: element.placement.map,
+            params: element.params.clone(),
+            states: element.states.clone(),
+            ports: element
+                .ports
+                .iter()
+                .filter_map(|pin| model.pin_id(*pin))
+                .collect(),
+            taps: element
+                .taps
+                .iter()
+                .filter_map(|pin| model.pin_id(*pin))
+                .collect(),
+            route_ports: element
+                .route_ports
+                .iter()
+                .map(|port| RoutePortWire {
+                    pos: port.pos,
+                    height: port.height,
+                })
+                .collect(),
+            group: element.group,
+            bundle: element.bundle.and_then(|b| model.bundle_id(b)),
+        });
+    }
+    let mut lines = Vec::new();
+    for (_, line) in model.lines() {
+        let (a, b) = match (model.pin_id(line.a), model.pin_id(line.b)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => continue,
+        };
+        let mut route = Vec::with_capacity(line.route.len());
+        let mut ok = true;
+        for node in &line.route {
+            match node {
+                crate::model::RouteNode::Waypoint(pos) => {
+                    route.push(RouteNodeWire::Waypoint(*pos));
+                }
+                crate::model::RouteNode::Tower { tower, route_port } => {
+                    match model.element_id(*tower) {
+                        Some(tower) => route.push(RouteNodeWire::Tower {
+                            tower,
+                            route_port: *route_port,
+                        }),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        lines.push(proto::LineWire {
+            def: line.def,
+            name: line.name.clone(),
+            a,
+            b,
+            conductor: line.conductor,
+            route,
+            params: line.params.clone(),
+            bundle: line.bundle.and_then(|b| model.bundle_id(b)),
+            length_km: line.length_km as f32,
+        });
+    }
+    let mut props = Vec::new();
+    for (_, prop) in model.props() {
+        props.push(proto::PropWire {
+            def: prop.def,
+            name: prop.name.clone(),
+            map: prop.placement,
+            params: prop.params.clone(),
+        });
+    }
+    let mut pins = Vec::new();
+    for (_, pin) in model.pins() {
+        let owner = match model.element_id(pin.owner) {
+            Some(owner) => owner,
+            None => continue,
+        };
+        pins.push(proto::PinWire {
+            owner,
+            at: match pin.at {
+                crate::model::PortRef::Port(index) => PortRefWire::Port(index),
+                crate::model::PortRef::TapNet(index) => PortRefWire::TapNet(index),
+            },
+            frame: pin.frame,
+            map: pin.map,
+            label: pin.label.clone(),
+        });
+    }
+    let mut bundles = Vec::new();
+    for (_, bundle) in model.bundles() {
+        let mut members = Vec::with_capacity(bundle.members.len());
+        let mut ok = true;
+        for member in &bundle.members {
+            let obj = match member {
+                crate::model::BundleMember::Element(handle) => {
+                    model.element_id(*handle).map(|obj| ObjRef {
+                        kind: ObjKind::Element,
+                        obj,
+                    })
+                }
+                crate::model::BundleMember::Line(handle) => {
+                    model.line_id(*handle).map(|obj| ObjRef {
+                        kind: ObjKind::Line,
+                        obj,
+                    })
+                }
+                crate::model::BundleMember::Pin(handle) => {
+                    model.pin_id(*handle).map(|obj| ObjRef {
+                        kind: ObjKind::Pin,
+                        obj,
+                    })
+                }
+            };
+            match obj {
+                Some(obj) => members.push(obj),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        bundles.push(proto::BundleWire {
+            label: bundle.label.clone(),
+            expanded: bundle.expanded,
+            members,
+        });
+    }
+    MainMsg::WorldFull {
+        doc,
+        world_version: model.version,
+        seed: model.seed,
+        map: model.map.map.clone(),
+        edit_epoch: model.map.edit_epoch,
+        chunk_edits: Vec::new(),
+        elements,
+        lines,
+        props,
+        pins,
+        bundles,
+    }
+}
+
+fn sim_status(doc: DocId, world: &GameWorld) -> MainMsg {
+    let solver = match world.run.solver {
+        SolverState::Ok => SolverView::Ok,
+        SolverState::Failed => SolverView::Failed {
+            diag: proto::DiagItem {
+                severity: proto::Severity::Error,
+                code: ErrorCode::SOLVER_FAILED.0,
+                subjects: Vec::new(),
+                params: Vec::new(),
+            },
+        },
+        SolverState::CoreInvalid => SolverView::CoreInvalid {
+            diag: proto::DiagItem {
+                severity: proto::Severity::Error,
+                code: ErrorCode::CORE_INVALID.0,
+                subjects: Vec::new(),
+                params: Vec::new(),
+            },
+        },
+    };
+    MainMsg::SimStatus {
+        doc,
+        speed: world.run.speed,
+        paused: world.run.paused,
+        achieved_speed: world.run.achieved_speed,
+        sim_time: world.run.sim_time,
+        solver,
+        latency: proto::LatencyStats {
+            ticks: 0,
+            msg_in: 0,
+            msg_out: 0,
+            sim_ms: 0.0,
+            tick_ms: 0.0,
+        },
+    }
+}

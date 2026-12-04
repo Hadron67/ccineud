@@ -873,43 +873,96 @@ fn grounding_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
     }
 }
 
-/// A two-winding transformer, one mutual network per phase.
+/// A two-winding Dyn11 transformer.
+///
+/// The connection is expressed inside the build plan, not by the engine: the
+/// high-voltage side is a delta (winding `k` spans phase nets `k` and `k+1`),
+/// the low-voltage side is a wye (winding `k` returns to the shared neutral
+/// net) and the neutral is grounded through a `Resistor` from the neutral net
+/// to the global grounding net (1e-3 ohm solid, 1e12 ohm ungrounded). Each
+/// phase is one two-port `MutualNetwork`: port 0 is the low-voltage winding
+/// (`lv_k` ↔ neutral), port 1 the high-voltage winding (`hv_k` ↔ `hv_k+1`).
 fn transformer_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
     let phases = 3usize;
+    // Nets in binding order: HV phases, LV phases, neutral, grounding node.
     let mut nets = Vec::new();
-    let mut prims = Vec::new();
+    let mut hv = Vec::with_capacity(phases);
     for _ in 0..phases {
-        let a = nets.len() as u16;
+        hv.push(nets.len() as u16);
         nets.push(NetDef::Internal { conns: Vec::new() });
-        let c = nets.len() as u16;
+    }
+    let mut lv = Vec::with_capacity(phases);
+    for _ in 0..phases {
+        lv.push(nets.len() as u16);
         nets.push(NetDef::Internal { conns: Vec::new() });
-        let l1 = Expr::Param(Id::new(2)).mul(Expr::lit(0.02));
-        let l2 = Expr::Param(Id::new(2)).mul(Expr::lit(0.02));
-        let m = Expr::Param(Id::new(2)).mul(Expr::lit(0.018));
-        prims.push(PrimDef::MutualNetwork {
-            r: vec![Expr::lit(0.2), Expr::lit(0.001)],
-            l0: Expr::lit(1.0),
-            l0_mat: MatSpec::Symmetric(vec![l1, m, l2]),
-            ports: vec![a, c],
-        });
     }
     let neutral = nets.len() as u16;
     nets.push(NetDef::Internal { conns: Vec::new() });
+    let ground = nets.len() as u16;
+    nets.push(NetDef::WorldGround);
+
+    // Per-unit base on the low-voltage side. `a` is the HV/LV voltage ratio, so
+    // in the ideal limit the HV port voltage is `a` times the LV port voltage
+    // and `L = [[Lk + Lm, a Lm], [a Lm, a^2 (Lk + Lm)]]`.
+    let u1 = Expr::Param(Id::new(0));
+    let u2 = Expr::Param(Id::new(1));
+    let uk = Expr::Param(Id::new(2));
+    let s_mva = Expr::Param(Id::new(3));
+    let turns = u1.div(u2.clone());
+    let z_base = u2.clone().mul(u2).div(s_mva);
+    let l_base = z_base.clone().div(Expr::lit(std::f64::consts::TAU * 50.0));
+    let l_leak = uk.clone().mul(Expr::lit(0.5)).mul(l_base.clone());
+    let l_mag = Expr::lit(200.0).mul(l_base);
+    let l_lv = l_leak.add(l_mag.clone());
+    let l_hv = turns.clone().mul(turns.clone()).mul(l_lv.clone());
+    let l_mutual = turns.clone().mul(l_mag);
+    let r_lv = Expr::lit(0.05).mul(uk).mul(z_base);
+    let r_hv = turns.clone().mul(turns).mul(r_lv.clone());
+
+    let mut prims = Vec::with_capacity(phases + 1);
+    for phase in 0..phases {
+        let hv_from = hv[phase];
+        let hv_to = hv[(phase + 1) % phases];
+        prims.push(PrimDef::MutualNetwork {
+            r: vec![r_lv.clone(), r_hv.clone()],
+            l0: Expr::lit(1.0),
+            l0_mat: MatSpec::Symmetric(vec![
+                l_lv.clone(),
+                l_mutual.clone(),
+                l_hv.clone(),
+            ]),
+            // Two ports: LV winding (in, return) then HV delta winding (in, return).
+            ports: vec![lv[phase], neutral, hv_from, hv_to],
+        });
+    }
+    prims.push(PrimDef::Resistor {
+        r: Expr::Param(Id::new(4)),
+        a: neutral,
+        b: ground,
+    });
+
     let ports: Vec<PortDef> = (0..phases * 2 + 1)
         .map(|i| PortDef {
             name_key: L10nKey::new(&format!("port.transformer.{}", i)),
         })
         .collect();
-    let mut port_binds: Vec<PortBind> = (0..phases * 2)
+    let mut port_binds: Vec<PortBind> = (0..phases)
         .map(|i| PortBind {
             port: i as u16,
-            net: i as u16,
+            net: hv[i],
         })
         .collect();
+    for (i, net) in lv.iter().enumerate() {
+        port_binds.push(PortBind {
+            port: (phases + i) as u16,
+            net: *net,
+        });
+    }
     port_binds.push(PortBind {
         port: (phases * 2) as u16,
         net: neutral,
     });
+
     let mut visuals = array_visuals(
         symbol,
         phases * 2 + 1,
@@ -918,8 +971,8 @@ fn transformer_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
     );
     visuals.map_ports = (0..phases * 2 + 1)
         .map(|i| MapPortMark {
-            x: Expr::lit(-4.0 + (i % 2) as f64 * 8.0),
-            y: Expr::lit(-4.0 + (i / 2) as f64 * 4.0),
+            x: Expr::lit(-4.0 + (i % 4) as f64 * 2.6),
+            y: Expr::lit(-4.0 + (i / 4) as f64 * 8.0),
             z: Expr::lit(6.0),
         })
         .collect();
@@ -933,8 +986,10 @@ fn transformer_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
             Dims::new(vec![3]),
             vec![
                 ParamValue::Real(10.0),
-                ParamValue::Real(220.0),
+                ParamValue::Real(0.4),
                 ParamValue::Real(0.06),
+                ParamValue::Real(0.4),
+                ParamValue::Real(1.0e-3),
             ],
             vec![],
         )],
@@ -946,6 +1001,14 @@ fn transformer_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
             param("param.u1_kv", ParamType::Real, None, 0.4, 1200.0),
             param("param.u2_kv", ParamType::Real, None, 0.4, 1200.0),
             param("param.uk", ParamType::Real, None, 0.001, 0.5),
+            param("param.s_mva", ParamType::Real, None, 0.001, 2000.0),
+            param(
+                "param.neutral_ground_ohm",
+                ParamType::Real,
+                None,
+                1.0e-3,
+                1.0e12,
+            ),
         ],
         states: Vec::new(),
         build: BuildSpec {
@@ -972,21 +1035,25 @@ fn transformer_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
 /// A residential load: one current source per phase plus an injection behavior.
 fn load_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
     let phases = 3usize;
-    let mut nets = Vec::new();
+    // One net per phase plus the shared neutral: the three current sources
+    // return to the same neutral net, which is what the four-wire service
+    // connects to. Extra neutral nets would be floating nodes.
+    let mut nets: Vec<NetDef> = (0..phases)
+        .map(|_| NetDef::Internal { conns: Vec::new() })
+        .collect();
+    let neutral_net = nets.len() as u16;
+    nets.push(NetDef::Internal { conns: Vec::new() });
     let mut prims = Vec::new();
     let mut behaviors = Vec::new();
-    for _ in 0..phases {
-        let phase = nets.len() as u16;
-        nets.push(NetDef::Internal { conns: Vec::new() });
-        let neutral = nets.len() as u16;
-        nets.push(NetDef::Internal { conns: Vec::new() });
+    for phase in 0..phases {
+        let phase = phase as u16;
         let prim = prims.len() as u16;
         prims.push(PrimDef::Source {
             form: SourceForm::Current,
             dc: None,
             ac: Some(Waveform::Const(0.0)),
             a: phase,
-            b: neutral,
+            b: neutral_net,
         });
         behaviors.push(Behavior::Injection {
             prim,
@@ -998,7 +1065,6 @@ fn load_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
                 .mul(Expr::lit(1000.0)),
         });
     }
-    let neutral_net = 1u16;
     let mut ports: Vec<PortDef> = Vec::new();
     let mut port_binds: Vec<PortBind> = Vec::new();
     for phase in 0..phases {
@@ -1007,7 +1073,7 @@ fn load_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
         });
         port_binds.push(PortBind {
             port: (phase * 2) as u16,
-            net: (phase * 2) as u16,
+            net: phase as u16,
         });
         ports.push(PortDef {
             name_key: L10nKey::new(&format!("port.load.neutral{}", phase)),
@@ -1377,8 +1443,10 @@ fn example_fixture(
         dims: Dims::new(vec![3]),
         params: ParamSet::from_values(vec![
             ParamValue::Real(10.0),
-            ParamValue::Real(220.0),
+            ParamValue::Real(0.4),
             ParamValue::Real(0.06),
+            ParamValue::Real(0.4),
+            ParamValue::Real(1.0e-3),
         ]),
         states: StateSet::default(),
         map: (TileRect::new(14, 0, 3, 2), 0),
@@ -1427,11 +1495,40 @@ fn example_fixture(
         route: Vec::new(),
         params: ParamSet::default(),
     };
-    ops.push(SceneOp::Connect(connect((SceneLocalId(2), 0), (SceneLocalId(1), 0))));
-    ops.push(SceneOp::Connect(connect((SceneLocalId(1), 0), (SceneLocalId(3), 0))));
-    ops.push(SceneOp::Connect(connect((SceneLocalId(3), 1), (SceneLocalId(4), 0))));
-    ops.push(SceneOp::Connect(connect((SceneLocalId(4), 1), (SceneLocalId(5), 0))));
-    ops.push(SceneOp::Connect(connect((SceneLocalId(1), 0), (SceneLocalId(6), 0))));
+    // Three phases: generator → bus → breaker → transformer HV delta, then the
+    // transformer LV wye → load phases, with the neutral and the ground tied.
+    for phase in 0..3u16 {
+        ops.push(SceneOp::Connect(connect(
+            (SceneLocalId(2), phase),
+            (SceneLocalId(1), phase),
+        )));
+        ops.push(SceneOp::Connect(connect(
+            (SceneLocalId(1), phase),
+            (SceneLocalId(3), phase * 2),
+        )));
+        ops.push(SceneOp::Connect(connect(
+            (SceneLocalId(3), phase * 2 + 1),
+            (SceneLocalId(4), phase),
+        )));
+        ops.push(SceneOp::Connect(connect(
+            (SceneLocalId(4), 3 + phase),
+            (SceneLocalId(5), phase * 2),
+        )));
+    }
+    // Transformer neutral (port 6) → load neutral, and the grounding grid on
+    // the bus and the generator neutral.
+    ops.push(SceneOp::Connect(connect(
+        (SceneLocalId(4), 6),
+        (SceneLocalId(5), 1),
+    )));
+    ops.push(SceneOp::Connect(connect(
+        (SceneLocalId(1), 0),
+        (SceneLocalId(6), 0),
+    )));
+    ops.push(SceneOp::Connect(connect(
+        (SceneLocalId(2), 3),
+        (SceneLocalId(6), 0),
+    )));
     ops
 }
 
@@ -1570,5 +1667,104 @@ mod tests {
         };
         assert_eq!(keys, sorted);
         keys.clear();
+    }
+
+    #[test]
+    fn transformer_expresses_delta_wye_and_neutral() {
+        let r = build();
+        let def = r
+            .element_def_by_key(&Key::new("element.transformer2w"))
+            .expect("transformer");
+        assert_eq!(def.ports.len(), 7, "3 HV + 3 LV + neutral ports");
+        assert_eq!(def.ports.len(), def.build.port_binds.len());
+
+        let hv: Vec<u16> = (0..3)
+            .map(|port| {
+                def.build
+                    .port_binds
+                    .iter()
+                    .find(|b| b.port == port)
+                    .expect("HV port")
+                    .net
+            })
+            .collect();
+        let lv: Vec<u16> = (3..6)
+            .map(|port| {
+                def.build
+                    .port_binds
+                    .iter()
+                    .find(|b| b.port == port)
+                    .expect("LV port")
+                    .net
+            })
+            .collect();
+        let neutral = def
+            .build
+            .port_binds
+            .iter()
+            .find(|b| b.port == 6)
+            .expect("neutral port")
+            .net;
+        assert!(matches!(
+            def.build.nets[neutral as usize],
+            NetDef::Internal { .. }
+        ));
+
+        // Three two-port windings: LV wye (phase -> neutral) and HV delta
+        // (phase k -> phase k+1), with a symmetric 2x2 inductance matrix.
+        let windings: Vec<(u16, u16, u16, u16, usize)> = def
+            .build
+            .prims
+            .iter()
+            .filter_map(|prim| match prim {
+                PrimDef::MutualNetwork {
+                    ports, l0_mat, r, ..
+                } => match l0_mat {
+                    MatSpec::Symmetric(entries) => {
+                        assert_eq!(r.len(), 2);
+                        Some((ports[0], ports[1], ports[2], ports[3], entries.len()))
+                    }
+                    MatSpec::Explicit(entries) => {
+                        assert_eq!(entries.len(), 4);
+                        Some((ports[0], ports[1], ports[2], ports[3], 4))
+                    }
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(windings.len(), 3);
+        for (phase, winding) in windings.iter().enumerate() {
+            assert_eq!(winding.0, lv[phase], "LV winding starts on its phase net");
+            assert_eq!(winding.1, neutral, "LV winding returns to the neutral");
+            assert_eq!(winding.2, hv[phase], "HV winding starts on its phase net");
+            assert_eq!(
+                winding.3,
+                hv[(phase + 1) % 3],
+                "HV windings are closed in a delta"
+            );
+            assert_eq!(winding.4, 3, "2x2 symmetric inductance matrix");
+        }
+
+        // The neutral is grounded through one resistor to the grounding node.
+        let neutral_ground = def
+            .build
+            .prims
+            .iter()
+            .find_map(|prim| match prim {
+                PrimDef::Resistor { a, b, .. } => Some((*a, *b)),
+                _ => None,
+            })
+            .expect("neutral grounding resistor");
+        assert_eq!(neutral_ground.0, neutral);
+        assert!(matches!(
+            def.build.nets[neutral_ground.1 as usize],
+            NetDef::WorldGround
+        ));
+
+        // The preset fills every parameter slot (u1, u2, uk, S, R_ground).
+        assert_eq!(def.params.len(), 5);
+        for preset in &def.presets {
+            assert_eq!(preset.params.len(), def.params.len());
+        }
     }
 }

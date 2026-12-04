@@ -1,0 +1,154 @@
+//! `GameWorld`: the state root of one open document.
+//!
+//! A `GameWorld` bundles the world model, the simulator (a core world plus the
+//! assembly that maps model objects to core handles) and the run state. The
+//! terrain cache, alarms, history, statistics and the undo stack join it in
+//! their own milestones; their fields are not invented here before they exist.
+
+use ccineud_common::proto::DocState;
+use ccineud_common::registry::Registry;
+use ccineud_core::config::Config;
+
+use crate::assemble::{assemble_all, AssembleError, Assembly};
+use crate::model::WorldModel;
+
+/// Solver state of one document.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SolverState {
+    /// The last commit and advance succeeded.
+    Ok,
+    /// The last advance failed.
+    Failed,
+    /// The last `finish_edits` was rejected.
+    CoreInvalid,
+}
+
+/// The persistent and clock part of a document's run state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunState {
+    /// Start of day in seconds (`0..86400`), display only.
+    pub start_of_day: f64,
+    /// Simulation seconds since the world was created.
+    pub sim_time: f64,
+    /// Speed: `0/1/10/60/600` simulation steps per wall-clock second.
+    pub speed: u16,
+    /// Paused flag.
+    pub paused: bool,
+    /// Load level multiplier, `0.5..=2.0`.
+    pub load_level: f32,
+    /// Completed objectives.
+    pub objectives: Vec<u16>,
+    /// Wall-clock remainder of less than one simulation step, in seconds.
+    pub wall_acc: f64,
+    /// Simulation seconds completed over the last wall-clock second.
+    pub achieved_speed: f32,
+    /// Solver state.
+    pub solver: SolverState,
+}
+
+impl Default for RunState {
+    fn default() -> RunState {
+        RunState {
+            start_of_day: 6.0 * 3600.0,
+            sim_time: 0.0,
+            speed: 1,
+            paused: false,
+            load_level: 1.0,
+            objectives: Vec::new(),
+            wall_acc: 0.0,
+            achieved_speed: 0.0,
+            solver: SolverState::Ok,
+        }
+    }
+}
+
+/// The simulator of one document: the core world plus the assembly map.
+#[derive(Debug)]
+pub struct Simulator {
+    /// Electrical truth.
+    pub core: ccineud_core::world::World,
+    /// Assembly: plan cache, pin-to-network map, line groups and ownership.
+    pub assembly: Assembly,
+}
+
+impl Simulator {
+    /// Number of core primitives, for the debug summary.
+    pub fn part_count(&self) -> usize {
+        self.assembly
+            .binding
+            .units
+            .iter()
+            .map(|unit| unit.parts.len())
+            .sum()
+    }
+}
+
+/// One document's world.
+#[derive(Debug)]
+pub struct GameWorld {
+    /// World model.
+    pub model: WorldModel,
+    /// Simulator.
+    pub sim: Simulator,
+    /// Run state.
+    pub run: RunState,
+    /// Renderer UI blob (camera, panels, view flags).
+    pub ui_blob: Vec<u8>,
+}
+
+impl GameWorld {
+    /// Builds a world from an already generated model and assembles it.
+    pub fn new(
+        model: WorldModel,
+        registry: &Registry,
+        config: Config,
+        run: RunState,
+    ) -> Result<GameWorld, AssembleError> {
+        let mut core = ccineud_core::world::World::new(config);
+        let assembly = assemble_all(&model, registry, &mut core)?;
+        Ok(GameWorld {
+            model,
+            sim: Simulator { core, assembly },
+            run,
+            ui_blob: Vec::new(),
+        })
+    }
+
+    /// The document state derived from the run state.
+    pub fn doc_state(&self) -> DocState {
+        match self.run.solver {
+            SolverState::CoreInvalid => DocState::CoreInvalid,
+            SolverState::Failed => DocState::Failed,
+            SolverState::Ok => {
+                if self.run.paused {
+                    DocState::Paused
+                } else {
+                    DocState::Running
+                }
+            }
+        }
+    }
+
+    /// The configured speed in simulation steps per second.
+    pub fn steps_per_second(&self) -> u32 {
+        match self.run.speed {
+            0 => 0,
+            1 => 10,
+            10 => 100,
+            60 => 600,
+            600 => 6000,
+            other => u32::from(other) * 10,
+        }
+    }
+}
+
+/// The session configuration template: the core defaults plus the game
+/// defaults for step levels and the reference angular frequency.
+pub fn default_core_config() -> Config {
+    Config {
+        step_levels: vec![0.1, 0.05, 0.025, 0.0125],
+        omega_ref: std::f64::consts::TAU * 50.0,
+        init: Default::default(),
+        ..Config::default()
+    }
+}

@@ -7,22 +7,32 @@
 //!
 //! ## Implementation status
 //!
-//! This pass builds the foundation: ids and arenas, the world model, parameter
-//! and state validation, layout resolution, the expression compiler/evaluator,
-//! build plans, line-group recognition, the registry validator and the
-//! assembler. The document lifecycle (`Game`/`Workspace`/`GameSession`), the
-//! simulator, editing, the file store and the message runtime are the next
-//! milestone; see `progress.md`.
+//! Implemented: ids and arenas, the world model, parameter and state
+//! validation, layout resolution, the expression compiler/evaluator, build
+//! plans, line-group recognition, the registry validator, the assembler, the
+//! composition root (`Game`/`AppMode`/`ContentSource`), the workspace and
+//! document lifecycle, the new-file loading job, the file index and global
+//! settings, and the protocol handshake / file-command routing.
+//!
+//! Still to come (see `progress.md`): editing and the undo stack, the
+//! simulator (clock, advance, injections, scene table, alarms), the binary save
+//! codec (`Open`/`Save`), the terrain cache and the `testkit` harness.
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
 pub mod assemble;
 pub mod error;
+pub mod file;
+pub mod game;
 pub mod id;
+pub mod loading;
 pub mod model;
 pub mod plan;
 pub mod prim;
 pub mod registry;
+pub mod runtime;
+pub mod session;
+pub mod workspace;
 
-pub use error::{BootError, ContentErrorItem, ErrorCode, SaveError};
+pub use error::{BootError, ContentError, ContentErrorItem, ErrorCode, SaveError};

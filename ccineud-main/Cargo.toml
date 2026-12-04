@@ -16,3 +16,6 @@ ccineud-core = { path = "../ccineud-core" }
 ccineud-util = { path = "../ccineud-util" }
 ccineud-common = { path = "../ccineud-common", features = ["content"] }
 ccineud-lib = { path = "../ccineud-lib" }
+
+[dev-dependencies]
+ccineud-lib = { path = "../ccineud-lib", features = ["headless"] }

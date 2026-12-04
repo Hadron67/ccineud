@@ -34,6 +34,32 @@ impl BootError {
     }
 }
 
+/// A content-source failure: the registry could not even be produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentError {
+    /// Human-readable detail.
+    pub detail: String,
+}
+
+impl ContentError {
+    /// Builds a content-source failure.
+    pub fn new(detail: &str) -> ContentError {
+        ContentError {
+            detail: detail.to_owned(),
+        }
+    }
+}
+
+impl From<ContentError> for ContentErrorItem {
+    fn from(error: ContentError) -> ContentErrorItem {
+        ContentErrorItem {
+            rule: ccineud_common::proto::RuleId(0),
+            key: None,
+            detail: error.detail,
+        }
+    }
+}
+
 /// A save failure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveError {

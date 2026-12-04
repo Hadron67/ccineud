@@ -516,7 +516,9 @@ fn pin_node(
     let owner = model.pin(pin).map(|p| p.owner).ok_or(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))?;
     let net = match key {
         NetKey::ElementDefNet { net, .. } => *net,
-        _ => return Err(AssembleError::Code(ErrorCode::FIELD_NOT_SUPPORTED)),
+        // A pin on a grounding/earth net is a line end on the global node.
+        NetKey::Earth => return Ok(NodeId::new(assembly.binding.earth)),
+        NetKey::WorldGround => return Ok(NodeId::new(assembly.binding.ground)),
     };
     for unit in &assembly.binding.units {
         if unit.unit == UnitKey::Element(owner) {
@@ -705,3 +707,133 @@ fn mutual_matrices(group: &LineGroup) -> (Vec<f64>, Mat, Mat) {
 /// Keeps `MatSpec` and `PrimDef` imports meaningful for content-level callers.
 #[allow(dead_code)]
 fn _prims(_: &PrimDef, _: &MatSpec) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ccineud_common::registry::{Dims, Registry, TileRect};
+    use ccineud_core::config::Config;
+
+    fn registry() -> Registry {
+        ccineud_common::content::build()
+    }
+
+    /// Places a single transformer definition instance without pins: assembly
+    /// only needs the plan, the parameters and the placement.
+    fn transformer_model(registry: &Registry) -> (WorldModel, Id<ElementDef>) {
+        let def_id = *registry
+            .by_key
+            .get(&ccineud_common::registry::Key::new("element.transformer2w"))
+            .expect("transformer definition");
+        let def = registry.element_def(def_id).expect("definition");
+        let mut model = WorldModel::new(
+            7,
+            registry.map_spec(registry.map_presets[0].map).cloned().expect("map spec"),
+        );
+        let obj = model.alloc_obj().expect("object id");
+        let element = Element {
+            def: def_id,
+            preset: 0,
+            name: String::new(),
+            dims: Dims::new(vec![3]),
+            placement: crate::model::Placement {
+                diagram: Some((ccineud_common::registry::DiagramPos::new(0, 0), 0)),
+                map: (TileRect::new(0, 0, 3, 2), 0),
+            },
+            params: def.default_params(),
+            states: def.default_states(),
+            ports: Vec::new(),
+            taps: Vec::new(),
+            route_ports: Vec::new(),
+            group: None,
+            bundle: None,
+        };
+        model.insert_element(obj, element);
+        (model, def_id)
+    }
+
+    #[test]
+    fn a_transformer_expands_into_three_windings_and_a_grounding_resistor() {
+        let registry = registry();
+        let (model, _) = transformer_model(&registry);
+        let mut core = World::new(Config::default());
+        let assembly = assemble_all(&model, &registry, &mut core).expect("assembly succeeds");
+
+        // Three two-port windings plus one neutral resistor, and one node per
+        // internal net (three HV phases, three LV phases and the neutral; the
+        // grounding net is global).
+        assert_eq!(core.netlist().element_count(), 4);
+        assert_eq!(core.netlist().node_count(), 2 + 7);
+        assert_eq!(assembly.binding.units.len(), 1);
+        let unit = &assembly.binding.units[0];
+        assert_eq!(unit.nodes.len(), 7);
+        assert_eq!(unit.parts.len(), 4);
+        assert!(matches!(unit.unit, UnitKey::Element(_)));
+
+        let mut windings = 0;
+        let mut resistors = 0;
+        for (key, part) in &unit.parts {
+            assert!(matches!(key, PartKey::Prim { .. }));
+            match core.netlist().elements.get(part.index()) {
+                Some(element) if matches!(element.data, ElementData::MutualNetwork(_)) => {
+                    windings += 1;
+                    assert_eq!(core.netlist().terminal_count(*part), Some(4));
+                }
+                Some(element) if matches!(element.data, ElementData::Resistor { .. }) => {
+                    resistors += 1;
+                }
+                other => panic!("unexpected core element: {other:?}"),
+            }
+        }
+        assert_eq!(windings, 3);
+        assert_eq!(resistors, 1);
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+    use ccineud_common::registry::{mapgen, Key};
+    use ccineud_core::config::Config;
+
+    /// The authored example scene (generator → bus → breaker → Dyn11
+    /// transformer → load, with the grounding grid) assembles into a valid core
+    /// world.
+    #[test]
+    fn the_example_scene_assembles() {
+        let registry = ccineud_common::content::build();
+        let index = registry
+            .map_presets
+            .iter()
+            .position(|preset| preset.key == Key::new("preset.example"))
+            .expect("preset.example") as u32;
+        let preset = Id::new(index);
+        let spec = registry
+            .map_spec(registry.map_presets[index as usize].map)
+            .expect("map spec")
+            .clone();
+        let mut model = WorldModel::new(4, spec);
+        let plan = mapgen::build_startup_scene(preset, 4, &registry);
+        crate::loading::apply_startup_scene(&mut model, &registry, &plan).expect("scene applies");
+        assert_eq!(model.counts().0, 6);
+        assert_eq!(model.counts().1, 15);
+
+        let mut core = ccineud_core::world::World::new(Config::default());
+        let assembly = assemble_all(&model, &registry, &mut core)
+            .unwrap_or_else(|error| panic!("assembly failed: {}", describe(&error)));
+        // 4 line groups of three phases (mutual or resistive) plus the single
+        // lines, the element primitives and the two global nodes.
+        assert!(core.netlist().element_count() >= 20);
+        // Two global nodes plus the internal nets of the bus (3), the
+        // generator (4), the breaker (6), the transformer (7) and the load (4).
+        assert_eq!(core.netlist().node_count(), 2 + 3 + 4 + 6 + 7 + 4);
+        assert!(!assembly.binding.units.is_empty());
+    }
+
+    fn describe(error: &AssembleError) -> String {
+        match error {
+            AssembleError::Code(code) => format!("code {code:?}"),
+            AssembleError::Core(diags) => format!("{diags:?}"),
+        }
+    }
+}

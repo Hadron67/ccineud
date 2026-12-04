@@ -689,9 +689,10 @@ fn try_place_rule(
         }
     }
     let rotate = rule.rotate && (unit_hash(seed, rule_index ^ 0x00f0_0d1e, cx, cy) < 0.25);
-    let rotation: u8 = if rotate { 90 } else { 0 };
+    // Rotation is a quarter-turn count (`0..=3`), never degrees.
+    let rotation: u8 = if rotate { 1 } else { 0 };
     let (fw, fh) = def.place.footprint;
-    let (w, h) = if rotation == 90 {
+    let (w, h) = if rotation % 2 == 1 {
         (i32::from(fh), i32::from(fw))
     } else {
         (i32::from(fw), i32::from(fh))

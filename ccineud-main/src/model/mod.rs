@@ -5,8 +5,10 @@
 //! object-model version. It is plain data plus small deterministic helpers; all
 //! rules live in `edit`, `assemble` and `sim`.
 
+pub mod create;
 pub mod layout;
 pub mod line_groups;
+pub mod params;
 
 use std::collections::BTreeMap;
 
