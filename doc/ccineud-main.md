@@ -56,11 +56,11 @@
 | 内容 | 例子 | 消费者 |
 |:--|:--|:--|
 | 原型 | 母线、断路器、变压器、居民楼、地图物 | main 装配/编辑；render 面板/表单 |
-| 地块类型与地图预设 | 草地、水泥地、街道、河流、江湾、海湾 | main 生成；render 绘制 |
+| 地块类型与场景预设 | 草地、水泥地、街道、河流、江湾·空地、海湾·示例电网 | main 生成；render 绘制 |
 | 符号与地图模型 | 断路器符号、变压器符号、冷却塔三维模型 | render 三角化 |
 | 度量与规则 | 电压偏差、负载率、未取电、无接地 | main 求值；render 格式化 |
 | 数据表 | 线路型号、负荷曲线、电压配色、限额 | 两侧只读 |
-| 预设与开局 | 220 kV 户外断路器、Dyn11 配变、种子电网 | main 构造 |
+| 预设与场景 | 220 kV 户外断路器、Dyn11 配变、江湾·种子电网 | main 构造 |
 
 ### 分层
 
@@ -129,13 +129,13 @@ flowchart TB
 |:--|:--|
 | 游戏实例（组合根） | `Game`：实现 `MainHandler`；持有内容来源、`GameConfig`、编号高水位、协议状态与当前 `GameMode`；不直接持有世界 |
 | 游戏模式 | `GameMode`：`Boot { registry }` / `Menu { registry }` / `Playing { session, slot }` / `Fatal` |
-| 游戏会话 | `GameSession`：一次「开局/读档 → 退出到主菜单」的生命周期；持有世界与注册表 |
+| 游戏会话 | `GameSession`：一次「新建/读档 → 退出到主菜单」的生命周期；持有世界与注册表 |
 | 状态根 | `GameWorld`：`WorldModel` + `TerrainCache`（区块缓存，运行期）+ `Simulator` + `RunState` + 渲染 UI blob；存档只编码 `WorldModel`、`Simulator`、`RunState` 与 UI blob |
 | 只读世界视图 | `GameWorld` 的 getter 族（`game/view`）：世界元素、线路组、绑定表与运行状态的只读入口，测试与 mod API 共用 |
 | 世界模型（内容） | `WorldModel`：地图、元件、线路、地图物、引脚、显示分组与模型版本 |
 | 运行状态（时钟与运行） | `RunState`：仿真时间、流速、暂停、统计、告警、撤销栈；由 `GameWorld` 持有 |
 | 会话仿真配置 | `core::Config`：由 `GameWorld.sim.core` 持有并随 core 存档 blob 保存；产品路径不改，testkit 只注入运行时可调项 |
-| 游戏配置 | `GameConfig`：新会话的配置模板与上次流速/地图等；`last_speed`/`last_map` 从 `settings` 刷新，不进存档；由 `Game` 持有 |
+| 游戏配置 | `GameConfig`：新会话的配置模板与上次流速/场景预设等；`last_speed`/`last_map` 从 `settings` 刷新，不进存档；由 `Game` 持有 |
 | 仿真器 | `Simulator`：持有一份 `core::World`、装配映射与绑定表；由 `GameWorld` 持有 |
 | 注册表 | `Registry`：原型、地块类型、度量、单位、标签、数据表、规则；不可变，带内容哈希；`Menu` 时由 `Game` 持有，`Playing` 时移入 `GameSession` |
 | 原型 | `Proto`：一种元件/线路/地图物的数据定义；`ProtoId` 是它的稠密下标 |
@@ -164,8 +164,9 @@ flowchart TB
 | 地块类型 | `Tile`：地块的表面类型、属性标签与放置闸门（按 `Element`/`Prop` 的标签决定能放什么） |
 | 地块格子 | `TileCell`：`TileId` + 高程 + 外观变体；区块的解码形态 |
 | 区块 | `LoadedChunk`：32 × 32 地块的 `ChunkTerrain` + 缓存元数据；只含地形，不含对象；缓存不进存档 |
-| 区块缓存 | `TerrainCache`：已加载区块、加载队列与淘汰状态；派生自 `(seed, preset, ChunkEdit)`，不进存档 |
-| 地图预设 | `MapPreset`：图层 + 高程层 + 地块规则 + 起始场景 |
+| 区块缓存 | `TerrainCache`：已加载区块、加载队列与淘汰状态；派生自 `(seed, MapSpec, ChunkEdit)`，不进存档 |
+| 地图规格 | `MapSpec`：地形生成器、图层、高程层与地块规则；不可变，可被多个场景预设共享 |
+| 场景预设 | `MapPreset`：完整开局场景 = `MapSpec` + 起始场景；主菜单选择它，没有单独的「开局」维度 |
 | 标签 | `Tag`：字符串键；注册表分配 `TagId`，运行时用 `TagSet` 位集；`Proto.tags` 是放置闸门的输入 |
 | 显示表 | `SceneTable`：给渲染的量表（行 = 对象 × 度量） |
 | 度量 | `Metric`：一条可取值的量定义（单位、小数位、取值来源） |
@@ -191,7 +192,8 @@ struct RoutePort { pos: GeoPos, height: f32 }  // 架空线挂点：相对元件
 struct GroupId(u32)                         // 单线图分组标记：同 id 的元件画一个方框
 struct ConductorType(u16)                   // 线路/电缆型号：注册表数据表的行号
 struct ProtoId(u16)
-struct MapPresetId(u16)                     // 地图预设下标
+struct MapSpecId(u16)                       // 地图规格下标（共享地形）
+struct MapPresetId(u16)                     // 场景预设下标（完整开局）
 struct Dims(Vec<u32>)                       // 按原型的 dims 顺序；导体数、相数等
 struct TileId(u16)                          // 注册表内的地块类型下标
 struct TagId(u16)                           // 注册表内的标签下标
@@ -260,10 +262,10 @@ const CHUNK: i32 = 32;                                  // 32 × 32 地块
 const TILES_PER_CHUNK: u32 = 1024;
 
 struct TileCell { tile: TileId, elevation: u8, variant: u8 }    // 解码形态，4 B
-// Tile 与 TilePlace 是注册表条目（地块类型与放置闸门），见「地块与地图预设」
+// Tile 与 TilePlace 是注册表条目（地块类型与放置闸门），见「地块与场景预设」
 
 struct TileMap {                 // 存档内容；种子在 WorldModel.seed
-    preset: MapPresetId,
+    map: MapSpec,                // 创建时从 MapPreset 解析并拷贝；读档随存档恢复
     edits: BTreeMap<ChunkKey, ChunkEdit>,
     edit_epoch: u64,             // 每次 SetMapEdit 递增；区块缓存据此判断覆盖是否失效
 }
@@ -276,13 +278,13 @@ struct ChunkEditPatch {           // 命令里的增量修改；不进存档
 }
 ```
 
-- **区块只保存地形。** 区块数据（生成结果、缓存、`ChunkEdit`）里没有元件、建筑、线路或地图物：居民楼、厂房、开关、杆塔、树木、围栏都是 `WorldModel` 的 `Element`/`Prop` 对象，始终完全加载，与区块加载/卸载无关。地形生成器不创建世界对象；起始区域的既有设施由开局场景一次性生成为普通对象（见「地块与地图预设」的「起始场景」）。地块类型、区块与 `ChunkEdit` 都不是 `WorldModel` 对象，没有 `ObjId`、不进 `objects`、不参与命令的对象引用。
+- **区块只保存地形。** 区块数据（生成结果、缓存、`ChunkEdit`）里没有元件、建筑、线路或地图物：居民楼、厂房、开关、杆塔、树木、围栏都是 `WorldModel` 的 `Element`/`Prop` 对象，始终完全加载，与区块加载/卸载无关。地形生成器不创建世界对象；起始区域的既有设施由场景预设的起始场景一次性生成为普通对象（见「地块与场景预设」的「起始场景」）。地块类型、区块与 `ChunkEdit` 都不是 `WorldModel` 对象，没有 `ObjId`、不进 `objects`、不参与命令的对象引用。
 - **地块类型在注册表里。** `TileId` 是 `Registry.tiles` 的稠密下标；每种地块有外观、属性标签与放置策略。`Tile.tags` 是地块自身的属性（水面、道路、可建设、保护区……），供地图生成规则与放置谓词引用；`Tile.place` 是**放置闸门**，按 `Element`/`Prop` 原型的标签决定这一块能放什么、不能放什么。
 - **标签是字符串键。** 内容用字符串声明标签（如 `"building"`、`"tower"`、`"water"`），注册表按稳定键排序分配 `TagId`，运行时用 `TagSet` 位集；`TagDef` 带字符串键与本地化键。`Element` 与 `Prop` 的标签来自原型（`Proto.tags`），实例不单独带标签。
 - **放置 = 地块闸门 + 原型谓词。** 放置或移动时，对占地的**每个地块**先求值 `Tile.place`：`deny` 命中即拒绝；`allow = Some(非空)` 时原型标签必须至少命中一个；`None` 不限；`Some(空)` 一律拒绝。通过后再求值原型的 `PlaceRules.predicate`（坡度、高程、占用、邻接等）。`Line` 不做地块闸门；杆塔作为 `Element` 照常校验。
-- **地图生成。** 地形、水系、道路、土地利用由 `(preset, seed, chunk)` 经确定性哈希与图层求值生成：没有系统随机、没有外部资源文件，同一份种子在任何平台生成同一块地。两张起始地图是两份 `MapPreset` 数据，不是手绘数据；生成算法、图层与规则见「地块与地图预设」。
+- **地图生成。** 地形、水系、道路、土地利用由 `(MapSpec, seed, chunk)` 经确定性哈希与图层求值生成：没有系统随机、没有外部资源文件，同一份种子在任何平台生成同一块地。每个场景预设引用一份 `MapSpec`；生成算法、图层与规则见「地块与场景预设」。
 - **区块生命周期由视口驱动。** main 按 render 的 `TerrainRequest.focus`（地图视图相机焦点的块坐标）与可见块列表维护加载集：可见块加一圈余量进入加载队列，按到焦点的距离排序并在每 tick 的地形预算内生成；不再被请求的块在迟滞窗口后卸载。加载/卸载只影响地形缓存，不影响模型、仿真与存档。
-- **玩家改动是稀疏覆盖。** 铺地只记 `ChunkEdit.tiles` 的「块内下标 → 覆盖类型」，覆盖在生成结果上。首版只允许覆盖地块类型；高程与变体编辑留作扩展。存档只需要种子、预设与覆盖，不需要整块地图或区块缓存；拆房/拆建筑走普通的 `Remove`，因为它们是对象。
+- **玩家改动是稀疏覆盖。** 铺地只记 `ChunkEdit.tiles` 的「块内下标 → 覆盖类型」，覆盖在生成结果上。首版只允许覆盖地块类型；高程与变体编辑留作扩展。存档只需要种子、`MapSpec` 与覆盖，不需要整块地图或区块缓存；拆房/拆建筑走普通的 `Remove`，因为它们是对象。
 
 #### 区块存储（`PackedIntArray` + 调色板）
 
@@ -318,7 +320,7 @@ struct ChunkTerrain {
 ```rust
 struct TerrainCache {                  // GameWorld 的运行期缓存；不进存档
     seed: u64,                                 // 缓存对应的世界种子
-    preset: MapPresetId,                       // 缓存对应的地图预设
+    map_hash: u64,                             // 缓存对应的 MapSpec 规范化哈希
     loaded: BTreeMap<ChunkKey, LoadedChunk>,   // 按 key 升序，便于稳定遍历
     pending: VecDeque<ChunkKey>,               // 待生成队列，按到焦点的距离排序
     focus: ChunkKey,                           // 最近一次 TerrainRequest 的视口中心
@@ -334,24 +336,29 @@ struct LoadedChunk {
 }
 ```
 
+`map_hash` 是 `MapSpec` 的规范化哈希，只用于缓存失效，不参与存档或协议；`generate_chunk` 仍接收完整的 `&MapSpec`。
+
 - **坐标换算**：地块坐标 `(tx, ty)` 到块键 `(tx.div_euclid(CHUNK), ty.div_euclid(CHUNK))`；块内局部坐标是 `tx.rem_euclid(CHUNK)`、`ty.rem_euclid(CHUNK)`，下标 `idx = ly * CHUNK + lx`。负坐标一律用欧几里得除法，跨原点不会出现负数下标；块键到绝对坐标的乘法用 `i64` 中间值，`i32::MIN/MAX` 附近的键不溢出（越出 `i32` 地块坐标时按内容/命令范围拒绝，固定一种）。
 - **请求**：render 发 `TerrainRequest { req, focus, visible }`；`focus` 是地图视图焦点的块坐标，`visible` 是当前需要 LOD0 地形的块列表。游戏没有独立的玩家实体，这里的「玩家位置」就是地图视图焦点；main 不另存相机或角色位置。main 把 `visible` 当请求，加载集是 `visible` 加以 `focus` 为中心的一圈余量（首版 1 块）。
 - **排队与预算**：缺块按到 `focus` 的切比雪夫距离升序、同距离按 `(cy, cx)` 升序进队列；每 tick 在仿真之后、出站消息之前用剩余预算生成（首版 2 块 / tick），生成的块立即入缓存并回 `Terrain`。
-- **生成**：`mapgen::generate_chunk(preset, seed, key, &Registry) -> ChunkTerrain` 是纯函数：按固定图层顺序求值每个地块的高程与地块规则，再应用 `ChunkEdit`。生成只依赖世界坐标、种子与注册表，不读相邻块的运行期状态，所以与加载顺序无关、块边界连续。
+- **生成**：`mapgen::generate_chunk(map: &MapSpec, seed, key) -> ChunkTerrain` 是纯函数：`Uniform(TileId)` 直接填同一地块（高程 0、变体 0）；`Seed(u64)` 按固定图层顺序求值每个地块的高程与地块规则，再应用 `ChunkEdit`。生成只依赖世界坐标、种子与 `MapSpec`，不读相邻块的运行期状态，所以与加载顺序无关、块边界连续。
 - **覆盖**：`ChunkEdit` 在生成时覆盖；块已加载时收到 `SetMapEdit` 就直接改受影响的格子并回发该块 `Terrain`，不整块重生成。改变地块类型不会移动或删除已有对象；之后放置按新类型校验。
 - **卸载**：连续 `UNLOAD_DELAY`（首版 300 tick = 5 s）没有被请求且不在焦点余量里的块被移出缓存；缓存超过预算（首版 4096 块，是缓存预算而非语义上限）时按最近使用时间淘汰。卸载只丢地形缓存，`ChunkEdit` 留在模型里，重载后覆盖照旧生效。
-- **换图/读档**：`WorldFull` 换种子或预设时清空缓存与队列；同一 `(seed, preset)` 的重同步保留缓存。缓存条目按 `(seed, preset, ChunkKey)` 校验，`ChunkEdit` 变化使对应块失效。
+- **换图/读档**：`WorldFull` 换种子或 `MapSpec` 时清空缓存与队列；同一 `(seed, map_hash)` 的重同步保留缓存。缓存条目按 `(seed, map_hash, ChunkKey)` 校验，`ChunkEdit` 变化使对应块失效。
 - **命令需要地形**：放置、移动校验所需的块若不在缓存里，同步生成这一块（单块、不走队列）并在本批命令期间钉住；校验完成即可正常淘汰。`SetMapEdit` 只写覆盖，不需要预先加载块；块已加载时顺手修补并回发 `Terrain`。命令结果因此不依赖 render 是否刚好请求过该块。
 - **地形不是仿真输入**：装配、推进、统计、告警都不读地形；区块加载/卸载不会改变任何电气结果或确定性轨迹。
 
 #### 起始场景
 
-起始区域的既有城镇、居民楼、树木与围栏是普通世界对象，不是区块里的装饰：
+起始区域的既有城镇、居民楼、树木、围栏与种子/示例电网是普通世界对象，不是区块里的装饰：
 
-- `MapPreset.startup` 给出有限起始区域与有序 `SceneRule` 列表；`mapgen::build_startup_scene(preset, seed, &Registry)` 只在新世界创建时跑一次，输出有序的 `ScenePlacement`。
-- 生成器按规则声明顺序、`(cy, cx)` 升序遍历起始区域；候选地块满足 `density` 哈希、`spacing`、占地完全落在 `startup.region` 内、地块闸门、原型谓词且不重叠时，按原型预设的维度/参数/状态生成一个 `ScenePlacement`：地图占地由候选格与原型占地决定，单线图位置由 `SceneRule.diagram` 的 `DiagramGrid` 按第 k 个实例顺延（有电气端口的原型必须给出，无端口原型为 `None`）。main 用与 `Place` 相同的校验与模型注册把这些结果写成普通 `Element` 或 `Prop`；候选不通过就跳过。
-- 生成结果只由 `(preset, seed)` 决定；放置顺序固定，所以槽位与 `ObjId` 分配确定。产物与普通对象没有区别：可选中、可拆除、进撤销栈、随存档保存、始终加载。
-- 读档不重跑起始场景；起始场景的产物就是存档里的普通对象。起始区域之外没有既有设施，只有地形。
+- `MapPreset.startup` 给出有限起始区域、有序 `SceneRule` 列表与可选的 authored `fixture`；`mapgen::build_startup_scene(preset: MapPresetId, seed, &Registry)` 只在新世界创建时跑一次，输出有序的 `StartupPlan`。
+- `SceneRule` 是程序化规则：按规则声明顺序、`(cy, cx)` 升序遍历起始区域；候选地块满足 `density` 哈希、`spacing`、占地完全落在 `startup.region` 内、地块闸门、原型谓词且不重叠时，按原型预设的维度/参数/状态生成一个 `ScenePlacement`，单线图位置由 `SceneRule.diagram` 的 `DiagramGrid` 按第 k 个实例顺延。它适合城镇、居民楼、树木、围栏等可随地形落位的装饰/建筑。
+- `fixture` 是 authored 场景程序：`SceneOp::Place` 给出精确原型、预设、维度、参数、状态、地图占地与单线图位置，`SceneOp::Connect` 用局部对象 id + 端口下标给出线路两端、导体型号、路由与参数。种子电网、示例电网这类需要精确拓扑的场景必须走它，因为程序化规则无法表达“这条线接这两个元件的这两个端口”。首版 `SceneEndpoint` 只引用固定端口；抽头等动态连接点留作扩展。
+- 生成顺序固定：先执行 `fixture` 的 `Place`，再按 `SceneRule` 扫描，最后执行 `fixture` 的 `Connect`。这样精确电网先占住站址，城镇规则按 `Free` 绕开；连线在所有引脚存在后统一建立。`StartupPlan` 依次给出 `fixture_places`、`rule_placements`、`fixture_connects`。
+- main 对 `fixture` 的 `Place` 用与 `Place` 相同的校验与模型注册，对 `Connect` 用与 `DrawLine` 相同的校验与注册（线路原型角色、导体表、端点端口、路由杆塔、参数 schema 全部照常检查）；这些初始对象不进撤销栈。命令需要地形时同步生成区块，起始场景的执行也不依赖区块缓存是否已就绪。
+- 生成结果只由 `(MapPreset, seed)` 决定；`fixture` 顺序与规则扫描顺序都固定，所以槽位与 `ObjId` 分配确定。产物与普通对象没有区别：可选中、可拆除、随存档保存、始终加载。
+- 读档不重跑起始场景，也不保存 `StartupScene`；产物就是存档里的普通 `Element`/`Prop`/`Line`。起始区域之外没有既有设施，只有地形。
 
 ### 放置与单线图分组
 
@@ -588,7 +595,8 @@ struct Registry {
     protos: Vec<Proto>,              // 按稳定键排序，下标即 ProtoId
     by_key: BTreeMap<ProtoKey, ProtoId>,
     tiles: Vec<Tile>,                // 按稳定键排序，下标即 TileId
-    map_presets: Vec<MapPreset>,     // 地图预设：图层、地块规则与起始场景（供 main 生成与 render 预览）
+    map_specs: Vec<MapSpec>,         // 地图规格：地形生成器、图层、高程层与地块规则；可被多个场景预设共享
+    map_presets: Vec<MapPreset>,     // 场景预设：完整开局场景（MapSpec + 起始场景），主菜单选它
     metrics: Vec<Metric>,            // 全部度量定义；下面两组是引擎套用到对象上的通用度量
     port_metrics: Vec<MetricId>,     // 每个端口/抽头都出一行（电压、电流）
     system_metrics: Vec<MetricId>,   // 系统一行（频率、总加、全网聚合）
@@ -601,7 +609,7 @@ struct Registry {
 }
 
 struct Key(String);                  // 稳定字符串键："element.breaker" / "prop.tree"
-type ProtoKey = Key;                 // 原型、地块类型、度量、预设、地图预设各有自己的命名空间
+type ProtoKey = Key;                 // 原型、地块类型、度量、预设、地图规格、场景预设各有自己的命名空间
 
 struct L10nKey(String);              // 本地化键，渲染负责翻译
 struct TagSet(BitSet);               // 标签位集；位 id 由注册表按标签字符串的稳定键分配
@@ -854,7 +862,7 @@ enum MapPrim {
 - 符号校验：多边形闭合、坐标在范围内、形状/点数不做容量限制但要结构合法、颜色引用存在、`owner` 存在、变体条件引用 owner 存在的状态槽。
 - 图元集合是封闭的：新外观只能用这些图元组合；需要渐变、贴图、外部 3D 网格、粒子时属于 render 扩展（见「扩展点」）。元件的地图模型只由 `MapShape` 的封闭图元拼出，不读外部资源文件。
 
-### 地块与地图预设
+### 地块与场景预设
 
 ```rust
 struct SurfaceAppearance {
@@ -874,20 +882,32 @@ struct TilePlace {
     deny: TagSet,                         // 命中任一即禁止；优先于 allow
 }
 
+struct MapSpec {
+    key: Key,
+    generator: TileGenerator,             // Uniform：全图同一地块；Seed：用本规格的图层/规则 + 固定种子
+    layers: Vec<LayerDef>,                // 仅 Seed 使用；按依赖顺序求值
+    elevation: Option<LayerId>,           // 仅 Seed 使用；按米求值后量化到 u8
+    tiles: Vec<TileRule>,                 // 仅 Seed 使用；有序谓词 → 地块类型，首个命中
+    fallback: Option<TileId>,             // 仅 Seed 使用；全部规则都不命中时的地块类型
+}
+enum TileGenerator {
+    Uniform(TileId),                      // 全图单地块；高程 0、变体 0；layers/tiles 为空
+    Seed(u64),                            // 用本 MapSpec 的 layers/elevation/tiles/fallback，种子固定
+}
+
 struct MapPreset {
     key: Key,
-    layers: Vec<LayerDef>,                // 具名图层，按依赖顺序求值
-    elevation: LayerId,                   // 高程层，按米求值后量化到 u8
-    tiles: Vec<TileRule>,                 // 有序谓词 → 地块类型，首个命中
-    fallback: TileId,                     // 全部规则都不命中时的地块类型
-    startup: StartupScene,                // 起始区域的既有设施/装饰（一次性生成成对象）
+    name_key: L10nKey,                    // 主菜单显示名
+    map: MapSpecId,                       // 地形规格；同一地形的多个场景预设共享它
+    startup: StartupScene,                // 起始区域的既有设施/装饰/电网（一次性生成成对象）
 }
 
 struct TileRule { when: Predicate, tile: TileId }
 
 struct StartupScene {
-    region: TileRect,                     // 起始区域（地块坐标，有限）；为空则不生成起始场景
-    rules: Vec<SceneRule>,                // 按声明顺序生成，结果确定
+    region: TileRect,                     // 起始区域（地块坐标，有限）；为空则不生成程序化起始场景
+    rules: Vec<SceneRule>,                // 程序化规则，按声明顺序生成
+    fixture: Vec<SceneOp>,                // authored 精确对象与连线；种子/示例电网用
 }
 struct SceneRule {
     when: Predicate,
@@ -906,9 +926,39 @@ struct DiagramGrid {                      // 同一规则的第 k 个实例的�
     rotation: u8,
 }
 
+enum SceneOp {
+    Place(SceneObject),                   // 精确对象
+    Connect(SceneConnect),                // 精确线路；端点引用前面 Place 的局部 id
+}
+struct SceneLocalId(u16);                 // fixture 内局部对象 id，只用于场景引用
+struct SceneObject {
+    id: SceneLocalId,
+    proto: ProtoId, preset: u16, dims: Dims,
+    params: ParamSet, states: StateSet,
+    map: (TileRect, u8), diagram: Option<(DiagramPos, u8)>,
+    group: Option<GroupId>,
+}
+struct SceneEndpoint { obj: SceneLocalId, port: u16 }
+struct SceneConnect {
+    a: SceneEndpoint, b: SceneEndpoint,
+    line: ProtoId,                        // Role::Line
+    conductor: ConductorType,
+    route: Vec<SceneRoute>,
+    params: ParamSet,
+}
+enum SceneRoute {
+    Waypoint(GeoPos),
+    Tower { obj: SceneLocalId, route_port: u16 },
+}
+
 struct ScenePlacement {                   // mapgen 的输出；main 按 Place 路径注册
     proto: ProtoId, preset: u16, dims: Dims, params: ParamSet, states: StateSet,
     map: (TileRect, u8), diagram: Option<(DiagramPos, u8)>,
+}
+struct StartupPlan {                      // main 按此顺序执行：先精确对象，再程序化对象，最后连线
+    fixture_places: Vec<SceneObject>,
+    rule_placements: Vec<ScenePlacement>,
+    fixture_connects: Vec<SceneConnect>,
 }
 
 enum LayerDef {
@@ -936,10 +986,11 @@ enum Predicate {
 - **地块类型是注册表内容。** 草地、水泥地、街道、河流都是 `Tile` 条目：`key` 是稳定字符串键，`appearance` 决定颜色与图案，`tags` 是地块自身的属性位（可建设、水面、道路、保护区……），`place` 是这一块能放什么、不能放什么的闸门。引擎与规则不认具体地块名字。
 - **放置闸门按标签求值。** `Element`/`Prop` 的原型有一组标签（`Proto.tags`，如 `"building"`、`"tower"`、`"tree"`）；放置或移动时对占地的每个地块求值该地块的 `TilePlace`：`deny` 命中即拒绝；`allow = Some(非空)` 时原型标签必须至少命中一个；`None` 不限；`Some(空)` 一律拒绝。通过闸门后再求值原型的 `PlaceRules.predicate`（坡度、高程、占用、邻接等），最后查占地与已有对象是否重叠。`Line` 不在地块上放置，不做闸门；杆塔是 `Element`，照常求值。
 - **标签是字符串。** 内容用字符串写标签，注册表按稳定键排序分配 `TagId`，运行时用 `TagSet` 位集；`TagDef` 同时带字符串键与本地化键。标签在原型上，实例不单独带标签：同一原型的所有实例能放在同一类地块上。
-- **`MapPreset` 只描述地形与起始场景。** `layers` 是具名图层，按依赖顺序求值；`elevation` 指向高程层（米，量化到 `u8`）；`tiles` 是有序的土地利用规则，首个命中生效；`fallback` 兜底；`startup` 给出起始区域的既有设施/装饰。生成结果按 `(preset, chunk)` 缓存，图层求值只计算被规则引用到的层。
+- **`MapSpec` 只描述地形。** `generator` 决定生成方式：`Uniform(TileId)` 全图同一地块（高程 0、变体 0，忽略图层/规则）；`Seed(u64)` 用 `layers`、`elevation`、`tiles`、`fallback` 按依赖顺序求值。生成结果按 `(MapSpec, seed, chunk)` 缓存，图层求值只计算被规则引用到的层。`MapSpec` 不包含起始场景，可由多个 `MapPreset` 共享。
+- **`MapPreset` 是完整开局场景。** 一个 `MapPreset` = 一份 `MapSpec` + 一份 `StartupScene`；主菜单选择的是 `MapPreset`，没有单独的 `start` 维度。空地/种子/示例是同一地形上的三个不同 `MapPreset`，它们共享 `MapSpec`，只有 `startup` 不同；两张地形 × 三种开局就是六个 `MapPreset`。内容构造器负责复用 `MapSpec` 与公共城镇规则。
 - **地块规则与谓词。** `CellHasTag(TagId)` 读当前地块类型的属性；`NearTile`/`Distance` 用到指定地块类型的距离；`TileHasTag` 是常量检查；`Free` 在放置与起始场景求值时查占用。`All`/`Any` 只表达单个地块内的逻辑组合。地块规则只能用层/高程/坡度组合（`LayerCmp`/`Elevation`/`Slope` 与 `All`/`Any`/`Not`）；`CellHasTag`、`Free`、`NearTile`、`TileHasTag` 只在放置与起始场景谓词里使用，因为那时地块类型已经生成。
-- **起始场景只跑一次。** `mapgen::build_startup_scene(preset, seed, &Registry)` 在新世界创建时按 `SceneRule` 顺序、`(cy, cx)` 升序扫描 `startup.region`；候选通过 `density` 哈希、`spacing`、地块闸门、原型谓词与占用检查后，按 `ScenePlacement` 产出原型预设的维度/参数/状态，由 main 写成普通 `Element` 或 `Prop`。产物与 `Place` 放置的对象完全一样：可选中、可拆除、进撤销栈、随存档保存、始终加载；读档不重跑，起始区域之外没有既有设施。
-- **生成器不外传对象。** 区块生成只产 `ChunkTerrain`，起始场景只产世界对象；两者都不在区块数据里保存对象，也不把装饰数组塞进 `Terrain` 消息。
+- **起始场景只跑一次。** `mapgen::build_startup_scene(preset: MapPresetId, seed, &Registry)` 在新世界创建时先跑 `fixture` 的 `Place`，再按 `SceneRule` 顺序、`(cy, cx)` 升序扫描 `startup.region`，最后跑 `fixture` 的 `Connect`。程序化候选通过 `density` 哈希、`spacing`、地块闸门、原型谓词与占用检查后，按 `ScenePlacement` 产出原型预设的维度/参数/状态；`fixture` 的每个对象与连线则直接给出精确数据。main 用与 `Place`/`DrawLine` 相同的校验与注册写成普通 `Element`/`Prop`/`Line`。产物与普通对象完全一样：可选中、可拆除、随存档保存、始终加载；读档不重跑，起始区域之外没有既有设施。
+- **生成器不外传对象。** 区块生成只产 `ChunkTerrain`，起始场景产普通世界对象（元件、地图物与线路）；两者都不在区块数据里保存对象，也不把装饰数组塞进 `Terrain` 消息。
 - **共享纯函数。** 生成器（图层、地块规则、起始场景）与谓词求值器都在 `ccineud-common` 的 `mapgen` 里，是纯函数；main 是权威，render 用同一份实现做放置预览。求值顺序与图层依赖由注册表在加载时定死，保证确定性。
 
 ### 规则
@@ -1000,7 +1051,7 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 5. 放置：占地非空、谓词只引用定义的叶子（地块标签/高程/坡度/占用/距离/图层）、图层引用无环；`TilePlace.allow`/`deny` 只引用存在的标签；`Role::Element`/`Role::Prop` 有 `Visuals.map`；`map_ports` 与 `ports` 等长**且每一项都存在**，三个表达式类型为 f64 且只引用本原型参数。
 6. 符号与地图模型：图元结构合法、颜色与状态引用存在、`owner` 存在且被引用的原型与之一致、地图外观可挤出、地图端口锚点是有限值；`Role::Prop` 有地图外观。
 7. 不存在跨实例引用（元件只能引用自己的原语与网络）。
-8. 地块与地图预设：标签键唯一，地块键唯一，`Tile.appearance` 合法，`Tile.tags`、`TilePlace` 只引用存在的标签；图层依赖有序无环，`elevation` 指向存在的图层，`tiles` 与 `fallback` 指向存在的地块，地块规则只使用 `LayerCmp`/`Elevation`/`Slope` 与 `All`/`Any`/`Not`，其余叶子在放置/起始场景谓词里使用；`startup.region` 有界（为空表示跳过起始场景，此时规则可为空），`SceneRule.proto` 存在、角色为 `Element`/`Prop`、`preset` 在原型内、`density ∈ [0,1]`、`spacing`/`max_count` 合法，有电气端口的原型必须给出 `diagram`（无端口原型必须为 `None`，`DiagramGrid.columns > 0`）；起始场景只产对象，地块规则只产地形。
+8. 地块与场景预设：标签键唯一，地块键唯一，`Tile.appearance` 合法，`Tile.tags`、`TilePlace` 只引用存在的标签；`map_specs` 与 `map_presets` 按稳定键排序、键唯一；`MapSpec.generator` 为 `Uniform` 时 `elevation = None`、`layers` 与 `tiles` 为空；为 `Seed` 时 `elevation` 存在、图层依赖有序无环、`tiles` 与 `fallback` 指向存在的地块，地块规则只使用 `LayerCmp`/`Elevation`/`Slope` 与 `All`/`Any`/`Not`，其余叶子在放置/起始场景谓词里使用；`MapPreset.map` 指向存在的 `MapSpec`，键与 `name_key` 合法；`startup.region` 有界（为空表示跳过程序化起始场景，此时规则可为空），`SceneRule.proto` 存在、角色为 `Element`/`Prop`、`preset` 在原型内、`density ∈ [0,1]`、`spacing`/`max_count` 合法，有电气端口的原型必须给出 `diagram`（无端口原型必须为 `None`，`DiagramGrid.columns > 0`）；`SceneOp::Place` 的局部 id 唯一，`proto` 存在且角色为 `Element`/`Prop`、`preset`/`dims`/`params`/`states` 合法、`diagram` 规则同上；`SceneOp::Connect` 的两端引用前面出现过的局部对象、端口下标存在且属于该原型、线路角色为 `Line`、导体型号在数据表内、路由杆塔引用已定义的局部对象且 `route_port` 在塔型范围内、同一条线不重复引用同一塔、`params` 合法；`StartupScene` 只产 `Element`/`Prop`/`Line`，地块规则只产地形。
 9. 挂点：只有结构元件原型（`build`/`ports`/`taps` 皆空）可以声明 `route_ports`，带电气端口或原语的原型声明即内容错误；挂点键在原型内唯一，`pos` 的三个表达式类型为 f64、只引用本原型的参数、不引用状态与维度；结构元件原型至少要有一个挂点（没有挂点的结构元件无法被线路引用）。
 10. 地接：`WorldGround`/`Earth` 槽的连接合法；`grounding` 标签只加在带 `Earth` 槽与「`WorldGround` ↔ `Earth` 的 `Resistor`」的原型上（首版是接地网）；允许多个接地网元件实例，它们并联接地。
 11. 线路：`Role::Line` 的 `build`/`ports`/`taps` 为空，不声明 `dims`/`route_ports`；线路/电缆型号数据表的列齐备（$r_0$、$x_0$、$c_0$、$k_x$、$k_c$、载流量、弧垂比、`mutual_min_km`），`mutual_min_km > 0`，$0 \le k_x < 1$、$0 \le k_c < 1$（耦合系数越界会让组的 $\mathbf L$、$\mathbf C$ 失去正定性），$r_0,x_0,c_0 \ge 0$ 且 $r_0$、$x_0$ 不同时为 0；高级参数的覆盖范围由同一 schema 校验。
@@ -1171,7 +1222,7 @@ enum PartKey {
 struct RunState {               // 原 Session
     mode: RunMode,              // Sandbox（首版唯一）；后续加 Mission/Career
     start_of_day: f64,          // 秒，0..86400；默认 06:00
-    sim_time: f64,              // 自开局起的仿真秒数（core 的 t 之外的另一份记账）
+    sim_time: f64,              // 自世界创建起的仿真秒数（core 的 t 之外的另一份记账）
     speed: u16,                 // 0/1/10/60/600
     paused: bool,
     load_level: f32,            // 负荷水平 0.5–2.0
@@ -1409,7 +1460,7 @@ enum GameMode {
 struct GameConfig {
     default_sim: core::Config,        // 新会话的配置模板；不进 settings，可由 GameEnv 注入
     last_speed: u16,                  // 上次流速，来自 settings
-    last_map: MapPresetId,            // 上次地图预设，来自 settings
+    last_map: MapPresetId,            // 上次场景预设，来自 settings
 }
 ```
 
@@ -1463,7 +1514,7 @@ struct Simulator {
 }
 ```
 
-- 一个 `GameSession` 对应一次「主菜单开局/读档 → 退出回到主菜单」。`GameSession` 只在 `GameMode::Playing` 中存在；主菜单不保留世界，也不保留上一局会话。
+- 一个 `GameSession` 对应一次「主菜单新建/读档 → 退出回到主菜单」。`GameSession` 只在 `GameMode::Playing` 中存在；主菜单不保留世界，也不保留上一局会话。
 - 会话内 `registry` 不可变；仿真配置由 `world.sim.core` 持有，产品路径不在运行期改它。只有 testkit 的显式注入会通过 `World::set_config` 改运行时可调项（`atol`/`rtol`/`max_iter`/`max_attempts`/`implicit_euler_window`/`omega_update_interval`/`h_mode`/`event_capacity`）；`step_levels`、`omega_ref` 与 `init` 是构造期字段，注入时不能改。运行期只通过命令与运行操作修改 `WorldModel`、`TerrainCache`、`Simulator` 与 `RunState`。
 - `Playing { slot }` 记录会话绑定的存档槽：读档时为读入的槽，手动保存成功后更新为该槽，新游戏为 `None`。`slot` 不进存档；退出时写 `slot`，没有绑定则写 `save.auto`。
 - 世界与注册表同生共死（配置在 world 的 core 里），从类型上保证「一个世界只被一份注册表与一份配置解释」；建会话失败（新世界参数非法、配置非法、读档失败）时注册表留在主菜单，当前状态完全不动。
@@ -1473,7 +1524,7 @@ struct Simulator {
 
 - 启动：首个 tick 发 `Welcome`；收到 `Ready` 后发 `RegistryMeta`，随后进入 `Menu` 并发 `SessionState::Menu`。主菜单没有 `WorldFull/Table/Snapshot`；渲染收到 `SessionState::Menu` 时清空世界镜像。
 - 主菜单接受 `NewWorld` 与 `Load`，两者都会新建 `GameSession`：
-  - `NewWorld`：clone `GameConfig.default_sim`，把 `init` 归一化为空方案并校验，然后建 `core::World`；先定 `id_base = Game.ids`，用 `mapgen::build_startup_scene` 在起始区域生成既有设施/装饰，并按同一套放置校验与模型注册写成普通的 `Element`/`Prop`（发号顺序固定），再整体装配；`slot = None`。配置非法时拒绝并保持 `Menu`；
+  - `NewWorld`：校验 `map` 是存在的 `MapPresetId`；clone `GameConfig.default_sim`，把 `init` 归一化为空方案并校验，然后建 `core::World`；取该 `MapPreset` 的 `MapSpec` 拷贝进 `TileMap.map`，`seed` 由 `MapSpec.generator` 给出（`Seed(s)` 用 `s`，`Uniform` 用 0）；先定 `id_base = Game.ids`，用 `mapgen::build_startup_scene` 生成 `StartupPlan`，按“精确对象 → 程序化对象 → 连线”的顺序、用与 `Place`/`DrawLine` 相同的校验与模型注册写成普通的 `Element`/`Prop`/`Line`（发号顺序固定，不写撤销栈），再整体装配；`slot = None`。配置非法或预设未知时拒绝并保持 `Menu`；
   - `Load`：先读档字节，用菜单里的注册表校验并解码出 `GameWorld`（core 的 `StateBlob` 自带配置）；成功后才把注册表移入新会话，`slot = Some(slot)`；
   - 进入 `Playing` 后发 `WorldFull + Table + Snapshot`（读档再发 `RestoreUi`）。
 - `NewWorld` 与 `Load` 只在 `Menu` 接受；`Playing` 中发送按非法迁移拒绝，当前会话不变。要换游戏必须先 `BackToMenu`。
@@ -1505,7 +1556,7 @@ impl GameWorld {
     fn obj(&self, id: ObjId) -> Option<ObjSlot>;                          // 唯一的 ObjId 反查入口
 
     // 地图
-    fn map_preset(&self) -> MapPresetId;
+    fn map_spec(&self) -> &MapSpec;
     fn chunk_edit(&self, key: ChunkKey) -> Option<&ChunkEdit>;
     fn chunk_edits(&self) -> impl Iterator<Item = (ChunkKey, &ChunkEdit)>;  // 按 (cx, cy) 升序
 
@@ -1548,7 +1599,7 @@ impl Game {
 - `line_groups()` 返回装配增量维护的那份识别结果，不在 getter 里重算：组识别只有一份实现（见「多相线路组」），测试、mod、装配与绑定校验读到的必须是同一份结果。
 - 绑定表不进产品读 API：它的键与值都带 core 的 `NodeId`/`core::ElementId`，直接暴露会把 core 的句柄命名空间带进 mod 契约；读电气结果的产品路径是显示表与快照，测试用 `testkit` 的 `binding_report()` 看单位、节点、部件与所有权。
 - `run()` 只暴露运行状态的只读字段；计数与 `testkit` 注入字段不属于存档，也不在这套 getter 里。
-- 地形、显示表与快照不进这套 getter：地形由 `mapgen` 纯函数按 `(preset, seed, chunk)` 加上 `ChunkEdit` 重算，`TerrainCache` 是运行期派生数据，显示表与快照是消息契约，测试分别经 `TerrainRequest` 与 `Table`/`Snapshot` 断言，同一语义不在两处各留一份。
+- 地形、显示表与快照不进这套 getter：地形由 `mapgen` 纯函数按 `(&MapSpec, seed, chunk)` 加上 `ChunkEdit` 重算，`TerrainCache` 是运行期派生数据，显示表与快照是消息契约，测试分别经 `TerrainRequest` 与 `Table`/`Snapshot` 断言，同一语义不在两处各留一份。
 - `core::World` 不进产品读 API：它带第二套句柄命名空间，读电气结果的产品路径是显示表与快照；测试要直接看 core 时走 `testkit` 的 `core()`（见 [integration-test.md](integration-test.md)）。
 - 会话配置也不进产品读 API：`core::Config` 的 `init` 带 `NodeId`/`ElementId`，暴露它等于把 core 句柄命名空间带进 mod 契约。需要断言配置时走 testkit 的 `core().config()`；产品侧唯一需要知道的是「配置由 world 持有、随存档走」。
 - 只读视图不随数据复制：`Element.ports`、`Line.a`/`b`、`Line.route`、`Pin.owner` 这些引用字段以句柄形式直接暴露，调用方按需二次查表；越界引用由模型不变量保证不会出现，getter 不做额外校验。
@@ -1576,7 +1627,7 @@ struct GameSession {
     registry: Registry,              // Menu 中由 Game 持有；进入 Playing 后移到这里
 }
 struct GameWorld {                   // 状态根：世界状态的主体
-    model: WorldModel,               // 地图（种子、预设与 ChunkEdit）、元件、线路、地图物、引脚、显示分组与模型版本
+    model: WorldModel,               // 地图（种子、MapSpec 与 ChunkEdit）、元件、线路、地图物、引脚、显示分组与模型版本
     terrain: TerrainCache,           // 区块缓存与加载队列；派生数据，不进存档
     sim: Simulator,                  // core::World（含配置）、装配映射、绑定表
     run: RunState,                   // 时钟、流速、暂停、负荷水平、目标状态
@@ -1598,8 +1649,8 @@ magic | version | proto | schema | content
 ```
 
 - **字段顺序固定。** 每段按声明顺序写，容器按槽位/索引升序写，不依赖哈希遍历；同一状态重复保存得到相同字节。`digest` 覆盖它之前的全部字节，用于防损坏。
-- **`WorldModel` 直接编码。** 每个竞技场按槽位顺序写占用标记与对象载荷（含元件解析后的挂点几何与引脚地图锚点——读档不重新求值内容表达式）；地图只写 `TileMap` 的 `preset`、`seed`（在 `WorldModel.seed`）、`ChunkEdit` 稀疏覆盖与 `edit_epoch`，不写区块缓存；起始场景生成的建筑与装饰是普通对象，随竞技场照常编码。`Slot.obj` 不写，`WorldModel.next_obj` 与 `WorldModel.objects` 也不写。读档时按「竞技场类型顺序 + 槽位升序」从 `id_base` 起重新发号，重建反查索引，结束后 `next_obj = id_base + 读入对象数`；`id_base` 由 `Game.ids` 传入当前实例的高水位，保证读档后不会重新使用本实例已经用过的编号。
-- **区块缓存不进存档。** `TerrainCache`（已加载区块、队列、最近使用时间）是 `(preset, seed, ChunkEdit)` 的派生缓存，读档后按需重建；存档里没有整块地形、没有调色板、也没有生成装饰表。世界重新打开时地形生成结果与存档前逐位相同，玩家改动由 `ChunkEdit` 恢复。
+- **`WorldModel` 直接编码。** 每个竞技场按槽位顺序写占用标记与对象载荷（含元件解析后的挂点几何与引脚地图锚点——读档不重新求值内容表达式）；地图写 `TileMap` 的 `MapSpec`（完整地形定义）、`seed`（在 `WorldModel.seed`）、`ChunkEdit` 稀疏覆盖与 `edit_epoch`，不写区块缓存；`StartupScene` 不写，起始场景生成的建筑、装饰与线路是普通对象，随竞技场照常编码。`Slot.obj` 不写，`WorldModel.next_obj` 与 `WorldModel.objects` 也不写。读档时按「竞技场类型顺序 + 槽位升序」从 `id_base` 起重新发号，重建反查索引，结束后 `next_obj = id_base + 读入对象数`；`id_base` 由 `Game.ids` 传入当前实例的高水位，保证读档后不会重新使用本实例已经用过的编号。
+- **区块缓存不进存档。** `TerrainCache`（已加载区块、队列、最近使用时间）是 `(MapSpec, seed, ChunkEdit)` 的派生缓存，读档后按需重建；存档里没有整块地形、没有调色板、也没有生成装饰表。世界重新打开时地形生成结果与存档前逐位相同，玩家改动由 `ChunkEdit` 恢复。
 - **`Simulator` 只编码世界侧。** `Binding` 按 `UnitKey`、`NodeKey`、`PartKey` 的稳定顺序写；core 世界调 `sim.core.export_state()` 得到 `StateBlob`，整份写进 `core_state`，main 不翻译、不裁剪。配置在 `StateBlob` 内部（`version | digest | config | netlist | events | state`），main 既不读它的字段，也不另写一段；`World::restore(blob)` 从同一份 blob 还原配置、网表与状态。
 - **`RunState` 只写持久字段。** `mode`、`start_of_day`、`sim_time`、`speed`、`paused`、`load_level`、已完成的目标等写入；`wall_acc`、`achieved_speed`、`solver`、统计、告警、历史、撤销/重做栈都是运行期状态，不写，读档后按默认值重建。
 - **`ui_blob` 直接写。** 渲染编码、main 不解释；读档后原样回发。
@@ -1621,7 +1672,7 @@ magic | version | proto | schema | content
 1. 主菜单收到 StorageCmd::Load { slot } → Storage::read("save.<slot>") → 记 OpId
 2. Read 完成事件：确认仍处于 Menu；用当前注册表校验 magic/version/proto/schema/content/digest
 3. 失败 → LoadResult::Err，主菜单与注册表不动
-4. 解码 WorldModel（按固定顺序重新发号，含地图种子/预设与 ChunkEdit）、RunState、Binding、core_state、ui_blob；区块缓存从空开始，按 TerrainRequest 重建
+4. 解码 WorldModel（按固定顺序重新发号，含地图种子/MapSpec 与 ChunkEdit）、RunState、Binding、core_state、ui_blob；区块缓存从空开始，按 TerrainRequest 重建
 5. World::restore(core_state) → 失败则 LoadResult::Err（配置在 blob 内，不再单独解码）
 6. 用 Binding 校验句柄并重建内存里的 Assembly（网络、线路组、部件、反查表）；
    校验 Binding.world_version 与 WorldModel.version 一致，按模型重算一次网络键与线路组，
@@ -1638,7 +1689,7 @@ magic | version | proto | schema | content
 ### 槽位、设置与版本
 
 - 存档槽位：`save.0` 起，最多 8 个手动槽 + `save.auto`；列表经 `Storage::list` 过滤 `save.` 前缀，按槽号排序。
-- 设置单独一个键 `settings`：主体是渲染的 UI blob（音量、缩放、键位、色盲模式等）；main 自己的少量项（上次流速、上次地图预设）由 main 写进同一个键的独立段，读入后刷新 `GameConfig`。默认仿真配置不进 settings：它由 `Config::default()` + 游戏覆盖在构造期确定。设置同步用 `SaveUi(blob)`（渲染每 2 s 一次、进入世界/存档/退出前各一次），读取用 `LoadSettings`。
+- 设置单独一个键 `settings`：主体是渲染的 UI blob（音量、缩放、键位、色盲模式等）；main 自己的少量项（上次流速、上次场景预设）由 main 写进同一个键的独立段，读入后刷新 `GameConfig`。默认仿真配置不进 settings：它由 `Config::default()` + 游戏覆盖在构造期确定。设置同步用 `SaveUi(blob)`（渲染每 2 s 一次、进入世界/存档/退出前各一次），读取用 `LoadSettings`。
 - 版本迁移：首版不做；`version`、`proto`、`schema` 或 `content` 不符直接拒绝并提示（pre-alpha 策略）。
 - 自动存档：只在 `Playing` 生效，按**墙钟**每 5 分钟触发一次，只在「没有待提交编辑、`solver != CoreInvalid`」的 tick 上写 `save.auto`；`to_bytes` 同步完成，允许这一次卡顿。失败（平台存储不可用或 `EditsPending`）只记日志、不打断游戏；自动存档不改变 `Playing.slot`。
 - 手动存档：成功后把 `Playing.slot` 更新为该槽；失败保持原绑定。
@@ -1647,7 +1698,7 @@ magic | version | proto | schema | content
 
 ## 消息协议（ccineud-common）
 
-`ccineud-common` 的 `proto` 模块只放消息、线格式对象与编解码，不含语义：main 与 render 各自把消息翻译成自己的类型。本文「世界模型」与「注册表与原型」写的是 main 的数据形状；`proto` 的公开类型是它的线格式镜像——字段一一对应，对象引用一律换成 `ObjId`。两份定义由同一份字段表生成（宏或代码生成），手写两份也可以。注册表的数据结构放在同一 crate 的 `registry` 模块（原型、地块类型、标签、度量、符号、规则、表达式、原语与地图预设数据），`RegistryMeta` 等消息按需引用它们；`content` 模块放首版内容包。`content` 不参与编解码，render 只需要 `registry` 里的表现子集类型。
+`ccineud-common` 的 `proto` 模块只放消息、线格式对象与编解码，不含语义：main 与 render 各自把消息翻译成自己的类型。本文「世界模型」与「注册表与原型」写的是 main 的数据形状；`proto` 的公开类型是它的线格式镜像——字段一一对应，对象引用一律换成 `ObjId`。两份定义由同一份字段表生成（宏或代码生成），手写两份也可以。注册表的数据结构放在同一 crate 的 `registry` 模块（原型、地块类型、标签、度量、符号、规则、表达式、原语、地图规格与场景预设数据），`RegistryMeta` 等消息按需引用它们；`content` 模块放首版内容包。`content` 不参与编解码，render 只需要 `registry` 里的表现子集类型。
 
 ### 编码与分帧
 
@@ -1701,9 +1752,9 @@ stateDiagram-v2
 | 消息 | 时机 | 内容 |
 |:--|:--|:--|
 | `Welcome` | 首次 tick | 协议版本、会话号、构建号 |
-| `RegistryMeta` | 启动一次；`Menu` 中内容刷新时重发；`Playing` 中不发 | `schema`/`content` 与注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口与单线图端口布局、挂点的键/文本键/回路相号、地图模型、度量、符号、放置规则）、地块类型（外观、属性标签、放置闸门）、**地图预设（图层、高程层、地块规则、起始场景）**、单位、标签、数据表、渲染需要的规则与文本键 |
+| `RegistryMeta` | 启动一次；`Menu` 中内容刷新时重发；`Playing` 中不发 | `schema`/`content` 与注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口与单线图端口布局、挂点的键/文本键/回路相号、地图模型、度量、符号、放置规则）、地块类型（外观、属性标签、放置闸门）、**地图规格（生成器、图层、高程层、地块规则）与场景预设列表（键、名称、MapSpecId；不含 StartupScene）**、单位、标签、数据表、渲染需要的规则与文本键 |
 | `SessionState` | 状态变化 | `Boot/Menu/Running/Paused/Failed/CoreInvalid/Fatal` + 原因 |
-| `WorldFull` | 新建/读档/重同步 | 世界全量（线格式对象、引用为 `ObjId`，含地形种子、预设与地块覆盖版本）+ `world_version` |
+| `WorldFull` | 新建/读档/重同步 | 世界全量（线格式对象、引用为 `ObjId`，含地形种子、`MapSpec` 与地块覆盖版本）+ `world_version` |
 | `WorldDelta` | 有对象/装配相关改动时（含 `finish_edits` 失败的批；纯地图批不发） | `Vec<ModelOp>`（Add/Remove/Update，Update 带完整对象）+ `world_version` |
 | `Table` | 结构变化且 `finish_edits` 成功后 | `SceneTable`（`table_version`、`world_version`、行集合） |
 | `Snapshot` | ≥ 100 ms 墙钟 | `table_version`、`sim_time`、`Vec<f32>` 值 |
@@ -1727,7 +1778,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 
 - 模型增量用完整对象而非字段补丁：对象小、增量少、应用简单，出错时整对象替换，不会出现「半更新」状态。
 - `Welcome` 不携带注册表标识：`RegistryMeta` 可能在主菜单内容刷新时重发，schema/content 以最近一次 `RegistryMeta` 为准；`WorldFull/Table/Snapshot` 必须与它配对。
-- `RegistryMeta` 只带表现子集：电气构建计划、表达式程序（含挂点位置与地图端口锚点表达式）、矩阵规格、媒体数据不进入消息；原型的线格式 `Visuals` 不带 `map_ports`（它是表达式，按引脚解析后随对象下发），只带单线图端口布局与地图模型。元件的线格式载荷带 `group`、解析好的挂点几何（`RoutePort.pos`/`height`，顺序即 `route_port` 下标）与引脚地图锚点（`Pin.map`），挂点的键、文本键与回路/相号随原型的静态描述下发，render 不必求值内容表达式。地块类型、标签、地图预设（图层、高程层、地块规则与起始场景）必须下发，render 的本地放置预览要用同一份 `mapgen`；起始场景的产物是世界对象，随 `WorldFull` 下发，不在 `Terrain` 里。
+- `RegistryMeta` 只带表现子集：电气构建计划、表达式程序（含挂点位置与地图端口锚点表达式）、矩阵规格、媒体数据不进入消息；原型的线格式 `Visuals` 不带 `map_ports`（它是表达式，按引脚解析后随对象下发），只带单线图端口布局与地图模型。元件的线格式载荷带 `group`、解析好的挂点几何（`RoutePort.pos`/`height`，顺序即 `route_port` 下标）与引脚地图锚点（`Pin.map`），挂点的键、文本键与回路/相号随原型的静态描述下发，render 不必求值内容表达式。地块类型、标签、地图规格（生成器、图层、高程层、地块规则）与场景预设列表必须下发，render 的本地放置预览要用同一份 `mapgen`；`StartupScene` 不下发，起始场景的产物是世界对象，随 `WorldFull` 下发，不在 `Terrain` 里。
 - 渲染收到新的 `RegistryMeta` 时整体替换注册表并清空所有注册表派生缓存；`Playing` 中收到 `RegistryMeta` 视为协议错误（main 不得发送）。
 - `WorldFull` 与 `WorldDelta` 都带 `world_version`，渲染据此拒绝过期增量。模型增量可以先于新表到达（见「提交与重建」的失败语义）：渲染继续使用旧表，新增对象在表里没有行时取不到值、旧表中已删对象的行忽略，`Table` 迟到不触发重同步。
 - 两侧用 `schema/content` 校验一致性；render 只校验 `schema` 与它的解码实现，`content` 由 main 在会话与读档时校验。
@@ -1737,7 +1788,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 | 消息 | 时机 | 内容 |
 |:--|:--|:--|
 | `Ready` | 首帧 | 协议版本 |
-| `SessionCmd` | `Menu` 或 `Playing` | `NewWorld { map, start, load_level, start_of_day }`（仅 `Menu`）/ `BackToMenu`（仅 `Playing`）/ `Quit`（仅 `Menu`） |
+| `SessionCmd` | `Menu` 或 `Playing` | `NewWorld { map, load_level, start_of_day }`（仅 `Menu`）/ `BackToMenu`（仅 `Playing`）/ `Quit`（仅 `Menu`） |
 | `Cmd` | 用户编辑 | `Vec<EditCmd>`（见「编辑」）；仅 `Playing` |
 | `Ops` | 用户操作/时间控制 | `Vec<RuntimeOp>`；仅 `Playing` |
 | `TerrainRequest` | 视口变化 | `focus`（视口中心块坐标）+ 可见块列表（带请求号）；main 固定返回 LOD0，抽稀由 render 做 |
@@ -1772,7 +1823,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 
 首版只实现沙盒（与 `features.md` 一致），但世界、元件与界面从第一天起按三种模式共用：
 
-- **开局**：`NewWorld { map, start, load_level, start_of_day }`。`start` 为空地起家、种子电网、示例电网三种；`start_of_day` 是秒（0..86400），渲染把对话框里的起始时刻换算成它。种子与示例世界由内容包里的场景构造器搭出来（同一套原型与命令，不走特殊路径），所以它们也能被玩家拆改。
+- **场景预设**：`NewWorld { map, load_level, start_of_day }`。`map` 是 `MapPresetId`，每个预设已经包含地形（`MapSpec`）和开局设施（`StartupScene`）；空地、种子、示例是不同预设，没有单独的 `start` 维度。`start_of_day` 是秒（0..86400），渲染把对话框里的起始时刻换算成它。种子与示例世界由内容包里的场景构造器用同一套原型与 `SceneOp` 搭出来（普通对象与 `Line`，不走特殊路径），所以它们也能被玩家拆改。
 - **目标清单**：注册表里一组声明式规则（如「给 1000 户居民供电」「建成一条 500 kV 线路」「连续 1 小时电压合格」），由统计值与模型事件求值，随 `Objectives` 下发；完成只记录，不强制。
 - **教学**：教学脚本是渲染侧的一串卡片与高亮，判断条件用目标清单的同一套条件；main 不做教学状态机。
 - **任务/生涯**（后续）：在 `GameWorld` 外增加预算、合同、工期等层，不改变世界与仿真；预留 `RunState.mode` 与 `GameSession` 的扩展段。
@@ -1781,15 +1832,15 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 
 与 `features.md` 的「首版包含」对齐，main 首版交付：
 
-- 注册表与内容包：原型、地块类型、符号、度量、规则、数据表、预设；启动校验与内容哈希；内容形态待定（首版用 `ccineud-common` 的 `content` 模块构造器）。
-- 沙盒模式：两张起始地图的确定性地形生成、地面覆盖编辑（铺地）、起始区域的既有设施/装饰生成成普通对象、三种开局（空地/种子电网/示例电网）。
+- 注册表与内容包：原型、地块类型、符号、度量、规则、数据表、预设、地图规格与场景预设；启动校验与内容哈希；内容形态待定（首版用 `ccineud-common` 的 `content` 模块构造器）。
+- 沙盒模式：两张起始地形的确定性地形生成、地面覆盖编辑（铺地）、起始区域的既有设施/装饰/电网生成成普通对象、六种场景预设（两张地形 × 空地/种子/示例）；没有独立的开局选择维度。
 - 全部元件彼此独立：没有站址/厂站/负荷区容器，元件库（母线、开关、变压器、发电机、无功设备、线路、负荷、接地网）、杆塔这类结构元件及其架空线挂点、引脚与线路、单线图分组框、显示分组、地图物；居民楼是普通元件。
 - 元件的地图三维模型与地图端子锚点（注册表数据，所有固定端口都有锚点）、显式的两视图放置、地图上的端子显示与接线；抽头只在单线图创建与接线（地图上按元件中心汇聚）。
 - 地形：无限地图的区块加载/卸载与地形生成，`PackedIntArray` + 调色板的区块缓存，稀疏 `ChunkEdit`，按标签的地块放置闸门。
 - 装配与仿真：原型计划编译、线路组的多相 π 型装配与短线路纯电阻装配、元件级与线路组级增量装配、10 Hz 推进、流速与暂停、负荷注入、显示表与快照、告警规则、统计与历史。
 - 编辑：通用命令批、注册表驱动的校验、撤销/重做、状态槽运行操作。
 - 组合根与会话：启动进入主菜单（无世界）；主菜单新建/读档建立 `GameSession`；退出到主菜单先保存再销毁会话；注册表可在主菜单按内容 stamp 刷新，`Playing` 中不换。
-- 存档：8 个手动槽 + 自动存档 + 退出存档；`GameSession::to_bytes` / 读档解码直接往返，core 世界用 `export_state` 整份保存（配置在 blob 内）、`World::restore` 整份还原，模型、运行状态、绑定表与 UI blob 一起编码；地形只存种子、预设与 `ChunkEdit`，区块缓存不存档。
+- 存档：8 个手动槽 + 自动存档 + 退出存档；`GameSession::to_bytes` / 读档解码直接往返，core 世界用 `export_state` 整份保存（配置在 blob 内）、`World::restore` 整份还原，模型、运行状态、绑定表与 UI blob 一起编码；地形存 `MapSpec`、`seed` 与 `ChunkEdit`，区块缓存不存档。
 - 消息协议：本文定义的全部消息、增量与重同步、地形块按需生成与加载/卸载、注册表表现子集下发。
 
 不做（与 `features.md` 的首版排除项一致）：任务与生涯、经济与合同、保护与故障、AVR/AGC、HVDC/FACTS、新能源与储能、商业/工业负荷、T 接与跨回路互感（同塔两回之间的耦合）、多人。
@@ -1867,9 +1918,9 @@ ccineud-main/
 - **句柄**：main 内部句柄不带代数、与 core 同形；删除后立即从模型里摘除，越界与空槽被拒绝。跨 crate 一律用 `ObjId`：一个编号只属于一个逻辑对象；撤销恢复同一对象时编号重现，删除后到恢复前解析失败，恢复后仍是同一对象而不会命中新对象；读档后按固定顺序重新发号。
 - **端口与网络**：固定端口顺序与原型的声明一致；每个固定端口恰好一条 `PortBind`，抽头只挂在 `Proto.taps` 声明的网络上；端口引脚与其绑定的网络同类，所以母线端口与同一导体的抽头必然合并；每个 `Internal` 网络槽恰有一个 `ProtoNet` 节点，`WorldGround`/`Earth` 槽分别映射到唯一的接地网节点与地节点；元件之间不共享 core 节点，任何跨元件连接都是 `Line`；地节点唯一且是偏好参考点。
 - **线路几何**：`line_geometry` 是 main 与 render 共用的纯函数；`length_km` 等于「两端引脚锚点 + 路由节点」折线的二维长度、非负；两端引脚必须属于不同元件（`SameElementLine` 拒绝规则可测试）。`route_port` 解析出的挂点位置随放置旋转变化（`route_point` 是同一份实现），`Waypoint` 与挂点混排时折线顺序不变。线路骨架（两端元件占地中心 + `Waypoint` + 塔位中心）与组骨架长度用同一套规则，骨架里不含挂点下标，同一条线路换挂点（`route_port`）不改变骨架。
-- **地图生成与区块**：`mapgen` 是 main 与 render 共用的纯函数；同一 `(preset, seed, chunk)` 得到逐位相同的 `ChunkTerrain`，同一 `(preset, seed)` 得到同一组起始场景放置。区块只含地形（地块类型/高程/变体），不含任何 `Element`/`Prop`/`Line`；`ChunkEdit` 只含地块类型覆盖，不含对象；区块卸载再加载、或缓存全清后重算，结果逐位相同；`PackedIntArray` 的 `get`/`set`/`fill` 与调色板增长/转直接模式、`compact` 前后读出的 `TileCell` 完全一致；缓存状态不影响模型、装配、仿真与存档。
+- **地图生成与区块**：`mapgen` 是 main 与 render 共用的纯函数；同一 `(MapSpec, seed, chunk)` 得到逐位相同的 `ChunkTerrain`，同一 `(MapPreset, seed)` 得到同一组起始场景放置（含 `SceneOp` 的精确对象与连线）。区块只含地形（地块类型/高程/变体），不含任何 `Element`/`Prop`/`Line`；`ChunkEdit` 只含地块类型覆盖，不含对象；区块卸载再加载、或缓存全清后重算，结果逐位相同；`PackedIntArray` 的 `get`/`set`/`fill` 与调色板增长/转直接模式、`compact` 前后读出的 `TileCell` 完全一致；缓存状态不影响模型、装配、仿真与存档。
 - **放置闸门**：`Tile.place` 按原型标签求值，`deny` 优先于 `allow`；足迹的每个地块都要通过；`allow = None` 不限、`Some(空)` 一律拒绝、`Some(非空)` 至少命中一个；放置与移动走同一套校验；`Line` 不做地块闸门，杆塔作为 `Element` 照常求值。
-- **起始场景**：只在新世界创建时运行，产物是普通 `Element`/`Prop`，进模型、进存档、可删除、始终加载；读档不重跑；起始区域外没有既有设施。
+- **起始场景**：只在新世界创建时运行，产物是普通 `Element`/`Prop`/`Line`，进模型、进存档、可删除、始终加载；`SceneOp` 的顺序固定（精确对象 → 程序化对象 → 连线），读档不重跑；起始区域外没有既有设施。
 - **地图模型与端子**：每个元件有地图模型（`Visuals.map`），每个固定端口都有地图锚点，由注册表锚点与元件放置解析，随 `MoveMap`/旋转更新；抽头没有地图锚点，线路在那一端取元件占地中心。地图接线与单线图接线是同一条 `DrawLine`，main 的校验不看视图。
 - **分组与独立放置**：`group_id` 只是元件上的一个整数，分组框是纯派生几何，不进模型、不进存档、不影响装配与校验；每个元件的地图位置与单线图位置只由命令给出，元件之间没有自动排版或归属关系；同组元件不共享电气、放置或生命周期。
 - **装配**：同一模型整体装配与增量维护结果逐项一致；计划编译与手写「黄金网表」逐项一致；变压器按满秩装配；结构元件（杆塔）不产生 core 节点或元件，挂点也不产生引脚或节点，移动/旋转/改参数/删除杆塔只重算线路几何与线路组的 $\ell$、矩阵（跨阈值时改变模式并重建组）；带额外未知量的原型（若将来引入）随 core 状态一起存档、不破坏绑定。
@@ -1899,13 +1950,13 @@ ccineud-main/
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象、原型与状态；`Dynamic` 不可存档，main 不使用 | ✅ |
 | `ccineud-core` | 不设容量上限；规模由上层内容与参数决定，非法声明以诊断返回 | ✅ |
 | `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry` 与按指定空闲槽位写回的 `insert_at`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |
-| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、地块类型、标签、度量、单线图符号、地图模型与地图端口锚点、规则与规则程序、表达式与 `Instr` 指令集、原语、地图预设与图层、起始场景、结构元件的挂点定义）；纯函数 `mapgen`（图层求值、`generate_chunk`、`build_startup_scene`、放置谓词求值）与 `line_geometry`（挂点解析、线路骨架、折线与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、地块类型、符号、度量、规则、预设、场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
+| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、地块类型、标签、度量、单线图符号、地图模型与地图端口锚点、规则与规则程序、表达式与 `Instr` 指令集、原语、地图规格与场景预设、起始场景与 `SceneOp`、结构元件的挂点定义）；纯函数 `mapgen`（图层求值、`generate_chunk`、`build_startup_scene`、放置谓词求值）与 `line_geometry`（挂点解析、线路骨架、折线与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、地块类型、符号、度量、规则、预设、地图规格、场景预设与场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx` / `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
-| `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号、地图模型、地块类型、度量、地图预设与挂点描述，以及对象载荷里的引脚地图锚点；把 `RegistryMeta` 当作可整体替换的注册表（启动一次，主菜单内容刷新时重发），在 `Menu` 中清空世界镜像；用同一份 `mapgen`/`line_geometry`（含 `route_point`）做预览；不假设 main 的 tick 与帧对齐 | — |
+| `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号、地图模型、地块类型、地图规格、场景预设与挂点描述，以及对象载荷里的引脚地图锚点；把 `RegistryMeta` 当作可整体替换的注册表（启动一次，主菜单内容刷新时重发），在 `Menu` 中清空世界镜像；用同一份 `mapgen`/`line_geometry`（含 `route_point`）做预览；不假设 main 的 tick 与帧对齐 | — |
 
 ## 扩展点
 
-- **内容扩展（无需改引擎）**：加元件/线路/地图物/地块类型/标签/符号/地图模型/地图端子锚点/度量/告警规则/统计/地图预设/起始场景/开局。验收标准见「不变量与测试」。
+- **内容扩展（无需改引擎）**：加元件/线路/地图物/地块类型/标签/符号/地图模型/地图端子锚点/度量/告警规则/统计/地图规格/场景预设/起始场景。验收标准见「不变量与测试」。
 - **新原语或新行为**：需要新的电气变体时改 `ccineud-core`（并升存档版本）；需要新的状态驱动器时改 main 的闭集 `Behavior`（首版只有注入）。这是有意的边界，不做脚本化。
 - **抽头的地图锚点**：抽头目前只在单线图上创建与接线，接在抽头上的线路在地图上以元件中心为端点；要让它在地图上也有位置，需要给内部网络声明一组可放置的锚点（内容结构）并扩展 `AddTap` 与线路几何，首版不做。
 - **图元集合扩展**：渐变、贴图、3D 网格、粒子属于 render 扩展；内容只能用封闭的矢量与挤出图元组合。

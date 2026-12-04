@@ -298,8 +298,8 @@ pub struct FixtureView {          // Harness 保留的部分
 | 夹具 | 内容 | 用途 |
 |:--|:--|:--|
 | `baseline()` | `ccineud-common::content::build()` 的完整首版内容 | 绝大多数用例；与真实内容一致 |
-| `minimal()` | 1 个元件原型（含单线图符号、地图模型与端子锚点）、1 个结构元件原型（2 挂点）、1 个线路原型、1 个地图物、1 地块类型、1 地图预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
-| `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新地块类型 + 新地图物 + 新符号 + 新地图模型/端子锚点 + 新度量/规则 | 内容边界验收：只改内容，main/render 零改动 |
+| `minimal()` | 1 个元件原型（含单线图符号、地图模型与端子锚点）、1 个结构元件原型（2 挂点）、1 个线路原型、1 个地图物、1 地块类型、1 个 `Uniform` 地图规格、1 个场景预设、1 度量、1 规则、1 单位、1 标签 | 手算期望值与小型黄金网表；避免完整内容变化导致断言脆弱 |
+| `extended()` | `baseline` + 避雷器原型 + 新塔型（64 挂点）+ 新地块类型 + 新地图物 + 新符号 + 新地图模型/端子锚点 + 新度量/规则 + 新场景预设 | 内容边界验收：只改内容，main/render 零改动 |
 | `stress()` | `baseline` + 高维原型（64 相、128 固定端口、64 挂点、16 内部网络） | 无容量上限、线性展开、计划缓存 |
 | `invalid(rule)` | 对 12 条启动校验各造一份违规注册表 | `IT-REG` 负例；每份只违反一条，便于定位 |
 | `alternate_thresholds()` | `baseline` + 改过的电压/频率/负载阈值表 | 告警规则数据驱动 |
@@ -534,7 +534,7 @@ impl Rng {
 | `IT-DET-005` | 同一模型「整体装配」与「逐元件/逐线路组增量维护」 | 按 `NodeKey`/`PartKey` 归属与端子连接逐项相同（不比较槽位下标） |
 | `IT-DET-006` | 随机编辑序列固定 64 个 seed，每 seed 200 步 | 每步 oracle 通过；最终模型/表/存档一致 |
 | `IT-DET-007` | 计划展开：同一 `(ProtoId, dims)` 编译两次、不同实例各一次 | 程序与部件编号逐项相同 |
-| `IT-DET-008` | 地图生成：同一 `(preset, seed, chunk)` 在 main 与 render 侧 `mapgen` 各求一次 | `ChunkTerrain` 逐位相同；起始场景放置逐项相同，无装饰数组 |
+| `IT-DET-008` | 地图生成：同一 `(MapSpec, seed, chunk)` 在 main 与 render 侧 `mapgen` 各求一次 | `ChunkTerrain` 逐位相同；起始场景放置（含 `SceneOp` 连线）逐项相同，无装饰数组 |
 | `IT-DET-009` | 线路几何：main 与 render 侧 `line_geometry` 各求一次 | 端点、折线、长度、骨架逐项相同 |
 | `IT-DET-010` | 高流速 600× 下连续 10 s 墙钟 | 快照仍 10 Hz；`sim_time` 与 `achieved_speed` 一致；无 NaN |
 | `IT-DET-011` | 录制「主菜单 → 新世界/读档 → 完整会话 → 退出」的消息与命令/操作流，在全新实例上重放 | 每步 `Ack`、`RegistryMeta`/世界消息序列与轨迹摘要相同；最终存档字节相同 |
@@ -675,8 +675,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SESS-001` | 启动握手：首 tick 发 `Welcome`，`Ready` 后发 `RegistryMeta`，进入 `Menu` | 字段齐全（协议版本、会话号、构建号；`RegistryMeta` 带 schema/content）；`RegistryMeta` 可被 render 子集类型解码；**主菜单没有世界**，`WorldFull/Table/Snapshot` 一条都没有；`ListSaves` 可用 |
 | `IT-SESS-002` | `Ready` 之前渲染发 `Cmd`/`Ops` | 拒绝（错误码）；保持 `Boot`；不 panic |
 | `IT-SESS-003` | 重复 `Ready` | 幂等处理；不得重复发 `Welcome`、不得建会话；已发的 `RegistryMeta` 不因重复 `Ready` 重发 |
-| `IT-SESS-004` | 主菜单 `NewWorld` 覆盖两张地图 × 三种开局 × `load_level` 边界（0.5、1.0、2.0）× `start_of_day`（0、21600、86399） | 每次成功新建 `GameSession` 并进入 `Running`；`WorldFull + Table + Snapshot`；种子电网/示例电网对象数与内容声明一致 |
-| `IT-SESS-005` | 主菜单 `NewWorld` 参数非法：地图/开局未知、`load_level` 越界、`start_of_day` 越界或 NaN、`GameConfig.default_sim` 非法（如空 `step_levels`） | 拒绝并保持 `Menu`；不创建会话；注册表与存档列表不变 |
+| `IT-SESS-004` | 主菜单 `NewWorld` 覆盖六种场景预设（两张地形 × 三种开局；每个 `MapPreset` 自带地形与起始场景）× `load_level` 边界（0.5、1.0、2.0）× `start_of_day`（0、21600、86399） | 每次成功新建 `GameSession` 并进入 `Running`；`WorldFull + Table + Snapshot`；种子电网/示例电网对象数、线路数与拓扑和 `MapPreset.startup` 的声明一致 |
+| `IT-SESS-005` | 主菜单 `NewWorld` 参数非法：`map` 未知、`load_level` 越界、`start_of_day` 越界或 NaN、`GameConfig.default_sim` 非法（如空 `step_levels`） | 拒绝并保持 `Menu`；不创建会话；注册表与存档列表不变 |
 | `IT-SESS-006` | `Playing` 中发 `NewWorld` 或 `Load` | 拒绝（非法迁移）；当前会话、模型、表与时间全部不变；旧 `ObjId` 仍有效；要换游戏必须先 `BackToMenu` |
 | `IT-SESS-007` | `BackToMenu`：运行中、暂停中、失败中、`CoreInvalid` 中 | 先写绑定槽或 `save.auto`，再销毁 `GameSession` 并进入 `Menu`；世界不再推进；命令被拒；`session()` 不可用；退出存档失败仍回 `Menu`，只记日志/诊断 |
 | `IT-SESS-008` | `Quit` / `Exit`：主菜单正常、有待完成写；`Playing` 中发送 | `Menu` 中返回 `Exit`，已提交的写完成、未完成的读/列表丢弃；`Playing` 中拒绝且状态不变 |
@@ -707,14 +707,14 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-REG-005` | 挂点约束：带电气端口或原语的原型声明挂点、挂点键重复、位置表达式引用状态/维度、结构元件 0 挂点 | 逐条拒绝（校验第 9 条） |
 | `IT-REG-006` | 型号数据表：`r0/x0/c0` 为负、两者同时为 0、`k_x/k_c` 为负或 ≥1、列缺失 | 逐条拒绝（校验第 11 条） |
 | `IT-REG-007` | 接地网：`Earth` 槽出现在非 `grounding` 原型上、`grounding` 原型缺 `WorldGround`↔`Earth` 的 `Resistor`、同一计划出现两个 `Earth` 或两个 `WorldGround` 槽 | 拒绝（校验第 10 条） |
-| `IT-REG-008` | 地图预设：图层依赖成环、`elevation` 层不存在、`tiles`/`fallback` 地块类型不存在、`SceneRule.proto` 非 `Element`/`Prop`、有端口原型缺 `diagram` | 逐条拒绝（校验第 8 条） |
+| `IT-REG-008` | 地图规格与场景预设：`MapSpec` 图层依赖成环、`Seed` 时 `elevation` 层不存在、`tiles`/`fallback` 地块类型不存在、`Uniform` 却带图层/规则、`MapPreset.map` 不存在、`SceneRule.proto` 非 `Element`/`Prop`、有端口原型缺 `diagram`、`SceneOp` 局部 id 重复/端点未定义/端口越界/线路角色错误/杆塔引用未定义 | 逐条拒绝（校验第 8 条） |
 | `IT-REG-009` | 符号：多边形不闭合、颜色引用不存在、`owner` 不存在/不匹配、变体引用不存在状态槽 | 逐条拒绝（校验第 6 条） |
 | `IT-REG-010` | 全部元件原型 × 预设 × 维度组合编译计划 | 无 `ContentError`；计划缓存的键覆盖全部组合 |
 | `IT-REG-011` | 同一 `(ProtoId, dims)` 编译两次 | 程序、部件编号、端子数逐项相同 |
-| `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新地块类型/新地图物/新符号/地图模型/端子锚点/度量 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
-| `IT-REG-013` | `RegistryMeta` 编解码：用 render 子集类型 + 无 `content` feature 的解码器 | 成功；不含构建计划/表达式程序（含地图端口锚点表达式）/矩阵规格/媒体数据；含 schema/content、地图预设、图层、挂点描述、单线图符号与地图模型；同一注册表重发字节相同 |
+| `IT-REG-012` | `extended` 夹具：避雷器 + 64 挂点塔 + 新地块类型/新地图物/新符号/地图模型/端子锚点/度量 + 新场景预设 | 放置、接线、架线、仿真、告警、显示表、存档、读档、渲染子集解码全部可用；main/render 无新增类型分支（以 `IT-BND-003` 的 grep 门禁配合） |
+| `IT-REG-013` | `RegistryMeta` 编解码：用 render 子集类型 + 无 `content` feature 的解码器 | 成功；不含构建计划/表达式程序（含地图端口锚点表达式）/矩阵规格/媒体数据；含 schema/content、`MapSpec`（生成器/图层/高程层/地块规则）、`MapPreset` 列表（键/名称/MapSpecId）、挂点描述、单线图符号与地图模型；不含 `StartupScene`；同一注册表重发字节相同 |
 | `IT-REG-014` | 存档的 content/schema 与当前注册表不符 | 读档整体拒绝并指出不符项；主菜单与注册表不动，无会话产生 |
-| `IT-REG-015` | 地图生成确定性：`(preset, seed, chunk)` 两次、负坐标块、跨块边界 | `ChunkTerrain` 逐位相同；起始场景产物是普通对象、随存档保存，不随区块 |
+| `IT-REG-015` | 地图生成确定性：同一 `(MapSpec, seed, chunk)` 两次、负坐标块、跨块边界 | `ChunkTerrain` 逐位相同；起始场景（含 `SceneOp` 精确对象与连线）产物是普通对象/线路、随存档保存，不随区块 |
 | `IT-REG-016` | `line_geometry` 黄金值：端点取两端 `Pin.map`、抽头端退化到元件占地中心、`Waypoint`/`Tower` 混排、旋转 90/180/270 | 与手算值一致（容差 1e-9）；`BadRoutePort` 等拒绝规则返回诊断 |
 | `IT-REG-017` | 计划缓存：重复 `(ProtoId,dims)` 不新增；不同 dims 各一条；内容哈希变化后旧缓存失效 | 缓存条目数与组合数一致；哈希变化触发 `ContentError` 拒绝旧档 |
 | `IT-REG-018` | `stress` 夹具：64 相、128 端口、64 挂点、16 内部网络 | 计划展开与装配线性完成（时间上限宽松，只防二次方）；无容量常量截断 |
@@ -741,7 +741,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-MAP-011` | 元件地图放置与 `Pin.map` 更新：`Place` 给矩形、`MoveMap`/`MoveDiagram`/旋转/`SetParams` 之后 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；抽头保持 `None`；引用它的线路 `length_km` 同步更新；没有自动排版 |
 | `IT-MAP-012` | 地图模型与端子投影：`Visuals.map` 三角化、`Pin.map` 投到屏幕 | 元件模型按 `Placement.map` 绘制；端子屏幕位置与 `Pin.map` 投影一致；没有地图锚点的引脚（抽头）不画 |
 | `IT-MAP-013` | `PackedIntArray` 与调色板容器：单值、局部调色板、直接模式、跨字读写、调色板增长/转直接模式、`compact` | 每一步读出的 `TileCell` 与逐项写入一致；`compact` 前后语义不变；同一块导出字节固定 |
-| `IT-MAP-014` | 起始场景：同一 `(preset, seed)` 生成两次；换种子；读档 | 放置列表逐项相同（原型/预设/占地/单线图位置/发号顺序）；产物是普通 `Element`/`Prop`、可删除、随存档往返；读档不重跑 |
+| `IT-MAP-014` | 起始场景：同一 `(MapPreset, seed)` 生成两次；换种子；读档 | 执行顺序固定（fixture Place → 规则 → fixture Connect）；放置列表与连线列表逐项相同（原型/预设/占地/单线图位置/发号顺序）；种子/示例的线路拓扑与端点一致；产物是普通 `Element`/`Prop`/`Line`、可删除、随存档往返；读档不重跑 |
 
 ## 用例清单（二）：编辑命令
 
@@ -1102,7 +1102,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-PROTO-013` | 未知 `ProtoId`/`MetricId`/`TileId`/`ObjKind` | 整条对象/消息拒绝；不猜测、不默认 0 |
 | `IT-PROTO-014` | `Ack` 对账 | 每个 `Cmd`/`Ops` 一个 `Ack`；`req` 匹配；超时未到按同步错误处理 |
 | `IT-PROTO-015` | `ObjRef` 种类不符 | 错误码；不应用到错误竞技场 |
-| `IT-PROTO-016` | `RegistryMeta` 表现子集 | 用 render 类型解码；无 `content` feature；含 schema/content、符号/地块类型/地图预设/挂点描述；同一注册表重复编码字节相同 |
+| `IT-PROTO-016` | `RegistryMeta` 表现子集 | 用 render 类型解码；无 `content` feature；含 schema/content、符号/地块类型/`MapSpec`/`MapPreset` 列表/挂点描述，不含 `StartupScene`；同一注册表重复编码字节相同 |
 | `IT-PROTO-017` | 随机字节 fuzz 10 000 例 | 解码不 panic；错误有界；内存不爆炸 |
 | `IT-PROTO-018` | 随机「形状合法、内容非法」消息 fuzz 5 000 例 | main 不 panic；错误码稳定；会话状态不乱 |
 | `IT-PROTO-019` | 消息量预算 | `WorldDelta` 数百 B–数 KB；`Table` 数十–数百 KB；`Snapshot` 行数 × 4 B；`WorldFull` 线性 |
@@ -1137,7 +1137,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SAVE-022` | 主菜单读不存在的槽 | 明确错误；主菜单与注册表不动，不产生会话 |
 | `IT-SAVE-023` | 自动存档：5 分钟墙钟 | 只在 `Playing`；到点且无待提交编辑、非 `CoreInvalid` 时写 `save.auto`；失败只记日志、不打断；不改变绑定槽 |
 | `IT-SAVE-024` | 自动存档跳过条件 | 有待提交编辑/`CoreInvalid`/在 `Menu` 时不写；下一次满足条件再写 |
-| `IT-SAVE-025` | 设置键 `settings` | UI blob + main 小项（上次流速/地图预设）分段；不含默认仿真配置；与存档键互不影响 |
+| `IT-SAVE-025` | 设置键 `settings` | UI blob + main 小项（上次流速/场景预设）分段；不含默认仿真配置；与存档键互不影响 |
 | `IT-SAVE-026` | `LoadSettings`/`SaveUi` 时序 | 启动先读设置再应用；`SaveUi` 每 2 s 节流；进世界/存档/退出前各一次；只影响 `GameConfig.last_speed`/`last_map` 与下一局 |
 | `IT-SAVE-027` | `Playing` 中连续两次 `Save`；`Menu` 中连续两次 `Load` | 请求按 FIFO 完成；后发起的覆盖；无半写；`OpId` 不混淆 |
 | `IT-SAVE-028` | 大世界存档 | 数 MB 量级；`export_state` 成功；保存/读档在允许的卡顿内；字节可复现 |
@@ -1184,7 +1184,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ROBUST-004` | 10 000 条消息一次性灌入 | 有界处理；不 OOM；会话状态不乱 |
 | `IT-ROBUST-005` | 重复/乱序/回绕的请求号与序号 | 明确规则；不串批、不把结果给错请求 |
 | `IT-ROBUST-006` | 未知错误码/新增枚举变体的解码 | 拒绝并计协议错误；不 panic |
-| `IT-ROBUST-007` | 空世界/空注册表子集/无地图预设 | 启动校验拒绝或安全空世界（固定一种）；不崩溃 |
+| `IT-ROBUST-007` | 空世界/空注册表子集/无场景预设 | 启动校验拒绝或安全空世界（固定一种）；不崩溃 |
 | `IT-ROBUST-008` | 32 位/wasm 指针与 `usize` 假设 | `cargo build --target wasm32-unknown-unknown` 通过；无平台类型泄漏 |
 | `IT-ROBUST-009` | 所有错误路径 | 错误码稳定；本地化键存在；无 unwrap/expect 触发 panic |
 | `IT-ROBUST-010`（长跑） | fuzz 随机命令序列 4096 seed × 1000 步 | oracle 每步通过；失败可收缩；无 panic |
@@ -1225,7 +1225,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 步骤与断言：
 
-1. 启动进入主菜单，再 `NewWorld`：江湾地图、空地起家、06:00、负荷水平 1.0；
+1. 启动进入主菜单，再 `NewWorld`：选择「江湾·空地」场景预设、06:00、负荷水平 1.0；
 2. 建 220 kV 发电站：发电机、升压变、母线、出线断路器、厂用负荷、接地网逐个 `Place`，厂站外观（围墙、道路、主控楼）用普通元件与地图物手工摆放；断言元件数、端口数、接地网元件存在、世界里没有任何站址容器；
 3. 架 220 kV 架空线到 220/110/10 kV 变电站侧（三绕组变、母线、进出线断路器、无功补偿、接地网）；断言线路长度非零、组 n=1、两端引脚锚点在地图上有位置；
 4. 从变电站送两条 10 kV 线路到两个负荷区，各若干居民楼与低压网络；断言 3 相线路组识别（若用三相工具）、同 `group_id` 的元件画在一个框里、居民楼 `load` 标签与端口；
@@ -1256,7 +1256,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 ### `E2E-004` 内容扩展（零引擎改动）
 
-`extended` 夹具：新增避雷器、新塔型（64 挂点）、新地块类型、新地图物、新符号、新地图模型/端子锚点、新度量/规则。断言：
+`extended` 夹具：新增避雷器、新塔型（64 挂点）、新地块类型、新地图物、新符号、新地图模型/端子锚点、新度量/规则、新场景预设。断言：
 
 - 启动校验通过、`content` 哈希不同；
 - 放置、接线、架线、仿真、告警、显示表、存档、读档、`RegistryMeta` 解码全部可用；
@@ -1267,13 +1267,13 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 `CoreInvalid` → 修结构 → 恢复 → 存档成功；求解失败 → 编辑 → 自动重试 → 恢复；存档损坏 → 主菜单拒绝且无会话产生；存储 `Quota` → 手动保存失败 → 换槽成功；退出存档失败 → 仍回主菜单并保留旧档。断言：状态机、时间、告警、日志、表版本、会话销毁与主菜单状态全部正确。
 
-### `E2E-006` 三种开局 × 两张地图
+### `E2E-006` 六种场景预设
 
-主菜单 `NewWorld` 6 种组合，每种各跑 60 s 仿真后 `leave_game` 再开下一种（空地可能无电源，允许电压为零）：
+主菜单 `NewWorld` 选择六个 `MapPreset`（两张地形 × 空地/种子/示例；每个预设自带地形与起始场景），每种各跑 60 s 仿真后 `leave_game` 再开下一种（空地可能无电源，允许电压为零）：
 
-- 种子电网/示例电网：对象数、拓扑、初始告警与内容声明一致；
+- 种子电网/示例电网：对象数、线路数、拓扑、初始告警与 `MapPreset.startup` 的声明一致；
 - 空地：只有城镇与居民楼对象，无电气对象；
-- 全部可存档、退出、从主菜单读档、继续；地形种子/preset 相同则地形一致；跨局 `ObjId` 不复用。
+- 全部可存档、退出、从主菜单读档、继续；同一 `MapSpec` + seed 则地形一致；跨局 `ObjId` 不复用。
 
 ### `E2E-007` 时间、流速与暂停
 
@@ -1327,7 +1327,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 | 游戏操作 | 命令/消息 | 用例组 |
 |:--|:--|:--|
-| 主菜单新世界（地图/开局/负荷/时刻） | `SessionCmd::NewWorld` | `IT-SESS-004/005/006`、`E2E-006` |
+| 主菜单新世界（场景预设/负荷/时刻） | `SessionCmd::NewWorld` | `IT-SESS-004/005/006`、`E2E-006` |
 | 主菜单打开存档 | `StorageCmd::Load` | `IT-SESS-004/007/021`、`IT-SAVE-001..018` |
 | 退出到主菜单（保存并销毁会话） | `SessionCmd::BackToMenu` | `IT-SESS-007/023`、`IT-SAVE-031/032/033` |
 | 退出游戏 | `SessionCmd::Quit` / `Exit` | `IT-SESS-008/017` |
@@ -1586,7 +1586,7 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 | getter 组 | 用例 |
 |:--|:--|
 | 身份与版本（`Game::id_high_water`、`model_version`/`next_obj`/`objects`/`obj`） | `INV-MODEL-01/02/03`、`INV-SCENE-04`、`INV-SAVE-05`、`NEG-01..04` |
-| 地图（`map_preset`/`chunk_edit(s)`） | `INV-MODEL-09`、`IT-MAP-004..008` |
+| 地图（`map_spec`/`chunk_edit(s)`） | `INV-MODEL-09`、`IT-MAP-004..008` |
 | 元件（`elements`/`element`） | `INV-MODEL-04..08/10..13`、`IT-PLACE`、`IT-MOVE`、`IT-ATTR`、`IT-BUNDLE` |
 | 线路（`lines`/`line`） | `INV-MODEL-04/06`、`IT-LINE`、`E2E-002/003` |
 | 地图物（`props`/`prop`） | `INV-MODEL-05/06`、`IT-PLACE-010` |
@@ -1691,6 +1691,11 @@ impl GameSession {
 // GameWorld 的只读 getter 族见 main 文档「只读世界视图（mod API）」
 
 // ---- 驱动 ----
+pub struct NewWorldSpec {
+    pub map: MapPresetId,      // 完整场景预设；没有单独的 start
+    pub load_level: f64,
+    pub start_of_day: f64,
+}
 pub struct Harness { /* fixture, headless, game, clock, peer, req, trace */ }
 impl Harness {
     pub fn new(fixture: Fixture) -> Harness;

@@ -128,8 +128,8 @@ main 是唯一权威，render 保存一份只读镜像用于绘制与命中测�
 ```rust
 struct Mirror {
     world_version: u64,
-    registry: Registry,             // 表现子集：原型（含地图模型、端口布局、挂点键/回路相号）、地块类型、地图预设（图层、高程层、地块规则、起始场景）、符号（按 owner）、度量、规则
-    map: MapMirror,                 // 种子、预设、已收到的地形块
+    registry: Registry,             // 表现子集：原型（含地图模型、端口布局、挂点键/回路相号）、地块类型、MapSpec（生成器、图层、高程层、地块规则）、MapPreset 列表（键/名称/MapSpecId）、符号（按 owner）、度量、规则
+    map: MapMirror,                 // 种子、MapSpec、已收到的地形块
     sites: Slab<Slot<Site>>,        // 本地竞技场；句柄是 render 自己的槽位下标（含 plan 设备块/外观块）
     lines: Slab<Slot<Line>>,
     elements: Slab<Slot<Element>>,  // 含居民楼、站内设备、杆塔等带地图模型与占地的元件
@@ -497,7 +497,7 @@ enum Tool {
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- 顶栏数据来自 `SimStatus` 与 `Stats`；流速按钮直接发 `SetSpeed`/`SetPaused`。游戏内菜单有沙盒设置（负荷水平、目标清单、术语表、快捷键表）、存档入口与「退出到主菜单」；新建世界与打开存档属于主菜单。新建世界对话框收集地图、开局、负荷水平与起始时刻，把起始时刻换算成 0..86400 秒后编码成 `SessionCmd::NewWorld { map, start, load_level, start_of_day }`；主菜单打开存档发 `StorageCmd::Load`。
+- 顶栏数据来自 `SimStatus` 与 `Stats`；流速按钮直接发 `SetSpeed`/`SetPaused`。游戏内菜单有沙盒设置（负荷水平、目标清单、术语表、快捷键表）、存档入口与「退出到主菜单」；新建世界与打开存档属于主菜单。新建世界对话框从 `RegistryMeta` 的场景预设列表里选一个 `MapPreset`（每个预设已经包含地形和开局设施，没有再单独选“地图/开局”），再收集负荷水平与起始时刻，把起始时刻换算成 0..86400 秒后编码成 `SessionCmd::NewWorld { map, load_level, start_of_day }`；主菜单打开存档发 `StorageCmd::Load`。
 - 左侧建造面板按视图切换内容：地图列出来自注册表的站址、线路与带地图占地的原型，单线图列出站内元件原型；分组与顺序由 `RegistryMeta` 里的角色、标签与 `panel_group` 决定，图标来自 `symbols`。没有硬编码的「母线/开关/变压器」清单。
 - 右侧检查器按选择显示：单对象显示原型参数、状态槽、度量与可执行操作；多选显示批量操作（改参数、删除、成组）。表单由原型的 `params` 与 `states` 生成（见「表单」）。
 - 底部日志与告警：告警按级别与时间，点击定位；日志是 main 推来的事件条目（操作、编辑、诊断）。界面事件也由 main 记录，保证存档与回放一致，render 不维护自己的日志。
@@ -568,10 +568,10 @@ lib 只提供 PCM 输出，render 自带合成器：
 ### 消息处理
 
 - 帧首把 `FrameCtx.messages` 按顺序解码：`Welcome/RegistryMeta/SessionState/WorldFull/WorldDelta/Table/Snapshot/SimStatus/Terrain/Diag/Alarms/Stats/History/Log/Objectives/Storage/RestoreUi/Busy/Ack/Fatal`。新 `Table` 必须先于使用它的 `Snapshot` 到达；旧表期间快照照常（见「显示表与快照」）。`Diag` 直接并入事件日志（渲染不重复判定），可见的告警由 `Alarms` 维护。
-- `RegistryMeta` 只带表现子集（原型含单线图符号、单线图端口布局与地图模型，地块类型、**地图预设（图层、高程层、地块规则与起始场景）**、标签、符号、度量、单位、规则文本键）；电气构建计划与表达式（含地图端口锚点表达式）不进入消息。注册表到达后三角化全部符号、地图模型与地块外观；引脚的地图锚点随对象载荷下发（`Pin.map`），render 不自己求值内容表达式。之后的镜像、放置预览与表都按 `ProtoId`/`TileId`/`MetricId`/`MapPresetId` 解释。`Menu` 中收到新的 `RegistryMeta` 时整体替换并重建菜单内容；`Running` 中收到按协议错误处理。
+- `RegistryMeta` 只带表现子集（原型含单线图符号、单线图端口布局与地图模型，地块类型、**MapSpec（生成器、图层、高程层、地块规则）与场景预设列表（键、名称、MapSpecId；不含 StartupScene）**、标签、符号、度量、单位、规则文本键）；电气构建计划与表达式（含地图端口锚点表达式）不进入消息。注册表到达后三角化全部符号、地图模型与地块外观；引脚的地图锚点随对象载荷下发（`Pin.map`），render 不自己求值内容表达式。之后的镜像、放置预览与表都按 `ProtoId`/`TileId`/`MetricId`/`MapSpecId`/`MapPresetId` 解释。`Menu` 中收到新的 `RegistryMeta` 时整体替换并重建菜单内容；`Running` 中收到按协议错误处理。
 - 启动顺序：`Ready` 之后立刻发 `LoadSettings`，拿到 `SettingsResult` 再应用 UI 缩放、音量与键位。主菜单没有世界消息；`NewWorld`/`Load` 后的世界消息在 `Loading` 中缓存，等 `WorldFull + Table + Snapshot`（读档还有 `RestoreUi`）到齐再切到 `Running`。
 - 解码失败：计一次协议错误；连续 3 次或单帧超阈值 → 错误页。
-- `WorldFull` 触发镜像整体替换、编号索引重建、派生缓存全清、地形缓存保留（种子、预设与地块覆盖版本不变时复用）、选择按编号重新校验（读档后编号全部换新，等于清空）。
+- `WorldFull` 触发镜像整体替换、编号索引重建、派生缓存全清、地形缓存保留（种子、`MapSpec` 与地块覆盖版本不变时复用）、选择按编号重新校验（读档后编号全部换新，等于清空）。`WorldFull` 带 `MapSpec`，render 用它重建地形；不再从注册表里按 `MapPresetId` 反查地形。
 - `WorldFull`/`WorldDelta` 里的 `Site.plan` 带设备块与外观块（`element` 指向本地可解析的元件编号），`Pin.map` 带绝对三维锚点；增量应用时两者与引用一起转换，不做二次布局。
 - `Snapshot` 只写 `Values` 缓冲，不做布局工作；视图在构建时读值。
 - `Alarms` 是增量：新增/更新/删除；render 维护告警 id → 条目的表，列表按级别排序。
@@ -613,7 +613,7 @@ struct UiBlob {
 ```
 
 - `UiBlob` 不存选择：`ObjId` 只在运行时有效，读档后重新发号，恢复旧编号没有意义；`RestoreUi` 之后选择为空。单体与站框的本地展开集合也不进 `UiBlob`，读档清空。
-- 设置同步发 `SaveUi(blob)`：进入世界、存档、退出到主菜单前各发一次，平时节流到最多每 2 s 一次；main 把它写进 `settings` 键。main 自己的设置项（上次流速、上次地图预设、默认仿真配置）由 main 写进同一个键，不在 `UiBlob` 里。
+- 设置同步发 `SaveUi(blob)`：进入世界、存档、退出到主菜单前各发一次，平时节流到最多每 2 s 一次；main 把它写进 `settings` 键。main 自己的设置项（上次流速、上次场景预设、默认仿真配置）由 main 写进同一个键，不在 `UiBlob` 里。
 - 存档发 `StorageCmd::Save { slot, ui_blob }`（仅 `Running`），把 UI 状态与 main 的内容一起存；主菜单读档成功后 main 回 `RestoreUi(blob)`，render 恢复相机与面板。
 - 退出到主菜单：先发一次 `SaveUi`，再发 `SessionCmd::BackToMenu`；main 负责写退出存档并销毁会话，render 收到 `SessionState::Menu` 后清空镜像。
 - 没有独立的渲染侧文件；所有持久化都经 main 的 `Storage`。
@@ -636,7 +636,7 @@ struct UiBlob {
 - **镜像一致性**：增量只在版本连续时应用；`WorldFull` 后镜像与表、快照严格对齐；**模型增量可以先于新表到达**，旧表继续服务；编号在本次运行内不指向第二个对象（撤销恢复同一对象除外），旧编号不会命中新对象；读档后镜像与编号索引整体重建。
 - **表与快照**：行数对齐、版本匹配；越界取值返回 `None`；单位与格式由 `RegistryMeta` 的度量定义决定；新增对象没有表行时调用方用占位。
 - **内容边界**：render 里没有元件/地块/建筑的种类枚举，单线图符号、地图模型、两个视图的端子位置、参数表单、面板条目、度量格式都由注册表与模型数据驱动；未知 `ProtoId`/`(ProtoId, SymbolId)`/`MetricId` 用占位并记一次日志，不 panic。
-- **注册表一致性**：`RegistryMeta` 的 schema 与 render 的解码实现相容才进入世界；镜像里的 `ProtoId`、表中的 `MetricId`、符号的 `(owner, SymbolId)`、地图预设/地块规则都必须能在注册表里解析；解析失败用占位并记一次日志，不 panic。
+- **注册表一致性**：`RegistryMeta` 的 schema 与 render 的解码实现相容才进入世界；镜像里的 `ProtoId`、表中的 `MetricId`、符号的 `(owner, SymbolId)`、`MapSpec`/地块规则、`MapPreset`/`MapSpecId` 都必须能在注册表里解析；解析失败用占位并记一次日志，不 panic。
 - **缓存**：`rev` 由 render 自己维护（`Add`/`Update` 自增），不假设 main 下发版本号。
 - **三维与投影**：所有几何是三维顶点；两个视图都是正交相机（地图固定轴测、单线图俯视），缩放不改变视图旋转；没有透视与相机旋转；单线图坐标是 0.25 单位网格、落在 $z=0$；屏幕坐标与物理像素、`scale_factor` 的换算只在一处（`theme::to_screen`）。
 - **地图端子**：端子位置只取镜像的 `Pin.map`（不从注册表表达式现算）；两端都有锚点的导线才在地图上画；地图接线与单线图接线发同一条 `AddWire`；抽头与没有地图锚点的引脚不落图。
@@ -652,7 +652,7 @@ struct UiBlob {
 测试手段：
 
 - **空后端帧测试**（lib 的 `Headless`）：注入事件与消息，跑 `frame`，比较 `Draw` 列表（顶点与状态）与文字批次；对两个视图各做一组场景。
-- **共享纯函数**：`mapgen` 的同一 `(preset, seed, chunk)` 在 main 与 render 两侧得到逐字节相同的 `ChunkTerrain`、起始场景放置与谓词结果；`line_geometry` 在两侧得到同一条折线、同一组挂点高度与同一个 `length_km`（用固定夹具对照），`route_point` 的旋转合成也一致。
+- **共享纯函数**：`mapgen` 的同一 `(MapSpec, seed, chunk)` 在 main 与 render 两侧得到逐字节相同的 `ChunkTerrain`、起始场景放置与谓词结果；`line_geometry` 在两侧得到同一条折线、同一组挂点高度与同一个 `length_km`（用固定夹具对照），`route_point` 的旋转合成也一致。
 - **表延迟**：构造「`WorldDelta` 先于 `Table`」「`Table` 迟到」的序列，断言旧表继续服务、`Value` 返回 `None`、不触发重同步。
 - **符号作用域**：同一 `SymbolId` 在两个 owner 下的状态槽变体各自匹配；未知 `(ProtoId, SymbolId)` 画占位且只记一次日志。
 - **命中与布局单测**：给定世界与相机，断言点选结果、吸附候选、标签避让与折叠阈值；地图端子的投影位置与 `Pin.map` 一致，没有地图锚点的引脚不可命中。
