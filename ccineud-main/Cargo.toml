@@ -1,0 +1,18 @@
+[package]
+name = "ccineud-main"
+description = "ccineud game logic: world model, assembly, simulation, editing, files and the MainHandler composition root"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Test-only raw borrows, derived reports and fault injection.
+testkit = []
+
+[dependencies]
+ccineud-core = { path = "../ccineud-core" }
+ccineud-util = { path = "../ccineud-util" }
+ccineud-common = { path = "../ccineud-common", features = ["content"] }
+ccineud-lib = { path = "../ccineud-lib" }

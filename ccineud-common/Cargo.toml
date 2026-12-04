@@ -1,0 +1,19 @@
+[package]
+name = "ccineud-common"
+description = "ccineud wire protocol, registry data structures, map generation and the first-version content pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+# The first-version content pack. Only `ccineud-main` enables it; render depends
+# on the same crate without it.
+content = []
+
+[dependencies]
+ccineud-util = { path = "../ccineud-util" }

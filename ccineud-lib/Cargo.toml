@@ -1,0 +1,12 @@
+[package]
+name = "ccineud-lib"
+description = "ccineud platform layer: main-side tick loop, message transport and asynchronous key/value storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Record-and-inject empty backend used by integration tests and tools.
+headless = []
