@@ -113,10 +113,10 @@ enum ErrorKind { ProtocolMismatch, MainExited, SaveFailed, GfxLost }
 ```
 
 - 首帧：`Platform::run` 进入 `frame`，render 发 `Ready`，载入字体与程序化纹理，画加载页；收到 `Welcome` 与 `RegistryMeta` 后进入 `Menu`。主菜单没有世界：镜像为空，`WorldFull/Table/Snapshot` 不应出现，菜单交互（存档列表、新建世界、设置）立即可用。
-- 开始游戏：主菜单的「新建世界」发 `SessionCmd::NewWorld`，读档发 `StorageCmd::Load`；两者都进入 `Loading`，等 `WorldFull + Table + Snapshot` 到齐（读档还有 `RestoreUi`）才进入 `Running`。加载进度由 `Busy` 驱动。
-- `RegistryMeta` 可以在 `Menu` 中重发（main 内容刷新）：整体替换 `Mirror.registry` 并重建菜单的注册表派生数据；`Running` 中收到视为协议错误。`schema` 与 render 自身的解码实现不相容时进入错误页（`content` 只透传：内容由 main 构造并校验，render 不独立持有内容）。
+- 开始游戏：主菜单的「新建世界」发 `SessionCmd::NewWorld`，读档发 `StorageCmd::Load`；两者都先收到 `SessionState::Loading`，之后每 tick 一条 `Busy { phase, progress }`（`progress` 单调不减），等 `WorldFull + Table + Snapshot` 到齐（读档还有 `RestoreUi`）才进入 `Running`。加载页的进度条直接用 `Busy.progress`，阶段文案按 `Busy.phase` 取本地化文本；`Loading` 中只有 `Quit` 可用，编辑与存档界面禁用。
+- `RegistryMeta` 可以在 `Menu` 中重发（main 内容刷新）：整体替换 `Mirror.registry` 并重建菜单的注册表派生数据；`Loading`/`Running` 中收到视为协议错误。`schema` 与 render 自身的解码实现不相容时进入错误页（`content` 只透传：内容由 main 构造并校验，render 不独立持有内容）。
 - 退出到主菜单：游戏中菜单发 `SessionCmd::BackToMenu`；main 先写退出存档、销毁会话，再发 `SessionState::Menu`。render 收到后清空镜像、表、快照与地形缓存，回到 `Menu`；退出存档失败只提示，不阻止回主菜单。
-- `Quit`/`Exit` 只在主菜单提供；游戏中不直接退出程序。
+- `Quit` 只在主菜单与 `Loading` 中提供（`Loading` 中相当于放弃本次加载并退出）；游戏中不直接退出程序。
 - `SessionState::CoreInvalid` 不切换 `Session`：它只置一个状态标志并显示「结构未提交」横幅，编辑与退出照常；下一次 `SessionState::Running` 清除它。
 - main 退出或消息通道断开：显示错误页并提供「返回主菜单」（会重启会话，首版只能刷新页面/重开进程，视平台而定）。
 - 协议错误：`Fatal` 消息或解码失败达到阈值时进入 `Error(ProtocolMismatch)`，不再发命令，只显示版本信息。
@@ -334,10 +334,10 @@ enum SymbolVariantKey { Always, State { slot: u16, value: StateValue }, Detail(D
 - `RegistryMeta.symbols` 给出 `SymbolDef`（带 `owner` 原型键）：`Polyline` / `Polygon` / `Circle` / `Arc` / `Rect` / `Group` 六种矢量图元，颜色用 `Solid` / `Theme(槽位)` / `ByVoltage` / `ByState` / `Hatch`。render 在注册表到达时把每个变体展开成三角形模板并缓存；形状本身不参与每帧构建。
 - **变体由数据选择**：`when` 可以引用 owner 原型的状态槽（开关分合、机组运行、接法展开）或 `Detail(Full|Compact|Glyph)`；匹配顺序按注册表声明顺序，首个命中生效。render 没有 `SymbolState` 枚举，也不按元件类型分支。
 - 符号 id 来自原型的 `visuals`；`symbols` 维护 `(ProtoId, SymbolId) -> Symbol`（同一 `SymbolId` 在不同 owner 下含义不同，不能混用），未知组合画占位方块并记一次日志（便于发现注册表与渲染实现不同步）。
-- **图面尺寸也来自数据**：原型的 `visuals` 给出默认占位矩形与端口布局，自动布局与命中框都用它；引脚位置仍以镜像的 `Pin.frame` 为准（创建时取自端口布局，之后可拖动），端口相对位置只用于绘制调试标记。
+- **图面尺寸也来自数据**：原型的 `visuals` 给出默认占位矩形与端口布局，自动布局与命中框都用它；引脚位置仍以镜像的 `Pin.frame` 为准（由 main 按端口布局与元件放置算出，首版不允许单独拖动引脚），端口相对位置只用于绘制调试标记。
 - **地图模型**：同一份注册表里的 `MapShape` 用轮廓 + 挤出高度 + 屋顶/墙面颜色 + `Extrude`/`Cylinder`/`Cone`/`Billboard` 组合表达；没有「建筑类型」分支，站内设备、居民楼、烟囱都是数据。所有 `Role::Element` 都有 `Visuals.map`，`symbols` 在注册表到达时按 `(ProtoId)` 三角化一份 `MapModel`（顶点与三角形索引），放置只做矩阵变换与合批，不重新三角化。
 - **地图模型与单线图符号互不推导**：`Visuals.symbol` 只服务单线图，`Visuals.map` 只服务地图；`MapShape` 不引用 `SymbolDef`，反之亦然。
-- **端子位置来自镜像**：单线图引脚用 `Pin.frame`（初始取自 `Visuals.ports`，可拖动），地图端子用 `Pin.map`（main 解析好的绝对三维锚点）；render 不从 `Visuals.map_ports` 现算，注册表里的锚点表达式不进入消息。
+- **端子位置来自镜像**：单线图引脚用 `Pin.frame`（main 按 `Visuals.ports` 与元件放置算好），地图端子用 `Pin.map`（main 解析好的三维锚点，`z` 是离地高度）；render 不从 `Visuals.map_ports` 现算，注册表里的锚点表达式不进入消息。地图上绘制端子与导线时，按所在区块的 `TileCell.elevation` 叠加地形高程。
 - 符号尺寸按 LOD：间隔级放宽以便点选，端子级再放大并显示导体编号；具体倍率是 `theme` 的首版标定值，不进入内容契约。
 
 ### 文字与标签

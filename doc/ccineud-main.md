@@ -59,7 +59,7 @@
 | 地块类型与场景预设 | 草地、水泥地、街道、河流、江湾·空地、海湾·示例电网 | main 生成；render 绘制 |
 | 符号与地图模型 | 断路器符号、变压器符号、冷却塔三维模型 | render 三角化 |
 | 度量与规则 | 电压偏差、负载率、未取电、无接地 | main 求值；render 格式化 |
-| 数据表 | 线路型号、负荷曲线、电压配色、限额 | 两侧只读 |
+| 数据表 | 线路型号、电压配色、限额、文本 | 两侧只读（负荷曲线留待后续，首版不接入求值） |
 | 预设与场景 | 220 kV 户外断路器、Dyn11 配变、江湾·种子电网 | main 构造 |
 
 ### 分层
@@ -91,7 +91,7 @@ flowchart TB
     store --> lib["ccineud-lib<br/>MainLoop / MainCtx / Storage"]
 ```
 
-依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读），`model/map` 的 `TerrainCache` 只依赖 `registry` 的 `mapgen` 与模型的地图状态；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`（含区块缓存）/`assemble`/`sim` 并定义状态根 `GameWorld`；`game/view` 只读借用 `model`/`assemble`/`sim` 的字段、不提供可变入口，也不被 `edit`/`store`/`runtime` 依赖；`session` 在 `game` 之上加 `Registry`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `session`/`game`、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()`，`Game` 负责加载、校验与刷新；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、地块规则、区块生成、起始场景与放置谓词求值）与 `line_geometry`（挂点解析、线路骨架、折线与长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
+依赖单向向下：`registry` 与 `prim` 是纯数据与纯函数；`plan` 依赖 `registry`/`prim`；`model` 里的 `WorldModel` 依赖 `registry`（只读），`model/map` 的 `TerrainCache` 只依赖 `registry` 的 `mapgen` 与模型的地图状态；`assemble` 依赖 `model`、`plan`、`core`；`sim` 依赖 `assemble`、`core`、`registry`；`game` 组合 `model`（含区块缓存）/`assemble`/`sim` 并定义状态根 `GameWorld`；`game/view` 只读借用 `model`/`assemble`/`sim` 的字段、不提供可变入口，也不被 `edit`/`store`/`runtime` 依赖；`session` 在 `game` 之上加 `Registry`、`GameConfig`、`GameMode` 与 `ContentSource`；`edit` 依赖 `game`、`model`、`assemble`、`registry`；`store` 依赖 `session`/`game`、`model`/`assemble`/`sim`（codec 读取字段）、`core`（`export_state` / `restore`）、`common` 的线格式与 `lib` 的 `Storage`；`runtime` 组装全部并实现 `MainHandler`。`common::proto` 不依赖 `model`（消息是扁平数据），由 `runtime` 做双向转换；`content` 只依赖同 crate 的 `proto`/`registry`，由产品侧的 `ContentSource` 在启动时调用 `content::build()`，`Game` 负责加载、校验与刷新；render 依赖 `ccineud-common` 但只用 `proto`/`registry`，不启用 `content` feature，仍从消息里拿注册表。`registry` 里另有两个纯函数子模块：`mapgen`（图层求值、地块规则、区块生成、起始场景与放置谓词求值）与 `line_geometry`（挂点解析、识别骨架、长度折线与折线长度），main 与 render 都调用同一份实现，保证预览与权威校验不分叉。
 
 ### 模块清单
 
@@ -121,23 +121,24 @@ flowchart TB
 | `session` | `GameSession`、`GameMode`、`GameConfig`、`ContentSource` 与会话生命周期 |
 | `store` | 存档入口、槽位、设置、`GameSession` 编解码与读档流程 |
 | `runtime` | `Game`（`MainHandler`）、模式状态机、消息路由、出站队列 |
-| `common` | `ccineud-common` 的再导出、注册表适配、`mapgen`/`line_geometry` 的再导出与 `ObjId` ↔ 句柄转换（消息与注册表类型定义在 `ccineud-common`） |
+| `common` | `ccineud-common` 的再导出、注册表适配、`mapgen`/`line_geometry` 的再导出、`ErrorCode` ↔ 本地化文本键的查询与 `ObjId` ↔ 句柄转换（消息、错误码与注册表类型定义在 `ccineud-common`） |
 
 ## 术语映射
 
 | 概念 | 代码 |
 |:--|:--|
 | 游戏实例（组合根） | `Game`：实现 `MainHandler`；持有内容来源、`GameConfig`、编号高水位、协议状态与当前 `GameMode`；不直接持有世界 |
-| 游戏模式 | `GameMode`：`Boot { registry }` / `Menu { registry }` / `Playing { session, slot }` / `Fatal` |
+| 游戏模式 | `GameMode`：`Boot { registry }` / `Menu { registry }` / `Loading { job, registry }` / `Playing { session, slot }` / `Fatal` |
 | 游戏会话 | `GameSession`：一次「新建/读档 → 退出到主菜单」的生命周期；持有世界与注册表 |
-| 状态根 | `GameWorld`：`WorldModel` + `TerrainCache`（区块缓存，运行期）+ `Simulator` + `RunState` + 渲染 UI blob；存档只编码 `WorldModel`、`Simulator`、`RunState` 与 UI blob |
+| 状态根 | `GameWorld`：`WorldModel` + `TerrainCache`（区块缓存，运行期）+ `Simulator`（含 `SceneCache`）+ `RunState`（含撤销栈、告警、历史、统计）+ 渲染 UI blob；存档只编码 `WorldModel`、`Simulator` 的持久段、`RunState` 的持久段与 UI blob |
+| 剪贴板 | `Clipboard`：`CopySelection` 写、`Paste` 读的临时对象集合（两个视图的位置与相对偏移）；由 `GameSession` 持有，运行期状态，不进存档 |
 | 只读世界视图 | `GameWorld` 的 getter 族（`game/view`）：世界元素、线路组、绑定表与运行状态的只读入口，测试与 mod API 共用 |
 | 世界模型（内容） | `WorldModel`：地图、元件、线路、地图物、引脚、显示分组与模型版本 |
-| 运行状态（时钟与运行） | `RunState`：仿真时间、流速、暂停、统计、告警、撤销栈；由 `GameWorld` 持有 |
+| 运行状态（时钟与运行） | `RunState`：仿真时间、流速、暂停、撤销栈、告警表、历史环与统计缓存；由 `GameWorld` 持有，只有 `mode`/`start_of_day`/`sim_time`/`speed`/`paused`/`load_level`/`objectives` 进存档 |
 | 会话仿真配置 | `core::Config`：由 `GameWorld.sim.core` 持有并随 core 存档 blob 保存；产品路径不改，testkit 只注入运行时可调项 |
 | 游戏配置 | `GameConfig`：新会话的配置模板与上次流速/场景预设等；`last_speed`/`last_map` 从 `settings` 刷新，不进存档；由 `Game` 持有 |
-| 仿真器 | `Simulator`：持有一份 `core::World`、装配映射与绑定表；由 `GameWorld` 持有 |
-| 注册表 | `Registry`：原型、地块类型、度量、单位、标签、数据表、规则；不可变，带内容哈希；`Menu` 时由 `Game` 持有，`Playing` 时移入 `GameSession` |
+| 仿真器 | `Simulator`：持有一份 `core::World`、装配映射、绑定表与 `SceneCache`；由 `GameWorld` 持有 |
+| 注册表 | `Registry`：原型、地块类型、度量、单位、标签、数据表、规则；不可变，带内容哈希；`Boot`/`Menu`/`Loading` 时由 `Game` 持有，`Playing` 时移入 `GameSession` |
 | 原型 | `Proto`：一种元件/线路/地图物的数据定义；`ProtoId` 是它的稠密下标 |
 | 预设 | `Preset`：原型的参数默认值集合（如「220 kV 户外断路器」「Dyn11」） |
 | 维度 | `Dims`：原型声明的结构维度（导体数、相数……）的取值 |
@@ -145,10 +146,12 @@ flowchart TB
 | 状态 | `StateSet`：按原型状态槽的定长值表（开关、分接头、机组、投切） |
 | 原语 | 电气原语（core 的 `ElementData` 变体）、结构原语、空间原语、数值原语 |
 | 构建计划 | `BuildPlan`：原型 × 维度展开出的扁平原语序列与表达式程序 |
-| 装配 | `assemble(&WorldModel, &Registry) -> Netlist` 与增量维护的 `Assembly` |
+| 装配 | `assemble(&WorldModel, &Registry) -> (Netlist, Assembly)`（纯函数整体装配）与增量维护的 `Assembly` |
 | 元件实例 | `Element`：原型 + 维度 + 参数 + 状态 + 端口 + 挂点 + 两个视图的放置 + 分组；所有元件同构，没有站址归属 |
 | 线路 | `Line`：连接两个引脚的单导线两端电气支路，路由由拐点与「杆塔 + 挂点」给出；长度低于阈值时按纯电阻装配 |
 | 线路组 | `LineGroup`：装配期由模型自动识别的多相线路，成员是若干 `Line`；`Mutual` 组按 $n$ 端口 π 型装配，`Resistive` 组按每组 $n$ 只电阻装配；派生结构，不是对象、不进存档 |
+| 识别键 | `RouteKey`：线路组的成因——两端端锚点 + 识别骨架（`Waypoint` 坐标 + 塔的 `ElementId`）；塔位与挂点不进识别键，所以挪塔不拆组 |
+| 长度折线 | 组长度 $\ell$ 的取值折线：两端元件占地中心 + `Waypoint` + 塔位中心；只服务电气参数与模式判定，不参与识别 |
 | 杆塔 | `Element`：结构元件，没有电气端口与电气原语，但有架空线挂点；被线路的路由节点引用，可多回共用 |
 | 路由节点 | `RouteNode`：线路路径上的一项，无杆塔的拐点，或对杆塔元件上某个挂点的引用 |
 | 挂点 | `RoutePort`：结构元件上的架空线几何锚点（不是引脚、不导电）；一个结构元件可有多个，`route_port` 是它在元件内的下标 |
@@ -173,7 +176,7 @@ flowchart TB
 | 快照值 | `SceneValues`：与显示表逐行对齐的一组 `f32` |
 | 绑定表 | `Binding`：网络/部件 ↔ core 句柄的读数索引与所有权表，随 `GameWorld` 一起编码 |
 | 对象编号 | `ObjId`：跨 crate 的对象身份，运行时自增、永不复用、不进存档；main 内部仍用槽位句柄 |
-| 命令 | `EditCmd`：建造/接线/参数/改名等进入撤销栈的编辑 |
+| 命令 | `CmdOp`：建造/接线/参数/改名等进入撤销栈的编辑；随 `Cmd` 消息成批下发 |
 | 运行操作 | `RuntimeOp`：状态槽、流速等不进撤销栈的操作 |
 | 诊断 | `Diag`（core 的 `Diagnostic` 映射）与 `Alarm`（main 按规则判定） |
 | 会话状态（线协议） | `SessionState`：引导、菜单、运行、错误；由 `GameMode` 与 `RunState` 派生 |
@@ -185,7 +188,7 @@ flowchart TB
 ```rust
 struct DiagramPos { x: i32, y: i32 }        // 单线图坐标，1/4 图面单位
 struct GeoPos { x: f64, y: f64 }            // 地图平面坐标，米；地块边长 16 m
-struct GeoPos3 { x: f64, y: f64, z: f64 }   // 地图三维坐标：平面 x/y + 离地高度 z（米）
+struct GeoPos3 { x: f64, y: f64, z: f64 }   // 地图三维坐标：平面 x/y + 离地高度 z（米，不含地形高程）
 struct TileRect { x: i32, y: i32, w: i32, h: i32 }
 enum End { From, To }
 struct RoutePort { pos: GeoPos, height: f32 }  // 架空线挂点：相对元件占地中心的未旋转偏移 + 离地高度
@@ -229,9 +232,10 @@ enum ObjSlot { Element(ElementId), Line(LineId), Prop(PropId),
 
 - **分配**：对象创建时从会话的 `WorldModel.next_obj` 取号并 +1；`Game.ids` 是跨会话的高水位，进程刚起时为 0，新建世界与读档都以它为 `id_base`，会话销毁也不回退。删除不退号，撤销不换号；读档按固定顺序给读入的对象重新发号，结束后 `next_obj = id_base + 读入对象数`，并把 `Game.ids` 推到该值。一个编号在本实例内只属于一个逻辑对象：撤销恢复同一对象是唯一的重现，其余情况下编号永不落到另一个对象上，跨过读档/跨会话的旧命令也只会解析失败。分配顺序只由模型决定（新建按创建顺序、读档按竞技场类型顺序 + 槽位升序）。
 - **存址**：每个占用槽位记住自己对象的 `ObjId`（槽位载荷 `Slot.obj`），`WorldModel.objects` 是 `ObjId → ObjSlot` 的反查索引。两者都只服务消息边界、都是运行期状态：不存进存档，读档时随发号一起重建。
-- **边界**：出站消息（`WorldFull` / `WorldDelta` / `Table` 的 `Subject` / `Ack` / `Diag` / `Alarms` / `Log`）与入站命令（`EditCmd` / `RuntimeOp`）一律用 `ObjId` 指代对象；`runtime` 做 `ObjId ↔ 句柄` 的翻译，其余模块只见句柄。渲染侧同理：对外只认 `ObjId`，内部用自己竞技场的普通句柄（见 `ccineud-render.md`）。
+- **边界**：出站消息（`WorldFull` / `WorldDelta` / `Table` 的 `Subject` / `Ack` / `Diag` / `Alarms` / `Log`）与入站命令（`Cmd` 里的 `CmdOp`、`Ops` 里的 `RuntimeOp`）一律用 `ObjId` 指代对象；`runtime` 做 `ObjId ↔ 句柄` 的翻译，其余模块只见句柄。渲染侧同理：对外只认 `ObjId`，内部用自己竞技场的普通句柄（见 `ccineud-render.md`）。
 - **撤销保留编号**：撤销重建对象时沿用墓碑里的 `ObjId`，槽位空闲就写回原槽位、否则分配新槽位并重写模型内引用；渲染手里的编号与选择因此一直有效，不需要重同步。
 - **解析失败即报错**：已删除对象的 `ObjId` 只有在撤销/重做把它恢复之前查不到；恢复后重新可见，并且仍是同一对象。同一编号不会命中新对象，所以渲染发来真正失效的编号时返回 `UnknownObject`。
+- **编号用尽**：`next_obj` 到达 `u64::MAX` 时新对象创建以 `IdExhausted` 失败（不 panic、不回绕、不复用）；已存在的对象仍可编辑、撤销与存档。
 
 骨架：
 
@@ -246,7 +250,7 @@ struct WorldModel {
     bundles: Slab<Slot<Bundle>>,
     next_obj: u64,                       // 下一个 `ObjId`；运行期状态，不进存档
     objects: BTreeMap<ObjId, ObjSlot>,   // 派生反查索引，读档时重建
-    version: u64,                        // 对象模型版本：任何一批对象/装配相关改动提交后 +1（不论 core 的 `finish_edits` 是否接受）；纯地块覆盖只递增 TileMap.edit_epoch
+    version: u64,                        // 对象模型版本：任何一批对象/装配相关改动或状态槽写入提交后 +1（不论 core 的 `finish_edits` 是否接受）；纯地块覆盖只递增 TileMap.edit_epoch
 }
 ```
 
@@ -338,7 +342,7 @@ struct LoadedChunk {
 
 `map_hash` 是 `MapSpec` 的规范化哈希，只用于缓存失效，不参与存档或协议；`generate_chunk` 仍接收完整的 `&MapSpec`。
 
-- **坐标换算**：地块坐标 `(tx, ty)` 到块键 `(tx.div_euclid(CHUNK), ty.div_euclid(CHUNK))`；块内局部坐标是 `tx.rem_euclid(CHUNK)`、`ty.rem_euclid(CHUNK)`，下标 `idx = ly * CHUNK + lx`。负坐标一律用欧几里得除法，跨原点不会出现负数下标；块键到绝对坐标的乘法用 `i64` 中间值，`i32::MIN/MAX` 附近的键不溢出（越出 `i32` 地块坐标时按内容/命令范围拒绝，固定一种）。
+- **坐标换算**：地块坐标 `(tx, ty)` 到块键 `(tx.div_euclid(CHUNK), ty.div_euclid(CHUNK))`；块内局部坐标是 `tx.rem_euclid(CHUNK)`、`ty.rem_euclid(CHUNK)`，下标 `idx = ly * CHUNK + lx`。负坐标一律用欧几里得除法，跨原点不会出现负数下标；块键到绝对坐标的乘法用 `i64` 中间值，`i32::MIN/MAX` 附近的键不溢出（越出 `i32` 地块坐标时以 `CoordinateOutOfRange` 拒绝）。
 - **请求**：render 发 `TerrainRequest { req, focus, visible }`；`focus` 是地图视图焦点的块坐标，`visible` 是当前需要 LOD0 地形的块列表。游戏没有独立的玩家实体，这里的「玩家位置」就是地图视图焦点；main 不另存相机或角色位置。main 把 `visible` 当请求，加载集是 `visible` 加以 `focus` 为中心的一圈余量（首版 1 块）。
 - **排队与预算**：缺块按到 `focus` 的切比雪夫距离升序、同距离按 `(cy, cx)` 升序进队列；每 tick 在仿真之后、出站消息之前用剩余预算生成（首版 2 块 / tick），生成的块立即入缓存并回 `Terrain`。
 - **生成**：`mapgen::generate_chunk(map: &MapSpec, seed, key) -> ChunkTerrain` 是纯函数：`Uniform(TileId)` 直接填同一地块（高程 0、变体 0）；`Seed(u64)` 按固定图层顺序求值每个地块的高程与地块规则，再应用 `ChunkEdit`。生成只依赖世界坐标、种子与 `MapSpec`，不读相邻块的运行期状态，所以与加载顺序无关、块边界连续。
@@ -376,6 +380,7 @@ struct GroupId(u32)                    // 单线图分组标记；不是对象�
 - **分组只影响单线图绘制。** `Element.group: Option<GroupId>` 是元件上的一个普通整数字段：同一个 `group_id` 的元件在单线图上用一个方框框在一起。方框是**派生几何**（成员符号外接矩形 + 内边距，`Visuals.size` 与 `Placement.diagram` 决定），不进模型、不进存档、没有自己的对象与 `ObjId`；main 在装配、校验、存档、告警里都不看它，render 按自己的镜像计算并绘制。
 - **分组不是容器。** 同组元件不共享电气网络、放置、生命周期或撤销项；删除一个元件不影响同组其它元件，把元件移进移出分组只是改一个字段。
 - `group_id` 由命令给出（渲染维护本地自增编号，读档后按现存最大值续号）；main 不分配、不去重。同一个 id 被两组元件用时它们就画在同一个框里，这只会影响外观，不构成错误。
+- `SetGroup` 的成员只能是元件：空成员列表是空操作（成功、不改任何字段）；重复成员去重；出现线路/引脚/地图物成员时整条命令失败（`RoleMismatch`，`cmd_index` 指向该成员）；`group = None` 清除这批成员的组。
 
 ### 元件与线路
 
@@ -434,14 +439,14 @@ enum RouteNode {
 
 - 一条 `Line` 是一根单导线；三相线路是三条独立的 `Line`，同一回路的三个 `Line` 默认放进同一个 `Bundle`，单线图按分组只画一条。线路没有 `dims`；装配不按导体展开，而是把同一回路的多条 `Line` 识别成一组，装成一只 $n$ 端口 π 型网络或一组纯电阻（见下文）。
 - **建线即两端确定。** 两端引脚必须已存在、属于不同元件、不是同一个引脚；线路没有悬空端。删除元件会连带删除接在它引脚上的全部线路；删除抽头会连带删除接在该抽头上的线路（撤销时一起恢复）。同一个引脚可以接多条线路（多条并联支路），用来表达「一台上多条出线」。
-- **路由节点的坐标由挂点给出。** 先把每个路由节点解析成地图坐标与高度（`Vec<(GeoPos, f32)>`）：`Waypoint` 就是自身坐标、离地高度记 0；`Tower { tower, route_port }` 是「塔位（该元件 `Placement.map` 占地的中心）+ 按放置旋转后的挂点偏移」，由共享的 `line_geometry::route_point` 求出，高度取挂点的 `height`。`route_port` 越界（或该元件没有挂点）即拒绝该批命令（`BadRoutePort`）。`line_geometry` 吃这份序列，返回带各点高度的折线与长度；render 用同一份折线与高度画悬链线。同一份实现另给出**线路骨架**（挂点下标不进骨架，见下文），供线路组识别与组的电气长度使用。
-- 线路的地图几何由 `ccineud-common::registry::line_geometry` 纯函数给出，main 与 render 调用同一份实现；`length_km`、组骨架长度与电气参数都从它求出。折线的两端就是两个端引脚的 `Pin.map`（所属元件的地图锚点）；引脚没有地图锚点（抽头）时取所属元件占地中心、高度记 0。弧垂不计入电气长度，`length_km` 是两端点之间二维折线的长度（挂点高度不参与电气长度）。没有站址足迹求交这一步，线路端点不会落在元件内部：它就从引脚锚点出发。
-- 弧垂与档距的显示参数属于导体型号的数据表（`ConductorType` 行的 `sag_ratio` 等列），只用于 render 画悬链线，不改电气参数；具体列由内容定义。相邻两个挂点之间的档按两端高度悬垂，档内含 `Waypoint` 时首版按地面高度处理。
+- **路由节点的坐标由挂点给出。** 先把每个路由节点解析成地图坐标与高度（`Vec<(GeoPos, f32)>`）：`Waypoint` 就是自身坐标、离地高度记 0；`Tower { tower, route_port }` 是「塔位（该元件 `Placement.map` 占地的中心）+ 按放置旋转后的挂点偏移」，由共享的 `line_geometry::route_point` 求出，高度取挂点的 `height`。`route_port` 越界（或该元件没有挂点）即拒绝该批命令（`BadRoutePort`）。`line_geometry` 吃这份序列，返回带各点高度的折线与长度；render 用同一份折线与高度画悬链线。同一份实现另给出**识别骨架**（挂点下标与塔位不进骨架）与**长度折线**（含塔位中心），前者供线路组识别、后者供组的电气长度使用（见下文）。
+- 线路的地图几何由 `ccineud-common::registry::line_geometry` 纯函数给出，main 与 render 调用同一份实现；`length_km`、组长度折线与电气参数都从它求出。折线上的高度都是离地高度，地形高程由 render 按区块叠加（`Waypoint` 的离地高度为 0，画悬链线时按地面高度起算）。折线的两端就是两个端引脚的 `Pin.map`（所属元件的地图锚点）；引脚没有地图锚点（抽头）时取所属元件占地中心、高度记 0。弧垂不计入电气长度，`length_km` 是两端点之间二维折线的长度（挂点高度不参与电气长度）。没有站址足迹求交这一步，线路端点不会落在元件内部：它就从引脚锚点出发。
+- 弧垂与档距的显示参数属于导体型号的数据表（`ConductorType` 行的 `sag_ratio` 等列），只用于 render 画悬链线，不改电气参数；具体列由内容定义。相邻两个挂点之间的档按两端离地高度悬垂，档内含 `Waypoint` 时首版按离地高度 0（地面）处理。
 - 杆塔是结构元件（没有电气端口与原语，只有挂点）；一个杆塔元件可以被多条线路的 `route` 引用，各条线路按 `route_port` 挂到不同的挂点上，所以多相塔（以及双回共塔）是「一个结构、多个挂点、多条线路」，不需要线路内部的杆塔数组。挂点不是引脚，不做占用校验（同一挂点被两条线路引用只在几何上重叠），由工具挑选未用的挂点。塔的放置/旋转/移动/改参数/删除走 `Place`/`MoveMap`/`SetParams`/`Remove`，引擎里没有杆塔类型分支。
 - 自动立塔是编辑工具的行为：按内容里的档距与塔型沿临时路径调用 `Place` 放好杆塔元件，再把它们的编号与挑好的挂点下标写进 `DrawLine`/`SetLineRoute` 的 `route`；三相工具只放一次塔，三条线路共用，各自挂到塔型给出的三个相挂点上。main 只校验结构（结构元件、挂点下标存在、可立塔谓词、一条线路里同一座塔只出现一次），不生成杆塔、也不替工具挑挂点。
-- 移动、旋转或改参数（塔型、高度、横担）会改变所有引用它的线路的挂点位置，从而改变它们的 `route` 几何与 `length_km`，这些线路随之重算数值；骨架里的塔位也变了，所以线路组要重新识别（见「提交与重建」）。删除塔时 main 把该节点从各线路的 `route` 里摘掉。
+- 移动、旋转或改参数（塔型、高度、横担）会改变所有引用它的线路的挂点位置，从而改变它们的 `route` 几何与成员长度 `length_km`；组的长度折线里塔位中心也变了，所以 $\ell$ 与矩阵重算。塔位不进识别骨架（`route_key` 只取塔的 `ElementId`），所以组不拆不并，只有 $\ell$ 跨过 `mutual_min_km` 时 `mode` 翻转、按结构脏重建（见「提交与重建」）。删除塔会把该节点从各线路的 `route` 里摘掉，识别骨架随之变化，那才是拆组/并组的路径。
 - 一条线路的 `route` 里同一座塔至多出现一次；同一座塔的不同挂点留给不同线路（三相、多回）。
-- 电缆的 `route` 只含 `Waypoint`，没有杆塔；架空线一般只以 `Tower` 节点转折，`Waypoint` 留给没有杆塔的拐点。
+- 路由节点类型不按导体型号校验：电缆与架空线的 `route` 都可以同时出现 `Waypoint` 与 `Tower`。「电缆通常只用 `Waypoint`、架空线主要用 `Tower`」是内容与工具的约定，main 不据此拒绝命令（只查结构元件与挂点下标）。
 - `bundle` 只影响显示；展开/收起由 `Bundle.expanded` 决定，`Line` 自己不再有 `expanded`。
 
 **多相线路组。** 同一物理回路上的多条 `Line` 在装配时自动识别成同一组。组有两种装配模式：长线路按 `simulation.md` 的输电线模型装成一段 $n$ 端口 π 型网络——串联一只 `MutualNetwork`（$\mathbf R$ 逐端口对角、$\mathbf L$ 满阵），两端各一只对地 `CapacitorNetwork`（$\mathbf C/2$，参考端接地节点）；**短线路按纯电阻处理**，每个成员各自一只 `Resistor`，不建互感与电容：
@@ -451,19 +456,19 @@ struct LineGroup {
     lead: LineId,                    // 组内最小 `LineId`，也是组键（`UnitKey::LineGroup`）
     members: Vec<LineId>,            // 升序；下标即相序号
     anchors: [ElementId; 2],         // 规范方向后的两端元件
-    skeleton: Vec<RouteShape>,       // 线路骨架
-    length_km: f64,                  // 组骨架长度 $\ell$
+    route_key: Vec<RouteShape>,      // 识别骨架：Waypoint 坐标 + 塔的 ElementId（不含塔位与挂点）
+    length_km: f64,                  // 组长度 $\ell$：由长度折线（两端元件占地中心 + Waypoint + 塔位中心）求出
     mode: LineMode,                  // 由 $\ell$ 与型号阈值决定
 }
 enum RouteShape { Waypoint(GeoPos), Tower { tower: ElementId } }
 enum LineMode { Resistive, Mutual }  // 纯电阻 / $n$ 端口 π 型
 ```
 
-- **规范化方向。** 线路端有 `a`/`b` 两个方向；识别前先把每条线路规范到「`ElementId` 较小的一端为 0 端」（两端元件不同由建造校验保证）。绘制方向相反的成员因此仍然并组：比较骨架时把它的路由反序，装配时对调组的端口两端；`Line.a`/`b` 与度量口径本身不变。
-- **识别键。** 规范方向后取两项：两端的**端锚点**与**线路骨架**。端锚点就是该端引脚所属元件的 `ElementId`（不看是固定端口还是抽头）。三条线接到同一个三相断路器的三个极时，两端的端锚点都是「断路器 → 另一台元件」，因此成组；接到三个不同断路器时端锚点不同，各自成线。线路骨架只保留几何拓扑：`Waypoint` 取自身坐标，`Tower` 只取塔的 `ElementId`（`route_port` 挂点下标不进骨架，因为相与相本来就要挂在不同挂点上）。键完全相同的线路归入同一组；端锚点、骨架或成员数只要有一项不同，就拆成各自独立的组——这就是「两端接在同一个元件、中间挂点都在同一座塔上才算一组；挂点不是同一座塔或两端元件不同，就各自成线」。
+- **规范化方向。** 线路端有 `a`/`b` 两个方向；识别前先把每条线路规范到「`ElementId` 较小的一端为 0 端」（两端元件不同由建造校验保证）。绘制方向相反的成员因此仍然并组：比较识别骨架时把它的路由反序，装配时对调组的端口两端；`Line.a`/`b` 与度量口径本身不变。
+- **识别键（`RouteKey`）。** 规范方向后取两项：两端的**端锚点**与**识别骨架**（`LineGroup.route_key`）。端锚点就是该端引脚所属元件的 `ElementId`（不看是固定端口还是抽头）。三条线接到同一个三相断路器的三个极时，两端的端锚点都是「断路器 → 另一台元件」，因此成组；接到三个不同断路器时端锚点不同，各自成线。识别骨架只保留几何拓扑：`Waypoint` 取自身坐标，`Tower` 只取塔的 `ElementId`（`route_port` 挂点下标与塔位中心都不进识别骨架，因为相与相本来就要挂在不同挂点上、而塔挪动不应拆组）。键完全相同的线路归入同一组；端锚点、识别骨架或成员数只要有一项不同，就拆成各自独立的组——这就是「两端接在同一个元件、中间挂点都在同一座塔上才算一组；挂点不是同一座塔或两端元件不同，就各自成线」。
 - **端点必然有元件。** 线路两端都接在元件引脚上（没有悬空端），所以不存在「端锚点为空」的组；同一元件的两个引脚之间不允许建线（见「命令批」），两端元件必不相同，组键因此总是确定的。
 - **成员顺序就是相序号。** 组内成员按 `LineId` 升序编号为 $0..n-1$，对应 π 型网络的端口序号；$n=1$ 退化为单导线：`Mutual` 模式下是每端一只「1 个输入端子 + 参考端」的 `CapacitorNetwork`，`Resistive` 模式下是一只电阻。$n$ 不设上限（例如双回塔上两组三相共六条线接在同一对元件上时就是 6 端口）。
-- **组长度不是成员长度。** 组的电气参数用**组骨架**的折线长度 $\ell$：骨架取「两端元件的占地中心 + 全部 `Waypoint` + 全部塔位中心（不含挂点偏移）」。成员的 `length_km` 仍是各自挂点折线的长度，用于显示、载流量、纯电阻阻值与告警率定，两者只差塔上挂点偏移（数米级）。组的矩阵统一用 $\ell$ 计算：同一物理段要有一个确定的长度基准，否则相间互感会随「用哪条成员的长度」而任意；统一 $\ell$ 也保证 $\mathbf L$、$\mathbf C$ 对称。
+- **识别骨架与长度折线是两样东西。** 组的电气参数用**长度折线**的二维折线长度 $\ell$：长度折线取「两端元件的占地中心 + 全部 `Waypoint` + 全部塔位中心（不含挂点偏移）」，由 `line_geometry::group_length` 从模型求出。识别骨架（`route_key`）只含 `Waypoint` 坐标与塔的 `ElementId`，不含塔位；所以移动/旋转/改参数一座塔只改 $\ell$ 与矩阵，不改变组识别键，组不拆不并（只有 $\ell$ 跨过阈值时 `mode` 翻转，见「提交与重建」）。成员的 `length_km` 仍是各自挂点折线的长度，用于显示、载流量、纯电阻阻值与告警率定，它与 $\ell$ 只差塔上挂点偏移（数米级）。组的矩阵统一用 $\ell$ 计算：同一物理段要有一个确定的长度基准，否则相间互感会随「用哪条成员的长度」而任意；统一 $\ell$ 也保证 $\mathbf L$、$\mathbf C$ 对称。
 - **长短决定装配模式。** `mode` 由 $\ell$ 与型号数据表里的 `mutual_min_km`（阈值，首版标定 1 km）决定：组的阈值取成员型号阈值的**最大值**（保守：任一成员认为该长度还不需要建模互感时整组都按电阻处理）；$\ell <$ 阈值 → `Resistive`，否则 `Mutual`。`Resistive` 组里每个成员一只 `Resistor`，$R = \max(r_0\ell_k,\ 10^{-6}\ \Omega)$（下限用于避免零阻抗支路，见「电气装配」）；`Mutual` 组只生成「一只串联互感网络 + 两只电容网络」三只部件。两种模式共用同一份组识别，模式变化表现为组**结构脏**（见「提交与重建」）。
 - **不是对象。** 组是派生结构：不进 `WorldModel`、不进存档、没有 `ObjId`、不产生消息与显示表行。识别是对 `WorldModel` 与注册表的纯函数（`line_groups(&WorldModel, &Registry) -> Vec<LineGroup>`，按组内最小 `LineId` 升序返回；长度用 `line_geometry` 的纯函数算，阈值来自型号数据），装配、绑定校验、增量维护与显示表共用同一份实现，不允许各自推断。
 
@@ -486,13 +491,13 @@ enum PortRef { Port(u16), TapNet(u16) }   // 固定端口序号 / 原型内部�
 struct Pin {
     owner: ElementId,
     at: PortRef,
-    frame: DiagramPos,                    // 单线图位置；固定端口取原型布局，抽头由命令给出
+    frame: DiagramPos,                    // 单线图位置；固定端口由原型布局 + 元件放置算出（不可单独拖动），抽头由命令给出
     map: Option<GeoPos3>,                 // 地图位置（三维锚点）；None = 抽头这类不落图的连接点
     label: String,
 }
 ```
 
-- **固定端口**：原型声明的对外连接点（开关的两端、变压器的各侧、母线的各导体引出、负荷的相/中性）。单线图位置存在 `Pin.frame` 里，创建时取原型的端口布局（`Visuals.ports`），之后可以拖动。地图位置存在 `Pin.map` 里，创建时取原型的 `Visuals.map_ports[port]` 表达式，叠加元件的地图矩形、旋转与高度解析成绝对坐标；`MoveMap`、旋转与 `SetParams`（锚点表达式可引用参数）后重算。每个固定端口都必须有地图锚点（内容校验），因此每个元件都能在地图上接线。
+- **固定端口**：原型声明的对外连接点（开关的两端、变压器的各侧、母线的各导体引出、负荷的相/中性）。单线图位置存在 `Pin.frame` 里，由原型的端口布局（`Visuals.ports`）与元件放置共同决定：创建时取布局，`MoveDiagram`/旋转后按同一布局重算，首版不允许单独拖动某个引脚。地图位置存在 `Pin.map` 里，创建时取原型的 `Visuals.map_ports[port]` 表达式，叠加元件的地图矩形与旋转解析成**相对地面**的绝对坐标；`z` 是离地高度（元件没有离地高度字段，放置不改 `z`），地形高程由 render 绘制时叠加（见「线路几何」）。`MoveMap`、旋转与 `SetParams`（锚点表达式可引用参数）后重算。每个固定端口都必须有地图锚点（内容校验），因此每个元件都能在地图上接线。
 - **抽头**：原型把某个内部网络声明为可接线（母线导体、接地网、电缆接头），玩家在它上面加连接点；抽头的 `at = TapNet(net)`，同一 `(owner, net)` 上的全部抽头属于同一电气网络。母线的导体数改变时抽头随计划重建并给出告警。抽头没有地图锚点（`map = None`）：它只是单线图上的连接点；接在抽头上的线路在地图上以所属元件的占地中心为端点，渲染也只在那里汇聚。要把抽头也放到地图上，是「扩展点」里的后续工作。
 - **地图与单线图是同一组引脚的两个位置。** 地图接线与单线图接线是同一条 `DrawLine`，校验规则完全不变；地图只显示 `Pin.map` 非空的引脚。线路是视图无关的模型对象，两个视图各自按手里的数据画：地图用两端引脚锚点 + 路由节点的三维折线，单线图用两端 `Pin.frame` 画布线（具体走线由 render 决定）。抽头的 `map` 为空只影响地图交互，不影响电气合法性。
 - 电气网络是同一元件内「内部网络 + 绑定端口 + 抽头」的等价类，每个内部网络对应一个 core 节点；元件之间**不共享节点**——任何跨元件的连接都是 `Line` 这条支路。固定端口的引脚通过它的 `PortBind` 与内部网络同类，所以母线的固定端口与同一导体的抽头必然合并。元件内部连接（变压器接法、星形中性点、发电机定子接法）只在计划里表达，不在这里。
@@ -510,9 +515,10 @@ struct Bundle { label: String, expanded: bool, members: Vec<BundleMember> }
 enum BundleMember { Element(ElementId), Line(LineId), Pin(PinId) }
 ```
 
-- 三相断路器 = 一个 `Element` 带三个导体，天然是同一对象；三相线路 = 三个独立的 `Line`（各自单导线），默认放进同一个 `Bundle` 并共享杆塔元件（各自挂在塔上不同的挂点）；跨对象的成组/拆组用 `Bundle`。`Bundle` 只是显示分组，与装配期自动识别的线路组无关：线路组看的是端锚点与线路骨架，不看成组。
+- 三相断路器 = 一个 `Element` 带三个导体，天然是同一对象；三相线路 = 三个独立的 `Line`（各自单导线），默认放进同一个 `Bundle` 并共享杆塔元件（各自挂在塔上不同的挂点）；跨对象的成组/拆组用 `Bundle`。`Bundle` 只是显示分组，与装配期自动识别的线路组无关：线路组看的是端锚点与识别骨架，不看成组。
 - 单线/展开只是显示切换：`Bundle.expanded` 决定渲染画单线还是逐条线路/逐导体，不改变引脚、线路与装配。不属于任何 `Bundle` 的单体（母线、开关）的展开与分组框的显示样式是 render 本地的显示状态（按 `ObjId`/`GroupId` 记，读档清空），不进模型、不进存档。
-- 删除分组不删除成员：`Bundle` 是可随便删的显示对象。
+- 成组是**整体替换**：`MakeBundle` 先把成员从它们原有的 `Bundle` 里摘下（摘空的分组自动删除），再写入新分组的 `members`，`expanded` 取命令给的值；成员种类只能是元件/线路/引脚，出现其它种类或去重后为空则整条命令失败（`RoleMismatch`/`BadRequest`）。
+- 删除成员对象时自动从 `Bundle.members` 摘除；摘空的分组自动删除。删除分组不删除成员：`Bundle` 是可随便删的显示对象。
 
 ### 参数、状态与表达式
 
@@ -564,7 +570,7 @@ enum Instr {                                       // 扁平栈式程序的一�
 
 ### 撤销与重做
 
-只有建造类命令进撤销栈，开关/分接头/机组/流速不进。
+只有建造类命令进撤销栈，开关/分接头/机组/流速不进。栈由 `RunState.undo` 持有：`UndoStack` 的深度、内存上限与墓碑都在这里，跟着会话走、不进存档。
 
 ```rust
 struct UndoStack { undo: Vec<UndoEntry>, redo: Vec<UndoEntry>, limit: usize }
@@ -581,7 +587,7 @@ struct Tombstone { kind: ObjKind, slot: u32, obj: ObjId, value: Option<ObjBlob> 
 - `ObjBlob` 是对象的通用编码：原型键、预设、名字、维度、参数、状态、放置、分组、解析后的挂点几何与引脚地图锚点，以及它对其它对象与槽位的**全部**引用（`Element.ports`/`taps`/`group`/`bundle`/`route_ports`、`Line.a`/`b`/`route` 里的塔与挂点下标、`Pin.owner`/`map`、`Bundle.members`）。引擎不按对象的语义解释它，但字段级恢复必须覆盖所有字段；原型键与维度决定恢复后如何重新装配，全部引用按墓碑里的「旧槽位 → 新槽位」映射改写。挂点几何与地图锚点虽可由原型、放置与参数重算，墓碑仍按快照写回，避免撤销跨越参数改动时与重算结果不一致。
 - 删除元件会连带删除接在它引脚上的线路（含抽头上的线路），这些线路与元件、引脚、抽头一起进墓碑与撤销；移动/旋转/改参数/删除杆塔时，引用它的线路也记进墓碑（`route`、`length_km` 与数值一起恢复），所以撤销杆塔操作会把受影响线路的状态一并写回。
 - 撤销重建对象时沿用原 `ObjId`（渲染的选择与编号保持有效），槽位若仍空就用 `Slab::insert_at` 写回原下标，模型内引用不必重写；槽位若已被别的对象占用，则分配新槽位、写回同一 `ObjId`，并按墓碑里的「旧槽位 → 新槽位」映射改写指向它的引用（装配会整体重建那一片）。
-- 栈深 100 条、总内存上限 16 MB；超出丢最旧的。撤销/重做各触发一次模型提交与增量；受影响的对象若没有拓扑变化，就只做数值更新（见「提交与重建」）。
+- 栈深 100 条、总内存上限 16 MB；超出丢最旧的。`Undo { count }`/`Redo { count }` 大于可用条数时按可用条数执行（不报错、不 panic）。撤销/重做各触发一次模型提交与增量；受影响的对象若没有拓扑变化，就只做数值更新（见「提交与重建」）。
 - 撤销栈不存档：墓碑带 `ObjId`，而读档会按固定顺序重新发号，所以读档成功后撤销栈与重做栈都清空。
 
 ## 注册表与原型
@@ -602,7 +608,7 @@ struct Registry {
     system_metrics: Vec<MetricId>,   // 系统一行（频率、总加、全网聚合）
     units: Vec<UnitDef>,
     tags: Vec<TagDef>,               // 按稳定键排序，下标即 TagId
-    tables: Vec<DataTable>,          // 线路型号、负荷曲线、电压配色、限额……
+    tables: Vec<DataTable>,          // 线路型号、电压配色、限额、文本……（负荷曲线留待后续）
     programs: Vec<ExprProgram>,      // 派生度量与规则共用的表达式程序
     rules: RuleSet,                  // 告警、目标、统计聚合
     symbols: Vec<SymbolDef>,         // 单线图符号；按 owner 原型分组（地图模型在 Proto.visuals.map）
@@ -651,7 +657,7 @@ struct Proto {
 - **角色是闭集。** `Element`/`Line`/`Prop` 决定对象存在哪个竞技场、是否进装配、是否参与显示表；内容不能新增角色（这是引擎结构，不是内容）。**没有站址角色**：容器与归属关系不在引擎里。
 - **标签在原型上。** `Proto.tags` 同时服务规则过滤与地块放置闸门：`Element`/`Prop` 的全部实例继承同一组标签，实例不单独带标签。内容必须给可放置的 `Element`/`Prop` 打上与用途相符的标签（`"building"`、`"tower"`、`"tree"`……），否则它只能放在 `TilePlace.allow = None` 的地块上。
 - **结构元件用同一套原型。** 杆塔原型是 `Role::Element`：`build`/`ports`/`taps` 为空，有 `visuals`、`place`、参数与 `route_ports`；没有电气端口与原语，不参与装配，也不落单线图。引擎不按 `tower` 标签分支，只按「结构元件没有端口与原语、可以有挂点」这条结构规则校验。
-- **线路原型的电气结构由引擎给出。** `Role::Line` 的原型不声明原语图：`build` 为空、`ports`/`taps` 为空，也不声明 `dims`/`route_ports`。组有两种拓扑、都由引擎的线路组装配规则生成：长线路（组骨架长度达到型号阈值）是 $n$ 端口 π 型（一只 $n$ 端口互感网络 + 两端各一只 $n+1$ 端子电容网络），短线路是每组 $n$ 只独立电阻。内容只提供型号数据（单位 $r_0$、$x_0$、$c_0$、相间耦合系数 $k_x$、$k_c$、载流量、弧垂比、互感阈值 `mutual_min_km`）与高级参数覆盖。这是唯一由引擎固定拓扑的原型类别：`simulation.md` 的输电线模型就是 π 型，不允许内容把它改成别的网络形状；架空线与电缆、长短线路的差别仍完全由型号行与参数表达。
+- **线路原型的电气结构由引擎给出。** `Role::Line` 的原型不声明原语图：`build` 为空、`ports`/`taps` 为空，也不声明 `dims`/`route_ports`。组有两种拓扑、都由引擎的线路组装配规则生成：长线路（组长度折线长度达到型号阈值）是 $n$ 端口 π 型（一只 $n$ 端口互感网络 + 两端各一只 $n+1$ 端子电容网络），短线路是每组 $n$ 只独立电阻。内容只提供型号数据（单位 $r_0$、$x_0$、$c_0$、相间耦合系数 $k_x$、$k_c$、载流量、弧垂比、互感阈值 `mutual_min_km`）与高级参数覆盖。这是唯一由引擎固定拓扑的原型类别：`simulation.md` 的输电线模型就是 π 型，不允许内容把它改成别的网络形状；架空线与电缆、长短线路的差别仍完全由型号行与参数表达。
 - **挂点是内容数据，不是连接点。** `RoutePortDef` 只描述几何（局部偏移与离地高度）；`circuit`/`phase` 供自动立塔与三相工具挑选挂点，引擎不解释它的电路与相别。挂点不进 `build`，不产生引脚、内部网络或 core 元件；带电气端口或原语的原型声明挂点属于内容错误。
 - **维度没有上下限。** `dims` 只声明名字与默认值；玩家/内容给多少就展开多少。这要求计划展开是线性的，不能按维度预分配巨大的定长表。
 - **参数区间是内容，不是引擎限制。** `ParamDef` 的上下界决定玩家能输入什么，引擎不另设全局上限。
@@ -665,8 +671,8 @@ struct DimDef { key: Key, default: u32 }
 struct ParamDef { key: L10nKey, ty: ParamType, unit: Option<UnitId>,
                   min: Option<f64>, max: Option<f64>, step: Option<f64>, undoable: bool }
 struct StateSlotDef { key: L10nKey, ty: StateType, default: StateValue }
-struct PartMeta { prim: u16, sub: u8, kind: PartKind }
-struct PlaceRules { footprint: (u8, u8), predicate: Predicate, rotate: bool }
+struct PartMeta { prim: u16, sub: u16, kind: PartKind }
+struct PlaceRules { footprint: (u16, u16), predicate: Predicate, rotate: bool }
 struct RoutePortDef { key: Key, name_key: L10nKey, circuit: u16, phase: u8,
                       pos: (Expr, Expr, Expr) }   // x/y 局部偏移（米，未旋转）+ 离地高度
 struct Visuals {
@@ -684,7 +690,7 @@ enum StateType { Bool, Int, Enum, Real }
 ```
 
 - **元件的地图模型与地图端子锚点也是内容数据。** `Visuals.map` 用封闭图元表达三维模型（见「符号与地图模型」），`Visuals.map_ports` 给出每个固定端口的局部三维锚点；两者与单线图的 `symbol`/`ports` 互相独立，引擎不从一个推导另一个。`Role::Element` 必须有 `Visuals.map`；`Role::Prop` 也必须有地图外观；线路原型的 `visuals` 不参与绘制。
-- `MapPortMark.pos` 的三个表达式都是 f64、只引用本原型的参数（与 `RoutePortDef` 同规则）；锚点相对元件的占地中心、未旋转，main 在解析 `Pin.map` 时叠加元件的地图矩形、旋转与高度。`map_ports.len()` 必须等于 `ports.len()`，且不允许缺省——所有固定端口都必须能在地图上接线。
+- `MapPortMark.pos` 的三个表达式都是 f64、只引用本原型的参数（与 `RoutePortDef` 同规则）；锚点相对元件的占地中心、未旋转，`x`/`y` 在解析 `Pin.map` 时叠加元件的地图矩形与旋转，`z` 直接作为离地高度写出（不叠加地形高程）。`map_ports.len()` 必须等于 `ports.len()`，且不允许缺省——所有固定端口都必须能在地图上接线。
 
 ### 原语与构建计划
 
@@ -1037,7 +1043,7 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 - 告警、统计、目标都是规则求值，不写「居民楼专用」分支；「无接地」「未取电 N 户」「总户数」「线路总长」都只是对标签 + 度量 + 参数的不同组合。规则程序只能通过 `Arg(k)` 读度量、通过 `Stat(s)` 读统计量、通过 `Limit(kind)` 读阈值，比较与逻辑在程序里表达；`AlarmRule`/`ObjectiveRule` 不再携带 `when: Expr` 这样的 AST。
 - 规则程序返回 `bool`；`args` 的来源由主体决定：`Element`/`Line` 用匹配原型的 `Proto.metrics`，`Pin` 用端口通用量（`filter` 作用于引脚所属元件的原型），`System` 用 `system_metrics`；`ObjectiveRule` 的 `args` 可用系统汇总量，统计量另经 `Stat`。`ObjectCount` 统计全网匹配的对象，`Aggregate` 的 `Count` 统计全网度量行数，二者分工见「度量」。
 - 阈值只经 `Limit(kind)` 读取：`VoltagePlus`/`VoltageMinus` 先从栈上取额定电压，其余四项直接返回全局阈值；额定电压不落在任何 `VoltageLimit` 区间时是内容/参数错误。目标用 `duration` 表达「连续 N 秒」；`None` 表示瞬时条件。`StatRule` 在 `RuleSet.stats` 里的下标就是 `StatId`，规则程序用 `Stat(s)` 读取。
-- `code` 由内容分配并保持稳定；渲染按 code + 文本键本地化。core 的诊断码是另一段保留空间，两者不混用。
+- `code` 由内容分配并保持稳定；渲染按 code + 文本键本地化。core 的诊断码与 main 的命令错误码各占一段保留区间，三者不混用（见「错误码」）。
 - 去重、聚合、`since` 与 id 规则与现在的设计一致（`hash(code, 主体集合)`），实现不变。
 
 ### 校验、哈希与版本
@@ -1059,7 +1065,9 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 
 **版本策略**：`schema` 是注册表数据结构版本，`content` 是内容哈希。存档同时记录两者；读档时 schema 或 content 不符就拒绝（pre-alpha 策略），并指出不符项。`RegistryMeta` 也带两者：render 只校验 `schema` 与它的解码实现相容（不相容进入错误页），`content` 由 main 在会话与读档时校验。
 
-**不设容量限制**：校验只查结构合法性，不查端子数、原语数、维度大小、符号点数、计划行数；这些由内容作者与玩家参数决定。计划展开与符号三角化都必须是线性的，不能按一个巨大的维度预分配定长表。
+**不设容量限制**：校验只查结构合法性，不查端子数、原语数、维度大小、符号点数、计划行数；这些由内容作者与玩家参数决定。计划展开与符号三角化都必须是线性的，不能按一个巨大的维度预分配定长表。下标宽度（`sub: u16`、`LinePart::Resistor(u16)`、`footprint: (u16, u16)` 等）是表示上限，不是引擎的容量常量。
+
+**空内容合法**：注册表允许没有原型、地块类型或场景预设（校验只查已声明项之间的结构合法性）；此时可以进入主菜单，但 `NewWorld` 因找不到 `MapPreset` 以 `UnknownMapPreset` 失败，`Load` 仍可用。
 
 ## 电气装配
 
@@ -1070,7 +1078,7 @@ struct VoltageLimit { nominal: (f64, f64), plus: f64, minus: f64 }
 - **纯函数优先。** `assemble(&WorldModel, &Registry) -> (Netlist, Assembly)` 用于新建世界；读档不重新装配（见「存档」）。运行时编辑走增量维护（按**元件**与**线路组**为单位删除重建），结果必须与「重新整体装配」逐项一致（可测试）。
 - **确定性。** 节点与元件按固定顺序创建：先地节点与接地网节点，再按 `ElementId` 升序逐元件（元件内按「网络槽 → 原语顺序」），线路组在全部元件之后按组键（组内最小 `LineId`）升序。原语顺序是原型里的声明顺序（内容决定、固定不变），组成员按 `LineId` 升序定相序，所以同一份注册表与模型永远得到逐字节相同的网表。
 - **网络层无相。** 每根导体一条独立链路；元件里的多相只是「同样的计划做 n 遍 + 内部按接法连线」。引擎里没有「相」的判断，只有维度值、原型内部的网络表与线路组的成员数 $n$。线路组是网络层唯一的多导体聚合：$n$ 个成员在 `Mutual` 模式下接成一只 $n$ 端口 π 型网络（相间耦合来自 $\mathbf L$、$\mathbf C$ 的满阵），在 `Resistive` 模式下各是一只独立电阻；两者都不是 core 的「相」概念。
-- **结构元件不参与装配。** 没有电气端口与电气原语的原型（首版是杆塔）不产生 core 节点或元件；挂点同样不是引脚、不产生节点。移动/旋转/改参数/删除杆塔只改模型的挂点几何与线路长度，以及线路组的骨架长度（可能跨过阈值改变装配模式，见「提交与重建」）。
+- **结构元件不参与装配。** 没有电气端口与电气原语的原型（首版是杆塔）不产生 core 节点或元件；挂点同样不是引脚、不产生节点。移动/旋转/改参数/删除杆塔只改模型的挂点几何与线路长度，以及线路组的长度折线（可能跨过阈值改变装配模式，见「提交与重建」）。
 - **两个全局节点。** 全局一个**地节点**（core 参考节点，`is_prefered_reference = true`）与一个**接地网节点**。地接端口与计划里的 `NetDef::WorldGround` 并入接地网节点；`grounding` 原型用一只从接地网节点到地节点的 `Resistor`（$R_g$）表示接地。世界里有几个接地网元件就有几条并联的接地电阻；没有接地网元件时接地网节点不连地，main 给「无接地」告警。
 - **连接即是支路。** 没有零阻抗的理想连接，也没有节点合并：所有跨元件连接都是 `Line`，装配成 core 元件。短线路以极小电阻近似理想连接（见「短线路的纯电阻装配」）。
 - **只用内置变体。** 装配只生成 core 的固定变体；不使用 `Dynamic`（不可存档），不生成 `R = 0` 的支路（core 会按零阻抗处理并做回路检查，且升到结构级）。
@@ -1100,7 +1108,7 @@ enum NetKey {
 enum LinePart {                  // 线路组的部件局部编号
     Series,                      // Mutual：串联互感网络
     CapFrom, CapTo,              // Mutual：两端电容网络
-    Resistor(u8),                // Resistive：第 k 个成员的电阻
+    Resistor(u16),               // Resistive：第 k 个成员的电阻
 }
 ```
 
@@ -1121,7 +1129,7 @@ enum LinePart {                  // 线路组的部件局部编号
 | 三绕组变压器 | $n$ × `MutualNetwork`（3 端口）+ 内部节点 | 3 侧 × $n$ | 3×3 电感矩阵由三侧容量与三对短路阻抗给出，对角加励磁项；接法与中性点处理同上 |
 | 配电变压器 | 同双绕组变压器（Dyn11 预设） | 高压 3 相、低压 3 相 + 中性点 | 低压侧 4 线，中性点接地方式作为参数 |
 | 同步发电机 | `Generator`（相数取维度 0） | 机端 $n$ 相 + 中性点 | `Generator` 的 `n`（`PrimDef` 里绑定到维度 0）、`Φ`、`p`、`J`、`D`、`k_g`、`P_m`、`T_max`、`freq_weight` 都由参数/状态表达式给出；内电势 $\Phi = \sqrt2\,U_{\text{机端}}/(p\,\omega_{\rm ref})$，元件参数 `omega_ref = 2π·50/p`；`P_m`、`Φ`（励磁）随状态槽改。注意这与 `core::Config.omega_ref` 不是同一项：后者是 `State.omega` 的全局初值，属于会话配置 |
-| 架空线路/电缆（线路组） | `Mutual`：每组 1 × `MutualNetwork`（$n$ 端口，串联 $\mathbf R$、$\mathbf L$）+ 2 × `CapacitorNetwork`（$n+1$ 端子，$\mathbf C/2$ 对地）；`Resistive`：每组 $n$ × `Resistor` | 每成员两端引脚；组的互感网络 $2n$ 个端子（$n$ 个端口） | `Mutual`：$\mathbf R = \mathrm{diag}(r_k\ell)$；$L_{kk} = x_k\ell/\omega$、$L_{jk} = k_x\sqrt{L_{jj}L_{kk}}$；$C^{(e)}_{kk} = c_k\ell/2$、$C^{(e)}_{jk} = -k_c\sqrt{C_{jj}C_{kk}}$；$\ell$ 为组骨架长度，$r,x,c$ 与 $k_x,k_c$ 来自型号行，高级参数可覆盖；$n=1$ 即单导线 π 型。`Resistive`（$\ell <$ `mutual_min_km`）：$R_k = \max(r_k\ell_k, 10^{-6}\ \Omega)$ |
+| 架空线路/电缆（线路组） | `Mutual`：每组 1 × `MutualNetwork`（$n$ 端口，串联 $\mathbf R$、$\mathbf L$）+ 2 × `CapacitorNetwork`（$n+1$ 端子，$\mathbf C/2$ 对地）；`Resistive`：每组 $n$ × `Resistor` | 每成员两端引脚；组的互感网络 $2n$ 个端子（$n$ 个端口） | `Mutual`：$\mathbf R = \mathrm{diag}(r_k\ell)$；$L_{kk} = x_k\ell/\omega$、$L_{jk} = k_x\sqrt{L_{jj}L_{kk}}$；$C^{(e)}_{kk} = c_k\ell/2$、$C^{(e)}_{jk} = -k_c\sqrt{C_{jj}C_{kk}}$；$\ell$ 为组长度折线长度，$r,x,c$ 与 $k_x,k_c$ 来自型号行，高级参数可覆盖；$n=1$ 即单导线 π 型。`Resistive`（$\ell <$ `mutual_min_km`）：$R_k = \max(r_k\ell_k, 10^{-6}\ \Omega)$ |
 | 串联电抗器 | `MutualNetwork`（1 端口），串在两网络之间 | 2 | $L = X/\omega$、$R$ 取损耗；三相三台 |
 | 并联电容器 | `Capacitor`（每相一支，相 ↔ 地或中性） | 2 × $n$ | $C = Q_g/(\omega U_N^2)$；分组投切用「每组一支 `Capacitor`，退出组把 $C$ 置 0」 |
 | 并联电抗器 | `MutualNetwork`（1 端口，相 ↔ 地） | 2 × $n$ | $L = U_N^2/(\omega Q)$ |
@@ -1133,7 +1141,7 @@ enum LinePart {                  // 线路组的部件局部编号
 补充：
 
 - **线路组的长短两种装配。** $n$ 由识别给出、不设上限。`Mutual` 模式用 $n$ 端口 π 型：$\mathbf L$、$\mathbf C$ 的满阵来自线路/电缆型号行的相间耦合系数 $k_x$、$k_c\in[0,1)$（$k=0$ 即解耦），组取成员中的较小者（保守：任一成员声明解耦，整组都按解耦算；组内不同成员用不同型号时也不会因取值不同而挑不出一个数）。记 $D_L = \mathrm{diag}(L_{kk})$、$D_C = \mathrm{diag}(C_{kk})$，则 $\mathbf L = (1-k_x)D_L + k_x\sqrt{D_L}\,\mathbf 1\mathbf 1^\top\sqrt{D_L}$、$\mathbf C^{(e)} = (1-k_c)D_C - k_c\sqrt{D_C}\,\mathbf 1\mathbf 1^\top\sqrt{D_C}$；$(1-k)D$ 正定、$k\sqrt{D}\,\mathbf 1\mathbf 1^\top\sqrt{D}$ 半正定，所以 $k<1$ 时两者都正定（不依赖 $n$ 的大小）。`MutualNetwork` 取 $l_0 = 1$、$\mathbf L_0 = \mathbf L$（H），$\omega$ 取线路额定角频率（首版 $2\pi\cdot50$）；两只 `CapacitorNetwork` 的参考端都接全局地节点，与 `simulation.md` 的「参考端口接地」一致。串联 $\mathbf R$、$\mathbf L$ 与并联 $\mathbf C$ 都随 $\ell$ 缩放，所以 $n=1$ 时的电气模型就是「串联 RL + 两端各一只对地电容」。
-- **短线路的纯电阻装配。** 组骨架长度 $\ell$ 低于型号阈值 `mutual_min_km` 时整组按纯电阻处理：每个成员一只 `Resistor`，$R = \max(r_0\ell_k, 10^{-6}\ \Omega)$，不带 $L$、$C$ 与相间耦合。下限保证支路阻抗非零（core 拒绝零阻抗支路）；短线路因此是「接近理想连接的小电阻」，而不是节点合并。
+- **短线路的纯电阻装配。** 组长度 $\ell$ 低于型号阈值 `mutual_min_km` 时整组按纯电阻处理：每个成员一只 `Resistor`，$R = \max(r_0\ell_k, 10^{-6}\ \Omega)$，不带 $L$、$C$ 与相间耦合。下限保证支路阻抗非零（core 拒绝零阻抗支路）；短线路因此是「接近理想连接的小电阻」，而不是节点合并。
 - **分裂导线不展开到子导体。** 分裂数只进型号行的等效单位参数（$r_0$、$x_0$、$c_0$ 与耦合系数），不产生子导体节点；多相耦合只看组成员，不由分裂数生成。
 - **变压器默认满秩。** 装配给每侧留漏抗与励磁支路，`MutualNetwork` 的端口电流本身就是状态量；core 世界整份存档，将来若引入带额外未知量的元件，读档同样能原样复原。
 - **不生成 `R = 0` 的支路。** 开关与接地开关都用「小电阻 / 大电阻」两档，短线路的电阻有下限，避免结构级重建与零欧环。
@@ -1172,7 +1180,7 @@ core 句柄可能被复用的风险由「重建后整片重写映射」消除：
 
 ```rust
 struct Binding {
-    world_version: u64,                     // 与该批提交后的模型版本一致（失败批也更新）
+    world_version: u64,                     // 与该批提交后的模型版本一致（失败批与状态槽批也更新）
     earth: NodeId,                          // 全局地节点
     ground: NodeId,                         // 全局接地网节点
     units: Vec<UnitBinding>,                // 按装配单位分组，顺序即装配顺序
@@ -1187,7 +1195,7 @@ enum NodeKey {
     ProtoNet { element: ElementId, net: u16 },   // 元件内部网络（含地接与中性点网络之外的全部网络）
 }
 enum PartKey {
-    Prim { element: ElementId, prim: u16, sub: u8 },
+    Prim { element: ElementId, prim: u16, sub: u16 },
     LineGroupPart { group: LineId, part: LinePart },   // LinePart 见「装配顺序」
 }
 ```
@@ -1211,7 +1219,7 @@ enum PartKey {
 
 ### 维护与整理
 
-- 删除留下的空洞不主动整理：core 的槽位空洞不影响正确性，只影响快照数组的稀疏度，而 main 通过自己的映射读取，不依赖稠密下标。空洞比例超过 1/4 时，在暂停状态下、没有待提交编辑时调 `world.compact()`（它会整体重编译，不要放在运行中的 tick 里），按返回的 `Remap` 重写 `Assembly` 与 `Binding` 里的 core 句柄；模型 id 不变，渲染无感。
+- 删除留下的空洞不主动整理：core 的槽位空洞不影响正确性，只影响快照数组的稀疏度，而 main 通过自己的映射读取，不依赖稠密下标。空洞比例超过 1/4 时（不足 1/4 不触发），在暂停状态下、没有待提交编辑时调 `world.compact()`（它会整体重编译，不要放在运行中的 tick 里），按返回的 `Remap` 重写 `Assembly` 与 `Binding` 里的 core 句柄；模型 id 不变，渲染无感。
 - `world.load` 只在新建世界时调用；读档走 `World::restore`，运行期一律用编辑方法 + `finish_edits`。
 
 ## 仿真与时序
@@ -1221,15 +1229,19 @@ enum PartKey {
 ```rust
 struct RunState {               // 原 Session
     mode: RunMode,              // Sandbox（首版唯一）；后续加 Mission/Career
-    start_of_day: f64,          // 秒，0..86400；默认 06:00
+    start_of_day: f64,          // 秒，0..86400；默认 06:00；只用于显示游戏内时刻，不参与电气求值
     sim_time: f64,              // 自世界创建起的仿真秒数（core 的 t 之外的另一份记账）
-    speed: u16,                 // 0/1/10/60/600
+    speed: u16,                 // 0/1/10/60/600；0 = 不推进（等同暂停但不改 paused）
     paused: bool,
     load_level: f32,            // 负荷水平 0.5–2.0
     objectives: Vec<u16>,       // 已完成的目标清单条目；随存档保存
     wall_acc: f64,              // 墙钟余量，满 0.1 s 跑一个仿真刻
     achieved_speed: f32,        // 最近一秒实际完成的仿真秒数 / 墙钟秒
     solver: SolverState,        // Ok | Failed(Diag) | CoreInvalid(Diag)
+    undo: UndoStack,            // 撤销/重做栈；运行期状态，不进存档
+    alarms: AlarmTable,         // 当前告警与级别聚合；运行期状态，不进存档
+    history: HistoryRing,       // 历史曲线环形缓冲；运行期状态，不进存档
+    stats: StatsCache,          // 最近一次统计汇总；运行期状态，不进存档
 }
 ```
 
@@ -1238,21 +1250,23 @@ struct RunState {               // 原 Session
 - `omega_ref` 是 `Config` 的字段（`State.omega` 的初值），不是 `init` 的一部分；`init` 首版恒为空。`event_capacity` 用 core 默认值，main 不使用 core 事件表。
 - 配置随 `core::World::export_state()` 的 blob 保存，读档由 `World::restore(blob)` 整份还原；main 既不单独编码配置，也不在 `GameSession` 里保留第二份。
 - **仿真刻恒为 0.1 s。** 一个仿真刻 = `core::World::advance_for(0.1)`；core 内部可以退到更小的步长档位，但游戏时间与显示节拍以 0.1 s 为单位。
-- **流速是「每个墙钟秒跑多少个仿真刻」**：1× → 10，10× → 100，60× → 600，600× → 6000。main 每 tick 用 `MainCtx.dt` 累加墙钟，按流速算出应跑的刻数，受预算限制（见下）。
+- **流速是「每个墙钟秒跑多少个仿真刻」**：0 → 不推进，1× → 10，10× → 100，60× → 600，600× → 6000。main 每 tick 用 `MainCtx.dt` 累加墙钟，按流速算出应跑的刻数，受预算限制（见下）。`speed = 0` 与 `paused` 的区别：前者仍允许编辑与存档、`SimStatus.speed` 为 0；后者改 `paused` 标志。
 - **预算与降速。** 每个 `step` 最多用 6 ms 跑仿真刻（tick 总预算 8 ms，剩余留给消息与渲染节拍），单次上限 512 刻（只防病态情况长时间占用）。跑不完就少跑：`achieved_speed` 下降并随 `SimStatus` 上报，渲染显示「实际流速」。
 - **暂停**只停止推进：编辑、开关、分接头、参数查看、存档照常；`sim_time` 不动。
 - 时间只影响运行，不影响建造：建造即时完成，不消耗时间。
 
 ### 一个 tick 的顺序
 
+`GameMode::Loading` 的 tick 只跑第 1 步（收消息）、第 2 步（存储完成事件）与第 9 步（发 `Busy`/`SessionState`），其中第 3 步只做一份构造工作；第 4–8 步跳过。其余状态的 tick 走完整流程：
+
 ```
 step(ctx):
-  1. 收消息：渲染命令、运行操作、存储命令、地形请求、UI blob
-  2. 处理存储完成事件（读档完成 → 装世界；写档完成 → 回执）
+  1. 收消息：把 `MainCtx.messages` 全部拷进 `link.inbox`（lib 在回调结束后清空入站切片，main 必须自己持有积压），按优先级与预算消费；未消费的留到下 tick
+  2. 处理存储完成事件（读档完成 → 进入 `Loading` 并开始分阶段构造；写档完成 → 回执）
   3. 应用命令批与运行操作：
        - 命令：校验 → 写模型 → 记墓碑/地块撤销项 → 标脏（结构/数值/布局/地图）→ 装配增量 → finish_edits；布局脏重算受影响引脚的 `Pin.map`（元件移动/旋转/改参数）
-       - 运行操作：写状态槽 → 重算该元件的数值表达式 → modify_element
-       - 批末：只要模型有改动就发模型增量（`version` 已 +1）；`finish_edits` 成功且结构变化时再重建显示表与统计口径并随增量发 `Table`；失败时保留旧表、只发 `Ack` + `Diag`
+       - 运行操作：写状态槽 → 重算该元件的数值表达式 → modify_element → 标脏（值有变化时模型版本 +1）
+       - 批末：只要模型有改动（含状态槽写入）就发模型增量（`version` 已 +1）；`finish_edits` 成功且结构变化时再重建显示表与统计口径并随增量发 `Table`；失败时保留旧表、只发 `Ack` + `Diag`
   4. 若上一刻求解失败或 core 结构待修复，且本批编辑成功：清失败、重试一次推进
   5. 时间控制：按 dt 与流速决定本 tick 跑几个仿真刻（core 处于编辑中时本批跑 0 刻）
   6. 每个仿真刻：
@@ -1266,6 +1280,7 @@ step(ctx):
 
 要点：
 
+- **消息积压由 main 持有。** `link.inbox` 是 `VecDeque<Inbound>`：`SessionCmd`/`StorageCmd`/`Ready`/`SaveUi`/`Quit` 先于编辑批处理，`Cmd`/`Ops` 整批原子（不拆开跨 tick）；`TerrainRequest` 是幂等的视口请求，只保留最新一条（旧的丢弃，不影响结果）。其余消息每 tick 按「条数预算 + 剩余 tick 预算」消费，超出部分顺延到下一 tick：不丢、不改顺序，`Ack` 在对应批被处理的那一 tick 发出。`Quit`/`Flow::Exit` 之后不再消费。
 - **编辑先于推进。** 同一 tick 里先提交编辑再推进，玩家看到的是「改完就生效」；core 的 `finish_edits` 是唯一提交点。
 - **地形只吃剩余预算。** 地形生成排在仿真之后，只使用本 tick 的剩余预算；生成不完整时下一 tick 继续，不推迟仿真、也不阻塞命令。
 - **采样与推进解耦。** 快照按墙钟 10 Hz 取，不随流速变化（600× 时也是 10 Hz）。
@@ -1311,10 +1326,15 @@ struct SceneTable {                 // `proto` 线格式；main 另存一份按�
 }
 struct SceneRow { subject: Subject, metric: MetricId, idx: u16 }
 enum Subject { System, Element(ObjId), Pin(ObjId), Line(ObjId) }   // proto 类型
+
+struct SceneCache {                 // `Simulator.scene`：`SceneTable` + 行对齐的取值索引
+    table: SceneTable,              // 线格式的显示表
+    rows: Vec<RowAccess>,           // 每行的句柄、部件/网络局部编号与取值入口
+}
 ```
 
 - 行集合由「原型声明的 `display = true` 度量 × 实例」「端口通用度量 × 端口/抽头」「系统汇总」生成；规则专用的度量（`display = false`）不产生行。表是 `proto` 类型：`Subject` 里的对象一律是 `ObjId`，`metric` 是注册表下标。
-- main 另外保存一份与行对齐的内部取值索引（每行的句柄、部件/网络局部编号与取值入口），建表时一次算出；快照抽取只走这份索引，不逐行查编号。
+- main 另外保存一份与行对齐的内部取值索引（`SceneCache.rows`：每行的句柄、部件/网络局部编号与取值入口），建表时一次算出；快照抽取只走这份索引，不逐行查编号。`SceneCache` 由 `GameWorld.sim` 持有，结构提交成功时整体重建，失败时保留旧的表与索引。
 - 行集合只在结构变化且 `finish_edits` 成功后重建；失败时保留旧表（见「提交与重建」）。渲染拿到表后建立 `subject -> 行区间` 的索引，快照只是一段与行对齐的 `f32`。
 - 取值为 `Vec<f32>`，顺序 = 行顺序；单位由注册表的 `UnitDef` 固定，数值一律非 NaN（无意义时写 0 并在告警里说明）。交流量由 core 的峰值复相量换算成 RMS：$U_{\rm rms} = |U|/\sqrt2$、$I_{\rm rms} = |I|/\sqrt2$，功率 $P = \tfrac12\mathrm{Re}(UI^\ast)$。
 - 首版内容包声明的量：
@@ -1339,6 +1359,7 @@ struct Diag { severity: Severity, code: u16, subjects: Vec<Subject>, params: Vec
 struct Alarm { id: u32, level: AlarmLevel, code: u16, subjects: Vec<Subject>, since: f64, params: Vec<f64> }
 ```
 
+- **容器**：main 在 `RunState.alarms`（`AlarmTable`）里维护当前告警：按 id 索引的告警行、按主体聚合的级别、以及上一轮下发给渲染的集合；运行期状态，不进存档。
 - **来源**：core 的 `Diagnostic`（装配/结构/求解）经反查表映射到游戏对象；main 自己的判定完全由注册表规则给出（电压越限、过载、频率、未取电、无接地、悬空端子、机组停机……都是 `AlarmRule`，主体是 `AlarmSubject`，条件由规则程序表达）。
 - **阈值**（`features.md`）：0.4 kV 侧 +7%/−10%，10 kV ±7%，35/110/220/500 kV ±10%；频率 49.8–50.2 Hz；负载率 80% 黄、100% 红。这些是注册表 `thresholds` 数据表，规则按额定电压查表。
 - **去重与稳定 id**：告警 id = 哈希 `(code, 主体集合)`，条件持续时沿用同一 id 只更新 `since`；条件消失即删除。渲染按 id 做增删，不重排列表。
@@ -1348,8 +1369,9 @@ struct Alarm { id: u32, level: AlarmLevel, code: u16, subjects: Vec<Subject>, si
 
 ### 统计与历史
 
-- 每 10 个仿真刻（1 s 仿真时间）采一个样本进环形缓冲：总负荷、总出力、频率、最高/最低电压偏差、过载元件数、未取电户数；具体量由注册表的统计规则给出。
-- 汇总值每墙钟秒随 `Stats` 下发一次；曲线数据在渲染打开统计面板时按需请求（`RequestHistory`）。
+- 每 10 个仿真刻（1 s 仿真时间）采一个样本进环形缓冲 `RunState.history`（`HistoryRing`：按 `StatId` 分列的定长环，容量来自内容/配置）；总负荷、总出力、频率、最高/最低电压偏差、过载元件数、未取电户数等具体量由统计规则给出。
+- 最近一次汇总放在 `RunState.stats`（`StatsCache`），每墙钟秒刷新并随 `Stats` 下发；两者都是运行期状态，不进存档。
+- 曲线数据在渲染打开统计面板时按需请求（`RequestHistory`）。
 - 沙盒附加统计（元件数、线路条数与总长、负荷数/户数）在结构变化后重算一次，随 `Stats` 下发；它们同样是标签 + 聚合的结果。
 
 ## 编辑
@@ -1359,7 +1381,7 @@ struct Alarm { id: u32, level: AlarmLevel, code: u16, subjects: Vec<Subject>, si
 渲染把一次用户动作（或一串合并的动作）编成一批命令，带请求号；main 按顺序应用，整批共享一次 `finish_edits`：
 
 ```rust
-struct EditCmd { req: u32, op: CmdOp }      // proto 类型：对象引用一律是 ObjId
+struct Cmd { req: u32, ops: Vec<CmdOp> }    // proto 类型：一条消息 = 一个命令批 = 一个请求号；对象引用一律是 ObjId
 enum CmdOp {
     Place { proto: ProtoId, preset: u16,
             diagram: Option<(DiagramPos, u8)>, map: (TileRect, u8),
@@ -1379,8 +1401,8 @@ enum CmdOp {
     SetLineParams { line: ObjId, params: ParamSet },
     SetLineRoute { line: ObjId, route: Vec<RouteNodeRef> },
     SetLineEnds { line: ObjId, a: ObjId, b: ObjId },   // 改接两端引脚
-    CopySelection { members: Vec<ObjRef> },       // 写入 main 的剪贴板
-    Paste { at: DiagramPos },                       // 粘贴剪贴板，整体平移到 at
+    CopySelection { members: Vec<ObjRef> },       // 写入 `GameSession.clipboard`（拥有所有权的快照）
+    Paste { at: DiagramPos, at_map: (i32, i32) },   // 粘贴：单线图锚点 → at，地图锚点 → at_map
     MakeBundle { members: Vec<ObjRef>, expanded: bool },   // 新建或替换成组
     SetBundleExpanded { bundle: ObjId, expanded: bool },   // 改展开/收起
     DissolveBundle { bundle: ObjId },                      // 拆组
@@ -1390,22 +1412,24 @@ enum CmdOp {
 enum RouteNodeRef { Waypoint(GeoPos), Tower { tower: ObjId, route_port: u32 } }   // 命令里的路由节点；main 换成 RouteNode
 ```
 
+- **请求号在消息上。** `Cmd` 与 `Ops` 各带一个 `req`，批内每条操作共享它；`Ack` 回带的 `req` 就是该消息的请求号，`cmd_index` 是 `ops` 下标。渲染侧的请求号单调递增、不复用，`Cmd` 与 `Ops` 共用同一个计数器，到 `u32::MAX` 后回绕到 1（不回绕到 0）；一条消息只回一条 `Ack`。存储请求不带请求号，结果按提交顺序回发（见「消息字段」）。
 - **没有「放置某种元件」的命令**：`Place` 只带原型、预设、维度、参数与两个视图的位置；角色与合法性由原型决定。元件与地图物走同一条命令，线路走 `DrawLine`；结构元件（杆塔）也是 `Place`，只是没有单线图位置。
 - **杆塔没有专用命令**：放置、移动、旋转、改参数、删除分别走 `Place`/`MoveMap`/`SetParams`/`Remove`；把塔挂到线路上是 `SetLineRoute`，每条线路要指明挂在哪个挂点。`Remove` 一座被线路引用的塔不会删除线路，只把这些线路 `route` 里的该节点摘掉（模型引用清理），撤销时塔与线路一起恢复。
 - **线路路由**：`DrawLine` 与 `SetLineRoute` 里的 `RouteNodeRef` 按 a → b 排列；`Tower` 引用已经存在的结构元件并带挂点下标，`Waypoint` 是无杆塔的拐点。删除线路不删除杆塔（塔是普通元件）；自动立塔的塔由工具在不再被引用时另行删除。
 - **编号先换成句柄**：main 收到一批命令后先逐条把 `ObjId` 经 `WorldModel.objects` 换成内部句柄，再做校验与应用；编号查不到或类型不符（例如拿元件编号当地图物用）就是该条命令失败。
 - **地图接线与单线图接线是同一条命令。** `DrawLine` 不携带视图信息；main 只按引脚与元件规则校验，不看两端是否有地图锚点。`Pin.map` 为空只影响地图交互，不影响电气合法性；渲染在本地按当前视图的锚点做吸附与预览。
-- **校验只在 main，且由注册表驱动**：对象存在、角色匹配、地块不重叠、地块放置闸门（`TilePlace`，按原型标签）与放置谓词（地块标签/坡度/占用）、维度与参数在 schema 范围内、端口存在、抽头网络存在、线路两端是不同元件的不同引脚、抽头只能建在原型声明的网络上、结构元件没有电气端口与原语且只有地图放置、地图物没有单线图位置、`route` 里的塔存在且是结构元件、`route_port` 是它的挂点下标（否则 `BadRoutePort`）、同一条线路里同一座塔不重复、`SetMapEdit` 的 `set`/`clear` 下标在 `0..TILES_PER_CHUNK` 内且 `set` 的地块类型存在。电气合理性一律不查；挂点是否已被别的线路占用也不查。元件的 `Place` 必须带地图矩形；有电气端口的元件必须带单线图位置；`MoveMap`/`MoveDiagram` 直接写放置并重算该元件全部引脚的 `Pin.map` 与引用它的线路几何。
+- **校验只在 main，且由注册表驱动**：对象存在、角色匹配、地块不重叠、地块放置闸门（`TilePlace`，按原型标签）与放置谓词（地块标签/坡度/占用）、维度与参数在 schema 范围内、端口存在、抽头网络存在、线路两端是不同元件的不同引脚、抽头只能建在原型声明的网络上、结构元件没有电气端口与原语且只有地图放置、地图物没有单线图位置、`route` 里的塔存在且是结构元件、`route_port` 是它的挂点下标（否则 `BadRoutePort`）、同一条线路里同一座塔不重复、`SetMapEdit` 的 `set`/`clear` 下标在 `0..TILES_PER_CHUNK` 内且 `set` 的地块类型存在。电气合理性一律不查；挂点是否已被别的线路占用也不查。元件的 `Place` 必须带地图矩形；有电气端口的元件必须带单线图位置；`PlaceRules.rotate = false` 的原型只接受 `rot = 0`（否则 `RotationInvalid`）；`SetParams` 只接受元件（线路用 `SetLineParams`，否则 `RoleMismatch`），`SetState` 只接受带该状态槽的元件；`MoveMap`/`MoveDiagram` 直接写放置，`MoveDiagram` 按原型端口布局重算 `Pin.frame`，两者都重算该元件全部引脚的 `Pin.map` 与引用它的线路几何。
 - **铺地是增量补丁。** `SetMapEdit.edit` 是 `ChunkEditPatch`：`set` 写覆盖、`clear` 删除覆盖（回到生成值）；同一格同时出现在两者时先 `clear` 后 `set`，`set` 生效。main 把补丁合并进 `TileMap.edits[chunk]`，结果为空时删除该块条目。撤销记录被 `set`/`clear` 触及格子的旧值（`UndoItem::Tiles`）。
 - **删除的连带范围**：`Remove` 一个元件会先删除接在它引脚上的全部线路（以及它的抽头）；`RemoveTap` 会先删除接在该抽头上的线路。撤销时元件、引脚、抽头、线路一起恢复。
-- **失败语义**：批内命令按顺序应用，遇到第一条失败即停止，返回 `Ack { req, result: Err { cmd_index, code } }`；已应用的命令**不回滚**（与 `features.md` 的「自由与后果」一致），但会提交并回该批的实际增量（对象增量和/或 `Terrain`），渲染刷新到实际状态。渲染对可预判的错误在本地先拦，减少往返回合。
+- **剪贴板是两个视图的拥有所有权快照。** `CopySelection` 把选中的元件/线路/地图物/显示分组按原样拷成 `ClipObject` 列表（原型、预设、维度、参数、状态、两个视图的位置、`group`、线路两端的成员下标与路由里的塔成员下标、分组成员下标），**不含 `ObjId` 与槽位句柄**；`GameSession.clipboard` 只保存这份快照，`NewWorld`/`Load`/`BackToMenu` 清空；空选择把剪贴板清空并成功返回（不报错）。`Paste` 以快照的包围盒最小角为锚点，把有单线图位置的对象整体平移到 `at`、有地图位置的对象平移到 `at_map`，然后按普通 `Place`/`DrawLine` 逐条校验并注册（新 `ObjId`、新槽位）；成员里的线路若另一端不在选择内则**跳过该线路**（不整批失败），同一 `group_id` 沿用原值。
+- **失败语义**：批内命令按顺序应用，遇到第一条失败即停止，返回 `Ack { req, created, error: Some(AckError { cmd_index, code }) }`（`req` 是该批 `Cmd` 的请求号，`cmd_index` 是 `ops` 下标，`code` 是「错误码」里的 `ErrorCode`）；已应用的命令**不回滚**（与 `features.md` 的「自由与后果」一致），但会提交并回该批的实际增量（对象增量和/或 `Terrain`），渲染刷新到实际状态。渲染对可预判的错误在本地先拦，减少往返回合。
 - **一次用户动作 = 一批命令**：例如「删除元件」展开成删线路 → 删抽头 → 删引脚 → 删元件；「设置分组」就是对选中的元件发一条 `SetGroup`，共享一次装配提交。
 
 ### 提交与重建
 
-1. 命令应用后，按触及的元件/线路标脏，批末重算受影响的线路组：组成员、任一端锚点、线路骨架、$n$ 或 `mode` 变了都让组**结构脏**（删旧组、建新组）；杆塔的移动/旋转/改参数（挂点几何与骨架变了）与 `SetLineParams` 只改 $\ell$、$\mathbf R$、$\mathbf L$、$\mathbf C$（以及 `Resistive` 组的 $R$），标为**数值脏**，不重建组——除非 $\ell$ 跨过了阈值、使 `mode` 改变，那仍是结构脏。
+1. 命令应用后，按触及的元件/线路标脏，批末重算受影响的线路组：组成员、任一端锚点、识别骨架（`route_key`）、$n$ 或 `mode` 变了都让组**结构脏**（删旧组、建新组）；杆塔的移动/旋转/改参数（只改挂点几何与长度折线，识别键不变）与 `SetLineParams` 只改 $\ell$、$\mathbf R$、$\mathbf L$、$\mathbf C$（以及 `Resistive` 组的 $R$），标为**数值脏**，不重建组——除非 $\ell$ 跨过了阈值、使 `mode` 改变，那仍是结构脏。
 2. 装配增量：删旧 core 对象 → 重建这些元件与结构脏的线路组 → `finish_edits()`；数值脏的组按新长度/参数重算矩阵并 `modify_element`，不动拓扑（失效等级由 core 判定：耦合系数从 0 变为非 0 会改变 $\mathbf L_0$ 的零模式，core 可能判为结构级，main 仍只调 `modify_element`）。
-3. 只要批内有对象/装配相关改动，`WorldModel.version + 1` 并累计本批的 `ModelOp`；`Binding.world_version` 同步更新。纯地图批只递增 `TileMap.edit_epoch`，不推进这两个版本。
+3. 只要批内有对象/装配相关改动或状态槽写入，`WorldModel.version + 1` 并累计本批的 `ModelOp`；`Binding.world_version` 同步更新（状态槽写入也同步，即使 core 侧只有数值级 `modify_element`）。纯地图批只递增 `TileMap.edit_epoch`，不推进这两个版本。
 4. **布局脏独立于结构脏。** `Place`/`MoveMap`/`MoveDiagram`/`Remove`/`SetParams` 等都标脏相关元件；批末重算受影响引脚的 `Pin.map`（锚点表达式引用参数，所以改参数也要重算）与引用它的线路几何，作为 `Pin` 的普通模型更新随 `WorldDelta` 下发。这一步是显示与地图交互的数据，不依赖 `finish_edits` 是否成功；元件之间没有自动排版，位置只由命令决定。
 5. **地图脏独立于装配。** `SetMapEdit` 把补丁合并进 `ChunkEdit` 并递增 `TileMap.edit_epoch`，失效或就地修补受影响的已加载区块、回发这些块的 `Terrain`；不改元件/线路，也不标装配脏。覆盖只影响之后的地块闸门与地形显示，已有对象保持原位。
 6. 出站：先发 `WorldDelta`（模型增量，含新对象的 `ObjId` 与更新对象）。`finish_edits` 成功且结构变化时，再重建 `SceneTable`、重算统计口径并发 `Table`；之后下一发 `Snapshot` 带新 `table_version`。
@@ -1414,6 +1438,7 @@ enum RouteNodeRef { Waypoint(GeoPos), Tower { tower: ObjId, route_port: u32 } } 
 ### 运行操作
 
 ```rust
+struct Ops { req: u32, ops: Vec<RuntimeOp> }   // 一条 `Ops` 消息 = 一个运行操作批 = 一个请求号
 enum RuntimeOp {                    // proto 类型：对象引用一律是 ObjId
     SetState { obj: ObjId, slot: u16, value: StateValue },
     SetSpeed { speed: u16 },
@@ -1422,6 +1447,8 @@ enum RuntimeOp {                    // proto 类型：对象引用一律是 ObjI
 }
 ```
 
+- 一个 `Ops` 消息在批末统一提交一次，成功或失败各回一条 `Ack`（`req` 是该消息的请求号，`cmd_index` 是 `ops` 下标）；失败只影响该条操作，前面的操作保留。
+- **状态写入是模型改动。** 状态槽的值有变化时，批末 `WorldModel.version + 1`、同步 `Binding.world_version`，并发只含受影响元件 `Update` 的 `WorldDelta`（渲染侧据此覆盖镜像，见「消息协议」）；写入值与现值相同是空操作，不标脏、不发增量。状态写入**不进撤销栈、不改 `SceneTable` 版本**，参数与状态仍不进显示表。
 - 开关、分接头、机组、投切都只是「写状态槽」：main 重算该元件计划的数值，调 `modify_element`，失效等级由 core 自动判定；随后按「隐式欧拉窗口」请求格式切换（只对数值突变的状态变化）。
 - 参数与状态分离不变：`SetParams` 是建造参数（进撤销栈），`SetState` 是运行设定（不进撤销栈）。
 - 流速与暂停只改 `RunState`，不动网表；`SetLoadLevel` 写 `RunState.load_level`，改的是全部负荷请求功率的全局缩放，下一批刷新时生效。
@@ -1446,16 +1473,32 @@ struct Game {
     config: GameConfig,               // 游戏级配置；last_speed/last_map 来自 settings，default_sim 是构造期模板
     mode: GameMode,                   // 见下
     ids: NextObj,                     // 跨会话单调的 ObjId 高水位
-    link: LinkState,                  // 序号、待 Ack、出站队列等协议状态
+    link: LinkState,                  // 序号、待 Ack、出站队列与入站积压 `inbox`
     pending: PendingStorage,          // 已提交、尚未完成的存储请求
 }
 
 enum GameMode {
     Boot { registry: Registry },                       // 已完成加载与校验，等握手
     Menu { registry: Registry },                       // 主菜单：有注册表，没有世界
+    Loading { job: LoadingJob, registry: Registry },    // 正在构造会话（新建或读档），每 tick 一份工作
     Playing { session: GameSession, slot: Option<SaveSlot> },
     Fatal { error: BootError },
 }
+
+struct LoadingJob {
+    phase: BusyPhase,                                 // GenerateWorld / Assemble / Load
+    progress: f32,                                    // 0..1，单调不减
+    work: LoadingWork,
+}
+enum LoadingWork {
+    NewWorld { map: MapPresetId, seed: u64, id_base: u64, config: core::Config,
+               model: Box<WorldModel>, startup: StartupPlan, cursor: u32, assembled: bool },
+    Load { bytes: Vec<u8>, stage: LoadStage, slot: SaveSlot, id_base: u64,
+           decoded: Option<Box<DecodedSave>> },
+}
+struct DecodedSave { model: WorldModel, run: RunState, binding: Binding,
+                     core_state: Vec<u8>, ui_blob: Vec<u8> }
+enum LoadStage { Header, WorldModel, Restore, BindCheck }
 
 struct GameConfig {
     default_sim: core::Config,        // 新会话的配置模板；不进 settings，可由 GameEnv 注入
@@ -1465,8 +1508,8 @@ struct GameConfig {
 ```
 
 - `Game::new()` 使用内置内容与默认配置；`Game::with_env(GameEnv)` 供工具、测试与将来的外部内容包使用。两者都先 `ContentSource::load`、再调用 main 的启动校验；失败进入 `Fatal`，不 panic，也不进入菜单。
-- `GameMode` 的不变量：`Boot`/`Menu` 恰有注册表、没有会话；`Playing` 恰有一个会话、没有独立注册表；`Fatal` 两者都没有。退出到主菜单时注册表从会话移回 `Menu`，`ObjId` 高水位留在 `Game`，所以下一局不会复用上一局的编号。
-- `SessionState` 是线协议上的七值枚举，由 `GameMode` 与 `RunState` 派生：`Boot → Boot`、`Menu → Menu`、`Playing` 按 `RunState.solver` 与暂停状态给出 `Running/Paused/Failed/CoreInvalid`、`Fatal → Fatal`。
+- `GameMode` 的不变量：`Boot`/`Menu`/`Loading` 恰有注册表、没有 `GameSession`（`Loading` 的构造产物在 `job` 里，不是会话）；`Playing` 恰有一个会话、没有独立注册表；`Fatal` 两者都没有。退出到主菜单时注册表从会话移回 `Menu`，`ObjId` 高水位留在 `Game`，所以下一局不会复用上一局的编号。
+- `SessionState` 是线协议上的八值枚举，由 `GameMode` 与 `RunState` 派生：`Boot → Boot`、`Menu → Menu`、`Loading → Loading`、`Fatal → Fatal`；`Playing` 按固定优先级取 `CoreInvalid > Failed > Paused > Running`——`solver == CoreInvalid` 时报 `CoreInvalid`，否则 `Failed` 时报 `Failed`，否则 `paused` 时报 `Paused`，否则 `Running`。
 
 ### `ContentSource` 与内容刷新
 
@@ -1487,9 +1530,9 @@ struct GameEnv {                  // 工具/测试/未来外部内容包的注�
 |:--|:--|
 | 启动 | `load` + `Registry::validate`；失败 `Fatal`。校验通过后注册表随 `GameMode::Boot` 持有 |
 | `Menu` | 每 tick 检查 `stamp()`（实现可节流）。变化时重新 `load + validate`；成功则替换菜单里的注册表并重发 `RegistryMeta`；失败 `Fatal` |
-| `Playing` | 不检查、不换注册表。内容在游戏中被外部改动时，退出到主菜单后按 `Menu` 规则刷新 |
+| `Loading`/`Playing` | 不检查、不换注册表（`Loading` 用受理时的那份构造会话）。内容在游戏中被外部改动时，退出到主菜单后按 `Menu` 规则刷新 |
 
-- `RegistryMeta` 不是「连接后只发一次」：启动发一次，之后只在 `Menu` 中注册表变化时重发；`Playing` 中永远不发。渲染把它当作整体替换，清空旧的注册表派生缓存；此时没有世界，所以不需要重建镜像。
+- `RegistryMeta` 不是「连接后只发一次」：启动发一次，之后只在 `Menu` 中注册表变化时重发；`Loading`/`Playing` 中永远不发（`Loading` 用受理时的注册表构造会话）。渲染把它当作整体替换，清空旧的注册表派生缓存；此时没有世界，所以不需要重建镜像。
 - `Welcome` 只带协议版本、会话号与构建号；schema/content 由 `RegistryMeta` 携带，避免内容刷新后 `Welcome` 里的标识过期。
 - 同一份 `RegistryMeta` 之后建立的世界，其 `WorldFull/Table/Snapshot` 必须来自同一注册表；每个 `GameSession` 建立时都检查这一点。
 
@@ -1499,18 +1542,20 @@ struct GameEnv {                  // 工具/测试/未来外部内容包的注�
 struct GameSession {
     world: GameWorld,
     registry: Registry,               // 本会话恒定；存档头的 schema/content 来源
+    clipboard: Clipboard,             // 复制/粘贴的临时对象；运行期状态，不进存档
 }
 struct GameWorld {
     model: WorldModel,
     terrain: TerrainCache,            // 区块缓存与加载队列；派生，不进存档
     sim: Simulator,
-    run: RunState,                    // 原 Session
+    run: RunState,                    // 原 Session：时钟、运行状态、撤销栈、告警、历史与统计
     ui_blob: Vec<u8>,
 }
 struct Simulator {
     core: core::World,                // 持有本会话唯一的 core::Config
     assembly: Assembly,
     binding: Binding,
+    scene: SceneCache,                // 显示表与取值索引；结构提交后重建，不进存档
 }
 ```
 
@@ -1523,13 +1568,14 @@ struct Simulator {
 ### 主菜单、进入游戏与退出
 
 - 启动：首个 tick 发 `Welcome`；收到 `Ready` 后发 `RegistryMeta`，随后进入 `Menu` 并发 `SessionState::Menu`。主菜单没有 `WorldFull/Table/Snapshot`；渲染收到 `SessionState::Menu` 时清空世界镜像。
-- 主菜单接受 `NewWorld` 与 `Load`，两者都会新建 `GameSession`：
-  - `NewWorld`：校验 `map` 是存在的 `MapPresetId`；clone `GameConfig.default_sim`，把 `init` 归一化为空方案并校验，然后建 `core::World`；取该 `MapPreset` 的 `MapSpec` 拷贝进 `TileMap.map`，`seed` 由 `MapSpec.generator` 给出（`Seed(s)` 用 `s`，`Uniform` 用 0）；先定 `id_base = Game.ids`，用 `mapgen::build_startup_scene` 生成 `StartupPlan`，按“精确对象 → 程序化对象 → 连线”的顺序、用与 `Place`/`DrawLine` 相同的校验与模型注册写成普通的 `Element`/`Prop`/`Line`（发号顺序固定，不写撤销栈），再整体装配；`slot = None`。配置非法或预设未知时拒绝并保持 `Menu`；
-  - `Load`：先读档字节，用菜单里的注册表校验并解码出 `GameWorld`（core 的 `StateBlob` 自带配置）；成功后才把注册表移入新会话，`slot = Some(slot)`；
-  - 进入 `Playing` 后发 `WorldFull + Table + Snapshot`（读档再发 `RestoreUi`）。
-- `NewWorld` 与 `Load` 只在 `Menu` 接受；`Playing` 中发送按非法迁移拒绝，当前会话不变。要换游戏必须先 `BackToMenu`。
+- 主菜单接受 `NewWorld` 与 `Load`，受理后进入 `Loading`（`GameMode::Loading`），每 tick 做一份有界工作并发 `Busy { phase, progress }`；**构造在 `Loading` 中分 tick 完成**，完成那一 tick 才建立 `GameSession` 并进入 `Playing`：
+  - `NewWorld`（受理时完成廉价校验）：校验 `map` 是存在的 `MapPresetId`；clone `GameConfig.default_sim`，把 `init` 归一化为空方案并校验（失败即拒绝、不进 `Loading`）；确定 `id_base = Game.ids` 与 `seed`（`Seed(s)` 用 `s`，`Uniform` 用 0），用 `mapgen::build_startup_scene` 生成 `StartupPlan`（这一步是纯函数，可能较慢，仍在一个 tick 内完成）；随后每个 tick 按“精确对象 → 程序化对象 → 连线”的顺序注册一批起始对象（与 `Place`/`DrawLine` 相同的校验与模型注册，发号顺序固定、不写撤销栈），最后整体装配；`slot = None`；
+  - `Load`（受理时发起 `Storage::read`）：Read 完成事件在 `Menu` 到齐后校验头部并进入 `Loading`；`Loading` 的每个 tick 依次推进 `Header → WorldModel → Restore → BindCheck` 四个阶段（解码、`World::restore`、绑定校验与 `Assembly` 重建），阶段间不重入；成功后注册表移入新会话，`slot = Some(slot)`；
+  - 完成 tick 先发最后一条 `Busy { progress: 1 }`，再发 `WorldFull + Table + Snapshot`（读档再发 `RestoreUi`）并进入 `Playing`；失败则回 `Menu`（`Load` 失败另回 `StorageResult::Load { result: Err }`），注册表留在主菜单手里，当前状态不动。
+- `Loading` 中只接受 `Quit`（放弃构造并退出程序）、`SaveUi` 与重复的 `Ready`（幂等）；`Cmd`/`Ops` 以 `NotInPlaying` 拒绝，其余会话/存储/地形/重同步命令以 `InvalidTransition` 拒绝，`BackToMenu` 不可用（构造有界，首版不提供取消）。`Loading` 的最后一个阶段（整体装配或 `World::restore` + 绑定校验）可能让该 tick 超预算，这是唯一允许的例外，`Busy` 在该阶段报 `Assemble`/`Load` 并停在 0.9 左右。
+- `NewWorld` 与 `Load` 只在 `Menu` 接受；`Loading`/`Playing` 中发送按非法迁移拒绝，当前状态不变。要换游戏必须先 `BackToMenu`。
 - `BackToMenu` 只在 `Playing` 接受：先按当前会话编码并提交到绑定槽或 `save.auto`，然后销毁 `GameSession`、把注册表移回 `Menu`、发 `SessionState::Menu`。保存失败（`EditsPending`、存储错误）只记日志/诊断，仍然回主菜单，会话不保留。
-- `Quit` 只在 `Menu` 接受；`Playing` 中拒绝。游戏内只有「退出到主菜单」，程序退出是主菜单的动作。退出时已提交的写由存储层完成，未完成的读/列表丢弃。
+- `Quit` 只在 `Menu` 与 `Loading` 接受；`Playing` 中拒绝。游戏内只有「退出到主菜单」，程序退出是主菜单的动作。退出时已提交的写由存储层完成，未完成的读/列表丢弃。
 - 退出写档的完成事件在主菜单到达；`Game` 用 `PendingStorage` 继续对账，失败只记日志，不会把已经销毁的会话重新建出来。
 
 ## 只读世界视图（mod API）
@@ -1609,7 +1655,7 @@ impl Game {
 `testkit` feature 只加三样东西，不重复只读视图：
 
 1. **原始借用**：`model()`（`&WorldModel`）与 `core()`（`&core::World`），只用于整体/增量等价检查与 core 状态断言；字段布局不是产品契约。
-2. **派生报告**：`debug_summary`（计数与版本号）、`binding_report`（单位、节点、部件与端子、地、所有权与校验结果）、`assembly_summary`（网络/部件/组键）与 `rebuild_and_compare`（整体 vs 增量）。报告是拥有所有权的诊断结构，放在数据所属模块（`runtime`、`assemble`、`sim` 等），feature 关闭时不编译。
+2. **派生报告**：`debug_summary`（模式、版本号、各竞技场占用、撤销栈深度与内存占用、告警条数、历史样本数、计划缓存条目数等计数）、`binding_report`（单位、节点、部件与端子、地、所有权与校验结果）、`assembly_summary`（网络/部件/组键）与 `rebuild_and_compare`（整体 vs 增量）。报告是拥有所有权的诊断结构，放在数据所属模块（`runtime`、`assemble`、`sim` 等），feature 关闭时不编译。
 3. **注入**：内容源替换、故障注入（`TestOverrides`）、编号起点、运行时配置注入（`GameSession::set_solver_config(SolverConfigPatch)` → `World::set_config`，patch 只含运行时可调项），以及 `Sim` 的直连入口（`apply_cmd_batch`/`advance_sim`）。
    `force_solver_failure` 内部对 `World::set_config` 做「改极端 `max_iter`/`atol` → 推进 → 无论成败恢复原配置」，保证失败诊断来自 core 的真实求解路径；配置不是 `TestOverrides` 的持久字段，恢复后 `to_bytes` 与未注入时逐位相同。
 
@@ -1619,24 +1665,26 @@ impl Game {
 
 ### 存档内容
 
-存档由 `GameSession` 编码：`GameSession::to_bytes(&self) -> Result<Vec<u8>, SaveError>` 把世界与运行状态一起写成字节；core 的配置在 `Simulator.core` 的 `StateBlob` 内，main 不单独编码。读档先按借用校验并解码出 `GameWorld`，成功后才把注册表移入新的 `GameSession`，失败时注册表仍留在主菜单手里。没有为存档另设镜像结构；注册表只写标识（schema/content），不写内容本身。
+存档由 `GameSession` 编码：`GameSession::to_bytes(&self) -> Result<Vec<u8>, SaveError>` 把世界与运行状态一起写成字节；core 的配置在 `Simulator.core` 的 `StateBlob` 内，main 不单独编码。读档在 `Loading` 中分阶段校验并解码出 `GameWorld`（见「读档流程」），成功后才把注册表移入新的 `GameSession`，失败时注册表仍留在主菜单手里。没有为存档另设镜像结构；注册表只写标识（schema/content），不写内容本身。
 
 ```rust
 struct GameSession {
     world: GameWorld,
-    registry: Registry,              // Menu 中由 Game 持有；进入 Playing 后移到这里
+    registry: Registry,              // Boot/Menu/Loading 中由 Game 持有；进入 Playing 后移到这里
+    clipboard: Clipboard,            // 运行期状态，不进存档；NewWorld/Load/BackToMenu 清空
 }
 struct GameWorld {                   // 状态根：世界状态的主体
     model: WorldModel,               // 地图（种子、MapSpec 与 ChunkEdit）、元件、线路、地图物、引脚、显示分组与模型版本
     terrain: TerrainCache,           // 区块缓存与加载队列；派生数据，不进存档
     sim: Simulator,                  // core::World（含配置）、装配映射、绑定表
-    run: RunState,                   // 时钟、流速、暂停、负荷水平、目标状态
+    run: RunState,                   // 时钟、流速、暂停、负荷水平、目标、撤销栈、告警、历史与统计
     ui_blob: Vec<u8>,                // 渲染的 UI 状态，main 只存放与回发
 }
 struct Simulator {
     core: core::World,
     assembly: Assembly,              // 网络/部件读数索引、线路组与反查表；读档时从 Binding 重建
     binding: Binding,
+    scene: SceneCache,               // 显示表 + 取值索引；读档后重建，不进存档
 }
 ```
 
@@ -1652,11 +1700,11 @@ magic | version | proto | schema | content
 - **`WorldModel` 直接编码。** 每个竞技场按槽位顺序写占用标记与对象载荷（含元件解析后的挂点几何与引脚地图锚点——读档不重新求值内容表达式）；地图写 `TileMap` 的 `MapSpec`（完整地形定义）、`seed`（在 `WorldModel.seed`）、`ChunkEdit` 稀疏覆盖与 `edit_epoch`，不写区块缓存；`StartupScene` 不写，起始场景生成的建筑、装饰与线路是普通对象，随竞技场照常编码。`Slot.obj` 不写，`WorldModel.next_obj` 与 `WorldModel.objects` 也不写。读档时按「竞技场类型顺序 + 槽位升序」从 `id_base` 起重新发号，重建反查索引，结束后 `next_obj = id_base + 读入对象数`；`id_base` 由 `Game.ids` 传入当前实例的高水位，保证读档后不会重新使用本实例已经用过的编号。
 - **区块缓存不进存档。** `TerrainCache`（已加载区块、队列、最近使用时间）是 `(MapSpec, seed, ChunkEdit)` 的派生缓存，读档后按需重建；存档里没有整块地形、没有调色板、也没有生成装饰表。世界重新打开时地形生成结果与存档前逐位相同，玩家改动由 `ChunkEdit` 恢复。
 - **`Simulator` 只编码世界侧。** `Binding` 按 `UnitKey`、`NodeKey`、`PartKey` 的稳定顺序写；core 世界调 `sim.core.export_state()` 得到 `StateBlob`，整份写进 `core_state`，main 不翻译、不裁剪。配置在 `StateBlob` 内部（`version | digest | config | netlist | events | state`），main 既不读它的字段，也不另写一段；`World::restore(blob)` 从同一份 blob 还原配置、网表与状态。
-- **`RunState` 只写持久字段。** `mode`、`start_of_day`、`sim_time`、`speed`、`paused`、`load_level`、已完成的目标等写入；`wall_acc`、`achieved_speed`、`solver`、统计、告警、历史、撤销/重做栈都是运行期状态，不写，读档后按默认值重建。
+- **`RunState` 只写持久字段。** `mode`、`start_of_day`、`sim_time`、`speed`、`paused`、`load_level`、已完成的目标等写入；`wall_acc`、`achieved_speed`、`solver`、`undo`、`alarms`、`history`、`stats` 都是运行期状态，不写，读档后按默认值重建。`SceneCache` 与 `clipboard` 同样不进存档。
 - **`ui_blob` 直接写。** 渲染编码、main 不解释；读档后原样回发。
 - **注册表标识在头部。** `schema` 与 `content` 由 `session.registry` 写入；读档时逐项与主菜单当前注册表比较，不符整体拒绝。原型以 `ProtoId` 直接编码：内容哈希不符时整档拒绝，所以同一份可接受的存档里 `ProtoId` 与原对象一一对应，不再另存原型键表。
 - **编号不进存档。** `ObjId` 只服务 main 与渲染之间的同步，读档后按「对象编号」一节的规则重新发号，再发 `WorldFull`。
-- **存档不含显示表、告警、历史与装配缓存。** 绑定表只保存推导结果对到 core 的句柄；网络、线路组（由模型重新识别）、显示表与反查表在读档时由模型与绑定表重建。
+- **存档不含显示表、告警、历史与装配缓存。** 绑定表只保存推导结果对到 core 的句柄；网络、线路组（由模型重新识别）、`SceneCache`、告警表、历史缓冲、统计缓存、撤销栈与剪贴板在读档时由模型与绑定表重建。
 
 ### 保存与还原
 
@@ -1669,36 +1717,39 @@ magic | version | proto | schema | content
 ### 读档流程
 
 ```
-1. 主菜单收到 StorageCmd::Load { slot } → Storage::read("save.<slot>") → 记 OpId
+1. 主菜单收到 StorageCmd::Load { slot } → Storage::read("save.<slot>") → 记 OpId（仍在 Menu）
 2. Read 完成事件：确认仍处于 Menu；用当前注册表校验 magic/version/proto/schema/content/digest
-3. 失败 → LoadResult::Err，主菜单与注册表不动
-4. 解码 WorldModel（按固定顺序重新发号，含地图种子/MapSpec 与 ChunkEdit）、RunState、Binding、core_state、ui_blob；区块缓存从空开始，按 TerrainRequest 重建
-5. World::restore(core_state) → 失败则 LoadResult::Err（配置在 blob 内，不再单独解码）
-6. 用 Binding 校验句柄并重建内存里的 Assembly（网络、线路组、部件、反查表）；
-   校验 Binding.world_version 与 WorldModel.version 一致，按模型重算一次网络键与线路组，
-   确认每个 NodeKey、组键与 PartKey 都对得上
-7. 成功：把菜单里的注册表移入新 GameSession，进入 Playing { slot: Some(slot) }
-8. 发 WorldFull → Table → Snapshot；再发 RestoreUi(game.ui_blob)；SessionState 按 RunState 给出
+3. 失败 → StorageResult::Load { result: Err }，主菜单与注册表不动
+4. 成功：进入 Loading（LoadStage::Header），每 tick 推进一个阶段并发 Busy：
+   a. Header：头部已校验，进入解码
+   b. WorldModel：解码 WorldModel（按固定顺序重新发号，含地图种子/MapSpec 与 ChunkEdit）、RunState、Binding、core_state、ui_blob
+   c. Restore：World::restore(core_state)（配置在 blob 内，不再单独解码）
+   d. BindCheck：用 Binding 校验句柄并重建内存里的 Assembly（网络、线路组、部件、反查表）；
+      校验 Binding.world_version 与 WorldModel.version 一致，按模型重算一次网络键与线路组，
+      确认每个 NodeKey、组键与 PartKey 都对得上
+   任一阶段失败 → 回 Menu 并发 StorageResult::Load { result: Err }，注册表不动
+5. BindCheck 成功：把菜单里的注册表移入新 GameSession，进入 Playing { slot: Some(slot) }
+6. 发 WorldFull → Table → Snapshot；再发 RestoreUi(game.ui_blob)；SessionState 按 RunState 给出
 ```
 
 - 读档不重建 core 网表、不重放编辑与运行操作：core 世界与 main 模型都是存档时的样子，绑定表把它们接起来。校验绑定表时会按模型重算一次网络键与线路组（只算模型侧的网络槽与成员集合，不创建 core 对象），用来确认每个 `NodeKey`、`UnitKey::LineGroup` 的键/成员数/模式与 `PartKey` 都还对得上。线路组不存档，读档后重新识别，所以「存档时的分组」与「读档后的分组」必须逐项相同；不同即视为模型与绑定表不一致，整次读档失败。
 - 还原后比较 core 的 `state().t` 与存档的 `sim_time`：不一致以 core 的 `t` 为准、把 `sim_time` 对齐，并记一条诊断。
 - core 的 `World::restore(blob)` 在空 World 上整体还原配置、网表与状态；不再使用「按绑定表重建网表→`load`→`import_state`」的退路。
-- 读档只在主菜单接受；`Playing` 中发 `Load` 按非法迁移拒绝，当前会话不变。
+- 读档只在主菜单接受；`Loading`/`Playing` 中发 `Load` 按非法迁移拒绝，当前会话不变。`Loading` 期间 `Busy.phase = Load`，四个阶段各占至少一个 tick（单阶段本身允许超预算，见「主菜单、进入游戏与退出」）。
 
 ### 槽位、设置与版本
 
-- 存档槽位：`save.0` 起，最多 8 个手动槽 + `save.auto`；列表经 `Storage::list` 过滤 `save.` 前缀，按槽号排序。
+- 存档槽位：`save.0` 起，最多 8 个手动槽 + `save.auto`；列表经 `Storage::list` 过滤 `save.` 前缀，按槽号排序。删除不存在的槽按成功处理（幂等），列表不变。
 - 设置单独一个键 `settings`：主体是渲染的 UI blob（音量、缩放、键位、色盲模式等）；main 自己的少量项（上次流速、上次场景预设）由 main 写进同一个键的独立段，读入后刷新 `GameConfig`。默认仿真配置不进 settings：它由 `Config::default()` + 游戏覆盖在构造期确定。设置同步用 `SaveUi(blob)`（渲染每 2 s 一次、进入世界/存档/退出前各一次），读取用 `LoadSettings`。
 - 版本迁移：首版不做；`version`、`proto`、`schema` 或 `content` 不符直接拒绝并提示（pre-alpha 策略）。
 - 自动存档：只在 `Playing` 生效，按**墙钟**每 5 分钟触发一次，只在「没有待提交编辑、`solver != CoreInvalid`」的 tick 上写 `save.auto`；`to_bytes` 同步完成，允许这一次卡顿。失败（平台存储不可用或 `EditsPending`）只记日志、不打断游戏；自动存档不改变 `Playing.slot`。
 - 手动存档：成功后把 `Playing.slot` 更新为该槽；失败保持原绑定。
 - 退出存档：`BackToMenu` 时写 `Playing.slot`，没有绑定则写 `save.auto`。编码或提交失败只记日志/诊断，仍然销毁会话并回主菜单；写完成事件在主菜单到达，失败只记日志。
-- `Quit` 只在主菜单接受，返回 `Exit`；已提交的写由存储层完成，未完成的读/列表丢弃。
+- `Quit` 只在主菜单与 `Loading` 接受（`Loading` 中放弃构造并退出），返回 `Exit`；已提交的写由存储层完成，未完成的读/列表丢弃。
 
 ## 消息协议（ccineud-common）
 
-`ccineud-common` 的 `proto` 模块只放消息、线格式对象与编解码，不含语义：main 与 render 各自把消息翻译成自己的类型。本文「世界模型」与「注册表与原型」写的是 main 的数据形状；`proto` 的公开类型是它的线格式镜像——字段一一对应，对象引用一律换成 `ObjId`。两份定义由同一份字段表生成（宏或代码生成），手写两份也可以。注册表的数据结构放在同一 crate 的 `registry` 模块（原型、地块类型、标签、度量、符号、规则、表达式、原语、地图规格与场景预设数据），`RegistryMeta` 等消息按需引用它们；`content` 模块放首版内容包。`content` 不参与编解码，render 只需要 `registry` 里的表现子集类型。
+`ccineud-common` 的 `proto` 模块只放消息、线格式对象、稳定错误码 `ErrorCode` 与编解码，不含语义：main 与 render 各自把消息翻译成自己的类型。本文「世界模型」与「注册表与原型」写的是 main 的数据形状；`proto` 的公开类型是它的线格式镜像——字段一一对应，对象引用一律换成 `ObjId`。两份定义由同一份字段表生成（宏或代码生成），手写两份也可以。注册表的数据结构放在同一 crate 的 `registry` 模块（原型、地块类型、标签、度量、符号、规则、表达式、原语、地图规格与场景预设数据），`RegistryMeta` 等消息按需引用它们；`content` 模块放首版内容包。`content` 不参与编解码，render 只需要 `registry` 里的表现子集类型。
 
 ### 编码与分帧
 
@@ -1729,47 +1780,53 @@ struct ObjRef { kind: ObjKind, obj: ObjId }
 stateDiagram-v2
     [*] --> Boot
     Boot --> Menu: Ready + Welcome + RegistryMeta
-    Menu --> Running: NewWorld / LoadSlot 成功（新建 GameSession）
-    Running --> Menu: BackToMenu（保存并销毁 GameSession）
-    Running --> Paused: SetPaused(true)
-    Paused --> Running: SetPaused(false)
-    Running --> Failed: 求解失败
-    Failed --> Running: 编辑后重试成功
-    Running --> CoreInvalid: finish_edits 被拒
-    CoreInvalid --> Running: 下一次 finish_edits 成功
+    Menu --> Loading: NewWorld / Load 受理
+    Loading --> Playing: 构造完成（WorldFull + Table + Snapshot [+ RestoreUi]）
+    Loading --> Menu: 构造失败
+    Playing --> Menu: BackToMenu（保存并销毁 GameSession）
     Boot --> Fatal: 协议/schema 不符 / 内容校验失败
     Menu --> Fatal: 内容刷新校验失败 / 不可恢复错误
-    Running --> Fatal: 不可恢复错误
+    Loading --> Fatal: 不可恢复错误
+    Playing --> Fatal: 不可恢复错误
 ```
+
+`Playing` 内部不是四个并列状态，而是「暂停位 × 求解状态」的组合，`SessionState` 按固定优先级投影：
+
+| `paused` | `solver = Ok` | `solver = Failed` | `solver = CoreInvalid` |
+|:--:|:--|:--|:--|
+| `false` | `Running` | `Failed` | `CoreInvalid` |
+| `true` | `Paused` | `Failed` | `CoreInvalid` |
 
 - 两侧启动：web 上 TS 先起 Worker 的 main 实例、再起主线程 render 实例；原生上 main 在 `MainLoop::spawn` 起的后台线程。main 在第一次 `step` 发 `Welcome`；渲染第一帧发 `Ready`。
 - 版本不符：main 回 `Fatal { code }`，渲染显示错误页并停止发命令。
-- 主菜单没有世界：`Menu` 下不发 `WorldFull/Table/Snapshot`，渲染收到 `SessionState::Menu` 时清空世界镜像。进入游戏（`NewWorld` 或 `Load` 成功）才新建 `GameSession` 并发世界数据。
-- `Running → Menu` 只由 `BackToMenu` 触发，且先保存再销毁会话；`Menu → Paused/Failed/CoreInvalid` 与 `Running → Menu` 之外的非法迁移全部拒绝，状态不变。
+- 主菜单没有世界：`Menu`/`Loading` 下不发 `WorldFull/Table/Snapshot`，渲染收到 `SessionState::Menu` 时清空世界镜像。进入游戏（`Loading → Playing`）才新建 `GameSession` 并发世界数据。
+- 合法迁移只有 `Menu ↔ Loading → Playing → Menu` 与 `Playing` 内的运行状态变化：`SetPaused` 只切暂停位；推进失败是 `Ok → Failed`，成功编辑后重试成功是 `Failed → Ok`；`finish_edits` 被拒是 `Ok/Failed → CoreInvalid`，下一次成功提交是 `CoreInvalid → Ok`。其余（`Boot` 直接进游戏、`Menu` 进 `Paused/Failed/CoreInvalid`、`Loading`/`Playing` 中 `NewWorld`/`Load`、`BackToMenu` 之外的退出到主菜单）一律 `InvalidTransition`，状态不变。
+- `Loading` 中只接受 `Quit`、`SaveUi` 与幂等的 `Ready`；`Cmd`/`Ops` 以 `NotInPlaying` 拒绝，其余按 `InvalidTransition` 拒绝（见「主菜单、进入游戏与退出」）。
 
 ### main → render
 
 | 消息 | 时机 | 内容 |
 |:--|:--|:--|
 | `Welcome` | 首次 tick | 协议版本、会话号、构建号 |
-| `RegistryMeta` | 启动一次；`Menu` 中内容刷新时重发；`Playing` 中不发 | `schema`/`content` 与注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口与单线图端口布局、挂点的键/文本键/回路相号、地图模型、度量、符号、放置规则）、地块类型（外观、属性标签、放置闸门）、**地图规格（生成器、图层、高程层、地块规则）与场景预设列表（键、名称、MapSpecId；不含 StartupScene）**、单位、标签、数据表、渲染需要的规则与文本键 |
-| `SessionState` | 状态变化 | `Boot/Menu/Running/Paused/Failed/CoreInvalid/Fatal` + 原因 |
+| `RegistryMeta` | 启动一次；`Menu` 中内容刷新时重发；`Loading`/`Playing` 中不发 | `schema`/`content` 与注册表的**表现子集**：原型（键、角色、标签、预设、参数 schema、状态槽、端口与单线图端口布局、挂点的键/文本键/回路相号、地图模型、度量、符号、放置规则）、地块类型（外观、属性标签、放置闸门）、**地图规格（生成器、图层、高程层、地块规则）与场景预设列表（键、名称、MapSpecId；不含 StartupScene）**、单位、标签、数据表、渲染需要的规则与文本键 |
+| `SessionState` | 状态变化 | `Boot/Menu/Loading/Running/Paused/Failed/CoreInvalid/Fatal`；失败与 `CoreInvalid` 的细节在 `SimStatus`/`Diag` |
 | `WorldFull` | 新建/读档/重同步 | 世界全量（线格式对象、引用为 `ObjId`，含地形种子、`MapSpec` 与地块覆盖版本）+ `world_version` |
-| `WorldDelta` | 有对象/装配相关改动时（含 `finish_edits` 失败的批；纯地图批不发） | `Vec<ModelOp>`（Add/Remove/Update，Update 带完整对象）+ `world_version` |
+| `WorldDelta` | 有对象/装配相关改动或状态槽写入时（含 `finish_edits` 失败的批；纯地图批不发） | `Vec<ModelOp>`（Add/Remove/Update，Update 带完整对象）+ `world_version` |
 | `Table` | 结构变化且 `finish_edits` 成功后 | `SceneTable`（`table_version`、`world_version`、行集合） |
 | `Snapshot` | ≥ 100 ms 墙钟 | `table_version`、`sim_time`、`Vec<f32>` 值 |
 | `SimStatus` | 有变化时 | 流速、暂停、实际流速、游戏时间、求解状态（含 `CoreInvalid`）、延迟统计 |
-| `Terrain` | 响应请求 / 地块覆盖变化后 | 请求号、`ChunkKey`、LOD0 地块数组（`TileCell`：地块类型/高程/变体）；不含任何对象或装饰数组 |
+| `Terrain` | 响应请求 / 地块覆盖变化后 | `req`（0 = 非请求触发的推送）、`ChunkKey`、LOD0 地块数组（`TileCell`：地块类型/高程/变体）；不含任何对象或装饰数组 |
 | `Diag` | 装配/求解后 | 诊断列表（映射后的游戏对象 + code） |
 | `Alarms` | 变化时 | 增量：新增/更新/删除的告警 |
 | `Stats` | 每秒 | 汇总、沙盒计数 |
 | `History` | 响应请求 | 环形缓冲的曲线数据 |
 | `Log` | 有事件时 | 事件日志条目（操作、告警、编辑） |
 | `Objectives` | 变化时 | 目标清单状态 |
-| `Storage` | 响应请求 | `SaveList` / `SaveResult` / `LoadResult` / `SettingsResult` |
+| `Storage` | 响应请求 | `StorageResult`（`SaveList`/`Save`/`Load`/`Settings`） |
 | `RestoreUi` | 读档后 | 渲染的 UI blob 原样返回 |
-| `Busy` | 长操作 | 阶段（生成世界、装配、读档）+ 进度 |
-| `Ack` | 每批命令与运行操作 | 请求号、成功/失败（失败带 `cmd_index` 与错误码）、新建对象（`Vec<ObjRef>`） |
+| `Busy` | `Loading` 中的每个 tick | 阶段（`GenerateWorld`/`Assemble`/`Load`）+ 进度（0..1，单调不减） |
+| `Ack` | 每批命令与运行操作 | `req`；`created: Vec<ObjRef>`；失败时 `error = Some(AckError { cmd_index, code })` |
+| `Fatal` | 协议/内容不可恢复错误 | `ErrorCode`；渲染显示错误页并停止发命令 |
 
 ```rust
 struct ModelOp { kind: ObjKind, obj: ObjId, op: Op }
@@ -1779,7 +1836,7 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 - 模型增量用完整对象而非字段补丁：对象小、增量少、应用简单，出错时整对象替换，不会出现「半更新」状态。
 - `Welcome` 不携带注册表标识：`RegistryMeta` 可能在主菜单内容刷新时重发，schema/content 以最近一次 `RegistryMeta` 为准；`WorldFull/Table/Snapshot` 必须与它配对。
 - `RegistryMeta` 只带表现子集：电气构建计划、表达式程序（含挂点位置与地图端口锚点表达式）、矩阵规格、媒体数据不进入消息；原型的线格式 `Visuals` 不带 `map_ports`（它是表达式，按引脚解析后随对象下发），只带单线图端口布局与地图模型。元件的线格式载荷带 `group`、解析好的挂点几何（`RoutePort.pos`/`height`，顺序即 `route_port` 下标）与引脚地图锚点（`Pin.map`），挂点的键、文本键与回路/相号随原型的静态描述下发，render 不必求值内容表达式。地块类型、标签、地图规格（生成器、图层、高程层、地块规则）与场景预设列表必须下发，render 的本地放置预览要用同一份 `mapgen`；`StartupScene` 不下发，起始场景的产物是世界对象，随 `WorldFull` 下发，不在 `Terrain` 里。
-- 渲染收到新的 `RegistryMeta` 时整体替换注册表并清空所有注册表派生缓存；`Playing` 中收到 `RegistryMeta` 视为协议错误（main 不得发送）。
+- 渲染收到新的 `RegistryMeta` 时整体替换注册表并清空所有注册表派生缓存；`Loading`/`Playing` 中收到 `RegistryMeta` 视为协议错误（main 不得发送）。
 - `WorldFull` 与 `WorldDelta` 都带 `world_version`，渲染据此拒绝过期增量。模型增量可以先于新表到达（见「提交与重建」的失败语义）：渲染继续使用旧表，新增对象在表里没有行时取不到值、旧表中已删对象的行忽略，`Table` 迟到不触发重同步。
 - 两侧用 `schema/content` 校验一致性；render 只校验 `schema` 与它的解码实现，`content` 由 main 在会话与读档时校验。
 
@@ -1788,15 +1845,211 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 | 消息 | 时机 | 内容 |
 |:--|:--|:--|
 | `Ready` | 首帧 | 协议版本 |
-| `SessionCmd` | `Menu` 或 `Playing` | `NewWorld { map, load_level, start_of_day }`（仅 `Menu`）/ `BackToMenu`（仅 `Playing`）/ `Quit`（仅 `Menu`） |
-| `Cmd` | 用户编辑 | `Vec<EditCmd>`（见「编辑」）；仅 `Playing` |
-| `Ops` | 用户操作/时间控制 | `Vec<RuntimeOp>`；仅 `Playing` |
+| `SessionCmd` | `Menu`、`Loading` 或 `Playing` | `NewWorld { map, load_level, start_of_day }`（仅 `Menu`）/ `BackToMenu`（仅 `Playing`）/ `Quit`（仅 `Menu`、`Loading`） |
+| `Cmd` | 用户编辑 | `Cmd { req, ops }`（见「编辑」）；仅 `Playing` |
+| `Ops` | 用户操作/时间控制 | `Ops { req, ops }`；仅 `Playing` |
 | `TerrainRequest` | 视口变化 | `focus`（视口中心块坐标）+ 可见块列表（带请求号）；main 固定返回 LOD0，抽稀由 render 做 |
 | `RequestHistory` | 打开统计面板 | 曲线范围 |
-| `StorageCmd` | 主菜单或游戏内菜单 | `Save { slot, ui_blob }`（仅 `Playing`）/ `Load`（仅 `Menu`）/ `ListSaves` / `DeleteSave` / `LoadSettings` |
+| `StorageCmd` | 主菜单或游戏内菜单 | `Save { slot, ui_blob }`（仅 `Playing`）/ `Load { slot }`（仅 `Menu`）/ `ListSaves` / `DeleteSave { slot }` / `LoadSettings` |
 | `SaveUi` | 设置变化/定时 | UI blob（相机、面板、音量、键位）；main 存进 `settings` 键 |
 | `RequestResync` | 序号跳变/版本不符 | 期望的 `world_version`；仅 `Playing` |
-| `Exit` | 用户退出 | 无；仅 `Menu` |
+
+### 消息字段
+
+两张消息表里的每条消息都有固定字段顺序；世界对象是模型结构的线格式镜像，其余消息的字段如下（顺序即编码顺序，计数宽度见「编码与分帧」）。
+
+```rust
+// —— main → render ——
+struct Welcome { proto: u16, session: u32, build: u32 }
+struct Fatal { code: ErrorCode }
+struct RegistryMeta { schema: u16, content: u64, view: RegistryView }
+enum SessionState { Boot, Menu, Loading, Running, Paused, Failed, CoreInvalid, Fatal }   // 消息负载就是枚举值
+struct WorldFull {
+    world_version: u64,
+    seed: u64,
+    map: MapSpec,
+    edit_epoch: u64,
+    chunk_edits: Vec<(ChunkKey, ChunkEdit)>,
+    elements: Vec<ElementWire>,
+    lines: Vec<LineWire>,
+    props: Vec<PropWire>,
+    pins: Vec<PinWire>,
+    bundles: Vec<BundleWire>,
+}
+struct WorldDelta { world_version: u64, ops: Vec<ModelOp> }
+struct Table { table: SceneTable }
+struct Snapshot { table_version: u64, sim_time: f64, values: Vec<f32> }
+struct SimStatus { speed: u16, paused: bool, achieved_speed: f32, sim_time: f64,
+                   solver: SolverView, latency: LatencyStats }
+enum SolverView { Ok, Failed { diag: DiagItem }, CoreInvalid { diag: DiagItem } }
+struct LatencyStats { ticks: u16, msg_in: u32, msg_out: u32, sim_ms: f32, tick_ms: f32 }
+struct Terrain { req: u32, chunk: ChunkKey, cells: Vec<TileCell> }
+struct Diag { items: Vec<DiagItem> }
+struct Alarms { add: Vec<Alarm>, update: Vec<Alarm>, remove: Vec<u32> }
+struct Stats { values: Vec<f32>, sandbox: SandboxCounts }
+struct SandboxCounts { elements: u32, lines: u32, line_km: f32, loads: u32, dwellings: u32 }
+struct History { range: HistoryRange, samples: Vec<HistorySample> }
+struct HistorySample { sim_time: f64, values: Vec<f32> }
+struct Log { entries: Vec<LogEntry> }
+struct LogEntry { sim_time: f64, kind: LogKind, subjects: Vec<ObjId>, code: Option<u16> }
+enum LogKind { Edit, Op, Storage, Alarm, Diagnostic, Session }
+struct Objectives { changed: Vec<ObjectiveState> }
+struct ObjectiveState { code: u16, done: bool, since: Option<f64> }
+struct Storage { result: StorageResult }
+enum StorageResult { SaveList { entries: Vec<EntryInfo> },
+                    Save { slot: SaveSlot, result: Result<(), ErrorCode> },
+                    Load { slot: SaveSlot, result: Result<(), ErrorCode> },
+                    Settings { blob: Option<Vec<u8>> } }
+struct RestoreUi { blob: Vec<u8> }
+struct Busy { phase: BusyPhase, progress: f32 }
+enum BusyPhase { GenerateWorld, Assemble, Load }
+struct Ack { req: u32, created: Vec<ObjRef>, error: Option<AckError> }
+struct AckError { cmd_index: u32, code: ErrorCode }
+
+// —— render → main ——
+struct Ready { proto: u16 }
+enum SessionCmd { NewWorld { map: MapPresetId, load_level: f64, start_of_day: f64 },
+                  BackToMenu, Quit }
+struct Cmd { req: u32, ops: Vec<CmdOp> }
+struct Ops { req: u32, ops: Vec<RuntimeOp> }
+struct TerrainRequest { req: u32, focus: ChunkKey, visible: Vec<ChunkKey> }
+struct RequestHistory { range: HistoryRange }
+enum StorageCmd { Save { slot: SaveSlot, ui_blob: Vec<u8> }, Load { slot: SaveSlot },
+                  ListSaves, DeleteSave { slot: SaveSlot }, LoadSettings }
+struct SaveUi { blob: Vec<u8> }
+struct RequestResync { world_version: u64 }
+```
+
+- `SessionState` 只带七个状态值：求解失败与 `CoreInvalid` 的细节在 `SimStatus.solver` 与 `Diag` 里，`Fatal` 自带 `ErrorCode`。
+- `RegistryView` 的字段是 `protos`/`tiles`/`map_specs`/`map_presets`/`units`/`tags`/`tables`/`metrics`/`port_metrics`/`system_metrics`/`symbols`/`rules`（渲染需要的阈值与文本键）；`ProtoView`/`TileView`/`MapPresetView`/`RuleView` 是注册表同名结构的线格式子集，去掉 `build`、`behaviors`、表达式与程序、矩阵规格；`ProtoView.visuals` 不带 `map_ports`（它按引脚解析后随对象下发），`MapPresetView` 不含 `StartupScene`。
+- `ElementWire`/`LineWire`/`PropWire`/`PinWire`/`BundleWire` 是模型对象的线格式镜像，字段一一对应、引用换成 `ObjId`：元件带解析后的 `route_ports`（`pos`/`height`，顺序即 `route_port` 下标）与每个固定端口的 `Pin.map`；线路带 `length_km`；引脚带 `owner`/`at`/`frame`/`map`/`label`；显示分组带 `label`/`expanded`/`members: Vec<ObjRef>`。
+- `Table` 的负载就是「显示表与快照」里的 `SceneTable`；`DiagItem` 就是「告警与诊断」里的 `Diag`（改名只为避免与消息同名）；`Alarm`、`ModelOp`、`TileCell`、`ChunkKey`、`MapSpec`、`ChunkEdit`、`ObjRef` 沿用前文；`SaveSlot` 是 `Manual(u8)`（`save.0`..`save.7`）或 `Auto`（`save.auto`），`HistoryRange` 是 `{ from_sim: f64, to_sim: f64 }`，`EntryInfo` 来自 `ccineud-lib` 的存储层。
+- `Stats.values` 与 `HistorySample.values` 的顺序都等于 `RuleSet.stats` 的下标顺序，单位由统计规则引用的度量决定。
+- `Terrain.req` 对应 `TerrainRequest.req`；非请求触发的推送（铺地、换图后的重发）用 `req = 0`。
+- 存储结果按提交顺序回发（lib 保证完成事件按提交序交付），渲染侧用 FIFO 对账；`Save`/`Load`/`DeleteSave` 的结果自带 `slot`，`SaveList`/`Settings` 无歧义。
+- 四个版本号各管一件事：`version` 是存档格式版本，`proto` 是消息线格式版本（`Ready`/`Welcome` 交换，不符即进 `Fatal`），`schema` 是注册表数据结构版本（决定解码实现是否相容），`content` 是内容哈希（决定存档与当前内容是否同一份）。四者独立演进：加字段升 `proto`，改注册表结构升 `schema`，只改内容数据只动 `content`，改存档布局升 `version`。
+
+### 错误码
+
+所有失败结果都带一个 `u16` 稳定码；闭集定义在 `ccineud-common` 的 `proto`，文本键由同一份表固定（形如 `err.unknown_object`），渲染按码直接索引本地化，不经注册表。
+
+```rust
+struct ErrorCode(u16)        // 0 = Ok
+```
+
+`u16` 分段互不重叠：
+
+| 区间 | 归属 | 用途 |
+|:--|:--|:--|
+| `0x0000`–`0x0FFF` | 内容 | `AlarmRule.code`/`ObjectiveRule.code`，内容分配、稳定不变 |
+| `0x1000`–`0x1FFF` | main | `Ack`、`Session`、`Storage` 的失败码（下表） |
+| `0x2000`–`0x2FFF` | main | 启动与内容校验（`Fatal`） |
+| `0x3000`–`0x3FFF` | core | core `Diagnostic` 码（`Diag.code`、`SimStatus.solver` 里的 `DiagItem.code`），main 只映射不重编号 |
+| `0x7FFF` 以上 | 保留 | 不分配 |
+
+命令与对象：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x1000` | `UnknownObject` | 编号查不到：未分配、已删除未撤销、上一会话或读档前 | `NEG-01/03/04`、`IT-REMOVE-015` |
+| `0x1001` | `ObjKindMismatch` | `ObjRef.kind` 与编号实际类型不符（拿元件编号当引脚等） | `NEG-02`、`IT-PROTO-015` |
+| `0x1002` | `RoleMismatch` | 命令与对象角色不符（`MoveDiagram` 作用于结构元件/地图物、`SetParams` 作用于线路、`AddTap` 到无网络元件、`MakeBundle` 收线路或引脚、`SetState` 打到非电气对象） | `IT-MOVE-002/010`、`IT-ATTR-005`、`IT-WIRE-018`、`IT-BUNDLE-003`、`IT-OPS-007` |
+| `0x1003` | `UnknownProto` | `ProtoId` 不在注册表 | `IT-PLACE-014`、`NEG-11` |
+| `0x1004` | `UnknownPreset` | 预设下标在原型内越界 | `IT-PLACE-011/014`、`NEG-11` |
+| `0x1005` | `UnknownConductor` | 导体型号行不存在 | `IT-LINE-007`、`NEG-11` |
+| `0x1006` | `UnknownTile` | `TileId` 不存在 | `IT-MAP-005`、`NEG-11` |
+| `0x1007` | `UnknownMetric` | `MetricId` 在消息或表里解析失败 | `IT-PROTO-013`、`NEG-11` |
+| `0x1008` | `UnknownMapPreset` | `NewWorld.map` 不存在 | `IT-SESS-005` |
+| `0x1009` | `FieldNotSupported` | 命令不支持的字段（改 `dims`、设置只读参数） | `IT-ATTR-003/007` |
+| `0x100A` | `ClipboardEmpty` | 未复制就 `Paste` | `IT-CLIP-004` |
+| `0x100C` | `IdExhausted` | `next_obj` 到达 `u64::MAX`，无法再发号 | `IT-ROBUST-012` |
+
+参数与状态：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x1100` | `ParamCount` | 条数与 schema 不符 | `NEG-05`、`IT-PLACE-011` |
+| `0x1101` | `ParamType` | 值类型与 `ParamType` 不符 | `NEG-05`、`IT-PLACE-011` |
+| `0x1102` | `ParamRange` | 越出 `min`/`max` | `NEG-05`、`IT-ATTR-003` |
+| `0x1103` | `ParamStep` | 不满足 `step` | `NEG-05`、`IT-PLACE-011` |
+| `0x1104` | `ParamNotFinite` | NaN/Inf | `NEG-05`、`IT-ROBUST-002` |
+| `0x1105` | `ParamValueInvalid` | 枚举 tag 越界、表行越界、文本超长 | `NEG-05`、`IT-PLACE-011` |
+| `0x1106` | `DimsMismatch` | 维度条数不符或为 0 | `IT-PLACE-005` |
+| `0x1107` | `StateSlotUnknown` | 状态槽下标不存在 | `IT-OPS-007` |
+| `0x1108` | `StateTypeMismatch` | 状态值类型与槽位不符 | `IT-OPS-007`、`IT-PLACE-012` |
+| `0x1109` | `StateOutOfRange` | 状态值越界 | `IT-OPS-007`、`IT-PLACE-012` |
+
+放置与地图：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x1180` | `TileDenied` | 地块闸门拒绝（`deny` 命中，或 `allow` 一个都不命中） | `IT-PLACE-002`、`IT-MAP-006` |
+| `0x1181` | `PlacePredicateFailed` | 原型 `PlaceRules.predicate` 不成立（坡度/高程/邻接） | `IT-PLACE-002`、`IT-CLIP-005` |
+| `0x1182` | `FootprintOverlap` | 占地与既有元件或地图物重叠 | `IT-PLACE-003` |
+| `0x1183` | `FootprintInvalid` | 宽高为 0/负、矩形溢出 | `IT-PLACE-007`、`NEG-07` |
+| `0x1184` | `RotationInvalid` | 旋转不是 0/90/180/270 | `NEG-06` |
+| `0x1185` | `CoordinateOutOfRange` | 坐标越出地块坐标范围 | `NEG-07`、`IT-ROBUST-001` |
+| `0x1186` | `MapPlacementRequired` | `Place` 缺地图矩形 | `IT-PLACE-006` |
+| `0x1187` | `DiagramPlacementRequired` | 有电气端口却缺单线图位置 | `IT-PLACE-006` |
+| `0x1188` | `DiagramNotAllowed` | 结构元件或地图物带了单线图位置 | `IT-PLACE-008/010` |
+| `0x1189` | `MapEditIndexOutOfRange` | `SetMapEdit` 的 `set`/`clear` 下标越界 | `IT-MAP-005/007` |
+
+线路与网络：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x11A0` | `LineSameElement` | 两端引脚属于同一元件 | `IT-WIRE-005/006`、`IT-LINE-004` |
+| `0x11A1` | `LineSamePin` | 两端是同一个引脚 | `IT-WIRE-008`、`IT-LINE-022` |
+| `0x11A2` | `LineProtoInvalid` | `DrawLine` 的 `proto` 不是线路原型 | `IT-LINE-008` |
+| `0x11A3` | `BadRoutePort` | `route_port` 越界，或该元件没有挂点 | `IT-LINE-006`、`IT-REG-016` |
+| `0x11A4` | `DuplicateTower` | 一条线路重复引用同一座塔 | `IT-LINE-006` |
+| `0x11A5` | `NotStructureElement` | 路由节点引用的元件不是结构元件 | `IT-LINE-006`、`IT-WIRE-018` |
+| `0x11A6` | `TapNetNotDeclared` | 抽头网络不在 `Proto.taps` 里 | `IT-WIRE-002` |
+| `0x11A7` | `TapNetOutOfRange` | 抽头网络下标越界 | `IT-WIRE-002` |
+
+会话与协议：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x1200` | `NotReady` | `Ready` 之前收到 `Cmd`/`Ops` | `IT-SESS-002` |
+| `0x1201` | `InvalidTransition` | 非法会话迁移（`Playing` 中 `NewWorld`/`Load`/`Quit`、`Menu` 中编辑） | `IT-SESS-006/012` |
+| `0x1202` | `NotInPlaying` | 仅 `Playing` 可用的命令 | `NEG-10`、`IT-SESS-006` |
+| `0x1203` | `NotInMenu` | 仅 `Menu` 可用的命令 | `IT-SESS-012` |
+| `0x1204` | `BadRequest` | 请求号重复/乱序、帧头非法、空批、表-快照不匹配 | `IT-ROBUST-005/006`、`IT-PROTO-005`、`IT-SCENE-017` |
+| `0x1205` | `InvalidSessionParam` | `NewWorld` 的 `load_level`/`start_of_day`/`default_sim` 非法 | `IT-SESS-005` |
+
+存档与存储：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x1280` | `EditsPending` | core 仍处「编辑中」（`CoreInvalid` 未修复） | `IT-SAVE-006/007`、`IT-OPS-020` |
+| `0x1281` | `SaveCorrupt` | magic/version/proto/digest 不符或截断 | `IT-SAVE-009/010` |
+| `0x1282` | `SaveIncompatible` | `schema` 或 `content` 不符 | `IT-SAVE-011`、`IT-REG-014` |
+| `0x1283` | `BindingInvalid` | 绑定表句柄、键、成员数或 `world_version` 不符 | `IT-SAVE-014/015`、`IT-BIND-006` |
+| `0x1284` | `CoreRestoreFailed` | `World::restore` 返回诊断 | `IT-SAVE-018` |
+| `0x1285` | `SaveSlotUnknown` | 读/删/覆盖不存在的槽 | `IT-SAVE-021/022` |
+| `0x1286` | `StorageQuota` | 配额不足 | `IT-SAVE-029` |
+| `0x1287` | `StorageUnavailable` | 存储不可用 | `IT-STOR-007`、`IT-SAVE-029` |
+| `0x1288` | `StorageIo` | IO 失败 | `IT-SAVE-029` |
+| `0x1289` | `StorageInvalidKey` | 键不合规（lib 的 `InvalidKey`） | `IT-STOR-004` |
+
+仿真：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x12A0` | `SolverFailed` | 推进失败到重试上限 | `IT-OPS-018/019` |
+| `0x12A1` | `CoreInvalid` | `finish_edits` 被拒 | `IT-OPS-020/021` |
+
+启动与内容：
+
+| 码 | 名称 | 触发条件 | 用例 |
+|:--|:--|:--|:--|
+| `0x2000` | `ContentInvalid` | 12 条启动校验任一失败 | `IT-REG-002` |
+| `0x2001` | `ProtocolVersionMismatch` | 握手/`Ready` 协议版本不符 | `IT-SESS-009` |
+| `0x2002` | `SchemaMismatch` | 注册表 `schema` 与解码实现不符 | `IT-SESS-010` |
+
+- `GameSession::to_bytes` 的 `SaveError`、`Game::new`/`with_env` 的 `BootError`、`Ack` 的失败结果与 `Fatal` 都只带 `ErrorCode` 与数字参数；内容校验失败统一报 `ContentInvalid`，具体条目进 `Log`。
+- 每个码在 `ccineud-common` 里都有固定文本键（`err.<snake_name>`）与一行说明，测试方案的门禁按这张表核对覆盖；新增失败路径必须先加码，再写用例。
 
 ### 渲染侧的重同步
 
@@ -1839,11 +2092,11 @@ enum Op { Add, Remove, Update }                          // Add/Update 带完整
 - 地形：无限地图的区块加载/卸载与地形生成，`PackedIntArray` + 调色板的区块缓存，稀疏 `ChunkEdit`，按标签的地块放置闸门。
 - 装配与仿真：原型计划编译、线路组的多相 π 型装配与短线路纯电阻装配、元件级与线路组级增量装配、10 Hz 推进、流速与暂停、负荷注入、显示表与快照、告警规则、统计与历史。
 - 编辑：通用命令批、注册表驱动的校验、撤销/重做、状态槽运行操作。
-- 组合根与会话：启动进入主菜单（无世界）；主菜单新建/读档建立 `GameSession`；退出到主菜单先保存再销毁会话；注册表可在主菜单按内容 stamp 刷新，`Playing` 中不换。
+- 组合根与会话：启动进入主菜单（无世界）；主菜单新建/读档经 `Loading`（分 tick 构造、发 `Busy`）建立 `GameSession`；退出到主菜单先保存再销毁会话；注册表可在主菜单按内容 stamp 刷新，`Playing` 中不换。
 - 存档：8 个手动槽 + 自动存档 + 退出存档；`GameSession::to_bytes` / 读档解码直接往返，core 世界用 `export_state` 整份保存（配置在 blob 内）、`World::restore` 整份还原，模型、运行状态、绑定表与 UI blob 一起编码；地形存 `MapSpec`、`seed` 与 `ChunkEdit`，区块缓存不存档。
 - 消息协议：本文定义的全部消息、增量与重同步、地形块按需生成与加载/卸载、注册表表现子集下发。
 
-不做（与 `features.md` 的首版排除项一致）：任务与生涯、经济与合同、保护与故障、AVR/AGC、HVDC/FACTS、新能源与储能、商业/工业负荷、T 接与跨回路互感（同塔两回之间的耦合）、多人。
+不做（与 `features.md` 的首版排除项一致）：任务与生涯、经济与合同、保护与故障、AVR/AGC、HVDC/FACTS、新能源与储能、商业/工业负荷、T 接与跨回路互感（同塔两回之间的耦合）、时变负荷（负荷曲线数据表不接入运行时，`start_of_day` 只用于显示）、多人。
 
 ## 模块划分
 
@@ -1906,25 +2159,27 @@ ccineud-main/
 架构层面必须守住的不变量（都可测试）：
 
 - **领域边界**：main 不引用任何渲染/平台类型；不读写文件、线程、系统时钟；只经 `MainHandler::step` 被调用；所有出站数据经 `ccineud-common` 的 `proto` 类型。
-- **组合根与会话**：`Game` 是唯一 `MainHandler`，构造不接收现成的 registry/config；`Menu` 没有 `GameSession`/世界，`Playing` 恰有一个会话；`NewWorld`/`Load` 只在 `Menu` 接受，`BackToMenu` 先保存再销毁会话；`ObjId` 高水位跨会话单调。
+- **组合根与会话**：`Game` 是唯一 `MainHandler`，构造不接收现成的 registry/config；`Menu` 没有 `GameSession`/世界，`Playing` 恰有一个会话；`NewWorld`/`Load` 只在 `Menu` 受理并进入 `Loading`，构造完成才进 `Playing`、失败回 `Menu`，`BackToMenu` 先保存再销毁会话；`ObjId` 高水位跨会话单调。
+- **消息积压**：每 tick 把 `MainCtx.messages` 全量拷进 `link.inbox`；`Cmd`/`Ops` 批不跨 tick 拆分，`TerrainRequest` 只保留最新一条；除 `TerrainRequest` 外不丢消息、不改相对顺序，`Ack` 与被处理的批次同 tick。
+- **加载**：`Loading` 的每个 tick 只推进一份构造工作并发 `Busy`；`progress` 单调不减、阶段只前进；失败回 `Menu` 时注册表与 `Game.ids` 不变。
 - **只读视图**：`GameWorld` 的 getter 全部 `&self`、无分配、不排序、不 panic，失效句柄返回 `None`；不对外提供 `&mut GameWorld`；`line_groups()` 与装配、绑定校验是同一份识别结果；`obj(ObjId)` 与 `objects()` 互相一致；测试与 mod 只经这套 getter 读模型，`testkit` 的 `model()`/`core()` 只用于等价检查与 core 断言。公开的读 API 与公开的构造 API 一样受 `IT-BND-007` 静态门禁约束。
-- **注册表-会话绑定**：一个 `GameSession` 内 `registry` 不变；`RegistryMeta` 只在 `Boot`/`Menu` 内容刷新时发，`Playing` 中不发；`WorldFull/Table/Snapshot` 的 schema/content 与最近一次 `RegistryMeta` 一致。
+- **注册表-会话绑定**：一个 `GameSession` 内 `registry` 不变；`RegistryMeta` 只在 `Boot`/`Menu` 内容刷新时发，`Loading`/`Playing` 中不发；`WorldFull/Table/Snapshot` 的 schema/content 与最近一次 `RegistryMeta` 一致。
 - **配置分层**：`GameConfig` 不进存档、只影响下一次 `NewWorld`；会话的 `core::Config` 在 `GameWorld.sim.core` 内随 `StateBlob` 存档，产品路径不改，只有 testkit 的显式注入会改运行时可调项。
-- **内容刷新**：`Menu` 中 `ContentSource` stamp 变化时重载并重发 `RegistryMeta`；`Playing` 中不换，退出到主菜单后生效；刷新失败进入 `Fatal`。
+- **内容刷新**：`Menu` 中 `ContentSource` stamp 变化时重载并重发 `RegistryMeta`；`Loading`/`Playing` 中不换，退出到主菜单后生效；刷新失败进入 `Fatal`。
 - **内容边界**：引擎代码里没有元件/地块/建筑/符号的具体种类分支；元件的地图模型、单线图符号与两个视图的端子位置都由注册表数据给出。新增一种元件、结构元件、地块类型、地图物、符号或地图模型/端子锚点只改 `ccineud-common` 的 `content` 模块。验收测试：给内容包加一个「避雷器」原型、一个「杆塔」原型（含多个挂点）、一个新地块类型、一个新地图物、一个新符号，放置、接线、架线、仿真、告警、存档、渲染全部可用，main 与 render 的代码零改动。
 - **注册表确定性**：同一份内容两次构造得到同一 `content` 哈希；原型与地块类型按稳定键排序，`ProtoId`/`TileId` 分配可复现；`schema`/`content` 不符的存档与注册表被拒绝。
 - **原语边界**：装配只生成 core 内置变体；不生成 `Dynamic`；不生成 `R = 0`；任何内容都无法绕过注册表校验把任意表达式送进 core。
 - **确定性**：同一存档 + 同一命令/操作序列 → 逐位相同的模型、网表、快照序列；装配顺序、计划展开顺序、槽位与 `ObjId` 分配、遍历顺序与刷新轮转全部可复现；哈希表不参与顺序决定。
 - **句柄**：main 内部句柄不带代数、与 core 同形；删除后立即从模型里摘除，越界与空槽被拒绝。跨 crate 一律用 `ObjId`：一个编号只属于一个逻辑对象；撤销恢复同一对象时编号重现，删除后到恢复前解析失败，恢复后仍是同一对象而不会命中新对象；读档后按固定顺序重新发号。
 - **端口与网络**：固定端口顺序与原型的声明一致；每个固定端口恰好一条 `PortBind`，抽头只挂在 `Proto.taps` 声明的网络上；端口引脚与其绑定的网络同类，所以母线端口与同一导体的抽头必然合并；每个 `Internal` 网络槽恰有一个 `ProtoNet` 节点，`WorldGround`/`Earth` 槽分别映射到唯一的接地网节点与地节点；元件之间不共享 core 节点，任何跨元件连接都是 `Line`；地节点唯一且是偏好参考点。
-- **线路几何**：`line_geometry` 是 main 与 render 共用的纯函数；`length_km` 等于「两端引脚锚点 + 路由节点」折线的二维长度、非负；两端引脚必须属于不同元件（`SameElementLine` 拒绝规则可测试）。`route_port` 解析出的挂点位置随放置旋转变化（`route_point` 是同一份实现），`Waypoint` 与挂点混排时折线顺序不变。线路骨架（两端元件占地中心 + `Waypoint` + 塔位中心）与组骨架长度用同一套规则，骨架里不含挂点下标，同一条线路换挂点（`route_port`）不改变骨架。
+- **线路几何**：`line_geometry` 是 main 与 render 共用的纯函数；`length_km` 等于「两端引脚锚点 + 路由节点」折线的二维长度、非负；两端引脚必须属于不同元件（`SameElementLine` 拒绝规则可测试）。`route_port` 解析出的挂点位置随放置旋转变化（`route_point` 是同一份实现），`Waypoint` 与挂点混排时折线顺序不变。识别骨架（`Waypoint` 坐标 + 塔的 `ElementId`，不含塔位与挂点下标）与长度折线（两端元件占地中心 + `Waypoint` + 塔位中心）是两套结构：同一线路换挂点（`route_port`）或挪塔只改长度折线，不改变识别键。
 - **地图生成与区块**：`mapgen` 是 main 与 render 共用的纯函数；同一 `(MapSpec, seed, chunk)` 得到逐位相同的 `ChunkTerrain`，同一 `(MapPreset, seed)` 得到同一组起始场景放置（含 `SceneOp` 的精确对象与连线）。区块只含地形（地块类型/高程/变体），不含任何 `Element`/`Prop`/`Line`；`ChunkEdit` 只含地块类型覆盖，不含对象；区块卸载再加载、或缓存全清后重算，结果逐位相同；`PackedIntArray` 的 `get`/`set`/`fill` 与调色板增长/转直接模式、`compact` 前后读出的 `TileCell` 完全一致；缓存状态不影响模型、装配、仿真与存档。
 - **放置闸门**：`Tile.place` 按原型标签求值，`deny` 优先于 `allow`；足迹的每个地块都要通过；`allow = None` 不限、`Some(空)` 一律拒绝、`Some(非空)` 至少命中一个；放置与移动走同一套校验；`Line` 不做地块闸门，杆塔作为 `Element` 照常求值。
 - **起始场景**：只在新世界创建时运行，产物是普通 `Element`/`Prop`/`Line`，进模型、进存档、可删除、始终加载；`SceneOp` 的顺序固定（精确对象 → 程序化对象 → 连线），读档不重跑；起始区域外没有既有设施。
 - **地图模型与端子**：每个元件有地图模型（`Visuals.map`），每个固定端口都有地图锚点，由注册表锚点与元件放置解析，随 `MoveMap`/旋转更新；抽头没有地图锚点，线路在那一端取元件占地中心。地图接线与单线图接线是同一条 `DrawLine`，main 的校验不看视图。
 - **分组与独立放置**：`group_id` 只是元件上的一个整数，分组框是纯派生几何，不进模型、不进存档、不影响装配与校验；每个元件的地图位置与单线图位置只由命令给出，元件之间没有自动排版或归属关系；同组元件不共享电气、放置或生命周期。
 - **装配**：同一模型整体装配与增量维护结果逐项一致；计划编译与手写「黄金网表」逐项一致；变压器按满秩装配；结构元件（杆塔）不产生 core 节点或元件，挂点也不产生引脚或节点，移动/旋转/改参数/删除杆塔只重算线路几何与线路组的 $\ell$、矩阵（跨阈值时改变模式并重建组）；带额外未知量的原型（若将来引入）随 core 状态一起存档、不破坏绑定。
-- **多相线路组**：识别是模型上的纯函数，方向规范化、相序（按 `LineId` 升序）、组键都只由模型决定；两端锚点任一不同、线路骨架不同时必定拆开，全部相同时必定并组（线路两端必然接入元件，没有「端锚点为空」的情形）；$n=1$ 的组退化为单导线；`Mutual` 组只生成 3 只 core 元件（串联互感网络 + 两只电容网络），端口 $2n$、电容网络各 $n+1$ 端子且参考端都接同一个地节点，组的 $\mathbf L$、$\mathbf C$ 在 $k_x,k_c\in[0,1)$ 下对称正定；`Resistive` 组每个成员一只 `Resistor`、阻值有正下限；$\ell$ 跨过 `mutual_min_km` 时模式翻转、组按结构脏重建；改一条成员的 route 使骨架不同会拆组、撤销后重新并组，两条路径的网表都与「从模型整体重装」一致。
+- **多相线路组**：识别是模型上的纯函数，方向规范化、相序（按 `LineId` 升序）、组键都只由模型决定；两端锚点任一不同、识别骨架不同时必定拆开，全部相同时必定并组（线路两端必然接入元件，没有「端锚点为空」的情形）；$n=1$ 的组退化为单导线；`Mutual` 组只生成 3 只 core 元件（串联互感网络 + 两只电容网络），端口 $2n$、电容网络各 $n+1$ 端子且参考端都接同一个地节点，组的 $\mathbf L$、$\mathbf C$ 在 $k_x,k_c\in[0,1)$ 下对称正定；`Resistive` 组每个成员一只 `Resistor`、阻值有正下限；$\ell$ 跨过 `mutual_min_km` 时模式翻转、组按结构脏重建；改一条成员的 route 使识别骨架不同会拆组、撤销后重新并组，两条路径的网表都与「从模型整体重装」一致。
 - **杆塔与多相**：杆塔是普通 `Element`（没有电气端口与原语），`Line` 只通过 `route` 的 `Tower` 节点引用它，并带挂点下标；同一杆塔可被多条线路引用，各条线路挂在不同的挂点上，挂点本身不产生引脚、节点或电气对象；三相线路是三条单导线的 `Line`，同塔同端时装配成一只 3 端口 π 型网络，不同塔或不同端元件时各自成组；两组三相挂在同一座塔上（六相）时按两组的端元件分别成组，组间互感不建模；越界或不存在的 `route_port` 被拒绝（`BadRoutePort`），一条线路里同一座塔至多出现一次；删除塔会从所有引用它的 `route` 里摘除，删除线路不删除共享塔。
 - **开关**：状态变化只产生数值级失效（core 的 `EditReport.level == Numeric`），不推进 `topoEpoch`；任意分合组合都不触发结构检查错误；分合后请求隐式欧拉窗口。
 - **时间**：仿真刻恒 0.1 s；`achieved_speed` 与实际一致；暂停不推进但编辑生效；高流速下快照仍 10 Hz；求解失败时时间停住、状态不被静默推进。
@@ -1950,7 +2205,7 @@ ccineud-main/
 | `ccineud-core` | 读显示值只用 `Snapshot` / `Layout` / `StateInfo`；不需要知道游戏对象、原型与状态；`Dynamic` 不可存档，main 不使用 | ✅ |
 | `ccineud-core` | 不设容量上限；规模由上层内容与参数决定，非法声明以诊断返回 | ✅ |
 | `ccineud-util` | `Id<T>` 槽位句柄与带空闲链的 `Slab<T>`（含 `Entry` 与按指定空闲槽位写回的 `insert_at`）；只依赖 `std`，平台无关；句柄不带代数，生命周期由持有者维护 | ✅ 已有 |
-| `ccineud-common` | 消息类型、编解码与线格式对象；注册表数据结构（原型、地块类型、标签、度量、单线图符号、地图模型与地图端口锚点、规则与规则程序、表达式与 `Instr` 指令集、原语、地图规格与场景预设、起始场景与 `SceneOp`、结构元件的挂点定义）；纯函数 `mapgen`（图层求值、`generate_chunk`、`build_startup_scene`、放置谓词求值）与 `line_geometry`（挂点解析、线路骨架、折线与长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、地块类型、符号、度量、规则、预设、地图规格、场景预设与场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
+| `ccineud-common` | 消息类型、编解码与线格式对象、稳定错误码 `ErrorCode`（含文本键与码段划分）；注册表数据结构（原型、地块类型、标签、度量、单线图符号、地图模型与地图端口锚点、规则与规则程序、表达式与 `Instr` 指令集、原语、地图规格与场景预设、起始场景与 `SceneOp`、结构元件的挂点定义）；纯函数 `mapgen`（图层求值、`generate_chunk`、`build_startup_scene`、放置谓词求值）与 `line_geometry`（挂点解析、识别骨架、长度折线与折线长度）；`content` 模块的 `build() -> Registry`：首版内容包（原型、地块类型、符号、度量、规则、预设、地图规格、场景预设与场景构造器）。只依赖 `std`，编解码确定性与可 fuzz；`content` 由 Cargo feature 门控、只由 main 启用 | 新建 |
 | `ccineud-lib` | 只使用 main 部分：`MainLoop` / `MainConfig` / `MainCtx` / `Storage` / `Outbox`；不碰 window/gfx/text/audio | ✅ 已有 |
 | `ccineud-render` | 只经 `ccineud-common` 的 `proto`/`registry` 类型；消费 `RegistryMeta` 的符号、地图模型、地块类型、地图规格、场景预设与挂点描述，以及对象载荷里的引脚地图锚点；把 `RegistryMeta` 当作可整体替换的注册表（启动一次，主菜单内容刷新时重发），在 `Menu` 中清空世界镜像；用同一份 `mapgen`/`line_geometry`（含 `route_point`）做预览；不假设 main 的 tick 与帧对齐 | — |
 
@@ -1961,7 +2216,7 @@ ccineud-main/
 - **抽头的地图锚点**：抽头目前只在单线图上创建与接线，接在抽头上的线路在地图上以元件中心为端点；要让它在地图上也有位置，需要给内部网络声明一组可放置的锚点（内容结构）并扩展 `AddTap` 与线路几何，首版不做。
 - **图元集合扩展**：渐变、贴图、3D 网格、粒子属于 render 扩展；内容只能用封闭的矢量与挤出图元组合。
 - **内容形态**：首版是 Rust 构造器；将来可以换成内嵌数据文件或外部内容包（仍走同一份 schema 与哈希），该决定待定。
-- **mod API**：首版先落地只读世界视图（`GameWorld` 的 getter 族）与命令流，二者合起来就是完整的 mod 接口：读走 getter，写走 `EditCmd`/`RuntimeOp`，不开放可变借用；动态库或 wasm 插件那类外部打包方式在这层之上再加序列化边界，不改 getter 的语义。
+- **mod API**：首版先落地只读世界视图（`GameWorld` 的 getter 族）与命令流，二者合起来就是完整的 mod 接口：读走 getter，写走 `Cmd`/`Ops`（`CmdOp`/`RuntimeOp`），不开放可变借用；动态库或 wasm 插件那类外部打包方式在这层之上再加序列化边界，不改 getter 的语义。
 - **更多元件**：新元件 = 新原型的原语组合；只有无法用内置原语表达时（真非线性、新界面元件）才需要 core 变体。
 - **保护与故障**：在内容层加继电器原型与规则；故障用 `Source`/`Resistor` 的切换实现，事件表可用于定时投切。
 - **同塔双回、T 接**：杆塔已是可共享元件且每座塔可声明多个挂点，多回共塔只需内容提供多回塔型（挂点按 `circuit` 分组），把各回线路的 `route` 指向同一批塔的不同挂点并加显示分组；两回两端接在同一对元件上时按「多相线路组」整体成组（双回塔上的六相），接在不同元件上时各自成组、组间互感不建模。T 接需要在线路上增加分支点（线路仍是两端元件），每组自己仍是两端网络。

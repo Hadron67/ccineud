@@ -4,7 +4,7 @@
 
 语义冲突时以 [`ccineud-main.md`](ccineud-main.md) 为准，crate 级分工以 [`implementations.md`](implementations.md) 为准；本文只规定「怎么测」，不改变被测定语义。文中 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息名、错误码、`GameWorld`、`Binding`、`UnitKey`、`PartKey`、`NodeKey` 等均沿用 main 文档的定义。
 
-本文共给出 442 条具体用例（`IT-*` 435 条、`E2E-*` 7 条）与 21 条通用负例/后置模板，覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息与会话状态。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
+本文共给出 445 条具体用例（`IT-*` 438 条、`E2E-*` 7 条）与 21 条通用负例/后置模板（`NEG` 14 条、`POST` 7 条），覆盖 main 文档定义的全部 `CmdOp`、`RuntimeOp`、`SessionCmd`、消息与会话状态；计数由 `IT-BND-008` 的脚本按表格编号核对，增删用例时同步更新本行。本文是测试方案初稿：文中的用例编号（`IT-*`）是稳定标识，测试函数名必须带这个编号；harness 的 Rust 类型只示意接口形状，实现时按仓库约定（不使用 `Rc`/`Arc`/`Cell`/`RefCell`/`unsafe`，迭代优先于递归）落地，细节记到 `progress.md`。
 
 ## 定位与范围
 
@@ -56,9 +56,9 @@ render 本地的纯界面动作（相机、选择、面板、LOD、悬停）不�
 
 | 目标 | 指标 | 门禁 |
 |:--|:--|:--|
-| 操作覆盖 | 「操作覆盖矩阵」中每个 `CmdOp`/`RuntimeOp`/`SessionCmd`/消息至少一条正例、一条负例 | 100%，缺项即失败 |
+| 操作覆盖 | 「操作覆盖矩阵」中每个 `CmdOp`/`RuntimeOp`/`SessionCmd` 至少一条正例、一条负例；「消息覆盖」中每条消息至少被一条 `IT-PROTO`/`IT-SESS`/`IT-SAVE`/`IT-MAP`/`IT-ALARM` 用例覆盖 | 100%，缺项即失败 |
 | 不变量覆盖 | 「断言与不变量 oracle」每条 `INV-*` 至少被一个用例显式断言 | 100% |
-| 错误路径 | 每个稳定错误码至少一条用例触发 | 100% |
+| 错误路径 | main 文档「错误码」表里的每个 `ErrorCode` 至少一条用例触发（`NEG` 模板算命中） | 100% |
 | 确定性 | 同一脚本两次运行的归一化轨迹逐位相同 | 每个用例组至少一条 |
 | 存档 | 每个世界夹具 `save→load→save` 字节相同；读档续跑与原地续跑逐位相同 | 全夹具 |
 | 装配等价 | 增量维护结果与整体重装逐项相同 | 每个随机编辑序列 |
@@ -152,7 +152,7 @@ pub struct Harness {
     game: Game,                // ccineud-main 的 MainHandler 实现与组合根
     clock: VirtualClock,
     peer: Peer,                // 假渲染端：编码入站、解码出站、维护镜像
-    req: u32,                  // 命令批请求号，从 1 开始
+    req: u32,                  // 渲染侧请求号（`Cmd`/`Ops` 共用），从 1 开始
     trace: Trace,
 }
 
@@ -160,7 +160,7 @@ impl Harness {
     pub fn new(fixture: Fixture) -> Harness;               // registry 移入 GameEnv
     pub fn new_with_id_base(fixture: Fixture, id_base: u64) -> Harness;
     pub fn boot(&mut self) -> BootInfo;                    // Welcome / RegistryMeta / Menu；无世界
-    pub fn new_world(&mut self, spec: &NewWorldSpec);      // 从 Menu 新建 GameSession
+    pub fn new_world(&mut self, spec: &NewWorldSpec);      // 从 Menu 经 Loading 新建 GameSession
     pub fn load(&mut self, slot: SaveSlot) -> LoadResultView; // 从 Menu 读档并新建会话
     pub fn leave_game(&mut self) -> SaveResultView;        // BackToMenu：退出存档 + 销毁会话
     pub fn cmd(&mut self, cmds: &[CmdOp]) -> AckView;      // 仅 Playing；一条 Cmd 消息
@@ -170,14 +170,15 @@ impl Harness {
     pub fn tick_until(&mut self, pred: impl Fn(&Mirror) -> bool, max_ticks: u32);
     pub fn run_wall(&mut self, secs: f64);                 // 按当前 dt 推进墙钟
     pub fn run_sim(&mut self, sim_secs: f64);              // 推进到 `sim_time` 增长指定值
-    pub fn terrain(&mut self, chunks: &[ChunkKey]) -> Vec<ChunkTerrain>;
+    pub fn terrain_request(&mut self, focus: ChunkKey, visible: &[ChunkKey]) -> Vec<ChunkTerrain>;
+    // 发一条 TerrainRequest 并 tick 到静止，按 `(req, ChunkKey)` 收集 Terrain；`visible` 决定请求集合，焦点余量块可能额外到达
     pub fn history(&mut self, range: HistoryRange) -> History;
     pub fn save(&mut self, slot: SaveSlot) -> SaveResultView;  // 仅 Playing
     pub fn list_saves(&mut self) -> Vec<EntryInfo>;
     pub fn delete_save(&mut self, slot: SaveSlot);
     pub fn save_ui(&mut self, blob: &[u8]);
     pub fn resync(&mut self);                              // 仅 Playing
-    pub fn quit(&mut self) -> bool;                        // 仅 Menu；返回 main 是否 Exit
+    pub fn quit(&mut self) -> bool;                        // 仅 Menu/Loading；返回 main 是否 Exit
     pub fn game(&self) -> &Game;                           // testkit feature 钩子
     pub fn session(&self) -> &GameSession;                 // 仅 Playing
     pub fn session_mut(&mut self) -> &mut GameSession;     // 给 Sim 用
@@ -194,9 +195,9 @@ impl Harness {
 - `cmd` 返回的 `AckView` 同时携带该批触发的 `WorldDelta`、`Table`、`Snapshot`（若有），用例直接断言，不必再翻消息日志；需要断言「失败批没有新表」时用 `AckView.table == None`。
 - `tick` 的语义与 lib 一致：入站消息在 tick 开始取定，出站消息在 tick 末投递。**测试不得在一个 tick 内看到本 tick 发出的消息**；harness 的 `tick_until` 会把「消息延迟」断言成不变量，防止把同步语义写错。时间只经 `Headless::set_clock` 注入（见 lib 小节），不读系统时钟。
 - `boot` 先 `Ready`，再等 `Welcome + RegistryMeta + SessionState::Menu`；**菜单没有世界**，此时 `WorldFull/Table/Snapshot` 一条都不允许出现。
-- `new_world` 只能在 `Menu` 调用：先 `SessionCmd::NewWorld`，再等 `Running/Paused` + `WorldFull + Table + Snapshot`。`load` 只能在 `Menu` 调用：先 `StorageCmd::Load`，再等 `WorldFull + Table + Snapshot + RestoreUi`。
+- `new_world` 只能在 `Menu` 调用：先 `SessionCmd::NewWorld`，再等 `SessionState::Loading` + 若干 `Busy`（`progress` 单调不减）→ `Running/Paused` + `WorldFull + Table + Snapshot`；harness 会一直 tick 到 `Playing`，并把沿途的 `Busy` 收进 `Trace`。`load` 同理：先 `StorageCmd::Load`，再等 `Loading` + `Busy` → `WorldFull + Table + Snapshot + RestoreUi`。
 - `leave_game` 发 `SessionCmd::BackToMenu`，等 `SessionState::Menu` 与退出存档的 `Storage` 完成事件；返回退出存档结果。退出后 `session()/session_mut()` 不可调用，`registry()` 仍可用。
-- `save` 只在 `Playing` 有效；`load`、`new_world` 只在 `Menu` 有效；`quit` 只在 `Menu` 有效。错误状态下 harness 直接断言失败，不替用例猜语义。
+- `save` 只在 `Playing` 有效；`load`、`new_world` 只在 `Menu` 有效；`quit` 只在 `Menu` 与 `Loading` 有效。错误状态下 harness 直接断言失败，不替用例猜语义。
 - `run_sim` 是唯一允许「按仿真时间推进」的入口：它按 `SimStatus.speed` 换算墙钟并 tick，同时断言 `sim_time` 的步进是 0.1 s 的整数倍、暂停时不前进。
 
 ### `Peer` 假渲染端
@@ -227,7 +228,7 @@ impl Peer {
 `Mirror` 的职责与 render 的「世界镜像」一致，但断言更严：
 
 - `RegistryMeta` 整体替换 `Mirror.registry` 并清空所有注册表派生缓存；它可以在 `Menu` 中重发，`Playing` 中收到即协议错误；
-- `SessionState::Menu` 清空世界镜像、表、快照与地形缓存；`Boot/Menu` 中收到 `WorldFull/WorldDelta/Table/Snapshot` 立即失败；
+- `SessionState::Menu` 清空世界镜像、表、快照与地形缓存；`Boot`/`Menu`/`Loading` 中收到 `WorldFull/WorldDelta/Table/Snapshot` 立即失败（`Loading` 完成 tick 的 `WorldFull` 与 `SessionState::Running` 同批到达，视为 `Playing`）；
 - `WorldFull` 整体替换，并重建 `ObjId → ObjView` 索引；`WorldDelta` 只接受 `version == 当前 + 1` 的增量，逐条应用 `Add/Update/Remove`（`Update` 整对象替换）；
 - `Table` 按 `table_version` 整体替换并重建 `Subject → 行区间`；
 - `Snapshot` 断言 `values.len() == 表行数`、`table_version == 当前表版本`、所有值 finite；
@@ -353,11 +354,12 @@ s.tick_until_ack();
 
 ```
 save():        [Playing] send StorageCmd::Save → tick()（提交，无结果）→ tick()（收到 StorageResult）
-load():        [Menu] 注入字节 → send StorageCmd::Load → tick() → tick()
-               （收到 LoadResult + WorldFull/Table/Snapshot + RestoreUi）
+load():        [Menu] 注入字节 → send StorageCmd::Load → tick() → tick()（收到 Read 完成，进入 Loading）
+               → 继续 tick() 直到 Loading 的四个阶段走完（每 tick 一条 Busy）
+               → 收到 WorldFull/Table/Snapshot + RestoreUi 的同时进入 Running
 leave_game():  [Playing] send SessionCmd::BackToMenu → tick()（提交退出存档）
                → tick()（收到 SessionState::Menu + 退出存档的 StorageResult）
-quit():        [Menu] send SessionCmd::Quit → tick() → 返回 Exit
+quit():        [Menu]/[Loading] send SessionCmd::Quit → tick() → 返回 Exit
 ```
 
 `Harness::save`/`load`/`leave_game`/`quit` 把这些 tick 封装起来，同时断言「完成事件不早于提交的下一 tick」「每个请求恰好一个完成事件」「完成顺序等于提交顺序」。退出存档失败时 `leave_game` 仍要看到 `SessionState::Menu`；失败只体现在返回的 `SaveResultView` 与日志里。
@@ -419,13 +421,13 @@ impl Rng {
 | `INV-MODEL-04` | 引用全部有效：`Element.ports`/`taps` 是引脚且 `Pin.owner` 指回本元件、`Pin.at` 与端口/抽头下标一致；`Line.a`/`b` 是存在的引脚且属于**不同**元件；`Line.route` 里的 `Tower` 是结构元件、`route_port` 在它的 `route_ports` 界内且同一条线路里同一座塔至多一次；`Bundle.members` 的句柄类型与成员标记一致 |
 | `INV-MODEL-05` | `Pin.owner` 指向存在的元件；`Pin.map` 只有固定端口有值（抽头为 `None`）；每个固定端口恰有一个引脚；`Element.group`/`bundle` 只在存在时为 `Some`；地图物没有端口与引脚 |
 | `INV-MODEL-06` | 角色结构：电气元件有端口、`dims` 与 `Placement.diagram`；结构元件没有端口/抽头/电气原语、`Placement.diagram = None`、`route_ports` 非空；`Line` 两端是不同元件的引脚；`Prop` 无端口、无单线图位置；模型里没有站址/子框/导线这类容器对象或连接对象 |
-| `INV-MODEL-07` | `model.version` 单调；一批有模型改动时恰好 +1；纯运行操作/暂停/流速不改版本 |
+| `INV-MODEL-07` | `model.version` 单调；一批有模型改动或状态槽写入时恰好 +1；状态写入同时使 `Binding.world_version` 同步；暂停/流速不改版本；状态空操作不改版本 |
 | `INV-MODEL-08` | 抽头只挂在 `Proto.taps` 声明的网络槽上（`Internal` 或 `WorldGround`）；挂点只出现在结构元件上；`grounding` 原型可有多个实例（并联接地），每个实例的计划恰有一个 `WorldGround` 与一个 `Earth` 槽 |
-| `INV-MODEL-09` | 地图 `ChunkEdit` 的地块类型存在、块内下标在 `0..TILES_PER_CHUNK` 内；地块覆盖不产生世界对象 | 越界/未知类型拒绝；对象数不变 |
+| `INV-MODEL-09` | 地图 `ChunkEdit` 的地块类型存在、块内下标在 `0..TILES_PER_CHUNK` 内；越界或未知地块类型被拒绝；地块覆盖不产生世界对象、对象数不变 |
 | `INV-MODEL-10` | 删除对象后，模型里不再有指向它的句柄（墓碑除外）；撤销只经墓碑恢复 |
 | `INV-MODEL-11` | 每个对象（元件、线路、引脚、地图物、显示分组）的 `ObjId` 在删除后到撤销前解析失败，撤销后仍是同一编号 |
 | `INV-MODEL-12` | 每个元件都有且只有一个地图位置（`Placement.map` 必填），有电气端口的元件还有一个单线图位置；元件之间没有自动排版，位置只由命令决定；`group_id` 只是元件上的整数，不是对象 |
-| `INV-MODEL-13` | 每个固定端口的 `Pin.map` 与 `Visuals.map_ports[port]` + 元件放置（矩形、旋转、高度）一致，随 `MoveMap`/`MoveDiagram`/旋转/`SetParams` 更新；抽头的 `Pin.map = None`；线路端点的地图几何取该端引脚的 `Pin.map`，抽头端取所属元件占地中心 |
+| `INV-MODEL-13` | 每个固定端口的 `Pin.map`（x/y 由锚点 + 元件矩形 + 旋转解析，z 就是锚点的离地高度、不含地形高程）随 `MoveMap`/旋转/`SetParams` 更新；`MoveDiagram` 只重算 `Pin.frame`、不改 `Pin.map`；抽头的 `Pin.map = None`；线路端点的地图几何取该端引脚的 `Pin.map`，抽头端取所属元件占地中心 |
 
 ### 装配与绑定不变量（`INV-ASM-*`）
 
@@ -435,7 +437,7 @@ impl Rng {
 | `INV-ASM-02` | 每个 `NodeKey`/`PartKey` 的句柄在界内且槽位占用、类型正确 |
 | `INV-ASM-03` | 所有权唯一：每个元件拥有自己的全部 `ProtoNet` 节点与计划部件；线路组只拥有部件、`nodes` 恒为空；`earth`/`ground` 两个全局节点不归任何单位 |
 | `INV-ASM-04` | `Mutual` 组恰有 3 个 `PartKey`（`Series`、`CapFrom`、`CapTo`），`Resistive` 组的部件数等于成员数（`Resistor(0..n-1)`）；组键 = 组内最小 `LineId`；成员按 `LineId` 升序 |
-| `INV-ASM-05` | 每个部件的每个端子都指向存在的节点（引脚总有节点，不存在 `None` 端子）；端子顺序与 `LinePart`/原型原语声明一致 |
+| `INV-ASM-05` | 每个部件的每个非悬空端子都指向存在的节点；计划里标记为悬空的端子为 `None`（不做隐式连接）；端子顺序与 `LinePart`/原型原语声明一致 |
 | `INV-ASM-06` | 地节点与接地网节点各唯一，地节点是偏好参考点；每个 `Internal` 网络槽恰有一个 `ProtoNet` 节点（含无引脚的内部网络）；`WorldGround`/`Earth` 槽分别映射到 `Binding.ground`/`Binding.earth`；空抽头不建节点 |
 | `INV-ASM-07` | 装配顺序确定：两个全局节点 → 元件按 `ElementId` 升序（网络槽 → 原语顺序）→ 线路组按组键升序；同一模型两次整体装配逐字节相同 |
 | `INV-ASM-08` | 增量维护结果与 `assemble(&WorldModel, &Registry)` 整体重装逐项一致（`Sim::rebuild_and_compare`） |
@@ -448,14 +450,15 @@ impl Rng {
 
 | 编号 | 断言 |
 |:--|:--|
-| `INV-LIFE-01` | `Boot`/`Menu` 没有 `GameSession` 与世界；`Playing` 恰有一个会话；`Fatal` 两者都没有 |
-| `INV-LIFE-02` | `Boot`/`Menu` 不出现 `WorldFull`/`WorldDelta`/`Table`/`Snapshot`；`SessionState::Menu` 后镜像为空 |
-| `INV-LIFE-03` | 一个 `GameSession` 内 `registry` 与 `world.sim.core` 的配置不变（testkit 注入除外）；`Playing` 中不发 `RegistryMeta` |
-| `INV-LIFE-04` | `NewWorld`/`Load` 只在 `Menu` 接受；`Quit`/`Exit` 只在 `Menu` 接受；非法迁移拒绝且状态不变 |
+| `INV-LIFE-01` | `Boot`/`Menu`/`Loading` 没有 `GameSession` 与世界（构造产物在 `LoadingJob` 里）；`Playing` 恰有一个会话；`Fatal` 两者都没有 |
+| `INV-LIFE-02` | `Boot`/`Menu`/`Loading` 不出现 `WorldFull`/`WorldDelta`/`Table`/`Snapshot`（`Loading` 完成的那一 tick 随 `SessionState::Running` 一起发）；`SessionState::Menu` 后镜像为空 |
+| `INV-LIFE-03` | 一个 `GameSession` 内 `registry` 与 `world.sim.core` 的配置不变（testkit 注入除外）；`Loading`/`Playing` 中不发 `RegistryMeta` |
+| `INV-LIFE-04` | `NewWorld`/`Load` 只在 `Menu` 受理并进入 `Loading`；`BackToMenu` 只在 `Playing` 接受；`Quit` 只在 `Menu` 与 `Loading` 接受；`Loading` 中除 `Quit`/`SaveUi`/`Ready` 外一律拒绝；非法迁移拒绝且状态不变 |
 | `INV-LIFE-05` | `BackToMenu` 先写绑定槽或 `save.auto`，再销毁会话并回 `Menu`；编码/存储失败仍回 `Menu`，只记日志/诊断 |
 | `INV-LIFE-06` | `GameConfig` 只影响下一次 `NewWorld`；会话的 `core::Config` 随 `StateBlob` 存档、只经显式注入改运行时可调项 |
 | `INV-LIFE-07` | `Game.ids` 跨会话单调；`NewWorld`/读档都不复用上一会话的 `ObjId` |
-| `INV-LIFE-08` | `Menu` 中 `ContentSource` stamp 变化 → 重载并重发 `RegistryMeta`；校验失败 → `Fatal`；`Playing` 中不换 |
+| `INV-LIFE-08` | `Menu` 中 `ContentSource` stamp 变化 → 重载并重发 `RegistryMeta`；校验失败 → `Fatal`；`Loading`/`Playing` 中不换 |
+| `INV-LIFE-09` | `Loading` 每 tick 只推进一份构造工作并发 `Busy`；`progress` 单调不减、阶段只前进；成功完成才建立 `GameSession` 并发世界消息；失败回 `Menu` 且注册表与 `Game.ids` 不变 |
 
 ### 会话与仿真不变量（`INV-SIM-*`）
 
@@ -494,12 +497,13 @@ impl Rng {
 | `INV-PROTO-03` | `Table` 先于依赖它的 `Snapshot`；模型增量可先于新表，此时旧表继续服务 |
 | `INV-PROTO-04` | 每个 `Cmd`/`Ops` 批恰好一个 `Ack`；失败带 `cmd_index` 与稳定错误码；`Ack` 中的新建对象与增量一致 |
 | `INV-PROTO-05` | 消息编解码往返逐字节一致；非法帧不 panic、不部分应用 |
-| `INV-PROTO-06` | 会话状态机的合法迁移与非法迁移（见 main 文档 stateDiagram）；`Menu` 没有世界，`Running → Menu` 只由 `BackToMenu` 触发 |
+| `INV-PROTO-06` | 会话状态机的合法迁移与非法迁移（见 main 文档 stateDiagram 与投影表）；`Menu`/`Loading` 没有世界；`Playing → Menu` 只由 `BackToMenu` 触发；`SessionState` 按 `CoreInvalid > Failed > Paused > Running` 投影 |
 | `INV-PROTO-07` | `Welcome` 只在连接后一次；`RegistryMeta` 在启动与 `Menu` 内容刷新时发，`Playing` 中不发；`Fatal` 后不再发命令 |
 | `INV-PROTO-08` | `ObjId` 在消息里永不复用；同号必指同一逻辑对象；读档后按固定顺序重新发号 |
 | `INV-PROTO-09` | `RegistryMeta` 只含表现子集；render 侧类型可独立解码，不依赖 `content` feature |
 | `INV-PROTO-10` | 消息大小在预算内（`WorldFull` 随规模线性、`Delta` 数百 B–数 KB、`Snapshot` 行数 × 4 B） |
-| `INV-PROTO-11` | `Playing` 中镜像与 `DebugSummary`/`GameWorld` 只读视图一致：对象集合、版本、`next_obj`、表行集合逐项相同；`Menu` 中镜像为空 |
+| `INV-PROTO-11` | `Playing` 中镜像与 `DebugSummary`/`GameWorld` 只读视图一致：对象集合、版本、`next_obj`、表行集合逐项相同；`Menu`/`Loading` 中镜像为空 |
+| `INV-PROTO-12` | 入站积压：每 tick 把 `MainCtx.messages` 全量拷入 `link.inbox`；`Cmd`/`Ops` 批不跨 tick 拆分；除幂等的 `TerrainRequest` 外不丢消息、不改相对顺序；`Ack` 与被处理批次同 tick |
 
 ### 存档与存储不变量（`INV-SAVE-*`）
 
@@ -629,16 +633,16 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `NEG-01` | 引用从未分配过的 `ObjId`（0、`u64::MAX`、本实例未用号） | `Ack` 失败，错误码 `UnknownObject`，`cmd_index` 正确 |
-| `NEG-02` | 类型不符：拿元件编号当引脚、拿引脚编号当线路、拿线路编号当元件、拿地图物编号当元件等 | `UnknownObject` 或角色错误码；不 panic、不误用 |
+| `NEG-02` | 类型不符：拿元件编号当引脚、拿引脚编号当线路、拿线路编号当元件、拿地图物编号当元件等 | `ObjKindMismatch` 或 `RoleMismatch`；不 panic、不误用 |
 | `NEG-03` | 引用上一会话/读档前的旧 `ObjId` | `UnknownObject`；不会命中新对象 |
 | `NEG-04` | 指向已删除对象的编号（撤销窗口内） | `UnknownObject`；撤销恢复后可再用 |
-| `NEG-05` | `params` 条数不等于 schema、类型不符、越界、步长不符、NaN/Inf、枚举 tag 越界、表行越界、文本超长 | 对应参数错误码；对象不创建/不改 |
-| `NEG-06` | `rot` 不是 0/90/180/270 | 错误码；状态不变 |
-| `NEG-07` | 坐标为 `i32::MIN/MAX`、宽高为 0/负、矩形溢出 | 错误码或饱和规则（以 main 校验为准）；不 panic |
+| `NEG-05` | `params` 条数不等于 schema、类型不符、越界、步长不符、NaN/Inf、枚举 tag 越界、表行越界、文本超长 | `ParamCount`/`ParamType`/`ParamRange`/`ParamStep`/`ParamNotFinite`/`ParamValueInvalid`；对象不创建/不改 |
+| `NEG-06` | `rot` 不是 0/90/180/270 | `RotationInvalid`；状态不变 |
+| `NEG-07` | 坐标为 `i32::MIN/MAX`、宽高为 0/负、矩形溢出 | `CoordinateOutOfRange`/`FootprintInvalid`，或饱和规则（以 main 校验为准）；不 panic |
 | `NEG-08` | 同一批 10 000 条命令 | 在预算内逐条处理；失败即停；不改语义 |
 | `NEG-09` | 重复发完全相同的命令 | 第二次按正常校验结果处理（允许创建第二个对象或按角色拒绝），不得静默去重 |
-| `NEG-10` | 会话在 `Menu`/`Boot`/`Fatal` 时发编辑命令 | 拒绝并保持原状态；`Fatal` 后不再响应 |
-| `NEG-11` | 未知 `ProtoId`/`preset`/`ConductorType`/`TileId`/`MetricId` | 拒绝；不猜测、不默认 0 |
+| `NEG-10` | 会话在 `Menu`/`Loading`/`Boot`/`Fatal` 时发编辑命令 | `NotInPlaying`/`NotReady`/`InvalidTransition`；保持原状态，`Fatal` 后不再响应 |
+| `NEG-11` | 未知 `ProtoId`/`preset`/`ConductorType`/`TileId`/`MetricId` | `UnknownProto`/`UnknownPreset`/`UnknownConductor`/`UnknownTile`/`UnknownMetric`；不猜测、不默认 0 |
 | `NEG-12` | 批内前一条命令删除了后一条要引用的对象 | 后一条失败；已应用部分保留；`cmd_index` 指向后一条 |
 | `NEG-13` | 同一批内对同一对象做两次互斥操作（删除两次、改两次） | 第一次生效，第二次按已删除/已更新语义失败或生效（按 main 规则），结果确定 |
 | `NEG-14` | 命令引用的对象在批内被前一条命令移动后，后一条仍用旧坐标/旧引用 | 按当前模型状态校验；不 read-ahead |
@@ -659,7 +663,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 ### 通用运行操作后置 `POST-OP`
 
-- 每个 `Ops` 批恰好一个 `Ack`；状态写入模型/仿真，`model.version` **不**变；
+- 每个 `Ops` 批恰好一个 `Ack`；状态写入模型/仿真：值有变化时 `model.version` +1 并发只含受影响元件 `Update` 的 `WorldDelta`，同时同步 `Binding.world_version`；值未变是空操作、不发增量；暂停/流速不改版本；
 - 不进撤销栈；
 - 数值变化后下一 tick 的快照反映新值；开关类操作会请求隐式欧拉窗口；
 - 失败只影响该条操作，`Ack` 带索引与错误码，前面的操作保留。
@@ -673,24 +677,24 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `IT-SESS-001` | 启动握手：首 tick 发 `Welcome`，`Ready` 后发 `RegistryMeta`，进入 `Menu` | 字段齐全（协议版本、会话号、构建号；`RegistryMeta` 带 schema/content）；`RegistryMeta` 可被 render 子集类型解码；**主菜单没有世界**，`WorldFull/Table/Snapshot` 一条都没有；`ListSaves` 可用 |
-| `IT-SESS-002` | `Ready` 之前渲染发 `Cmd`/`Ops` | 拒绝（错误码）；保持 `Boot`；不 panic |
+| `IT-SESS-002` | `Ready` 之前渲染发 `Cmd`/`Ops` | 拒绝，错误码 `NotReady`；保持 `Boot`；不 panic |
 | `IT-SESS-003` | 重复 `Ready` | 幂等处理；不得重复发 `Welcome`、不得建会话；已发的 `RegistryMeta` 不因重复 `Ready` 重发 |
-| `IT-SESS-004` | 主菜单 `NewWorld` 覆盖六种场景预设（两张地形 × 三种开局；每个 `MapPreset` 自带地形与起始场景）× `load_level` 边界（0.5、1.0、2.0）× `start_of_day`（0、21600、86399） | 每次成功新建 `GameSession` 并进入 `Running`；`WorldFull + Table + Snapshot`；种子电网/示例电网对象数、线路数与拓扑和 `MapPreset.startup` 的声明一致 |
-| `IT-SESS-005` | 主菜单 `NewWorld` 参数非法：`map` 未知、`load_level` 越界、`start_of_day` 越界或 NaN、`GameConfig.default_sim` 非法（如空 `step_levels`） | 拒绝并保持 `Menu`；不创建会话；注册表与存档列表不变 |
-| `IT-SESS-006` | `Playing` 中发 `NewWorld` 或 `Load` | 拒绝（非法迁移）；当前会话、模型、表与时间全部不变；旧 `ObjId` 仍有效；要换游戏必须先 `BackToMenu` |
+| `IT-SESS-004` | 主菜单 `NewWorld` 覆盖六种场景预设（两张地形 × 三种开局；每个 `MapPreset` 自带地形与起始场景）× `load_level` 边界（0.5、1.0、2.0）× `start_of_day`（0、21600、86399） | 每次经 `Loading`（≥1 条 `Busy`，`progress` 单调到 1）进入 `Running`；`WorldFull + Table + Snapshot`；种子电网/示例电网对象数、线路数与拓扑和 `MapPreset.startup` 的声明一致；`start_of_day` 只影响显示时刻、不影响电气量 |
+| `IT-SESS-005` | 主菜单 `NewWorld` 参数非法：`map` 未知（`UnknownMapPreset`）、`load_level` 越界、`start_of_day` 越界或 NaN、`GameConfig.default_sim` 非法（如空 `step_levels`） | 拒绝并保持 `Menu`；**不进入 `Loading`、不发 `Busy`**；不创建会话；注册表与存档列表不变 |
+| `IT-SESS-006` | `Playing` 与 `Loading` 中发 `NewWorld` 或 `Load` | 拒绝（`InvalidTransition`）；当前会话/构造、模型、表与时间全部不变；旧 `ObjId` 仍有效；要换游戏必须先 `BackToMenu` |
 | `IT-SESS-007` | `BackToMenu`：运行中、暂停中、失败中、`CoreInvalid` 中 | 先写绑定槽或 `save.auto`，再销毁 `GameSession` 并进入 `Menu`；世界不再推进；命令被拒；`session()` 不可用；退出存档失败仍回 `Menu`，只记日志/诊断 |
-| `IT-SESS-008` | `Quit` / `Exit`：主菜单正常、有待完成写；`Playing` 中发送 | `Menu` 中返回 `Exit`，已提交的写完成、未完成的读/列表丢弃；`Playing` 中拒绝且状态不变 |
+| `IT-SESS-008` | `Quit`：主菜单正常、有待完成写；`Loading` 中、`Playing` 中发送 | `Menu`/`Loading` 中返回 `Exit`，已提交的写完成、未完成的读/列表丢弃；`Playing` 中拒绝且状态不变 |
 | `IT-SESS-009` | 协议版本不符 | `Fatal`；渲染进入错误页；`Peer` 断言此后不再发命令 |
 | `IT-SESS-010` | 注册表 schema 不符 / content 校验失败 | 启动时 `Fatal`；错误码区分两者；不进入 `Menu`，不建会话 |
-| `IT-SESS-011` | 状态机合法迁移：`Running ↔ Paused`、`Running → Failed → Running`、`Running → CoreInvalid → Running`、`Menu → Running → Menu` | `SessionState` 逐次正确；`Running → Menu` 只在 `BackToMenu` 后出现，且会话已销毁 |
-| `IT-SESS-012` | 非法迁移：`Boot → Running`、`Menu → Paused/Failed/CoreInvalid`、`Fatal → Running`、`Playing` 中 `NewWorld/Load/Quit/Exit` | 拒绝或忽略；状态不变；无副作用 |
-| `IT-SESS-013` | `RequestResync`（运行中、暂停中、`CoreInvalid` 中；以及 `Menu` 中） | `Playing` 回 `WorldFull + Table + 立即 Snapshot`，镜像整体替换后与 `DebugSummary` 一致；`Menu` 中拒绝/忽略，不产生世界消息 |
+| `IT-SESS-011` | 状态机合法迁移：`Running ↔ Paused`、`Running → Failed → Running`、`Running → CoreInvalid → Running`、`Failed → CoreInvalid → Running`、`Menu → Loading → Playing → Menu`；以及 `Paused+Failed`、`Paused+CoreInvalid` 组合 | `SessionState` 逐次正确且按 `CoreInvalid > Failed > Paused > Running` 投影；`Playing → Menu` 只在 `BackToMenu` 后出现，且会话已销毁 |
+| `IT-SESS-012` | 非法迁移：`Boot → Loading/Playing`、`Menu → Paused/Failed/CoreInvalid`、`Fatal → Loading/Playing`、`Loading` 中 `BackToMenu`/`Cmd`/`Ops`/`StorageCmd`、`Playing` 中 `NewWorld/Load/Quit` | 拒绝（`InvalidTransition`/`NotInPlaying`）；状态不变；无副作用 |
+| `IT-SESS-013` | `RequestResync`（运行中、暂停中、`CoreInvalid` 中；以及 `Menu`/`Loading` 中） | `Playing` 回 `WorldFull + Table + 立即 Snapshot`，镜像整体替换后与 `DebugSummary` 一致；`Menu`/`Loading` 中拒绝/忽略，不产生世界消息 |
 | `IT-SESS-014` | `Playing` 中序号跳变（注入 `seq + 2`） | 渲染侧协议检查失败并 `RequestResync`；main 回应全量；会话不崩 |
 | `IT-SESS-015`（长跑） | 连续 100 000 tick（含暂停/恢复/流速切换、若干次 `BackToMenu` + `Load`） | 无泄漏、`sim_time` 无漂移、告警/历史/统计缓冲有界、`u32` 请求号回绕规则明确、每局 `GameSession` 正常销毁 |
-| `IT-SESS-016` | `Menu` 中同一 tick 收到 `NewWorld` 与 `Cmd` | 按消息顺序处理：新会话建立后命令作用于新世界或失败，结果确定；不串世界 |
+| `IT-SESS-016` | `Menu` 中同一 tick 收到 `NewWorld` 与 `Cmd` | 按消息顺序处理：先进入 `Loading`，`Cmd` 以 `NotInPlaying` 失败；构造完成后若还有排队命令则作用于新世界；结果确定、不串世界 |
 | `IT-SESS-017` | `Menu` 中退出时仍有未完成的 `Load`/`ListSaves` | 读/列表结果丢弃；不产生完成事件；已提交的写落盘 |
 | `IT-SESS-018` | `Playing` 中连续 `RequestResync` 100 次 | 每次都一致；无状态泄漏；无消息风暴（有节流或幂等） |
-| `IT-SESS-019` | 长操作：主菜单新建大世界、读档 | 发 `Busy`（阶段：生成世界/装配/读档 + 进度）；进度单调、结束清除；期间不阻塞已排队的消息；完成后 `SessionState` 正确 |
+| `IT-SESS-019` | 长操作：主菜单新建大世界、读档 | 进入 `SessionState::Loading`，每 tick 一条 `Busy`（阶段：生成世界/装配/读档；`progress` 单调不减，完成时为 1）；构造期间的 `Cmd`/`Ops` 被拒、`SaveUi`/`Quit` 仍可用；完成后 `SessionState::Running` 并一次发齐世界消息；失败回 `Menu` 且注册表不动（`INV-LIFE-09`） |
 | `IT-SESS-020` | `Menu` 中内容刷新：用 `replace_content_source` 换内容并 tick | 重新加载 + 校验后重发 `RegistryMeta`，注册表整体替换；没有世界消息；`ListSaves` 等菜单操作继续可用；校验失败进 `Fatal` |
 | `IT-SESS-021` | `Playing` 中 `replace_content_source` 入队新内容，随后 `BackToMenu` | `Playing` 中不发 `RegistryMeta`、不换注册表；退出存档按旧注册表写入；回 `Menu` 后应用新来源、刷新并重发 `RegistryMeta`；用新注册表读旧档按 content 不符拒绝 |
 | `IT-SESS-022` | 连续两局：`NewWorld` A → 建对象 → `BackToMenu` → `NewWorld` B | 第二局不继承 A 的世界；`Game.ids` 单调，B 的编号从 A 的高水位继续；A 的旧 `ObjId` 在 B 中 `UnknownObject` |
@@ -728,9 +732,9 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-MAP-001` | `TerrainRequest` 单块/多块/重复块 | 每块恰好一条 `Terrain`（请求号、`ChunkKey`、32×32 LOD0 `TileCell` 数组）；顺序确定 |
+| `IT-MAP-001` | `TerrainRequest` 单块/多块/重复块 | 每个可见块恰好一条 `Terrain`（`req` 回显、`ChunkKey`、32×32 LOD0 `TileCell` 数组）；焦点余量块可能额外推送（`req` 同）；顺序确定；`visible` 里的重复块只生成一次 |
 | `IT-MAP-002` | 负坐标块、远离原点块、`i32::MIN/MAX` 块键 | 正常生成；不 panic；不溢出 |
-| `IT-MAP-003` | 同一块连续请求两次 | 内容相同；缓存命中；不重复生成 |
+| `IT-MAP-003` | 同一块连续请求两次 | 内容相同；缓存命中、不重复生成；两次请求各自至少一条 `Terrain`（`req` 分别回显），非请求触发的推送 `req = 0` |
 | `IT-MAP-004` | `SetMapEdit`：`set` 写单块/多块、同一块多次、`clear` 删除覆盖 | 覆盖按补丁合并生效；`clear` 回到生成值；`Terrain` 重发反映；撤销恢复旧覆盖集合 |
 | `IT-MAP-005` | `SetMapEdit` 非法下标/未知地块类型：越界下标、未注册 `TileId` | 拒绝；世界不变 |
 | `IT-MAP-006` | 覆盖地块类型为水面/道路后放置元件与地图物 | 地块闸门按新地块类型与原型标签拒绝/允许；不读生成原值 |
@@ -738,7 +742,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-MAP-008` | 地表修改与存档：改地块类型后存档读档 | 覆盖保留；区块缓存重建后与存档前逐位一致；地图对象都在 `WorldModel`、不混入区块 |
 | `IT-MAP-009` | 元件/地图物占用与 `Free` 谓词 | 占用由模型派生（不进地形）；删除后地块可再放置 |
 | `IT-MAP-010` | 区块加载/卸载不影响对象：加载区块、卸载再重载、清空缓存 | `WorldModel` 对象与仿真结果不变；重载后 `ChunkTerrain` 逐位相同 |
-| `IT-MAP-011` | 元件地图放置与 `Pin.map` 更新：`Place` 给矩形、`MoveMap`/`MoveDiagram`/旋转/`SetParams` 之后 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；抽头保持 `None`；引用它的线路 `length_km` 同步更新；没有自动排版 |
+| `IT-MAP-011` | 元件地图放置与 `Pin.map` 更新：`Place` 给矩形、`MoveMap`/旋转/`SetParams` 之后（`MoveDiagram` 只改 `Pin.frame`） | `Pin.map` 的 x/y 与 `Visuals.map_ports` + 放置一致（容差 1e-9）、z 等于锚点离地高度且不含地形高程；抽头保持 `None`；引用它的线路 `length_km` 同步更新；没有自动排版 |
 | `IT-MAP-012` | 地图模型与端子投影：`Visuals.map` 三角化、`Pin.map` 投到屏幕 | 元件模型按 `Placement.map` 绘制；端子屏幕位置与 `Pin.map` 投影一致；没有地图锚点的引脚（抽头）不画 |
 | `IT-MAP-013` | `PackedIntArray` 与调色板容器：单值、局部调色板、直接模式、跨字读写、调色板增长/转直接模式、`compact` | 每一步读出的 `TileCell` 与逐项写入一致；`compact` 前后语义不变；同一块导出字节固定 |
 | `IT-MAP-014` | 起始场景：同一 `(MapPreset, seed)` 生成两次；换种子；读档 | 执行顺序固定（fixture Place → 规则 → fixture Connect）；放置列表与连线列表逐项相同（原型/预设/占地/单线图位置/发号顺序）；种子/示例的线路拓扑与端点一致；产物是普通 `Element`/`Prop`/`Line`、可删除、随存档往返；读档不重跑 |
@@ -765,12 +769,12 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-PLACE-012` | `Place` 携带初始 `states`：合法、越界、类型错 | 合法成功；非法拒绝整条命令 |
 | `IT-PLACE-013` | `Place` 携带 `group`：`Some(id)`、`None`、与既有元件同 id | 成功；`Element.group` 写入；同 id 不报错、不去重（只影响绘制） |
 | `IT-PLACE-014` | 未知 `ProtoId`/`preset` | 拒绝；不默认 0 |
-| `IT-PLACE-015` | 原型的 `rotate = false` 仍传 90° | 拒绝或忽略旋转（固定一种）；不产生不一致 |
+| `IT-PLACE-015` | 原型的 `rotate = false` 仍传 90° | 拒绝，错误码 `RotationInvalid`；对象不创建 |
 | `IT-PLACE-016` | n 导体母线（n = 1、3、64） | 每导体一个网络槽与引脚；无抽头时固定端口仍建节点；表行数 = n × 端口度量 + 原型度量 |
 | `IT-PLACE-017` | `Ack.created` 与 `WorldDelta.Add` 一一对应 | 元件与它的引脚都在增量里且带 `ObjRef`；`created` 与增量一致 |
 | `IT-PLACE-018` | 连续放置 1000 个元件（一批/多批） | 在预算内；版本逐批 +1；表在成功批末重建一次（不是每对象一次） |
 | `IT-PLACE-019` | 撤销放置 | 元件与引脚/表行消失；`redo` 恢复同一 `ObjId` 与同一槽位（若空闲） |
-| `IT-PLACE-020` | 在 `Menu`/`Fatal` 状态 `Place` | 拒绝；不建对象 |
+| `IT-PLACE-020` | 在 `Menu`/`Loading`/`Fatal` 状态 `Place` | 拒绝（`NotInPlaying`/`InvalidTransition`）；不建对象 |
 | `IT-PLACE-021` | 居民楼（`load`/`dwelling` 标签的元件） | 允许；地图有建筑轮廓、单线图有负荷符号；`load` 标签规则生效；世界里没有站址容器 |
 
 ### 删除与级联 `IT-REMOVE`
@@ -799,18 +803,18 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-MOVE-001` | `MoveDiagram` 元件（单/多选） | 只改 `Placement.diagram`；`Pin.frame` 随元件平移/旋转（或按原型布局重算，固定一种）；不改电气与 `Pin.map` |
+| `IT-MOVE-001` | `MoveDiagram` 元件（单/多选） | 只改 `Placement.diagram`；`Pin.frame` 按原型端口布局随元件平移/旋转重算；不改电气与 `Pin.map`；不能单独拖动某个引脚 |
 | `IT-MOVE-002` | `MoveDiagram` 作用于结构元件/地图物 | 拒绝（没有单线图位置）；状态不变 |
 | `IT-MOVE-003` | `MoveMap` 元件在地块内/跨地块 | 成功；占地谓词重查；与其他元件/地图物重叠拒绝 |
-| `IT-MOVE-004` | `MoveMap` 杆塔 | 引用线路的挂点世界坐标变化 → `length_km`、组骨架长度与矩阵重算；塔位中心进骨架，变化足以拆并组时按结构脏重建 |
+| `IT-MOVE-004` | `MoveMap` 杆塔 | 引用线路的挂点世界坐标变化 → `length_km`、组长度与矩阵重算；塔位中心只进长度折线、不进识别骨架，所以不拆并组（跨阈值时 `mode` 翻转） |
 | `IT-MOVE-005` | 旋转杆塔 90/180/270 | 挂点按放置旋转；线路长度变化；`route_port` 下标不变 |
 | `IT-MOVE-006` | `MoveMap`/`MoveDiagram` 后 `Pin.map` 重算 | 每个固定端口的新 `Pin.map` 与锚点表达式 + 新放置一致（容差 1e-9）；引用它的线路端点与之相同 |
 | `IT-MOVE-007` | `SetMapEdit` 移动式铺地：同一 chunk 多次 `set`/`clear` | 后写覆盖前写、`clear` 删除对应覆盖；撤销回到上一状态；区块缓存重发一致 |
-| `IT-MOVE-008` | 移动/旋转到相同位置（no-op） | 按正常命令接受；版本 +1、撤销 +1（固定语义），但模型/装配结果相同 |
+| `IT-MOVE-008` | 移动/旋转到相同位置（no-op） | 按正常命令接受；版本 +1、撤销 +1（与状态空操作不同），模型/装配结果相同 |
 | `IT-MOVE-009` | 拖动过程的 20 条 `MoveDiagram` 作为一批/多批 | 每条一个 `Ack`；多批各一个撤销项；最终位置正确；无中间态泄漏 |
 | `IT-MOVE-010` | 混合选择元件/结构元件/地图物移动 | `MoveMap`/`MoveDiagram` 分别只作用于有对应放置的对象；角色不符的条目失败并给出索引 |
 | `IT-MOVE-011` | 移动后移动回原位 | 模型/长度/表值恢复到原值（逐位，浮点按容差）；撤销栈各记两项 |
-| `IT-MOVE-012` | 移动元件改变组骨架长度，跨过 `mutual_min_km` | 模式翻转、组按结构脏重建；旧键删除、新键写入；表版本前进 |
+| `IT-MOVE-012` | 移动元件改变组长度，跨过 `mutual_min_km` | 模式翻转、组按结构脏重建；旧键删除、新键写入；表版本前进 |
 
 ### 参数、分组与属性 `IT-ATTR`
 
@@ -820,13 +824,13 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ATTR-002` | `Rename` 未知对象/类型不符 | `UnknownObject` |
 | `IT-ATTR-003` | `SetParams` 元件：每种参数类型、边界、越界、步长、条数、只读参数 | 成功则重算计划数值并 `modify_element`；失效等级由 core 判；撤销 +1 |
 | `IT-ATTR-004` | `SetParams` 杆塔：塔型/高度/横担变化 | 挂点重新求值；引用线路长度/矩阵更新；组可能跨阈值变模式；拓扑按 core 判定 |
-| `IT-ATTR-005` | `SetParams` 应用到线路 | 拒绝并提示用 `SetLineParams`（固定一种） |
+| `IT-ATTR-005` | `SetParams` 应用到线路 | 拒绝，错误码 `RoleMismatch`；提示用 `SetLineParams` |
 | `IT-ATTR-006` | `SetParams` 发电机容量/阻抗等建造参数 | 成功；状态槽（P/Φ）不变；仿真值更新 |
 | `IT-ATTR-007` | 尝试改 `dims`（导体数/相数） | 没有命令支持 → 拒绝；需删除重建；测试断言不会静默改结构 |
 | `IT-ATTR-008` | `SetLineParams`：导体型号、单位参数覆盖、`k_x/k_c` 边界、载流量、弧垂比、`mutual_min_km` | 合法成功；负值/越界拒绝；矩阵重算；模式可能翻转；撤销恢复 |
 | `IT-ATTR-009` | `SetLineParams` 把 `k_x` 从 0 改为非 0 | main 只 `modify_element`；core 判结构级时自行重建数值；网表与组不变 |
 | `IT-ATTR-010` | `SetGroup` 给一组元件指定/清除 `group_id`；成员混入线路/引脚/地图物 | 元件成功只改字段；非元件成员拒绝并给出索引；撤销 +1；不触发装配与表版本 |
-| `IT-ATTR-011` | `SetGroup` 空成员、重复成员、`group = None` | 空成员拒绝或空操作（固定）；重复去重；`None` 清除全部成员的组；不删对象 |
+| `IT-ATTR-011` | `SetGroup` 空成员、重复成员、`group = None` | 空成员是空操作（成功、不改字段）；重复去重；`None` 清除全部成员的组；不删对象 |
 | `IT-ATTR-012` | 参数改动后存档读档 | 新参数保留；派生长度/矩阵由 core 状态保留；读档后继续推进一致 |
 | `IT-ATTR-013` | 同一批改两个参数（一次 `SetParams` 整份） | 只产生一个撤销项；只提交一次；不出现半更新 |
 
@@ -850,11 +854,11 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-WIRE-014` | `MakeBundle` 包含引脚成员 | 分组只影响显示；装配不变；删除分组不删成员 |
 | `IT-WIRE-015` | 批内先 `AddTap` 成功、后一条非法 | 前者保留；`Ack.cmd_index` 指向后者；增量只含前者 |
 | `IT-WIRE-016` | 一批添加 100 个抽头 | 预算内；一次 `finish_edits`；每个 `Internal` 网络槽仍恰有一个节点 |
-| `IT-WIRE-017` | 引脚 `Pin.frame` 拖动（若协议支持） | 只改图面坐标；不改电气与 `Pin.map`；撤销恢复；否则记为协议缺口 |
+| `IT-WIRE-017` | 单个引脚 `Pin.frame` 拖动 | 首版不支持：没有对应 `CmdOp`；`Pin.frame` 只随 `MoveDiagram`/旋转按原型端口布局重算，不改电气与 `Pin.map` |
 | `IT-WIRE-018` | 结构元件上没有可抽头网络与引脚 | `AddTap`/`DrawLine` 引用它即拒绝；挂点不能当引脚用 |
 | `IT-WIRE-019` | 网络 oracle：从镜像重算「每个元件的网络槽 → 节点 + 两个全局节点」 | 与 `DebugSummary` 的节点数/`NodeKey` 集合逐项相同（`IT-ASM` 配合） |
 | `IT-WIRE-020` | 同一对引脚分别在地图与单线图拉线 | 两次发出的 `DrawLine` 逐字段相同；main 的校验不看视图；`WorldDelta` 只产生一条线路 |
-| `IT-WIRE-021` | 地图端子锚点更新：移动/旋转/改参数/改单线图位置 | `Pin.map` 与 `Visuals.map_ports` + 放置一致（容差 1e-9）；线路端点与之一致；抽头保持 `None` |
+| `IT-WIRE-021` | 地图端子锚点更新：`MoveMap`/旋转/`SetParams`（改单线图位置只动 `Pin.frame`） | `Pin.map` 的 x/y 与 `Visuals.map_ports` + 放置一致（容差 1e-9）、z 为离地高度；线路端点与之一致；抽头保持 `None` |
 
 ### 线路、杆塔与多相线路组 `IT-LINE`
 
@@ -884,32 +888,33 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-LINE-022` | `SetLineEnds` 改到同一元件或同一引脚 | 拒绝；原线路不变 |
 | `IT-LINE-023` | `RemoveLine`：组中非最小/最小成员、组唯一成员 | 非最小：组收缩、相序重排；最小：组键变化；唯一：组删除、部件回收 |
 | `IT-LINE-024` | 删除线路不删除共享塔 | 塔保留；其他线路路由不变 |
-| `IT-LINE-025` | 塔 `MoveMap`/旋转/`SetParams` | 所有引用线路长度与矩阵更新；骨架塔位变化可能拆并组；表刷新；撤销恢复全部受影响线路 |
+| `IT-LINE-025` | 塔 `MoveMap`/旋转/`SetParams` | 识别键（`route_key`）不变、组不拆不并；所有引用线路的成员长度、组长度折线 $\ell$ 与矩阵重算；跨 `mutual_min_km` 时 `mode` 翻转并按结构脏重建；表刷新；撤销恢复全部受影响线路 |
 | `IT-LINE-026` | 塔 `Remove` | 所有线路摘除该节点并重算；组可能拆；撤销恢复塔与全部线路路由/长度 |
-| `IT-LINE-027` | 电缆 `route` 只含 `Waypoint`；给电缆加 `Tower` | 电缆允许纯折线；加塔按 main 规则拒绝或接受（固定一种）；长度按折线 |
+| `IT-LINE-027` | 电缆 `route` 只含 `Waypoint`；给电缆加 `Tower` | 两种都接受（引擎不按导体型号校验路由节点类型）；长度按折线；挂点越界仍拒绝 |
 | `IT-LINE-028` | 自动立塔模拟：一批 `Place` 5 座塔 + 3 条 `DrawLine` | 塔共享一次；三条用不同挂点；同批末成组；预算内；撤销一批恢复 |
 | `IT-LINE-029` | 线路跨越水面/道路/其他线路 | 允许（交叉不连接）；长度按路径；无碰撞拒绝 |
 | `IT-LINE-030` | 路由自交、共线、重复点 | 允许；长度为折线长度；不 panic；几何预览与 main 一致 |
 | `IT-LINE-031` | 线路一端元件被删除 | 线路级联删除；另一端与塔保留；组重识别 |
 | `IT-LINE-032` | 线路组属性：`L`/`C` 对称正定，`k_x/k_c ∈ [0,1)` | 随机 1000 组参数性质测试通过；越界在内容校验阶段拒绝 |
 | `IT-LINE-033` | 组内成员型号不同、`k` 不同 | 组取成员中较小的 `k`（保守）；矩阵仍正定；测试断言该规则 |
-| `IT-LINE-034` | 组骨架长度 vs 成员长度 | 组长度用「两端元件占地中心 + Waypoint + 塔位中心」；成员长度用挂点折线；二者差值 = 挂点偏移量级 |
+| `IT-LINE-034` | 组长度折线 vs 成员长度 | 组长度用「两端元件占地中心 + Waypoint + 塔位中心」；成员长度用挂点折线；二者差值 = 挂点偏移量级 |
 | `IT-LINE-035` | `Line.length_km` 在删除塔/改路径后更新 | 非负；与 `line_geometry` 重算值一致（容差 1e-9）；表值同步 |
 | `IT-LINE-036` | 组识别是纯函数 | 同一模型连续两次识别结果逐项相同；顺序按组内最小 `LineId` 升序；`line_groups(&model, &registry)` 与装配、绑定校验是同一份结果 |
 | `IT-LINE-037` | 组在存档/读档后重新识别 | 与 `Binding` 的组键、成员数、模式与 `PartKey` 逐项一致；不一致则拒绝整档 |
 | `IT-LINE-038` | 撤销并组/拆组/跨阈值 | 恢复原组键、成员、模式、端口相序与部件；装配等价 |
 | `IT-LINE-039` | 端锚点 oracle：从镜像取两端元件编号 | `line_groups()` 与 `DebugSummary` 的组集合逐项相同 |
+| `IT-LINE-040` | 塔平移 100 m（组长度与 `mode` 都可能变化） | `route_key` 不变、组键与成员不变、组不拆不并；只重算 $\ell$、矩阵与成员长度；$\ell$ 跨阈值时 `mode` 翻转并按结构脏重建 |
 
 ### 显示分组 `IT-BUNDLE`
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
 | `IT-BUNDLE-001` | `MakeBundle`：元件、线路、引脚成员，`expanded = false/true` | 成功；一个 `Bundle` 对象；`expanded` 随模型存档；装配不变 |
-| `IT-BUNDLE-002` | `MakeBundle` 成员已在别的分组 | 按「新建或替换成组」语义：旧分组移除该成员或整体替换（固定并记录）；无重复成员 |
-| `IT-BUNDLE-003` | `MakeBundle` 空成员/重复成员/非法 `ObjRef` 种类 | 空或拒绝（固定）；重复去重；种类不符拒绝 |
+| `IT-BUNDLE-002` | `MakeBundle` 成员已在别的分组 | 整体替换：成员从旧分组摘下（摘空则删旧分组），写入新分组；无重复成员 |
+| `IT-BUNDLE-003` | `MakeBundle` 空成员/重复成员/非法 `ObjRef` 种类 | 去重后为空则拒绝（`BadRequest`）；重复去重；种类不符拒绝（`RoleMismatch`） |
 | `IT-BUNDLE-004` | `SetBundleExpanded` 切换 | 只改显示字段；版本 +1；装配/表不变；撤销 +1 |
 | `IT-BUNDLE-005` | `DissolveBundle` | 分组删除；成员保留；装配/表不变；撤销恢复分组 |
-| `IT-BUNDLE-006` | 删除成员对象 | 分组自动去掉该成员；空分组自动删除或保留（固定一种） |
+| `IT-BUNDLE-006` | 删除成员对象 | 分组自动去掉该成员；空分组自动删除 |
 | `IT-BUNDLE-007` | 删除分组 | 不删除成员（显式） |
 | `IT-BUNDLE-008` | 三相工具一批：3 条线路 + 1 个分组 | 分组只影响显示；线路组识别独立于分组；拆组不影响多相 π 型 |
 | `IT-BUNDLE-009` | 分组与存档 | 成员/`expanded`/`label` 往返一致；读档后渲染本地展开状态清空（模型字段保留） |
@@ -919,18 +924,18 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-CLIP-001` | 复制「元件 + 抽头 + 线路 + `group_id`」并粘贴到新位置 | 新元件/引脚/抽头/线路；`ObjId` 全新；内部引用重映射；位置平移到 `at`；`group_id` 按剪贴板里的值写回 |
-| `IT-CLIP-002` | 复制含线路的选择（另一端元件不在选择内） | 线路跳过或整批失败（固定并记录）；不产生悬空端 |
-| `IT-CLIP-003` | 复制「塔 + 引用它的线路」 | 塔只复制一次；线路路由指向新塔；组关系保持 |
+| `IT-CLIP-001` | 复制「元件 + 抽头 + 线路 + `group_id`」并粘贴到新位置 | 新元件/引脚/抽头/线路；`ObjId` 全新；内部引用重映射；单线图位置平移到 `at`、地图位置平移到 `at_map`；`group_id` 沿用剪贴板里的值 |
+| `IT-CLIP-002` | 复制含线路的选择（另一端元件不在选择内） | 跳过该线路（不整批失败）；不产生悬空端 |
+| `IT-CLIP-003` | 复制「塔 + 引用它的线路」 | 塔只复制一次并落在 `at_map` 平移后的位置；线路路由指向新塔；组按新 `LineId` 重识别 |
 | `IT-CLIP-004` | 未复制就 `Paste`；连续 `Paste` 两次 | 前者拒绝；后者产生两套结构、`ObjId` 互不相同 |
 | `IT-CLIP-005` | 粘贴到已占用位置 | 按 `Place` 谓词失败；已应用部分保留；`cmd_index` 指向失败条目 |
-| `IT-CLIP-006` | `CopySelection` 空/未知/已删除编号 | 空选择拒绝或清空（固定）；未知对象忽略或报错（固定），不 panic |
+| `IT-CLIP-006` | `CopySelection` 空/未知/已删除编号 | 空选择清空剪贴板并成功；未知/已删除编号报 `UnknownObject`；不 panic |
 | `IT-CLIP-007` | `CopySelection` 顺序与去重 | 成员按输入顺序保存；重复去重；不依赖哈希 |
 | `IT-CLIP-008` | 撤销/重做粘贴 | 撤销删除整批新对象；重做恢复同一批 `ObjId` |
 | `IT-CLIP-009` | 剪贴板与存档 | 剪贴板不存档；读档后清空；`Paste` 在另一个世界不产生跨世界引用 |
-| `IT-CLIP-010` | 粘贴到负坐标、跨 `chunk`、单线图远端 | 正常；坐标不溢出；两个视图的位置都合法 |
+| `IT-CLIP-010` | 粘贴到负坐标、跨 `chunk`、单线图远端 | 两个视图分别按 `at`/`at_map` 平移；坐标不溢出；两个视图的位置都合法 |
 | `IT-CLIP-011` | 复制三相组/双回塔 | 复制的线路重新识别成组；挂点 → 新塔挂点；组键按新 `LineId`；模式按新的 ℓ 重算 |
-| `IT-CLIP-012` | 复制一组同 `group_id` 的元件 | 新元件沿用同一 `group_id`（或按剪贴板整体平移，固定并记录）；分组框仍是派生几何 |
+| `IT-CLIP-012` | 复制一组同 `group_id` 的元件 | 新元件沿用同一 `group_id`（与原体同框，符合「同 id 不报错」）；分组框仍是派生几何 |
 
 ### 撤销与重做 `IT-UNDO`
 
@@ -938,7 +943,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 |:--|:--|:--|
 | `IT-UNDO-001` | 每种可撤销命令各一次 `Undo`：`Place`、`Remove`、`MoveDiagram`、`MoveMap`、`SetMapEdit`、`Rename`、`SetParams`、`SetGroup`、`AddTap`、`RemoveTap`、`DrawLine`、`RemoveLine`、`SetLineParams`、`SetLineRoute`、`SetLineEnds`、`Paste`、`MakeBundle`、`SetBundleExpanded`、`DissolveBundle` | 每次 `Undo` 精确回退一条命令；模型、表、绑定、告警、镜像全部回到命令前状态；`redo` 再前进 |
 | `IT-UNDO-002` | 运行操作：`SetState`、`SetSpeed`、`SetPaused`、`SetLoadLevel` | 不产生撤销项；`Undo` 跳过它们 |
-| `IT-UNDO-003` | `Undo { count }` 大于栈深 | 按可用条数撤销（或拒绝，固定一种）；不 panic；重做栈正确 |
+| `IT-UNDO-003` | `Undo { count }` 大于栈深 | 按可用条数撤销（不报错）；不 panic；重做栈正确 |
 | `IT-UNDO-004` | 撤销若干步后执行新命令 | 重做栈清空；旧重做项不可达 |
 | `IT-UNDO-005` | 连续 101 条命令后 `Undo` | 最多保留 100 条；最旧一条不可撤销；栈内存不增长 |
 | `IT-UNDO-006` | 大批量命令（总墓碑 > 16 MB） | 超出内存上限时丢最旧项；不 OOM；仍可撤销最近命令 |
@@ -961,7 +966,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-OPS-001` | `SetState` 断路器分/合 | 状态槽写入；`model.version` 不变；无撤销项；`modify_element` 判数值级、`topo_epoch` 不前进；下一 tick 电压/电流变化 |
+| `IT-OPS-001` | `SetState` 断路器分/合 | 状态槽写入；`model.version` +1、发只含该元件 `Update` 的 `WorldDelta`、`Binding.world_version` 同步；无撤销项、表版本不变；`modify_element` 判数值级、`topo_epoch` 不前进；下一 tick 电压/电流变化 |
 | `IT-OPS-002` | 隔离开关分/合、带负荷拉开 | 同断路器；不模拟电弧；无结构错误；电流按新拓扑 |
 | `IT-OPS-003` | 接地开关在带电导体上合闸 | 合闸成功；出现大电流/电压异常与告警；不 `CoreInvalid`、不 panic |
 | `IT-OPS-004` | 发电机状态槽：机械功率、励磁、投退 | 频率/电压按物理响应；退出后不出力；不检查同期；无撤销项 |
@@ -970,7 +975,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-OPS-007` | `SetState` 非法：槽不存在、类型错、值越界、对象角色不符、未知对象 | 逐条 `Ack` 失败（含索引与错误码）；前面合法操作保留 |
 | `IT-OPS-008` | 开关状态变化后的隐式欧拉窗口 | `DebugSummary` 显示随后 0.5 s（5 刻）为 `ImplicitEuler`，之后回梯形法；无操作时不请求 |
 | `IT-OPS-009` | 任意分合组合（2^N 组合，N ≤ 4） | 全部可执行；无结构错误；无非有限值；电流/电压符合网络方程 |
-| `IT-OPS-010` | `SetSpeed`：0、1、10、60、600、非法值 | 合法集合生效；`SimStatus` 上报；非法拒绝；0 与暂停语义固定并测试 |
+| `IT-OPS-010` | `SetSpeed`：0、1、10、60、600、非法值 | 合法集合生效；`SimStatus` 上报；非法拒绝；`speed = 0` 不推进且不改 `paused`（与 `SetPaused(true)` 区分） |
 | `IT-OPS-011` | `SetPaused`：暂停/恢复/重复暂停 | `sim_time` 冻结；编辑/开关/参数/存档照常；恢复从当前状态继续；`SimStatus` 正确 |
 | `IT-OPS-012` | `SetLoadLevel`：0.5、1.0、2.0、越界 | 全部负荷请求功率按全局比例缩放；下一批注入刷新生效；越界拒绝 |
 | `IT-OPS-013` | 1×/10×/60×/600× 各跑 1 s 墙钟 | 低流速达到标称；高流速受预算限制时 `sim_time` 增量 ≈ `achieved_speed` × 墙钟且不超过标称；`achieved_speed` 与实际一致；单 tick ≤ 512 刻 |
@@ -983,7 +988,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-OPS-020` | 构造 `finish_edits` 被拒（测试内容/结构错误） | `solver = CoreInvalid`；本 tick 0 刻；`advance` 返回 `EditsPending`；存档失败；旧表保留；修复后恢复 |
 | `IT-OPS-021` | `CoreInvalid` 期间继续编辑并修复 | 模型与 core 保留编辑；下一次成功提交重建表并清状态；`Snapshot` 用新表版本 |
 | `IT-OPS-022` | 暂停中批量 `SetState` 20 条 | 全部写入；一次 `Ack`；恢复后一次推进；无撤销项 |
-| `IT-OPS-023` | 同一状态重复设置（no-op） | 不产生数值失效、不请求欧拉窗口、`SimStatus` 不变 |
+| `IT-OPS-023` | 同一状态重复设置（no-op） | 不产生数值失效、不请求欧拉窗口、`SimStatus` 不变、`model.version` 不变、不发 `WorldDelta` |
 | `IT-OPS-024` | 运行操作与编辑同 tick 到达 | 按消息顺序：先应用的先提交；同一 tick 先提交编辑再推进；结果确定 |
 | `IT-OPS-025` | 大 `dt`（标签页恢复 10 s） | 按流速补刻但受 512 刻上限；不会一次跑到 `sim_time` 爆炸；`achieved_speed` 下降并上报 |
 | `IT-OPS-026` | `dt = 0` / 负 `dt` | 不推进或按 0 处理；不 panic；不影响后续 |
@@ -1020,7 +1025,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-BIND-005` | `Binding.world_version` | 与 `WorldModel.version` 一致（失败批也更新） |
 | `IT-BIND-006` | 篡改绑定表逐字段 | `NodeId`/`ElementId` 越界、空槽、类型错、单位缺失/重复、组键错、成员数错、模式错、`world_version` 错 → 读档整体失败 |
 | `IT-BIND-007` | `compact` | 空洞比例 > 1/4、暂停、无待提交编辑时触发；`Remap` 重写全部句柄（含 `earth`/`ground`）；校验通过；状态逐位保留 |
-| `IT-BIND-008` | 空洞比例不足时 `compact` | 不触发（或触发但无副作用，固定一种）；不改变语义 |
+| `IT-BIND-008` | 空洞比例不足时 `compact` | 不触发；不改变语义 |
 | `IT-BIND-009` | 元件重建后线路组端子重连 | 只改 core 网表，不改 `Binding` 的 `PartKey`；校验通过 |
 | `IT-BIND-010` | core 句柄复用风险 | 重建后该单位映射整片重写；其他单位不动；诊断里的旧句柄经反查表映射到游戏对象或只保留文本 |
 | `IT-BIND-011` | 绑定表与内存 `Assembly` 一致 | `DebugSummary.assembly` 与 `Binding` 逐项相同（单位、节点、部件、地、接地网） |
@@ -1033,8 +1038,8 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-GEO-001` | 线路端点：两端取 `Pin.map` | 折线首末点等于两个引脚锚点；与手算一致 |
 | `IT-GEO-002` | 抽头端点的退化规则 | 端点取所属元件占地中心、高度 0；长度非负；不拒绝 |
 | `IT-GEO-003` | `route_point`：塔位 + 未旋转挂点偏移 + 放置旋转 | 90/180/270 与手算一致；与 render 预览一致 |
-| `IT-GEO-004` | 线路骨架：`Waypoint` 坐标 + `Tower` 只取塔编号 | 同一线路换 `route_port` 骨架不变；组骨架长度不变 |
-| `IT-GEO-005` | 组骨架长度：两端元件占地中心 + 全部 `Waypoint` + 全部塔位中心 | 与成员挂点折线长度只差挂点偏移量级；`length_km` 非负 |
+| `IT-GEO-004` | 识别骨架：`Waypoint` 坐标 + `Tower` 只取塔编号（不含塔位与挂点） | 同一线路换 `route_port` 或挪塔时识别骨架不变；组长度折线随之变化 |
+| `IT-GEO-005` | 组长度折线：两端元件占地中心 + 全部 `Waypoint` + 全部塔位中心 | 与成员挂点折线长度只差挂点偏移量级；`length_km` 非负 |
 | `IT-GEO-006` | 弧垂与挂点高度 | 弧垂/挂点高度不参与电气长度；`length_km` 是二维折线长度；组长度用同一规则 |
 
 ### 显示表与快照 `IT-SCENE`
@@ -1087,7 +1092,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 
 | ID | 场景 | 期望 |
 |:--|:--|:--|
-| `IT-PROTO-001` | main→render 全部消息各一条 | 编码→解码→再编码逐字节一致；字段值保留 |
+| `IT-PROTO-001` | main→render 全部消息各一条 | 编码→解码→再编码逐字节一致；字段顺序与 main 文档「消息字段」一致；字段值保留 |
 | `IT-PROTO-002` | render→main 全部消息各一条 | 同上 |
 | `IT-PROTO-003` | 字符串/列表/枚举/可选值边界 | 空串/最长串、0 项/超大 count、未知 tag、`None`/`Some` 正确 |
 | `IT-PROTO-004` | 浮点：`-0.0`、极值、NaN、Inf | 编码侧拒绝 NaN/Inf（debug 断言、release 返回错误）；解码侧 NaN 按 0 + 协议警告；不 panic |
@@ -1100,7 +1105,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-PROTO-011` | 表/快照顺序：表先于快照、快照先到、表丢失 | 第一种正常；第二种丢弃；第三种请求重同步 |
 | `IT-PROTO-012` | `WorldFull` 重同步 | 镜像整体替换；选择/派生缓存按新编号校验；地形缓存种子不变时复用 |
 | `IT-PROTO-013` | 未知 `ProtoId`/`MetricId`/`TileId`/`ObjKind` | 整条对象/消息拒绝；不猜测、不默认 0 |
-| `IT-PROTO-014` | `Ack` 对账 | 每个 `Cmd`/`Ops` 一个 `Ack`；`req` 匹配；超时未到按同步错误处理 |
+| `IT-PROTO-014` | `Ack` 对账 | 每条 `Cmd`/`Ops` 恰好一个 `Ack`；`Ack.req` 等于该消息的 `req`，`cmd_index` 是批内 `ops` 下标；超时未到按同步错误处理 |
 | `IT-PROTO-015` | `ObjRef` 种类不符 | 错误码；不应用到错误竞技场 |
 | `IT-PROTO-016` | `RegistryMeta` 表现子集 | 用 render 类型解码；无 `content` feature；含 schema/content、符号/地块类型/`MapSpec`/`MapPreset` 列表/挂点描述，不含 `StartupScene`；同一注册表重复编码字节相同 |
 | `IT-PROTO-017` | 随机字节 fuzz 10 000 例 | 解码不 panic；错误有界；内存不爆炸 |
@@ -1133,7 +1138,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-SAVE-018` | `core_state` 损坏 | `World::restore` 失败；整档拒绝；主菜单不动 |
 | `IT-SAVE-019` | 槽位：`save.0`..`save.7`、`save.auto` | 8 个手动 + 自动；键名合法；互相不覆盖；删除/覆盖正确 |
 | `IT-SAVE-020` | `ListSaves` | 按槽号/键字节序升序；过滤前缀；只含存档不含设置；带大小；主菜单与游戏中都可用 |
-| `IT-SAVE-021` | `DeleteSave` 存在/不存在 | 存在删除并回执；不存在成功或明确错误（固定）；列表更新 |
+| `IT-SAVE-021` | `DeleteSave` 存在/不存在 | 存在删除并回执；不存在按成功处理（幂等）；列表更新 |
 | `IT-SAVE-022` | 主菜单读不存在的槽 | 明确错误；主菜单与注册表不动，不产生会话 |
 | `IT-SAVE-023` | 自动存档：5 分钟墙钟 | 只在 `Playing`；到点且无待提交编辑、非 `CoreInvalid` 时写 `save.auto`；失败只记日志、不打断；不改变绑定槽 |
 | `IT-SAVE-024` | 自动存档跳过条件 | 有待提交编辑/`CoreInvalid`/在 `Menu` 时不写；下一次满足条件再写 |
@@ -1149,7 +1154,7 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-STOR-001` | 每个被接受的请求恰好一个完成事件 | 无重复、无丢失；`OpId` 不复用 |
 | `IT-STOR-002` | 完成不早于提交的下一 tick | 本 tick 提交、下 tick 可见；与真实后端一致 |
 | `IT-STOR-003` | 完成顺序 = 提交顺序 | 跨键、乱序完成的后端下仍 FIFO 交付 |
-| `IT-STOR-004` | 键规则 | `[a-z0-9._-]`、1–63 字节；非法键 `InvalidKey`；`..`/路径分隔符拒绝 |
+| `IT-STOR-004` | 键规则 | `[a-z0-9._-]`、1–63 字节；非法键 `StorageInvalidKey`（lib 的 `InvalidKey`）；`..`/路径分隔符拒绝 |
 | `IT-STOR-005` | 单键进程内原子 | 读只看到旧值或新值；不读半写 |
 | `IT-STOR-006` | `list` 排序 | 字节序升序；原生与 web 一致；忽略临时文件 |
 | `IT-STOR-007` | 存储不可用时启动 | 不阻止启动；进入主菜单；`ListSaves`/`Load` 以 `Unavailable` 完成，`NewWorld` 仍可玩；退出存档失败仍回主菜单 |
@@ -1163,14 +1168,14 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 |:--|:--|:--|
 | `IT-PERF-001` | `scale(3000 元件, 2000 负荷)` 建世界 + 1× 运行 60 s | 单 tick ≤ 8 ms（p99，release，参考机）；仿真子预算 ≤ 6 ms |
 | `IT-PERF-002` | 600× 高流速 | 预算内尽量推进；`achieved_speed` 如实；快照仍 10 Hz |
-| `IT-PERF-003` | 50000 行表 + 快照 | 建表/编码在预算内；每帧无堆增长（release 分配计数） |
+| `IT-PERF-003` | 50000 行表 + 快照 | 建表/编码在预算内；每帧无堆增长（release，独立进程 + 全局分配计数，`--test-threads=1`） |
 | `IT-PERF-004` | 大世界存档/读档 | 数 MB；时间记录；往返字节相同 |
 | `IT-PERF-005` | 10000 次放置/删除循环 | 竞技场占用回到基线；`next_obj` 单调；无内存增长趋势 |
 | `IT-PERF-006` | 计划缓存 | 条目数 = 不同 `(ProtoId, dims)` 组合；不随实例增长；哈希变化清空 |
 | `IT-PERF-007` | 256 次/ tick 注入刷新 | 2000 个脏负荷在 8 tick 内全部刷新；无饥饿；顺序按元件/原语轮转 |
 | `IT-PERF-008` | `compact` | 空洞 > 1/4、暂停、无待提交时触发；`Remap` 全量重写；语义不变 |
 | `IT-PERF-009` | 64 相 × 128 端口 × 64 挂点原型 | 计划展开与装配近线性；无预分配巨表；时间上限防二次方 |
-| `IT-PERF-010` | 单 tick 10 000 条消息 | 有界队列处理；不丢关键消息；超预算时消息处理不完留到下 tick（不 panic） |
+| `IT-PERF-010` | 单 tick 10 000 条消息 | 全部拷入 `link.inbox`；按预算消费，剩余顺延到下一 tick；`Cmd`/`Ops` 批不拆分；除 `TerrainRequest` 外不丢、不乱序；不 panic（`INV-PROTO-12`） |
 | `IT-PERF-011` | 1000 个地形块请求 | 每 tick 有界；缓存复用；不阻塞仿真推进 |
 | `IT-PERF-012` | 长时间运行 1 h 仿真 | 历史/告警/日志/统计有界；无累积泄漏；确定性不漂移 |
 
@@ -1181,15 +1186,15 @@ pub enum Corrupt { FlipByte(usize), Truncate(usize), Append(&'static [u8]),
 | `IT-ROBUST-001` | 每条命令用 `i32::MIN/MAX` 坐标、`u64::MAX` 编号、`u16::MAX` 索引、空字符串、1 MB 字符串 | 拒绝或按规则处理；不 panic；不越界 |
 | `IT-ROBUST-002` | NaN/Inf 出现在参数/状态/坐标/路由 | 拒绝该条；错误码；不污染模型 |
 | `IT-ROBUST-003` | 空列表/空批命令/空 `route`/空 `members`/空 `new_world` 字段 | 按规则拒绝或空操作；不 panic；`Ack` 正常 |
-| `IT-ROBUST-004` | 10 000 条消息一次性灌入 | 有界处理；不 OOM；会话状态不乱 |
-| `IT-ROBUST-005` | 重复/乱序/回绕的请求号与序号 | 明确规则；不串批、不把结果给错请求 |
+| `IT-ROBUST-004` | 10 000 条消息一次性灌入 | 进 `link.inbox` 后跨多个 tick 消费；不丢失、不乱序；不 OOM；会话状态不乱（`INV-PROTO-12`） |
+| `IT-ROBUST-005` | 重复/乱序/回绕的请求号与序号 | 请求号 `u32::MAX` 后回绕到 1（不回到 0）；重复/乱序以 `BadRequest` 拒绝或按规则忽略；不串批、不把结果给错请求 |
 | `IT-ROBUST-006` | 未知错误码/新增枚举变体的解码 | 拒绝并计协议错误；不 panic |
-| `IT-ROBUST-007` | 空世界/空注册表子集/无场景预设 | 启动校验拒绝或安全空世界（固定一种）；不崩溃 |
+| `IT-ROBUST-007` | 空世界/空注册表子集/无场景预设 | 空内容合法：可进入 `Menu`；没有 `MapPreset` 时 `NewWorld` 以 `UnknownMapPreset` 拒绝、`Load` 仍可用；不崩溃 |
 | `IT-ROBUST-008` | 32 位/wasm 指针与 `usize` 假设 | `cargo build --target wasm32-unknown-unknown` 通过；无平台类型泄漏 |
-| `IT-ROBUST-009` | 所有错误路径 | 错误码稳定；本地化键存在；无 unwrap/expect 触发 panic |
+| `IT-ROBUST-009` | 所有错误路径 | 每个失败结果都是「错误码」表里的 `ErrorCode`；文本键 `err.*` 存在；无 unwrap/expect 触发 panic |
 | `IT-ROBUST-010`（长跑） | fuzz 随机命令序列 4096 seed × 1000 步 | oracle 每步通过；失败可收缩；无 panic |
 | `IT-ROBUST-011` | 极端 `dt` 序列（0、1e-9、10、负）交替 | 时间记账不溢出；`sim_time` 单调；不 panic |
-| `IT-ROBUST-012` | 对象编号回绕（构造 `u64::MAX` 附近） | 按 main 规则饱和/拒绝；不重复发号；文档记录 |
+| `IT-ROBUST-012` | 对象编号回绕（`next_obj` 构造到 `u64::MAX` 附近） | 新对象创建以 `IdExhausted` 拒绝；不回绕、不复用；已存在对象仍可编辑/撤销/存档 |
 
 ### 随机编辑序列 `IT-RAND`
 
@@ -1251,7 +1256,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 - 两组各 n=3，不合并为 6；
 - 两组的 `route` 都引用同一塔的不同挂点；
-- 移动/旋转塔后两条线路长度都更新；旋转不改变骨架与组，移动后按骨架重识别；
+- 移动/旋转塔后两条线路长度都更新；识别键（`route_key`）不含塔位，所以移动/旋转都不拆组、不并组，只有组长度折线 $\ell$ 与矩阵变化；
 - 删除塔后两组都摘除该路由节点、长度重算，组键/成员按新骨架重新识别；撤销恢复。
 
 ### `E2E-004` 内容扩展（零引擎改动）
@@ -1292,7 +1297,7 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 | 放置地图物 | `Place`（`Role::Prop`，只有 `map`） | `IT-PLACE-010` |
 | 移动/旋转元件（单线图） | `MoveDiagram` | `IT-MOVE-001/002/009` |
 | 移动/旋转元件（地图） | `MoveMap` | `IT-MOVE-003/004/005/006`、`IT-MAP-011/012` |
-| 拖动端子位置 | 协议缺口（`Pin.frame`），若支持则 `MoveDiagram` | `IT-WIRE-017` |
+| 拖动端子位置 | 首版不支持：`Pin.frame` 随 `MoveDiagram`/旋转按原型端口布局重算 | `IT-WIRE-017` |
 | 铺地 | `SetMapEdit` | `IT-MAP-004..008` |
 | 拆房 / 删装饰 | `Remove` | `IT-MOVE-001..` |
 | 画单导线线路（地图或单线图） | `DrawLine`（`a`/`b` 是引脚） | `IT-LINE-001..008`、`IT-WIRE-020` |
@@ -1327,10 +1332,10 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 
 | 游戏操作 | 命令/消息 | 用例组 |
 |:--|:--|:--|
-| 主菜单新世界（场景预设/负荷/时刻） | `SessionCmd::NewWorld` | `IT-SESS-004/005/006`、`E2E-006` |
+| 主菜单新世界（场景预设/负荷/时刻） | `SessionCmd::NewWorld` → `Loading` | `IT-SESS-004/005/006/019`、`E2E-006` |
 | 主菜单打开存档 | `StorageCmd::Load` | `IT-SESS-004/007/021`、`IT-SAVE-001..018` |
 | 退出到主菜单（保存并销毁会话） | `SessionCmd::BackToMenu` | `IT-SESS-007/023`、`IT-SAVE-031/032/033` |
-| 退出游戏 | `SessionCmd::Quit` / `Exit` | `IT-SESS-008/017` |
+| 退出游戏 | `SessionCmd::Quit` | `IT-SESS-008/017` |
 | 主菜单内容刷新 | `RegistryMeta` 重发 | `IT-SESS-020/021`、`IT-REG-021/022` |
 | 视口移动取地形 | `TerrainRequest` → `Terrain` | `IT-MAP-001..003`、`IT-PERF-011` |
 | 打开统计面板 | `RequestHistory` → `History` | `IT-ALARM-014` |
@@ -1338,11 +1343,47 @@ E2E 用例全部跑在 `Harness` 上，并复用「通用后置模板 `POST`」�
 | UI 设置保存 | `SaveUi` / `LoadSettings` | `IT-SAVE-025/026` |
 | 序号跳变/版本不符 | `RequestResync` | `IT-SESS-013/014`、`IT-PROTO-012` |
 | 首次帧 | `Ready` | `IT-SESS-001/002` |
-| 长操作进度 | `Busy` | `IT-SESS-019` |
+| 长操作进度 | `Busy`（`SessionState::Loading` 中） | `IT-SESS-019` |
+
+### 消息覆盖
+
+每条消息至少被下列用例之一覆盖（编解码往返统一由 `IT-PROTO-001/002` 覆盖，这里只列语义用例）：
+
+| 消息 | 方向 | 覆盖用例 |
+|:--|:--|:--|
+| `Welcome` | main→render | `IT-SESS-001/003`、`IT-PROTO-001` |
+| `RegistryMeta` | main→render | `IT-SESS-001/020/021`、`IT-REG-013`、`IT-PROTO-016/021` |
+| `SessionState` | main→render | `IT-SESS-002/011/012/019`、`INV-PROTO-06` |
+| `WorldFull` | main→render | `IT-SESS-004/013`、`IT-PROTO-012` |
+| `WorldDelta` | main→render | `IT-PLACE-017`、`IT-OPS-001`、`IT-PROTO-008/009/010` |
+| `Table` | main→render | `IT-SCENE-003/006/008`、`IT-PROTO-010/011` |
+| `Snapshot` | main→render | `IT-SCENE-002/003/017`、`IT-PROTO-011` |
+| `SimStatus` | main→render | `IT-OPS-010/013/018`、`IT-SESS-011` |
+| `Terrain` | main→render | `IT-MAP-001/002/003/004` |
+| `Diag` | main→render | `IT-ALARM-009/010`、`IT-OPS-020` |
+| `Alarms` | main→render | `IT-ALARM-007/012/017` |
+| `Stats` | main→render | `IT-ALARM-013`、`IT-PERF-001` |
+| `History` | main→render | `IT-ALARM-014` |
+| `Log` | main→render | `IT-ALARM-012` |
+| `Objectives` | main→render | `IT-ALARM-015` |
+| `Storage` | main→render | `IT-SAVE-001..033`、`IT-STOR-001..008` |
+| `RestoreUi` | main→render | `IT-SAVE-002/012`、`IT-SESS-004` |
+| `Busy` | main→render | `IT-SESS-019` |
+| `Ack` | main→render | `IT-PROTO-014`、`IT-PLACE-017`、`NEG-01..14` |
+| `Fatal` | main→render | `IT-SESS-009/010`、`IT-PROTO-020` |
+| `Ready` | render→main | `IT-SESS-001/002/003` |
+| `SessionCmd` | render→main | `IT-SESS-004/005/006/007/008/012` |
+| `Cmd` | render→main | `IT-PROTO-002/014`、`IT-PLACE-001` |
+| `Ops` | render→main | `IT-PROTO-002/014`、`IT-OPS-001/022` |
+| `TerrainRequest` | render→main | `IT-MAP-001/002/003` |
+| `RequestHistory` | render→main | `IT-ALARM-014` |
+| `StorageCmd` | render→main | `IT-SAVE-019/020/021/022/025/026` |
+| `SaveUi` | render→main | `IT-SAVE-025/026` |
+| `RequestResync` | render→main | `IT-SESS-013/014` |
 
 ### 覆盖检查规则
 
-CI 跑 `IT-BND-008`：解析本文表格中所有 `IT-*` 编号，与测试二进制里的测试函数名集合双向比对；缺函数或函数无编号即失败。新增 `CmdOp`/`RuntimeOp`/消息变体时，必须同时在本矩阵与用例表中加行，否则评审不通过。已从协议删除的命令（`MoveSite`/`SetSiteFrame`/`SetSiteLayout`/`SetSubBox`/`RemoveSubBox`/`AddWire`/`RemoveWire`/`SetLineAttach`）不得在本文与源码里出现，一并纳入 `IT-BND-003` 的源码 grep 门禁。
+CI 跑 `IT-BND-008`：解析本文表格中所有 `IT-*` 编号，与测试二进制里的测试函数名集合双向比对；缺函数或函数无编号即失败。新增 `CmdOp`/`RuntimeOp`/消息变体时，必须同时在本矩阵、「消息覆盖」与用例表中加行，否则评审不通过。已从协议删除的命令（`MoveSite`/`SetSiteFrame`/`SetSiteLayout`/`SetSubBox`/`RemoveSubBox`/`AddWire`/`RemoveWire`/`SetLineAttach`）不得在本文与源码里出现，一并纳入 `IT-BND-003` 的源码 grep 门禁。
 
 ## 执行策略、目录与 CI
 
@@ -1551,15 +1592,14 @@ pub struct StorageTraceEntry {
 | `Game::replace_content_source(Box<dyn ContentSource>)` | 仅测试；`Menu` 立即替换并让下一个 tick 触发 stamp 检查与可能的 `RegistryMeta` 重发；`Playing` 只入队，`BackToMenu` 后应用 | `IT-SESS-020/021`、`IT-REG-021` |
 | `GameSession::apply_cmd_batch(&[CmdOp]) -> EditReportView` | 仅测试；与 `step` 共用同一命令应用函数（校验、写模型、墓碑、标脏、增量、`finish_edits`），不另写一套 | `Sim::apply` |
 | `GameSession::advance_sim(sim_secs) -> SimSummary` | 仅测试；与 tick 内推进共用同一函数，不读墙钟、不改流速与暂停 | `Sim::advance` |
-| `Game::debug_summary() -> DebugSummary` | 仅测试；模式、注册表 stamp、跨会话编号高水位、模型版本、`next_obj`、各竞技场占用、`topo_epoch`、求解器状态、仿真时间/流速/实际流速、表版本、绑定版本、计划缓存条目数、每 tick 计数 | oracle 与 `POST` |
+| `Game::debug_summary() -> DebugSummary` | 仅测试；模式、注册表 stamp、跨会话编号高水位、模型版本、`next_obj`、各竞技场占用、`topo_epoch`、求解器状态、仿真时间/流速/实际流速、表版本、绑定版本、计划缓存条目数、撤销栈深度与内存占用、告警条数、历史样本数、每 tick 计数 | oracle 与 `POST` |
 | `GameSession::binding_report() -> BindingReport` | 仅测试；拥有所有权的诊断：单位、节点、部件与端子、地/接地网、所有权与绑定校验结果（仅 `Playing`） | `IT-BIND-*` |
 | `GameSession::assembly_summary() -> AssemblySummary` | 仅测试；网络键→节点、部件→句柄、组键/成员/长度/模式 | `IT-ASM-*`、`IT-BIND-*` |
 | `GameSession::rebuild_and_compare() -> AssemblyEquivalence` | 仅测试；整体重装 vs 当前增量，返回差异列表（需要会话里的注册表） | `IT-ASM-008` |
-| `GameSession::model() -> &WorldModel` / `GameSession::core() -> &core::World` | 仅测试；原始借用，只用于 `assemble_only`、等价检查与 core 状态断言；字段布局不是产品契约 | `IT-DET-004/005`、`IT-ASM-010` |
+| `GameSession::model() -> &WorldModel` / `GameSession::core() -> &core::World` | 仅测试；原始借用，只用于整体装配对照、等价检查与 core 状态断言；字段布局不是产品契约 | `IT-DET-004/005`、`IT-ASM-010` |
 | `GameSession::force_solver_failure(bool)` | 仅测试；让下一次推进失败一次，诊断来自 core（见下「一次性注入的语义」） | `IT-OPS-018..021` |
 | `GameSession::set_solver_config(SolverConfigPatch)` | 仅测试；patch 经 `World::set_config` 作用于当前会话 core 的运行时可调项，构造期字段不在 patch 里，产品路径不改配置 | `IT-OPS-*` |
 | `GameSession::set_pending_edit(bool)` / `GameSession::force_core_invalid(bool)` | 仅测试；一次性注入，构造 core「编辑中」与「提交被拒」（见下） | `IT-SAVE-006/007`、`IT-OPS-020` |
-| `assemble_only(model, registry)` | 纯函数整体装配（若 `assemble` 已公开则不需要钩子） | `IT-DET-004/005` |
 | `Game::set_next_obj(base)` | 仅测试；设置 `Game.ids` 的起点，只在 `Boot`/`Menu` 合法 | `IT-DET-002` |
 
 约束：
@@ -1597,7 +1637,7 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 
 绑定表与装配等价（`INV-ASM-*`、`IT-BIND-*`）不走 getter：它们看的是 core 句柄与增量对照，用 `testkit` 的 `binding_report`/`assembly_summary`/`rebuild_and_compare`；这些报告是拥有所有权的快照，不暴露 `&Binding`，避免把 core 句柄命名空间带进产品 API。
 
-同一语义只在一个层次断言：能在协议消息里看到的（对象集合、`version`、表与快照）用 `Mirror` 断言，`GameWorld` 只读视图用于协议看不到的部分（引用闭合、组识别、线路组骨架、运行状态）；`debug_summary` 只补计数与版本号，不复制模型内容。
+同一语义只在一个层次断言：能在协议消息里看到的（对象集合、`version`、表与快照）用 `Mirror` 断言，`GameWorld` 只读视图用于协议看不到的部分（引用闭合、组识别、识别骨架、运行状态）；`debug_summary` 只补计数与版本号，不复制模型内容。
 
 ### `ccineud-common`
 
@@ -1631,24 +1671,17 @@ getter 的签名与语义只在 main 文档里维护；这里只记「哪一组 
 | **M5 会话与协议** | `Game`、`GameMode`/`GameSession` 生命周期、消息全量 | `IT-SESS`、`E2E-001..007`、重同步、主菜单内容刷新 | 验收链路全绿；主菜单无世界；退出保存并销毁会话；重同步一致 |
 | **M6 规模与长跑** | M1–M5 | `IT-PERF/ROBUST/RAND`、CI 分阶段、golden 回归 | 预算达标；4096 seed 长跑；1 h 无泄漏 |
 
-每个里程碑结束时把新增的「文档没写死、实现定下来」的取舍补进 `progress.md`，并把本文件里标记「固定一种并记录」的语义（如 `MakeBundle` 替换语义、`SetGroup` 对非元件成员的处理、`SetParams` 作用于线路、抽头自连）收口到 main 文档。
+每个里程碑结束时把实现中新增的取舍补进 `progress.md`；本文不再保留「固定一种」的待定语义——原先待定的 `Pin.frame` 拖动、`SetParams` 作用于线路、`MakeBundle` 替换、空分组、撤销粒度、`speed = 0`、`ObjId` 回绕、`compact` 触发条件等都已写进 main 文档。
 
 ## 开放问题与风险
+
+已在正文收口的条目（原 `OPEN-03/04/05/06/07/10/11/12`）从下表移除：`Pin.frame` 不可单独拖动、`SetParams` 只接受元件、`MakeBundle` 整体替换、撤销粒度按命令、自动存档用虚拟时钟快进、`n=6` 并组、`speed = 0` 语义、告警 id 复用都已在 main 文档与本文用例里写定。
 
 | 编号 | 问题 | 影响 | 建议 |
 |:--|:--|:--|:--|
 | `OPEN-01` | `Headless` 的时钟、存储字节访问、定向故障与完成顺序接口已有文档（`ccineud-lib.md`「空后端」），但 lib 尚未实现 | 时间/存档用例无法确定性地跑 | 按「对其它 crate 的测试钩子要求」的 lib 小节实现（P0） |
-| `OPEN-02` | `main` 尚无 `Game`/`GameMode` 组合根、`ContentSource`/`GameEnv` 与 `GameSession` 生命周期 | L2 无法启动，L1 无会话可驱动 | M0 先实现 `Game::new/with_env` + 启动→主菜单；M1 实现 `GameSession`；M5 完成退出/读档保存语义 |
-| `OPEN-03` | `Pin.frame` 拖动没有对应 `CmdOp` | 端子位置无法编辑 | 在 main 文档补命令或明确不可拖动；本文按 `IT-WIRE-017` 标记缺口 |
-| `OPEN-04` | `SetParams` 是否接受线路、是否允许改 `dims` | 用例二义 | 在 main 文档固定；本文按「拒绝、用 `SetLineParams`」写，若改变需同步 |
-| `OPEN-05` | `MakeBundle` 对「成员已在别的分组」的替换语义 | 用例二义 | 在 main 文档固定；本文按「整体替换/移出旧组」写 |
-| `OPEN-06` | `Undo/Redo` 的粒度是一条命令还是一批 | 撤销栈用例 | 按 main 文档「每条命令记墓碑」写；若改成批级需同步 |
-| `OPEN-07` | 自动存档 5 分钟是墙钟，测试需要虚拟时钟快进 | 用例无法在真实时间等待 | 依赖 `OPEN-01`；或注入「自动存档计时器」测试钩子 |
-| `OPEN-08` | ~~`core` 的 `World::restore`、`set_scheme_window` 未实现~~ | M4/欧拉窗口用例阻塞 | 已解决：`ccineud-core` 已提供两者，见上「`ccineud-core`」小节 |
+| `OPEN-02` | `main` 尚无 `Game`/`GameMode` 组合根、`ContentSource`/`GameEnv` 与 `GameSession` 生命周期（含 `Loading`） | L2 无法启动，L1 无会话可驱动 | M0 先实现 `Game::new/with_env` + 启动→主菜单；M1 实现 `GameSession` 与 `Loading`；M5 完成退出/读档保存语义 |
 | `OPEN-09` | 大世界性能阈值依机器而异 | CI 不稳定 | 只断言预算与相对退化；绝对数值记录不门禁 |
-| `OPEN-10` | `n=6` 双回共塔是否真的并成一组 | 语义分歧 | 以 main 文档「两端元件相同即同组」为准；若不希望，需在文档改识别键 |
-| `OPEN-11` | `speed = 0` 与暂停的关系 | 用例二义 | 在 main 文档固定；本文两种都测并标记 |
-| `OPEN-12` | 告警再次出现时 id 是否复用 | 去重用例 | main 文档已定 `hash(code, subjects)`；本文按同 id 写 |
 
 ## 附：harness 关键接口汇总
 
@@ -1701,8 +1734,8 @@ impl Harness {
     pub fn new(fixture: Fixture) -> Harness;
     pub fn new_with_id_base(fixture: Fixture, id_base: u64) -> Harness;  // 测试用编号起点
     pub fn boot(&mut self) -> BootInfo;                    // Welcome / RegistryMeta / Menu；无世界
-    pub fn new_world(&mut self, spec: &NewWorldSpec);      // Menu → Playing
-    pub fn load(&mut self, slot: SaveSlot) -> LoadResultView; // Menu → Playing
+    pub fn new_world(&mut self, spec: &NewWorldSpec);      // Menu → Loading → Playing（内部 tick 到 Playing，Busy 收进 Trace）
+    pub fn load(&mut self, slot: SaveSlot) -> LoadResultView; // Menu → Loading → Playing（失败回 Menu）
     pub fn leave_game(&mut self) -> SaveResultView;        // Playing → Menu（退出存档 + 销毁会话）
     pub fn cmd(&mut self, cmds: &[CmdOp]) -> AckView;
     pub fn ops(&mut self, ops: &[RuntimeOp]) -> AckView;
