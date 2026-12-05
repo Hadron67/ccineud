@@ -263,6 +263,9 @@ pub struct EditCtx<'a> {
     /// Objects created by the operation currently running. Kept on the context
     /// so a partially applied command (paste) still records what it created.
     created: Vec<ObjId>,
+    /// One-shot commit injections (testkit only).
+    #[cfg(feature = "testkit")]
+    pub overrides: &'a mut crate::testkit::TestOverrides,
 }
 
 impl EditCtx<'_> {
@@ -286,6 +289,7 @@ impl EditCtx<'_> {
             error,
             ..EditOutcome::default()
         };
+        let (skip_commit, reject_commit) = self.take_overrides();
         if batch.assembly_dirty || !batch.rebuild.is_empty() {
             let elements: Vec<Id<Element>> = batch.elements().into_iter().collect();
             let result = assemble::rebuild_dirty(
@@ -295,14 +299,21 @@ impl EditCtx<'_> {
                 self.assembly,
                 &elements,
             );
-            let committed = match result {
-                Ok(()) => self.core.finish_edits().is_ok(),
-                Err(AssembleError::Core(_)) | Err(AssembleError::Code(ErrorCode::CORE_INVALID)) => {
-                    false
+            let committed = if reject_commit {
+                false
+            } else if skip_commit {
+                // The model and the netlist are edited; the commit stays
+                // pending, so `export_state` reports `EditsPending`.
+                result.is_ok()
+            } else {
+                match result {
+                    Ok(()) => self.core.finish_edits().is_ok(),
+                    Err(AssembleError::Core(_))
+                    | Err(AssembleError::Code(ErrorCode::CORE_INVALID))
+                    | Err(AssembleError::Code(_)) => false,
                 }
-                Err(AssembleError::Code(_)) => false,
             };
-            self.finish_commit(batch.changed(), committed, &mut outcome, &batch);
+            self.finish_commit(batch.changed(), committed, skip_commit, &mut outcome, &batch);
         } else if batch.changed() {
             // Object-only changes (rename, group, bundles) still bump the model
             // version, without touching the netlist.
@@ -321,6 +332,7 @@ impl EditCtx<'_> {
         &mut self,
         changed: bool,
         committed: bool,
+        skip_commit: bool,
         outcome: &mut EditOutcome,
         batch: &Batch,
     ) {
@@ -330,7 +342,9 @@ impl EditCtx<'_> {
             outcome.model_changed = true;
         }
         self.assembly.binding.world_version = self.model.version;
-        if committed {
+        if skip_commit {
+            // Pending edits are not a solver failure.
+        } else if committed {
             if matches!(self.run_solver(), SolverState::CoreInvalid) {
                 self.set_solver(SolverState::Ok);
                 outcome.state_changed = true;
@@ -344,6 +358,20 @@ impl EditCtx<'_> {
 
     fn run_solver(&self) -> SolverState {
         self.solver
+    }
+
+    #[cfg(feature = "testkit")]
+    fn take_overrides(&mut self) -> (bool, bool) {
+        let overrides = &mut *self.overrides;
+        let result = (overrides.skip_commit, overrides.reject_commit);
+        overrides.skip_commit = false;
+        overrides.reject_commit = false;
+        result
+    }
+
+    #[cfg(not(feature = "testkit"))]
+    fn take_overrides(&mut self) -> (bool, bool) {
+        (false, false)
     }
 
     fn set_solver(&mut self, state: SolverState) {
@@ -1715,6 +1743,8 @@ impl GameSession {
             clipboard: &mut self.clipboard,
             solver,
             created: Vec::new(),
+            #[cfg(feature = "testkit")]
+            overrides: &mut self.overrides,
         };
         let mut outcome = ctx.apply(ops);
         self.world.run.solver = ctx.solver;

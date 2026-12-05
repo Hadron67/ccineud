@@ -1077,6 +1077,22 @@ impl Game {
         }
     }
 
+    /// Compacts paused documents whose core arenas have too many holes.
+    /// Compaction rewrites only core handles; model ids and messages are
+    /// unaffected.
+    fn maintain_paused_documents(&mut self) {
+        let ids = self.workspace.ids();
+        for doc in ids {
+            let document = match self.workspace.get_mut(doc) {
+                Some(document) => document,
+                None => continue,
+            };
+            if let Some(session) = document.body.session_mut() {
+                session.maybe_compact();
+            }
+        }
+    }
+
     fn finish_loading(&mut self, doc: DocId, world: GameWorld) {
         let registry = match self.registry.as_ref() {
             Some(registry) => registry.clone(),
@@ -1156,6 +1172,7 @@ impl MainHandler for Game {
         }
         self.handle_storage_events(ctx.storage_events);
         self.advance_loading();
+        self.maintain_paused_documents();
         self.flush(ctx.outbox);
         if self.want_exit {
             Flow::Exit

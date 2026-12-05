@@ -25,6 +25,15 @@ use crate::runtime::{AppMode, Game};
 use crate::session::GameSession;
 use crate::workspace::DocBody;
 
+/// One-shot commit injections used by fault-injection tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TestOverrides {
+    /// Skip `finish_edits` (the core world keeps pending edits).
+    pub skip_commit: bool,
+    /// Skip `finish_edits` and report `CoreInvalid`.
+    pub reject_commit: bool,
+}
+
 /// A unit reference.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UnitRef {

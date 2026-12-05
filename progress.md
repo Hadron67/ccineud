@@ -4,6 +4,44 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 5 轮）：M2 收尾
+
+### 提交注入与 `CoreInvalid` / 待提交路径
+
+- `GameSession` 增加 `testkit` 门控的 `TestOverrides { skip_commit, reject_commit }`；`EditCtx` 在批末读取并清除（一次性）：
+  - `force_core_invalid(true)`：本批跳过 `finish_edits` 并把求解器置 `CoreInvalid`；模型与 core 网表都保留编辑，`export_state` 处于 `EditsPending`；`SessionState` 随之下发 `CoreInvalid`。
+  - `set_pending_edit(true)`：本批只写模型与网表、跳过 `finish_edits`；求解器保持 `Ok`，core `state().edits_pending == true`；下一次正常提交一并完成。
+  - 两者都在下一批自动清除；`compact()` 在有待提交编辑时返回 `EditsPending`。
+- 协议测试 `it_ops_020`：拒绝批的 `Ack` 仍成功（编辑本身合法），文档状态 `CoreInvalid`、core 编辑待提交；下一次成功编辑清状态、`Binding` 有效、增量等价。
+- `it_ops_021`：待提交批后 `edits_pending` 为真、`Ok`；下一次提交完成全部编辑。
+
+### 空洞整理（`compact` / `Remap`）
+
+- `assemble::remap(&mut Assembly, &Remap)`：按 `Remap` 重写 `Binding.earth/ground`、每个单位的节点与部件句柄，以及 `Assembly.nodes` 索引。
+- `GameSession::compact()`：有待提交编辑时拒绝；否则 `World::compact()` 后重写装配映射。模型 id 与消息不受影响。
+- `GameSession::maybe_compact()`：暂停、无待提交编辑、节点或元件空洞比例 > 1/4 时整理；`Game::step` 每 tick 对暂停文档调用一次。
+- `it_bind_007`：放 8 删 4 → 暂停 → tick 后节点/元件槽位无空洞、绑定有效、增量等价；第二次整理是空操作；有待提交编辑时 `compact()` 返回 `EditsPending`。
+
+### 绑定负例与重建语义
+
+- `it_bind_006`：逐项篡改并断言报告类别——部件句柄越界（`asm.part`）、重复单位（`bind.unit`）、缺少元件单位（`bind.unit`）、无对应识别结果的线路组单位（`bind.group`）、地球与接地网共用节点（`asm.global`）；节点句柄越界与 `world_version` 不一致由 `it_bind_002` 覆盖。
+- `it_bind_009`：移动端点元件重建元件单位与线路组、重连端子后，线路组的 `PartKey` 不变（`Series`/`CapFrom`/`CapTo` 或 `Resistor(k)`），绑定有效且增量与整体重装等价；移动幅度控制在 `mutual_min_km` 以下以避免模式翻转（翻转时按结构脏重建，`PartKey` 会变，这是预期）。
+- `it_line_032`：1000 组随机参数（`n = 1..=8`、`kx ∈ [0,1)`、`kc` 在正定范围内、随机单位阻抗与长度）验证：
+  - `r_k = max(r0·ℓ, 1e-6)`；
+  - `L = (1-k_x) D_L + k_x√D_L 11ᵀ√D_L`、`C = (1-k_c) D_C − k_c√D_C 11ᵀ√D_C` 逐元素一致（组的 `k` 取成员最小值）；
+  - `L` 对称正定；`C` 对称正定（见下方差异 3 的取值范围）。
+
+### 文档不一致（记录，不改文档）
+
+1. **文档的 `C` 正定性结论只在 `k_c < 1/(n+1)` 时成立**：按文档公式 `C = (1-k_c)D_C − k_c√D_C 11ᵀ√D_C`，特征值为 `(1-k_c)`（正交补）与 `1-k_c-k_c·n`（全 1 方向），所以 `n ≥ 2` 且 `k_c ≥ 1/(n+1)` 时不再是正定矩阵；实现严格按文档公式（内容里 `k_c = 0`，示例与首版内容不受影响），性质测试把 `k_c` 限制在 `[0, 1/(n+1))` 并单独记录。
+2. **`Sim` 的 `advance`/`force_solver_failure`/`set_solver_config` 仍未实现**：属于 M3 仿真轮；本轮只补了提交注入与整理。
+3. **绑定校验的 `world_version` 同步**：拒绝批与状态写入批都同步 `Binding.world_version`（`IT-BIND-005`），待提交批也同步。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 221（另 3 忽略）、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 10（it_asm）+ 3（it_scenario）+ 6（it_bind）+ 1 doctest、`ccineud-util` 11。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
 ## 本轮完成（第 4 轮）
 
 ### 协议修正：`WorldFull` 携带对象编号（`PROTO` 1 → 2）
@@ -208,10 +246,9 @@
 
 ## 下一步（建议顺序）
 
-1. **M2 收尾**：线路组矩阵性质测试（`IT-LINE-032/033`、`IT-ASM-014` 的黄金值）、`finish_edits` 被拒 → `CoreInvalid` 的内容夹具、`compact` 重映射、`IT-BIND-006..010/012`；把 `Sim::advance` 之外的 testkit 报告接全。
-2. **M3 仿真与显示**：`Simulator` 的 10 Hz 推进、`RunState` 时钟/流速/暂停、注入刷新（256 次预算轮转）、显示表与快照（`Table`/`Snapshot` 接入新文件完成与结构提交）、告警/统计/历史、`TerrainCache`（按焦点排队、每 tick 地形预算、卸载迟滞）；`Peer` 与 `Oracle` 随表/快照/告警补齐。
-3. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
-4. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总；`Harness` 的文件操作与 `MemStorage` 适配。
-5. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
+1. **M3 仿真与显示**：`Simulator` 的 10 Hz 推进（`advance` 与 tick 内推进共用）、`RunState` 时钟/流速/暂停与欠账、注入刷新（256 次预算轮转）、显示表与快照（`Table`/`Snapshot` 接入新文件完成与结构提交）、告警/统计/历史、`TerrainCache`（按焦点排队、每 tick 地形预算、卸载迟滞）；`Peer` 与 `Oracle` 随表/快照/告警补齐，`Sim::advance`/`force_solver_failure`/`set_solver_config` 接入。
+2. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账（`IT-BIND-012` 留在这里）；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
+3. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总；`Harness` 的文件操作与 `MemStorage` 适配。
+4. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
 
 每轮完成后更新本文件的「本轮完成」与差异清单，并保持 `cargo test --workspace` 全绿。

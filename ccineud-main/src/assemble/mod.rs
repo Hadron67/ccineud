@@ -181,6 +181,41 @@ impl AssembleError {
     }
 }
 
+/// Rewrites every core handle of the assembly after `World::compact`.
+pub fn remap(assembly: &mut Assembly, remap: &ccineud_core::model::Remap) {
+    let mut nodes = BTreeMap::new();
+    for (key, node) in assembly.nodes.iter() {
+        if let Some(new) = remap.node(node.index()) {
+            nodes.insert(*key, new);
+        }
+    }
+    assembly.nodes = nodes;
+    if let Some(earth) = remap.node(assembly.binding.earth) {
+        assembly.binding.earth = earth.index();
+    }
+    if let Some(ground) = remap.node(assembly.binding.ground) {
+        assembly.binding.ground = ground.index();
+    }
+    for unit in &mut assembly.binding.units {
+        unit.nodes = unit
+            .nodes
+            .iter()
+            .filter_map(|(key, node)| remap.node(node.index()).map(|node| (*key, node)))
+            .collect();
+        unit.parts = unit
+            .parts
+            .iter()
+            .filter_map(|(key, part)| remap.element(part.index()).map(|part| (*key, part)))
+            .collect();
+    }
+}
+
+/// The numeric matrices of a mutual line group, for content property tests.
+#[cfg(feature = "testkit")]
+pub fn group_matrices(group: &LineGroup) -> (Vec<f64>, Mat, Mat) {
+    mutual_matrices(group)
+}
+
 /// Creates the initial assembly in an empty core world.
 pub fn assemble_all(
     model: &WorldModel,
