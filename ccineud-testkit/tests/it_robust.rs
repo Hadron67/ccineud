@@ -185,3 +185,102 @@ fn it_robust_012_object_id_exhaustion_is_reported_and_does_not_wrap() {
         "a failed load must not leave a document behind"
     );
 }
+
+// ---------------------------------------------------------------------------
+// IT-ROBUST-006/009: malformed frames and error-code text keys
+// ---------------------------------------------------------------------------
+
+use ccineud_common::codec::Encode;
+
+fn custom_frame(kind: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    (payload.len() as u32).encode(&mut bytes);
+    kind.encode(&mut bytes);
+    0u16.encode(&mut bytes);
+    seq.encode(&mut bytes);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+#[test]
+fn it_robust_006_unknown_frame_kinds_and_enum_tags_are_dropped() {
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
+    let before = harness.session(doc).world.model.clone();
+
+    // Unknown message kind.
+    harness.push_raw(custom_frame(999, 1, &[]));
+
+    // Known `Cmd` kind with an unknown `CmdOp` tag.
+    let mut payload = Vec::new();
+    doc.encode(&mut payload);
+    1u32.encode(&mut payload); // request id
+    1u32.encode(&mut payload); // one operation
+    200u8.encode(&mut payload); // unknown CmdOp tag
+    harness.push_raw(custom_frame(103, 2, &payload));
+
+    harness.tick();
+    assert_eq!(harness.session(doc).world.model, before);
+    assert!(harness.game().session(doc).is_some());
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_robust_009_error_codes_have_text_keys() {
+    let codes = [
+        ErrorCode::OK,
+        ErrorCode::UNKNOWN_OBJECT,
+        ErrorCode::OBJ_KIND_MISMATCH,
+        ErrorCode::ROLE_MISMATCH,
+        ErrorCode::UNKNOWN_ELEMENT_DEF,
+        ErrorCode::UNKNOWN_PRESET,
+        ErrorCode::UNKNOWN_CONDUCTOR,
+        ErrorCode::UNKNOWN_TILE,
+        ErrorCode::UNKNOWN_METRIC,
+        ErrorCode::UNKNOWN_MAP_PRESET,
+        ErrorCode::FIELD_NOT_SUPPORTED,
+        ErrorCode::CLIPBOARD_EMPTY,
+        ErrorCode::ID_EXHAUSTED,
+        ErrorCode::NAME_INVALID,
+        ErrorCode::PARAM_COUNT,
+        ErrorCode::PARAM_TYPE,
+        ErrorCode::PARAM_RANGE,
+        ErrorCode::PARAM_STEP,
+        ErrorCode::PARAM_NOT_FINITE,
+        ErrorCode::PARAM_VALUE_INVALID,
+        ErrorCode::DIMS_INVALID,
+        ErrorCode::STATE_SLOT_OUT_OF_RANGE,
+        ErrorCode::STATE_TYPE_MISMATCH,
+        ErrorCode::STATE_OUT_OF_RANGE,
+        ErrorCode::TILE_DENIED,
+        ErrorCode::FOOTPRINT_OVERLAP,
+        ErrorCode::FOOTPRINT_INVALID,
+        ErrorCode::COORDINATE_OUT_OF_RANGE,
+        ErrorCode::PLACEMENT_MISSING,
+        ErrorCode::BAD_REQUEST,
+        ErrorCode::DOCUMENTS_OPEN,
+        ErrorCode::CONTENT_INVALID,
+    ];
+    for code in codes {
+        let key = code.text_key();
+        assert!(!key.is_empty(), "{code:?} has no text key");
+        assert!(
+            key.starts_with("err."),
+            "{code:?} has unexpected text key {key}"
+        );
+    }
+
+    // A real failure path produces a code whose text key is present too.
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::Remove {
+            obj: ccineud_common::proto::ObjId(u64::MAX),
+        }],
+    );
+    let code = ack.error.expect("the removal must fail").code;
+    assert!(code.text_key().starts_with("err."));
+}

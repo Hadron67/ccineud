@@ -248,3 +248,389 @@ fn it_rand_007_long_random_sequences() {
         run_seed(seed, 1000, false);
     }
 }
+
+// ---------------------------------------------------------------------------
+// IT-RAND-003/004/005/008: contraction, undo/redo, runtime ops, fixtures
+// ---------------------------------------------------------------------------
+
+use ccineud_common::proto::RuntimeOp;
+use ccineud_common::registry::{ParamValue, StateValue};
+use ccineud_main::model::WorldModel;
+use ccineud_testkit::Scenario;
+
+fn logical_model(model: &WorldModel) -> String {
+    let mut lines = Vec::new();
+    for (handle, element) in model.elements() {
+        lines.push(format!(
+            "E {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            model.element_id(handle),
+            element.def,
+            element.name,
+            element.placement,
+            element.params,
+            element.states,
+            element.ports
+        ));
+    }
+    for (handle, line) in model.lines() {
+        lines.push(format!(
+            "L {:?} {:?} {:?} {:?} {:?} {:?}",
+            model.line_id(handle),
+            line.def,
+            line.a,
+            line.b,
+            line.route,
+            line.length_km.to_bits()
+        ));
+    }
+    for (handle, prop) in model.props() {
+        lines.push(format!(
+            "P {:?} {:?} {:?} {:?}",
+            model.prop_id(handle),
+            prop.def,
+            prop.placement,
+            prop.params
+        ));
+    }
+    for (handle, bundle) in model.bundles() {
+        lines.push(format!(
+            "B {:?} {:?} {:?}",
+            model.bundle_id(handle),
+            bundle.members,
+            bundle.expanded
+        ));
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+fn place_minimal(registry: &ccineud_common::registry::Registry, index: i32, name: &str) -> CmdOp {
+    let def = *registry
+        .by_key
+        .get(&Key::new("element.minimal"))
+        .expect("minimal def");
+    let preset = registry
+        .element_def(def)
+        .expect("def")
+        .presets
+        .first()
+        .expect("preset")
+        .clone();
+    CmdOp::Place {
+        def,
+        preset: 0,
+        diagram: Some((DiagramPos::new(index * 60, 0), 0)),
+        map: (TileRect::new(index * 3, 0, 2, 1), 0),
+        dims: preset.dims,
+        params: preset.params,
+        states: preset.states,
+        group: None,
+        name: name.to_owned(),
+    }
+}
+
+fn target_exists(commands: &[CmdOp]) -> bool {
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
+    for command in commands {
+        let outcome = harness.sim(doc).apply(std::slice::from_ref(command));
+        if outcome.error.is_some() {
+            return false;
+        }
+    }
+    let found = harness
+        .session(doc)
+        .world
+        .model
+        .elements()
+        .any(|(_, element)| element.name == "target");
+    found
+}
+
+/// Prefix/chunk halving followed by single-step removal. Iterative on purpose.
+fn shrink(commands: Vec<CmdOp>, fails: impl Fn(&[CmdOp]) -> bool) -> Vec<CmdOp> {
+    let mut current = commands;
+    loop {
+        let mut improved = false;
+        let mut chunk = (current.len() + 1) / 2;
+        while chunk >= 1 {
+            let mut start = 0;
+            while start < current.len() {
+                let end = (start + chunk).min(current.len());
+                let mut candidate = current[..start].to_vec();
+                candidate.extend_from_slice(&current[end..]);
+                if !candidate.is_empty() && fails(&candidate) {
+                    current = candidate;
+                    improved = true;
+                    break;
+                }
+                start += chunk;
+            }
+            if improved || chunk == 1 {
+                break;
+            }
+            chunk /= 2;
+        }
+        if !improved {
+            return current;
+        }
+    }
+}
+
+fn scenario_code(registry: &ccineud_common::registry::Registry, command: &CmdOp) -> String {
+    match command {
+        CmdOp::Place {
+            def,
+            diagram,
+            map,
+            name,
+            ..
+        } => {
+            let key = registry
+                .element_def(*def)
+                .map(|def| def.key.as_str().to_owned())
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            let (pos, rot) = diagram.unwrap_or((DiagramPos::new(0, 0), 0));
+            format!(
+                "let obj = scenario.element(\"{key}\", TileRect::new({}, {}, {}, {}), (DiagramPos::new({}, {}), {rot})); // name={name:?}",
+                map.0.x, map.0.y, map.0.w, map.0.h, pos.x, pos.y
+            )
+        }
+        CmdOp::Rename { obj, name } => {
+            format!("scenario.rename({obj:?}, {name:?});")
+        }
+        _ => "// unsupported command in the contraction printer".to_owned(),
+    }
+}
+
+#[test]
+fn it_rand_003_failure_sequences_shrink_to_one_step() {
+    let registry = Fixture::minimal().registry;
+    let sequence: Vec<CmdOp> = (0..16)
+        .map(|index| {
+            let name = if index == 7 { "target" } else { "other" };
+            place_minimal(&registry, index, name)
+        })
+        .collect();
+    assert!(target_exists(&sequence));
+    let minimal = shrink(sequence, target_exists);
+    assert_eq!(
+        minimal.len(),
+        1,
+        "shrink left {} commands: {:?}",
+        minimal.len(),
+        minimal
+    );
+    match &minimal[0] {
+        CmdOp::Place { name, .. } => assert_eq!(name, "target"),
+        other => panic!("unexpected minimal command: {other:?}"),
+    }
+    let code = scenario_code(&registry, &minimal[0]);
+    assert!(code.contains("Scenario") || code.contains("scenario.element"));
+    eprintln!("minimal reproduction:\n{code}");
+}
+
+fn undo_depth(harness: &Harness, doc: DocId) -> usize {
+    harness
+        .debug()
+        .docs
+        .iter()
+        .find(|entry| entry.doc == doc)
+        .map(|entry| entry.undo_depth)
+        .unwrap_or(0)
+}
+
+#[test]
+fn it_rand_004_undo_and_redo_restore_the_same_model() {
+    let mut harness = Harness::new(Fixture::baseline());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    let initial = harness.session(doc).world.model.clone();
+
+    let bus = {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        scenario.element(
+            "element.bus",
+            TileRect::new(100, 100, 8, 2),
+            (DiagramPos::new(0, 0), 0),
+        )
+    };
+    let breaker = {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        scenario.element(
+            "element.breaker",
+            TileRect::new(120, 100, 2, 2),
+            (DiagramPos::new(80, 0), 0),
+        )
+    };
+    {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        scenario.line(bus, 0, breaker, 0, "element.line.overhead", 0);
+    }
+    for command in [
+        CmdOp::Rename {
+            obj: bus,
+            name: "bus-1".to_owned(),
+        },
+        CmdOp::MoveDiagram {
+            obj: bus,
+            pos: DiagramPos::new(10, 10),
+            rot: 0,
+        },
+        CmdOp::MoveMap {
+            obj: bus,
+            tiles: TileRect::new(300, 100, 8, 2),
+            rot: 0,
+        },
+    ] {
+        let ack = harness.cmd(doc, &[command]);
+        assert!(ack.error.is_none());
+    }
+    let after = harness.session(doc).world.model.clone();
+    assert_eq!(undo_depth(&harness, doc), 6);
+
+    let ack = harness.cmd(doc, &[CmdOp::Undo { count: 6 }]);
+    assert!(ack.error.is_none());
+    assert_eq!(
+        logical_model(&harness.session(doc).world.model),
+        logical_model(&initial),
+        "undo did not restore the initial model"
+    );
+
+    let ack = harness.cmd(doc, &[CmdOp::Redo { count: 6 }]);
+    assert!(ack.error.is_none());
+    assert_eq!(
+        logical_model(&harness.session(doc).world.model),
+        logical_model(&after),
+        "redo did not restore the edited model"
+    );
+}
+
+#[test]
+fn it_rand_005_runtime_operations_do_not_enter_the_undo_stack() {
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
+    let element = {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        scenario.element(
+            "element.minimal",
+            TileRect::new(0, 0, 2, 1),
+            (DiagramPos::new(0, 0), 0),
+        )
+    };
+    let before = undo_depth(&harness, doc);
+    let ack = harness.ops(
+        doc,
+        &[
+            RuntimeOp::SetState {
+                obj: element,
+                slot: 0,
+                value: StateValue::Bool(false),
+            },
+            RuntimeOp::SetSpeed { speed: 10 },
+            RuntimeOp::SetPaused { paused: true },
+            RuntimeOp::SetLoadLevel { scale: 1.5 },
+        ],
+    );
+    assert!(ack.error.is_none(), "ops failed: {:?}", ack.error);
+    assert_eq!(undo_depth(&harness, doc), before);
+    let run = &harness.session(doc).world.run;
+    assert_eq!(run.speed, 10);
+    assert!(run.paused);
+    assert!((f64::from(run.load_level) - 1.5).abs() < 1.0e-6);
+
+    let paused_at = run.sim_time;
+    harness.tick_many(10, 1.0 / 60.0);
+    assert_eq!(harness.session(doc).world.run.sim_time, paused_at);
+    let ack = harness.ops(doc, &[RuntimeOp::SetPaused { paused: false }]);
+    assert!(ack.error.is_none());
+    harness.tick_many(10, 1.0 / 60.0);
+    assert!(harness.session(doc).world.run.sim_time > paused_at);
+}
+
+fn run_fixture_smoke(fixture: Fixture, preset: &str, place: &[(&str, TileRect, bool)]) {
+    for seed in 0..4u64 {
+        let mut harness = Harness::new(fixture_again(&fixture));
+        harness.boot();
+        let doc = harness.new_file(&NewFileSpec::preset(preset));
+        let mut rng = Rng::new(0xabc0_0000 + seed);
+        let mut scenario = Scenario::new(&mut harness, doc);
+        let mut placed = Vec::new();
+        for (key, rect, electrical) in place {
+            let obj = if *electrical {
+                scenario.element(*key, *rect, (DiagramPos::new(rng.range(0, 200), 0), 0))
+            } else {
+                scenario.structure(*key, *rect)
+            };
+            placed.push(obj);
+        }
+        drop(scenario);
+        if let Some(obj) = placed.first().copied() {
+            let ack = harness.cmd(
+                doc,
+                &[CmdOp::Rename {
+                    obj,
+                    name: format!("seed-{seed}"),
+                }],
+            );
+            assert!(ack.error.is_none());
+            let ack = harness.cmd(
+                doc,
+                &[CmdOp::MoveDiagram {
+                    obj,
+                    pos: DiagramPos::new(rng.range(0, 400), rng.range(0, 400)),
+                    rot: 0,
+                }],
+            );
+            assert!(ack.error.is_none());
+        }
+        harness.assert_invariants();
+        assert!(harness.session(doc).binding_report().valid);
+    }
+}
+
+/// The harness consumes a fixture; rebuild it from the same constructor.
+fn fixture_again(fixture: &Fixture) -> Fixture {
+    match fixture.name {
+        "minimal" => Fixture::minimal(),
+        "extended" => Fixture::extended(),
+        "stress" => Fixture::stress(),
+        "baseline" => Fixture::baseline(),
+        other => panic!("unknown fixture {other}"),
+    }
+}
+
+#[test]
+fn it_rand_008_random_edits_work_on_every_fixture() {
+    run_fixture_smoke(
+        Fixture::minimal(),
+        "preset.minimal",
+        &[("element.minimal", TileRect::new(0, 0, 2, 1), true)],
+    );
+    run_fixture_smoke(
+        Fixture::extended(),
+        "preset.extended",
+        &[
+            ("element.arrester.ext", TileRect::new(0, 0, 1, 1), true),
+            ("element.tower.ext64", TileRect::new(10, 0, 1, 1), false),
+            ("prop.rock.ext", TileRect::new(10, 4, 1, 1), false),
+        ],
+    );
+    run_fixture_smoke(
+        Fixture::stress(),
+        "preset.stress",
+        &[
+            ("element.stress", TileRect::new(0, 0, 32, 4), true),
+            ("element.tower.stress", TileRect::new(60, 0, 1, 1), false),
+        ],
+    );
+}
+
+// `ParamSet`/`ParamValue` are used by the other IT-RAND cases; keep the imports
+// meaningful through a tiny compile-time use.
+#[allow(dead_code)]
+fn _parameter_helpers() {
+    let _ = ParamSet::from_values(vec![ParamValue::Real(1.0)]);
+}

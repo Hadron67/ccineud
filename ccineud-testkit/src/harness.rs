@@ -787,4 +787,9 @@ impl Harness {
         let bytes = self.peer.send(message);
         self.headless.push_bytes(bytes);
     }
+
+    /// Queues one already-encoded renderer frame (malformed frames included).
+    pub fn push_raw(&mut self, bytes: Vec<u8>) {
+        self.headless.push_bytes(bytes);
+    }
 }

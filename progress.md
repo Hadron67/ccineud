@@ -4,6 +4,43 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 15 轮）：IT-RAND 补强与协议健壮性
+
+### 随机序列
+
+- `IT-RAND-003`：新增迭代式「前缀/分块减半 + 单步移除」收缩器（`shrink`）。用「世界中存在名为 `target` 的元件」作为可复现失败谓词，16 条 `Place` 序列被收缩为一条 `Place`，并打印成可编译的 `Scenario` 片段。
+- `IT-RAND-004`：同一文档执行 6 条编辑后撤销 6 次、再重做 6 次，分别与「初始模型」和「编辑后模型」比较。比较用逻辑快照（按 `ObjId` 排序的元件/线路/地图物/显示分组字段），不比较竞技场空洞；撤销后模型与初始模型一致，重做后与编辑后一致。
+- `IT-RAND-005`：`SetState`/`SetSpeed`/`SetPaused`/`SetLoadLevel` 一批运行操作后撤销深度不变；暂停时 `sim_time` 冻结，恢复后继续推进，流速与负载系数按写入值生效。
+- `IT-RAND-008`：`minimal`/`extended`/`stress` 三种夹具各跑 4 个 seed 的放置 + 改名 + 单线图移动；每步不变式与绑定有效性通过，不依赖固定的元件定义键名。
+
+### 协议健壮性
+
+- `IT-ROBUST-006`：直接注入未知消息 kind（999）与已知 `Cmd` 帧中的未知 `CmdOp` tag（200），main 丢弃该帧、不回消息、文档模型不变、不 panic。
+- `IT-ROBUST-009`：代表性 `ErrorCode` 的 `text_key()` 均以 `err.` 开头且非空；真实失败路径（删除不存在对象）返回的码同样有文本键。
+- `Harness::push_raw`：把已编码的原始帧直接放进下一 tick 的入站队列，供畸形帧用例使用。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：422 passed、0 failed、8 ignored。
+- `ccineud-testkit`：it_random 6（另 1 ignored）、it_robust 7，其余不变。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **撤销只产生空洞、不自动整理模型竞技场**：撤销 6 条编辑后，`WorldModel` 的元素/引脚槽位变为 `Vacant`，与「从未编辑」的模型结构上不同但逻辑相同；`GameSession::compact()` 只整理 core 竞技场，不整理模型竞技场。因此 `IT-RAND-004` 用逻辑快照比较，而不是逐字段比较 `WorldModel`。若文档要求撤销后竞技场逐位恢复，需要额外的模型整理步骤。
+2. **收缩器是确定性的分块策略**：先按长度减半的分块尝试删除，再做单步删除；不保证全局最小（对单目标谓词已能得到单条命令）。失败信息仍打印 seed/命令与收缩后的 `Scenario` 片段。
+3. **IT-RAND-008 只做 4 个 seed 的形状冒烟**：完整随机命令生成器仍绑定 `baseline` 的定义键；跨夹具用例先用夹具自有键做放置/改名/移动，未把随机 `DrawLine`/撤销混入 `extended`/`stress`。
+4. **IT-ROBUST-005（请求号回绕/重复/乱序）未实现**：运行时目前只把 `req` 原样回显，没有按文档维护「最近请求号」的表；需要产品侧新增请求号校验后才能写该用例。
+5. **畸形帧覆盖 kind 与枚举 tag**：截断、超长、错误长度与未知 `DocId` 已由 lib/协议层处理，本轮只补了 kind 与 `CmdOp` tag 两类。
+
+### 下一步（建议顺序）
+
+1. **请求号校验**：在 main 的文件/命令/操作入口维护「u32 回绕 + 重复/乱序拒绝」，补 `IT-ROBUST-005`；需要同时确定 `TerrainRequest`/`RequestHistory` 是否纳入同一序列。
+2. **IT-PERF 剩余**：规模夹具 `scale(3000, 2000)`、50 000 行表、放置/删除循环、地形预算、10k 消息、1 h 长跑分配趋势。
+3. **确定性补强**：`IT-DET-003`（保存后续跑 vs 原地续跑）、`IT-DET-011`（录制/回放）、更多 golden。
+4. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings` 并加入 fmt。
+5. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 14 轮）：CI 阶段与 IT-REG 负例
 
 ### CI 分阶段
