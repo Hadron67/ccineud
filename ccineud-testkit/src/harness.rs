@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use ccineud_common::proto::{
     self, BusyPhase, CmdOp, DocId, DocState, ErrorCode, FileEntry, FileId, FileKind, FileOp,
-    HistoryRange, HistorySample, ObjId, RenderMsg, RuntimeOp,
+    HistoryRange, HistorySample, MainMsg, ObjId, RenderMsg, RuntimeOp,
 };
 use ccineud_common::registry::{ChunkKey, Key, MapPreset, Registry};
 use ccineud_lib::headless::Headless;
@@ -262,6 +262,30 @@ impl Harness {
     pub fn set_last_request(&mut self, req: u32) {
         self.req = req;
         self.game.set_last_request(req);
+    }
+
+    /// Asks main to resynchronise one document and waits for the reply.
+    ///
+    /// The direct `Sim` path edits a session without emitting deltas, so the
+    /// peer mirror must be rebuilt before the document is ticked again: a
+    /// periodic snapshot would otherwise disagree with the stale table.
+    pub fn resync(&mut self, doc: DocId) {
+        let start = self.peer.messages().len();
+        let bytes = self.peer.send(&RenderMsg::RequestResync {
+            doc,
+            world_version: 0,
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            let replied = self.peer.messages()[start..].iter().any(|recorded| {
+                matches!(&recorded.message, MainMsg::WorldFull { doc: replied, .. } if *replied == doc)
+            });
+            if replied && self.peer.values(doc).is_some() {
+                return;
+            }
+        }
+        panic!("the document {doc:?} was not resynchronised");
     }
 
     /// Opens a new file and waits for the document to finish loading.

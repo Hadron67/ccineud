@@ -282,3 +282,215 @@ fn it_perf_011_large_terrain_requests_are_budgeted() {
     );
     harness.assert_invariants();
 }
+
+// ---------------------------------------------------------------------------
+// IT-PERF-001/003/004/008: target-scale world, large table, large file, compact
+// ---------------------------------------------------------------------------
+
+/// The documented scale world: 3000 elements of which 2000 are loads.
+fn scale_doc(harness: &mut Harness, elements: usize, loads: usize) -> DocId {
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    let world = ccineud_testkit::scale_world(harness, doc, elements, loads);
+    assert_eq!(world.buses.len() + world.loads.len(), elements);
+    doc
+}
+
+#[test]
+#[ignore = "performance/long-run probe: release nightly"]
+fn it_perf_001_scale_world_builds_and_runs() {
+    use ccineud_main::game::SolverState;
+    let mut harness = Harness::new(Fixture::baseline());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    let started = Instant::now();
+    let world = ccineud_testkit::scale_world(&mut harness, doc, 3000, 2000);
+    let build = started.elapsed();
+    assert_eq!(world.buses.len(), 1000);
+    assert_eq!(world.loads.len(), 2000);
+    assert!(world.lines > 10_000, "only {} lines", world.lines);
+
+    // 60 simulation seconds at 1x is 600 steps. Debug runs are shortened so the
+    // probe stays usable outside the release stage; the release number is the
+    // one the document asks for.
+    let steps = if cfg!(debug_assertions) { 60 } else { 600 };
+    let mut step_ms = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        let started = Instant::now();
+        let summary = harness.sim(doc).advance(0.1);
+        step_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+        assert_eq!(summary.steps, 1, "a step failed: {:?}", summary.diagnostics);
+        assert!(
+            matches!(summary.solver, SolverState::Ok),
+            "solver state {:?}: {:?}",
+            summary.solver,
+            summary.diagnostics
+        );
+    }
+    let mut sorted = step_ms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p50 = sorted[sorted.len() / 2];
+    let p99 = sorted[(sorted.len() * 99 / 100).min(sorted.len() - 1)];
+    println!(
+        "IT-PERF-001: build={build:?} steps={steps} tick p50={p50:.3} ms p99={p99:.3} ms"
+    );
+
+    let sample = harness.sim(doc).sample().expect("a scene sample");
+    assert!(sample.values.iter().all(|value| value.is_finite()));
+    assert!(
+        (harness.session(doc).world.run.sim_time - steps as f64 * 0.1).abs() < 1e-6,
+        "simulation time diverged: {}",
+        harness.session(doc).world.run.sim_time
+    );
+    harness.assert_invariants();
+}
+
+#[test]
+#[ignore = "performance/long-run probe: release nightly"]
+fn it_perf_003_fifty_thousand_row_table_encodes_and_samples() {
+    let mut harness = Harness::new(Fixture::baseline());
+    let started = Instant::now();
+    let doc = scale_doc(&mut harness, 1800, 1200);
+    let build = started.elapsed();
+    let rows = harness.session(doc).scene_table().rows.len();
+    assert!(rows >= 50_000, "the table only has {rows} rows");
+
+    let table = harness.session(doc).scene_table().clone();
+    let started = Instant::now();
+    let encoded = ccineud_common::proto::encode_main(
+        &ccineud_common::proto::MainMsg::Table { doc, table },
+        1,
+    );
+    let encode = started.elapsed();
+    let sample = harness.sim(doc).sample().expect("a scene sample");
+    assert_eq!(sample.values.len(), rows);
+    assert!(sample.values.iter().all(|value| value.is_finite()));
+    let decoded = ccineud_common::proto::decode_main(&encoded).expect("decode the table");
+    let ccineud_common::proto::MainMsg::Table { table, .. } = decoded.1 else {
+        panic!("the encoded message is not a table");
+    };
+    assert_eq!(table.rows.len(), rows);
+    println!(
+        "IT-PERF-003: build={build:?} rows={rows} encoded={} bytes encode={encode:?}",
+        encoded.len()
+    );
+    harness.assert_invariants();
+}
+
+#[test]
+#[ignore = "performance/long-run probe: release nightly"]
+fn it_perf_004_large_file_round_trips() {
+    let mut harness = Harness::new(Fixture::baseline());
+    let doc = scale_doc(&mut harness, 900, 600);
+    // The direct-path build never sent deltas; rebuild the peer mirror and run
+    // one protocol batch so the objective pass records the same state the
+    // reopened world will see.
+    harness.resync(doc);
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::SetGroup {
+            members: Vec::new(),
+            group: None,
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+
+    let file = harness.save_as(doc, "scale-large").expect("save as");
+    let bytes = harness.file_bytes(file).expect("the file bytes are stored");
+    assert!(
+        bytes.len() >= 1_000_000,
+        "the file is only {} bytes",
+        bytes.len()
+    );
+
+    let started = Instant::now();
+    harness.close_doc(doc, false).expect("discard close");
+    let reopened = harness.open_file(file).expect("open");
+    let open = started.elapsed();
+    let second = harness.save_as(reopened, "scale-large-2").expect("save again");
+    let bytes2 = harness.file_bytes(second).expect("the second file is stored");
+
+    // The model, binding, persistent run state and electrical state round-trip;
+    // the raw bytes may differ because the core archive re-refactorises on
+    // restore (the same limitation `it_save_002` documents).
+    use ccineud_core::world::{StateBlob, World};
+    let registry = harness.registry().clone();
+    let d0 = ccineud_main::store::decode(&bytes, ccineud_common::proto::PROTO, &registry, 0)
+        .expect("decode the first save");
+    let d1 = ccineud_main::store::decode(&bytes2, ccineud_common::proto::PROTO, &registry, 0)
+        .expect("decode the second save");
+    assert_eq!(d0.model, d1.model, "the world model changed");
+    assert_eq!(d0.binding, d1.binding, "the binding changed");
+    assert_eq!(d0.run, d1.run, "the persistent run state changed");
+    let mut w0 = World::restore(StateBlob::from_bytes(d0.core.as_bytes().to_vec()))
+        .expect("restore the first save");
+    let mut w1 = World::restore(StateBlob::from_bytes(d1.core.as_bytes().to_vec()))
+        .expect("restore the second save");
+    let (s0, s1) = (w0.state(), w1.state());
+    assert_eq!(s0.t.to_bits(), s1.t.to_bits());
+    assert_eq!(s0.phi.to_bits(), s1.phi.to_bits());
+    assert_eq!(s0.omega.to_bits(), s1.omega.to_bits());
+    assert_eq!(s0.dt.to_bits(), s1.dt.to_bits());
+    assert_eq!(s0.step_count, s1.step_count);
+    let n0 = w0.snapshot().expect("snapshot").clone();
+    let n1 = w1.snapshot().expect("snapshot").clone();
+    assert_eq!(n0.nodes_ac_re, n1.nodes_ac_re);
+    assert_eq!(n0.nodes_ac_im, n1.nodes_ac_im);
+    assert_eq!(n0.branches_ac_re, n1.branches_ac_re);
+    assert_eq!(n0.branches_ac_im, n1.branches_ac_im);
+    println!(
+        "IT-PERF-004: bytes={} reopened in {open:?} (byte-identical: {})",
+        bytes.len(),
+        bytes == bytes2
+    );
+    harness.assert_invariants();
+}
+
+#[test]
+#[ignore = "performance/long-run probe: release nightly"]
+fn it_perf_008_compaction_recovers_a_fragmented_scale_world() {
+    let mut harness = Harness::new(Fixture::baseline());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    let world = ccineud_testkit::scale_world(&mut harness, doc, 1000, 500);
+    assert_eq!(world.buses.len(), 500);
+    assert_eq!(world.loads.len(), 500);
+    assert_eq!(harness.session(doc).world.model.counts().0, 1002);
+
+    // Removing loads keeps the feeder connected; the freed core slots are the
+    // fragmentation the paused compaction has to recover.
+    let doomed: Vec<ccineud_common::proto::ObjId> =
+        world.loads.iter().skip(200).copied().collect();
+    assert_eq!(doomed.len(), 300);
+    {
+        let mut sim = harness.sim(doc);
+        for chunk in doomed.chunks(100) {
+            let ops: Vec<CmdOp> = chunk.iter().map(|obj| CmdOp::Remove { obj: *obj }).collect();
+            let outcome = sim.apply(&ops);
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        }
+    }
+    assert_eq!(harness.session(doc).world.model.counts().0, 702);
+
+    let ack = harness.ops(doc, &[RuntimeOp::SetPaused { paused: true }]);
+    assert!(ack.error.is_none());
+    harness.tick();
+    harness.tick();
+
+    // A second pass is a no-op.
+    assert!(!harness.session_mut(doc).maybe_compact());
+    let session = harness.session(doc);
+    let netlist = session.core().netlist();
+    assert_eq!(netlist.nodes.capacity(), netlist.nodes.len() as usize);
+    assert_eq!(netlist.elements.capacity(), netlist.elements.len() as usize);
+    assert!(session.binding_report().valid);
+    assert!(session.rebuild_and_compare().equal);
+    assert!(!session.world.sim.core.state().edits_pending);
+    println!(
+        "IT-PERF-008: nodes={} elements={}",
+        netlist.nodes.len(),
+        netlist.elements.len()
+    );
+    harness.assert_invariants();
+}
+

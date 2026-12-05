@@ -5,9 +5,8 @@
 //! object id so later steps can refer to it.
 
 use ccineud_common::proto::{CmdOp, DocId, ObjId, ObjKind, ObjRef, RuntimeOp};
-use ccineud_common::registry::StateValue;
 use ccineud_common::registry::{
-    ConductorType, DiagramPos, GroupId, ParamSet, TileRect,
+    ConductorType, DiagramPos, GroupId, ParamSet, ParamValue, StateSet, StateValue, TileRect,
 };
 use ccineud_util::Id;
 
@@ -209,3 +208,215 @@ impl<'a> Scenario<'a> {
     }
 }
 
+/// A world built by [`scale_world`]: the target-scale radial feeder.
+#[derive(Clone, Debug, Default)]
+pub struct ScaleWorld {
+    /// The document.
+    pub doc: DocId,
+    /// Bus ids in chain order.
+    pub buses: Vec<ObjId>,
+    /// Residential load ids.
+    pub loads: Vec<ObjId>,
+    /// Number of lines drawn.
+    pub lines: usize,
+}
+
+/// Builds a target-scale world through the direct edit path.
+///
+/// `elements` counts the buses and loads (`loads` residential loads, the rest
+/// three-phase buses in a radial chain); one generator and one grounding
+/// network are added on top of them. Every load is attached to a bus with one
+/// line per phase, and adjacent buses are linked phase to phase.
+///
+/// Placement uses batched command batches (not one round trip per object), so
+/// the fixture stays cheap enough for the `IT-PERF` probes; the semantics are
+/// the ordinary `Place`/`DrawLine` ones.
+pub fn scale_world(
+    harness: &mut Harness,
+    doc: DocId,
+    elements: usize,
+    loads: usize,
+) -> ScaleWorld {
+    let loads = loads.min(elements.saturating_sub(1));
+    let buses = elements.saturating_sub(loads).max(1);
+    let registry = harness.registry().clone();
+
+    // ---- placement ----
+    let mut bus_ops = Vec::with_capacity(buses);
+    for index in 0..buses {
+        bus_ops.push(place_op(
+            &registry,
+            "element.bus",
+            TileRect::new(index as i32 * 12, 0, 8, 2),
+            Some((DiagramPos::new(index as i32 * 80, 0), 0)),
+        ));
+    }
+    let mut load_ops = Vec::with_capacity(loads);
+    for index in 0..loads {
+        load_ops.push(place_op(
+            &registry,
+            "element.load.residential",
+            TileRect::new((index % 200) as i32 * 4, 40 + (index / 200) as i32 * 4, 2, 2),
+            Some((
+                DiagramPos::new(bus_of(index, loads, buses) as i32 * 80, 100),
+                0,
+            )),
+        ));
+    }
+    // The presets leave the machine idle; a scale world needs it excited and
+    // its neutral tied to a grounding network, exactly like the example scene.
+    let mut generator = place_op(
+        &registry,
+        "element.generator",
+        TileRect::new(0, 400, 3, 3),
+        Some((DiagramPos::new(0, 400), 0)),
+    );
+    if let CmdOp::Place {
+        params, states, ..
+    } = &mut generator
+    {
+        *params = ParamSet::from_values(vec![ParamValue::Real(0.8)]);
+        *states = StateSet::from_values(vec![StateValue::Real(0.5)]);
+    }
+    let mut grounding = place_op(
+        &registry,
+        "element.grounding",
+        TileRect::new(40, 400, 2, 2),
+        Some((DiagramPos::new(120, 400), 0)),
+    );
+    if let CmdOp::Place { params, .. } = &mut grounding {
+        *params = ParamSet::from_values(vec![ParamValue::Real(0.5)]);
+    }
+    let source_ops = vec![generator, grounding];
+
+    {
+        let mut sim = harness.sim(doc);
+        let bus_ids = place_batches(&mut sim, &bus_ops);
+        let load_ids = place_batches(&mut sim, &load_ops);
+        let source_ids = place_batches(&mut sim, &source_ops);
+        // Every line is drawn after all objects exist so pin ids can be read.
+        let model = &sim.world().model;
+        let mut lines: Vec<CmdOp> = Vec::new();
+        let mut push_line = |a: ObjId, a_port: usize, b: ObjId, b_port: usize| {
+            lines.push(CmdOp::DrawLine {
+                a: pin_of(model, a, a_port),
+                b: pin_of(model, b, b_port),
+                def: *registry
+                    .by_key
+                    .get(&ccineud_common::registry::Key::new("element.line.overhead"))
+                    .expect("line definition"),
+                conductor: ConductorType(0),
+                route: Vec::new(),
+                params: ParamSet::default(),
+            });
+        };
+        for index in 0..bus_ids.len().saturating_sub(1) {
+            for phase in 0..3 {
+                push_line(bus_ids[index], phase, bus_ids[index + 1], phase);
+            }
+        }
+        let generator = source_ids[0];
+        let grounding = source_ids[1];
+        for phase in 0..3 {
+            push_line(generator, phase, bus_ids[0], phase);
+        }
+        push_line(generator, 3, grounding, 0);
+        push_line(bus_ids[0], 0, grounding, 0);
+        for (index, load) in load_ids.iter().enumerate() {
+            let bus = bus_ids[bus_of(index, load_ids.len(), bus_ids.len())];
+            // Residential loads alternate phase and neutral ports.
+            for phase in 0..3 {
+                push_line(*load, phase * 2, bus, phase);
+            }
+            push_line(*load, 1, grounding, 0);
+        }
+        let drawn = lines.len();
+        for chunk in lines.chunks(4096) {
+            let outcome = sim.apply(chunk);
+            assert!(
+                outcome.error.is_none(),
+                "scale world line batch failed: {:?}",
+                outcome.error
+            );
+        }
+        return ScaleWorld {
+            doc,
+            buses: bus_ids,
+            loads: load_ids,
+            lines: drawn,
+        };
+    }
+}
+
+/// The bus a load is attached to: loads are spread evenly over the chain.
+fn bus_of(load: usize, loads: usize, buses: usize) -> usize {
+    if buses == 0 {
+        return 0;
+    }
+    load.saturating_mul(buses) / loads.max(1)
+}
+
+fn place_batches(
+    sim: &mut crate::sim::Sim<'_>,
+    ops: &[CmdOp],
+) -> Vec<ObjId> {
+    let mut ids = Vec::with_capacity(ops.len());
+    for chunk in ops.chunks(512) {
+        let outcome = sim.apply(chunk);
+        assert!(
+            outcome.error.is_none(),
+            "scale world placement failed: {:?}",
+            outcome.error
+        );
+        ids.extend(
+            outcome
+                .created()
+                .into_iter()
+                .filter(|created| created.kind == ObjKind::Element)
+                .map(|created| created.obj),
+        );
+    }
+    ids
+}
+
+fn place_op(
+    registry: &ccineud_common::registry::Registry,
+    key: &str,
+    map: TileRect,
+    diagram: Option<(DiagramPos, u8)>,
+) -> CmdOp {
+    let def = *registry
+        .by_key
+        .get(&ccineud_common::registry::Key::new(key))
+        .unwrap_or_else(|| panic!("unknown definition {key}"));
+    let preset = registry
+        .element_def(def)
+        .expect("definition")
+        .presets
+        .first()
+        .cloned()
+        .expect("preset");
+    CmdOp::Place {
+        def,
+        preset: 0,
+        diagram,
+        map: (map, 0),
+        dims: preset.dims,
+        params: preset.params,
+        states: preset.states,
+        group: None,
+        name: String::new(),
+    }
+}
+
+fn pin_of(model: &ccineud_main::model::WorldModel, obj: ObjId, port: usize) -> ObjId {
+    let handle = match model.obj(obj) {
+        Some(ObjSlot::Element(handle)) => handle,
+        other => panic!("{obj:?} is not an element: {other:?}"),
+    };
+    model
+        .element(handle)
+        .and_then(|element| element.ports.get(port))
+        .and_then(|pin| model.pin_id(*pin))
+        .unwrap_or_else(|| panic!("{obj:?} has no port {port}"))
+}

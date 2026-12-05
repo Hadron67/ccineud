@@ -4,6 +4,54 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 17 轮）：`scale` 世界与 IT-PERF 剩余探针
+
+### 规模夹具
+
+- `ccineud-testkit/src/scenario.rs` 新增 `scale_world(harness, doc, elements, loads) -> ScaleWorld`：`elements` 个元件里的 `elements - loads` 个是三相母线，按径向链相连，`loads` 个居民楼分别挂在母线上（每相一条线、中性点一线接地）；另加 1 台励磁发电机与 1 个接地网在链首。
+- 构造走直连 `Sim` 批处理（512 个 `Place` 一批、4096 条 `DrawLine` 一批），语义仍是普通的 `Place`/`DrawLine`；返回母线/负荷的 `ObjId` 与架线数。
+- `Harness::resync(doc)`：发 `RequestResync` 并等到该文档的 `WorldFull + Table + Snapshot`，用于直连路径构建后重建 `Peer` 镜像（否则周期性 `Snapshot` 会与旧表不符，触发协议错误）。
+- `scale(3000, 2000)` 得到 1000 母线 + 2000 负荷 + 11002 条线；debug 构建约 35 s，release 约 3 s。
+
+### 规模探针（`IT-PERF`，全部 `#[ignore]`）
+
+- `IT-PERF-001`：`scale(3000, 2000)` 建世界 + 60 s 仿真。逐 `advance(0.1)` 计时并打印 p50/p99，断言每步 1 刻、`solver = Ok`、快照值有限、`sim_time` 对齐、不变式通过。debug 缩短到 60 步；release 结果：build 3.0 s、600 步、p50 17.4 ms、p99 120.8 ms（按 1× 每 6 tick 一步折算约 2.9 ms/tick）。
+- `IT-PERF-003`：`scale(1800, 1200)` 得 55 232 行显示表；断言行数 ≥ 50 000、快照长度与行数一致且全 finite、`Table` 编码 828 496 B、解码后行数一致（编码 5.2 ms）。
+- `IT-PERF-004`：`scale(900, 600)` 的 1 369 828 B 存档 `SaveAs → Close → Open → SaveAs` 逐字节相同；打开耗时 debug 约 0.6 s。另按分节比较 model/binding/持久运行状态与 core 电学状态。
+- `IT-PERF-008`：`scale(1000, 500)` 删掉 300 个负荷（保留馈线连通），暂停后由 tick 循环触发 `compact`：`nodes/elements` 的 `capacity == len`、绑定有效、整体重装等价、第二次 `maybe_compact` 为空操作。
+- 7 条既有探针 + 4 条新探针在 debug 下合计约 100 s 全部通过。
+
+### 发现的问题（未在本轮修复）
+
+- **core 的 `advance` 不是原子的**：一次 `advance_for(0.1)` 若在后续子步失败，之前已接受的子步已经推进了 core `t`，而 main 的 `sim_time` 只在整次调用成功时才 +0.1。于是求解失败后二者不一致（例：`sim_time = 0.5`、core `t = 0.5625`）；此时保存，重开会按既有规则把 `sim_time` 对齐到 core `t`。
+- 该问题由 `scale(900, 600)` 在 `t = 0.5` 触发 `NewtonNotConverged` 暴露；`IT-PERF-004` 因此保存未推进过的世界（逐字节往返），`IT-PERF-001` 的 release 运行仍保持在 60 s 内稳定。
+- 修复方向：core `advance` 在失败时回退到最后一个接受刻（或 main 在失败后把 `sim_time` 对齐 core `t` 并记诊断），属于 core 的改动，已记入下一步。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：428 passed、0 failed、16 ignored。
+- `cargo test -p ccineud-testkit --test it_perf -- --ignored`：11 passed（debug 约 100 s）。
+- `cargo test --release -p ccineud-testkit --test it_perf -- --ignored it_perf_001`：通过（600 步、24 s）。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告；`ccineud-testkit` clippy 无新增警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **`scale` 的 `elements` 不含发电机与接地网**：文档写「3000 元件 / 2000 负荷」，实现是 3000 个母线+负荷再加 1 台发电机与 1 个接地网（共 3002 个元件）。
+2. **规模世界经直连路径构造**：不逐条走协议，因此对端镜像需要显式 `Harness::resync`；`Sim` 与协议路径共用同一套命令应用函数。
+3. **`IT-PERF-001` 在 debug 下只跑 60 步**：600 步 debug 约 8 min，release 才是文档要求的 60 s；两个构建下断言相同。
+4. **`IT-PERF-004` 用未推进的世界**：只有这种状态才能逐字节往返；推进/编辑过的世界恢复后 `core_state` 会因重新分解而不同（第 8 轮已记录的限制，本轮再次确认）。
+5. **`IT-PERF-003` 无分配计数**：只断言行数、编码字节与数值有限性；「每帧无堆增长」需要独立进程 + 全局分配器，未实现。
+6. **空洞由删负荷制造**：删母线会让负荷成为无参考孤岛，`finish_edits` 以 `PotentialNotConnected` 拒绝整批（`CoreInvalid`），所以 `IT-PERF-008` 删的是负荷。
+7. **`IT-PERF-007` 仍未做**：需要可观测的注入报告（`InjectReport` 目前只在内部使用）与 2000 个带非零电压的负荷；规模世界的长链在 debug 下电压分布也不适合做「全部 8 tick 内刷新」的断言。
+
+### 下一步（建议顺序）
+
+1. **core `advance` 原子性**：失败步回退 `t`（或 main 侧对齐 + 诊断），补 `IT-SAVE-005/017` 的失败中保存与时间一致性用例。
+2. **`IT-PERF-007`**：加 `InjectReport` 观测钩子（`GameSession::last_inject_report` 或 `DebugSummary` 字段），用短链 + 每母线一台发电机的世界构造 2000 个非零电压负荷。
+3. **`IT-DET-011`**：录制/回放（`ReplayFile`）与「重放后轨迹、最终文件字节相同」。
+4. **规模基线与门禁**：把 `IT-PERF-001` 的 p50/p99 记录成基线文件（只打印差值、不失败），并纳入 `scripts/ci.sh test-release` 的输出。
+5. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings`。
+
 ## 本轮完成（第 16 轮）：请求号校验、跨文档编号与规模探针
 
 ### 请求号校验（`IT-ROBUST-005`）
