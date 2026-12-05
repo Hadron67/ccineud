@@ -21,7 +21,7 @@ pub mod subject;
 
 pub use alarm::{AlarmCache, AlarmDelta, AlarmTable};
 pub use history::HistoryRing;
-pub use inject::{refresh_injections, InjectReport};
+pub use inject::{refresh_injections, InjectReport, SourceKey};
 pub use log::LogRing;
 pub use objective::{ObjectiveCache, ObjectiveEval};
 pub use scene::{SceneCache, SceneSample};
@@ -194,15 +194,14 @@ impl GameSession {
         if self.world.sim.core.state().edits_pending {
             return true;
         }
-        let forced = self.world.sim.injector.forced();
         let report = match refresh_injections(
             &self.world.model,
             &self.registry,
             &mut self.world.sim.core,
             &mut self.world.sim.assembly,
             &self.world.run,
+            &mut self.world.sim.injector,
             *budget,
-            forced,
         ) {
             Ok(report) => report,
             Err(diagnostics) => {
@@ -212,9 +211,6 @@ impl GameSession {
             }
         };
         *budget = budget.saturating_sub(report.updated);
-        if report.scanned_all && forced {
-            self.world.sim.injector.clear_forced();
-        }
         match self.world.sim.core.advance_for(SIM_STEP) {
             Ok(_) => {
                 self.world.run.sim_time += SIM_STEP;

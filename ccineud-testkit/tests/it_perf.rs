@@ -494,3 +494,85 @@ fn it_perf_008_compaction_recovers_a_fragmented_scale_world() {
     harness.assert_invariants();
 }
 
+
+#[test]
+#[ignore = "performance/long-run probe: release nightly"]
+fn it_perf_007_dirty_injections_are_refreshed_within_the_budget() {
+    use std::collections::BTreeSet;
+
+    use ccineud_main::game::SolverState;
+
+    let mut harness = Harness::new(Fixture::baseline());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    // 667 residential loads on one bus: three sources each, so 2001 dirty
+    // sources, i.e. eight 256-write windows. A single bus keeps every load at
+    // the generator voltage, so the low-voltage guard does not freeze sources.
+    let started = Instant::now();
+    let world = ccineud_testkit::scale_world(&mut harness, doc, 668, 667);
+    let build = started.elapsed();
+    assert_eq!(world.loads.len(), 667);
+    let expected = ccineud_testkit::injection_sources(&harness, doc);
+    assert_eq!(expected.len(), 2001);
+    let index_of = |key: &ccineud_main::sim::SourceKey| {
+        expected
+            .binary_search(&(key.element.index(), key.prim, key.sub))
+            .expect("the refreshed source is a model source")
+    };
+
+    // The first refresh runs before the first solution: every source sees a
+    // zero voltage, so nothing is written and the eight windows start at the
+    // next step.
+    {
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.1);
+        assert_eq!(summary.steps, 1, "diagnostics: {:?}", summary.diagnostics);
+        assert_eq!(sim.inject_report().frozen, 2001);
+        assert_eq!(sim.inject_report().updated, 0);
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut first_touch_order = Vec::new();
+    let mut windows = Vec::new();
+    for step in 1..=8 {
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.1);
+        assert_eq!(summary.steps, 1, "diagnostics: {:?}", summary.diagnostics);
+        assert_eq!(summary.solver, SolverState::Ok);
+        let report = sim.inject_report().clone();
+        assert_eq!(report.frozen, 0, "step {step}: no source freezes");
+        assert!(report.updated <= 256, "step {step}: {} writes", report.updated);
+        // The window start is a pure function of the step: the same `dt`
+        // sequence always yields the same window sequence.
+        assert_eq!(report.offset as usize, (step * 256) % expected.len());
+        let indices: Vec<usize> = report.refreshed.iter().map(index_of).collect();
+        assert_eq!(indices.len() as u32, report.updated);
+        assert!(
+            ccineud_testkit::is_cyclic_ascending(&indices, expected.len()),
+            "step {step}: the window is not in rotation order"
+        );
+        for index in indices {
+            if seen.insert(index) {
+                first_touch_order.push(index);
+            }
+        }
+        windows.push(report.updated);
+    }
+    assert_eq!(
+        seen.len(),
+        expected.len(),
+        "every source is refreshed within eight windows: {:?}",
+        windows
+    );
+    // The first-touch order is the rotation itself: sources 0..255 were skipped
+    // by the frozen first window, so they come after the tail.
+    let mut predicted: Vec<usize> = (256..expected.len()).collect();
+    predicted.extend(0..256);
+    assert_eq!(first_touch_order, predicted, "no starvation, no reordering");
+    println!(
+        "IT-PERF-007: build={build:?} sources={} windows={:?}",
+        expected.len(),
+        windows
+    );
+    harness.assert_invariants();
+}

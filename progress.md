@@ -4,6 +4,47 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 19 轮）：注入刷新的预算、轮转与 `IT-PERF-007`
+
+### 注入刷新（`sim/inject.rs`）
+
+- **顺序**：所有注入源先按 `(Id<Element>, prim, sub)` 升序排成 `SourceKey` 列表；每个仿真刻从轮转窗口 `offset = (步数 × REFRESH_BUDGET) mod 源数` 开始，循环扫描最多一圈，按预算写回。
+- **不保存游标**：轮转起点由 `sim_time` 推导（`step_index`），符合 main 文档「轮转顺序由 `(sim_time, Id<Element>, prim, sub)` 升序决定，不保存游标」。
+- **修复饥饿**：以前每次从 0 开始扫描，前 256 个源若持续随电压变化就会一直吃掉预算，长列尾部永不刷新；现在窗口每步前移 256。
+- **周期刷新容差**：`floor(sim_time / 0.1)` 改为 `floor(sim_time / 0.1 + 1e-9)`。`sim_time` 是 0.1 的累加和，5.0 常落在 `4.999…`，旧实现把「每 5 s」的刷新推到 5.1 s（`rotation_offset` 用同一个步索引）。
+- **报告**：`InjectReport` 增加 `offset`、`visited`、`forced`、`periodic`，以及 testkit 构建才有的 `refreshed: Vec<SourceKey>`（本刻写回顺序）；`Injector` 保存最近一次报告。
+- **受迫趟**：拓扑提交/状态写后的无条件刷新按预算分摊，`Injector` 记录「一趟」要走的步数（`ceil(源数/预算)`），走完才清 `forced`；趟进行中再次 `force()` 不重启，避免连续提交让尾部永远轮不到。旧规则（一次调用扫完整表才清 `forced`）在源数大于预算的大世界里永远不成立。
+- `refresh_injections` 改为持有 `&mut Injector`，`advance_one_step` 不再自己 `clear_forced`。
+
+### 用例
+
+- `IT-OPS-016`（`tests/it_ops.rs`，约 1.7 s）：单母线 100 栋居民楼 = 300 个源。断言冷启动首刷新全部冻结（`frozen = 300`、`updated = 0`）、随后两个窗口的 `offset`/预算（≤ 256，首个窗口恰 256）/窗口内轮转升序（允许跳过已干净的源、最多回绕一次）/首触覆盖 300、受迫趟结束后 `forced = false`、60 步内只有一次周期刷新且发生在 5.0 s。
+- `IT-PERF-007`（`tests/it_perf.rs`，`#[ignore]`，debug 约 2.6 s）：单母线 667 栋居民楼 = 2001 个源。冷启动冻结一轮后，8 个 256 写窗口覆盖全部 2001 个源；每窗口 `offset = (step × 256) mod 2001`、`updated = 256`、`frozen = 0`；首触顺序与预测的轮转序列逐项相同（顺序只由模型与 `dt` 序列决定）。
+- testkit 新增 `injection_sources`（按刷新顺序列出源）与 `is_cyclic_ascending`（轮转升序判定），`Sim::inject_report()` 读最近报告。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：432 passed、0 failed、17 ignored（新增 `IT-OPS-016`，`IT-PERF-007` 进 ignored）。
+- `cargo test -p ccineud-testkit --test it_perf -- --ignored`：12 条全部通过（debug 约 98 s）。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 与 `cargo build -p ccineud-main --target wasm32-unknown-unknown` 无警告；改动文件无新增 clippy 警告（`inject.rs` 的两条 `question_mark` 与 `scenario.rs` 的 `unneeded return` 都是本轮之前就有的）。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **「2000 个脏负荷 8 tick」按源计数**：一栋居民楼每相一只 `Source`，即 3 个源；2000 栋 = 6000 次 `modify_element`，需要 24 个窗口。探针用 667 栋（2001 个源）让「8 个 256 窗口」与文档的 8 tick 对上。
+2. **轮转是「步数 × 常量预算」的纯函数**：窗口步进用 `REFRESH_BUDGET` 而不是本步子预算；一个 tick 内跑多步、后续步子预算不足时，窗口仍前进 256，高流速下会跳过一些源留给下一轮（文档已承认「注入会滞后几刻」）。
+3. **受迫趟跨 tick 且不进存档**：`forced` 是运行期簿记，所以「受迫趟进行中存档 → 重开」不再继续该趟，阈值刷新与 5 s 周期仍然生效；源数小于预算时一趟即完，通常观察不到。
+4. **冷启动首刷新冻结**：第一次刷新发生在第一步之前，电压还是零，全部负荷被判低电压、不写电流；第一步之后才写入。文档的低电压保护只写「冻结为上次电流」，没有上次电流时按 0 处理。
+5. **周期刷新带容差**：`floor(sim_time/0.1 + 1e-9)`；裸 `floor` 会把 5.0 s 的窗口推到 5.1 s。步索引同时用于轮转起点，两者一致。
+6. **`refreshed` 只在 testkit 构建存在**：生产构建不分配该 `Vec`；其余字段都是廉价计数，可直接供将来的调试面板使用。
+7. **`advance_one_step` 的失败分支**：注入刷新失败仍把文档置 `CoreInvalid`（与之前一致）；受迫趟进度可能已前进半步，但该文档已不可推进，等修复提交后重新开始。
+
+### 下一步（建议顺序）
+
+1. **`IT-DET-011`**：录制/回放（`ReplayFile`）与「重放后轨迹、最终文件字节相同」。
+2. **规模基线与门禁**：把 `IT-PERF-001` 的 p50/p99 记录成基线文件（只打印差值、不失败），并纳入 `scripts/ci.sh test-release` 的输出。
+3. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings`。
+4. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器、`IT-REG-014/016/020/022`。
+
 ## 本轮完成（第 18 轮）：失败步的时钟对齐与失败态存档
 
 ### 模型时钟跟随 core（`IT-OPS-027`）

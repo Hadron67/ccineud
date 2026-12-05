@@ -35,6 +35,6 @@ pub use harness::{Harness, NewFileSpec, VirtualClock};
 pub use oracle::assert_session_invariants;
 pub use peer::{AckView, DocMirror, Peer};
 pub use rng::Rng;
-pub use scenario::{scale_world, Scenario, ScaleWorld};
+pub use scenario::{injection_sources, is_cyclic_ascending, scale_world, Scenario, ScaleWorld};
 pub use sim::Sim;
 pub use trace::{assert_golden, golden_path, Dir, Ev, MsgKind, Trace};

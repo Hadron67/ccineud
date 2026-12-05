@@ -1,5 +1,7 @@
 //! Simulation, display-table and snapshot tests.
 
+use std::collections::BTreeSet;
+
 use ccineud_common::proto::{DocId, DocState, RuntimeOp, SolverView, Subject};
 use ccineud_main::game::SolverState;
 use ccineud_main::testkit::SolverConfigPatch;
@@ -262,4 +264,100 @@ fn it_ops_027_the_model_clock_tracks_the_core_clock() {
         Some(SolverView::Ok)
     ));
     harness.peer().assert_no_errors();
+}
+
+#[test]
+fn it_ops_016_the_injection_refresh_is_budgeted_ordered_and_triggered() {
+    let mut harness = Harness::new(Fixture::baseline());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    // One bus with 100 residential loads: 300 sources, more than one budget.
+    let world = ccineud_testkit::scale_world(&mut harness, doc, 101, 100);
+    assert_eq!(world.loads.len(), 100);
+    let expected = ccineud_testkit::injection_sources(&harness, doc);
+    assert_eq!(expected.len(), 300);
+    let index_of = |key: &ccineud_main::sim::SourceKey| {
+        expected
+            .binary_search(&(key.element.index(), key.prim, key.sub))
+            .expect("the refreshed source is a model source")
+    };
+
+    // The first refresh runs before the first solution: every load sees a zero
+    // voltage, so the low-voltage guard freezes all of them and writes nothing.
+    {
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.1);
+        assert_eq!(summary.steps, 1, "diagnostics: {:?}", summary.diagnostics);
+        assert_eq!(summary.solver, SolverState::Ok);
+        let report = sim.inject_report().clone();
+        assert_eq!(report.frozen, 300);
+        assert_eq!(report.updated, 0);
+        assert!(report.scanned_all, "the frozen pass still visited the list");
+        assert!(report.forced && report.periodic, "a fresh world forces the pass");
+        assert_eq!(report.offset, 0);
+    }
+
+    let mut reports = Vec::new();
+    for _ in 0..2 {
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.1);
+        assert_eq!(summary.steps, 1, "diagnostics: {:?}", summary.diagnostics);
+        assert_eq!(summary.solver, SolverState::Ok);
+        reports.push(sim.inject_report().clone());
+    }
+
+    // Every call respects the budget and walks the sorted list from a rotation
+    // offset that is a pure function of the step number.
+    let mut first_touched = BTreeSet::new();
+    for (index, report) in reports.iter().enumerate() {
+        let step = index + 1;
+        assert!(report.updated <= 256, "step {step}: {}", report.updated);
+        assert_eq!(report.offset as usize, (step * 256) % expected.len());
+        assert_eq!(report.frozen, 0, "the solved world has no frozen source");
+        let indices: Vec<usize> = report.refreshed.iter().map(index_of).collect();
+        assert!(!indices.is_empty(), "the solved world refreshes its sources");
+        assert_cyclic_ascending(&indices, expected.len(), step);
+        for index in indices {
+            first_touched.insert(index);
+        }
+    }
+    // The windows cover the whole list: no source starves.
+    assert_eq!(first_touched.len(), expected.len());
+    assert_eq!(reports[0].updated, 256, "the first solved window is full");
+    assert!(!reports[0].scanned_all, "the budget stops the window");
+
+    // The forced pass ends once the rotation covered the list; later steps
+    // refresh by the 0.5 % threshold only, plus the five-second window.
+    let mut periodic_at = Vec::new();
+    let mut step = 3;
+    while step < 60 {
+        let before = harness.session(doc).world.run.sim_time;
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.1);
+        assert_eq!(summary.steps, 1, "diagnostics: {:?}", summary.diagnostics);
+        let report = sim.inject_report().clone();
+        assert!(!report.forced, "the forced pass must be over at step {step}");
+        assert!(report.updated <= 256);
+        let indices: Vec<usize> = report.refreshed.iter().map(index_of).collect();
+        assert_cyclic_ascending(&indices, expected.len(), step);
+        if report.periodic {
+            periodic_at.push(before);
+        }
+        step += 1;
+    }
+    assert_eq!(periodic_at.len(), 1, "one five-second refresh in 6 s: {periodic_at:?}");
+    assert!(
+        (periodic_at[0] - 5.0).abs() < 1e-6,
+        "the five-second refresh fires at 5 s, got {}",
+        periodic_at[0]
+    );
+    harness.assert_invariants();
+}
+
+/// Asserts that the refreshed indices ascend in the rotation order.
+fn assert_cyclic_ascending(indices: &[usize], len: usize, step: usize) {
+    assert!(
+        ccineud_testkit::is_cyclic_ascending(indices, len),
+        "step {step}: the window is not in rotation order: {indices:?}"
+    );
 }

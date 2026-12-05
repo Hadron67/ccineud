@@ -6,7 +6,8 @@
 
 use ccineud_common::proto::{CmdOp, DocId, ObjId, ObjKind, ObjRef, RuntimeOp};
 use ccineud_common::registry::{
-    ConductorType, DiagramPos, GroupId, ParamSet, ParamValue, StateSet, StateValue, TileRect,
+    Behavior, ConductorType, DiagramPos, GroupId, ParamSet, ParamValue, StateSet, StateValue,
+    TileRect,
 };
 use ccineud_util::Id;
 
@@ -346,6 +347,46 @@ pub fn scale_world(
             lines: drawn,
         };
     }
+}
+
+/// Whether the indices ascend in the rotation order: strictly increasing with
+/// at most one wrap at the end of the list. Gaps are allowed (a source that is
+/// already current is skipped).
+pub fn is_cyclic_ascending(indices: &[usize], len: usize) -> bool {
+    if indices.iter().any(|index| *index >= len) {
+        return false;
+    }
+    let mut wraps = 0;
+    for pair in indices.windows(2) {
+        if pair[1] > pair[0] {
+            continue;
+        }
+        wraps += 1;
+        if wraps > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every injection source of a document, in refresh order.
+///
+/// The order is `(Id<Element>, prim, sub)` ascending, which is what the
+/// injection refresh walks inside one rotation window (see `sim::inject`).
+pub fn injection_sources(harness: &Harness, doc: DocId) -> Vec<(u32, u16, u16)> {
+    let session = harness.session(doc);
+    let mut keys = Vec::new();
+    for (handle, element) in session.world.model.elements() {
+        let Some(def) = session.registry.element_def(element.def) else {
+            continue;
+        };
+        for behavior in &def.behaviors {
+            let Behavior::Injection { prim, .. } = behavior;
+            keys.push((handle.index(), *prim, 0));
+        }
+    }
+    keys.sort_unstable();
+    keys
 }
 
 /// The bus a load is attached to: loads are spread evenly over the chain.

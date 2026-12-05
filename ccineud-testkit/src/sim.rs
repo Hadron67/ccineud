@@ -109,6 +109,11 @@ impl<'a> Sim<'a> {
         self.session.set_sim_time(sim_time);
     }
 
+    /// The report of the most recent injection refresh.
+    pub fn inject_report(&self) -> &ccineud_main::sim::InjectReport {
+        self.session.world.sim.injector.last_report()
+    }
+
     /// Patches the runtime-tunable solver configuration.
     pub fn set_solver_config(
         &mut self,

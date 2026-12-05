@@ -30,20 +30,48 @@ use super::SIM_STEP;
 /// Modification budget per step.
 pub const REFRESH_BUDGET: u32 = 256;
 
-/// How many load sources a refresh visited.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+/// One source in refresh order.
+///
+/// The order is `(Id<Element>, prim, sub)` ascending inside one rotation
+/// window; the window start advances with the simulation step, so the order
+/// over time is `(sim_time, Id<Element>, prim, sub)` ascending without storing
+/// a cursor.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceKey {
+    /// Owning element.
+    pub element: Id<Element>,
+    /// Primitive index inside the element definition.
+    pub prim: u16,
+    /// Sub-index inside the primitive (always zero in the first content).
+    pub sub: u16,
+}
+
+/// What one refresh call did.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InjectReport {
-    /// Whether every load source was considered (the budget did not stop the
-    /// scan).
+    /// Whether every source was visited (the budget did not stop the scan).
     pub scanned_all: bool,
+    /// Index in the sorted source list where the call started.
+    pub offset: u32,
+    /// Number of sources visited.
+    pub visited: u32,
     /// Number of source values actually rewritten.
     pub updated: u32,
     /// Number of sources skipped because the voltage was too low.
     pub frozen: u32,
+    /// Whether every source was treated as due (topology commit or state
+    /// write).
+    pub forced: bool,
+    /// Whether this call was the unconditional five-second refresh.
+    pub periodic: bool,
+    /// Rewritten sources in write order (testkit observation only).
+    #[cfg(feature = "testkit")]
+    pub refreshed: Vec<SourceKey>,
 }
 
 /// A source primitive of one load.
 struct SourceItem {
+    key: SourceKey,
     part: ElementId,
     node: Option<u32>,
     power: (f64, f64),
@@ -57,10 +85,11 @@ pub fn refresh_injections(
     core: &mut World,
     assembly: &mut Assembly,
     run: &RunState,
+    injector: &mut Injector,
     budget: u32,
-    force: bool,
 ) -> Result<InjectReport, Diagnostics> {
-    let periodic = force || ((run.sim_time / SIM_STEP).floor() as i64).rem_euclid(50) == 0;
+    let forced = injector.forced();
+    let periodic = forced || step_index(run.sim_time).rem_euclid(50) == 0;
     let mut items: Vec<SourceItem> = Vec::new();
     {
         let layout = match core.layout() {
@@ -97,10 +126,14 @@ pub fn refresh_injections(
             for behavior in &def.behaviors {
                 let Behavior::Injection { prim, p, q } = behavior;
                 let part = unit.parts.iter().find_map(|(key, handle)| match key {
-                    PartKey::Prim { prim: index, .. } if index == prim => Some(*handle),
+                    PartKey::Prim {
+                        prim: index,
+                        sub,
+                        ..
+                    } if index == prim => Some((*handle, *sub)),
                     _ => None,
                 });
-                let part = match part {
+                let (part, sub) = match part {
                     Some(part) => part,
                     None => continue,
                 };
@@ -120,6 +153,11 @@ pub fn refresh_injections(
                 let p = eval_expr(Some(def), p, &env, &mut stack).to_real();
                 let q = eval_expr(Some(def), q, &env, &mut stack).to_real();
                 items.push(SourceItem {
+                    key: SourceKey {
+                        element: handle,
+                        prim: *prim,
+                        sub,
+                    },
                     part,
                     node,
                     power: (p / injection_count as f64, q / injection_count as f64),
@@ -129,11 +167,25 @@ pub fn refresh_injections(
         }
     }
     if items.is_empty() {
-        return Ok(InjectReport {
+        if forced {
+            injector.clear_forced();
+        }
+        let report = InjectReport {
             scanned_all: true,
-            updated: 0,
-            frozen: 0,
-        });
+            ..InjectReport::default()
+        };
+        #[cfg(feature = "testkit")]
+        injector.set_last(report.clone());
+        return Ok(report);
+    }
+    // Deterministic order inside a rotation window. The window start advances
+    // with the simulation step, so no cursor has to be stored: over time the
+    // writes are ordered by `(sim_time, Id<Element>, prim, sub)` ascending.
+    items.sort_by_key(|item| item.key);
+    let len = items.len() as u32;
+    let offset = rotation_offset(run.sim_time, len);
+    if forced && injector.forced_steps_left() == 0 {
+        injector.start_forced_pass(len, budget);
     }
 
     // Read the node voltages once; the mutable snapshot call ends before any
@@ -166,10 +218,16 @@ pub fn refresh_injections(
     let mut updates: Vec<(ElementId, ElementData)> = Vec::new();
     let mut report = InjectReport {
         scanned_all: true,
-        updated: 0,
-        frozen: 0,
+        offset,
+        forced,
+        periodic,
+        ..InjectReport::default()
     };
-    for (item, (ur, ui)) in items.iter().zip(voltages.iter()) {
+    for step in 0..len {
+        let index = (offset + step) % len;
+        let item = &items[index as usize];
+        let (ur, ui) = voltages[index as usize];
+        report.visited += 1;
         let magnitude = (ur * ur + ui * ui).sqrt();
         if let Some(nominal) = item.nominal_kv {
             if magnitude < 0.05 * nominal * 1000.0 {
@@ -184,7 +242,7 @@ pub fn refresh_injections(
         let (pr, pi) = item.power;
         // I = -2 * conj(S) / conj(U).
         let (ar, ai) = (pr, -pi);
-        let (br, bi) = (*ur, -*ui);
+        let (br, bi) = (ur, -ui);
         let denom = br * br + bi * bi;
         let re = -2.0 * (ar * br + ai * bi) / denom;
         let im = -2.0 * (ai * br - ar * bi) / denom;
@@ -215,8 +273,11 @@ pub fn refresh_injections(
                 )),
             ),
         ));
+        #[cfg(feature = "testkit")]
+        report.refreshed.push(item.key);
         report.updated += 1;
     }
+    report.scanned_all = report.visited == len;
 
     for (part, data) in updates {
         core.modify_element(part, data)?;
@@ -224,7 +285,37 @@ pub fn refresh_injections(
     if report.updated > 0 {
         core.finish_edits()?;
     }
+    if forced {
+        injector.finish_forced_step();
+    }
+    #[cfg(feature = "testkit")]
+    injector.set_last(report.clone());
     Ok(report)
+}
+
+/// Simulation step number of a model time.
+///
+/// `sim_time` is a sum of 0.1 s steps, so the quotient can land a hair below an
+/// integer; the epsilon keeps a boundary step on its own side instead of
+/// shifting the five-second window by one step.
+fn step_index(sim_time: f64) -> i64 {
+    if !sim_time.is_finite() || sim_time <= 0.0 {
+        return 0;
+    }
+    (sim_time / SIM_STEP + 1e-9).floor() as i64
+}
+
+/// Start of the rotation window for one simulation step.
+///
+/// The step number times the per-step budget modulo the source count: the
+/// window walks the sorted list without saving a cursor, and the same `dt`
+/// sequence always produces the same window sequence.
+fn rotation_offset(sim_time: f64, len: u32) -> u32 {
+    if len == 0 {
+        return 0;
+    }
+    let steps = step_index(sim_time) as u64;
+    ((steps.wrapping_mul(u64::from(REFRESH_BUDGET))) % u64::from(len)) as u32
 }
 
 fn existing_current(core: &World, part: ElementId) -> Option<(f64, f64)> {
@@ -279,12 +370,22 @@ fn param_as_real(value: &ParamValue) -> Option<f64> {
 #[derive(Clone, Debug, Default)]
 pub struct Injector {
     forced: bool,
+    /// Steps left in the active forced pass (0 = no pass running).
+    forced_steps_left: u32,
+    /// Report of the most recent call (testkit observation only).
+    #[cfg(feature = "testkit")]
+    last: InjectReport,
 }
 
 impl Injector {
     /// A fresh injector: the first advance refreshes every load.
     pub fn new() -> Injector {
-        Injector { forced: true }
+        Injector {
+            forced: true,
+            forced_steps_left: 0,
+            #[cfg(feature = "testkit")]
+            last: InjectReport::default(),
+        }
     }
 
     /// Whether the next refresh must rewrite every source regardless of the
@@ -294,12 +395,55 @@ impl Injector {
     }
 
     /// Requests an unconditional refresh.
+    ///
+    /// A request while a forced pass is already running keeps the pass going
+    /// instead of restarting it, so repeated commits cannot starve its tail.
     pub fn force(&mut self) {
-        self.forced = true;
+        if !self.forced {
+            self.forced = true;
+            self.forced_steps_left = 0;
+        }
     }
 
     /// Clears the unconditional refresh request.
     pub fn clear_forced(&mut self) {
         self.forced = false;
+        self.forced_steps_left = 0;
+    }
+
+    /// Steps still queued for the active forced pass.
+    pub fn forced_steps_left(&self) -> u32 {
+        self.forced_steps_left
+    }
+
+    /// Opens a forced pass that covers `len` sources at `budget` writes a step.
+    pub fn start_forced_pass(&mut self, len: u32, budget: u32) {
+        self.forced_steps_left = len.div_ceil(budget.max(1));
+    }
+
+    /// Consumes one step of the forced pass, clearing the request when the
+    /// pass has covered the whole list once.
+    pub fn finish_forced_step(&mut self) {
+        if !self.forced {
+            return;
+        }
+        if self.forced_steps_left > 0 {
+            self.forced_steps_left -= 1;
+        }
+        if self.forced_steps_left == 0 {
+            self.forced = false;
+        }
+    }
+
+    /// Stores the report of the last call (testkit only).
+    #[cfg(feature = "testkit")]
+    pub fn set_last(&mut self, report: InjectReport) {
+        self.last = report;
+    }
+
+    /// The report of the most recent refresh (testkit only).
+    #[cfg(feature = "testkit")]
+    pub fn last_report(&self) -> &InjectReport {
+        &self.last
     }
 }
