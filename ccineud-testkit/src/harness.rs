@@ -8,9 +8,10 @@
 use std::collections::BTreeSet;
 
 use ccineud_common::proto::{
-    self, BusyPhase, CmdOp, DocId, DocState, FileKind, FileOp, ObjId, RenderMsg, RuntimeOp,
+    self, BusyPhase, CmdOp, DocId, DocState, FileKind, FileOp, HistoryRange, HistorySample, ObjId,
+    RenderMsg, RuntimeOp,
 };
-use ccineud_common::registry::{Key, MapPreset, Registry};
+use ccineud_common::registry::{ChunkKey, Key, MapPreset, Registry};
 use ccineud_lib::headless::Headless;
 use ccineud_lib::runtime::main::{Flow, MainConfig};
 use ccineud_main::runtime::{AppMode, BuildInfo, FixedContent, Game, GameConfig, GameEnv};
@@ -374,6 +375,67 @@ impl Harness {
             .doc(doc)
             .map(|mirror| mirror.state)
             .unwrap_or(DocState::Loading)
+    }
+
+    /// Sends one terrain request and returns the `(req, chunk)` terrain
+    /// messages it produced in this tick.
+    pub fn terrain_request(
+        &mut self,
+        doc: DocId,
+        focus: ChunkKey,
+        visible: &[ChunkKey],
+    ) -> (u32, Vec<(u32, ChunkKey)>) {
+        let start = self.peer.terrain_events().len();
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::TerrainRequest {
+            doc,
+            req,
+            focus,
+            visible: visible.to_vec(),
+        });
+        self.headless.push_bytes(bytes);
+        self.tick();
+        let events = self.peer.terrain_events()[start..]
+            .iter()
+            .filter(|(event_doc, _, _)| *event_doc == doc)
+            .map(|(_, event_req, chunk)| (*event_req, *chunk))
+            .collect();
+        (req, events)
+    }
+
+    /// Every terrain message received so far.
+    pub fn terrain_events(&self) -> &[(DocId, u32, ChunkKey)] {
+        self.peer.terrain_events()
+    }
+
+    /// Requests one history range and waits for the response.
+    pub fn history(&mut self, doc: DocId, range: HistoryRange) -> Vec<HistorySample> {
+        let bytes = self.peer.send(&RenderMsg::RequestHistory { doc, range });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            if let Some((_, samples)) = self.peer.history(doc) {
+                return samples.clone();
+            }
+        }
+        panic!("history request for {doc:?} was not answered");
+    }
+
+    /// The live alarms the peer knows for a document.
+    pub fn alarms(&self, doc: DocId) -> &std::collections::BTreeMap<u32, proto::Alarm> {
+        self.peer
+            .alarms(doc)
+            .unwrap_or_else(|| panic!("document {doc:?} is not open"))
+    }
+
+    /// The latest diagnostics the peer knows for a document.
+    pub fn diag(&self, doc: DocId) -> &[proto::DiagItem] {
+        self.peer.diag(doc).unwrap_or_default()
+    }
+
+    /// The log entries the peer received for a document.
+    pub fn logs(&self, doc: DocId) -> &[proto::LogEntry] {
+        self.peer.logs(doc).unwrap_or_default()
     }
 
     /// The last loading phase seen for a document.

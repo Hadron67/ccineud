@@ -4,13 +4,16 @@
 //! editing (the clipboard, the undo stack) joins it in the edit milestone; the
 //! session is the natural owner because closing a tab must release it.
 
-use ccineud_common::proto::{DocId, SceneTable};
+use ccineud_common::proto::{DocId, HistoryRange, HistorySample, LogEntry, LogKind, SceneTable};
 use ccineud_common::registry::Registry;
 
 use crate::edit::Clipboard;
 use crate::game::{GameWorld, SolverState};
+use crate::sim::alarm::{AlarmDelta, AlarmTable};
+use crate::sim::history::STEPS_PER_SAMPLE;
 use crate::sim::scene::SceneSample;
 use crate::sim::stats::StatsSample;
+use crate::sim::SIM_STEP;
 
 /// The session of one open document.
 #[derive(Debug)]
@@ -109,7 +112,8 @@ impl GameSession {
         ))
     }
 
-    /// Rebuilds the display table after a committed structural edit.
+    /// Rebuilds the display table and the compiled alarm rules after a
+    /// committed structural edit.
     pub fn rebuild_scene(&mut self) {
         if self.world.sim.core.state().edits_pending {
             return;
@@ -120,6 +124,204 @@ impl GameSession {
             .sim
             .scene
             .rebuild(&world.model, registry, &world.sim.core, &mut world.sim.assembly);
+        world.sim.alarms = match world.sim.core.layout() {
+            Ok(layout) => crate::sim::alarm::AlarmCache::build(
+                &world.model,
+                registry,
+                &world.sim.assembly,
+                layout,
+            ),
+            Err(_) => crate::sim::alarm::AlarmCache::default(),
+        };
+    }
+
+    /// Re-evaluates every alarm rule against the current core state.
+    ///
+    /// Returns whether the live table changed. Statistics are sampled on the
+    /// spot so `Stat(k)` is never stale by more than one refresh.
+    pub fn refresh_alarms(&mut self) -> bool {
+        let state = self.world.sim.core.state();
+        let stats_values = {
+            let snapshot = match self.world.sim.core.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(_) => return false,
+            };
+            crate::sim::stats::sample(
+                &self.world.model,
+                &self.registry,
+                &self.world.run,
+                snapshot,
+                &state,
+            )
+            .values
+            .iter()
+            .map(|value| f64::from(*value))
+            .collect::<Vec<f64>>()
+        };
+        let mut rows = {
+            let snapshot = match self.world.sim.core.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(_) => return false,
+            };
+            self.world.sim.alarms.evaluate(
+                &self.world.model,
+                &self.registry,
+                &self.world.run,
+                snapshot,
+                &state,
+                &stats_values,
+            )
+        };
+        // Solver and structure failures surface as error alarms so the scene
+        // and the alarm panel both show them; the alarm disappears when the
+        // diagnostics clear.
+        if let Some(diag) = self.world.sim.diagnostics.iter().find(|diag| diag.is_error()) {
+            rows.push(crate::sim::alarm::diagnostic_alarm(diag.code as u16));
+            rows.sort_by_key(|alarm| alarm.id);
+        }
+        let before = self.world.run.alarms.clone();
+        let sim_time = self.world.run.sim_time;
+        self.world.run.alarms.update(rows, sim_time);
+        self.world.run.alarms != before
+    }
+
+    /// The alarm table of this document.
+    pub fn alarms(&self) -> &AlarmTable {
+        &self.world.run.alarms
+    }
+
+    /// The alarm delta since the last call, if any.
+    ///
+    /// New and updated alarms append a log entry; removals log the alarm code
+    /// that disappeared.
+    pub fn take_alarm_delta(&mut self) -> Option<AlarmDelta> {
+        let delta = self.world.run.alarms.take_delta()?;
+        for alarm in delta.add.iter().chain(delta.update.iter()) {
+            let subjects = alarm
+                .subjects
+                .iter()
+                .filter_map(|subject| match subject {
+                    ccineud_common::proto::Subject::System => None,
+                    ccineud_common::proto::Subject::Element(obj)
+                    | ccineud_common::proto::Subject::Pin(obj)
+                    | ccineud_common::proto::Subject::Line(obj) => Some(*obj),
+                })
+                .collect();
+            self.log(LogKind::Alarm, subjects, Some(alarm.code));
+        }
+        for _ in &delta.remove {
+            self.log(LogKind::Alarm, Vec::new(), None);
+        }
+        Some(delta)
+    }
+
+    /// Records one terrain request and returns the already loaded chunks that
+    /// should be resent with the request id.
+    pub fn terrain_request(
+        &mut self,
+        req: u32,
+        focus: ccineud_common::registry::ChunkKey,
+        visible: &[ccineud_common::registry::ChunkKey],
+    ) -> Vec<(ccineud_common::registry::ChunkKey, ccineud_common::registry::ChunkTerrain)> {
+        let seed = self.world.model.seed;
+        let hash = crate::model::map::map_hash(&self.world.model.map.map);
+        let epoch = self.world.model.map.edit_epoch;
+        self.world.terrain.set_world(seed, hash);
+        self.world.terrain.request(req, focus, visible, epoch)
+    }
+
+    /// Generates up to `budget` queued chunks and returns them for sending.
+    pub fn terrain_step(
+        &mut self,
+        budget: usize,
+    ) -> Vec<(
+        ccineud_common::registry::ChunkKey,
+        u32,
+        ccineud_common::registry::ChunkTerrain,
+    )> {
+        let world = &mut self.world;
+        world.terrain.maintain();
+        let pending = world.terrain.take_pending(budget);
+        let mut out = Vec::new();
+        for (key, req) in pending {
+            let terrain = crate::model::map::TerrainCache::generate(
+                &world.model.map.map,
+                world.model.seed,
+                key,
+                world.model.map.edits.get(&key),
+                &self.registry,
+            );
+            world
+                .terrain
+                .insert(key, terrain.clone(), world.model.map.edit_epoch);
+            out.push((key, req, terrain));
+        }
+        out
+    }
+
+    /// Regenerates edited chunks immediately and returns them.
+    pub fn terrain_edited(
+        &mut self,
+        keys: &[ccineud_common::registry::ChunkKey],
+    ) -> Vec<(ccineud_common::registry::ChunkKey, ccineud_common::registry::ChunkTerrain)> {
+        let world = &mut self.world;
+        let mut out = Vec::new();
+        for key in keys {
+            let terrain = crate::model::map::TerrainCache::generate(
+                &world.model.map.map,
+                world.model.seed,
+                *key,
+                world.model.map.edits.get(key),
+                &self.registry,
+            );
+            world
+                .terrain
+                .insert(*key, terrain.clone(), world.model.map.edit_epoch);
+            out.push((*key, terrain));
+        }
+        out
+    }
+
+    /// The history samples inside a range.
+    pub fn history(&self, range: HistoryRange) -> Vec<HistorySample> {
+        self.world.run.history.range(range)
+    }
+
+    /// Takes the log entries appended since the last call.
+    pub fn take_log(&mut self) -> Vec<LogEntry> {
+        self.world.run.log.take_pending()
+    }
+
+    /// Appends one log entry.
+    pub fn log(&mut self, kind: LogKind, subjects: Vec<ccineud_common::proto::ObjId>, code: Option<u16>) {
+        let sim_time = self.world.run.sim_time;
+        self.world.run.log.push(sim_time, kind, subjects, code);
+    }
+
+    /// Pushes one history sample when the simulation second boundary is
+    /// crossed. Called after every accepted step.
+    pub(crate) fn record_history(&mut self) {
+        let step = (self.world.run.sim_time / SIM_STEP).round() as u64;
+        if step % STEPS_PER_SAMPLE != 0 {
+            return;
+        }
+        let state = self.world.sim.core.state();
+        let values = {
+            let snapshot = match self.world.sim.core.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(_) => return,
+            };
+            crate::sim::stats::sample(
+                &self.world.model,
+                &self.registry,
+                &self.world.run,
+                snapshot,
+                &state,
+            )
+            .values
+        };
+        let sim_time = self.world.run.sim_time;
+        self.world.run.history.push(sim_time, values);
     }
 
     /// Whether the last commit is still pending (`CoreInvalid`).

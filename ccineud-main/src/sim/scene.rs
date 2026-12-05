@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 
 use ccineud_common::proto::{SceneRow, SceneTable, Subject};
 use ccineud_common::registry::{
-    End, MetricSource, NetDef, ParamValue, Registry, Role, SystemQty, VoltageQty,
+    AggOp, DataTable, Dims, End, Instr, MetricSource, NetDef, ParamSet, ParamValue, Registry, Role,
+    StateSet, SystemQty, Thresholds, VoltageQty,
 };
 use ccineud_core::compile::Layout;
 use ccineud_core::ids::{ElementId, NodeId};
@@ -49,7 +50,7 @@ pub struct SceneSample {
 }
 
 #[derive(Clone, Debug)]
-enum RowAccess {
+pub(crate) enum RowAccess {
     Voltage {
         node: Option<u32>,
         nominal_kv: Option<f64>,
@@ -81,12 +82,23 @@ enum RowAccess {
     },
     System(SystemQty),
     Constant(f64),
+    /// A derived program over other metric accessors.
+    Derived {
+        program: Vec<Instr>,
+        args: Vec<RowAccess>,
+        tables: Vec<DataTable>,
+    },
+    /// An aggregate over the accessors of all matching objects.
+    Aggregate {
+        op: AggOp,
+        values: Vec<RowAccess>,
+    },
     /// A source that needs the rule evaluator (not implemented yet).
     Unsupported,
 }
 
 impl RowAccess {
-    fn value(
+    pub(crate) fn value(
         &self,
         snapshot: &Snapshot,
         state: &StateInfo,
@@ -126,6 +138,43 @@ impl RowAccess {
                 .unwrap_or(0.0),
             RowAccess::System(qty) => system_value(*qty, snapshot, state, model, run, loads, generators),
             RowAccess::Constant(value) => *value,
+            RowAccess::Derived {
+                program,
+                args,
+                tables,
+            } => {
+                let arg_values: Vec<f64> = args
+                    .iter()
+                    .map(|arg| {
+                        f64::from(arg.value(snapshot, state, model, run, loads, generators))
+                    })
+                    .collect();
+                let params = ParamSet::default();
+                let states = StateSet::default();
+                let dims = Dims::default();
+                let thresholds = Thresholds::default();
+                let env = crate::prim::program::EvalEnv {
+                    params: &params,
+                    states: &states,
+                    dims: &dims,
+                    load_level: f64::from(run.load_level),
+                    tables,
+                    args: &arg_values,
+                    stats: &[],
+                    thresholds: &thresholds,
+                };
+                let mut stack = Vec::new();
+                crate::prim::program::eval(program, &env, &mut stack).to_real()
+            }
+            RowAccess::Aggregate { op, values } => {
+                let collected: Vec<f64> = values
+                    .iter()
+                    .map(|value| {
+                        f64::from(value.value(snapshot, state, model, run, loads, generators))
+                    })
+                    .collect();
+                aggregate(*op, &collected)
+            }
             RowAccess::Unsupported => 0.0,
         };
         if value.is_finite() {
@@ -166,6 +215,7 @@ impl SceneCache {
         };
         let flows = line_flows(model, assembly, layout);
         let pins = pin_currents(assembly, &flows);
+        let context = AccessContext::new(model, registry, assembly, layout);
         let mut rows: Vec<(Subject, Id<ccineud_common::registry::Metric>, u16, RowAccess)> = Vec::new();
         let mut loads = Vec::new();
         let mut generators = Vec::new();
@@ -203,8 +253,7 @@ impl SceneCache {
                 if !registry.metric(*metric).map(|m| m.display).unwrap_or(false) {
                     continue;
                 }
-                let access =
-                    element_metric_access(registry, assembly, layout, &pins, handle, element, *metric);
+                let access = context.access(&Subject::Element(obj), *metric);
                 rows.push((Subject::Element(obj), *metric, idx, access));
                 idx = idx.saturating_add(1);
             }
@@ -215,21 +264,7 @@ impl SceneCache {
                 };
                 let mut idx = 0u16;
                 for metric in &registry.port_metrics {
-                    let source = registry.metric(*metric).map(|metric| metric.source.clone());
-                    let access = match source {
-                        Some(MetricSource::PinVoltage { qty }) => RowAccess::Voltage {
-                            node: node_of_pin(*pin, assembly, layout),
-                            nominal_kv: nominal_of(def, element),
-                            qty,
-                        },
-                        Some(MetricSource::PinCurrent) => RowAccess::Current {
-                            parts: pins.get(pin).cloned().unwrap_or_default(),
-                        },
-                        Some(MetricSource::PinConnected) => RowAccess::Connected {
-                            connected: pins.get(pin).map(|parts| !parts.is_empty()).unwrap_or(false),
-                        },
-                        _ => RowAccess::Unsupported,
-                    };
+                    let access = context.access(&Subject::Pin(pin_obj), *metric);
                     rows.push((Subject::Pin(pin_obj), *metric, idx, access));
                     idx = idx.saturating_add(1);
                 }
@@ -250,23 +285,14 @@ impl SceneCache {
                 if !registry.metric(*metric).map(|m| m.display).unwrap_or(false) {
                     continue;
                 }
-                let access = line_metric_access(
-                    registry, model, assembly, layout, &flows, handle, line, *metric,
-                );
+                let access = context.access(&Subject::Line(obj), *metric);
                 rows.push((Subject::Line(obj), *metric, idx, access));
                 idx = idx.saturating_add(1);
             }
         }
 
         for (index, metric) in registry.system_metrics.iter().enumerate() {
-            let access = match registry.metric(*metric).map(|metric| metric.source.clone()) {
-                Some(MetricSource::System { qty }) => RowAccess::System(qty),
-                Some(MetricSource::ObjectCount { role, filter }) => {
-                    let count = count_objects(model, registry, role, &filter);
-                    RowAccess::Constant(count as f64)
-                }
-                _ => RowAccess::Unsupported,
-            };
+            let access = context.access(&Subject::System, *metric);
             rows.push((Subject::System, *metric, index as u16, access));
         }
 
@@ -406,124 +432,6 @@ fn pin_currents(
     pins
 }
 
-fn element_metric_access(
-    registry: &Registry,
-    assembly: &Assembly,
-    layout: &Layout,
-    pins: &BTreeMap<Id<Pin>, Vec<(u32, f64)>>,
-    element: Id<Element>,
-    value: &Element,
-    metric: Id<ccineud_common::registry::Metric>,
-) -> RowAccess {
-    let source = match registry.metric(metric) {
-        Some(metric) => metric.source.clone(),
-        None => return RowAccess::Unsupported,
-    };
-    let def = match registry.element_def(value.def) {
-        Some(def) => def,
-        None => return RowAccess::Unsupported,
-    };
-    match source {
-        MetricSource::NodeVoltage { net, qty } => RowAccess::Voltage {
-            node: node_of_def_net(element, def, net.net, assembly, layout),
-            nominal_kv: nominal_of(def, value),
-            qty,
-        },
-        MetricSource::PinVoltage { qty } => RowAccess::Voltage {
-            node: value
-                .ports
-                .first()
-                .and_then(|pin| node_of_pin(*pin, assembly, layout)),
-            nominal_kv: nominal_of(def, value),
-            qty,
-        },
-        MetricSource::PinCurrent => RowAccess::Current {
-            parts: value
-                .ports
-                .first()
-                .and_then(|pin| pins.get(pin).cloned())
-                .unwrap_or_default(),
-        },
-        MetricSource::PinConnected => RowAccess::Connected {
-            connected: value
-                .ports
-                .first()
-                .and_then(|pin| pins.get(pin))
-                .map(|parts| !parts.is_empty())
-                .unwrap_or(false),
-        },
-        MetricSource::BranchCurrent { part, terminal } => RowAccess::BranchCurrent {
-            branch: part_handle(assembly, element, part.prim)
-                .and_then(|handle| branch_index(layout, handle, u32::from(terminal))),
-        },
-        MetricSource::CoreColumn { part, column } => RowAccess::CoreColumn {
-            column: part_handle(assembly, element, part.prim).and_then(|handle| {
-                column_index(layout, handle, u32::from(column))
-            }),
-        },
-        MetricSource::Param { param } => RowAccess::Param {
-            element,
-            index: param.index() as usize,
-        },
-        MetricSource::State { slot } => RowAccess::State {
-            element,
-            index: slot.index() as usize,
-        },
-        MetricSource::ObjectCount { role, filter } => {
-            let count = count_objects_of(value, registry, role, &filter);
-            RowAccess::Constant(count as f64)
-        }
-        MetricSource::System { qty } => RowAccess::System(qty),
-        _ => RowAccess::Unsupported,
-    }
-}
-
-fn line_metric_access(
-    registry: &Registry,
-    _model: &WorldModel,
-    assembly: &Assembly,
-    layout: &Layout,
-    flows: &BTreeMap<Id<Line>, LineFlow>,
-    line: Id<Line>,
-    value: &Line,
-    metric: Id<ccineud_common::registry::Metric>,
-) -> RowAccess {
-    let source = match registry.metric(metric) {
-        Some(metric) => metric.source.clone(),
-        None => return RowAccess::Unsupported,
-    };
-    match source {
-        MetricSource::LineVoltage { end, qty } => {
-            let pin = match end {
-                End::From => value.a,
-                End::To => value.b,
-            };
-            RowAccess::Voltage {
-                node: node_of_pin(pin, assembly, layout),
-                nominal_kv: None,
-                qty,
-            }
-        }
-        MetricSource::LineCurrent { end } => match flows.get(&line) {
-            Some(flow) => {
-                let sign = match end {
-                    End::From => flow.sign_a,
-                    End::To => -flow.sign_a,
-                };
-                RowAccess::Current {
-                    parts: vec![(flow.branch, sign)],
-                }
-            }
-            None => RowAccess::Current { parts: Vec::new() },
-        },
-        MetricSource::Param { param } => RowAccess::LineParam {
-            line,
-            index: param.index() as usize,
-        },
-        _ => RowAccess::Unsupported,
-    }
-}
-
 fn node_of_pin(pin: Id<Pin>, assembly: &Assembly, layout: &Layout) -> Option<u32> {
     let key = assembly.pin_nets.get(&pin)?;
     let node = match key {
@@ -636,20 +544,6 @@ fn count_objects(
                 .map(|def| def.role == role && filter.matches(&def.tags))
                 .unwrap_or(false)
         })
-        .count() as u64
-}
-
-fn count_objects_of(
-    element: &Element,
-    registry: &Registry,
-    role: Role,
-    filter: &ccineud_common::registry::TagFilter,
-) -> u64 {
-    let _ = element;
-    registry
-        .element_defs
-        .iter()
-        .filter(|def| def.role == role && filter.matches(&def.tags))
         .count() as u64
 }
 
@@ -771,4 +665,305 @@ fn total_generation(
         total -= power;
     }
     total
+}
+
+fn aggregate(op: AggOp, values: &[f64]) -> f64 {
+    match op {
+        AggOp::Sum => values.iter().sum(),
+        AggOp::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        AggOp::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
+        AggOp::Avg => {
+            if values.is_empty() {
+                0.0
+            } else {
+                values.iter().sum::<f64>() / values.len() as f64
+            }
+        }
+        AggOp::Count => values.len() as f64,
+    }
+}
+
+/// Resolves metric accessors for arbitrary subjects.
+///
+/// The display table builder uses the same helpers; the alarm evaluator needs
+/// metrics that are not display rows (rule-only sources such as `PinConnected`
+/// or `ObjectCount`), so the resolution lives here once instead of being
+/// re-derived per consumer.
+pub(crate) struct AccessContext<'a> {
+    model: &'a WorldModel,
+    registry: &'a Registry,
+    assembly: &'a Assembly,
+    layout: &'a Layout,
+    flows: BTreeMap<Id<Line>, LineFlow>,
+    pins: BTreeMap<Id<Pin>, Vec<(u32, f64)>>,
+    pub(crate) loads: Vec<(Id<Element>, usize)>,
+    pub(crate) generators: Vec<Vec<(Option<u32>, Vec<(u32, f64)>)>>,
+}
+
+impl<'a> AccessContext<'a> {
+    pub(crate) fn new(
+        model: &'a WorldModel,
+        registry: &'a Registry,
+        assembly: &'a Assembly,
+        layout: &'a Layout,
+    ) -> AccessContext<'a> {
+        let flows = line_flows(model, assembly, layout);
+        let pins = pin_currents(assembly, &flows);
+        let mut loads = Vec::new();
+        let mut generators = Vec::new();
+        for (handle, element) in model.elements() {
+            let def = match registry.element_def(element.def) {
+                Some(def) => def,
+                None => continue,
+            };
+            if has_tag(def, registry, "load") {
+                if let Some(index) = def
+                    .params
+                    .iter()
+                    .position(|param| param.key.as_str() == "param.p_kw")
+                {
+                    loads.push((handle, index));
+                }
+            }
+            if has_tag(def, registry, "generator") {
+                let mut ports = Vec::new();
+                for pin in &element.ports {
+                    ports.push((
+                        node_of_pin(*pin, assembly, layout),
+                        pins.get(pin).cloned().unwrap_or_default(),
+                    ));
+                }
+                generators.push(ports);
+            }
+        }
+        AccessContext {
+            model,
+            registry,
+            assembly,
+            layout,
+            flows,
+            pins,
+            loads,
+            generators,
+        }
+    }
+
+    /// Resolves the accessor of one metric for one subject.
+    pub(crate) fn access(
+        &self,
+        subject: &Subject,
+        metric: Id<ccineud_common::registry::Metric>,
+    ) -> RowAccess {
+        self.access_at(subject, metric, 0)
+    }
+
+    fn access_at(
+        &self,
+        subject: &Subject,
+        metric: Id<ccineud_common::registry::Metric>,
+        depth: u8,
+    ) -> RowAccess {
+        if depth > 8 {
+            return RowAccess::Unsupported;
+        }
+        let source = match self.registry.metric(metric) {
+            Some(metric) => metric.source.clone(),
+            None => return RowAccess::Unsupported,
+        };
+        match source {
+            MetricSource::Derived { program, args } => {
+                let instructions = self
+                    .registry
+                    .program(program)
+                    .map(|program| program.instrs.clone())
+                    .unwrap_or_default();
+                let args = args
+                    .iter()
+                    .map(|arg| self.access_at(subject, *arg, depth + 1))
+                    .collect();
+                RowAccess::Derived {
+                    program: instructions,
+                    args,
+                    tables: self.registry.tables.clone(),
+                }
+            }
+            MetricSource::Aggregate { filter, metric, op } => {
+                let mut values = Vec::new();
+                for (handle, element) in self.model.elements() {
+                    if let Some(def) = self.registry.element_def(element.def) {
+                        if filter.matches(&def.tags) {
+                            values.push(self.element_access(handle, metric));
+                        }
+                    }
+                }
+                RowAccess::Aggregate { op, values }
+            }
+            other => self.base_access(subject, other),
+        }
+    }
+
+    fn base_access(&self, subject: &Subject, source: MetricSource) -> RowAccess {
+        let handle = match subject {
+            Subject::Element(obj) => match self.model.obj(*obj) {
+                Some(crate::id::ObjSlot::Element(handle)) => {
+                    return match self.model.element(handle) {
+                        Some(value) => self.element_source(handle, value.def, value, source, None),
+                        None => RowAccess::Unsupported,
+                    };
+                }
+                _ => return RowAccess::Unsupported,
+            },
+            Subject::Line(obj) => match self.model.obj(*obj) {
+                Some(crate::id::ObjSlot::Line(handle)) => {
+                    return match self.model.line(handle) {
+                        Some(value) => self.line_source(handle, value, source),
+                        None => RowAccess::Unsupported,
+                    };
+                }
+                _ => return RowAccess::Unsupported,
+            },
+            Subject::Pin(obj) => match self.model.obj(*obj) {
+                Some(crate::id::ObjSlot::Pin(handle)) => handle,
+                _ => return RowAccess::Unsupported,
+            },
+            Subject::System => {
+                return match source {
+                    MetricSource::System { qty } => RowAccess::System(qty),
+                    MetricSource::ObjectCount { role, filter } => RowAccess::Constant(
+                        count_objects(self.model, self.registry, role, &filter) as f64,
+                    ),
+                    _ => RowAccess::Unsupported,
+                };
+            }
+        };
+        match self.model.pin(handle) {
+            Some(pin) => {
+                let owner = pin.owner;
+                match self.model.element(owner) {
+                    Some(element) => {
+                        self.element_source(owner, element.def, element, source, Some(handle))
+                    }
+                    None => RowAccess::Unsupported,
+                }
+            }
+            None => RowAccess::Unsupported,
+        }
+    }
+
+    fn element_access(
+        &self,
+        element: Id<Element>,
+        metric: Id<ccineud_common::registry::Metric>,
+    ) -> RowAccess {
+        self.access_at(&Subject::Element(element_obj(self.model, element)), metric, 1)
+    }
+
+    fn element_source(
+        &self,
+        handle: Id<Element>,
+        def: Id<ccineud_common::registry::ElementDef>,
+        value: &Element,
+        source: MetricSource,
+        pin: Option<Id<Pin>>,
+    ) -> RowAccess {
+        let def = match self.registry.element_def(def) {
+            Some(def) => def,
+            None => return RowAccess::Unsupported,
+        };
+        match source {
+            MetricSource::NodeVoltage { net, qty } => RowAccess::Voltage {
+                node: node_of_def_net(handle, def, net.net, self.assembly, self.layout),
+                nominal_kv: nominal_of(def, value),
+                qty,
+            },
+            MetricSource::PinVoltage { qty } => RowAccess::Voltage {
+                node: pin
+                    .or_else(|| value.ports.first().copied())
+                    .and_then(|pin| node_of_pin(pin, self.assembly, self.layout)),
+                nominal_kv: nominal_of(def, value),
+                qty,
+            },
+            MetricSource::PinCurrent => RowAccess::Current {
+                parts: pin
+                    .or_else(|| value.ports.first().copied())
+                    .and_then(|pin| self.pins.get(&pin).cloned())
+                    .unwrap_or_default(),
+            },
+            MetricSource::PinConnected => RowAccess::Connected {
+                connected: pin
+                    .or_else(|| value.ports.first().copied())
+                    .and_then(|pin| self.pins.get(&pin))
+                    .map(|parts| !parts.is_empty())
+                    .unwrap_or(false),
+            },
+            MetricSource::BranchCurrent { part, terminal } => RowAccess::BranchCurrent {
+                branch: part_handle(self.assembly, handle, part.prim)
+                    .and_then(|part| branch_index(self.layout, part, u32::from(terminal))),
+            },
+            MetricSource::CoreColumn { part, column } => RowAccess::CoreColumn {
+                column: part_handle(self.assembly, handle, part.prim)
+                    .and_then(|part| column_index(self.layout, part, u32::from(column))),
+            },
+            MetricSource::Param { param } => RowAccess::Param {
+                element: handle,
+                index: param.index() as usize,
+            },
+            MetricSource::State { slot } => RowAccess::State {
+                element: handle,
+                index: slot.index() as usize,
+            },
+            MetricSource::ObjectCount { role, filter } => RowAccess::Constant(
+                count_objects(self.model, self.registry, role, &filter) as f64,
+            ),
+            MetricSource::System { qty } => RowAccess::System(qty),
+            MetricSource::LineVoltage { .. }
+            | MetricSource::LineCurrent { .. }
+            | MetricSource::Derived { .. }
+            | MetricSource::Aggregate { .. } => RowAccess::Unsupported,
+        }
+    }
+
+    fn line_source(
+        &self,
+        handle: Id<Line>,
+        value: &Line,
+        source: MetricSource,
+    ) -> RowAccess {
+        match source {
+            MetricSource::LineVoltage { end, qty } => {
+                let pin = match end {
+                    End::From => value.a,
+                    End::To => value.b,
+                };
+                RowAccess::Voltage {
+                    node: node_of_pin(pin, self.assembly, self.layout),
+                    nominal_kv: None,
+                    qty,
+                }
+            }
+            MetricSource::LineCurrent { end } => match self.flows.get(&handle) {
+                Some(flow) => {
+                    let sign = match end {
+                        End::From => flow.sign_a,
+                        End::To => -flow.sign_a,
+                    };
+                    RowAccess::Current {
+                        parts: vec![(flow.branch, sign)],
+                    }
+                }
+                None => RowAccess::Current { parts: Vec::new() },
+            },
+            MetricSource::Param { param } => RowAccess::LineParam {
+                line: handle,
+                index: param.index() as usize,
+            },
+            _ => RowAccess::Unsupported,
+        }
+    }
+}
+
+fn element_obj(model: &WorldModel, element: Id<Element>) -> ccineud_common::proto::ObjId {
+    model
+        .element_id(element)
+        .unwrap_or(ccineud_common::proto::ObjId(0))
 }

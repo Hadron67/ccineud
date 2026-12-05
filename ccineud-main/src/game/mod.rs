@@ -11,8 +11,12 @@ use ccineud_core::config::Config;
 
 use crate::assemble::{assemble_all, AssembleError, Assembly};
 use crate::edit::undo::UndoStack;
+use crate::model::map::TerrainCache;
 use crate::model::WorldModel;
+use crate::sim::alarm::{AlarmCache, AlarmTable};
+use crate::sim::history::HistoryRing;
 use crate::sim::inject::Injector;
+use crate::sim::log::LogRing;
 use crate::sim::SceneCache;
 
 /// Solver state of one document.
@@ -49,6 +53,12 @@ pub struct RunState {
     pub solver: SolverState,
     /// Undo and redo lists of this document; never saved.
     pub undo: UndoStack,
+    /// Active alarms and their aggregation; never saved.
+    pub alarms: AlarmTable,
+    /// Statistic history ring (one sample per simulation second); never saved.
+    pub history: HistoryRing,
+    /// Runtime log ring; never saved.
+    pub log: LogRing,
 }
 
 impl Default for RunState {
@@ -64,6 +74,9 @@ impl Default for RunState {
             achieved_speed: 0.0,
             solver: SolverState::Ok,
             undo: UndoStack::new(),
+            alarms: AlarmTable::default(),
+            history: HistoryRing::with_capacity(crate::sim::history::HISTORY_CAPACITY),
+            log: LogRing::default(),
         }
     }
 }
@@ -77,6 +90,8 @@ pub struct Simulator {
     pub assembly: Assembly,
     /// Display table plus the row-aligned value accessors.
     pub scene: SceneCache,
+    /// Compiled alarm rules targeting the current model.
+    pub alarms: AlarmCache,
     /// Load-injection refresh bookkeeping.
     pub injector: Injector,
     /// Diagnostics of the last failed step.
@@ -108,6 +123,8 @@ pub struct GameWorld {
     pub sim: Simulator,
     /// Run state.
     pub run: RunState,
+    /// Terrain cache (loaded chunks); runtime state, never saved.
+    pub terrain: TerrainCache,
     /// Renderer UI blob (camera, panels, view flags).
     pub ui_blob: Vec<u8>,
 }
@@ -123,18 +140,26 @@ impl GameWorld {
         let mut core = ccineud_core::world::World::new(config);
         let mut assembly = assemble_all(&model, registry, &mut core)?;
         let scene = SceneCache::build(&model, registry, &core, &mut assembly);
+        let alarms = match core.layout() {
+            Ok(layout) => AlarmCache::build(&model, registry, &assembly, layout),
+            Err(_) => AlarmCache::default(),
+        };
+        let mut terrain = TerrainCache::default();
+        terrain.set_world(model.seed, crate::model::map::map_hash(&model.map.map));
         Ok(GameWorld {
             model,
             sim: Simulator {
                 core,
                 assembly,
                 scene,
+                alarms,
                 injector: Injector::new(),
                 diagnostics: Vec::new(),
                 achieved_wall: 0.0,
                 achieved_sim: 0.0,
             },
             run,
+            terrain,
             ui_blob: Vec::new(),
         })
     }

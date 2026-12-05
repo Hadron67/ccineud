@@ -186,6 +186,7 @@ pub struct Game {
     last_status: f64,
     last_stats: f64,
     pending_snapshot: BTreeSet<DocId>,
+    sent_diag: BTreeMap<DocId, Vec<proto::DiagItem>>,
 }
 
 impl std::fmt::Debug for Game {
@@ -250,6 +251,7 @@ impl Game {
             last_status: 0.0,
             last_stats: 0.0,
             pending_snapshot: BTreeSet::new(),
+            sent_diag: BTreeMap::new(),
         };
         match game.load_and_validate() {
             Ok(registry) => game.registry = Some(registry),
@@ -527,11 +529,17 @@ impl Game {
                 visible,
             } => self.on_terrain_request(doc, req, focus, visible),
             RenderMsg::RequestHistory { doc, range } => {
+                let samples = self
+                    .workspace
+                    .get(doc)
+                    .and_then(|document| document.session())
+                    .map(|session| session.history(range))
+                    .unwrap_or_default();
                 if self.workspace.get(doc).and_then(|d| d.session()).is_some() {
                     self.send(MainMsg::History {
                         doc,
                         range,
-                        samples: Vec::new(),
+                        samples,
                     });
                 }
             }
@@ -718,6 +726,8 @@ impl Game {
         self.send_workspace();
         self.send_file_result(req, op, Some(doc), None, Ok(()));
         self.last_snapshot = f64::NEG_INFINITY;
+        self.refresh_and_send_alarms(doc);
+        self.sync_diagnostics(doc);
         self.send_document_status(doc);
         self.send_stats(doc);
         self.send_snapshot(doc);
@@ -853,13 +863,58 @@ impl Game {
         focus: ChunkKey,
         visible: Vec<ChunkKey>,
     ) {
-        let mut keys = visible;
-        if !keys.contains(&focus) {
-            keys.push(focus);
+        let loaded = match self.workspace.get_mut(doc).and_then(|d| d.body.session_mut()) {
+            Some(session) => session.terrain_request(req, focus, &visible),
+            None => return,
+        };
+        for (chunk, terrain) in loaded {
+            self.send(MainMsg::Terrain {
+                doc,
+                req,
+                chunk,
+                cells: terrain.cells(),
+            });
         }
-        keys.sort_by_key(|key| (key.cy, key.cx));
-        keys.dedup();
-        self.send_terrain_chunks(doc, req, &keys);
+    }
+
+    /// Generates queued terrain for the active document, with the per-tick
+    /// budget and the unload hysteresis.
+    fn process_terrain(&mut self) {
+        let doc = match self.workspace.active() {
+            Some(doc) => doc,
+            None => return,
+        };
+        let chunks = match self.workspace.get_mut(doc).and_then(|d| d.body.session_mut()) {
+            Some(session) => session.terrain_step(crate::model::map::LOAD_BUDGET),
+            None => return,
+        };
+        for (chunk, req, terrain) in chunks {
+            self.send(MainMsg::Terrain {
+                doc,
+                req,
+                chunk,
+                cells: terrain.cells(),
+            });
+        }
+    }
+
+    /// Regenerates the chunks touched by a map edit and pushes them.
+    fn push_terrain_edits(&mut self, doc: DocId, keys: &[ChunkKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let chunks = match self.workspace.get_mut(doc).and_then(|d| d.body.session_mut()) {
+            Some(session) => session.terrain_edited(keys),
+            None => return,
+        };
+        for (chunk, terrain) in chunks {
+            self.send(MainMsg::Terrain {
+                doc,
+                req: 0,
+                chunk,
+                cells: terrain.cells(),
+            });
+        }
     }
 
     fn on_resync(&mut self, doc: DocId) {
@@ -948,7 +1003,9 @@ impl Game {
         for message in messages {
             self.send(message);
         }
-        self.send_terrain_chunks(doc, 0, &tile_chunks);
+        self.push_terrain_edits(doc, &tile_chunks);
+        self.refresh_and_send_alarms(doc);
+        self.sync_diagnostics(doc);
     }
 
     fn on_ops(&mut self, doc: DocId, req: u32, ops: &[RuntimeOp]) {
@@ -1015,6 +1072,8 @@ impl Game {
         for message in messages {
             self.send(message);
         }
+        self.refresh_and_send_alarms(doc);
+        self.sync_diagnostics(doc);
     }
 
     fn sync_document_state(&mut self, doc: DocId) {
@@ -1041,53 +1100,6 @@ impl Game {
             }
             None => true,
         }
-    }
-
-    fn send_terrain_chunks(&mut self, doc: DocId, req: u32, keys: &[ccineud_common::registry::ChunkKey]) {
-        if keys.is_empty() {
-            return;
-        }
-        let chunks = match self.generate_chunks(doc, keys) {
-            Some(chunks) => chunks,
-            None => return,
-        };
-        for (chunk, terrain) in chunks {
-            self.send(MainMsg::Terrain {
-                doc,
-                req,
-                chunk,
-                cells: terrain.cells(),
-            });
-        }
-    }
-
-    fn generate_chunks(
-        &self,
-        doc: DocId,
-        keys: &[ccineud_common::registry::ChunkKey],
-    ) -> Option<Vec<(ccineud_common::registry::ChunkKey, ccineud_common::registry::ChunkTerrain)>> {
-        let (seed, spec, edits) = match self.workspace.get(doc).and_then(|d| d.session()) {
-            Some(session) => (
-                session.world.model.seed,
-                session.world.model.map.map.clone(),
-                session.world.model.map.edits.clone(),
-            ),
-            None => return None,
-        };
-        let registry = self.registry.as_ref()?;
-        let mut chunks = Vec::with_capacity(keys.len());
-        for key in keys {
-            let mut terrain = ccineud_common::registry::mapgen::generate_chunk(
-                &spec, seed, *key, registry,
-            );
-            if let Some(edit) = edits.get(key) {
-                for (index, tile) in edit.tiles.iter() {
-                    terrain.tiles.set(*index, *tile);
-                }
-            }
-            chunks.push((*key, terrain));
-        }
-        Some(chunks)
     }
 
     // ---- simulation ----
@@ -1121,6 +1133,9 @@ impl Game {
                 self.send(status);
             }
         }
+        for doc in self.workspace.ids() {
+            self.sync_diagnostics(doc);
+        }
     }
 
     /// Sends a snapshot for the active document when it is due.
@@ -1134,6 +1149,7 @@ impl Game {
             return;
         }
         self.last_snapshot = time;
+        self.refresh_and_send_alarms(doc);
         self.send_snapshot(doc);
     }
 
@@ -1177,7 +1193,7 @@ impl Game {
                     doc,
                     sim_time: session.world.run.sim_time,
                     solver: solver_view(&session.world),
-                    alarms: 0,
+                    alarms: session.alarms().len().min(u16::MAX as usize) as u16,
                 }),
                 None => None,
             },
@@ -1197,6 +1213,8 @@ impl Game {
         self.last_status = time;
         let ids = self.workspace.ids();
         for doc in ids {
+            self.refresh_and_send_alarms(doc);
+            self.sync_diagnostics(doc);
             self.send_document_status(doc);
         }
         if let Some(doc) = self.workspace.active() {
@@ -1218,6 +1236,79 @@ impl Game {
                     self.last_stats = time;
                     self.send_stats(doc);
                 }
+            }
+        }
+    }
+
+    // ---- alarms, diagnostics and logs ----
+
+    /// Re-evaluates the document's alarm rules and sends the delta.
+    fn refresh_and_send_alarms(&mut self, doc: DocId) {
+        let changed = match self.workspace.get_mut(doc).and_then(|d| d.body.session_mut()) {
+            Some(session) => session.refresh_alarms(),
+            None => return,
+        };
+        let _ = changed;
+        let delta = match self.workspace.get_mut(doc).and_then(|d| d.body.session_mut()) {
+            Some(session) => session.take_alarm_delta(),
+            None => return,
+        };
+        if let Some(delta) = delta {
+            self.send(MainMsg::Alarms {
+                doc,
+                add: delta.add,
+                update: delta.update,
+                remove: delta.remove,
+            });
+        }
+    }
+
+    /// Sends the document's core diagnostics when they changed.
+    fn sync_diagnostics(&mut self, doc: DocId) {
+        let items: Vec<proto::DiagItem> = match self
+            .workspace
+            .get(doc)
+            .and_then(|document| document.body.session())
+        {
+            Some(session) => session
+                .world
+                .sim
+                .diagnostics
+                .iter()
+                .map(|diag| proto::DiagItem {
+                    severity: match diag.severity {
+                        ccineud_core::diag::Severity::Error => proto::Severity::Error,
+                        ccineud_core::diag::Severity::Warning => proto::Severity::Warning,
+                        ccineud_core::diag::Severity::Info => proto::Severity::Info,
+                    },
+                    code: diag.code as u16,
+                    subjects: Vec::new(),
+                    params: Vec::new(),
+                })
+                .collect(),
+            None => return,
+        };
+        if self.sent_diag.get(&doc) == Some(&items) {
+            return;
+        }
+        if items.is_empty() {
+            self.sent_diag.remove(&doc);
+        } else {
+            self.sent_diag.insert(doc, items.clone());
+        }
+        self.send(MainMsg::Diag { doc, items });
+    }
+
+    /// Drains the per-document log rings into one message each.
+    fn flush_logs(&mut self) {
+        let ids = self.workspace.ids();
+        for doc in ids {
+            let entries = match self.workspace.get_mut(doc).and_then(|d| d.body.session_mut()) {
+                Some(session) => session.take_log(),
+                None => continue,
+            };
+            if !entries.is_empty() {
+                self.send(MainMsg::Log { doc, entries });
             }
         }
     }
@@ -1338,6 +1429,8 @@ impl Game {
                 sandbox: stats.sandbox,
             });
         }
+        self.refresh_and_send_alarms(doc);
+        self.sync_diagnostics(doc);
         self.last_snapshot = f64::NEG_INFINITY;
         if let Some((req, op)) = request {
             self.send_file_result(req, op, Some(doc), None, Ok(()));
@@ -1388,8 +1481,10 @@ impl MainHandler for Game {
         self.advance_loading();
         self.maintain_paused_documents();
         self.advance_simulations(ctx.dt);
+        self.process_terrain();
         self.sample_active(ctx.time);
         self.send_periodic(ctx.time);
+        self.flush_logs();
         self.flush(ctx.outbox);
         if self.want_exit {
             Flow::Exit

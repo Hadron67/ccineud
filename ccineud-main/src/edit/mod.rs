@@ -19,12 +19,13 @@ pub use clipboard::Clipboard;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ccineud_common::proto::{
-    CmdOp, ObjId, ObjKind, ObjRef, RouteNodeWire, RuntimeOp,
+    CmdOp, LogKind, ObjId, ObjKind, ObjRef, RouteNodeWire, RuntimeOp,
 };
 use ccineud_common::registry::{
     ChunkKey, ConductorType, Dims, GroupId, ParamSet, Registry, Role, StateSet, StateValue, Tile,
     TileRect,
 };
+use ccineud_core::diag::Diagnostics;
 use ccineud_core::world::World;
 use ccineud_util::Id;
 
@@ -260,6 +261,8 @@ pub struct EditCtx<'a> {
     pub clipboard: &'a mut Clipboard,
     /// Current solver state, read before and written back by the session.
     pub solver: SolverState,
+    /// Last commit diagnostics; written when `finish_edits` rejects the batch.
+    pub diagnostics: &'a mut Diagnostics,
     /// Objects created by the operation currently running. Kept on the context
     /// so a partially applied command (paste) still records what it created.
     created: Vec<ObjId>,
@@ -307,9 +310,21 @@ impl EditCtx<'_> {
                 result.is_ok()
             } else {
                 match result {
-                    Ok(()) => self.core.finish_edits().is_ok(),
-                    Err(AssembleError::Core(_))
-                    | Err(AssembleError::Code(ErrorCode::CORE_INVALID))
+                    Ok(()) => match self.core.finish_edits() {
+                        Ok(_) => {
+                            self.diagnostics.clear();
+                            true
+                        }
+                        Err(diagnostics) => {
+                            *self.diagnostics = diagnostics;
+                            false
+                        }
+                    },
+                    Err(AssembleError::Core(diagnostics)) => {
+                        *self.diagnostics = diagnostics;
+                        false
+                    }
+                    Err(AssembleError::Code(ErrorCode::CORE_INVALID))
                     | Err(AssembleError::Code(_)) => false,
                 }
             };
@@ -1742,6 +1757,7 @@ impl GameSession {
             undo: &mut self.world.run.undo,
             clipboard: &mut self.clipboard,
             solver,
+            diagnostics: &mut self.world.sim.diagnostics,
             created: Vec::new(),
             #[cfg(feature = "testkit")]
             overrides: &mut self.overrides,
@@ -1758,6 +1774,10 @@ impl GameSession {
         }
         let state_changed = outcome.state_changed;
         outcome.state_changed = state_changed;
+        if !outcome.changes.is_empty() || outcome.tiles_changed {
+            let subjects = outcome.changes.iter().map(|change| change.obj).collect();
+            self.log(LogKind::Edit, subjects, None);
+        }
         outcome
     }
 
@@ -1821,7 +1841,13 @@ impl GameSession {
                 }
             }
             if !failed {
-                failed = self.world.sim.core.finish_edits().is_err();
+                match self.world.sim.core.finish_edits() {
+                    Ok(_) => self.world.sim.diagnostics.clear(),
+                    Err(diagnostics) => {
+                        self.world.sim.diagnostics = diagnostics;
+                        failed = true;
+                    }
+                }
             }
             self.world.model.bump_version();
             self.world.sim.assembly.binding.world_version = self.world.model.version;
@@ -1853,6 +1879,10 @@ impl GameSession {
                     });
                 }
             }
+        }
+        if !outcome.changes.is_empty() || outcome.run_changed || outcome.state_changed {
+            let subjects = outcome.changes.iter().map(|change| change.obj).collect();
+            self.log(LogKind::Op, subjects, None);
         }
         outcome
     }

@@ -4,6 +4,72 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 7 轮）：M3 收尾（告警、历史、日志、地形缓存）
+
+### 告警与诊断
+
+- 新增 `sim/alarm.rs`：
+  - `AlarmCache` 在结构提交（`rebuild_scene`）与建世界时编译全部 `AlarmRule`：解析每个规则的主体集合（`System`／`Element`／`Line`／`Pin`）与每个 `Arg(k)` 的取值访问器；采样时只走编译好的访问器。
+  - `AccessContext`（`sim/scene.rs`）统一「主体 + 度量 → 访问器」的解析，支持 `NodeVoltage`、`PinVoltage/Current/Connected`、`LineVoltage/Current`、`BranchCurrent`、`CoreColumn`、`Param`、`State`、`ObjectCount`、`System`，以及本轮补上的 `Derived` 与 `Aggregate`（`RowAccess` 新增两个变体，聚合在元素上按标签过滤）。
+  - 规则程序用现有 `prim::program::eval`；`Arg/Stat/Limit` 全部接通。`Stat(k)` 在每次求值时现算统计规则值。
+  - 稳定 id = FNV-1a(`code`, 排序后的主体集合)；`AlarmTable` 保留持续告警的 `since`，条件消失即删；`GroupBy::ElementDef` 聚合成一条告警，`params = [计数]`。
+  - 求解失败 / 结构失败额外合成一条错误级告警（code 取第一条错误诊断的 core 码），诊断清空后消失。
+- `RunState.alarms` 保存当前告警、按主体的最高级别与已下发集合；`Alarms { add, update, remove }` 按文档下发。
+- 诊断：`EditCtx` 现在把 `finish_edits`/装配失败的 `Diagnostics` 写进 `Simulator.diagnostics`；`Game` 在 `Diag` 内容变化时发 `Diag`（恢复时发空表）。`DocStatus.alarms` 取当前告警数。
+- 求值节奏：激活文档随 10 Hz 快照求值；全部已加载文档每墙钟秒随 `DocStatus` 求值一次；激活、编辑批、操作批之后立即求值并补发增量。
+
+### 历史与日志
+
+- 新增 `sim/history.rs`（`HistoryRing`，容量 600 个样本 = 10 分钟）：每 10 个仿真刻（1 s 仿真）在成功推进后采一个 `StatRule` 样本；`RequestHistory` 按 `(from_sim, to_sim)` 过滤后回 `History`（已排序）。
+- 新增 `sim/log.rs`（`LogRing`，容量 256）：成功编辑批（`Edit`）、操作批（`Op`）、告警增删（`Alarm`）追加条目；`Game` 每 tick 把待发条目合并成一条 `Log`。打开/新建文档从空日志开始。
+
+### 地形缓存
+
+- 新增 `model/map.rs`：`TerrainCache`（`LoadedChunk { terrain, edit_epoch, last_used, last_requested }`、`pending` 队列、`focus`、最近请求的加载集、tick 计数）。
+  - `TerrainRequest` 记录请求并把「可见块 + 焦点 1 块余量」按 `(Chebyshev(focus), cy, cx)` 入队；已加载且 `edit_epoch` 相符的块立即按本次 `req` 重发。
+  - 每 tick 在仿真之后为**激活文档**生成至多 `LOAD_BUDGET = 2` 块并回 `Terrain`（`req` 回显请求号）；焦点余量的非请求块用同一次 `req` 推送。
+  - 卸载：不在最近加载集且连续 `UNLOAD_DELAY = 300` tick 未请求的块移除；超过 `CACHE_BUDGET = 4096` 时按 `last_used` 淘汰。缓存按 `(seed, map_hash)` 失效（`map_hash` 是 `MapSpec` 编码后的 FNV-1a）。
+  - `SetMapEdit` 走 `terrain_edited`：按新覆盖立即重生成受影响块、写入缓存并以 `req = 0` 推送。
+  - `TerrainCache::generate` 统一「生成 + 覆盖」；重载同一块与卸载前逐位相同（有回归用例）。
+- `GameWorld.terrain` 持有缓存；`WorldFull` 重同步不要求重建（`set_world` 对同一 `(seed, map_hash)` 是空操作）。
+
+### 场景表
+
+- 元件/线路/端口/系统行统一经 `AccessContext` 解析；`Derived`（程序 + 参数）与 `Aggregate`（标签过滤 + 聚合）不再写 0。
+- 旧的行内解析函数（`element_metric_access`/`line_metric_access`）删除，避免两套解析分叉。
+
+### `testkit`
+
+- `Sim`：`alarms()`、`history(range)`、`terrain()`、`force_solver_failure()`、`set_solver_config(SolverConfigPatch)`。
+- `Harness`：`history(doc, range)`、`alarms(doc)`、`diag(doc)`、`logs(doc)`、`terrain_request(doc, focus, visible) -> (req, [(req, chunk)])`、`terrain_events()`。
+- `Peer`：`Alarms` 增量对账（add 不得重复、update/remove 必须存在）、`Diag`/`Log`/`History`/`Terrain` 落镜像；`Terrain` 校验 1024 格；`DocStatus.alarms` 必须等于已知告警数。
+- 新用例：`tests/it_alarm.rs` 4 个（分组告警与 id 稳定、编辑日志、强制求解失败与编辑后恢复、历史节奏）、`tests/it_map.rs` 4 个（请求去重与 `req` 回显、缓存重发、卸载后逐位重载、铺地重生成）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 172 + 4 个忽略项、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 4（it_alarm）+ 10（it_asm）+ 6（it_bind）+ 4（it_map）+ 3（it_ops）+ 3（it_scenario）+ 6（it_scene）+ 1 doctest、`ccineud-util` 11。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **`GroupBy::ElementDef` 告警的 `params` 是 `[计数]`**：文档只说 `params` 是数字参数；按 `INV-SCENE-07` 的「未取电 N 户」把触发主体数写进 `params[0]`。
+2. **诊断告警主体暂为空**：core 诊断的句柄还没有 core → 模型的反查表，`Alarms` 里合成的错误告警 `subjects` 为空（`IT-ALARM-009` 的对象映射留待反查表）。`Diag` 消息同样只带 code/severity。
+3. **告警求值频率**：除激活文档的 10 Hz 外，其它已加载文档每墙钟秒求值一次（随 `DocStatus`），并额外在编辑/操作/激活后求值；这比文档「按文档、有变化时」更保守，但保证告警计数与 `DocStatus.alarms` 一致。
+4. **历史容量固定 600**：文档写「容量来自内容/配置」，当前内容没有该字段，先在 main 用常量；`RunState.stats` 缓存（最近一次汇总）仍未建，`Stats` 由 `sample_stats` 现算。
+5. **目标（`ObjectiveRule`）未接入**：首版内容 `objectives` 为空；`Objectives` 消息仍未发。
+6. **`SceneCache` 的 `Aggregate` 只聚合元素**：首版内容没有线路/系统聚合度量；帧内 `Aggregate` 在构建期按标签过滤元素并逐个解析。
+7. **地形缓存的 `map_hash` 由 `MapSpec` 的 `Encode` 字节做 FNV-1a**：文档只要求「规范化哈希」，没有规定算法；同一 `(seed, map_hash)` 保留缓存，换图清空。
+8. **`SetMapEdit` 的 `Terrain` 即时重生成不受每 tick 2 块预算限制**：文档说「块已加载时直接改受影响格子并回发」，实现按新覆盖整块重生成并写回缓存（单块成本与一次请求相同）。
+9. **`Terrain` 的请求去重**：同一请求里重复的块只处理一次；焦点余量块用同一 `req` 额外推送（文档允许）。
+10. **日志条目还没有存档/存储事件**：`LogKind::Storage`/`Session` 的写入点留到文件里程碑；打开文件时日志为空已满足「运行期日志清空」。
+
+### 下一步（建议顺序）
+
+1. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` 持久段 + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账；`Open`/`Save`/`SaveAs` 替换临时 `BadRequest`。
+2. **M5 文件与多文档**：`file.<id>` 写入/删除、自动保存、关闭/退出语义、`DocStatus` 每秒汇总、日志的存储事件。
+3. **M3 剩余**：目标规则与 `Objectives`、`RunState.stats` 缓存、core 句柄 → 模型对象反查（诊断告警主体、`IT-ALARM-009`）、告警级别显示度量、隐式欧拉窗口。
+4. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
+
 ## 本轮完成（第 6 轮）：M3 仿真、显示表与统计
 
 ### 仿真时钟与推进
@@ -319,9 +385,9 @@
 
 ## 下一步（建议顺序）
 
-1. **M3 仿真与显示**：`Simulator` 的 10 Hz 推进（`advance` 与 tick 内推进共用）、`RunState` 时钟/流速/暂停与欠账、注入刷新（256 次预算轮转）、显示表与快照（`Table`/`Snapshot` 接入新文件完成与结构提交）、告警/统计/历史、`TerrainCache`（按焦点排队、每 tick 地形预算、卸载迟滞）；`Peer` 与 `Oracle` 随表/快照/告警补齐，`Sim::advance`/`force_solver_failure`/`set_solver_config` 接入。
-2. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账（`IT-BIND-012` 留在这里）；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
-3. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总；`Harness` 的文件操作与 `MemStorage` 适配。
+1. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` 持久段 + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账（`IT-BIND-012` 留在这里）；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
+2. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总、日志的存储事件；`Harness` 的文件操作与 `MemStorage` 适配。
+3. **M3 剩余**：目标规则与 `Objectives`、`RunState.stats` 缓存、core 句柄 → 模型对象反查（诊断主体映射、`IT-ALARM-009`）、告警级别显示度量、隐式欧拉窗口。
 4. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
 
 每轮完成后更新本文件的「本轮完成」与差异清单，并保持 `cargo test --workspace` 全绿。

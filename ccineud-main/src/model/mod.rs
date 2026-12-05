@@ -8,6 +8,7 @@
 pub mod create;
 pub mod layout;
 pub mod line_groups;
+pub mod map;
 pub mod params;
 
 use std::collections::BTreeMap;

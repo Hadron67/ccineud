@@ -1016,3 +1016,77 @@ impl Game {
         }
     }
 }
+
+/// A patch of the runtime-tunable solver configuration.
+///
+/// Construction-time fields (`step_levels`, `omega_ref`, `init`) are not part
+/// of the patch: the core world fixes them when it is built.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SolverConfigPatch {
+    /// Newton absolute tolerance.
+    pub atol: Option<f64>,
+    /// Newton relative tolerance.
+    pub rtol: Option<f64>,
+    /// Newton iteration limit.
+    pub max_iter: Option<u32>,
+    /// Step attempts before a step is rejected.
+    pub max_attempts: Option<u32>,
+    /// Duration of the implicit-Euler window.
+    pub implicit_euler_window: Option<f64>,
+    /// Reference-frequency update interval.
+    pub omega_update_interval: Option<f64>,
+    /// Sensitivity storage mode.
+    pub h_mode: Option<ccineud_core::config::HMode>,
+    /// Event-table capacity (must not shrink below the current event count).
+    pub event_capacity: Option<usize>,
+}
+
+impl GameSession {
+    /// Applies a runtime-tunable solver configuration patch to this session.
+    ///
+    /// Only the fields present in the patch change; `None` keeps the value.
+    /// Rejected configurations leave the session untouched.
+    pub fn set_solver_config(&mut self, patch: SolverConfigPatch) -> Result<(), ErrorCode> {
+        let mut config = self.world.sim.core.config().clone();
+        if let Some(value) = patch.atol {
+            config.atol = value;
+        }
+        if let Some(value) = patch.rtol {
+            config.rtol = value;
+        }
+        if let Some(value) = patch.max_iter {
+            config.max_iter = value;
+        }
+        if let Some(value) = patch.max_attempts {
+            config.max_attempts = value;
+        }
+        if let Some(value) = patch.implicit_euler_window {
+            config.implicit_euler_window = value;
+        }
+        if let Some(value) = patch.omega_update_interval {
+            config.omega_update_interval = value;
+        }
+        if let Some(value) = patch.h_mode {
+            config.h_mode = value;
+        }
+        if let Some(value) = patch.event_capacity {
+            config.event_capacity = value;
+        }
+        self.world
+            .sim
+            .core
+            .set_config(config)
+            .map_err(|_| ErrorCode::CORE_INVALID)
+    }
+
+    /// Forces the next advance to fail by tightening the Newton limits until no
+    /// step can converge.
+    pub fn force_solver_failure(&mut self) {
+        let mut config = self.world.sim.core.config().clone();
+        config.atol = 0.0;
+        config.rtol = 0.0;
+        config.max_iter = 1;
+        config.max_attempts = 1;
+        let _ = self.world.sim.core.set_config(config);
+    }
+}

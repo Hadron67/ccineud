@@ -4,14 +4,17 @@
 //! ownership tables, plan caches). Every mutating call goes through the same
 //! function the main loop uses; `Sim` never re-implements semantics.
 
-use ccineud_common::proto::{CmdOp, SceneTable};
+use ccineud_common::proto::{CmdOp, HistoryRange, HistorySample, SceneTable};
 use ccineud_main::edit::EditOutcome;
 use ccineud_main::game::GameWorld;
 use ccineud_main::session::GameSession;
+use ccineud_main::sim::alarm::AlarmTable;
 use ccineud_main::sim::stats::StatsSample;
 use ccineud_main::sim::SceneSample;
 use ccineud_main::sim::SimSummary;
-use ccineud_main::testkit::{AssemblyEquivalence, AssemblySummary, BindingReport};
+use ccineud_main::testkit::{
+    AssemblyEquivalence, AssemblySummary, BindingReport, SolverConfigPatch,
+};
 
 /// A direct-path view of one loaded document.
 #[derive(Debug)]
@@ -79,6 +82,34 @@ impl<'a> Sim<'a> {
     /// The product read-only world view.
     pub fn world(&self) -> &GameWorld {
         &self.session.world
+    }
+
+    /// The terrain cache of the session.
+    pub fn terrain(&self) -> &ccineud_main::model::map::TerrainCache {
+        &self.session.world.terrain
+    }
+
+    /// The live alarm table of the session.
+    pub fn alarms(&self) -> &AlarmTable {
+        self.session.alarms()
+    }
+
+    /// History samples inside a range.
+    pub fn history(&self, range: HistoryRange) -> Vec<HistorySample> {
+        self.session.history(range)
+    }
+
+    /// Forces the next advance to fail (solver-limit injection).
+    pub fn force_solver_failure(&mut self) {
+        self.session.force_solver_failure();
+    }
+
+    /// Patches the runtime-tunable solver configuration.
+    pub fn set_solver_config(
+        &mut self,
+        patch: SolverConfigPatch,
+    ) -> Result<(), ccineud_common::proto::ErrorCode> {
+        self.session.set_solver_config(patch)
     }
 
     /// The number of batches applied through this view.

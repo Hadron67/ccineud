@@ -56,6 +56,16 @@ pub struct DocMirror {
     pub stats: Option<(Vec<f32>, proto::SandboxCounts)>,
     /// Last `DocStatus` payload: time, solver and alarm count.
     pub status: Option<(f64, SolverView, u16)>,
+    /// Live alarms by id.
+    pub alarms: BTreeMap<u32, proto::Alarm>,
+    /// Latest diagnostics.
+    pub diag: Vec<proto::DiagItem>,
+    /// Log entries received so far.
+    pub logs: Vec<proto::LogEntry>,
+    /// Last history response.
+    pub history: Option<(proto::HistoryRange, Vec<proto::HistorySample>)>,
+    /// Terrain by chunk: the request id it last arrived with and the cells.
+    pub terrain: BTreeMap<ccineud_common::registry::ChunkKey, (u32, Vec<ccineud_common::registry::TileCell>)>,
 }
 
 impl Default for DocMirror {
@@ -74,6 +84,11 @@ impl Default for DocMirror {
             values: None,
             stats: None,
             status: None,
+            alarms: BTreeMap::new(),
+            diag: Vec::new(),
+            logs: Vec::new(),
+            history: None,
+            terrain: BTreeMap::new(),
         }
     }
 }
@@ -104,6 +119,7 @@ pub struct Peer {
     file_results: BTreeMap<u32, Result<(), proto::ErrorCode>>,
     tick: u64,
     quit_seen: bool,
+    terrain_events: Vec<(DocId, u32, ccineud_common::registry::ChunkKey)>,
 }
 
 impl Peer {
@@ -122,6 +138,7 @@ impl Peer {
             file_results: BTreeMap::new(),
             tick: 0,
             quit_seen: false,
+            terrain_events: Vec::new(),
         }
     }
 
@@ -342,11 +359,25 @@ impl Peer {
                     },
                 );
             }
-            MainMsg::Terrain { doc, .. } => {
-                if !self.docs.contains_key(&doc) {
-                    problems.push(format!("Terrain for unknown document {doc:?}"));
+            MainMsg::Terrain {
+                doc,
+                req,
+                chunk,
+                cells,
+            } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    if cells.len() != ccineud_common::registry::TILES_PER_CHUNK as usize {
+                        problems.push(format!(
+                            "Terrain for {doc:?} has {} cells, expected {}",
+                            cells.len(),
+                            ccineud_common::registry::TILES_PER_CHUNK
+                        ));
+                    }
+                    mirror.terrain.insert(chunk, (req, cells));
+                    self.terrain_events.push((doc, req, chunk));
                 }
-            }
+                None => problems.push(format!("Terrain for unknown document {doc:?}")),
+            },
             MainMsg::FileList { entries, .. } => {
                 self.files = entries;
             }
@@ -441,10 +472,65 @@ impl Peer {
                 alarms,
             } => match self.docs.get_mut(&doc) {
                 Some(mirror) => {
+                    if alarms as usize != mirror.alarms.len() {
+                        problems.push(format!(
+                            "DocStatus alarm count {alarms} differs from {} known alarms for {doc:?}",
+                            mirror.alarms.len()
+                        ));
+                    }
                     mirror.status = Some((sim_time, solver, alarms));
                 }
                 None => problems.push(format!("DocStatus for unknown document {doc:?}")),
             },
+            MainMsg::Alarms {
+                doc,
+                add,
+                update,
+                remove,
+            } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    for alarm in add {
+                        if mirror.alarms.insert(alarm.id, alarm.clone()).is_some() {
+                            problems.push(format!("duplicate alarm {:?} for {doc:?}", alarm.id));
+                        }
+                    }
+                    for alarm in update {
+                        if mirror.alarms.insert(alarm.id, alarm.clone()).is_none() {
+                            problems.push(format!("update of unknown alarm {alarm:?} for {doc:?}"));
+                        }
+                    }
+                    for id in remove {
+                        if mirror.alarms.remove(&id).is_none() {
+                            problems.push(format!("removal of unknown alarm {id} for {doc:?}"));
+                        }
+                    }
+                }
+                None => problems.push(format!("Alarms for unknown document {doc:?}")),
+            },
+            MainMsg::Diag { doc, items } => match self.docs.get_mut(&doc) {
+                Some(mirror) => mirror.diag = items,
+                None => problems.push(format!("Diag for unknown document {doc:?}")),
+            },
+            MainMsg::Log { doc, entries } => match self.docs.get_mut(&doc) {
+                Some(mirror) => mirror.logs.extend(entries),
+                None => problems.push(format!("Log for unknown document {doc:?}")),
+            },
+            MainMsg::History { doc, range, samples } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    for sample in &samples {
+                        if sample.sim_time < range.from_sim || sample.sim_time > range.to_sim {
+                            problems.push(format!("history sample outside range for {doc:?}"));
+                        }
+                    }
+                    mirror.history = Some((range, samples));
+                }
+                None => problems.push(format!("History for unknown document {doc:?}")),
+            },
+            MainMsg::Objectives { doc, .. } => {
+                if !self.docs.contains_key(&doc) {
+                    problems.push(format!("Objectives for unknown document {doc:?}"));
+                }
+            }
             _ => {}
         }
         for problem in problems {
@@ -542,6 +628,40 @@ impl Peer {
         self.docs
             .get(&doc)
             .and_then(|mirror| mirror.values.as_deref())
+    }
+
+    /// The live alarms of a document.
+    pub fn alarms(&self, doc: DocId) -> Option<&BTreeMap<u32, proto::Alarm>> {
+        self.docs.get(&doc).map(|mirror| &mirror.alarms)
+    }
+
+    /// The latest diagnostics of a document.
+    pub fn diag(&self, doc: DocId) -> Option<&[proto::DiagItem]> {
+        self.docs.get(&doc).map(|mirror| mirror.diag.as_slice())
+    }
+
+    /// The log entries received for a document.
+    pub fn logs(&self, doc: DocId) -> Option<&[proto::LogEntry]> {
+        self.docs.get(&doc).map(|mirror| mirror.logs.as_slice())
+    }
+
+    /// Every terrain message received so far as `(doc, req, chunk)`.
+    pub fn terrain_events(&self) -> &[(DocId, u32, ccineud_common::registry::ChunkKey)] {
+        &self.terrain_events
+    }
+
+    /// The terrain a document has received, by chunk.
+    pub fn terrain(
+        &self,
+        doc: DocId,
+    ) -> Option<&BTreeMap<ccineud_common::registry::ChunkKey, (u32, Vec<ccineud_common::registry::TileCell>)>>
+    {
+        self.docs.get(&doc).map(|mirror| &mirror.terrain)
+    }
+
+    /// The last history response of a document.
+    pub fn history(&self, doc: DocId) -> Option<&(proto::HistoryRange, Vec<proto::HistorySample>)> {
+        self.docs.get(&doc).and_then(|mirror| mirror.history.as_ref())
     }
 
     /// The number of snapshots received for a document.

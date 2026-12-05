@@ -10,11 +10,17 @@
 //! voltages; the refresh reads only core state, model parameters and
 //! `sim_time`, so saving and restoring a document resumes bit-for-bit.
 
+pub mod alarm;
+pub mod history;
 pub mod inject;
+pub mod log;
 pub mod scene;
 pub mod stats;
 
+pub use alarm::{AlarmCache, AlarmDelta, AlarmTable};
+pub use history::HistoryRing;
 pub use inject::{refresh_injections, InjectReport};
+pub use log::LogRing;
 pub use scene::{SceneCache, SceneSample};
 
 use ccineud_core::diag::Diagnostics;
@@ -211,6 +217,7 @@ impl GameSession {
                 }
                 self.world.run.solver = SolverState::Ok;
                 advance.steps += 1;
+                self.record_history();
                 false
             }
             Err(diagnostics) => {
