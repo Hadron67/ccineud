@@ -431,3 +431,269 @@ fn it_alarm_009_core_diagnostics_map_to_model_subjects() {
         .values()
         .all(|alarm| alarm.code != Code::LimitSaturated.as_u16()));
 }
+
+// ---------------------------------------------------------------------------
+// IT-ALARM-008/017: subjects/params/text keys and level aggregation
+// ---------------------------------------------------------------------------
+
+/// Presses a rule over the residential load power into the baseline registry.
+fn push_load_rule(
+    registry: &mut ccineud_common::registry::Registry,
+    metric: Id<ccineud_common::registry::Metric>,
+    filter: TagFilter,
+    threshold: f64,
+    code: u16,
+    level: AlarmLevel,
+    text_key: &str,
+) {
+    registry.programs.push(ExprProgram::new(vec![
+        Instr::Arg(0),
+        Instr::Push(threshold),
+        Instr::Cmp(CmpOp::Gt),
+    ]));
+    let program = Id::new((registry.programs.len() - 1) as u32);
+    registry.rules.alarms.push(AlarmRule {
+        code,
+        level,
+        subject: AlarmSubject::Element,
+        filter,
+        program,
+        args: vec![metric],
+        group: None,
+        text_key: L10nKey::new(text_key),
+    });
+}
+
+/// Three load-power rules with distinct levels and thresholds:
+/// `44` warns above 5 kW, `42` warns above 10 kW, `43` errors above 20 kW.
+fn severity_alarm_fixture() -> Fixture {
+    let mut registry = ccineud_common::content::build();
+    let metric = registry
+        .metrics
+        .iter()
+        .position(|metric| metric.key.as_str() == "metric.element.load")
+        .map(|index| Id::new(index as u32))
+        .expect("the load metric exists");
+    let load_tag = registry.tag_id("load").expect("the load tag exists");
+    for def in &mut registry.element_defs {
+        if def.tags.contains(load_tag) && !def.metrics.contains(&metric) {
+            def.metrics.push(metric);
+        }
+    }
+    let mut tags = ccineud_common::registry::TagSet::new();
+    tags.insert(load_tag);
+    let filter = TagFilter {
+        all: tags,
+        ..TagFilter::default()
+    };
+    push_load_rule(
+        &mut registry,
+        metric,
+        filter.clone(),
+        5.0,
+        44,
+        AlarmLevel::Warning,
+        "alarm.load_base",
+    );
+    push_load_rule(
+        &mut registry,
+        metric,
+        filter.clone(),
+        10.0,
+        42,
+        AlarmLevel::Warning,
+        "alarm.load_warn",
+    );
+    push_load_rule(
+        &mut registry,
+        metric,
+        filter,
+        20.0,
+        43,
+        AlarmLevel::Error,
+        "alarm.load_error",
+    );
+    registry.content = registry.compute_content_hash();
+    Fixture {
+        name: "severity-alarm",
+        registry,
+    }
+}
+
+#[test]
+fn it_alarm_008_subjects_params_and_text_keys_are_resolvable() {
+    let mut harness = Harness::new(severity_alarm_fixture());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    let (load, _params) = residential_load(&harness, doc);
+    for _ in 0..4 {
+        harness.tick();
+    }
+
+    let alarms: Vec<ccineud_common::proto::Alarm> =
+        harness.alarms(doc).values().cloned().collect();
+    assert_eq!(alarms.len(), 3, "the 30 kW preset trips all three rules");
+    let registry = harness.registry().clone();
+    for alarm in &alarms {
+        // Subjects are real object ids, not table indices.
+        assert_eq!(alarm.subjects.len(), 1, "{alarm:?}");
+        let subject = match &alarm.subjects[0] {
+            ccineud_common::proto::Subject::Element(obj) => *obj,
+            other => panic!("a load alarm points at an element: {other:?}"),
+        };
+        assert_eq!(subject, load, "{alarm:?}");
+        assert!(
+            harness.session(doc).world.model.obj(subject).is_some(),
+            "the subject resolves in the model"
+        );
+
+        // Parameters are the numeric metric readings, not opaque bytes.
+        assert_eq!(alarm.params.len(), 1, "{alarm:?}");
+        assert!(alarm.params[0].is_finite(), "{alarm:?}");
+        assert_eq!(alarm.params[0], 30.0, "the rule reads p_kw");
+
+        // The alarm code resolves to the rule that produced it, and that rule
+        // declares a text key.
+        let rule = registry
+            .rules
+            .alarms
+            .iter()
+            .find(|rule| rule.code == alarm.code)
+            .unwrap_or_else(|| panic!("no rule for code {}", alarm.code));
+        assert!(
+            rule.text_key.as_str().starts_with("alarm."),
+            "rule {} text key {:?}",
+            rule.code,
+            rule.text_key
+        );
+        let expected = match alarm.code {
+            44 => "alarm.load_base",
+            42 => "alarm.load_warn",
+            43 => "alarm.load_error",
+            other => panic!("unexpected alarm code {other}"),
+        };
+        assert_eq!(rule.text_key.as_str(), expected);
+    }
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_alarm_017_levels_aggregate_and_the_list_orders_by_level_and_time() {
+    let mut harness = Harness::new(severity_alarm_fixture());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    let (load, params) = residential_load(&harness, doc);
+    for _ in 0..4 {
+        harness.tick();
+    }
+
+    // Only the lowest threshold trips: one warning row, level 2 on the object.
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::SetParams {
+            obj: load,
+            params: with_load_power(&params, 6.0),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    let alarms = harness.alarms(doc);
+    assert_eq!(alarms.len(), 1);
+    let base_since = alarms
+        .values()
+        .next()
+        .expect("the base warning")
+        .since;
+    assert_eq!(harness.session(doc).alarms().level_of(load), 1);
+    let ordered: Vec<u16> = harness
+        .session(doc)
+        .alarms()
+        .ordered()
+        .iter()
+        .map(|alarm| alarm.code)
+        .collect();
+    assert_eq!(ordered, vec![44]);
+
+    // Advancing the clock makes the next alarm start strictly later.
+    for _ in 0..12 {
+        harness.tick();
+    }
+
+    // A second warning joins; same level, so the older condition leads.
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::SetParams {
+            obj: load,
+            params: with_load_power(&params, 15.0),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert_eq!(harness.alarms(doc).len(), 2);
+    assert_eq!(harness.session(doc).alarms().level_of(load), 1);
+    let ordered: Vec<u16> = harness
+        .session(doc)
+        .alarms()
+        .ordered()
+        .iter()
+        .map(|alarm| alarm.code)
+        .collect();
+    assert_eq!(ordered, vec![44, 42], "older warning first");
+    let (base_since_again, warn_since) = {
+        let table = harness.session(doc).alarms();
+        let base = table
+            .ordered()
+            .into_iter()
+            .find(|alarm| alarm.code == 44)
+            .expect("the base warning persists");
+        let warn = table
+            .ordered()
+            .into_iter()
+            .find(|alarm| alarm.code == 42)
+            .expect("the second warning");
+        (base.since, warn.since)
+    };
+    assert_eq!(base_since_again, base_since, "a persisting alarm keeps `since`");
+    assert!(
+        warn_since > base_since,
+        "the newer alarm starts later: {warn_since} > {base_since}"
+    );
+
+    // The error joins and leads the list; the object shows one highest level.
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::SetParams {
+            obj: load,
+            params: with_load_power(&params, 30.0),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert_eq!(harness.alarms(doc).len(), 3);
+    assert_eq!(
+        harness.session(doc).alarms().level_of(load),
+        2,
+        "one highest level per object"
+    );
+    let ordered: Vec<u16> = harness
+        .session(doc)
+        .alarms()
+        .ordered()
+        .iter()
+        .map(|alarm| alarm.code)
+        .collect();
+    assert_eq!(ordered, vec![43, 44, 42]);
+
+    // Clearing the conditions removes every row, and the peer mirror sees the
+    // removals (a removal of an unknown id is a protocol problem).
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::SetParams {
+            obj: load,
+            params: with_load_power(&params, 5.0),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert!(harness.alarms(doc).is_empty(), "badges cleared");
+    assert!(harness.session(doc).alarms().is_empty());
+    assert!(harness.session(doc).alarms().ordered().is_empty());
+    assert_eq!(harness.session(doc).alarms().level_of(load), 0);
+    harness.assert_invariants();
+}

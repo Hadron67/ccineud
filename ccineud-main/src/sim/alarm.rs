@@ -352,6 +352,23 @@ impl AlarmTable {
         self.rows.values()
     }
 
+    /// The full list in display order: highest level first, then the oldest
+    /// condition first, then id.
+    ///
+    /// The renderer keeps its own mirror of `Alarms` and sorts that list; this
+    /// accessor gives main-side consumers (debug panels, tooling and tests) the
+    /// same canonical order without changing the delta order on the wire.
+    pub fn ordered(&self) -> Vec<&Alarm> {
+        let mut rows: Vec<&Alarm> = self.rows.values().collect();
+        rows.sort_by(|a, b| {
+            b.level
+                .cmp(&a.level)
+                .then(a.since.total_cmp(&b.since))
+                .then(a.id.cmp(&b.id))
+        });
+        rows
+    }
+
     /// Highest level shown on one object, if any.
     pub fn level_of(&self, obj: ObjId) -> u8 {
         self.levels.get(&obj).copied().unwrap_or(0)

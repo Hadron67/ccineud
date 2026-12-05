@@ -4,6 +4,49 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 27 轮）：`IT-ALARM-008/017` 告警主体/参数与级别聚合
+
+### `IT-ALARM-008`：主体、参数与文本键
+
+- 新增 `severity_alarm_fixture`（`tests/it_alarm.rs`）：在首版内容上叠三条居民负荷功率规则（`44` 警告 > 5 kW、`42` 警告 > 10 kW、`43` 错误 > 20 kW），阈值刻意分层以便同一对象上同时出现多条不同级别的告警。
+- 用例在 `preset.example`（单台 30 kW 居民负荷）上等三条规定全部触发，逐条断言：
+  - `subjects` 是真实 `ObjId`（`Subject::Element(load)`），能在模型里解析，不是表下标；
+  - `params` 是有限的数字（该规则读 `p_kw`，值为 30.0）；
+  - `code` 能查回注册表里的 `AlarmRule`，其 `text_key` 非空且以 `alarm.` 开头，并逐码核对到具体键名（`alarm.load_base/load_warn/load_error`）；
+  - 消息经协议解码后检查（`harness.alarms` 读的是对端镜像），因此同时覆盖 `Subject`/`Alarm` 的线格式。
+- 说明：`Alarm` 线格式只带 `code` 与数字参数，不带文本；文本键的解析路径是「`code` → 规则 → `text_key`」，用例按这条路径断言。
+
+### `IT-ALARM-017`：级别聚合与列表顺序
+
+- 新增 `AlarmTable::ordered()`（`ccineud-main/src/sim/alarm.rs`）：完整列表按「级别降序 → `since` 升序 → id 升序」返回。线格式的增量顺序不变（`take_delta` 仍按 id 遍历），渲染侧按自己的文档对镜像排序；该访问器给 main 侧调试面板/工具与用例一个确定的规范顺序。
+- 用例按时间推进制造「同级别、不同起始时刻」的告警：
+  - p = 6 kW → 只有 `44`，对象级别为 1（警告）、列表 `[44]`；
+  - 推进 12 tick 后 p = 15 kW → `44`、`42` 同级别，列表 `[44, 42]`（旧的在前），且 `44` 的 `since` 保持不变、`42` 的 `since` 严格更晚；
+  - p = 30 kW → `43`（错误）加入，对象级别升为 2，列表 `[43, 44, 42]`（级别优先，同级按时间）；
+  - p = 5 kW → 三行全部删除，`level_of == 0`、`ordered()` 为空，对端镜像也清空（删除未知 id 会被对端检查报错，因此这条断言覆盖「徽标清除」的消息路径）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：**445 passed、0 failed、17 ignored**（新增 2 条）。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+- 产品代码只新增 `AlarmTable::ordered()`（约 15 行，无既有调用点改动）；其余为测试夹具与用例。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **级别有两套编号**：`Alarm.level`（线格式与 `AlarmTable::level_of`）是 `AlarmLevel::index()`（信息 0 / 警告 1 / 错误 2），而显示表里的 `metric.alarm.level` 会 `+1`（0 无 / 1 信息 / 2 警告 / 3 错误，见 `it_scene_009`）。用例分别按两套语义断言，避免把「对象徽标级别」与「显示行级别」混用。
+2. **列表顺序放在 main 的 `AlarmTable::ordered()`**：文档要求「完整列表按级别与时间排序」，但 `Alarms` 是增量消息，渲染侧本来就要按级别排序自己的镜像（`ccineud-render.md` 的告警列表一节）。因此实现保留线上增量顺序，另给 main 侧一个规范顺序，不改变协议行为。
+3. **「每个对象最多一条最高级别告警行」用 `level_of` 表达**：完整表仍保留每个对象的多条告警行（不同 code/主体组合），对象上显示的行由单一 `level_of` 值（及显示表的单行）决定。用例同时检查多行共存与单一最高级别。
+4. **`text_key` 的解析是间接的**：`Alarm` 不携带文本键；用例通过 `code` 反查规则。若将来同一 `code` 允许出现在多条规则里，这条解析路径需要按「规则 id」而不是 `code` 落定。
+5. **新夹具与 `load_alarm_fixture` 分开**：原用例断言「只有一个聚合告警」，本轮三条规则会改变该断言，因此另建夹具而不改旧用例。
+6. **`ordered()` 的排序键是 `(level desc, since asc, id asc)`**：文档只写「按级别与时间」，同级同时刻的次序由 id 决定（稳定且确定）。
+
+### 下一步（建议顺序）
+
+1. **`IT-ALARM-001/002/003`**：电压上下限按额定电压查表、频率 49.8/50.2、负载率 80%/100% 的边界（首版内容只带频率规则，其余需要在夹具里补规则）。
+2. **`IT-ALARM-004/005/016`**：未接线端子/无接地（`PinConnected`、`ObjectCount`）与 `alternate_thresholds` 的数据驱动。
+3. **`IT-ALARM-010/018` 与 `IT-PERF-012`**：`finish_edits` 失败诊断、1000 负荷同时失电的告警风暴有界性、1 h 长跑的资源有界与确定性。
+4. **既有待办**：存档补强、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 26 轮）：`IT-REG-016/020/022` 与内容刷新的缓存生命周期
 
 ### `IT-REG-016`：线路几何黄金值
