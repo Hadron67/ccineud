@@ -222,6 +222,17 @@ pub struct ScaleWorld {
     pub lines: usize,
 }
 
+/// Active power of one scale-world dwelling, in kW.
+///
+/// The content preset is a 30 kW house; a thousand-bus chain of those puts
+/// 60 MW behind one feeder and collapses the voltage, which makes the probe
+/// measure the collapse rather than the scale. The scale world keeps the
+/// element count and turns each house into a small, well-behaved load.
+const SCALE_LOAD_KW: f64 = 0.5;
+
+/// Reactive power of one scale-world dwelling, in kvar.
+const SCALE_LOAD_KVAR: f64 = 0.1;
+
 /// Builds a target-scale world through the direct edit path.
 ///
 /// `elements` counts the buses and loads (`loads` residential loads, the rest
@@ -254,7 +265,7 @@ pub fn scale_world(
     }
     let mut load_ops = Vec::with_capacity(loads);
     for index in 0..loads {
-        load_ops.push(place_op(
+        let mut op = place_op(
             &registry,
             "element.load.residential",
             TileRect::new((index % 200) as i32 * 4, 40 + (index / 200) as i32 * 4, 2, 2),
@@ -262,7 +273,15 @@ pub fn scale_world(
                 DiagramPos::new(bus_of(index, loads, buses) as i32 * 80, 100),
                 0,
             )),
-        ));
+        );
+        if let CmdOp::Place { params, .. } = &mut op {
+            *params = ParamSet::from_values(vec![
+                ParamValue::Real(SCALE_LOAD_KW),
+                ParamValue::Real(SCALE_LOAD_KVAR),
+                ParamValue::Int(1),
+            ]);
+        }
+        load_ops.push(op);
     }
     // The presets leave the machine idle; a scale world needs it excited and
     // its neutral tied to a grounding network, exactly like the example scene.
