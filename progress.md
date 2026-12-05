@@ -38,12 +38,12 @@
 - `Oracle`：`INV-MODEL-01/03/04/05/06` 的主体与绑定报告；`assert_session_invariants` 对每个已加载文档运行。
 - `Rng`：splitmix64（`next_u64`/`below`/`range`/`pick`），不引入第三方随机库。
 - `Scenario`：每条构造方法 = 一条命令/运行操作，走协议路径并断言 `Ack` 成功；`element`/`structure`/`prop`/`line`（按元件 + 端口定位引脚）/`tap`/`state`/`group`/`undo`/`redo`。
-- 测试：`tests/it_asm.rs` 9 个（示例场景两全局节点与绑定、短线路组 `Resistive`、长线路组 `Mutual`、结构元件空单位、单元件重建不动其它单位句柄、拆组与撤销合并、脚本化增量等价（放置/连线/移动/改路由/改参数/删线/撤销/立塔/移塔/删塔）、绑定版本同步、篡改绑定被报告）；`tests/it_scenario.rs` 3 个（Scenario 协议路径冒烟、4 个种子 × 24 步随机编辑序列每步等价与不变式、拒绝的编辑不破坏装配）。
-- 本轮覆盖的用例：`IT-ASM-001..007/009..011/014..017` 的主要断言、`IT-BIND-001..005/011` 的主要断言、`IT-RAND` 的种子式骨架；`IT-ASM-008` 的随机化版本已接入（固定种子可复现）。
+- 测试：`tests/it_asm.rs` 10 个（示例场景两全局节点与绑定、短线路组 `Resistive` 与其电阻阻值公式、长线路组 `Mutual` 与其 `L`/`C` 矩阵逐元素公式（`L = diag(x0·ℓ/ω)`、`C = diag(c0·ℓ/2)`、对称）、结构元件空单位、单元件重建不动其它单位句柄、拆组与撤销合并、脚本化增量等价（放置/连线/移动/改路由/改参数/删线/撤销/立塔/移塔/删塔）、绑定版本同步、篡改绑定被报告）；`tests/it_scenario.rs` 3 个（Scenario 协议路径冒烟、4 个种子 × 24 步随机编辑序列每步等价与不变式、拒绝的编辑不破坏装配）。
+- 本轮覆盖的用例：`IT-ASM-001..011/014..017` 的主要断言（含 `Mutual`/`Resistive` 矩阵与阻值的逐元素黄金值）、`IT-BIND-001..005/011` 的主要断言、`IT-RAND` 的种子式骨架；`IT-ASM-008` 的随机化版本已接入（固定种子可复现）。
 
 ### 测试基线
 
-- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 221（另 3 忽略）、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 9 + 3 + 1 doctest、`ccineud-util` 11。
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 221（另 3 忽略）、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 10 + 3 + 1 doctest、`ccineud-util` 11。
 - `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
 
 ### 本轮补出的语义（与文档的差异）

@@ -7,6 +7,7 @@
 //! step.
 
 use ccineud_common::proto::{CmdOp, ObjId, ObjKind, ObjRef, RouteNodeWire};
+use ccineud_core::model::ElementData;
 use ccineud_common::registry::{
     ConductorType, DiagramPos, Dims, ElementDef, GeoPos, Key, ParamSet, StateValue, TileRect,
 };
@@ -197,6 +198,32 @@ fn it_asm_002_a_short_three_phase_group_is_resistive() {
     assert_eq!(unit.parts.len(), 3, "one resistor per phase");
     for (part, _) in &unit.parts {
         assert!(matches!(part, PartRef::Line { part: LinePartRef::Resistor(_), .. }));
+    }
+    // Each short member becomes a resistor ``R = max(r0 * length_km, 1e-6)``.
+    {
+        let session = harness.session(doc);
+        let netlist = session.core().netlist();
+        for (part, handle) in &unit.parts {
+            let PartRef::Line {
+                part: LinePartRef::Resistor(phase),
+                ..
+            } = part
+            else {
+                panic!("unexpected part {part:?}");
+            };
+            let member = group.members[*phase as usize];
+            let length = match session.world.model.obj(member) {
+                Some(ccineud_main::id::ObjSlot::Line(handle)) => {
+                    session.world.model.line(handle).expect("line").length_km
+                }
+                other => panic!("line expected: {other:?}"),
+            };
+            let element = netlist.elements.get(*handle).expect("a core element");
+            match &element.data {
+                ElementData::Resistor { r } => approx(*r, (0.131 * length).max(1.0e-6)),
+                other => panic!("resistor expected: {other:?}"),
+            }
+        }
     }
     let report = harness.session(doc).binding_report();
     assert!(report.valid, "{:?}", report.problems);
@@ -676,4 +703,117 @@ fn it_bind_002_a_tampered_binding_is_reported() {
         },
         NodeRef::Earth,
     );
+}
+
+fn approx(actual: f64, expected: f64) {
+    let tolerance = 1e-12_f64.max(expected.abs() * 1e-12);
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "expected {expected}, got {actual}"
+    );
+}
+
+#[test]
+fn it_asm_008_group_matrices_follow_the_formula() {
+    use ccineud_core::model::ElementData;
+
+    let mut harness = Harness::new(Fixture::baseline());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    let registry = harness.registry().clone();
+    let bus = def_of(&registry, "element.bus");
+    assert_ok(&harness.cmd(
+        doc,
+        &[
+            place_op(&registry, bus, TileRect::new(100, 100, 8, 2), Some((DiagramPos::new(0, 0), 0))),
+            place_op(&registry, bus, TileRect::new(400, 100, 8, 2), Some((DiagramPos::new(60, 0), 0))),
+        ],
+    ));
+    let model = &harness.session(doc).world.model;
+    let buses = elements_of_def(model, bus);
+    let ops: Vec<CmdOp> = (0..3)
+        .map(|phase| line_op(&registry, pin(model, buses[0], phase), pin(model, buses[1], phase)))
+        .collect();
+    assert_ok(&harness.cmd(doc, &ops));
+
+    let (group, unit) = {
+        let summary = harness.sim(doc).assembly();
+        let group = summary.groups.first().expect("group").clone();
+        let unit = summary
+            .units
+            .iter()
+            .find(|unit| unit.unit == UnitRef::LineGroup(group.lead))
+            .expect("group unit")
+            .clone();
+        (group, unit)
+    };
+    assert_eq!(
+        group.mode,
+        ccineud_main::model::line_groups::LineMode::Mutual
+    );
+    let ell = group.length_km;
+    let omega = std::f64::consts::TAU * 50.0;
+    let session = harness.session(doc);
+    let netlist = session.core().netlist();
+    let mut series = 0;
+    let mut caps = 0;
+    for (part, handle) in &unit.parts {
+        let element = netlist.elements.get(*handle).expect("a core element");
+        match (part, &element.data) {
+            (
+                PartRef::Line {
+                    part: LinePartRef::Series,
+                    ..
+                },
+                ElementData::MutualNetwork(network),
+            ) => {
+                series += 1;
+                assert_eq!(network.ports(), 3);
+                assert_eq!(network.r().len(), 3);
+                for value in network.r() {
+                    approx(*value, (0.131 * ell).max(1.0e-6));
+                }
+                let inductance = network.l0m();
+                assert_eq!((inductance.rows, inductance.cols), (3, 3));
+                for row in 0..3 {
+                    for column in 0..3 {
+                        let expected = if row == column {
+                            // x0 = 0.401 ohm/km, kx = 0.
+                            0.401 * ell / omega
+                        } else {
+                            0.0
+                        };
+                        approx(inductance.data[row * 3 + column], expected);
+                        approx(
+                            inductance.data[row * 3 + column],
+                            inductance.data[column * 3 + row],
+                        );
+                    }
+                }
+            }
+            (
+                PartRef::Line {
+                    part: LinePartRef::CapFrom | LinePartRef::CapTo,
+                    ..
+                },
+                ElementData::CapacitorNetwork { c },
+            ) => {
+                caps += 1;
+                assert_eq!((c.rows, c.cols), (3, 3));
+                for row in 0..3 {
+                    for column in 0..3 {
+                        let expected = if row == column {
+                            // c0 = 9e-9 F/km, half at each end.
+                            9.0e-9 * ell / 2.0
+                        } else {
+                            0.0
+                        };
+                        approx(c.data[row * 3 + column], expected);
+                    }
+                }
+            }
+            _ => panic!("unexpected group part {part:?}"),
+        }
+    }
+    assert_eq!((series, caps), (1, 2));
 }
