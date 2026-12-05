@@ -132,6 +132,9 @@ pub struct Assembly {
     pub plans: PlanCache,
     /// Pin to network key.
     pub pin_nets: BTreeMap<Id<Pin>, NetKey>,
+    /// Owned node per network key (the binding table holds the same data; this
+    /// index makes terminal lookups constant time while editing).
+    pub nodes: BTreeMap<NodeKey, NodeId>,
     /// Recognised groups.
     pub groups: Vec<LineGroup>,
     /// Ownership table.
@@ -142,12 +145,21 @@ pub struct Assembly {
 /// from scratch (the handles are assigned during assembly).
 #[derive(Clone, Debug, Default)]
 pub struct BindingDraft {
+    /// Model version the table was built for.
+    pub world_version: u64,
     /// Earth handle placeholder.
     pub earth: u32,
     /// Ground handle placeholder.
     pub ground: u32,
     /// Units in assembly order.
     pub units: Vec<UnitBinding>,
+}
+
+impl BindingDraft {
+    /// The unit binding for a key.
+    pub fn unit(&self, unit: UnitKey) -> Option<&UnitBinding> {
+        self.units.iter().find(|entry| entry.unit == unit)
+    }
 }
 
 /// Assembly failure.
@@ -181,8 +193,10 @@ pub fn assemble_all(
     let mut assembly = Assembly {
         plans: PlanCache::new(),
         pin_nets: BTreeMap::new(),
+        nodes: BTreeMap::new(),
         groups: Vec::new(),
         binding: BindingDraft {
+            world_version: model.version,
             earth: earth.index(),
             ground: ground.index(),
             units: Vec::new(),
@@ -192,13 +206,57 @@ pub fn assemble_all(
     for handle in handles {
         add_element_unit(model, registry, core, &mut assembly, handle)?;
     }
-    assembly.groups = line_groups::identify(model, registry);
-    rebuild_groups(model, registry, core, &mut assembly)?;
+    let groups = line_groups::identify(model, registry);
+    for group in &groups {
+        let parts = add_group(model, core, &assembly, group)?;
+        assembly.binding.units.push(UnitBinding {
+            unit: UnitKey::LineGroup(group.lead),
+            nodes: Vec::new(),
+            parts,
+        });
+    }
+    assembly.groups = groups;
+    assembly.binding.units.sort_by_key(|unit| unit.unit);
     core.finish_edits().map_err(AssembleError::Core)?;
     Ok(assembly)
 }
 
-/// Rebuilds the given element units and every line group.
+/// Whether two recognitions of the same group key describe the same unit: the
+/// same members (phase order), the same assembly mode and the same terminal
+/// pins. The length and the conductor rows may change without a structural
+/// rebuild (that is a numeric update).
+fn same_structure(old: &LineGroup, new: &LineGroup) -> bool {
+    old.members == new.members && old.mode == new.mode && old.ends == new.ends
+}
+
+/// Whether any member end of a group attaches to a dirty element, in which case
+/// the group's terminals point at nodes that are about to be replaced.
+fn group_touches_element(
+    model: &WorldModel,
+    group: &LineGroup,
+    dirty: &std::collections::BTreeSet<Id<Element>>,
+) -> bool {
+    if dirty.is_empty() {
+        return false;
+    }
+    group.anchors.iter().any(|element| dirty.contains(element))
+        || group.ends.iter().any(|(a, b)| {
+            [*a, *b].iter().any(|pin| {
+                model
+                    .pin(*pin)
+                    .map(|pin| dirty.contains(&pin.owner))
+                    .unwrap_or(true)
+            })
+        })
+}
+
+/// Rebuilds the elements and line groups touched by one command batch.
+///
+/// Only the dirty elements are removed and re-added; line groups are kept
+/// unless their identity changed or one of their ends hangs on a rebuilt
+/// element. Groups that only changed length or conductor data are updated with
+/// `modify_element`, so their core state is preserved. The caller runs
+/// `finish_edits` once at the end of the batch.
 pub fn rebuild_dirty(
     model: &WorldModel,
     registry: &Registry,
@@ -206,41 +264,100 @@ pub fn rebuild_dirty(
     assembly: &mut Assembly,
     dirty_elements: &[Id<Element>],
 ) -> Result<(), AssembleError> {
-    for handle in dirty_elements {
-        remove_element_unit(core, assembly, *handle);
-    }
-    for handle in dirty_elements {
-        if model.element(*handle).is_some() {
-            add_element_unit(model, registry, core, assembly, *handle)?;
+    let dirty: std::collections::BTreeSet<Id<Element>> = dirty_elements.iter().copied().collect();
+    let new_groups = line_groups::identify(model, registry);
+    let old_groups = std::mem::take(&mut assembly.groups);
+
+    let mut stale: std::collections::BTreeSet<Id<Line>> = std::collections::BTreeSet::new();
+    for old in &old_groups {
+        let keep = match new_groups.iter().find(|new| new.lead == old.lead) {
+            Some(new) => same_structure(old, new) && !group_touches_element(model, new, &dirty),
+            None => false,
+        };
+        if !keep {
+            stale.insert(old.lead);
         }
     }
-    assembly.groups = line_groups::identify(model, registry);
-    rebuild_groups(model, registry, core, assembly)?;
-    core.finish_edits().map_err(AssembleError::Core)?;
+    for lead in stale.iter().rev() {
+        remove_group_unit(core, assembly, *lead);
+    }
+
+    for element in &dirty {
+        remove_element_unit(model, core, assembly, *element);
+    }
+    for element in &dirty {
+        if model.element(*element).is_some() {
+            add_element_unit(model, registry, core, assembly, *element)?;
+        }
+    }
+
+    for group in &new_groups {
+        if assembly
+            .binding
+            .unit(UnitKey::LineGroup(group.lead))
+            .is_some()
+        {
+            if let Some(old) = old_groups.iter().find(|old| old.lead == group.lead) {
+                if old.length_km.to_bits() != group.length_km.to_bits()
+                    || old.conductors != group.conductors
+                {
+                    update_group_values(model, group, core, assembly)?;
+                }
+            }
+        } else {
+            let parts = add_group(model, core, assembly, group)?;
+            assembly.binding.units.push(UnitBinding {
+                unit: UnitKey::LineGroup(group.lead),
+                nodes: Vec::new(),
+                parts,
+            });
+        }
+    }
+    assembly.groups = new_groups;
+    assembly.binding.units.sort_by_key(|unit| unit.unit);
     Ok(())
 }
 
-fn remove_element_unit(core: &mut World, assembly: &mut Assembly, element: Id<Element>) {
-    if let Some(unit) = assembly
+fn remove_group_unit(core: &mut World, assembly: &mut Assembly, lead: Id<Line>) {
+    if let Some(index) = assembly
+        .binding
+        .units
+        .iter()
+        .position(|unit| unit.unit == UnitKey::LineGroup(lead))
+    {
+        let unit = assembly.binding.units.remove(index);
+        for (_, part) in unit.parts.iter().rev() {
+            let _ = core.remove_element(*part);
+        }
+    }
+}
+
+fn remove_element_unit(
+    model: &WorldModel,
+    core: &mut World,
+    assembly: &mut Assembly,
+    element: Id<Element>,
+) {
+    if let Some(element_ref) = model.element(element) {
+        for pin in element_ref.ports.iter().chain(element_ref.taps.iter()) {
+            assembly.pin_nets.remove(pin);
+        }
+    }
+    if let Some(index) = assembly
         .binding
         .units
         .iter()
         .position(|unit| unit.unit == UnitKey::Element(element))
     {
-        let binding = assembly.binding.units.remove(unit);
+        let binding = assembly.binding.units.remove(index);
         for (_, part) in binding.parts.iter().rev() {
             let _ = core.remove_element(*part);
         }
-        for (_, node) in binding.nodes.iter().rev() {
+        for (key, node) in binding.nodes.iter().rev() {
+            assembly.nodes.remove(key);
             let _ = core.remove_node(*node);
         }
     }
-    assembly.pin_nets.retain(|pin, _| {
-        // The pin set is not known here; stale entries are overwritten when the
-        // element is added again and never queried for deleted pins.
-        let _ = pin;
-        true
-    });
 }
 
 fn add_element_unit(
@@ -275,13 +392,12 @@ fn add_element_unit(
         let node = match kind {
             crate::plan::NetKind::Internal => {
                 let node = core.add_node();
-                owned.push((
-                    NodeKey::ElementDefNet {
-                        element: handle,
-                        net: slot as u16,
-                    },
-                    node,
-                ));
+                let key = NodeKey::ElementDefNet {
+                    element: handle,
+                    net: slot as u16,
+                };
+                assembly.nodes.insert(key, node);
+                owned.push((key, node));
                 Some(node)
             }
             crate::plan::NetKind::WorldGround => Some(NodeId::new(
@@ -512,53 +628,133 @@ fn pin_node(
         .pin_nets
         .get(&pin)
         .ok_or(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))?;
-    // The core node is looked up through the binding of the owning element.
-    let owner = model.pin(pin).map(|p| p.owner).ok_or(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))?;
-    let net = match key {
-        NetKey::ElementDefNet { net, .. } => *net,
+    match key {
         // A pin on a grounding/earth net is a line end on the global node.
-        NetKey::Earth => return Ok(NodeId::new(assembly.binding.earth)),
-        NetKey::WorldGround => return Ok(NodeId::new(assembly.binding.ground)),
-    };
-    for unit in &assembly.binding.units {
-        if unit.unit == UnitKey::Element(owner) {
-            for (node_key, node) in &unit.nodes {
-                let NodeKey::ElementDefNet { net: n, .. } = node_key;
-                if *n == net {
-                    return Ok(*node);
-                }
+        NetKey::Earth => Ok(NodeId::new(assembly.binding.earth)),
+        NetKey::WorldGround => Ok(NodeId::new(assembly.binding.ground)),
+        NetKey::ElementDefNet { element, net } => {
+            let owner = model
+                .pin(pin)
+                .map(|pin| pin.owner)
+                .ok_or(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))?;
+            if owner != *element {
+                return Err(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT));
             }
+            assembly
+                .nodes
+                .get(&NodeKey::ElementDefNet {
+                    element: *element,
+                    net: *net,
+                })
+                .copied()
+                .ok_or(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))
         }
     }
-    Err(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))
 }
 
-fn rebuild_groups(
+/// Rewrites the numeric data of one element (state writes and parameter
+/// changes) without touching the topology. The plan's primitive numbering is
+/// stable, so the owned parts are updated in place.
+pub fn update_element(
     model: &WorldModel,
-    _registry: &Registry,
+    registry: &Registry,
     core: &mut World,
     assembly: &mut Assembly,
+    element: Id<Element>,
 ) -> Result<(), AssembleError> {
-    // Drop existing group units (they own no nodes).
-    let mut index = 0;
-    while index < assembly.binding.units.len() {
-        if matches!(assembly.binding.units[index].unit, UnitKey::LineGroup(_)) {
-            let unit = assembly.binding.units.remove(index);
-            for (_, part) in unit.parts.iter().rev() {
-                let _ = core.remove_element(*part);
-            }
-        } else {
-            index += 1;
-        }
+    let value = model
+        .element(element)
+        .ok_or(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))?;
+    let def = registry
+        .element_def(value.def)
+        .ok_or(AssembleError::Code(ErrorCode::UNKNOWN_ELEMENT_DEF))?;
+    let plan = assembly
+        .plans
+        .get(value.def, def, value.dims.as_slice())
+        .map_err(AssembleError::Code)?
+        .clone();
+    let parts: Vec<(u16, ElementId)> = match assembly.binding.unit(UnitKey::Element(element)) {
+        Some(unit) => unit
+            .parts
+            .iter()
+            .filter_map(|(key, handle)| match key {
+                PartKey::Prim { prim, .. } => Some((*prim, *handle)),
+                PartKey::LineGroupPart { .. } => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut env = EvalEnv::plan(
+        &value.params,
+        &value.states,
+        &value.dims,
+        1.0,
+        &registry.tables,
+        &registry.rules.thresholds,
+    );
+    let mut stack = Vec::new();
+    for (prim_index, handle) in parts {
+        let prim = plan
+            .prims
+            .iter()
+            .find(|prim| prim.prim == prim_index)
+            .ok_or(AssembleError::Code(ErrorCode::FIELD_NOT_SUPPORTED))?;
+        let data = build_prim_data(def, prim, &mut env, &mut stack)?;
+        core.modify_element(handle, data)
+            .map_err(AssembleError::Core)?;
     }
-    let groups = assembly.groups.clone();
-    for group in &groups {
-        let parts = add_group(model, core, assembly, group)?;
-        assembly.binding.units.push(UnitBinding {
-            unit: UnitKey::LineGroup(group.lead),
-            nodes: Vec::new(),
-            parts,
-        });
+    Ok(())
+}
+
+fn update_group_values(
+    model: &WorldModel,
+    group: &LineGroup,
+    core: &mut World,
+    assembly: &Assembly,
+) -> Result<(), AssembleError> {
+    let unit = match assembly.binding.unit(UnitKey::LineGroup(group.lead)) {
+        Some(unit) => unit,
+        None => return Ok(()),
+    };
+    let n = group.members.len();
+    for (key, handle) in &unit.parts {
+        let name = match *key {
+            PartKey::LineGroupPart { part, .. } => part,
+            PartKey::Prim { .. } => continue,
+        };
+        let data = match (group.mode, name) {
+            (LineMode::Resistive, LinePart::Resistor(phase)) => {
+                let row = match group.conductors.get(phase as usize) {
+                    Some(row) => row,
+                    None => return Err(AssembleError::Code(ErrorCode::FIELD_NOT_SUPPORTED)),
+                };
+                let member = match group.members.get(phase as usize) {
+                    Some(member) => *member,
+                    None => return Err(AssembleError::Code(ErrorCode::FIELD_NOT_SUPPORTED)),
+                };
+                let length = model
+                    .line(member)
+                    .map(|line| line.length_km)
+                    .ok_or(AssembleError::Code(ErrorCode::UNKNOWN_OBJECT))?;
+                ElementData::resistor((row.r0 * length).max(1.0e-6))
+            }
+            (LineMode::Mutual, LinePart::Series) => {
+                let (r, l, _) = mutual_matrices(group);
+                ElementData::mutual_network(r, 1.0, l)
+            }
+            (LineMode::Mutual, LinePart::CapFrom) => {
+                let (_, _, c) = mutual_matrices(group);
+                ElementData::capacitor_network(c)
+            }
+            (LineMode::Mutual, LinePart::CapTo) => {
+                let (_, _, c) = mutual_matrices(group);
+                ElementData::capacitor_network(c)
+            }
+            _ => return Err(AssembleError::Code(ErrorCode::FIELD_NOT_SUPPORTED)),
+        };
+        let _ = n;
+        core.modify_element(*handle, data)
+            .map_err(AssembleError::Core)?;
     }
     Ok(())
 }

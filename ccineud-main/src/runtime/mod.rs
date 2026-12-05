@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 
 use ccineud_common::proto::{
-    self, DocId, DocState, EditorKind, ErrorCode, FileId, FileKind, FileOp, MainMsg, ObjKind,
-    ObjRef, PortRefWire, RenderMsg, RouteNodeWire, RoutePortWire, SolverView,
+    self, CmdOp, DocId, DocState, EditorKind, ErrorCode, FileId, FileKind, FileOp, MainMsg,
+    RenderMsg, RuntimeOp, SolverView,
 };
 use ccineud_common::registry::{ChunkKey, MapPreset, Registry};
 use ccineud_lib::message::Message;
@@ -28,8 +28,8 @@ use crate::error::{BootError, ContentError};
 use crate::file::{self, AppSettings, FileIndex};
 use crate::game::{GameWorld, SolverState};
 use crate::loading::{LoadingJob, LoadingStep};
-use crate::model::WorldModel;
 use crate::session::GameSession;
+use crate::wire;
 use crate::workspace::{DocBody, Document, Workspace};
 
 /// Build identity reported by `Welcome`.
@@ -495,16 +495,8 @@ impl Game {
                 self.settings_dirty = true;
             }
             RenderMsg::FileCmd { req, op } => self.on_file_cmd(req, op),
-            RenderMsg::Cmd { doc, req, .. } => self.on_ack_failure(
-                doc,
-                req,
-                self.loaded_error(doc, ErrorCode::FIELD_NOT_SUPPORTED),
-            ),
-            RenderMsg::Ops { doc, req, .. } => self.on_ack_failure(
-                doc,
-                req,
-                self.loaded_error(doc, ErrorCode::FIELD_NOT_SUPPORTED),
-            ),
+            RenderMsg::Cmd { doc, req, ops } => self.on_cmd(doc, req, &ops),
+            RenderMsg::Ops { doc, req, ops } => self.on_ops(doc, req, &ops),
             RenderMsg::DocUi { doc, blob } => {
                 if let Some(document) = self.workspace.get_mut(doc) {
                     if let Some(session) = document.body.session_mut() {
@@ -530,14 +522,6 @@ impl Game {
                 }
             }
             RenderMsg::RequestResync { doc, .. } => self.on_resync(doc),
-        }
-    }
-
-    fn loaded_error(&self, doc: DocId, code: ErrorCode) -> ErrorCode {
-        match self.workspace.get(doc) {
-            None => ErrorCode::UNKNOWN_DOC,
-            Some(document) if !document.body.is_loaded() => ErrorCode::NOT_LOADED,
-            Some(_) => code,
         }
     }
 
@@ -851,38 +835,154 @@ impl Game {
         focus: ChunkKey,
         visible: Vec<ChunkKey>,
     ) {
-        let (seed, spec, edits) = match self.workspace.get(doc).and_then(|d| d.session()) {
-            Some(session) => (
-                session.world.model.seed,
-                session.world.model.map.map.clone(),
-                session.world.model.map.edits.clone(),
-            ),
-            None => return,
-        };
         let mut keys = visible;
         if !keys.contains(&focus) {
             keys.push(focus);
         }
         keys.sort_by_key(|key| (key.cy, key.cx));
         keys.dedup();
-        let chunks: Vec<_> = {
-            let registry = match self.registry.as_ref() {
-                Some(registry) => registry,
+        self.send_terrain_chunks(doc, req, &keys);
+    }
+
+    fn on_resync(&mut self, doc: DocId) {
+        let message = match self.workspace.get(doc).and_then(|d| d.session()) {
+            Some(session) => wire::world_full(doc, &session.world.model),
+            None => return,
+        };
+        self.send(message);
+    }
+
+    // ---- editing ----
+
+    fn on_cmd(&mut self, doc: DocId, req: u32, ops: &[CmdOp]) {
+        if !self.session_ready(doc, req) {
+            return;
+        }
+        let mut messages: Vec<MainMsg> = Vec::new();
+        let touch: bool;
+        let tile_chunks: Vec<ccineud_common::registry::ChunkKey>;
+        {
+            let document = match self.workspace.get_mut(doc) {
+                Some(document) => document,
                 None => return,
             };
-            keys.into_iter()
-                .map(|key| {
-                    let mut terrain = ccineud_common::registry::mapgen::generate_chunk(
-                        &spec, seed, key, registry,
-                    );
-                    if let Some(edit) = edits.get(&key) {
-                        for (index, tile) in edit.tiles.iter() {
-                            terrain.tiles.set(*index, *tile);
-                        }
-                    }
-                    (key, terrain)
-                })
-                .collect()
+            let session = match document.session_mut() {
+                Some(session) => session,
+                None => return,
+            };
+            let before = session.world.doc_state();
+            let outcome = session.apply_cmd_batch(ops);
+            let after = session.world.doc_state();
+            if let Some(delta) = wire::world_delta(doc, &session.world.model, &outcome) {
+                messages.push(delta);
+            }
+            messages.push(MainMsg::Ack {
+                doc,
+                req,
+                created: outcome.created(),
+                error: outcome
+                    .error
+                    .map(|failure| proto::AckError {
+                        cmd_index: failure.cmd_index,
+                        code: failure.code,
+                    }),
+            });
+            if after != before {
+                messages.push(MainMsg::SessionState { doc, state: after });
+            }
+            if outcome.state_changed || after != before {
+                messages.push(sim_status(doc, &session.world));
+            }
+            touch = outcome.model_changed || outcome.tiles_changed;
+            tile_chunks = outcome.tile_chunks;
+        }
+        if touch {
+            if let Some(document) = self.workspace.get_mut(doc) {
+                document.touch();
+            }
+        }
+        for message in messages {
+            self.send(message);
+        }
+        self.send_terrain_chunks(doc, 0, &tile_chunks);
+    }
+
+    fn on_ops(&mut self, doc: DocId, req: u32, ops: &[RuntimeOp]) {
+        if !self.session_ready(doc, req) {
+            return;
+        }
+        let mut messages: Vec<MainMsg> = Vec::new();
+        let touch: bool;
+        {
+            let document = match self.workspace.get_mut(doc) {
+                Some(document) => document,
+                None => return,
+            };
+            let session = match document.session_mut() {
+                Some(session) => session,
+                None => return,
+            };
+            let before = session.world.doc_state();
+            let outcome = session.apply_ops(ops);
+            let after = session.world.doc_state();
+            if let Some(delta) = wire::world_delta(doc, &session.world.model, &crate::edit::EditOutcome {
+                version: outcome.version,
+                changes: outcome.changes.clone(),
+                ..Default::default()
+            }) {
+                messages.push(delta);
+            }
+            messages.push(MainMsg::Ack {
+                doc,
+                req,
+                created: Vec::new(),
+                error: outcome
+                    .error
+                    .map(|failure| proto::AckError {
+                        cmd_index: failure.cmd_index,
+                        code: failure.code,
+                    }),
+            });
+            if outcome.run_changed || outcome.state_changed || after != before {
+                messages.push(sim_status(doc, &session.world));
+            }
+            if after != before {
+                messages.push(MainMsg::SessionState { doc, state: after });
+            }
+            touch = outcome.state_changed || outcome.run_changed;
+        }
+        if touch {
+            if let Some(document) = self.workspace.get_mut(doc) {
+                document.touch();
+            }
+        }
+        for message in messages {
+            self.send(message);
+        }
+    }
+
+    fn session_ready(&mut self, doc: DocId, req: u32) -> bool {
+        let error = match self.workspace.get(doc) {
+            None => Some(ErrorCode::UNKNOWN_DOC),
+            Some(document) if !document.body.is_loaded() => Some(ErrorCode::NOT_LOADED),
+            Some(_) => None,
+        };
+        match error {
+            Some(code) => {
+                self.on_ack_failure(doc, req, code);
+                false
+            }
+            None => true,
+        }
+    }
+
+    fn send_terrain_chunks(&mut self, doc: DocId, req: u32, keys: &[ccineud_common::registry::ChunkKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let chunks = match self.generate_chunks(doc, keys) {
+            Some(chunks) => chunks,
+            None => return,
         };
         for (chunk, terrain) in chunks {
             self.send(MainMsg::Terrain {
@@ -894,12 +994,33 @@ impl Game {
         }
     }
 
-    fn on_resync(&mut self, doc: DocId) {
-        let message = match self.workspace.get(doc).and_then(|d| d.session()) {
-            Some(session) => world_full(doc, &session.world.model),
-            None => return,
+    fn generate_chunks(
+        &self,
+        doc: DocId,
+        keys: &[ccineud_common::registry::ChunkKey],
+    ) -> Option<Vec<(ccineud_common::registry::ChunkKey, ccineud_common::registry::ChunkTerrain)>> {
+        let (seed, spec, edits) = match self.workspace.get(doc).and_then(|d| d.session()) {
+            Some(session) => (
+                session.world.model.seed,
+                session.world.model.map.map.clone(),
+                session.world.model.map.edits.clone(),
+            ),
+            None => return None,
         };
-        self.send(message);
+        let registry = self.registry.as_ref()?;
+        let mut chunks = Vec::with_capacity(keys.len());
+        for key in keys {
+            let mut terrain = ccineud_common::registry::mapgen::generate_chunk(
+                &spec, seed, *key, registry,
+            );
+            if let Some(edit) = edits.get(key) {
+                for (index, tile) in edit.tiles.iter() {
+                    terrain.tiles.set(*index, *tile);
+                }
+            }
+            chunks.push((*key, terrain));
+        }
+        Some(chunks)
     }
 
     // ---- loading ----
@@ -963,9 +1084,9 @@ impl Game {
             None => return,
         };
         self.ids = self.ids.max(world.model.next_obj);
-        let session = GameSession::new(world, registry);
+        let session = GameSession::with_doc(world, registry, doc);
         let state = session.world.doc_state();
-        let message = world_full(doc, &session.world.model);
+        let message = wire::world_full(doc, &session.world.model);
         let status = sim_status(doc, &session.world);
         let ui_blob = if ui_blob.is_empty() {
             session.world.ui_blob.clone()
@@ -1044,166 +1165,6 @@ fn session_seed(doc: DocId) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
-}
-
-fn world_full(doc: DocId, model: &WorldModel) -> MainMsg {
-    let mut elements = Vec::new();
-    for (handle, element) in model.elements() {
-        let _ = handle;
-        elements.push(proto::ElementWire {
-            def: element.def,
-            preset: element.preset,
-            name: element.name.clone(),
-            dims: element.dims.clone(),
-            diagram: element.placement.diagram,
-            map: element.placement.map,
-            params: element.params.clone(),
-            states: element.states.clone(),
-            ports: element
-                .ports
-                .iter()
-                .filter_map(|pin| model.pin_id(*pin))
-                .collect(),
-            taps: element
-                .taps
-                .iter()
-                .filter_map(|pin| model.pin_id(*pin))
-                .collect(),
-            route_ports: element
-                .route_ports
-                .iter()
-                .map(|port| RoutePortWire {
-                    pos: port.pos,
-                    height: port.height,
-                })
-                .collect(),
-            group: element.group,
-            bundle: element.bundle.and_then(|b| model.bundle_id(b)),
-        });
-    }
-    let mut lines = Vec::new();
-    for (_, line) in model.lines() {
-        let (a, b) = match (model.pin_id(line.a), model.pin_id(line.b)) {
-            (Some(a), Some(b)) => (a, b),
-            _ => continue,
-        };
-        let mut route = Vec::with_capacity(line.route.len());
-        let mut ok = true;
-        for node in &line.route {
-            match node {
-                crate::model::RouteNode::Waypoint(pos) => {
-                    route.push(RouteNodeWire::Waypoint(*pos));
-                }
-                crate::model::RouteNode::Tower { tower, route_port } => {
-                    match model.element_id(*tower) {
-                        Some(tower) => route.push(RouteNodeWire::Tower {
-                            tower,
-                            route_port: *route_port,
-                        }),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !ok {
-            continue;
-        }
-        lines.push(proto::LineWire {
-            def: line.def,
-            name: line.name.clone(),
-            a,
-            b,
-            conductor: line.conductor,
-            route,
-            params: line.params.clone(),
-            bundle: line.bundle.and_then(|b| model.bundle_id(b)),
-            length_km: line.length_km as f32,
-        });
-    }
-    let mut props = Vec::new();
-    for (_, prop) in model.props() {
-        props.push(proto::PropWire {
-            def: prop.def,
-            name: prop.name.clone(),
-            map: prop.placement,
-            params: prop.params.clone(),
-        });
-    }
-    let mut pins = Vec::new();
-    for (_, pin) in model.pins() {
-        let owner = match model.element_id(pin.owner) {
-            Some(owner) => owner,
-            None => continue,
-        };
-        pins.push(proto::PinWire {
-            owner,
-            at: match pin.at {
-                crate::model::PortRef::Port(index) => PortRefWire::Port(index),
-                crate::model::PortRef::TapNet(index) => PortRefWire::TapNet(index),
-            },
-            frame: pin.frame,
-            map: pin.map,
-            label: pin.label.clone(),
-        });
-    }
-    let mut bundles = Vec::new();
-    for (_, bundle) in model.bundles() {
-        let mut members = Vec::with_capacity(bundle.members.len());
-        let mut ok = true;
-        for member in &bundle.members {
-            let obj = match member {
-                crate::model::BundleMember::Element(handle) => {
-                    model.element_id(*handle).map(|obj| ObjRef {
-                        kind: ObjKind::Element,
-                        obj,
-                    })
-                }
-                crate::model::BundleMember::Line(handle) => {
-                    model.line_id(*handle).map(|obj| ObjRef {
-                        kind: ObjKind::Line,
-                        obj,
-                    })
-                }
-                crate::model::BundleMember::Pin(handle) => {
-                    model.pin_id(*handle).map(|obj| ObjRef {
-                        kind: ObjKind::Pin,
-                        obj,
-                    })
-                }
-            };
-            match obj {
-                Some(obj) => members.push(obj),
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            continue;
-        }
-        bundles.push(proto::BundleWire {
-            label: bundle.label.clone(),
-            expanded: bundle.expanded,
-            members,
-        });
-    }
-    MainMsg::WorldFull {
-        doc,
-        world_version: model.version,
-        seed: model.seed,
-        map: model.map.map.clone(),
-        edit_epoch: model.map.edit_epoch,
-        chunk_edits: Vec::new(),
-        elements,
-        lines,
-        props,
-        pins,
-        bundles,
-    }
 }
 
 fn sim_status(doc: DocId, world: &GameWorld) -> MainMsg {

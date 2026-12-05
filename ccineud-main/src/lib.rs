@@ -22,6 +22,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod assemble;
+pub mod edit;
 pub mod error;
 pub mod file;
 pub mod game;
@@ -33,6 +34,7 @@ pub mod prim;
 pub mod registry;
 pub mod runtime;
 pub mod session;
+pub mod wire;
 pub mod workspace;
 
 pub use error::{BootError, ContentError, ContentErrorItem, ErrorCode, SaveError};

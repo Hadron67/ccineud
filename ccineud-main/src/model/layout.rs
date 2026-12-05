@@ -109,6 +109,7 @@ pub fn refresh_element(
     }
 
     refresh_lines_on_element(model, registry, handle);
+    refresh_lines_routed_through(model, registry, handle);
     Ok(())
 }
 
@@ -139,6 +140,37 @@ pub fn refresh_lines_on_element(
     lines.sort();
     lines.dedup();
     for handle in lines {
+        let line = match model.line(handle) {
+            Some(line) => line.clone(),
+            None => continue,
+        };
+        if let Some(length) = crate::model::line_groups::line_length(model, &line, registry) {
+            if let Some(line) = model.line_mut(handle) {
+                line.length_km = length;
+            }
+        }
+    }
+}
+
+/// Recomputes the lengths of all lines that route through an element as a
+/// tower. Moving, rotating or re-parameterising a tower changes every line that
+/// hangs on it; the group length polyline changes with it, but group
+/// identification (which only keeps the tower's id) does not.
+pub fn refresh_lines_routed_through(
+    model: &mut WorldModel,
+    registry: &Registry,
+    element: Id<Element>,
+) {
+    let mut routed: Vec<Id<crate::model::Line>> = Vec::new();
+    for (handle, line) in model.lines() {
+        let used = line.route.iter().any(|node| {
+            matches!(node, crate::model::RouteNode::Tower { tower, .. } if *tower == element)
+        });
+        if used {
+            routed.push(handle);
+        }
+    }
+    for handle in routed {
         let line = match model.line(handle) {
             Some(line) => line.clone(),
             None => continue,

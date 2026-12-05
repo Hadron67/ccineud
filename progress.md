@@ -4,6 +4,51 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 3 轮）
+
+### M1：编辑、撤销与增量装配
+
+- `edit`（模块清单里的 `edit`、`edit/undo`、`edit/place`、`edit/clipboard`）：`GameSession::apply_cmd_batch` 走同一条应用函数，全部 `CmdOp` 已实现：
+  - `Place`（元件/结构元件/地图物；角色、预设、维度/参数/状态、旋转、占地、地块闸门与 `PlaceRules.predicate`）、`Remove`（元件级联删线路/抽头/引脚并从显示分组摘除；杆塔从引用线路的路由摘除并重算长度；线路；地图物；显示分组）、`MoveDiagram`、`MoveMap`、`SetMapEdit`、`Rename`、`SetParams`、`SetGroup`、`AddTap`、`RemoveTap`、`DrawLine`、`RemoveLine`、`SetLineParams`、`SetLineRoute`、`SetLineEnds`、`CopySelection`、`Paste`、`MakeBundle`、`SetBundleExpanded`、`DissolveBundle`、`Undo`、`Redo`。
+  - 批内按顺序应用，第一条失败即停止（已应用的保留），批末统一提交一次 `finish_edits`；失败仍发实际增量（`Ack.created` 与 `WorldDelta` 对齐）。
+  - `edit/place.rs`：地块闸门（`tile_place_allows`，含 `ChunkEdit` 覆盖）+ 元件定义谓词（`eval_predicate`，`Free` 用模型占用计算）+ 占地重叠 + 矩形溢出检查；`SetMapEdit` 的下标范围与地块类型校验。
+  - 对象引用一律先经 `WorldModel.objects` 换成句柄；类不符返回 `ObjKindMismatch`，角色不符返回 `RoleMismatch`。
+- 撤销栈（`RunState.undo`，不进存档）：
+  - `UndoEntry { forward, inverse }`；每条成功命令一个条目（`Undo`/`Redo` 不产生新条目），深度上限 100、内存上限 16 MB，超出丢最旧。
+  - 对象墓碑记录 `kind/slot/obj/value`，覆盖元件（含挂点几何）、线路（含路由与长度）、引脚（含地图锚点）、地图物、显示分组；铺地记 `TilePatch`（块内下标 → 覆盖/无覆盖）。
+  - 撤销按 `forward` 反向写 `inverse`，重做按 `forward` 正序；对象仍在时原地改写，缺失时优先写回原槽位、否则取新槽位并按「旧槽位 → 新槽位」重写全部引用（`Element.ports/taps/bundle`、`Line.a/b/route` 的塔、`Pin.owner`、`Bundle.members`）；`ObjId` 不变。
+  - 删除/移动塔、改参数、拆并组等连带对象都在「cmd 前扫描」里纳入墓碑，所以撤销会恢复引用线路的路由与 `length_km`。
+- 增量装配（`assemble`）：
+  - `Assembly` 增加 `nodes: BTreeMap<NodeKey, NodeId>` 索引；`BindingDraft` 增加 `world_version`。
+  - `rebuild_dirty`（批末调用一次）：只重建脏元件的单位；线路组按「组键 + 成员 + 模式 + 端点引脚」比较，结构不变只重算数值（`modify_element`），结构变化或任一端挂在重建元件上才删旧建新；元件重建前清掉旧 `pin_nets`。
+  - `update_element`：状态写入/参数变化的数值级更新（按计划逐原语 `modify_element`）。
+  - 绑定表单位在每次增量后按 `UnitKey` 排序，保持「元件按 `Id<Element>` → 线路组按组键」的装配顺序。
+- 运行操作（`GameSession::apply_ops`）：`SetState`（槽/类型校验、布局重算、`update_element` + 一次 `finish_edits`、`model.version + 1`、只发该元件的 `Update`、不进撤销栈、同值写入是空操作）、`SetSpeed`（仅 `0/1/10/60/600`）、`SetPaused`、`SetLoadLevel`（`0.5..=2.0`）。
+- 剪贴板（`GameSession.clipboard`，不进存档）：`CopySelection` 存无句柄快照（元件定义/预设/维度/参数/状态/两个视图位置/`group`/抽头、线路两端的「元件局部下标 + 端口或抽头序号」与路由的塔局部下标、地图物、显示分组的成员局部引用）；`Paste` 以包围盒最小角平移到 `at`/`at_map`，按 `Place`/`DrawLine` 同一条校验路径创建，端点或塔不在选择内的线路跳过，成员映射后为空的显示分组不创建；失败时已创建部分保留并进入撤销。
+- `runtime`：`Cmd`/`Ops` 路由按文档状态机受理（未知文档 `UnknownDoc`、加载中文档 `NotLoaded`）；成功/失败都回一条 `Ack`，失败带 `cmd_index`；先发 `WorldDelta`；求解器或文档状态变化时补 `SessionState`/`SimStatus`；有模型或地块改动时把文档标脏；`SetMapEdit` 后按块回 `Terrain { req: 0 }`；`WorldFull` 现在带 `chunk_edits`；`RequestResync` 复用同一份线格式转换。
+- `wire`：模型对象 → `proto` 的线格式转换集中到一处（`WorldFull` 与 `WorldDelta` 共用），对象引用一律换 `ObjId`。
+- 测试：`ccineud-main` 21 个单元测试 + `tests/edit.rs` 16 个 + `tests/runtime.rs` 13 个。编辑测试覆盖放置/删除级联/移动塔/状态写入/改名与分组/铺地/显示分组/失败中断/非法放置/槽位复用/增量 vs 整体重装/复制粘贴/空剪贴板/同位置移动/粘贴部分失败。撤销单测覆盖深度上限、redo 清空、引用重写（包括目标槽位被占用时改槽）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 221（另有 3 个忽略项）、`ccineud-lib` 9、`ccineud-main` 21 单元 + 16 编辑 + 13 协议、`ccineud-util` 11。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **`Place` 的矩形必须与元件定义旋转后的占地一致**：宽高不符返回 `FootprintInvalid`（文档只写了宽高为 0/负的情况）。
+2. **同位置移动/旋转、同名改名、同参数写入仍算一次编辑**：按 `IT-MOVE-008` 的「版本 +1、撤销 +1」，这些命令即使逐字段不变也推进 `WorldModel.version` 并压一个撤销项；`WorldDelta` 仍只列真正变化的字段（此时为空），文档因此被标脏。运行操作的同值写入仍是空操作。
+3. **让步「原地改写」优先**：撤销条目里的对象若仍存在就原地改写（`Update`），只有缺失对象才选槽位；这样同一次撤销里的修改不会凭空复制对象。引用重写仍按「旧槽位 → 新槽位」走，测试覆盖了目标槽位被占用的情况。
+4. **一批内同一对象只发一条 `ModelOp`**：批摘要按「首次触碰前 → 最后一次触碰后」比较，因此一批里的两条改名/分组只产生一个 `Update`（`Ack.created` 仍按 `Add` 顺序）。
+5. **`Remove` 不接受引脚**：引脚用 `RemoveTap`；`Remove` 直接给引脚编号返回 `RoleMismatch`。
+6. **剪贴板不含直接选中的引脚**：`CopySelection` 的成员是元件/线路/地图物/显示分组；直接选引脚返回 `RoleMismatch`。粘贴时线路的另一端或路由塔不在选择内就跳过该线路（不整批失败）。
+7. **`CopySelection` 空选择清空剪贴板并成功**；剪贴板不存档、关文档即销毁。
+8. **线路组在增量装配里分「结构 / 数值」两类**：组键、成员、模式、端点引脚任一变化或端点元件被重建 → 结构重建；只有长度/型号行变化 → `modify_element` 原地更新，保留该组 core 状态。`SetLineParams` 目前没有电气效果，因为首版内容的线路定义没有参数覆盖 schema（见第 1 轮的差异 6）。
+9. **塔移动/旋转/改参数的增量路径**：结构元件自身单位为空；识别键只含塔的 `Id<Element>`，所以组不拆不并，只重算组长度、矩阵与各成员 `length_km`。
+10. **装配失败的处理**：批内模型改动保留，`solver = CoreInvalid`；`finish_edits` 的失败细节仍只以固定码进 `SimStatus`（core 诊断 → `DiagItem` 的映射留给仿真/告警轮）。
+11. **`Terrain` 推送**：`SetMapEdit` 合并补丁后按受影响块立即回 `Terrain { req: 0 }`；区块缓存仍按请求同步生成（`TerrainCache` 未实现）。
+12. **文档脏标记**：`Cmd`/`Ops` 只要提交了模型改动（含状态写入、铺地）就把文档标脏；`CopySelection` 不标脏。
+
 ## 本轮完成（第 2 轮）
 
 ### 内容：变压器的 Y/Δ 接法与中性点内部连线（按文档补齐）
@@ -110,11 +155,10 @@
 
 ## 下一步（建议顺序）
 
-1. **M1 编辑与撤销**：`edit`（`Place`/`Remove`/`Move*`/`Rename`/`SetParams`/`SetGroup`/`AddTap`/`RemoveTap`/`DrawLine`/`RemoveLine`/`SetLine*`/`SetMapEdit`/剪贴板/成组）、撤销栈（墓碑 + `ObjId` 保留）、`GameSession::apply_cmd_batch`、增量装配调用点、`Ack` 的成功路径与 `WorldDelta`。
-2. **M2 装配闭环**：整体重装 vs 增量维护的等价测试（`rebuild_and_compare` 的直连入口）、线路组矩阵性质、`finish_edits` 拒绝时的 `CoreInvalid` 路径。
-3. **M3 仿真与显示**：`Simulator` 的 10 Hz 推进、`RunState` 时钟/流速/暂停、注入刷新（256 次预算轮转）、显示表与快照（`Table`/`Snapshot` 接入新文件完成消息）、告警/统计/历史、`TerrainCache`。
-4. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
-5. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总。
-6. **M6 规模与长跑**：`testkit` 与 `doc/integration-test.md` 的用例、性能观测（只记录不作门禁）。
+1. **M2 装配闭环**：写 `testkit` 的 `rebuild_and_compare` / `assembly_summary` / `binding_report`（或先在 `ccineud-main` 的 `#[cfg(test)]` 里做同等对照），把线路组矩阵性质、`finish_edits` 被拒 → `CoreInvalid`、`compact` 重映射补上；`Binding` 的完整校验与存档绑定表对账留在 M4。
+2. **M3 仿真与显示**：`Simulator` 的 10 Hz 推进、`RunState` 时钟/流速/暂停、注入刷新（256 次预算轮转）、显示表与快照（`Table`/`Snapshot` 接入新文件完成与结构提交）、告警/统计/历史、`TerrainCache`（按焦点排队、每 tick 地形预算、卸载迟滞）。
+3. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
+4. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总。
+5. **M6 规模与长跑**：`ccineud-testkit`（`Fixture`/`Scenario`/`Peer`/`Harness`/`Sim`/`Trace`/`Oracle`）与 `doc/integration-test.md` 的用例、性能观测（只记录不作门禁）。
 
 每轮完成后更新本文件的「本轮完成」与差异清单，并保持 `cargo test --workspace` 全绿。

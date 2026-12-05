@@ -438,3 +438,256 @@ fn quitting_with_a_clean_workspace_exits_without_a_result() {
         .iter()
         .any(|m| matches!(m, MainMsg::FileResult { req: 10, .. })));
 }
+
+// ---------------------------------------------------------------------------
+// editing through the protocol
+// ---------------------------------------------------------------------------
+
+fn def_of(registry: &Registry, key: &str) -> ccineud_util::Id<ccineud_common::registry::ElementDef> {
+    *registry
+        .by_key
+        .get(&Key::new(key))
+        .unwrap_or_else(|| panic!("{key}"))
+}
+
+fn place_op(
+    registry: &Registry,
+    def: ccineud_util::Id<ccineud_common::registry::ElementDef>,
+    map: ccineud_common::registry::TileRect,
+    diagram: Option<(ccineud_common::registry::DiagramPos, u8)>,
+) -> proto::CmdOp {
+    let preset = registry
+        .element_def(def)
+        .expect("definition")
+        .presets
+        .first()
+        .expect("preset")
+        .clone();
+    proto::CmdOp::Place {
+        def,
+        preset: 0,
+        diagram,
+        map: (map, 0),
+        dims: preset.dims,
+        params: preset.params,
+        states: preset.states,
+        group: None,
+        name: String::new(),
+    }
+}
+
+/// Creates a document and drains the construction messages; returns its id.
+fn new_document(fixture: &mut Fixture, req: u32, preset_key: &str) -> proto::DocId {
+    let registry = fixture.game.registry().expect("registry").clone();
+    let map = preset(&registry, preset_key);
+    fixture.send(RenderMsg::FileCmd {
+        req,
+        op: proto::FileOp::New {
+            kind: FileKind::Save,
+            map,
+            load_level: 1.0,
+            start_of_day: 0.0,
+        },
+    });
+    for _ in 0..8 {
+        fixture.tick();
+        let messages = fixture.take();
+        if messages
+            .iter()
+            .any(|message| matches!(message, MainMsg::SessionState { state: DocState::Running, .. }))
+        {
+            break;
+        }
+    }
+    fixture.game.workspace().ids()[0]
+}
+
+#[test]
+fn an_edit_batch_is_acknowledged_with_a_world_delta() {
+    let mut fixture = Fixture::new();
+    fixture.boot();
+    let doc = new_document(&mut fixture, 20, "preset.empty");
+    let registry = fixture.game.registry().expect("registry").clone();
+    let bus = def_of(&registry, "element.bus");
+    let op = place_op(
+        &registry,
+        bus,
+        ccineud_common::registry::TileRect::new(100, 100, 8, 2),
+        Some((ccineud_common::registry::DiagramPos::new(0, 0), 0)),
+    );
+    fixture.send(RenderMsg::Cmd {
+        doc,
+        req: 30,
+        ops: vec![op.clone()],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    let ack = messages
+        .iter()
+        .find_map(|message| match message {
+            MainMsg::Ack {
+                doc: ack_doc,
+                req,
+                created,
+                error,
+            } if *ack_doc == doc && *req == 30 => Some((created.clone(), *error)),
+            _ => None,
+        })
+        .expect("ack");
+    assert!(ack.1.is_none(), "the placement succeeds");
+    assert_eq!(ack.0.len(), 4, "the element and its three pins");
+    let delta = messages
+        .iter()
+        .find_map(|message| match message {
+            MainMsg::WorldDelta {
+                doc: delta_doc,
+                ops,
+                ..
+            } if *delta_doc == doc => Some(ops.clone()),
+            _ => None,
+        })
+        .expect("world delta");
+    assert_eq!(delta.len(), 4);
+    assert!(delta
+        .iter()
+        .all(|op| op.op == proto::Op::Add && op.payload.is_some()));
+    let document = fixture.game.workspace().get(doc).expect("document");
+    assert!(document.dirty());
+    let session = fixture.game.session(doc).expect("session");
+    assert_eq!(session.world.model.counts().0, 1);
+    let version = session.world.model.version;
+
+    // Undo is another batch: one removal delta, no created objects.
+    fixture.send(RenderMsg::Cmd {
+        doc,
+        req: 31,
+        ops: vec![proto::CmdOp::Undo { count: 1 }],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { doc: ack_doc, req: 31, error: None, .. } if *ack_doc == doc
+    )));
+    let delta = messages
+        .iter()
+        .find_map(|message| match message {
+            MainMsg::WorldDelta {
+                doc: delta_doc,
+                ops,
+                ..
+            } if *delta_doc == doc => Some(ops.clone()),
+            _ => None,
+        })
+        .expect("undo delta");
+    assert_eq!(delta.len(), 4);
+    assert!(delta.iter().all(|op| op.op == proto::Op::Remove));
+    let session = fixture.game.session(doc).expect("session");
+    assert_eq!(session.world.model.counts().0, 0);
+    assert_eq!(session.world.model.version, version + 1);
+}
+
+#[test]
+fn editing_an_unknown_or_loading_document_is_rejected() {
+    let mut fixture = Fixture::new();
+    fixture.boot();
+    fixture.send(RenderMsg::Cmd {
+        doc: proto::DocId(999),
+        req: 40,
+        ops: vec![proto::CmdOp::Undo { count: 1 }],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { req: 40, error: Some(error), .. } if error.code == proto::ErrorCode::UNKNOWN_DOC
+    )));
+
+    // A loading document answers `NotLoaded`.
+    let registry = fixture.game.registry().expect("registry").clone();
+    let map = preset(&registry, "preset.empty");
+    fixture.send(RenderMsg::FileCmd {
+        req: 41,
+        op: proto::FileOp::New {
+            kind: FileKind::Save,
+            map,
+            load_level: 1.0,
+            start_of_day: 0.0,
+        },
+    });
+    fixture.tick();
+    let doc = fixture.game.workspace().ids()[0];
+    fixture.send(RenderMsg::Cmd {
+        doc,
+        req: 42,
+        ops: vec![proto::CmdOp::Undo { count: 1 }],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { req: 42, error: Some(error), .. } if error.code == proto::ErrorCode::NOT_LOADED
+    )));
+}
+
+#[test]
+fn runtime_operations_write_states_without_undo_entries() {
+    let mut fixture = Fixture::new();
+    fixture.boot();
+    let doc = new_document(&mut fixture, 50, "preset.example");
+    let registry = fixture.game.registry().expect("registry").clone();
+    let breaker_def = def_of(&registry, "element.breaker");
+    let breaker = {
+        let session = fixture.game.session(doc).expect("session");
+        let mut found = None;
+        for (handle, element) in session.world.model.elements() {
+            if element.def == breaker_def {
+                found = Some(handle);
+            }
+        }
+        let handle = found.expect("the example scene has a breaker");
+        session.world.model.element_id(handle).expect("object id")
+    };
+    let version = fixture.game.session(doc).expect("session").world.model.version;
+    fixture.send(RenderMsg::Ops {
+        doc,
+        req: 60,
+        ops: vec![proto::RuntimeOp::SetState {
+            obj: breaker,
+            slot: 0,
+            value: ccineud_common::registry::StateValue::Bool(false),
+        }],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { req: 60, error: None, created, .. } if created.is_empty()
+    )));
+    let delta = messages
+        .iter()
+        .find_map(|message| match message {
+            MainMsg::WorldDelta { doc: delta_doc, ops, .. } if *delta_doc == doc => Some(ops.clone()),
+            _ => None,
+        })
+        .expect("state write delta");
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].op, proto::Op::Update);
+    let session = fixture.game.session(doc).expect("session");
+    assert_eq!(session.world.model.version, version + 1);
+    assert_eq!(session.world.run.undo.depth(), 0);
+
+    // Invalid speed is rejected without changing the run state.
+    fixture.send(RenderMsg::Ops {
+        doc,
+        req: 61,
+        ops: vec![proto::RuntimeOp::SetSpeed { speed: 7 }],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { req: 61, error: Some(error), .. } if error.code == proto::ErrorCode::BAD_REQUEST
+    )));
+    assert_eq!(fixture.game.session(doc).expect("session").world.run.speed, 1);
+}

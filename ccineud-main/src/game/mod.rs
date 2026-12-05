@@ -10,6 +10,7 @@ use ccineud_common::registry::Registry;
 use ccineud_core::config::Config;
 
 use crate::assemble::{assemble_all, AssembleError, Assembly};
+use crate::edit::undo::UndoStack;
 use crate::model::WorldModel;
 
 /// Solver state of one document.
@@ -44,6 +45,8 @@ pub struct RunState {
     pub achieved_speed: f32,
     /// Solver state.
     pub solver: SolverState,
+    /// Undo and redo lists of this document; never saved.
+    pub undo: UndoStack,
 }
 
 impl Default for RunState {
@@ -58,6 +61,7 @@ impl Default for RunState {
             wall_acc: 0.0,
             achieved_speed: 0.0,
             solver: SolverState::Ok,
+            undo: UndoStack::new(),
         }
     }
 }
