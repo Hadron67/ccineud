@@ -3,11 +3,11 @@
 
 use ccineud_common::proto::{CmdOp, DocId, DocState, LogKind, ObjId, Subject};
 use ccineud_common::registry::{
-    AlarmLevel, AlarmRule, AlarmSubject, CmpOp, ExprProgram, GroupBy, Instr, L10nKey, LimitKind,
-    Metric, MetricSource, ParamSet, ParamValue, TagFilter, TagSet, UnitDef,
+    AlarmLevel, AlarmRule, AlarmSubject, CmpOp, DiagramPos, ExprProgram, GroupBy, Instr, L10nKey,
+    LimitKind, Metric, MetricSource, ParamSet, ParamValue, Role, TagFilter, TagSet, UnitDef,
 };
 use ccineud_main::testkit::SolverConfigPatch;
-use ccineud_testkit::{Fixture, Harness, NewFileSpec};
+use ccineud_testkit::{Fixture, Harness, NewFileSpec, Scenario};
 use ccineud_util::Id;
 
 /// The baseline content plus one element alarm rule over the residential load
@@ -1105,4 +1105,406 @@ fn it_alarm_001_and_016_the_content_pack_declares_the_documented_thresholds() {
             "rule {code} hardcodes a frequency limit: {instructions:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// IT-ALARM-004/005/007: unconnected pins, missing grounding and alarm lifetime
+// ---------------------------------------------------------------------------
+
+fn metric_id(registry: &ccineud_common::registry::Registry, key: &str) -> Id<Metric> {
+    registry
+        .metrics
+        .iter()
+        .position(|metric| metric.key.as_str() == key)
+        .map(|index| Id::new(index as u32))
+        .unwrap_or_else(|| panic!("the baseline content declares {key}"))
+}
+
+fn tag_set(registry: &ccineud_common::registry::Registry, tags: &[&str]) -> TagSet {
+    let mut set = TagSet::new();
+    for tag in tags {
+        set.insert(
+            registry
+                .tag_id(tag)
+                .unwrap_or_else(|| panic!("the baseline content declares the {tag} tag")),
+        );
+    }
+    set
+}
+
+/// Two pin rules over `PinConnected`:
+///
+/// - `20`: info while the port or tap has no line attached,
+/// - `21`: warning for the same condition on load terminals.
+///
+/// The pair exercises the "one highest level per object" aggregation: a load
+/// terminal carries both rows but shows only the warning.
+fn unconnected_pin_fixture() -> Fixture {
+    let mut registry = ccineud_common::content::build();
+    let connected = metric_id(&registry, "metric.pin.connected");
+    registry.programs.push(ExprProgram::new(vec![
+        Instr::Arg(0),
+        Instr::Push(0.0),
+        Instr::Cmp(CmpOp::Eq),
+    ]));
+    let program = Id::new((registry.programs.len() - 1) as u32);
+    registry.rules.alarms.push(AlarmRule {
+        code: 20,
+        level: AlarmLevel::Info,
+        subject: AlarmSubject::Pin,
+        filter: TagFilter::default(),
+        program,
+        args: vec![connected],
+        group: None,
+        text_key: L10nKey::new("alarm.pin_unwired"),
+    });
+    registry.rules.alarms.push(AlarmRule {
+        code: 21,
+        level: AlarmLevel::Warning,
+        subject: AlarmSubject::Pin,
+        filter: TagFilter {
+            all: tag_set(&registry, &["load"]),
+            ..TagFilter::default()
+        },
+        program,
+        args: vec![connected],
+        group: None,
+        text_key: L10nKey::new("alarm.service_hanging"),
+    });
+    registry.content = registry.compute_content_hash();
+    Fixture {
+        name: "unconnected-pins",
+        registry,
+    }
+}
+
+/// One system rule: warn while no element carries the `grounding` tag.
+fn grounding_fixture() -> Fixture {
+    let mut registry = ccineud_common::content::build();
+    let grounding = tag_set(&registry, &["grounding"]);
+    let count = Id::new(registry.metrics.len() as u32);
+    registry.metrics.push(Metric {
+        key: ccineud_common::registry::Key::new("metric.fixture.grounding_count"),
+        name_key: L10nKey::new("metric.fixture.grounding_count"),
+        unit: unit_id(&registry, "unit.count"),
+        decimals: 0,
+        source: MetricSource::ObjectCount {
+            role: Role::Element,
+            filter: TagFilter {
+                all: grounding,
+                ..TagFilter::default()
+            },
+        },
+        display: false,
+    });
+    registry.system_metrics.push(count);
+    registry.programs.push(ExprProgram::new(vec![
+        Instr::Arg(0),
+        Instr::Push(0.0),
+        Instr::Cmp(CmpOp::Eq),
+    ]));
+    let program = Id::new((registry.programs.len() - 1) as u32);
+    registry.rules.alarms.push(AlarmRule {
+        code: 22,
+        level: AlarmLevel::Warning,
+        subject: AlarmSubject::System,
+        filter: TagFilter::default(),
+        program,
+        args: vec![count],
+        group: None,
+        text_key: L10nKey::new("alarm.no_grounding"),
+    });
+    registry.content = registry.compute_content_hash();
+    Fixture {
+        name: "grounding-alarm",
+        registry,
+    }
+}
+
+/// The fixed-port pins of one element, in definition order.
+fn element_pins(harness: &Harness, doc: DocId, obj: ObjId) -> Vec<ObjId> {
+    let session = harness.session(doc);
+    let handle = match session.world.model.obj(obj) {
+        Some(ccineud_main::id::ObjSlot::Element(handle)) => handle,
+        other => panic!("{obj:?} is not an element: {other:?}"),
+    };
+    session
+        .world
+        .model
+        .element(handle)
+        .map(|element| {
+            element
+                .ports
+                .iter()
+                .filter_map(|pin| session.world.model.pin_id(*pin))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every alarm code attached to one subject, sorted.
+fn alarm_codes_on(harness: &Harness, doc: DocId, subject: &Subject) -> Vec<u16> {
+    let mut codes: Vec<u16> = harness
+        .alarms(doc)
+        .values()
+        .filter(|alarm| alarm.subjects.contains(subject))
+        .map(|alarm| alarm.code)
+        .collect();
+    codes.sort_unstable();
+    codes
+}
+
+/// The sampled value of the subject's `metric.alarm.level` display row.
+fn alarm_level_row(harness: &mut Harness, doc: DocId, subject: &Subject) -> f64 {
+    let table = harness.session(doc).scene_table().clone();
+    let sample = harness.session_mut(doc).sample_scene().expect("a sample");
+    let registry = harness.registry().clone();
+    table
+        .rows
+        .iter()
+        .zip(&sample.values)
+        .find(|(row, _)| {
+            row.subject == *subject
+                && registry
+                    .metric(row.metric)
+                    .map(|metric| metric.key.as_str() == "metric.alarm.level")
+                    .unwrap_or(false)
+        })
+        .map(|(_, value)| f64::from(*value))
+        .unwrap_or_else(|| panic!("{subject:?} has an alarm level row"))
+}
+
+/// The unwired pins of `preset.example`: the three-phase service has six fixed
+/// ports, of which the odd returns (3 and 5) carry no line.
+fn example_free_load_pins(harness: &Harness, doc: DocId) -> Vec<ObjId> {
+    let (load, _) = residential_load(harness, doc);
+    element_pins(harness, doc, load)
+}
+
+fn overhead_line(harness: &Harness) -> Id<ccineud_common::registry::ElementDef> {
+    *harness
+        .registry()
+        .by_key
+        .get(&ccineud_common::registry::Key::new("element.line.overhead"))
+        .expect("the baseline content declares the overhead line")
+}
+
+#[test]
+fn it_alarm_004_unconnected_ports_are_pin_alarms() {
+    let mut harness = Harness::new(unconnected_pin_fixture());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    harness.tick_many(4, 0.1);
+    let load_pins = example_free_load_pins(&harness, doc);
+    assert_eq!(load_pins.len(), 6, "the load has three phases and three returns");
+
+    // The service returns 3 and 5 are unwired: an info row from the generic
+    // rule and a warning from the load-terminal rule. The other four ports are
+    // wired and silent.
+    for index in [3usize, 5] {
+        let subject = Subject::Pin(load_pins[index]);
+        assert_eq!(alarm_codes_on(&harness, doc, &subject), vec![20, 21], "{subject:?}");
+        assert_eq!(harness.session(doc).alarms().level_of(load_pins[index]), 1, "the warning wins");
+        assert_eq!(harness.session(doc).alarms().display_level_of(load_pins[index]), 2);
+        assert_eq!(
+            alarm_level_row(&mut harness, doc, &subject),
+            2.0,
+            "one highest-level row per object"
+        );
+    }
+    for index in [0usize, 1, 2, 4] {
+        assert!(
+            alarm_codes_on(&harness, doc, &Subject::Pin(load_pins[index])).is_empty(),
+            "port {index} is wired"
+        );
+    }
+
+    // A fresh bus tap is unwired too, and only carries the info row.
+    let (bus, _) = bus_element(&harness, doc);
+    let tap = {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        scenario.tap(bus, 0, DiagramPos::new(60, 20))
+    };
+    harness.tick_many(2, 0.1);
+    let tap_subject = Subject::Pin(tap);
+    assert_eq!(alarm_codes_on(&harness, doc, &tap_subject), vec![20]);
+    assert_eq!(alarm_level_row(&mut harness, doc, &tap_subject), 1.0, "info is display level 1");
+
+    // Wiring the tap to the free return clears both pins.
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::DrawLine {
+            a: tap,
+            b: load_pins[5],
+            def: overhead_line(&harness),
+            conductor: ccineud_common::registry::ConductorType(0),
+            route: Vec::new(),
+            params: ParamSet::default(),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    let line = ack.created.first().expect("one line").obj;
+    harness.tick_many(2, 0.1);
+    assert!(alarm_codes_on(&harness, doc, &tap_subject).is_empty());
+    assert!(alarm_codes_on(&harness, doc, &Subject::Pin(load_pins[5])).is_empty());
+    assert_eq!(alarm_level_row(&mut harness, doc, &tap_subject), 0.0);
+
+    // Removing the line makes both unwired again.
+    let ack = harness.cmd(doc, &[CmdOp::Remove { obj: line }]);
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    harness.tick_many(2, 0.1);
+    assert_eq!(alarm_codes_on(&harness, doc, &tap_subject), vec![20]);
+    assert_eq!(
+        alarm_codes_on(&harness, doc, &Subject::Pin(load_pins[5])),
+        vec![20, 21]
+    );
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_alarm_007_an_alarm_keeps_its_id_across_disappearance() {
+    let mut harness = Harness::new(unconnected_pin_fixture());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    harness.tick_many(4, 0.1);
+    let load_pins = example_free_load_pins(&harness, doc);
+    let subject = Subject::Pin(load_pins[5]);
+    let alarm = harness
+        .alarms(doc)
+        .values()
+        .find(|alarm| alarm.code == 20 && alarm.subjects.contains(&subject))
+        .expect("the unconnected pin alarm")
+        .clone();
+    let (id, since) = (alarm.id, alarm.since);
+
+    // A persisting condition keeps both the id and the start time.
+    harness.tick_many(5, 0.1);
+    let again = harness
+        .alarms(doc)
+        .values()
+        .find(|alarm| alarm.code == 20 && alarm.subjects.contains(&subject))
+        .expect("the condition persists")
+        .clone();
+    assert_eq!(again.id, id);
+    assert_eq!(again.since, since);
+
+    // Wiring the pin removes the row, and the peer mirror sees the removal
+    // (removing an unknown id is a protocol error).
+    let (bus, _) = bus_element(&harness, doc);
+    let tap = {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        scenario.tap(bus, 1, DiagramPos::new(70, 20))
+    };
+    harness.tick_many(1, 0.1);
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::DrawLine {
+            a: tap,
+            b: load_pins[5],
+            def: overhead_line(&harness),
+            conductor: ccineud_common::registry::ConductorType(0),
+            route: Vec::new(),
+            params: ParamSet::default(),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    let line = ack.created.first().expect("one line").obj;
+    harness.tick_many(2, 0.1);
+    assert!(harness
+        .alarms(doc)
+        .values()
+        .all(|alarm| !(alarm.code == 20 && alarm.subjects.contains(&subject))));
+
+    // Unwiring it again yields the same id (id = f(code, subjects)) but a new
+    // start time.
+    let ack = harness.cmd(doc, &[CmdOp::Remove { obj: line }]);
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    harness.tick_many(2, 0.1);
+    let recreated = harness
+        .alarms(doc)
+        .values()
+        .find(|alarm| alarm.code == 20 && alarm.subjects.contains(&subject))
+        .expect("the alarm comes back")
+        .clone();
+    assert_eq!(recreated.id, id, "the id only depends on code and subjects");
+    assert!(
+        recreated.since > since,
+        "the new condition starts later: {} > {since}",
+        recreated.since
+    );
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_alarm_005_a_missing_grounding_grid_is_a_system_warning() {
+    let mut harness = Harness::new(grounding_fixture());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    harness.tick_many(4, 0.1);
+    let grounding = harness
+        .registry()
+        .tag_id("grounding")
+        .expect("the grounding tag exists");
+    // The grounding rule is code 22; the frequency rules also have `System`
+    // subjects, so every assertion below filters by code.
+    let grounding_alarms = |harness: &Harness, doc: DocId| -> Vec<ccineud_common::proto::Alarm> {
+        harness
+            .alarms(doc)
+            .values()
+            .filter(|alarm| alarm.code == 22)
+            .cloned()
+            .collect()
+    };
+    let (removed, rect, diagram) = {
+        let session = harness.session(doc);
+        let mut found = None;
+        for (handle, element) in session.world.model.elements() {
+            let def = session.registry.element_def(element.def).expect("a definition");
+            if def.tags.contains(grounding) {
+                found = Some((
+                    session.world.model.element_id(handle).expect("an id"),
+                    element.placement.map.0,
+                    element.placement.diagram,
+                ));
+                break;
+            }
+        }
+        found.expect("the example grid has a grounding grid")
+    };
+
+    // One grid in the preset: the count rule is satisfied.
+    assert!(grounding_alarms(&harness, doc).is_empty());
+
+    // Removing it raises a system warning; the world keeps running.
+    let ack = harness.cmd(doc, &[CmdOp::Remove { obj: removed }]);
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    harness.tick_many(2, 0.1);
+    let alarms = grounding_alarms(&harness, doc);
+    assert_eq!(alarms.len(), 1, "{:?}", alarms);
+    assert_eq!(alarms[0].level, 1, "a warning");
+    assert_eq!(alarms[0].subjects, vec![Subject::System]);
+    assert_eq!(alarms[0].params, vec![0.0], "the object count");
+    let before = harness.session(doc).world.run.sim_time;
+    harness.tick_many(5, 0.1);
+    assert_eq!(harness.doc_state(doc), DocState::Running);
+    assert!(
+        harness.session(doc).world.run.sim_time > before,
+        "the simulation is not blocked"
+    );
+
+    // A new grounding grid clears the warning.
+    {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        let _new = scenario.element(
+            "element.grounding",
+            rect,
+            diagram.expect("the grid has a diagram position"),
+        );
+    }
+    harness.tick_many(2, 0.1);
+    assert!(
+        grounding_alarms(&harness, doc).is_empty(),
+        "the count rule sees the new grid"
+    );
+    harness.assert_invariants();
 }

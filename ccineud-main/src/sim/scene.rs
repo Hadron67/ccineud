@@ -148,12 +148,7 @@ impl RowAccess {
                 Subject::Element(object)
                 | Subject::Line(object)
                 | Subject::Pin(object) => {
-                    let level = run.alarms.level_of(*object);
-                    if level == 0 {
-                        0.0
-                    } else {
-                        f64::from(level) + 1.0
-                    }
+                    f64::from(run.alarms.display_level_of(*object))
                 }
                 Subject::System => 0.0,
             },

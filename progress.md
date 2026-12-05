@@ -4,6 +4,63 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 29 轮）：`IT-ALARM-004/005/007` 未接线端子、无接地与告警生命周期
+
+### 显示级别：信息级告警不再显示成「无」
+
+- 缺陷：`AlarmTable.level_of` 返回线格式的级别编号（信息 0 / 警告 1 / 错误 2），而 `metric.alarm.level` 行的文档编号是 0 无 / 1 信息 / 2 警告 / 3 错误。`RowAccess::AlarmLevel` 以前用 `level_of`，于是**只有信息级告警的对象显示 0（无）**，与「没有告警」无法区分。
+- 修正：新增 `AlarmTable::display_level_of`（`levels` 里有该对象就返回 `level + 1`，否则 0），`RowAccess::AlarmLevel` 改用它；`level_of` 保留线格式语义（线格式的 `Alarm.level` 不变）。
+- `it_scene_009` 的警告 → 2、无告警 → 0 断言不受影响；本轮用例覆盖信息 → 1、警告 → 2。
+
+### `IT-ALARM-004`：未接线端子
+
+- 夹具 `unconnected_pin_fixture` 在默认内容上加两条 `AlarmSubject::Pin` 规则，条件都是 `PinConnected == 0`：
+  - code 20：信息级，覆盖所有元件引脚（未接线端子）；
+  - code 21：警告级，只覆盖 tag `load` 的引脚（进线悬空）。
+- 用例在 `preset.example` 上断言：
+  - 居民楼的三相进线六个端口里，3、5 两个回线端口没有接线 → 同时命中 20 与 21；`level_of = 1`（警告）、`display_level_of = 2`、显示行值 2.0（每对象只有一条最高级行）；
+  - 0/1/2/4 四个已接线端口没有任何告警；
+  - 在母线上新增一个抽头：抽头引脚未接线 → 只有 20（显示行 1.0）；
+  - 抽头 → 负荷端口 5 拉一条线：两个引脚的告警都消失，显示行回到 0；
+  - 删除这条线：两脚恢复 20 / 20+21。
+
+### `IT-ALARM-007`：去重与生命周期
+
+- 同一未接线负荷引脚跨 5 tick 持续告警：id 与 `since` 都不变。
+- 接线后该行从主侧表和渲染镜像里删除（删未知 id 会被协议检查拒绝，因此这条路径也覆盖了 `Alarms` 的删除消息）。
+- 再次断开：同一 id（id 只由 `(code, 主体集合)` 决定）重新出现，`since` 严格更晚。
+
+### `IT-ALARM-005`：无接地
+
+- 夹具 `grounding_fixture` 新增度量 `metric.fixture.grounding_count`（`MetricSource::ObjectCount { role: Element, filter: tag grounding }`，display = false，加入 `system_metrics`），并加一条 `System` 规则 code 22（警告级）：计数 `== 0` 时告警。
+- 用例在 `preset.example` 上：
+  - 预置自带一个接地网 → 无 22 号告警；
+  - 删除接地网 → 出现一条 `System` 主体的警告，`params = [0.0]`（规则参数就是计数）；
+  - 再跑 5 tick：`doc_state` 仍是 `Running`、`sim_time` 继续前进（无接地不阻止运行）；
+  - 用同一个占地与单线图位置放回接地网 → 告警消失（规则只看对象计数）。
+- 断言按 code 22 过滤：`System` 主体上还有频率规则，且示例世界在失去接地网后频率会漂出 50.2 Hz，不能断言「System 上没有任何告警」。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：**454 passed、0 failed、17 ignored**（新增 3 条）。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **显示级别新增一个访问器**：文档只写「0 无 / 1 信息 / 2 警告 / 3 错误」，没有规定内部编号；实现里线格式仍是 0/1/2，显示侧用 `display_level_of` 编号，避免信息级被当成「无」。这也修掉了第 27 轮记录的第 1 条差异中「两套编号」留下的空洞。
+2. **不能用「只有母线 + 负荷」的空世界做引脚用例**：没有接地网或长线路提供参考点时，core 的 `finish_edits` 以 `PotentialNotConnected` 拒绝整批，文档进入 `CoreInvalid` 且 `edits_pending` 卡住（快照返回 `None`）。用例因此建立在 `preset.example` 上，用其未接线的负荷回线端口，并新增母线抽头作为另一端。
+3. **抽头引脚也参与 `PinConnected` 规则**：规则主体是 `Pin`，编译时遍历 `element.ports.chain(element.taps)`，所以新建的抽头在接线前会先报一次信息级告警。文档的「未接线端子」包含抽头，这一行为符合主体定义。
+4. **无接地是纯计数规则**：`ObjectCount` 只看对象数与标签，所以不与任何网络相连的接地网元件也会清除告警；这与文档「判定全网接地网元件数为 0」一致，不额外检查它是否真的接到地接端口。
+5. **`IT-ALARM-009` 的求解失败告警仍走诊断合成路径**：本轮没有改动；`it_ops_018_019` 已覆盖求解失败/恢复。
+
+### 下一步（建议顺序）
+
+1. **`IT-ALARM-010`**：`finish_edits` 结构失败诊断（`Diag` 结构错误、`Ack` 同码、主体高亮、`CoreInvalid`）；`PotentialNotConnected` 的引脚/元件主体映射需要核对。
+2. **`IT-ALARM-018` 与 `IT-ALARM-013` 的「未取电户数」**：两者都需要「负荷实际功率/取电比例」度量（现有 `metric.element.load` 读的是 `param.p_kw`，不是实际取电），需要先补 `MetricSource` 或派生度量。
+3. **`IT-PERF-012`**：1 h 长跑的有界性与确定性漂移（历史/告警/日志/统计）。
+4. **`IT-ALARM-003`**：仍缺线路载流量度量来源，见第 28 轮记录。
+5. **既有待办**：存档补强、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 28 轮）：`IT-ALARM-001/002/016` 阈值表驱动的电压与频率告警
 
 ### 频率规则改读阈值表（内容）

@@ -370,8 +370,25 @@ impl AlarmTable {
     }
 
     /// Highest level shown on one object, if any.
+    ///
+    /// The value is the wire level of the rule (`0` info, `1` warning,
+    /// `2` error), so `0` is ambiguous between "no alarm" and an info row; use
+    /// [`AlarmTable::display_level_of`] for the display numbering.
     pub fn level_of(&self, obj: ObjId) -> u8 {
         self.levels.get(&obj).copied().unwrap_or(0)
+    }
+
+    /// Highest level shown on one object in display numbering: `0` none,
+    /// `1` info, `2` warning, `3` error.
+    ///
+    /// This is the numbering of the `metric.alarm.level` scene row and of
+    /// `doc/ccineud-main.md`; it distinguishes an info row (1) from no alarm
+    /// (0), which the wire level of [`AlarmTable::level_of`] cannot.
+    pub fn display_level_of(&self, obj: ObjId) -> u8 {
+        self.levels
+            .get(&obj)
+            .map(|level| level.saturating_add(1))
+            .unwrap_or(0)
     }
 
     /// Replaces the current rows, preserving `since` for persisting alarms.
