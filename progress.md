@@ -4,6 +4,64 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 13 轮）：M6 第二部分（扩展夹具、随机/健壮/性能门禁）
+
+### 扩展夹具
+
+- `Fixture::extended()`：在 `baseline` 之上追加内容——避雷器元件定义、64 挂点塔、新地块/`Seed` 地图规格/场景预设、新地图物、三个新符号、新 `Param` 度量与一条统计规则。引擎代码零改动，全部走注册表数据。
+- `Fixture::stress()`：在 `baseline` 之上追加高维元件 `element.stress`（128 个固定端口、16 个内部网络、`dim.phases = 64`）与 64 挂点塔 `element.tower.stress`，用于计划编译与装配规模检查。
+- `Fixture::alternate_thresholds()`：`baseline` 的电压/频率/负载阈值整体替换，内容哈希重算，用于告警规则数据驱动用例。
+- 三个夹具都通过产品同一条启动校验；`extended` 可放置/连线新内容，`stress` 可放置 128 端口元件且绑定有效。
+
+### 产品行为修正：空批命令
+
+- `apply_cmd_batch(&[])` 与 `apply_ops(&[])` 以前被当作空操作并回成功 `Ack`。现在两条路径都在入口返回 `BadRequest`（`cmd_index = 0`），与 main 文档「空 `Cmd`/`Ops` 批 → `BadRequest`」一致；`Sim` 直连路径与协议路径语义相同。
+
+### 新测试
+
+- `tests/it_random.rs`：
+  - `IT-RAND-001`：固定 seed 0..63 × 200 步合法形状操作，每步检查绑定有效、每 8 步整体重装对照；debug 下约 6.4 s。
+  - `IT-RAND-002`：8 个 seed × 100 步，混入约 10% 越界操作；越界命令必须被拒，后续操作继续保持一致。
+  - `IT-RAND-007`：`#[ignore]` 的 4096 seed × 1000 步长跑骨架。
+- `tests/it_robust.rs` 5 个：
+  - 极端坐标/1 MB 名字/u64::MAX 编号被拒；空批与空 `MakeBundle` 返回 `BadRequest`，空 `SetGroup` 是成功空操作；
+  - NaN/Inf 参数在共享编辑路径被 `ParamNotFinite` 拒绝（见差异 4）；
+  - 单 tick 灌入 10 000 条 `DocUi` 后跨 tick 消费，不 panic、文档仍正常；
+  - `dt = {0, 1e-9, 10, -1, NaN, 0.25, 0, 1}` 交替，`sim_time` 单调不减且有限；
+  - `ObjId` 起点设为 `u64::MAX - 2` 后加载示例场景，`New` 以 `IdExhausted` 失败、不留下标签页、不回绕。
+- `tests/it_perf.rs` 3 个 `#[ignore]` 探针（本轮均已手动跑通）：
+  - `IT-PERF-002`：600× 高流速跑 10 s 墙钟，仿真时间约 6000 s，不按 tick 截断；
+  - `IT-PERF-006`：同一 `(ElementDef, dims)` 的 5 个实例只占 1 条计划缓存；
+  - `IT-PERF-012`：1 h 仿真后 `sim_time` 对齐、历史 ≤ 600、日志 ≤ 256、不变式通过。
+- `Harness::push_render`：编码并排队一条渲染消息、不立即 tick，供消息洪泛类用例使用。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿（402 passed；忽略 8 项：core 4 + perf 3 + random 1）。
+- `ccineud-testkit` 现有：it_alarm 6、it_asm 10、it_bind 6、it_boundary 4、it_det 3、it_file 8、it_map 4、it_ops 3、it_perf 0（3 ignored）、it_random 2（1 ignored）、it_registry 7、it_robust 5、it_save 9、it_scenario 3、it_scene 8。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+- `cargo test -p ccineud-testkit --test it_perf -- --ignored` 三条探针均通过。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **扩展/压力夹具是「baseline 后追加」而不是重新走构造器**：`content::build()` 返回已排序并重映射的 `Registry`，本轮直接在结果上追加符号/定义/地块/地图/预设/规则并重算内容哈希。启动校验与运行时全部通过，但追加的 `ElementDefId` 位于排序后的尾部，不是稳定键顺序；若后续用例依赖 `ElementDefId` 的字典序需要改为在构造器阶段扩展。
+2. **stress 的 64 相没有真正展开计划**：`DimDef.default = 64` 与预设 `Dims[64]` 只进入表达式上下文；当前 `plan` 仍只编译显式原语列表，不做按维度的线性展开（第 1 轮已记录的待实现项）。高维夹具因此验证的是 128 端口/16 网络的装配与计划编译，不是维度展开。
+3. **64 挂点拆成独立塔定义**：同一元件定义不能同时有电气端口和 `route_ports`（校验第 9 条），所以 stress 用 `element.stress`（电气）＋`element.tower.stress`（结构）两个定义表达文档的「64 相 + 64 挂点」。
+4. **NaN/Inf 的线协议路径在 codec 就被拒绝**：`IT-ROBUST-002` 通过 `Sim::apply` 走共享编辑路径断言 `ParamNotFinite`；经 `RenderMsg` 发送非有限浮点时帧解码失败、main 不会回 `Ack`。这是既有 codec 契约（非有限浮点被拒绝），不是本轮新行为。
+5. **空批命令改为 `BadRequest`**：以前是成功空操作；`Sim::apply(&[])` 也会返回错误。需要「空操作成功」的调用方应改为不发送消息或发送有内容的批。
+6. **IT-RAND-001 的固定 seed 集是 64 个**：debug 下 6.4 s；长跑用例保留 `#[ignore]`，由 nightly 的 `CCINEUD_FUZZ_SEEDS` 驱动（脚本尚未落地）。
+7. **IT-PERF 只覆盖 3/12 条**：`scale` 世界、50 000 行表、10 000 次放置/删除、地形预算、10k 消息等需要规模夹具或分配计数，留到后续。
+8. **CI 分阶段仍未脚本化**：文档的 `check`/`test-fast`/`test-random`/`test-nightly`/`test-release` 目前只是命令约定，没有仓库内的配置或脚本。
+
+### 下一步（建议顺序）
+
+1. **CI 分阶段**：新增仓库内脚本（`check`、`test-fast`、`test-random`、`test-nightly`、`test-release`），明确 `UPDATE_GOLDEN=1` 的单独提交流程与 `CCINEUD_FUZZ_SEEDS` 的用法。
+2. **`IT-REG` 其余负例**：004–011、013–017、019–023（线路/挂点/地接/地图/符号/场景/计划缓存/`RegistryMeta` 子集）。
+3. **`IT-RAND` 补强**：003 收缩、004 撤销/重做净效果、005 运行操作、008 跨夹具；`IT-ROBUST` 的 005（请求号回绕）、006（未知枚举）、009（错误码文本键）。
+4. **`IT-PERF` 剩余**：规模夹具 `scale(3000, 2000)`、大表、放置/删除循环、地形预算、10k 消息与 1 h 长跑分配趋势。
+5. **确定性补强**：`IT-DET-003`（保存后续跑 vs 原地续跑）、`IT-DET-011`（录制/回放）、更多 golden。
+6. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 12 轮）：M6 第一部分（夹具、Trace/golden、确定性门禁）
 
 ### 内容夹具

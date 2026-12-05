@@ -103,3 +103,70 @@ fn it_reg_004_minimal_fixture_survives_save_and_reopen() {
     let model = &harness.session(reopened).world.model;
     assert!(model.obj(a).is_some());
 }
+
+#[test]
+fn it_reg_012_extended_fixture_places_the_new_content() {
+    let mut harness = Harness::new(Fixture::extended());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.extended"));
+    let mut scenario = Scenario::new(&mut harness, doc);
+    let a = scenario.element(
+        "element.arrester.ext",
+        TileRect::new(0, 0, 1, 1),
+        (DiagramPos::new(0, 0), 0),
+    );
+    let b = scenario.element(
+        "element.arrester.ext",
+        TileRect::new(4, 0, 1, 1),
+        (DiagramPos::new(60, 0), 0),
+    );
+    scenario.line(a, 0, b, 0, "element.line.overhead", 0);
+    let tower = scenario.structure("element.tower.ext64", TileRect::new(10, 0, 1, 1));
+    let rock = scenario.prop("prop.rock.ext", TileRect::new(10, 4, 1, 1));
+    assert!(scenario.kind(tower).is_some());
+    assert!(scenario.kind(rock).is_some());
+    drop(scenario);
+    harness.assert_invariants();
+    assert!(harness.session(doc).binding_report().valid);
+}
+
+#[test]
+fn it_reg_018_stress_fixture_places_a_high_dimension_element() {
+    let mut harness = Harness::new(Fixture::stress());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.stress"));
+    let started = std::time::Instant::now();
+    let mut scenario = Scenario::new(&mut harness, doc);
+    let big = scenario.element(
+        "element.stress",
+        TileRect::new(0, 0, 32, 4),
+        (DiagramPos::new(0, 0), 0),
+    );
+    let tower = scenario.structure("element.tower.stress", TileRect::new(60, 0, 1, 1));
+    assert!(scenario.kind(tower).is_some());
+    let handle = scenario.element_handle(big).expect("stress element");
+    assert_eq!(scenario.model().element(handle).expect("element").ports.len(), 128);
+    drop(scenario);
+    harness.assert_invariants();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "high-dimension placement took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn it_reg_024_alternate_thresholds_fixture_changes_only_the_rules() {
+    let baseline = Fixture::baseline();
+    let alternate = Fixture::alternate_thresholds();
+    assert_ne!(baseline.registry.content, alternate.registry.content);
+    assert_eq!(
+        baseline.registry.element_defs.len(),
+        alternate.registry.element_defs.len()
+    );
+    assert_eq!(alternate.registry.rules.thresholds.frequency, (49.0, 51.0));
+    let mut harness = Harness::new(Fixture::alternate_thresholds());
+    harness.boot();
+    let _doc = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    harness.assert_invariants();
+}

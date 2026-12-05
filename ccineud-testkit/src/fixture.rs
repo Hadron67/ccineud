@@ -57,6 +57,43 @@ impl Fixture {
         }
     }
 
+    /// `baseline` plus a small content extension: a surge arrester, a
+    /// 64-anchor tower, a new tile/spec/preset, a new map prop, a new metric and
+    /// a new statistic rule. The engine code is unchanged; only content grows.
+    pub fn extended() -> Fixture {
+        Fixture {
+            name: "extended",
+            registry: build_extended(),
+        }
+    }
+
+    /// `baseline` plus a high-dimension electrical definition and a
+    /// 64-anchor tower for plan-expansion and assembly scaling checks.
+    pub fn stress() -> Fixture {
+        Fixture {
+            name: "stress",
+            registry: build_stress(),
+        }
+    }
+
+    /// `baseline` with different voltage/frequency/loading thresholds.
+    pub fn alternate_thresholds() -> Fixture {
+        let mut registry = ccineud_common::content::build();
+        registry.rules.thresholds.voltage = vec![VoltageLimit {
+            nominal: (100.0, 300.0),
+            plus: 0.02,
+            minus: 0.02,
+        }];
+        registry.rules.thresholds.frequency = (49.0, 51.0);
+        registry.rules.thresholds.loading_warn = 0.5;
+        registry.rules.thresholds.loading_error = 0.9;
+        registry.content = registry.compute_content_hash();
+        Fixture {
+            name: "alternate_thresholds",
+            registry,
+        }
+    }
+
     /// A registry that deliberately violates one startup rule.
     ///
     /// Rules 1..=6 and 8..=11 have a direct data representation and are
@@ -571,6 +608,466 @@ fn build_minimal() -> Registry {
     });
 
     b.build()
+}
+
+// ---------------------------------------------------------------------------
+// extended and stress fixtures
+// ---------------------------------------------------------------------------
+
+fn append_symbol(registry: &mut Registry, symbol: SymbolDef) -> Id<SymbolDef> {
+    let id = Id::new(registry.symbols.len() as u32);
+    registry.symbols.push(symbol);
+    id
+}
+
+fn append_metric(registry: &mut Registry, metric: Metric) -> Id<Metric> {
+    let id = Id::new(registry.metrics.len() as u32);
+    registry.metrics.push(metric);
+    id
+}
+
+fn append_def(registry: &mut Registry, def: ElementDef) -> Id<ElementDef> {
+    let id = Id::new(registry.element_defs.len() as u32);
+    registry.by_key.insert(def.key.clone(), id);
+    registry.element_defs.push(def);
+    id
+}
+
+fn build_extended() -> Registry {
+    let mut registry = ccineud_common::content::build();
+
+    let sym_arrester = append_symbol(
+        &mut registry,
+        symbol(
+            "element.arrester.ext",
+            &[Shape::Polyline {
+                points: vec![pt(-16.0, 0.0), pt(16.0, 0.0)],
+                width: 3.0,
+                paint: Paint::Theme(ThemeSlot::Warning),
+                dash: None,
+                cap: Cap::Butt,
+                join: Join::Miter,
+            }],
+            &[PortMark { x: -16, y: 0 }, PortMark { x: 16, y: 0 }],
+        ),
+    );
+    let sym_tower = append_symbol(
+        &mut registry,
+        symbol(
+            "element.tower.ext64",
+            &[Shape::Polyline {
+                points: vec![pt(-12.0, 20.0), pt(0.0, -20.0), pt(12.0, 20.0)],
+                width: 2.0,
+                paint: Paint::Theme(ThemeSlot::Stroke),
+                dash: None,
+                cap: Cap::Butt,
+                join: Join::Miter,
+            }],
+            &[],
+        ),
+    );
+    let sym_rock = append_symbol(
+        &mut registry,
+        symbol(
+            "prop.rock.ext",
+            &[Shape::Circle {
+                center: pt(0.0, 0.0),
+                r: 9.0,
+                fill: Paint::Solid(Rgba::rgb(120, 120, 110)),
+                stroke: None,
+            }],
+            &[],
+        ),
+    );
+
+    let arrester_metric = append_metric(
+        &mut registry,
+        Metric {
+            key: Key::new("metric.extended.arrester_r"),
+            name_key: L10nKey::new("metric.extended.arrester_r"),
+            unit: Id::new(0),
+            decimals: 2,
+            source: MetricSource::Param {
+                param: Id::new(0),
+            },
+            display: false,
+        },
+    );
+
+    append_def(
+        &mut registry,
+        ElementDef {
+            key: Key::new("element.arrester.ext"),
+            role: Role::Element,
+            name_key: L10nKey::new("element.arrester.ext"),
+            tags: TagSet::new(),
+            presets: vec![preset(
+                "preset.arrester.ext",
+                Dims::new(vec![]),
+                vec![ParamValue::Real(1.0)],
+                Vec::new(),
+            )],
+            dims: Vec::new(),
+            params: vec![param(
+                "param.resistance",
+                ParamType::Real,
+                None,
+                0.001,
+                1.0e6,
+            )],
+            states: Vec::new(),
+            build: BuildSpec {
+                prims: vec![PrimDef::Resistor {
+                    r: Expr::Param(Id::new(0)),
+                    a: 0,
+                    b: 1,
+                }],
+                nets: vec![
+                    NetDef::Internal { conns: Vec::new() },
+                    NetDef::Internal { conns: Vec::new() },
+                ],
+                port_binds: vec![PortBind { port: 0, net: 0 }, PortBind { port: 1, net: 1 }],
+            },
+            behaviors: Vec::new(),
+            ports: vec![
+                PortDef {
+                    name_key: L10nKey::new("port.arrester.ext.0"),
+                },
+                PortDef {
+                    name_key: L10nKey::new("port.arrester.ext.1"),
+                },
+            ],
+            taps: Vec::new(),
+            route_ports: Vec::new(),
+            metrics: vec![arrester_metric],
+            conductor_table: None,
+            visuals: Visuals {
+                symbol: sym_arrester,
+                map: Some(box_map(2.0, 3.0)),
+                ports: vec![PortMark { x: -16, y: 0 }, PortMark { x: 16, y: 0 }],
+                map_ports: vec![
+                    MapPortMark {
+                        x: Expr::lit(-1.0),
+                        y: Expr::lit(0.0),
+                        z: Expr::lit(3.0),
+                    },
+                    MapPortMark {
+                        x: Expr::lit(1.0),
+                        y: Expr::lit(0.0),
+                        z: Expr::lit(3.0),
+                    },
+                ],
+                size: (32, 16),
+                audio: None,
+            },
+            place: PlaceRules {
+                footprint: (1, 1),
+                predicate: Predicate::Free,
+                rotate: false,
+            },
+            anim: Vec::new(),
+        },
+    );
+
+    let route_ports = (0..64)
+        .map(|index| RoutePortDef {
+            key: Key::new(&format!("route.ext.{index}")),
+            name_key: L10nKey::new(&format!("route.ext.{index}")),
+            circuit: (index / 8) as u16,
+            phase: (index % 8) as u8,
+            pos_x: Expr::lit(f64::from(index % 8) * 2.0 - 8.0),
+            pos_y: Expr::lit(0.0),
+            height: Expr::lit(24.0),
+        })
+        .collect();
+    append_def(
+        &mut registry,
+        ElementDef {
+            key: Key::new("element.tower.ext64"),
+            role: Role::Element,
+            name_key: L10nKey::new("element.tower.ext64"),
+            tags: TagSet::new(),
+            presets: vec![preset(
+                "preset.tower.ext64",
+                Dims::new(vec![]),
+                Vec::new(),
+                Vec::new(),
+            )],
+            dims: Vec::new(),
+            params: Vec::new(),
+            states: Vec::new(),
+            build: BuildSpec::default(),
+            behaviors: Vec::new(),
+            ports: Vec::new(),
+            taps: Vec::new(),
+            route_ports,
+            metrics: Vec::new(),
+            conductor_table: None,
+            visuals: Visuals {
+                symbol: sym_tower,
+                map: Some(box_map(2.0, 24.0)),
+                ports: Vec::new(),
+                map_ports: Vec::new(),
+                size: (28, 44),
+                audio: None,
+            },
+            place: PlaceRules {
+                footprint: (1, 1),
+                predicate: Predicate::Free,
+                rotate: true,
+            },
+            anim: Vec::new(),
+        },
+    );
+
+    append_def(
+        &mut registry,
+        ElementDef {
+            key: Key::new("prop.rock.ext"),
+            role: Role::Prop,
+            name_key: L10nKey::new("prop.rock.ext"),
+            tags: TagSet::new(),
+            presets: vec![preset(
+                "preset.rock.ext",
+                Dims::new(vec![]),
+                vec![ParamValue::Real(1.0)],
+                Vec::new(),
+            )],
+            dims: Vec::new(),
+            params: vec![param("param.size", ParamType::Real, None, 0.1, 10.0)],
+            states: Vec::new(),
+            build: BuildSpec::default(),
+            behaviors: Vec::new(),
+            ports: Vec::new(),
+            taps: Vec::new(),
+            route_ports: Vec::new(),
+            metrics: Vec::new(),
+            conductor_table: None,
+            visuals: Visuals {
+                symbol: sym_rock,
+                map: Some(box_map(1.5, 2.0)),
+                ports: Vec::new(),
+                map_ports: Vec::new(),
+                size: (18, 18),
+                audio: None,
+            },
+            place: PlaceRules {
+                footprint: (1, 1),
+                predicate: Predicate::Free,
+                rotate: false,
+            },
+            anim: Vec::new(),
+        },
+    );
+
+    let water = Id::new(registry.tiles.len() as u32);
+    registry.tiles.push(Tile {
+        key: Key::new("tile.water.ext"),
+        appearance: solid(30, 80, 160),
+        tags: TagSet::new(),
+        place: TilePlace::default(),
+    });
+    let map = Id::new(registry.map_specs.len() as u32);
+    registry.map_specs.push(MapSpec {
+        key: Key::new("map.extended"),
+        generator: TileGenerator::Seed(0x5eed_1234),
+        layers: vec![LayerDef::ValueNoise {
+            salt: 7,
+            scale: 32.0,
+            octaves: 3,
+            gain: 0.5,
+            lacunarity: 2.0,
+        }],
+        elevation: Some(Id::new(0)),
+        tiles: Vec::new(),
+        fallback: Some(water),
+    });
+    registry.map_presets.push(MapPreset {
+        key: Key::new("preset.extended"),
+        name_key: L10nKey::new("preset.extended"),
+        map,
+        startup: StartupScene::default(),
+    });
+    registry.rules.stats.push(StatRule {
+        key: Key::new("stat.extended"),
+        filter: TagFilter::default(),
+        metric: arrester_metric,
+        op: AggOp::Avg,
+    });
+    registry.content = registry.compute_content_hash();
+    registry
+}
+
+fn build_stress() -> Registry {
+    let mut registry = ccineud_common::content::build();
+
+    let ports = 128usize;
+    let nets = 16usize;
+    let mut marks = Vec::with_capacity(ports);
+    let mut map_marks = Vec::with_capacity(ports);
+    for index in 0..ports {
+        marks.push(PortMark {
+            x: (index as i16 % 16) * 12 - 90,
+            y: (index as i16 / 16) * 10 - 40,
+        });
+        map_marks.push(MapPortMark {
+            x: Expr::lit((index % 16) as f64 - 8.0),
+            y: Expr::lit((index / 16) as f64 - 4.0),
+            z: Expr::lit(5.0),
+        });
+    }
+    let sym = append_symbol(
+        &mut registry,
+        symbol(
+            "element.stress",
+            &[Shape::Polyline {
+                points: vec![
+                    pt(-96.0, -48.0),
+                    pt(96.0, -48.0),
+                    pt(96.0, 48.0),
+                    pt(-96.0, 48.0),
+                    pt(-96.0, -48.0),
+                ],
+                width: 1.0,
+                paint: Paint::Solid(Rgba::rgb(80, 80, 80)),
+                dash: None,
+                cap: Cap::Butt,
+                join: Join::Miter,
+            }],
+            &marks,
+        ),
+    );
+    append_def(
+        &mut registry,
+        ElementDef {
+            key: Key::new("element.stress"),
+            role: Role::Element,
+            name_key: L10nKey::new("element.stress"),
+            tags: TagSet::new(),
+            presets: vec![preset(
+                "preset.stress.element",
+                Dims::new(vec![64]),
+                Vec::new(),
+                Vec::new(),
+            )],
+            dims: vec![DimDef {
+                key: Key::new("dim.phases"),
+                default: 64,
+            }],
+            params: Vec::new(),
+            states: Vec::new(),
+            build: BuildSpec {
+                prims: Vec::new(),
+                nets: (0..nets)
+                    .map(|_| NetDef::Internal { conns: Vec::new() })
+                    .collect(),
+                port_binds: (0..ports)
+                    .map(|index| PortBind {
+                        port: index as u16,
+                        net: (index % nets) as u16,
+                    })
+                    .collect(),
+            },
+            behaviors: Vec::new(),
+            ports: (0..ports)
+                .map(|index| PortDef {
+                    name_key: L10nKey::new(&format!("port.stress.{index}")),
+                })
+                .collect(),
+            taps: Vec::new(),
+            route_ports: Vec::new(),
+            metrics: Vec::new(),
+            conductor_table: None,
+            visuals: Visuals {
+                symbol: sym,
+                map: Some(box_map(20.0, 2.0)),
+                ports: marks,
+                map_ports: map_marks,
+                size: (200, 100),
+                audio: None,
+            },
+            place: PlaceRules {
+                footprint: (32, 4),
+                predicate: Predicate::Free,
+                rotate: false,
+            },
+            anim: Vec::new(),
+        },
+    );
+
+    let sym_tower = append_symbol(
+        &mut registry,
+        symbol(
+            "element.tower.stress",
+            &[Shape::Polyline {
+                points: vec![pt(-12.0, 20.0), pt(0.0, -20.0), pt(12.0, 20.0)],
+                width: 2.0,
+                paint: Paint::Theme(ThemeSlot::Stroke),
+                dash: None,
+                cap: Cap::Butt,
+                join: Join::Miter,
+            }],
+            &[],
+        ),
+    );
+    let route_ports = (0..64)
+        .map(|index| RoutePortDef {
+            key: Key::new(&format!("route.stress.{index}")),
+            name_key: L10nKey::new(&format!("route.stress.{index}")),
+            circuit: (index / 8) as u16,
+            phase: (index % 8) as u8,
+            pos_x: Expr::lit(f64::from(index % 8) * 2.0 - 8.0),
+            pos_y: Expr::lit(0.0),
+            height: Expr::lit(24.0),
+        })
+        .collect();
+    append_def(
+        &mut registry,
+        ElementDef {
+            key: Key::new("element.tower.stress"),
+            role: Role::Element,
+            name_key: L10nKey::new("element.tower.stress"),
+            tags: TagSet::new(),
+            presets: vec![preset(
+                "preset.stress.tower",
+                Dims::new(vec![]),
+                Vec::new(),
+                Vec::new(),
+            )],
+            dims: Vec::new(),
+            params: Vec::new(),
+            states: Vec::new(),
+            build: BuildSpec::default(),
+            behaviors: Vec::new(),
+            ports: Vec::new(),
+            taps: Vec::new(),
+            route_ports,
+            metrics: Vec::new(),
+            conductor_table: None,
+            visuals: Visuals {
+                symbol: sym_tower,
+                map: Some(box_map(2.0, 24.0)),
+                ports: Vec::new(),
+                map_ports: Vec::new(),
+                size: (28, 44),
+                audio: None,
+            },
+            place: PlaceRules {
+                footprint: (1, 1),
+                predicate: Predicate::Free,
+                rotate: true,
+            },
+            anim: Vec::new(),
+        },
+    );
+    registry.map_presets.push(MapPreset {
+        key: Key::new("preset.stress"),
+        name_key: L10nKey::new("preset.stress"),
+        map: Id::new(0),
+        startup: StartupScene::default(),
+    });
+    registry.content = registry.compute_content_hash();
+    registry
 }
 
 fn minimal_def_mut<'a>(registry: &'a mut Registry, key: &str) -> &'a mut ElementDef {

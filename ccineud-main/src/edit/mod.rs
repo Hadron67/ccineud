@@ -1748,6 +1748,15 @@ impl Touched {
 impl GameSession {
     /// Applies one command batch through the shared edit path.
     pub fn apply_cmd_batch(&mut self, ops: &[CmdOp]) -> EditOutcome {
+        if ops.is_empty() {
+            return EditOutcome {
+                error: Some(EditFailure {
+                    cmd_index: 0,
+                    code: ErrorCode::BAD_REQUEST,
+                }),
+                ..EditOutcome::default()
+            };
+        }
         let solver = self.world.run.solver;
         let mut ctx = EditCtx {
             model: &mut self.world.model,
@@ -1784,6 +1793,15 @@ impl GameSession {
     /// Applies one runtime-operation batch. State writes are model changes but
     /// never enter the undo stack.
     pub fn apply_ops(&mut self, ops: &[RuntimeOp]) -> OpsOutcome {
+        if ops.is_empty() {
+            return OpsOutcome {
+                error: Some(EditFailure {
+                    cmd_index: 0,
+                    code: ErrorCode::BAD_REQUEST,
+                }),
+                ..OpsOutcome::default()
+            };
+        }
         let mut outcome = OpsOutcome::default();
         let mut written: BTreeMap<ObjId, ()> = BTreeMap::new();
         for (index, op) in ops.iter().enumerate() {

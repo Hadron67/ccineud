@@ -779,3 +779,12 @@ fn preset_id(registry: &Registry, key: &str) -> Id<MapPreset> {
         .unwrap_or_else(|| panic!("unknown scene preset {key}"));
     Id::new(index as u32)
 }
+
+impl Harness {
+    /// Encodes one renderer message and queues it for the next tick without
+    /// ticking. Used by robustness tests that need to flood the inbox.
+    pub fn push_render(&mut self, message: &RenderMsg) {
+        let bytes = self.peer.send(message);
+        self.headless.push_bytes(bytes);
+    }
+}
