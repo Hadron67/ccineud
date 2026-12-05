@@ -331,9 +331,28 @@ fn it_perf_001_scale_world_builds_and_runs() {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p50 = sorted[sorted.len() / 2];
     let p99 = sorted[(sorted.len() * 99 / 100).min(sorted.len() - 1)];
+    let total = step_ms.iter().sum::<f64>() / 1_000.0;
     println!(
-        "IT-PERF-001: build={build:?} steps={steps} tick p50={p50:.3} ms p99={p99:.3} ms"
+        "IT-PERF-001: build={build:?} steps={steps} step p50={p50:.3} ms p99={p99:.3} ms total={total:.3} s"
     );
+
+    // The numbers are recorded on the reference machine and compared against
+    // `tests/perf/it_perf_001_<profile>.txt`; a regression only warns.
+    let mut baseline = ccineud_testkit::Baseline::new();
+    baseline.set("build_s", build.as_secs_f64());
+    baseline.set("elements", 3002.0);
+    baseline.set("loads", 2000.0);
+    baseline.set("lines", world.lines as f64);
+    baseline.set("steps", steps as f64);
+    baseline.set("step_p50_ms", p50);
+    baseline.set("step_p99_ms", p99);
+    baseline.set("total_s", total);
+    if ccineud_testkit::perf::update_requested() {
+        let path = ccineud_testkit::perf::save("it_perf_001", &baseline);
+        println!("IT-PERF-001: baseline written to {}", path.display());
+    } else {
+        ccineud_testkit::perf::report("it_perf_001", &baseline, 1.5);
+    }
 
     let sample = harness.sim(doc).sample().expect("a scene sample");
     assert!(sample.values.iter().all(|value| value.is_finite()));
@@ -527,7 +546,9 @@ fn it_perf_007_dirty_injections_are_refreshed_within_the_budget() {
         let mut sim = harness.sim(doc);
         let summary = sim.advance(0.1);
         assert_eq!(summary.steps, 1, "diagnostics: {:?}", summary.diagnostics);
-        assert_eq!(sim.inject_report().frozen, 2001);
+        // The first window is one budget wide; every source in it sees the
+        // unsolved voltage and freezes.
+        assert_eq!(sim.inject_report().frozen, 256);
         assert_eq!(sim.inject_report().updated, 0);
     }
 

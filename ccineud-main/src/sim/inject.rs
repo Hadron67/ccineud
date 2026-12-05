@@ -185,7 +185,7 @@ pub fn refresh_injections(
     let len = items.len() as u32;
     let offset = rotation_offset(run.sim_time, len);
     if forced && injector.forced_steps_left() == 0 {
-        injector.start_forced_pass(len, budget);
+        injector.start_forced_pass(len, REFRESH_BUDGET);
     }
 
     // Read the node voltages once; the mutable snapshot call ends before any
@@ -223,10 +223,15 @@ pub fn refresh_injections(
         periodic,
         ..InjectReport::default()
     };
-    for step in 0..len {
-        let index = (offset + step) % len;
-        let item = &items[index as usize];
-        let (ur, ui) = voltages[index as usize];
+    // One rotation window per step: the budget's worth of sources from the
+    // window offset. The window advances by exactly its width, so a source is
+    // re-examined once per cycle and the scan stays O(budget) instead of
+    // O(sources).
+    let window = (REFRESH_BUDGET as usize).min(items.len());
+    for step in 0..window {
+        let index = (offset as usize + step) % items.len();
+        let item = &items[index];
+        let (ur, ui) = voltages[index];
         report.visited += 1;
         let magnitude = (ur * ur + ui * ui).sqrt();
         if let Some(nominal) = item.nominal_kv {
@@ -277,7 +282,7 @@ pub fn refresh_injections(
         report.refreshed.push(item.key);
         report.updated += 1;
     }
-    report.scanned_all = report.visited == len;
+    report.scanned_all = window == items.len();
 
     for (part, data) in updates {
         core.modify_element(part, data)?;

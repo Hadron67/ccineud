@@ -290,9 +290,11 @@ fn it_ops_016_the_injection_refresh_is_budgeted_ordered_and_triggered() {
         assert_eq!(summary.steps, 1, "diagnostics: {:?}", summary.diagnostics);
         assert_eq!(summary.solver, SolverState::Ok);
         let report = sim.inject_report().clone();
-        assert_eq!(report.frozen, 300);
+        // The first window is all of one budget: it visits 256 of the 300
+        // sources and freezes every one of them without writing.
+        assert_eq!(report.frozen, 256);
         assert_eq!(report.updated, 0);
-        assert!(report.scanned_all, "the frozen pass still visited the list");
+        assert!(!report.scanned_all, "one window is smaller than the source list");
         assert!(report.forced && report.periodic, "a fresh world forces the pass");
         assert_eq!(report.offset, 0);
     }

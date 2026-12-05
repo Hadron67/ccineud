@@ -6,7 +6,8 @@
 #   scripts/ci.sh test-fast      all integration tests (ignored probes skipped)
 #   scripts/ci.sh test-random    fixed seed set
 #   scripts/ci.sh test-nightly   long random run + perf probes
-#   scripts/ci.sh test-release   release perf probes
+#   scripts/ci.sh test-release   release perf probes (baseline diffs are printed)
+#   scripts/ci.sh perf-baseline  re-record the release perf baselines
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -33,7 +34,16 @@ case "$stage" in
     cargo test -p ccineud-testkit --test it_perf -- --ignored --nocapture
     ;;
   test-release)
+    # IT-PERF-001 prints the difference against tests/perf/it_perf_001_release.txt.
+    echo "release perf probes; the baseline diff below is informational"
     cargo test --release -p ccineud-testkit --test it_perf -- --ignored --nocapture
+    ;;
+  perf-baseline)
+    # Re-recording is a separate, reviewable change: commit the new
+    # tests/perf/*.txt files with the numbers they were measured on.
+    UPDATE_GOLDEN=1 cargo test --release -p ccineud-testkit --test it_perf \
+      -- --ignored --nocapture it_perf_001
+    echo "review tests/perf/it_perf_001_release.txt before committing"
     ;;
   *)
     echo "unknown stage: $stage" >&2

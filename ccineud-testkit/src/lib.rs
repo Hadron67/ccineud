@@ -24,6 +24,7 @@
 pub mod fixture;
 pub mod harness;
 pub mod oracle;
+pub mod perf;
 pub mod peer;
 pub mod replay;
 pub mod rng;
@@ -34,6 +35,7 @@ pub mod trace;
 pub use fixture::{Fixture, FixtureView, RegistryMetaView};
 pub use harness::{Harness, NewFileSpec, VirtualClock};
 pub use oracle::assert_session_invariants;
+pub use perf::Baseline;
 pub use peer::{AckView, DocMirror, Peer};
 pub use replay::{Expect, ReplayEntry, ReplayError, ReplayFile};
 pub use rng::Rng;

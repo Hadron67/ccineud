@@ -4,6 +4,50 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 21 轮）：规模基线与门禁、刷新窗口化
+
+### 基线文件（`ccineud-testkit/src/perf.rs`）
+
+- `Baseline`：命名测量值；`to_text` 写成 `# IT-PERF baseline, profile <p>` + 每行 `key value`，`parse` 忽略注释与坏行；`set` 对重复键取最后一个值。
+- `baseline_path(name)` → `ccineud-testkit/tests/perf/<name>_<profile>.txt`：debug 与 release 分开记录，debug 跑不会拿 release 的数字比较。
+- `save`/`load`/`report`/`update_requested`：`UPDATE_GOLDEN=1` 时写文件（与 golden 同一套显式更新约定）；`report` 打印每个键的 `基线 -> 当前 (+x%)`，超过 `warn_ratio`（1.5×）只多打一行 WARN，**从不失败**；缺基线时打印 「none for profile …」。
+- `IT-PERF-001` 记录 `build_s`/`elements`/`loads`/`lines`/`steps`/`step_p50_ms`/`step_p99_ms`/`total_s`，基线文件 `tests/perf/it_perf_001_release.txt`（本机 release：build 3.08 s、600 步、p50 50.4 ms、p99 110.1 ms、total 29.1 s）。
+- `scripts/ci.sh`：`test-release` 增加说明「基线差值只作参考」；新增 `perf-baseline` 阶段（`UPDATE_GOLDEN=1` release 重录 001 并提示 review 后再提交）。
+
+### 刷新扫描窗口化（补第 19 轮）
+
+- 第 19 轮的轮转每步从窗口起点一直扫到预算用完，在 6000 个源的规模世界里大部分步会把整表扫一遍（O(源数)）。现在每步只访问**一个预算宽的窗口**：`window = min(REFRESH_BUDGET, 源数)`，起点仍是 `offset = 步数 × 256 mod 源数`，每步成本 O(预算)。
+- `scanned_all` 的含义随之变为「窗口覆盖了整张表」（只有源数 ≤ 预算时成立）；受迫趟按 `ceil(源数 / REFRESH_BUDGET)` 步计。
+- 冷启动第一个窗口只访问前 256 个源（全部因零电压冻结），所以 `IT-OPS-016`/`IT-PERF-007` 的首窗断言从「全部冻结」改为「窗口内 256 个冻结、无写入」。
+
+### 公平性的性能代价（本轮重要发现）
+
+- release 下 `IT-PERF-001` 的 p50 从轮转之前的 **18.6 ms 升到 50.4 ms**（p99 110 ms，与之前 137 ms 同量级）。逐段计时表明刷新本身只占约 5 ms（建表 4.3 ms、快照 0.3 ms、扫描+回写 0.2 ms），其余都在 core 的 Newton 步：轮转让 1000 母线径向链尾部的负荷按各自（已跌落的）电压刷新电流，注入更真实也更陡，迭代次数上升。
+- 把 `offset` 临时固定为 0 复测可回到 16.3 ms，证明是轮转（更新集合的分布）带来的收敛代价，不是扫描或分配开销；窗口化本身只贡献约 8 ms（58.6 → 50.4 ms）。
+- 结论：这是「无饥饿刷新」与「规模夹具收敛」之间的取舍。文档把单 tick 定为观测项；基线记录的是公平实现（当前实现）的数字，后续回归以它为准。若将来要压规模夹具耗时，方向是换更合理的规模拓扑或降低潮流发散，而不是放弃轮转。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：436 passed、0 failed、17 ignored（新增 3 个 `perf` 单元测试）。
+- `UPDATE_GOLDEN=1 cargo test --release -p ccineud-testkit --test it_perf -- --ignored it_perf_001` 重录基线；再跑一次同命令可看到 8 个键的差值（p50 +0.1%、p99 +6.0%）。
+- 改动文件无新增 clippy 警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **基线按构建 profile 分文件**：文档只要求「记录 p50/p99 并与基线比较」；debug 的 60 步与 release 的 600 步不可比，所以文件名带 `debug`/`release`，debug 跑只会打印「没有 debug 基线」。
+2. **比较从不失败**：`warn_ratio = 1.5` 只是一行 WARN；文档明确「超目标只告警、不失败」。
+3. **基线记录的是公平刷新下的数字**：轮转把规模夹具的 p50 推到 50 ms，量级变化如实记录（见上一节），没有为了好看而回退轮转。
+4. **窗口化让小世界 `scanned_all` 恒为真**：源数 ≤ 256 时一个窗口就是整表，受迫刷新与周期刷新的语义与之前一致。
+5. **`perf-baseline` 是独立阶段**：没有放进 `test-release`，避免 CI 意外改写被跟踪的基线文件。
+6. **`IT-PERF-001` 仍只测 `Sim::advance` 的耗时**：不含消息编解码与主循环开销；文档要求的「单 tick 耗时」需要协议路径的计时，留作后续观测项。
+
+### 下一步（建议顺序）
+
+1. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings`。
+2. **规模夹具的合理拓扑**：现在的 1000 母线径向链会电压崩溃，既是「公平刷新变慢」的根因，也让 `IT-PERF-001/007` 的数值远离正常配电网；可考虑加一条带分支的馈线或降低单链长度。
+3. **`IT-PERF-001` 的完整 tick 计时**：在协议路径上计时包含编解码与消息处理的单 tick 耗时，作为第二个观测项。
+4. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器、`IT-REG-014/016/020/022`。
+
 ## 本轮完成（第 20 轮）：录制/回放（`ReplayFile`）与 `IT-DET-011`
 
 ### `ReplayFile`（`ccineud-testkit/src/replay.rs`）
