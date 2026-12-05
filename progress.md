@@ -4,6 +4,47 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 20 轮）：录制/回放（`ReplayFile`）与 `IT-DET-011`
+
+### `ReplayFile`（`ccineud-testkit/src/replay.rs`）
+
+- **录制两样东西**：每个 tick 的入站帧原始字节（渲染 → main 的确切线格式），以及每个 tick 的墙钟 `dt`。`dt` 序列是主循环的输入，只回放消息会推进不同刻数——第一版缺少 `dt` 时 `IT-DET-011` 的告警时间线立刻不同，据此补上 `t <tick> <dt>` 记录。
+- **`Expect`**：录制时解码帧并标出每步要核对的应答：`Cmd`/`Ops` → `Ack { doc, req }`，`FileCmd` → `FileResult { req }`，成功的 `Quit` 没有回执按 `None` 处理，其余（`Ready`、`DocUi`、`TerrainRequest`、`RequestHistory`、`RequestResync`、`LoadSettings`）都是 `None`。
+- **`replay()`**：按录制的 tick 与 `dt` 逐 tick 重发（`push_raw` + `tick_dt`），最后逐个核对每个带请求的帧都收到了应答。错误 `ReplayError::{Malformed, Ahead, Exited, MissingAnswer}`：`Ahead` 表示重放实例的启动比录制时多跑了 tick（启动不确定）。
+- **文本格式**（可检视、可 diff）：`CCRP 1` 头 + `t <tick> <dt bits hex>` + `m <tick> <expect> <frame hex>`；`to_text`/`from_text` 往返逐字段相等，`dt` 用位模式保存以免十进制往返丢精度。
+- **`Harness`**：`start_recording`/`stop_recording`/`recording`/`tick_count`；所有入站帧统一经 `queue_inbound`（录制时顺手记录），`tick_dt` 记录本 tick 的 `dt`。
+
+### `IT-DET-011`
+
+`tests/it_det.rs` 录制「空工作区 → 新建 → 改名 + 运行操作 → 跑 1.2 s → 另存 → 新建第二个文档 → 切换标签 → 关闭 → 打开 → 再保存 → 强制退出」，然后：
+
+- 文本形式往返后再回放；
+- 新实例回放后 tick 数与录制一致、`exited` 一致；
+- 归一化轨迹 dump 逐行相同（`Ack`/`FileResult`、`Workspace`、`WorldFull`/`WorldDelta`、`Table`、`Alarm`、`Log` 全部消息，`DocId`/`FileId`/`ObjId`/请求号已归一化）；
+- `files`、`settings`、`file.0` 三段存储字节相同；
+- 每个请求都在回放中收到应答（`replay()` 内置检查）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：433 passed、0 failed、17 ignored（新增 `IT-DET-011`）。
+- 改动文件无新增 clippy 警告（`harness.rs` 的两条 `collapsible_match` 是之前就有的）。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **录制包含 `dt` 序列**：文档把输入定义为「消息 + 每 tick 的 `dt`」，而 `ReplayFile` 的接口只列了 `(tick, req, msg)`。实现额外记录 `dt`，否则回放算出的推进刻数不同；仍属于测试/工具格式，不进产品协议。
+2. **录制单位是「已编码帧」**：等价于文档的 `(tick, req, msg)`（`req` 在帧内），好处是可以原样注入 `push_raw`，也能复用畸形帧用例的路径。
+3. **`Quit` 不产生回执**：成功的退出只清空工作区并结束主循环；`Expect` 把 `FileCmd::Quit` 记为 `None`。被拒的退出（`DocBusy`/`DirtyDocuments`）仍有 `FileResult`，其内容通过轨迹 dump 比较。
+4. **`Ack` 在回放里只查「有应答」**：回执内容（错误码、`created`）由归一化轨迹逐行比较，不在每步单独比较；`ObjId` 跨实例本来就不同。
+5. **回放要求启动一致**：录制从 `boot()` 之后开始，回放实例必须也完成同一个 boot；tick 数落后会追上，超前报 `Ahead`。
+6. **文本格式不落 golden**：帧字节随协议版本变化，`to_text` 只用于往返与人工检视，避免把协议细节固化进仓库。
+7. **回放的 `dt` 记录从 `start_recording` 起**：boot 阶段的 tick 不在录制内，靠「同一 boot 路径产生同一 tick 数」保证对齐（`IT-DET-002` 已覆盖跨实例启动确定性）。
+
+### 下一步（建议顺序）
+
+1. **规模基线与门禁**：把 `IT-PERF-001` 的 p50/p99 记录成基线文件（只打印差值、不失败），并纳入 `scripts/ci.sh test-release` 的输出。
+2. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings`。
+3. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器、`IT-REG-014/016/020/022`。
+
 ## 本轮完成（第 19 轮）：注入刷新的预算、轮转与 `IT-PERF-007`
 
 ### 注入刷新（`sim/inject.rs`）

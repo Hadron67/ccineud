@@ -205,3 +205,91 @@ fn it_det_003_resuming_a_saved_world_matches_the_live_run() {
     }
     harness.assert_invariants();
 }
+
+/// The storage keys of a workspace: the index, the settings and one file.
+fn storage_snapshot(harness: &Harness, file: &str) -> Vec<(String, Option<Vec<u8>>)> {
+    ["files", "settings", file]
+        .into_iter()
+        .map(|key| (key.to_owned(), harness.storage_bytes(key)))
+        .collect()
+}
+
+fn first_element(harness: &Harness, doc: DocId) -> ObjId {
+    use ccineud_common::proto::ObjKind;
+    harness
+        .objects(doc)
+        .into_iter()
+        .find(|(_, kind)| *kind == ObjKind::Element)
+        .map(|(obj, _)| obj)
+        .expect("the example grid has elements")
+}
+
+#[test]
+fn it_det_011_a_recorded_stream_replays_into_the_same_trace_and_files() {
+    let mut recorded = Harness::new(Fixture::baseline());
+    recorded.boot();
+    recorded.start_recording();
+
+    // Empty workspace → new file → edit and runtime operations → tab switch →
+    // save → close → open → quit.
+    let doc = recorded.new_file(&NewFileSpec::preset("preset.example"));
+    let ack = recorded.cmd(
+        doc,
+        &[CmdOp::Rename {
+            obj: first_element(&recorded, doc),
+            name: "replayed".to_owned(),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    let ack = recorded.ops(
+        doc,
+        &[
+            RuntimeOp::SetSpeed { speed: 10 },
+            RuntimeOp::SetPaused { paused: false },
+            RuntimeOp::SetLoadLevel { scale: 1.0 },
+        ],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    recorded.tick_many(24, 0.05);
+
+    let file = recorded.save_as(doc, "det-011").expect("save as");
+    let other = recorded.new_file(&NewFileSpec::preset("preset.empty"));
+    recorded.activate(doc);
+    recorded.tick_many(6, 0.05);
+    recorded.close_doc(other, false).expect("discard close");
+    let reopened = recorded.open_file(file).expect("open");
+    recorded.activate(reopened);
+    recorded.tick_many(12, 0.05);
+    let ack = recorded.ops(reopened, &[RuntimeOp::SetSpeed { speed: 0 }]);
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    recorded.save(reopened).expect("save");
+    assert!(recorded.quit(true), "the recorded run exits");
+
+    let replay = recorded.stop_recording();
+    assert!(!replay.is_empty());
+    let expected_dump = recorded.trace_dump();
+    let expected_files = storage_snapshot(&recorded, &ccineud_main::file::file_key(file));
+    let expected_ticks = recorded.tick_count();
+
+    // The text form is the inspectable artifact; it has to round-trip exactly.
+    let text = replay.to_text();
+    let parsed = ccineud_testkit::ReplayFile::from_text(&text).expect("the text form parses");
+    assert_eq!(parsed, replay);
+
+    let mut replayed = Harness::new(Fixture::baseline());
+    replayed.boot();
+    parsed.replay(&mut replayed).expect("the stream replays");
+    assert_eq!(replayed.tick_count(), expected_ticks, "the tick schedule matches");
+    assert!(replayed.exited(), "the recorded quit exits the replay");
+    assert_eq!(
+        replayed.trace_dump(),
+        expected_dump,
+        "the replayed message stream differs"
+    );
+    assert_eq!(
+        storage_snapshot(&replayed, &ccineud_main::file::file_key(file)),
+        expected_files,
+        "the replayed files differ"
+    );
+    replayed.assert_invariants();
+}

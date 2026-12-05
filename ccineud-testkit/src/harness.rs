@@ -22,6 +22,7 @@ use ccineud_util::Id;
 use crate::fixture::{Fixture, FixtureView};
 use crate::oracle;
 use crate::peer::{AckView, Peer};
+use crate::replay::ReplayFile;
 use crate::sim::Sim;
 use crate::trace::Trace;
 
@@ -98,6 +99,7 @@ pub struct Harness {
     req: u32,
     booted: bool,
     exited: bool,
+    recording: Option<ReplayFile>,
 }
 
 impl std::fmt::Debug for Harness {
@@ -130,6 +132,7 @@ impl Harness {
             req: 0,
             booted: false,
             exited: false,
+            recording: None,
         }
     }
 
@@ -154,7 +157,7 @@ impl Harness {
     /// Boots to an empty workspace.
     pub fn boot(&mut self) {
         let bytes = self.peer.send(&RenderMsg::Ready { proto: proto::PROTO });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             let booted = matches!(self.game.mode(), AppMode::Workspace)
@@ -176,6 +179,38 @@ impl Harness {
         self.peer.docs().all(|(_, mirror)| mirror.busy.is_none())
     }
 
+    /// Starts recording the renderer → main stream (`IT-DET-011`).
+    ///
+    /// Recording starts at the current tick; a replay instance must have run
+    /// the same boot so its tick counter matches.
+    pub fn start_recording(&mut self) {
+        self.recording = Some(ReplayFile::new());
+    }
+
+    /// Stops recording and returns the stream.
+    pub fn stop_recording(&mut self) -> ReplayFile {
+        self.recording.take().expect("recording was started")
+    }
+
+    /// The recording in progress, if any.
+    pub fn recording(&self) -> Option<&ReplayFile> {
+        self.recording.as_ref()
+    }
+
+    /// Ticks the virtual clock has run.
+    pub fn tick_count(&self) -> u64 {
+        self.clock.tick
+    }
+
+    /// Queues one already-encoded renderer frame, recording it when a recording
+    /// is active.
+    fn queue_inbound(&mut self, bytes: Vec<u8>) {
+        if let Some(recording) = &mut self.recording {
+            recording.record_message(self.clock.tick, &bytes);
+        }
+        self.headless.push_bytes(bytes);
+    }
+
     /// One tick with the default delta.
     pub fn tick(&mut self) {
         self.tick_dt(self.clock.dt);
@@ -185,6 +220,9 @@ impl Harness {
     pub fn tick_dt(&mut self, dt: f64) {
         if self.exited {
             panic!("tick after the loop exited");
+        }
+        if let Some(recording) = &mut self.recording {
+            recording.record_tick(self.clock.tick, dt);
         }
         if !dt.is_finite() || dt < 0.0 {
             // The library passes the value through unclamped; the handler owns
@@ -226,7 +264,7 @@ impl Harness {
     pub fn send_file_cmd(&mut self, op: FileOp) -> u32 {
         let req = self.next_req();
         let bytes = self.peer.send(&RenderMsg::FileCmd { req, op });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         req
     }
 
@@ -275,7 +313,7 @@ impl Harness {
             doc,
             world_version: 0,
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             let replied = self.peer.messages()[start..].iter().any(|recorded| {
@@ -308,7 +346,7 @@ impl Harness {
                 start_of_day: spec.start_of_day,
             },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..64 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -333,7 +371,7 @@ impl Harness {
             req,
             op: FileOp::Activate { doc },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -353,7 +391,7 @@ impl Harness {
             req,
             ops: ops.to_vec(),
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..16 {
             self.tick();
             if let Some(mut ack) = self.peer.take_ack(doc, req) {
@@ -380,7 +418,7 @@ impl Harness {
             req,
             ops: ops.to_vec(),
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..16 {
             self.tick();
             if let Some(mut ack) = self.peer.take_ack(doc, req) {
@@ -405,7 +443,7 @@ impl Harness {
             req,
             op: FileOp::Save { doc },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..16 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -425,7 +463,7 @@ impl Harness {
                 name: name.to_owned(),
             },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..16 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -448,7 +486,7 @@ impl Harness {
             req,
             op: FileOp::Close { doc, save },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..32 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -469,7 +507,7 @@ impl Harness {
             req,
             op: FileOp::Open { file },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         let mut error = None;
         for _ in 0..64 {
             self.tick();
@@ -506,7 +544,7 @@ impl Harness {
             req,
             op: FileOp::ListFiles { kind },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -524,7 +562,7 @@ impl Harness {
             req,
             op: FileOp::DeleteFile { file },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -544,7 +582,7 @@ impl Harness {
                 name: name.to_owned(),
             },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             if let Some(result) = self.peer.take_file_result(req) {
@@ -566,7 +604,7 @@ impl Harness {
             req,
             op: FileOp::Quit { force },
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             if self.exited {
@@ -751,7 +789,7 @@ impl Harness {
             focus,
             visible: visible.to_vec(),
         });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         self.tick();
         let events = self.peer.terrain_events()[start..]
             .iter()
@@ -769,7 +807,7 @@ impl Harness {
     /// Requests one history range and waits for the response.
     pub fn history(&mut self, doc: DocId, range: HistoryRange) -> Vec<HistorySample> {
         let bytes = self.peer.send(&RenderMsg::RequestHistory { doc, range });
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
         for _ in 0..8 {
             self.tick();
             if let Some((_, samples)) = self.peer.history(doc) {
@@ -831,11 +869,11 @@ impl Harness {
     /// ticking. Used by robustness tests that need to flood the inbox.
     pub fn push_render(&mut self, message: &RenderMsg) {
         let bytes = self.peer.send(message);
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
     }
 
     /// Queues one already-encoded renderer frame (malformed frames included).
     pub fn push_raw(&mut self, bytes: Vec<u8>) {
-        self.headless.push_bytes(bytes);
+        self.queue_inbound(bytes);
     }
 }
