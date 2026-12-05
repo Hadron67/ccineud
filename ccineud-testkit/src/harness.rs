@@ -14,12 +14,14 @@ use ccineud_common::proto::{
 use ccineud_common::registry::{ChunkKey, Key, MapPreset, Registry};
 use ccineud_lib::headless::Headless;
 use ccineud_lib::runtime::main::{Flow, MainConfig};
-use ccineud_main::runtime::{AppMode, BuildInfo, FixedContent, Game, GameConfig, GameEnv};
+use ccineud_main::runtime::{
+    AppMode, BuildInfo, ContentSource, FixedContent, Game, GameConfig, GameEnv,
+};
 use ccineud_main::session::GameSession;
 use ccineud_main::testkit::DebugSummary;
 use ccineud_util::Id;
 
-use crate::fixture::{Fixture, FixtureView};
+use crate::fixture::{Fixture, FixtureView, RegistryMetaView};
 use crate::oracle;
 use crate::peer::{AckView, Peer};
 use crate::replay::ReplayFile;
@@ -117,8 +119,34 @@ impl Harness {
     pub fn new(fixture: Fixture) -> Harness {
         let view = fixture.view();
         let registry = fixture.registry;
+        Harness::with_view_and_content(view, Box::new(FixedContent::new(registry)))
+    }
+
+    /// A harness whose content source is not a fixed registry.
+    ///
+    /// `meta` only fills the harness-side view; the registry actually loaded
+    /// comes from `content` (at boot and again on `ReloadContent`). This is how
+    /// the content-refresh case hands out a different registry on the second
+    /// load (`IT-REG-022`).
+    pub fn with_content_source(
+        name: &'static str,
+        meta: &Registry,
+        content: Box<dyn ContentSource>,
+    ) -> Harness {
+        let view = FixtureView {
+            name,
+            meta: RegistryMetaView {
+                schema: meta.schema,
+                content: meta.content,
+                view: meta.view(),
+            },
+        };
+        Harness::with_view_and_content(view, content)
+    }
+
+    fn with_view_and_content(view: FixtureView, content: Box<dyn ContentSource>) -> Harness {
         let game = Game::with_env(GameEnv {
-            content: Box::new(FixedContent::new(registry)),
+            content,
             config: GameConfig::default(),
             build: BuildInfo::default(),
         });

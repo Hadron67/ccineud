@@ -57,6 +57,23 @@ impl<'a> Scenario<'a> {
         self.place(key, rect, None, None)
     }
 
+    /// Places an element from its first preset with a map rotation (quarter
+    /// turns, `0..=3`).
+    pub fn element_rotated(
+        &mut self,
+        key: &str,
+        rect: TileRect,
+        diagram: (DiagramPos, u8),
+        rotation: u8,
+    ) -> ObjId {
+        self.place_rotated(key, rect, Some(diagram), None, rotation)
+    }
+
+    /// Places a structure element with a map rotation (quarter turns, `0..=3`).
+    pub fn structure_rotated(&mut self, key: &str, rect: TileRect, rotation: u8) -> ObjId {
+        self.place_rotated(key, rect, None, None, rotation)
+    }
+
     /// Places an object with an explicit operation, returning its id.
     pub fn place(
         &mut self,
@@ -64,6 +81,18 @@ impl<'a> Scenario<'a> {
         rect: TileRect,
         diagram: Option<(DiagramPos, u8)>,
         group: Option<GroupId>,
+    ) -> ObjId {
+        self.place_rotated(key, rect, diagram, group, 0)
+    }
+
+    /// Places an object with an explicit map rotation.
+    pub fn place_rotated(
+        &mut self,
+        key: &str,
+        rect: TileRect,
+        diagram: Option<(DiagramPos, u8)>,
+        group: Option<GroupId>,
+        rotation: u8,
     ) -> ObjId {
         let registry = self.harness.registry().clone();
         let def = *registry
@@ -81,7 +110,7 @@ impl<'a> Scenario<'a> {
             def,
             preset: 0,
             diagram,
-            map: (rect, 0),
+            map: (rect, rotation),
             dims: preset.dims,
             params: preset.params,
             states: preset.states,
@@ -116,7 +145,8 @@ impl<'a> Scenario<'a> {
         })
     }
 
-    fn pins(&self, a: ObjId, a_port: usize, b: ObjId, b_port: usize) -> (ObjId, ObjId) {
+    /// The pin object ids of two element ports.
+    pub fn pins(&self, a: ObjId, a_port: usize, b: ObjId, b_port: usize) -> (ObjId, ObjId) {
         let model = &self.harness.session(self.doc).world.model;
         let owner_a = match model.obj(a) {
             Some(ObjSlot::Element(handle)) => handle,

@@ -4,6 +4,52 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 26 轮）：`IT-REG-016/020/022` 与内容刷新的缓存生命周期
+
+### `IT-REG-016`：线路几何黄金值
+
+- 用 `Fixture::minimal` 的 `element.minimal`（地图锚点 `±2 m`、高 3 m）、`element.tower.minimal`（两挂点 ±5 m、高 30 m）与 `element.grounding.minimal`（带可接线的抽头网络）构造手算世界。
+- 断言端点取自两端 `Pin.map`：四个元件分别旋转 0/1/2/3，锚点随占地中心与四分之一圈旋转解析（例：`rect(20,0,2,1)`、180° 的端口 0 在 `(338, 8, 3)`）。
+- `Waypoint`/`Tower` 混排：`(18,8) → (80,0) → 塔挂点 (168,3) → (280,40) → (338,8)`，与手算折线长比较（容差 1e-9）。塔的挂点按文档存**未旋转**局部偏移，旋转在解析路由时应用。
+- 抽头端退化到元件占地中心（高度 0）：`tap (8,72) → 端口 (14,8)` 的长度等于两点平面距离。
+- 拒绝路径：`route_port` 越界 → `BadRoutePort`；同一条线重复引用同一座塔 → `DuplicateTower`；把电气元件当塔 → `RoleMismatch`；被拒的批不留下线路。
+- `Scenario` 新增 `element_rotated`/`structure_rotated`/`place_rotated`，并把 `pins` 公开，供需要地图旋转与原始命令的用例复用。
+
+### `IT-REG-020`：表达式、程序与 AST 参考求值
+
+- 1000 个随机表达式（深度 1–4，目标类型 Real/Int/Bool 轮换），覆盖 `Lit/Int/Bool/Param/State/Dim/Global/Table`、四则、`Min/Max/Neg`、`Cmp/And/Or/Not/Select`；每个表达式先用 `compile_expr` 编译并断言**计划程序不含** `Arg/Stat/Limit`，再用 `eval` 与测试内的迭代式 AST 参考求值比较（相对容差 1e-12）。
+- 参考求值独立实现文档的类型提升规则（目标类型向下传递、`i32` 在需要 `f64` 时提升、整数除法向零截断、除零为 0、表行取整数并钳到 0），与栈程序的运算顺序一致。
+- 启动校验负例（规则 4）：越界 `Arg`/`Stat`、栈下溢、末尾多于一个值、规则返回非 bool、规则程序含计划指令、派生度量读 `Stat`/`Limit`/计划指令、派生度量参数下标越界、派生度量返回非 real、`Metric` 引用成环；计划表达式缺引用（`Param(99)`）与类型错（`Bool` 当实数）报规则 2。
+
+### `IT-REG-022`：内容刷新与计划缓存
+
+- 测试侧新增 `AlternatingContent`（按加载次序发出不同注册表，用 `AtomicUsize` 计数，不用 `Cell`/`RefCell`）与 `Harness::with_content_source`（只替换内容源，协议路径不变）。
+- 注册表 B 把 `element.grounding` 的接地电阻表达式从 `Param(0)` 改为 `Lit(7.5)` 并重算内容哈希。打开文档、放置接地网后，会话缓存里的计划是 `[Param(0)]`；关闭文档（工作区为空）后 `ReloadContent` 换成注册表 B；新会话的计划缓存从空开始，同一 `(ElementDefId, dims)` 重新编译为 `[Push(7.5)]`，长度 1。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：**443 passed、0 failed、17 ignored**（新增 4 条：`it_reg_016`、`it_reg_020` 两条、`it_reg_022`）。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+- 改动只在 `ccineud-testkit`（`scenario.rs`、`harness.rs`、新增 `content.rs`、`tests/it_registry.rs`），产品 crate 未改。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **计划缓存仍只按 `(ElementDefId, Dims)` 键控**：文档要求「内容哈希变化后旧缓存作废、不跨注册表复用」，实现靠生命周期保证——`ReloadContent` 只允许空工作区，旧 `GameSession`（连同 `Assembly.plans`）先被销毁，新会话新建缓存。缓存键因此不需要内容哈希，也不会出现同一缓存跨注册表命中的路径。
+2. **IT-REG-022 用测试专用的交替内容源**：`ContentSource::load` 是 `&self`，交替源用 `AtomicUsize` 记录加载次数；这是测试设施，不是产品行为。`Harness::with_content_source` 的 `FixtureView` 仍只用于调试输出。
+3. **旋转元件的占地必须同时交换宽高**：`rect` 的宽高要与定义占地旋转后一致，90°/270° 用 `(1,2)` 而不是 `(2,1)`，否则按既有规则报 `FootprintInvalid`；这是模型校验的现有语义，本轮用例按此构造。
+4. **塔挂点存未旋转偏移**：模型里的 `Element.route_ports` 是局部位移，`line_length`/渲染解析时再叠加塔的旋转。用例断言的是模型值，折线用旋转后的位置。
+5. **抽头线用「占地中心高度 0」**：`Pin.map = None` 的引脚按文档退化到元件占地中心、高度 0；用例用长度断言验证该退化，而不是直接读折线。
+6. **随机表达式比较的是编译后程序与独立 AST 求值**：参考求值不经过 `Instr`，但遵循同一套文档化提升规则；两者运算顺序一致，实测逐位相同，仍按相对 1e-12 断言以防实现顺序未来变化。
+7. **派生度量「只经 `Arg`」的负例用 `Stat`/`Limit`/计划指令**：文档的「派生度量只经 `Arg`」在实现里由 `program_types_ok` 按 `ProgramKind` 检查；用例把三类越权指令各造一例，确认规则 4 报出。
+8. **`IT-REG-020` 的 `Stat` 越界负例把 `Stat` 放在首条指令**：`program_types_ok` 遇到第一条错误就返回，若前面有越界 `Arg` 会掩盖 `Stat` 的错误；用例按「先测哪一项」构造，断言各自的诊断。
+
+### 下一步（建议顺序）
+
+1. **`IT-ALARM-008/017`**：主体参数与排序断言、`Diag.params` 的细化（`IT-ALARM` 剩余项）。
+2. **完整 tick 的开销拆分（第 25 轮的后续）**：p50 的 3.4 倍主要来自 10 Hz 快照/告警在全模型上的线性求值。文档明确要求「一 tick 内按显示表与规则表线性扫描」，因此不做跨 tick 分摊；若要优化，先按阶段计时（快照抽取、规则求值、消息编码）给出数据，再决定是否改文档语义。
+3. **`IT-PERF-012`**：1 h 长跑的有界性与确定性漂移（历史/告警/日志/统计）。
+4. **既有待办**：存档补强、维度驱动计划展开、地图/场景编辑器、`IT-REG-014` 的独立用例（014 已由 `it_save` 覆盖）。
+
 ## 本轮完成（第 25 轮）：完整 tick 计时（`IT-PERF-001` 的第二个观测项）
 
 ### 测量

@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+pub mod content;
 pub mod fixture;
 pub mod harness;
 pub mod oracle;
@@ -32,6 +33,7 @@ pub mod scenario;
 pub mod sim;
 pub mod trace;
 
+pub use content::AlternatingContent;
 pub use fixture::{Fixture, FixtureView, RegistryMetaView};
 pub use harness::{Harness, NewFileSpec, VirtualClock};
 pub use oracle::assert_session_invariants;
