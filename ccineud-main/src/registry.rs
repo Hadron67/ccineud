@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use ccineud_common::proto::RuleId;
 use ccineud_common::registry::{
-    AlarmSubject, ElementDef, ExprProgram, Instr, LimitKind, MatSpec, Metric, MetricSource,
+    AlarmSubject, ElementDef, Expr, ExprProgram, Instr, LimitKind, MatSpec, Metric, MetricSource,
     NetDef, Predicate, PrimDef, Registry, Role, TagFilter, TileGenerator, TILES_PER_CHUNK,
 };
 use ccineud_util::Id;
@@ -321,6 +321,20 @@ fn validate_placement(
             errors,
         );
     }
+    for (index, mark) in def.visuals.map_ports.iter().enumerate() {
+        for expr in [&mark.x, &mark.y, &mark.z] {
+            if !expr_uses_only_params(expr)
+                || crate::prim::compile_expr(Some(def), expr, crate::prim::Ty::Real).is_err()
+            {
+                rule(
+                    5,
+                    Some(key),
+                    format!("map anchor {index} expression is invalid"),
+                    errors,
+                );
+            }
+        }
+    }
     if let Some(symbol) = registry.symbols.get(def.visuals.symbol.index() as usize) {
         if symbol.owner != def.key {
             rule(6, Some(key), "symbol owner mismatch".to_owned(), errors);
@@ -383,11 +397,59 @@ fn validate_route_ports(
         rule(9, Some(key), "structure element without route ports".to_owned(), errors);
     }
     let mut keys = BTreeSet::new();
-    for port in &def.route_ports {
+    for (index, port) in def.route_ports.iter().enumerate() {
         if !keys.insert(port.key.as_str()) {
             rule(9, Some(key), "duplicate route port key".to_owned(), errors);
         }
+        for expr in [&port.pos_x, &port.pos_y, &port.height] {
+            if !expr_uses_only_params(expr)
+                || crate::prim::compile_expr(Some(def), expr, crate::prim::Ty::Real).is_err()
+            {
+                rule(
+                    9,
+                    Some(key),
+                    format!("route port {index} anchor expression is invalid"),
+                    errors,
+                );
+            }
+        }
     }
+}
+
+/// Whether an expression is built from constants, parameters, arithmetic,
+/// comparisons and tables only. Route anchors and map anchors may not read
+/// state slots, dimensions or globals.
+fn expr_uses_only_params(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Lit(_)
+            | Expr::Int(_)
+            | Expr::Bool(_)
+            | Expr::Param(_) => {}
+            Expr::State(_) | Expr::Dim(_) | Expr::Global(_) => return false,
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Min(a, b)
+            | Expr::Max(a, b)
+            | Expr::Cmp(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Expr::Neg(a) | Expr::Not(a) => stack.push(a),
+            Expr::Select(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            Expr::Table { row, .. } => stack.push(row),
+        }
+    }
+    true
 }
 
 fn validate_grounding(

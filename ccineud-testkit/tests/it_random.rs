@@ -224,10 +224,27 @@ fn it_rand_002_rejected_operations_do_not_corrupt_later_edits() {
     }
 }
 
+fn seed_range() -> (u64, u64) {
+    let text = match std::env::var("CCINEUD_FUZZ_SEEDS") {
+        Ok(text) => text,
+        Err(_) => return (0, 4096),
+    };
+    let mut parts = text.split("..");
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(start), Some(end), None) => {
+            let start = start.trim().parse().expect("seed range start");
+            let end = end.trim().parse().expect("seed range end");
+            (start, end)
+        }
+        _ => panic!("CCINEUD_FUZZ_SEEDS must look like 0..4096, got {text:?}"),
+    }
+}
+
 #[test]
 #[ignore = "nightly long run: 4096 seeds x 1000 steps"]
 fn it_rand_007_long_random_sequences() {
-    for seed in 0..4096u64 {
+    let (start, end) = seed_range();
+    for seed in start..end {
         run_seed(seed, 1000, false);
     }
 }

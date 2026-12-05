@@ -4,6 +4,70 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 14 轮）：CI 阶段与 IT-REG 负例
+
+### CI 分阶段
+
+- 新增 `scripts/ci.sh`，把集成测试文档里的五个阶段固化成可执行入口：
+  - `check`：全 workspace 构建、clippy、`wasm32-unknown-unknown` 构建；
+  - `test-fast`：全部 workspace 测试（`#[ignore]` 的性能/长跑不跑）；
+  - `test-random`：固定 seed 集的随机编辑；
+  - `test-nightly`：`CCINEUD_FUZZ_SEEDS`（默认 `0..4096`）长跑 + `it_perf` 探针；
+  - `test-release`：release 下的 `it_perf` 探针。
+- `it_rand_007` 现在读取 `CCINEUD_FUZZ_SEEDS=start..end`，未设置时使用文档默认的 4096 seed。
+- 已实际跑过 `test-fast`、`test-random` 与 `IT-PERF` 三条探针；`check` 的 wasm 构建也已单独验证。
+
+### 启动校验补强
+
+- 第 5 条（放置/地图模型）新增地图端口锚点表达式检查：`Visuals.map_ports` 的 `x/y/z` 必须是「常数/参数/算术/比较/表」表达式，不能读状态槽、维度或全局量，且必须能按 `f64` 编译。
+- 第 9 条（挂点）新增挂点位置表达式检查：`pos_x/pos_y/height` 同样只能依赖参数，不能读状态/维度/全局，且必须能按 `f64` 编译。
+- 这两项让 `IT-REG-005/023` 的「锚点表达式引用状态/维度」负例真正可测；此前只检查锚点数量。
+
+### IT-REG 负例
+
+`tests/it_registry.rs` 扩到 21 个用例，新增覆盖：
+
+- `IT-REG-004`：线路定义缺导体表、导体行负阻抗/无损耗/耦合越界/列不足、线路声明挂点；
+- `IT-REG-005`：电气元件声明挂点、重复挂点键、结构元件零挂点、挂点位置引用状态/维度；
+- `IT-REG-006`：导体表列缺失；
+- `IT-REG-007`：非接地定义含 `Earth`、接地定义去掉 `grounding` 标签、同一计划两个 `Earth`/两个 `WorldGround`；
+- `IT-REG-008`：预设指向不存在地图、`Seed` 规格缺高程层/高程层越界/回退地块不存在、`Uniform` 规格带图层、起始规则角色/单线图网格不匹配；
+- `IT-REG-009`：符号 owner 重复/不存在、定义符号下标越界；
+- `IT-REG-010`：全部元件定义 × 预设的 `(def, dims)` 都能编译计划；
+- `IT-REG-011`：同一 `(def, dims)` 编译两次的计划 Debug 形式逐项相同；
+- `IT-REG-013`：`RegistryMeta` 编解码往返、重发字节相同；
+- `IT-REG-015`：同一 `(MapSpec, seed, chunk)`（含负坐标块）生成两次逐位相同；
+- `IT-REG-017`：计划缓存按 `(def, dims)` 复用、不同 dims 各一条、`clear` 清空；
+- `IT-REG-019`：全部度量单位存在、度量/告警/统计/目标的文本键非空；
+- `IT-REG-021`：空工作区 `ReloadContent` 成功、有文档时返回 `DocumentsOpen`；
+- `IT-REG-023`：缺地图模型、锚点数不匹配、锚点表达式引用状态槽。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：416 passed、0 failed、8 ignored。
+- `ccineud-testkit`：it_registry 21、it_random 2（1 ignored）、it_robust 5、it_perf 0（3 ignored），其余不变。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+- `scripts/ci.sh test-fast` 与 `scripts/ci.sh test-random` 均通过；`cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **`check` 阶段不拒绝 clippy 警告**：workspace 仍有本轮之前就存在的 clippy 警告（`should_implement_trait`、`manual_flatten` 等），脚本先执行 clippy 但不加 `-D warnings`；清理后再收紧门禁。
+2. **`check` 未包含 fmt**：现有源码没有整体通过当前 rustfmt，直接加检查会产生大量无关 diff；脚本暂不执行 `cargo fmt --check`。
+3. **锚点表达式校验只覆盖「来源与可编译」**：非有限字面量目前仍可编译通过（线协议 codec 会拒绝非有限浮点，但注册表数据可直接构造）；符号形状/颜色/闭合性校验也仍未实现。
+4. **`IT-REG-008` 只覆盖已实现的检查**：`SceneOp` 局部 id 唯一、端口越界、杆塔引用等仍未在启动校验中实现，因此没有对应用例。
+5. **`IT-REG-009` 不覆盖图元结构**：多边形闭合、颜色引用、变体状态槽等符号规则尚未实现，仍只检查 owner 与下标。
+6. **`IT-REG-014/016/020/022` 未单独加入**：014 的保存头分层校验已由 `it_save.rs` 覆盖；016/020 需要几何与表达式的黄金/参考实现，022 需要跨注册表的计划缓存刷新入口。
+7. **`IT-RAND-007` 的 seed 范围由环境变量给出**：默认 `0..4096`；`scripts/ci.sh test-nightly` 原样传递该变量。
+
+### 下一步（建议顺序）
+
+1. **`IT-RAND` 补强**：003 失败序列前缀减半/单步收缩、004 撤销/重做净效果、005 运行操作混入、008 跨 `baseline/extended/stress` 夹具。
+2. **`IT-ROBUST` 剩余**：005 请求号回绕/重复、006 未知枚举 tag、009 错误码文本键与失败路径。
+3. **`IT-PERF` 剩余**：规模夹具 `scale(3000, 2000)`、50 000 行表、放置/删除循环、地形预算、10k 消息、1 h 长跑分配趋势。
+4. **确定性补强**：`IT-DET-003`（保存后续跑 vs 原地续跑）、`IT-DET-011`（录制/回放）、更多 golden。
+5. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings` 并加入 fmt。
+6. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 13 轮）：M6 第二部分（扩展夹具、随机/健壮/性能门禁）
 
 ### 扩展夹具
