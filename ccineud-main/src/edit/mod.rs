@@ -1771,7 +1771,7 @@ impl GameSession {
             #[cfg(feature = "testkit")]
             overrides: &mut self.overrides,
         };
-        let mut outcome = ctx.apply(ops);
+        let outcome = ctx.apply(ops);
         self.world.run.solver = ctx.solver;
         if outcome.error.is_none() {
             if outcome.model_changed
@@ -1781,8 +1781,6 @@ impl GameSession {
             }
             self.world.sim.injector.force();
         }
-        let state_changed = outcome.state_changed;
-        outcome.state_changed = state_changed;
         if !outcome.changes.is_empty() || outcome.tiles_changed {
             let subjects = outcome.changes.iter().map(|change| change.obj).collect();
             self.log(LogKind::Edit, subjects, None);

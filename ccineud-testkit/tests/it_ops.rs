@@ -1,7 +1,8 @@
 //! Simulation, display-table and snapshot tests.
 
-use ccineud_common::proto::{RuntimeOp, Subject};
+use ccineud_common::proto::{DocId, DocState, RuntimeOp, SolverView, Subject};
 use ccineud_main::game::SolverState;
+use ccineud_main::testkit::SolverConfigPatch;
 use ccineud_testkit::{Fixture, Harness, NewFileSpec};
 
 fn harness() -> Harness {
@@ -9,6 +10,50 @@ fn harness() -> Harness {
     harness.boot();
     harness
 }
+
+/// Restores the default Newton ladder after `force_solver_failure`.
+fn restore_solver(harness: &mut Harness, doc: DocId) {
+    harness
+        .sim(doc)
+        .set_solver_config(SolverConfigPatch {
+            atol: Some(1e-9),
+            rtol: Some(1e-9),
+            max_iter: Some(20),
+            max_attempts: Some(8),
+            ..SolverConfigPatch::default()
+        })
+        .expect("the default Newton ladder is accepted");
+}
+
+/// The current name of one element.
+fn element_name(
+    harness: &Harness,
+    doc: DocId,
+    obj: ccineud_common::proto::ObjId,
+) -> Option<String> {
+    match harness.session(doc).world.model.obj(obj)? {
+        ccineud_main::id::ObjSlot::Element(handle) => harness
+            .session(doc)
+            .world
+            .model
+            .element(handle)
+            .map(|element| element.name.clone()),
+        _ => None,
+    }
+}
+
+/// Advances the core clock by `dt` without running the shared step wrapper,
+/// which is what a partially accepted failed advance leaves behind.
+fn advance_core_only(harness: &mut Harness, doc: DocId, dt: f64) {
+    harness
+        .session_mut(doc)
+        .world
+        .sim
+        .core
+        .advance_for(dt)
+        .expect("the raw core advance succeeds");
+}
+
 
 #[test]
 fn it_ops_001_the_example_grid_advances_and_samples_finite_values() {
@@ -96,5 +141,125 @@ fn it_ops_025_a_large_delta_is_clamped() {
     let advanced = harness.session(doc).world.run.sim_time - before;
     println!("advanced {advanced}");
     assert!(advanced <= 0.31, "10 s wall delta is clamped to 0.25 s, got {advanced}");
+    harness.peer().assert_no_errors();
+}
+
+#[test]
+fn it_ops_027_the_model_clock_tracks_the_core_clock() {
+    let mut harness = harness();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    {
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.5);
+        assert_eq!(summary.steps, 5, "diagnostics: {:?}", summary.diagnostics);
+        assert_eq!(summary.solver, SolverState::Ok);
+    }
+    // A later sub-step inside one `advance_for` can fail after leading ones were
+    // accepted; the core clock then sits at the last accepted tick while the
+    // model clock still points at the start of the step. Reproduce that shape.
+    let before_step = harness.session(doc).world.run.sim_time;
+    advance_core_only(&mut harness, doc, 0.05);
+    let accepted = harness.session(doc).world.sim.core.state().t;
+    assert!(
+        (accepted - (before_step + 0.05)).abs() < 1e-9,
+        "core time {accepted}"
+    );
+    assert!(
+        (harness.session(doc).world.run.sim_time - before_step).abs() < 1e-9,
+        "the model clock is still at the start of the failed step"
+    );
+
+    // The failed step stops at the last accepted tick and the model clock
+    // follows it instead of staying behind.
+    harness.session_mut(doc).force_solver_failure();
+    harness.tick_dt(0.1);
+    assert_eq!(harness.doc_state(doc), DocState::Failed);
+    let failed_at = harness.session(doc).world.run.sim_time;
+    assert!(
+        (failed_at - accepted).abs() < 1e-9,
+        "the model clock follows the last accepted tick: {failed_at} vs {accepted}"
+    );
+    assert!(!harness.diag(doc).is_empty(), "the failure is reported as a diagnostic");
+    assert!(
+        matches!(
+            harness.peer().doc(doc).and_then(|mirror| mirror.sim.clone()),
+            Some(SolverView::Failed { .. })
+        ),
+        "the status reports the failed solver"
+    );
+
+    // The error diagnostic becomes an error-level alarm in the periodic pass,
+    // and time stays frozen until something repairs the world.
+    harness.tick_dt(1.0);
+    assert!(
+        harness.alarms(doc).values().any(|alarm| alarm.level == 2),
+        "alarms after the failure: {:?}",
+        harness.alarms(doc)
+    );
+    for _ in 0..3 {
+        harness.tick_dt(0.1);
+    }
+    assert_eq!(harness.session(doc).world.run.sim_time, failed_at);
+    assert_eq!(harness.doc_state(doc), DocState::Failed);
+
+    let obj = harness
+        .objects(doc)
+        .into_iter()
+        .find(|(_, kind)| *kind == ccineud_common::proto::ObjKind::Element)
+        .map(|(obj, _)| obj)
+        .expect("the example grid has elements");
+
+    // Editing and undoing stay available while the solver is failed; the
+    // automatic retry fails again and no time passes.
+    let original = element_name(&harness, doc, obj).expect("the element has a name");
+    let ack = harness.cmd(
+        doc,
+        &[ccineud_common::proto::CmdOp::Rename {
+            obj,
+            name: "still-broken".to_owned(),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert_eq!(harness.doc_state(doc), DocState::Failed);
+    assert_eq!(harness.session(doc).world.run.sim_time, failed_at);
+    assert_eq!(element_name(&harness, doc, obj).as_deref(), Some("still-broken"));
+
+    let ack = harness.cmd(doc, &[ccineud_common::proto::CmdOp::Undo { count: 1 }]);
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert_eq!(element_name(&harness, doc, obj).as_deref(), Some(original.as_str()));
+    assert_eq!(harness.doc_state(doc), DocState::Failed);
+    assert_eq!(harness.session(doc).world.run.sim_time, failed_at);
+
+    // A repairable world retries once after the next successful batch and
+    // continues from the last accepted tick.
+    restore_solver(&mut harness, doc);
+    let ack = harness.cmd(
+        doc,
+        &[ccineud_common::proto::CmdOp::Rename {
+            obj,
+            name: "repaired".to_owned(),
+        }],
+    );
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert_eq!(harness.doc_state(doc), DocState::Running);
+    let resumed = harness.session(doc).world.run.sim_time;
+    // The retry runs one 0.1 s step from the last accepted tick; the same tick's
+    // wall-clock pass may add a whole step of its own, but the clock only ever
+    // moves in 0.1 s steps.
+    let gain = resumed - failed_at;
+    let steps = (gain / 0.1).round();
+    assert!(steps >= 1.0, "the retry advanced the clock: gain {gain}");
+    assert!(
+        (gain - steps * 0.1).abs() < 1e-9,
+        "the clock only moves in 0.1 s steps: gain {gain}"
+    );
+    assert!(
+        (resumed - harness.session(doc).world.sim.core.state().t).abs() < 1e-9,
+        "the two clocks stay one source"
+    );
+    assert!(matches!(
+        harness.peer().doc(doc).and_then(|mirror| mirror.sim.clone()),
+        Some(SolverView::Ok)
+    ));
     harness.peer().assert_no_errors();
 }

@@ -228,6 +228,16 @@ impl GameSession {
                 false
             }
             Err(diagnostics) => {
+                // One `advance_for` can accept leading sub-steps (event and
+                // frequency-update boundaries inside the step) before a later
+                // sub-step fails. Core keeps the last accepted tick, so the
+                // model clock follows it: the failed step is never replayed and
+                // `sim_time` stays the same source as the core `t` that the
+                // save file and the injection refresh read.
+                let core_time = self.world.sim.core.state().t;
+                if core_time.is_finite() && core_time > self.world.run.sim_time {
+                    self.world.run.sim_time = core_time;
+                }
                 self.world.run.solver = SolverState::Failed;
                 self.world.sim.diagnostics = diagnostics;
                 advance.failed = true;

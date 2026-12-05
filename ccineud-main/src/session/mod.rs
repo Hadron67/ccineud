@@ -75,6 +75,17 @@ impl GameSession {
         self.overrides.skip_commit = pending;
     }
 
+    /// Overrides `sim_time` without touching the core clock.
+    ///
+    /// Tests use it to build the two shapes the failure path has to handle: the
+    /// residue of a partially accepted failed `advance` (the core clock is
+    /// ahead, see `IT-OPS-027`) and a file whose two clocks disagree, whether
+    /// hand-edited or written by an older build (`IT-SAVE-017`).
+    #[cfg(feature = "testkit")]
+    pub fn set_sim_time(&mut self, sim_time: f64) {
+        self.world.run.sim_time = sim_time;
+    }
+
     /// The content hash of the session's registry.
     pub fn content(&self) -> u64 {
         self.registry.content

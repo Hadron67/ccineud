@@ -104,6 +104,11 @@ impl<'a> Sim<'a> {
         self.session.force_solver_failure();
     }
 
+    /// Overrides `sim_time` without touching the core clock.
+    pub fn set_sim_time(&mut self, sim_time: f64) {
+        self.session.set_sim_time(sim_time);
+    }
+
     /// Patches the runtime-tunable solver configuration.
     pub fn set_solver_config(
         &mut self,

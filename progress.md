@@ -4,6 +4,52 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 18 轮）：失败步的时钟对齐与失败态存档
+
+### 模型时钟跟随 core（`IT-OPS-027`）
+
+- 缺陷（第 17 轮记录）：一次 `advance_for(0.1)` 内部可在接受若干前置子步（事件或频率更新边界截断步长）后失败。core 按契约停在最后一个被接受的刻，而 main 只在整次调用成功时 `sim_time += 0.1`，于是失败后 `sim_time` 落后 core `t`（`scale(900,600)` 上看到 `sim_time = 0.5`、core `t = 0.5625`），保存会写入两个不一致的时间。
+- 修正：`GameSession::advance_one_step` 的失败分支把 `sim_time` 抬到 core `t`（只前进、不回退，非有限值不动）。失败步不回放；注入刷新、历史取样与 `SimStatus` 用的模型时间此后始终与 core 同源。
+- 不改 core：core 文档明确「失败的 `advance` 让状态停在最后一个被接受的刻」，本轮确认这是正确行为，问题只在 main 的记账。
+- `it_ops_027_the_model_clock_tracks_the_core_clock`：用「直接推进 core 0.05 s」构造部分接受的失败前态，断言失败后两钟一致、连续 3 tick 时间冻结、周期诊断→错误级告警、`SimStatus` 报 `Failed`；失败期间 `Rename`/`Undo` 照常（`IT-OPS-028` 的撤销部分），自动重试仍失败；恢复求解器配置后一次成功编辑触发重试、`doc_state` 回 `Running`、时间按 0.1 s 步继续且两钟一致。
+
+### 失败态存档（`IT-SAVE-005` / `IT-SAVE-017`）
+
+- `IT-SAVE-005`：求解失败中保存成功。文件里的 `sim_time` 与 core `t` 相同；打开后 `solver` 回到 `Ok`（运行期状态）、从 blob 的 `t` 续跑。失败步不重放：失败前的健康存档与失败后的存档各自打开后续跑 0.5 s，显示值逐位相同。
+- `IT-SAVE-017`：`sim_time` 与 core `t` 不一致的文件仍可打开，以 core `t` 对齐 `sim_time` 并下发 `StateVersionMismatch` 警告诊断（该对齐在 `GameWorld::restore` 第 8 轮就已存在，本轮补上用例），打开后可继续推进。
+- `it_save_005_pending_edits_block_saving` 更名为 `it_save_007_...`：它的场景是「有未提交编辑时 `to_bytes` 失败」，对应 `IT-SAVE-007`，之前编号错位。
+
+### 测试钩子与不变量
+
+- `GameSession::set_sim_time`（`testkit` feature）与 `Sim::set_sim_time`：只改模型时钟，用于构造「部分接受」的残留与「两钟不一致」的文件。
+- `oracle::assert_session_invariants` 新增 `INV-SIM-01`：`sim_time` 有限且与 core `t` 相差 ≤ 1e-9。所有调用 `Harness::assert_invariants` 的用例因此覆盖该条件。
+- 顺带删除 `apply_cmd_batch` 里 `outcome.state_changed = state_changed` 的自赋值（clippy 的 `almost_swapped` 错误级 lint，行为不变，`mut` 随之去掉）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：431 passed、0 failed、16 ignored。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告；`cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过且无警告。
+- clippy：改动文件无新增警告；`almost_swapped` 错误级 lint 已清除（`ccineud-main` 仍有第 14 轮之前就存在的 31 条警告）。
+- `ccineud-testkit`：it_ops 4、it_save 11，其余不变。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **对齐全在 main 侧**：doc 的 core 部分要求失败停「最后一个被接受的刻」，因此不让 core 回退 `t`；`sim_time` 追随 core，而不是让 core 迁就 main 的 0.1 计数。
+2. **`sim_time` 只升不降**：失败分支只在 core `t` 更大时写入。core 的 `t` 从不回退，所以理论上不会出现反向；若将来 core 改变该契约，这里需要重新评估。
+3. **`Document.state` 只由 tick 循环写出**：`Sim` 直连路径的失败只改 `RunState.solver`，不会更新 `Document.state`，因此 `IT-OPS-027` 的失败经 `tick` 触发；直连路径的状态迁移留待需要时统一。
+4. **`force_solver_failure` 会污染存档里的 core 配置**：它通过 `Config` 注入失败，而配置属于 core blob，随存档保存。`IT-SAVE-005` 在保存前恢复默认牛顿参数；真实硬步导致的失败不需要这一步。
+5. **`INV-SIM-01` 用 1e-9 容差**：core 的 `t` 由步长累加，`sim_time` 由 0.1 s 步计数累加，长时间运行后可能出现极小差值。
+6. **`IT-SAVE-017` 用钩子构造不一致**：不篡改字节（那需要 `SaveCorruptor::reseal`，且 `IT-SAVE-010/011` 已覆盖字节层），只验证打开时的对齐语义。
+7. **失败测试仍用配置注入**：真实的非收敛失败只在 `IT-PERF-004` 的规模世界里偶发出现，不适合作断言来源。
+
+### 下一步（建议顺序）
+
+1. **`IT-PERF-007`**：`InjectReport` 观测钩子（`GameSession::last_inject_report` 或 `DebugSummary` 字段）与 2000 脏负荷的刷新顺序（`(sim_time, Id<Element>, prim, sub)` 升序、跨 tick 不重不漏、预算 256）。
+2. **`IT-DET-011`**：录制/回放（`ReplayFile`）与「重放后轨迹、最终文件字节相同」。
+3. **规模基线与门禁**：把 `IT-PERF-001` 的 p50/p99 记录成基线文件（只打印差值、不失败），并纳入 `scripts/ci.sh test-release` 的输出。
+4. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings`。
+5. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器、`IT-REG-014/016/020/022`。
+
 ## 本轮完成（第 17 轮）：`scale` 世界与 IT-PERF 剩余探针
 
 ### 规模夹具

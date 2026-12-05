@@ -156,6 +156,19 @@ pub fn assert_session_invariants(session: &GameSession) {
         }
     }
 
+    // INV-SIM-01: the model time and the core clock are one source. Core keeps
+    // the last accepted tick of a failed advance, so the model clock has to
+    // follow it there as well.
+    let sim_time = session.world.run.sim_time;
+    let core_time = session.world.sim.core.state().t;
+    if !sim_time.is_finite() {
+        problems.push(format!("simulation time is not finite: {sim_time}"));
+    } else if (sim_time - core_time).abs() > 1e-9 {
+        problems.push(format!(
+            "simulation time {sim_time} and core time {core_time} disagree"
+        ));
+    }
+
     assert!(
         problems.is_empty(),
         "model invariants failed:\n{}",

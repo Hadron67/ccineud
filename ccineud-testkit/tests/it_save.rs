@@ -314,7 +314,7 @@ fn it_file_003_dirty_documents_block_quit_unless_forced() {
 }
 
 #[test]
-fn it_save_005_pending_edits_block_saving() {
+fn it_save_007_pending_edits_block_saving() {
     let mut harness = harness();
     let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
     harness.save_as(doc, "pending").expect("save as");
@@ -332,4 +332,128 @@ fn it_save_005_pending_edits_block_saving() {
     assert_eq!(harness.doc_state(doc), DocState::Running);
     assert_eq!(harness.save(doc), Ok(()));
     let _ = Id::<()>::new(0);
+}
+
+#[test]
+fn it_save_005_a_failed_step_saves_and_resumes_from_the_last_accepted_tick() {
+    use ccineud_main::game::SolverState;
+
+    let mut harness = harness();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    harness.ops(doc, &[RuntimeOp::SetSpeed { speed: 0 }]);
+    {
+        let mut sim = harness.sim(doc);
+        assert_eq!(sim.advance(0.5).steps, 5);
+    }
+    // A healthy checkpoint of the same tick, used as the trajectory reference.
+    let healthy = harness.save_as(doc, "healthy").expect("save as");
+
+    // Fail the next step. The world keeps the last accepted tick; the solver
+    // flag is runtime-only, so the file itself is a whole, resumable state.
+    {
+        let mut sim = harness.sim(doc);
+        sim.force_solver_failure();
+        let summary = sim.advance(0.1);
+        assert_eq!(summary.steps, 0, "the failed step must not advance");
+        assert_eq!(summary.solver, SolverState::Failed);
+        assert!(!summary.diagnostics.is_empty(), "the failure is reported");
+    }
+    let accepted = harness.session(doc).world.sim.core.state().t;
+    assert_eq!(harness.session(doc).world.doc_state(), DocState::Failed);
+    let sim_time = harness.session(doc).world.run.sim_time;
+    assert!(
+        (sim_time - accepted).abs() < 1e-9,
+        "the saved state stops at the last accepted tick: {sim_time} vs {accepted}"
+    );
+
+    // The failure injection tightens the saved solver configuration, which a
+    // real hard step would not do; restore the default ladder before saving.
+    harness
+        .sim(doc)
+        .set_solver_config(ccineud_main::testkit::SolverConfigPatch {
+            atol: Some(1e-9),
+            rtol: Some(1e-9),
+            max_iter: Some(20),
+            max_attempts: Some(8),
+            ..ccineud_main::testkit::SolverConfigPatch::default()
+        })
+        .expect("the default Newton ladder is accepted");
+
+    // A failed step does not block saving.
+    let failed = harness.save_as(doc, "failed").expect("saving a failed world is allowed");
+    harness.close_doc(doc, false).expect("discard close");
+
+    let reference = harness.open_file(healthy).expect("open the healthy save");
+    let resumed = harness.open_file(failed).expect("open the failed save");
+    assert_eq!(harness.session(resumed).world.doc_state(), DocState::Running);
+    assert_eq!(harness.session(resumed).world.run.solver, SolverState::Ok);
+    assert!(
+        (harness.session(resumed).world.run.sim_time - accepted).abs() < 1e-9,
+        "the reopened world continues from the blob's core time"
+    );
+    assert_eq!(
+        harness.session(resumed).world.run.sim_time,
+        harness.session(resumed).world.sim.core.state().t
+    );
+
+    // The failed attempt left no trace in the trajectory: both worlds run the
+    // same next 0.5 s bit for bit.
+    let sample_of = |harness: &mut Harness, doc: ccineud_common::proto::DocId| {
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.5);
+        assert_eq!(summary.steps, 5, "diagnostics: {:?}", summary.diagnostics);
+        assert_eq!(summary.solver, SolverState::Ok);
+        sim.sample().expect("a scene sample").values
+    };
+    let a = sample_of(&mut harness, reference);
+    let b = sample_of(&mut harness, resumed);
+    assert_eq!(a.len(), b.len());
+    for (index, (left, right)) in a.iter().zip(b.iter()).enumerate() {
+        assert_eq!(
+            left.to_bits(),
+            right.to_bits(),
+            "value {index} differs after resuming a failed step"
+        );
+    }
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_save_017_a_sim_time_mismatch_is_aligned_on_open() {
+    let mut harness = harness();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    harness.ops(doc, &[RuntimeOp::SetSpeed { speed: 0 }]);
+    {
+        let mut sim = harness.sim(doc);
+        assert_eq!(sim.advance(0.5).steps, 5);
+    }
+    // A file whose model clock disagrees with the core clock: hand-edited, or
+    // written by a build that accepted sub-steps differently. The core `t` is
+    // authoritative.
+    harness.sim(doc).set_sim_time(0.4);
+    let file = harness.save_as(doc, "skewed").expect("save as");
+    harness.close_doc(doc, false).expect("discard close");
+
+    let opened = harness.open_file(file).expect("a skewed file still opens");
+    harness.tick();
+    assert_eq!(harness.session(opened).world.doc_state(), DocState::Running);
+    let world = &harness.session(opened).world;
+    assert!((world.run.sim_time - 0.5).abs() < 1e-9, "time {}", world.run.sim_time);
+    assert_eq!(world.run.sim_time, world.sim.core.state().t);
+    assert!(
+        harness.diag(opened).iter().any(|item| {
+            item.severity == ccineud_common::proto::Severity::Warning
+                && item.code == ccineud_core::diag::Code::StateVersionMismatch.as_u16()
+        }),
+        "the alignment is diagnosed: {:?}",
+        harness.diag(opened)
+    );
+    // The opened world is usable and continues from the aligned time.
+    {
+        let mut sim = harness.sim(opened);
+        let summary = sim.advance(0.5);
+        assert_eq!(summary.steps, 5);
+        assert!((summary.sim_time - 1.0).abs() < 1e-9, "time {}", summary.sim_time);
+    }
+    harness.assert_invariants();
 }
