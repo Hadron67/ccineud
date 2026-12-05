@@ -15,13 +15,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ccineud_common::proto::{
-    self, CmdOp, DocId, DocState, EditorKind, ErrorCode, FileId, FileKind, FileOp, MainMsg,
-    RenderMsg, RuntimeOp, SolverView,
+    self, CmdOp, DocId, DocState, EditorKind, ErrorCode, FileEntry, FileId, FileKind, FileOp,
+    MainMsg, RenderMsg, RuntimeOp, SolverView,
 };
 use ccineud_common::registry::{ChunkKey, MapPreset, Registry};
 use ccineud_lib::message::Message;
 use ccineud_lib::runtime::main::{Flow, MainCtx, MainHandler};
 use ccineud_lib::storage::{OpId, Storage, StorageEvent};
+use ccineud_lib::StorageError;
 use ccineud_util::Id;
 
 use crate::error::{BootError, ContentError};
@@ -149,7 +150,7 @@ impl AppMode {
 }
 
 /// A storage request tracked until its completion arrives.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Request {
     /// Read the `files` index.
     ReadFiles,
@@ -159,6 +160,50 @@ enum Request {
     WriteFiles,
     /// Write `settings`.
     WriteSettings,
+    /// Read one save file for a loading document.
+    ReadFile {
+        /// Document that is loading.
+        doc: DocId,
+        /// File being read.
+        file: FileId,
+        /// Request number of the `Open`.
+        req: u32,
+        /// The `Open` operation.
+        op: FileOp,
+    },
+}
+
+/// What a completed write does.
+#[derive(Clone, Debug, PartialEq)]
+enum WriteKind {
+    /// Save back to the bound file.
+    Save,
+    /// Save to a new file and bind it.
+    SaveAs {
+        /// Display name of the new file.
+        name: String,
+    },
+    /// Save before closing.
+    Close,
+}
+
+/// One in-flight file write.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingWrite {
+    /// Document.
+    doc: DocId,
+    /// File being written.
+    file: FileId,
+    /// Request number of the file command.
+    req: u32,
+    /// The file command.
+    op: FileOp,
+    /// What to do on success.
+    kind: WriteKind,
+    /// `dirty_epoch` captured before encoding.
+    save_epoch: u64,
+    /// Encoded size in bytes.
+    size: u64,
 }
 
 /// The composition root.
@@ -173,6 +218,10 @@ pub struct Game {
     settings: AppSettings,
     mode: AppMode,
     pending: BTreeMap<OpId, Request>,
+    writes: BTreeMap<OpId, PendingWrite>,
+    read_queue: Vec<Request>,
+    write_queue: Vec<(PendingWrite, Vec<u8>)>,
+    remove_queue: Vec<String>,
     started: bool,
     index_ready: bool,
     ready_received: bool,
@@ -238,6 +287,10 @@ impl Game {
             settings: AppSettings::default(),
             mode: AppMode::Boot,
             pending: BTreeMap::new(),
+            writes: BTreeMap::new(),
+            read_queue: Vec::new(),
+            write_queue: Vec::new(),
+            remove_queue: Vec::new(),
             started: false,
             index_ready: false,
             ready_received: false,
@@ -427,7 +480,7 @@ impl Game {
     // ---- storage ----
 
     fn submit(&mut self, storage: &mut Storage, request: Request) {
-        let result = match request {
+        let result = match &request {
             Request::ReadFiles => storage.read(file::INDEX_KEY),
             Request::ReadSettings => storage.read(file::SETTINGS_KEY),
             Request::WriteFiles => {
@@ -438,14 +491,43 @@ impl Game {
                 let bytes = self.settings.encode();
                 storage.write(file::SETTINGS_KEY, &bytes)
             }
+            Request::ReadFile { file, .. } => storage.read(&file::file_key(*file)),
         };
         if let Ok(op) = result {
             self.pending.insert(op, request);
         }
     }
 
+    /// Submits the reads and writes queued by message handlers of this tick.
+    fn flush_queues(&mut self, storage: &mut Storage) {
+        for request in std::mem::take(&mut self.read_queue) {
+            self.submit(storage, request);
+        }
+        for (pending, bytes) in std::mem::take(&mut self.write_queue) {
+            match storage.write(&file::file_key(pending.file), &bytes) {
+                Ok(op) => {
+                    self.writes.insert(op, pending);
+                }
+                Err(error) => self.fail_write(pending, &error),
+            }
+        }
+        for key in std::mem::take(&mut self.remove_queue) {
+            let _ = storage.remove(&key);
+        }
+    }
+
     fn handle_storage_events(&mut self, events: &[StorageEvent]) {
         for event in events {
+            if let Some(pending) = self.writes.remove(&event.op()) {
+                match event {
+                    StorageEvent::Write { result, .. } => match result {
+                        Ok(()) => self.finish_write(pending),
+                        Err(error) => self.fail_write(pending, error),
+                    },
+                    _ => self.fail_write(pending, &StorageError::Unavailable),
+                }
+                continue;
+            }
             let pending = match self.pending.remove(&event.op()) {
                 Some(pending) => pending,
                 None => continue,
@@ -482,9 +564,146 @@ impl Game {
                     }
                 }
                 (Request::WriteFiles, StorageEvent::Write { .. }) => {}
+                (
+                    Request::ReadFile {
+                        doc,
+                        file,
+                        req,
+                        op,
+                    },
+                    StorageEvent::Read { result, .. },
+                ) => self.finish_read_file(doc, file, req, op, result),
                 _ => {}
             }
         }
+    }
+
+    /// Completes one `Open` read: validates the header, then hands the bytes to
+    /// the loading job. Any failure closes the tab again.
+    fn finish_read_file(
+        &mut self,
+        doc: DocId,
+        file: FileId,
+        req: u32,
+        op: FileOp,
+        result: &Result<Option<Vec<u8>>, StorageError>,
+    ) {
+        let bytes = match result {
+            Ok(Some(bytes)) => bytes.clone(),
+            Ok(None) => {
+                self.abort_open(doc, req, op, Some(file), ErrorCode::FILE_NOT_FOUND);
+                return;
+            }
+            Err(error) => {
+                let code = storage_code(error);
+                self.abort_open(doc, req, op, Some(file), code);
+                return;
+            }
+        };
+        let registry = match self.registry.as_ref() {
+            Some(registry) => registry.clone(),
+            None => {
+                self.abort_open(doc, req, op, Some(file), ErrorCode::NOT_READY);
+                return;
+            }
+        };
+        if let Err(code) = crate::store::check_header(&bytes, proto::PROTO, &registry) {
+            self.abort_open(doc, req, op, Some(file), code);
+            return;
+        }
+        let document = match self.workspace.get_mut(doc) {
+            Some(document) => document,
+            None => return,
+        };
+        if let Some(job) = document.body.job_mut() {
+            job.provide_bytes(bytes);
+        }
+    }
+
+    fn abort_open(
+        &mut self,
+        doc: DocId,
+        req: u32,
+        op: FileOp,
+        file: Option<FileId>,
+        code: ErrorCode,
+    ) {
+        let existed = self.workspace.remove(doc).is_some();
+        if !existed {
+            return;
+        }
+        self.send_workspace();
+        self.send_file_result(req, op, Some(doc), file, Err(code));
+    }
+
+    /// A successful write: update the binding, the dirty epoch and the index,
+    /// then answer the file command.
+    fn finish_write(&mut self, pending: PendingWrite) {
+        let PendingWrite {
+            doc,
+            file,
+            req,
+            op,
+            kind,
+            save_epoch,
+            size,
+        } = pending;
+        match kind {
+            WriteKind::Save => {
+                if let Some(entry) = self.files.get(file).cloned() {
+                    if entry.size != size {
+                        self.files.upsert(FileEntry { size, ..entry });
+                        self.files_dirty = true;
+                    }
+                }
+                if let Some(document) = self.workspace.get_mut(doc) {
+                    document.saved_epoch = save_epoch;
+                }
+                if let Some(session) = self.workspace.get_mut(doc).and_then(|d| d.session_mut()) {
+                    session.log(proto::LogKind::Storage, Vec::new(), None);
+                }
+                self.settings.touch_recent(file);
+                self.settings_dirty = true;
+                self.send_file_result(req, op, Some(doc), Some(file), Ok(()));
+                self.send_workspace();
+            }
+            WriteKind::SaveAs { name } => {
+                self.files.upsert(FileEntry {
+                    file,
+                    kind: FileKind::Save,
+                    name: name.clone(),
+                    size,
+                });
+                self.files_dirty = true;
+                if let Some(document) = self.workspace.get_mut(doc) {
+                    document.file = Some(file);
+                    document.title = name;
+                    document.saved_epoch = save_epoch;
+                }
+                if let Some(session) = self.workspace.get_mut(doc).and_then(|d| d.session_mut()) {
+                    session.log(proto::LogKind::Storage, Vec::new(), None);
+                }
+                self.settings.touch_recent(file);
+                self.settings_dirty = true;
+                self.send_file_result(req, op, Some(doc), Some(file), Ok(()));
+                self.send_workspace();
+            }
+            WriteKind::Close => {
+                if let Some(document) = self.workspace.get_mut(doc) {
+                    document.saved_epoch = save_epoch;
+                }
+                self.workspace.remove(doc);
+                self.send_workspace();
+                self.send_file_result(req, op, Some(doc), Some(file), Ok(()));
+            }
+        }
+    }
+
+    /// A failed write: keep the tab open, keep the dirty flag and report the
+    /// mapped storage error.
+    fn fail_write(&mut self, pending: PendingWrite, error: &StorageError) {
+        let code = storage_code(error);
+        self.send_file_result(pending.req, pending.op, Some(pending.doc), Some(pending.file), Err(code));
     }
 
     // ---- inbound ----
@@ -709,13 +928,48 @@ impl Game {
     }
 
     fn on_open(&mut self, req: u32, op: FileOp, file: FileId) {
-        if self.files.get(file).is_none() {
-            self.send_file_result(req, op, None, None, Err(ErrorCode::FILE_NOT_FOUND));
+        let entry = match self.files.get(file).cloned() {
+            Some(entry) => entry,
+            None => {
+                self.send_file_result(req, op, None, Some(file), Err(ErrorCode::FILE_NOT_FOUND));
+                return;
+            }
+        };
+        if entry.kind != FileKind::Save {
+            self.send_file_result(req, op, None, Some(file), Err(ErrorCode::EDITOR_UNAVAILABLE));
             return;
         }
-        // Opening a file needs the binary save decoder; until it lands the
-        // request is rejected instead of creating a half-built tab.
-        self.send_file_result(req, op, None, Some(file), Err(ErrorCode::BAD_REQUEST));
+        if self.registry.is_none() {
+            self.send_file_result(req, op, None, Some(file), Err(ErrorCode::NOT_READY));
+            return;
+        }
+        let doc_id = self.workspace.alloc_id();
+        self.workspace.insert(Document {
+            id: doc_id,
+            kind: FileKind::Save,
+            editor: EditorKind::Game,
+            title: entry.name,
+            file: Some(file),
+            state: DocState::Loading,
+            dirty_epoch: 0,
+            saved_epoch: 0,
+            ui_blob: Vec::new(),
+            body: DocBody::Loading {
+                job: LoadingJob::open_file(Some((req, op.clone()))),
+            },
+        });
+        self.workspace.activate(doc_id);
+        self.send_workspace();
+        self.send(MainMsg::SessionState {
+            doc: doc_id,
+            state: DocState::Loading,
+        });
+        self.read_queue.push(Request::ReadFile {
+            doc: doc_id,
+            file,
+            req,
+            op,
+        });
     }
 
     fn on_activate(&mut self, req: u32, op: FileOp, doc: DocId) {
@@ -741,19 +995,13 @@ impl Game {
                 return;
             }
         };
-        // Closing a loading document cancels its construction; the request that
-        // created it still gets its single result.
-        let cancelled = self
-            .workspace
-            .get(doc)
-            .and_then(|document| document.body.job())
-            .and_then(|job| job.request.clone());
         if save {
             if !loaded {
                 self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION));
                 return;
             }
-            match bound {
+            let file = match bound {
+                Some(file) => file,
                 None => {
                     self.send_file_result(
                         req,
@@ -764,19 +1012,17 @@ impl Game {
                     );
                     return;
                 }
-                Some(file) => {
-                    // Saving needs the binary save encoder (save milestone).
-                    self.send_file_result(
-                        req,
-                        op,
-                        Some(doc),
-                        Some(file),
-                        Err(ErrorCode::BAD_REQUEST),
-                    );
-                    return;
-                }
-            }
+            };
+            self.save_document(doc, file, req, op, WriteKind::Close);
+            return;
         }
+        // Closing a loading document cancels its construction; the request that
+        // created it still gets its single result.
+        let cancelled = self
+            .workspace
+            .get(doc)
+            .and_then(|document| document.body.job())
+            .and_then(|job| job.request.clone());
         self.workspace.remove(doc);
         self.send_workspace();
         if let Some((cancelled_req, cancelled_op)) = cancelled {
@@ -786,40 +1032,125 @@ impl Game {
     }
 
     fn on_save(&mut self, req: u32, op: FileOp, doc: DocId) {
-        match self.workspace.get(doc) {
-            None => self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC)),
+        let file = match self.workspace.get(doc) {
+            None => {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC));
+                return;
+            }
             Some(document) if !document.body.is_loaded() => {
-                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION))
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION));
+                return;
             }
-            Some(document) if document.file.is_none() => {
-                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNTITLED_DOCUMENT))
-            }
-            Some(document) => self.send_file_result(
-                req,
-                op,
-                Some(doc),
-                document.file,
-                Err(ErrorCode::BAD_REQUEST),
-            ),
-        }
+            Some(document) => match document.file {
+                Some(file) => file,
+                None => {
+                    self.send_file_result(
+                        req,
+                        op,
+                        Some(doc),
+                        None,
+                        Err(ErrorCode::UNTITLED_DOCUMENT),
+                    );
+                    return;
+                }
+            },
+        };
+        self.save_document(doc, file, req, op, WriteKind::Save);
     }
 
     fn on_save_as(&mut self, req: u32, op: FileOp, doc: DocId, name: &str) {
-        match self.workspace.get(doc) {
-            None => self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC)),
-            Some(document) if !document.body.is_loaded() => {
-                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION))
+        let loaded = match self.workspace.get(doc) {
+            None => {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::UNKNOWN_DOC));
+                return;
             }
-            Some(_) => match file::validate_name(name) {
-                Err(code) => self.send_file_result(req, op, Some(doc), None, Err(code)),
-                Ok(()) if self.files.name_taken(name, None) => {
-                    self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::FILE_NAME_TAKEN))
-                }
-                Ok(()) => {
-                    self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::BAD_REQUEST))
-                }
-            },
+            Some(document) if !document.body.is_loaded() => {
+                self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION));
+                return;
+            }
+            Some(_) => true,
+        };
+        debug_assert!(loaded);
+        if let Err(code) = file::validate_name(name) {
+            self.send_file_result(req, op, Some(doc), None, Err(code));
+            return;
         }
+        if self.files.name_taken(name, None) {
+            self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::FILE_NAME_TAKEN));
+            return;
+        }
+        if self.doc_busy(doc) {
+            self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::DOC_BUSY));
+            return;
+        }
+        let (bytes, save_epoch) = match self.encode_document(doc) {
+            Ok(encoded) => encoded,
+            Err(code) => {
+                self.send_file_result(req, op, Some(doc), None, Err(code));
+                return;
+            }
+        };
+        let new_file = self.files.alloc();
+        let size = bytes.len() as u64;
+        self.write_queue.push((
+            PendingWrite {
+                doc,
+                file: new_file,
+                req,
+                op,
+                kind: WriteKind::SaveAs {
+                    name: name.to_owned(),
+                },
+                save_epoch,
+                size,
+            },
+            bytes,
+        ));
+    }
+
+    /// Encodes a loaded document and captures the dirty epoch the save covers.
+    fn encode_document(&self, doc: DocId) -> Result<(Vec<u8>, u64), ErrorCode> {
+        let document = self.workspace.get(doc).ok_or(ErrorCode::UNKNOWN_DOC)?;
+        let session = document.body.session().ok_or(ErrorCode::INVALID_TRANSITION)?;
+        let bytes = session.to_bytes().map_err(|error| error.code)?;
+        Ok((bytes, document.dirty_epoch))
+    }
+
+    /// Queues one save (or save-and-close) write for a loaded document.
+    fn save_document(&mut self, doc: DocId, file: FileId, req: u32, op: FileOp, kind: WriteKind) {
+        if self.doc_busy(doc) {
+            self.send_file_result(req, op, Some(doc), Some(file), Err(ErrorCode::DOC_BUSY));
+            return;
+        }
+        if self.files.get(file).is_none() {
+            self.send_file_result(req, op, Some(doc), Some(file), Err(ErrorCode::FILE_NOT_FOUND));
+            return;
+        }
+        let (bytes, save_epoch) = match self.encode_document(doc) {
+            Ok(encoded) => encoded,
+            Err(code) => {
+                self.send_file_result(req, op, Some(doc), Some(file), Err(code));
+                return;
+            }
+        };
+        let size = bytes.len() as u64;
+        self.write_queue.push((
+            PendingWrite {
+                doc,
+                file,
+                req,
+                op,
+                kind,
+                save_epoch,
+                size,
+            },
+            bytes,
+        ));
+    }
+
+    fn doc_busy(&self, doc: DocId) -> bool {
+        self.writes.values().any(|write| write.doc == doc)
+            || self.write_queue.iter().any(|(write, _)| write.doc == doc)
     }
 
     fn on_delete(&mut self, req: u32, op: FileOp, file: FileId) {
@@ -830,6 +1161,7 @@ impl Game {
         self.settings.forget(file);
         self.settings_dirty = true;
         self.files_dirty = true;
+        self.remove_queue.push(file::file_key(file));
         self.send_file_result(req, op, None, Some(file), Ok(()));
     }
 
@@ -1408,10 +1740,16 @@ impl Game {
             None => return,
         };
         document.state = state;
-        document.ui_blob = ui_blob;
+        document.ui_blob = ui_blob.clone();
         document.body = DocBody::Loaded { session };
         self.send(message);
         self.send(MainMsg::Table { doc, table });
+        if !ui_blob.is_empty() {
+            self.send(MainMsg::RestoreUi {
+                doc,
+                blob: ui_blob.clone(),
+            });
+        }
         self.send(MainMsg::SessionState { doc, state });
         self.send(status);
         if let Some(sample) = sample {
@@ -1477,6 +1815,7 @@ impl MainHandler for Game {
             self.files_dirty = false;
             self.submit(ctx.storage, Request::WriteFiles);
         }
+        self.flush_queues(ctx.storage);
         self.handle_storage_events(ctx.storage_events);
         self.advance_loading();
         self.maintain_paused_documents();
@@ -1491,6 +1830,15 @@ impl MainHandler for Game {
         } else {
             Flow::Continue
         }
+    }
+}
+
+fn storage_code(error: &StorageError) -> ErrorCode {
+    match error {
+        StorageError::InvalidKey => ErrorCode::STORAGE_INVALID_KEY,
+        StorageError::Quota => ErrorCode::STORAGE_QUOTA,
+        StorageError::Unavailable => ErrorCode::STORAGE_UNAVAILABLE,
+        StorageError::Io(_) => ErrorCode::STORAGE_IO,
     }
 }
 

@@ -154,6 +154,20 @@ impl<T> Slab<T> {
         }
     }
 
+    /// Grows the slot range so `insert_at` can address `upto`.
+    ///
+    /// New slots join the free list; the slab stays contiguous. Used when
+    /// restoring a sparse arena from a save file, where the occupied slot
+    /// indices are part of the model.
+    pub fn reserve_slots(&mut self, upto: u32) {
+        while self.entries.len() <= upto as usize {
+            let index = self.entries.len() as u32;
+            let next = self.free_head;
+            self.entries.push(Entry::Vacant { next });
+            self.free_head = Some(index);
+        }
+    }
+
     /// Inserts a value into a specific vacant slot.
     ///
     /// Used by undo/redo to write an object back into its original slot when
@@ -443,6 +457,22 @@ mod tests {
         assert_eq!(slab.capacity(), 1);
         check_free_list(&slab);
         let _ = b;
+    }
+
+    #[test]
+    fn reserve_slots_keeps_the_free_list_valid() {
+        let mut slab = Slab::new();
+        assert_eq!(slab.insert(7), 0);
+        slab.reserve_slots(5);
+        assert_eq!(slab.capacity(), 6);
+        assert_eq!(slab.len(), 1);
+        check_free_list(&slab);
+        assert_eq!(slab.insert_at(5, 70), Ok(()));
+        check_free_list(&slab);
+        assert_eq!(slab.insert(80), 4);
+        check_free_list(&slab);
+        assert_eq!(slab.get(5), Some(&70));
+        assert_eq!(slab.get(4), Some(&80));
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub mod registry;
 pub mod runtime;
 pub mod session;
 pub mod sim;
+pub mod store;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod wire;

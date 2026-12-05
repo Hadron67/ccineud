@@ -4,6 +4,78 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 8 轮）：M4 存档与文件读写
+
+### 存档编解码（`store`）
+
+- 新增 `ccineud-main/src/store.rs`：
+  - 字节流：`CCSV` magic | `version` | `proto` | `schema` | `content` | `WorldModel` | `RunState`（持久段）| `Binding` | `core_len + StateBlob` | `ui_len + ui_blob` | `u64` FNV-1a digest。
+  - 分层校验：`check_header` 先验 digest（覆盖它之前的全部字节），再验 magic（`CCMV` → `SaveKindMismatch`、未知 → `SaveCorrupt`）、格式版本（`SaveIncompatible`）、协议版本（`SaveCorrupt`）、schema/content（`SaveIncompatible`）。
+  - `WorldModel` 按固定顺序编码：种子、`MapSpec`、`ChunkEdit` 稀疏覆盖（块 → 格 → 地块）、`edit_epoch`、模型版本，再按竞技场类型顺序（元件、线路、地图物、引脚、显示分组）写 `(槽位下标, 载荷)`。打开时用 `Slab::reserve_slots + insert_at` 写回原槽位，模型内句柄无需重映射；`ObjId` 不写，按竞技场顺序 + 槽位升序从 `Game.ids` 重新发号。
+  - `RunState` 只写 `start_of_day`/`sim_time`/`speed`/`paused`/`load_level`/`objectives`；`Binding` 写 `world_version`、`earth`/`ground` 与按 `UnitKey` 稳定顺序排列的 `NodeKey`/`PartKey` → core 句柄；core 世界整份 `export_state()` 进 `core_state`，`ui_blob` 原样写。
+  - `GameSession::to_bytes`：有待提交编辑时返回 `SaveError::EditsPending`，core 导出失败映射为 `EditsPending`/`CoreInvalid`；`encode_parsed` 与 `reseal` 供打开路径与损坏注入使用。
+- `ccineud-util` 的 `Slab` 新增 `reserve_slots`（稀疏竞技场恢复），带单元测试。
+
+### 打开与重建
+
+- `assemble::restore_assembly`：从绑定表重建内存装配。
+  - 校验 `Binding.world_version == WorldModel.version`、`earth`/`ground` 存在且不同；
+  - 每个元件恰一条单位、单位按 `UnitKey` 升序且不重复；节点集合必须与计划的 `Internal` 网络槽集合一一对应；部件键必须存在于计划 `PartMeta` 或线路组的模式（`Mutual` 三部件 / `Resistive` 每成员一只）且句柄在界内、不重复；
+  - 线路组按模型重新识别，绑定表里的组必须与识别结果一致；
+  - `pin_nets` 从计划重新推导（端口 + 抽头），不依赖 core 句柄。
+- `GameWorld::restore`：`World::restore(core_blob)` 后重建装配、显示表、告警规则与地形缓存；`core.state().t` 与文件 `sim_time` 不一致时以 core 为准并记一条 `StateVersionMismatch` 警告；清除注入器的「无条件刷新」位（见差异）。
+- `LoadingJob::open_file` + `provide_bytes`：打开文件按阶段推进（解码 → 恢复/绑定校验 → 完成），每 tick 一份工作并发 `Busy`；失败只关该文档。
+- 打开完成发 `WorldFull + Table + RestoreUi + SessionState + SimStatus + Snapshot + Stats`，文档 `dirty_epoch = saved_epoch = 0`。
+
+### 文件命令（运行时）
+
+- `FileCmd::Open`：查内存索引 → 建 `Loading` 标签 → 提交 `Storage::read("file.<id>")`；读完成后先做分层头部校验，失败移除标签并回 `FileResult{Err}`（`FileNotFound`/`SaveCorrupt`/`SaveKindMismatch`/`SaveIncompatible`/存储错误码）。
+- `Save`/`SaveAs`/`Close{save:true}`：同步编码 → 提交异步 `file.<id>` 写；完成后更新 `saved_epoch`（只覆盖提交时的 `dirty_epoch`）、更新/插入索引、更新最近文件、回 `FileResult`。`SaveAs` 分配新 `FileId`、成功后改绑定与标题；`Close{save:true}` 写成功后移除标签页。同一文档有进行中写入时返回 `DocBusy`；未命名文档 `UntitledDocument`。
+- 写失败保留标签页与脏标记并回存储错误码；`SaveAs` 失败不改变原绑定（新 `FileId` 不回退、不入索引）。
+- `DeleteFile`：先改内存索引，再提交 `file.<id>` 删除；`Quit` 语义沿用（脏文档需 `force`）。
+- `TerrainRequest`/编辑/仿真等路径不变；打开文件的 `LoadingJob` 与新建共用同一条 `finish_loading`。
+
+### `testkit`
+
+- `Harness`：`save`/`save_as`/`close_doc`/`open_file`/`list_files`/`delete_file`/`rename_file`/`quit`/`active_doc`，以及存储注入 `inject_storage`/`set_file_index`/`seed_file`/`file_bytes`/`storage_bytes`。
+- 新用例 `tests/it_save.rs` 9 个：
+  - 保存 → 关闭 → 打开 → 再保存逐字节相同；
+  - 恢复后继续推进与原地续跑的电学状态一致（时间、相角、频率、步长、步数、节点/支路快照）；
+  - 篡改任意字节 → `SaveCorrupt`；
+  - magic/version/proto/schema/content 五层各自报对应错误；
+  - 损坏绑定表（重新 seal 后）→ `BindingInvalid`；
+  - 未命名保存/关闭报 `UntitledDocument`；另存绑定与索引、改名、删除数据字节；
+  - `Close{save}` 写盘并关闭，重开能看到编辑；
+  - 脏文档阻止 `Quit`、`force` 丢弃退出；
+  - 待提交编辑（`CoreInvalid`）阻止保存，修复后可保存。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 172 + 4 忽略、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 4（it_alarm）+ 10（it_asm）+ 6（it_bind）+ 4（it_map）+ 3（it_ops）+ 3（it_scenario）+ 9（it_save）+ 6（it_scene）+ 1 doctest、`ccineud-util` 12。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **打开的 `Busy` 只有三档**：`BusyPhase` 只有 `GenerateWorld/Assemble/Load`，文档的打开流程写了 Header/WorldModel/Restore/BindCheck 四段；实现把四段合成三档（解码含头部校验 0.5 → core 恢复与绑定校验 0.9 → 完成 1.0），`progress` 单调不减、阶段只前进。
+2. **digest 用 64 位 FNV-1a**：文档只写「digest 覆盖它之前的全部字节」，未规定宽度；与内容哈希用同一算法便于实现与测试。
+3. **写请求在 tick 内排队**：文件命令处理时编码并放进写队列，step 里统一提交给 `Storage`；`FileResult` 在该写的完成事件到达时发出（不早于提交的下一 tick）。索引回写沿用 `files_dirty` 的下一 tick 提交。
+4. **`Save` 也更新索引 size**：索引条目的 `size` 在保存成功后按实际字节更新；内容不变时不改索引。
+5. **`SaveAs` 先分配 `FileId` 再写**：写失败时该 id 已被消耗（单调、不复用）但不进索引，重启后索引 `next` 从已写入的索引恢复，因此失败不会留下悬空条目。
+6. **`DeleteFile` 先改索引再删数据**：与文档的崩溃顺序一致；删除完成事件不产生 `FileResult`（`FileResult` 在改索引后立即回）。
+7. **打开失败在读到字节之前关闭**：读完成时文档已被关闭则直接丢弃该完成事件（关闭 `Loading` 文档时已回 `FileResult`）。
+8. **注入器的「无条件刷新」位不进文件**：恢复时清零；这样恢复后的刷新判定只依赖 core 状态、模型与 `sim_time`。代价是「编辑后立刻保存、再打开」与「原地继续」在注入刷新时机上可能差一拍（尚未有回归用例覆盖该角落）。
+9. **core 的 `refactorizations` 计数器会让恢复后的 `StateBlob` 字节不同**：恢复世界第一次推进时要重新分解一次，计数器 +1，而电学状态（`t`/`phi`/`omega`/`dt`/步数/节点与支路快照）逐位相同。文档要求「续跑逐位相同」，当前 core 存档不覆盖数值缓存，main 侧先按「分节 + 电学状态」断言；把缓存也纳入 core 存档是后续 core 架构项。
+10. **文件索引不做孤儿清理**：`ListFiles` 只回内存索引；索引里指向缺失数据的条目在 `Open` 时返回 `FileNotFound`（自动清理留到修复索引扩展）。
+11. **自动保存、`DocBusy` 的写完成顺序展示、退出时冲刷尚未接入**：属于 M5；当前 `Quit` 只检查脏文档。
+12. **地图文件（`CCMV`）与场景编辑器仍未实现**：`ListFiles` 可列出，`Open` 对 `FileKind::Map` 返回 `EditorUnavailable`。
+
+### 下一步（建议顺序）
+
+1. **M5 文件与多文档**：自动保存（每文档 5 分钟检查、每 tick 最多一份、激活优先）、`DocBusy` 与写完成顺序的完整语义、退出时的待写冲刷、`ListFiles` 清理失效条目、日志的存储事件。
+2. **M3 剩余**：目标规则与 `Objectives`、`RunState.stats` 缓存、core 句柄 → 模型对象反查（诊断主体映射）、告警级别显示度量、隐式欧拉窗口。
+3. **存档补强**：绑定表与布局的更多损坏语料、`IT-BIND-012` 的对账断言、`SaveCorruptor` 的完整分层用例、`Trace`/golden。
+4. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
+
 ## 本轮完成（第 7 轮）：M3 收尾（告警、历史、日志、地形缓存）
 
 ### 告警与诊断
@@ -385,9 +457,9 @@
 
 ## 下一步（建议顺序）
 
-1. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` 持久段 + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账（`IT-BIND-012` 留在这里）；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
-2. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总、日志的存储事件；`Harness` 的文件操作与 `MemStorage` 适配。
-3. **M3 剩余**：目标规则与 `Objectives`、`RunState.stats` 缓存、core 句柄 → 模型对象反查（诊断主体映射、`IT-ALARM-009`）、告警级别显示度量、隐式欧拉窗口。
-4. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
+1. **M5 文件与多文档**：自动保存（每文档 5 分钟检查、每 tick 最多一份、激活优先）、写完成顺序与 `DocBusy` 的完整语义、退出冲刷、`ListFiles` 清理失效条目、日志的存储事件。
+2. **M3 剩余**：目标规则与 `Objectives`、`RunState.stats` 缓存、core 句柄 → 模型对象反查（诊断主体映射、`IT-ALARM-009`）、告警级别显示度量、隐式欧拉窗口。
+3. **存档补强**：更多损坏语料与 `IT-BIND-012` 对账、core 数值缓存纳入存档（使续跑字节逐位相同）、`Trace`/golden。
+4. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
 
 每轮完成后更新本文件的「本轮完成」与差异清单，并保持 `cargo test --workspace` 全绿。

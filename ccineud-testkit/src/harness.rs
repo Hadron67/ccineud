@@ -8,8 +8,8 @@
 use std::collections::BTreeSet;
 
 use ccineud_common::proto::{
-    self, BusyPhase, CmdOp, DocId, DocState, FileKind, FileOp, HistoryRange, HistorySample, ObjId,
-    RenderMsg, RuntimeOp,
+    self, BusyPhase, CmdOp, DocId, DocState, ErrorCode, FileEntry, FileId, FileKind, FileOp,
+    HistoryRange, HistorySample, ObjId, RenderMsg, RuntimeOp,
 };
 use ccineud_common::registry::{ChunkKey, Key, MapPreset, Registry};
 use ccineud_lib::headless::Headless;
@@ -305,6 +305,230 @@ impl Harness {
             }
         }
         panic!("operation batch {req} was not acknowledged");
+    }
+
+    /// Saves a loaded document back to its bound file.
+    pub fn save(&mut self, doc: DocId) -> Result<(), ErrorCode> {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::Save { doc },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..16 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                return result;
+            }
+        }
+        panic!("save was not answered");
+    }
+
+    /// Saves a loaded document under a new name.
+    pub fn save_as(&mut self, doc: DocId, name: &str) -> Result<FileId, ErrorCode> {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::SaveAs {
+                doc,
+                name: name.to_owned(),
+            },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..16 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                result?;
+                return self
+                    .game
+                    .workspace()
+                    .get(doc)
+                    .and_then(|document| document.file)
+                    .ok_or(ErrorCode::FILE_NOT_FOUND);
+            }
+        }
+        panic!("save-as was not answered");
+    }
+
+    /// Closes a document, optionally saving first.
+    pub fn close_doc(&mut self, doc: DocId, save: bool) -> Result<(), ErrorCode> {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::Close { doc, save },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..32 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                result?;
+            }
+            if self.game.workspace().get(doc).is_none() {
+                return Ok(());
+            }
+        }
+        panic!("close was not answered");
+    }
+
+    /// Opens a stored file and waits for the document to load.
+    pub fn open_file(&mut self, file: FileId) -> Result<DocId, ErrorCode> {
+        let before: BTreeSet<DocId> = self.game.workspace().ids().into_iter().collect();
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::Open { file },
+        });
+        self.headless.push_bytes(bytes);
+        let mut error = None;
+        for _ in 0..64 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                if let Err(code) = result {
+                    error = Some(code);
+                }
+            }
+            if let Some(doc) = self
+                .game
+                .workspace()
+                .ids()
+                .into_iter()
+                .find(|doc| !before.contains(doc))
+            {
+                if self.game.session(doc).is_some() {
+                    return Ok(doc);
+                }
+            }
+            if let Some(code) = error {
+                // The tab is removed again on failure.
+                if self.game.workspace().ids().iter().all(|doc| before.contains(doc)) {
+                    return Err(code);
+                }
+            }
+        }
+        panic!("the opened document did not finish loading");
+    }
+
+    /// Lists the files of one kind (all when `None`).
+    pub fn list_files(&mut self, kind: Option<FileKind>) -> Vec<FileEntry> {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::ListFiles { kind },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                assert_eq!(result, Ok(()));
+                return self.peer.files().to_vec();
+            }
+        }
+        panic!("list files was not answered");
+    }
+
+    /// Deletes a file.
+    pub fn delete_file(&mut self, file: FileId) -> Result<(), ErrorCode> {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::DeleteFile { file },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                return result;
+            }
+        }
+        panic!("delete file was not answered");
+    }
+
+    /// Renames a file.
+    pub fn rename_file(&mut self, file: FileId, name: &str) -> Result<(), ErrorCode> {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::RenameFile {
+                file,
+                name: name.to_owned(),
+            },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                return result;
+            }
+        }
+        panic!("rename file was not answered");
+    }
+
+    /// Requests quitting; returns whether the loop exited.
+    pub fn quit(&mut self, force: bool) -> bool {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::Quit { force },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            if self.exited {
+                return true;
+            }
+            if let Some(result) = self.peer.take_file_result(req) {
+                if result.is_err() {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// Injects raw bytes under a storage key (bypassing the request protocol).
+    pub fn inject_storage(&mut self, key: &str, bytes: &[u8]) {
+        self.headless
+            .storage_mut()
+            .inject(key, bytes)
+            .expect("valid storage key");
+    }
+
+    /// Reads raw bytes of a storage key.
+    pub fn storage_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        self.headless.storage().get(key).map(|bytes| bytes.to_vec())
+    }
+
+    /// Overwrites the `files` index.
+    pub fn set_file_index(&mut self, index: &ccineud_main::file::FileIndex) {
+        self.inject_storage("files", &index.encode());
+    }
+
+    /// The raw bytes of one file.
+    pub fn file_bytes(&self, file: FileId) -> Option<Vec<u8>> {
+        self.storage_bytes(&ccineud_main::file::file_key(file))
+    }
+
+    /// Writes one file plus its index entry directly into storage.
+    pub fn seed_file(&mut self, name: &str, kind: FileKind, bytes: &[u8]) -> FileId {
+        let mut index = self
+            .storage_bytes("files")
+            .and_then(|bytes| ccineud_main::file::FileIndex::decode(&bytes).ok())
+            .unwrap_or_default();
+        let file = index.alloc();
+        index.upsert(FileEntry {
+            file,
+            kind,
+            name: name.to_owned(),
+            size: bytes.len() as u64,
+        });
+        self.inject_storage(&ccineud_main::file::file_key(file), bytes);
+        self.set_file_index(&index);
+        file
+    }
+
+    /// The active document id.
+    pub fn active_doc(&self) -> Option<DocId> {
+        self.game.workspace().active()
     }
 
     /// The game composition root.

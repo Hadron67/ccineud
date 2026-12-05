@@ -26,6 +26,15 @@ use crate::model::{Placement, RouteNode, WorldModel};
 /// The work of one loading document.
 #[derive(Debug)]
 enum Work {
+    /// An existing save whose bytes were read from storage.
+    OpenFile {
+        /// Raw file bytes, once the read completed.
+        bytes: Option<Vec<u8>>,
+        /// Decoded sections, kept between phases.
+        parsed: Option<Box<crate::store::ParsedSave>>,
+        /// Restored world, kept between phases.
+        world: Option<Box<GameWorld>>,
+    },
     /// A new, unnamed save.
     NewFile {
         /// Scene preset.
@@ -97,10 +106,44 @@ impl LoadingJob {
         })
     }
 
+    /// Starts opening an existing save; [`provide_bytes`](Self::provide_bytes)
+    /// hands over the bytes once the storage read completed.
+    pub fn open_file(request: Option<(u32, ccineud_common::proto::FileOp)>) -> LoadingJob {
+        LoadingJob {
+            phase: BusyPhase::GenerateWorld,
+            progress: 0.0,
+            request,
+            work: Work::OpenFile {
+                bytes: None,
+                parsed: None,
+                world: None,
+            },
+        }
+    }
+
+    /// Hands the decoded file bytes to an open job.
+    pub fn provide_bytes(&mut self, bytes: Vec<u8>) {
+        if let Work::OpenFile { bytes: slot, .. } = &mut self.work {
+            *slot = Some(bytes);
+        }
+    }
+
+    /// Whether the job already has its file bytes.
+    pub fn has_bytes(&self) -> bool {
+        match &self.work {
+            Work::OpenFile { bytes, .. } => bytes.is_some(),
+            Work::NewFile { .. } => true,
+        }
+    }
+
     /// The object-id high-water mark this job has consumed so far, if its
     /// generated world exists.
     pub fn high_water(&self) -> Option<u64> {
         match &self.work {
+            Work::OpenFile { parsed, world, .. } => world
+                .as_ref()
+                .map(|world| world.model.next_obj)
+                .or_else(|| parsed.as_ref().map(|parsed| parsed.model.next_obj)),
             Work::NewFile { model, world, .. } => world
                 .as_ref()
                 .map(|world| world.model.next_obj)
@@ -112,6 +155,54 @@ impl LoadingJob {
     /// object-id high-water mark the generated world must continue from.
     pub fn step(&mut self, registry: &Registry, next_obj: u64) -> LoadingStep {
         match &mut self.work {
+            Work::OpenFile {
+                bytes,
+                parsed,
+                world,
+            } => match self.phase {
+                BusyPhase::GenerateWorld => {
+                    let raw = match bytes.take() {
+                        Some(raw) => raw,
+                        None => return LoadingStep::Working,
+                    };
+                    match crate::store::decode(
+                        &raw,
+                        ccineud_common::proto::PROTO,
+                        registry,
+                        next_obj,
+                    ) {
+                        Ok(decoded) => {
+                            *parsed = Some(Box::new(decoded));
+                            self.phase = BusyPhase::Assemble;
+                            self.progress = 0.5;
+                            LoadingStep::Working
+                        }
+                        Err(code) => LoadingStep::Failed(code),
+                    }
+                }
+                BusyPhase::Assemble => {
+                    let decoded = match parsed.take() {
+                        Some(decoded) => *decoded,
+                        None => return LoadingStep::Failed(ErrorCode::BAD_REQUEST),
+                    };
+                    match crate::store::finish(decoded, registry) {
+                        Ok(built) => {
+                            *world = Some(Box::new(built));
+                            self.phase = BusyPhase::Load;
+                            self.progress = 0.9;
+                            LoadingStep::Working
+                        }
+                        Err(code) => LoadingStep::Failed(code),
+                    }
+                }
+                BusyPhase::Load => match world.take() {
+                    Some(built) => {
+                        self.progress = 1.0;
+                        LoadingStep::Done(built)
+                    }
+                    None => LoadingStep::Failed(ErrorCode::BAD_REQUEST),
+                },
+            },
             Work::NewFile {
                 map,
                 seed,

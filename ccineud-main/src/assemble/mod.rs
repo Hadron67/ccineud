@@ -7,7 +7,7 @@
 //! rely on. Order is fixed: earth → grounding → elements by `Id<Element>` →
 //! line groups by group key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ccineud_common::registry::{ElementDef, MatSpec, PartKind, PrimDef, Registry, SourceForm, Waveform};
 use ccineud_core::diag::Diagnostics;
@@ -20,7 +20,7 @@ use ccineud_util::Id;
 use crate::error::ErrorCode;
 use crate::model::{Element, Line, Pin, WorldModel};
 use crate::model::line_groups::{self, LineGroup, LineMode};
-use crate::plan::{BuildPlan, PlanCache, PrimPlan};
+use crate::plan::{BuildPlan, NetKind, PlanCache, PrimPlan};
 use crate::prim::program::{eval, EvalEnv, Val};
 
 /// Stable network key.
@@ -143,7 +143,7 @@ pub struct Assembly {
 
 /// A binding table without core handles, used when the core world is rebuilt
 /// from scratch (the handles are assigned during assembly).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BindingDraft {
     /// Model version the table was built for.
     pub world_version: u64,
@@ -254,6 +254,206 @@ pub fn assemble_all(
     assembly.binding.units.sort_by_key(|unit| unit.unit);
     core.finish_edits().map_err(AssembleError::Core)?;
     Ok(assembly)
+}
+
+/// Rebuilds the in-memory assembly from a save-file binding after the core
+/// world has been restored.
+///
+/// The binding is the only stored part of the assembly: line groups are
+/// re-identified from the model, `pin_nets` is re-derived from the plans, and
+/// every stored handle is checked against the restored core arena. A mismatch
+/// is `BindingInvalid`, never a silent fix-up, so a corrupted table cannot
+/// point the display at the wrong core object.
+pub fn restore_assembly(
+    model: &WorldModel,
+    registry: &Registry,
+    core: &World,
+    binding: BindingDraft,
+) -> Result<Assembly, ErrorCode> {
+    if binding.world_version != model.version {
+        return Err(ErrorCode::BINDING_INVALID);
+    }
+    let netlist = core.netlist();
+    let node_exists = |id: u32| netlist.nodes.get(id).is_some();
+    let element_exists = |id: u32| netlist.elements.get(id).is_some();
+    if binding.earth == binding.ground
+        || !node_exists(binding.earth)
+        || !node_exists(binding.ground)
+    {
+        return Err(ErrorCode::BINDING_INVALID);
+    }
+
+    let groups = line_groups::identify(model, registry);
+    let mut plans = PlanCache::new();
+    let mut nodes: BTreeMap<NodeKey, NodeId> = BTreeMap::new();
+    let mut seen_units: BTreeSet<UnitKey> = BTreeSet::new();
+    let mut seen_nodes: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_parts: BTreeSet<u32> = BTreeSet::new();
+    let mut previous: Option<UnitKey> = None;
+
+    for unit in &binding.units {
+        if !seen_units.insert(unit.unit) {
+            return Err(ErrorCode::BINDING_INVALID);
+        }
+        if let Some(previous) = previous {
+            if previous >= unit.unit {
+                return Err(ErrorCode::BINDING_INVALID);
+            }
+        }
+        previous = Some(unit.unit);
+        match unit.unit {
+            UnitKey::Element(handle) => {
+                let element = model
+                    .element(handle)
+                    .ok_or(ErrorCode::BINDING_INVALID)?;
+                let def = registry
+                    .element_def(element.def)
+                    .ok_or(ErrorCode::BINDING_INVALID)?;
+                let plan = plans
+                    .get(element.def, def, element.dims.as_slice())
+                    .map_err(|_| ErrorCode::BINDING_INVALID)?
+                    .clone();
+                let internal: BTreeSet<u16> = plan
+                    .nets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, kind)| **kind == NetKind::Internal)
+                    .map(|(index, _)| index as u16)
+                    .collect();
+                let mut owned: BTreeSet<u16> = BTreeSet::new();
+                for (key, node) in &unit.nodes {
+                    let NodeKey::ElementDefNet {
+                        element: owner,
+                        net,
+                    } = key;
+                    if *owner != handle
+                        || !internal.contains(net)
+                        || !owned.insert(*net)
+                        || !node_exists(node.index())
+                        || !seen_nodes.insert(node.index())
+                    {
+                        return Err(ErrorCode::BINDING_INVALID);
+                    }
+                    nodes.insert(*key, *node);
+                }
+                if owned != internal {
+                    return Err(ErrorCode::BINDING_INVALID);
+                }
+                for (key, part) in &unit.parts {
+                    let PartKey::Prim {
+                        element: owner,
+                        prim,
+                        sub,
+                    } = key
+                    else {
+                        return Err(ErrorCode::BINDING_INVALID);
+                    };
+                    if *owner != handle
+                        || !plan.parts.iter().any(|meta| meta.prim == *prim && meta.sub == *sub)
+                        || !element_exists(part.index())
+                        || !seen_parts.insert(part.index())
+                    {
+                        return Err(ErrorCode::BINDING_INVALID);
+                    }
+                }
+            }
+            UnitKey::LineGroup(lead) => {
+                let group = groups
+                    .iter()
+                    .find(|group| group.lead == lead)
+                    .ok_or(ErrorCode::BINDING_INVALID)?;
+                if !unit.nodes.is_empty() {
+                    return Err(ErrorCode::BINDING_INVALID);
+                }
+                let mut parts: BTreeSet<LinePart> = BTreeSet::new();
+                for (key, part) in &unit.parts {
+                    let PartKey::LineGroupPart {
+                        group: owner,
+                        part: local,
+                    } = key
+                    else {
+                        return Err(ErrorCode::BINDING_INVALID);
+                    };
+                    if *owner != lead
+                        || !parts.insert(*local)
+                        || !element_exists(part.index())
+                        || !seen_parts.insert(part.index())
+                    {
+                        return Err(ErrorCode::BINDING_INVALID);
+                    }
+                }
+                let expected = match group.mode {
+                    LineMode::Mutual => BTreeSet::from([
+                        LinePart::Series,
+                        LinePart::CapFrom,
+                        LinePart::CapTo,
+                    ]),
+                    LineMode::Resistive => (0..group.members.len() as u16)
+                        .map(LinePart::Resistor)
+                        .collect(),
+                };
+                if parts != expected {
+                    return Err(ErrorCode::BINDING_INVALID);
+                }
+            }
+        }
+    }
+
+    for (handle, _) in model.elements() {
+        if !seen_units.contains(&UnitKey::Element(handle)) {
+            return Err(ErrorCode::BINDING_INVALID);
+        }
+    }
+    for group in &groups {
+        if !seen_units.contains(&UnitKey::LineGroup(group.lead)) {
+            return Err(ErrorCode::BINDING_INVALID);
+        }
+    }
+
+    // Re-derive the pin-to-network map from the plans; no core handle is
+    // needed for it, only the element's network slots.
+    let mut pin_nets = BTreeMap::new();
+    for (handle, element) in model.elements() {
+        let def = registry
+            .element_def(element.def)
+            .ok_or(ErrorCode::BINDING_INVALID)?;
+        let plan = plans
+            .get(element.def, def, element.dims.as_slice())
+            .map_err(|_| ErrorCode::BINDING_INVALID)?
+            .clone();
+        let net_key = |net: u16| -> Result<NetKey, ErrorCode> {
+            match plan.nets.get(net as usize) {
+                Some(NetKind::Internal) => Ok(NetKey::ElementDefNet { element: handle, net }),
+                Some(NetKind::WorldGround) => Ok(NetKey::WorldGround),
+                Some(NetKind::Earth) => Ok(NetKey::Earth),
+                None => Err(ErrorCode::BINDING_INVALID),
+            }
+        };
+        for (index, pin) in element.ports.iter().enumerate() {
+            let net = *plan
+                .ports
+                .get(index)
+                .ok_or(ErrorCode::BINDING_INVALID)?;
+            pin_nets.insert(*pin, net_key(net)?);
+        }
+        for tap in &element.taps {
+            let Some(pin) = model.pin(*tap) else {
+                return Err(ErrorCode::BINDING_INVALID);
+            };
+            let crate::model::PortRef::TapNet(net) = pin.at else {
+                return Err(ErrorCode::BINDING_INVALID);
+            };
+            pin_nets.insert(*tap, net_key(net)?);
+        }
+    }
+
+    Ok(Assembly {
+        plans,
+        pin_nets,
+        nodes,
+        groups,
+        binding,
+    })
 }
 
 /// Whether two recognitions of the same group key describe the same unit: the

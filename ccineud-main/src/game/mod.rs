@@ -164,6 +164,61 @@ impl GameWorld {
         })
     }
 
+    /// Builds a world from a restored core world and binding table.
+    ///
+    /// The display table, the compiled alarm rules and the terrain cache are
+    /// derived data: they are rebuilt from the model instead of being stored.
+    pub fn restore(
+        model: WorldModel,
+        registry: &Registry,
+        mut run: RunState,
+        core: ccineud_core::world::World,
+        binding: crate::assemble::BindingDraft,
+        ui_blob: Vec<u8>,
+    ) -> Result<GameWorld, crate::error::ErrorCode> {
+        let assembly = crate::assemble::restore_assembly(&model, registry, &core, binding)?;
+        let mut sim = Simulator {
+            core,
+            assembly,
+            scene: SceneCache::default(),
+            alarms: AlarmCache::default(),
+            injector: Injector::new(),
+            diagnostics: Vec::new(),
+            achieved_wall: 0.0,
+            achieved_sim: 0.0,
+        };
+        // The save file does not carry the injector's "unconditional refresh"
+        // bit; a restored world behaves like one that has already been running,
+        // so the refresh decision stays a function of the core state, the model
+        // and `sim_time`.
+        sim.injector.clear_forced();
+        let core_time = sim.core.state().t;
+        if (core_time - run.sim_time).abs() > 1e-9 {
+            // The core's `t` is authoritative: the model time is derived from
+            // the same clock and a mismatch means the file was written by a
+            // different build or edited by hand.
+            run.sim_time = core_time;
+            sim.diagnostics.push(ccineud_core::diag::Diagnostic::warning(
+                ccineud_core::diag::Code::StateVersionMismatch,
+            ));
+        }
+        let scene = SceneCache::build(&model, registry, &sim.core, &mut sim.assembly);
+        sim.scene = scene;
+        sim.alarms = match sim.core.layout() {
+            Ok(layout) => AlarmCache::build(&model, registry, &sim.assembly, layout),
+            Err(_) => AlarmCache::default(),
+        };
+        let mut terrain = TerrainCache::default();
+        terrain.set_world(model.seed, crate::model::map::map_hash(&model.map.map));
+        Ok(GameWorld {
+            model,
+            sim,
+            run,
+            terrain,
+            ui_blob,
+        })
+    }
+
     /// The document state derived from the run state.
     pub fn doc_state(&self) -> DocState {
         match self.run.solver {
