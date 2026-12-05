@@ -677,4 +677,66 @@ mod tests {
         let mut stack = Vec::new();
         assert_eq!(eval(&program, &env, &mut stack), Val::Bool(true));
     }
+
+    fn documented_thresholds() -> Thresholds {
+        Thresholds {
+            voltage: vec![
+                ccineud_common::registry::VoltageLimit {
+                    nominal: (0.0, 1000.0),
+                    plus: 0.07,
+                    minus: 0.10,
+                },
+                ccineud_common::registry::VoltageLimit {
+                    nominal: (1000.0, 10000.0),
+                    plus: 0.07,
+                    minus: 0.07,
+                },
+                ccineud_common::registry::VoltageLimit {
+                    nominal: (10000.0, 1.0e9),
+                    plus: 0.10,
+                    minus: 0.10,
+                },
+            ],
+            frequency: (49.8, 50.2),
+            loading_warn: 0.8,
+            loading_error: 1.0,
+        }
+    }
+
+    #[test]
+    fn voltage_limits_are_looked_up_by_the_nominal_band() {
+        let thresholds = documented_thresholds();
+        let params = ParamSet::default();
+        let states = StateSet::default();
+        let dims = Dims::default();
+        let env = env(&params, &states, &dims, &thresholds);
+        let limit = |nominal: f64, kind: LimitKind| {
+            let program = vec![Instr::Push(nominal), Instr::Limit(kind)];
+            let mut stack = Vec::new();
+            eval(&program, &env, &mut stack)
+        };
+
+        // 0.4 kV: +7% / -10%.
+        assert_eq!(limit(400.0, LimitKind::VoltagePlus), Val::Real(0.07));
+        assert_eq!(limit(400.0, LimitKind::VoltageMinus), Val::Real(0.10));
+        // 10 kV: the band edge belongs to the middle band, +-7%.
+        assert_eq!(limit(10_000.0, LimitKind::VoltagePlus), Val::Real(0.07));
+        assert_eq!(limit(10_000.0, LimitKind::VoltageMinus), Val::Real(0.07));
+        // 35/110/220/500 kV share the top band, +-10%.
+        for nominal in [35_000.0, 110_000.0, 220_000.0, 500_000.0] {
+            assert_eq!(limit(nominal, LimitKind::VoltagePlus), Val::Real(0.10));
+            assert_eq!(limit(nominal, LimitKind::VoltageMinus), Val::Real(0.10));
+        }
+        // A nominal outside every band reads 0, so `>`/`<` stay false.
+        assert_eq!(limit(-1.0, LimitKind::VoltagePlus), Val::Real(0.0));
+    }
+
+    #[test]
+    fn threshold_comparisons_are_strict_at_the_boundary() {
+        assert!(!compare(CmpOp::Gt, 3.0, 3.0));
+        assert!(!compare(CmpOp::Lt, -3.0, -3.0));
+        assert!(!compare(CmpOp::Ge, 3.0, 3.000_001));
+        assert!(compare(CmpOp::Ge, 3.0, 3.0));
+        assert!(compare(CmpOp::Le, 3.0, 3.0));
+    }
 }

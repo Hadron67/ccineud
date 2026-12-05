@@ -1574,10 +1574,17 @@ fn example_fixture(
 }
 
 fn baseline_rules(b: &mut RegistryBuilder) -> RuleSet {
-    let frequency_alarm = b.push_program(ExprProgram::new(vec![
+    // Frequency alarms read the band from `RuleSet.thresholds`; the numbers in
+    // `features.md` are registry data, not engine constants.
+    let frequency_low = b.push_program(ExprProgram::new(vec![
         Instr::Arg(0),
-        Instr::Push(49.8),
+        Instr::Limit(LimitKind::FrequencyLow),
         Instr::Cmp(CmpOp::Lt),
+    ]));
+    let frequency_high = b.push_program(ExprProgram::new(vec![
+        Instr::Arg(0),
+        Instr::Limit(LimitKind::FrequencyHigh),
+        Instr::Cmp(CmpOp::Gt),
     ]));
     let u_kw = b.push_unit(UnitDef {
         key: Key::new("unit.kw"),
@@ -1616,10 +1623,20 @@ fn baseline_rules(b: &mut RegistryBuilder) -> RuleSet {
         level: AlarmLevel::Warning,
         subject: AlarmSubject::System,
         filter: TagFilter::default(),
-        program: frequency_alarm,
+        program: frequency_low,
         args: vec![freq_metric],
         group: None,
         text_key: L10nKey::new("alarm.frequency_low"),
+    });
+    alarms.push(AlarmRule {
+        code: 2,
+        level: AlarmLevel::Warning,
+        subject: AlarmSubject::System,
+        filter: TagFilter::default(),
+        program: frequency_high,
+        args: vec![freq_metric],
+        group: None,
+        text_key: L10nKey::new("alarm.frequency_high"),
     });
     let stats = vec![StatRule {
         key: Key::new("stat.load"),

@@ -4,6 +4,63 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 28 轮）：`IT-ALARM-001/002/016` 阈值表驱动的电压与频率告警
+
+### 频率规则改读阈值表（内容）
+
+- 首版内容的频率规则以前把 `49.8` 写死在程序里（`Instr::Push(49.8)`），与 main 文档「阈值只经 `Limit(kind)` 读取」冲突。现在两条频率规则都是 `Arg(0) + Limit(FrequencyLow/High) + Cmp`：
+  - 低频（code 1，警告级，`alarm.frequency_low`）保持原有行为：`< 49.8`；
+  - 新增高频（code 2，警告级，`alarm.frequency_high`）：`> 50.2`。
+- 50 Hz 的世界在默认表下不产生任何频率告警，既有用例不受影响；`alternate_thresholds` 改表后告警结果随之变化（`IT-ALARM-016`）。
+
+### `IT-ALARM-001`：按额定电压查表与边界
+
+- 新增夹具 `voltage_alarm_fixture`：给每个 bus 定义加三个规则用的度量——`metric.fixture.rated_kv`（bus 的 `param.nominal_kv`）、`metric.fixture.reading`（bus 的 `param.ampacity`，当作「偏差百分数」）与 `metric.fixture.rated_v`（派生度量：kV × 1000，即 `Thresholds.voltage` 的单位伏特）；两条 Element 规则作用在 tag `bus` 上：
+  - code 10：`reading/100 > Limit(VoltagePlus)`，警告级；
+  - code 11：`-(reading/100) < -Limit(VoltageMinus)`，错误级。
+- 用例逐个断言（0.4 kV / 10 kV / 35 kV 三档，共 10 个边界点）：
+  - 0.4 kV 档 `+7%/−10%`：7.0 → 无告警；7.0001 → 只告警 10；10.0 → 只告警 10（−10% 恰好等于下界，严格 `<` 不触发）；10.0001 → 10 与 11；
+  - 10 kV 档 `±7%`：7.0 → 无；7.0001 → 10 与 11；
+  - 35 kV 档 `±10%`：8.0 / 10.0 → 无（同样 8% 在 10 kV 档就会告警，证明按额定电压查表；10.0 恰等于上界仍不告警）；10.0001 → 10 与 11；
+  - 每条告警的级别与主体核对到规则本身。
+- 完整表的档位在 main 侧单元测试里另外钉住：`limit_value` 在 400 V → (0.07, 0.10)、10 000 V → (0.07, 0.07)（区间端点归中间档）、35/110/220/500 kV → (0.10, 0.10)，越界额定电压读 0；`compare` 在相等时 `Gt`/`Lt` 均为 false。
+
+### `IT-ALARM-002`：频率 49.8/50.2 边界
+
+- 夹具 `frequency_harness(band)` 用默认内容但替换 `thresholds.frequency`，并通过 `SolverConfigPatch.omega_update_interval = 3600` 让 `state.omega` 保持构造值：系统频率恰好是 50.0 Hz（`(TAU*50)/TAU` 逐位等于 50.0）。
+- 用例：
+  - `(50.0, 50.0)`：等于边界，两侧都不告警（严格比较）；
+  - `(49.9, 50.1)`：带内不告警；
+  - `(49.9, 49.999)`：高于上界 → 只出现 code 2（警告级、主体 `System`、`params = [50.0]`）；
+  - 持续 5 tick：id 与 `since` 不变；
+  - `(50.001, 51.0)`：低于下界 → 只出现 code 1。
+- 频率告警读的是真实的 `metric.system.frequency`（`StateInfo.omega`），只是把参考频率钉住以获得可断言的绝对值。
+
+### `IT-ALARM-016`：同一世界随表变化
+
+- 同一夹具、同一参数（10 kV 额定、5% 偏差）：`baseline`（±7%）无告警，`alternate_thresholds`（±2%）产生 10 与 11。两条规则的指令里都含 `Limit`，且不含 49.8/50.2 这类硬编码常量（内容数据测试）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：**451 passed、0 failed、17 ignored**（新增 6 条：`it_alarm_001`、`it_alarm_002`、`it_alarm_016`、内容阈值数据用例、两条 `program.rs` 单元测试）。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **内容新增高频告警**：文档写了「频率 49.8–50.2」，首版内容只有低频规则；本轮补 code 2，级别取警告（与低频一致）。频率规则改成读表后，默认表下行为不变。
+2. **`IT-ALARM-001` 的夹具用参数驱动规则，而不是实时电压**：示例电网没有稳定的工作点落在档位边界上（0.1 s 步长下发电机摇摆方程会发散，实测 40 kW 负荷时频率冲到 1 266 Hz），无法对「等于边界」做逐位断言。用例因此把 bus 的额定电压与「偏差百分数」都通过参数喂给规则：`Limit` 的查表、严格比较、级别与主体仍走完整的告警管线，值是精确可控的。`metric.pin.deviation` 仍是内容里电压规则的天然入参，其计算路径由 `it_scene` 的显示表用例覆盖。
+3. **`alternate_thresholds` 增加了档位**：原来只有 `(100, 300)` 一档，baseline 内容里任何合法额定电压都会落在表外（`band()` 返回 `None`、限值为 0）。为了让「同一世界换表」的用例有可比的档位，新增 `(1 000, 10 000)` 与 `(10 000, 1e9)` 两档，限值都取 ±2%；频率 `(49.0, 51.0)` 与负载率数值不变，`it_reg_024` 的断言不受影响。
+4. **边界相等用 `reading / 100` 对上表里的分数**：`7.0/100` 与字面量 `0.07` 是同一个 f64，`0.10` 同理，所以「偏差恰好 7%/10%」是真正的相等比较，`>`/`<` 都不触发。若规则改写成「百分数与 `plus*100` 比较」，`0.07*100 = 7.000000000000001` 就不再是等值，边界语义会变。
+5. **频率用例钉住参考频率**：`omega_update_interval = 3600 s` 使 `state.omega` 在用例期间保持 `TAU*50`；这是运行期可调字段，不是伪造 core 状态。真实频率的闭环（负荷突变引起频率漂移）在示例内容里不可断言，暂不做。
+6. **`IT-ALARM-003` 仍未实现**：负载率需要「线路电流 / 型号载流量」这类度量，而现有 `MetricSource` 没有读取「线路的导体表行」的来源（线路没有参数，载流量在 `conductor_table` 的 `conductor` 行里）。要么给内容补一种表行度量来源，要么给线路加载流量参数；这属于新的内容设施，不在本轮改动。
+
+### 下一步（建议顺序）
+
+1. **`IT-ALARM-004/005`**：`PinConnected`（未接线端子）与 `ObjectCount`（无接地，`grounding` 标签计数为 0）的夹具与用例；两者都已有度量来源，只缺规则夹具。
+2. **`IT-ALARM-003` 的内容设施**：为线路/变压器提供「额定载流量」度量来源（例如 `MetricSource::TableRow` 或线路参数），再补 80%/100% 的边界用例。
+3. **`IT-ALARM-010/018` 与 `IT-PERF-012`**：`finish_edits` 失败诊断、1000 负荷同时失电的告警风暴有界性、1 h 长跑的资源有界与确定性。
+4. **既有待办**：存档补强、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 27 轮）：`IT-ALARM-008/017` 告警主体/参数与级别聚合
 
 ### `IT-ALARM-008`：主体、参数与文本键

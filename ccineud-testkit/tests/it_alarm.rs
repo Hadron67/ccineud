@@ -1,10 +1,10 @@
 //! Alarm rules, history and the diagnostic/solver failure path (`IT-ALARM`,
 //! `IT-OPS-018/019`).
 
-use ccineud_common::proto::{CmdOp, DocState, LogKind, ObjId};
+use ccineud_common::proto::{CmdOp, DocId, DocState, LogKind, ObjId, Subject};
 use ccineud_common::registry::{
-    AlarmLevel, AlarmRule, AlarmSubject, CmpOp, ExprProgram, GroupBy, Instr, L10nKey, ParamSet,
-    ParamValue, TagFilter,
+    AlarmLevel, AlarmRule, AlarmSubject, CmpOp, ExprProgram, GroupBy, Instr, L10nKey, LimitKind,
+    Metric, MetricSource, ParamSet, ParamValue, TagFilter, TagSet, UnitDef,
 };
 use ccineud_main::testkit::SolverConfigPatch;
 use ccineud_testkit::{Fixture, Harness, NewFileSpec};
@@ -696,4 +696,413 @@ fn it_alarm_017_levels_aggregate_and_the_list_orders_by_level_and_time() {
     assert!(harness.session(doc).alarms().ordered().is_empty());
     assert_eq!(harness.session(doc).alarms().level_of(load), 0);
     harness.assert_invariants();
+}
+
+// ---------------------------------------------------------------------------
+// IT-ALARM-001/002/016: the threshold table drives voltage and frequency alarms
+// ---------------------------------------------------------------------------
+
+fn unit_id(registry: &ccineud_common::registry::Registry, key: &str) -> Id<UnitDef> {
+    registry
+        .units
+        .iter()
+        .position(|unit| unit.key.as_str() == key)
+        .map(|index| Id::new(index as u32))
+        .unwrap_or_else(|| panic!("the baseline content declares {key}"))
+}
+
+/// Adds two element-level rules over every bus to `base`:
+///
+/// - `10`: warning while the deviation is above `Limit(VoltagePlus)`,
+/// - `11`: error while the deviation magnitude is above `Limit(VoltageMinus)`.
+///
+/// `Limit(VoltagePlus/Minus)` pops the rated voltage from the program stack, so
+/// the rule reads it as an argument. The fixture maps two bus parameters onto
+/// the rule inputs: `param.nominal_kv` (through `metric.fixture.rated_kv` /
+/// `metric.fixture.rated_v`, the second one in volts, the unit of
+/// `Thresholds.voltage`) is the rating, and `param.ampacity` is a controllable
+/// deviation magnitude in percent. Driving the rule from parameters rather than
+/// from a live voltage keeps every boundary case exact: the example grid has no
+/// stable operating point whose voltage sits on a band edge, and the rule
+/// layer is what this case is about.
+fn voltage_alarm_fixture(base: Fixture) -> Fixture {
+    let Fixture { mut registry, .. } = base;
+    let kv = unit_id(&registry, "unit.kv");
+    let pct = unit_id(&registry, "unit.pct");
+    let rated_kv = Id::new(registry.metrics.len() as u32);
+    registry.metrics.push(Metric {
+        key: ccineud_common::registry::Key::new("metric.fixture.rated_kv"),
+        name_key: L10nKey::new("metric.fixture.rated_kv"),
+        unit: kv,
+        decimals: 2,
+        source: MetricSource::Param { param: Id::new(0) },
+        display: false,
+    });
+    let reading = Id::new(registry.metrics.len() as u32);
+    registry.metrics.push(Metric {
+        key: ccineud_common::registry::Key::new("metric.fixture.reading"),
+        name_key: L10nKey::new("metric.fixture.reading"),
+        unit: pct,
+        decimals: 2,
+        source: MetricSource::Param { param: Id::new(1) },
+        display: false,
+    });
+    registry.programs.push(ExprProgram::new(vec![
+        Instr::Arg(0),
+        Instr::Push(1000.0),
+        Instr::Mul,
+    ]));
+    let program = Id::new((registry.programs.len() - 1) as u32);
+    let rated_v = Id::new(registry.metrics.len() as u32);
+    registry.metrics.push(Metric {
+        key: ccineud_common::registry::Key::new("metric.fixture.rated_v"),
+        name_key: L10nKey::new("metric.fixture.rated_v"),
+        unit: kv,
+        decimals: 0,
+        source: MetricSource::Derived {
+            program,
+            args: vec![rated_kv],
+        },
+        display: false,
+    });
+    let bus = registry.tag_id("bus").expect("the bus tag exists");
+    for def in &mut registry.element_defs {
+        if def.tags.contains(bus) {
+            def.metrics.push(rated_kv);
+            def.metrics.push(reading);
+            def.metrics.push(rated_v);
+        }
+    }
+    let mut tags = TagSet::new();
+    tags.insert(bus);
+    let filter = TagFilter {
+        all: tags,
+        ..TagFilter::default()
+    };
+    // The reading is a percentage; the table stores a fraction. Exactly at the
+    // boundary the strict comparison stays false.
+    push_voltage_rule(
+        &mut registry,
+        vec![
+            Instr::Arg(0),
+            Instr::Push(100.0),
+            Instr::Div,
+            Instr::Arg(1),
+            Instr::Limit(LimitKind::VoltagePlus),
+            Instr::Cmp(CmpOp::Gt),
+        ],
+        &[reading, rated_v],
+        &filter,
+        10,
+        AlarmLevel::Warning,
+        "alarm.voltage_high",
+    );
+    push_voltage_rule(
+        &mut registry,
+        vec![
+            Instr::Arg(0),
+            Instr::Push(100.0),
+            Instr::Div,
+            Instr::Neg,
+            Instr::Arg(1),
+            Instr::Limit(LimitKind::VoltageMinus),
+            Instr::Neg,
+            Instr::Cmp(CmpOp::Lt),
+        ],
+        &[reading, rated_v],
+        &filter,
+        11,
+        AlarmLevel::Error,
+        "alarm.voltage_low",
+    );
+    registry.content = registry.compute_content_hash();
+    Fixture {
+        name: "voltage-alarm",
+        registry,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_voltage_rule(
+    registry: &mut ccineud_common::registry::Registry,
+    instructions: Vec<Instr>,
+    args: &[Id<Metric>],
+    filter: &TagFilter,
+    code: u16,
+    level: AlarmLevel,
+    text_key: &str,
+) {
+    registry.programs.push(ExprProgram::new(instructions));
+    let program = Id::new((registry.programs.len() - 1) as u32);
+    registry.rules.alarms.push(AlarmRule {
+        code,
+        level,
+        subject: AlarmSubject::Element,
+        filter: filter.clone(),
+        program,
+        args: args.to_vec(),
+        group: None,
+        text_key: L10nKey::new(text_key),
+    });
+}
+
+/// The bus of the example grid with its parameters.
+fn bus_element(harness: &Harness, doc: DocId) -> (ObjId, ParamSet) {
+    let session = harness.session(doc);
+    for (handle, element) in session.world.model.elements() {
+        let matches = session
+            .registry
+            .element_def(element.def)
+            .map(|def| def.key.as_str() == "element.bus")
+            .unwrap_or(false);
+        if matches {
+            let obj = session
+                .world
+                .model
+                .element_id(handle)
+                .expect("a live element has an object id");
+            return (obj, element.params.clone());
+        }
+    }
+    panic!("the example grid has a bus");
+}
+
+/// The bus rating in kV and the deviation magnitude in percent.
+fn with_rating(params: &ParamSet, nominal_kv: f64, reading: f64) -> ParamSet {
+    let mut values = params.values.clone();
+    values[0] = ParamValue::Real(nominal_kv);
+    values[1] = ParamValue::Real(reading);
+    ParamSet::from_values(values)
+}
+
+/// The voltage alarm codes attached to one subject, sorted.
+fn voltage_alarm_codes(harness: &Harness, doc: DocId, subject: &Subject) -> Vec<u16> {
+    let mut codes: Vec<u16> = harness
+        .alarms(doc)
+        .values()
+        .filter(|alarm| (10..=11).contains(&alarm.code) && alarm.subjects.contains(subject))
+        .map(|alarm| alarm.code)
+        .collect();
+    codes.sort_unstable();
+    codes
+}
+
+fn apply_rating(harness: &mut Harness, doc: DocId, bus: ObjId, params: &ParamSet, kv: f64, reading: f64) {
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::SetParams {
+            obj: bus,
+            params: with_rating(params, kv, reading),
+        }],
+    );
+    assert!(ack.error.is_none(), "{kv} kV / {reading}%: {:?}", ack.error);
+    harness.tick_many(2, 0.1);
+}
+
+#[test]
+fn it_alarm_001_voltage_limits_follow_the_rated_voltage_band() {
+    let mut harness = Harness::new(voltage_alarm_fixture(Fixture::baseline()));
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    harness.tick_many(4, 0.1);
+    let (bus, params) = bus_element(&harness, doc);
+    let subject = Subject::Element(bus);
+
+    // (rating kV, deviation magnitude %, expected codes). The 0.4 kV band is
+    // +7% / -10%, the 10 kV band is +-7% and 35 kV and up is +-10%.
+    let cases = [
+        (0.4, 7.0, vec![]),
+        (0.4, 7.0001, vec![10]),
+        (0.4, 10.0, vec![10]),
+        (0.4, 10.0001, vec![10, 11]),
+        (0.4, 0.0, vec![]),
+        (10.0, 7.0, vec![]),
+        (10.0, 7.0001, vec![10, 11]),
+        (35.0, 8.0, vec![]),
+        (35.0, 10.0, vec![]),
+        (35.0, 10.0001, vec![10, 11]),
+    ];
+    for (nominal, reading, expected) in cases {
+        apply_rating(&mut harness, doc, bus, &params, nominal, reading);
+        assert_eq!(
+            voltage_alarm_codes(&harness, doc, &subject),
+            expected,
+            "a {nominal} kV rating read {reading}%"
+        );
+        // The level comes from the rule: 10 warns, 11 errors.
+        for alarm in harness
+            .alarms(doc)
+            .values()
+            .filter(|alarm| (10..=11).contains(&alarm.code))
+        {
+            let level = if alarm.code == 10 { 1 } else { 2 };
+            assert_eq!(alarm.level, level, "rule {} declares its level", alarm.code);
+            assert_eq!(alarm.subjects, vec![subject.clone()]);
+        }
+    }
+    harness.assert_invariants();
+}
+
+/// `preset.example` with a fixed reference frequency and a custom band.
+fn frequency_harness(band: (f64, f64)) -> (Harness, DocId) {
+    let mut registry = ccineud_common::content::build();
+    registry.rules.thresholds.frequency = band;
+    registry.content = registry.compute_content_hash();
+    let mut harness = Harness::new(Fixture {
+        name: "frequency-band",
+        registry,
+    });
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    // Keep `state.omega` at its reference value so the system frequency is
+    // exactly 50 Hz: the update interval is longer than the whole test.
+    harness
+        .session_mut(doc)
+        .set_solver_config(SolverConfigPatch {
+            omega_update_interval: Some(3_600.0),
+            ..SolverConfigPatch::default()
+        })
+        .expect("the omega update interval is runtime-tunable");
+    harness.tick_many(5, 0.1);
+    (harness, doc)
+}
+
+fn system_frequency(harness: &mut Harness, doc: DocId) -> f64 {
+    let table = harness.session(doc).scene_table().clone();
+    let sample = harness.session_mut(doc).sample_scene().expect("a sample");
+    let registry = harness.registry().clone();
+    table
+        .rows
+        .iter()
+        .zip(&sample.values)
+        .find(|(row, _)| {
+            matches!(row.subject, Subject::System)
+                && registry
+                    .metric(row.metric)
+                    .map(|metric| metric.key.as_str() == "metric.system.frequency")
+                    .unwrap_or(false)
+        })
+        .map(|(_, value)| f64::from(*value))
+        .expect("the world has a system frequency row")
+}
+
+#[test]
+fn it_alarm_002_frequency_alarms_use_the_threshold_band() {
+    // At exactly 50 Hz, a band pinned at 50 Hz is not violated on either side:
+    // both comparisons are strict.
+    let (mut harness, doc) = frequency_harness((50.0, 50.0));
+    assert_eq!(system_frequency(&mut harness, doc), 50.0);
+    assert!(harness.alarms(doc).is_empty(), "equal is not above or below");
+
+    // Inside a wider band nothing is raised either.
+    let (mut harness, doc) = frequency_harness((49.9, 50.1));
+    assert_eq!(system_frequency(&mut harness, doc), 50.0);
+    assert!(harness.alarms(doc).is_empty());
+
+    // Above the band: the high rule (code 2) raises a warning for the system.
+    let (mut harness, doc) = frequency_harness((49.9, 49.999));
+    assert_eq!(system_frequency(&mut harness, doc), 50.0);
+    let alarms: Vec<ccineud_common::proto::Alarm> =
+        harness.alarms(doc).values().cloned().collect();
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    let alarm = &alarms[0];
+    assert_eq!(alarm.code, 2);
+    assert_eq!(alarm.level, 1, "the rule declares a warning");
+    assert_eq!(alarm.subjects, vec![Subject::System]);
+    assert_eq!(alarm.params, vec![50.0], "the rule reports the reading");
+    let (id, since) = (alarm.id, alarm.since);
+
+    // A persisting condition keeps its identity and start time.
+    harness.tick_many(5, 0.1);
+    let again: Vec<ccineud_common::proto::Alarm> =
+        harness.alarms(doc).values().cloned().collect();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].id, id);
+    assert_eq!(again[0].since, since);
+
+    // Below the band: the low rule (code 1) raises a warning.
+    let (mut harness, doc) = frequency_harness((50.001, 51.0));
+    assert_eq!(system_frequency(&mut harness, doc), 50.0);
+    let alarms: Vec<ccineud_common::proto::Alarm> =
+        harness.alarms(doc).values().cloned().collect();
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    assert_eq!(alarms[0].code, 1);
+    assert_eq!(alarms[0].level, 1);
+    assert_eq!(alarms[0].subjects, vec![Subject::System]);
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_alarm_016_only_the_threshold_table_decides_the_result() {
+    // The same content, the same rating and the same reading; only the table
+    // differs. `baseline` allows +-7% on a 10 kV rating while
+    // `alternate_thresholds` allows +-2%.
+    let mut results = Vec::new();
+    for fixture in [Fixture::baseline(), Fixture::alternate_thresholds()] {
+        let mut harness = Harness::new(voltage_alarm_fixture(fixture));
+        harness.boot();
+        let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+        harness.tick_many(4, 0.1);
+        let (bus, params) = bus_element(&harness, doc);
+        apply_rating(&mut harness, doc, bus, &params, 10.0, 5.0);
+        results.push(voltage_alarm_codes(&harness, doc, &Subject::Element(bus)));
+        harness.assert_invariants();
+    }
+    assert!(
+        results[0].is_empty(),
+        "the baseline band allows +-7%: {:?}",
+        results[0]
+    );
+    assert_eq!(
+        results[1],
+        vec![10, 11],
+        "the alternate band only allows +-2%"
+    );
+}
+
+#[test]
+fn it_alarm_001_and_016_the_content_pack_declares_the_documented_thresholds() {
+    let registry = ccineud_common::content::build();
+    let thresholds = &registry.rules.thresholds;
+    let band = |kv: f64| {
+        thresholds
+            .band(kv * 1000.0)
+            .map(|band| (band.plus, band.minus))
+    };
+    assert_eq!(band(0.4), Some((0.07, 0.10)), "0.4 kV is +7% / -10%");
+    assert_eq!(band(10.0), Some((0.07, 0.07)), "10 kV is +-7%");
+    for kv in [35.0, 110.0, 220.0, 500.0] {
+        assert_eq!(band(kv), Some((0.10, 0.10)), "{kv} kV is +-10%");
+    }
+    assert_eq!(thresholds.frequency, (49.8, 50.2));
+    assert_eq!(thresholds.loading_warn, 0.8);
+    assert_eq!(thresholds.loading_error, 1.0);
+
+    // The frequency rules read the table; the numbers are not baked in.
+    let program = |code: u16| {
+        registry
+            .rules
+            .alarms
+            .iter()
+            .find(|rule| rule.code == code)
+            .and_then(|rule| registry.program(rule.program))
+            .map(|program| program.instrs.clone())
+            .unwrap_or_else(|| panic!("the content pack declares rule {code}"))
+    };
+    for (code, limit) in [
+        (1, LimitKind::FrequencyLow),
+        (2, LimitKind::FrequencyHigh),
+    ] {
+        let instructions = program(code);
+        assert!(
+            instructions.contains(&Instr::Limit(limit)),
+            "rule {code} reads the threshold table: {instructions:?}"
+        );
+        assert!(
+            instructions
+                .iter()
+                .all(|instruction| !matches!(instruction, Instr::Push(value) if *value == 49.8 || *value == 50.2)),
+            "rule {code} hardcodes a frequency limit: {instructions:?}"
+        );
+    }
 }

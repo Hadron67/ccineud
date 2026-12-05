@@ -77,13 +77,29 @@ impl Fixture {
     }
 
     /// `baseline` with different voltage/frequency/loading thresholds.
+    ///
+    /// The voltage table keeps one narrow band and adds bands over the ordinary
+    /// nominal ranges, so a world built from the baseline content still finds a
+    /// band for every valid nominal while the limits differ from `baseline`.
     pub fn alternate_thresholds() -> Fixture {
         let mut registry = ccineud_common::content::build();
-        registry.rules.thresholds.voltage = vec![VoltageLimit {
-            nominal: (100.0, 300.0),
-            plus: 0.02,
-            minus: 0.02,
-        }];
+        registry.rules.thresholds.voltage = vec![
+            VoltageLimit {
+                nominal: (100.0, 300.0),
+                plus: 0.02,
+                minus: 0.02,
+            },
+            VoltageLimit {
+                nominal: (1000.0, 10000.0),
+                plus: 0.02,
+                minus: 0.02,
+            },
+            VoltageLimit {
+                nominal: (10000.0, 1.0e9),
+                plus: 0.02,
+                minus: 0.02,
+            },
+        ];
         registry.rules.thresholds.frequency = (49.0, 51.0);
         registry.rules.thresholds.loading_warn = 0.5;
         registry.rules.thresholds.loading_error = 0.9;
