@@ -4,6 +4,35 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 25 轮）：完整 tick 计时（`IT-PERF-001` 的第二个观测项）
+
+### 测量
+
+- `Harness::tick_dt_cost(dt)`：只计时 `headless.tick(&mut game)` 这一段（入站帧解码 + `MainHandler::step` + 出站帧编码），不含检查用 `Peer` 的镜像更新与 `Trace` 记录，因此是文档「单 tick ≤ 8 ms」所指的主侧成本。
+- `IT-PERF-001` 在直连 600 步之后加第二阶段：`resync` 重建对端镜像，再以 **speed 1 + `dt = 0.1`** 跑 `tick_steps` 个完整 tick（release 600、debug 60），记录 p50/p99 并写入基线（`tick_steps`、`tick_p50_ms`、`tick_p99_ms`）。
+- release 实测（本机）：直连步 p50 19.0 ms、p99 80.4 ms；**完整 tick p50 65–68 ms、p99 89–95 ms**。完整 tick 比单步多出的部分主要来自每 tick 的告警/目标刷新（当前世界 3002 个元件、6000 个注入源）与 10 Hz 的快照/表消息；`Table` 只在版本变化时发送，`Snapshot` 每 10 tick 一次。
+- 基线重录：`tests/perf/it_perf_001_release.txt` 增加 3 个字段。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿（439 passed、0 failed、17 ignored）。
+- `sh scripts/ci.sh test-release`：12 条探针全部通过（release，63.5 s，`IT-PERF-001` 因多测 600 个 tick 而变长）。
+- clippy `-D warnings` 通过。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **完整 tick 只计时主侧**：检查用 Peer 的解码与 Trace 记录不计入；真实渲染端的成本与 Peer 同量级，需要时另行测量。
+2. **`dt = 0.1` + speed 1 = 每 tick 恰好一个仿真步**：这样 tick 耗时与直连步的 `advance(0.1)` 可直接对照；高流速下每 tick 会跑多步，不在本观测项里。
+3. **`IT-PERF-001` 现在有两个观测项**（直连步、完整 tick），都只打印差值、不失败；文档把单 tick 目标定为观测项，因此 65 ms 的数字只作为基线记录。
+4. **完整 tick 的耗时远高于单步**：单步只含核心求解与注入刷新，完整 tick 还含告警/目标规则在全模型上的求值与消息编码；这是目前规模世界的主要开销来源，后续优化应从这里入手（例如按 tick 分摊告警刷新）。
+5. **debug 下的 tick 阶段只跑 60 个 tick**：与直连阶段相同，避免 debug 探针时间翻倍。
+
+### 下一步（建议顺序）
+
+1. **告警/目标刷新的分摊**：完整 tick 的 p50 是单步的 3.4 倍，主要花在全模型规则求值；可把 10 Hz 的全量刷新改为按 tick 轮转（类似注入刷新的预算/窗口）。
+2. **`IT-REG-016/020/022`**：几何与表达式的参考实现、跨注册表的计划缓存刷新入口。
+3. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 24 轮）：规模夹具的低功率负荷
 
 ### 夹具

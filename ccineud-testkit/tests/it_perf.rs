@@ -334,6 +334,35 @@ fn it_perf_001_scale_world_builds_and_runs() {
         "IT-PERF-001: build={build:?} steps={steps} step p50={p50:.3} ms p99={p99:.3} ms total={total:.3} s"
     );
 
+    // The direct phase is self-consistent before the protocol phase moves time
+    // on: every step ran, the values are finite and the clock matches the step
+    // count.
+    let sample = harness.sim(doc).sample().expect("a scene sample");
+    assert!(sample.values.iter().all(|value| value.is_finite()));
+    assert!(
+        (harness.session(doc).world.run.sim_time - steps as f64 * 0.1).abs() < 1e-6,
+        "simulation time diverged: {}",
+        harness.session(doc).world.run.sim_time
+    );
+
+    // Second observation: the full protocol tick (frame decoding + the handler
+    // + outbound encoding). The direct path above never touches the codec, so
+    // the document's "single tick" target needs this measurement too.
+    harness.resync(doc);
+    let tick_steps = if cfg!(debug_assertions) { 60 } else { 600 };
+    let mut tick_ms = Vec::with_capacity(tick_steps);
+    for _ in 0..tick_steps {
+        // Speed 1 with a 0.1 s delta runs exactly one simulation step per tick.
+        tick_ms.push(harness.tick_dt_cost(0.1).as_secs_f64() * 1_000.0);
+    }
+    let mut tick_sorted = tick_ms.clone();
+    tick_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let tick_p50 = tick_sorted[tick_sorted.len() / 2];
+    let tick_p99 = tick_sorted[(tick_sorted.len() * 99 / 100).min(tick_sorted.len() - 1)];
+    println!(
+        "IT-PERF-001: protocol ticks={tick_steps} tick p50={tick_p50:.3} ms p99={tick_p99:.3} ms"
+    );
+
     // The numbers are recorded on the reference machine and compared against
     // `tests/perf/it_perf_001_<profile>.txt`; a regression only warns.
     let mut baseline = ccineud_testkit::Baseline::new();
@@ -345,6 +374,9 @@ fn it_perf_001_scale_world_builds_and_runs() {
     baseline.set("step_p50_ms", p50);
     baseline.set("step_p99_ms", p99);
     baseline.set("total_s", total);
+    baseline.set("tick_steps", tick_steps as f64);
+    baseline.set("tick_p50_ms", tick_p50);
+    baseline.set("tick_p99_ms", tick_p99);
     if ccineud_testkit::perf::update_requested() {
         let path = ccineud_testkit::perf::save("it_perf_001", &baseline);
         println!("IT-PERF-001: baseline written to {}", path.display());
@@ -352,13 +384,6 @@ fn it_perf_001_scale_world_builds_and_runs() {
         ccineud_testkit::perf::report("it_perf_001", &baseline, 1.5);
     }
 
-    let sample = harness.sim(doc).sample().expect("a scene sample");
-    assert!(sample.values.iter().all(|value| value.is_finite()));
-    assert!(
-        (harness.session(doc).world.run.sim_time - steps as f64 * 0.1).abs() < 1e-6,
-        "simulation time diverged: {}",
-        harness.session(doc).world.run.sim_time
-    );
     harness.assert_invariants();
 }
 

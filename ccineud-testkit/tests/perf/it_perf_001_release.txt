@@ -1,9 +1,12 @@
 # IT-PERF baseline, profile release, recorded with UPDATE_GOLDEN=1
-build_s 3.125472375
+build_s 3.16148225
 elements 3002
 loads 2000
 lines 11002
 steps 600
-step_p50_ms 17.639
-step_p99_ms 89.3175
-total_s 19.702545300999972
+step_p50_ms 19.210917000000002
+step_p99_ms 84.164708
+total_s 19.970913212999978
+tick_steps 600
+tick_p50_ms 65.00679099999999
+tick_p99_ms 89.978209

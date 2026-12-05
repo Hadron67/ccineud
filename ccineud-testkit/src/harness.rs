@@ -218,6 +218,19 @@ impl Harness {
 
     /// One tick with an explicit delta.
     pub fn tick_dt(&mut self, dt: f64) {
+        self.tick_dt_cost(dt);
+    }
+
+    /// One tick with an explicit delta, returning the main-side cost.
+    ///
+    /// The measured span is the headless tick: frame decoding, the handler and
+    /// outbound encoding. The checking peer's own work is not part of it, so the
+    /// number is the `MainHandler::step` cost the architecture document targets.
+    pub fn tick_dt_cost(&mut self, dt: f64) -> std::time::Duration {
+        self.tick_dt_impl(dt)
+    }
+
+    fn tick_dt_impl(&mut self, dt: f64) -> std::time::Duration {
         if self.exited {
             panic!("tick after the loop exited");
         }
@@ -234,7 +247,9 @@ impl Harness {
         self.headless
             .set_clock(self.clock.wall, dt as f32);
         let trace_start = self.peer.messages().len();
+        let started = std::time::Instant::now();
         let flow = self.headless.tick(&mut self.game);
+        let cost = started.elapsed();
         if flow == Flow::Exit {
             self.peer.mark_quit();
             self.exited = true;
@@ -251,6 +266,7 @@ impl Harness {
         }
         self.peer.assert_no_errors();
         self.clock.tick += 1;
+        cost
     }
 
     /// Runs `ticks` ticks with an explicit wall-clock delta each.
