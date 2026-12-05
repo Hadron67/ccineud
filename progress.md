@@ -4,6 +4,61 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 16 轮）：请求号校验、跨文档编号与规模探针
+
+### 请求号校验（`IT-ROBUST-005`）
+
+- `Game` 新增 `last_req`：`FileCmd`/`Cmd`/`Ops` 三类带回执的消息共用一个高水位（与 testkit 的 `Harness.req` 一致）。重复、乱序、`req = 0` 一律以 `BadRequest` 拒绝：`Cmd`/`Ops` 回 `Ack{cmd_index: 0}`，`FileCmd` 回 `FileResult{Err(BadRequest)}`；被拒的批不进入模型，也不串到别的请求。
+- 回绕用 32 位序号差判断（`diff = req.wrapping_sub(last)`，`0 < diff < 2^31` 才算更新）：`u32::MAX` 之后接受 1、拒绝 0，回绕前的编号再次出现会被判为旧号。允许前向跳号，因为 `TerrainRequest`/`RequestHistory` 也消耗渲染侧的同一个计数器而且没有回执。
+- `Boot` 阶段不做请求号校验（保持原有的 `NotReady`），`Fatal` 之后整体忽略；校验只覆盖带回执的三类消息。
+- 新增测试钩子：`Game::set_last_request`（`testkit` feature）与 `Harness::peek_request`/`last_request`/`set_last_request`。
+- 新用例：`it_robust_005_duplicate_requests_are_rejected`、`it_robust_005_out_of_order_requests_are_rejected`、`it_robust_005_request_numbers_wrap_to_one`；`ccineud-main/tests/runtime.rs` 另有一条协议层负例。
+
+### 跨文档 `ObjId` 修正（`IT-FILE-017`）
+
+- 缺陷：`Game.ids` 以前只在加载完成与 `LoadingJob` 各阶段同步，编辑产生的编号不回写；「在 A 文档编辑 → 新建 B」会让 B 从旧高水位发号，与 A 的新对象重号；切回旧文档继续编辑也会复用别的高水位。
+- 修正：每个命令批之前把会话 `model.next_obj` 抬到 `Game.ids`，批之后把 `Game.ids` 抬到 `model.next_obj`；`Harness::sim` 在交出直连路径前做同样的抬升，`Sim` 与协议路径语义一致。
+- 语义变化：打开文件后的重新发号总是从当前全局高水位开始，旧 `ObjId` 必然失效（符合 `IT-SAVE-013`）。`it_reg_004_minimal_fixture_survives_save_and_reopen` 原先依赖「编号恰好复用」，已改为断言重新发号在旧编号之后。
+- 新用例 `it_file_017_object_ids_are_process_wide_across_documents`：A 放置、B 放置、切回 A 再放置，编号严格递增且各自文档可解析。
+
+### 确定性（`IT-DET-003`）
+
+- `it_det_003_resuming_a_saved_world_matches_the_live_run`：`SetSpeed{0}` 冻结墙钟推进后，先 `Sim::advance(1.0)` 再另存；一条路径原地再推进 300 步，另一条路径关闭 → 重新打开 → 推进 300 步；两侧 `SceneSample.values` 逐位（`f32::to_bits`）相同。未比较 `table_version`：打开后表版本从头开始，不是同一量。
+
+### 规模探针（`IT-PERF`，全部 `#[ignore]`）
+
+- `IT-PERF-005`：`Sim` 直连路径 10 000 次「放置 → 删除」，占用槽位回到基线、模型 `next_obj` 前进；竞技场空洞不回收（debug 下约 1.4 s）。
+- `IT-PERF-009`：`stress` 夹具 8 个 128 端口元件，逐个断言端口数未被容量常量截断，给 30 s 的宽松上限只防二次方。
+- `IT-PERF-010`：单 tick 灌 10 000 条 `DocUi` + 末尾一条 `Cmd`，末尾批仍被应答、最后一条 blob 生效；再跑 12 tick 断言仿真未被阻塞。
+- `IT-PERF-011`：一次 `TerrainRequest` 请求 1000 块，每 tick 恰好 2 块的预算、600 tick 内全部送达、缓存保留，且仿真按墙钟继续（≥ 0.9 倍）。
+- 7 条 `it_perf` 探针（含既有 3 条）在 debug 下合计约 1.3 s，全部通过。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：428 passed、0 failed、12 ignored。
+- `ccineud-testkit`：it_alarm 6、it_asm 10、it_bind 6、it_boundary 4、it_det 4、it_file 9、it_map 4、it_ops 3、it_perf 7（ignored）、it_random 6（另 1 ignored）、it_registry 21、it_robust 10、it_save 9、it_scenario 3、it_scene 8。
+- `ccineud-main`：14 + 16 + 13。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告；`cargo build -p ccineud-main --target wasm32-unknown-unknown` 通过；clippy 只剩本轮之前就存在的警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **请求号高水位是三个消息类共用的**：main 文档只写「`Cmd` 与 `Ops` 共用一个计数器」，实现把 `FileCmd` 也算进同一序列（testkit 本来就这样发）。若渲染侧实际用独立计数器，需要改为按消息类各存一个高水位。
+2. **允许前向跳号**：`TerrainRequest` 可被丢弃、`RequestHistory` 没有请求号，严格的 `last + 1` 会把普通用例误判成乱序。校验只保证「不重复、不倒退、回绕正确」。
+3. **回绕判定用序号差而非 `req > last`**：这样 `u32::MAX → 1` 与回绕前的旧号都判定正确，代价是「一次跳超过 2^31」会被当成旧号（现实中不可能出现）。
+4. **`Boot` 与 `Fatal` 不校验请求号**：保持 `Ready` 之前一律 `NotReady` 的既有契约；`Fatal` 之后本来就丢弃全部输入。
+5. **`Game.ids` 与 `model.next_obj` 双向同步**：批前抬会话、批后抬全局。这会让存档里的 `next_obj` 在恢复后继续上升，`to_bytes` 字节因此可能与非 testkit 构建的旧档不同；跨档比较仍按 `INV-SAVE-01` 的同状态往返。
+6. **`IT-PERF-009` 不做时间门禁**：只给防二次方的宽上限，且用 8 个而不是 28 个实例控制 debug 耗时。
+7. **`IT-PERF-010` 观察不到「按预算顺延」**：main 现在是每 tick 从 `ctx.messages` 全量取消息、没有自己的积压队列，所以用例只能断言「无丢失/无乱序/不阻塞」。
+8. **`IT-PERF-005` 的空洞不回收**：只断言占用槽位回基线；槽位复用靠竞技场空闲表，不靠 `compact`（`compact` 只重写 core 句柄）。
+9. **`IT-DET-003` 比较的是显示表值而不是 `Snapshot` 消息**：`Snapshot` 只在激活文档按墙钟 10 Hz 发送，`Sim` 直连路径更可控；两者的数值来源是同一条 `sample_scene`。
+
+### 下一步（建议顺序）
+
+1. **`IT-PERF` 剩余**：`IT-PERF-001`（`scale(3000, 2000)` 建世界 + 60 s）、`IT-PERF-003`（50 000 行表与快照分配）、`IT-PERF-004`（数 MB 存档往返）、`IT-PERF-007`（2000 脏负荷 × 256 次/tick 刷新顺序）、`IT-PERF-008`（`compact` 触发条件单独用例）。
+2. **`IT-DET-011`**：录制/回放（`ReplayFile`）与「重放后轨迹与文件字节相同」。
+3. **校验收尾**：符号图元/颜色、`SceneOp` 局部引用、非有限字面量；随后把 clippy 收紧为 `-D warnings`。
+4. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器、`IT-REG-014/016/020/022`。
+
 ## 本轮完成（第 15 轮）：IT-RAND 补强与协议健壮性
 
 ### 随机序列

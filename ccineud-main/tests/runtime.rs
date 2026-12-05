@@ -691,3 +691,75 @@ fn runtime_operations_write_states_without_undo_entries() {
     )));
     assert_eq!(fixture.game.session(doc).expect("session").world.run.speed, 1);
 }
+
+#[test]
+fn duplicate_and_out_of_order_request_numbers_are_rejected() {
+    let mut fixture = Fixture::new();
+    fixture.boot();
+    let doc = new_document(&mut fixture, 70, "preset.empty");
+    let registry = fixture.game.registry().expect("registry").clone();
+    let bus = def_of(&registry, "element.bus");
+    let op = place_op(
+        &registry,
+        bus,
+        ccineud_common::registry::TileRect::new(200, 200, 8, 2),
+        Some((ccineud_common::registry::DiagramPos::new(0, 0), 0)),
+    );
+
+    // One accepted request.
+    fixture.send(RenderMsg::Cmd {
+        doc,
+        req: 71,
+        ops: vec![op.clone()],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { req: 71, error: None, .. }
+    )));
+    let version = fixture
+        .game
+        .session(doc)
+        .expect("session")
+        .world
+        .model
+        .version;
+
+    // The same number again is rejected and never reaches the model.
+    fixture.send(RenderMsg::Cmd {
+        doc,
+        req: 71,
+        ops: vec![op.clone()],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { req: 71, error: Some(error), .. } if error.code == proto::ErrorCode::BAD_REQUEST
+    )));
+    assert_eq!(
+        fixture
+            .game
+            .session(doc)
+            .expect("session")
+            .world
+            .model
+            .version,
+        version,
+        "a duplicate request number changed the model"
+    );
+
+    // A number from the past is out of order.
+    fixture.send(RenderMsg::Cmd {
+        doc,
+        req: 70,
+        ops: vec![op],
+    });
+    fixture.tick();
+    let messages = fixture.take();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        MainMsg::Ack { req: 70, error: Some(error), .. } if error.code == proto::ErrorCode::BAD_REQUEST
+    )));
+}

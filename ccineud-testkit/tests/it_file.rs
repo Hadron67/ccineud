@@ -324,3 +324,71 @@ fn it_file_020_a_failed_autosave_only_logs_and_keeps_dirty() {
     assert!(!dirty(&harness, doc));
     assert_ne!(harness.file_bytes(file).expect("bytes"), before);
 }
+
+fn place_bus(
+    harness: &mut Harness,
+    doc: ccineud_common::proto::DocId,
+    map: ccineud_common::registry::TileRect,
+) -> ObjId {
+    let registry = harness.registry().clone();
+    let def = *registry
+        .by_key
+        .get(&Key::new("element.bus"))
+        .expect("element.bus");
+    let preset = registry
+        .element_def(def)
+        .expect("definition")
+        .presets
+        .first()
+        .expect("preset")
+        .clone();
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::Place {
+            def,
+            preset: 0,
+            diagram: Some((ccineud_common::registry::DiagramPos::new(0, 0), 0)),
+            map: (map, 0),
+            dims: preset.dims,
+            params: preset.params,
+            states: preset.states,
+            group: None,
+            name: String::new(),
+        }],
+    );
+    assert!(ack.error.is_none(), "the placement failed: {:?}", ack.error);
+    ack.created
+        .iter()
+        .find(|created| created.kind == ObjKind::Element)
+        .map(|created| created.obj)
+        .expect("the placement created an element")
+}
+
+#[test]
+fn it_file_017_object_ids_are_process_wide_across_documents() {
+    let mut harness = harness();
+    let a = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    let first = place_bus(&mut harness, a, ccineud_common::registry::TileRect::new(100, 100, 8, 2));
+
+    // Editing `A` advances its own counter; the next document must continue
+    // above every id handed out so far.
+    let b = harness.new_file(&NewFileSpec::preset("preset.empty"));
+    let second = place_bus(&mut harness, b, ccineud_common::registry::TileRect::new(100, 100, 8, 2));
+    assert_ne!(first, second, "two documents reused one ObjId");
+    assert!(second.0 > first.0, "the second document did not continue the sequence");
+
+    // Switching back keeps the sequence monotonic and never reuses an id.
+    harness.activate(a);
+    let third = place_bus(&mut harness, a, ccineud_common::registry::TileRect::new(200, 100, 8, 2));
+    assert!(third.0 > second.0, "a reopened focus rewound the id sequence");
+
+    // Every object resolves in its own document only.
+    for (doc, obj) in [(a, first), (b, second), (a, third)] {
+        assert!(
+            harness.session(doc).world.model.obj(obj).is_some(),
+            "{obj:?} does not resolve in {doc:?}"
+        );
+    }
+    assert!(harness.session(b).world.model.obj(first).is_none());
+    harness.assert_invariants();
+}

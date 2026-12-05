@@ -1008,6 +1008,14 @@ impl Game {
         Ok(())
     }
 
+    /// Sets the last accepted renderer request number (wrap-around tests).
+    ///
+    /// The real counter needs billions of requests to reach the wrap, so tests
+    /// start from a chosen high-water mark instead.
+    pub fn set_last_request(&mut self, req: u32) {
+        self.set_request_high_water(req);
+    }
+
     /// Re-validates the loaded registry (used by content-extension tests).
     pub fn registry_validation(&self) -> Vec<crate::error::ContentErrorItem> {
         match self.registry() {

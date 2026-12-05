@@ -100,8 +100,18 @@ fn it_reg_004_minimal_fixture_survives_save_and_reopen() {
     harness.close_doc(doc, false).expect("close");
     let reopened = harness.open_file(file).expect("open");
     harness.assert_invariants();
+    // Opening renumbers objects from the process-wide high-water mark, so the
+    // saved ids are not reused; the world itself must be complete.
     let model = &harness.session(reopened).world.model;
-    assert!(model.obj(a).is_some());
+    assert_eq!(model.counts().0, 1, "the reopened world lost its element");
+    assert!(model.obj(a).is_none(), "opening reused a saved ObjId");
+    let new_obj = harness
+        .objects(reopened)
+        .into_iter()
+        .find(|(_, kind)| *kind == ccineud_common::proto::ObjKind::Element)
+        .map(|(obj, _)| obj)
+        .expect("the reopened world has an element");
+    assert!(new_obj.0 > a.0);
 }
 
 #[test]

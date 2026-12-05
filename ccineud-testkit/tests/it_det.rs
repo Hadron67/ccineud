@@ -6,7 +6,7 @@
 //! hundred small edits, then asserts the normalised trace replays identically
 //! in the same instance and in a second instance with a different `ObjId` base.
 
-use ccineud_common::proto::{CmdOp, DocId, ObjId};
+use ccineud_common::proto::{CmdOp, DocId, ObjId, RuntimeOp};
 use ccineud_common::registry::{DiagramPos, ParamSet, ParamValue, StateValue, TileRect};
 use ccineud_testkit::{assert_golden, Fixture, Harness, NewFileSpec, Scenario};
 
@@ -153,4 +153,55 @@ fn it_det_004_same_model_reassembles_identically() {
     let second = harness.sim(world.doc).rebuild_and_compare();
     assert!(second.equal);
     assert_eq!(first, second);
+}
+
+/// The snapshot values of a document, sampled from the shared scene path.
+fn sample_values(harness: &mut Harness, doc: DocId) -> Vec<f32> {
+    harness
+        .sim(doc)
+        .sample()
+        .map(|sample| sample.values)
+        .expect("the document samples a scene")
+}
+
+#[test]
+fn it_det_003_resuming_a_saved_world_matches_the_live_run() {
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let world = build_world(&mut harness);
+    // Freeze wall-driven stepping so both paths run the same explicit steps.
+    let ack = harness.ops(world.doc, &[RuntimeOp::SetSpeed { speed: 0 }]);
+    assert!(ack.error.is_none());
+
+    {
+        let mut sim = harness.sim(world.doc);
+        assert_eq!(sim.advance(1.0).steps, 10);
+    }
+    let checkpoint = harness.save_as(world.doc, "det-003").expect("checkpoint save");
+
+    // Continue in place for 300 steps, then take the reference snapshot.
+    {
+        let mut sim = harness.sim(world.doc);
+        assert_eq!(sim.advance(30.0).steps, 300);
+    }
+    let live = sample_values(&mut harness, world.doc);
+
+    // The same 300 steps from the saved checkpoint must give identical values.
+    harness.close_doc(world.doc, false).expect("discard close");
+    let resumed_doc = harness.open_file(checkpoint).expect("reopen the checkpoint");
+    {
+        let mut sim = harness.sim(resumed_doc);
+        assert_eq!(sim.advance(30.0).steps, 300);
+    }
+    let resumed = sample_values(&mut harness, resumed_doc);
+
+    assert_eq!(live.len(), resumed.len(), "the table sizes differ");
+    for (index, (live, resumed)) in live.iter().zip(&resumed).enumerate() {
+        assert_eq!(
+            live.to_bits(),
+            resumed.to_bits(),
+            "row {index} differs between the live run and the resumed run: {live} vs {resumed}"
+        );
+    }
+    harness.assert_invariants();
 }

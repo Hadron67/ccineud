@@ -3,10 +3,10 @@
 //! These cases only require "reject cleanly, never panic, never corrupt"; they
 //! do not assert performance budgets.
 
-use ccineud_common::proto::{CmdOp, FileOp, RenderMsg};
+use ccineud_common::proto::{CmdOp, DocId, FileOp, RenderMsg};
 use ccineud_common::registry::{DiagramPos, ParamSet, ParamValue, TileRect};
 use ccineud_common::proto::ErrorCode;
-use ccineud_testkit::{Fixture, Harness, NewFileSpec, Scenario};
+use ccineud_testkit::{AckView, Fixture, Harness, NewFileSpec, Scenario};
 use ccineud_util::Id;
 
 fn minimal_element_rect() -> TileRect {
@@ -283,4 +283,138 @@ fn it_robust_009_error_codes_have_text_keys() {
     );
     let code = ack.error.expect("the removal must fail").code;
     assert!(code.text_key().starts_with("err."));
+}
+
+// ---------------------------------------------------------------------------
+// IT-ROBUST-005: request numbers are monotonic and wrap from `u32::MAX` to 1
+// ---------------------------------------------------------------------------
+
+fn push_cmd_with_req(harness: &mut Harness, doc: DocId, req: u32, ops: Vec<CmdOp>) -> AckView {
+    harness.push_render(&RenderMsg::Cmd { doc, req, ops });
+    harness.tick();
+    harness
+        .peer_mut()
+        .take_ack(doc, req)
+        .unwrap_or_else(|| panic!("request {req} was not acknowledged"))
+}
+
+fn no_op_group() -> CmdOp {
+    CmdOp::SetGroup {
+        members: Vec::new(),
+        group: None,
+    }
+}
+
+#[test]
+fn it_robust_005_duplicate_requests_are_rejected() {
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
+    let element = {
+        let mut scenario = Scenario::new(&mut harness, doc);
+        let element = scenario.element(
+            "element.minimal",
+            minimal_element_rect(),
+            (DiagramPos::new(0, 0), 0),
+        );
+        drop(scenario);
+        element
+    };
+
+    // The first use of a request number is applied.
+    let req = harness.peek_request();
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::Rename {
+            obj: element,
+            name: "first".to_owned(),
+        }],
+    );
+    assert!(ack.error.is_none(), "the first batch failed: {:?}", ack.error);
+    assert_eq!(harness.last_request(), req);
+    let version = harness.session(doc).world.model.version;
+
+    // The same number again with a different payload is rejected before it is
+    // applied: the model version does not move.
+    let ack = push_cmd_with_req(
+        &mut harness,
+        doc,
+        req,
+        vec![CmdOp::Rename {
+            obj: element,
+            name: "second".to_owned(),
+        }],
+    );
+    assert_eq!(
+        ack.error.map(|error| error.code),
+        Some(ErrorCode::BAD_REQUEST),
+        "a duplicate request number was applied"
+    );
+    assert_eq!(harness.session(doc).world.model.version, version);
+
+    // File commands share the counter and are rejected the same way.
+    let file_req = harness.peek_request();
+    let files = harness.list_files(None);
+    assert!(files.is_empty());
+    harness.push_render(&RenderMsg::FileCmd {
+        req: file_req,
+        op: FileOp::ListFiles { kind: None },
+    });
+    harness.tick();
+    assert_eq!(
+        harness.peer_mut().take_file_result(file_req),
+        Some(Err(ErrorCode::BAD_REQUEST)),
+        "a duplicate file request number was answered"
+    );
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_robust_005_out_of_order_requests_are_rejected() {
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
+    let newer = harness.last_request() + 10;
+
+    // Gaps are legal: requests without a receipt (`TerrainRequest`,
+    // `RequestHistory`) consume the same counter.
+    let ack = push_cmd_with_req(&mut harness, doc, newer, vec![no_op_group()]);
+    assert!(ack.error.is_none(), "a forward gap was rejected: {:?}", ack.error);
+
+    // A never-used number behind the high-water mark is still out of order.
+    let ack = push_cmd_with_req(&mut harness, doc, newer - 3, vec![no_op_group()]);
+    assert_eq!(
+        ack.error.map(|error| error.code),
+        Some(ErrorCode::BAD_REQUEST),
+        "an older request number was applied"
+    );
+    harness.assert_invariants();
+}
+
+#[test]
+fn it_robust_005_request_numbers_wrap_to_one() {
+    let mut harness = Harness::new(Fixture::minimal());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
+    harness.set_last_request(u32::MAX);
+    assert_eq!(harness.peek_request(), 1, "the counter must wrap to 1");
+
+    // 0 is never a request number, before or after the wrap.
+    let ack = push_cmd_with_req(&mut harness, doc, 0, vec![no_op_group()]);
+    assert_eq!(ack.error.map(|error| error.code), Some(ErrorCode::BAD_REQUEST));
+
+    // The wrapped number is accepted, then not reused.
+    let ack = harness.cmd(doc, &[no_op_group()]);
+    assert!(ack.error.is_none(), "the wrapped number was rejected: {:?}", ack.error);
+    let ack = push_cmd_with_req(&mut harness, doc, 1, vec![no_op_group()]);
+    assert_eq!(ack.error.map(|error| error.code), Some(ErrorCode::BAD_REQUEST));
+
+    // Pre-wrap numbers are behind the high-water mark again.
+    let ack = push_cmd_with_req(&mut harness, doc, u32::MAX, vec![no_op_group()]);
+    assert_eq!(ack.error.map(|error| error.code), Some(ErrorCode::BAD_REQUEST));
+
+    // The sequence continues from 2.
+    let ack = harness.cmd(doc, &[no_op_group()]);
+    assert!(ack.error.is_none(), "the sequence did not continue: {:?}", ack.error);
+    harness.assert_invariants();
 }

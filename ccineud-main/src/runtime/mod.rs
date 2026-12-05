@@ -241,6 +241,9 @@ pub struct Game {
     settings_dirty: bool,
     files_dirty: bool,
     next_seq: u32,
+    /// Last accepted renderer request number (`FileCmd`/`Cmd`/`Ops` share one
+    /// counter); 0 means no request was accepted yet.
+    last_req: u32,
     outbox: Vec<MainMsg>,
     want_exit: bool,
     last_snapshot: f64,
@@ -312,6 +315,7 @@ impl Game {
             settings_dirty: false,
             files_dirty: false,
             next_seq: 0,
+            last_req: 0,
             outbox: Vec::new(),
             want_exit: false,
             last_snapshot: f64::NEG_INFINITY,
@@ -381,6 +385,12 @@ impl Game {
     #[cfg(feature = "testkit")]
     pub(crate) fn set_id_high_water(&mut self, base: u64) {
         self.ids = base;
+    }
+
+    /// Sets the last accepted renderer request number (test-only hook).
+    #[cfg(feature = "testkit")]
+    pub(crate) fn set_request_high_water(&mut self, req: u32) {
+        self.last_req = req;
     }
 
     /// The session of a loaded document.
@@ -877,9 +887,27 @@ impl Game {
                 self.settings.ui_blob = blob;
                 self.settings_dirty = true;
             }
-            RenderMsg::FileCmd { req, op } => self.on_file_cmd(req, op),
-            RenderMsg::Cmd { doc, req, ops } => self.on_cmd(doc, req, &ops),
-            RenderMsg::Ops { doc, req, ops } => self.on_ops(doc, req, &ops),
+            RenderMsg::FileCmd { req, op } => {
+                if self.accept_request(req) {
+                    self.on_file_cmd(req, op);
+                } else {
+                    self.send_file_result(req, op, None, None, Err(ErrorCode::BAD_REQUEST));
+                }
+            }
+            RenderMsg::Cmd { doc, req, ops } => {
+                if self.accept_request(req) {
+                    self.on_cmd(doc, req, &ops);
+                } else {
+                    self.on_ack_failure(doc, req, ErrorCode::BAD_REQUEST);
+                }
+            }
+            RenderMsg::Ops { doc, req, ops } => {
+                if self.accept_request(req) {
+                    self.on_ops(doc, req, &ops);
+                } else {
+                    self.on_ack_failure(doc, req, ErrorCode::BAD_REQUEST);
+                }
+            }
             RenderMsg::DocUi { doc, blob } => {
                 if let Some(document) = self.workspace.get_mut(doc) {
                     if let Some(session) = document.body.session_mut() {
@@ -912,6 +940,38 @@ impl Game {
             }
             RenderMsg::RequestResync { doc, .. } => self.on_resync(doc),
         }
+    }
+
+    /// Checks one renderer request number.
+    ///
+    /// The renderer's request numbers are monotonic and never reused; `FileCmd`,
+    /// `Cmd` and `Ops` share the counter, which wraps from `u32::MAX` to 1 and
+    /// never to 0. Duplicate or out-of-order numbers are rejected with
+    /// `BadRequest` instead of being ignored, so a confused renderer can never
+    /// get one request answered twice or have a stale batch applied. Gaps are
+    /// legal because messages without a receipt (`TerrainRequest`,
+    /// `RequestHistory`) consume the same counter and may be dropped.
+    fn accept_request(&mut self, req: u32) -> bool {
+        if !matches!(self.mode, AppMode::Workspace) {
+            // The handshake paths answer `NotReady` themselves; nothing is
+            // recorded before the workspace exists.
+            return true;
+        }
+        if req == 0 {
+            return false;
+        }
+        // Serial-number arithmetic: the counter wraps at `u32::MAX`, so
+        // "newer" means the wrapping difference is in the first half of the
+        // range. This rejects both duplicates (difference 0) and old numbers
+        // from before the wrap without special-casing the boundary.
+        let accepted = self.last_req == 0 || {
+            let diff = req.wrapping_sub(self.last_req);
+            diff != 0 && diff < 0x8000_0000
+        };
+        if accepted {
+            self.last_req = req;
+        }
+        accepted
     }
 
     fn on_ack_failure(&mut self, doc: DocId, req: u32, code: ErrorCode) {
@@ -1453,6 +1513,11 @@ impl Game {
         let touch: bool;
         let tile_chunks: Vec<ccineud_common::registry::ChunkKey>;
         let retried: bool;
+        let next_obj: u64;
+        // Object ids are process-wide: a session that has been idle while
+        // another document allocated ids must continue above the high-water
+        // mark instead of reusing them.
+        let high_water = self.ids;
         {
             let document = match self.workspace.get_mut(doc) {
                 Some(document) => document,
@@ -1462,6 +1527,7 @@ impl Game {
                 Some(session) => session,
                 None => return,
             };
+            session.world.model.next_obj = session.world.model.next_obj.max(high_water);
             let before = session.world.doc_state();
             let before_solver = session.world.run.solver;
             let table_before = session.scene_table().version;
@@ -1504,8 +1570,13 @@ impl Game {
             }
             touch = outcome.model_changed || outcome.tiles_changed;
             tile_chunks = outcome.tile_chunks;
+            next_obj = session.world.model.next_obj;
         }
         let _ = retried;
+        // The session allocates object ids from its own model counter; the
+        // process-wide high-water mark must follow so the next document or
+        // open starts above every id handed out here.
+        self.ids = self.ids.max(next_obj);
         self.sync_document_state(doc);
         if touch {
             if let Some(document) = self.workspace.get_mut(doc) {

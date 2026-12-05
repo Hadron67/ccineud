@@ -247,6 +247,23 @@ impl Harness {
         self.req
     }
 
+    /// The request number the next request method will use.
+    pub fn peek_request(&self) -> u32 {
+        self.req.wrapping_add(1).max(1)
+    }
+
+    /// The last request number sent by this peer.
+    pub fn last_request(&self) -> u32 {
+        self.req
+    }
+
+    /// Sets the last accepted request number on both sides (wrap-around and
+    /// misordering tests).
+    pub fn set_last_request(&mut self, req: u32) {
+        self.req = req;
+        self.game.set_last_request(req);
+    }
+
     /// Opens a new file and waits for the document to finish loading.
     pub fn new_file(&mut self, spec: &NewFileSpec) -> DocId {
         assert!(self.booted, "boot() before new_file()");
@@ -620,7 +637,12 @@ impl Harness {
 
     /// The direct-path simulator view of one document.
     pub fn sim(&mut self, doc: DocId) -> Sim<'_> {
-        Sim::new(self.session_mut(doc))
+        // Mirror the product path: object ids are process-wide, so the
+        // session counter never starts below the high-water mark.
+        let high_water = self.game.next_obj();
+        let session = self.session_mut(doc);
+        session.world.model.next_obj = session.world.model.next_obj.max(high_water);
+        Sim::new(session)
     }
 
     /// The current registry.
