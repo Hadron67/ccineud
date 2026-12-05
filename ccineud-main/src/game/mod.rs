@@ -43,8 +43,12 @@ pub struct RunState {
     pub paused: bool,
     /// Load level multiplier, `0.5..=2.0`.
     pub load_level: f32,
-    /// Completed objectives.
+    /// Completed objective codes, ascending; the only persisted objective
+    /// state.
     pub objectives: Vec<u16>,
+    /// Simulation time each pending objective's condition became true; runtime
+    /// state used by the duration window, never saved.
+    pub objective_since: std::collections::BTreeMap<u16, f64>,
     /// Wall-clock remainder of less than one simulation step, in seconds.
     pub wall_acc: f64,
     /// Simulation seconds completed over the last wall-clock second.
@@ -70,6 +74,7 @@ impl Default for RunState {
             paused: false,
             load_level: 1.0,
             objectives: Vec::new(),
+            objective_since: std::collections::BTreeMap::new(),
             wall_acc: 0.0,
             achieved_speed: 0.0,
             solver: SolverState::Ok,
@@ -92,6 +97,8 @@ pub struct Simulator {
     pub scene: SceneCache,
     /// Compiled alarm rules targeting the current model.
     pub alarms: AlarmCache,
+    /// Compiled objective rules targeting the current registry.
+    pub objectives: crate::sim::ObjectiveCache,
     /// Load-injection refresh bookkeeping.
     pub injector: Injector,
     /// Diagnostics of the last failed step.
@@ -144,6 +151,10 @@ impl GameWorld {
             Ok(layout) => AlarmCache::build(&model, registry, &assembly, layout),
             Err(_) => AlarmCache::default(),
         };
+        let objectives = match core.layout() {
+            Ok(layout) => crate::sim::ObjectiveCache::build(&model, registry, &assembly, layout),
+            Err(_) => crate::sim::ObjectiveCache::default(),
+        };
         let mut terrain = TerrainCache::default();
         terrain.set_world(model.seed, crate::model::map::map_hash(&model.map.map));
         Ok(GameWorld {
@@ -153,6 +164,7 @@ impl GameWorld {
                 assembly,
                 scene,
                 alarms,
+                objectives,
                 injector: Injector::new(),
                 diagnostics: Vec::new(),
                 achieved_wall: 0.0,
@@ -182,6 +194,7 @@ impl GameWorld {
             assembly,
             scene: SceneCache::default(),
             alarms: AlarmCache::default(),
+            objectives: crate::sim::ObjectiveCache::default(),
             injector: Injector::new(),
             diagnostics: Vec::new(),
             achieved_wall: 0.0,
@@ -208,6 +221,12 @@ impl GameWorld {
             Ok(layout) => AlarmCache::build(&model, registry, &sim.assembly, layout),
             Err(_) => AlarmCache::default(),
         };
+        sim.objectives = match sim.core.layout() {
+            Ok(layout) => crate::sim::ObjectiveCache::build(&model, registry, &sim.assembly, layout),
+            Err(_) => crate::sim::ObjectiveCache::default(),
+        };
+        run.objectives.sort_unstable();
+        run.objectives.dedup();
         let mut terrain = TerrainCache::default();
         terrain.set_world(model.seed, crate::model::map::map_hash(&model.map.map));
         Ok(GameWorld {

@@ -26,6 +26,8 @@ pub struct GameSession {
     pub doc: DocId,
     /// Clipboard: runtime state, never saved.
     pub clipboard: Clipboard,
+    /// Objective states already reported to the renderer; runtime state.
+    pub sent_objectives: std::collections::BTreeMap<u16, ccineud_common::proto::ObjectiveState>,
     /// One-shot commit injections (testkit only).
     #[cfg(feature = "testkit")]
     pub overrides: crate::testkit::TestOverrides,
@@ -39,6 +41,7 @@ impl GameSession {
             registry,
             doc: DocId(0),
             clipboard: Clipboard::default(),
+            sent_objectives: std::collections::BTreeMap::new(),
             #[cfg(feature = "testkit")]
             overrides: crate::testkit::TestOverrides::default(),
         }
@@ -52,6 +55,7 @@ impl GameSession {
             registry,
             doc,
             clipboard: Clipboard::default(),
+            sent_objectives: std::collections::BTreeMap::new(),
             #[cfg(feature = "testkit")]
             overrides: crate::testkit::TestOverrides::default(),
         }
@@ -133,6 +137,15 @@ impl GameSession {
             ),
             Err(_) => crate::sim::alarm::AlarmCache::default(),
         };
+        world.sim.objectives = match world.sim.core.layout() {
+            Ok(layout) => crate::sim::ObjectiveCache::build(
+                &world.model,
+                registry,
+                &world.sim.assembly,
+                layout,
+            ),
+            Err(_) => crate::sim::ObjectiveCache::default(),
+        };
     }
 
     /// Re-evaluates every alarm rule against the current core state.
@@ -183,6 +196,120 @@ impl GameSession {
         let sim_time = self.world.run.sim_time;
         self.world.run.alarms.update(rows, sim_time);
         self.world.run.alarms != before
+    }
+
+    /// The current state of every objective rule, in registry order.
+    pub fn objective_states(&self) -> Vec<ccineud_common::proto::ObjectiveState> {
+        self.registry
+            .rules
+            .objectives
+            .iter()
+            .map(|rule| {
+                let done = self
+                    .world
+                    .run
+                    .objectives
+                    .binary_search(&rule.code)
+                    .is_ok();
+                let since = self.world.run.objective_since.get(&rule.code).copied();
+                ccineud_common::proto::ObjectiveState {
+                    code: rule.code,
+                    done,
+                    since,
+                }
+            })
+            .collect()
+    }
+
+    /// Re-evaluates every objective rule and returns the states that changed
+    /// since the last report. Completion is recorded in `RunState.objectives`
+    /// and never revoked; statistics are sampled on the spot so `Stat(k)` is
+    /// current.
+    pub fn refresh_objectives(&mut self) -> Option<Vec<ccineud_common::proto::ObjectiveState>> {
+        let state = self.world.sim.core.state();
+        let evaluations = {
+            let snapshot = match self.world.sim.core.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(_) => return None,
+            };
+            let stats_values = crate::sim::stats::sample(
+                &self.world.model,
+                &self.registry,
+                &self.world.run,
+                snapshot,
+                &state,
+            )
+            .values
+            .iter()
+            .map(|value| f64::from(*value))
+            .collect::<Vec<f64>>();
+            self.world.sim.objectives.evaluate(
+                &self.world.model,
+                &self.registry,
+                &self.world.run,
+                snapshot,
+                &state,
+                &stats_values,
+            )
+        };
+        let now = self.world.run.sim_time;
+        let mut changed = Vec::new();
+        for evaluation in evaluations {
+            let code = evaluation.code;
+            let current = if self.world.run.objectives.binary_search(&code).is_ok() {
+                Some(ccineud_common::proto::ObjectiveState {
+                    code,
+                    done: true,
+                    since: self.world.run.objective_since.get(&code).copied(),
+                })
+            } else if evaluation.triggered {
+                let start = *self.world.run.objective_since.entry(code).or_insert(now);
+                let complete = match evaluation.duration {
+                    None => true,
+                    Some(duration) => now - start + 1e-9 >= duration,
+                };
+                if complete {
+                    let position = self
+                        .world
+                        .run
+                        .objectives
+                        .binary_search(&code)
+                        .unwrap_or_else(|position| position);
+                    self.world.run.objectives.insert(position, code);
+                    Some(ccineud_common::proto::ObjectiveState {
+                        code,
+                        done: true,
+                        since: Some(start),
+                    })
+                } else {
+                    Some(ccineud_common::proto::ObjectiveState {
+                        code,
+                        done: false,
+                        since: Some(start),
+                    })
+                }
+            } else {
+                self.world.run.objective_since.remove(&code);
+                Some(ccineud_common::proto::ObjectiveState {
+                    code,
+                    done: false,
+                    since: None,
+                })
+            };
+            if let Some(current) = current {
+                if self.sent_objectives.get(&code) != Some(&current) {
+                    changed.push(current);
+                }
+            }
+        }
+        if changed.is_empty() {
+            return None;
+        }
+        for entry in &changed {
+            self.sent_objectives.insert(entry.code, *entry);
+        }
+        changed.sort_by_key(|entry| entry.code);
+        Some(changed)
     }
 
     /// The alarm table of this document.

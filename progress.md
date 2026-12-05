@@ -4,6 +4,69 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 9 轮）：M5 文件语义收尾与目标清单
+
+### 自动保存（`runtime`）
+
+- `Game` 新增 `autosave_check: BTreeMap<DocId, f64>`：文档加载完成时记一个墙钟时间，之后每 `AUTOSAVE_PERIOD = 300 s` 到期一次。
+- `run_autosave` 在 tick 的入站处理之后、存储队列提交之前运行，保证本 tick 到期的那份写入当 tick 提交；顺序是「激活文档优先，其余按 `DocId` 升序」，编码成功即返回，因此**每 tick 最多编码一份**。
+- 触发条件：已加载、已绑定文件、`dirty`、`state != CoreInvalid`、无进行中写入、索引里仍有该文件。未命名文档直接跳过。
+- `WriteKind::AutoSave`：成功后更新索引 `size`、`saved_epoch`（只覆盖编码时的 `dirty_epoch`）、追加一条 `LogKind::Storage` 日志并发 `Workspace`（脏标记变化），**不发 `FileResult`、不动最近文件**；失败只追加带错误码的 `Storage` 日志，不改变绑定与脏标记，也不打断仿真。
+- 编码失败（例如 `EditsPending`）视作本次检查已消耗：记日志，等下一个 5 分钟窗口。成功编码后同样重置检查时间。
+
+### 关闭、退出与索引
+
+- `Close` 在文档有进行中写入时返回 `DocBusy`（保存与丢弃两条路径都拦），避免写完成事件落在已关闭的 `DocId` 上。
+- `Quit`（非 `force`）在「任文档仍在 `Loading`、或仍有未完成的读/写/索引写入」时返回 `DocBusy`；有脏文档返回 `DirtyDocuments`；`force` 丢弃修改、清空工作区与自动保存计时并退出，已提交的写由 lib 冲刷。
+- `Open` 读到 `Ok(None)`（索引指向缺失数据）时移除该索引条目与最近文件引用（`IT-FILE-013`），再回 `FileNotFound`；若有已加载文档仍绑定该文件则只报错、不删索引。
+- `ListFiles` 按内存索引回答，并顺带清掉最近文件里已不在索引中的 id（置 `settings_dirty`）；不从 `Storage::list` 重扫（与文档一致）。
+
+### 目标清单（`Objectives`）
+
+- 新增 `sim/objective.rs`：`ObjectiveCache` 在结构提交时编译全部 `ObjectiveRule`（规则程序 + `args` 的系统度量访问器）；求值时只走编译好的访问器，`Stat(k)` 用现采的统计值，`Limit` 用阈值表。
+- `GameSession::refresh_objectives`：
+  - 条件为真时按 `sim_time` 记 `RunState.objective_since`；`duration = None` 立即完成，`Some(d)` 需要连续真 `d` 秒；
+  - 完成写入 `RunState.objectives`（升序、去重、**只记录不撤销**），`since` 保留用于上报；
+  - 只发与上次不同的 `ObjectiveState`（`GameSession.sent_objectives`）；首次调用（加载完成）因此会一次发全部规则；
+  - 条件变假时清掉 `since`。
+- `RunState.objective_since` 是运行期状态，不进存档；`RunState.objectives` 随存档往返（`store` 原有字段），打开后已完成的目标仍为完成，`since = None`。
+- 求值节奏与告警一致：激活文档 10 Hz、其它文档每墙钟秒、编辑/操作/激活/加载完成后立即补一次；`Objectives` 与 `Alarms` 同批下发。
+- 首版内容新增两条目标（`stat.load > 0` 的「已接负荷」即时目标，以及连续 1 s 的同条件目标），用于打通 `IT-ALARM-015`；内容哈希随之变化。
+
+### `testkit`
+
+- `Harness`：`tick_many`、`send_file_cmd`、`wait_file_result`、`quit_result`、`objectives`、`fail_storage`/`clear_storage_faults`。
+- `Peer`：镜像 `Objectives`（按 code 合并），未知文档仍记错。
+- 新用例：
+  - `tests/it_file.rs` 8 个：5 分钟窗口自动保存并写回、未命名/`CoreInvalid` 跳过、同文档第二个保存与关闭返回 `DocBusy`、悬空索引被清理、`Loading` 文档阻止非强制退出、每 tick 一份且激活优先、两文档同时保存互不阻塞、自动保存失败只记日志并在下个窗口重试。
+  - `tests/it_alarm.rs` 新增 `it_alarm_015`：加载即报全部目标、1 s 目标按时完成、删除负荷不撤销完成、存档往返后仍为完成。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 172 单元 + 49 集成（另 4 忽略）、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 5（it_alarm）+ 10（it_asm）+ 6（it_bind）+ 8（it_file）+ 4（it_map）+ 3（it_ops）+ 9（it_save）+ 3（it_scenario）+ 6（it_scene）+ 1 doctest、`ccineud-util` 12。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **自动保存到期后按 tick 复查条件**：文档写「每 5 分钟检查一次」，实现只在「到期且条件满足」时重置计时；条件不满足（未绑定、`CoreInvalid`、有进行中写入等）时保持到期，之后每个 tick 做一次廉价条件检查，条件一满足就写。这样不会在「保存刚完成、文档又变脏」时白等 5 分钟；编码仍受「每 tick 最多一份」限制。
+2. **自动保存不动最近文件**：文档的「保存成功后把 `FileId` 移到最近文件队首」按用户发起的保存/另存解释；自动保存不改变用户的最近文件顺序。
+3. **自动保存失败写日志的错误码**：`LogEntry.code = Some(ErrorCode)`；成功条目 `code = None`、`subjects` 为空（`Storage` 日志对对象没有主体）。
+4. **非强制 `Quit` 的拒绝码**：文档没有为「有 `Loading` 文档 / 有进行中读写」规定错误码，实现统一返回 `DocBusy`（`0x1208`）。
+5. **关闭与写入互斥**：文档只规定「同一文档重复保存返回 `DocBusy`」，实现把 `Close`（含 `save = false`）也纳入互斥，避免关闭后还有该 `DocId` 的 `FileResult`。
+6. **悬空索引只在 `Open` 时清理**：首版不额外提交 `Storage::list`；`ListFiles` 仅按内存索引回答并清理最近文件。索引里指向缺失数据的条目在第一次 `Open` 时被移除（`IT-FILE-013`）。
+7. **目标只支持系统量参数**：文档说 `ObjectiveRule.args` 可用系统汇总量；实现把全部 `args` 按 `Subject::System` 解析（与告警的 `System` 主体一致），没有元素/线路级目标。
+8. **目标的 `since` 不随存档**：`RunState.objectives` 只存已完成 code；打开后已完成目标上报 `since = None`，未完成的 `duration` 窗口从打开时刻重新计时。
+9. **目标完成不撤销**：条件消失只清运行期的 `since`，`RunState.objectives` 不回退；这是「完成只记录，不强制」的实现。
+10. **统计采样重复一次**：目标求值与告警求值各自现采一次统计（`sim::stats::sample`）；规则数量少，先按可读性实现，后续可在同一批里共享。
+11. **首版目标规则的数值**：两条目标都判断 `Stat(0) > 0`（负荷参数汇总为正），换个没有负荷的场景时永不完成；内容作者可自行调整。
+
+### 下一步（建议顺序）
+
+1. **M3 剩余**：core 句柄 → 模型对象反查（`Diag`/`Alarms` 主体映射，`IT-ALARM-009`）、告警级别显示度量（`SceneTable` 行）、隐式欧拉窗口（等 core 提供 `set_scheme_window`）。
+2. **规则校验**：启动校验第 4 条（度量/规则引用、`Arg/Stat/Limit` 类型与下标）目前尚未实现，目标与告警的非法内容还不会在启动期被拒。
+3. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND`、CI 分阶段。
+4. **存档补强**：`Trace`/golden、绑定表更多损坏语料、`SaveCorruptor` 完整分层用例。
+
 ## 本轮完成（第 8 轮）：M4 存档与文件读写
 
 ### 存档编解码（`store`）

@@ -1546,6 +1546,16 @@ fn baseline_rules(b: &mut RegistryBuilder) -> RuleSet {
         key: Key::new("unit.kw"),
         decimals: 1,
     });
+    let load_objective = b.push_program(ExprProgram::new(vec![
+        Instr::Stat(0),
+        Instr::Push(0.0),
+        Instr::Cmp(CmpOp::Gt),
+    ]));
+    let sustained_load_objective = b.push_program(ExprProgram::new(vec![
+        Instr::Stat(0),
+        Instr::Push(0.0),
+        Instr::Cmp(CmpOp::Gt),
+    ]));
     let load_stat_metric = b.push_metric(Metric {
         key: Key::new("metric.element.load"),
         name_key: L10nKey::new("metric.element.load"),
@@ -1586,7 +1596,22 @@ fn baseline_rules(b: &mut RegistryBuilder) -> RuleSet {
     RuleSet {
         alarms,
         stats,
-        objectives: Vec::new(),
+        objectives: vec![
+            ObjectiveRule {
+                code: 1,
+                program: load_objective,
+                args: Vec::new(),
+                duration: None,
+                text_key: L10nKey::new("objective.load_connected"),
+            },
+            ObjectiveRule {
+                code: 2,
+                program: sustained_load_objective,
+                args: Vec::new(),
+                duration: Some(1.0),
+                text_key: L10nKey::new("objective.load_sustained"),
+            },
+        ],
         thresholds: Thresholds {
             voltage: vec![
                 VoltageLimit {

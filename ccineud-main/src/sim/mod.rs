@@ -14,6 +14,7 @@ pub mod alarm;
 pub mod history;
 pub mod inject;
 pub mod log;
+pub mod objective;
 pub mod scene;
 pub mod stats;
 
@@ -21,6 +22,7 @@ pub use alarm::{AlarmCache, AlarmDelta, AlarmTable};
 pub use history::HistoryRing;
 pub use inject::{refresh_injections, InjectReport};
 pub use log::LogRing;
+pub use objective::{ObjectiveCache, ObjectiveEval};
 pub use scene::{SceneCache, SceneSample};
 
 use ccineud_core::diag::Diagnostics;

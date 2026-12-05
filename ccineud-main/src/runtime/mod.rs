@@ -173,6 +173,9 @@ enum Request {
     },
 }
 
+/// Wall-clock seconds between two autosave checks of one document.
+const AUTOSAVE_PERIOD: f64 = 300.0;
+
 /// What a completed write does.
 #[derive(Clone, Debug, PartialEq)]
 enum WriteKind {
@@ -185,6 +188,15 @@ enum WriteKind {
     },
     /// Save before closing.
     Close,
+    /// Periodic save of a bound, dirty document; no `FileResult`.
+    AutoSave,
+}
+
+impl WriteKind {
+    /// Whether the completion answers a renderer request.
+    fn answers_request(&self) -> bool {
+        !matches!(self, WriteKind::AutoSave)
+    }
 }
 
 /// One in-flight file write.
@@ -236,6 +248,8 @@ pub struct Game {
     last_stats: f64,
     pending_snapshot: BTreeSet<DocId>,
     sent_diag: BTreeMap<DocId, Vec<proto::DiagItem>>,
+    /// Wall time of the last autosave check of each document.
+    autosave_check: BTreeMap<DocId, f64>,
 }
 
 impl std::fmt::Debug for Game {
@@ -305,6 +319,7 @@ impl Game {
             last_stats: 0.0,
             pending_snapshot: BTreeSet::new(),
             sent_diag: BTreeMap::new(),
+            autosave_check: BTreeMap::new(),
         };
         match game.load_and_validate() {
             Ok(registry) => game.registry = Some(registry),
@@ -591,6 +606,7 @@ impl Game {
         let bytes = match result {
             Ok(Some(bytes)) => bytes.clone(),
             Ok(None) => {
+                self.drop_stale_file(file);
                 self.abort_open(doc, req, op, Some(file), ErrorCode::FILE_NOT_FOUND);
                 return;
             }
@@ -629,6 +645,7 @@ impl Game {
         code: ErrorCode,
     ) {
         let existed = self.workspace.remove(doc).is_some();
+        self.autosave_check.remove(&doc);
         if !existed {
             return;
         }
@@ -636,8 +653,27 @@ impl Game {
         self.send_file_result(req, op, Some(doc), file, Err(code));
     }
 
+    /// Removes an index entry (and its recent reference) whose stored bytes are
+    /// gone, unless an open document is still bound to it.
+    fn drop_stale_file(&mut self, file: FileId) {
+        let bound = self
+            .workspace
+            .iter()
+            .any(|(_, document)| document.file == Some(file) && document.body.is_loaded());
+        if bound {
+            return;
+        }
+        if self.files.remove(file).is_some() {
+            self.files_dirty = true;
+        }
+        if self.settings.recent.contains(&file) {
+            self.settings.forget(file);
+            self.settings_dirty = true;
+        }
+    }
+
     /// A successful write: update the binding, the dirty epoch and the index,
-    /// then answer the file command.
+    /// then answer the file command (autosaves only update the state and log).
     fn finish_write(&mut self, pending: PendingWrite) {
         let PendingWrite {
             doc,
@@ -649,7 +685,7 @@ impl Game {
             size,
         } = pending;
         match kind {
-            WriteKind::Save => {
+            WriteKind::Save | WriteKind::AutoSave => {
                 if let Some(entry) = self.files.get(file).cloned() {
                     if entry.size != size {
                         self.files.upsert(FileEntry { size, ..entry });
@@ -662,9 +698,11 @@ impl Game {
                 if let Some(session) = self.workspace.get_mut(doc).and_then(|d| d.session_mut()) {
                     session.log(proto::LogKind::Storage, Vec::new(), None);
                 }
-                self.settings.touch_recent(file);
-                self.settings_dirty = true;
-                self.send_file_result(req, op, Some(doc), Some(file), Ok(()));
+                if kind.answers_request() {
+                    self.settings.touch_recent(file);
+                    self.settings_dirty = true;
+                    self.send_file_result(req, op, Some(doc), Some(file), Ok(()));
+                }
                 self.send_workspace();
             }
             WriteKind::SaveAs { name } => {
@@ -693,6 +731,7 @@ impl Game {
                     document.saved_epoch = save_epoch;
                 }
                 self.workspace.remove(doc);
+                self.autosave_check.remove(&doc);
                 self.send_workspace();
                 self.send_file_result(req, op, Some(doc), Some(file), Ok(()));
             }
@@ -700,10 +739,117 @@ impl Game {
     }
 
     /// A failed write: keep the tab open, keep the dirty flag and report the
-    /// mapped storage error.
+    /// mapped storage error (autosaves only log it).
     fn fail_write(&mut self, pending: PendingWrite, error: &StorageError) {
         let code = storage_code(error);
-        self.send_file_result(pending.req, pending.op, Some(pending.doc), Some(pending.file), Err(code));
+        if let Some(session) = self
+            .workspace
+            .get_mut(pending.doc)
+            .and_then(|document| document.session_mut())
+        {
+            session.log(proto::LogKind::Storage, Vec::new(), Some(code.0));
+        }
+        if !pending.kind.answers_request() {
+            return;
+        }
+        self.send_file_result(
+            pending.req,
+            pending.op,
+            Some(pending.doc),
+            Some(pending.file),
+            Err(code),
+        );
+    }
+
+    // ---- autosave ----
+
+    /// Runs at most one autosave encode per tick, active document first and the
+    /// rest in `DocId` order.
+    fn run_autosave(&mut self, now: f64) {
+        self.autosave_check
+            .retain(|doc, _| self.workspace.get(*doc).is_some());
+        let active = self.workspace.active();
+        let mut order: Vec<DocId> = Vec::new();
+        if let Some(doc) = active {
+            order.push(doc);
+        }
+        for doc in self.workspace.ids() {
+            if Some(doc) != active {
+                order.push(doc);
+            }
+        }
+        for doc in order {
+            match self.autosave_check.get(&doc).copied() {
+                None => {
+                    self.autosave_check.insert(doc, now);
+                }
+                Some(last) if now - last < AUTOSAVE_PERIOD => {}
+                Some(_) => {
+                    if self.autosave_document(doc, now) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queues one autosave write when the document is eligible; returns whether
+    /// a write was queued.
+    fn autosave_document(&mut self, doc: DocId, now: f64) -> bool {
+        let (file, dirty, state, loaded) = match self.workspace.get(doc) {
+            Some(document) => (
+                document.file,
+                document.dirty(),
+                document.state,
+                document.body.is_loaded(),
+            ),
+            None => return false,
+        };
+        let file = match file {
+            Some(file) => file,
+            // Unnamed documents are never autosaved.
+            None => return false,
+        };
+        if !loaded
+            || !dirty
+            || state == DocState::CoreInvalid
+            || self.doc_busy(doc)
+            || self.files.get(file).is_none()
+        {
+            return false;
+        }
+        match self.encode_document(doc) {
+            Ok((bytes, save_epoch)) => {
+                self.autosave_check.insert(doc, now);
+                let size = bytes.len() as u64;
+                self.write_queue.push((
+                    PendingWrite {
+                        doc,
+                        file,
+                        req: 0,
+                        op: FileOp::Save { doc },
+                        kind: WriteKind::AutoSave,
+                        save_epoch,
+                        size,
+                    },
+                    bytes,
+                ));
+                true
+            }
+            Err(code) => {
+                // The check is spent: retrying right away cannot succeed (for
+                // example while core edits are pending).
+                self.autosave_check.insert(doc, now);
+                if let Some(session) = self
+                    .workspace
+                    .get_mut(doc)
+                    .and_then(|document| document.session_mut())
+                {
+                    session.log(proto::LogKind::Storage, Vec::new(), Some(code.0));
+                }
+                false
+            }
+        }
     }
 
     // ---- inbound ----
@@ -809,6 +955,13 @@ impl Game {
             FileOp::Quit { force } => self.on_quit(req, op, force),
             FileOp::ReloadContent => self.on_reload(req, op),
             FileOp::ListFiles { kind } => {
+                // The recent list is a cache of the index: drop entries whose
+                // file is no longer indexed while answering the listing.
+                let before = self.settings.recent.len();
+                self.settings.recent.retain(|id| self.files.get(*id).is_some());
+                if self.settings.recent.len() != before {
+                    self.settings_dirty = true;
+                }
                 self.send(MainMsg::FileList {
                     req,
                     entries: self.files.listed(kind),
@@ -832,11 +985,27 @@ impl Game {
     }
 
     fn on_quit(&mut self, req: u32, op: FileOp, force: bool) {
-        if !force && self.workspace.any_dirty() {
-            self.send_file_result(req, op, None, None, Err(ErrorCode::DIRTY_DOCUMENTS));
-            return;
+        if !force {
+            // `Quit` only succeeds once every document is loaded and no read or
+            // write is still in flight; the renderer saves or discards first.
+            let busy = self
+                .workspace
+                .iter()
+                .any(|(_, document)| !document.body.is_loaded())
+                || !self.pending.is_empty()
+                || !self.writes.is_empty()
+                || !self.write_queue.is_empty();
+            if busy {
+                self.send_file_result(req, op, None, None, Err(ErrorCode::DOC_BUSY));
+                return;
+            }
+            if self.workspace.any_dirty() {
+                self.send_file_result(req, op, None, None, Err(ErrorCode::DIRTY_DOCUMENTS));
+                return;
+            }
         }
         self.workspace = Workspace::new();
+        self.autosave_check.clear();
         self.want_exit = true;
     }
 
@@ -981,6 +1150,7 @@ impl Game {
         self.send_file_result(req, op, Some(doc), None, Ok(()));
         self.last_snapshot = f64::NEG_INFINITY;
         self.refresh_and_send_alarms(doc);
+        self.refresh_and_send_objectives(doc);
         self.sync_diagnostics(doc);
         self.send_document_status(doc);
         self.send_stats(doc);
@@ -995,6 +1165,12 @@ impl Game {
                 return;
             }
         };
+        // A close competes with an in-flight save of the same document: the
+        // write would otherwise complete for a document that is already gone.
+        if self.doc_busy(doc) {
+            self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::DOC_BUSY));
+            return;
+        }
         if save {
             if !loaded {
                 self.send_file_result(req, op, Some(doc), None, Err(ErrorCode::INVALID_TRANSITION));
@@ -1024,6 +1200,7 @@ impl Game {
             .and_then(|document| document.body.job())
             .and_then(|job| job.request.clone());
         self.workspace.remove(doc);
+        self.autosave_check.remove(&doc);
         self.send_workspace();
         if let Some((cancelled_req, cancelled_op)) = cancelled {
             self.send_file_result(cancelled_req, cancelled_op, Some(doc), None, Ok(()));
@@ -1337,6 +1514,7 @@ impl Game {
         }
         self.push_terrain_edits(doc, &tile_chunks);
         self.refresh_and_send_alarms(doc);
+        self.refresh_and_send_objectives(doc);
         self.sync_diagnostics(doc);
     }
 
@@ -1405,6 +1583,7 @@ impl Game {
             self.send(message);
         }
         self.refresh_and_send_alarms(doc);
+        self.refresh_and_send_objectives(doc);
         self.sync_diagnostics(doc);
     }
 
@@ -1482,6 +1661,7 @@ impl Game {
         }
         self.last_snapshot = time;
         self.refresh_and_send_alarms(doc);
+        self.refresh_and_send_objectives(doc);
         self.send_snapshot(doc);
     }
 
@@ -1546,6 +1726,7 @@ impl Game {
         let ids = self.workspace.ids();
         for doc in ids {
             self.refresh_and_send_alarms(doc);
+            self.refresh_and_send_objectives(doc);
             self.sync_diagnostics(doc);
             self.send_document_status(doc);
         }
@@ -1592,6 +1773,17 @@ impl Game {
                 update: delta.update,
                 remove: delta.remove,
             });
+        }
+    }
+
+    /// Re-evaluates the document's objective rules and sends the delta.
+    fn refresh_and_send_objectives(&mut self, doc: DocId) {
+        let changed = match self.workspace.get_mut(doc).and_then(|d| d.body.session_mut()) {
+            Some(session) => session.refresh_objectives(),
+            None => return,
+        };
+        if let Some(changed) = changed {
+            self.send(MainMsg::Objectives { doc, changed });
         }
     }
 
@@ -1647,7 +1839,7 @@ impl Game {
 
     // ---- loading ----
 
-    fn advance_loading(&mut self) {
+    fn advance_loading(&mut self, now: f64) {
         let ids = self.workspace.ids();
         for doc in ids {
             let step = {
@@ -1687,7 +1879,7 @@ impl Game {
                         }
                     }
                 }
-                LoadingStep::Done(world) => self.finish_loading(doc, *world),
+                LoadingStep::Done(world) => self.finish_loading(doc, *world, now),
                 LoadingStep::Failed(code) => self.fail_loading(doc, code),
             }
         }
@@ -1709,7 +1901,7 @@ impl Game {
         }
     }
 
-    fn finish_loading(&mut self, doc: DocId, world: GameWorld) {
+    fn finish_loading(&mut self, doc: DocId, world: GameWorld, now: f64) {
         let registry = match self.registry.as_ref() {
             Some(registry) => registry.clone(),
             None => return,
@@ -1742,6 +1934,7 @@ impl Game {
         document.state = state;
         document.ui_blob = ui_blob.clone();
         document.body = DocBody::Loaded { session };
+        self.autosave_check.insert(doc, now);
         self.send(message);
         self.send(MainMsg::Table { doc, table });
         if !ui_blob.is_empty() {
@@ -1768,6 +1961,7 @@ impl Game {
             });
         }
         self.refresh_and_send_alarms(doc);
+        self.refresh_and_send_objectives(doc);
         self.sync_diagnostics(doc);
         self.last_snapshot = f64::NEG_INFINITY;
         if let Some((req, op)) = request {
@@ -1783,6 +1977,7 @@ impl Game {
             .and_then(|document| document.body.job())
             .and_then(|job| job.request.clone());
         self.workspace.remove(doc);
+        self.autosave_check.remove(&doc);
         if let Some((req, op)) = request {
             self.send_file_result(req, op, Some(doc), None, Err(code));
         }
@@ -1807,6 +2002,9 @@ impl MainHandler for Game {
             });
         }
         self.ingest(ctx.messages);
+        // Autosave encodes before the tick submits its storage queue, so the
+        // write of a due document is submitted in this same tick.
+        self.run_autosave(ctx.time);
         if self.settings_dirty {
             self.settings_dirty = false;
             self.submit(ctx.storage, Request::WriteSettings);
@@ -1817,7 +2015,7 @@ impl MainHandler for Game {
         }
         self.flush_queues(ctx.storage);
         self.handle_storage_events(ctx.storage_events);
-        self.advance_loading();
+        self.advance_loading(ctx.time);
         self.maintain_paused_documents();
         self.advance_simulations(ctx.dt);
         self.process_terrain();

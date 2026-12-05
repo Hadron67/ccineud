@@ -259,3 +259,69 @@ fn it_ops_014_history_has_one_sample_per_simulation_second() {
     );
     assert!(empty.is_empty());
 }
+
+fn load_object(harness: &Harness, doc: ccineud_common::proto::DocId) -> ObjId {
+    let registry = harness.registry();
+    let load_tag = registry.tag_id("load").expect("the load tag exists");
+    harness
+        .session(doc)
+        .world
+        .model
+        .elements()
+        .find_map(|(handle, element)| {
+            let def = registry.element_def(element.def)?;
+            if def.tags.contains(load_tag) {
+                harness.session(doc).world.model.element_id(handle)
+            } else {
+                None
+            }
+        })
+        .expect("the example grid has a load")
+}
+
+#[test]
+fn it_alarm_015_objectives_complete_and_persist() {
+    let mut harness = harness();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+
+    // The initial report carries every rule: the instant one is already done,
+    // the one-second one waits with its `since` at the load time.
+    let states = harness.objectives(doc).clone();
+    assert_eq!(states.len(), 2, "both baseline objectives are reported");
+    assert!(states[&1].done, "the instant objective completes at load");
+    assert!(!states[&2].done, "the duration objective waits");
+    assert_eq!(states[&2].since, Some(0.0));
+
+    {
+        let mut sim = harness.sim(doc);
+        sim.advance(1.2);
+    }
+    // Any accepted batch refreshes the rules; an empty batch is enough.
+    harness.cmd(doc, &[]);
+    let states = harness.objectives(doc).clone();
+    assert!(states[&2].done, "the duration objective completes");
+    assert_eq!(states[&2].since, Some(0.0));
+    assert_eq!(
+        harness.session(doc).world.run.objectives,
+        vec![1, 2],
+        "completion is recorded in the run state"
+    );
+
+    // Completion only records: removing the load does not revoke it.
+    let load = load_object(&harness, doc);
+    let ack = harness.cmd(doc, &[CmdOp::Remove { obj: load }]);
+    assert!(ack.error.is_none());
+    harness.tick();
+    assert_eq!(harness.session(doc).world.run.objectives, vec![1, 2]);
+    assert!(harness.objectives(doc)[&1].done);
+
+    // Completed objectives travel with the save.
+    let file = harness.save_as(doc, "objectives").expect("save as");
+    harness.close_doc(doc, false).expect("discard close");
+    let opened = harness.open_file(file).expect("open");
+    let states = harness.objectives(opened).clone();
+    assert_eq!(states.len(), 2);
+    assert!(states[&1].done && states[&2].done);
+    assert_eq!(harness.session(opened).world.run.objectives, vec![1, 2]);
+    harness.assert_invariants();
+}

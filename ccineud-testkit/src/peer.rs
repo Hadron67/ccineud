@@ -64,6 +64,8 @@ pub struct DocMirror {
     pub logs: Vec<proto::LogEntry>,
     /// Last history response.
     pub history: Option<(proto::HistoryRange, Vec<proto::HistorySample>)>,
+    /// Objective states received so far, by code.
+    pub objectives: BTreeMap<u16, proto::ObjectiveState>,
     /// Terrain by chunk: the request id it last arrived with and the cells.
     pub terrain: BTreeMap<ccineud_common::registry::ChunkKey, (u32, Vec<ccineud_common::registry::TileCell>)>,
 }
@@ -88,6 +90,7 @@ impl Default for DocMirror {
             diag: Vec::new(),
             logs: Vec::new(),
             history: None,
+            objectives: BTreeMap::new(),
             terrain: BTreeMap::new(),
         }
     }
@@ -526,11 +529,14 @@ impl Peer {
                 }
                 None => problems.push(format!("History for unknown document {doc:?}")),
             },
-            MainMsg::Objectives { doc, .. } => {
-                if !self.docs.contains_key(&doc) {
-                    problems.push(format!("Objectives for unknown document {doc:?}"));
+            MainMsg::Objectives { doc, changed } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    for entry in changed {
+                        mirror.objectives.insert(entry.code, entry);
+                    }
                 }
-            }
+                None => problems.push(format!("Objectives for unknown document {doc:?}")),
+            },
             _ => {}
         }
         for problem in problems {
@@ -633,6 +639,11 @@ impl Peer {
     /// The live alarms of a document.
     pub fn alarms(&self, doc: DocId) -> Option<&BTreeMap<u32, proto::Alarm>> {
         self.docs.get(&doc).map(|mirror| &mirror.alarms)
+    }
+
+    /// The objective states the peer knows for a document.
+    pub fn objectives(&self, doc: DocId) -> Option<&BTreeMap<u16, proto::ObjectiveState>> {
+        self.docs.get(&doc).map(|mirror| &mirror.objectives)
     }
 
     /// The latest diagnostics of a document.

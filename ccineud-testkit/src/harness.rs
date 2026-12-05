@@ -191,6 +191,32 @@ impl Harness {
         self.clock.tick += 1;
     }
 
+    /// Runs `ticks` ticks with an explicit wall-clock delta each.
+    pub fn tick_many(&mut self, ticks: usize, dt: f64) {
+        for _ in 0..ticks {
+            self.tick_dt(dt);
+        }
+    }
+
+    /// Sends one file command without waiting for its result.
+    pub fn send_file_cmd(&mut self, op: FileOp) -> u32 {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd { req, op });
+        self.headless.push_bytes(bytes);
+        req
+    }
+
+    /// Waits for the `FileResult` of a request sent with [`Harness::send_file_cmd`].
+    pub fn wait_file_result(&mut self, req: u32) -> Result<(), ErrorCode> {
+        for _ in 0..32 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                return result;
+            }
+        }
+        panic!("file request {req} was not answered");
+    }
+
     /// The next request number (shared by file, command and operation requests).
     pub fn next_req(&mut self) -> u32 {
         self.req = self.req.wrapping_add(1).max(1);
@@ -465,6 +491,11 @@ impl Harness {
 
     /// Requests quitting; returns whether the loop exited.
     pub fn quit(&mut self, force: bool) -> bool {
+        matches!(self.quit_result(force), Ok(true))
+    }
+
+    /// Requests quitting and returns the exit outcome or the rejection code.
+    pub fn quit_result(&mut self, force: bool) -> Result<bool, ErrorCode> {
         let req = self.next_req();
         let bytes = self.peer.send(&RenderMsg::FileCmd {
             req,
@@ -474,15 +505,13 @@ impl Harness {
         for _ in 0..8 {
             self.tick();
             if self.exited {
-                return true;
+                return Ok(true);
             }
             if let Some(result) = self.peer.take_file_result(req) {
-                if result.is_err() {
-                    return false;
-                }
+                return result.map(|()| false);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Injects raw bytes under a storage key (bypassing the request protocol).
@@ -491,6 +520,21 @@ impl Harness {
             .storage_mut()
             .inject(key, bytes)
             .expect("valid storage key");
+    }
+
+    /// Makes every matching storage request fail (persistent directed fault).
+    pub fn fail_storage(
+        &mut self,
+        kind: Option<ccineud_lib::storage::StorageOpKind>,
+        key_prefix: Option<&str>,
+        error: ccineud_lib::StorageError,
+    ) {
+        self.headless.fail_storage(kind, key_prefix, error);
+    }
+
+    /// Clears every storage fault.
+    pub fn clear_storage_faults(&mut self) {
+        self.headless.clear_storage_faults();
     }
 
     /// Reads raw bytes of a storage key.
@@ -655,6 +699,16 @@ impl Harness {
     /// The latest diagnostics the peer knows for a document.
     pub fn diag(&self, doc: DocId) -> &[proto::DiagItem] {
         self.peer.diag(doc).unwrap_or_default()
+    }
+
+    /// The objective states the peer knows for a document.
+    pub fn objectives(
+        &self,
+        doc: DocId,
+    ) -> &std::collections::BTreeMap<u16, proto::ObjectiveState> {
+        self.peer
+            .objectives(doc)
+            .unwrap_or_else(|| panic!("document {doc:?} is not open"))
     }
 
     /// The log entries the peer received for a document.
