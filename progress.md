@@ -4,6 +4,59 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 4 轮）
+
+### 协议修正：`WorldFull` 携带对象编号（`PROTO` 1 → 2）
+
+- 首版 `proto` 的 `ElementWire`/`LineWire`/`PropWire`/`PinWire`/`BundleWire` 没有对象编号字段，渲染端拿到 `WorldFull` 后无法把线格式对象对回 `ObjId`，与「出站消息一律用 `ObjId` 指代对象」相矛盾。
+- 五个线格式结构都加了首个字段 `obj: ObjId`，编解码同步；`wire` 模块的转换函数改为显式接收对象编号；`WorldFull`、`WorldDelta` 的 payload 与 `Ack.created` 因此都能被对端按编号索引。
+- 按文档「加字段升 proto」，`PROTO` 从 1 升到 2；仓库里唯一的使用方（main、lib、testkit）同时更新。
+
+### 内容修正：同步发电机的 − 端子
+
+- 新加的装配端子不变式发现：核心 `Generator` 有每相两个端子（`2k` 相、`2k+1` 回流），而内容只声明了「三相 + 中性点」四个网络，导致回流端子悬空（core 允许未连接端子，但电气上错误）。
+- 内容改为 `[phase, neutral]` 成对展开（每相回流都接共用中性点网络），示例场景的装配端子检查随之为绿。
+
+### `ccineud-main`：`testkit` feature
+
+- 只读派生报告（`src/testkit.rs`，`cfg(feature = "testkit")`）：
+  - `GameSession::model()`/`core()`：原始借用，只用于整体对照。
+  - `assembly_summary()`：`UnitRef`（元件/线路组）、`NodeRef`（地球/接地网/元件网络）、`PartRef`（原语/线路组部件）、引脚 → 网络键、组（键/成员/长度/模式），全部按 `ObjId` 与局部编号输出，不把 core 句柄带进产品 API。
+  - `binding_report()`：版本同步、两个全局节点、`earth` 偏好参考、单位唯一与完整（每个元件一条，每个识别组一条）、节点唯一/有效/归属/与计划 `Internal` 槽一致、部件唯一/有效/归属/与计划原语一致、每个部件端子已连接、元件端子按计划网络槽、线路组端子按模型端引脚重算；返回 `valid` 与逐条 `BindingProblem`。
+  - `rebuild_and_compare()`：在全新 `core::World` 里整体重装，与当前增量装配做规范形比较（节点键、部件归属、部件数值 Debug、端子列表、组键/成员/模式/长度位模式、偏好参考），返回 `AssemblyEquivalence { equal, differences }`，不修改任何一方。
+  - `Game::debug_summary()`：全局模式、content/schema、编号高水位、活动文档与每文档状态、模型版本、竞技场计数、`topo_epoch`、`edits_pending`、求解器、仿真时间/流速、绑定版本、计划缓存条数、撤销深度与内存。
+  - `Game::set_next_obj(base)`：只在 `Boot`/空工作区合法，其余返回 `InvalidTransition`。
+  - `Game::registry_validation()`：对当前注册表重跑启动校验（内容扩展用例用）。
+
+### 新 crate：`ccineud-testkit`（dev-only，`publish = false`）
+
+- workspace 新成员，依赖 `ccineud-main`（`testkit`）、`ccineud-common`（`content`）、`ccineud-core`、`ccineud-util`、`ccineud-lib`（`headless`）；产品 crate 不依赖它。
+- `Fixture`：`baseline()`（首版内容包），给出 `FixtureView`（名称 + `RegistryMeta` 的 schema/content/view）；夹具不做语义校验，校验仍由 `Game` 启动时统一执行。
+- `Peer`：检查型假渲染端——编码入站、解码出站、序号连续性、空工作区不发世界消息、`WorldFull` 重建镜像、`WorldDelta` 只接受「当前 + 1」并逐条应用 Add/Update/Remove、`Busy` 进度单调、未知文档/未知对象立即记错、`Ack`/`FileResult` 按请求号对账；保存消息日志与增量日志。
+- `Harness`：`boot`/`new_file`/`activate`/`cmd`/`ops`/`tick`/`tick_dt`/`session`/`session_mut`/`sim`/`registry`/`peer`/`debug`/`objects`/`doc_state`/`loading_phase`/`assert_invariants`；虚拟时钟只经 `Headless::set_clock` 注入；每个 tick 取定入站、投递出站，测试看不到本 tick 发出的消息。
+- `Sim`：`apply`（与 step 共用同一条命令应用函数）、`assembly`、`binding`、`rebuild_and_compare`、`world`。
+- `Oracle`：`INV-MODEL-01/03/04/05/06` 的主体与绑定报告；`assert_session_invariants` 对每个已加载文档运行。
+- `Rng`：splitmix64（`next_u64`/`below`/`range`/`pick`），不引入第三方随机库。
+- `Scenario`：每条构造方法 = 一条命令/运行操作，走协议路径并断言 `Ack` 成功；`element`/`structure`/`prop`/`line`（按元件 + 端口定位引脚）/`tap`/`state`/`group`/`undo`/`redo`。
+- 测试：`tests/it_asm.rs` 9 个（示例场景两全局节点与绑定、短线路组 `Resistive`、长线路组 `Mutual`、结构元件空单位、单元件重建不动其它单位句柄、拆组与撤销合并、脚本化增量等价（放置/连线/移动/改路由/改参数/删线/撤销/立塔/移塔/删塔）、绑定版本同步、篡改绑定被报告）；`tests/it_scenario.rs` 3 个（Scenario 协议路径冒烟、4 个种子 × 24 步随机编辑序列每步等价与不变式、拒绝的编辑不破坏装配）。
+- 本轮覆盖的用例：`IT-ASM-001..007/009..011/014..017` 的主要断言、`IT-BIND-001..005/011` 的主要断言、`IT-RAND` 的种子式骨架；`IT-ASM-008` 的随机化版本已接入（固定种子可复现）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 221（另 3 忽略）、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 9 + 3 + 1 doctest、`ccineud-util` 11。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **`WorldFull` 的线格式对象带 `obj`**：文档字段表只写「字段一一对应、引用换成 `ObjId`」，没有显式列对象自身的编号；实现把它补成每个线格式结构的第一个字段，并升 `PROTO`。
+2. **`GameSession::apply_cmd_batch` 是产品公开方法**：主循环 `Game::step` 与 `Sim` 共用它，所以没有像文档那样用 `testkit` 门控；`testkit` 只增加报告、原始借用与编号起点。
+3. **`Fixture` 的 `meta` 是 testkit 自己的 `RegistryMetaView`**：`proto` 里没有独立的 `RegistryMeta` 结构（只有消息变体），testkit 侧用 `schema/content/view` 三元组表达，不影响协议。
+4. **`Sim` 目前只实现 `apply`/`assembly`/`binding`/`rebuild_and_compare`/`world`**：`advance`、`force_solver_failure`、`set_solver_config` 属于仿真轮（M3），`Harness` 的文件操作、`Trace`/golden、`Fixture::minimal/extended/invalid` 属于文件与规模轮。
+5. **`Peer` 对 `Table`/`Snapshot` 只接受不校验**：显示表在 M3 接入，本轮测试不依赖它们。
+6. **绑定校验对「元件端子 → 计划网络槽」逐端子对照**，并把「每个部件端子已连接」作为硬断言；这也让内容里未连接的端子（发电机回流端）在测试中立即暴露。
+7. **随机编辑测试在同一文档上先用协议放置、之后只用 `Sim`**：混用两条路径会让 `Peer` 的镜像落后于真实版本（文档也要求同一语义只在一个层次断言）；`Sim` 侧不再发协议消息。
+8. **`Game::set_next_obj` 只在 `Boot`/空工作区生效**；`debug_summary` 的仿真/表/告警字段目前填默认值（0），随 M3 补齐。
+
 ## 本轮完成（第 3 轮）
 
 ### M1：编辑、撤销与增量装配
@@ -155,10 +208,10 @@
 
 ## 下一步（建议顺序）
 
-1. **M2 装配闭环**：写 `testkit` 的 `rebuild_and_compare` / `assembly_summary` / `binding_report`（或先在 `ccineud-main` 的 `#[cfg(test)]` 里做同等对照），把线路组矩阵性质、`finish_edits` 被拒 → `CoreInvalid`、`compact` 重映射补上；`Binding` 的完整校验与存档绑定表对账留在 M4。
-2. **M3 仿真与显示**：`Simulator` 的 10 Hz 推进、`RunState` 时钟/流速/暂停、注入刷新（256 次预算轮转）、显示表与快照（`Table`/`Snapshot` 接入新文件完成与结构提交）、告警/统计/历史、`TerrainCache`（按焦点排队、每 tick 地形预算、卸载迟滞）。
+1. **M2 收尾**：线路组矩阵性质测试（`IT-LINE-032/033`、`IT-ASM-014` 的黄金值）、`finish_edits` 被拒 → `CoreInvalid` 的内容夹具、`compact` 重映射、`IT-BIND-006..010/012`；把 `Sim::advance` 之外的 testkit 报告接全。
+2. **M3 仿真与显示**：`Simulator` 的 10 Hz 推进、`RunState` 时钟/流速/暂停、注入刷新（256 次预算轮转）、显示表与快照（`Table`/`Snapshot` 接入新文件完成与结构提交）、告警/统计/历史、`TerrainCache`（按焦点排队、每 tick 地形预算、卸载迟滞）；`Peer` 与 `Oracle` 随表/快照/告警补齐。
 3. **M4 存档**：`store` 二进制（magic/version/proto/schema/content + `WorldModel` + `RunState` + `Binding` + core `StateBlob` + UI blob + digest）、打开分阶段校验、绑定表对账；`Open`/`Save`/`SaveAs` 换掉临时 `BadRequest`。
-4. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总。
-5. **M6 规模与长跑**：`ccineud-testkit`（`Fixture`/`Scenario`/`Peer`/`Harness`/`Sim`/`Trace`/`Oracle`）与 `doc/integration-test.md` 的用例、性能观测（只记录不作门禁）。
+4. **M5 文件与多文档**：`file.<id>` 写入与删除、自动保存、关闭/退出语义、`FileResult` 与写完成顺序、`DocStatus` 每秒汇总；`Harness` 的文件操作与 `MemStorage` 适配。
+5. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
 
 每轮完成后更新本文件的「本轮完成」与差异清单，并保持 `cargo test --workspace` 全绿。

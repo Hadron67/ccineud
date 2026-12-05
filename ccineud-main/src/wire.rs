@@ -6,8 +6,8 @@
 //! translation per object.
 
 use ccineud_common::proto::{
-    self, BundleWire, DocId, ElementWire, LineWire, MainMsg, ModelOp, ObjPayload, Op, PinWire,
-    PortRefWire, PropWire, RouteNodeWire, RoutePortWire,
+    self, BundleWire, DocId, ElementWire, LineWire, MainMsg, ModelOp, ObjId, ObjPayload, Op,
+    PinWire, PortRefWire, PropWire, RouteNodeWire, RoutePortWire,
 };
 
 use crate::edit::undo::ObjBlob;
@@ -17,8 +17,9 @@ use crate::model::{
 };
 
 /// The wire form of an element.
-pub fn element(model: &WorldModel, element: &Element) -> ElementWire {
+pub fn element(model: &WorldModel, obj: ObjId, element: &Element) -> ElementWire {
     ElementWire {
+        obj,
         def: element.def,
         preset: element.preset,
         name: element.name.clone(),
@@ -51,7 +52,7 @@ pub fn element(model: &WorldModel, element: &Element) -> ElementWire {
 }
 
 /// The wire form of a line.
-pub fn line(model: &WorldModel, line: &Line) -> Option<LineWire> {
+pub fn line(model: &WorldModel, obj: ObjId, line: &Line) -> Option<LineWire> {
     let a = model.pin_id(line.a)?;
     let b = model.pin_id(line.b)?;
     let mut route = Vec::with_capacity(line.route.len());
@@ -68,6 +69,7 @@ pub fn line(model: &WorldModel, line: &Line) -> Option<LineWire> {
         }
     }
     Some(LineWire {
+        obj,
         def: line.def,
         name: line.name.clone(),
         a,
@@ -81,8 +83,9 @@ pub fn line(model: &WorldModel, line: &Line) -> Option<LineWire> {
 }
 
 /// The wire form of a prop.
-pub fn prop(prop: &crate::model::Prop) -> PropWire {
+pub fn prop(obj: ObjId, prop: &crate::model::Prop) -> PropWire {
     PropWire {
+        obj,
         def: prop.def,
         name: prop.name.clone(),
         map: prop.placement,
@@ -91,9 +94,10 @@ pub fn prop(prop: &crate::model::Prop) -> PropWire {
 }
 
 /// The wire form of a pin.
-pub fn pin(model: &WorldModel, pin: &Pin) -> Option<PinWire> {
+pub fn pin(model: &WorldModel, obj: ObjId, pin: &Pin) -> Option<PinWire> {
     let owner = model.element_id(pin.owner)?;
     Some(PinWire {
+        obj,
         owner,
         at: match pin.at {
             PortRef::Port(index) => PortRefWire::Port(index),
@@ -106,7 +110,7 @@ pub fn pin(model: &WorldModel, pin: &Pin) -> Option<PinWire> {
 }
 
 /// The wire form of a display bundle.
-pub fn bundle(model: &WorldModel, bundle: &Bundle) -> Option<BundleWire> {
+pub fn bundle(model: &WorldModel, obj: ObjId, bundle: &Bundle) -> Option<BundleWire> {
     let mut members = Vec::with_capacity(bundle.members.len());
     for member in &bundle.members {
         let reference = match member {
@@ -128,6 +132,7 @@ pub fn bundle(model: &WorldModel, bundle: &Bundle) -> Option<BundleWire> {
         members.push(reference?);
     }
     Some(BundleWire {
+        obj,
         label: bundle.label.clone(),
         expanded: bundle.expanded,
         members,
@@ -135,13 +140,15 @@ pub fn bundle(model: &WorldModel, bundle: &Bundle) -> Option<BundleWire> {
 }
 
 /// The wire payload of an object snapshot.
-pub fn payload(model: &WorldModel, blob: &ObjBlob) -> Option<ObjPayload> {
+pub fn payload(model: &WorldModel, obj: ObjId, blob: &ObjBlob) -> Option<ObjPayload> {
     match blob {
-        ObjBlob::Element(element) => Some(ObjPayload::Element(self::element(model, element))),
-        ObjBlob::Line(line) => self::line(model, line).map(ObjPayload::Line),
-        ObjBlob::Prop(prop) => Some(ObjPayload::Prop(self::prop(prop))),
-        ObjBlob::Pin(pin) => self::pin(model, pin).map(ObjPayload::Pin),
-        ObjBlob::Bundle(bundle) => self::bundle(model, bundle).map(ObjPayload::Bundle),
+        ObjBlob::Element(element) => {
+            Some(ObjPayload::Element(self::element(model, obj, element)))
+        }
+        ObjBlob::Line(line) => self::line(model, obj, line).map(ObjPayload::Line),
+        ObjBlob::Prop(prop) => Some(ObjPayload::Prop(self::prop(obj, prop))),
+        ObjBlob::Pin(pin) => self::pin(model, obj, pin).map(ObjPayload::Pin),
+        ObjBlob::Bundle(bundle) => self::bundle(model, obj, bundle).map(ObjPayload::Bundle),
     }
 }
 
@@ -149,20 +156,35 @@ pub fn payload(model: &WorldModel, blob: &ObjBlob) -> Option<ObjPayload> {
 pub fn world_full(doc: DocId, model: &WorldModel) -> MainMsg {
     let elements = model
         .elements()
-        .map(|(_, element)| self::element(model, element))
+        .filter_map(|(handle, element)| {
+            model
+                .element_id(handle)
+                .map(|obj| self::element(model, obj, element))
+        })
         .collect();
     let lines = model
         .lines()
-        .filter_map(|(_, line)| self::line(model, line))
+        .filter_map(|(handle, line)| {
+            model.line_id(handle).and_then(|obj| self::line(model, obj, line))
+        })
         .collect();
-    let props = model.props().map(|(_, prop)| self::prop(prop)).collect();
+    let props = model
+        .props()
+        .filter_map(|(handle, prop)| model.prop_id(handle).map(|obj| self::prop(obj, prop)))
+        .collect();
     let pins = model
         .pins()
-        .filter_map(|(_, pin)| self::pin(model, pin))
+        .filter_map(|(handle, pin)| {
+            model.pin_id(handle).and_then(|obj| self::pin(model, obj, pin))
+        })
         .collect();
     let bundles = model
         .bundles()
-        .filter_map(|(_, bundle)| self::bundle(model, bundle))
+        .filter_map(|(handle, bundle)| {
+            model
+                .bundle_id(handle)
+                .and_then(|obj| self::bundle(model, obj, bundle))
+        })
         .collect();
     let chunk_edits = model
         .map
@@ -209,7 +231,7 @@ pub fn world_delta(doc: DocId, model: &WorldModel, outcome: &EditOutcome) -> Opt
             payload: change
                 .blob
                 .as_ref()
-                .and_then(|blob| payload(model, blob)),
+                .and_then(|blob| payload(model, change.obj, blob)),
         });
     }
     Some(MainMsg::WorldDelta {

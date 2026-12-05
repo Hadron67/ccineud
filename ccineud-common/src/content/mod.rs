@@ -1185,7 +1185,11 @@ fn generator_def(b: &RegistryBuilder, symbol: Id<SymbolDef>) -> ElementDef {
         kg: Expr::lit(0.05),
         t_max: Expr::lit(1.0),
         freq_w: Expr::lit(1.0),
-        ports: (0..phases as u16).chain(std::iter::once(neutral)).collect(),
+        // The core generator has one voltage edge per phase: terminal `2k` is
+        // the phase and `2k+1` its return. Every return is the shared neutral.
+        ports: (0..phases as u16)
+            .flat_map(|phase| [phase, neutral])
+            .collect(),
     }];
     ElementDef {
         key: Key::new("element.generator"),

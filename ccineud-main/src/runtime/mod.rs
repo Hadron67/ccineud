@@ -299,6 +299,12 @@ impl Game {
         self.ids
     }
 
+    /// Sets the object-id high-water mark (test-only hook).
+    #[cfg(feature = "testkit")]
+    pub(crate) fn set_id_high_water(&mut self, base: u64) {
+        self.ids = base;
+    }
+
     /// The session of a loaded document.
     pub fn session(&self, doc: DocId) -> Option<&GameSession> {
         self.workspace

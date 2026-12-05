@@ -1,5 +1,5 @@
 [workspace]
-members = ["ccineud-core", "ccineud-util", "ccineud-common", "ccineud-lib", "ccineud-main"]
+members = ["ccineud-core", "ccineud-util", "ccineud-common", "ccineud-lib", "ccineud-main", "ccineud-testkit"]
 resolver = "2"
 
 [workspace.package]

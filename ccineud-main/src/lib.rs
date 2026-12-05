@@ -34,6 +34,8 @@ pub mod prim;
 pub mod registry;
 pub mod runtime;
 pub mod session;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 pub mod wire;
 pub mod workspace;
 

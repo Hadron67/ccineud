@@ -1,0 +1,15 @@
+[package]
+name = "ccineud-testkit"
+description = "ccineud integration-test harness: fixtures, protocol peer, scenario DSL and invariants"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ccineud-main = { path = "../ccineud-main", features = ["testkit"] }
+ccineud-common = { path = "../ccineud-common", features = ["content"] }
+ccineud-core = { path = "../ccineud-core" }
+ccineud-util = { path = "../ccineud-util" }
+ccineud-lib = { path = "../ccineud-lib", features = ["headless"] }

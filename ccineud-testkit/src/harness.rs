@@ -1,0 +1,397 @@
+//! The protocol-path harness: virtual clock, message pump and the `Game`.
+//!
+//! Everything goes through the real main loop: the harness encodes frames with
+//! the protocol codec, ticks the headless loop on an injected clock and hands
+//! the decoded outbound messages to the checking peer. It never calls into the
+//! model to make something happen; `Sim` exists for read-only inspection.
+
+use std::collections::BTreeSet;
+
+use ccineud_common::proto::{
+    self, BusyPhase, CmdOp, DocId, DocState, FileKind, FileOp, ObjId, RenderMsg, RuntimeOp,
+};
+use ccineud_common::registry::{Key, MapPreset, Registry};
+use ccineud_lib::headless::Headless;
+use ccineud_lib::runtime::main::{Flow, MainConfig};
+use ccineud_main::runtime::{AppMode, BuildInfo, FixedContent, Game, GameConfig, GameEnv};
+use ccineud_main::session::GameSession;
+use ccineud_main::testkit::DebugSummary;
+use ccineud_util::Id;
+
+use crate::fixture::{Fixture, FixtureView};
+use crate::oracle;
+use crate::peer::{AckView, Peer};
+use crate::sim::Sim;
+
+/// The deterministic virtual clock.
+#[derive(Copy, Clone, Debug)]
+pub struct VirtualClock {
+    /// Wall-clock seconds.
+    pub wall: f64,
+    /// Delta of the next tick.
+    pub dt: f64,
+    /// Tick counter.
+    pub tick: u64,
+}
+
+impl VirtualClock {
+    /// The default 60 Hz clock.
+    pub fn new() -> VirtualClock {
+        VirtualClock {
+            wall: 0.0,
+            dt: 1.0 / 60.0,
+            tick: 0,
+        }
+    }
+}
+
+impl Default for VirtualClock {
+    fn default() -> VirtualClock {
+        VirtualClock::new()
+    }
+}
+
+/// The parameters of one `FileCmd::New`.
+#[derive(Clone, Debug)]
+pub struct NewFileSpec {
+    /// Scene preset key.
+    pub preset: String,
+    /// Load level scale.
+    pub load_level: f64,
+    /// Start of day in seconds.
+    pub start_of_day: f64,
+}
+
+impl NewFileSpec {
+    /// A new file from a scene preset key.
+    pub fn preset(key: &str) -> NewFileSpec {
+        NewFileSpec {
+            preset: key.to_owned(),
+            load_level: 1.0,
+            start_of_day: 6.0 * 3600.0,
+        }
+    }
+
+    /// Sets the load level.
+    pub fn with_load_level(mut self, load_level: f64) -> NewFileSpec {
+        self.load_level = load_level;
+        self
+    }
+
+    /// Sets the start of day.
+    pub fn with_start_of_day(mut self, start_of_day: f64) -> NewFileSpec {
+        self.start_of_day = start_of_day;
+        self
+    }
+}
+
+/// The protocol-path harness.
+pub struct Harness {
+    fixture: FixtureView,
+    headless: Headless,
+    game: Game,
+    clock: VirtualClock,
+    peer: Peer,
+    req: u32,
+    booted: bool,
+    exited: bool,
+}
+
+impl std::fmt::Debug for Harness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Harness")
+            .field("fixture", &self.fixture.name)
+            .field("clock", &self.clock)
+            .field("docs", &self.game.workspace().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Harness {
+    /// A harness around one content fixture.
+    pub fn new(fixture: Fixture) -> Harness {
+        let view = fixture.view();
+        let registry = fixture.registry;
+        let game = Game::with_env(GameEnv {
+            content: Box::new(FixedContent::new(registry)),
+            config: GameConfig::default(),
+            build: BuildInfo::default(),
+        });
+        Harness {
+            fixture: view,
+            headless: Headless::new(MainConfig::new("ccineud-testkit")),
+            game,
+            clock: VirtualClock::new(),
+            peer: Peer::new(),
+            req: 0,
+            booted: false,
+            exited: false,
+        }
+    }
+
+    /// The fixture view.
+    pub fn fixture(&self) -> &FixtureView {
+        &self.fixture
+    }
+
+    /// Boots to an empty workspace.
+    pub fn boot(&mut self) {
+        let bytes = self.peer.send(&RenderMsg::Ready { proto: proto::PROTO });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            let booted = matches!(self.game.mode(), AppMode::Workspace)
+                && self.peer.active().is_none()
+                && self.peer.docs().count() == 0;
+            if booted && self.busy_none() {
+                self.booted = true;
+                return;
+            }
+        }
+        panic!(
+            "the harness did not reach an empty workspace: mode {:?}, docs {:?}",
+            self.game.mode(),
+            self.game.workspace().ids()
+        );
+    }
+
+    fn busy_none(&self) -> bool {
+        self.peer.docs().all(|(_, mirror)| mirror.busy.is_none())
+    }
+
+    /// One tick with the default delta.
+    pub fn tick(&mut self) {
+        self.tick_dt(self.clock.dt);
+    }
+
+    /// One tick with an explicit delta.
+    pub fn tick_dt(&mut self, dt: f64) {
+        if self.exited {
+            panic!("tick after the loop exited");
+        }
+        if !dt.is_finite() || dt < 0.0 {
+            // The library passes the value through unclamped; the handler owns
+            // the defensive path, so negative/NaN deltas are allowed here.
+        }
+        self.clock.dt = dt;
+        self.clock.wall += dt.max(0.0);
+        self.peer.set_tick(self.clock.tick);
+        self.headless
+            .set_clock(self.clock.wall, dt as f32);
+        let flow = self.headless.tick(&mut self.game);
+        if flow == Flow::Exit {
+            self.peer.mark_quit();
+            self.exited = true;
+        }
+        for message in self.headless.take_to_render() {
+            self.peer.ingest(message.as_bytes());
+        }
+        self.peer.assert_no_errors();
+        self.clock.tick += 1;
+    }
+
+    /// The next request number (shared by file, command and operation requests).
+    pub fn next_req(&mut self) -> u32 {
+        self.req = self.req.wrapping_add(1).max(1);
+        self.req
+    }
+
+    /// Opens a new file and waits for the document to finish loading.
+    pub fn new_file(&mut self, spec: &NewFileSpec) -> DocId {
+        assert!(self.booted, "boot() before new_file()");
+        let registry = self
+            .game
+            .registry()
+            .cloned()
+            .expect("a registry is loaded");
+        let map = preset_id(&registry, &spec.preset);
+        let before: BTreeSet<DocId> = self.game.workspace().ids().into_iter().collect();
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::New {
+                kind: FileKind::Save,
+                map,
+                load_level: spec.load_level,
+                start_of_day: spec.start_of_day,
+            },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..64 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                if let Err(code) = result {
+                    panic!("new file failed: {code:?}");
+                }
+            }
+            let docs = self.game.workspace().ids();
+            if let Some(doc) = docs.iter().find(|doc| !before.contains(doc)) {
+                if self.game.session(*doc).is_some() {
+                    return *doc;
+                }
+            }
+        }
+        panic!("the new document did not finish loading");
+    }
+
+    /// Activates an open document.
+    pub fn activate(&mut self, doc: DocId) {
+        let req = self.next_req();
+        let bytes = self.peer.send(&RenderMsg::FileCmd {
+            req,
+            op: FileOp::Activate { doc },
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..8 {
+            self.tick();
+            if let Some(result) = self.peer.take_file_result(req) {
+                assert_eq!(result, Ok(()), "activate failed");
+                return;
+            }
+        }
+        panic!("activate was not acknowledged");
+    }
+
+    /// Sends one command batch and waits for its `Ack`.
+    pub fn cmd(&mut self, doc: DocId, ops: &[CmdOp]) -> AckView {
+        let req = self.next_req();
+        let delta_start = self.peer.deltas().len();
+        let bytes = self.peer.send(&RenderMsg::Cmd {
+            doc,
+            req,
+            ops: ops.to_vec(),
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..16 {
+            self.tick();
+            if let Some(mut ack) = self.peer.take_ack(doc, req) {
+                ack.delta = self
+                    .peer
+                    .deltas()
+                    .iter()
+                    .skip(delta_start)
+                    .filter(|(delta_doc, _, _)| *delta_doc == doc)
+                    .flat_map(|(_, _, ops)| ops.iter().cloned())
+                    .collect();
+                return ack;
+            }
+        }
+        panic!("command batch {req} was not acknowledged");
+    }
+
+    /// Sends one runtime-operation batch and waits for its `Ack`.
+    pub fn ops(&mut self, doc: DocId, ops: &[RuntimeOp]) -> AckView {
+        let req = self.next_req();
+        let delta_start = self.peer.deltas().len();
+        let bytes = self.peer.send(&RenderMsg::Ops {
+            doc,
+            req,
+            ops: ops.to_vec(),
+        });
+        self.headless.push_bytes(bytes);
+        for _ in 0..16 {
+            self.tick();
+            if let Some(mut ack) = self.peer.take_ack(doc, req) {
+                ack.delta = self
+                    .peer
+                    .deltas()
+                    .iter()
+                    .skip(delta_start)
+                    .filter(|(delta_doc, _, _)| *delta_doc == doc)
+                    .flat_map(|(_, _, ops)| ops.iter().cloned())
+                    .collect();
+                return ack;
+            }
+        }
+        panic!("operation batch {req} was not acknowledged");
+    }
+
+    /// The game composition root.
+    pub fn game(&self) -> &Game {
+        &self.game
+    }
+
+    /// The loaded session of a document.
+    pub fn session(&self, doc: DocId) -> &GameSession {
+        self.game
+            .session(doc)
+            .unwrap_or_else(|| panic!("document {doc:?} is not loaded"))
+    }
+
+    /// The loaded session of a document, mutably (for `Sim` only).
+    pub fn session_mut(&mut self, doc: DocId) -> &mut GameSession {
+        self.game
+            .session_mut(doc)
+            .unwrap_or_else(|| panic!("document {doc:?} is not loaded"))
+    }
+
+    /// The direct-path simulator view of one document.
+    pub fn sim(&mut self, doc: DocId) -> Sim<'_> {
+        Sim::new(self.session_mut(doc))
+    }
+
+    /// The current registry.
+    pub fn registry(&self) -> &Registry {
+        self.game.registry().expect("a registry is loaded")
+    }
+
+    /// The checking peer.
+    pub fn peer(&self) -> &Peer {
+        &self.peer
+    }
+
+    /// The mutable checking peer.
+    pub fn peer_mut(&mut self) -> &mut Peer {
+        &mut self.peer
+    }
+
+    /// The debug summary of the composition root.
+    pub fn debug(&self) -> DebugSummary {
+        self.game.debug_summary()
+    }
+
+    /// The object ids the peer currently sees for a document.
+    pub fn objects(&self, doc: DocId) -> Vec<(ObjId, proto::ObjKind)> {
+        self.peer
+            .objects(doc)
+            .map(|objects| objects.iter().map(|(id, kind)| (*id, *kind)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Runs the assembly/model invariants on every loaded document.
+    pub fn assert_invariants(&self) {
+        self.peer.assert_no_errors();
+        for doc in self.game.workspace().ids() {
+            if let Some(session) = self.game.session(doc) {
+                oracle::assert_session_invariants(session);
+            }
+        }
+    }
+
+    /// The document state the peer currently believes.
+    pub fn doc_state(&self, doc: DocId) -> DocState {
+        self.peer
+            .doc(doc)
+            .map(|mirror| mirror.state)
+            .unwrap_or(DocState::Loading)
+    }
+
+    /// The last loading phase seen for a document.
+    pub fn loading_phase(&self, doc: DocId) -> Option<(BusyPhase, f32)> {
+        self.peer.doc(doc).and_then(|mirror| mirror.busy)
+    }
+
+    /// Whether the loop exited.
+    pub fn exited(&self) -> bool {
+        self.exited
+    }
+}
+
+fn preset_id(registry: &Registry, key: &str) -> Id<MapPreset> {
+    let index = registry
+        .map_presets
+        .iter()
+        .position(|preset| preset.key == Key::new(key))
+        .unwrap_or_else(|| panic!("unknown scene preset {key}"));
+    Id::new(index as u32)
+}

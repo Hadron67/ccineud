@@ -1,0 +1,59 @@
+//! The direct path: a thin wrapper over one `GameSession`.
+//!
+//! `Sim` is used for properties the protocol cannot show (assembly equivalence,
+//! ownership tables, plan caches). Every mutating call goes through the same
+//! function the main loop uses; `Sim` never re-implements semantics.
+
+use ccineud_common::proto::CmdOp;
+use ccineud_main::edit::EditOutcome;
+use ccineud_main::game::GameWorld;
+use ccineud_main::session::GameSession;
+use ccineud_main::testkit::{AssemblyEquivalence, AssemblySummary, BindingReport};
+
+/// A direct-path view of one loaded document.
+#[derive(Debug)]
+pub struct Sim<'a> {
+    session: &'a mut GameSession,
+    applied: u64,
+}
+
+impl<'a> Sim<'a> {
+    /// Wraps a session (the world must already be loaded).
+    pub fn new(session: &'a mut GameSession) -> Sim<'a> {
+        Sim {
+            session,
+            applied: 0,
+        }
+    }
+
+    /// Applies one command batch through the shared edit path.
+    pub fn apply(&mut self, cmds: &[CmdOp]) -> EditOutcome {
+        self.applied += 1;
+        self.session.apply_cmd_batch(cmds)
+    }
+
+    /// The assembly summary of the current session.
+    pub fn assembly(&self) -> AssemblySummary {
+        self.session.assembly_summary()
+    }
+
+    /// The ownership-table report of the current session.
+    pub fn binding(&self) -> BindingReport {
+        self.session.binding_report()
+    }
+
+    /// Compares the incremental assembly with a full reassembly.
+    pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence {
+        self.session.rebuild_and_compare()
+    }
+
+    /// The product read-only world view.
+    pub fn world(&self) -> &GameWorld {
+        &self.session.world
+    }
+
+    /// The number of batches applied through this view.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+}

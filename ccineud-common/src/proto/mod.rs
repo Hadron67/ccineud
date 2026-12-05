@@ -18,7 +18,7 @@ use crate::registry::{
 use crate::wire_struct;
 
 /// Wire protocol version; exchanged in `Ready`/`Welcome`.
-pub const PROTO: u16 = 1;
+pub const PROTO: u16 = 2;
 
 /// A document's open-instance id. Never reused within one instance.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -715,6 +715,8 @@ impl Decode for RouteNodeWire {
 /// Wire form of an element.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementWire {
+    /// Object id.
+    pub obj: ObjId,
     /// Element definition.
     pub def: Id<ElementDef>,
     /// Preset index.
@@ -744,6 +746,7 @@ pub struct ElementWire {
 }
 
 wire_struct!(ElementWire {
+    obj: ObjId,
     def: Id<ElementDef>,
     preset: u16,
     name: String,
@@ -762,6 +765,8 @@ wire_struct!(ElementWire {
 /// Wire form of a line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineWire {
+    /// Object id.
+    pub obj: ObjId,
     /// Line definition.
     pub def: Id<ElementDef>,
     /// Player-given name.
@@ -783,6 +788,7 @@ pub struct LineWire {
 }
 
 wire_struct!(LineWire {
+    obj: ObjId,
     def: Id<ElementDef>,
     name: String,
     a: ObjId,
@@ -797,6 +803,8 @@ wire_struct!(LineWire {
 /// Wire form of a prop.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropWire {
+    /// Object id.
+    pub obj: ObjId,
     /// Definition.
     pub def: Id<ElementDef>,
     /// Player-given name.
@@ -808,6 +816,7 @@ pub struct PropWire {
 }
 
 wire_struct!(PropWire {
+    obj: ObjId,
     def: Id<ElementDef>,
     name: String,
     map: (TileRect, u8),
@@ -817,6 +826,8 @@ wire_struct!(PropWire {
 /// Wire form of a pin.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PinWire {
+    /// Object id.
+    pub obj: ObjId,
     /// Owning element.
     pub owner: ObjId,
     /// Port or tap.
@@ -830,6 +841,7 @@ pub struct PinWire {
 }
 
 wire_struct!(PinWire {
+    obj: ObjId,
     owner: ObjId,
     at: PortRefWire,
     frame: DiagramPos,
@@ -840,6 +852,8 @@ wire_struct!(PinWire {
 /// Wire form of a display bundle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleWire {
+    /// Object id.
+    pub obj: ObjId,
     /// Label.
     pub label: String,
     /// Whether the bundle is expanded.
@@ -849,6 +863,7 @@ pub struct BundleWire {
 }
 
 wire_struct!(BundleWire {
+    obj: ObjId,
     label: String,
     expanded: bool,
     members: Vec<ObjRef>,
