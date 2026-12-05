@@ -23,6 +23,7 @@ use crate::fixture::{Fixture, FixtureView};
 use crate::oracle;
 use crate::peer::{AckView, Peer};
 use crate::sim::Sim;
+use crate::trace::Trace;
 
 /// The deterministic virtual clock.
 #[derive(Copy, Clone, Debug)]
@@ -93,6 +94,7 @@ pub struct Harness {
     game: Game,
     clock: VirtualClock,
     peer: Peer,
+    trace: Trace,
     req: u32,
     booted: bool,
     exited: bool,
@@ -124,10 +126,24 @@ impl Harness {
             game,
             clock: VirtualClock::new(),
             peer: Peer::new(),
+            trace: Trace::new(),
             req: 0,
             booted: false,
             exited: false,
         }
+    }
+
+    /// A harness whose process-wide object id base is set before boot.
+    ///
+    /// Two harnesses built with different bases run the same script with
+    /// different `ObjId` values; the normalised trace must still agree.
+    pub fn new_with_id_base(fixture: Fixture, base: u64) -> Harness {
+        let mut harness = Harness::new(fixture);
+        harness
+            .game
+            .set_next_obj(base)
+            .expect("the object id base can be set before boot");
+        harness
     }
 
     /// The fixture view.
@@ -179,6 +195,7 @@ impl Harness {
         self.peer.set_tick(self.clock.tick);
         self.headless
             .set_clock(self.clock.wall, dt as f32);
+        let trace_start = self.peer.messages().len();
         let flow = self.headless.tick(&mut self.game);
         if flow == Flow::Exit {
             self.peer.mark_quit();
@@ -186,6 +203,13 @@ impl Harness {
         }
         for message in self.headless.take_to_render() {
             self.peer.ingest(message.as_bytes());
+        }
+        for index in trace_start..self.peer.messages().len() {
+            let recorded = &self.peer.messages()[index];
+            let tick = recorded.tick;
+            let seq = recorded.seq;
+            let message = recorded.message.clone();
+            self.trace.record_message(tick, seq, &message);
         }
         self.peer.assert_no_errors();
         self.clock.tick += 1;
@@ -612,6 +636,26 @@ impl Harness {
     /// The mutable checking peer.
     pub fn peer_mut(&mut self) -> &mut Peer {
         &mut self.peer
+    }
+
+    /// The deterministic event trace.
+    pub fn trace(&self) -> &Trace {
+        &self.trace
+    }
+
+    /// The trace, mutably (for explicit event injection in tests).
+    pub fn trace_mut(&mut self) -> &mut Trace {
+        &mut self.trace
+    }
+
+    /// Clears the trace and its normalisation maps.
+    pub fn clear_trace(&mut self) {
+        self.trace.clear();
+    }
+
+    /// The canonical text dump of the trace.
+    pub fn trace_dump(&self) -> String {
+        self.trace.dump()
     }
 
     /// The debug summary of the composition root.

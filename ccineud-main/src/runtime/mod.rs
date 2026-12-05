@@ -646,6 +646,7 @@ impl Game {
     ) {
         let existed = self.workspace.remove(doc).is_some();
         self.autosave_check.remove(&doc);
+        self.sent_diag.remove(&doc);
         if !existed {
             return;
         }
@@ -732,6 +733,7 @@ impl Game {
                 }
                 self.workspace.remove(doc);
                 self.autosave_check.remove(&doc);
+                self.sent_diag.remove(&doc);
                 self.send_workspace();
                 self.send_file_result(req, op, Some(doc), Some(file), Ok(()));
             }
@@ -1201,6 +1203,7 @@ impl Game {
             .and_then(|job| job.request.clone());
         self.workspace.remove(doc);
         self.autosave_check.remove(&doc);
+        self.sent_diag.remove(&doc);
         self.send_workspace();
         if let Some((cancelled_req, cancelled_op)) = cancelled {
             self.send_file_result(cancelled_req, cancelled_op, Some(doc), None, Ok(()));
@@ -1797,14 +1800,22 @@ impl Game {
             Some(session) => session.diagnostic_items(),
             None => return,
         };
+        if items.is_empty() {
+            // The empty list is announced once (on load, and again when a
+            // non-empty list clears), not after every batch.
+            match self.sent_diag.get(&doc) {
+                Some(previous) if previous.is_empty() => return,
+                _ => {
+                    self.sent_diag.insert(doc, Vec::new());
+                    self.send(MainMsg::Diag { doc, items });
+                }
+            }
+            return;
+        }
         if self.sent_diag.get(&doc) == Some(&items) {
             return;
         }
-        if items.is_empty() {
-            self.sent_diag.remove(&doc);
-        } else {
-            self.sent_diag.insert(doc, items.clone());
-        }
+        self.sent_diag.insert(doc, items.clone());
         self.send(MainMsg::Diag { doc, items });
     }
 
@@ -1963,6 +1974,7 @@ impl Game {
             .and_then(|job| job.request.clone());
         self.workspace.remove(doc);
         self.autosave_check.remove(&doc);
+        self.sent_diag.remove(&doc);
         if let Some((req, op)) = request {
             self.send_file_result(req, op, Some(doc), None, Err(code));
         }

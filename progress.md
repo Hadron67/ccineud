@@ -4,6 +4,62 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 12 轮）：M6 第一部分（夹具、Trace/golden、确定性门禁）
+
+### 内容夹具
+
+- `Fixture::minimal()`：手算规模的最小注册表，包含两个端口的 `element.minimal`（单电阻、1 个参数、1 个状态槽、1 个端口通用度量）、`element.grounding.minimal`（`WorldGround ↔ Earth` 接地电阻）、`element.tower.minimal`（2 挂点结构元件）、`line.minimal`（8 列导体表）、`prop.minimal`、1 种地块、1 个 `Uniform` 地图规格、1 个场景预设 `preset.minimal`、1 条统计规则。世界可直接装配、推进、保存与重开。
+- `Fixture::invalid(rule)`：用同一套构造器逐条违反启动校验 1..=6、8..=11，并且只违反一条：
+  - 1 端口绑定到不存在的网络；2 原语表达式引用不存在的参数；3 状态默认值类型不符；4 定义声明不存在的度量；5 占地为空；6 符号下标越界；8 预设指向不存在的地图规格；9 电气元件声明挂点；10 无 `grounding` 标签却含 `Earth` 网络；11 线路定义缺导体表。
+  - 7（无跨实例引用）在类型化局部下标下没有可表达的违规，`invalid(7)` 返回合法的 minimal 注册表，测试只覆盖可构造的十条。
+- 启动校验补上第 3 条的可行部分（`registry::validate_states`）：`StateType` 与 `StateValue` 变体必须一致，`Real` 默认值必须有限。`Param`/表达式引用越界仍由第 2 条编译检查报告。
+
+### `Trace` 与 golden
+
+- 新增 `ccineud-testkit/src/trace.rs`：
+  - 事件：`Msg`（方向、种类、序号、文档）、`File`、`Workspace`、`Ack`、`Delta`、`Table`、`Snapshot`、`DocStatus`、`Alarm`；`Peer` 收到的每条出站消息都会转成事件。
+  - 归一化：`tick` 以本次 trace 的第一条事件为 0（同实例重放不依赖绝对 tick）；`DocId`/`FileId`/`ObjId`/请求号按首次出现顺序映射成 `#n`/`f#n`/`o#n`/`r#n`；消息序号按「确定性消息」重新编号，不保留墙上时钟消息造成的空洞。
+  - 规范 dump 去除墙上时钟周期驱动的 `Snapshot`/`SimStatus`/`DocStatus`/`Stats`，因为它们在一个固定 tick 脚本里的条数取决于脚本开始时的墙上时间；`events()` 仍保留全部原始事件供调试。
+  - `digest()` 是 dump 的 FNV-1a；`assert_same()` 打印首个差异及其上下文。
+- golden 助手：`assert_golden(name, dump)` / `golden_path`，文件放在 `ccineud-testkit/tests/golden/<case>.txt`，`UPDATE_GOLDEN=1` 显式重写。首个 golden `det_minimal.txt`（754 行）覆盖 minimal 夹具的加载、放置、连线、状态写入、100 条编辑与关闭。
+- `Harness` 新增 `trace()`/`trace_mut()`/`clear_trace()`/`trace_dump()`，每个 tick 把新收到的出站消息写入 trace；新增 `new_with_id_base(fixture, base)`，在 boot 前设置 `Game` 的 `ObjId` 起点。
+
+### 诊断消息修复
+
+- `sync_diagnostics` 以前在诊断列表为空时每次都发一条空 `Diag`（`sent_diag` 中不存在空列表，比较永远不相等）。现在空列表只在加载后与「由非空清空」时各广播一次；关闭/打开失败/取消加载时同步清理 `sent_diag`，避免同一 `DocId` 复用后把上一次的缓存带进新文档。这是本轮确定性测试暴露出的产品缺陷。
+
+### 测试
+
+- `tests/it_registry.rs` 4 个：baseline 构造确定性；十条可构造的违规都进入 `Fatal { ContentInvalid }` 且 `items[].rule` 指向目标规则；minimal 夹具可启动、放置三个对象、接线、绑定有效并推进 30 tick；minimal 世界可另存、关闭、重开。
+- `tests/it_det.rs` 3 个：`IT-DET-001` 同实例关闭后重放 100 条命令，`Trace::assert_same` 与 digest 相同；`IT-DET-002` 两个实例（`ObjId` 基数 0 / 10000）归一化轨迹相同；`IT-DET-004` 同一模型两次整体重装对照一致。
+- `tests/it_boundary.rs` 4 个静态门禁：testkit 是 dev-only workspace 成员且产品 crate 不依赖它；main/testkit 源码不含 `Rc`/`Arc`/`Cell`/`RefCell`/`UnsafeCell`/`unsafe`；common 不依赖 main/render，lib 不依赖 main/common/render；测试文件名前缀与 `#[test]` 存在性。
+- 新增 `tests/golden/det_minimal.txt`。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 172 单元 + 49 集成（另 4 忽略）、`ccineud-lib` 9、`ccineud-main` 27 + 16 + 13、`ccineud-testkit` 6（it_alarm）+ 10（it_asm）+ 6（it_bind）+ 4（it_boundary）+ 3（it_det）+ 8（it_file）+ 4（it_map）+ 3（it_ops）+ 4（it_registry）+ 9（it_save）+ 3（it_scenario）+ 8（it_scene）+ 1 doctest、`ccineud-util` 12。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **启动校验第 3 条只覆盖默认值**：第 3 条还要求「每个槽位有默认值、被表达式引用的槽位存在」；前者由 `StateSlotDef` 的结构保证，后者的越界引用在表达式编译时按第 2 条报告。当前第 3 条只检查默认值的类型与有限性，`invalid(3)` 用类型不符触发。
+2. **第 7 条没有可构造的违规**：`BuildSpec` 只使用本定义内的 `u16` 原语/网络下标，无法表达跨实例引用；`invalid(7)` 因而退化为合法注册表，`IT-REG-002` 只断言 1..=6、8..=11。
+3. **minimal 夹具多一个接地元件定义**：文档的 minimal 清单只列 1 个元件定义；为了让两个元件与一条线路组成可求解、可推进的世界，夹具额外提供 `element.grounding.minimal` 作为电位参考，其余内容按清单收缩到 1 份。
+4. **minimal 的统计规则读取端口电压**：文档要求 1 个度量、1 条规则；实现用 `PinVoltage` 作为唯一度量并让统计规则聚合它，但 `sim::stats` 只对 `Param`/`State` 来源求值，所以统计值恒为 0。规则的存在性与校验链路已覆盖，数值语义留待需要统计断言时再调整（或加第二个度量）。
+5. **Trace 的规范 dump 会丢弃墙上时钟周期消息**：`Snapshot`/`SimStatus`/`DocStatus`/`Stats` 的条数与墙上相位相关，若不丢弃，`IT-DET-001` 的「关闭后重放」无法得到相同 digest。`events()` 仍保留全部事件；只影响 dump/digest/golden。
+6. **Trace 的消息序号是重新编号的**：dump 中的 `seq` 是「确定性消息」的连续序号，不是线格式里的原始 `seq`；这样被丢弃的周期消息不会留下空洞，也不依赖进程内的发送计数。
+7. **tick 以 trace 首事件为 0**：同一脚本在不同绝对 tick 开始时有相同 dump；跨实例（不同 `ObjId` 基数）也一致。真机上若需要绝对 tick，可直接读 `events()`，但那是调试信息，不参与摘要。
+8. **空 `Diag` 的广播点改变**：以前每个批次都发空 `Diag`；现在只在加载后和由非空清空时发一次。渲染端如果依赖「每批都收到空 Diag」需要改为按内容变化处理。
+9. **golden 只覆盖一个小世界**：`det_minimal` 是唯一的 golden；文档要求的更多协议形状黄金文件随 `extended`/`stress` 夹具一起留到下一轮。
+
+### 下一步（建议顺序）
+
+1. **夹具补齐**：`Fixture::extended`（避雷器、64 挂点塔、新地块/地图物/符号/度量/规则/预设）与 `Fixture::stress`（64 相、128 端口、16 内部网络），以及 `alternate_thresholds`；补 `IT-REG-012/018/010/011/017`。
+2. **M6 用例主体**：`tests/it_random.rs`（固定 64 seed × 200 步、失败收缩）、`tests/it_robust.rs`（极端输入、10k 消息、dt 序列、编号回绕）、`tests/it_perf.rs`（`#[ignore]` 的 12 条规模/长跑用例）。
+3. **CI 分阶段**：把 `check`/`test-fast`/`test-random`/`test-nightly`/`test-release` 落成脚本或配置，并让 `UPDATE_GOLDEN=1` 的更新在 review 中单独可见。
+4. **确定性补强**：`IT-DET-003`（保存后续跑 vs 原地续跑的 Snapshot 摘要）、`IT-DET-011`（录制/回放）、更多 golden。
+5. **既有待办**：`IT-REG` 其余负例与 `IT-PERF/ROBUST` 用例、存档补强、告警细化、地图/场景编辑器。
+
 ## 本轮完成（第 11 轮）：启动校验第 4 条（度量与规则）
 
 ### 校验内容（`registry::validate_metrics_and_rules`）

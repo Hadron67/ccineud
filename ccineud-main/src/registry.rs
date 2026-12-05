@@ -33,6 +33,7 @@ pub fn validate(registry: &Registry) -> Vec<ContentErrorItem> {
     for def in &registry.element_defs {
         let key = def.key.as_str();
         validate_ports_nets(def, key, &mut errors, &mut rule);
+        validate_states(def, key, &mut errors, &mut rule);
         validate_expressions(def, key, &mut errors, &mut rule);
         validate_placement(def, registry, key, &mut errors, &mut rule);
         validate_route_ports(def, key, &mut errors, &mut rule);
@@ -57,6 +58,34 @@ fn prim_nets(prim: &PrimDef) -> Vec<u16> {
         | PrimDef::Vsc { ports, .. }
         | PrimDef::Lcc { ports, .. } => ports.clone(),
         PrimDef::Source { a, b, .. } => vec![*a, *b],
+    }
+}
+
+/// Validation rule 3: every state slot has a default whose type matches the
+/// schema and whose value is representable (reals must be finite).
+fn validate_states(
+    def: &ElementDef,
+    key: &str,
+    errors: &mut Vec<ContentErrorItem>,
+    rule: &mut impl FnMut(u8, Option<&str>, String, &mut Vec<ContentErrorItem>),
+) {
+    use ccineud_common::registry::{StateType, StateValue};
+    for (index, slot) in def.states.iter().enumerate() {
+        let valid = match (slot.ty, &slot.default) {
+            (StateType::Bool, StateValue::Bool(_)) => true,
+            (StateType::Int, StateValue::Int(_)) => true,
+            (StateType::Enum, StateValue::Enum(_)) => true,
+            (StateType::Real, StateValue::Real(value)) => value.is_finite(),
+            _ => false,
+        };
+        if !valid {
+            rule(
+                3,
+                Some(key),
+                format!("state slot {index} default does not match its type"),
+                errors,
+            );
+        }
     }
 }
 

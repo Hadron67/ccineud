@@ -5,8 +5,11 @@
 //! the harness side. Fixtures never call the semantic registry validator: that
 //! is the job of `Game` at boot, exactly as in production.
 
-use ccineud_common::registry::RegistryView;
-use ccineud_common::registry::Registry;
+use ccineud_common::registry::prelude::*;
+use ccineud_common::registry::{
+    column, DataTable, Registry, RegistryView, SurfaceAppearance, TilePlace,
+};
+use ccineud_util::Id;
 
 /// The presentation metadata of a fixture (the payload of `RegistryMeta`).
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +40,112 @@ impl Fixture {
         }
     }
 
+    /// A tiny hand-computable registry: one two-terminal element, one
+    /// grounding grid, one two-anchor tower, one line definition, one map prop,
+    /// one tile, one uniform map, one scene preset, one metric and one statistic
+    /// rule.
+    ///
+    /// The electrical world is deliberately minimal but solvable: two copies of
+    /// `element.minimal` tied together and grounded through
+    /// `element.grounding.minimal` give the core a potential reference, so the
+    /// usual edit/save/simulation assertions can run on a world whose golden
+    /// values are easy to read.
+    pub fn minimal() -> Fixture {
+        Fixture {
+            name: "minimal",
+            registry: build_minimal(),
+        }
+    }
+
+    /// A registry that deliberately violates one startup rule.
+    ///
+    /// Rules 1..=6 and 8..=11 have a direct data representation and are
+    /// violated one at a time. Rule 7 ("no cross-instance references") is a
+    /// construction invariant of the typed indices used by `BuildSpec`: a
+    /// definition can only name its own primitives and networks, so no registry
+    /// can violate it. `invalid(7)` therefore returns the valid minimal
+    /// registry; the caller should treat rule 7 as covered by construction.
+    ///
+    /// The fixture never validates; the violation is detected by the same
+    /// startup path as production content.
+    pub fn invalid(rule: u8) -> Fixture {
+        let mut registry = build_minimal();
+        match rule {
+            1 => {
+                // A port bound to a network slot that does not exist.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.build.port_binds.push(PortBind { port: 0, net: 99 });
+            }
+            2 => {
+                // A primitive expression that references a missing parameter.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.build.prims[0] = PrimDef::Resistor {
+                    r: Expr::Param(Id::new(99)),
+                    a: 0,
+                    b: 1,
+                };
+            }
+            3 => {
+                // A state slot whose default does not match its schema type.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.states[0].default = StateValue::Real(1.0);
+            }
+            4 => {
+                // A definition declaring a metric that does not exist.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.metrics.push(Id::new(99));
+            }
+            5 => {
+                // An empty footprint.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.place.footprint = (0, 0);
+            }
+            6 => {
+                // A symbol index outside the symbol table.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.visuals.symbol = Id::new(99);
+            }
+            7 => {}
+            8 => {
+                // A scene preset pointing at a missing map specification.
+                let preset = registry
+                    .map_presets
+                    .iter_mut()
+                    .find(|preset| preset.key.as_str() == "preset.minimal")
+                    .expect("minimal preset");
+                preset.map = Id::new(99);
+            }
+            9 => {
+                // An electrical element declaring a route anchor.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.route_ports.push(RoutePortDef {
+                    key: Key::new("route.invalid"),
+                    name_key: L10nKey::new("route.invalid"),
+                    circuit: 0,
+                    phase: 0,
+                    pos_x: Expr::lit(0.0),
+                    pos_y: Expr::lit(0.0),
+                    height: Expr::lit(1.0),
+                });
+            }
+            10 => {
+                // An earth net on a definition without the grounding tag.
+                let def = minimal_def_mut(&mut registry, "element.minimal");
+                def.build.nets.push(NetDef::Earth);
+            }
+            11 => {
+                // A line definition without a conductor table.
+                let def = minimal_def_mut(&mut registry, "line.minimal");
+                def.conductor_table = None;
+            }
+            other => panic!("unknown startup rule {other}"),
+        }
+        Fixture {
+            name: "invalid",
+            registry,
+        }
+    }
+
     /// The content hash and schema of the fixture.
     pub fn meta(&self) -> RegistryMetaView {
         RegistryMetaView {
@@ -62,4 +171,485 @@ pub struct FixtureView {
     pub name: &'static str,
     /// The registry metadata sent through `RegistryMeta`.
     pub meta: RegistryMetaView,
+}
+
+// ---------------------------------------------------------------------------
+// the minimal registry
+// ---------------------------------------------------------------------------
+
+fn build_minimal() -> Registry {
+    let mut b = RegistryBuilder::new(&["grounding", "land", "tree", "tower", "wire"]);
+
+    let unit = b.push_unit(UnitDef {
+        key: Key::new("unit.kv"),
+        decimals: 2,
+    });
+
+    // r0, x0, c0, kx, kc, ampacity, sag ratio, mutual threshold.
+    let conductor = b.push_table(DataTable {
+        key: Key::new("table.conductor.minimal"),
+        columns: vec![column::REAL; 8],
+        rows: vec![vec![0.1, 0.3, 1.0e-8, 0.0, 0.0, 600.0, 0.03, 1.0]],
+    });
+
+    let pin_voltage = b.push_metric(Metric {
+        key: Key::new("metric.minimal.pin_voltage"),
+        name_key: L10nKey::new("metric.minimal.pin_voltage"),
+        unit,
+        decimals: 2,
+        source: MetricSource::PinVoltage {
+            qty: VoltageQty::Rms,
+        },
+        display: true,
+    });
+
+    let sym_element = b.push_symbol(symbol(
+        "element.minimal",
+        &[Shape::Polyline {
+            points: vec![pt(-20.0, 0.0), pt(20.0, 0.0)],
+            width: 3.0,
+            paint: Paint::Theme(ThemeSlot::Stroke),
+            dash: None,
+            cap: Cap::Butt,
+            join: Join::Miter,
+        }],
+        &[PortMark { x: -20, y: 0 }, PortMark { x: 20, y: 0 }],
+    ));
+    let sym_grounding = b.push_symbol(symbol(
+        "element.grounding.minimal",
+        &[
+            Shape::Polyline {
+                points: vec![pt(0.0, -12.0), pt(0.0, 0.0)],
+                width: 2.0,
+                paint: Paint::Theme(ThemeSlot::Stroke),
+                dash: None,
+                cap: Cap::Butt,
+                join: Join::Miter,
+            },
+            Shape::Polyline {
+                points: vec![pt(-10.0, 0.0), pt(10.0, 0.0)],
+                width: 3.0,
+                paint: Paint::Theme(ThemeSlot::Stroke),
+                dash: None,
+                cap: Cap::Butt,
+                join: Join::Miter,
+            },
+        ],
+        &[PortMark { x: 0, y: -16 }],
+    ));
+    let sym_tower = b.push_symbol(symbol(
+        "element.tower.minimal",
+        &[Shape::Polyline {
+            points: vec![pt(-8.0, 16.0), pt(0.0, -16.0), pt(8.0, 16.0)],
+            width: 2.0,
+            paint: Paint::Theme(ThemeSlot::Stroke),
+            dash: None,
+            cap: Cap::Butt,
+            join: Join::Miter,
+        }],
+        &[],
+    ));
+    let sym_line = b.push_symbol(symbol(
+        "line.minimal",
+        &[Shape::Polyline {
+            points: vec![pt(-20.0, 0.0), pt(20.0, 0.0)],
+            width: 1.5,
+            paint: Paint::Theme(ThemeSlot::Stroke),
+            dash: None,
+            cap: Cap::Butt,
+            join: Join::Miter,
+        }],
+        &[],
+    ));
+    let sym_prop = b.push_symbol(symbol(
+        "prop.minimal",
+        &[Shape::Circle {
+            center: pt(0.0, 0.0),
+            r: 8.0,
+            fill: Paint::Solid(Rgba::rgb(70, 110, 60)),
+            stroke: None,
+        }],
+        &[],
+    ));
+
+    // A two-terminal element: one resistor between two internal networks.
+    b.push_element_def(ElementDef {
+        key: Key::new("element.minimal"),
+        role: Role::Element,
+        name_key: L10nKey::new("element.minimal"),
+        tags: b.tags(&["wire"]),
+        presets: vec![preset(
+            "preset.minimal.element",
+            Dims::new(vec![]),
+            vec![ParamValue::Real(1.0)],
+            vec![StateValue::Bool(true)],
+        )],
+        dims: Vec::new(),
+        params: vec![param(
+            "param.resistance",
+            ParamType::Real,
+            None,
+            0.001,
+            1.0e6,
+        )],
+        states: vec![state("state.closed", StateType::Bool, StateValue::Bool(true))],
+        build: BuildSpec {
+            prims: vec![PrimDef::Resistor {
+                r: Expr::Param(Id::new(0)),
+                a: 0,
+                b: 1,
+            }],
+            nets: vec![
+                NetDef::Internal { conns: Vec::new() },
+                NetDef::Internal { conns: Vec::new() },
+            ],
+            port_binds: vec![PortBind { port: 0, net: 0 }, PortBind { port: 1, net: 1 }],
+        },
+        behaviors: Vec::new(),
+        ports: vec![
+            PortDef {
+                name_key: L10nKey::new("port.minimal.0"),
+            },
+            PortDef {
+                name_key: L10nKey::new("port.minimal.1"),
+            },
+        ],
+        taps: Vec::new(),
+        route_ports: Vec::new(),
+        metrics: vec![pin_voltage],
+        conductor_table: None,
+        visuals: Visuals {
+            symbol: sym_element,
+            map: Some(box_map(4.0, 3.0)),
+            ports: vec![PortMark { x: -20, y: 0 }, PortMark { x: 20, y: 0 }],
+            map_ports: vec![
+                MapPortMark {
+                    x: Expr::lit(-2.0),
+                    y: Expr::lit(0.0),
+                    z: Expr::lit(3.0),
+                },
+                MapPortMark {
+                    x: Expr::lit(2.0),
+                    y: Expr::lit(0.0),
+                    z: Expr::lit(3.0),
+                },
+            ],
+            size: (40, 20),
+            audio: None,
+        },
+        place: PlaceRules {
+            footprint: (2, 1),
+            predicate: Predicate::Free,
+            rotate: true,
+        },
+        anim: Vec::new(),
+    });
+
+    // The ground reference: one resistor from the global grounding node to
+    // earth.
+    b.push_element_def(ElementDef {
+        key: Key::new("element.grounding.minimal"),
+        role: Role::Element,
+        name_key: L10nKey::new("element.grounding.minimal"),
+        tags: b.tags(&["grounding"]),
+        presets: vec![preset(
+            "preset.minimal.grounding",
+            Dims::new(vec![]),
+            vec![ParamValue::Real(0.5)],
+            Vec::new(),
+        )],
+        dims: Vec::new(),
+        params: vec![param(
+            "param.rg_ohm",
+            ParamType::Real,
+            None,
+            0.001,
+            1.0e6,
+        )],
+        states: Vec::new(),
+        build: BuildSpec {
+            prims: vec![PrimDef::Resistor {
+                r: Expr::Param(Id::new(0)),
+                a: 0,
+                b: 1,
+            }],
+            nets: vec![NetDef::WorldGround, NetDef::Earth],
+            port_binds: vec![PortBind { port: 0, net: 0 }],
+        },
+        behaviors: Vec::new(),
+        ports: vec![PortDef {
+            name_key: L10nKey::new("port.grounding.minimal"),
+        }],
+        taps: vec![0],
+        route_ports: Vec::new(),
+        metrics: Vec::new(),
+        conductor_table: None,
+        visuals: Visuals {
+            symbol: sym_grounding,
+            map: Some(box_map(3.0, 0.6)),
+            ports: vec![PortMark { x: 0, y: -16 }],
+            map_ports: vec![MapPortMark {
+                x: Expr::lit(0.0),
+                y: Expr::lit(0.0),
+                z: Expr::lit(1.0),
+            }],
+            size: (28, 28),
+            audio: None,
+        },
+        place: PlaceRules {
+            footprint: (1, 1),
+            predicate: Predicate::Free,
+            rotate: false,
+        },
+        anim: Vec::new(),
+    });
+
+    // A structure element with two overhead anchors.
+    b.push_element_def(ElementDef {
+        key: Key::new("element.tower.minimal"),
+        role: Role::Element,
+        name_key: L10nKey::new("element.tower.minimal"),
+        tags: b.tags(&["tower"]),
+        presets: vec![preset(
+            "preset.minimal.tower",
+            Dims::new(vec![]),
+            vec![ParamValue::Real(30.0), ParamValue::Real(5.0)],
+            Vec::new(),
+        )],
+        dims: Vec::new(),
+        params: vec![
+            param("param.height", ParamType::Real, None, 5.0, 200.0),
+            param("param.arm", ParamType::Real, None, 0.0, 50.0),
+        ],
+        states: Vec::new(),
+        build: BuildSpec::default(),
+        behaviors: Vec::new(),
+        ports: Vec::new(),
+        taps: Vec::new(),
+        route_ports: vec![
+            RoutePortDef {
+                key: Key::new("route.left"),
+                name_key: L10nKey::new("route.left"),
+                circuit: 0,
+                phase: 0,
+                pos_x: Expr::Param(Id::new(1)).neg(),
+                pos_y: Expr::lit(0.0),
+                height: Expr::Param(Id::new(0)),
+            },
+            RoutePortDef {
+                key: Key::new("route.right"),
+                name_key: L10nKey::new("route.right"),
+                circuit: 0,
+                phase: 1,
+                pos_x: Expr::Param(Id::new(1)),
+                pos_y: Expr::lit(0.0),
+                height: Expr::Param(Id::new(0)),
+            },
+        ],
+        metrics: Vec::new(),
+        conductor_table: None,
+        visuals: Visuals {
+            symbol: sym_tower,
+            map: Some(box_map(2.0, 30.0)),
+            ports: Vec::new(),
+            map_ports: Vec::new(),
+            size: (20, 36),
+            audio: None,
+        },
+        place: PlaceRules {
+            footprint: (1, 1),
+            predicate: Predicate::Free,
+            rotate: true,
+        },
+        anim: Vec::new(),
+    });
+
+    b.push_element_def(ElementDef {
+        key: Key::new("line.minimal"),
+        role: Role::Line,
+        name_key: L10nKey::new("line.minimal"),
+        tags: b.tags(&[]),
+        presets: vec![preset(
+            "preset.minimal.line",
+            Dims::new(vec![]),
+            Vec::new(),
+            Vec::new(),
+        )],
+        dims: Vec::new(),
+        params: Vec::new(),
+        states: Vec::new(),
+        build: BuildSpec::default(),
+        behaviors: Vec::new(),
+        ports: Vec::new(),
+        taps: Vec::new(),
+        route_ports: Vec::new(),
+        metrics: Vec::new(),
+        conductor_table: Some(conductor),
+        visuals: Visuals {
+            symbol: sym_line,
+            map: None,
+            ports: Vec::new(),
+            map_ports: Vec::new(),
+            size: (40, 4),
+            audio: None,
+        },
+        place: PlaceRules {
+            footprint: (1, 1),
+            predicate: Predicate::Free,
+            rotate: false,
+        },
+        anim: Vec::new(),
+    });
+
+    b.push_element_def(ElementDef {
+        key: Key::new("prop.minimal"),
+        role: Role::Prop,
+        name_key: L10nKey::new("prop.minimal"),
+        tags: b.tags(&["tree"]),
+        presets: vec![preset(
+            "preset.minimal.prop",
+            Dims::new(vec![]),
+            vec![ParamValue::Real(6.0)],
+            Vec::new(),
+        )],
+        dims: Vec::new(),
+        params: vec![param("param.height", ParamType::Real, None, 1.0, 40.0)],
+        states: Vec::new(),
+        build: BuildSpec::default(),
+        behaviors: Vec::new(),
+        ports: Vec::new(),
+        taps: Vec::new(),
+        route_ports: Vec::new(),
+        metrics: Vec::new(),
+        conductor_table: None,
+        visuals: Visuals {
+            symbol: sym_prop,
+            map: Some(box_map(2.0, 5.0)),
+            ports: Vec::new(),
+            map_ports: Vec::new(),
+            size: (16, 16),
+            audio: None,
+        },
+        place: PlaceRules {
+            footprint: (1, 1),
+            predicate: Predicate::Free,
+            rotate: false,
+        },
+        anim: Vec::new(),
+    });
+
+    let grass = b.push_tile(Tile {
+        key: Key::new("tile.grass"),
+        appearance: solid(66, 122, 64),
+        tags: b.tags(&["land"]),
+        place: TilePlace::default(),
+    });
+    let map = b.push_map_spec(MapSpec {
+        key: Key::new("map.minimal"),
+        generator: TileGenerator::Uniform(grass),
+        layers: Vec::new(),
+        elevation: None,
+        tiles: Vec::new(),
+        fallback: Some(grass),
+    });
+    b.push_map_preset(MapPreset {
+        key: Key::new("preset.minimal"),
+        name_key: L10nKey::new("preset.minimal"),
+        map,
+        startup: StartupScene::default(),
+    });
+
+    b.set_port_metrics(vec![pin_voltage]);
+    b.set_rules(RuleSet {
+        stats: vec![StatRule {
+            key: Key::new("stat.minimal"),
+            filter: TagFilter::default(),
+            metric: pin_voltage,
+            op: AggOp::Avg,
+        }],
+        ..RuleSet::default()
+    });
+
+    b.build()
+}
+
+fn minimal_def_mut<'a>(registry: &'a mut Registry, key: &str) -> &'a mut ElementDef {
+    registry
+        .element_defs
+        .iter_mut()
+        .find(|def| def.key.as_str() == key)
+        .unwrap_or_else(|| panic!("minimal definition {key}"))
+}
+
+fn pt(x: f32, y: f32) -> Pt {
+    Pt { x, y }
+}
+
+fn solid(r: u8, g: u8, b: u8) -> SurfaceAppearance {
+    SurfaceAppearance {
+        base: Paint::Solid(Rgba::rgb(r, g, b)),
+        hatch: None,
+        scale: 1.0,
+    }
+}
+
+fn symbol(owner: &str, shapes: &[Shape], ports: &[PortMark]) -> SymbolDef {
+    SymbolDef {
+        owner: Key::new(owner),
+        anchor: (0, 0),
+        shapes: shapes.to_vec(),
+        variants: Vec::new(),
+        ports: ports.to_vec(),
+    }
+}
+
+fn box_map(size: f32, height: f32) -> MapShape {
+    let half = size / 2.0;
+    MapShape {
+        footprint: vec![
+            pt(-half, -half),
+            pt(half, -half),
+            pt(half, half),
+            pt(-half, half),
+        ],
+        height,
+        wall: Paint::Theme(ThemeSlot::Stroke),
+        roof: Paint::Theme(ThemeSlot::Stroke),
+        extras: Vec::new(),
+    }
+}
+
+fn param(name: &str, ty: ParamType, unit: Option<Id<UnitDef>>, min: f64, max: f64) -> ParamDef {
+    ParamDef {
+        key: L10nKey::new(name),
+        ty,
+        unit,
+        min: Some(min),
+        max: Some(max),
+        step: None,
+        undoable: true,
+    }
+}
+
+fn state(name: &str, ty: StateType, default: StateValue) -> StateSlotDef {
+    StateSlotDef {
+        key: L10nKey::new(name),
+        ty,
+        default,
+    }
+}
+
+fn preset(
+    key: &str,
+    dims: Dims,
+    params: Vec<ParamValue>,
+    states: Vec<StateValue>,
+) -> Preset {
+    Preset {
+        key: Key::new(key),
+        name_key: L10nKey::new(key),
+        dims,
+        params: ParamSet::from_values(params),
+        states: StateSet::from_values(states),
+    }
 }

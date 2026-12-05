@@ -28,6 +28,7 @@ pub mod peer;
 pub mod rng;
 pub mod scenario;
 pub mod sim;
+pub mod trace;
 
 pub use fixture::{Fixture, FixtureView, RegistryMetaView};
 pub use harness::{Harness, NewFileSpec, VirtualClock};
@@ -36,3 +37,4 @@ pub use peer::{AckView, DocMirror, Peer};
 pub use rng::Rng;
 pub use scenario::Scenario;
 pub use sim::Sim;
+pub use trace::{assert_golden, golden_path, Dir, Ev, MsgKind, Trace};
