@@ -153,6 +153,7 @@ impl GameSession {
     /// Returns whether the live table changed. Statistics are sampled on the
     /// spot so `Stat(k)` is never stale by more than one refresh.
     pub fn refresh_alarms(&mut self) -> bool {
+        let error_subjects = self.error_diagnostic_subjects();
         let state = self.world.sim.core.state();
         let stats_values = {
             let snapshot = match self.world.sim.core.snapshot() {
@@ -189,7 +190,10 @@ impl GameSession {
         // and the alarm panel both show them; the alarm disappears when the
         // diagnostics clear.
         if let Some(diag) = self.world.sim.diagnostics.iter().find(|diag| diag.is_error()) {
-            rows.push(crate::sim::alarm::diagnostic_alarm(diag.code as u16));
+            rows.push(crate::sim::alarm::diagnostic_alarm(
+                diag.code as u16,
+                error_subjects,
+            ));
             rows.sort_by_key(|alarm| alarm.id);
         }
         let before = self.world.run.alarms.clone();
@@ -310,6 +314,51 @@ impl GameSession {
         }
         changed.sort_by_key(|entry| entry.code);
         Some(changed)
+    }
+
+    /// The core diagnostics of this document mapped to protocol items with
+    /// model subjects.
+    pub fn diagnostic_items(&self) -> Vec<ccineud_common::proto::DiagItem> {
+        self.world
+            .sim
+            .diagnostics
+            .iter()
+            .map(|diag| ccineud_common::proto::DiagItem {
+                severity: match diag.severity {
+                    ccineud_core::diag::Severity::Error => ccineud_common::proto::Severity::Error,
+                    ccineud_core::diag::Severity::Warning => {
+                        ccineud_common::proto::Severity::Warning
+                    }
+                    ccineud_core::diag::Severity::Info => ccineud_common::proto::Severity::Info,
+                },
+                code: diag.code.as_u16(),
+                subjects: crate::sim::subject::diagnostic_subjects(
+                    &self.world.model,
+                    &self.world.sim.assembly,
+                    diag,
+                ),
+                params: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// The subjects of the first error diagnostic, used for the synthesized
+    /// error alarm.
+    fn error_diagnostic_subjects(&self) -> Vec<ccineud_common::proto::Subject> {
+        match self
+            .world
+            .sim
+            .diagnostics
+            .iter()
+            .find(|diag| diag.is_error())
+        {
+            Some(diag) => crate::sim::subject::diagnostic_subjects(
+                &self.world.model,
+                &self.world.sim.assembly,
+                diag,
+            ),
+            None => Vec::new(),
+        }
     }
 
     /// The alarm table of this document.

@@ -17,6 +17,7 @@ pub mod log;
 pub mod objective;
 pub mod scene;
 pub mod stats;
+pub mod subject;
 
 pub use alarm::{AlarmCache, AlarmDelta, AlarmTable};
 pub use history::HistoryRing;
@@ -35,6 +36,10 @@ pub const SIM_STEP: f64 = 0.1;
 
 /// Upper bound of one tick's wall-clock delta; excess wall time is dropped.
 pub const MAX_TICK_DT: f64 = 0.25;
+
+/// Length of the implicit-Euler window requested after a numeric state change
+/// (five simulation steps).
+pub const IMPLICIT_EULER_WINDOW: f64 = 0.5;
 
 /// Normalizes a wall-clock delta: negative and NaN values become zero and the
 /// value is clamped to [`MAX_TICK_DT`].

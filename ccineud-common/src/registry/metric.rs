@@ -215,6 +215,9 @@ pub enum MetricSource {
         /// Operation.
         op: AggOp,
     },
+    /// Aggregated alarm level of the subject: `0` none, `1` info, `2` warning,
+    /// `3` error.
+    AlarmLevel,
 }
 
 impl Encode for MetricSource {
@@ -278,6 +281,7 @@ impl Encode for MetricSource {
                 metric.encode(out);
                 op.encode(out);
             }
+            MetricSource::AlarmLevel => out.push(14),
         }
     }
 }
@@ -329,6 +333,7 @@ impl Decode for MetricSource {
                 metric: Id::<Metric>::decode(r)?,
                 op: AggOp::decode(r)?,
             },
+            14 => MetricSource::AlarmLevel,
             _ => {
                 return Err(DecodeError {
                     offset: r.offset() - 1,

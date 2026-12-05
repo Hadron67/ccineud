@@ -82,6 +82,14 @@ pub fn build() -> Registry {
         source: MetricSource::PinConnected,
         display: true,
     });
+    let _m_alarm = b.push_metric(Metric {
+        key: Key::new("metric.alarm.level"),
+        name_key: L10nKey::new("metric.alarm.level"),
+        unit: u_count,
+        decimals: 0,
+        source: MetricSource::AlarmLevel,
+        display: true,
+    });
     let _m_line_v = b.push_metric(Metric {
         key: Key::new("metric.line.voltage"),
         name_key: L10nKey::new("metric.line.voltage"),
@@ -454,7 +462,36 @@ pub fn build() -> Registry {
     let rules = baseline_rules(&mut b);
     b.set_rules(rules);
 
-    b.build()
+    let mut registry = b.build();
+    attach_alarm_level_metric(&mut registry);
+    registry
+}
+
+/// Every electrical element/line definition and every port shows the alarm
+/// level; structural elements and props never carry alarms, so they stay out of
+/// the table. The metric itself is declared above and looked up by key because
+/// the registry sorts metrics before this runs.
+fn attach_alarm_level_metric(registry: &mut Registry) {
+    let metric = match registry
+        .metrics
+        .iter()
+        .position(|metric| metric.key.as_str() == "metric.alarm.level")
+    {
+        Some(index) => Id::new(index as u32),
+        None => return,
+    };
+    for def in &mut registry.element_defs {
+        let electrical = !def.ports.is_empty()
+            || !def.build.prims.is_empty()
+            || def.role == Role::Line;
+        if electrical && !def.metrics.contains(&metric) {
+            def.metrics.push(metric);
+        }
+    }
+    if !registry.port_metrics.contains(&metric) {
+        registry.port_metrics.push(metric);
+    }
+    registry.content = registry.compute_content_hash();
 }
 
 // ---------------------------------------------------------------------------

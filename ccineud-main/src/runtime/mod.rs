@@ -1794,22 +1794,7 @@ impl Game {
             .get(doc)
             .and_then(|document| document.body.session())
         {
-            Some(session) => session
-                .world
-                .sim
-                .diagnostics
-                .iter()
-                .map(|diag| proto::DiagItem {
-                    severity: match diag.severity {
-                        ccineud_core::diag::Severity::Error => proto::Severity::Error,
-                        ccineud_core::diag::Severity::Warning => proto::Severity::Warning,
-                        ccineud_core::diag::Severity::Info => proto::Severity::Info,
-                    },
-                    code: diag.code as u16,
-                    subjects: Vec::new(),
-                    params: Vec::new(),
-                })
-                .collect(),
+            Some(session) => session.diagnostic_items(),
             None => return,
         };
         if self.sent_diag.get(&doc) == Some(&items) {
@@ -2064,8 +2049,12 @@ fn diagnostic_item(world: &GameWorld, fallback: ErrorCode) -> proto::DiagItem {
     match world.sim.diagnostics.iter().find(|diag| diag.is_error()) {
         Some(diag) => proto::DiagItem {
             severity: proto::Severity::Error,
-            code: diag.code as u16,
-            subjects: Vec::new(),
+            code: diag.code.as_u16(),
+            subjects: crate::sim::subject::diagnostic_subjects(
+                &world.model,
+                &world.sim.assembly,
+                diag,
+            ),
             params: Vec::new(),
         },
         None => proto::DiagItem {

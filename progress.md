@@ -4,6 +4,53 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 10 轮）：诊断主体映射、隐式欧拉窗口与告警级别度量
+
+### 诊断 → 模型对象映射
+
+- 新增 `sim/subject.rs`：`diagnostic_subjects(model, assembly, diagnostic)` 把 core 的 `ElementId`/`NodeId` 经绑定表反查成 `proto::Subject`：
+  - `PartKey::Prim` → 所属元件；`PartKey::LineGroupPart` → 线路组的首成员（组键）；
+  - `NodeKey::ElementDefNet` → 所属元件；两个全局节点（`earth`/`ground`）不映射；
+  - 未知/越界句柄不猜测，返回空；结果按 `(rank, ObjId)` 排序去重。
+- `GameSession::diagnostic_items()` 统一产出 `DiagItem`（severity/code/subjects），`runtime::sync_diagnostics` 改为调用它；`SolverView` 的失败诊断也带主体。
+- 求解/结构失败合成的错误级 `Alarm` 现在带同一组主体（`diagnostic_alarm(code, subjects)`，id 由 `(code, subjects)` 计算），因此 `Alarms` 增量能高亮问题对象；`IT-ALARM-009` 的对象映射已接通（core 句柄 → 元件/线路）。
+
+### 隐式欧拉窗口
+
+- core 已提供 `World::set_scheme_window(Scheme::ImplicitEuler, 0.5)`；`apply_ops` 在状态写批成功 `finish_edits` 后请求 0.5 s 窗口（`sim::IMPLICIT_EULER_WINDOW`）。
+- 失败被忽略（提交本身成功；窗口只影响数值路径）；暂停时也请求，因为窗口按 core 的 `t` 计时，恢复推进时仍有效。
+- 回归：`it_sim_008` 断言状态写后的第一步是 `ImplicitEuler`，0.5 s 后回到 `Trapezoidal`。
+
+### 告警级别度量
+
+- `MetricSource::AlarmLevel`（编码 tag 14）：取主体上的聚合告警级别。
+- `sim/scene.rs` 新增 `RowAccess::AlarmLevel { subject }`：抽样时读 `RunState.alarms.level_of(obj)`，有告警时值为 `level + 1`（0 无 / 1 信息 / 2 警告 / 3 错误），无告警为 0；系统主体恒 0。
+- 首版内容新增 `metric.alarm.level`（`unit.count`、`display = true`），并在 `content::build()` 末尾给所有电气元件/线路定义与端口通用度量挂上：结构元件与地图物没有告警，不产生行。`content` 哈希随之改变。
+- 回归：`it_scene_009` 断言负荷告警时元件行为 2、引脚/线路行为 0，告警清除后回到 0。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 172 单元 + 49 集成（另 4 忽略）、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 6（it_alarm）+ 10（it_asm）+ 6（it_bind）+ 8（it_file）+ 4（it_map）+ 3（it_ops）+ 9（it_save）+ 3（it_scenario）+ 8（it_scene）+ 1 doctest、`ccineud-util` 12。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **线路组部件映射到首成员线路**：`PartKey::LineGroupPart` 只有一个组键（成员最小 `Id<Line>`），实现把它映射为该线路的 `ObjId`，不展开到全部成员；诊断高亮因此只落在组的代表线路上。
+2. **节点诊断映射到元件而非引脚**：`NodeKey` 只有「元件 + 网络槽」粒度，没有引脚信息，所以节点主体一律映射成元件。
+3. **共享同一网络的多个主体会去重**：同一诊断的元素与节点可能映射到同一个 `ObjId`，`subject` 列表按排序去重。
+4. **隐式欧拉窗口对每次成功状态写请求**：引擎没有「开关/分接头/投切」的语义分类（`Behavior` 目前只有 `Injection`），实现无法只挑数值突变，于是每次成功提交的状态写批次都请求 0.5 s 窗口。窗口只改变数值路径，不改变结构、时间或确定性；内容与测试的既有断言不受影响。
+5. **暂停时也请求窗口**：窗口以 core 的 `t` 计时，暂停期间 `t` 不动；恢复后的前 0.5 s 仍走隐式欧拉，避免「暂停中操作开关、恢复即振铃」。
+6. **告警级别度量挂在内容后处理**：`content::build()` 在 `RegistryBuilder::build()` 之后按 metric key 找到该度量，追加到所有电气定义与端口度量并重算 content 哈希。这样不必给每个定义构造器加参数，也不影响结构元件/地图物。
+7. **`MetricSource` 新变体改变注册表编码**：tag 14 追加在末尾，旧内容/存档的 content 哈希会不匹配而被拒绝（pre-alpha 策略）；`SCHEMA` 与存档 `version` 未升。
+8. **告警级别只聚合对象主体**：`System` 主体的度量恒 0；系统级告警仍通过 `Alarms` 消息进入列表，不进显示表。
+
+### 下一步（建议顺序）
+
+1. **启动校验第 4 条**：度量/规则引用、`Derived`/`Aggregate`/`ObjectCount` 无环、`Param`/`State` 度量必须 `display = false`、规则 `args` 按主体可在对应来源解析、规则程序返回 bool、`ObjectiveRule.duration` 合法。需要同时给测试夹具补上「被规则引用的度量必须出现在匹配定义的 `metrics` 里」。
+2. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND`、CI 分阶段。
+3. **存档补强**：`Trace`/golden、绑定表更多损坏语料、`SaveCorruptor` 完整分层用例。
+4. **告警去重/参数的细化**：`IT-ALARM-008/017` 的排序与徽标断言、告警主体在 `Diag` 的 `params`。
+
 ## 本轮完成（第 9 轮）：M5 文件语义收尾与目标清单
 
 ### 自动保存（`runtime`）

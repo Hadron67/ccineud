@@ -325,3 +325,100 @@ fn it_alarm_015_objectives_complete_and_persist() {
     assert_eq!(harness.session(opened).world.run.objectives, vec![1, 2]);
     harness.assert_invariants();
 }
+
+#[test]
+fn it_alarm_009_core_diagnostics_map_to_model_subjects() {
+    use ccineud_common::proto::Subject;
+    use ccineud_core::diag::{Code, Diagnostic};
+    use ccineud_core::ids::{ElementId, NodeId};
+    use ccineud_main::assemble::{NodeKey, PartKey, UnitKey};
+
+    let mut harness = harness();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+
+    // Pick one element primitive and one of its internal nodes from the live
+    // binding table.
+    let (element_obj, element_id, node_id) = {
+        let world = &harness.session(doc).world;
+        let unit = world
+            .sim
+            .assembly
+            .binding
+            .units
+            .iter()
+            .find(|unit| {
+                matches!(unit.unit, UnitKey::Element(_))
+                    && unit
+                        .parts
+                        .iter()
+                        .any(|(key, _)| matches!(key, PartKey::Prim { .. }))
+                    && !unit.nodes.is_empty()
+            })
+            .expect("a model element unit with a primitive and a node");
+        let (part_key, element_id) = unit
+            .parts
+            .iter()
+            .find(|(key, _)| matches!(key, PartKey::Prim { .. }))
+            .expect("an element primitive");
+        let (node_key, node_id) = unit.nodes.first().expect("an internal node");
+        let element_handle = match part_key {
+            PartKey::Prim { element, .. } => *element,
+            PartKey::LineGroupPart { .. } => unreachable!(),
+        };
+        let node_element = match node_key {
+            NodeKey::ElementDefNet { element, .. } => *element,
+        };
+        (
+            world.model.element_id(element_handle).expect("element id"),
+            *element_id,
+            (*node_id, world.model.element_id(node_element).expect("node element id")),
+        )
+    };
+    let (node_id, node_obj) = node_id;
+
+    // Handles the binding table does not know map to nothing; the diagnostic
+    // itself is still reported with its code and message fallback.
+    let unknown = Diagnostic::error(Code::LimitSaturated)
+        .with_element(ElementId::new(0xffff_ff00))
+        .with_node(NodeId::new(0xffff_ff00));
+    harness.session_mut(doc).world.sim.diagnostics = vec![unknown];
+    harness.cmd(doc, &[]);
+    let items = harness.diag(doc).to_vec();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].code, Code::LimitSaturated.as_u16());
+    assert!(items[0].subjects.is_empty(), "unknown handles stay unmapped");
+
+    // A known element handle maps to its owning object; the node maps to the
+    // same element, and the subject list is deduplicated.
+    let diagnostic = Diagnostic::error(Code::LimitSaturated)
+        .with_element(element_id)
+        .with_node(node_id);
+    harness.session_mut(doc).world.sim.diagnostics = vec![diagnostic];
+    harness.cmd(doc, &[]);
+    let items = harness.diag(doc).to_vec();
+    assert_eq!(
+        items[0].subjects,
+        vec![Subject::Element(element_obj)],
+        "element and node map to the same element subject"
+    );
+    assert_eq!(node_obj, element_obj, "the node belongs to the element");
+
+    // The synthesized error alarm carries the same subjects.
+    let alarm = harness
+        .alarms(doc)
+        .values()
+        .find(|alarm| alarm.code == Code::LimitSaturated.as_u16())
+        .expect("a synthesized error alarm")
+        .clone();
+    assert_eq!(alarm.level, 2, "error level");
+    assert_eq!(alarm.subjects, items[0].subjects);
+
+    // Clearing the diagnostics clears the item and the alarm.
+    harness.session_mut(doc).world.sim.diagnostics.clear();
+    harness.cmd(doc, &[]);
+    assert!(harness.diag(doc).is_empty());
+    assert!(harness
+        .alarms(doc)
+        .values()
+        .all(|alarm| alarm.code != Code::LimitSaturated.as_u16()));
+}

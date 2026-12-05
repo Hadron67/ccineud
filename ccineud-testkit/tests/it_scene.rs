@@ -3,6 +3,7 @@
 use ccineud_common::proto::{Subject, RuntimeOp, CmdOp};
 use ccineud_core::model::ElementData;
 use ccineud_testkit::{Fixture, Harness, NewFileSpec};
+use ccineud_util::Id;
 
 fn harness() -> Harness {
     let mut harness = Harness::new(Fixture::baseline());
@@ -175,4 +176,179 @@ fn it_ops_026_degenerate_deltas_do_not_advance() {
     harness.tick_dt(f64::NAN);
     assert_eq!(harness.session(doc).world.run.sim_time, before);
     harness.peer().assert_no_errors();
+}
+
+#[test]
+fn it_sim_008_state_writes_open_an_implicit_euler_window() {
+    use ccineud_core::scheme::Scheme;
+
+    let mut harness = harness();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    harness.ops(doc, &[RuntimeOp::SetSpeed { speed: 0 }]);
+    let breaker = {
+        let world = &harness.session(doc).world;
+        world
+            .model
+            .elements()
+            .find_map(|(id, element)| {
+                let def = harness.registry().element_def(element.def)?;
+                if def.key.as_str() == "element.breaker" {
+                    world.model.element_id(id)
+                } else {
+                    None
+                }
+            })
+            .expect("a breaker")
+    };
+    // The state write itself does not change the scheme reported by the last
+    // accepted step.
+    harness.ops(
+        doc,
+        &[RuntimeOp::SetState {
+            obj: breaker,
+            slot: 0,
+            value: ccineud_common::registry::StateValue::Bool(false),
+        }],
+    );
+    {
+        let mut sim = harness.sim(doc);
+        let summary = sim.advance(0.1);
+        assert_eq!(summary.steps, 1);
+        assert_eq!(
+            sim.core().state().scheme,
+            Scheme::ImplicitEuler,
+            "the step after a numeric state change uses implicit Euler"
+        );
+    }
+    {
+        let mut sim = harness.sim(doc);
+        sim.advance(0.5);
+        assert_eq!(
+            sim.core().state().scheme,
+            Scheme::Trapezoidal,
+            "the window expires after 0.5 s"
+        );
+    }
+}
+
+/// The baseline content plus an element alarm on the residential load power.
+fn alarm_level_fixture() -> Fixture {
+    use ccineud_common::registry::{
+        AlarmLevel, AlarmRule, AlarmSubject, CmpOp, ExprProgram, Instr, L10nKey, TagFilter, TagSet,
+    };
+    let mut registry = ccineud_common::content::build();
+    let load_metric = registry
+        .metrics
+        .iter()
+        .position(|metric| metric.key.as_str() == "metric.element.load")
+        .expect("the load metric exists");
+    let load_metric = Id::new(load_metric as u32);
+    let program = ExprProgram::new(vec![
+        Instr::Arg(0),
+        Instr::Push(10.0),
+        Instr::Cmp(CmpOp::Gt),
+    ]);
+    registry.programs.push(program);
+    let program = Id::new((registry.programs.len() - 1) as u32);
+    let mut tags = TagSet::new();
+    tags.insert(registry.tag_id("load").expect("the load tag exists"));
+    registry.rules.alarms.push(AlarmRule {
+        code: 42,
+        level: AlarmLevel::Warning,
+        subject: AlarmSubject::Element,
+        filter: TagFilter {
+            all: tags,
+            ..TagFilter::default()
+        },
+        program,
+        args: vec![load_metric],
+        group: None,
+        text_key: L10nKey::new("alarm.load_unpowered"),
+    });
+    registry.content = registry.compute_content_hash();
+    Fixture {
+        name: "alarm-level",
+        registry,
+    }
+}
+
+fn residential_load(
+    harness: &Harness,
+    doc: ccineud_common::proto::DocId,
+) -> (ccineud_common::proto::ObjId, ccineud_common::registry::ParamSet) {
+    let session = harness.session(doc);
+    for (handle, element) in session.world.model.elements() {
+        let matches = session
+            .registry
+            .element_def(element.def)
+            .map(|def| def.key.as_str() == "element.load.residential")
+            .unwrap_or(false);
+        if matches {
+            let obj = session
+                .world
+                .model
+                .element_id(handle)
+                .expect("a live element has an object id");
+            return (obj, element.params.clone());
+        }
+    }
+    panic!("the example grid has a residential load");
+}
+
+#[test]
+fn it_scene_009_alarm_level_metric_tracks_subject_alarms() {
+    use ccineud_common::registry::ParamValue;
+
+    let mut harness = Harness::new(alarm_level_fixture());
+    harness.boot();
+    let doc = harness.new_file(&NewFileSpec::preset("preset.example"));
+    let (load, params) = residential_load(&harness, doc);
+    for _ in 0..4 {
+        harness.tick();
+    }
+    assert_eq!(harness.alarms(doc).len(), 1, "the load alarm triggers");
+
+    let metric = harness
+        .registry()
+        .metrics
+        .iter()
+        .position(|metric| metric.key.as_str() == "metric.alarm.level")
+        .map(|index| Id::new(index as u32))
+        .expect("the alarm level metric exists");
+    let rows = harness.session(doc).scene_table().rows.clone();
+    let element_row = rows
+        .iter()
+        .position(|row| row.subject == Subject::Element(load) && row.metric == metric)
+        .expect("the load has an alarm level row");
+    let pin_row = rows
+        .iter()
+        .position(|row| matches!(row.subject, Subject::Pin(_)) && row.metric == metric)
+        .expect("ports have an alarm level row");
+    let line_row = rows
+        .iter()
+        .position(|row| matches!(row.subject, Subject::Line(_)) && row.metric == metric)
+        .expect("lines have an alarm level row");
+
+    let sample = harness.session_mut(doc).sample_scene().expect("sample");
+    assert_eq!(
+        sample.values[element_row], 2.0,
+        "a warning shows level 2 (0 none, 1 info, 2 warning, 3 error)"
+    );
+    assert_eq!(sample.values[pin_row], 0.0);
+    assert_eq!(sample.values[line_row], 0.0);
+
+    // Clearing the alarm drops the level back to zero.
+    let mut values = params.values.clone();
+    values[0] = ParamValue::Real(5.0);
+    let ack = harness.cmd(
+        doc,
+        &[CmdOp::SetParams {
+            obj: load,
+            params: ccineud_common::registry::ParamSet::from_values(values),
+        }],
+    );
+    assert!(ack.error.is_none(), "set params: {:?}", ack.error);
+    assert!(harness.alarms(doc).is_empty());
+    let sample = harness.session_mut(doc).sample_scene().expect("sample");
+    assert_eq!(sample.values[element_row], 0.0);
 }

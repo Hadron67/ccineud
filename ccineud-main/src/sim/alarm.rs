@@ -300,13 +300,15 @@ fn alarm_id(code: u16, subjects: &[Subject]) -> u32 {
     folded ^ 0xa5a5_5a5a
 }
 
-/// The synthesized error alarm for a solver or structure failure.
-pub(crate) fn diagnostic_alarm(code: u16) -> Alarm {
+/// The synthesized error alarm for a solver or structure failure. The subjects
+/// are the model objects the core diagnostic points at, mapped by the binding
+/// table.
+pub(crate) fn diagnostic_alarm(code: u16, subjects: Vec<Subject>) -> Alarm {
     Alarm {
-        id: alarm_id(code, &[]),
+        id: alarm_id(code, &subjects),
         level: 2,
         code,
-        subjects: Vec::new(),
+        subjects,
         since: 0.0,
         params: Vec::new(),
     }

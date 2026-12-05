@@ -1840,14 +1840,28 @@ impl GameSession {
                     break;
                 }
             }
+            let mut committed = false;
             if !failed {
                 match self.world.sim.core.finish_edits() {
-                    Ok(_) => self.world.sim.diagnostics.clear(),
+                    Ok(_) => {
+                        self.world.sim.diagnostics.clear();
+                        committed = true;
+                    }
                     Err(diagnostics) => {
                         self.world.sim.diagnostics = diagnostics;
                         failed = true;
                     }
                 }
+            }
+            if committed {
+                // A state write is a numeric discontinuity (switch positions,
+                // tap positions, unit commitment). The trapezoidal rule rings
+                // on those, so ask the core for a short implicit-Euler window.
+                // A rejection here is non-fatal: the commit itself succeeded.
+                let _ = self.world.sim.core.set_scheme_window(
+                    ccineud_core::scheme::Scheme::ImplicitEuler,
+                    crate::sim::IMPLICIT_EULER_WINDOW,
+                );
             }
             self.world.model.bump_version();
             self.world.sim.assembly.binding.world_version = self.world.model.version;

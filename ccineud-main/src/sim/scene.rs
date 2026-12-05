@@ -93,6 +93,10 @@ pub(crate) enum RowAccess {
         op: AggOp,
         values: Vec<RowAccess>,
     },
+    /// The aggregated alarm level of one subject.
+    AlarmLevel {
+        subject: Subject,
+    },
     /// A source that needs the rule evaluator (not implemented yet).
     Unsupported,
 }
@@ -137,6 +141,19 @@ impl RowAccess {
                 .map(|value| value.as_f64())
                 .unwrap_or(0.0),
             RowAccess::System(qty) => system_value(*qty, snapshot, state, model, run, loads, generators),
+            RowAccess::AlarmLevel { subject } => match subject {
+                Subject::Element(object)
+                | Subject::Line(object)
+                | Subject::Pin(object) => {
+                    let level = run.alarms.level_of(*object);
+                    if level == 0 {
+                        0.0
+                    } else {
+                        f64::from(level) + 1.0
+                    }
+                }
+                Subject::System => 0.0,
+            },
             RowAccess::Constant(value) => *value,
             RowAccess::Derived {
                 program,
@@ -803,6 +820,14 @@ impl<'a> AccessContext<'a> {
     }
 
     fn base_access(&self, subject: &Subject, source: MetricSource) -> RowAccess {
+        if matches!(source, MetricSource::AlarmLevel) {
+            return match subject {
+                Subject::System => RowAccess::Constant(0.0),
+                _ => RowAccess::AlarmLevel {
+                    subject: subject.clone(),
+                },
+            };
+        }
         let handle = match subject {
             Subject::Element(obj) => match self.model.obj(*obj) {
                 Some(crate::id::ObjSlot::Element(handle)) => {
@@ -916,7 +941,8 @@ impl<'a> AccessContext<'a> {
                 count_objects(self.model, self.registry, role, &filter) as f64,
             ),
             MetricSource::System { qty } => RowAccess::System(qty),
-            MetricSource::LineVoltage { .. }
+            MetricSource::AlarmLevel
+            | MetricSource::LineVoltage { .. }
             | MetricSource::LineCurrent { .. }
             | MetricSource::Derived { .. }
             | MetricSource::Aggregate { .. } => RowAccess::Unsupported,
