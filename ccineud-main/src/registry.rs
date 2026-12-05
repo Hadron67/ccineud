@@ -10,9 +10,10 @@ use std::collections::BTreeSet;
 
 use ccineud_common::proto::RuleId;
 use ccineud_common::registry::{
-    ElementDef, MatSpec, NetDef, Predicate, PrimDef, Registry, Role, TileGenerator,
-    TILES_PER_CHUNK,
+    AlarmSubject, ElementDef, ExprProgram, Instr, LimitKind, MatSpec, Metric, MetricSource,
+    NetDef, Predicate, PrimDef, Registry, Role, TagFilter, TileGenerator, TILES_PER_CHUNK,
 };
+use ccineud_util::Id;
 
 use crate::error::ContentErrorItem;
 
@@ -42,6 +43,7 @@ pub fn validate(registry: &Registry) -> Vec<ContentErrorItem> {
     validate_map_specs(registry, &mut errors, &mut rule);
     validate_presets(registry, &mut errors, &mut rule);
     validate_symbols(registry, &mut errors, &mut rule);
+    validate_metrics_and_rules(registry, &mut errors, &mut rule);
     errors
 }
 
@@ -583,20 +585,537 @@ fn validate_symbols(
             rule(6, Some(def.key.as_str()), "symbol index out of range".to_owned(), errors);
         }
     }
-    for rule_item in &registry.rules.alarms {
-        for arg in &rule_item.args {
-            if arg.index() as usize >= registry.metrics.len() {
-                rule(4, None, "alarm argument references a missing metric".to_owned(), errors);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ProgramKind {
+    /// A rule program: returns `bool`, reads only `Arg`/`Stat`/`Limit`.
+    Rule,
+    /// A derived metric program: returns a real, reads only `Arg`.
+    Derived,
+}
+
+fn tags_exist(filter: &TagFilter, registry: &Registry) -> bool {
+    let count = registry.tags.len() as u32;
+    filter
+        .all
+        .iter()
+        .chain(filter.any.iter())
+        .chain(filter.none.iter())
+        .all(|tag| tag.index() < count)
+}
+
+fn metric_refs(registry: &Registry, metric: &Metric) -> Vec<usize> {
+    match &metric.source {
+        MetricSource::Derived { args, .. } => args
+            .iter()
+            .map(|arg| arg.index() as usize)
+            .filter(|index| *index < registry.metrics.len())
+            .collect(),
+        MetricSource::Aggregate { metric, .. } => {
+            let index = metric.index() as usize;
+            if index < registry.metrics.len() {
+                vec![index]
+            } else {
+                Vec::new()
             }
         }
-        if rule_item.program.index() as usize >= registry.programs.len() {
-            rule(4, None, "alarm program index out of range".to_owned(), errors);
+        _ => Vec::new(),
+    }
+}
+
+/// Validates metric sources, derived/aggregate acyclicity, the display rules and
+/// every rule's arguments and program (validation rule 4).
+fn validate_metrics_and_rules(
+    registry: &Registry,
+    errors: &mut Vec<ContentErrorItem>,
+    rule: &mut impl FnMut(u8, Option<&str>, String, &mut Vec<ContentErrorItem>),
+) {
+    let metric_count = registry.metrics.len();
+    for (index, metric) in registry.metrics.iter().enumerate() {
+        let key = metric.key.as_str();
+        let metric_id = Id::<Metric>::new(index as u32);
+        if registry.unit(metric.unit).is_none() {
+            rule(4, Some(key), "metric references a missing unit".to_owned(), errors);
+        }
+        match &metric.source {
+            MetricSource::Param { .. } | MetricSource::State { .. } => {
+                if metric.display {
+                    rule(
+                        4,
+                        Some(key),
+                        "a Param/State metric must not produce display rows".to_owned(),
+                        errors,
+                    );
+                }
+            }
+            MetricSource::Derived { program, args } => {
+                match registry.program(*program) {
+                    Some(program) => {
+                        if let Err(detail) =
+                            program_types_ok(program, registry, ProgramKind::Derived, args.len(), 0)
+                        {
+                            rule(4, Some(key), format!("derived metric: {detail}"), errors);
+                        }
+                    }
+                    None => rule(
+                        4,
+                        Some(key),
+                        "derived metric program index out of range".to_owned(),
+                        errors,
+                    ),
+                }
+                for arg in args {
+                    if arg.index() as usize >= metric_count {
+                        rule(
+                            4,
+                            Some(key),
+                            "derived metric argument references a missing metric".to_owned(),
+                            errors,
+                        );
+                    }
+                }
+            }
+            MetricSource::Aggregate {
+                filter,
+                metric: inner,
+                ..
+            } => {
+                if !tags_exist(filter, registry) {
+                    rule(
+                        4,
+                        Some(key),
+                        "aggregate filter references a missing tag".to_owned(),
+                        errors,
+                    );
+                }
+                if inner.index() as usize >= metric_count {
+                    rule(
+                        4,
+                        Some(key),
+                        "aggregate references a missing metric".to_owned(),
+                        errors,
+                    );
+                } else {
+                    // An aggregate projects over elements; a metric declared by
+                    // both roles has no single answer.
+                    let mut in_elements = false;
+                    let mut in_lines = false;
+                    for def in &registry.element_defs {
+                        if !def.metrics.contains(inner) {
+                            continue;
+                        }
+                        match def.role {
+                            Role::Element => in_elements = true,
+                            Role::Line => in_lines = true,
+                            _ => {}
+                        }
+                    }
+                    if in_elements && in_lines {
+                        rule(
+                            4,
+                            Some(key),
+                            "aggregate crosses roles".to_owned(),
+                            errors,
+                        );
+                    }
+                }
+            }
+            MetricSource::ObjectCount { filter, .. } => {
+                if !tags_exist(filter, registry) {
+                    rule(
+                        4,
+                        Some(key),
+                        "object count filter references a missing tag".to_owned(),
+                        errors,
+                    );
+                }
+            }
+            _ => {}
+        }
+        let _ = metric_id;
+    }
+
+    // No metric may (transitively) be defined in terms of itself.
+    let mut color = vec![0u8; metric_count];
+    for start in 0..metric_count {
+        if color[start] != 0 {
+            continue;
+        }
+        color[start] = 1;
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some((node, cursor)) = stack.last_mut() {
+            let refs = metric_refs(registry, &registry.metrics[*node]);
+            if *cursor < refs.len() {
+                let next = refs[*cursor];
+                *cursor += 1;
+                match color[next] {
+                    0 => {
+                        color[next] = 1;
+                        stack.push((next, 0));
+                    }
+                    1 => {
+                        rule(
+                            4,
+                            Some(registry.metrics[next].key.as_str()),
+                            "a metric reference cycle".to_owned(),
+                            errors,
+                        );
+                        color[next] = 2;
+                    }
+                    _ => {}
+                }
+            } else {
+                color[*node] = 2;
+                stack.pop();
+            }
         }
     }
-    for stat in &registry.rules.stats {
-        if stat.metric.index() as usize >= registry.metrics.len() {
-            rule(4, None, "stat metric index out of range".to_owned(), errors);
+
+    // Definitions declare their metrics; bounds are checked against the owning
+    // definition.
+    for def in &registry.element_defs {
+        let key = def.key.as_str();
+        for metric in &def.metrics {
+            let metric = match registry.metric(*metric) {
+                Some(metric) => metric,
+                None => {
+                    rule(4, Some(key), "definition references a missing metric".to_owned(), errors);
+                    continue;
+                }
+            };
+            match &metric.source {
+                MetricSource::NodeVoltage { net, .. } => {
+                    if net.net as usize >= def.build.nets.len() {
+                        rule(4, Some(key), "metric references a missing network".to_owned(), errors);
+                    }
+                }
+                MetricSource::BranchCurrent { part, .. }
+                | MetricSource::CoreColumn { part, .. } => {
+                    if part.prim as usize >= def.build.prims.len() {
+                        rule(4, Some(key), "metric references a missing primitive".to_owned(), errors);
+                    }
+                }
+                MetricSource::Param { param } => {
+                    if param.index() as usize >= def.params.len() {
+                        rule(4, Some(key), "metric references a missing parameter".to_owned(), errors);
+                    }
+                }
+                MetricSource::State { slot } => {
+                    if slot.index() as usize >= def.states.len() {
+                        rule(4, Some(key), "metric references a missing state slot".to_owned(), errors);
+                    }
+                }
+                MetricSource::ObjectCount { .. }
+                | MetricSource::System { .. }
+                | MetricSource::Aggregate { .. } => {
+                    rule(
+                        4,
+                        Some(key),
+                        "ObjectCount/System/Aggregate metrics belong in system metrics".to_owned(),
+                        errors,
+                    );
+                }
+                _ => {}
+            }
         }
+    }
+
+    // Port metrics are resolved against the port itself.
+    for metric in &registry.port_metrics {
+        let metric = match registry.metric(*metric) {
+            Some(metric) => metric,
+            None => {
+                rule(4, None, "port metrics reference a missing metric".to_owned(), errors);
+                continue;
+            }
+        };
+        match &metric.source {
+            MetricSource::PinVoltage { .. }
+            | MetricSource::PinCurrent
+            | MetricSource::PinConnected
+            | MetricSource::AlarmLevel
+            | MetricSource::Derived { .. } => {}
+            _ => rule(
+                4,
+                Some(metric.key.as_str()),
+                "port metrics must be pin quantities".to_owned(),
+                errors,
+            ),
+        }
+    }
+
+    // System metrics are resolved against the whole world.
+    for metric in &registry.system_metrics {
+        let metric = match registry.metric(*metric) {
+            Some(metric) => metric,
+            None => {
+                rule(4, None, "system metrics reference a missing metric".to_owned(), errors);
+                continue;
+            }
+        };
+        match &metric.source {
+            MetricSource::System { .. }
+            | MetricSource::ObjectCount { .. }
+            | MetricSource::Aggregate { .. }
+            | MetricSource::Derived { .. } => {}
+            _ => rule(
+                4,
+                Some(metric.key.as_str()),
+                "system metrics must be system-wide quantities".to_owned(),
+                errors,
+            ),
+        }
+    }
+
+    let arg_in = |args: &[Id<Metric>], list: &[Id<Metric>]| {
+        args.iter().all(|arg| list.contains(arg))
+    };
+
+    for alarm in &registry.rules.alarms {
+        let program = match registry.program(alarm.program) {
+            Some(program) => program,
+            None => {
+                rule(4, None, "alarm program index out of range".to_owned(), errors);
+                continue;
+            }
+        };
+        if let Err(detail) = program_types_ok(
+            program,
+            registry,
+            ProgramKind::Rule,
+            alarm.args.len(),
+            registry.rules.stats.len(),
+        ) {
+            rule(
+                4,
+                None,
+                format!("alarm {}: {detail}", alarm.code),
+                errors,
+            );
+        }
+        for arg in &alarm.args {
+            if arg.index() as usize >= metric_count {
+                rule(
+                    4,
+                    None,
+                    format!("alarm {}: argument references a missing metric", alarm.code),
+                    errors,
+                );
+            }
+        }
+        match alarm.subject {
+            AlarmSubject::System => {
+                if !arg_in(&alarm.args, &registry.system_metrics) {
+                    rule(
+                        4,
+                        None,
+                        format!("alarm {}: system arguments must be system metrics", alarm.code),
+                        errors,
+                    );
+                }
+            }
+            AlarmSubject::Element | AlarmSubject::Line => {
+                let role = if alarm.subject == AlarmSubject::Element {
+                    Role::Element
+                } else {
+                    Role::Line
+                };
+                for def in &registry.element_defs {
+                    if def.role != role || !alarm.filter.matches(&def.tags) {
+                        continue;
+                    }
+                    if !arg_in(&alarm.args, &def.metrics) {
+                        rule(
+                            4,
+                            Some(def.key.as_str()),
+                            format!(
+                                "alarm {}: argument is not declared by this definition",
+                                alarm.code
+                            ),
+                            errors,
+                        );
+                    }
+                }
+            }
+            AlarmSubject::Pin => {
+                if !arg_in(&alarm.args, &registry.port_metrics) {
+                    rule(
+                        4,
+                        None,
+                        format!("alarm {}: pin arguments must be port metrics", alarm.code),
+                        errors,
+                    );
+                }
+            }
+        }
+    }
+
+    for stat in &registry.rules.stats {
+        if stat.metric.index() as usize >= metric_count {
+            rule(4, None, "stat rule references a missing metric".to_owned(), errors);
+        }
+        if !tags_exist(&stat.filter, registry) {
+            rule(4, None, "stat filter references a missing tag".to_owned(), errors);
+        }
+    }
+
+    for objective in &registry.rules.objectives {
+        match registry.program(objective.program) {
+            Some(program) => {
+                if let Err(detail) = program_types_ok(
+                    program,
+                    registry,
+                    ProgramKind::Rule,
+                    objective.args.len(),
+                    registry.rules.stats.len(),
+                ) {
+                    rule(
+                        4,
+                        None,
+                        format!("objective {}: {detail}", objective.code),
+                        errors,
+                    );
+                }
+            }
+            None => rule(
+                4,
+                None,
+                format!("objective {}: program index out of range", objective.code),
+                errors,
+            ),
+        }
+        if !arg_in(&objective.args, &registry.system_metrics) {
+            rule(
+                4,
+                None,
+                format!("objective {}: arguments must be system metrics", objective.code),
+                errors,
+            );
+        }
+        match objective.duration {
+            Some(duration) if !duration.is_finite() || duration < 0.0 => rule(
+                4,
+                None,
+                format!("objective {}: duration must be finite and non-negative", objective.code),
+                errors,
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// Checks one stack program's instruction set, argument/statistic/table indices
+/// and stack shape.
+fn program_types_ok(
+    program: &ExprProgram,
+    registry: &Registry,
+    kind: ProgramKind,
+    arg_count: usize,
+    stat_count: usize,
+) -> Result<(), String> {
+    let mut stack: Vec<crate::prim::Ty> = Vec::new();
+    let pop = |stack: &mut Vec<crate::prim::Ty>| {
+        stack
+            .pop()
+            .ok_or_else(|| "the program stack underflows".to_owned())
+    };
+    for (index, instr) in program.instrs.iter().enumerate() {
+        match instr {
+            Instr::Push(_) => stack.push(crate::prim::Ty::Real),
+            Instr::PushInt(_) => stack.push(crate::prim::Ty::Int),
+            Instr::PushBool(_) => stack.push(crate::prim::Ty::Bool),
+            Instr::Arg(arg) => {
+                if *arg as usize >= arg_count {
+                    return Err(format!("instruction {index} reads a missing argument"));
+                }
+                stack.push(crate::prim::Ty::Real);
+            }
+            Instr::Stat(stat) => {
+                if kind != ProgramKind::Rule {
+                    return Err("a derived metric program cannot read statistics".to_owned());
+                }
+                if *stat as usize >= stat_count {
+                    return Err(format!("instruction {index} reads a missing statistic"));
+                }
+                stack.push(crate::prim::Ty::Real);
+            }
+            Instr::Limit(limit) => {
+                if kind != ProgramKind::Rule {
+                    return Err("a derived metric program cannot read thresholds".to_owned());
+                }
+                if matches!(limit, LimitKind::VoltagePlus | LimitKind::VoltageMinus) {
+                    pop(&mut stack)?;
+                }
+                stack.push(crate::prim::Ty::Real);
+            }
+            Instr::Param(_) | Instr::State(_) | Instr::Dim(_) | Instr::Global(_) => {
+                return Err(format!(
+                    "instruction {index} is a plan instruction, not allowed here"
+                ));
+            }
+            Instr::ToReal => {
+                pop(&mut stack)?;
+                stack.push(crate::prim::Ty::Real);
+            }
+            Instr::Neg => {
+                let value = pop(&mut stack)?;
+                stack.push(if value == crate::prim::Ty::Int {
+                    crate::prim::Ty::Int
+                } else {
+                    crate::prim::Ty::Real
+                });
+            }
+            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Min | Instr::Max => {
+                let b = pop(&mut stack)?;
+                let a = pop(&mut stack)?;
+                stack.push(if a == crate::prim::Ty::Int && b == crate::prim::Ty::Int {
+                    crate::prim::Ty::Int
+                } else {
+                    crate::prim::Ty::Real
+                });
+            }
+            Instr::Cmp(_) | Instr::And | Instr::Or => {
+                pop(&mut stack)?;
+                pop(&mut stack)?;
+                stack.push(crate::prim::Ty::Bool);
+            }
+            Instr::Not => {
+                pop(&mut stack)?;
+                stack.push(crate::prim::Ty::Bool);
+            }
+            Instr::Select => {
+                pop(&mut stack)?;
+                let yes = pop(&mut stack)?;
+                pop(&mut stack)?;
+                stack.push(yes);
+            }
+            Instr::Table { table, column } => {
+                match registry.table(*table) {
+                    Some(table) => {
+                        if *column as usize >= table.columns.len() {
+                            return Err(format!("instruction {index} reads a missing column"));
+                        }
+                    }
+                    None => {
+                        return Err(format!("instruction {index} reads a missing data table"));
+                    }
+                }
+                pop(&mut stack)?;
+                stack.push(crate::prim::Ty::Real);
+            }
+            Instr::Agg(_) => stack.push(crate::prim::Ty::Real),
+        }
+    }
+    let expected = match kind {
+        ProgramKind::Rule => crate::prim::Ty::Bool,
+        ProgramKind::Derived => crate::prim::Ty::Real,
+    };
+    match stack.as_slice() {
+        [only] if *only == expected => Ok(()),
+        [] => Err("the program leaves the stack empty".to_owned()),
+        [_] => Err("the program returns the wrong type".to_owned()),
+        _ => Err("the program leaves more than one value on the stack".to_owned()),
     }
 }
 
@@ -612,6 +1131,161 @@ mod tests {
         assert!(
             errors.is_empty(),
             "baseline content failed validation: {errors:#?}"
+        );
+    }
+
+    fn rule4(registry: &Registry) -> Vec<ContentErrorItem> {
+        validate(registry)
+            .into_iter()
+            .filter(|item| item.rule.0 == 4)
+            .collect()
+    }
+
+    fn metric_id(registry: &Registry, key: &str) -> Id<Metric> {
+        registry
+            .metrics
+            .iter()
+            .position(|metric| metric.key.as_str() == key)
+            .map(|index| Id::new(index as u32))
+            .expect("the metric exists")
+    }
+
+    fn def_index(registry: &Registry, key: &str) -> usize {
+        registry
+            .element_defs
+            .iter()
+            .position(|def| def.key.as_str() == key)
+            .expect("the definition exists")
+    }
+
+    #[test]
+    fn param_metrics_must_not_be_displayed() {
+        let mut registry = ccineud_common::content::build();
+        let metric = metric_id(&registry, "metric.element.load");
+        registry.metrics[metric.index() as usize].display = true;
+        let errors = rule4(&registry);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].detail.contains("Param/State"));
+    }
+
+    #[test]
+    fn a_rule_argument_must_be_declared_by_every_matching_definition() {
+        use ccineud_common::registry::{AlarmLevel, AlarmRule, CmpOp, L10nKey, TagFilter, TagSet};
+        let mut registry = ccineud_common::content::build();
+        let load_metric = metric_id(&registry, "metric.element.load");
+        registry.programs.push(ExprProgram::new(vec![
+            Instr::Arg(0),
+            Instr::Push(10.0),
+            Instr::Cmp(CmpOp::Gt),
+        ]));
+        let program = Id::new((registry.programs.len() - 1) as u32);
+        let mut tags = TagSet::new();
+        tags.insert(registry.tag_id("load").expect("the load tag exists"));
+        registry.rules.alarms.push(AlarmRule {
+            code: 7,
+            level: AlarmLevel::Warning,
+            subject: AlarmSubject::Element,
+            filter: TagFilter {
+                all: tags,
+                ..TagFilter::default()
+            },
+            program,
+            args: vec![load_metric],
+            group: None,
+            text_key: L10nKey::new("alarm.load"),
+        });
+        let errors = rule4(&registry);
+        assert!(
+            errors.iter().any(|item| {
+                item.key.as_ref().map(|key| key.as_str()) == Some("element.load.residential")
+                    && item.detail.contains("not declared")
+            }),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn a_rule_program_must_return_a_bool() {
+        use ccineud_common::registry::{AlarmLevel, AlarmRule, L10nKey, TagFilter};
+        let mut registry = ccineud_common::content::build();
+        registry.programs.push(ExprProgram::new(vec![Instr::Push(1.0)]));
+        let program = Id::new((registry.programs.len() - 1) as u32);
+        registry.rules.alarms.push(AlarmRule {
+            code: 8,
+            level: AlarmLevel::Error,
+            subject: AlarmSubject::System,
+            filter: TagFilter::default(),
+            program,
+            args: Vec::new(),
+            group: None,
+            text_key: L10nKey::new("alarm.bad"),
+        });
+        let errors = rule4(&registry);
+        assert!(
+            errors.iter().any(|item| item.detail.contains("wrong type")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn derived_metrics_must_not_cycle() {
+        let mut registry = ccineud_common::content::build();
+        registry.programs.push(ExprProgram::new(vec![Instr::Arg(0)]));
+        let program = Id::new((registry.programs.len() - 1) as u32);
+        let index = registry.metrics.len() as u32;
+        let unit = registry.metrics[0].unit;
+        registry.metrics.push(Metric {
+            key: ccineud_common::registry::Key::new("metric.cycle"),
+            name_key: ccineud_common::registry::L10nKey::new("metric.cycle"),
+            unit,
+            decimals: 0,
+            source: MetricSource::Derived {
+                program,
+                args: vec![Id::new(index)],
+            },
+            display: false,
+        });
+        let errors = rule4(&registry);
+        assert!(
+            errors.iter().any(|item| item.detail.contains("cycle")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn object_count_metrics_belong_in_system_metrics() {
+        let mut registry = ccineud_common::content::build();
+        let metric = metric_id(&registry, "metric.bus.nodes");
+        let bus = def_index(&registry, "element.bus");
+        registry.element_defs[bus].metrics.push(metric);
+        let errors = rule4(&registry);
+        assert!(
+            errors.iter().any(|item| item.detail.contains("ObjectCount")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn objective_durations_must_be_finite_and_non_negative() {
+        use ccineud_common::registry::{L10nKey, ObjectiveRule};
+        let mut registry = ccineud_common::content::build();
+        let program = registry
+            .rules
+            .objectives
+            .first()
+            .map(|objective| objective.program)
+            .expect("the baseline declares an objective");
+        registry.rules.objectives.push(ObjectiveRule {
+            code: 99,
+            program,
+            args: Vec::new(),
+            duration: Some(-1.0),
+            text_key: L10nKey::new("objective.bad"),
+        });
+        let errors = rule4(&registry);
+        assert!(
+            errors.iter().any(|item| item.detail.contains("duration")),
+            "{errors:#?}"
         );
     }
 

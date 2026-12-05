@@ -252,6 +252,15 @@ fn alarm_level_fixture() -> Fixture {
     let program = Id::new((registry.programs.len() - 1) as u32);
     let mut tags = TagSet::new();
     tags.insert(registry.tag_id("load").expect("the load tag exists"));
+    // The rule reads the load metric, so every definition the filter can match
+    // has to declare it.
+    let load_tag = registry.tag_id("load").expect("the load tag exists");
+    for def in &mut registry.element_defs {
+        if def.tags.contains(load_tag) && !def.metrics.contains(&load_metric) {
+            def.metrics.push(load_metric);
+        }
+    }
+    registry.content = registry.compute_content_hash();
     registry.rules.alarms.push(AlarmRule {
         code: 42,
         level: AlarmLevel::Warning,

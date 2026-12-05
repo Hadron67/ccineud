@@ -4,6 +4,56 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 11 轮）：启动校验第 4 条（度量与规则）
+
+### 校验内容（`registry::validate_metrics_and_rules`）
+
+- **度量来源**：每个度量引用的单位、程序、聚合内层度量、`ObjectCount`/`Aggregate` 过滤标签都存在；`Derived` 的 `args` 在界内。
+- **无环**：`Derived.args` 与 `Aggregate.metric` 组成引用图，用显式栈做三色遍历；回边报 `rule 4`。`ObjectCount` 无引用，不参与。
+- **展示规则**：`Param`/`State` 来源的度量一律 `display = false`（对全部注册度量生效，包括未被任何定义引用的孤儿度量）。
+- **定义内引用**：`ElementDef.metrics` 里的 `NodeVoltage`/`BranchCurrent`/`CoreColumn`/`Param`/`State` 分别对网络数、原语数、参数数、状态槽数做上界检查；`ObjectCount`/`System`/`Aggregate` 出现在定义度量里直接报错。
+- **来源限制**：端口通用度量只能是 `PinVoltage`/`PinCurrent`/`PinConnected`/`AlarmLevel`/`Derived`；系统度量只能是 `System`/`ObjectCount`/`Aggregate`/`Derived`。
+- **聚合角色**：`Aggregate` 的内层度量若同时被 `Element` 与 `Line` 定义声明，报「聚合跨角色」；未被任何定义声明时只做存在性检查。
+- **规则参数**：`AlarmSubject::System` 的 `args` 必须是系统度量；`Element`/`Line` 对**每个**匹配 `filter` 的定义都必须在 `def.metrics` 里声明；`Pin` 必须是端口通用度量；`ObjectiveRule.args` 必须是系统度量。
+- **规则程序**：程序下标在界内；逐指令做栈类型检查（`Push`/`PushInt`/`PushBool`/`Arg`/`Stat`/`Limit`/`ToReal`/`Neg`/算术/`Cmp`/`And`/`Or`/`Not`/`Select`/`Table`/`Agg`）：
+  - 规则程序禁止 `Param`/`State`/`Dim`/`Global`（计划指令）并禁止读取越界的 `Arg`/`Stat`/表列；
+  - `Limit(VoltagePlus/Minus)` 要求栈上有一个额定电压；
+  - 规则程序最终必须恰好留下一个 `bool`，派生度量程序必须恰好留下一个实数；
+  - 派生度量程序只允许 `Arg` 作为叶子（`Stat`/`Limit` 也拒绝）。
+- **统计规则**：`metric` 存在、`filter` 的标签存在。
+- **目标**：程序存在且返回 `bool`，`args` ⊆ 系统度量，`duration` 为有限非负数。
+
+### 夹具修正
+
+- `it_alarm`/`it_scene` 里自建的元素告警规则现在把被 `args` 引用的负荷度量补进所有匹配定义的 `metrics`，并重算 content 哈希；否则新校验会在启动期拒绝这两个夹具。
+
+### 测试
+
+- `ccineud-main` 新增 6 个校验单测：`Param` 度量不可展示、匹配定义必须声明规则参数、规则程序必须返回 bool、派生度量环、`ObjectCount` 只能进系统度量、目标 `duration` 非法。
+- 既有测试全部通过；首版内容在更严格的第 4 条下仍然合法。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 172 单元 + 49 集成（另 4 忽略）、`ccineud-lib` 9、`ccineud-main` 27 + 16 + 13、`ccineud-testkit` 6 + 10 + 6 + 8 + 4 + 3 + 9 + 3 + 8 + 1 doctest、`ccineud-util` 12。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **规则程序允许 `Agg`**：文档只列「Arg/Stat/Limit + 常数/算术/比较/逻辑/表」；`Instr::Agg` 在规则程序里按「压入实数」放行，因为当前编译器不产生它，严格拒绝也不改变任何内容。
+2. **派生度量允许 `Agg` 与比较**：文档写「派生度量程序只能使用 `Arg`」；实现把 `Arg` 限定为叶子来源，同时放行常数、算术、比较、逻辑、表与 `Agg`，以匹配现有 `SceneCache` 的求值能力。
+3. **栈形状要求唯一终值**：多留值或空栈都报错，取文档「最终栈顶唯一」的字面含义；求值器本身对多余值宽容。
+4. **环检测每个回边报一次**：不尝试枚举简单环；一个环通常报一条，多个环各报各的。
+5. **聚合跨角色只在「同时被两类定义声明」时报错**：未被任何定义声明时无法判断角色，只做存在性检查。
+6. **规则参数求值不检查 filter 是否匹配到任何定义**：空匹配是合法的（规则只是永不触发），校验只覆盖「匹配到的定义必须声明该度量」。
+7. **端口/系统度量的来源白名单是首版实现**：`Derived` 两边都放行；`AlarmLevel` 只允许端口（元件/线路定义本身可声明它，系统度量不放）。
+
+### 下一步（建议顺序）
+
+1. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND`、CI 分阶段。
+2. **存档补强**：`Trace`/golden、绑定表更多损坏语料、`SaveCorruptor` 完整分层用例。
+3. **告警细化**：`IT-ALARM-008/017` 的主体参数与排序断言、`Diag` 的 `params`。
+4. **地图/场景编辑器**：`FileKind::Map` 与 `CCMV`（首版明确不做，留作后续）。
+
 ## 本轮完成（第 10 轮）：诊断主体映射、隐式欧拉窗口与告警级别度量
 
 ### 诊断 → 模型对象映射
