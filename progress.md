@@ -594,32 +594,30 @@
 
 ## 实现中确定/补出的语义（与文档的差异）
 
+以下只保留已经落地的取舍；尚未实现的条目已移入文末「下一步」的第 1 项。
+
 1. **旋转编码**：文档写 `rot: u8` 且取值 `0/90/180/270`，但 `u8` 容不下 180/270。实现把 `u8` 解释为四分之一圈计数 `0..=3`；`line_geometry::rotate_offset` 与 `model::params::validate_rotation` 都按此实现，越界返回 `RotationInvalid`。消息字段仍是 `u8`。
-2. **构建计划不按维度自动展开原语**：文档的 `BuildPlan` 描述「元件定义 × 维度展开」，但没有字段说明按哪个维度展开、端口数又不随维度变化（内容声明的端口数固定）。首版内容把每极/每相的原语与网络**显式声明**，`Dims` 只进入表达式（`Dim(n)`）与 `Generator.n`。这样内容与端口顺序一致、计划展开仍是线性的；代价是改变导体数不会自动增删原语，后续若要「维度改变结构」需要给 `PrimDef` 增加展开因子字段并升 schema。
-3. **调色板容器不做直接模式**：只实现「单值」与「局部调色板」两种形态。高程是 `u8`（最多 256 种）、地块与变体种类少，局部调色板足够；`compact` 把调色板按值排序并重映射，单值压成 `bits = 0`。
-4. **`generate_chunk` 不接收 `ChunkEdit`**：`ChunkEdit` 属于模型，模型在生成结果上叠加覆盖；`mapgen::generate_chunk(spec, seed, key, registry)` 仍是纯函数。`registry` 参数是文档签名之外新增的（地块规则要读地块定义），已由 main 与将来的 render 共用。
-5. **`Distance` 图层**使用确定性哈希场按半径归一（不是到最近地块的真实距离），`Slope` 用高度层邻点差分；都保持纯函数与确定性，后续可替换为更精确的求值而不改接口。
-6. **内容包简化**：变压器每相一只 2 端口 `MutualNetwork`，未在计划里表达 Y/Δ 接法与中性点内部连线；发电机用 core `Generator`，励磁/调速参数来自参数与状态表达式；VSC/LCC 变体在注册表 schema 中存在、校验会报「本构建不支持」，首版内容不使用。这些是内容层的数据，不影响引擎结构。
-7. **`CmdOp::Place` 多带一个 `name` 字段**（文档表格只列 `Rename` 的名字）。放置时允许直接命名，`Rename` 仍是改名入口；两者共用 `NameInvalid` 规则。
-8. **`lib` 的原生存档是同步 I/O**（每键一文件、临时文件 + rename），未起 I/O 线程；接口、FIFO、「完成不早于提交的下一 tick」与故障语义已按文档实现。web 后端（IndexedDB）未实现。
-9. **`RegistryBuilder` 的标签**必须在 `new(&[...])` 时声明：注册表按稳定键排序分配 `Id<TagDef>`，位集在构造期就是最终形态。内容包与将来的夹具都用这个入口。
-10. **`HistoryRange` 定义在 `proto`**（文档把它列为消息字段），`registry` 不重复定义。
-11. **`assemble` 的绑定表**首版放在 `Assembly.binding`（`BindingDraft`，含地球/接地网槽位与单位表），保存用的是句柄；打开文件的完整校验（逐句柄、逐线路组对账）留到 `store` 轮，届时再决定是否把绑定表独立成 `Binding` 类型。
-12. **变压器矩阵的端口顺序**：端口 0 = 低压绕组、端口 1 = 高压绕组，`a = u1/u2`（高压/低压电压比），于是端口 1 的电压在理想极限下是端口 0 的 `a` 倍，与文档给出的 `L` 形式一致。高压侧为 Δ、低压侧为 Y（Dyn11），中性点网络与接地电阻都是内容数据。
-13. **新建世界的种子**：文档没有规定种子的来源。实现用 `splitmix64(DocId)` 作为新世界的种子——确定、无系统随机、与打开文件无关；同一 `DocId` 序列得到同一组世界。
-14. **`files`/`settings` 在首 tick 读取**：lib 只把 `Storage` 交给 `step`，构造期拿不到存储，所以 `Game::with_env` 只做内容加载与校验，两个键在第一个 tick 提交读取，`files` 读完后才进入 `Workspace`（`Ready` 早到也会等索引就绪再发 `RegistryMeta`/`Workspace`）。寄存 `Game.ids` 的高水位在加载阶段内逐阶段回写，保证并发加载不重号。
-15. **`Cmd`/`Ops` 暂回 `Ack { field_not_supported }`**：编辑与运行操作要到 M1；`Ack` 的形状、`cmd_index` 与错误码位置已按文档留好，替换的是成功路径。
-16. **`Open`/`Save`/`SaveAs`/`Close { save: true }` 暂回 `BadRequest`**：二进制存档编解码（`store`）尚未实现；这些命令的受理条件（`UntitledDocument`、`InvalidTransition`、未知文件、重名）已经按文档实现。`DeleteFile`/`RenameFile` 目前只改内存索引并提交 `files` 写，`file.<id>` 的删除留到真正写文件之后（现在还没有文件字节）。
-17. **`TerrainCache` 尚未实现**：`TerrainRequest` 现在按请求同步生成可见块（应用 `ChunkEdit`）并直接回 `Terrain`，没有缓存、预算与卸载；`WorldFull` 的 `chunk_edits` 目前为空（尚无 `SetMapEdit` 命令）。
-18. **新建文档的 `Table`/`Snapshot`/`Alarms`/`Objectives` 暂未发送**：显示表、快照、统计、告警、目标都属于 M3；构造完成先发 `WorldFull` + `SessionState` + `SimStatus` + `FileResult`，`Table` 随显示表一起接入，`Peer` 侧断言在那一轮补齐。
-19. **`GameWorld` 的运行期字段是分轮次的**：本轮只有 `model`/`sim`/`run`/`ui_blob`；`TerrainCache`、撤销栈、告警表、历史环与统计缓存在各自里程碑加入，不提前造空结构。
-20. **`SimStatus` 的求解诊断码**用 `ErrorCode` 的数值填入 `DiagItem.code`（core 诊断尚未映射成 `DiagItem`），`latency` 先填 0；仿真推进在 M3 接入后替换。
+2. **`generate_chunk` 不接收 `ChunkEdit`**：`ChunkEdit` 属于模型，模型在生成结果上叠加覆盖；`mapgen::generate_chunk(spec, seed, key, registry)` 仍是纯函数。`registry` 参数是文档签名之外新增的（地块规则要读地块定义），已由 main 与将来的 render 共用。
+3. **`CmdOp::Place` 多带一个 `name` 字段**（文档表格只列 `Rename` 的名字）。放置时允许直接命名，`Rename` 仍是改名入口；两者共用 `NameInvalid` 规则。
+4. **`RegistryBuilder` 的标签**必须在 `new(&[...])` 时声明：注册表按稳定键排序分配 `Id<TagDef>`，位集在构造期就是最终形态。内容包与将来的夹具都用这个入口。
+5. **`HistoryRange` 定义在 `proto`**（文档把它列为消息字段），`registry` 不重复定义。
+6. **变压器矩阵的端口顺序**：端口 0 = 低压绕组、端口 1 = 高压绕组，`a = u1/u2`（高压/低压电压比），于是端口 1 的电压在理想极限下是端口 0 的 `a` 倍，与文档给出的 `L` 形式一致。高压侧为 Δ、低压侧为 Y（Dyn11），中性点网络与接地电阻都是内容数据。
+7. **新建世界的种子**：文档没有规定种子的来源。实现用 `splitmix64(DocId)` 作为新世界的种子——确定、无系统随机、与打开文件无关；同一 `DocId` 序列得到同一组世界。
+8. **`files`/`settings` 在首 tick 读取**：lib 只把 `Storage` 交给 `step`，构造期拿不到存储，所以 `Game::with_env` 只做内容加载与校验，两个键在第一个 tick 提交读取，`files` 读完后才进入 `Workspace`（`Ready` 早到也会等索引就绪再发 `RegistryMeta`/`Workspace`）。寄存 `Game.ids` 的高水位在加载阶段内逐阶段回写，保证并发加载不重号。
 
 ## 下一步（建议顺序）
 
-1. **M5 文件与多文档**：自动保存（每文档 5 分钟检查、每 tick 最多一份、激活优先）、写完成顺序与 `DocBusy` 的完整语义、退出冲刷、`ListFiles` 清理失效条目、日志的存储事件。
-2. **M3 剩余**：目标规则与 `Objectives`、`RunState.stats` 缓存、core 句柄 → 模型对象反查（诊断主体映射、`IT-ALARM-009`）、告警级别显示度量、隐式欧拉窗口。
-3. **存档补强**：更多损坏语料与 `IT-BIND-012` 对账、core 数值缓存纳入存档（使续跑字节逐位相同）、`Trace`/golden。
-4. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`IT-PERF/ROBUST/RAND` 长跑、CI 分阶段。
+1. **差异清单移入的待实现语义**（从「实现中确定/补出的语义」迁入，按依赖与成本排序）：
+   - **调色板直接模式**：`PalettedArray` 目前只有单值与局部调色板两种形态；按 `doc/ccineud-main.md` 补第三种（`palette` 为空、索引即值；超过 256 项或索引位宽 > 8 时整体转直接模式），并补 `IT-MAP-013` 的「转直接模式」与 `compact` 往返断言。
+   - **`Distance` 图层的真实距离**：`LayerDef::Distance { tile, radius }` 现在忽略 `tile`、按半径归一的哈希场近似；改为块内到最近指定地块的距离（按半径归一，纯函数、确定性），`NearTile` 谓词复用同一距离场。
+   - **维度驱动计划展开**：文档要求 `BuildPlan` 按 `(Id<ElementDef>, Dims)` 把原语表按维度位置线性展开；当前只编译 `ElementDef.prims` 的显式列表，`Dims` 只进表达式与 `Generator.n`，首版内容因此手写每相原语。给 `PrimDef` 增加「展开维度 + 因子」字段、`plan` 按维度生成 `prim/sub` 编号、内容改为每相一份，并升 `SCHEMA`（旧内容/存档按 pre-alpha 策略失效）。
+   - **`RunState.stats` 缓存**：文档要求最近一次汇总存进 `RunState.stats`（`StatsCache`）、每墙钟秒刷新并随 `Stats` 下发；当前每次现算 `sim::stats::sample`，行为一致、只缺缓存结构。
+   - **`LatencyStats` 采样**：`SimStatus.latency` 目前恒为 0；按 `doc/integration-test.md` 的「只记录不门禁」实现每 tick 的 `ticks`/`msg_in`/`msg_out` 与 release 下 `Instant` 采的 `sim_ms`/`tick_ms`（`DebugSummary` 同源）。
+   - **VSC/LCC 换流器原语**：`PrimDef::Vsc`/`Lcc` 在 schema 与编码里存在，但启动校验第 2 条报「converter primitives are not supported by this build」、`plan::compile` 返回 `FieldNotSupported`；按 `doc/ccineud-core.md` 的端子/未知量/源列约定在 `plan`/`assemble` 实现，或明确降为内容扩展并移出 schema。
+   - **存储后端**：原生存档目前是同步 I/O（文档要求 main 侧 I/O 线程），web 端 IndexedDB 后端随 `ccineud-lib` 的 web 绑定一起留到 render/web 里程碑；接口、FIFO 与「完成不早于提交的下一 tick」已按文档实现，缺的只是后端。
+2. **M6 规模与长跑**：`Fixture::minimal/extended/invalid`、`Trace`/golden、`IT-PERF/ROBUST/RAND`、CI 分阶段。
+3. **存档补强**：`Trace`/golden、绑定表更多损坏语料、`SaveCorruptor` 完整分层用例、core 数值缓存纳入存档（`StateBlob` 不含数值缓存，恢复后首次推进 `refactorizations` 会 +1，续跑字节尚不相同）。
+4. **告警细化**：`IT-ALARM-008/017` 的主体参数与排序断言、`Diag` 的 `params`。
+5. **地图/场景编辑器**：`FileKind::Map` 与 `CCMV`（首版明确不做，留作后续）。
 
 每轮完成后更新本文件的「本轮完成」与差异清单，并保持 `cargo test --workspace` 全绿。
