@@ -4,11 +4,13 @@
 //! editing (the clipboard, the undo stack) joins it in the edit milestone; the
 //! session is the natural owner because closing a tab must release it.
 
-use ccineud_common::proto::DocId;
+use ccineud_common::proto::{DocId, SceneTable};
 use ccineud_common::registry::Registry;
 
 use crate::edit::Clipboard;
-use crate::game::GameWorld;
+use crate::game::{GameWorld, SolverState};
+use crate::sim::scene::SceneSample;
+use crate::sim::stats::StatsSample;
 
 /// The session of one open document.
 #[derive(Debug)]
@@ -71,6 +73,60 @@ impl GameSession {
         self.registry.content
     }
 
+    /// The current display table.
+    pub fn scene_table(&self) -> &SceneTable {
+        &self.world.sim.scene.table
+    }
+
+    /// Samples the display values.
+    pub fn sample_scene(&mut self) -> Option<SceneSample> {
+        let state = self.world.sim.core.state();
+        let snapshot = match self.world.sim.core.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(_) => return None,
+        };
+        Some(self.world.sim.scene.sample(
+            snapshot,
+            &state,
+            &self.world.model,
+            &self.world.run,
+        ))
+    }
+
+    /// Samples the statistics and sandbox counters.
+    pub fn sample_stats(&mut self) -> Option<StatsSample> {
+        let state = self.world.sim.core.state();
+        let snapshot = match self.world.sim.core.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(_) => return None,
+        };
+        Some(crate::sim::stats::sample(
+            &self.world.model,
+            &self.registry,
+            &self.world.run,
+            snapshot,
+            &state,
+        ))
+    }
+
+    /// Rebuilds the display table after a committed structural edit.
+    pub fn rebuild_scene(&mut self) {
+        if self.world.sim.core.state().edits_pending {
+            return;
+        }
+        let world = &mut self.world;
+        let registry = &self.registry;
+        world
+            .sim
+            .scene
+            .rebuild(&world.model, registry, &world.sim.core, &mut world.sim.assembly);
+    }
+
+    /// Whether the last commit is still pending (`CoreInvalid`).
+    pub fn solver_invalid(&self) -> bool {
+        matches!(self.world.run.solver, SolverState::CoreInvalid)
+    }
+
     /// Compacts the core arenas and rewrites the assembly handles.
     ///
     /// Only legal when no edits are pending; the model is untouched.
@@ -85,6 +141,7 @@ impl GameSession {
             .compact()
             .map_err(|_| ccineud_common::proto::ErrorCode::CORE_INVALID)?;
         crate::assemble::remap(&mut self.world.sim.assembly, &remap);
+        self.rebuild_scene();
         Ok(())
     }
 

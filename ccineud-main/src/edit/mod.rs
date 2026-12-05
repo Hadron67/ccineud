@@ -1748,6 +1748,14 @@ impl GameSession {
         };
         let mut outcome = ctx.apply(ops);
         self.world.run.solver = ctx.solver;
+        if outcome.error.is_none() {
+            if outcome.model_changed
+                && !matches!(self.world.run.solver, SolverState::CoreInvalid)
+            {
+                self.rebuild_scene();
+            }
+            self.world.sim.injector.force();
+        }
         let state_changed = outcome.state_changed;
         outcome.state_changed = state_changed;
         outcome
@@ -1789,6 +1797,7 @@ impl GameSession {
             }
         }
         if !written.is_empty() {
+            let topo_before = self.world.sim.core.state().topo_epoch;
             let elements: Vec<Id<Element>> = written
                 .keys()
                 .filter_map(|obj| match self.world.model.obj(*obj) {
@@ -1825,6 +1834,13 @@ impl GameSession {
                 self.world.run.solver
             };
             outcome.doc_state_changed = before != self.world.run.solver;
+            if !failed && self.world.sim.core.state().topo_epoch != topo_before {
+                // A state write whose numeric change crossed a structural
+                // predicate renumbered the core; the resolved scene rows point
+                // at the old layout, so rebuild them.
+                self.rebuild_scene();
+            }
+            self.world.sim.injector.force();
             outcome.version = self.world.model.version;
             outcome.state_changed = true;
             for obj in written.keys() {

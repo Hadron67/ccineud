@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use ccineud_common::proto::{
     self, AckError, DocId, DocInfo, DocState, FileEntry, MainMsg, ModelOp, ObjId, ObjKind, ObjRef,
-    Op, RenderMsg, SolverView,
+    Op, RenderMsg, SceneTable, SolverView,
 };
 
 /// The Ack of one command or runtime-operation batch.
@@ -46,6 +46,16 @@ pub struct DocMirror {
     pub sim: Option<SolverView>,
     /// Loading phase and progress, if any.
     pub busy: Option<(proto::BusyPhase, f32)>,
+    /// Last display table.
+    pub table: Option<SceneTable>,
+    /// Number of snapshots received.
+    pub snapshots: u32,
+    /// Last snapshot values.
+    pub values: Option<Vec<f32>>,
+    /// Last `Stats` values and sandbox counters.
+    pub stats: Option<(Vec<f32>, proto::SandboxCounts)>,
+    /// Last `DocStatus` payload: time, solver and alarm count.
+    pub status: Option<(f64, SolverView, u16)>,
 }
 
 impl Default for DocMirror {
@@ -59,6 +69,11 @@ impl Default for DocMirror {
             deltas: 0,
             sim: None,
             busy: None,
+            table: None,
+            snapshots: 0,
+            values: None,
+            stats: None,
+            status: None,
         }
     }
 }
@@ -345,9 +360,91 @@ impl Peer {
                     problems.push(format!("SimStatus for unknown document {doc:?}"));
                 }
             }
-            MainMsg::Table { .. } | MainMsg::Snapshot { .. } => {
-                // Filled in by the simulation milestone; accepted now.
-            }
+            MainMsg::Table { doc, table } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    if let Some(previous) = &mirror.table {
+                        if table.version <= previous.version {
+                            problems.push(format!(
+                                "table version {} did not advance for {doc:?}",
+                                table.version
+                            ));
+                        }
+                    }
+                    for row in &table.rows {
+                        match &row.subject {
+                            proto::Subject::System => {}
+                            other => {
+                                let obj = match other {
+                                    proto::Subject::Element(id)
+                                    | proto::Subject::Pin(id)
+                                    | proto::Subject::Line(id) => *id,
+                                    proto::Subject::System => continue,
+                                };
+                                if !mirror.objects.contains_key(&obj) {
+                                    problems.push(format!(
+                                        "table row references unknown object {obj:?}"
+                                    ));
+                                }
+                                let _ = other;
+                            }
+                        }
+                    }
+                    mirror.table = Some(table);
+                }
+                None => problems.push(format!("Table for unknown document {doc:?}")),
+            },
+            MainMsg::Snapshot {
+                doc,
+                table_version,
+                sim_time,
+                values,
+            } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    let table = match &mirror.table {
+                        Some(table) => table,
+                        None => {
+                            problems.push(format!("Snapshot before Table for {doc:?}"));
+                            return;
+                        }
+                    };
+                    if table_version != table.version {
+                        problems.push(format!(
+                            "snapshot table version {table_version} after {} for {doc:?}",
+                            table.version
+                        ));
+                    }
+                    if values.len() != table.rows.len() {
+                        problems.push(format!(
+                            "snapshot has {} values for {} rows for {doc:?}",
+                            values.len(),
+                            table.rows.len()
+                        ));
+                    }
+                    if !sim_time.is_finite() {
+                        problems.push(format!("non-finite snapshot time for {doc:?}"));
+                    }
+                    mirror.values = Some(values);
+                    mirror.snapshots += 1;
+                }
+                None => problems.push(format!("Snapshot for unknown document {doc:?}")),
+            },
+            MainMsg::Stats { doc, values, sandbox } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    mirror.stats = Some((values, sandbox));
+                }
+                None => problems.push(format!("Stats for unknown document {doc:?}")),
+            },
+            MainMsg::DocStatus {
+                doc,
+                sim_time,
+                solver,
+                alarms,
+            } => match self.docs.get_mut(&doc) {
+                Some(mirror) => {
+                    mirror.status = Some((sim_time, solver, alarms));
+                }
+                None => problems.push(format!("DocStatus for unknown document {doc:?}")),
+            },
             _ => {}
         }
         for problem in problems {
@@ -433,6 +530,26 @@ impl Peer {
     /// The object kinds a document currently has.
     pub fn objects(&self, doc: DocId) -> Option<&BTreeMap<ObjId, ObjKind>> {
         self.docs.get(&doc).map(|mirror| &mirror.objects)
+    }
+
+    /// The last display table of a document.
+    pub fn table(&self, doc: DocId) -> Option<&SceneTable> {
+        self.docs.get(&doc).and_then(|mirror| mirror.table.as_ref())
+    }
+
+    /// The last snapshot values of a document.
+    pub fn values(&self, doc: DocId) -> Option<&[f32]> {
+        self.docs
+            .get(&doc)
+            .and_then(|mirror| mirror.values.as_deref())
+    }
+
+    /// The number of snapshots received for a document.
+    pub fn snapshots(&self, doc: DocId) -> u32 {
+        self.docs
+            .get(&doc)
+            .map(|mirror| mirror.snapshots)
+            .unwrap_or(0)
     }
 }
 

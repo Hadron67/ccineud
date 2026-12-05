@@ -12,7 +12,7 @@
 //! validation happen in the constructor, exactly as the architecture document
 //! describes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ccineud_common::proto::{
     self, CmdOp, DocId, DocState, EditorKind, ErrorCode, FileId, FileKind, FileOp, MainMsg,
@@ -182,6 +182,10 @@ pub struct Game {
     next_seq: u32,
     outbox: Vec<MainMsg>,
     want_exit: bool,
+    last_snapshot: f64,
+    last_status: f64,
+    last_stats: f64,
+    pending_snapshot: BTreeSet<DocId>,
 }
 
 impl std::fmt::Debug for Game {
@@ -242,6 +246,10 @@ impl Game {
             next_seq: 0,
             outbox: Vec::new(),
             want_exit: false,
+            last_snapshot: f64::NEG_INFINITY,
+            last_status: 0.0,
+            last_stats: 0.0,
+            pending_snapshot: BTreeSet::new(),
         };
         match game.load_and_validate() {
             Ok(registry) => game.registry = Some(registry),
@@ -709,6 +717,10 @@ impl Game {
         }
         self.send_workspace();
         self.send_file_result(req, op, Some(doc), None, Ok(()));
+        self.last_snapshot = f64::NEG_INFINITY;
+        self.send_document_status(doc);
+        self.send_stats(doc);
+        self.send_snapshot(doc);
     }
 
     fn on_close(&mut self, req: u32, op: FileOp, doc: DocId, save: bool) {
@@ -851,11 +863,17 @@ impl Game {
     }
 
     fn on_resync(&mut self, doc: DocId) {
-        let message = match self.workspace.get(doc).and_then(|d| d.session()) {
-            Some(session) => wire::world_full(doc, &session.world.model),
+        let (message, table) = match self.workspace.get(doc).and_then(|d| d.session()) {
+            Some(session) => (
+                wire::world_full(doc, &session.world.model),
+                session.scene_table().clone(),
+            ),
             None => return,
         };
         self.send(message);
+        self.send(MainMsg::Table { doc, table });
+        self.send_snapshot(doc);
+        self.pending_snapshot.remove(&doc);
     }
 
     // ---- editing ----
@@ -867,6 +885,7 @@ impl Game {
         let mut messages: Vec<MainMsg> = Vec::new();
         let touch: bool;
         let tile_chunks: Vec<ccineud_common::registry::ChunkKey>;
+        let retried: bool;
         {
             let document = match self.workspace.get_mut(doc) {
                 Some(document) => document,
@@ -877,10 +896,27 @@ impl Game {
                 None => return,
             };
             let before = session.world.doc_state();
+            let before_solver = session.world.run.solver;
+            let table_before = session.scene_table().version;
             let outcome = session.apply_cmd_batch(ops);
+            let table_changed = session.scene_table().version != table_before;
+            let mut retried = false;
+            if outcome.error.is_none()
+                && matches!(before_solver, SolverState::Failed)
+                && !matches!(session.world.run.solver, SolverState::CoreInvalid)
+            {
+                retried = session.retry_advance();
+            }
             let after = session.world.doc_state();
             if let Some(delta) = wire::world_delta(doc, &session.world.model, &outcome) {
                 messages.push(delta);
+            }
+            if table_changed {
+                messages.push(MainMsg::Table {
+                    doc,
+                    table: session.scene_table().clone(),
+                });
+                self.pending_snapshot.insert(doc);
             }
             messages.push(MainMsg::Ack {
                 doc,
@@ -896,12 +932,14 @@ impl Game {
             if after != before {
                 messages.push(MainMsg::SessionState { doc, state: after });
             }
-            if outcome.state_changed || after != before {
+            if outcome.state_changed || after != before || retried {
                 messages.push(sim_status(doc, &session.world));
             }
             touch = outcome.model_changed || outcome.tiles_changed;
             tile_chunks = outcome.tile_chunks;
         }
+        let _ = retried;
+        self.sync_document_state(doc);
         if touch {
             if let Some(document) = self.workspace.get_mut(doc) {
                 document.touch();
@@ -929,7 +967,15 @@ impl Game {
                 None => return,
             };
             let before = session.world.doc_state();
+            let before_solver = session.world.run.solver;
             let outcome = session.apply_ops(ops);
+            let mut retried = false;
+            if outcome.error.is_none()
+                && matches!(before_solver, SolverState::Failed)
+                && !matches!(session.world.run.solver, SolverState::CoreInvalid)
+            {
+                retried = session.retry_advance();
+            }
             let after = session.world.doc_state();
             if let Some(delta) = wire::world_delta(doc, &session.world.model, &crate::edit::EditOutcome {
                 version: outcome.version,
@@ -949,14 +995,18 @@ impl Game {
                         code: failure.code,
                     }),
             });
-            if outcome.run_changed || outcome.state_changed || after != before {
+            if outcome.run_changed || outcome.state_changed || after != before || retried {
                 messages.push(sim_status(doc, &session.world));
             }
             if after != before {
                 messages.push(MainMsg::SessionState { doc, state: after });
             }
+            if retried {
+                self.pending_snapshot.insert(doc);
+            }
             touch = outcome.state_changed || outcome.run_changed;
         }
+        self.sync_document_state(doc);
         if touch {
             if let Some(document) = self.workspace.get_mut(doc) {
                 document.touch();
@@ -964,6 +1014,17 @@ impl Game {
         }
         for message in messages {
             self.send(message);
+        }
+    }
+
+    fn sync_document_state(&mut self, doc: DocId) {
+        let state = self
+            .workspace
+            .get(doc)
+            .and_then(|document| document.body.session())
+            .map(|session| session.world.doc_state());
+        if let (Some(state), Some(document)) = (state, self.workspace.get_mut(doc)) {
+            document.state = state;
         }
     }
 
@@ -1027,6 +1088,138 @@ impl Game {
             chunks.push((*key, terrain));
         }
         Some(chunks)
+    }
+
+    // ---- simulation ----
+
+    /// Advances every loaded document once, in `DocId` order.
+    fn advance_simulations(&mut self, dt: f32) {
+        let ids = self.workspace.ids();
+        for doc in ids {
+            let mut state_changed = false;
+            let mut status: Option<MainMsg> = None;
+            let mut after_state = None;
+            if let Some(document) = self.workspace.get_mut(doc) {
+                if let Some(session) = document.body.session_mut() {
+                    let before = session.world.doc_state();
+                    let advance = session.advance_wall(f64::from(dt));
+                    let after = session.world.doc_state();
+                    state_changed = before != after;
+                    after_state = Some(after);
+                    if advance.steps > 0 || state_changed {
+                        status = Some(sim_status(doc, &session.world));
+                    }
+                }
+            }
+            if let (true, Some(state)) = (state_changed, after_state) {
+                if let Some(document) = self.workspace.get_mut(doc) {
+                    document.state = state;
+                }
+                self.send(MainMsg::SessionState { doc, state });
+            }
+            if let Some(status) = status {
+                self.send(status);
+            }
+        }
+    }
+
+    /// Sends a snapshot for the active document when it is due.
+    fn sample_active(&mut self, time: f64) {
+        let doc = match self.workspace.active() {
+            Some(doc) => doc,
+            None => return,
+        };
+        let pending = self.pending_snapshot.remove(&doc);
+        if !pending && time - self.last_snapshot < 0.1 {
+            return;
+        }
+        self.last_snapshot = time;
+        self.send_snapshot(doc);
+    }
+
+    fn send_snapshot(&mut self, doc: DocId) {
+        let (sample, sim_time) = match self.workspace.get_mut(doc) {
+            Some(document) => match document.body.session_mut() {
+                Some(session) => match session.sample_scene() {
+                    Some(sample) => (sample, session.world.run.sim_time),
+                    None => return,
+                },
+                None => return,
+            },
+            None => return,
+        };
+        self.send(MainMsg::Snapshot {
+            doc,
+            table_version: sample.table_version,
+            sim_time,
+            values: sample.values,
+        });
+    }
+
+    fn send_stats(&mut self, doc: DocId) {
+        let stats = match self.workspace.get_mut(doc) {
+            Some(document) => document.body.session_mut().and_then(|session| session.sample_stats()),
+            None => None,
+        };
+        if let Some(stats) = stats {
+            self.send(MainMsg::Stats {
+                doc,
+                values: stats.values,
+                sandbox: stats.sandbox,
+            });
+        }
+    }
+
+    fn send_document_status(&mut self, doc: DocId) {
+        let status = match self.workspace.get(doc) {
+            Some(document) => match document.body.session() {
+                Some(session) => Some(MainMsg::DocStatus {
+                    doc,
+                    sim_time: session.world.run.sim_time,
+                    solver: solver_view(&session.world),
+                    alarms: 0,
+                }),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(status) = status {
+            self.send(status);
+        }
+    }
+
+    /// The once-per-wall-second status bundle.
+    fn send_periodic(&mut self, time: f64) {
+        if time - self.last_status < 1.0 {
+            return;
+        }
+        let first = self.last_status == 0.0;
+        self.last_status = time;
+        let ids = self.workspace.ids();
+        for doc in ids {
+            self.send_document_status(doc);
+        }
+        if let Some(doc) = self.workspace.active() {
+            let loaded = self
+                .workspace
+                .get(doc)
+                .map(|document| document.body.is_loaded())
+                .unwrap_or(false);
+            if loaded {
+                let status = self
+                    .workspace
+                    .get(doc)
+                    .and_then(|document| document.body.session())
+                    .map(|session| sim_status(doc, &session.world));
+                if let Some(status) = status {
+                    self.send(status);
+                }
+                if first || time - self.last_stats >= 1.0 {
+                    self.last_stats = time;
+                    self.send_stats(doc);
+                }
+            }
+        }
     }
 
     // ---- loading ----
@@ -1106,9 +1299,13 @@ impl Game {
             None => return,
         };
         self.ids = self.ids.max(world.model.next_obj);
-        let session = GameSession::with_doc(world, registry, doc);
+        let mut session = GameSession::with_doc(world, registry, doc);
         let state = session.world.doc_state();
         let message = wire::world_full(doc, &session.world.model);
+        let table = session.scene_table().clone();
+        let sample = session.sample_scene();
+        let stats = session.sample_stats();
+        let sim_time = session.world.run.sim_time;
         let status = sim_status(doc, &session.world);
         let ui_blob = if ui_blob.is_empty() {
             session.world.ui_blob.clone()
@@ -1123,8 +1320,25 @@ impl Game {
         document.ui_blob = ui_blob;
         document.body = DocBody::Loaded { session };
         self.send(message);
+        self.send(MainMsg::Table { doc, table });
         self.send(MainMsg::SessionState { doc, state });
         self.send(status);
+        if let Some(sample) = sample {
+            self.send(MainMsg::Snapshot {
+                doc,
+                table_version: sample.table_version,
+                sim_time,
+                values: sample.values,
+            });
+        }
+        if let Some(stats) = stats {
+            self.send(MainMsg::Stats {
+                doc,
+                values: stats.values,
+                sandbox: stats.sandbox,
+            });
+        }
+        self.last_snapshot = f64::NEG_INFINITY;
         if let Some((req, op)) = request {
             self.send_file_result(req, op, Some(doc), None, Ok(()));
         }
@@ -1173,6 +1387,9 @@ impl MainHandler for Game {
         self.handle_storage_events(ctx.storage_events);
         self.advance_loading();
         self.maintain_paused_documents();
+        self.advance_simulations(ctx.dt);
+        self.sample_active(ctx.time);
+        self.send_periodic(ctx.time);
         self.flush(ctx.outbox);
         if self.want_exit {
             Flow::Exit
@@ -1190,26 +1407,37 @@ fn session_seed(doc: DocId) -> u64 {
     z ^ (z >> 31)
 }
 
-fn sim_status(doc: DocId, world: &GameWorld) -> MainMsg {
-    let solver = match world.run.solver {
+fn solver_view(world: &GameWorld) -> SolverView {
+    match world.run.solver {
         SolverState::Ok => SolverView::Ok,
         SolverState::Failed => SolverView::Failed {
-            diag: proto::DiagItem {
-                severity: proto::Severity::Error,
-                code: ErrorCode::SOLVER_FAILED.0,
-                subjects: Vec::new(),
-                params: Vec::new(),
-            },
+            diag: diagnostic_item(world, ErrorCode::SOLVER_FAILED),
         },
         SolverState::CoreInvalid => SolverView::CoreInvalid {
-            diag: proto::DiagItem {
-                severity: proto::Severity::Error,
-                code: ErrorCode::CORE_INVALID.0,
-                subjects: Vec::new(),
-                params: Vec::new(),
-            },
+            diag: diagnostic_item(world, ErrorCode::CORE_INVALID),
         },
-    };
+    }
+}
+
+fn diagnostic_item(world: &GameWorld, fallback: ErrorCode) -> proto::DiagItem {
+    match world.sim.diagnostics.iter().find(|diag| diag.is_error()) {
+        Some(diag) => proto::DiagItem {
+            severity: proto::Severity::Error,
+            code: diag.code as u16,
+            subjects: Vec::new(),
+            params: Vec::new(),
+        },
+        None => proto::DiagItem {
+            severity: proto::Severity::Error,
+            code: fallback.0,
+            subjects: Vec::new(),
+            params: Vec::new(),
+        },
+    }
+}
+
+fn sim_status(doc: DocId, world: &GameWorld) -> MainMsg {
+    let solver = solver_view(world);
     MainMsg::SimStatus {
         doc,
         speed: world.run.speed,

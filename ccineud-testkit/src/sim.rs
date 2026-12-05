@@ -4,10 +4,13 @@
 //! ownership tables, plan caches). Every mutating call goes through the same
 //! function the main loop uses; `Sim` never re-implements semantics.
 
-use ccineud_common::proto::CmdOp;
+use ccineud_common::proto::{CmdOp, SceneTable};
 use ccineud_main::edit::EditOutcome;
 use ccineud_main::game::GameWorld;
 use ccineud_main::session::GameSession;
+use ccineud_main::sim::stats::StatsSample;
+use ccineud_main::sim::SceneSample;
+use ccineud_main::sim::SimSummary;
 use ccineud_main::testkit::{AssemblyEquivalence, AssemblySummary, BindingReport};
 
 /// A direct-path view of one loaded document.
@@ -32,6 +35,27 @@ impl<'a> Sim<'a> {
         self.session.apply_cmd_batch(cmds)
     }
 
+    /// Advances a fixed amount of simulation time through the shared step
+    /// function; wall-clock speed and pause are not consulted.
+    pub fn advance(&mut self, sim_secs: f64) -> SimSummary {
+        self.session.advance_sim(sim_secs)
+    }
+
+    /// The current display table.
+    pub fn table(&self) -> &SceneTable {
+        self.session.scene_table()
+    }
+
+    /// Samples the display values from the current core state.
+    pub fn sample(&mut self) -> Option<SceneSample> {
+        self.session.sample_scene()
+    }
+
+    /// Samples the statistics and sandbox counters.
+    pub fn stats(&mut self) -> Option<StatsSample> {
+        self.session.sample_stats()
+    }
+
     /// The assembly summary of the current session.
     pub fn assembly(&self) -> AssemblySummary {
         self.session.assembly_summary()
@@ -45,6 +69,11 @@ impl<'a> Sim<'a> {
     /// Compares the incremental assembly with a full reassembly.
     pub fn rebuild_and_compare(&mut self) -> AssemblyEquivalence {
         self.session.rebuild_and_compare()
+    }
+
+    /// The raw core world (test-only inspection).
+    pub fn core(&self) -> &ccineud_core::world::World {
+        self.session.core()
     }
 
     /// The product read-only world view.

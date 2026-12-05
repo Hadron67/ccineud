@@ -4,6 +4,79 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 6 轮）：M3 仿真、显示表与统计
+
+### 仿真时钟与推进
+
+- 新增 `sim` 模块：`timing`（并入 `sim/mod.rs`）、`inject`、`scene`、`stats`。
+- `GameSession::advance_wall(dt)`：`dt` 先规范化（负值/`NaN` → 0，超过 `MAX_TICK_DT = 0.25` 截断），累加进 `RunState.wall_acc`（秒）；应跑刻数 `n = floor(wall_acc × steps_per_second)`，余数 `wall_acc -= n / steps_per_second`；`n` 整份跑完、不按耗时截断。
+- `steps_per_second`：0 → 0、1 → 10、10 → 100、60 → 600、600 → 6000。
+- `advance_sim(sim_secs)` 是 testkit 直连入口：不读墙钟、不改流速与暂停，按 `floor(sim_secs / 0.1)` 跑；与主循环共用 `advance_one_step`。
+- `SolverState::Failed` 与 `CoreInvalid` 都停止推进（时间冻结）；成功的编辑/操作批之后自动 `retry_advance()` 一次。`speed = 0` 与 `paused` 同样不推进、不累计墙钟。
+- `achieved_speed` 用 1 秒墙钟窗口统计（窗口内完成的仿真秒 / 墙钟秒）。
+- 每刻先刷新注入再 `core.advance_for(0.1)`；`sim_time` 只在成功刻后 +0.1。失败时保存 core 诊断到 `Simulator.diagnostics`，`SimStatus` 的诊断码取第一条错误诊断。
+
+### 负荷注入
+
+- `GameSession::advance_one_step` 每步调用 `refresh_injections`：
+  - 遍历带 `Behavior::Injection` 的元件，评估 `p`/`q` 表达式（读 `load_level`）；
+  - `S_k = (P + jQ)/n`（`n` = 该元件的注入原语数，因此内容里的 p/q 按元件总量解释）；
+  - 由最近接受步的节点峰值复相量算 `I_k = −2·conj(S_k)/conj(U_k)`，写成 `current_source(None, Some(Complex(Const(re), Const(im))))`，不写单值 `Const`；
+  - 复发条件：每 5 s（`floor(sim_time/0.1) % 50 == 0`）、编辑/操作提交后强制、或与现存源值差超过 0.5%；判定只读 core 状态、模型与 `sim_time`；
+  - 预算每 tick 256 次 `modify_element`，按元件的槽位升序与计划中的原语顺序轮转；预算耗尽的本 tick 其余源顺延到下一 tick。
+  - 电压保护需要在元件参数里找到 `param.nominal_kv`；首版负荷定义没有这个参数，因此负荷的 `|U| < 0.05 U_N` 保护目前不生效（接地/开关等有该参数，但没有注入行为）。
+- 注入写完后调用一次 `finish_edits`；失败按 `CoreInvalid` 处理。
+
+### 显示表与快照
+
+- `SceneCache`（`Simulator.scene`）持有 `proto::SceneTable` + 与行对齐的 `RowAccess`：
+  - 元件定义 `display = true` 的度量 × 实例；端口/抽头通用度量 × 端口；线路定义度量；系统度量；
+  - 行按 `(主体类别, 主体编号, MetricId, idx)` 升序，`System` 排在对象之前；同一模型两次建表逐项相同。
+- 已实现访问器：`NodeVoltage`/`PinVoltage`（RMS/偏差/相角）、`PinCurrent`、`PinConnected`、`LineVoltage`、`LineCurrent`、`BranchCurrent`、`CoreColumn`、`Param`、`State`、`ObjectCount`、`System`。
+- 交流量按峰值复相量换算：`U_rms = |U|/√2`、`I_rms = |I|/√2`；相角为 `atan2(im, re)` 的度；非有限值写 0。
+- 线路电流按线路组解析：`Mutual` 组取串联网络端口 `k` 的组电流，`Resistive` 组取成员电阻支路电流；方向按规范端与成员 `a`/`b` 的关系取符号。
+- `PinCurrent` 是流入引脚的电流：规范 `from` 端取 `−I`、`to` 端取 `+I`，同一引脚上多条线路求和。
+- 系统量：频率 = `core.state().omega / TAU`；总负荷 = 带 `load` 标签的元件 `param.p_kw × load_level × 1000`（W）；总发电 = 带 `generator` 标签元件固定端口的有功之和（`½Re(U·conj(I))`，取负）；总损耗 = 总发电 − 总负荷。
+- `Derived`/`Aggregate` 行保留但值暂为 0（规则求值轮补齐）。
+- 表在结构提交、`compact()` 后重建；状态写入若跨过结构谓词（`topo_epoch` 变化）也重建。版本号从 1 起单调递增。
+- 快照由激活文档按墙钟 ≥ 100 ms 采样；结构提交、激活、打开完成与重同步立即补发。`Snapshot.table_version` 取当前表版本，值缓冲与行数一一对齐。
+
+### 统计与消息
+
+- `sim::stats::sample`：按 `RuleSet.stats` 对匹配元件求度量聚合（首版内容只有负荷 `Param(0)` 汇总），同时输出 `SandboxCounts`（元件数、线路数、总长、负荷数、户数）。
+- `Game::step` 每 tick：先加载、编辑、再按 `DocId` 升序推进所有已加载文档；之后给激活文档采样，并每墙钟秒发 `DocStatus`（每个已加载文档）、`SimStatus`/`Stats`（激活文档）。
+- 打开完成：`WorldFull + Table + SessionState + SimStatus + Snapshot + Stats + FileResult`；激活文档：立即补 `SimStatus`/`Stats`/`Snapshot`；`RequestResync` 回 `WorldFull + Table + Snapshot`。
+
+### `testkit`
+
+- `Sim::advance(sim_secs)`、`table()`、`sample()`、`stats()`、`core()`。
+- `Peer` 增加表与快照校验：表版本必须单调、表行主体必须在当前镜像、快照必须先有表、`values.len()` 必须等于表行数、`table_version` 必须匹配；另记录 `Stats`/`DocStatus`/快照计数。
+- 新测试：`tests/it_ops.rs` 3 个（示例电网推进/采样、流速与暂停、`dt` 截断）；`tests/it_scene.rs` 6 个（行集合、表确定性、状态写入不改表、结构提交发新表与新快照、注入源为复波形、退化 `dt` 不推进）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless` 全绿：`ccineud-common` 25、`ccineud-core` 172、`ccineud-lib` 9、`ccineud-main` 21 + 16 + 13、`ccineud-testkit` 10 + 6 + 6 + 3 + 3 + 1 doctest、`ccineud-util` 11。
+- `cargo build --workspace --all-targets --features ccineud-lib/headless` 无警告。
+
+### 文档不一致与实现取舍（本轮）
+
+1. **表版本在改名/移动等非结构模型改动后也前进**：文档说「结构变化且 `finish_edits` 成功后」重建；实现只要 `apply_cmd_batch` 有模型改动就重建，避免漏掉会改变布局的编辑。状态写入仍保持表版本不变；若状态写入跨过结构谓词（`topo_epoch` 变化）则重建。
+2. **元件级 `PinVoltage`/`PinCurrent` 取第一个固定端口**：`ElementDef.metrics` 里的 `PinVoltage`/`PinCurrent` 没有「元件主体如何归约多端口」的规则；首版内容（母线、断路器）用它表示单线图代表相，所以取 `ports[0]`。端口/抽头另有逐引脚的通用度量行。
+3. **`System::TotalLoad` 用模型参数而不是规则聚合**：内容给系统度量声明 `System` 源，但没有对应的 `Aggregate` 度量；实现按 `load` 标签 + `param.p_kw × load_level × 1000` 计算。`TotalGeneration` 用发电机固定端口的电气有功（不是机械功率 `p_m`，后者在内容里是占位量级）。
+4. **注入预算按 tick 累计但按 step 执行**：文档写「每 tick 最多 256 次」；实现把 256 的预算跨该 tick 内的所有仿真刻累计，因此 10 Hz 下单刻仍可能用满 256、整 tick 不会超。
+5. **注入的 P/Q 按元件总量解释**：文档公式 `S_k = (P + jQ)/n`；实现把 `Behavior::Injection` 的表达式结果当元件总量并除以注入原语数。这样内容里 `p_kw` 参数与统计口径一致。
+6. **发电机初速为 0**：core 的 `Generator` 接口未知量 `Ω` 默认零，而 main 的 `Config.init` 首版为空；示例电网推进后频率从 0 缓慢爬升（`SimStatus`/频率行因此是低值）。这需要 core 侧提供发电机初速的构建期入口或 main 在装配后写初值，本轮未改 core。
+7. **`Failed` 期间不推进**：失败后时间冻结，只有成功编辑/操作批触发的 `retry_advance` 会再试；`Sim::advance` 在 `Failed` 时也返回 0 刻。
+8. **`force_solver_failure`/`set_solver_config` 未实现**：`TestOverrides` 仍只有 `skip_commit`/`reject_commit`；`IT-OPS-018/019` 的注入路径留到下一轮。
+9. **告警、历史与地形缓存未接**：`DocStatus.alarms` 恒为 0，`RequestHistory` 回空样本，`Alarms`/`History` 消息未发；`TerrainRequest` 仍即时同步生成，没有 `TerrainCache` 的队列/预算/卸载。
+
+### 下一步（建议顺序）
+
+1. **M3 收尾**：告警表与规则求值（`Arg`/`Stat`/`Limit`）、`Alarms`/`Diag`/`Log` 消息、历史环与 `RequestHistory`、`TerrainCache`（焦点队列、每 tick 2 块预算、卸载迟滞）、`force_solver_failure`/`set_solver_config` 与 `IT-OPS-018/019`。
+2. **M4 存档**：`store` 二进制、打开分阶段校验、绑定表对账；`Open`/`Save` 替换临时 `BadRequest`。
+3. **M5 文件与多文档**：`file.<id>` 写入/删除、自动保存、关闭/退出语义、`DocStatus` 汇总。
+4. **M6 规模与长跑**：夹具扩展、`Trace`/golden、随机长跑、CI 分阶段。
+
 ## 本轮完成（第 5 轮）：M2 收尾
 
 ### 提交注入与 `CoreInvalid` / 待提交路径

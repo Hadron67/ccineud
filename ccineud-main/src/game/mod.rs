@@ -12,6 +12,8 @@ use ccineud_core::config::Config;
 use crate::assemble::{assemble_all, AssembleError, Assembly};
 use crate::edit::undo::UndoStack;
 use crate::model::WorldModel;
+use crate::sim::inject::Injector;
+use crate::sim::SceneCache;
 
 /// Solver state of one document.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -73,6 +75,16 @@ pub struct Simulator {
     pub core: ccineud_core::world::World,
     /// Assembly: plan cache, pin-to-network map, line groups and ownership.
     pub assembly: Assembly,
+    /// Display table plus the row-aligned value accessors.
+    pub scene: SceneCache,
+    /// Load-injection refresh bookkeeping.
+    pub injector: Injector,
+    /// Diagnostics of the last failed step.
+    pub diagnostics: Vec<ccineud_core::diag::Diagnostic>,
+    /// Wall-clock window used to derive `achieved_speed`.
+    pub achieved_wall: f64,
+    /// Simulation seconds completed in the current window.
+    pub achieved_sim: f64,
 }
 
 impl Simulator {
@@ -109,10 +121,19 @@ impl GameWorld {
         run: RunState,
     ) -> Result<GameWorld, AssembleError> {
         let mut core = ccineud_core::world::World::new(config);
-        let assembly = assemble_all(&model, registry, &mut core)?;
+        let mut assembly = assemble_all(&model, registry, &mut core)?;
+        let scene = SceneCache::build(&model, registry, &core, &mut assembly);
         Ok(GameWorld {
             model,
-            sim: Simulator { core, assembly },
+            sim: Simulator {
+                core,
+                assembly,
+                scene,
+                injector: Injector::new(),
+                diagnostics: Vec::new(),
+                achieved_wall: 0.0,
+                achieved_sim: 0.0,
+            },
             run,
             ui_blob: Vec::new(),
         })

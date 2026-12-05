@@ -12,11 +12,13 @@
 //! plans, line-group recognition, the registry validator, the assembler, the
 //! composition root (`Game`/`AppMode`/`ContentSource`), the workspace and
 //! document lifecycle, the new-file loading job, the file index and global
-//! settings, and the protocol handshake / file-command routing.
+//! settings, the protocol handshake / file-command routing, editing with the
+//! undo stack and incremental assembly, and the simulation core (fixed-step
+//! clock, load injections, display table and snapshots, statistics).
 //!
-//! Still to come (see `progress.md`): editing and the undo stack, the
-//! simulator (clock, advance, injections, scene table, alarms), the binary save
-//! codec (`Open`/`Save`), the terrain cache and the `testkit` harness.
+//! Still to come (see `progress.md`): alarms/diagnostics/log, the history
+//! ring, the terrain cache, the binary save codec (`Open`/`Save`) and the
+//! remaining testkit fault injection.
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
@@ -34,6 +36,7 @@ pub mod prim;
 pub mod registry;
 pub mod runtime;
 pub mod session;
+pub mod sim;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod wire;
