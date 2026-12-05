@@ -566,3 +566,231 @@ fn it_reg_013_registry_meta_round_trips() {
     let again = proto::encode_main(&message, 7);
     assert_eq!(bytes, again);
 }
+
+// ---------------------------------------------------------------------------
+// IT-REG 009/008 extensions: visuals, fixture locals and non-finite literals
+// ---------------------------------------------------------------------------
+
+use ccineud_common::registry::{
+    Cap, ConductorType, Instr, Join, MapPrim, MapPreset, Paint, ParamSet, ParamValue, PrimDef,
+    Rgba, SceneLocalId, SceneOp, SceneRoute, Shape, StateValue, SymbolVariant, VariantCond,
+};
+
+fn preset_mut<'a>(
+    registry: &'a mut ccineud_common::registry::Registry,
+    key: &str,
+) -> &'a mut MapPreset {
+    registry
+        .map_presets
+        .iter_mut()
+        .find(|preset| preset.key.as_str() == key)
+        .unwrap_or_else(|| panic!("preset {key}"))
+}
+
+fn fixture_mut<'a>(
+    registry: &'a mut ccineud_common::registry::Registry,
+    key: &str,
+) -> &'a mut Vec<SceneOp> {
+    &mut preset_mut(registry, key).startup.fixture
+}
+
+fn first_connect(fixture: &mut [SceneOp]) -> &mut ccineud_common::registry::SceneConnect {
+    fixture
+        .iter_mut()
+        .find_map(|op| match op {
+            SceneOp::Connect(connect) => Some(connect),
+            SceneOp::Place(_) => None,
+        })
+        .expect("the example fixture connects something")
+}
+
+#[test]
+fn it_reg_009_symbol_shapes_paints_and_variants_are_checked() {
+    // A polyline needs at least two points.
+    let mut registry = Fixture::baseline().registry;
+    let small = Shape::Polyline {
+        points: vec![ccineud_common::registry::symbol::Pt { x: 0.0, y: 0.0 }],
+        width: 1.0,
+        paint: Paint::Solid(Rgba::rgb(0, 0, 0)),
+        dash: None,
+        cap: Cap::Butt,
+        join: Join::Miter,
+    };
+    registry.symbols[0].shapes = vec![small];
+    assert_rule(&registry, 6);
+
+    // A circle needs a positive radius.
+    let mut registry = Fixture::baseline().registry;
+    for shape in &mut registry.symbols[0].shapes {
+        if let Shape::Circle { r, .. } = shape {
+            *r = 0.0;
+        }
+    }
+    assert_rule(&registry, 6);
+
+    // Paints must resolve.
+    let mut registry = Fixture::baseline().registry;
+    let paint = Paint::Hatch(Id::new(99));
+    let circle = Shape::Circle {
+        center: ccineud_common::registry::symbol::Pt { x: 0.0, y: 0.0 },
+        r: 1.0,
+        fill: paint,
+        stroke: None,
+    };
+    registry.symbols[0].shapes = vec![circle];
+    assert_rule(&registry, 6);
+
+    let mut registry = Fixture::baseline().registry;
+    let circle = Shape::Circle {
+        center: ccineud_common::registry::symbol::Pt { x: 0.0, y: 0.0 },
+        r: 1.0,
+        fill: Paint::ByState(99),
+        stroke: None,
+    };
+    registry.symbols[0].shapes = vec![circle];
+    assert_rule(&registry, 6);
+
+    // A state variant must name a real state slot of the owner.
+    let mut registry = Fixture::baseline().registry;
+    registry.symbols[0].variants.push(SymbolVariant {
+        when: VariantCond::State {
+            slot: 99,
+            equals: StateValue::Bool(true),
+        },
+        shapes: Vec::new(),
+    });
+    assert_rule(&registry, 6);
+
+    // The map model must be extrudeable and finite.
+    let mut registry = Fixture::baseline().registry;
+    if let Some(map) = def_mut(&mut registry, "element.bus").visuals.map.as_mut() {
+        map.footprint.truncate(2);
+    }
+    assert_rule(&registry, 6);
+
+    let mut registry = Fixture::baseline().registry;
+    if let Some(map) = def_mut(&mut registry, "element.bus").visuals.map.as_mut() {
+        map.height = f32::NAN;
+    }
+    assert_rule(&registry, 6);
+
+    let mut registry = Fixture::baseline().registry;
+    if let Some(map) = def_mut(&mut registry, "element.bus").visuals.map.as_mut() {
+        map.extras.push(MapPrim::Billboard {
+            symbol: Id::new(99),
+            size: (1.0, 1.0),
+        });
+    }
+    assert_rule(&registry, 6);
+
+    // A prop needs a map model.
+    let mut registry = Fixture::baseline().registry;
+    def_mut(&mut registry, "prop.tree").visuals.map = None;
+    assert_rule(&registry, 6);
+}
+
+#[test]
+fn it_reg_009_fixture_locals_are_resolved_in_order() {
+    let mut registry = Fixture::baseline().registry;
+    {
+        let fixture = fixture_mut(&mut registry, "preset.example");
+        let ids: Vec<SceneLocalId> = fixture
+            .iter()
+            .filter_map(|op| match op {
+                SceneOp::Place(obj) => Some(obj.id),
+                SceneOp::Connect(_) => None,
+            })
+            .collect();
+        assert!(ids.len() >= 2, "the fixture places several objects");
+        // Give the second object the first one's local id.
+        if let Some(SceneOp::Place(obj)) = fixture
+            .iter_mut()
+            .filter(|op| matches!(op, SceneOp::Place(_)))
+            .nth(1)
+        {
+            obj.id = ids[0];
+        }
+    }
+    assert_rule(&registry, 8);
+
+    let mut registry = Fixture::baseline().registry;
+    first_connect(fixture_mut(&mut registry, "preset.example")).a.obj = SceneLocalId(99);
+    assert_rule(&registry, 8);
+
+    let mut registry = Fixture::baseline().registry;
+    first_connect(fixture_mut(&mut registry, "preset.example")).a.port = 99;
+    assert_rule(&registry, 8);
+
+    let mut registry = Fixture::baseline().registry;
+    first_connect(fixture_mut(&mut registry, "preset.example")).conductor = ConductorType(99);
+    assert_rule(&registry, 8);
+
+    let mut registry = Fixture::baseline().registry;
+    first_connect(fixture_mut(&mut registry, "preset.example")).params =
+        ParamSet::from_values(vec![ParamValue::Real(1.0)]);
+    assert_rule(&registry, 8);
+
+    // A route may only reference earlier structure objects, once each.
+    let mut registry = Fixture::baseline().registry;
+    first_connect(fixture_mut(&mut registry, "preset.example")).route = vec![
+        SceneRoute::Tower {
+            obj: SceneLocalId(1),
+            route_port: 0,
+        },
+        SceneRoute::Tower {
+            obj: SceneLocalId(1),
+            route_port: 1,
+        },
+    ];
+    assert_rule(&registry, 8);
+
+    let mut registry = Fixture::baseline().registry;
+    first_connect(fixture_mut(&mut registry, "preset.example")).route = vec![SceneRoute::Tower {
+        obj: SceneLocalId(99),
+        route_port: 0,
+    }];
+    assert_rule(&registry, 8);
+
+    // A waypoint has to be finite.
+    let mut registry = Fixture::baseline().registry;
+    first_connect(fixture_mut(&mut registry, "preset.example")).route =
+        vec![SceneRoute::Waypoint(ccineud_common::registry::GeoPos {
+            x: f64::NAN,
+            y: 0.0,
+        })];
+    assert_rule(&registry, 8);
+
+    // The programmatic rules are checked too.
+    let mut registry = Fixture::baseline().registry;
+    preset_mut(&mut registry, "preset.seed").startup.rules[0].spacing = 0;
+    assert_rule(&registry, 8);
+}
+
+#[test]
+fn it_reg_025_non_finite_literals_are_rejected() {
+    // Rule 2: a plan expression carrying NaN.
+    let mut registry = Fixture::minimal().registry;
+    let def = def_mut(&mut registry, "element.minimal");
+    def.build.prims[0] = PrimDef::Resistor {
+        r: Expr::lit(f64::NAN),
+        a: 0,
+        b: 1,
+    };
+    assert_rule(&registry, 2);
+
+    // Rule 5: a map anchor with a non-finite literal.
+    let mut registry = Fixture::baseline().registry;
+    def_mut(&mut registry, "element.bus").visuals.map_ports[0].x = Expr::lit(f64::INFINITY);
+    assert_rule(&registry, 5);
+
+    // Rule 9: a route anchor with a non-finite literal.
+    let mut registry = Fixture::minimal().registry;
+    def_mut(&mut registry, "element.tower.minimal").route_ports[0].height = Expr::lit(f64::NAN);
+    assert_rule(&registry, 9);
+
+    // Rule 4: a program that pushes a non-finite constant.
+    let mut registry = Fixture::baseline().registry;
+    assert!(!registry.programs.is_empty(), "the baseline has rule programs");
+    registry.programs[0].instrs[0] = Instr::Push(f64::NAN);
+    assert_rule(&registry, 4);
+}

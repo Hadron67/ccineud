@@ -6,12 +6,13 @@
 //! structurally from the registry alone, and reports unsupported primitives
 //! (the converter variants) as content errors.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ccineud_common::proto::RuleId;
 use ccineud_common::registry::{
-    AlarmSubject, ElementDef, Expr, ExprProgram, Instr, LimitKind, MatSpec, Metric, MetricSource,
-    NetDef, Predicate, PrimDef, Registry, Role, TagFilter, TileGenerator, TILES_PER_CHUNK,
+    AlarmSubject, ElementDef, Expr, ExprProgram, Instr, LimitKind, MapPrim, MapShape, MatSpec,
+    Metric, MetricSource, NetDef, Paint, Predicate, PrimDef, Registry, Role, SceneOp, SceneRoute,
+    Shape, StateType, StateValue, TagFilter, TileGenerator, VariantCond, TILES_PER_CHUNK,
 };
 use ccineud_util::Id;
 
@@ -43,7 +44,7 @@ pub fn validate(registry: &Registry) -> Vec<ContentErrorItem> {
     validate_tiles(registry, &mut errors, &mut rule);
     validate_map_specs(registry, &mut errors, &mut rule);
     validate_presets(registry, &mut errors, &mut rule);
-    validate_symbols(registry, &mut errors, &mut rule);
+    validate_visuals(registry, &mut errors, &mut rule);
     validate_metrics_and_rules(registry, &mut errors, &mut rule);
     errors
 }
@@ -197,8 +198,15 @@ fn validate_expressions(
     }
     // Compiling every numeric field catches type errors and missing references.
     for prim in &def.build.prims {
+        // Non-finite literals are content errors: they would reach the solver
+        // as NaN and only fail much later, if at all.
         let compile = |expr: &ccineud_common::registry::Expr| {
+            if !expr_is_finite(expr) {
+                return Err(());
+            }
             crate::prim::compile_expr(Some(def), expr, crate::prim::Ty::Real)
+                .map(|_| ())
+                .map_err(|_| ())
         };
         let mut failed = false;
         match prim {
@@ -324,6 +332,7 @@ fn validate_placement(
     for (index, mark) in def.visuals.map_ports.iter().enumerate() {
         for expr in [&mark.x, &mark.y, &mark.z] {
             if !expr_uses_only_params(expr)
+                || !expr_is_finite(expr)
                 || crate::prim::compile_expr(Some(def), expr, crate::prim::Ty::Real).is_err()
             {
                 rule(
@@ -334,13 +343,6 @@ fn validate_placement(
                 );
             }
         }
-    }
-    if let Some(symbol) = registry.symbols.get(def.visuals.symbol.index() as usize) {
-        if symbol.owner != def.key {
-            rule(6, Some(key), "symbol owner mismatch".to_owned(), errors);
-        }
-    } else if !def.visuals.map.is_some() || def.role != Role::Prop {
-        rule(6, Some(key), "symbol index out of range".to_owned(), errors);
     }
     check_predicate(&def.place.predicate, registry, key, 5, errors, rule);
 }
@@ -403,6 +405,7 @@ fn validate_route_ports(
         }
         for expr in [&port.pos_x, &port.pos_y, &port.height] {
             if !expr_uses_only_params(expr)
+                || !expr_is_finite(expr)
                 || crate::prim::compile_expr(Some(def), expr, crate::prim::Ty::Real).is_err()
             {
                 rule(
@@ -611,45 +614,187 @@ fn validate_presets(
 ) {
     let mut keys = BTreeSet::new();
     for preset in &registry.map_presets {
-        if !keys.insert(preset.key.as_str()) {
-            rule(8, Some(preset.key.as_str()), "duplicate preset key".to_owned(), errors);
+        let key = preset.key.as_str();
+        if !keys.insert(key) {
+            rule(8, Some(key), "duplicate preset key".to_owned(), errors);
         }
         if preset.map.index() as usize >= registry.map_specs.len() {
-            rule(8, Some(preset.key.as_str()), "preset references a missing map spec".to_owned(), errors);
+            rule(8, Some(key), "preset references a missing map spec".to_owned(), errors);
+        }
+        let region = preset.startup.region;
+        if region.w < 0 || region.h < 0 {
+            rule(8, Some(key), "startup region is not bounded".to_owned(), errors);
         }
         for scene_rule in &preset.startup.rules {
             let def = match registry.element_def(scene_rule.def) {
                 Some(def) => def,
                 None => {
-                    rule(8, Some(preset.key.as_str()), "scene rule references a missing definition".to_owned(), errors);
+                    rule(8, Some(key), "scene rule references a missing definition".to_owned(), errors);
                     continue;
                 }
             };
             if !matches!(def.role, Role::Element | Role::Prop) {
-                rule(8, Some(preset.key.as_str()), "scene rule places a non-placeable role".to_owned(), errors);
+                rule(8, Some(key), "scene rule places a non-placeable role".to_owned(), errors);
             }
             if scene_rule.preset as usize >= def.presets.len() {
-                rule(8, Some(preset.key.as_str()), "scene rule preset out of range".to_owned(), errors);
+                rule(8, Some(key), "scene rule preset out of range".to_owned(), errors);
             }
             if !(0.0..=1.0).contains(&scene_rule.density) {
-                rule(8, Some(preset.key.as_str()), "scene rule density out of range".to_owned(), errors);
+                rule(8, Some(key), "scene rule density out of range".to_owned(), errors);
             }
-            let electrical = !def.ports.is_empty() || !def.build.prims.is_empty();
-            if electrical != scene_rule.diagram.is_some() {
-                rule(8, Some(preset.key.as_str()), "scene rule diagram mismatch".to_owned(), errors);
+            if scene_rule.spacing == 0 && scene_rule.density > 0.0 {
+                rule(8, Some(key), "scene rule spacing is zero".to_owned(), errors);
+            }
+            let electrical = def.is_electrical();
+            match &scene_rule.diagram {
+                Some(grid) if grid.columns == 0 => rule(
+                    8,
+                    Some(key),
+                    "scene rule diagram has no columns".to_owned(),
+                    errors,
+                ),
+                Some(_) if !electrical => rule(
+                    8,
+                    Some(key),
+                    "scene rule diagram on an element without an electrical side".to_owned(),
+                    errors,
+                ),
+                None if electrical => rule(
+                    8,
+                    Some(key),
+                    "scene rule misses the diagram grid".to_owned(),
+                    errors,
+                ),
+                _ => {}
             }
         }
-        for op in &preset.startup.fixture {
-            match op {
-                ccineud_common::registry::SceneOp::Place(obj) => {
-                    if registry.element_def(obj.def).is_none() {
-                        rule(8, Some(preset.key.as_str()), "fixture place references a missing definition".to_owned(), errors);
+        validate_fixture(preset, registry, errors, rule);
+    }
+}
+
+/// Rule 8 for the authored fixture: local ids, placements and connections.
+fn validate_fixture(
+    preset: &ccineud_common::registry::MapPreset,
+    registry: &Registry,
+    errors: &mut Vec<ContentErrorItem>,
+    rule: &mut impl FnMut(u8, Option<&str>, String, &mut Vec<ContentErrorItem>),
+) {
+    let key = preset.key.as_str();
+    // Local ids are resolved in declaration order: a connection may only name
+    // an object placed before it.
+    let mut locals: BTreeMap<u16, Id<ElementDef>> = BTreeMap::new();
+    for op in &preset.startup.fixture {
+        match op {
+            SceneOp::Place(obj) => {
+                if locals.contains_key(&obj.id.0) {
+                    rule(8, Some(key), format!("duplicate fixture local id {}", obj.id.0), errors);
+                }
+                let def = match registry.element_def(obj.def) {
+                    Some(def) => def,
+                    None => {
+                        rule(8, Some(key), format!("fixture place {} references a missing definition", obj.id.0), errors);
+                        continue;
+                    }
+                };
+                if !matches!(def.role, Role::Element | Role::Prop) {
+                    rule(8, Some(key), format!("fixture place {} uses a non-placeable role", obj.id.0), errors);
+                }
+                if obj.preset as usize >= def.presets.len() {
+                    rule(8, Some(key), format!("fixture place {} preset out of range", obj.id.0), errors);
+                }
+                if obj.dims.len() != def.dims.len() || obj.dims.as_slice().contains(&0) {
+                    rule(8, Some(key), format!("fixture place {} dims do not match the schema", obj.id.0), errors);
+                }
+                if obj.params.len() != def.params.len() {
+                    rule(8, Some(key), format!("fixture place {} params do not match the schema", obj.id.0), errors);
+                }
+                if obj.states.len() != def.states.len() {
+                    rule(8, Some(key), format!("fixture place {} states do not match the schema", obj.id.0), errors);
+                }
+                match (def.is_electrical(), obj.diagram) {
+                    (true, None) => rule(8, Some(key), format!("fixture place {} misses the diagram position", obj.id.0), errors),
+                    (false, Some(_)) => rule(8, Some(key), format!("fixture place {} has a diagram position without an electrical side", obj.id.0), errors),
+                    _ => {}
+                }
+                locals.insert(obj.id.0, obj.def);
+            }
+            SceneOp::Connect(connect) => {
+                let line = match registry.element_def(connect.line) {
+                    Some(def) if def.role == Role::Line => def,
+                    _ => {
+                        rule(8, Some(key), "fixture connect uses a non-line definition".to_owned(), errors);
+                        continue;
+                    }
+                };
+                for (end, label) in [(&connect.a, "a"), (&connect.b, "b")] {
+                    match locals.get(&end.obj.0).and_then(|id| registry.element_def(*id)) {
+                        Some(def) => {
+                            if end.port as usize >= def.ports.len() {
+                                rule(
+                                    8,
+                                    Some(key),
+                                    format!("fixture connect {label}-end port {} is out of range", end.port),
+                                    errors,
+                                );
+                            }
+                        }
+                        None => rule(
+                            8,
+                            Some(key),
+                            format!("fixture connect {label}-end references an unknown local object {}", end.obj.0),
+                            errors,
+                        ),
                     }
                 }
-                ccineud_common::registry::SceneOp::Connect(connect) => {
-                    match registry.element_def(connect.line) {
-                        Some(def) if def.role == Role::Line => {}
-                        _ => rule(8, Some(preset.key.as_str()), "fixture connect uses a non-line definition".to_owned(), errors),
+                match line.conductor_table {
+                    Some(table) if (table as usize) < registry.tables.len() => {
+                        let rows = registry.tables[table as usize].rows.len();
+                        if connect.conductor.0 as usize >= rows {
+                            rule(8, Some(key), "fixture connect conductor is out of range".to_owned(), errors);
+                        }
+                    }
+                    _ => rule(8, Some(key), "fixture connect line has no conductor table".to_owned(), errors),
+                }
+                if connect.params.len() != line.params.len() {
+                    rule(8, Some(key), "fixture connect params do not match the schema".to_owned(), errors);
+                }
+                let mut towers = BTreeSet::new();
+                for route in &connect.route {
+                    match route {
+                        SceneRoute::Waypoint(pos) => {
+                            if !pos.x.is_finite() || !pos.y.is_finite() {
+                                rule(8, Some(key), "fixture route waypoint is not finite".to_owned(), errors);
+                            }
+                        }
+                        SceneRoute::Tower { obj, route_port } => {
+                            if !towers.insert(obj.0) {
+                                rule(8, Some(key), format!("fixture route visits local object {} twice", obj.0), errors);
+                            }
+                            match locals.get(&obj.0).and_then(|id| registry.element_def(*id)) {
+                                Some(def) if def.is_structure() => {
+                                    if *route_port as usize >= def.route_ports.len() {
+                                        rule(
+                                            8,
+                                            Some(key),
+                                            format!("fixture route port {route_port} is out of range"),
+                                            errors,
+                                        );
+                                    }
+                                }
+                                Some(_) => rule(
+                                    8,
+                                    Some(key),
+                                    format!("fixture route local object {} is not a structure", obj.0),
+                                    errors,
+                                ),
+                                None => rule(
+                                    8,
+                                    Some(key),
+                                    format!("fixture route references an unknown local object {}", obj.0),
+                                    errors,
+                                ),
+                            }
+                        }
                     }
                 }
             }
@@ -657,25 +802,367 @@ fn validate_presets(
     }
 }
 
-fn validate_symbols(
+/// Validation rule 6: symbols, map models and their references.
+///
+/// Every shape has to be drawable (enough points, positive sizes, finite
+/// coordinates), every paint has to resolve, every state variant has to name a
+/// real state slot of the owning definition, and the map model has to be
+/// extrudable. The owner link is checked from both ends: a definition's symbol
+/// must name a symbol owned by that definition, and a symbol's owner must be a
+/// definition.
+fn validate_visuals(
     registry: &Registry,
     errors: &mut Vec<ContentErrorItem>,
     rule: &mut impl FnMut(u8, Option<&str>, String, &mut Vec<ContentErrorItem>),
 ) {
     let mut owners = BTreeSet::new();
     for symbol in &registry.symbols {
-        if !owners.insert(symbol.owner.as_str()) {
-            rule(6, Some(symbol.owner.as_str()), "duplicate symbol owner".to_owned(), errors);
+        let key = symbol.owner.as_str();
+        if !owners.insert(key) {
+            rule(6, Some(key), "duplicate symbol owner".to_owned(), errors);
         }
-        if registry.by_key.get(&symbol.owner).is_none() {
-            rule(6, Some(symbol.owner.as_str()), "symbol owner is not a definition".to_owned(), errors);
+        let owner = registry
+            .by_key
+            .get(&symbol.owner)
+            .and_then(|id| registry.element_def(*id));
+        if owner.is_none() {
+            rule(6, Some(key), "symbol owner is not a definition".to_owned(), errors);
+        }
+        for shape in &symbol.shapes {
+            validate_shape(shape, owner, registry, key, errors, rule);
+        }
+        for variant in &symbol.variants {
+            if let VariantCond::State { slot, equals } = &variant.when {
+                match owner.and_then(|def| def.states.get(*slot as usize)) {
+                    Some(state) if state_value_matches(state.ty, equals) => {}
+                    Some(_) => rule(
+                        6,
+                        Some(key),
+                        format!("variant value does not match state slot {slot}"),
+                        errors,
+                    ),
+                    None => rule(
+                        6,
+                        Some(key),
+                        format!("variant references a missing state slot {slot}"),
+                        errors,
+                    ),
+                }
+            }
+            for shape in &variant.shapes {
+                validate_shape(shape, owner, registry, key, errors, rule);
+            }
         }
     }
     for def in &registry.element_defs {
-        if def.visuals.symbol.index() as usize >= registry.symbols.len() {
-            rule(6, Some(def.key.as_str()), "symbol index out of range".to_owned(), errors);
+        let key = def.key.as_str();
+        match registry.symbols.get(def.visuals.symbol.index() as usize) {
+            Some(symbol) if symbol.owner == def.key => {}
+            Some(_) => rule(6, Some(key), "symbol owner mismatch".to_owned(), errors),
+            None => rule(6, Some(key), "symbol index out of range".to_owned(), errors),
+        }
+        if def.role == Role::Prop {
+            if def.visuals.map.is_none() {
+                rule(6, Some(key), "prop without a map model".to_owned(), errors);
+            }
+        }
+        if let Some(map) = &def.visuals.map {
+            validate_map_shape(map, def, registry, key, errors, rule);
         }
     }
+}
+
+/// Whether a symbol variant value fits a state slot schema.
+fn state_value_matches(ty: StateType, value: &StateValue) -> bool {
+    match (ty, value) {
+        (StateType::Bool, StateValue::Bool(_)) => true,
+        (StateType::Int, StateValue::Int(_)) => true,
+        (StateType::Enum, StateValue::Enum(_)) => true,
+        (StateType::Real, StateValue::Real(value)) => value.is_finite(),
+        _ => false,
+    }
+}
+
+fn finite_f32(value: f32) -> bool {
+    value.is_finite()
+}
+
+fn point_is_finite(x: f32, y: f32) -> bool {
+    finite_f32(x) && finite_f32(y)
+}
+
+fn validate_shape(
+    shape: &Shape,
+    owner: Option<&ElementDef>,
+    registry: &Registry,
+    key: &str,
+    errors: &mut Vec<ContentErrorItem>,
+    rule: &mut impl FnMut(u8, Option<&str>, String, &mut Vec<ContentErrorItem>),
+) {
+    match shape {
+        Shape::Polyline {
+            points,
+            width,
+            paint,
+            dash,
+            ..
+        } => {
+            if points.len() < 2 {
+                rule(6, Some(key), "polyline has fewer than two points".to_owned(), errors);
+            }
+            if !finite_f32(*width) || *width < 0.0 {
+                rule(6, Some(key), "polyline width is invalid".to_owned(), errors);
+            }
+            for point in points {
+                if !point_is_finite(point.x, point.y) {
+                    rule(6, Some(key), "polyline point is not finite".to_owned(), errors);
+                }
+            }
+            if let Some(dash) = dash {
+                if !finite_f32(dash.on) || !finite_f32(dash.off) || dash.on < 0.0 || dash.off < 0.0 {
+                    rule(6, Some(key), "polyline dash pattern is invalid".to_owned(), errors);
+                }
+            }
+            validate_paint(paint, owner, registry, key, errors, rule);
+        }
+        Shape::Polygon {
+            points,
+            fill,
+            stroke,
+        } => {
+            if points.len() < 3 {
+                rule(6, Some(key), "polygon has fewer than three points".to_owned(), errors);
+            }
+            for point in points {
+                if !point_is_finite(point.x, point.y) {
+                    rule(6, Some(key), "polygon point is not finite".to_owned(), errors);
+                }
+            }
+            validate_paint(fill, owner, registry, key, errors, rule);
+            if let Some((width, paint)) = stroke {
+                if !finite_f32(*width) || *width < 0.0 {
+                    rule(6, Some(key), "polygon outline width is invalid".to_owned(), errors);
+                }
+                validate_paint(paint, owner, registry, key, errors, rule);
+            }
+        }
+        Shape::Circle {
+            center,
+            r,
+            fill,
+            stroke,
+        } => {
+            if !point_is_finite(center.x, center.y) || !finite_f32(*r) || *r <= 0.0 {
+                rule(6, Some(key), "circle geometry is invalid".to_owned(), errors);
+            }
+            validate_paint(fill, owner, registry, key, errors, rule);
+            if let Some((width, paint)) = stroke {
+                if !finite_f32(*width) || *width < 0.0 {
+                    rule(6, Some(key), "circle outline width is invalid".to_owned(), errors);
+                }
+                validate_paint(paint, owner, registry, key, errors, rule);
+            }
+        }
+        Shape::Arc {
+            center,
+            r,
+            from_deg,
+            to_deg,
+            width,
+            paint,
+        } => {
+            if !point_is_finite(center.x, center.y)
+                || !finite_f32(*r)
+                || *r <= 0.0
+                || !finite_f32(*from_deg)
+                || !finite_f32(*to_deg)
+                || !finite_f32(*width)
+                || *width < 0.0
+            {
+                rule(6, Some(key), "arc geometry is invalid".to_owned(), errors);
+            }
+            validate_paint(paint, owner, registry, key, errors, rule);
+        }
+        Shape::Rect {
+            rect,
+            radius,
+            fill,
+            stroke,
+        } => {
+            if !point_is_finite(rect.x, rect.y)
+                || !finite_f32(rect.w)
+                || !finite_f32(rect.h)
+                || rect.w <= 0.0
+                || rect.h <= 0.0
+                || !finite_f32(*radius)
+                || *radius < 0.0
+            {
+                rule(6, Some(key), "rectangle geometry is invalid".to_owned(), errors);
+            }
+            validate_paint(fill, owner, registry, key, errors, rule);
+            if let Some((width, paint)) = stroke {
+                if !finite_f32(*width) || *width < 0.0 {
+                    rule(6, Some(key), "rectangle outline width is invalid".to_owned(), errors);
+                }
+                validate_paint(paint, owner, registry, key, errors, rule);
+            }
+        }
+        Shape::Group { transform, shapes } => {
+            if !finite_f32(transform.tx)
+                || !finite_f32(transform.ty)
+                || !finite_f32(transform.rotate)
+            {
+                rule(6, Some(key), "shape group transform is not finite".to_owned(), errors);
+            }
+            for shape in shapes {
+                validate_shape(shape, owner, registry, key, errors, rule);
+            }
+        }
+    }
+}
+
+fn validate_paint(
+    paint: &Paint,
+    owner: Option<&ElementDef>,
+    registry: &Registry,
+    key: &str,
+    errors: &mut Vec<ContentErrorItem>,
+    rule: &mut impl FnMut(u8, Option<&str>, String, &mut Vec<ContentErrorItem>),
+) {
+    match paint {
+        Paint::Solid(_) | Paint::Theme(_) | Paint::ByVoltage => {}
+        Paint::ByState(slot) => {
+            let slot = *slot as usize;
+            match owner {
+                Some(def) if slot < def.states.len() => {}
+                _ => rule(
+                    6,
+                    Some(key),
+                    format!("paint references a missing state slot {slot}"),
+                    errors,
+                ),
+            }
+        }
+        Paint::Hatch(hatch) => {
+            if hatch.index() as usize >= registry.hatches.len() {
+                rule(6, Some(key), "paint references a missing hatch".to_owned(), errors);
+            }
+        }
+    }
+}
+
+/// Validation rule 6 for the map model: the outline must be extrudeable and
+/// every extra primitive must be drawable.
+fn validate_map_shape(
+    map: &MapShape,
+    def: &ElementDef,
+    registry: &Registry,
+    key: &str,
+    errors: &mut Vec<ContentErrorItem>,
+    rule: &mut impl FnMut(u8, Option<&str>, String, &mut Vec<ContentErrorItem>),
+) {
+    if map.footprint.len() < 3 {
+        rule(6, Some(key), "map outline has fewer than three points".to_owned(), errors);
+    }
+    for point in &map.footprint {
+        if !point_is_finite(point.x, point.y) {
+            rule(6, Some(key), "map outline point is not finite".to_owned(), errors);
+        }
+    }
+    if !finite_f32(map.height) || map.height < 0.0 {
+        rule(6, Some(key), "map height is invalid".to_owned(), errors);
+    }
+    let owner = Some(def);
+    validate_paint(&map.wall, owner, registry, key, errors, rule);
+    validate_paint(&map.roof, owner, registry, key, errors, rule);
+    for prim in &map.extras {
+        match prim {
+            MapPrim::Extrude {
+                footprint,
+                height,
+                paint,
+            } => {
+                if footprint.len() < 3 {
+                    rule(6, Some(key), "extruded extra has fewer than three points".to_owned(), errors);
+                }
+                for point in footprint {
+                    if !point_is_finite(point.x, point.y) {
+                        rule(6, Some(key), "extruded extra point is not finite".to_owned(), errors);
+                    }
+                }
+                if !finite_f32(*height) || *height < 0.0 {
+                    rule(6, Some(key), "extruded extra height is invalid".to_owned(), errors);
+                }
+                validate_paint(paint, owner, registry, key, errors, rule);
+            }
+            MapPrim::Cylinder {
+                center,
+                r,
+                height,
+                paint,
+            }
+            | MapPrim::Cone {
+                center,
+                r,
+                height,
+                paint,
+            } => {
+                if !point_is_finite(center.x, center.y)
+                    || !finite_f32(*r)
+                    || *r <= 0.0
+                    || !finite_f32(*height)
+                    || *height < 0.0
+                {
+                    rule(6, Some(key), "map extra geometry is invalid".to_owned(), errors);
+                }
+                validate_paint(paint, owner, registry, key, errors, rule);
+            }
+            MapPrim::Billboard { symbol, size } => {
+                if symbol.index() as usize >= registry.symbols.len() {
+                    rule(6, Some(key), "billboard references a missing symbol".to_owned(), errors);
+                }
+                if !finite_f32(size.0) || !finite_f32(size.1) || size.0 <= 0.0 || size.1 <= 0.0 {
+                    rule(6, Some(key), "billboard size is invalid".to_owned(), errors);
+                }
+            }
+        }
+    }
+}
+
+/// Whether every constant literal of an expression is finite.
+fn expr_is_finite(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Lit(value) => {
+                if !value.is_finite() {
+                    return false;
+                }
+            }
+            Expr::Int(_) | Expr::Bool(_) | Expr::Param(_) | Expr::State(_) | Expr::Dim(_)
+            | Expr::Global(_) => {}
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Min(a, b)
+            | Expr::Max(a, b)
+            | Expr::Cmp(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Expr::Neg(a) | Expr::Not(a) => stack.push(a),
+            Expr::Select(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            Expr::Table { row, .. } => stack.push(row),
+        }
+    }
+    true
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1113,7 +1600,12 @@ fn program_types_ok(
     };
     for (index, instr) in program.instrs.iter().enumerate() {
         match instr {
-            Instr::Push(_) => stack.push(crate::prim::Ty::Real),
+            Instr::Push(value) => {
+                if !value.is_finite() {
+                    return Err(format!("instruction {index} pushes a non-finite constant"));
+                }
+                stack.push(crate::prim::Ty::Real);
+            }
             Instr::PushInt(_) => stack.push(crate::prim::Ty::Int),
             Instr::PushBool(_) => stack.push(crate::prim::Ty::Bool),
             Instr::Arg(arg) => {
