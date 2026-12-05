@@ -471,6 +471,7 @@ pub enum Expr {
 }
 
 impl Expr {
+    #![allow(clippy::should_implement_trait)]
     /// Real constant.
     pub fn lit(value: f64) -> Expr {
         Expr::Lit(value)

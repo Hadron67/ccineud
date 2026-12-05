@@ -747,7 +747,7 @@ fn build_prim_data(
             Ok(ElementData::capacitor_network(matrix))
         }
         PartKind::MutualNetwork => {
-            let ports = (prim.ports.len() / 2) as usize;
+            let ports = prim.ports.len() / 2;
             let mut values = Vec::with_capacity(prim.values.len());
             for program in &prim.values {
                 values.push(eval_real(program, env, stack));
@@ -1053,8 +1053,8 @@ fn add_group(
             let from = core
                 .add_element(ElementData::capacitor_network(c_matrix.clone()))
                 .map_err(AssembleError::Core)?;
-            for phase in 0..n {
-                core.connect(from, phase as u32, a_nodes[phase])
+            for (phase, node) in a_nodes.iter().take(n).enumerate() {
+                core.connect(from, phase as u32, *node)
                     .map_err(AssembleError::Core)?;
             }
             core.connect(from, n as u32, NodeId::new(assembly.binding.earth))
@@ -1069,8 +1069,8 @@ fn add_group(
             let to = core
                 .add_element(ElementData::capacitor_network(c_matrix))
                 .map_err(AssembleError::Core)?;
-            for phase in 0..n {
-                core.connect(to, phase as u32, b_nodes[phase])
+            for (phase, node) in b_nodes.iter().take(n).enumerate() {
+                core.connect(to, phase as u32, *node)
                     .map_err(AssembleError::Core)?;
             }
             core.connect(to, n as u32, NodeId::new(assembly.binding.earth))

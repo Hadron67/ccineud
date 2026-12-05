@@ -24,7 +24,6 @@ fn it_robust_001_extreme_inputs_are_rejected_cleanly() {
         minimal_element_rect(),
         (DiagramPos::new(0, 0), 0),
     );
-    drop(scenario);
     let registry = harness.registry().clone();
     let def = *registry
         .by_key
@@ -108,7 +107,6 @@ fn it_robust_002_non_finite_parameters_are_rejected() {
         minimal_element_rect(),
         (DiagramPos::new(0, 0), 0),
     );
-    drop(scenario);
     // The wire codec rejects non-finite floats, so exercise the field-level
     // validation through the shared direct edit path instead of the protocol.
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -312,13 +310,11 @@ fn it_robust_005_duplicate_requests_are_rejected() {
     let doc = harness.new_file(&NewFileSpec::preset("preset.minimal"));
     let element = {
         let mut scenario = Scenario::new(&mut harness, doc);
-        let element = scenario.element(
+        scenario.element(
             "element.minimal",
             minimal_element_rect(),
             (DiagramPos::new(0, 0), 0),
-        );
-        drop(scenario);
-        element
+        )
     };
 
     // The first use of a request number is applied.

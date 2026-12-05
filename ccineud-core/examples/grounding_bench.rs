@@ -148,9 +148,9 @@ fn build(n: usize, model: Model) -> Case {
         Model::Dense => {
             let element =
                 netlist.add_element(ElementData::resistor_network(potential_matrix(n, RHO)));
-            for k in 0..n {
+            for (k, node) in grounds.iter().take(n).enumerate() {
                 netlist
-                    .connect(element, k as u32, grounds[k])
+                    .connect(element, k as u32, *node)
                     .expect("electrode port");
             }
             netlist

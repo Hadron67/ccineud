@@ -71,7 +71,6 @@ fn it_reg_003_minimal_fixture_boots_builds_and_runs() {
     );
     scenario.line(a, 0, b, 0, "line.minimal", 0);
     scenario.line(b, 1, ground, 0, "line.minimal", 0);
-    drop(scenario);
     harness.assert_invariants();
     assert!(harness.session(doc).binding_report().valid);
 
@@ -95,7 +94,6 @@ fn it_reg_004_minimal_fixture_survives_save_and_reopen() {
         TileRect::new(0, 0, 2, 1),
         (DiagramPos::new(0, 0), 0),
     );
-    drop(scenario);
     let file = harness.save_as(doc, "minimal").expect("save as");
     harness.close_doc(doc, false).expect("close");
     let reopened = harness.open_file(file).expect("open");
@@ -135,7 +133,6 @@ fn it_reg_012_extended_fixture_places_the_new_content() {
     let rock = scenario.prop("prop.rock.ext", TileRect::new(10, 4, 1, 1));
     assert!(scenario.kind(tower).is_some());
     assert!(scenario.kind(rock).is_some());
-    drop(scenario);
     harness.assert_invariants();
     assert!(harness.session(doc).binding_report().valid);
 }
@@ -156,7 +153,6 @@ fn it_reg_018_stress_fixture_places_a_high_dimension_element() {
     assert!(scenario.kind(tower).is_some());
     let handle = scenario.element_handle(big).expect("stress element");
     assert_eq!(scenario.model().element(handle).expect("element").ports.len(), 128);
-    drop(scenario);
     harness.assert_invariants();
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),

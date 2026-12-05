@@ -1267,10 +1267,8 @@ fn apply_order<T>(items: &mut Vec<T>, order: &[usize]) -> Vec<usize> {
     }
     // Any items not covered by `order` (should not happen) keep their relative
     // order at the end; the debug assertion above catches programmer errors.
-    for slot in taken {
-        if let Some(value) = slot {
-            items.push(value);
-        }
+    for value in taken.into_iter().flatten() {
+        items.push(value);
     }
     mapping
 }

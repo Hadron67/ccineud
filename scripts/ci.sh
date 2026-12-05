@@ -17,9 +17,8 @@ FEATURES="--features ccineud-lib/headless"
 case "$stage" in
   check)
     cargo build --workspace --all-targets $FEATURES
-    # The workspace still has pre-existing clippy warnings; run the gate but do
-    # not deny warnings until they are cleaned up separately.
-    cargo clippy --workspace --all-targets --all-features
+    # Warnings are errors: the workspace is clean, so a new warning fails the PR.
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo build -p ccineud-main --target wasm32-unknown-unknown
     ;;
   test-fast)

@@ -38,7 +38,7 @@ fn it_scen_001_the_builder_drives_the_protocol_path() {
         Some(ObjKind::Element)
     );
     assert_eq!(scenario.kind(line), Some(ObjKind::Line));
-    assert_eq!(
+    assert!(
         model
             .line(match model.obj(line) {
                 Some(ccineud_main::id::ObjSlot::Line(handle)) => handle,
@@ -46,10 +46,8 @@ fn it_scen_001_the_builder_drives_the_protocol_path() {
             })
             .expect("line")
             .length_km
-            .is_finite(),
-        true
+            .is_finite()
     );
-    drop(scenario);
     harness.assert_invariants();
     assert!(harness.session(doc).binding_report().valid);
 }
@@ -286,6 +284,5 @@ fn it_rand_002_a_rejected_edit_does_not_corrupt_the_assembly() {
     assert_eq!(sim.world().model.counts().0, 0);
     assert!(sim.binding().valid);
     assert!(sim.rebuild_and_compare().equal);
-    drop(sim);
     harness.assert_invariants();
 }

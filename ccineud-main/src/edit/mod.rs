@@ -1364,6 +1364,7 @@ impl EditCtx<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_line(
         &mut self,
         a: ObjId,

@@ -353,7 +353,7 @@ fn shrink(commands: Vec<CmdOp>, fails: impl Fn(&[CmdOp]) -> bool) -> Vec<CmdOp> 
     let mut current = commands;
     loop {
         let mut improved = false;
-        let mut chunk = (current.len() + 1) / 2;
+        let mut chunk = current.len().div_ceil(2);
         while chunk >= 1 {
             let mut start = 0;
             while start < current.len() {
@@ -560,13 +560,12 @@ fn run_fixture_smoke(fixture: Fixture, preset: &str, place: &[(&str, TileRect, b
         let mut placed = Vec::new();
         for (key, rect, electrical) in place {
             let obj = if *electrical {
-                scenario.element(*key, *rect, (DiagramPos::new(rng.range(0, 200), 0), 0))
+                scenario.element(key, *rect, (DiagramPos::new(rng.range(0, 200), 0), 0))
             } else {
-                scenario.structure(*key, *rect)
+                scenario.structure(key, *rect)
             };
             placed.push(obj);
         }
-        drop(scenario);
         if let Some(obj) = placed.first().copied() {
             let ack = harness.cmd(
                 doc,

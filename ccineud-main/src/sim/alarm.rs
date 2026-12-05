@@ -8,6 +8,9 @@
 //!
 //! The live table keeps the `since` time of a condition while it persists, and
 //! an alarm's id is a hash of `(code, subjects)`; the renderer diffs by id.
+// Row/value tables are nested maps by nature; splitting them would not
+// make the accessors clearer.
+#![allow(clippy::type_complexity)]
 
 use std::collections::BTreeMap;
 
@@ -137,7 +140,7 @@ impl AlarmCache {
                 }
             }
             for (_, mut subjects) in grouped {
-                subjects.sort_by(|a, b| subject_key(a).cmp(&subject_key(b)));
+                subjects.sort_by_key(subject_key);
                 subjects.dedup();
                 let count = subjects.len() as f64;
                 rows.push(Alarm {

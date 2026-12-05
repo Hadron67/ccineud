@@ -340,12 +340,12 @@ pub fn scale_world(
                 outcome.error
             );
         }
-        return ScaleWorld {
+        ScaleWorld {
             doc,
             buses: bus_ids,
             loads: load_ids,
             lines: drawn,
-        };
+        }
     }
 }
 

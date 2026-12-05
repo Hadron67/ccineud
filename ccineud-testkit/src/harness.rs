@@ -349,10 +349,8 @@ impl Harness {
         self.queue_inbound(bytes);
         for _ in 0..64 {
             self.tick();
-            if let Some(result) = self.peer.take_file_result(req) {
-                if let Err(code) = result {
-                    panic!("new file failed: {code:?}");
-                }
+            if let Some(Err(code)) = self.peer.take_file_result(req) {
+                panic!("new file failed: {code:?}");
             }
             let docs = self.game.workspace().ids();
             if let Some(doc) = docs.iter().find(|doc| !before.contains(doc)) {
@@ -511,10 +509,8 @@ impl Harness {
         let mut error = None;
         for _ in 0..64 {
             self.tick();
-            if let Some(result) = self.peer.take_file_result(req) {
-                if let Err(code) = result {
-                    error = Some(code);
-                }
+            if let Some(Err(code)) = self.peer.take_file_result(req) {
+                error = Some(code);
             }
             if let Some(doc) = self
                 .game

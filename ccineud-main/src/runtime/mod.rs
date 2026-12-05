@@ -1774,15 +1774,12 @@ impl Game {
 
     fn send_document_status(&mut self, doc: DocId) {
         let status = match self.workspace.get(doc) {
-            Some(document) => match document.body.session() {
-                Some(session) => Some(MainMsg::DocStatus {
+            Some(document) => document.body.session().map(|session| MainMsg::DocStatus {
                     doc,
                     sim_time: session.world.run.sim_time,
                     solver: solver_view(&session.world),
                     alarms: session.alarms().len().min(u16::MAX as usize) as u16,
                 }),
-                None => None,
-            },
             None => None,
         };
         if let Some(status) = status {

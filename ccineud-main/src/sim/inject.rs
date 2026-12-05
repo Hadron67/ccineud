@@ -92,10 +92,7 @@ pub fn refresh_injections(
     let periodic = forced || step_index(run.sim_time).rem_euclid(50) == 0;
     let mut items: Vec<SourceItem> = Vec::new();
     {
-        let layout = match core.layout() {
-            Ok(layout) => layout,
-            Err(diagnostics) => return Err(diagnostics),
-        };
+        let layout = core.layout()?;
         let mut stack = Vec::new();
         for (handle, element) in model.elements() {
             let def = match registry.element_def(element.def) {
@@ -191,10 +188,7 @@ pub fn refresh_injections(
     // Read the node voltages once; the mutable snapshot call ends before any
     // edit is applied.
     let voltages: Vec<(f64, f64)> = {
-        let snapshot = match core.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(diagnostics) => return Err(diagnostics),
-        };
+        let snapshot = core.snapshot()?;
         items
             .iter()
             .map(|item| match item.node {

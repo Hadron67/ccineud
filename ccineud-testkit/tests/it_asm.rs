@@ -280,7 +280,6 @@ fn it_asm_003_a_long_three_phase_group_is_a_mutual_network() {
         parts,
         vec![LinePartRef::Series, LinePartRef::CapFrom, LinePartRef::CapTo]
     );
-    drop(sim);
     let report = harness.session(doc).binding_report();
     assert!(report.valid, "{:?}", report.problems);
     let equivalence = harness.sim(doc).rebuild_and_compare();
@@ -326,7 +325,6 @@ fn it_asm_004_a_structure_element_owns_an_empty_unit() {
     assert!(report.valid, "{:?}", report.problems);
     let equivalence = sim.rebuild_and_compare();
     assert!(equivalence.equal, "{:?}", equivalence.differences);
-    drop(sim);
     harness.assert_invariants();
 }
 
@@ -381,7 +379,6 @@ fn it_asm_005_rebuilding_one_element_leaves_other_units_untouched() {
     assert!(report.valid, "{:?}", report.problems);
     let equivalence = sim.rebuild_and_compare();
     assert!(equivalence.equal, "{:?}", equivalence.differences);
-    drop(sim);
     harness.assert_invariants();
 }
 
@@ -429,7 +426,6 @@ fn it_asm_006_group_splits_and_undo_merges_it_again() {
     assert_eq!(member_counts, vec![1, 2]);
     assert!(sim.binding().valid);
     assert!(sim.rebuild_and_compare().equal);
-    drop(sim);
     harness.assert_invariants();
 
     // Undo merges it back.
@@ -597,7 +593,6 @@ fn it_asm_007_the_incremental_assembly_stays_equivalent_over_a_script() {
                 .any(|node| matches!(node, RouteNode::Tower { .. }))),
         Some(false)
     );
-    drop(sim);
     harness.assert_invariants();
 }
 
@@ -631,7 +626,6 @@ fn it_bind_001_the_binding_version_tracks_the_model_version() {
     }]);
     assert!(outcome.error.is_none());
     assert_eq!(binding_version(&sim), sim.world().model.version);
-    drop(sim);
     let ack = harness.ops(
         doc,
         &[ccineud_common::proto::RuntimeOp::SetSpeed { speed: 10 }],

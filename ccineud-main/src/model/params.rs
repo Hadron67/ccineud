@@ -12,7 +12,7 @@ pub fn validate_dims(def: &ElementDef, dims: &Dims) -> Result<(), ErrorCode> {
     if dims.len() != def.dims.len() {
         return Err(ErrorCode::DIMS_INVALID);
     }
-    if dims.0.iter().any(|value| *value == 0) {
+    if dims.0.contains(&0) {
         return Err(ErrorCode::DIMS_INVALID);
     }
     Ok(())

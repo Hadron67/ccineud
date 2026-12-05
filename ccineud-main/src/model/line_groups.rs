@@ -5,6 +5,9 @@
 //! identification skeleton (waypoints and tower identities, not tower positions
 //! or anchor indices) are equal. Members are ordered by `Id<Line>`, which is the
 //! phase order.
+// Row/value tables are nested maps by nature; splitting them would not
+// make the accessors clearer.
+#![allow(clippy::type_complexity)]
 
 use std::collections::BTreeMap;
 

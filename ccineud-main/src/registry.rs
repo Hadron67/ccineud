@@ -186,7 +186,7 @@ fn validate_expressions(
         }
     }
     for preset in &def.presets {
-        if preset.dims.len() != def.dims.len() || preset.dims.0.iter().any(|d| *d == 0) {
+        if preset.dims.len() != def.dims.len() || preset.dims.0.contains(&0) {
             rule(2, Some(key), "preset dims do not match the schema".to_owned(), errors);
         }
         if preset.params.len() != def.params.len() {
@@ -222,7 +222,7 @@ fn validate_expressions(
                 if ports.is_empty() || ports.len() % 2 != 0 {
                     failed = true;
                 }
-                failed |= matrix_arity_ok(l0_mat, (ports.len() / 2) as usize).is_err();
+                failed |= matrix_arity_ok(l0_mat, ports.len() / 2).is_err();
             }
             PrimDef::ResistorNetwork { r, ports } | PrimDef::CapacitorNetwork { c: r, ports } => {
                 // `ports.len() - 1` ports plus the common reference terminal.
@@ -861,11 +861,10 @@ fn validate_visuals(
             Some(_) => rule(6, Some(key), "symbol owner mismatch".to_owned(), errors),
             None => rule(6, Some(key), "symbol index out of range".to_owned(), errors),
         }
-        if def.role == Role::Prop {
-            if def.visuals.map.is_none() {
+        if def.role == Role::Prop
+            && def.visuals.map.is_none() {
                 rule(6, Some(key), "prop without a map model".to_owned(), errors);
             }
-        }
         if let Some(map) = &def.visuals.map {
             validate_map_shape(map, def, registry, key, errors, rule);
         }
@@ -1299,8 +1298,8 @@ fn validate_metrics_and_rules(
                     }
                 }
             }
-            MetricSource::ObjectCount { filter, .. } => {
-                if !tags_exist(filter, registry) {
+            MetricSource::ObjectCount { filter, .. }
+                if !tags_exist(filter, registry) => {
                     rule(
                         4,
                         Some(key),
@@ -1308,7 +1307,6 @@ fn validate_metrics_and_rules(
                         errors,
                     );
                 }
-            }
             _ => {}
         }
         let _ = metric_id;

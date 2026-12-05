@@ -4,6 +4,56 @@
 
 本文件记录每轮的完成项、实现时补出的取舍与下一步。文档冲突时仍以 `doc/implementations.md` 的 crate 分工为准。
 
+## 本轮完成（第 22 轮）：启动校验收尾与 clippy 门禁
+
+### 第 6 条（符号与地图模型）
+
+- `validate_visuals` 取代原来的 `validate_symbols`：每个定义的 `visuals.symbol` 必须在表内且 `symbol.owner == def.key`；每个符号的 `owner` 必须是定义且不重复；`Role::Prop` 必须带 `Visuals.map`。
+- 图元结构：`Polyline` ≥ 2 点、`Polygon` ≥ 3 点、`Circle`/`Arc` 半径 > 0、`Rect` 宽高 > 0 且圆角 ≥ 0、线宽与虚线长度 ≥ 0，全部坐标/变换/角度有限；`Group` 递归检查。
+- 颜色与状态引用：`Paint::Hatch` 必须在 `registry.hatches` 内；`Paint::ByState(slot)` 必须指向 owner 的状态槽；`VariantCond::State` 的槽存在且值类型与 `StateType` 匹配。
+- 地图模型：轮廓 ≥ 3 点且有限、高度有限且 ≥ 0、wall/roof 颜色合法；`MapPrim::Extrude` ≥ 3 点；`Cylinder`/`Cone` 半径 > 0、高度 ≥ 0；`Billboard` 的符号在表内、尺寸有限且 > 0。
+
+### 第 8 条（脚手架与场景预设）
+
+- `validate_fixture`：局部 id 唯一；`Place` 的定义存在且角色为 `Element`/`Prop`、`preset` 在界内、`dims` 条数与每项、`params`/`states` 条数匹配 schema、电气元件必须有 `diagram`、无电气侧不得有 `diagram`。
+- `Connect`：两端引用**前面已出现**的局部对象、端口下标在界内；线路角色；导体型号在数据表行内；高级 `params` 条数匹配 schema；路径上的 `Waypoint` 有限、`Tower` 引用的局部对象存在且是结构元件、`route_port` 在塔型范围内、同一条线不重复引用同一塔。
+- `SceneRule`：新增 `spacing == 0 && density > 0` 的拒绝、`diagram.columns > 0` 与「无电气侧却给 grid」的检查；`startup.region` 宽高必须非负。
+
+### 非有限字面量
+
+- `expr_is_finite` 递归检查 `Expr::Lit`，用于构建参数/行为表达式（第 2 条）、地图锚点（第 5 条）、挂点锚点（第 9 条）。
+- 程序指令 `Instr::Push(NaN/Inf)` 在规则与派生度量程序里报第 4 条。
+
+### clippy 与门禁
+
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`scripts/ci.sh check` 改为拒绝警告。
+- 清理方式：机械项用 `clippy --fix`（16 个文件，含 `clipboard.rs` 的冗余拷贝、`store.rs`、`inject.rs`）；测试里的 `drop(scenario)`/`drop(sim)` 只是借用终止符，直接删除（NLL 已足够）；`Expr` 的 `add/sub/mul/div/neg` 是表达式构造器，加 `#[allow(clippy::should_implement_trait)]`；场景/告警/目标的嵌套映射加模块级 `#[allow(clippy::type_complexity)]`；`draw_line` 的 8 个参数加 `#[allow(clippy::too_many_arguments)]`；其余全部手写修正（`needless_range_loop`、`collapsible_match`、`from_ref`、`let_and_return`、`neg_cmp_op_on_partial_ord`、`unusual_byte_groupings`、`div_ceil`、`question_mark` 等）。
+- `it_bind` 的正定性判定从 `!(sum > 1e-18)` 改为 `!sum.is_finite() || sum <= 1e-18`：现在同时拒绝 `+inf` 的对角元（旧写法会让它通过）。
+
+### 测试基线
+
+- `cargo test --workspace --features ccineud-lib/headless`：439 passed、0 failed、17 ignored（新增 3 个用例）。
+- `sh scripts/ci.sh check` 通过（全 workspace 构建 + clippy `-D warnings` + wasm 构建）。
+- 新增用例：`it_reg_009_symbol_shapes_paints_and_variants_are_checked`、`it_reg_009_fixture_locals_are_resolved_in_order`、`it_reg_025_non_finite_literals_are_rejected`。
+
+### 本轮补出的语义（与文档的差异）
+
+1. **符号端口数不与 `Visuals.ports` 强校验**：文档没有要求两者等长，画法由 render 解释；本轮只查图元结构。
+2. **多边形不检查闭合**：`Polygon` 只查 ≥ 3 点与有限性；渲染按闭合路径处理，内容不必重复首点。
+3. **`Role::Prop` 的「有地图外观」同时被第 5 条与第 6 条覆盖**（`validate_placement` 的通用「缺地图模型」与第 6 条新增的 Prop 检查）；`invalid(5)` 夹具仍然只违反一条，`IT-REG-002` 不受影响。
+4. **地图锚点的有限性只查字面量**：锚点表达式可以读参数，参数值在预设里；静态只能拒绝非有限字面量，运行期仍由参数校验兜底。
+5. **`SceneRule.spacing == 0` 只在 `density > 0` 时拒绝**：density 为 0 的规则不会放置任何实例。
+6. **`Connect` 的端点只看「前面出现过的局部对象」**；把线路接到后出现的对象会报第 8 条。
+7. **`#[allow]` 只用于结构性 lint**（复杂类型、表达式构造器、参数过多），其余警告全部实际改写。
+8. **`it_bind` 的正定性判定收紧**：拒绝 `+inf` 属于测试代码的语义变化，不影响产品。
+
+### 下一步（建议顺序）
+
+1. **规模夹具拓扑**（第 21 轮结论）：1000 母线径向链会电压崩溃，换带分支的馈线可把 `IT-PERF-001` 的 p50 从 50 ms 拉回正常量级，同时让探针数值更接近真实配电网。
+2. **`IT-PERF-001` 的完整 tick 计时**：在协议路径上计时包含编解码与消息处理的单 tick 耗时，作为第二个观测项与基线。
+3. **`IT-REG-014/016/020/022`**：014 的保存头分层校验已由 `it_save` 覆盖；016/020 需要几何与表达式的参考实现；022 需要跨注册表的计划缓存刷新入口。
+4. **既有待办**：存档补强、告警细化、维度驱动计划展开、地图/场景编辑器。
+
 ## 本轮完成（第 21 轮）：规模基线与门禁、刷新窗口化
 
 ### 基线文件（`ccineud-testkit/src/perf.rs`）

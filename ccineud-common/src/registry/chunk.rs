@@ -165,7 +165,7 @@ fn words_needed(bits: u8, len: u32) -> usize {
         return 0;
     }
     let total = u64::from(bits) * u64::from(len);
-    ((total + 63) / 64) as usize
+    total.div_ceil(64) as usize
 }
 
 fn ceil_log2(n: u32) -> u8 {

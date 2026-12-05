@@ -78,7 +78,7 @@ pub fn compile(
     def: &ElementDef,
     dims: &[u32],
 ) -> Result<BuildPlan, ErrorCode> {
-    if dims.len() != def.dims.len() || dims.iter().any(|d| *d == 0) {
+    if dims.len() != def.dims.len() || dims.contains(&0) {
         return Err(ErrorCode::DIMS_INVALID);
     }
     let mut nets = Vec::with_capacity(def.build.nets.len());

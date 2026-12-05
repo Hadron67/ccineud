@@ -2108,6 +2108,7 @@ pub enum MainMsg {
         /// Tile edit epoch.
         edit_epoch: u64,
         /// Sparse chunk edits.
+        #[allow(clippy::type_complexity)]
         chunk_edits: Vec<(ChunkKey, Vec<(u32, Id<crate::registry::Tile>)>)>,
         /// Elements.
         elements: Vec<ElementWire>,

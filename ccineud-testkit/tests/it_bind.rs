@@ -164,7 +164,6 @@ fn it_bind_006_tampered_binding_fields_are_reported() {
         )]);
         assert!(outcome.error.is_none());
         assert!(sim.binding().valid);
-        drop(sim);
         let session = harness.session_mut(doc);
         let unit = session
             .world
@@ -196,7 +195,6 @@ fn it_bind_006_tampered_binding_fields_are_reported() {
             )])
             .error
             .is_none());
-        drop(sim);
         let session = harness.session_mut(doc);
         let duplicate = session
             .world
@@ -228,7 +226,6 @@ fn it_bind_006_tampered_binding_fields_are_reported() {
             )])
             .error
             .is_none());
-        drop(sim);
         let session = harness.session_mut(doc);
         let index = session
             .world
@@ -295,7 +292,6 @@ fn it_bind_006_tampered_binding_fields_are_reported() {
         };
         let line = line_op(&registry, a, b);
         assert!(sim.apply(&[line]).error.is_none());
-        drop(sim);
         let session = harness.session_mut(doc);
         // A group unit keyed by a line the model does not know is stale.
         session.world.sim.assembly.binding.units.push(
@@ -430,7 +426,6 @@ fn it_bind_007_paused_compaction_rewrites_handles() {
         assert!(outcome.error.is_none());
     }
     assert_eq!(sim.world().model.counts().0, 4);
-    drop(sim);
 
     // Pause the document; the tick loop compacts it.
     let ack = harness.ops(doc, &[RuntimeOp::SetPaused { paused: true }]);
@@ -466,7 +461,6 @@ fn it_bind_007_paused_compaction_rewrites_handles() {
     )]);
     assert!(outcome.error.is_none());
     assert!(sim.world().sim.core.state().edits_pending);
-    drop(sim);
     assert_eq!(
         harness.session_mut(doc).compact(),
         Err(ccineud_common::proto::ErrorCode::EDITS_PENDING)
@@ -490,7 +484,7 @@ fn it_line_032_random_group_matrices_are_symmetric_and_positive_definite() {
                     sum -= lower[row * n + k] * lower[column * n + k];
                 }
                 if row == column {
-                    if !(sum > 1.0e-18) {
+                    if !sum.is_finite() || sum <= 1.0e-18 {
                         return false;
                     }
                     lower[row * n + column] = sum.sqrt();
@@ -502,7 +496,7 @@ fn it_line_032_random_group_matrices_are_symmetric_and_positive_definite() {
         true
     }
 
-    let mut rng = Rng::new(0x11_7e_5700);
+    let mut rng = Rng::new(0x117e_5700);
     for _case in 0..1000 {
         let n = 1 + rng.below(8) as usize;
         let length_km = 0.01 + rng.next_u64() as f64 / u64::MAX as f64 * 500.0;
@@ -524,7 +518,7 @@ fn it_line_032_random_group_matrices_are_symmetric_and_positive_definite() {
             .collect();
         let group = LineGroup {
             lead: Id::new(0),
-            members: (0..n as u32).map(|index| Id::new(index)).collect(),
+            members: (0..n as u32).map(Id::new).collect(),
             anchors: [Id::new(0), Id::new(1)],
             route_key: vec![RouteShape::Tower(0)],
             length_km,

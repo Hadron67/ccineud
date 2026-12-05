@@ -8,6 +8,9 @@
 //! Metric sources that need the rule evaluator (derived programs and
 //! aggregates) still produce rows so the table shape stays stable; their value
 //! is zero until the rule evaluator lands.
+// Row/value tables are nested maps by nature; splitting them would not
+// make the accessors clearer.
+#![allow(clippy::type_complexity)]
 
 use std::collections::BTreeMap;
 

@@ -27,7 +27,6 @@ fn minimal_world() -> (Harness, DocId) {
         (DiagramPos::new(0, 40), 0),
     );
     scenario.line(a, 1, ground, 0, "line.minimal", 0);
-    drop(scenario);
     (harness, doc)
 }
 
@@ -58,10 +57,9 @@ fn it_perf_006_plan_cache_is_keyed_by_definition_and_dims() {
         scenario.element(
             "element.bus",
             TileRect::new(100 + index * 10, 100, 8, 2),
-            (DiagramPos::new(index as i32 * 60, 0), 0),
+            (DiagramPos::new(index * 60, 0), 0),
         );
     }
-    drop(scenario);
     let after = harness.debug().docs.first().map(|doc| doc.plans).unwrap_or(0);
     assert_eq!(before, 0, "the empty document already has plans");
     assert_eq!(
@@ -129,7 +127,7 @@ fn it_perf_005_place_and_remove_cycles_keep_the_arenas_bounded() {
     {
         let mut sim = harness.sim(doc);
         for cycle in 0..10_000 {
-            let placed = sim.apply(&[place.clone()]);
+            let placed = sim.apply(std::slice::from_ref(&place));
             assert!(
                 placed.error.is_none(),
                 "cycle {cycle}: the placement failed: {:?}",

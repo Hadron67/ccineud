@@ -433,72 +433,69 @@ impl EditCtx<'_> {
 
         // Pass 1: elements, their pins and their taps.
         for object in &objects {
-            match object {
-                ClipObject::Element(spec) => {
-                    let definition = self
-                        .registry
-                        .element_def(spec.def)
-                        .ok_or(ErrorCode::UNKNOWN_ELEMENT_DEF)?;
-                    let diagram = spec.diagram.map(|(pos, rot)| {
-                        (
-                            DiagramPos::new(pos.x + diagram_shift.0, pos.y + diagram_shift.1),
-                            rot,
-                        )
-                    });
-                    let rect = TileRect::new(
-                        spec.map.0.x + map_shift.0,
-                        spec.map.0.y + map_shift.1,
-                        spec.map.0.w,
-                        spec.map.0.h,
-                    );
-                    let map = (rect, spec.map.1);
-                    place::check_placement(
-                        self.model,
-                        self.registry,
-                        definition,
-                        rect,
-                        spec.map.1,
-                        None,
-                    )?;
-                    let handle = create::place_element(
-                        self.model,
-                        self.registry,
-                        create::ElementSpec {
-                            def: spec.def,
-                            preset: spec.preset,
-                            name: spec.name.clone(),
-                            dims: spec.dims.clone(),
-                            params: spec.params.clone(),
-                            states: spec.states.clone(),
-                            placement: crate::model::Placement { diagram, map },
-                            group: spec.group,
-                        },
-                    )?;
-                    if let Some(obj) = self.model.element_id(handle) {
+            if let ClipObject::Element(spec) = object {
+                let definition = self
+                    .registry
+                    .element_def(spec.def)
+                    .ok_or(ErrorCode::UNKNOWN_ELEMENT_DEF)?;
+                let diagram = spec.diagram.map(|(pos, rot)| {
+                    (
+                        DiagramPos::new(pos.x + diagram_shift.0, pos.y + diagram_shift.1),
+                        rot,
+                    )
+                });
+                let rect = TileRect::new(
+                    spec.map.0.x + map_shift.0,
+                    spec.map.0.y + map_shift.1,
+                    spec.map.0.w,
+                    spec.map.0.h,
+                );
+                let map = (rect, spec.map.1);
+                place::check_placement(
+                    self.model,
+                    self.registry,
+                    definition,
+                    rect,
+                    spec.map.1,
+                    None,
+                )?;
+                let handle = create::place_element(
+                    self.model,
+                    self.registry,
+                    create::ElementSpec {
+                        def: spec.def,
+                        preset: spec.preset,
+                        name: spec.name.clone(),
+                        dims: spec.dims.clone(),
+                        params: spec.params.clone(),
+                        states: spec.states.clone(),
+                        placement: crate::model::Placement { diagram, map },
+                        group: spec.group,
+                    },
+                )?;
+                if let Some(obj) = self.model.element_id(handle) {
+                    self.created.push(obj);
+                }
+                let pins: Vec<Id<Pin>> = self
+                    .model
+                    .element(handle)
+                    .map(|element| element.ports.clone())
+                    .unwrap_or_default();
+                for pin in &pins {
+                    if let Some(obj) = self.model.pin_id(*pin) {
                         self.created.push(obj);
                     }
-                    let pins: Vec<Id<Pin>> = self
-                        .model
-                        .element(handle)
-                        .map(|element| element.ports.clone())
-                        .unwrap_or_default();
-                    for pin in &pins {
-                        if let Some(obj) = self.model.pin_id(*pin) {
-                            self.created.push(obj);
-                        }
-                    }
-                    let mut taps = Vec::with_capacity(spec.taps.len());
-                    for tap in &spec.taps {
-                        let pin = layout::create_tap(self.model, handle, tap.net, tap.frame)?;
-                        if let Some(obj) = self.model.pin_id(pin) {
-                            self.created.push(obj);
-                        }
-                        taps.push(pin);
-                    }
-                    element_handles.push(Some(handle));
-                    element_taps.push(taps);
                 }
-                _ => {}
+                let mut taps = Vec::with_capacity(spec.taps.len());
+                for tap in &spec.taps {
+                    let pin = layout::create_tap(self.model, handle, tap.net, tap.frame)?;
+                    if let Some(obj) = self.model.pin_id(pin) {
+                        self.created.push(obj);
+                    }
+                    taps.push(pin);
+                }
+                element_handles.push(Some(handle));
+                element_taps.push(taps);
             }
         }
 

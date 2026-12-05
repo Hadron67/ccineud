@@ -275,15 +275,15 @@ fn encode_model(model: &WorldModel, out: &mut Vec<u8>) {
     }
     model.map.edit_epoch.encode(out);
     model.version.encode(out);
-    encode_arena(&model.elements, out, |element, out| encode_element(element, out));
-    encode_arena(&model.lines, out, |line, out| encode_line(line, out));
-    encode_arena(&model.props, out, |prop, out| encode_prop(prop, out));
-    encode_arena(&model.pins, out, |pin, out| encode_pin(pin, out));
-    encode_arena(&model.bundles, out, |bundle, out| encode_bundle(bundle, out));
+    encode_arena(&model.elements, out, encode_element);
+    encode_arena(&model.lines, out, encode_line);
+    encode_arena(&model.props, out, encode_prop);
+    encode_arena(&model.pins, out, encode_pin);
+    encode_arena(&model.bundles, out, encode_bundle);
 }
 
 fn encode_arena<T>(arena: &Arena<T>, out: &mut Vec<u8>, mut encode: impl FnMut(&T, &mut Vec<u8>)) {
-    (arena.len() as u32).encode(out);
+    arena.len().encode(out);
     for (index, slot) in arena.iter() {
         index.encode(out);
         encode(&slot.value, out);

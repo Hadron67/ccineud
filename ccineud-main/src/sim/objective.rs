@@ -8,6 +8,9 @@
 //!
 //! The rule accessors are resolved once per structure commit, like the alarm
 //! cache; sampling only walks the resolved accessors.
+// Row/value tables are nested maps by nature; splitting them would not
+// make the accessors clearer.
+#![allow(clippy::type_complexity)]
 
 use ccineud_common::proto::Subject;
 use ccineud_common::registry::{Dims, Instr, ParamSet, Registry, StateSet};
