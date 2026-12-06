@@ -1,4 +1,4 @@
-//! `World`: the composition root.
+//! `Circuit`: the composition root.
 //!
 //! It owns the netlist, the configuration and the three products (`Compiled`,
 //! `Numeric`, `State`), and exposes the lifecycle, editing and advancing entry
@@ -103,7 +103,7 @@ pub struct ModelInfo {
 
 /// The simulation world.
 #[derive(Debug)]
-pub struct World {
+pub struct Circuit {
     netlist: Netlist,
     config: Config,
     topo_epoch: u32,
@@ -117,12 +117,12 @@ pub struct World {
     workspace: RunWorkspace,
 }
 
-impl World {
+impl Circuit {
     /// Creates an empty world.
     ///
     /// The empty netlist has no unknowns, so no numeric product exists until a
     /// netlist is loaded or built by editing.
-    pub fn new(config: Config) -> World {
+    pub fn new(config: Config) -> Circuit {
         let netlist = Netlist::new();
         // The empty netlist always compiles; fall back to the explicit empty
         // product instead of panicking if that invariant ever regresses.
@@ -137,7 +137,7 @@ impl World {
             }
         };
         let state = State::blank(&compiled, &config, 0);
-        World {
+        Circuit {
             netlist,
             topo_epoch: 0,
             numbering_version: 0,
@@ -154,7 +154,7 @@ impl World {
     /// Structural check of an external netlist, without creating a world.
     ///
     /// Uses the empty initial-value plan. Pass the configuration's channel
-    /// flags to [`World::check_with`] to check exactly the blocks `load` will
+    /// flags to [`Circuit::check_with`] to check exactly the blocks `load` will
     /// build.
     pub fn check(netlist: &Netlist) -> Diagnostics {
         compile::check(netlist)
@@ -304,7 +304,7 @@ impl World {
     /// Read-only run state.
     ///
     /// The output columns in [`State::columns`] may be stale after an edit;
-    /// call [`World::output_columns`] to refresh them.
+    /// call [`Circuit::output_columns`] to refresh them.
     pub fn state_ref(&self) -> &State {
         &self.state
     }
@@ -679,7 +679,7 @@ fn occupied_elements(netlist: &Netlist) -> Vec<Option<crate::ids::ElementId>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, Code, Config, DirtyLevel, ElementId, Netlist, State, World};
+    use super::{compile, Code, Config, DirtyLevel, ElementId, Netlist, State, Circuit};
     use crate::config::{HMode, InitTarget, InitialPlan, InitialValue, Segment};
     use crate::ids::NodeId;
     use crate::linalg::Mat;
@@ -735,7 +735,7 @@ mod tests {
         }
     }
 
-    fn node_value(world: &mut World, node: NodeId) -> f64 {
+    fn node_value(world: &mut Circuit, node: NodeId) -> f64 {
         let slot = world.layout().expect("layout").nodes[node.index as usize]
             .expect("node")
             .voltage[crate::model::Channel::Dc.index()];
@@ -747,7 +747,7 @@ mod tests {
 
     #[test]
     fn load_advance_and_read_state() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         let info = world.load(rc_netlist()).expect("loads");
         assert_eq!(info.topo_epoch, 1);
         assert_eq!(info.blocks, 1);
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn set_config_updates_runtime_fields_and_rejects_construction_fields() {
-        let mut world = World::new(test_config());
+        let mut world = Circuit::new(test_config());
         world.load(rc_netlist()).expect("loads");
         world.advance_for(0.1).expect("advance");
 
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn set_config_is_gated_while_edits_are_pending() {
-        let mut world = World::new(test_config());
+        let mut world = Circuit::new(test_config());
         world.load(rc_netlist()).expect("loads");
         world
             .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn edits_are_gated_and_graded() {
-        let mut world = World::new(test_config());
+        let mut world = Circuit::new(test_config());
         let g = world.add_node();
         world.set_preferred_reference(g, true).unwrap();
         let a = world.add_node();
@@ -890,7 +890,7 @@ mod tests {
 
     #[test]
     fn interface_parameter_change_is_not_a_rebuild() {
-        let mut world = World::new(test_config());
+        let mut world = Circuit::new(test_config());
         let g = world.add_node();
         world.set_preferred_reference(g, true).unwrap();
         let a = world.add_node();
@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn structural_edit_carries_the_state() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
         let before = node_value(&mut world, NodeId::new(2));
@@ -940,7 +940,7 @@ mod tests {
 
     #[test]
     fn compact_remaps_handles_and_keeps_state() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
         let before = node_value(&mut world, NodeId::new(2));
@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn reset_restores_the_initial_plan() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
         world.reset().expect("reset");
@@ -966,7 +966,7 @@ mod tests {
 
     #[test]
     fn advancing_with_a_mismatched_numbering_is_rejected() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.1).unwrap();
         let t = world.state().t;
@@ -988,7 +988,7 @@ mod tests {
 
     #[test]
     fn reset_rejects_an_invalid_plan_and_keeps_the_state() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
         let t = world.state().t;
@@ -1010,7 +1010,7 @@ mod tests {
 
     #[test]
     fn reset_is_gated_while_edits_are_pending() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world
             .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
@@ -1021,7 +1021,7 @@ mod tests {
         world.reset().expect("reset after the commit");
     }
 
-    fn vsc_world(q_ref: f64) -> (World, crate::ids::ElementId) {
+    fn vsc_world(q_ref: f64) -> (Circuit, crate::ids::ElementId) {
         let mut netlist = Netlist::new();
         let g = netlist.add_node();
         netlist.set_preferred_reference(g, true).unwrap();
@@ -1070,12 +1070,12 @@ mod tests {
             },
             ..test_config()
         };
-        let mut world = World::new(config);
+        let mut world = Circuit::new(config);
         world.load(netlist).unwrap();
         (world, vsc)
     }
 
-    fn column_value(world: &mut World, element: crate::ids::ElementId, offset: usize) -> f64 {
+    fn column_value(world: &mut Circuit, element: crate::ids::ElementId, offset: usize) -> f64 {
         let start = world.layout().unwrap().elements[element.index as usize]
             .as_ref()
             .unwrap()
@@ -1112,7 +1112,7 @@ mod tests {
 
     #[test]
     fn mutual_network_parameters_are_graded_numerically_and_structurally() {
-        let mut world = World::new(test_config());
+        let mut world = Circuit::new(test_config());
         let g = world.add_node();
         world.set_preferred_reference(g, true).unwrap();
         let p = world.add_node();
@@ -1160,7 +1160,7 @@ mod tests {
 
     #[test]
     fn failed_load_and_failed_commit_are_transactional() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         let epoch = world.state().topo_epoch;
         let before = format!("{:?}", world.netlist().elements.get(1).unwrap().data);
@@ -1210,7 +1210,7 @@ mod tests {
         let mut netlist = rc_netlist();
         // A floating capacitor island has no source and no measurement, so its
         // DC block is skipped unless the initial-value plan declares the
-        // channel. `World::check` alone would take the empty plan.
+        // channel. `Circuit::check` alone would take the empty plan.
         let a = netlist.add_node();
         let b = netlist.add_node();
         let floating = netlist.add_element(ElementData::capacitor(1.0));
@@ -1221,10 +1221,10 @@ mod tests {
         let declared = compile::compile(&netlist, [true, false], 0).unwrap();
         assert_eq!(declared.skipped_blocks + 1, plain.skipped_blocks);
 
-        assert!(World::check(&netlist).is_empty());
-        assert!(World::check_with(&netlist, [true, false]).is_empty());
+        assert!(Circuit::check(&netlist).is_empty());
+        assert!(Circuit::check_with(&netlist, [true, false]).is_empty());
 
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         let info = world.load(netlist).unwrap();
         assert_eq!(info.skipped_blocks, declared.skipped_blocks);
         assert_eq!(info.blocks as usize, declared.blocks.len());
@@ -1232,9 +1232,9 @@ mod tests {
 
     #[test]
     fn replay_is_bit_identical() {
-        let mut first = World::new(rc_config());
+        let mut first = Circuit::new(rc_config());
         first.load(rc_netlist()).unwrap();
-        let mut second = World::new(rc_config());
+        let mut second = Circuit::new(rc_config());
         second.load(rc_netlist()).unwrap();
         for _ in 0..5 {
             first.advance_for(0.1).unwrap();
@@ -1250,7 +1250,7 @@ mod tests {
 
     #[test]
     fn a_codec_round_trip_resumes_the_run_trajectory() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
         world
@@ -1259,7 +1259,7 @@ mod tests {
         let bytes = world.state_ref().to_bytes().expect("encodes");
         let decoded = State::from_bytes(&bytes).expect("decodes");
 
-        let mut restored = World::new(rc_config());
+        let mut restored = Circuit::new(rc_config());
         restored.load(rc_netlist()).unwrap();
         restored.set_state(decoded).expect("installs");
         assert_eq!(
@@ -1285,7 +1285,7 @@ mod tests {
 
     #[test]
     fn set_state_rejects_a_mismatched_layout_and_pending_edits() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.1).unwrap();
         let before = world.state_ref().t;
@@ -1322,7 +1322,7 @@ mod tests {
         ));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
-        let diagnostics = World::check(&netlist);
+        let diagnostics = Circuit::check(&netlist);
         assert!(diagnostics
             .iter()
             .any(|diagnostic| diagnostic.code == Code::PotentialNotConnected));
@@ -1333,7 +1333,7 @@ mod tests {
         let mut config = test_config();
         config.step_levels = vec![0.01];
         config.omega_ref = 1.0;
-        let mut world = World::new(config);
+        let mut world = Circuit::new(config);
         let g = world.add_node();
         world.set_preferred_reference(g, true).unwrap();
         let a = world.add_node();
@@ -1358,7 +1358,7 @@ mod tests {
     fn frequency_update_without_reports_warns() {
         let mut config = rc_config();
         config.omega_update_interval = 0.05;
-        let mut world = World::new(config);
+        let mut world = Circuit::new(config);
         world.load(rc_netlist()).unwrap();
         let report = world.advance_for(0.1).unwrap();
         assert!(report
@@ -1371,7 +1371,7 @@ mod tests {
     fn numeric_edit_only_rebuilds_the_affected_cluster() {
         let mut config = test_config();
         config.init = InitialPlan::default();
-        let mut world = World::new(config);
+        let mut world = Circuit::new(config);
         let mut netlist = Netlist::new();
         // Two independent voltage dividers -> two islands/clusters.
         let mut elements = Vec::new();
@@ -1460,7 +1460,7 @@ mod tests {
         (netlist, nodes, elements)
     }
 
-    fn cluster_of(world: &World, element: crate::ids::ElementId) -> usize {
+    fn cluster_of(world: &Circuit, element: crate::ids::ElementId) -> usize {
         world
             .compiled_ref()
             .element(element)
@@ -1472,7 +1472,7 @@ mod tests {
     fn a_structural_edit_reuses_the_untouched_cluster_symbolic() {
         let mut config = test_config();
         config.init = InitialPlan::default();
-        let mut world = World::new(config);
+        let mut world = Circuit::new(config);
         let (netlist, nodes, elements) = two_divider_netlist();
         world.load(netlist).expect("loads");
         assert_eq!(world.compiled_ref().symbolic_reuses, 0);
@@ -1500,7 +1500,7 @@ mod tests {
 
     #[test]
     fn edits_are_recorded_on_the_affected_blocks() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         let resistor = crate::ids::ElementId::new(1);
         world
@@ -1533,7 +1533,7 @@ mod tests {
 
     #[test]
     fn step_and_advance_agree_on_the_schedule() {
-        let mut world = World::new(rc_config());
+        let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.step().unwrap();
         assert_eq!(world.state().step_count, 1);
@@ -1551,7 +1551,7 @@ mod tests {
 
     #[test]
     fn a_requested_implicit_window_covers_its_span() {
-        let mut world = World::new(windowed_config());
+        let mut world = Circuit::new(windowed_config());
         world.load(rc_netlist()).unwrap();
         world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
         for index in 0..5 {
@@ -1569,7 +1569,7 @@ mod tests {
 
     #[test]
     fn clearing_the_scheme_window_takes_effect_on_the_next_step() {
-        let mut world = World::new(windowed_config());
+        let mut world = Circuit::new(windowed_config());
         world.load(rc_netlist()).unwrap();
         world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
         assert_eq!(
@@ -1593,7 +1593,7 @@ mod tests {
 
     #[test]
     fn an_invalid_scheme_window_is_rejected_without_clearing_the_active_one() {
-        let mut world = World::new(windowed_config());
+        let mut world = Circuit::new(windowed_config());
         world.load(rc_netlist()).unwrap();
         world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
         for window in [f64::NAN, f64::INFINITY, -0.1] {

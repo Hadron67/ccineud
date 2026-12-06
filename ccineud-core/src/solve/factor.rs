@@ -545,7 +545,7 @@ mod tests {
         let ac_after = numeric.clusters[0].k_ac.as_ref().unwrap().values();
         assert_ne!(ac_before, ac_after);
         assert_eq!(numeric.clusters[0].rebuilds, [1, 2]);
-        // The caller (`World::ensure_numeric`) updates `omega` after a
+        // The caller (`Circuit::ensure_numeric`) updates `omega` after a
         // successful block rebuild; the low-level rebuild itself does not.
     }
 }

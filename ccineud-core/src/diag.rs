@@ -133,7 +133,7 @@ pub enum Code {
     /// An element's evaluation does not match its declaration (source or
     /// residual length, local Jacobian dimensions).
     ElementContractViolation = 46,
-    /// `World::set_config` tried to change a construction-time field.
+    /// `Circuit::set_config` tried to change a construction-time field.
     ConfigImmutable = 47,
     /// A byte codec failed: I/O error, truncation or malformed bytes.
     MalformedState = 48,

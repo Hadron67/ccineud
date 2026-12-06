@@ -1,6 +1,6 @@
 //! Run layer: simulation state, step-size control and the single-step kernel.
 //!
-//! Reference-frequency updates and `advance`/`step` are driven by the `World`,
+//! Reference-frequency updates and `advance`/`step` are driven by the `Circuit`,
 //! while this layer owns the pure state and the accepted/rejected step
 //! mechanics.
 

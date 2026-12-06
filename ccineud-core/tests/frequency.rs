@@ -10,10 +10,10 @@ mod common;
 
 use ccineud_core::api::{
     Code, Config, ElementData, Generator, InitTarget, InitialPlan, InitialValue, Segment, Waveform,
-    World,
+    Circuit,
 };
 use common::{
-    assert_close, assert_finite, config_at, generator_columns, loaded, node_ac, Circuit, OMEGA_50,
+    assert_close, assert_finite, config_at, generator_columns, loaded, node_ac, CircuitBuilder, OMEGA_50,
     TAU,
 };
 
@@ -31,8 +31,8 @@ fn omega_plan(generator: ccineud_core::api::ElementId, omega: f64) -> InitialPla
 }
 
 /// One generator directly on a resistive bus.
-fn generator_circuit(omega: f64) -> (Circuit, ccineud_core::api::ElementId) {
-    let mut circuit = Circuit::new();
+fn generator_circuit(omega: f64) -> (CircuitBuilder, ccineud_core::api::ElementId) {
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus = circuit.node();
     let generator = circuit.element(ElementData::generator(Generator::new(
@@ -82,7 +82,7 @@ fn steady_generator_keeps_the_reference_frequency() {
 #[test]
 fn generator_startup_moves_the_reference_frequency() {
     let rated = 5.0;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus = circuit.node();
     let generator = circuit.element(ElementData::generator(Generator::new(
@@ -143,7 +143,7 @@ fn generator_startup_moves_the_reference_frequency() {
 #[test]
 fn two_generators_average_their_frequencies() {
     let rated = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let list = [(200.0, 1.0), (100.0, 1.0)];
     let mut generators = Vec::new();
     for (speed, weight) in list {
@@ -206,7 +206,7 @@ fn two_generators_average_their_frequencies() {
 #[test]
 fn frequency_weights_shift_the_average() {
     let rated = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let specs = [(200.0, 2.0), (100.0, 1.0)];
     let mut generators = Vec::new();
     for (speed, weight) in specs {
@@ -266,7 +266,7 @@ fn zero_envelope_is_skipped_with_a_warning() {
 /// Without any reporting element the frequency never changes.
 #[test]
 fn no_reports_leave_omega_bit_identical() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     circuit.voltage_source_dc(1.0, a, g);
@@ -343,7 +343,7 @@ fn update_boundary_truncates_the_step() {
 #[test]
 fn absolute_frequency_source_follows_the_reference_frame() {
     let rated = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     // Island A: a machine that reports 200 rad/s.
     let g1 = circuit.ground();
     let bus1 = circuit.node();
@@ -422,8 +422,8 @@ fn reset_and_replay_restore_the_reference_frequency() {
     assert_eq!(world.state_ref().x_ac, fresh.state_ref().x_ac);
 }
 
-fn world_from(netlist: ccineud_core::api::Netlist, config: Config) -> World {
-    let mut world = World::new(config);
+fn world_from(netlist: ccineud_core::api::Netlist, config: Config) -> Circuit {
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world
 }
@@ -435,7 +435,7 @@ fn world_from(netlist: ccineud_core::api::Netlist, config: Config) -> World {
 #[test]
 fn open_reported_phase_skips_the_update() {
     let rated = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus0 = circuit.node();
     let bus1 = circuit.node();

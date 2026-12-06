@@ -9,7 +9,7 @@ use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::run::reported_frequency;
 use crate::scheme::Scheme;
 
-use super::World;
+use super::Circuit;
 
 /// Summary of one `advance` / `advance_for` / `step` call.
 #[derive(Clone, Debug)]
@@ -28,7 +28,7 @@ pub struct StepReport {
     pub warnings: Diagnostics,
 }
 
-impl World {
+impl Circuit {
     /// Requests an integration-scheme window starting at the current time.
     ///
     /// The core does not install implicit-Euler windows on its own; this entry

@@ -3,9 +3,9 @@
 //! `ccineud-core` is consumed as a Rust crate by the platform-independent game
 //! logic (`ccineud-main`) on every target, including web (where the whole Rust
 //! tree compiles to wasm). This module is the curated surface it re-exports:
-//! the `World` and its reports, the netlist construction types, the
+//! the `Circuit` and its reports, the netlist construction types, the
 //! configuration, diagnostics, ids, layout and run state. It adds no behaviour
-//! of its own — every entry point lives on `World` or the data types.
+//! of its own — every entry point lives on `Circuit` or the data types.
 //!
 //! The consumer is expected to do only parameter decoding, `Result` splitting
 //! into return value plus diagnostics, and borrow-to-copy where a frame buffer
@@ -21,7 +21,7 @@ pub use crate::model::{
 };
 pub use crate::run::{FreqSample, State};
 pub use crate::scheme::Scheme;
-pub use crate::world::{DirtyLevel, EditReport, ModelInfo, StateInfo, StepReport, World};
+pub use crate::world::{DirtyLevel, EditReport, ModelInfo, StateInfo, StepReport, Circuit};
 pub use ccineud_util::io::{Decode, Encode, Error as CodecError};
 
 /// Crate version, for the binding layer's status line.

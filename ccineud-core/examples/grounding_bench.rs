@@ -23,12 +23,12 @@ use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
 use ccineud_core::scheme::Scheme;
 use ccineud_core::solve::{BuildCtx, Numeric};
-use ccineud_core::world::World;
+use ccineud_core::world::Circuit;
 
 const TAU: f64 = std::f64::consts::TAU;
 const OMEGA_50: f64 = TAU * 50.0;
 
-/// Simulation step used by both the numeric build and `World::advance_for`.
+/// Simulation step used by both the numeric build and `Circuit::advance_for`.
 const DT: f64 = 1.0e-3;
 /// Soil resistivity, ohm * metre.
 const RHO: f64 = 100.0;
@@ -250,7 +250,7 @@ struct StepStats {
 
 fn step_stats(case: &Case, config: &Config) -> StepStats {
     let start = Instant::now();
-    let mut world = World::new(config.clone());
+    let mut world = Circuit::new(config.clone());
     world.load(case.netlist.clone()).expect("netlist loads");
     let load = start.elapsed();
 
@@ -295,7 +295,7 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
     }
 }
 
-fn load_current_sum(world: &mut World, loads: &[ElementId]) -> f64 {
+fn load_current_sum(world: &mut Circuit, loads: &[ElementId]) -> f64 {
     let slots: Vec<u32> = {
         let layout = world.layout().expect("layout");
         loads

@@ -4,7 +4,7 @@
 //! `Option<NodeId>` (an unconnected terminal is instantiated as a private node
 //! at compile time). Every edit method only checks its own local preconditions;
 //! structural checks and recompilation are deferred to `finish_edits` on the
-//! `World`.
+//! `Circuit`.
 
 use crate::diag::Code;
 use crate::ids::{ElementId, ElementTerminal, NodeId, Set, Slab};
@@ -71,7 +71,7 @@ impl Remap {
 
 /// Local precondition failure of an edit method.
 ///
-/// These are method-level preconditions, not structural checks; the `World`
+/// These are method-level preconditions, not structural checks; the `Circuit`
 /// turns them into diagnostics.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ModelError {

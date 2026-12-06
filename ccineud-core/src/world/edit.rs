@@ -23,7 +23,7 @@ use crate::model::{Channel, ElementData, ElementOp, ModelError, Remap};
 use crate::run::{validate_initial_plan_lenient, State};
 use crate::scheme::Scheme;
 
-use super::{DirtyLevel, World};
+use super::{DirtyLevel, Circuit};
 
 /// Result of one `finish_edits`.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +36,7 @@ pub struct EditReport {
     pub level: DirtyLevel,
 }
 
-impl World {
+impl Circuit {
     /// Adds a node.
     pub fn add_node(&mut self) -> NodeId {
         let node = self.netlist_mut().add_node();
@@ -146,7 +146,7 @@ impl World {
     }
 }
 
-pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics> {
+pub(crate) fn finish_edits(world: &mut Circuit) -> Result<EditReport, Diagnostics> {
     let level = world.dirty_level();
     if !world_mut_edits_pending(world) {
         return Ok(EditReport {
@@ -208,7 +208,7 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
     })
 }
 
-pub(crate) fn compact(world: &mut World) -> Result<Remap, Diagnostics> {
+pub(crate) fn compact(world: &mut Circuit) -> Result<Remap, Diagnostics> {
     world.ensure_not_editing()?;
     let mut netlist = world.netlist().clone();
     let remap = netlist.compact();
@@ -242,7 +242,7 @@ pub(crate) fn compact(world: &mut World) -> Result<Remap, Diagnostics> {
     Ok(remap)
 }
 
-fn world_mut_edits_pending(world: &World) -> bool {
+fn world_mut_edits_pending(world: &Circuit) -> bool {
     world.edits_pending_value()
 }
 

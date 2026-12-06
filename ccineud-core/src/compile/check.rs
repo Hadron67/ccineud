@@ -2,7 +2,7 @@
 //!
 //! The checks run on the compiled intermediate state, so they can reuse the
 //! declarations, the plans and the numbering instead of rebuilding temporary
-//! structures. `World::check` runs exactly the same pipeline and throws the
+//! structures. `Circuit::check` runs exactly the same pipeline and throws the
 //! product away.
 //!
 //! The check bodies are free functions taking `&mut Diagnostics` and the

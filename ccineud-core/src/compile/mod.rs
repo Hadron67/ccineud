@@ -328,7 +328,7 @@ pub struct Compiled {
 impl Compiled {
     /// A deterministic empty product: no nodes, elements, blocks or unknowns.
     ///
-    /// This is the product of the empty netlist. `World::new` uses it as an
+    /// This is the product of the empty netlist. `Circuit::new` uses it as an
     /// explicit fallback so the constructor has no panic path even if the
     /// empty-netlist pipeline ever regresses.
     pub fn empty(topo_epoch: u32, numbering_version: u32) -> Compiled {
@@ -381,7 +381,7 @@ impl Compiled {
     /// Tags the product with the numbering version of the state it pairs with.
     ///
     /// `compile` is a pure function of the netlist, so it cannot know the
-    /// state's version; the `World` stamps the product right after building.
+    /// state's version; the `Circuit` stamps the product right after building.
     #[must_use]
     pub fn with_numbering_version(mut self, version: u32) -> Compiled {
         self.numbering_version = version;
@@ -483,7 +483,7 @@ fn compile_inner(
 /// Structural check of a netlist without keeping the compiled product.
 ///
 /// Uses the empty initial-value plan; use [`check_with`] to run the same
-/// pipeline the `World` will run when loading with a real plan.
+/// pipeline the `Circuit` will run when loading with a real plan.
 pub fn check(netlist: &Netlist) -> Diagnostics {
     check_with(netlist, [false, false])
 }

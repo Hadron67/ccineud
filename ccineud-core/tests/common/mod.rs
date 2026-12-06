@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 #![allow(clippy::needless_range_loop)]
 
-use ccineud_core::api::{Channel, Config, ElementData, ElementId, NodeId, Waveform, World};
+use ccineud_core::api::{Channel, Config, ElementData, ElementId, NodeId, Waveform, Circuit};
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
 
@@ -40,30 +40,30 @@ pub fn config_at(step: f64, omega: f64) -> Config {
 }
 
 /// Loads a netlist into a fresh world.
-pub fn loaded(netlist: ccineud_core::api::Netlist, config: Config) -> World {
-    let mut world = World::new(config);
+pub fn loaded(netlist: ccineud_core::api::Netlist, config: Config) -> Circuit {
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("netlist loads");
     world
 }
 
 /// Netlist builder with convenience constructors for the built-in elements.
-pub struct Circuit {
+pub struct CircuitBuilder {
     /// The netlist under construction.
     pub netlist: ccineud_core::api::Netlist,
     /// Number of explicitly created nodes (their handles are `0..nodes`).
     pub nodes: u32,
 }
 
-impl Default for Circuit {
+impl Default for CircuitBuilder {
     fn default() -> Self {
-        Circuit::new()
+        CircuitBuilder::new()
     }
 }
 
-impl Circuit {
+impl CircuitBuilder {
     /// Empty circuit.
-    pub fn new() -> Circuit {
-        Circuit {
+    pub fn new() -> CircuitBuilder {
+        CircuitBuilder {
             netlist: ccineud_core::api::Netlist::new(),
             nodes: 0,
         }
@@ -213,7 +213,7 @@ impl Circuit {
 // ---------------------------------------------------------------------------
 
 /// DC node voltage.
-pub fn node_dc(world: &mut World, node: NodeId) -> f64 {
+pub fn node_dc(world: &mut Circuit, node: NodeId) -> f64 {
     let slot = world.layout().expect("layout").nodes[node.index as usize]
         .expect("node in layout")
         .voltage[Channel::Dc.index()];
@@ -229,7 +229,7 @@ pub fn node_dc(world: &mut World, node: NodeId) -> f64 {
 }
 
 /// AC node voltage envelope (relative to the reference frame).
-pub fn node_ac(world: &mut World, node: NodeId) -> Complex64 {
+pub fn node_ac(world: &mut Circuit, node: NodeId) -> Complex64 {
     let slot = world.layout().expect("layout").nodes[node.index as usize]
         .expect("node in layout")
         .voltage[Channel::Ac.index()];
@@ -245,13 +245,13 @@ pub fn node_ac(world: &mut World, node: NodeId) -> Complex64 {
 }
 
 /// One branch (group current) of an element on the DC channel.
-pub fn branch_dc(world: &mut World, element: ElementId, offset: usize) -> f64 {
+pub fn branch_dc(world: &mut Circuit, element: ElementId, offset: usize) -> f64 {
     let slot = branch_slot(world, element, Channel::Dc, offset);
     world.state_ref().x_dc.get(slot).copied().unwrap_or(0.0)
 }
 
 /// One branch (group current) of an element on the AC channel.
-pub fn branch_ac(world: &mut World, element: ElementId, offset: usize) -> Complex64 {
+pub fn branch_ac(world: &mut Circuit, element: ElementId, offset: usize) -> Complex64 {
     let slot = branch_slot(world, element, Channel::Ac, offset);
     world
         .state_ref()
@@ -261,7 +261,7 @@ pub fn branch_ac(world: &mut World, element: ElementId, offset: usize) -> Comple
         .unwrap_or(Complex64::ZERO)
 }
 
-fn branch_slot(world: &mut World, element: ElementId, channel: Channel, offset: usize) -> usize {
+fn branch_slot(world: &mut Circuit, element: ElementId, channel: Channel, offset: usize) -> usize {
     let range = world.layout().expect("layout").elements[element.index as usize]
         .as_ref()
         .expect("element in layout")
@@ -272,12 +272,12 @@ fn branch_slot(world: &mut World, element: ElementId, channel: Channel, offset: 
 }
 
 /// One declared output column of an element.
-pub fn column(world: &mut World, element: ElementId, offset: usize) -> f64 {
+pub fn column(world: &mut Circuit, element: ElementId, offset: usize) -> f64 {
     let slot = column_slot(world, element, offset);
     world.output_columns().expect("columns")[slot]
 }
 
-fn column_slot(world: &mut World, element: ElementId, offset: usize) -> usize {
+fn column_slot(world: &mut Circuit, element: ElementId, offset: usize) -> usize {
     let range = world.layout().expect("layout").elements[element.index as usize]
         .as_ref()
         .expect("element in layout")
@@ -288,7 +288,7 @@ fn column_slot(world: &mut World, element: ElementId, offset: usize) -> usize {
 }
 
 /// Generator columns: `(delta, omega, omega_e, p_e, q_e)`.
-pub fn generator_columns(world: &mut World, generator: ElementId) -> (f64, f64, f64, f64, f64) {
+pub fn generator_columns(world: &mut Circuit, generator: ElementId) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, generator, 0);
     let columns = world.output_columns().expect("columns");
     (
@@ -301,7 +301,7 @@ pub fn generator_columns(world: &mut World, generator: ElementId) -> (f64, f64, 
 }
 
 /// VSC columns: `(p, q, u_dc, i_dc, x_i)`.
-pub fn vsc_columns(world: &mut World, vsc: ElementId) -> (f64, f64, f64, f64, f64) {
+pub fn vsc_columns(world: &mut Circuit, vsc: ElementId) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, vsc, 0);
     let columns = world.output_columns().expect("columns");
     (
@@ -314,7 +314,7 @@ pub fn vsc_columns(world: &mut World, vsc: ElementId) -> (f64, f64, f64, f64, f6
 }
 
 /// LCC columns: `(alpha, gamma, u_d, i_d, p_ac, q_ac)`.
-pub fn lcc_columns(world: &mut World, lcc: ElementId) -> (f64, f64, f64, f64, f64, f64) {
+pub fn lcc_columns(world: &mut Circuit, lcc: ElementId) -> (f64, f64, f64, f64, f64, f64) {
     let slot = column_slot(world, lcc, 0);
     let columns = world.output_columns().expect("columns");
     (
@@ -328,7 +328,7 @@ pub fn lcc_columns(world: &mut World, lcc: ElementId) -> (f64, f64, f64, f64, f6
 }
 
 /// Samples the AC envelope of a waveform at the current state.
-pub fn envelope(world: &World, waveform: &Waveform) -> Complex64 {
+pub fn envelope(world: &Circuit, waveform: &Waveform) -> Complex64 {
     let state = world.state();
     waveform.ac_value(state.t, state.phi)
 }
@@ -361,7 +361,7 @@ pub fn assert_complex_close(actual: Complex64, expected: Complex64, tolerance: f
 
 /// Asserts that every run-state value is finite.
 #[track_caller]
-pub fn assert_finite(world: &mut World, label: &str) {
+pub fn assert_finite(world: &mut Circuit, label: &str) {
     let columns_ok = world
         .output_columns()
         .expect("columns")
@@ -626,12 +626,12 @@ impl Phasor {
 }
 
 /// Reads the AC envelope of a node as a phasor for the reference solver.
-pub fn ac_node_voltage(world: &mut World, node: NodeId) -> Complex64 {
+pub fn ac_node_voltage(world: &mut Circuit, node: NodeId) -> Complex64 {
     node_ac(world, node)
 }
 
 /// Phasor value of a DC-channel voltage (imaginary part is zero).
-pub fn dc_node_voltage(world: &mut World, node: NodeId) -> Complex64 {
+pub fn dc_node_voltage(world: &mut Circuit, node: NodeId) -> Complex64 {
     Complex64::new(node_dc(world, node), 0.0)
 }
 

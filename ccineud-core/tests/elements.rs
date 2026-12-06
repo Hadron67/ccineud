@@ -10,13 +10,13 @@ mod common;
 
 use ccineud_core::api::{
     Code, ElementData, Generator, InitTarget, InitialPlan, InitialValue, Lcc, Segment, Vsc,
-    Waveform, World,
+    Waveform, Circuit,
 };
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
 use common::{
     assert_close, assert_complex_close, assert_finite, branch_ac, branch_dc, column, config_at,
-    cplx, generator_columns, lcc_columns, loaded, node_ac, node_dc, vsc_columns, Circuit, Phasor,
+    cplx, generator_columns, lcc_columns, loaded, node_ac, node_dc, vsc_columns, CircuitBuilder, Phasor,
     OMEGA_50, TAU,
 };
 
@@ -30,7 +30,7 @@ fn matrices(rows: &[&[f64]]) -> Mat {
 
 #[test]
 fn resistor_dc_divider_and_current_sign() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let b = circuit.node();
@@ -46,7 +46,7 @@ fn resistor_dc_divider_and_current_sign() {
 
 #[test]
 fn current_source_injects_positive() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let source = circuit.current_source_dc(1.0, a, g);
@@ -62,7 +62,7 @@ fn current_source_injects_positive() {
 #[test]
 fn capacitor_matches_a_dense_phasor_reference() {
     let omega = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let b = circuit.node();
@@ -108,7 +108,7 @@ fn capacitor_matches_a_dense_phasor_reference() {
 
 #[test]
 fn capacitor_discharge_loses_energy_monotonically() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let capacitor = circuit.capacitor(1.0, a, g);
@@ -141,7 +141,7 @@ fn capacitor_discharge_loses_energy_monotonically() {
 fn resistor_network_follows_its_matrix() {
     let omega = OMEGA_50;
     let r = matrices(&[&[1.0, 0.5], &[0.5, 2.0]]);
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus1 = circuit.node();
     let bus2 = circuit.node();
@@ -201,7 +201,7 @@ fn resistor_network_follows_its_matrix() {
 fn capacitor_network_follows_its_matrix() {
     let omega = OMEGA_50;
     let c = matrices(&[&[1.0e-4, 0.2e-4], &[0.2e-4, 2.0e-4]]);
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus1 = circuit.node();
     let bus2 = circuit.node();
@@ -251,7 +251,7 @@ fn capacitor_network_follows_its_matrix() {
 
 #[test]
 fn one_port_rl_matches_the_closed_form_step_response() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let b = circuit.node();
@@ -272,7 +272,7 @@ fn one_port_rl_matches_the_closed_form_step_response() {
 fn one_port_rl_matches_a_dense_phasor_reference() {
     let omega = OMEGA_50;
     let l = 10.0 / omega; // reactance 10 ohm
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let b = circuit.node();
@@ -317,7 +317,7 @@ fn two_winding_transformer_steps_the_voltage_up() {
     let omega = OMEGA_50;
     let n1 = 10.0;
     let n2 = 1.0;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let primary = circuit.node();
     let secondary = circuit.node();
@@ -400,7 +400,7 @@ fn two_winding_transformer_steps_the_voltage_up() {
 #[test]
 fn mutual_flux_column_reports_the_transformer_state() {
     let omega = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let drive = circuit.node();
     let primary = circuit.node();
@@ -442,7 +442,7 @@ fn mutual_flux_column_reports_the_transformer_state() {
 
 #[test]
 fn zero_inductance_mutual_network_is_a_resistor() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let b = circuit.node();
@@ -464,7 +464,7 @@ fn zero_inductance_mutual_network_is_a_resistor() {
 /// A DC current trapped in a one-port inductor decays with `L/R`.
 #[test]
 fn dc_current_in_an_inductor_decays_with_l_over_r() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let inductor = circuit.inductor(0.0, 0.1, a, g);
@@ -504,7 +504,7 @@ fn dc_current_in_an_inductor_decays_with_l_over_r() {
 
 #[test]
 fn voltage_source_uses_both_channels() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let source = circuit.element(ElementData::voltage_source(
@@ -528,7 +528,7 @@ fn voltage_source_uses_both_channels() {
 #[test]
 fn sine_on_the_ac_channel_uses_the_reference_phase() {
     let omega = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let source = circuit.element(ElementData::voltage_source(
@@ -552,7 +552,7 @@ fn sine_on_the_ac_channel_uses_the_reference_phase() {
         "constant envelope",
     );
     // A different absolute frequency rotates in the reference frame.
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let source = circuit.element(ElementData::voltage_source(
@@ -577,7 +577,7 @@ fn sine_on_the_ac_channel_uses_the_reference_phase() {
 
 #[test]
 fn sine_on_the_dc_channel_is_a_real_sine() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let source = circuit.element(ElementData::voltage_source(
@@ -601,7 +601,7 @@ fn sine_on_the_dc_channel_is_a_real_sine() {
 
 #[test]
 fn step_and_pwl_waveforms_are_sampled_at_the_step_end() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let source = circuit.element(ElementData::voltage_source(
@@ -623,7 +623,7 @@ fn step_and_pwl_waveforms_are_sampled_at_the_step_end() {
     world.step().expect("step");
     assert_close(node_dc(&mut world, a), 2.0, 1e-12, "at the step");
 
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let source = circuit.element(ElementData::voltage_source(
@@ -642,7 +642,7 @@ fn step_and_pwl_waveforms_are_sampled_at_the_step_end() {
 
 #[test]
 fn complex_waveform_is_rejected_on_the_dc_channel() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let a = circuit.node();
     let real = Box::new(Waveform::Const(1.0));
@@ -654,7 +654,7 @@ fn complex_waveform_is_rejected_on_the_dc_channel() {
     circuit.connect(source, 0, a);
     circuit.connect(source, 1, g);
     circuit.resistor(1.0, a, g);
-    let diagnostics = World::check(&circuit.netlist);
+    let diagnostics = Circuit::check(&circuit.netlist);
     assert!(diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code == Code::ComplexWaveformOnDc));
@@ -664,9 +664,9 @@ fn complex_waveform_is_rejected_on_the_dc_channel() {
 // Generator
 // ---------------------------------------------------------------------------
 
-fn three_phase_generator() -> (Circuit, ccineud_core::api::ElementId, [ccineud_core::api::NodeId; 3])
+fn three_phase_generator() -> (CircuitBuilder, ccineud_core::api::ElementId, [ccineud_core::api::NodeId; 3])
 {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let mut buses = [g; 3];
     let generator = circuit.element(ElementData::generator(Generator::new(
@@ -718,7 +718,7 @@ fn three_phase_generator_is_balanced() {
 
 #[test]
 fn two_zero_impedance_generators_on_one_bus_are_rejected() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus = circuit.node();
     for _ in 0..2 {
@@ -728,7 +728,7 @@ fn two_zero_impedance_generators_on_one_bus_are_rejected() {
         circuit.connect(generator, 0, bus);
         circuit.connect(generator, 1, g);
     }
-    let diagnostics = World::check(&circuit.netlist);
+    let diagnostics = Circuit::check(&circuit.netlist);
     assert!(diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code == Code::IdealVoltageSourceLoop));
@@ -738,7 +738,7 @@ fn two_zero_impedance_generators_on_one_bus_are_rejected() {
 /// a trapped current decays through the stator resistance and reactance.
 #[test]
 fn generator_core_is_a_short_on_the_dc_channel() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let internal = circuit.node();
     let mid = circuit.node();
@@ -776,7 +776,7 @@ fn generator_core_is_a_short_on_the_dc_channel() {
 /// nodes are numbered and the machine still runs.
 #[test]
 fn generator_with_an_unconnected_phase_runs() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus_a = circuit.node();
     let bus_b = circuit.node();
@@ -791,7 +791,7 @@ fn generator_with_an_unconnected_phase_runs() {
     circuit.resistor(10.0, bus_a, g);
     circuit.resistor(10.0, bus_b, g);
 
-    let diagnostics = World::check(&circuit.netlist);
+    let diagnostics = Circuit::check(&circuit.netlist);
     assert!(
         diagnostics.is_empty(),
         "an unconnected phase is legal: {diagnostics:?}"
@@ -833,7 +833,7 @@ fn generator_with_an_unconnected_phase_runs() {
 
 #[test]
 fn vsc_holds_its_dc_voltage_reference() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let ac_bus = circuit.node();
     let dc_bus = circuit.node();
@@ -917,7 +917,7 @@ fn vsc_holds_its_dc_voltage_reference() {
 /// (`P < 0`, inverter operation).
 #[test]
 fn vsc_inverter_delivers_power_from_dc_to_ac() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let ac_bus = circuit.node();
     let dc_bus = circuit.node();
@@ -981,7 +981,7 @@ fn vsc_inverter_delivers_power_from_dc_to_ac() {
 /// what it delivers to the DC load.
 #[test]
 fn vsc_power_balance_includes_losses() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let ac_bus = circuit.node();
     let dc_bus = circuit.node();
@@ -1035,7 +1035,7 @@ fn vsc_power_balance_includes_losses() {
 /// DC side is numbered, carries KCL rows and regulates its bus.
 #[test]
 fn vsc_with_an_isolated_dc_side_holds_the_dc_bus() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g_ac = circuit.ground();
     let ac_bus = circuit.node();
     let g_dc = circuit.ground();
@@ -1065,7 +1065,7 @@ fn vsc_with_an_isolated_dc_side_holds_the_dc_bus() {
     circuit.capacitor(0.01, dc_bus, g_dc);
     let load = circuit.resistor(1000.0, dc_bus, g_dc);
 
-    let diagnostics = World::check(&circuit.netlist);
+    let diagnostics = Circuit::check(&circuit.netlist);
     assert!(
         diagnostics.is_empty(),
         "an isolated DC side is legal: {diagnostics:?}"
@@ -1095,7 +1095,7 @@ fn vsc_with_an_isolated_dc_side_holds_the_dc_bus() {
 
 #[test]
 fn lcc_rectifier_regulates_the_dc_current() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let ac_bus = circuit.node();
     let dc_bus = circuit.node();
@@ -1151,7 +1151,7 @@ fn lcc_rectifier_regulates_the_dc_current() {
 /// still regulates.
 #[test]
 fn lcc_with_an_isolated_dc_side_regulates_the_dc_current() {
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g_ac = circuit.ground();
     let ac_bus = circuit.node();
     let g_dc = circuit.ground();
@@ -1182,7 +1182,7 @@ fn lcc_with_an_isolated_dc_side_regulates_the_dc_current() {
     circuit.connect(lcc, 3, g_dc);
     let load = circuit.resistor(500.0, dc_bus, g_dc);
 
-    let diagnostics = World::check(&circuit.netlist);
+    let diagnostics = Circuit::check(&circuit.netlist);
     assert!(
         diagnostics.is_empty(),
         "an isolated DC side is legal: {diagnostics:?}"

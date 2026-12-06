@@ -9,10 +9,10 @@
 //! cargo test -p ccineud-core --release --test regression -- --ignored --nocapture
 //! ```
 
-use ccineud_core::api::{Config, ElementData, Generator, HMode, Netlist, NodeId, Waveform, World};
+use ccineud_core::api::{Config, ElementData, Generator, HMode, Netlist, NodeId, Waveform, Circuit};
 use ccineud_core::linalg::{DenseLu, Mat};
 
-fn node_dc(world: &World, node: NodeId) -> f64 {
+fn node_dc(world: &Circuit, node: NodeId) -> f64 {
     let layout = world.layout().expect("layout");
     let slot = layout.nodes[node.index as usize]
         .expect("node in layout")
@@ -110,7 +110,7 @@ fn resistor_grid_matches_dense_nodal_reference() {
         omega_ref: 0.0,
         ..Config::default()
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world.advance_for(1.0).expect("advances");
     let expected = dense_reference(nb);
@@ -147,7 +147,7 @@ fn zero_impedance_branch_is_solved() {
     netlist.connect(load, 0, b).unwrap();
     netlist.connect(load, 1, g).unwrap();
 
-    let mut world = World::new(Config {
+    let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         omega_ref: 0.0,
@@ -168,7 +168,7 @@ fn zero_impedance_branch_is_solved() {
 fn medium_uniform_grid_is_solvable() {
     let nb = 24;
     let (netlist, nodes) = grid(nb);
-    let mut world = World::new(Config {
+    let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         omega_ref: 0.0,
@@ -237,7 +237,7 @@ fn random_resistor_grid_is_solvable() {
     netlist.connect(source, 0, nodes[0]).unwrap();
     netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
 
-    let mut world = World::new(Config {
+    let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         omega_ref: 0.0,
@@ -314,7 +314,7 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
         netlist.connect(load, 1, g).unwrap();
     }
 
-    let mut world = World::new(Config {
+    let mut world = Circuit::new(Config {
         step_levels: vec![1.0e-3],
         omega_update_interval: 1.0e9,
         omega_ref: 0.0,
@@ -331,7 +331,7 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
 /// only replaces the second triangular solve with `x = x0 + H z`.
 #[test]
 fn full_h_mode_matches_the_second_solve() {
-    fn build(mode: HMode) -> World {
+    fn build(mode: HMode) -> Circuit {
         let mut netlist = Netlist::new();
         let g = netlist.add_node();
         netlist.set_preferred_reference(g, true).expect("reference");
@@ -344,7 +344,7 @@ fn full_h_mode_matches_the_second_solve() {
         let load = netlist.add_element(ElementData::resistor(1.0));
         netlist.connect(load, 0, a).unwrap();
         netlist.connect(load, 1, g).unwrap();
-        let mut world = World::new(Config {
+        let mut world = Circuit::new(Config {
             step_levels: vec![0.01],
             omega_update_interval: 1.0e9,
             omega_ref: 1.0,
@@ -394,7 +394,7 @@ fn grid_scale_smoke() {
     let built = start.elapsed();
     // Keep the frequency-update boundary out of the measured interval, so the
     // step size stays at one level and the numeric factorisation is reused.
-    let mut world = World::new(Config {
+    let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         omega_ref: 0.0,
@@ -471,7 +471,7 @@ fn grid_profile() {
     }
     println!("one solve {:?}", start.elapsed() / 10);
 
-    let mut world = World::new(Config {
+    let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         omega_ref: 0.0,

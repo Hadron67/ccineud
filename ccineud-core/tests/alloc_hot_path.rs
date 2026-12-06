@@ -4,7 +4,7 @@
 //! sized from the compiled product and reused, so a step produces no temporary
 //! containers. This test warms the world up (the first step builds `Numeric`
 //! and grows every scratch buffer), then counts the allocations of a plain
-//! `World::advance` over a span of constant step size and asserts zero.
+//! `Circuit::advance` over a span of constant step size and asserts zero.
 //!
 //! The measured span uses an exactly representable step so that `t` stays a
 //! multiple of the ladder level; otherwise float rounding changes `dt` and the
@@ -54,8 +54,8 @@ fn counted() -> usize {
 
 /// A converter station on a stiff AC grid with a pre-charged DC bus: the
 /// interface Newton of this circuit runs several iterations per step.
-fn vsc_world() -> ccineud_core::api::World {
-    let mut circuit = common::Circuit::new();
+fn vsc_world() -> ccineud_core::api::Circuit {
+    let mut circuit = common::CircuitBuilder::new();
     let g = circuit.ground();
     let ac_bus = circuit.node();
     let dc_bus = circuit.node();

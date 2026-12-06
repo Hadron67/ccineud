@@ -9,7 +9,7 @@ use ccineud_core::api::{
 use ccineud_core::field::Complex64;
 use common::{
     assert_close, assert_complex_close, assert_finite, branch_ac, config_at, generator_columns,
-    lcc_columns, loaded, node_ac, Circuit, Phasor, OMEGA_50,
+    lcc_columns, loaded, node_ac, CircuitBuilder, Phasor, OMEGA_50,
 };
 
 /// Single-phase transmission chain:
@@ -18,7 +18,7 @@ use common::{
 #[test]
 fn single_phase_transformer_line_chain_matches_a_phasor_reference() {
     let omega = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let internal = circuit.node();
     let mid = circuit.node();
@@ -155,7 +155,7 @@ fn single_phase_transformer_line_chain_matches_a_phasor_reference() {
 #[test]
 fn lcc_inverter_feeds_the_ac_grid_from_a_dc_source() {
     let omega = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let ac_bus = circuit.node();
     let dc_bus = circuit.node();
@@ -235,7 +235,7 @@ fn lcc_inverter_feeds_the_ac_grid_from_a_dc_source() {
 #[test]
 fn opening_a_tie_line_splits_the_islands() {
     let rated = OMEGA_50;
-    let mut circuit = Circuit::new();
+    let mut circuit = CircuitBuilder::new();
     let g1 = circuit.ground();
     let g2 = circuit.ground();
     let bus1 = circuit.node();

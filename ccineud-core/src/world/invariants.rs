@@ -5,7 +5,7 @@
 //! rebuild scope, state carry-over and the no-panic guarantee for odd but legal
 //! netlists.
 
-use super::{Config, Diagnostics, DirtyLevel, World};
+use super::{Config, Diagnostics, DirtyLevel, Circuit};
 use crate::compile::compile;
 use crate::config::InitialPlan;
 use crate::diag::Code;
@@ -248,7 +248,7 @@ fn pure_ac_circuit_skips_the_dc_block() {
     let mut config = test_config();
     config.omega_ref = OMEGA_50;
     config.init = InitialPlan::default();
-    let mut world = World::new(config.clone());
+    let mut world = Circuit::new(config.clone());
     let info = world.load(netlist.clone()).expect("loads");
     assert_eq!(info.blocks, 1, "only the AC block is live");
     assert_eq!(info.skipped_blocks, 1);
@@ -261,7 +261,7 @@ fn pure_ac_circuit_skips_the_dc_block() {
         channels: [true, false],
         values: Vec::new(),
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     let info = world.load(netlist).expect("loads");
     assert_eq!(info.blocks, 2, "the DC block is now part of the problem");
     assert_eq!(info.skipped_blocks, 0);
@@ -286,7 +286,7 @@ fn omega_update_rebuilds_only_the_ac_block() {
             value: OMEGA_50,
         }],
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world.advance_for(0.01).expect("reach the boundary");
     let numeric = world.numeric.as_ref().expect("numeric");
@@ -343,7 +343,7 @@ fn the_frequency_update_records_the_ac_blocks() {
             value: OMEGA_50,
         }],
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world.advance_for(2e-3).expect("lets the envelope turn");
     let mut warnings = Diagnostics::new();
@@ -419,7 +419,7 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
             value: omega,
         }],
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world.advance_for(0.01).expect("advance");
 
@@ -483,7 +483,7 @@ fn an_unwired_terminal_group_stays_in_its_element_cluster() {
     netlist.connect(load2, 0, bus2).unwrap();
     netlist.connect(load2, 1, g).unwrap();
 
-    assert!(World::check(&netlist).is_empty(), "the netlist is legal");
+    assert!(Circuit::check(&netlist).is_empty(), "the netlist is legal");
     let mut config = test_config();
     config.init = InitialPlan {
         channels: [false, false],
@@ -495,7 +495,7 @@ fn an_unwired_terminal_group_stays_in_its_element_cluster() {
             value: OMEGA_50,
         }],
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world.advance(1e-3).expect("advances");
     let state = world.state_ref();
@@ -517,7 +517,7 @@ fn generator_torque_limiter_is_reported() {
     let load = netlist.add_element(ElementData::resistor(1.0));
     netlist.connect(load, 0, bus).unwrap();
     netlist.connect(load, 1, g).unwrap();
-    let mut world = World::new(test_config());
+    let mut world = Circuit::new(test_config());
     world.load(netlist).expect("loads");
     world.step().expect("step");
     assert!(world
@@ -691,10 +691,10 @@ fn group_currents_are_carried_over_by_terminal() {
             },
         ],
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
 
-    let slot_of = |world: &World, terminal: u32| -> usize {
+    let slot_of = |world: &Circuit, terminal: u32| -> usize {
         let compiled = world.compiled_ref().element(element).expect("element");
         let slots = compiled.slots.per_channel[Channel::Dc.index()]
             .as_ref()
@@ -836,7 +836,7 @@ impl ElementOp for BrokenInterface {
     }
 }
 
-fn broken_interface_world(broken: BrokenEvaluation) -> World {
+fn broken_interface_world(broken: BrokenEvaluation) -> Circuit {
     let mut netlist = Netlist::new();
     let g = reference(&mut netlist);
     let a = netlist.add_node();
@@ -848,7 +848,7 @@ fn broken_interface_world(broken: BrokenEvaluation) -> World {
         channels: [true, false],
         values: Vec::new(),
     };
-    let mut world = World::new(config);
+    let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world
 }
@@ -965,7 +965,7 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
     netlist.connect(ElementId::new(1), 0, a).unwrap();
     netlist.connect(ElementId::new(1), 1, g).unwrap();
 
-    let mut world = World::new(test_config());
+    let mut world = Circuit::new(test_config());
     world.load(netlist).expect("loads");
     assert_eq!(world.compiled_ref().layout.n_u, 0, "no interface unknowns");
     assert_eq!(

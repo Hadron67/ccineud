@@ -2,7 +2,7 @@
 //!
 //! `State` is the simulation progress: the two channel solutions, the
 //! interface vectors, the clock, the reference phase/frequency, the run
-//! schedule and the current output columns. It is the only part of a `World`
+//! schedule and the current output columns. It is the only part of a `Circuit`
 //! that cannot be rebuilt from the netlist and the configuration.
 
 use crate::compile::Compiled;
@@ -128,7 +128,7 @@ impl State {
 
     /// Creates an all-default state without applying the initial-value plan.
     ///
-    /// Used by `World::new` (an empty netlist cannot satisfy a user plan) and
+    /// Used by `Circuit::new` (an empty netlist cannot satisfy a user plan) and
     /// by structural state carry-over, which must not replay the plan.
     pub fn blank(compiled: &Compiled, config: &Config, numbering_version: u32) -> State {
         let mut state = State {
