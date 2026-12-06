@@ -1,20 +1,17 @@
 //! `World`: the composition root.
 //!
-//! It owns the netlist, the configuration, the event table and the three
-//! products (`Compiled`, `Numeric`, `State`), and exposes the lifecycle,
-//! editing, advancing and snapshot entry points. Rebuild and invalidation
-//! decisions are made automatically from the accumulated per-block
-//! [`DirtyLevel`] record; the caller never declares them.
+//! It owns the netlist, the configuration and the three products (`Compiled`,
+//! `Numeric`, `State`), and exposes the lifecycle, editing and advancing entry
+//! points. Rebuild and invalidation decisions are made automatically from the
+//! accumulated per-block [`DirtyLevel`] record; the caller never declares them.
 
 pub mod advance;
-pub mod archive;
 mod dirty;
 pub mod edit;
 #[cfg(test)]
 mod invariants;
 
-pub use advance::{Event, StepReport};
-pub use archive::StateBlob;
+pub use advance::StepReport;
 pub use edit::EditReport;
 
 use self::dirty::Dirty;
@@ -24,10 +21,9 @@ use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::ids::{ElementId, NodeId};
 use crate::model::{ElementData, Netlist};
 use crate::run::{RunWorkspace, State};
-use crate::snapshot::Snapshot;
 use crate::solve::{BuildCtx, Numeric};
 
-/// Failure level accumulated by edits, events and the frequency update,
+/// Failure level accumulated by edits and the frequency update,
 /// ordered so that `max` is the join.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum DirtyLevel {
@@ -110,21 +106,15 @@ pub struct ModelInfo {
 pub struct World {
     netlist: Netlist,
     config: Config,
-    events: Vec<Event>,
     topo_epoch: u32,
     numbering_version: u32,
-    /// Invalidation accumulated by edits, events and the frequency update.
+    /// Invalidation accumulated by edits and the frequency update.
     dirty: Dirty,
     edits_pending: bool,
     compiled: Compiled,
     numeric: Option<Numeric>,
     state: State,
     workspace: RunWorkspace,
-    snapshot: Snapshot,
-    snapshot_dirty: bool,
-    next_omega_update: f64,
-    implicit_until: f64,
-    pending_warnings: Diagnostics,
 }
 
 impl World {
@@ -149,21 +139,15 @@ impl World {
         let state = State::blank(&compiled, &config, 0);
         World {
             netlist,
-            events: Vec::new(),
             topo_epoch: 0,
             numbering_version: 0,
             dirty: Dirty::default(),
             edits_pending: false,
             workspace: RunWorkspace::new(&compiled),
-            snapshot: Snapshot::new(&compiled),
-            snapshot_dirty: true,
-            next_omega_update: config.omega_update_interval,
-            implicit_until: 0.0,
             numeric: None,
             state,
             compiled,
             config,
-            pending_warnings: Vec::new(),
         }
     }
 
@@ -193,15 +177,13 @@ impl World {
     /// `step_levels` fixes the current `State.dt`, `omega_ref` is the initial
     /// reference frequency and `init` participates in the compiled block-skip
     /// decision. When one of them differs this returns `ConfigImmutable` and
-    /// leaves the world untouched; so does an invalid configuration or a
-    /// shrinking `event_capacity` below the current event count.
+    /// leaves the world untouched; so does an invalid configuration.
     ///
     /// Runtime fields are `atol`, `rtol`, `max_iter`, `max_attempts`,
-    /// `implicit_euler_window`, `omega_update_interval`, `h_mode` and a
-    /// non-shrinking `event_capacity`. Changing `h_mode` marks every block
-    /// numeric-stale so the next `ensure_numeric` rebuilds the sensitivity
-    /// storage; changing `omega_update_interval` re-arms the next frequency
-    /// update at `t + interval`.
+    /// `omega_update_interval` and `h_mode`. Changing `h_mode` marks every
+    /// block numeric-stale so the next `ensure_numeric` rebuilds the
+    /// sensitivity storage; changing `omega_update_interval` re-arms the next
+    /// frequency update at `t + interval`.
     pub fn set_config(&mut self, config: Config) -> Result<(), Diagnostics> {
         self.ensure_not_editing()?;
         let config_diagnostics = config.validate();
@@ -224,17 +206,11 @@ impl World {
         if config.init != self.config.init {
             return Err(immutable("init"));
         }
-        if config.event_capacity < self.events.len() {
-            return Err(vec![Diagnostic::error(Code::EventTableInvalid)
-                .with_message(
-                    "event capacity is smaller than the current event table",
-                )]);
-        }
         if config.h_mode != self.config.h_mode {
             self.mark_all_numeric_dirty();
         }
         if config.omega_update_interval != self.config.omega_update_interval {
-            self.next_omega_update = self.state.t + config.omega_update_interval;
+            self.state.next_omega_update = self.state.t + config.omega_update_interval;
         }
         self.config = config;
         Ok(())
@@ -271,20 +247,14 @@ impl World {
             skipped_blocks: compiled.skipped_blocks,
         };
         self.netlist = netlist;
-        self.events.clear();
         self.topo_epoch = self.topo_epoch.wrapping_add(1);
         self.numbering_version = version;
         self.dirty.clear();
         self.edits_pending = false;
         self.workspace = RunWorkspace::new(&compiled);
-        self.snapshot = Snapshot::new(&compiled);
-        self.snapshot_dirty = true;
         self.numeric = None;
         self.state = state;
         self.compiled = compiled;
-        self.implicit_until = self.state.t;
-        self.next_omega_update = self.state.t + self.config.omega_update_interval;
-        self.pending_warnings.clear();
         Ok(info)
     }
 
@@ -298,7 +268,7 @@ impl World {
         edit::compact(self)
     }
 
-    /// Resets the simulation state and the event table.
+    /// Resets the simulation state.
     ///
     /// The initial-value plan is validated *before* anything is applied, so an
     /// invalid plan leaves the world untouched. Returns `EditsPending` while
@@ -320,14 +290,8 @@ impl World {
         self.state = state;
         self.numbering_version = version;
         self.compiled.numbering_version = version;
-        self.events.clear();
-        self.state.event_cursor = 0;
         self.numeric = None;
         self.dirty.clear();
-        self.snapshot_dirty = true;
-        self.implicit_until = self.state.t;
-        self.next_omega_update = self.state.t + self.config.omega_update_interval;
-        self.pending_warnings.clear();
         Ok(())
     }
 
@@ -337,18 +301,62 @@ impl World {
         Ok(&self.compiled.layout)
     }
 
-    /// Current snapshot.
-    pub fn snapshot(&mut self) -> Result<&Snapshot, Diagnostics> {
+    /// Read-only run state.
+    ///
+    /// The output columns in [`State::columns`] may be stale after an edit;
+    /// call [`World::output_columns`] to refresh them.
+    pub fn state_ref(&self) -> &State {
+        &self.state
+    }
+
+    /// Refreshes and returns the declared element output columns.
+    pub fn output_columns(&mut self) -> Result<&[f64], Diagnostics> {
         self.ensure_not_editing()?;
-        if self.snapshot_dirty || self.state.columns_dirty {
-            if self.state.columns_dirty {
-                self.refresh_columns();
-            }
-            self.snapshot
-                .refresh(&self.compiled, &self.state, &self.pending_warnings);
-            self.snapshot_dirty = false;
+        if self.state.columns_dirty {
+            self.refresh_columns();
         }
-        Ok(&self.snapshot)
+        Ok(&self.state.columns)
+    }
+
+    /// Installs a decoded run state into this world.
+    ///
+    /// The caller is responsible for loading the matching netlist and
+    /// configuration first; this method only enforces the layout invariants and
+    /// keeps the world transactional on failure. The decoded state's
+    /// `numbering_version` is replaced with the current one and its output
+    /// columns are marked stale.
+    pub fn set_state(&mut self, state: State) -> Result<(), Diagnostics> {
+        self.ensure_not_editing()?;
+        let compiled = &self.compiled;
+        if state.x_dc.len() != compiled.x_len(crate::model::Channel::Dc) as usize
+            || state.x_ac.len() != compiled.x_len(crate::model::Channel::Ac) as usize
+            || state.u.len() != compiled.layout.n_u as usize
+            || state.u_prev.len() != compiled.layout.n_u as usize
+            || state.z.len() != compiled.n_z as usize
+            || state.y.len() != compiled.layout.n_y as usize
+            || state.y_prev.len() != compiled.layout.n_y as usize
+            || state.columns.len() != compiled.layout.n_columns as usize
+        {
+            return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
+                .with_message("state does not match the compiled layout")]);
+        }
+        if !state.t.is_finite()
+            || !state.phi.is_finite()
+            || !state.omega.is_finite()
+            || !state.dt.is_finite()
+            || !state.next_omega_update.is_finite()
+            || !state.implicit_until.is_finite()
+        {
+            return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
+                .with_message("state values are not finite")]);
+        }
+        let mut state = state;
+        state.numbering_version = self.numbering_version;
+        state.columns_dirty = true;
+        self.state = state;
+        self.numeric = None;
+        self.dirty.clear();
+        Ok(())
     }
 
     /// State summary.
@@ -369,7 +377,7 @@ impl World {
         }
     }
 
-    /// Rebuilds the snapshot columns from the current state.
+    /// Rebuilds the output columns from the current state.
     fn refresh_columns(&mut self) {
         crate::interface::gather_measurements(
             &self.compiled,
@@ -451,7 +459,6 @@ impl World {
     ///
     /// The level is recorded even when a block is skipped: the report still
     /// describes the edit, while `ensure_numeric` rebuilds only live blocks.
-    /// Also used for events, which invalidate without arming the edit gate.
     fn mark_element_dirty(&mut self, element: ElementId, level: DirtyLevel) {
         let Some(cluster) = self
             .compiled
@@ -494,10 +501,6 @@ impl World {
 
     pub(crate) fn config_ref(&self) -> &Config {
         &self.config
-    }
-
-    pub(crate) fn state_ref(&self) -> &State {
-        &self.state
     }
 
     pub(crate) fn state_mut(&mut self) -> &mut State {
@@ -544,7 +547,7 @@ impl World {
             self.dirty.clear();
             return Ok(());
         }
-        // Edits are gated and structural events recompile before returning, so
+        // Edits are gated and structural edits recompile before returning, so
         // a structural invalidation must never reach this point.
         debug_assert!(
             !self.dirty.is_structure(),
@@ -587,64 +590,18 @@ impl World {
         self.dirty.clear_rhs();
     }
 
-    pub(crate) fn events_ref(&self) -> &[Event] {
-        &self.events
-    }
-
-    pub(crate) fn events_mut(&mut self) -> &mut Vec<Event> {
-        &mut self.events
-    }
-
-    pub(crate) fn event_cursor(&self) -> usize {
-        self.state.event_cursor
-    }
-
-    pub(crate) fn set_event_cursor(&mut self, cursor: usize) {
-        self.state.event_cursor = cursor;
-    }
-
-    pub(crate) fn implicit_until(&self) -> f64 {
-        self.implicit_until
-    }
-
-    pub(crate) fn set_implicit_until(&mut self, until: f64) {
-        self.implicit_until = until;
-    }
-
-    pub(crate) fn next_omega_update(&self) -> f64 {
-        self.next_omega_update
-    }
-
-    pub(crate) fn set_next_omega_update(&mut self, next: f64) {
-        self.next_omega_update = next;
-    }
-
-    pub(crate) fn take_pending_warnings(&mut self) -> Diagnostics {
-        core::mem::take(&mut self.pending_warnings)
-    }
-
-    pub(crate) fn push_warning(&mut self, warning: Diagnostic) {
-        self.pending_warnings.push(warning);
-    }
-
-    pub(crate) fn set_snapshot_dirty(&mut self) {
-        self.snapshot_dirty = true;
-    }
-
-    /// Marks both the snapshot view and its element-column buffer stale.
+    /// Marks the element-column buffer stale.
     ///
     /// Edits can change parameters that `outputs` reads (for example a
     /// converter's reactive set point), so a commit outside a step must
-    /// recompute the columns, not only re-copy them.
-    pub(crate) fn mark_snapshot_stale(&mut self) {
-        self.snapshot_dirty = true;
+    /// recompute the columns.
+    pub(crate) fn mark_outputs_stale(&mut self) {
         self.state.columns_dirty = true;
     }
 
     pub(crate) fn resize_products(&mut self) {
         self.workspace = RunWorkspace::new(&self.compiled);
-        self.snapshot = Snapshot::new(&self.compiled);
-        self.snapshot_dirty = true;
+        self.state.columns_dirty = true;
         self.numeric = None;
         self.dirty.clear();
     }
@@ -728,6 +685,7 @@ mod tests {
     use crate::linalg::Mat;
     use crate::model::{ElementData, Generator, Waveform};
     use crate::scheme::Scheme;
+    use ccineud_util::io::{Decode, Encode};
 
     fn test_config() -> Config {
         Config {
@@ -778,13 +736,17 @@ mod tests {
     }
 
     fn node_value(world: &mut World, node: NodeId) -> f64 {
-        let layout = world.layout().expect("layout");
-        let index = layout.nodes[node.index as usize].expect("node").snapshot as usize;
-        world.snapshot().expect("snapshot").nodes_dc[index]
+        let slot = world.layout().expect("layout").nodes[node.index as usize]
+            .expect("node")
+            .voltage[crate::model::Channel::Dc.index()];
+        match slot {
+            Some(slot) => world.state_ref().x_dc[slot as usize],
+            None => 0.0,
+        }
     }
 
     #[test]
-    fn load_advance_and_snapshot() {
+    fn load_advance_and_read_state() {
         let mut world = World::new(rc_config());
         let info = world.load(rc_netlist()).expect("loads");
         assert_eq!(info.topo_epoch, 1);
@@ -815,7 +777,7 @@ mod tests {
             .set_config(config.clone())
             .expect("runtime knobs change");
         assert_eq!(world.config(), &config);
-        assert_eq!(world.next_omega_update(), world.state().t + 0.05);
+        assert_eq!(world.state_ref().next_omega_update, world.state().t + 0.05);
 
         // Construction-time fields are rejected without touching the world.
         let mut bad = config.clone();
@@ -977,50 +939,6 @@ mod tests {
     }
 
     #[test]
-    fn events_replace_an_element_at_the_boundary() {
-        let mut world = World::new(rc_config());
-        world.load(rc_netlist()).unwrap();
-        let source = crate::ids::ElementId::new(0);
-        world
-            .set_events(vec![Event {
-                time: 0.05,
-                element: source,
-                data: ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
-            }])
-            .unwrap();
-        assert_eq!(world.next_event_time(), Some(0.05));
-        let report = world.advance_for(0.1).expect("advance");
-        assert_eq!(report.events_applied, 1);
-        assert!((world.state().t - 0.1).abs() < 1e-12);
-        // The DC voltage source pins node `a` to 1 V after the event.
-        let layout = world.layout().unwrap();
-        let a_slot = layout.nodes[1].unwrap().snapshot as usize;
-        let value = world.snapshot().unwrap().nodes_dc[a_slot];
-        assert!((value - 1.0).abs() < 1e-10);
-
-        // Invalid tables are rejected.
-        let mut world = World::new(test_config());
-        world.load(rc_netlist()).unwrap();
-        let error = world
-            .set_events(vec![
-                Event {
-                    time: 0.2,
-                    element: source,
-                    data: ElementData::resistor(1.0),
-                },
-                Event {
-                    time: 0.1,
-                    element: source,
-                    data: ElementData::resistor(1.0),
-                },
-            ])
-            .unwrap_err();
-        assert!(error
-            .iter()
-            .any(|diagnostic| diagnostic.code == Code::EventTableInvalid));
-    }
-
-    #[test]
     fn compact_remaps_handles_and_keeps_state() {
         let mut world = World::new(rc_config());
         world.load(rc_netlist()).unwrap();
@@ -1165,11 +1083,11 @@ mod tests {
             .as_ref()
             .unwrap()
             .start as usize;
-        world.snapshot().unwrap().columns[start + offset]
+        world.output_columns().unwrap()[start + offset]
     }
 
     #[test]
-    fn a_committed_edit_recomputes_the_snapshot_columns() {
+    fn a_committed_edit_recomputes_the_output_columns() {
         let (mut world, vsc) = vsc_world(0.0);
         world.advance_for(0.2).unwrap();
         assert_eq!(column_value(&mut world, vsc, 1), 0.0, "Q echoes q_ref");
@@ -1288,71 +1206,6 @@ mod tests {
     }
 
     #[test]
-    fn load_clears_the_event_table() {
-        let mut world = World::new(rc_config());
-        world.load(rc_netlist()).unwrap();
-        world
-            .set_events(vec![Event {
-                time: 1.0,
-                element: crate::ids::ElementId::new(0),
-                data: ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
-            }])
-            .unwrap();
-        assert_eq!(world.next_event_time(), Some(1.0));
-        world.load(rc_netlist()).unwrap();
-        assert_eq!(world.next_event_time(), None);
-    }
-
-    #[test]
-    fn deleting_an_element_drops_its_event_with_a_warning() {
-        let mut world = World::new(rc_config());
-        world.load(rc_netlist()).unwrap();
-        let resistor = crate::ids::ElementId::new(1);
-        world
-            .set_events(vec![Event {
-                time: 1.0,
-                element: resistor,
-                data: ElementData::resistor(2.0),
-            }])
-            .unwrap();
-        world.remove_element(resistor).unwrap();
-        world.finish_edits().unwrap();
-        assert_eq!(world.next_event_time(), None);
-        assert!(world
-            .snapshot()
-            .unwrap()
-            .warnings
-            .iter()
-            .any(|warning| warning.code == Code::EventDropped));
-    }
-
-    #[test]
-    fn compact_remaps_the_event_table() {
-        let mut world = World::new(rc_config());
-        world.load(rc_netlist()).unwrap();
-        // Leaving a hole in front of the resistor makes `compact` renumber it.
-        world.remove_element(crate::ids::ElementId::new(0)).unwrap();
-        world.finish_edits().unwrap();
-        let resistor = crate::ids::ElementId::new(1);
-        world
-            .set_events(vec![Event {
-                time: 1.0,
-                element: resistor,
-                data: ElementData::resistor(2.0),
-            }])
-            .unwrap();
-        let remap = world.compact().unwrap();
-        let moved = remap.element(1).expect("the resistor survives");
-        assert_eq!(moved, crate::ids::ElementId::new(0));
-        assert_eq!(
-            world.events_ref()[0].element,
-            crate::ids::ElementId::new(0),
-            "the event follows the remapped handle"
-        );
-        assert_eq!(world.next_event_time(), Some(1.0));
-    }
-
-    #[test]
     fn check_with_matches_load_on_the_skipped_blocks() {
         let mut netlist = rc_netlist();
         // A floating capacitor island has no source and no measurement, so its
@@ -1387,12 +1240,74 @@ mod tests {
             first.advance_for(0.1).unwrap();
             second.advance_for(0.1).unwrap();
         }
-        let a = first.snapshot().unwrap().clone();
-        let b = second.snapshot().unwrap().clone();
-        assert_eq!(a.nodes_dc, b.nodes_dc);
-        assert_eq!(a.branches_dc, b.branches_dc);
+        let a = first.state_ref();
+        let b = second.state_ref();
+        assert_eq!(a.x_dc, b.x_dc);
+        assert_eq!(a.x_ac, b.x_ac);
         assert_eq!(a.columns, b.columns);
-        assert_eq!(a.meta.t.to_bits(), b.meta.t.to_bits());
+        assert_eq!(a.t.to_bits(), b.t.to_bits());
+    }
+
+    #[test]
+    fn a_codec_round_trip_resumes_the_run_trajectory() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        world.advance_for(0.2).unwrap();
+        world
+            .set_scheme_window(Scheme::ImplicitEuler, 0.05)
+            .unwrap();
+        let bytes = world.state_ref().to_bytes().expect("encodes");
+        let decoded = State::from_bytes(&bytes).expect("decodes");
+
+        let mut restored = World::new(rc_config());
+        restored.load(rc_netlist()).unwrap();
+        restored.set_state(decoded).expect("installs");
+        assert_eq!(
+            restored.state_ref().t.to_bits(),
+            world.state_ref().t.to_bits()
+        );
+        assert_eq!(
+            restored.state_ref().implicit_until.to_bits(),
+            world.state_ref().implicit_until.to_bits()
+        );
+        assert_eq!(
+            restored.state_ref().next_omega_update.to_bits(),
+            world.state_ref().next_omega_update.to_bits()
+        );
+
+        world.advance_for(0.1).unwrap();
+        restored.advance_for(0.1).unwrap();
+        assert_eq!(
+            node_value(&mut world, NodeId::new(2)).to_bits(),
+            node_value(&mut restored, NodeId::new(2)).to_bits()
+        );
+    }
+
+    #[test]
+    fn set_state_rejects_a_mismatched_layout_and_pending_edits() {
+        let mut world = World::new(rc_config());
+        world.load(rc_netlist()).unwrap();
+        world.advance_for(0.1).unwrap();
+        let before = world.state_ref().t;
+
+        let mut bad = world.state_ref().clone();
+        bad.x_dc.pop();
+        let error = world.set_state(bad).unwrap_err();
+        assert_eq!(error[0].code, Code::StateVersionMismatch);
+        assert_eq!(world.state_ref().t, before);
+
+        let mut state = world.state_ref().clone();
+        state.next_omega_update = f64::NAN;
+        let error = world.set_state(state).unwrap_err();
+        assert_eq!(error[0].code, Code::StateVersionMismatch);
+        assert_eq!(world.state_ref().t, before);
+
+        let state = world.state_ref().clone();
+        world
+            .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
+            .unwrap();
+        let error = world.set_state(state).unwrap_err();
+        assert_eq!(error[0].code, Code::EditsPending);
     }
 
     #[test]
@@ -1584,39 +1499,6 @@ mod tests {
     }
 
     #[test]
-    fn a_structural_event_reuses_the_untouched_cluster_symbolic() {
-        let mut config = test_config();
-        config.init = InitialPlan::default();
-        let mut world = World::new(config);
-        let (netlist, _nodes, elements) = two_divider_netlist();
-        world.load(netlist).expect("loads");
-
-        let changed = cluster_of(&world, elements[0]);
-        let unchanged = cluster_of(&world, elements[1]);
-        assert_ne!(changed, unchanged);
-        let epoch = world.state().topo_epoch;
-
-        // Changing `R` to zero moves the branch onto the zero-impedance edge
-        // graph, which `grade` reports as a structural change.
-        world
-            .set_events(vec![Event {
-                time: 0.05,
-                element: elements[0],
-                data: ElementData::resistor(0.0),
-            }])
-            .expect("events");
-        let report = world.advance_for(0.1).expect("advance");
-        assert_eq!(report.events_applied, 1);
-        assert!(world.state().topo_epoch > epoch, "the event is structural");
-
-        // The event recompiled the product; only the untouched cluster kept its
-        // factorisation.
-        assert_eq!(world.compiled_ref().symbolic_reuses, 1);
-        assert!(world.compiled_ref().clusters[unchanged].symbolic.is_some());
-        assert!(world.compiled_ref().clusters[changed].symbolic.is_some());
-    }
-
-    #[test]
     fn edits_are_recorded_on_the_affected_blocks() {
         let mut world = World::new(rc_config());
         world.load(rc_netlist()).unwrap();
@@ -1647,36 +1529,6 @@ mod tests {
 
         world.advance_for(0.1).unwrap();
         assert_eq!(world.state().dirty, DirtyLevel::None);
-    }
-
-    #[test]
-    fn events_are_recorded_on_the_element_blocks() {
-        let mut world = World::new(rc_config());
-        world.load(rc_netlist()).unwrap();
-        let resistor = crate::ids::ElementId::new(1);
-        world
-            .set_events(vec![Event {
-                time: 0.0,
-                element: resistor,
-                data: ElementData::resistor(2.0),
-            }])
-            .unwrap();
-        let report = world.step().expect("applies the event");
-        assert_eq!(report.events_applied, 1);
-        assert!(
-            !world.state().edits_pending,
-            "an event is not a pending edit"
-        );
-        assert_eq!(
-            world.dirty.block(0, crate::model::Channel::Dc),
-            DirtyLevel::Numeric,
-            "the event's numeric change must be queued on its block"
-        );
-        assert_eq!(world.state().dirty, DirtyLevel::Numeric);
-
-        world.step().expect("rebuilds the block");
-        assert_eq!(world.state().dirty, DirtyLevel::None);
-        assert!(world.dirty.is_empty());
     }
 
     #[test]

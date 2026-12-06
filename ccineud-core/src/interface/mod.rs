@@ -105,7 +105,7 @@ pub struct InterfaceStep {
     pub max_iter: u32,
 }
 
-/// Parameters of the snapshot column evaluation.
+/// Parameters of the output column evaluation.
 #[derive(Copy, Clone, Debug)]
 pub struct OutputStep {
     /// Evaluation time.
@@ -153,7 +153,7 @@ pub fn gather_measurements(compiled: &Compiled, x_dc: &[f64], x_ac: &[Complex64]
     }
 }
 
-/// Evaluates the declared snapshot columns of every element.
+/// Evaluates the declared output columns of every element.
 ///
 /// The `x` slice handed to `outputs` is the element's own slice on the AC
 /// channel when it has one, otherwise on the DC channel; complex entries are
@@ -255,7 +255,7 @@ pub fn evaluate_outputs(
             debug_assert_eq!(
                 values.len(),
                 target.len(),
-                "outputs must return exactly one value per declared snapshot slot"
+                "outputs must return exactly one value per declared output-column slot"
             );
             let count = target.len().min(values.len());
             target[..count].copy_from_slice(&values[..count]);

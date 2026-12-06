@@ -273,7 +273,7 @@ impl<T> Slab<T> {
         self.entries.get(index as usize)
     }
 
-    /// Rebuilds a slab from raw entries (used by the archive decoder).
+    /// Rebuilds a slab from raw entries (used by decoders).
     ///
     /// The free list is recomputed from the vacant entries, so the encoded
     /// `next` pointers do not have to match.

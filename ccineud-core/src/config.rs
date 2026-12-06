@@ -1,6 +1,6 @@
 //! Simulation configuration: pure data, so the compiled product is a function
-//! of `(netlist, config)` and the whole configuration can be stored in an
-//! archive and enter its digest.
+//! of `(netlist, config)` and the whole configuration can be encoded by the
+//! byte codecs.
 //!
 //! It lives at the crate root (rather than inside `world`) because both `run`
 //! and `world` consume it and it must stay below both.
@@ -92,8 +92,6 @@ pub struct Config {
     pub max_iter: u32,
     /// Step attempts before the step is rejected.
     pub max_attempts: u32,
-    /// Duration of the implicit-Euler window after an event.
-    pub implicit_euler_window: f64,
     /// Reference-frequency update interval (simulation time).
     pub omega_update_interval: f64,
     /// Rated reference angular frequency.
@@ -102,8 +100,6 @@ pub struct Config {
     pub h_mode: HMode,
     /// Initial-value plan.
     pub init: InitialPlan,
-    /// Event-table capacity.
-    pub event_capacity: usize,
 }
 
 impl Default for Config {
@@ -114,12 +110,10 @@ impl Default for Config {
             rtol: 1e-9,
             max_iter: 20,
             max_attempts: 8,
-            implicit_euler_window: 0.02,
             omega_update_interval: 0.1,
             omega_ref: std::f64::consts::TAU * 50.0,
             h_mode: HMode::MeasurementRows,
             init: InitialPlan::default(),
-            event_capacity: 1024,
         }
     }
 }
@@ -152,22 +146,12 @@ impl Config {
                 crate::diag::Code::ParamOutOfRange,
             ));
         }
-        if !self.implicit_euler_window.is_finite() || self.implicit_euler_window < 0.0 {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
-        }
         if !self.omega_update_interval.is_finite() || self.omega_update_interval <= 0.0 {
             diagnostics.push(crate::diag::Diagnostic::error(
                 crate::diag::Code::ParamOutOfRange,
             ));
         }
         if !self.omega_ref.is_finite() {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
-        }
-        if self.event_capacity == 0 {
             diagnostics.push(crate::diag::Diagnostic::error(
                 crate::diag::Code::ParamOutOfRange,
             ));

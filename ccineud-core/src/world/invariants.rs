@@ -498,10 +498,9 @@ fn an_unwired_terminal_group_stays_in_its_element_cluster() {
     let mut world = World::new(config);
     world.load(netlist).expect("loads");
     world.advance(1e-3).expect("advances");
-    let snapshot = world.snapshot().expect("snapshot");
-    assert!(snapshot.nodes_dc.iter().all(|value| value.is_finite()));
-    assert!(snapshot.nodes_ac_re.iter().all(|value| value.is_finite()));
-    assert!(snapshot.nodes_ac_im.iter().all(|value| value.is_finite()));
+    let state = world.state_ref();
+    assert!(state.x_dc.iter().all(|value| value.is_finite()));
+    assert!(state.x_ac.iter().all(|value| value.is_finite()));
 }
 
 /// The generator's torque limiter is reported as a `LimitSaturated` warning.
@@ -521,8 +520,8 @@ fn generator_torque_limiter_is_reported() {
     let mut world = World::new(test_config());
     world.load(netlist).expect("loads");
     world.step().expect("step");
-    let snapshot = world.snapshot().expect("snapshot");
-    assert!(snapshot
+    assert!(world
+        .state_ref()
         .warnings
         .iter()
         .any(|warning| warning.code == Code::LimitSaturated));
@@ -978,8 +977,9 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
 
     let slot = world.compiled_ref().layout.nodes[a.index as usize]
         .expect("node")
-        .snapshot as usize;
-    let voltage = world.snapshot().expect("snapshot").nodes_dc[slot];
+        .voltage[crate::model::Channel::Dc.index()]
+    .expect("node voltage slot") as usize;
+    let voltage = world.state_ref().x_dc[slot];
     assert!(
         (voltage - 1.0).abs() < 1e-9,
         "the source value was not applied: V = {voltage}"

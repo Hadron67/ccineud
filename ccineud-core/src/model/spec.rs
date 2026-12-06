@@ -1,7 +1,7 @@
 //! Element declarations and assembly plans.
 //!
 //! An element declares its structure through [`ElementSpec`] (terminals,
-//! extra unknowns, interface unknowns, measurements, snapshot columns) and its
+//! extra unknowns, interface unknowns, measurements, output columns) and its
 //! equations through [`ElementPlan`] (one per channel). Numeric coefficients
 //! are then filled into the plan's slots by `fill_coefficients`; the plan
 //! itself only depends on topology, the declaration, the channel and the
@@ -265,7 +265,7 @@ pub struct FreqReport {
     pub weight: f64,
 }
 
-/// Stable snapshot column code; the UI localises by code.
+/// Stable output column code; the UI localises by code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 pub enum ColumnCode {
@@ -309,7 +309,7 @@ pub enum ColumnCode {
     Integrator = 18,
 }
 
-/// Unit of a snapshot column.
+/// Unit of a output column.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Unit {
@@ -359,7 +359,7 @@ impl Unit {
     }
 }
 
-/// One snapshot column declaration.
+/// One output column declaration.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ColumnSpec {
     /// Stable code.
@@ -410,7 +410,7 @@ pub struct ElementSpec {
     pub measures: Vec<MeasureSpec>,
     /// Optional frequency report.
     pub freq: Option<FreqReport>,
-    /// Snapshot columns.
+    /// Output columns.
     pub snapshot: Vec<ColumnSpec>,
     /// Set when the parameters cannot produce a valid declaration; `check`
     /// reports it.
@@ -465,7 +465,7 @@ impl ElementSpec {
         self.measures.iter().map(MeasureSpec::slots).sum()
     }
 
-    /// Number of real snapshot-column slots.
+    /// Number of real output-column slots.
     pub fn snapshot_slots(&self) -> u32 {
         self.snapshot.iter().map(|c| c.kind.slots()).sum()
     }

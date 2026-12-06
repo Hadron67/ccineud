@@ -9,10 +9,19 @@
 //! cargo test -p ccineud-core --release --test regression -- --ignored --nocapture
 //! ```
 
-use ccineud_core::api::{
-    Config, ElementData, Generator, HMode, Netlist, NodeId, Waveform, World,
-};
+use ccineud_core::api::{Config, ElementData, Generator, HMode, Netlist, NodeId, Waveform, World};
 use ccineud_core::linalg::{DenseLu, Mat};
+
+fn node_dc(world: &World, node: NodeId) -> f64 {
+    let layout = world.layout().expect("layout");
+    let slot = layout.nodes[node.index as usize]
+        .expect("node in layout")
+        .voltage[0];
+    match slot {
+        Some(slot) => world.state_ref().x_dc[slot as usize],
+        None => 0.0,
+    }
+}
 
 fn grid(nb: usize) -> (Netlist, Vec<NodeId>) {
     let mut netlist = Netlist::new();
@@ -105,20 +114,8 @@ fn resistor_grid_matches_dense_nodal_reference() {
     world.load(netlist).expect("loads");
     world.advance_for(1.0).expect("advances");
     let expected = dense_reference(nb);
-    let indices: Vec<usize> = {
-        let layout = world.layout().expect("layout");
-        nodes
-            .iter()
-            .map(|node| {
-                layout.nodes[node.index as usize]
-                    .expect("node in layout")
-                    .snapshot as usize
-            })
-            .collect()
-    };
-    let snapshot = world.snapshot().expect("snapshot");
-    for (index, slot) in indices.iter().enumerate() {
-        let value = snapshot.nodes_dc[*slot];
+    for (index, node) in nodes.iter().enumerate() {
+        let value = node_dc(&world, *node);
         assert!(
             (value - expected[index]).abs() < 1e-9,
             "bus {index}: got {value}, want {}",
@@ -158,16 +155,8 @@ fn zero_impedance_branch_is_solved() {
     });
     world.load(netlist).expect("loads");
     world.advance_for(1.0).expect("advances");
-    let (slot_a, slot_b) = {
-        let layout = world.layout().expect("layout");
-        (
-            layout.nodes[a.index as usize].expect("a in layout").snapshot as usize,
-            layout.nodes[b.index as usize].expect("b in layout").snapshot as usize,
-        )
-    };
-    let snapshot = world.snapshot().expect("snapshot");
-    let voltage_a = snapshot.nodes_dc[slot_a];
-    let voltage_b = snapshot.nodes_dc[slot_b];
+    let voltage_a = node_dc(&world, a);
+    let voltage_b = node_dc(&world, b);
     assert!((voltage_a - 5.0).abs() < 1e-9, "a = {voltage_a}");
     assert!((voltage_b - 5.0).abs() < 1e-9, "b = {voltage_b}");
 }
@@ -187,20 +176,10 @@ fn medium_uniform_grid_is_solvable() {
     });
     world.load(netlist).expect("loads");
     world.advance_for(1.0).expect("advances");
-    let slots: Vec<usize> = {
-        let layout = world.layout().expect("layout");
-        nodes
-            .iter()
-            .map(|node| layout.nodes[node.index as usize].expect("node in layout").snapshot as usize)
-            .collect()
-    };
-    let snapshot = world.snapshot().expect("snapshot");
-    let last = nodes[nb * nb - 1];
-    let _ = last;
-    assert!(snapshot.nodes_dc[slots[0]].abs() < 1e-9);
-    assert!((snapshot.nodes_dc[slots[nb * nb - 1]] + 10.0).abs() < 1e-9);
-    for slot in &slots {
-        let value = snapshot.nodes_dc[*slot];
+    assert!(node_dc(&world, nodes[0]).abs() < 1e-9);
+    assert!((node_dc(&world, nodes[nb * nb - 1]) + 10.0).abs() < 1e-9);
+    for node in &nodes {
+        let value = node_dc(&world, *node);
         assert!(value.is_finite(), "non-finite node voltage");
         assert!(
             (-10.0 - 1e-9..=1e-9).contains(&value),
@@ -297,20 +276,8 @@ fn random_resistor_grid_is_solvable() {
         expected[index] = rhs[i];
     }
 
-    let slots: Vec<usize> = {
-        let layout = world.layout().expect("layout");
-        nodes
-            .iter()
-            .map(|node| {
-                layout.nodes[node.index as usize]
-                    .expect("node in layout")
-                    .snapshot as usize
-            })
-            .collect()
-    };
-    let snapshot = world.snapshot().expect("snapshot");
-    for (node, slot) in slots.iter().enumerate() {
-        let value = snapshot.nodes_dc[*slot];
+    for (node, id) in nodes.iter().enumerate() {
+        let value = node_dc(&world, *id);
         assert!(
             (value - expected[node]).abs() <= 1e-6 * (1.0 + expected[node].abs()),
             "node {node}: got {value}, want {}",
@@ -330,8 +297,7 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
     let a = netlist.add_node();
     let b = netlist.add_node();
     let matrix = Mat::from_rows(&[&[1.0, 0.5], &[0.5, 1.0]]).unwrap();
-    let transformer =
-        netlist.add_element(ElementData::mutual_network(vec![0.1, 0.1], 1.0, matrix));
+    let transformer = netlist.add_element(ElementData::mutual_network(vec![0.1, 0.1], 1.0, matrix));
     netlist.connect(transformer, 0, a).unwrap();
     netlist.connect(transformer, 1, g).unwrap();
     netlist.connect(transformer, 2, b).unwrap();
@@ -356,13 +322,9 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
     });
     world.load(netlist).expect("loads");
     world.advance_for(1.0e-3).expect("advances");
-    let slot = {
-        let layout = world.layout().expect("layout");
-        layout.nodes[a.index as usize].expect("a in layout").snapshot as usize
-    };
-    let snapshot = world.snapshot().expect("snapshot");
-    assert!((snapshot.nodes_dc[slot] - 5.0).abs() < 1e-6);
-    assert!(snapshot.nodes_dc.iter().all(|value| value.is_finite()));
+    let voltage = node_dc(&world, a);
+    assert!((voltage - 5.0).abs() < 1e-6);
+    assert!(world.state_ref().x_dc.iter().all(|value| value.is_finite()));
 }
 
 /// Both `H` storage modes must produce the same trajectory: the full matrix
@@ -398,15 +360,17 @@ fn full_h_mode_matches_the_second_solve() {
     for step in 0..5 {
         rows.step().expect("measurement-rows step");
         full.step().expect("full-h step");
-        let a = rows.snapshot().expect("snapshot");
-        let b = full.snapshot().expect("snapshot");
-        for (index, (left, right)) in a.nodes_dc.iter().zip(&b.nodes_dc).enumerate() {
+        let a_dc = rows.state_ref().x_dc.clone();
+        let b_dc = full.state_ref().x_dc.clone();
+        let a_columns = rows.output_columns().expect("columns").to_vec();
+        let b_columns = full.output_columns().expect("columns").to_vec();
+        for (index, (left, right)) in a_dc.iter().zip(&b_dc).enumerate() {
             assert!(
                 (left - right).abs() < 1e-9,
                 "step {step}, node {index}: {left} vs {right}"
             );
         }
-        for (index, (left, right)) in a.columns.iter().zip(&b.columns).enumerate() {
+        for (index, (left, right)) in a_columns.iter().zip(&b_columns).enumerate() {
             assert!(
                 (left - right).abs() < 1e-9,
                 "step {step}, column {index}: {left} vs {right}"

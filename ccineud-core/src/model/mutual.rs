@@ -715,7 +715,7 @@ mod tests {
         mutual_outputs(&network, Channel::Ac, &ac_x, &mut out);
         assert_eq!(out, [5.0, 6.0]);
 
-        // The declaration is a complex column (two snapshot slots).
+        // The declaration is a complex column (two output-column slots).
         let mut spec = ElementSpec::new();
         mutual_fill_spec(&network, &mut spec);
         assert_eq!(spec.snapshot.len(), 1);

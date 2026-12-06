@@ -5,7 +5,7 @@
 //! built-in variant implements the same contract:
 //!
 //! * `fill_element_spec` declares the expanded terminal table, extra unknowns,
-//!   interface unknowns, measurements and snapshot columns;
+//!   interface unknowns, measurements and output columns;
 //! * `compile_plan` writes the element's equations for one channel;
 //! * `fill_coefficients` fills the numeric K/C/E values;
 //! * `sources` / `residual` / `outputs` implement the optional interface side.
@@ -49,7 +49,7 @@ pub trait ElementOp {
     /// interface side.
     fn residual<'a>(&self, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat);
 
-    /// Snapshot column values and warnings; empty when no column is declared.
+    /// Output column values and warnings; empty when no column is declared.
     fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]);
 
     /// Current values of the element's real parameters, keyed by the names in

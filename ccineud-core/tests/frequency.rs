@@ -63,8 +63,8 @@ fn steady_generator_keeps_the_reference_frequency() {
     assert_eq!(sample.weight, 1.0);
     assert_close(sample.frequency, omega_e, 1e-5, "reported frequency");
     // No saturation warnings for a zero-power machine.
-    let snapshot = world.snapshot().expect("snapshot");
-    assert!(!snapshot
+    assert!(!world
+        .state_ref()
         .warnings
         .iter()
         .any(|warning| warning.code == Code::LimitSaturated));
@@ -122,7 +122,12 @@ fn generator_startup_moves_the_reference_frequency() {
         rotor_omega > 3.0,
         "rotor should have reached a useful speed: {rotor_omega}"
     );
-    assert_close(state.omega, rotor_omega, 2e-2, "settled reference frequency");
+    assert_close(
+        state.omega,
+        rotor_omega,
+        2e-2,
+        "settled reference frequency",
+    );
     assert!(
         state.omega <= rated * 1.1,
         "reference frequency {} should stay near the machine speed {rotor_omega}",
@@ -142,8 +147,7 @@ fn two_generators_average_their_frequencies() {
         let g = circuit.ground();
         let bus = circuit.node();
         let generator = circuit.element(ElementData::generator(
-            Generator::new(1, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, speed)
-                .with_freq_weight(weight),
+            Generator::new(1, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, speed).with_freq_weight(weight),
         ));
         circuit.connect(generator, 0, bus);
         circuit.connect(generator, 1, g);
@@ -206,8 +210,7 @@ fn frequency_weights_shift_the_average() {
         let g = circuit.ground();
         let bus = circuit.node();
         let generator = circuit.element(ElementData::generator(
-            Generator::new(1, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, speed)
-                .with_freq_weight(weight),
+            Generator::new(1, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, speed).with_freq_weight(weight),
         ));
         circuit.connect(generator, 0, bus);
         circuit.connect(generator, 1, g);
@@ -413,10 +416,7 @@ fn reset_and_replay_restore_the_reference_frequency() {
     fresh.advance_for(0.05).expect("fresh");
     assert_eq!(world.state().omega.to_bits(), fresh.state().omega.to_bits());
     assert_eq!(world.state().phi.to_bits(), fresh.state().phi.to_bits());
-    assert_eq!(
-        snapshot_copy(&mut world).nodes_ac_re,
-        snapshot_copy(&mut fresh).nodes_ac_re
-    );
+    assert_eq!(world.state_ref().x_ac, fresh.state_ref().x_ac);
 }
 
 fn world_from(netlist: ccineud_core::api::Netlist, config: Config) -> World {
@@ -461,36 +461,6 @@ fn open_reported_phase_skips_the_update() {
         .iter()
         .any(|warning| warning.code == Code::FrequencyUpdateSkipped));
     assert_finite(&mut world, "open phase");
-}
-
-/// A frequency update that coincides with an event uses the measurements of the
-/// step *before* the replacement; the next interval sees the new data.
-#[test]
-fn event_and_update_at_the_same_instant_are_ordered() {
-    let rated = OMEGA_50;
-    let (circuit, generator) = generator_circuit(200.0);
-    let mut config = config_at(1e-3, rated);
-    config.omega_update_interval = 0.05;
-    config.init = omega_plan(generator, 200.0);
-    let mut world = loaded(circuit.netlist, config);
-
-    let replacement = ElementData::generator(Generator::new(
-        1, 1.0, 2, 1.0e4, 0.0, 0.0, 0.0, 0.0, 200.0,
-    ));
-    world
-        .set_events(vec![ccineud_core::api::Event {
-            time: 0.05,
-            element: generator,
-            data: replacement,
-        }])
-        .expect("events");
-    world.advance_for(0.051).expect("advance");
-    // The update at t = 0.05 uses the pre-event measurement (p = 1).
-    assert_close(world.state().omega, 200.0, 5e-3, "pre-event report");
-
-    world.advance_for(0.05).expect("advance to 0.1");
-    // The next update sees p = 2.
-    assert_close(world.state().omega, 400.0, 2e-2, "post-event report");
 }
 
 /// An update interval shorter than one step still behaves: the first report has

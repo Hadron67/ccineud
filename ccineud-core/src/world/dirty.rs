@@ -2,10 +2,10 @@
 //!
 //! A block is `(cluster, channel)`. A structural change throws away the whole
 //! compiled product, so it is recorded as a global flag; the block table only
-//! carries the finer `Rhs`/`Numeric` levels. Every source of staleness — edits,
-//! events and the reference-frequency update — joins into the same record, and
-//! its consumers (`finish_edits` for the structure flag, `ensure_numeric` for
-//! the numeric blocks) drop the entries they handled.
+//! carries the finer `Rhs`/`Numeric` levels. Every source of staleness — edits
+//! and the reference-frequency update — joins into the same record, and its
+//! consumers (`finish_edits` for the structure flag, `ensure_numeric` for the
+//! numeric blocks) drop the entries they handled.
 
 use std::collections::{BTreeMap, BTreeSet};
 

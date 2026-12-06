@@ -36,7 +36,7 @@ pub struct Work {
     pub dfdu: Mat,
     /// `dF/dy`.
     pub dfdy: Mat,
-    /// Snapshot column values of this element.
+    /// Output column values of this element.
     pub out: Vec<f64>,
     /// Warnings produced by the last `outputs` call.
     pub warnings: Vec<Code>,
@@ -53,7 +53,7 @@ impl Work {
     /// * `n_z`: real interface source slots,
     /// * `n_u`: real interface unknown slots,
     /// * `n_y`: real measurement slots,
-    /// * `n_out`: real snapshot column slots.
+    /// * `n_out`: real output column slots.
     pub fn prepare(&mut self, n_z: usize, n_u: usize, n_y: usize, n_out: usize) {
         self.z.clear();
         self.z.resize(n_z, 0.0);

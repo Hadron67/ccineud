@@ -1,9 +1,9 @@
 //! Simulation state and initialization.
 //!
 //! `State` is the simulation progress: the two channel solutions, the
-//! interface vectors, the clock, the reference phase/frequency and the current
-//! snapshot columns. It is the only part of a `World` that cannot be rebuilt
-//! from the netlist and the configuration.
+//! interface vectors, the clock, the reference phase/frequency, the run
+//! schedule and the current output columns. It is the only part of a `World`
+//! that cannot be rebuilt from the netlist and the configuration.
 
 use crate::compile::Compiled;
 use crate::config::{Config, InitTarget, InitialPlan, Segment};
@@ -30,7 +30,7 @@ pub struct State {
     pub y: Vec<f64>,
     /// Measurements at the previous step.
     pub y_prev: Vec<f64>,
-    /// Snapshot columns of this step.
+    /// Output columns of this step.
     pub columns: Vec<f64>,
     /// Current simulation time.
     pub t: f64,
@@ -48,11 +48,13 @@ pub struct State {
     pub rejected_steps: u64,
     /// Numeric refactorisation counter.
     pub refactorizations: u64,
+    /// Time of the next reference-frequency update.
+    pub next_omega_update: f64,
+    /// End of the current implicit-Euler window.
+    pub implicit_until: f64,
     /// Numbering version of the compiled product this state belongs to.
     pub numbering_version: u32,
-    /// Event cursor (index of the next pending event).
-    pub event_cursor: usize,
-    /// Whether the snapshot column buffer needs a rebuild.
+    /// Whether the output column buffer needs a rebuild.
     pub columns_dirty: bool,
     /// Warnings of the last accepted step.
     pub warnings: Diagnostics,
@@ -83,8 +85,9 @@ impl State {
             step_count: 0,
             rejected_steps: 0,
             refactorizations: 0,
+            next_omega_update: config.omega_update_interval,
+            implicit_until: 0.0,
             numbering_version,
-            event_cursor: 0,
             columns_dirty: true,
             warnings: Vec::new(),
         };
@@ -115,8 +118,9 @@ impl State {
         self.step_count = 0;
         self.rejected_steps = 0;
         self.refactorizations = 0;
+        self.next_omega_update = self.t + config.omega_update_interval;
+        self.implicit_until = 0.0;
         self.numbering_version = numbering_version;
-        self.event_cursor = 0;
         self.columns_dirty = true;
         self.warnings.clear();
         self.initialize(compiled, config, numbering_version, false)
@@ -144,8 +148,9 @@ impl State {
             step_count: 0,
             rejected_steps: 0,
             refactorizations: 0,
+            next_omega_update: config.omega_update_interval,
+            implicit_until: 0.0,
             numbering_version,
-            event_cursor: 0,
             columns_dirty: true,
             warnings: Vec::new(),
         };
@@ -176,8 +181,9 @@ impl State {
         new.step_count = old.step_count;
         new.rejected_steps = old.rejected_steps;
         new.refactorizations = old.refactorizations;
+        new.next_omega_update = old.next_omega_update;
+        new.implicit_until = old.implicit_until;
         new.warnings = old.warnings.clone();
-        new.event_cursor = old.event_cursor;
         new.columns_dirty = true;
 
         let node_inverse = inverse_nodes(remap);

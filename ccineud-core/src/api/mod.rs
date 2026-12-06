@@ -4,7 +4,7 @@
 //! logic (`ccineud-main`) on every target, including web (where the whole Rust
 //! tree compiles to wasm). This module is the curated surface it re-exports:
 //! the `World` and its reports, the netlist construction types, the
-//! configuration, diagnostics, ids, layout and snapshot. It adds no behaviour
+//! configuration, diagnostics, ids, layout and run state. It adds no behaviour
 //! of its own — every entry point lives on `World` or the data types.
 //!
 //! The consumer is expected to do only parameter decoding, `Result` splitting
@@ -19,12 +19,10 @@ pub use crate::model::{
     Channel, Coefficients, Element, ElementData, ElementOp, ElementPlan, ElementSpec, Generator,
     Lcc, MeasureSpec, Netlist, Node, Remap, SourceColumn, SourceForm, TerminalSpec, Vsc, Waveform,
 };
-pub use crate::run::FreqSample;
+pub use crate::run::{FreqSample, State};
 pub use crate::scheme::Scheme;
-pub use crate::snapshot::{Snapshot, SnapshotMeta};
-pub use crate::world::{
-    DirtyLevel, EditReport, Event, ModelInfo, StateBlob, StateInfo, StepReport, World,
-};
+pub use crate::world::{DirtyLevel, EditReport, ModelInfo, StateInfo, StepReport, World};
+pub use ccineud_util::io::{Decode, Encode, Error as CodecError};
 
 /// Crate version, for the binding layer's status line.
 pub fn version() -> &'static str {

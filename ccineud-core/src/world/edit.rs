@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::compile::{compile, compile_reusing};
 use crate::config::InitialPlan;
-use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
+use crate::diag::{has_error, Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::ids::{ElementId, NodeId};
 use crate::model::spec::{
@@ -76,38 +76,11 @@ impl World {
         Ok(element)
     }
 
-    /// Removes an element and its reverse indices; events that referenced it
-    /// are dropped with a warning.
+    /// Removes an element and its reverse indices.
     pub fn remove_element(&mut self, element: ElementId) -> Result<(), Diagnostics> {
         self.netlist_mut()
             .remove_element(element)
             .map_err(|error| model_error(error, Some(element), None))?;
-        let mut dropped = Vec::new();
-        let old_cursor = self.event_cursor();
-        let mut new_cursor = 0usize;
-        let events = self.events_mut();
-        for (index, event) in events.iter().enumerate() {
-            if event.element == element {
-                dropped.push(index);
-            } else if index < old_cursor {
-                new_cursor += 1;
-            }
-        }
-        let mut kept = Vec::with_capacity(events.len() - dropped.len());
-        for (index, event) in events.drain(..).enumerate() {
-            if !dropped.contains(&index) {
-                kept.push(event);
-            }
-        }
-        *self.events_mut() = kept;
-        self.set_event_cursor(new_cursor);
-        for _ in dropped {
-            self.push_warning(
-                Diagnostic::warning(Code::EventDropped)
-                    .with_element(element)
-                    .with_message("event dropped because its element was removed"),
-            );
-        }
         self.mark_edit(None, DirtyLevel::Structure);
         Ok(())
     }
@@ -201,22 +174,6 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
         if has_error(&diagnostics) {
             return Err(diagnostics);
         }
-        // Prune events whose element vanished (defensive; removal already
-        // prunes them).
-        let mut warnings = Vec::new();
-        let old_cursor = world.event_cursor();
-        let mut new_cursor = 0usize;
-        let mut kept = Vec::new();
-        for (index, event) in world.events_ref().iter().enumerate() {
-            if world.netlist().elements.get(event.element.index).is_some() {
-                if index < old_cursor {
-                    new_cursor += 1;
-                }
-                kept.push(event.clone());
-            } else {
-                warnings.push(Diagnostic::warning(Code::EventDropped).with_element(event.element));
-            }
-        }
         let state = State::carry_over(
             world.compiled_ref(),
             world.state_ref(),
@@ -231,13 +188,8 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
         world.set_topo_epoch(epoch);
         world.set_numbering_version(version);
         *world.state_mut() = state;
-        *world.events_mut() = kept;
-        world.set_event_cursor(new_cursor);
         world.resize_products();
         world.clear_dirty();
-        for warning in warnings {
-            world.push_warning(warning);
-        }
     } else {
         // The numeric entries were recorded when the element was edited and
         // stay queued for the next `ensure_numeric`; the right-hand-side
@@ -246,9 +198,9 @@ pub(crate) fn finish_edits(world: &mut World) -> Result<EditReport, Diagnostics>
         world.clear_rhs_dirty();
     }
     world.set_edits_pending(false);
-    // A committed edit is a state change outside a step: the snapshot buffer
-    // (which includes element columns) must be rebuilt on the next read.
-    world.mark_snapshot_stale();
+    // A committed edit is a state change outside a step: the element-column
+    // buffer must be rebuilt on the next read.
+    world.mark_outputs_stale();
     Ok(EditReport {
         topo_epoch: world.topo_epoch_value(),
         structure_changed: level == DirtyLevel::Structure,
@@ -264,15 +216,13 @@ pub(crate) fn compact(world: &mut World) -> Result<Remap, Diagnostics> {
     let version = world.numbering_version().wrapping_add(1);
     let compiled =
         compile(&netlist, world.config_ref().init.channels, epoch)?.with_numbering_version(version);
-    // Remap the initial-value plan and the event table.
+    // Remap the initial-value plan.
     let mut config = world.config_ref().clone();
     remap_initial_plan(&mut config.init, &remap);
     let diagnostics = validate_initial_plan_lenient(&compiled, &config.init);
     if has_error(&diagnostics) {
         return Err(diagnostics);
     }
-    let mut cursor = world.event_cursor();
-    let events = remap_events(world.events_ref(), &mut cursor, &remap);
     let state = State::carry_over(
         world.compiled_ref(),
         world.state_ref(),
@@ -286,8 +236,6 @@ pub(crate) fn compact(world: &mut World) -> Result<Remap, Diagnostics> {
     world.set_topo_epoch(epoch);
     world.set_numbering_version(version);
     *world.state_mut() = state;
-    *world.events_mut() = events;
-    world.set_event_cursor(cursor);
     world.resize_products();
     world.clear_dirty();
     world.set_edits_pending(false);
@@ -496,23 +444,4 @@ fn remap_initial_plan(plan: &mut InitialPlan, remap: &Remap) {
             None => false,
         },
     });
-}
-
-fn remap_events(events: &[super::Event], cursor: &mut usize, remap: &Remap) -> Vec<super::Event> {
-    let old_cursor = *cursor;
-    let mut new_cursor = 0usize;
-    let mut result = Vec::with_capacity(events.len());
-    for (index, event) in events.iter().enumerate() {
-        let Some(element) = remap.element(event.element.index) else {
-            continue;
-        };
-        if index < old_cursor {
-            new_cursor += 1;
-        }
-        let mut event = event.clone();
-        event.element = element;
-        result.push(event);
-    }
-    *cursor = new_cursor;
-    result
 }

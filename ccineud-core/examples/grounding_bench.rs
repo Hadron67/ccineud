@@ -304,18 +304,17 @@ fn load_current_sum(world: &mut World, loads: &[ElementId]) -> f64 {
                 let element = layout.elements[load.index as usize]
                     .as_ref()
                     .expect("element layout");
-                element.branch.as_ref().expect("load branch").start
+                element.group_current[Channel::Ac.index()]
+                    .as_ref()
+                    .expect("load branch")
+                    .start
             })
             .collect()
     };
-    let snapshot = world.snapshot().expect("snapshot");
+    let state = world.state_ref();
     slots
         .iter()
-        .map(|&slot| {
-            let re = snapshot.branches_ac_re[slot as usize];
-            let im = snapshot.branches_ac_im[slot as usize];
-            re.hypot(im)
-        })
+        .map(|&slot| state.x_ac[slot as usize].abs())
         .sum()
 }
 

@@ -101,13 +101,16 @@ pub enum Code {
     InitialValueChannelUndeclared = 33,
     /// Edited state does not match the compiled numbering.
     StateVersionMismatch = 34,
-    /// Imported state blob does not match the current netlist/config digest.
+    /// Archived state does not match the current netlist/config digest.
+    ///
+    /// The core does not produce this code any more; upper-layer archive code
+    /// may use it.
     StateDigestMismatch = 35,
-    /// State blob cannot be encoded (e.g. dynamic variant without factory).
+    /// A value cannot be encoded (e.g. a dynamic element variant).
     StateEncodingUnsupported = 36,
-    /// Event table is invalid (time order, missing element, capacity).
+    /// Reserved: the core no longer has an event table.
     EventTableInvalid = 37,
-    /// Event dropped because its element disappeared.
+    /// Reserved: the core no longer has an event table.
     EventDropped = 38,
 
     // --- run-time warnings --------------------------------------------
@@ -132,9 +135,7 @@ pub enum Code {
     ElementContractViolation = 46,
     /// `World::set_config` tried to change a construction-time field.
     ConfigImmutable = 47,
-    /// The archive could not be read from or written to its byte source/sink.
-    ///
-    /// Covers every I/O failure, including a truncated blob.
+    /// A byte codec failed: I/O error, truncation or malformed bytes.
     MalformedState = 48,
 }
 
@@ -197,7 +198,7 @@ impl Code {
 }
 
 impl Code {
-    /// Numeric discriminant, used by the deterministic archive encoding.
+    /// Numeric discriminant, used by the deterministic diagnostic encoding.
     ///
     /// The discriminants are stable: new variants are only appended.
     pub fn as_u16(self) -> u16 {
@@ -205,7 +206,7 @@ impl Code {
     }
 
     /// Inverse of [`Code::as_u16`]; `None` for a discriminant this build does
-    /// not know (a forward-versioned archive).
+    /// not know (a forward-versioned codec).
     pub fn from_u16(value: u16) -> Option<Code> {
         Some(match value {
             0 => Code::NodeVacant,
@@ -353,7 +354,7 @@ mod tests {
 
     #[test]
     fn code_discriminants_round_trip() {
-        // The archive encodes codes by discriminant, so the forward and inverse
+        // The codec encodes codes by discriminant, so the forward and inverse
         // conversions must agree and the discriminants must stay stable.
         for value in 0..=48u16 {
             let code = Code::from_u16(value).unwrap_or_else(|| panic!("code {value} missing"));

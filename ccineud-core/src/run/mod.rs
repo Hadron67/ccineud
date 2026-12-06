@@ -1,8 +1,8 @@
 //! Run layer: simulation state, step-size control and the single-step kernel.
 //!
-//! Events, reference-frequency updates and `advance`/`step` are driven by the
-//! `World` (they need to edit the netlist), while this layer owns the pure
-//! state and the accepted/rejected step mechanics.
+//! Reference-frequency updates and `advance`/`step` are driven by the `World`,
+//! while this layer owns the pure state and the accepted/rejected step
+//! mechanics.
 
 pub mod controller;
 pub mod scheme;

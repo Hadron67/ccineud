@@ -2,7 +2,7 @@
 //!
 //! These elements have a non-empty interface side. The K side is a set of
 //! source rows plus group currents; the interface side contributes the
-//! unknowns `u`, residuals `F(u, y)`, local Jacobians and snapshot columns.
+//! unknowns `u`, residuals `F(u, y)`, local Jacobians and output columns.
 //! All of them use complex arithmetic internally and expand to real slots only
 //! at the contract boundary.
 
@@ -432,7 +432,7 @@ pub(crate) fn generator_residual<'a>(
     (&work.f, &work.dfdu, &work.dfdy)
 }
 
-/// Snapshot columns of a generator.
+/// Output columns of a generator.
 pub(crate) fn generator_outputs<'a>(
     generator: &Generator,
     ctx: OutputCtx<'a>,
@@ -743,7 +743,7 @@ pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     (&work.f, &work.dfdu, &work.dfdy)
 }
 
-/// Snapshot columns of a VSC.
+/// Output columns of a VSC.
 pub(crate) fn vsc_outputs<'a>(
     vsc: &Vsc,
     ctx: OutputCtx<'a>,
@@ -1223,7 +1223,7 @@ pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
     (&work.f, &work.dfdu, &work.dfdy)
 }
 
-/// Snapshot columns of a LCC.
+/// Output columns of a LCC.
 pub(crate) fn lcc_outputs<'a>(
     lcc: &Lcc,
     ctx: OutputCtx<'a>,

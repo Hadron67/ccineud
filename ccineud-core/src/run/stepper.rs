@@ -84,11 +84,11 @@ pub struct AcceptedStep {
     pub attempts: u32,
 }
 
-/// Runs one step up to `until` (which caps the step, e.g. at an event).
+/// Runs one step up to `until` (which caps the step).
 ///
-/// `scheme_hint` is the starting scheme (the implicit-Euler window after an
-/// event). On success the state is committed and the snapshot columns are
-/// refreshed; on failure the state is untouched. Rejected attempts that are
+/// `scheme_hint` is the starting scheme (the implicit-Euler window requested by
+/// the upper layer). On success the state is committed and the output columns
+/// are refreshed; on failure the state is untouched. Rejected attempts that are
 /// retried are reported through `warnings` (`StepRejectedRetry`).
 #[allow(clippy::too_many_arguments)]
 pub fn tick(
@@ -621,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn event_style_cap_truncates_the_step() {
+    fn caller_cap_truncates_the_step() {
         let (netlist, _b, _g) = rc_circuit();
         let config = rc_config();
         let (compiled, mut numeric, mut state, mut workspace) = build(&netlist, &config);

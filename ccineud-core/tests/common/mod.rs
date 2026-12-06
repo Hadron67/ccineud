@@ -2,15 +2,13 @@
 //!
 //! The core's own unit tests check plans and local Jacobians; these helpers are
 //! for *behaviour*: building the circuits a game actually contains, reading the
-//! snapshot by handle, and comparing against an independent dense phasor
+//! run state by handle, and comparing against an independent dense phasor
 //! solution.
 
 #![allow(dead_code)]
 #![allow(clippy::needless_range_loop)]
 
-use ccineud_core::api::{
-    Channel, Config, ElementData, ElementId, NodeId, Snapshot, Waveform, World,
-};
+use ccineud_core::api::{Channel, Config, ElementData, ElementId, NodeId, Waveform, World};
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
 
@@ -211,66 +209,76 @@ impl Circuit {
 }
 
 // ---------------------------------------------------------------------------
-// Snapshot accessors
+// State accessors
 // ---------------------------------------------------------------------------
-
-/// Index of a node in the snapshot arrays.
-pub fn node_slot(world: &mut World, node: NodeId) -> usize {
-    let layout = world.layout().expect("layout");
-    layout.nodes[node.index as usize]
-        .expect("node in layout")
-        .snapshot as usize
-}
 
 /// DC node voltage.
 pub fn node_dc(world: &mut World, node: NodeId) -> f64 {
-    let slot = node_slot(world, node);
-    world.snapshot().expect("snapshot").nodes_dc[slot]
+    let slot = world.layout().expect("layout").nodes[node.index as usize]
+        .expect("node in layout")
+        .voltage[Channel::Dc.index()];
+    match slot {
+        Some(slot) => world
+            .state_ref()
+            .x_dc
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(0.0),
+        None => 0.0,
+    }
 }
 
 /// AC node voltage envelope (relative to the reference frame).
 pub fn node_ac(world: &mut World, node: NodeId) -> Complex64 {
-    let slot = node_slot(world, node);
-    let snapshot = world.snapshot().expect("snapshot");
-    Complex64::new(snapshot.nodes_ac_re[slot], snapshot.nodes_ac_im[slot])
+    let slot = world.layout().expect("layout").nodes[node.index as usize]
+        .expect("node in layout")
+        .voltage[Channel::Ac.index()];
+    match slot {
+        Some(slot) => world
+            .state_ref()
+            .x_ac
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(Complex64::ZERO),
+        None => Complex64::ZERO,
+    }
 }
 
 /// One branch (group current) of an element on the DC channel.
 pub fn branch_dc(world: &mut World, element: ElementId, offset: usize) -> f64 {
-    let slot = branch_slot(world, element, offset);
-    world.snapshot().expect("snapshot").branches_dc[slot]
+    let slot = branch_slot(world, element, Channel::Dc, offset);
+    world.state_ref().x_dc.get(slot).copied().unwrap_or(0.0)
 }
 
 /// One branch (group current) of an element on the AC channel.
 pub fn branch_ac(world: &mut World, element: ElementId, offset: usize) -> Complex64 {
-    let slot = branch_slot(world, element, offset);
-    let snapshot = world.snapshot().expect("snapshot");
-    Complex64::new(
-        snapshot.branches_ac_re[slot],
-        snapshot.branches_ac_im[slot],
-    )
+    let slot = branch_slot(world, element, Channel::Ac, offset);
+    world
+        .state_ref()
+        .x_ac
+        .get(slot)
+        .copied()
+        .unwrap_or(Complex64::ZERO)
 }
 
-fn branch_slot(world: &mut World, element: ElementId, offset: usize) -> usize {
-    let layout = world.layout().expect("layout");
-    let range = layout.elements[element.index as usize]
+fn branch_slot(world: &mut World, element: ElementId, channel: Channel, offset: usize) -> usize {
+    let range = world.layout().expect("layout").elements[element.index as usize]
         .as_ref()
         .expect("element in layout")
-        .branch
-        .clone()
-        .expect("element has branches");
+        .group_current[channel.index()]
+    .clone()
+    .expect("element has branches");
     range.start as usize + offset
 }
 
-/// One declared snapshot column of an element.
+/// One declared output column of an element.
 pub fn column(world: &mut World, element: ElementId, offset: usize) -> f64 {
     let slot = column_slot(world, element, offset);
-    world.snapshot().expect("snapshot").columns[slot]
+    world.output_columns().expect("columns")[slot]
 }
 
 fn column_slot(world: &mut World, element: ElementId, offset: usize) -> usize {
-    let layout = world.layout().expect("layout");
-    let range = layout.elements[element.index as usize]
+    let range = world.layout().expect("layout").elements[element.index as usize]
         .as_ref()
         .expect("element in layout")
         .columns
@@ -282,46 +290,41 @@ fn column_slot(world: &mut World, element: ElementId, offset: usize) -> usize {
 /// Generator columns: `(delta, omega, omega_e, p_e, q_e)`.
 pub fn generator_columns(world: &mut World, generator: ElementId) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, generator, 0);
-    let snapshot = world.snapshot().expect("snapshot");
+    let columns = world.output_columns().expect("columns");
     (
-        snapshot.columns[slot],
-        snapshot.columns[slot + 1],
-        snapshot.columns[slot + 2],
-        snapshot.columns[slot + 3],
-        snapshot.columns[slot + 4],
+        columns[slot],
+        columns[slot + 1],
+        columns[slot + 2],
+        columns[slot + 3],
+        columns[slot + 4],
     )
 }
 
 /// VSC columns: `(p, q, u_dc, i_dc, x_i)`.
 pub fn vsc_columns(world: &mut World, vsc: ElementId) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, vsc, 0);
-    let snapshot = world.snapshot().expect("snapshot");
+    let columns = world.output_columns().expect("columns");
     (
-        snapshot.columns[slot],
-        snapshot.columns[slot + 1],
-        snapshot.columns[slot + 2],
-        snapshot.columns[slot + 3],
-        snapshot.columns[slot + 4],
+        columns[slot],
+        columns[slot + 1],
+        columns[slot + 2],
+        columns[slot + 3],
+        columns[slot + 4],
     )
 }
 
 /// LCC columns: `(alpha, gamma, u_d, i_d, p_ac, q_ac)`.
 pub fn lcc_columns(world: &mut World, lcc: ElementId) -> (f64, f64, f64, f64, f64, f64) {
     let slot = column_slot(world, lcc, 0);
-    let snapshot = world.snapshot().expect("snapshot");
+    let columns = world.output_columns().expect("columns");
     (
-        snapshot.columns[slot],
-        snapshot.columns[slot + 1],
-        snapshot.columns[slot + 2],
-        snapshot.columns[slot + 3],
-        snapshot.columns[slot + 4],
-        snapshot.columns[slot + 5],
+        columns[slot],
+        columns[slot + 1],
+        columns[slot + 2],
+        columns[slot + 3],
+        columns[slot + 4],
+        columns[slot + 5],
     )
-}
-
-/// Copies the current snapshot so it can be compared after advancing.
-pub fn snapshot_copy(world: &mut World) -> Snapshot {
-    world.snapshot().expect("snapshot").clone()
 }
 
 /// Samples the AC envelope of a waveform at the current state.
@@ -356,19 +359,26 @@ pub fn assert_complex_close(actual: Complex64, expected: Complex64, tolerance: f
     );
 }
 
-/// Asserts that every snapshot value is finite.
+/// Asserts that every run-state value is finite.
 #[track_caller]
 pub fn assert_finite(world: &mut World, label: &str) {
-    let snapshot = world.snapshot().expect("snapshot");
+    let columns_ok = world
+        .output_columns()
+        .expect("columns")
+        .iter()
+        .all(|value| value.is_finite());
+    let state = world.state_ref();
     assert!(
-        snapshot.nodes_dc.iter().all(|value| value.is_finite())
-            && snapshot.nodes_ac_re.iter().all(|value| value.is_finite())
-            && snapshot.nodes_ac_im.iter().all(|value| value.is_finite())
-            && snapshot.branches_dc.iter().all(|value| value.is_finite())
-            && snapshot.branches_ac_re.iter().all(|value| value.is_finite())
-            && snapshot.branches_ac_im.iter().all(|value| value.is_finite())
-            && snapshot.columns.iter().all(|value| value.is_finite()),
-        "{label}: non-finite value in the snapshot"
+        state.x_dc.iter().all(|value| value.is_finite())
+            && state
+                .x_ac
+                .iter()
+                .all(|value| value.re.is_finite() && value.im.is_finite())
+            && state.u.iter().all(|value| value.is_finite())
+            && state.z.iter().all(|value| value.is_finite())
+            && state.y.iter().all(|value| value.is_finite())
+            && columns_ok,
+        "{label}: non-finite value in the run state"
     );
 }
 
@@ -526,14 +536,7 @@ impl Phasor {
     }
 
     /// `n`-port mutual network from its `R`, `l0` and `L0` parameters.
-    pub fn mutual(
-        &mut self,
-        ports: &[(usize, usize)],
-        r: &[f64],
-        l0: f64,
-        l0m: &Mat,
-        omega: f64,
-    ) {
+    pub fn mutual(&mut self, ports: &[(usize, usize)], r: &[f64], l0: f64, l0m: &Mat, omega: f64) {
         let n = ports.len();
         assert_eq!(r.len(), n, "one series resistor per port");
         assert_eq!(l0m.rows as usize, n, "L0 dimension");

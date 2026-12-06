@@ -142,7 +142,7 @@ impl PendingCompiled {
     }
 }
 
-/// Interface slots of one element (`u`, `z`, `y` and its snapshot columns).
+/// Interface slots of one element (`u`, `z`, `y` and its output columns).
 #[derive(Clone, Debug)]
 pub struct ElementSlots {
     /// Global real interface-unknown slots.
@@ -151,7 +151,7 @@ pub struct ElementSlots {
     pub z: Range<u32>,
     /// Global real measurement slots.
     pub y: Range<u32>,
-    /// Global snapshot column slots.
+    /// Global output column slots.
     pub snapshot: Range<u32>,
     /// Per-channel block slots.
     pub per_channel: [Option<ElementChannelSlots>; 2],
@@ -173,7 +173,7 @@ pub struct ElementChannelSlots {
 /// Everything compiled about one element.
 #[derive(Clone, Debug)]
 pub struct ElementCompiled {
-    /// Interface and snapshot slots.
+    /// Interface and output-column slots.
     pub slots: ElementSlots,
     /// Cluster the element belongs to; `None` when it declares no terminals.
     pub cluster: Option<u32>,
@@ -188,7 +188,7 @@ pub struct ElementCompiled {
     pub row_local_start: u32,
     /// Resolved per-channel plan.
     pub plans: [Option<CompiledElementPlan>; 2],
-    /// Snapshot column declarations, in declaration order.
+    /// Output column declarations, in declaration order.
     pub columns: Vec<ColumnSpec>,
     /// Real slot offset of each measurement inside the element's `y` range,
     /// in declaration order (used by the frequency reports).
@@ -239,7 +239,7 @@ pub struct InterfaceComponent {
     pub u_global: Vec<u32>,
 }
 
-/// Snapshot layout: handle -> dense SoA index.
+/// Layout: handle -> `x` / output-column slot.
 ///
 /// It only changes when `topo_epoch` changes, so the UI can fetch it once per
 /// structural change.
@@ -251,11 +251,7 @@ pub struct Layout {
     pub nodes: Vec<Option<NodeLayout>>,
     /// Per `ElementId` index.
     pub elements: Vec<Option<ElementLayout>>,
-    /// Length of the snapshot `nodes` segment.
-    pub n_nodes: u32,
-    /// Length of the snapshot `branches` segment.
-    pub n_branches: u32,
-    /// Length of the snapshot `columns` segment.
+    /// Length of the output-column array.
     pub n_columns: u32,
     /// Length of `u`.
     pub n_u: u32,
@@ -265,20 +261,16 @@ pub struct Layout {
     pub n_y: u32,
 }
 
-/// Snapshot slots of one node.
+/// Slot layout of one node.
 #[derive(Copy, Clone, Debug)]
 pub struct NodeLayout {
-    /// Dense index in the snapshot `nodes` segment.
-    pub snapshot: u32,
     /// `x` index per channel; `None` for a reference node or a skipped block.
     pub voltage: [Option<u32>; 2],
 }
 
-/// Snapshot slots of one element.
+/// Slot layout of one element.
 #[derive(Clone, Debug, Default)]
 pub struct ElementLayout {
-    /// Dense index range in the snapshot `branches` segment.
-    pub branch: Option<Range<u32>>,
     /// `x` range of the group currents per channel.
     pub group_current: [Option<Range<u32>>; 2],
     /// `x` range of the extra unknowns per channel.
@@ -289,7 +281,7 @@ pub struct ElementLayout {
     pub z: Option<Range<u32>>,
     /// Measurement range.
     pub y: Option<Range<u32>>,
-    /// Snapshot-column range.
+    /// Output-column range.
     pub columns: Option<Range<u32>>,
 }
 
@@ -312,7 +304,7 @@ pub struct Compiled {
     pub elements: Vec<Option<ElementCompiled>>,
     /// Measurements in `y` order.
     pub measures: Vec<CompiledMeasure>,
-    /// Snapshot layout.
+    /// Slot layout.
     pub layout: Layout,
     /// `x` length per channel.
     pub x_len: [u32; 2],
@@ -606,7 +598,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Fills every element's declaration and assigns `u`/`y`/snapshot slots.
+    /// Fills every element's declaration and assigns `u`/`y`/output-column slots.
     fn fill_specs(&mut self) {
         let mut u_cursor = 0u32;
         let mut y_cursor = 0u32;
@@ -890,7 +882,7 @@ impl<'a> Builder<'a> {
         self.interface_components = components;
     }
 
-    /// Builds the snapshot layout and returns the product plus the pending
+    /// Builds the layout and returns the product plus the pending
     /// factorisation transfers.
     fn finish(mut self) -> Result<(Compiled, Vec<(usize, usize)>), Diagnostics> {
         let topology = self.topology.take().expect("topology built");
@@ -899,8 +891,6 @@ impl<'a> Builder<'a> {
             topo_epoch: self.topo_epoch,
             nodes: vec![None; self.netlist.nodes.capacity()],
             elements: vec![None; self.netlist.elements.capacity()],
-            n_nodes: 0,
-            n_branches: 0,
             n_columns: self.n_columns,
             n_u: self.n_u,
             n_z: self.n_z,
@@ -908,10 +898,7 @@ impl<'a> Builder<'a> {
         };
         for node in &topology.participating_nodes {
             if let Some(id) = topology.nodes[*node as usize].id {
-                let snapshot = layout.n_nodes;
-                layout.n_nodes += 1;
                 layout.nodes[id.index as usize] = Some(NodeLayout {
-                    snapshot,
                     voltage: self.node_voltage_index[*node as usize],
                 });
             }
@@ -919,7 +906,6 @@ impl<'a> Builder<'a> {
         for (index, compiled) in self.elements.iter().enumerate() {
             let Some(compiled) = compiled else { continue };
             let mut element_layout = ElementLayout {
-                branch: None,
                 group_current: [None, None],
                 extra: [None, None],
                 u: range_option(&compiled.slots.u),
@@ -927,16 +913,6 @@ impl<'a> Builder<'a> {
                 y: range_option(&compiled.slots.y),
                 columns: range_option(&compiled.slots.snapshot),
             };
-            let branch_count = compiled
-                .terminal_current_local
-                .iter()
-                .filter(|value| value.is_some())
-                .count() as u32;
-            if branch_count > 0 {
-                let start = layout.n_branches;
-                layout.n_branches += branch_count;
-                element_layout.branch = Some(start..start + branch_count);
-            }
             for channel in Channel::iter() {
                 if let Some(slots) = &compiled.slots.per_channel[channel.index()] {
                     element_layout.group_current[channel.index()] =
@@ -1178,7 +1154,7 @@ mod tests {
         assert!(compiled.blocks.is_empty());
         assert_eq!(compiled.x_len, [0, 0]);
         assert_eq!(compiled.topo_epoch, 3);
-        assert_eq!(compiled.layout.n_nodes, 0);
+        assert!(compiled.layout.nodes.is_empty());
     }
 
     #[test]
@@ -1313,7 +1289,8 @@ mod tests {
         // node voltages: a and the private node; currents: source and resistor.
         assert_eq!(compiled.x_len[0], 4);
         assert_eq!(
-            compiled.layout.n_nodes, 2,
+            compiled.layout.nodes.iter().flatten().count(),
+            2,
             "private nodes stay out of the layout"
         );
     }

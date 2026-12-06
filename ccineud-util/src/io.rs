@@ -201,3 +201,262 @@ pub fn write_f64<W: Write + ?Sized>(w: &mut W, value: f64) -> Result<(), W::Err>
 pub fn write_bool<W: Write + ?Sized>(w: &mut W, value: bool) -> Result<(), W::Err> {
     write_u8(w, u8::from(value))
 }
+
+/// Failure of an [`Encode`] or [`Decode`] implementation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error<E> {
+    /// The byte source or sink failed.
+    Io(E),
+    /// The bytes are structurally invalid or truncated.
+    Malformed,
+    /// The value cannot be represented by the codec (for example a host-defined
+    /// element that has no byte form).
+    Unsupported,
+}
+
+impl<E> From<E> for Error<E> {
+    fn from(error: E) -> Error<E> {
+        Error::Io(error)
+    }
+}
+
+/// Encodes a value into a byte sink.
+pub trait Encode {
+    /// Writes the value into `sink`.
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>>;
+
+    /// Encodes the value into a fresh byte vector.
+    fn to_bytes(&self) -> Result<Vec<u8>, Error<std::io::Error>> {
+        let mut bytes = Vec::new();
+        self.encode(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Decodes a value from a byte source.
+pub trait Decode: Sized {
+    /// Reads one value from `source`.
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>>;
+
+    /// Decodes a value from a complete byte slice.
+    ///
+    /// Trailing bytes are rejected; compose several values by calling
+    /// [`Decode::decode`] on the same source instead.
+    fn from_bytes(bytes: &[u8]) -> Result<Self, Error<std::io::Error>> {
+        let mut source = bytes;
+        let value = Self::decode(&mut source)?;
+        if !at_end(&mut source).map_err(Error::Io)? {
+            return Err(Error::Malformed);
+        }
+        Ok(value)
+    }
+}
+
+macro_rules! impl_int_codec {
+    ($ty:ty, $read:ident, $write:ident) => {
+        impl Encode for $ty {
+            fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+                $write(sink, *self)?;
+                Ok(())
+            }
+        }
+
+        impl Decode for $ty {
+            fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+                Ok($read(source)?)
+            }
+        }
+    };
+}
+
+impl_int_codec!(u8, read_u8, write_u8);
+impl_int_codec!(u16, read_u16, write_u16);
+impl_int_codec!(u32, read_u32, write_u32);
+impl_int_codec!(u64, read_u64, write_u64);
+
+impl Encode for f64 {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        write_f64(sink, *self)?;
+        Ok(())
+    }
+}
+
+impl Decode for f64 {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        Ok(read_f64(source)?)
+    }
+}
+
+impl Encode for bool {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        write_bool(sink, *self)?;
+        Ok(())
+    }
+}
+
+impl Decode for bool {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        Ok(read_bool(source)?)
+    }
+}
+
+impl Encode for str {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        let len = u32::try_from(self.len()).map_err(|_| Error::Unsupported)?;
+        write_u32(sink, len)?;
+        write_bytes(sink, self.as_bytes())?;
+        Ok(())
+    }
+}
+
+impl Encode for String {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        self.as_str().encode(sink)
+    }
+}
+
+impl Decode for String {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        let len = read_u32(source)? as usize;
+        let bytes = read_vec(source, len)?;
+        String::from_utf8(bytes).map_err(|_| Error::Malformed)
+    }
+}
+
+impl<T: Encode> Encode for [T] {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        let len = u32::try_from(self.len()).map_err(|_| Error::Unsupported)?;
+        write_u32(sink, len)?;
+        for item in self {
+            item.encode(sink)?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Encode> Encode for Vec<T> {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        self.as_slice().encode(sink)
+    }
+}
+
+impl<T: Decode> Decode for Vec<T> {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        let len = read_u32(source)? as usize;
+        let mut items = Vec::with_capacity(len.min(4096));
+        for _ in 0..len {
+            items.push(T::decode(source)?);
+        }
+        Ok(items)
+    }
+}
+
+impl<T: Encode> Encode for Option<T> {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        match self {
+            None => write_u8(sink, 0)?,
+            Some(value) => {
+                write_u8(sink, 1)?;
+                value.encode(sink)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: Decode> Decode for Option<T> {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        match read_u8(source)? {
+            0 => Ok(None),
+            1 => Ok(Some(T::decode(source)?)),
+            _ => Err(Error::Malformed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::{Decode, Encode, Error};
+
+    #[test]
+    fn primitives_round_trip() {
+        assert_eq!(u8::from_bytes(&7u8.to_bytes().unwrap()).unwrap(), 7);
+        assert_eq!(
+            u16::from_bytes(&0x1234u16.to_bytes().unwrap()).unwrap(),
+            0x1234
+        );
+        assert_eq!(
+            u32::from_bytes(&0x1234_5678u32.to_bytes().unwrap()).unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(
+            u64::from_bytes(&0x1234_5678_9abc_def0u64.to_bytes().unwrap()).unwrap(),
+            0x1234_5678_9abc_def0
+        );
+        let value = std::f64::consts::PI;
+        assert_eq!(
+            f64::from_bytes(&value.to_bytes().unwrap())
+                .unwrap()
+                .to_bits(),
+            value.to_bits()
+        );
+        assert!(bool::from_bytes(&true.to_bytes().unwrap()).unwrap());
+        assert!(!bool::from_bytes(&false.to_bytes().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn strings_and_containers_round_trip() {
+        let text = "ccineud".to_string();
+        assert_eq!(String::from_bytes(&text.to_bytes().unwrap()).unwrap(), text);
+
+        let values = vec![1.0, -2.5, 0.0];
+        assert_eq!(
+            Vec::<f64>::from_bytes(&values.to_bytes().unwrap()).unwrap(),
+            values
+        );
+
+        let maybe: Option<String> = Some("value".to_string());
+        assert_eq!(
+            Option::<String>::from_bytes(&maybe.to_bytes().unwrap()).unwrap(),
+            maybe
+        );
+        let none: Option<String> = None;
+        assert_eq!(
+            Option::<String>::from_bytes(&none.to_bytes().unwrap()).unwrap(),
+            none
+        );
+    }
+
+    #[test]
+    fn joined_values_round_trip() {
+        let bytes = [7u8.to_bytes().unwrap(), 9u8.to_bytes().unwrap()].concat();
+        let mut source: &[u8] = &bytes;
+        assert_eq!(u8::decode(&mut source).unwrap(), 7);
+        assert_eq!(u8::decode(&mut source).unwrap(), 9);
+        assert_eq!(source.len(), 0);
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut bytes = 7u8.to_bytes().unwrap();
+        bytes.push(0);
+        assert!(matches!(u8::from_bytes(&bytes), Err(Error::Malformed)));
+    }
+
+    #[test]
+    fn truncated_input_is_rejected() {
+        assert!(matches!(u32::from_bytes(&[1, 2]), Err(Error::Io(_))));
+        assert!(matches!(
+            String::from_bytes(&[0, 0, 0, 4, b'a']),
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_option_tag_is_rejected() {
+        assert!(matches!(
+            Option::<u8>::from_bytes(&[2]),
+            Err(Error::Malformed)
+        ));
+    }
+}

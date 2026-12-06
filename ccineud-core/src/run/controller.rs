@@ -1,9 +1,9 @@
 //! Step-size control.
 //!
 //! The step size is chosen from a discrete ladder. A step is capped by the
-//! next event time and by the requested end time; on a failed attempt the step
-//! is halved (bounded by the smallest level) and, once halving is no longer
-//! possible, the scheme switches to implicit Euler.
+//! next frequency-update boundary and by the requested end time; on a failed
+//! attempt the step is halved (bounded by the smallest level) and, once halving
+//! is no longer possible, the scheme switches to implicit Euler.
 //!
 //! The controller borrows the ladder from the configuration and evaluates the
 //! extrema on demand, so constructing it on the step path does not allocate.
@@ -60,9 +60,9 @@ impl<'a> Controller<'a> {
 
     /// Proposes a step not exceeding `remaining`.
     ///
-    /// The largest level that fits is chosen; an event (or the end of the
-    /// requested advance) truncates the step, and if the remaining span is
-    /// below the smallest level the span itself is used.
+    /// The largest level that fits is chosen; the end of the requested advance
+    /// truncates the step, and if the remaining span is below the smallest
+    /// level the span itself is used.
     pub fn propose(&self, remaining: f64) -> f64 {
         if !(remaining > 0.0) {
             return 0.0;
@@ -90,7 +90,7 @@ impl<'a> Controller<'a> {
         Some((dt * 0.5).max(self.min_step()))
     }
 
-    /// Starting scheme for a step: implicit Euler inside an event window,
+    /// Starting scheme for a step: implicit Euler inside a requested window,
     /// trapezoidal otherwise.
     pub fn scheme(&self, t: f64, implicit_until: f64) -> Scheme {
         if t < implicit_until {

@@ -3,7 +3,7 @@
 //! The two channels instantiate the assembly and solve code over two scalar
 //! types: `f64` for the DC channel and [`Complex64`] for the AC channel. The
 //! abstraction is a single [`Scalar`] trait; it never leaks into the interface
-//! or snapshot layers, which only ever see real scalars.
+//! or output-column layers, which only ever see real scalars.
 
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 
