@@ -1,0 +1,255 @@
+//! SCAFFOLDING ITEM
+//!
+//! Messages from render (the "front end") to main (the "back end").
+//!
+//! Render owns presentation and input; it turns user intent into these
+//! commands and never mutates the world itself. Main owns document and file
+//! lifecycle, world edits and simulation control, and answers with
+//! [`crate::proto::MainToRender`].
+//!
+//! Every command carries the document it addresses (or is a document-lifecycle
+//! command itself), so a stale message from a closed tab can be rejected
+//! without touching another document. Main replies only to the originating
+//! document; ordering within one document is preserved.
+
+use crate::math::{Transform, Vec3};
+use crate::registry::element::ElementDef;
+use crate::registry::expression::Symbol;
+use crate::registry::line::LineDef;
+use crate::registry::map::MapPreset;
+use crate::registry::object::MapObjectDef;
+use crate::registry::param::{ParamSet, Value};
+use crate::registry::{ContentHash, RegistryKey};
+
+use super::wire::{ObjectRef, TerminalRef};
+use super::DocId;
+
+/// SCAFFOLDING ITEM
+///
+/// Commands render sends to main.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderToMain {
+    /// Startup handshake: render announces the schema and content hash it was
+    /// built with. Main answers with [`crate::proto::MainToRender::Welcome`] or
+    /// rejects the session.
+    Hello {
+        /// Schema version of the render build.
+        schema: u16,
+        /// Content hash render was started with.
+        content: ContentHash,
+    },
+    /// Document lifecycle.
+    Document(DocumentCommand),
+    /// One world edit in one document.
+    Edit {
+        /// Target document.
+        doc: DocId,
+        /// The edit.
+        op: EditOp,
+    },
+    /// Simulation control in one document.
+    Simulation {
+        /// Target document.
+        doc: DocId,
+        /// The command.
+        command: SimCommand,
+    },
+    /// The selection changed; main mirrors it for rule evaluation and saves.
+    Selection {
+        /// Target document.
+        doc: DocId,
+        /// New selection.
+        selection: Selection,
+    },
+    /// Saves the document; `path` overrides the document's current path.
+    Save {
+        /// Target document.
+        doc: DocId,
+        /// Destination path, or `None` to save in place.
+        path: Option<Box<str>>,
+    },
+    /// Rebuilds the content registry from the content source. Only accepted
+    /// when the workspace is empty, because a loaded document is bound to the
+    /// content hash it was opened with.
+    ReloadContent,
+    /// Asks for an immediate frame even while the simulation is paused (used
+    /// after an edit).
+    RequestFrame {
+        /// Target document.
+        doc: DocId,
+    },
+    /// Liveness check.
+    Ping {
+        /// Echoed back in [`crate::proto::MainToRender::Pong`].
+        nonce: u32,
+    },
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Document lifecycle commands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocumentCommand {
+    /// Creates a document. Without a preset the document starts on an empty
+    /// sandbox world with no terrain.
+    New {
+        /// Starting scene preset, if any.
+        preset: Option<RegistryKey<MapPreset>>,
+    },
+    /// Opens a saved document.
+    Open {
+        /// File path, interpreted by main through `ccineud-lib`.
+        path: Box<str>,
+    },
+    /// Closes a document, dropping its session.
+    Close {
+        /// Target document.
+        doc: DocId,
+    },
+    /// Makes a document the active one.
+    Activate {
+        /// Target document.
+        doc: DocId,
+    },
+}
+
+/// SCAFFOLDING ITEM
+///
+/// One world edit.
+///
+/// Edits are expressed in content terms (definition keys, external ports,
+/// parameter keys), never in terms of simulation internals. Main validates the
+/// edit against the registry and the world invariants; an invalid edit produces
+/// a diagnostic and leaves the world unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditOp {
+    /// Places one element with explicit parameters; missing parameters take the
+    /// definition's defaults.
+    PlaceElement {
+        /// Definition.
+        proto: RegistryKey<ElementDef>,
+        /// Placement.
+        transform: Transform,
+        /// Parameter overrides.
+        params: ParamSet,
+    },
+    /// Removes one element and detaches its terminals.
+    RemoveElement {
+        /// Target.
+        element: ObjectRef,
+    },
+    /// Moves and/or rotates one object.
+    Move {
+        /// Target.
+        target: ObjectRef,
+        /// New placement.
+        transform: Transform,
+    },
+    /// Changes one parameter of one object.
+    SetParam {
+        /// Target.
+        target: ObjectRef,
+        /// Parameter key.
+        key: Symbol,
+        /// New value.
+        value: Value,
+    },
+    /// Renames one object; `None` restores the derived default name.
+    Rename {
+        /// Target.
+        target: ObjectRef,
+        /// New name.
+        name: Option<Box<str>>,
+    },
+    /// Connects two terminals, merging their nets.
+    Connect {
+        /// First terminal.
+        a: TerminalRef,
+        /// Second terminal.
+        b: TerminalRef,
+    },
+    /// Disconnects one terminal from its net.
+    Disconnect {
+        /// The terminal.
+        terminal: TerminalRef,
+    },
+    /// Draws one line along an exact path.
+    DrawLine {
+        /// Definition.
+        proto: RegistryKey<LineDef>,
+        /// Path in world coordinates.
+        path: Vec<Vec3>,
+        /// Parameter overrides.
+        params: ParamSet,
+    },
+    /// Removes one line.
+    RemoveLine {
+        /// Target.
+        line: ObjectRef,
+    },
+    /// Places one map object.
+    PlaceProp {
+        /// Definition.
+        proto: RegistryKey<MapObjectDef>,
+        /// Placement.
+        transform: Transform,
+    },
+    /// Removes one map object.
+    RemoveProp {
+        /// Target.
+        prop: ObjectRef,
+    },
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Simulation control.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SimCommand {
+    /// Starts or resumes stepping.
+    Run,
+    /// Pauses stepping; the state keeps its values.
+    Pause,
+    /// Advances exactly `steps` steps while paused.
+    Step {
+        /// Number of steps.
+        steps: u32,
+    },
+    /// Sets the real-time speed factor used to derive the wall-clock step
+    /// budget.
+    SetSpeed {
+        /// Factor; must be positive and finite.
+        speed: f32,
+    },
+    /// Switches the integration scheme.
+    SetScheme {
+        /// New scheme.
+        scheme: SimScheme,
+    },
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Integration scheme selected by the user; mirrors the core's `Scheme`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SimScheme {
+    /// Trapezoidal rule.
+    Trapezoidal,
+    /// Implicit Euler.
+    ImplicitEuler,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// The current selection.
+///
+/// Render owns selection; main mirrors it so that rules and saves see the same
+/// focus. `primary` is the object a property panel edits when several are
+/// selected.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    /// Focused object.
+    pub primary: Option<ObjectRef>,
+    /// All selected objects, including the primary.
+    pub objects: Vec<ObjectRef>,
+}
