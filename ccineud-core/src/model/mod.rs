@@ -84,7 +84,7 @@ impl Channel {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Channel;
 
     #[test]
     fn channel_round_trip() {

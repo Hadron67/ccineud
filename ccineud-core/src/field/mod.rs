@@ -318,7 +318,7 @@ impl Scalar for Complex64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Complex64, Scalar};
 
     #[test]
     fn complex_arithmetic() {

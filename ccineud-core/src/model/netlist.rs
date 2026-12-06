@@ -342,7 +342,7 @@ impl Netlist {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ElementId, ElementTerminal, ModelError, Netlist, NodeId};
     use crate::model::ElementData;
 
     fn netlist_with_resistor() -> (Netlist, NodeId, NodeId, ElementId) {

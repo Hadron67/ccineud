@@ -745,7 +745,10 @@ pub fn param_in_bounds(meta: &ParamMeta, value: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        param_in_bounds, Coefficients, ColumnCode, ColumnSpec, ElementPlan, ElementSpec,
+        InterfaceUnknown, ParamMeta, PlanTerm, SourceColumn, TerminalSpec, Unit, VarRef,
+    };
 
     #[test]
     fn spec_dimensions_are_counted() {

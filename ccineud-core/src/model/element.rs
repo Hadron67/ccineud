@@ -521,7 +521,10 @@ impl ElementOp for ElementData {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Code, Coefficients, ElementData, ElementOp, ElementPlan, ElementSpec, Generator, Lcc, Mat,
+        OutputCtx, PlanCtx, ResidualCtx, SourceCtx, StampCtx, Vsc, Waveform, EMPTY_MAT,
+    };
     use crate::field::Complex64;
     use crate::model::spec::SourceColumn;
     use crate::model::{Channel, Netlist};

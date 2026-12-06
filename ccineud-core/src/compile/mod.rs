@@ -998,7 +998,9 @@ pub(crate) fn plan_interface_slots(plan: &ElementPlan) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        check, compile, compile_reusing, Channel, Compiled, Diagnostics, Netlist, Position,
+    };
     use crate::diag::Code;
     use crate::ids::ElementId;
     use crate::ids::NodeId;

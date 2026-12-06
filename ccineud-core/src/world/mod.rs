@@ -679,7 +679,7 @@ fn occupied_elements(netlist: &Netlist) -> Vec<Option<crate::ids::ElementId>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{compile, Code, Config, DirtyLevel, ElementId, Netlist, State, World};
     use crate::config::{HMode, InitTarget, InitialPlan, InitialValue, Segment};
     use crate::ids::NodeId;
     use crate::linalg::Mat;

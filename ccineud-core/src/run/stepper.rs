@@ -394,7 +394,7 @@ fn debug_check_kcl(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{tick, BuildCtx, Config, Diagnostics, RunWorkspace, Scheme, State};
     use crate::compile::compile;
     use crate::config::{InitTarget, InitialValue, Segment};
     use crate::ids::NodeId;

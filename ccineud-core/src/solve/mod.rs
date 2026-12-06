@@ -45,7 +45,7 @@ pub struct ClusterNumeric {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BuildCtx, Numeric, TimeCtx};
     use crate::compile::{compile, Compiled};
     use crate::config::HMode;
     use crate::diag::Code;

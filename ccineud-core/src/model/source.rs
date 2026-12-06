@@ -294,7 +294,7 @@ pub(crate) fn source_coefficients(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Code, Complex64, Waveform};
     use crate::model::Channel;
 
     #[test]

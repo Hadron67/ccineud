@@ -269,7 +269,10 @@ pub fn evaluate_outputs(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        evaluate_outputs, gather_measurements, Channel, InterfaceStep, InterfaceWorkspace,
+        OutputStep, Work,
+    };
     use crate::compile::compile;
     use crate::field::Complex64;
     use crate::linalg::Mat;

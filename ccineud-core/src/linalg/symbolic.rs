@@ -1185,7 +1185,7 @@ fn run_bfs_levels(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{LocalBlock, Pattern, SparseMatrix, SymbolicError, SymbolicLu};
     use crate::linalg::dense::{DenseLu, Mat};
 
     /// Deterministic LCG, so the tests need no external rand crate.
@@ -1503,7 +1503,7 @@ mod tests {
 
 #[cfg(test)]
 mod complex_tests {
-    use super::*;
+    use super::{Pattern, SparseMatrix, SymbolicLu};
     use crate::field::Complex64;
 
     #[test]

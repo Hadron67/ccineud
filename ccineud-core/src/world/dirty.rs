@@ -105,7 +105,7 @@ impl Dirty {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Channel, Dirty, DirtyLevel};
 
     #[test]
     fn join_keeps_the_maximum_per_block() {

@@ -278,7 +278,12 @@ pub(crate) fn capacitor_network_coefficients(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        capacitor_coefficients, capacitor_network_coefficients, capacitor_network_fill_spec,
+        capacitor_network_plan, capacitor_plan, resistor_coefficients, resistor_fill_spec,
+        resistor_network_coefficients, resistor_network_fill_spec, resistor_network_plan,
+        resistor_plan, Coefficients, Complex64, ElementPlan, ElementSpec, Mat, StampCtx, VarRef,
+    };
     use crate::model::Channel;
     use crate::scheme::Scheme;
 

@@ -5,7 +5,7 @@
 //! rebuild scope, state carry-over and the no-panic guarantee for odd but legal
 //! netlists.
 
-use super::*;
+use super::{Config, Diagnostics, DirtyLevel, World};
 use crate::compile::compile;
 use crate::config::InitialPlan;
 use crate::diag::Code;

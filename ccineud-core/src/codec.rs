@@ -820,8 +820,12 @@ impl Decode for State {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ccineud_util::io::Error as IoError;
+    use super::{
+        Channel, Code, Complex64, Config, Diagnostic, ElementData, ElementId, Generator, HMode,
+        InitTarget, InitialPlan, InitialValue, Lcc, Mat, Netlist, NodeId, Scheme, Segment, State,
+        Vsc, Waveform,
+    };
+    use ccineud_util::io::{Decode, Encode, Error as IoError};
 
     fn sample_config() -> Config {
         Config {

@@ -520,7 +520,10 @@ fn analyze(l0m: &Mat) -> MutualAnalysis {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        mutual_coefficients, mutual_fill_spec, mutual_outputs, mutual_plan, Coefficients,
+        Complex64, ElementPlan, ElementSpec, Mat, MutualNetwork, StampCtx, VarRef,
+    };
     use crate::model::spec::SourceColumn;
     use crate::model::Channel;
     use crate::scheme::Scheme;

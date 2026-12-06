@@ -113,7 +113,7 @@ impl<T> IntoIterator for Set<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Set;
 
     #[test]
     fn set_stays_sorted_and_unique() {

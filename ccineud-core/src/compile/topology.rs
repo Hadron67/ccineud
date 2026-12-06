@@ -309,7 +309,7 @@ pub(crate) fn elements_by_cluster(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ElementSpec, Topology};
     use crate::model::{ElementData, ElementOp, Generator, Netlist};
 
     #[test]

@@ -858,7 +858,7 @@ impl DenseLu {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ArrayView, DenseError, DenseLu, Mat, MatView, MatViewMut};
 
     fn approx(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs()))

@@ -252,7 +252,7 @@ impl<S: Scalar> SparseMatrix<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Pattern, SparseMatrix};
 
     #[test]
     fn pattern_from_pairs_is_sorted_and_deduped() {

@@ -76,7 +76,7 @@ impl Columns {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Columns;
 
     #[test]
     fn columns_are_slices_of_one_buffer() {

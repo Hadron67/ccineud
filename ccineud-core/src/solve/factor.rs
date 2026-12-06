@@ -479,7 +479,7 @@ fn write_hy(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BTreeSet, Channel, Numeric, Scheme};
     use crate::compile::compile;
     use crate::model::{ElementData, Netlist, Waveform};
     use crate::solve::BuildCtx;
