@@ -5,32 +5,30 @@
 //! Render owns presentation and input; it turns user intent into these
 //! commands and never mutates the world itself. Main owns document and file
 //! lifecycle, world edits and simulation control, and answers with
-//! [`crate::proto::MainToRender`].
+//! [`crate::proto::ServerToClient`].
 //!
 //! Every command carries the document it addresses (or is a document-lifecycle
 //! command itself), so a stale message from a closed tab can be rejected
 //! without touching another document. Main replies only to the originating
 //! document; ordering within one document is preserved.
 
-use crate::math::{Transform, Vec3};
+use crate::expression::{Symbol, Value};
+use crate::math::Transform;
 use crate::registry::element::ElementDef;
-use crate::registry::expression::Symbol;
 use crate::registry::line::LineDef;
 use crate::registry::map::MapPreset;
-use crate::registry::object::MapObjectDef;
-use crate::registry::param::{ParamSet, Value};
+use crate::registry::param::ParamSet;
 use crate::registry::{ContentHash, RegistryKey};
 
-use super::wire::{ObjectRef, TerminalRef};
-use super::DocId;
+use super::{DocId, ObjectRef, TerminalRef, WaypointRef};
 
 /// SCAFFOLDING ITEM
 ///
 /// Commands render sends to main.
 #[derive(Clone, Debug, PartialEq)]
-pub enum RenderToMain {
+pub enum ClientToServer {
     /// Startup handshake: render announces the schema and content hash it was
-    /// built with. Main answers with [`crate::proto::MainToRender::Welcome`] or
+    /// built with. Main answers with [`crate::proto::ServerToClient::Welcome`] or
     /// rejects the session.
     Hello {
         /// Schema version of the render build.
@@ -54,7 +52,7 @@ pub enum RenderToMain {
         /// The command.
         command: SimCommand,
     },
-    /// The selection changed; main mirrors it for rule evaluation and saves.
+    /// The selection changed; main mirrors it for saves and UI state.
     Selection {
         /// Target document.
         doc: DocId,
@@ -80,7 +78,7 @@ pub enum RenderToMain {
     },
     /// Liveness check.
     Ping {
-        /// Echoed back in [`crate::proto::MainToRender::Pong`].
+        /// Echoed back in [`crate::proto::ServerToClient::Pong`].
         nonce: u32,
     },
 }
@@ -133,14 +131,14 @@ pub enum EditOp {
         /// Parameter overrides.
         params: ParamSet,
     },
-    /// Removes one element and detaches its terminals.
+    /// Removes one element; it must no longer be referenced by a line.
     RemoveElement {
-        /// Target.
+        /// Target; must be an [`crate::proto::ObjectKind::Element`].
         element: ObjectRef,
     },
-    /// Moves and/or rotates one object.
+    /// Moves and/or rotates one element.
     Move {
-        /// Target.
+        /// Target; must be an [`crate::proto::ObjectKind::Element`].
         target: ObjectRef,
         /// New placement.
         transform: Transform,
@@ -154,14 +152,14 @@ pub enum EditOp {
         /// New value.
         value: Value,
     },
-    /// Renames one object; `None` restores the derived default name.
+    /// Renames one object.
     Rename {
         /// Target.
         target: ObjectRef,
         /// New name.
-        name: Option<Box<str>>,
+        name: Box<str>,
     },
-    /// Connects two terminals, merging their nets.
+    /// Connects two element terminals, merging their nets.
     Connect {
         /// First terminal.
         a: TerminalRef,
@@ -173,31 +171,23 @@ pub enum EditOp {
         /// The terminal.
         terminal: TerminalRef,
     },
-    /// Draws one line along an exact path.
-    DrawLine {
+    /// Places one line between two element ports, through element waypoints.
+    PlaceLine {
         /// Definition.
         proto: RegistryKey<LineDef>,
-        /// Path in world coordinates.
-        path: Vec<Vec3>,
+        /// Endpoint on the first side.
+        from: TerminalRef,
+        /// Endpoint on the second side.
+        to: TerminalRef,
+        /// Waypoints the route passes through, in order from `from` to `to`.
+        waypoints: Vec<WaypointRef>,
         /// Parameter overrides.
         params: ParamSet,
     },
-    /// Removes one line.
+    /// Removes one line; the waypoints it occupied become free.
     RemoveLine {
-        /// Target.
+        /// Target; must be an [`crate::proto::ObjectKind::Line`].
         line: ObjectRef,
-    },
-    /// Places one map object.
-    PlaceProp {
-        /// Definition.
-        proto: RegistryKey<MapObjectDef>,
-        /// Placement.
-        transform: Transform,
-    },
-    /// Removes one map object.
-    RemoveProp {
-        /// Target.
-        prop: ObjectRef,
     },
 }
 
@@ -243,7 +233,7 @@ pub enum SimScheme {
 ///
 /// The current selection.
 ///
-/// Render owns selection; main mirrors it so that rules and saves see the same
+/// Render owns selection; main mirrors it so that saves and UI state see the same
 /// focus. `primary` is the object a property panel edits when several are
 /// selected.
 #[derive(Clone, Debug, Default, PartialEq)]

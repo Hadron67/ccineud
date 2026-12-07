@@ -9,25 +9,22 @@
 //!
 //! Layout:
 //! * [`chunk`]: tile rules, noise and chunk generation;
-//! * [`scene`]: applying an authored starting scene to a world;
-//! * [`placement`]: the placement predicate shared by the ghost preview and by
-//!   the edit commit.
+//! * [`scene`]: applying an authored starting scene to a world.
 //!
 //! Error policy: a content problem (unknown key, unbound symbol, bad port) is
 //! reported as an error; a *design* rejection (this object may not stand here) is
-//! a normal `Ok(false)` from the predicate and never an error.
+//! left to the edit layer and is not a generation failure.
 
 pub mod chunk;
-pub mod placement;
 pub mod scene;
 
-pub use crate::registry::expression::EvalError;
 pub use chunk::{
     generate_chunk, generate_tile, noise, resolve_target, Chunk, ChunkPos, Tile, TilePos,
     TileRuleScope,
 };
-pub use placement::{check_placement, PlacementCtx, PlacementError};
 pub use scene::{apply_scene, build_start_scene, resolve_terminal, validate_scene, SceneError};
+
+use crate::expression::EvalError;
 
 /// SCAFFOLDING ITEM
 ///

@@ -22,6 +22,8 @@
 mod id;
 pub mod io;
 mod slab;
+pub mod bitset;
+pub mod svg;
 
 pub use id::Id;
 pub use slab::{Entry, Slab, SlabError};

@@ -15,10 +15,10 @@ use super::ContentError;
 ///
 /// Builds the localization table.
 ///
-/// Expected contents: names and descriptions for every element, line, map object,
-/// tile type, map specification, scene preset, tag, metric, rule and data table;
-/// command, panel and tutorial strings live in the renderer's own translation
-/// files and are not duplicated here.
+/// Expected contents: names and descriptions for every element, line, tile type,
+/// map specification, scene preset, tag, symbol and model; command, panel and
+/// tutorial strings live in the renderer's own translation files and are not
+/// duplicated here.
 pub(super) fn build() -> Result<Registry<L10nKey>, ContentError> {
     let mut builder = RegistryBuilder::new();
     // TODO: add the default zh-CN texts, keyed by their stable identifiers.

@@ -4,13 +4,17 @@
 //!
 //! A model is a list of vector/extrusion primitives in metres, model-local. Two
 //! consumers use the same data: render extrudes the polygons and draws lines for
-//! the main 3D view, and main uses the terminal anchors to route conductors to
-//! the exact terminal positions instead of guessing.
+//! the main 3D view, and main uses the terminal and waypoint anchors to route
+//! conductors to the exact positions instead of guessing.
 //!
-//! Anchor contract: `anchors[i].port == i` and there is exactly one anchor per
-//! external port of the owning definition. Position, normal and direction are in
-//! model-local space; the world transform of the object maps them into the world.
+//! Anchor contract: `external_ports[i]` is the model port of external port `i`,
+//! and there is exactly one entry per external port of the owning definition. Each
+//! waypoint of the definition has one input and one output model port in
+//! `waypoint_ports`; a line entering the waypoint uses the input port and leaves
+//! through the output port. Position, normal and direction are model-local; the
+//! world transform of the object maps them into the world.
 
+use crate::expression::InstList;
 use crate::math::{Aabb, Rgba, Vec2, Vec3};
 
 use super::L10nKey;
@@ -68,12 +72,10 @@ pub enum ModelShape {
 
 /// SCAFFOLDING ITEM
 ///
-/// The attachment point of one external port on a model.
+/// The attachment point of one external port or waypoint side on a model.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TerminalAnchor {
-    /// Port index; anchors are stored in ascending port order.
-    pub port: u16,
-    /// World position once the object transform is applied.
+pub struct ModelPort {
+    /// Position in model-local metres.
     pub position: Vec3,
     /// Unit outward normal, i.e. the direction a conductor leaves the terminal.
     pub normal: Vec3,
@@ -84,31 +86,77 @@ pub struct TerminalAnchor {
 
 /// SCAFFOLDING ITEM
 ///
+/// Index of one [`ModelPort`] inside [`Model3DDef::port_defs`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelPortId(u16);
+
+impl ModelPortId {
+    /// SCAFFOLDING ITEM
+    ///
+    /// Builds an index.
+    pub const fn new(index: u16) -> ModelPortId {
+        ModelPortId(index)
+    }
+
+    /// SCAFFOLDING ITEM
+    ///
+    /// Raw index.
+    pub const fn index(self) -> u16 {
+        self.0
+    }
+}
+
+/// SCAFFOLDING ITEM
+///
 /// One 3D model.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ModelDef {
+pub struct Model3DDef {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,
     /// Primitives.
     pub primitives: Vec<ModelShape>,
-    /// Terminal anchors, one per external port.
-    pub anchors: Vec<TerminalAnchor>,
+    /// Attachment points referenced by `external_ports` and `waypoint_ports`.
+    pub port_defs: Vec<ModelPort>,
+    /// Model port of each external port, in terminal order.
+    pub external_ports: Vec<ModelPortId>,
+    /// Input and output model ports of each waypoint, indexed by waypoint.
+    pub waypoint_ports: Vec<(ModelPortId, ModelPortId)>,
     /// Bounding box of the primitives, used for culling and camera fitting.
     pub bounds: Aabb,
 }
 
-impl ModelDef {
+impl Model3DDef {
     /// SCAFFOLDING ITEM
     ///
-    /// Anchor of one external port.
-    pub fn anchor(&self, port: u16) -> Option<&TerminalAnchor> {
-        self.anchors.iter().find(|anchor| anchor.port == port)
+    /// Attachment point of one external port, by external port index.
+    pub fn external_port(&self, index: usize) -> Option<&ModelPort> {
+        let id = self.external_ports.get(index)?;
+        self.port_defs.get(id.index() as usize)
     }
 
     /// SCAFFOLDING ITEM
     ///
-    /// Number of anchors.
-    pub fn anchor_count(&self) -> u32 {
-        self.anchors.len() as u32
+    /// Input and output attachment points of one waypoint, by waypoint index.
+    pub fn waypoint_ports(&self, index: usize) -> Option<(&ModelPort, &ModelPort)> {
+        let (input, output) = self.waypoint_ports.get(index)?;
+        let input = self.port_defs.get(input.index() as usize)?;
+        let output = self.port_defs.get(output.index() as usize)?;
+        Some((input, output))
     }
+}
+
+/// SCAFFOLDING ITEM
+///
+/// A predicate-programmed choice: the first selector whose predicate is true
+/// decides the data used, typically a drawing variant or an alternative port set.
+///
+/// `predicate` is evaluated against the object's state values; the last selector
+/// of a list must have a predicate that is true for every state, so a choice is
+/// always defined.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selector<T> {
+    /// The predicate program; true selects `data`.
+    pub predicate: InstList,
+    /// Selected data.
+    pub data: T,
 }

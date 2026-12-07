@@ -6,7 +6,7 @@
 //! definitions, so adding an element with an existing tag set needs no rule
 //! change.
 
-use crate::registry::element::TagDef;
+use crate::registry::tag::TagDef;
 use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
@@ -16,8 +16,8 @@ use super::ContentError;
 /// Builds the tag table.
 ///
 /// Expected groups: voltage classes (`tag.voltage.hv`, `.mv`, `.lv`), device
-/// roles (`tag.role.generator`, `.load`, `.source`, `.transformer`, `.breaker`),
-/// and map object roles (`tag.map.building`, `.equipment`, `.decoration`).
+/// roles (`tag.role.generator`, `.load`, `.source`, `.transformer`, `.breaker`)
+/// and building roles (`tag.role.building`, `.decoration`).
 pub(super) fn build(l10n: &Registry<L10nKey>) -> Result<Registry<TagDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
     // TODO: add one TagDef per tag, resolving its description in `l10n`.

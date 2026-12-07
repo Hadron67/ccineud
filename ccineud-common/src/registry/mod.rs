@@ -3,14 +3,13 @@
 //! Registry data: the immutable, deterministic content tables a world is
 //! compiled against.
 //!
-//! The tables describe *what content exists* (element definitions, tiles, map
-//! specifications, symbols, models, metrics and rules); they contain no
-//! runtime state. `ccineud-main` builds the full [`Registries`] once at startup
-//! from a [`crate::content::ContentSource`] (feature `content`), validates it,
+//! The tables describe *what content exists* (element and line definitions, tags,
+//! tiles, symbols, 3D models, map specifications and scene presets); they contain
+//! no runtime state. `ccineud-main` builds the full [`Registries`] once at startup
+//! from a `ccineud-common::content::ContentSource` (feature `content`), validates it,
 //! holds the master copy and clones it into every opened document.
-//! `ccineud-render` never enables `content`: it receives [`RegistryMeta`], which
-//! carries the schema version, the content hash and a [`Presentation`]
-//! projection of the tables it is allowed to look at.
+//! `ccineud-render` receives the same tables in the startup handshake, so both
+//! sides interpret one schema instead of keeping separate presentation copies.
 //!
 //! Determinism contract: every table is keyed by a stable ASCII key and stored
 //! in ascending key order, so the same content source always produces the same
@@ -24,35 +23,19 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
 pub mod element;
-pub mod expression;
 pub mod line;
 pub mod map;
 pub mod model;
-pub mod object;
 pub mod param;
-pub mod rule;
 pub mod symbol;
-pub mod tile;
+pub mod tag;
 
-pub use element::{
-    DimDef, ElementDef, ElementPrimitive, ElementVisual, InternalNet, InternalPort, PortDef,
-    SourceForm, StateVarDef, TagDef, TagSet,
-};
-pub use expression::{BinaryOp, EvalError, EvalScope, Expr, Func, Symbol, UnaryOp};
-pub use line::{LineDef, LineGeometryStyle, LineVisual};
-pub use map::{ChunkSize, MapPreset, MapSize, MapSpec, Scene, SceneOp, SceneTerminal};
-pub use model::{ModelDef, ModelShape, TerminalAnchor};
-pub use object::{MapObjectDef, ObjectKind, ObjectVisual, PlacementRule};
-pub use param::{ParamDef, ParamSet, ParamType, Value};
-pub use rule::{
-    ColumnDef, DataPresetDef, DataTableDef, MetricDef, MetricKind, RuleDef, RuleTarget, Severity,
-};
-pub use symbol::{
-    OneLineSymbolDef, SymbolAnchor, SymbolShape, SymbolText, SymbolVariant, TextAlign,
-};
-pub use tile::{
-    LayerBlend, LayerDef, TileCategory, TileRule, TileRuleTarget, TileTypeDef, TileVisual,
-};
+use element::ElementDef;
+use line::LineDef;
+use map::{MapPreset, MapSpec, TileRegistry};
+use model::Model3DDef;
+use symbol::OneLineSymbolDef;
+use tag::TagDef;
 
 /// SCAFFOLDING ITEM
 ///
@@ -121,20 +104,6 @@ impl<T> RegistryKey<T> {
     /// Raw slot index.
     pub const fn index(self) -> u32 {
         self.index
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Re-tags the same slot index for another entry type.
-    ///
-    /// Only meaningful for registries built in lockstep over the same keys
-    /// (for example [`ElementDef`] and [`ElementVisual`]); the caller must
-    /// guarantee that both tables have the same keys in the same order.
-    pub fn cast<U>(self) -> RegistryKey<U> {
-        RegistryKey {
-            index: self.index,
-            _maker: PhantomData,
-        }
     }
 }
 
@@ -282,6 +251,16 @@ impl<T: Clone> Clone for Registry<T> {
     }
 }
 
+impl<T: PartialEq> PartialEq for Registry<T> {
+    /// SCAFFOLDING ITEM
+    ///
+    /// Two tables are equal when they hold equal entries under equal keys in the
+    /// same order.
+    fn eq(&self, other: &Registry<T>) -> bool {
+        self.elems == other.elems && self.keys == other.keys
+    }
+}
+
 impl<T> Default for Registry<T> {
     /// SCAFFOLDING ITEM
     ///
@@ -316,6 +295,9 @@ pub enum RegistryBuildError {
     DuplicateKey(Box<str>),
     /// An entry has an empty stable key.
     EmptyKey,
+    /// A table-specific invariant was violated (for example a tile without
+    /// states, or a state range that overflows).
+    Invalid(&'static str),
 }
 
 impl fmt::Display for RegistryBuildError {
@@ -328,6 +310,7 @@ impl fmt::Display for RegistryBuildError {
                 write!(f, "duplicate registry key `{key}`")
             }
             RegistryBuildError::EmptyKey => f.write_str("empty registry key"),
+            RegistryBuildError::Invalid(reason) => write!(f, "invalid table entry: {reason}"),
         }
     }
 }
@@ -416,23 +399,6 @@ impl<T> RegistryBuilder<T> {
         let (keys, elems) = entries.into_iter().unzip();
         Ok(Registry { elems, keys })
     }
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Projects one table into another while preserving its stable keys and slot
-/// order. Used to derive every presentation table from its definition table, so
-/// that [`RegistryKey::cast`] stays valid between the two.
-fn project<A, B>(table: &Registry<A>, mut f: impl FnMut(&A) -> B) -> Registry<B> {
-    let mut builder = RegistryBuilder::with_capacity(table.len());
-    for (key, value) in table.iter() {
-        if let Some(stable) = table.key_of(key) {
-            builder.add(stable, f(value));
-        }
-    }
-    builder
-        .finish()
-        .expect("projection preserves the stable keys of its source table")
 }
 
 /// SCAFFOLDING ITEM
@@ -592,46 +558,35 @@ impl ContentHasher {
 
 /// SCAFFOLDING ITEM
 ///
-/// The full content registry held by `ccineud-main`.
+/// The full content registry held by `ccineud-main` and sent to `ccineud-render`.
 ///
 /// One process builds one instance (or none, before content is loaded) and
 /// clones it per document. `schema` and `content_hash` travel with every save
-/// and every message; a mismatch is rejected, never repaired. The presentation
-/// projection handed to render is [`Registries::presentation`].
-#[derive(Clone, Debug)]
+/// and every message; a mismatch is rejected, never repaired.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Registries {
     /// Registry schema version.
     pub schema: u16,
     /// Hash of every table below, computed after assembly.
     pub content_hash: ContentHash,
-    /// Element definitions (electrical behaviour + parameters).
-    pub element_def: Registry<ElementDef>,
+    /// Localization entries.
+    pub l10n: Registry<L10nKey>,
     /// Tags used by rules and by the UI.
     pub tag: Registry<TagDef>,
-    /// Metrics (measured quantities).
-    pub metric: Registry<MetricDef>,
-    /// Alarm, statistic and goal rules.
-    pub rule: Registry<RuleDef>,
-    /// Data tables (parameter catalogues).
-    pub table: Registry<DataTableDef>,
-    /// Preset rows of data tables.
-    pub data_preset: Registry<DataPresetDef>,
+    /// Tile types with their flat state ranges.
+    pub tiles: TileRegistry,
     /// Single-line symbols.
     pub symbol: Registry<OneLineSymbolDef>,
-    /// 3D map models with terminal anchors.
-    pub model: Registry<ModelDef>,
-    /// Map object definitions (buildings, equipment, decoration).
-    pub object_def: Registry<MapObjectDef>,
+    /// 3D map models with terminal and waypoint anchors.
+    pub model: Registry<Model3DDef>,
+    /// Element definitions (electrical behaviour + parameters).
+    pub element_def: Registry<ElementDef>,
     /// Line (branch) definitions.
     pub line_def: Registry<LineDef>,
-    /// Tile types.
-    pub tile_type: Registry<TileTypeDef>,
     /// Map specifications.
     pub map_spec: Registry<MapSpec>,
     /// Scene presets: a map specification plus its starting scene.
     pub map_preset: Registry<MapPreset>,
-    /// Localization entries.
-    pub l10n: Registry<L10nKey>,
 }
 
 impl Registries {
@@ -648,109 +603,15 @@ impl Registries {
     /// SCAFFOLDING ITEM
     ///
     /// Cross-table validation: every referenced key must exist, every element
-    /// must have one symbol anchor per external port, every symbol variant must
-    /// expose the ports its element declares, rule expressions must only use
-    /// declared names, and table rows must match their column schema.
+    /// must expose one symbol anchor and one model external port per port, every
+    /// `waypoint_count` must match the model's waypoint anchors, every map
+    /// palette and rule target must be a registered tile, and every tile must
+    /// have at least one state.
     ///
     /// Returns every issue found (not just the first) so that a content author
     /// sees the whole list at once.
     pub fn validate(&self) -> Result<(), Vec<ContentIssue>> {
         todo!("walk the cross references of every table")
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Projects the render-facing subset. Cloning is a one-time startup cost;
-    /// render never keeps the electrical tables.
-    pub fn presentation(&self) -> Presentation {
-        Presentation {
-            l10n: self.l10n.clone(),
-            element: project(&self.element_def, ElementDef::visual),
-            line: project(&self.line_def, LineDef::visual),
-            object: project(&self.object_def, MapObjectDef::visual),
-            tile: project(&self.tile_type, TileTypeDef::visual),
-            symbol: self.symbol.clone(),
-            model: self.model.clone(),
-            map_spec: self.map_spec.clone(),
-            map_preset: self.map_preset.clone(),
-            table: self.table.clone(),
-        }
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Header plus presentation projection, the payload of the startup
-    /// handshake to render.
-    pub fn meta(&self) -> RegistryMeta {
-        RegistryMeta {
-            schema: self.schema,
-            content_hash: self.content_hash,
-            presentation: self.presentation(),
-        }
-    }
-}
-
-/// SCAFFOLDING ITEM
-///
-/// The render-facing registry projection.
-///
-/// Tables that render needs are cloned as whole tables; tables that render must
-/// not interpret (electrical definitions, rule predicates) are projected down to
-/// their visual part:
-/// * `element`, `line`, `object` and `tile` are built in lockstep with the
-///   corresponding definition tables, so `RegistryKey::cast` converts between
-///   the two;
-/// * `table` and `map_preset` are carried as-is because the UI renders them;
-/// * every type here is presentation-only: the only expressions it carries are
-///   the symbol variant selectors, evaluated against the values in a
-///   [`crate::proto::Snapshot`].
-#[derive(Clone, Debug, Default)]
-pub struct Presentation {
-    /// Localization entries.
-    pub l10n: Registry<L10nKey>,
-    /// Visual part of the element definitions.
-    pub element: Registry<ElementVisual>,
-    /// Visual part of the line definitions.
-    pub line: Registry<LineVisual>,
-    /// Visual part of the map object definitions.
-    pub object: Registry<ObjectVisual>,
-    /// Visual part of the tile types.
-    pub tile: Registry<TileVisual>,
-    /// Single-line symbols.
-    pub symbol: Registry<OneLineSymbolDef>,
-    /// 3D map models.
-    pub model: Registry<ModelDef>,
-    /// Map specifications (palette, layers and rules).
-    pub map_spec: Registry<MapSpec>,
-    /// Scene presets, for the start page and the new-document dialog.
-    pub map_preset: Registry<MapPreset>,
-    /// Data tables rendered by the parameter UI.
-    pub table: Registry<DataTableDef>,
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Startup handshake payload: schema version, content hash and the presentation
-/// projection. Main sends it to render exactly once per content load; render
-/// rejects messages that carry a different schema or hash.
-#[derive(Clone, Debug, Default)]
-pub struct RegistryMeta {
-    /// Registry schema version.
-    pub schema: u16,
-    /// Content hash of the full registry.
-    pub content_hash: ContentHash,
-    /// Presentation projection.
-    pub presentation: Presentation,
-}
-
-impl PartialEq for RegistryMeta {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Two projections are interchangeable exactly when they carry the same
-    /// schema and the same content hash: the projection is a pure function of
-    /// the full registry, so the hash already determines it.
-    fn eq(&self, other: &RegistryMeta) -> bool {
-        self.schema == other.schema && self.content_hash == other.content_hash
     }
 }
 
@@ -776,13 +637,12 @@ pub enum ContentIssueCode {
     /// An element's external ports cannot be matched to its symbol or model
     /// anchors.
     PortMismatch,
-    /// An expression names a parameter, state or dimension the definition does
-    /// not declare.
+    /// An expression names a parameter or state the definition does not declare.
     UnboundSymbol,
     /// A parameter default violates its own type or bounds.
     BadDefault,
-    /// A data table row does not match its column schema.
-    BadRow,
+    /// A tile has no states, or its state range or map palette is inconsistent.
+    BadTile,
     /// A map palette, layer or rule references content of the wrong kind.
     BadMapRule,
     /// The content hash does not match a freshly recomputed one.

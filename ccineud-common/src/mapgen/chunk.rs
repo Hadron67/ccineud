@@ -9,13 +9,12 @@
 //! The same call on two platforms returns the same bytes, which lets main stream
 //! chunks on demand and render re-generate a chunk it evicted.
 //!
-//! A chunk stores terrain only: tile type, elevation and visual variant.
-//! Objects on top are world objects, placed by the user or by the starting
-//! scene.
+//! A chunk stores terrain only: a flat [`TileStateId`] and an elevation per tile.
+//! Elements and lines on top are world objects, placed by the user or by the
+//! starting scene.
 
-use crate::registry::expression::{EvalError, EvalScope, Symbol};
-use crate::registry::map::MapSpec;
-use crate::registry::tile::{TileRuleTarget, TileTypeDef};
+use crate::expression::{EvalError, EvalScope, Symbol, Value};
+use crate::registry::map::{MapSpec, TileId, TileRuleTarget, TileStateId};
 use crate::registry::{Registries, RegistryKey};
 
 use super::MapGenError;
@@ -48,12 +47,10 @@ pub struct ChunkPos {
 /// One generated tile.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Tile {
-    /// Produced tile type.
-    pub ty: RegistryKey<TileTypeDef>,
+    /// Flat visual state; resolve through [`crate::registry::map::TileRegistry`].
+    pub state: TileStateId,
     /// Elevation in metres above the map datum.
     pub elevation: f32,
-    /// Visual variant index; below the tile type's `variants`.
-    pub variant: u16,
 }
 
 /// SCAFFOLDING ITEM
@@ -117,35 +114,28 @@ impl EvalScope for TileRuleScope {
     /// SCAFFOLDING ITEM
     ///
     /// Unbound: tile rules have no parameters.
-    fn param(&self, _key: &Symbol) -> Option<f64> {
+    fn param(&self, _key: &Symbol) -> Option<Value> {
         None
     }
 
     /// SCAFFOLDING ITEM
     ///
     /// Unbound: tile rules have no object state.
-    fn state(&self, _key: &Symbol) -> Option<f64> {
+    fn state(&self, _key: &Symbol) -> Option<Value> {
         None
     }
 
     /// SCAFFOLDING ITEM
     ///
     /// `x`, `z`, `elev` and `noise`.
-    fn dim(&self, key: &Symbol) -> Option<f64> {
+    fn dim(&self, key: &Symbol) -> Option<Value> {
         match key.as_str() {
-            "x" => Some(self.x as f64),
-            "z" => Some(self.z as f64),
-            "elev" => Some(self.elevation as f64),
-            "noise" => Some(self.noise as f64),
+            "x" => Some(Value::F64(f64::from(self.x))),
+            "z" => Some(Value::F64(f64::from(self.z))),
+            "elev" => Some(Value::F64(f64::from(self.elevation))),
+            "noise" => Some(Value::F64(f64::from(self.noise))),
             _ => None,
         }
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Unbound: tile rules read no registry metric.
-    fn metric(&self, _metric: RegistryKey<crate::registry::rule::MetricDef>) -> Option<f64> {
-        None
     }
 }
 
@@ -154,10 +144,11 @@ impl EvalScope for TileRuleScope {
 /// Generates one chunk.
 ///
 /// Steps: for every tile, evaluate the map rules in declaration order, take the
-/// first match, resolve its [`TileRuleTarget`] deterministically and derive the
-/// elevation from the rule expression or the tile type. The seed is combined
-/// with the tile coordinate and the map seed for the noise field and for the
-/// weighted choice.
+/// first match, resolve its [`TileRuleTarget`] deterministically, derive the
+/// elevation from the rule expression (zero when absent), and pick one of the
+/// tile's states with a deterministic hash of the tile coordinate. The seed is
+/// combined with the tile coordinate and the map seed for the noise field and for
+/// the weighted choice.
 pub fn generate_chunk(
     regs: &Registries,
     map: RegistryKey<MapSpec>,
@@ -197,7 +188,7 @@ pub fn noise(seed: u64, x: i32, z: i32) -> f32 {
 
 /// SCAFFOLDING ITEM
 ///
-/// Resolves a rule target to one tile type.
+/// Resolves a rule target to one [`TileId`].
 ///
 /// Weighted targets use a deterministic hash of the tile coordinate as the
 /// choice index; weights must be positive and finite.
@@ -205,7 +196,7 @@ pub fn resolve_target(
     target: &TileRuleTarget,
     seed: u64,
     pos: TilePos,
-) -> Result<RegistryKey<TileTypeDef>, MapGenError> {
+) -> Result<TileId, MapGenError> {
     let _ = (target, seed, pos);
     todo!()
 }

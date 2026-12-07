@@ -3,14 +3,13 @@
 //! Map specifications and scene presets of the first content pack.
 //!
 //! A specification describes terrain; a preset adds the exact starting grid. The
-//! starting scenes here are authored with [`SceneOp`]s, so the tutorial's first
-//! network is always the same regardless of the terrain seed.
+//! starting scenes here are authored with [`crate::registry::map::SceneOp`]s, so
+//! the tutorial's first network is always the same regardless of the terrain
+//! seed.
 
 use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;
-use crate::registry::map::{MapPreset, MapSpec};
-use crate::registry::object::MapObjectDef;
-use crate::registry::tile::TileTypeDef;
+use crate::registry::map::{MapPreset, MapSpec, TileRegistry};
 use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
@@ -24,10 +23,10 @@ use super::ContentError;
 /// layers, tile rules and seed.
 pub(super) fn specs(
     l10n: &Registry<L10nKey>,
-    tiles: &Registry<TileTypeDef>,
+    tiles: &TileRegistry,
 ) -> Result<Registry<MapSpec>, ContentError> {
     let mut builder = RegistryBuilder::new();
-    // TODO: add one MapSpec per terrain recipe.
+    // TODO: add one MapSpec per terrain recipe, resolving palette tiles by key.
     builder.finish().map_err(ContentError::from)
 }
 
@@ -37,14 +36,13 @@ pub(super) fn specs(
 ///
 /// Each preset binds one map specification to a starting scene: the tutorial
 /// grid, the sandbox with no objects, and the campaign's initial substation
-/// network. Starting scenes reference element, line and object definitions by key
-/// so that a definition rename is caught by [`ContentError::MissingReference`].
+/// network. Starting scenes reference element and line definitions by key so that
+/// a definition rename is caught by [`ContentError::MissingReference`].
 pub(super) fn presets(
     l10n: &Registry<L10nKey>,
     specs: &Registry<MapSpec>,
     elements: &Registry<ElementDef>,
     lines: &Registry<LineDef>,
-    objects: &Registry<MapObjectDef>,
 ) -> Result<Registry<MapPreset>, ContentError> {
     let mut builder = RegistryBuilder::new();
     // TODO: add one MapPreset per starting scenario, with its SceneOp list.

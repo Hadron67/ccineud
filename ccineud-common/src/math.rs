@@ -1,13 +1,13 @@
 //! SCAFFOLDING ITEM
 //!
-//! Geometric value types shared by the registry, the world, the map generator,
-//! the line geometry and the protocol.
+//! Geometric value types shared by the registry, the world, the map generator
+//! and the protocol.
 //!
 //! Frame: right-handed, Z-up, metres. `x` points east, `y` north and `z` up.
 //! Angles are radians and denote a yaw around `+z`. Coordinates are `f32`
 //! because they end up in the per-frame snapshot and in the renderer; physical
 //! scalars (resistances, voltages) stay `f64` and live in
-//! [`crate::registry::param::Value`].
+//! [`crate::expression::Value`].
 //!
 //! The types are plain data: no allocation, no interior mutability, no
 //! trigonometry hidden behind operators.

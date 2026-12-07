@@ -7,18 +7,18 @@
 //! content pack is not part of the render binary and cannot be reached from it.
 //!
 //! A [`ContentSource`] constructs the complete [`Registries`] at startup:
-//! element, line and map object definitions, tile types, map specifications and
-//! scene presets, single-line symbols and 3D models with terminal anchors, plus
-//! metrics, alarm rules, data tables and presets and the starting scenes of the
-//! scene presets. Main validates the result and holds it; it never patches a
-//! registry afterwards.
+//! element and line definitions, tile types and their state ranges, map
+//! specifications and scene presets, single-line symbols and 3D models with
+//! external-port and waypoint anchors. Main validates the result and holds it; it
+//! never patches a registry afterwards.
 //!
 //! Construction contract (the determinism the content hash depends on):
 //! * one builder per table, filled in a fixed phase order: localization, tags,
 //!   tiles, symbols, models, then definitions that reference them;
 //! * references are resolved by stable key (`Registry::find`), never by
 //!   insertion order;
-//! * every table is sealed by [`crate::registry::RegistryBuilder`], which sorts by stable key;
+//! * every table is sealed by [`crate::registry::RegistryBuilder`] or
+//!   [`crate::registry::map::TileRegistryBuilder`], which sort by stable key;
 //! * the hash is computed last, from the sealed tables.
 //!
 //! The module is a scaffold: the shape of every builder is fixed, the actual
@@ -33,8 +33,6 @@ mod l10n;
 mod lines;
 mod maps;
 mod models;
-mod objects;
-mod rules;
 mod symbols;
 mod tags;
 mod tiles;
@@ -143,42 +141,31 @@ pub fn build_builtin() -> Result<Registries, ContentError> {
 ///
 /// Phase-ordered assembly of every table.
 ///
-/// The order is the dependency order documented in the module comment. The
-/// presentation tables are derived from the definition tables by main, not here;
-/// this function only fills the source tables.
+/// The order is the dependency order documented in the module comment; each
+/// builder receives the already sealed tables it references.
 fn assemble() -> Result<Registries, ContentError> {
     let l10n = l10n::build()?;
     let tag = tags::build(&l10n)?;
-    let tile_type = tiles::build(&l10n)?;
+    let tiles = tiles::build(&l10n)?;
     let symbol = symbols::build(&l10n)?;
     let model = models::build(&l10n)?;
     let element_def = elements::build(&l10n, &tag, &symbol, &model)?;
-    let line_def = lines::build(&l10n, &tag, &symbol, &model)?;
-    let object_def = objects::build(&l10n, &tile_type, &model)?;
-    let metric = rules::metrics(&l10n, &tag)?;
-    let rule = rules::rules(&l10n, &tag, &metric)?;
-    let table = rules::tables(&l10n)?;
-    let data_preset = rules::presets(&l10n, &table)?;
-    let map_spec = maps::specs(&l10n, &tile_type)?;
-    let map_preset = maps::presets(&l10n, &map_spec, &element_def, &line_def, &object_def)?;
+    let line_def = lines::build(&l10n, &tag)?;
+    let map_spec = maps::specs(&l10n, &tiles)?;
+    let map_preset = maps::presets(&l10n, &map_spec, &element_def, &line_def)?;
 
     let mut regs = Registries {
         schema: SCHEMA_VERSION,
         content_hash: ContentHash::ZERO,
-        element_def,
+        l10n,
         tag,
-        metric,
-        rule,
-        table,
-        data_preset,
+        tiles,
         symbol,
         model,
-        object_def,
+        element_def,
         line_def,
-        tile_type,
         map_spec,
         map_preset,
-        l10n,
     };
     regs.content_hash = regs.recompute_hash();
     Ok(regs)

@@ -21,17 +21,17 @@
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
+use crate::registry::element::ElementPort;
 use crate::registry::ContentHash;
 
-pub mod command;
-pub mod event;
-pub mod snapshot;
-pub mod wire;
+pub mod c2s;
+pub mod s2c;
 
-pub use command::{DocumentCommand, EditOp, RenderToMain, Selection, SimCommand, SimScheme};
-pub use event::{DiagnosticWire, DocumentInfo, MainToRender, SaveOutcome, SimStatus};
-pub use snapshot::{AlarmWire, BranchColumns, ElementColumns, Snapshot};
-pub use wire::{ElementWire, LineWire, ObjectKind, ObjectRef, PropWire, SceneGraph, TerminalRef};
+pub use c2s::{ClientToServer, DocumentCommand, EditOp, Selection, SimCommand, SimScheme};
+pub use s2c::{
+    DiagnosticWire, DocumentInfo, ElementFrame, LineFrame, SaveOutcome, SceneElement, SceneGraph,
+    SceneLine, ServerToClient, Severity, SimStatus, Snapshot,
+};
 
 /// SCAFFOLDING ITEM
 ///
@@ -89,6 +89,57 @@ pub struct SchemaTag {
 
 /// SCAFFOLDING ITEM
 ///
+/// Kind of a world object referenced by the protocol.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectKind {
+    /// Element instance.
+    Element,
+    /// Line instance.
+    Line,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Reference to one world object by kind and arena slot index.
+///
+/// The index is the `Slab` slot the scene graph of the same document last sent;
+/// render uses it only as an opaque correlation key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectRef {
+    /// Kind.
+    pub kind: ObjectKind,
+    /// Arena slot index.
+    pub index: u32,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Reference to one external port of one element.
+///
+/// `element` is the element's arena slot index; terminals are addressed by
+/// external port index because that is the identity content assigns, never by
+/// the simulation's internal numbering.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TerminalRef {
+    /// Element arena slot index.
+    pub element: u32,
+    /// External port index.
+    pub port: ElementPort,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Reference to one waypoint slot of one element.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WaypointRef {
+    /// Element arena slot index.
+    pub element: u32,
+    /// Waypoint index on that element.
+    pub waypoint: u32,
+}
+
+/// SCAFFOLDING ITEM
+///
 /// Direction of one message.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
@@ -104,9 +155,9 @@ pub enum Direction {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     /// Render to main.
-    Render(RenderToMain),
+    Render(ClientToServer),
     /// Main to render.
-    Main(MainToRender),
+    Main(ServerToClient),
 }
 
 impl Message {
