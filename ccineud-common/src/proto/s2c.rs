@@ -14,17 +14,26 @@
 //! replaces the replica and carries every slab entry, including vacant slots, so
 //! slot handles survive a resend. After that, every
 //! [`ServerToClient::WorkspaceUpdate`] is applied in order to the last state, so
-//! both sides hold equal workspaces. A lost update makes a handle silently point
-//! at another object; replicas are compared with
+//! both sides hold equal object workspaces. A lost update makes a handle silently
+//! point at another object; replicas are compared with
 //! [`crate::world::Workspace::sync_hash`] and repaired by another whole
 //! workspace. A frame may refer only to objects present in the last applied
 //! state. A [`ServerToClient::Fatal`] ends the session and invalidates
 //! everything after it.
+//!
+//! Terrain is a second, independent stream. The workspace carries only the
+//! per-document [`crate::world::terrain::TerrainInfo`]; chunk cells arrive as
+//! [`ServerToClient::TerrainChunks`], [`ServerToClient::TerrainChunkUpdated`]
+//! and [`ServerToClient::TerrainUnloaded`], scoped by a
+//! [`TerrainViewId`](crate::world::terrain::TerrainViewId). A lost terrain update
+//! is repaired by resending one chunk, never by resending the workspace.
 
 use ccineud_util::id::Id;
 
 use crate::registry::Registries;
+use crate::world::chunk::ChunkPos;
 use crate::world::sync::WorkspaceDeltaUpdate;
+use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot, TerrainViewId};
 use crate::world::{Document, Element, Line, Workspace};
 
 use super::ObjectRef;
@@ -42,13 +51,15 @@ pub enum ServerToClient {
         /// The complete content registry of the session.
         registries: Box<Registries>,
     },
-    /// The complete workspace: every document and world, with the exact slab
-    /// layout of main, including vacant slots.
+    /// The complete object workspace: every document, object world and terrain
+    /// metadata, with the exact slab layout of main, including vacant slots.
     ///
-    /// Sent once after [`ServerToClient::Welcome`] and again in answer to
+    /// Terrain chunk cells are not part of this message; they arrive through the
+    /// separate terrain stream. Sent once after [`ServerToClient::Welcome`] and
+    /// again in answer to
     /// [`crate::proto::ClientToServer::RequestWorkspace`]. It replaces the
-    /// replica wholesale, which is the only safe repair after a lost update
-    /// because the slot handles must keep their meaning.
+    /// replica wholesale, which is the only safe repair after a lost object
+    /// update because the slot handles must keep their meaning.
     Workspace {
         /// The authoritative state.
         state: Box<Workspace>,
@@ -57,6 +68,49 @@ pub enum ServerToClient {
     WorkspaceUpdate {
         /// The changes, to apply in order.
         updates: Vec<WorkspaceDeltaUpdate>,
+    },
+    /// Raw terrain snapshots of newly loaded chunks.
+    ///
+    /// Sent in batches after a [`crate::proto::TerrainViewCommand::Set`] and in
+    /// answer to a resync. The `view` field selects the render-side terrain
+    /// view; messages for an older view are dropped.
+    TerrainChunks {
+        /// Document whose terrain is shown.
+        doc: Id<Document>,
+        /// View the chunks belong to.
+        view: TerrainViewId,
+        /// Snapshots, at most `TERRAIN_CHUNKS_PER_MESSAGE` per message.
+        chunks: Vec<Box<TerrainChunkSnapshot>>,
+    },
+    /// One loaded chunk changed by one or more painted tiles.
+    ///
+    /// The delta carries the revision it must apply to; a mismatch makes render
+    /// request a fresh snapshot instead of guessing.
+    TerrainChunkUpdated {
+        /// Document whose terrain is shown.
+        doc: Id<Document>,
+        /// View the update belongs to.
+        view: TerrainViewId,
+        /// Chunk that changed.
+        pos: ChunkPos,
+        /// Changed cells.
+        delta: Box<TerrainChunkDelta>,
+    },
+    /// Chunks left the visible window and were dropped by main.
+    TerrainUnloaded {
+        /// Document whose terrain is shown.
+        doc: Id<Document>,
+        /// View the chunks belonged to.
+        view: TerrainViewId,
+        /// Chunks render must drop.
+        chunks: Vec<ChunkPos>,
+    },
+    /// Main terminated a terrain view (document closed or view target invalid).
+    TerrainViewReset {
+        /// Document whose terrain view ends.
+        doc: Id<Document>,
+        /// View being ended.
+        view: TerrainViewId,
     },
     /// One simulation frame of one document.
     ///

@@ -1,7 +1,7 @@
 //! SCAFFOLDING ITEM
 //!
-//! The world object model shared by main and render: the chunked terrain,
-//! elements, nets and lines, all owned by slot arenas.
+//! The world object model shared by main and render: elements, nets and lines,
+//! all owned by slot arenas.
 //!
 //! The world is pure data plus the small set of structural edits main performs
 //! on it. Simulation state (the compiled netlist, the run state, the
@@ -10,10 +10,11 @@
 //! core's netlist; render holds a replica of the whole [`Workspace`] and applies
 //! [`sync::WorkspaceDeltaUpdate`] messages in order.
 //!
-//! The map is infinite. Terrain is therefore not one grid but a
-//! [`ChunkMap`]: a generator plus the chunks that were edited.
-//! Only dirty chunks are kept in memory and written to a document, so a large
-//! untouched world costs nothing to store.
+//! Terrain is *not* part of this object graph. The map is infinite, so terrain
+//! is stored separately as [`terrain::Terrain`] on main and as
+//! [`terrain::TerrainView`] on render; only the latter is loaded by chunk. The
+//! objects in this module are mirrored in full on both sides, which is why slot
+//! handles remain meaningful in commands, selections and frames.
 //!
 //! There are two kinds of objects:
 //! * **Elements** are placed, occupy map tiles and never move on their own. They
@@ -39,11 +40,11 @@
 //! * every line endpoint addresses an element port of its declared range, and the
 //!   two endpoints belong to different elements;
 //! * `from_port <= to_port`, and each line waypoint is listed in the referenced
-//!   element's `waypoints_lines` slot with the same line and position;
-//! * every stored tile state resolves in `regs.tiles`.
+//!   element's `waypoints_lines` slot with the same line and position.
 
 pub mod chunk;
 pub mod sync;
+pub mod terrain;
 
 use std::fmt;
 
@@ -56,10 +57,9 @@ use crate::expression::{Symbol, Value};
 use crate::math::Transform;
 use crate::registry::element::{ElementDef, ElementPort};
 use crate::registry::line::LineDef;
-use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{Registries, RegistryKey};
 
-use chunk::{ChunkMap, TilePos};
+use terrain::TerrainInfo;
 
 /// SCAFFOLDING ITEM
 ///
@@ -177,8 +177,6 @@ pub enum WorldError {
     TerminalAlreadyConnected,
     /// The terminal is not connected.
     TerminalNotConnected,
-    /// The state id does not belong to the world's tile registry.
-    UnknownTile,
     /// An invariant of the world was violated.
     Invariant(&'static str),
 }
@@ -197,7 +195,6 @@ impl fmt::Display for WorldError {
             WorldError::ElementInUse => f.write_str("element is still referenced by a line"),
             WorldError::TerminalAlreadyConnected => f.write_str("terminal already connected"),
             WorldError::TerminalNotConnected => f.write_str("terminal not connected"),
-            WorldError::UnknownTile => f.write_str("tile state is not in the registry"),
             WorldError::Invariant(message) => write!(f, "world invariant violated: {message}"),
         }
     }
@@ -205,21 +202,21 @@ impl fmt::Display for WorldError {
 
 /// SCAFFOLDING ITEM
 ///
-/// The game world: registries, terrain and the object arenas.
+/// The electrical world: registries and the object arenas.
 ///
-/// A world consists of objects on top of the infinite, chunked terrain.
+/// Terrain is deliberately not part of this type. The infinite map is stored as
+/// [`terrain::Terrain`] on main and streamed to render as a
+/// [`terrain::TerrainView`]; the world here is mirrored in full on both sides, so
+/// slot handles stay valid across commands, selections and frames.
+///
 /// Elements are immovable and occupy map tiles; lines connect element ports and
 /// may pass through element waypoints.
 ///
-/// Saving writes the terrain source plus the dirty chunks and the object arenas;
-/// clean terrain is regenerated on load, so the save size depends on how much of
-/// the map was actually edited.
+/// Saving writes the object arenas only; the document file adds the terrain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
     /// Content the world was built against.
     pub regs: Registries,
-    /// Infinite terrain; only dirty chunks are stored and saved.
-    pub terrain: ChunkMap,
     /// Electrical nodes.
     pub nets: Slab<Net>,
     /// Element instances.
@@ -231,38 +228,17 @@ pub struct World {
 impl World {
     /// SCAFFOLDING ITEM
     ///
-    /// An empty world on top of a registry clone and the terrain of `preset`.
+    /// An empty object world on top of a registry clone.
     ///
-    /// The terrain starts clean: nothing is materialized until the first tile is
-    /// edited. `preset::terrain` must reference states of `regs.tiles`; main
-    /// resolves and validates the preset before calling this.
-    pub fn new(regs: Registries, preset: &MapPreset) -> World {
+    /// The terrain is created separately from the document's map preset, so a
+    /// world can be built before its terrain is loaded.
+    pub fn new(regs: Registries) -> World {
         World {
             regs,
-            terrain: ChunkMap::new(preset.terrain.clone()),
             nets: Slab::new(),
             elements: Slab::new(),
             lines: Slab::new(),
         }
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Terrain state at one tile of the infinite map.
-    pub fn tile(&self, pos: TilePos) -> TileStateId {
-        self.terrain.state_at(&self.regs.tiles, pos)
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Overwrites one tile of the terrain.
-    ///
-    /// This is the only terrain edit: it materializes the containing chunk, which
-    /// then becomes dirty and is written by the next save. Rejects a state id the
-    /// registry does not know.
-    pub fn set_tile(&mut self, pos: TilePos, state: TileStateId) -> Result<(), WorldError> {
-        let _ = (pos, state);
-        todo!("validate the state and materialize the chunk")
     }
 
     /// SCAFFOLDING ITEM
@@ -372,44 +348,42 @@ impl World {
 
     /// SCAFFOLDING ITEM
     ///
-    /// Checks the world invariants; used by document loading and by the
+    /// Checks the object invariants; used by document loading and by the
     /// integration harness.
     ///
-    /// The walk is non-recursive: every element, net, line and materialized chunk
-    /// is visited once from the arenas.
+    /// The walk is non-recursive: every element, net and line is visited once from
+    /// the arenas. Terrain is checked separately by [`terrain::Terrain`].
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         let _ = self;
-        todo!("walk elements, nets, lines and terrain")
+        todo!("walk elements, nets and lines")
     }
 
     /// SCAFFOLDING ITEM
     ///
-    /// Serializes the world as the document line format.
+    /// Serializes the object arenas.
     ///
-    /// The stream starts with the schema version and the content hash; a reader
-    /// rejects a document whose content hash differs from its registry before
-    /// decoding any object. Then come the terrain (source and dirty chunks only)
-    /// and the three arenas in a fixed order. Vacant slots are preserved
-    /// (`Slab::entry` / `Slab::from_entries`) so that handles in other parts of the
-    /// document keep addressing the same objects.
+    /// This writes only the three arenas in a fixed order; the document file adds
+    /// the content header and the terrain (see [`terrain::Terrain::save`]).
+    /// Vacant slots are preserved (`Slab::entry` / `Slab::from_entries`) so that
+    /// handles in other parts of the document keep addressing the same objects.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         let _ = (sink, self);
-        todo!("write the header, the terrain and the three arenas")
+        todo!("write the three arenas")
     }
 
     /// SCAFFOLDING ITEM
     ///
-    /// Reads a world written by [`World::save`] against the given registry.
+    /// Reads object arenas written by [`World::save`] against the given registry.
     ///
-    /// The header is checked before any object is decoded: a mismatching schema or
-    /// content hash is [`CodecError::Malformed`] (or a caller-level error), never a
+    /// The content header is checked by the document loader before this is
+    /// called; a mismatching schema or content hash is rejected there, never a
     /// silently reinterpreted world.
     pub fn load<R: Read + ?Sized>(
         source: &mut R,
         regs: Registries,
     ) -> Result<World, CodecError<R::Err>> {
         let _ = (source, regs);
-        todo!("read and verify the header, then rebuild the terrain and arenas")
+        todo!("read the three arenas")
     }
 
     /// SCAFFOLDING ITEM
@@ -455,16 +429,23 @@ pub enum DocumentStatus {
 
 /// SCAFFOLDING ITEM
 ///
-/// One open document: its world plus the tab metadata both sides display.
+/// One open document: its object world, terrain metadata and the tab metadata
+/// both sides display.
 ///
 /// The content registry inside [`Document::world`] is main's clone of the
 /// session registry. It is not part of the workspace wire form: the replica
 /// builds its worlds from the registry received in
 /// [`crate::proto::ServerToClient::Welcome`].
+///
+/// [`Document::terrain`] is only metadata: the authoritative terrain chunks live
+/// in main's `Terrain`, and render keeps a `TerrainView` for the active document.
+/// The workspace stream therefore never carries chunk cells.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
-    /// The document's world.
+    /// The document's electrical object world.
     pub world: World,
+    /// Terrain generator and tile scale, used to build the terrain stores.
+    pub terrain: TerrainInfo,
     /// Displayed title (file stem, or "untitled N").
     pub title: Str,
     /// File path once the document has been saved or opened.
@@ -486,12 +467,19 @@ pub struct Document {
 /// keep the same slab layout, including vacant slots and the free list. An
 /// update that is lost or applied twice makes a handle silently address another
 /// object; that is a bug, and [`Workspace::sync_hash`] exposes it by
-/// fingerprinting the whole replica for comparison.
+/// fingerprinting the object replica for comparison.
+///
+/// Terrain is not part of the workspace. The infinite map is streamed separately
+/// by [`crate::proto::ServerToClient::TerrainChunks`]; only the document's
+/// [`TerrainInfo`] travels here. Consequently `sync_hash` covers documents,
+/// object arenas and terrain metadata, never chunk cells.
 ///
 /// Invariants:
 /// * `opened_doc` is either vacant or addresses an occupied document;
 /// * a document's world is built against the session's registry, so all
-///   documents share one schema and content hash.
+///   documents share one schema and content hash;
+/// * every live document has a matching authoritative terrain on main and may
+///   have at most one loaded terrain view on render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Workspace {
     /// Open documents in tab order.

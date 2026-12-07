@@ -5,8 +5,9 @@
 //! Main owns the authoritative workspace: it mutates the workspace and emits a
 //! [`WorkspaceDeltaUpdate`] for every change. Render holds a replica and applies
 //! the same stream in order, so after applying an update both sides hold equal
-//! workspaces. The initial copy travels as one whole [`Workspace`]; a divergent
-//! replica is replaced by another whole workspace, never repaired by guessing.
+//! object workspaces. The initial copy travels as one whole [`Workspace`]; a
+//! divergent replica is replaced by another whole workspace, never repaired by
+//! guessing.
 //!
 //! Identity is the slot handle itself: messages name objects by
 //! [`Id<T>`](ccineud_util::id::Id), exactly the handle the owning arena uses.
@@ -18,11 +19,18 @@
 //! carries the slabs, including vacant entries, so a resync preserves every
 //! handle.
 //!
-//! Because divergence is silent, every replica can be fingerprinted with
+//! Terrain is deliberately outside this stream. The infinite map is the only
+//! unbounded part of the world; it is split into [`crate::world::terrain`] and
+//! synchronised by chunk with independent revisions. A document carried here
+//! includes its object arenas and its [`TerrainInfo`](crate::world::terrain::TerrainInfo)
+//! but no chunk cells, so a whole workspace resend never ships explored terrain.
+//!
+//! Because object divergence is silent, every replica can be fingerprinted with
 //! [`Workspace::sync_hash`]. Tests and debug builds compare the two hashes to
 //! detect a desync and bisect the update that caused it. The hash is
-//! deterministic and covers the documents, the worlds, the vacant slots and the
-//! free lists, so equal hashes mean the same future slot allocation.
+//! deterministic and covers the documents, the object worlds, the terrain
+//! metadata, the vacant slots and the free lists; chunk cells are covered by
+//! [`crate::world::terrain::TerrainView::hash`] instead.
 //!
 //! The content registries are session-wide and arrive once in
 //! [`crate::proto::ServerToClient::Welcome`]; neither a whole workspace nor a
@@ -32,19 +40,18 @@
 use ccineud_util::id::Id;
 use ccineud_util::str::Str;
 
-use super::chunk::TilePos;
 use super::{Document, DocumentStatus, Element, Line, Net, Workspace};
-use crate::registry::tile::TileStateId;
 
 /// SCAFFOLDING ITEM
 ///
-/// Deterministic digest of a whole [`Workspace`].
+/// Deterministic digest of a whole object [`Workspace`].
 ///
-/// Two replicas that were kept in sync produce the same hash. Any difference —
-/// a document, an object field, a terrain tile, a vacant slot or a free-list
-/// link — changes it, which is what makes a lost update detectable even though
-/// [`Id`](ccineud_util::id::Id) handles themselves cannot tell that they point
-/// at the wrong object.
+/// Two replicas that were kept in sync produce the same hash. Any object-side
+/// difference — a document, an object field, a terrain metadata field, a vacant
+/// slot or a free-list link — changes it, which is what makes a lost update
+/// detectable even though [`Id`](ccineud_util::id::Id) handles themselves cannot
+/// tell that they point at the wrong object. Terrain chunk cells are not part of
+/// this hash.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorkspaceHash([u8; 32]);
 
@@ -54,13 +61,15 @@ impl Workspace {
     /// Computes the fingerprint of this replica.
     ///
     /// The walk is deterministic and non-recursive: documents in slot order,
-    /// then each world's terrain, nets, elements and lines in slot order,
-    /// including vacant slots and the free-list links. Floats enter by bit
-    /// pattern, so two runs and two platforms agree. This is a diagnostic and
-    /// test aid; it is not saved and never travels in the delta stream.
+    /// then each world's nets, elements and lines in slot order, including vacant
+    /// slots and the free-list links, plus the per-document terrain metadata.
+    /// Floats enter by bit pattern, so two runs and two platforms agree. Terrain
+    /// chunk cells are excluded; they have their own per-chunk revisions. This is
+    /// a diagnostic and test aid; it is not saved and never travels in the delta
+    /// stream.
     pub fn sync_hash(&self) -> WorkspaceHash {
         let _ = self;
-        todo!("fold the document slabs and every world into a workspace digest")
+        todo!("fold the document slabs and every object world into a workspace digest")
     }
 }
 
@@ -70,9 +79,10 @@ impl Workspace {
 ///
 /// Tags are append-only on the wire: a released tag is never reused or
 /// reordered, and removing a variant leaves a hole. A document carried by
-/// [`WorkspaceDeltaUpdate::DocumentInserted`] includes its terrain (source and
-/// dirty chunks), its object arenas (with vacant slots and free lists) and its
-/// tab metadata. The content registry is never part of the message.
+/// [`WorkspaceDeltaUpdate::DocumentInserted`] includes its object arenas (with
+/// vacant slots and free lists), its per-document terrain metadata and its tab
+/// metadata; terrain chunk cells are streamed separately by chunk and never
+/// appear here. The content registry is never part of the message.
 ///
 /// Every variant names the slot it modifies; the receiver inserts at that slot,
 /// updates or removes it, and therefore keeps the same handle space. Updates
@@ -87,7 +97,7 @@ pub enum WorkspaceDeltaUpdate {
     DocumentInserted {
         /// Slot the document occupies.
         doc: Id<Document>,
-        /// Document body, including terrain, arenas and tab metadata.
+        /// Document body: object arenas, terrain metadata and tab metadata.
         document: Box<Document>,
     },
     /// A document was closed; its slot becomes vacant on both sides.
@@ -195,15 +205,5 @@ pub enum WorldDeltaUpdate {
     NetRemoved {
         /// Slot the net occupied.
         net: Id<Net>,
-    },
-    /// One terrain tile was painted.
-    ///
-    /// The containing chunk is materialized on both sides, so the receiver's
-    /// save set stays equal to main's.
-    Tile {
-        /// Tile position in the infinite map.
-        pos: TilePos,
-        /// New state.
-        state: TileStateId,
     },
 }

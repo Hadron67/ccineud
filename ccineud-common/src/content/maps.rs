@@ -28,6 +28,7 @@ pub(super) fn presets(
 ) -> Result<Registry<MapPreset>, ContentError> {
     let mut builder = RegistryBuilder::new();
     let _ = (l10n, tiles);
-    // TODO: add one MapPreset per terrain recipe, resolving state ids by tile key.
+    // TODO: add one MapPreset per terrain recipe, resolving state ids by tile key
+    // and setting its tile size.
     builder.finish().map_err(ContentError::from)
 }

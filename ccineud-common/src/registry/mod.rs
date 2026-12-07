@@ -603,8 +603,8 @@ impl Registries {
     /// Cross-table validation: every referenced key must exist, every element
     /// must expose one symbol anchor and one model external port per port, every
     /// `waypoint_count` must match the model's waypoint anchors, every tile must
-    /// have at least one state, and every terrain preset must reference states of
-    /// the tile table.
+    /// have at least one state, and every terrain preset must have a positive,
+    /// finite `tile_size_m` and reference states of the tile table.
     ///
     /// Returns every issue found (not just the first) so that a content author
     /// sees the whole list at once.

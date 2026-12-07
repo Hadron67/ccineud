@@ -15,6 +15,10 @@
 //!
 //! Chunks are generated from a [`TileSource`] and are therefore pure data: no
 //! thread, no I/O and no random number generator is involved while querying.
+//!
+//! [`ChunkMap`] is the authoritative storage on main. Render keeps only the
+//! loaded window in [`crate::world::terrain::TerrainView`], which stores a
+//! [`Chunk`] per loaded position and can generate a clean chunk locally.
 
 use std::collections::HashMap;
 
@@ -92,6 +96,21 @@ impl ChunkMap {
             source,
             chunks: HashMap::new(),
         }
+    }
+
+    /// SCAFFOLDING ITEM
+    ///
+    /// Generator of virgin chunks.
+    pub fn source(&self) -> &TileSource {
+        &self.source
+    }
+
+    /// SCAFFOLDING ITEM
+    ///
+    /// The stored chunk, or `None` when the chunk still equals the generated
+    /// terrain.
+    pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
+        self.chunks.get(&pos)
     }
 
     /// SCAFFOLDING ITEM

@@ -327,4 +327,10 @@ pub struct MapPreset {
     pub name: RegistryKey<L10nKey>,
     /// Terrain of virgin chunks.
     pub terrain: TileSource,
+    /// Edge length of one map tile, in metres; positive and finite.
+    ///
+    /// The value is copied into the document's terrain metadata and is part of
+    /// the content hash, because it defines the world-to-tile mapping used by
+    /// chunk streaming.
+    pub tile_size_m: f32,
 }

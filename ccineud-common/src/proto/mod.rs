@@ -17,6 +17,12 @@
 //! identical; a divergence makes a handle silently point at another object and
 //! is detected with [`crate::world::Workspace::sync_hash`].
 //!
+//! Terrain is the exception to full mirroring: render only loads a window of
+//! chunks and asks for it with [`TerrainViewCommand`]. The workspace carries the
+//! per-document [`crate::world::terrain::TerrainInfo`] but no chunk cells;
+//! terrain snapshots, deltas and unloads form an independent stream scoped by
+//! [`crate::world::terrain::TerrainViewId`].
+//!
 //! Wire contract:
 //! * every message starts with [`MAGIC`], a `u16` protocol version and a `u8`
 //!   direction tag, followed by the body;
@@ -27,8 +33,9 @@
 //! * the registry schema version and content hash are checked once, in the
 //!   handshake, and travel with every save; a mismatch is rejected rather than
 //!   reinterpreted;
-//! * workspace updates are applied in order; a client that detects a gap asks
-//!   for a whole workspace instead of guessing;
+//! * workspace updates are applied in order; a client that detects an object gap
+//!   asks for a whole workspace instead of guessing; a terrain revision gap asks
+//!   for that one chunk's snapshot;
 //! * a message larger than [`MAX_MESSAGE_BYTES`] is rejected before allocation.
 
 use ccineud_util::id::Id;
@@ -41,12 +48,17 @@ use crate::world::{Element, Line};
 pub mod c2s;
 pub mod s2c;
 
-pub use c2s::{ClientToServer, DocumentCommand, EditOp, Selection, SimCommand, SimScheme};
+pub use c2s::{
+    ClientToServer, DocumentCommand, EditOp, Selection, SimCommand, SimScheme, TerrainViewCommand,
+};
 pub use s2c::{
     DiagnosticWire, ElementFrame, LineFrame, SaveOutcome, ServerToClient, Severity, Snapshot,
 };
 
 pub use crate::world::sync::{WorkspaceDeltaUpdate, WorldDeltaUpdate};
+pub use crate::world::terrain::{
+    TerrainChunkDelta, TerrainChunkSnapshot, TerrainViewError, TerrainViewId,
+};
 pub use crate::world::DocumentStatus;
 
 /// SCAFFOLDING ITEM
@@ -58,7 +70,7 @@ pub const MAGIC: [u8; 4] = *b"CCND";
 ///
 /// Version of the message framing. Bumped when the envelope changes; the
 /// registry schema is a separate version carried in [`SchemaTag`].
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// SCAFFOLDING ITEM
 ///
