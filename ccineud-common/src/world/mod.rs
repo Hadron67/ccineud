@@ -481,11 +481,12 @@ pub struct Document {
 /// one.
 ///
 /// Main owns the authoritative instance and mutates it; render keeps a replica
-/// and applies the matching [`sync::WorkspaceDeltaUpdate`] stream. Handles in
-/// `docs` and in the documents' worlds are local to one side; the wire addresses
-/// objects by [`sync::ObjId`] instead. Both copies keep the same slab layout:
-/// every insertion and removal is mirrored in emission order, which is what
-/// makes the [`Id`] references inside the world objects valid on the replica.
+/// and applies the matching [`sync::WorkspaceDeltaUpdate`] stream. Messages name
+/// objects by the same [`Id`] slot handles the arenas use, so both copies must
+/// keep the same slab layout, including vacant slots and the free list. An
+/// update that is lost or applied twice makes a handle silently address another
+/// object; that is a bug, and [`Workspace::sync_hash`] exposes it by
+/// fingerprinting the whole replica for comparison.
 ///
 /// Invariants:
 /// * `opened_doc` is either vacant or addresses an occupied document;

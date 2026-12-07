@@ -9,14 +9,18 @@
 //! [`crate::world::sync::WorkspaceDeltaUpdate`] messages, plus frames and
 //! diagnostics.
 //!
-//! Every command addresses an open document by its stable
-//! [`crate::world::sync::ObjId`], and every object inside an edit by the same
-//! kind of id. A command that refers to an object removed since render last saw
-//! it is rejected; it can never address whatever reused the slot.
+//! Every command addresses an open document and its objects by the slot handles
+//! of the shared workspace. A handle is meaningful only against the workspace
+//! revision both sides hold; a command from a divergent replica may address
+//! another object. Divergence is detected with
+//! [`crate::world::Workspace::sync_hash`] and repaired by a whole
+//! workspace resend, not by guessing.
 //!
 //! Main replies only to the originating document; ordering within one document
-//! is preserved. A stale command from a closed tab is rejected without touching
+//! is preserved. A command whose slot is vacant is rejected without touching
 //! another document.
+
+use ccineud_util::id::Id;
 
 use crate::expression::{Symbol, Value};
 use crate::math::Transform;
@@ -25,7 +29,6 @@ use crate::registry::line::LineDef;
 use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
 use crate::world::chunk::TilePos;
-use crate::world::sync::ObjId;
 use crate::world::{Document, Element, Line};
 
 use super::{ObjectRef, TerminalRef, WaypointRef};
@@ -49,28 +52,28 @@ pub enum ClientToServer {
     /// One world edit in one document.
     Edit {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// The edit.
         op: EditOp,
     },
     /// Simulation control in one document.
     Simulation {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// The command.
         command: SimCommand,
     },
     /// The selection changed; main mirrors it for saves and UI state.
     Selection {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// New selection.
         selection: Selection,
     },
     /// Saves the document; `path` overrides the document's current path.
     Save {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// Destination path, or `None` to save in place.
         path: Option<Box<str>>,
     },
@@ -82,14 +85,14 @@ pub enum ClientToServer {
     /// after an edit).
     RequestFrame {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
     },
-    /// Asks for the workspace to be rebuilt.
+    /// Asks for the whole workspace to be resent.
     ///
-    /// Render drops its replica and sends this after it detects a gap or cannot
-    /// apply an update; main answers with the insertion stream that rebuilds the
-    /// current state (documents first, then their objects) using the same object
-    /// ids, instead of guessing.
+    /// Render sends this after it detects a gap or cannot apply an update; main
+    /// answers with [`crate::proto::ServerToClient::Workspace`], which replaces
+    /// the replica. A lost update can make a slot handle address another object,
+    /// so a rebuild is the only safe repair.
     RequestWorkspace,
     /// Liveness check.
     Ping {
@@ -117,12 +120,12 @@ pub enum DocumentCommand {
     /// Closes a document, dropping its session.
     Close {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
     },
     /// Makes a document the active one.
     Activate {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
     },
 }
 
@@ -149,12 +152,12 @@ pub enum EditOp {
     /// Removes one element; it must no longer be referenced by a line.
     RemoveElement {
         /// Target element.
-        element: ObjId<Element>,
+        element: Id<Element>,
     },
     /// Moves and/or rotates one element.
     Move {
         /// Target element.
-        element: ObjId<Element>,
+        element: Id<Element>,
         /// New placement.
         transform: Transform,
     },
@@ -202,7 +205,7 @@ pub enum EditOp {
     /// Removes one line; the waypoints it occupied become free.
     RemoveLine {
         /// Target line.
-        line: ObjId<Line>,
+        line: Id<Line>,
     },
     /// Paints one terrain tile.
     ///

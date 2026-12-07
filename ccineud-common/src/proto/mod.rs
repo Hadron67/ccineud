@@ -8,11 +8,14 @@
 //! carried by [`Message`].
 //!
 //! Main owns the shared [`crate::world::Workspace`]; render keeps a replica.
-//! The handshake sends the content registry once, then every change travels as a
-//! batch of [`crate::world::sync::WorkspaceDeltaUpdate`] values. The replica
-//! starts empty, so the initial state is simply the insertion stream. Objects
-//! are addressed by [`crate::world::sync::ObjId`], never by the slot indices of a
-//! side's arenas.
+//! The handshake sends the content registry once, then the whole workspace, and
+//! after that every change travels as a batch of
+//! [`crate::world::sync::WorkspaceDeltaUpdate`] values. Objects are addressed by
+//! the slot handles ([`ccineud_util::id::Id`]) of that shared workspace: the
+//! protocol is a mirrored state stream, not an independent request/response
+//! model with its own identity space. Both replicas must therefore stay
+//! identical; a divergence makes a handle silently point at another object and
+//! is detected with [`crate::world::Workspace::sync_hash`].
 //!
 //! Wire contract:
 //! * every message starts with [`MAGIC`], a `u16` protocol version and a `u8`
@@ -25,14 +28,14 @@
 //!   handshake, and travel with every save; a mismatch is rejected rather than
 //!   reinterpreted;
 //! * workspace updates are applied in order; a client that detects a gap asks
-//!   for a rebuild instead of guessing;
+//!   for a whole workspace instead of guessing;
 //! * a message larger than [`MAX_MESSAGE_BYTES`] is rejected before allocation.
 
+use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 use crate::registry::element::ElementPort;
 use crate::registry::ContentHash;
-use crate::world::sync::ObjId;
 use crate::world::{Element, Line};
 
 pub mod c2s;
@@ -78,16 +81,17 @@ pub struct SchemaTag {
 ///
 /// Reference to one workspace object in a message.
 ///
-/// The variants carry the stable object id, so a reference survives slot reuse,
-/// undo/redo and a full workspace resync. A reference to a removed object
-/// resolves to nothing on the receiving side; it never falls back to whatever
-/// occupies the slot now.
+/// The variants carry the slot handle of the shared workspace. A reference is
+/// meaningful only against the workspace revision the peer holds: when the two
+/// replicas diverge, the same handle may silently address another object. That
+/// is why a whole workspace is resent after a detected gap and why replicas are
+/// compared with [`crate::world::Workspace::sync_hash`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectRef {
     /// Element instance.
-    Element(ObjId<Element>),
+    Element(Id<Element>),
     /// Line instance.
-    Line(ObjId<Line>),
+    Line(Id<Line>),
 }
 
 /// SCAFFOLDING ITEM
@@ -98,8 +102,8 @@ pub enum ObjectRef {
 /// content assigns, never by the simulation's internal numbering.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TerminalRef {
-    /// Stable id of the element.
-    pub element: ObjId<Element>,
+    /// Slot of the element.
+    pub element: Id<Element>,
     /// External port index.
     pub port: ElementPort,
 }
@@ -109,8 +113,8 @@ pub struct TerminalRef {
 /// Reference to one waypoint slot of one element.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WaypointRef {
-    /// Stable id of the element.
-    pub element: ObjId<Element>,
+    /// Slot of the element.
+    pub element: Id<Element>,
     /// Waypoint index on that element.
     pub waypoint: u32,
 }

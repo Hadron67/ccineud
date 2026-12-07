@@ -1,135 +1,66 @@
 //! SCAFFOLDING ITEM
 //!
-//! Synchronisation of the shared [`Workspace`](crate::world::Workspace) between
-//! main and render.
+//! Synchronisation of the shared [`Workspace`] between main and render.
 //!
 //! Main owns the authoritative workspace: it mutates the workspace and emits a
 //! [`WorkspaceDeltaUpdate`] for every change. Render holds a replica and applies
 //! the same stream in order, so after applying an update both sides hold equal
-//! workspaces. The replica starts empty; the initial copy is simply the stream
-//! that inserts every document and object, so a full resync replays the current
-//! stream with the same ids (see
-//! [`crate::proto::ClientToServer::RequestWorkspace`]) instead of guessing.
+//! workspaces. The initial copy travels as one whole [`Workspace`]; a divergent
+//! replica is replaced by another whole workspace, never repaired by guessing.
 //!
-//! Updates carry the world's own data types instead of a wire projection. World
-//! objects embed their neighbours' [`Id`](ccineud_util::id::Id)s, so the two
-//! replicas must keep the same slab layout: insertions and removals are applied
-//! in the order main emits them, and both sides use the same slot allocator.
-//! This is also why a full document can be shipped as a [`Document`].
+//! Identity is the slot handle itself: messages name objects by
+//! [`Id<T>`](ccineud_util::id::Id), exactly the handle the owning arena uses.
+//! There is no second, global id space. Synchronisation therefore rests on both
+//! replicas keeping the same slab layout: insertions land in the slot named by
+//! the update, removals vacate it, and the free list evolves identically on both
+//! sides. If an update is lost or applied twice, a handle silently addresses
+//! another object; that is a bug, not a recoverable state. A whole workspace
+//! carries the slabs, including vacant entries, so a resync preserves every
+//! handle.
 //!
-//! Identity is separate from storage: a slot handle
-//! ([`Id`](ccineud_util::id::Id)) is local and is reused after a removal, while
-//! [`ObjId`] names the logical object. Main assigns an id when it inserts an
-//! object and retires it when the object is removed; render keeps the
-//! `Id <-> ObjId` table for its replica. Commands, selections and diagnostics
-//! use [`ObjId`], so a stale message cannot address an unrelated object that
-//! reused the slot. Undo/redo restores the logical object and keeps its id even
-//! when it lands in a different slot.
+//! Because divergence is silent, every replica can be fingerprinted with
+//! [`Workspace::sync_hash`]. Tests and debug builds compare the two hashes to
+//! detect a desync and bisect the update that caused it. The hash is
+//! deterministic and covers the documents, the worlds, the vacant slots and the
+//! free lists, so equal hashes mean the same future slot allocation.
 //!
 //! The content registries are session-wide and arrive once in
-//! [`crate::proto::ServerToClient::Welcome`]; neither the initial insertion
-//! stream nor a document insertion repeats them on the wire. The replica builds
-//! each [`World`](crate::world::World) with the registry of the welcome message.
+//! [`crate::proto::ServerToClient::Welcome`]; neither a whole workspace nor a
+//! document insertion repeats them on the wire. The replica builds each
+//! [`World`](crate::world::World) with the registry of the welcome message.
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::marker::PhantomData;
-
+use ccineud_util::id::Id;
 use ccineud_util::str::Str;
 
 use super::chunk::TilePos;
-use super::{Document, DocumentStatus, Element, Line, Net};
+use super::{Document, DocumentStatus, Element, Line, Net, Workspace};
 use crate::registry::tile::TileStateId;
 
 /// SCAFFOLDING ITEM
 ///
-/// Stable identity of one logical object of the workspace.
+/// Deterministic digest of a whole [`Workspace`].
 ///
-/// The arena handle ([`Id`](ccineud_util::id::Id)) is a local slot that may be
-/// reused after the object is removed. `ObjId` is assigned once by main, is
-/// never reused and is never saved; it is the identity used by
-/// [`WorkspaceDeltaUpdate`], by commands, selections and diagnostics. `T` only
-/// tags the kind of object.
-pub struct ObjId<T> {
-    index: u32,
-    _marker: PhantomData<T>,
-}
+/// Two replicas that were kept in sync produce the same hash. Any difference —
+/// a document, an object field, a terrain tile, a vacant slot or a free-list
+/// link — changes it, which is what makes a lost update detectable even though
+/// [`Id`](ccineud_util::id::Id) handles themselves cannot tell that they point
+/// at the wrong object.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WorkspaceHash([u8; 32]);
 
-impl<T> ObjId<T> {
+impl Workspace {
     /// SCAFFOLDING ITEM
     ///
-    /// Wraps a raw id. Only main allocates ids; a replica must never mint one.
-    pub const fn new(index: u32) -> ObjId<T> {
-        ObjId {
-            index,
-            _marker: PhantomData,
-        }
-    }
-
-    /// SCAFFOLDING ITEM
+    /// Computes the fingerprint of this replica.
     ///
-    /// Raw id.
-    pub const fn index(self) -> u32 {
-        self.index
-    }
-}
-
-impl<T> Clone for ObjId<T> {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Ids are plain indices; cloning copies the index.
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for ObjId<T> {}
-
-impl<T> PartialEq for ObjId<T> {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Two ids are equal when their indices are equal, whatever `T` is.
-    fn eq(&self, other: &Self) -> bool {
-        self.index == other.index
-    }
-}
-
-impl<T> Eq for ObjId<T> {}
-
-impl<T> PartialOrd for ObjId<T> {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Orders by index.
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T> Ord for ObjId<T> {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Orders by index.
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.index.cmp(&other.index)
-    }
-}
-
-impl<T> Hash for ObjId<T> {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Hashes the index only.
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.index.hash(state);
-    }
-}
-
-impl<T> fmt::Debug for ObjId<T> {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Prints the id without requiring `T: Debug`.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("ObjId").field(&self.index).finish()
+    /// The walk is deterministic and non-recursive: documents in slot order,
+    /// then each world's terrain, nets, elements and lines in slot order,
+    /// including vacant slots and the free-list links. Floats enter by bit
+    /// pattern, so two runs and two platforms agree. This is a diagnostic and
+    /// test aid; it is not saved and never travels in the delta stream.
+    pub fn sync_hash(&self) -> WorkspaceHash {
+        let _ = self;
+        todo!("fold the document slabs and every world into a workspace digest")
     }
 }
 
@@ -140,36 +71,34 @@ impl<T> fmt::Debug for ObjId<T> {
 /// Tags are append-only on the wire: a released tag is never reused or
 /// reordered, and removing a variant leaves a hole. A document carried by
 /// [`WorkspaceDeltaUpdate::DocumentInserted`] includes its terrain (source and
-/// dirty chunks) and tab metadata but no objects yet; its object arenas are
-/// filled by [`WorkspaceDeltaUpdate::World`] inserts. The content registry is
-/// never part of the message.
+/// dirty chunks), its object arenas (with vacant slots and free lists) and its
+/// tab metadata. The content registry is never part of the message.
 ///
-/// A replica starts empty. Applying the complete insertion stream of main
-/// rebuilds the same workspace with the same [`ObjId`]s, which is also how a
-/// full resync works: the client drops its replica and replays the stream.
+/// Every variant names the slot it modifies; the receiver inserts at that slot,
+/// updates or removes it, and therefore keeps the same handle space. Updates
+/// must be applied in emission order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkspaceDeltaUpdate {
-    /// A new document was opened.
+    /// A new document was opened and occupies the given document slot.
     ///
-    /// The document body has complete terrain and empty object arenas; its
-    /// elements, lines and nets follow as [`WorkspaceDeltaUpdate::World`]
-    /// inserts, which carry the stable ids. The document occupies the next free
-    /// document slot.
+    /// The document body may already be fully loaded; its handles are the
+    /// document's own arena slots and its vacant slots travel with it, so the
+    /// handles are valid as-is on both sides.
     DocumentInserted {
-        /// Stable id of the document.
-        doc: ObjId<Document>,
-        /// Document body, including the terrain and the empty arenas.
+        /// Slot the document occupies.
+        doc: Id<Document>,
+        /// Document body, including terrain, arenas and tab metadata.
         document: Box<Document>,
     },
     /// A document was closed; its slot becomes vacant on both sides.
     DocumentRemoved {
-        /// Stable id of the document.
-        doc: ObjId<Document>,
+        /// Slot the document occupied.
+        doc: Id<Document>,
     },
     /// The tab metadata of a document changed (rename, save-as, dirty flag).
     DocumentUpdated {
-        /// Stable id of the document.
-        doc: ObjId<Document>,
+        /// Target document.
+        doc: Id<Document>,
         /// New displayed title.
         title: Str,
         /// New file path, if any.
@@ -182,17 +111,17 @@ pub enum WorkspaceDeltaUpdate {
     /// Sent separately because it changes far more often than the rest of the
     /// tab metadata.
     DocumentStatus {
-        /// Stable id of the document.
-        doc: ObjId<Document>,
+        /// Target document.
+        doc: Id<Document>,
         /// New phase.
         status: DocumentStatus,
     },
     /// The active document changed; `None` means the start page.
-    OpenedDocument(Option<ObjId<Document>>),
+    OpenedDocument(Option<Id<Document>>),
     /// One incremental change inside one document's world.
     World {
         /// The document that owns the world.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// The change.
         update: WorldDeltaUpdate,
     },
@@ -203,69 +132,69 @@ pub enum WorkspaceDeltaUpdate {
 /// One atomic change inside the world of one document.
 ///
 /// An update never carries the document id: it is always applied to the world of
-/// the document named by the enclosing [`WorkspaceDeltaUpdate::World`]. Insert
-/// variants are mirrored so that slot reuse on both sides stays in step; update
-/// variants carry the whole object because one structural edit usually changes
-/// several fields at once.
+/// the document named by the enclosing [`WorkspaceDeltaUpdate::World`]. Every
+/// handle is the slot the object occupies; insertions are replayed into that
+/// slot, so the object graph inside [`Element`], [`Line`] and [`Net`] stays valid
+/// without a wire projection.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorldDeltaUpdate {
-    /// An element was inserted into the next free or reused slot.
+    /// An element was inserted into the given slot.
     ElementInserted {
-        /// Stable id of the element.
-        element: ObjId<Element>,
+        /// Slot the element occupies.
+        element: Id<Element>,
         /// The inserted element.
         value: Element,
     },
     /// An existing element was replaced wholesale (move, rename, parameter or
     /// connection change).
     ElementUpdated {
-        /// Stable id of the element.
-        element: ObjId<Element>,
+        /// Target element.
+        element: Id<Element>,
         /// The new value.
         value: Element,
     },
     /// An element was removed; its slot becomes vacant.
     ElementRemoved {
-        /// Stable id of the element.
-        element: ObjId<Element>,
+        /// Slot the element occupied.
+        element: Id<Element>,
     },
-    /// A line was inserted into the next free or reused slot.
+    /// A line was inserted into the given slot.
     LineInserted {
-        /// Stable id of the line.
-        line: ObjId<Line>,
+        /// Slot the line occupies.
+        line: Id<Line>,
         /// The inserted line.
         value: Line,
     },
     /// An existing line was replaced wholesale (endpoints, route, parameters).
     LineUpdated {
-        /// Stable id of the line.
-        line: ObjId<Line>,
+        /// Target line.
+        line: Id<Line>,
         /// The new value.
         value: Line,
     },
     /// A line was removed; its slot becomes vacant.
     LineRemoved {
-        /// Stable id of the line.
-        line: ObjId<Line>,
+        /// Slot the line occupied.
+        line: Id<Line>,
     },
-    /// A net was inserted.
+    /// A net was inserted into the given slot.
     NetInserted {
-        /// Stable id of the net.
-        net: ObjId<Net>,
+        /// Slot the net occupies.
+        net: Id<Net>,
         /// The inserted net.
         value: Net,
     },
     /// An existing net was replaced (a terminal connected or detached).
     NetUpdated {
-        /// Stable id of the net.
-        net: ObjId<Net>,
+        /// Target net.
+        net: Id<Net>,
         /// The new value.
         value: Net,
     },
     /// A net was removed because it became empty.
     NetRemoved {
-        /// Stable id of the net.
-        net: ObjId<Net>,
+        /// Slot the net occupied.
+        net: Id<Net>,
     },
     /// One terrain tile was painted.
     ///

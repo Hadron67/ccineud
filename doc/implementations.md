@@ -31,7 +31,7 @@ flowchart
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
 
-`Workspace`（打开的文档、每个文档的 `World` 与激活项）定义在 `ccineud-common`，main 与 render 各持有一份。main 持有权威副本，render 持有镜像：render 从空工作区开始，main 用 `WorkspaceDeltaUpdate` 描述每一处变更，首次同步就是重建当前状态的插入流，此后按序应用增量，使两者最终一致；render 检测到缺口时丢弃镜像并请求重建，而不是猜测。协议不再为每个文档单独发送场景图或模型投影，消息直接携带 `ccineud-common` 的世界类型；消息、命令与诊断中的对象统一用不随槽位复用的 `ObjId` 寻址。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
+`Workspace`（打开的文档、每个文档的 `World` 与激活项）定义在 `ccineud-common`，main 与 render 各持有一份。main 持有权威副本，render 持有镜像：握手后 main 发送整份工作区，此后用 `WorkspaceDeltaUpdate` 描述每一处变更，render 按序应用；检测到缺口时请求重发整份工作区，而不是猜测。协议不再为每个文档单独发送场景图或模型投影，消息直接携带 `ccineud-common` 的世界类型，对象直接用工作区中的 `Id<T>` 槽位句柄寻址。这要求两端 `Workspace` 始终一致：失去同步时句柄会静默指向别的对象，因此用工作区的哈希比较两端副本（测试与调试），并以整份工作区重建来修复。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
 
 ### 内容与注册表
 

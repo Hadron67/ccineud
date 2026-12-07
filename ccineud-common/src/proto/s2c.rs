@@ -2,25 +2,30 @@
 //!
 //! Messages from main (the "back end") to render (the "front end").
 //!
-//! Main is authoritative: it sends the registry once, then the workspace as a
-//! stream of [`WorkspaceDeltaUpdate`] batches. Render owns a replica of the
-//! workspace and applies the updates in order; it renders the replica, it never
-//! asks for a projection and never mutates anything itself. Simulation values
-//! are transient and travel separately as [`Snapshot`] frames; they are not part
-//! of the saved or synced workspace.
+//! Main is authoritative: it sends the registry once, the whole workspace, and
+//! then a stream of [`WorkspaceDeltaUpdate`] batches. Render owns a replica of
+//! the workspace and applies the updates in order; it renders the replica, it
+//! never asks for a projection and never mutates anything itself. Simulation
+//! values are transient and travel separately as [`Snapshot`] frames; they are
+//! not part of the saved or synced workspace.
 //!
-//! Ordering contract: the first message is [`ServerToClient::Welcome`]. The
-//! replica starts empty; the first [`ServerToClient::Workspace`] carries the
-//! insertions that build the current state, and every later one is applied to
-//! the last state, so both sides hold equal workspaces. A frame may refer only
-//! to objects present in the last applied workspace state; an update whose
-//! document or object is unknown is a protocol error and makes render request a
-//! full workspace resync. A [`ServerToClient::Fatal`] ends the session and
-//! invalidates everything after it.
+//! Ordering contract: the first message is [`ServerToClient::Welcome`], followed
+//! by exactly one [`ServerToClient::Workspace`]. A [`ServerToClient::Workspace`]
+//! replaces the replica and carries every slab entry, including vacant slots, so
+//! slot handles survive a resend. After that, every
+//! [`ServerToClient::WorkspaceUpdate`] is applied in order to the last state, so
+//! both sides hold equal workspaces. A lost update makes a handle silently point
+//! at another object; replicas are compared with
+//! [`crate::world::Workspace::sync_hash`] and repaired by another whole
+//! workspace. A frame may refer only to objects present in the last applied
+//! state. A [`ServerToClient::Fatal`] ends the session and invalidates
+//! everything after it.
+
+use ccineud_util::id::Id;
 
 use crate::registry::Registries;
-use crate::world::sync::{ObjId, WorkspaceDeltaUpdate};
-use crate::world::{Document, Element, Line};
+use crate::world::sync::WorkspaceDeltaUpdate;
+use crate::world::{Document, Element, Line, Workspace};
 
 use super::ObjectRef;
 
@@ -37,14 +42,19 @@ pub enum ServerToClient {
         /// The complete content registry of the session.
         registries: Box<Registries>,
     },
-    /// Ordered workspace changes.
+    /// The complete workspace: every document and world, with the exact slab
+    /// layout of main, including vacant slots.
     ///
-    /// The first batch after [`ServerToClient::Welcome`] inserts every document
-    /// and object of the current session, which builds the replica from empty.
-    /// Later batches are applied on top. Main answers a
-    /// [`crate::proto::ClientToServer::RequestWorkspace`] with a batch that
-    /// rebuilds the current state using the same object ids.
+    /// Sent once after [`ServerToClient::Welcome`] and again in answer to
+    /// [`crate::proto::ClientToServer::RequestWorkspace`]. It replaces the
+    /// replica wholesale, which is the only safe repair after a lost update
+    /// because the slot handles must keep their meaning.
     Workspace {
+        /// The authoritative state.
+        state: Box<Workspace>,
+    },
+    /// Ordered incremental changes, applied on top of the last workspace state.
+    WorkspaceUpdate {
         /// The changes, to apply in order.
         updates: Vec<WorkspaceDeltaUpdate>,
     },
@@ -56,21 +66,21 @@ pub enum ServerToClient {
     /// of sending every step.
     Frame {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// The frame.
         snapshot: Box<Snapshot>,
     },
     /// Diagnostics of one document; replaces the previous list.
     Diagnostics {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// Current diagnostics, most severe first.
         list: Vec<DiagnosticWire>,
     },
     /// Result of a save request.
     Saved {
         /// Target document.
-        doc: ObjId<Document>,
+        doc: Id<Document>,
         /// Outcome.
         outcome: SaveOutcome,
     },
@@ -91,11 +101,11 @@ pub enum ServerToClient {
 ///
 /// The values of one simulation frame.
 ///
-/// A frame names objects by their stable ids, so a frame that arrives after an
-/// edit still addresses the same logical object. Values of objects that no
-/// longer exist are simply ignored by render. The arrays only contain objects
-/// with a value in this frame; an absent object keeps its previous displayed
-/// value.
+/// A frame names objects by their slot handles in the workspace both sides
+/// share. A frame produced before an edit may name a slot that has since been
+/// vacated or reused; render drops values whose slot no longer holds the
+/// expected object kind. The arrays only contain objects with a value in this
+/// frame; an absent object keeps its previous displayed value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     /// Monotone frame counter, used to drop stale frames.
@@ -115,8 +125,8 @@ pub struct Snapshot {
 /// Values of one element in one frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementFrame {
-    /// Stable id of the element.
-    pub element: ObjId<Element>,
+    /// Slot of the element.
+    pub element: Id<Element>,
     /// Terminal voltage magnitude, in volts.
     pub voltage: f32,
     /// Terminal current magnitude, in amperes.
@@ -132,8 +142,8 @@ pub struct ElementFrame {
 /// Values of one line in one frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineFrame {
-    /// Stable id of the line.
-    pub line: ObjId<Line>,
+    /// Slot of the line.
+    pub line: Id<Line>,
     /// Current magnitude, in amperes.
     pub current: f32,
     /// Active power at the `from` end, in watts.
