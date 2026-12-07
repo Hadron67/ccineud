@@ -8,16 +8,17 @@
 
 mod common;
 
-use ccineud_core::api::{
-    Code, Config, ElementData, Generator, InitTarget, InitialPlan, InitialValue, Segment, Waveform,
-    Circuit,
-};
+use ccineud_core::config::{Config, InitTarget, InitialPlan, InitialValue, Segment};
+use ccineud_core::diag::Code;
+use ccineud_core::ids::ElementId;
+use ccineud_core::model::{ElementData, Generator, Netlist, Waveform};
+use ccineud_core::world::Circuit;
 use common::{
     assert_close, assert_finite, config_at, generator_columns, loaded, node_ac, CircuitBuilder, OMEGA_50,
     TAU,
 };
 
-fn omega_plan(generator: ccineud_core::api::ElementId, omega: f64) -> InitialPlan {
+fn omega_plan(generator: ElementId, omega: f64) -> InitialPlan {
     InitialPlan {
         channels: [false, false],
         values: vec![InitialValue {
@@ -31,7 +32,7 @@ fn omega_plan(generator: ccineud_core::api::ElementId, omega: f64) -> InitialPla
 }
 
 /// One generator directly on a resistive bus.
-fn generator_circuit(omega: f64) -> (CircuitBuilder, ccineud_core::api::ElementId) {
+fn generator_circuit(omega: f64) -> (CircuitBuilder, ElementId) {
     let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus = circuit.node();
@@ -422,7 +423,7 @@ fn reset_and_replay_restore_the_reference_frequency() {
     assert_eq!(world.state_ref().x_ac, fresh.state_ref().x_ac);
 }
 
-fn world_from(netlist: ccineud_core::api::Netlist, config: Config) -> Circuit {
+fn world_from(netlist: Netlist, config: Config) -> Circuit {
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     world

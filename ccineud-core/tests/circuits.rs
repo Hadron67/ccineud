@@ -3,10 +3,9 @@
 
 mod common;
 
-use ccineud_core::api::{
-    ElementData, Generator, InitTarget, InitialPlan, InitialValue, Lcc, Segment, Waveform,
-};
+use ccineud_core::config::{InitTarget, InitialPlan, InitialValue, Segment};
 use ccineud_core::field::Complex64;
+use ccineud_core::model::{ElementData, Generator, Lcc, Waveform};
 use common::{
     assert_close, assert_complex_close, assert_finite, branch_ac, config_at, generator_columns,
     lcc_columns, loaded, node_ac, CircuitBuilder, Phasor, OMEGA_50,

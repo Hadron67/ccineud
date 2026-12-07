@@ -9,7 +9,7 @@
 //! | compile | [`compile`] | islands, blocks, numbering, assembly plans |
 //! | solve | [`solve`] | `K`, `C`, `E`, `B`, numeric LU, `H_y` |
 //! | run | [`run`] | `x`, `u`, `z`, `t`, `phi`, `omega` |
-//! | api | [`world`] / [`api`] | editing, layout, run state, diagnostics |
+//! | world | [`world`] | editing, layout, run state, diagnostics |
 //!
 //! Rules that hold everywhere: no I/O, no wall clock, no threads, no random
 //! numbers, no panics on user input, and bit-identical results for identical
@@ -32,7 +32,6 @@
 // NaN); the negated comparison is intentional.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-pub mod api;
 pub mod codec;
 pub mod compile;
 pub mod config;

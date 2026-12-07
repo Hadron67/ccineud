@@ -20,7 +20,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ccineud_core::api::{ElementData, Netlist, NodeId, Waveform};
+use ccineud_core::ids::NodeId;
+use ccineud_core::model::{ElementData, Netlist, Waveform};
 
 struct Counting;
 

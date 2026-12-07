@@ -9,8 +9,11 @@
 //! cargo test -p ccineud-core --release --test regression -- --ignored --nocapture
 //! ```
 
-use ccineud_core::api::{Config, ElementData, Generator, HMode, Netlist, NodeId, Waveform, Circuit};
+use ccineud_core::config::{Config, HMode};
+use ccineud_core::ids::NodeId;
 use ccineud_core::linalg::{DenseLu, Mat};
+use ccineud_core::model::{ElementData, Generator, Netlist, Waveform};
+use ccineud_core::world::Circuit;
 
 fn node_dc(world: &Circuit, node: NodeId) -> f64 {
     let layout = world.layout().expect("layout");

@@ -17,10 +17,12 @@
 
 use std::time::{Duration, Instant};
 
-use ccineud_core::api::{Channel, Config, ElementData, ElementId, Netlist, Waveform};
 use ccineud_core::compile::compile;
+use ccineud_core::config::Config;
 use ccineud_core::field::Complex64;
+use ccineud_core::ids::ElementId;
 use ccineud_core::linalg::Mat;
+use ccineud_core::model::{Channel, ElementData, Netlist, Waveform};
 use ccineud_core::scheme::Scheme;
 use ccineud_core::solve::{BuildCtx, Numeric};
 use ccineud_core::world::Circuit;

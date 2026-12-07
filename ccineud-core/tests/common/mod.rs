@@ -8,9 +8,12 @@
 #![allow(dead_code)]
 #![allow(clippy::needless_range_loop)]
 
-use ccineud_core::api::{Channel, Config, ElementData, ElementId, NodeId, Waveform, Circuit};
+use ccineud_core::config::Config;
 use ccineud_core::field::Complex64;
+use ccineud_core::ids::{ElementId, NodeId};
 use ccineud_core::linalg::Mat;
+use ccineud_core::model::{Channel, ElementData, Netlist, Waveform};
+use ccineud_core::world::Circuit;
 
 /// `2π`.
 pub const TAU: f64 = std::f64::consts::TAU;
@@ -40,7 +43,7 @@ pub fn config_at(step: f64, omega: f64) -> Config {
 }
 
 /// Loads a netlist into a fresh world.
-pub fn loaded(netlist: ccineud_core::api::Netlist, config: Config) -> Circuit {
+pub fn loaded(netlist: Netlist, config: Config) -> Circuit {
     let mut world = Circuit::new(config);
     world.load(netlist).expect("netlist loads");
     world
@@ -49,7 +52,7 @@ pub fn loaded(netlist: ccineud_core::api::Netlist, config: Config) -> Circuit {
 /// Netlist builder with convenience constructors for the built-in elements.
 pub struct CircuitBuilder {
     /// The netlist under construction.
-    pub netlist: ccineud_core::api::Netlist,
+    pub netlist: Netlist,
     /// Number of explicitly created nodes (their handles are `0..nodes`).
     pub nodes: u32,
 }
@@ -64,7 +67,7 @@ impl CircuitBuilder {
     /// Empty circuit.
     pub fn new() -> CircuitBuilder {
         CircuitBuilder {
-            netlist: ccineud_core::api::Netlist::new(),
+            netlist: Netlist::new(),
             nodes: 0,
         }
     }

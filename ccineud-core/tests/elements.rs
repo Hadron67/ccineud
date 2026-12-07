@@ -8,12 +8,13 @@
 
 mod common;
 
-use ccineud_core::api::{
-    Code, ElementData, Generator, InitTarget, InitialPlan, InitialValue, Lcc, Segment, Vsc,
-    Waveform, Circuit,
-};
+use ccineud_core::config::{InitTarget, InitialPlan, InitialValue, Segment};
+use ccineud_core::diag::Code;
 use ccineud_core::field::Complex64;
+use ccineud_core::ids::{ElementId, NodeId};
 use ccineud_core::linalg::Mat;
+use ccineud_core::model::{Channel, ElementData, Generator, Lcc, Vsc, Waveform};
+use ccineud_core::world::Circuit;
 use common::{
     assert_close, assert_complex_close, assert_finite, branch_ac, branch_dc, column, config_at,
     cplx, generator_columns, lcc_columns, loaded, node_ac, node_dc, vsc_columns, CircuitBuilder, Phasor,
@@ -117,7 +118,7 @@ fn capacitor_discharge_loses_energy_monotonically() {
     config.init = InitialPlan {
         channels: [true, false],
         values: vec![InitialValue {
-            channel: Some(ccineud_core::api::Channel::Dc),
+            channel: Some(Channel::Dc),
             target: InitTarget::Node(a),
             segment: Segment::NodeVoltage,
             index: 0,
@@ -473,7 +474,7 @@ fn dc_current_in_an_inductor_decays_with_l_over_r() {
     config.init = InitialPlan {
         channels: [true, false],
         values: vec![InitialValue {
-            channel: Some(ccineud_core::api::Channel::Dc),
+            channel: Some(Channel::Dc),
             target: InitTarget::Element(inductor),
             segment: Segment::GroupCurrent,
             index: 0,
@@ -664,7 +665,7 @@ fn complex_waveform_is_rejected_on_the_dc_channel() {
 // Generator
 // ---------------------------------------------------------------------------
 
-fn three_phase_generator() -> (CircuitBuilder, ccineud_core::api::ElementId, [ccineud_core::api::NodeId; 3])
+fn three_phase_generator() -> (CircuitBuilder, ElementId, [NodeId; 3])
 {
     let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
@@ -753,7 +754,7 @@ fn generator_core_is_a_short_on_the_dc_channel() {
     config.init = InitialPlan {
         channels: [true, false],
         values: vec![InitialValue {
-            channel: Some(ccineud_core::api::Channel::Dc),
+            channel: Some(Channel::Dc),
             target: InitTarget::Element(stator),
             segment: Segment::GroupCurrent,
             index: 0,
@@ -868,7 +869,7 @@ fn vsc_holds_its_dc_voltage_reference() {
     config.init = InitialPlan {
         channels: [true, false],
         values: vec![InitialValue {
-            channel: Some(ccineud_core::api::Channel::Dc),
+            channel: Some(Channel::Dc),
             target: InitTarget::Node(dc_bus),
             segment: Segment::NodeVoltage,
             index: 0,
@@ -954,7 +955,7 @@ fn vsc_inverter_delivers_power_from_dc_to_ac() {
     config.init = InitialPlan {
         channels: [true, false],
         values: vec![InitialValue {
-            channel: Some(ccineud_core::api::Channel::Dc),
+            channel: Some(Channel::Dc),
             target: InitTarget::Node(dc_bus),
             segment: Segment::NodeVoltage,
             index: 0,
@@ -1013,7 +1014,7 @@ fn vsc_power_balance_includes_losses() {
     config.init = InitialPlan {
         channels: [true, false],
         values: vec![InitialValue {
-            channel: Some(ccineud_core::api::Channel::Dc),
+            channel: Some(Channel::Dc),
             target: InitTarget::Node(dc_bus),
             segment: Segment::NodeVoltage,
             index: 0,
@@ -1074,7 +1075,7 @@ fn vsc_with_an_isolated_dc_side_holds_the_dc_bus() {
     config.init = InitialPlan {
         channels: [true, false],
         values: vec![InitialValue {
-            channel: Some(ccineud_core::api::Channel::Dc),
+            channel: Some(Channel::Dc),
             target: InitTarget::Node(dc_bus),
             segment: Segment::NodeVoltage,
             index: 0,

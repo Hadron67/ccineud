@@ -23,9 +23,9 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ccineud_core::api::{
-    Channel, ElementData, InitTarget, InitialPlan, InitialValue, Segment, Vsc, Waveform,
-};
+use ccineud_core::config::{InitTarget, InitialPlan, InitialValue, Segment};
+use ccineud_core::model::{Channel, ElementData, Vsc, Waveform};
+use ccineud_core::world::Circuit;
 
 struct Counting;
 
@@ -54,7 +54,7 @@ fn counted() -> usize {
 
 /// A converter station on a stiff AC grid with a pre-charged DC bus: the
 /// interface Newton of this circuit runs several iterations per step.
-fn vsc_world() -> ccineud_core::api::Circuit {
+fn vsc_world() -> Circuit {
     let mut circuit = common::CircuitBuilder::new();
     let g = circuit.ground();
     let ac_bus = circuit.node();
