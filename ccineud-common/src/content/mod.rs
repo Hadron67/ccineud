@@ -7,18 +7,19 @@
 //! content pack is not part of the render binary and cannot be reached from it.
 //!
 //! A [`ContentSource`] constructs the complete [`Registries`] at startup:
-//! element and line definitions, tile types and their state ranges, map
-//! specifications and scene presets, single-line symbols and 3D models with
-//! external-port and waypoint anchors. Main validates the result and holds it; it
-//! never patches a registry afterwards.
+//! element and line definitions, tile types and their state ranges, terrain
+//! presets, single-line symbols and 3D models with external-port and waypoint
+//! anchors. Main validates the result and holds it; it never patches a registry
+//! afterwards.
 //!
 //! Construction contract (the determinism the content hash depends on):
 //! * one builder per table, filled in a fixed phase order: localization, tags,
-//!   tiles, symbols, models, then definitions that reference them;
+//!   tiles and terrain presets, symbols, models, then definitions that reference
+//!   them;
 //! * references are resolved by stable key (`Registry::find`), never by
 //!   insertion order;
 //! * every table is sealed by [`crate::registry::RegistryBuilder`] or
-//!   [`crate::registry::map::TileRegistryBuilder`], which sort by stable key;
+//!   [`crate::registry::tile::TileRegistryBuilder`], which sort by stable key;
 //! * the hash is computed last, from the sealed tables.
 //!
 //! The module is a scaffold: the shape of every builder is fixed, the actual
@@ -151,8 +152,7 @@ fn assemble() -> Result<Registries, ContentError> {
     let model = models::build(&l10n)?;
     let element_def = elements::build(&l10n, &tag, &symbol, &model)?;
     let line_def = lines::build(&l10n, &tag)?;
-    let map_spec = maps::specs(&l10n, &tiles)?;
-    let map_preset = maps::presets(&l10n, &map_spec, &element_def, &line_def)?;
+    let map_preset = maps::presets(&l10n, &tiles)?;
 
     let mut regs = Registries {
         schema: SCHEMA_VERSION,
@@ -160,12 +160,11 @@ fn assemble() -> Result<Registries, ContentError> {
         l10n,
         tag,
         tiles,
+        map_preset,
         symbol,
         model,
         element_def,
         line_def,
-        map_spec,
-        map_preset,
     };
     regs.content_hash = regs.recompute_hash();
     Ok(regs)

@@ -3,17 +3,21 @@
 //! Messages from main (the "back end") to render (the "front end").
 //!
 //! Main is authoritative: it sends the registry once, the document list whenever
-//! the workspace changes, a scene graph whenever the object set changes, a
-//! snapshot whenever the simulation advances, and diagnostics after every
-//! commit. Render renders; it never asks for state, it only reacts.
+//! the workspace changes, a scene graph whenever the object set or the terrain
+//! changes, a snapshot whenever the simulation advances, and diagnostics after
+//! every commit. Render renders; it never asks for state, it only reacts.
 //!
 //! Ordering contract: for one document, `Scene` always precedes the first
 //! `Frame` that refers to it, and a `Frame` never refers to objects outside the
 //! last `Scene` sent for that document. A `DocumentClosed` makes all later
 //! messages for that document invalid.
 
+use ccineud_util::palette::PalettedContainer;
+
 use crate::math::Aabb;
+use crate::registry::tile::{TileSource, TileStateId};
 use crate::registry::Registries;
+use crate::world::chunk::ChunkPos;
 use crate::world::{Element, Line};
 
 use super::{DocId, ObjectRef};
@@ -86,20 +90,51 @@ pub enum ServerToClient {
 
 /// SCAFFOLDING ITEM
 ///
-/// The complete object set of one document, in arena slot order.
+/// The complete object set of one document, in arena slot order, plus the terrain
+/// chunks that differ from the generator.
 ///
 /// Sent whole (never as a delta) whenever the object set or any object's
-/// transform, name, parameters or connections change. Elements and lines are the
-/// world's own data types, so main does not keep a second wire projection; render
-/// only reads them and never mutates them.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// transform, name, parameters or connections change, and whenever a terrain tile
+/// was painted. Elements and lines are the world's own data types, so main does
+/// not keep a second wire projection; render only reads them and never mutates
+/// them.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SceneGraph {
+    /// Terrain: the generator plus the dirty chunks.
+    pub terrain: SceneTerrain,
     /// Elements in arena slot order.
     pub elements: Vec<SceneElement>,
     /// Lines in arena slot order.
     pub lines: Vec<SceneLine>,
     /// World-space bounds of everything, for camera fitting on open.
     pub bounds: Aabb,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// The terrain part of one scene graph.
+///
+/// Only dirty chunks travel: render owns the same pure generator as main (both
+/// live in this crate), so every clean chunk is regenerated locally from `source`
+/// instead of being streamed. This keeps the message proportional to the edited
+/// terrain, not to the map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneTerrain {
+    /// Generator of virgin chunks.
+    pub source: TileSource,
+    /// Chunks that differ from the generated terrain.
+    pub chunks: Vec<SceneChunk>,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// One dirty chunk of the scene terrain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneChunk {
+    /// Position in the infinite chunk grid.
+    pub pos: ChunkPos,
+    /// Cells in x-major order, exactly `CHUNK_CELLS` of them.
+    pub cells: PalettedContainer<TileStateId>,
 }
 
 /// SCAFFOLDING ITEM

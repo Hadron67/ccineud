@@ -29,7 +29,7 @@ pub enum ModelShape {
     /// `base + height`.
     Extrude {
         /// Outline in model-local metres, counter-clockwise.
-        outline: Vec<Vec2>,
+        outline: Vec<Vec2<f32>>,
         /// Bottom elevation.
         base: f32,
         /// Extrusion height; positive.
@@ -40,16 +40,16 @@ pub enum ModelShape {
     /// Axis-aligned box.
     Box {
         /// Centre.
-        center: Vec3,
+        center: Vec3<f32>,
         /// Full size along each axis.
-        size: Vec3,
+        size: Vec3<f32>,
         /// Flat colour.
         color: Rgba,
     },
     /// Upright cylinder.
     Cylinder {
         /// Bottom centre.
-        base: Vec3,
+        base: Vec3<f32>,
         /// Radius.
         radius: f32,
         /// Height; positive.
@@ -60,9 +60,9 @@ pub enum ModelShape {
     /// Single segment, used for conductors, tower cross arms and cables.
     Line {
         /// Start.
-        from: Vec3,
+        from: Vec3<f32>,
         /// End.
-        to: Vec3,
+        to: Vec3<f32>,
         /// Stroke width.
         width: f32,
         /// Stroke colour.
@@ -76,12 +76,12 @@ pub enum ModelShape {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPort {
     /// Position in model-local metres.
-    pub position: Vec3,
+    pub position: Vec3<f32>,
     /// Unit outward normal, i.e. the direction a conductor leaves the terminal.
-    pub normal: Vec3,
+    pub normal: Vec3<f32>,
     /// Unit direction along which the terminal is laid out (conductor run
     /// direction); `ZERO` means unconstrained.
-    pub direction: Vec3,
+    pub direction: Vec3<f32>,
 }
 
 /// SCAFFOLDING ITEM

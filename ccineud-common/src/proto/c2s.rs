@@ -16,9 +16,10 @@ use crate::expression::{Symbol, Value};
 use crate::math::Transform;
 use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;
-use crate::registry::map::MapPreset;
 use crate::registry::param::ParamSet;
+use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
+use crate::world::chunk::TilePos;
 
 use super::{DocId, ObjectRef, TerminalRef, WaypointRef};
 
@@ -88,10 +89,10 @@ pub enum ClientToServer {
 /// Document lifecycle commands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocumentCommand {
-    /// Creates a document. Without a preset the document starts on an empty
-    /// sandbox world with no terrain.
+    /// Creates a document. Without a preset main uses its default terrain preset;
+    /// the object set is always empty.
     New {
-        /// Starting scene preset, if any.
+        /// Terrain preset, if any.
         preset: Option<RegistryKey<MapPreset>>,
     },
     /// Opens a saved document.
@@ -188,6 +189,16 @@ pub enum EditOp {
     RemoveLine {
         /// Target; must be an [`crate::proto::ObjectKind::Line`].
         line: ObjectRef,
+    },
+    /// Paints one terrain tile.
+    ///
+    /// The containing chunk is materialized and becomes dirty, so the edit is
+    /// written by the next save and only dirty chunks travel with the document.
+    SetTile {
+        /// Tile position in the infinite map.
+        pos: TilePos,
+        /// New state; must belong to the document's tile registry.
+        state: TileStateId,
     },
 }
 

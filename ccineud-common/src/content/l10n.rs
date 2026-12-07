@@ -16,7 +16,7 @@ use super::ContentError;
 /// Builds the localization table.
 ///
 /// Expected contents: names and descriptions for every element, line, tile type,
-/// map specification, scene preset, tag, symbol and model; command, panel and
+/// terrain preset, tag, symbol and model; command, panel and
 /// tutorial strings live in the renderer's own translation files and are not
 /// duplicated here.
 pub(super) fn build() -> Result<Registry<L10nKey>, ContentError> {

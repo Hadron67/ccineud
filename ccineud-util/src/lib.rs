@@ -26,5 +26,4 @@ pub mod id;
 pub mod io;
 pub mod slab;
 pub mod bitset;
-pub mod svg;
 pub mod palette;

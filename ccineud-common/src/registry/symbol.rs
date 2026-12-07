@@ -1,15 +1,34 @@
 //! SCAFFOLDING ITEM
 //!
-//! Single-line diagram symbols: the flat vector art render draws for elements
-//! and lines in the main view.
+//! Single-line diagram symbols: the SVG-like vector art render draws for elements
+//! and lines in the single-line view.
 //!
-//! A symbol is a list of variants; each variant is a list of vector primitives
-//! plus one anchor per external port of the owning definition. Render only
-//! triangulates the primitives and picks a variant: it never invents geometry
-//! and never branches on the element type.
+//! A symbol is authored as a *display list* of drawing instructions, in the spirit
+//! of SVG but without a document tree: render replays the list with one current
+//! path and two optional paints. That is enough for schematic art (buses, breaker
+//! squares, disconnector blades, transformer circles, ground symbols) while
+//! keeping the format trivial to hash, compare and serialize.
 //!
-//! Variant selection contract: variants are tried in declaration order, the
-//! first whose `predicate` evaluates to true wins, and the last variant must have
+//! Replay contract:
+//! * instructions apply in order; `BeginPath` opens a path and sets its paints,
+//!   `MoveTo`/`LineTo` extend it, and `EndPath` closes the sub-list. A path is
+//!   filled as if it were closed; `Circle` and `Text` are self-contained and may
+//!   appear inside or outside a path;
+//! * coordinates are symbol-local metres, stroke widths are metres as well, so a
+//!   symbol scales uniformly with the camera; render may clamp the width to a
+//!   device-pixel minimum;
+//! * `BeginPath` and `EndPath` are balanced, and no `MoveTo`/`LineTo` appears
+//!   outside a path;
+//! * text is a program evaluated against the object's state, never a hard-coded
+//!   string, so one symbol serves all instances of a definition.
+//!
+//! A symbol is a list of variants; each variant is a display list plus one anchor
+//! per external port of the owning definition. Render only replays the list and
+//! picks a variant: it never invents geometry and never branches on the element
+//! type.
+//!
+//! Variant selection contract: variants are tried in declaration order, the first
+//! whose `predicate` evaluates to true wins, and the last variant must have
 //! `predicate == None` so that a symbol is always renderable. The predicate is
 //! evaluated against the state values of the object being drawn.
 
@@ -34,68 +53,57 @@ pub enum TextAlign {
 
 /// SCAFFOLDING ITEM
 ///
-/// One flat vector primitive.
+/// Stroke paint of one path or circle.
 ///
-/// Coordinates are symbol-local metres. Stroke widths are in metres as well so
-/// that a symbol scales uniformly with the camera; render may clamp the result
-/// to a device-pixel minimum.
+/// `width` is in symbol-local metres and must be positive and finite.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct StrokeStyle {
+    /// Stroke colour.
+    pub color: Rgba,
+    /// Stroke width in metres.
+    pub width: f32,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// One instruction of a symbol's display list.
+///
+/// The variants mirror SVG's `<path>`, `<circle>` and `<text>` elements, except
+/// that a path is built incrementally between [`DrawInst::BeginPath`] and
+/// [`DrawInst::EndPath`] instead of being one `d` attribute.
 #[derive(Clone, Debug, PartialEq)]
-pub enum SymbolShape {
-    /// Single segment.
-    Line {
-        /// Start.
-        from: Vec2,
-        /// End.
-        to: Vec2,
-        /// Stroke width.
-        width: f32,
-        /// Stroke colour.
-        color: Rgba,
+pub enum DrawInst {
+    /// Opens a path and sets its paints.
+    ///
+    /// A path with no paint is legal (it draws nothing); a path with neither
+    /// stroke nor fill is dropped by render.
+    BeginPath {
+        /// Stroke paint, when the outline is drawn.
+        stroke: Option<StrokeStyle>,
+        /// Fill paint, when the interior is filled.
+        fill: Option<Rgba>,
     },
-    /// Polyline, optionally closed.
-    Polyline {
-        /// Vertices.
-        points: Vec<Vec2>,
-        /// Stroke width.
-        width: f32,
-        /// Stroke colour.
-        color: Rgba,
-        /// Whether the last vertex is joined to the first.
-        closed: bool,
-    },
-    /// Filled triangle.
-    Triangle {
-        /// First corner.
-        a: Vec2,
-        /// Second corner.
-        b: Vec2,
-        /// Third corner.
-        c: Vec2,
-        /// Fill colour.
-        color: Rgba,
-    },
-    /// Filled quad, corners in order.
-    Quad {
-        /// Corners.
-        corners: [Vec2; 4],
-        /// Fill colour.
-        color: Rgba,
-    },
-    /// Circle or disc.
+    /// Closes the current path.
+    EndPath,
+    /// Starts a new subpath at `to`.
+    MoveTo(Vec2<f32>),
+    /// Appends a straight segment to the current subpath.
+    LineTo(Vec2<f32>),
+    /// Filled and/or stroked circle, self-contained.
     Circle {
-        /// Centre.
-        center: Vec2,
-        /// Radius.
+        /// Centre in symbol-local metres.
+        centre: Vec2<f32>,
+        /// Radius in metres; must be positive.
         radius: f32,
-        /// Stroke or fill colour.
-        color: Rgba,
-        /// Whether the circle is filled.
-        filled: bool,
+        /// Stroke paint, when the outline is drawn.
+        stroke: Option<StrokeStyle>,
+        /// Fill paint, when the interior is filled.
+        fill: Option<Rgba>,
     },
-    /// Text label.
+    /// One text label.
     Text {
         /// Anchor position.
-        pos: Vec2,
+        pos: Vec2<f32>,
         /// Cap height in metres.
         size: f32,
         /// Horizontal alignment.
@@ -109,22 +117,37 @@ pub enum SymbolShape {
 
 /// SCAFFOLDING ITEM
 ///
+/// One display list of a symbol variant.
+///
+/// The instructions are stored in replay order; the list is never empty for a
+/// renderable variant, and its `BeginPath`/`EndPath` pairs are balanced.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SymbolShape {
+    /// Instructions in replay order.
+    pub draw_insts: Vec<DrawInst>,
+}
+
+/// SCAFFOLDING ITEM
+///
 /// Where one external port of the owning definition attaches to the symbol.
 ///
-/// Anchors are ordered like [`super::ElementDef::ports`], so anchor `i` is port
-/// `i`. A direction of length zero means "any direction" (the router may leave in
-/// any direction).
+/// Anchors are ordered like [`super::element::ElementDef::ports`], so anchor `i`
+/// is port `i`. A direction of length zero means "any direction" (the router may
+/// leave in any direction).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SymbolPort {
     /// Position in symbol-local metres.
-    pub pos: Vec2,
+    pub pos: Vec2<f32>,
     /// Preferred outgoing direction, usually a unit vector.
-    pub direction: Vec2,
-    /// Phase group of the port, used to collapse parallel phase conductors.
+    pub direction: Vec2<f32>,
+    /// Phase group of the port, used to collapse parallel phase conductors. This
+    /// only affects displaying, the engine is agnostic of phases: n phases is
+    /// simply n connections.
     ///
-    /// When displaying in the single-line diagram, the engine will attempt to merge
-    /// ports and lines with the same phase group into one line. After merging, the
-    /// port with highest priority within the group is displayed. E.g. :
+    /// When displaying in the single-line diagram, the engine will attempt to
+    /// merge ports and lines with the same phase group into one line. After
+    /// merging, the port with the highest priority within the group is displayed.
+    /// E.g.:
     ///
     /// ```text
     ///           [port1, PG = 0, priority = 2] --------- [port1, PG = 1, priority = 1]
@@ -151,7 +174,7 @@ pub struct SymbolVariant {
     /// Selector; `None` marks the unconditional fallback variant, which must be
     /// the last one.
     pub predicate: Option<InstList>,
-    /// Geometry.
+    /// Geometry in replay order.
     pub shapes: Vec<SymbolShape>,
     /// Port anchors, one per external port of the owning definition.
     pub ports: Vec<SymbolPort>,
@@ -169,4 +192,18 @@ pub struct OneLineSymbolDef {
     pub name: RegistryKey<L10nKey>,
     /// Variants in selection order; never empty, last has `predicate == None`.
     pub variants: Vec<SymbolVariant>,
+}
+
+impl OneLineSymbolDef {
+    /// SCAFFOLDING ITEM
+    ///
+    /// Picks the first variant whose predicate holds for the given state.
+    ///
+    /// `select` maps a predicate program to its truth value; main supplies a
+    /// closure that evaluates it against the object's parameters and states. The
+    /// fallback variant makes the result always `Some` for a validated symbol.
+    pub fn select_variant(&self, select: impl FnMut(&InstList) -> bool) -> Option<&SymbolVariant> {
+        let _ = select;
+        todo!("walk the variants in order and return the first matching one")
+    }
 }

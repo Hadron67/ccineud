@@ -29,8 +29,8 @@ pub mod s2c;
 
 pub use c2s::{ClientToServer, DocumentCommand, EditOp, Selection, SimCommand, SimScheme};
 pub use s2c::{
-    DiagnosticWire, DocumentInfo, ElementFrame, LineFrame, SaveOutcome, SceneElement, SceneGraph,
-    SceneLine, ServerToClient, Severity, SimStatus, Snapshot,
+    DiagnosticWire, DocumentInfo, ElementFrame, LineFrame, SaveOutcome, SceneChunk, SceneElement,
+    SceneGraph, SceneLine, SceneTerrain, ServerToClient, Severity, SimStatus, Snapshot,
 };
 
 /// SCAFFOLDING ITEM

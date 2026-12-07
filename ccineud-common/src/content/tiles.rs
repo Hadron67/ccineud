@@ -7,7 +7,7 @@
 //! stores one flat state id per tile.
 
 use crate::math::Rgba;
-use crate::registry::map::{TileRegistry, TileRegistryBuilder};
+use crate::registry::tile::{TileRegistry, TileRegistryBuilder};
 use crate::registry::{L10nKey, Registry};
 
 use super::ContentError;
@@ -22,7 +22,7 @@ use super::ContentError;
 pub(super) fn build(l10n: &Registry<L10nKey>) -> Result<TileRegistry, ContentError> {
     let mut builder = TileRegistryBuilder::new();
     let _ = l10n;
-    // TODO: add one [`crate::registry::map::TileDef`] per terrain type, resolving
+    // TODO: add one [`crate::registry::tile::TileDef`] per terrain type, resolving
     // its name in `l10n`.
     builder.finish().map_err(ContentError::from)
 }

@@ -7,7 +7,7 @@
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>` 与带空闲链的槽位容器 `Slab<T>`（含 `Entry`）。只依赖标准库，平台无关，可编译成wasm
 - `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；实现 `MainHandler` 的组合根是 `Game`，它持有 `Workspace`（打开的文档与激活项）；每个打开的文件对应一个 `Document`，`Loaded` 文档持有一个 `GameSession`（世界 + 注册表克隆 + 剪贴板，仿真配置在 `world.sim.core` 内）。工作区可以为空（起始页），可以同时打开多个文档
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
-- `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（元件与线路定义、标签、地块类型与状态、单线图符号、地图三维模型与端子/挂点锚点、地图规格与场景预设数据）的数据结构，表达式指令语言，纯函数的地图生成与起始场景应用（`mapgen`，含区块生成与 `SceneOp` 精确对象、线路与连线），以及首版内容包：构造注册表（元件/线路定义、地块、地图规格与场景预设、符号与模型）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
+- `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（元件与线路定义、标签、地块类型与状态、地形预设、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，无限地图的区块化地形存储（按需生成、只保存脏区块），以及首版内容包：构造注册表（元件/线路定义、地块与地形预设、符号与模型）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
 - `ccineud-testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`
 - `web/`：web端主目录，包括html，js，css，静态资源

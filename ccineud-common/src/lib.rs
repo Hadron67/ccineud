@@ -4,14 +4,14 @@
 //!
 //! The crate holds:
 //! * [`expression`]: the typed instruction-list expression language content uses
-//!   to compute parameters, labels, predicates and tile rules;
+//!   to compute parameters, labels and variant predicates;
 //! * [`proto`]: the messages between main and render, their payloads and their
 //!   codecs;
 //! * [`registry`]: the immutable content tables (element and line definitions,
-//!   tags, tile types with their state ranges, symbols, 3D models, map
-//!   specifications and scene presets) and their deterministic content hash;
-//! * [`world`]: the object model (elements, nets, lines and waypoints);
-//! * [`mapgen`]: pure, deterministic terrain generation and starting scenes;
+//!   tags, tile types with their state ranges, terrain presets, symbols and 3D
+//!   models) and their deterministic content hash;
+//! * [`world`]: the object model (elements, nets, lines and waypoints) plus the
+//!   chunked storage of the infinite terrain;
 //! * `content`: the built-in content pack, compiled only with the `content`
 //!   feature, which only `ccineud-main` enables.
 //!
@@ -28,7 +28,6 @@
 #![forbid(unsafe_code)]
 
 pub mod expression;
-pub mod mapgen;
 pub mod math;
 pub mod proto;
 pub mod registry;

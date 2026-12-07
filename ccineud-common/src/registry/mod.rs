@@ -4,8 +4,8 @@
 //! compiled against.
 //!
 //! The tables describe *what content exists* (element and line definitions, tags,
-//! tiles, symbols, 3D models, map specifications and scene presets); they contain
-//! no runtime state. `ccineud-main` builds the full [`Registries`] once at startup
+//! tiles with their state ranges, terrain presets, single-line symbols and 3D
+//! models); they contain no runtime state. `ccineud-main` builds the full [`Registries`] once at startup
 //! from a `ccineud-common::content::ContentSource` (feature `content`), validates it,
 //! holds the master copy and clones it into every opened document.
 //! `ccineud-render` receives the same tables in the startup handshake, so both
@@ -24,18 +24,18 @@ use std::marker::PhantomData;
 
 pub mod element;
 pub mod line;
-pub mod map;
 pub mod model;
 pub mod param;
 pub mod symbol;
 pub mod tag;
+pub mod tile;
 
 use element::ElementDef;
 use line::LineDef;
-use map::{MapPreset, MapSpec, TileRegistry};
 use model::Model3DDef;
 use symbol::OneLineSymbolDef;
 use tag::TagDef;
+use tile::{MapPreset, TileRegistry};
 
 /// SCAFFOLDING ITEM
 ///
@@ -575,6 +575,8 @@ pub struct Registries {
     pub tag: Registry<TagDef>,
     /// Tile types with their flat state ranges.
     pub tiles: TileRegistry,
+    /// Terrain presets offered when a new document is created.
+    pub map_preset: Registry<MapPreset>,
     /// Single-line symbols.
     pub symbol: Registry<OneLineSymbolDef>,
     /// 3D map models with terminal and waypoint anchors.
@@ -583,10 +585,6 @@ pub struct Registries {
     pub element_def: Registry<ElementDef>,
     /// Line (branch) definitions.
     pub line_def: Registry<LineDef>,
-    /// Map specifications.
-    pub map_spec: Registry<MapSpec>,
-    /// Scene presets: a map specification plus its starting scene.
-    pub map_preset: Registry<MapPreset>,
 }
 
 impl Registries {
@@ -604,9 +602,9 @@ impl Registries {
     ///
     /// Cross-table validation: every referenced key must exist, every element
     /// must expose one symbol anchor and one model external port per port, every
-    /// `waypoint_count` must match the model's waypoint anchors, every map
-    /// palette and rule target must be a registered tile, and every tile must
-    /// have at least one state.
+    /// `waypoint_count` must match the model's waypoint anchors, every tile must
+    /// have at least one state, and every terrain preset must reference states of
+    /// the tile table.
     ///
     /// Returns every issue found (not just the first) so that a content author
     /// sees the whole list at once.
@@ -641,10 +639,10 @@ pub enum ContentIssueCode {
     UnboundSymbol,
     /// A parameter default violates its own type or bounds.
     BadDefault,
-    /// A tile has no states, or its state range or map palette is inconsistent.
+    /// A tile has no states, or a state range is inconsistent.
     BadTile,
-    /// A map palette, layer or rule references content of the wrong kind.
-    BadMapRule,
+    /// A terrain preset references a state outside the tile table.
+    BadPreset,
     /// The content hash does not match a freshly recomputed one.
     HashMismatch,
 }
