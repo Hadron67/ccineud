@@ -29,21 +29,27 @@ use std::fmt;
 /// it, so one [`Symbol`] can name a parameter in one definition and a dimension
 /// in another.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Symbol(Box<str>);
+pub enum Symbol {
+    Static(&'static str),
+    Dynamic(Box<str>),
+}
 
 impl Symbol {
     /// SCAFFOLDING ITEM
     ///
     /// Interns a name.
-    pub fn new(name: impl Into<Box<str>>) -> Symbol {
-        Symbol(name.into())
+    pub fn from_box(name: impl Into<Box<str>>) -> Symbol {
+        Symbol::Dynamic(name.into())
     }
 
     /// SCAFFOLDING ITEM
     ///
     /// The bare name.
     pub fn as_str(&self) -> &str {
-        &self.0
+        match self {
+            Self::Static(s) => s,
+            Self::Dynamic(b) => &b,
+        }
     }
 }
 
@@ -52,7 +58,7 @@ impl fmt::Display for Symbol {
     ///
     /// Prints the bare name.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -165,107 +171,18 @@ impl Value {
 
 /// SCAFFOLDING ITEM
 ///
-/// Unary operator.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum UnaryOp {
-    /// Arithmetic negation.
-    Neg,
-    /// Logical negation; anything equal to zero is false.
-    Not,
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Binary operator.
-///
-/// Comparison and logical operators yield a [`Value::Bool`]; arithmetic operators
-/// yield a number.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum BinaryOp {
-    /// Addition.
-    Add,
-    /// Subtraction.
-    Sub,
-    /// Multiplication.
-    Mul,
-    /// Division; dividing by zero is an [`EvalError::DivisionByZero`].
-    Div,
-    /// `a < b`.
-    Less,
-    /// `a <= b`.
-    LessEqual,
-    /// `a > b`.
-    Greater,
-    /// `a >= b`.
-    GreaterEqual,
-    /// `a == b` on the numeric reading.
-    Equal,
-    /// `a != b` on the numeric reading.
-    NotEqual,
-    /// Logical and; true when both operands are non-zero.
-    And,
-    /// Logical or; true when either operand is non-zero.
-    Or,
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Named pure function.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Func {
-    /// Absolute value; one argument.
-    Abs,
-    /// Square root; one argument, a negative input is a domain error.
-    Sqrt,
-    /// Smallest argument; at least one.
-    Min,
-    /// Largest argument; at least one.
-    Max,
-    /// `a^b`; two arguments.
-    Pow,
-    /// Sine, radians.
-    Sin,
-    /// Cosine, radians.
-    Cos,
-    /// Arc tangent of `y/x` in radians; two arguments.
-    Atan2,
-    /// Round towards negative infinity.
-    Floor,
-    /// Round towards positive infinity.
-    Ceil,
-    /// Clamp `x` into `[min, max]`; three arguments.
-    Clamp,
-    /// Sign, yielding `-1`, `0` or `1`.
-    Sign,
-}
-
-impl Func {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Accepted argument count as `(min, max)`; `max == usize::MAX` is variadic.
-    pub fn arity(self) -> (usize, usize) {
-        match self {
-            Func::Abs
-            | Func::Sqrt
-            | Func::Sin
-            | Func::Cos
-            | Func::Floor
-            | Func::Ceil
-            | Func::Sign => (1, 1),
-            Func::Pow | Func::Atan2 => (2, 2),
-            Func::Clamp => (3, 3),
-            Func::Min | Func::Max => (1, usize::MAX),
-        }
-    }
-}
-
-/// SCAFFOLDING ITEM
-///
 /// One instruction of an [`InstList`].
+///
+/// The instruction set is flat: unary operators, binary operators and built-in
+/// functions are not grouped behind an operand enum, every one of them is a
+/// variant of this type. A compiler therefore emits one instruction per
+/// operation, and evaluation is a single `match` over this type.
 ///
 /// Instructions operate on an operand stack: the `Push*` variants append a
 /// literal, the three load variants append the named value from the scope, and
-/// `Unary`/`Binary`/`Call` pop their operands and push their result.
+/// every remaining variant pops its operands and pushes its result. Operands are
+/// popped in reverse source order, so with `a` and `b` pushed in that order the
+/// top of the stack is `b`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inst {
     /// Push a real literal.
@@ -284,18 +201,72 @@ pub enum Inst {
     State(Symbol),
     /// Push the current value of a declared dimension.
     Dim(Symbol),
-    /// Pop one value, apply the operator and push the result.
-    Unary(UnaryOp),
-    /// Pop two values (right operand first), apply the operator and push the
-    /// result.
-    Binary(BinaryOp),
-    /// Pop `argc` values, apply the function and push the result.
-    Call {
-        /// Function.
-        func: Func,
-        /// Number of arguments pushed before the call.
+
+    /// Pop one value and push its arithmetic negation.
+    Neg,
+    /// Pop one value and push its logical negation: zero becomes true, anything
+    /// else becomes false.
+    Not,
+
+    /// Pop two values and push their sum.
+    Add,
+    /// Pop two values and push `a - b`.
+    Sub,
+    /// Pop two values and push their product.
+    Mul,
+    /// Pop two values and push `a / b`; dividing by zero is an
+    /// [`EvalError::DivisionByZero`].
+    Div,
+    /// Pop two values and push `a < b`.
+    Less,
+    /// Pop two values and push `a <= b`.
+    LessEqual,
+    /// Pop two values and push `a > b`.
+    Greater,
+    /// Pop two values and push `a >= b`.
+    GreaterEqual,
+    /// Pop two values and push whether their numeric readings are equal.
+    Equal,
+    /// Pop two values and push whether their numeric readings differ.
+    NotEqual,
+    /// Pop two values and push whether both are non-zero.
+    And,
+    /// Pop two values and push whether either is non-zero.
+    Or,
+
+    /// Pop one value and push its absolute value.
+    Abs,
+    /// Pop one value and push its square root; a negative input is an
+    /// [`EvalError::Domain`].
+    Sqrt,
+    /// Pop `argc` values and push the smallest; `argc` is at least one.
+    Min {
+        /// Number of operands to pop.
         argc: u8,
     },
+    /// Pop `argc` values and push the largest; `argc` is at least one.
+    Max {
+        /// Number of operands to pop.
+        argc: u8,
+    },
+    /// Pop two values and push `a^b`.
+    Pow,
+    /// Pop one value and push its sine in radians.
+    Sin,
+    /// Pop one value and push its cosine in radians.
+    Cos,
+    /// Pop two values, `y` then `x`, and push the arc tangent of `y/x` in
+    /// radians.
+    Atan2,
+    /// Pop one value and push it rounded towards negative infinity.
+    Floor,
+    /// Pop one value and push it rounded towards positive infinity.
+    Ceil,
+    /// Pop three values, `x`, `min` and `max`, and push `x` clamped into
+    /// `[min, max]`.
+    Clamp,
+    /// Pop one value and push its sign as `-1`, `0` or `1`.
+    Sign,
 }
 
 /// SCAFFOLDING ITEM
@@ -455,8 +426,9 @@ pub enum EvalError {
     Unbound(Symbol),
     /// Division by zero.
     DivisionByZero,
-    /// A function received an input outside its domain, for example `sqrt(-1)`.
-    Domain(Func),
+    /// An instruction received an input outside its domain, for example `Sqrt`
+    /// of a negative number; carries the instruction's mnemonic.
+    Domain(&'static str),
     /// An instruction received a value of the wrong type.
     TypeMismatch {
         /// Type the instruction requires.
@@ -476,7 +448,7 @@ impl fmt::Display for EvalError {
         match self {
             EvalError::Unbound(name) => write!(f, "unbound symbol `{name}`"),
             EvalError::DivisionByZero => f.write_str("division by zero"),
-            EvalError::Domain(func) => write!(f, "domain error in {func:?}"),
+            EvalError::Domain(op) => write!(f, "domain error in {op}"),
             EvalError::TypeMismatch { expected, found } => {
                 write!(f, "expected {expected:?}, found {found:?}")
             }
@@ -492,8 +464,9 @@ impl fmt::Display for EvalError {
 pub enum ExprError {
     /// The program references a name its definition does not declare.
     UnknownSymbol(Symbol),
-    /// A function call has the wrong number of arguments.
-    Arity(Func),
+    /// An instruction has the wrong number of operands; carries the
+    /// instruction's mnemonic.
+    Arity(&'static str),
     /// An operator or function is applied to the wrong type.
     TypeMismatch {
         /// Type the instruction requires.
@@ -510,7 +483,7 @@ impl fmt::Display for ExprError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ExprError::UnknownSymbol(name) => write!(f, "unknown symbol `{name}`"),
-            ExprError::Arity(func) => write!(f, "wrong argument count for {func:?}"),
+            ExprError::Arity(op) => write!(f, "wrong operand count for {op}"),
             ExprError::TypeMismatch { expected, found } => {
                 write!(f, "expected {expected:?}, found {found:?}")
             }
