@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use crate::expression::{InstList, Symbol};
 
 use super::model::Model3DDef;
-use super::param::{ParamDef, ParamSet};
+use super::param::ParamDef;
 use super::symbol::OneLineSymbolDef;
 use super::tag::TagSet;
 use super::L10nKey;
@@ -222,34 +222,10 @@ pub struct ElementDef {
     pub waypoint_count: u32,
     /// Electrical and structural primitives.
     pub primitives: Vec<ElementPrimitive>,
-    /// Parameters.
+    /// Parameters passed to the [`InstList`]'s in this definition.
     pub params: Vec<ParamDef>,
     /// Single-line symbol.
     pub symbol: RegistryKey<OneLineSymbolDef>,
     /// 3D model.
     pub model: RegistryKey<Model3DDef>,
-}
-
-impl ElementDef {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Number of external connection groups, i.e. how many terminals an instance
-    /// exposes to the net model.
-    pub fn port_count(&self) -> u32 {
-        self.ports.len() as u32
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Default parameter set of a freshly placed instance.
-    pub fn default_params(&self) -> ParamSet {
-        ParamSet::defaults(&self.params)
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Parameter declaration by stable key.
-    pub fn param(&self, key: &Symbol) -> Option<&ParamDef> {
-        self.params.iter().find(|param| &param.key == key)
-    }
 }

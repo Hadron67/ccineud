@@ -6,3 +6,4 @@
     * `Cell`，`RefCell`，`UnsafeCell`
     * `unsafe`代码
 * 使用`use`时不要使用通配符
+* 无指令时不要读取`doc/archived/`中的已归档文件

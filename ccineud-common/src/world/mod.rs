@@ -54,7 +54,6 @@ use crate::expression::{Symbol, Value};
 use crate::math::Transform;
 use crate::registry::element::{ElementDef, ElementPort};
 use crate::registry::line::LineDef;
-use crate::registry::param::ParamSet;
 use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{Registries, RegistryKey};
 
@@ -126,7 +125,7 @@ pub struct Element {
     /// Player-visible name; empty means the UI derives one from the definition.
     pub display_name: Box<str>,
     /// Parameter values in definition order.
-    pub params: ParamSet,
+    pub params: Vec<Value>,
     /// Net of each external port; `None` means "not connected yet".
     pub nets: Vec<Option<Id<Net>>>,
     /// Line mounted on each waypoint; `None` means the waypoint is free.
@@ -152,7 +151,7 @@ pub struct Line {
     /// Element waypoints the route passes through, in order from `from` to `to`.
     pub waypoints: Vec<WaypointPortRef>,
     /// Parameter values in definition order.
-    pub params: ParamSet,
+    pub params: Vec<Value>,
 }
 
 /// SCAFFOLDING ITEM
@@ -309,7 +308,7 @@ impl World {
         from: ElementPortRef,
         to: ElementPortRef,
         waypoints: Vec<WaypointPortRef>,
-        params: ParamSet,
+        params: Vec<Value>,
     ) -> Result<Id<Line>, WorldError> {
         let _ = self;
         let _ = proto;

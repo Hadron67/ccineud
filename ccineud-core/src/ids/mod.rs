@@ -10,7 +10,6 @@
 
 mod set;
 
-pub use ccineud_util::{Entry, Slab};
 pub use set::Set;
 
 use core::fmt;

@@ -7,7 +7,8 @@
 //! `Circuit`.
 
 use crate::diag::Code;
-use crate::ids::{ElementId, ElementTerminal, NodeId, Set, Slab};
+use crate::ids::{ElementId, ElementTerminal, NodeId, Set};
+use ccineud_util::slab::Slab;
 
 use super::element::{ElementData, ElementOp};
 use super::spec::ElementSpec;

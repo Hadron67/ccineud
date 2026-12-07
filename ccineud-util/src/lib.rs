@@ -27,3 +27,4 @@ pub mod io;
 pub mod slab;
 pub mod bitset;
 pub mod palette;
+pub mod str;

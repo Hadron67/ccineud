@@ -195,12 +195,8 @@ pub enum Inst {
     PushBool(bool),
     /// Push a text literal.
     PushText(Box<str>),
-    /// Push the current value of a declared parameter.
-    Param(Symbol),
-    /// Push the current value of a declared state variable.
-    State(Symbol),
-    /// Push the current value of a declared dimension.
-    Dim(Symbol),
+    /// Push the current value of a parameter.
+    Param(u32),
 
     /// Pop one value and push its arithmetic negation.
     Neg,
@@ -340,15 +336,6 @@ impl InstList {
             }),
         }
     }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Statically type-checks the program against the declared names and returns
-    /// the type of its result.
-    pub fn validate(&self, schema: &ExprSchema) -> Result<Type, ExprError> {
-        let _ = schema;
-        todo!("simulate stack types; check names, operators and arities")
-    }
 }
 
 /// SCAFFOLDING ITEM
@@ -359,62 +346,7 @@ impl InstList {
 /// the value is genuinely unavailable and becomes [`EvalError::Unbound`].
 pub trait EvalScope {
     /// Current value of a declared parameter.
-    fn param(&self, key: &Symbol) -> Option<Value>;
-
-    /// Current value of a declared state variable.
-    fn state(&self, key: &Symbol) -> Option<Value>;
-
-    /// Current value of a declared dimension.
-    fn dim(&self, key: &Symbol) -> Option<Value>;
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Names an expression may reference, as declared by its enclosing definition.
-///
-/// The schema is built from a definition at validation time and then discarded;
-/// instructions themselves only store names.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ExprSchema {
-    /// Declared parameters and their types.
-    pub params: Vec<(Symbol, Type)>,
-    /// Declared state variables and their types.
-    pub states: Vec<(Symbol, Type)>,
-    /// Declared dimensions and their types.
-    pub dims: Vec<(Symbol, Type)>,
-}
-
-impl ExprSchema {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Type of a declared parameter.
-    pub fn param(&self, key: &Symbol) -> Option<Type> {
-        Self::lookup(&self.params, key)
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Type of a declared state variable.
-    pub fn state(&self, key: &Symbol) -> Option<Type> {
-        Self::lookup(&self.states, key)
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Type of a declared dimension.
-    pub fn dim(&self, key: &Symbol) -> Option<Type> {
-        Self::lookup(&self.dims, key)
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Linear lookup shared by the three namespaces; schemas are small.
-    fn lookup(entries: &[(Symbol, Type)], key: &Symbol) -> Option<Type> {
-        entries
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, typ)| *typ)
-    }
+    fn param(&self, index: u32) -> Option<Value>;
 }
 
 /// SCAFFOLDING ITEM

@@ -353,6 +353,23 @@ impl PalettedContainerElem for u32 {
     }
 }
 
+impl<T: PalettedContainerElem> PalettedContainerElem for Option<T> {
+    fn as_u32(self) -> u32 {
+        match self {
+            None => 0,
+            Some(n) => n.as_u32() - 1,
+        }
+    }
+
+    fn from_u32(val: u32) -> Self {
+        if val == 0 {
+            None
+        } else {
+            Some(T::from_u32(val))
+        }
+    }
+}
+
 impl<T> PalettedContainerElem for Id<T> {
     #[inline]
     fn as_u32(self) -> u32 {

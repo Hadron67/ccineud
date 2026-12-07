@@ -13,7 +13,8 @@
 use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};
 use crate::diag::{Code, Diagnostic, Severity};
 use crate::field::Complex64;
-use crate::ids::{ElementId, ElementTerminal, Entry, NodeId, Set, Slab};
+use crate::ids::{ElementId, ElementTerminal, NodeId, Set};
+use ccineud_util::slab::{Entry, Slab};
 use crate::linalg::Mat;
 use crate::model::{
     Channel, Element, ElementData, Generator, Lcc, MutualNetwork, Netlist, Node, SourceForm, Vsc,

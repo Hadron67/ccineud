@@ -16,7 +16,6 @@ use crate::expression::{Symbol, Value};
 use crate::math::Transform;
 use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;
-use crate::registry::param::ParamSet;
 use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
 use crate::world::chunk::TilePos;
@@ -130,7 +129,7 @@ pub enum EditOp {
         /// Placement.
         transform: Transform,
         /// Parameter overrides.
-        params: ParamSet,
+        params: Vec<Value>,
     },
     /// Removes one element; it must no longer be referenced by a line.
     RemoveElement {
@@ -183,7 +182,7 @@ pub enum EditOp {
         /// Waypoints the route passes through, in order from `from` to `to`.
         waypoints: Vec<WaypointRef>,
         /// Parameter overrides.
-        params: ParamSet,
+        params: Vec<Value>,
     },
     /// Removes one line; the waypoints it occupied become free.
     RemoveLine {
