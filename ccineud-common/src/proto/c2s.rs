@@ -9,16 +9,17 @@
 //! [`crate::world::sync::WorkspaceDeltaUpdate`] messages, plus frames and
 //! diagnostics.
 //!
-//! Every command addresses an open document and its objects by the slot handles
-//! of the shared workspace. A handle is meaningful only against the workspace
-//! revision both sides hold; a command from a divergent replica may address
-//! another object. Divergence is detected with
+//! Every command addresses an open document by its [`DocId`] and the objects
+//! inside it by the slot handles of the shared workspace. A handle is meaningful
+//! only against the workspace revision both sides hold; a command from a
+//! divergent replica may address another object. Divergence is detected with
 //! [`crate::world::Workspace::sync_hash`] and repaired by a whole
 //! workspace resend, not by guessing.
 //!
 //! Main replies only to the originating document; ordering within one document
 //! is preserved. A command whose slot is vacant is rejected without touching
-//! another document.
+//! another document. A [`DocId`] names the document slot and nothing about the
+//! per-side extra data of the document, which never crosses the boundary.
 //!
 //! Objects are mirrored in full, so slot handles stay valid in every command.
 //! Terrain is the exception: render only loads a window of chunks, and asks for
@@ -36,7 +37,7 @@ use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
 use crate::world::chunk::{ChunkPos, TilePos};
 use crate::world::terrain::TerrainViewId;
-use crate::world::{Document, Element, Line};
+use crate::world::{DocId, Element, Line};
 
 use super::{ObjectRef, TerminalRef, WaypointRef};
 
@@ -61,28 +62,28 @@ pub enum ClientToServer {
     /// One world edit in one document.
     Edit {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// The edit.
         op: EditOp,
     },
     /// Simulation control in one document.
     Simulation {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// The command.
         command: SimCommand,
     },
     /// The selection changed; main mirrors it for saves and UI state.
     Selection {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// New selection.
         selection: Selection,
     },
     /// Saves the document; `path` overrides the document's current path.
     Save {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// Destination path, or `None` to save in place.
         path: Option<Box<str>>,
     },
@@ -94,7 +95,7 @@ pub enum ClientToServer {
     /// after an edit).
     RequestFrame {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
     },
     /// Asks for the whole workspace to be resent.
     ///
@@ -129,12 +130,12 @@ pub enum DocumentCommand {
     /// Closes a document, dropping its session.
     Close {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
     },
     /// Makes a document the active one.
     Activate {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
     },
 }
 
@@ -155,7 +156,7 @@ pub enum TerrainViewCommand {
     /// with chunk snapshots, deltas and unload notifications.
     Set {
         /// Document whose terrain is shown.
-        doc: Id<Document>,
+        doc: DocId,
         /// View identity allocated by render.
         view: TerrainViewId,
         /// Center chunk of the window.
@@ -166,14 +167,14 @@ pub enum TerrainViewCommand {
     /// Stops showing terrain of one document.
     Clear {
         /// Document whose terrain was shown.
-        doc: Id<Document>,
+        doc: DocId,
         /// View identity being cleared.
         view: TerrainViewId,
     },
     /// Requests a fresh snapshot of one chunk after a revision gap.
     Resync {
         /// Document whose terrain is shown.
-        doc: Id<Document>,
+        doc: DocId,
         /// View identity the snapshot belongs to.
         view: TerrainViewId,
         /// Chunk to resend.

@@ -1,15 +1,24 @@
 //! SCAFFOLDING ITEM
 //!
-//! Synchronisation of the shared [`Workspace`] between main and render.
+//! Synchronisation of the shared part of a [`Workspace`] between main and render.
 //!
 //! Main owns the authoritative workspace: it mutates the workspace and emits a
 //! [`WorkspaceDeltaUpdate`] for every change. Render holds a replica and applies
-//! the same stream in order, so after applying an update both sides hold equal
-//! object workspaces. The initial copy travels as one whole [`Workspace`]; a
+//! the same stream in order, so after applying an update the
+//! [`crate::world::Document::shared`] parts of both workspaces are equal. The
+//! initial copy travels as one whole [`crate::world::SharedWorkspace`]; a
 //! divergent replica is replaced by another whole workspace, never repaired by
 //! guessing.
 //!
-//! Identity is the slot handle itself: messages name objects by
+//! The workspace is generic over the per-document extra data
+//! ([`crate::world::Document::extra`]), which differs between the two sides.
+//! That data is replica-private, so it never travels and is never compared:
+//! this stream and [`Workspace::sync_hash`] cover only the shared part. A
+//! receiver derives its own extra data from a document's shared part when it
+//! inserts the document.
+//!
+//! Identity is the slot handle itself: documents are named by [`DocId`], the
+//! slot in [`Workspace::docs`], and the objects inside a document by
 //! [`Id<T>`](ccineud_util::id::Id), exactly the handle the owning arena uses.
 //! There is no second, global id space. Synchronisation therefore rests on both
 //! replicas keeping the same slab layout: insertions land in the slot named by
@@ -28,8 +37,9 @@
 //! Because object divergence is silent, every replica can be fingerprinted with
 //! [`Workspace::sync_hash`]. Tests and debug builds compare the two hashes to
 //! detect a desync and bisect the update that caused it. The hash is
-//! deterministic and covers the documents, the object worlds, the terrain
-//! metadata, the vacant slots and the free lists; chunk cells are covered by
+//! deterministic and covers the documents' shared parts, their object worlds,
+//! the terrain metadata, the vacant slots and the free lists; the per-side extra
+//! data is excluded, and chunk cells are covered by
 //! [`crate::world::terrain::TerrainView::hash`] instead.
 //!
 //! The content registries are session-wide and arrive once in
@@ -40,22 +50,23 @@
 use ccineud_util::id::Id;
 use ccineud_util::str::Str;
 
-use super::{Document, DocumentStatus, Element, Line, Net, Workspace};
+use super::{DocId, DocumentStatus, Element, Line, Net, SharedDocumentPart, Workspace};
 
 /// SCAFFOLDING ITEM
 ///
-/// Deterministic digest of a whole object [`Workspace`].
+/// Deterministic digest of the shared part of a [`Workspace`].
 ///
-/// Two replicas that were kept in sync produce the same hash. Any object-side
-/// difference — a document, an object field, a terrain metadata field, a vacant
-/// slot or a free-list link — changes it, which is what makes a lost update
-/// detectable even though [`Id`](ccineud_util::id::Id) handles themselves cannot
-/// tell that they point at the wrong object. Terrain chunk cells are not part of
-/// this hash.
+/// Two replicas that were kept in sync produce the same hash. Any difference of
+/// a document's shared part — a document slot, an object field, a terrain
+/// metadata field, a tab metadata field, a vacant slot or a free-list link —
+/// changes it, which is what makes a lost update detectable even though
+/// [`Id`](ccineud_util::id::Id) handles themselves cannot tell that they point
+/// at the wrong object. The per-side extra data differs between main and render
+/// and is not covered; neither are terrain chunk cells.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorkspaceHash([u8; 32]);
 
-impl Workspace {
+impl<E> Workspace<E> {
     /// SCAFFOLDING ITEM
     ///
     /// Computes the fingerprint of this replica.
@@ -63,8 +74,10 @@ impl Workspace {
     /// The walk is deterministic and non-recursive: documents in slot order,
     /// then each world's nets, elements and lines in slot order, including vacant
     /// slots and the free-list links, plus the per-document terrain metadata.
-    /// Floats enter by bit pattern, so two runs and two platforms agree. Terrain
-    /// chunk cells are excluded; they have their own per-chunk revisions. This is
+    /// Floats enter by bit pattern, so two runs and two platforms agree. The
+    /// per-side extra data is skipped: it differs between main and render and its
+    /// consistency with the shared part is checked separately. Terrain chunk
+    /// cells are excluded too; they have their own per-chunk revisions. This is
     /// a diagnostic and test aid; it is not saved and never travels in the delta
     /// stream.
     pub fn sync_hash(&self) -> WorkspaceHash {
@@ -81,8 +94,10 @@ impl Workspace {
 /// reordered, and removing a variant leaves a hole. A document carried by
 /// [`WorkspaceDeltaUpdate::DocumentInserted`] includes its object arenas (with
 /// vacant slots and free lists), its per-document terrain metadata and its tab
-/// metadata; terrain chunk cells are streamed separately by chunk and never
-/// appear here. The content registry is never part of the message.
+/// metadata; the per-side extra data is not part of the message, so the receiver
+/// derives its own extra data from the inserted shared part. Terrain chunk cells
+/// are streamed separately by chunk and never appear here. The content registry
+/// is never part of the message.
 ///
 /// Every variant names the slot it modifies; the receiver inserts at that slot,
 /// updates or removes it, and therefore keeps the same handle space. Updates
@@ -93,22 +108,24 @@ pub enum WorkspaceDeltaUpdate {
     ///
     /// The document body may already be fully loaded; its handles are the
     /// document's own arena slots and its vacant slots travel with it, so the
-    /// handles are valid as-is on both sides.
+    /// handles are valid as-is on both sides. The receiver pairs the shared part
+    /// with extra data of its own concrete document type.
     DocumentInserted {
         /// Slot the document occupies.
-        doc: Id<Document>,
-        /// Document body: object arenas, terrain metadata and tab metadata.
-        document: Box<Document>,
+        doc: DocId,
+        /// Shared part of the document: object arenas, terrain metadata and tab
+        /// metadata. The receiver adds its own extra data.
+        document: Box<SharedDocumentPart>,
     },
     /// A document was closed; its slot becomes vacant on both sides.
     DocumentRemoved {
         /// Slot the document occupied.
-        doc: Id<Document>,
+        doc: DocId,
     },
     /// The tab metadata of a document changed (rename, save-as, dirty flag).
     DocumentUpdated {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// New displayed title.
         title: Str,
         /// New file path, if any.
@@ -122,16 +139,16 @@ pub enum WorkspaceDeltaUpdate {
     /// tab metadata.
     DocumentStatus {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// New phase.
         status: DocumentStatus,
     },
     /// The active document changed; `None` means the start page.
-    OpenedDocument(Option<Id<Document>>),
+    OpenedDocument(Option<DocId>),
     /// One incremental change inside one document's world.
     World {
         /// The document that owns the world.
-        doc: Id<Document>,
+        doc: DocId,
         /// The change.
         update: WorldDeltaUpdate,
     },

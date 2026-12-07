@@ -2,24 +2,28 @@
 //!
 //! Messages from main (the "back end") to render (the "front end").
 //!
-//! Main is authoritative: it sends the registry once, the whole workspace, and
-//! then a stream of [`WorkspaceDeltaUpdate`] batches. Render owns a replica of
-//! the workspace and applies the updates in order; it renders the replica, it
-//! never asks for a projection and never mutates anything itself. Simulation
-//! values are transient and travel separately as [`Snapshot`] frames; they are
-//! not part of the saved or synced workspace.
+//! Main is authoritative: it sends the registry once, the whole shared
+//! workspace, and then a stream of [`WorkspaceDeltaUpdate`] batches. Render owns
+//! a replica of the workspace and applies the updates in order; it renders the
+//! replica, it never asks for a projection and never mutates anything itself.
+//! Simulation values are transient and travel separately as [`Snapshot`]
+//! frames; they are not part of the saved or synced workspace.
 //!
 //! Ordering contract: the first message is [`ServerToClient::Welcome`], followed
 //! by exactly one [`ServerToClient::Workspace`]. A [`ServerToClient::Workspace`]
 //! replaces the replica and carries every slab entry, including vacant slots, so
 //! slot handles survive a resend. After that, every
 //! [`ServerToClient::WorkspaceUpdate`] is applied in order to the last state, so
-//! both sides hold equal object workspaces. A lost update makes a handle silently
-//! point at another object; replicas are compared with
+//! both sides hold equal shared parts of each document. A lost update makes a
+//! handle silently point at another object; replicas are compared with
 //! [`crate::world::Workspace::sync_hash`] and repaired by another whole
 //! workspace. A frame may refer only to objects present in the last applied
 //! state. A [`ServerToClient::Fatal`] ends the session and invalidates
 //! everything after it.
+//!
+//! Documents are addressed by [`DocId`], the workspace document slot, and the
+//! objects inside them by [`Id`] slot handles. Neither names the per-side extra
+//! data of a document, which never crosses the boundary.
 //!
 //! Terrain is a second, independent stream. The workspace carries only the
 //! per-document [`crate::world::terrain::TerrainInfo`]; chunk cells arrive as
@@ -34,7 +38,7 @@ use crate::registry::Registries;
 use crate::world::chunk::ChunkPos;
 use crate::world::sync::WorkspaceDeltaUpdate;
 use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot, TerrainViewId};
-use crate::world::{Document, Element, Line, Workspace};
+use crate::world::{DocId, Element, Line, SharedWorkspace};
 
 use super::ObjectRef;
 
@@ -51,18 +55,19 @@ pub enum ServerToClient {
         /// The complete content registry of the session.
         registries: Box<Registries>,
     },
-    /// The complete object workspace: every document, object world and terrain
-    /// metadata, with the exact slab layout of main, including vacant slots.
+    /// The complete shared workspace: every document's [`crate::world::SharedDocumentPart`]
+    /// with the exact slab layout of main, including vacant slots.
     ///
-    /// Terrain chunk cells are not part of this message; they arrive through the
-    /// separate terrain stream. Sent once after [`ServerToClient::Welcome`] and
-    /// again in answer to
+    /// The per-side extra data of a document is not part of this message; render
+    /// derives its own extra data from each shared part. Terrain chunk cells are
+    /// not part of this message either; they arrive through the separate terrain
+    /// stream. Sent once after [`ServerToClient::Welcome`] and again in answer to
     /// [`crate::proto::ClientToServer::RequestWorkspace`]. It replaces the
     /// replica wholesale, which is the only safe repair after a lost object
     /// update because the slot handles must keep their meaning.
     Workspace {
-        /// The authoritative state.
-        state: Box<Workspace>,
+        /// The authoritative state, with the per-side extra data erased.
+        state: SharedWorkspace,
     },
     /// Ordered incremental changes, applied on top of the last workspace state.
     WorkspaceUpdate {
@@ -76,7 +81,7 @@ pub enum ServerToClient {
     /// view; messages for an older view are dropped.
     TerrainChunks {
         /// Document whose terrain is shown.
-        doc: Id<Document>,
+        doc: DocId,
         /// View the chunks belong to.
         view: TerrainViewId,
         /// Snapshots, at most `TERRAIN_CHUNKS_PER_MESSAGE` per message.
@@ -88,7 +93,7 @@ pub enum ServerToClient {
     /// request a fresh snapshot instead of guessing.
     TerrainChunkUpdated {
         /// Document whose terrain is shown.
-        doc: Id<Document>,
+        doc: DocId,
         /// View the update belongs to.
         view: TerrainViewId,
         /// Chunk that changed.
@@ -99,7 +104,7 @@ pub enum ServerToClient {
     /// Chunks left the visible window and were dropped by main.
     TerrainUnloaded {
         /// Document whose terrain is shown.
-        doc: Id<Document>,
+        doc: DocId,
         /// View the chunks belonged to.
         view: TerrainViewId,
         /// Chunks render must drop.
@@ -108,7 +113,7 @@ pub enum ServerToClient {
     /// Main terminated a terrain view (document closed or view target invalid).
     TerrainViewReset {
         /// Document whose terrain view ends.
-        doc: Id<Document>,
+        doc: DocId,
         /// View being ended.
         view: TerrainViewId,
     },
@@ -120,21 +125,21 @@ pub enum ServerToClient {
     /// of sending every step.
     Frame {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// The frame.
         snapshot: Box<Snapshot>,
     },
     /// Diagnostics of one document; replaces the previous list.
     Diagnostics {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// Current diagnostics, most severe first.
         list: Vec<DiagnosticWire>,
     },
     /// Result of a save request.
     Saved {
         /// Target document.
-        doc: Id<Document>,
+        doc: DocId,
         /// Outcome.
         outcome: SaveOutcome,
     },

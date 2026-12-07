@@ -8,7 +8,9 @@
 //! configuration) lives in `ccineud-main`, not here: this crate must not depend
 //! on `ccineud-core`. Main mirrors the electrical part of the world into the
 //! core's netlist; render holds a replica of the whole [`Workspace`] and applies
-//! [`sync::WorkspaceDeltaUpdate`] messages in order.
+//! [`sync::WorkspaceDeltaUpdate`] messages in order. The workspace is generic
+//! over the per-side extra data of a document ([`Document::extra`]); only the
+//! shared part travels between the two sides.
 //!
 //! Terrain is *not* part of this object graph. The map is infinite, so terrain
 //! is stored separately as [`terrain::Terrain`] on main and as
@@ -429,19 +431,24 @@ pub enum DocumentStatus {
 
 /// SCAFFOLDING ITEM
 ///
-/// One open document: its object world, terrain metadata and the tab metadata
-/// both sides display.
+/// The part of a document that both sides hold identically: its electrical
+/// object world, terrain metadata and the tab metadata both sides display.
 ///
-/// The content registry inside [`Document::world`] is main's clone of the
-/// session registry. It is not part of the workspace wire form: the replica
+/// This is the only part of a document that crosses the workspace wire form. It
+/// is stored as [`Document::shared`]; each side adds its own private
+/// [`Document::extra`] on top and never sends it.
+///
+/// The content registry inside [`SharedDocumentPart::world`] is main's clone of
+/// the session registry. It is not part of the workspace wire form: the replica
 /// builds its worlds from the registry received in
 /// [`crate::proto::ServerToClient::Welcome`].
 ///
-/// [`Document::terrain`] is only metadata: the authoritative terrain chunks live
-/// in main's `Terrain`, and render keeps a `TerrainView` for the active document.
-/// The workspace stream therefore never carries chunk cells.
+/// [`SharedDocumentPart::terrain`] is only metadata: the authoritative terrain
+/// chunks live in main's `Terrain` (inside main's document extra), and render
+/// keeps a [`terrain::TerrainView`] for the active document (its document
+/// extra). The workspace stream therefore never carries chunk cells.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Document {
+pub struct SharedDocumentPart {
     /// The document's electrical object world.
     pub world: World,
     /// Terrain generator and tile scale, used to build the terrain stores.
@@ -458,32 +465,109 @@ pub struct Document {
 
 /// SCAFFOLDING ITEM
 ///
+/// One open document as held by one replica: the [`SharedDocumentPart`] both
+/// sides keep equal, plus the per-side `extra` data that never crosses the wire.
+///
+/// Main's extra holds everything render neither needs nor may see: the
+/// authoritative terrain (generator and complete chunk map), the compiled
+/// circuit and the bindings between circuit elements and world electrical
+/// elements. Render's extra holds the [`terrain::TerrainView`] of the document.
+///
+/// The extra data is derived from the shared part when the document is inserted
+/// or when the shared world changes; it is replica-private state and must never
+/// be edited from the peer. Nothing in the wire form mentions `E`, so both sides
+/// may use different concrete types for the same document slot.
+///
+/// Invariants:
+/// * `extra` stays consistent with `shared`: main's terrain metadata equals
+///   `shared.terrain` and its circuit is compiled from `shared.world`; render's
+///   terrain view is built from `shared.terrain`;
+/// * a [`DocId`] addresses the same document slot on both sides even though the
+///   concrete `E` differs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Document<E> {
+    /// The part of the document mirrored between main and render.
+    pub shared: SharedDocumentPart,
+    /// Replica-private data derived from `shared`; never part of the wire form.
+    pub extra: E,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Handle of one document in a [`Workspace`]: its slot index in
+/// [`Workspace::docs`].
+///
+/// [`Document`] is generic over the per-side extra data, so there is no single
+/// [`Id`] instantiating "a document". `DocId` is that identity instead: it
+/// names the document slot, which both replicas keep identical, and it is what
+/// commands, frames and the delta stream carry.
+///
+/// Like [`Id`] it carries no generation: closing a document vacates its slot
+/// and a later document may reuse the index, so a stale `DocId` can silently
+/// address a new document. Lifetime bookkeeping is the caller's job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DocId(u32);
+
+impl DocId {
+    /// SCAFFOLDING ITEM
+    ///
+    /// Builds a document handle from a raw slot index.
+    #[inline]
+    pub const fn new(index: u32) -> DocId {
+        DocId(index)
+    }
+
+    /// SCAFFOLDING ITEM
+    ///
+    /// Raw slot index into [`Workspace::docs`].
+    #[inline]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// SCAFFOLDING ITEM
+///
 /// The workspace shared by main and render: the open documents and the active
 /// one.
 ///
-/// Main owns the authoritative instance and mutates it; render keeps a replica
+/// The workspace is generic over `E`, the per-document extra data each side
+/// keeps privately (see [`Document`]). Only [`Document::shared`] is mirrored:
+/// main owns the authoritative instance and mutates it; render keeps a replica
 /// and applies the matching [`sync::WorkspaceDeltaUpdate`] stream. Messages name
-/// objects by the same [`Id`] slot handles the arenas use, so both copies must
-/// keep the same slab layout, including vacant slots and the free list. An
-/// update that is lost or applied twice makes a handle silently address another
-/// object; that is a bug, and [`Workspace::sync_hash`] exposes it by
-/// fingerprinting the object replica for comparison.
+/// documents by [`DocId`] and objects by the same [`Id`] slot handles the arenas
+/// use, so both copies must keep the same slab layout, including vacant slots
+/// and the free list. An update that is lost or applied twice makes a handle
+/// silently address another object; that is a bug, and [`Workspace::sync_hash`]
+/// exposes it by fingerprinting the shared replica for comparison.
 ///
-/// Terrain is not part of the workspace. The infinite map is streamed separately
-/// by [`crate::proto::ServerToClient::TerrainChunks`]; only the document's
-/// [`TerrainInfo`] travels here. Consequently `sync_hash` covers documents,
-/// object arenas and terrain metadata, never chunk cells.
+/// Terrain is not part of the shared workspace. The infinite map is streamed
+/// separately by [`crate::proto::ServerToClient::TerrainChunks`]; only the
+/// document's [`TerrainInfo`] travels here. Consequently `sync_hash` covers
+/// documents, object arenas and terrain metadata, never chunk cells.
 ///
 /// Invariants:
 /// * `opened_doc` is either vacant or addresses an occupied document;
 /// * a document's world is built against the session's registry, so all
 ///   documents share one schema and content hash;
+/// * `docs` has the same slot layout on both sides and every document's
+///   `shared` part is equal on both sides; `extra` is not compared;
 /// * every live document has a matching authoritative terrain on main and may
 ///   have at most one loaded terrain view on render.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Workspace {
+pub struct Workspace<E> {
     /// Open documents in tab order.
-    pub docs: Slab<Document>,
+    pub docs: Slab<Document<E>>,
     /// Active document, if any.
-    pub opened_doc: Option<Id<Document>>,
+    pub opened_doc: Option<DocId>,
 }
+
+/// SCAFFOLDING ITEM
+///
+/// The wire form of a whole [`Workspace`]: every document's
+/// [`SharedDocumentPart`] with the per-side extra data erased.
+///
+/// Used wherever a workspace must cross the boundary or be compared between the
+/// two sides. A receiver rebuilds its own typed workspace by pairing each shared
+/// part with extra data derived from it (see [`Document`]).
+pub type SharedWorkspace = Workspace<()>;

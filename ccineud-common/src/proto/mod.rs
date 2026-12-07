@@ -8,14 +8,20 @@
 //! carried by [`Message`].
 //!
 //! Main owns the shared [`crate::world::Workspace`]; render keeps a replica.
-//! The handshake sends the content registry once, then the whole workspace, and
-//! after that every change travels as a batch of
-//! [`crate::world::sync::WorkspaceDeltaUpdate`] values. Objects are addressed by
-//! the slot handles ([`ccineud_util::id::Id`]) of that shared workspace: the
-//! protocol is a mirrored state stream, not an independent request/response
-//! model with its own identity space. Both replicas must therefore stay
-//! identical; a divergence makes a handle silently point at another object and
-//! is detected with [`crate::world::Workspace::sync_hash`].
+//! The handshake sends the content registry once, then the whole shared
+//! workspace ([`SharedWorkspace`]), and after that every change travels as a
+//! batch of [`crate::world::sync::WorkspaceDeltaUpdate`] values. Documents are
+//! addressed by [`DocId`], the workspace document slot; objects by the slot
+//! handles ([`ccineud_util::id::Id`]) of that shared workspace: the protocol is
+//! a mirrored state stream, not an independent request/response model with its
+//! own identity space. Both replicas must therefore stay identical; a divergence
+//! makes a handle silently point at another object and is detected with
+//! [`crate::world::Workspace::sync_hash`].
+//!
+//! The per-side extra data of a document ([`crate::world::Document::extra`])
+//! never crosses the wire: main keeps the authoritative terrain and compiled
+//! circuit, render keeps the terrain view, and each side rebuilds its own from
+//! the shared part.
 //!
 //! Terrain is the exception to full mirroring: render only loads a window of
 //! chunks and asks for it with [`TerrainViewCommand`]. The workspace carries the
@@ -59,7 +65,7 @@ pub use crate::world::sync::{WorkspaceDeltaUpdate, WorldDeltaUpdate};
 pub use crate::world::terrain::{
     TerrainChunkDelta, TerrainChunkSnapshot, TerrainViewError, TerrainViewId,
 };
-pub use crate::world::DocumentStatus;
+pub use crate::world::{DocId, DocumentStatus, SharedDocumentPart, SharedWorkspace};
 
 /// SCAFFOLDING ITEM
 ///

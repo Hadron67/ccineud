@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use ccineud_common::world::chunk::ChunkPos;
 use ccineud_common::world::terrain::TerrainViewId;
-use ccineud_common::world::Document;
-use ccineud_util::id::Id;
+use ccineud_common::world::DocId;
 
 /// SCAFFOLDING ITEM
 ///
@@ -49,7 +48,7 @@ pub const TERRAIN_CHUNKS_PER_MESSAGE: usize = 16;
 #[derive(Debug)]
 pub struct TerrainViewState {
     /// Document whose terrain is shown, if any.
-    pub doc: Option<Id<Document>>,
+    pub doc: Option<DocId>,
     /// View identity currently echoed in terrain messages.
     pub view: TerrainViewId,
     /// Center chunk of the requested window.
@@ -98,7 +97,7 @@ impl TerrainViewState {
     /// pending queue, because messages of the old view are no longer valid. A
     /// changed center or radius keeps hysteresis: chunks still inside the keep
     /// ring stay loaded.
-    pub fn set(&mut self, doc: Id<Document>, view: TerrainViewId, center: ChunkPos, radius: u32) {
+    pub fn set(&mut self, doc: DocId, view: TerrainViewId, center: ChunkPos, radius: u32) {
         let _ = (doc, view, center, radius);
         todo!("reset on a new view, clamp the radius and rebuild the pending queue")
     }

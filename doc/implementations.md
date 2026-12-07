@@ -5,7 +5,7 @@
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>` 与带空闲链的槽位容器 `Slab<T>`（含 `Entry`）。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；实现 `MainHandler` 的组合根是 `Game`，它持有权威 `Workspace`（打开的文档与激活项）以及按文档槽位索引的 `DocumentRuntime`（权威 `Terrain` 与编译后的 `Circuit`）。每个打开的文件对应一个 `Document`（完整电路对象世界 + 地形元数据 + 标签页状态）。工作区可以为空（起始页），可以同时打开多个文档
+- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；实现 `MainHandler` 的组合根是 `Game`，它持有权威 `Workspace<DocumentRuntime>`（打开的文档与激活项）。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界 + 地形元数据 + 标签页状态）加上各自私有的额外数据 `E`——main 侧是 `DocumentRuntime`（权威 `Terrain`、编译后的 `Circuit` 及二者的绑定），render 侧是 `TerrainView`。工作区可以为空（起始页），可以同时打开多个文档
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（元件与线路定义、标签、地块类型与状态、地形预设、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，无限地图的区块化地形存储与 render 侧 `TerrainView`（按需生成、只保存脏区块、只加载相机附近区块），以及首版内容包：构造注册表（元件/线路定义、地块与地形预设、符号与模型）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
@@ -31,16 +31,16 @@ flowchart
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
 
-`Workspace`（打开的文档、每个文档的 `World` 与激活项）定义在 `ccineud-common`，main 与 render 各持有一份。main 持有权威副本，render 持有镜像：握手后 main 发送整份对象工作区，此后用 `WorkspaceDeltaUpdate` 描述每一处对象变更，render 按序应用；检测到缺口时请求重发整份工作区，而不是猜测。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`），因此对象直接用工作区中的 `Id<T>` 槽位句柄寻址，两端必须保持相同的槽位布局。地形不在这份镜像里：main 的权威 `Terrain` 保存完整地形，render 的 `TerrainView` 只加载当前地图视图附近的区块，用独立的区块快照/增量/卸载消息同步，并按区块 revision 局部重发。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
+`Workspace`（打开的文档、每个文档的 `World` 与激活项）定义在 `ccineud-common`，main 与 render 各持有一份。`Workspace<E>` 的 `E` 是各端私有的文档额外数据，不参与同步；同步与比较的只有每个文档的 `SharedDocumentPart`。main 持有权威副本，render 持有镜像：握手后 main 发送整份对象工作区，此后用 `WorkspaceDeltaUpdate` 描述每一处对象变更，render 按序应用；检测到缺口时请求重发整份工作区，而不是猜测。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`），因此对象直接用工作区中的 `Id<T>` 槽位句柄寻址，文档用 `DocId`（`docs` 槽位）寻址，两端必须保持相同的槽位布局。地形不在这份镜像里：main 的权威 `Terrain` 保存完整地形，render 的 `TerrainView` 只加载当前地图视图附近的区块，用独立的区块快照/增量/卸载消息同步，并按区块 revision 局部重发。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
 
 ### 地形区块加载与视图同步
 地形是无限地图中唯一随探索范围增长的部分，因此不放进整份 `Workspace`：
 
-- `ccineud-common` 的 `World` 只含完整电路对象（`Net`/`Element`/`Line`），两侧全量镜像；`Document` 只携带 `TerrainInfo`（地形源与地块尺寸），不携带区块 cell。
+- `ccineud-common` 的 `World` 只含完整电路对象（`Net`/`Element`/`Line`），两侧全量镜像；`Document::shared` 只携带 `TerrainInfo`（地形源与地块尺寸），不携带区块 cell；完整地形在 main 的文档额外数据里，区块在图块流里。
 - main 的 `Terrain` 保存完整地形（生成器 + 脏区块 + 每区块 revision + 待发 tile 变更）；render 的 `TerrainView` 只保存当前激活文档、当前地图相机窗口内的区块。视图里的 `Chunk::Clean` 由 `TerrainInfo::source` 本地生成，`Chunk::Dirty` 才携带调色板容器。
 - render 用 `TerrainViewCommand::Set/Clear/Resync` 声明窗口；main 用 `TerrainChunks`、`TerrainChunkUpdated`、`TerrainUnloaded`、`TerrainViewReset` 回应。所有地形消息带 `TerrainViewId`，旧视图的迟到消息直接丢弃。区块增量的 `base` 与 replica 的 revision 不匹配时只重发该区块快照。
 - `EditOp::SetTile` 仍走普通 `Edit`：main 改权威 `Terrain`，只有活动视图中已加载的区块才收到地形增量；未加载区块的编辑留在权威地形里，下次加载快照时自然带出。`WorldDeltaUpdate` 不再有 `Tile` 变体。
-- `Workspace::sync_hash` 覆盖文档、对象 arena 和 `TerrainInfo`，不覆盖地形区块；地形一致性由 `TerrainView` 的每区块 revision 与哈希单独检查。
+- `Workspace::sync_hash` 覆盖文档的共享部分、对象 arena 和 `TerrainInfo`，不覆盖各端私有的额外数据与地形区块；地形一致性由 `TerrainView` 的每区块 revision 与哈希单独检查。
 - main 始终持有完整地形；本次不做 main 侧地形换页，也不把电路对象按区块拆分。
 
 ### 内容与注册表

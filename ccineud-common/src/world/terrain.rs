@@ -33,9 +33,10 @@ use super::chunk::{Chunk, ChunkMap, ChunkPos, TilePos};
 ///
 /// Metadata every replica needs to generate clean terrain chunks locally.
 ///
-/// It travels with the document (inside [`crate::world::Document`]) and is not
-/// part of the chunk stream. The source is the same value the saved document
-/// carries, so a clean chunk is reproducible from the metadata alone.
+/// It travels with the document (inside
+/// [`crate::world::SharedDocumentPart::terrain`]) and is not part of the chunk
+/// stream. The source is the same value the saved document carries, so a clean
+/// chunk is reproducible from the metadata alone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainInfo {
     /// Generator of virgin terrain.
@@ -296,9 +297,12 @@ pub struct LoadedTerrainChunk {
 ///
 /// Render-side terrain: the chunks currently loaded around the map camera.
 ///
-/// Presence in [`TerrainView::chunks`] means "loaded"; absence means "not
-/// loaded", not "generated". Clean chunks are stored as [`Chunk::Clean`] and
-/// their cells are generated on demand from [`TerrainInfo::source`].
+/// This is render's per-document extra data: it is stored as
+/// [`crate::world::Document::extra`], derived from the document's shared terrain
+/// metadata and never sent back to main. Presence in [`TerrainView::chunks`]
+/// means "loaded"; absence means "not loaded", not "generated". Clean chunks are
+/// stored as [`Chunk::Clean`] and their cells are generated on demand from
+/// [`TerrainInfo::source`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainView {
     /// Metadata used to generate clean chunks and to interpret tile positions.
