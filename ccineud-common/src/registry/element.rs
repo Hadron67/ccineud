@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 
-use crate::expression::{InstList, Symbol};
+use crate::expression::InstList;
 
 use super::model::Model3DDef;
 use super::param::ParamDef;

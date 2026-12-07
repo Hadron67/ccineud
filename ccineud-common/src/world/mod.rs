@@ -7,8 +7,8 @@
 //! on it. Simulation state (the compiled netlist, the run state, the
 //! configuration) lives in `ccineud-main`, not here: this crate must not depend
 //! on `ccineud-core`. Main mirrors the electrical part of the world into the
-//! core's netlist; render consumes the projected scene graph of
-//! [`crate::proto`].
+//! core's netlist; render holds a replica of the whole [`Workspace`] and applies
+//! [`sync::WorkspaceDeltaUpdate`] messages in order.
 //!
 //! The map is infinite. Terrain is therefore not one grid but a
 //! [`ChunkMap`]: a generator plus the chunks that were edited.
@@ -43,12 +43,14 @@
 //! * every stored tile state resolves in `regs.tiles`.
 
 pub mod chunk;
+pub mod sync;
 
 use std::fmt;
 
 use ccineud_util::id::Id;
 use ccineud_util::io::{Encode, Error as CodecError, Read, Write};
 use ccineud_util::slab::Slab;
+use ccineud_util::str::Str;
 
 use crate::expression::{Symbol, Value};
 use crate::math::Transform;
@@ -212,7 +214,7 @@ impl fmt::Display for WorldError {
 /// Saving writes the terrain source plus the dirty chunks and the object arenas;
 /// clean terrain is regenerated on load, so the save size depends on how much of
 /// the map was actually edited.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct World {
     /// Content the world was built against.
     pub regs: Registries,
@@ -432,4 +434,67 @@ impl Encode for World {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         self.save(sink)
     }
+}
+
+/// SCAFFOLDING ITEM
+///
+/// Simulation phase of one document, mirrored to render for the tab and the
+/// view chrome.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DocumentStatus {
+    /// The document is being loaded; edits are rejected.
+    Loading,
+    /// Loaded and paused.
+    Paused,
+    /// Loaded and stepping.
+    Running,
+    /// Loaded with errors that block simulation (for example an unsolvable
+    /// island); the world can still be edited.
+    Faulted,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// One open document: its world plus the tab metadata both sides display.
+///
+/// The content registry inside [`Document::world`] is main's clone of the
+/// session registry. It is not part of the workspace wire form: the replica
+/// builds its worlds from the registry received in
+/// [`crate::proto::ServerToClient::Welcome`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Document {
+    /// The document's world.
+    pub world: World,
+    /// Displayed title (file stem, or "untitled N").
+    pub title: Str,
+    /// File path once the document has been saved or opened.
+    pub path: Option<Str>,
+    /// Whether there are unsaved edits.
+    pub dirty: bool,
+    /// Simulation phase shown in the tab.
+    pub status: DocumentStatus,
+}
+
+/// SCAFFOLDING ITEM
+///
+/// The workspace shared by main and render: the open documents and the active
+/// one.
+///
+/// Main owns the authoritative instance and mutates it; render keeps a replica
+/// and applies the matching [`sync::WorkspaceDeltaUpdate`] stream. Handles in
+/// `docs` and in the documents' worlds are local to one side; the wire addresses
+/// objects by [`sync::ObjId`] instead. Both copies keep the same slab layout:
+/// every insertion and removal is mirrored in emission order, which is what
+/// makes the [`Id`] references inside the world objects valid on the replica.
+///
+/// Invariants:
+/// * `opened_doc` is either vacant or addresses an occupied document;
+/// * a document's world is built against the session's registry, so all
+///   documents share one schema and content hash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspace {
+    /// Open documents in tab order.
+    pub docs: Slab<Document>,
+    /// Active document, if any.
+    pub opened_doc: Option<Id<Document>>,
 }

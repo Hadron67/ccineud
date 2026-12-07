@@ -14,7 +14,7 @@
 
 use ccineud_util::str::Str;
 
-use crate::expression::{Symbol, Type, Value};
+use crate::expression::{Type, Value};
 use crate::registry::{L10nKey, RegistryKey};
 
 /// SCAFFOLDING ITEM

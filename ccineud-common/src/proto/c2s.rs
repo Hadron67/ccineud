@@ -4,13 +4,19 @@
 //!
 //! Render owns presentation and input; it turns user intent into these
 //! commands and never mutates the world itself. Main owns document and file
-//! lifecycle, world edits and simulation control, and answers with
-//! [`crate::proto::ServerToClient`].
+//! lifecycle, world edits and simulation control, and answers by mutating its
+//! authoritative workspace and emitting
+//! [`crate::world::sync::WorkspaceDeltaUpdate`] messages, plus frames and
+//! diagnostics.
 //!
-//! Every command carries the document it addresses (or is a document-lifecycle
-//! command itself), so a stale message from a closed tab can be rejected
-//! without touching another document. Main replies only to the originating
-//! document; ordering within one document is preserved.
+//! Every command addresses an open document by its stable
+//! [`crate::world::sync::ObjId`], and every object inside an edit by the same
+//! kind of id. A command that refers to an object removed since render last saw
+//! it is rejected; it can never address whatever reused the slot.
+//!
+//! Main replies only to the originating document; ordering within one document
+//! is preserved. A stale command from a closed tab is rejected without touching
+//! another document.
 
 use crate::expression::{Symbol, Value};
 use crate::math::Transform;
@@ -19,8 +25,10 @@ use crate::registry::line::LineDef;
 use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
 use crate::world::chunk::TilePos;
+use crate::world::sync::ObjId;
+use crate::world::{Document, Element, Line};
 
-use super::{DocId, ObjectRef, TerminalRef, WaypointRef};
+use super::{ObjectRef, TerminalRef, WaypointRef};
 
 /// SCAFFOLDING ITEM
 ///
@@ -28,8 +36,8 @@ use super::{DocId, ObjectRef, TerminalRef, WaypointRef};
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientToServer {
     /// Startup handshake: render announces the schema and content hash it was
-    /// built with. Main answers with [`crate::proto::ServerToClient::Welcome`] or
-    /// rejects the session.
+    /// built with. Main answers with [`crate::proto::ServerToClient::Welcome`]
+    /// followed by the initial workspace batch, or rejects the session.
     Hello {
         /// Schema version of the render build.
         schema: u16,
@@ -41,28 +49,28 @@ pub enum ClientToServer {
     /// One world edit in one document.
     Edit {
         /// Target document.
-        doc: DocId,
+        doc: ObjId<Document>,
         /// The edit.
         op: EditOp,
     },
     /// Simulation control in one document.
     Simulation {
         /// Target document.
-        doc: DocId,
+        doc: ObjId<Document>,
         /// The command.
         command: SimCommand,
     },
     /// The selection changed; main mirrors it for saves and UI state.
     Selection {
         /// Target document.
-        doc: DocId,
+        doc: ObjId<Document>,
         /// New selection.
         selection: Selection,
     },
     /// Saves the document; `path` overrides the document's current path.
     Save {
         /// Target document.
-        doc: DocId,
+        doc: ObjId<Document>,
         /// Destination path, or `None` to save in place.
         path: Option<Box<str>>,
     },
@@ -74,8 +82,15 @@ pub enum ClientToServer {
     /// after an edit).
     RequestFrame {
         /// Target document.
-        doc: DocId,
+        doc: ObjId<Document>,
     },
+    /// Asks for the workspace to be rebuilt.
+    ///
+    /// Render drops its replica and sends this after it detects a gap or cannot
+    /// apply an update; main answers with the insertion stream that rebuilds the
+    /// current state (documents first, then their objects) using the same object
+    /// ids, instead of guessing.
+    RequestWorkspace,
     /// Liveness check.
     Ping {
         /// Echoed back in [`crate::proto::ServerToClient::Pong`].
@@ -102,12 +117,12 @@ pub enum DocumentCommand {
     /// Closes a document, dropping its session.
     Close {
         /// Target document.
-        doc: DocId,
+        doc: ObjId<Document>,
     },
     /// Makes a document the active one.
     Activate {
         /// Target document.
-        doc: DocId,
+        doc: ObjId<Document>,
     },
 }
 
@@ -133,19 +148,19 @@ pub enum EditOp {
     },
     /// Removes one element; it must no longer be referenced by a line.
     RemoveElement {
-        /// Target; must be an [`crate::proto::ObjectKind::Element`].
-        element: ObjectRef,
+        /// Target element.
+        element: ObjId<Element>,
     },
     /// Moves and/or rotates one element.
     Move {
-        /// Target; must be an [`crate::proto::ObjectKind::Element`].
-        target: ObjectRef,
+        /// Target element.
+        element: ObjId<Element>,
         /// New placement.
         transform: Transform,
     },
     /// Changes one parameter of one object.
     SetParam {
-        /// Target.
+        /// Target object.
         target: ObjectRef,
         /// Parameter key.
         key: Symbol,
@@ -154,7 +169,7 @@ pub enum EditOp {
     },
     /// Renames one object.
     Rename {
-        /// Target.
+        /// Target object.
         target: ObjectRef,
         /// New name.
         name: Box<str>,
@@ -186,8 +201,8 @@ pub enum EditOp {
     },
     /// Removes one line; the waypoints it occupied become free.
     RemoveLine {
-        /// Target; must be an [`crate::proto::ObjectKind::Line`].
-        line: ObjectRef,
+        /// Target line.
+        line: ObjId<Line>,
     },
     /// Paints one terrain tile.
     ///

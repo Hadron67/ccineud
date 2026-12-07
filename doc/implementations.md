@@ -31,6 +31,8 @@ flowchart
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
 
+`Workspace`（打开的文档、每个文档的 `World` 与激活项）定义在 `ccineud-common`，main 与 render 各持有一份。main 持有权威副本，render 持有镜像：render 从空工作区开始，main 用 `WorkspaceDeltaUpdate` 描述每一处变更，首次同步就是重建当前状态的插入流，此后按序应用增量，使两者最终一致；render 检测到缺口时丢弃镜像并请求重建，而不是猜测。协议不再为每个文档单独发送场景图或模型投影，消息直接携带 `ccineud-common` 的世界类型；消息、命令与诊断中的对象统一用不随槽位复用的 `ObjId` 寻址。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
+
 ### 内容与注册表
 
 游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块经 `ContentSource` 在启动时构造为一份不可变的 `Registry`（带 schema 版本与内容哈希），由 `Game` 校验并持有主副本；打开文档时克隆给 `GameSession`，同一进程内所有打开的文档共享同一 `content` 哈希；内容重载只在空工作区受理：

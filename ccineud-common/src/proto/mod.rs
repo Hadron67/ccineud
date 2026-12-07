@@ -7,6 +7,13 @@
 //! messages, their line-format payloads and their codecs. Both directions are
 //! carried by [`Message`].
 //!
+//! Main owns the shared [`crate::world::Workspace`]; render keeps a replica.
+//! The handshake sends the content registry once, then every change travels as a
+//! batch of [`crate::world::sync::WorkspaceDeltaUpdate`] values. The replica
+//! starts empty, so the initial state is simply the insertion stream. Objects
+//! are addressed by [`crate::world::sync::ObjId`], never by the slot indices of a
+//! side's arenas.
+//!
 //! Wire contract:
 //! * every message starts with [`MAGIC`], a `u16` protocol version and a `u8`
 //!   direction tag, followed by the body;
@@ -17,21 +24,27 @@
 //! * the registry schema version and content hash are checked once, in the
 //!   handshake, and travel with every save; a mismatch is rejected rather than
 //!   reinterpreted;
+//! * workspace updates are applied in order; a client that detects a gap asks
+//!   for a rebuild instead of guessing;
 //! * a message larger than [`MAX_MESSAGE_BYTES`] is rejected before allocation.
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 use crate::registry::element::ElementPort;
 use crate::registry::ContentHash;
+use crate::world::sync::ObjId;
+use crate::world::{Element, Line};
 
 pub mod c2s;
 pub mod s2c;
 
 pub use c2s::{ClientToServer, DocumentCommand, EditOp, Selection, SimCommand, SimScheme};
 pub use s2c::{
-    DiagnosticWire, DocumentInfo, ElementFrame, LineFrame, SaveOutcome, SceneChunk, SceneElement,
-    SceneGraph, SceneLine, SceneTerrain, ServerToClient, Severity, SimStatus, Snapshot,
+    DiagnosticWire, ElementFrame, LineFrame, SaveOutcome, ServerToClient, Severity, Snapshot,
 };
+
+pub use crate::world::sync::{WorkspaceDeltaUpdate, WorldDeltaUpdate};
+pub use crate::world::DocumentStatus;
 
 /// SCAFFOLDING ITEM
 ///
@@ -47,34 +60,8 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// SCAFFOLDING ITEM
 ///
 /// Upper bound of one encoded message. Render rejects a larger frame instead of
-/// allocating it; the scene graph of a large document is the expected maximum.
+/// allocating it; a batch that inserts a large document is the expected maximum.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-
-/// SCAFFOLDING ITEM
-///
-/// Stable identifier of one open document.
-///
-/// Assigned by main, unique for the lifetime of the process, never reused. It
-/// survives edits; a closed document's id is never handed out again, so a stale
-/// message cannot address a different document.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub struct DocId(u32);
-
-impl DocId {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Wraps a raw id.
-    pub const fn new(index: u32) -> DocId {
-        DocId(index)
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Raw id.
-    pub const fn index(self) -> u32 {
-        self.0
-    }
-}
 
 /// SCAFFOLDING ITEM
 ///
@@ -89,40 +76,30 @@ pub struct SchemaTag {
 
 /// SCAFFOLDING ITEM
 ///
-/// Kind of a world object referenced by the protocol.
+/// Reference to one workspace object in a message.
+///
+/// The variants carry the stable object id, so a reference survives slot reuse,
+/// undo/redo and a full workspace resync. A reference to a removed object
+/// resolves to nothing on the receiving side; it never falls back to whatever
+/// occupies the slot now.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ObjectKind {
+pub enum ObjectRef {
     /// Element instance.
-    Element,
+    Element(ObjId<Element>),
     /// Line instance.
-    Line,
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Reference to one world object by kind and arena slot index.
-///
-/// The index is the `Slab` slot the scene graph of the same document last sent;
-/// render uses it only as an opaque correlation key.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ObjectRef {
-    /// Kind.
-    pub kind: ObjectKind,
-    /// Arena slot index.
-    pub index: u32,
+    Line(ObjId<Line>),
 }
 
 /// SCAFFOLDING ITEM
 ///
 /// Reference to one external port of one element.
 ///
-/// `element` is the element's arena slot index; terminals are addressed by
-/// external port index because that is the identity content assigns, never by
-/// the simulation's internal numbering.
+/// Terminals are addressed by external port index because that is the identity
+/// content assigns, never by the simulation's internal numbering.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TerminalRef {
-    /// Element arena slot index.
-    pub element: u32,
+    /// Stable id of the element.
+    pub element: ObjId<Element>,
     /// External port index.
     pub port: ElementPort,
 }
@@ -132,8 +109,8 @@ pub struct TerminalRef {
 /// Reference to one waypoint slot of one element.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WaypointRef {
-    /// Element arena slot index.
-    pub element: u32,
+    /// Stable id of the element.
+    pub element: ObjId<Element>,
     /// Waypoint index on that element.
     pub waypoint: u32,
 }
