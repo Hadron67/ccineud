@@ -10,7 +10,10 @@
 //!   specific free slot;
 //! * [`io`]: little-endian byte codecs, the [`io::Read`] / [`io::Write`]
 //!   traits they are generic over, and the [`io::Encode`] / [`io::Decode`]
-//!   traits for the data types of the higher layers.
+//!   traits for the data types of the higher layers;
+//! * [`palette`]: the [`palette::PackedIntArray`] bit packer and
+//!   [`palette::PalettedContainer`], which store chunk terrain as a palette
+//!   plus packed indices (or raw values in direct mode).
 //!
 //! Handles carry no generation counter: deleting an object and inserting a new
 //! one may reuse its slot, so an old handle can silently address the new
@@ -19,11 +22,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
-mod id;
+pub mod id;
 pub mod io;
-mod slab;
+pub mod slab;
 pub mod bitset;
 pub mod svg;
-
-pub use id::Id;
-pub use slab::{Entry, Slab, SlabError};
+pub mod palette;
