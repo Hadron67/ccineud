@@ -25,7 +25,8 @@
 //! Terrain is the exception: render only loads a window of chunks, and asks for
 //! it with [`TerrainViewCommand`]. A tile edit still travels as an ordinary
 //! [`EditOp::SetTile`]; main routes it to the authoritative terrain and emits
-//! chunk updates only to the current terrain view.
+//! chunk updates for the same document. Every document is independent, so
+//! terrain commands are addressed by [`DocId`] alone.
 
 use ccineud_util::id::Id;
 
@@ -36,7 +37,6 @@ use crate::registry::line::LineDef;
 use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
 use crate::world::chunk::{ChunkPos, TilePos};
-use crate::world::terrain::TerrainViewId;
 use crate::world::{DocId, Element, Line};
 
 use super::{ObjectRef, TerminalRef, WaypointRef};
@@ -143,9 +143,9 @@ pub enum DocumentCommand {
 ///
 /// Terrain window control.
 ///
-/// Render only needs the chunks around the current map camera. Each request
-/// carries a view id; main echoes it in every terrain message so that late
-/// chunks of a replaced view can be dropped. The object `Workspace` is unaffected
+/// Render only needs the chunks around the current map camera. Each document is
+/// independent, so a command names its document and nothing else; main answers
+/// with chunk messages for that document. The object `Workspace` is unaffected
 /// by these commands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TerrainViewCommand {
@@ -157,8 +157,6 @@ pub enum TerrainViewCommand {
     Set {
         /// Document whose terrain is shown.
         doc: DocId,
-        /// View identity allocated by render.
-        view: TerrainViewId,
         /// Center chunk of the window.
         center: ChunkPos,
         /// Window half-extent in chunks; clamped by main.
@@ -168,17 +166,6 @@ pub enum TerrainViewCommand {
     Clear {
         /// Document whose terrain was shown.
         doc: DocId,
-        /// View identity being cleared.
-        view: TerrainViewId,
-    },
-    /// Requests a fresh snapshot of one chunk after a revision gap.
-    Resync {
-        /// Document whose terrain is shown.
-        doc: DocId,
-        /// View identity the snapshot belongs to.
-        view: TerrainViewId,
-        /// Chunk to resend.
-        pos: ChunkPos,
     },
 }
 
@@ -262,11 +249,10 @@ pub enum EditOp {
     },
     /// Paints one terrain tile.
     ///
-    /// Main writes the authoritative terrain; the containing chunk is
-    /// materialized and becomes dirty, so the edit is written by the next save.
-    /// Only the current terrain view receives a chunk update, and only when the
-    /// chunk is loaded; otherwise the change simply appears in the next chunk
-    /// snapshot.
+    /// Main writes the authoritative terrain; the containing chunk must already
+    /// be loaded, and the edit is recorded in its holder for the next save or
+    /// unload. Only chunks loaded in the document's terrain window receive a
+    /// chunk update; otherwise the change appears in the next chunk snapshot.
     SetTile {
         /// Tile position in the infinite map.
         pos: TilePos,

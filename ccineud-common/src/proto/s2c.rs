@@ -6,8 +6,8 @@
 //! workspace, and then a stream of [`WorkspaceDeltaUpdate`] batches. Render owns
 //! a replica of the workspace and applies the updates in order; it renders the
 //! replica, it never asks for a projection and never mutates anything itself.
-//! Simulation values are transient and travel separately as [`Snapshot`]
-//! frames; they are not part of the saved or synced workspace.
+//! Simulation values are transient and are not part of the saved or synced
+//! workspace.
 //!
 //! Ordering contract: the first message is [`ServerToClient::Welcome`], followed
 //! by exactly one [`ServerToClient::Workspace`]. A [`ServerToClient::Workspace`]
@@ -17,28 +17,26 @@
 //! both sides hold equal shared parts of each document. A lost update makes a
 //! handle silently point at another object; replicas are compared with
 //! [`crate::world::Workspace::sync_hash`] and repaired by another whole
-//! workspace. A frame may refer only to objects present in the last applied
-//! state. A [`ServerToClient::Fatal`] ends the session and invalidates
+//! workspace. Every message may refer only to objects present in the last
+//! applied state. A [`ServerToClient::Fatal`] ends the session and invalidates
 //! everything after it.
 //!
 //! Documents are addressed by [`DocId`], the workspace document slot, and the
-//! objects inside them by [`Id`] slot handles. Neither names the per-side extra
-//! data of a document, which never crosses the boundary.
+//! objects inside them by [`ccineud_util::id::Id`] slot handles. Neither names
+//! the per-side extra data of a document, which never crosses the boundary.
 //!
 //! Terrain is a second, independent stream. The workspace carries only the
 //! per-document [`crate::world::terrain::TerrainInfo`]; chunk cells arrive as
 //! [`ServerToClient::TerrainChunks`], [`ServerToClient::TerrainChunkUpdated`]
-//! and [`ServerToClient::TerrainUnloaded`], scoped by a
-//! [`TerrainViewId`](crate::world::terrain::TerrainViewId). A lost terrain update
-//! is repaired by resending one chunk, never by resending the workspace.
-
-use ccineud_util::id::Id;
+//! and [`ServerToClient::TerrainUnloaded`]. Every document is independent, so
+//! terrain messages are addressed by document id and applied in order; they carry
+//! no revisions and are never resent per chunk.
 
 use crate::registry::Registries;
 use crate::world::chunk::ChunkPos;
 use crate::world::sync::WorkspaceDeltaUpdate;
-use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot, TerrainViewId};
-use crate::world::{DocId, Element, Line, SharedWorkspace};
+use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot};
+use crate::world::{DocId, SharedWorkspace};
 
 use super::ObjectRef;
 
@@ -76,58 +74,38 @@ pub enum ServerToClient {
     },
     /// Raw terrain snapshots of newly loaded chunks.
     ///
-    /// Sent in batches after a [`crate::proto::TerrainViewCommand::Set`] and in
-    /// answer to a resync. The `view` field selects the render-side terrain
-    /// view; messages for an older view are dropped.
+    /// Sent in batches after a [`crate::proto::TerrainViewCommand::Set`]. The
+    /// document is independent, so no additional view identity is needed.
     TerrainChunks {
         /// Document whose terrain is shown.
         doc: DocId,
-        /// View the chunks belong to.
-        view: TerrainViewId,
         /// Snapshots, at most `TERRAIN_CHUNKS_PER_MESSAGE` per message.
-        chunks: Vec<Box<TerrainChunkSnapshot>>,
+        chunks: Vec<TerrainChunkSnapshot>,
     },
     /// One loaded chunk changed by one or more painted tiles.
     ///
-    /// The delta carries the revision it must apply to; a mismatch makes render
-    /// request a fresh snapshot instead of guessing.
+    /// The delta is applied in order to the replica's loaded chunk; a delta for
+    /// an unloaded chunk is rejected instead of guessed.
     TerrainChunkUpdated {
         /// Document whose terrain is shown.
         doc: DocId,
-        /// View the update belongs to.
-        view: TerrainViewId,
         /// Chunk that changed.
         pos: ChunkPos,
         /// Changed cells.
-        delta: Box<TerrainChunkDelta>,
+        delta: TerrainChunkDelta,
     },
     /// Chunks left the visible window and were dropped by main.
     TerrainUnloaded {
         /// Document whose terrain is shown.
         doc: DocId,
-        /// View the chunks belonged to.
-        view: TerrainViewId,
         /// Chunks render must drop.
         chunks: Vec<ChunkPos>,
     },
-    /// Main terminated a terrain view (document closed or view target invalid).
+    /// Main terminated the terrain window of a document (document closed or
+    /// window target invalid).
     TerrainViewReset {
-        /// Document whose terrain view ends.
+        /// Document whose terrain window ends.
         doc: DocId,
-        /// View being ended.
-        view: TerrainViewId,
-    },
-    /// One simulation frame of one document.
-    ///
-    /// The refresh rate follows the display, not the simulation step. When the
-    /// simulation runs faster than the display, main merges the steps in
-    /// between into one frame (last value wins for instant quantities) instead
-    /// of sending every step.
-    Frame {
-        /// Target document.
-        doc: DocId,
-        /// The frame.
-        snapshot: Box<Snapshot>,
     },
     /// Diagnostics of one document; replaces the previous list.
     Diagnostics {
@@ -154,65 +132,6 @@ pub enum ServerToClient {
         /// The nonce of the ping.
         nonce: u32,
     },
-}
-
-/// SCAFFOLDING ITEM
-///
-/// The values of one simulation frame.
-///
-/// A frame names objects by their slot handles in the workspace both sides
-/// share. A frame produced before an edit may name a slot that has since been
-/// vacated or reused; render drops values whose slot no longer holds the
-/// expected object kind. The arrays only contain objects with a value in this
-/// frame; an absent object keeps its previous displayed value.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Snapshot {
-    /// Monotone frame counter, used to drop stale frames.
-    pub seq: u64,
-    /// Simulation time at the end of the last merged step.
-    pub sim_time: f64,
-    /// Current step size.
-    pub dt: f64,
-    /// Per-element values.
-    pub elements: Vec<ElementFrame>,
-    /// Per-line values.
-    pub lines: Vec<LineFrame>,
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Values of one element in one frame.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ElementFrame {
-    /// Slot of the element.
-    pub element: Id<Element>,
-    /// Terminal voltage magnitude, in volts.
-    pub voltage: f32,
-    /// Terminal current magnitude, in amperes.
-    pub current: f32,
-    /// Active power, in watts; sign convention is content-defined.
-    pub power: f32,
-    /// Severity that drives the symbol tint.
-    pub severity: Severity,
-}
-
-/// SCAFFOLDING ITEM
-///
-/// Values of one line in one frame.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LineFrame {
-    /// Slot of the line.
-    pub line: Id<Line>,
-    /// Current magnitude, in amperes.
-    pub current: f32,
-    /// Active power at the `from` end, in watts.
-    pub from_power: f32,
-    /// Active power at the `to` end, in watts.
-    pub to_power: f32,
-    /// Loading ratio, `0.0` when the definition declares no rating.
-    pub loading: f32,
-    /// Severity that drives the line tint.
-    pub severity: Severity,
 }
 
 /// SCAFFOLDING ITEM

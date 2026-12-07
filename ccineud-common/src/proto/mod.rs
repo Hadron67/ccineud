@@ -19,15 +19,17 @@
 //! [`crate::world::Workspace::sync_hash`].
 //!
 //! The per-side extra data of a document ([`crate::world::Document::extra`])
-//! never crosses the wire: main keeps the authoritative terrain and compiled
-//! circuit, render keeps the terrain view, and each side rebuilds its own from
-//! the shared part.
+//! never crosses the wire: main keeps the authoritative
+//! [`crate::world::terrain::ServerChunkMap`] and compiled circuit, render keeps
+//! the [`crate::world::terrain::ClientChunkMap`], and each side rebuilds its own
+//! from the shared part.
 //!
 //! Terrain is the exception to full mirroring: render only loads a window of
 //! chunks and asks for it with [`TerrainViewCommand`]. The workspace carries the
 //! per-document [`crate::world::terrain::TerrainInfo`] but no chunk cells;
-//! terrain snapshots, deltas and unloads form an independent stream scoped by
-//! [`crate::world::terrain::TerrainViewId`].
+//! terrain snapshots, deltas and unloads form an independent per-document
+//! stream. Messages carry no revisions: they are applied in order and never
+//! resent per chunk.
 //!
 //! Wire contract:
 //! * every message starts with [`MAGIC`], a `u16` protocol version and a `u8`
@@ -40,8 +42,8 @@
 //!   handshake, and travel with every save; a mismatch is rejected rather than
 //!   reinterpreted;
 //! * workspace updates are applied in order; a client that detects an object gap
-//!   asks for a whole workspace instead of guessing; a terrain revision gap asks
-//!   for that one chunk's snapshot;
+//!   asks for a whole workspace instead of guessing; terrain messages are applied
+//!   in order per document and carry no per-chunk version;
 //! * a message larger than [`MAX_MESSAGE_BYTES`] is rejected before allocation.
 
 use ccineud_util::id::Id;
@@ -57,14 +59,10 @@ pub mod s2c;
 pub use c2s::{
     ClientToServer, DocumentCommand, EditOp, Selection, SimCommand, SimScheme, TerrainViewCommand,
 };
-pub use s2c::{
-    DiagnosticWire, ElementFrame, LineFrame, SaveOutcome, ServerToClient, Severity, Snapshot,
-};
+pub use s2c::{DiagnosticWire, SaveOutcome, ServerToClient, Severity};
 
 pub use crate::world::sync::{WorkspaceDeltaUpdate, WorldDeltaUpdate};
-pub use crate::world::terrain::{
-    TerrainChunkDelta, TerrainChunkSnapshot, TerrainViewError, TerrainViewId,
-};
+pub use crate::world::terrain::{ClientChunkMapError, TerrainChunkDelta, TerrainChunkSnapshot};
 pub use crate::world::{DocId, DocumentStatus, SharedDocumentPart, SharedWorkspace};
 
 /// SCAFFOLDING ITEM

@@ -30,9 +30,10 @@
 //!
 //! Terrain is deliberately outside this stream. The infinite map is the only
 //! unbounded part of the world; it is split into [`crate::world::terrain`] and
-//! synchronised by chunk with independent revisions. A document carried here
-//! includes its object arenas and its [`TerrainInfo`](crate::world::terrain::TerrainInfo)
-//! but no chunk cells, so a whole workspace resend never ships explored terrain.
+//! synchronised per chunk by snapshots and deltas, without per-chunk versions.
+//! A document carried here includes its object arenas and its
+//! [`TerrainInfo`](crate::world::terrain::TerrainInfo) but no chunk cells, so a
+//! whole workspace resend never ships explored terrain.
 //!
 //! Because object divergence is silent, every replica can be fingerprinted with
 //! [`Workspace::sync_hash`]. Tests and debug builds compare the two hashes to
@@ -40,7 +41,7 @@
 //! deterministic and covers the documents' shared parts, their object worlds,
 //! the terrain metadata, the vacant slots and the free lists; the per-side extra
 //! data is excluded, and chunk cells are covered by
-//! [`crate::world::terrain::TerrainView::hash`] instead.
+//! [`crate::world::terrain::ClientChunkMap::hash`] instead.
 //!
 //! The content registries are session-wide and arrive once in
 //! [`crate::proto::ServerToClient::Welcome`]; neither a whole workspace nor a
@@ -77,9 +78,9 @@ impl<E> Workspace<E> {
     /// Floats enter by bit pattern, so two runs and two platforms agree. The
     /// per-side extra data is skipped: it differs between main and render and its
     /// consistency with the shared part is checked separately. Terrain chunk
-    /// cells are excluded too; they have their own per-chunk revisions. This is
-    /// a diagnostic and test aid; it is not saved and never travels in the delta
-    /// stream.
+    /// cells are excluded too; the client-side window is checked by
+    /// [`crate::world::terrain::ClientChunkMap::hash`]. This is a diagnostic and
+    /// test aid; it is not saved and never travels in the delta stream.
     pub fn sync_hash(&self) -> WorkspaceHash {
         let _ = self;
         todo!("fold the document slabs and every object world into a workspace digest")

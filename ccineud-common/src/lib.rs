@@ -11,7 +11,7 @@
 //!   tags, tile types with their state ranges, terrain presets, symbols and 3D
 //!   models) and their deterministic content hash;
 //! * [`world`]: the object model (elements, nets, lines and waypoints), the
-//!   chunked terrain storage and the render-side terrain view loaded by chunk;
+//!   chunked terrain storage and the client-side chunk map loaded by chunk;
 //! * `content`: the built-in content pack, compiled only with the `content`
 //!   feature, which only `ccineud-main` enables.
 //!

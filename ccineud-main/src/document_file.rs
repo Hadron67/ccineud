@@ -1,5 +1,5 @@
 use ccineud_common::registry::Registries;
-use ccineud_common::world::terrain::Terrain;
+use ccineud_common::world::terrain::ServerChunkMap;
 use ccineud_common::world::World;
 use ccineud_util::io::{Error as CodecError, Read, Write};
 
@@ -31,7 +31,7 @@ pub struct DocumentFile {
     /// Object graph of the document.
     pub world: World,
     /// Authoritative terrain of the document.
-    pub terrain: Terrain,
+    pub terrain: ServerChunkMap,
 }
 
 impl DocumentFile {

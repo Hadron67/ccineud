@@ -1,7 +1,6 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use ccineud_common::world::chunk::ChunkPos;
-use ccineud_common::world::terrain::TerrainViewId;
 use ccineud_common::world::DocId;
 
 /// SCAFFOLDING ITEM
@@ -34,30 +33,28 @@ pub const TERRAIN_CHUNKS_PER_MESSAGE: usize = 16;
 
 /// SCAFFOLDING ITEM
 ///
-/// The chunk window currently streamed to one render terrain view.
+/// The chunk window currently streamed to render for one document.
 ///
-/// Main keeps the set of chunks render has acknowledged, with the revision of
-/// each, so a later tile edit can be sent as a delta instead of a snapshot. The
-/// state is transport-only: it is not saved and does not affect the object
-/// workspace.
+/// Main keeps the set of chunks it has already sent and not yet unloaded, so a
+/// later tile edit can be sent as a delta instead of a snapshot. The state is
+/// transport-only: it is not saved, carries no chunk version, and does not affect
+/// the object workspace.
 ///
 /// Invariants:
-/// * `doc` is `None` iff no view is active;
+/// * `doc` is `None` iff no window is active;
 /// * `loaded` contains only chunks in the current document;
 /// * `pending_load` contains chunks not yet in `loaded`, ordered by priority.
 #[derive(Debug)]
 pub struct TerrainViewState {
     /// Document whose terrain is shown, if any.
     pub doc: Option<DocId>,
-    /// View identity currently echoed in terrain messages.
-    pub view: TerrainViewId,
     /// Center chunk of the requested window.
     pub center: ChunkPos,
     /// Requested half-extent, already clamped to
     /// [`MAX_TERRAIN_VIEW_RADIUS_CHUNKS`].
     pub radius: u32,
-    /// Chunks render has acknowledged, with the revision it holds.
-    pub loaded: BTreeMap<ChunkPos, u64>,
+    /// Chunks main has sent to render and not yet unloaded.
+    pub loaded: BTreeSet<ChunkPos>,
     /// Chunks still to send, nearest to the center first.
     pub pending_load: VecDeque<ChunkPos>,
 }
@@ -77,14 +74,13 @@ pub struct TerrainViewPlan {
 impl TerrainViewState {
     /// SCAFFOLDING ITEM
     ///
-    /// An inactive view before render asks for terrain.
+    /// An inactive window before render asks for terrain.
     pub fn new() -> TerrainViewState {
         TerrainViewState {
             doc: None,
-            view: TerrainViewId::new(0),
             center: ChunkPos::default(),
             radius: 0,
-            loaded: BTreeMap::new(),
+            loaded: BTreeSet::new(),
             pending_load: VecDeque::new(),
         }
     }
@@ -93,21 +89,20 @@ impl TerrainViewState {
     ///
     /// Starts or updates the terrain window for one document.
     ///
-    /// A new document or a new `view` id clears the acknowledged set and the
-    /// pending queue, because messages of the old view are no longer valid. A
-    /// changed center or radius keeps hysteresis: chunks still inside the keep
-    /// ring stay loaded.
-    pub fn set(&mut self, doc: DocId, view: TerrainViewId, center: ChunkPos, radius: u32) {
-        let _ = (doc, view, center, radius);
-        todo!("reset on a new view, clamp the radius and rebuild the pending queue")
+    /// A new document clears the sent set and the pending queue, because messages
+    /// of the old document no longer apply. A changed center or radius keeps
+    /// hysteresis: chunks still inside the keep ring stay loaded.
+    pub fn set(&mut self, doc: DocId, center: ChunkPos, radius: u32) {
+        let _ = (doc, center, radius);
+        todo!("reset on a new document, clamp the radius and rebuild the pending queue")
     }
 
     /// SCAFFOLDING ITEM
     ///
-    /// Ends the current view, dropping every loaded chunk.
+    /// Ends the current window, dropping every sent chunk.
     pub fn clear(&mut self) {
         let _ = self;
-        todo!("reset the view identity and drop loaded/pending chunks")
+        todo!("reset the document and drop sent/pending chunks")
     }
 
     /// SCAFFOLDING ITEM
@@ -126,8 +121,8 @@ impl TerrainViewState {
     /// SCAFFOLDING ITEM
     ///
     /// Records that a chunk snapshot was sent to render.
-    pub fn on_chunk_sent(&mut self, pos: ChunkPos, revision: u64) {
-        let _ = (pos, revision);
+    pub fn on_chunk_sent(&mut self, pos: ChunkPos) {
+        let _ = pos;
         todo!("move the chunk from pending to loaded")
     }
 
@@ -143,13 +138,6 @@ impl TerrainViewState {
     ///
     /// Whether render currently holds one chunk.
     pub fn is_loaded(&self, pos: ChunkPos) -> bool {
-        self.loaded.contains_key(&pos)
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
-    /// Revision render holds for one loaded chunk, if any.
-    pub fn loaded_revision(&self, pos: ChunkPos) -> Option<u64> {
-        self.loaded.get(&pos).copied()
+        self.loaded.contains(&pos)
     }
 }

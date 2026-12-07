@@ -13,10 +13,10 @@
 //! shared part travels between the two sides.
 //!
 //! Terrain is *not* part of this object graph. The map is infinite, so terrain
-//! is stored separately as [`terrain::Terrain`] on main and as
-//! [`terrain::TerrainView`] on render; only the latter is loaded by chunk. The
-//! objects in this module are mirrored in full on both sides, which is why slot
-//! handles remain meaningful in commands, selections and frames.
+//! is stored separately as [`terrain::ServerChunkMap`] on main and as
+//! [`terrain::ClientChunkMap`] on render; only the latter is a per-camera window.
+//! The objects in this module are mirrored in full on both sides, which is why
+//! slot handles remain meaningful in commands, selections and frames.
 //!
 //! There are two kinds of objects:
 //! * **Elements** are placed, occupy map tiles and never move on their own. They
@@ -207,9 +207,9 @@ impl fmt::Display for WorldError {
 /// The electrical world: registries and the object arenas.
 ///
 /// Terrain is deliberately not part of this type. The infinite map is stored as
-/// [`terrain::Terrain`] on main and streamed to render as a
-/// [`terrain::TerrainView`]; the world here is mirrored in full on both sides, so
-/// slot handles stay valid across commands, selections and frames.
+/// [`terrain::ServerChunkMap`] on main and streamed to render as a
+/// [`terrain::ClientChunkMap`]; the world here is mirrored in full on both sides,
+/// so slot handles stay valid across commands, selections and frames.
 ///
 /// Elements are immovable and occupy map tiles; lines connect element ports and
 /// may pass through element waypoints.
@@ -354,7 +354,7 @@ impl World {
     /// integration harness.
     ///
     /// The walk is non-recursive: every element, net and line is visited once from
-    /// the arenas. Terrain is checked separately by [`terrain::Terrain`].
+    /// the arenas. Terrain is checked separately by [`terrain::ServerChunkMap`].
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         let _ = self;
         todo!("walk elements, nets and lines")
@@ -365,7 +365,8 @@ impl World {
     /// Serializes the object arenas.
     ///
     /// This writes only the three arenas in a fixed order; the document file adds
-    /// the content header and the terrain (see [`terrain::Terrain::save`]).
+    /// the content header and the loaded terrain (see
+    /// [`terrain::ServerChunkMap::save`]).
     /// Vacant slots are preserved (`Slab::entry` / `Slab::from_entries`) so that
     /// handles in other parts of the document keep addressing the same objects.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
@@ -443,10 +444,10 @@ pub enum DocumentStatus {
 /// builds its worlds from the registry received in
 /// [`crate::proto::ServerToClient::Welcome`].
 ///
-/// [`SharedDocumentPart::terrain`] is only metadata: the authoritative terrain
-/// chunks live in main's `Terrain` (inside main's document extra), and render
-/// keeps a [`terrain::TerrainView`] for the active document (its document
-/// extra). The workspace stream therefore never carries chunk cells.
+/// [`SharedDocumentPart::terrain`] is only metadata: the authoritative chunk map
+/// lives in main's [`terrain::ServerChunkMap`] (inside main's document extra),
+/// and render keeps a [`terrain::ClientChunkMap`] for the active document (its
+/// document extra). The workspace stream therefore never carries chunk cells.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SharedDocumentPart {
     /// The document's electrical object world.
@@ -469,9 +470,10 @@ pub struct SharedDocumentPart {
 /// sides keep equal, plus the per-side `extra` data that never crosses the wire.
 ///
 /// Main's extra holds everything render neither needs nor may see: the
-/// authoritative terrain (generator and complete chunk map), the compiled
-/// circuit and the bindings between circuit elements and world electrical
-/// elements. Render's extra holds the [`terrain::TerrainView`] of the document.
+/// authoritative terrain (generator, loading tickets and the loaded chunk
+/// window), the compiled circuit and the bindings between circuit elements and
+/// world electrical elements. Render's extra holds the
+/// [`terrain::ClientChunkMap`] of the document.
 ///
 /// The extra data is derived from the shared part when the document is inserted
 /// or when the shared world changes; it is replica-private state and must never
@@ -481,7 +483,7 @@ pub struct SharedDocumentPart {
 /// Invariants:
 /// * `extra` stays consistent with `shared`: main's terrain metadata equals
 ///   `shared.terrain` and its circuit is compiled from `shared.world`; render's
-///   terrain view is built from `shared.terrain`;
+///   client chunk map is built from `shared.terrain`;
 /// * a [`DocId`] addresses the same document slot on both sides even though the
 ///   concrete `E` differs.
 #[derive(Clone, Debug, PartialEq)]
@@ -553,7 +555,7 @@ impl DocId {
 /// * `docs` has the same slot layout on both sides and every document's
 ///   `shared` part is equal on both sides; `extra` is not compared;
 /// * every live document has a matching authoritative terrain on main and may
-///   have at most one loaded terrain view on render.
+///   have at most one loaded client chunk map on render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Workspace<E> {
     /// Open documents in tab order.

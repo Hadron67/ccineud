@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ccineud_common::world::terrain::Terrain;
+use ccineud_common::world::terrain::ServerChunkMap;
 use ccineud_common::world::{Element, Line};
 use ccineud_core::ids::ElementId;
 use ccineud_core::world::Circuit;
@@ -34,8 +34,8 @@ pub struct CircuitBindings {
 /// This is the concrete `E` of main's [`ccineud_common::world::Document`], and
 /// therefore of the authoritative workspace in [`crate::game::Game`]. It is
 /// derived from the document's shared part and never crosses the wire: the
-/// authoritative terrain (generator, complete chunk map and per-chunk revisions),
-/// the compiled circuit and the bindings between the two.
+/// authoritative terrain (generator, loading tickets and the loaded chunk
+/// window), the compiled circuit and the bindings between the two.
 ///
 /// Invariants:
 /// * `terrain.info()` equals the owning document's `shared.terrain`;
@@ -47,7 +47,7 @@ pub struct CircuitBindings {
 #[derive(Debug)]
 pub struct DocumentRuntime {
     /// Authoritative terrain of the document.
-    pub terrain: Terrain,
+    pub terrain: ServerChunkMap,
     /// Compiled simulation circuit.
     pub circuit: Circuit,
     /// Bindings between the circuit and the world electrical elements.
