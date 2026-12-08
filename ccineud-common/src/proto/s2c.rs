@@ -32,11 +32,14 @@
 //! terrain messages are addressed by document id and applied in order; they carry
 //! no revisions and are never resent per chunk.
 
-use crate::registry::Registries;
+use crate::proto::c2s::SimScheme;
+use crate::registry::{ContentHash, Registries};
 use crate::world::chunk::ChunkPos;
 use crate::world::sync::WorkspaceDeltaUpdate;
 use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot};
-use crate::world::{DocId, SharedWorkspace};
+use crate::world::{DocId, Element, Line, Net, SharedWorkspace};
+
+use ccineud_util::id::Id;
 
 use super::ObjectRef;
 
@@ -130,6 +133,103 @@ pub enum ServerToClient {
         /// The nonce of the ping.
         nonce: u32,
     },
+    /// One simulation frame of one document.
+    ///
+    /// Frames are transient: they are not part of the workspace, are never
+    /// saved, and are not acknowledged. Main sends a frame when a document the
+    /// session is looking at has new results; the exact column layout is
+    /// described by [`Frame`] and is still provisional. A frame may refer only
+    /// to objects present in the last applied workspace state, so the document
+    /// insertion always precedes it.
+    Frame {
+        /// Document the frame belongs to.
+        doc: DocId,
+        /// Frame payload.
+        frame: Box<Frame>,
+    },
+    /// Progress of an asynchronous document open, addressed by path.
+    ///
+    /// Sent while the file is being read so that render can show progress for
+    /// an open that has no document slot yet. The final result is either the
+    /// document insertion in the workspace stream or [`ServerToClient::OpenFailed`].
+    OpenProgress {
+        /// Path being read.
+        path: Box<str>,
+        /// Bytes read so far.
+        loaded: u64,
+        /// Total bytes, when the host knows it.
+        total: Option<u64>,
+    },
+    /// An asynchronous document open failed; no document slot was occupied.
+    OpenFailed {
+        /// Path that was opened.
+        path: Box<str>,
+        /// Human-readable reason, already localized by main.
+        message: Box<str>,
+    },
+    /// The content registry was replaced and every connected session must
+    /// handshake again.
+    ///
+    /// Main only reloads content while the workspace is empty, but sessions may
+    /// still be connected. A client that receives this message treats its
+    /// replica and registry as stale, drops them and sends
+    /// [`crate::proto::ClientToServer::Hello`] again; main answers with a new
+    /// [`ServerToClient::Welcome`] and workspace.
+    ContentReplaced {
+        /// Schema version of the new content.
+        schema: u16,
+        /// Content hash of the new content.
+        content: ContentHash,
+    },
+}
+
+/// One simulation frame of one document.
+///
+/// Frames are transient and not part of the shared workspace, so this type
+/// carries no revision and is never saved: a frame only describes the results
+/// of the step that produced it. The exact column layout is provisional (see
+/// the main framework's pending decisions), so values are grouped per addressed
+/// object rather than being one flat array whose offsets depend on content.
+///
+/// A frame addresses objects with the slot handles of the workspace revision
+/// the session holds. A frame never introduces an object: its document must
+/// already be present, and a missing object simply has no column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    /// Simulation time at the end of the step.
+    pub time: f64,
+    /// Step size of the last accepted step.
+    pub dt: f64,
+    /// Integration scheme of the last accepted step.
+    pub scheme: SimScheme,
+    /// Result columns, ordered by target handle.
+    pub columns: Vec<FrameColumn>,
+}
+
+/// One addressed group of frame values.
+///
+/// The value layout of an object is defined by its content definition, so the
+/// receiver interprets `values` against the definition it received in the
+/// handshake instead of a second table in the protocol.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameColumn {
+    /// Object the values belong to.
+    pub target: FrameTarget,
+    /// Values, in the definition's declared output order.
+    pub values: Vec<f64>,
+    /// Severity used by the UI for tinting this object.
+    pub severity: Severity,
+}
+
+/// Object a [`FrameColumn`] addresses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrameTarget {
+    /// An element instance.
+    Element(Id<Element>),
+    /// A world net (one electrical node).
+    Net(Id<Net>),
+    /// A line instance.
+    Line(Id<Line>),
 }
 
 /// Severity of one object or one diagnostic, used by the UI for tinting and

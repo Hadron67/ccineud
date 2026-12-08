@@ -14,4 +14,6 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [dependencies]
 ccineud-util = { path = "../ccineud-util" }
 ccineud-core = { path = "../ccineud-core" }
-ccineud-common = { path = "../ccineud-common" }
+# Main is the only side that compiles content: render receives the registry over
+# the wire and never links the content pack.
+ccineud-common = { path = "../ccineud-common", features = ["content"] }

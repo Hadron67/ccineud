@@ -33,9 +33,10 @@
 //! chunk updates for the same document. Every document is independent, so
 //! terrain messages are addressed by [`DocId`] alone.
 
-use crate::registry::tile::MapPreset;
+use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
-use crate::world::chunk::ChunkPos;
+use crate::world::chunk::{ChunkPos, TilePos};
+use crate::world::sync::WorkspaceDeltaUpdate;
 use crate::world::DocId;
 
 use super::ObjectRef;
@@ -99,6 +100,59 @@ pub enum ClientToServer {
         /// Echoed back in [`crate::proto::ServerToClient::Pong`].
         nonce: u32,
     },
+    /// One batch of edit proposals.
+    ///
+    /// The values are [`WorkspaceDeltaUpdate`] proposals, not authoritative
+    /// changes: main validates them against the registry and the authoritative
+    /// world, applies what it accepts and echoes the accepted, normalized values
+    /// to every replica. A rejected proposal leaves the world untouched and is
+    /// answered with diagnostics only. Proposals are applied in the order they
+    /// arrive; main is the single serialization point for all clients.
+    WorkspaceUpdate {
+        /// Proposed changes, to validate in order.
+        updates: Vec<WorkspaceDeltaUpdate>,
+    },
+    /// Paints one or more tiles of a document's authoritative terrain.
+    ///
+    /// Tile edits are deliberately not part of [`WorkspaceDeltaUpdate`]: the
+    /// map is unbounded and its cells are streamed separately, so a tile edit
+    /// names the document and the absolute tile positions. Main routes it to the
+    /// authoritative terrain, and only loaded chunks can be edited; an edit of a
+    /// chunk that is not loaded is rejected with a diagnostic instead of being
+    /// buffered.
+    EditTerrain {
+        /// Target document.
+        doc: DocId,
+        /// Cells to overwrite, applied in order.
+        edits: Vec<TerrainEdit>,
+    },
+    /// Reverts the last build edit of a document.
+    ///
+    /// Only construction edits are undoable; parameter changes and switch
+    /// actions stay out of the stack. Main applies the recorded inverse and
+    /// broadcasts it like any other authoritative change.
+    Undo {
+        /// Target document.
+        doc: DocId,
+    },
+    /// Reapplies the edit undone last, if any.
+    Redo {
+        /// Target document.
+        doc: DocId,
+    },
+}
+
+/// One tile overwrite of a document's terrain.
+///
+/// The state id is resolved in the content registry by main; a position in a
+/// chunk that is not loaded is rejected. Several edits in one message are
+/// applied in order, last write per tile winning.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TerrainEdit {
+    /// Absolute tile position in the document's infinite map.
+    pub pos: TilePos,
+    /// New state of the tile.
+    pub state: TileStateId,
 }
 
 /// Document lifecycle commands.

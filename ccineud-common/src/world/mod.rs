@@ -36,6 +36,11 @@
 //! Invariants (checked by [`World::check_invariants`]):
 //! * an element's `nets` has exactly one entry per external port of its
 //!   definition, and `waypoints_lines` exactly one per waypoint;
+//! * an element's `internal_nets` has exactly one entry per internal network the
+//!   definition declares ([`ElementDef::internal_net_count`]), and every entry
+//!   names an existing element-private node;
+//! * each internal network belongs to exactly one node, and every external port
+//!   group maps to a single node shared by all of its internal networks;
 //! * a net handle is either vacant or present in the element's `nets`, and the
 //!   net lists exactly that terminal back;
 //! * every line endpoint addresses an element port of its declared range, and the
@@ -56,7 +61,7 @@ use ccineud_util::str::Str;
 
 use crate::expression::{Symbol, Value};
 use crate::math::Transform;
-use crate::registry::element::{ElementDef, ElementPort};
+use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
 use crate::registry::{Registries, RegistryKey};
 
@@ -106,11 +111,73 @@ pub struct Net {
     pub preferred_reference: bool,
 }
 
+/// Handle of one element-private electrical node.
+///
+/// The handle addresses a slot of [`Element::nodes`] and carries no generation:
+/// nodes live exactly as long as the element instance and are rebuilt together
+/// with it. Two internal networks share a node exactly when their handles are
+/// equal.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ElementNodeId(u16);
+
+impl ElementNodeId {
+    /// Builds a node handle from a raw slot index.
+    #[inline]
+    pub const fn new(index: u16) -> ElementNodeId {
+        ElementNodeId(index)
+    }
+
+    /// Raw slot index into [`Element::nodes`].
+    #[inline]
+    pub const fn index(self) -> u16 {
+        self.0
+    }
+}
+
+/// One electrical node private to an element instance.
+///
+/// The definition separates *internal networks* (its own equipotential points)
+/// from *external ports* (terminal groups). An instance collapses the internal
+/// networks of every port group and of every short made by a primitive into
+/// nodes; a node may be exposed by one or more ports or stay internal. Core
+/// nodes are not stored here: their handles live in main's bindings, so the
+/// shared world model stays independent of the simulation.
+///
+/// A node exists exactly as long as its element and is not shared with another
+/// element instance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElementNode {
+    /// Whether a structural ground primitive of the definition marks this node
+    /// as the preferred solver reference. Like the world-level
+    /// [`Net::preferred_reference`] this is a preference, not a denial.
+    pub preferred_reference: bool,
+}
+
+/// Instance slot of one internal network declared by an element definition.
+///
+/// The slot is indexed by [`InternalNet`] in definition order, so
+/// `internal_nets[net.index()]` names the node that network belongs to. Slots
+/// are kept even for internal networks no primitive or port references, which
+/// keeps the definition index and the instance index aligned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElementInternalNet {
+    /// Definition index this slot instantiates.
+    pub net: InternalNet,
+    /// Node the internal network belongs to.
+    pub node: ElementNodeId,
+}
+
 /// One placed element instance.
 ///
 /// Elements never move on their own; a move is an edit like any other. The
 /// transform positions the element in the world (the same placement the map
 /// view draws), not the schematic position in the single-line view.
+///
+/// The instance carries the element's private electrical structure: one
+/// [`ElementInternalNet`] per internal network declared by the definition and
+/// the nodes those networks belong to. Internal networks of one port group
+/// share that port's node; an internal network only used inside the device gets
+/// a node of its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Element {
     /// Definition.
@@ -119,6 +186,10 @@ pub struct Element {
     pub display_name: Box<str>,
     /// Parameter values in definition order.
     pub params: Vec<Value>,
+    /// Internal network instances, indexed by [`InternalNet::index`].
+    pub internal_nets: Vec<ElementInternalNet>,
+    /// Element-private nodes, addressed by [`ElementNodeId`].
+    pub nodes: Vec<ElementNode>,
     /// Net of each external port; `None` means "not connected yet".
     pub nets: Vec<Option<Id<Net>>>,
     /// Line mounted on each waypoint; `None` means the waypoint is free.
@@ -224,6 +295,13 @@ impl World {
 
     /// Adds an element with the definition's default parameters, no connections
     /// and every waypoint free.
+    ///
+    /// The instance's internal networks and nodes are instantiated from the
+    /// definition: one [`ElementInternalNet`] per declared internal network,
+    /// nodes merged across every port group, and a private node for each network
+    /// that no port exposes. The element starts with no external connection, so
+    /// its ports still use their private port nodes; attaching it to a net is
+    /// [`World::connect`]'s job.
     pub fn add_element(
         &mut self,
         proto: RegistryKey<ElementDef>,
@@ -317,7 +395,10 @@ impl World {
     /// integration harness.
     ///
     /// The walk is non-recursive: every element, net and line is visited once from
-    /// the arenas. Terrain is checked separately by [`terrain::ServerChunkMap`].
+    /// the arenas. For each element it also checks that the internal network
+    /// slots and nodes line up with the definition and that each external port
+    /// group resolves to one node. Terrain is checked separately by
+    /// [`terrain::ServerChunkMap`].
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         let _ = self;
         todo!("walk elements, nets and lines")
@@ -328,6 +409,9 @@ impl World {
     /// This writes only the three arenas in a fixed order; the document file adds
     /// the content header and the loaded terrain (see
     /// [`terrain::ServerChunkMap::save`]).
+    /// Element instances are written whole, including their internal networks
+    /// and element-private nodes, so an opened document reproduces the same
+    /// internal topology without recomputing it.
     /// Vacant slots are preserved (`Slab::entry` / `Slab::from_entries`) so that
     /// handles in other parts of the document keep addressing the same objects.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {

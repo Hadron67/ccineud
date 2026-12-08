@@ -207,3 +207,27 @@ pub struct ElementDef {
     /// 3D model.
     pub model: RegistryKey<Model3DDef>,
 }
+
+impl ElementDef {
+    /// Number of internal networks the definition declares.
+    ///
+    /// Internal networks are indexed by [`InternalNet`] but not listed
+    /// separately, so the count is one past the largest index referenced by a
+    /// primitive or a port group. An instance keeps exactly that many
+    /// [`crate::world::ElementInternalNet`] slots, which keeps the definition
+    /// index and the instance index aligned even for unreferenced networks.
+    pub fn internal_net_count(&self) -> u32 {
+        let _ = self;
+        todo!("scan the primitives and the port groups for the largest internal net index")
+    }
+
+    /// Number of electrical primitives, i.e. the length of the core binding
+    /// vector of one instance.
+    ///
+    /// Structural primitives ([`ElementPrimitive::Ground`]) are interpreted by
+    /// main and produce no core element, so they do not occupy a binding slot.
+    pub fn electrical_primitive_count(&self) -> usize {
+        let _ = self;
+        todo!("count the non-structural primitives")
+    }
+}
