@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Geometric value types shared by the registry, the world, the terrain storage
 //! and the protocol.
 //!
@@ -19,8 +17,6 @@
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
-/// SCAFFOLDING ITEM
-///
 /// Scalar type the metric helpers ([`Vec2::length`], [`Vec2::lerp`], …) are
 /// generic over.
 ///
@@ -62,8 +58,6 @@ impl Scalar for f64 {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// A point or direction in the symbol/tile plane.
 ///
 /// The scalar is `f32` for world and symbol coordinates and `i32` for tile and
@@ -78,8 +72,6 @@ pub struct Vec2<T> {
 }
 
 impl<T> Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds a vector from its components.
     pub const fn new(x: T, y: T) -> Vec2<T> {
         Vec2 { x, y }
@@ -87,48 +79,34 @@ impl<T> Vec2<T> {
 }
 
 impl<T: Scalar> Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// The origin.
     pub const ZERO: Vec2<T> = Vec2::new(T::ZERO, T::ZERO);
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Dot product.
     pub fn dot(self, other: Vec2<T>) -> T {
         self.x * other.x + self.y * other.y
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Euclidean length.
     pub fn length(self) -> T {
         self.dot(self).sqrt()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Multiplication by a scalar.
     pub fn scale(self, factor: T) -> Vec2<T> {
         Vec2::new(self.x * factor, self.y * factor)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Left-hand normal, i.e. `self` rotated by `+90°`; length is preserved.
     pub fn perpendicular(self) -> Vec2<T> {
         Vec2::new(-self.y, self.x)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Linear interpolation `self + (other - self) * t`.
     pub fn lerp(self, other: Vec2<T>, t: T) -> Vec2<T> {
         self + (other - self).scale(t)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Unit vector, or [`Vec2::ZERO`] for a zero-length vector.
     ///
     /// The zero case is not an error: degenerate geometry (two coincident
@@ -138,8 +116,6 @@ impl<T: Scalar> Vec2<T> {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// A point or direction in the world frame, in metres.
 ///
 /// The z component is the elevation above the reference plane; terrain chunks
@@ -156,8 +132,6 @@ pub struct Vec3<T> {
 }
 
 impl<T> Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds a point from its components.
     pub const fn new(x: T, y: T, z: T) -> Vec3<T> {
         Vec3 { x, y, z }
@@ -165,27 +139,19 @@ impl<T> Vec3<T> {
 }
 
 impl<T: Scalar> Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// The origin.
     pub const ZERO: Vec3<T> = Vec3::new(T::ZERO, T::ZERO, T::ZERO);
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Value with an explicit elevation and zero ground components.
     pub const fn up(z: T) -> Vec3<T> {
         Vec3::new(T::ZERO, T::ZERO, z)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Dot product.
     pub fn dot(self, other: Vec3<T>) -> T {
         self.x * other.x + self.y * other.y + self.z * other.z
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Cross product; follows the right-hand rule of the Z-up frame.
     pub fn cross(self, other: Vec3<T>) -> Vec3<T> {
         Vec3::new(
@@ -195,22 +161,16 @@ impl<T: Scalar> Vec3<T> {
         )
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Euclidean length.
     pub fn length(self) -> T {
         self.dot(self).sqrt()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Multiplication by a scalar.
     pub fn scale(self, factor: T) -> Vec3<T> {
         Vec3::new(self.x * factor, self.y * factor, self.z * factor)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Unit vector, or [`Vec3::ZERO`] for a zero-length vector.
     ///
     /// The zero case is not an error: degenerate geometry (two coincident
@@ -221,13 +181,9 @@ impl<T: Scalar> Vec3<T> {
 }
 
 impl<T: Add<Output = T>> Add for Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise sum.
     type Output = Vec2<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise sum.
     fn add(self, rhs: Vec2<T>) -> Vec2<T> {
         Vec2::new(self.x + rhs.x, self.y + rhs.y)
@@ -235,13 +191,9 @@ impl<T: Add<Output = T>> Add for Vec2<T> {
 }
 
 impl<T: Sub<Output = T>> Sub for Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise difference.
     type Output = Vec2<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise difference.
     fn sub(self, rhs: Vec2<T>) -> Vec2<T> {
         Vec2::new(self.x - rhs.x, self.y - rhs.y)
@@ -249,13 +201,9 @@ impl<T: Sub<Output = T>> Sub for Vec2<T> {
 }
 
 impl<T: Neg<Output = T>> Neg for Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise negation.
     type Output = Vec2<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise negation.
     fn neg(self) -> Vec2<T> {
         Vec2::new(-self.x, -self.y)
@@ -263,13 +211,9 @@ impl<T: Neg<Output = T>> Neg for Vec2<T> {
 }
 
 impl<T: Copy + Mul<Output = T>> Mul<T> for Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise multiplication by a scalar.
     type Output = Vec2<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise multiplication by a scalar.
     fn mul(self, rhs: T) -> Vec2<T> {
         Vec2::new(self.x * rhs, self.y * rhs)
@@ -277,13 +221,9 @@ impl<T: Copy + Mul<Output = T>> Mul<T> for Vec2<T> {
 }
 
 impl<T: Copy + Div<Output = T>> Div<T> for Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise division by a scalar.
     type Output = Vec2<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise division by a scalar.
     fn div(self, rhs: T) -> Vec2<T> {
         Vec2::new(self.x / rhs, self.y / rhs)
@@ -291,8 +231,6 @@ impl<T: Copy + Div<Output = T>> Div<T> for Vec2<T> {
 }
 
 impl<T: Copy + Add<Output = T>> AddAssign for Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise sum in place.
     fn add_assign(&mut self, rhs: Vec2<T>) {
         *self = Vec2::new(self.x + rhs.x, self.y + rhs.y);
@@ -300,8 +238,6 @@ impl<T: Copy + Add<Output = T>> AddAssign for Vec2<T> {
 }
 
 impl<T: Copy + Sub<Output = T>> SubAssign for Vec2<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise difference in place.
     fn sub_assign(&mut self, rhs: Vec2<T>) {
         *self = Vec2::new(self.x - rhs.x, self.y - rhs.y);
@@ -309,13 +245,9 @@ impl<T: Copy + Sub<Output = T>> SubAssign for Vec2<T> {
 }
 
 impl<T: Add<Output = T>> Add for Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise sum.
     type Output = Vec3<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise sum.
     fn add(self, rhs: Vec3<T>) -> Vec3<T> {
         Vec3::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
@@ -323,13 +255,9 @@ impl<T: Add<Output = T>> Add for Vec3<T> {
 }
 
 impl<T: Sub<Output = T>> Sub for Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise difference.
     type Output = Vec3<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise difference.
     fn sub(self, rhs: Vec3<T>) -> Vec3<T> {
         Vec3::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
@@ -337,13 +265,9 @@ impl<T: Sub<Output = T>> Sub for Vec3<T> {
 }
 
 impl<T: Neg<Output = T>> Neg for Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise negation.
     type Output = Vec3<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise negation.
     fn neg(self) -> Vec3<T> {
         Vec3::new(-self.x, -self.y, -self.z)
@@ -351,13 +275,9 @@ impl<T: Neg<Output = T>> Neg for Vec3<T> {
 }
 
 impl<T: Copy + Mul<Output = T>> Mul<T> for Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise multiplication by a scalar.
     type Output = Vec3<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise multiplication by a scalar.
     fn mul(self, rhs: T) -> Vec3<T> {
         Vec3::new(self.x * rhs, self.y * rhs, self.z * rhs)
@@ -365,13 +285,9 @@ impl<T: Copy + Mul<Output = T>> Mul<T> for Vec3<T> {
 }
 
 impl<T: Copy + Div<Output = T>> Div<T> for Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise division by a scalar.
     type Output = Vec3<T>;
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise division by a scalar.
     fn div(self, rhs: T) -> Vec3<T> {
         Vec3::new(self.x / rhs, self.y / rhs, self.z / rhs)
@@ -379,8 +295,6 @@ impl<T: Copy + Div<Output = T>> Div<T> for Vec3<T> {
 }
 
 impl<T: Copy + Add<Output = T>> AddAssign for Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise sum in place.
     fn add_assign(&mut self, rhs: Vec3<T>) {
         *self = Vec3::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z);
@@ -388,16 +302,12 @@ impl<T: Copy + Add<Output = T>> AddAssign for Vec3<T> {
 }
 
 impl<T: Copy + Sub<Output = T>> SubAssign for Vec3<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Component-wise difference in place.
     fn sub_assign(&mut self, rhs: Vec3<T>) {
         *self = Vec3::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z);
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// An axis-aligned bounding box; `min` is component-wise smaller than `max`.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Aabb {
@@ -408,39 +318,29 @@ pub struct Aabb {
 }
 
 impl Aabb {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty box (inverted bounds) that can be grown by [`Aabb::union_point`].
     pub const EMPTY: Aabb = Aabb {
         min: Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
         max: Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
     };
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether the box contains no point, i.e. it is still [`Aabb::EMPTY`].
     pub fn is_empty(&self) -> bool {
         self.min.x > self.max.x || self.min.y > self.max.y || self.min.z > self.max.z
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Grows the box to contain `point`.
     pub fn union_point(&mut self, point: Vec3<f32>) {
         let _ = point;
         todo!("grow the box so that it contains `point`")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Grows the box to contain another box.
     pub fn union(&mut self, other: Aabb) {
         self.union_point(other.min);
         self.union_point(other.max);
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether `point` lies inside or on the box.
     pub fn contains(&self, point: Vec3<f32>) -> bool {
         point.x >= self.min.x
@@ -451,16 +351,12 @@ impl Aabb {
             && point.z <= self.max.z
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Box centre; meaningless for the empty box.
     pub fn center(&self) -> Vec3<f32> {
         (self.min + self.max).scale(0.5)
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// An axis-aligned rectangle in the symbol plane, used as the hit box of one
 /// single-line symbol variant.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -472,16 +368,12 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// SCAFFOLDING ITEM
-    ///
     /// The empty rectangle (inverted bounds).
     pub const EMPTY: Rect = Rect {
         min: Vec2::new(f32::INFINITY, f32::INFINITY),
         max: Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY),
     };
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Rectangle covering the two corners, in any order.
     pub fn from_corners(a: Vec2<f32>, b: Vec2<f32>) -> Rect {
         Rect {
@@ -490,8 +382,6 @@ impl Rect {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether `point` lies inside or on the rectangle.
     pub fn contains(&self, point: Vec2<f32>) -> bool {
         point.x >= self.min.x
@@ -500,16 +390,12 @@ impl Rect {
             && point.y <= self.max.y
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Rectangle centre; meaningless for the empty rectangle.
     pub fn center(&self) -> Vec2<f32> {
         (self.min + self.max).scale(0.5)
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Placement of one object in the world: `pos` is the world position of the
 /// object origin, `yaw` rotates around `+z`, and `scale` is uniform.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -523,8 +409,6 @@ pub struct Transform {
 }
 
 impl Default for Transform {
-    /// SCAFFOLDING ITEM
-    ///
     /// Origin, no rotation, unit scale.
     fn default() -> Transform {
         Transform::IDENTITY
@@ -532,8 +416,6 @@ impl Default for Transform {
 }
 
 impl Transform {
-    /// SCAFFOLDING ITEM
-    ///
     /// The identity transform.
     pub const IDENTITY: Transform = Transform {
         pos: Vec3::ZERO,
@@ -541,8 +423,6 @@ impl Transform {
         scale: 1.0,
     };
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Transform at `pos` without rotation or scaling.
     pub const fn at(pos: Vec3<f32>) -> Transform {
         Transform {
@@ -553,8 +433,6 @@ impl Transform {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Straight non-premultiplied RGBA colour; render-facing data only.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
@@ -569,8 +447,6 @@ pub struct Rgba {
 }
 
 impl Rgba {
-    /// SCAFFOLDING ITEM
-    ///
     /// Opaque white.
     pub const WHITE: Rgba = Rgba {
         r: 255,
@@ -579,8 +455,6 @@ impl Rgba {
         a: 255,
     };
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Fully transparent.
     pub const TRANSPARENT: Rgba = Rgba {
         r: 0,
@@ -589,15 +463,11 @@ impl Rgba {
         a: 0,
     };
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Opaque colour from its three channels.
     pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
         Rgba { r, g, b, a: 255 }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Colour from its four channels.
     pub const fn with_alpha(r: u8, g: u8, b: u8, a: u8) -> Rgba {
         Rgba { r, g, b, a }
@@ -605,8 +475,6 @@ impl Rgba {
 }
 
 impl fmt::Display for Rgba {
-    /// SCAFFOLDING ITEM
-    ///
     /// `#rrggbbaa`, the form used by content diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

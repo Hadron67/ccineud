@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Parameter schemas and parameter values.
 //!
 //! A [`ParamDef`] declares one parameter of a content definition (an element or a
@@ -17,8 +15,6 @@ use ccineud_util::str::Str;
 use crate::expression::{Type, Value};
 use crate::registry::{L10nKey, RegistryKey};
 
-/// SCAFFOLDING ITEM
-///
 /// Declaration of one parameter of a content definition.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamDef {

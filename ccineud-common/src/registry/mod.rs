@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Registry data: the immutable, deterministic content tables a world is
 //! compiled against.
 //!
@@ -37,16 +35,12 @@ use symbol::OneLineSymbolDef;
 use tag::TagDef;
 use tile::{MapPreset, TileRegistry};
 
-/// SCAFFOLDING ITEM
-///
 /// Version of the registry schema. It is bumped whenever a table layout or a
 /// definition changes in a way that makes old saves or message payloads
 /// unreadable; main and render reject a peer with a different value instead of
 /// reinterpreting bytes.
 pub const SCHEMA_VERSION: u16 = 1;
 
-/// SCAFFOLDING ITEM
-///
 /// A localization entry.
 ///
 /// The registry key of an entry is its identifier (for example
@@ -57,23 +51,17 @@ pub const SCHEMA_VERSION: u16 = 1;
 pub struct L10nKey(String);
 
 impl L10nKey {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds an entry from its default text.
     pub fn new(text: impl Into<String>) -> L10nKey {
         L10nKey(text.into())
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Default text.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Identifier of one entry of a [`Registry`].
 ///
 /// The handle is a plain slot index tagged with the entry type; it carries no
@@ -89,8 +77,6 @@ pub struct RegistryKey<T> {
 }
 
 impl<T> RegistryKey<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds a handle from a raw slot index.
     pub const fn new(index: u32) -> RegistryKey<T> {
         RegistryKey {
@@ -99,8 +85,6 @@ impl<T> RegistryKey<T> {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw slot index.
     pub const fn index(self) -> u32 {
         self.index
@@ -108,8 +92,6 @@ impl<T> RegistryKey<T> {
 }
 
 impl<T> Clone for RegistryKey<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Handles are plain indices; cloning copies the index.
     fn clone(&self) -> RegistryKey<T> {
         *self
@@ -119,8 +101,6 @@ impl<T> Clone for RegistryKey<T> {
 impl<T> Copy for RegistryKey<T> {}
 
 impl<T> PartialEq for RegistryKey<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Two handles are equal when their indices are equal, whatever `T` is.
     fn eq(&self, other: &RegistryKey<T>) -> bool {
         self.index == other.index
@@ -130,8 +110,6 @@ impl<T> PartialEq for RegistryKey<T> {
 impl<T> Eq for RegistryKey<T> {}
 
 impl<T> PartialOrd for RegistryKey<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Orders by slot index.
     fn partial_cmp(&self, other: &RegistryKey<T>) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -139,8 +117,6 @@ impl<T> PartialOrd for RegistryKey<T> {
 }
 
 impl<T> Ord for RegistryKey<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Orders by slot index.
     fn cmp(&self, other: &RegistryKey<T>) -> Ordering {
         self.index.cmp(&other.index)
@@ -148,8 +124,6 @@ impl<T> Ord for RegistryKey<T> {
 }
 
 impl<T> Hash for RegistryKey<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Hashes the slot index only.
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.index.hash(state);
@@ -157,16 +131,12 @@ impl<T> Hash for RegistryKey<T> {
 }
 
 impl<T> fmt::Debug for RegistryKey<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Prints the index without requiring `T: Debug`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "RegistryKey({})", self.index)
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One immutable, deterministic content table.
 ///
 /// Invariants:
@@ -183,36 +153,26 @@ pub struct Registry<T> {
 }
 
 impl<T> Registry<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Number of entries.
     pub fn len(&self) -> usize {
         self.elems.len()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether the table has no entries.
     pub fn is_empty(&self) -> bool {
         self.elems.is_empty()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Entry of a handle, or `None` when the index is out of range.
     pub fn get(&self, key: RegistryKey<T>) -> Option<&T> {
         self.elems.get(key.index as usize)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Stable key of an entry.
     pub fn key_of(&self, key: RegistryKey<T>) -> Option<&str> {
         self.keys.get(key.index as usize).map(|key| key.as_ref())
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Looks an entry up by its stable key; `O(log n)`.
     pub fn find(&self, key: &str) -> Option<RegistryKey<T>> {
         self.keys
@@ -221,8 +181,6 @@ impl<T> Registry<T> {
             .map(|index| RegistryKey::new(index as u32))
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Entries in slot order, paired with their handles.
     pub fn iter(&self) -> impl Iterator<Item = (RegistryKey<T>, &T)> + '_ {
         self.elems
@@ -231,8 +189,6 @@ impl<T> Registry<T> {
             .map(|(index, value)| (RegistryKey::new(index as u32), value))
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Stable keys in slot order.
     pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
         self.keys.iter().map(|key| key.as_ref())
@@ -240,8 +196,6 @@ impl<T> Registry<T> {
 }
 
 impl<T: Clone> Clone for Registry<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Clones the table; slot indices and keys are preserved.
     fn clone(&self) -> Registry<T> {
         Registry {
@@ -252,8 +206,6 @@ impl<T: Clone> Clone for Registry<T> {
 }
 
 impl<T: PartialEq> PartialEq for Registry<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Two tables are equal when they hold equal entries under equal keys in the
     /// same order.
     fn eq(&self, other: &Registry<T>) -> bool {
@@ -262,8 +214,6 @@ impl<T: PartialEq> PartialEq for Registry<T> {
 }
 
 impl<T> Default for Registry<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// The empty table.
     fn default() -> Registry<T> {
         Registry {
@@ -274,8 +224,6 @@ impl<T> Default for Registry<T> {
 }
 
 impl<T: fmt::Debug> fmt::Debug for Registry<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Prints the stable keys in slot order.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut map = f.debug_map();
@@ -286,8 +234,6 @@ impl<T: fmt::Debug> fmt::Debug for Registry<T> {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Failure of [`RegistryBuilder::finish`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegistryBuildError {
@@ -301,8 +247,6 @@ pub enum RegistryBuildError {
 }
 
 impl fmt::Display for RegistryBuildError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Human-readable description for content diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -315,8 +259,6 @@ impl fmt::Display for RegistryBuildError {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Collects entries by stable key and seals them into a [`Registry`].
 ///
 /// The builder does not hand out [`RegistryKey`] handles: indices are only
@@ -330,8 +272,6 @@ pub struct RegistryBuilder<T> {
 }
 
 impl<T> Default for RegistryBuilder<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty builder.
     fn default() -> RegistryBuilder<T> {
         RegistryBuilder::new()
@@ -339,8 +279,6 @@ impl<T> Default for RegistryBuilder<T> {
 }
 
 impl<T> RegistryBuilder<T> {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty builder.
     pub fn new() -> RegistryBuilder<T> {
         RegistryBuilder {
@@ -348,8 +286,6 @@ impl<T> RegistryBuilder<T> {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty builder with room for `capacity` entries.
     pub fn with_capacity(capacity: usize) -> RegistryBuilder<T> {
         RegistryBuilder {
@@ -357,30 +293,22 @@ impl<T> RegistryBuilder<T> {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Adds one entry; duplicates are detected by [`RegistryBuilder::finish`].
     pub fn add(&mut self, key: &str, value: T) -> &mut RegistryBuilder<T> {
         self.entries.push((Box::from(key), value));
         self
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Number of pending entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether no entries are pending.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Seals the table: sorts by stable key, rejects empty and duplicate keys
     /// and freezes the slot indices.
     pub fn finish(self) -> Result<Registry<T>, RegistryBuildError> {
@@ -401,8 +329,6 @@ impl<T> RegistryBuilder<T> {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// A 256-bit content hash.
 ///
 /// It identifies one built registry: equal hashes mean the same tables in the
@@ -413,27 +339,19 @@ impl<T> RegistryBuilder<T> {
 pub struct ContentHash([u8; 32]);
 
 impl ContentHash {
-    /// SCAFFOLDING ITEM
-    ///
     /// All-zero placeholder used while a registry is still being assembled.
     pub const ZERO: ContentHash = ContentHash([0; 32]);
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Wraps raw bytes.
     pub const fn from_bytes(bytes: [u8; 32]) -> ContentHash {
         ContentHash(bytes)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw bytes.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Lower-case hex encoding, the form used in logs and save headers.
     pub fn to_hex(&self) -> String {
         let mut out = String::with_capacity(64);
@@ -445,8 +363,6 @@ impl ContentHash {
 }
 
 impl Default for ContentHash {
-    /// SCAFFOLDING ITEM
-    ///
     /// The all-zero placeholder.
     fn default() -> ContentHash {
         ContentHash::ZERO
@@ -454,8 +370,6 @@ impl Default for ContentHash {
 }
 
 impl fmt::Debug for ContentHash {
-    /// SCAFFOLDING ITEM
-    ///
     /// Prints the short hex form.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ContentHash({})", &self.to_hex()[..16])
@@ -463,16 +377,12 @@ impl fmt::Debug for ContentHash {
 }
 
 impl fmt::Display for ContentHash {
-    /// SCAFFOLDING ITEM
-    ///
     /// Prints the full hex form.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Deterministic byte sink that folds a byte stream into a [`ContentHash`].
 ///
 /// Contract:
@@ -491,8 +401,6 @@ pub struct ContentHasher {
 }
 
 impl Default for ContentHasher {
-    /// SCAFFOLDING ITEM
-    ///
     /// A fresh hasher.
     fn default() -> ContentHasher {
         ContentHasher::new()
@@ -500,8 +408,6 @@ impl Default for ContentHasher {
 }
 
 impl ContentHasher {
-    /// SCAFFOLDING ITEM
-    ///
     /// A fresh hasher.
     pub fn new() -> ContentHasher {
         ContentHasher {
@@ -509,30 +415,22 @@ impl ContentHasher {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Folds a byte slice into the accumulator.
     pub fn write(&mut self, bytes: &[u8]) {
         let _ = (bytes, self.acc);
         todo!("fold bytes into the deterministic accumulator")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Folds a `u32` (little-endian, independent of the platform's endianness).
     pub fn write_u32(&mut self, value: u32) {
         self.write(&value.to_le_bytes());
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Folds a `u64` (little-endian).
     pub fn write_u64(&mut self, value: u64) {
         self.write(&value.to_le_bytes());
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Folds an `f64` by bit pattern; `-0.0` is normalized to `0.0` so that
     /// numerically equal content hashes equally.
     pub fn write_f64(&mut self, value: f64) {
@@ -544,8 +442,6 @@ impl ContentHasher {
         self.write_u64(bits);
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Finishes the hash.
     pub fn finish(self) -> ContentHash {
         let mut bytes = [0u8; 32];
@@ -556,8 +452,6 @@ impl ContentHasher {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The full content registry held by `ccineud-main` and sent to `ccineud-render`.
 ///
 /// One process builds one instance (or none, before content is loaded) and
@@ -588,8 +482,6 @@ pub struct Registries {
 }
 
 impl Registries {
-    /// SCAFFOLDING ITEM
-    ///
     /// Recomputes the content hash over every table in slot order.
     ///
     /// Called once at the end of content assembly (the tables are immutable
@@ -598,8 +490,6 @@ impl Registries {
         todo!("encode every table in slot order and fold it into a ContentHasher")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Cross-table validation: every referenced key must exist, every element
     /// must expose one symbol anchor and one model external port per port, every
     /// `waypoint_count` must match the model's waypoint anchors, every tile must
@@ -613,8 +503,6 @@ impl Registries {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One cross-table validation failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentIssue {
@@ -625,8 +513,6 @@ pub struct ContentIssue {
     pub message: Box<str>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Categories of [`ContentIssue`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ContentIssueCode {

@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Tag definitions: the coarse categories rules and the UI dispatch on.
 //!
 //! Tags are deliberately few and stable. A rule targets tags, never element
@@ -11,8 +9,6 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the tag table.
 ///
 /// Expected groups: voltage classes (`tag.voltage.hv`, `.mv`, `.lv`), device

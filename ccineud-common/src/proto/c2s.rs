@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Messages from render (the "front end") to main (the "back end").
 //!
 //! Render owns presentation and input; it turns user intent into these
@@ -41,8 +39,6 @@ use crate::world::{DocId, Element, Line};
 
 use super::{ObjectRef, TerminalRef, WaypointRef};
 
-/// SCAFFOLDING ITEM
-///
 /// Commands render sends to main.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientToServer {
@@ -111,8 +107,6 @@ pub enum ClientToServer {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Document lifecycle commands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocumentCommand {
@@ -139,8 +133,6 @@ pub enum DocumentCommand {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Terrain window control.
 ///
 /// Render only needs the chunks around the current map camera. Each document is
@@ -169,8 +161,6 @@ pub enum TerrainViewCommand {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One world edit.
 ///
 /// Edits are expressed in content terms (definition keys, external ports,
@@ -261,8 +251,6 @@ pub enum EditOp {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Simulation control.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimCommand {
@@ -288,8 +276,6 @@ pub enum SimCommand {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Integration scheme selected by the user; mirrors the core's `Scheme`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SimScheme {
@@ -299,8 +285,6 @@ pub enum SimScheme {
     ImplicitEuler,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The current selection.
 ///
 /// Render owns selection; main mirrors it so that saves and UI state see the same

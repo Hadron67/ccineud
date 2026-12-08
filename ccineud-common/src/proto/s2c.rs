@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Messages from main (the "back end") to render (the "front end").
 //!
 //! Main is authoritative: it sends the registry once, the whole shared
@@ -40,8 +38,6 @@ use crate::world::{DocId, SharedWorkspace};
 
 use super::ObjectRef;
 
-/// SCAFFOLDING ITEM
-///
 /// Messages main sends to render.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerToClient {
@@ -134,8 +130,6 @@ pub enum ServerToClient {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Severity of one object or one diagnostic, used by the UI for tinting and
 /// filtering.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -150,8 +144,6 @@ pub enum Severity {
     Critical,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Result of a save request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveOutcome {
@@ -163,8 +155,6 @@ pub struct SaveOutcome {
     pub message: Option<Box<str>>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One diagnostic crossing the boundary.
 ///
 /// The code is the stable identifier; the message is already localized by main,

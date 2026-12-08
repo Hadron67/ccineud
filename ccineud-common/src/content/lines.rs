@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Line definitions of the first content pack.
 //!
 //! A line is an electrical branch with per-length parameters. The definition does
@@ -12,8 +10,6 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the line definition table.
 ///
 /// Expected contents: overhead HVAC line, underground cable, HVDC link and the

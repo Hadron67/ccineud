@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Localization entries: the default Simplified Chinese text of every stable
 //! localization key.
 //!
@@ -11,8 +9,6 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the localization table.
 ///
 /// Expected contents: names and descriptions for every element, line, tile type,

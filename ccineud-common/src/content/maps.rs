@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Terrain presets of the first content pack.
 //!
 //! A preset only names a terrain recipe; it carries no objects. Objects of a
@@ -14,8 +12,6 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the terrain preset table.
 ///
 /// Expected contents: the sandbox (empty, fixed void-like tile), the tutorial

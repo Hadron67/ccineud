@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! `ccineud-common`: everything `ccineud-main` and `ccineud-render` share.
 //!
 //! The crate holds:

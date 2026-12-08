@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Synchronisation of the shared part of a [`Workspace`] between main and render.
 //!
 //! Main owns the authoritative workspace: it mutates the workspace and emits a
@@ -53,8 +51,6 @@ use ccineud_util::str::Str;
 
 use super::{DocId, DocumentStatus, Element, Line, Net, SharedDocumentPart, Workspace};
 
-/// SCAFFOLDING ITEM
-///
 /// Deterministic digest of the shared part of a [`Workspace`].
 ///
 /// Two replicas that were kept in sync produce the same hash. Any difference of
@@ -68,8 +64,6 @@ use super::{DocId, DocumentStatus, Element, Line, Net, SharedDocumentPart, Works
 pub struct WorkspaceHash([u8; 32]);
 
 impl<E> Workspace<E> {
-    /// SCAFFOLDING ITEM
-    ///
     /// Computes the fingerprint of this replica.
     ///
     /// The walk is deterministic and non-recursive: documents in slot order,
@@ -87,8 +81,6 @@ impl<E> Workspace<E> {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One atomic change of the workspace, emitted by main and applied by render.
 ///
 /// Tags are append-only on the wire: a released tag is never reused or
@@ -155,8 +147,6 @@ pub enum WorkspaceDeltaUpdate {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One atomic change inside the world of one document.
 ///
 /// An update never carries the document id: it is always applied to the world of

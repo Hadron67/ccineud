@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Element definitions: how one kind of power-grid device is built from
 //! electrical primitives and structural primitives, what parameters it exposes,
 //! and which symbol and 3D model represent it.
@@ -29,8 +27,6 @@ use super::tag::TagSet;
 use super::L10nKey;
 use super::RegistryKey;
 
-/// SCAFFOLDING ITEM
-///
 /// Index of an internal electrical network inside one element definition.
 ///
 /// Structural primitives wire external ports and device primitives together
@@ -40,23 +36,17 @@ use super::RegistryKey;
 pub struct InternalNet(u16);
 
 impl InternalNet {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds an index.
     pub const fn new(index: u16) -> InternalNet {
         InternalNet(index)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw index.
     pub const fn index(self) -> u16 {
         self.0
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Whether a source primitive drives a voltage or a current.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceForm {
@@ -66,8 +56,6 @@ pub enum SourceForm {
     Current,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One primitive of an element definition.
 ///
 /// Electrical variants mirror the built-in variants of `ccineud-core` and are
@@ -161,8 +149,6 @@ pub enum ElementPrimitive {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One external connection group of an element: the set of internal networks that
 /// are galvanically tied together at one terminal.
 ///
@@ -176,8 +162,6 @@ pub struct PortDef {
     pub nets: HashSet<InternalNet>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Index of one external port of an [`ElementDef`], in declaration order.
 ///
 /// The same index addresses the net slot of an element instance, the symbol anchor
@@ -187,23 +171,17 @@ pub struct PortDef {
 pub struct ElementPort(u16);
 
 impl ElementPort {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds an index.
     pub const fn new(index: u16) -> ElementPort {
         ElementPort(index)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw index.
     pub const fn index(self) -> u16 {
         self.0
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One element definition.
 ///
 /// Instances are placed by referencing this definition, filling in the parameter

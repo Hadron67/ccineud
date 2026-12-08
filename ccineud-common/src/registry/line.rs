@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Line (branch) definitions: the electrical parameters of a conductor.
 //!
 //! A line object in the world carries a definition key, the two element ports it
@@ -14,8 +12,6 @@ use super::tag::TagSet;
 use super::L10nKey;
 use super::RegistryKey;
 
-/// SCAFFOLDING ITEM
-///
 /// Per-length electrical characteristics of a line definition.
 ///
 /// Both members are expression programs over the definition's parameters, so a
@@ -29,8 +25,6 @@ pub struct Characteristics {
     pub l_per_km: InstList,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One line definition.
 ///
 /// The parametre list of [`InstList`] in this definition is [line length, ...params], i.e., the first parametre is the line length

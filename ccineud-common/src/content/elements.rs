@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Element definitions of the first content pack.
 //!
 //! Every definition wires electrical primitives through internal networks and
@@ -18,8 +16,6 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the element definition table.
 ///
 /// Expected contents: bus bar, branch, transformer (two- and three-winding),

@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Single-line symbols of the first content pack.
 //!
 //! Symbols are authored as flat vector primitives; embedded text uses
@@ -12,8 +10,6 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the symbol table.
 ///
 /// Expected contents: bus bar, branch, transformer, converter, breaker,

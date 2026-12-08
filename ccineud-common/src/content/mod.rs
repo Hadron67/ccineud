@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! The first content pack, gated behind the `content` Cargo feature.
 //!
 //! Only `ccineud-main` enables this feature. Render depends on the same crate
@@ -44,8 +42,6 @@ use crate::registry::{
     ContentHash, Registries, Registry, RegistryBuildError, RegistryKey, SCHEMA_VERSION,
 };
 
-/// SCAFFOLDING ITEM
-///
 /// Content assembly failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentError {
@@ -59,8 +55,6 @@ pub enum ContentError {
 }
 
 impl From<RegistryBuildError> for ContentError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Wraps a table construction failure.
     fn from(error: RegistryBuildError) -> ContentError {
         ContentError::Build(error)
@@ -68,8 +62,6 @@ impl From<RegistryBuildError> for ContentError {
 }
 
 impl fmt::Display for ContentError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Human-readable description for startup diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -80,8 +72,6 @@ impl fmt::Display for ContentError {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// A source of content: the seam that keeps the engine independent of the content
 /// format.
 ///
@@ -90,29 +80,21 @@ impl fmt::Display for ContentError {
 /// touching main or render. Whatever the source, the schema version and content
 /// hash contract does not change.
 pub trait ContentSource {
-    /// SCAFFOLDING ITEM
-    ///
     /// Registry schema version this source produces.
     fn schema(&self) -> u16 {
         SCHEMA_VERSION
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds the full registry. Must be deterministic: two calls return the
     /// same tables with the same content hash.
     fn build(&self) -> Result<Registries, ContentError>;
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The first content pack: the definitions that ship with the game.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct BuiltinContent;
 
 impl BuiltinContent {
-    /// SCAFFOLDING ITEM
-    ///
     /// The singleton content source.
     pub const fn new() -> BuiltinContent {
         BuiltinContent
@@ -120,16 +102,12 @@ impl BuiltinContent {
 }
 
 impl ContentSource for BuiltinContent {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds the built-in registry through the phase-ordered assembly below.
     fn build(&self) -> Result<Registries, ContentError> {
         assemble()
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the built-in registry.
 ///
 /// Startup calls this once, validates the result and holds it; a failure is a
@@ -138,8 +116,6 @@ pub fn build_builtin() -> Result<Registries, ContentError> {
     assemble()
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Phase-ordered assembly of every table.
 ///
 /// The order is the dependency order documented in the module comment; each
@@ -170,8 +146,6 @@ fn assemble() -> Result<Registries, ContentError> {
     Ok(regs)
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Looks a stable key up in an already sealed table, turning a miss into
 /// [`ContentError::MissingReference`].
 ///

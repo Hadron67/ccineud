@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Tile types and their visual states.
 //!
 //! Tile types are pure terrain: each one declares a flat colour and a number of
@@ -12,8 +10,6 @@ use crate::registry::{L10nKey, Registry};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the tile type table.
 ///
 /// Expected contents: grassland, forest, water, urban, industrial, road, rail,
@@ -27,8 +23,6 @@ pub(super) fn build(l10n: &Registry<L10nKey>) -> Result<TileRegistry, ContentErr
     builder.finish().map_err(ContentError::from)
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Placeholder palette colour used while the real art is missing.
 ///
 /// Keeping the helper here documents that palette colours are content, not

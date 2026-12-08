@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Terrain storage and the client-side chunk map.
 //!
 //! Terrain is the only part of the world that is not mirrored in full: the map is
@@ -43,8 +41,6 @@ use crate::registry::tile::{TileRegistry, TileSource, TileStateId};
 
 use super::chunk::{Chunk, ChunkPos, TilePos};
 
-/// SCAFFOLDING ITEM
-///
 /// Metadata every replica needs to generate clean terrain chunks locally.
 ///
 /// It travels with the document (inside
@@ -59,8 +55,6 @@ pub struct TerrainInfo {
     pub tile_size_m: f32,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Structural failure of the authoritative terrain.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TerrainError {
@@ -73,8 +67,6 @@ pub enum TerrainError {
 }
 
 impl fmt::Display for TerrainError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Human-readable description for diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -87,8 +79,6 @@ impl fmt::Display for TerrainError {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Loading radius of one terrain window.
 ///
 /// The center of the window is the key of the [`ServerChunkMap`] ticket map; the
@@ -102,8 +92,6 @@ pub struct ChunkTicket {
     pub radius: u32,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One chunk snapshot: the authoritative cell data of one chunk.
 ///
 /// `Clean` means the receiver may regenerate the chunk from [`TerrainInfo`]; a
@@ -117,8 +105,6 @@ pub struct TerrainChunkSnapshot {
     pub chunk: Chunk,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One incremental terrain update of one loaded chunk.
 ///
 /// The update is applied in order to the replica's loaded chunk; a delta for an
@@ -130,8 +116,6 @@ pub struct TerrainChunkDelta {
     pub tiles: Vec<(TilePos, TileStateId)>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One loaded chunk on the authoritative server map.
 ///
 /// A holder is allocated as soon as a ticket claims its chunk, before the data
@@ -146,7 +130,7 @@ pub struct TerrainChunkDelta {
 /// * every cell in `pending` belongs to this chunk and the list holds at most
 ///   one entry per tile.
 #[derive(Clone, Debug)]
-pub struct ServerChunkHolder {
+pub struct ChunkHolder {
     /// Position in the infinite chunk grid.
     pos: ChunkPos,
     /// Cell data, or `None` until the storage read completes.
@@ -156,27 +140,21 @@ pub struct ServerChunkHolder {
     pending: BTreeMap<TilePos, TileStateId>,
 }
 
-impl ServerChunkHolder {
-    /// SCAFFOLDING ITEM
-    ///
+impl ChunkHolder {
     /// An allocated holder whose data has not been read yet.
-    pub fn new(pos: ChunkPos) -> ServerChunkHolder {
-        ServerChunkHolder {
+    pub fn new(pos: ChunkPos) -> ChunkHolder {
+        ChunkHolder {
             pos,
             chunk: None,
             pending: BTreeMap::new(),
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// The chunk data, or `None` while the storage read is still pending.
     pub fn chunk(&self) -> Option<&Chunk> {
         self.chunk.as_ref()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Writes one tile into the chunk data and appends it to the pending list.
     ///
     /// Only the owning [`ServerChunkMap`] calls this, after it has checked that
@@ -195,8 +173,6 @@ impl ServerChunkHolder {
         todo!("materialize a clean chunk, write the cell and merge the pending update")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Drains the pending updates in ascending tile order.
     pub fn take_pending(&mut self) -> Vec<(TilePos, TileStateId)> {
         let _ = self;
@@ -204,21 +180,17 @@ impl ServerChunkHolder {
     }
 }
 
-impl PartialEq for ServerChunkHolder {
-    /// SCAFFOLDING ITEM
-    ///
+impl PartialEq for ChunkHolder {
     /// Compares the position and the cell data only; the pending update list is
     /// transport state and is ignored.
-    fn eq(&self, other: &ServerChunkHolder) -> bool {
+    fn eq(&self, other: &ChunkHolder) -> bool {
         self.pos == other.pos && self.chunk == other.chunk
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The authoritative terrain of one document on main.
 ///
-/// The map is a window of the infinite terrain: it holds a [`ServerChunkHolder`]
+/// The map is a window of the infinite terrain: it holds a [`ChunkHolder`]
 /// for every chunk claimed by a ticket, plus the load requests and pending
 /// unloads that the server-side storage implementation consumes. It never reads
 /// or writes storage itself.
@@ -236,41 +208,23 @@ impl PartialEq for ServerChunkHolder {
 /// saved and do not participate in equality.
 #[derive(Clone, Debug)]
 pub struct ServerChunkMap {
-    /// Metadata shared with the object workspace.
-    info: TerrainInfo,
     /// Loaded or loading chunks, keyed by chunk coordinate.
-    chunks: BTreeMap<ChunkPos, ServerChunkHolder>,
+    chunks: BTreeMap<ChunkPos, ChunkHolder>,
     /// Terrain loading tickets, keyed by the center chunk.
-    #[allow(dead_code)]
     tickets: HashMap<ChunkPos, ChunkTicket>,
     /// Chunks the server still has to read from storage.
-    #[allow(dead_code)]
     load_requests: BTreeSet<ChunkPos>,
     /// Chunks removed from the map whose data the server still has to persist.
-    #[allow(dead_code)]
     pending_unload: BTreeMap<ChunkPos, Chunk>,
 }
 
-impl PartialEq for ServerChunkMap {
-    /// SCAFFOLDING ITEM
-    ///
-    /// Compares the logical terrain only; tickets, load requests and pending
-    /// unloads are runtime state and are ignored.
-    fn eq(&self, other: &ServerChunkMap) -> bool {
-        self.info == other.info && self.chunks == other.chunks
-    }
-}
-
 impl ServerChunkMap {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty map with no ticket and no loaded chunk.
     ///
     /// `info.tile_size_m` must be positive and finite; main validates the preset
     /// before calling this.
-    pub fn new(info: TerrainInfo) -> ServerChunkMap {
+    pub fn new() -> ServerChunkMap {
         ServerChunkMap {
-            info,
             chunks: BTreeMap::new(),
             tickets: HashMap::new(),
             load_requests: BTreeSet::new(),
@@ -278,15 +232,6 @@ impl ServerChunkMap {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
-    /// Metadata shared with the object workspace.
-    pub fn info(&self) -> &TerrainInfo {
-        &self.info
-    }
-
-    /// SCAFFOLDING ITEM
-    ///
     /// Adds a loading ticket at `pos`, replacing a ticket already there.
     ///
     /// Moving or resizing a ticket is `remove_ticket(old)` followed by
@@ -297,16 +242,12 @@ impl ServerChunkMap {
         todo!("insert the ticket into the position-keyed ticket map")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Removes the loading ticket at `pos`; returns whether there was one.
     pub fn remove_ticket(&mut self, pos: ChunkPos) -> bool {
         let _ = pos;
         todo!("remove the ticket from the position-keyed ticket map")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Recomputes the claimed chunk set from the tickets and updates the map.
     ///
     /// The claimed set is the union of the square windows of all tickets. A
@@ -320,8 +261,6 @@ impl ServerChunkMap {
         todo!("diff the ticket union against the loaded chunks")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Drains the chunks the server still has to read from storage.
     ///
     /// The server answers each position with
@@ -332,8 +271,6 @@ impl ServerChunkMap {
         todo!("drain the load request set in ascending order")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Installs the data of one chunk after the server read it from storage.
     ///
     /// The chunk must be stored as `Chunk::Clean` when storage has no record of
@@ -345,8 +282,6 @@ impl ServerChunkMap {
         todo!("fill the existing holder and cancel its load request")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Drains the chunks the server still has to persist.
     ///
     /// The list holds the data of holders that left the claimed set; the server
@@ -358,23 +293,17 @@ impl ServerChunkMap {
         todo!("drain the pending unload list in ascending order")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// One loaded holder, or `None` when the chunk is not claimed.
-    pub fn holder(&self, pos: ChunkPos) -> Option<&ServerChunkHolder> {
+    pub fn holder(&self, pos: ChunkPos) -> Option<&ChunkHolder> {
         self.chunks.get(&pos)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// The cell data of one chunk, or `None` when it is not loaded or its data
     /// has not arrived yet.
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
-        self.chunks.get(&pos).and_then(ServerChunkHolder::chunk)
+        self.chunks.get(&pos).and_then(ChunkHolder::chunk)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// State of one tile, or `None` when its chunk is not loaded or its data has
     /// not arrived yet.
     ///
@@ -385,8 +314,6 @@ impl ServerChunkMap {
         todo!("read the loaded chunk data or generate a clean cell")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Overwrites one tile of the authoritative terrain.
     ///
     /// The containing chunk must be loaded and its data must have arrived;
@@ -403,8 +330,6 @@ impl ServerChunkMap {
         todo!("validate the state, find the loaded holder and record the change")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Drains the pending painted cells of every holder, merged per chunk and per
     /// tile.
     ///
@@ -415,8 +340,6 @@ impl ServerChunkMap {
         todo!("drain every holder's pending list into a per-chunk vector")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Checks that every stored tile state resolves in `tiles` and that the
     /// holders, load requests and pending unloads obey their invariants.
     pub fn check_invariants(&self, tiles: &TileRegistry) -> Result<(), TerrainError> {
@@ -424,8 +347,6 @@ impl ServerChunkMap {
         todo!("walk the holders, the load requests and the pending unloads")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Encodes the currently loaded chunk window.
     ///
     /// Layout: the `tile_size_m` bits followed by the source tag and payload, a
@@ -440,8 +361,6 @@ impl ServerChunkMap {
         todo!("write the tile size, the source and the loaded dirty chunks")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Decodes a chunk window written by [`ServerChunkMap::save`].
     ///
     /// The tile registry rejects state ids outside the content the document
@@ -456,8 +375,6 @@ impl ServerChunkMap {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Client-side terrain: the chunks currently loaded around the map camera.
 ///
 /// This is render's per-document extra data: it is stored as
@@ -478,8 +395,6 @@ pub struct ClientChunkMap {
 }
 
 impl ClientChunkMap {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty map over one document's terrain.
     pub fn new(info: TerrainInfo) -> ClientChunkMap {
         ClientChunkMap {
@@ -488,22 +403,16 @@ impl ClientChunkMap {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether one chunk is loaded.
     pub fn is_loaded(&self, pos: ChunkPos) -> bool {
         self.chunks.contains_key(&pos)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// One loaded chunk, or `None` when it is not loaded.
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
         self.chunks.get(&pos)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// State of one tile, or `None` when its chunk is not loaded.
     ///
     /// A clean chunk generates the cell; a dirty chunk reads its container.
@@ -512,8 +421,6 @@ impl ClientChunkMap {
         todo!("resolve the loaded chunk and read or generate the cell")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Replaces one loaded chunk with an authoritative snapshot.
     ///
     /// A snapshot is authoritative, so it is applied wholesale without any
@@ -523,8 +430,6 @@ impl ClientChunkMap {
         todo!("store the snapshot's chunk under its position")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Applies one incremental update to a loaded chunk.
     ///
     /// A clean chunk is first materialized with `tiles`. An unloaded chunk is
@@ -540,22 +445,16 @@ impl ClientChunkMap {
         todo!("materialize a clean chunk and paint the changed cells")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Drops one loaded chunk; returns whether it was loaded.
     pub fn unload(&mut self, pos: ChunkPos) -> bool {
         self.chunks.remove(&pos).is_some()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Drops every loaded chunk.
     pub fn clear(&mut self) {
         self.chunks.clear();
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Deterministic fingerprint of the loaded window.
     ///
     /// Folds positions, clean/dirty state and packed cells in ascending chunk
@@ -567,14 +466,10 @@ impl ClientChunkMap {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Deterministic digest of one [`ClientChunkMap`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ClientChunkMapHash([u8; 32]);
 
-/// SCAFFOLDING ITEM
-///
 /// Failure applying a terrain message to a [`ClientChunkMap`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ClientChunkMapError {
@@ -583,8 +478,6 @@ pub enum ClientChunkMapError {
 }
 
 impl fmt::Display for ClientChunkMapError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Human-readable description for diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

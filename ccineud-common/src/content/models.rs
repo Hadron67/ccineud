@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! 3D models of the first content pack.
 //!
 //! Models are extruded vector art plus terminal and waypoint anchors. The tower,
@@ -11,8 +9,6 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::ContentError;
 
-/// SCAFFOLDING ITEM
-///
 /// Builds the model table.
 ///
 /// Expected contents: substation, transformer, converter hall, generator,

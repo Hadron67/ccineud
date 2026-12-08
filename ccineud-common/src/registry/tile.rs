@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Tile types, their flat state ranges, terrain sources and map presets.
 //!
 //! Terrain in an infinite world is never stored as one grid: it is generated
@@ -24,8 +22,6 @@ use crate::registry::tag::TagSet;
 
 use super::{L10nKey, RegistryBuildError, RegistryKey};
 
-/// SCAFFOLDING ITEM
-///
 /// One terrain type.
 ///
 /// The stable key of the entry is its identifier (for example `tile.grassland`);
@@ -43,8 +39,6 @@ pub struct TileDef {
     pub tags: TagSet,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One tile type as registered in a [`TileRegistry`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegisteredTile {
@@ -59,8 +53,6 @@ pub struct RegisteredTile {
     pub first_state: TileStateId,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Handle of one registered tile type.
 ///
 /// The handle is a plain slot index and carries no generation. It addresses
@@ -71,23 +63,17 @@ pub struct RegisteredTile {
 pub struct TileId(u32);
 
 impl TileId {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds a handle from a raw slot index.
     pub const fn new(index: u32) -> TileId {
         TileId(index)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw slot index.
     pub const fn index(self) -> u32 {
         self.0
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Flat identifier of one visual state of one tile type.
 ///
 /// States of all tile types are numbered consecutively; [`TileRegistry::resolve`]
@@ -96,15 +82,11 @@ impl TileId {
 pub struct TileStateId(u32);
 
 impl TileStateId {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds a state id from a raw index.
     pub const fn new(index: u32) -> TileStateId {
         TileStateId(index)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw index.
     pub const fn index(self) -> u32 {
         self.0
@@ -112,23 +94,17 @@ impl TileStateId {
 }
 
 impl PalettedContainerElem for TileStateId {
-    /// SCAFFOLDING ITEM
-    ///
     /// The flat state id as stored in a chunk palette.
     fn as_u32(self) -> u32 {
         self.0
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Rebuilds a state id from a chunk palette entry.
     fn from_u32(val: u32) -> Self {
         TileStateId(val)
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// A state id resolved back to its tile type and variant.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TileState {
@@ -138,8 +114,6 @@ pub struct TileState {
     pub variant: u32,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The immutable, deterministic table of tile types and their state ranges.
 ///
 /// Invariants: entries are sorted by stable key; `TileId(index)` is the entry at
@@ -152,22 +126,16 @@ pub struct TileRegistry {
 }
 
 impl TileRegistry {
-    /// SCAFFOLDING ITEM
-    ///
     /// Number of registered tile types.
     pub fn len(&self) -> usize {
         self.tiles.len()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Entry of a handle, or `None` when the index is out of range.
     pub fn get(&self, id: TileId) -> Option<&RegisteredTile> {
         self.tiles.get(id.0 as usize)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Looks a tile type up by its stable key; `O(log n)`.
     pub fn find(&self, key: &str) -> Option<TileId> {
         self.tiles
@@ -176,8 +144,6 @@ impl TileRegistry {
             .map(|index| TileId::new(index as u32))
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Entries in slot order, paired with their handles.
     pub fn iter(&self) -> impl Iterator<Item = (TileId, &RegisteredTile)> + '_ {
         self.tiles
@@ -186,8 +152,6 @@ impl TileRegistry {
             .map(|(index, tile)| (TileId::new(index as u32), tile))
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Total number of flat states, i.e. one past the last valid
     /// [`TileStateId`] (`0` for an empty registry).
     pub fn state_count(&self) -> u32 {
@@ -197,8 +161,6 @@ impl TileRegistry {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Resolves a flat state id back to its tile type and variant.
     ///
     /// Returns `None` for an id outside `0 .. state_count()`, which a save or a
@@ -208,16 +170,12 @@ impl TileRegistry {
         todo!("binary-search the state ranges and check the variant bound")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether `state` belongs to this registry.
     pub fn contains_state(&self, state: TileStateId) -> bool {
         self.resolve(state).is_some()
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Collects tile types by stable key and seals them into a [`TileRegistry`].
 ///
 /// Like the generic registry builder, handles only exist after `finish`: it sorts
@@ -228,8 +186,6 @@ pub struct TileRegistryBuilder {
 }
 
 impl Default for TileRegistryBuilder {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty builder.
     fn default() -> TileRegistryBuilder {
         TileRegistryBuilder::new()
@@ -237,8 +193,6 @@ impl Default for TileRegistryBuilder {
 }
 
 impl TileRegistryBuilder {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty builder.
     pub fn new() -> TileRegistryBuilder {
         TileRegistryBuilder {
@@ -246,8 +200,6 @@ impl TileRegistryBuilder {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty builder with room for `capacity` entries.
     pub fn with_capacity(capacity: usize) -> TileRegistryBuilder {
         TileRegistryBuilder {
@@ -255,8 +207,6 @@ impl TileRegistryBuilder {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Adds one tile type; duplicates are detected by
     /// [`TileRegistryBuilder::finish`].
     pub fn add(&mut self, key: &str, def: TileDef) -> &mut TileRegistryBuilder {
@@ -264,8 +214,6 @@ impl TileRegistryBuilder {
         self
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Seals the table: sorts by stable key, rejects empty and duplicate keys and
     /// tile types without states, then assigns the contiguous state ranges.
     ///
@@ -277,8 +225,6 @@ impl TileRegistryBuilder {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// How the terrain of a virgin (never edited) chunk is chosen.
 ///
 /// A saved world stores the source verbatim together with the dirty chunks, so
@@ -300,8 +246,6 @@ pub enum TileSource {
 }
 
 impl TileSource {
-    /// SCAFFOLDING ITEM
-    ///
     /// State of one virgin cell.
     ///
     /// The registry is needed by the procedural source to map noise values onto
@@ -313,8 +257,6 @@ impl TileSource {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// A named terrain recipe used when a new document is created.
 ///
 /// A preset never carries objects: a new document starts with an empty world, and

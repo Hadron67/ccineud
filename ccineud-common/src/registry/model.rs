@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! 3D map models and their terminal anchors.
 //!
 //! A model is a list of vector/extrusion primitives in metres, model-local. Two
@@ -20,8 +18,6 @@ use crate::math::{Aabb, Rgba, Vec2, Vec3};
 use super::L10nKey;
 use super::RegistryKey;
 
-/// SCAFFOLDING ITEM
-///
 /// One model primitive.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelShape {
@@ -70,8 +66,6 @@ pub enum ModelShape {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The attachment point of one external port or waypoint side on a model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPort {
@@ -84,30 +78,22 @@ pub struct ModelPort {
     pub direction: Vec3<f32>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Index of one [`ModelPort`] inside [`Model3DDef::port_defs`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModelPortId(u16);
 
 impl ModelPortId {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds an index.
     pub const fn new(index: u16) -> ModelPortId {
         ModelPortId(index)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw index.
     pub const fn index(self) -> u16 {
         self.0
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One 3D model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model3DDef {
@@ -126,16 +112,12 @@ pub struct Model3DDef {
 }
 
 impl Model3DDef {
-    /// SCAFFOLDING ITEM
-    ///
     /// Attachment point of one external port, by external port index.
     pub fn external_port(&self, index: usize) -> Option<&ModelPort> {
         let id = self.external_ports.get(index)?;
         self.port_defs.get(id.index() as usize)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Input and output attachment points of one waypoint, by waypoint index.
     pub fn waypoint_ports(&self, index: usize) -> Option<(&ModelPort, &ModelPort)> {
         let (input, output) = self.waypoint_ports.get(index)?;
@@ -145,8 +127,6 @@ impl Model3DDef {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// A predicate-programmed choice: the first selector whose predicate is true
 /// decides the data used, typically a drawing variant or an alternative port set.
 ///

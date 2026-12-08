@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Chunk cell storage for the infinite terrain.
 //!
 //! The map has no bounds; a chunk is a fixed square of tiles addressed by signed
@@ -25,36 +23,26 @@ use ccineud_util::palette::PalettedContainer;
 use crate::math::Vec2;
 use crate::registry::tile::TileStateId;
 
-/// SCAFFOLDING ITEM
-///
 /// Number of tiles along one chunk edge.
 ///
 /// Chunks are square; the value is part of the save format and is fixed for the
 /// lifetime of a document.
 pub const CHUNK_SIZE: u32 = 16;
 
-/// SCAFFOLDING ITEM
-///
 /// Number of tiles in one chunk.
 pub const CHUNK_CELLS: u32 = CHUNK_SIZE * CHUNK_SIZE;
 
-/// SCAFFOLDING ITEM
-///
 /// Position of one chunk in the infinite chunk grid.
 ///
 /// Signed: the grid has no origin corner and no bound.
 pub type ChunkPos = Vec2<i32>;
 
-/// SCAFFOLDING ITEM
-///
 /// Position of one tile in the infinite map.
 ///
 /// Signed for the same reason as [`ChunkPos`]; `tile.rem_euclid(CHUNK_SIZE)`
 /// selects the local coordinate inside its chunk.
 pub type TilePos = Vec2<i32>;
 
-/// SCAFFOLDING ITEM
-///
 /// One chunk of terrain.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Chunk {

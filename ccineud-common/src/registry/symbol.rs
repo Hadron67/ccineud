@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Single-line diagram symbols: the SVG-like vector art render draws for elements
 //! and lines in the single-line view.
 //!
@@ -38,8 +36,6 @@ use crate::math::{Rect, Rgba, Vec2};
 use super::L10nKey;
 use super::RegistryKey;
 
-/// SCAFFOLDING ITEM
-///
 /// Horizontal alignment of a text primitive.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TextAlign {
@@ -51,8 +47,6 @@ pub enum TextAlign {
     Right,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Stroke paint of one path or circle.
 ///
 /// `width` is in symbol-local metres and must be positive and finite.
@@ -64,8 +58,6 @@ pub struct StrokeStyle {
     pub width: f32,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One instruction of a symbol's display list.
 ///
 /// The variants mirror SVG's `<path>`, `<circle>` and `<text>` elements, except
@@ -115,8 +107,6 @@ pub enum DrawInst {
     },
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One display list of a symbol variant.
 ///
 /// The instructions are stored in replay order; the list is never empty for a
@@ -127,8 +117,6 @@ pub struct SymbolShape {
     pub draw_insts: Vec<DrawInst>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Where one external port of the owning definition attaches to the symbol.
 ///
 /// Anchors are ordered like [`super::element::ElementDef::ports`], so anchor `i`
@@ -166,8 +154,6 @@ pub struct SymbolPort {
     pub phase_group_port_priority: u32,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One selectable drawing variant of a symbol.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SymbolVariant {
@@ -183,8 +169,6 @@ pub struct SymbolVariant {
     pub bounds: Rect,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One single-line symbol.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OneLineSymbolDef {
@@ -195,8 +179,6 @@ pub struct OneLineSymbolDef {
 }
 
 impl OneLineSymbolDef {
-    /// SCAFFOLDING ITEM
-    ///
     /// Picks the first variant whose predicate holds for the given state.
     ///
     /// `select` maps a predicate program to its truth value; main supplies a

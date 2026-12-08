@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! The world object model shared by main and render: elements, nets and lines,
 //! all owned by slot arenas.
 //!
@@ -63,8 +61,6 @@ use crate::registry::{Registries, RegistryKey};
 
 use terrain::TerrainInfo;
 
-/// SCAFFOLDING ITEM
-///
 /// Reference to one external port of one element.
 ///
 /// This is the identity of a terminal across the world model, edit commands and
@@ -77,8 +73,6 @@ pub struct ElementPortRef {
     pub port: ElementPort,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Reference to one waypoint slot of one element.
 ///
 /// `waypoint` is below the element definition's `waypoint_count`.
@@ -90,8 +84,6 @@ pub struct WaypointPortRef {
     pub waypoint: u32,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Backreference from an element waypoint slot to the line mounted there.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WaypointNodeRef {
@@ -101,8 +93,6 @@ pub struct WaypointNodeRef {
     pub waypoint: u32,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One electrical node of the world: the set of element terminals tied together.
 ///
 /// Nets are the world-level counterpart of the core netlist's nodes. An empty
@@ -115,8 +105,6 @@ pub struct Net {
     pub preferred_reference: bool,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One placed element instance.
 ///
 /// Elements never move on their own; a move is an edit like any other. The
@@ -138,8 +126,6 @@ pub struct Element {
     pub transform: Transform,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One drawn line instance.
 ///
 /// The endpoints are normalized so that `from_port <= to_port`; the electrical
@@ -158,8 +144,6 @@ pub struct Line {
     pub params: Vec<Value>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Structural edit failure of the world model.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WorldError {
@@ -184,8 +168,6 @@ pub enum WorldError {
 }
 
 impl fmt::Display for WorldError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Human-readable description for diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -202,8 +184,6 @@ impl fmt::Display for WorldError {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The electrical world: registries and the object arenas.
 ///
 /// Terrain is deliberately not part of this type. The infinite map is stored as
@@ -228,8 +208,6 @@ pub struct World {
 }
 
 impl World {
-    /// SCAFFOLDING ITEM
-    ///
     /// An empty object world on top of a registry clone.
     ///
     /// The terrain is created separately from the document's map preset, so a
@@ -243,8 +221,6 @@ impl World {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Adds an element with the definition's default parameters, no connections
     /// and every waypoint free.
     pub fn add_element(
@@ -258,8 +234,6 @@ impl World {
         todo!()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Removes an element and detaches its terminals from every net.
     ///
     /// Order matters: every terminal is detached before the slot is freed, so the
@@ -273,8 +247,6 @@ impl World {
         todo!()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Adds a line between two element ports, through the given element
     /// waypoints.
     ///
@@ -299,16 +271,12 @@ impl World {
         todo!()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Removes a line and frees the element waypoints it occupied.
     pub fn remove_line(&mut self, line: Id<Line>) -> Result<Line, WorldError> {
         let _ = line;
         todo!()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Ties two terminals together by merging their nets.
     ///
     /// Contract: the operation is idempotent and order-free; when both terminals
@@ -320,8 +288,6 @@ impl World {
         todo!("merge the terminals' nets and update both element slots")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Detaches a terminal from its net. A net that becomes empty is removed.
     pub fn disconnect(&mut self, terminal: ElementPortRef) -> Result<(), WorldError> {
         let _ = self;
@@ -329,8 +295,6 @@ impl World {
         todo!()
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Sets one parameter value of an element; returns the previous value.
     ///
     /// Rejects an undeclared key and a value of the wrong type, leaving the
@@ -348,8 +312,6 @@ impl World {
         todo!("set_element_param")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Checks the object invariants; used by document loading and by the
     /// integration harness.
     ///
@@ -360,8 +322,6 @@ impl World {
         todo!("walk elements, nets and lines")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Serializes the object arenas.
     ///
     /// This writes only the three arenas in a fixed order; the document file adds
@@ -374,8 +334,6 @@ impl World {
         todo!("write the three arenas")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Reads object arenas written by [`World::save`] against the given registry.
     ///
     /// The content header is checked by the document loader before this is
@@ -389,8 +347,6 @@ impl World {
         todo!("read the three arenas")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Checks that an endpoint addresses an existing element and a declared
     /// external port.
     #[allow(dead_code)]
@@ -400,21 +356,15 @@ impl World {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Encodes a world through [`World::save`]. There is deliberately no `Decode`
 /// implementation: decoding needs the registry, so callers use [`World::load`].
 impl Encode for World {
-    /// SCAFFOLDING ITEM
-    ///
     /// Delegates to [`World::save`].
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         self.save(sink)
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Simulation phase of one document, mirrored to render for the tab and the
 /// view chrome.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -430,8 +380,6 @@ pub enum DocumentStatus {
     Faulted,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The part of a document that both sides hold identically: its electrical
 /// object world, terrain metadata and the tab metadata both sides display.
 ///
@@ -464,8 +412,6 @@ pub struct SharedDocumentPart {
     pub status: DocumentStatus,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One open document as held by one replica: the [`SharedDocumentPart`] both
 /// sides keep equal, plus the per-side `extra` data that never crosses the wire.
 ///
@@ -494,8 +440,6 @@ pub struct Document<E> {
     pub extra: E,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Handle of one document in a [`Workspace`]: its slot index in
 /// [`Workspace::docs`].
 ///
@@ -511,16 +455,12 @@ pub struct Document<E> {
 pub struct DocId(u32);
 
 impl DocId {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds a document handle from a raw slot index.
     #[inline]
     pub const fn new(index: u32) -> DocId {
         DocId(index)
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Raw slot index into [`Workspace::docs`].
     #[inline]
     pub const fn index(self) -> u32 {
@@ -528,8 +468,6 @@ impl DocId {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The workspace shared by main and render: the open documents and the active
 /// one.
 ///
@@ -564,8 +502,6 @@ pub struct Workspace<E> {
     pub opened_doc: Option<DocId>,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// The wire form of a whole [`Workspace`]: every document's
 /// [`SharedDocumentPart`] with the per-side extra data erased.
 ///

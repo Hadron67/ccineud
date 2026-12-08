@@ -1,5 +1,3 @@
-//! SCAFFOLDING ITEM
-//!
 //! Typed expression programs: the small, pure language content uses to compute
 //! electrical parameters, symbol text and variant predicates, terrain rules and
 //! scene values.
@@ -22,8 +20,6 @@
 
 use std::fmt;
 
-/// SCAFFOLDING ITEM
-///
 /// A stable name in one expression namespace: a parameter key, a state variable
 /// key or a dimension key. The namespace is decided by the instruction that reads
 /// it, so one [`Symbol`] can name a parameter in one definition and a dimension
@@ -35,15 +31,11 @@ pub enum Symbol {
 }
 
 impl Symbol {
-    /// SCAFFOLDING ITEM
-    ///
     /// Interns a name.
     pub fn from_box(name: impl Into<Box<str>>) -> Symbol {
         Symbol::Dynamic(name.into())
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// The bare name.
     pub fn as_str(&self) -> &str {
         match self {
@@ -54,16 +46,12 @@ impl Symbol {
 }
 
 impl fmt::Display for Symbol {
-    /// SCAFFOLDING ITEM
-    ///
     /// Prints the bare name.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Static type of a value, a parameter declaration or an expression result.
 ///
 /// Numeric types are not implicitly interchangeable in declarations: an `I32`
@@ -86,8 +74,6 @@ pub enum Type {
 }
 
 impl Type {
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether a value is representable as this type.
     ///
     /// Widening is one-way: an `I32` or `U32` value fits an `F64` parameter, but
@@ -106,16 +92,12 @@ impl Type {
         )
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Whether the type is one of the scalar numeric types.
     pub fn is_numeric(self) -> bool {
         matches!(self, Type::F64 | Type::I32 | Type::U32)
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One runtime value an expression can produce or read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -141,8 +123,6 @@ pub enum Value {
 }
 
 impl Value {
-    /// SCAFFOLDING ITEM
-    ///
     /// Static type of the value.
     pub fn ty(&self) -> Type {
         match self {
@@ -155,8 +135,6 @@ impl Value {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Numeric reading: integers widen to `f64`; booleans, text and matrices
     /// yield `None`.
     pub fn as_f64(&self) -> Option<f64> {
@@ -169,8 +147,6 @@ impl Value {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One instruction of an [`InstList`].
 ///
 /// The instruction set is flat: unary operators, binary operators and built-in
@@ -265,8 +241,6 @@ pub enum Inst {
     Sign,
 }
 
-/// SCAFFOLDING ITEM
-///
 /// One compiled expression program.
 ///
 /// Invariants: a valid program leaves exactly one value on the stack when it
@@ -277,22 +251,16 @@ pub enum Inst {
 pub struct InstList(Box<[Inst]>);
 
 impl InstList {
-    /// SCAFFOLDING ITEM
-    ///
     /// Builds a program from its instructions.
     pub fn new(instructions: Vec<Inst>) -> InstList {
         InstList(instructions.into_boxed_slice())
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// The instructions.
     pub fn as_slice(&self) -> &[Inst] {
         &self.0
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Evaluates the program on an explicit operand stack.
     ///
     /// A name that the scope cannot resolve is [`EvalError::Unbound`]; a stack
@@ -303,8 +271,6 @@ impl InstList {
         todo!("evaluate the instruction list on an explicit stack")
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Evaluates the program and requires a numeric result.
     pub fn eval_f64(&self, scope: &dyn EvalScope) -> Result<f64, EvalError> {
         let value = self.eval(scope)?;
@@ -319,8 +285,6 @@ impl InstList {
         }
     }
 
-    /// SCAFFOLDING ITEM
-    ///
     /// Evaluates the program and requires a boolean result; a numeric result is
     /// true when non-zero.
     pub fn eval_bool(&self, scope: &dyn EvalScope) -> Result<bool, EvalError> {
@@ -338,8 +302,6 @@ impl InstList {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Values an expression can read at evaluation time.
 ///
 /// Implementations are cheap views built per evaluation; returning `None` means
@@ -349,8 +311,6 @@ pub trait EvalScope {
     fn param(&self, index: u32) -> Option<Value>;
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Evaluation failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
@@ -373,8 +333,6 @@ pub enum EvalError {
 }
 
 impl fmt::Display for EvalError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Human-readable description for diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -389,8 +347,6 @@ impl fmt::Display for EvalError {
     }
 }
 
-/// SCAFFOLDING ITEM
-///
 /// Static validation failure of [`InstList::validate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprError {
@@ -409,8 +365,6 @@ pub enum ExprError {
 }
 
 impl fmt::Display for ExprError {
-    /// SCAFFOLDING ITEM
-    ///
     /// Human-readable description for content diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
