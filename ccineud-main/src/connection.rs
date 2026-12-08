@@ -405,7 +405,7 @@ impl core::fmt::Display for ProtocolError {
 /// order, which is the deterministic order the loop uses for flushing and
 /// broadcasting.
 #[derive(Debug)]
-pub struct Server {
+pub struct ConnectionManager {
     /// Live sessions by client.
     sessions: BTreeMap<ClientId, ClientSession>,
     /// Connection to client lookup.
@@ -414,10 +414,10 @@ pub struct Server {
     next_client: u64,
 }
 
-impl Server {
+impl ConnectionManager {
     /// An empty connection table.
-    pub fn new() -> Server {
-        Server {
+    pub fn new() -> ConnectionManager {
+        ConnectionManager {
             sessions: BTreeMap::new(),
             connections: BTreeMap::new(),
             next_client: 0,
@@ -578,9 +578,9 @@ impl Server {
     }
 }
 
-impl Default for Server {
-    fn default() -> Server {
-        Server::new()
+impl Default for ConnectionManager {
+    fn default() -> ConnectionManager {
+        ConnectionManager::new()
     }
 }
 

@@ -39,7 +39,7 @@ use std::collections::BTreeSet;
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::world::sync::WorkspaceDeltaUpdate;
 
-use crate::server::{ClientId, OutboxError, Server};
+use crate::connection::{ClientId, OutboxError, ConnectionManager};
 use crate::world::ServerWorkspace;
 
 /// Maximum number of updates packed into one `WorkspaceUpdate` message.
@@ -110,7 +110,7 @@ impl SyncSystem {
     /// instead of silently dropping the batch.
     ///
     /// Returns the clients that overflowed and therefore have to be disconnected.
-    pub fn flush(&mut self, server: &mut Server, workspace: &ServerWorkspace) -> Vec<ClientId> {
+    pub fn flush(&mut self, server: &mut ConnectionManager, workspace: &ServerWorkspace) -> Vec<ClientId> {
         let _ = (server, workspace);
         todo!("send the full workspace to resenders and delta batches to everyone else")
     }
@@ -121,7 +121,7 @@ impl SyncSystem {
     /// in the session's outbox, so it is delivered before any later delta.
     pub fn broadcast_workspace(
         &mut self,
-        server: &mut Server,
+        server: &mut ConnectionManager,
         workspace: &ServerWorkspace,
         client: ClientId,
     ) -> Result<(), OutboxError> {

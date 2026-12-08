@@ -50,7 +50,7 @@ use ccineud_common::world::terrain::{
 use ccineud_common::world::DocId;
 
 use crate::host::{ChunkRequestId, ChunkStoreId, Host, HostError};
-use crate::server::{ClientId, Server};
+use crate::connection::{ClientId, ConnectionManager};
 use crate::world::ServerWorkspace;
 
 /// Maximum radius of one client terrain view, in chunks.
@@ -131,7 +131,7 @@ impl TerrainTickets {
     ///
     /// This does not call [`ccineud_common::world::terrain::ServerChunkMap::tick`]; the terrain phase does that
     /// after every view change has been applied.
-    pub fn apply_views(&mut self, server: &mut Server, workspace: &mut ServerWorkspace) {
+    pub fn apply_views(&mut self, server: &mut ConnectionManager, workspace: &mut ServerWorkspace) {
         let _ = (self, server, workspace);
         todo!("aggregate views per document, diff against the applied table and install tickets")
     }
@@ -251,7 +251,7 @@ impl TerrainSystem {
     /// Called once per tick, before [`TerrainSystem::tick`]. The pass is cheap
     /// when nothing changed because the aggregate is diffed against the applied
     /// table.
-    pub fn apply_views(&mut self, server: &mut Server, workspace: &mut ServerWorkspace) {
+    pub fn apply_views(&mut self, server: &mut ConnectionManager, workspace: &mut ServerWorkspace) {
         self.tickets.apply_views(server, workspace);
     }
 
@@ -311,7 +311,7 @@ impl TerrainSystem {
     ///
     /// The map's pending changes are drained even when no session is looking, so
     /// the lists never grow without bound.
-    pub fn flush(&mut self, server: &mut Server, workspace: &mut ServerWorkspace) {
+    pub fn flush(&mut self, server: &mut ConnectionManager, workspace: &mut ServerWorkspace) {
         let _ = (server, workspace);
         todo!("stream snapshots, deltas and unloads per session")
     }
@@ -321,7 +321,7 @@ impl TerrainSystem {
     /// The applied tickets, pending chunk requests and every session view of the
     /// document are removed. Sessions receive a `TerrainViewReset` for the
     /// document through the session outbox.
-    pub fn forget_document(&mut self, server: &mut Server, doc: DocId) {
+    pub fn forget_document(&mut self, server: &mut ConnectionManager, doc: DocId) {
         let _ = (server, doc);
         self.tickets.forget_document(doc);
         self.io.forget_document(doc);
@@ -331,7 +331,7 @@ impl TerrainSystem {
     ///
     /// Used when the session closes or when it explicitly clears its view. The
     /// tickets are recomputed on the next [`TerrainSystem::apply_views`].
-    pub fn clear_session_view(&mut self, server: &mut Server, client: ClientId) {
+    pub fn clear_session_view(&mut self, server: &mut ConnectionManager, client: ClientId) {
         let _ = (server, client);
         todo!("drop the session's view and queue a reset if needed")
     }

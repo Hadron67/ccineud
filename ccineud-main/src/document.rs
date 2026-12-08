@@ -49,7 +49,7 @@ use ccineud_common::world::terrain::{ServerChunkMap, TerrainError, TerrainInfo};
 use ccineud_common::world::{DocId, SharedDocumentPart, World, WorldError};
 
 use crate::host::{ChunkStoreId, FileRequestId, Host, HostError};
-use crate::server::ClientId;
+use crate::connection::ClientId;
 use crate::sim::SimState;
 use crate::world::{DocumentRuntime, ServerWorkspace, WorkspaceError};
 

@@ -55,7 +55,7 @@ use ccineud_common::world::DocId;
 use crate::document::DocumentManager;
 use crate::edit::EditSystem;
 use crate::host::{Host, HostEvent};
-use crate::server::{Server, SessionIntent};
+use crate::connection::{ConnectionManager, SessionIntent};
 use crate::sim::SimSystem;
 use crate::sync::SyncSystem;
 use crate::terrain::TerrainSystem;
@@ -158,15 +158,13 @@ impl Default for LoopBudget {
 pub struct Game<'a> {
     /// Registry source for new documents and content reloads.
     registry_source: &'a dyn RegistryProvider,
-    /// Immutable content of the session; replaced only by [`Game::reload_content`].
-    registries: Registries,
     /// Schema and content hash of `registries`, checked in the handshake.
     content: SchemaTag,
     /// Authoritative workspace mirrored to render; `DocumentRuntime` is main's
     /// per-document extra data.
     workspace: ServerWorkspace,
     /// Connection table and per-client state.
-    server: Server,
+    server: ConnectionManager,
     /// Document lifecycle and asynchronous file requests.
     documents: DocumentManager,
     /// Edit validation, application and undo history.
@@ -365,7 +363,7 @@ impl<'a> Game<'a> {
     /// This is the single place that decides what happens when a session cannot
     /// keep up: order and completeness win over liveness, so the session is
     /// disconnected. The workspace is not affected.
-    fn send(&mut self, client: crate::server::ClientId, message: ServerToClient) {
+    fn send(&mut self, client: crate::connection::ClientId, message: ServerToClient) {
         let _ = (self, client, message);
         todo!("enqueue the message or disconnect the slow session")
     }

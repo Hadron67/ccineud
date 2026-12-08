@@ -29,7 +29,7 @@ pub mod document;
 pub mod edit;
 pub mod game;
 pub mod host;
-pub mod server;
+pub mod connection;
 pub mod sim;
 pub mod sync;
 pub mod terrain;
