@@ -27,6 +27,7 @@
 pub mod bitset;
 pub mod id;
 pub mod io;
+pub mod packet;
 pub mod palette;
 pub mod set;
 pub mod slab;
