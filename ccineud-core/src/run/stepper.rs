@@ -397,17 +397,17 @@ mod tests {
     use super::{tick, BuildCtx, Config, Diagnostics, RunWorkspace, Scheme, State};
     use crate::compile::compile;
     use crate::config::{InitTarget, InitialValue, Segment};
-    use crate::ids::NodeId;
-    use crate::model::{Channel, ElementData, Generator, Netlist, Waveform};
+    use crate::model::{Channel, ElementData, Generator, Netlist, Node, Waveform};
     use crate::solve::Numeric;
+    use ccineud_util::id::Id;
 
-    fn reference_node(netlist: &mut Netlist) -> NodeId {
+    fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
         netlist.set_preferred_reference(node, true).unwrap();
         node
     }
 
-    fn rc_circuit() -> (Netlist, NodeId, NodeId) {
+    fn rc_circuit() -> (Netlist, Id<Node>, Id<Node>) {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
@@ -438,7 +438,7 @@ mod tests {
                 channels: [true, false],
                 values: vec![InitialValue {
                     channel: Some(Channel::Dc),
-                    target: InitTarget::Node(NodeId::new(2)),
+                    target: InitTarget::Node(Id::<Node>::new(2)),
                     segment: Segment::NodeVoltage,
                     index: 0,
                     value: 1.0,
@@ -473,7 +473,7 @@ mod tests {
         let (netlist, b, _g) = rc_circuit();
         let config = rc_config();
         let (compiled, mut numeric, mut state, mut workspace) = build(&netlist, &config);
-        let slot = compiled.layout.nodes[b.index as usize].unwrap().voltage[Channel::Dc.index()]
+        let slot = compiled.layout.nodes[b.index() as usize].unwrap().voltage[Channel::Dc.index()]
             .unwrap() as usize;
         assert!((state.x_dc[slot] - 1.0).abs() < 1e-12);
 
@@ -547,7 +547,7 @@ mod tests {
         assert_eq!(state_a.x_dc, state_b.x_dc);
         assert_eq!(state_a.x_ac, state_b.x_ac);
         assert_eq!(state_a.columns, state_b.columns);
-        let slot = compiled_a.layout.nodes[b.index as usize].unwrap().voltage[Channel::Dc.index()]
+        let slot = compiled_a.layout.nodes[b.index() as usize].unwrap().voltage[Channel::Dc.index()]
             .unwrap() as usize;
         assert!(state_a.x_dc[slot].abs() < 1.0);
     }

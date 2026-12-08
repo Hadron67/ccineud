@@ -19,12 +19,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::diag::{has_error, Diagnostics};
-use crate::ids::ElementId;
 use crate::linalg::{LocalBlock, Pattern, SymbolicLu};
 use crate::model::spec::{
     ColumnSpec, ElementPlan, FreqReport, InterfaceUnknown, MeasureTarget, Origin,
 };
-use crate::model::{Channel, ElementOp, ElementSpec, Netlist, PlanCtx};
+use crate::model::{Channel, Element, ElementOp, ElementSpec, Netlist, PlanCtx};
+use ccineud_util::id::Id;
 
 use plan::LocalPlan;
 
@@ -203,7 +203,7 @@ pub struct ElementCompiled {
 #[derive(Clone, Debug)]
 pub struct CompiledMeasure {
     /// Element that declared the measurement.
-    pub element: ElementId,
+    pub element: Id<Element>,
     /// Channel.
     pub channel: Channel,
     /// Block index.
@@ -230,7 +230,7 @@ pub struct MeasureTerm {
 #[derive(Clone, Debug)]
 pub struct InterfaceComponent {
     /// Interface elements of the component, ascending.
-    pub elements: Vec<ElementId>,
+    pub elements: Vec<Id<Element>>,
     /// `u` range of each element, aligned with `elements`.
     pub u_ranges: Vec<Range<u32>>,
     /// Total number of real `u` slots.
@@ -247,9 +247,9 @@ pub struct InterfaceComponent {
 pub struct Layout {
     /// Version of the netlist structure this layout belongs to.
     pub topo_epoch: u32,
-    /// Per `NodeId` index.
+    /// Per `Id<Node>` index.
     pub nodes: Vec<Option<NodeLayout>>,
-    /// Per `ElementId` index.
+    /// Per `Id<Element>` index.
     pub elements: Vec<Option<ElementLayout>>,
     /// Length of the output-column array.
     pub n_columns: u32,
@@ -300,7 +300,7 @@ pub struct Compiled {
     pub clusters: Vec<Cluster>,
     /// Blocks (cluster, channel) in ascending order.
     pub blocks: Vec<Block>,
-    /// Compiled element data, indexed by `ElementId` slot.
+    /// Compiled element data, indexed by `Id<Element>` slot.
     pub elements: Vec<Option<ElementCompiled>>,
     /// Measurements in `y` order.
     pub measures: Vec<CompiledMeasure>,
@@ -362,8 +362,8 @@ impl Compiled {
     }
 
     /// Compiled element, if the handle is alive.
-    pub fn element(&self, element: ElementId) -> Option<&ElementCompiled> {
-        self.elements.get(element.index as usize)?.as_ref()
+    pub fn element(&self, element: Id<Element>) -> Option<&ElementCompiled> {
+        self.elements.get(element.index() as usize)?.as_ref()
     }
 
     /// `x` length of one channel.
@@ -397,7 +397,7 @@ pub type InitChannels = [bool; Channel::COUNT];
 /// numbering exist.
 #[derive(Clone, Debug)]
 pub(crate) struct MeasureMeta {
-    pub element: ElementId,
+    pub element: Id<Element>,
     pub channel: Channel,
     pub target: MeasureTarget,
     pub complex: bool,
@@ -555,7 +555,7 @@ pub(crate) struct ClusterNumbering {
     /// Local `(row, column, sign)` KCL stamps.
     pub kcl: Vec<(u32, u32, f64)>,
     /// Local `(element slot, terminal, return terminal)` of each group current.
-    pub group_currents: Vec<(ElementId, u32, u32)>,
+    pub group_currents: Vec<(Id<Element>, u32, u32)>,
 }
 
 impl<'a> Builder<'a> {
@@ -604,7 +604,7 @@ impl<'a> Builder<'a> {
         let mut y_cursor = 0u32;
         let mut snapshot_cursor = 0u32;
         for (index, element) in self.netlist.elements.iter() {
-            let id = ElementId::new(index);
+            let id = Id::<Element>::new(index);
             let mut spec = ElementSpec::new();
             element.data.fill_element_spec(&mut spec);
             let terminals = element.terminals.len();
@@ -742,7 +742,7 @@ impl<'a> Builder<'a> {
         let topology = self.topology.clone().expect("topology built");
         let pending = self.measures_pending.clone();
         for meta in pending {
-            let Some(compiled) = self.elements[meta.element.index as usize].as_ref() else {
+            let Some(compiled) = self.elements[meta.element.index() as usize].as_ref() else {
                 continue;
             };
             let Some(cluster) = compiled.cluster else {
@@ -829,7 +829,7 @@ impl<'a> Builder<'a> {
             let element = self.elements[index].as_ref().expect("interface element");
             let mut blocks: BTreeSet<u32> = BTreeSet::new();
             for measure in &self.measures {
-                if measure.element.index as usize == index {
+                if measure.element.index() as usize == index {
                     blocks.insert(measure.block);
                 }
             }
@@ -868,7 +868,7 @@ impl<'a> Builder<'a> {
             let mut u_global: Vec<u32> = Vec::new();
             for index in list {
                 let element = self.elements[index].as_ref().expect("interface element");
-                elements.push(ElementId::new(index as u32));
+                elements.push(Id::<Element>::new(index as u32));
                 u_ranges.push(element.slots.u.clone());
                 u_global.extend(element.slots.u.clone());
             }
@@ -898,7 +898,7 @@ impl<'a> Builder<'a> {
         };
         for node in &topology.participating_nodes {
             if let Some(id) = topology.nodes[*node as usize].id {
-                layout.nodes[id.index as usize] = Some(NodeLayout {
+                layout.nodes[id.index() as usize] = Some(NodeLayout {
                     voltage: self.node_voltage_index[*node as usize],
                 });
             }
@@ -1002,10 +1002,9 @@ mod tests {
         check, compile, compile_reusing, Channel, Compiled, Diagnostics, Netlist, Position,
     };
     use crate::diag::Code;
-    use crate::ids::ElementId;
-    use crate::ids::NodeId;
     use crate::linalg::SymbolicLu;
-    use crate::model::{ElementData, Generator, Vsc, Waveform};
+    use crate::model::{Element, ElementData, Generator, Node, Vsc, Waveform};
+    use ccineud_util::id::Id;
 
     fn codes(diagnostics: &Diagnostics) -> Vec<Code> {
         diagnostics
@@ -1014,7 +1013,7 @@ mod tests {
             .collect()
     }
 
-    fn reference_node(netlist: &mut Netlist) -> NodeId {
+    fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
         netlist.set_preferred_reference(node, true).unwrap();
         node
@@ -1025,7 +1024,8 @@ mod tests {
     ///
     /// Returns `(a, b)` of each divider (the midpoint relayed to `b`) and one
     /// element per divider, used to look the cluster index up.
-    fn two_dividers() -> (Netlist, Vec<(NodeId, NodeId)>, Vec<ElementId>) {
+    #[allow(clippy::type_complexity)]
+    fn two_dividers() -> (Netlist, Vec<(Id<Node>, Id<Node>)>, Vec<Id<Element>>) {
         let mut netlist = Netlist::new();
         let mut nodes = Vec::new();
         let mut elements = Vec::new();
@@ -1056,7 +1056,7 @@ mod tests {
         (netlist, nodes, elements)
     }
 
-    fn cluster_of(compiled: &Compiled, element: ElementId) -> usize {
+    fn cluster_of(compiled: &Compiled, element: Id<Element>) -> usize {
         compiled
             .element(element)
             .expect("element")
@@ -1125,7 +1125,7 @@ mod tests {
     fn a_structural_change_that_keeps_the_pattern_reuses_every_symbolic() {
         let (mut netlist, _, _) = two_dividers();
         let mut before = compile(&netlist, [false, false], 1).expect("compiles");
-        // A free node is a structural change (a new `NodeId`), but it carries no
+        // A free node is a structural change (a new `Id<Node>`), but it carries no
         // terminal: clusters, numbers and patterns stay the same.
         netlist.add_node();
         let pending = compile_reusing(&netlist, [false, false], 2, &before).expect("compiles");
@@ -1184,12 +1184,12 @@ mod tests {
         assert_eq!(compiled.x_len[0], 3, "one node voltage + two currents");
         assert_eq!(compiled.row_len[0], 3, "one KCL row + two equations");
 
-        let g_layout = compiled.layout.nodes[g.index as usize].unwrap();
+        let g_layout = compiled.layout.nodes[g.index() as usize].unwrap();
         assert_eq!(
             g_layout.voltage[0], None,
             "reference has no voltage unknown"
         );
-        let a_layout = compiled.layout.nodes[a.index as usize].unwrap();
+        let a_layout = compiled.layout.nodes[a.index() as usize].unwrap();
         assert!(a_layout.voltage[0].is_some());
         assert_eq!(a_layout.voltage[1], None, "skipped channel has no slots");
 
@@ -1265,7 +1265,7 @@ mod tests {
         assert_eq!(compiled.skipped_blocks, 2);
         assert_eq!(compiled.x_len, [0, 0]);
         assert_eq!(
-            compiled.layout.nodes[a.index as usize].unwrap().voltage,
+            compiled.layout.nodes[a.index() as usize].unwrap().voltage,
             [None, None]
         );
     }
@@ -1358,7 +1358,7 @@ mod tests {
         let resistor = netlist.add_element(ElementData::resistor(1.0));
         netlist.connect(resistor, 0, a).unwrap();
         netlist.connect(resistor, 1, g).unwrap();
-        netlist.nodes.get_mut(a.index).unwrap().terminals.clear();
+        netlist.nodes.get_mut(a.index()).unwrap().terminals.clear();
         let diagnostics = check(&netlist);
         assert!(codes(&diagnostics).contains(&Code::IndexMismatch));
     }
@@ -1658,7 +1658,7 @@ mod tests {
     /// A converter whose AC and DC sides are grounded separately: two islands
     /// with their own reference nodes, one cluster, so the DC side is numbered
     /// and has KCL rows.
-    fn isolated_dc_converter() -> (Netlist, ElementId, NodeId, ElementId, ElementId) {
+    fn isolated_dc_converter() -> (Netlist, Id<Element>, Id<Node>, Id<Element>, Id<Element>) {
         let mut netlist = Netlist::new();
         let g_ac = reference_node(&mut netlist);
         let ac_bus = netlist.add_node();
@@ -1716,7 +1716,7 @@ mod tests {
             block.kcl_stamps.iter().any(|stamp| stamp.col == column),
             "the DC terminal current must be stamped into the KCL row"
         );
-        let dc_node = compiled.topology.node_index[dc_bus.index as usize].expect("dc bus node");
+        let dc_node = compiled.topology.node_index[dc_bus.index() as usize].expect("dc bus node");
         assert!(
             !compiled.topology.is_reference(dc_node),
             "the preferred DC ground is the reference, not the bus"
@@ -1729,7 +1729,7 @@ mod tests {
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         for (index, _) in netlist.elements.iter() {
             let element = compiled
-                .element(ElementId::new(index))
+                .element(Id::<Element>::new(index))
                 .expect("compiled element");
             let mapping = &compiled.topology.terminal_node[index as usize];
             assert!(

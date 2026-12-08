@@ -8,6 +8,8 @@
 //!   handles index, plus its [`Entry`] type for invariant checks and
 //!   (de)serialisation and [`Slab::insert_at`] for restoring an object into a
 //!   specific free slot;
+//! * [`set::Set<T>`]: a sorted set whose iteration order is part of the
+//!   result, used where determinism must not depend on hashing;
 //! * [`io`]: little-endian byte codecs, the [`io::Read`] / [`io::Write`]
 //!   traits they are generic over, and the [`io::Encode`] / [`io::Decode`]
 //!   traits for the data types of the higher layers;
@@ -22,9 +24,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+pub mod bitset;
 pub mod id;
 pub mod io;
-pub mod slab;
-pub mod bitset;
 pub mod palette;
+pub mod set;
+pub mod slab;
 pub mod str;

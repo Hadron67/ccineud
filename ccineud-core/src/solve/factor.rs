@@ -28,7 +28,7 @@ use super::ClusterNumeric;
 pub struct Numeric {
     /// Per-cluster numeric data.
     pub clusters: Vec<ClusterNumeric>,
-    /// Per-element coefficients, indexed by `ElementId` slot.
+    /// Per-element coefficients, indexed by `Id<Element>` slot.
     pub coefficients: Vec<Option<[Coefficients; 2]>>,
     /// `n_y x n_z` real sensitivity matrix.
     pub hy: Mat,

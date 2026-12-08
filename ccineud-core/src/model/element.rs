@@ -674,7 +674,7 @@ mod tests {
         assert!(data.has_dynamic());
         let mut netlist = Netlist::new();
         let id = netlist.add_element(data);
-        let cloned = netlist.elements.get(id.index).unwrap().data.clone();
+        let cloned = netlist.elements.get(id.index()).unwrap().data.clone();
         assert!(cloned.has_dynamic());
         let mut spec = ElementSpec::new();
         cloned.fill_element_spec(&mut spec);

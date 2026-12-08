@@ -50,15 +50,15 @@ mod tests {
     use crate::config::HMode;
     use crate::diag::Code;
     use crate::field::Complex64;
-    use crate::ids::{ElementId, NodeId};
     use crate::linalg::Mat;
     use crate::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
     use crate::model::spec::{
         Coefficients, ElementPlan, ElementSpec, InterfaceUnknown, MeasureSpec, MeasureTarget,
         PlanCtx, PlanTerm, SourceColumn, StampCtx, TerminalSpec, VarRef,
     };
-    use crate::model::{Channel, ElementData, ElementOp, Netlist, Waveform};
+    use crate::model::{Channel, Element, ElementData, ElementOp, Netlist, Node, Waveform};
     use crate::scheme::Scheme;
+    use ccineud_util::id::Id;
 
     fn build_ctx(dt: f64) -> BuildCtx {
         BuildCtx {
@@ -68,21 +68,24 @@ mod tests {
         }
     }
 
-    fn reference_node(netlist: &mut Netlist) -> NodeId {
+    fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
         netlist.set_preferred_reference(node, true).unwrap();
         node
     }
 
-    fn voltage_of(compiled: &Compiled, node: NodeId, channel: Channel, x: &[f64]) -> f64 {
-        let index = compiled.layout.nodes[node.index as usize].unwrap().voltage[channel.index()]
-            .expect("node voltage index");
+    fn voltage_of(compiled: &Compiled, node: Id<Node>, channel: Channel, x: &[f64]) -> f64 {
+        let index = compiled.layout.nodes[node.index() as usize]
+            .unwrap()
+            .voltage[channel.index()]
+        .expect("node voltage index");
         x[index as usize]
     }
 
-    fn ac_voltage_of(compiled: &Compiled, node: NodeId, x: &[Complex64]) -> Complex64 {
-        let index = compiled.layout.nodes[node.index as usize].unwrap().voltage
-            [Channel::Ac.index()]
+    fn ac_voltage_of(compiled: &Compiled, node: Id<Node>, x: &[Complex64]) -> Complex64 {
+        let index = compiled.layout.nodes[node.index() as usize]
+            .unwrap()
+            .voltage[Channel::Ac.index()]
         .expect("node voltage index");
         x[index as usize]
     }
@@ -178,8 +181,9 @@ mod tests {
         let mut numeric = Numeric::build(&compiled, &netlist, build_ctx(dt)).expect("factors");
         let len = compiled.x_len[Channel::Dc.index()] as usize;
         let mut x_previous = vec![0.0; len];
-        let b_index = compiled.layout.nodes[b.index as usize].unwrap().voltage[Channel::Dc.index()]
-            .unwrap() as usize;
+        let b_index = compiled.layout.nodes[b.index() as usize].unwrap().voltage
+            [Channel::Dc.index()]
+        .unwrap() as usize;
         x_previous[b_index] = 1.0;
         let mut b0 = vec![0.0; len];
         let mut x = vec![0.0; len];
@@ -260,7 +264,7 @@ mod tests {
         }
     }
 
-    fn interface_circuit() -> (Netlist, NodeId, NodeId, ElementId, ElementId) {
+    fn interface_circuit() -> (Netlist, Id<Node>, Id<Node>, Id<Element>, Id<Element>) {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
@@ -290,8 +294,8 @@ mod tests {
         let (netlist, _g, _a, _device, _resistor) = interface_circuit();
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let ctx = build_ctx(0.1);
-        let mut numeric = Numeric::build_with(&compiled, &netlist, ctx, HMode::Full)
-            .expect("factors");
+        let mut numeric =
+            Numeric::build_with(&compiled, &netlist, ctx, HMode::Full).expect("factors");
         assert!(numeric.full_h().is_some());
         // The interface still reads the same measurement rows.
         assert_eq!(numeric.hy().rows, 1);
@@ -321,7 +325,9 @@ mod tests {
                     "row {index}: full {got:?}, solve {want:?}"
                 );
             }
-            assert!(got_ac.iter().all(|value| value.re == 0.0 && value.im == 0.0));
+            assert!(got_ac
+                .iter()
+                .all(|value| value.re == 0.0 && value.im == 0.0));
         }
     }
 

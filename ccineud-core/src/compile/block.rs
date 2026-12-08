@@ -13,8 +13,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::ids::ElementId;
-use crate::model::Channel;
+use crate::model::{Channel, Element};
+use ccineud_util::id::Id;
 
 use super::topology::elements_by_cluster;
 use super::{Builder, ClusterNumbering};
@@ -24,7 +24,7 @@ use super::{Builder, ClusterNumbering};
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GroupCurrent {
     /// Owning element.
-    pub element: ElementId,
+    pub element: Id<Element>,
     /// Terminal carrying the current unknown.
     pub terminal: u32,
     /// Return terminal of the same connection group (no unknown).
@@ -46,7 +46,7 @@ pub struct KclStamp {
 #[derive(Copy, Clone, Debug)]
 pub struct DataColumn {
     /// Owning element.
-    pub element: ElementId,
+    pub element: Id<Element>,
     /// Channel (always the block's channel).
     pub channel: Channel,
     /// Index into the element plan's `rhs` list; the value is
@@ -60,7 +60,7 @@ pub struct DataColumn {
 #[derive(Copy, Clone, Debug)]
 pub struct InterfaceColumn {
     /// Owning element.
-    pub element: ElementId,
+    pub element: Id<Element>,
     /// Channel (always the block's channel).
     pub channel: Channel,
     /// Index into the element plan's `rhs` list.
@@ -143,7 +143,7 @@ impl Builder<'_> {
                 let mut skip = !self.init_channels[channel.index()];
                 if skip {
                     for element in &cluster_elements[cluster] {
-                        if let Some(plans) = self.raw_plans[element.index as usize].as_ref() {
+                        if let Some(plans) = self.raw_plans[element.index() as usize].as_ref() {
                             if plans[channel.index()].has_source_columns() {
                                 skip = false;
                                 break;
@@ -156,7 +156,7 @@ impl Builder<'_> {
                         if measure.channel != channel {
                             continue;
                         }
-                        let cluster_of_element = self.elements[measure.element.index as usize]
+                        let cluster_of_element = self.elements[measure.element.index() as usize]
                             .as_ref()
                             .and_then(|element| element.cluster);
                         if cluster_of_element == Some(cluster as u32) {
@@ -202,7 +202,7 @@ impl Builder<'_> {
             let node_count = number.node_voltage_count;
 
             for element in &cluster_elements[cluster_index] {
-                let index = element.index as usize;
+                let index = element.index() as usize;
                 let Some(spec) = self.specs[index].as_ref() else {
                     continue;
                 };
@@ -252,7 +252,7 @@ impl Builder<'_> {
                             number.kcl.push((row, node_count + local, -1.0));
                         }
                         number.group_currents.push((
-                            ElementId::new(index as u32),
+                            Id::<Element>::new(index as u32),
                             terminal,
                             return_terminal,
                         ));
@@ -276,7 +276,7 @@ impl Builder<'_> {
             // block-local so that plan resolution and slot assignment share one
             // convention.
             for element in &cluster_elements[cluster_index] {
-                if let Some(compiled) = self.elements[element.index as usize].as_mut() {
+                if let Some(compiled) = self.elements[element.index() as usize].as_mut() {
                     compiled.group_current_local_start += node_count;
                     compiled.extra_local_start += node_count + number.group_current_count;
                 }
@@ -354,7 +354,7 @@ impl Builder<'_> {
                 }
 
                 for element in &cluster_elements[cluster_index] {
-                    let index = element.index as usize;
+                    let index = element.index() as usize;
                     let Some(compiled) = self.elements[index].as_mut() else {
                         continue;
                     };

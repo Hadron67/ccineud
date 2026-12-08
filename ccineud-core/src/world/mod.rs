@@ -18,10 +18,10 @@ use self::dirty::Dirty;
 use crate::compile::{self, Compiled, Layout};
 use crate::config::Config;
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
-use crate::ids::{ElementId, NodeId};
-use crate::model::{ElementData, Netlist};
+use crate::model::{Element, ElementData, Netlist, Node};
 use crate::run::{RunWorkspace, State};
 use crate::solve::{BuildCtx, Numeric};
+use ccineud_util::id::Id;
 
 /// Failure level accumulated by edits and the frequency update,
 /// ordered so that `max` is the join.
@@ -92,9 +92,9 @@ pub struct ModelInfo {
     /// Structural version after loading.
     pub topo_epoch: u32,
     /// Occupied node slots in ascending order.
-    pub nodes: Vec<Option<NodeId>>,
+    pub nodes: Vec<Option<Id<Node>>>,
     /// Occupied element slots in ascending order.
-    pub elements: Vec<Option<crate::ids::ElementId>>,
+    pub elements: Vec<Option<Id<Element>>>,
     /// Number of blocks after compilation.
     pub blocks: u32,
     /// Number of skipped blocks.
@@ -442,7 +442,7 @@ impl Circuit {
     /// A structural change invalidates the whole compilation; a numeric or
     /// right-hand-side change is recorded on the blocks of the edited
     /// element's cluster.
-    pub(crate) fn mark_edit(&mut self, element: Option<ElementId>, level: DirtyLevel) {
+    pub(crate) fn mark_edit(&mut self, element: Option<Id<Element>>, level: DirtyLevel) {
         self.edits_pending = true;
         match level {
             DirtyLevel::Structure => self.dirty.mark_structure(),
@@ -459,7 +459,7 @@ impl Circuit {
     ///
     /// The level is recorded even when a block is skipped: the report still
     /// describes the edit, while `ensure_numeric` rebuilds only live blocks.
-    fn mark_element_dirty(&mut self, element: ElementId, level: DirtyLevel) {
+    fn mark_element_dirty(&mut self, element: Id<Element>, level: DirtyLevel) {
         let Some(cluster) = self
             .compiled
             .element(element)
@@ -653,38 +653,38 @@ impl Circuit {
     }
 
     /// Element data of a live element.
-    pub(crate) fn element_data(&self, element: crate::ids::ElementId) -> Option<&ElementData> {
+    pub(crate) fn element_data(&self, element: Id<Element>) -> Option<&ElementData> {
         self.netlist
             .elements
-            .get(element.index)
+            .get(element.index())
             .map(|value| &value.data)
     }
 }
 
-fn occupied_nodes(netlist: &Netlist) -> Vec<Option<NodeId>> {
+fn occupied_nodes(netlist: &Netlist) -> Vec<Option<Id<Node>>> {
     let mut result = vec![None; netlist.nodes.capacity()];
     for (index, _) in netlist.nodes.iter() {
-        result[index as usize] = Some(NodeId::new(index));
+        result[index as usize] = Some(Id::<Node>::new(index));
     }
     result
 }
 
-fn occupied_elements(netlist: &Netlist) -> Vec<Option<crate::ids::ElementId>> {
+fn occupied_elements(netlist: &Netlist) -> Vec<Option<Id<Element>>> {
     let mut result = vec![None; netlist.elements.capacity()];
     for (index, _) in netlist.elements.iter() {
-        result[index as usize] = Some(crate::ids::ElementId::new(index));
+        result[index as usize] = Some(Id::<Element>::new(index));
     }
     result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, Code, Config, DirtyLevel, ElementId, Netlist, State, Circuit};
+    use super::{compile, Circuit, Code, Config, DirtyLevel, Netlist, State};
     use crate::config::{HMode, InitTarget, InitialPlan, InitialValue, Segment};
-    use crate::ids::NodeId;
     use crate::linalg::Mat;
-    use crate::model::{ElementData, Generator, Waveform};
+    use crate::model::{Element, ElementData, Generator, Node, Waveform};
     use crate::scheme::Scheme;
+    use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode};
 
     fn test_config() -> Config {
@@ -725,7 +725,7 @@ mod tests {
                 channels: [true, false],
                 values: vec![InitialValue {
                     channel: Some(crate::model::Channel::Dc),
-                    target: InitTarget::Node(NodeId::new(2)),
+                    target: InitTarget::Node(Id::<Node>::new(2)),
                     segment: Segment::NodeVoltage,
                     index: 0,
                     value: 1.0,
@@ -735,8 +735,8 @@ mod tests {
         }
     }
 
-    fn node_value(world: &mut Circuit, node: NodeId) -> f64 {
-        let slot = world.layout().expect("layout").nodes[node.index as usize]
+    fn node_value(world: &mut Circuit, node: Id<Node>) -> f64 {
+        let slot = world.layout().expect("layout").nodes[node.index() as usize]
             .expect("node")
             .voltage[crate::model::Channel::Dc.index()];
         match slot {
@@ -753,13 +753,13 @@ mod tests {
         assert_eq!(info.blocks, 1);
         assert_eq!(info.skipped_blocks, 1);
         assert!(!world.state().edits_pending);
-        assert!((node_value(&mut world, NodeId::new(2)) - 1.0).abs() < 1e-12);
+        assert!((node_value(&mut world, Id::<Node>::new(2)) - 1.0).abs() < 1e-12);
 
         let report = world.advance_for(0.1).expect("advance");
         assert_eq!(report.steps, 1);
         assert_eq!(report.dt, 0.1);
         assert!((world.state().t - 0.1).abs() < 1e-12);
-        assert!((node_value(&mut world, NodeId::new(2)) - 20.0 / 21.0).abs() < 1e-10);
+        assert!((node_value(&mut world, Id::<Node>::new(2)) - 20.0 / 21.0).abs() < 1e-10);
     }
 
     #[test]
@@ -823,7 +823,7 @@ mod tests {
         let mut world = Circuit::new(test_config());
         world.load(rc_netlist()).expect("loads");
         world
-            .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
+            .modify_element(Id::<Element>::new(1), ElementData::resistor(2.0))
             .expect("edits");
         let error = world.set_config(world.config().clone()).unwrap_err();
         assert!(error
@@ -923,17 +923,17 @@ mod tests {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
-        let before = node_value(&mut world, NodeId::new(2));
+        let before = node_value(&mut world, Id::<Node>::new(2));
         assert!((before - 1.0).abs() > 1e-3);
 
         // Add a branch between `a` and `b`: structural, but the node voltage
         // must survive.
         let extra = world.add_element(ElementData::resistor(1000.0)).unwrap();
-        world.connect(extra, 0, NodeId::new(1)).unwrap();
-        world.connect(extra, 1, NodeId::new(2)).unwrap();
+        world.connect(extra, 0, Id::<Node>::new(1)).unwrap();
+        world.connect(extra, 1, Id::<Node>::new(2)).unwrap();
         let report = world.finish_edits().expect("commits");
         assert!(report.structure_changed);
-        let after = node_value(&mut world, NodeId::new(2));
+        let after = node_value(&mut world, Id::<Node>::new(2));
         assert_eq!(before.to_bits(), after.to_bits());
         assert_eq!(world.state().step_count, 2);
     }
@@ -943,7 +943,7 @@ mod tests {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world.advance_for(0.2).unwrap();
-        let before = node_value(&mut world, NodeId::new(2));
+        let before = node_value(&mut world, Id::<Node>::new(2));
         let remap = world.compact().expect("compacts");
         let new_b = remap.node(2).expect("node survives");
         let after = node_value(&mut world, new_b);
@@ -959,9 +959,9 @@ mod tests {
         world.reset().expect("reset");
         assert_eq!(world.state().t, 0.0);
         assert_eq!(world.state().step_count, 0);
-        assert!((node_value(&mut world, NodeId::new(2)) - 1.0).abs() < 1e-12);
+        assert!((node_value(&mut world, Id::<Node>::new(2)) - 1.0).abs() < 1e-12);
         world.advance_for(0.1).unwrap();
-        assert!((node_value(&mut world, NodeId::new(2)) - 20.0 / 21.0).abs() < 1e-10);
+        assert!((node_value(&mut world, Id::<Node>::new(2)) - 20.0 / 21.0).abs() < 1e-10);
     }
 
     #[test]
@@ -994,7 +994,7 @@ mod tests {
         let t = world.state().t;
         let steps = world.state().step_count;
         let version = world.state_ref().numbering_version;
-        let value = node_value(&mut world, NodeId::new(2));
+        let value = node_value(&mut world, Id::<Node>::new(2));
 
         let mut config = world.config_ref().clone();
         config.init.values[0].value = f64::NAN;
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(world.state().t, t);
         assert_eq!(world.state().step_count, steps);
         assert_eq!(world.state_ref().numbering_version, version);
-        assert_eq!(node_value(&mut world, NodeId::new(2)), value);
+        assert_eq!(node_value(&mut world, Id::<Node>::new(2)), value);
     }
 
     #[test]
@@ -1013,7 +1013,7 @@ mod tests {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         world
-            .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
+            .modify_element(Id::<Element>::new(1), ElementData::resistor(2.0))
             .unwrap();
         let error = world.reset().expect_err("gated");
         assert_eq!(error[0].code, Code::EditsPending);
@@ -1021,7 +1021,7 @@ mod tests {
         world.reset().expect("reset after the commit");
     }
 
-    fn vsc_world(q_ref: f64) -> (Circuit, crate::ids::ElementId) {
+    fn vsc_world(q_ref: f64) -> (Circuit, Id<Element>) {
         let mut netlist = Netlist::new();
         let g = netlist.add_node();
         netlist.set_preferred_reference(g, true).unwrap();
@@ -1075,8 +1075,8 @@ mod tests {
         (world, vsc)
     }
 
-    fn column_value(world: &mut Circuit, element: crate::ids::ElementId, offset: usize) -> f64 {
-        let start = world.layout().unwrap().elements[element.index as usize]
+    fn column_value(world: &mut Circuit, element: Id<Element>, offset: usize) -> f64 {
+        let start = world.layout().unwrap().elements[element.index() as usize]
             .as_ref()
             .unwrap()
             .columns
@@ -1097,7 +1097,7 @@ mod tests {
         let mut data = world
             .netlist()
             .elements
-            .get(vsc.index)
+            .get(vsc.index())
             .unwrap()
             .data
             .clone();
@@ -1278,8 +1278,8 @@ mod tests {
         world.advance_for(0.1).unwrap();
         restored.advance_for(0.1).unwrap();
         assert_eq!(
-            node_value(&mut world, NodeId::new(2)).to_bits(),
-            node_value(&mut restored, NodeId::new(2)).to_bits()
+            node_value(&mut world, Id::<Node>::new(2)).to_bits(),
+            node_value(&mut restored, Id::<Node>::new(2)).to_bits()
         );
     }
 
@@ -1304,7 +1304,7 @@ mod tests {
 
         let state = world.state_ref().clone();
         world
-            .modify_element(crate::ids::ElementId::new(1), ElementData::resistor(2.0))
+            .modify_element(Id::<Element>::new(1), ElementData::resistor(2.0))
             .unwrap();
         let error = world.set_state(state).unwrap_err();
         assert_eq!(error[0].code, Code::EditsPending);
@@ -1428,7 +1428,8 @@ mod tests {
     /// Two independent voltage dividers, hence two clusters; the second one
     /// carries a parallel branch, so the two clusters' patterns differ and a
     /// cluster index can be attributed to one of them through `r1`.
-    fn two_divider_netlist() -> (Netlist, Vec<(NodeId, NodeId)>, Vec<crate::ids::ElementId>) {
+    #[allow(clippy::type_complexity)]
+    fn two_divider_netlist() -> (Netlist, Vec<(Id<Node>, Id<Node>)>, Vec<Id<Element>>) {
         let mut netlist = Netlist::new();
         let mut nodes = Vec::new();
         let mut elements = Vec::new();
@@ -1460,7 +1461,7 @@ mod tests {
         (netlist, nodes, elements)
     }
 
-    fn cluster_of(world: &Circuit, element: crate::ids::ElementId) -> usize {
+    fn cluster_of(world: &Circuit, element: Id<Element>) -> usize {
         world
             .compiled_ref()
             .element(element)
@@ -1502,7 +1503,7 @@ mod tests {
     fn edits_are_recorded_on_the_affected_blocks() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        let resistor = crate::ids::ElementId::new(1);
+        let resistor = Id::<Element>::new(1);
         world
             .modify_element(resistor, ElementData::resistor(2.0))
             .unwrap();
@@ -1610,7 +1611,7 @@ mod tests {
 
         // The call is gated while edits are pending, like the run schedule.
         world
-            .modify_element(ElementId::new(1), ElementData::resistor(2.0))
+            .modify_element(Id::<Element>::new(1), ElementData::resistor(2.0))
             .unwrap();
         let error = world
             .set_scheme_window(Scheme::Trapezoidal, 0.0)

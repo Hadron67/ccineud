@@ -34,7 +34,8 @@ impl Numeric {
                 scratch[index] += value;
             }
             for column in &block.data_columns {
-                let Some(coefficients) = self.coefficients[column.element.index as usize].as_ref()
+                let Some(coefficients) =
+                    self.coefficients[column.element.index() as usize].as_ref()
                 else {
                     continue;
                 };
@@ -72,7 +73,8 @@ impl Numeric {
                 scratch[index] += *value;
             }
             for column in &block.data_columns {
-                let Some(coefficients) = self.coefficients[column.element.index as usize].as_ref()
+                let Some(coefficients) =
+                    self.coefficients[column.element.index() as usize].as_ref()
                 else {
                     continue;
                 };

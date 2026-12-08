@@ -10,15 +10,15 @@ mod common;
 
 use ccineud_core::config::{Config, InitTarget, InitialPlan, InitialValue, Segment};
 use ccineud_core::diag::Code;
-use ccineud_core::ids::ElementId;
-use ccineud_core::model::{ElementData, Generator, Netlist, Waveform};
+use ccineud_core::model::{Element, ElementData, Generator, Netlist, Waveform};
 use ccineud_core::world::Circuit;
+use ccineud_util::id::Id;
 use common::{
-    assert_close, assert_finite, config_at, generator_columns, loaded, node_ac, CircuitBuilder, OMEGA_50,
-    TAU,
+    assert_close, assert_finite, config_at, generator_columns, loaded, node_ac, CircuitBuilder,
+    OMEGA_50, TAU,
 };
 
-fn omega_plan(generator: ElementId, omega: f64) -> InitialPlan {
+fn omega_plan(generator: Id<Element>, omega: f64) -> InitialPlan {
     InitialPlan {
         channels: [false, false],
         values: vec![InitialValue {
@@ -32,7 +32,7 @@ fn omega_plan(generator: ElementId, omega: f64) -> InitialPlan {
 }
 
 /// One generator directly on a resistive bus.
-fn generator_circuit(omega: f64) -> (CircuitBuilder, ElementId) {
+fn generator_circuit(omega: f64) -> (CircuitBuilder, Id<Element>) {
     let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let bus = circuit.node();

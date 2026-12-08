@@ -11,14 +11,14 @@ mod common;
 use ccineud_core::config::{InitTarget, InitialPlan, InitialValue, Segment};
 use ccineud_core::diag::Code;
 use ccineud_core::field::Complex64;
-use ccineud_core::ids::{ElementId, NodeId};
 use ccineud_core::linalg::Mat;
-use ccineud_core::model::{Channel, ElementData, Generator, Lcc, Vsc, Waveform};
+use ccineud_core::model::{Channel, Element, ElementData, Generator, Lcc, Node, Vsc, Waveform};
 use ccineud_core::world::Circuit;
+use ccineud_util::id::Id;
 use common::{
     assert_close, assert_complex_close, assert_finite, branch_ac, branch_dc, column, config_at,
-    cplx, generator_columns, lcc_columns, loaded, node_ac, node_dc, vsc_columns, CircuitBuilder, Phasor,
-    OMEGA_50, TAU,
+    cplx, generator_columns, lcc_columns, loaded, node_ac, node_dc, vsc_columns, CircuitBuilder,
+    Phasor, OMEGA_50, TAU,
 };
 
 fn matrices(rows: &[&[f64]]) -> Mat {
@@ -56,7 +56,12 @@ fn current_source_injects_positive() {
     world.advance_for(1e-3).expect("advance");
     // `z = 1` is injected into the network; the inward terminal current is -z.
     assert_close(node_dc(&mut world, a), 2.0, 1e-9, "injected node voltage");
-    assert_close(branch_dc(&mut world, source, 0), -1.0, 1e-9, "source branch");
+    assert_close(
+        branch_dc(&mut world, source, 0),
+        -1.0,
+        1e-9,
+        "source branch",
+    );
     assert_close(branch_dc(&mut world, resistor, 0), 1.0, 1e-9, "load branch");
 }
 
@@ -79,19 +84,23 @@ fn capacitor_matches_a_dense_phasor_reference() {
     let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
     world.advance_for(0.05).expect("settle");
 
-    let mut reference = Phasor::new(3, g.index as usize);
-    reference.voltage_source(a.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
-    reference.resistor(a.index as usize, b.index as usize, 10.0);
-    reference.capacitor(b.index as usize, g.index as usize, 1.0e-4, omega);
+    let mut reference = Phasor::new(3, g.index() as usize);
+    reference.voltage_source(
+        a.index() as usize,
+        g.index() as usize,
+        Complex64::new(10.0, 0.0),
+    );
+    reference.resistor(a.index() as usize, b.index() as usize, 10.0);
+    reference.capacitor(b.index() as usize, g.index() as usize, 1.0e-4, omega);
     let solution = reference.solve();
 
     assert_complex_close(
         node_ac(&mut world, b),
-        solution[b.index as usize],
+        solution[b.index() as usize],
         1e-6,
         "capacitor node voltage",
     );
-    let voltage_b = solution[b.index as usize];
+    let voltage_b = solution[b.index() as usize];
     assert_complex_close(
         branch_ac(&mut world, capacitor, 0),
         voltage_b * Complex64::new(0.0, omega * 1.0e-4),
@@ -166,23 +175,27 @@ fn resistor_network_follows_its_matrix() {
         vec![Complex64::new(0.5, 0.0), Complex64::new(2.0, 0.0)],
     ])
     .expect("inverse");
-    let mut reference = Phasor::new(3, g.index as usize);
-    reference.voltage_source(bus1.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
+    let mut reference = Phasor::new(3, g.index() as usize);
+    reference.voltage_source(
+        bus1.index() as usize,
+        g.index() as usize,
+        Complex64::new(10.0, 0.0),
+    );
     reference.port_admittance(
         &[
-            (bus1.index as usize, g.index as usize),
-            (bus2.index as usize, g.index as usize),
+            (bus1.index() as usize, g.index() as usize),
+            (bus2.index() as usize, g.index() as usize),
         ],
         &y,
     );
-    reference.resistor(bus2.index as usize, g.index as usize, 1.0);
+    reference.resistor(bus2.index() as usize, g.index() as usize, 1.0);
     let solution = reference.solve();
-    let solution = [solution[bus1.index as usize], solution[bus2.index as usize]];
-
-    let u = [
-        node_ac(&mut world, bus1),
-        node_ac(&mut world, bus2),
+    let solution = [
+        solution[bus1.index() as usize],
+        solution[bus2.index() as usize],
     ];
+
+    let u = [node_ac(&mut world, bus1), node_ac(&mut world, bus2)];
     for (index, expected) in solution.iter().enumerate() {
         assert_complex_close(u[index], *expected, 1e-6, "network port voltage");
     }
@@ -227,20 +240,24 @@ fn capacitor_network_follows_its_matrix() {
             y[row][col] = Complex64::new(0.0, omega * c.at(row, col));
         }
     }
-    let mut reference = Phasor::new(3, g.index as usize);
-    reference.voltage_source(bus1.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
+    let mut reference = Phasor::new(3, g.index() as usize);
+    reference.voltage_source(
+        bus1.index() as usize,
+        g.index() as usize,
+        Complex64::new(10.0, 0.0),
+    );
     reference.port_admittance(
         &[
-            (bus1.index as usize, g.index as usize),
-            (bus2.index as usize, g.index as usize),
+            (bus1.index() as usize, g.index() as usize),
+            (bus2.index() as usize, g.index() as usize),
         ],
         &y,
     );
-    reference.resistor(bus2.index as usize, g.index as usize, 10.0);
+    reference.resistor(bus2.index() as usize, g.index() as usize, 10.0);
     let solution = reference.solve();
     assert_complex_close(
         node_ac(&mut world, bus2),
-        solution[bus2.index as usize],
+        solution[bus2.index() as usize],
         1e-5,
         "capacitor-network node voltage",
     );
@@ -266,7 +283,12 @@ fn one_port_rl_matches_the_closed_form_step_response() {
     // the continuous one by half a step; allow for that offset.
     assert_close(branch_dc(&mut world, inductor, 0), expected, 6e-3, "i(tau)");
     world.advance_for(0.045).expect("settle");
-    assert_close(branch_dc(&mut world, inductor, 0), 1.0, 1e-4, "steady current");
+    assert_close(
+        branch_dc(&mut world, inductor, 0),
+        1.0,
+        1e-4,
+        "steady current",
+    );
 }
 
 #[test]
@@ -288,26 +310,30 @@ fn one_port_rl_matches_a_dense_phasor_reference() {
     let mut world = loaded(circuit.netlist, config_at(1e-4, omega));
     world.advance_for(0.1).expect("settle");
 
-    let mut reference = Phasor::new(3, g.index as usize);
-    reference.voltage_source(a.index as usize, g.index as usize, Complex64::new(10.0, 0.0));
-    reference.resistor(a.index as usize, b.index as usize, 10.0);
-    reference.inductor(b.index as usize, g.index as usize, 0.0, l, omega);
+    let mut reference = Phasor::new(3, g.index() as usize);
+    reference.voltage_source(
+        a.index() as usize,
+        g.index() as usize,
+        Complex64::new(10.0, 0.0),
+    );
+    reference.resistor(a.index() as usize, b.index() as usize, 10.0);
+    reference.inductor(b.index() as usize, g.index() as usize, 0.0, l, omega);
     let solution = reference.solve();
     assert_complex_close(
         node_ac(&mut world, b),
-        solution[b.index as usize],
+        solution[b.index() as usize],
         1e-6,
         "inductor voltage",
     );
     assert_complex_close(
         branch_ac(&mut world, inductor, 0),
-        solution[b.index as usize] / Complex64::new(0.0, omega * l),
+        solution[b.index() as usize] / Complex64::new(0.0, omega * l),
         1e-6,
         "inductor current",
     );
     assert_complex_close(
         branch_ac(&mut world, resistor, 0),
-        (Complex64::new(10.0, 0.0) - solution[b.index as usize]) / Complex64::new(10.0, 0.0),
+        (Complex64::new(10.0, 0.0) - solution[b.index() as usize]) / Complex64::new(10.0, 0.0),
         1e-6,
         "resistor current",
     );
@@ -375,25 +401,30 @@ fn two_winding_transformer_steps_the_voltage_up() {
         &[1.0e-4 * n1 * n1 + 1.0e-5, 1.0e-4 * n1 * n2],
         &[1.0e-4 * n1 * n2, 1.0e-4 * n2 * n2 + 1.0e-5],
     ]);
-    let mut reference = Phasor::new(3, g.index as usize);
+    let mut reference = Phasor::new(3, g.index() as usize);
     reference.voltage_source(
-        primary.index as usize,
-        g.index as usize,
+        primary.index() as usize,
+        g.index() as usize,
         Complex64::new(100.0, 0.0),
     );
     reference.mutual(
         &[
-            (primary.index as usize, g.index as usize),
-            (secondary.index as usize, g.index as usize),
+            (primary.index() as usize, g.index() as usize),
+            (secondary.index() as usize, g.index() as usize),
         ],
         &[0.05, 0.05],
         1.0,
         &l0,
         omega,
     );
-    reference.resistor(secondary.index as usize, g.index as usize, 1.0);
+    reference.resistor(secondary.index() as usize, g.index() as usize, 1.0);
     let solution = reference.solve();
-    assert_complex_close(u2, solution[secondary.index as usize], 1e-4, "transformer");
+    assert_complex_close(
+        u2,
+        solution[secondary.index() as usize],
+        1e-4,
+        "transformer",
+    );
 }
 
 /// The declared flux column of a rank-deficient mutual network reads the
@@ -433,10 +464,7 @@ fn mutual_flux_column_reports_the_transformer_state() {
         column(&mut world, transformer, 0),
         column(&mut world, transformer, 1),
     );
-    assert!(
-        flux.abs() > 1.0e-3,
-        "the flux is non-trivial: {flux:?}"
-    );
+    assert!(flux.abs() > 1.0e-3, "the flux is non-trivial: {flux:?}");
     assert_complex_close(flux, expected, 1e-9, "flux equals A i");
     assert_ne!(flux, i1, "the flux must not echo the first group current");
 }
@@ -484,12 +512,7 @@ fn dc_current_in_an_inductor_decays_with_l_over_r() {
     let mut world = loaded(circuit.netlist, config);
     world.advance_for(0.01).expect("one tau");
     let expected = (-1.0f64).exp();
-    assert_close(
-        branch_dc(&mut world, inductor, 0),
-        expected,
-        2e-2,
-        "i(tau)",
-    );
+    assert_close(branch_dc(&mut world, inductor, 0), expected, 2e-2, "i(tau)");
     // The resistor current is equal and opposite.
     assert_close(
         branch_dc(&mut world, resistor, 0),
@@ -665,8 +688,7 @@ fn complex_waveform_is_rejected_on_the_dc_channel() {
 // Generator
 // ---------------------------------------------------------------------------
 
-fn three_phase_generator() -> (CircuitBuilder, ElementId, [NodeId; 3])
-{
+fn three_phase_generator() -> (CircuitBuilder, Id<Element>, [Id<Node>; 3]) {
     let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
     let mut buses = [g; 3];
@@ -974,7 +996,12 @@ fn vsc_inverter_delivers_power_from_dc_to_ac() {
     let source_current = branch_ac(&mut world, grid, 0);
     let ac_source_power = -0.5 * (bus_voltage * source_current.conj()).re;
     // The grid source absorbs what the converter delivers.
-    assert_close(ac_source_power, p, 5e-2, "AC source absorbs the exported power");
+    assert_close(
+        ac_source_power,
+        p,
+        5e-2,
+        "AC source absorbs the exported power",
+    );
     assert_finite(&mut world, "vsc inverter");
 }
 
@@ -1026,7 +1053,12 @@ fn vsc_power_balance_includes_losses() {
     let (p, _q, u_dc, i_dc, _x_i) = vsc_columns(&mut world, vsc);
     let load_power = u_dc * u_dc / 1000.0;
     assert_close(p, load_power + 50.0, 5e-2, "P covers load plus losses");
-    assert_close(p + u_dc * i_dc, 50.0, 5e-2, "absorbed balance equals losses");
+    assert_close(
+        p + u_dc * i_dc,
+        50.0,
+        5e-2,
+        "absorbed balance equals losses",
+    );
     assert_finite(&mut world, "vsc losses");
 }
 
@@ -1141,7 +1173,12 @@ fn lcc_rectifier_regulates_the_dc_current() {
     let source_current = branch_ac(&mut world, grid, 0);
     let s_injected = (bus_voltage * source_current.conj()).scale(0.5);
     assert_close(p_ac, s_injected.re, 5e-2, "rectifier active power from AC");
-    assert_close(q_ac, s_injected.im, 5e-2, "rectifier reactive power from AC");
+    assert_close(
+        q_ac,
+        s_injected.im,
+        5e-2,
+        "rectifier reactive power from AC",
+    );
     assert_close(q_ac, -(u_d * i_d).abs() * alpha.tan(), 5e-6, "Q_ac");
     assert!(q_ac < 0.0, "the rectifier absorbs reactive power: {q_ac}");
     assert_finite(&mut world, "lcc");

@@ -4,7 +4,7 @@
 
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
-- `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>` 与带空闲链的槽位容器 `Slab<T>`（含 `Entry`）。只依赖标准库，平台无关，可编译成wasm
+- `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`。只依赖标准库，平台无关，可编译成wasm
 - `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；实现 `MainHandler` 的组合根是 `Game`，它持有权威 `Workspace<DocumentRuntime>`（打开的文档与激活项）。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界 + 地形元数据 + 标签页状态）加上各自私有的额外数据 `E`——main 侧是 `DocumentRuntime`（权威 `ServerChunkMap`、编译后的 `Circuit` 及二者的绑定），render 侧是 `ClientChunkMap`。工作区可以为空（起始页），可以同时打开多个文档
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（元件与线路定义、标签、地块类型与状态、地形预设、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，无限地图的区块化地形存储（服务端 `ServerChunkMap`：加载票与已加载区块；render 侧 `ClientChunkMap`：按需生成、只保存脏区块、只加载相机附近区块），以及首版内容包：构造注册表（元件/线路定义、地块与地形预设、符号与模型）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。

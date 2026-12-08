@@ -12,9 +12,9 @@
 use std::collections::BTreeMap;
 
 use crate::diag::{Code, Diagnostic, Diagnostics};
-use crate::ids::{ElementId, ElementTerminal, NodeId};
 use crate::model::spec::{param_in_bounds, ElementSpec, MeasureTarget, ParamType, VarRef};
-use crate::model::{Channel, ElementOp, ElementPlan};
+use crate::model::{Channel, Element, ElementOp, ElementPlan, ElementTerminal, Node};
+use ccineud_util::id::Id;
 
 use super::topology::{elements_by_cluster, Topology};
 use super::{Builder, Cluster, ElementCompiled};
@@ -41,7 +41,7 @@ fn group_roles(spec: &ElementSpec) -> Vec<GroupRole> {
 
 fn push_element_error(
     diagnostics: &mut Diagnostics,
-    element: ElementId,
+    element: Id<Element>,
     code: Code,
     message: &str,
 ) {
@@ -60,7 +60,7 @@ impl Builder<'_> {
             let Some(element) = self.netlist.elements.get(index as u32) else {
                 continue;
             };
-            let id = ElementId::new(index as u32);
+            let id = Id::<Element>::new(index as u32);
             let Some(spec) = self.specs[index].as_ref() else {
                 continue;
             };
@@ -82,7 +82,7 @@ impl Builder<'_> {
                 let Some(node) = element.terminals[terminal] else {
                     continue;
                 };
-                let Some(value) = self.netlist.nodes.get(node.index) else {
+                let Some(value) = self.netlist.nodes.get(node.index()) else {
                     self.diags.push(
                         Diagnostic::error(Code::NodeVacant)
                             .with_node(node)
@@ -111,9 +111,9 @@ impl Builder<'_> {
             let Some(node) = self.netlist.nodes.get(index as u32) else {
                 continue;
             };
-            let node_id = NodeId::new(index as u32);
+            let node_id = Id::<Node>::new(index as u32);
             for terminal in node.terminals.iter() {
-                let Some(element) = self.netlist.elements.get(terminal.element_id.index) else {
+                let Some(element) = self.netlist.elements.get(terminal.element_id.index()) else {
                     self.diags.push(
                         Diagnostic::error(Code::ElementVacant)
                             .with_node(node_id)
@@ -139,7 +139,7 @@ impl Builder<'_> {
     pub(crate) fn check_plans(&mut self) {
         let element_count = self.netlist.elements.capacity();
         for index in 0..element_count {
-            let id = ElementId::new(index as u32);
+            let id = Id::<Element>::new(index as u32);
             let Some(spec) = self.specs[index].as_ref() else {
                 continue;
             };
@@ -208,7 +208,7 @@ impl Builder<'_> {
     }
 }
 
-fn check_declaration_shape(diagnostics: &mut Diagnostics, id: ElementId, spec: &ElementSpec) {
+fn check_declaration_shape(diagnostics: &mut Diagnostics, id: Id<Element>, spec: &ElementSpec) {
     if spec.overflow {
         push_element_error(
             diagnostics,
@@ -235,7 +235,7 @@ fn check_declaration_shape(diagnostics: &mut Diagnostics, id: ElementId, spec: &
 /// composite (for example a source waveform).
 fn check_parameter_metadata(
     diagnostics: &mut Diagnostics,
-    id: ElementId,
+    id: Id<Element>,
     spec: &ElementSpec,
     element: &crate::model::Element,
 ) {
@@ -267,7 +267,7 @@ fn check_parameter_metadata(
     }
 }
 
-fn check_measure_declarations(diagnostics: &mut Diagnostics, id: ElementId, spec: &ElementSpec) {
+fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, spec: &ElementSpec) {
     let terminal_count = spec.terminals.len() as u32;
     if !spec.measures.is_empty() && spec.unknowns.is_empty() {
         push_element_error(
@@ -329,7 +329,7 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: ElementId, spec
 
 fn check_plan_terms(
     diagnostics: &mut Diagnostics,
-    id: ElementId,
+    id: Id<Element>,
     spec: &ElementSpec,
     plan: &ElementPlan,
     roles: &[GroupRole],
@@ -378,7 +378,7 @@ fn check_plan_terms(
 
 fn check_term(
     diagnostics: &mut Diagnostics,
-    id: ElementId,
+    id: Id<Element>,
     plan: &ElementPlan,
     term: &crate::model::spec::PlanTerm,
     terminals: u32,
@@ -417,7 +417,7 @@ fn check_term(
 
 fn check_source_columns(
     diagnostics: &mut Diagnostics,
-    id: ElementId,
+    id: Id<Element>,
     plan: &ElementPlan,
     channel: Channel,
 ) {
@@ -453,7 +453,7 @@ fn check_source_columns(
 
 fn check_extra_coverage(
     diagnostics: &mut Diagnostics,
-    id: ElementId,
+    id: Id<Element>,
     spec: &ElementSpec,
     plan: &ElementPlan,
 ) {
@@ -498,7 +498,7 @@ fn check_measure_targets(
     measures: &[super::MeasureMeta],
 ) {
     for meta in measures {
-        let Some(compiled) = elements[meta.element.index as usize].as_ref() else {
+        let Some(compiled) = elements[meta.element.index() as usize].as_ref() else {
             continue;
         };
         let Some(cluster) = compiled.cluster else {
@@ -556,7 +556,7 @@ fn check_potential_connectivity(
     topology: &Topology,
     plans: &[Option<[ElementPlan; 2]>],
     clusters: &[Cluster],
-    cluster_elements: &[Vec<ElementId>],
+    cluster_elements: &[Vec<Id<Element>>],
 ) {
     let mut union = Dsu::new(topology.nodes.len());
     for (cluster, elements) in cluster_elements.iter().enumerate() {
@@ -564,7 +564,7 @@ fn check_potential_connectivity(
             continue;
         }
         for element in elements {
-            let Some(plan) = chosen_plan(plans, clusters, element.index as usize, cluster as u32)
+            let Some(plan) = chosen_plan(plans, clusters, element.index() as usize, cluster as u32)
             else {
                 continue;
             };
@@ -585,7 +585,7 @@ fn check_potential_connectivity(
         for &island in &clusters[cluster].islands {
             let info = &topology.islands[island as usize];
             let root = union.find(info.reference);
-            let disconnected: Vec<NodeId> = info
+            let disconnected: Vec<Id<Node>> = info
                 .nodes
                 .iter()
                 .filter(|node| union.find(**node) != root)
@@ -612,7 +612,7 @@ fn check_voltage_loops(
     topology: &Topology,
     plans: &[Option<[ElementPlan; 2]>],
     clusters: &[Cluster],
-    cluster_elements: &[Vec<ElementId>],
+    cluster_elements: &[Vec<Id<Element>>],
 ) {
     for (cluster, elements) in cluster_elements.iter().enumerate() {
         if clusters[cluster].blocks.iter().all(|block| block.is_none()) {
@@ -620,7 +620,7 @@ fn check_voltage_loops(
         }
         let mut union = Dsu::new(topology.nodes.len());
         for element in elements {
-            let Some(plan) = chosen_plan(plans, clusters, element.index as usize, cluster as u32)
+            let Some(plan) = chosen_plan(plans, clusters, element.index() as usize, cluster as u32)
             else {
                 continue;
             };
@@ -644,7 +644,7 @@ fn check_voltage_loops(
             }
         }
         for element in elements {
-            let Some(plan) = chosen_plan(plans, clusters, element.index as usize, cluster as u32)
+            let Some(plan) = chosen_plan(plans, clusters, element.index() as usize, cluster as u32)
             else {
                 continue;
             };
@@ -669,7 +669,7 @@ fn check_voltage_loops(
     }
 }
 
-fn edge_node(topology: &Topology, element: ElementId, var: VarRef) -> Option<u32> {
+fn edge_node(topology: &Topology, element: Id<Element>, var: VarRef) -> Option<u32> {
     match var {
         VarRef::TerminalVoltage(terminal) => topology.node_of_terminal(element, terminal),
         _ => None,

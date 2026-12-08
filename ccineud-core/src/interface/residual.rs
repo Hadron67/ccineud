@@ -52,7 +52,7 @@ impl InterfaceWorkspace {
             {
                 self.rhs[row_start + local] = self.f.get(slot as usize).copied().unwrap_or(0.0);
             }
-            let Some(work) = self.works[element_id.index as usize].as_ref() else {
+            let Some(work) = self.works[element_id.index() as usize].as_ref() else {
                 continue;
             };
             for i in 0..rows {
@@ -76,7 +76,7 @@ impl InterfaceWorkspace {
                 if sources == 0 || columns == 0 {
                     continue;
                 }
-                let Some(other_work) = self.works[other_id.index as usize].as_ref() else {
+                let Some(other_work) = self.works[other_id.index() as usize].as_ref() else {
                     continue;
                 };
                 debug_assert_eq!(work.dfdy.rows as usize, rows);

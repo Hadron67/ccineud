@@ -1,13 +1,14 @@
 //! The editable netlist: nodes, elements and their two-way index.
 //!
 //! `Netlist` is pure data: nodes and elements live in slabs, terminals are
-//! `Option<NodeId>` (an unconnected terminal is instantiated as a private node
+//! `Option<Id<Node>>` (an unconnected terminal is instantiated as a private node
 //! at compile time). Every edit method only checks its own local preconditions;
 //! structural checks and recompilation are deferred to `finish_edits` on the
 //! `Circuit`.
 
 use crate::diag::Code;
-use crate::ids::{ElementId, ElementTerminal, NodeId, Set};
+use ccineud_util::id::Id;
+use ccineud_util::set::Set;
 use ccineud_util::slab::Slab;
 
 use super::element::{ElementData, ElementOp};
@@ -37,7 +38,7 @@ impl Default for Node {
 pub struct Element {
     /// Node of each terminal; `None` means "not connected yet" and is only
     /// legal between edits (the compiler instantiates a private node).
-    pub terminals: Vec<Option<NodeId>>,
+    pub terminals: Vec<Option<Id<Node>>>,
     /// Element parameters.
     pub data: ElementData,
 }
@@ -49,23 +50,46 @@ impl Element {
     }
 }
 
+/// A terminal of an element: the pair `(element, terminal index)`.
+///
+/// `terminal_id` is the index into `Element::terminals`; it is the identity of
+/// the terminal inside its element.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ElementTerminal {
+    /// Element the terminal belongs to.
+    pub element_id: Id<Element>,
+    /// Terminal index inside the element.
+    pub terminal_id: u32,
+}
+
+impl ElementTerminal {
+    /// Builds a terminal reference.
+    #[inline]
+    pub const fn new(element_id: Id<Element>, terminal_id: u32) -> Self {
+        ElementTerminal {
+            element_id,
+            terminal_id,
+        }
+    }
+}
+
 /// Handle remapping returned by [`Netlist::compact`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Remap {
     /// Old node index -> new handle; `None` for a vacant slot.
-    pub nodes: Vec<Option<NodeId>>,
+    pub nodes: Vec<Option<Id<Node>>>,
     /// Old element index -> new handle; `None` for a vacant slot.
-    pub elements: Vec<Option<ElementId>>,
+    pub elements: Vec<Option<Id<Element>>>,
 }
 
 impl Remap {
     /// Remapped node handle of an old index.
-    pub fn node(&self, old_index: u32) -> Option<NodeId> {
+    pub fn node(&self, old_index: u32) -> Option<Id<Node>> {
         self.nodes.get(old_index as usize).copied().flatten()
     }
 
     /// Remapped element handle of an old index.
-    pub fn element(&self, old_index: u32) -> Option<ElementId> {
+    pub fn element(&self, old_index: u32) -> Option<Id<Element>> {
         self.elements.get(old_index as usize).copied().flatten()
     }
 }
@@ -133,8 +157,8 @@ impl Netlist {
     }
 
     /// Adds a node with no terminals and no reference preference.
-    pub fn add_node(&mut self) -> NodeId {
-        NodeId::new(self.nodes.insert(Node::default()))
+    pub fn add_node(&mut self) -> Id<Node> {
+        Id::<Node>::new(self.nodes.insert(Node::default()))
     }
 
     /// Adds an element; the terminal table comes from the element's own
@@ -142,41 +166,41 @@ impl Netlist {
     ///
     /// Parameter ranges and terminal connections are *not* checked here; they
     /// are reported by the structural check at commit time.
-    pub fn add_element(&mut self, data: ElementData) -> ElementId {
+    pub fn add_element(&mut self, data: ElementData) -> Id<Element> {
         let mut spec = ElementSpec::new();
         data.fill_element_spec(&mut spec);
         let terminals = vec![None; spec.terminals.len()];
         let index = self.elements.insert(Element { terminals, data });
-        ElementId::new(index)
+        Id::<Element>::new(index)
     }
 
     /// Removes a node. It must carry no terminal.
-    pub fn remove_node(&mut self, node: NodeId) -> Result<(), ModelError> {
-        match self.nodes.get(node.index) {
+    pub fn remove_node(&mut self, node: Id<Node>) -> Result<(), ModelError> {
+        match self.nodes.get(node.index()) {
             None => return Err(ModelError::NodeVacant),
             Some(value) if !value.terminals.is_empty() => return Err(ModelError::NodeNotEmpty),
             Some(_) => {}
         }
-        self.nodes.remove(node.index);
+        self.nodes.remove(node.index());
         Ok(())
     }
 
     /// Removes an element and its reverse indices.
-    pub fn remove_element(&mut self, element: ElementId) -> Result<(), ModelError> {
-        let terminals = match self.elements.get(element.index) {
+    pub fn remove_element(&mut self, element: Id<Element>) -> Result<(), ModelError> {
+        let terminals = match self.elements.get(element.index()) {
             None => return Err(ModelError::ElementVacant),
             Some(value) => value.terminals.clone(),
         };
         for (terminal, slot) in terminals.iter().enumerate() {
             if let Some(node) = slot {
-                if let Some(value) = self.nodes.get_mut(node.index) {
+                if let Some(value) = self.nodes.get_mut(node.index()) {
                     value
                         .terminals
                         .remove(&ElementTerminal::new(element, terminal as u32));
                 }
             }
         }
-        self.elements.remove(element.index);
+        self.elements.remove(element.index());
         Ok(())
     }
 
@@ -186,10 +210,10 @@ impl Netlist {
     /// re-adding the element (the architecture document's rule).
     pub fn replace_element_data(
         &mut self,
-        element: ElementId,
+        element: Id<Element>,
         data: ElementData,
     ) -> Result<(), ModelError> {
-        let old_count = match self.elements.get(element.index) {
+        let old_count = match self.elements.get(element.index()) {
             None => return Err(ModelError::ElementVacant),
             Some(value) => value.terminals.len(),
         };
@@ -198,7 +222,7 @@ impl Netlist {
             return Err(ModelError::TerminalCountChanged);
         }
         self.elements
-            .get_mut(element.index)
+            .get_mut(element.index())
             .expect("checked above")
             .data = data;
         Ok(())
@@ -207,12 +231,12 @@ impl Netlist {
     /// Sets the reference-point preference; returns whether it changed.
     pub fn set_preferred_reference(
         &mut self,
-        node: NodeId,
+        node: Id<Node>,
         preferred: bool,
     ) -> Result<bool, ModelError> {
         let value = self
             .nodes
-            .get_mut(node.index)
+            .get_mut(node.index())
             .ok_or(ModelError::NodeVacant)?;
         if value.is_prefered_reference == preferred {
             return Ok(false);
@@ -222,9 +246,9 @@ impl Netlist {
     }
 
     /// Whether a node carries the reference preference.
-    pub fn is_preferred_reference(&self, node: NodeId) -> bool {
+    pub fn is_preferred_reference(&self, node: Id<Node>) -> bool {
         self.nodes
-            .get(node.index)
+            .get(node.index())
             .map(|value| value.is_prefered_reference)
             .unwrap_or(false)
     }
@@ -232,16 +256,16 @@ impl Netlist {
     /// Connects a terminal to a node; the terminal must currently be free.
     pub fn connect(
         &mut self,
-        element: ElementId,
+        element: Id<Element>,
         terminal: u32,
-        node: NodeId,
+        node: Id<Node>,
     ) -> Result<(), ModelError> {
-        if self.nodes.get(node.index).is_none() {
+        if self.nodes.get(node.index()).is_none() {
             return Err(ModelError::NodeVacant);
         }
         let value = self
             .elements
-            .get_mut(element.index)
+            .get_mut(element.index())
             .ok_or(ModelError::ElementVacant)?;
         let slot = value
             .terminals
@@ -252,7 +276,7 @@ impl Netlist {
         }
         *slot = Some(node);
         self.nodes
-            .get_mut(node.index)
+            .get_mut(node.index())
             .expect("node existence checked above")
             .terminals
             .insert(ElementTerminal::new(element, terminal));
@@ -262,13 +286,13 @@ impl Netlist {
     /// Disconnects a terminal that is connected to `node`.
     pub fn disconnect(
         &mut self,
-        element: ElementId,
+        element: Id<Element>,
         terminal: u32,
-        node: NodeId,
+        node: Id<Node>,
     ) -> Result<(), ModelError> {
         let value = self
             .elements
-            .get_mut(element.index)
+            .get_mut(element.index())
             .ok_or(ModelError::ElementVacant)?;
         let slot = value
             .terminals
@@ -278,7 +302,7 @@ impl Netlist {
             return Err(ModelError::TerminalNotConnected);
         }
         *slot = None;
-        if let Some(value) = self.nodes.get_mut(node.index) {
+        if let Some(value) = self.nodes.get_mut(node.index()) {
             value
                 .terminals
                 .remove(&ElementTerminal::new(element, terminal));
@@ -287,16 +311,16 @@ impl Netlist {
     }
 
     /// Node attached to one terminal, if any.
-    pub fn terminal_node(&self, element: ElementId, terminal: u32) -> Option<NodeId> {
+    pub fn terminal_node(&self, element: Id<Element>, terminal: u32) -> Option<Id<Node>> {
         self.elements
-            .get(element.index)
+            .get(element.index())
             .and_then(|value| value.terminals.get(terminal as usize).copied().flatten())
     }
 
     /// Terminal count of an element, if the handle is alive.
-    pub fn terminal_count(&self, element: ElementId) -> Option<u32> {
+    pub fn terminal_count(&self, element: Id<Element>) -> Option<u32> {
         self.elements
-            .get(element.index)
+            .get(element.index())
             .map(|value| value.terminals.len() as u32)
     }
 
@@ -309,25 +333,26 @@ impl Netlist {
         let node_map_raw = self.nodes.compact();
         let element_map_raw = self.elements.compact();
 
-        let node_map: Vec<Option<NodeId>> = node_map_raw
+        let node_map: Vec<Option<Id<Node>>> = node_map_raw
             .iter()
-            .map(|entry| entry.map(NodeId::new))
+            .map(|entry| entry.map(Id::<Node>::new))
             .collect();
-        let element_map: Vec<Option<ElementId>> = element_map_raw
+        let element_map: Vec<Option<Id<Element>>> = element_map_raw
             .iter()
-            .map(|entry| entry.map(ElementId::new))
+            .map(|entry| entry.map(Id::<Element>::new))
             .collect();
 
         for (_, element) in self.elements.iter_mut() {
             for node in element.terminals.iter_mut().flatten() {
-                *node = node_map[node.index as usize].expect("terminal points at an occupied node");
+                *node =
+                    node_map[node.index() as usize].expect("terminal points at an occupied node");
             }
         }
 
         for (_, node) in self.nodes.iter_mut() {
             let mut rebuilt = Set::new();
             for terminal in node.terminals.iter() {
-                let element = element_map[terminal.element_id.index as usize]
+                let element = element_map[terminal.element_id.index() as usize]
                     .expect("reverse index points at an occupied element");
                 rebuilt.insert(ElementTerminal::new(element, terminal.terminal_id));
             }
@@ -343,10 +368,11 @@ impl Netlist {
 
 #[cfg(test)]
 mod tests {
-    use super::{ElementId, ElementTerminal, ModelError, Netlist, NodeId};
+    use super::{Element, ElementTerminal, ModelError, Netlist, Node};
     use crate::model::ElementData;
+    use ccineud_util::id::Id;
 
-    fn netlist_with_resistor() -> (Netlist, NodeId, NodeId, ElementId) {
+    fn netlist_with_resistor() -> (Netlist, Id<Node>, Id<Node>, Id<Element>) {
         let mut netlist = Netlist::new();
         let a = netlist.add_node();
         let b = netlist.add_node();
@@ -360,7 +386,7 @@ mod tests {
     fn add_connect_disconnect_keeps_indices_consistent() {
         let (mut netlist, a, b, element) = netlist_with_resistor();
         assert_eq!(
-            netlist.nodes.get(a.index).unwrap().terminals.as_slice(),
+            netlist.nodes.get(a.index()).unwrap().terminals.as_slice(),
             &[ElementTerminal::new(element, 0)]
         );
         assert_eq!(netlist.terminal_node(element, 1), Some(b));
@@ -374,7 +400,7 @@ mod tests {
         );
         netlist.disconnect(element, 1, b).unwrap();
         assert_eq!(netlist.terminal_node(element, 1), None);
-        assert!(netlist.nodes.get(b.index).unwrap().terminals.is_empty());
+        assert!(netlist.nodes.get(b.index()).unwrap().terminals.is_empty());
         assert_eq!(
             netlist.connect(element, 5, a),
             Err(ModelError::TerminalOutOfRange)
@@ -423,7 +449,7 @@ mod tests {
         let remap = netlist.compact();
         assert_eq!(remap.nodes.len(), 2);
         assert_eq!(remap.nodes[0], None);
-        assert_eq!(remap.nodes[1], Some(NodeId::new(0)));
+        assert_eq!(remap.nodes[1], Some(Id::<Node>::new(0)));
         assert_eq!(remap.elements, vec![None]);
         assert_eq!(netlist.nodes.len(), 1);
         assert!(netlist.nodes.get(0).is_some());

@@ -5,20 +5,20 @@
 //! rebuild scope, state carry-over and the no-panic guarantee for odd but legal
 //! netlists.
 
-use super::{Config, Diagnostics, DirtyLevel, Circuit};
+use super::{Circuit, Config, Diagnostics, DirtyLevel};
 use crate::compile::compile;
 use crate::config::InitialPlan;
 use crate::diag::Code;
-use crate::ids::{ElementId, NodeId};
 use crate::linalg::Mat;
 use crate::model::{
-    Channel, ElementData, ElementOp, Generator, Lcc, Netlist, PlanCtx, Vsc, Waveform,
+    Channel, Element, ElementData, ElementOp, Generator, Lcc, Netlist, Node, PlanCtx, Vsc, Waveform,
 };
+use ccineud_util::id::Id;
 
 /// Nominal 50 Hz line frequency in rad/s.
 const OMEGA_50: f64 = std::f64::consts::TAU * 50.0;
 
-fn reference(netlist: &mut Netlist) -> NodeId {
+fn reference(netlist: &mut Netlist) -> Id<Node> {
     let node = netlist.add_node();
     netlist.set_preferred_reference(node, true).unwrap();
     node
@@ -35,7 +35,7 @@ fn test_config() -> Config {
     }
 }
 
-fn generator_circuit(omega: f64) -> (Netlist, ElementId) {
+fn generator_circuit(omega: f64) -> (Netlist, Id<Element>) {
     let mut netlist = Netlist::new();
     let g = reference(&mut netlist);
     let bus = netlist.add_node();
@@ -45,14 +45,14 @@ fn generator_circuit(omega: f64) -> (Netlist, ElementId) {
     netlist.connect(generator, 0, bus).unwrap();
     netlist.connect(generator, 1, g).unwrap();
     netlist.add_element(ElementData::resistor(10.0));
-    let load = ElementId::new(1);
+    let load = Id::<Element>::new(1);
     netlist.connect(load, 0, bus).unwrap();
     netlist.connect(load, 1, g).unwrap();
     // A capacitor makes the AC `K` depend on `omega`, so a frequency update
     // must change it.
     netlist.add_element(ElementData::capacitor(1.0e-3));
-    netlist.connect(ElementId::new(2), 0, bus).unwrap();
-    netlist.connect(ElementId::new(2), 1, g).unwrap();
+    netlist.connect(Id::<Element>::new(2), 0, bus).unwrap();
+    netlist.connect(Id::<Element>::new(2), 1, g).unwrap();
     (netlist, generator)
 }
 
@@ -380,8 +380,8 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     netlist.connect(generator, 0, bus1).unwrap();
     netlist.connect(generator, 1, g1).unwrap();
     netlist.add_element(ElementData::resistor(10.0));
-    netlist.connect(ElementId::new(1), 0, bus1).unwrap();
-    netlist.connect(ElementId::new(1), 1, g1).unwrap();
+    netlist.connect(Id::<Element>::new(1), 0, bus1).unwrap();
+    netlist.connect(Id::<Element>::new(1), 1, g1).unwrap();
     // Island B: an ideal (rank deficient) transformer, so it owns an extra
     // unknown for its flux state.
     let g2 = netlist.add_node();
@@ -404,8 +404,10 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     netlist.connect(source, 0, primary).unwrap();
     netlist.connect(source, 1, g2).unwrap();
     netlist.add_element(ElementData::resistor(2.0));
-    netlist.connect(ElementId::new(4), 0, secondary).unwrap();
-    netlist.connect(ElementId::new(4), 1, g2).unwrap();
+    netlist
+        .connect(Id::<Element>::new(4), 0, secondary)
+        .unwrap();
+    netlist.connect(Id::<Element>::new(4), 1, g2).unwrap();
 
     let mut config = test_config();
     config.omega_ref = omega;
@@ -424,7 +426,7 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     world.advance_for(0.01).expect("advance");
 
     let extra_before = {
-        let range = world.compiled.layout.elements[transformer.index as usize]
+        let range = world.compiled.layout.elements[transformer.index() as usize]
             .as_ref()
             .unwrap()
             .extra[Channel::Ac.index()]
@@ -447,7 +449,7 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
 
     assert_eq!(world.state.u, u_before, "interface unknowns moved");
     let extra_after = {
-        let range = world.compiled.layout.elements[transformer.index as usize]
+        let range = world.compiled.layout.elements[transformer.index() as usize]
             .as_ref()
             .unwrap()
             .extra[Channel::Ac.index()]
@@ -962,8 +964,8 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
     netlist.connect(source, 0, a).unwrap();
     netlist.connect(source, 1, g).unwrap();
     netlist.add_element(ElementData::resistor(1.0));
-    netlist.connect(ElementId::new(1), 0, a).unwrap();
-    netlist.connect(ElementId::new(1), 1, g).unwrap();
+    netlist.connect(Id::<Element>::new(1), 0, a).unwrap();
+    netlist.connect(Id::<Element>::new(1), 1, g).unwrap();
 
     let mut world = Circuit::new(test_config());
     world.load(netlist).expect("loads");
@@ -975,7 +977,7 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
     );
     world.advance_for(1e-3).expect("step");
 
-    let slot = world.compiled_ref().layout.nodes[a.index as usize]
+    let slot = world.compiled_ref().layout.nodes[a.index() as usize]
         .expect("node")
         .voltage[crate::model::Channel::Dc.index()]
     .expect("node voltage slot") as usize;

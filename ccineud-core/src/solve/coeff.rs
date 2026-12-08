@@ -8,10 +8,10 @@
 use crate::compile::{Compiled, Position};
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
-use crate::ids::ElementId;
 use crate::linalg::SparseMatrix;
-use crate::model::{Channel, Coefficients, ElementOp, Netlist, StampCtx};
+use crate::model::{Channel, Coefficients, Element, ElementOp, Netlist, StampCtx};
 use crate::scheme::Scheme;
+use ccineud_util::id::Id;
 
 use super::{ClusterNumeric, Numeric};
 
@@ -97,7 +97,7 @@ pub(crate) fn fill_all_coefficients(
             if !both[channel.index()].is_finite() {
                 diagnostics.push(
                     Diagnostic::error(Code::NonFiniteValue)
-                        .with_element(ElementId::new(index as u32))
+                        .with_element(Id::<Element>::new(index as u32))
                         .with_message("element coefficients are not finite"),
                 );
             }

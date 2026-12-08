@@ -17,7 +17,8 @@ use crate::compile::Compiled;
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::linalg::{DenseLu, Mat};
-use crate::model::{Channel, ElementOp, Netlist, Work};
+use crate::model::{Channel, Element, ElementOp, Netlist, Work};
+use ccineud_util::id::Id;
 
 /// Preallocated evaluation buffers of the interface.
 ///
@@ -25,7 +26,7 @@ use crate::model::{Channel, ElementOp, Netlist, Work};
 /// Created once per compiled product; never allocates on the step path.
 #[derive(Debug)]
 pub struct InterfaceWorkspace {
-    /// Per-element scratch, indexed by `ElementId` slot.
+    /// Per-element scratch, indexed by `Id<Element>` slot.
     pub works: Vec<Option<Work>>,
     pub(crate) f: Vec<f64>,
     pub(crate) jacobian: Mat,
@@ -228,7 +229,7 @@ pub fn evaluate_outputs(
                 }
             }
         }
-        let element_id = crate::ids::ElementId::new(index as u32);
+        let element_id = Id::<Element>::new(index as u32);
         let u_range = slots.u.start as usize..slots.u.end as usize;
         let y_range = slots.y.start as usize..slots.y.end as usize;
         let ctx = crate::model::OutputCtx {
@@ -278,10 +279,11 @@ mod tests {
     use crate::linalg::Mat;
     use crate::model::ctx::{ResidualCtx, SourceCtx};
     use crate::model::{
-        ElementData, ElementOp, ElementSpec, Generator, Lcc, Netlist, Vsc, Waveform,
+        ElementData, ElementOp, ElementSpec, Generator, Lcc, Netlist, Node, Vsc, Waveform,
     };
     use crate::scheme::Scheme;
     use crate::solve::{BuildCtx, Numeric};
+    use ccineud_util::id::Id;
 
     fn spec_of(data: &ElementData) -> ElementSpec {
         let mut spec = ElementSpec::new();
@@ -510,7 +512,7 @@ mod tests {
         finite_difference(&data, &spec, &u, &u_prev, &y, &y_prev);
     }
 
-    fn reference_node(netlist: &mut Netlist) -> crate::ids::NodeId {
+    fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
         netlist.set_preferred_reference(node, true).unwrap();
         node

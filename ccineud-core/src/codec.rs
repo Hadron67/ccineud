@@ -13,16 +13,17 @@
 use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};
 use crate::diag::{Code, Diagnostic, Severity};
 use crate::field::Complex64;
-use crate::ids::{ElementId, ElementTerminal, NodeId, Set};
-use ccineud_util::slab::{Entry, Slab};
 use crate::linalg::Mat;
 use crate::model::{
-    Channel, Element, ElementData, Generator, Lcc, MutualNetwork, Netlist, Node, SourceForm, Vsc,
-    Waveform,
+    Channel, Element, ElementData, ElementTerminal, Generator, Lcc, MutualNetwork, Netlist, Node,
+    SourceForm, Vsc, Waveform,
 };
 use crate::run::State;
 use crate::scheme::Scheme;
+use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_util::set::Set;
+use ccineud_util::slab::{Entry, Slab};
 
 impl<E> From<CodecError<E>> for Code {
     fn from(error: CodecError<E>) -> Code {
@@ -87,8 +88,8 @@ impl Decode for Diagnostic {
         Ok(Diagnostic {
             severity: Severity::decode(source)?,
             code: Code::decode(source)?,
-            nodes: Vec::<NodeId>::decode(source)?,
-            elements: Vec::<ElementId>::decode(source)?,
+            nodes: Vec::<Id<Node>>::decode(source)?,
+            elements: Vec::<Id<Element>>::decode(source)?,
             message: String::decode(source)?,
         })
     }
@@ -140,32 +141,8 @@ impl Decode for HMode {
 }
 
 // ---------------------------------------------------------------------------
-// Handles
+// Terminals
 // ---------------------------------------------------------------------------
-
-impl Encode for NodeId {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.index.encode(sink)
-    }
-}
-
-impl Decode for NodeId {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(NodeId::new(u32::decode(source)?))
-    }
-}
-
-impl Encode for ElementId {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.index.encode(sink)
-    }
-}
-
-impl Decode for ElementId {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ElementId::new(u32::decode(source)?))
-    }
-}
 
 impl Encode for ElementTerminal {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
@@ -177,26 +154,9 @@ impl Encode for ElementTerminal {
 impl Decode for ElementTerminal {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(ElementTerminal::new(
-            ElementId::decode(source)?,
+            Id::<Element>::decode(source)?,
             u32::decode(source)?,
         ))
-    }
-}
-
-impl<T: Encode + Ord> Encode for Set<T> {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.as_slice().encode(sink)
-    }
-}
-
-impl<T: Decode + Ord> Decode for Set<T> {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let items = Vec::<T>::decode(source)?;
-        let mut set = Set::new();
-        for item in items {
-            set.insert(item);
-        }
-        Ok(set)
     }
 }
 
@@ -222,8 +182,8 @@ impl Encode for InitTarget {
 impl Decode for InitTarget {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         match u8::decode(source)? {
-            0 => Ok(InitTarget::Node(NodeId::decode(source)?)),
-            1 => Ok(InitTarget::Element(ElementId::decode(source)?)),
+            0 => Ok(InitTarget::Node(Id::<Node>::decode(source)?)),
+            1 => Ok(InitTarget::Element(Id::<Element>::decode(source)?)),
             _ => Err(CodecError::Malformed),
         }
     }
@@ -700,7 +660,7 @@ impl Encode for Element {
 impl Decode for Element {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(Element {
-            terminals: Vec::<Option<NodeId>>::decode(source)?,
+            terminals: Vec::<Option<Id<Node>>>::decode(source)?,
             data: ElementData::decode(source)?,
         })
     }
@@ -822,10 +782,11 @@ impl Decode for State {
 #[cfg(test)]
 mod tests {
     use super::{
-        Channel, Code, Complex64, Config, Diagnostic, ElementData, ElementId, Generator, HMode,
-        InitTarget, InitialPlan, InitialValue, Lcc, Mat, Netlist, NodeId, Scheme, Segment, State,
-        Vsc, Waveform,
+        Channel, Code, Complex64, Config, Diagnostic, ElementData, Generator, HMode, InitTarget,
+        InitialPlan, InitialValue, Lcc, Mat, Netlist, Scheme, Segment, State, Vsc, Waveform,
     };
+    use crate::model::{Element, Node};
+    use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode, Error as IoError};
 
     fn sample_config() -> Config {
@@ -843,14 +804,14 @@ mod tests {
                 values: vec![
                     InitialValue {
                         channel: Some(Channel::Dc),
-                        target: InitTarget::Node(NodeId::new(2)),
+                        target: InitTarget::Node(Id::<Node>::new(2)),
                         segment: Segment::NodeVoltage,
                         index: 0,
                         value: 1.0,
                     },
                     InitialValue {
                         channel: None,
-                        target: InitTarget::Element(ElementId::new(1)),
+                        target: InitTarget::Element(Id::<Element>::new(1)),
                         segment: Segment::InterfaceUnknown,
                         index: 1,
                         value: 2.0,
@@ -1042,8 +1003,8 @@ mod tests {
     #[test]
     fn diagnostics_round_trip() {
         let diagnostic = Diagnostic::error(Code::ParamOutOfRange)
-            .with_node(NodeId::new(1))
-            .with_element(ElementId::new(2))
+            .with_node(Id::<Node>::new(1))
+            .with_element(Id::<Element>::new(2))
             .with_message("bad");
         let bytes = diagnostic.to_bytes().unwrap();
         assert_eq!(Diagnostic::from_bytes(&bytes).unwrap(), diagnostic);

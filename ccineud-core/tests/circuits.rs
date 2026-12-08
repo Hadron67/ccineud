@@ -35,17 +35,14 @@ fn single_phase_transformer_line_chain_matches_a_phasor_reference() {
     circuit.resistor(0.5, internal, mid);
     circuit.inductor(0.0, 0.01, mid, bus1);
     // Step-up transformer (10:1).
-    let step_up = circuit.transformer(
-        1.0, 10.0, 1.0e-2, 1.0e-5, 0.01, 0.01, (bus1, g), (bus2, g),
-    );
+    let step_up = circuit.transformer(1.0, 10.0, 1.0e-2, 1.0e-5, 0.01, 0.01, (bus1, g), (bus2, g));
     // Pi line: series RL plus shunt capacitors.
     let line = circuit.inductor(1.0, 0.02, bus2, bus3);
     circuit.capacitor(1.0e-6, bus2, g);
     circuit.capacitor(1.0e-6, bus3, g);
     // Step-down transformer (10:1).
-    let step_down = circuit.transformer(
-        10.0, 1.0, 1.0e-2, 1.0e-5, 0.01, 0.01, (bus3, g), (bus4, g),
-    );
+    let step_down =
+        circuit.transformer(10.0, 1.0, 1.0e-2, 1.0e-5, 0.01, 0.01, (bus3, g), (bus4, g));
     let load = circuit.resistor(10.0, bus4, g);
 
     let mut config = config_at(2e-4, omega);
@@ -80,34 +77,46 @@ fn single_phase_transformer_line_chain_matches_a_phasor_reference() {
         &[1.0e-2 * 100.0 + 1.0e-5, 1.0e-2 * 10.0],
         &[1.0e-2 * 10.0, 1.0e-2 + 1.0e-5],
     ]);
-    let mut reference = Phasor::new(7, g.index as usize);
-    reference.voltage_source(internal.index as usize, g.index as usize, emf);
-    reference.resistor(internal.index as usize, mid.index as usize, 0.5);
-    reference.inductor(mid.index as usize, bus1.index as usize, 0.0, 0.01, omega);
+    let mut reference = Phasor::new(7, g.index() as usize);
+    reference.voltage_source(internal.index() as usize, g.index() as usize, emf);
+    reference.resistor(internal.index() as usize, mid.index() as usize, 0.5);
+    reference.inductor(
+        mid.index() as usize,
+        bus1.index() as usize,
+        0.0,
+        0.01,
+        omega,
+    );
     reference.mutual(
         &[
-            (bus1.index as usize, g.index as usize),
-            (bus2.index as usize, g.index as usize),
+            (bus1.index() as usize, g.index() as usize),
+            (bus2.index() as usize, g.index() as usize),
         ],
         &[0.01, 0.01],
         1.0,
         &l0_up,
         omega,
     );
-    reference.inductor(bus2.index as usize, bus3.index as usize, 1.0, 0.02, omega);
-    reference.capacitor(bus2.index as usize, g.index as usize, 1.0e-6, omega);
-    reference.capacitor(bus3.index as usize, g.index as usize, 1.0e-6, omega);
+    reference.inductor(
+        bus2.index() as usize,
+        bus3.index() as usize,
+        1.0,
+        0.02,
+        omega,
+    );
+    reference.capacitor(bus2.index() as usize, g.index() as usize, 1.0e-6, omega);
+    reference.capacitor(bus3.index() as usize, g.index() as usize, 1.0e-6, omega);
     reference.mutual(
         &[
-            (bus3.index as usize, g.index as usize),
-            (bus4.index as usize, g.index as usize),
+            (bus3.index() as usize, g.index() as usize),
+            (bus4.index() as usize, g.index() as usize),
         ],
         &[0.01, 0.01],
         1.0,
         &l0_down,
         omega,
     );
-    reference.resistor(bus4.index as usize, g.index as usize, 10.0);
+    reference.resistor(bus4.index() as usize, g.index() as usize, 10.0);
     let solution = reference.solve();
 
     for (node, label) in [
@@ -120,7 +129,7 @@ fn single_phase_transformer_line_chain_matches_a_phasor_reference() {
     ] {
         assert_complex_close(
             node_ac(&mut world, node),
-            solution[node.index as usize],
+            solution[node.index() as usize],
             2e-2,
             label,
         );

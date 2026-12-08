@@ -9,9 +9,9 @@ use crate::compile::Compiled;
 use crate::config::{Config, InitTarget, InitialPlan, Segment};
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
-use crate::ids::{ElementId, NodeId};
-use crate::model::{Channel, Remap, UnknownKind};
+use crate::model::{Channel, Element, Node, Remap, UnknownKind};
 use crate::scheme::Scheme;
+use ccineud_util::id::Id;
 
 /// Simulation state.
 #[derive(Clone, Debug)]
@@ -189,10 +189,10 @@ impl State {
         let node_inverse = inverse_nodes(remap);
         let element_inverse = inverse_elements(remap);
 
-        // Node voltages, keyed by `NodeId`; private nodes have no key.
+        // Node voltages, keyed by `Id<Node>`; private nodes have no key.
         for (index, node) in new_compiled.layout.nodes.iter().enumerate() {
             let Some(node) = node else { continue };
-            let new_id = NodeId::new(index as u32);
+            let new_id = Id::<Node>::new(index as u32);
             let old_id = match &node_inverse {
                 None => new_id,
                 Some(map) => match map.get(index).copied().flatten() {
@@ -203,7 +203,7 @@ impl State {
             let Some(old_layout) = old_compiled
                 .layout
                 .nodes
-                .get(old_id.index as usize)
+                .get(old_id.index() as usize)
                 .and_then(|value| value.as_ref())
             else {
                 continue;
@@ -221,7 +221,7 @@ impl State {
         // Group currents, extra unknowns and interface unknowns.
         for (index, element) in new_compiled.elements.iter().enumerate() {
             let Some(element) = element else { continue };
-            let new_id = ElementId::new(index as u32);
+            let new_id = Id::<Element>::new(index as u32);
             let old_id = match &element_inverse {
                 None => new_id,
                 Some(map) => match map.get(index).copied().flatten() {
@@ -423,11 +423,11 @@ fn x_slot(
     }
 }
 
-fn node_voltage_slot(compiled: &Compiled, node: NodeId, channel: Channel) -> Option<usize> {
+fn node_voltage_slot(compiled: &Compiled, node: Id<Node>, channel: Channel) -> Option<usize> {
     compiled
         .layout
         .nodes
-        .get(node.index as usize)?
+        .get(node.index() as usize)?
         .as_ref()?
         .voltage[channel.index()]
     .map(|index| index as usize)
@@ -435,7 +435,7 @@ fn node_voltage_slot(compiled: &Compiled, node: NodeId, channel: Channel) -> Opt
 
 fn group_current_slot(
     compiled: &Compiled,
-    element: ElementId,
+    element: Id<Element>,
     channel: Channel,
     terminal: u32,
 ) -> Option<usize> {
@@ -509,8 +509,8 @@ pub fn validate_initial_plan(compiled: &Compiled, plan: &InitialPlan) -> Diagnos
                 }
                 if channel == Channel::Ac {
                     let (kind, target) = match value.target {
-                        InitTarget::Node(node) => (0, node.index),
-                        InitTarget::Element(element) => (1, element.index),
+                        InitTarget::Node(node) => (0, node.index()),
+                        InitTarget::Element(element) => (1, element.index()),
                     };
                     let segment = match value.segment {
                         Segment::NodeVoltage => 0,
@@ -602,7 +602,7 @@ pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) ->
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FreqSample {
     /// Element that declared the report.
-    pub element: ElementId,
+    pub element: Id<Element>,
     /// Index into the element's measurements.
     pub measure: u32,
     /// Extrapolated absolute angular frequency of the measurement.
@@ -615,7 +615,7 @@ pub struct FreqSample {
 ///
 /// A report is skipped when its measurement envelope is (numerically) zero —
 /// its frequency is then undefined — or when the extrapolated frequency or the
-/// weight is not finite. The list is ordered by `ElementId`.
+/// weight is not finite. The list is ordered by `Id<Element>`.
 pub fn frequency_samples(compiled: &Compiled, state: &State) -> Vec<FreqSample> {
     let mut samples = Vec::new();
     let dt = state.dt;
@@ -652,7 +652,7 @@ pub fn frequency_samples(compiled: &Compiled, state: &State) -> Vec<FreqSample> 
             continue;
         }
         samples.push(FreqSample {
-            element: ElementId::new(index as u32),
+            element: Id::<Element>::new(index as u32),
             measure: report.measure,
             frequency,
             weight: report.weight,
@@ -684,13 +684,13 @@ pub fn reported_frequency(compiled: &Compiled, state: &State) -> Option<f64> {
 }
 
 /// New node index -> old handle, when compacting.
-fn inverse_nodes(remap: Option<&Remap>) -> Option<Vec<Option<NodeId>>> {
+fn inverse_nodes(remap: Option<&Remap>) -> Option<Vec<Option<Id<Node>>>> {
     let remap = remap?;
-    let mut map: Vec<Option<NodeId>> = vec![None; remap.nodes.len()];
+    let mut map: Vec<Option<Id<Node>>> = vec![None; remap.nodes.len()];
     for (old, new) in remap.nodes.iter().enumerate() {
         if let Some(new) = new {
-            if (new.index as usize) < map.len() {
-                map[new.index as usize] = Some(NodeId::new(old as u32));
+            if (new.index() as usize) < map.len() {
+                map[new.index() as usize] = Some(Id::<Node>::new(old as u32));
             }
         }
     }
@@ -698,13 +698,13 @@ fn inverse_nodes(remap: Option<&Remap>) -> Option<Vec<Option<NodeId>>> {
 }
 
 /// New element index -> old handle, when compacting.
-fn inverse_elements(remap: Option<&Remap>) -> Option<Vec<Option<ElementId>>> {
+fn inverse_elements(remap: Option<&Remap>) -> Option<Vec<Option<Id<Element>>>> {
     let remap = remap?;
-    let mut map: Vec<Option<ElementId>> = vec![None; remap.elements.len()];
+    let mut map: Vec<Option<Id<Element>>> = vec![None; remap.elements.len()];
     for (old, new) in remap.elements.iter().enumerate() {
         if let Some(new) = new {
-            if (new.index as usize) < map.len() {
-                map[new.index as usize] = Some(ElementId::new(old as u32));
+            if (new.index() as usize) < map.len() {
+                map[new.index() as usize] = Some(Id::<Element>::new(old as u32));
             }
         }
     }

@@ -10,14 +10,14 @@
 //! ```
 
 use ccineud_core::config::{Config, HMode};
-use ccineud_core::ids::NodeId;
 use ccineud_core::linalg::{DenseLu, Mat};
-use ccineud_core::model::{ElementData, Generator, Netlist, Waveform};
+use ccineud_core::model::{ElementData, Generator, Netlist, Node, Waveform};
 use ccineud_core::world::Circuit;
+use ccineud_util::id::Id;
 
-fn node_dc(world: &Circuit, node: NodeId) -> f64 {
+fn node_dc(world: &Circuit, node: Id<Node>) -> f64 {
     let layout = world.layout().expect("layout");
-    let slot = layout.nodes[node.index as usize]
+    let slot = layout.nodes[node.index() as usize]
         .expect("node in layout")
         .voltage[0];
     match slot {
@@ -26,7 +26,7 @@ fn node_dc(world: &Circuit, node: NodeId) -> f64 {
     }
 }
 
-fn grid(nb: usize) -> (Netlist, Vec<NodeId>) {
+fn grid(nb: usize) -> (Netlist, Vec<Id<Node>>) {
     let mut netlist = Netlist::new();
     let mut nodes = Vec::with_capacity(nb * nb);
     for _ in 0..nb * nb {

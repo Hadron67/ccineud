@@ -10,10 +10,10 @@
 
 use ccineud_core::config::Config;
 use ccineud_core::field::Complex64;
-use ccineud_core::ids::{ElementId, NodeId};
 use ccineud_core::linalg::Mat;
-use ccineud_core::model::{Channel, ElementData, Netlist, Waveform};
+use ccineud_core::model::{Channel, Element, ElementData, Netlist, Node, Waveform};
 use ccineud_core::world::Circuit;
+use ccineud_util::id::Id;
 
 /// `2π`.
 pub const TAU: f64 = std::f64::consts::TAU;
@@ -73,14 +73,14 @@ impl CircuitBuilder {
     }
 
     /// Adds a node.
-    pub fn node(&mut self) -> NodeId {
+    pub fn node(&mut self) -> Id<Node> {
         let node = self.netlist.add_node();
         self.nodes += 1;
         node
     }
 
     /// Adds the reference node (the first one should be preferred).
-    pub fn ground(&mut self) -> NodeId {
+    pub fn ground(&mut self) -> Id<Node> {
         let node = self.node();
         self.netlist
             .set_preferred_reference(node, true)
@@ -89,19 +89,19 @@ impl CircuitBuilder {
     }
 
     /// Adds an arbitrary element.
-    pub fn element(&mut self, data: ElementData) -> ElementId {
+    pub fn element(&mut self, data: ElementData) -> Id<Element> {
         self.netlist.add_element(data)
     }
 
     /// Connects a terminal.
-    pub fn connect(&mut self, element: ElementId, terminal: u32, node: NodeId) {
+    pub fn connect(&mut self, element: Id<Element>, terminal: u32, node: Id<Node>) {
         self.netlist
             .connect(element, terminal, node)
             .expect("terminal connects");
     }
 
     /// Two-terminal resistor.
-    pub fn resistor(&mut self, r: f64, a: NodeId, b: NodeId) -> ElementId {
+    pub fn resistor(&mut self, r: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
         let element = self.element(ElementData::resistor(r));
         self.connect(element, 0, a);
         self.connect(element, 1, b);
@@ -109,7 +109,7 @@ impl CircuitBuilder {
     }
 
     /// Two-terminal capacitor.
-    pub fn capacitor(&mut self, c: f64, a: NodeId, b: NodeId) -> ElementId {
+    pub fn capacitor(&mut self, c: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
         let element = self.element(ElementData::capacitor(c));
         self.connect(element, 0, a);
         self.connect(element, 1, b);
@@ -119,7 +119,7 @@ impl CircuitBuilder {
     /// Series RL branch through a one-port mutual network.
     ///
     /// `l` is the inductance in henry (`l0 = l`, `L0 = [[1]]`).
-    pub fn inductor(&mut self, r: f64, l: f64, a: NodeId, b: NodeId) -> ElementId {
+    pub fn inductor(&mut self, r: f64, l: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
         let element = self.element(ElementData::mutual_network(
             vec![r],
             l,
@@ -145,9 +145,9 @@ impl CircuitBuilder {
         leak: f64,
         r1: f64,
         r2: f64,
-        primary: (NodeId, NodeId),
-        secondary: (NodeId, NodeId),
-    ) -> ElementId {
+        primary: (Id<Node>, Id<Node>),
+        secondary: (Id<Node>, Id<Node>),
+    ) -> Id<Element> {
         let l11 = lm * n1 * n1 + leak;
         let l22 = lm * n2 * n2 + leak;
         let l12 = lm * n1 * n2;
@@ -165,9 +165,9 @@ impl CircuitBuilder {
         &mut self,
         n1: f64,
         n2: f64,
-        primary: (NodeId, NodeId),
-        secondary: (NodeId, NodeId),
-    ) -> ElementId {
+        primary: (Id<Node>, Id<Node>),
+        secondary: (Id<Node>, Id<Node>),
+    ) -> Id<Element> {
         let l0 = Mat::from_rows(&[&[n1 * n1, n1 * n2], &[n1 * n2, n2 * n2]]).expect("2x2");
         let element = self.element(ElementData::mutual_network(vec![0.0, 0.0], 1.0, l0));
         self.connect(element, 0, primary.0);
@@ -178,7 +178,7 @@ impl CircuitBuilder {
     }
 
     /// DC voltage source.
-    pub fn voltage_source_dc(&mut self, value: f64, a: NodeId, b: NodeId) -> ElementId {
+    pub fn voltage_source_dc(&mut self, value: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
         let element = self.element(ElementData::voltage_source(
             Some(Waveform::Const(value)),
             None,
@@ -189,7 +189,7 @@ impl CircuitBuilder {
     }
 
     /// AC voltage source (constant envelope).
-    pub fn voltage_source_ac(&mut self, value: f64, a: NodeId, b: NodeId) -> ElementId {
+    pub fn voltage_source_ac(&mut self, value: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
         let element = self.element(ElementData::voltage_source(
             None,
             Some(Waveform::Const(value)),
@@ -200,7 +200,7 @@ impl CircuitBuilder {
     }
 
     /// DC current source injecting `value` into node `a`.
-    pub fn current_source_dc(&mut self, value: f64, a: NodeId, b: NodeId) -> ElementId {
+    pub fn current_source_dc(&mut self, value: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
         let element = self.element(ElementData::current_source(
             Some(Waveform::Const(value)),
             None,
@@ -216,8 +216,8 @@ impl CircuitBuilder {
 // ---------------------------------------------------------------------------
 
 /// DC node voltage.
-pub fn node_dc(world: &mut Circuit, node: NodeId) -> f64 {
-    let slot = world.layout().expect("layout").nodes[node.index as usize]
+pub fn node_dc(world: &mut Circuit, node: Id<Node>) -> f64 {
+    let slot = world.layout().expect("layout").nodes[node.index() as usize]
         .expect("node in layout")
         .voltage[Channel::Dc.index()];
     match slot {
@@ -232,8 +232,8 @@ pub fn node_dc(world: &mut Circuit, node: NodeId) -> f64 {
 }
 
 /// AC node voltage envelope (relative to the reference frame).
-pub fn node_ac(world: &mut Circuit, node: NodeId) -> Complex64 {
-    let slot = world.layout().expect("layout").nodes[node.index as usize]
+pub fn node_ac(world: &mut Circuit, node: Id<Node>) -> Complex64 {
+    let slot = world.layout().expect("layout").nodes[node.index() as usize]
         .expect("node in layout")
         .voltage[Channel::Ac.index()];
     match slot {
@@ -248,13 +248,13 @@ pub fn node_ac(world: &mut Circuit, node: NodeId) -> Complex64 {
 }
 
 /// One branch (group current) of an element on the DC channel.
-pub fn branch_dc(world: &mut Circuit, element: ElementId, offset: usize) -> f64 {
+pub fn branch_dc(world: &mut Circuit, element: Id<Element>, offset: usize) -> f64 {
     let slot = branch_slot(world, element, Channel::Dc, offset);
     world.state_ref().x_dc.get(slot).copied().unwrap_or(0.0)
 }
 
 /// One branch (group current) of an element on the AC channel.
-pub fn branch_ac(world: &mut Circuit, element: ElementId, offset: usize) -> Complex64 {
+pub fn branch_ac(world: &mut Circuit, element: Id<Element>, offset: usize) -> Complex64 {
     let slot = branch_slot(world, element, Channel::Ac, offset);
     world
         .state_ref()
@@ -264,8 +264,13 @@ pub fn branch_ac(world: &mut Circuit, element: ElementId, offset: usize) -> Comp
         .unwrap_or(Complex64::ZERO)
 }
 
-fn branch_slot(world: &mut Circuit, element: ElementId, channel: Channel, offset: usize) -> usize {
-    let range = world.layout().expect("layout").elements[element.index as usize]
+fn branch_slot(
+    world: &mut Circuit,
+    element: Id<Element>,
+    channel: Channel,
+    offset: usize,
+) -> usize {
+    let range = world.layout().expect("layout").elements[element.index() as usize]
         .as_ref()
         .expect("element in layout")
         .group_current[channel.index()]
@@ -275,13 +280,13 @@ fn branch_slot(world: &mut Circuit, element: ElementId, channel: Channel, offset
 }
 
 /// One declared output column of an element.
-pub fn column(world: &mut Circuit, element: ElementId, offset: usize) -> f64 {
+pub fn column(world: &mut Circuit, element: Id<Element>, offset: usize) -> f64 {
     let slot = column_slot(world, element, offset);
     world.output_columns().expect("columns")[slot]
 }
 
-fn column_slot(world: &mut Circuit, element: ElementId, offset: usize) -> usize {
-    let range = world.layout().expect("layout").elements[element.index as usize]
+fn column_slot(world: &mut Circuit, element: Id<Element>, offset: usize) -> usize {
+    let range = world.layout().expect("layout").elements[element.index() as usize]
         .as_ref()
         .expect("element in layout")
         .columns
@@ -291,7 +296,7 @@ fn column_slot(world: &mut Circuit, element: ElementId, offset: usize) -> usize 
 }
 
 /// Generator columns: `(delta, omega, omega_e, p_e, q_e)`.
-pub fn generator_columns(world: &mut Circuit, generator: ElementId) -> (f64, f64, f64, f64, f64) {
+pub fn generator_columns(world: &mut Circuit, generator: Id<Element>) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, generator, 0);
     let columns = world.output_columns().expect("columns");
     (
@@ -304,7 +309,7 @@ pub fn generator_columns(world: &mut Circuit, generator: ElementId) -> (f64, f64
 }
 
 /// VSC columns: `(p, q, u_dc, i_dc, x_i)`.
-pub fn vsc_columns(world: &mut Circuit, vsc: ElementId) -> (f64, f64, f64, f64, f64) {
+pub fn vsc_columns(world: &mut Circuit, vsc: Id<Element>) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, vsc, 0);
     let columns = world.output_columns().expect("columns");
     (
@@ -317,7 +322,7 @@ pub fn vsc_columns(world: &mut Circuit, vsc: ElementId) -> (f64, f64, f64, f64, 
 }
 
 /// LCC columns: `(alpha, gamma, u_d, i_d, p_ac, q_ac)`.
-pub fn lcc_columns(world: &mut Circuit, lcc: ElementId) -> (f64, f64, f64, f64, f64, f64) {
+pub fn lcc_columns(world: &mut Circuit, lcc: Id<Element>) -> (f64, f64, f64, f64, f64, f64) {
     let slot = column_slot(world, lcc, 0);
     let columns = world.output_columns().expect("columns");
     (
@@ -629,12 +634,12 @@ impl Phasor {
 }
 
 /// Reads the AC envelope of a node as a phasor for the reference solver.
-pub fn ac_node_voltage(world: &mut Circuit, node: NodeId) -> Complex64 {
+pub fn ac_node_voltage(world: &mut Circuit, node: Id<Node>) -> Complex64 {
     node_ac(world, node)
 }
 
 /// Phasor value of a DC-channel voltage (imaginary part is zero).
-pub fn dc_node_voltage(world: &mut Circuit, node: NodeId) -> Complex64 {
+pub fn dc_node_voltage(world: &mut Circuit, node: Id<Node>) -> Complex64 {
     Complex64::new(node_dc(world, node), 0.0)
 }
 

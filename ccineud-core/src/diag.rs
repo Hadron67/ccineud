@@ -5,7 +5,8 @@
 //! stable enum: the UI localises by code and `message` is only a fallback.
 //! New codes may be appended at the end; existing discriminants never change.
 
-use crate::ids::{ElementId, NodeId};
+use crate::model::{Element, Node};
+use ccineud_util::id::Id;
 
 /// Severity of a diagnostic.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -270,9 +271,9 @@ pub struct Diagnostic {
     /// Stable code.
     pub code: Code,
     /// Nodes to highlight.
-    pub nodes: Vec<NodeId>,
+    pub nodes: Vec<Id<Node>>,
     /// Elements to highlight.
-    pub elements: Vec<ElementId>,
+    pub elements: Vec<Id<Element>>,
     /// Fallback message; the UI localises by `code`.
     pub message: String,
 }
@@ -305,19 +306,19 @@ impl Diagnostic {
     }
 
     /// Adds a node to highlight.
-    pub fn with_node(mut self, node: NodeId) -> Diagnostic {
+    pub fn with_node(mut self, node: Id<Node>) -> Diagnostic {
         self.nodes.push(node);
         self
     }
 
     /// Adds an element to highlight.
-    pub fn with_element(mut self, element: ElementId) -> Diagnostic {
+    pub fn with_element(mut self, element: Id<Element>) -> Diagnostic {
         self.elements.push(element);
         self
     }
 
     /// Adds several elements to highlight.
-    pub fn with_elements(mut self, elements: impl IntoIterator<Item = ElementId>) -> Diagnostic {
+    pub fn with_elements(mut self, elements: impl IntoIterator<Item = Id<Element>>) -> Diagnostic {
         self.elements.extend(elements);
         self
     }

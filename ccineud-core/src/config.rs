@@ -7,8 +7,8 @@
 
 use crate::diag::Diagnostics;
 use crate::field::Complex64;
-use crate::ids::{ElementId, NodeId};
-use crate::model::Channel;
+use crate::model::{Channel, Element, Node};
+use ccineud_util::id::Id;
 
 /// How the sensitivity matrix is stored.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -50,9 +50,9 @@ pub struct InitialValue {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InitTarget {
     /// A node.
-    Node(NodeId),
+    Node(Id<Node>),
     /// An element.
-    Element(ElementId),
+    Element(Id<Element>),
 }
 
 /// Segment of an initial value.

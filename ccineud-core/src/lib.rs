@@ -17,8 +17,9 @@
 //!
 //! ## Conventions
 //!
-//! * Handles ([`ids::NodeId`], [`ids::ElementId`]) are plain `u32` slot
-//!   indices without generation counters. The caller owns their lifetime.
+//! * Handles ([`Id<Node>`](ccineud_util::id::Id), [`Id<Element>`](ccineud_util::id::Id))
+//!   are plain `u32` slot indices without generation counters. The caller owns
+//!   their lifetime.
 //! * Complex quantities are laid out as adjacent `f64` slots, real part first.
 //! * Compilation output is ordered by handle, never by hash order.
 
@@ -37,7 +38,6 @@ pub mod compile;
 pub mod config;
 pub mod diag;
 pub mod field;
-pub mod ids;
 pub mod interface;
 pub mod linalg;
 pub mod model;

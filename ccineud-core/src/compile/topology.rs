@@ -3,21 +3,21 @@
 //!
 //! The netlist is sparse (slots come and go); the compiled node table is dense.
 //! Real nodes that carry at least one terminal get a compiled index in
-//! `NodeId` order, then one private node is created for every unconnected
+//! `Id<Node>` order, then one private node is created for every unconnected
 //! terminal in `(element, terminal)` order. Only participating nodes take part
 //! in the union-find; nodes without terminals never form an island.
 
 use std::collections::BTreeMap;
 
-use crate::ids::{ElementId, NodeId};
-use crate::model::{ElementSpec, Netlist};
+use crate::model::{Element, ElementSpec, Netlist, Node};
+use ccineud_util::id::Id;
 
 /// One node of the densified table.
 #[derive(Clone, Debug)]
 pub struct CompiledNode {
     /// Netlist handle; `None` for a node instantiated for an unconnected
     /// terminal.
-    pub id: Option<NodeId>,
+    pub id: Option<Id<Node>>,
     /// Island index.
     pub island: u32,
     /// Cluster index.
@@ -40,7 +40,7 @@ pub struct Island {
 pub struct Topology {
     /// Compiled nodes.
     pub nodes: Vec<CompiledNode>,
-    /// `NodeId` slot -> compiled node index.
+    /// `Id<Node>` slot -> compiled node index.
     pub node_index: Vec<Option<u32>>,
     /// Islands in ascending order.
     pub islands: Vec<Island>,
@@ -48,7 +48,7 @@ pub struct Topology {
     pub cluster_islands: Vec<Vec<u32>>,
     /// Element slot -> compiled node of each terminal.
     pub terminal_node: Vec<Vec<u32>>,
-    /// Compiled indices of real nodes that carry terminals, in `NodeId` order.
+    /// Compiled indices of real nodes that carry terminals, in `Id<Node>` order.
     pub participating_nodes: Vec<u32>,
 }
 
@@ -67,7 +67,7 @@ impl Topology {
         let mut participating = vec![false; node_capacity];
         for (_, element) in netlist.elements.iter() {
             for node in element.terminals.iter().flatten() {
-                participating[node.index as usize] = true;
+                participating[node.index() as usize] = true;
             }
         }
 
@@ -81,7 +81,7 @@ impl Topology {
             let compiled = nodes.len() as u32;
             node_index[index as usize] = Some(compiled);
             nodes.push(CompiledNode {
-                id: Some(NodeId::new(index)),
+                id: Some(Id::<Node>::new(index)),
                 island: u32::MAX,
                 cluster: u32::MAX,
                 is_reference: false,
@@ -95,7 +95,7 @@ impl Topology {
             for terminal in 0..element.terminals.len() {
                 match element.terminals[terminal] {
                     Some(node) => mapping.push(
-                        node_index[node.index as usize]
+                        node_index[node.index() as usize]
                             .expect("basic check: terminal must point at an occupied node"),
                     ),
                     None => {
@@ -212,9 +212,9 @@ impl Topology {
     }
 
     /// Compiled node of one terminal.
-    pub fn node_of_terminal(&self, element: ElementId, terminal: u32) -> Option<u32> {
+    pub fn node_of_terminal(&self, element: Id<Element>, terminal: u32) -> Option<u32> {
         self.terminal_node
-            .get(element.index as usize)
+            .get(element.index() as usize)
             .and_then(|mapping| mapping.get(terminal as usize))
             .copied()
     }
@@ -292,8 +292,8 @@ impl UnionFind {
 pub(crate) fn elements_by_cluster(
     elements: &[Option<super::ElementCompiled>],
     clusters: usize,
-) -> Vec<Vec<ElementId>> {
-    let mut result: Vec<Vec<ElementId>> = vec![Vec::new(); clusters];
+) -> Vec<Vec<Id<Element>>> {
+    let mut result: Vec<Vec<Id<Element>>> = vec![Vec::new(); clusters];
     for (index, compiled) in elements.iter().enumerate() {
         let Some(compiled) = compiled else { continue };
         let Some(cluster) = compiled.cluster else {
@@ -301,7 +301,7 @@ pub(crate) fn elements_by_cluster(
         };
         let cluster = cluster as usize;
         if cluster < result.len() {
-            result[cluster].push(ElementId::new(index as u32));
+            result[cluster].push(Id::<Element>::new(index as u32));
         }
     }
     result
@@ -322,11 +322,11 @@ mod tests {
         let mut spec = ElementSpec::new();
         netlist
             .elements
-            .get(element.index)
+            .get(element.index())
             .unwrap()
             .data
             .fill_element_spec(&mut spec);
-        specs[element.index as usize] = Some(spec);
+        specs[element.index() as usize] = Some(spec);
         let topology = Topology::build(&netlist, &specs);
         assert_eq!(
             topology.nodes.len(),
@@ -356,11 +356,11 @@ mod tests {
         let mut spec = ElementSpec::new();
         netlist
             .elements
-            .get(element.index)
+            .get(element.index())
             .unwrap()
             .data
             .fill_element_spec(&mut spec);
-        specs[element.index as usize] = Some(spec);
+        specs[element.index() as usize] = Some(spec);
         let topology = Topology::build(&netlist, &specs);
         assert_eq!(topology.islands.len(), 2, "two windings, two islands");
         // One element merges both islands into one cluster.
@@ -396,11 +396,11 @@ mod tests {
         let mut spec = ElementSpec::new();
         netlist
             .elements
-            .get(element.index)
+            .get(element.index())
             .unwrap()
             .data
             .fill_element_spec(&mut spec);
-        specs[element.index as usize] = Some(spec);
+        specs[element.index() as usize] = Some(spec);
         let topology = Topology::build(&netlist, &specs);
         assert_eq!(topology.islands.len(), 2, "one island per phase");
         assert_eq!(topology.cluster_islands.len(), 1, "one cluster");
@@ -420,11 +420,11 @@ mod tests {
         let mut spec = ElementSpec::new();
         netlist
             .elements
-            .get(element.index)
+            .get(element.index())
             .unwrap()
             .data
             .fill_element_spec(&mut spec);
-        specs[element.index as usize] = Some(spec);
+        specs[element.index() as usize] = Some(spec);
         let topology = Topology::build(&netlist, &specs);
         let reference = topology.islands[0].reference;
         assert_eq!(topology.nodes[reference as usize].id, Some(b));
@@ -443,11 +443,11 @@ mod tests {
             let mut spec = ElementSpec::new();
             netlist
                 .elements
-                .get(id.index)
+                .get(id.index())
                 .unwrap()
                 .data
                 .fill_element_spec(&mut spec);
-            specs[id.index as usize] = Some(spec);
+            specs[id.index() as usize] = Some(spec);
         }
         let topology = Topology::build(&netlist, &specs);
         assert_eq!(topology.cluster_islands.len(), 1);

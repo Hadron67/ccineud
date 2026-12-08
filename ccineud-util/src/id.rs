@@ -5,6 +5,8 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 
+use crate::io::{Decode, Encode, Error, Read, Write};
+
 /// A typed slot index into a [`Slab`](crate::Slab).
 ///
 /// The payload is a plain `u32` without a generation counter. `T` is only a
@@ -86,6 +88,18 @@ impl<T> Hash for Id<T> {
 impl<T> fmt::Debug for Id<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Id").field(&self.index).finish()
+    }
+}
+
+impl<T> Encode for Id<T> {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        self.index.encode(sink)
+    }
+}
+
+impl<T> Decode for Id<T> {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        Ok(Id::new(u32::decode(source)?))
     }
 }
 

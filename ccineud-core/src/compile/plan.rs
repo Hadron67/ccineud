@@ -5,7 +5,8 @@
 use crate::diag::{Code, Diagnostic};
 use crate::linalg::{LocalBlock, Pattern, SymbolicLu};
 use crate::model::spec::{Origin, PlanTerm, VarRef};
-use crate::model::Channel;
+use crate::model::{Channel, Element};
+use ccineud_util::id::Id;
 
 use super::block::{DataColumn, InterfaceColumn};
 use super::topology::elements_by_cluster;
@@ -96,7 +97,7 @@ impl Builder<'_> {
             let mut local_blocks: Vec<LocalBlock> = Vec::new();
 
             for element in &cluster_elements[cluster_index] {
-                let index = element.index as usize;
+                let index = element.index() as usize;
                 let raw = match self.raw_plans[index].as_ref() {
                     Some(raw) => raw,
                     None => continue,
@@ -264,7 +265,7 @@ impl Builder<'_> {
                 let mut bias_cursor = 0u32;
 
                 for element in &cluster_elements[cluster_index] {
-                    let index = element.index as usize;
+                    let index = element.index() as usize;
                     let Some(raw) = self.raw_plans[index].as_ref() else {
                         continue;
                     };
@@ -375,7 +376,7 @@ fn resolve_term(
     topology: &super::topology::Topology,
     node_local: &[Option<u32>],
     compiled: &ElementCompiled,
-    element: crate::ids::ElementId,
+    element: Id<Element>,
     term: &PlanTerm,
     rows: u32,
     x_len: u32,

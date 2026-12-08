@@ -20,8 +20,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ccineud_core::ids::NodeId;
-use ccineud_core::model::{ElementData, Netlist, Waveform};
+use ccineud_core::model::{ElementData, Netlist, Node, Waveform};
+use ccineud_util::id::Id;
 
 struct Counting;
 
@@ -59,7 +59,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize, std::time::Duration) {
     (value, after.0 - before.0, after.1 - before.1, elapsed)
 }
 
-fn grid(nb: usize) -> (Netlist, Vec<NodeId>) {
+fn grid(nb: usize) -> (Netlist, Vec<Id<Node>>) {
     let mut netlist = Netlist::new();
     let mut nodes = Vec::with_capacity(nb * nb);
     for _ in 0..nb * nb {

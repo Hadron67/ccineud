@@ -15,15 +15,15 @@ use crate::compile::{compile, compile_reusing};
 use crate::config::InitialPlan;
 use crate::diag::{has_error, Diagnostic, Diagnostics};
 use crate::field::Complex64;
-use crate::ids::{ElementId, NodeId};
 use crate::model::spec::{
     Coefficients, ElementPlan, ElementSpec, FreqReport, InitRule, MeasureTarget, PlanCtx, StampCtx,
 };
-use crate::model::{Channel, ElementData, ElementOp, ModelError, Remap};
+use crate::model::{Channel, Element, ElementData, ElementOp, ModelError, Node, Remap};
 use crate::run::{validate_initial_plan_lenient, State};
 use crate::scheme::Scheme;
+use ccineud_util::id::Id;
 
-use super::{DirtyLevel, Circuit};
+use super::{Circuit, DirtyLevel};
 
 /// Result of one `finish_edits`.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,14 +38,14 @@ pub struct EditReport {
 
 impl Circuit {
     /// Adds a node.
-    pub fn add_node(&mut self) -> NodeId {
+    pub fn add_node(&mut self) -> Id<Node> {
         let node = self.netlist_mut().add_node();
         self.mark_edit(None, DirtyLevel::Structure);
         node
     }
 
     /// Removes a node without terminals.
-    pub fn remove_node(&mut self, node: NodeId) -> Result<(), Diagnostics> {
+    pub fn remove_node(&mut self, node: Id<Node>) -> Result<(), Diagnostics> {
         self.netlist_mut()
             .remove_node(node)
             .map_err(|error| model_error(error, None, Some(node)))?;
@@ -56,7 +56,7 @@ impl Circuit {
     /// Sets the reference-point preference.
     pub fn set_preferred_reference(
         &mut self,
-        node: NodeId,
+        node: Id<Node>,
         preferred: bool,
     ) -> Result<(), Diagnostics> {
         let changed = self
@@ -70,14 +70,14 @@ impl Circuit {
     }
 
     /// Adds an element.
-    pub fn add_element(&mut self, data: ElementData) -> Result<ElementId, Diagnostics> {
+    pub fn add_element(&mut self, data: ElementData) -> Result<Id<Element>, Diagnostics> {
         let element = self.netlist_mut().add_element(data);
         self.mark_edit(None, DirtyLevel::Structure);
         Ok(element)
     }
 
     /// Removes an element and its reverse indices.
-    pub fn remove_element(&mut self, element: ElementId) -> Result<(), Diagnostics> {
+    pub fn remove_element(&mut self, element: Id<Element>) -> Result<(), Diagnostics> {
         self.netlist_mut()
             .remove_element(element)
             .map_err(|error| model_error(error, Some(element), None))?;
@@ -88,7 +88,7 @@ impl Circuit {
     /// Replaces an element's data in place, grading the change automatically.
     pub fn modify_element(
         &mut self,
-        element: ElementId,
+        element: Id<Element>,
         data: ElementData,
     ) -> Result<(), Diagnostics> {
         let old = self
@@ -120,9 +120,9 @@ impl Circuit {
     /// Connects a free terminal.
     pub fn connect(
         &mut self,
-        element: ElementId,
+        element: Id<Element>,
         terminal: u32,
-        node: NodeId,
+        node: Id<Node>,
     ) -> Result<(), Diagnostics> {
         self.netlist_mut()
             .connect(element, terminal, node)
@@ -134,9 +134,9 @@ impl Circuit {
     /// Disconnects a terminal.
     pub fn disconnect(
         &mut self,
-        element: ElementId,
+        element: Id<Element>,
         terminal: u32,
-        node: NodeId,
+        node: Id<Node>,
     ) -> Result<(), Diagnostics> {
         self.netlist_mut()
             .disconnect(element, terminal, node)
@@ -246,7 +246,11 @@ fn world_mut_edits_pending(world: &Circuit) -> bool {
     world.edits_pending_value()
 }
 
-fn model_error(error: ModelError, element: Option<ElementId>, node: Option<NodeId>) -> Diagnostics {
+fn model_error(
+    error: ModelError,
+    element: Option<Id<Element>>,
+    node: Option<Id<Node>>,
+) -> Diagnostics {
     let mut diagnostic = Diagnostic::error(error.code());
     if let Some(element) = element {
         diagnostic = diagnostic.with_element(element);
@@ -429,14 +433,14 @@ fn partition_signature(ids: impl Iterator<Item = u32>) -> Vec<u32> {
 
 fn remap_initial_plan(plan: &mut InitialPlan, remap: &Remap) {
     plan.values.retain_mut(|value| match value.target {
-        crate::config::InitTarget::Node(node) => match remap.node(node.index) {
+        crate::config::InitTarget::Node(node) => match remap.node(node.index()) {
             Some(node) => {
                 value.target = crate::config::InitTarget::Node(node);
                 true
             }
             None => false,
         },
-        crate::config::InitTarget::Element(element) => match remap.element(element.index) {
+        crate::config::InitTarget::Element(element) => match remap.element(element.index()) {
             Some(element) => {
                 value.target = crate::config::InitTarget::Element(element);
                 true

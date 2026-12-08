@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 use ccineud_core::compile::compile;
 use ccineud_core::config::Config;
 use ccineud_core::field::Complex64;
-use ccineud_core::ids::ElementId;
 use ccineud_core::linalg::Mat;
-use ccineud_core::model::{Channel, ElementData, Netlist, Waveform};
+use ccineud_core::model::{Channel, Element, ElementData, Netlist, Waveform};
 use ccineud_core::scheme::Scheme;
 use ccineud_core::solve::{BuildCtx, Numeric};
 use ccineud_core::world::Circuit;
+use ccineud_util::id::Id;
 
 const TAU: f64 = std::f64::consts::TAU;
 const OMEGA_50: f64 = TAU * 50.0;
@@ -70,9 +70,9 @@ struct Case {
     netlist: Netlist,
     model: Model,
     n: usize,
-    loads: Vec<ElementId>,
+    loads: Vec<Id<Element>>,
     /// Grounding elements: one per station for `Star`, one for `Dense`.
-    grounding: Vec<ElementId>,
+    grounding: Vec<Id<Element>>,
 }
 
 fn self_resistance() -> f64 {
@@ -111,11 +111,10 @@ fn build(n: usize, model: Model) -> Case {
         grounds.push(netlist.add_node());
     }
 
-    let source = netlist
-        .add_element(ElementData::voltage_source(
-            None,
-            Some(Waveform::Const(SOURCE_V)),
-        ));
+    let source = netlist.add_element(ElementData::voltage_source(
+        None,
+        Some(Waveform::Const(SOURCE_V)),
+    ));
     netlist.connect(source, 0, phases[0]).expect("source +");
     netlist.connect(source, 1, earth).expect("source -");
 
@@ -128,12 +127,11 @@ fn build(n: usize, model: Model) -> Case {
     }
 
     for k in 0..n - 1 {
-        let line = netlist
-            .add_element(ElementData::mutual_network(
-                vec![R_LINE],
-                L_LINE,
-                Mat::from_rows(&[&[1.0]]).expect("1x1"),
-            ));
+        let line = netlist.add_element(ElementData::mutual_network(
+            vec![R_LINE],
+            L_LINE,
+            Mat::from_rows(&[&[1.0]]).expect("1x1"),
+        ));
         netlist.connect(line, 0, phases[k]).expect("line a");
         netlist.connect(line, 1, phases[k + 1]).expect("line b");
     }
@@ -274,9 +272,7 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
     let start = Instant::now();
     let new_data = match case.model {
         Model::Star => ElementData::resistor(self_resistance() * 1.01),
-        Model::Dense => {
-            ElementData::resistor_network(potential_matrix(case.n, RHO * 1.01))
-        }
+        Model::Dense => ElementData::resistor_network(potential_matrix(case.n, RHO * 1.01)),
     };
     let element = case.grounding[0];
     world
@@ -297,13 +293,13 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
     }
 }
 
-fn load_current_sum(world: &mut Circuit, loads: &[ElementId]) -> f64 {
+fn load_current_sum(world: &mut Circuit, loads: &[Id<Element>]) -> f64 {
     let slots: Vec<u32> = {
         let layout = world.layout().expect("layout");
         loads
             .iter()
             .map(|load| {
-                let element = layout.elements[load.index as usize]
+                let element = layout.elements[load.index() as usize]
                     .as_ref()
                     .expect("element layout");
                 element.group_current[Channel::Ac.index()]

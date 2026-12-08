@@ -7,6 +7,8 @@
 
 use core::iter::FromIterator;
 
+use crate::io::{Decode, Encode, Error, Read, Write};
+
 /// Sorted set backed by a `Vec`; iteration order is ascending.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Set<T> {
@@ -81,6 +83,23 @@ impl<T: Ord> Set<T> {
     pub fn sort(&mut self) {
         self.items.sort();
         self.items.dedup();
+    }
+}
+
+impl<T: Encode + Ord> Encode for Set<T> {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        self.as_slice().encode(sink)
+    }
+}
+
+impl<T: Decode + Ord> Decode for Set<T> {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        let items = Vec::<T>::decode(source)?;
+        let mut set = Set::new();
+        for item in items {
+            set.insert(item);
+        }
+        Ok(set)
     }
 }
 
