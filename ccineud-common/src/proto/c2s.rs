@@ -1,11 +1,17 @@
 //! Messages from render (the "front end") to main (the "back end").
 //!
 //! Render owns presentation and input; it turns user intent into these
-//! commands and never mutates the world itself. Main owns document and file
-//! lifecycle, world edits and simulation control, and answers by mutating its
-//! authoritative workspace and emitting
-//! [`crate::world::sync::WorkspaceDeltaUpdate`] messages, plus frames and
-//! diagnostics.
+//! commands and into [`crate::world::sync::WorkspaceDeltaUpdate`] edit
+//! proposals. Main owns document and file lifecycle, world edits and simulation
+//! control; it validates a proposal against the authoritative workspace,
+//! applies it and echoes the accepted change as a
+//! [`crate::world::sync::WorkspaceDeltaUpdate`], plus frames and diagnostics.
+//! Render never treats its own proposal as applied.
+//!
+//! Edits travel as [`crate::world::sync::WorkspaceDeltaUpdate`] batches, the
+//! same type main sends in the other direction. The direction only changes the
+//! authority: a value sent by render is a proposal, and main accepts or rejects
+//! it before any replica applies it.
 //!
 //! Every command addresses an open document by its [`DocId`] and the objects
 //! inside it by the slot handles of the shared workspace. A handle is meaningful
@@ -19,27 +25,22 @@
 //! another document. A [`DocId`] names the document slot and nothing about the
 //! per-side extra data of the document, which never crosses the boundary.
 //!
-//! Objects are mirrored in full, so slot handles stay valid in every command.
+//! Objects are mirrored in full, so slot handles stay valid in every message.
 //! Terrain is the exception: render only loads a window of chunks, and asks for
-//! it with [`TerrainViewCommand`]. A tile edit still travels as an ordinary
-//! [`EditOp::SetTile`]; main routes it to the authoritative terrain and emits
+//! it with [`TerrainViewCommand`]. A tile edit is not part of the object delta
+//! (it has no `WorldDeltaUpdate` variant); it travels as a separate terrain edit
+//! message, which main routes to the authoritative terrain and answers with
 //! chunk updates for the same document. Every document is independent, so
-//! terrain commands are addressed by [`DocId`] alone.
+//! terrain messages are addressed by [`DocId`] alone.
 
-use ccineud_util::id::Id;
-
-use crate::expression::{Symbol, Value};
-use crate::math::Transform;
-use crate::registry::element::ElementDef;
-use crate::registry::line::LineDef;
-use crate::registry::tile::{MapPreset, TileStateId};
+use crate::registry::tile::MapPreset;
 use crate::registry::{ContentHash, RegistryKey};
-use crate::world::chunk::{ChunkPos, TilePos};
-use crate::world::{DocId, Element, Line};
+use crate::world::chunk::ChunkPos;
+use crate::world::DocId;
 
-use super::{ObjectRef, TerminalRef, WaypointRef};
+use super::ObjectRef;
 
-/// Commands render sends to main.
+/// Messages render sends to main.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientToServer {
     /// Startup handshake: render announces the schema and content hash it was
@@ -55,13 +56,6 @@ pub enum ClientToServer {
     Document(DocumentCommand),
     /// Terrain window visibility.
     TerrainView(TerrainViewCommand),
-    /// One world edit in one document.
-    Edit {
-        /// Target document.
-        doc: DocId,
-        /// The edit.
-        op: EditOp,
-    },
     /// Simulation control in one document.
     Simulation {
         /// Target document.
@@ -158,96 +152,6 @@ pub enum TerrainViewCommand {
     Clear {
         /// Document whose terrain was shown.
         doc: DocId,
-    },
-}
-
-/// One world edit.
-///
-/// Edits are expressed in content terms (definition keys, external ports,
-/// parameter keys), never in terms of simulation internals. Main validates the
-/// edit against the registry and the world invariants; an invalid edit produces
-/// a diagnostic and leaves the world unchanged.
-#[derive(Clone, Debug, PartialEq)]
-pub enum EditOp {
-    /// Places one element with explicit parameters; missing parameters take the
-    /// definition's defaults.
-    PlaceElement {
-        /// Definition.
-        proto: RegistryKey<ElementDef>,
-        /// Placement.
-        transform: Transform,
-        /// Parameter overrides.
-        params: Vec<Value>,
-    },
-    /// Removes one element; it must no longer be referenced by a line.
-    RemoveElement {
-        /// Target element.
-        element: Id<Element>,
-    },
-    /// Moves and/or rotates one element.
-    Move {
-        /// Target element.
-        element: Id<Element>,
-        /// New placement.
-        transform: Transform,
-    },
-    /// Changes one parameter of one object.
-    SetParam {
-        /// Target object.
-        target: ObjectRef,
-        /// Parameter key.
-        key: Symbol,
-        /// New value.
-        value: Value,
-    },
-    /// Renames one object.
-    Rename {
-        /// Target object.
-        target: ObjectRef,
-        /// New name.
-        name: Box<str>,
-    },
-    /// Connects two element terminals, merging their nets.
-    Connect {
-        /// First terminal.
-        a: TerminalRef,
-        /// Second terminal.
-        b: TerminalRef,
-    },
-    /// Disconnects one terminal from its net.
-    Disconnect {
-        /// The terminal.
-        terminal: TerminalRef,
-    },
-    /// Places one line between two element ports, through element waypoints.
-    PlaceLine {
-        /// Definition.
-        proto: RegistryKey<LineDef>,
-        /// Endpoint on the first side.
-        from: TerminalRef,
-        /// Endpoint on the second side.
-        to: TerminalRef,
-        /// Waypoints the route passes through, in order from `from` to `to`.
-        waypoints: Vec<WaypointRef>,
-        /// Parameter overrides.
-        params: Vec<Value>,
-    },
-    /// Removes one line; the waypoints it occupied become free.
-    RemoveLine {
-        /// Target line.
-        line: Id<Line>,
-    },
-    /// Paints one terrain tile.
-    ///
-    /// Main writes the authoritative terrain; the containing chunk must already
-    /// be loaded, and the edit is recorded in its holder for the next save or
-    /// unload. Only chunks loaded in the document's terrain window receive a
-    /// chunk update; otherwise the change appears in the next chunk snapshot.
-    SetTile {
-        /// Tile position in the infinite map.
-        pos: TilePos,
-        /// New state; must belong to the document's tile registry.
-        state: TileStateId,
     },
 }
 

@@ -5,10 +5,11 @@
 //! on it. Simulation state (the compiled netlist, the run state, the
 //! configuration) lives in `ccineud-main`, not here: this crate must not depend
 //! on `ccineud-core`. Main mirrors the electrical part of the world into the
-//! core's netlist; render holds a replica of the whole [`Workspace`] and applies
-//! [`sync::WorkspaceDeltaUpdate`] messages in order. The workspace is generic
-//! over the per-side extra data of a document ([`Document::extra`]); only the
-//! shared part travels between the two sides.
+//! core's netlist; both sides exchange [`sync::WorkspaceDeltaUpdate`] values:
+//! main applies validated client proposals and broadcasts authoritative changes,
+//! while render applies the authoritative stream in order. The workspace is
+//! generic over the per-side extra data of a document ([`Document::extra`]);
+//! only the shared part travels between the two sides.
 //!
 //! Terrain is *not* part of this object graph. The map is infinite, so terrain
 //! is stored separately as [`terrain::ServerChunkMap`] on main and as
@@ -473,13 +474,14 @@ impl DocId {
 ///
 /// The workspace is generic over `E`, the per-document extra data each side
 /// keeps privately (see [`Document`]). Only [`Document::shared`] is mirrored:
-/// main owns the authoritative instance and mutates it; render keeps a replica
-/// and applies the matching [`sync::WorkspaceDeltaUpdate`] stream. Messages name
-/// documents by [`DocId`] and objects by the same [`Id`] slot handles the arenas
-/// use, so both copies must keep the same slab layout, including vacant slots
-/// and the free list. An update that is lost or applied twice makes a handle
-/// silently address another object; that is a bug, and [`Workspace::sync_hash`]
-/// exposes it by fingerprinting the shared replica for comparison.
+/// main owns the authoritative instance, applies validated client proposals and
+/// broadcasts the accepted changes; render keeps a replica and applies the
+/// authoritative [`sync::WorkspaceDeltaUpdate`] stream. Messages name documents
+/// by [`DocId`] and objects by the same [`Id`] slot handles the arenas use, so
+/// both copies must keep the same slab layout, including vacant slots and the
+/// free list. An update that is lost or applied twice makes a handle silently
+/// address another object; that is a bug, and [`Workspace::sync_hash`] exposes
+/// it by fingerprinting the shared replica for comparison.
 ///
 /// Terrain is not part of the shared workspace. The infinite map is streamed
 /// separately by [`crate::proto::ServerToClient::TerrainChunks`]; only the

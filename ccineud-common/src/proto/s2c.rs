@@ -4,8 +4,10 @@
 //! workspace, and then a stream of [`WorkspaceDeltaUpdate`] batches. Render owns
 //! a replica of the workspace and applies the updates in order; it renders the
 //! replica, it never asks for a projection and never mutates anything itself.
-//! Simulation values are transient and are not part of the saved or synced
-//! workspace.
+//! Render may send [`WorkspaceDeltaUpdate`] proposals in the other direction;
+//! main validates them, and only the accepted authoritative values appear in
+//! this stream. Simulation values are transient and are not part of the saved
+//! or synced workspace.
 //!
 //! Ordering contract: the first message is [`ServerToClient::Welcome`], followed
 //! by exactly one [`ServerToClient::Workspace`]. A [`ServerToClient::Workspace`]

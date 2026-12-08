@@ -1,12 +1,15 @@
 //! Synchronisation of the shared part of a [`Workspace`] between main and render.
 //!
-//! Main owns the authoritative workspace: it mutates the workspace and emits a
-//! [`WorkspaceDeltaUpdate`] for every change. Render holds a replica and applies
-//! the same stream in order, so after applying an update the
-//! [`crate::world::Document::shared`] parts of both workspaces are equal. The
-//! initial copy travels as one whole [`crate::world::SharedWorkspace`]; a
-//! divergent replica is replaced by another whole workspace, never repaired by
-//! guessing.
+//! The two sides exchange [`WorkspaceDeltaUpdate`] values in both directions.
+//! Main owns the authoritative workspace: it validates a delta proposed by
+//! render, applies it and echoes the accepted change to every replica. Render
+//! holds a replica and applies the authoritative stream in order, so after
+//! applying an update the [`crate::world::Document::shared`] parts of both
+//! workspaces are equal. A client's own proposal is not authoritative: it must
+//! not treat it as applied until main echoes the accepted change, and a rejected
+//! proposal leaves its replica as it was. The initial copy travels as one whole
+//! [`crate::world::SharedWorkspace`]; a divergent replica is replaced by another
+//! whole workspace, never repaired by guessing.
 //!
 //! The workspace is generic over the per-document extra data
 //! ([`crate::world::Document::extra`]), which differs between the two sides.
@@ -81,7 +84,14 @@ impl<E> Workspace<E> {
     }
 }
 
-/// One atomic change of the workspace, emitted by main and applied by render.
+/// One atomic change of the workspace, exchanged in both directions.
+///
+/// Server-to-client values are authoritative changes that a replica applies.
+/// Client-to-server values are edit proposals: main validates them against the
+/// registry and the authoritative world, applies the accepted change and
+/// echoes it to every replica. Both directions use this type and its wire tags,
+/// but not the same authority: a proposal is never assumed accepted, and a
+/// rejected one leaves the authoritative state untouched.
 ///
 /// Tags are append-only on the wire: a released tag is never reused or
 /// reordered, and removing a variant leaves a hole. A document carried by
@@ -93,8 +103,9 @@ impl<E> Workspace<E> {
 /// is never part of the message.
 ///
 /// Every variant names the slot it modifies; the receiver inserts at that slot,
-/// updates or removes it, and therefore keeps the same handle space. Updates
-/// must be applied in emission order.
+/// updates or removes it, and therefore keeps the same handle space. Updates are
+/// applied in emission order in each direction; main serialises proposals from
+/// all clients into one authoritative order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkspaceDeltaUpdate {
     /// A new document was opened and occupies the given document slot.
@@ -150,10 +161,11 @@ pub enum WorkspaceDeltaUpdate {
 /// One atomic change inside the world of one document.
 ///
 /// An update never carries the document id: it is always applied to the world of
-/// the document named by the enclosing [`WorkspaceDeltaUpdate::World`]. Every
-/// handle is the slot the object occupies; insertions are replayed into that
-/// slot, so the object graph inside [`Element`], [`Line`] and [`Net`] stays valid
-/// without a wire projection.
+/// the document named by the enclosing [`WorkspaceDeltaUpdate::World`]. The same
+/// variants travel in both directions; a client proposal is validated by main
+/// before it enters the authoritative stream. Every handle is the slot the
+/// object occupies; insertions are replayed into that slot, so the object graph
+/// inside [`Element`], [`Line`] and [`Net`] stays valid without a wire projection.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorldDeltaUpdate {
     /// An element was inserted into the given slot.
