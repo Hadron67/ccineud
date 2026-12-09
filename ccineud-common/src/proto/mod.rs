@@ -26,17 +26,21 @@
 //! [`crate::world::World`]. It is session-only: it is never saved and never
 //! travels on the wire.
 //!
-//! Client edits are requests ([`c2s::WorkspaceCommand`] carrying a
-//! [`element::WorldUpdateRequest`]); main validates them, allocates the
-//! identities of any new objects, applies the change and answers with the
-//! authoritative [`s2c::ServerToClient::DocumentUpdate`] stream. The per-side
-//! extra data of a document ([`crate::world::Document::extra`]) never crosses
-//! the wire.
+//! Every state-changing client request carries a [`RequestId`] and receives
+//! exactly one correlated reply: [`s2c::ServerToClient::CommandResult`],
+//! [`s2c::ServerToClient::Saved`] or [`s2c::ServerToClient::OpenFailed`] (a
+//! `Ping` is answered by its `Pong` nonce instead). A reply says only whether the
+//! request was accepted or rejected; it never carries the resulting world
+//! state. Accepted edits are echoed as the authoritative
+//! [`s2c::ServerToClient::DocumentUpdate`] stream, which may arrive in the same
+//! tick or a later one. The per-side extra data of a document
+//! ([`crate::world::Document::extra`]) never crosses the wire.
 //!
-//! Terrain is part of the mirrored world. A document's finite terrain regions
-//! arrive with [`s2c::ServerToClient::NewDocument`]; tile edits and region
-//! additions/removals are ordinary world updates. Messages carry no revisions:
-//! they are applied in order.
+//! Terrain and the mirrored simulation run state are part of the world. A
+//! document's finite terrain regions and its current [`crate::world::SimState`]
+//! arrive with [`s2c::ServerToClient::NewDocument`]; tile edits, region
+//! additions/removals and simulation-state changes are ordinary world updates.
+//! Messages carry no revisions: they are applied in order.
 
 use std::{collections::HashMap, marker::PhantomData};
 
@@ -49,6 +53,41 @@ pub mod buffer;
 pub mod c2s;
 pub mod element;
 pub mod s2c;
+
+/// Correlation key of one client request.
+///
+/// The client allocates the value in its own per-session counter when it turns a
+/// user action into a request and the server echoes it in the single reply.
+/// Main never stores or deduplicates request ids: a duplicated request is
+/// applied twice, so clients must not retry automatically.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(u64);
+
+impl RequestId {
+    /// Builds a request identity from a raw counter value.
+    #[inline]
+    pub const fn new(index: u64) -> RequestId {
+        RequestId(index)
+    }
+
+    /// Raw counter value.
+    #[inline]
+    pub const fn index(self) -> u64 {
+        self.0
+    }
+}
+
+impl Encode for RequestId {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl Decode for RequestId {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(RequestId::new(u64::decode(source)?))
+    }
+}
 
 /// Identity of one object inside one document, stable across both replicas.
 ///
@@ -256,8 +295,9 @@ impl<T> Default for ObjIdMap<T> {
 /// Main keeps the authoritative aggregate in its document runtime and allocates
 /// every identity; a render replica keeps its own and fills it by binding the
 /// identities received in the `DocumentUpdate` stream. The value is
-/// session-only: it is not stored in [`crate::world::World`], not saved, not
-/// sent and not compared by [`crate::world::Workspace::sync_hash`].
+/// session-only: it is not stored in [`crate::world::World`], not saved and not
+/// sent. Wire identities are never reused, so a replica never needs a shared
+/// hash to detect a stale reference.
 #[derive(Clone, Debug, Default)]
 pub struct DocumentIds {
     /// Identity map of the document's world nets.
@@ -306,5 +346,19 @@ impl DocumentIds {
     /// Wire identity of a local line slot.
     pub fn identity_line(&self, line: Id<Line>) -> Option<ObjId<Line>> {
         self.lines.identity(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RequestId;
+    use ccineud_util::io::{Decode, Encode};
+
+    #[test]
+    fn request_ids_round_trip() {
+        let mut bytes = Vec::new();
+        RequestId::new(42).encode(&mut bytes).unwrap();
+        let mut source = &bytes[..];
+        assert_eq!(RequestId::decode(&mut source).unwrap(), RequestId::new(42));
     }
 }

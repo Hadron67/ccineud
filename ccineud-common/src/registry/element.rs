@@ -5,8 +5,8 @@
 //! A definition is *content*: `ccineud-main` interprets it, `ccineud-render` only
 //! draws it. Electrical primitives name a built-in variant of `ccineud-core`;
 //! structural primitives (internal networks, grounding points) are interpreted by
-//! main. Main compiles definition × dimension table into a build plan and
-//! assembles the object.
+//! main. Main evaluates the definition's expressions, builds its fixed port
+//! structure and assembles the object.
 //!
 //! Invariants enforced by [`crate::registry::Registries::validate`]:
 //! * every [`ElementPrimitive`] references an [`InternalNet`] that the builder
@@ -186,6 +186,11 @@ impl ElementPort {
 ///
 /// Instances are placed by referencing this definition, filling in the parameter
 /// values and connecting the external ports.
+///
+/// The port list is fixed by the definition: there is no dimension table or
+/// per-instance port count. A device with a different terminal count or phase
+/// count is a different definition, and a bus that needs more taps is built by
+/// chaining several fixed-port bus elements with wires or a tie breaker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementDef {
     /// Displayed name.

@@ -5,15 +5,22 @@
 //! [`WorldUpdateRequest`] describing the wanted change, never the identity of a
 //! new object: main is the only allocator of `DocId` and `ObjId`, validates the
 //! request and answers with the authoritative
-//! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] stream. Render never
-//! treats its own request as applied.
+//! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] stream.
+//!
+//! Every state-changing request carries a [`RequestId`] allocated by the
+//! client (a `Ping` is correlated by its nonce instead). The server sends
+//! exactly one correlated reply (`CommandResult`, `Saved` or `OpenFailed`); the
+//! reply says whether the request was accepted and never carries the resulting
+//! state. Render never treats its own request as applied: it waits for the reply
+//! to leave a placement mode or to clear an optimistic draft, and takes the
+//! world changes from the authoritative update stream.
 //!
 //! Every command addresses an open document by its [`DocId`] and the objects
-//! inside it by the `ObjId` received from main. A stale identity resolves to no
-//! object and is rejected, so a command from a divergent replica never silently
-//! edits a recycled slot. Divergence is detected with
-//! [`crate::world::Workspace::sync_hash`]; a replica that detects a gap
-//! reconnects or waits for a fresh snapshot instead of guessing.
+//! inside it by the `ObjId` received from main. Wire identities are never
+//! reused, so a stale identity resolves to no object and is rejected instead of
+//! silently editing whatever now occupies a recycled slot. Divergence is a bug:
+//! the ordered update stream is the only synchronization mechanism and there is
+//! no resync message.
 //!
 //! Terrain is part of the world: tile edits and terrain region additions or
 //! removals travel as ordinary [`WorldUpdateRequest`] values, so the terrain is
@@ -24,15 +31,16 @@ use ccineud_util::str::Str;
 use ccineud_util::io::{Decode, Encode};
 
 use crate::proto::element::WorldUpdateRequest;
+use crate::proto::RequestId;
 use crate::registry::tile::MapPreset;
 use crate::registry::RegistryKey;
-use crate::world::DocId;
+use crate::world::{DocId, SimScheme};
 
 /// One workspace-level command of a client.
 ///
 /// The same value travels in [`ClientToServer::Command`] and is kept by the
 /// main-side connection layer as its session intent, so the command set is
-/// defined once.
+/// defined once. The correlation id lives next to the command, not inside it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkspaceCommand {
     /// Creates an empty document from the content provider.
@@ -89,13 +97,22 @@ pub enum ClientToServer {
     },
     /// Opens a saved document; main reads and decodes it.
     OpenDocument {
+        /// Correlation id of this request.
+        request: RequestId,
         /// File path, interpreted by main through `ccineud-lib`.
         path: Box<str>,
     },
     /// One workspace-level command.
-    Command(WorkspaceCommand),
+    Command {
+        /// Correlation id of this request.
+        request: RequestId,
+        /// The command itself.
+        command: WorkspaceCommand,
+    },
     /// Saves a document; `path` overrides the document's current path.
     Save {
+        /// Correlation id of this request.
+        request: RequestId,
         /// Target document.
         doc: DocId,
         /// Destination path, or `None` to save in place.
@@ -128,6 +145,11 @@ impl Encode for ClientToServer {
 }
 
 /// Simulation control.
+///
+/// Commands are fire-and-forget requests: each is applied by a later tick and
+/// answered by one `CommandResult`. `SetSpeed` requires a positive finite factor
+/// no greater than [`crate::world::MAX_SPEED_FACTOR`]; `Step` advances a paused
+/// document by the requested number of steps, possibly across ticks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimCommand {
     /// Starts or resumes stepping.
@@ -152,11 +174,17 @@ pub enum SimCommand {
     },
 }
 
-/// Integration scheme selected by the user; mirrors the core's `Scheme`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SimScheme {
-    /// Trapezoidal rule.
-    Trapezoidal,
-    /// Implicit Euler.
-    ImplicitEuler,
+impl WorkspaceCommand {
+    /// Document the command addresses, or `None` when it creates a document.
+    pub fn doc(&self) -> Option<DocId> {
+        match self {
+            WorkspaceCommand::NewDocument { .. } => None,
+            WorkspaceCommand::CloseDocument { doc }
+            | WorkspaceCommand::DocumentRequest { doc, .. }
+            | WorkspaceCommand::Simulation { doc, .. }
+            | WorkspaceCommand::RequestFrame { doc }
+            | WorkspaceCommand::Undo { doc }
+            | WorkspaceCommand::Redo { doc } => Some(*doc),
+        }
+    }
 }

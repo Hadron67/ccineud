@@ -144,6 +144,6 @@ pub trait Host {
     /// Queues the write of one whole document file.
     ///
     /// The host copies `bytes`; the document format is produced by main's
-    /// `document` module.
+    /// [`DocumentStorage`](crate::world::DocumentStorage).
     fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]);
 }

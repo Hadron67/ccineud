@@ -32,11 +32,15 @@
 //! ## Content lifecycle
 //!
 //! [`Game`] keeps no registry of its own: each document's
-//! [`World`](ccineud_common::world::World) owns the registry it was created
-//! with, and that registry is immutable for the document's lifetime. A new
-//! document takes its registry from the [`ContentProvider`]; a registry that
-//! arrives in a message or a save is decoded with the document, and a schema
-//! mismatch is rejected there. There is no content reload.
+//! [`World`](ccineud_common::world::World) is the sole authority of the
+//! registries it was created with, and those registries are immutable for the
+//! world's lifetime. Two worlds may hold different registries.
+//!
+//! The [`ContentProvider`] is consulted only when a new, blank `World` is
+//! created; the returned registries become part of that world. An opened
+//! document decodes its own registries from the save (`World::decode`), and a
+//! document sent to a client carries a copy of them in `NewDocument`. A schema
+//! mismatch is rejected at decode time. There is no content reload.
 //!
 //! ## Failure policy
 //!
@@ -89,10 +93,12 @@ impl core::fmt::Display for StartupError {
     }
 }
 
-/// Source of the content registry for newly created documents.
+/// Source of the content registries for newly created blank worlds.
 ///
-/// The provider is consulted only when a new document is created; a document
-/// opened from a file carries its registry in the file.
+/// Every call may return a different registry set; the returned value becomes
+/// part of the new [`World`](ccineud_common::world::World) and is immutable for
+/// that world's lifetime. The provider is never consulted for an opened
+/// document: the world decodes its own registries from the save.
 pub trait ContentProvider {
     /// Returns the registry for one new document.
     fn registries(&mut self) -> Registries;
@@ -105,8 +111,9 @@ pub trait ContentProvider {
 /// extra data: every document pairs the shared part, which is mirrored to render
 /// by [`ccineud_common::proto::s2c::ServerToClient::NewDocument`] and
 /// [`ccineud_common::proto::s2c::ServerToClient::DocumentUpdate`], with main's
-/// private data (compiled circuit, bindings, simulation state and session-only
-/// identity tables). The terrain is inside the shared world, not extra data.
+/// private data (compiled circuit, bindings, main-only simulation scratch and
+/// session-only identity tables). The terrain and the mirrored simulation state
+/// are inside the shared world, not extra data.
 ///
 /// The session table holds transport state for N connections. Nothing in the
 /// game is specialized to exactly one render connection: every loop that sends
@@ -115,8 +122,10 @@ pub trait ContentProvider {
 /// Invariants:
 /// * every open document carries a runtime whose circuit matches that document's
 ///   shared world, and a closed document carries none;
-/// * a document's terrain is exactly `shared.world.terrain`; main keeps no second
-///   terrain copy;
+/// * a document's terrain and simulation run state are exactly
+///   `shared.world.terrain` and `shared.world.sim`; main keeps no second copy;
+/// * every world is the sole authority of its registries (`shared.world.regs()`);
+///   the provider is only used for a newly created blank world;
 /// * the game never holds a pending request that a cancelled operation cannot
 ///   recognize.
 pub struct Game<'a, R: 'a> {
@@ -177,7 +186,7 @@ impl<'a, R: ContentProvider> Game<'a, R> {
             &mut *self.reg_provider,
         );
         self.file_io
-            .tick(events, &mut self.connections, &self.workspace, host);
+            .tick(events, &mut self.connections, &mut self.workspace, host);
         self.connections.tick(events, &self.workspace, host);
     }
 }

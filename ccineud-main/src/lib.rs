@@ -25,7 +25,6 @@
 //! * [`file_io`] — asynchronous document file requests and their completions;
 //! * [`world`] — the authoritative workspace, the per-document runtime and the
 //!   world-to-core bindings;
-//! * [`sim`] — per-document simulation control, stepping and frames;
 //! * [`tick`] — the per-tick relay between the members;
 //! * [`game`] — the composition root and the fixed tick order.
 //!
@@ -38,6 +37,5 @@ pub mod connection;
 pub mod file_io;
 pub mod game;
 pub mod host;
-pub mod sim;
 pub mod tick;
 pub mod world;

@@ -14,7 +14,8 @@
 //!   queues the workspace snapshot (`NewDocument` plus the replay updates of
 //!   every open document) and moves the session to [`ClientState::Ready`];
 //! * a ready session's messages are decoded and published as [`SessionIntent`]s
-//!   carrying a [`WorkspaceCommand`] and [`FileIntent`]s (`Open`/`Save`);
+//!   carrying a [`RequestId`] and a [`WorkspaceCommand`], plus [`FileIntent`]s
+//!   (`Open`/`Save`) that also carry their request id;
 //! * a protocol error closes only that session with a `Fatal`; other sessions and
 //!   the workspace are unaffected.
 //!
@@ -26,6 +27,11 @@
 //! publishes are read by the workspace tick of the **next** tick. That one-tick
 //! delay is deliberate: the edit proposals received this tick are applied
 //! together with the next tick's document state.
+//!
+//! This layer never produces a business reply. Every intent carries its
+//! [`RequestId`]; the workspace or the file layer produces exactly one
+//! correlated reply (`CommandResult`, `Saved` or `OpenFailed`) in the tick that
+//! applies the request, and queues it on the originating session.
 //!
 //! ## Ordering
 //!
@@ -41,6 +47,7 @@ use std::collections::VecDeque;
 use ccineud_common::proto::buffer::ChannelBuffer;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::ServerToClient;
+use ccineud_common::proto::RequestId;
 use ccineud_common::world::DocId;
 use ccineud_util::slab::Slab;
 
@@ -149,12 +156,15 @@ impl ClientConnection {
 
 /// One command of a ready session addressed to the workspace.
 ///
-/// The client is kept because a failed command produces a diagnostic for the
-/// originating session only.
+/// The client is kept because the correlated reply is sent to the originating
+/// session only. The request id is echoed in that reply; it is not part of the
+/// command itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionIntent {
     /// Session that sent the command.
     pub client: ClientId,
+    /// Correlation id chosen by the client.
+    pub request: RequestId,
     /// The command itself.
     pub command: WorkspaceCommand,
 }
@@ -170,6 +180,8 @@ pub enum FileIntent {
     Open {
         /// Session that asked for the open.
         client: ClientId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
         /// File path, interpreted by the host.
         path: Box<str>,
     },
@@ -177,6 +189,8 @@ pub enum FileIntent {
     Save {
         /// Session that asked for the save.
         client: ClientId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
         /// Target document.
         doc: DocId,
         /// Destination path, or `None` to save in place.
@@ -234,7 +248,8 @@ impl ConnectionManager {
     ///
     /// This is the only place that sends frames and the only place that
     /// publishes intents. The published values are read by the next tick, except
-    /// the frames, which are sent in this tick.
+    /// the frames and replies queued by other members, which are sent in this
+    /// tick. No business reply is generated here.
     ///
     /// Inside the tick:
     /// * `Connected` creates a session, `Disconnected` removes it;

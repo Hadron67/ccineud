@@ -8,8 +8,9 @@
 //! * [`registry`]: the immutable content tables (element and line definitions,
 //!   tags, tile types with their state ranges, terrain presets, symbols and 3D
 //!   models) and their deterministic content hash;
-//! * [`world`]: the object model (elements, nets, lines and waypoints) and the
-//!   finite terrain regions stored in each world;
+//! * [`world`]: the object model (elements, nets, lines and waypoints), the
+//!   finite terrain regions, the registries and the mirrored simulation run
+//!   state owned by each world;
 //! * `content`: the built-in content pack, compiled only with the `content`
 //!   feature, which only `ccineud-main` enables.
 //!

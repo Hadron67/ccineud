@@ -20,10 +20,10 @@
 
 use std::fmt;
 
-/// A stable name in one expression namespace: a parameter key, a state variable
-/// key or a dimension key. The namespace is decided by the instruction that reads
-/// it, so one [`Symbol`] can name a parameter in one definition and a dimension
-/// in another.
+/// A stable name in one expression namespace: a parameter key or a state
+/// variable key. The namespace is decided by the instruction that reads it, so
+/// one [`Symbol`] can name a parameter in one definition and a state variable in
+/// another.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Symbol {
     Static(&'static str),

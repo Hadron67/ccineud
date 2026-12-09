@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use crate::connection::{ClientId, ConnectionManager};
 use crate::host::{FileRequestId, Host, HostError, HostEvent};
 use crate::world::ServerWorkspace;
+use ccineud_common::proto::RequestId;
 use ccineud_common::world::DocId;
 
 /// One pending file request, keyed by [`FileRequestId`].
@@ -32,6 +33,8 @@ pub enum FileRequest {
     Open {
         /// Session that asked for the open.
         client: ClientId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
         /// Path being read.
         path: Box<str>,
     },
@@ -39,6 +42,8 @@ pub enum FileRequest {
     Save {
         /// Session that asked for the save.
         client: ClientId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
         /// Document being saved.
         doc: DocId,
         /// Destination path.
@@ -59,6 +64,8 @@ pub struct FileWrite {
     pub doc: DocId,
     /// Session that asked for the save.
     pub client: ClientId,
+    /// Correlation id of the save request.
+    pub request: RequestId,
     /// Destination path, already resolved by the workspace.
     pub path: Box<str>,
     /// Encoded document file.
@@ -67,17 +74,22 @@ pub struct FileWrite {
 
 /// One completed file operation that the workspace must apply.
 ///
-/// A successful open is decoded and inserted by the workspace; its content
-/// registry comes from the file/provider and is sent to every session in
-/// `NewDocument`, not from a session-wide copy. A finished save updates the
-/// document's path, title and dirty flag and broadcasts the tab metadata as a
-/// `DocumentUpdate`. The session-facing answers (`Saved`/`OpenFailed`) are
-/// queued by [`FileIo`] directly, because the workspace does not address
-/// sessions.
+/// A successful open is decoded and inserted by the workspace; the world
+/// decodes its own registries from the file, and they are sent to every session
+/// in `NewDocument`, not from a session-wide copy. The workspace replies to the
+/// requesting session with `CommandResult::Applied` carrying the new document
+/// identity. A finished save updates the document's path, title and dirty flag
+/// and broadcasts the tab metadata as a `DocumentUpdate`; the session-facing
+/// answers (`Saved`/`OpenFailed`) are queued by [`FileIo`] directly, because the
+/// workspace does not address sessions.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileOutcome {
     /// A document file was read and must be decoded and inserted.
     Opened {
+        /// Session that asked for the open.
+        client: ClientId,
+        /// Correlation id of the open request.
+        request: RequestId,
         /// Path that was read.
         path: Box<str>,
         /// Raw file bytes.
@@ -85,6 +97,8 @@ pub enum FileOutcome {
     },
     /// A document save finished; the workspace updates the shared tab metadata.
     Saved {
+        /// Correlation id of the save request.
+        request: RequestId,
         /// Document that was saved.
         doc: DocId,
         /// Path that was written.
@@ -121,20 +135,24 @@ impl FileIo {
     /// Order inside the tick:
     /// 1. drain the `Open` intents published by the previous
     ///    [`ConnectionManager::tick`] into host read requests;
-    /// 2. drain [`ServerWorkspace::file_writes`] into host write requests;
+    /// 2. drain the workspace's encoded writes (see
+    ///    [`ServerWorkspace::take_file_writes`]) into host write requests; the
+    ///    workspace is taken mutably only for this drain and is not otherwise
+    ///    modified by the file layer;
     /// 3. apply [`HostEvent::FileRead`]/[`HostEvent::FileWritten`] to the request
-    ///    table; a successful read becomes a [`FileOutcome::Opened`], a failed
-    ///    read is answered with `OpenFailed` on the requesting session, and a
-    ///    write completion becomes a [`FileOutcome::Saved`] for the workspace and
-    ///    is answered with `Saved` on the requesting session (dropped when the
-    ///    document no longer exists);
+    ///    table; a successful read becomes a [`FileOutcome::Opened`] carrying the
+    ///    requesting client and request id, a failed read is answered with
+    ///    `OpenFailed` on the requesting session, and a write completion becomes
+    ///    a [`FileOutcome::Saved`] for the workspace and is answered with `Saved`
+    ///    on the requesting session (dropped when the document no longer
+    ///    exists); every answer carries the request id;
     /// 4. queue those answers on the session outboxes; the last
     ///    [`ConnectionManager::tick`] of the same tick sends them.
     pub fn tick(
         &mut self,
         events: &[HostEvent],
         conn: &mut ConnectionManager,
-        workspace: &ServerWorkspace,
+        workspace: &mut ServerWorkspace,
         host: &mut dyn Host,
     ) {
         let _ = (self, events, conn, workspace, host);

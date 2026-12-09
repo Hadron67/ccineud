@@ -31,6 +31,8 @@ pub(super) fn build(
     models: &Registry<Model3DDef>,
 ) -> Result<Registry<ElementDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
-    // TODO: add one ElementDef per device kind and per building.
+    // TODO: add one ElementDef per device kind and per building. Ports are
+    // fixed: a different terminal or phase count is a separate definition, and
+    // extra bus taps are separate fixed-port bus elements joined by wires.
     builder.finish().map_err(ContentError::from)
 }

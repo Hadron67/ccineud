@@ -13,9 +13,15 @@
 //! never part of this stream: render builds them by binding the identities in
 //! the `New*` updates. A stale identity therefore resolves to nothing and the
 //! update is rejected instead of silently editing another object. A lost or
-//! duplicated update is a bug, not a recoverable state; replicas are compared
-//! with [`crate::world::Workspace::sync_hash`], which covers the shared world
-//! and metadata but not the session-only identity tables.
+//! duplicated update is a bug, not a recoverable state; the ordered stream is
+//! the only synchronization mechanism and there is no resync message.
+//!
+//! Every client request is answered by exactly one correlated reply:
+//! [`ServerToClient::CommandResult`] for workspace commands,
+//! [`ServerToClient::Saved`] for saves and [`ServerToClient::OpenFailed`] for a
+//! failed open (an `OpenProgress` is progress, not the final reply). The reply
+//! carries only accept/reject status; the resulting world changes travel as the
+//! ordinary document update stream.
 //!
 //! Each document's [`crate::world::World`] carries its own content registry, so
 //! no session-wide registry is sent in the handshake.
@@ -27,12 +33,11 @@
 
 use ccineud_util::str::Str;
 
-use crate::proto::c2s::SimScheme;
 use crate::proto::element::WorldUpdate;
-use crate::proto::ObjId;
+use crate::proto::{ObjId, RequestId};
 use crate::registry::Registries;
 use crate::world::terrain::Terrain;
-use crate::world::{DocId, DocumentStatus, Element, Line, Net};
+use crate::world::{DocId, Element, Line, Net, SimScheme, SimState};
 
 use ccineud_util::io::{Decode, Encode};
 
@@ -43,27 +48,41 @@ pub enum ServerToClient {
     Welcome,
     /// Introduces a document and its metadata.
     ///
-    /// The replica starts with an empty [`crate::world::World`] built from
-    /// `reg`; main then sends the document's objects as `DocumentUpdate`
-    /// values. Sending this for an already open document is a protocol error.
+    /// The replica builds an empty [`crate::world::World`] from `reg`, installs
+    /// `terrain` and `sim`; main then sends the document's objects as
+    /// `DocumentUpdate` values. Sending this for an already open document is a
+    /// protocol error.
     NewDocument {
         /// Document identity, allocated by main.
         doc: DocId,
-        /// Content registry of this document.
+        /// Content registry of this document, copied from `world.regs()`.
+        ///
+        /// The replica uses it to build its own world; the same registry is also
+        /// encoded in the world's save format.
         reg: Registries,
         /// Complete finite terrain of this document.
         ///
         /// Decoded after `reg` and validated against its tile registry. Later
         /// terrain edits arrive as ordinary document updates.
         terrain: Terrain,
+        /// Mirrored simulation run state of this document.
+        sim: SimState,
         /// Displayed title.
         title: Str,
         /// File path, if the document has one.
         path: Option<Str>,
         /// Whether there are unsaved edits.
         dirty: bool,
-        /// Simulation phase shown in the tab.
-        status: DocumentStatus,
+    },
+    /// Reply to one client request, correlated by the request id.
+    ///
+    /// A reply never carries world state: an accepted edit is echoed by the
+    /// ordinary `NewDocument`/`DocumentUpdate` stream, possibly in a later tick.
+    CommandResult {
+        /// Request being answered.
+        request: RequestId,
+        /// Whether the request was accepted or rejected.
+        result: CommandResult,
     },
     /// One incremental change of one document.
     DocumentUpdate {
@@ -86,6 +105,8 @@ pub enum ServerToClient {
     },
     /// Result of a save request.
     Saved {
+        /// Request being answered.
+        request: RequestId,
         /// Target document.
         doc: DocId,
         /// Outcome.
@@ -118,10 +139,12 @@ pub enum ServerToClient {
     /// Progress of an asynchronous document open, addressed by path.
     ///
     /// Sent while the file is being read so that render can show progress for
-    /// an open that has no document identity yet. The final result is either the
-    /// document introduction in the workspace stream or
-    /// [`ServerToClient::OpenFailed`].
+    /// an open that has no document identity yet. This is not the final reply:
+    /// the request ends with `CommandResult::Applied` (carrying the new document
+    /// identity) or [`ServerToClient::OpenFailed`].
     OpenProgress {
+        /// Request being answered.
+        request: RequestId,
         /// Path being read.
         path: Box<str>,
         /// Bytes read so far.
@@ -131,6 +154,8 @@ pub enum ServerToClient {
     },
     /// An asynchronous document open failed; no document identity was occupied.
     OpenFailed {
+        /// Request being answered.
+        request: RequestId,
         /// Path that was opened.
         path: Box<str>,
         /// Human-readable reason, already localized by main.
@@ -140,8 +165,9 @@ pub enum ServerToClient {
 
 /// One document-level change.
 ///
-/// The world variant is the authoritative object update; the metadata and
-/// status variants carry the tab-visible part of the shared document state.
+/// The world variant is the authoritative object update; the metadata variant
+/// carries the tab-visible metadata and the simulation variant carries the
+/// mirrored run state.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocumentDelta {
     /// One operation on the document's object world.
@@ -155,8 +181,30 @@ pub enum DocumentDelta {
         /// Whether there are unsaved edits.
         dirty: bool,
     },
-    /// The simulation phase changed.
-    Status(DocumentStatus),
+    /// The mirrored simulation run state changed (phase, speed, scheme or time).
+    Sim(SimState),
+}
+
+/// Outcome of one client workspace command.
+///
+/// `doc` is the document the command addressed, or the newly created document
+/// for `NewDocument`. A rejection leaves the workspace unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CommandResult {
+    /// The command was validated and applied.
+    Applied {
+        /// Document the command addressed, or the newly created document.
+        doc: Option<DocId>,
+    },
+    /// The command was rejected and left the workspace unchanged.
+    Rejected {
+        /// Document the command addressed, when it had one.
+        doc: Option<DocId>,
+        /// Stable main-side error code; `0` is the generic rejection code.
+        code: u16,
+        /// Human-readable reason, already localized by main.
+        message: Box<str>,
+    },
 }
 
 impl Encode for ServerToClient {

@@ -2,10 +2,10 @@
 //! all owned by slot arenas.
 //!
 //! The world is pure data plus the small set of structural edits main performs
-//! on it. Simulation state (the compiled netlist, the run state, the
-//! configuration) lives in `ccineud-main`, not here: this crate must not depend
-//! on `ccineud-core`. Main mirrors the electrical part of the world into the
-//! core's netlist; the two sides exchange
+//! on it. Its mirrored simulation run state ([`SimState`]) is part of the world;
+//! the compiled netlist and the simulation configuration live in `ccineud-main`,
+//! not here: this crate must not depend on `ccineud-core`. Main mirrors the
+//! electrical part of the world into the core's netlist; the two sides exchange
 //! [`crate::proto::s2c::ServerToClient::NewDocument`],
 //! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] and
 //! [`crate::proto::c2s::WorkspaceCommand`] values: main applies validated client
@@ -14,10 +14,12 @@
 //! extra data of a document ([`Document::extra`]); only the shared part travels
 //! between the two sides.
 //!
-//! Terrain is part of the world: the map is infinite, but each document stores
-//! only a finite set of finite terrain regions ([`terrain::Terrain`]); outside
-//! them there is no terrain but objects may still be placed there. Because it is
-//! bounded, terrain is mirrored and saved with the rest of the object graph.
+//! Terrain and the content registries are part of the world: the map is
+//! infinite, but each document stores only a finite set of finite terrain
+//! regions ([`terrain::Terrain`]); outside them there is no terrain but objects
+//! may still be placed there. Terrain is bounded and the registries the world
+//! owns are immutable, so both are mirrored and saved with the rest of the
+//! object graph.
 //!
 //! There are two kinds of objects:
 //! * **Elements** are placed, occupy map tiles and never move on their own. They
@@ -53,7 +55,6 @@
 //! * `from_port <= to_port`, and each line waypoint is listed in the referenced
 //!   element's `waypoints_lines` slot with the same line and position.
 
-pub mod sync;
 pub mod terrain;
 
 use std::fmt;
@@ -273,7 +274,8 @@ impl fmt::Display for WorldError {
     }
 }
 
-/// The electrical world: registries, terrain and the object arenas.
+/// The electrical world: registries, terrain, simulation run state and the
+/// object arenas.
 ///
 /// The map is infinite, but terrain is bounded: [`World::terrain`] holds a
 /// finite set of finite regions and nothing outside them. The whole value is
@@ -282,17 +284,26 @@ impl fmt::Display for WorldError {
 /// session-only translation tables of [`crate::proto::DocumentIds`], which are
 /// not stored here.
 ///
-/// Elements are immovable and occupy map tiles; lines connect element ports and
-/// may pass through element waypoints. Neither placement is restricted by the
+/// The world is the sole authority of its content: the [`Registries`] acquired
+/// when it was created live inside it and never change afterwards. Two worlds
+/// may hold different registries. Opening a saved world decodes its own
+/// registries from the save; the platform content provider is only consulted
+/// when a new, empty world is created.
+///
+/// Elements are placed by their transform; lines connect element ports and may
+/// pass through element waypoints. Neither placement is restricted by the
 /// terrain regions: objects may sit outside every region.
 ///
-/// Saving writes the terrain followed by the object arenas.
+/// [`World`] is encoded as its registries, then its finite terrain, then its
+/// [`SimState`], then the three object arenas.
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
-    /// Content the world was built against.
-    pub regs: Registries,
+    /// Content this world was created against; immutable for its lifetime.
+    regs: Registries,
     /// Finite terrain regions of the document.
     pub terrain: Terrain,
+    /// Simulation run state of the document.
+    pub sim: SimState,
     /// Electrical nodes.
     pub nets: Slab<Net>,
     /// Element instances.
@@ -328,18 +339,30 @@ pub struct DisconnectChange {
 }
 
 impl World {
-    /// A blank world on top of a registry clone: no object and no terrain.
+    /// A blank world on top of the registries it will own: no object and no
+    /// terrain.
+    ///
+    /// The world takes ownership of `regs` and becomes their sole authority;
+    /// they cannot be replaced afterwards. This is the only construction path
+    /// that receives registries from the content provider. A saved world is
+    /// rebuilt with [`World::decode`](Decode::decode) instead.
     ///
     /// A new document installs its terrain from the map preset with
-    /// [`World::apply_preset`]; an opened document installs the saved terrain.
+    /// [`World::apply_preset`]; the simulation starts paused at time zero.
     pub fn new(regs: Registries) -> World {
         World {
             regs,
             terrain: Terrain::default(),
+            sim: SimState::default(),
             nets: Slab::new(),
             elements: Slab::new(),
             lines: Slab::new(),
         }
+    }
+
+    /// The immutable content tables this world was created against.
+    pub fn regs(&self) -> &Registries {
+        &self.regs
     }
 
     /// Replaces the terrain with the finite regions generated from a map preset.
@@ -348,7 +371,8 @@ impl World {
     /// [`MapRegion`](crate::registry::tile::MapRegion) sources and validated
     /// against [`World::regs`]. This is the creation path of a new document; the
     /// runtime edits use [`World::set_tiles`], [`World::add_terrain_region`] and
-    /// [`World::remove_terrain_region`].
+    /// [`World::remove_terrain_region`]. The preset only replaces terrain; the
+    /// simulation run state is whatever [`World::new`] installed.
     pub fn apply_preset(&mut self, preset: &MapPreset) -> Result<(), TerrainError> {
         let _ = preset;
         todo!("generate the preset's finite regions into self.terrain")
@@ -598,47 +622,20 @@ impl World {
         todo!("set_element_param")
     }
 
-    /// Checks the object and terrain invariants; used by document loading and by
-    /// the integration harness.
+    /// Checks the object, terrain and simulation-state invariants; used by
+    /// document loading and by the integration harness.
     ///
     /// The walk is non-recursive: every element, net and line is visited once from
     /// the arenas. For each element it also checks that the internal network
     /// slots and nodes line up with the definition and that each external port
     /// group resolves to one node. The terrain geometry is checked by
     /// [`Terrain::check_invariants`], and every stored tile state is checked
-    /// against the world's immutable tile registry.
+    /// against the world's immutable tile registry. The simulation state must
+    /// have a positive, finite speed, a finite non-negative time and a status
+    /// valid for a loaded document.
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         let _ = self;
-        todo!("walk the terrain, elements, nets and lines")
-    }
-
-    /// Serializes the terrain and the object arenas.
-    ///
-    /// The terrain is written first, then the three arenas in a fixed order; the
-    /// document file adds the content header.
-    /// Element instances are written whole, including their internal networks
-    /// and element-private nodes, so an opened document reproduces the same
-    /// internal topology without recomputing it.
-    /// Vacant slots are preserved (`Slab::entry` / `Slab::from_entries`) so that
-    /// handles in other parts of the document keep addressing the same objects.
-    pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (sink, self);
-        todo!("write the terrain and the three arenas")
-    }
-
-    /// Reads terrain and object arenas written by [`World::save`] against the
-    /// given registry.
-    ///
-    /// The content header is checked by the document loader before this is
-    /// called; a mismatching schema or content hash is rejected there, never a
-    /// silently reinterpreted world. The decoded terrain is validated against
-    /// `regs.tiles`.
-    pub fn load<R: Read + ?Sized>(
-        source: &mut R,
-        regs: Registries,
-    ) -> Result<World, CodecError<R::Err>> {
-        let _ = (source, regs);
-        todo!("read the terrain and the three arenas")
+        todo!("walk the terrain, simulation state, elements, nets and lines")
     }
 
     /// Checks that an endpoint addresses an existing element and a declared
@@ -650,12 +647,37 @@ impl World {
     }
 }
 
-/// Encodes a world through [`World::save`]. There is deliberately no `Decode`
-/// implementation: decoding needs the registry, so callers use [`World::load`].
+/// Encodes a world together with the registries it owns.
+///
+/// Layout: the [`Registries`] first (schema version, content hash and every
+/// table), then the finite terrain, the [`SimState`], and the three object
+/// arenas in fixed order. Element instances are written whole, including their
+/// internal networks and element-private nodes, so a decoded document
+/// reproduces the same internal topology without recomputing it. Vacant slots
+/// are preserved (`Slab::entry` / `Slab::from_entries`) so handles in other
+/// parts of the document keep addressing the same objects.
+///
+/// The registries are part of the world, so a save needs no external content
+/// header and no external registry argument.
 impl Encode for World {
-    /// Delegates to [`World::save`].
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.save(sink)
+        let _ = (sink, self);
+        todo!("write the registries, the terrain, the simulation state and the arenas")
+    }
+}
+
+/// Decodes a world written by [`World::encode`](Encode::encode).
+///
+/// The registries are decoded first and their schema is checked against
+/// [`crate::registry::SCHEMA_VERSION`]; a mismatching schema is rejected before
+/// any table is reinterpreted. The decoded terrain, tile states and object
+/// references are validated against those registries. A corrupted save is
+/// rejected here; it is never silently reinterpreted against the platform's
+/// current content.
+impl Decode for World {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        let _ = source;
+        todo!("read the registries, the terrain, the simulation state and the arenas")
     }
 }
 
@@ -674,22 +696,83 @@ pub enum DocumentStatus {
     Faulted,
 }
 
+/// Integration scheme selected by the user; mirrors the core's `Scheme`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SimScheme {
+    /// Trapezoidal rule.
+    Trapezoidal,
+    /// Implicit Euler.
+    ImplicitEuler,
+}
+
+/// Upper bound of the simulation speed factor.
+///
+/// The speed factor is positive and finite; the user-facing presets top out at
+/// 600× real time.
+pub const MAX_SPEED_FACTOR: f32 = 600.0;
+
+/// Mirrored simulation run state of one document.
+///
+/// This is part of [`World`], so every replica sees the same phase, speed,
+/// integration scheme and simulation time. Main-only transient data (pending
+/// step requests, diagnostics and the last frame) is not part of this value;
+/// it stays in main's document runtime.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimState {
+    /// Simulation phase shown in the tab; a document steps only when
+    /// [`DocumentStatus::Running`].
+    pub status: DocumentStatus,
+    /// Speed factor applied to the wall-clock budget; positive, finite and at
+    /// most [`MAX_SPEED_FACTOR`].
+    pub speed: f32,
+    /// Integration scheme asked for by the user; mirrors the core's `Scheme`.
+    pub scheme: SimScheme,
+    /// Simulation time of the last accepted step, in seconds.
+    pub time: f64,
+}
+
+impl SimState {
+    /// A paused document at time zero, real-time speed and the trapezoidal
+    /// rule: the state of a freshly created document.
+    pub fn new() -> SimState {
+        SimState {
+            status: DocumentStatus::Paused,
+            speed: 1.0,
+            scheme: SimScheme::Trapezoidal,
+            time: 0.0,
+        }
+    }
+
+    /// Whether the document tick should advance this document.
+    pub fn running(&self) -> bool {
+        matches!(self.status, DocumentStatus::Running)
+    }
+}
+
+impl Default for SimState {
+    /// A paused document at time zero.
+    fn default() -> SimState {
+        SimState::new()
+    }
+}
+
 /// The part of a document that both sides hold identically: its electrical
-/// object world (including the finite terrain regions) and the tab metadata
-/// both sides display.
+/// object world (including the finite terrain regions and the simulation run
+/// state) and the tab metadata both sides display.
 ///
 /// This is the only part of a document that crosses the workspace wire form. It
 /// is stored as [`Document::shared`]; each side adds its own private
 /// [`Document::extra`] on top and never sends it.
 ///
-/// The content registry inside [`SharedDocumentPart::world`] belongs to the
-/// document. It travels in
+/// The content registry inside [`SharedDocumentPart::world`] belongs to that
+/// world. It is encoded by the world's own codec and travels in
 /// [`crate::proto::s2c::ServerToClient::NewDocument`] when the document is
-/// introduced; a replica builds its world from that registry. It is not encoded
-/// by [`World::save`] and is not a session-wide value.
+/// introduced; a replica builds its world from the same registry. It is never a
+/// session-wide value and never changes after the world is created.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SharedDocumentPart {
-    /// The document's electrical object world and its terrain.
+    /// The document's electrical object world, its terrain and its simulation
+    /// run state.
     pub world: World,
     /// Displayed title (file stem, or "untitled N").
     pub title: Str,
@@ -697,8 +780,6 @@ pub struct SharedDocumentPart {
     pub path: Option<Str>,
     /// Whether there are unsaved edits.
     pub dirty: bool,
-    /// Simulation phase shown in the tab.
-    pub status: DocumentStatus,
 }
 
 /// One open document as held by one replica: the [`SharedDocumentPart`] both
@@ -706,9 +787,10 @@ pub struct SharedDocumentPart {
 ///
 /// Main's extra holds everything render neither needs nor may see: the compiled
 /// circuit, the bindings between circuit elements and world electrical
-/// elements, the simulation state, and the session-only
-/// [`crate::proto::DocumentIds`] tables. Render's extra holds its own
-/// `DocumentIds`. Terrain is not extra data: it is inside `shared.world`.
+/// elements, the main-only simulation scratch (pending steps, diagnostics and
+/// the last frame) and the session-only [`crate::proto::DocumentIds`] tables.
+/// Render's extra holds its own `DocumentIds`. Terrain and the mirrored
+/// simulation state are not extra data: they are inside `shared.world`.
 ///
 /// The extra data is derived from the shared part when the document is inserted
 /// or when the shared world changes; it is replica-private state and must never
@@ -717,7 +799,7 @@ pub struct SharedDocumentPart {
 ///
 /// Invariants:
 /// * `extra` stays consistent with `shared`: main's circuit is compiled from
-///   `shared.world`; the terrain is read from `shared.world.terrain`;
+///   `shared.world`; terrain and simulation state are read from `shared.world`;
 /// * a [`DocId`] names the same document on both sides even though the concrete
 ///   `E` differs.
 #[derive(Clone, Debug, PartialEq)]
@@ -777,12 +859,13 @@ impl Decode for DocId {
 /// [`crate::proto::DocumentIds`] translation tables live in the per-document
 /// extra data, never here.
 ///
-/// Terrain is part of each document's [`World`], so it is mirrored and compared
-/// with the other shared data. Tile and region edits travel as ordinary
+/// Terrain and the simulation run state are part of each document's [`World`],
+/// so they are mirrored with the other shared data. Tile and region edits and
+/// simulation-state changes travel as ordinary
 /// [`crate::proto::s2c::ServerToClient::DocumentUpdate`] values; there is no
-/// separate terrain stream. `sync_hash` covers documents and their whole worlds,
-/// including the finite terrain regions, but never the per-side extra data or
-/// the identity tables.
+/// separate terrain or simulation stream. Replicas trust the ordered update
+/// stream: wire identities are never reused, so a stale update resolves to no
+/// object and is rejected. Divergence is a bug, not a recoverable state.
 ///
 /// Invariants:
 /// * `docs` holds every open document once, in tab/creation order; every
@@ -839,5 +922,46 @@ impl<E> Workspace<E> {
 impl<E> Default for Workspace<E> {
     fn default() -> Workspace<E> {
         Workspace::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DocumentStatus, SimState, World};
+    use crate::registry::tile::TileRegistry;
+    use crate::registry::{ContentHash, Registries, Registry, SCHEMA_VERSION};
+
+    fn empty_registries() -> Registries {
+        Registries {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            l10n: Registry::default(),
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            symbol: Registry::default(),
+            model: Registry::default(),
+            element_def: Registry::default(),
+            line_def: Registry::default(),
+        }
+    }
+
+    #[test]
+    fn a_new_world_is_paused_at_zero_and_owns_its_registries() {
+        let world = World::new(empty_registries());
+        assert_eq!(world.sim, SimState::default());
+        assert_eq!(world.sim.time, 0.0);
+        assert!(!world.sim.running());
+        assert_eq!(world.regs().schema, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn running_is_derived_from_the_status() {
+        let mut sim = SimState::default();
+        assert!(!sim.running());
+        sim.status = DocumentStatus::Running;
+        assert!(sim.running());
+        sim.status = DocumentStatus::Faulted;
+        assert!(!sim.running());
     }
 }

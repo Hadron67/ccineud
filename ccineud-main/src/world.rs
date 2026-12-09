@@ -28,69 +28,59 @@
 //! `ServerWorkspace::tick` is the document owner: it applies the previous
 //! connection tick's intents, ticks every document (which applies edits and
 //! advances simulation) and encodes the requested saves.
-//! `ServerDocument::tick` is the single-document owner; terrain has no tick,
-//! because it is ordinary data inside the shared world. Neither function calls
-//! another member's `tick`; the one-tick delay of the connection intents is
-//! documented on those functions.
+//! `ServerDocument::tick` is the single-document owner; there is no separate
+//! simulation module. Terrain and the mirrored simulation state have no tick of
+//! their own, because they are ordinary data inside the shared world. Neither
+//! function calls another member's `tick`; the one-tick delay of the connection
+//! intents is documented on those functions.
+//!
+//! The circuit is built by module-local free functions ([`build_runtime`] and
+//! the incremental patch helpers), not by an assembler type. A validated update
+//! is applied to the shared world first and then mirrored into the circuit and
+//! the bindings in the same call; a core commit failure faults the document
+//! instead of rolling the world back.
 //!
 //! ## Invariants
 //!
 //! * every open document carries a runtime, and a closed document's runtime is
 //!   dropped with it;
-//! * `circuit` is compiled from that document's shared world, and the terrain is
-//!   exactly `shared.world.terrain`;
+//! * `circuit` is compiled from that document's shared world; terrain and the
+//!   mirrored simulation state are exactly `shared.world.terrain` and
+//!   `shared.world.sim`;
+//! * the world is the sole authority of its registries (`shared.world.regs()`);
+//!   main keeps no second copy and never replaces them;
 //! * [`CircuitBindings`] covers exactly the elements, lines and nets of the
 //!   shared world that the circuit models: no vacant object has a binding and no
-//!   modelled object is missing one;
-//! * bindings and circuit are replaced together; a world change never leaves a
-//!   half-updated binding, and a failed update keeps the previous runtime and
-//!   bindings intact;
+//!   modelled object is missing one; several ports or nets may share one core
+//!   node;
+//! * bindings and circuit are patched together; a rejected update leaves both
+//!   untouched, while a core commit failure keeps the world and the netlist in
+//!   step and faults the document;
 //! * a [`DocId`] names the same document on both replicas even though the
 //!   concrete runtime differs;
 //! * `ids` covers exactly the live objects of `shared.world` and is never saved.
 
 use std::collections::BTreeMap;
 
-use ccineud_common::proto::c2s::WorkspaceCommand;
+use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
-use ccineud_common::proto::s2c::{DocumentDelta, ServerToClient};
+use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity};
 use ccineud_common::proto::DocumentIds;
-use ccineud_common::world::sync::WorkspaceHash;
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{
     DocId, Document, Element, Line, Net, SharedDocumentPart, Workspace, World,
 };
+use ccineud_core::diag::{Diagnostics, Severity as CoreSeverity};
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode};
+use ccineud_util::str::Str;
 
 use crate::clock::{Clock, TickInfo};
 use crate::connection::{ClientId, ConnectionManager};
 use crate::file_io::{FileIo, FileWrite};
 use crate::game::ContentProvider;
-use crate::sim::SimState;
-
-/// Handle of one line group.
-///
-/// A line definition elaborates to one or more core branch elements. Multi-pole
-/// lines that are wired together share one group and therefore one binding set;
-/// a solo line is a group of one. The handle is main-private and is allocated by
-/// the assembler while the document is assembled.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LineGroupId(u32);
-
-impl LineGroupId {
-    /// Builds a group handle from a raw index.
-    pub const fn new(index: u32) -> LineGroupId {
-        LineGroupId(index)
-    }
-
-    /// Raw group index.
-    pub const fn index(self) -> u32 {
-        self.0
-    }
-}
 
 /// Core counterpart of one element instance.
 ///
@@ -116,14 +106,11 @@ pub struct ElementBinds {
 
 /// Core counterpart of one line instance.
 ///
-/// A line expands into a branch network; when several lines are part of the same
-/// physical group (for example the poles of one circuit), the group owns one set
-/// of branch elements and every member line points at it through `group`.
+/// A line expands into its own branch elements. Multi-conductor lines are
+/// separate [`Line`] objects; there is no group handle shared between them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineBinds {
-    /// Group the line belongs to.
-    pub group: LineGroupId,
-    /// Core branch elements of the group, in definition order.
+    /// Core branch elements of the line, in definition order.
     pub branches: Vec<Id<CoreElement>>,
 }
 
@@ -133,12 +120,12 @@ pub struct LineBinds {
 /// netlist addresses them by [`Id<CoreElement>`] and [`Id<CoreNode>`]. Main owns
 /// this map because it builds both from the same
 /// [`ccineud_common::world::World`]; render never sees it. A core element without an entry has no world counterpart, which is
-/// legal: the compiler and the assembler may add internal helpers.
+/// legal: the compiler and the runtime builder may add internal helpers.
 ///
-/// The map is rebuilt together with the circuit when the document is assembled,
-/// and patched locally when one element, one line or one net changes. Every
-/// patch is atomic with respect to the circuit: the two are swapped in as one
-/// unit, so no caller can observe a circuit with stale bindings.
+/// The map is built together with the circuit when the document is inserted,
+/// and patched locally by the assembly functions when one element, one line or
+/// one net changes. A patch and the circuit edit it belongs to are applied in
+/// the same call, so no caller observes a circuit with stale bindings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CircuitBindings {
     /// Bindings of every world element the circuit models.
@@ -148,9 +135,10 @@ pub struct CircuitBindings {
     /// Core node of every world net.
     ///
     /// A net is one electrical node of the world model; connecting two ports
-    /// merges nets, disconnecting splits one. The map follows those operations so
-    /// that an exposed internal network always uses the node of the world net it
-    /// is attached to.
+    /// merges nets, disconnecting splits one. Several world nets may map to the
+    /// same core node when an element internally shorts its ports: the values of
+    /// this map are allowed to repeat. Ports that share an `ElementNode` also
+    /// share the same `Id<CoreNode>` in `ElementBinds::port_node`.
     pub nets: BTreeMap<Id<Net>, Id<CoreNode>>,
 }
 
@@ -160,30 +148,36 @@ pub struct CircuitBindings {
 /// This is the concrete `E` of main's [`ccineud_common::world::Document`], and
 /// therefore of the authoritative workspace in [`crate::game::Game`]. It is
 /// derived from the document's shared part and never crosses the wire: the
-/// compiled circuit and bindings between the two, the simulation run state and
-/// the session-only identity tables. Terrain is not here: it is
-/// `shared.world.terrain`.
+/// compiled circuit and bindings between the two, main-only simulation scratch
+/// and the session-only identity tables. Terrain and the mirrored simulation
+/// state are not here: they are `shared.world.terrain` and `shared.world.sim`.
 ///
-/// The pending updates and the circuit and simulation state are written only by
-/// [`ServerDocument::apply_update`] and [`ServerDocument::tick`]; the rest of the
-/// crate reads them through the accessors.
+/// The pending updates and the circuit state are written only by
+/// [`ServerDocument::apply_update`], [`ServerDocument::apply_sim_command`] and
+/// [`ServerDocument::tick`]; the rest of the crate reads them through the
+/// accessors.
 ///
 /// Invariants:
 /// * `circuit` is compiled from the owning document's `shared.world`;
 /// * `bindings` maps exactly the objects of `shared.world` that the circuit
 ///   models;
-/// * `sim` describes the same document as `shared.status`;
+/// * `diagnostics` and `last_frame` are transient and never saved;
 /// * the runtime is rebuilt whenever the shared world is reloaded, never edited
-///   independently of it, and a failed rebuild leaves the previous runtime
-///   intact.
+///   independently of it.
 #[derive(Debug)]
 pub struct ServerDocument {
     /// Compiled simulation circuit.
     circuit: Circuit,
     /// Bindings between the circuit and the world electrical elements.
     bindings: CircuitBindings,
-    /// Run state, diagnostics and frame scratch of the document.
-    sim: SimState,
+    /// Steps requested while paused; consumed by the next document tick.
+    pending_steps: u32,
+    /// Last diagnostics of the document, most severe first.
+    diagnostics: Vec<DiagnosticWire>,
+    /// Last frame produced by the document, already sent or not.
+    last_frame: Option<Frame>,
+    /// Step size of the last accepted step, for the next frame.
+    last_step_dt: f64,
     /// Session-only translation between local slots and wire identities.
     ///
     /// Main is the only allocator; the tables are never saved, sent or compared.
@@ -192,18 +186,32 @@ pub struct ServerDocument {
     pending_updates: Vec<DocumentDelta>,
 }
 
+/// Encoded form of one saved document.
+///
+/// The world carries its own registries, terrain, simulation state and object
+/// arenas, so the save format needs no external content header and no external
+/// registry argument. The compiled circuit and the bindings are derived data:
+/// they are rebuilt with the runtime builder after decoding, never written to
+/// the file.
 pub struct DocumentStorage {
+    /// The whole shared world, including the registries it owns.
     pub world: World,
-    pub circuit: Circuit,
-    pub bindings: CircuitBindings,
+    /// Displayed title.
+    pub title: Str,
+    /// File path once the document has been saved or opened.
+    pub path: Option<Str>,
+    /// Whether there were unsaved edits when the document was encoded.
+    pub dirty: bool,
 }
 
 impl DocumentStorage {
+    /// Extracts the saved form of one open document.
     pub fn from_doc(doc: Document<ServerDocument>) -> Self {
         Self {
             world: doc.shared.world,
-            circuit: doc.extra.circuit,
-            bindings: doc.extra.bindings,
+            title: doc.shared.title,
+            path: doc.shared.path,
+            dirty: doc.shared.dirty,
         }
     }
 }
@@ -213,7 +221,8 @@ impl Encode for DocumentStorage {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        todo!()
+        let _ = (self, sink);
+        todo!("encode the world and the document metadata")
     }
 }
 
@@ -221,19 +230,46 @@ impl Decode for DocumentStorage {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        todo!()
+        let _ = source;
+        todo!("decode the world and the document metadata")
     }
 }
 
 impl ServerDocument {
     /// Builds the runtime of a freshly inserted document.
     ///
-    /// The shared world already carries its terrain; the circuit is compiled from
-    /// it and the bindings are built by the assembler. The call is atomic: on
+    /// The shared world already carries its registries, terrain and simulation
+    /// state. The circuit and the bindings are built by [`build_runtime`], which
+    /// is a free function rather than an assembler type. The call is atomic: on
     /// failure nothing is returned and the caller must not insert the document.
     pub fn new(shared: &SharedDocumentPart) -> Result<ServerDocument, WorkspaceError> {
         let _ = shared;
         todo!("build the circuit and bindings of the document")
+    }
+
+    /// Applies one simulation command to this document.
+    ///
+    /// Updates `doc.shared.world.sim` and queues the matching
+    /// [`DocumentDelta::Sim`] on `pending_updates`. `Faulted` documents reject
+    /// `Run`/`Step`; an invalid speed or a zero step count is rejected without
+    /// touching the state.
+    pub fn apply_sim_command(
+        doc: &mut Document<Self>,
+        command: SimCommand,
+    ) -> Result<(), WorkspaceError> {
+        let _ = (doc, command);
+        todo!("validate the command and update the mirrored simulation state")
+    }
+
+    /// Builds one frame for a document, even while it is paused.
+    ///
+    /// Reads the circuit's current output columns and maps circuit handles back
+    /// to world handles through the one-way bindings and the session identity
+    /// tables. The frame is transient: it is never saved and never enters the
+    /// workspace.
+    pub fn build_frame(doc: &mut Document<Self>) -> Result<Frame, WorkspaceError> {
+        let _ = doc;
+        todo!("refresh the output columns and build a frame")
     }
 
     /// Checks this runtime against the owning document's shared part.
@@ -241,8 +277,8 @@ impl ServerDocument {
     /// The check is read-only and non-recursive: it verifies that the circuit's
     /// shape matches the bindings, and checks that the binding maps cover exactly
     /// the modelled world objects and that `ids` covers exactly the live world
-    /// objects. Terrain is checked by [`World::check_invariants`] through the
-    /// shared part.
+    /// objects. Terrain and the mirrored simulation state are checked by
+    /// [`World::check_invariants`] through the shared part.
     pub fn check_invariants(&self, shared: &SharedDocumentPart) -> Result<(), WorkspaceError> {
         let _ = (self, shared);
         todo!("compare circuit shape and binding coverage")
@@ -252,16 +288,20 @@ impl ServerDocument {
     ///
     /// This is the **only** place that mutates the shared world of a document on
     /// main. The update names objects by wire identity; it is resolved through
-    /// `ids`, never by trusting a slot handle from a peer, and
-    /// the shared [`World`], the compiled [`Circuit`] and the
-    /// [`CircuitBindings`] are updated together so no observer can see a
-    /// half-updated runtime. Terrain updates mutate [`World::terrain`] only; they
-    /// leave the circuit and bindings untouched.
+    /// `ids`, never by trusting a slot handle from a peer.
     ///
-    /// The call is atomic: a rejected update leaves the world, circuit, bindings
-    /// and `pending_updates` untouched and returns the error.
-    /// On success the accepted update is appended to `pending_updates`; it is
-    /// broadcast later by [`crate::world::ServerWorkspace::tick`].
+    /// Validation runs first and rejects the whole update before anything is
+    /// mutated. Once accepted, the shared [`World`] is changed, then
+    /// [`apply_runtime_update`] patches the compiled [`Circuit`] and the
+    /// [`CircuitBindings`] together, and [`commit_runtime`] commits the core
+    /// edits. A core compile or initial-plan failure does not roll the world
+    /// back: the world and the netlist stay in step, the document becomes
+    /// `Faulted`, and the failure is broadcast as diagnostics.
+    ///
+    /// Terrain and simulation-state updates mutate the shared world only and
+    /// leave the circuit and bindings untouched. On success the accepted update
+    /// is appended to `pending_updates`; it is broadcast later by
+    /// [`crate::world::ServerWorkspace::tick`].
     ///
     /// New-object identities were already allocated by
     /// [`ServerDocument::apply_request`] or by
@@ -272,9 +312,7 @@ impl ServerDocument {
         update: &WorldUpdate,
     ) -> Result<(), WorkspaceError> {
         let _ = (doc, update);
-        todo!(
-            "resolve the wire update, apply it to the world, circuit and bindings, then record it"
-        )
+        todo!("resolve the wire update, apply it to the world, then patch the circuit and bindings")
     }
 
     /// Applies one client request and records the resulting authoritative
@@ -283,9 +321,11 @@ impl ServerDocument {
     /// Main resolves the existing `ObjId`s, allocates the identities of every
     /// new object, builds the primitive [`WorldUpdate`] sequence (a new element
     /// followed by its name/parameter updates, a complete new line, net merge
-    /// steps, terrain tiles and region edits, and so on), and applies each step
-    /// through [`ServerDocument::apply_update`]. A multi-step request is
-    /// transactional: a failure leaves the document exactly as before.
+    /// steps, terrain tiles and region edits, and so on), validates the request
+    /// as a whole, and applies each step through [`apply_runtime_update`] with a
+    /// single commit at the end. Validation failures leave the document exactly
+    /// as before; a core commit failure faults the document after all steps have
+    /// been applied.
     pub fn apply_request(
         doc: &mut Document<Self>,
         request: WorldUpdateRequest,
@@ -309,8 +349,8 @@ impl ServerDocument {
     /// The sequence starts from an empty object replica and reproduces the
     /// current shared world's objects: elements with their names/parameters,
     /// empty nets plus their terminal connections, and complete lines with
-    /// endpoints, waypoints and parameters. Terrain is not replayed: `NewDocument`
-    /// already carries the current [`World::terrain`]. It is used after
+    /// endpoints, waypoints and parameters. Terrain and simulation run state are
+    /// not replayed: `NewDocument` already carries them. It is used after
     /// `NewDocument` for a new session and after an opened document is inserted.
     pub fn replay(doc: &Document<Self>) -> Vec<DocumentDelta> {
         let _ = doc;
@@ -337,30 +377,29 @@ impl ServerDocument {
         &self.bindings
     }
 
-    /// Simulation state of this document.
-    pub(crate) fn sim(&self) -> &SimState {
-        &self.sim
-    }
-
-    /// Mutable simulation state of this document.
-    pub(crate) fn sim_mut(&mut self) -> &mut SimState {
-        &mut self.sim
-    }
-
     /// Advances one document by exactly one tick.
     ///
-    /// This is the single-document owner. In order, it:
-    /// 1. processes the edits already applied by the workspace command pass;
-    /// 2. advances the simulation according to `info` and `sim.running`, turns
-    ///    core step reports and diagnostics into wire diagnostics and updates the
-    ///    shared status;
-    /// 3. queues the outgoing frames and diagnostics on the session outboxes;
-    ///    the final `ConnectionManager::tick` sends them.
+    /// This is the single-document owner; there is no separate simulation module.
+    /// The edits of the current connection tick have already been applied by
+    /// [`crate::world::ServerWorkspace::tick`], and `shared.world.sim` holds the
+    /// mirrored run state. In order, the tick:
+    /// 1. does nothing for `Loading`;
+    /// 2. does nothing for `Faulted`, dropping any pending step request;
+    /// 3. for `Running`, advances toward
+    ///    `sim.time + wall_dt_ms / 1000 * sim.speed`, taking at most
+    ///    `info.max_steps` core steps;
+    /// 4. for `Paused`, takes at most `min(pending_steps, info.max_steps)` core
+    ///    steps from the pending step request;
+    /// 5. after every accepted step, updates `sim.time` and queues one
+    ///    [`DocumentDelta::Sim`]; if at least one step was accepted, builds a
+    ///    frame and queues it on every ready session;
+    /// 6. replaces the document diagnostics with the converted core diagnostics
+    ///    and queues `Diagnostics` when the list changed; a core error faults the
+    ///    document and is queued the same way.
     ///
-    /// The edits of the current connection tick are not visible here: they are
-    /// applied by [`crate::world::ServerWorkspace::tick`] before this is called.
-    /// The messages queued here are sent in the current tick. Terrain has no tick
-    /// of its own: edits already landed in `shared.world.terrain`.
+    /// The messages queued here are sent by the final `ConnectionManager::tick`
+    /// of the same tick. Terrain has no tick of its own: edits already landed in
+    /// `shared.world.terrain`.
     pub fn tick(
         doc_id: DocId,
         doc: &mut Document<Self>,
@@ -373,7 +412,7 @@ impl ServerDocument {
 }
 
 /// Failure of a workspace operation.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceError {
     /// The document identity is unknown.
     Vacant,
@@ -383,6 +422,12 @@ pub enum WorkspaceError {
     RuntimeMismatch(&'static str),
     /// Terrain generation or a terrain edit was rejected.
     Terrain(TerrainError),
+    /// A simulation command parameter is out of range.
+    BadParameter(&'static str),
+    /// The command is recognized but not implemented yet.
+    Unsupported(&'static str),
+    /// The runtime could not be built or committed; carries a short summary.
+    Core(Box<str>),
     /// An invariant of the workspace was violated.
     Invariant(&'static str),
 }
@@ -399,6 +444,11 @@ impl core::fmt::Display for WorkspaceError {
                 )
             }
             WorkspaceError::Terrain(error) => error.fmt(f),
+            WorkspaceError::BadParameter(message) => write!(f, "invalid parameter: {message}"),
+            WorkspaceError::Unsupported(message) => {
+                write!(f, "unsupported operation: {message}")
+            }
+            WorkspaceError::Core(message) => write!(f, "runtime failure: {message}"),
             WorkspaceError::Invariant(message) => {
                 write!(f, "workspace invariant violated: {message}")
             }
@@ -412,8 +462,7 @@ impl core::fmt::Display for WorkspaceError {
 /// `Workspace<ServerDocument>`: it is the only place that inserts or removes
 /// documents, so it can guarantee that the shared part and the runtime enter and
 /// leave together. It also produces the shared projection that is sent to
-/// render, the [`WorkspaceHash`] used by tests to detect divergence and the
-/// encoded file writes requested by the sessions.
+/// render and the encoded file writes requested by the sessions.
 ///
 /// The workspace is not a per-session value: there is exactly one, and every
 /// ready session mirrors it. Per-session state (the outbox) lives in
@@ -445,11 +494,13 @@ impl ServerWorkspace {
         }
     }
 
-    /// Fingerprint of the shared part, for tests and debug builds.
+    /// Takes the encoded document files produced by the last [`ServerWorkspace::tick`].
     ///
-    /// This is not sent over the wire and never used to repair a replica.
-    pub fn sync_hash(&self) -> WorkspaceHash {
-        self.ws.sync_hash()
+    /// [`FileIo::tick`](crate::file_io::FileIo::tick) drains this in the same tick
+    /// and submits the writes to the host; the workspace does not touch the file
+    /// layer directly.
+    pub(crate) fn take_file_writes(&mut self) -> Vec<FileWrite> {
+        std::mem::take(&mut self.file_writes)
     }
 
     /// Applies one command published by the connection layer.
@@ -460,14 +511,20 @@ impl ServerWorkspace {
     /// to [`ServerDocument::apply_request`]. The call is atomic per command: a
     /// rejected value leaves the workspace unchanged.
     ///
-    /// `regs` supplies the content registry of a newly created document; an
-    /// opened document carries its own.
+    /// The returned `Option<DocId>` is the document identity created by
+    /// `NewDocument`; other commands return `None`. The result is not sent by
+    /// this function: [`ServerWorkspace::tick`] turns it into the correlated
+    /// `CommandResult` reply for the originating session.
+    ///
+    /// `regs` supplies the content registries for a newly created blank
+    /// [`World`]; an opened document decodes its own registries from the save and
+    /// never consults the provider.
     pub fn apply_command(
         &mut self,
         client: ClientId,
         command: WorkspaceCommand,
         regs: &mut dyn ContentProvider,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<Option<DocId>, WorkspaceError> {
         let _ = (self, client, command, regs);
         todo!("apply one workspace command")
     }
@@ -484,28 +541,13 @@ impl ServerWorkspace {
         todo!("allocate a DocId and append the document")
     }
 
-    /// Removes a document; returns it when it was open.
-    pub fn remove_document(&mut self, doc: DocId) -> Option<Document<ServerDocument>> {
-        self.ws.remove(doc)
-    }
-
-    /// Reads one open document.
-    pub(crate) fn document(&self, doc: DocId) -> Option<&Document<ServerDocument>> {
-        self.ws.get(doc)
-    }
-
-    /// Mutable access to one open document.
-    pub(crate) fn document_mut(&mut self, doc: DocId) -> Option<&mut Document<ServerDocument>> {
-        self.ws.get_mut(doc)
-    }
-
     /// Builds the complete snapshot a new session needs.
     ///
     /// In workspace order, every open document is introduced with
-    /// [`ServerToClient::NewDocument`] (carrying its current terrain) followed by
-    /// its object replay updates. A new session starts from an empty replica, so
-    /// this is the only way it learns the current state without a whole-workspace
-    /// message.
+    /// [`ServerToClient::NewDocument`] (carrying the document's registries,
+    /// terrain and simulation run state) followed by its object replay updates.
+    /// A new session starts from an empty replica, so this is the only way it
+    /// learns the current state without a whole-workspace message.
     pub fn snapshot(&self) -> Vec<ServerToClient> {
         let _ = self;
         todo!("emit NewDocument plus the replay stream of every open document")
@@ -519,7 +561,8 @@ impl ServerWorkspace {
     ///    the previous [`FileIo::tick`] (insert an opened document, update the tab
     ///    metadata of a saved one, drop a failed one), applies the previous
     ///    connection tick's [`WorkspaceCommand`]s and queues
-    ///    `NewDocument`/`CloseDocument` for the sessions;
+    ///    `NewDocument`/`CloseDocument` for the sessions; every command is
+    ///    answered on the originating session with exactly one `CommandResult`;
     /// 2. visits the documents in workspace (tab) order and calls
     ///    [`ServerDocument::tick`];
     /// 3. reads the previous connection tick's `Save` intents, encodes the
@@ -528,7 +571,8 @@ impl ServerWorkspace {
     /// 4. removes closed documents; their terrain is part of the shared world, so
     ///    there is no separate terrain cleanup;
     /// 5. drains every document's `pending_updates` and sends `DocumentUpdate`
-    ///    values in order.
+    ///    values in order; simulation deltas and frames queued by the document
+    ///    ticks leave in the same outbox flush.
     ///
     /// The document-level commands and file outcomes are one tick old: they were
     /// published by members that run later in the same tick. The messages queued
@@ -542,5 +586,169 @@ impl ServerWorkspace {
     ) {
         let _ = (self, clock, conn, file_io, regs);
         todo!("apply file outcomes and commands, tick documents, encode saves, broadcast updates and remove closed documents")
+    }
+}
+
+/// Seed of one zero-impedance component to rebuild after a port or net change.
+///
+/// Ports that share an `ElementNode` and world nets attached through those ports
+/// form one electrical component; all member terminals must end up on one core
+/// node. The seed selects the component to recompute.
+enum ComponentSeed {
+    /// Recompute the component that contains this world net.
+    Net(Id<Net>),
+    /// Recompute the component that contains this element's ports.
+    Element(Id<Element>),
+}
+
+/// Builds the whole circuit and bindings of one world.
+///
+/// This is the only whole-world builder: it is used by [`ServerDocument::new`],
+/// by tests, and as the recovery path when an internal runtime error leaves the
+/// incremental state unusable. It reads the registries from `world.regs()`.
+fn build_runtime(world: &World) -> Result<(Circuit, CircuitBindings), Diagnostics> {
+    let _ = world;
+    todo!("build the circuit and the bindings from the whole world")
+}
+
+/// Applies one accepted world update to the circuit and the bindings.
+///
+/// The world has already been mutated by [`ServerDocument::apply_update`]; this
+/// function mirrors the change into the compiled circuit and the one-way
+/// bindings. `commit` runs [`commit_runtime`] after the patch; a batch request
+/// passes `false` for every step and commits once at the end.
+///
+/// The patch is local to the element, line, net or terrain the update names.
+/// `port_node` and `net_node` entries may legitimately contain the same
+/// `Id<CoreNode>` for several ports or nets; attach/detach and net merges call
+/// [`recompute_component`] instead of assuming a one-to-one mapping.
+fn apply_runtime_update(
+    doc: &mut Document<ServerDocument>,
+    update: &WorldUpdate,
+    commit: bool,
+) -> Result<(), WorkspaceError> {
+    let _ = (doc, update, commit);
+    todo!("patch the circuit and bindings for one accepted world update")
+}
+
+/// Commits the pending core edits of one document.
+///
+/// On success the document leaves `Faulted` and becomes `Paused` if it had been
+/// faulted, and the matching [`DocumentDelta::Sim`] is queued. On failure the
+/// document becomes `Faulted`, the core diagnostics are converted with
+/// [`diagnostics_to_wire`] and `Diagnostics` is queued; the world and the
+/// netlist stay in step, because the edit is not rolled back.
+fn commit_runtime(doc: &mut Document<ServerDocument>) {
+    let _ = doc;
+    todo!("finish core edits and map success or failure to the document state")
+}
+
+/// Rebuilds the core counterpart of one element instance.
+///
+/// Used when a parameter change can change the electrical primitives or their
+/// terminal count. Every core element and node owned by the previous instance is
+/// removed first; the new primitives are connected to the element's nodes and,
+/// for connected ports, to the nodes of their world nets.
+fn rebuild_element_runtime(
+    doc: &mut Document<ServerDocument>,
+    element: Id<Element>,
+) -> Result<(), WorkspaceError> {
+    let _ = (doc, element);
+    todo!("remove and rebuild one element's primitives and bindings")
+}
+
+/// Rebuilds the core counterpart of one line instance.
+///
+/// The line length is the first line parameter; it is recomputed from the
+/// polyline through the endpoint model ports and every waypoint anchor, then the
+/// line characteristics (resistance and inductance per kilometre) are evaluated
+/// to build the branch element.
+fn rebuild_line_runtime(
+    doc: &mut Document<ServerDocument>,
+    line: Id<Line>,
+) -> Result<(), WorkspaceError> {
+    let _ = (doc, line);
+    todo!("rebuild one line's branch elements and bindings")
+}
+
+/// Refreshes every line attached to a moved element.
+///
+/// A move or a waypoint change alters the geometric route and therefore the
+/// electrical length of the lines that touch the element. Those lines are
+/// rebuilt through [`rebuild_line_runtime`].
+fn refresh_attached_line_lengths(
+    doc: &mut Document<ServerDocument>,
+    moved: Id<Element>,
+) -> Result<(), WorkspaceError> {
+    let _ = (doc, moved);
+    todo!("recompute and rebuild every line attached to the moved element")
+}
+
+/// Recomputes one zero-impedance component after a port or net change.
+///
+/// Walks from `seed` through world nets (`Net::terminals`) and the element
+/// port-to-node mapping, picks one core node as the representative, migrates
+/// every terminal of the component to it, and updates the affected
+/// `CircuitBindings::nets`, `ElementBinds::port_node` and
+/// `ElementBinds::net_node` entries. Duplicate `Id<CoreNode>` values in those
+/// arrays are the normal result when ports share an `ElementNode`.
+fn recompute_component(
+    doc: &mut Document<ServerDocument>,
+    seed: ComponentSeed,
+) -> Result<(), WorkspaceError> {
+    let _ = (doc, seed);
+    todo!("recompute the affected zero-impedance component")
+}
+
+/// Converts core diagnostics into wire diagnostics with wire object references.
+///
+/// The reverse lookup (core handle to world handle) is a one-shot scan of the
+/// one-way bindings; it is not cached, because the bindings are rebuilt whenever
+/// the world changes. The world handle is then translated to the session's
+/// [`ObjId`](ccineud_common::proto::ObjId) with the document's identity tables.
+/// A diagnostic whose target no longer exists keeps only its message and code.
+pub fn diagnostics_to_wire(
+    diagnostics: &Diagnostics,
+    bindings: &CircuitBindings,
+    ids: &DocumentIds,
+    time: f64,
+) -> Vec<DiagnosticWire> {
+    let _ = (diagnostics, bindings, ids, time);
+    todo!("map every core diagnostic to a DiagnosticWire")
+}
+
+/// Maps the core's severity onto the protocol severity.
+pub fn severity(severity: CoreSeverity) -> Severity {
+    match severity {
+        CoreSeverity::Error => Severity::Critical,
+        CoreSeverity::Warning => Severity::Warning,
+        CoreSeverity::Info => Severity::Normal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ServerWorkspace, WorkspaceError};
+
+    #[test]
+    fn an_empty_workspace_has_no_pending_file_writes() {
+        let mut workspace = ServerWorkspace::new();
+        assert!(workspace.take_file_writes().is_empty());
+    }
+
+    #[test]
+    fn workspace_errors_render_their_new_variants() {
+        assert_eq!(
+            WorkspaceError::BadParameter("speed").to_string(),
+            "invalid parameter: speed"
+        );
+        assert_eq!(
+            WorkspaceError::Unsupported("undo").to_string(),
+            "unsupported operation: undo"
+        );
+        assert_eq!(
+            WorkspaceError::Core("boom".into()).to_string(),
+            "runtime failure: boom"
+        );
     }
 }

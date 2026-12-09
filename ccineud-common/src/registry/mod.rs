@@ -4,12 +4,13 @@
 //! The tables describe *what content exists* (element and line definitions, tags,
 //! tiles with their state ranges, terrain presets, single-line symbols and 3D
 //! models); they contain no runtime state. `ccineud-main` obtains a [`Registries`]
-//! for each new document from its content provider; the registry is owned by
-//! that document's [`crate::world::World`] and is immutable for the document's
-//! lifetime. It travels in
-//! [`crate::proto::s2c::ServerToClient::NewDocument`], so `ccineud-render`
-//! receives the tables together with the document that uses them; each side
-//! interprets the document's own schema instead of a session-wide copy.
+//! only when it creates a new, blank [`crate::world::World`]; that world becomes
+//! the sole authority of the tables and they are immutable for its lifetime.
+//! Two worlds may hold different registries. A world's codec encodes its own
+//! registries, and [`crate::proto::s2c::ServerToClient::NewDocument`] carries a
+//! copy, so `ccineud-render` receives the tables together with the document
+//! that uses them; each side interprets the document's own schema instead of a
+//! session-wide copy.
 //!
 //! Determinism contract: every table is keyed by a stable ASCII key and stored
 //! in ascending key order, so the same content source always produces the same
@@ -475,9 +476,11 @@ impl ContentHasher {
 
 /// The full content registry of one [`crate::world::World`].
 ///
-/// Each document owns one registry, obtained from the main-side content provider
-/// when the document is created (or decoded from a saved document). The registry
-/// is immutable for the lifetime of its world and travels in
+/// Each [`crate::world::World`] owns exactly one registry. A new blank world
+/// receives it from the main-side content provider; an opened world decodes its
+/// own from the save. The registry is immutable for the lifetime of its world,
+/// and different worlds may hold different registries. It is encoded by the
+/// world's own codec and travels in
 /// [`crate::proto::s2c::ServerToClient::NewDocument`], so `schema` and
 /// `content_hash` travel with the document rather than in a separate handshake
 /// message. A registry whose `schema` does not match [`SCHEMA_VERSION`] is
