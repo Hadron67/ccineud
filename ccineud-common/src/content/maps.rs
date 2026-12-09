@@ -1,7 +1,7 @@
 //! Terrain presets of the first content pack.
 //!
-//! A preset only names a terrain recipe; it carries no objects. Objects of a
-//! starting scenario are not authored yet, and a document always starts with an
+//! A preset only names finite terrain regions; it carries no objects. Objects of
+//! a starting scenario are not authored yet, and a document always starts with an
 //! empty world on top of the preset's terrain.
 //!
 //! Presets are registry entries so that the "new document" menu is content-driven
@@ -24,7 +24,7 @@ pub(super) fn presets(
 ) -> Result<Registry<MapPreset>, ContentError> {
     let mut builder = RegistryBuilder::new();
     let _ = (l10n, tiles);
-    // TODO: add one MapPreset per terrain recipe, resolving state ids by tile key
-    // and setting its tile size.
+    // TODO: add one MapPreset per terrain recipe, with finite MapRegion entries
+    // resolving state ids by tile key and setting the preset's tile size.
     builder.finish().map_err(ContentError::from)
 }

@@ -33,12 +33,10 @@
 //! extra data of a document ([`crate::world::Document::extra`]) never crosses
 //! the wire.
 //!
-//! Terrain is the exception to full mirroring: render only loads a window of
-//! chunks and asks for it with [`c2s::TerrainViewCommand`]. The workspace carries the
-//! per-document [`crate::world::terrain::TerrainInfo`] but no chunk cells;
-//! terrain snapshots, deltas and unloads form an independent per-document
-//! stream. Messages carry no revisions: they are applied in order and never
-//! resent per chunk.
+//! Terrain is part of the mirrored world. A document's finite terrain regions
+//! arrive with [`s2c::ServerToClient::NewDocument`]; tile edits and region
+//! additions/removals are ordinary world updates. Messages carry no revisions:
+//! they are applied in order.
 
 use std::{collections::HashMap, marker::PhantomData};
 

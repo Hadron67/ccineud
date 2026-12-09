@@ -519,7 +519,8 @@ impl Registries {
     /// must expose one symbol anchor and one model external port per port, every
     /// `waypoint_count` must match the model's waypoint anchors, every tile must
     /// have at least one state, and every terrain preset must have a positive,
-    /// finite `tile_size_m` and reference states of the tile table.
+    /// finite `tile_size_m` and non-overlapping regions whose sources reference
+    /// states of the tile table.
     ///
     /// Returns every issue found (not just the first) so that a content author
     /// sees the whole list at once.
@@ -569,7 +570,7 @@ pub enum ContentIssueCode {
     BadDefault,
     /// A tile has no states, or a state range is inconsistent.
     BadTile,
-    /// A terrain preset references a state outside the tile table.
+    /// A terrain preset has an invalid tile size, region geometry or tile state.
     BadPreset,
     /// The content hash does not match a freshly recomputed one.
     HashMismatch,

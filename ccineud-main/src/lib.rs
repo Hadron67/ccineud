@@ -1,16 +1,16 @@
 //! `ccineud-main`: the authoritative game backend.
 //!
-//! Main owns the world, the documents and their files, editing, terrain windows,
-//! simulation and diagnostics; it does not render, read input or play sound. It
-//! talks to render only through the messages of `ccineud-common`, and to the
-//! platform only through [`host::Host`].
+//! Main owns the world, the documents and their files, editing, simulation and
+//! diagnostics; it does not render, read input or play sound. It talks to render
+//! only through the messages of `ccineud-common`, and to the platform only
+//! through [`host::Host`].
 //!
 //! The composition root is [`game::Game`]; its [`game::Game::main_loop`] is the
 //! only entry point. One loop iteration advances exactly one tick, and
 //! [`game::Game::tick`] only calls the members in the fixed order
 //!
 //! ```text
-//! clock → chunk_io → workspace → file_io → connections
+//! clock → workspace → file_io → connections
 //! ```
 //!
 //! Each member has one `tick`; no member calls another member's `tick`. See
@@ -18,14 +18,11 @@
 //!
 //! The modules are:
 //!
-//! * [`host`] — the platform seam (connections, files, chunk storage, clock);
+//! * [`host`] — the platform seam (connections, files, clock);
 //! * [`clock`] — the loop clock and the [`clock::TickInfo`] every member reads;
-//! * [`connection`] — the session table, handshake, per-client play state,
-//!   intents and the single outbox sending point;
+//! * [`connection`] — the session table, handshake, intents and the single
+//!   outbox sending point;
 //! * [`file_io`] — asynchronous document file requests and their completions;
-//! * [`chunk_io`] — asynchronous chunk-storage requests and their completions;
-//! * [`chunk`] — the authoritative terrain map, tickets and streaming, owned and
-//!   ticked by each document;
 //! * [`world`] — the authoritative workspace, the per-document runtime and the
 //!   world-to-core bindings;
 //! * [`sim`] — per-document simulation control, stepping and frames;
@@ -36,8 +33,6 @@
 //! clock, the file system or a thread directly, and the same initial state plus
 //! the same event sequence produces the same output.
 
-pub mod chunk;
-pub mod chunk_io;
 pub mod clock;
 pub mod connection;
 pub mod file_io;

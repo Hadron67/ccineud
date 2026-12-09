@@ -20,12 +20,10 @@
 //! Each document's [`crate::world::World`] carries its own content registry, so
 //! no session-wide registry is sent in the handshake.
 //!
-//! Terrain is a second, independent stream. The workspace carries only the
-//! per-document [`TerrainInfo`]; chunk cells arrive as
-//! [`ServerToClient::TerrainChunks`], [`ServerToClient::TerrainChunkUpdated`]
-//! and [`ServerToClient::TerrainUnloaded`]. Every document is independent, so
-//! terrain messages are addressed by document id and applied in order; they carry
-//! no revisions and are never resent per chunk.
+//! Terrain is part of each document's world. A document's finite terrain
+//! regions arrive with [`ServerToClient::NewDocument`]; later tile edits and
+//! region additions or removals travel as ordinary `DocumentUpdate` values and
+//! are applied in order.
 
 use ccineud_util::str::Str;
 
@@ -33,8 +31,7 @@ use crate::proto::c2s::SimScheme;
 use crate::proto::element::WorldUpdate;
 use crate::proto::ObjId;
 use crate::registry::Registries;
-use crate::world::chunk::ChunkPos;
-use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot, TerrainInfo};
+use crate::world::terrain::Terrain;
 use crate::world::{DocId, DocumentStatus, Element, Line, Net};
 
 use ccineud_util::io::{Decode, Encode};
@@ -54,8 +51,11 @@ pub enum ServerToClient {
         doc: DocId,
         /// Content registry of this document.
         reg: Registries,
-        /// Terrain generator and tile scale.
-        terrain: TerrainInfo,
+        /// Complete finite terrain of this document.
+        ///
+        /// Decoded after `reg` and validated against its tile registry. Later
+        /// terrain edits arrive as ordinary document updates.
+        terrain: Terrain,
         /// Displayed title.
         title: Str,
         /// File path, if the document has one.
@@ -75,41 +75,6 @@ pub enum ServerToClient {
     /// A document was closed; its identity is never reused.
     CloseDocument {
         /// Document that was closed.
-        doc: DocId,
-    },
-    /// Raw terrain snapshots of newly loaded chunks.
-    ///
-    /// Sent in batches after a [`crate::proto::c2s::TerrainViewCommand::Set`]. The
-    /// document is independent, so no additional view identity is needed.
-    TerrainChunks {
-        /// Document whose terrain is shown.
-        doc: DocId,
-        /// Snapshots, batched to bound one message's terrain payload.
-        chunks: Vec<TerrainChunkSnapshot>,
-    },
-    /// One loaded chunk changed by one or more painted tiles.
-    ///
-    /// The delta is applied in order to the replica's loaded chunk; a delta for
-    /// an unloaded chunk is rejected instead of guessed.
-    TerrainChunkUpdated {
-        /// Document whose terrain is shown.
-        doc: DocId,
-        /// Chunk that changed.
-        pos: ChunkPos,
-        /// Changed cells.
-        delta: TerrainChunkDelta,
-    },
-    /// Chunks left the visible window and were dropped by main.
-    TerrainUnloaded {
-        /// Document whose terrain is shown.
-        doc: DocId,
-        /// Chunks render must drop.
-        chunks: Vec<ChunkPos>,
-    },
-    /// Main terminated the terrain window of a document (document closed or
-    /// window target invalid).
-    TerrainViewReset {
-        /// Document whose terrain window ends.
         doc: DocId,
     },
     /// Diagnostics of one document; replaces the previous list.
@@ -140,11 +105,10 @@ pub enum ServerToClient {
     /// One simulation frame of one document.
     ///
     /// Frames are transient: they are not part of the workspace, are never
-    /// saved, and are not acknowledged. Main sends a frame when a document the
-    /// session is looking at has new results; the exact column layout is
-    /// described by [`Frame`] and is still provisional. A frame may refer only
-    /// to objects present in the last applied workspace state, so the document
-    /// insertion always precedes it.
+    /// saved, and are not acknowledged. Main sends a frame when a document has
+    /// new results; the exact column layout is described by [`Frame`] and is
+    /// still provisional. A frame may refer only to objects present in the last
+    /// applied workspace state, so the document insertion always precedes it.
     Frame {
         /// Document the frame belongs to.
         doc: DocId,

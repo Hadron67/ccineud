@@ -23,6 +23,11 @@
 //! A line is always created complete: [`WorldUpdate::NewLine`] carries both
 //! element ports and the whole waypoint list. Elements may be created floating
 //! and connected later, but there is no floating-line state.
+//!
+//! Terrain is part of the same stream: [`WorldUpdate::SetTiles`] overwrites
+//! cells inside existing regions, and [`WorldUpdate::NewTerrainRegion`] /
+//! [`WorldUpdate::TerrainRegionRemoved`] add or remove a whole region by origin.
+//! Terrain regions carry no `ObjId`; their identity is their origin.
 
 use ccineud_util::str::Str;
 
@@ -32,6 +37,7 @@ use crate::proto::ObjId;
 use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;
 use crate::registry::RegistryKey;
+use crate::world::terrain::{TerrainRegion, TileEdit, TilePos};
 use crate::world::{Element, Line, Net};
 
 /// One atomic authoritative edit inside one document's world.
@@ -150,6 +156,25 @@ pub enum WorldUpdate {
     LineRemoved {
         /// Target line.
         line: ObjId<Line>,
+    },
+    /// Adds one finite terrain region keyed by its origin.
+    NewTerrainRegion {
+        /// Region to insert; its tile states must belong to the document's
+        /// registry and it must not overlap an existing region.
+        region: TerrainRegion,
+    },
+    /// Removes one finite terrain region by origin.
+    TerrainRegionRemoved {
+        /// Origin of the region to remove.
+        origin: TilePos,
+    },
+    /// Overwrites tiles inside existing terrain regions.
+    ///
+    /// Every edit is applied in order; positions outside every region are
+    /// rejected.
+    SetTiles {
+        /// Cells to overwrite.
+        tiles: Vec<TileEdit>,
     },
     /// Adds an empty net.
     NewNet {
@@ -290,4 +315,19 @@ pub enum WorldUpdateRequest {
     },
     /// Detaches a port from its net.
     Disconnect { element: ObjId<Element>, port: u32 },
+    /// Adds one finite terrain region keyed by its origin.
+    NewTerrainRegion {
+        /// Region to insert.
+        region: TerrainRegion,
+    },
+    /// Removes one finite terrain region by origin.
+    RemoveTerrainRegion {
+        /// Origin of the region to remove.
+        origin: TilePos,
+    },
+    /// Overwrites tiles inside existing terrain regions.
+    SetTiles {
+        /// Cells to overwrite, applied in order.
+        tiles: Vec<TileEdit>,
+    },
 }

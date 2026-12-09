@@ -61,8 +61,8 @@ impl Scalar for f64 {
 /// A point or direction in the symbol/tile plane.
 ///
 /// The scalar is `f32` for world and symbol coordinates and `i32` for tile and
-/// chunk coordinates; the operations that need a metric are only implemented
-/// for [`Scalar`] types.
+/// terrain region coordinates; the operations that need a metric are only
+/// implemented for [`Scalar`] types.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Vec2<T> {
     /// East component.
@@ -118,9 +118,8 @@ impl<T: Scalar> Vec2<T> {
 
 /// A point or direction in the world frame, in metres.
 ///
-/// The z component is the elevation above the reference plane; terrain chunks
-/// store their own elevation separately, so this type is only used by objects
-/// and models.
+/// The z component is the elevation above the reference plane; this type is only
+/// used by objects and models.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Vec3<T> {
     /// East component.

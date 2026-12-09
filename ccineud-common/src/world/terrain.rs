@@ -1,80 +1,185 @@
-//! Terrain metadata, the client-side chunk map and the terrain wire payloads.
+//! Finite terrain regions inside the unbounded map.
 //!
-//! Terrain is the only part of the world that is not mirrored in full: the map is
-//! infinite, so main keeps the authoritative chunk map in
-//! `ccineud_main::chunk::ServerChunkMap` together with the loading tickets, while
-//! render keeps a [`ClientChunkMap`] holding only the chunks around the current
-//! map camera. Electrical objects ([`crate::world::World`]) are mirrored in full
-//! and do not appear here.
+//! The map has no bounds, but terrain exists only in a finite set of finite
+//! axis-aligned rectangular regions. Outside every region [`Terrain::state_at`]
+//! returns `None`: the map renders as empty and objects may still be placed
+//! there. Because the terrain is bounded it lives in
+//! [`World`](crate::world::World) and is mirrored and saved with the rest of the
+//! world; there is no chunk loading, streaming or storage layer.
 //!
-//! A chunk of a [`ClientChunkMap`] is either [`Chunk::Clean`] (the cells can be
-//! regenerated from [`TerrainInfo::source`]) or [`Chunk::Dirty`] (the full cell
-//! container was received). Absence from the client map means "not loaded",
-//! never "generated terrain".
+//! Regions are stored in a [`BTreeMap`] keyed by their origin, so iteration and
+//! saving are deterministic. A region stores a palette-compressed container of
+//! tile states, x-major: index `local_x * size.y + local_y`, with local
+//! coordinates relative to `origin`. Regions never overlap, so a tile position
+//! addresses at most one cell.
 //!
-//! The server map is owned by main, not by this crate. Common only defines the
-//! data that crosses the wire: a [`TerrainChunkSnapshot`] replaces one loaded
-//! chunk wholesale, and a [`TerrainChunkDelta`] paints changed tiles in order.
-//! Terrain messages carry no revisions; the stream is ordered and every message
-//! is sent once, so there is nothing to compare or repair. Each document is
-//! independent, so terrain messages are addressed by document id alone and need
-//! no additional view identity.
-//!
-//! This module is pure data. It contains no I/O loop and no thread; the message
-//! loop owns the batching.
+//! `Terrain` only owns geometry and cell data. Whether a cell state belongs to
+//! the document's tile registry is checked by `World`, which owns the immutable
+//! registries.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::registry::tile::{TileRegistry, TileSource, TileStateId};
+use ccineud_util::io::{Error as CodecError, Read, Write};
+use ccineud_util::palette::PalettedContainer;
 
-use super::chunk::{Chunk, ChunkPos, TilePos};
+use crate::math::Vec2;
+use crate::registry::tile::TileStateId;
 
-/// Metadata every replica needs to generate clean terrain chunks locally.
+/// Position of one tile in the infinite map.
 ///
-/// It travels with the document (inside
-/// [`crate::world::SharedDocumentPart::terrain`]) and is not part of the chunk
-/// stream. The source is the same value the saved document carries, so a clean
-/// chunk is reproducible from the metadata alone.
+/// Signed: the map has no origin corner and no bound.
+pub type TilePos = Vec2<i32>;
+
+/// One finite rectangular terrain region.
+///
+/// The key under which the region is stored in [`Terrain::regions`] equals
+/// `origin`. Cells are x-major and the container length must be
+/// `size.x * size.y`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TerrainInfo {
-    /// Generator of virgin terrain.
-    pub source: TileSource,
+pub struct TerrainRegion {
+    /// Absolute map position of the region's `(0, 0)` cell.
+    pub origin: TilePos,
+    /// Width (`x`) and height (`y`) in tiles; both must be positive.
+    pub size: Vec2<u32>,
+    /// Cells in x-major order.
+    pub tiles: PalettedContainer<TileStateId>,
+}
+
+impl TerrainRegion {
+    /// Index of `pos` inside [`TerrainRegion::tiles`], or `None` when `pos` is
+    /// outside the region.
+    pub fn index_of(&self, pos: TilePos) -> Option<u32> {
+        let _ = pos;
+        todo!("compute the x-major index of a position inside this region")
+    }
+}
+
+/// All terrain of one document: a tile size and a finite set of regions.
+///
+/// The map itself is infinite; a position outside every region has no terrain.
+/// The set is dynamic: regions can be added and removed while the document is
+/// open, but regions never overlap and a region's key is its origin. Changing a
+/// region's size is a removal followed by an insertion.
+///
+/// Invariants (checked by [`Terrain::check_invariants`]):
+/// * `tile_size_m` is positive and finite;
+/// * every key equals its region's `origin`;
+/// * every region has positive size, its container length equals
+///   `size.x * size.y`, and regions do not overlap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terrain {
     /// Edge length of one map tile, in metres.
     pub tile_size_m: f32,
+    /// Regions by origin.
+    pub regions: BTreeMap<TilePos, TerrainRegion>,
 }
 
-/// One chunk snapshot on the terrain stream.
-///
-/// `Clean` means the receiver may regenerate the chunk from [`TerrainInfo`]; a
-/// `Dirty` container is shipped whole. A snapshot is authoritative and is used
-/// when a chunk enters the client window, never as a periodic resend.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TerrainChunkSnapshot {
-    /// Position in the infinite chunk grid.
-    pub pos: ChunkPos,
-    /// Terrain of the chunk.
-    pub chunk: Chunk,
+impl Terrain {
+    /// An empty terrain with the given tile size.
+    pub fn new(tile_size_m: f32) -> Terrain {
+        Terrain {
+            tile_size_m,
+            regions: BTreeMap::new(),
+        }
+    }
+
+    /// Inserts a region keyed by its origin.
+    ///
+    /// Rejects a duplicate origin, a non-positive size, a container length that
+    /// does not match the size, and a region overlapping an existing one. Tile
+    /// state validity is checked by `World`, which owns the tile registry.
+    pub fn add_region(&mut self, region: TerrainRegion) -> Result<(), TerrainError> {
+        let _ = region;
+        todo!("validate the region geometry and insert it by origin")
+    }
+
+    /// Removes the region with the given origin.
+    pub fn remove_region(&mut self, origin: TilePos) -> Option<TerrainRegion> {
+        self.regions.remove(&origin)
+    }
+
+    /// The region containing `pos`, if any.
+    ///
+    /// Regions do not overlap, so there is at most one. The lookup walks the
+    /// map backwards from `pos`; every containing region has an origin at or
+    /// before `pos` in map order.
+    pub fn region_at(&self, pos: TilePos) -> Option<&TerrainRegion> {
+        let _ = pos;
+        todo!("scan backwards from pos for a region that contains it")
+    }
+
+    /// State of one tile, or `None` when the position has no terrain.
+    pub fn state_at(&self, pos: TilePos) -> Option<TileStateId> {
+        let _ = pos;
+        todo!("resolve the region and read its cell")
+    }
+
+    /// Overwrites one tile inside an existing region.
+    ///
+    /// Rejects a position outside every region; it never creates a region.
+    pub fn set_state(&mut self, pos: TilePos, state: TileStateId) -> Result<(), TerrainError> {
+        let _ = (pos, state);
+        todo!("find the region and write the cell")
+    }
+
+    /// Checks the geometric invariants of this terrain.
+    ///
+    /// Tile state validity is checked by `World`, which owns the tile registry.
+    pub fn check_invariants(&self) -> Result<(), TerrainError> {
+        let _ = self;
+        todo!("check the tile size, keys, sizes and overlaps")
+    }
+
+    /// Encodes the terrain.
+    ///
+    /// Layout: the `tile_size_m` bits, a `u32` region count, then every region
+    /// in key order: its `i32` origin, its `u32` size, and its cells. The tile
+    /// registry is not written because tile state validity is a world check.
+    pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let _ = sink;
+        todo!("write the tile size and the regions in key order")
+    }
+
+    /// Decodes terrain written by [`Terrain::save`].
+    ///
+    /// This checks geometry only; the caller validates every state against its
+    /// tile registry.
+    pub fn load<R: Read + ?Sized>(source: &mut R) -> Result<Terrain, CodecError<R::Err>> {
+        let _ = source;
+        todo!("read the tile size and the regions")
+    }
 }
 
-/// One incremental terrain update of one loaded chunk.
-///
-/// The update is applied in order to the replica's loaded chunk; a delta for an
-/// unloaded chunk is rejected instead of guessed. Several painted cells are
-/// merged into one delta, with the last state of each cell winning.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TerrainChunkDelta {
-    /// Changed cells; positions may repeat only if the sender did not merge them.
-    pub tiles: Vec<(TilePos, TileStateId)>,
+impl Default for Terrain {
+    /// A placeholder empty terrain with a one-metre tile.
+    ///
+    /// A blank world starts with this value; a new document replaces it with the
+    /// terrain generated from its map preset.
+    fn default() -> Terrain {
+        Terrain::new(1.0)
+    }
 }
 
-/// Structural failure of the authoritative terrain.
+/// One tile overwrite in the world protocol.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TileEdit {
+    /// Absolute map position.
+    pub pos: TilePos,
+    /// New state of the tile.
+    pub state: TileStateId,
+}
+
+/// Failure of terrain geometry or of a tile state check.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TerrainError {
-    /// The state id does not belong to the world's tile registry.
+    /// The tile state does not belong to the document's tile registry.
+    ///
+    /// This is produced by `World` when it validates terrain against its
+    /// immutable registries.
     UnknownTile,
-    /// The addressed chunk is not loaded, or its data has not arrived yet.
-    NotLoaded,
+    /// No region contains the position or has the origin.
+    NoTerrain,
     /// An invariant of the terrain was violated.
     Invariant(&'static str),
 }
@@ -84,121 +189,10 @@ impl fmt::Display for TerrainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TerrainError::UnknownTile => f.write_str("tile state is not in the registry"),
-            TerrainError::NotLoaded => f.write_str("terrain chunk is not loaded"),
+            TerrainError::NoTerrain => f.write_str("position has no terrain"),
             TerrainError::Invariant(message) => {
                 write!(f, "terrain invariant violated: {message}")
             }
-        }
-    }
-}
-
-/// Client-side terrain: the chunks currently loaded around the map camera.
-///
-/// This is render's per-document extra data: it is stored as
-/// [`crate::world::Document::extra`], derived from the document's shared terrain
-/// metadata and never sent back to main. Presence in [`ClientChunkMap::chunks`]
-/// means "loaded"; absence means "not loaded", not "generated". Clean chunks are
-/// stored as [`Chunk::Clean`] and their cells are generated on demand from
-/// [`TerrainInfo::source`].
-///
-/// Unlike the server map there is no loading state: a chunk appears when its
-/// snapshot arrives.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClientChunkMap {
-    /// Metadata used to generate clean chunks and to interpret tile positions.
-    pub info: TerrainInfo,
-    /// Loaded chunks by position.
-    pub chunks: BTreeMap<ChunkPos, Chunk>,
-}
-
-impl ClientChunkMap {
-    /// An empty map over one document's terrain.
-    pub fn new(info: TerrainInfo) -> ClientChunkMap {
-        ClientChunkMap {
-            info,
-            chunks: BTreeMap::new(),
-        }
-    }
-
-    /// Whether one chunk is loaded.
-    pub fn is_loaded(&self, pos: ChunkPos) -> bool {
-        self.chunks.contains_key(&pos)
-    }
-
-    /// One loaded chunk, or `None` when it is not loaded.
-    pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
-        self.chunks.get(&pos)
-    }
-
-    /// State of one tile, or `None` when its chunk is not loaded.
-    ///
-    /// A clean chunk generates the cell; a dirty chunk reads its container.
-    pub fn tile(&self, tiles: &TileRegistry, pos: TilePos) -> Option<TileStateId> {
-        let _ = (tiles, pos);
-        todo!("resolve the loaded chunk and read or generate the cell")
-    }
-
-    /// Replaces one loaded chunk with an authoritative snapshot.
-    ///
-    /// A snapshot is authoritative, so it is applied wholesale without any
-    /// version check; a snapshot of a chunk that is already loaded replaces it.
-    pub fn apply_snapshot(&mut self, snapshot: TerrainChunkSnapshot) {
-        let _ = (self, snapshot);
-        todo!("store the snapshot's chunk under its position")
-    }
-
-    /// Applies one incremental update to a loaded chunk.
-    ///
-    /// A clean chunk is first materialized with `tiles`. An unloaded chunk is
-    /// [`ClientChunkMapError::NotLoaded`]: a delta is never guessed into a chunk
-    /// the replica does not hold. The last state of a repeated tile wins.
-    pub fn apply_delta(
-        &mut self,
-        pos: ChunkPos,
-        delta: TerrainChunkDelta,
-        tiles: &TileRegistry,
-    ) -> Result<(), ClientChunkMapError> {
-        let _ = (pos, delta, tiles);
-        todo!("materialize a clean chunk and paint the changed cells")
-    }
-
-    /// Drops one loaded chunk; returns whether it was loaded.
-    pub fn unload(&mut self, pos: ChunkPos) -> bool {
-        self.chunks.remove(&pos).is_some()
-    }
-
-    /// Drops every loaded chunk.
-    pub fn clear(&mut self) {
-        self.chunks.clear();
-    }
-
-    /// Deterministic fingerprint of the loaded window.
-    ///
-    /// Folds positions, clean/dirty state and packed cells in ascending chunk
-    /// order. Used by tests and debug builds to compare two replicas of the same
-    /// window; it never travels over the wire.
-    pub fn hash(&self) -> ClientChunkMapHash {
-        let _ = self;
-        todo!("fold the loaded chunks into a client chunk map digest")
-    }
-}
-
-/// Deterministic digest of one [`ClientChunkMap`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ClientChunkMapHash([u8; 32]);
-
-/// Failure applying a terrain message to a [`ClientChunkMap`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ClientChunkMapError {
-    /// The chunk is not loaded, so a delta cannot be applied.
-    NotLoaded,
-}
-
-impl fmt::Display for ClientChunkMapError {
-    /// Human-readable description for diagnostics.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ClientChunkMapError::NotLoaded => f.write_str("terrain chunk is not loaded"),
         }
     }
 }

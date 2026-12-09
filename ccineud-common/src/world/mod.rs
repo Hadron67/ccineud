@@ -14,10 +14,10 @@
 //! extra data of a document ([`Document::extra`]); only the shared part travels
 //! between the two sides.
 //!
-//! Terrain is *not* part of this object graph. The map is infinite, so terrain
-//! is stored separately as `ccineud_main::chunk::ServerChunkMap` on main and as
-//! [`terrain::ClientChunkMap`] on render; only the latter is a per-camera window.
-//! The objects in this module are mirrored in full on both sides.
+//! Terrain is part of the world: the map is infinite, but each document stores
+//! only a finite set of finite terrain regions ([`terrain::Terrain`]); outside
+//! them there is no terrain but objects may still be placed there. Because it is
+//! bounded, terrain is mirrored and saved with the rest of the object graph.
 //!
 //! There are two kinds of objects:
 //! * **Elements** are placed, occupy map tiles and never move on their own. They
@@ -53,7 +53,6 @@
 //! * `from_port <= to_port`, and each line waypoint is listed in the referenced
 //!   element's `waypoints_lines` slot with the same line and position.
 
-pub mod chunk;
 pub mod sync;
 pub mod terrain;
 
@@ -68,9 +67,10 @@ use crate::expression::{Symbol, Value};
 use crate::math::Transform;
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
+use crate::registry::tile::MapPreset;
 use crate::registry::{Registries, RegistryKey};
 
-use terrain::TerrainInfo;
+use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 
 /// Reference to one external port of one element.
 ///
@@ -246,6 +246,8 @@ pub enum WorldError {
     TerminalAlreadyConnected,
     /// The terminal is not connected.
     TerminalNotConnected,
+    /// Terrain geometry or a tile edit was rejected.
+    Terrain(TerrainError),
     /// An invariant of the world was violated.
     Invariant(&'static str),
 }
@@ -265,28 +267,32 @@ impl fmt::Display for WorldError {
             WorldError::NetNotEmpty => f.write_str("net still has terminals"),
             WorldError::TerminalAlreadyConnected => f.write_str("terminal already connected"),
             WorldError::TerminalNotConnected => f.write_str("terminal not connected"),
+            WorldError::Terrain(error) => error.fmt(f),
             WorldError::Invariant(message) => write!(f, "world invariant violated: {message}"),
         }
     }
 }
 
-/// The electrical world: registries and the object arenas.
+/// The electrical world: registries, terrain and the object arenas.
 ///
-/// Terrain is deliberately not part of this type. The infinite map is stored as
-/// `ccineud_main::chunk::ServerChunkMap` on main and streamed to render as a
-/// [`terrain::ClientChunkMap`]; the world here is mirrored in full on both sides,
-/// so local slot handles stay valid inside one replica. Handles never travel;
-/// the protocol uses [`crate::proto::ObjId`] with the session-only translation
-/// tables of [`crate::proto::DocumentIds`], which are not stored here.
+/// The map is infinite, but terrain is bounded: [`World::terrain`] holds a
+/// finite set of finite regions and nothing outside them. The whole value is
+/// mirrored on both sides, so local slot handles stay valid inside one replica.
+/// Handles never travel; the protocol uses [`crate::proto::ObjId`] with the
+/// session-only translation tables of [`crate::proto::DocumentIds`], which are
+/// not stored here.
 ///
 /// Elements are immovable and occupy map tiles; lines connect element ports and
-/// may pass through element waypoints.
+/// may pass through element waypoints. Neither placement is restricted by the
+/// terrain regions: objects may sit outside every region.
 ///
-/// Saving writes the object arenas only; the document file adds the terrain.
+/// Saving writes the terrain followed by the object arenas.
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
     /// Content the world was built against.
     pub regs: Registries,
+    /// Finite terrain regions of the document.
+    pub terrain: Terrain,
     /// Electrical nodes.
     pub nets: Slab<Net>,
     /// Element instances.
@@ -322,17 +328,54 @@ pub struct DisconnectChange {
 }
 
 impl World {
-    /// An empty object world on top of a registry clone.
+    /// A blank world on top of a registry clone: no object and no terrain.
     ///
-    /// The terrain is created separately from the document's map preset, so a
-    /// world can be built before its terrain is loaded.
+    /// A new document installs its terrain from the map preset with
+    /// [`World::apply_preset`]; an opened document installs the saved terrain.
     pub fn new(regs: Registries) -> World {
         World {
             regs,
+            terrain: Terrain::default(),
             nets: Slab::new(),
             elements: Slab::new(),
             lines: Slab::new(),
         }
+    }
+
+    /// Replaces the terrain with the finite regions generated from a map preset.
+    ///
+    /// The preset's regions are initialized from their
+    /// [`MapRegion`](crate::registry::tile::MapRegion) sources and validated
+    /// against [`World::regs`]. This is the creation path of a new document; the
+    /// runtime edits use [`World::set_tiles`], [`World::add_terrain_region`] and
+    /// [`World::remove_terrain_region`].
+    pub fn apply_preset(&mut self, preset: &MapPreset) -> Result<(), TerrainError> {
+        let _ = preset;
+        todo!("generate the preset's finite regions into self.terrain")
+    }
+
+    /// Overwrites tiles inside existing terrain regions.
+    ///
+    /// Every edit is resolved against this world's immutable tile registry and
+    /// must fall inside a region. The whole batch is validated before any cell
+    /// is written; a rejected batch leaves the terrain unchanged.
+    pub fn set_tiles(&mut self, edits: &[TileEdit]) -> Result<(), WorldError> {
+        let _ = edits;
+        todo!("validate the tile edits and apply them to the terrain")
+    }
+
+    /// Adds one finite terrain region, validating its tile states.
+    ///
+    /// The region is keyed by its origin and must not overlap an existing one.
+    pub fn add_terrain_region(&mut self, region: TerrainRegion) -> Result<(), WorldError> {
+        let _ = region;
+        todo!("validate the region's states and insert it into the terrain")
+    }
+
+    /// Removes one terrain region by origin.
+    pub fn remove_terrain_region(&mut self, origin: TilePos) -> Result<TerrainRegion, WorldError> {
+        let _ = origin;
+        todo!("remove the region or report that no terrain exists at its origin")
     }
 
     /// Adds an empty net.
@@ -555,24 +598,24 @@ impl World {
         todo!("set_element_param")
     }
 
-    /// Checks the object invariants; used by document loading and by the
-    /// integration harness.
+    /// Checks the object and terrain invariants; used by document loading and by
+    /// the integration harness.
     ///
     /// The walk is non-recursive: every element, net and line is visited once from
     /// the arenas. For each element it also checks that the internal network
     /// slots and nodes line up with the definition and that each external port
-    /// group resolves to one node. Terrain is checked separately by main's
-    /// `ServerChunkMap::check_invariants`.
+    /// group resolves to one node. The terrain geometry is checked by
+    /// [`Terrain::check_invariants`], and every stored tile state is checked
+    /// against the world's immutable tile registry.
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         let _ = self;
-        todo!("walk elements, nets and lines")
+        todo!("walk the terrain, elements, nets and lines")
     }
 
-    /// Serializes the object arenas.
+    /// Serializes the terrain and the object arenas.
     ///
-    /// This writes only the three arenas in a fixed order; the document file adds
-    /// the content header and the loaded terrain (see main's
-    /// `ServerChunkMap::save`).
+    /// The terrain is written first, then the three arenas in a fixed order; the
+    /// document file adds the content header.
     /// Element instances are written whole, including their internal networks
     /// and element-private nodes, so an opened document reproduces the same
     /// internal topology without recomputing it.
@@ -580,20 +623,22 @@ impl World {
     /// handles in other parts of the document keep addressing the same objects.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         let _ = (sink, self);
-        todo!("write the three arenas")
+        todo!("write the terrain and the three arenas")
     }
 
-    /// Reads object arenas written by [`World::save`] against the given registry.
+    /// Reads terrain and object arenas written by [`World::save`] against the
+    /// given registry.
     ///
     /// The content header is checked by the document loader before this is
     /// called; a mismatching schema or content hash is rejected there, never a
-    /// silently reinterpreted world.
+    /// silently reinterpreted world. The decoded terrain is validated against
+    /// `regs.tiles`.
     pub fn load<R: Read + ?Sized>(
         source: &mut R,
         regs: Registries,
     ) -> Result<World, CodecError<R::Err>> {
         let _ = (source, regs);
-        todo!("read the three arenas")
+        todo!("read the terrain and the three arenas")
     }
 
     /// Checks that an endpoint addresses an existing element and a declared
@@ -630,7 +675,8 @@ pub enum DocumentStatus {
 }
 
 /// The part of a document that both sides hold identically: its electrical
-/// object world, terrain metadata and the tab metadata both sides display.
+/// object world (including the finite terrain regions) and the tab metadata
+/// both sides display.
 ///
 /// This is the only part of a document that crosses the workspace wire form. It
 /// is stored as [`Document::shared`]; each side adds its own private
@@ -641,17 +687,10 @@ pub enum DocumentStatus {
 /// [`crate::proto::s2c::ServerToClient::NewDocument`] when the document is
 /// introduced; a replica builds its world from that registry. It is not encoded
 /// by [`World::save`] and is not a session-wide value.
-///
-/// [`SharedDocumentPart::terrain`] is only metadata: the authoritative chunk map
-/// lives in main's `ServerChunkMap` (inside main's document extra),
-/// and render keeps a [`terrain::ClientChunkMap`] for the active document (its
-/// document extra). The workspace stream therefore never carries chunk cells.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SharedDocumentPart {
-    /// The document's electrical object world.
+    /// The document's electrical object world and its terrain.
     pub world: World,
-    /// Terrain generator and tile scale, used to build the terrain stores.
-    pub terrain: TerrainInfo,
     /// Displayed title (file stem, or "untitled N").
     pub title: Str,
     /// File path once the document has been saved or opened.
@@ -665,12 +704,11 @@ pub struct SharedDocumentPart {
 /// One open document as held by one replica: the [`SharedDocumentPart`] both
 /// sides keep equal, plus the per-side `extra` data that never crosses the wire.
 ///
-/// Main's extra holds everything render neither needs nor may see: the
-/// authoritative terrain (generator, loading tickets and the loaded chunk
-/// window), the compiled circuit and the bindings between circuit elements and
-/// world electrical elements, plus the session-only
-/// [`crate::proto::DocumentIds`] tables. Render's extra holds the
-/// [`terrain::ClientChunkMap`] of the document and its own `DocumentIds`.
+/// Main's extra holds everything render neither needs nor may see: the compiled
+/// circuit, the bindings between circuit elements and world electrical
+/// elements, the simulation state, and the session-only
+/// [`crate::proto::DocumentIds`] tables. Render's extra holds its own
+/// `DocumentIds`. Terrain is not extra data: it is inside `shared.world`.
 ///
 /// The extra data is derived from the shared part when the document is inserted
 /// or when the shared world changes; it is replica-private state and must never
@@ -678,9 +716,8 @@ pub struct SharedDocumentPart {
 /// may use different concrete types for the same document.
 ///
 /// Invariants:
-/// * `extra` stays consistent with `shared`: main's terrain metadata equals
-///   `shared.terrain` and its circuit is compiled from `shared.world`; render's
-///   client chunk map is built from `shared.terrain`;
+/// * `extra` stays consistent with `shared`: main's circuit is compiled from
+///   `shared.world`; the terrain is read from `shared.world.terrain`;
 /// * a [`DocId`] names the same document on both sides even though the concrete
 ///   `E` differs.
 #[derive(Clone, Debug, PartialEq)]
@@ -740,17 +777,18 @@ impl Decode for DocId {
 /// [`crate::proto::DocumentIds`] translation tables live in the per-document
 /// extra data, never here.
 ///
-/// Terrain is not part of the shared workspace. The infinite map is streamed
-/// separately by [`crate::proto::s2c::ServerToClient::TerrainChunks`]; only the
-/// document's [`TerrainInfo`] travels here. Consequently `sync_hash` covers
-/// documents, object arenas and terrain metadata, never chunk cells or identity
-/// tables.
+/// Terrain is part of each document's [`World`], so it is mirrored and compared
+/// with the other shared data. Tile and region edits travel as ordinary
+/// [`crate::proto::s2c::ServerToClient::DocumentUpdate`] values; there is no
+/// separate terrain stream. `sync_hash` covers documents and their whole worlds,
+/// including the finite terrain regions, but never the per-side extra data or
+/// the identity tables.
 ///
 /// Invariants:
 /// * `docs` holds every open document once, in tab/creation order; every
 ///   document's `shared` part is equal on both sides; `extra` is not compared;
-/// * every live document has a matching authoritative terrain on main and may
-///   have at most one loaded client chunk map on render.
+/// * a document's terrain is exactly `shared.world.terrain`; no side keeps a
+///   second terrain copy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Workspace<E> {
     /// Open documents in tab/creation order.

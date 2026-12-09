@@ -9,8 +9,8 @@
 //!
 //! Two consequences shape the rest of the crate:
 //! * every request carries an id chosen by main, so a completion can be matched
-//!   back to the document or chunk window that asked for it; an unknown or
-//!   cancelled id is discarded;
+//!   back to the operation that asked for it; an unknown or cancelled id is
+//!   discarded;
 //! * one fake [`Host`] is enough to drive the whole main loop from a native
 //!   test with a scripted event sequence.
 //!
@@ -19,8 +19,6 @@
 //! completions arrive as ordinary events. Ordering between different requests is
 //! not guaranteed by the host; main only relies on the order of the events it
 //! receives.
-
-use ccineud_common::world::chunk::{Chunk, ChunkPos};
 
 /// Handle of one live connection.
 ///
@@ -36,42 +34,13 @@ pub struct ConnectionId(pub u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct FileRequestId(pub u64);
 
-/// Identifier of one asynchronous chunk-storage request.
-///
-/// Same discipline as [`FileRequestId`]: main allocates it, the completion event
-/// repeats it, and it is never reused.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct ChunkRequestId(pub u64);
-
-/// Key of the authoritative chunk store of one document.
-///
-/// The map of a document is unbounded and its full persistence lives outside
-/// main, so the host needs a document-scoped key rather than a document slot
-/// (which only exists in the workspace). Main derives the key when the document
-/// is created or opened and keeps it in the document's runtime.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ChunkStoreId(Box<str>);
-
-impl ChunkStoreId {
-    /// Builds a store key from any string-like value.
-    pub fn new(key: impl Into<Box<str>>) -> ChunkStoreId {
-        ChunkStoreId(key.into())
-    }
-
-    /// The key as seen by the host.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 /// Failure of one host operation.
 ///
-/// Failures are values, never panics: a missing file is a normal open failure, a
-/// failed chunk read is a diagnostic plus a retry decision, and a cancelled
-/// request is dropped by the caller.
+/// Failures are values, never panics: a missing file is a normal open failure,
+/// and a cancelled request is dropped by the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
-    /// The file or chunk record does not exist.
+    /// The file record does not exist.
     NotFound,
     /// The underlying platform reported an error.
     Io(Box<str>),
@@ -98,8 +67,7 @@ impl core::fmt::Display for HostError {
 /// One completion or notification delivered to the main loop.
 ///
 /// The events of one batch are consumed by different members, in the fixed tick
-/// order: [`HostEvent::Clock`] by `Clock`, [`HostEvent::ChunkRead`] and
-/// [`HostEvent::ChunkWritten`] by `ChunkIo`, [`HostEvent::FileRead`] and
+/// order: [`HostEvent::Clock`] by `Clock`, [`HostEvent::FileRead`] and
 /// [`HostEvent::FileWritten`] by `FileIo`, and [`HostEvent::Connected`],
 /// [`HostEvent::Disconnected`] and [`HostEvent::Message`] by
 /// `ConnectionManager`. Within one batch, a member applies its events in arrival
@@ -144,20 +112,6 @@ pub enum HostEvent {
         /// Whether the write succeeded.
         result: Result<(), HostError>,
     },
-    /// A chunk-storage read finished.
-    ChunkRead {
-        /// Request that finished.
-        request: ChunkRequestId,
-        /// Chunk data, or the failure.
-        result: Result<Chunk, HostError>,
-    },
-    /// A chunk-storage write finished.
-    ChunkWritten {
-        /// Request that finished.
-        request: ChunkRequestId,
-        /// Whether the write succeeded.
-        result: Result<(), HostError>,
-    },
 }
 
 /// The platform interface main is compiled against.
@@ -192,19 +146,4 @@ pub trait Host {
     /// The host copies `bytes`; the document format is produced by main's
     /// `document` module.
     fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]);
-
-    /// Queues the read of one chunk from a document's authoritative store.
-    ///
-    /// A chunk with no stored record must complete successfully as
-    /// [`Chunk::Clean`], not as [`HostError::NotFound`].
-    fn read_chunk(&mut self, request: ChunkRequestId, store: &ChunkStoreId, pos: ChunkPos);
-
-    /// Queues the write of one chunk to a document's authoritative store.
-    fn write_chunk(
-        &mut self,
-        request: ChunkRequestId,
-        store: &ChunkStoreId,
-        pos: ChunkPos,
-        chunk: &Chunk,
-    );
 }

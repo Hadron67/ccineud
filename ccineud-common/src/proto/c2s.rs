@@ -15,19 +15,17 @@
 //! [`crate::world::Workspace::sync_hash`]; a replica that detects a gap
 //! reconnects or waits for a fresh snapshot instead of guessing.
 //!
-//! Terrain is the exception: render only loads a window of chunks, and asks for
-//! it with [`TerrainViewCommand`]. A tile edit is not part of the object delta;
-//! it travels as a separate terrain edit command, which main routes to the
-//! authoritative terrain and answers with chunk updates for the same document.
+//! Terrain is part of the world: tile edits and terrain region additions or
+//! removals travel as ordinary [`WorldUpdateRequest`] values, so the terrain is
+//! validated, applied and echoed by the same path as the object edits.
 
 use ccineud_util::str::Str;
 
 use ccineud_util::io::{Decode, Encode};
 
 use crate::proto::element::WorldUpdateRequest;
-use crate::registry::tile::{MapPreset, TileStateId};
+use crate::registry::tile::MapPreset;
 use crate::registry::RegistryKey;
-use crate::world::chunk::{ChunkPos, TilePos};
 use crate::world::DocId;
 
 /// One workspace-level command of a client.
@@ -49,22 +47,12 @@ pub enum WorkspaceCommand {
         /// Target document.
         doc: DocId,
     },
-    /// One edit request for one document.
+    /// One edit request for one document, including terrain edits.
     DocumentRequest {
         /// Target document.
         doc: DocId,
         /// What to create or edit.
         request: WorldUpdateRequest,
-    },
-    /// Paints one or more tiles of a document's authoritative terrain.
-    ///
-    /// Only loaded chunks can be edited; an edit of a chunk that is not loaded
-    /// is rejected with a diagnostic instead of being buffered.
-    EditTerrain {
-        /// Target document.
-        doc: DocId,
-        /// Cells to overwrite, applied in order.
-        edits: Vec<TerrainEdit>,
     },
     /// Simulation control in one document.
     Simulation {
@@ -113,8 +101,6 @@ pub enum ClientToServer {
         /// Destination path, or `None` to save in place.
         path: Option<Box<str>>,
     },
-    /// Terrain window visibility.
-    TerrainView(TerrainViewCommand),
     /// Liveness check.
     Ping {
         /// Echoed back in [`crate::proto::s2c::ServerToClient::Pong`].
@@ -139,47 +125,6 @@ impl Encode for ClientToServer {
         let _ = sink;
         todo!()
     }
-}
-
-/// One tile overwrite of a document's terrain.
-///
-/// The state id is resolved in the content registry by main; a position in a
-/// chunk that is not loaded is rejected. Several edits in one message are
-/// applied in order, last write per tile winning.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TerrainEdit {
-    /// Absolute tile position in the document's infinite map.
-    pub pos: TilePos,
-    /// New state of the tile.
-    pub state: TileStateId,
-}
-
-/// Terrain window control.
-///
-/// Render only needs the chunks around the current map camera. Each document is
-/// independent, so a command names its document and nothing else; main answers
-/// with chunk messages for that document. The object `Workspace` is unaffected
-/// by these commands.
-#[derive(Clone, Debug, PartialEq)]
-pub enum TerrainViewCommand {
-    /// Sets the visible chunk window of one document.
-    ///
-    /// `center` and `radius` describe a square window in chunk coordinates.
-    /// Main diffs it against what it already sent, with hysteresis, and answers
-    /// with chunk snapshots, deltas and unload notifications.
-    Set {
-        /// Document whose terrain is shown.
-        doc: DocId,
-        /// Center chunk of the window.
-        center: ChunkPos,
-        /// Window half-extent in chunks; clamped by main.
-        radius: u32,
-    },
-    /// Stops showing terrain of one document.
-    Clear {
-        /// Document whose terrain was shown.
-        doc: DocId,
-    },
 }
 
 /// Simulation control.

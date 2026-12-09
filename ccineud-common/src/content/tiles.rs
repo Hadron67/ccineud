@@ -1,8 +1,8 @@
 //! Tile types and their visual states.
 //!
 //! Tile types are pure terrain: each one declares a flat colour and a number of
-//! visual states. The registry numbers all states consecutively, so a chunk only
-//! stores one flat state id per tile.
+//! visual states. The registry numbers all states consecutively, so a terrain
+//! region only stores one flat state id per tile.
 
 use crate::math::Rgba;
 use crate::registry::tile::{TileRegistry, TileRegistryBuilder};

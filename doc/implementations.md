@@ -5,9 +5,9 @@
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有权威 `Workspace<DocumentRuntime>`（打开的文档）。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界与内容注册表 + 地形元数据 + 标签页状态）加上各自私有的额外数据 `E`——main 侧是 `DocumentRuntime`（权威 `ServerChunkMap`、编译后的 `Circuit` 及二者的绑定），render 侧是 `ClientChunkMap`。工作区可以为空（起始页），可以同时打开多个文档
+- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有权威 `Workspace<ServerDocument>`（打开的文档）。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界与内容注册表、`World` 内的有限地形区域、标签页状态）加上各自私有的额外数据 `E`——main 侧是 `ServerDocument`（编译后的 `Circuit`、bindings 和仿真状态），render 侧是会话级 `DocumentIds`。工作区可以为空（起始页），可以同时打开多个文档
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
-- `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（元件与线路定义、标签、地块类型与状态、地形预设、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，无限地图的区块化地形存储（服务端 `ServerChunkMap`：加载票与已加载区块；render 侧 `ClientChunkMap`：按需生成、只保存脏区块、只加载相机附近区块），以及首版内容包：构造注册表（元件/线路定义、地块与地形预设、符号与模型）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
+- `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（元件与线路定义、标签、地块类型与状态、地形预设、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版内容包：构造注册表（元件/线路定义、地块与有限地形预设、符号与模型）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
 - `ccineud-testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`
 - `web/`：web端主目录，包括html，js，css，静态资源
@@ -31,17 +31,17 @@ flowchart
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
 
-`Workspace`（打开的文档与每个文档的 `World`）定义在 `ccineud-common`，main 与 render 各持有一份。`Workspace<E>` 的 `E` 是各端私有的文档额外数据，不参与同步；同步与比较的只有每个文档的 `SharedDocumentPart`。`docs` 是 `Vec<(DocId, Document<E>)>`，顺序即标签页/创建顺序。main 持有权威副本，render 持有镜像：连接后 main 用 `NewDocument` 逐个引入已打开的文档，随后用 `DocumentUpdate` 发送重放或增量，关闭用 `CloseDocument`；render 按序应用。`DocId` 与所有 `ObjId<T>` 都由 main 分配且不复用，客户端只发请求（`WorkspaceCommand`/`WorldUpdateRequest`），不携带新对象身份。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`），对象在消息里用 `ObjId<T>` 寻址；`ObjIdMap`/`DocumentIds` 是每端文档运行时内的会话级翻译表，不放进 `World`、不进存档、不随消息发送，负责把 `ObjId` 解析成本地 `Id<T>` 槽位句柄；本地槽位只在单个副本内有效，旧身份在对象被删除后解析失败并被拒绝，而不会静默改到复用了槽位的新对象。地形不在这份镜像里：main 的权威 `ServerChunkMap` 是无限地图的已加载窗口，由加载票驱动、区块数据可能仍在服务端异步读取中；render 的 `ClientChunkMap` 只加载当前地图窗口附近的区块，用独立的区块快照/增量/卸载消息同步，消息不带 revision，按文档与顺序应用。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
+`Workspace`（打开的文档与每个文档的 `World`）定义在 `ccineud-common`，main 与 render 各持有一份。`Workspace<E>` 的 `E` 是各端私有的文档额外数据，不参与同步；同步与比较的只有每个文档的 `SharedDocumentPart`。`docs` 是 `Vec<(DocId, Document<E>)>`，顺序即标签页/创建顺序。main 持有权威副本，render 持有镜像：连接后 main 用 `NewDocument` 逐个引入已打开的文档，随后用 `DocumentUpdate` 发送重放或增量，关闭用 `CloseDocument`；render 按序应用。`DocId` 与所有 `ObjId<T>` 都由 main 分配且不复用，客户端只发请求（`WorkspaceCommand`/`WorldUpdateRequest`），不携带新对象身份。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`），对象在消息里用 `ObjId<T>` 寻址；`ObjIdMap`/`DocumentIds` 是每端文档运行时内的会话级翻译表，不放进 `World`、不进存档、不随消息发送，负责把 `ObjId` 解析成本地 `Id<T>` 槽位句柄；本地槽位只在单个副本内有效，旧身份在对象被删除后解析失败并被拒绝，而不会静默改到复用了槽位的新对象。地形是 `World` 的一部分：地图没有边界，但每个文档只保存有限个有限大小的矩形区域，区域外无地形；地形随文档全量镜像，tile 编辑和区域增删都走普通 `WorldUpdate`。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
 
-### 地形区块加载与视图同步
-地形是无限地图中唯一随探索范围增长的部分，因此不放进整份 `Workspace`：
+### 地形区域
+地图仍然没有边界，但地形不再是无限生成或按相机窗口加载的：每个文档的 `World` 只含有限个有限大小的矩形区域，区域之外没有地形，渲染为空，元件/线路仍可放在任意位置。
 
-- `ccineud-common` 的 `World` 含完整电路对象（`Net`/`Element`/`Line`）与所属内容注册表，两侧全量镜像；`Document::shared` 携带 `World` 与 `TerrainInfo`（地形源与地块尺寸），不携带区块 cell；服务端地形在 main 的文档额外数据里，区块在图块流里。
-- main 的 `ServerChunkMap` 保存所有加载票（`HashMap<ChunkPos, ChunkTicket>`，key 为票中心、值只含加载半径）和当前已加载的 `ServerChunkHolder`。holder 内是区块数据（可为空，等待服务端读存储）与待更新 tile 列表。每 tick 重算所有票覆盖范围的并集：新进入的区块立即分配空 holder 并进入加载请求队列，供服务端发布异步读取任务；离开的区块立即移除 holder，非空数据 move 进待卸载列表。`ServerChunkMap` 本身不做 I/O。render 的 `ClientChunkMap` 只保存当前激活文档、当前地图相机窗口内的区块。视图里的 `Chunk::Clean` 由 `TerrainInfo::source` 本地生成，`Chunk::Dirty` 才携带调色板容器。
-- render 用 `TerrainViewCommand::Set/Clear` 声明窗口；main 用 `TerrainChunks`、`TerrainChunkUpdated`、`TerrainUnloaded`、`TerrainViewReset` 回应。每个文档独立，地形消息只带 `DocId`，不需要 view id；消息按序应用，不带 revision，也没有按区块重发。快照整体替换区块，增量只应用到已加载区块。
-- `EditOp::SetTile` 仍走普通 `Edit`：main 改权威地形中已加载的区块，只有活动窗口中已加载的区块才收到地形增量；未加载区块要先加载才能编辑，加载快照会带出最新数据。`WorldUpdate` 没有 `Tile` 变体。
-- `Workspace::sync_hash` 覆盖文档的共享部分、对象 arena、`World` 自带的内容注册表和 `TerrainInfo`，不覆盖各端私有的额外数据、会话级身份表与地形区块；地形一致性由 `ClientChunkMap::hash` 单独检查。
-- main 只持有当前已加载的区块窗口，完整地形与落盘由服务端区块存储负责；本次不做 main 侧存储/换页接线（main 将重做），也不把电路对象按区块拆分。
+- `ccineud-common` 的 `World` 含完整电路对象（`Net`/`Element`/`Line`）、所属内容注册表与 `terrain: Terrain`，两侧全量镜像。`Terrain` 由 `tile_size_m` 与 `BTreeMap<TilePos, TerrainRegion>` 组成；key 是区域 `origin`，每个区域保存 `origin`、`size` 与调色板压缩的 tile 容器，cell 采用 x-major 顺序。
+- 区域可运行时增删，但不能重叠；改尺寸等于 remove + add。`Terrain` 只负责几何和 cell 存储，tile 状态是否属于 `TileRegistry` 由 `World` 用它不可变的 `Registries` 校验。
+- `MapPreset` 用紧凑的 `MapRegion`（`origin`/`size`/`TileSource`）描述新文档的有限区域；`World::apply_preset` 在创建文档时一次性生成 `Terrain`，运行期和存档只保存 cell。
+- `Document::shared` 携带 `World`（含地形）与标签页元数据，不携带独立的地形元数据。`NewDocument` 携带完整的当前 `Terrain`；之后 tile 编辑走 `WorldUpdate::SetTiles`，区域增删走 `WorldUpdate::NewTerrainRegion` / `TerrainRegionRemoved`，与对象编辑走同一条 `DocumentUpdate` 流。
+- 区域外 tile 编辑被拒绝；元件放置不受地形限制。`Workspace::sync_hash` 覆盖整个 `World`（含地形），不再有单独的区块 hash。
+- main 不再有服务端区块地图、区块加载票、区块存储或按相机窗口的地形流；host 也不再有区块读写请求。地形随 `World` 存档，没有服务端完整地形/换页问题。
 
 ### 内容与注册表
 

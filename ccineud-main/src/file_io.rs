@@ -1,8 +1,8 @@
 //! Asynchronous document file I/O.
 //!
-//! Opening and saving are host requests like chunk reads: main submits a request
-//! with an id, the host performs it asynchronously and the completion arrives as
-//! a [`HostEvent`]. [`FileIo`] owns the request table and routes the completion
+//! Opening and saving are host requests: main submits a request with an id, the
+//! host performs it asynchronously and the completion arrives as a
+//! [`HostEvent`]. [`FileIo`] owns the request table and routes the completion
 //! back to the session that asked for it; it never touches a document, so it
 //! cannot observe or produce a half-updated document.
 //!

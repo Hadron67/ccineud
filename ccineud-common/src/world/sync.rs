@@ -29,16 +29,14 @@
 //! worlds stay equal. A lost or duplicated update is a bug, not a recoverable
 //! state. Because object divergence is silent, every replica can be
 //! fingerprinted with [`Workspace::sync_hash`]. The hash is deterministic and
-//! covers the documents' shared parts, their object worlds (including the
-//! registry each world owns) and the terrain metadata; the per-side extra data
-//! and the session-only identity tables are excluded, and chunk cells are
-//! covered by [`crate::world::terrain::ClientChunkMap::hash`] instead.
+//! covers the documents' shared parts and their whole object worlds, including
+//! the content registry and the finite terrain regions each world owns; the
+//! per-side extra data and the session-only identity tables are excluded.
 //!
-//! Terrain is deliberately outside this state. The infinite map is split into
-//! [`crate::world::terrain`] and synchronised per chunk by snapshots and deltas,
-//! without per-chunk versions. A document carries its object arenas, the content
-//! registry owned by its [`World`](crate::world::World) and its
-//! [`TerrainInfo`](crate::world::terrain::TerrainInfo) but no chunk cells.
+//! Terrain is part of each [`World`](crate::world::World): the map is infinite
+//! but a world only stores a bounded set of finite regions, so it is mirrored
+//! and compared with the rest of the shared state. There is no separate chunk
+//! stream or per-chunk version.
 //!
 //! Each document's [`World`](crate::world::World) owns its content registry.
 //! The registry travels with
@@ -51,10 +49,9 @@ use super::Workspace;
 ///
 /// Two replicas that were kept in sync produce the same hash. Any difference of
 /// a document's shared part — a document identity, an object field, a content
-/// table in the world's registry, a terrain metadata field, a tab metadata
-/// field, a vacant slot or a free-list link — changes it. The per-side extra
-/// data and the session-only identity tables differ between the replicas and are
-/// not covered; neither are terrain chunk cells.
+/// table in the world's registry, a terrain region, a tab metadata field, a
+/// vacant slot or a free-list link — changes it. The per-side extra data and the
+/// session-only identity tables differ between the replicas and are not covered.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorkspaceHash([u8; 32]);
 
@@ -62,16 +59,14 @@ impl<E> Workspace<E> {
     /// Computes the fingerprint of this replica.
     ///
     /// The walk is deterministic and non-recursive: documents in workspace
-    /// order, then each world's nets, elements and lines in slot order,
-    /// including vacant slots and the free-list links, plus the per-document
-    /// terrain metadata. Floats enter by bit pattern, so two runs and two
+    /// order, then each world's terrain regions in origin order, then its nets,
+    /// elements and lines in slot order, including vacant slots and the
+    /// free-list links. Floats enter by bit pattern, so two runs and two
     /// platforms agree. The per-side extra data is skipped: it differs between
     /// main and render and its consistency with the shared part is checked
     /// separately. The identity tables in [`crate::proto::DocumentIds`] are
-    /// session-only and are also skipped. Terrain chunk cells are excluded too;
-    /// the client-side window is checked by
-    /// [`crate::world::terrain::ClientChunkMap::hash`]. This is a diagnostic and
-    /// test aid; it is not saved and never travels in the message stream.
+    /// session-only and are also skipped. This is a diagnostic and test aid; it
+    /// is not saved and never travels in the message stream.
     pub fn sync_hash(&self) -> WorkspaceHash {
         let _ = self;
         todo!("fold the ordered documents and every object world into a workspace digest")

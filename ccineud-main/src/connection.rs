@@ -1,10 +1,10 @@
-//! Session table, handshake and per-client play state.
+//! Session table, handshake and per-client state.
 //!
 //! [`ConnectionManager`] is a table of connections, not "the one renderer". Each
 //! connection gets a stable [`ClientId`] and a [`ClientConnection`] holding its
-//! protocol phase, outbox and per-document [`DocPlayState`]. The workspace itself
-//! is not per session: there is exactly one authoritative workspace, and every
-//! ready session sees the same mirror of it.
+//! protocol phase and outbox. The workspace itself is not per session: there is
+//! exactly one authoritative workspace, and every ready session sees the same
+//! mirror of it.
 //!
 //! ## Lifecycle
 //!
@@ -14,20 +14,17 @@
 //!   queues the workspace snapshot (`NewDocument` plus the replay updates of
 //!   every open document) and moves the session to [`ClientState::Ready`];
 //! * a ready session's messages are decoded and published as [`SessionIntent`]s
-//!   carrying a [`WorkspaceCommand`], [`FileIntent`]s (`Open`/`Save`) and terrain
-//!   view changes; the terrain view command is applied to the session's own
-//!   [`DocPlayState::desired`] and goes nowhere else;
+//!   carrying a [`WorkspaceCommand`] and [`FileIntent`]s (`Open`/`Save`);
 //! * a protocol error closes only that session with a `Fatal`; other sessions and
 //!   the workspace are unaffected.
 //!
 //! ## Tick coupling
 //!
 //! `ConnectionManager::tick` runs last in the fixed tick order and is the only
-//! outbox sending point: every message queued by the workspace, the file layer
-//! and the terrain tick during the same tick is encoded and handed to the host
-//! here. The intents and the terrain `desired` views it publishes are read by the
-//! workspace and terrain ticks of the **next** tick. That one-tick delay is
-//! deliberate: the view and edit proposals received this tick are applied
+//! outbox sending point: every message queued by the workspace and the file layer
+//! during the same tick is encoded and handed to the host here. The intents it
+//! publishes are read by the workspace tick of the **next** tick. That one-tick
+//! delay is deliberate: the edit proposals received this tick are applied
 //! together with the next tick's document state.
 //!
 //! ## Ordering
@@ -36,15 +33,14 @@
 //! flushed in that order. The workspace queues `NewDocument` and its replay
 //! updates before any later `DocumentUpdate` that refers to them, so a session can
 //! never receive an update that references a document or object it has not seen.
-//! Terrain snapshots and frames obey the same rule: the document introduction is
-//! queued first by the workspace tick.
+//! Frames obey the same rule: the document introduction is queued first by the
+//! workspace tick.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use ccineud_common::proto::buffer::ChannelBuffer;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::ServerToClient;
-use ccineud_common::world::chunk::ChunkPos;
 use ccineud_common::world::DocId;
 use ccineud_util::slab::Slab;
 
@@ -70,40 +66,6 @@ impl ClientId {
     }
 }
 
-/// The terrain window one session currently wants and already owns.
-///
-/// A view is a square window: `center` is the center chunk and `radius` is its
-/// half-extent in chunks. There are no loading levels; a claimed chunk is either
-/// loaded or not.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct TerrainView {
-    /// Center chunk of the window.
-    pub center: ChunkPos,
-    /// Half-extent of the window, in chunks.
-    pub radius: u32,
-}
-
-/// Per-document terrain state of one session.
-///
-/// The session table writes [`DocPlayState::desired`]; the document's
-/// `ServerChunkMap::tick` writes [`DocPlayState::applied`]. The map moves loading
-/// tickets only when the two differ, so a repeated `Set` with the same center and
-/// radius is a no-op and a ticket is added once and removed once.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct DocPlayState {
-    /// View the session asked for; written by `ConnectionManager::tick`.
-    desired: Option<TerrainView>,
-    /// View whose loading tickets are in the map; written by `ServerChunkMap::tick`.
-    applied: Option<TerrainView>,
-}
-
-/// Terrain state of one ready session, keyed by document identity.
-#[derive(Debug, Default)]
-pub struct ClientPlayState {
-    /// Per-document play state; a missing entry means `desired == applied == None`.
-    doc_states: HashMap<DocId, DocPlayState>,
-}
-
 /// Protocol phase of one session.
 ///
 /// The phase decides which messages the session may send; an out-of-phase
@@ -113,7 +75,7 @@ pub enum ClientState {
     /// Connected but the handshake has not been accepted yet.
     AwaitingHello,
     /// Handshake accepted; commands and proposals are processed.
-    Ready(ClientPlayState),
+    Ready,
     /// The session is being closed; its outbox is flushed and then dropped.
     Closing,
 }
@@ -132,14 +94,13 @@ pub enum OutboxError {
 /// One connected client.
 ///
 /// The session owns only per-client state. Anything shared (documents, world
-/// objects, terrain chunk data) stays in the authoritative workspace; a session
-/// holds handles into it. When the connection ends the whole session is dropped,
-/// which also drops its terrain views.
+/// objects and terrain) stays in the authoritative workspace; a session holds
+/// handles into it. When the connection ends the whole session is dropped.
 #[derive(Debug)]
 pub struct ClientConnection {
     /// Host connection used to send frames and close the session.
     connection: ConnectionId,
-    /// Protocol phase and per-document play state.
+    /// Protocol phase.
     state: ClientState,
     /// Unused while content is per document; kept until the reload path is
     /// removed.
@@ -182,7 +143,7 @@ impl ClientConnection {
 
     /// Whether the handshake has been accepted.
     pub fn is_ready(&self) -> bool {
-        matches!(self.state, ClientState::Ready(_))
+        matches!(self.state, ClientState::Ready)
     }
 }
 
@@ -223,20 +184,6 @@ pub enum FileIntent {
     },
 }
 
-/// One terrain view to drop loading tickets for.
-///
-/// Published when a session disconnects or closes a view, so the next terrain
-/// tick can remove the tickets of the **applied** view (the desired view may
-/// never have received a ticket). The list is rebuilt by every
-/// `ConnectionManager::tick`; no document clears it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct RemovedView {
-    /// Document the view belonged to.
-    pub doc: DocId,
-    /// View whose tickets the terrain tick must remove.
-    pub view: TerrainView,
-}
-
 /// Protocol violation of one session.
 ///
 /// Every variant closes the offending session with `Fatal`; none of them touches
@@ -259,13 +206,11 @@ impl core::fmt::Display for ConnectionError {
 /// Sessions are stored in a slab keyed by [`ClientId`]; iteration is in client
 /// order, which is the deterministic order the loop uses for flushing and
 /// broadcasting. The table also owns the per-tick handoff to the other members:
-/// session/file intents and removed terrain views.
+/// session and file intents.
 #[derive(Debug)]
 pub struct ConnectionManager {
     /// Connection to client lookup.
     connections: Slab<ClientConnection>,
-    /// Applied views of sessions that disconnected or closed a view this tick.
-    removed_views: Vec<RemovedView>,
     /// Workspace commands published by the last tick.
     intents: Vec<SessionIntent>,
     /// File commands published by the last tick.
@@ -279,7 +224,6 @@ impl ConnectionManager {
     pub fn new() -> ConnectionManager {
         ConnectionManager {
             connections: Slab::new(),
-            removed_views: Vec::new(),
             intents: Vec::new(),
             file_intents: Vec::new(),
             reload_intents: Vec::new(),
@@ -289,14 +233,13 @@ impl ConnectionManager {
     /// Processes the connection events and all session work of the tick.
     ///
     /// This is the only place that sends frames and the only place that
-    /// publishes intents and terrain `desired` views. The published values are
-    /// read by the next tick, except the frames, which are sent in this tick.
+    /// publishes intents. The published values are read by the next tick, except
+    /// the frames, which are sent in this tick.
     ///
     /// Inside the tick:
-    /// * `Connected` creates a session, `Disconnected` removes it and publishes
-    ///   its applied views to `removed_views`;
+    /// * `Connected` creates a session, `Disconnected` removes it;
     /// * `Message` decodes the frame, completes the handshake or turns a ready
-    ///   message into an intent, a view change or a direct answer (`Pong`);
+    ///   message into an intent or a direct answer (`Pong`);
     /// * every session outbox is encoded and handed to the host; a session whose
     ///   outbox overflowed is closed, never silently truncated.
     pub fn tick(&mut self, events: &[HostEvent], workspace: &ServerWorkspace, host: &mut dyn Host) {
@@ -311,9 +254,6 @@ impl ConnectionManager {
     }
 
     /// Removes a session; returns it when the handle was occupied.
-    ///
-    /// The caller is responsible for publishing the applied terrain views of the
-    /// removed session through `removed_views`.
     pub fn remove(&mut self, client: ClientId) -> Option<ClientConnection> {
         let _ = (self, client);
         todo!("remove the session at the client slot")
@@ -345,27 +285,12 @@ impl ConnectionManager {
 
     /// Queues one message on one session.
     ///
-    /// Used by the workspace and terrain ticks; the message is not sent until the
-    /// final `ConnectionManager::tick` of the same tick, which preserves the
-    /// order the producers emitted.
+    /// Used by the workspace tick; the message is not sent until the final
+    /// `ConnectionManager::tick` of the same tick, which preserves the order the
+    /// producers emitted.
     pub fn send(&mut self, client: ClientId, message: ServerToClient) -> Result<(), OutboxError> {
         let _ = (self, client, message);
         todo!("queue the message on the session outbox")
-    }
-
-    /// Documents some session is currently looking at.
-    ///
-    /// Used by the simulation and terrain code to decide whether a frame or a
-    /// snapshot is worth building. The walk is over the session table, in client
-    /// order.
-    pub fn viewed_documents(&self) -> BTreeSet<DocId> {
-        let _ = self;
-        todo!("collect the documents of every session's applied views")
-    }
-
-    /// Applied terrain views that must lose their loading tickets next tick.
-    pub fn removed_views(&self) -> &[RemovedView] {
-        &self.removed_views
     }
 
     /// Workspace commands published by the last tick.

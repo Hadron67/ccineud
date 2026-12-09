@@ -26,19 +26,19 @@
 //! ## Tick responsibilities
 //!
 //! `ServerWorkspace::tick` is the document owner: it applies the previous
-//! connection tick's intents, ticks every document (which applies edits, advances
-//! simulation and ticks the document's terrain) and encodes the requested saves.
-//! `ServerDocument::tick` is the single-document owner and calls
-//! `ServerChunkMap::tick` as the sole terrain update point. Neither function
-//! calls another member's `tick`; the one-tick delay of the connection intents is
+//! connection tick's intents, ticks every document (which applies edits and
+//! advances simulation) and encodes the requested saves.
+//! `ServerDocument::tick` is the single-document owner; terrain has no tick,
+//! because it is ordinary data inside the shared world. Neither function calls
+//! another member's `tick`; the one-tick delay of the connection intents is
 //! documented on those functions.
 //!
 //! ## Invariants
 //!
 //! * every open document carries a runtime, and a closed document's runtime is
 //!   dropped with it;
-//! * `terrain.info()` equals the owning document's shared terrain metadata, and
-//!   `circuit` is compiled from that document's shared world;
+//! * `circuit` is compiled from that document's shared world, and the terrain is
+//!   exactly `shared.world.terrain`;
 //! * [`CircuitBindings`] covers exactly the elements, lines and nets of the
 //!   shared world that the circuit models: no vacant object has a binding and no
 //!   modelled object is missing one;
@@ -56,6 +56,7 @@ use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{DocumentDelta, ServerToClient};
 use ccineud_common::proto::DocumentIds;
 use ccineud_common::world::sync::WorkspaceHash;
+use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{
     DocId, Document, Element, Line, Net, SharedDocumentPart, Workspace, World,
 };
@@ -64,13 +65,10 @@ use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode};
 
-use crate::chunk::ServerChunkMap;
-use crate::chunk_io::ChunkIo;
 use crate::clock::{Clock, TickInfo};
 use crate::connection::{ClientId, ConnectionManager};
 use crate::file_io::{FileIo, FileWrite};
 use crate::game::ContentProvider;
-use crate::host::{ChunkStoreId, Host};
 use crate::sim::SimState;
 
 /// Handle of one line group.
@@ -162,15 +160,15 @@ pub struct CircuitBindings {
 /// This is the concrete `E` of main's [`ccineud_common::world::Document`], and
 /// therefore of the authoritative workspace in [`crate::game::Game`]. It is
 /// derived from the document's shared part and never crosses the wire: the
-/// authoritative terrain, the compiled circuit and bindings between the two, the
-/// simulation run state and the chunk-store key.
+/// compiled circuit and bindings between the two, the simulation run state and
+/// the session-only identity tables. Terrain is not here: it is
+/// `shared.world.terrain`.
 ///
-/// The pending updates and the terrain, circuit and simulation state are written
-/// only by [`ServerDocument::apply_update`] and [`ServerDocument::tick`]; the
-/// rest of the crate reads them through the accessors.
+/// The pending updates and the circuit and simulation state are written only by
+/// [`ServerDocument::apply_update`] and [`ServerDocument::tick`]; the rest of the
+/// crate reads them through the accessors.
 ///
 /// Invariants:
-/// * `terrain.info()` equals the owning document's `shared.terrain`;
 /// * `circuit` is compiled from the owning document's `shared.world`;
 /// * `bindings` maps exactly the objects of `shared.world` that the circuit
 ///   models;
@@ -180,16 +178,12 @@ pub struct CircuitBindings {
 ///   intact.
 #[derive(Debug)]
 pub struct ServerDocument {
-    /// Authoritative terrain of the document.
-    terrain: ServerChunkMap,
     /// Compiled simulation circuit.
     circuit: Circuit,
     /// Bindings between the circuit and the world electrical elements.
     bindings: CircuitBindings,
     /// Run state, diagnostics and frame scratch of the document.
     sim: SimState,
-    /// Key of the document's chunk store on the host.
-    store: ChunkStoreId,
     /// Session-only translation between local slots and wire identities.
     ///
     /// Main is the only allocator; the tables are never saved, sent or compared.
@@ -234,27 +228,24 @@ impl Decode for DocumentStorage {
 impl ServerDocument {
     /// Builds the runtime of a freshly inserted document.
     ///
-    /// The terrain starts empty (no ticket, no chunk) with the metadata of the
-    /// shared part, the circuit is compiled from the shared world, and the
-    /// bindings are built by the assembler. The call is atomic: on failure
-    /// nothing is returned and the caller must not insert the document.
-    pub fn new(
-        shared: &SharedDocumentPart,
-        store: ChunkStoreId,
-    ) -> Result<ServerDocument, WorkspaceError> {
-        let _ = (shared, store);
-        todo!("build the authoritative terrain, circuit and bindings of the document")
+    /// The shared world already carries its terrain; the circuit is compiled from
+    /// it and the bindings are built by the assembler. The call is atomic: on
+    /// failure nothing is returned and the caller must not insert the document.
+    pub fn new(shared: &SharedDocumentPart) -> Result<ServerDocument, WorkspaceError> {
+        let _ = shared;
+        todo!("build the circuit and bindings of the document")
     }
 
     /// Checks this runtime against the owning document's shared part.
     ///
-    /// The check is read-only and non-recursive: it compares the terrain
-    /// metadata, verifies that the circuit's shape matches the bindings, and
-    /// checks that the binding maps cover exactly the modelled world objects and
-    /// that `ids` covers exactly the live world objects.
+    /// The check is read-only and non-recursive: it verifies that the circuit's
+    /// shape matches the bindings, and checks that the binding maps cover exactly
+    /// the modelled world objects and that `ids` covers exactly the live world
+    /// objects. Terrain is checked by [`World::check_invariants`] through the
+    /// shared part.
     pub fn check_invariants(&self, shared: &SharedDocumentPart) -> Result<(), WorkspaceError> {
         let _ = (self, shared);
-        todo!("compare terrain metadata, circuit shape and binding coverage")
+        todo!("compare circuit shape and binding coverage")
     }
 
     /// Applies one authoritative world update to the document.
@@ -264,7 +255,8 @@ impl ServerDocument {
     /// `ids`, never by trusting a slot handle from a peer, and
     /// the shared [`World`], the compiled [`Circuit`] and the
     /// [`CircuitBindings`] are updated together so no observer can see a
-    /// half-updated runtime.
+    /// half-updated runtime. Terrain updates mutate [`World::terrain`] only; they
+    /// leave the circuit and bindings untouched.
     ///
     /// The call is atomic: a rejected update leaves the world, circuit, bindings
     /// and `pending_updates` untouched and returns the error.
@@ -291,9 +283,9 @@ impl ServerDocument {
     /// Main resolves the existing `ObjId`s, allocates the identities of every
     /// new object, builds the primitive [`WorldUpdate`] sequence (a new element
     /// followed by its name/parameter updates, a complete new line, net merge
-    /// steps, and so on), and applies each step through
-    /// [`ServerDocument::apply_update`]. A multi-step request is transactional:
-    /// a failure leaves the document exactly as before.
+    /// steps, terrain tiles and region edits, and so on), and applies each step
+    /// through [`ServerDocument::apply_update`]. A multi-step request is
+    /// transactional: a failure leaves the document exactly as before.
     pub fn apply_request(
         doc: &mut Document<Self>,
         request: WorldUpdateRequest,
@@ -314,11 +306,12 @@ impl ServerDocument {
 
     /// Builds the snapshot update sequence of an open document.
     ///
-    /// The sequence starts from an empty replica and reproduces the current
-    /// shared world: elements with their names/parameters, empty nets plus their
-    /// terminal connections, and complete lines with endpoints, waypoints and
-    /// parameters. It is used after `NewDocument` for a new session and after an
-    /// opened document is inserted.
+    /// The sequence starts from an empty object replica and reproduces the
+    /// current shared world's objects: elements with their names/parameters,
+    /// empty nets plus their terminal connections, and complete lines with
+    /// endpoints, waypoints and parameters. Terrain is not replayed: `NewDocument`
+    /// already carries the current [`World::terrain`]. It is used after
+    /// `NewDocument` for a new session and after an opened document is inserted.
     pub fn replay(doc: &Document<Self>) -> Vec<DocumentDelta> {
         let _ = doc;
         todo!("emit the world as an ordered DocumentDelta::World sequence")
@@ -361,25 +354,21 @@ impl ServerDocument {
     /// 2. advances the simulation according to `info` and `sim.running`, turns
     ///    core step reports and diagnostics into wire diagnostics and updates the
     ///    shared status;
-    /// 3. ticks the document's terrain with
-    ///    [`ServerChunkMap::tick`], passing the session table and the chunk
-    ///    request table so tickets, I/O and streaming are updated in one place;
-    /// 4. queues the outgoing frames and diagnostics on the session outboxes;
+    /// 3. queues the outgoing frames and diagnostics on the session outboxes;
     ///    the final `ConnectionManager::tick` sends them.
     ///
     /// The edits of the current connection tick are not visible here: they are
     /// applied by [`crate::world::ServerWorkspace::tick`] before this is called.
-    /// The messages queued here are sent in the current tick.
+    /// The messages queued here are sent in the current tick. Terrain has no tick
+    /// of its own: edits already landed in `shared.world.terrain`.
     pub fn tick(
         doc_id: DocId,
         doc: &mut Document<Self>,
         info: &TickInfo,
         conn: &mut ConnectionManager,
-        io: &mut ChunkIo,
-        host: &mut dyn Host,
     ) -> Result<(), WorkspaceError> {
-        let _ = (doc_id, doc, info, conn, io, host);
-        todo!("advance simulation, tick terrain and queue outgoing messages")
+        let _ = (doc_id, doc, info, conn);
+        todo!("advance simulation and queue outgoing messages")
     }
 }
 
@@ -392,6 +381,8 @@ pub enum WorkspaceError {
     Occupied,
     /// The shared part and the main-side runtime describe different documents.
     RuntimeMismatch(&'static str),
+    /// Terrain generation or a terrain edit was rejected.
+    Terrain(TerrainError),
     /// An invariant of the workspace was violated.
     Invariant(&'static str),
 }
@@ -407,6 +398,7 @@ impl core::fmt::Display for WorkspaceError {
                     "document runtime does not match its shared part: {message}"
                 )
             }
+            WorkspaceError::Terrain(error) => error.fmt(f),
             WorkspaceError::Invariant(message) => {
                 write!(f, "workspace invariant violated: {message}")
             }
@@ -424,9 +416,8 @@ impl core::fmt::Display for WorkspaceError {
 /// encoded file writes requested by the sessions.
 ///
 /// The workspace is not a per-session value: there is exactly one, and every
-/// ready session mirrors it. Per-session state (terrain view, outbox) lives in
-/// [`ClientConnection`](crate::connection::ClientConnection) and
-/// [`DocPlayState`](crate::connection::DocPlayState).
+/// ready session mirrors it. Per-session state (the outbox) lives in
+/// [`ClientConnection`](crate::connection::ClientConnection).
 #[derive(Debug)]
 pub struct ServerWorkspace {
     /// The mirrored workspace plus main's per-document runtime.
@@ -464,9 +455,9 @@ impl ServerWorkspace {
     /// Applies one command published by the connection layer.
     ///
     /// This is the **only way** a client changes the workspace. Document
-    /// creation/removal, world requests, terrain edits and simulation control all
-    /// enter here; a world request is forwarded to
-    /// [`ServerDocument::apply_request`]. The call is atomic per command: a
+    /// creation/removal, world requests (including terrain tile and region
+    /// edits) and simulation control all enter here; a world request is forwarded
+    /// to [`ServerDocument::apply_request`]. The call is atomic per command: a
     /// rejected value leaves the workspace unchanged.
     ///
     /// `regs` supplies the content registry of a newly created document; an
@@ -511,9 +502,10 @@ impl ServerWorkspace {
     /// Builds the complete snapshot a new session needs.
     ///
     /// In workspace order, every open document is introduced with
-    /// [`ServerToClient::NewDocument`] followed by its replay updates. A new
-    /// session starts from an empty replica, so this is the only way it learns
-    /// the current state without a whole-workspace message.
+    /// [`ServerToClient::NewDocument`] (carrying its current terrain) followed by
+    /// its object replay updates. A new session starts from an empty replica, so
+    /// this is the only way it learns the current state without a whole-workspace
+    /// message.
     pub fn snapshot(&self) -> Vec<ServerToClient> {
         let _ = self;
         todo!("emit NewDocument plus the replay stream of every open document")
@@ -533,11 +525,9 @@ impl ServerWorkspace {
     /// 3. reads the previous connection tick's `Save` intents, encodes the
     ///    documents after all edits are applied and publishes the bytes in
     ///    [`ServerWorkspace::file_writes`];
-    /// 4. before removing a document, sends `TerrainViewReset` to every session
-    ///    still looking at it and clears their `DocPlayState`;
-    /// 5. on removal, calls [`ChunkIo::discard`] so no late completion or pending
-    ///    request survives the map;
-    /// 6. drains every document's `pending_updates` and sends `DocumentUpdate`
+    /// 4. removes closed documents; their terrain is part of the shared world, so
+    ///    there is no separate terrain cleanup;
+    /// 5. drains every document's `pending_updates` and sends `DocumentUpdate`
     ///    values in order.
     ///
     /// The document-level commands and file outcomes are one tick old: they were
@@ -547,12 +537,10 @@ impl ServerWorkspace {
         &mut self,
         clock: &Clock,
         conn: &mut ConnectionManager,
-        io: &mut ChunkIo,
         file_io: &mut FileIo,
         regs: &mut dyn ContentProvider,
-        host: &mut dyn Host,
     ) {
-        let _ = (self, clock, conn, io, file_io, regs, host);
+        let _ = (self, clock, conn, file_io, regs);
         todo!("apply file outcomes and commands, tick documents, encode saves, broadcast updates and remove closed documents")
     }
 }

@@ -1,19 +1,20 @@
 //! Tile types, their flat state ranges, terrain sources and map presets.
 //!
-//! Terrain in an infinite world is never stored as one grid: it is generated
-//! lazily per chunk (see [`crate::world::chunk`]). This module says *what a tile
-//! looks like* and *how virgin terrain is chosen*, not where the terrain is.
+//! Terrain is stored as finite regions in [`crate::world::terrain`]. This module
+//! says *what a tile looks like* and *how the virgin cells of a region are
+//! chosen*, not where the terrain is.
 //!
 //! Tiles are registered into a [`TileRegistry`]: each [`TileDef`] gets a stable
 //! [`TileId`] in ascending stable-key order, and its `tile_states` visual states
-//! occupy one contiguous range of [`TileStateId`]s. A chunk therefore stores a
-//! flat state id instead of a (type, variant) pair, and a saved document stays
-//! independent of the tile type names once it carries the matching content hash.
+//! occupy one contiguous range of [`TileStateId`]s. A terrain region therefore
+//! stores a flat state id instead of a (type, variant) pair, and a saved document
+//! stays independent of the tile type names once it carries the matching content
+//! hash.
 //!
 //! Determinism contract: the same registry and the same seed always produce the
 //! same virgin terrain on every platform. A [`TileSource`] is the only place
-//! terrain generation is configured, and a [`MapPreset`] bundles a named source
-//! for the "new document" menu.
+//! terrain initialization is configured, and a [`MapPreset`] bundles a named set
+//! of finite regions for the "new document" menu.
 
 use ccineud_util::palette::PalettedContainerElem;
 
@@ -94,12 +95,12 @@ impl TileStateId {
 }
 
 impl PalettedContainerElem for TileStateId {
-    /// The flat state id as stored in a chunk palette.
+    /// The flat state id as stored in a region palette.
     fn as_u32(self) -> u32 {
         self.0
     }
 
-    /// Rebuilds a state id from a chunk palette entry.
+    /// Rebuilds a state id from a region palette entry.
     fn from_u32(val: u32) -> Self {
         TileStateId(val)
     }
@@ -225,14 +226,14 @@ impl TileRegistryBuilder {
     }
 }
 
-/// How the terrain of a virgin (never edited) chunk is chosen.
+/// How the terrain of a virgin (never edited) region is chosen.
 ///
-/// A saved world stores the source verbatim together with the dirty chunks, so
-/// loading needs no content-side preset lookup and a clean chunk is reproducible
-/// from the save alone.
+/// The source belongs to content: a new document materializes its finite
+/// regions once, and the generated cells are stored in the document's world, so
+/// loading needs no content-side preset lookup.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TileSource {
-    /// Every cell of a virgin chunk has this state.
+    /// Every cell of a virgin region has this state.
     Fixed(TileStateId),
     /// Deterministic procedural terrain derived from `seed`.
     ///
@@ -257,22 +258,36 @@ impl TileSource {
     }
 }
 
+/// A finite terrain region of a map preset.
+///
+/// `origin` and `size` describe an axis-aligned rectangle in absolute map
+/// coordinates; `source` initializes its cells. The runtime world stores the
+/// generated cells, not the source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapRegion {
+    /// Absolute map position of the region's `(0, 0)` cell.
+    pub origin: Vec2<i32>,
+    /// Width (`x`) and height (`y`) in tiles; both must be positive.
+    pub size: Vec2<u32>,
+    /// Initializer of the virgin cells.
+    pub source: TileSource,
+}
+
 /// A named terrain recipe used when a new document is created.
 ///
 /// A preset never carries objects: a new document starts with an empty world, and
-/// only the terrain beneath it comes from the preset. Presets are registry entries
-/// so that the "new document" menu is content-driven and the terrain source is
-/// validated against the tile table.
+/// only the finite terrain regions come from the preset. Presets are registry
+/// entries so that the "new document" menu is content-driven and every region
+/// source is validated against the tile table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapPreset {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,
-    /// Terrain of virgin chunks.
-    pub terrain: TileSource,
     /// Edge length of one map tile, in metres; positive and finite.
     ///
-    /// The value is copied into the document's terrain metadata and is part of
-    /// the content hash, because it defines the world-to-tile mapping used by
-    /// chunk streaming.
+    /// The value is copied into the generated terrain and is part of the content
+    /// hash, because it defines the world-to-tile mapping.
     pub tile_size_m: f32,
+    /// Finite terrain regions of a new document.
+    pub regions: Vec<MapRegion>,
 }
