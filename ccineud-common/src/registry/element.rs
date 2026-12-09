@@ -47,6 +47,23 @@ impl InternalNet {
     }
 }
 
+impl ccineud_util::io::Encode for InternalNet {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for InternalNet {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(InternalNet(u16::decode(source)?))
+    }
+}
+
 /// Whether a source primitive drives a voltage or a current.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceForm {
@@ -142,6 +159,22 @@ pub enum ElementPrimitive {
         /// Positional electrical arguments.
         args: InstList,
     },
+    /// Constant-power load between two internal ports.
+    ///
+    /// The active and reactive powers are expression programs over the
+    /// definition's parameters. The game layer adapts this primitive to a core
+    /// dynamic element, so the load stays constant-power when its terminal
+    /// voltage changes.
+    Load {
+        /// Active power in watt.
+        p: InstList,
+        /// Reactive power in var; positive is inductive.
+        q: InstList,
+        /// First internal port.
+        in_port: InternalNet,
+        /// Second internal port.
+        out_port: InternalNet,
+    },
     /// Structural: grounding point of an internal network.
     Ground {
         /// Internal network being grounded.
@@ -179,6 +212,23 @@ impl ElementPort {
     /// Raw index.
     pub const fn index(self) -> u16 {
         self.0
+    }
+}
+
+impl ccineud_util::io::Encode for ElementPort {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for ElementPort {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(ElementPort(u16::decode(source)?))
     }
 }
 

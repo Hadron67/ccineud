@@ -460,3 +460,16 @@ mod codec_tests {
         ));
     }
 }
+
+impl Encode for f32 {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
+        write_f32(sink, *self)?;
+        Ok(())
+    }
+}
+
+impl Decode for f32 {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
+        Ok(read_f32(source)?)
+    }
+}

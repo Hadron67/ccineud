@@ -20,6 +20,9 @@
 
 use std::fmt;
 
+use ccineud_util::io::{Decode, Encode};
+
+
 /// A stable name in one expression namespace: a parameter key or a state
 /// variable key. The namespace is decided by the instruction that reads it, so
 /// one [`Symbol`] can name a parameter in one definition and a state variable in
@@ -374,5 +377,61 @@ impl fmt::Display for ExprError {
                 write!(f, "expected {expected:?}, found {found:?}")
             }
         }
+    }
+}
+
+impl Encode for Value {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the value tag and payload in declaration order")
+    }
+}
+
+impl Decode for Value {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the value tag and payload, rejecting unknown tags")
+    }
+}
+
+impl Encode for Inst {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the instruction tag and operands")
+    }
+}
+
+impl Decode for Inst {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the instruction tag and operands, rejecting unknown tags")
+    }
+}
+
+impl Encode for InstList {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.as_slice().encode(sink)
+    }
+}
+
+impl Decode for InstList {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let instructions = <Vec<Inst>>::decode(source)?;
+        Ok(InstList::new(instructions))
     }
 }

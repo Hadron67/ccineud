@@ -17,6 +17,8 @@
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
+use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+
 /// Scalar type the metric helpers ([`Vec2::length`], [`Vec2::lerp`], …) are
 /// generic over.
 ///
@@ -432,6 +434,33 @@ impl Transform {
     }
 }
 
+/// Placement of one object in the single-line diagram.
+///
+/// It is independent of the map [`Transform`]: moving an object on the map does
+/// not move its schematic symbol and vice versa.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SchematicPlacement {
+    /// Position in schematic plane metres.
+    pub pos: Vec2<f32>,
+    /// Counter-clockwise rotation in radians.
+    pub yaw: f32,
+}
+
+impl Default for SchematicPlacement {
+    /// Origin without rotation.
+    fn default() -> SchematicPlacement {
+        SchematicPlacement::IDENTITY
+    }
+}
+
+impl SchematicPlacement {
+    /// The identity placement.
+    pub const IDENTITY: SchematicPlacement = SchematicPlacement {
+        pos: Vec2::ZERO,
+        yaw: 0.0,
+    };
+}
+
 /// Straight non-premultiplied RGBA colour; render-facing data only.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
@@ -481,5 +510,134 @@ impl fmt::Display for Rgba {
             "#{:02x}{:02x}{:02x}{:02x}",
             self.r, self.g, self.b, self.a
         )
+    }
+}
+
+impl<T> Encode for Vec2<T>
+where
+    T: Encode,
+{
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.x.encode(sink)?;
+        self.y.encode(sink)
+    }
+}
+
+impl<T> Decode for Vec2<T>
+where
+    T: Decode,
+{
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Vec2::new(T::decode(source)?, T::decode(source)?))
+    }
+}
+
+impl<T> Encode for Vec3<T>
+where
+    T: Encode,
+{
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.x.encode(sink)?;
+        self.y.encode(sink)?;
+        self.z.encode(sink)
+    }
+}
+
+impl<T> Decode for Vec3<T>
+where
+    T: Decode,
+{
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Vec3::new(
+            T::decode(source)?,
+            T::decode(source)?,
+            T::decode(source)?,
+        ))
+    }
+}
+
+impl Encode for Rect {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.min.encode(sink)?;
+        self.max.encode(sink)
+    }
+}
+
+impl Decode for Rect {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Rect {
+            min: Vec2::decode(source)?,
+            max: Vec2::decode(source)?,
+        })
+    }
+}
+
+impl Encode for Aabb {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.min.encode(sink)?;
+        self.max.encode(sink)
+    }
+}
+
+impl Decode for Aabb {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Aabb {
+            min: Vec3::decode(source)?,
+            max: Vec3::decode(source)?,
+        })
+    }
+}
+
+impl Encode for Rgba {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.r.encode(sink)?;
+        self.g.encode(sink)?;
+        self.b.encode(sink)?;
+        self.a.encode(sink)
+    }
+}
+
+impl Decode for Rgba {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Rgba {
+            r: u8::decode(source)?,
+            g: u8::decode(source)?,
+            b: u8::decode(source)?,
+            a: u8::decode(source)?,
+        })
+    }
+}
+
+impl Encode for Transform {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.pos.encode(sink)?;
+        self.yaw.encode(sink)?;
+        self.scale.encode(sink)
+    }
+}
+
+impl Decode for Transform {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Transform {
+            pos: Vec3::decode(source)?,
+            yaw: f32::decode(source)?,
+            scale: f32::decode(source)?,
+        })
+    }
+}
+
+impl Encode for SchematicPlacement {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.pos.encode(sink)?;
+        self.yaw.encode(sink)
+    }
+}
+
+impl Decode for SchematicPlacement {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(SchematicPlacement {
+            pos: Vec2::decode(source)?,
+            yaw: f32::decode(source)?,
+        })
     }
 }

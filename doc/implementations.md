@@ -5,7 +5,7 @@
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有权威 `Workspace<ServerDocument>`（打开的文档）。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的注册表、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocument`（编译后的 `Circuit`、bindings、main 私有的待定步数/诊断/帧暂存与会话级 `DocumentIds`），render 侧是会话级 `DocumentIds`。工作区可以为空（起始页），可以同时打开多个文档
+- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有已加载的内容包列表、权威 `Workspace<ServerDocument>`（打开的文档）与会话表。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的注册表、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocument`（编译后的 `Circuit`、bindings、`Settings`、main 私有的待定步数/诊断/帧暂存与会话级 `DocumentIds`），render 侧是会话级 `DocumentIds`。工作区可以为空（起始页），可以同时打开多个文档
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，注册表（元件与线路定义、标签、地块类型与状态、地形预设、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版内容包：构造注册表（元件/线路定义、地块与有限地形预设、符号与模型）。只依赖标准库，平台无关、确定性；内容包由 Cargo feature `content` 门控，只有 main 启用。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
@@ -31,21 +31,27 @@ flowchart
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
 
-`Workspace`（打开的文档与每个文档的 `World`）定义在 `ccineud-common`，main 与 render 各持有一份。`Workspace<E>` 的 `E` 是各端私有的文档额外数据，不参与同步；同步与比较的只有每个文档的 `SharedDocumentPart`。`docs` 是 `Vec<(DocId, Document<E>)>`，顺序即标签页/创建顺序。main 持有权威副本，render 持有镜像：连接后 main 用 `NewDocument` 逐个引入已打开的文档，随后用 `DocumentUpdate` 发送重放或增量，关闭用 `CloseDocument`；render 按序应用。`DocId` 与所有 `ObjId<T>` 都由 main 分配且不复用，客户端只发请求（`WorkspaceCommand`/`WorldUpdateRequest`），不携带新对象身份；每个请求带客户端分配的 `RequestId`，服务端只回一条接受/拒绝结果，不携带世界状态。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`），对象在消息里用 `ObjId<T>` 寻址；`ObjIdMap`/`DocumentIds` 是每端文档运行时内的会话级翻译表，不放进 `World`、不进存档、不随消息发送，负责把 `ObjId` 解析成本地 `Id<T>` 槽位句柄；本地槽位只在单个副本内有效，旧身份在对象被删除后解析失败并被拒绝，而不会静默改到复用了槽位的新对象。地形与仿真运行状态（阶段、速度、积分格式、仿真时间）都是 `World` 的一部分：地图没有边界，但每个文档只保存有限个有限大小的矩形区域，区域外无地形；两者随文档全量镜像，tile/区域编辑与运行状态变化都走普通 `DocumentUpdate`。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
+`Workspace`（打开的文档与每个文档的 `World`）定义在 `ccineud-common`，main 与 render 各持有一份。一次 `WorkspaceCommand::DocumentRequest` 携带一组 `WorldUpdateRequest`，整组先校验后原子应用；回复中的 `CreatedObject` 用请求下标回填新建对象身份。`Workspace<E>` 的 `E` 是各端私有的文档额外数据，不参与同步；同步与比较的只有每个文档的 `SharedDocumentPart`。`docs` 是 `Vec<(DocId, Document<E>)>`，顺序即标签页/创建顺序。main 持有权威副本，render 持有镜像：连接后 main 用 `NewDocument` 逐个引入已打开的文档，随后用 `DocumentUpdate` 发送重放或增量，关闭用 `CloseDocument`；render 按序应用。`DocId` 与所有 `ObjId<T>` 都由 main 分配且不复用，客户端只发请求（`WorkspaceCommand`/`WorldUpdateRequest`），不携带新对象身份；每个请求带客户端分配的 `RequestId`，服务端只回一条接受/拒绝结果；接受编辑的回复只额外携带新建对象的身份，不携带世界状态。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`）与手动线路分组 `LineGroup`，对象在消息里用 `ObjId<T>` 寻址；`ObjIdMap`/`DocumentIds` 是每端文档运行时内的会话级翻译表，不放进 `World`、不进存档、不随消息发送，负责把 `ObjId` 解析成本地 `Id<T>` 槽位句柄；本地槽位只在单个副本内有效，旧身份在对象被删除后解析失败并被拒绝，而不会静默改到复用了槽位的新对象。地形与仿真运行状态（阶段、速度、积分格式、仿真时间、起始时刻）都是 `World` 的一部分：地图没有边界，但每个文档只保存有限个有限大小的矩形区域，区域外无地形；两者随文档全量镜像，tile/区域编辑与运行状态变化都走普通 `DocumentUpdate`。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
 
 ### 地形区域
 地图仍然没有边界，但地形不再是无限生成或按相机窗口加载的：每个文档的 `World` 只含有限个有限大小的矩形区域，区域之外没有地形，渲染为空，元件/线路仍可放在任意位置。
 
-- `ccineud-common` 的 `World` 含完整电路对象（`Net`/`Element`/`Line`）、它唯一拥有的注册表、`terrain: Terrain` 与 `sim: SimState`，两侧全量镜像。`Terrain` 由 `tile_size_m` 与 `BTreeMap<TilePos, TerrainRegion>` 组成；key 是区域 `origin`，每个区域保存 `origin`、`size` 与调色板压缩的 tile 容器，cell 采用 x-major 顺序。
+- `ccineud-common` 的 `World` 含完整电路对象（`Net`/`Element`/`Line`）、手动线路分组 `LineGroup`、它唯一拥有的注册表、`terrain: Terrain` 与 `sim: SimState`，两侧全量镜像。`Terrain` 由 `tile_size_m` 与 `BTreeMap<TilePos, TerrainRegion>` 组成；key 是区域 `origin`，每个区域保存 `origin`、`size` 与调色板压缩的 tile 容器，cell 采用 x-major 顺序。
 - 区域可运行时增删，但不能重叠；改尺寸等于 remove + add。`Terrain` 只负责几何和 cell 存储，tile 状态是否属于 `TileRegistry` 由 `World` 用它不可变的 `Registries` 校验。
 - `MapPreset` 用紧凑的 `MapRegion`（`origin`/`size`/`TileSource`）描述新文档的有限区域；`World::apply_preset` 在创建文档时一次性生成 `Terrain`，运行期和存档只保存 cell。
 - `Document::shared` 携带 `World`（含地形与仿真状态）与标签页元数据，不携带独立的地形/仿真元数据。`NewDocument` 携带完整的当前 `Terrain` 与 `SimState`；之后 tile 编辑走 `WorldUpdate::SetTiles`，区域增删走 `WorldUpdate::NewTerrainRegion` / `TerrainRegionRemoved`，运行状态变化走 `DocumentDelta::Sim`，与对象编辑走同一条 `DocumentUpdate` 流。
 - 区域外 tile 编辑被拒绝；元件放置不受地形限制。身份不复用，过期更新解析失败即被拒绝；副本分叉视为 bug，不再用哈希检测。
 - main 不再有服务端区块地图、区块加载票、区块存储或按相机窗口的地形流；host 也不再有区块读写请求。地形随 `World` 存档，没有服务端完整地形/换页问题。
 
+### 首版框架边界
+首版明确不实现的功能集中记录在 `doc/todo.md`：站址/站框/线路端子/台区子框、撤销/重做、地形高程与逐格地图、场景预设/开局设施、帧统计与历史曲线、游戏级告警、表达式输出列、文件列表/打开进度、负荷水平与日曲线求值。代码框架中不保留这些功能的空壳协议；单线图只使用 `Element::schematic` 与 `Line::schematic`，线路直接连接元件端口。
+
+### 时钟与仿真
+`ccineud-main` 的循环时钟用 `TickRateManager` 保存目标 tps。每个循环 tick 从宿主的 `Clock` 事件累加墙钟时间，换算为整数个逻辑 tick 与余量；没有时钟事件的 tick 不推进仿真。文档按 `logic_ticks * logic_dt_s * speed` 得到目标仿真时间，核心按自适应步长推进，未完成的仿真时间顺延到下一 tick。每个文档的 `Settings` 持有核心 `Config`（步长档位、容差、积分格式等），`Game` 的 `Settings` 作为新文档/打开文档的初始值。
+
 ### 内容与注册表
 
-游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块经 `ContentSource` 构造为一份不可变的 `Registries`（带 schema 版本与内容哈希）。每个 `World` 是它那份 `Registries` 的唯一权威：`ccineud-main` 只持有内容提供者 `ContentProvider`，仅在新建空白世界时取得注册表；每个世界可以有不同的注册表，创建后不可更改。打开/存档的世界从 `World` 自身的编解码恢复注册表，不再询问提供者。注册表随 `NewDocument` 一起发送给客户端；文档插入消息携带该文档的注册表，schema 在解码时校验，不一致时拒绝而不是静默错位。
+游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与注册表，`ccineud-render` 只消费注册表的表现子集。内容由 `ccineud-common` 的 `content` 模块经 `ContentSource` 构造为不可变的 `Registries`（带 schema 版本与内容哈希）。`Game` 在启动时通过 `ContentProvider::load()` 取得**内容包列表**（每个包有稳定名字与一份 `Registries`），逐包校验 schema、跨表与内容哈希；新建文档按包名选包并克隆该包的注册表，每个 `World` 仍是它那份注册表的唯一权威。打开存档的世界从 `World` 自身的编解码恢复注册表，不再询问提供者。调用 provider 即（重）加载列表：成功才替换，已打开文档保留自己的注册表，并向就绪会话重发 `ContentCatalog`；客户端先选包，再用 `ListPresets` 查询该包的 `MapPreset`，最后以稳定 key 请求 `NewDocument`。
 
 内容包的构造与校验是确定性的：元件定义按稳定键排序、参数按 schema 顺序、浮点按位模式，同一份内容两次构造得到同一哈希；`World` 的编解码以 `Registries`（schema/content hash + 全部表）开头，随后是地形、仿真状态与对象 arena，registry 的 schema 不符时在解码阶段拒绝。
 

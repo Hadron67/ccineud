@@ -65,7 +65,7 @@ use std::collections::BTreeMap;
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity};
-use ccineud_common::proto::DocumentIds;
+use ccineud_common::proto::{CreatedObject, DocumentIds};
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{
     DocId, Document, Element, Line, Net, SharedDocumentPart, Workspace, World,
@@ -78,9 +78,10 @@ use ccineud_util::io::{Decode, Encode};
 use ccineud_util::str::Str;
 
 use crate::clock::{Clock, TickInfo};
-use crate::connection::{ClientId, ConnectionManager};
+use crate::connection::ConnectionManager;
 use crate::file_io::{FileIo, FileWrite};
-use crate::game::ContentProvider;
+use crate::content::ContentPack;
+use crate::settings::Settings;
 
 /// Core counterpart of one element instance.
 ///
@@ -170,8 +171,12 @@ pub struct ServerDocument {
     circuit: Circuit,
     /// Bindings between the circuit and the world electrical elements.
     bindings: CircuitBindings,
+    /// Main-only settings of this document, initialised from the game settings.
+    settings: Settings,
     /// Steps requested while paused; consumed by the next document tick.
     pending_steps: u32,
+    /// Simulation time requested by running ticks but not yet stepped.
+    pending_sim_time: f64,
     /// Last diagnostics of the document, most severe first.
     diagnostics: Vec<DiagnosticWire>,
     /// Last frame produced by the document, already sent or not.
@@ -238,13 +243,25 @@ impl Decode for DocumentStorage {
 impl ServerDocument {
     /// Builds the runtime of a freshly inserted document.
     ///
-    /// The shared world already carries its registries, terrain and simulation
-    /// state. The circuit and the bindings are built by [`build_runtime`], which
-    /// is a free function rather than an assembler type. The call is atomic: on
-    /// failure nothing is returned and the caller must not insert the document.
-    pub fn new(shared: &SharedDocumentPart) -> Result<ServerDocument, WorkspaceError> {
-        let _ = shared;
+    /// Only the [`World`] is needed: the circuit and the bindings are built by
+    /// [`build_runtime`] from its registries, terrain and object arenas. The
+    /// document's title, path and dirty flag stay on [`Document::shared`] and
+    /// never participate in the build, so taking `&SharedDocumentPart` here
+    /// would over-constrain the caller. `settings` becomes the document's
+    /// main-only initial settings.
+    pub fn new(world: &World, settings: Settings) -> Result<ServerDocument, WorkspaceError> {
+        let _ = (world, settings);
         todo!("build the circuit and bindings of the document")
+    }
+
+    /// Main-only settings of this document.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Mutable main-only settings of this document.
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
     }
 
     /// Applies one simulation command to this document.
@@ -304,7 +321,7 @@ impl ServerDocument {
     /// [`crate::world::ServerWorkspace::tick`].
     ///
     /// New-object identities were already allocated by
-    /// [`ServerDocument::apply_request`] or by
+    /// [`ServerDocument::apply_requests`] or by
     /// [`ServerDocument::assign_identities`] when an opened document was
     /// loaded; this function only binds them after the object exists.
     pub fn apply_update(
@@ -326,19 +343,20 @@ impl ServerDocument {
     /// single commit at the end. Validation failures leave the document exactly
     /// as before; a core commit failure faults the document after all steps have
     /// been applied.
-    pub fn apply_request(
+    pub fn apply_requests(
         doc: &mut Document<Self>,
-        request: WorldUpdateRequest,
-    ) -> Result<(), WorkspaceError> {
-        let _ = (doc, request);
-        todo!("validate the request, allocate identities, build the authoritative updates and apply them")
+        requests: &[WorldUpdateRequest],
+    ) -> Result<Vec<CreatedObject>, WorkspaceError> {
+        let _ = (doc, requests);
+        todo!("validate the request list, allocate identities, build the authoritative updates and apply them")
     }
 
     /// Assigns a fresh identity to every live object of a loaded document.
     ///
     /// Used when a saved document is opened: the file stores only local slots,
-    /// so main allocates a new identity set in deterministic element/net/line
-    /// order. The tables are runtime-only and are never written back.
+    /// so main allocates a new identity set in deterministic net/element/line/
+    /// line-group order. The tables are runtime-only and are never written
+    /// back.
     pub fn assign_identities(doc: &mut Document<Self>) {
         let _ = doc;
         todo!("allocate a fresh identity for every live object")
@@ -347,10 +365,12 @@ impl ServerDocument {
     /// Builds the snapshot update sequence of an open document.
     ///
     /// The sequence starts from an empty object replica and reproduces the
-    /// current shared world's objects: elements with their names/parameters,
-    /// empty nets plus their terminal connections, and complete lines with
-    /// endpoints, waypoints and parameters. Terrain and simulation run state are
-    /// not replayed: `NewDocument` already carries them. It is used after
+    /// current shared world's objects: elements with their names/parameters and
+    /// schematic placement, empty nets plus their terminal connections, complete
+    /// lines with endpoints, waypoints, parameters, display names, schematic
+    /// routes and manual groups, plus the line groups themselves. Terrain and
+    /// simulation run state are not replayed: `NewDocument` already carries
+    /// them. It is used after
     /// `NewDocument` for a new session and after an opened document is inserted.
     pub fn replay(doc: &Document<Self>) -> Vec<DocumentDelta> {
         let _ = doc;
@@ -383,17 +403,17 @@ impl ServerDocument {
     /// The edits of the current connection tick have already been applied by
     /// [`crate::world::ServerWorkspace::tick`], and `shared.world.sim` holds the
     /// mirrored run state. In order, the tick:
-    /// 1. does nothing for `Loading`;
-    /// 2. does nothing for `Faulted`, dropping any pending step request;
-    /// 3. for `Running`, advances toward
-    ///    `sim.time + wall_dt_ms / 1000 * sim.speed`, taking at most
-    ///    `info.max_steps` core steps;
-    /// 4. for `Paused`, takes at most `min(pending_steps, info.max_steps)` core
+    /// 1. does nothing for `Faulted`, dropping any pending step request;
+    /// 2. for `Running`, adds
+    ///    `info.logic_ticks as f64 * info.logic_dt_s * sim.speed` to
+    ///    `pending_sim_time` and advances toward that target with a bounded
+    ///    number of core steps;
+    /// 3. for `Paused`, takes at most `min(pending_steps, step budget)` core
     ///    steps from the pending step request;
-    /// 5. after every accepted step, updates `sim.time` and queues one
+    /// 4. after every accepted step, updates `sim.time` and queues one
     ///    [`DocumentDelta::Sim`]; if at least one step was accepted, builds a
     ///    frame and queues it on every ready session;
-    /// 6. replaces the document diagnostics with the converted core diagnostics
+    /// 5. replaces the document diagnostics with the converted core diagnostics
     ///    and queues `Diagnostics` when the list changed; a core error faults the
     ///    document and is queued the same way.
     ///
@@ -409,6 +429,16 @@ impl ServerDocument {
         let _ = (doc_id, doc, info, conn);
         todo!("advance simulation and queue outgoing messages")
     }
+}
+
+/// Result of one applied workspace command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandOutcome {
+    /// Document the command addressed, or the document created by
+    /// `NewDocument`.
+    pub doc: Option<DocId>,
+    /// Objects created by the command, tagged with their request index.
+    pub created: Vec<CreatedObject>,
 }
 
 /// Failure of a workspace operation.
@@ -430,6 +460,20 @@ pub enum WorkspaceError {
     Core(Box<str>),
     /// An invariant of the workspace was violated.
     Invariant(&'static str),
+}
+
+impl WorkspaceError {
+    /// Stable error code used by `CommandResult::Rejected`.
+    pub fn code(&self) -> u16 {
+        let _ = self;
+        todo!("map the error to a stable code")
+    }
+
+    /// Human-readable message for a reply.
+    pub fn message(&self) -> Box<str> {
+        let _ = self;
+        todo!("localize the error message")
+    }
 }
 
 impl core::fmt::Display for WorkspaceError {
@@ -506,26 +550,26 @@ impl ServerWorkspace {
     /// Applies one command published by the connection layer.
     ///
     /// This is the **only way** a client changes the workspace. Document
-    /// creation/removal, world requests (including terrain tile and region
-    /// edits) and simulation control all enter here; a world request is forwarded
-    /// to [`ServerDocument::apply_request`]. The call is atomic per command: a
+    /// creation/removal, world request lists (including terrain tile and region
+    /// edits) and simulation control all enter here; a request list is forwarded
+    /// to [`ServerDocument::apply_requests`]. The call is atomic per command: a
     /// rejected value leaves the workspace unchanged.
     ///
-    /// The returned `Option<DocId>` is the document identity created by
-    /// `NewDocument`; other commands return `None`. The result is not sent by
+    /// The returned [`CommandOutcome`] carries the addressed or newly created
+    /// `DocId` and the objects created by an edit list. The result is not sent by
     /// this function: [`ServerWorkspace::tick`] turns it into the correlated
     /// `CommandResult` reply for the originating session.
     ///
-    /// `regs` supplies the content registries for a newly created blank
-    /// [`World`]; an opened document decodes its own registries from the save and
-    /// never consults the provider.
+    /// `packs` supplies the content registries for a newly created document; an
+    /// opened document decodes its own registries from the save. `settings` is
+    /// the initial per-document main-side settings.
     pub fn apply_command(
         &mut self,
-        client: ClientId,
         command: WorkspaceCommand,
-        regs: &mut dyn ContentProvider,
-    ) -> Result<Option<DocId>, WorkspaceError> {
-        let _ = (self, client, command, regs);
+        packs: &[ContentPack],
+        settings: &Settings,
+    ) -> Result<CommandOutcome, WorkspaceError> {
+        let _ = (self, command, packs, settings);
         todo!("apply one workspace command")
     }
 
@@ -582,9 +626,10 @@ impl ServerWorkspace {
         clock: &Clock,
         conn: &mut ConnectionManager,
         file_io: &mut FileIo,
-        regs: &mut dyn ContentProvider,
+        packs: &[ContentPack],
+        settings: &Settings,
     ) {
-        let _ = (self, clock, conn, file_io, regs);
+        let _ = (self, clock, conn, file_io, packs, settings);
         todo!("apply file outcomes and commands, tick documents, encode saves, broadcast updates and remove closed documents")
     }
 }
@@ -659,10 +704,11 @@ fn rebuild_element_runtime(
 
 /// Rebuilds the core counterpart of one line instance.
 ///
-/// The line length is the first line parameter; it is recomputed from the
-/// polyline through the endpoint model ports and every waypoint anchor, then the
-/// line characteristics (resistance and inductance per kilometre) are evaluated
-/// to build the branch element.
+/// The line length is the first line parameter; it is recomputed with
+/// [`ccineud_common::world::geometry::line_length_m`] from the polyline through
+/// the endpoint model ports and every waypoint anchor, then the line
+/// characteristics (resistance and inductance per kilometre) are evaluated to
+/// build the branch element.
 fn rebuild_line_runtime(
     doc: &mut Document<ServerDocument>,
     line: Id<Line>,
@@ -741,10 +787,6 @@ mod tests {
         assert_eq!(
             WorkspaceError::BadParameter("speed").to_string(),
             "invalid parameter: speed"
-        );
-        assert_eq!(
-            WorkspaceError::Unsupported("undo").to_string(),
-            "unsupported operation: undo"
         );
         assert_eq!(
             WorkspaceError::Core("boom".into()).to_string(),

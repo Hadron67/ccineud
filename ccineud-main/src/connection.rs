@@ -1,18 +1,18 @@
 //! Session table, handshake and per-client state.
 //!
-//! [`ConnectionManager`] is a table of connections, not "the one renderer". Each
-//! connection gets a stable [`ClientId`] and a [`ClientConnection`] holding its
-//! protocol phase and outbox. The workspace itself is not per session: there is
-//! exactly one authoritative workspace, and every ready session sees the same
-//! mirror of it.
+//! [`ConnectionManager`] is a table keyed by the host's [`ConnectionId`]. There
+//! is no second session identity: the host guarantees that a connection id is
+//! unique for the lifetime of the connection, so a late file completion can
+//! never be delivered to a different session.
 //!
 //! ## Lifecycle
 //!
 //! * a connection reported by the host creates a session in
 //!   [`ClientState::AwaitingHello`];
 //! * the first accepted `Hello` checks the protocol version, queues `Welcome`,
-//!   queues the workspace snapshot (`NewDocument` plus the replay updates of
-//!   every open document) and moves the session to [`ClientState::Ready`];
+//!   the content catalog and the workspace snapshot (`NewDocument` plus the
+//!   replay updates of every open document) and moves the session to
+//!   [`ClientState::Ready`];
 //! * a ready session's messages are decoded and published as [`SessionIntent`]s
 //!   carrying a [`RequestId`] and a [`WorkspaceCommand`], plus [`FileIntent`]s
 //!   (`Open`/`Save`) that also carry their request id;
@@ -24,59 +24,32 @@
 //! `ConnectionManager::tick` runs last in the fixed tick order and is the only
 //! outbox sending point: every message queued by the workspace and the file layer
 //! during the same tick is encoded and handed to the host here. The intents it
-//! publishes are read by the workspace tick of the **next** tick. That one-tick
-//! delay is deliberate: the edit proposals received this tick are applied
-//! together with the next tick's document state.
-//!
-//! This layer never produces a business reply. Every intent carries its
-//! [`RequestId`]; the workspace or the file layer produces exactly one
-//! correlated reply (`CommandResult`, `Saved` or `OpenFailed`) in the tick that
-//! applies the request, and queues it on the originating session.
+//! publishes are read by the workspace tick of the **next** tick.
 //!
 //! ## Ordering
 //!
-//! Messages are queued in the session's outbox in the order they are produced and
-//! flushed in that order. The workspace queues `NewDocument` and its replay
-//! updates before any later `DocumentUpdate` that refers to them, so a session can
-//! never receive an update that references a document or object it has not seen.
-//! Frames obey the same rule: the document introduction is queued first by the
-//! workspace tick.
+//! Storage is a `HashMap` because lookup by connection id dominates; every
+//! public iteration, flush and broadcast sorts by [`ConnectionId`], so the output
+//! order stays deterministic.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use ccineud_common::proto::buffer::ChannelBuffer;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::ServerToClient;
-use ccineud_common::proto::RequestId;
+use ccineud_common::proto::{ContentCatalog, RequestId};
 use ccineud_common::world::DocId;
-use ccineud_util::slab::Slab;
 
+use crate::content::{catalog, ContentPack};
 use crate::host::{ConnectionId, Host, HostEvent};
 use crate::world::ServerWorkspace;
 
-/// Handle of one connected client.
+/// Largest number of bytes one session may queue between two ticks.
 ///
-/// The value is the session slot of the connection table and is stable for the
-/// lifetime of the session. It is main-internal and never appears on the wire.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ClientId(u32);
-
-impl ClientId {
-    /// Builds a client handle from a raw session slot.
-    pub const fn new(index: u32) -> ClientId {
-        ClientId(index)
-    }
-
-    /// Raw session slot.
-    pub const fn index(self) -> u32 {
-        self.0
-    }
-}
+/// A session that exceeds it is closed: a message is never silently dropped.
+pub const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Protocol phase of one session.
-///
-/// The phase decides which messages the session may send; an out-of-phase
-/// message is a protocol error and closes the session.
 #[derive(Debug)]
 pub enum ClientState {
     /// Connected but the handshake has not been accepted yet.
@@ -90,8 +63,8 @@ pub enum ClientState {
 /// Failure to queue one message for a session.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OutboxError {
-    /// The client handle is vacant.
-    VacantClient,
+    /// No session is stored under the connection id.
+    VacantConnection,
     /// The session is already closing.
     Closing,
     /// The outbox is full; the session must be disconnected.
@@ -99,20 +72,11 @@ pub enum OutboxError {
 }
 
 /// One connected client.
-///
-/// The session owns only per-client state. Anything shared (documents, world
-/// objects and terrain) stays in the authoritative workspace; a session holds
-/// handles into it. When the connection ends the whole session is dropped.
 #[derive(Debug)]
 pub struct ClientConnection {
-    /// Host connection used to send frames and close the session.
-    connection: ConnectionId,
     /// Protocol phase.
     state: ClientState,
-    /// Unused while content is per document; kept until the reload path is
-    /// removed.
-    content_generation: u64,
-    /// Byte buffer of the connection.
+    /// Byte buffer of the connection, receive and send side.
     channel_buffer: ChannelBuffer,
     /// Decoded messages that have not been dispatched yet.
     incoming: VecDeque<ClientToServer>,
@@ -120,9 +84,12 @@ pub struct ClientConnection {
 
 impl ClientConnection {
     /// Creates a session waiting for its handshake.
-    pub fn new(connection: ConnectionId) -> ClientConnection {
-        let _ = connection;
-        todo!("create an awaiting-hello session with an empty buffer")
+    pub fn new() -> ClientConnection {
+        ClientConnection {
+            state: ClientState::AwaitingHello,
+            channel_buffer: ChannelBuffer::new(),
+            incoming: VecDeque::new(),
+        }
     }
 
     /// Saves `data` in the channel buffer and decodes every complete packet into
@@ -139,13 +106,8 @@ impl ClientConnection {
     /// A full outbox is [`OutboxError::Full`]; the caller must close the session
     /// instead of dropping the message.
     pub fn send(&mut self, message: ServerToClient) -> Result<(), OutboxError> {
-        let _ = (self, message);
+        let _ = (message, &mut self.channel_buffer);
         todo!("encode the message into the session outbox")
-    }
-
-    /// The host connection of this session.
-    pub fn connection(&self) -> ConnectionId {
-        self.connection
     }
 
     /// Whether the handshake has been accepted.
@@ -155,14 +117,10 @@ impl ClientConnection {
 }
 
 /// One command of a ready session addressed to the workspace.
-///
-/// The client is kept because the correlated reply is sent to the originating
-/// session only. The request id is echoed in that reply; it is not part of the
-/// command itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionIntent {
     /// Session that sent the command.
-    pub client: ClientId,
+    pub connection: ConnectionId,
     /// Correlation id chosen by the client.
     pub request: RequestId,
     /// The command itself.
@@ -170,16 +128,12 @@ pub struct SessionIntent {
 }
 
 /// One file command of a ready session.
-///
-/// `Open` is consumed by [`crate::file_io::FileIo::tick`]; `Save` is consumed by
-/// `ServerWorkspace::tick` and turned into a `FileWrite` there, so the encoded
-/// bytes see every edit applied in the same tick.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileIntent {
     /// Opens a saved document.
     Open {
         /// Session that asked for the open.
-        client: ClientId,
+        connection: ConnectionId,
         /// Correlation id chosen by the client.
         request: RequestId,
         /// File path, interpreted by the host.
@@ -188,7 +142,7 @@ pub enum FileIntent {
     /// Saves a document, possibly to a new path.
     Save {
         /// Session that asked for the save.
-        client: ClientId,
+        connection: ConnectionId,
         /// Correlation id chosen by the client.
         request: RequestId,
         /// Target document.
@@ -204,108 +158,131 @@ pub enum FileIntent {
 /// the workspace or another session.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConnectionError {
-    /// Placeholder until the protocol failure cases are enumerated.
-    Error,
-    // TODO
+    /// A frame could not be decoded into a known message.
+    BadPacket,
+    /// A decoded message is not part of the protocol.
+    UnknownMessage,
+    /// A message arrived before or after the phase that permits it.
+    OutOfPhase,
+    /// The client and server protocol versions differ.
+    VersionMismatch {
+        /// Version announced by the client.
+        client: u16,
+        /// Version supported by the server.
+        server: u16,
+    },
+    /// The session outbox exceeded [`MAX_OUTBOX_BYTES`].
+    OutboxOverflow,
 }
 
 impl core::fmt::Display for ConnectionError {
-    fn fmt(&self, _f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        todo!()
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ConnectionError::BadPacket => f.write_str("malformed protocol packet"),
+            ConnectionError::UnknownMessage => f.write_str("unknown protocol message"),
+            ConnectionError::OutOfPhase => f.write_str("message arrived in the wrong protocol phase"),
+            ConnectionError::VersionMismatch { client, server } => write!(
+                f,
+                "protocol version mismatch: client {client}, server {server}"
+            ),
+            ConnectionError::OutboxOverflow => f.write_str("session outbox is full"),
+        }
     }
 }
 
 /// The connection table.
 ///
-/// Sessions are stored in a slab keyed by [`ClientId`]; iteration is in client
-/// order, which is the deterministic order the loop uses for flushing and
-/// broadcasting. The table also owns the per-tick handoff to the other members:
-/// session and file intents.
+/// The map is keyed by [`ConnectionId`]; the host's id is the only session
+/// identity. Iteration is sorted by that key so broadcasts are deterministic.
 #[derive(Debug)]
 pub struct ConnectionManager {
-    /// Connection to client lookup.
-    connections: Slab<ClientConnection>,
+    /// Host connection to session.
+    connections: HashMap<ConnectionId, ClientConnection>,
     /// Workspace commands published by the last tick.
     intents: Vec<SessionIntent>,
     /// File commands published by the last tick.
     file_intents: Vec<FileIntent>,
-    /// Reserved for content-reload requests; no message produces one currently.
-    reload_intents: Vec<ClientId>,
 }
 
 impl ConnectionManager {
     /// An empty connection table.
     pub fn new() -> ConnectionManager {
         ConnectionManager {
-            connections: Slab::new(),
+            connections: HashMap::new(),
             intents: Vec::new(),
             file_intents: Vec::new(),
-            reload_intents: Vec::new(),
         }
     }
 
     /// Processes the connection events and all session work of the tick.
     ///
     /// This is the only place that sends frames and the only place that
-    /// publishes intents. The published values are read by the next tick, except
-    /// the frames and replies queued by other members, which are sent in this
-    /// tick. No business reply is generated here.
+    /// publishes intents. A `Connected` event inserts a session, a
+    /// `Disconnected` event removes it, and a `Message` event is decoded and
+    /// either completes the handshake or becomes an intent.
+    pub fn tick(
+        &mut self,
+        events: &[HostEvent],
+        workspace: &ServerWorkspace,
+        packs: &[ContentPack],
+        host: &mut dyn Host,
+    ) {
+        let _ = (self, events, workspace, packs, host);
+        todo!("handle the connection events, handshake and flush every session outbox")
+    }
+
+    /// Creates a session for a host connection.
     ///
-    /// Inside the tick:
-    /// * `Connected` creates a session, `Disconnected` removes it;
-    /// * `Message` decodes the frame, completes the handshake or turns a ready
-    ///   message into an intent or a direct answer (`Pong`);
-    /// * every session outbox is encoded and handed to the host; a session whose
-    ///   outbox overflowed is closed, never silently truncated.
-    pub fn tick(&mut self, events: &[HostEvent], workspace: &ServerWorkspace, host: &mut dyn Host) {
-        let _ = (self, events, workspace, host);
-        todo!("handle the connection events and flush every session outbox")
+    /// Returns the session that already occupied the id, if any; the caller must
+    /// close the old host connection before using the new one.
+    pub fn insert(&mut self, connection: ConnectionId) -> Option<ClientConnection> {
+        self.connections.insert(connection, ClientConnection::new())
     }
 
-    /// Creates a session for a host connection and returns its handle.
-    pub fn insert(&mut self, connection: ConnectionId) -> ClientId {
-        let _ = (self, connection);
-        todo!("insert an awaiting-hello session")
-    }
-
-    /// Removes a session; returns it when the handle was occupied.
-    pub fn remove(&mut self, client: ClientId) -> Option<ClientConnection> {
-        let _ = (self, client);
-        todo!("remove the session at the client slot")
+    /// Removes a session.
+    pub fn remove(&mut self, connection: ConnectionId) -> Option<ClientConnection> {
+        self.connections.remove(&connection)
     }
 
     /// Reads one session.
-    pub fn get(&self, client: ClientId) -> Option<&ClientConnection> {
-        self.connections.get(client.index())
+    pub fn get(&self, connection: ConnectionId) -> Option<&ClientConnection> {
+        self.connections.get(&connection)
     }
 
     /// Mutably borrows one session.
-    pub fn get_mut(&mut self, client: ClientId) -> Option<&mut ClientConnection> {
-        self.connections.get_mut(client.index())
+    pub fn get_mut(&mut self, connection: ConnectionId) -> Option<&mut ClientConnection> {
+        self.connections.get_mut(&connection)
     }
 
-    /// Iterates over sessions in client order.
-    pub fn iter(&self) -> impl Iterator<Item = (ClientId, &ClientConnection)> + '_ {
-        self.connections
+    /// Iterates over sessions in ascending [`ConnectionId`] order.
+    pub fn iter(&self) -> impl Iterator<Item = (ConnectionId, &ClientConnection)> + '_ {
+        let mut pairs: Vec<(ConnectionId, &ClientConnection)> = self
+            .connections
             .iter()
-            .map(|(index, session)| (ClientId::new(index), session))
+            .map(|(id, session)| (*id, session))
+            .collect();
+        pairs.sort_by_key(|(id, _)| *id);
+        pairs.into_iter()
     }
 
-    /// Iterates mutably over sessions in client order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (ClientId, &mut ClientConnection)> + '_ {
-        self.connections
+    /// Iterates mutably over sessions in ascending [`ConnectionId`] order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (ConnectionId, &mut ClientConnection)> + '_ {
+        let mut pairs: Vec<(ConnectionId, &mut ClientConnection)> = self
+            .connections
             .iter_mut()
-            .map(|(index, session)| (ClientId::new(index), session))
+            .map(|(id, session)| (*id, session))
+            .collect();
+        pairs.sort_by_key(|(id, _)| *id);
+        pairs.into_iter()
     }
 
     /// Queues one message on one session.
-    ///
-    /// Used by the workspace tick; the message is not sent until the final
-    /// `ConnectionManager::tick` of the same tick, which preserves the order the
-    /// producers emitted.
-    pub fn send(&mut self, client: ClientId, message: ServerToClient) -> Result<(), OutboxError> {
-        let _ = (self, client, message);
-        todo!("queue the message on the session outbox")
+    pub fn send(&mut self, connection: ConnectionId, message: ServerToClient) -> Result<(), OutboxError> {
+        let session = self
+            .connections
+            .get_mut(&connection)
+            .ok_or(OutboxError::VacantConnection)?;
+        session.send(message)
     }
 
     /// Workspace commands published by the last tick.
@@ -318,9 +295,9 @@ impl ConnectionManager {
         &self.file_intents
     }
 
-    /// Reserved for content-reload requests; nothing produces one currently.
-    pub fn reload_intents(&self) -> &[ClientId] {
-        &self.reload_intents
+    /// The content catalog of the currently loaded packs.
+    pub fn catalog(packs: &[ContentPack]) -> ContentCatalog {
+        catalog(packs)
     }
 }
 

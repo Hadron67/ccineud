@@ -20,8 +20,9 @@
 //!   [`crate::registry::tile::TileRegistryBuilder`], which sort by stable key;
 //! * the hash is computed last, from the sealed tables.
 //!
-//! The module is a scaffold: the shape of every builder is fixed, the actual
-//! content is not written yet.
+//! The module is a scaffold: the builder shapes are fixed and a small
+//! structural skeleton is present. The full first-version device list, real
+//! electrical parameters and art are tracked in `doc/todo.md`.
 
 #![allow(dead_code)]
 #![allow(unused_mut)]

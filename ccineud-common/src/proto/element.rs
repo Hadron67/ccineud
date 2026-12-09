@@ -32,13 +32,13 @@
 use ccineud_util::str::Str;
 
 use crate::expression::Value;
-use crate::math::Transform;
+use crate::math::{SchematicPlacement, Transform, Vec2};
 use crate::proto::ObjId;
 use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;
 use crate::registry::RegistryKey;
 use crate::world::terrain::{TerrainRegion, TileEdit, TilePos};
-use crate::world::{Element, Line, Net};
+use crate::world::{Element, Line, LineGroup, Net};
 
 /// One atomic authoritative edit inside one document's world.
 ///
@@ -79,6 +79,52 @@ pub enum WorldUpdate {
         element: ObjId<Element>,
         /// New placement in the world.
         transform: Transform,
+    },
+    /// Replaces the single-line placement of an element; does not move it on
+    /// the map.
+    ElementSchematic {
+        /// Target element.
+        element: ObjId<Element>,
+        /// New placement.
+        placement: SchematicPlacement,
+    },
+    /// Replaces the manual single-line route of a line.
+    LineSchematic {
+        /// Target line.
+        line: ObjId<Line>,
+        /// Route bends in order; empty means the router derives one.
+        bends: Vec<Vec2<f32>>,
+    },
+    /// Renames a line; an empty name renders as untitled.
+    LineName {
+        /// Target line.
+        line: ObjId<Line>,
+        /// New displayed name.
+        name: Str,
+    },
+    /// Adds an empty manual line group.
+    NewLineGroup {
+        /// Identity of the new group; allocated by main.
+        group: ObjId<LineGroup>,
+    },
+    /// Removes a line group; member lines are kept and ungrouped.
+    LineGroupRemoved {
+        /// Target group.
+        group: ObjId<LineGroup>,
+    },
+    /// Renames a line group.
+    LineGroupName {
+        /// Target group.
+        group: ObjId<LineGroup>,
+        /// New displayed name.
+        name: Str,
+    },
+    /// Puts a line in a group, or clears its group when `None`.
+    LineGroupSet {
+        /// Target line.
+        line: ObjId<Line>,
+        /// New group, if any.
+        group: Option<ObjId<LineGroup>>,
     },
     /// Removes an element. The editor removes its lines first: an element that
     /// still hosts a line endpoint or waypoint rejects the removal.
@@ -239,6 +285,48 @@ pub enum WorldUpdateRequest {
         waypoints: Vec<(ObjId<Element>, u32)>,
         /// Parameter values in definition order.
         params: Vec<Value>,
+    },
+    /// Replaces the single-line placement of an element.
+    SetElementSchematic {
+        /// Target element.
+        element: ObjId<Element>,
+        /// New placement.
+        placement: SchematicPlacement,
+    },
+    /// Replaces the manual single-line route of a line.
+    SetLineSchematic {
+        /// Target line.
+        line: ObjId<Line>,
+        /// Route bends in order.
+        bends: Vec<Vec2<f32>>,
+    },
+    /// Renames a line.
+    RenameLine {
+        /// Target line.
+        line: ObjId<Line>,
+        /// New displayed name.
+        name: Str,
+    },
+    /// Creates an empty manual line group.
+    NewLineGroup,
+    /// Removes a manual line group, keeping its lines.
+    RemoveLineGroup {
+        /// Target group.
+        group: ObjId<LineGroup>,
+    },
+    /// Renames a manual line group.
+    RenameLineGroup {
+        /// Target group.
+        group: ObjId<LineGroup>,
+        /// New displayed name.
+        name: Str,
+    },
+    /// Puts a line in a group, or clears its group.
+    SetLineGroup {
+        /// Target line.
+        line: ObjId<Line>,
+        /// New group, if any.
+        group: Option<ObjId<LineGroup>>,
     },
     /// Moves an existing element.
     MoveElement {

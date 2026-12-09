@@ -55,6 +55,7 @@
 //! * `from_port <= to_port`, and each line waypoint is listed in the referenced
 //!   element's `waypoints_lines` slot with the same line and position.
 
+pub mod geometry;
 pub mod terrain;
 
 use std::fmt;
@@ -65,7 +66,7 @@ use ccineud_util::slab::Slab;
 use ccineud_util::str::Str;
 
 use crate::expression::{Symbol, Value};
-use crate::math::Transform;
+use crate::math::{SchematicPlacement, Transform, Vec2};
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
 use crate::registry::tile::MapPreset;
@@ -85,6 +86,22 @@ pub struct ElementPortRef {
     pub port: ElementPort,
 }
 
+impl Encode for ElementPortRef {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.element.encode(sink)?;
+        self.port.encode(sink)
+    }
+}
+
+impl Decode for ElementPortRef {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(ElementPortRef {
+            element: Id::decode(source)?,
+            port: ElementPort::decode(source)?,
+        })
+    }
+}
+
 /// Reference to one waypoint slot of one element.
 ///
 /// `waypoint` is below the element definition's `waypoint_count`.
@@ -94,6 +111,22 @@ pub struct WaypointPortRef {
     pub element: Id<Element>,
     /// Waypoint index on that element.
     pub waypoint: u32,
+}
+
+impl Encode for WaypointPortRef {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.element.encode(sink)?;
+        self.waypoint.encode(sink)
+    }
+}
+
+impl Decode for WaypointPortRef {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(WaypointPortRef {
+            element: Id::decode(source)?,
+            waypoint: u32::decode(source)?,
+        })
+    }
 }
 
 /// Backreference from an element waypoint slot to the line mounted there.
@@ -137,6 +170,18 @@ impl ElementNodeId {
     #[inline]
     pub const fn index(self) -> u16 {
         self.0
+    }
+}
+
+impl Encode for ElementNodeId {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl Decode for ElementNodeId {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(ElementNodeId(u16::decode(source)?))
     }
 }
 
@@ -202,6 +247,8 @@ pub struct Element {
     pub waypoints_lines: Vec<Option<WaypointNodeRef>>,
     /// Placement in the world.
     pub transform: Transform,
+    /// Placement in the single-line diagram; independent of `transform`.
+    pub schematic: Option<SchematicPlacement>,
 }
 
 /// One drawn line instance.
@@ -212,6 +259,8 @@ pub struct Element {
 pub struct Line {
     /// Definition.
     pub proto: RegistryKey<LineDef>,
+    /// Player-visible name; empty means the UI derives one.
+    pub display_name: Box<str>,
     /// Endpoint attached to the first element port.
     pub from_port: ElementPortRef,
     /// Endpoint attached to the second element port.
@@ -220,6 +269,21 @@ pub struct Line {
     pub waypoints: Vec<WaypointPortRef>,
     /// Parameter values in definition order.
     pub params: Vec<Value>,
+    /// Manual single-line route bends; empty means the router derives one.
+    pub schematic: Vec<Vec2<f32>>,
+    /// Manual line group, if any.
+    pub group: Option<Id<LineGroup>>,
+}
+
+/// One manual grouping of conductors, for example the three single-conductor
+/// lines that form one three-phase circuit.
+///
+/// A group is display-only: deleting it never deletes a line. Automatic grouping
+/// is derived by the viewer and is not stored here.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LineGroup {
+    /// Displayed name; empty means the UI derives one.
+    pub display_name: Box<str>,
 }
 
 /// Structural edit failure of the world model.
@@ -295,7 +359,8 @@ impl fmt::Display for WorldError {
 /// terrain regions: objects may sit outside every region.
 ///
 /// [`World`] is encoded as its registries, then its finite terrain, then its
-/// [`SimState`], then the three object arenas.
+/// [`SimState`], then the object arenas (nets, elements, lines and manual line
+/// groups).
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
     /// Content this world was created against; immutable for its lifetime.
@@ -310,6 +375,8 @@ pub struct World {
     pub elements: Slab<Element>,
     /// Line instances.
     pub lines: Slab<Line>,
+    /// Manual line groups.
+    pub line_groups: Slab<LineGroup>,
 }
 
 /// Structural result of [`World::connect`].
@@ -357,6 +424,7 @@ impl World {
             nets: Slab::new(),
             elements: Slab::new(),
             lines: Slab::new(),
+            line_groups: Slab::new(),
         }
     }
 
@@ -622,6 +690,64 @@ impl World {
         todo!("set_element_param")
     }
 
+    /// Replaces the single-line placement of one element.
+    pub fn set_element_schematic(
+        &mut self,
+        element: Id<Element>,
+        placement: Option<SchematicPlacement>,
+    ) -> Result<(), WorldError> {
+        let _ = (self, element, placement);
+        todo!("replace the element's schematic placement")
+    }
+
+    /// Replaces the manual single-line route of one line.
+    pub fn set_line_schematic(
+        &mut self,
+        line: Id<Line>,
+        bends: Vec<Vec2<f32>>,
+    ) -> Result<(), WorldError> {
+        let _ = (self, line, bends);
+        todo!("replace the line's schematic route")
+    }
+
+    /// Sets the displayed name of a line; empty means untitled.
+    pub fn set_line_name(&mut self, line: Id<Line>, name: Str) -> Result<(), WorldError> {
+        let _ = (self, line, name);
+        todo!("replace the line display name")
+    }
+
+    /// Adds an empty manual line group.
+    pub fn add_line_group(&mut self) -> Id<LineGroup> {
+        let _ = self;
+        todo!("insert an empty line group")
+    }
+
+    /// Removes a line group and clears the member lines' group slots.
+    pub fn remove_line_group(&mut self, group: Id<LineGroup>) -> Result<LineGroup, WorldError> {
+        let _ = (self, group);
+        todo!("remove the line group and clear its members")
+    }
+
+    /// Puts a line in a group, or clears its group when `group` is `None`.
+    pub fn set_line_group(
+        &mut self,
+        line: Id<Line>,
+        group: Option<Id<LineGroup>>,
+    ) -> Result<(), WorldError> {
+        let _ = (self, line, group);
+        todo!("set the line's manual group")
+    }
+
+    /// Sets the displayed name of a line group; empty means untitled.
+    pub fn set_line_group_name(
+        &mut self,
+        group: Id<LineGroup>,
+        name: Str,
+    ) -> Result<(), WorldError> {
+        let _ = (self, group, name);
+        todo!("replace the line group display name")
+    }
+
     /// Checks the object, terrain and simulation-state invariants; used by
     /// document loading and by the integration harness.
     ///
@@ -650,8 +776,8 @@ impl World {
 /// Encodes a world together with the registries it owns.
 ///
 /// Layout: the [`Registries`] first (schema version, content hash and every
-/// table), then the finite terrain, the [`SimState`], and the three object
-/// arenas in fixed order. Element instances are written whole, including their
+/// table), then the finite terrain, the [`SimState`], and the object arenas in
+/// fixed order (nets, elements, lines, manual line groups). Element instances are written whole, including their
 /// internal networks and element-private nodes, so a decoded document
 /// reproduces the same internal topology without recomputing it. Vacant slots
 /// are preserved (`Slab::entry` / `Slab::from_entries`) so handles in other
@@ -685,8 +811,6 @@ impl Decode for World {
 /// view chrome.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentStatus {
-    /// The document is being loaded; edits are rejected.
-    Loading,
     /// Loaded and paused.
     Paused,
     /// Loaded and stepping.
@@ -714,7 +838,7 @@ pub const MAX_SPEED_FACTOR: f32 = 600.0;
 /// Mirrored simulation run state of one document.
 ///
 /// This is part of [`World`], so every replica sees the same phase, speed,
-/// integration scheme and simulation time. Main-only transient data (pending
+/// integration scheme, simulation time and start time of day. Main-only transient data (pending
 /// step requests, diagnostics and the last frame) is not part of this value;
 /// it stays in main's document runtime.
 #[derive(Clone, Debug, PartialEq)]
@@ -729,6 +853,8 @@ pub struct SimState {
     pub scheme: SimScheme,
     /// Simulation time of the last accepted step, in seconds.
     pub time: f64,
+    /// Time of day at `time == 0`, in seconds since midnight.
+    pub start_time_of_day: f64,
 }
 
 impl SimState {
@@ -740,12 +866,18 @@ impl SimState {
             speed: 1.0,
             scheme: SimScheme::Trapezoidal,
             time: 0.0,
+            start_time_of_day: 6.0 * 3600.0,
         }
     }
 
     /// Whether the document tick should advance this document.
     pub fn running(&self) -> bool {
         matches!(self.status, DocumentStatus::Running)
+    }
+
+    /// Current time of day in seconds since midnight.
+    pub fn time_of_day(&self) -> f64 {
+        (self.start_time_of_day + self.time).rem_euclid(86_400.0)
     }
 }
 
@@ -956,6 +1088,14 @@ mod tests {
     }
 
     #[test]
+    fn time_of_day_wraps_around_midnight() {
+        let mut sim = SimState::default();
+        sim.start_time_of_day = 23.5 * 3600.0;
+        sim.time = 2.0 * 3600.0;
+        assert!((sim.time_of_day() - 1.5 * 3600.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn running_is_derived_from_the_status() {
         let mut sim = SimState::default();
         assert!(!sim.running());
@@ -963,5 +1103,157 @@ mod tests {
         assert!(sim.running());
         sim.status = DocumentStatus::Faulted;
         assert!(!sim.running());
+    }
+}
+
+impl Encode for Net {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.terminals.encode(sink)?;
+        self.preferred_reference.encode(sink)
+    }
+}
+
+impl Decode for Net {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Net {
+            terminals: Vec::decode(source)?,
+            preferred_reference: bool::decode(source)?,
+        })
+    }
+}
+
+impl Encode for ElementNode {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.preferred_reference.encode(sink)
+    }
+}
+
+impl Decode for ElementNode {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(ElementNode {
+            preferred_reference: bool::decode(source)?,
+        })
+    }
+}
+
+impl Encode for ElementInternalNet {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.net.encode(sink)?;
+        self.node.encode(sink)
+    }
+}
+
+impl Decode for ElementInternalNet {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(ElementInternalNet {
+            net: InternalNet::decode(source)?,
+            node: ElementNodeId::decode(source)?,
+        })
+    }
+}
+
+impl Encode for Element {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the element in declaration order")
+    }
+}
+
+impl Decode for Element {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        let _ = source;
+        todo!("read the element and validate its definition slots")
+    }
+}
+
+impl Encode for Line {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the line in declaration order")
+    }
+}
+
+impl Decode for Line {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        let _ = source;
+        todo!("read the line and validate its endpoints")
+    }
+}
+
+impl Encode for LineGroup {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.display_name.as_ref().encode(sink)
+    }
+}
+
+impl Decode for LineGroup {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(LineGroup {
+            display_name: String::decode(source)?.into_boxed_str(),
+        })
+    }
+}
+
+impl Encode for SimState {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.status.encode(sink)?;
+        self.speed.encode(sink)?;
+        self.scheme.encode(sink)?;
+        self.time.encode(sink)?;
+        self.start_time_of_day.encode(sink)
+    }
+}
+
+impl Decode for SimState {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(SimState {
+            status: DocumentStatus::decode(source)?,
+            speed: f32::decode(source)?,
+            scheme: SimScheme::decode(source)?,
+            time: f64::decode(source)?,
+            start_time_of_day: f64::decode(source)?,
+        })
+    }
+}
+
+impl Encode for DocumentStatus {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let tag: u8 = match self {
+            DocumentStatus::Paused => 0,
+            DocumentStatus::Running => 1,
+            DocumentStatus::Faulted => 2,
+        };
+        tag.encode(sink)
+    }
+}
+
+impl Decode for DocumentStatus {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        match u8::decode(source)? {
+            0 => Ok(DocumentStatus::Paused),
+            1 => Ok(DocumentStatus::Running),
+            2 => Ok(DocumentStatus::Faulted),
+            _ => Err(CodecError::Malformed),
+        }
+    }
+}
+
+impl Encode for SimScheme {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let tag: u8 = match self {
+            SimScheme::Trapezoidal => 0,
+            SimScheme::ImplicitEuler => 1,
+        };
+        tag.encode(sink)
+    }
+}
+
+impl Decode for SimScheme {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        match u8::decode(source)? {
+            0 => Ok(SimScheme::Trapezoidal),
+            1 => Ok(SimScheme::ImplicitEuler),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }

@@ -1,17 +1,17 @@
 //! Messages from render (the "front end") to main (the "back end").
 //!
 //! Render owns presentation and input; it turns user intent into
-//! [`WorkspaceCommand`] values. A command that edits a document carries a
-//! [`WorldUpdateRequest`] describing the wanted change, never the identity of a
-//! new object: main is the only allocator of `DocId` and `ObjId`, validates the
-//! request and answers with the authoritative
+//! [`WorkspaceCommand`] values. A command that edits a document carries a list
+//! of [`WorldUpdateRequest`]s describing the wanted changes, never the identity
+//! of a new object: main is the only allocator of `DocId` and `ObjId`, validates
+//! and applies the whole list atomically, and answers with the authoritative
 //! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] stream.
 //!
 //! Every state-changing request carries a [`RequestId`] allocated by the
 //! client (a `Ping` is correlated by its nonce instead). The server sends
 //! exactly one correlated reply (`CommandResult`, `Saved` or `OpenFailed`); the
-//! reply says whether the request was accepted and never carries the resulting
-//! state. Render never treats its own request as applied: it waits for the reply
+//! reply says whether the request was accepted and only reports the identities of
+//! objects it created. Render never treats its own request as applied: it waits for the reply
 //! to leave a placement mode or to clear an optimistic draft, and takes the
 //! world changes from the authoritative update stream.
 //!
@@ -32,8 +32,6 @@ use ccineud_util::io::{Decode, Encode};
 
 use crate::proto::element::WorldUpdateRequest;
 use crate::proto::RequestId;
-use crate::registry::tile::MapPreset;
-use crate::registry::RegistryKey;
 use crate::world::{DocId, SimScheme};
 
 /// One workspace-level command of a client.
@@ -43,24 +41,27 @@ use crate::world::{DocId, SimScheme};
 /// defined once. The correlation id lives next to the command, not inside it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkspaceCommand {
-    /// Creates an empty document from the content provider.
+    /// Creates an empty document from one loaded content pack.
     NewDocument {
         /// Requested title; `None` lets main derive one.
         name: Option<Str>,
-        /// Terrain preset, or `None` for the provider default.
-        preset: Option<RegistryKey<MapPreset>>,
+        /// Stable name of the content pack that supplies the registries.
+        pack: Box<str>,
+        /// Map preset stable key, or `None` for the pack default.
+        preset: Option<Box<str>>,
     },
     /// Closes a document and drops its identity.
     CloseDocument {
         /// Target document.
         doc: DocId,
     },
-    /// One edit request for one document, including terrain edits.
+    /// One atomically applied group of edit requests for one document,
+    /// including terrain edits.
     DocumentRequest {
         /// Target document.
         doc: DocId,
-        /// What to create or edit.
-        request: WorldUpdateRequest,
+        /// What to create or edit; an empty list is rejected.
+        request: Vec<WorldUpdateRequest>,
     },
     /// Simulation control in one document.
     Simulation {
@@ -75,16 +76,6 @@ pub enum WorkspaceCommand {
         /// Target document.
         doc: DocId,
     },
-    /// Reverts the last build edit of a document.
-    Undo {
-        /// Target document.
-        doc: DocId,
-    },
-    /// Reapplies the edit undone last, if any.
-    Redo {
-        /// Target document.
-        doc: DocId,
-    },
 }
 
 /// Messages render sends to main.
@@ -94,6 +85,13 @@ pub enum ClientToServer {
     Hello {
         /// Protocol version of render.
         protocol_version: u16,
+    },
+    /// Lists the map presets of one loaded content pack.
+    ListPresets {
+        /// Correlation id of this request.
+        request: RequestId,
+        /// Stable name of the content pack.
+        pack: Box<str>,
     },
     /// Opens a saved document; main reads and decodes it.
     OpenDocument {
@@ -172,6 +170,11 @@ pub enum SimCommand {
         /// New scheme.
         scheme: SimScheme,
     },
+    /// Sets the time of day at simulation time zero.
+    SetStartTime {
+        /// Seconds since midnight, in `[0, 86400)`.
+        seconds: f64,
+    },
 }
 
 impl WorkspaceCommand {
@@ -182,9 +185,7 @@ impl WorkspaceCommand {
             WorkspaceCommand::CloseDocument { doc }
             | WorkspaceCommand::DocumentRequest { doc, .. }
             | WorkspaceCommand::Simulation { doc, .. }
-            | WorkspaceCommand::RequestFrame { doc }
-            | WorkspaceCommand::Undo { doc }
-            | WorkspaceCommand::Redo { doc } => Some(*doc),
+            | WorkspaceCommand::RequestFrame { doc } => Some(*doc),
         }
     }
 }

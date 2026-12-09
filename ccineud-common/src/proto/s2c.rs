@@ -1,8 +1,9 @@
 //! Messages from main (the "back end") to render (the "front end").
 //!
 //! Main is authoritative and is the only allocator of [`DocId`] and [`ObjId`].
-//! A session starts from an empty replica: after [`ServerToClient::Welcome`] the
-//! server introduces every open document with [`ServerToClient::NewDocument`],
+//! A session starts from an empty replica: after `Welcome` the server sends the
+//! content catalog, then introduces every open document with
+//! [`ServerToClient::NewDocument`],
 //! then sends the document's objects as [`ServerToClient::DocumentUpdate`]
 //! values. Every later change travels the same way, and
 //! [`ServerToClient::CloseDocument`] ends the document. A document insertion
@@ -19,12 +20,13 @@
 //! Every client request is answered by exactly one correlated reply:
 //! [`ServerToClient::CommandResult`] for workspace commands,
 //! [`ServerToClient::Saved`] for saves and [`ServerToClient::OpenFailed`] for a
-//! failed open (an `OpenProgress` is progress, not the final reply). The reply
+//! failed open. The reply
 //! carries only accept/reject status; the resulting world changes travel as the
 //! ordinary document update stream.
 //!
 //! Each document's [`crate::world::World`] carries its own content registry, so
-//! no session-wide registry is sent in the handshake.
+//! no full registry is sent in the handshake; the catalog names the available
+//! content packs and `ListPresets`/`PresetList` query one pack's map presets.
 //!
 //! Terrain is part of each document's world. A document's finite terrain
 //! regions arrive with [`ServerToClient::NewDocument`]; later tile edits and
@@ -34,7 +36,7 @@
 use ccineud_util::str::Str;
 
 use crate::proto::element::WorldUpdate;
-use crate::proto::{ObjId, RequestId};
+use crate::proto::{ContentPackInfo, CreatedObject, ObjId, PresetInfo, RequestId};
 use crate::registry::Registries;
 use crate::world::terrain::Terrain;
 use crate::world::{DocId, Element, Line, Net, SimScheme, SimState};
@@ -44,8 +46,27 @@ use ccineud_util::io::{Decode, Encode};
 /// Messages main sends to render.
 #[derive(Debug)]
 pub enum ServerToClient {
-    /// Handshake answer.
+    /// Handshake answer; sent only after the client's protocol version was
+    /// accepted.
     Welcome,
+    /// The content packs the server can create documents from.
+    ///
+    /// Sent after `Welcome` and again after a content reload. It names packs
+    /// only; the map presets of one pack are requested with
+    /// [`crate::proto::c2s::ClientToServer::ListPresets`].
+    ContentCatalog {
+        /// Loaded content packs, in provider order.
+        packs: Vec<ContentPackInfo>,
+    },
+    /// Map presets of one content pack.
+    PresetList {
+        /// Request being answered.
+        request: RequestId,
+        /// Content pack the presets belong to.
+        pack: Box<str>,
+        /// Presets of that pack, in registry order.
+        presets: Vec<PresetInfo>,
+    },
     /// Introduces a document and its metadata.
     ///
     /// The replica builds an empty [`crate::world::World`] from `reg`, installs
@@ -136,22 +157,6 @@ pub enum ServerToClient {
         /// Frame payload.
         frame: Box<Frame>,
     },
-    /// Progress of an asynchronous document open, addressed by path.
-    ///
-    /// Sent while the file is being read so that render can show progress for
-    /// an open that has no document identity yet. This is not the final reply:
-    /// the request ends with `CommandResult::Applied` (carrying the new document
-    /// identity) or [`ServerToClient::OpenFailed`].
-    OpenProgress {
-        /// Request being answered.
-        request: RequestId,
-        /// Path being read.
-        path: Box<str>,
-        /// Bytes read so far.
-        loaded: u64,
-        /// Total bytes, when the host knows it.
-        total: Option<u64>,
-    },
     /// An asynchronous document open failed; no document identity was occupied.
     OpenFailed {
         /// Request being answered.
@@ -195,6 +200,9 @@ pub enum CommandResult {
     Applied {
         /// Document the command addressed, or the newly created document.
         doc: Option<DocId>,
+        /// Objects created by the command, with the request index they belong
+        /// to. Non-editing commands return an empty list.
+        created: Vec<CreatedObject>,
     },
     /// The command was rejected and left the workspace unchanged.
     Rejected {
@@ -318,4 +326,71 @@ pub struct DiagnosticWire {
     pub time: f64,
     /// Object the diagnostic points at, when it still resolves.
     pub target: Option<FrameTarget>,
+}
+
+impl Encode for Severity {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let tag: u8 = match self {
+            Severity::Normal => 0,
+            Severity::Warning => 1,
+            Severity::Alarm => 2,
+            Severity::Critical => 3,
+        };
+        tag.encode(sink)
+    }
+}
+
+impl Decode for Severity {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        match u8::decode(source)? {
+            0 => Ok(Severity::Normal),
+            1 => Ok(Severity::Warning),
+            2 => Ok(Severity::Alarm),
+            3 => Ok(Severity::Critical),
+            _ => Err(ccineud_util::io::Error::Malformed),
+        }
+    }
+}
+
+impl Encode for Frame {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the frame header and columns")
+    }
+}
+
+impl Decode for Frame {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the frame header and columns")
+    }
+}
+
+impl Encode for DiagnosticWire {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the diagnostic")
+    }
+}
+
+impl Decode for DiagnosticWire {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the diagnostic")
+    }
 }

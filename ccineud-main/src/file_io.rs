@@ -16,8 +16,8 @@
 
 use std::collections::HashMap;
 
-use crate::connection::{ClientId, ConnectionManager};
-use crate::host::{FileRequestId, Host, HostError, HostEvent};
+use crate::connection::ConnectionManager;
+use crate::host::{ConnectionId, FileRequestId, Host, HostError, HostEvent};
 use crate::world::ServerWorkspace;
 use ccineud_common::proto::RequestId;
 use ccineud_common::world::DocId;
@@ -32,7 +32,7 @@ pub enum FileRequest {
     /// decoding and insertion.
     Open {
         /// Session that asked for the open.
-        client: ClientId,
+        connection: ConnectionId,
         /// Correlation id chosen by the client.
         request: RequestId,
         /// Path being read.
@@ -41,7 +41,7 @@ pub enum FileRequest {
     /// Write one encoded document file; the result is sent back as `Saved`.
     Save {
         /// Session that asked for the save.
-        client: ClientId,
+        connection: ConnectionId,
         /// Correlation id chosen by the client.
         request: RequestId,
         /// Document being saved.
@@ -63,7 +63,7 @@ pub struct FileWrite {
     /// Document the bytes belong to.
     pub doc: DocId,
     /// Session that asked for the save.
-    pub client: ClientId,
+    pub connection: ConnectionId,
     /// Correlation id of the save request.
     pub request: RequestId,
     /// Destination path, already resolved by the workspace.
@@ -87,7 +87,7 @@ pub enum FileOutcome {
     /// A document file was read and must be decoded and inserted.
     Opened {
         /// Session that asked for the open.
-        client: ClientId,
+        connection: ConnectionId,
         /// Correlation id of the open request.
         request: RequestId,
         /// Path that was read.
@@ -175,5 +175,16 @@ impl FileIo {
     pub fn discard(&mut self, request: FileRequestId) -> Option<FileRequest> {
         let _ = (self, request);
         todo!("remove one pending request")
+    }
+
+    /// Cancels requests that can no longer be answered usefully when a session
+    /// goes away.
+    ///
+    /// A pending open is dropped because nobody can observe its result; a
+    /// pending save still completes and updates the document metadata, while its
+    /// reply is discarded by the connection table.
+    pub fn forget_connection(&mut self, connection: ConnectionId) {
+        let _ = (self, connection);
+        todo!("cancel the pending opens of the connection")
     }
 }

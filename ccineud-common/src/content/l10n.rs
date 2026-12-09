@@ -11,12 +11,32 @@ use super::ContentError;
 
 /// Builds the localization table.
 ///
-/// Expected contents: names and descriptions for every element, line, tile type,
-/// terrain preset, tag, symbol and model; command, panel and
-/// tutorial strings live in the renderer's own translation files and are not
-/// duplicated here.
+/// This is the first content skeleton: the keys are stable, the texts are
+/// placeholders that the art/writing pass replaces. Command, panel and tutorial
+/// strings live in the renderer's own translation files and are not duplicated
+/// here.
 pub(super) fn build() -> Result<Registry<L10nKey>, ContentError> {
     let mut builder = RegistryBuilder::new();
-    // TODO: add the default zh-CN texts, keyed by their stable identifiers.
+    let entries = [
+        ("l10n.element.bus.name", "母线"),
+        ("l10n.element.bus.desc", "理想导体母线"),
+        ("l10n.element.breaker.name", "断路器"),
+        ("l10n.element.breaker.desc", "理想开关"),
+        ("l10n.element.load.name", "负荷"),
+        ("l10n.element.load.desc", "恒功率负荷"),
+        ("l10n.element.source.name", "电源"),
+        ("l10n.element.source.desc", "实验用理想电源"),
+        ("l10n.line.overhead.name", "架空线路"),
+        ("l10n.line.overhead.desc", "单导线架空线路"),
+        ("l10n.tile.grassland.name", "草地"),
+        ("l10n.tile.water.name", "水面"),
+        ("l10n.preset.flat.name", "平地"),
+        ("l10n.symbol.generic.name", "通用符号"),
+        ("l10n.model.generic.name", "通用模型"),
+        ("l10n.tag.device.desc", "设备"),
+    ];
+    for (key, text) in entries {
+        builder.add(key, L10nKey::new(text));
+    }
     builder.finish().map_err(ContentError::from)
 }

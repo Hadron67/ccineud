@@ -5,28 +5,32 @@
 //! region only stores one flat state id per tile.
 
 use crate::math::Rgba;
-use crate::registry::tile::{TileRegistry, TileRegistryBuilder};
+use crate::registry::tag::TagSet;
+use crate::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder};
 use crate::registry::{L10nKey, Registry};
 
-use super::ContentError;
+use super::{lookup, ContentError};
 
 /// Builds the tile type table.
-///
-/// Expected contents: grassland, forest, water, urban, industrial, road, rail,
-/// rock, sand, snow and void variants, each with a placeholder palette colour and
-/// one or more states that the art pass will replace.
 pub(super) fn build(l10n: &Registry<L10nKey>) -> Result<TileRegistry, ContentError> {
     let mut builder = TileRegistryBuilder::new();
-    let _ = l10n;
-    // TODO: add one [`crate::registry::tile::TileDef`] per terrain type, resolving
-    // its name in `l10n`.
+    builder.add(
+        "tile.grassland",
+        TileDef {
+            display_name: lookup(l10n, "l10n.tile.grassland.name")?,
+            color: Rgba::rgb(96, 140, 72),
+            tile_states: 1,
+            tags: TagSet::new(),
+        },
+    );
+    builder.add(
+        "tile.water",
+        TileDef {
+            display_name: lookup(l10n, "l10n.tile.water.name")?,
+            color: Rgba::rgb(64, 112, 176),
+            tile_states: 1,
+            tags: TagSet::new(),
+        },
+    );
     builder.finish().map_err(ContentError::from)
-}
-
-/// Placeholder palette colour used while the real art is missing.
-///
-/// Keeping the helper here documents that palette colours are content, not
-/// engine constants.
-fn placeholder_color(r: u8, g: u8, b: u8) -> Rgba {
-    Rgba::rgb(r, g, b)
 }

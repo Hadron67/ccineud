@@ -46,8 +46,9 @@ use std::{collections::HashMap, marker::PhantomData};
 
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_util::str::Str;
 
-use crate::world::{Element, Line, Net};
+use crate::world::{Element, Line, LineGroup, Net};
 
 pub mod buffer;
 pub mod c2s;
@@ -87,6 +88,63 @@ impl Decode for RequestId {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(RequestId::new(u64::decode(source)?))
     }
+}
+
+/// One loaded content pack as announced to a client.
+///
+/// The name is a stable key: document creation names the pack, never an index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentPackInfo {
+    /// Stable pack name.
+    pub name: Box<str>,
+}
+
+/// The content packs a server can create documents from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentCatalog {
+    /// Packs in provider order.
+    pub packs: Vec<ContentPackInfo>,
+}
+
+/// One map preset of one content pack.
+///
+/// Preset keys are stable within their pack and are what
+/// [`crate::proto::c2s::WorkspaceCommand::NewDocument`] carries; a
+/// `RegistryKey<MapPreset>` never crosses the wire before the document exists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetInfo {
+    /// Stable key inside the pack's map-preset registry.
+    pub key: Box<str>,
+    /// Localized display name.
+    pub name: Str,
+    /// Edge length of one terrain tile in metres.
+    pub tile_size_m: f32,
+}
+
+/// A wire reference to one object of any type.
+///
+/// Used only in replies that report objects created by a request; the request
+/// index lets a client match a created object back to the request that made it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ObjRef {
+    /// A world net.
+    Net(ObjId<Net>),
+    /// An element instance.
+    Element(ObjId<Element>),
+    /// A line instance.
+    Line(ObjId<Line>),
+    /// A manual line group.
+    LineGroup(ObjId<LineGroup>),
+}
+
+/// One object created by a request, tagged with its request index.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CreatedObject {
+    /// Index of the [`crate::proto::c2s::WorkspaceCommand::DocumentRequest`]
+    /// list item that created the object. Several objects may share one index.
+    pub request_index: u32,
+    /// The new object's wire identity.
+    pub object: ObjRef,
 }
 
 /// Identity of one object inside one document, stable across both replicas.
@@ -275,6 +333,15 @@ impl<T> ObjIdMap<T> {
             .and_then(|entry| *entry)
     }
 
+    /// Drops every binding and retires all handed-out identities.
+    ///
+    /// Used when a document is replayed after a bulk reset; the next
+    /// [`ObjIdMap::allocate_id`] continues above every id ever handed out.
+    pub fn reset(&mut self) {
+        let _ = self;
+        todo!("clear both maps and advance the retired bound")
+    }
+
     /// Visits every bound pair in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (Id<T>, ObjId<T>)> + '_ {
         self.id_to_objid
@@ -306,6 +373,8 @@ pub struct DocumentIds {
     pub elements: ObjIdMap<Element>,
     /// Identity map of the document's lines.
     pub lines: ObjIdMap<Line>,
+    /// Identity map of the document's manual line groups.
+    pub line_groups: ObjIdMap<LineGroup>,
 }
 
 impl DocumentIds {
@@ -315,6 +384,7 @@ impl DocumentIds {
             nets: ObjIdMap::new(),
             elements: ObjIdMap::new(),
             lines: ObjIdMap::new(),
+            line_groups: ObjIdMap::new(),
         }
     }
 
@@ -347,6 +417,16 @@ impl DocumentIds {
     pub fn identity_line(&self, line: Id<Line>) -> Option<ObjId<Line>> {
         self.lines.identity(line)
     }
+
+    /// Local slot of a wire line-group identity.
+    pub fn resolve_line_group(&self, group: ObjId<LineGroup>) -> Option<Id<LineGroup>> {
+        self.line_groups.resolve(group)
+    }
+
+    /// Wire identity of a local line-group slot.
+    pub fn identity_line_group(&self, group: Id<LineGroup>) -> Option<ObjId<LineGroup>> {
+        self.line_groups.identity(group)
+    }
 }
 
 #[cfg(test)]
@@ -360,5 +440,81 @@ mod tests {
         RequestId::new(42).encode(&mut bytes).unwrap();
         let mut source = &bytes[..];
         assert_eq!(RequestId::decode(&mut source).unwrap(), RequestId::new(42));
+    }
+}
+
+impl Encode for ContentPackInfo {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.name.as_ref().encode(sink)
+    }
+}
+
+impl Decode for ContentPackInfo {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(ContentPackInfo {
+            name: String::decode(source)?.into_boxed_str(),
+        })
+    }
+}
+
+impl Encode for ContentCatalog {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.packs.encode(sink)
+    }
+}
+
+impl Decode for ContentCatalog {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(ContentCatalog {
+            packs: Vec::decode(source)?,
+        })
+    }
+}
+
+impl Encode for PresetInfo {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.key.as_ref().encode(sink)?;
+        self.name.encode(sink)?;
+        self.tile_size_m.encode(sink)
+    }
+}
+
+impl Decode for PresetInfo {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(PresetInfo {
+            key: String::decode(source)?.into_boxed_str(),
+            name: Str::decode(source)?,
+            tile_size_m: f32::decode(source)?,
+        })
+    }
+}
+
+impl Encode for ObjRef {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the object reference tag and identity")
+    }
+}
+
+impl Decode for ObjRef {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        let _ = source;
+        todo!("read the object reference tag and identity")
+    }
+}
+
+impl Encode for CreatedObject {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.request_index.encode(sink)?;
+        self.object.encode(sink)
+    }
+}
+
+impl Decode for CreatedObject {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(CreatedObject {
+            request_index: u32::decode(source)?,
+            object: ObjRef::decode(source)?,
+        })
     }
 }

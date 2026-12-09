@@ -4,22 +4,31 @@
 //! not carry geometry: a drawn line instance stores its two element ports and the
 //! element waypoints its route passes through.
 
-use crate::registry::line::LineDef;
-use crate::registry::tag::TagDef;
+use crate::expression::{Inst, InstList};
+use crate::registry::line::{Characteristics, LineDef};
+use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
-use super::ContentError;
+use super::{lookup, ContentError};
 
 /// Builds the line definition table.
-///
-/// Expected contents: overhead HVAC line, underground cable, HVDC link and the
-/// single-phase sandbox wire. Each declares its parameters and the resistance and
-/// inductance per kilometre as expression programs over those parameters.
 pub(super) fn build(
     l10n: &Registry<L10nKey>,
-    tags: &Registry<TagDef>,
+    _tags: &Registry<TagDef>,
 ) -> Result<Registry<LineDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
-    // TODO: add one LineDef per line kind, including its characteristics program.
+    builder.add(
+        "line.overhead",
+        LineDef {
+            name: lookup(l10n, "l10n.line.overhead.name")?,
+            desc: lookup(l10n, "l10n.line.overhead.desc")?,
+            tags: TagSet::new(),
+            params: Vec::new(),
+            characteristics: Characteristics {
+                resistance: InstList::new(vec![Inst::PushF64(0.1)]),
+                l_per_km: InstList::new(vec![Inst::PushF64(0.001)]),
+            },
+        },
+    );
     builder.finish().map_err(ContentError::from)
 }

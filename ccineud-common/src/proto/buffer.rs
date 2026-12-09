@@ -53,6 +53,11 @@ impl ChannelBuffer {
         todo!()
     }
 
+    /// Number of bytes currently queued for the host.
+    pub fn outbox_len(&self) -> usize {
+        self.out_buffer.len()
+    }
+
     /// Takes every encoded frame collected since the last call.
     ///
     /// The returned bytes are one contiguous stream, ready to hand to the

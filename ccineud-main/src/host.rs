@@ -22,8 +22,9 @@
 
 /// Handle of one live connection.
 ///
-/// The value is stable for the lifetime of the connection and is assigned by
-/// the host. It is main-internal and never appears on the wire.
+/// The value is assigned by the host, is stable for the lifetime of the
+/// connection and is never reused for another connection (main's session table
+/// is keyed by it). It is main-internal and never appears on the wire.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ConnectionId(pub u32);
 

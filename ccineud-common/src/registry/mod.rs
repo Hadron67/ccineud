@@ -578,3 +578,40 @@ pub enum ContentIssueCode {
     /// The content hash does not match a freshly recomputed one.
     HashMismatch,
 }
+
+impl<T> Encode for RegistryKey<T> {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.index.encode(sink)
+    }
+}
+
+impl<T> Decode for RegistryKey<T> {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(RegistryKey::new(u32::decode(source)?))
+    }
+}
+
+impl Encode for ContentHash {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        sink.write_all(self.0.as_slice())?;
+        Ok(())
+    }
+}
+
+impl Decode for ContentHash {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let mut bytes = [0u8; 32];
+        source.read_exact(&mut bytes)?;
+        Ok(ContentHash(bytes))
+    }
+}

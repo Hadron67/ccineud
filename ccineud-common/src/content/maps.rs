@@ -1,30 +1,31 @@
 //! Terrain presets of the first content pack.
 //!
-//! A preset only names finite terrain regions; it carries no objects. Objects of
-//! a starting scenario are not authored yet, and a document always starts with an
-//! empty world on top of the preset's terrain.
-//!
-//! Presets are registry entries so that the "new document" menu is content-driven
-//! and every terrain state id can be validated against the tile table.
+//! A preset only names finite terrain regions; it carries no objects. Starting
+//! facilities and scenario templates are recorded in `doc/todo.md`.
 
-use crate::registry::tile::{MapPreset, TileRegistry};
+use crate::math::Vec2;
+use crate::registry::tile::{MapPreset, MapRegion, TileRegistry, TileSource, TileStateId};
 use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
-use super::ContentError;
+use super::{lookup, ContentError};
 
 /// Builds the terrain preset table.
-///
-/// Expected contents: the sandbox (empty, fixed void-like tile), the tutorial
-/// valley and the region map used by the first campaign scenario. Each preset
-/// resolves its states through `tiles`, so a tile rename is caught here by
-/// [`ContentError::MissingReference`].
 pub(super) fn presets(
     l10n: &Registry<L10nKey>,
-    tiles: &TileRegistry,
+    _tiles: &TileRegistry,
 ) -> Result<Registry<MapPreset>, ContentError> {
     let mut builder = RegistryBuilder::new();
-    let _ = (l10n, tiles);
-    // TODO: add one MapPreset per terrain recipe, with finite MapRegion entries
-    // resolving state ids by tile key and setting the preset's tile size.
+    builder.add(
+        "preset.flat",
+        MapPreset {
+            name: lookup(l10n, "l10n.preset.flat.name")?,
+            tile_size_m: 10.0,
+            regions: vec![MapRegion {
+                origin: Vec2::new(0, 0),
+                size: Vec2::new(16, 16),
+                source: TileSource::Fixed(TileStateId::new(0)),
+            }],
+        },
+    );
     builder.finish().map_err(ContentError::from)
 }
