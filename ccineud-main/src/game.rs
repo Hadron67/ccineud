@@ -1,11 +1,10 @@
 //! Main-side composition root and the single tick.
 //!
-//! [`Game`] owns every main-side member: the loop [`Clock`], the [`Content`]
-//! registry, the authoritative [`ServerWorkspace`], the [`ConnectionManager`],
-//! the chunk request table [`ChunkIo`] and the file request table [`FileIo`]. It
-//! implements the `MainHandler` seam: the host calls [`Game::main_loop`] once per
-//! iteration with a batch of [`HostEvent`]s, and the loop advances exactly one
-//! tick and returns.
+//! [`Game`] owns every main-side member: the loop [`Clock`], the content
+//! provider, the authoritative [`ServerWorkspace`], the [`ConnectionManager`],
+//! the chunk request table [`ChunkIo`] and the file request table [`FileIo`]. The
+//! host drives it by calling [`Game::main_loop`] once per iteration with a batch
+//! of [`HostEvent`]s, and the loop advances exactly one tick and returns.
 //!
 //! ## Tick model
 //!
@@ -13,7 +12,7 @@
 //! `tick` of each member, in this fixed order:
 //!
 //! ```text
-//! clock → content → chunk_io → workspace → file_io → connections
+//! clock → chunk_io → workspace → file_io → connections
 //! ```
 //!
 //! There is no event matching, no business logic and no loop in `Game::tick`.
@@ -33,10 +32,12 @@
 //!
 //! ## Content lifecycle
 //!
-//! At startup [`Content::new`] builds the registry from its [`ContentSource`],
-//! validates it and computes the content hash. A reload is only accepted while
-//! the workspace is empty; connected sessions are told to handshake again with
-//! `ContentReplaced`. The handshake checks schema and content hash.
+//! [`Game`] keeps no registry of its own: each document's
+//! [`World`](ccineud_common::world::World) owns the registry it was created
+//! with, and that registry is immutable for the document's lifetime. A new
+//! document takes its registry from the [`ContentProvider`]; a registry that
+//! arrives in a message or a save is decoded with the document, and a schema
+//! mismatch is rejected there. There is no content reload.
 //!
 //! ## Failure policy
 //!
@@ -46,13 +47,12 @@
 //! a diagnostic and a retry decision. The loop never blocks and never busy-waits
 //! on the host.
 
-use ccineud_common::content::{ContentError, ContentSource};
-use ccineud_common::registry::{ContentHash, ContentIssue};
+use ccineud_common::content::ContentError;
+use ccineud_common::registry::{ContentHash, ContentIssue, Registries};
 
 use crate::chunk_io::ChunkIo;
 use crate::clock::Clock;
 use crate::connection::ConnectionManager;
-use crate::content::Content;
 use crate::file_io::FileIo;
 use crate::host::{Host, HostEvent};
 use crate::world::ServerWorkspace;
@@ -61,8 +61,9 @@ pub use crate::clock::TickInfo;
 
 /// Failure to create a [`Game`].
 ///
-/// Startup is the only place where invalid content can stop the game; afterwards
-/// every error is a diagnostic or a session-level failure.
+/// Content build and validation failures are reported by the provider when a
+/// document is created; these variants remain for a startup content installation
+/// path.
 #[derive(Debug)]
 pub enum StartupError {
     /// The content source could not build a registry.
@@ -90,33 +91,44 @@ impl core::fmt::Display for StartupError {
     }
 }
 
+/// Source of the content registry for newly created documents.
+///
+/// The provider is consulted only when a new document is created; a document
+/// opened from a file carries its registry in the file.
+pub trait ContentProvider {
+    /// Returns the registry for one new document.
+    fn registries(&mut self) -> Registries;
+}
+
 /// Main-side composition root.
 ///
 /// The authoritative workspace is [`Workspace`](ccineud_common::world::Workspace)
 /// with [`ServerDocument`](crate::world::ServerDocument) as the per-document
 /// extra data: every document pairs the shared part, which is mirrored to render
-/// by [`ccineud_common::world::sync::WorkspaceDeltaUpdate`], with main's private
-/// data (authoritative terrain, compiled circuit, bindings and simulation state).
-/// Terrain chunks are not part of the shared part; only their metadata is.
+/// by [`ccineud_common::proto::s2c::ServerToClient::NewDocument`] and
+/// [`ccineud_common::proto::s2c::ServerToClient::DocumentUpdate`], with main's
+/// private data (authoritative terrain, compiled circuit, bindings, simulation
+/// state and session-only identity tables). Terrain chunks are not part of the
+/// shared part; only their metadata is.
 ///
 /// The session table holds transport state for N connections. Nothing in the
 /// game is specialized to exactly one render connection: every loop that sends
 /// something iterates all ready sessions.
 ///
 /// Invariants:
-/// * every occupied document slot carries a runtime whose terrain and circuit
-///   match that document's shared part, and a vacant slot carries none;
+/// * every open document carries a runtime whose terrain and circuit match that
+///   document's shared part, and a closed document carries none;
 /// * every session's `applied` terrain view names an occupied document, and its
 ///   loading tickets are exactly the tickets of that view; a `desired` view only
 ///   becomes `applied` in the terrain tick;
-/// * the content registry is the same for every document in the workspace;
 /// * the game never holds a pending request that a cancelled operation cannot
 ///   recognize.
-pub struct Game {
+pub struct Game<'a, R: 'a> {
     /// Loop clock; every member reads the same tick snapshot from it.
     clock: Clock,
-    /// Authoritative content registry and its reload state.
-    content: Content,
+    /// The content provider. Every document has its own registry and they may
+    /// **not** be the same, so [`Game`] only holds the provider.
+    reg_provider: &'a mut R,
     /// Authoritative workspace mirrored to render; `ServerDocument` is main's
     /// per-document extra data.
     workspace: ServerWorkspace,
@@ -128,18 +140,16 @@ pub struct Game {
     file_io: FileIo,
 }
 
-impl Game {
-    /// Builds the game from a content source.
+impl<'a, R: ContentProvider> Game<'a, R> {
+    /// Builds the game with the given content provider.
     ///
-    /// The registry is built, validated and its content hash checked once; a
-    /// rejected registry is the only startup failure. The workspace starts empty,
-    /// the server table has no connections and the loop clock is unset until the
-    /// first clock event.
-    pub fn new(source: impl ContentSource + 'static) -> Result<Game, StartupError> {
-        let content = Content::new(source)?;
+    /// No registry is built here. The workspace starts empty, the server table
+    /// has no connections and the loop clock is unset until the first clock
+    /// event.
+    pub fn new(source: &'a mut R) -> Result<Self, StartupError> {
         Ok(Game {
             clock: Clock::new(),
-            content,
+            reg_provider: source,
             workspace: ServerWorkspace::new(),
             connections: ConnectionManager::new(),
             chunk_io: ChunkIo::new(),
@@ -167,19 +177,17 @@ impl Game {
     /// current tick's submissions.
     pub fn tick<H: Host>(&mut self, host: &mut H, events: &[HostEvent]) {
         self.clock.tick(events);
-        self.content.tick(&self.connections, &self.workspace);
         self.chunk_io.tick(events);
         self.workspace.tick(
             &self.clock,
-            &self.content,
             &mut self.connections,
             &mut self.chunk_io,
             &mut self.file_io,
+            &mut *self.reg_provider,
             host,
         );
         self.file_io
             .tick(events, &mut self.connections, &self.workspace, host);
-        self.connections
-            .tick(events, &self.workspace, &self.content, host);
+        self.connections.tick(events, &self.workspace, host);
     }
 }

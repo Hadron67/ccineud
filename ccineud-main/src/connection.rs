@@ -10,12 +10,12 @@
 //!
 //! * a connection reported by the host creates a session in
 //!   [`ClientState::AwaitingHello`];
-//! * the first accepted `Hello` checks the schema and content hash, queues
-//!   `Welcome` and the whole workspace, and moves the session to
-//!   [`ClientState::Ready`];
+//! * the first accepted `Hello` checks the protocol version, queues `Welcome`,
+//!   queues the workspace snapshot (`NewDocument` plus the replay updates of
+//!   every open document) and moves the session to [`ClientState::Ready`];
 //! * a ready session's messages are decoded and published as [`SessionIntent`]s
-//!   (document/edit/simulation work), [`FileIntent`]s (`Open`/`Save`) and reload
-//!   requests; the terrain view command is applied to the session's own
+//!   carrying a [`WorkspaceCommand`], [`FileIntent`]s (`Open`/`Save`) and terrain
+//!   view changes; the terrain view command is applied to the session's own
 //!   [`DocPlayState::desired`] and goes nowhere else;
 //! * a protocol error closes only that session with a `Fatal`; other sessions and
 //!   the workspace are unaffected.
@@ -33,24 +33,21 @@
 //! ## Ordering
 //!
 //! Messages are queued in the session's outbox in the order they are produced and
-//! flushed in that order. The handshake queues the whole workspace before any
-//! delta, so a session can never receive a delta that references a document or
-//! object it has not seen. Terrain snapshots and frames obey the same rule: their
-//! insertion update is queued first by the workspace tick.
+//! flushed in that order. The workspace queues `NewDocument` and its replay
+//! updates before any later `DocumentUpdate` that refers to them, so a session can
+//! never receive an update that references a document or object it has not seen.
+//! Terrain snapshots and frames obey the same rule: the document introduction is
+//! queued first by the workspace tick.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use ccineud_common::proto::buffer::ChannelBuffer;
-use ccineud_common::proto::c2s::{ClientToServer, SimCommand, TerrainEdit};
+use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::ServerToClient;
-use ccineud_common::registry::tile::MapPreset;
-use ccineud_common::registry::RegistryKey;
 use ccineud_common::world::chunk::ChunkPos;
-use ccineud_common::world::sync::WorkspaceDeltaUpdate;
 use ccineud_common::world::DocId;
 use ccineud_util::slab::Slab;
 
-use crate::content::Content;
 use crate::host::{ConnectionId, Host, HostEvent};
 use crate::world::ServerWorkspace;
 
@@ -92,48 +89,19 @@ pub struct TerrainView {
 /// `ServerChunkMap::tick` writes [`DocPlayState::applied`]. The map moves loading
 /// tickets only when the two differ, so a repeated `Set` with the same center and
 /// radius is a no-op and a ticket is added once and removed once.
-///
-/// `scan` is not a sent set: it is only the cursor of the not-yet-streamed part
-/// of a view change, used to bound the snapshots one tick may enqueue. A camera
-/// jump without it can fill the outbox and close the session.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DocPlayState {
     /// View the session asked for; written by `ConnectionManager::tick`.
-    pub desired: Option<TerrainView>,
+    desired: Option<TerrainView>,
     /// View whose loading tickets are in the map; written by `ServerChunkMap::tick`.
-    pub applied: Option<TerrainView>,
-    /// Remaining new chunks of the current view change, if it is being scanned.
-    pub scan: Option<(ChunkPos, u32)>,
+    applied: Option<TerrainView>,
 }
 
-/// Terrain state of one ready session, indexed by document slot.
+/// Terrain state of one ready session, keyed by document identity.
 #[derive(Debug, Default)]
 pub struct ClientPlayState {
     /// Per-document play state; a missing entry means `desired == applied == None`.
-    doc_states: Slab<DocPlayState>,
-}
-
-impl ClientPlayState {
-    /// The play state of one document, or `None` when the session never looked at
-    /// it.
-    pub fn play_state(&self, doc: DocId) -> Option<&DocPlayState> {
-        self.doc_states.get(doc.index())
-    }
-
-    /// Mutable play state of one document, or `None` when the session never
-    /// looked at it.
-    pub fn play_state_mut(&mut self, doc: DocId) -> Option<&mut DocPlayState> {
-        self.doc_states.get_mut(doc.index())
-    }
-
-    /// Gets the play state of a document, creating the default entry first.
-    ///
-    /// Used by `ConnectionManager::tick` when the session sets the first view of
-    /// a document.
-    pub fn play_state_or_default(&mut self, doc: DocId) -> &mut DocPlayState {
-        let _ = (self, doc);
-        todo!("intern a default play state at the document slot")
-    }
+    doc_states: HashMap<DocId, DocPlayState>,
 }
 
 /// Protocol phase of one session.
@@ -173,7 +141,8 @@ pub struct ClientConnection {
     connection: ConnectionId,
     /// Protocol phase and per-document play state.
     state: ClientState,
-    /// Content generation of the accepted handshake.
+    /// Unused while content is per document; kept until the reload path is
+    /// removed.
     content_generation: u64,
     /// Byte buffer of the connection.
     channel_buffer: ChannelBuffer,
@@ -215,79 +184,6 @@ impl ClientConnection {
     pub fn is_ready(&self) -> bool {
         matches!(self.state, ClientState::Ready(_))
     }
-
-    /// The play state of one document, or `None` when the session is not ready or
-    /// never looked at the document.
-    pub fn play_state(&self, doc: DocId) -> Option<&DocPlayState> {
-        match &self.state {
-            ClientState::Ready(play) => play.play_state(doc),
-            _ => None,
-        }
-    }
-
-    /// Mutable play state of one document, used by the terrain tick to compare
-    /// `desired` with `applied` and to write `applied`.
-    pub fn play_state_mut(&mut self, doc: DocId) -> Option<&mut DocPlayState> {
-        match &mut self.state {
-            ClientState::Ready(play) => play.play_state_mut(doc),
-            _ => None,
-        }
-    }
-}
-
-/// One document or world command of a ready session.
-///
-/// These are the commands whose consumer is the workspace or the simulation: they
-/// are published by [`ConnectionManager::tick`] and applied by the next
-/// `ServerWorkspace::tick`. `Open`, `Save`, `ReloadContent` and terrain view
-/// commands are not here; they have their own consumer or are applied to the
-/// session state directly.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SessionCommand {
-    /// Creates an empty document, possibly with a terrain preset.
-    NewDocument {
-        /// Terrain preset, or `None` for the default.
-        preset: Option<RegistryKey<MapPreset>>,
-    },
-    /// Closes a document and drops its slot.
-    CloseDocument {
-        /// Target document.
-        doc: DocId,
-    },
-    /// One batch of edit proposals.
-    WorkspaceUpdate {
-        /// Proposed changes, to validate in order.
-        updates: Vec<WorkspaceDeltaUpdate>,
-    },
-    /// Paints tiles of one authoritative terrain.
-    TerrainEdit {
-        /// Target document.
-        doc: DocId,
-        /// Cells to overwrite, applied in order.
-        edits: Vec<TerrainEdit>,
-    },
-    /// One simulation control command.
-    Simulation {
-        /// Target document.
-        doc: DocId,
-        /// The command.
-        command: SimCommand,
-    },
-    /// Asks for an immediate frame even while the document is paused.
-    RequestFrame {
-        /// Target document.
-        doc: DocId,
-    },
-    /// Reverts the last build edit of a document.
-    Undo {
-        /// Target document.
-        doc: DocId,
-    },
-    /// Reapplies the last undone edit of a document.
-    Redo {
-        /// Target document.
-        doc: DocId,
-    },
 }
 
 /// One command of a ready session addressed to the workspace.
@@ -299,7 +195,7 @@ pub struct SessionIntent {
     /// Session that sent the command.
     pub client: ClientId,
     /// The command itself.
-    pub command: SessionCommand,
+    pub command: WorkspaceCommand,
 }
 
 /// One file command of a ready session.
@@ -363,7 +259,7 @@ impl core::fmt::Display for ConnectionError {
 /// Sessions are stored in a slab keyed by [`ClientId`]; iteration is in client
 /// order, which is the deterministic order the loop uses for flushing and
 /// broadcasting. The table also owns the per-tick handoff to the other members:
-/// session/file intents, reload requests and removed terrain views.
+/// session/file intents and removed terrain views.
 #[derive(Debug)]
 pub struct ConnectionManager {
     /// Connection to client lookup.
@@ -374,7 +270,7 @@ pub struct ConnectionManager {
     intents: Vec<SessionIntent>,
     /// File commands published by the last tick.
     file_intents: Vec<FileIntent>,
-    /// Sessions that asked for a content reload.
+    /// Reserved for content-reload requests; no message produces one currently.
     reload_intents: Vec<ClientId>,
 }
 
@@ -401,18 +297,10 @@ impl ConnectionManager {
     ///   its applied views to `removed_views`;
     /// * `Message` decodes the frame, completes the handshake or turns a ready
     ///   message into an intent, a view change or a direct answer (`Pong`);
-    /// * a changed content generation queues `ContentReplaced` and returns every
-    ///   ready session to `AwaitingHello`;
     /// * every session outbox is encoded and handed to the host; a session whose
     ///   outbox overflowed is closed, never silently truncated.
-    pub fn tick(
-        &mut self,
-        events: &[HostEvent],
-        workspace: &ServerWorkspace,
-        content: &Content,
-        host: &mut dyn Host,
-    ) {
-        let _ = (self, events, workspace, content, host);
+    pub fn tick(&mut self, events: &[HostEvent], workspace: &ServerWorkspace, host: &mut dyn Host) {
+        let _ = (self, events, workspace, host);
         todo!("handle the connection events and flush every session outbox")
     }
 
@@ -490,7 +378,7 @@ impl ConnectionManager {
         &self.file_intents
     }
 
-    /// Sessions that asked for a content reload in the last tick.
+    /// Reserved for content-reload requests; nothing produces one currently.
     pub fn reload_intents(&self) -> &[ClientId] {
         &self.reload_intents
     }

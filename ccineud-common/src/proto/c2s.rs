@@ -1,62 +1,71 @@
 //! Messages from render (the "front end") to main (the "back end").
 //!
-//! Render owns presentation and input; it turns user intent into these
-//! commands and into [`crate::world::sync::WorkspaceDeltaUpdate`] edit
-//! proposals. Main owns document and file lifecycle, world edits and simulation
-//! control; it validates a proposal against the authoritative workspace,
-//! applies it and echoes the accepted change as a
-//! [`crate::world::sync::WorkspaceDeltaUpdate`], plus frames and diagnostics.
-//! Render never treats its own proposal as applied.
-//!
-//! Edits travel as [`crate::world::sync::WorkspaceDeltaUpdate`] batches, the
-//! same type main sends in the other direction. The direction only changes the
-//! authority: a value sent by render is a proposal, and main accepts or rejects
-//! it before any replica applies it.
+//! Render owns presentation and input; it turns user intent into
+//! [`WorkspaceCommand`] values. A command that edits a document carries a
+//! [`WorldUpdateRequest`] describing the wanted change, never the identity of a
+//! new object: main is the only allocator of `DocId` and `ObjId`, validates the
+//! request and answers with the authoritative
+//! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] stream. Render never
+//! treats its own request as applied.
 //!
 //! Every command addresses an open document by its [`DocId`] and the objects
-//! inside it by the slot handles of the shared workspace. A handle is meaningful
-//! only against the workspace revision both sides hold; a command from a
-//! divergent replica may address another object. Divergence is detected with
-//! [`crate::world::Workspace::sync_hash`] and repaired by a whole
-//! workspace resend, not by guessing.
+//! inside it by the `ObjId` received from main. A stale identity resolves to no
+//! object and is rejected, so a command from a divergent replica never silently
+//! edits a recycled slot. Divergence is detected with
+//! [`crate::world::Workspace::sync_hash`]; a replica that detects a gap
+//! reconnects or waits for a fresh snapshot instead of guessing.
 //!
-//! Main replies only to the originating document; ordering within one document
-//! is preserved. A command whose slot is vacant is rejected without touching
-//! another document. A [`DocId`] names the document slot and nothing about the
-//! per-side extra data of the document, which never crosses the boundary.
-//!
-//! Objects are mirrored in full, so slot handles stay valid in every message.
 //! Terrain is the exception: render only loads a window of chunks, and asks for
-//! it with [`TerrainViewCommand`]. A tile edit is not part of the object delta
-//! (it has no `WorldDeltaUpdate` variant); it travels as a separate terrain edit
-//! message, which main routes to the authoritative terrain and answers with
-//! chunk updates for the same document. Every document is independent, so
-//! terrain messages are addressed by [`DocId`] alone.
+//! it with [`TerrainViewCommand`]. A tile edit is not part of the object delta;
+//! it travels as a separate terrain edit command, which main routes to the
+//! authoritative terrain and answers with chunk updates for the same document.
+
+use ccineud_util::str::Str;
 
 use ccineud_util::io::{Decode, Encode};
 
+use crate::proto::element::WorldUpdateRequest;
 use crate::registry::tile::{MapPreset, TileStateId};
-use crate::registry::{ContentHash, RegistryKey};
+use crate::registry::RegistryKey;
 use crate::world::chunk::{ChunkPos, TilePos};
-use crate::world::sync::WorkspaceDeltaUpdate;
 use crate::world::DocId;
 
-/// Messages render sends to main.
+/// One workspace-level command of a client.
+///
+/// The same value travels in [`ClientToServer::Command`] and is kept by the
+/// main-side connection layer as its session intent, so the command set is
+/// defined once.
 #[derive(Clone, Debug, PartialEq)]
-pub enum ClientToServer {
-    /// Startup handshake: render announces the schema and content hash it was
-    /// built with. Main answers with [`crate::proto::ServerToClient::Welcome`]
-    /// followed by the initial workspace batch, or rejects the session.
-    Hello {
-        /// Schema version of the render build.
-        schema: u16,
-        /// Content hash render was started with.
-        content: ContentHash,
+pub enum WorkspaceCommand {
+    /// Creates an empty document from the content provider.
+    NewDocument {
+        /// Requested title; `None` lets main derive one.
+        name: Option<Str>,
+        /// Terrain preset, or `None` for the provider default.
+        preset: Option<RegistryKey<MapPreset>>,
     },
-    /// Document lifecycle.
-    Document(DocumentCommand),
-    /// Terrain window visibility.
-    TerrainView(TerrainViewCommand),
+    /// Closes a document and drops its identity.
+    CloseDocument {
+        /// Target document.
+        doc: DocId,
+    },
+    /// One edit request for one document.
+    DocumentRequest {
+        /// Target document.
+        doc: DocId,
+        /// What to create or edit.
+        request: WorldUpdateRequest,
+    },
+    /// Paints one or more tiles of a document's authoritative terrain.
+    ///
+    /// Only loaded chunks can be edited; an edit of a chunk that is not loaded
+    /// is rejected with a diagnostic instead of being buffered.
+    EditTerrain {
+        /// Target document.
+        doc: DocId,
+        /// Cells to overwrite, applied in order.
+        edits: Vec<TerrainEdit>,
+    },
     /// Simulation control in one document.
     Simulation {
         /// Target document.
@@ -64,66 +73,13 @@ pub enum ClientToServer {
         /// The command.
         command: SimCommand,
     },
-    /// Saves the document; `path` overrides the document's current path.
-    Save {
-        /// Target document.
-        doc: DocId,
-        /// Destination path, or `None` to save in place.
-        path: Option<Box<str>>,
-    },
-    /// Rebuilds the content registry from the content source. Only accepted
-    /// when the workspace is empty, because a loaded document is bound to the
-    /// content hash it was opened with.
-    ReloadContent,
     /// Asks for an immediate frame even while the simulation is paused (used
     /// after an edit).
     RequestFrame {
         /// Target document.
         doc: DocId,
     },
-    /// Asks for the whole workspace to be resent.
-    ///
-    /// Render sends this after it detects a gap or cannot apply an update; main
-    /// answers with [`crate::proto::ServerToClient::Workspace`], which replaces
-    /// the replica. A lost update can make a slot handle address another object,
-    /// so a rebuild is the only safe repair.
-    RequestWorkspace,
-    /// Liveness check.
-    Ping {
-        /// Echoed back in [`crate::proto::ServerToClient::Pong`].
-        nonce: u32,
-    },
-    /// One batch of edit proposals.
-    ///
-    /// The values are [`WorkspaceDeltaUpdate`] proposals, not authoritative
-    /// changes: main validates them against the registry and the authoritative
-    /// world, applies what it accepts and echoes the accepted, normalized values
-    /// to every replica. A rejected proposal leaves the world untouched and is
-    /// answered with diagnostics only. Proposals are applied in the order they
-    /// arrive; main is the single serialization point for all clients.
-    WorkspaceUpdate {
-        /// Proposed changes, to validate in order.
-        updates: Vec<WorkspaceDeltaUpdate>,
-    },
-    /// Paints one or more tiles of a document's authoritative terrain.
-    ///
-    /// Tile edits are deliberately not part of [`WorkspaceDeltaUpdate`]: the
-    /// map is unbounded and its cells are streamed separately, so a tile edit
-    /// names the document and the absolute tile positions. Main routes it to the
-    /// authoritative terrain, and only loaded chunks can be edited; an edit of a
-    /// chunk that is not loaded is rejected with a diagnostic instead of being
-    /// buffered.
-    EditTerrain {
-        /// Target document.
-        doc: DocId,
-        /// Cells to overwrite, applied in order.
-        edits: Vec<TerrainEdit>,
-    },
     /// Reverts the last build edit of a document.
-    ///
-    /// Only construction edits are undoable; parameter changes and switch
-    /// actions stay out of the stack. Main applies the recorded inverse and
-    /// broadcasts it like any other authoritative change.
     Undo {
         /// Target document.
         doc: DocId,
@@ -135,14 +91,52 @@ pub enum ClientToServer {
     },
 }
 
+/// Messages render sends to main.
+#[derive(Debug)]
+pub enum ClientToServer {
+    /// Startup handshake.
+    Hello {
+        /// Protocol version of render.
+        protocol_version: u16,
+    },
+    /// Opens a saved document; main reads and decodes it.
+    OpenDocument {
+        /// File path, interpreted by main through `ccineud-lib`.
+        path: Box<str>,
+    },
+    /// One workspace-level command.
+    Command(WorkspaceCommand),
+    /// Saves a document; `path` overrides the document's current path.
+    Save {
+        /// Target document.
+        doc: DocId,
+        /// Destination path, or `None` to save in place.
+        path: Option<Box<str>>,
+    },
+    /// Terrain window visibility.
+    TerrainView(TerrainViewCommand),
+    /// Liveness check.
+    Ping {
+        /// Echoed back in [`crate::proto::s2c::ServerToClient::Pong`].
+        nonce: u32,
+    },
+}
+
 impl Decode for ClientToServer {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(source: &mut R) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
         todo!()
     }
 }
 
 impl Encode for ClientToServer {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(&self, sink: &mut W) -> Result<(), ccineud_util::io::Error<W::Err>> {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = sink;
         todo!()
     }
 }
@@ -158,32 +152,6 @@ pub struct TerrainEdit {
     pub pos: TilePos,
     /// New state of the tile.
     pub state: TileStateId,
-}
-
-/// Document lifecycle commands.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DocumentCommand {
-    /// Creates a document. Without a preset main uses its default terrain preset;
-    /// the object set is always empty.
-    New {
-        /// Terrain preset, if any.
-        preset: Option<RegistryKey<MapPreset>>,
-    },
-    /// Opens a saved document.
-    Open {
-        /// File path, interpreted by main through `ccineud-lib`.
-        path: Box<str>,
-    },
-    /// Closes a document, dropping its session.
-    Close {
-        /// Target document.
-        doc: DocId,
-    },
-    /// Makes a document the active one.
-    Activate {
-        /// Target document.
-        doc: DocId,
-    },
 }
 
 /// Terrain window control.

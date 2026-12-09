@@ -14,7 +14,7 @@
 //! results as [`FileOutcome`]s. The workspace applies those outcomes at the start
 //! of its next tick, which is the one-tick delay the tick design allows.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::connection::{ClientId, ConnectionManager};
 use crate::host::{FileRequestId, Host, HostError, HostEvent};
@@ -67,11 +67,13 @@ pub struct FileWrite {
 
 /// One completed file operation that the workspace must apply.
 ///
-/// A successful open is decoded against the current
-/// [`crate::content::Content`] and inserted; a finished save updates the
-/// document's path, title and dirty flag and broadcasts the tab metadata. The
-/// session-facing answers (`Saved`/`OpenFailed`) are queued by [`FileIo`]
-/// directly, because the workspace does not address sessions.
+/// A successful open is decoded and inserted by the workspace; its content
+/// registry comes from the file/provider and is sent to every session in
+/// `NewDocument`, not from a session-wide copy. A finished save updates the
+/// document's path, title and dirty flag and broadcasts the tab metadata as a
+/// `DocumentUpdate`. The session-facing answers (`Saved`/`OpenFailed`) are
+/// queued by [`FileIo`] directly, because the workspace does not address
+/// sessions.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileOutcome {
     /// A document file was read and must be decoded and inserted.
@@ -102,7 +104,7 @@ pub struct FileIo {
     /// Next request id.
     next_req_id: u64,
     /// Pending requests by id.
-    requests: BTreeMap<FileRequestId, FileRequest>,
+    requests: HashMap<FileRequestId, FileRequest>,
     /// Read results waiting for the workspace.
     outcomes: Vec<FileOutcome>,
 }

@@ -35,8 +35,8 @@
 //!
 //! ## Invariants
 //!
-//! * every occupied document slot of the workspace carries a runtime, and a
-//!   vacant slot carries none;
+//! * every open document carries a runtime, and a closed document's runtime is
+//!   dropped with it;
 //! * `terrain.info()` equals the owning document's shared terrain metadata, and
 //!   `circuit` is compiled from that document's shared world;
 //! * [`CircuitBindings`] covers exactly the elements, lines and nets of the
@@ -45,27 +45,31 @@
 //! * bindings and circuit are replaced together; a world change never leaves a
 //!   half-updated binding, and a failed update keeps the previous runtime and
 //!   bindings intact;
-//! * a [`DocId`] addresses the same document slot on both replicas even though
-//!   the concrete runtime differs.
+//! * a [`DocId`] names the same document on both replicas even though the
+//!   concrete runtime differs;
+//! * `ids` covers exactly the live objects of `shared.world` and is never saved.
 
 use std::collections::BTreeMap;
 
-use ccineud_common::world::sync::{WorkspaceDeltaUpdate, WorkspaceHash, WorldDeltaUpdate};
+use ccineud_common::proto::c2s::WorkspaceCommand;
+use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
+use ccineud_common::proto::s2c::{DocumentDelta, ServerToClient};
+use ccineud_common::proto::DocumentIds;
+use ccineud_common::world::sync::WorkspaceHash;
 use ccineud_common::world::{
-    DocId, Document, Element, Line, Net, SharedDocumentPart, SharedWorkspace, Workspace, World,
+    DocId, Document, Element, Line, Net, SharedDocumentPart, Workspace, World,
 };
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode};
-use ccineud_util::slab::Slab;
 
 use crate::chunk::ServerChunkMap;
 use crate::chunk_io::ChunkIo;
 use crate::clock::{Clock, TickInfo};
-use crate::connection::ConnectionManager;
-use crate::content::Content;
+use crate::connection::{ClientId, ConnectionManager};
 use crate::file_io::{FileIo, FileWrite};
+use crate::game::ContentProvider;
 use crate::host::{ChunkStoreId, Host};
 use crate::sim::SimState;
 
@@ -127,11 +131,10 @@ pub struct LineBinds {
 
 /// Correspondence between the shared object world and the compiled circuit.
 ///
-/// The shared world addresses objects by its own slot handles; the core netlist
-/// addresses them by [`Id<CoreElement>`] and [`Id<CoreNode>`]. Main owns this
-/// map because it builds both from the same
-/// [`ccineud_common::world::World`]; render never
-/// sees it. A core element without an entry has no world counterpart, which is
+/// The shared world addresses objects by its local arena handles; the core
+/// netlist addresses them by [`Id<CoreElement>`] and [`Id<CoreNode>`]. Main owns
+/// this map because it builds both from the same
+/// [`ccineud_common::world::World`]; render never sees it. A core element without an entry has no world counterpart, which is
 /// legal: the compiler and the assembler may add internal helpers.
 ///
 /// The map is rebuilt together with the circuit when the document is assembled,
@@ -163,7 +166,7 @@ pub struct CircuitBindings {
 /// simulation run state and the chunk-store key.
 ///
 /// The pending updates and the terrain, circuit and simulation state are written
-/// only by [`ServerDocument::tick`] and [`ServerDocument::handle_update`]; the
+/// only by [`ServerDocument::apply_update`] and [`ServerDocument::tick`]; the
 /// rest of the crate reads them through the accessors.
 ///
 /// Invariants:
@@ -187,8 +190,12 @@ pub struct ServerDocument {
     sim: SimState,
     /// Key of the document's chunk store on the host.
     store: ChunkStoreId,
-    /// Authoritative world updates waiting to be broadcast.
-    pending_updates: Vec<WorldDeltaUpdate>,
+    /// Session-only translation between local slots and wire identities.
+    ///
+    /// Main is the only allocator; the tables are never saved, sent or compared.
+    ids: DocumentIds,
+    /// Authoritative updates waiting to be broadcast, in application order.
+    pending_updates: Vec<DocumentDelta>,
 }
 
 pub struct DocumentStorage {
@@ -239,103 +246,150 @@ impl ServerDocument {
         todo!("build the authoritative terrain, circuit and bindings of the document")
     }
 
-    /// Authoritative terrain of the document.
-    pub fn terrain(&self) -> &ServerChunkMap {
-        &self.terrain
-    }
-
-    /// Mutable terrain, used by the document tick's terrain phase.
-    pub fn terrain_mut(&mut self) -> &mut ServerChunkMap {
-        &mut self.terrain
-    }
-
-    /// Key of the document's chunk store.
-    pub fn store(&self) -> &ChunkStoreId {
-        &self.store
-    }
-
-    /// Compiled circuit of the document.
-    pub fn circuit(&self) -> &Circuit {
-        &self.circuit
-    }
-
-    /// Simulation run state of the document.
-    pub fn sim(&self) -> &SimState {
-        &self.sim
-    }
-
-    /// Mutable simulation state, used by the document tick's simulation phase.
-    pub fn sim_mut(&mut self) -> &mut SimState {
-        &mut self.sim
-    }
-
     /// Checks this runtime against the owning document's shared part.
     ///
     /// The check is read-only and non-recursive: it compares the terrain
     /// metadata, verifies that the circuit's shape matches the bindings, and
-    /// checks that the binding maps cover exactly the modelled world objects.
+    /// checks that the binding maps cover exactly the modelled world objects and
+    /// that `ids` covers exactly the live world objects.
     pub fn check_invariants(&self, shared: &SharedDocumentPart) -> Result<(), WorkspaceError> {
         let _ = (self, shared);
         todo!("compare terrain metadata, circuit shape and binding coverage")
     }
 
-    /// Handles one world update.
+    /// Applies one authoritative world update to the document.
     ///
-    /// This is the **only way** to update the document, so that every update to
-    /// the document can be intercepted and recorded in
-    /// [`ServerDocument::pending_updates`], and to be sent to clients later.
+    /// This is the **only** place that mutates the shared world of a document on
+    /// main. The update names objects by wire identity; it is resolved through
+    /// `ids`, never by trusting a slot handle from a peer, and
+    /// the shared [`World`], the compiled [`Circuit`] and the
+    /// [`CircuitBindings`] are updated together so no observer can see a
+    /// half-updated runtime.
     ///
-    /// When updating the world, update [`ServerDocument::circuit`] and the
-    /// bindings accordingly. The call is atomic: a rejected update leaves the
-    /// world, circuit and bindings untouched and returns the error.
-    pub fn handle_update(
+    /// The call is atomic: a rejected update leaves the world, circuit, bindings
+    /// and `pending_updates` untouched and returns the error.
+    /// On success the accepted update is appended to `pending_updates`; it is
+    /// broadcast later by [`crate::world::ServerWorkspace::tick`].
+    ///
+    /// New-object identities were already allocated by
+    /// [`ServerDocument::apply_request`] or by
+    /// [`ServerDocument::assign_identities`] when an opened document was
+    /// loaded; this function only binds them after the object exists.
+    pub fn apply_update(
         doc: &mut Document<Self>,
-        delta: WorldDeltaUpdate,
+        update: &WorldUpdate,
     ) -> Result<(), WorkspaceError> {
-        doc.extra.pending_updates.push(delta);
-        todo!()
+        let _ = (doc, update);
+        todo!(
+            "resolve the wire update, apply it to the world, circuit and bindings, then record it"
+        )
+    }
+
+    /// Applies one client request and records the resulting authoritative
+    /// updates.
+    ///
+    /// Main resolves the existing `ObjId`s, allocates the identities of every
+    /// new object, builds the primitive [`WorldUpdate`] sequence (a new element
+    /// followed by its name/parameter updates, a complete new line, net merge
+    /// steps, and so on), and applies each step through
+    /// [`ServerDocument::apply_update`]. A multi-step request is transactional:
+    /// a failure leaves the document exactly as before.
+    pub fn apply_request(
+        doc: &mut Document<Self>,
+        request: WorldUpdateRequest,
+    ) -> Result<(), WorkspaceError> {
+        let _ = (doc, request);
+        todo!("validate the request, allocate identities, build the authoritative updates and apply them")
+    }
+
+    /// Assigns a fresh identity to every live object of a loaded document.
+    ///
+    /// Used when a saved document is opened: the file stores only local slots,
+    /// so main allocates a new identity set in deterministic element/net/line
+    /// order. The tables are runtime-only and are never written back.
+    pub fn assign_identities(doc: &mut Document<Self>) {
+        let _ = doc;
+        todo!("allocate a fresh identity for every live object")
+    }
+
+    /// Builds the snapshot update sequence of an open document.
+    ///
+    /// The sequence starts from an empty replica and reproduces the current
+    /// shared world: elements with their names/parameters, empty nets plus their
+    /// terminal connections, and complete lines with endpoints, waypoints and
+    /// parameters. It is used after `NewDocument` for a new session and after an
+    /// opened document is inserted.
+    pub fn replay(doc: &Document<Self>) -> Vec<DocumentDelta> {
+        let _ = doc;
+        todo!("emit the world as an ordered DocumentDelta::World sequence")
+    }
+
+    /// Takes the authoritative updates queued since the last call.
+    pub fn take_updates(doc: &mut Document<Self>) -> Vec<DocumentDelta> {
+        std::mem::take(&mut doc.extra.pending_updates)
+    }
+
+    /// Session-only identity tables of this document.
+    pub(crate) fn ids(&self) -> &DocumentIds {
+        &self.ids
+    }
+
+    /// Compiled circuit of this document.
+    pub(crate) fn circuit(&self) -> &Circuit {
+        &self.circuit
+    }
+
+    /// Bindings between the circuit and the shared world.
+    pub(crate) fn bindings(&self) -> &CircuitBindings {
+        &self.bindings
+    }
+
+    /// Simulation state of this document.
+    pub(crate) fn sim(&self) -> &SimState {
+        &self.sim
+    }
+
+    /// Mutable simulation state of this document.
+    pub(crate) fn sim_mut(&mut self) -> &mut SimState {
+        &mut self.sim
     }
 
     /// Advances one document by exactly one tick.
     ///
     /// This is the single-document owner. In order, it:
-    /// 1. applies the edit proposals published by the previous
-    ///    [`ConnectionManager::tick`], through [`ServerDocument::handle_update`];
+    /// 1. processes the edits already applied by the workspace command pass;
     /// 2. advances the simulation according to `info` and `sim.running`, turns
     ///    core step reports and diagnostics into wire diagnostics and updates the
     ///    shared status;
     /// 3. ticks the document's terrain with
     ///    [`ServerChunkMap::tick`], passing the session table and the chunk
     ///    request table so tickets, I/O and streaming are updated in one place;
-    /// 4. queues the outgoing world deltas, frames and diagnostics on the
-    ///    session outboxes; the final `ConnectionManager::tick` sends them.
+    /// 4. queues the outgoing frames and diagnostics on the session outboxes;
+    ///    the final `ConnectionManager::tick` sends them.
     ///
     /// The edits of the current connection tick are not visible here: they are
-    /// applied on the next tick, after `connections` has published them. The
-    /// messages queued here are sent in the current tick.
+    /// applied by [`crate::world::ServerWorkspace::tick`] before this is called.
+    /// The messages queued here are sent in the current tick.
     pub fn tick(
         doc_id: DocId,
         doc: &mut Document<Self>,
         info: &TickInfo,
-        content: &Content,
         conn: &mut ConnectionManager,
         io: &mut ChunkIo,
         host: &mut dyn Host,
     ) -> Result<(), WorkspaceError> {
-        let _ = (doc_id, doc, info, content, conn, io, host);
-        todo!("apply edits, advance simulation, tick terrain and queue outgoing messages")
+        let _ = (doc_id, doc, info, conn, io, host);
+        todo!("advance simulation, tick terrain and queue outgoing messages")
     }
 }
 
 /// Failure of a workspace operation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceError {
-    /// The document slot is vacant.
+    /// The document identity is unknown.
     Vacant,
-    /// The document slot is already occupied.
+    /// The document identity is already occupied.
     Occupied,
-    /// Every document slot is in use.
-    Full,
     /// The shared part and the main-side runtime describe different documents.
     RuntimeMismatch(&'static str),
     /// An invariant of the workspace was violated.
@@ -345,9 +399,8 @@ pub enum WorkspaceError {
 impl core::fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            WorkspaceError::Vacant => f.write_str("document slot is vacant"),
-            WorkspaceError::Occupied => f.write_str("document slot is occupied"),
-            WorkspaceError::Full => f.write_str("no free document slot"),
+            WorkspaceError::Vacant => f.write_str("document identity is unknown"),
+            WorkspaceError::Occupied => f.write_str("document identity is occupied"),
             WorkspaceError::RuntimeMismatch(message) => {
                 write!(
                     f,
@@ -380,6 +433,8 @@ pub struct ServerWorkspace {
     ws: Workspace<ServerDocument>,
     /// Encoded document files waiting for the file layer of the same tick.
     file_writes: Vec<FileWrite>,
+    /// Next document identity to hand out. Identities are never reused.
+    next_doc: u64,
 }
 
 impl Default for ServerWorkspace {
@@ -393,62 +448,10 @@ impl ServerWorkspace {
     /// An empty workspace: no document and no encoded file.
     pub fn new() -> ServerWorkspace {
         ServerWorkspace {
-            ws: Workspace { docs: Slab::new() },
+            ws: Workspace::new(),
             file_writes: Vec::new(),
+            next_doc: 0,
         }
-    }
-
-    /// Identifies the document slot of a document that exists.
-    pub fn get(&self, doc: DocId) -> Option<&Document<ServerDocument>> {
-        self.ws.docs.get(doc.index())
-    }
-
-    /// Mutable access to one document, for invariant checks and tests.
-    pub fn get_mut(&mut self, doc: DocId) -> Option<&mut Document<ServerDocument>> {
-        self.ws.docs.get_mut(doc.index())
-    }
-
-    /// Iterates over the open documents in ascending `DocId` order.
-    ///
-    /// The order is the deterministic document order of every tick and every
-    /// broadcast.
-    pub fn iter_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (DocId, &mut Document<ServerDocument>)> + '_ {
-        self.ws
-            .docs
-            .iter_mut()
-            .map(|(index, doc)| (DocId::new(index), doc))
-    }
-
-    /// Whether no document is open.
-    ///
-    /// Content reloads are only accepted in this state.
-    pub fn is_empty(&self) -> bool {
-        self.ws.docs.is_empty()
-    }
-
-    /// Inserts a document into an explicit slot.
-    ///
-    /// The slot must be vacant; inserting at the slot named by the update keeps
-    /// the handle space of both replicas aligned. The runtime must already match
-    /// the shared part; the caller built it with [`ServerDocument::new`].
-    pub fn insert(
-        &mut self,
-        doc: DocId,
-        document: Document<ServerDocument>,
-    ) -> Result<(), WorkspaceError> {
-        let _ = (self, doc, document);
-        todo!("insert the document at its explicit slot")
-    }
-
-    /// Removes a document from its slot.
-    ///
-    /// The caller must have stopped the simulation, published the terrain view
-    /// reset and discarded the document's chunk requests before removing it.
-    pub fn remove(&mut self, doc: DocId) -> Result<Document<ServerDocument>, WorkspaceError> {
-        let _ = (self, doc);
-        todo!("remove the document at its slot")
     }
 
     /// Fingerprint of the shared part, for tests and debug builds.
@@ -458,33 +461,62 @@ impl ServerWorkspace {
         self.ws.sync_hash()
     }
 
-    /// Projects every document's shared part into a wire workspace.
+    /// Applies one command published by the connection layer.
     ///
-    /// Used by the handshake and by a whole-workspace resend; the per-document
-    /// runtime is erased. Vacant slots are preserved so that handles keep their
-    /// meaning.
-    pub fn shared(&self) -> SharedWorkspace {
+    /// This is the **only way** a client changes the workspace. Document
+    /// creation/removal, world requests, terrain edits and simulation control all
+    /// enter here; a world request is forwarded to
+    /// [`ServerDocument::apply_request`]. The call is atomic per command: a
+    /// rejected value leaves the workspace unchanged.
+    ///
+    /// `regs` supplies the content registry of a newly created document; an
+    /// opened document carries its own.
+    pub fn apply_command(
+        &mut self,
+        client: ClientId,
+        command: WorkspaceCommand,
+        regs: &mut dyn ContentProvider,
+    ) -> Result<(), WorkspaceError> {
+        let _ = (self, client, command, regs);
+        todo!("apply one workspace command")
+    }
+
+    /// Inserts a document and returns its freshly allocated identity.
+    ///
+    /// The identity is allocated by main and never reused. The document is
+    /// appended to the workspace, so the vector order is the tab/creation order.
+    pub fn insert_document(
+        &mut self,
+        document: Document<ServerDocument>,
+    ) -> Result<DocId, WorkspaceError> {
+        let _ = (self, document);
+        todo!("allocate a DocId and append the document")
+    }
+
+    /// Removes a document; returns it when it was open.
+    pub fn remove_document(&mut self, doc: DocId) -> Option<Document<ServerDocument>> {
+        self.ws.remove(doc)
+    }
+
+    /// Reads one open document.
+    pub(crate) fn document(&self, doc: DocId) -> Option<&Document<ServerDocument>> {
+        self.ws.get(doc)
+    }
+
+    /// Mutable access to one open document.
+    pub(crate) fn document_mut(&mut self, doc: DocId) -> Option<&mut Document<ServerDocument>> {
+        self.ws.get_mut(doc)
+    }
+
+    /// Builds the complete snapshot a new session needs.
+    ///
+    /// In workspace order, every open document is introduced with
+    /// [`ServerToClient::NewDocument`] followed by its replay updates. A new
+    /// session starts from an empty replica, so this is the only way it learns
+    /// the current state without a whole-workspace message.
+    pub fn snapshot(&self) -> Vec<ServerToClient> {
         let _ = self;
-        todo!("project every shared document part into a wire workspace")
-    }
-
-    /// Encoded document files produced by the current tick.
-    ///
-    /// [`FileIo::tick`] submits them after this tick's workspace tick, so the
-    /// bytes include every edit applied in this tick.
-    pub fn file_writes(&self) -> &[FileWrite] {
-        &self.file_writes
-    }
-
-    /// Handles one workspace-level update.
-    ///
-    /// This is the **only way** to update the workspace. Document insertion and
-    /// removal, tab metadata, status and world edits all enter here; a world edit
-    /// is forwarded to the owning [`ServerDocument::handle_update`]. The call is
-    /// atomic per update: a rejected value leaves the workspace unchanged.
-    pub fn handle_update(&mut self, delta: WorkspaceDeltaUpdate) -> Result<(), WorkspaceError> {
-        let _ = (self, delta);
-        todo!("apply a workspace-level update")
+        todo!("emit NewDocument plus the replay stream of every open document")
     }
 
     /// Advances the whole workspace by one tick.
@@ -494,9 +526,9 @@ impl ServerWorkspace {
     /// 1. applies the [`FileOutcome`](crate::file_io::FileOutcome)s published by
     ///    the previous [`FileIo::tick`] (insert an opened document, update the tab
     ///    metadata of a saved one, drop a failed one), applies the previous
-    ///    connection tick's document-level intents and queues
-    ///    `DocumentInserted`/`DocumentRemoved` for the sessions;
-    /// 2. visits the documents in ascending `DocId` order and calls
+    ///    connection tick's [`WorkspaceCommand`]s and queues
+    ///    `NewDocument`/`CloseDocument` for the sessions;
+    /// 2. visits the documents in workspace (tab) order and calls
     ///    [`ServerDocument::tick`];
     /// 3. reads the previous connection tick's `Save` intents, encodes the
     ///    documents after all edits are applied and publishes the bytes in
@@ -504,21 +536,23 @@ impl ServerWorkspace {
     /// 4. before removing a document, sends `TerrainViewReset` to every session
     ///    still looking at it and clears their `DocPlayState`;
     /// 5. on removal, calls [`ChunkIo::discard`] so no late completion or pending
-    ///    request survives the map.
+    ///    request survives the map;
+    /// 6. drains every document's `pending_updates` and sends `DocumentUpdate`
+    ///    values in order.
     ///
-    /// The document-level intents and file outcomes are one tick old: they were
+    /// The document-level commands and file outcomes are one tick old: they were
     /// published by members that run later in the same tick. The messages queued
     /// here are sent by the final [`ConnectionManager::tick`] of this tick.
     pub fn tick(
         &mut self,
         clock: &Clock,
-        content: &Content,
         conn: &mut ConnectionManager,
         io: &mut ChunkIo,
         file_io: &mut FileIo,
+        regs: &mut dyn ContentProvider,
         host: &mut dyn Host,
     ) {
-        let _ = (self, clock, content, conn, io, file_io, host);
-        todo!("apply file outcomes and intents, tick documents, encode saves and remove closed documents")
+        let _ = (self, clock, conn, io, file_io, regs, host);
+        todo!("apply file outcomes and commands, tick documents, encode saves, broadcast updates and remove closed documents")
     }
 }

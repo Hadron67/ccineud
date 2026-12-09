@@ -1,83 +1,90 @@
 //! Messages from main (the "back end") to render (the "front end").
 //!
-//! Main is authoritative: it sends the registry once, the whole shared
-//! workspace, and then a stream of [`WorkspaceDeltaUpdate`] batches. Render owns
-//! a replica of the workspace and applies the updates in order; it renders the
-//! replica, it never asks for a projection and never mutates anything itself.
-//! Render may send [`WorkspaceDeltaUpdate`] proposals in the other direction;
-//! main validates them, and only the accepted authoritative values appear in
-//! this stream. Simulation values are transient and are not part of the saved
-//! or synced workspace.
+//! Main is authoritative and is the only allocator of [`DocId`] and [`ObjId`].
+//! A session starts from an empty replica: after [`ServerToClient::Welcome`] the
+//! server introduces every open document with [`ServerToClient::NewDocument`],
+//! then sends the document's objects as [`ServerToClient::DocumentUpdate`]
+//! values. Every later change travels the same way, and
+//! [`ServerToClient::CloseDocument`] ends the document. A document insertion
+//! always precedes any update that refers to it; a `DocumentUpdate` names
+//! objects by `ObjId` and refers only to identities already sent.
 //!
-//! Ordering contract: the first message is [`ServerToClient::Welcome`], followed
-//! by exactly one [`ServerToClient::Workspace`]. A [`ServerToClient::Workspace`]
-//! replaces the replica and carries every slab entry, including vacant slots, so
-//! slot handles survive a resend. After that, every
-//! [`ServerToClient::WorkspaceUpdate`] is applied in order to the last state, so
-//! both sides hold equal shared parts of each document. A lost update makes a
-//! handle silently point at another object; replicas are compared with
-//! [`crate::world::Workspace::sync_hash`] and repaired by another whole
-//! workspace. Every message may refer only to objects present in the last
-//! applied state. A [`ServerToClient::Fatal`] ends the session and invalidates
-//! everything after it.
+//! The identity translation tables are runtime state of each replica and are
+//! never part of this stream: render builds them by binding the identities in
+//! the `New*` updates. A stale identity therefore resolves to nothing and the
+//! update is rejected instead of silently editing another object. A lost or
+//! duplicated update is a bug, not a recoverable state; replicas are compared
+//! with [`crate::world::Workspace::sync_hash`], which covers the shared world
+//! and metadata but not the session-only identity tables.
 //!
-//! Documents are addressed by [`DocId`], the workspace document slot, and the
-//! objects inside them by [`ccineud_util::id::Id`] slot handles. Neither names
-//! the per-side extra data of a document, which never crosses the boundary.
+//! Each document's [`crate::world::World`] carries its own content registry, so
+//! no session-wide registry is sent in the handshake.
 //!
 //! Terrain is a second, independent stream. The workspace carries only the
-//! per-document [`crate::world::terrain::TerrainInfo`]; chunk cells arrive as
+//! per-document [`TerrainInfo`]; chunk cells arrive as
 //! [`ServerToClient::TerrainChunks`], [`ServerToClient::TerrainChunkUpdated`]
 //! and [`ServerToClient::TerrainUnloaded`]. Every document is independent, so
 //! terrain messages are addressed by document id and applied in order; they carry
 //! no revisions and are never resent per chunk.
 
-use crate::proto::c2s::SimScheme;
-use crate::registry::ContentHash;
-use crate::world::chunk::ChunkPos;
-use crate::world::sync::WorkspaceDeltaUpdate;
-use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot};
-use crate::world::{DocId, Element, Line, Net, SharedWorkspace};
+use ccineud_util::str::Str;
 
-use ccineud_util::id::Id;
+use crate::proto::c2s::SimScheme;
+use crate::proto::element::WorldUpdate;
+use crate::proto::ObjId;
+use crate::registry::Registries;
+use crate::world::chunk::ChunkPos;
+use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot, TerrainInfo};
+use crate::world::{DocId, DocumentStatus, Element, Line, Net};
+
 use ccineud_util::io::{Decode, Encode};
 
 /// Messages main sends to render.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum ServerToClient {
-    /// Handshake answer: the session is accepted and this is the content both
-    /// sides must use. `Box` keeps the enum small; the payload is sent once.
-    Welcome {
-        /// Protocol version of main.
-        protocol: u16,
-    },
-    /// The complete shared workspace: every document's [`crate::world::SharedDocumentPart`]
-    /// with the exact slab layout of main, including vacant slots.
+    /// Handshake answer.
+    Welcome,
+    /// Introduces a document and its metadata.
     ///
-    /// The per-side extra data of a document is not part of this message; render
-    /// derives its own extra data from each shared part. Terrain chunk cells are
-    /// not part of this message either; they arrive through the separate terrain
-    /// stream. Sent once after [`ServerToClient::Welcome`] and again in answer to
-    /// [`crate::proto::ClientToServer::RequestWorkspace`]. It replaces the
-    /// replica wholesale, which is the only safe repair after a lost object
-    /// update because the slot handles must keep their meaning.
-    Workspace {
-        /// The authoritative state, with the per-side extra data erased.
-        state: SharedWorkspace,
+    /// The replica starts with an empty [`crate::world::World`] built from
+    /// `reg`; main then sends the document's objects as `DocumentUpdate`
+    /// values. Sending this for an already open document is a protocol error.
+    NewDocument {
+        /// Document identity, allocated by main.
+        doc: DocId,
+        /// Content registry of this document.
+        reg: Registries,
+        /// Terrain generator and tile scale.
+        terrain: TerrainInfo,
+        /// Displayed title.
+        title: Str,
+        /// File path, if the document has one.
+        path: Option<Str>,
+        /// Whether there are unsaved edits.
+        dirty: bool,
+        /// Simulation phase shown in the tab.
+        status: DocumentStatus,
     },
-    /// Ordered incremental changes, applied on top of the last workspace state.
-    WorkspaceUpdate {
-        /// The changes, to apply in order.
-        updates: Vec<WorkspaceDeltaUpdate>,
+    /// One incremental change of one document.
+    DocumentUpdate {
+        /// Target document.
+        doc: DocId,
+        /// The change.
+        update: DocumentDelta,
+    },
+    /// A document was closed; its identity is never reused.
+    CloseDocument {
+        /// Document that was closed.
+        doc: DocId,
     },
     /// Raw terrain snapshots of newly loaded chunks.
     ///
-    /// Sent in batches after a [`crate::proto::TerrainViewCommand::Set`]. The
+    /// Sent in batches after a [`crate::proto::c2s::TerrainViewCommand::Set`]. The
     /// document is independent, so no additional view identity is needed.
     TerrainChunks {
         /// Document whose terrain is shown.
         doc: DocId,
-        /// Snapshots, at most `TERRAIN_CHUNKS_PER_MESSAGE` per message.
+        /// Snapshots, batched to bound one message's terrain payload.
         chunks: Vec<TerrainChunkSnapshot>,
     },
     /// One loaded chunk changed by one or more painted tiles.
@@ -125,7 +132,7 @@ pub enum ServerToClient {
         /// Human-readable reason; already localized by main.
         message: Box<str>,
     },
-    /// Answer to [`crate::proto::ClientToServer::Ping`].
+    /// Answer to [`crate::proto::c2s::ClientToServer::Ping`].
     Pong {
         /// The nonce of the ping.
         nonce: u32,
@@ -147,8 +154,9 @@ pub enum ServerToClient {
     /// Progress of an asynchronous document open, addressed by path.
     ///
     /// Sent while the file is being read so that render can show progress for
-    /// an open that has no document slot yet. The final result is either the
-    /// document insertion in the workspace stream or [`ServerToClient::OpenFailed`].
+    /// an open that has no document identity yet. The final result is either the
+    /// document introduction in the workspace stream or
+    /// [`ServerToClient::OpenFailed`].
     OpenProgress {
         /// Path being read.
         path: Box<str>,
@@ -157,37 +165,51 @@ pub enum ServerToClient {
         /// Total bytes, when the host knows it.
         total: Option<u64>,
     },
-    /// An asynchronous document open failed; no document slot was occupied.
+    /// An asynchronous document open failed; no document identity was occupied.
     OpenFailed {
         /// Path that was opened.
         path: Box<str>,
         /// Human-readable reason, already localized by main.
         message: Box<str>,
     },
-    /// The content registry was replaced and every connected session must
-    /// handshake again.
-    ///
-    /// Main only reloads content while the workspace is empty, but sessions may
-    /// still be connected. A client that receives this message treats its
-    /// replica and registry as stale, drops them and sends
-    /// [`crate::proto::ClientToServer::Hello`] again; main answers with a new
-    /// [`ServerToClient::Welcome`] and workspace.
-    ContentReplaced {
-        /// Schema version of the new content.
-        schema: u16,
-        /// Content hash of the new content.
-        content: ContentHash,
+}
+
+/// One document-level change.
+///
+/// The world variant is the authoritative object update; the metadata and
+/// status variants carry the tab-visible part of the shared document state.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocumentDelta {
+    /// One operation on the document's object world.
+    World(WorldUpdate),
+    /// Title, path or dirty flag changed.
+    Meta {
+        /// New displayed title.
+        title: Str,
+        /// New file path, if any.
+        path: Option<Str>,
+        /// Whether there are unsaved edits.
+        dirty: bool,
     },
+    /// The simulation phase changed.
+    Status(DocumentStatus),
 }
 
 impl Encode for ServerToClient {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(&self, sink: &mut W) -> Result<(), ccineud_util::io::Error<W::Err>> {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = sink;
         todo!()
     }
 }
 
 impl Decode for ServerToClient {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(source: &mut R) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
         todo!()
     }
 }
@@ -200,9 +222,10 @@ impl Decode for ServerToClient {
 /// the main framework's pending decisions), so values are grouped per addressed
 /// object rather than being one flat array whose offsets depend on content.
 ///
-/// A frame addresses objects with the slot handles of the workspace revision
+/// A frame addresses objects by their wire identity in the workspace revision
 /// the session holds. A frame never introduces an object: its document must
-/// already be present, and a missing object simply has no column.
+/// already be present, and an identity that no longer resolves simply has no
+/// column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     /// Simulation time at the end of the step.
@@ -211,15 +234,15 @@ pub struct Frame {
     pub dt: f64,
     /// Integration scheme of the last accepted step.
     pub scheme: SimScheme,
-    /// Result columns, ordered by target handle.
+    /// Result columns, ordered by target identity.
     pub columns: Vec<FrameColumn>,
 }
 
 /// One addressed group of frame values.
 ///
 /// The value layout of an object is defined by its content definition, so the
-/// receiver interprets `values` against the definition it received in the
-/// handshake instead of a second table in the protocol.
+/// receiver interprets `values` against the definition in the document's own
+/// content registry, which arrived with the document, not in a handshake.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameColumn {
     /// Object the values belong to.
@@ -231,14 +254,14 @@ pub struct FrameColumn {
 }
 
 /// Object a [`FrameColumn`] addresses.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FrameTarget {
     /// An element instance.
-    Element(Id<Element>),
+    Element(ObjId<Element>),
     /// A world net (one electrical node).
-    Net(Id<Net>),
+    Net(ObjId<Net>),
     /// A line instance.
-    Line(Id<Line>),
+    Line(ObjId<Line>),
 }
 
 /// Severity of one object or one diagnostic, used by the UI for tinting and
@@ -281,4 +304,6 @@ pub struct DiagnosticWire {
     pub message: Box<str>,
     /// Simulation time at which it was produced.
     pub time: f64,
+    /// Object the diagnostic points at, when it still resolves.
+    pub target: Option<FrameTarget>,
 }

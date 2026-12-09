@@ -194,7 +194,8 @@ pub struct ElementDef {
     pub desc: RegistryKey<L10nKey>,
     /// Tags for rule and UI dispatch.
     pub tags: TagSet,
-    /// External connection groups, in terminal order.
+    /// External connection groups, in terminal order. Each of them connects
+    /// to an internal net.
     pub ports: Vec<PortDef>,
     /// Number of waypoints lines may attach to this element.
     pub waypoint_count: u32,

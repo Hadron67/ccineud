@@ -19,6 +19,7 @@
 
 use ccineud_common::proto::c2s::{SimCommand, SimScheme};
 use ccineud_common::proto::s2c::{DiagnosticWire, Frame, Severity};
+use ccineud_common::proto::DocumentIds;
 use ccineud_common::world::{DocId, DocumentStatus};
 use ccineud_core::diag::{Diagnostics, Severity as CoreSeverity};
 
@@ -31,7 +32,7 @@ use crate::world::{CircuitBindings, ServerWorkspace};
 /// changing the netlist or the bindings.
 #[derive(Debug)]
 pub enum SimError {
-    /// The document slot is vacant.
+    /// The document identity is unknown.
     DocVacant,
     /// The document is still loading and cannot be stepped.
     NotReady,
@@ -86,9 +87,12 @@ impl Default for SimState {
 /// [`DocumentStatus`] so that every session sees the phase change; a parameter
 /// change (speed, scheme) only touches main-private state.
 ///
-/// The command is carried by a [`crate::connection::SessionIntent`] and applied
-/// by `ServerWorkspace::tick` before the document tick, so the same tick sees the
-/// new running flag.
+/// The command is carried by
+/// [`WorkspaceCommand::Simulation`](ccineud_common::proto::c2s::WorkspaceCommand::Simulation)
+/// inside a [`crate::connection::SessionIntent`] and applied by
+/// `ServerWorkspace::tick` before the document tick, so the same tick sees the
+/// new running flag. A phase change is queued as
+/// [`DocumentDelta::Status`](ccineud_common::proto::s2c::DocumentDelta::Status).
 pub fn apply_command(
     workspace: &mut ServerWorkspace,
     doc: DocId,
@@ -123,18 +127,20 @@ pub fn request_frame(workspace: &mut ServerWorkspace, doc: DocId) -> Result<Fram
     todo!("refresh the output columns and build a frame")
 }
 
-/// Converts core diagnostics into wire diagnostics with world object references.
+/// Converts core diagnostics into wire diagnostics with wire object references.
 ///
 /// The reverse lookup (core handle to world handle) is a one-shot scan of the
 /// one-way bindings; it is not cached, because the bindings are rebuilt whenever
-/// the world changes. A diagnostic whose target no longer exists keeps only its
-/// message and code.
+/// the world changes. The world handle is then translated to the session's
+/// [`ObjId`](ccineud_common::proto::ObjId) with the document's identity tables.
+/// A diagnostic whose target no longer exists keeps only its message and code.
 pub fn diagnostics_to_wire(
     diagnostics: &Diagnostics,
     bindings: &CircuitBindings,
+    ids: &DocumentIds,
     time: f64,
 ) -> Vec<DiagnosticWire> {
-    let _ = (diagnostics, bindings, time);
+    let _ = (diagnostics, bindings, ids, time);
     todo!("map every core diagnostic to a DiagnosticWire")
 }
 

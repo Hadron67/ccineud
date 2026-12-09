@@ -4,11 +4,11 @@
 //! with the feature off and therefore compiles without any of this module: the
 //! content pack is not part of the render binary and cannot be reached from it.
 //!
-//! A [`ContentSource`] constructs the complete [`Registries`] at startup:
-//! element and line definitions, tile types and their state ranges, terrain
-//! presets, single-line symbols and 3D models with external-port and waypoint
-//! anchors. Main validates the result and holds it; it never patches a registry
-//! afterwards.
+//! A [`ContentSource`] constructs the complete [`Registries`] when a document
+//! needs content: element and line definitions, tile types and their state
+//! ranges, terrain presets, single-line symbols and 3D models with external-port
+//! and waypoint anchors. The registry is installed into the document's world and
+//! is never patched afterwards.
 //!
 //! Construction contract (the determinism the content hash depends on):
 //! * one builder per table, filled in a fixed phase order: localization, tags,
@@ -110,8 +110,9 @@ impl ContentSource for BuiltinContent {
 
 /// Builds the built-in registry.
 ///
-/// Startup calls this once, validates the result and holds it; a failure is a
-/// build defect, reported loudly at startup.
+/// The main-side content provider calls this to obtain the registry for a new
+/// document; validating the result is the caller's responsibility. A failure is
+/// a content build defect.
 pub fn build_builtin() -> Result<Registries, ContentError> {
     assemble()
 }

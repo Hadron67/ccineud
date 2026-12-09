@@ -5,17 +5,19 @@
 //! on it. Simulation state (the compiled netlist, the run state, the
 //! configuration) lives in `ccineud-main`, not here: this crate must not depend
 //! on `ccineud-core`. Main mirrors the electrical part of the world into the
-//! core's netlist; both sides exchange [`sync::WorkspaceDeltaUpdate`] values:
-//! main applies validated client proposals and broadcasts authoritative changes,
-//! while render applies the authoritative stream in order. The workspace is
-//! generic over the per-side extra data of a document ([`Document::extra`]);
-//! only the shared part travels between the two sides.
+//! core's netlist; the two sides exchange
+//! [`crate::proto::s2c::ServerToClient::NewDocument`],
+//! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] and
+//! [`crate::proto::c2s::WorkspaceCommand`] values: main applies validated client
+//! requests and broadcasts the authoritative changes, while render applies the
+//! authoritative stream in order. The workspace is generic over the per-side
+//! extra data of a document ([`Document::extra`]); only the shared part travels
+//! between the two sides.
 //!
 //! Terrain is *not* part of this object graph. The map is infinite, so terrain
 //! is stored separately as `ccineud_main::chunk::ServerChunkMap` on main and as
 //! [`terrain::ClientChunkMap`] on render; only the latter is a per-camera window.
-//! The objects in this module are mirrored in full on both sides, which is why
-//! slot handles remain meaningful in commands, selections and frames.
+//! The objects in this module are mirrored in full on both sides.
 //!
 //! There are two kinds of objects:
 //! * **Elements** are placed, occupy map tiles and never move on their own. They
@@ -23,7 +25,8 @@
 //!   with no external ports.
 //! * **Lines** are electrical branches. A line connects two element ports and may
 //!   pass through element waypoints; it owns no path of its own, its geometry is
-//!   derived from the port and waypoint anchors.
+//!   derived from the port and waypoint anchors. A line is always created
+//!   complete; there is no floating-line state.
 //!
 //! Nets tie element ports together ideally. A port belongs to at most one net, but
 //! any number of lines may attach to the same port.
@@ -31,7 +34,9 @@
 //! Handles are [`ccineud_util::id::Id`] values over the arenas. They carry no
 //! generation: removing an object frees its slot and a later insertion may reuse
 //! the index, so an old handle can address a new object. Lifetime bookkeeping is
-//! the caller's job.
+//! the caller's job. Handles never cross the wire; the protocol uses the
+//! non-reusable [`crate::proto::ObjId`] and the session-only
+//! [`crate::proto::DocumentIds`] translation tables.
 //!
 //! Invariants (checked by [`World::check_invariants`]):
 //! * an element's `nets` has exactly one entry per external port of its
@@ -55,7 +60,7 @@ pub mod terrain;
 use std::fmt;
 
 use ccineud_util::id::Id;
-use ccineud_util::io::{Encode, Error as CodecError, Read, Write};
+use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 use ccineud_util::slab::Slab;
 use ccineud_util::str::Str;
 
@@ -223,6 +228,10 @@ pub enum WorldError {
     UnknownProto,
     /// The handle addresses a vacant slot.
     Vacant,
+    /// The wire identity does not resolve to a live object.
+    UnknownIdentity,
+    /// The wire identity was already bound or is retired.
+    IdentityNotFresh,
     /// The port index is outside the element's declared ports.
     PortOutOfRange,
     /// The waypoint index is outside the element's declared waypoints.
@@ -231,6 +240,8 @@ pub enum WorldError {
     WaypointOccupied,
     /// The element is still referenced by a line or a waypoint.
     ElementInUse,
+    /// The net still has terminals and cannot be removed.
+    NetNotEmpty,
     /// The terminal is already connected to a net.
     TerminalAlreadyConnected,
     /// The terminal is not connected.
@@ -245,10 +256,13 @@ impl fmt::Display for WorldError {
         match self {
             WorldError::UnknownProto => f.write_str("unknown prototype"),
             WorldError::Vacant => f.write_str("handle addresses a vacant slot"),
+            WorldError::UnknownIdentity => f.write_str("wire identity does not resolve"),
+            WorldError::IdentityNotFresh => f.write_str("wire identity is not fresh"),
             WorldError::PortOutOfRange => f.write_str("port index out of range"),
             WorldError::WaypointOutOfRange => f.write_str("waypoint index out of range"),
             WorldError::WaypointOccupied => f.write_str("waypoint already carries a line"),
             WorldError::ElementInUse => f.write_str("element is still referenced by a line"),
+            WorldError::NetNotEmpty => f.write_str("net still has terminals"),
             WorldError::TerminalAlreadyConnected => f.write_str("terminal already connected"),
             WorldError::TerminalNotConnected => f.write_str("terminal not connected"),
             WorldError::Invariant(message) => write!(f, "world invariant violated: {message}"),
@@ -261,7 +275,9 @@ impl fmt::Display for WorldError {
 /// Terrain is deliberately not part of this type. The infinite map is stored as
 /// `ccineud_main::chunk::ServerChunkMap` on main and streamed to render as a
 /// [`terrain::ClientChunkMap`]; the world here is mirrored in full on both sides,
-/// so slot handles stay valid across commands, selections and frames.
+/// so local slot handles stay valid inside one replica. Handles never travel;
+/// the protocol uses [`crate::proto::ObjId`] with the session-only translation
+/// tables of [`crate::proto::DocumentIds`], which are not stored here.
 ///
 /// Elements are immovable and occupy map tiles; lines connect element ports and
 /// may pass through element waypoints.
@@ -279,6 +295,32 @@ pub struct World {
     pub lines: Slab<Line>,
 }
 
+/// Structural result of [`World::connect`].
+///
+/// Main translates this into the primitive `NewNet`/`Connect`/`DeleteNet`
+/// updates so that every replica reaches the same world without re-running the
+/// merge policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectChange {
+    /// Net that survives the merge.
+    pub net: Id<Net>,
+    /// Whether the surviving net was created by this operation.
+    pub created: bool,
+    /// Net absorbed by the merge, if any.
+    pub removed: Option<Id<Net>>,
+    /// Terminals that moved to the surviving net.
+    pub moved: Vec<ElementPortRef>,
+}
+
+/// Structural result of [`World::disconnect`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisconnectChange {
+    /// Net the terminal belonged to.
+    pub net: Id<Net>,
+    /// Whether that net became empty and was removed.
+    pub removed: bool,
+}
+
 impl World {
     /// An empty object world on top of a registry clone.
     ///
@@ -291,6 +333,123 @@ impl World {
             elements: Slab::new(),
             lines: Slab::new(),
         }
+    }
+
+    /// Adds an empty net.
+    ///
+    /// Used by the protocol's `NewNet` update; an empty net is legal between
+    /// edits and is removed explicitly.
+    pub fn add_net(&mut self) -> Id<Net> {
+        let _ = self;
+        todo!("insert an empty net")
+    }
+
+    /// Removes a net that has no terminals.
+    pub fn remove_net(&mut self, net: Id<Net>) -> Result<Net, WorldError> {
+        let _ = (self, net);
+        todo!("remove an empty net")
+    }
+
+    /// Moves a terminal to an existing net without applying merge policy.
+    ///
+    /// This is the primitive behind the protocol's `Connect` update. It never
+    /// removes an emptied net; the `DeleteNet` update does that explicitly.
+    pub fn attach_terminal(
+        &mut self,
+        terminal: ElementPortRef,
+        net: Id<Net>,
+    ) -> Result<(), WorldError> {
+        let _ = (self, terminal, net);
+        todo!("attach the terminal to the given net")
+    }
+
+    /// Detaches a terminal from its net without removing the emptied net.
+    ///
+    /// This is the primitive behind the protocol's `Disconnect` update.
+    pub fn detach_terminal(&mut self, terminal: ElementPortRef) -> Result<(), WorldError> {
+        let _ = (self, terminal);
+        todo!("detach the terminal from its net")
+    }
+
+    /// Moves an element or changes its placement.
+    pub fn move_element(
+        &mut self,
+        element: Id<Element>,
+        transform: Transform,
+    ) -> Result<(), WorldError> {
+        let _ = (self, element, transform);
+        todo!("replace the element transform")
+    }
+
+    /// Sets the displayed name of an element; empty means untitled.
+    pub fn set_element_name(&mut self, element: Id<Element>, name: Str) -> Result<(), WorldError> {
+        let _ = (self, element, name);
+        todo!("replace the element display name")
+    }
+
+    /// Sets one element parameter by definition index; returns the previous
+    /// value.
+    pub fn set_element_param_at(
+        &mut self,
+        element: Id<Element>,
+        index: u32,
+        value: Value,
+    ) -> Result<Option<Value>, WorldError> {
+        let _ = (self, element, index, value);
+        todo!("set the parameter at the definition index")
+    }
+
+    /// Sets one line parameter by definition index; returns the previous value.
+    pub fn set_line_param_at(
+        &mut self,
+        line: Id<Line>,
+        index: u32,
+        value: Value,
+    ) -> Result<Option<Value>, WorldError> {
+        let _ = (self, line, index, value);
+        todo!("set the line parameter at the definition index")
+    }
+
+    /// Attaches the first line endpoint to an element port.
+    pub fn attach_line_start(
+        &mut self,
+        line: Id<Line>,
+        terminal: ElementPortRef,
+    ) -> Result<(), WorldError> {
+        let _ = (self, line, terminal);
+        todo!("replace the first line endpoint")
+    }
+
+    /// Attaches the second line endpoint to an element port.
+    pub fn attach_line_end(
+        &mut self,
+        line: Id<Line>,
+        terminal: ElementPortRef,
+    ) -> Result<(), WorldError> {
+        let _ = (self, line, terminal);
+        todo!("replace the second line endpoint")
+    }
+
+    /// Mounts a line waypoint between two existing waypoints.
+    pub fn insert_line_waypoint(
+        &mut self,
+        line: Id<Line>,
+        waypoint: WaypointPortRef,
+        prev: Option<WaypointPortRef>,
+        next: Option<WaypointPortRef>,
+    ) -> Result<(), WorldError> {
+        let _ = (self, line, waypoint, prev, next);
+        todo!("insert a waypoint into the line route")
+    }
+
+    /// Removes a waypoint from a line route.
+    pub fn delete_line_waypoint(
+        &mut self,
+        line: Id<Line>,
+        waypoint: WaypointPortRef,
+    ) -> Result<(), WorldError> {
+        let _ = (self, line, waypoint);
+        todo!("remove a waypoint from the line route")
     }
 
     /// Adds an element with the definition's default parameters, no connections
@@ -361,14 +520,19 @@ impl World {
     /// Contract: the operation is idempotent and order-free; when both terminals
     /// are already on the same net nothing changes, when one is unconnected the
     /// other's net is extended, and when both are connected the smaller net is
-    /// merged into the older one (the surviving handle is returned).
-    pub fn connect(&mut self, a: ElementPortRef, b: ElementPortRef) -> Result<Id<Net>, WorldError> {
+    /// merged into the older one. The returned change record lets main emit the
+    /// primitive protocol updates without re-running the merge policy.
+    pub fn connect(
+        &mut self,
+        a: ElementPortRef,
+        b: ElementPortRef,
+    ) -> Result<ConnectChange, WorldError> {
         let _ = (a, b);
         todo!("merge the terminals' nets and update both element slots")
     }
 
     /// Detaches a terminal from its net. A net that becomes empty is removed.
-    pub fn disconnect(&mut self, terminal: ElementPortRef) -> Result<(), WorldError> {
+    pub fn disconnect(&mut self, terminal: ElementPortRef) -> Result<DisconnectChange, WorldError> {
         let _ = self;
         let _ = terminal;
         todo!()
@@ -472,10 +636,11 @@ pub enum DocumentStatus {
 /// is stored as [`Document::shared`]; each side adds its own private
 /// [`Document::extra`] on top and never sends it.
 ///
-/// The content registry inside [`SharedDocumentPart::world`] is main's clone of
-/// the session registry. It is not part of the workspace wire form: the replica
-/// builds its worlds from the registry received in
-/// [`crate::proto::ServerToClient::Welcome`].
+/// The content registry inside [`SharedDocumentPart::world`] belongs to the
+/// document. It travels in
+/// [`crate::proto::s2c::ServerToClient::NewDocument`] when the document is
+/// introduced; a replica builds its world from that registry. It is not encoded
+/// by [`World::save`] and is not a session-wide value.
 ///
 /// [`SharedDocumentPart::terrain`] is only metadata: the authoritative chunk map
 /// lives in main's `ServerChunkMap` (inside main's document extra),
@@ -503,20 +668,21 @@ pub struct SharedDocumentPart {
 /// Main's extra holds everything render neither needs nor may see: the
 /// authoritative terrain (generator, loading tickets and the loaded chunk
 /// window), the compiled circuit and the bindings between circuit elements and
-/// world electrical elements. Render's extra holds the
-/// [`terrain::ClientChunkMap`] of the document.
+/// world electrical elements, plus the session-only
+/// [`crate::proto::DocumentIds`] tables. Render's extra holds the
+/// [`terrain::ClientChunkMap`] of the document and its own `DocumentIds`.
 ///
 /// The extra data is derived from the shared part when the document is inserted
 /// or when the shared world changes; it is replica-private state and must never
 /// be edited from the peer. Nothing in the wire form mentions `E`, so both sides
-/// may use different concrete types for the same document slot.
+/// may use different concrete types for the same document.
 ///
 /// Invariants:
 /// * `extra` stays consistent with `shared`: main's terrain metadata equals
 ///   `shared.terrain` and its circuit is compiled from `shared.world`; render's
 ///   client chunk map is built from `shared.terrain`;
-/// * a [`DocId`] addresses the same document slot on both sides even though the
-///   concrete `E` differs.
+/// * a [`DocId`] names the same document on both sides even though the concrete
+///   `E` differs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document<E> {
     /// The part of the document mirrored between main and render.
@@ -525,31 +691,38 @@ pub struct Document<E> {
     pub extra: E,
 }
 
-/// Handle of one document in a [`Workspace`]: its slot index in
-/// [`Workspace::docs`].
+/// Handle of one document in a [`Workspace`].
 ///
-/// [`Document`] is generic over the per-side extra data, so there is no single
-/// [`Id`] instantiating "a document". `DocId` is that identity instead: it
-/// names the document slot, which both replicas keep identical, and it is what
-/// commands, frames and the delta stream carry.
-///
-/// Like [`Id`] it carries no generation: closing a document vacates its slot
-/// and a later document may reuse the index, so a stale `DocId` can silently
-/// address a new document. Lifetime bookkeeping is the caller's job.
+/// Main allocates every `DocId` and never reuses one: closing a document retires
+/// its identity. The identity names a document, not a stable slot in
+/// [`Workspace::docs`]; the workspace stores documents in a vector so its order
+/// is the tab/creation order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DocId(u32);
+pub struct DocId(u64);
 
 impl DocId {
-    /// Builds a document handle from a raw slot index.
+    /// Builds a document identity from a raw counter value.
     #[inline]
-    pub const fn new(index: u32) -> DocId {
+    pub const fn new(index: u64) -> DocId {
         DocId(index)
     }
 
-    /// Raw slot index into [`Workspace::docs`].
+    /// Raw counter value.
     #[inline]
-    pub const fn index(self) -> u32 {
+    pub const fn index(self) -> u64 {
         self.0
+    }
+}
+
+impl Encode for DocId {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl Decode for DocId {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(DocId::new(u64::decode(source)?))
     }
 }
 
@@ -560,35 +733,73 @@ impl DocId {
 ///
 /// The workspace is generic over `E`, the per-document extra data each side
 /// keeps privately (see [`Document`]). Only [`Document::shared`] is mirrored:
-/// main owns the authoritative instance, applies validated client proposals and
+/// main owns the authoritative instance, applies validated client requests and
 /// broadcasts the accepted changes; render keeps a replica and applies the
-/// authoritative [`sync::WorkspaceDeltaUpdate`] stream. Messages name documents
-/// by [`DocId`] and objects by the same [`Id`] slot handles the arenas use, so
-/// both copies must keep the same slab layout, including vacant slots and the
-/// free list. An update that is lost or applied twice makes a handle silently
-/// address another object; that is a bug, and [`Workspace::sync_hash`] exposes
-/// it by fingerprinting the shared replica for comparison.
+/// authoritative [`crate::proto::s2c::ServerToClient::DocumentUpdate`] stream.
+/// Messages name documents by [`DocId`]; the session-only
+/// [`crate::proto::DocumentIds`] translation tables live in the per-document
+/// extra data, never here.
 ///
 /// Terrain is not part of the shared workspace. The infinite map is streamed
-/// separately by [`crate::proto::ServerToClient::TerrainChunks`]; only the
+/// separately by [`crate::proto::s2c::ServerToClient::TerrainChunks`]; only the
 /// document's [`TerrainInfo`] travels here. Consequently `sync_hash` covers
-/// documents, object arenas and terrain metadata, never chunk cells.
+/// documents, object arenas and terrain metadata, never chunk cells or identity
+/// tables.
 ///
 /// Invariants:
-/// * `docs` has the same slot layout on both sides and every document's
-///   `shared` part is equal on both sides; `extra` is not compared;
+/// * `docs` holds every open document once, in tab/creation order; every
+///   document's `shared` part is equal on both sides; `extra` is not compared;
 /// * every live document has a matching authoritative terrain on main and may
 ///   have at most one loaded client chunk map on render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Workspace<E> {
-    /// Open documents in tab order.
-    pub docs: Slab<Document<E>>,
+    /// Open documents in tab/creation order.
+    pub docs: Vec<(DocId, Document<E>)>,
 }
 
-/// The wire form of a whole [`Workspace`]: every document's
-/// [`SharedDocumentPart`] with the per-side extra data erased.
-///
-/// Used wherever a workspace must cross the boundary or be compared between the
-/// two sides. A receiver rebuilds its own typed workspace by pairing each shared
-/// part with extra data derived from it (see [`Document`]).
-pub type SharedWorkspace = Workspace<()>;
+impl<E> Workspace<E> {
+    /// An empty workspace.
+    pub fn new() -> Workspace<E> {
+        Workspace { docs: Vec::new() }
+    }
+
+    /// The document with the given identity, if it is open.
+    pub fn get(&self, doc: DocId) -> Option<&Document<E>> {
+        self.docs
+            .iter()
+            .find(|(id, _)| *id == doc)
+            .map(|(_, value)| value)
+    }
+
+    /// Mutable access to the document with the given identity.
+    pub fn get_mut(&mut self, doc: DocId) -> Option<&mut Document<E>> {
+        self.docs
+            .iter_mut()
+            .find(|(id, _)| *id == doc)
+            .map(|(_, value)| value)
+    }
+
+    /// Inserts a document at the end of the tab order.
+    ///
+    /// Returns `false` when the identity is already present; the document is not
+    /// inserted in that case.
+    pub fn insert(&mut self, id: DocId, document: Document<E>) -> bool {
+        if self.get(id).is_some() {
+            return false;
+        }
+        self.docs.push((id, document));
+        true
+    }
+
+    /// Removes and returns the document with the given identity.
+    pub fn remove(&mut self, doc: DocId) -> Option<Document<E>> {
+        let index = self.docs.iter().position(|(id, _)| *id == doc)?;
+        Some(self.docs.remove(index).1)
+    }
+}
+
+impl<E> Default for Workspace<E> {
+    fn default() -> Workspace<E> {
+        Workspace::new()
+    }
+}

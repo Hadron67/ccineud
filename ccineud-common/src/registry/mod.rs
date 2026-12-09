@@ -3,11 +3,13 @@
 //!
 //! The tables describe *what content exists* (element and line definitions, tags,
 //! tiles with their state ranges, terrain presets, single-line symbols and 3D
-//! models); they contain no runtime state. `ccineud-main` builds the full [`Registries`] once at startup
-//! from a `ccineud-common::content::ContentSource` (feature `content`), validates it,
-//! holds the master copy and clones it into every opened document.
-//! `ccineud-render` receives the same tables in the startup handshake, so both
-//! sides interpret one schema instead of keeping separate presentation copies.
+//! models); they contain no runtime state. `ccineud-main` obtains a [`Registries`]
+//! for each new document from its content provider; the registry is owned by
+//! that document's [`crate::world::World`] and is immutable for the document's
+//! lifetime. It travels in
+//! [`crate::proto::s2c::ServerToClient::NewDocument`], so `ccineud-render`
+//! receives the tables together with the document that uses them; each side
+//! interprets the document's own schema instead of a session-wide copy.
 //!
 //! Determinism contract: every table is keyed by a stable ASCII key and stored
 //! in ascending key order, so the same content source always produces the same
@@ -28,6 +30,7 @@ pub mod symbol;
 pub mod tag;
 pub mod tile;
 
+use ccineud_util::io::{Decode, Encode};
 use element::ElementDef;
 use line::LineDef;
 use model::Model3DDef;
@@ -37,8 +40,8 @@ use tile::{MapPreset, TileRegistry};
 
 /// Version of the registry schema. It is bumped whenever a table layout or a
 /// definition changes in a way that makes old saves or message payloads
-/// unreadable; main and render reject a peer with a different value instead of
-/// reinterpreting bytes.
+/// unreadable; a registry whose schema differs is rejected while decoding
+/// instead of being reinterpreted.
 pub const SCHEMA_VERSION: u16 = 1;
 
 /// A localization entry.
@@ -134,6 +137,23 @@ impl<T> fmt::Debug for RegistryKey<T> {
     /// Prints the index without requiring `T: Debug`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "RegistryKey({})", self.index)
+    }
+}
+
+impl<T: Encode> Encode for Registry<T> {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        todo!()
+    }
+}
+
+impl<T: Decode> Decode for Registry<T> {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        todo!()
     }
 }
 
@@ -332,8 +352,9 @@ impl<T> RegistryBuilder<T> {
 /// A 256-bit content hash.
 ///
 /// It identifies one built registry: equal hashes mean the same tables in the
-/// same order. Saves and messages carry it; a mismatch is rejected instead of
-/// being reconciled. The value is produced by [`ContentHasher`] and must be
+/// same order. It is carried inside the registry that travels with a world; the
+/// registry's `schema` is the decode gate, while the hash identifies the content.
+/// The value is produced by [`ContentHasher`] and must be
 /// stable across runs and platforms.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct ContentHash([u8; 32]);
@@ -452,11 +473,15 @@ impl ContentHasher {
     }
 }
 
-/// The full content registry held by `ccineud-main` and sent to `ccineud-render`.
+/// The full content registry of one [`crate::world::World`].
 ///
-/// One process builds one instance (or none, before content is loaded) and
-/// clones it per document. `schema` and `content_hash` travel with every save
-/// and every message; a mismatch is rejected, never repaired.
+/// Each document owns one registry, obtained from the main-side content provider
+/// when the document is created (or decoded from a saved document). The registry
+/// is immutable for the lifetime of its world and travels in
+/// [`crate::proto::s2c::ServerToClient::NewDocument`], so `schema` and
+/// `content_hash` travel with the document rather than in a separate handshake
+/// message. A registry whose `schema` does not match [`SCHEMA_VERSION`] is
+/// rejected while decoding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Registries {
     /// Registry schema version.
@@ -500,6 +525,23 @@ impl Registries {
     /// sees the whole list at once.
     pub fn validate(&self) -> Result<(), Vec<ContentIssue>> {
         todo!("walk the cross references of every table")
+    }
+}
+
+impl Encode for Registries {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        todo!()
+    }
+}
+
+impl Decode for Registries {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        todo!()
     }
 }
 

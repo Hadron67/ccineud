@@ -1,0 +1,293 @@
+//! The per-world edits sent from main to render and the requests sent back.
+//!
+//! [`WorldUpdate`] is the authoritative, server-to-client form: an operation on
+//! one document's [`World`](crate::world::World), not a serialized object. The
+//! object's local arena slot is chosen by the replica and never travels, and
+//! every reference is an [`ObjId`] wire identity resolved by the replica's
+//! [`DocumentIds`](crate::proto::DocumentIds). An update naming a removed object
+//! therefore resolves to nothing and is rejected instead of editing a recycled
+//! slot.
+//!
+//! Main is the only allocator of `ObjId`. A client sends a [`WorldUpdateRequest`]
+//! that describes what to create or edit but never carries the identity of a new
+//! object; main validates the request, allocates every new identity, applies the
+//! change together with the compiled circuit, and only then echoes the resulting
+//! [`WorldUpdate`] to every replica.
+//!
+//! The variants are field-level on purpose. A whole [`Element`] or [`Line`]
+//! embeds local handles ([`Element::nets`], [`Line::from_port`] and the
+//! waypoint lists), which are private to one replica and must not be trusted
+//! from the wire; the receiver rebuilds them by applying the operation against
+//! its own registry and object graph.
+//!
+//! A line is always created complete: [`WorldUpdate::NewLine`] carries both
+//! element ports and the whole waypoint list. Elements may be created floating
+//! and connected later, but there is no floating-line state.
+
+use ccineud_util::str::Str;
+
+use crate::expression::Value;
+use crate::math::Transform;
+use crate::proto::ObjId;
+use crate::registry::element::ElementDef;
+use crate::registry::line::LineDef;
+use crate::registry::RegistryKey;
+use crate::world::{Element, Line, Net};
+
+/// One atomic authoritative edit inside one document's world.
+///
+/// Main sends this to clients. Every identity in a `New*` variant is allocated
+/// by main; a client never invents one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldUpdate {
+    /// Adds an element with the definition's default parameters, no connections
+    /// and every waypoint free.
+    NewElement {
+        /// Definition the instance is built from; must belong to the document's
+        /// registry.
+        proto: RegistryKey<ElementDef>,
+        /// Placement in the world.
+        transform: Transform,
+        /// Identity of the new instance; allocated by main.
+        element: ObjId<Element>,
+    },
+    /// Renames an element; an empty name renders as untitled.
+    ElementName {
+        /// Target element.
+        element: ObjId<Element>,
+        /// New displayed name.
+        name: Str,
+    },
+    /// Sets one element parameter, in definition order.
+    ElementParam {
+        /// Target element.
+        element: ObjId<Element>,
+        /// Index into the definition's parameter list.
+        index: u32,
+        /// New value; the type must match the declaration.
+        value: Value,
+    },
+    /// Moves an element on the map or changes its placement.
+    ElementMoved {
+        /// Target element.
+        element: ObjId<Element>,
+        /// New placement in the world.
+        transform: Transform,
+    },
+    /// Removes an element. The editor removes its lines first: an element that
+    /// still hosts a line endpoint or waypoint rejects the removal.
+    ElementRemoved {
+        /// Target element.
+        element: ObjId<Element>,
+    },
+    /// Adds a complete line between two existing element ports, through the
+    /// given waypoints.
+    ///
+    /// Both endpoints must resolve, belong to different elements and be in
+    /// range; every waypoint must resolve, be in range, be free and appear at
+    /// most once. There is no floating-line state: both endpoints are always
+    /// present. A failed call leaves the world unchanged.
+    NewLine {
+        /// Definition the instance is built from; must belong to the document's
+        /// registry.
+        proto: RegistryKey<LineDef>,
+        /// Element of the first endpoint.
+        from_element: ObjId<Element>,
+        /// External port of the first endpoint.
+        from_port: u32,
+        /// Element of the second endpoint.
+        to_element: ObjId<Element>,
+        /// External port of the second endpoint.
+        to_port: u32,
+        /// Waypoints in order from the first endpoint to the second: element and
+        /// waypoint index.
+        waypoints: Vec<(ObjId<Element>, u32)>,
+        /// Parameter values in definition order.
+        params: Vec<Value>,
+        /// Identity of the new instance; allocated by main.
+        line: ObjId<Line>,
+    },
+    /// Sets one line parameter, in definition order.
+    LineParam {
+        /// Target line.
+        line: ObjId<Line>,
+        /// Index into the definition's parameter list.
+        index: u32,
+        /// New value; the type must match the declaration.
+        value: Value,
+    },
+    /// Attaches the first endpoint of a line to an element port.
+    LineAttachStart {
+        line: ObjId<Line>,
+        element: ObjId<Element>,
+        port: u32,
+    },
+    /// Attaches the second endpoint of a line to an element port.
+    LineAttachEnd {
+        line: ObjId<Line>,
+        element: ObjId<Element>,
+        port: u32,
+    },
+    /// Mounts a line waypoint on an element waypoint.
+    LineInsertWaypoint {
+        line: ObjId<Line>,
+        /// Target element.
+        element: ObjId<Element>,
+        /// Target waypoint port.
+        waypoint_port: u32,
+        /// Previous element in the waypoint list, `None` if inserted at the
+        /// beginning.
+        prev_waypoint_element: Option<ObjId<Element>>,
+        /// Next element in the waypoint list, `None` if inserted at the end.
+        next_waypoint_element: Option<ObjId<Element>>,
+    },
+    /// Removes a line waypoint from an element.
+    LineDeleteWaypoint {
+        line: ObjId<Line>,
+        element: ObjId<Element>,
+    },
+    /// Removes a line and frees the element waypoints it occupied.
+    LineRemoved {
+        /// Target line.
+        line: ObjId<Line>,
+    },
+    /// Adds an empty net.
+    NewNet {
+        /// Identity of the new net; allocated by main.
+        net: ObjId<Net>,
+    },
+    /// Removes an empty net.
+    DeleteNet {
+        /// Target net; must have no terminals.
+        net: ObjId<Net>,
+    },
+    /// Connects a port of an element to an existing net.
+    ///
+    /// This is a primitive move; it never merges nets. Main emits several
+    /// `Connect` updates plus a `DeleteNet` when a merge happened.
+    Connect {
+        element: ObjId<Element>,
+        port: u32,
+        net: ObjId<Net>,
+    },
+    /// Detaches a port from its net.
+    ///
+    /// The net is left in place even if it becomes empty; main follows with
+    /// [`WorldUpdate::DeleteNet`] when the net disappears.
+    Disconnect { element: ObjId<Element>, port: u32 },
+}
+
+/// One edit requested by a client.
+///
+/// The request describes the wanted change; it never contains the identity of a
+/// new object. Existing objects are named by the `ObjId` the client received in
+/// the authoritative stream. Main validates the request, allocates every new
+/// identity, and echoes the accepted change as one or more [`WorldUpdate`]s.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldUpdateRequest {
+    /// Creates an element. The new identity is allocated by main.
+    NewElement {
+        /// Definition the instance is built from; must belong to the document's
+        /// registry.
+        proto: RegistryKey<ElementDef>,
+        /// Placement in the world.
+        transform: Transform,
+        /// Player-visible name; `None` means the definition's default.
+        name: Option<Str>,
+        /// Parameter values in definition order.
+        params: Vec<Value>,
+    },
+    /// Creates a complete line between two existing element ports.
+    NewLine {
+        /// Definition the instance is built from; must belong to the document's
+        /// registry.
+        proto: RegistryKey<LineDef>,
+        /// Element of the first endpoint.
+        from_element: ObjId<Element>,
+        /// External port of the first endpoint.
+        from_port: u32,
+        /// Element of the second endpoint.
+        to_element: ObjId<Element>,
+        /// External port of the second endpoint.
+        to_port: u32,
+        /// Waypoints in order: element and waypoint index.
+        waypoints: Vec<(ObjId<Element>, u32)>,
+        /// Parameter values in definition order.
+        params: Vec<Value>,
+    },
+    /// Moves an existing element.
+    MoveElement {
+        /// Target element.
+        element: ObjId<Element>,
+        /// New placement in the world.
+        transform: Transform,
+    },
+    /// Renames an existing element.
+    RenameElement {
+        /// Target element.
+        element: ObjId<Element>,
+        /// New displayed name.
+        name: Str,
+    },
+    /// Sets one element parameter.
+    SetElementParam {
+        /// Target element.
+        element: ObjId<Element>,
+        /// Index into the definition's parameter list.
+        index: u32,
+        /// New value.
+        value: Value,
+    },
+    /// Removes an element. An element that still hosts a line endpoint or
+    /// waypoint rejects the removal; the editor removes those lines first.
+    RemoveElement {
+        /// Target element.
+        element: ObjId<Element>,
+    },
+    /// Sets one line parameter.
+    SetLineParam {
+        /// Target line.
+        line: ObjId<Line>,
+        /// Index into the definition's parameter list.
+        index: u32,
+        /// New value.
+        value: Value,
+    },
+    /// Attaches the first line endpoint to an element port.
+    AttachLineStart {
+        line: ObjId<Line>,
+        element: ObjId<Element>,
+        port: u32,
+    },
+    /// Attaches the second line endpoint to an element port.
+    AttachLineEnd {
+        line: ObjId<Line>,
+        element: ObjId<Element>,
+        port: u32,
+    },
+    /// Mounts a line waypoint on an element waypoint.
+    InsertWaypoint {
+        line: ObjId<Line>,
+        element: ObjId<Element>,
+        waypoint_port: u32,
+        prev_waypoint_element: Option<ObjId<Element>>,
+        next_waypoint_element: Option<ObjId<Element>>,
+    },
+    /// Removes a line waypoint.
+    DeleteWaypoint {
+        line: ObjId<Line>,
+        element: ObjId<Element>,
+    },
+    /// Removes a line.
+    RemoveLine { line: ObjId<Line> },
+    /// Ties two element ports together. Main creates or merges the net and
+    /// allocates its identity.
+    ConnectElement {
+        element1: ObjId<Element>,
+        port1: u32,
+        element2: ObjId<Element>,
+        port2: u32,
+    },
+    /// Detaches a port from its net.
+    Disconnect { element: ObjId<Element>, port: u32 },
+}

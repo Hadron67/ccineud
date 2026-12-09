@@ -10,7 +10,7 @@
 //! [`game::Game::tick`] only calls the members in the fixed order
 //!
 //! ```text
-//! clock → content → chunk_io → workspace → file_io → connections
+//! clock → chunk_io → workspace → file_io → connections
 //! ```
 //!
 //! Each member has one `tick`; no member calls another member's `tick`. See
@@ -20,7 +20,6 @@
 //!
 //! * [`host`] — the platform seam (connections, files, chunk storage, clock);
 //! * [`clock`] — the loop clock and the [`clock::TickInfo`] every member reads;
-//! * [`content`] — the authoritative registry and its reload lifecycle;
 //! * [`connection`] — the session table, handshake, per-client play state,
 //!   intents and the single outbox sending point;
 //! * [`file_io`] — asynchronous document file requests and their completions;
@@ -30,6 +29,7 @@
 //! * [`world`] — the authoritative workspace, the per-document runtime and the
 //!   world-to-core bindings;
 //! * [`sim`] — per-document simulation control, stepping and frames;
+//! * [`tick`] — the per-tick relay between the members;
 //! * [`game`] — the composition root and the fixed tick order.
 //!
 //! The crate is platform independent and deterministic: it never reads the
@@ -40,9 +40,9 @@ pub mod chunk;
 pub mod chunk_io;
 pub mod clock;
 pub mod connection;
-pub mod content;
 pub mod file_io;
 pub mod game;
 pub mod host;
 pub mod sim;
+pub mod tick;
 pub mod world;
