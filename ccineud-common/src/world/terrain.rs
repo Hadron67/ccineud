@@ -1,41 +1,30 @@
-//! Terrain storage and the client-side chunk map.
+//! Terrain metadata, the client-side chunk map and the terrain wire payloads.
 //!
 //! Terrain is the only part of the world that is not mirrored in full: the map is
-//! infinite, so main keeps the authoritative [`ServerChunkMap`], while render
-//! keeps a [`ClientChunkMap`] holding only the chunks around the current map
-//! camera. Electrical objects ([`crate::world::World`]) are mirrored in full and
-//! do not appear here.
+//! infinite, so main keeps the authoritative chunk map in
+//! `ccineud_main::chunk::ServerChunkMap` together with the loading tickets, while
+//! render keeps a [`ClientChunkMap`] holding only the chunks around the current
+//! map camera. Electrical objects ([`crate::world::World`]) are mirrored in full
+//! and do not appear here.
 //!
 //! A chunk of a [`ClientChunkMap`] is either [`Chunk::Clean`] (the cells can be
 //! regenerated from [`TerrainInfo::source`]) or [`Chunk::Dirty`] (the full cell
 //! container was received). Absence from the client map means "not loaded",
 //! never "generated terrain".
 //!
-//! The server map is loaded by chunk around chunk tickets. A ticket is the
-//! radius of one player terrain window; the ticket map is keyed by the center
-//! chunk, so there is at most one ticket per position and moving a ticket means
-//! removing the old position and adding the new one. Every tick the map
-//! recomputes the union of the ticket windows. A chunk entering the union
-//! immediately gets a [`ServerChunkHolder`] without data, and a load request is
-//! queued so the server can start an asynchronous storage read which later
-//! installs the data with [`ServerChunkMap::on_chunk_loaded`]. A chunk leaving
-//! the union loses its holder immediately and its data, when present, is moved
-//! to the pending unload list for the server to persist. The map itself performs
-//! no I/O.
-//!
-//! Terrain messages carry no revisions. A snapshot replaces a client chunk
-//! wholesale and a delta paints changed tiles in order; the stream is ordered and
-//! every message is sent once, so there is nothing to compare or repair. Each
-//! document is independent, so terrain messages are addressed by document id
-//! alone and need no additional view identity.
+//! The server map is owned by main, not by this crate. Common only defines the
+//! data that crosses the wire: a [`TerrainChunkSnapshot`] replaces one loaded
+//! chunk wholesale, and a [`TerrainChunkDelta`] paints changed tiles in order.
+//! Terrain messages carry no revisions; the stream is ordered and every message
+//! is sent once, so there is nothing to compare or repair. Each document is
+//! independent, so terrain messages are addressed by document id alone and need
+//! no additional view identity.
 //!
 //! This module is pure data. It contains no I/O loop and no thread; the message
 //! loop owns the batching.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
-
-use ccineud_util::io::{Error as CodecError, Read, Write};
 
 use crate::registry::tile::{TileRegistry, TileSource, TileStateId};
 
@@ -53,6 +42,30 @@ pub struct TerrainInfo {
     pub source: TileSource,
     /// Edge length of one map tile, in metres.
     pub tile_size_m: f32,
+}
+
+/// One chunk snapshot on the terrain stream.
+///
+/// `Clean` means the receiver may regenerate the chunk from [`TerrainInfo`]; a
+/// `Dirty` container is shipped whole. A snapshot is authoritative and is used
+/// when a chunk enters the client window, never as a periodic resend.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainChunkSnapshot {
+    /// Position in the infinite chunk grid.
+    pub pos: ChunkPos,
+    /// Terrain of the chunk.
+    pub chunk: Chunk,
+}
+
+/// One incremental terrain update of one loaded chunk.
+///
+/// The update is applied in order to the replica's loaded chunk; a delta for an
+/// unloaded chunk is rejected instead of guessed. Several painted cells are
+/// merged into one delta, with the last state of each cell winning.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainChunkDelta {
+    /// Changed cells; positions may repeat only if the sender did not merge them.
+    pub tiles: Vec<(TilePos, TileStateId)>,
 }
 
 /// Structural failure of the authoritative terrain.

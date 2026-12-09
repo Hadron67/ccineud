@@ -1,53 +1,36 @@
-//! Terrain tickets, chunk-storage requests and per-session chunk streaming.
+//! Asynchronous chunk-storage requests of the authoritative terrain.
 //!
 //! Terrain is the only unbounded part of the world, so it is not mirrored as a
-//! whole. Each session declares a square *view* around a center chunk; main
-//! aggregates the views of all sessions into loading tickets on the document's
-//! authoritative [`ccineud_common::world::terrain::ServerChunkMap`], turns the map's load and unload queues into
-//! asynchronous [`Host`] requests, and streams the chunks each
-//! session is allowed to see.
+//! whole and is not kept in memory as a whole either. Each document's
+//! [`ServerChunkMap`](crate::chunk::ServerChunkMap) decides which chunks must be
+//! read or written; this module owns the global request table that turns those
+//! decisions into host requests and matches the completions back.
 //!
-//! ## Tickets
+//! ## Why the table is global
 //!
-//! A session view contributes one ticket at its center chunk with its radius.
-//! When several sessions look at the same center, the largest radius wins, so the
-//! aggregate is a map from center to ticket. The aggregate is compared with the
-//! *applied* ticket table and only the difference is sent to the map:
-//! [`ccineud_common::world::terrain::ServerChunkMap::add_ticket`] and [`ccineud_common::world::terrain::ServerChunkMap::remove_ticket`]. Moving a
-//! view is "remove the old center, add the new one"; resizing is "replace the
-//! ticket at the same center"; switching documents clears the old document's
-//! tickets first. This table exists precisely because the map does not expose its
-//! tickets; a ticket that is added twice is harmless, but a stale one keeps
-//! chunks loaded for nobody.
+//! A completion event carries only a [`ChunkRequestId`], so the table must be able
+//! to find the document, position and store of every outstanding request. Main
+//! therefore keeps one [`ChunkIo`] on [`Game`](crate::game::Game) instead of one
+//! per document. The map submits work through [`ChunkIo::begin_read`] and
+//! [`ChunkIo::begin_write`] from its own tick; the completed data is collected per
+//! document and consumed by the next `ServerChunkMap::tick` through
+//! [`ChunkIo::take_completed`].
 //!
-//! ## Streaming
+//! ## Ordering
 //!
-//! Streaming is per session and decoupled from the map's holder set:
-//!
-//! * a session's *sent* set records the chunks it holds; the target window is
-//!   its view plus one retention ring ([`RETENTION_MARGIN`]);
-//! * a chunk entering the target window whose data is loaded is queued as a
-//!   snapshot; a chunk leaving the ring is unloaded for that session;
-//! * whether the *map* drops a holder is decided by the ticket union alone: one
-//!   session not looking at a chunk does not allow the map to unload it, another
-//!   session may still be looking;
-//! * a delta goes only to sessions whose sent set contains the chunk; a chunk
-//!   whose data has not arrived is never sent as a snapshot and stays pending;
-//! * the number of snapshots sent per flush is bounded, so a camera jump cannot
-//!   consume the whole loop budget; the rest is sent on later ticks.
-//!
-//! Snapshots, deltas and unloads are sent in session order, carry no revision and
-//! are never resent per chunk. A reconnect or a view reset converges through a
-//! fresh whole-window snapshot.
+//! [`ChunkIo::tick`] runs before `ServerWorkspace::tick` in the fixed tick order,
+//! so the terrain tick reads this tick's completions. A completion whose request
+//! was already discarded (document closed) is dropped; nothing in the map keeps a
+//! request id.
 
 use std::collections::BTreeMap;
 
-use ccineud_common::world::chunk::ChunkPos;
+use ccineud_common::world::chunk::{Chunk, ChunkPos};
 use ccineud_common::world::DocId;
 
-use crate::host::{ChunkRequestId, ChunkStoreId};
+use crate::host::{ChunkRequestId, ChunkStoreId, Host, HostEvent};
 
-/// One chunk read request produced by the terrain phase.
+/// One chunk read request produced by the terrain tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkRead {
     /// Document the chunk belongs to.
@@ -58,21 +41,30 @@ pub struct ChunkRead {
     pub store: ChunkStoreId,
 }
 
-/// One chunk write request produced by the terrain phase.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One chunk write request produced by the terrain tick.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChunkWrite {
     /// Document the chunk belongs to.
     pub doc: DocId,
     /// Chunk position.
     pub pos: ChunkPos,
+    /// Store the chunk is written to.
+    pub store: ChunkStoreId,
+    /// Data to persist.
+    pub chunk: Chunk,
 }
 
 /// Request table of the asynchronous chunk-storage operations.
 ///
-/// Chunk I/O goes through the host exactly like file I/O: a position that leaves
-/// the claimed set becomes a write request, a position that enters it becomes a
-/// read request, and the completion is matched back by request id. A completion
-/// for a document or position that has meanwhile left the map is discarded.
+/// Completions are matched by request id and grouped per document. A document
+/// that is removed while requests are in flight is dropped with
+/// [`ChunkIo::discard`], which removes both its pending requests and any
+/// completion that has not been consumed yet.
+///
+/// Invariants:
+/// * every pending request is in exactly one of `reads` or `writes`;
+/// * a `completed` entry belongs to a document that still exists;
+/// * ids are never reused.
 #[derive(Debug, Default)]
 pub struct ChunkIo {
     /// Next request id.
@@ -81,4 +73,72 @@ pub struct ChunkIo {
     reads: BTreeMap<ChunkRequestId, ChunkRead>,
     /// Pending writes by request id.
     writes: BTreeMap<ChunkRequestId, ChunkWrite>,
+    /// Completed reads waiting for the terrain tick, grouped per document.
+    completed: BTreeMap<DocId, Vec<(ChunkPos, Chunk)>>,
+}
+
+impl ChunkIo {
+    /// An empty request table.
+    pub fn new() -> ChunkIo {
+        ChunkIo::default()
+    }
+
+    /// Applies the chunk-storage completion events of the tick.
+    ///
+    /// A read completion stores the data under its document; a write completion
+    /// just drops the request. A completion for an unknown id (discarded document
+    /// or cancelled request) is discarded.
+    pub fn tick(&mut self, events: &[HostEvent]) {
+        let _ = (self, events);
+        todo!("route ChunkRead/ChunkWritten completions to the document queues")
+    }
+
+    /// Submits one host read for a chunk the map wants to load.
+    ///
+    /// Called by `ServerChunkMap::tick` while it drains its load requests. The
+    /// request id is allocated here and is never reused.
+    pub fn begin_read(
+        &mut self,
+        host: &mut dyn Host,
+        doc: DocId,
+        store: &ChunkStoreId,
+        pos: ChunkPos,
+    ) {
+        let _ = (self, host, doc, store, pos);
+        todo!("allocate a read request id and submit it to the host")
+    }
+
+    /// Submits one host write for a chunk the map dropped.
+    ///
+    /// Called by `ServerChunkMap::tick` while it drains its pending unloads. The
+    /// data is moved into the request table until the completion arrives.
+    pub fn begin_write(
+        &mut self,
+        host: &mut dyn Host,
+        doc: DocId,
+        store: &ChunkStoreId,
+        pos: ChunkPos,
+        chunk: Chunk,
+    ) {
+        let _ = (self, host, doc, store, pos, chunk);
+        todo!("allocate a write request id and submit it to the host")
+    }
+
+    /// Takes the loaded chunks of one document, in completion order.
+    ///
+    /// The terrain tick installs them into its holders and streams them to the
+    /// sessions whose view contains them.
+    pub fn take_completed(&mut self, doc: DocId) -> Vec<(ChunkPos, Chunk)> {
+        let _ = (self, doc);
+        todo!("drain the completed reads of one document")
+    }
+
+    /// Forgets every request and completion of one document.
+    ///
+    /// Called by `ServerWorkspace::tick` when the document is removed, so the
+    /// document's chunk store cannot receive work after its map is gone.
+    pub fn discard(&mut self, doc: DocId) {
+        let _ = (self, doc);
+        todo!("drop the pending requests and completed reads of one document")
+    }
 }

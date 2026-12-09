@@ -20,10 +20,10 @@
 //! [`crate::world::Workspace::sync_hash`].
 //!
 //! The per-side extra data of a document ([`crate::world::Document::extra`])
-//! never crosses the wire: main keeps the authoritative
-//! [`crate::world::terrain::ServerChunkMap`] and compiled circuit, render keeps
-//! the [`crate::world::terrain::ClientChunkMap`], and each side rebuilds its own
-//! from the shared part.
+//! never crosses the wire: main keeps the authoritative chunk map
+//! (`ccineud_main::chunk::ServerChunkMap`) and compiled circuit, render keeps the
+//! [`crate::world::terrain::ClientChunkMap`], and each side rebuilds its own from
+//! the shared part.
 //!
 //! Terrain is the exception to full mirroring: render only loads a window of
 //! chunks and asks for it with [`TerrainViewCommand`]. The workspace carries the

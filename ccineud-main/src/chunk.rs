@@ -1,9 +1,28 @@
+//! Authoritative terrain of one document.
+//!
+//! This module owns the server-side chunk map and its loading tickets. The wire
+//! payloads ([`ccineud_common::world::terrain::TerrainChunkSnapshot`],
+//! [`ccineud_common::world::terrain::TerrainChunkDelta`]) and the client-side
+//! [`ccineud_common::world::terrain::ClientChunkMap`] stay in `ccineud-common`.
+//!
+//! [`ServerChunkMap::tick`] is the **single update point** of one document's
+//! terrain. Ticket changes, holder recomputation, chunk I/O submission and
+//! per-view streaming all happen there and nowhere else. It is called by
+//! `ServerDocument::tick`, not by `Game::tick`; the map is not a `Game` member.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ccineud_common::registry::tile::{TileRegistry, TileSource, TileStateId};
+use ccineud_common::world::chunk::{Chunk, ChunkPos, TilePos};
+use ccineud_common::world::terrain::{TerrainError, TerrainInfo};
 use ccineud_common::world::DocId;
+use ccineud_util::io::{Error as CodecError, Read, Write};
 
-use crate::{chunk_io::ChunkIo, connection::ConnectionManager, host::{ChunkStoreId, Host}};
+use crate::chunk_io::ChunkIo;
+use crate::connection::ConnectionManager;
+use crate::host::{ChunkStoreId, Host};
 
-
-/// Loading radius of one terrain window.
+/// Loading ticket of one terrain window.
 ///
 /// The center of the window is the key of the [`ServerChunkMap`] ticket map; the
 /// ticket itself only carries the radius. A radius of zero claims just the center
@@ -90,10 +109,10 @@ impl PartialEq for ChunkHolder {
 
 /// The authoritative terrain of one document on main.
 ///
-/// The map is a window of the infinite terrain: it holds a [`ChunkHolder`]
-/// for every chunk claimed by a ticket, plus the load requests and pending
-/// unloads that the server-side storage implementation consumes. It never reads
-/// or writes storage itself.
+/// The map is a window of the infinite terrain: it holds a [`ChunkHolder`] for
+/// every chunk claimed by a ticket, plus the load requests and pending unloads
+/// that the server-side storage implementation consumes. It never reads or writes
+/// storage itself; [`ServerChunkMap::tick`] hands the requests to [`ChunkIo`].
 ///
 /// Invariants:
 /// * `info.source` is the generator of virgin chunks;
@@ -108,6 +127,8 @@ impl PartialEq for ChunkHolder {
 /// saved and do not participate in equality.
 #[derive(Clone, Debug)]
 pub struct ServerChunkMap {
+    /// Terrain metadata of the owning document.
+    info: TerrainInfo,
     /// Loaded or loading chunks, keyed by chunk coordinate.
     chunks: BTreeMap<ChunkPos, ChunkHolder>,
     /// Terrain loading tickets, structure: { pos: { radius: count }}.
@@ -123,8 +144,9 @@ impl ServerChunkMap {
     ///
     /// `info.tile_size_m` must be positive and finite; main validates the preset
     /// before calling this.
-    pub fn new() -> ServerChunkMap {
+    pub fn new(info: TerrainInfo) -> ServerChunkMap {
         ServerChunkMap {
+            info,
             chunks: BTreeMap::new(),
             tickets: HashMap::new(),
             load_requests: BTreeSet::new(),
@@ -132,40 +154,84 @@ impl ServerChunkMap {
         }
     }
 
-    /// Adds a loading ticket at `pos`, replacing a ticket already there.
+    /// Terrain metadata of the owning document.
+    pub fn info(&self) -> &TerrainInfo {
+        &self.info
+    }
+
+    /// Adds one loading ticket at `pos` and increments its count.
     ///
-    /// Moving or resizing a ticket is `remove_ticket(old)` followed by
-    /// `add_ticket(new, ticket)`. The change takes effect at the next
-    /// [`ServerChunkMap::tick`].
+    /// The ticket map is a **counted** multiset `{ pos: { radius: count } }`:
+    /// adding the same ticket twice leaves a count of two and removing it once
+    /// leaves it in place. Moving or resizing a window is
+    /// [`ServerChunkMap::remove_ticket`] of the old view followed by
+    /// [`ServerChunkMap::add_ticket`] of the new one; a plain `Set` with the same
+    /// center and radius is a no-op because the session's applied view did not
+    /// change. The change takes effect at the next [`ServerChunkMap::tick`].
     pub fn add_ticket(&mut self, pos: ChunkPos, ticket: ChunkTicket) {
-        let _ = (pos, ticket);
-        todo!("insert the ticket into the position-keyed ticket map")
+        let _ = (self, pos, ticket);
+        todo!("increment the ticket count for the position and radius")
     }
 
-    /// Removes the loading ticket at `pos`; returns whether there was one.
-    pub fn remove_ticket(&mut self, pos: ChunkPos, ticket: ChunkTicket) -> bool {
-        let _ = pos;
-        todo!("remove the ticket from the position-keyed ticket map")
-    }
-
-    /// Recomputes the claimed chunk set from the tickets and updates the map.
+    /// Removes one loading ticket at `pos`; returns whether there was one.
     ///
-    /// The claimed set is the union of the square windows of all tickets. A
-    /// claimed chunk without a holder gets an empty holder and a load request; a
-    /// holder outside the claimed set is dropped, its data moved to the pending
-    /// unload list when present. A chunk that is re-claimed before its pending
-    /// unload is taken is restored from that list instead of being read again.
-    /// The walk is ascending in `(x, y)` order and performs no I/O.
-    pub fn tick(&mut self, doc_id: DocId, chunk_store_id: ChunkStoreId, conn: &mut ConnectionManager, io: &mut ChunkIo, host: &mut impl Host) {
-        let _ = self;
-        todo!("diff the ticket union against the loaded chunks")
+    /// The matched `ticket.radius` is the one that is decremented; a radius the
+    /// map does not hold is not silently decremented. When the count reaches zero
+    /// the radius entry is removed, and when the inner map becomes empty the
+    /// position is removed.
+    pub fn remove_ticket(&mut self, pos: ChunkPos, ticket: ChunkTicket) -> bool {
+        let _ = (pos, ticket);
+        todo!("decrement the matching ticket count and prune empty entries")
+    }
+
+    /// Advances the terrain of one document by one tick.
+    ///
+    /// This is the single update point of a document's terrain; the fixed order
+    /// inside is:
+    /// 1. drop the tickets of [`ConnectionManager::removed_views`] for this
+    ///    document, using the **applied** view of each removed session (a
+    ///    `desired` view that was never applied has no ticket);
+    /// 2. walk the ready sessions in client order and compare
+    ///    [`DocPlayState::desired`](crate::connection::DocPlayState::desired) with
+    ///    `applied`:
+    ///    * equal: no ticket change;
+    ///    * `Some`/`None`: add the desired ticket, mark it applied;
+    ///    * different: remove the applied ticket, add the desired one, mark it
+    ///      applied;
+    ///    * `None`/`Some`: remove the applied ticket, send `TerrainViewReset`,
+    ///      clear `applied`;
+    /// 3. recompute the claimed set (the union of the ticket windows) and diff it
+    ///    against the holders: a new chunk gets an empty holder and a load
+    ///    request, a chunk that leaves is moved to `pending_unload`;
+    /// 4. send `TerrainUnloaded` for the chunks that left a non-`Clear` view;
+    /// 5. send a snapshot for every chunk that entered a view and is already
+    ///    loaded;
+    /// 6. apply [`ChunkIo::take_completed`] and send the newly loaded chunks to
+    ///    the sessions whose view contains them;
+    /// 7. send [`ServerChunkMap::take_changes`] to the sessions whose view
+    ///    contains the chunk, after the snapshots of steps 5 and 6;
+    /// 8. submit [`ChunkIo::begin_read`] for the load requests and
+    ///    [`ChunkIo::begin_write`] for the pending unloads.
+    ///
+    /// A session whose outbox is full is closed here; its ticket for this
+    /// document is removed immediately, and its other documents' tickets are
+    /// cleaned by the next `removed_views` pass.
+    pub fn tick(
+        &mut self,
+        doc_id: DocId,
+        store: ChunkStoreId,
+        conn: &mut ConnectionManager,
+        io: &mut ChunkIo,
+        host: &mut dyn Host,
+    ) {
+        let _ = (self, doc_id, store, conn, io, host);
+        todo!("apply view tickets, recompute holders, stream chunks and submit chunk I/O")
     }
 
     /// Drains the chunks the server still has to read from storage.
     ///
-    /// The server answers each position with
-    /// [`ServerChunkMap::on_chunk_loaded`] once its asynchronous read completes;
-    /// a position whose holder disappeared in the meantime is discarded.
+    /// Only [`ServerChunkMap::tick`] calls this; every position becomes one
+    /// [`ChunkIo::begin_read`] request in ascending order.
     fn take_load_requests(&mut self) -> Vec<ChunkPos> {
         let _ = self;
         todo!("drain the load request set in ascending order")
@@ -176,19 +242,20 @@ impl ServerChunkMap {
     /// The chunk must be stored as `Chunk::Clean` when storage has no record of
     /// it. Returns whether the holder still existed; when it does not, the data
     /// belongs to a chunk that left the claimed set while the read was running
-    /// and is discarded.
-    pub fn on_chunk_loaded(&mut self, pos: ChunkPos, chunk: Chunk) -> bool {
+    /// and is discarded. Only [`ServerChunkMap::tick`] calls this, while it
+    /// applies the completed requests of the document.
+    fn on_chunk_loaded(&mut self, pos: ChunkPos, chunk: Chunk) -> bool {
         let _ = (pos, chunk);
         todo!("fill the existing holder and cancel its load request")
     }
 
     /// Drains the chunks the server still has to persist.
     ///
-    /// The list holds the data of holders that left the claimed set; the server
-    /// writes it to storage in ascending order. A position appears at most once:
-    /// a chunk claimed again before its entry is taken is restored to the map
-    /// instead of being drained.
-    pub fn take_pending_unloads(&mut self) -> Vec<(ChunkPos, Chunk)> {
+    /// Only [`ServerChunkMap::tick`] calls this; every position becomes one
+    /// [`ChunkIo::begin_write`] request in ascending order. A position appears at
+    /// most once: a chunk claimed again before its entry is taken is restored to
+    /// the map instead of being drained.
+    fn take_pending_unloads(&mut self) -> Vec<(ChunkPos, Chunk)> {
         let _ = self;
         todo!("drain the pending unload list in ascending order")
     }
@@ -233,8 +300,8 @@ impl ServerChunkMap {
     /// Drains the pending painted cells of every holder, merged per chunk and per
     /// tile.
     ///
-    /// The caller must drain every tick, even when no view is open, so that the
-    /// pending lists never grow without bound.
+    /// The terrain tick must drain every tick, even when no view is open, so that
+    /// the pending lists never grow without bound.
     pub fn take_changes(&mut self) -> BTreeMap<ChunkPos, Vec<(TilePos, TileStateId)>> {
         let _ = self;
         todo!("drain every holder's pending list into a per-chunk vector")

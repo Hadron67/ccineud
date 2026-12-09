@@ -6,8 +6,8 @@
 //! or [`Chunk::Dirty`] (the edited cells). Saving writes only the dirty chunks;
 //! loading regenerates every chunk that is not in the save.
 //!
-//! The authoritative server-side store is
-//! [`crate::world::terrain::ServerChunkMap`], the loaded client-side window is
+//! The authoritative server-side store is `ccineud_main::chunk::ServerChunkMap`,
+//! the loaded client-side window is
 //! [`crate::world::terrain::ClientChunkMap`]; this module only defines the shared
 //! cell container and its addressing.
 //!

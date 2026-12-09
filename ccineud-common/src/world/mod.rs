@@ -12,7 +12,7 @@
 //! only the shared part travels between the two sides.
 //!
 //! Terrain is *not* part of this object graph. The map is infinite, so terrain
-//! is stored separately as [`terrain::ServerChunkMap`] on main and as
+//! is stored separately as `ccineud_main::chunk::ServerChunkMap` on main and as
 //! [`terrain::ClientChunkMap`] on render; only the latter is a per-camera window.
 //! The objects in this module are mirrored in full on both sides, which is why
 //! slot handles remain meaningful in commands, selections and frames.
@@ -259,7 +259,7 @@ impl fmt::Display for WorldError {
 /// The electrical world: registries and the object arenas.
 ///
 /// Terrain is deliberately not part of this type. The infinite map is stored as
-/// [`terrain::ServerChunkMap`] on main and streamed to render as a
+/// `ccineud_main::chunk::ServerChunkMap` on main and streamed to render as a
 /// [`terrain::ClientChunkMap`]; the world here is mirrored in full on both sides,
 /// so slot handles stay valid across commands, selections and frames.
 ///
@@ -397,8 +397,8 @@ impl World {
     /// The walk is non-recursive: every element, net and line is visited once from
     /// the arenas. For each element it also checks that the internal network
     /// slots and nodes line up with the definition and that each external port
-    /// group resolves to one node. Terrain is checked separately by
-    /// [`terrain::ServerChunkMap`].
+    /// group resolves to one node. Terrain is checked separately by main's
+    /// `ServerChunkMap::check_invariants`.
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         let _ = self;
         todo!("walk elements, nets and lines")
@@ -407,8 +407,8 @@ impl World {
     /// Serializes the object arenas.
     ///
     /// This writes only the three arenas in a fixed order; the document file adds
-    /// the content header and the loaded terrain (see
-    /// [`terrain::ServerChunkMap::save`]).
+    /// the content header and the loaded terrain (see main's
+    /// `ServerChunkMap::save`).
     /// Element instances are written whole, including their internal networks
     /// and element-private nodes, so an opened document reproduces the same
     /// internal topology without recomputing it.
@@ -478,7 +478,7 @@ pub enum DocumentStatus {
 /// [`crate::proto::ServerToClient::Welcome`].
 ///
 /// [`SharedDocumentPart::terrain`] is only metadata: the authoritative chunk map
-/// lives in main's [`terrain::ServerChunkMap`] (inside main's document extra),
+/// lives in main's `ServerChunkMap` (inside main's document extra),
 /// and render keeps a [`terrain::ClientChunkMap`] for the active document (its
 /// document extra). The workspace stream therefore never carries chunk cells.
 #[derive(Clone, Debug, PartialEq)]

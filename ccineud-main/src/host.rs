@@ -97,11 +97,14 @@ impl core::fmt::Display for HostError {
 
 /// One completion or notification delivered to the main loop.
 ///
-/// The loop receives a batch of events per iteration and fixes their processing
-/// order by variant and then by arrival: connections, messages, clock, file
-/// completions, chunk completions. No event carries a wall-clock timestamp
-/// except [`HostEvent::Clock`], because deterministic replay requires the
-/// simulation clock to be an input.
+/// The events of one batch are consumed by different members, in the fixed tick
+/// order: [`HostEvent::Clock`] by `Clock`, [`HostEvent::ChunkRead`] and
+/// [`HostEvent::ChunkWritten`] by `ChunkIo`, [`HostEvent::FileRead`] and
+/// [`HostEvent::FileWritten`] by `FileIo`, and [`HostEvent::Connected`],
+/// [`HostEvent::Disconnected`] and [`HostEvent::Message`] by
+/// `ConnectionManager`. Within one batch, a member applies its events in arrival
+/// order. No event carries a wall-clock timestamp except [`HostEvent::Clock`],
+/// because deterministic replay requires the simulation clock to be an input.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     /// A new connection is open; a session is created for it.

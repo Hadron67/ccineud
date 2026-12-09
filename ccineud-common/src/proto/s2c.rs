@@ -34,37 +34,13 @@
 
 use crate::proto::c2s::SimScheme;
 use crate::registry::ContentHash;
-use crate::registry::tile::TileStateId;
-use crate::world::chunk::{Chunk, ChunkPos, TilePos};
+use crate::world::chunk::ChunkPos;
 use crate::world::sync::WorkspaceDeltaUpdate;
+use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot};
 use crate::world::{DocId, Element, Line, Net, SharedWorkspace};
 
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode};
-
-/// One chunk snapshot: the authoritative cell data of one chunk.
-///
-/// `Clean` means the receiver may regenerate the chunk from [`TerrainInfo`]; a
-/// `Dirty` container is shipped whole. Snapshots are used when a chunk enters the
-/// client window, never as a periodic resend.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TerrainChunkSnapshot {
-    /// Position in the infinite chunk grid.
-    pub pos: ChunkPos,
-    /// Terrain of the chunk.
-    pub chunk: Chunk,
-}
-
-/// One incremental terrain update of one loaded chunk.
-///
-/// The update is applied in order to the replica's loaded chunk; a delta for an
-/// unloaded chunk is rejected instead of guessed. Several painted cells are
-/// merged into one delta, with the last state of each cell winning.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TerrainChunkDelta {
-    /// Changed cells; positions may repeat only if the sender did not merge them.
-    pub tiles: Vec<(TilePos, TileStateId)>,
-}
 
 /// Messages main sends to render.
 #[derive(Clone, Debug, PartialEq)]
