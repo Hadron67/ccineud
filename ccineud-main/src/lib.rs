@@ -24,13 +24,11 @@
 //! clock, the file system or a thread directly, and the same initial state plus
 //! the same event sequence produces the same output.
 
-pub mod assemble;
-pub mod document;
-pub mod edit;
+pub mod file_io;
 pub mod game;
 pub mod host;
 pub mod connection;
 pub mod sim;
-pub mod sync;
-pub mod terrain;
+pub mod chunk_io;
 pub mod world;
+pub mod chunk;

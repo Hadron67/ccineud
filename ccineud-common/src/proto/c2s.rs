@@ -33,13 +33,13 @@
 //! chunk updates for the same document. Every document is independent, so
 //! terrain messages are addressed by [`DocId`] alone.
 
+use ccineud_util::io::{Decode, Encode};
+
 use crate::registry::tile::{MapPreset, TileStateId};
 use crate::registry::{ContentHash, RegistryKey};
 use crate::world::chunk::{ChunkPos, TilePos};
 use crate::world::sync::WorkspaceDeltaUpdate;
 use crate::world::DocId;
-
-use super::ObjectRef;
 
 /// Messages render sends to main.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,13 +63,6 @@ pub enum ClientToServer {
         doc: DocId,
         /// The command.
         command: SimCommand,
-    },
-    /// The selection changed; main mirrors it for saves and UI state.
-    Selection {
-        /// Target document.
-        doc: DocId,
-        /// New selection.
-        selection: Selection,
     },
     /// Saves the document; `path` overrides the document's current path.
     Save {
@@ -140,6 +133,18 @@ pub enum ClientToServer {
         /// Target document.
         doc: DocId,
     },
+}
+
+impl Decode for ClientToServer {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(source: &mut R) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        todo!()
+    }
+}
+
+impl Encode for ClientToServer {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(&self, sink: &mut W) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        todo!()
+    }
 }
 
 /// One tile overwrite of a document's terrain.
@@ -241,17 +246,4 @@ pub enum SimScheme {
     Trapezoidal,
     /// Implicit Euler.
     ImplicitEuler,
-}
-
-/// The current selection.
-///
-/// Render owns selection; main mirrors it so that saves and UI state see the same
-/// focus. `primary` is the object a property panel edits when several are
-/// selected.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Selection {
-    /// Focused object.
-    pub primary: Option<ObjectRef>,
-    /// All selected objects, including the primary.
-    pub objects: Vec<ObjectRef>,
 }

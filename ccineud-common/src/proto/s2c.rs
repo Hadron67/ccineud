@@ -33,15 +33,38 @@
 //! no revisions and are never resent per chunk.
 
 use crate::proto::c2s::SimScheme;
-use crate::registry::{ContentHash, Registries};
-use crate::world::chunk::ChunkPos;
+use crate::registry::ContentHash;
+use crate::registry::tile::TileStateId;
+use crate::world::chunk::{Chunk, ChunkPos, TilePos};
 use crate::world::sync::WorkspaceDeltaUpdate;
-use crate::world::terrain::{TerrainChunkDelta, TerrainChunkSnapshot};
 use crate::world::{DocId, Element, Line, Net, SharedWorkspace};
 
 use ccineud_util::id::Id;
+use ccineud_util::io::{Decode, Encode};
 
-use super::ObjectRef;
+/// One chunk snapshot: the authoritative cell data of one chunk.
+///
+/// `Clean` means the receiver may regenerate the chunk from [`TerrainInfo`]; a
+/// `Dirty` container is shipped whole. Snapshots are used when a chunk enters the
+/// client window, never as a periodic resend.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainChunkSnapshot {
+    /// Position in the infinite chunk grid.
+    pub pos: ChunkPos,
+    /// Terrain of the chunk.
+    pub chunk: Chunk,
+}
+
+/// One incremental terrain update of one loaded chunk.
+///
+/// The update is applied in order to the replica's loaded chunk; a delta for an
+/// unloaded chunk is rejected instead of guessed. Several painted cells are
+/// merged into one delta, with the last state of each cell winning.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainChunkDelta {
+    /// Changed cells; positions may repeat only if the sender did not merge them.
+    pub tiles: Vec<(TilePos, TileStateId)>,
+}
 
 /// Messages main sends to render.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,8 +74,6 @@ pub enum ServerToClient {
     Welcome {
         /// Protocol version of main.
         protocol: u16,
-        /// The complete content registry of the session.
-        registries: Box<Registries>,
     },
     /// The complete shared workspace: every document's [`crate::world::SharedDocumentPart`]
     /// with the exact slab layout of main, including vacant slots.
@@ -183,6 +204,18 @@ pub enum ServerToClient {
     },
 }
 
+impl Encode for ServerToClient {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(&self, sink: &mut W) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        todo!()
+    }
+}
+
+impl Decode for ServerToClient {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(source: &mut R) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        todo!()
+    }
+}
+
 /// One simulation frame of one document.
 ///
 /// Frames are transient and not part of the shared workspace, so this type
@@ -270,8 +303,6 @@ pub struct DiagnosticWire {
     pub code: u16,
     /// Localized message.
     pub message: Box<str>,
-    /// Object the diagnostic points at, for clicking through to it.
-    pub target: Option<ObjectRef>,
     /// Simulation time at which it was produced.
     pub time: f64,
 }

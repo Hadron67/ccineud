@@ -147,8 +147,6 @@ pub enum WorkspaceDeltaUpdate {
         /// New phase.
         status: DocumentStatus,
     },
-    /// The active document changed; `None` means the start page.
-    OpenedDocument(Option<DocId>),
     /// One incremental change inside one document's world.
     World {
         /// The document that owns the world.

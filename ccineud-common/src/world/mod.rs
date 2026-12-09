@@ -553,8 +553,10 @@ impl DocId {
     }
 }
 
-/// The workspace shared by main and render: the open documents and the active
-/// one.
+/// The workspace shared by main and render: the open documents. The workspace
+/// itself does not have the concept of active doc. Active doc only matters on
+/// the client side, where each doc is a tab in a multi-tab window, only the
+/// active doc is rendered.
 ///
 /// The workspace is generic over `E`, the per-document extra data each side
 /// keeps privately (see [`Document`]). Only [`Document::shared`] is mirrored:
@@ -573,9 +575,6 @@ impl DocId {
 /// documents, object arenas and terrain metadata, never chunk cells.
 ///
 /// Invariants:
-/// * `opened_doc` is either vacant or addresses an occupied document;
-/// * a document's world is built against the session's registry, so all
-///   documents share one schema and content hash;
 /// * `docs` has the same slot layout on both sides and every document's
 ///   `shared` part is equal on both sides; `extra` is not compared;
 /// * every live document has a matching authoritative terrain on main and may
@@ -584,8 +583,6 @@ impl DocId {
 pub struct Workspace<E> {
     /// Open documents in tab order.
     pub docs: Slab<Document<E>>,
-    /// Active document, if any.
-    pub opened_doc: Option<DocId>,
 }
 
 /// The wire form of a whole [`Workspace`]: every document's

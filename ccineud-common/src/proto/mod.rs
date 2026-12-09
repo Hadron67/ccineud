@@ -49,17 +49,15 @@
 //!   version;
 //! * a message larger than [`MAX_MESSAGE_BYTES`] is rejected before allocation.
 
-use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 use crate::proto::c2s::ClientToServer;
 use crate::proto::s2c::ServerToClient;
-use crate::registry::element::ElementPort;
 use crate::registry::ContentHash;
-use crate::world::{Element, Line};
 
 pub mod c2s;
 pub mod s2c;
+pub mod buffer;
 
 /// Magic bytes at the start of every frame.
 pub const MAGIC: [u8; 4] = *b"CCND";
@@ -79,88 +77,6 @@ pub struct SchemaTag {
     pub schema: u16,
     /// Content hash.
     pub content: ContentHash,
-}
-
-/// Reference to one workspace object in a message.
-///
-/// The variants carry the slot handle of the shared workspace. A reference is
-/// meaningful only against the workspace revision the peer holds: when the two
-/// replicas diverge, the same handle may silently address another object. That
-/// is why a whole workspace is resent after a detected gap and why replicas are
-/// compared with [`crate::world::Workspace::sync_hash`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ObjectRef {
-    /// Element instance.
-    Element(Id<Element>),
-    /// Line instance.
-    Line(Id<Line>),
-}
-
-/// Reference to one external port of one element.
-///
-/// Terminals are addressed by external port index because that is the identity
-/// content assigns, never by the simulation's internal numbering.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TerminalRef {
-    /// Slot of the element.
-    pub element: Id<Element>,
-    /// External port index.
-    pub port: ElementPort,
-}
-
-/// Reference to one waypoint slot of one element.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct WaypointRef {
-    /// Slot of the element.
-    pub element: Id<Element>,
-    /// Waypoint index on that element.
-    pub waypoint: u32,
-}
-
-/// Direction of one message.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Direction {
-    /// Render to main.
-    ToMain,
-    /// Main to render.
-    ToRender,
-}
-
-/// One message in either direction.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Message {
-    /// Render to main.
-    Render(ClientToServer),
-    /// Main to render.
-    Main(ServerToClient),
-}
-
-impl Message {
-    /// Direction of the message, i.e. which side is allowed to decode it.
-    pub fn direction(&self) -> Direction {
-        match self {
-            Message::Render(_) => Direction::ToMain,
-            Message::Main(_) => Direction::ToRender,
-        }
-    }
-}
-
-/// Encodes one message with its magic, protocol version and direction tag.
-impl Encode for Message {
-    /// Writes the envelope and then the body of the variant.
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = sink;
-        todo!("write MAGIC, PROTOCOL_VERSION, direction tag and the variant body")
-    }
-}
-
-/// Decodes one message, rejecting a foreign envelope and unknown tags.
-impl Decode for Message {
-    /// Reads the envelope and then the body of the direction's variant.
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the envelope, then dispatch on the direction and variant tag")
-    }
 }
 
 /// Encodes the save header: the schema/content pair.

@@ -40,18 +40,21 @@
 
 use std::collections::BTreeMap;
 
-use ccineud_common::world::sync::WorkspaceHash;
+use ccineud_common::world::sync::{WorkspaceDeltaUpdate, WorkspaceHash, WorldDeltaUpdate};
 use ccineud_common::world::terrain::ServerChunkMap;
 use ccineud_common::world::{
-    DocId, Document, Element, Line, Net, SharedDocumentPart, SharedWorkspace, Workspace,
+    DocId, Document, Element, Line, Net, SharedDocumentPart, SharedWorkspace, Workspace, World,
 };
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
+use ccineud_util::io::{Decode, Encode};
 use ccineud_util::slab::Slab;
 
+use crate::game::TickInfo;
 use crate::host::ChunkStoreId;
 use crate::sim::SimState;
+use crate::chunk_io::ChunkIo;
 
 /// Handle of one line group.
 ///
@@ -156,20 +159,52 @@ pub struct CircuitBindings {
 ///   independently of it, and a failed rebuild leaves the previous runtime
 ///   intact.
 #[derive(Debug)]
-pub struct DocumentRuntime {
+pub struct ServerDocument {
     /// Authoritative terrain of the document.
-    pub terrain: ServerChunkMap,
+    terrain: ServerChunkMap,
     /// Compiled simulation circuit.
-    pub circuit: Circuit,
+    circuit: Circuit,
     /// Bindings between the circuit and the world electrical elements.
-    pub bindings: CircuitBindings,
+    bindings: CircuitBindings,
     /// Run state, diagnostics and frame scratch of the document.
-    pub sim: SimState,
+    sim: SimState,
     /// Key of the document's chunk store on the host.
-    pub store: ChunkStoreId,
+    store: ChunkStoreId,
+    /// Pending updates to be sent to clients
+    pending_updates: Vec<WorldDeltaUpdate>,
+    /// Chunk io
+    chunk_io: ChunkIo,
 }
 
-impl DocumentRuntime {
+pub struct DocumentStorage {
+    pub world: World,
+    pub circuit: Circuit,
+    pub bindings: CircuitBindings,
+}
+
+impl DocumentStorage {
+    pub fn from_doc(doc: Document<ServerDocument>) -> Self {
+        Self {
+            world: doc.shared.world,
+            circuit: doc.extra.circuit,
+            bindings: doc.extra.bindings,
+        }
+    }
+}
+
+impl Encode for DocumentStorage {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(&self, sink: &mut W) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        todo!()
+    }
+}
+
+impl Decode for DocumentStorage {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(source: &mut R) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        todo!()
+    }
+}
+
+impl ServerDocument {
     /// Builds the runtime of a freshly inserted document.
     ///
     /// The terrain starts empty (no ticket, no chunk), the circuit is compiled
@@ -179,7 +214,7 @@ impl DocumentRuntime {
     pub fn new(
         shared: &SharedDocumentPart,
         store: ChunkStoreId,
-    ) -> Result<DocumentRuntime, WorkspaceError> {
+    ) -> Result<ServerDocument, WorkspaceError> {
         let _ = (shared, store);
         todo!("build the authoritative terrain, circuit and bindings of the document")
     }
@@ -192,6 +227,24 @@ impl DocumentRuntime {
     pub fn check_invariants(&self, shared: &SharedDocumentPart) -> Result<(), WorkspaceError> {
         let _ = (self, shared);
         todo!("compare terrain metadata, circuit shape and binding coverage")
+    }
+
+    /// Handle a update command
+    ///
+    /// This is the **only way** to update the document, so that every updates to
+    /// the document can be intercepted and recorded in [`ServerDocument::pending_updates`],
+    /// and to be sent to clients later.
+    ///
+    /// When updating world, update [`ServerDocument::circuit`] accordingly.
+    pub fn handle_update(doc: &mut Document<Self>, delta: WorldDeltaUpdate) -> Result<(), WorkspaceError> {
+        doc.extra.pending_updates.push(delta);
+        todo!()
+    }
+
+    /// Run tick
+    pub fn tick(doc: &mut Document<Self>, info: TickInfo) -> Result<(), WorkspaceError> {
+        doc.extra.circuit.step();
+        todo!()
     }
 }
 
@@ -243,7 +296,7 @@ impl core::fmt::Display for WorkspaceError {
 #[derive(Debug)]
 pub struct ServerWorkspace {
     /// The mirrored workspace plus main's per-document runtime.
-    ws: Workspace<DocumentRuntime>,
+    ws: Workspace<ServerDocument>,
 }
 
 impl Default for ServerWorkspace {
@@ -259,132 +312,8 @@ impl ServerWorkspace {
         ServerWorkspace {
             ws: Workspace {
                 docs: Slab::new(),
-                opened_doc: None,
             },
         }
-    }
-
-    /// The underlying workspace, including the main-private runtime.
-    pub fn workspace(&self) -> &Workspace<DocumentRuntime> {
-        &self.ws
-    }
-
-    /// One document, shared part and runtime, or `None` when the slot is vacant.
-    pub fn document(&self, doc: DocId) -> Option<&Document<DocumentRuntime>> {
-        self.ws.docs.get(doc.index())
-    }
-
-    /// Mutable access to one document; `None` when the slot is vacant.
-    pub fn document_mut(&mut self, doc: DocId) -> Option<&mut Document<DocumentRuntime>> {
-        self.ws.docs.get_mut(doc.index())
-    }
-
-    /// The shared part of one document, or `None` when the slot is vacant.
-    pub fn shared(&self, doc: DocId) -> Option<&SharedDocumentPart> {
-        self.document(doc).map(|document| &document.shared)
-    }
-
-    /// The main-private runtime of one document, or `None` when vacant.
-    pub fn runtime(&self, doc: DocId) -> Option<&DocumentRuntime> {
-        self.document(doc).map(|document| &document.extra)
-    }
-
-    /// Mutable access to the main-private runtime of one document.
-    pub fn runtime_mut(&mut self, doc: DocId) -> Option<&mut DocumentRuntime> {
-        self.document_mut(doc).map(|document| &mut document.extra)
-    }
-
-    /// Iterates over occupied documents in ascending slot order.
-    ///
-    /// The order is part of the determinism contract: the main loop walks
-    /// documents this way, so a replay produces the same operations.
-    pub fn iter(&self) -> impl Iterator<Item = (DocId, &Document<DocumentRuntime>)> + '_ {
-        self.ws
-            .docs
-            .iter()
-            .map(|(index, document)| (DocId::new(index), document))
-    }
-
-    /// Iterates mutably over occupied documents in ascending slot order.
-    pub fn iter_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (DocId, &mut Document<DocumentRuntime>)> + '_ {
-        self.ws
-            .docs
-            .iter_mut()
-            .map(|(index, document)| (DocId::new(index), document))
-    }
-
-    /// Whether no document is open.
-    ///
-    /// Content may only be reloaded and replaced while this is true: every
-    /// document is bound to the schema and content hash it was opened with.
-    pub fn is_empty(&self) -> bool {
-        self.ws.docs.is_empty()
-    }
-
-    /// The active document, if any.
-    pub fn opened_doc(&self) -> Option<DocId> {
-        self.ws.opened_doc
-    }
-
-    /// Inserts a document into the first free slot.
-    ///
-    /// The shared part and the runtime must describe the same document (same
-    /// terrain metadata, circuit compiled from the same world). The slot becomes
-    /// visible to every session at once; broadcasting the insertion is the sync
-    /// module's job.
-    pub fn insert_new(
-        &mut self,
-        shared: SharedDocumentPart,
-        runtime: DocumentRuntime,
-    ) -> Result<DocId, WorkspaceError> {
-        let _ = (shared, runtime);
-        todo!("insert the document pair into the first free slot")
-    }
-
-    /// Inserts a document into a specific slot, as named by a replicated
-    /// update.
-    ///
-    /// Used when a saved document is opened: both replicas must land in the same
-    /// slot, so the slot is fixed by the insertion update rather than chosen by
-    /// the slab's free list. An occupied slot is rejected, never replaced.
-    pub fn insert_at(
-        &mut self,
-        doc: DocId,
-        shared: SharedDocumentPart,
-        runtime: DocumentRuntime,
-    ) -> Result<(), WorkspaceError> {
-        let _ = (doc, shared, runtime);
-        todo!("insert the document pair at the named slot")
-    }
-
-    /// Removes one document and returns it.
-    ///
-    /// The caller has already stopped its simulation, dropped the terrain views
-    /// and cancelled the file requests of the document. If the removed document
-    /// was the active one, the active slot becomes empty.
-    pub fn remove(&mut self, doc: DocId) -> Result<Document<DocumentRuntime>, WorkspaceError> {
-        let _ = doc;
-        todo!("remove the document and clear the active slot if needed")
-    }
-
-    /// Sets the active document; `None` goes back to the start page.
-    ///
-    /// This is a shared focus, not a per-session tab: the change is broadcast to
-    /// every session. A vacant slot is rejected.
-    pub fn activate(&mut self, doc: Option<DocId>) -> Result<(), WorkspaceError> {
-        let _ = doc;
-        todo!("validate the slot and update the active document")
-    }
-
-    /// Projects the workspace onto its shared parts for the wire.
-    ///
-    /// The per-side runtime is dropped; every document keeps its own arena
-    /// layout, including vacant slots, so the receiver preserves all handles.
-    pub fn shared_workspace(&self) -> SharedWorkspace {
-        let _ = self;
-        todo!("clone every shared part and erase the runtime")
     }
 
     /// Fingerprint of the shared part, for tests and debug builds.
@@ -395,13 +324,18 @@ impl ServerWorkspace {
         todo!("fingerprint every shared document part")
     }
 
-    /// Checks the workspace-wide invariants.
+    /// Handle updates
     ///
-    /// Besides the per-document runtime check, it verifies that the active slot
-    /// is occupied and that every occupied slot pairs a shared part with a
-    /// runtime. The walk is non-recursive over the document slab.
-    pub fn check_invariants(&self) -> Result<(), WorkspaceError> {
-        let _ = self;
-        todo!("walk the document slots and check the runtime of every one")
+    /// This is the **only way** to update workspace
+    pub fn handle_update(&mut self, delta: WorkspaceDeltaUpdate) -> Result<(), WorkspaceError> {
+        _ = delta;
+        todo!()
+    }
+
+    pub fn tick(&mut self, info: TickInfo) -> Result<(), WorkspaceError> {
+        for (_, doc) in self.ws.docs.iter_mut() {
+            ServerDocument::tick(doc, info)?;
+        }
+        Ok(())
     }
 }

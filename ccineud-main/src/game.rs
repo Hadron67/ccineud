@@ -47,19 +47,19 @@
 //! read becomes a diagnostic and a retry decision. The loop never blocks and
 //! never busy-waits on the host.
 
-use ccineud_common::proto::s2c::{DiagnosticWire, ServerToClient};
+use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::SchemaTag;
 use ccineud_common::registry::{ContentHash, ContentIssue, Registries};
 use ccineud_common::world::DocId;
 
-use crate::document::DocumentManager;
-use crate::edit::EditSystem;
 use crate::host::{Host, HostEvent};
-use crate::connection::{ConnectionManager, SessionIntent};
-use crate::sim::SimSystem;
-use crate::sync::SyncSystem;
-use crate::terrain::TerrainSystem;
-use crate::world::{ServerWorkspace, WorkspaceError};
+use crate::connection::{ConnectionManager};
+use crate::world::ServerWorkspace;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TickInfo {
+    pub ticks: u64,
+}
 
 /// Source of the immutable content registry.
 ///
@@ -105,34 +105,6 @@ impl core::fmt::Display for StartupError {
     }
 }
 
-/// Bounds of one loop iteration.
-///
-/// The budget keeps one client or one large document from starving the rest of
-/// the work. Work that does not fit is left for the next call; the loop never
-/// spins to catch up.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct LoopBudget {
-    /// Maximum host events processed per call.
-    pub max_events: usize,
-    /// Maximum message bytes decoded per call.
-    pub max_message_bytes: usize,
-    /// Maximum documents advanced per simulation phase.
-    pub max_documents: usize,
-    /// Maximum snapshots streamed per session per call.
-    pub max_snapshots_per_session: usize,
-}
-
-impl Default for LoopBudget {
-    fn default() -> LoopBudget {
-        LoopBudget {
-            max_events: 256,
-            max_message_bytes: 8 * 1024 * 1024,
-            max_documents: 64,
-            max_snapshots_per_session: crate::terrain::SNAPSHOTS_PER_FLUSH,
-        }
-    }
-}
-
 /// Main-side composition root.
 ///
 /// The authoritative workspace is [`Workspace`](ccineud_common::world::Workspace)
@@ -155,45 +127,26 @@ impl Default for LoopBudget {
 /// * the content registry is the same for every document in the workspace;
 /// * the game never holds a pending request that a cancelled operation cannot
 ///   recognize.
-pub struct Game<'a> {
+pub struct Game<R> {
     /// Registry source for new documents and content reloads.
-    registry_source: &'a dyn RegistryProvider,
+    registry_source: R,
     /// Schema and content hash of `registries`, checked in the handshake.
     content: SchemaTag,
     /// Authoritative workspace mirrored to render; `DocumentRuntime` is main's
     /// per-document extra data.
     workspace: ServerWorkspace,
     /// Connection table and per-client state.
-    server: ConnectionManager,
-    /// Document lifecycle and asynchronous file requests.
-    documents: DocumentManager,
-    /// Edit validation, application and undo history.
-    edits: EditSystem,
-    /// Terrain tickets, chunk storage requests and streaming.
-    terrain: TerrainSystem,
-    /// Simulation control, stepping, diagnostics and frames.
-    sim: SimSystem,
-    /// Authoritative delta queue and resend requests.
-    sync: SyncSystem,
-    /// Per-iteration work bounds.
-    budget: LoopBudget,
-    /// Wall-clock value of the last clock event, used to derive the loop delta.
-    last_clock_millis: Option<u64>,
-    /// Encoded messages received in the event phase, decoded by the session
-    /// phase so that protocol dispatch stays out of event collection.
-    inbox: Vec<(crate::host::ConnectionId, Box<[u8]>)>,
-    /// Session-level diagnostics that do not belong to a document.
-    session_diagnostics: Vec<DiagnosticWire>,
+    connections: ConnectionManager,
 }
 
-impl<'a> Game<'a> {
+impl<R> Game<R> {
     /// Builds the game from a registry source.
     ///
     /// The registry is validated and its content hash checked once; a rejected
     /// registry is the only startup failure. The workspace starts empty, the
     /// server table has no connections and the loop clock is unset until the
     /// first clock event.
-    pub fn new(registry_source: &'a dyn RegistryProvider) -> Result<Game<'a>, StartupError> {
+    pub fn new(registry_source: R) -> Result<Game<R>, StartupError> {
         let _ = registry_source;
         todo!("validate the registry and build the empty subsystem set")
     }
@@ -206,24 +159,6 @@ impl<'a> Game<'a> {
     /// and work that does not fit the budget is deferred to the next call.
     pub fn main_loop<H: Host>(&mut self, host: &mut H, events: &[HostEvent]) {
         let _ = (host, events);
-    }
-
-    /// Replaces the content registry while the workspace is empty.
-    ///
-    /// Connected sessions are told to handshake again. The call is rejected when
-    /// any document is open, because every document is bound to the content it
-    /// was opened with; no session is disconnected by a rejection.
-    pub fn reload_content(&mut self) -> Result<(), StartupError> {
-        let _ = self;
-        todo!("rebuild from the provider, validate and notify the sessions")
-    }
-
-    /// Checks the workspace-wide invariants.
-    ///
-    /// A diagnostic entry point for debug builds and integration tests; the loop
-    /// itself assumes the invariants hold and does not pay for the walk.
-    pub fn check_invariants(&self) -> Result<(), WorkspaceError> {
-        self.workspace.check_invariants()
     }
 
     /// Handles one completed file read.
@@ -257,25 +192,6 @@ impl<'a> Game<'a> {
         todo!("dispatch the file write completion to the document manager")
     }
 
-    /// Records one received frame for the session phase.
-    ///
-    /// The session phase is split from the document phase on purpose: protocol
-    /// dispatch cannot mutate the workspace, so a malformed message is rejected
-    /// before anything is applied.
-    fn on_message(&mut self, connection: crate::host::ConnectionId, frame: Box<[u8]>) {
-        self.inbox.push((connection, frame));
-    }
-
-    /// Applies one session intent in the document phase.
-    ///
-    /// Intents are applied in the order they were produced, which is the arrival
-    /// order of the messages that produced them. An intent that fails yields a
-    /// diagnostic for its session and leaves every other change untouched.
-    fn apply_intent(&mut self, intent: SessionIntent) {
-        let _ = intent;
-        todo!("route a session intent to documents, edits, terrain or simulation")
-    }
-
     /// Handles a connection that the host accepted.
     fn on_connect(&mut self, connection: crate::host::ConnectionId) {
         let _ = connection;
@@ -298,46 +214,6 @@ impl<'a> Game<'a> {
         todo!("convert the host clock event into a clamped loop delta")
     }
 
-    /// Runs the session phase over the collected intents.
-    ///
-    /// This phase never mutates the workspace; it only translates messages and
-    /// queues protocol-level responses (welcome, workspace, pong, fatal).
-    fn session_phase(&mut self, intents: &mut Vec<SessionIntent>) {
-        let _ = (self, intents);
-        todo!("decode the inbox and collect intents")
-    }
-
-    /// Runs the document phase.
-    ///
-    /// Applies intents, performs the asynchronous file completions and updates
-    /// runtimes. The loop visits intents in order; documents are only touched
-    /// through [`ServerWorkspace`] so the runtime invariants stay in one place.
-    fn document_phase(&mut self, host: &mut impl Host, intents: Vec<SessionIntent>) {
-        let _ = (self, host, intents);
-        todo!("apply intents and document work")
-    }
-
-    /// Runs the terrain phase.
-    ///
-    /// First recomputes the tickets from the session views, then ticks the maps,
-    /// then submits the storage requests and finally streams the ready chunks.
-    /// The drain happens even with no view open so pending lists cannot grow
-    /// without bound.
-    fn terrain_phase(&mut self, host: &mut impl Host) {
-        let _ = (self, host);
-        todo!("apply views, tick maps, submit requests and stream chunks")
-    }
-
-    /// Runs the simulation phase.
-    ///
-    /// Advances running documents within [`crate::sim::SimBudget`], collects diagnostics and
-    /// frames, and updates the shared document status. Frames of documents no
-    /// session is looking at are discarded instead of queued.
-    fn simulation_phase(&mut self, wall_dt_ms: f64) {
-        let _ = (self, wall_dt_ms);
-        todo!("advance running documents and enqueue frames")
-    }
-
     /// Runs the sync phase.
     ///
     /// Broadcasts the accumulated authoritative deltas and serves whole-workspace
@@ -356,16 +232,6 @@ impl<'a> Game<'a> {
     fn flush_phase(&mut self, host: &mut impl Host) {
         let _ = (self, host);
         todo!("encode outboxes and submit host requests")
-    }
-
-    /// Queues one message for a session, closing it on backlog overflow.
-    ///
-    /// This is the single place that decides what happens when a session cannot
-    /// keep up: order and completeness win over liveness, so the session is
-    /// disconnected. The workspace is not affected.
-    fn send(&mut self, client: crate::connection::ClientId, message: ServerToClient) {
-        let _ = (self, client, message);
-        todo!("enqueue the message or disconnect the slow session")
     }
 
     /// Collects the documents some session is currently looking at.
