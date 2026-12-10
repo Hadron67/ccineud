@@ -260,17 +260,34 @@ pub struct Frame {
 
 /// One addressed group of frame values.
 ///
-/// The value layout of an object is defined by its content definition, so the
-/// receiver interprets `values` against the definition in the document's own
-/// content registry, which arrived with the document, not in a handshake.
+/// For an element or a line, the value layout is the definition's
+/// [`crate::registry::output::OutputDef`] list, in declaration order; the
+/// receiver interprets `values` against the document's own content registry,
+/// which arrived with the document, not in a handshake. A net has no content
+/// definition: its values are in [`NetOutput`] order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameColumn {
     /// Object the values belong to.
     pub target: FrameTarget,
-    /// Values, in the definition's declared output order.
+    /// Values, in the definition's declared output order (or [`NetOutput`] order
+    /// for a net).
     pub values: Vec<f64>,
     /// Severity used by the UI for tinting this object.
     pub severity: Severity,
+}
+
+/// Fixed value layout of a [`FrameTarget::Net`] column.
+///
+/// Nets are world objects, not content definitions, so their column order is
+/// fixed here instead of being declared by a registry entry.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NetOutput {
+    /// Net voltage.
+    Voltage,
+    /// Net frequency.
+    Frequency,
+    /// Net voltage angle.
+    Angle,
 }
 
 /// Object a [`FrameColumn`] addresses.

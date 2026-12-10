@@ -26,6 +26,7 @@ use std::marker::PhantomData;
 pub mod element;
 pub mod line;
 pub mod model;
+pub mod output;
 pub mod param;
 pub mod symbol;
 pub mod tag;
@@ -43,6 +44,8 @@ use tile::{MapPreset, TileRegistry};
 /// definition changes in a way that makes old saves or message payloads
 /// unreadable; a registry whose schema differs is rejected while decoding
 /// instead of being reinterpreted.
+///
+/// Pre-alpha: do not bump this until first stable release.
 pub const SCHEMA_VERSION: u16 = 1;
 
 /// A localization entry.
@@ -521,9 +524,10 @@ impl Registries {
     /// Cross-table validation: every referenced key must exist, every element
     /// must expose one symbol anchor and one model external port per port, every
     /// `waypoint_count` must match the model's waypoint anchors, every tile must
-    /// have at least one state, and every terrain preset must have a positive,
+    /// have at least one state, every terrain preset must have a positive,
     /// finite `tile_size_m` and non-overlapping regions whose sources reference
-    /// states of the tile table.
+    /// states of the tile table, and every expression must validate locally and
+    /// resolve its formal arguments against the owning definition.
     ///
     /// Returns every issue found (not just the first) so that a content author
     /// sees the whole list at once.
@@ -567,8 +571,9 @@ pub enum ContentIssueCode {
     /// An element's external ports cannot be matched to its symbol or model
     /// anchors.
     PortMismatch,
-    /// An expression names a parameter or state the definition does not declare.
-    UnboundSymbol,
+    /// An expression is malformed, or one of its formal arguments does not
+    /// resolve against the owning definition.
+    BadExpression,
     /// A parameter default violates its own type or bounds.
     BadDefault,
     /// A tile has no states, or a state range is inconsistent.

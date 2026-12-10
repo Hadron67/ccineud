@@ -74,7 +74,7 @@
 
 - 内容：表达式静态校验 schema、输出列声明、时间/负荷等求值输入、派生参数不可写。
 - 原因：表达式系统仍有设计问题（名称空间、类型、状态/输出符号、内容校验），先冻结现有 `InstList` 形状。
-- 当前替代：`InstList` 只支持参数读取与纯运算；内容定义没有 `OutputDef`，`FrameColumn.values` 的解释仍是临时的。
+- 当前替代：`InstList` 已改为形式参数加类型化输出，支持参数读取、矩阵、转换与选择指令；内容定义已有 `OutputDef`，但输出列求值、状态/时间输入和内容校验的具体实现仍未完成，`FrameColumn.values` 仍只有声明而无求值路径。
 - 前置条件：确定表达式符号表、输出/状态的关系、编译期校验与内容哈希规则。
 - 影响：`ccineud-common/src/expression.rs`、`ccineud-common/src/registry/element.rs`、`ccineud-common/src/registry/line.rs`、`doc/implementations.md`。
 - 验收：内容校验能拒绝未绑定符号/输出数量不符；帧值按定义可解释；线长等派生参数不可直接写。

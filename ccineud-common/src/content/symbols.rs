@@ -1,9 +1,9 @@
 //! Single-line symbols of the first content pack.
 //!
-//! Symbols are authored as flat vector primitives; embedded text uses
-//! localization keys or parameter/state references so that a symbol never
-//! contains a hard-coded name. Every symbol that belongs to an element or a line
-//! exposes one anchor per external port.
+//! Symbols are authored as flat vector primitives; embedded text is a
+//! [`crate::registry::symbol::TextLabel`] of localization keys and typed value
+//! expressions so that a symbol never contains a hard-coded name. Every symbol
+//! that belongs to an element or a line exposes one anchor per external port.
 
 use crate::math::{Rect, Vec2};
 use crate::registry::symbol::{DrawInst, OneLineSymbolDef, SymbolPort, SymbolShape, SymbolVariant};

@@ -1,19 +1,19 @@
 //! Element definitions of the first content pack.
 //!
 //! Every definition wires electrical primitives through internal networks and
-//! exposes them as external connection groups. The expression parameters refer to
-//! the definition's own [`crate::registry::param::ParamDef`] keys, so main can
-//! evaluate them when an instance is placed and when a parameter changes.
+//! exposes them as external connection groups. Expression formal arguments are
+//! bound to the definition's own [`crate::registry::param::ParamDef`] indices, so
+//! main can evaluate them when an instance is placed and when a parameter changes.
 //!
 //! A building is an element definition with no ports and no primitives; that is
 //! why there is no separate map-object definition kind.
 //!
-//! Output columns belong to the deferred expression system (`doc/todo.md`), so
-//! these skeleton definitions declare no outputs.
+//! Output columns are declared by definitions but the skeleton defines none yet
+//! (`doc/todo.md`).
 
 use std::collections::HashSet;
 
-use crate::expression::{Inst, InstList};
+use crate::expression::{Inst, Function, FunctionType, Type};
 use crate::registry::element::{ElementDef, ElementPrimitive, InternalNet, PortDef, SourceForm};
 use crate::registry::model::Model3DDef;
 use crate::registry::symbol::OneLineSymbolDef;
@@ -22,8 +22,14 @@ use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::{lookup, ContentError};
 
-fn inst(value: f64) -> InstList {
-    InstList::new(vec![Inst::PushF64(value)])
+fn inst(value: f64) -> Function {
+    Function::new(
+        FunctionType {
+            formal_args: Vec::new(),
+            outputs: vec![Type::F64],
+        },
+        vec![Inst::PushF64(value)],
+    )
 }
 
 fn port(net: u16) -> PortDef {
@@ -48,6 +54,7 @@ fn def(
         waypoint_count: 0,
         primitives,
         params: Vec::new(),
+        outputs: Vec::new(),
         symbol: lookup(symbols, "symbol.generic")?,
         model: lookup(models, "model.generic")?,
     })

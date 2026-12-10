@@ -32,3 +32,4 @@ pub mod palette;
 pub mod set;
 pub mod slab;
 pub mod str;
+pub mod codec;

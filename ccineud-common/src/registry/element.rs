@@ -11,16 +11,19 @@
 //! Invariants enforced by [`crate::registry::Registries::validate`]:
 //! * every [`ElementPrimitive`] references an [`InternalNet`] that the builder
 //!   actually creates;
-//! * every expression only names parameters declared by the same definition;
+//! * every expression's formal arguments resolve against the definition's
+//!   parameters or declared outputs, and its result type matches the field it
+//!   fills;
 //! * `ports.len()` matches the number of symbol anchors and the number of model
 //!   external ports;
 //! * the first variant of a symbol has no selector, so it is always renderable.
 
 use std::collections::HashSet;
 
-use crate::expression::InstList;
+use crate::expression::Function;
 
 use super::model::Model3DDef;
+use super::output::OutputDef;
 use super::param::ParamDef;
 use super::symbol::OneLineSymbolDef;
 use super::tag::TagSet;
@@ -88,7 +91,7 @@ pub enum ElementPrimitive {
     /// Ideal resistor between two internal ports.
     Resistor {
         /// Resistance in ohm.
-        r: InstList,
+        r: Function,
         /// First internal port.
         in_port: InternalNet,
         /// Second internal port.
@@ -97,7 +100,7 @@ pub enum ElementPrimitive {
     /// Ideal capacitor between two internal ports.
     Capacitor {
         /// Capacitance in farad.
-        c: InstList,
+        c: Function,
         /// First internal port.
         in_port: InternalNet,
         /// Second internal port.
@@ -108,25 +111,25 @@ pub enum ElementPrimitive {
         /// Internal port pairs.
         ports: Vec<(InternalNet, InternalNet)>,
         /// The param `l0`.
-        l0: InstList,
+        l0: Function,
         /// The matrix param `L0`, in row-major.
-        l0_mat: InstList,
+        l0_mat: Function,
     },
     /// `n`-port resistor network; the same primitive `ccineud-core` exposes.
     ResistorNetwork {
         /// Internal port pairs.
         ports: Vec<(InternalNet, InternalNet)>,
         /// Resistor matrix, in row-major.
-        r: InstList,
+        r: Function,
     },
     /// Independent source.
     Source {
         /// Voltage or current.
         form: SourceForm,
         /// DC-channel waveform expression, if any.
-        dc: Option<InstList>,
+        dc: Option<Function>,
         /// AC-channel waveform expression, if any.
-        ac: Option<InstList>,
+        ac: Option<Function>,
         /// Positive internal port.
         in_port: InternalNet,
         /// Return internal port.
@@ -139,7 +142,7 @@ pub enum ElementPrimitive {
         /// Output port.
         output_port: InternalNet,
         /// Positional electrical arguments.
-        args: InstList,
+        args: Function,
     },
     /// Voltage-source converter interface device.
     Vsc {
@@ -148,7 +151,7 @@ pub enum ElementPrimitive {
         /// Output port.
         out_port: InternalNet,
         /// Positional electrical arguments.
-        args: InstList,
+        args: Function,
     },
     /// Line-commutated converter interface device.
     Lcc {
@@ -157,7 +160,7 @@ pub enum ElementPrimitive {
         /// Output port.
         out_port: InternalNet,
         /// Positional electrical arguments.
-        args: InstList,
+        args: Function,
     },
     /// Constant-power load between two internal ports.
     ///
@@ -167,9 +170,9 @@ pub enum ElementPrimitive {
     /// voltage changes.
     Load {
         /// Active power in watt.
-        p: InstList,
+        p: Function,
         /// Reactive power in var; positive is inductive.
-        q: InstList,
+        q: Function,
         /// First internal port.
         in_port: InternalNet,
         /// Second internal port.
@@ -256,8 +259,11 @@ pub struct ElementDef {
     pub waypoint_count: u32,
     /// Electrical and structural primitives.
     pub primitives: Vec<ElementPrimitive>,
-    /// Parameters passed to the [`InstList`]'s in this definition.
+    /// Parameters passed to the [`Function`]'s in this definition, in
+    /// [`crate::expression::ParamSource::Param`] index order.
     pub params: Vec<ParamDef>,
+    /// Output columns in frame order.
+    pub outputs: Vec<OutputDef>,
     /// Single-line symbol.
     pub symbol: RegistryKey<OneLineSymbolDef>,
     /// 3D model.

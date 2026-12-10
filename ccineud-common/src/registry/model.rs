@@ -12,7 +12,7 @@
 //! through the output port. Position, normal and direction are model-local; the
 //! world transform of the object maps them into the world.
 
-use crate::expression::InstList;
+use crate::expression::Function;
 use crate::math::{Aabb, Rgba, Vec2, Vec3};
 
 use super::L10nKey;
@@ -130,13 +130,13 @@ impl Model3DDef {
 /// A predicate-programmed choice: the first selector whose predicate is true
 /// decides the data used, typically a drawing variant or an alternative port set.
 ///
-/// `predicate` is evaluated against the object's state values; the last selector
-/// of a list must have a predicate that is true for every state, so a choice is
-/// always defined.
+/// `predicate` is evaluated against the object's parameters and declared output
+/// values; the last selector of a list must have a predicate that is true for
+/// every object, so a choice is always defined.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Selector<T> {
     /// The predicate program; true selects `data`.
-    pub predicate: InstList,
+    pub predicate: Function,
     /// Selected data.
     pub data: T,
 }

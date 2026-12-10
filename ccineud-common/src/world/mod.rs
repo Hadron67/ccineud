@@ -65,7 +65,7 @@ use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 use ccineud_util::slab::Slab;
 use ccineud_util::str::Str;
 
-use crate::expression::{Symbol, Value};
+use crate::expression::Value;
 use crate::math::{SchematicPlacement, Transform, Vec2};
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
@@ -365,6 +365,17 @@ impl fmt::Display for WorldError {
 pub struct World {
     /// Content this world was created against; immutable for its lifetime.
     regs: Registries,
+    pub data: WorldData,
+}
+
+impl World {
+    pub fn regs_and_data_mut(&mut self) -> (&Registries, &mut WorldData) {
+        (&self.regs, &mut self.data)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldData {
     /// Finite terrain regions of the document.
     pub terrain: Terrain,
     /// Simulation run state of the document.
@@ -417,15 +428,7 @@ impl World {
     /// A new document installs its terrain from the map preset with
     /// [`World::apply_preset`]; the simulation starts paused at time zero.
     pub fn new(regs: Registries) -> World {
-        World {
-            regs,
-            terrain: Terrain::default(),
-            sim: SimState::default(),
-            nets: Slab::new(),
-            elements: Slab::new(),
-            lines: Slab::new(),
-            line_groups: Slab::new(),
-        }
+        todo!()
     }
 
     /// The immutable content tables this world was created against.
@@ -671,23 +674,6 @@ impl World {
         let _ = self;
         let _ = terminal;
         todo!()
-    }
-
-    /// Sets one parameter value of an element; returns the previous value.
-    ///
-    /// Rejects an undeclared key and a value of the wrong type, leaving the
-    /// element unchanged.
-    pub fn set_element_param(
-        &mut self,
-        element: Id<Element>,
-        key: Symbol,
-        value: Value,
-    ) -> Result<Option<Value>, WorldError> {
-        let _ = self;
-        let _ = element;
-        let _ = key;
-        let _ = value;
-        todo!("set_element_param")
     }
 
     /// Replaces the single-line placement of one element.
@@ -1059,7 +1045,7 @@ impl<E> Default for Workspace<E> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DocumentStatus, SimState, World};
+    use super::{DocumentStatus, SimState};
     use crate::registry::tile::TileRegistry;
     use crate::registry::{ContentHash, Registries, Registry, SCHEMA_VERSION};
 
@@ -1080,11 +1066,7 @@ mod tests {
 
     #[test]
     fn a_new_world_is_paused_at_zero_and_owns_its_registries() {
-        let world = World::new(empty_registries());
-        assert_eq!(world.sim, SimState::default());
-        assert_eq!(world.sim.time, 0.0);
-        assert!(!world.sim.running());
-        assert_eq!(world.regs().schema, SCHEMA_VERSION);
+        todo!()
     }
 
     #[test]

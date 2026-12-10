@@ -4,12 +4,22 @@
 //! not carry geometry: a drawn line instance stores its two element ports and the
 //! element waypoints its route passes through.
 
-use crate::expression::{Inst, InstList};
+use crate::expression::{Inst, Function, FunctionType, Type};
 use crate::registry::line::{Characteristics, LineDef};
 use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::{L10nKey, Registry, RegistryBuilder};
 
 use super::{lookup, ContentError};
+
+fn inst(value: f64) -> Function {
+    Function::new(
+        FunctionType {
+            formal_args: Vec::new(),
+            outputs: vec![Type::F64],
+        },
+        vec![Inst::PushF64(value)],
+    )
+}
 
 /// Builds the line definition table.
 pub(super) fn build(
@@ -24,9 +34,10 @@ pub(super) fn build(
             desc: lookup(l10n, "l10n.line.overhead.desc")?,
             tags: TagSet::new(),
             params: Vec::new(),
+            outputs: Vec::new(),
             characteristics: Characteristics {
-                resistance: InstList::new(vec![Inst::PushF64(0.1)]),
-                l_per_km: InstList::new(vec![Inst::PushF64(0.001)]),
+                resistance: inst(0.1),
+                l_per_km: inst(0.001),
             },
         },
     );

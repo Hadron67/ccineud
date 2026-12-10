@@ -2,8 +2,8 @@
 //!
 //! A [`ParamDef`] declares one parameter of a content definition (an element or a
 //! line): its stable key, its displayed name, its type, its default and its
-//! bounds. A [`ParamSet`] is the concrete value list attached to one object
-//! instance in the world.
+//! bounds. The concrete values of one object instance live in the world as a
+//! `Vec<Value>` in declaration order.
 //!
 //! The scalar type is `f64` for everything numeric, matching the simulation.
 //! Integer and boolean parameters keep their own [`crate::expression::Value`]

@@ -17,8 +17,9 @@
 //!   device-pixel minimum;
 //! * `BeginPath` and `EndPath` are balanced, and no `MoveTo`/`LineTo` appears
 //!   outside a path;
-//! * text is a program evaluated against the object's state, never a hard-coded
-//!   string, so one symbol serves all instances of a definition.
+//! * text is a template of localized literals and expression-valued parts,
+//!   never a hard-coded string, so one symbol serves all instances of a
+//!   definition and render keeps the localization table;
 //!
 //! A symbol is a list of variants; each variant is a display list plus one anchor
 //! per external port of the owning definition. Render only replays the list and
@@ -28,9 +29,11 @@
 //! Variant selection contract: variants are tried in declaration order, the first
 //! whose `predicate` evaluates to true wins, and the last variant must have
 //! `predicate == None` so that a symbol is always renderable. The predicate is
-//! evaluated against the state values of the object being drawn.
+//! evaluated against the element's parameters and declared output values.
 
-use crate::expression::InstList;
+use ccineud_util::str::Str;
+
+use crate::expression::Function;
 use crate::math::{Rect, Rgba, Vec2};
 
 use super::L10nKey;
@@ -56,6 +59,38 @@ pub struct StrokeStyle {
     pub color: Rgba,
     /// Stroke width in metres.
     pub width: f32,
+}
+
+/// One part of a symbol text label.
+///
+/// A label is composed at draw time: literals are localized through
+/// [`L10nKey`] and expression parts are evaluated and formatted. The expression
+/// language therefore never concatenates strings by itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextPart {
+    /// Literal text.
+    Literal(Str),
+    /// Localized text, with args
+    L10n(Str),
+    /// Numeric expression formatted with a fixed number of decimals.
+    Number {
+        /// Single-output numeric program.
+        expr: Function,
+        /// Digits after the decimal point.
+        decimals: u8,
+    },
+    /// Text expression, inserted unchanged.
+    Text {
+        /// Single-output [`crate::expression::Value::Text`] program.
+        expr: Function,
+    },
+}
+
+/// A symbol text label: localized literals interleaved with expression values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextLabel {
+    /// Parts in drawing order.
+    pub parts: Vec<TextPart>,
 }
 
 /// One instruction of a symbol's display list.
@@ -100,8 +135,8 @@ pub enum DrawInst {
         size: f32,
         /// Horizontal alignment.
         align: TextAlign,
-        /// Content program, evaluated to [`crate::expression::Value::Text`].
-        text: InstList,
+        /// Localized literals and expression-valued parts.
+        label: TextLabel,
         /// Colour.
         color: Rgba,
     },
@@ -159,7 +194,7 @@ pub struct SymbolPort {
 pub struct SymbolVariant {
     /// Selector; `None` marks the unconditional fallback variant, which must be
     /// the last one.
-    pub predicate: Option<InstList>,
+    pub predicate: Option<Function>,
     /// Geometry in replay order.
     pub shapes: Vec<SymbolShape>,
     /// Port anchors, one per external port of the owning definition.
@@ -179,12 +214,13 @@ pub struct OneLineSymbolDef {
 }
 
 impl OneLineSymbolDef {
-    /// Picks the first variant whose predicate holds for the given state.
+    /// Picks the first variant whose predicate holds for the given object.
     ///
     /// `select` maps a predicate program to its truth value; main supplies a
-    /// closure that evaluates it against the object's parameters and states. The
-    /// fallback variant makes the result always `Some` for a validated symbol.
-    pub fn select_variant(&self, select: impl FnMut(&InstList) -> bool) -> Option<&SymbolVariant> {
+    /// closure that evaluates it against the object's parameters and declared
+    /// outputs. The fallback variant makes the result always `Some` for a
+    /// validated symbol.
+    pub fn select_variant(&self, select: impl FnMut(&Function) -> bool) -> Option<&SymbolVariant> {
         let _ = select;
         todo!("walk the variants in order and return the first matching one")
     }
