@@ -7,15 +7,23 @@
 
 ### 直-交分解与动态相量
 考虑参数化
-$$a(t) = A_{\rm dc}(t) + \mathrm{Re}(A_{\mathrm ac}(t) e^{j\phi(t)}), \qquad \phi'(t) = \omega(t)$$
+$$
+a(t) = A_{\rm dc}(t) + \mathrm{Re}(A_{\mathrm ac}(t) e^{j\phi(t)}), \qquad \phi'(t) = \omega(t)
+$$
 其中$a$为电流或电压，$A_{\rm dc}$为直流分量（实数），$A_{\rm ac}$交流分量的包络线，$\omega$为一选定的参考频率。注意该参数化存在规范变换
-$$\omega' = \omega + \omega_s , \qquad \phi' = \phi + \phi_s , \qquad \dot\phi_s = \omega_s, \qquad A_{\rm ac}' = A_{\rm ac} e^{-j\phi_s}$$
+$$
+\omega' = \omega + \omega_s , \qquad \phi' = \phi + \phi_s , \qquad \dot\phi_s = \omega_s, \qquad A_{\rm ac}' = A_{\rm ac} e^{-j\phi_s}
+$$
 这使得可以在仿真过程中随时更新参考频率$\omega$，让时间步长不再受额定频率的限制，转而由包络线最快的动态决定。直流分量$A_{\rm dc}$为实数，在规范变换下不变。
 
 显然，只要方程是线性的，我们就令$A_{\rm dc}$和$A_{\rm ac}$分别满足方程，对于后者要做替换
-$$\frac{\mathrm d}{\mathrm dt} \to \frac{\mathrm d}{\mathrm dt} + j\omega$$
+$$
+\frac{\mathrm d}{\mathrm dt} \to \frac{\mathrm d}{\mathrm dt} + j\omega
+$$
 这样$a(t)$就满足方程了。比如，对于电容有
-$$I_{\rm dc} = C\dot U_{\rm dc}, \qquad I_{\rm ac} = C\left(\dot U_{\rm ac} + j\omega U_{\rm ac}\right)$$
+$$
+I_{\rm dc} = C\dot U_{\rm dc}, \qquad I_{\rm ac} = C\left(\dot U_{\rm ac} + j\omega U_{\rm ac}\right)
+$$
 这是因为线性电路对于每个频率分量是独立的，因此在线性电路中直流和交流分量可处理为两个独立的通道。原则上可以引入任意个频率分量，但更多频率分量没有必要。
 
 两个通道的解之和就是原电路的解：线性元件在两个通道上的方程只差一个 $\omega$，只要初值满足 $a(0) = A_{\rm dc}(0) + \mathrm{Re}(A_{\rm ac}(0)e^{j\phi(0)})$，怎样在通道之间「分配」都不改变物理解。分配改变的是交流包络是否足够慢，从而影响可用步长：稳态时直流通道为零；事件（合闸、故障、源突变）之后的瞬态若全留在交流通道，包络就会以接近 $-\omega$ 的速率旋转，步长优势随之丧失。
@@ -23,15 +31,19 @@ $$I_{\rm dc} = C\dot U_{\rm dc}, \qquad I_{\rm ac} = C\left(\dot U_{\rm ac} + j\
 仿真时每隔一段时间就将参考频率更新为各器件上报的交流量频率的加权平均：每条上报量取对应交流分量的绝对频率，即$\omega+\mathrm{Im}(\dot A_{\rm ac} / A_{\rm ac})$。上报哪些量、权重多少由器件自己给出，不遍历网络。
 
 相角$\phi$应始终维护
-$$\phi(t) = \int_0^t\omega(t)\mathrm dt \implies \phi_{n + 1} = \phi_n + \omega_n\Delta t_n$$
+$$
+\phi(t) = \int_0^t\omega(t)\mathrm dt \implies \phi_{n + 1} = \phi_n + \omega_n\Delta t_n
+$$
 因为仿真过程中会更新$\omega$和时间步长。在改变参考频率时，直接改$\omega$即可，不需要修改其他任何量。
 
 ### 功率
 电功率可表示为
-$$\begin{align*}
+$$
+\begin{aligned}
     P & = ui = \left[U_{\rm dc} + \frac{U_{\rm ac}e^{j\phi} + U_{\rm ac}^\ast e^{-j\phi}}{2}\right]\left[I_{\rm dc} + \frac{I_{\rm ac}e^{j\phi} + I_{\rm ac}^\ast e^{-j\phi}}{2}\right]\\
     & = U_{\rm dc}I_{\rm dc} + \frac12\mathrm{Re}(U_{\rm ac}I_{\rm ac}^\ast) + \mathrm{Re}\left[(U_{\rm ac}I_{\rm dc} + U_{\rm dc}I_{\rm ac})e^{j\phi}\right] + \frac12\mathrm{Re}(U_{\rm ac}I_{\rm ac} e^{j2\phi})
-\end{align*}$$
+\end{aligned}
+$$
 前面两项为直流分量，后面两项为交流分量。器件按相测量时，其总功率为各相之和：$P = \sum_ku_ki_k$，$S = \sum_k\frac12U_kI_k^\ast$；对称时$U_k = U_0e^{j\theta_k}$、$I_k = I_0e^{j\theta_k}$，于是$S = \frac n2U_0I_0^\ast$，每相平均功率为$P/n$。
 
 ### n 相
@@ -40,28 +52,40 @@ $$\begin{align*}
 相数只出现在需要相数的器件上：发电机与换流器各有一个相数参数$n$，按相拥有端子、源槽与测量（见「发电机」「换流器」）。所以不存在「系统的相数」，core 不做「这是三相系统」的判断，也不含任何相数常量（见 `ccineud-core.md`）；三相发电机与单相发电机、三相对称线路与双极直流线可以同时出现在一张图里，$n=3$没有任何特殊地位。
 
 下文的相位约定只对$n$相器件有意义。第$k$相（$k = 0, \dots, n-1$）相对第$0$相的相位偏移记为
-$$\theta_k = -\frac{2\pi k}{n},$$
+$$
+\theta_k = -\frac{2\pi k}{n},
+$$
 即第$k$相滞后第$0$相$2\pi k/n$。对称$n$相量的第$k$相为$\mathrm{Re}(X e^{j(\varphi + \theta_k)})$。$n=1$退化为单相；$n=3$即正序 A、B、C（B 相滞后 A 相$2\pi/3$）；$n=2$给出的是反相对称（与双极直流一致），正交两相不在这个约定内，需要逐相直接给定。器件的所有交流包络都以同一个参考相角$\varphi$为基准（$\varphi$是通道的参考相角，见「直-交分解与动态相量」），相移一律显式写进$\theta_k$，因此「某相的包络」指该相量在$\varphi$处的值，而不是按相各自起算的相角。
 
 器件的各相求和用两个恒等式：
-$$\sum_{k=0}^{n-1}e^{j\theta_k} = 0\quad(n\ge2),\qquad \sum_{k=0}^{n-1}e^{j2\theta_k} = 0\quad(n\ge3).$$
+$$
+\sum_{k=0}^{n-1}e^{j\theta_k} = 0\quad(n\ge2),\qquad \sum_{k=0}^{n-1}e^{j2\theta_k} = 0\quad(n\ge3).
+$$
 前者使对称$n$相电流之和为零（没有零序），后者使两倍频项相互抵消（见「发电机」的转矩与「换流器」的瞬时功率）。$n=1,2$时二者不成立，这两条结论也随之失效。
 
 ### 电阻-互感网络
 互感网络给电阻、电感、完全耦合变压器、输电线的互感部分提供了统一的模型。这种网络有n对输入输出，每对的输入输出电流都相等。设这些输入输出之间的电压为$\vec u$，电流为$\vec i$，则
-$$\vec u = \mathbf R\vec i + \mathbf L\dot{\vec i}$$
+$$
+\vec u = \mathbf R\vec i + \mathbf L\dot{\vec i}
+$$
 其中$\mathbf R$为电阻，为对角阵；$\mathbf L$为电感矩阵。仿真开始前先对$\mathbf L$做静态分析。对增广矩阵$[\mathbf L | \mathbf 1]$做高斯消元得上三角阵。左边为0的行给出$\vec u - \mathbf R\vec i$间的代数约束，其余每行各给出一个状态量和电流约束。以两端完全耦合变压器$\mathbf L = L_m\vec N\vec N^T, \mathbf R = 0$为例
-$$\left(\begin{array}{cc|cc}
+$$
+\left(\begin{array}{cc|cc}
     N_1^2 & N_1N_2 & 1 & 0\\
     N_1 N_2 & N_2^2 & 0 & 1
 \end{array}\right) \implies \left(\begin{array}{cc|cc}
     1 & \frac{N_2}{N_1} & \frac{1}{N_1^2} & 0\\
     0 & 0 & -\frac{N_2}{N_1} & 1
-\end{array}\right)$$
+\end{array}\right)
+$$
 第二行给出电压的变比约束$(N_2 / N_1)u_1 = u_2$，第一行给出
-$$\dot i_1 + \frac{N_2}{N_1}\dot i_2 = \frac{u_1}{N_1^2 L_m}$$
+$$
+\dot i_1 + \frac{N_2}{N_1}\dot i_2 = \frac{u_1}{N_1^2 L_m}
+$$
 因此有状态量$s$及其运动方程
-$$s = i_1 + \frac{N_2}{N_1}i_2, \qquad \dot s = \frac{u_1}{N_1^2 L_m}$$
+$$
+s = i_1 + \frac{N_2}{N_1}i_2, \qquad \dot s = \frac{u_1}{N_1^2 L_m}
+$$
 这其实就是磁通$\phi_m$和磁势平衡。
 
 在实际计算中为了尽量避免浮点数误差影响分析，输入参数取$l_0$和$\mathbf L_0$，令$\mathbf L = l_0\mathbf L_0$，高斯消元只对$\mathbf L_0$计算。这样对于完全耦合变压器，如果变比$N_2 / N_1$为整数，则消元过程中增广矩阵左边只会出现整数。
@@ -70,11 +94,15 @@ $$s = i_1 + \frac{N_2}{N_1}i_2, \qquad \dot s = \frac{u_1}{N_1^2 L_m}$$
 
 ### 电容网络
 电容网络为多端口网络。任选一个端口为参考端口，其余为输入端口，设输入端口相对于参考端口的电压为$\vec u$，输入电流为$\vec i$，那么
-$$\vec i = \mathbf C\dot{\vec u}$$
+$$
+\vec i = \mathbf C\dot{\vec u}
+$$
 
 ### 电阻网络
 对于只由电阻构成的网络，选一个端子为参考端，设$\vec u$为其他端子相对于该参考端的电压，$\vec i$为输入电流，则
-$$\vec u = \mathbf R\vec i$$
+$$
+\vec u = \mathbf R\vec i
+$$
 
 ### 接地
 大地不是理想等电位面：相距较远的两个接地点之间，返回电流要流经土壤，因此存在电位差。工频下这一段土壤表现为纯电阻——土壤的弛豫时间$\varepsilon\rho$（$\rho$为土壤电阻率）只有纳秒量级，所以对地电容、接地引线电感只在雷击、操作过电压等暂态问题中才有意义。
@@ -82,22 +110,26 @@ $$\vec u = \mathbf R\vec i$$
 接地可描述为将接地点都接入同一个电阻网络，将参考端子接到一个节点，并把这个节点标为偏好参考节点（每个岛取一个参考节点，偏好只决定它落在哪个节点上）。
 
 将大地视为电阻率恒为$\rho$的均匀导体。将接地点视为半径为$a$的球体，则注入电流为$i$时电位为
-$$u(r) = \frac{i\rho}{2\pi r}$$
+$$
+u(r) = \frac{i\rho}{2\pi r}
+$$
 考虑两个相距为$r$的接地点，电极半径分别为$a$和$b$，则有
-$$u_a = \frac{i_a\rho}{2\pi a} + \frac{i_b\rho}{2\pi r}, \qquad u_b = \frac{i_b\rho}{2\pi b} + \frac{i_a\rho}{2\pi r}$$
+$$
+u_a = \frac{i_a\rho}{2\pi a} + \frac{i_b\rho}{2\pi r}, \qquad u_b = \frac{i_b\rho}{2\pi b} + \frac{i_a\rho}{2\pi r}
+$$
 即
-$$\begin{align*}
-    \begin{pmatrix}
-        u_a\\
-        u_b
-    \end{pmatrix} = \frac{\rho}{2\pi}\begin{pmatrix}
-        \frac{1}{a} & \frac{1}{r}\\
-        \frac{1}{r} & \frac{1}{b}
-    \end{pmatrix}\begin{pmatrix}
-        i_a\\
-        i_b
-    \end{pmatrix}
-\end{align*}$$
+$$
+\begin{pmatrix}
+    u_a\\
+    u_b
+\end{pmatrix} = \frac{\rho}{2\pi}\begin{pmatrix}
+    \frac{1}{a} & \frac{1}{r}\\
+    \frac{1}{r} & \frac{1}{b}
+\end{pmatrix}\begin{pmatrix}
+    i_a\\
+    i_b
+\end{pmatrix}
+$$
 参考点则位于无穷远/深处。因此矩阵$\mathbf R$的对角元为$\rho / (2\pi a_i)$，非对角元为$\rho / (2\pi r_{ij})$，其中$a_i$为电极半径，$r_{ij}$为接地点间的距离。
 
 但是这样得到的矩阵为稠密的，而且这个稠密会扩散到整个簇，导致计算成本过高，见[grouding-density.py](experiments/grounding-density.py)。而且在实际中$r_{ij}$通常远大于$a_i$。所以实际仿真中$\mathbf R$取对角阵，这等价于将所有接地点通过一个电阻接到一个公共的节点，并选该节点为偏好参考点。
@@ -106,27 +138,35 @@ $$\begin{align*}
 
 ### 发电机
 发电机采用经典二阶模型
-$$J\dot\Omega = T_m(\Omega) - T_e(\Omega) - T_D(\Omega)$$
+$$
+J\dot\Omega = T_m(\Omega) - T_e(\Omega) - T_D(\Omega)
+$$
 其中
-$$\begin{align*}
+$$
+\begin{aligned}
     T_m & = \mathrm{min}\left(\frac{P_m}{\Omega}, T_{m, \mathrm{max}}\right) - k_g(\Omega - \omega_{\rm ref}),\\
     T_e & = \frac{P_e}{\Omega},\\
     T_D & = D\Omega .
-\end{align*}$$
+\end{aligned}
+$$
 $P_m$为机械功率，常数。$T_{m, \mathrm{max}}$为最大转矩，用于避免$\Omega$过小时的发散。$k_g$设和$\omega_{\rm ref}$为调速器相关量。转子极对数为$p$，则电角速度$\omega_e = p\Omega$，电相位$\phi_e = \int_0^t\omega_e\mathrm{d}t$。相数$n$是发电机的参数，与$p$无关：定子上有$n$相相同的绕组，沿电角度均匀分布，第$k$相滞后第$0$相$2\pi k/n$（见「n 相」）。电动势和电压可表示为
-$$\begin{align*}
-    u_k &= -e_k = \frac{\mathrm d}{\mathrm dt}\left[\Phi\sin(\phi_e + \theta_k)\right] = \omega_e\Phi\cos(\phi_e+\theta_k) = \mathrm{Re}(\omega_e \Phi e^{j(\phi_e+\theta_k)})
-\end{align*}$$
+$$
+u_k = -e_k = \frac{\mathrm d}{\mathrm dt}\left[\Phi\sin(\phi_e + \theta_k)\right] = \omega_e\Phi\cos(\phi_e+\theta_k) = \mathrm{Re}(\omega_e \Phi e^{j(\phi_e+\theta_k)})
+$$
 因此第$k$相的电压相量为$U_k = \omega_e \Phi e^{j(\delta+\theta_k)}$，其中$\delta = \phi_e - \phi$，$\dot\delta = p\Omega - \omega$，$\Phi$为常量。$n=3$时即正序 A、B、C：$\delta$、$\delta-\frac23\pi$、$\delta+\frac23\pi$。
 
 电磁转矩为总电磁功率除以$\Omega$，把单相的结果按相求和：
-$$\begin{align*}
-    T_e & = \frac{P_e}{\Omega} = \frac{1}{\Omega}\sum_{k=0}^{n-1}u_ki_k = \frac12 p\Phi\mathrm{Re}\sum_{k=0}^{n-1}\left[(I_ke^{j2\varphi} + I_k^\ast)e^{j(\delta+\theta_k)}\right]
-\end{align*}$$
+$$
+T_e = \frac{P_e}{\Omega} = \frac{1}{\Omega}\sum_{k=0}^{n-1}u_ki_k = \frac12 p\Phi\mathrm{Re}\sum_{k=0}^{n-1}\left[(I_ke^{j2\varphi} + I_k^\ast)e^{j(\delta+\theta_k)}\right]
+$$
 忽略两倍频项（含$e^{j2\varphi}$的项）
-$$T_e \approx \frac12 p\Phi\mathrm{Re}\sum_{k=0}^{n-1}I_k^\ast e^{j(\delta+\theta_k)} .$$
+$$
+T_e \approx \frac12 p\Phi\mathrm{Re}\sum_{k=0}^{n-1}I_k^\ast e^{j(\delta+\theta_k)} .
+$$
 $n\ge3$且各相对称（即$I_k = I_0e^{j\theta_k}$）时，两倍频项因$\sum_ke^{j2\theta_k}=0$相互抵消，上式变为精确等式，并化为
-$$T_e = \frac n2 p\Phi\mathrm{Re}(I_0^\ast e^{j\delta}).$$
+$$
+T_e = \frac n2 p\Phi\mathrm{Re}(I_0^\ast e^{j\delta}).
+$$
 $n=1$与$n=2$时两倍频项不抵消，略去它是模型的一部分近似（见「近似边界」）。实际实现中$T_e$应直接使用上面的求和式而不是$T_e = P_e / \Omega$，因为后者在$\Omega = 0$时是0/0。
 
 发电机状态量为$\Omega, \delta$，与相数无关。发电机是纯交流设备：电动势不含直流分量，上述各式中的电流均指交流通道的包络（如$I_k = I_{{\rm ac},k}$），内电势按相各有一个源槽。
@@ -144,7 +184,9 @@ $n=1$与$n=2$时两倍频项不抵消，略去它是模型的一部分近似（�
 
 ### 输电线
 考虑$n$根导体的无漏电导电报方程
-$$\frac{\partial\vec u}{\partial x} = -\mathbf R\vec i - \mathbf L\frac{\partial\vec i}{\partial t}, \qquad \frac{\partial\vec i}{\partial x} = -\mathbf C\frac{\partial\vec u}{\partial t}$$
+$$
+\frac{\partial\vec u}{\partial x} = -\mathbf R\vec i - \mathbf L\frac{\partial\vec i}{\partial t}, \qquad \frac{\partial\vec i}{\partial x} = -\mathbf C\frac{\partial\vec u}{\partial t}
+$$
 
 截取一段，可以发现相当于$n$端口$\Pi$型网络，中间为电阻-互感网络；两端并联电容网络，电容值$\mathbf C / 2$，其参考端口接地。这里的接地指接到上面「接地」一节提到的接地网络上。
 
@@ -161,29 +203,45 @@ $$\frac{\partial\vec u}{\partial x} = -\mathbf R\vec i - \mathbf L\frac{\partial
 统一约定：交流量是峰值相量，逐相 $S_k = \frac12U_kI_k^\ast$，于是由该相复功率得电流 $I_k = 2S_k^\ast/U_k^\ast$；$S_k$ 的正方向（吸收为正还是注入为正）由各变体指定，源值的符号随之一并给出。$U_k$ 取测量的交流母线（阀侧）电压相量，总量 $S = \sum_kS_k$。测量的量有每相交流母线电压相量 $U_k$、直流母线电压 $U_{\rm dc}$、直流电流 $I_d$。$U_k \to 0$ 时 $2S_k/U_k$ 发散，所以交流侧电流必须逐相限幅。
 
 控制器（PI 积分器、一阶滤波）的状态量放在界面未知量 $\vec u$ 里，不进 $\mathbf K$：它们不是电路元件，$\mathbf K$ 里的状态量仍然只有电阻-互感网络带来的那些。限幅一律用光滑单调映射，例如把实轴压到 $[a,b]$ 的
-$$\mathrm{sat}_{[a,b]}(x) = a + (b-a)\frac{1 + \tanh x}{2},$$
+$$
+\mathrm{sat}_{[a,b]}(x) = a + (b-a)\frac{1 + \tanh x}{2},
+$$
 幅值限幅则用 $L\tanh(|x|/L)$ 乘单位方向。这样残差处处可微，Newton 不会撞上非光滑点；积分器用同一条光滑反馈反算抗饱和，即 $\dot x = K e + k_{\rm aw}\left[\mathrm{sat}(y) - y\right]$，其中 $y$ 是未限幅的控制量。代价是限幅边界是渐近的，量不会严格取到边界值。
 
 相数是换流器自己的参数，与其余网络无关。逐相独立：换流器每相各有一个受控源，逐相电流由该相的复功率与该相母线电压算出，
-$$S_k = \frac12U_kI_k^\ast,\qquad I_k = \frac{2S_k^\ast}{U_k^\ast},\qquad \sum_{k=0}^{n-1}S_k = S .$$
+$$
+S_k = \frac12U_kI_k^\ast,\qquad I_k = \frac{2S_k^\ast}{U_k^\ast},\qquad \sum_{k=0}^{n-1}S_k = S .
+$$
 对称运行时各相复功率相同，$S_k = S/n$，没有额外的相移——$U_k$ 与 $I_k$ 各带 $\theta_k$，相乘后抵消；于是 $I_k = I_0e^{j\theta_k}$，$I_0 = 2(S/n)^\ast/U_0^\ast$，对应时域上对称的逐相电流。不平衡运行时可逐相给定 $S_k$，因此负序注入（$n\ge3$ 时还有零序注入）也在表示范围内。总量 $P_{\rm ac} = \sum_k\mathrm{Re}(S_k)$、$Q_{\rm ac} = \sum_k\mathrm{Im}(S_k)$ 进功率平衡。实际源值由各变体按其 $S_k$ 的正方向给出。
 
 #### VSC
 VSC 采用功率注入的平均值模型。设 $P$ 为换流器从交流侧吸收的有功、$Q$ 为从交流侧吸收的无功，状态量是直流电压外环的 PI 积分器 $x_I$ 与内环的一阶滤波状态 $P$：
-$$\dot x_I = K_I\left(U_{\rm dc}^{\rm ref} - U_{\rm dc}\right),\qquad
-\tau_i\dot P = P^\ast - P,\qquad
-P^\ast = \mathrm{sat}_{[-P_{\max},P_{\max}]}\left(\beta\left(U_{\rm dc}^{\rm ref}-U_{\rm dc}\right) + x_I\right),$$
+$$
+\begin{aligned}
+    \dot x_I & = K_I\left(U_{\rm dc}^{\rm ref} - U_{\rm dc}\right),\\
+    \tau_i\dot P & = P^\ast - P,\\
+    P^\ast & = \mathrm{sat}_{[-P_{\max},P_{\max}]}\left(\beta\left(U_{\rm dc}^{\rm ref}-U_{\rm dc}\right) + x_I\right),
+\end{aligned}
+$$
 其中 $\beta$ 是比例增益，该环的闭环时间常数为 $C_{\rm dc}/\beta$（见「非线性耦合的求解」）。源值为
-$$S_k = \frac{P + jQ}{n}\ (\text{对称}),\qquad
-z_{{\rm ac},k} = -\mathrm{sat}_{I_{\max}}\left(\frac{2S_k^\ast}{U_k^\ast}\right),\qquad
-z_{\rm dc} = \frac{P - P_{\rm loss}}{U_{\rm dc}},$$
+$$
+\begin{aligned}
+    S_k & = \frac{P + jQ}{n}\ (\text{对称}),\\
+    z_{{\rm ac},k} & = -\mathrm{sat}_{I_{\max}}\left(\frac{2S_k^\ast}{U_k^\ast}\right),\\
+    z_{\rm dc} & = \frac{P - P_{\rm loss}}{U_{\rm dc}},
+\end{aligned}
+$$
 其中 $S_k$ 是第 $k$ 相从交流侧吸收的复功率（对称时各相相同，$S_k = (P+jQ)/n$；不平衡时逐相给定，此时 $P+jQ = \sum_kS_k$），$z_{{\rm ac},k}$ 是第 $k$ 相注入交流网络的电流（吸收为正取负号），$z_{\rm dc}$ 是注入直流网络的电流，$I_{\max}$ 是每相的电流限幅。$z_{\rm dc}$ 的构造已经保证了功率平衡，不需要另列残差。定功率/定无功模式下把外环换成 $x_I$ 跟踪 $P^{\rm ref}$、$Q$ 直接给定；带交流电压控制时再用一个积分器 $x_Q$ 按 $U^{\rm ref}_{\rm ac}-|U|$ 给出 $Q$。
 
 #### LCC
 LCC 采用准稳态模型。换流变压器的漏抗作为独立的电感元件（电阻-互感网络）在网络里，所以换相电抗不进入本节方程：换相重叠被忽略，直流压降与换相无功都按理想换相计算（代价见「近似边界」）。设 $n$ 为阀侧相数，$U_{LL}$ 为阀侧线电压的有效值（对称时 $U_{LL} = 2\sin(\pi/n)|U|$，$n=1$ 时取绕组两端电压），$N$ 为串联桥数。$n$ 相桥每周期有 $2n$ 次换相（脉波数 $2n$），忽略换相重叠时理想换相的平均直流电压为
-$$U_{d0} = \frac{2n}{\pi}\sqrt2\,NU_{LL}\sin\frac{\pi}{2n},\qquad U_d = U_{d0}\cos\alpha,$$
+$$
+U_{d0} = \frac{2n}{\pi}\sqrt2\,NU_{LL}\sin\frac{\pi}{2n},\qquad U_d = U_{d0}\cos\alpha,
+$$
 $n=3$ 时即常用的 $\frac{3\sqrt2}{\pi}NU_{LL}$。其中 $\alpha$ 为整流侧触发角；逆变侧用熄弧角 $\gamma$，在同一电压参考方向下 $U_d = -U_{d0}\cos\gamma$。由 $\cos\varphi = |U_d|/U_{d0}$ 得整流侧 $\varphi = \alpha$、逆变侧 $\varphi = \gamma$，于是交流侧的功率与源值为
-$$P_{\rm ac} = -(U_dI_d + P_{\rm loss}),\qquad Q_{\rm ac} = -|U_dI_d|\tan\varphi,\qquad z_{\rm dc} = U_d,\qquad z_{{\rm ac},k} = \mathrm{sat}_{I_{\max}}\left(\frac{2S_{{\rm ac},k}^\ast}{U_k^\ast}\right),$$
+$$
+P_{\rm ac} = -(U_dI_d + P_{\rm loss}),\qquad Q_{\rm ac} = -|U_dI_d|\tan\varphi,\qquad z_{\rm dc} = U_d,\qquad z_{{\rm ac},k} = \mathrm{sat}_{I_{\max}}\left(\frac{2S_{{\rm ac},k}^\ast}{U_k^\ast}\right),
+$$
 其中 $U_dI_d$ 是送进直流网络的功率（整流为正、逆变为负），$S_{{\rm ac},k} = S_{\rm ac}/n$ 是逐相注入交流网络的复功率（对称，相移由 $z_{{\rm ac},k}$ 里的 $U_k$ 给出），$S_{\rm ac} = P_{\rm ac} + jQ_{\rm ac}$，$I_d$ 是直流电流。$U_{d0}$ 由对称线电压给出，所以 LCC 的交流侧按对称处理，只有 VSC 支持逐相给定。控制：整流侧定直流电流或定功率，带积分器 $x_r$，触发角经光滑限幅给出（$\alpha\in[\alpha_{\min},\alpha_{\max}]$）；逆变侧定熄弧角，但忽略换相重叠时 $\gamma$ 与逆变侧触发角一一对应，恒熄弧角控制退化为代数给定（$\gamma = \gamma^{\rm ref}$，触发角取 $\pi-\gamma$），不需要积分器。补上换相重叠后才需要为逆变侧加闭环。
 
 换流变压器、交流滤波器与无功补偿、平波电抗器分别复用现有的变压器、RLC 与电感模型，不构成新原语。换流变的漏抗由变压器模型承载，$U_{LL}$ 取的是阀侧（变压器二次侧）线电压，已经包含漏抗上的基波压降；若把换相电抗再写进 $U_d$ 的方程，就会重复计算。
@@ -212,16 +270,22 @@ $$P_{\rm ac} = -(U_dI_d + P_{\rm loss}),\qquad Q_{\rm ac} = -|U_dI_d|\tan\varphi
 
 ### 线性部分
 对于电气网络，不采用通常电路仿真的导纳矩阵方法，而采用支路电流法写出线性系统然后 LU 分解求解。方程可以写为
-$$\mathbf K \vec x_{n + 1} = \vec b(\vec x_n, \vec z_n)$$
+$$
+\mathbf K \vec x_{n + 1} = \vec b(\vec x_n, \vec z_n)
+$$
 （每个通道各有一个这样的系统，见下文）
 其中 $\vec x_{n+1}$ 为下一时刻的待求量，$\vec z$为需要的其他源项，比如发电机，恒流负荷等。$\vec x$ 的结构为
-$$\vec x = (\vec U_{\rm nodes} \quad \vec I_{\rm branches} \quad \vec S)^T$$
+$$
+\vec x = (\vec U_{\rm nodes} \quad \vec I_{\rm branches} \quad \vec S)^T
+$$
 $\vec U_{\rm nodes}$ 和 $\vec I_{\rm branches}$ 分别为所有节点电压和支路电流，$\vec S$为状态量。$\vec b$ 中保存了上一步完整的支路电流和节点电压，因为有些离散格式，比如梯形法，需要用到上一步的电压和电流数据，而不只是状态量。$\vec b$ 只有 L/C 支路行、变压器行和源行非零；KCL 行和电阻支路行恒为 0，因为所有激励都以支路变量的形式进入方程。
 
 正因为 $\vec b$ 保存了上一步的完整电气解，所以电容不再需要单独保存状态量，互感网络可以在需要的时候直接将电流当状态量。这样避免了引入额外的状态量：线性系统内需要单独求解的状态量只有电阻-互感器带来的状态量。发电机的 $(\Omega, \delta)$ 不进入$\mathbf K$，它在界面方程中给出各相内电势并经$\vec z$进入线性系统。
 
 在「直-交分解」下，每个通道各自满足同一套支路电流方程，因此线性系统按通道分裂为两个独立的系统
-$$\mathbf K_{\rm ac}\vec x_{{\rm ac}, n+1} = \vec b_{\rm ac}, \qquad \mathbf K_{\rm dc}\vec x_{{\rm dc}, n+1} = \vec b_{\rm dc}$$
+$$
+\mathbf K_{\rm ac}\vec x_{{\rm ac}, n+1} = \vec b_{\rm ac}, \qquad \mathbf K_{\rm dc}\vec x_{{\rm dc}, n+1} = \vec b_{\rm dc}
+$$
 交流通道即原来的复数系统；直流通道是同构的实数系统，相当于所有元件方程取$\omega = 0$并限制在实数域。这就好像是把电路复制成两份，一个直流通路一个交流通路，然后分别做计算。$\vec b$ 的结构、梯形/隐式欧拉混合格式、参考节点与方阵性的讨论对每个通道独立成立。
 
 所有岛无条件携带两个通道：每个节点电压与支路电流都包含一个实数直流分量和一个复数交流包络，分别进入两个系统。线性网络不混合通道，因此两个系统结构性独立，分别装配、分别分解、分别求解；换流器等非线性元件的通道间耦合全部在界面方程中处理（见「非线性耦合的求解」），不影响这一点。接地网络也不例外：零序电流走交流通道，大地回线电流走直流通道，两个通道的方程相互独立。不按岛区分通道类型保证了模型的自洽性：任何源可以接在任何网络上（例如直流源接交流线路是合法的），模型语义不依赖拓扑分析的结果。
@@ -281,33 +345,45 @@ $R$、$L$、$C$、$\Delta t$、$\omega$ 都出现在 $K$ 的系数里（$2L/\Del
 
 #### 电气部分对源是仿射的
 源只出现在 $\vec b$ 中（恒压源写入其约束行右端），所以 $\vec b$ 对源值 $\vec z$ 是仿射映射
-$$\vec b = \vec b_0 + \mathbf B\vec z$$
+$$
+\vec b = \vec b_0 + \mathbf B\vec z
+$$
 $\mathbf B$ 每行至多一个非零元。于是
-$$\vec x = \vec x_0 + \mathbf H\vec z, \qquad \vec x_0 = \mathbf K^{-1}\vec b_0, \qquad \mathbf H = \mathbf K^{-1}\mathbf B$$
+$$
+\vec x = \vec x_0 + \mathbf H\vec z, \qquad \vec x_0 = \mathbf K^{-1}\vec b_0, \qquad \mathbf H = \mathbf K^{-1}\mathbf B
+$$
 $\vec x_0$ 每步用一次三角回代算出；$\mathbf H$ 只依赖 $\mathbf K$，所以与数值分解同生命周期。
 
 器件方程只测到很少几个量（定子电流、交流母线电压、直流母线电压、直流电流），所以只需保留 $\mathbf H$ 中对应的行，规模为 $O(mr)$，$m$ 为受控源个数、$r$ 为测量量个数，与网络规模无关。若要省掉每步的第二次回代（见下文成本），可以存完整的 $\mathbf H$，代价是 $O(N n_u)$ 内存。
 
 #### 界面方程
 非线性器件给出源值 $\vec z = \vec g(\vec x, \vec u)$ 与自身状态方程（已离散）
-$$\vec u_{n+1} = \vec\theta(\vec u_n, \vec x_n, \vec u_{n+1}, \vec x_{n+1})$$
+$$
+\vec u_{n+1} = \vec\theta(\vec u_n, \vec x_n, \vec u_{n+1}, \vec x_{n+1})
+$$
 $\vec u$ 是器件的独立变量：发电机取 $(\delta, \Omega)$，电动势按相由 $p\Omega\Phi e^{j(\delta+\theta_k)}$ 显式给出；换流器取控制器状态量（PI 积分器、一阶滤波）与两侧的源值，触发角等代数量由它们按「换流器」一节的关系导出。控制器状态也在 $\vec u$ 里：它们不是电路元件，$\mathbf K$ 中的状态量仍然只有电阻-互感网络带来的那些。
 
 把 $\vec x = \vec x_0 + \mathbf H\vec z$ 代入，得到
-$$\vec F(\vec u) = 0, \qquad \dim\vec u = n_u$$
+$$
+\vec F(\vec u) = 0, \qquad \dim\vec u = n_u
+$$
 $n_u$ 只与器件数量及相数成正比：每台发电机 2 个实未知量（与相数无关）；每个 $n$ 相 VSC $2n+3$ 个（2 个控制状态 + 交流侧电流每相 2 个实部 + 直流侧电流），每个 $n$ 相 LCC $2n+2$ 个（1 个控制状态 + 交流侧电流每相 2 个实部 + 直流侧电压）；带交流电压外环时各多 1 个。典型系统在几十量级，与网络规模无关。
 
 以单台发电机为例，残差为
-$$\begin{aligned}
-&\delta_{n+1} - \delta_n - \frac{\Delta t}{2}\left[(p\Omega_n - \omega) + (p\Omega_{n+1} - \omega)\right] = 0,\\
-&J(\Omega_{n+1} - \Omega_n) - \frac{\Delta t}{2}\left[(T_{m,n} - T_{e,n} - D\Omega_n) + (T_{m,n+1} - T_{e,n+1} - D\Omega_{n+1})\right] = 0,
-\end{aligned}$$
+$$
+\begin{aligned}
+    &\delta_{n+1} - \delta_n - \frac{\Delta t}{2}\left[(p\Omega_n - \omega) + (p\Omega_{n+1} - \omega)\right] = 0,\\
+    &J(\Omega_{n+1} - \Omega_n) - \frac{\Delta t}{2}\left[(T_{m,n} - T_{e,n} - D\Omega_n) + (T_{m,n+1} - T_{e,n+1} - D\Omega_{n+1})\right] = 0,
+\end{aligned}
+$$
 其中 $T_e$ 由 $\vec x$ 中各相定子电流与 $\delta_{n+1}$ 给出；用「发电机」一节的近似式或含瞬态项的精确式均可，因为收敛性不受这一取舍影响。
 
 换流器的残差就是它自己的状态方程与源值定义（详见「换流器」）：$n$ 相 VSC 为 $\dot x_I$、$\dot P$ 两条，加上 $z_{{\rm ac},k}$（每相 2 条，共 $2n$ 条）与 $z_{\rm dc}$（1 条）；$n$ 相 LCC 为 $\dot x_r$ 一条，加上 $z_{{\rm ac},k}$（$2n$ 条）与 $z_{\rm dc}$（1 条）。功率平衡不单列残差：它由 $z_{\rm dc}$（VSC）或 $P_{\rm ac}$（LCC）的构造自动满足，再列一条会让方程数与未知量数不再匹配。
 
 #### Newton 迭代
-$$\vec u^{(k+1)} = \vec u^{(k)} - \left[\frac{\partial\vec F}{\partial\vec u}\right]^{-1}\vec F(\vec u^{(k)})$$
+$$
+\vec u^{(k+1)} = \vec u^{(k)} - \left[\frac{\partial\vec F}{\partial\vec u}\right]^{-1}\vec F(\vec u^{(k)})
+$$
 初值取上一步的值，热启动下通常 1–3 次迭代即收敛到 $10^{-10}$ 量级。收敛判据为 $\|\vec F\| \le \mathrm{atol} + \mathrm{rtol}\,\|\vec u\|$，不满足时该步不接受。$\partial\vec g/\partial\vec x$ 只对少数测量行非零，所以 Jacobian 中的耦合项 $\frac{\partial\vec g}{\partial\vec x}\mathbf H$ 是一个 $m \times m$ 的小矩阵（$m$ 为受控源个数）。
 
 若某步不收敛（事件、拓扑变化等），该步 $\Delta t$ 减半重试；连续失败则把该步降为隐式欧拉。这样任何情况下都不会静默发散。
