@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use crate::registry::{L10nKey, RegistryKey};
+use crate::registry::{L10nKey, RegistryId, RegistryKey};
 
 /// Tag definition: a stable key plus its displayed description.
 ///
@@ -25,7 +25,7 @@ pub struct TagDef {
 /// hashes or serializes a tag set must sort the handles by index first
 /// ([`TagSet::sorted`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TagSet(HashSet<RegistryKey<TagDef>>);
+pub struct TagSet(HashSet<RegistryId<TagDef>>);
 
 impl TagSet {
     /// An empty set.
@@ -34,12 +34,12 @@ impl TagSet {
     }
 
     /// Adds a tag.
-    pub fn insert(&mut self, tag: RegistryKey<TagDef>) {
+    pub fn insert(&mut self, tag: RegistryId<TagDef>) {
         self.0.insert(tag);
     }
 
     /// Whether the set contains a tag.
-    pub fn contains(&self, tag: RegistryKey<TagDef>) -> bool {
+    pub fn contains(&self, tag: RegistryId<TagDef>) -> bool {
         self.0.contains(&tag)
     }
 
@@ -55,8 +55,8 @@ impl TagSet {
 
     /// Handles in ascending index order, the deterministic form used by hashing,
     /// serialization and diagnostics.
-    pub fn sorted(&self) -> Vec<RegistryKey<TagDef>> {
-        let mut tags: Vec<RegistryKey<TagDef>> = self.0.iter().copied().collect();
+    pub fn sorted(&self) -> Vec<RegistryId<TagDef>> {
+        let mut tags: Vec<RegistryId<TagDef>> = self.0.iter().copied().collect();
         tags.sort_by_key(|tag| tag.index());
         tags
     }

@@ -27,10 +27,11 @@
 //! ## Content lifecycle
 //!
 //! [`Game`] loads a complete [`ContentPack`] list once and keeps it. Every
-//! document created from a pack owns a clone of that pack's registries and never
-//! consults the provider again. [`Game::reload_content`] replaces the list only
-//! when the whole load succeeds and broadcasts the new catalog; opened documents
-//! keep their registries.
+//! document created from a pack owns a clone of that pack's behavior pack and
+//! never consults the provider again. [`Game::reload_content`] replaces the list
+//! only when the whole load succeeds and broadcasts the new catalog; opened
+//! documents keep their behavior packs. Resource packs are client-owned and
+//! global; the server never loads, stores or sends them.
 //!
 //! ## Failure policy
 //!
@@ -43,10 +44,10 @@
 use crate::clock::Clock;
 use crate::connection::ConnectionManager;
 use crate::content::{validate_packs, ContentLoadError, ContentPack, ContentProvider};
+use crate::document::ServerWorkspace;
 use crate::file_io::FileIo;
 use crate::host::{Host, HostEvent};
 use crate::settings::Settings;
-use crate::document::ServerWorkspace;
 
 pub use crate::clock::TickInfo;
 
@@ -95,9 +96,9 @@ impl<'a, R: ContentProvider> Game<'a, R> {
 
     /// Reloads the content pack list from the provider.
     ///
-    /// Existing documents keep the registries they were created with; the new
-    /// list is used by later document creation and is announced to every ready
-    /// session.
+    /// Existing documents keep the behavior packs they were created with; the
+    /// new list is used by later document creation and is announced to every
+    /// ready session. The client reloads its resource pack independently.
     pub fn reload_content(&mut self) -> Result<(), ContentLoadError> {
         let _ = self;
         todo!("load, validate, replace the pack list and broadcast the catalog")

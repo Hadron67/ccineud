@@ -6,8 +6,10 @@
 //! Symbol text and variant predicates read a column through
 //! [`crate::expression::ParamSource::Output`].
 //!
-//! Output definitions are content, not runtime state: they are part of the
-//! registry, enter the content hash, and are never edited in a world.
+//! Output definitions are behavior content, not runtime state: they are part of
+//! the [`crate::registry::BehaviorPack`], enter its content hash, and are never
+//! edited in a world. The displayed name is a [`crate::registry::RegistryKey`]
+//! into the client resource pack.
 
 use ccineud_util::str::Str;
 

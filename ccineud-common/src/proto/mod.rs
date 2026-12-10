@@ -11,9 +11,9 @@
 //! document with [`s2c::ServerToClient::NewDocument`] followed by the document's
 //! objects as [`s2c::ServerToClient::DocumentUpdate`] values, and every later
 //! change travels the same way. [`s2c::ServerToClient::CloseDocument`] ends a
-//! document. Each document's [`crate::world::World`] carries its own content
-//! registry, so a registry arrives with the document that uses it rather than in
-//! the handshake.
+//! document. Each document's [`crate::world::World`] carries its own behavior
+//! pack, so a pack arrives with the document that uses it rather than in the
+//! handshake. The client's global resource pack is never sent by main.
 //!
 //! Documents are addressed by [`crate::world::DocId`], which main allocates and
 //! never reuses. The objects inside a document are addressed by [`ObjId`], also
@@ -46,8 +46,8 @@ use std::{collections::HashMap, marker::PhantomData};
 
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
-use ccineud_util::str::Str;
 
+use crate::registry::{L10nKey, RegistryKey};
 use crate::world::{Element, Line, LineGroup, Net};
 
 pub mod buffer;
@@ -110,13 +110,15 @@ pub struct ContentCatalog {
 ///
 /// Preset keys are stable within their pack and are what
 /// [`crate::proto::c2s::WorkspaceCommand::NewDocument`] carries; a
-/// `RegistryKey<MapPreset>` never crosses the wire before the document exists.
+/// `RegistryId<MapPreset>` never crosses the wire before the document exists.
+/// The display name is a stable resource key: the client resolves it against its
+/// global resource pack, because the server does not own localization data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresetInfo {
     /// Stable key inside the pack's map-preset registry.
     pub key: Box<str>,
-    /// Localized display name.
-    pub name: Str,
+    /// Stable resource key of the localized display name.
+    pub name: RegistryKey<L10nKey>,
     /// Edge length of one terrain tile in metres.
     pub tile_size_m: f32,
 }
@@ -483,7 +485,7 @@ impl Decode for PresetInfo {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(PresetInfo {
             key: String::decode(source)?.into_boxed_str(),
-            name: Str::decode(source)?,
+            name: RegistryKey::decode(source)?,
             tile_size_m: f32::decode(source)?,
         })
     }

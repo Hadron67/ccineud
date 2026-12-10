@@ -14,12 +14,13 @@
 //! extra data of a document ([`Document::extra`]); only the shared part travels
 //! between the two sides.
 //!
-//! Terrain and the content registries are part of the world: the map is
-//! infinite, but each document stores only a finite set of finite terrain
-//! regions ([`terrain::Terrain`]); outside them there is no terrain but objects
-//! may still be placed there. Terrain is bounded and the registries the world
-//! owns are immutable, so both are mirrored and saved with the rest of the
-//! object graph.
+//! Terrain and the behavior pack are part of the world: the map is infinite,
+//! but each document stores only a finite set of finite terrain regions
+//! ([`terrain::Terrain`]); outside them there is no terrain but objects may still
+//! be placed there. Terrain is bounded and the behavior pack the world owns is
+//! immutable, so both are mirrored and saved with the rest of the object graph.
+//! The client's global resource pack (localization, element metadata, symbols and
+//! models) is not part of the world and is never saved or mirrored.
 //!
 //! There are two kinds of objects:
 //! * **Elements** are placed, occupy map tiles and never move on their own. They
@@ -70,7 +71,7 @@ use crate::math::{SchematicPlacement, Transform, Vec2};
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
 use crate::registry::tile::MapPreset;
-use crate::registry::{Registries, RegistryKey};
+use crate::registry::{BehaviorPack, RegistryId};
 
 use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 
@@ -232,8 +233,10 @@ pub struct ElementInternalNet {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Element {
     /// Definition.
-    pub proto: RegistryKey<ElementDef>,
-    /// Player-visible name; empty means the UI derives one from the definition.
+    pub proto: RegistryId<ElementDef>,
+    /// Player-visible name; empty means the UI derives one from the element's
+    /// metadata in the client resource pack, keyed by the definition's stable
+    /// key.
     pub display_name: Box<str>,
     /// Parameter values in definition order.
     pub params: Vec<Value>,
@@ -258,7 +261,7 @@ pub struct Element {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     /// Definition.
-    pub proto: RegistryKey<LineDef>,
+    pub proto: RegistryId<LineDef>,
     /// Player-visible name; empty means the UI derives one.
     pub display_name: Box<str>,
     /// Endpoint attached to the first element port.
@@ -338,7 +341,7 @@ impl fmt::Display for WorldError {
     }
 }
 
-/// The electrical world: registries, terrain, simulation run state and the
+/// The electrical world: behavior pack, terrain, simulation run state and the
 /// object arenas.
 ///
 /// The map is infinite, but terrain is bounded: [`World::terrain`] holds a
@@ -348,29 +351,30 @@ impl fmt::Display for WorldError {
 /// session-only translation tables of [`crate::proto::DocumentIds`], which are
 /// not stored here.
 ///
-/// The world is the sole authority of its content: the [`Registries`] acquired
-/// when it was created live inside it and never change afterwards. Two worlds
-/// may hold different registries. Opening a saved world decodes its own
-/// registries from the save; the platform content provider is only consulted
-/// when a new, empty world is created.
+/// The world is the sole authority of its behavior content: the [`BehaviorPack`]
+/// acquired when it was created lives inside it and never changes afterwards.
+/// Two worlds may hold different behavior packs. Opening a saved world decodes
+/// its own pack from the save; the platform content provider is only consulted
+/// when a new, empty world is created. The client's global resource pack is not
+/// part of the world.
 ///
 /// Elements are placed by their transform; lines connect element ports and may
 /// pass through element waypoints. Neither placement is restricted by the
 /// terrain regions: objects may sit outside every region.
 ///
-/// [`World`] is encoded as its registries, then its finite terrain, then its
+/// [`World`] is encoded as its behavior pack, then its finite terrain, then its
 /// [`SimState`], then the object arenas (nets, elements, lines and manual line
 /// groups).
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
-    /// Content this world was created against; immutable for its lifetime.
-    regs: Registries,
+    /// Behavior pack this world was created against; immutable for its lifetime.
+    pack: BehaviorPack,
     pub data: WorldData,
 }
 
 impl World {
-    pub fn regs_and_data_mut(&mut self) -> (&Registries, &mut WorldData) {
-        (&self.regs, &mut self.data)
+    pub fn behavior_pack_and_data_mut(&mut self) -> (&BehaviorPack, &mut WorldData) {
+        (&self.pack, &mut self.data)
     }
 }
 
@@ -417,33 +421,35 @@ pub struct DisconnectChange {
 }
 
 impl World {
-    /// A blank world on top of the registries it will own: no object and no
+    /// A blank world on top of the behavior pack it will own: no object and no
     /// terrain.
     ///
-    /// The world takes ownership of `regs` and becomes their sole authority;
-    /// they cannot be replaced afterwards. This is the only construction path
-    /// that receives registries from the content provider. A saved world is
+    /// The world takes ownership of `pack` and becomes its sole authority; it
+    /// cannot be replaced afterwards. This is the only construction path that
+    /// receives a behavior pack from the content provider. A saved world is
     /// rebuilt with [`World::decode`](Decode::decode) instead.
     ///
     /// A new document installs its terrain from the map preset with
     /// [`World::apply_preset`]; the simulation starts paused at time zero.
-    pub fn new(regs: Registries) -> World {
+    pub fn new(pack: BehaviorPack) -> World {
+        let _ = pack;
         todo!()
     }
 
-    /// The immutable content tables this world was created against.
-    pub fn regs(&self) -> &Registries {
-        &self.regs
+    /// The immutable behavior pack this world was created against.
+    pub fn behavior_pack(&self) -> &BehaviorPack {
+        &self.pack
     }
 
     /// Replaces the terrain with the finite regions generated from a map preset.
     ///
     /// The preset's regions are initialized from their
     /// [`MapRegion`](crate::registry::tile::MapRegion) sources and validated
-    /// against [`World::regs`]. This is the creation path of a new document; the
-    /// runtime edits use [`World::set_tiles`], [`World::add_terrain_region`] and
-    /// [`World::remove_terrain_region`]. The preset only replaces terrain; the
-    /// simulation run state is whatever [`World::new`] installed.
+    /// against [`World::behavior_pack`]. This is the creation path of a new
+    /// document; the runtime edits use [`World::set_tiles`],
+    /// [`World::add_terrain_region`] and [`World::remove_terrain_region`]. The
+    /// preset only replaces terrain; the simulation run state is whatever
+    /// [`World::new`] installed.
     pub fn apply_preset(&mut self, preset: &MapPreset) -> Result<(), TerrainError> {
         let _ = preset;
         todo!("generate the preset's finite regions into self.terrain")
@@ -601,7 +607,7 @@ impl World {
     /// [`World::connect`]'s job.
     pub fn add_element(
         &mut self,
-        proto: RegistryKey<ElementDef>,
+        proto: RegistryId<ElementDef>,
         transform: Transform,
     ) -> Result<Id<Element>, WorldError> {
         let _ = self;
@@ -632,7 +638,7 @@ impl World {
     /// normalized to `from <= to`. A failed call leaves the world unchanged.
     pub fn add_line(
         &mut self,
-        proto: RegistryKey<LineDef>,
+        proto: RegistryId<LineDef>,
         from: ElementPortRef,
         to: ElementPortRef,
         waypoints: Vec<WaypointPortRef>,
@@ -759,37 +765,39 @@ impl World {
     }
 }
 
-/// Encodes a world together with the registries it owns.
+/// Encodes a world together with the behavior pack it owns.
 ///
-/// Layout: the [`Registries`] first (schema version, content hash and every
-/// table), then the finite terrain, the [`SimState`], and the object arenas in
-/// fixed order (nets, elements, lines, manual line groups). Element instances are written whole, including their
-/// internal networks and element-private nodes, so a decoded document
-/// reproduces the same internal topology without recomputing it. Vacant slots
-/// are preserved (`Slab::entry` / `Slab::from_entries`) so handles in other
-/// parts of the document keep addressing the same objects.
+/// Layout: the [`BehaviorPack`] first (schema version, content hash and every
+/// behavior table), then the finite terrain, the [`SimState`], and the object
+/// arenas in fixed order (nets, elements, lines, manual line groups). Element
+/// instances are written whole, including their internal networks and
+/// element-private nodes, so a decoded document reproduces the same internal
+/// topology without recomputing it. Vacant slots are preserved (`Slab::entry` /
+/// `Slab::from_entries`) so handles in other parts of the document keep
+/// addressing the same objects.
 ///
-/// The registries are part of the world, so a save needs no external content
-/// header and no external registry argument.
+/// The behavior pack is part of the world, so a save needs no external content
+/// header and no external registry argument. The client's resource pack is never
+/// encoded.
 impl Encode for World {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         let _ = (sink, self);
-        todo!("write the registries, the terrain, the simulation state and the arenas")
+        todo!("write the behavior pack, the terrain, the simulation state and the arenas")
     }
 }
 
 /// Decodes a world written by [`World::encode`](Encode::encode).
 ///
-/// The registries are decoded first and their schema is checked against
+/// The behavior pack is decoded first and its schema is checked against
 /// [`crate::registry::SCHEMA_VERSION`]; a mismatching schema is rejected before
 /// any table is reinterpreted. The decoded terrain, tile states and object
-/// references are validated against those registries. A corrupted save is
-/// rejected here; it is never silently reinterpreted against the platform's
-/// current content.
+/// references are validated against that pack. A corrupted save is rejected
+/// here; it is never silently reinterpreted against the platform's current
+/// content. The resource pack takes no part in the save.
 impl Decode for World {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         let _ = source;
-        todo!("read the registries, the terrain, the simulation state and the arenas")
+        todo!("read the behavior pack, the terrain, the simulation state and the arenas")
     }
 }
 
@@ -882,11 +890,12 @@ impl Default for SimState {
 /// is stored as [`Document::shared`]; each side adds its own private
 /// [`Document::extra`] on top and never sends it.
 ///
-/// The content registry inside [`SharedDocumentPart::world`] belongs to that
-/// world. It is encoded by the world's own codec and travels in
+/// The behavior pack inside [`SharedDocumentPart::world`] belongs to that world.
+/// It is encoded by the world's own codec and travels in
 /// [`crate::proto::s2c::ServerToClient::NewDocument`] when the document is
-/// introduced; a replica builds its world from the same registry. It is never a
-/// session-wide value and never changes after the world is created.
+/// introduced; a replica builds its world from the same pack. It is never a
+/// session-wide value and never changes after the world is created. The client's
+/// global resource pack is not part of the shared document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SharedDocumentPart {
     /// The document's electrical object world, its terrain and its simulation
@@ -1047,25 +1056,22 @@ impl<E> Default for Workspace<E> {
 mod tests {
     use super::{DocumentStatus, SimState};
     use crate::registry::tile::TileRegistry;
-    use crate::registry::{ContentHash, Registries, Registry, SCHEMA_VERSION};
+    use crate::registry::{BehaviorPack, ContentHash, Registry, SCHEMA_VERSION};
 
-    fn empty_registries() -> Registries {
-        Registries {
+    fn empty_behavior_pack() -> BehaviorPack {
+        BehaviorPack {
             schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
-            l10n: Registry::default(),
             tag: Registry::default(),
             tiles: TileRegistry::default(),
             map_preset: Registry::default(),
-            symbol: Registry::default(),
-            model: Registry::default(),
             element_def: Registry::default(),
             line_def: Registry::default(),
         }
     }
 
     #[test]
-    fn a_new_world_is_paused_at_zero_and_owns_its_registries() {
+    fn a_new_world_is_paused_at_zero_and_owns_its_behavior_pack() {
         todo!()
     }
 

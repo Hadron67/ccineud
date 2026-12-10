@@ -1,37 +1,40 @@
-//! Loaded content packs and the content provider seam.
+//! Loaded behavior packs and the content provider seam.
 //!
-//! A [`ContentProvider`] returns the complete list of content packs once; calling
-//! it again reloads the list. Each pack owns a [`Registries`] value, and every
-//! world created from that pack owns a clone of it.
+//! A [`ContentProvider`] returns the complete list of behavior packs once;
+//! calling it again reloads the list. Each pack owns a [`BehaviorPack`] value, and
+//! every world created from that pack owns a clone of it.
 //!
 //! The list is validated as a whole before it becomes visible to sessions:
 //! schema, cross-table validation, content hash and pack-name uniqueness. A
 //! failed load leaves the previously loaded list untouched.
+//!
+//! Resource packs (localization, element metadata, symbols and models) are owned
+//! by the client and are never loaded, held, validated or sent by the server.
 
-use ccineud_common::content::{ContentError, ContentSource};
 use ccineud_common::content::BuiltinContent;
+use ccineud_common::content::{ContentError, ContentSource};
 use ccineud_common::proto::{ContentCatalog, ContentPackInfo, PresetInfo};
-use ccineud_common::registry::{ContentHash, ContentIssue, Registries};
+use ccineud_common::registry::{BehaviorPack, ContentHash, ContentIssue};
 
-/// One named content pack.
+/// One named behavior pack.
 #[derive(Clone, Debug)]
 pub struct ContentPack {
     /// Stable pack name; document creation addresses packs by this name.
     pub name: Box<str>,
-    /// Content tables the pack owns.
-    pub registries: Registries,
+    /// Behavior tables the pack owns.
+    pub behavior: BehaviorPack,
 }
 
 /// Failure to load or validate the content pack list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentLoadError {
-    /// The provider could not build a registry.
+    /// The provider could not build a behavior pack.
     Build(ContentError),
-    /// A registry failed cross-table validation.
+    /// A behavior pack failed cross-table validation.
     Invalid(Vec<ContentIssue>),
     /// A pack's stored hash does not match a freshly computed one.
     HashMismatch {
-        /// Hash stored in the registry.
+        /// Hash stored in the behavior pack.
         stored: ContentHash,
         /// Hash computed from the tables.
         computed: ContentHash,
@@ -45,7 +48,7 @@ impl core::fmt::Display for ContentLoadError {
         match self {
             ContentLoadError::Build(error) => write!(f, "content build failed: {error}"),
             ContentLoadError::Invalid(issues) => {
-                write!(f, "content registry is invalid ({} issue(s))", issues.len())
+                write!(f, "behavior pack is invalid ({} issue(s))", issues.len())
             }
             ContentLoadError::HashMismatch { .. } => f.write_str("content hash does not match"),
             ContentLoadError::DuplicatePack(name) => {
@@ -55,13 +58,13 @@ impl core::fmt::Display for ContentLoadError {
     }
 }
 
-/// Source of the content packs.
+/// Source of the behavior packs.
 ///
 /// Every call returns the complete list; the caller replaces the previously held
 /// list only when the whole load succeeds. The provider is never consulted per
-/// document.
+/// document, and it does not produce resource packs.
 pub trait ContentProvider {
-    /// Loads the complete content pack list.
+    /// Loads the complete behavior pack list.
     fn load(&mut self) -> Result<Vec<ContentPack>, ContentError>;
 }
 
@@ -78,10 +81,10 @@ impl BuiltinProvider {
 
 impl ContentProvider for BuiltinProvider {
     fn load(&mut self) -> Result<Vec<ContentPack>, ContentError> {
-        let registries = BuiltinContent::new().build()?;
+        let behavior = BuiltinContent::new().build()?;
         Ok(vec![ContentPack {
             name: Box::from("builtin"),
-            registries,
+            behavior,
         }])
     }
 }
@@ -107,9 +110,12 @@ pub fn catalog(packs: &[ContentPack]) -> ContentCatalog {
 }
 
 /// Map presets of one pack, in registry order.
-pub fn preset_infos(registries: &Registries) -> Vec<PresetInfo> {
-    let _ = registries;
-    todo!("resolve each map preset's stable key and localized name")
+///
+/// Each entry carries the preset's stable key and the stable resource key of its
+/// display name; the client resolves the name against its global resource pack.
+pub fn preset_infos(behavior: &BehaviorPack) -> Vec<PresetInfo> {
+    let _ = behavior;
+    todo!("resolve each map preset's stable key and resource key for its name")
 }
 
 /// Finds one pack by its stable name.

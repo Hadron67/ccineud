@@ -1,9 +1,11 @@
 //! 3D map models and their terminal anchors.
 //!
-//! A model is a list of vector/extrusion primitives in metres, model-local. Two
-//! consumers use the same data: render extrudes the polygons and draws lines for
-//! the main 3D view, and main uses the terminal and waypoint anchors to route
-//! conductors to the exact positions instead of guessing.
+//! A model is a list of vector/extrusion primitives in metres, model-local. It is
+//! part of the client's [`crate::registry::ResourcePack`], keyed by the stable key
+//! of the element definition it belongs to. The client extrudes the polygons,
+//! draws the main 3D view and uses the terminal and waypoint anchors to route
+//! conductors to the exact positions instead of guessing. The server never sees
+//! this table.
 //!
 //! Anchor contract: `external_ports[i]` is the model port of external port `i`,
 //! and there is exactly one entry per external port of the owning definition. Each

@@ -42,7 +42,7 @@
 - 内容：空地/种子/示例三种开局，预设自带起始设施。
 - 原因：与站址、内容包模板、存档/新建流程一起设计更稳；首版预设只生成地形。
 - 当前替代：`MapPreset` 只有地形区域；新建文档得到空世界。
-- 前置条件：确定开局对象模板的索引方式、与 `Registries` 的关系、模板到 `ObjId` 的分配顺序。
+- 前置条件：确定开局对象模板的索引方式、与 `BehaviorPack` 的关系、模板到 `ObjId` 的分配顺序。
 - 影响：`ccineud-common/src/registry/tile.rs`、`ccineud-common/src/content/maps.rs`、`ccineud-main/src/world.rs`、`doc/features.md` 的沙盒场景预设。
 - 验收：新建文档可选六种预设，地形与起始设施一次生成，保存重开后一致。
 
@@ -105,12 +105,23 @@
 
 **状态**：`open`
 
-- 内容：首版全部元件/线路/地块/符号/模型的真实参数、几何、美术与本地化文本。
+- 内容：首版全部元件/线路/地块的真实参数与几何，以及资源包的元素元数据、符号、模型与本地化文本。
 - 原因：框架先固定类型与校验形状；参数取值需要仿真与美术共同确定。
-- 当前替代：内容构建器只有少量占位定义（母线/断路器/负荷/电源/架空线/两种地块/一个预设）。
+- 当前替代：行为包构建器只有少量占位定义（母线/断路器/负荷/电源/架空线/两种地块/一个预设）；资源包由客户端持有，服务端不构造。
 - 前置条件：设备参数表、模型锚点、符号变体、地图方案定稿。
-- 影响：`ccineud-common/src/content/*`。
-- 验收：`BuiltinContent::build()` 非空、`validate()` 通过、首版元件清单可放置并进入核心。
+- 影响：`ccineud-common/src/content/*` 与客户端资源模块。
+- 验收：`BuiltinContent::build()` 非空、`BehaviorPack::validate()` 通过、首版元件清单可放置并进入核心。
+
+## 行为包剩余的显式本地化引用
+
+**状态**：`open`
+
+- 内容：把 `LineDef.name/desc`、`TagDef.desc`、`TileDef.display_name`、`MapPreset.name`、`ParamDef.display_name`、`OutputDef.name` 迁移到资源包或改为客户端按稳定键自动解析。
+- 原因：本轮只解耦了 `ElementDef`；这些字段仍让 `BehaviorPack` 显式引用资源包，服务端不解析它们，客户端绑定资源包时负责报告缺失。
+- 当前替代：保留 `RegistryKey<L10nKey>` 字段。
+- 前置条件：确定各类条目的同名元数据约定与参数/输出列的稳定键。
+- 影响：`ccineud-common/src/registry/{line,tag,tile,output,param}.rs`、`ccineud-common/src/proto/mod.rs`、客户端资源绑定。
+- 验收：`BehaviorPack` 中不再出现 `RegistryKey`；预设名称、参数名与输出名仍能本地化。
 
 ## 自动回路分组
 

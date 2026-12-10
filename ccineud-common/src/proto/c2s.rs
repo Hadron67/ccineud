@@ -45,7 +45,7 @@ pub enum WorkspaceCommand {
     NewDocument {
         /// Requested title; `None` lets main derive one.
         name: Option<Str>,
-        /// Stable name of the content pack that supplies the registries.
+        /// Stable name of the content pack that supplies the behavior pack.
         pack: Box<str>,
         /// Map preset stable key, or `None` for the pack default.
         preset: Option<Box<str>>,

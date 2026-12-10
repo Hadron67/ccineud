@@ -24,9 +24,11 @@
 //! carries only accept/reject status; the resulting world changes travel as the
 //! ordinary document update stream.
 //!
-//! Each document's [`crate::world::World`] carries its own content registry, so
-//! no full registry is sent in the handshake; the catalog names the available
+//! Each document's [`crate::world::World`] carries its own behavior pack, so no
+//! full registry is sent in the handshake; the catalog names the available
 //! content packs and `ListPresets`/`PresetList` query one pack's map presets.
+//! The client's global resource pack (localization, element metadata, symbols
+//! and models) is owned by the client and never sent by main.
 //!
 //! Terrain is part of each document's world. A document's finite terrain
 //! regions arrive with [`ServerToClient::NewDocument`]; later tile edits and
@@ -37,7 +39,7 @@ use ccineud_util::str::Str;
 
 use crate::proto::element::WorldUpdate;
 use crate::proto::{ContentPackInfo, CreatedObject, ObjId, PresetInfo, RequestId};
-use crate::registry::Registries;
+use crate::registry::BehaviorPack;
 use crate::world::terrain::Terrain;
 use crate::world::{DocId, Element, Line, Net, SimScheme, SimState};
 
@@ -69,22 +71,23 @@ pub enum ServerToClient {
     },
     /// Introduces a document and its metadata.
     ///
-    /// The replica builds an empty [`crate::world::World`] from `reg`, installs
-    /// `terrain` and `sim`; main then sends the document's objects as
+    /// The replica builds an empty [`crate::world::World`] from `behavior`,
+    /// installs `terrain` and `sim`; main then sends the document's objects as
     /// `DocumentUpdate` values. Sending this for an already open document is a
-    /// protocol error.
+    /// protocol error. Element names, symbols and models come from the client's
+    /// own global resource pack, keyed by the element definition's stable key.
     NewDocument {
         /// Document identity, allocated by main.
         doc: DocId,
-        /// Content registry of this document, copied from `world.regs()`.
+        /// Behavior pack of this document, copied from `world.behavior_pack()`.
         ///
-        /// The replica uses it to build its own world; the same registry is also
+        /// The replica uses it to build its own world; the same pack is also
         /// encoded in the world's save format.
-        reg: Registries,
+        behavior: BehaviorPack,
         /// Complete finite terrain of this document.
         ///
-        /// Decoded after `reg` and validated against its tile registry. Later
-        /// terrain edits arrive as ordinary document updates.
+        /// Decoded after `behavior` and validated against its tile registry.
+        /// Later terrain edits arrive as ordinary document updates.
         terrain: Terrain,
         /// Mirrored simulation run state of this document.
         sim: SimState,
@@ -262,7 +265,7 @@ pub struct Frame {
 ///
 /// For an element or a line, the value layout is the definition's
 /// [`crate::registry::output::OutputDef`] list, in declaration order; the
-/// receiver interprets `values` against the document's own content registry,
+/// receiver interprets `values` against the document's own behavior pack,
 /// which arrived with the document, not in a handshake. A net has no content
 /// definition: its values are in [`NetOutput`] order.
 #[derive(Clone, Debug, PartialEq)]

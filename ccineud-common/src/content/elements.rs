@@ -8,19 +8,21 @@
 //! A building is an element definition with no ports and no primitives; that is
 //! why there is no separate map-object definition kind.
 //!
+//! Element display names, descriptions, symbols and 3D models live in the
+//! client's resource pack under the same stable key as the definition; this
+//! builder does not produce them.
+//!
 //! Output columns are declared by definitions but the skeleton defines none yet
 //! (`doc/todo.md`).
 
 use std::collections::HashSet;
 
-use crate::expression::{Inst, Function, FunctionType, Type};
+use crate::expression::{Function, FunctionType, Inst, Type};
 use crate::registry::element::{ElementDef, ElementPrimitive, InternalNet, PortDef, SourceForm};
-use crate::registry::model::Model3DDef;
-use crate::registry::symbol::OneLineSymbolDef;
 use crate::registry::tag::{TagDef, TagSet};
-use crate::registry::{L10nKey, Registry, RegistryBuilder};
+use crate::registry::{Registry, RegistryBuilder};
 
-use super::{lookup, ContentError};
+use super::ContentError;
 
 fn inst(value: f64) -> Function {
     Function::new(
@@ -38,26 +40,15 @@ fn port(net: u16) -> PortDef {
     }
 }
 
-fn def(
-    l10n: &Registry<L10nKey>,
-    symbols: &Registry<OneLineSymbolDef>,
-    models: &Registry<Model3DDef>,
-    key: &str,
-    ports: Vec<PortDef>,
-    primitives: Vec<ElementPrimitive>,
-) -> Result<ElementDef, ContentError> {
-    Ok(ElementDef {
-        name: lookup(l10n, &format!("l10n.{key}.name"))?,
-        desc: lookup(l10n, &format!("l10n.{key}.desc"))?,
+fn def(ports: Vec<PortDef>, primitives: Vec<ElementPrimitive>) -> ElementDef {
+    ElementDef {
         tags: TagSet::new(),
         ports,
         waypoint_count: 0,
         primitives,
         params: Vec::new(),
         outputs: Vec::new(),
-        symbol: lookup(symbols, "symbol.generic")?,
-        model: lookup(models, "model.generic")?,
-    })
+    }
 }
 
 /// Builds the element definition table.
@@ -65,46 +56,23 @@ fn def(
 /// The first skeleton covers a bus, a breaker, a constant-power load and an
 /// experimental source; the remaining first-version devices, their parameters,
 /// ports and art are content work recorded in `doc/todo.md`.
-pub(super) fn build(
-    l10n: &Registry<L10nKey>,
-    _tags: &Registry<TagDef>,
-    symbols: &Registry<OneLineSymbolDef>,
-    models: &Registry<Model3DDef>,
-) -> Result<Registry<ElementDef>, ContentError> {
+pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
-    builder.add(
-        "element.bus",
-        def(
-            l10n,
-            symbols,
-            models,
-            "element.bus",
-            vec![port(0), port(1)],
-            Vec::new(),
-        )?,
-    );
+    builder.add("element.bus", def(vec![port(0), port(1)], Vec::new()));
     builder.add(
         "element.breaker",
         def(
-            l10n,
-            symbols,
-            models,
-            "element.breaker",
             vec![port(0), port(1)],
             vec![ElementPrimitive::Resistor {
                 r: inst(1e-6),
                 in_port: InternalNet::new(0),
                 out_port: InternalNet::new(1),
             }],
-        )?,
+        ),
     );
     builder.add(
         "element.load",
         def(
-            l10n,
-            symbols,
-            models,
-            "element.load",
             vec![port(0), port(1)],
             vec![ElementPrimitive::Load {
                 p: inst(1.0e6),
@@ -112,15 +80,11 @@ pub(super) fn build(
                 in_port: InternalNet::new(0),
                 out_port: InternalNet::new(1),
             }],
-        )?,
+        ),
     );
     builder.add(
         "element.source",
         def(
-            l10n,
-            symbols,
-            models,
-            "element.source",
             vec![port(0), port(1)],
             vec![ElementPrimitive::Source {
                 form: SourceForm::Voltage,
@@ -129,7 +93,7 @@ pub(super) fn build(
                 in_port: InternalNet::new(0),
                 out_port: InternalNet::new(1),
             }],
-        )?,
+        ),
     );
     builder.finish().map_err(ContentError::from)
 }

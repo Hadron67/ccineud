@@ -15,7 +15,7 @@
 //!
 //! `Terrain` only owns geometry and cell data. Whether a cell state belongs to
 //! the document's tile registry is checked by `World`, which owns the immutable
-//! registries.
+//! behavior pack.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -136,7 +136,8 @@ impl Terrain {
     /// Layout: the `tile_size_m` bits, a `u32` region count, then every region
     /// in key order: its `i32` origin, its `u32` size, and its cells. The tile
     /// registry is not written here: `World`'s codec writes the document's
-    /// registries before the terrain, and tile state validity is a world check.
+    /// behavior pack before the terrain, and tile state validity is a world
+    /// check.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         let _ = sink;
         todo!("write the tile size and the regions in key order")
@@ -177,7 +178,7 @@ pub enum TerrainError {
     /// The tile state does not belong to the document's tile registry.
     ///
     /// This is produced by `World` when it validates terrain against its
-    /// immutable registries.
+    /// immutable behavior pack.
     UnknownTile,
     /// No region contains the position or has the origin.
     NoTerrain,

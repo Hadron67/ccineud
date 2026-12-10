@@ -18,7 +18,7 @@
 //! embeds local handles ([`Element::nets`], [`Line::from_port`] and the
 //! waypoint lists), which are private to one replica and must not be trusted
 //! from the wire; the receiver rebuilds them by applying the operation against
-//! its own registry and object graph.
+//! its own behavior pack and object graph.
 //!
 //! A line is always created complete: [`WorldUpdate::NewLine`] carries both
 //! element ports and the whole waypoint list. Elements may be created floating
@@ -36,7 +36,7 @@ use crate::math::{SchematicPlacement, Transform, Vec2};
 use crate::proto::ObjId;
 use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;
-use crate::registry::RegistryKey;
+use crate::registry::RegistryId;
 use crate::world::terrain::{TerrainRegion, TileEdit, TilePos};
 use crate::world::{Element, Line, LineGroup, Net};
 
@@ -50,8 +50,8 @@ pub enum WorldUpdate {
     /// and every waypoint free.
     NewElement {
         /// Definition the instance is built from; must belong to the document's
-        /// registry.
-        proto: RegistryKey<ElementDef>,
+        /// behavior pack.
+        proto: RegistryId<ElementDef>,
         /// Placement in the world.
         transform: Transform,
         /// Identity of the new instance; allocated by main.
@@ -141,8 +141,8 @@ pub enum WorldUpdate {
     /// present. A failed call leaves the world unchanged.
     NewLine {
         /// Definition the instance is built from; must belong to the document's
-        /// registry.
-        proto: RegistryKey<LineDef>,
+        /// behavior pack.
+        proto: RegistryId<LineDef>,
         /// Element of the first endpoint.
         from_element: ObjId<Element>,
         /// External port of the first endpoint.
@@ -206,7 +206,7 @@ pub enum WorldUpdate {
     /// Adds one finite terrain region keyed by its origin.
     NewTerrainRegion {
         /// Region to insert; its tile states must belong to the document's
-        /// registry and it must not overlap an existing region.
+        /// behavior pack and it must not overlap an existing region.
         region: TerrainRegion,
     },
     /// Removes one finite terrain region by origin.
@@ -259,11 +259,12 @@ pub enum WorldUpdateRequest {
     /// Creates an element. The new identity is allocated by main.
     NewElement {
         /// Definition the instance is built from; must belong to the document's
-        /// registry.
-        proto: RegistryKey<ElementDef>,
+        /// behavior pack.
+        proto: RegistryId<ElementDef>,
         /// Placement in the world.
         transform: Transform,
-        /// Player-visible name; `None` means the definition's default.
+        /// Player-visible name; `None` means the client derives one from the element's
+        /// resource-pack metadata.
         name: Option<Str>,
         /// Parameter values in definition order.
         params: Vec<Value>,
@@ -271,8 +272,8 @@ pub enum WorldUpdateRequest {
     /// Creates a complete line between two existing element ports.
     NewLine {
         /// Definition the instance is built from; must belong to the document's
-        /// registry.
-        proto: RegistryKey<LineDef>,
+        /// behavior pack.
+        proto: RegistryId<LineDef>,
         /// Element of the first endpoint.
         from_element: ObjId<Element>,
         /// External port of the first endpoint.

@@ -17,8 +17,8 @@
 use std::collections::HashMap;
 
 use crate::connection::ConnectionManager;
-use crate::host::{ConnectionId, FileRequestId, Host, HostError, HostEvent};
 use crate::document::ServerWorkspace;
+use crate::host::{ConnectionId, FileRequestId, Host, HostError, HostEvent};
 use ccineud_common::proto::RequestId;
 use ccineud_common::world::DocId;
 
@@ -75,8 +75,10 @@ pub struct FileWrite {
 /// One completed file operation that the workspace must apply.
 ///
 /// A successful open is decoded and inserted by the workspace; the world
-/// decodes its own registries from the file, and they are sent to every session
-/// in `NewDocument`, not from a session-wide copy. The workspace replies to the
+/// decodes its own behavior pack from the file, and it is sent to every session
+/// in `NewDocument`, not from a session-wide copy. The client resolves element
+/// metadata, symbols and models against its own global resource pack. The
+/// workspace replies to the
 /// requesting session with `CommandResult::Applied` carrying the new document
 /// identity. A finished save updates the document's path, title and dirty flag
 /// and broadcasts the tab metadata as a `DocumentUpdate`; the session-facing

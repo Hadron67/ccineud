@@ -5,17 +5,17 @@
 //! change.
 
 use crate::registry::tag::TagDef;
-use crate::registry::{L10nKey, Registry, RegistryBuilder};
+use crate::registry::{Registry, RegistryBuilder, RegistryKey};
 
-use super::{lookup, ContentError};
+use super::ContentError;
 
 /// Builds the tag table.
-pub(super) fn build(l10n: &Registry<L10nKey>) -> Result<Registry<TagDef>, ContentError> {
+pub(super) fn build() -> Result<Registry<TagDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
     builder.add(
         "tag.role.device",
         TagDef {
-            desc: lookup(l10n, "l10n.tag.device.desc")?,
+            desc: RegistryKey::from_lit("l10n.tag.device.desc"),
         },
     );
     builder.finish().map_err(ContentError::from)

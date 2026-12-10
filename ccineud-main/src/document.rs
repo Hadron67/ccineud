@@ -47,8 +47,9 @@
 //! * `circuit` is compiled from that document's shared world; terrain and the
 //!   mirrored simulation state are exactly `shared.world.terrain` and
 //!   `shared.world.sim`;
-//! * the world is the sole authority of its registries (`shared.world.regs()`);
-//!   main keeps no second copy and never replaces them;
+//! * the world is the sole authority of its behavior pack
+//!   (`shared.world.behavior_pack()`); main keeps no second copy and never
+//!   replaces it;
 //! * [`crate::world::CircuitBindings`] covers exactly the elements, lines and
 //!   nets of the shared world that the circuit models: no vacant object has a
 //!   binding and no modelled object is missing one; several ports or nets may
@@ -429,9 +430,9 @@ impl ServerWorkspace {
     /// this function: [`ServerWorkspace::tick`] turns it into the correlated
     /// `CommandResult` reply for the originating session.
     ///
-    /// `packs` supplies the content registries for a newly created document; an
-    /// opened document decodes its own registries from the save. `settings` is
-    /// the initial per-document main-side settings.
+    /// `packs` supplies the behavior packs for a newly created document; an
+    /// opened document decodes its own behavior pack from the save. `settings`
+    /// is the initial per-document main-side settings.
     pub fn apply_command(
         &mut self,
         command: WorkspaceCommand,
@@ -457,7 +458,7 @@ impl ServerWorkspace {
     /// Builds the complete snapshot a new session needs.
     ///
     /// In workspace order, every open document is introduced with
-    /// [`ServerToClient::NewDocument`] (carrying the document's registries,
+    /// [`ServerToClient::NewDocument`] (carrying the document's behavior pack,
     /// terrain and simulation run state) followed by its object replay updates.
     /// A new session starts from an empty replica, so this is the only way it
     /// learns the current state without a whole-workspace message.

@@ -1,21 +1,24 @@
-//! The first content pack, gated behind the `content` Cargo feature.
+//! The first behavior pack, gated behind the `content` Cargo feature.
 //!
 //! Only `ccineud-main` enables this feature. Render depends on the same crate
 //! with the feature off and therefore compiles without any of this module: the
-//! content pack is not part of the render binary and cannot be reached from it.
+//! behavior pack is not part of the render binary and cannot be reached from it.
 //!
-//! A [`ContentSource`] constructs the complete [`Registries`] when a document
+//! A [`ContentSource`] constructs the complete [`BehaviorPack`] when a document
 //! needs content: element and line definitions, tile types and their state
-//! ranges, terrain presets, single-line symbols and 3D models with external-port
-//! and waypoint anchors. The registry is installed into the document's world and
-//! is never patched afterwards.
+//! ranges, and terrain presets. The pack is installed into the document's world
+//! and is never patched afterwards.
+//!
+//! Resource data (localization strings, element metadata, single-line symbols and
+//! 3D models) belongs to the client's global resource pack and is not built here.
+//! Behavior definitions that still reference localization entries use stable
+//! [`crate::registry::RegistryKey`] strings; the server does not resolve them.
 //!
 //! Construction contract (the determinism the content hash depends on):
-//! * one builder per table, filled in a fixed phase order: localization, tags,
-//!   tiles and terrain presets, symbols, models, then definitions that reference
-//!   them;
-//! * references are resolved by stable key (`Registry::find`), never by
-//!   insertion order;
+//! * one builder per behavior table, filled in a fixed phase order: tags, tiles,
+//!   terrain presets, then definitions that reference them;
+//! * references within the pack are resolved by stable key (`Registry::find`),
+//!   never by insertion order;
 //! * every table is sealed by [`crate::registry::RegistryBuilder`] or
 //!   [`crate::registry::tile::TileRegistryBuilder`], which sort by stable key;
 //! * the hash is computed last, from the sealed tables.
@@ -29,26 +32,21 @@
 #![allow(unused_variables)]
 
 mod elements;
-mod l10n;
 mod lines;
 mod maps;
-mod models;
-mod symbols;
 mod tags;
 mod tiles;
 
 use std::fmt;
 
-use crate::registry::{
-    ContentHash, Registries, Registry, RegistryBuildError, RegistryKey, SCHEMA_VERSION,
-};
+use crate::registry::{BehaviorPack, ContentHash, RegistryBuildError, SCHEMA_VERSION};
 
 /// Content assembly failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentError {
     /// A table could not be sealed (duplicate or empty key).
     Build(RegistryBuildError),
-    /// A definition references a key that no built table contains.
+    /// A behavior definition references a key that no built table contains.
     MissingReference(Box<str>),
     /// A definition is internally inconsistent (wrong bounds, empty variants,
     /// mismatched port counts).
@@ -73,25 +71,26 @@ impl fmt::Display for ContentError {
     }
 }
 
-/// A source of content: the seam that keeps the engine independent of the content
-/// format.
+/// A source of behavior content: the seam that keeps the engine independent of
+/// the content format.
 ///
 /// The first implementation is a Rust constructor ([`BuiltinContent`]); a data
-/// file or an external content pack can implement the same trait later without
+/// file or an external behavior pack can implement the same trait later without
 /// touching main or render. Whatever the source, the schema version and content
-/// hash contract does not change.
+/// hash contract does not change. A resource pack is client-owned and is not
+/// produced by this trait.
 pub trait ContentSource {
-    /// Registry schema version this source produces.
+    /// Behavior-pack schema version this source produces.
     fn schema(&self) -> u16 {
         SCHEMA_VERSION
     }
 
-    /// Builds the full registry. Must be deterministic: two calls return the
-    /// same tables with the same content hash.
-    fn build(&self) -> Result<Registries, ContentError>;
+    /// Builds the full behavior pack. Must be deterministic: two calls return
+    /// the same tables with the same content hash.
+    fn build(&self) -> Result<BehaviorPack, ContentError>;
 }
 
-/// The first content pack: the definitions that ship with the game.
+/// The first behavior pack: the definitions that ship with the game.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct BuiltinContent;
 
@@ -103,59 +102,43 @@ impl BuiltinContent {
 }
 
 impl ContentSource for BuiltinContent {
-    /// Builds the built-in registry through the phase-ordered assembly below.
-    fn build(&self) -> Result<Registries, ContentError> {
+    /// Builds the built-in behavior pack through the phase-ordered assembly
+    /// below.
+    fn build(&self) -> Result<BehaviorPack, ContentError> {
         assemble()
     }
 }
 
-/// Builds the built-in registry.
+/// Builds the built-in behavior pack.
 ///
-/// The main-side content provider calls this to obtain the registry for a new
+/// The main-side content provider calls this to obtain the pack for a new
 /// document; validating the result is the caller's responsibility. A failure is
 /// a content build defect.
-pub fn build_builtin() -> Result<Registries, ContentError> {
+pub fn build_builtin() -> Result<BehaviorPack, ContentError> {
     assemble()
 }
 
-/// Phase-ordered assembly of every table.
+/// Phase-ordered assembly of every behavior table.
 ///
 /// The order is the dependency order documented in the module comment; each
-/// builder receives the already sealed tables it references.
-fn assemble() -> Result<Registries, ContentError> {
-    let l10n = l10n::build()?;
-    let tag = tags::build(&l10n)?;
-    let tiles = tiles::build(&l10n)?;
-    let symbol = symbols::build(&l10n)?;
-    let model = models::build(&l10n)?;
-    let element_def = elements::build(&l10n, &tag, &symbol, &model)?;
-    let line_def = lines::build(&l10n, &tag)?;
-    let map_preset = maps::presets(&l10n, &tiles)?;
+/// builder receives the already sealed tables it references. Resource data is
+/// not assembled here.
+fn assemble() -> Result<BehaviorPack, ContentError> {
+    let tag = tags::build()?;
+    let tiles = tiles::build()?;
+    let map_preset = maps::presets(&tiles)?;
+    let element_def = elements::build(&tag)?;
+    let line_def = lines::build(&tag)?;
 
-    let mut regs = Registries {
+    let mut pack = BehaviorPack {
         schema: SCHEMA_VERSION,
         content_hash: ContentHash::ZERO,
-        l10n,
         tag,
         tiles,
         map_preset,
-        symbol,
-        model,
         element_def,
         line_def,
     };
-    regs.content_hash = regs.recompute_hash();
-    Ok(regs)
-}
-
-/// Looks a stable key up in an already sealed table, turning a miss into
-/// [`ContentError::MissingReference`].
-///
-/// This is the only way one builder may reference another table: it keeps
-/// construction independent of insertion order and gives a precise error when a
-/// definition was renamed.
-pub(crate) fn lookup<T>(table: &Registry<T>, key: &str) -> Result<RegistryKey<T>, ContentError> {
-    table
-        .find(key)
-        .ok_or_else(|| ContentError::MissingReference(Box::from(key)))
+    pack.content_hash = pack.recompute_hash();
+    Ok(pack)
 }

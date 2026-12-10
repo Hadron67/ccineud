@@ -3,13 +3,16 @@
 //! A line is an electrical branch with per-length parameters. The definition does
 //! not carry geometry: a drawn line instance stores its two element ports and the
 //! element waypoints its route passes through.
+//!
+//! Line display names and descriptions still reference the client resource pack
+//! through stable localization keys; the server does not resolve them.
 
-use crate::expression::{Inst, Function, FunctionType, Type};
+use crate::expression::{Function, FunctionType, Inst, Type};
 use crate::registry::line::{Characteristics, LineDef};
 use crate::registry::tag::{TagDef, TagSet};
-use crate::registry::{L10nKey, Registry, RegistryBuilder};
+use crate::registry::{Registry, RegistryBuilder, RegistryKey};
 
-use super::{lookup, ContentError};
+use super::ContentError;
 
 fn inst(value: f64) -> Function {
     Function::new(
@@ -22,16 +25,13 @@ fn inst(value: f64) -> Function {
 }
 
 /// Builds the line definition table.
-pub(super) fn build(
-    l10n: &Registry<L10nKey>,
-    _tags: &Registry<TagDef>,
-) -> Result<Registry<LineDef>, ContentError> {
+pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<LineDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
     builder.add(
         "line.overhead",
         LineDef {
-            name: lookup(l10n, "l10n.line.overhead.name")?,
-            desc: lookup(l10n, "l10n.line.overhead.desc")?,
+            name: RegistryKey::from_lit("l10n.line.overhead.name"),
+            desc: RegistryKey::from_lit("l10n.line.overhead.desc"),
             tags: TagSet::new(),
             params: Vec::new(),
             outputs: Vec::new(),

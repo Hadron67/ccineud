@@ -1,6 +1,6 @@
 //! Element definitions: how one kind of power-grid device is built from
 //! electrical primitives and structural primitives, what parameters it exposes,
-//! and which symbol and 3D model represent it.
+//! and the metadata the client binds to it.
 //!
 //! A definition is *content*: `ccineud-main` interprets it, `ccineud-render` only
 //! draws it. Electrical primitives name a built-in variant of `ccineud-core`;
@@ -8,24 +8,30 @@
 //! main. Main evaluates the definition's expressions, builds its fixed port
 //! structure and assembles the object.
 //!
-//! Invariants enforced by [`crate::registry::Registries::validate`]:
+//! An [`ElementDef`] carries no display name, description, single-line symbol or
+//! 3D model. The client looks those up in its global
+//! [`crate::registry::ResourcePack`] by the definition's stable key:
+//! [`ElementMeta`] for the name and description, `symbol` and `model` tables for
+//! the art. The same-name binding is automatic, so the behavior pack stores no
+//! resource reference for elements.
+//!
+//! Invariants enforced by [`crate::registry::BehaviorPack::validate`]:
 //! * every [`ElementPrimitive`] references an [`InternalNet`] that the builder
 //!   actually creates;
 //! * every expression's formal arguments resolve against the definition's
 //!   parameters or declared outputs, and its result type matches the field it
-//!   fills;
-//! * `ports.len()` matches the number of symbol anchors and the number of model
-//!   external ports;
-//! * the first variant of a symbol has no selector, so it is always renderable.
+//!   fills.
+//!
+//! Resource-level checks (the symbol and model of the element's key exist, their
+//! anchor counts match `ports`, and a symbol variant is always renderable) are
+//! the client's binding checks, not behavior-pack validation.
 
 use std::collections::HashSet;
 
 use crate::expression::Function;
 
-use super::model::Model3DDef;
 use super::output::OutputDef;
 use super::param::ParamDef;
-use super::symbol::OneLineSymbolDef;
 use super::tag::TagSet;
 use super::L10nKey;
 use super::RegistryKey;
@@ -246,10 +252,6 @@ impl ccineud_util::io::Decode for ElementPort {
 /// chaining several fixed-port bus elements with wires or a tie breaker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementDef {
-    /// Displayed name.
-    pub name: RegistryKey<L10nKey>,
-    /// Displayed description.
-    pub desc: RegistryKey<L10nKey>,
     /// Tags for rule and UI dispatch.
     pub tags: TagSet,
     /// External connection groups, in terminal order. Each of them connects
@@ -264,10 +266,6 @@ pub struct ElementDef {
     pub params: Vec<ParamDef>,
     /// Output columns in frame order.
     pub outputs: Vec<OutputDef>,
-    /// Single-line symbol.
-    pub symbol: RegistryKey<OneLineSymbolDef>,
-    /// 3D model.
-    pub model: RegistryKey<Model3DDef>,
 }
 
 impl ElementDef {
@@ -292,4 +290,18 @@ impl ElementDef {
         let _ = self;
         todo!("count the non-structural primitives")
     }
+}
+
+/// Display metadata of one element definition.
+///
+/// Stored in the client's [`crate::registry::ResourcePack`], keyed by the stable
+/// key of the [`ElementDef`] it describes. The behavior pack stores no reference
+/// to this entry: the client binds the element's definition, metadata, symbol and
+/// model by that same stable key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementMeta {
+    /// Displayed name.
+    pub name: RegistryKey<L10nKey>,
+    /// Displayed description.
+    pub desc: RegistryKey<L10nKey>,
 }

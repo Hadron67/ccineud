@@ -5,14 +5,16 @@
 //!   to compute parameters, labels and variant predicates;
 //! * [`proto`]: the messages between main and render, their payloads and their
 //!   codecs;
-//! * [`registry`]: the immutable content tables (element and line definitions,
-//!   tags, tile types with their state ranges, terrain presets, symbols and 3D
-//!   models) and their deterministic content hash;
+//! * [`registry`]: behavior tables (element and line definitions, tags, tile
+//!   types with their state ranges, terrain presets) with their deterministic
+//!   content hash, and the client-owned resource tables (localization, element
+//!   metadata, symbols and 3D models);
 //! * [`world`]: the object model (elements, nets, lines and waypoints), the
-//!   finite terrain regions, the registries and the mirrored simulation run
+//!   finite terrain regions, the behavior pack and the mirrored simulation run
 //!   state owned by each world;
-//! * `content`: the built-in content pack, compiled only with the `content`
-//!   feature, which only `ccineud-main` enables.
+//! * `content`: the built-in behavior pack, compiled only with the `content`
+//!   feature, which only `ccineud-main` enables. Resource packs are client-side
+//!   and are not built here.
 //!
 //! Rules that hold everywhere:
 //! * no I/O, no wall clock, no threads, no random numbers, no platform APIs;

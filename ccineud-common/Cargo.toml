@@ -12,8 +12,9 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
-# The built-in content pack. Only `ccineud-main` enables it; render depends on
-# this crate with the feature off so that no content code reaches its binary.
+# The built-in behavior pack. Only `ccineud-main` enables it; render depends on
+# this crate with the feature off so that no behavior content reaches its binary.
+# The client-owned resource pack is not built here.
 default = []
 content = []
 

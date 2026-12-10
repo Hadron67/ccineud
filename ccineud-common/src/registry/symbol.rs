@@ -1,5 +1,9 @@
-//! Single-line diagram symbols: the SVG-like vector art render draws for elements
-//! and lines in the single-line view.
+//! Single-line diagram symbols: the SVG-like vector art render draws in the
+//! single-line view.
+//!
+//! Symbols belong to the client's [`crate::registry::ResourcePack`] and are keyed
+//! by the stable key of the element definition they represent; the behavior pack
+//! stores no symbol reference.
 //!
 //! A symbol is authored as a *display list* of drawing instructions, in the spirit
 //! of SVG but without a document tree: render replays the list with one current
@@ -204,7 +208,7 @@ pub struct SymbolVariant {
     pub bounds: Rect,
 }
 
-/// One single-line symbol.
+/// One single-line symbol of a [`crate::registry::ResourcePack`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct OneLineSymbolDef {
     /// Displayed name (used in the content browser).
