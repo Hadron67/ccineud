@@ -18,6 +18,8 @@
 //! Invariants enforced by [`crate::registry::BehaviorPack::validate`]:
 //! * every [`ElementPrimitive`] references an [`InternalNet`] that the builder
 //!   actually creates;
+//! * the flattened terminal pairs of a per-phase primitive have one corresponding
+//!   entry in [`ElementDef::ports`], in the same order;
 //! * every expression's formal arguments resolve against the definition's
 //!   parameters or declared outputs, and its result type matches the field it
 //!   fills.
@@ -83,16 +85,15 @@ pub enum SourceForm {
 }
 
 /// The electrical arguments of [`ElementPrimitive::Generator`], one expression
-/// per field of the core generator.
+/// per non-structural field of the core generator.
 ///
 /// The fields mirror `ccineud_core::model::interface::Generator` by name and
 /// unit, so the assembler maps them without carrying a positional argument
-/// vector into the content layer. `n` and `p` must produce `U32` values; the
-/// remaining fields produce `F64` values.
+/// vector into the content layer. The phase count is not an argument: it is the
+/// number of terminal pairs the primitive declares. `p` must produce a `U32`
+/// value; the remaining fields produce `F64` values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeneratorArgs {
-    /// Number of stator phases.
-    pub n: Function,
     /// Flux amplitude.
     pub flux: Function,
     /// Pole pairs.
@@ -114,13 +115,12 @@ pub struct GeneratorArgs {
 }
 
 /// The electrical arguments of [`ElementPrimitive::Vsc`], one expression per
-/// field of the core voltage-source converter.
+/// non-structural field of the core voltage-source converter.
 ///
-/// `n` must produce a `U32` value; the remaining fields produce `F64` values.
+/// The phase count is not an argument: it is the number of AC terminal pairs
+/// the primitive declares. Every field produces an `F64` value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VscArgs {
-    /// Number of AC phases.
-    pub n: Function,
     /// Proportional gain of the DC-voltage loop.
     pub beta: Function,
     /// Integral gain of the DC-voltage loop.
@@ -142,14 +142,13 @@ pub struct VscArgs {
 }
 
 /// The electrical arguments of [`ElementPrimitive::Lcc`], one expression per
-/// field of the core line-commutated converter.
+/// non-structural field of the core line-commutated converter.
 ///
-/// `n` and `n_bridges` must produce `U32` values, `inverter` a `Bool` value and
-/// the remaining fields `F64` values.
+/// The valve-side phase count is not an argument: it is the number of AC
+/// terminal pairs the primitive declares. `n_bridges` must produce a `U32`
+/// value, `inverter` a `Bool` value and the remaining fields `F64` values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LccArgs {
-    /// Number of valve-side phases.
-    pub n: Function,
     /// Number of series bridges.
     pub n_bridges: Function,
     /// Minimum firing angle.
@@ -189,6 +188,13 @@ pub struct LccArgs {
 /// Every primitive that touches the outside world must go through a declared
 /// [`PortDef`]; a primitive that references an undeclared internal net is a
 /// content error.
+///
+/// The per-phase variants ([`ElementPrimitive::Generator`],
+/// [`ElementPrimitive::Vsc`] and [`ElementPrimitive::Lcc`]) declare one
+/// internal-net pair per terminal pair. The pairs flatten in the core's terminal
+/// order, the first net of a pair being the non-return terminal, and their count
+/// is the device's phase count; the definition's external [`PortDef`] list must
+/// expose the flattened terminals in that same order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ElementPrimitive {
     /// Ideal resistor between two internal ports.
@@ -240,29 +246,30 @@ pub enum ElementPrimitive {
     },
     /// Synchronous generator interface device.
     Generator {
-        /// Input port.
-        input_port: InternalNet,
-        /// Output port.
-        output_port: InternalNet,
-        /// Electrical arguments, one expression per core field.
+        /// Stator phase terminals, one internal-net pair per phase, in core
+        /// terminal order.
+        ports: Vec<(InternalNet, InternalNet)>,
+        /// Electrical arguments, one expression per electrical core field.
         args: GeneratorArgs,
     },
     /// Voltage-source converter interface device.
     Vsc {
-        /// Input port.
-        in_port: InternalNet,
-        /// Output port.
-        out_port: InternalNet,
-        /// Electrical arguments, one expression per core field.
+        /// AC phase terminals, one internal-net pair per phase, in core terminal
+        /// order.
+        ac_ports: Vec<(InternalNet, InternalNet)>,
+        /// DC terminals (non-return, return).
+        dc_port: (InternalNet, InternalNet),
+        /// Electrical arguments, one expression per electrical core field.
         args: VscArgs,
     },
     /// Line-commutated converter interface device.
     Lcc {
-        /// Input port.
-        in_port: InternalNet,
-        /// Output port.
-        out_port: InternalNet,
-        /// Electrical arguments, one expression per core field.
+        /// AC phase terminals, one internal-net pair per phase, in core terminal
+        /// order.
+        ac_ports: Vec<(InternalNet, InternalNet)>,
+        /// DC terminals (non-return, return).
+        dc_port: (InternalNet, InternalNet),
+        /// Electrical arguments, one expression per electrical core field.
         args: LccArgs,
     },
     /// Structural: grounding point of an internal network.
@@ -339,8 +346,9 @@ impl ccineud_util::io::Decode for ElementPort {
 ///
 /// The port list is fixed by the definition: there is no dimension table or
 /// per-instance port count. A device with a different terminal count or phase
-/// count is a different definition, and a bus that needs more taps is built by
-/// chaining several fixed-port bus elements with wires or a tie breaker.
+/// count is a different definition; the phase count of a per-phase primitive is
+/// the number of terminal pairs it declares. A bus that needs more taps is built
+/// by chaining several fixed-port bus elements with wires or a tie breaker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementDef {
     /// Tags for rule and UI dispatch.
@@ -417,8 +425,8 @@ impl ccineud_util::io::Decode for SourceForm {
     }
 }
 
-/// Encoded in declaration order: `n`, `flux`, `p`, `j`, `d`, `k_g`, `p_m`,
-/// `t_max`, `omega_ref`, `freq_weight`.
+/// Encoded in declaration order: `flux`, `p`, `j`, `d`, `k_g`, `p_m`, `t_max`,
+/// `omega_ref`, `freq_weight`.
 impl ccineud_util::io::Encode for GeneratorArgs {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
@@ -438,8 +446,8 @@ impl ccineud_util::io::Decode for GeneratorArgs {
     }
 }
 
-/// Encoded in declaration order: `n`, `beta`, `k_i`, `tau_i`, `p_max`,
-/// `i_max`, `p_loss`, `u_dc_ref`, `q_ref`, `k_aw`.
+/// Encoded in declaration order: `beta`, `k_i`, `tau_i`, `p_max`, `i_max`,
+/// `p_loss`, `u_dc_ref`, `q_ref`, `k_aw`.
 impl ccineud_util::io::Encode for VscArgs {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
@@ -459,7 +467,7 @@ impl ccineud_util::io::Decode for VscArgs {
     }
 }
 
-/// Encoded in declaration order: `n`, `n_bridges`, `alpha_min`, `alpha_max`,
+/// Encoded in declaration order: `n_bridges`, `alpha_min`, `alpha_max`,
 /// `i_max`, `p_loss`, `gamma_ref`, `i_d_ref`, `k_r`, `beta_r`, `k_aw`,
 /// `inverter`.
 impl ccineud_util::io::Encode for LccArgs {

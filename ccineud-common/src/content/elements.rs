@@ -105,10 +105,8 @@ pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, Co
         def(
             vec![port(0), port(1)],
             vec![ElementPrimitive::Generator {
-                input_port: InternalNet::new(0),
-                output_port: InternalNet::new(1),
+                ports: vec![(InternalNet::new(0), InternalNet::new(1))],
                 args: GeneratorArgs {
-                    n: count(1),
                     flux: inst(1.0),
                     p: count(1),
                     j: inst(1.0),
