@@ -377,14 +377,6 @@ impl State {
             index += 1;
         }
     }
-
-    /// Reads an `x` slot of one channel as a real value.
-    pub fn x_value(&self, channel: Channel, index: usize) -> f64 {
-        match channel {
-            Channel::Dc => self.x_dc.get(index).copied().unwrap_or(0.0),
-            Channel::Ac => self.x_ac.get(index).map(|value| value.re).unwrap_or(0.0),
-        }
-    }
 }
 
 /// `x` index of a node voltage / group current / extra unknown.

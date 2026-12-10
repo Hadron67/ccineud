@@ -818,6 +818,8 @@ world.clear_events()        → ()
 world.next_event_time()     → Option<f64>
 world.reset()               → Result<(), Diagnostics>
 world.state()               → StateInfo
+world.state_ref()           → &State                      # 只读运行状态（快照移除后的临时低层视图）
+world.output_columns()      → Result<&[f64], Diagnostics> # 惰性刷新并读取元件声明列
 world.config()              → &Config
 world.set_config(config)    → Result<(), Diagnostics>        # 只改运行时可调项
 world.export_state()        → StateBlob
@@ -826,8 +828,11 @@ world.import_state(blob)    → Result<(), Diagnostics>
 world.import_state_from(source) → Result<(), Diagnostics>    # 从 &mut R 流式读入
 World::restore(blob)        → Result<World, Diagnostics>     # 从 blob 整体还原（配置、网表、事件与状态）
 World::restore_from(source) → Result<World, Diagnostics>     # 从任意字节源整体还原
+World::from_netlist_and_state(config, netlist, state) → Result<World, Diagnostics> # 当前解码侧还原入口
 world.set_scheme_window(scheme, window) → Result<(), Diagnostics>
 ```
+
+当前实现尚未提供事件表、snapshot 与 blob 级 `export_state`/`import_state`；上表中的这些条目是目标 API。`state_ref`/`output_columns` 是快照移除后的临时只读出口，`from_netlist_and_state` 是当前唯一的解码侧还原入口。
 
 - `config` 只含仿真参数与初值方案：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、最大尝试次数、隐式欧拉窗口、$\omega$ 更新间隔、$\omega$ 参考值、`H` 的存储模式、初值方案 `init`（通道声明 + 初值表，纯数据，见「初值与清零」）、事件表容量。不含墙钟、随机种子或线程数，也不含回调：`init` 是纯数据，因此 `Compiled` 只是「网表 + 配置」的函数，整份配置能进存档摘要，也随存档保存（见下）。
 - `config()` 是只读借用。`set_config` 只接受运行时可调项（`atol`/`rtol`/`max_iter`/`max_attempts`/`implicit_euler_window`/`omega_update_interval`/`h_mode`/不减小的 `event_capacity`）；`step_levels`、`omega_ref` 与 `init` 在构造后固定，改了返回 `ConfigImmutable` 且世界不变。`h_mode` 改变会把所有块标为数值级失效，`omega_update_interval` 改变会把下一次频率更新重排到 `t + interval`。配置先在完整校验通过后才整体替换；有待提交编辑时返回 `EditsPending`。

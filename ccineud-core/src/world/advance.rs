@@ -53,14 +53,14 @@ impl Circuit {
                 .with_message("the scheme window must be finite and non-negative")]);
         }
         let until = match scheme {
-            Scheme::ImplicitEuler => self.state_ref().t + window,
-            Scheme::Trapezoidal => self.state_ref().t,
+            Scheme::ImplicitEuler => self.state.t + window,
+            Scheme::Trapezoidal => self.state.t,
         };
         if !until.is_finite() {
             return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
                 .with_message("the scheme window end is not representable")]);
         }
-        self.state_mut().implicit_until = until;
+        self.state.implicit_until = until;
         Ok(())
     }
 
@@ -68,28 +68,26 @@ impl Circuit {
     pub fn advance(&mut self, until: f64) -> Result<StepReport, Diagnostics> {
         self.ensure_not_editing()?;
         self.ensure_numbering()?;
-        let config_diagnostics = self.config_ref().validate();
+        let config_diagnostics = self.config.validate();
         if has_error(&config_diagnostics) {
             return Err(config_diagnostics);
         }
         let mut warnings = Diagnostics::new();
-        while self.state_ref().t < until {
-            if self.state_ref().t
-                >= self.state_ref().next_omega_update - 1e-12 * (1.0 + self.state_ref().t.abs())
-            {
+        while self.state.t < until {
+            if self.state.t >= self.state.next_omega_update - 1e-12 * (1.0 + self.state.t.abs()) {
                 self.update_omega(&mut warnings);
             }
             self.ensure_numeric()?;
             // The step is truncated at the next frequency-update boundary so
             // the update lands exactly on a step boundary.
             let mut stop = until;
-            if self.state_ref().next_omega_update < stop {
-                stop = self.state_ref().next_omega_update;
+            if self.state.next_omega_update < stop {
+                stop = self.state.next_omega_update;
             }
-            if stop <= self.state_ref().t {
+            if stop <= self.state.t {
                 stop = until;
             }
-            let scheme = if self.state_ref().t < self.state_ref().implicit_until {
+            let scheme = if self.state.t < self.state.implicit_until {
                 Scheme::ImplicitEuler
             } else {
                 Scheme::Trapezoidal
@@ -111,41 +109,39 @@ impl Circuit {
             )?;
         }
         Ok(StepReport {
-            t: self.state_ref().t,
-            dt: self.state_ref().dt,
-            steps: self.state_ref().step_count,
-            rejected: self.state_ref().rejected_steps,
-            scheme: self.state_ref().scheme,
+            t: self.state.t,
+            dt: self.state.dt,
+            steps: self.state.step_count,
+            rejected: self.state.rejected_steps,
+            scheme: self.state.scheme,
             warnings,
         })
     }
 
     /// Advances by a relative amount.
     pub fn advance_for(&mut self, dt: f64) -> Result<StepReport, Diagnostics> {
-        self.advance(self.state_ref().t + dt)
+        self.advance(self.state.t + dt)
     }
 
     /// Performs one step (or applies one frequency update).
     pub fn step(&mut self) -> Result<StepReport, Diagnostics> {
         self.ensure_not_editing()?;
         self.ensure_numbering()?;
-        let config_diagnostics = self.config_ref().validate();
+        let config_diagnostics = self.config.validate();
         if has_error(&config_diagnostics) {
             return Err(config_diagnostics);
         }
         let mut warnings = Diagnostics::new();
-        if self.state_ref().t
-            >= self.state_ref().next_omega_update - 1e-12 * (1.0 + self.state_ref().t.abs())
-        {
+        if self.state.t >= self.state.next_omega_update - 1e-12 * (1.0 + self.state.t.abs()) {
             self.update_omega(&mut warnings);
         }
         self.ensure_numeric()?;
         let max_step = self.config.step_levels.iter().copied().fold(0.0, f64::max);
-        let mut stop = self.state_ref().t + max_step;
-        if self.state_ref().next_omega_update < stop {
-            stop = self.state_ref().next_omega_update;
+        let mut stop = self.state.t + max_step;
+        if self.state.next_omega_update < stop {
+            stop = self.state.next_omega_update;
         }
-        let scheme = if self.state_ref().t < self.state_ref().implicit_until {
+        let scheme = if self.state.t < self.state.implicit_until {
             Scheme::ImplicitEuler
         } else {
             Scheme::Trapezoidal
@@ -166,21 +162,21 @@ impl Circuit {
             &mut warnings,
         )?;
         Ok(StepReport {
-            t: self.state_ref().t,
-            dt: self.state_ref().dt,
-            steps: self.state_ref().step_count,
-            rejected: self.state_ref().rejected_steps,
-            scheme: self.state_ref().scheme,
+            t: self.state.t,
+            dt: self.state.dt,
+            steps: self.state.step_count,
+            rejected: self.state.rejected_steps,
+            scheme: self.state.scheme,
             warnings,
         })
     }
 
     /// Weighted reference-frequency update; only the AC channel is affected.
-    pub(crate) fn update_omega(&mut self, warnings: &mut Diagnostics) {
-        match reported_frequency(self.compiled_ref(), self.state_ref()) {
+    pub(super) fn update_omega(&mut self, warnings: &mut Diagnostics) {
+        match reported_frequency(&self.compiled, &self.state) {
             Some(omega) => {
-                if omega != self.state_ref().omega {
-                    self.state_mut().omega = omega;
+                if omega != self.state.omega {
+                    self.state.omega = omega;
                     // A frequency change only redoes the AC coefficients; the
                     // record lets `ensure_numeric` rebuild exactly those blocks.
                     self.mark_omega_dirty();
@@ -189,12 +185,12 @@ impl Circuit {
             None => warnings.push(Diagnostic::warning(Code::FrequencyUpdateSkipped)),
         }
         let interval = self.config.omega_update_interval;
-        let mut next = self.state_ref().next_omega_update;
-        let now = self.state_ref().t;
+        let mut next = self.state.next_omega_update;
+        let now = self.state.t;
         let tolerance = 1e-12 * (1.0 + now.abs());
         while next <= now + tolerance {
             next += interval;
         }
-        self.state_mut().next_omega_update = next;
+        self.state.next_omega_update = next;
     }
 }

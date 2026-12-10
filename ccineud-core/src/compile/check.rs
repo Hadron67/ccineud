@@ -54,7 +54,7 @@ fn push_element_error(
 
 impl Builder<'_> {
     /// Handle, two-way index, declaration and parameter checks.
-    pub(crate) fn check_basic(&mut self) {
+    pub(super) fn check_basic(&mut self) {
         let element_count = self.netlist.elements.capacity();
         for index in 0..element_count {
             let Some(element) = self.netlist.elements.get(index as u32) else {
@@ -136,7 +136,7 @@ impl Builder<'_> {
 
     /// Plan-level checks: row counts, term ranges, source columns, channel
     /// shape equality and extra-unknown coverage.
-    pub(crate) fn check_plans(&mut self) {
+    pub(super) fn check_plans(&mut self) {
         let element_count = self.netlist.elements.capacity();
         for index in 0..element_count {
             let id = Id::<Element>::new(index as u32);
@@ -181,7 +181,7 @@ impl Builder<'_> {
     }
 
     /// Checks that need the densified topology and the numbering.
-    pub(crate) fn check_topology(&mut self) {
+    pub(super) fn check_topology(&mut self) {
         let topology = self.topology.clone().expect("topology built");
         let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
         check_measure_targets(

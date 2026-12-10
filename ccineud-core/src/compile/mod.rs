@@ -54,7 +54,7 @@ pub struct Cluster {
     /// Inputs of the symbolic analysis besides the `K` pattern itself, kept so
     /// that a rebuild can tell whether this cluster's factorisation still
     /// applies; see [`PendingCompiled`].
-    pub(crate) symbolic_key: Option<SymbolicKey>,
+    symbolic_key: Option<SymbolicKey>,
 }
 
 /// Everything the symbolic analysis reads besides the `K` pattern.
@@ -65,7 +65,7 @@ pub struct Cluster {
 /// factorisations. The global block slots are not part of it: their numbering
 /// never reaches the analysis.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SymbolicKey {
+struct SymbolicKey {
     /// Number of node-voltage columns (the leading tableau columns/rows).
     node_count: u32,
     /// Element-local equation blocks, in numbering order.
@@ -103,7 +103,8 @@ impl PendingCompiled {
     ///
     /// Tests only.
     #[cfg(test)]
-    pub(crate) fn transfers(&self) -> &[(usize, usize)] {
+    #[cfg(test)]
+    fn transfers(&self) -> &[(usize, usize)] {
         &self.transfers
     }
 
@@ -372,12 +373,6 @@ impl Compiled {
         self.x_len[channel.index()]
     }
 
-    /// Row length of one channel.
-    #[inline]
-    pub fn row_len(&self, channel: Channel) -> u32 {
-        self.row_len[channel.index()]
-    }
-
     /// Tags the product with the numbering version of the state it pairs with.
     ///
     /// `compile` is a pure function of the netlist, so it cannot know the
@@ -396,7 +391,7 @@ pub type InitChannels = [bool; Channel::COUNT];
 /// A measurement declaration captured while filling specs, before blocks and
 /// numbering exist.
 #[derive(Clone, Debug)]
-pub(crate) struct MeasureMeta {
+struct MeasureMeta {
     pub element: Id<Element>,
     pub channel: Channel,
     pub target: MeasureTarget,
@@ -504,7 +499,7 @@ pub fn check_with(netlist: &Netlist, init_channels: InitChannels) -> Diagnostics
 /// Submodules of `compile` implement their step as an inherent method on it;
 /// the fields are crate-visible so that they can cooperate without a second
 /// layer of wrapper types.
-pub(crate) struct Builder<'a> {
+struct Builder<'a> {
     pub netlist: &'a Netlist,
     pub init_channels: InitChannels,
     pub topo_epoch: u32,
@@ -544,7 +539,7 @@ pub(crate) struct Builder<'a> {
 
 /// Local numbering of one cluster.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ClusterNumbering {
+struct ClusterNumbering {
     /// Nodes of the cluster in numbering order (islands, then node index).
     pub nodes: Vec<u32>,
     pub node_voltage_count: u32,
@@ -966,12 +961,7 @@ fn range_option(range: &Range<u32>) -> Option<Range<u32>> {
 }
 
 /// Interface-source `z` slots of a plan, in allocation order.
-pub(crate) fn interface_z_slot(
-    plan: &ElementPlan,
-    channel: Channel,
-    dc_slots: u32,
-    z_start: u32,
-) -> Vec<u32> {
+fn interface_z_slot(plan: &ElementPlan, channel: Channel, dc_slots: u32, z_start: u32) -> Vec<u32> {
     let mut result = Vec::new();
     let mut offset = match channel {
         Channel::Dc => 0,
@@ -988,7 +978,7 @@ pub(crate) fn interface_z_slot(
 }
 
 /// Counts the real interface slots of the `Interface` columns of a plan.
-pub(crate) fn plan_interface_slots(plan: &ElementPlan) -> u32 {
+fn plan_interface_slots(plan: &ElementPlan) -> u32 {
     plan.rhs
         .iter()
         .filter(|rhs| rhs.origin == Origin::Interface)

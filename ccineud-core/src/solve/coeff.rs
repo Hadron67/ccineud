@@ -42,7 +42,7 @@ pub struct TimeCtx {
 }
 
 /// Matrices of one freshly assembled block.
-pub(crate) enum BlockMatrices {
+pub(super) enum BlockMatrices {
     Dc {
         k: SparseMatrix<f64>,
         c: SparseMatrix<f64>,
@@ -70,7 +70,7 @@ fn stamp_ctx(channel: Channel, ctx: BuildCtx, t: f64, phi: f64) -> StampCtx {
 ///
 /// The `Data` values written here use `t = 0`, `phi = 0` and are provisional;
 /// `refresh_sources` overwrites them before the first step.
-pub(crate) fn fill_all_coefficients(
+pub(super) fn fill_all_coefficients(
     compiled: &Compiled,
     netlist: &Netlist,
     ctx: BuildCtx,
@@ -114,7 +114,7 @@ pub(crate) fn fill_all_coefficients(
 }
 
 /// Re-fills one element's coefficients on one channel.
-pub(crate) fn refresh_element(
+pub(super) fn refresh_element(
     compiled: &Compiled,
     netlist: &Netlist,
     index: usize,
@@ -134,7 +134,7 @@ pub(crate) fn refresh_element(
 }
 
 /// Assembles one block's `K`, `C` and bias vector.
-pub(crate) fn assemble_block(
+pub(super) fn assemble_block(
     compiled: &Compiled,
     coefficients: &[Option<[Coefficients; 2]>],
     block_index: usize,
@@ -272,7 +272,7 @@ impl Numeric {
 
 /// Converts a coefficient to the DC channel's real scalar.
 #[inline]
-pub(crate) fn dc_value(value: Complex64) -> f64 {
+pub(super) fn dc_value(value: Complex64) -> f64 {
     debug_assert!(
         value.im == 0.0,
         "DC-channel coefficients must be real, got {value:?}"
@@ -281,7 +281,7 @@ pub(crate) fn dc_value(value: Complex64) -> f64 {
 }
 
 /// Installs assembled matrices into one cluster's numeric record.
-pub(crate) fn install_block(
+pub(super) fn install_block(
     cluster: &mut ClusterNumeric,
     channel: Channel,
     matrices: BlockMatrices,

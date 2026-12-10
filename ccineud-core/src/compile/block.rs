@@ -116,27 +116,13 @@ pub struct Block {
     pub group_currents: Vec<GroupCurrent>,
 }
 
-impl Block {
-    /// Global row of a local row.
-    #[inline]
-    pub fn row(&self, local: u32) -> u32 {
-        self.row_start + local
-    }
-
-    /// Global `x` index of a local column.
-    #[inline]
-    pub fn column(&self, local: u32) -> u32 {
-        self.x_start + local
-    }
-}
-
 impl Builder<'_> {
     /// Decides which `(cluster, channel)` blocks are structurally zero.
     ///
     /// A block is skipped when none of its plans has a source column, no
     /// measurement references it, and the initial-value plan does not declare
     /// that the channel may carry a non-zero initial value.
-    pub(crate) fn decide_skips(&mut self) {
+    pub(super) fn decide_skips(&mut self) {
         let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
         for cluster in 0..self.clusters.len() {
             for channel in Channel::iter() {
@@ -172,7 +158,7 @@ impl Builder<'_> {
 
     /// Numbers the unknowns and rows of every cluster, then assigns the global
     /// starts of the blocks that exist.
-    pub(crate) fn number_clusters(&mut self) {
+    pub(super) fn number_clusters(&mut self) {
         let topology = self
             .topology
             .clone()

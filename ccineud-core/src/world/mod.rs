@@ -18,7 +18,7 @@ use self::dirty::Dirty;
 use crate::compile::{self, Compiled, Layout};
 use crate::config::Config;
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
-use crate::model::{Element, ElementData, Netlist, Node};
+use crate::model::{Element, Netlist, Node};
 use crate::run::{validate_initial_plan_lenient, RunWorkspace, State};
 use crate::solve::{BuildCtx, Numeric};
 use ccineud_util::id::Id;
@@ -160,7 +160,7 @@ impl Circuit {
     /// edits may legitimately have deleted the objects it refers to, and the
     /// plan does not describe the supplied run state. On success the state is
     /// stamped with a fresh numbering version and its output columns are marked
-    /// stale, exactly like [`Circuit::set_state`]. A failure leaves no circuit
+    /// stale, exactly like an in-place state installation. A failure leaves no circuit
     /// behind.
     pub fn from_netlist_and_state(
         config: Config,
@@ -342,13 +342,17 @@ impl Circuit {
 
     /// Read-only run state.
     ///
-    /// The output columns in [`State::columns`] may be stale after an edit;
-    /// call [`Circuit::output_columns`] to refresh them.
+    /// This is a read-only view for inspection and tests; it is not a mutation
+    /// path. The output columns in [`State::columns`] may be stale after an
+    /// edit; call [`Circuit::output_columns`] to refresh them.
     pub fn state_ref(&self) -> &State {
         &self.state
     }
 
     /// Refreshes and returns the declared element output columns.
+    ///
+    /// The `&mut self` is only the lazy-refresh cache: the returned slice is
+    /// read-only.
     pub fn output_columns(&mut self) -> Result<&[f64], Diagnostics> {
         self.ensure_not_editing()?;
         if self.state.columns_dirty {
@@ -366,7 +370,8 @@ impl Circuit {
     /// identity, so a state produced for a different netlist of the same shape
     /// is accepted. The decoded state's `numbering_version` is replaced with the
     /// current one and its output columns are marked stale.
-    pub fn set_state(&mut self, state: State) -> Result<(), Diagnostics> {
+    #[cfg(test)]
+    fn set_state(&mut self, state: State) -> Result<(), Diagnostics> {
         self.ensure_not_editing()?;
         validate_state(&self.compiled, &state)?;
         let mut state = state;
@@ -431,7 +436,7 @@ impl Circuit {
         self.state.columns_dirty = false;
     }
 
-    pub(crate) fn ensure_not_editing(&self) -> Result<(), Diagnostics> {
+    fn ensure_not_editing(&self) -> Result<(), Diagnostics> {
         if self.edits_pending {
             Err(vec![Diagnostic::error(Code::EditsPending)
                 .with_message("edits are pending; call finish_edits first")])
@@ -445,7 +450,7 @@ impl Circuit {
     /// The state may only be advanced against the numbering it was created
     /// for; carrying `x`/`u` into another numbering would silently reinterpret
     /// slots.
-    pub(crate) fn ensure_numbering(&self) -> Result<(), Diagnostics> {
+    fn ensure_numbering(&self) -> Result<(), Diagnostics> {
         if self.state.numbering_version != self.compiled.numbering_version {
             Err(vec![Diagnostic::error(Code::StateVersionMismatch)
                 .with_message(
@@ -461,7 +466,7 @@ impl Circuit {
     /// A structural change invalidates the whole compilation; a numeric or
     /// right-hand-side change is recorded on the blocks of the edited
     /// element's cluster.
-    pub(crate) fn mark_edit(&mut self, element: Option<Id<Element>>, level: DirtyLevel) {
+    fn mark_edit(&mut self, element: Option<Id<Element>>, level: DirtyLevel) {
         self.edits_pending = true;
         match level {
             DirtyLevel::Structure => self.dirty.mark_structure(),
@@ -493,7 +498,7 @@ impl Circuit {
 
     /// Marks every live AC block numeric-stale; a frequency change only
     /// affects the AC coefficients.
-    pub(crate) fn mark_omega_dirty(&mut self) {
+    fn mark_omega_dirty(&mut self) {
         for (cluster_index, cluster) in self.compiled.clusters.iter().enumerate() {
             if cluster.blocks[crate::model::Channel::Ac.index()].is_some() {
                 self.dirty.join(
@@ -507,7 +512,7 @@ impl Circuit {
 
     /// Marks every live block numeric-stale. Used when a configuration change
     /// invalidates the sensitivity storage for both channels.
-    pub(crate) fn mark_all_numeric_dirty(&mut self) {
+    fn mark_all_numeric_dirty(&mut self) {
         for (cluster_index, cluster) in self.compiled.clusters.iter().enumerate() {
             for channel in crate::model::Channel::ALL {
                 if cluster.blocks[channel.index()].is_some() {
@@ -518,24 +523,8 @@ impl Circuit {
         }
     }
 
-    pub(crate) fn config_ref(&self) -> &Config {
-        &self.config
-    }
-
-    pub(crate) fn state_mut(&mut self) -> &mut State {
-        &mut self.state
-    }
-
-    pub(crate) fn compiled_ref(&self) -> &Compiled {
-        &self.compiled
-    }
-
-    pub(crate) fn netlist_mut(&mut self) -> &mut Netlist {
-        &mut self.netlist
-    }
-
     /// Ensures the numeric product exists for the current state.
-    pub(crate) fn ensure_numeric(&mut self) -> Result<(), Diagnostics> {
+    fn ensure_numeric(&mut self) -> Result<(), Diagnostics> {
         self.ensure_numbering()?;
         let build = BuildCtx {
             dt: self.state.dt,
@@ -599,84 +588,35 @@ impl Circuit {
         Ok(())
     }
 
-    /// Drops the entries after a full rebuild.
-    pub(crate) fn clear_dirty(&mut self) {
-        self.dirty.clear();
-    }
-
-    /// Drops the right-hand-side entries, which need no rebuild.
-    pub(crate) fn clear_rhs_dirty(&mut self) {
-        self.dirty.clear_rhs();
-    }
-
-    /// Marks the element-column buffer stale.
+    /// Replaces the compiled product and the state it pairs with.
     ///
-    /// Edits can change parameters that `outputs` reads (for example a
-    /// converter's reactive set point), so a commit outside a step must
-    /// recompute the columns.
-    pub(crate) fn mark_outputs_stale(&mut self) {
-        self.state.columns_dirty = true;
-    }
-
-    pub(crate) fn resize_products(&mut self) {
+    /// This is the only place that swaps `Compiled` and `State`, so every
+    /// derived product (`RunWorkspace`, `Numeric`) is rebuilt or dropped
+    /// together with them.
+    fn commit_recompiled(&mut self, compiled: Compiled, state: State) {
+        debug_assert_eq!(
+            state.x_dc.len(),
+            compiled.x_len(crate::model::Channel::Dc) as usize
+        );
+        debug_assert_eq!(
+            state.x_ac.len(),
+            compiled.x_len(crate::model::Channel::Ac) as usize
+        );
+        debug_assert_eq!(state.u.len(), compiled.layout.n_u as usize);
+        debug_assert_eq!(state.u_prev.len(), compiled.layout.n_u as usize);
+        debug_assert_eq!(state.z.len(), compiled.n_z as usize);
+        debug_assert_eq!(state.y.len(), compiled.layout.n_y as usize);
+        debug_assert_eq!(state.y_prev.len(), compiled.layout.n_y as usize);
+        debug_assert_eq!(state.columns.len(), compiled.layout.n_columns as usize);
+        self.topo_epoch = compiled.topo_epoch;
+        self.numbering_version = compiled.numbering_version;
+        self.compiled = compiled;
+        self.state = state;
         self.workspace = RunWorkspace::new(&self.compiled);
-        self.state.columns_dirty = true;
         self.numeric = None;
         self.dirty.clear();
-    }
-
-    pub(crate) fn set_compiled(&mut self, compiled: Compiled) {
-        self.compiled = compiled;
-    }
-
-    /// Mutable access to the product, used when a rebuild moves the unchanged
-    /// clusters' symbolic LU out of it (see [`crate::compile::compile_reusing`]).
-    pub(crate) fn compiled_mut(&mut self) -> &mut Compiled {
-        &mut self.compiled
-    }
-
-    pub(crate) fn set_numbering_version(&mut self, version: u32) {
-        self.numbering_version = version;
-    }
-
-    pub(crate) fn numbering_version(&self) -> u32 {
-        self.numbering_version
-    }
-
-    pub(crate) fn dirty_level(&self) -> DirtyLevel {
-        self.dirty.level()
-    }
-
-    pub(crate) fn set_edits_pending(&mut self, pending: bool) {
-        self.edits_pending = pending;
-    }
-
-    pub(crate) fn edits_pending_value(&self) -> bool {
-        self.edits_pending
-    }
-
-    pub(crate) fn replace_config(&mut self, config: Config) {
-        self.config = config;
-    }
-
-    pub(crate) fn topo_epoch_value(&self) -> u32 {
-        self.topo_epoch
-    }
-
-    pub(crate) fn set_topo_epoch(&mut self, epoch: u32) {
-        self.topo_epoch = epoch;
-    }
-
-    pub(crate) fn replace_netlist(&mut self, netlist: Netlist) {
-        self.netlist = netlist;
-    }
-
-    /// Element data of a live element.
-    pub(crate) fn element_data(&self, element: Id<Element>) -> Option<&ElementData> {
-        self.netlist
-            .elements
-            .get(element.index())
-            .map(|value| &value.data)
+        self.edits_pending = false;
+        self.state.columns_dirty = true;
     }
 
     /// Assembles a circuit whose products have already been built.
@@ -1050,8 +990,8 @@ mod tests {
         let steps = world.state().step_count;
         // Simulate a state carried over from another numbering (the import /
         // carry-over path that has no structural check of its own).
-        let version = world.compiled_ref().numbering_version;
-        world.state_mut().numbering_version = version.wrapping_add(1);
+        let version = &world.compiled.numbering_version;
+        world.state.numbering_version = version.wrapping_add(1);
 
         let error = world.advance_for(0.1).expect_err("mismatch is rejected");
         assert_eq!(error[0].code, Code::StateVersionMismatch);
@@ -1073,9 +1013,9 @@ mod tests {
         let version = world.state_ref().numbering_version;
         let value = node_value(&mut world, Id::<Node>::new(2));
 
-        let mut config = world.config_ref().clone();
+        let mut config = world.config.clone();
         config.init.values[0].value = f64::NAN;
-        world.replace_config(config);
+        world.config = config;
         let error = world.reset().expect_err("invalid plan");
         assert!(error.iter().any(|item| item.code == Code::ParamNonFinite));
         // Nothing was applied: the state keeps running from where it was.
@@ -1377,7 +1317,7 @@ mod tests {
             Circuit::from_netlist_and_state(config, netlist, decoded).expect("restores");
         assert_eq!(
             restored.state_ref().numbering_version,
-            restored.compiled_ref().numbering_version
+            restored.compiled.numbering_version
         );
         assert!(restored.state_ref().columns_dirty);
         assert_eq!(
@@ -1698,7 +1638,7 @@ mod tests {
 
     fn cluster_of(world: &Circuit, element: Id<Element>) -> usize {
         world
-            .compiled_ref()
+            .compiled
             .element(element)
             .and_then(|element| element.cluster)
             .expect("cluster") as usize
@@ -1711,7 +1651,7 @@ mod tests {
         let mut world = Circuit::new(config);
         let (netlist, nodes, elements) = two_divider_netlist();
         world.load(netlist).expect("loads");
-        assert_eq!(world.compiled_ref().symbolic_reuses, 0);
+        assert_eq!(world.compiled.symbolic_reuses, 0);
         world.advance_for(0.1).expect("first step");
 
         let changed = cluster_of(&world, elements[0]);
@@ -1727,9 +1667,9 @@ mod tests {
         assert!(report.structure_changed);
 
         // Exactly the untouched cluster handed its factorisation over.
-        assert_eq!(world.compiled_ref().symbolic_reuses, 1);
-        assert!(world.compiled_ref().clusters[unchanged].symbolic.is_some());
-        assert!(world.compiled_ref().clusters[changed].symbolic.is_some());
+        assert_eq!(world.compiled.symbolic_reuses, 1);
+        assert!(world.compiled.clusters[unchanged].symbolic.is_some());
+        assert!(world.compiled.clusters[changed].symbolic.is_some());
         // The reused factor is a usable one: the next step still solves.
         world.advance_for(0.1).expect("second step");
     }
@@ -1863,14 +1803,14 @@ mod tests {
         let (mut world, _vsc) = vsc_world(0.0);
         let t = world.state().t;
         let steps = world.state().step_count;
-        let mut config = world.config_ref().clone();
+        let mut config = world.config.clone();
         // One Newton iteration with a zero convergence threshold cannot pass the
         // implicit solve, so every attempt fails and the step is rejected. This
         // is the stable failure injection the main harness relies on.
         config.max_iter = 1;
         config.atol = 0.0;
         config.rtol = 0.0;
-        world.replace_config(config);
+        world.config = config;
 
         let error = world.advance_for(0.2).expect_err("the step must fail");
         assert!(

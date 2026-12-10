@@ -9,7 +9,6 @@
 //! extrema on demand, so constructing it on the step path does not allocate.
 
 use crate::config::Config;
-use crate::scheme::Scheme;
 
 /// Fallback ladder level when the configuration declares none.
 const FALLBACK_LEVEL: f64 = 1e-3;
@@ -49,13 +48,8 @@ impl<'a> Controller<'a> {
     }
 
     /// Smallest allowed step.
-    pub fn min_step(&self) -> f64 {
+    fn min_step(&self) -> f64 {
         self.extreme(f64::min)
-    }
-
-    /// Largest allowed step.
-    pub fn max_step(&self) -> f64 {
-        self.extreme(f64::max)
     }
 
     /// Proposes a step not exceeding `remaining`.
@@ -88,15 +82,5 @@ impl<'a> Controller<'a> {
             return None;
         }
         Some((dt * 0.5).max(self.min_step()))
-    }
-
-    /// Starting scheme for a step: implicit Euler inside a requested window,
-    /// trapezoidal otherwise.
-    pub fn scheme(&self, t: f64, implicit_until: f64) -> Scheme {
-        if t < implicit_until {
-            Scheme::ImplicitEuler
-        } else {
-            Scheme::Trapezoidal
-        }
     }
 }

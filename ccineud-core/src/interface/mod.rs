@@ -28,22 +28,22 @@ use ccineud_util::id::Id;
 pub struct InterfaceWorkspace {
     /// Per-element scratch, indexed by `Id<Element>` slot.
     pub works: Vec<Option<Work>>,
-    pub(crate) f: Vec<f64>,
-    pub(crate) jacobian: Mat,
-    pub(crate) rhs: Vec<f64>,
-    pub(crate) x_buffer: Vec<f64>,
+    f: Vec<f64>,
+    jacobian: Mat,
+    rhs: Vec<f64>,
+    x_buffer: Vec<f64>,
     /// Row offsets of the component being assembled.
-    pub(crate) offsets: Vec<usize>,
+    offsets: Vec<usize>,
     /// `H_y` block between one element's measurements and another's sources.
-    pub(crate) hy_block: Mat,
+    hy_block: Mat,
     /// `dF/dy * H_y` of the block pair being assembled.
-    pub(crate) intermediate: Mat,
+    intermediate: Mat,
     /// `intermediate * dg/du` written into the Jacobian.
-    pub(crate) product: Mat,
+    product: Mat,
     /// Dense LU of the current component, refactored in place.
-    pub(crate) lu: DenseLu,
+    lu: DenseLu,
     /// Permutation scratch of `lu.solve_with`.
-    pub(crate) lu_scratch: Vec<f64>,
+    lu_scratch: Vec<f64>,
 }
 
 impl InterfaceWorkspace {

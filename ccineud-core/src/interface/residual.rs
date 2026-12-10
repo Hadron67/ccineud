@@ -21,7 +21,7 @@ use super::InterfaceWorkspace;
 impl InterfaceWorkspace {
     /// Assembles the dense Jacobian and residual of one component into the
     /// workspace scratch (`jacobian`, `rhs`).
-    pub(crate) fn assemble_component(
+    pub(super) fn assemble_component(
         &mut self,
         compiled: &Compiled,
         hy: &Mat,

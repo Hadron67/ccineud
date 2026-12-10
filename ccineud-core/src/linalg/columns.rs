@@ -14,7 +14,7 @@
 /// A row-major-of-columns table of `u32`: column `k` is
 /// `values[offsets[k]..offsets[k + 1]]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Columns {
+pub(super) struct Columns {
     /// Start offset of every column; `offsets.last()` is `values.len()`.
     offsets: Vec<u32>,
     values: Vec<u32>,
@@ -22,7 +22,7 @@ pub(crate) struct Columns {
 
 impl Columns {
     /// Storage for `n` columns, with room for `capacity` entries in total.
-    pub(crate) fn with_capacity(n: usize, capacity: usize) -> Columns {
+    pub(super) fn with_capacity(n: usize, capacity: usize) -> Columns {
         Columns {
             offsets: vec![0; n + 1],
             values: Vec::with_capacity(capacity),
@@ -31,7 +31,7 @@ impl Columns {
 
     /// Starts column `k`. Columns must be started in ascending order, and no
     /// column may receive entries after the next one has been started.
-    pub(crate) fn begin_column(&mut self, k: usize) {
+    pub(super) fn begin_column(&mut self, k: usize) {
         debug_assert!(k + 1 < self.offsets.len(), "column out of range");
         debug_assert_eq!(
             self.offsets[k] as usize,
@@ -42,7 +42,7 @@ impl Columns {
     }
 
     /// Appends one entry to column `k`.
-    pub(crate) fn push(&mut self, k: usize, value: u32) {
+    pub(super) fn push(&mut self, k: usize, value: u32) {
         debug_assert!(k + 1 < self.offsets.len(), "column out of range");
         debug_assert_eq!(
             self.offsets[k + 1] as usize,
@@ -55,7 +55,7 @@ impl Columns {
 
     /// Column `k` as a slice.
     #[inline]
-    pub(crate) fn column(&self, k: usize) -> &[u32] {
+    pub(super) fn column(&self, k: usize) -> &[u32] {
         let start = self.offsets[k] as usize;
         let end = self.offsets[k + 1] as usize;
         &self.values[start..end]
@@ -63,13 +63,13 @@ impl Columns {
 
     /// Total number of entries over all columns.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.values.len()
     }
 
     /// Column count.
     #[inline]
-    pub(crate) fn columns(&self) -> usize {
+    pub(super) fn columns(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 }

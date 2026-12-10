@@ -159,11 +159,6 @@ impl Config {
         diagnostics
     }
 
-    /// Whether the configuration is usable.
-    pub fn is_valid(&self) -> bool {
-        !crate::diag::has_error(&self.validate())
-    }
-
     /// Step levels sorted ascending.
     pub fn sorted_levels(&self) -> Vec<f64> {
         let mut levels = self.step_levels.clone();

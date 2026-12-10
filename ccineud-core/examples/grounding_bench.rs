@@ -91,7 +91,7 @@ fn potential_matrix(n: usize, rho: f64) -> Mat {
                 let distance = SPACING_M * (i as f64 - j as f64).abs();
                 rho / (TAU * distance)
             };
-            *p.get_mut(i, j).expect("in range") = value;
+            p.set(i, j, value);
         }
     }
     p

@@ -57,7 +57,7 @@ impl Topology {
     ///
     /// # Panics
     ///
-    /// Never on a netlist that passed [`crate::compile::check::check_basic`]:
+    /// Never on a netlist that passed `check_basic`:
     /// every terminal then points at an occupied node and the declaration has
     /// one terminal entry per element terminal.
     pub fn build(netlist: &Netlist, specs: &[Option<ElementSpec>]) -> Topology {
@@ -289,7 +289,7 @@ impl UnionFind {
 /// every island carries at least one terminal and every element merges the
 /// islands of its terminals, so a cluster always owns at least one element;
 /// elements without terminals (`cluster == None`) belong to no cluster.
-pub(crate) fn elements_by_cluster(
+pub(super) fn elements_by_cluster(
     elements: &[Option<super::ElementCompiled>],
     clusters: usize,
 ) -> Vec<Vec<Id<Element>>> {

@@ -456,27 +456,28 @@ impl ElementSpec {
     }
 
     /// Number of real interface-unknown slots.
-    pub fn interface_slots(&self) -> u32 {
+    pub(crate) fn interface_slots(&self) -> u32 {
         self.unknowns.iter().map(|u| u.kind.slots()).sum()
     }
 
     /// Number of real measurement slots.
-    pub fn measure_slots(&self) -> u32 {
+    pub(crate) fn measure_slots(&self) -> u32 {
         self.measures.iter().map(MeasureSpec::slots).sum()
     }
 
     /// Number of real output-column slots.
-    pub fn snapshot_slots(&self) -> u32 {
+    pub(crate) fn snapshot_slots(&self) -> u32 {
         self.snapshot.iter().map(|c| c.kind.slots()).sum()
     }
 
     /// Number of connection groups, i.e. distinct `connection_id` values.
-    pub fn connection_groups(&self) -> u32 {
+    pub(crate) fn connection_groups(&self) -> u32 {
         distinct_group_count(self.terminals.iter().map(|t| t.connection_id))
     }
 
     /// Group currents per channel: `terminals - connection groups`.
-    pub fn group_current_count(&self) -> u32 {
+    #[cfg(test)]
+    pub(super) fn group_current_count(&self) -> u32 {
         self.terminals.len() as u32 - self.connection_groups()
     }
 }
@@ -633,7 +634,8 @@ impl ElementPlan {
     }
 
     /// Number of source columns with `Origin::Interface`.
-    pub fn interface_columns(&self) -> usize {
+    #[cfg(test)]
+    fn interface_columns(&self) -> usize {
         self.rhs
             .iter()
             .filter(|c| c.origin == Origin::Interface)
@@ -641,7 +643,8 @@ impl ElementPlan {
     }
 
     /// Number of `Origin::Interface` real slots.
-    pub fn interface_slots(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn interface_slots(&self) -> u32 {
         self.rhs
             .iter()
             .filter(|c| c.origin == Origin::Interface)
@@ -650,13 +653,14 @@ impl ElementPlan {
     }
 
     /// Number of `Origin::Data` columns.
-    pub fn data_columns(&self) -> usize {
+    #[cfg(test)]
+    fn data_columns(&self) -> usize {
         self.rhs.iter().filter(|c| c.origin == Origin::Data).count()
     }
 
     /// Whether the plan structurally has a source column (used by the skip
     /// criterion).
-    pub fn has_source_columns(&self) -> bool {
+    pub(crate) fn has_source_columns(&self) -> bool {
         !self.rhs.is_empty()
     }
 }

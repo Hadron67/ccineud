@@ -15,7 +15,7 @@ use super::DirtyLevel;
 
 /// Accumulated invalidation: a global structure flag plus the per-block levels.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Dirty {
+pub(super) struct Dirty {
     /// The compilation itself is stale; every block is invalid.
     structure: bool,
     /// Fine-grained levels, joined by `max`. Empty while `structure` is set.
@@ -24,14 +24,14 @@ pub(crate) struct Dirty {
 
 impl Dirty {
     /// Marks the compilation stale: every block is invalid.
-    pub(crate) fn mark_structure(&mut self) {
+    pub(super) fn mark_structure(&mut self) {
         self.structure = true;
         // A structural invalidation subsumes every finer level.
         self.blocks.clear();
     }
 
     /// Joins `level` into one block; `None` is a no-op.
-    pub(crate) fn join(&mut self, cluster: u32, channel: Channel, level: DirtyLevel) {
+    pub(super) fn join(&mut self, cluster: u32, channel: Channel, level: DirtyLevel) {
         if self.structure || level == DirtyLevel::None {
             return;
         }
@@ -40,7 +40,7 @@ impl Dirty {
     }
 
     /// Highest level over every block.
-    pub(crate) fn level(&self) -> DirtyLevel {
+    pub(super) fn level(&self) -> DirtyLevel {
         if self.structure {
             return DirtyLevel::Structure;
         }
@@ -52,13 +52,13 @@ impl Dirty {
     }
 
     /// Whether the compilation itself is stale.
-    pub(crate) fn is_structure(&self) -> bool {
+    pub(super) fn is_structure(&self) -> bool {
         self.structure
     }
 
     /// Level of one block; `None` when it is not recorded.
     #[cfg(test)]
-    pub(crate) fn block(&self, cluster: u32, channel: Channel) -> DirtyLevel {
+    pub(super) fn block(&self, cluster: u32, channel: Channel) -> DirtyLevel {
         if self.structure {
             return DirtyLevel::Structure;
         }
@@ -70,19 +70,19 @@ impl Dirty {
 
     /// Whether nothing is stale.
     #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         !self.structure && self.blocks.is_empty()
     }
 
     /// Drops the `Rhs` entries: source values are re-read every step, so they
     /// need no rebuild.
-    pub(crate) fn clear_rhs(&mut self) {
+    pub(super) fn clear_rhs(&mut self) {
         self.blocks.retain(|_, level| level.needs_numeric());
     }
 
     /// Removes every entry and returns the blocks whose coefficients need a
     /// numeric rebuild. `Rhs` entries are dropped as well; they need no action.
-    pub(crate) fn take_numeric(&mut self) -> BTreeSet<(u32, Channel)> {
+    pub(super) fn take_numeric(&mut self) -> BTreeSet<(u32, Channel)> {
         debug_assert!(
             !self.structure,
             "a structural rebuild must run before the numeric one"
@@ -97,7 +97,7 @@ impl Dirty {
     }
 
     /// Clears every entry after a full rebuild.
-    pub(crate) fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.structure = false;
         self.blocks.clear();
     }

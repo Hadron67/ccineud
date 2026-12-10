@@ -43,8 +43,8 @@ pub struct Numeric {
     pub scheme: Scheme,
     /// Reference frequency the product was built for.
     pub omega: f64,
-    pub(crate) scratch_dc: Vec<f64>,
-    pub(crate) scratch_ac: Vec<Complex64>,
+    pub(super) scratch_dc: Vec<f64>,
+    pub(super) scratch_ac: Vec<Complex64>,
 }
 
 impl Numeric {
@@ -265,11 +265,6 @@ impl Numeric {
     pub fn lu_dc(&self, cluster: u32) -> Option<&SparseLu<f64>> {
         self.clusters.get(cluster as usize)?.lu_dc.as_ref()
     }
-
-    /// Numeric LU of one cluster / channel, if it exists.
-    pub fn lu_ac(&self, cluster: u32) -> Option<&SparseLu<Complex64>> {
-        self.clusters.get(cluster as usize)?.lu_ac.as_ref()
-    }
 }
 
 /// Factorises one block and stores the factors.
@@ -354,9 +349,7 @@ fn fill_hy_block(
     mut full: Option<&mut Mat>,
 ) {
     let block = &compiled.blocks[block_index];
-    if block.interface_columns.is_empty()
-        || (block.measurements.is_empty() && full.is_none())
-    {
+    if block.interface_columns.is_empty() || (block.measurements.is_empty() && full.is_none()) {
         return;
     }
     let cluster_index = block.cluster as usize;

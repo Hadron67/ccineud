@@ -65,7 +65,7 @@ pub enum SymbolicError {
 /// Symbolic LU of one pattern.
 ///
 /// The per-step access structure is kept in flat column tables (see
-/// [`Columns`]): a factorisation appends into those buffers instead of
+/// `Columns`): a factorisation appends into those buffers instead of
 /// allocating one `Vec` per elimination step, and handing the structure to the
 /// numeric factors is a bulk copy.
 #[derive(Clone, Debug)]
@@ -108,9 +108,9 @@ impl SymbolicLu {
         &self.col_order
     }
 
-    /// Pivot row of the elimination step `k`.
-    #[inline]
-    pub fn pivot_row(&self, k: u32) -> u32 {
+    /// Pivot row of the elimination step `k` (tests only).
+    #[cfg(test)]
+    pub(crate) fn pivot_row(&self, k: u32) -> u32 {
         self.pivot_row[k as usize]
     }
 
@@ -1463,7 +1463,10 @@ mod tests {
         // diagonal appears as fill.
         let pattern = Pattern::from_pairs(2, 2, vec![(0, 1), (1, 0), (1, 1)]);
         let columns = std::iter::once(1..2).collect();
-        let blocks = vec![LocalBlock { rows: 1..2, columns }];
+        let blocks = vec![LocalBlock {
+            rows: 1..2,
+            columns,
+        }];
         let symbolic = SymbolicLu::analyze_mna(&pattern, 1, &blocks).expect("mna analysis");
         assert_eq!(symbolic.column_order(), &[1, 0]);
         assert_eq!(symbolic.pivot_row(0), 1);
@@ -1486,7 +1489,10 @@ mod tests {
         // the voltage, so the pairing falls back to the phase-2 graph.
         let pattern = Pattern::from_pairs(2, 2, vec![(0, 1), (1, 0)]);
         let columns = std::iter::once(1..2).collect();
-        let blocks = vec![LocalBlock { rows: 1..2, columns }];
+        let blocks = vec![LocalBlock {
+            rows: 1..2,
+            columns,
+        }];
         let symbolic = SymbolicLu::analyze_mna(&pattern, 1, &blocks).expect("mna analysis");
         assert_eq!(symbolic.column_order(), &[0, 1]);
 

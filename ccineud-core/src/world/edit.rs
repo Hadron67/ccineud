@@ -39,14 +39,14 @@ pub struct EditReport {
 impl Circuit {
     /// Adds a node.
     pub fn add_node(&mut self) -> Id<Node> {
-        let node = self.netlist_mut().add_node();
+        let node = self.netlist.add_node();
         self.mark_edit(None, DirtyLevel::Structure);
         node
     }
 
     /// Removes a node without terminals.
     pub fn remove_node(&mut self, node: Id<Node>) -> Result<(), Diagnostics> {
-        self.netlist_mut()
+        self.netlist
             .remove_node(node)
             .map_err(|error| model_error(error, None, Some(node)))?;
         self.mark_edit(None, DirtyLevel::Structure);
@@ -60,7 +60,7 @@ impl Circuit {
         preferred: bool,
     ) -> Result<(), Diagnostics> {
         let changed = self
-            .netlist_mut()
+            .netlist
             .set_preferred_reference(node, preferred)
             .map_err(|error| model_error(error, None, Some(node)))?;
         if changed {
@@ -71,14 +71,14 @@ impl Circuit {
 
     /// Adds an element.
     pub fn add_element(&mut self, data: ElementData) -> Result<Id<Element>, Diagnostics> {
-        let element = self.netlist_mut().add_element(data);
+        let element = self.netlist.add_element(data);
         self.mark_edit(None, DirtyLevel::Structure);
         Ok(element)
     }
 
     /// Removes an element and its reverse indices.
     pub fn remove_element(&mut self, element: Id<Element>) -> Result<(), Diagnostics> {
-        self.netlist_mut()
+        self.netlist
             .remove_element(element)
             .map_err(|error| model_error(error, Some(element), None))?;
         self.mark_edit(None, DirtyLevel::Structure);
@@ -92,7 +92,9 @@ impl Circuit {
         data: ElementData,
     ) -> Result<(), Diagnostics> {
         let old = self
-            .element_data(element)
+            .netlist
+            .element(element)
+            .map(|value| &value.data)
             .cloned()
             .ok_or_else(|| model_error(ModelError::ElementVacant, Some(element), None))?;
         if old.terminal_count() != data.terminal_count() {
@@ -103,14 +105,14 @@ impl Circuit {
             ));
         }
         let ctx = GradeCtx {
-            dt: self.state_ref().dt,
-            scheme: self.state_ref().scheme,
-            omega: self.state_ref().omega,
-            phi: self.state_ref().phi,
-            t: self.state_ref().t,
+            dt: self.state.dt,
+            scheme: self.state.scheme,
+            omega: self.state.omega,
+            phi: self.state.phi,
+            t: self.state.t,
         };
         let level = grade(&old, &data, &ctx);
-        self.netlist_mut()
+        self.netlist
             .replace_element_data(element, data)
             .map_err(|error| model_error(error, Some(element), None))?;
         self.mark_edit(Some(element), level);
@@ -124,7 +126,7 @@ impl Circuit {
         terminal: u32,
         node: Id<Node>,
     ) -> Result<(), Diagnostics> {
-        self.netlist_mut()
+        self.netlist
             .connect(element, terminal, node)
             .map_err(|error| model_error(error, Some(element), Some(node)))?;
         self.mark_edit(None, DirtyLevel::Structure);
@@ -138,7 +140,7 @@ impl Circuit {
         terminal: u32,
         node: Id<Node>,
     ) -> Result<(), Diagnostics> {
-        self.netlist_mut()
+        self.netlist
             .disconnect(element, terminal, node)
             .map_err(|error| model_error(error, Some(element), Some(node)))?;
         self.mark_edit(None, DirtyLevel::Structure);
@@ -146,104 +148,88 @@ impl Circuit {
     }
 }
 
-pub(crate) fn finish_edits(world: &mut Circuit) -> Result<EditReport, Diagnostics> {
-    let level = world.dirty_level();
-    if !world_mut_edits_pending(world) {
+pub(super) fn finish_edits(world: &mut Circuit) -> Result<EditReport, Diagnostics> {
+    let level = world.dirty.level();
+    if !world.edits_pending {
         return Ok(EditReport {
-            topo_epoch: world.topo_epoch_value(),
+            topo_epoch: world.topo_epoch,
             structure_changed: false,
             level: DirtyLevel::None,
         });
     }
     if level == DirtyLevel::Structure {
-        let epoch = world.topo_epoch_value().wrapping_add(1);
-        let version = world.numbering_version().wrapping_add(1);
+        let epoch = world.topo_epoch.wrapping_add(1);
+        let version = world.numbering_version.wrapping_add(1);
         // The clusters the edit did not touch keep their symbolic
         // factorisation (CORE-013); it is still owned by the current product
         // until the commit, so no failed check can leave that product without
         // it.
         let pending = compile_reusing(
-            world.netlist(),
-            world.config_ref().init.channels,
+            &world.netlist,
+            world.config.init.channels,
             epoch,
-            world.compiled_ref(),
+            &world.compiled,
         )?
         .with_numbering_version(version);
-        let diagnostics =
-            validate_initial_plan_lenient(pending.compiled(), &world.config_ref().init);
+        let diagnostics = validate_initial_plan_lenient(pending.compiled(), &world.config.init);
         if has_error(&diagnostics) {
             return Err(diagnostics);
         }
         let state = State::carry_over(
-            world.compiled_ref(),
-            world.state_ref(),
+            &world.compiled,
+            &world.state,
             pending.compiled(),
             None,
             version,
         );
         // Every fallible step is done: move the unchanged clusters' symbolic LU
         // out of the old product and commit the new one.
-        let compiled = pending.into_compiled(world.compiled_mut());
-        world.set_compiled(compiled);
-        world.set_topo_epoch(epoch);
-        world.set_numbering_version(version);
-        *world.state_mut() = state;
-        world.resize_products();
-        world.clear_dirty();
+        let compiled = pending.into_compiled(&mut world.compiled);
+        world.commit_recompiled(compiled, state);
     } else {
         // The numeric entries were recorded when the element was edited and
         // stay queued for the next `ensure_numeric`; the right-hand-side
         // entries need no rebuild, because the source values are re-read every
         // step.
-        world.clear_rhs_dirty();
+        world.dirty.clear_rhs();
+        world.edits_pending = false;
+        // A committed edit is a state change outside a step: the element-column
+        // buffer must be rebuilt on the next read.
+        world.state.columns_dirty = true;
     }
-    world.set_edits_pending(false);
-    // A committed edit is a state change outside a step: the element-column
-    // buffer must be rebuilt on the next read.
-    world.mark_outputs_stale();
     Ok(EditReport {
-        topo_epoch: world.topo_epoch_value(),
+        topo_epoch: world.topo_epoch,
         structure_changed: level == DirtyLevel::Structure,
         level,
     })
 }
 
-pub(crate) fn compact(world: &mut Circuit) -> Result<Remap, Diagnostics> {
+pub(super) fn compact(world: &mut Circuit) -> Result<Remap, Diagnostics> {
     world.ensure_not_editing()?;
-    let mut netlist = world.netlist().clone();
+    let mut netlist = world.netlist.clone();
     let remap = netlist.compact();
-    let epoch = world.topo_epoch_value().wrapping_add(1);
-    let version = world.numbering_version().wrapping_add(1);
+    let epoch = world.topo_epoch.wrapping_add(1);
+    let version = world.numbering_version.wrapping_add(1);
     let compiled =
-        compile(&netlist, world.config_ref().init.channels, epoch)?.with_numbering_version(version);
+        compile(&netlist, world.config.init.channels, epoch)?.with_numbering_version(version);
     // Remap the initial-value plan.
-    let mut config = world.config_ref().clone();
+    let mut config = world.config.clone();
     remap_initial_plan(&mut config.init, &remap);
     let diagnostics = validate_initial_plan_lenient(&compiled, &config.init);
     if has_error(&diagnostics) {
         return Err(diagnostics);
     }
     let state = State::carry_over(
-        world.compiled_ref(),
-        world.state_ref(),
+        &world.compiled,
+        &world.state,
         &compiled,
         Some(&remap),
         version,
     );
-    world.replace_config(config);
-    world.replace_netlist(netlist);
-    world.set_compiled(compiled);
-    world.set_topo_epoch(epoch);
-    world.set_numbering_version(version);
-    *world.state_mut() = state;
-    world.resize_products();
-    world.clear_dirty();
-    world.set_edits_pending(false);
+    world.config = config;
+    world.netlist = netlist;
+    world.commit_recompiled(compiled, state);
     Ok(remap)
-}
-
-fn world_mut_edits_pending(world: &Circuit) -> bool {
-    world.edits_pending_value()
 }
 
 fn model_error(
@@ -263,7 +249,7 @@ fn model_error(
 
 /// Context the grading probe compares the coefficients in.
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct GradeCtx {
+struct GradeCtx {
     pub dt: f64,
     pub scheme: Scheme,
     pub omega: f64,
@@ -272,7 +258,7 @@ pub(crate) struct GradeCtx {
 }
 
 /// Grades a data replacement: structure > numeric > rhs > none.
-pub(crate) fn grade(old: &ElementData, new: &ElementData, ctx: &GradeCtx) -> DirtyLevel {
+fn grade(old: &ElementData, new: &ElementData, ctx: &GradeCtx) -> DirtyLevel {
     let mut old_spec = ElementSpec::new();
     old.fill_element_spec(&mut old_spec);
     let mut new_spec = ElementSpec::new();

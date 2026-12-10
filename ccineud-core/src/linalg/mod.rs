@@ -11,7 +11,7 @@ pub mod numeric;
 pub mod sparse;
 pub mod symbolic;
 
-pub use dense::{ArrayView, ArrayViewMut, DenseError, DenseLu, Mat, MatView, MatViewMut};
+pub use dense::{ArrayView, DenseError, DenseLu, Mat, MatView};
 pub use numeric::{FactorError, SparseLu};
 pub use sparse::{Pattern, SparseMatrix};
 pub use symbolic::{LocalBlock, SymbolicError, SymbolicLu};

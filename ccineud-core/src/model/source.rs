@@ -214,7 +214,7 @@ fn eval_pwl(points: &[(f64, f64)], t: f64) -> f64 {
 }
 
 /// Fills the declaration of an independent source.
-pub(crate) fn source_fill_spec(spec: &mut ElementSpec) {
+pub(super) fn source_fill_spec(spec: &mut ElementSpec) {
     spec.clear();
     spec.name = "source".into();
     spec.terminals.push(TerminalSpec::new("+", 0));
@@ -225,7 +225,7 @@ pub(crate) fn source_fill_spec(spec: &mut ElementSpec) {
 }
 
 /// Builds the assembly plan of a source on one channel.
-pub(crate) fn source_plan(
+pub(super) fn source_plan(
     form: SourceForm,
     dc: Option<&Waveform>,
     ac: Option<&Waveform>,
@@ -265,7 +265,7 @@ pub(crate) fn source_plan(
 }
 
 /// Fills the numeric coefficients of a source plan.
-pub(crate) fn source_coefficients(
+pub(super) fn source_coefficients(
     form: SourceForm,
     dc: Option<&Waveform>,
     ac: Option<&Waveform>,

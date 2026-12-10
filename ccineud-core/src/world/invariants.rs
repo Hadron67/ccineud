@@ -697,7 +697,7 @@ fn group_currents_are_carried_over_by_terminal() {
     world.load(netlist).expect("loads");
 
     let slot_of = |world: &Circuit, terminal: u32| -> usize {
-        let compiled = world.compiled_ref().element(element).expect("element");
+        let compiled = &world.compiled.element(element).expect("element");
         let slots = compiled.slots.per_channel[Channel::Dc.index()]
             .as_ref()
             .expect("dc block");
@@ -707,7 +707,7 @@ fn group_currents_are_carried_over_by_terminal() {
     assert_eq!(world.state_ref().x_dc[slot_of(&world, 0)], 2.0);
     assert_eq!(world.state_ref().x_dc[slot_of(&world, 2)], -3.0);
     let old_local_0 = world
-        .compiled_ref()
+        .compiled
         .element(element)
         .unwrap()
         .terminal_current_local[0]
@@ -730,7 +730,7 @@ fn group_currents_are_carried_over_by_terminal() {
     assert!(report.structure_changed, "the extra element is structural");
 
     let new_local_0 = world
-        .compiled_ref()
+        .compiled
         .element(element)
         .unwrap()
         .terminal_current_local[0]
@@ -969,15 +969,11 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
 
     let mut world = Circuit::new(test_config());
     world.load(netlist).expect("loads");
-    assert_eq!(world.compiled_ref().layout.n_u, 0, "no interface unknowns");
-    assert_eq!(
-        world.compiled_ref().layout.n_z,
-        1,
-        "one interface source slot"
-    );
+    assert_eq!(world.compiled.layout.n_u, 0, "no interface unknowns");
+    assert_eq!(world.compiled.layout.n_z, 1, "one interface source slot");
     world.advance_for(1e-3).expect("step");
 
-    let slot = world.compiled_ref().layout.nodes[a.index() as usize]
+    let slot = world.compiled.layout.nodes[a.index() as usize]
         .expect("node")
         .voltage[crate::model::Channel::Dc.index()]
     .expect("node voltage slot") as usize;

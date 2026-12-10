@@ -26,17 +26,17 @@ pub struct FactorError {
 /// than one allocation per elimination step.
 #[derive(Clone, Debug)]
 pub struct SparseLu<S> {
-    pub(crate) n: u32,
-    pub(crate) values: Vec<S>,
-    pub(crate) filled: Pattern,
-    pub(crate) col_order: Vec<u32>,
-    pub(crate) pivot_row: Vec<u32>,
-    pub(crate) pivot_slot: Vec<u32>,
-    pub(crate) l_slots: Columns,
-    pub(crate) l_pos: Columns,
-    pub(crate) u_slots: Columns,
-    pub(crate) u_pos: Columns,
-    pub(crate) scratch: Vec<S>,
+    pub(super) n: u32,
+    pub(super) values: Vec<S>,
+    pub(super) filled: Pattern,
+    pub(super) col_order: Vec<u32>,
+    pub(super) pivot_row: Vec<u32>,
+    pub(super) pivot_slot: Vec<u32>,
+    pub(super) l_slots: Columns,
+    pub(super) l_pos: Columns,
+    pub(super) u_slots: Columns,
+    pub(super) u_pos: Columns,
+    pub(super) scratch: Vec<S>,
 }
 
 impl<S: Scalar> SparseLu<S> {

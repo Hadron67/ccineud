@@ -136,22 +136,23 @@ impl MutualNetwork {
     }
 
     /// Structural rank of `L` (zero when `l0 == 0`).
-    pub fn rank(&self) -> u32 {
+    #[cfg(test)]
+    fn rank(&self) -> u32 {
         self.analysis.rank
     }
 
     /// Extra unknowns per channel.
-    pub fn extra_unknowns(&self) -> u32 {
+    fn extra_unknowns(&self) -> u32 {
         self.analysis.extra_unknowns()
     }
 
     /// Whether the parameters made the static analysis impossible.
-    pub fn overflow(&self) -> bool {
+    pub(super) fn overflow(&self) -> bool {
         self.analysis.overflow
     }
 
     /// Whether dimensions and values allowed the static analysis.
-    pub fn has_valid_dimensions(&self) -> bool {
+    pub(super) fn has_valid_dimensions(&self) -> bool {
         self.l0m.rows == self.l0m.cols
             && self.l0m.rows > 0
             && self.r.len() == self.l0m.rows as usize
@@ -159,7 +160,7 @@ impl MutualNetwork {
 }
 
 /// Declaration of a mutual network.
-pub(crate) fn mutual_fill_spec(network: &MutualNetwork, spec: &mut ElementSpec) {
+pub(super) fn mutual_fill_spec(network: &MutualNetwork, spec: &mut ElementSpec) {
     spec.clear();
     spec.name = "mutual_network".into();
     spec.params.push(ParamMeta::matrix("l0m"));
@@ -188,7 +189,7 @@ pub(crate) fn mutual_fill_spec(network: &MutualNetwork, spec: &mut ElementSpec) 
 }
 
 /// Plan of a mutual network.
-pub(crate) fn mutual_plan(network: &MutualNetwork, plan: &mut ElementPlan) {
+pub(super) fn mutual_plan(network: &MutualNetwork, plan: &mut ElementPlan) {
     plan.clear();
     let analysis = &network.analysis;
     if analysis.overflow {
@@ -241,7 +242,7 @@ pub(crate) fn mutual_plan(network: &MutualNetwork, plan: &mut ElementPlan) {
 }
 
 /// Coefficients of a mutual network.
-pub(crate) fn mutual_coefficients(
+pub(super) fn mutual_coefficients(
     network: &MutualNetwork,
     ctx: &StampCtx,
     plan: &ElementPlan,
@@ -427,7 +428,7 @@ fn port_of_voltage(terminal: u32) -> (usize, f64) {
 /// complex group current and extra unknown as adjacent re/im slots; the
 /// declared `Flux` column is complex and occupies two slots on both channels
 /// (the imaginary part is zero on the DC channel).
-pub(crate) fn mutual_outputs(
+pub(super) fn mutual_outputs(
     network: &MutualNetwork,
     channel: Channel,
     x: &[f64],

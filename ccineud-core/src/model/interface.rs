@@ -21,7 +21,7 @@ use super::Channel;
 
 /// Phase offset of phase `k`.
 #[inline]
-pub(crate) fn theta(k: u32, n: u32) -> f64 {
+fn theta(k: u32, n: u32) -> f64 {
     -TAU * k as f64 / n as f64
 }
 
@@ -44,7 +44,7 @@ fn softplus(v: f64, k: f64) -> f64 {
 /// The linear region is `[a, b]`; the transition at each bound is smooth with
 /// width `SAT_TRANSITION * (b - a)`, so Newton gets a continuous derivative.
 #[inline]
-pub(crate) fn sat_real(x: f64, a: f64, b: f64) -> f64 {
+fn sat_real(x: f64, a: f64, b: f64) -> f64 {
     if !(b > a) {
         return a;
     }
@@ -54,7 +54,7 @@ pub(crate) fn sat_real(x: f64, a: f64, b: f64) -> f64 {
 
 /// Value and derivative of [`sat_real`].
 #[inline]
-pub(crate) fn sat_real_with_derivative(x: f64, a: f64, b: f64) -> (f64, f64) {
+fn sat_real_with_derivative(x: f64, a: f64, b: f64) -> (f64, f64) {
     if !(b > a) {
         return (a, 0.0);
     }
@@ -73,7 +73,7 @@ pub(crate) fn sat_real_with_derivative(x: f64, a: f64, b: f64) -> (f64, f64) {
 
 /// Smooth magnitude limiter: `L*tanh(|x|/L)` along the direction of `x`.
 #[inline]
-pub(crate) fn sat_magnitude(x: Complex64, limit: f64) -> Complex64 {
+fn sat_magnitude(x: Complex64, limit: f64) -> Complex64 {
     let magnitude = x.abs();
     if magnitude == 0.0 || limit <= 0.0 {
         return Complex64::ZERO;
@@ -83,7 +83,7 @@ pub(crate) fn sat_magnitude(x: Complex64, limit: f64) -> Complex64 {
 }
 
 /// Real 2x2 Jacobian of [`sat_magnitude`] with respect to `(re, im)`.
-pub(crate) fn sat_magnitude_jacobian(x: Complex64, limit: f64) -> [[f64; 2]; 2] {
+fn sat_magnitude_jacobian(x: Complex64, limit: f64) -> [[f64; 2]; 2] {
     let magnitude = x.abs();
     if magnitude == 0.0 || limit <= 0.0 {
         // `h(x) = L*tanh(|x|/L)*x/|x|`; the limit at zero is the identity map
@@ -110,7 +110,7 @@ pub(crate) fn sat_magnitude_jacobian(x: Complex64, limit: f64) -> [[f64; 2]; 2] 
 
 /// Applies a real 2x2 Jacobian to a 2-vector.
 #[inline]
-pub(crate) fn apply2(j: [[f64; 2]; 2], v: [f64; 2]) -> [f64; 2] {
+fn apply2(j: [[f64; 2]; 2], v: [f64; 2]) -> [f64; 2] {
     [
         j[0][0] * v[0] + j[0][1] * v[1],
         j[1][0] * v[0] + j[1][1] * v[1],
@@ -119,7 +119,7 @@ pub(crate) fn apply2(j: [[f64; 2]; 2], v: [f64; 2]) -> [f64; 2] {
 
 /// Reads a complex value from a real-slot buffer (re, im).
 #[inline]
-pub(crate) fn complex_at(buffer: &[f64], index: usize) -> Complex64 {
+fn complex_at(buffer: &[f64], index: usize) -> Complex64 {
     Complex64::new(
         buffer.get(index).copied().unwrap_or(0.0),
         buffer.get(index + 1).copied().unwrap_or(0.0),
@@ -128,7 +128,7 @@ pub(crate) fn complex_at(buffer: &[f64], index: usize) -> Complex64 {
 
 /// Writes a complex value into a real-slot buffer.
 #[inline]
-pub(crate) fn set_complex(buffer: &mut [f64], index: usize, value: Complex64) {
+fn set_complex(buffer: &mut [f64], index: usize, value: Complex64) {
     if let Some(slot) = buffer.get_mut(index) {
         *slot = value.re;
     }
@@ -139,7 +139,7 @@ pub(crate) fn set_complex(buffer: &mut [f64], index: usize, value: Complex64) {
 
 /// Reads a real value from a real-slot buffer.
 #[inline]
-pub(crate) fn real_at(buffer: &[f64], index: usize) -> f64 {
+fn real_at(buffer: &[f64], index: usize) -> f64 {
     buffer.get(index).copied().unwrap_or(0.0)
 }
 
@@ -254,7 +254,7 @@ impl Generator {
 }
 
 /// Declaration of a generator.
-pub(crate) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec) {
+pub(super) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec) {
     spec.clear();
     spec.name = "generator".into();
     if generator.overflow() {
@@ -314,7 +314,7 @@ pub(crate) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec)
 }
 
 /// Plan of a generator: one voltage-source row per phase.
-pub(crate) fn generator_plan(generator: &Generator, channel: Channel, plan: &mut ElementPlan) {
+pub(super) fn generator_plan(generator: &Generator, channel: Channel, plan: &mut ElementPlan) {
     plan.clear();
     if generator.overflow() {
         return;
@@ -335,7 +335,7 @@ pub(crate) fn generator_plan(generator: &Generator, channel: Channel, plan: &mut
 }
 
 /// Coefficients of a generator.
-pub(crate) fn generator_coefficients(
+pub(super) fn generator_coefficients(
     generator: &Generator,
     plan: &ElementPlan,
     out: &mut Coefficients,
@@ -355,7 +355,7 @@ pub(crate) fn generator_coefficients(
 }
 
 /// Interface sources of a generator: `z_k = omega_e*flux*exp(j*(delta+theta_k))`.
-pub(crate) fn generator_sources<'a>(
+pub(super) fn generator_sources<'a>(
     generator: &Generator,
     ctx: SourceCtx<'a>,
 ) -> (&'a [f64], &'a Mat) {
@@ -381,7 +381,7 @@ pub(crate) fn generator_sources<'a>(
 }
 
 /// Discrete swing equations of a generator.
-pub(crate) fn generator_residual<'a>(
+pub(super) fn generator_residual<'a>(
     generator: &Generator,
     ctx: ResidualCtx<'a>,
 ) -> (&'a [f64], &'a Mat, &'a Mat) {
@@ -433,7 +433,7 @@ pub(crate) fn generator_residual<'a>(
 }
 
 /// Output columns of a generator.
-pub(crate) fn generator_outputs<'a>(
+pub(super) fn generator_outputs<'a>(
     generator: &Generator,
     ctx: OutputCtx<'a>,
 ) -> (&'a [f64], &'a [crate::diag::Code]) {
@@ -516,7 +516,7 @@ impl Vsc {
 }
 
 /// Declaration of a VSC.
-pub(crate) fn vsc_fill_spec(vsc: &Vsc, spec: &mut ElementSpec) {
+pub(super) fn vsc_fill_spec(vsc: &Vsc, spec: &mut ElementSpec) {
     spec.clear();
     spec.name = "vsc".into();
     if vsc.overflow() {
@@ -592,7 +592,7 @@ pub(crate) fn vsc_fill_spec(vsc: &Vsc, spec: &mut ElementSpec) {
 }
 
 /// Plan of a VSC: current-source rows with interface source columns.
-pub(crate) fn vsc_plan(vsc: &Vsc, channel: Channel, plan: &mut ElementPlan) {
+pub(super) fn vsc_plan(vsc: &Vsc, channel: Channel, plan: &mut ElementPlan) {
     plan.clear();
     if vsc.overflow() {
         return;
@@ -620,7 +620,7 @@ pub(crate) fn vsc_plan(vsc: &Vsc, channel: Channel, plan: &mut ElementPlan) {
 }
 
 /// Coefficients of a VSC.
-pub(crate) fn vsc_coefficients(vsc: &Vsc, plan: &ElementPlan, out: &mut Coefficients) {
+pub(super) fn vsc_coefficients(vsc: &Vsc, plan: &ElementPlan, out: &mut Coefficients) {
     out.prepare(plan);
     if vsc.overflow() {
         return;
@@ -633,7 +633,7 @@ pub(crate) fn vsc_coefficients(vsc: &Vsc, plan: &ElementPlan, out: &mut Coeffici
 }
 
 /// Interface sources of a VSC: the current unknowns copied straight into `z`.
-pub(crate) fn vsc_sources<'a>(vsc: &Vsc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
+pub(super) fn vsc_sources<'a>(vsc: &Vsc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
     let SourceCtx { u, work, .. } = ctx;
     if vsc.overflow() {
         return (&work.z, &work.dgdu);
@@ -654,7 +654,7 @@ pub(crate) fn vsc_sources<'a>(vsc: &Vsc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a 
 }
 
 /// Interface residual of a VSC.
-pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
+pub(super) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
     let ResidualCtx { source, y, y_prev } = ctx;
     let u = source.u;
     let u_prev = source.u_prev;
@@ -744,7 +744,7 @@ pub(crate) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
 }
 
 /// Output columns of a VSC.
-pub(crate) fn vsc_outputs<'a>(
+pub(super) fn vsc_outputs<'a>(
     vsc: &Vsc,
     ctx: OutputCtx<'a>,
 ) -> (&'a [f64], &'a [crate::diag::Code]) {
@@ -864,7 +864,7 @@ fn ideal_dc_voltage_factor(n: u32, bridges: u32) -> f64 {
 }
 
 /// Declaration of a LCC.
-pub(crate) fn lcc_fill_spec(lcc: &Lcc, spec: &mut ElementSpec) {
+pub(super) fn lcc_fill_spec(lcc: &Lcc, spec: &mut ElementSpec) {
     spec.clear();
     spec.name = "lcc".into();
     if lcc.overflow() {
@@ -943,7 +943,7 @@ pub(crate) fn lcc_fill_spec(lcc: &Lcc, spec: &mut ElementSpec) {
 }
 
 /// Plan of a LCC.
-pub(crate) fn lcc_plan(lcc: &Lcc, channel: Channel, plan: &mut ElementPlan) {
+pub(super) fn lcc_plan(lcc: &Lcc, channel: Channel, plan: &mut ElementPlan) {
     plan.clear();
     if lcc.overflow() {
         return;
@@ -971,7 +971,7 @@ pub(crate) fn lcc_plan(lcc: &Lcc, channel: Channel, plan: &mut ElementPlan) {
 }
 
 /// Coefficients of a LCC.
-pub(crate) fn lcc_coefficients(lcc: &Lcc, plan: &ElementPlan, out: &mut Coefficients) {
+pub(super) fn lcc_coefficients(lcc: &Lcc, plan: &ElementPlan, out: &mut Coefficients) {
     out.prepare(plan);
     if lcc.overflow() {
         return;
@@ -989,7 +989,7 @@ pub(crate) fn lcc_coefficients(lcc: &Lcc, plan: &ElementPlan, out: &mut Coeffici
 }
 
 /// Interface sources of a LCC: current unknowns and the DC voltage unknown.
-pub(crate) fn lcc_sources<'a>(lcc: &Lcc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
+pub(super) fn lcc_sources<'a>(lcc: &Lcc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
     let SourceCtx { u, work, .. } = ctx;
     if lcc.overflow() {
         return (&work.z, &work.dgdu);
@@ -1007,7 +1007,7 @@ pub(crate) fn lcc_sources<'a>(lcc: &Lcc, ctx: SourceCtx<'a>) -> (&'a [f64], &'a 
 }
 
 /// Interface residual of a LCC.
-pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
+pub(super) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
     let ResidualCtx { source, y, y_prev } = ctx;
     let u = source.u;
     let u_prev = source.u_prev;
@@ -1224,7 +1224,7 @@ pub(crate) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
 }
 
 /// Output columns of a LCC.
-pub(crate) fn lcc_outputs<'a>(
+pub(super) fn lcc_outputs<'a>(
     lcc: &Lcc,
     ctx: OutputCtx<'a>,
 ) -> (&'a [f64], &'a [crate::diag::Code]) {

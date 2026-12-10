@@ -29,7 +29,7 @@ fn two_terminal_spec(name: &'static str, param: ParamMeta) -> ElementSpec {
 }
 
 /// Declaration of a resistor.
-pub(crate) fn resistor_fill_spec(spec: &mut ElementSpec) {
+pub(super) fn resistor_fill_spec(spec: &mut ElementSpec) {
     *spec = two_terminal_spec(
         "resistor",
         ParamMeta::real("r", Some(0.0), Some(f64::INFINITY)),
@@ -44,7 +44,7 @@ pub(crate) fn resistor_fill_spec(spec: &mut ElementSpec) {
 /// voltage source with a zero value. Keeping a structurally present but
 /// numerically zero diagonal would make the static pivot choice pick a zero
 /// pivot.
-pub(crate) fn resistor_plan(r: f64, plan: &mut ElementPlan) {
+pub(super) fn resistor_plan(r: f64, plan: &mut ElementPlan) {
     plan.clear();
     plan.rows = 1;
     plan.k_terms
@@ -58,7 +58,7 @@ pub(crate) fn resistor_plan(r: f64, plan: &mut ElementPlan) {
 }
 
 /// Coefficients of a resistor.
-pub(crate) fn resistor_coefficients(r: f64, plan: &ElementPlan, out: &mut Coefficients) {
+pub(super) fn resistor_coefficients(r: f64, plan: &ElementPlan, out: &mut Coefficients) {
     out.prepare(plan);
     for (slot, term) in plan.k_terms.iter().enumerate() {
         let value = match term.var {
@@ -72,7 +72,7 @@ pub(crate) fn resistor_coefficients(r: f64, plan: &ElementPlan, out: &mut Coeffi
 }
 
 /// Declaration of a capacitor.
-pub(crate) fn capacitor_fill_spec(spec: &mut ElementSpec) {
+pub(super) fn capacitor_fill_spec(spec: &mut ElementSpec) {
     *spec = two_terminal_spec(
         "capacitor",
         ParamMeta::real("c", Some(0.0), Some(f64::INFINITY)),
@@ -80,7 +80,7 @@ pub(crate) fn capacitor_fill_spec(spec: &mut ElementSpec) {
 }
 
 /// Plan of a capacitor.
-pub(crate) fn capacitor_plan(plan: &mut ElementPlan) {
+pub(super) fn capacitor_plan(plan: &mut ElementPlan) {
     plan.clear();
     plan.rows = 1;
     plan.k_terms.push(PlanTerm::new(0, VarRef::GroupCurrent(0)));
@@ -103,7 +103,7 @@ pub(crate) fn capacitor_plan(plan: &mut ElementPlan) {
 /// zero. The theta discretisation is
 /// `i+ = g*(u+ - u-) - (beta/alpha)*i- + j*omega*C*(u+ + (beta/alpha)*u-)`
 /// with `g = C/(alpha*dt)`.
-pub(crate) fn capacitor_coefficients(
+pub(super) fn capacitor_coefficients(
     c: f64,
     ctx: &StampCtx,
     plan: &ElementPlan,
@@ -144,21 +144,21 @@ fn fill_network_terminals(spec: &mut ElementSpec, ports: u32) {
 }
 
 /// Declaration of a resistor network.
-pub(crate) fn resistor_network_fill_spec(r: &Mat, spec: &mut ElementSpec) {
+pub(super) fn resistor_network_fill_spec(r: &Mat, spec: &mut ElementSpec) {
     *spec = network_spec("resistor_network", "r");
     let ports = if r.rows == r.cols { r.rows } else { 0 };
     fill_network_terminals(spec, ports);
 }
 
 /// Declaration of a capacitor network.
-pub(crate) fn capacitor_network_fill_spec(c: &Mat, spec: &mut ElementSpec) {
+pub(super) fn capacitor_network_fill_spec(c: &Mat, spec: &mut ElementSpec) {
     *spec = network_spec("capacitor_network", "c");
     let ports = if c.rows == c.cols { c.rows } else { 0 };
     fill_network_terminals(spec, ports);
 }
 
 /// Plan of a resistor network: `v_k - v_ref - sum_j R[k][j] i_j = 0`.
-pub(crate) fn resistor_network_plan(r: &Mat, plan: &mut ElementPlan) {
+pub(super) fn resistor_network_plan(r: &Mat, plan: &mut ElementPlan) {
     plan.clear();
     let ports = if r.rows == r.cols { r.rows } else { 0 };
     plan.rows = ports;
@@ -177,7 +177,7 @@ pub(crate) fn resistor_network_plan(r: &Mat, plan: &mut ElementPlan) {
 }
 
 /// Coefficients of a resistor network.
-pub(crate) fn resistor_network_coefficients(r: &Mat, plan: &ElementPlan, out: &mut Coefficients) {
+pub(super) fn resistor_network_coefficients(r: &Mat, plan: &ElementPlan, out: &mut Coefficients) {
     out.prepare(plan);
     let ports = if r.rows == r.cols { r.rows } else { 0 };
     let reference = ports;
@@ -194,7 +194,7 @@ pub(crate) fn resistor_network_coefficients(r: &Mat, plan: &ElementPlan, out: &m
 }
 
 /// Plan of a capacitor network.
-pub(crate) fn capacitor_network_plan(c: &Mat, plan: &mut ElementPlan) {
+pub(super) fn capacitor_network_plan(c: &Mat, plan: &mut ElementPlan) {
     plan.clear();
     let ports = if c.rows == c.cols { c.rows } else { 0 };
     plan.rows = ports;
@@ -218,7 +218,7 @@ pub(crate) fn capacitor_network_plan(c: &Mat, plan: &mut ElementPlan) {
 }
 
 /// Coefficients of a capacitor network.
-pub(crate) fn capacitor_network_coefficients(
+pub(super) fn capacitor_network_coefficients(
     c: &Mat,
     ctx: &StampCtx,
     plan: &ElementPlan,

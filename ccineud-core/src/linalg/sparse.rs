@@ -110,13 +110,6 @@ impl Pattern {
                 (start..window[1]).map(move |slot| (self.row_idx[slot as usize], col as u32, slot))
             })
     }
-
-    /// Iterates over the non-zero position of one column as `(row, slot)`.
-    pub fn column_entries(&self, col: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let start = self.col_ptr[col as usize];
-        let end = self.col_ptr[col as usize + 1];
-        (start..end).map(move |slot| (self.row_idx[slot as usize], slot))
-    }
 }
 
 /// Numeric sparse matrix over a fixed [`Pattern`].
@@ -134,11 +127,6 @@ impl<S: Scalar> SparseMatrix<S> {
         SparseMatrix { pattern, values }
     }
 
-    /// Zero matrix on the same pattern.
-    pub fn cleared(&self) -> SparseMatrix<S> {
-        SparseMatrix::zeroed(self.pattern.clone())
-    }
-
     /// The pattern.
     #[inline]
     pub fn pattern(&self) -> &Pattern {
@@ -151,22 +139,10 @@ impl<S: Scalar> SparseMatrix<S> {
         &self.values
     }
 
-    /// Mutable numeric values, aligned with the pattern slots.
-    #[inline]
-    pub fn values_mut(&mut self) -> &mut [S] {
-        &mut self.values
-    }
-
     /// Number of stored entries.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.values.len()
-    }
-
-    /// Slot of `(row, col)`, if structurally nonzero.
-    #[inline]
-    pub fn slot(&self, row: u32, col: u32) -> Option<u32> {
-        self.pattern.find(row, col)
     }
 
     /// Value at `(row, col)`, zero if not in the pattern.
@@ -208,12 +184,6 @@ impl<S: Scalar> SparseMatrix<S> {
     #[inline]
     pub fn add_slot(&mut self, slot: u32, value: S) {
         self.values[slot as usize] += value;
-    }
-
-    /// Overwrites a known slot.
-    #[inline]
-    pub fn set_slot(&mut self, slot: u32, value: S) {
-        self.values[slot as usize] = value;
     }
 
     /// Zeroes all values, keeping the pattern.

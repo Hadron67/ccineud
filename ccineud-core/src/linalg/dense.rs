@@ -11,11 +11,11 @@ use crate::field::Scalar;
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Mat {
     /// Row count.
-    pub rows: u32,
+    pub(crate) rows: u32,
     /// Column count.
-    pub cols: u32,
+    pub(crate) cols: u32,
     /// Row-major data, `len() == rows * cols`.
-    pub data: Vec<f64>,
+    pub(crate) data: Vec<f64>,
 }
 
 impl Mat {
@@ -113,17 +113,6 @@ impl Mat {
         }
     }
 
-    /// Checked mutable access.
-    #[inline]
-    pub fn get_mut(&mut self, row: usize, col: usize) -> Option<&mut f64> {
-        let ncols = self.ncols();
-        if row < self.nrows() && col < ncols {
-            Some(&mut self.data[row * ncols + col])
-        } else {
-            None
-        }
-    }
-
     /// Unchecked access for hot loops; out-of-bounds is a programming error.
     #[inline]
     pub fn at(&self, row: usize, col: usize) -> f64 {
@@ -166,33 +155,12 @@ impl Mat {
         }
     }
 
-    /// Mutably borrows row `row`.
-    pub fn row_mut(&mut self, row: usize) -> ArrayViewMut<'_, f64> {
-        let ncols = self.ncols();
-        ArrayViewMut {
-            arr: &mut self.data[row * ncols..][..ncols],
-            size: ncols,
-            stride: 1,
-        }
-    }
-
     /// Compact view of the whole matrix.
     pub fn view(&self) -> MatView<'_, f64> {
         MatView {
             arr: &self.data,
             size: [self.nrows(), self.ncols()],
             stride: [self.ncols(), 1],
-        }
-    }
-
-    /// Compact mutable view of the whole matrix.
-    pub fn view_mut(&mut self) -> MatViewMut<'_, f64> {
-        let rows = self.rows as usize;
-        let cols = self.cols as usize;
-        MatViewMut {
-            arr: &mut self.data,
-            size: [rows, cols],
-            stride: [cols, 1],
         }
     }
 
@@ -392,76 +360,6 @@ impl<'a, T> Iterator for ArrayViewIter<'a, T> {
     }
 }
 
-/// Strided mutable view of a one-dimensional array.
-#[derive(Debug)]
-pub struct ArrayViewMut<'a, T> {
-    /// Backing slice, starting at the first element of the window.
-    pub arr: &'a mut [T],
-    /// Number of logical elements.
-    pub size: usize,
-    /// Distance between consecutive elements.
-    pub stride: usize,
-}
-
-impl<'a, T> ArrayViewMut<'a, T> {
-    /// Builds a view, checking that it lies inside `arr`.
-    pub fn new(arr: &'a mut [T], size: usize, stride: usize) -> Option<Self> {
-        if size == 0 {
-            return Some(ArrayViewMut { arr, size, stride });
-        }
-        if stride == 0 {
-            return None;
-        }
-        let reach = size.checked_sub(1)?.checked_mul(stride)?;
-        if reach < arr.len() {
-            Some(ArrayViewMut { arr, size, stride })
-        } else {
-            None
-        }
-    }
-
-    /// Number of elements.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.size
-    }
-
-    /// Whether the view is empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.size == 0
-    }
-
-    /// Checked access.
-    #[inline]
-    pub fn get(&self, index: usize) -> Option<&T> {
-        if index < self.size {
-            Some(&self.arr[index * self.stride])
-        } else {
-            None
-        }
-    }
-
-    /// Checked mutable access.
-    #[inline]
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        if index < self.size {
-            Some(&mut self.arr[index * self.stride])
-        } else {
-            None
-        }
-    }
-
-    /// Mutable sub-view starting at element `offset`.
-    pub fn subview_mut(self, offset: usize, size: usize) -> Option<Self> {
-        if offset > self.size || offset.checked_add(size)? > self.size {
-            return None;
-        }
-        let arr = &mut self.arr[offset * self.stride..];
-        ArrayViewMut::new(arr, size, self.stride)
-    }
-}
-
 /// Strided read-only view of a two-dimensional matrix.
 #[derive(Copy, Clone, Debug)]
 pub struct MatView<'a, T> {
@@ -574,100 +472,6 @@ impl<'a, T> MatView<'a, T> {
     }
 }
 
-/// Strided mutable view of a two-dimensional matrix.
-#[derive(Debug)]
-pub struct MatViewMut<'a, T> {
-    /// Backing slice, starting at entry `(0, 0)` of the window.
-    pub arr: &'a mut [T],
-    /// `[rows, cols]`.
-    pub size: [usize; 2],
-    /// `[row stride, column stride]`; compact row-major is `[cols, 1]`.
-    pub stride: [usize; 2],
-}
-
-impl<'a, T> MatViewMut<'a, T> {
-    /// Builds a view, checking that all reached entries lie inside `arr`.
-    pub fn new(arr: &'a mut [T], size: [usize; 2], stride: [usize; 2]) -> Option<Self> {
-        if size[0] == 0 || size[1] == 0 {
-            return Some(MatViewMut { arr, size, stride });
-        }
-        if stride[0] == 0 && size[0] > 1 {
-            return None;
-        }
-        if stride[1] == 0 && size[1] > 1 {
-            return None;
-        }
-        let reach = size[0]
-            .checked_sub(1)?
-            .checked_mul(stride[0])?
-            .checked_add(size[1].checked_sub(1)?.checked_mul(stride[1])?)?;
-        if reach < arr.len() {
-            Some(MatViewMut { arr, size, stride })
-        } else {
-            None
-        }
-    }
-
-    /// Rows.
-    #[inline]
-    pub fn nrows(&self) -> usize {
-        self.size[0]
-    }
-
-    /// Columns.
-    #[inline]
-    pub fn ncols(&self) -> usize {
-        self.size[1]
-    }
-
-    /// Checked access.
-    #[inline]
-    pub fn get(&self, row: usize, col: usize) -> Option<&T> {
-        if row < self.size[0] && col < self.size[1] {
-            Some(&self.arr[row * self.stride[0] + col * self.stride[1]])
-        } else {
-            None
-        }
-    }
-
-    /// Checked mutable access.
-    #[inline]
-    pub fn get_mut(&mut self, row: usize, col: usize) -> Option<&mut T> {
-        if row < self.size[0] && col < self.size[1] {
-            let offset = row * self.stride[0] + col * self.stride[1];
-            Some(&mut self.arr[offset])
-        } else {
-            None
-        }
-    }
-
-    /// Mutable row `row` as an array view.
-    pub fn row_mut(&mut self, row: usize) -> ArrayViewMut<'_, T> {
-        let offset = row * self.stride[0];
-        ArrayViewMut {
-            arr: &mut self.arr[offset..],
-            size: self.size[1],
-            stride: self.stride[1],
-        }
-    }
-
-    /// Mutable sub-window starting at `(row0, col0)`.
-    pub fn subview_mut(
-        &mut self,
-        row0: usize,
-        col0: usize,
-        rows: usize,
-        cols: usize,
-    ) -> Option<MatViewMut<'_, T>> {
-        if row0.checked_add(rows)? > self.size[0] || col0.checked_add(cols)? > self.size[1] {
-            return None;
-        }
-        let offset = row0 * self.stride[0] + col0 * self.stride[1];
-        let arr = &mut self.arr[offset..];
-        MatViewMut::new(arr, [rows, cols], self.stride)
-    }
-}
-
 /// Failure of a dense factorisation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DenseError {
@@ -756,12 +560,6 @@ impl DenseLu {
     #[inline]
     pub fn n(&self) -> usize {
         self.lu.nrows()
-    }
-
-    /// The packed LU factors.
-    #[inline]
-    pub fn lu(&self) -> &Mat {
-        &self.lu
     }
 
     /// Solves `A x = b` in place.
@@ -858,7 +656,7 @@ impl DenseLu {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArrayView, DenseError, DenseLu, Mat, MatView, MatViewMut};
+    use super::{ArrayView, DenseError, DenseLu, Mat, MatView};
 
     fn approx(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs()))
@@ -932,7 +730,7 @@ mod tests {
         let mut lu = DenseLu::empty();
         lu.refactor(&a).unwrap();
         assert_eq!(lu.n(), reference.n());
-        assert_eq!(lu.lu(), reference.lu());
+        assert_eq!(lu.lu, reference.lu);
         let mut scratch = Vec::new();
         for matrix in [&a, &a, &b] {
             lu.refactor(matrix).unwrap();
@@ -981,9 +779,5 @@ mod tests {
         assert_eq!(view.get(1, 1), Some(&0.0));
         assert!(MatView::new(&data, [2, 3], [3, 1]).is_some());
         assert!(MatView::new(&data, [3, 3], [3, 1]).is_none());
-        let mut data = vec![1.0; 6];
-        let mut mv = MatViewMut::new(&mut data, [2, 3], [3, 1]).unwrap();
-        *mv.get_mut(1, 2).unwrap() = 7.0;
-        assert_eq!(mv.get(1, 2), Some(&7.0));
     }
 }

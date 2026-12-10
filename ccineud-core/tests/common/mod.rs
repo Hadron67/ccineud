@@ -547,7 +547,7 @@ impl Phasor {
     pub fn mutual(&mut self, ports: &[(usize, usize)], r: &[f64], l0: f64, l0m: &Mat, omega: f64) {
         let n = ports.len();
         assert_eq!(r.len(), n, "one series resistor per port");
-        assert_eq!(l0m.rows as usize, n, "L0 dimension");
+        assert_eq!(l0m.nrows(), n, "L0 dimension");
         let mut z = vec![vec![Complex64::ZERO; n]; n];
         for row in 0..n {
             for col in 0..n {

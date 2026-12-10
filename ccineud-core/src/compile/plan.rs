@@ -44,7 +44,7 @@ pub struct CompiledElementPlan {
 
 /// One resolved local position, before the pattern exists.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LocalPosition {
+pub(super) enum LocalPosition {
     /// A local `(row, column)` pair.
     Slot { row: u32, col: u32 },
     /// A right-hand-side constant.
@@ -55,7 +55,7 @@ pub(crate) enum LocalPosition {
 
 /// Local positions of one element plan.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LocalPlan {
+pub(super) struct LocalPlan {
     /// `K` positions.
     pub k: Vec<LocalPosition>,
     /// `C` positions.
@@ -67,7 +67,7 @@ pub(crate) struct LocalPlan {
 impl Builder<'_> {
     /// Resolves every element's plan into local block coordinates and builds
     /// the `K`/`C` patterns and the symbolic factorisation of each cluster.
-    pub(crate) fn build_patterns(&mut self) {
+    pub(super) fn build_patterns(&mut self) {
         let topology = self
             .topology
             .clone()
@@ -245,7 +245,7 @@ impl Builder<'_> {
 
     /// Maps the local positions onto pattern slots and builds the `Data` /
     /// `Interface` column tables of the blocks.
-    pub(crate) fn resolve_plans(&mut self) {
+    pub(super) fn resolve_plans(&mut self) {
         let cluster_elements = elements_by_cluster(&self.elements, self.clusters.len());
 
         for cluster_index in 0..self.clusters.len() {

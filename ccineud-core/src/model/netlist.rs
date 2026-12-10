@@ -135,9 +135,9 @@ impl ModelError {
 #[derive(Clone, Debug, Default)]
 pub struct Netlist {
     /// Node arena.
-    pub nodes: Slab<Node>,
+    pub(crate) nodes: Slab<Node>,
     /// Element arena.
-    pub elements: Slab<Element>,
+    pub(crate) elements: Slab<Element>,
 }
 
 impl Netlist {
@@ -149,6 +149,30 @@ impl Netlist {
     /// Number of occupied node slots.
     pub fn node_count(&self) -> u32 {
         self.nodes.len()
+    }
+
+    /// Node of a live handle.
+    pub fn node(&self, node: Id<Node>) -> Option<&Node> {
+        self.nodes.get(node.index())
+    }
+
+    /// Element of a live handle.
+    pub fn element(&self, element: Id<Element>) -> Option<&Element> {
+        self.elements.get(element.index())
+    }
+
+    /// Occupied nodes in ascending slot order.
+    pub fn iter_nodes(&self) -> impl Iterator<Item = (Id<Node>, &Node)> + '_ {
+        self.nodes
+            .iter()
+            .map(|(index, node)| (Id::<Node>::new(index), node))
+    }
+
+    /// Occupied elements in ascending slot order.
+    pub fn iter_elements(&self) -> impl Iterator<Item = (Id<Element>, &Element)> + '_ {
+        self.elements
+            .iter()
+            .map(|(index, element)| (Id::<Element>::new(index), element))
     }
 
     /// Number of occupied element slots.
@@ -315,13 +339,6 @@ impl Netlist {
         self.elements
             .get(element.index())
             .and_then(|value| value.terminals.get(terminal as usize).copied().flatten())
-    }
-
-    /// Terminal count of an element, if the handle is alive.
-    pub fn terminal_count(&self, element: Id<Element>) -> Option<u32> {
-        self.elements
-            .get(element.index())
-            .map(|value| value.terminals.len() as u32)
     }
 
     /// Compacts both arenas and rewrites every handle.
