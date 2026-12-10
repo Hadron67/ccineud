@@ -96,6 +96,14 @@ pub fn read_u64<R: Read + ?Sized>(r: &mut R) -> Result<u64, R::Err> {
 }
 
 /// Reads a little-endian `f32`.
+/// Reads a little-endian `i32`.
+#[inline]
+pub fn read_i32<R: Read + ?Sized>(r: &mut R) -> Result<i32, R::Err> {
+    let mut bytes = [0u8; 4];
+    r.read_exact(&mut bytes)?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
 #[inline]
 pub fn read_f32<R: Read + ?Sized>(r: &mut R) -> Result<f32, R::Err> {
     Ok(f32::from_bits(read_u32(r)?))
@@ -175,6 +183,12 @@ pub fn write_u16<W: Write + ?Sized>(w: &mut W, value: u16) -> Result<(), W::Err>
 /// Writes a little-endian `u32`.
 #[inline]
 pub fn write_u32<W: Write + ?Sized>(w: &mut W, value: u32) -> Result<(), W::Err> {
+    write_bytes(w, &value.to_le_bytes())
+}
+
+/// Writes a little-endian `i32`.
+#[inline]
+pub fn write_i32<W: Write + ?Sized>(w: &mut W, value: i32) -> Result<(), W::Err> {
     write_bytes(w, &value.to_le_bytes())
 }
 
@@ -273,6 +287,7 @@ impl_int_codec!(u8, read_u8, write_u8);
 impl_int_codec!(u16, read_u16, write_u16);
 impl_int_codec!(u32, read_u32, write_u32);
 impl_int_codec!(u64, read_u64, write_u64);
+impl_int_codec!(i32, read_i32, write_i32);
 
 impl Encode for f64 {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {

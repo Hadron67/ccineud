@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use ccineud_common::proto::s2c::DiagnosticWire;
 use ccineud_common::proto::DocumentIds;
-use ccineud_common::world::{Element, ElementPortRef, Line, Net, World};
+use ccineud_common::world::{Element, ElementPortRef, Line, Net, SharedDocumentPart, World};
 use ccineud_core::config::Config;
 use ccineud_core::diag::Diagnostics;
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
+use ccineud_core::run::State;
 use ccineud_core::scheme::Scheme;
 use ccineud_core::world::{Circuit, EditReport, StepReport};
 use ccineud_util::id::Id;
@@ -72,16 +73,19 @@ pub struct CircuitBindings {
     pub nets: BTreeMap<Id<Net>, Id<CoreNode>>,
 }
 
-/// One group of refreshed output values and the world object that owns them.
+/// One group of refreshed terminal outputs and the world object that owns them.
 ///
-/// The core addresses its output columns by core element; the bindings are the
-/// only way back to the world object, and the wire identity of that object
-/// belongs to the session, not here.
+/// Values are terminal-major, six per terminal:
+/// `[u_dc, u_ac_re, u_ac_im, i_dc, i_ac_re, i_ac_im]`. An element contributes
+/// one terminal per external port; a line contributes its two endpoints. The
+/// bindings are the only way from a core node or element back to the world
+/// object, and the wire identity of that object belongs to the session, not
+/// here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputColumn {
     /// World object the values describe.
     pub target: OutputTarget,
-    /// Values, in the definition's declared output order.
+    /// Terminal-major values, six per terminal.
     pub values: Vec<f64>,
 }
 
@@ -92,7 +96,7 @@ pub enum OutputTarget {
     Element(Id<Element>),
     /// A line instance.
     Line(Id<Line>),
-    /// A world net.
+    /// A world net; reserved for diagnostics, frames do not emit net columns.
     Net(Id<Net>),
 }
 
@@ -131,6 +135,33 @@ impl WorldCircuit {
     pub fn new(world: &World, config: Config) -> Result<WorldCircuit, Diagnostics> {
         let _ = (world, config);
         todo!("build the circuit and the bindings from the whole world")
+    }
+
+    /// Rebuilds the circuit and the bindings from a whole world and installs a
+    /// decoded run state.
+    ///
+    /// This is the open path: the netlist and bindings are built exactly like
+    /// [`WorldCircuit::new`], then passed to
+    /// [`Circuit::from_netlist_and_state`] so the simulation resumes at the saved
+    /// time instead of restarting from the initial-value plan. A state whose
+    /// layout does not match the rebuilt netlist is rejected.
+    pub fn from_world_and_state(
+        world: &World,
+        config: Config,
+        state: State,
+    ) -> Result<WorldCircuit, Diagnostics> {
+        let _ = (world, config, state);
+        todo!("build the netlist, then restore the circuit from the world and the state")
+    }
+
+    /// Encodes the current core run state.
+    ///
+    /// The netlist is rebuilt from the world, so only the state has to be saved;
+    /// the document storage writes it after the shared document part, the
+    /// settings and the core configuration.
+    pub fn encode_state(&self) -> Result<Vec<u8>, ccineud_util::io::Error<std::io::Error>> {
+        let _ = self;
+        todo!("encode the core state")
     }
 
     /// Adds the core counterpart of a newly added world element.
@@ -194,7 +225,9 @@ impl WorldCircuit {
     /// A line is one series branch: the definition's characteristics are
     /// evaluated against the instance parameters and the geometric length of the
     /// route, and the result becomes the line's branch elements, whose terminals
-    /// attach to the core nodes of the two endpoint ports.
+    /// attach to the core nodes of the two endpoint ports. The length comes from
+    /// [`World::line_length_m`], which uses the element transforms and the
+    /// world's own behavior pack; the client resource pack plays no part.
     pub fn new_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
         let _ = (self, world, line);
         todo!("build one line's branch element and record its bindings")
@@ -347,5 +380,98 @@ impl WorldCircuit {
     pub fn check_invariants(&self, world: &World) -> Result<(), &'static str> {
         let _ = (self, world);
         todo!("compare circuit shape and binding coverage")
+    }
+}
+
+/// One document file in the main-side save format.
+///
+/// The shared part already owns the behavior pack and the finite terrain inside
+/// its [`World`]. The core configuration and the run state are saved separately
+/// because they belong to main's runtime, not to the mirrored world.
+#[derive(Clone, Debug)]
+pub struct StoredDocument {
+    /// Mirrored document part: world, title, path and dirty flag.
+    pub shared: SharedDocumentPart,
+    /// Main-side settings of the document.
+    pub settings: crate::settings::Settings,
+    /// Core simulation configuration installed when the document was opened.
+    pub config: Config,
+    /// Core simulation progress at save time.
+    pub state: State,
+}
+
+/// Failure to read or write one document file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    /// The magic bytes or the structural layout do not match the save format.
+    Malformed,
+    /// The file was written by another save-format version.
+    VersionMismatch {
+        /// Version found in the file.
+        found: u16,
+        /// Version supported by this build.
+        expected: u16,
+    },
+    /// The behavior pack's schema or content hash does not match its tables.
+    ContentMismatch,
+    /// The core state does not match the configuration or the rebuilt netlist.
+    StateMismatch,
+}
+
+impl core::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StorageError::Malformed => f.write_str("malformed document file"),
+            StorageError::VersionMismatch { found, expected } => {
+                write!(
+                    f,
+                    "save version {found} is not supported (expected {expected})"
+                )
+            }
+            StorageError::ContentMismatch => {
+                f.write_str("document behavior pack does not match its saved hash")
+            }
+            StorageError::StateMismatch => {
+                f.write_str("document core state does not match its netlist")
+            }
+        }
+    }
+}
+
+/// Codec of one whole document file.
+///
+/// Layout, in order: a four-byte magic, the [`DocumentStorage::VERSION`], the
+/// shared document part (which encodes the behavior pack first), the main-side
+/// settings, the core configuration and the core run state. A decode checks the
+/// magic and the version before reading any table, then checks the behavior
+/// pack's schema and content hash, and finally lets
+/// [`WorldCircuit::from_world_and_state`] reject a state that does not match the
+/// rebuilt netlist.
+pub struct DocumentStorage;
+
+impl DocumentStorage {
+    /// Magic bytes at the start of every document file.
+    pub const MAGIC: [u8; 4] = *b"CCND";
+
+    /// Save-format version. Pre-alpha: the layout changes without migration.
+    pub const VERSION: u16 = 1;
+
+    /// Encodes one document file.
+    pub fn encode(document: &StoredDocument) -> Result<Vec<u8>, StorageError> {
+        let _ = document;
+        todo!("write the magic, version, shared part, settings, config and state")
+    }
+
+    /// Decodes one document file.
+    ///
+    /// A malformed file, a mismatching magic or version, a behavior pack whose
+    /// hash does not match its tables and a state that does not fit the rebuilt
+    /// netlist are all rejected; the workspace is never handed a half-decoded
+    /// document.
+    pub fn decode(bytes: &[u8]) -> Result<StoredDocument, StorageError> {
+        let _ = bytes;
+        todo!(
+            "check the magic and version, then decode the shared part, settings, config and state"
+        )
     }
 }

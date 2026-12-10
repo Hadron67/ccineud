@@ -61,3 +61,43 @@ impl TagSet {
         tags
     }
 }
+
+impl ccineud_util::io::Encode for TagDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the tag description key")
+    }
+}
+
+impl ccineud_util::io::Decode for TagDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the tag description key")
+    }
+}
+
+/// Encodes [`TagSet::sorted`] so the byte form does not depend on hash
+/// iteration order.
+impl ccineud_util::io::Encode for TagSet {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the tag handles in ascending index order")
+    }
+}
+
+impl ccineud_util::io::Decode for TagSet {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the tag handles into a set")
+    }
+}

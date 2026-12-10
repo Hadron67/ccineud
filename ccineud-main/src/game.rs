@@ -54,9 +54,10 @@ pub use crate::clock::TickInfo;
 /// Main-side composition root.
 ///
 /// The authoritative workspace is [`Workspace`](ccineud_common::world::Workspace)
-/// with [`ServerDocument`](crate::world::ServerDocument) as the per-document
-/// extra data. The session table is keyed by the host's connection id; every
-/// broadcast iterates sessions in ascending connection order.
+/// with
+/// [`ServerDocumentPart`](crate::document::ServerDocumentPart) as the
+/// per-document extra data. The session table is keyed by the host's connection
+/// id; every broadcast iterates sessions in ascending connection order.
 pub struct Game<'a, R> {
     /// Loop clock; every member reads the same tick snapshot from it.
     clock: Clock,
@@ -142,8 +143,10 @@ impl<'a, R: ContentProvider> Game<'a, R> {
 
     /// Closes every session and lets the host release their resources.
     ///
-    /// Called by the platform layer before it drops the game; `Drop` cannot call
-    /// back into the host.
+    /// Every session is marked closed, the outboxes are flushed once without
+    /// processing events, and the file request table is dropped. Called by the
+    /// platform layer before it drops the game; `Drop` cannot call back into the
+    /// host.
     pub fn shutdown<H: Host>(&mut self, host: &mut H) {
         let _ = (self, host);
         todo!("cancel file requests, close every session and flush the outboxes")

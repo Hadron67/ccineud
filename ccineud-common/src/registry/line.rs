@@ -14,12 +14,19 @@ use super::L10nKey;
 use super::RegistryKey;
 
 /// Per-length electrical characteristics of a line definition.
+///
+/// Only the series branch and the shunt capacitance belong to the first
+/// version; there is deliberately no shunt conductance. The π-model shunt
+/// branches are connected once the grounding scheme is fixed, but the
+/// capacitance is part of the schema, the content hash and validation now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Characteristics {
     /// Series resistance, in ohm per kilometre.
     pub resistance: Function,
     /// Series inductance, in henry per kilometre.
     pub l_per_km: Function,
+    /// Shunt capacitance, in farad per kilometre.
+    pub shunt_capacitance: Function,
 }
 
 /// One line definition.
@@ -38,8 +45,51 @@ pub struct LineDef {
     pub tags: TagSet,
     /// Parameters used by the [`Function`] in this definition.
     pub params: Vec<ParamDef>,
-    /// Output columns in frame order.
+    /// Output columns declared by the definition; content metadata in the first
+    /// version, not part of frame evaluation.
     pub outputs: Vec<OutputDef>,
     /// Per-length electrical characteristics derived from the formal arguments.
     pub characteristics: Characteristics,
+}
+
+/// Encoded in declaration order: `resistance`, `l_per_km`,
+/// `shunt_capacitance`.
+impl ccineud_util::io::Encode for Characteristics {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the line characteristics in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for Characteristics {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the line characteristics in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `name`, `desc`, `tags`, `params`, `outputs`,
+/// `characteristics`.
+impl ccineud_util::io::Encode for LineDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the line definition in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for LineDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the line definition in declaration order")
+    }
 }

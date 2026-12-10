@@ -29,6 +29,7 @@
 //! [`WorldUpdate::TerrainRegionRemoved`] add or remove a whole region by origin.
 //! Terrain regions carry no `ObjId`; their identity is their origin.
 
+use ccineud_util::io::{Decode, Encode};
 use ccineud_util::str::Str;
 
 use crate::expression::Value;
@@ -419,4 +420,45 @@ pub enum WorldUpdateRequest {
         /// Cells to overwrite, applied in order.
         tiles: Vec<TileEdit>,
     },
+}
+
+/// Variants are numbered in declaration order, starting at `NewElement = 0`.
+/// Object identities are written as little-endian `u64` values.
+impl Encode for WorldUpdate {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the world update tag and its fields in declaration order")
+    }
+}
+
+impl Decode for WorldUpdate {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the world update tag and its fields, rejecting unknown tags")
+    }
+}
+
+/// Variants are numbered in declaration order, starting at `NewElement = 0`.
+impl Encode for WorldUpdateRequest {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the world update request tag and its fields in declaration order")
+    }
+}
+
+impl Decode for WorldUpdateRequest {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the world update request tag and its fields, rejecting unknown tags")
+    }
 }

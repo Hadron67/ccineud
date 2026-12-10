@@ -18,7 +18,7 @@
 use std::collections::HashSet;
 
 use crate::expression::{Function, FunctionType, Inst, Type};
-use crate::registry::element::{ElementDef, ElementPrimitive, InternalNet, PortDef, SourceForm};
+use crate::registry::element::{ElementDef, ElementPrimitive, GeneratorArgs, InternalNet, PortDef};
 use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::{Registry, RegistryBuilder};
 
@@ -31,6 +31,16 @@ fn inst(value: f64) -> Function {
             outputs: vec![Type::F64],
         },
         vec![Inst::PushF64(value)],
+    )
+}
+
+fn count(value: u32) -> Function {
+    Function::new(
+        FunctionType {
+            formal_args: Vec::new(),
+            outputs: vec![Type::U32],
+        },
+        vec![Inst::PushU32(value)],
     )
 }
 
@@ -53,9 +63,11 @@ fn def(ports: Vec<PortDef>, primitives: Vec<ElementPrimitive>) -> ElementDef {
 
 /// Builds the element definition table.
 ///
-/// The first skeleton covers a bus, a breaker, a constant-power load and an
-/// experimental source; the remaining first-version devices, their parameters,
-/// ports and art are content work recorded in `doc/todo.md`.
+/// The first skeleton covers a bus, a breaker, an RLC load and a synchronous
+/// generator; the remaining first-version devices, their parameters, ports and
+/// art are content work recorded in `doc/todo.md`. The load uses the RLC
+/// primitives instead of a dedicated constant-power variant, and the first
+/// source is the generator primitive, not the reserved `Source` variant.
 pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
     builder.add("element.bus", def(vec![port(0), port(1)], Vec::new()));
@@ -74,24 +86,39 @@ pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, Co
         "element.load",
         def(
             vec![port(0), port(1)],
-            vec![ElementPrimitive::Load {
-                p: inst(1.0e6),
-                q: inst(3.0e5),
-                in_port: InternalNet::new(0),
-                out_port: InternalNet::new(1),
-            }],
+            vec![
+                ElementPrimitive::Resistor {
+                    r: inst(1.0e6),
+                    in_port: InternalNet::new(0),
+                    out_port: InternalNet::new(1),
+                },
+                ElementPrimitive::Capacitor {
+                    c: inst(1.0e-6),
+                    in_port: InternalNet::new(0),
+                    out_port: InternalNet::new(1),
+                },
+            ],
         ),
     );
     builder.add(
-        "element.source",
+        "element.generator",
         def(
             vec![port(0), port(1)],
-            vec![ElementPrimitive::Source {
-                form: SourceForm::Voltage,
-                dc: Some(inst(10.0e3)),
-                ac: None,
-                in_port: InternalNet::new(0),
-                out_port: InternalNet::new(1),
+            vec![ElementPrimitive::Generator {
+                input_port: InternalNet::new(0),
+                output_port: InternalNet::new(1),
+                args: GeneratorArgs {
+                    n: count(1),
+                    flux: inst(1.0),
+                    p: count(1),
+                    j: inst(1.0),
+                    d: inst(0.0),
+                    k_g: inst(0.0),
+                    p_m: inst(0.0),
+                    t_max: inst(0.0),
+                    omega_ref: inst(0.0),
+                    freq_weight: inst(1.0),
+                },
             }],
         ),
     );

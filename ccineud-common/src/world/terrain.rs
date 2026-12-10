@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ccineud_util::io::{Error as CodecError, Read, Write};
+use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 use ccineud_util::palette::PalettedContainer;
 
 use crate::math::Vec2;
@@ -196,5 +196,54 @@ impl fmt::Display for TerrainError {
                 write!(f, "terrain invariant violated: {message}")
             }
         }
+    }
+}
+
+/// Encoded in declaration order: `pos`, `state`.
+impl Encode for TileEdit {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.pos.encode(sink)?;
+        self.state.encode(sink)
+    }
+}
+
+impl Decode for TileEdit {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(TileEdit {
+            pos: TilePos::decode(source)?,
+            state: TileStateId::decode(source)?,
+        })
+    }
+}
+
+/// Encoded in declaration order: `origin`, `size`, `tiles`. The palette
+/// container is written in its compacted form so equal cells produce equal
+/// bytes.
+impl Encode for TerrainRegion {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the region origin, size and compacted cells")
+    }
+}
+
+impl Decode for TerrainRegion {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        let _ = source;
+        todo!("read the region origin, size and cells, checking the cell count")
+    }
+}
+
+/// Delegate of [`Terrain::save`], so a whole world or a `NewDocument` message can
+/// encode the terrain through the generic codec traits.
+impl Encode for Terrain {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.save(sink)
+    }
+}
+
+/// Delegate of [`Terrain::load`].
+impl Decode for Terrain {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Terrain::load(source)
     }
 }

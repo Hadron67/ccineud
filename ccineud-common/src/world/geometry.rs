@@ -1,13 +1,15 @@
-//! Client-side geometry resolution: anchors, line routes and tile/world
-//! conversion.
+//! Geometry resolution: client-side anchors and routes, and the server-side
+//! line length.
 //!
 //! Model art and its port anchors live in the client's global resource pack, not
 //! in the world. Render resolves an element's route through the model registered
-//! under the element definition's stable key; the server never touches this data
-//! and cannot derive electrical length from it.
+//! under the element definition's stable key. The server derives the electrical
+//! length from the element transforms instead; [`line_length_m`] is that
+//! server-side path and reads the behavior pack only to validate the line's
+//! endpoint and waypoint contract.
 
 use crate::math::{Vec2, Vec3};
-use crate::registry::ResourcePack;
+use crate::registry::{BehaviorPack, ResourcePack};
 use crate::world::terrain::{Terrain, TilePos};
 use crate::world::{ElementPortRef, Line, WaypointPortRef, World};
 use ccineud_util::id::Id;
@@ -68,17 +70,16 @@ pub fn line_route(
     todo!("build the line polyline from port and waypoint anchors")
 }
 
-/// Length of one line in metres, computed from its world-space route.
-pub fn line_length_m(world: &World, resources: &ResourcePack, line: Id<Line>) -> Option<f64> {
-    let route = line_route(world, resources, line)?;
-    let mut length = 0.0f64;
-    for pair in route.windows(2) {
-        let dx = f64::from(pair[1].x - pair[0].x);
-        let dy = f64::from(pair[1].y - pair[0].y);
-        let dz = f64::from(pair[1].z - pair[0].z);
-        length += (dx * dx + dy * dy + dz * dz).sqrt();
-    }
-    Some(length)
+/// Length of one line in metres, computed from the element transforms.
+///
+/// This is the server-side path: it uses the behavior pack to check the line's
+/// endpoints and waypoints, and the world transforms for the polyline. It never
+/// reads a [`ResourcePack`]. The client keeps [`line_route`] for rendering
+/// anchors; the two routes may differ only when content anchors are added to the
+/// behavior pack later.
+pub fn line_length_m(world: &World, pack: &BehaviorPack, line: Id<Line>) -> Option<f64> {
+    let _ = (world, pack, line);
+    todo!("build the transform polyline and validate the line's endpoint contract")
 }
 
 /// World position of the centre of one tile.

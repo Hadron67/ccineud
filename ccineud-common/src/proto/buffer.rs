@@ -10,6 +10,30 @@ use ccineud_util::{
     packet::Splitter,
 };
 
+/// Largest accepted payload of one wire packet, in bytes.
+///
+/// A length prefix above this value is a protocol error: the connection is
+/// closed instead of buffering an unbounded payload.
+pub const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Failure to consume an inbound byte stream.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ChannelError {
+    /// A packet's length prefix exceeds [`MAX_PACKET_BYTES`].
+    PacketTooLarge,
+    /// A complete packet did not decode into the message type.
+    Malformed,
+}
+
+impl core::fmt::Display for ChannelError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ChannelError::PacketTooLarge => f.write_str("packet exceeds the size limit"),
+            ChannelError::Malformed => f.write_str("packet payload is malformed"),
+        }
+    }
+}
+
 /// Receive and send buffer of one connection.
 ///
 /// The receive side is a [`Splitter`]: the caller feeds arbitrary chunks of the
@@ -33,14 +57,15 @@ impl ChannelBuffer {
         }
     }
 
-    /// Feeds received bytes into the splitter and hands every complete packet to
-    /// `handler`, in stream order.
+    /// Feeds received bytes into the splitter and decodes every complete packet,
+    /// in stream order.
     ///
     /// Bytes that do not yet form a complete packet stay buffered for the next
-    /// call.
-    pub fn on_data<P: Decode>(&mut self, data: &[u8], mut handler: impl FnMut(P)) {
-        let _ = (data, &mut handler);
-        todo!()
+    /// call. A packet above [`MAX_PACKET_BYTES`] or one that does not decode is
+    /// returned as the error of the whole call; the caller closes the session.
+    pub fn on_data<P: Decode>(&mut self, data: &[u8]) -> Result<Vec<P>, ChannelError> {
+        let _ = (data, self);
+        todo!("split the stream, reject oversized packets and decode every packet")
     }
 
     /// Encodes one frame and appends it to the outbox.

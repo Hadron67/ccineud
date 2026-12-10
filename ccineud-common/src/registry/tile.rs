@@ -291,3 +291,159 @@ pub struct MapPreset {
     /// Finite terrain regions of a new document.
     pub regions: Vec<MapRegion>,
 }
+
+impl ccineud_util::io::Encode for TileId {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for TileId {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(TileId(u32::decode(source)?))
+    }
+}
+
+impl ccineud_util::io::Encode for TileStateId {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for TileStateId {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(TileStateId(u32::decode(source)?))
+    }
+}
+
+/// Encoded in declaration order: `display_name`, `color`, `tile_states`,
+/// `tags`.
+impl ccineud_util::io::Encode for TileDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the tile definition in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for TileDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the tile definition in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `key`, `def`, `id`, `first_state`. The entry
+/// key is redundant with the registry key but is written so a saved registry
+/// can be checked without rebuilding the slot order.
+impl ccineud_util::io::Encode for RegisteredTile {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the registered tile in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for RegisteredTile {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the registered tile in declaration order")
+    }
+}
+
+/// Entries are encoded in slot order with their stable keys.
+impl ccineud_util::io::Encode for TileRegistry {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the tile registry in slot order")
+    }
+}
+
+impl ccineud_util::io::Decode for TileRegistry {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the tile registry and check its state ranges")
+    }
+}
+
+impl ccineud_util::io::Encode for TileSource {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the source tag: Fixed = 0, Procedural = 1")
+    }
+}
+
+impl ccineud_util::io::Decode for TileSource {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the source tag and its payload, rejecting unknown tags")
+    }
+}
+
+/// Encoded in declaration order: `origin`, `size`, `source`.
+impl ccineud_util::io::Encode for MapRegion {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the map region in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for MapRegion {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the map region in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `name`, `tile_size_m`, `regions`.
+impl ccineud_util::io::Encode for MapPreset {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the map preset in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for MapPreset {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the map preset in declaration order")
+    }
+}

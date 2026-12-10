@@ -142,3 +142,102 @@ pub struct Selector<T> {
     /// Selected data.
     pub data: T,
 }
+
+/// Variants are numbered in declaration order: `Extrude = 0`, `Box = 1`,
+/// `Cylinder = 2`, `Line = 3`.
+impl ccineud_util::io::Encode for ModelShape {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the model shape tag and its fields in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for ModelShape {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the model shape tag and its fields, rejecting unknown tags")
+    }
+}
+
+impl ccineud_util::io::Encode for ModelPortId {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for ModelPortId {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(ModelPortId(u16::decode(source)?))
+    }
+}
+
+/// Encoded in declaration order: `position`, `normal`, `direction`.
+impl ccineud_util::io::Encode for ModelPort {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the model port in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for ModelPort {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the model port in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `name`, `primitives`, `port_defs`,
+/// `external_ports`, `waypoint_ports`, `bounds`.
+impl ccineud_util::io::Encode for Model3DDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the 3D model in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for Model3DDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the 3D model in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `predicate`, `data`.
+impl<T: ccineud_util::io::Encode> ccineud_util::io::Encode for Selector<T> {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the selector in declaration order")
+    }
+}
+
+impl<T: ccineud_util::io::Decode> ccineud_util::io::Decode for Selector<T> {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the selector in declaration order")
+    }
+}

@@ -1,10 +1,13 @@
 //! Output columns declared by a content definition.
 //!
-//! An output column is a named, typed value a definition produces for every
-//! instance. Frames carry one `f64` per column in this declaration order; the
-//! expression is a single-output program over the definition's formal arguments.
-//! Symbol text and variant predicates read a column through
-//! [`crate::expression::ParamSource::Output`].
+//! An output column is a named, typed value a definition declares for every
+//! instance; the expression is a single-output program over the definition's
+//! formal arguments. Symbol text and variant predicates can read a column
+//! through [`crate::expression::ParamSource::Output`].
+//!
+//! In the first version the output list is content metadata only: frames do not
+//! evaluate it. A frame reports each terminal's voltage and current in the
+//! fixed layout of [`crate::proto::s2c::FrameColumn`].
 //!
 //! Output definitions are behavior content, not runtime state: they are part of
 //! the [`crate::registry::BehaviorPack`], enter its content hash, and are never
@@ -32,4 +35,24 @@ pub struct OutputDef {
     /// It may read parameters and, for a line, the derived length. It must not
     /// read another output, so the output list has no evaluation cycle.
     pub expr: Function,
+}
+
+/// Encoded in declaration order: `name`, `unit`, `typ`, `expr`.
+impl ccineud_util::io::Encode for OutputDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the output declaration in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for OutputDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the output declaration in declaration order")
+    }
 }

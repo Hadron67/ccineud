@@ -83,6 +83,23 @@ impl L10nKey {
     }
 }
 
+impl Encode for L10nKey {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.0.encode(sink)
+    }
+}
+
+impl Decode for L10nKey {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(L10nKey::new(Str::decode(source)?))
+    }
+}
+
 /// Identifier of one entry of a [`Registry`].
 ///
 /// The handle is a plain slot index tagged with the entry type; it carries no

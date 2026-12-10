@@ -83,7 +83,8 @@ pub enum WorkspaceCommand {
 pub enum ClientToServer {
     /// Startup handshake.
     Hello {
-        /// Protocol version of render.
+        /// Protocol version of render; main compares it with
+        /// [`crate::proto::PROTOCOL_VERSION`].
         protocol_version: u16,
     },
     /// Lists the map presets of one loaded content pack.
@@ -187,5 +188,49 @@ impl WorkspaceCommand {
             | WorkspaceCommand::Simulation { doc, .. }
             | WorkspaceCommand::RequestFrame { doc } => Some(*doc),
         }
+    }
+}
+
+/// Variants are numbered in declaration order:
+/// `NewDocument = 0`, `CloseDocument = 1`, `DocumentRequest = 2`,
+/// `Simulation = 3`, `RequestFrame = 4`.
+impl Encode for WorkspaceCommand {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the workspace command tag and its fields in declaration order")
+    }
+}
+
+impl Decode for WorkspaceCommand {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the workspace command tag and its fields, rejecting unknown tags")
+    }
+}
+
+/// Variants are numbered in declaration order:
+/// `Run = 0`, `Pause = 1`, `Step = 2`, `SetSpeed = 3`, `SetScheme = 4`,
+/// `SetStartTime = 5`.
+impl Encode for SimCommand {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the simulation command tag and its fields in declaration order")
+    }
+}
+
+impl Decode for SimCommand {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the simulation command tag and its fields, rejecting unknown tags")
     }
 }

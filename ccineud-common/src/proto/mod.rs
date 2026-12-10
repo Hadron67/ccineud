@@ -55,6 +55,13 @@ pub mod c2s;
 pub mod element;
 pub mod s2c;
 
+/// Wire protocol version of both directions.
+///
+/// The server compares the client's `Hello.protocol_version` against this value
+/// and closes the session with `Fatal` on a mismatch. Pre-alpha: the layout may
+/// change without a compatibility shim, so the value is bumped with it.
+pub const PROTOCOL_VERSION: u16 = 1;
+
 /// Correlation key of one client request.
 ///
 /// The client allocates the value in its own per-session counter when it turns a

@@ -82,12 +82,109 @@ pub enum SourceForm {
     Current,
 }
 
+/// The electrical arguments of [`ElementPrimitive::Generator`], one expression
+/// per field of the core generator.
+///
+/// The fields mirror `ccineud_core::model::interface::Generator` by name and
+/// unit, so the assembler maps them without carrying a positional argument
+/// vector into the content layer. `n` and `p` must produce `U32` values; the
+/// remaining fields produce `F64` values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneratorArgs {
+    /// Number of stator phases.
+    pub n: Function,
+    /// Flux amplitude.
+    pub flux: Function,
+    /// Pole pairs.
+    pub p: Function,
+    /// Rotor inertia.
+    pub j: Function,
+    /// Damping coefficient.
+    pub d: Function,
+    /// Governor droop.
+    pub k_g: Function,
+    /// Mechanical power order.
+    pub p_m: Function,
+    /// Maximum mechanical torque.
+    pub t_max: Function,
+    /// Governor reference mechanical speed.
+    pub omega_ref: Function,
+    /// Weight of this machine in the reference-frequency average.
+    pub freq_weight: Function,
+}
+
+/// The electrical arguments of [`ElementPrimitive::Vsc`], one expression per
+/// field of the core voltage-source converter.
+///
+/// `n` must produce a `U32` value; the remaining fields produce `F64` values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VscArgs {
+    /// Number of AC phases.
+    pub n: Function,
+    /// Proportional gain of the DC-voltage loop.
+    pub beta: Function,
+    /// Integral gain of the DC-voltage loop.
+    pub k_i: Function,
+    /// Power-filter time constant.
+    pub tau_i: Function,
+    /// Active-power limit.
+    pub p_max: Function,
+    /// Per-phase current limit.
+    pub i_max: Function,
+    /// Converter losses.
+    pub p_loss: Function,
+    /// DC-voltage reference.
+    pub u_dc_ref: Function,
+    /// Reactive-power set point.
+    pub q_ref: Function,
+    /// Anti-windup gain.
+    pub k_aw: Function,
+}
+
+/// The electrical arguments of [`ElementPrimitive::Lcc`], one expression per
+/// field of the core line-commutated converter.
+///
+/// `n` and `n_bridges` must produce `U32` values, `inverter` a `Bool` value and
+/// the remaining fields `F64` values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LccArgs {
+    /// Number of valve-side phases.
+    pub n: Function,
+    /// Number of series bridges.
+    pub n_bridges: Function,
+    /// Minimum firing angle.
+    pub alpha_min: Function,
+    /// Maximum firing angle.
+    pub alpha_max: Function,
+    /// Per-phase AC current limit.
+    pub i_max: Function,
+    /// Converter losses.
+    pub p_loss: Function,
+    /// Extinction-angle reference.
+    pub gamma_ref: Function,
+    /// DC current reference.
+    pub i_d_ref: Function,
+    /// Integral gain of the rectifier current loop.
+    pub k_r: Function,
+    /// Proportional gain of the rectifier current loop.
+    pub beta_r: Function,
+    /// Anti-windup gain.
+    pub k_aw: Function,
+    /// Whether the converter is the inverter side.
+    pub inverter: Function,
+}
+
 /// One primitive of an element definition.
 ///
 /// Electrical variants mirror the built-in variants of `ccineud-core` and are
 /// turned into one core element each; the expression parameters are evaluated
 /// when the object is placed and when a parameter changes. Structural variants
 /// are interpreted by main and never reach the core as elements.
+///
+/// There is no separate constant-power load variant: a load is content built
+/// from the RLC primitives. [`ElementPrimitive::Source`] is a reserved variant
+/// that the assembler rejects for now; the first-version sources are synchronous
+/// generators.
 ///
 /// Every primitive that touches the outside world must go through a declared
 /// [`PortDef`]; a primitive that references an undeclared internal net is a
@@ -147,8 +244,8 @@ pub enum ElementPrimitive {
         input_port: InternalNet,
         /// Output port.
         output_port: InternalNet,
-        /// Positional electrical arguments.
-        args: Function,
+        /// Electrical arguments, one expression per core field.
+        args: GeneratorArgs,
     },
     /// Voltage-source converter interface device.
     Vsc {
@@ -156,8 +253,8 @@ pub enum ElementPrimitive {
         in_port: InternalNet,
         /// Output port.
         out_port: InternalNet,
-        /// Positional electrical arguments.
-        args: Function,
+        /// Electrical arguments, one expression per core field.
+        args: VscArgs,
     },
     /// Line-commutated converter interface device.
     Lcc {
@@ -165,24 +262,8 @@ pub enum ElementPrimitive {
         in_port: InternalNet,
         /// Output port.
         out_port: InternalNet,
-        /// Positional electrical arguments.
-        args: Function,
-    },
-    /// Constant-power load between two internal ports.
-    ///
-    /// The active and reactive powers are expression programs over the
-    /// definition's parameters. The game layer adapts this primitive to a core
-    /// dynamic element, so the load stays constant-power when its terminal
-    /// voltage changes.
-    Load {
-        /// Active power in watt.
-        p: Function,
-        /// Reactive power in var; positive is inductive.
-        q: Function,
-        /// First internal port.
-        in_port: InternalNet,
-        /// Second internal port.
-        out_port: InternalNet,
+        /// Electrical arguments, one expression per core field.
+        args: LccArgs,
     },
     /// Structural: grounding point of an internal network.
     Ground {
@@ -202,6 +283,16 @@ pub enum ElementPrimitive {
 pub struct PortDef {
     /// Internal networks shorted together at this terminal.
     pub nets: HashSet<InternalNet>,
+}
+
+impl PortDef {
+    /// Internal networks in ascending index order, the deterministic form used
+    /// by hashing, serialization and diagnostics.
+    pub fn sorted_nets(&self) -> Vec<InternalNet> {
+        let mut nets: Vec<InternalNet> = self.nets.iter().copied().collect();
+        nets.sort_by_key(|net| net.index());
+        nets
+    }
 }
 
 /// Index of one external port of an [`ElementDef`], in declaration order.
@@ -264,7 +355,8 @@ pub struct ElementDef {
     /// Parameters passed to the [`Function`]'s in this definition, in
     /// [`crate::expression::ParamSource::Param`] index order.
     pub params: Vec<ParamDef>,
-    /// Output columns in frame order.
+    /// Output columns declared by the definition; content metadata in the first
+    /// version, not part of frame evaluation.
     pub outputs: Vec<OutputDef>,
 }
 
@@ -304,4 +396,172 @@ pub struct ElementMeta {
     pub name: RegistryKey<L10nKey>,
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,
+}
+
+impl ccineud_util::io::Encode for SourceForm {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the form tag: Voltage = 0, Current = 1")
+    }
+}
+
+impl ccineud_util::io::Decode for SourceForm {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the form tag and reject unknown tags")
+    }
+}
+
+/// Encoded in declaration order: `n`, `flux`, `p`, `j`, `d`, `k_g`, `p_m`,
+/// `t_max`, `omega_ref`, `freq_weight`.
+impl ccineud_util::io::Encode for GeneratorArgs {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the generator arguments in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for GeneratorArgs {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the generator arguments in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `n`, `beta`, `k_i`, `tau_i`, `p_max`,
+/// `i_max`, `p_loss`, `u_dc_ref`, `q_ref`, `k_aw`.
+impl ccineud_util::io::Encode for VscArgs {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the VSC arguments in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for VscArgs {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the VSC arguments in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `n`, `n_bridges`, `alpha_min`, `alpha_max`,
+/// `i_max`, `p_loss`, `gamma_ref`, `i_d_ref`, `k_r`, `beta_r`, `k_aw`,
+/// `inverter`.
+impl ccineud_util::io::Encode for LccArgs {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the LCC arguments in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for LccArgs {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the LCC arguments in declaration order")
+    }
+}
+
+/// Variants are numbered in declaration order:
+/// `Resistor = 0`, `Capacitor = 1`, `MutualNetwork = 2`,
+/// `ResistorNetwork = 3`, `Source = 4`, `Generator = 5`, `Vsc = 6`,
+/// `Lcc = 7`, `Ground = 8`.
+impl ccineud_util::io::Encode for ElementPrimitive {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the primitive tag and its fields in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for ElementPrimitive {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the primitive tag and its fields, rejecting unknown tags")
+    }
+}
+
+/// Encodes the internal networks through [`PortDef::sorted_nets`] so the byte
+/// form does not depend on hash iteration order.
+impl ccineud_util::io::Encode for PortDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the sorted internal nets")
+    }
+}
+
+impl ccineud_util::io::Decode for PortDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the internal nets into a set")
+    }
+}
+
+/// Encoded in declaration order: `tags`, `ports`, `waypoint_count`,
+/// `primitives`, `params`, `outputs`.
+impl ccineud_util::io::Encode for ElementDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the element definition in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for ElementDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the element definition in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `name`, `desc`.
+impl ccineud_util::io::Encode for ElementMeta {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the element metadata in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for ElementMeta {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the element metadata in declaration order")
+    }
 }

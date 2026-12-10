@@ -441,6 +441,18 @@ impl World {
         &self.pack
     }
 
+    /// Length of one line in metres, computed from the element transforms on
+    /// the server side.
+    ///
+    /// The route is the polyline through the two endpoint port anchors and the
+    /// input/output anchors of every element waypoint; anchors are derived from
+    /// the element [`Transform`] and the line definition's port/waypoint
+    /// contract, never from the client resource pack. `None` means the line or
+    /// one of its endpoints does not resolve. A degenerate route yields `0.0`.
+    pub fn line_length_m(&self, line: Id<Line>) -> Option<f64> {
+        geometry::line_length_m(self, &self.pack, line)
+    }
+
     /// Replaces the terrain with the finite regions generated from a map preset.
     ///
     /// The preset's regions are initialized from their
@@ -1243,5 +1255,20 @@ impl Decode for SimScheme {
             1 => Ok(SimScheme::ImplicitEuler),
             _ => Err(CodecError::Malformed),
         }
+    }
+}
+
+/// Encoded in declaration order: `world`, `title`, `path`, `dirty`.
+impl Encode for SharedDocumentPart {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the shared document part in declaration order")
+    }
+}
+
+impl Decode for SharedDocumentPart {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        let _ = source;
+        todo!("read the shared document part in declaration order")
     }
 }

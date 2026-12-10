@@ -6,6 +6,7 @@
 //! defaults again.
 
 use ccineud_core::config::Config;
+use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 /// Settings that are not part of the shared world.
 ///
@@ -23,5 +24,20 @@ impl Default for Settings {
         Settings {
             config: Config::default(),
         }
+    }
+}
+
+/// Encoded in declaration order: `config`.
+impl Encode for Settings {
+    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        self.config.encode(sink)
+    }
+}
+
+impl Decode for Settings {
+    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+        Ok(Settings {
+            config: Config::decode(source)?,
+        })
     }
 }

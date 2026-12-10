@@ -9,15 +9,17 @@
 //!
 //! * a connection reported by the host creates a session in
 //!   [`ClientState::AwaitingHello`];
-//! * the first accepted `Hello` checks the protocol version, queues `Welcome`,
-//!   the content catalog and the workspace snapshot (`NewDocument` plus the
-//!   replay updates of every open document) and moves the session to
-//!   [`ClientState::Ready`];
+//! * the first accepted `Hello` checks the protocol version against
+//!   [`ConnectionManager::PROTOCOL_VERSION`], queues `Welcome`, the content
+//!   catalog and the workspace snapshot (`NewDocument` plus the replay updates of
+//!   every open document) and moves the session to [`ClientState::Ready`]; a
+//!   version mismatch closes the session with `Fatal`;
 //! * a ready session's messages are decoded and published as [`SessionIntent`]s
 //!   carrying a [`RequestId`] and a [`WorkspaceCommand`], plus [`FileIntent`]s
 //!   (`Open`/`Save`) that also carry their request id;
 //! * a protocol error closes only that session with a `Fatal`; other sessions and
-//!   the workspace are unaffected.
+//!   the workspace are unaffected. Closing sets [`ClientConnection::closed`];
+//!   the tick flushes the outbox once and then removes the session.
 //!
 //! ## Tick coupling
 //!
@@ -37,12 +39,12 @@ use std::collections::{HashMap, VecDeque};
 use ccineud_common::proto::buffer::ChannelBuffer;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::ServerToClient;
-use ccineud_common::proto::{ContentCatalog, RequestId};
+use ccineud_common::proto::{ContentCatalog, RequestId, PROTOCOL_VERSION};
 use ccineud_common::world::DocId;
 
 use crate::content::{catalog, ContentPack};
-use crate::host::{ConnectionId, Host, HostEvent};
 use crate::document::ServerWorkspace;
+use crate::host::{ConnectionId, Host, HostEvent};
 
 /// Largest number of bytes one session may queue between two ticks.
 ///
@@ -76,6 +78,9 @@ pub enum OutboxError {
 pub struct ClientConnection {
     /// Protocol phase.
     state: ClientState,
+    /// Whether the session is closed: no further message may be queued and the
+    /// next tick flushes the outbox and drops the session.
+    closed: bool,
     /// Byte buffer of the connection, receive and send side.
     channel_buffer: ChannelBuffer,
     /// Decoded messages that have not been dispatched yet.
@@ -87,9 +92,25 @@ impl ClientConnection {
     pub fn new() -> ClientConnection {
         ClientConnection {
             state: ClientState::AwaitingHello,
+            closed: false,
             channel_buffer: ChannelBuffer::new(),
             incoming: VecDeque::new(),
         }
+    }
+
+    /// Marks the session closed.
+    ///
+    /// A disconnected connection, a protocol error and an outbox overflow all
+    /// set this flag; the tick that observes it flushes the outbox once and then
+    /// removes the session.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.state = ClientState::Closing;
+    }
+
+    /// Whether the session is closed.
+    pub fn closed(&self) -> bool {
+        self.closed
     }
 
     /// Saves `data` in the channel buffer and decodes every complete packet into
@@ -103,8 +124,9 @@ impl ClientConnection {
 
     /// Queues one message.
     ///
-    /// A full outbox is [`OutboxError::Full`]; the caller must close the session
-    /// instead of dropping the message.
+    /// A closed session is [`OutboxError::Closing`] and a full outbox is
+    /// [`OutboxError::Full`]; the caller must close the session instead of
+    /// dropping the message.
     pub fn send(&mut self, message: ServerToClient) -> Result<(), OutboxError> {
         let _ = (message, &mut self.channel_buffer);
         todo!("encode the message into the session outbox")
@@ -180,7 +202,9 @@ impl core::fmt::Display for ConnectionError {
         match self {
             ConnectionError::BadPacket => f.write_str("malformed protocol packet"),
             ConnectionError::UnknownMessage => f.write_str("unknown protocol message"),
-            ConnectionError::OutOfPhase => f.write_str("message arrived in the wrong protocol phase"),
+            ConnectionError::OutOfPhase => {
+                f.write_str("message arrived in the wrong protocol phase")
+            }
             ConnectionError::VersionMismatch { client, server } => write!(
                 f,
                 "protocol version mismatch: client {client}, server {server}"
@@ -205,6 +229,9 @@ pub struct ConnectionManager {
 }
 
 impl ConnectionManager {
+    /// Protocol version accepted by this server.
+    pub const PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
+
     /// An empty connection table.
     pub fn new() -> ConnectionManager {
         ConnectionManager {
@@ -277,7 +304,11 @@ impl ConnectionManager {
     }
 
     /// Queues one message on one session.
-    pub fn send(&mut self, connection: ConnectionId, message: ServerToClient) -> Result<(), OutboxError> {
+    pub fn send(
+        &mut self,
+        connection: ConnectionId,
+        message: ServerToClient,
+    ) -> Result<(), OutboxError> {
         let session = self
             .connections
             .get_mut(&connection)

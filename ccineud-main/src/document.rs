@@ -69,7 +69,9 @@ use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{
     DocId, Document, Element, Line, Net, SharedDocumentPart, Workspace, World,
 };
+use ccineud_core::config::Config;
 use ccineud_core::diag::{Diagnostics, Severity as CoreSeverity};
+use ccineud_core::run::State;
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode};
@@ -113,6 +115,9 @@ pub struct ServerDocumentPart {
     pending_steps: u32,
     /// Simulation time requested by running ticks but not yet stepped.
     pending_sim_time: f64,
+    /// Set by `WorkspaceCommand::RequestFrame`; cleared after the document tick
+    /// built and queued one frame.
+    frame_requested: bool,
     /// Last diagnostics of the document, most severe first.
     diagnostics: Vec<DiagnosticWire>,
     /// Last frame produced by the document, already sent or not.
@@ -134,6 +139,28 @@ impl ServerDocumentPart {
     ) -> Result<ServerDocumentPart, WorkspaceError> {
         let _ = (circuit, settings);
         todo!("initialise the document runtime from the compiled circuit and the settings")
+    }
+
+    /// Rebuilds the runtime of a saved document from the world, the core
+    /// configuration and the decoded core state.
+    ///
+    /// This is the open path: the circuit is rebuilt from `world` first, then
+    /// [`Circuit::from_netlist_and_state`] installs `state`. The caller wraps the
+    /// result in a [`Document`] and assigns the wire identities with
+    /// [`ServerDocumentPart::assign_identities`].
+    pub fn restored(
+        world: &World,
+        config: Config,
+        state: State,
+        settings: Settings,
+    ) -> Result<ServerDocumentPart, WorkspaceError> {
+        let _ = (world, config, state, settings);
+        todo!("rebuild the circuit and runtime from the saved world and core state")
+    }
+
+    /// Whether a frame was requested and has not been produced yet.
+    pub fn frame_requested(&self) -> bool {
+        self.frame_requested
     }
 
     /// Main-only settings of this document.
@@ -158,10 +185,12 @@ impl ServerDocumentPart {
 
     /// Builds one frame for a document, even while it is paused.
     ///
-    /// Reads the circuit's current output columns and maps circuit handles back
-    /// to world handles through the one-way bindings and the session identity
-    /// tables. The frame is transient: it is never saved and never enters the
-    /// workspace.
+    /// Reads the current terminal voltages and currents from the circuit state,
+    /// groups them per world object through the one-way bindings and the session
+    /// identity tables, and converts each group into a
+    /// [`ccineud_common::proto::s2c::FrameColumn`] with the terminal-major
+    /// six-value layout. The frame is transient: it is never saved and never
+    /// enters the workspace.
     pub fn build_frame(&mut self, shared: &SharedDocumentPart) -> Result<Frame, WorkspaceError> {
         let _ = (self, shared);
         todo!("refresh the output columns and build a frame")

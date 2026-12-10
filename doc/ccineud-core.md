@@ -2,6 +2,8 @@
 
 本文记录计算核心 `ccineud-core` 的代码架构。数学模型与仿真方法见 `simulation.md`，前端、渲染与跨平台边界见 `implementations.md`。本文不含具体语言的代码：伪代码只描述结构，类型名与模块名在实现时可以调整。类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法（可见性一类的修饰一律省略），`&self`、`&mut self` 就是接收者（其它语言里的 `this`），不依赖 Rust 特有的运行期机制，在多数系统级语言里都能照原样实现。其中 `f64`、`&'static str`、`Mat`、`Waveform`、`Vec`、`Option<T>`、`Box<dyn Trait>` 只是占位：标量、静态字符串、小稠密矩阵、源波形描述、动态列表、可空值与虚表，实现按自己的类型替换。
 
+> 实现对照：本文沿用设计期的组合根名称 `World`，当前代码中的对应类型是 `ccineud_core::world::Circuit`。当前实现没有事件表，也没有 `export_state`/`import_state`/`set_events`；存档入口是 `State` 的 `Encode`/`Decode` 与 `Circuit::from_netlist_and_state`。下文提到事件表与 blob 接口的地方是目标设计，不是已实现 API；冲突处以代码为准。
+
 ## 定位与约束
 
 - 纯计算库。不读文件、不取系统时间、不起线程、不用随机数、不碰 DOM 与平台 API。同一份代码编译为 wasm 和原生静态库，后者供关卡外的批处理测试、参数扫描与回归使用。

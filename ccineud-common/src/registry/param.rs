@@ -32,3 +32,24 @@ pub struct ParamDef {
     /// Unit symbol, for example `"kV"`; presentation only.
     pub unit: Option<Str>,
 }
+
+/// Encoded in declaration order: `name`, `display_name`, `typ`, `default`,
+/// `min`, `max`, `unit`.
+impl ccineud_util::io::Encode for ParamDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the parameter declaration in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for ParamDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the parameter declaration in declaration order")
+    }
+}

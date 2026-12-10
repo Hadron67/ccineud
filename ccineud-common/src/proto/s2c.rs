@@ -151,8 +151,8 @@ pub enum ServerToClient {
     ///
     /// Frames are transient: they are not part of the workspace, are never
     /// saved, and are not acknowledged. Main sends a frame when a document has
-    /// new results; the exact column layout is described by [`Frame`] and is
-    /// still provisional. A frame may refer only to objects present in the last
+    /// new results; the column layout is described by [`Frame`] and
+    /// [`FrameColumn`]. A frame may refer only to objects present in the last
     /// applied workspace state, so the document insertion always precedes it.
     Frame {
         /// Document the frame belongs to.
@@ -241,14 +241,15 @@ impl Decode for ServerToClient {
 ///
 /// Frames are transient and not part of the shared workspace, so this type
 /// carries no revision and is never saved: a frame only describes the results
-/// of the step that produced it. The exact column layout is provisional (see
-/// the main framework's pending decisions), so values are grouped per addressed
-/// object rather than being one flat array whose offsets depend on content.
+/// of the step that produced it. Values are grouped per addressed object, and
+/// every element and line column uses the fixed terminal layout documented on
+/// [`FrameColumn`].
 ///
 /// A frame addresses objects by their wire identity in the workspace revision
 /// the session holds. A frame never introduces an object: its document must
 /// already be present, and an identity that no longer resolves simply has no
-/// column.
+/// column. Nets are diagnostic targets only and produce no frame column in the
+/// first version.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     /// Simulation time at the end of the step.
@@ -263,26 +264,35 @@ pub struct Frame {
 
 /// One addressed group of frame values.
 ///
-/// For an element or a line, the value layout is the definition's
-/// [`crate::registry::output::OutputDef`] list, in declaration order; the
-/// receiver interprets `values` against the document's own behavior pack,
-/// which arrived with the document, not in a handshake. A net has no content
-/// definition: its values are in [`NetOutput`] order.
+/// The first version reports terminal voltage and current, not content-declared
+/// output columns. `values` is laid out terminal-major and every terminal has
+/// exactly six entries:
+///
+/// ```text
+/// [u_dc, u_ac_re, u_ac_im, i_dc, i_ac_re, i_ac_im]
+/// ```
+///
+/// An element has one terminal per external port of its definition; a line has
+/// two terminals, one per endpoint. `values.len()` is therefore
+/// `terminal_count * 6`. [`crate::registry::output::OutputDef`] remains content
+/// metadata and does not participate in frame evaluation in the first version.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameColumn {
     /// Object the values belong to.
     pub target: FrameTarget,
-    /// Values, in the definition's declared output order (or [`NetOutput`] order
-    /// for a net).
+    /// Number of terminals the values are grouped by.
+    pub terminal_count: u32,
+    /// Terminal-major values, six per terminal.
     pub values: Vec<f64>,
     /// Severity used by the UI for tinting this object.
     pub severity: Severity,
 }
 
-/// Fixed value layout of a [`FrameTarget::Net`] column.
+/// Reserved fixed value layout of a net column.
 ///
-/// Nets are world objects, not content definitions, so their column order is
-/// fixed here instead of being declared by a registry entry.
+/// The first version does not emit net columns: frames report element and line
+/// terminals only, and nets remain a diagnostic target. The enum is kept so a
+/// later statistics stream can reuse it without a second net layout.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NetOutput {
     /// Net voltage.
@@ -299,6 +309,8 @@ pub enum FrameTarget {
     /// An element instance.
     Element(ObjId<Element>),
     /// A world net (one electrical node).
+    ///
+    /// Reserved for diagnostics; the first version emits no net frame columns.
     Net(ObjId<Net>),
     /// A line instance.
     Line(ObjId<Line>),
@@ -412,5 +424,107 @@ impl Decode for DiagnosticWire {
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
         let _ = source;
         todo!("read the diagnostic")
+    }
+}
+
+/// Variants are numbered in declaration order: `World = 0`, `Meta = 1`,
+/// `Sim = 2`.
+impl Encode for DocumentDelta {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the document delta tag and its payload in declaration order")
+    }
+}
+
+impl Decode for DocumentDelta {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the document delta tag and its payload, rejecting unknown tags")
+    }
+}
+
+/// `Applied = 0`, `Rejected = 1`, followed by the fields in declaration order.
+impl Encode for CommandResult {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the command result tag and its fields")
+    }
+}
+
+impl Decode for CommandResult {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the command result tag and its fields, rejecting unknown tags")
+    }
+}
+
+/// `Element = 0`, `Net = 1`, `Line = 2`, followed by the object identity.
+impl Encode for FrameTarget {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the frame target tag and identity")
+    }
+}
+
+impl Decode for FrameTarget {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the frame target tag and identity")
+    }
+}
+
+/// Encoded in declaration order: `target`, `terminal_count`, `values`,
+/// `severity`.
+impl Encode for FrameColumn {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the frame column in declaration order")
+    }
+}
+
+impl Decode for FrameColumn {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the frame column and check the value count")
+    }
+}
+
+/// Encoded in declaration order: `ok`, `path`, `message`.
+impl Encode for SaveOutcome {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the save outcome in declaration order")
+    }
+}
+
+impl Decode for SaveOutcome {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the save outcome in declaration order")
     }
 }

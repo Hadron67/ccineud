@@ -38,6 +38,7 @@ pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<LineDef>, Conte
             characteristics: Characteristics {
                 resistance: inst(0.1),
                 l_per_km: inst(0.001),
+                shunt_capacitance: inst(0.0),
             },
         },
     );

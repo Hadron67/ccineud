@@ -14,7 +14,8 @@
 use ccineud_common::content::BuiltinContent;
 use ccineud_common::content::{ContentError, ContentSource};
 use ccineud_common::proto::{ContentCatalog, ContentPackInfo, PresetInfo};
-use ccineud_common::registry::{BehaviorPack, ContentHash, ContentIssue};
+use ccineud_common::registry::tile::MapPreset;
+use ccineud_common::registry::{BehaviorPack, ContentHash, ContentIssue, RegistryId};
 
 /// One named behavior pack.
 #[derive(Clone, Debug)]
@@ -23,6 +24,12 @@ pub struct ContentPack {
     pub name: Box<str>,
     /// Behavior tables the pack owns.
     pub behavior: BehaviorPack,
+    /// Preset used when [`WorkspaceCommand::NewDocument`](ccineud_common::proto::c2s::WorkspaceCommand::NewDocument)
+    /// does not name one.
+    ///
+    /// The handle is resolved against [`ContentPack::behavior`] and is checked
+    /// by [`validate_packs`] on load.
+    pub default_preset: Option<RegistryId<MapPreset>>,
 }
 
 /// Failure to load or validate the content pack list.
@@ -82,16 +89,20 @@ impl BuiltinProvider {
 impl ContentProvider for BuiltinProvider {
     fn load(&mut self) -> Result<Vec<ContentPack>, ContentError> {
         let behavior = BuiltinContent::new().build()?;
+        let default_preset = behavior.map_preset.find("preset.flat");
         Ok(vec![ContentPack {
             name: Box::from("builtin"),
             behavior,
+            default_preset,
         }])
     }
 }
 
 /// Validates one loaded pack list and returns the catalog.
 ///
-/// The checks run in a fixed order so the first reported error is stable.
+/// The checks run in a fixed order so the first reported error is stable. A
+/// pack's [`ContentPack::default_preset`] must resolve inside its own behavior
+/// pack; an unknown handle is a load failure, not a silent fallback.
 pub fn validate_packs(packs: &[ContentPack]) -> Result<ContentCatalog, ContentLoadError> {
     let _ = packs;
     todo!("check schema, cross-table validity, hash and unique pack names")

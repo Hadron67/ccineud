@@ -229,3 +229,183 @@ impl OneLineSymbolDef {
         todo!("walk the variants in order and return the first matching one")
     }
 }
+
+impl ccineud_util::io::Encode for TextAlign {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the alignment tag: Left = 0, Center = 1, Right = 2")
+    }
+}
+
+impl ccineud_util::io::Decode for TextAlign {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the alignment tag and reject unknown tags")
+    }
+}
+
+/// Encoded in declaration order: `color`, `width`.
+impl ccineud_util::io::Encode for StrokeStyle {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the stroke style in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for StrokeStyle {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the stroke style in declaration order")
+    }
+}
+
+/// Variants are numbered in declaration order: `Literal = 0`, `L10n = 1`,
+/// `Number = 2`, `Text = 3`.
+impl ccineud_util::io::Encode for TextPart {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the text part tag and payload")
+    }
+}
+
+impl ccineud_util::io::Decode for TextPart {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the text part tag and payload, rejecting unknown tags")
+    }
+}
+
+impl ccineud_util::io::Encode for TextLabel {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.parts.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for TextLabel {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(TextLabel {
+            parts: Vec::decode(source)?,
+        })
+    }
+}
+
+/// Variants are numbered in declaration order: `BeginPath = 0`,
+/// `EndPath = 1`, `MoveTo = 2`, `LineTo = 3`, `Circle = 4`, `Text = 5`.
+impl ccineud_util::io::Encode for DrawInst {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the drawing instruction tag and payload")
+    }
+}
+
+impl ccineud_util::io::Decode for DrawInst {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the drawing instruction tag and payload, rejecting unknown tags")
+    }
+}
+
+impl ccineud_util::io::Encode for SymbolShape {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.draw_insts.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for SymbolShape {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(SymbolShape {
+            draw_insts: Vec::decode(source)?,
+        })
+    }
+}
+
+/// Encoded in declaration order: `pos`, `direction`, `phase_group`,
+/// `phase_group_port_priority`.
+impl ccineud_util::io::Encode for SymbolPort {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the symbol port in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for SymbolPort {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the symbol port in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `predicate`, `shapes`, `ports`, `bounds`.
+impl ccineud_util::io::Encode for SymbolVariant {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the symbol variant in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for SymbolVariant {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the symbol variant in declaration order")
+    }
+}
+
+/// Encoded in declaration order: `name`, `variants`.
+impl ccineud_util::io::Encode for OneLineSymbolDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        let _ = (self, sink);
+        todo!("write the single-line symbol in declaration order")
+    }
+}
+
+impl ccineud_util::io::Decode for OneLineSymbolDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let _ = source;
+        todo!("read the single-line symbol in declaration order")
+    }
+}
