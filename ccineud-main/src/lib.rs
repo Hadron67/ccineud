@@ -41,4 +41,5 @@ pub mod file_io;
 pub mod game;
 pub mod host;
 pub mod settings;
+pub mod document;
 pub mod world;

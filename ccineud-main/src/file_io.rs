@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use crate::connection::ConnectionManager;
 use crate::host::{ConnectionId, FileRequestId, Host, HostError, HostEvent};
-use crate::world::ServerWorkspace;
+use crate::document::ServerWorkspace;
 use ccineud_common::proto::RequestId;
 use ccineud_common::world::DocId;
 

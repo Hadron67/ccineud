@@ -46,7 +46,7 @@ use crate::content::{validate_packs, ContentLoadError, ContentPack, ContentProvi
 use crate::file_io::FileIo;
 use crate::host::{Host, HostEvent};
 use crate::settings::Settings;
-use crate::world::ServerWorkspace;
+use crate::document::ServerWorkspace;
 
 pub use crate::clock::TickInfo;
 

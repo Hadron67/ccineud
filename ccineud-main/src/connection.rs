@@ -42,7 +42,7 @@ use ccineud_common::world::DocId;
 
 use crate::content::{catalog, ContentPack};
 use crate::host::{ConnectionId, Host, HostEvent};
-use crate::world::ServerWorkspace;
+use crate::document::ServerWorkspace;
 
 /// Largest number of bytes one session may queue between two ticks.
 ///
