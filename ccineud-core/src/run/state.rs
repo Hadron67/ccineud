@@ -79,7 +79,7 @@ impl State {
             columns: vec![0.0; compiled.layout.n_columns as usize],
             t: 0.0,
             phi: 0.0,
-            omega: config.omega_ref,
+            omega: config.initial_omega,
             dt: config.sorted_levels().last().copied().unwrap_or(1e-3),
             scheme: Scheme::Trapezoidal,
             step_count: 0,
@@ -112,7 +112,7 @@ impl State {
         self.columns.fill(0.0);
         self.t = 0.0;
         self.phi = 0.0;
-        self.omega = config.omega_ref;
+        self.omega = config.initial_omega;
         self.dt = config.sorted_levels().last().copied().unwrap_or(1e-3);
         self.scheme = Scheme::Trapezoidal;
         self.step_count = 0;
@@ -142,7 +142,7 @@ impl State {
             columns: vec![0.0; compiled.layout.n_columns as usize],
             t: 0.0,
             phi: 0.0,
-            omega: config.omega_ref,
+            omega: config.initial_omega,
             dt: config.sorted_levels().last().copied().unwrap_or(1e-3),
             scheme: Scheme::Trapezoidal,
             step_count: 0,

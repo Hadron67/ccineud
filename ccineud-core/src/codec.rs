@@ -260,7 +260,7 @@ impl Encode for Config {
         self.max_iter.encode(sink)?;
         self.max_attempts.encode(sink)?;
         self.omega_update_interval.encode(sink)?;
-        self.omega_ref.encode(sink)?;
+        self.initial_omega.encode(sink)?;
         self.h_mode.encode(sink)?;
         self.init.encode(sink)
     }
@@ -275,7 +275,7 @@ impl Decode for Config {
             max_iter: u32::decode(source)?,
             max_attempts: u32::decode(source)?,
             omega_update_interval: f64::decode(source)?,
-            omega_ref: f64::decode(source)?,
+            initial_omega: f64::decode(source)?,
             h_mode: HMode::decode(source)?,
             init: InitialPlan::decode(source)?,
         })
@@ -797,7 +797,7 @@ mod tests {
             max_iter: 40,
             max_attempts: 5,
             omega_update_interval: 0.05,
-            omega_ref: 1.0,
+            initial_omega: 1.0,
             h_mode: HMode::Full,
             init: InitialPlan {
                 channels: [true, false],

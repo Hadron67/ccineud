@@ -95,7 +95,7 @@ pub struct Config {
     /// Reference-frequency update interval (simulation time).
     pub omega_update_interval: f64,
     /// Rated reference angular frequency.
-    pub omega_ref: f64,
+    pub initial_omega: f64,
     /// Sensitivity storage mode.
     pub h_mode: HMode,
     /// Initial-value plan.
@@ -111,7 +111,7 @@ impl Default for Config {
             max_iter: 20,
             max_attempts: 8,
             omega_update_interval: 0.1,
-            omega_ref: std::f64::consts::TAU * 50.0,
+            initial_omega: std::f64::consts::TAU * 50.0,
             h_mode: HMode::MeasurementRows,
             init: InitialPlan::default(),
         }
@@ -151,7 +151,7 @@ impl Config {
                 crate::diag::Code::ParamOutOfRange,
             ));
         }
-        if !self.omega_ref.is_finite() {
+        if !self.initial_omega.is_finite() {
             diagnostics.push(crate::diag::Diagnostic::error(
                 crate::diag::Code::ParamOutOfRange,
             ));

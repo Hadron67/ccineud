@@ -246,7 +246,7 @@ fn both_channels_generate_isomorphic_plans() {
 fn pure_ac_circuit_skips_the_dc_block() {
     let (netlist, generator) = generator_circuit(OMEGA_50);
     let mut config = test_config();
-    config.omega_ref = OMEGA_50;
+    config.initial_omega = OMEGA_50;
     config.init = InitialPlan::default();
     let mut world = Circuit::new(config.clone());
     let info = world.load(netlist.clone()).expect("loads");
@@ -274,7 +274,7 @@ fn pure_ac_circuit_skips_the_dc_block() {
 fn omega_update_rebuilds_only_the_ac_block() {
     let (netlist, generator) = generator_circuit(OMEGA_50);
     let mut config = test_config();
-    config.omega_ref = OMEGA_50;
+    config.initial_omega = OMEGA_50;
     // Keep the DC block alive so the test can compare it with the AC block.
     config.init = InitialPlan {
         channels: [true, false],
@@ -331,7 +331,7 @@ fn the_frequency_update_records_the_ac_blocks() {
     let mut config = test_config();
     // The machine spins at the rated frequency while the reference starts near
     // standstill, so the first real update changes `omega`.
-    config.omega_ref = 1.0;
+    config.initial_omega = 1.0;
     // Keep the DC block alive so the test can tell the channels apart.
     config.init = InitialPlan {
         channels: [true, false],
@@ -410,7 +410,7 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     netlist.connect(Id::<Element>::new(4), 1, g2).unwrap();
 
     let mut config = test_config();
-    config.omega_ref = omega;
+    config.initial_omega = omega;
     config.init = InitialPlan {
         channels: [false, false],
         values: vec![crate::config::InitialValue {

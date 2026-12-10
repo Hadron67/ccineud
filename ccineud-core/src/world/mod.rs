@@ -19,7 +19,7 @@ use crate::compile::{self, Compiled, Layout};
 use crate::config::Config;
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::model::{Element, ElementData, Netlist, Node};
-use crate::run::{RunWorkspace, State};
+use crate::run::{validate_initial_plan_lenient, RunWorkspace, State};
 use crate::solve::{BuildCtx, Numeric};
 use ccineud_util::id::Id;
 
@@ -137,18 +137,57 @@ impl Circuit {
             }
         };
         let state = State::blank(&compiled, &config, 0);
-        Circuit {
-            netlist,
-            topo_epoch: 0,
-            numbering_version: 0,
-            dirty: Dirty::default(),
-            edits_pending: false,
-            workspace: RunWorkspace::new(&compiled),
-            numeric: None,
-            state,
-            compiled,
-            config,
+        Circuit::from_products(config, netlist, compiled, state)
+    }
+
+    /// Builds a circuit from its three saved parts.
+    ///
+    /// This is the decode-side counterpart of the `Config`, `Netlist` and
+    /// `State` codecs: unlike [`Circuit::new`] followed by [`Circuit::load`],
+    /// the supplied state is installed as-is instead of being re-initialized
+    /// from the initial-value plan.
+    ///
+    /// The state is checked against the product compiled from `config` and
+    /// `netlist`: every solution/interface buffer must have the length the
+    /// compiled layout determines, and the clock scalars must be finite. That
+    /// is the strongest check this representation allows: a `State` carries no
+    /// netlist, layout or numbering fingerprint (its `numbering_version` is not
+    /// encoded), so a state saved with a different netlist of identical
+    /// dimensions is accepted and its slots are reinterpreted. Integrity of the
+    /// pair belongs to the save envelope above this module.
+    ///
+    /// The initial-value plan is validated leniently and never replayed:
+    /// edits may legitimately have deleted the objects it refers to, and the
+    /// plan does not describe the supplied run state. On success the state is
+    /// stamped with a fresh numbering version and its output columns are marked
+    /// stale, exactly like [`Circuit::set_state`]. A failure leaves no circuit
+    /// behind.
+    pub fn from_netlist_and_state(
+        config: Config,
+        netlist: Netlist,
+        state: State,
+    ) -> Result<Circuit, Diagnostics> {
+        let config_diagnostics = config.validate();
+        if has_error(&config_diagnostics) {
+            return Err(config_diagnostics);
         }
+        // The versions are session-local cache stamps (they never enter a
+        // save); a restored circuit starts where a freshly loaded one does.
+        let topo_epoch = 1;
+        let numbering_version = 1;
+        let compiled = compile::compile(&netlist, config.init.channels, topo_epoch)?
+            .with_numbering_version(numbering_version);
+        // Lenient, because a live document may keep entries whose target a
+        // later edit deleted; the entry is skipped when the plan is replayed.
+        let plan_diagnostics = validate_initial_plan_lenient(&compiled, &config.init);
+        if has_error(&plan_diagnostics) {
+            return Err(plan_diagnostics);
+        }
+        validate_state(&compiled, &state)?;
+        let mut state = state;
+        state.numbering_version = numbering_version;
+        state.columns_dirty = true;
+        Ok(Circuit::from_products(config, netlist, compiled, state))
     }
 
     /// Structural check of an external netlist, without creating a world.
@@ -200,7 +239,7 @@ impl Circuit {
         if config.sorted_levels() != self.config.sorted_levels() {
             return Err(immutable("step_levels"));
         }
-        if config.omega_ref != self.config.omega_ref {
+        if config.initial_omega != self.config.initial_omega {
             return Err(immutable("omega_ref"));
         }
         if config.init != self.config.init {
@@ -322,34 +361,14 @@ impl Circuit {
     ///
     /// The caller is responsible for loading the matching netlist and
     /// configuration first; this method only enforces the layout invariants and
-    /// keeps the world transactional on failure. The decoded state's
-    /// `numbering_version` is replaced with the current one and its output
-    /// columns are marked stale.
+    /// keeps the world transactional on failure. The check covers buffer
+    /// lengths and scalar finiteness only: a state carries no netlist or layout
+    /// identity, so a state produced for a different netlist of the same shape
+    /// is accepted. The decoded state's `numbering_version` is replaced with the
+    /// current one and its output columns are marked stale.
     pub fn set_state(&mut self, state: State) -> Result<(), Diagnostics> {
         self.ensure_not_editing()?;
-        let compiled = &self.compiled;
-        if state.x_dc.len() != compiled.x_len(crate::model::Channel::Dc) as usize
-            || state.x_ac.len() != compiled.x_len(crate::model::Channel::Ac) as usize
-            || state.u.len() != compiled.layout.n_u as usize
-            || state.u_prev.len() != compiled.layout.n_u as usize
-            || state.z.len() != compiled.n_z as usize
-            || state.y.len() != compiled.layout.n_y as usize
-            || state.y_prev.len() != compiled.layout.n_y as usize
-            || state.columns.len() != compiled.layout.n_columns as usize
-        {
-            return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
-                .with_message("state does not match the compiled layout")]);
-        }
-        if !state.t.is_finite()
-            || !state.phi.is_finite()
-            || !state.omega.is_finite()
-            || !state.dt.is_finite()
-            || !state.next_omega_update.is_finite()
-            || !state.implicit_until.is_finite()
-        {
-            return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
-                .with_message("state values are not finite")]);
-        }
+        validate_state(&self.compiled, &state)?;
         let mut state = state;
         state.numbering_version = self.numbering_version;
         state.columns_dirty = true;
@@ -659,6 +678,64 @@ impl Circuit {
             .get(element.index())
             .map(|value| &value.data)
     }
+
+    /// Assembles a circuit whose products have already been built.
+    ///
+    /// The epoch fields are read from `compiled`, so every caller passes a
+    /// product whose stamps match the numbers the circuit should report.
+    fn from_products(
+        config: Config,
+        netlist: Netlist,
+        compiled: Compiled,
+        state: State,
+    ) -> Circuit {
+        let topo_epoch = compiled.topo_epoch;
+        let numbering_version = compiled.numbering_version;
+        let workspace = RunWorkspace::new(&compiled);
+        Circuit {
+            netlist,
+            config,
+            topo_epoch,
+            numbering_version,
+            dirty: Dirty::default(),
+            edits_pending: false,
+            compiled,
+            numeric: None,
+            state,
+            workspace,
+        }
+    }
+}
+
+/// Checks a state against the layout of a compiled product.
+///
+/// Only buffer lengths and the finiteness of the run scalars can be checked:
+/// a [`State`] carries no netlist or layout identity, so a state produced for a
+/// different netlist of the same shape passes as well.
+fn validate_state(compiled: &Compiled, state: &State) -> Result<(), Diagnostics> {
+    if state.x_dc.len() != compiled.x_len(crate::model::Channel::Dc) as usize
+        || state.x_ac.len() != compiled.x_len(crate::model::Channel::Ac) as usize
+        || state.u.len() != compiled.layout.n_u as usize
+        || state.u_prev.len() != compiled.layout.n_u as usize
+        || state.z.len() != compiled.n_z as usize
+        || state.y.len() != compiled.layout.n_y as usize
+        || state.y_prev.len() != compiled.layout.n_y as usize
+        || state.columns.len() != compiled.layout.n_columns as usize
+    {
+        return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
+            .with_message("state does not match the compiled layout")]);
+    }
+    if !state.t.is_finite()
+        || !state.phi.is_finite()
+        || !state.omega.is_finite()
+        || !state.dt.is_finite()
+        || !state.next_omega_update.is_finite()
+        || !state.implicit_until.is_finite()
+    {
+        return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
+            .with_message("state values are not finite")]);
+    }
+    Ok(())
 }
 
 fn occupied_nodes(netlist: &Netlist) -> Vec<Option<Id<Node>>> {
@@ -693,7 +770,7 @@ mod tests {
             atol: 1e-10,
             rtol: 1e-10,
             max_iter: 40,
-            omega_ref: 0.0,
+            initial_omega: 0.0,
             ..Config::default()
         }
     }
@@ -787,7 +864,7 @@ mod tests {
             .iter()
             .any(|diagnostic| diagnostic.code == Code::ConfigImmutable));
         let mut bad = config.clone();
-        bad.omega_ref = 1.0;
+        bad.initial_omega = 1.0;
         let error = world.set_config(bad).unwrap_err();
         assert!(error
             .iter()
@@ -1284,6 +1361,164 @@ mod tests {
     }
 
     #[test]
+    fn from_netlist_and_state_restores_and_continues() {
+        let config = rc_config();
+        let netlist = rc_netlist();
+        let mut world = Circuit::new(config.clone());
+        world.load(netlist.clone()).unwrap();
+        world.advance_for(0.2).unwrap();
+        world
+            .set_scheme_window(Scheme::ImplicitEuler, 0.05)
+            .unwrap();
+        let bytes = world.state_ref().to_bytes().expect("encodes");
+        let decoded = State::from_bytes(&bytes).expect("decodes");
+
+        let mut restored =
+            Circuit::from_netlist_and_state(config, netlist, decoded).expect("restores");
+        assert_eq!(
+            restored.state_ref().numbering_version,
+            restored.compiled_ref().numbering_version
+        );
+        assert!(restored.state_ref().columns_dirty);
+        assert_eq!(
+            restored.state_ref().t.to_bits(),
+            world.state_ref().t.to_bits()
+        );
+        assert_eq!(
+            restored.state_ref().implicit_until.to_bits(),
+            world.state_ref().implicit_until.to_bits()
+        );
+        assert_eq!(
+            restored.state_ref().next_omega_update.to_bits(),
+            world.state_ref().next_omega_update.to_bits()
+        );
+        assert_eq!(
+            restored.state_ref().step_count,
+            world.state_ref().step_count
+        );
+        assert_eq!(restored.state_ref().scheme, world.state_ref().scheme);
+
+        world.advance_for(0.1).unwrap();
+        restored.advance_for(0.1).unwrap();
+        assert_eq!(
+            node_value(&mut world, Id::<Node>::new(2)).to_bits(),
+            node_value(&mut restored, Id::<Node>::new(2)).to_bits()
+        );
+        assert_eq!(
+            restored.state_ref().step_count,
+            world.state_ref().step_count
+        );
+    }
+
+    #[test]
+    fn from_netlist_and_state_rejects_a_mismatched_state() {
+        let config = rc_config();
+        let netlist = rc_netlist();
+        let mut world = Circuit::new(config.clone());
+        world.load(netlist.clone()).unwrap();
+        world.advance_for(0.1).unwrap();
+
+        let mut bad = world.state_ref().clone();
+        bad.x_dc.pop();
+        let error = Circuit::from_netlist_and_state(config.clone(), netlist.clone(), bad)
+            .expect_err("a state with the wrong length is rejected");
+        assert_eq!(error[0].code, Code::StateVersionMismatch);
+
+        let mut bad = world.state_ref().clone();
+        bad.next_omega_update = f64::NAN;
+        let error = Circuit::from_netlist_and_state(config, netlist, bad)
+            .expect_err("a non-finite state is rejected");
+        assert_eq!(error[0].code, Code::StateVersionMismatch);
+    }
+
+    #[test]
+    fn from_netlist_and_state_rejects_an_invalid_config_and_netlist() {
+        let config = rc_config();
+        let netlist = rc_netlist();
+        let mut world = Circuit::new(config.clone());
+        world.load(netlist.clone()).unwrap();
+
+        let mut bad_config = config.clone();
+        bad_config.atol = -1.0;
+        let error =
+            Circuit::from_netlist_and_state(bad_config, netlist.clone(), world.state_ref().clone())
+                .expect_err("an invalid configuration is rejected");
+        assert!(error.iter().any(|item| item.code == Code::ParamOutOfRange));
+
+        // Two ideal voltage sources in parallel fail the structural loop check.
+        let mut bad_netlist = Netlist::new();
+        let g = bad_netlist.add_node();
+        bad_netlist.set_preferred_reference(g, true).unwrap();
+        let a = bad_netlist.add_node();
+        for value in [1.0, 2.0] {
+            let source = bad_netlist.add_element(ElementData::voltage_source(
+                Some(Waveform::Const(value)),
+                None,
+            ));
+            bad_netlist.connect(source, 0, a).unwrap();
+            bad_netlist.connect(source, 1, g).unwrap();
+        }
+        let error = Circuit::from_netlist_and_state(config, bad_netlist, world.state_ref().clone())
+            .expect_err("an invalid netlist is rejected");
+        assert!(error
+            .iter()
+            .any(|item| item.code == Code::IdealVoltageSourceLoop));
+    }
+
+    #[test]
+    fn from_netlist_and_state_accepts_a_dangling_initial_plan() {
+        let config = rc_config();
+        let mut world = Circuit::new(config.clone());
+        world.load(rc_netlist()).unwrap();
+        world.advance_for(0.2).unwrap();
+
+        // The initial plan targets node `b`; deleting the node and its branches
+        // leaves a dangling entry, exactly like a live document after edits.
+        world
+            .remove_element(Id::<Element>::new(1))
+            .expect("removes the resistor");
+        world
+            .remove_element(Id::<Element>::new(2))
+            .expect("removes the capacitor");
+        world
+            .remove_node(Id::<Node>::new(2))
+            .expect("removes node b");
+        world.finish_edits().expect("commits");
+
+        let restored = Circuit::from_netlist_and_state(
+            config,
+            world.netlist().clone(),
+            world.state_ref().clone(),
+        )
+        .expect("a dangling plan entry is accepted");
+        assert_eq!(restored.config().init.values.len(), 1);
+        assert_eq!(
+            restored.config().init.values[0].target,
+            InitTarget::Node(Id::<Node>::new(2))
+        );
+        assert!(restored.layout().is_ok());
+    }
+
+    #[test]
+    fn from_netlist_and_state_accepts_a_same_shape_netlist() {
+        let config = rc_config();
+        let netlist = rc_netlist();
+        let mut world = Circuit::new(config.clone());
+        world.load(netlist.clone()).unwrap();
+        world.advance_for(0.1).unwrap();
+
+        // Same topology and dimensions, different parameter: the state carries
+        // no netlist fingerprint, so only the buffer lengths are checkable.
+        let mut other = netlist;
+        other
+            .replace_element_data(Id::<Element>::new(1), ElementData::resistor(2.0))
+            .unwrap();
+        let restored = Circuit::from_netlist_and_state(config, other, world.state_ref().clone())
+            .expect("only the dimensions are checkable");
+        assert!(restored.layout().is_ok());
+    }
+
+    #[test]
     fn set_state_rejects_a_mismatched_layout_and_pending_edits() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
@@ -1332,7 +1567,7 @@ mod tests {
     fn reported_frequency_uses_the_measurement_envelope() {
         let mut config = test_config();
         config.step_levels = vec![0.01];
-        config.omega_ref = 1.0;
+        config.initial_omega = 1.0;
         let mut world = Circuit::new(config);
         let g = world.add_node();
         world.set_preferred_reference(g, true).unwrap();

@@ -433,7 +433,7 @@ mod tests {
             atol: 1e-10,
             rtol: 1e-10,
             max_iter: 30,
-            omega_ref: 0.0,
+            initial_omega: 0.0,
             init: crate::config::InitialPlan {
                 channels: [true, false],
                 values: vec![InitialValue {
@@ -459,7 +459,7 @@ mod tests {
             BuildCtx {
                 dt: 0.1,
                 scheme: Scheme::Trapezoidal,
-                omega: config.omega_ref,
+                omega: config.initial_omega,
             },
         )
         .expect("factors");
@@ -571,7 +571,7 @@ mod tests {
             atol: 1e-10,
             rtol: 1e-10,
             max_iter: 40,
-            omega_ref: 1.0,
+            initial_omega: 1.0,
             init: crate::config::InitialPlan {
                 channels: [false, false],
                 values: vec![InitialValue {
@@ -591,7 +591,7 @@ mod tests {
             BuildCtx {
                 dt: 0.01,
                 scheme: Scheme::Trapezoidal,
-                omega: config.omega_ref,
+                omega: config.initial_omega,
             },
         )
         .expect("factors");

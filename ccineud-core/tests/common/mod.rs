@@ -37,7 +37,7 @@ pub fn config(step: f64) -> Config {
 /// A test configuration at a given reference frequency.
 pub fn config_at(step: f64, omega: f64) -> Config {
     Config {
-        omega_ref: omega,
+        initial_omega: omega,
         ..config(step)
     }
 }

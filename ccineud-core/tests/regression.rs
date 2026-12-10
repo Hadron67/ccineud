@@ -110,7 +110,7 @@ fn resistor_grid_matches_dense_nodal_reference() {
     let (netlist, nodes) = grid(nb);
     let config = Config {
         step_levels: vec![1.0],
-        omega_ref: 0.0,
+        initial_omega: 0.0,
         ..Config::default()
     };
     let mut world = Circuit::new(config);
@@ -153,7 +153,7 @@ fn zero_impedance_branch_is_solved() {
     let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
-        omega_ref: 0.0,
+        initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
@@ -174,7 +174,7 @@ fn medium_uniform_grid_is_solvable() {
     let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
-        omega_ref: 0.0,
+        initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
@@ -243,7 +243,7 @@ fn random_resistor_grid_is_solvable() {
     let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
-        omega_ref: 0.0,
+        initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
@@ -320,7 +320,7 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
     let mut world = Circuit::new(Config {
         step_levels: vec![1.0e-3],
         omega_update_interval: 1.0e9,
-        omega_ref: 0.0,
+        initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
@@ -350,7 +350,7 @@ fn full_h_mode_matches_the_second_solve() {
         let mut world = Circuit::new(Config {
             step_levels: vec![0.01],
             omega_update_interval: 1.0e9,
-            omega_ref: 1.0,
+            initial_omega: 1.0,
             h_mode: mode,
             ..Config::default()
         });
@@ -400,7 +400,7 @@ fn grid_scale_smoke() {
     let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
-        omega_ref: 0.0,
+        initial_omega: 0.0,
         ..Config::default()
     });
     let load_start = std::time::Instant::now();
@@ -477,7 +477,7 @@ fn grid_profile() {
     let mut world = Circuit::new(Config {
         step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
-        omega_ref: 0.0,
+        initial_omega: 0.0,
         ..Config::default()
     });
     let start = std::time::Instant::now();
