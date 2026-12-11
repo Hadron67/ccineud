@@ -17,32 +17,37 @@ use super::RegistryKey;
 
 /// Electrical characteristics of a line definition.
 ///
-/// The series branch and the π-model shunt capacitance belong to the first
-/// version; there is deliberately no shunt conductance. Each endpoint's shunt
-/// capacitor has a reference terminal that is a grounding point: main connects
-/// it through a grounding resistor to the circuit-wide earth node, and the
-/// resistance value is part of this schema, the content hash and validation.
+/// All values are totals, not per-length quantities. The series branch and the
+/// π-model shunt capacitance belong to the first version; there is deliberately
+/// no shunt conductance. Each endpoint's shunt capacitor has a reference
+/// terminal that is a grounding point: main connects it through a grounding
+/// resistor to the circuit-wide earth node, and the resistance value is part of
+/// this schema, the content hash and validation.
+///
+/// An expression may declare a formal argument sourced from
+/// [`crate::expression::ParamSource::LineLength`], which is the line length in
+/// metres. It can then return `length * coefficient`, or a constant; the engine
+/// does not require the result to be physically length-dependent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Characteristics {
-    /// Series resistance, in ohm per kilometre.
+    /// Total series resistance, in ohm.
     pub resistance: Function,
-    /// Series inductance, in henry per kilometre.
-    pub l_per_km: Function,
-    /// Shunt capacitance, in farad per kilometre.
+    /// Total series inductance, in henry.
+    pub l: Function,
+    /// Total shunt capacitance, in farad.
     pub shunt_capacitance: Function,
     /// Grounding resistance of each shunt-capacitor reference terminal, in ohm.
     ///
-    /// Both endpoints use the same value. This is a resistance, not a
-    /// per-kilometre quantity.
+    /// Both endpoints use the same value.
     pub grounding_resistance: Function,
 }
 
 /// One line definition.
 ///
-/// When an expression in this definition reads the derived line length, that
-/// length is its first formal argument; the remaining arguments are
-/// [`LineDef::params`] in order. Line length is not writable through the
-/// parameter API.
+/// An expression in this definition may read the derived line length through a
+/// formal argument with [`crate::expression::ParamSource::LineLength`]; the
+/// other formal arguments are [`LineDef::params`] in order. Line length is not
+/// writable through the parameter API.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineDef {
     /// Displayed name.
@@ -60,8 +65,8 @@ pub struct LineDef {
     pub characteristics: Characteristics,
 }
 
-/// Encoded in declaration order: `resistance`, `l_per_km`,
-/// `shunt_capacitance`, `grounding_resistance`.
+/// Encoded in declaration order: `resistance`, `l`, `shunt_capacitance`,
+/// `grounding_resistance`.
 impl ccineud_util::io::Encode for Characteristics {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,

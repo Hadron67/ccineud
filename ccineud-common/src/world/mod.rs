@@ -232,7 +232,7 @@ pub struct Element {
     /// Placement in the world.
     pub transform: Transform,
     /// Placement in the single-line diagram; independent of `transform`.
-    pub schematic: Option<SchematicPlacement>,
+    pub schematic: SchematicPlacement,
 }
 
 /// One drawn line instance.
@@ -253,7 +253,14 @@ pub struct Line {
     pub waypoints: Vec<WaypointPortRef>,
     /// Parameter values in definition order.
     pub params: Vec<Value>,
-    /// Manual single-line route bends; empty means the router derives one.
+    /// Complete single-line route, at least two points.
+    ///
+    /// A route supplied by the client is stored as-is. When the server has to
+    /// derive one, it can use only the element schematic placements: terminal
+    /// anchors live in the client resource pack, so the derived route is the
+    /// line's own shape between elements and does not include the
+    /// element-to-line connector segments. The client derives those connectors
+    /// from the resource-pack anchors when rendering.
     pub schematic: Vec<Vec2<f32>>,
     /// Manual line group, if any.
     pub group: Option<Id<LineGroup>>,
@@ -277,10 +284,6 @@ pub enum WorldError {
     UnknownProto,
     /// The handle addresses a vacant slot.
     Vacant,
-    /// The wire identity does not resolve to a live object.
-    UnknownIdentity,
-    /// The wire identity was already bound or is retired.
-    IdentityNotFresh,
     /// The port index is outside the element's declared ports.
     PortOutOfRange,
     /// The waypoint index is outside the element's declared waypoints.
@@ -297,6 +300,14 @@ pub enum WorldError {
     TerminalNotConnected,
     /// Terrain geometry or a tile edit was rejected.
     Terrain(TerrainError),
+    /// A parameter index is outside the definition's parameter list.
+    ParamOutOfRange,
+    /// A parameter value does not match the declared type.
+    ParamTypeMismatch,
+    /// A line schematic route must contain at least two points.
+    LineSchematicTooShort,
+    /// The two line endpoints would belong to the same element.
+    LineEndpointsSameElement,
     /// An invariant of the world was violated.
     Invariant(&'static str),
 }
@@ -307,8 +318,6 @@ impl fmt::Display for WorldError {
         match self {
             WorldError::UnknownProto => f.write_str("unknown prototype"),
             WorldError::Vacant => f.write_str("handle addresses a vacant slot"),
-            WorldError::UnknownIdentity => f.write_str("wire identity does not resolve"),
-            WorldError::IdentityNotFresh => f.write_str("wire identity is not fresh"),
             WorldError::PortOutOfRange => f.write_str("port index out of range"),
             WorldError::WaypointOutOfRange => f.write_str("waypoint index out of range"),
             WorldError::WaypointOccupied => f.write_str("waypoint already carries a line"),
@@ -317,6 +326,14 @@ impl fmt::Display for WorldError {
             WorldError::TerminalAlreadyConnected => f.write_str("terminal already connected"),
             WorldError::TerminalNotConnected => f.write_str("terminal not connected"),
             WorldError::Terrain(error) => error.fmt(f),
+            WorldError::ParamOutOfRange => f.write_str("parameter index out of range"),
+            WorldError::ParamTypeMismatch => f.write_str("parameter value type mismatch"),
+            WorldError::LineSchematicTooShort => {
+                f.write_str("line schematic route needs at least two points")
+            }
+            WorldError::LineEndpointsSameElement => {
+                f.write_str("both line endpoints belong to the same element")
+            }
             WorldError::Invariant(message) => write!(f, "world invariant violated: {message}"),
         }
     }
@@ -434,6 +451,28 @@ impl World {
         geometry::line_length_m(self, &self.pack, line)
     }
 
+    /// Derives a line's single-line route from the element schematic
+    /// placements only.
+    ///
+    /// The single-line terminal anchors of the element models live in the
+    /// client resource pack, which the server does not have, so the server can
+    /// only route through the elements' schematic positions. The result is the
+    /// line's own shape and never includes the element-to-line connector
+    /// segments; the client derives those from the resource-pack anchors when
+    /// rendering.
+    ///
+    /// The returned route contains at least two points. Endpoints, ports and
+    /// waypoints are validated against this world.
+    pub fn derive_line_schematic(
+        &self,
+        from: ElementPortRef,
+        to: ElementPortRef,
+        waypoints: &[WaypointPortRef],
+    ) -> Result<Vec<Vec2<f32>>, WorldError> {
+        let _ = (self, from, to, waypoints);
+        todo!("derive the line route from element schematic placements")
+    }
+
     /// Replaces the terrain with the finite regions generated from a map preset.
     ///
     /// The preset's regions are initialized from their
@@ -489,8 +528,10 @@ impl World {
 
     /// Moves a terminal to an existing net without applying merge policy.
     ///
-    /// This is the primitive behind the protocol's `Connect` update. It never
-    /// removes an emptied net; the `DeleteNet` update does that explicitly.
+    /// The terminal is first removed from its current net, if it has one; the
+    /// move is idempotent when it is already on `net`. This is the primitive
+    /// behind the protocol's `Connect` update. It never removes an emptied net;
+    /// the `DeleteNet` update does that explicitly.
     pub fn attach_terminal(
         &mut self,
         terminal: ElementPortRef,
@@ -525,7 +566,8 @@ impl World {
     }
 
     /// Sets one element parameter by definition index; returns the previous
-    /// value.
+    /// value. An index outside the definition's parameter list or a value that
+    /// does not match the declared type is rejected.
     pub fn set_element_param_at(
         &mut self,
         element: Id<Element>,
@@ -537,6 +579,7 @@ impl World {
     }
 
     /// Sets one line parameter by definition index; returns the previous value.
+    /// The index and type checks are the same as for element parameters.
     pub fn set_line_param_at(
         &mut self,
         line: Id<Line>,
@@ -548,6 +591,11 @@ impl World {
     }
 
     /// Attaches the first line endpoint to an element port.
+    ///
+    /// The new endpoint must exist and belong to a different element than the
+    /// second endpoint. If the replacement breaks `from_port <= to_port`, the
+    /// two endpoints are swapped and the waypoint list is reversed, updating
+    /// every element's waypoint backreference. The waypoint set is preserved.
     pub fn attach_line_start(
         &mut self,
         line: Id<Line>,
@@ -558,6 +606,9 @@ impl World {
     }
 
     /// Attaches the second line endpoint to an element port.
+    ///
+    /// The same contract as [`World::attach_line_start`] applies: endpoints of
+    /// one element are rejected and normalization may swap the endpoints.
     pub fn attach_line_end(
         &mut self,
         line: Id<Line>,
@@ -589,8 +640,8 @@ impl World {
         todo!("remove a waypoint from the line route")
     }
 
-    /// Adds an element with the definition's default parameters, no connections
-    /// and every waypoint free.
+    /// Adds an element with the definition's default parameters, no connections,
+    /// every waypoint free and the given single-line placement.
     ///
     /// The instance's internal networks and nodes are instantiated from the
     /// definition: one [`ElementInternalNet`] per declared internal network,
@@ -602,10 +653,12 @@ impl World {
         &mut self,
         proto: RegistryId<ElementDef>,
         transform: Transform,
+        schematic: SchematicPlacement,
     ) -> Result<Id<Element>, WorldError> {
         let _ = self;
         let _ = proto;
         let _ = transform;
+        let _ = schematic;
         todo!()
     }
 
@@ -628,7 +681,10 @@ impl World {
     /// Contract: both endpoints must address existing elements and ports, the two
     /// endpoints must belong to different elements, every waypoint must be in
     /// range, free and listed at most once, and the stored endpoints are
-    /// normalized to `from <= to`. A failed call leaves the world unchanged.
+    /// normalized to `from <= to`. `params` is empty for the definition defaults
+    /// or contains exactly one correctly typed value per declared parameter. The
+    /// schematic route must contain at least two points. A failed call leaves the
+    /// world unchanged.
     pub fn add_line(
         &mut self,
         proto: RegistryId<LineDef>,
@@ -636,6 +692,7 @@ impl World {
         to: ElementPortRef,
         waypoints: Vec<WaypointPortRef>,
         params: Vec<Value>,
+        schematic: Vec<Vec2<f32>>,
     ) -> Result<Id<Line>, WorldError> {
         let _ = self;
         let _ = proto;
@@ -643,6 +700,7 @@ impl World {
         let _ = to;
         let _ = waypoints;
         let _ = params;
+        let _ = schematic;
         todo!()
     }
 
@@ -679,19 +737,24 @@ impl World {
     pub fn set_element_schematic(
         &mut self,
         element: Id<Element>,
-        placement: Option<SchematicPlacement>,
+        placement: SchematicPlacement,
     ) -> Result<(), WorldError> {
         let _ = (self, element, placement);
         todo!("replace the element's schematic placement")
     }
 
-    /// Replaces the manual single-line route of one line.
+    /// Replaces the complete single-line route of one line.
+    ///
+    /// The route must contain at least two points. The derived route from
+    /// [`World::derive_line_schematic`] is only the line's own shape; client
+    /// rendering adds the element-to-line connector segments from its resource
+    /// pack anchors.
     pub fn set_line_schematic(
         &mut self,
         line: Id<Line>,
-        bends: Vec<Vec2<f32>>,
+        route: Vec<Vec2<f32>>,
     ) -> Result<(), WorldError> {
-        let _ = (self, line, bends);
+        let _ = (self, line, route);
         todo!("replace the line's schematic route")
     }
 
@@ -743,8 +806,9 @@ impl World {
     /// node. The terrain geometry is checked by
     /// [`Terrain::check_invariants`], and every stored tile state is checked
     /// against the world's immutable tile registry. The simulation state must
-    /// have a positive, finite speed, a finite non-negative time and a status
-    /// valid for a loaded document.
+    /// have a positive `steps_per_tick`, a finite non-negative time and a
+    /// status valid for a loaded document. Every line schematic route must
+    /// contain at least two points.
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         let _ = self;
         todo!("walk the terrain, simulation state, elements, nets and lines")
@@ -808,53 +872,34 @@ pub enum DocumentStatus {
     Faulted,
 }
 
-/// Integration scheme selected by the user; mirrors the core's `Scheme`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SimScheme {
-    /// Trapezoidal rule.
-    Trapezoidal,
-    /// Implicit Euler.
-    ImplicitEuler,
-}
-
-/// Upper bound of the simulation speed factor.
-///
-/// The speed factor is positive and finite; the user-facing presets top out at
-/// 600× real time.
-pub const MAX_SPEED_FACTOR: f32 = 600.0;
-
 /// Mirrored simulation run state of one document.
 ///
-/// This is part of [`World`], so every replica sees the same phase, speed,
-/// integration scheme, simulation time and start time of day. Main-only transient data (pending
-/// step requests, diagnostics and the last frame) is not part of this value;
-/// it stays in main's document runtime.
+/// This is part of [`World`], so every replica sees the same phase, simulation
+/// time, start time of day and steps per tick. Main-only transient data
+/// (pending paused-step time, diagnostics and the last frame) is not part of
+/// this value; it stays in main's document runtime.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimState {
     /// Simulation phase shown in the tab; a document steps only when
     /// [`DocumentStatus::Running`].
     pub status: DocumentStatus,
-    /// Speed factor applied to the wall-clock budget; positive, finite and at
-    /// most [`MAX_SPEED_FACTOR`].
-    pub speed: f32,
-    /// Integration scheme asked for by the user; mirrors the core's `Scheme`.
-    pub scheme: SimScheme,
     /// Simulation time of the last accepted step, in seconds.
     pub time: f64,
     /// Time of day at `time == 0`, in seconds since midnight.
     pub start_time_of_day: f64,
+    /// Core steps advanced per loop tick when running; must be positive.
+    pub steps_per_tick: u32,
 }
 
 impl SimState {
-    /// A paused document at time zero, real-time speed and the trapezoidal
-    /// rule: the state of a freshly created document.
+    /// A paused document at time zero with the default step count: the state
+    /// of a freshly created document.
     pub fn new() -> SimState {
         SimState {
             status: DocumentStatus::Paused,
-            speed: 1.0,
-            scheme: SimScheme::Trapezoidal,
             time: 0.0,
             start_time_of_day: 6.0 * 3600.0,
+            steps_per_tick: 10,
         }
     }
 
@@ -908,8 +953,9 @@ pub struct SharedDocumentPart {
 ///
 /// Main's extra holds everything render neither needs nor may see: the compiled
 /// circuit, the bindings between circuit elements and world electrical
-/// elements, the main-only simulation scratch (pending steps, diagnostics and
-/// the last frame) and the session-only [`crate::proto::DocumentIds`] tables.
+/// elements, the main-only simulation scratch (pending paused-step time,
+/// diagnostics and the last frame) and the session-only
+/// [`crate::proto::DocumentIds`] tables.
 /// Render's extra holds its own `DocumentIds`. Terrain and the mirrored
 /// simulation state are not extra data: they are inside `shared.world`.
 ///
@@ -1168,10 +1214,9 @@ impl Decode for LineGroup {
 impl Encode for SimState {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         self.status.encode(sink)?;
-        self.speed.encode(sink)?;
-        self.scheme.encode(sink)?;
         self.time.encode(sink)?;
-        self.start_time_of_day.encode(sink)
+        self.start_time_of_day.encode(sink)?;
+        self.steps_per_tick.encode(sink)
     }
 }
 
@@ -1179,10 +1224,9 @@ impl Decode for SimState {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(SimState {
             status: DocumentStatus::decode(source)?,
-            speed: f32::decode(source)?,
-            scheme: SimScheme::decode(source)?,
             time: f64::decode(source)?,
             start_time_of_day: f64::decode(source)?,
+            steps_per_tick: u32::decode(source)?,
         })
     }
 }
@@ -1204,26 +1248,6 @@ impl Decode for DocumentStatus {
             0 => Ok(DocumentStatus::Paused),
             1 => Ok(DocumentStatus::Running),
             2 => Ok(DocumentStatus::Faulted),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-impl Encode for SimScheme {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let tag: u8 = match self {
-            SimScheme::Trapezoidal => 0,
-            SimScheme::ImplicitEuler => 1,
-        };
-        tag.encode(sink)
-    }
-}
-
-impl Decode for SimScheme {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(SimScheme::Trapezoidal),
-            1 => Ok(SimScheme::ImplicitEuler),
             _ => Err(CodecError::Malformed),
         }
     }

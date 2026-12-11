@@ -21,8 +21,8 @@
 //! [`ServerToClient::CommandResult`] for workspace commands,
 //! [`ServerToClient::Saved`] for saves and [`ServerToClient::OpenFailed`] for a
 //! failed open. The reply
-//! carries only accept/reject status; the resulting world changes travel as the
-//! ordinary document update stream.
+//! carries only applied/partially-applied/rejected status; the resulting world
+//! changes travel as the ordinary document update stream.
 //!
 //! Each document's [`crate::world::World`] carries its own behavior pack, so no
 //! full registry is sent in the handshake; the catalog names the available
@@ -41,7 +41,7 @@ use crate::proto::element::WorldUpdate;
 use crate::proto::{ContentPackInfo, CreatedObject, ObjId, PresetInfo, RequestId};
 use crate::registry::BehaviorPack;
 use crate::world::terrain::Terrain;
-use crate::world::{DocId, Element, Line, Net, SimScheme, SimState};
+use crate::world::{DocId, Element, Line, Net, SimState};
 
 use ccineud_util::io::{Decode, Encode};
 
@@ -200,23 +200,40 @@ pub enum DocumentDelta {
         /// Whether there are unsaved edits.
         dirty: bool,
     },
-    /// The mirrored simulation run state changed (phase, speed, scheme or time).
+    /// The mirrored simulation run state changed (phase, time, start time or steps per tick).
     Sim(SimState),
 }
 
 /// Outcome of one client workspace command.
 ///
 /// `doc` is the document the command addressed, or the newly created document
-/// for `NewDocument`. A rejection leaves the workspace unchanged.
+/// for `NewDocument`. `Rejected` leaves the workspace unchanged; an edit list
+/// that applied a prefix before failing uses `PartiallyApplied`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CommandResult {
-    /// The command was validated and applied.
+    /// The command was validated and fully applied.
     Applied {
         /// Document the command addressed, or the newly created document.
         doc: Option<DocId>,
         /// Objects created by the command, with the request index they belong
         /// to. Non-editing commands return an empty list.
         created: Vec<CreatedObject>,
+    },
+    /// An ordered edit group applied a prefix, then failed.
+    ///
+    /// The prefix changes travel through the ordinary `DocumentUpdate` stream.
+    /// `failed_request` is the index of the first request that was rejected.
+    PartiallyApplied {
+        /// Document the command addressed.
+        doc: Option<DocId>,
+        /// Objects created by the applied prefix.
+        created: Vec<CreatedObject>,
+        /// Index of the request that stopped the group.
+        failed_request: u32,
+        /// Stable main-side error code.
+        code: u16,
+        /// English fallback, used when the client has no translation for `code`.
+        message: Box<str>,
     },
     /// The command was rejected and left the workspace unchanged.
     Rejected {
@@ -254,7 +271,8 @@ impl Decode for ServerToClient {
 /// carries no revision and is never saved: a frame only describes the results
 /// of the step that produced it. Values are grouped per addressed object, and
 /// every element and line column uses the fixed terminal layout documented on
-/// [`FrameColumn`].
+/// [`FrameColumn`]. A frame carries the simulation time and the circuit state
+/// only; the integration scheme and step size are core-internal details.
 ///
 /// A frame addresses objects by their wire identity in the workspace revision
 /// the session holds. A frame never introduces an object: its document must
@@ -265,10 +283,6 @@ impl Decode for ServerToClient {
 pub struct Frame {
     /// Simulation time at the end of the step.
     pub time: f64,
-    /// Step size of the last accepted step.
-    pub dt: f64,
-    /// Integration scheme of the last accepted step.
-    pub scheme: SimScheme,
     /// Result columns, ordered by target identity.
     pub columns: Vec<FrameColumn>,
 }
@@ -446,7 +460,8 @@ impl Decode for DocumentDelta {
     }
 }
 
-/// `Applied = 0`, `Rejected = 1`, followed by the fields in declaration order.
+/// `Applied = 0`, `PartiallyApplied = 1`, `Rejected = 2`, followed by the
+/// fields in declaration order.
 impl Encode for CommandResult {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
@@ -507,7 +522,7 @@ impl Decode for FrameColumn {
     }
 }
 
-/// Encoded in declaration order: `ok`, `path`, `message`.
+/// Encoded in declaration order: `ok`, `code`, `path`, `message`.
 impl Encode for SaveOutcome {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,

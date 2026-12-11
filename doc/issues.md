@@ -126,6 +126,27 @@
 | MAIN-012 | P2 | 批量请求不能互引；已在 `WorldUpdateRequest` 文档中写明限制 |
 | MAIN-013 | P2 | 仓库没有假 `Host`/端到端测试；验收待补 |
 
+## ccineud-common / ccineud-main 基本链路框架缺口（第二轮）
+
+**来源**：2026-12-11 对“进入游戏 + 编辑 + 仿真”最小链路的第二轮审查。`todo!()` 空实现仍不计入缺口；本轮处理框架契约、字段形状与文档偏差。
+
+| ID | 级别 | 摘要 | 状态 |
+|:--|:--:|:--|:--|
+| MAIN-014 | P1 | `WorldCircuit` 不暴露 core 运行状态，打开文档无法恢复 `sim.time`；已加 `state_info`/`diagnostics` | fixed |
+| MAIN-015 | P1 | 线路 waypoint wire 引用缺索引；已加 `WaypointRef` 并统一插入/删除/创建 | fixed |
+| MAIN-016 | P2 | 创建请求缺示意坐标/线路名称/分组；已补字段，元件与线路示意坐标必填 | fixed |
+| MAIN-017 | P1 | `WorldError` 缺参数、空/过短路线、同元件端点错误；已补齐并把 wire 身份错误移到 `WorkspaceError` | fixed |
+| MAIN-018 | P1 | `attach_line_start/end` 端点交换与 waypoint 回引未定义；已在契约中写明 | fixed |
+| MAIN-019 | P1 | 线路特性按公里，长度按米；已改为米+总量，`l_per_km` 改为 `l`，支持 `ParamSource::LineLength` | fixed |
+| MAIN-020 | P1 | 仿真缺固定步数/按时间步进/取消规则；已改为 `SimState::steps_per_tick`、`Step { seconds }`、`CancelStep` | fixed |
+| MAIN-021 | P2 | `Frame` 携带无用的 `dt`/`scheme`；已删除，只保留时间与列 | fixed |
+| MAIN-022 | P2 | 用户 scheme/speed 与投切窗口叠加过于复杂；已删除 `SimState::speed`/`scheme` 与对应命令 | fixed |
+| MAIN-023 | P2 | `TRANSIENT_WINDOW_S` 是硬编码常量；已移到 `Settings::transient_window_s` | fixed |
+| MAIN-024 | P2 | 多编辑整组事务化需要克隆大 world；已放弃事务化，改为顺序应用、失败停止、前缀保留与 `PartiallyApplied` | fixed（按设计取舍） |
+| MAIN-025 | P2 | `FileIo` 未处理断线与关闭文档；已加 `cancel_document`，`tick` 处理 `Disconnected` | fixed |
+| MAIN-026 | P2 | `dirty`/`Meta` 规则未定义；已写明编辑标脏、仿真步进不标脏 | fixed |
+| MAIN-013 | P2 | 仓库没有假 `Host`/端到端测试；验收待补 | open |
+
 ## 备注
 
 - 本文件只记录问题，不包含修复；已修复项的复现与修复记录见 [issues-archived.md](issues-archived.md)。

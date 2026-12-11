@@ -2,14 +2,13 @@
 //!
 //! Main never reads the wall clock itself. [`Host`](crate::host::Host) turns its
 //! clock notification into a [`HostEvent::Clock`](crate::host::HostEvent::Clock)
-//! and [`Clock`] derives the per-tick budget from the event sequence. Every other
-//! member reads the resulting [`TickInfo`], so all of them see one time value per
-//! tick, even when they execute in a different order.
+//! and [`Clock`] publishes one [`TickInfo`] snapshot per loop tick. Every other
+//! member reads that snapshot, so all of them see the same target rate.
 //!
-//! The logic rate is not a constant in the tick math: [`TickRateManager`] stores
-//! the target ticks per second and converts a wall-clock delta into a whole
-//! number of logic ticks plus a remainder. A tick without a clock event advances
-//! no logic time at all.
+//! Simulation time does not come from a wall-clock accumulator: a running
+//! document advances a fixed number of core steps per loop tick, with a nominal
+//! step size of `1 / (target_tps * SimState::steps_per_tick)`. A tick without a
+//! clock event advances no logic time at all.
 
 use crate::host::HostEvent;
 
@@ -21,8 +20,8 @@ pub const DEFAULT_TARGET_TPS: f32 = 10.0;
 
 /// Upper bound of the wall-clock delta of one tick, in milliseconds.
 ///
-/// A suspended host resumes with a large gap; clamping keeps the loop from
-/// running a burst of simulation steps (or from spending a whole tick there).
+/// A suspended host resumes with a large gap; clamping keeps the reported delta
+/// bounded even when the loop was suspended.
 pub const MAX_WALL_DT_MS: f64 = 100.0;
 
 /// Failure to change the target logic rate.
@@ -34,39 +33,30 @@ pub enum TickRateError {
 
 /// Time input of one tick, derived from the host clock.
 ///
-/// All members receive the same value: [`Clock::tick`] runs first and the rest of
-/// the tick reads this snapshot.
+/// All members receive the same value: [`Clock::tick`] runs first and the rest
+/// of the tick reads this snapshot.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TickInfo {
     /// Number of completed loop ticks since startup.
     pub ticks: u64,
     /// Wall-clock milliseconds since the previous tick, clamped to
-    /// `MAX_WALL_DT_MS`.
+    /// [`MAX_WALL_DT_MS`].
     pub wall_dt_ms: f64,
-    /// Number of whole logic ticks due in this loop tick.
-    pub logic_ticks: u32,
-    /// Duration of one logic tick in seconds, derived from the target rate.
-    pub logic_dt_s: f64,
-    /// Wall-clock milliseconds carried into the next loop tick.
-    pub remainder_ms: f64,
+    /// Target loop/logic ticks per second.
+    pub target_tps: f32,
 }
 
-/// Converts wall-clock time into whole logic ticks at a configurable target rate.
+/// Stores the target loop rate.
 #[derive(Debug)]
 pub struct TickRateManager {
     /// Target logic ticks per second; positive and finite.
     target_tps: f32,
-    /// Seconds accumulated but not yet emitted as a whole logic tick.
-    accumulator_s: f64,
 }
 
 impl TickRateManager {
     /// Creates a manager at `target_tps`.
     pub fn new(target_tps: f32) -> TickRateManager {
-        TickRateManager {
-            target_tps,
-            accumulator_s: 0.0,
-        }
+        TickRateManager { target_tps }
     }
 
     /// Current target rate.
@@ -74,22 +64,10 @@ impl TickRateManager {
         self.target_tps
     }
 
-    /// Changes the target rate, keeping the accumulated remainder.
+    /// Changes the target rate.
     pub fn set_target_tps(&mut self, target_tps: f32) -> Result<(), TickRateError> {
-        let _ = target_tps;
-        todo!("validate the rate and store it without losing the remainder")
-    }
-
-    /// Duration of one logic tick in seconds.
-    pub fn logic_dt_s(&self) -> f64 {
-        f64::from(self.target_tps).recip()
-    }
-
-    /// Adds one wall-clock delta and returns the whole logic ticks due plus the
-    /// remaining milliseconds.
-    pub fn advance(&mut self, wall_dt_ms: f64) -> (u32, f64) {
-        let _ = (self, wall_dt_ms);
-        todo!("accumulate the clamped delta and emit whole logic ticks")
+        let _ = (self, target_tps);
+        todo!("validate the rate and store it")
     }
 }
 
@@ -113,12 +91,8 @@ pub struct Clock {
     last_millis: Option<u64>,
     /// Wall-clock delta of the current tick.
     wall_dt_ms: f64,
-    /// Logic-rate conversion.
+    /// Target loop rate.
     rate: TickRateManager,
-    /// Logic ticks emitted by the current tick.
-    logic_ticks: u32,
-    /// Time carried into the next tick, in milliseconds.
-    remainder_ms: f64,
 }
 
 impl Clock {
@@ -129,8 +103,6 @@ impl Clock {
             last_millis: None,
             wall_dt_ms: 0.0,
             rate,
-            logic_ticks: 0,
-            remainder_ms: 0.0,
         }
     }
 
@@ -146,12 +118,12 @@ impl Clock {
 
     /// Advances the clock by the batch of events.
     ///
-    /// Only [`HostEvent::Clock`] events are consumed. A batch without one keeps
-    /// the previous wall delta for input but emits zero logic ticks, so a tick
-    /// driven only by I/O completions cannot double-advance simulation time.
+    /// Only [`HostEvent::Clock`] events are consumed. The first event establishes
+    /// the reference; later events update the clamped wall-clock delta. A batch
+    /// without a clock event reports a zero delta.
     pub fn tick(&mut self, events: &[HostEvent]) {
         let _ = (self, events);
-        todo!("apply the last clock event, clamp the delta and derive logic ticks")
+        todo!("apply the last clock event and clamp the wall-clock delta")
     }
 
     /// The current tick's time input.
@@ -159,9 +131,7 @@ impl Clock {
         TickInfo {
             ticks: self.ticks,
             wall_dt_ms: self.wall_dt_ms,
-            logic_ticks: self.logic_ticks,
-            logic_dt_s: self.rate.logic_dt_s(),
-            remainder_ms: self.remainder_ms,
+            target_tps: self.rate.target_tps(),
         }
     }
 }

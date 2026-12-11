@@ -135,20 +135,23 @@ impl FileIo {
     /// ticks.
     ///
     /// Order inside the tick:
-    /// 1. drain the `Open` intents published by the previous
+    /// 1. apply [`HostEvent::Disconnected`] first: every pending open of the
+    ///    connection is dropped; pending saves continue and their replies are
+    ///    discarded by the connection table;
+    /// 2. drain the `Open` intents published by the previous
     ///    [`ConnectionManager::tick`] into host read requests;
-    /// 2. drain the workspace's encoded writes (see
+    /// 3. drain the workspace's encoded writes (see
     ///    [`ServerWorkspace::take_file_writes`]) into host write requests; the
     ///    workspace is taken mutably only for this drain and is not otherwise
     ///    modified by the file layer;
-    /// 3. apply [`HostEvent::FileRead`]/[`HostEvent::FileWritten`] to the request
+    /// 4. apply [`HostEvent::FileRead`]/[`HostEvent::FileWritten`] to the request
     ///    table; a successful read becomes a [`FileOutcome::Opened`] carrying the
     ///    requesting client and request id, a failed read is answered with
     ///    `OpenFailed` on the requesting session, and a write completion becomes
     ///    a [`FileOutcome::Saved`] for the workspace and is answered with `Saved`
     ///    on the requesting session (dropped when the document no longer
     ///    exists); every answer carries the request id;
-    /// 4. queue those answers on the session outboxes; the last
+    /// 5. queue those answers on the session outboxes; the last
     ///    [`ConnectionManager::tick`] of the same tick sends them.
     pub fn tick(
         &mut self,
@@ -177,6 +180,18 @@ impl FileIo {
     pub fn discard(&mut self, request: FileRequestId) -> Option<FileRequest> {
         let _ = (self, request);
         todo!("remove one pending request")
+    }
+
+    /// Removes every pending save for one document and returns the cancelled
+    /// requests.
+    ///
+    /// The workspace calls this when it removes a document. Each returned save
+    /// is answered with a failed `Saved` outcome, so the "exactly one reply per
+    /// request" contract still holds; a completion that arrives later finds no
+    /// request and is discarded.
+    pub fn cancel_document(&mut self, doc: DocId) -> Vec<FileRequest> {
+        let _ = (self, doc);
+        todo!("remove the pending saves of one document")
     }
 
     /// Cancels requests that can no longer be answered usefully when a session

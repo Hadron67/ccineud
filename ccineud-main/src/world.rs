@@ -7,7 +7,7 @@ use ccineud_core::config::Config;
 use ccineud_core::diag::Diagnostics;
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
 use ccineud_core::scheme::Scheme;
-use ccineud_core::world::{Circuit, EditReport, StepReport};
+use ccineud_core::world::{Circuit, EditReport, StateInfo, StepReport};
 use ccineud_util::id::Id;
 use ccineud_util::io::{Error as CodecError, Read, Write};
 
@@ -186,6 +186,25 @@ impl WorldCircuit {
         todo!("build the circuit with the update methods and commit it")
     }
 
+    /// Returns the core's current run state.
+    ///
+    /// Opening a document uses `StateInfo::t` to normalize the mirrored
+    /// simulation time. Frames do not expose the step size or integration
+    /// scheme: the UI shows simulation time and circuit state only.
+    pub fn state_info(&self) -> StateInfo {
+        let _ = self;
+        todo!("return the core run state")
+    }
+
+    /// Returns the core's current structural diagnostics.
+    ///
+    /// Used by the document tick after paused edits and for the first frame;
+    /// runtime warnings come from [`StepReport::warnings`].
+    pub fn diagnostics(&self) -> Diagnostics {
+        let _ = self;
+        todo!("check the current netlist and return its diagnostics")
+    }
+
     /// Encodes the core configuration and run state.
     ///
     /// The netlist is rebuilt from the world, so only the configuration and the
@@ -284,9 +303,12 @@ impl WorldCircuit {
     /// Adds the core counterpart of a newly added world line.
     ///
     /// The definition's characteristics are evaluated against the instance
-    /// parameters and the geometric length of the route and become the line's
-    /// series branch elements; the line also gets one shunt capacitor network per
-    /// endpoint (half the shunt capacitance each) on a private reference node.
+    /// parameters and the geometric length of the route. Each characteristic
+    /// function may bind `ParamSource::LineLength` to
+    /// [`World::line_length_m`] in metres and returns a total R/L/C value; main
+    /// does not multiply or divide by the length or by 1000. The line also gets
+    /// one shunt capacitor network per endpoint (half the total shunt
+    /// capacitance each) on a private reference node.
     /// Each reference node is a grounding point: it is connected through a
     /// grounding resistor (the characteristics' grounding resistance) to the
     /// shared earth node, which is created on demand and marked as the preferred
@@ -377,10 +399,12 @@ impl WorldCircuit {
 
     /// Commits the core edits accumulated by the assembly methods.
     ///
-    /// A batch of updates is applied with one commit at its end, never one per
-    /// step. On success the circuit is usable again for stepping and output
-    /// reads; on failure the netlist and the bindings stay in step with the
-    /// world, and the caller faults the document.
+    /// A successful batch of updates is applied with one commit at its end, never
+    /// one per step. The document path may also commit an already applied prefix
+    /// before reporting a later step's failure; that is the non-transactional
+    /// edit contract. On success the circuit is usable again for stepping and
+    /// output reads; on failure the netlist and bindings stay in step with the
+    /// world and the caller faults the document.
     pub fn commit(&mut self) -> Result<EditReport, Diagnostics> {
         let _ = self;
         todo!("finish the pending core edits")
@@ -400,11 +424,12 @@ impl WorldCircuit {
     /// `max_steps` accepted steps.
     ///
     /// The call stops at frequency-update boundaries. If the budget is
-    /// exhausted before `until`, the returned report's `t` is short of it and
-    /// the document carries the remaining simulation time into the next tick; a
-    /// zero budget performs no step. The report carries the time, step size,
-    /// scheme and counters the document mirrors into `shared.world.sim` and its
-    /// next frame.
+    /// exhausted before `until`, the returned report's `t` is short of it. The
+    /// document decides what to do with the remainder: a running tick starts the
+    /// next tick from the accepted time, while a paused step keeps its remaining
+    /// time in main-only pending state. A zero budget performs no step. The
+    /// report carries time, step size, scheme and counters; only the time is
+    /// mirrored into `shared.world.sim` and frames.
     pub fn advance(&mut self, until: f64, max_steps: u32) -> Result<StepReport, Diagnostics> {
         let _ = (self, until, max_steps);
         todo!("advance toward the given simulation time within the step budget")

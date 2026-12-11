@@ -58,8 +58,9 @@ pub mod s2c;
 /// Wire protocol version of both directions.
 ///
 /// The server compares the client's `Hello.protocol_version` against this value
-/// and closes the session with `Fatal` on a mismatch. Pre-alpha: the layout may
-/// change without a compatibility shim, so the value is bumped with it.
+/// and closes the session with `Fatal` on a mismatch. Pre-alpha: there are no
+/// released clients or saves, so the value stays at 1 until the first stable
+/// release even when the layout changes.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Correlation key of one client request.

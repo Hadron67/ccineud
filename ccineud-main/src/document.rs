@@ -66,7 +66,7 @@ use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity};
 use ccineud_common::proto::{CreatedObject, DocumentIds};
 use ccineud_common::world::terrain::TerrainError;
-use ccineud_common::world::{DocId, Document, SharedDocumentPart, Workspace};
+use ccineud_common::world::{DocId, Document, SharedDocumentPart, Workspace, WorldError};
 use ccineud_core::diag::Severity as CoreSeverity;
 
 use crate::clock::{Clock, TickInfo};
@@ -87,7 +87,8 @@ use crate::world::WorldCircuit;
 /// state are not here: they are `shared.world.terrain` and `shared.world.sim`.
 ///
 /// The pending updates and the circuit state are written only by
-/// [`ServerDocumentPart::apply_update`],
+/// [`ServerDocumentPart::apply_steps`],
+/// [`ServerDocumentPart::apply_requests`],
 /// [`ServerDocumentPart::apply_sim_command`] and [`ServerDocumentPart::tick`];
 /// the rest of the crate reads them through the accessors.
 ///
@@ -101,12 +102,9 @@ use crate::world::WorldCircuit;
 #[derive(Debug)]
 pub struct ServerDocumentPart {
     circuit: WorldCircuit,
-    /// Implicit-Euler window opened after a numeric-level edit (a switching
-    /// operation) so the change does not ring under the trapezoidal rule.
-    transient_window_s: f64,
-    /// Steps requested while paused; consumed by the next document tick.
-    pending_steps: u32,
-    /// Simulation time requested by running ticks but not yet stepped.
+    /// Simulation time requested by a paused `Step` and not yet stepped.
+    ///
+    /// Cleared by `Run`, `Pause`, `CancelStep` and when the document faults.
     pending_sim_time: f64,
     /// Set by `WorkspaceCommand::RequestFrame`; cleared after the document tick
     /// built and queued one frame.
@@ -115,8 +113,6 @@ pub struct ServerDocumentPart {
     diagnostics: Vec<DiagnosticWire>,
     /// Last frame produced by the document, already sent or not.
     last_frame: Option<Frame>,
-    /// Step size of the last accepted step, for the next frame.
-    last_step_dt: f64,
     /// Session-only translation between local slots and wire identities.
     ///
     /// Main is the only allocator; the tables are never saved, sent or compared.
@@ -124,12 +120,6 @@ pub struct ServerDocumentPart {
     /// Authoritative updates waiting to be broadcast, in application order.
     pending_updates: Vec<DocumentDelta>,
 }
-
-/// Default implicit-Euler window after a switching operation.
-///
-/// A physical parameter, not a protocol limit; it may become a game setting
-/// later.
-pub const TRANSIENT_WINDOW_S: f64 = 0.02;
 
 impl ServerDocumentPart {
     /// Creates the runtime of a freshly built circuit.
@@ -150,9 +140,13 @@ impl ServerDocumentPart {
     /// Applies one simulation command to this document.
     ///
     /// Updates `doc.shared.world.sim` and queues the matching
-    /// [`DocumentDelta::Sim`] on `pending_updates`. `Faulted` documents reject
-    /// `Run`/`Step`; an invalid speed or a zero step count is rejected without
-    /// touching the state.
+    /// [`DocumentDelta::Sim`] on `pending_updates`. `Run` is accepted only while
+    /// paused and clears pending paused-step time; `Pause` stops a running
+    /// document and also clears it; `Step` is accepted only while paused and
+    /// adds its seconds to main-only pending time; `CancelStep` discards that
+    /// pending time; `SetStartTime` accepts `[0, 86400)`. `Faulted` documents
+    /// reject `Run`/`Step`. Invalid parameters are rejected without touching the
+    /// state.
     pub fn apply_sim_command(
         &mut self,
         shared: &mut SharedDocumentPart,
@@ -169,8 +163,9 @@ impl ServerDocumentPart {
     /// and line shunt branches), then converts each
     /// [`crate::world::OutputColumn`] into a
     /// [`ccineud_common::proto::s2c::FrameColumn`] with the terminal-major
-    /// six-value layout and the session identity tables. The frame is transient:
-    /// it is never saved and never enters the workspace.
+    /// six-value layout and the session identity tables. The frame carries only
+    /// simulation time and columns; the frame is transient and is never saved or
+    /// entered into the workspace.
     pub fn build_frame(&mut self, shared: &SharedDocumentPart) -> Result<Frame, WorkspaceError> {
         let _ = (self, shared);
         todo!("refresh the terminal values and build a frame")
@@ -190,33 +185,34 @@ impl ServerDocumentPart {
 
     /// Applies one authoritative world update to the document.
     ///
-    /// This is the **only** place that mutates the shared world of a document on
-    /// main. The update names objects by wire identity; it is resolved through
-    /// `ids`, never by trusting a slot handle from a peer.
+    /// Every authoritative world mutation goes through the ordered step path;
+    /// this function is its single-update wrapper. The update names objects by
+    /// wire identity; it is resolved through `ids`, never by trusting a slot
+    /// handle from a peer.
     ///
-    /// Validation runs first and rejects the whole update before anything is
-    /// mutated. Once accepted, the shared
-    /// [`ccineud_common::world::World`] is changed, then the
-    /// assembly methods of [`WorldCircuit`] patch the compiled
-    /// [`ccineud_core::world::Circuit`] and the
-    /// [`crate::world::CircuitBindings`] together, and
-    /// [`WorldCircuit::commit`] commits the core edits. A core compile or
-    /// initial-plan failure does not roll the world back: the world and the
-    /// netlist stay in step, the document becomes `Faulted`, and the failure is
-    /// broadcast as diagnostics.
+    /// The implementation delegates to [`ServerDocumentPart::apply_steps`] with
+    /// a single-item iterator. It is not transactional beyond what the single
+    /// update's own validation provides.
     ///
-    /// A successful commit is also the recovery path: a `Faulted` document
-    /// returns to `Paused` and queues [`DocumentDelta::Sim`]. When the commit
-    /// reports [`ccineud_core::world::DirtyLevel::Numeric`] or
+    /// On a core assembly or commit failure the world update still stays applied
+    /// and is queued for broadcast; the document becomes `Faulted`. A later
+    /// successful commit is the recovery path and returns the document to
+    /// `Paused`. A core failure is not reported as a rejected command: the
+    /// authoritative world has changed.
+    ///
+    /// When the commit reports [`ccineud_core::world::DirtyLevel::Numeric`] or
     /// [`ccineud_core::world::DirtyLevel::Structure`], the document opens an
-    /// implicit-Euler window (`transient_window_s`) through
+    /// implicit-Euler window of `transient_window_s` seconds through
     /// [`WorldCircuit::set_scheme_window`] so a switching operation does not
-    /// ring under the trapezoidal rule.
+    /// ring under the trapezoidal rule. The window length comes from
+    /// [`Settings::transient_window_s`].
     ///
     /// Terrain and simulation-state updates mutate the shared world only and
-    /// leave the circuit and bindings untouched. On success the accepted update
-    /// is appended to `pending_updates`; it is broadcast later by
-    /// [`ServerWorkspace::tick`].
+    /// leave the circuit and bindings untouched. Accepted updates are appended
+    /// to `pending_updates`; they are broadcast later by
+    /// [`ServerWorkspace::tick`]. An accepted world change sets
+    /// [`SharedDocumentPart::dirty`] and queues one
+    /// [`DocumentDelta::Meta`] on the false-to-true transition.
     ///
     /// New-object identities were already allocated by
     /// [`ServerDocumentPart::apply_requests`] or by
@@ -225,28 +221,65 @@ impl ServerDocumentPart {
     pub fn apply_update(
         doc: &mut Document<Self>,
         update: &WorldUpdate,
+        transient_window_s: f64,
     ) -> Result<(), WorkspaceError> {
-        let _ = (doc, update);
-        todo!("resolve the wire update, apply it to the world, then patch the circuit and bindings")
+        let _ = (doc, update, transient_window_s);
+        todo!("apply one update through the ordered step path")
     }
 
-    /// Applies one client request and records the resulting authoritative
+    /// Applies one client request list and records the resulting authoritative
     /// updates.
     ///
-    /// Main resolves the existing `ObjId`s, allocates the identities of every
-    /// new object, builds the primitive [`WorldUpdate`] sequence (a new element
-    /// followed by its name/parameter updates, a complete new line, net merge
-    /// steps, terrain tiles and region edits, and so on), validates the request
-    /// as a whole, and applies each step through the assembly methods of
-    /// [`WorldCircuit`] with a single [`WorldCircuit::commit`] at the end.
-    /// Validation failures leave the document exactly as before; a core commit
-    /// failure faults the document after all steps have been applied.
+    /// Main resolves the existing `ObjId`s, allocates every new identity as the
+    /// object is created, builds the primitive [`WorldUpdate`] sequence (a new
+    /// element followed by its name/parameter updates, a complete new line, net
+    /// merge steps, terrain tiles and region edits, and so on), and applies each
+    /// request through [`ServerDocumentPart::apply_steps`].
+    ///
+    /// The list is **not transactional**: requests are applied in order, the
+    /// first failure stops the list, and the already applied prefix stays
+    /// committed and broadcast. No world/identity clone and no rollback are
+    /// performed. The returned outcome reports the prefix's created objects and
+    /// the index of the failing request.
+    ///
+    /// An accepted prefix sets [`SharedDocumentPart::dirty`] and queues one
+    /// [`DocumentDelta::Meta`] on the false-to-true transition. Simulation
+    /// progress never marks a document dirty.
+    ///
+    /// There is deliberately no snapshot: cloning `World` plus `DocumentIds` on
+    /// every edit is O(document size), and inverse-operation rollback has to
+    /// model net merges, terrain, identities and core assembly. A transaction is
+    /// left to a later persistent-data-structure design.
     pub fn apply_requests(
         doc: &mut Document<Self>,
         requests: &[WorldUpdateRequest],
-    ) -> Result<Vec<CreatedObject>, WorkspaceError> {
-        let _ = (doc, requests);
-        todo!("validate the request list, allocate identities, build the authoritative updates and apply them")
+        transient_window_s: f64,
+    ) -> RequestOutcome {
+        let _ = (doc, requests, transient_window_s);
+        todo!("apply the request list in order and report the applied prefix")
+    }
+
+    /// Applies an ordered iterator of authoritative updates to one document.
+    ///
+    /// The steps are applied in order. On success the accumulated circuit edits
+    /// are committed once at the end. If a step fails, the already applied
+    /// prefix is committed and queued for broadcast before the error is
+    /// returned: earlier steps are never rolled back. A core assembly or commit
+    /// failure keeps the applied world updates and faults the document; the
+    /// command is treated as applied (or partially applied) by the caller.
+    ///
+    /// Any accepted world step sets [`SharedDocumentPart::dirty`] and queues one
+    /// [`DocumentDelta::Meta`] on the false-to-true transition.
+    fn apply_steps<I>(
+        doc: &mut Document<Self>,
+        steps: I,
+        transient_window_s: f64,
+    ) -> Result<(), WorkspaceError>
+    where
+        I: IntoIterator<Item = WorldUpdate>,
+    {
+        let _ = (doc, steps, transient_window_s);
+        todo!("apply the updates in order, commit the applied prefix and queue deltas")
     }
 
     /// Assigns a fresh identity to every live object of a loaded document.
@@ -289,27 +322,31 @@ impl ServerDocumentPart {
     ///
     /// This is the single-document owner; there is no separate simulation module.
     /// The edits of the current connection tick have already been applied by
-    /// [`ServerWorkspace::tick`], and `shared.world.sim` holds the
-    /// mirrored run state. In order, the tick:
-    /// 1. does nothing for `Faulted`, dropping any pending step request;
-    /// 2. for `Running`, adds
-    ///    `info.logic_ticks as f64 * info.logic_dt_s * sim.speed` to
-    ///    `pending_sim_time` and advances toward that target with
-    ///    [`WorldCircuit::advance`]'s step budget; the remaining time stays in
-    ///    `pending_sim_time` for the next tick;
-    /// 3. for `Paused`, takes at most `min(pending_steps, step budget)` core
-    ///    steps from the pending step request;
-    /// 4. after every accepted step, updates `sim.time` and queues one
-    ///    [`DocumentDelta::Sim`]; if at least one step was accepted or
-    ///    `frame_requested` is set (the first tick after creation/opening, or a
-    ///    `RequestFrame`), builds a frame and queues it on every ready session;
-    /// 5. replaces the document diagnostics with the converted core diagnostics
-    ///    and queues `Diagnostics` when the list changed; a core error faults the
-    ///    document and is queued the same way.
+    /// [`ServerWorkspace::tick`], and `shared.world.sim` holds the mirrored run
+    /// state. In order, the tick:
+    /// 1. does nothing for `Faulted`, clearing pending paused-step time;
+    /// 2. for `Running`, advances `1 / info.target_tps` simulation seconds with
+    ///    at most `sim.steps_per_tick` core steps; the nominal step size is
+    ///    `1 / (info.target_tps * sim.steps_per_tick)`. No simulation time is
+    ///    carried into the next tick: if the core stops early, the next tick
+    ///    starts from the accepted time;
+    /// 3. for `Paused`, advances toward `sim.time + pending_sim_time` with the
+    ///    same step budget; the remaining time stays in `pending_sim_time` until
+    ///    `CancelStep`, `Run` or `Pause` clears it;
+    /// 4. after accepted steps, updates `sim.time` and coalesces the result into
+    ///    one [`DocumentDelta::Sim`]; if at least one step was accepted or
+    ///    `frame_requested` is set, builds a frame and queues it on every ready
+    ///    session;
+    /// 5. replaces the document diagnostics from
+    ///    [`WorldCircuit::diagnostics`] plus this tick's
+    ///    [`ccineud_core::world::StepReport::warnings`] and queues `Diagnostics`
+    ///    when the list changed; a core error faults the document and keeps its
+    ///    diagnostics.
     ///
-    /// The messages queued here are sent by the final `ConnectionManager::tick`
-    /// of the same tick. Terrain has no tick of its own: edits already landed in
-    /// `shared.world.terrain`.
+    /// Simulation progress, pause/resume, paused stepping and start-time changes
+    /// never mark the document dirty. The messages queued here are sent by the
+    /// final `ConnectionManager::tick` of the same tick. Terrain has no tick of
+    /// its own: edits already landed in `shared.world.terrain`.
     pub fn tick(
         doc_id: DocId,
         doc: &mut Document<Self>,
@@ -321,7 +358,25 @@ impl ServerDocumentPart {
     }
 }
 
-/// Result of one applied workspace command.
+/// The first request that stopped a sequential request list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartialFailure {
+    /// Index of the failing request in the submitted list.
+    pub request_index: u32,
+    /// Why the request failed.
+    pub error: WorkspaceError,
+}
+
+/// Result of one sequential client request list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestOutcome {
+    /// Objects created by the applied prefix.
+    pub created: Vec<CreatedObject>,
+    /// The request that stopped the list, if any.
+    pub partial: Option<PartialFailure>,
+}
+
+/// Result of one workspace command, including a non-transactional edit prefix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandOutcome {
     /// Document the command addressed, or the document created by
@@ -329,6 +384,8 @@ pub struct CommandOutcome {
     pub doc: Option<DocId>,
     /// Objects created by the command, tagged with their request index.
     pub created: Vec<CreatedObject>,
+    /// The first failing request of a non-transactional request list, if any.
+    pub partial: Option<PartialFailure>,
 }
 
 /// Failure of a workspace operation.
@@ -342,6 +399,12 @@ pub enum WorkspaceError {
     RuntimeMismatch(&'static str),
     /// Terrain generation or a terrain edit was rejected.
     Terrain(TerrainError),
+    /// A world-level edit was rejected.
+    World(WorldError),
+    /// A wire object identity does not resolve in this replica.
+    UnknownIdentity,
+    /// A wire object identity was already bound or is retired.
+    IdentityNotFresh,
     /// A simulation command parameter is out of range.
     BadParameter(&'static str),
     /// The command is recognized but not implemented yet.
@@ -378,6 +441,9 @@ impl core::fmt::Display for WorkspaceError {
                 )
             }
             WorkspaceError::Terrain(error) => error.fmt(f),
+            WorkspaceError::World(error) => error.fmt(f),
+            WorkspaceError::UnknownIdentity => f.write_str("wire identity does not resolve"),
+            WorkspaceError::IdentityNotFresh => f.write_str("wire identity is not fresh"),
             WorkspaceError::BadParameter(message) => write!(f, "invalid parameter: {message}"),
             WorkspaceError::Unsupported(message) => {
                 write!(f, "unsupported operation: {message}")
@@ -386,6 +452,15 @@ impl core::fmt::Display for WorkspaceError {
             WorkspaceError::Invariant(message) => {
                 write!(f, "workspace invariant violated: {message}")
             }
+        }
+    }
+}
+
+impl From<WorldError> for WorkspaceError {
+    fn from(error: WorldError) -> WorkspaceError {
+        match error {
+            WorldError::Terrain(error) => WorkspaceError::Terrain(error),
+            other => WorkspaceError::World(other),
         }
     }
 }
@@ -442,18 +517,20 @@ impl ServerWorkspace {
     /// This is the **only way** a client changes the workspace. Document
     /// creation/removal, world request lists (including terrain tile and region
     /// edits) and simulation control all enter here; a request list is forwarded
-    /// to [`ServerDocumentPart::apply_requests`]. The call is atomic per
-    /// command: a rejected value leaves the workspace unchanged.
+    /// to [`ServerDocumentPart::apply_requests`]. A single rejected value leaves
+    /// the workspace unchanged; an edit list is sequential and reports a partial
+    /// prefix through [`CommandOutcome::partial`].
     ///
     /// The returned [`CommandOutcome`] carries the addressed or newly created
-    /// `DocId` and the objects created by an edit list. The result is not sent by
-    /// this function: [`ServerWorkspace::tick`] turns it into the correlated
+    /// `DocId`, the objects created by an edit list, and the first failing
+    /// request when the list was only partially applied. The result is not sent
+    /// by this function: [`ServerWorkspace::tick`] turns it into the correlated
     /// `CommandResult` reply for the originating session.
     ///
     /// `packs` supplies the behavior packs for a newly created document; an
     /// opened document decodes its own behavior pack from the save. `settings`
-    /// is the game-level settings; its `config` is the initial configuration of
-    /// a new document, not a per-document copy.
+    /// is the game-level settings: `config` is the initial configuration of a
+    /// new document, and `transient_window_s` is passed to every applied edit.
     pub fn apply_command(
         &mut self,
         command: WorkspaceCommand,
@@ -494,17 +571,20 @@ impl ServerWorkspace {
     /// In order, it:
     /// 1. applies the [`FileOutcome`](crate::file_io::FileOutcome)s published by
     ///    the previous [`FileIo::tick`] (insert an opened document, update the tab
-    ///    metadata of a saved one, drop a failed one), applies the previous
+    ///    metadata of a saved one and clears its dirty flag, drop a failed one), applies the previous
     ///    connection tick's [`WorkspaceCommand`]s and queues
     ///    `NewDocument`/`CloseDocument` for the sessions; every command is
-    ///    answered on the originating session with exactly one `CommandResult`;
+    ///    answered on the originating session with exactly one `CommandResult`,
+    ///    including `PartiallyApplied` for a failed edit list;
     /// 2. visits the documents in workspace (tab) order and calls
     ///    [`ServerDocumentPart::tick`];
     /// 3. reads the previous connection tick's `Save` intents, encodes the
     ///    documents after all edits are applied with [`DocumentStorage`] and
     ///    publishes the bytes in [`ServerWorkspace::file_writes`];
-    /// 4. removes closed documents; their terrain is part of the shared world, so
-    ///    there is no separate terrain cleanup;
+    /// 4. removes closed documents and calls
+    ///    [`FileIo::cancel_document`](crate::file_io::FileIo::cancel_document) so
+    ///    in-flight saves for them are answered with a failure; their terrain is
+    ///    part of the shared world, so there is no separate terrain cleanup;
     /// 5. drains every document's `pending_updates` and sends `DocumentUpdate`
     ///    values in order; simulation deltas and frames queued by the document
     ///    ticks leave in the same outbox flush.
@@ -513,10 +593,11 @@ impl ServerWorkspace {
     /// published by members that run later in the same tick. The messages queued
     /// here are sent by the final [`ConnectionManager::tick`] of this tick.
     ///
-    /// `settings` is game-level: only `settings.config` is used, as the initial
-    /// configuration of a newly created document. An opened document takes its
-    /// configuration from the save and normalizes `sim.time` to the core state
-    /// time, `status = Paused` and `frame_requested = true`.
+    /// `settings` is game-level: `config` is the initial configuration of a
+    /// newly created document and `transient_window_s` is passed to edits. An
+    /// opened document takes its configuration from the save and normalizes
+    /// `sim.time` to the core state time, `status = Paused` and
+    /// `frame_requested = true`.
     pub fn tick(
         &mut self,
         clock: &Clock,
@@ -573,7 +654,7 @@ impl core::fmt::Display for StorageError {
 
 /// Codec module of one whole document file.
 ///
-/// Layout, in order: a four-byte magic, the [`DocumentStorage::VERSION`], the
+/// Layout, in order: a 16-byte magic, the [`storage::VERSION`], the
 /// shared document part (which encodes the behavior pack, terrain, simulation
 /// state and object arenas), and [`WorldCircuit::save`] (core configuration and
 /// run state). `Settings` is game-level and is not part of a document file.
@@ -588,7 +669,7 @@ pub mod storage {
     use super::{ServerDocumentPart, StorageError};
 
     /// Magic bytes at the start of every document file.
-    pub const MAGIC: [u8; 4] = *b"CCND";
+    pub const MAGIC: [u8; 16] = *b"__CCINEUD_SAVE__";
 
     /// Save-format version. Pre-alpha: the layout changes without migration.
     pub const VERSION: u16 = 2;
@@ -638,8 +719,8 @@ mod tests {
     #[test]
     fn workspace_errors_render_their_new_variants() {
         assert_eq!(
-            WorkspaceError::BadParameter("speed").to_string(),
-            "invalid parameter: speed"
+            WorkspaceError::BadParameter("step").to_string(),
+            "invalid parameter: step"
         );
         assert_eq!(
             WorkspaceError::Core("boom".into()).to_string(),

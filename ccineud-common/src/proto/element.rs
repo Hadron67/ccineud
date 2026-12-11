@@ -41,6 +41,19 @@ use crate::registry::RegistryId;
 use crate::world::terrain::{TerrainRegion, TileEdit, TilePos};
 use crate::world::{Element, Line, LineGroup, Net};
 
+/// Wire reference to one waypoint slot of one element.
+///
+/// Mirrors [`WaypointPortRef`](crate::world::WaypointPortRef): the element
+/// identity plus the waypoint index. The index is required because one element
+/// may host several waypoints of the same line.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WaypointRef {
+    /// Element that hosts the waypoint.
+    pub element: ObjId<Element>,
+    /// Waypoint index on that element.
+    pub waypoint: u32,
+}
+
 /// One atomic authoritative edit inside one document's world.
 ///
 /// Main sends this to clients. Every identity in a `New*` variant is allocated
@@ -55,6 +68,8 @@ pub enum WorldUpdate {
         proto: RegistryId<ElementDef>,
         /// Placement in the world.
         transform: Transform,
+        /// Placement in the single-line diagram; every element has one.
+        schematic: SchematicPlacement,
         /// Identity of the new instance; allocated by main.
         element: ObjId<Element>,
     },
@@ -86,14 +101,14 @@ pub enum WorldUpdate {
     ElementSchematic {
         /// Target element.
         element: ObjId<Element>,
-        /// New placement.
+        /// New placement in the single-line diagram.
         placement: SchematicPlacement,
     },
-    /// Replaces the manual single-line route of a line.
+    /// Replaces the complete single-line route of a line.
     LineSchematic {
         /// Target line.
         line: ObjId<Line>,
-        /// Route bends in order; empty means the router derives one.
+        /// Complete route in order; at least two points.
         bends: Vec<Vec2<f32>>,
     },
     /// Renames a line; an empty name renders as untitled.
@@ -103,10 +118,12 @@ pub enum WorldUpdate {
         /// New displayed name.
         name: Str,
     },
-    /// Adds an empty manual line group.
+    /// Adds a manual line group.
     NewLineGroup {
         /// Identity of the new group; allocated by main.
         group: ObjId<LineGroup>,
+        /// Displayed name; empty means the UI derives one.
+        name: Str,
     },
     /// Removes a line group; member lines are kept and ungrouped.
     LineGroupRemoved {
@@ -152,11 +169,16 @@ pub enum WorldUpdate {
         to_element: ObjId<Element>,
         /// External port of the second endpoint.
         to_port: u32,
-        /// Waypoints in order from the first endpoint to the second: element and
-        /// waypoint index.
-        waypoints: Vec<(ObjId<Element>, u32)>,
+        /// Waypoints in order from the first endpoint to the second.
+        waypoints: Vec<WaypointRef>,
         /// Parameter values in definition order.
         params: Vec<Value>,
+        /// Displayed name; empty means the UI derives one.
+        name: Str,
+        /// Complete single-line route; at least two points.
+        schematic: Vec<Vec2<f32>>,
+        /// Manual line group, if any.
+        group: Option<ObjId<LineGroup>>,
         /// Identity of the new instance; allocated by main.
         line: ObjId<Line>,
     },
@@ -184,20 +206,18 @@ pub enum WorldUpdate {
     /// Mounts a line waypoint on an element waypoint.
     LineInsertWaypoint {
         line: ObjId<Line>,
-        /// Target element.
-        element: ObjId<Element>,
-        /// Target waypoint port.
-        waypoint_port: u32,
-        /// Previous element in the waypoint list, `None` if inserted at the
-        /// beginning.
-        prev_waypoint_element: Option<ObjId<Element>>,
-        /// Next element in the waypoint list, `None` if inserted at the end.
-        next_waypoint_element: Option<ObjId<Element>>,
+        /// Waypoint to mount.
+        waypoint: WaypointRef,
+        /// Previous waypoint in the route, `None` if inserted at the beginning.
+        prev: Option<WaypointRef>,
+        /// Next waypoint in the route, `None` if inserted at the end.
+        next: Option<WaypointRef>,
     },
-    /// Removes a line waypoint from an element.
+    /// Removes one waypoint from a line route.
     LineDeleteWaypoint {
         line: ObjId<Line>,
-        element: ObjId<Element>,
+        /// Waypoint to remove.
+        waypoint: WaypointRef,
     },
     /// Removes a line and frees the element waypoints it occupied.
     LineRemoved {
@@ -256,11 +276,13 @@ pub enum WorldUpdate {
 /// the authoritative stream. Main validates the request, allocates every new
 /// identity, and echoes the accepted change as one or more [`WorldUpdate`]s.
 ///
-/// A request list is atomic but its items cannot refer to objects created by
-/// another item of the same list: the client does not have those `ObjId`s yet.
-/// Creating two elements and the line between them therefore takes two
-/// round trips (create, then connect). Intra-list temporary references would
-/// need a wire-level `Pending(request_index)` object reference.
+/// A request list is applied in order and is not transactional: the first
+/// failing request stops the list, while the requests before it stay applied.
+/// Items cannot refer to objects created by another item of the same list: the
+/// client does not have those `ObjId`s yet. Creating two elements and the line
+/// between them therefore takes two round trips (create, then connect).
+/// Intra-list temporary references would need a wire-level
+/// `Pending(request_index)` object reference.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorldUpdateRequest {
     /// Creates an element. The new identity is allocated by main.
@@ -270,10 +292,12 @@ pub enum WorldUpdateRequest {
         proto: RegistryId<ElementDef>,
         /// Placement in the world.
         transform: Transform,
-        /// Player-visible name; `None` means the client derives one from the element's
-        /// resource-pack metadata.
+        /// Placement in the single-line diagram; every element has one.
+        schematic: SchematicPlacement,
+        /// Player-visible name; `None` means the client derives one from the
+        /// element's resource-pack metadata.
         name: Option<Str>,
-        /// Parameter values in definition order.
+        /// Parameter values in definition order; empty uses the defaults.
         params: Vec<Value>,
     },
     /// Creates a complete line between two existing element ports.
@@ -289,24 +313,32 @@ pub enum WorldUpdateRequest {
         to_element: ObjId<Element>,
         /// External port of the second endpoint.
         to_port: u32,
-        /// Waypoints in order: element and waypoint index.
-        waypoints: Vec<(ObjId<Element>, u32)>,
-        /// Parameter values in definition order.
+        /// Waypoints in order.
+        waypoints: Vec<WaypointRef>,
+        /// Parameter values in definition order; empty uses the defaults.
         params: Vec<Value>,
+        /// Displayed name; `None` means empty and the UI derives one.
+        name: Option<Str>,
+        /// Complete single-line route; `None` derives it once from element
+        /// schematic placements. A supplied route needs at least two points.
+        schematic: Option<Vec<Vec2<f32>>>,
+        /// Manual line group, if any.
+        group: Option<ObjId<LineGroup>>,
     },
     /// Replaces the single-line placement of an element.
     SetElementSchematic {
         /// Target element.
         element: ObjId<Element>,
-        /// New placement.
+        /// New placement in the single-line diagram.
         placement: SchematicPlacement,
     },
-    /// Replaces the manual single-line route of a line.
+    /// Replaces the complete single-line route of a line, or derives it once.
     SetLineSchematic {
         /// Target line.
         line: ObjId<Line>,
-        /// Route bends in order.
-        bends: Vec<Vec2<f32>>,
+        /// Complete route; `None` re-derives it once from element schematic
+        /// placements, `Some` needs at least two points.
+        bends: Option<Vec<Vec2<f32>>>,
     },
     /// Renames a line.
     RenameLine {
@@ -315,8 +347,11 @@ pub enum WorldUpdateRequest {
         /// New displayed name.
         name: Str,
     },
-    /// Creates an empty manual line group.
-    NewLineGroup,
+    /// Creates a manual line group.
+    NewLineGroup {
+        /// Displayed name; `None` means empty and the UI derives one.
+        name: Option<Str>,
+    },
     /// Removes a manual line group, keeping its lines.
     RemoveLineGroup {
         /// Target group.
@@ -389,15 +424,18 @@ pub enum WorldUpdateRequest {
     /// Mounts a line waypoint on an element waypoint.
     InsertWaypoint {
         line: ObjId<Line>,
-        element: ObjId<Element>,
-        waypoint_port: u32,
-        prev_waypoint_element: Option<ObjId<Element>>,
-        next_waypoint_element: Option<ObjId<Element>>,
+        /// Waypoint to mount.
+        waypoint: WaypointRef,
+        /// Previous waypoint, `None` if inserted at the beginning.
+        prev: Option<WaypointRef>,
+        /// Next waypoint, `None` if inserted at the end.
+        next: Option<WaypointRef>,
     },
-    /// Removes a line waypoint.
+    /// Removes one waypoint from a line route.
     DeleteWaypoint {
         line: ObjId<Line>,
-        element: ObjId<Element>,
+        /// Waypoint to remove.
+        waypoint: WaypointRef,
     },
     /// Removes a line.
     RemoveLine { line: ObjId<Line> },
@@ -426,6 +464,28 @@ pub enum WorldUpdateRequest {
         /// Cells to overwrite, applied in order.
         tiles: Vec<TileEdit>,
     },
+}
+
+/// Encoded in declaration order: `element`, `waypoint`.
+impl Encode for WaypointRef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.element.encode(sink)?;
+        self.waypoint.encode(sink)
+    }
+}
+
+impl Decode for WaypointRef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(WaypointRef {
+            element: ObjId::decode(source)?,
+            waypoint: u32::decode(source)?,
+        })
+    }
 }
 
 /// Variants are numbered in declaration order, starting at `NewElement = 0`.

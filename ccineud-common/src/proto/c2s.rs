@@ -3,15 +3,18 @@
 //! Render owns presentation and input; it turns user intent into
 //! [`WorkspaceCommand`] values. A command that edits a document carries a list
 //! of [`WorldUpdateRequest`]s describing the wanted changes, never the identity
-//! of a new object: main is the only allocator of `DocId` and `ObjId`, validates
-//! and applies the whole list atomically, and answers with the authoritative
-//! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] stream.
+//! of a new object: main is the only allocator of `DocId` and `ObjId`, applies
+//! the list in order, and answers with the authoritative
+//! [`crate::proto::s2c::ServerToClient::DocumentUpdate`] stream. The list is not
+//! transactional: the first failing request stops it and earlier requests stay
+//! applied.
 //!
 //! Every state-changing request carries a [`RequestId`] allocated by the
 //! client (a `Ping` is correlated by its nonce instead). The server sends
 //! exactly one correlated reply (`CommandResult`, `Saved` or `OpenFailed`); the
-//! reply says whether the request was accepted and only reports the identities of
-//! objects it created. Render never treats its own request as applied: it waits for the reply
+//! reply says whether the request was applied, partially applied or rejected and
+//! only reports the identities of objects it created. Render never treats its
+//! own request as applied: it waits for the reply
 //! to leave a placement mode or to clear an optimistic draft, and takes the
 //! world changes from the authoritative update stream.
 //!
@@ -32,7 +35,7 @@ use ccineud_util::io::{Decode, Encode};
 
 use crate::proto::element::WorldUpdateRequest;
 use crate::proto::RequestId;
-use crate::world::{DocId, SimScheme};
+use crate::world::DocId;
 
 /// One workspace-level command of a client.
 ///
@@ -55,8 +58,12 @@ pub enum WorkspaceCommand {
         /// Target document.
         doc: DocId,
     },
-    /// One atomically applied group of edit requests for one document,
-    /// including terrain edits.
+    /// One ordered group of edit requests for one document, including terrain
+    /// edits.
+    ///
+    /// Requests are applied in order. The first failure stops the group and
+    /// leaves the already applied prefix in place; see
+    /// [`crate::proto::s2c::CommandResult::PartiallyApplied`].
     DocumentRequest {
         /// Target document.
         doc: DocId,
@@ -146,31 +153,24 @@ impl Encode for ClientToServer {
 /// Simulation control.
 ///
 /// Commands are fire-and-forget requests: each is applied by a later tick and
-/// answered by one `CommandResult`. `SetSpeed` requires a positive finite factor
-/// no greater than [`crate::world::MAX_SPEED_FACTOR`]; `Step` advances a paused
-/// document by the requested number of steps, possibly across ticks.
+/// answered by one `CommandResult`. `Step` advances a paused document by the
+/// requested simulation time; the remaining time is kept in main-only pending
+/// state and can be discarded with `CancelStep`. Running documents advance a
+/// fixed number of core steps per loop tick, controlled by
+/// [`crate::world::SimState::steps_per_tick`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimCommand {
     /// Starts or resumes stepping.
     Run,
     /// Pauses stepping; the state keeps its values.
     Pause,
-    /// Advances exactly `steps` steps while paused.
+    /// Advances a paused document by the requested simulation time.
     Step {
-        /// Number of steps.
-        steps: u32,
+        /// Simulation seconds to advance; positive and finite.
+        seconds: f64,
     },
-    /// Sets the real-time speed factor used to derive the wall-clock step
-    /// budget.
-    SetSpeed {
-        /// Factor; must be positive and finite.
-        speed: f32,
-    },
-    /// Switches the integration scheme.
-    SetScheme {
-        /// New scheme.
-        scheme: SimScheme,
-    },
+    /// Discards any remaining paused-step time.
+    CancelStep,
     /// Sets the time of day at simulation time zero.
     SetStartTime {
         /// Seconds since midnight, in `[0, 86400)`.
@@ -214,8 +214,7 @@ impl Decode for WorkspaceCommand {
 }
 
 /// Variants are numbered in declaration order:
-/// `Run = 0`, `Pause = 1`, `Step = 2`, `SetSpeed = 3`, `SetScheme = 4`,
-/// `SetStartTime = 5`.
+/// `Run = 0`, `Pause = 1`, `Step = 2`, `CancelStep = 3`, `SetStartTime = 4`.
 impl Encode for SimCommand {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
