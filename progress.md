@@ -85,7 +85,7 @@
 | 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | done |
 | 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | done |
 | 12 | `main` 测试：`tests/smoke.rs` | done |
-| 13 | `main` 测试：`tests/terrain.rs` | pending |
+| 13 | `main` 测试：`tests/terrain.rs` | done |
 | 14 | `main` 测试：`tests/edit.rs` | pending |
 | 15 | `main` 测试：`tests/simulation.rs` | pending |
 | 16 | 收尾：全量测试、clippy 自查、文档同步 | pending |
@@ -1039,3 +1039,63 @@
   - `smoke.rs` 文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，
     属全局文档同步，留到阶段 16 处理（本轮按约束只替换用例体）。
   - `ServerDocumentPart::ids()` 的 dead_code warning 保持原状（阶段 11 已记录）。
+
+### 阶段 13：main 地形集成测试
+
+- **范围**：`ccineud-main/tests/terrain.rs` 的 9 个 `todo!()` 用例体（TER-1 … TER-9）。未改动
+  用例签名、名字、编号与 doc 注释，未改动 `tests/harness/{mod,host}.rs`、`smoke.rs`、`edit.rs`、
+  `simulation.rs` 与两个 crate 的产品代码。新增项仅为文件内私有辅助：`sent_messages`（同
+  `smoke.rs`：`FakeHost::sent_total` + `Splitter` + `ServerToClient::decode` 解出带顺序的出站流）、
+  `region`（用 `PalettedContainer::new` 造一个全同状态区域）、`late_terrain`（连一个迟到会话并从
+  其 `NewDocument` 取回 `Terrain`）与 `SAVE_PATH` 常量。
+- **覆盖**：
+  - TER-1 自建 `NewDocument` 命令以观察快照：`tile_size_m = 10`、唯一 `(0,0)` `16×16` 区域、
+    256 个 cell 全为 state 0、`(16,0)` 无地形；随后时钟迭代出首帧，断言 `NewDocument` 在
+    `sent_total` 中先于该文档的任何帧。
+  - TER-2 区域内 `(3,4)` 改 water（state 1）→ `Applied` + 恰好一条 `SetTiles` 回声（内容一致）；
+    `request_frame` + 时钟迭代得到一条该文档的 `Frame`。
+  - TER-3 `(100,100)` 越界编辑 → code 4、无 `WorldUpdate` 与任何 `DocumentDelta`；迟到会话的地形
+    与编辑前逐值相等（`Terrain: PartialEq`），该位置仍无地形。
+  - TER-4 先断言内建包 `state_count() == 2`，用 state id 2 编辑区域内 cell → code 5；迟到会话的
+    地形与编辑前相等，该 cell 仍为 state 0。
+  - TER-5 一批 `[合法 (4,4)→water, 区域外 (100,0)]` → code 4，合法 cell 也未写入（迟到会话地形
+    与编辑前相等且 `(4,4)` 仍为 grassland）。
+  - TER-6 `NewTerrainRegion`（`(16,0)` `8×8` 全 0）→ `Applied` + `NewTerrainRegion` 回声；迟到
+    会话可见两个区域且新区域 `(23,7)` 为 0；`RemoveTerrainRegion{(16,0)}` → `Applied` +
+    `TerrainRegionRemoved` 回声，迟到会话只剩预设区域、该 origin 无地形；再删一次 → code 4、无
+    更新、地形不变。
+  - TER-7 重叠区域（`(8,8)` `16×16`）→ code 6（Invariant）；含 state 9 的区域（`(32,0)` `4×4`）→
+    code 5（UnknownTile，状态校验先于几何校验）；两次都无更新，迟到会话地形与之前逐值相等。
+  - TER-8 会话 A 改水、加区域、建一个母线元素后，迟到会话 B 的 `NewDocument.terrain` 为改后地形
+    （两个区域、水中 cell、其余 0）；B 的 replay 含 `NewElement` 但不含
+    `SetTiles`/`NewTerrainRegion`/`TerrainRegionRemoved`。
+  - TER-9 会话 A 改一个 cell、加一个区域、`Run` 后跑 3 个时钟迭代（仿真时间前进 0.3 s，从最后
+    一条 `Sim` 镜像取存档时间），保存到 `save.ccineud`（`Saved{ok, path}`）；用
+    `FakeHost::file` 取字节，在全新的 `BuiltinProvider`/`Harness` 上 `insert_file` 后 `open`：
+    重开文档的 `tile_size_m`、两个区域（含新增区域的几何与全 0 cell）、被改 cell 与未改 cell 全部
+    一致，`sim.time` 等于存档值、`status == Paused`。
+- **发现的产品问题与修复**：无。地形生成、`SetTiles`/增删区域的校验与回声、迟到快照与存档往返
+  都与 doc 一致，未改动产品代码。
+- **偏离 doc/提示的地方**：
+  - 提示把「区域外编辑 / 未知 state / 含非法项的整批」描述为 `Rejected` 回复，实际（且按产品
+    设计）一次编辑请求列表的任何失败都走 `CommandResult::PartiallyApplied`，
+    `failed_request` 为失败请求下标（这些用例恒为 0）：`apply_requests` 对「计划失败」与「应用
+    失败」都记 `partial`，`ServerWorkspace::tick` 只在命令级错误（`Vacant`/`BadParameter` 等）
+    才回 `Rejected`；`document.rs` 的 tick 文档也明确「failed edit list → `PartiallyApplied`」。
+    `Rejected` 语义（「未改变 workspace」）与 doc 注释一致，故不改产品，用例改用
+    `partially_applied(..)` 断言 code 与 `failed_request`，并额外断言无任何 `DocumentDelta`。
+  - TER-1 不能用 `Harness::new_document`：该辅助会把 `NewDocument` 随其 `take` 丢掉，无法观察
+    快照与顺序，故按 SMK-4/SMK-7 的写法自行 `deliver` 一次 `WorkspaceCommand::NewDocument` 再
+    `idle_tick` + `take`。
+  - 「区域内 cell 未变」用迟到会话的 `NewDocument.terrain` 验证（提示允许的两种方式之一）；TER-3/
+    TER-4/TER-5/TER-7 对编辑前后各取一次快照并整体比较 `Terrain`，比逐 cell 断言更强。
+  - TER-8 额外建了一个母线元素，使 replay 非空，从而「replay 只有对象更新、不重复地形编辑」的
+    断言不落空。
+- **验证**：
+  - `cargo test -p ccineud-main --test terrain`：9 passed、0 failed。
+  - `cargo test -p ccineud-main --test smoke`：11 passed、0 failed（无回归）。
+  - `cargo fmt -p ccineud-main -- --check`：通过（本轮只格式化了 `tests/terrain.rs`）。
+- **遗留**：
+  - `tests/{edit,simulation}.rs` 的 25 个用例体仍是 `todo!()`，留待阶段 14–15。
+  - `terrain.rs` 文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，
+    属全局文档同步，留到阶段 16。
