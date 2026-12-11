@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
-use ccineud_util::palette::PalettedContainer;
+use ccineud_util::palette::{PalettedContainer, MAX_PALETTE_SIZE};
 
 use crate::math::Vec2;
 use crate::registry::tile::TileStateId;
@@ -50,8 +50,17 @@ impl TerrainRegion {
     /// Index of `pos` inside [`TerrainRegion::tiles`], or `None` when `pos` is
     /// outside the region.
     pub fn index_of(&self, pos: TilePos) -> Option<u32> {
-        let _ = pos;
-        todo!("compute the x-major index of a position inside this region")
+        let local_x = i64::from(pos.x) - i64::from(self.origin.x);
+        let local_y = i64::from(pos.y) - i64::from(self.origin.y);
+        if local_x < 0
+            || local_y < 0
+            || local_x >= i64::from(self.size.x)
+            || local_y >= i64::from(self.size.y)
+        {
+            return None;
+        }
+        let index = local_x as u64 * u64::from(self.size.y) + local_y as u64;
+        u32::try_from(index).ok()
     }
 }
 
@@ -90,8 +99,29 @@ impl Terrain {
     /// does not match the size, and a region overlapping an existing one. Tile
     /// state validity is checked by `World`, which owns the tile registry.
     pub fn add_region(&mut self, region: TerrainRegion) -> Result<(), TerrainError> {
-        let _ = region;
-        todo!("validate the region geometry and insert it by origin")
+        if region.size.x == 0 || region.size.y == 0 {
+            return Err(TerrainError::Invariant("region size must be positive"));
+        }
+        let cells = u64::from(region.size.x) * u64::from(region.size.y);
+        if cells != u64::from(region.tiles.len()) {
+            return Err(TerrainError::Invariant(
+                "region cell count does not match its size",
+            ));
+        }
+        if self.regions.contains_key(&region.origin) {
+            return Err(TerrainError::Invariant("region origin already exists"));
+        }
+        if self
+            .regions
+            .values()
+            .any(|existing| regions_overlap(existing, &region))
+        {
+            return Err(TerrainError::Invariant(
+                "region overlaps an existing region",
+            ));
+        }
+        self.regions.insert(region.origin, region);
+        Ok(())
     }
 
     /// Removes the region with the given origin.
@@ -105,30 +135,79 @@ impl Terrain {
     /// map backwards from `pos`; every containing region has an origin at or
     /// before `pos` in map order.
     pub fn region_at(&self, pos: TilePos) -> Option<&TerrainRegion> {
-        let _ = pos;
-        todo!("scan backwards from pos for a region that contains it")
+        self.regions
+            .range(..=pos)
+            .rev()
+            .find(|(_, region)| region.index_of(pos).is_some())
+            .map(|(_, region)| region)
     }
 
     /// State of one tile, or `None` when the position has no terrain.
     pub fn state_at(&self, pos: TilePos) -> Option<TileStateId> {
-        let _ = pos;
-        todo!("resolve the region and read its cell")
+        let region = self.region_at(pos)?;
+        let index = region.index_of(pos)?;
+        Some(region.tiles.get(index))
     }
 
     /// Overwrites one tile inside an existing region.
     ///
     /// Rejects a position outside every region; it never creates a region.
     pub fn set_state(&mut self, pos: TilePos, state: TileStateId) -> Result<(), TerrainError> {
-        let _ = (pos, state);
-        todo!("find the region and write the cell")
+        let origin = self
+            .region_at(pos)
+            .map(|region| region.origin)
+            .ok_or(TerrainError::NoTerrain)?;
+        let region = self
+            .regions
+            .get_mut(&origin)
+            .ok_or(TerrainError::NoTerrain)?;
+        let index = region.index_of(pos).ok_or(TerrainError::NoTerrain)?;
+        region.tiles.set(index, state);
+        Ok(())
     }
 
     /// Checks the geometric invariants of this terrain.
     ///
     /// Tile state validity is checked by `World`, which owns the tile registry.
     pub fn check_invariants(&self) -> Result<(), TerrainError> {
-        let _ = self;
-        todo!("check the tile size, keys, sizes and overlaps")
+        if !(self.tile_size_m.is_finite() && self.tile_size_m > 0.0) {
+            return Err(TerrainError::Invariant(
+                "tile size must be positive and finite",
+            ));
+        }
+        // Regions are visited in key order, so origins are non-decreasing in
+        // x. Keeping only the regions whose x range still reaches the current
+        // origin leaves every possible overlap partner active.
+        let mut active: Vec<&TerrainRegion> = Vec::new();
+        for (key, region) in &self.regions {
+            if *key != region.origin {
+                return Err(TerrainError::Invariant(
+                    "region key does not match its origin",
+                ));
+            }
+            if region.size.x == 0 || region.size.y == 0 {
+                return Err(TerrainError::Invariant("region size must be positive"));
+            }
+            let cells = u64::from(region.size.x) * u64::from(region.size.y);
+            if cells != u64::from(region.tiles.len()) {
+                return Err(TerrainError::Invariant(
+                    "region cell count does not match its size",
+                ));
+            }
+            let min_x = i64::from(region.origin.x);
+            active.retain(|other| i64::from(other.origin.x) + i64::from(other.size.x) > min_x);
+            let min_y = i64::from(region.origin.y);
+            let max_y = min_y + i64::from(region.size.y);
+            for other in &active {
+                let other_min_y = i64::from(other.origin.y);
+                let other_max_y = other_min_y + i64::from(other.size.y);
+                if other_min_y < max_y && min_y < other_max_y {
+                    return Err(TerrainError::Invariant("regions overlap"));
+                }
+            }
+            active.push(region);
+        }
+        Ok(())
     }
 
     /// Encodes the terrain.
@@ -139,8 +218,13 @@ impl Terrain {
     /// behavior pack before the terrain, and tile state validity is a world
     /// check.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = sink;
-        todo!("write the tile size and the regions in key order")
+        self.tile_size_m.encode(sink)?;
+        let count = u32::try_from(self.regions.len()).map_err(|_| CodecError::Unsupported)?;
+        count.encode(sink)?;
+        for region in self.regions.values() {
+            region.encode(sink)?;
+        }
+        Ok(())
     }
 
     /// Decodes terrain written by [`Terrain::save`].
@@ -148,8 +232,19 @@ impl Terrain {
     /// This checks geometry only; the caller validates every state against its
     /// tile registry.
     pub fn load<R: Read + ?Sized>(source: &mut R) -> Result<Terrain, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the tile size and the regions")
+        let tile_size_m = f32::decode(source)?;
+        if !(tile_size_m.is_finite() && tile_size_m > 0.0) {
+            return Err(CodecError::Malformed);
+        }
+        let mut terrain = Terrain::new(tile_size_m);
+        let count = u32::decode(source)?;
+        for _ in 0..count {
+            let region = TerrainRegion::decode(source)?;
+            terrain
+                .add_region(region)
+                .map_err(|_| CodecError::Malformed)?;
+        }
+        Ok(terrain)
     }
 }
 
@@ -221,16 +316,147 @@ impl Decode for TileEdit {
 /// bytes.
 impl Encode for TerrainRegion {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the region origin, size and compacted cells")
+        let mut tiles = self.tiles.clone();
+        tiles.compact();
+        self.origin.encode(sink)?;
+        self.size.encode(sink)?;
+        encode_tiles(&tiles, sink)
     }
 }
 
 impl Decode for TerrainRegion {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the region origin, size and cells, checking the cell count")
+        let origin = TilePos::decode(source)?;
+        let size = Vec2::<u32>::decode(source)?;
+        let cells = u64::from(size.x) * u64::from(size.y);
+        let len = u32::try_from(cells).map_err(|_| CodecError::Malformed)?;
+        let tiles = decode_tiles(source, len)?;
+        if tiles.len() != len {
+            return Err(CodecError::Malformed);
+        }
+        Ok(TerrainRegion {
+            origin,
+            size,
+            tiles,
+        })
     }
+}
+
+/// Whether two region rectangles share at least one cell; touching edges do not
+/// overlap.
+fn regions_overlap(left: &TerrainRegion, right: &TerrainRegion) -> bool {
+    let left_min_x = i64::from(left.origin.x);
+    let left_max_x = left_min_x + i64::from(left.size.x);
+    let left_min_y = i64::from(left.origin.y);
+    let left_max_y = left_min_y + i64::from(left.size.y);
+    let right_min_x = i64::from(right.origin.x);
+    let right_max_x = right_min_x + i64::from(right.size.x);
+    let right_min_y = i64::from(right.origin.y);
+    let right_max_y = right_min_y + i64::from(right.size.y);
+    left_min_x < right_max_x
+        && right_min_x < left_max_x
+        && left_min_y < right_max_y
+        && right_min_y < left_max_y
+}
+
+/// Number of 64-bit words a packed array of `len` items at width `bits` needs.
+fn packed_word_count(len: u32, bits: u8) -> usize {
+    if bits == 0 || len == 0 {
+        return 0;
+    }
+    (u64::from(len) * u64::from(bits)).div_ceil(64) as usize
+}
+
+/// Reads one item from a packed word stream, low bits first.
+///
+/// The caller guarantees `bits <= 32` and that the stream covers `len` items.
+fn packed_value(words: &[u64], bits: u8, index: u32) -> u32 {
+    if bits == 0 {
+        return 0;
+    }
+    let bit = u64::from(index) * u64::from(bits);
+    let word = (bit / 64) as usize;
+    let shift = (bit % 64) as u32;
+    let mask = if bits == 32 {
+        u64::from(u32::MAX)
+    } else {
+        (1u64 << bits) - 1
+    };
+    let low = words[word] >> shift;
+    let value = if shift + u32::from(bits) <= 64 {
+        low & mask
+    } else {
+        (low | (words[word + 1] << (64 - shift))) & mask
+    };
+    value as u32
+}
+
+/// Writes a palette container in its compacted form: the palette, the packed
+/// cell width and the packed words.
+fn encode_tiles<W: Write + ?Sized>(
+    tiles: &PalettedContainer<TileStateId>,
+    sink: &mut W,
+) -> Result<(), CodecError<W::Err>> {
+    let palette = tiles.palette().values();
+    let palette_len = u32::try_from(palette.len()).map_err(|_| CodecError::Unsupported)?;
+    palette_len.encode(sink)?;
+    for value in palette {
+        value.encode(sink)?;
+    }
+    tiles.bits().encode(sink)?;
+    let words = tiles.data().words();
+    let word_count = u32::try_from(words.len()).map_err(|_| CodecError::Unsupported)?;
+    word_count.encode(sink)?;
+    for word in words {
+        word.encode(sink)?;
+    }
+    Ok(())
+}
+
+/// Reads a palette container written by [`encode_tiles`] for `len` cells.
+fn decode_tiles<R: Read + ?Sized>(
+    source: &mut R,
+    len: u32,
+) -> Result<PalettedContainer<TileStateId>, CodecError<R::Err>> {
+    let palette_len = u32::decode(source)? as usize;
+    if palette_len > MAX_PALETTE_SIZE {
+        return Err(CodecError::Malformed);
+    }
+    let mut palette = Vec::with_capacity(palette_len);
+    for _ in 0..palette_len {
+        palette.push(u32::decode(source)?);
+    }
+    let bits = u8::decode(source)?;
+    if bits > 32 || (!palette.is_empty() && bits > 8) {
+        return Err(CodecError::Malformed);
+    }
+    let word_count = u32::decode(source)? as usize;
+    if word_count != packed_word_count(len, bits) {
+        return Err(CodecError::Malformed);
+    }
+    let mut words = Vec::with_capacity(word_count);
+    for _ in 0..word_count {
+        words.push(u64::decode(source)?);
+    }
+
+    if palette.is_empty() {
+        let mut tiles = PalettedContainer::<TileStateId>::from_fn(len, |index| {
+            TileStateId::new(packed_value(&words, bits, index))
+        });
+        tiles.compact();
+        return Ok(tiles);
+    }
+
+    for index in 0..len {
+        if packed_value(&words, bits, index) as usize >= palette.len() {
+            return Err(CodecError::Malformed);
+        }
+    }
+    let mut tiles = PalettedContainer::<TileStateId>::from_fn(len, |index| {
+        TileStateId::new(palette[packed_value(&words, bits, index) as usize])
+    });
+    tiles.compact();
+    Ok(tiles)
 }
 
 /// Delegate of [`Terrain::save`], so a whole world or a `NewDocument` message can

@@ -76,7 +76,7 @@
 | 2 | `common`: `registry/{param,output,tag,line,model,symbol}.rs` 编解码 | done |
 | 3 | `common`: `registry/{element,tile,mod}.rs` | done |
 | 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | done |
-| 5 | `common`: `world/{terrain,geometry}.rs` | pending |
+| 5 | `common`: `world/{terrain,geometry}.rs` | done |
 | 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | pending |
 | 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | pending |
 | 8 | `main`: `world.rs`（`WorldCircuit` 与 core 网表装配） | pending |
@@ -131,11 +131,14 @@
 
 ### 阶段 6（世界结构编辑）
 
-- `connect`：都未连接 → 新建网；一个已连接 → 扩展该网；都连接且不同 → 终端更多的网胜出，
-  数量相同取槽位更小（更老）的网；同网幂等。
+- `connect`：都未连接 → 新建网；一个已连接 → 扩展该网；都连接且不同 → 槽位更小（更老）的网存活，
+  另一个并入并记入 `ConnectChange::removed`，结果与参数顺序无关（doc 的「更小的网并入更老的网」
+  按「存活者恒为更老的网」实现：新建的网既更小也更年轻）；同网幂等且 `moved` 为空。
 - `attach_terminal` 幂等：先 detach 再 append；`disconnect` 后空网立即删除。
-- `add_element` 的节点合并：同端口组的内部网共用一个 `ElementNodeId`，未被端口暴露的内部网各占
-  一个节点，节点号按内部网声明顺序分配；`node_count` 为最终节点数。
+- `add_element` 的节点合并：把「内部网」按端口组做并查集合并（同一端口组内的内部网共用一个
+  `ElementNodeId`，被多个端口组共享的内部网让这些组共用同一节点），每个连通分量得到一个节点号
+  （按分量中最小的内部网索引升序编号）；未被任何端口组暴露的内部网各占一个私有节点；
+  `node_count` 为分量总数。
 - 元素参数默认值取定义参数的 default；`set_*_param_at` 校验索引与 `ValueType`。
 - `add_line` 规范化 `from <= to`，若传入顺序相反则同时反转 waypoint 列表。
 - `derive_line_schematic` 用元素 `schematic.pos` 连折线，至少两点。
@@ -419,3 +422,65 @@
     出站错误变体，实际只有 `to_bytes` 的 `Unsupported` 能触发（比如长度超出 `u32`）。
   - `Str` 仍只解码成 `Dynamic`（阶段 2 已记录），因此往返断言用字节而不是结构相等；
     `ServerToClient`、`ClientToServer` 没有 `PartialEq`，同样按字节断言。
+
+### 阶段 5：common 地形与几何
+
+- **范围**：`ccineud-common/src/world/terrain.rs` 的全部 10 处 `todo!()`、`geometry.rs` 的全部
+  6 处 `todo!()`；同时去掉 `proto/mod.rs` 的 `wire_tests` 中 3 个 `#[ignore = "pending the world
+  terrain codec"]`（`new_document_round_trips`、`terrain_region_updates_round_trip` 的两条
+  往返断言）。未改动既有签名、字段、枚举变体与 doc 注释；新增项都是文件内私有辅助
+  （重叠判定、紧凑容器编解码、packed word 读取、元素模型解析与变换）。
+  期间用临时单测验证索引、区域插入/查找、非相邻重叠、编解码往返与损坏拒绝，验证后删除，
+  未留在提交中。
+- **决定**：
+  - `index_of` 用局部坐标 `(pos - origin)` 判越界（含负），索引 `local_x * size.y + local_y`；
+    中间量用 `i64`/`u64`，避免 `i32` 差值溢出与乘积溢出，超出 `u32` 的索引按越界返回 `None`。
+  - `add_region` 依次拒绝非正尺寸、`size.x * size.y` 与容器长度不符、重复 origin、与既有
+    区域重叠；重叠用轴对齐矩形严格相交判定，边界相接合法。几何错误一律
+    `TerrainError::Invariant(&'static str)`。
+  - `region_at` 用 `regions.range(..=pos).rev()` 从 `pos` 往回扫，返回第一个包含 `pos` 的区域
+    （区域不重叠，所以至多一个）；`state_at`/`set_state` 复用同一语义，`set_state` 先取区域
+    origin 再 `get_mut`，找不到返回 `NoTerrain`。
+  - `check_invariants` 校验 `tile_size_m` 正且有限、键等于 `origin`、尺寸正、容器长度匹配；
+    重叠检查没有只比相邻键（`Vec2` 的字典序下相邻不相交不能推出全局不相交），改为按 key
+    顺序的 x 扫描线：只保留 `max_x` 仍越过当前 `origin.x` 的区域，再与当前区域比 y 区间，
+    非相邻重叠同样会被拒绝。
+  - 地形编解码布局：`tile_size_m` 的 `f32` 位模式 → `u32` 区域数 → 每个区域按 key 序写
+    `i32` origin、`u32` size，再写紧凑容器：`u32` 调色板长度 + 调色板 `u32` 值 +
+    `u8` 每格位宽 + `u32` word 数 + `u64` word。编码前克隆容器并 `compact()`，保证相同
+    单元格产生相同字节；解码校验调色板不超过 256 项、位宽不超过 32（局部调色板不超过 8）、
+    word 数恰好由格数/位宽推出、局部调色板索引都在范围内，重建容器后再 `compact()`。
+    `TerrainRegion::decode` 用 `u64` 算 `size.x * size.y`，超出 `u32` 或容器长度不符即
+    `Malformed`；`Terrain::load` 还要求 `tile_size_m` 正且有限，并把每个区域走 `add_region`
+    以拒绝重复/重叠/非法几何（失败映射为 `Malformed`）。
+  - 几何锚点：元素定义 → `behavior_pack().element_def.key_of(proto)` → `resources.model` 的
+    稳定键。模型点按「缩放 → 绕 `+z` yaw 旋转 → 平移」变换；法线与方向只旋转、不缩放，并
+    `normalize_or_zero()` 以维持 `PortAnchor` 的单位向量约定（零向量保持零）。外部端口索引用
+    `model.external_port`，waypoint 用 `model.waypoint_ports` 并按 `WaypointSide` 取输入/输出；
+    端口/waypoint 索引先对照元素定义范围，越界或模型缺失返回 `None`，不 panic。
+  - `line_route`：首端点 → 每个 waypoint 的 In/Out 锚点 → 末端点，无 waypoint 时即两段点；
+    任一端点/waypoint 解析失败返回 `None`。
+  - `line_length_m`：只读 `world.data` 与传入的 `BehaviorPack`。先校验两端元素存在、端口索引在
+    定义范围内、两端属于不同元素、每个 waypoint 索引小于 `waypoint_count`；折线取每个元素
+    `Transform::pos` 的地面投影（`z = 0`），按 3D 欧氏距离累加；退化路线自然得 `0.0`，解析
+    失败返回 `None`。按 doc 的「ground projection」实现，因此首版长度不含高程差；
+    阶段设计约定里的「`y` 取 0」按笔误处理（地面投影置 `z`）。
+  - 瓦片↔世界：格心 `world = tile * tile_size + tile_size / 2`；反向 `floor(pos / tile_size)`，
+    负数由 `f32::floor` 向负无穷取整。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅既有 warning）。
+  - `cargo test -p ccineud-common --features content`：26 通过、1 失败、0 ignored；唯一失败仍是
+    已知的 `world::tests::a_new_world_is_paused_at_zero_and_owns_its_behavior_pack`
+    （`world/mod.rs` 测试体 `todo!()`，属阶段 6/7）。
+  - 阶段 4 遗留的 3 个 ignored 用例全部解除并生效：`new_document_round_trips` 现在真的走
+    `BehaviorPack` + `Terrain` 组合，两个 `TerrainRegion` 往返用例走新容器编解码，均通过。
+  - `cargo test -p ccineud-core` 全绿（165 + 3 + 23 + 10 + 6 通过，其余为既有 ignored）。
+  - 两个改动文件已按 `rustfmt`（edition 2021）格式化，`--check` 无差异。
+- **遗留**：
+  - `element_port_anchor` / `element_waypoint_anchor` / `line_route` 依赖客户端
+    `ResourcePack` 且 `World` 结构编辑尚未实现，本阶段没有测试覆盖；实现只做 `Option`
+    解析、不 panic，等阶段 6/7 与 render 绑定测试再覆盖。
+  - 地形解码按 `size` 一次性建容器，非可信输入若声明极大区域会按声明规模分配；当前存档与
+    协议都按内容哈希/同源约束使用，暂未额外加尺寸上限（doc 未定义上限）。
+  - `line_length_m` 的高程处理按 doc 取地面投影；若后续行为包加入锚点偏移或要求含高程，
+    需要与文档一起改。

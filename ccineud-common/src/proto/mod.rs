@@ -905,11 +905,9 @@ mod wire_tests {
         ));
     }
 
-    /// `NewDocument` embeds a [`Terrain`], whose codec is still a `todo!()`, so
-    /// this case stays disabled until the world codecs land (phases 5-7).
+    /// `NewDocument` embeds the document's behavior pack and its finite terrain.
     #[cfg(feature = "content")]
     #[test]
-    #[ignore = "pending the world terrain codec"]
     fn new_document_round_trips() {
         use crate::content::{BuiltinContent, ContentSource};
         use crate::world::terrain::Terrain;
@@ -927,10 +925,8 @@ mod wire_tests {
         check_round_trip(&message);
     }
 
-    /// [`TerrainRegion`]s travel in world updates but their codec is still a
-    /// `todo!()`; the case is disabled together with `NewDocument`.
+    /// [`TerrainRegion`]s travel in world updates and in region requests.
     #[test]
-    #[ignore = "pending the world terrain codec"]
     fn terrain_region_updates_round_trip() {
         use ccineud_util::palette::PalettedContainer;
 
