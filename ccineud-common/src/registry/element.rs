@@ -235,13 +235,18 @@ pub enum ElementPrimitive {
         r: Function,
     },
     /// Independent source.
+    ///
+    /// A core independent source carries a value on the DC channel only: a
+    /// constant AC envelope would describe a source locked to the reference
+    /// frequency, which is a gauge choice rather than a physical excitation.
+    /// AC excitation comes from the interface elements (generators and
+    /// converters) and from AC initial values; time-varying excitation is an
+    /// upper-layer edit at a step boundary.
     Source {
         /// Voltage or current.
         form: SourceForm,
-        /// DC-channel waveform expression, if any.
+        /// DC-channel value expression; absent means a zero right-hand side.
         dc: Option<Function>,
-        /// AC-channel waveform expression, if any.
-        ac: Option<Function>,
         /// Positive internal port.
         in_port: InternalNet,
         /// Return internal port.

@@ -3,11 +3,12 @@ use std::collections::BTreeMap;
 use ccineud_common::proto::s2c::DiagnosticWire;
 use ccineud_common::proto::DocumentIds;
 use ccineud_common::world::{Element, ElementPortRef, Line, Net, World};
-use ccineud_core::config::Config;
+use ccineud_core::config::{Config, ConfigError};
 use ccineud_core::diag::Diagnostics;
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
+use ccineud_core::run::RunError;
 use ccineud_core::scheme::Scheme;
-use ccineud_core::world::{Circuit, EditReport, RestoreError, StateInfo};
+use ccineud_core::world::{Circuit, CompileError, DirtyLevel, EditReport, RestoreError, StateInfo};
 use ccineud_util::id::Id;
 use ccineud_util::io::{Error as CodecError, Read, Write};
 
@@ -116,7 +117,10 @@ pub enum OutputTarget {
 pub enum CircuitLoadError<E> {
     /// The configuration or state bytes could not be decoded.
     Codec(CodecError<E>),
-    /// The rebuilt circuit was rejected by the core.
+    /// The decoded configuration fails [`Config::validate`].
+    Config(ConfigError),
+    /// The rebuilt circuit was rejected by the core: the netlist, the
+    /// initial-value plan or the saved state does not match.
     Core(RestoreError),
 }
 
@@ -124,11 +128,102 @@ impl<E: core::fmt::Debug> core::fmt::Display for CircuitLoadError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             CircuitLoadError::Codec(error) => write!(f, "core state is malformed: {error:?}"),
+            CircuitLoadError::Config(error) => {
+                write!(f, "core configuration is invalid: {error}")
+            }
             CircuitLoadError::Core(error) => {
-                write!(f, "core state does not match the rebuilt netlist ({error})")
+                write!(f, "the core rejected the rebuilt circuit ({error})")
             }
         }
     }
+}
+
+/// Failure to build a [`WorldCircuit`] from the shared world.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CircuitBuildError {
+    /// The world's content could not be assembled into the core netlist.
+    Content(Diagnostics),
+    /// The configuration fails [`Config::validate`].
+    Config(ConfigError),
+    /// The core rejected the committed netlist or the initial-value plan.
+    Compile(CompileError),
+}
+
+impl core::fmt::Display for CircuitBuildError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CircuitBuildError::Content(diagnostics) => write!(
+                f,
+                "the world content cannot be assembled into a circuit ({} diagnostic(s))",
+                diagnostics.len()
+            ),
+            CircuitBuildError::Config(error) => {
+                write!(f, "invalid simulation configuration: {error}")
+            }
+            CircuitBuildError::Compile(error) => error.fmt(f),
+        }
+    }
+}
+
+/// Failure of one adaptive [`WorldCircuit::advance`].
+///
+/// `Ok` from `advance` means exactly the requested `dt` was advanced. On
+/// failure the circuit is already committed at the state reached after
+/// `advanced` seconds, so the caller must add that time to its own clock
+/// before faulting the document.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdvanceError {
+    /// A step failed with an error that retrying cannot fix.
+    Failed {
+        /// Simulation time accepted by the sub-steps before the failure.
+        advanced: f64,
+        /// Core error of the failed attempt.
+        error: RunError,
+    },
+    /// The retry budget was exhausted for one segment.
+    Exhausted {
+        /// Simulation time accepted by the sub-steps before the failure.
+        advanced: f64,
+        /// Retries spent beyond the first attempt of each segment; equals
+        /// [`StepControl::max_dt_attempts`].
+        retries: u32,
+        /// Last core error, always [`RunError::NotConverged`].
+        error: RunError,
+    },
+}
+
+impl core::fmt::Display for AdvanceError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            AdvanceError::Failed { advanced, error } => {
+                write!(f, "the step failed after {advanced} s ({error})")
+            }
+            AdvanceError::Exhausted {
+                advanced,
+                retries,
+                error,
+            } => write!(
+                f,
+                "the step failed after {retries} retr{} and {advanced} s ({error})",
+                if *retries == 1 { "y" } else { "ies" }
+            ),
+        }
+    }
+}
+
+/// Step-control knobs copied from the game-level
+/// [`Settings`](crate::settings::Settings).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct StepControl {
+    /// Retries allowed after a non-converged attempt (the `target/2`,
+    /// `target/3`, … sequence) in one [`WorldCircuit::advance`] call; `0`
+    /// disables retries.
+    pub max_dt_attempts: u32,
+    /// Length of the implicit-Euler window armed by a numeric or structural
+    /// commit, in simulation seconds.
+    ///
+    /// A non-finite or non-positive value disables the window.
+    pub transient_window_s: f64,
 }
 
 /// One document's compiled circuit and the bindings that map it back to the
@@ -160,27 +255,48 @@ pub struct WorldCircuit {
     /// world has no grounding point, and core chooses every island's reference
     /// itself.
     earth: Option<Id<CoreNode>>,
+    /// Step-control policy copied from the game-level settings.
+    step: StepControl,
+    /// Integration scheme of the next accepted step.
+    scheme: Scheme,
+    /// Remaining implicit-Euler window in simulation seconds; `0` means the
+    /// window is closed and `scheme` is `Trapezoidal`.
+    scheme_window_left: f64,
+    /// Whether the initial build has completed. The first commit composes the
+    /// circuit instead of switching it, so it never arms the window.
+    primed: bool,
 }
 
 impl WorldCircuit {
     /// Builds the circuit and the bindings of a whole world.
     ///
-    /// `config` is the owning document's simulation configuration. The build
-    /// reuses the incremental assembly methods instead of a second netlist
-    /// builder: `Circuit::new(config)` followed by `new_net` for every world
-    /// net, `new_element` for every element (with its grounding resistors),
-    /// `new_line` for every line (with its shunt branches and grounding
-    /// resistors), and one `commit`. The order is fixed because element
-    /// assembly attaches primitives to net nodes and line assembly to port
-    /// nodes; the shared earth node is created by the first grounding branch and
-    /// marked as the preferred reference.
+    /// `config` is the owning document's simulation configuration and `step` is
+    /// the step-control policy copied from the game-level settings. The build
+    /// validates `config` first, then reuses the incremental assembly methods
+    /// instead of a second netlist builder: `Circuit::new(config)` followed by
+    /// `new_net` for every world net, `new_element` for every element (with its
+    /// grounding resistors), `new_line` for every line (with its shunt branches
+    /// and grounding resistors), and one `commit`. The order is fixed because
+    /// element assembly attaches primitives to net nodes and line assembly to
+    /// port nodes; the shared earth node is created by the first grounding
+    /// branch and marked as the preferred reference.
+    ///
+    /// Errors: an invalid configuration is [`CircuitBuildError::Config`] and is
+    /// rejected before a `Circuit` exists; assembly failures are
+    /// [`CircuitBuildError::Content`]; a failed final commit is
+    /// [`CircuitBuildError::Compile`]. The initial commit never arms the
+    /// implicit-Euler window: it composes the circuit rather than switching it.
     ///
     /// A new document's `Config::init` is empty and the behavior pack cannot
     /// declare initial values yet, so the state is `Circuit::new`'s default; no
     /// init plan is replayed here.
-    pub fn new(world: &World, config: Config) -> Result<WorldCircuit, Diagnostics> {
-        let _ = (world, config);
-        todo!("build the circuit with the update methods and commit it")
+    pub fn new(
+        world: &World,
+        config: Config,
+        step: StepControl,
+    ) -> Result<WorldCircuit, CircuitBuildError> {
+        let _ = (world, config, step);
+        todo!("build the circuit with the update methods, commit it and install the step control")
     }
 
     /// Returns the core's current run state.
@@ -195,12 +311,14 @@ impl WorldCircuit {
 
     /// Returns the core's current structural diagnostics.
     ///
-    /// Used by the document tick after paused edits and for the first frame.
-    /// The core produces no run-time warnings; a failed advance is reported as
-    /// an error instead.
+    /// Runs `Circuit::check_with` with the circuit's initial-value channel
+    /// flags, so the block-skip decision is the one the lived circuit uses. The
+    /// check only reads the netlist and therefore also works while edits are
+    /// pending. The core produces no run-time warnings; a failed advance is
+    /// reported as an [`AdvanceError`] instead.
     pub fn diagnostics(&self) -> Diagnostics {
         let _ = self;
-        todo!("check the current netlist and return its diagnostics")
+        todo!("run the structural check with the circuit's init channels")
     }
 
     /// Encodes the core configuration and run state.
@@ -216,19 +334,27 @@ impl WorldCircuit {
     /// Decodes the core configuration and run state and rebuilds the circuit.
     ///
     /// This is the open path used by the document storage: it reads exactly what
-    /// [`WorldCircuit::save`] wrote, rebuilds the netlist and bindings from
+    /// [`WorldCircuit::save`] wrote, validates the decoded configuration
+    /// (`CircuitLoadError::Config`), rebuilds the netlist and bindings from
     /// `world` with the same update methods as [`WorldCircuit::new`] (same order,
     /// one `commit`), then clones the netlist and passes it to
-    /// [`Circuit::from_netlist_and_state`] so the simulation resumes at the saved
-    /// time. Handles do not move, so the bindings and the earth node stay valid.
-    /// A codec failure or a state whose layout does not match the rebuilt
-    /// netlist is rejected; the caller never receives a half-built circuit.
+    /// [`Circuit::from_netlist_and_state`] so the run state is installed as-is.
+    /// The core carries no absolute time: `sim.time` is main-owned and comes
+    /// from the saved shared document part, not from the circuit. Handles do not
+    /// move, so the bindings and the earth node stay valid.
+    ///
+    /// A codec failure, an invalid configuration or a rebuilt circuit the core
+    /// rejects ([`RestoreError`]) is returned; the caller never receives a
+    /// half-built circuit. The [`StepControl`] is taken from the current
+    /// game-level settings and is not part of the save; the restored circuit
+    /// starts in the trapezoidal scheme with the window closed.
     pub fn load<R: Read + ?Sized>(
         world: &World,
         source: &mut R,
+        step: StepControl,
     ) -> Result<WorldCircuit, CircuitLoadError<R::Err>> {
-        let _ = (world, source);
-        todo!("decode the configuration and state, rebuild the netlist and install the state")
+        let _ = (world, source, step);
+        todo!("decode and validate the configuration, rebuild the netlist and install the state")
     }
 
     /// Adds the core counterpart of a newly added world element.
@@ -400,22 +526,119 @@ impl WorldCircuit {
     /// A successful batch of updates is applied with one commit at its end, never
     /// one per step. The document path may also commit an already applied prefix
     /// before reporting a later step's failure; that is the non-transactional
-    /// edit contract. On success the circuit is usable again for stepping and
-    /// output reads; on failure the netlist and bindings stay in step with the
-    /// world and the caller faults the document.
-    pub fn commit(&mut self) -> Result<EditReport, Diagnostics> {
-        let _ = self;
-        todo!("finish the pending core edits")
+    /// edit contract.
+    ///
+    /// On success the circuit is usable again for stepping and output reads. A
+    /// numeric or structural level arms the implicit-Euler window for
+    /// [`StepControl::transient_window_s`] simulation seconds, so a switching
+    /// operation does not ring under the trapezoidal rule; a later commit inside
+    /// the window restarts it. The first commit after construction composes the
+    /// circuit and never arms the window.
+    ///
+    /// On failure the core keeps the pending-edit gate closed: `layout`,
+    /// `output_columns` and `advance` keep rejecting calls until a later
+    /// successful commit or a reload, while the netlist stays in step with the
+    /// world. The caller faults the document.
+    pub fn commit(&mut self) -> Result<EditReport, CompileError> {
+        let report = self.circuit.finish_edits()?;
+        if self.primed
+            && report.level >= DirtyLevel::Numeric
+            && self.step.transient_window_s.is_finite()
+            && self.step.transient_window_s > 0.0
+        {
+            self.scheme = Scheme::ImplicitEuler;
+            self.scheme_window_left = self.step.transient_window_s;
+        }
+        self.primed = true;
+        Ok(report)
     }
 
-    /// Advances the circuit by exactly one step of `dt`.
+    /// Advances the circuit by `dt` simulation seconds.
     ///
-    /// The core makes a single attempt: on failure the committed state is
-    /// untouched and the error is returned. Time is main-owned: the caller adds
-    /// `dt` to `shared.world.sim` after a successful step.
-    pub fn advance(&mut self, dt: f64, scheme: Scheme) -> Result<(), Diagnostics> {
-        let _ = (self, dt, scheme);
-        todo!("advance the circuit by one step")
+    /// Framework note: this function is implemented here, since it's too specific. Delete this line when implementing the framework
+    ///
+    /// One call covers exactly `dt` on success: it first attempts the whole
+    /// remaining target (clamped to the active implicit-Euler window), and on
+    /// every [`RunError::NotConverged`] retries `target/2`, `target/3`, … A
+    /// successful sub-step is committed and the next segment continues from the
+    /// remaining time, preferring the accepted step size; the retry budget
+    /// [`StepControl::max_dt_attempts`] is shared by the whole call and counts
+    /// every attempt after the first of a segment. Other [`RunError`] values are
+    /// not retried.
+    ///
+    /// The scheme is chosen internally: trapezoidal normally, implicit Euler
+    /// while the window armed by [`WorldCircuit::commit`] lasts. The window and
+    /// the remaining time decrease by the accepted sub-steps only, so failed
+    /// attempts cost no simulation time.
+    ///
+    /// On failure the accepted sub-steps are already committed and the returned
+    /// [`AdvanceError`] carries the `advanced` time; the caller must add it to
+    /// `shared.world.sim` before faulting the document, because core has no
+    /// rollback.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `dt` is not finite or not positive, when edits are pending,
+    /// or when the state and the compiled numbering disagree — the core asserts
+    /// all three. The document guarantees them by committing before stepping and
+    /// by deriving a positive `dt` from the tick rate and `steps_per_tick`.
+    pub fn advance(&mut self, dt: f64) -> Result<(), AdvanceError> {
+        assert!(
+            dt.is_finite() && dt > 0.0,
+            "the step size must be finite and positive"
+        );
+        let mut remaining = dt;
+        let mut advanced = 0.0;
+        // Step size accepted by a retry, preferred for the next segment. A
+        // window-clamped step does not update it, so leaving the window does not
+        // leave the circuit stuck on the window's last fragment size.
+        let mut preferred: Option<f64> = None;
+        // Attempts beyond the first of a segment, shared by the whole call.
+        let mut retries = 0u32;
+
+        while remaining > 0.0 {
+            let target = preferred.map_or(remaining, |size| size.min(remaining));
+            let window_clamped = self.scheme_window_left > 0.0 && self.scheme_window_left < target;
+            let base = if window_clamped {
+                self.scheme_window_left
+            } else {
+                target
+            };
+            let mut divisor = 1u32;
+            loop {
+                let actual = base / f64::from(divisor);
+                match self.circuit.advance(actual, self.scheme) {
+                    Ok(()) => {
+                        advanced += actual;
+                        remaining -= actual;
+                        if !window_clamped {
+                            preferred = Some(actual);
+                        }
+                        if self.scheme_window_left > 0.0 {
+                            self.scheme_window_left -= actual;
+                            if self.scheme_window_left <= 0.0 {
+                                self.scheme = Scheme::Trapezoidal;
+                                self.scheme_window_left = 0.0;
+                            }
+                        }
+                        break;
+                    }
+                    Err(error @ RunError::NotConverged { .. }) => {
+                        if retries >= self.step.max_dt_attempts {
+                            return Err(AdvanceError::Exhausted {
+                                advanced,
+                                retries,
+                                error,
+                            });
+                        }
+                        retries += 1;
+                        divisor += 1;
+                    }
+                    Err(error) => return Err(AdvanceError::Failed { advanced, error }),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refreshes the terminal values into `out`, grouped by world object.
@@ -443,6 +666,10 @@ impl WorldCircuit {
     /// voltage and current are read and included wherever their node is an
     /// external port. The slot order relies on core numbering group currents by
     /// (element, terminal) with the return terminal unnumbered (CORE-016).
+    ///
+    /// Requires no pending edits: the read goes through the core `Layout` and
+    /// `State`, which assert the edit gate. The document calls it only after a
+    /// successful [`WorldCircuit::commit`].
     pub fn outputs(
         &mut self,
         world: &World,
@@ -460,6 +687,15 @@ impl WorldCircuit {
     /// owns it. The world handle is then translated with the session's identity
     /// tables; a diagnostic whose target no longer exists keeps only its code,
     /// message and time.
+    ///
+    /// Core diagnostics carry no severity: every one of them is a structural
+    /// problem that blocks simulation, so main reports them as
+    /// [`ccineud_common::proto::s2c::Severity::Critical`]. The wire code is the
+    /// coarse [`ccineud_core::diag::IssueCode`] category, numbered in declaration
+    /// order: `InvalidParameter = 1`, `InvalidElement = 2`,
+    /// `InvalidConnection = 3`, `InvalidTopology = 4`,
+    /// `InvalidInitialValue = 5`, `UndeclaredChannel = 6`. The client localizes
+    /// by that code and uses the English `message` as the fallback.
     pub fn diagnostics_to_wire(
         &self,
         diagnostics: &Diagnostics,

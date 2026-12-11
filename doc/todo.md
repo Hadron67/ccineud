@@ -140,7 +140,7 @@
 
 - 内容：把断路器/隔离开关/接地开关建模为带“合/分”状态的设备；当前只用断路器定义里的 `closed: bool` 参数（`r = select(closed, 1e-6, 1e12)`）近似，接地开关、隔离开关和电弧/机械过程都未建模。
 - 原因：先用参数编辑走通“投切 → 数值级重建 → 隐式欧拉窗口”，避免在首版引入独立的设备状态机与协议操作类型。
-- 当前替代：`SetElementParam` 改 `closed`；`ServerDocumentPart` 在 `commit` 为数值/结构级时按 `Settings::transient_window_s` 自己记录隐式欧拉窗口，并在窗口内把 `Scheme::ImplicitEuler` 传给 core。
+- 当前替代：`SetElementParam` 改 `closed`；`WorldCircuit` 在 `commit` 为数值/结构级时按 `Settings::transient_window_s` 自己开隐式欧拉窗口，并在 `advance` 内按窗口选择 `Scheme::ImplicitEuler` 或梯形。
 - 前置条件：确定开关状态是内容参数还是 `Element` 字段；是否需要独立的 `Switch` 操作与状态镜像。
 - 影响：`ccineud-common/src/content/elements.rs`、`ccineud-common/src/proto/c2s.rs`、`ccineud-main/src/document.rs`。
 - 验收：分/合不丢失两侧接线；投切后无梯形法振铃；接地开关可随时合闸。
@@ -151,7 +151,7 @@
 
 - 内容：玩家可调的时间流速（1×/10×/60×/600×）与用户可选的积分格式。
 - 原因：首版只保留固定 tps 与投切后的临时隐式欧拉窗口，删除 `SimState` 的 speed/scheme 与相关命令，避免同时维护用户偏好和临时窗口。
-- 当前替代：运行中每个循环 tick 固定推进 `SimState::steps_per_tick` 步；投切后按 `Settings::transient_window_s` 开隐式欧拉窗口。
+- 当前替代：运行中每个循环 tick 固定推进 `SimState::steps_per_tick` 步；投切后由 `WorldCircuit` 按 `Settings::transient_window_s` 自动开隐式欧拉窗口，`advance` 在窗口内不收敛时还会按 `dt/2, dt/3 …` 细分（上限 `Settings::max_dt_attempts`）。
 - 前置条件：确定固定步数与目标 tps 的关系、用户格式偏好如何与投切窗口叠加，以及加速时是否允许追帧。
 - 影响：`ccineud-common/src/world/mod.rs`、`ccineud-common/src/proto/c2s.rs`、`ccineud-main/src/{clock,document,settings}.rs`、`doc/features.md` 的时间章节。
 - 验收：流速与格式可保存/恢复，投切窗口仍然生效，帧不暴露内部步长。

@@ -115,7 +115,7 @@
 | MAIN-001 | P1 | 存档拿不到 core `State`；`StoredDocument`/`encode_state` 已删除，改为 `WorldCircuit::save/load`，文档文件只含 shared + circuit |
 | MAIN-002 | P1 | 帧的逐端子电流需要遍历元件/线路现算（含 Ground 接地电阻、线路并联支路），不能只读 core 声明列；`outputs` 改为接收 `&World` |
 | MAIN-003 | P1 | 内建 `element.bus` 两端口不共享 internal net，电气上开路 |
-| MAIN-004 | P2 | `advance` 无步数预算，与文档承诺的 bounded steps 不符；已加 `max_steps` 参数 |
+| MAIN-004 | P2 | `WorldCircuit::advance` 已随 core 改为单步调用并加自适应细分：`advance(dt)` 内部按 `dt/2, dt/3 …` 重试，预算 `Settings::max_dt_attempts`；不再有 `max_steps`/步数预算参数 |
 | MAIN-005 | P2 | 开关只有 `closed` 参数近似；无独立设备状态/接地开关/电弧；投切窗口靠数值级提交触发 |
 | MAIN-006 | P2 | `PacketLimits` 取代硬编码上限，`0` = 无限制；平台负责设实际值 |
 | MAIN-007 | P2 | 打开文档状态未定义（已定：Paused、`sim.time` 来自存档、首帧）；`Faulted` 恢复与无路径保存规则已写入文档 |
@@ -132,7 +132,7 @@
 
 | ID | 级别 | 摘要 | 状态 |
 |:--|:--:|:--|:--|
-| MAIN-014 | P1 | `WorldCircuit` 不暴露 core 运行状态，打开文档无法恢复 `sim.time`；已加 `state_info`/`diagnostics` | fixed |
+| MAIN-014 | P1 | 打开文档的 `sim.time` 由存档中 main 侧记录的值恢复（core 不持绝对时间）；`WorldCircuit` 另暴露 `state_info`/`diagnostics` | fixed |
 | MAIN-015 | P1 | 线路 waypoint wire 引用缺索引；已加 `WaypointRef` 并统一插入/删除/创建 | fixed |
 | MAIN-016 | P2 | 创建请求缺示意坐标/线路名称/分组；已补字段，元件与线路示意坐标必填 | fixed |
 | MAIN-017 | P1 | `WorldError` 缺参数、空/过短路线、同元件端点错误；已补齐并把 wire 身份错误移到 `WorkspaceError` | fixed |

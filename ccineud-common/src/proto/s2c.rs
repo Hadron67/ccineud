@@ -127,6 +127,10 @@ pub enum ServerToClient {
         doc: DocId,
     },
     /// Diagnostics of one document; replaces the previous list.
+    ///
+    /// This stream is the only source of per-object severity: frame columns
+    /// carry no severity. Core diagnostics have no severity of their own; main
+    /// reports them as [`Severity::Critical`].
     Diagnostics {
         /// Target document.
         doc: DocId,
@@ -272,7 +276,7 @@ impl Decode for ServerToClient {
 /// of the step that produced it. Values are grouped per addressed object, and
 /// every element and line column uses the fixed terminal layout documented on
 /// [`FrameColumn`]. A frame carries the simulation time and the circuit state
-/// only; the integration scheme and step size are core-internal details.
+/// only; the integration scheme and step size are not part of the protocol.
 ///
 /// A frame addresses objects by their wire identity in the workspace revision
 /// the session holds. A frame never introduces an object: its document must
@@ -301,6 +305,10 @@ pub struct Frame {
 /// two terminals, one per endpoint. `values.len()` is therefore
 /// `terminal_count * 6`. [`crate::registry::output::OutputDef`] remains content
 /// metadata and does not participate in frame evaluation in the first version.
+///
+/// A column carries no severity: per-object tinting uses the separate
+/// [`ServerToClient::Diagnostics`] stream, which addresses the same objects and
+/// carries the severity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameColumn {
     /// Object the values belong to.
@@ -309,8 +317,6 @@ pub struct FrameColumn {
     pub terminal_count: u32,
     /// Terminal-major values, six per terminal.
     pub values: Vec<f64>,
-    /// Severity used by the UI for tinting this object.
-    pub severity: Severity,
 }
 
 /// Object a [`FrameColumn`] addresses.
@@ -326,8 +332,7 @@ pub enum FrameTarget {
     Line(ObjId<Line>),
 }
 
-/// Severity of one object or one diagnostic, used by the UI for tinting and
-/// filtering.
+/// Severity of one diagnostic, used by the UI for tinting and filtering.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Severity {
     /// Within limits.
@@ -357,10 +362,11 @@ pub struct SaveOutcome {
 ///
 /// The code is the stable identifier; the message is an English fallback. Render
 /// localizes by `code` against its own resource pack and uses `message` only when
-/// it has no translation.
+/// it has no translation. Core diagnostics carry no severity; main assigns
+/// `Severity::Critical` to the structural problems it translates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiagnosticWire {
-    /// Severity.
+    /// Severity assigned by main.
     pub severity: Severity,
     /// Stable main-side diagnostic code; the client localizes it.
     pub code: u16,
@@ -501,8 +507,7 @@ impl Decode for FrameTarget {
     }
 }
 
-/// Encoded in declaration order: `target`, `terminal_count`, `values`,
-/// `severity`.
+/// Encoded in declaration order: `target`, `terminal_count`, `values`.
 impl Encode for FrameColumn {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
