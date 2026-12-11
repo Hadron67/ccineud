@@ -84,7 +84,7 @@
 | 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | done |
 | 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | done |
 | 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | done |
-| 12 | `main` 测试：`tests/smoke.rs` | pending |
+| 12 | `main` 测试：`tests/smoke.rs` | done |
 | 13 | `main` 测试：`tests/terrain.rs` | pending |
 | 14 | `main` 测试：`tests/edit.rs` | pending |
 | 15 | `main` 测试：`tests/simulation.rs` | pending |
@@ -986,3 +986,56 @@
     坏存档用例（需要精确篡改行为表/运行状态字节），仅由映射代码覆盖；集成套件 EDT-14 会补齐。
   - `ccineud-main/tests/*` 的 45 个用例仍是 `todo!()`；本轮只补库内单测，端到端集成验收在
     阶段 12–15。
+
+### 阶段 12：main 冒烟集成测试
+
+- **范围**：`ccineud-main/tests/smoke.rs` 的 11 个 `todo!()` 用例体（SMK-1 … SMK-11）。未改动
+  用例签名、名字、编号与 doc 注释，未改动 `tests/harness/{mod,host}.rs`、其它三个套件与两个
+  crate 的产品代码。新增项仅为文件内私有辅助：`sent_messages`（用 `FakeHost::sent_total` +
+  `Splitter` + `ServerToClient::decode` 解出带顺序的完整出站流）、`packet`（给裸载荷加长度前缀）
+  与 `create_element`（走 `h.edit` + `idle_tick` 建一个母线元素并返回其 `ObjRef`）。
+- **覆盖**：
+  - SMK-1 读 `packs()` 断言唯一 `builtin` 包与 `preset.flat` 默认预设，空迭代无帧/无读写/无关闭。
+  - SMK-2 用带序解码断言 `Welcome` → `ContentCatalog`（`builtin` + `preset.flat`）、空 workspace
+    无 `NewDocument`，随后 `Ping` 得到回显。
+  - SMK-3 版本 `PROTOCOL_VERSION + 1` 只得到一条 `Fatal{code:4}` 与一次 `close_connection`；
+    另一会话仍握手且快照为空。
+  - SMK-4 未握手发 `Command` 得到 `Fatal{code:3}`、无任何 `CommandResult`，另一会话握手后快照
+    仍为空（世界未变）。
+  - SMK-5 非法载荷使违规会话 `Fatal{code:1}` 并关闭，另一 ready 会话仍能建元素。
+  - SMK-6 `max_packet_bytes = 64` 下 128 字节载荷走 splitter 的 `PacketTooLarge`（`Fatal{code:5}`），
+    `set_limits` 之前建立的会话仍能 ping。
+  - SMK-7 `Pong` 原样回显 nonce、该批次只有一条消息、不产生 `Meta`，且 ping 之前分配的
+    `RequestId` 仍能对应下一条回复。
+  - SMK-8 首个时钟迭代出首帧后，连续时钟/空迭代不再出帧、无 `Fatal`、无文件请求。
+  - SMK-9 迟到会话按序收到 `Welcome`、catalog、`NewDocument`（`untitled 1`、无 path、
+    `dirty=true`、`preset.flat` 地形、初始 `SimState`）与 replay；replay 只含当前状态
+    （一个 `NewElement` 带移动后的 transform），无 `CommandResult`、无 `ElementMoved` 历史。
+  - SMK-10 两会话 + 一在途保存（`pending_writes.len() == 1`）后 `shutdown`：两连接各关闭一次、
+    `sent_total` 不变、不 panic；shutdown 后再完成该写请求也没有会话收到 `Saved`。
+  - SMK-11 同一脚本在两个独立 `BuiltinProvider`/`Harness` 上运行，逐连接比较 `sent_total`
+    字节完全相同（脚本含两会话、握手、建文档、建元素、时钟 tick、保存与文件完成）。
+- **发现的产品问题与修复**：无。11 条语义与已实现行为一致，未改动产品代码。
+- **偏离 doc/提示的地方**：
+  - SMK-10 的「outbox 多 flush 一次」不可观察：`ConnectionManager::tick` 每次迭代末都会清空
+    outbox，tick 之间 outbox 必为空，`shutdown` 的额外 flush 送出的是空字节串；`FakeHost` 只
+    记录字节、不记录 `send` 调用次数（按约束不能改 harness）。因此按提示用 `sent_total` 判断时
+    只能断言「shutdown 前后长度不变、没有重发旧帧」，另补「每连接恰好关闭一次」与「在途写请求
+    确实存在、shutdown 后完成它也不产生回复」。这是观察点缺失，不是产品缺陷；若将来需要断言
+    flush 次数，需给 `FakeHost` 增加调用计数。
+  - SMK-5 的编排：建文档会向所有 ready 会话广播 `NewDocument` + replay，所以违规会话改为在文档
+    建好之后再 `connect_ready`，否则其 inbox 会含快照、无法用「恰好一条消息」判断 `Fatal`。
+  - SMK-6 的具体上限：`max_packet_bytes` 取 64 以保证握手回复（`ContentCatalog` 约 32 字节载荷）
+    仍能发出，超大帧用 128 字节载荷；doc 未规定数值。
+  - SMK-2/SMK-9 的顺序断言走 `sent_total` 自行解码：`Inbox` 的高层查询不保留消息顺序，提示也
+    允许此路径。
+- **验证**：
+  - `cargo test -p ccineud-main --test smoke`：11 passed、0 failed。
+  - `cargo test -p ccineud-main --lib`：42 passed、0 failed。
+  - `cargo test -p ccineud-main --no-run`：四个集成目标（smoke/terrain/edit/simulation）均可构建；
+    改动只涉及 `tests/smoke.rs`。
+- **遗留**：
+  - `tests/{terrain,edit,simulation}.rs` 的 34 个用例体仍是 `todo!()`，留待阶段 13–15。
+  - `smoke.rs` 文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，
+    属全局文档同步，留到阶段 16 处理（本轮按约束只替换用例体）。
+  - `ServerDocumentPart::ids()` 的 dead_code warning 保持原状（阶段 11 已记录）。
