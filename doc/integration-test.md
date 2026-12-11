@@ -11,12 +11,12 @@
 
 ## 状态
 
-`ccineud-main` 与 `ccineud-common` 仍是代码框架，产品代码大量为 `todo!()`。因此本框架也按代码框架交付：
+`ccineud-main` 与 `ccineud-common` 已实现完毕，两个 crate 中没有 `todo!()`。因此本框架已转为验收：
 
 - harness（`FakeHost`、`Harness`、`Client`、`Inbox`）是**实现**：它是纯记账与协议编解码，不依赖任何待实现的产品逻辑；
-- 四个套件里的每个用例是**声明**：函数体为 `todo!()`，文档注释给出编号、前置与断言，与仓库里既有的框架测试写法一致。
+- 四个套件里的每个用例都已实现：函数体的断言对应文档注释给出的编号、前置与断言。
 
-因此现在运行 `cargo test -p ccineud-main` 会以 panic 失败，这是预期状态；产品代码逐项落地后，把用例体填上即可转为验收。`cargo check -p ccineud-main --tests` 与 `cargo test -p ccineud-main --no-run` 必须保持通过。
+`cargo test -p ccineud-main` 的四个套件共 44 个用例全绿；`cargo check -p ccineud-main --tests` 与 `cargo test -p ccineud-main --no-run` 保持通过。实现过程中偏离验收语句或补充解释的地方记录在仓库根目录的 `progress.md`。
 
 ## Tick 模型与可见性延迟
 
@@ -174,7 +174,7 @@ assert_eq!(applied.created.len(), 1);
 ```sh
 cargo check -p ccineud-main --tests          # harness 与套件必须编译
 cargo test -p ccineud-main --no-run          # 四个测试目标都能构建
-cargo test -p ccineud-main --test smoke      # 产品代码落地后逐个套件转绿
+cargo test -p ccineud-main                   # 四个套件共 44 个用例
 ```
 
-当前 `cargo test` 会以 `todo!()` panic 失败，这是代码框架阶段的预期结果，不是回归。
+`cargo test -p ccineud-main` 当前全绿；用例之间的 orchestration 与「一 tick 可见性延迟」见上文。

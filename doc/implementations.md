@@ -15,7 +15,7 @@
 - `dist/`：构建输出目录
 - `build.js`：构建脚本，支持运行本地服务器。
 
-当前工作区只包含 `ccineud-core`、`ccineud-util`、`ccineud-common` 与 `ccineud-main`；`ccineud-render`、`ccineud-lib`、`ccineud-testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试已落在 `ccineud-main/tests/`（架构与用例见 `doc/integration-test.md`），用例体为 `todo!()`，待产品代码实现后转为验收；`ccineud-testkit` 加入后再把 harness 迁过去。
+当前工作区只包含 `ccineud-core`、`ccineud-util`、`ccineud-common` 与 `ccineud-main`；`ccineud-render`、`ccineud-lib`、`ccineud-testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试已落在 `ccineud-main/tests/`（架构与用例见 `doc/integration-test.md`），用例已实现并全部通过（`cargo test -p ccineud-main`）；`ccineud-testkit` 加入后再把 harness 迁过去。
 
 ## 代码总架构
 游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：

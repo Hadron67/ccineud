@@ -1,8 +1,7 @@
 //! Smoke tests: startup, handshake and session lifecycle.
 //!
-//! Case ids refer to `doc/integration-test.md`. The bodies stay `todo!()` until
-//! the product code they drive is implemented; the doc comment is the acceptance
-//! statement and the harness API shows the intended setup.
+//! Case ids refer to `doc/integration-test.md`. Each case body asserts the
+//! acceptance statement of its doc comment through the harness only.
 
 mod harness;
 

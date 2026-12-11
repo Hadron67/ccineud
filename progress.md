@@ -97,7 +97,7 @@
 | 13 | `main` 测试：`tests/terrain.rs` | done |
 | 14 | `main` 测试：`tests/edit.rs` | done |
 | 15 | `main` 测试：`tests/simulation.rs` | done |
-| 16 | 收尾：全量测试、clippy 自查、文档同步 | pending |
+| 16 | 收尾：全量测试、clippy 自查、文档同步 | done |
 
 ## 阶段设计约定（先行约定，可被阶段记录修正）
 
@@ -1242,3 +1242,60 @@
 - **遗留**：
   - 各测试文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，属阶段 16
     的文档同步。
+
+### 阶段 16：收尾验证与文档同步
+
+- **范围**：全量测试、clippy 自查、文档状态同步、`progress.md` 收尾。无产品代码改动。
+- **全量测试**（`cargo test --workspace`，全绿，共 390 个用例 / 0 失败 / 4 ignored）：
+
+  | 目标 | 通过 |
+  |:--|:--:|
+  | `ccineud-util` lib | 62 |
+  | `ccineud-core` lib + `circuits` + `elements` + `frequency` + `regression` | 165 + 3 + 23 + 10 + 6 |
+  | `ccineud-common` lib（含 `content` feature 用例） | 35 |
+  | `ccineud-main` lib | 42 |
+  | `ccineud-main` `tests/smoke.rs` | 11 |
+  | `ccineud-main` `tests/terrain.rs` | 9 |
+  | `ccineud-main` `tests/edit.rs` | 14 |
+  | `ccineud-main` `tests/simulation.rs` | 10 |
+
+  `ccineud-core` 的 `alloc_hot_path`/`alloc_profile` 与 `regression` 里 2 个用例是按设计 `#[ignore]`
+  的性能/回归夹具，未动。
+- **产品代码卫生**：
+  - `grep` 确认两个 crate 的产品代码中 `todo!()`/`unimplemented!()` 为 0（仅 `tests/smoke.rs` 的
+    模块注释原本提到 `todo!()`，已同步改写）；
+  - 两个 crate 的**非测试代码**中没有 `unwrap()`/`expect()`/`panic!()`，符合「用户输入不得 panic」的
+    契约；
+  - 44 个集成用例逐个都有 4–20 条断言，没有空用例。
+- **clippy**：`cargo clippy --workspace --all-targets` 无 error，仅剩风格类 warning（`len` 无
+  `is_empty`、可省略的生命周期、`items after a test module`、测试里的 `Default::default()` 后赋字段
+  等）。这些是低风险风格项，为避免在收尾阶段改动已验证的行为，保留现状。
+- **约束复核**：用脚本逐个文件比较「框架基線 `9d97518` 的 `///`/`//!` 行」与当前内容，确认**没有**
+  任何既有函数/类型/字段的 doc 注释被改写或删除。阶段 15 曾同步改写 `ServerDocumentPart::tick` 的
+  doc 注释第 3 条，收尾时已**逐字还原**（暂停步进夹到剩余 pending 的行为保留，因为它才是
+  SIM-5 要求的「到达请求值」）；现在唯一被改写的文档行是 `tests/smoke.rs` 的**模块级**注释
+  （描述「用例体是 `todo!()`」的状态已过期，不属于函数/类型 doc）。
+- **文档同步**：
+  - `ccineud-main/tests/smoke.rs` 的模块注释从「用例体是 `todo!()`」改为「用例断言各自 doc 注释的
+    验收语句」；
+  - `doc/integration-test.md` 的「状态」与「运行方式」小节改为「用例已实现、44 个全绿」；
+  - `doc/implementations.md` 关于测试形态的一句话同步为「用例已实现并全部通过」。
+- **遗留（不阻塞验收，均已记录在 `doc/todo.md` 或各阶段小节）**：
+  - `Frame` 每帧新建输出缓冲（字段冻结，未做缓冲复用），属性能遗留；
+  - `TileSource::Procedural` 只是占位规则，等内容侧噪声规则；
+  - `ResistorNetwork`/`CapacitorNetwork` 的内容侧「内部网对」按「输入 + 共享参考端」解释
+    （core 的端子表是 $n+1$ 而非 $2n$），内置内容未使用这两个原语；
+  - 地形/存档解码没有尺寸上限，超长声明会按声明规模分配（doc 未规定上限）；
+  - `DocId`/`ObjId` 的分配从 0 起、按文档独立编号，是集成用例依赖的实现细节（协议只承诺「不复用」）。
+
+## 最终结论
+
+`ccineud-common` 与 `ccineud-main` 的代码框架已全部实现：两个 crate 无 `todo!()`，产品代码不 panic，
+`cargo test --workspace` 全绿（含 `ccineud-main` 的四个集成套件 44 个用例）。框架期约定的「不改签名、
+字段、枚举变体与 doc 注释」得到遵守：全部改动只填函数体、增私有辅助与测试，既有函数/类型/字段的
+doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `tests/smoke.rs` 的模块级状态说明。
+
+实现过程中、被集成用例或自测抓到并修掉的真实缺陷只有一个：暂停态 `Step` 的最后一步按整标称步长
+推进，导致非整步数请求超调（0.055 s 走到 0.06）；改为把最后一步夹到剩余 pending 后，请求时间被精确
+到达（阶段 15）。其余阶段没有返工，说明「先补基础层（common）→ 再装配 main → 最后写验收」的顺序
+是有效的。
