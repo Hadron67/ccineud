@@ -124,7 +124,7 @@
 | MAIN-010 | P2 | 本地化：协议 `message` 改为英文兜底 + 稳定 `code` |
 | MAIN-011 | P2 | 死面清理：`NetOutput`、`ObjIdMap::reset`、`WorldCircuit::set_config` 删除；`Source` 由 validate 拒绝；`Element::decode` 不再声称按定义校验 |
 | MAIN-012 | P2 | 批量请求不能互引；已在 `WorldUpdateRequest` 文档中写明限制 |
-| MAIN-013 | P2 | 仓库没有假 `Host`/端到端测试；验收待补 |
+| MAIN-013 | P2 | 假 `Host` 与端到端用例骨架已加入 `ccineud-main/tests/`；验收待补 |
 
 ## ccineud-common / ccineud-main 基本链路框架缺口（第二轮）
 
@@ -145,7 +145,7 @@
 | MAIN-024 | P2 | 多编辑整组事务化需要克隆大 world；已放弃事务化，改为顺序应用、失败停止、前缀保留与 `PartiallyApplied` | fixed（按设计取舍） |
 | MAIN-025 | P2 | `FileIo` 未处理断线与关闭文档；已加 `cancel_document`，`tick` 处理 `Disconnected`；后续重构删除 `FileIo`，文件请求改由 `FileIoManager` 暂存、发起成员自行匹配完成事件 | fixed |
 | MAIN-026 | P2 | `dirty`/`Meta` 规则未定义；已写明编辑标脏、仿真步进不标脏 | fixed |
-| MAIN-013 | P2 | 仓库没有假 `Host`/端到端测试；验收待补 | open |
+| MAIN-013 | P2 | 假 `Host` 与端到端用例骨架已加入 `ccineud-main/tests/`（见 `doc/integration-test.md`）；用例体为 `todo!()`，验收待补 | partial |
 
 ## 备注
 

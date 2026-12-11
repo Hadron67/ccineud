@@ -9,13 +9,13 @@
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，行为包（元件与线路定义、标签、地块类型与状态、地形预设）与客户端资源包（本地化、元素名称/描述、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版行为包：构造元件/线路定义、地块与有限地形预设。只依赖标准库，平台无关、确定性；行为包由 Cargo feature `content` 门控，只有 main 启用，资源包不由 main 构造。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
-- `ccineud-testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`
+- `ccineud-testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`。在 testkit 加入仓库前，harness 与用例骨架暂时落在 `ccineud-main/tests/`，迁移时用例不变
 - `web/`：web端主目录，包括html，js，css，静态资源
 - `doc/`：文档
 - `dist/`：构建输出目录
 - `build.js`：构建脚本，支持运行本地服务器。
 
-当前工作区只包含 `ccineud-core`、`ccineud-util`、`ccineud-common` 与 `ccineud-main`；`ccineud-render`、`ccineud-lib`、`ccineud-testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试目前也尚未加入，是本轮契约补齐后要补的验收项。
+当前工作区只包含 `ccineud-core`、`ccineud-util`、`ccineud-common` 与 `ccineud-main`；`ccineud-render`、`ccineud-lib`、`ccineud-testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试已落在 `ccineud-main/tests/`（架构与用例见 `doc/integration-test.md`），用例体为 `todo!()`，待产品代码实现后转为验收；`ccineud-testkit` 加入后再把 harness 迁过去。
 
 ## 代码总架构
 游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：
