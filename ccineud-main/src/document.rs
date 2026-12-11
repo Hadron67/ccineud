@@ -1576,9 +1576,11 @@ impl ServerDocumentPart {
     ///    clock rejects a non-positive target rate and the world invariant
     ///    requires `steps_per_tick > 0`. No simulation time is carried into the
     ///    next tick;
-    /// 3. for `Paused`, performs the same nominal steps while `pending_sim_time`
-    ///    remains, subtracting each accepted `dt`; the remainder stays in
-    ///    `pending_sim_time` until `CancelStep`, `Run` or `Pause` clears it;
+    /// 3. for `Paused`, consumes `pending_sim_time` in steps of at most the
+    ///    nominal `dt`, clamping the last step to the remainder so the requested
+    ///    time is reached exactly; a remainder below the tolerance is dropped,
+    ///    anything larger stays in `pending_sim_time` for the following
+    ///    iteration until `CancelStep`, `Run` or `Pause` clears it;
     /// 4. on an [`AdvanceError`](crate::world::AdvanceError), adds its
     ///    `advanced` seconds to `sim.time`, queues the [`DocumentDelta::Sim`] and
     ///    a frame if anything was accepted, faults the document and stops the
@@ -1635,11 +1637,12 @@ impl ServerDocumentPart {
                 if doc.extra.pending_sim_time <= tolerance {
                     break;
                 }
-                match doc.extra.circuit.advance(dt) {
+                let step = dt.min(doc.extra.pending_sim_time);
+                match doc.extra.circuit.advance(step) {
                     Ok(()) => {
-                        advanced_total += dt;
+                        advanced_total += step;
                         accepted_any = true;
-                        doc.extra.pending_sim_time -= dt;
+                        doc.extra.pending_sim_time -= step;
                     }
                     Err(error) => {
                         failure = Some(error);

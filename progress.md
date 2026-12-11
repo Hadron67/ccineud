@@ -96,7 +96,7 @@
 | 12 | `main` 测试：`tests/smoke.rs` | done |
 | 13 | `main` 测试：`tests/terrain.rs` | done |
 | 14 | `main` 测试：`tests/edit.rs` | done |
-| 15 | `main` 测试：`tests/simulation.rs` | pending |
+| 15 | `main` 测试：`tests/simulation.rs` | done |
 | 16 | 收尾：全量测试、clippy 自查、文档同步 | pending |
 
 ## 阶段设计约定（先行约定，可被阶段记录修正）
@@ -1181,3 +1181,64 @@
   - `tests/simulation.rs` 的 10 个用例体仍是 `todo!()`，留待阶段 15。
   - `edit.rs` 文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，
     属全局文档同步，留到阶段 16。
+
+### 阶段 15：main 仿真集成测试
+
+- **范围**：`ccineud-main/tests/simulation.rs` 的 10 个用例体（SIM-1…SIM-10）。另修复
+  `ServerDocumentPart::tick` 的暂停步进溢出（见下）。未改动 `tests/harness/*`、其它套件与既有
+  产品接口。
+- **发现并修复的产品问题**：暂停态 `Step` 在最后一个标称步会把「不足一个 `dt` 的余量」当成完整
+  `dt` 推进，导致非整步数的请求超调。复现：默认 10 tps × 10 步下 `dt = 0.01 s`，
+  `Step { seconds: 0.055 }` 推进到 `0.06`（SIM-5 先以失败复现，0.56 vs 期望 0.555）。
+  补丁（`ccineud-main/src/document.rs` 的 `tick` 暂停分支）：每一步取
+  `dt.min(pending_sim_time)` 作为实际步长，用该步长累加 `advanced_total` 并扣减 pending，于是最后
+  一步被夹到剩余 pending；同时更新 `tick` 文档注释第 3 条（「clamping the last step to the
+  remainder」）。理由：`SimCommand::Step` 的 doc 是「按请求的仿真时间推进」，
+  `doc/integration-test.md` 的 SIM-5 要求「余量留在 pending」「时间到 0.5 / 到达请求值」，按完整
+  标称步推进会在最后一个不完整的步上越过请求值。运行态 `Run` 与整步数请求（0.5、1.0）的行为不变。
+- **实现**：
+  - 文件内新增私有辅助项：`sent_messages`（照 smoke/terrain/edit 的写法）、`frames_of`/`sims_of`
+    （按文档过滤既有消息并保留跨 tick 顺序）、`new_document`/`create_element`/`create_line`/
+    `accepted_sim`/`rejected_sim`；未新增产品 accessor。
+  - SIM-1 自行 `deliver` 一次 `NewDocument` 以保留快照视图（`Harness::new_document` 会丢弃），文档放
+    4 个元素（母线/断路器/负荷/发电机）+ 1 条架空线；断言初始 `SimState`（`Paused`、`time = 0`、
+    `start_time_of_day = 21600`、`steps_per_tick = 10`）、首帧 `time == 0.0`、列序（元素按槽位、
+    线路在后）、每列 `terminal_count = 2`、`values.len() = 12` 且全部有限，且首帧 tick 不排 `Sim`。
+  - SIM-2 跑 6 个 clock 迭代：每迭代恰一帧、恰一条 `Sim`，`time = n/10`（容差 1e-9），
+    `frame.time` 与镜像时间一致且单调不减。
+  - SIM-3 在运行态用一次 `Ping` 迭代与一次空迭代证明「无 `Clock` 不推进/不出帧/不排 `Sim`」，再以
+    一次 `clock_tick` 的 0.1 s 反证此前未推进。
+  - SIM-4 跑 3 tick 后 `Pause` → `Paused` 且时间保留 0.3；3 次 clock 静默；再 `Run` 后一次 clock
+    到 0.4，证明续跑而非重算。
+  - SIM-5 `Step 0.5` 用 5 个 tick 各出 1 帧，余额耗尽后再 3 个 tick 静默；`Step 0.055` 用一次迭代
+    消费（6 个标称步，最后一步被夹到 0.005），`sim.time == 0.555`（容差 1e-12）且不超调。
+  - SIM-6 `Step 1.0` 跑一次 tick（0.1）后 `CancelStep`，历史帧序列仍只有一条 0.1 的帧，后续 5 次
+    clock 全程静默。
+  - SIM-7 按实际实现断言：运行中 `Step`/`Run`、暂停中 `Pause`、`Step` 的 `0`/`-1`/`NaN`/`inf` 都是
+    命令级失败 `Rejected{code: 10}`（`BadParameter`），不是 `PartiallyApplied`；每批都无
+    `DocumentDelta`，并逐值比较整条帧序列与 `SimState` 序列未变。
+  - SIM-8 `SetStartTime 23.5h` 被接受并镜像（`time_of_day()` 等于该值）；`-1.0`/`86400.0`/`NaN`
+    全部 `Rejected{code: 10}` 且不排 `Sim`；再用 `SetStartTime 86_399.9` + `Step 0.2` 跑 2 个 tick
+    断言 `time_of_day() ≈ 0.1`，以同一 `(start + time) mod 86400` 公式的等价小步长验证跨零点回绕。
+  - SIM-9 先保存清脏，再依次 `Run`/`Pause`/`Step`/`CancelStep`/`SetStartTime`：恰好 5 条 `Sim`
+    delta，`Meta` 序列恰为 `[dirty: true(编辑), dirty: false(保存)]`；随后一次改名才再产生
+    `dirty: true`。
+  - SIM-10 两个 ready 会话（连接 id 0 < 1）看同一运行文档：逐 tick 比较两连接的 `frames(doc)` 相等，
+    并比较整条 `frames_of` 序列（5 帧、单调不减）。
+- **偏离 doc/提示的地方**：
+  - SIM-8 的「23:30 + 2 小时 = 01:30」在默认 10 tps 下需要 72000 次循环迭代（`steps_per_tick`
+    不可由命令修改，`Harness` 也不暴露 `set_target_tps`），按任务提示改为等价验证：先断言
+    `23.5h` 被接受并镜像，再用 `86_399.9 + 0.2 s` 验证回绕；原因写在用例注释里。
+  - SIM-7 断言 `Rejected` 而不是 `PartiallyApplied`：D-4 明确 `Rejected` 用于命令级失败（含非法仿真
+    命令），产品实现也如此；提示允许「按实际实现断言」。
+  - SIM-10 的「广播顺序按连接 id 升序」在 `Host::send` 层不可观察（`FakeHost` 只按连接记账，阶段
+    12 已记录该限制），因此以「连接 id 升序 + 同 tick 两连接帧值逐帧相同」表达该契约。
+- **验证**：
+  - `cargo test -p ccineud-main --test simulation`：10 passed、0 failed。
+  - `cargo test -p ccineud-main --test smoke`：11 passed、0 failed；`--test terrain`：9 passed、
+    0 failed；`--test edit`：14 passed、0 failed；`--lib`：42 passed、0 failed（均无回归）。
+  - `cargo fmt -p ccineud-main -- --check` 通过（只格式化了 `tests/simulation.rs`；工作区级的
+    `cargo fmt --check` 在 `ccineud-common` 仍有本阶段之前的既存格式差异，未一并改动）。
+- **遗留**：
+  - 各测试文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，属阶段 16
+    的文档同步。
