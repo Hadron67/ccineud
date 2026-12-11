@@ -45,8 +45,8 @@
 //! * an element's `nets` has exactly one entry per external port of its
 //!   definition, and `waypoints_lines` exactly one per waypoint;
 //! * an element's `internal_nets` has exactly one entry per internal network the
-//!   definition declares ([`ElementDef::internal_net_count`]), and every entry
-//!   names an existing element-private node;
+//!   definition declares ([`ElementDef::internal_net_count`]), and every entry's
+//!   node index is below the element's `node_count`;
 //! * each internal network belongs to exactly one node, and every external port
 //!   group maps to a single node shared by all of its internal networks;
 //! * a net handle is either vacant or present in the element's `nets`, and the
@@ -142,21 +142,21 @@ pub struct WaypointNodeRef {
 /// One electrical node of the world: the set of element terminals tied together.
 ///
 /// Nets are the world-level counterpart of the core netlist's nodes. An empty
-/// net is legal between edits and is removed by [`World::disconnect`].
+/// net is legal between edits and is removed by [`World::disconnect`]. A net
+/// carries no solver state: the reference preference lives in main's core
+/// netlist, not in the shared world.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Net {
     /// Terminals on this net, in insertion order.
     pub terminals: Vec<ElementPortRef>,
-    /// Whether the solver should prefer this node as the reference node.
-    pub preferred_reference: bool,
 }
 
 /// Handle of one element-private electrical node.
 ///
-/// The handle addresses a slot of [`Element::nodes`] and carries no generation:
-/// nodes live exactly as long as the element instance and are rebuilt together
-/// with it. Two internal networks share a node exactly when their handles are
-/// equal.
+/// The handle addresses a slot in `0..Element::node_count` and carries no
+/// generation: nodes live exactly as long as the element instance and are
+/// rebuilt together with it. Two internal networks share a node exactly when
+/// their handles are equal.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ElementNodeId(u16);
 
@@ -167,7 +167,7 @@ impl ElementNodeId {
         ElementNodeId(index)
     }
 
-    /// Raw slot index into [`Element::nodes`].
+    /// Raw slot index into the element's node range.
     #[inline]
     pub const fn index(self) -> u16 {
         self.0
@@ -184,25 +184,6 @@ impl Decode for ElementNodeId {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(ElementNodeId(u16::decode(source)?))
     }
-}
-
-/// One electrical node private to an element instance.
-///
-/// The definition separates *internal networks* (its own equipotential points)
-/// from *external ports* (terminal groups). An instance collapses the internal
-/// networks of every port group and of every short made by a primitive into
-/// nodes; a node may be exposed by one or more ports or stay internal. Core
-/// nodes are not stored here: their handles live in main's bindings, so the
-/// shared world model stays independent of the simulation.
-///
-/// A node exists exactly as long as its element and is not shared with another
-/// element instance.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ElementNode {
-    /// Whether a structural ground primitive of the definition marks this node
-    /// as the preferred solver reference. Like the world-level
-    /// [`Net::preferred_reference`] this is a preference, not a denial.
-    pub preferred_reference: bool,
 }
 
 /// Instance slot of one internal network declared by an element definition.
@@ -227,9 +208,9 @@ pub struct ElementInternalNet {
 ///
 /// The instance carries the element's private electrical structure: one
 /// [`ElementInternalNet`] per internal network declared by the definition and
-/// the nodes those networks belong to. Internal networks of one port group
+/// the node slots those networks belong to. Internal networks of one port group
 /// share that port's node; an internal network only used inside the device gets
-/// a node of its own.
+/// a node of its own. [`Element::node_count`] is the resulting node count.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Element {
     /// Definition.
@@ -242,8 +223,8 @@ pub struct Element {
     pub params: Vec<Value>,
     /// Internal network instances, indexed by [`InternalNet::index`].
     pub internal_nets: Vec<ElementInternalNet>,
-    /// Element-private nodes, addressed by [`ElementNodeId`].
-    pub nodes: Vec<ElementNode>,
+    /// Number of element-private node slots, addressed by [`ElementNodeId`].
+    pub node_count: u32,
     /// Net of each external port; `None` means "not connected yet".
     pub nets: Vec<Option<Id<Net>>>,
     /// Line mounted on each waypoint; `None` means the waypoint is free.
@@ -614,9 +595,9 @@ impl World {
     /// The instance's internal networks and nodes are instantiated from the
     /// definition: one [`ElementInternalNet`] per declared internal network,
     /// nodes merged across every port group, and a private node for each network
-    /// that no port exposes. The element starts with no external connection, so
-    /// its ports still use their private port nodes; attaching it to a net is
-    /// [`World::connect`]'s job.
+    /// that no port exposes; `node_count` is the resulting node count. The
+    /// element starts with no external connection, so its ports still use their
+    /// private port nodes; attaching it to a net is [`World::connect`]'s job.
     pub fn add_element(
         &mut self,
         proto: RegistryId<ElementDef>,
@@ -757,8 +738,9 @@ impl World {
     ///
     /// The walk is non-recursive: every element, net and line is visited once from
     /// the arenas. For each element it also checks that the internal network
-    /// slots and nodes line up with the definition and that each external port
-    /// group resolves to one node. The terrain geometry is checked by
+    /// slots line up with the definition, that every node index is below the
+    /// element's `node_count`, and that each external port group resolves to one
+    /// node. The terrain geometry is checked by
     /// [`Terrain::check_invariants`], and every stored tile state is checked
     /// against the world's immutable tile registry. The simulation state must
     /// have a positive, finite speed, a finite non-negative time and a status
@@ -782,9 +764,9 @@ impl World {
 /// Layout: the [`BehaviorPack`] first (schema version, content hash and every
 /// behavior table), then the finite terrain, the [`SimState`], and the object
 /// arenas in fixed order (nets, elements, lines, manual line groups). Element
-/// instances are written whole, including their internal networks and
-/// element-private nodes, so a decoded document reproduces the same internal
-/// topology without recomputing it. Vacant slots are preserved (`Slab::entry` /
+/// instances are written whole, including their internal networks and node
+/// counts, so a decoded document reproduces the same internal topology without
+/// recomputing it. Vacant slots are preserved (`Slab::entry` /
 /// `Slab::from_entries`) so handles in other parts of the document keep
 /// addressing the same objects.
 ///
@@ -1108,8 +1090,7 @@ mod tests {
 
 impl Encode for Net {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.terminals.encode(sink)?;
-        self.preferred_reference.encode(sink)
+        self.terminals.encode(sink)
     }
 }
 
@@ -1117,21 +1098,6 @@ impl Decode for Net {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(Net {
             terminals: Vec::decode(source)?,
-            preferred_reference: bool::decode(source)?,
-        })
-    }
-}
-
-impl Encode for ElementNode {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.preferred_reference.encode(sink)
-    }
-}
-
-impl Decode for ElementNode {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ElementNode {
-            preferred_reference: bool::decode(source)?,
         })
     }
 }

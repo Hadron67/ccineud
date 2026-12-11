@@ -19,8 +19,9 @@ use ccineud_util::id::Id;
 /// [`ccineud_common::registry::element::ElementDef::electrical_primitive_count`]
 /// gives its length; `net_node` has one entry per internal network, indexed by
 /// [`ccineud_common::registry::element::InternalNet::index`]; `port_node` has one
-/// entry per external port; `ground` names the node each structural ground
-/// primitive marks. Re-assembling the element must not permute these vectors.
+/// entry per external port; `ground` holds the grounding resistor each
+/// structural ground primitive produces. Re-assembling the element must not
+/// permute these vectors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementBinds {
     /// Core element of each electrical primitive, in definition order.
@@ -29,18 +30,26 @@ pub struct ElementBinds {
     pub net_node: Vec<Id<CoreNode>>,
     /// Core node of each external port group.
     pub port_node: Vec<Id<CoreNode>>,
-    /// Core node of each grounding primitive, in definition order.
-    pub ground: Vec<Id<CoreNode>>,
+    /// Core resistor of each structural grounding primitive, in definition
+    /// order. Each one connects the node of the grounded internal network to the
+    /// shared earth node.
+    pub ground: Vec<Id<CoreElement>>,
 }
 
 /// Core counterpart of one line instance.
 ///
-/// A line expands into its own branch elements. Multi-conductor lines are
-/// separate [`Line`] objects; there is no group handle shared between them.
+/// A line expands into its own branch elements, including the π-model shunt
+/// branches of both endpoints and their grounding resistors. Multi-conductor
+/// lines are separate [`Line`] objects; there is no group handle shared between
+/// them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineBinds {
-    /// Core branch elements of the line, in definition order.
+    /// Core branch elements of the line: the series branch elements, then the
+    /// shunt capacitor networks of the two endpoints in endpoint order.
     pub branches: Vec<Id<CoreElement>>,
+    /// Core grounding resistor of each endpoint's shunt-capacitor reference
+    /// node, in endpoint order (from, to).
+    pub ground: Vec<Id<CoreElement>>,
 }
 
 /// Correspondence between the shared object world and the compiled circuit.
@@ -50,7 +59,9 @@ pub struct LineBinds {
 /// this map because it builds both from the same
 /// [`ccineud_common::world::World`]; render never sees it. A core element
 /// without an entry has no world counterpart, which is legal: the compiler and
-/// the runtime builder may add internal helpers.
+/// the runtime builder may add internal helpers. Grounding resistors are such
+/// helpers, but they are still bound to the element or line that owns them
+/// through [`ElementBinds::ground`] / [`LineBinds::ground`].
 ///
 /// The map is built together with the circuit when the document is inserted, and
 /// patched locally by the [`WorldCircuit`] assembly methods when one element,
@@ -68,8 +79,8 @@ pub struct CircuitBindings {
     /// A net is one electrical node of the world model; connecting two ports
     /// merges nets, disconnecting splits one. Several world nets may map to the
     /// same core node when an element internally shorts its ports: the values of
-    /// this map are allowed to repeat. Ports that share an `ElementNode` also
-    /// share the same `Id<CoreNode>` in `ElementBinds::port_node`.
+    /// this map are allowed to repeat. Ports that share an element-private node
+    /// also share the same `Id<CoreNode>` in `ElementBinds::port_node`.
     pub nets: BTreeMap<Id<Net>, Id<CoreNode>>,
 }
 
@@ -115,23 +126,34 @@ pub enum OutputTarget {
 /// applied and broadcast by the owning document, so a circuit that wrote back
 /// would silently fork the mirrored world.
 ///
-/// Invariant: whenever a method returns, the bindings describe the circuit
-/// exactly as it is; a rejected assembly leaves both untouched.
+/// Invariant: whenever a method returns, the bindings and the earth node
+/// describe the circuit exactly as it is; a rejected assembly leaves them
+/// untouched.
 #[derive(Debug)]
 pub struct WorldCircuit {
     circuit: Circuit,
     bindings: CircuitBindings,
+    /// Common earth node shared by every grounding resistor.
+    ///
+    /// Created with the first grounding branch and removed with the last one;
+    /// while it exists it is the only preferred reference node. `None` means the
+    /// world has no grounding point, and core chooses every island's reference
+    /// itself.
+    earth: Option<Id<CoreNode>>,
 }
 
 impl WorldCircuit {
     /// Builds the circuit and the bindings of a whole world.
     ///
     /// `config` is the owning document's simulation configuration. The build
-    /// runs in a fixed order -- a core node per world net, then every element,
-    /// then every line -- because element assembly attaches primitives to net
-    /// nodes and line assembly to port nodes. This is the only whole-world
-    /// builder: it is used when a document is inserted or loaded, and to recover
-    /// after the incremental state was lost.
+    /// runs in a fixed order -- a core node per world net, then every element
+    /// (with its grounding resistors), then every line (with its shunt branches
+    /// and grounding resistors) -- because element assembly attaches primitives
+    /// to net nodes and line assembly to port nodes. The shared earth node is
+    /// created by the first grounding branch and marked as the preferred
+    /// reference. This is the only whole-world builder: it is used when a
+    /// document is inserted or loaded, and to recover after the incremental state
+    /// was lost.
     pub fn new(world: &World, config: Config) -> Result<WorldCircuit, Diagnostics> {
         let _ = (world, config);
         todo!("build the circuit and the bindings from the whole world")
@@ -143,8 +165,9 @@ impl WorldCircuit {
     /// This is the open path: the netlist and bindings are built exactly like
     /// [`WorldCircuit::new`], then passed to
     /// [`Circuit::from_netlist_and_state`] so the simulation resumes at the saved
-    /// time instead of restarting from the initial-value plan. A state whose
-    /// layout does not match the rebuilt netlist is rejected.
+    /// time instead of restarting from the initial-value plan. The rebuilt
+    /// netlist includes the grounding helpers, so a state saved from a different
+    /// netlist is rejected by the same layout check.
     pub fn from_world_and_state(
         world: &World,
         config: Config,
@@ -167,13 +190,17 @@ impl WorldCircuit {
     /// Adds the core counterpart of a newly added world element.
     ///
     /// The world already holds the instance and every net it is attached to. One
-    /// core node is created per [`Element::nodes`] entry, one core element per
+    /// core node is created per element-private node slot, one core element per
     /// electrical primitive, and every primitive terminal is connected to the
-    /// node of the internal network it declares; structural primitives such as
-    /// grounding occupy no core element and only mark the reference preference.
-    /// A port group that is already connected joins the core node of its net,
-    /// which may merge two zero-impedance components; a free port group keeps a
-    /// node of its own.
+    /// node of the internal network it declares. Each structural
+    /// [`ccineud_common::registry::element::ElementPrimitive::Ground`] primitive
+    /// produces one core resistor between the node of its internal network and
+    /// the shared earth node; the earth node is created by the first such
+    /// resistor and marked as the preferred reference. The resistance expression
+    /// is evaluated against the instance parameters, and a zero value is an ideal
+    /// contact. A port group that is already connected joins the core node of its
+    /// net, which may merge two zero-impedance components; a free port group
+    /// keeps a node of its own.
     pub fn new_element(&mut self, world: &World, element: Id<Element>) -> Result<(), Diagnostics> {
         let _ = (self, world, element);
         todo!("assemble one element instance and record its bindings")
@@ -183,9 +210,11 @@ impl WorldCircuit {
     /// changed.
     ///
     /// A parameter change may add, remove or reshape the electrical primitives,
-    /// so the old primitives, nodes and bindings are dropped before the instance
-    /// is assembled again. The call is idempotent: it ends in exactly the state
-    /// [`WorldCircuit::new_element`] would have produced for the same world.
+    /// so the old primitives, nodes, grounding resistors and bindings are dropped
+    /// before the instance is assembled again. The earth node is created or
+    /// removed as the resulting set of grounding branches requires. The call is
+    /// idempotent: it ends in exactly the state [`WorldCircuit::new_element`]
+    /// would have produced for the same world.
     pub fn update_element(
         &mut self,
         world: &World,
@@ -197,10 +226,12 @@ impl WorldCircuit {
 
     /// Removes the core counterpart of a world element that was removed.
     ///
-    /// Every primitive, node and binding owned by the instance is dropped. A net
-    /// that shared a core node with one of its port groups survives: it moves to
-    /// a representative node of its remaining component, so no live net keeps a
-    /// dangling node.
+    /// Every primitive, node, grounding resistor and binding owned by the
+    /// instance is dropped. Its grounding branches are removed with it; when the
+    /// last grounding branch of the whole circuit disappears, the earth node is
+    /// removed and the preference cleared. A net that shared a core node with one
+    /// of its port groups survives: it moves to a representative node of its
+    /// remaining component, so no live net keeps a dangling node.
     pub fn delete_element(
         &mut self,
         world: &World,
@@ -215,6 +246,9 @@ impl WorldCircuit {
     /// Moving the element, or changing which waypoint a line uses, changes the
     /// polyline and therefore the electrical length of every line that touches
     /// it; each such line is rebuilt through [`WorldCircuit::update_line`].
+    /// Rebuilding a line includes its shunt branches and grounding resistors, so
+    /// a grounding resistance that depends on the geometric length follows the
+    /// moved element.
     pub fn move_element(&mut self, world: &World, moved: Id<Element>) -> Result<(), Diagnostics> {
         let _ = (self, world, moved);
         todo!("rebuild every line attached to the moved element")
@@ -222,12 +256,19 @@ impl WorldCircuit {
 
     /// Adds the core counterpart of a newly added world line.
     ///
-    /// A line is one series branch: the definition's characteristics are
-    /// evaluated against the instance parameters and the geometric length of the
-    /// route, and the result becomes the line's branch elements, whose terminals
-    /// attach to the core nodes of the two endpoint ports. The length comes from
-    /// [`World::line_length_m`], which uses the element transforms and the
-    /// world's own behavior pack; the client resource pack plays no part.
+    /// The definition's characteristics are evaluated against the instance
+    /// parameters and the geometric length of the route and become the line's
+    /// series branch elements; the line also gets one shunt capacitor network per
+    /// endpoint (half the shunt capacitance each) on a private reference node.
+    /// Each reference node is a grounding point: it is connected through a
+    /// grounding resistor (the characteristics' grounding resistance) to the
+    /// shared earth node, which is created on demand and marked as the preferred
+    /// reference. The series branches attach to the core nodes of the two
+    /// endpoint ports.
+    ///
+    /// The length comes from [`World::line_length_m`], which uses the element
+    /// transforms and the world's own behavior pack; the client resource pack
+    /// plays no part.
     pub fn new_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
         let _ = (self, world, line);
         todo!("build one line's branch element and record its bindings")
@@ -237,7 +278,8 @@ impl WorldCircuit {
     ///
     /// Used after a parameter change, an endpoint change or a waypoint change:
     /// all three can change either the characteristics or the terminal nodes.
-    /// The old branches and the binding are dropped first.
+    /// The old branches, the shunt branches with their private reference nodes,
+    /// the grounding resistors and the binding are dropped first.
     pub fn update_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
         let _ = (self, world, line);
         todo!("drop and re-build one line's branch element")
@@ -245,8 +287,11 @@ impl WorldCircuit {
 
     /// Removes the core counterpart of a world line that was removed.
     ///
-    /// The branch elements and the binding are dropped; the endpoint port nodes
-    /// belong to their elements and stay untouched.
+    /// The series branch elements, the shunt capacitor networks with their
+    /// private reference nodes, the grounding resistors and the binding are
+    /// dropped; when the last grounding branch of the whole circuit disappears,
+    /// the earth node is removed and the preference cleared. The endpoint port
+    /// nodes belong to their elements and stay untouched.
     pub fn delete_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
         let _ = (self, world, line);
         todo!("remove one line's branch elements and binding")
@@ -275,6 +320,9 @@ impl WorldCircuit {
     /// the affected [`CircuitBindings::nets`], [`ElementBinds::port_node`] and
     /// [`ElementBinds::net_node`] entries are rewritten to it. Duplicate node
     /// values are the normal result when a port group shorts several nets.
+    /// Grounding resistors and line branch terminals are ordinary terminals of
+    /// the merged component and migrate with it; their bindings store core
+    /// element handles, so only the core connections change.
     pub fn attach_terminal(
         &mut self,
         world: &World,
@@ -289,6 +337,8 @@ impl WorldCircuit {
     /// Detaching a port splits its zero-impedance component: the port group takes
     /// a node of its own again, shared by every internal network of that group,
     /// while the net keeps its node. The affected bindings are rewritten.
+    /// Grounding and line-branch terminals on the split-off group move to its new
+    /// node as well.
     pub fn detach_terminal(
         &mut self,
         world: &World,
@@ -347,7 +397,8 @@ impl WorldCircuit {
     /// their `values` are reused: the caller keeps one buffer per document, so a
     /// steady-state frame allocates nothing. The core declares columns per core
     /// element; the bindings are the only way back to the world object that owns
-    /// them.
+    /// them. Internal helpers such as grounding resistors emit no terminal
+    /// column.
     pub fn outputs(&mut self, out: &mut Vec<OutputColumn>) -> Result<(), Diagnostics> {
         let _ = (self, out);
         todo!("refresh the output columns and group them by world object")
@@ -356,9 +407,11 @@ impl WorldCircuit {
     /// Converts core diagnostics into wire diagnostics, overwriting `out`.
     ///
     /// The reverse lookup (core handle to world handle) is a one-shot scan of the
-    /// one-way bindings, not a cached table. The world handle is then translated
-    /// with the session's identity tables; a diagnostic whose target no longer
-    /// exists keeps only its code, message and time.
+    /// one-way bindings, not a cached table. A diagnostic on an internal helper
+    /// such as a grounding resistor is attributed to the element or line that
+    /// owns it. The world handle is then translated with the session's identity
+    /// tables; a diagnostic whose target no longer exists keeps only its code,
+    /// message and time.
     pub fn diagnostics_to_wire(
         &self,
         diagnostics: &Diagnostics,
@@ -374,9 +427,11 @@ impl WorldCircuit {
     /// world.
     ///
     /// Read-only and non-recursive: the circuit shape must match the bindings,
-    /// the bindings must cover exactly the elements, lines and nets the circuit
-    /// models, and every bound handle must still be live in `world`. Returns the
-    /// violated invariant.
+    /// the bindings must cover exactly the elements, lines, nets and grounding
+    /// branches the circuit models, and every bound handle must still be live.
+    /// The earth node is `Some` exactly when at least one grounding branch
+    /// exists; while it exists it is a live node, the only preferred reference,
+    /// and every grounding branch returns to it. Returns the violated invariant.
     pub fn check_invariants(&self, world: &World) -> Result<(), &'static str> {
         let _ = (self, world);
         todo!("compare circuit shape and binding coverage")

@@ -13,12 +13,13 @@ use super::tag::TagSet;
 use super::L10nKey;
 use super::RegistryKey;
 
-/// Per-length electrical characteristics of a line definition.
+/// Electrical characteristics of a line definition.
 ///
-/// Only the series branch and the shunt capacitance belong to the first
-/// version; there is deliberately no shunt conductance. The π-model shunt
-/// branches are connected once the grounding scheme is fixed, but the
-/// capacitance is part of the schema, the content hash and validation now.
+/// The series branch and the π-model shunt capacitance belong to the first
+/// version; there is deliberately no shunt conductance. Each endpoint's shunt
+/// capacitor has a reference terminal that is a grounding point: main connects
+/// it through a grounding resistor to the circuit-wide earth node, and the
+/// resistance value is part of this schema, the content hash and validation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Characteristics {
     /// Series resistance, in ohm per kilometre.
@@ -27,6 +28,11 @@ pub struct Characteristics {
     pub l_per_km: Function,
     /// Shunt capacitance, in farad per kilometre.
     pub shunt_capacitance: Function,
+    /// Grounding resistance of each shunt-capacitor reference terminal, in ohm.
+    ///
+    /// Both endpoints use the same value. This is a resistance, not a
+    /// per-kilometre quantity.
+    pub grounding_resistance: Function,
 }
 
 /// One line definition.
@@ -53,7 +59,7 @@ pub struct LineDef {
 }
 
 /// Encoded in declaration order: `resistance`, `l_per_km`,
-/// `shunt_capacitance`.
+/// `shunt_capacitance`, `grounding_resistance`.
 impl ccineud_util::io::Encode for Characteristics {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,

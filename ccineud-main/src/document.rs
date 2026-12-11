@@ -17,11 +17,11 @@
 //!
 //! An element instance is not "one core element". It is a small subgraph:
 //! external ports ([`Element::nets`]), element-private internal networks
-//! ([`Element::internal_nets`]), the nodes those networks and port groups meet
-//! at ([`Element::nodes`]), and the electrical and structural primitives of the
-//! definition. [`crate::world::ElementBinds`] records the core counterpart of
-//! every part of that subgraph, in definition order, so a later local update can
-//! replace one instance without disturbing its neighbours.
+//! ([`Element::internal_nets`]), the node slots those networks and port groups
+//! meet at ([`Element::node_count`]), and the electrical and structural
+//! primitives of the definition. [`crate::world::ElementBinds`] records the core
+//! counterpart of every part of that subgraph, in definition order, so a later
+//! local update can replace one instance without disturbing its neighbours.
 //!
 //! ## Tick responsibilities
 //!

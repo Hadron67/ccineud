@@ -178,7 +178,9 @@ pub struct LccArgs {
 /// Electrical variants mirror the built-in variants of `ccineud-core` and are
 /// turned into one core element each; the expression parameters are evaluated
 /// when the object is placed and when a parameter changes. Structural variants
-/// are interpreted by main and never reach the core as elements.
+/// are interpreted by main and occupy no electrical-primitive slot; a
+/// [`ElementPrimitive::Ground`] additionally produces one grounding resistor,
+/// which main connects to the circuit-wide earth node.
 ///
 /// There is no separate constant-power load variant: a load is content built
 /// from the RLC primitives. [`ElementPrimitive::Source`] is a reserved variant
@@ -273,7 +275,17 @@ pub enum ElementPrimitive {
         args: LccArgs,
     },
     /// Structural: grounding point of an internal network.
+    ///
+    /// Main builds one grounding resistor per primitive between the node of
+    /// `net` and the circuit-wide earth node, and marks that earth node as the
+    /// preferred reference. Grounding points and reference nodes are distinct
+    /// concepts: the grounded network is not the reference itself.
     Ground {
+        /// Grounding resistance in ohm; `0` is an ideal contact.
+        ///
+        /// The expression produces an `F64`; out-of-range values are rejected
+        /// when the primitive is expanded.
+        resistance: Function,
         /// Internal network being grounded.
         net: InternalNet,
     },
@@ -381,11 +393,12 @@ impl ElementDef {
         todo!("scan the primitives and the port groups for the largest internal net index")
     }
 
-    /// Number of electrical primitives, i.e. the length of the core binding
-    /// vector of one instance.
+    /// Number of electrical primitives, i.e. the length of the per-instance
+    /// binding vector of electrical primitives.
     ///
-    /// Structural primitives ([`ElementPrimitive::Ground`]) are interpreted by
-    /// main and produce no core element, so they do not occupy a binding slot.
+    /// Structural primitives ([`ElementPrimitive::Ground`]) do not occupy this
+    /// vector. Each of them still produces one core grounding resistor, which
+    /// main binds separately.
     pub fn electrical_primitive_count(&self) -> usize {
         let _ = self;
         todo!("count the non-structural primitives")
