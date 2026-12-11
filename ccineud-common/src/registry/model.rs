@@ -14,6 +14,8 @@
 //! through the output port. Position, normal and direction are model-local; the
 //! world transform of the object maps them into the world.
 
+use ccineud_util::io::Error as CodecError;
+
 use crate::expression::Function;
 use crate::math::{Aabb, Rgba, Vec2, Vec3};
 
@@ -150,8 +152,54 @@ impl ccineud_util::io::Encode for ModelShape {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the model shape tag and its fields in declaration order")
+        match self {
+            ModelShape::Extrude {
+                outline,
+                base,
+                height,
+                color,
+            } => {
+                0u8.encode(sink)?;
+                outline.encode(sink)?;
+                base.encode(sink)?;
+                height.encode(sink)?;
+                color.encode(sink)
+            }
+            ModelShape::Box {
+                center,
+                size,
+                color,
+            } => {
+                1u8.encode(sink)?;
+                center.encode(sink)?;
+                size.encode(sink)?;
+                color.encode(sink)
+            }
+            ModelShape::Cylinder {
+                base,
+                radius,
+                height,
+                color,
+            } => {
+                2u8.encode(sink)?;
+                base.encode(sink)?;
+                radius.encode(sink)?;
+                height.encode(sink)?;
+                color.encode(sink)
+            }
+            ModelShape::Line {
+                from,
+                to,
+                width,
+                color,
+            } => {
+                3u8.encode(sink)?;
+                from.encode(sink)?;
+                to.encode(sink)?;
+                width.encode(sink)?;
+                color.encode(sink)
+            }
+        }
     }
 }
 
@@ -159,8 +207,32 @@ impl ccineud_util::io::Decode for ModelShape {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the model shape tag and its fields, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(ModelShape::Extrude {
+                outline: Vec::<Vec2<f32>>::decode(source)?,
+                base: f32::decode(source)?,
+                height: f32::decode(source)?,
+                color: Rgba::decode(source)?,
+            }),
+            1 => Ok(ModelShape::Box {
+                center: Vec3::decode(source)?,
+                size: Vec3::decode(source)?,
+                color: Rgba::decode(source)?,
+            }),
+            2 => Ok(ModelShape::Cylinder {
+                base: Vec3::decode(source)?,
+                radius: f32::decode(source)?,
+                height: f32::decode(source)?,
+                color: Rgba::decode(source)?,
+            }),
+            3 => Ok(ModelShape::Line {
+                from: Vec3::decode(source)?,
+                to: Vec3::decode(source)?,
+                width: f32::decode(source)?,
+                color: Rgba::decode(source)?,
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -187,8 +259,9 @@ impl ccineud_util::io::Encode for ModelPort {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the model port in declaration order")
+        self.position.encode(sink)?;
+        self.normal.encode(sink)?;
+        self.direction.encode(sink)
     }
 }
 
@@ -196,8 +269,11 @@ impl ccineud_util::io::Decode for ModelPort {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the model port in declaration order")
+        Ok(ModelPort {
+            position: Vec3::decode(source)?,
+            normal: Vec3::decode(source)?,
+            direction: Vec3::decode(source)?,
+        })
     }
 }
 
@@ -208,8 +284,18 @@ impl ccineud_util::io::Encode for Model3DDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the 3D model in declaration order")
+        self.name.encode(sink)?;
+        self.primitives.encode(sink)?;
+        self.port_defs.encode(sink)?;
+        self.external_ports.encode(sink)?;
+        let waypoint_count =
+            u32::try_from(self.waypoint_ports.len()).map_err(|_| CodecError::Unsupported)?;
+        waypoint_count.encode(sink)?;
+        for (input, output) in &self.waypoint_ports {
+            input.encode(sink)?;
+            output.encode(sink)?;
+        }
+        self.bounds.encode(sink)
     }
 }
 
@@ -217,8 +303,35 @@ impl ccineud_util::io::Decode for Model3DDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the 3D model in declaration order")
+        let name = RegistryKey::<L10nKey>::decode(source)?;
+        let primitives = Vec::<ModelShape>::decode(source)?;
+        let port_defs = Vec::<ModelPort>::decode(source)?;
+        let external_ports = Vec::<ModelPortId>::decode(source)?;
+        let waypoint_count = u32::decode(source)? as usize;
+        let mut waypoint_ports = Vec::with_capacity(waypoint_count.min(4096));
+        for _ in 0..waypoint_count {
+            waypoint_ports.push((ModelPortId::decode(source)?, ModelPortId::decode(source)?));
+        }
+        let bounds = Aabb::decode(source)?;
+
+        let port_count = port_defs.len();
+        let valid = |id: &ModelPortId| (id.index() as usize) < port_count;
+        if !external_ports.iter().all(valid)
+            || !waypoint_ports
+                .iter()
+                .all(|(input, output)| valid(input) && valid(output))
+        {
+            return Err(CodecError::Malformed);
+        }
+
+        Ok(Model3DDef {
+            name,
+            primitives,
+            port_defs,
+            external_ports,
+            waypoint_ports,
+            bounds,
+        })
     }
 }
 
@@ -228,8 +341,8 @@ impl<T: ccineud_util::io::Encode> ccineud_util::io::Encode for Selector<T> {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the selector in declaration order")
+        self.predicate.encode(sink)?;
+        self.data.encode(sink)
     }
 }
 
@@ -237,7 +350,9 @@ impl<T: ccineud_util::io::Decode> ccineud_util::io::Decode for Selector<T> {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the selector in declaration order")
+        Ok(Selector {
+            predicate: Function::decode(source)?,
+            data: T::decode(source)?,
+        })
     }
 }

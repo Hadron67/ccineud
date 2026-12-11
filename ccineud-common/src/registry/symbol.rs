@@ -35,6 +35,7 @@
 //! `predicate == None` so that a symbol is always renderable. The predicate is
 //! evaluated against the element's parameters and declared output values.
 
+use ccineud_util::io::Error as CodecError;
 use ccineud_util::str::Str;
 
 use crate::expression::Function;
@@ -224,9 +225,16 @@ impl OneLineSymbolDef {
     /// closure that evaluates it against the object's parameters and declared
     /// outputs. The fallback variant makes the result always `Some` for a
     /// validated symbol.
-    pub fn select_variant(&self, select: impl FnMut(&Function) -> bool) -> Option<&SymbolVariant> {
-        let _ = select;
-        todo!("walk the variants in order and return the first matching one")
+    pub fn select_variant(
+        &self,
+        mut select: impl FnMut(&Function) -> bool,
+    ) -> Option<&SymbolVariant> {
+        self.variants
+            .iter()
+            .find(|variant| match &variant.predicate {
+                Some(predicate) => select(predicate),
+                None => true,
+            })
     }
 }
 
@@ -235,8 +243,11 @@ impl ccineud_util::io::Encode for TextAlign {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the alignment tag: Left = 0, Center = 1, Right = 2")
+        match self {
+            TextAlign::Left => 0u8.encode(sink),
+            TextAlign::Center => 1u8.encode(sink),
+            TextAlign::Right => 2u8.encode(sink),
+        }
     }
 }
 
@@ -244,8 +255,12 @@ impl ccineud_util::io::Decode for TextAlign {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the alignment tag and reject unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(TextAlign::Left),
+            1 => Ok(TextAlign::Center),
+            2 => Ok(TextAlign::Right),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -255,8 +270,8 @@ impl ccineud_util::io::Encode for StrokeStyle {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the stroke style in declaration order")
+        self.color.encode(sink)?;
+        self.width.encode(sink)
     }
 }
 
@@ -264,8 +279,10 @@ impl ccineud_util::io::Decode for StrokeStyle {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the stroke style in declaration order")
+        Ok(StrokeStyle {
+            color: Rgba::decode(source)?,
+            width: f32::decode(source)?,
+        })
     }
 }
 
@@ -276,8 +293,25 @@ impl ccineud_util::io::Encode for TextPart {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the text part tag and payload")
+        match self {
+            TextPart::Literal(text) => {
+                0u8.encode(sink)?;
+                text.encode(sink)
+            }
+            TextPart::L10n(text) => {
+                1u8.encode(sink)?;
+                text.encode(sink)
+            }
+            TextPart::Number { expr, decimals } => {
+                2u8.encode(sink)?;
+                expr.encode(sink)?;
+                decimals.encode(sink)
+            }
+            TextPart::Text { expr } => {
+                3u8.encode(sink)?;
+                expr.encode(sink)
+            }
+        }
     }
 }
 
@@ -285,8 +319,18 @@ impl ccineud_util::io::Decode for TextPart {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the text part tag and payload, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(TextPart::Literal(Str::decode(source)?)),
+            1 => Ok(TextPart::L10n(Str::decode(source)?)),
+            2 => Ok(TextPart::Number {
+                expr: Function::decode(source)?,
+                decimals: u8::decode(source)?,
+            }),
+            3 => Ok(TextPart::Text {
+                expr: Function::decode(source)?,
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -316,8 +360,48 @@ impl ccineud_util::io::Encode for DrawInst {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the drawing instruction tag and payload")
+        match self {
+            DrawInst::BeginPath { stroke, fill } => {
+                0u8.encode(sink)?;
+                stroke.encode(sink)?;
+                fill.encode(sink)
+            }
+            DrawInst::EndPath => 1u8.encode(sink),
+            DrawInst::MoveTo(to) => {
+                2u8.encode(sink)?;
+                to.encode(sink)
+            }
+            DrawInst::LineTo(to) => {
+                3u8.encode(sink)?;
+                to.encode(sink)
+            }
+            DrawInst::Circle {
+                centre,
+                radius,
+                stroke,
+                fill,
+            } => {
+                4u8.encode(sink)?;
+                centre.encode(sink)?;
+                radius.encode(sink)?;
+                stroke.encode(sink)?;
+                fill.encode(sink)
+            }
+            DrawInst::Text {
+                pos,
+                size,
+                align,
+                label,
+                color,
+            } => {
+                5u8.encode(sink)?;
+                pos.encode(sink)?;
+                size.encode(sink)?;
+                align.encode(sink)?;
+                label.encode(sink)?;
+                color.encode(sink)
+            }
+        }
     }
 }
 
@@ -325,8 +409,29 @@ impl ccineud_util::io::Decode for DrawInst {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the drawing instruction tag and payload, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(DrawInst::BeginPath {
+                stroke: Option::<StrokeStyle>::decode(source)?,
+                fill: Option::<Rgba>::decode(source)?,
+            }),
+            1 => Ok(DrawInst::EndPath),
+            2 => Ok(DrawInst::MoveTo(Vec2::decode(source)?)),
+            3 => Ok(DrawInst::LineTo(Vec2::decode(source)?)),
+            4 => Ok(DrawInst::Circle {
+                centre: Vec2::decode(source)?,
+                radius: f32::decode(source)?,
+                stroke: Option::<StrokeStyle>::decode(source)?,
+                fill: Option::<Rgba>::decode(source)?,
+            }),
+            5 => Ok(DrawInst::Text {
+                pos: Vec2::decode(source)?,
+                size: f32::decode(source)?,
+                align: TextAlign::decode(source)?,
+                label: TextLabel::decode(source)?,
+                color: Rgba::decode(source)?,
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -356,8 +461,10 @@ impl ccineud_util::io::Encode for SymbolPort {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the symbol port in declaration order")
+        self.pos.encode(sink)?;
+        self.direction.encode(sink)?;
+        self.phase_group.encode(sink)?;
+        self.phase_group_port_priority.encode(sink)
     }
 }
 
@@ -365,8 +472,12 @@ impl ccineud_util::io::Decode for SymbolPort {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the symbol port in declaration order")
+        Ok(SymbolPort {
+            pos: Vec2::decode(source)?,
+            direction: Vec2::decode(source)?,
+            phase_group: u32::decode(source)?,
+            phase_group_port_priority: u32::decode(source)?,
+        })
     }
 }
 
@@ -376,8 +487,10 @@ impl ccineud_util::io::Encode for SymbolVariant {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the symbol variant in declaration order")
+        self.predicate.encode(sink)?;
+        self.shapes.encode(sink)?;
+        self.ports.encode(sink)?;
+        self.bounds.encode(sink)
     }
 }
 
@@ -385,8 +498,12 @@ impl ccineud_util::io::Decode for SymbolVariant {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the symbol variant in declaration order")
+        Ok(SymbolVariant {
+            predicate: Option::<Function>::decode(source)?,
+            shapes: Vec::<SymbolShape>::decode(source)?,
+            ports: Vec::<SymbolPort>::decode(source)?,
+            bounds: Rect::decode(source)?,
+        })
     }
 }
 
@@ -396,8 +513,8 @@ impl ccineud_util::io::Encode for OneLineSymbolDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the single-line symbol in declaration order")
+        self.name.encode(sink)?;
+        self.variants.encode(sink)
     }
 }
 
@@ -405,7 +522,9 @@ impl ccineud_util::io::Decode for OneLineSymbolDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the single-line symbol in declaration order")
+        Ok(OneLineSymbolDef {
+            name: RegistryKey::<L10nKey>::decode(source)?,
+            variants: Vec::<SymbolVariant>::decode(source)?,
+        })
     }
 }

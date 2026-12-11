@@ -67,8 +67,7 @@ impl ccineud_util::io::Encode for TagDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the tag description key")
+        self.desc.encode(sink)
     }
 }
 
@@ -76,8 +75,9 @@ impl ccineud_util::io::Decode for TagDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the tag description key")
+        Ok(TagDef {
+            desc: RegistryKey::<L10nKey>::decode(source)?,
+        })
     }
 }
 
@@ -88,8 +88,7 @@ impl ccineud_util::io::Encode for TagSet {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the tag handles in ascending index order")
+        self.sorted().encode(sink)
     }
 }
 
@@ -97,7 +96,11 @@ impl ccineud_util::io::Decode for TagSet {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the tag handles into a set")
+        let tags = Vec::<RegistryId<TagDef>>::decode(source)?;
+        let mut set = TagSet::new();
+        for tag in tags {
+            set.insert(tag);
+        }
+        Ok(set)
     }
 }

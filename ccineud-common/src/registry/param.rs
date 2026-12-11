@@ -40,8 +40,13 @@ impl ccineud_util::io::Encode for ParamDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the parameter declaration in declaration order")
+        self.name.encode(sink)?;
+        self.display_name.encode(sink)?;
+        self.typ.encode(sink)?;
+        self.default.encode(sink)?;
+        self.min.encode(sink)?;
+        self.max.encode(sink)?;
+        self.unit.encode(sink)
     }
 }
 
@@ -49,7 +54,14 @@ impl ccineud_util::io::Decode for ParamDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the parameter declaration in declaration order")
+        Ok(ParamDef {
+            name: Str::decode(source)?,
+            display_name: RegistryKey::<L10nKey>::decode(source)?,
+            typ: Type::decode(source)?,
+            default: Value::decode(source)?,
+            min: Option::<Value>::decode(source)?,
+            max: Option::<Value>::decode(source)?,
+            unit: Option::<Str>::decode(source)?,
+        })
     }
 }

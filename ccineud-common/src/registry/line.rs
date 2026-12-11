@@ -72,8 +72,10 @@ impl ccineud_util::io::Encode for Characteristics {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the line characteristics in declaration order")
+        self.resistance.encode(sink)?;
+        self.l.encode(sink)?;
+        self.shunt_capacitance.encode(sink)?;
+        self.grounding_resistance.encode(sink)
     }
 }
 
@@ -81,8 +83,12 @@ impl ccineud_util::io::Decode for Characteristics {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the line characteristics in declaration order")
+        Ok(Characteristics {
+            resistance: Function::decode(source)?,
+            l: Function::decode(source)?,
+            shunt_capacitance: Function::decode(source)?,
+            grounding_resistance: Function::decode(source)?,
+        })
     }
 }
 
@@ -93,8 +99,12 @@ impl ccineud_util::io::Encode for LineDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the line definition in declaration order")
+        self.name.encode(sink)?;
+        self.desc.encode(sink)?;
+        self.tags.encode(sink)?;
+        self.params.encode(sink)?;
+        self.outputs.encode(sink)?;
+        self.characteristics.encode(sink)
     }
 }
 
@@ -102,7 +112,13 @@ impl ccineud_util::io::Decode for LineDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the line definition in declaration order")
+        Ok(LineDef {
+            name: RegistryKey::<L10nKey>::decode(source)?,
+            desc: RegistryKey::<L10nKey>::decode(source)?,
+            tags: TagSet::decode(source)?,
+            params: Vec::<ParamDef>::decode(source)?,
+            outputs: Vec::<OutputDef>::decode(source)?,
+            characteristics: Characteristics::decode(source)?,
+        })
     }
 }

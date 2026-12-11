@@ -43,8 +43,10 @@ impl ccineud_util::io::Encode for OutputDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the output declaration in declaration order")
+        self.name.encode(sink)?;
+        self.unit.encode(sink)?;
+        self.typ.encode(sink)?;
+        self.expr.encode(sink)
     }
 }
 
@@ -52,7 +54,11 @@ impl ccineud_util::io::Decode for OutputDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the output declaration in declaration order")
+        Ok(OutputDef {
+            name: RegistryKey::<L10nKey>::decode(source)?,
+            unit: Option::<Str>::decode(source)?,
+            typ: Type::decode(source)?,
+            expr: Function::decode(source)?,
+        })
     }
 }

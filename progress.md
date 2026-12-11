@@ -73,7 +73,7 @@
 | 阶段 | 范围 | 状态 |
 |:--|:--|:--|
 | 1 | `common`: `math.rs`、`expression.rs` | done |
-| 2 | `common`: `registry/{param,output,tag,line,model,symbol}.rs` 编解码 | pending |
+| 2 | `common`: `registry/{param,output,tag,line,model,symbol}.rs` 编解码 | done |
 | 3 | `common`: `registry/{element,tile,mod}.rs` | pending |
 | 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | pending |
 | 5 | `common`: `world/{terrain,geometry}.rs` | pending |
@@ -227,3 +227,50 @@
   `todo!()`（本阶段范围外，HEAD 已存在）。
 - **遗留**：`cargo test -p ccineud-common` 需等 `world/mod.rs` 实现后才能全绿；`EvalError::NotFinite`
   目前没有指令会产生（按 IEEE 契约保留）。
+
+### 阶段 2：common 资源包与注册表编解码
+
+- **范围**：`ccineud-common/src/registry/{param,output,tag,line,model,symbol}.rs` 的 35 个
+  `todo!()`（param 2、output 2、tag 4、line 4、model 8、symbol 15）；未改动 `registry/mod.rs`、
+  `element.rs`、`tile.rs`。
+- **决定**：
+  - 所有结构体严格按字段声明顺序写读，直接复用 `ccineud_util::io` 已有的
+    `Encode`/`Decode`；`Option<T>` 沿用基础实现的 `u8` 标签（`0` = `None`，`1` = `Some`），
+    `Vec`/`Str`/`String`/`RegistryKey`/`L10nKey`/`RegistryId`/`ModelPortId` 同样复用基础实现。
+  - 枚举按变体声明顺序写 `u8` 标签，未知标签返回 `CodecError::Malformed`：
+    `ModelShape` Extrude 0 / Box 1 / Cylinder 2 / Line 3；`TextAlign` Left 0 / Center 1 /
+    Right 2；`TextPart` Literal 0 / L10n 1 / Number 2 / Text 3；`DrawInst` BeginPath 0 /
+    EndPath 1 / MoveTo 2 / LineTo 3 / Circle 4 / Text 5。
+  - 字段内的结构体（`StrokeStyle`、`TextLabel`、`Function`、`Vec2`/`Vec3`/`Rgba`/`Aabb`/`Rect`）
+    一律走各自的既有编解码，不再包一层长度或标签。
+  - `TagSet` 编码为与 `Vec` 相同的布局（`u32` 数量 + 按 `RegistryId` 索引升序的句柄），解码时
+    逐个插入 `HashSet` 去重；不要求输入升序，重复项静默合并（与 `ccineud_util::set::Set` 的
+    既有做法一致）。
+  - `Model3DDef::waypoint_ports` 是 `Vec<(ModelPortId, ModelPortId)>`，而 `ccineud_util::io`
+    没有元组的 `Encode`/`Decode` 实现，因此在结构体内手工编码：`u32` 数量 + 每对的 `input`、
+    `output` 两个 `u16`；解码按数量循环读对，`with_capacity` 与 `Vec` 实现一样取
+    `len.min(4096)`，超出 `u32` 数量上限时编码返回 `Unsupported`。
+  - `Model3DDef` 解码做越界检查：`external_ports` 与 `waypoint_ports` 里的每个 `ModelPortId`
+    必须小于 `port_defs.len()`，否则 `Malformed`（对应模块文档的锚点契约；查询接口
+    `external_port`/`waypoint_ports` 仍保留 `Option` 返回）。
+  - 语义校验不在解码里做，留给 `BehaviorPack::validate`：参数默认值/上下界的类型与大小关系
+    （`BadDefault`）、表达式的形参解析（`BadExpression`）、以及符号“最后一个变体是
+    `None`”这类内容契约（`select_variant` 的 doc 明确说不需要额外校验）。
+  - `select_variant` 用迭代器 `find` 按声明顺序检查：`predicate == Some` 时调用传入的闭包，
+    `None` 无条件命中，因此结果总是声明顺序上的第一个成立项。
+  - 未新增 `pub` 项；只在 `model.rs`、`symbol.rs` 新增 `use ccineud_util::io::Error as CodecError`。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅既有 warning，新代码无 warning）。
+  - `cargo test -p ccineud-common`：3 通过、1 失败，失败项仍是已知的
+    `world::tests::a_new_world_is_paused_at_zero_and_owns_its_behavior_pack`（`world/mod.rs`
+    测试体 `todo!()`，本阶段范围外）；除此之外全绿。
+  - `cargo test -p ccineud-core` 全绿（6 通过、2 ignored）。
+  - 另写了临时集成测试做往返验证：6 个文件的所有类型（含全部枚举变体、`Option` 的
+    `None`/`Some`、乱序输入的 `TagSet`、模型端口越界拒绝、`select_variant` 顺序与 fallback），
+    全部通过后删除，未进入提交。
+- **遗留**：
+  - `Str` 解码只产生 `Str::Dynamic`，所以用 `Str::Static` 构造的值经往返后与原文 `!=`
+    （字节形式一致）；这是 `ccineud-util` 既有行为。
+  - `registry/{mod,element,tile}.rs` 的编解码与 `BehaviorPack` 的 `validate`/`recompute_hash`
+    仍未实现，留待阶段 3。
+
