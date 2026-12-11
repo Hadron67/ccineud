@@ -32,8 +32,6 @@ const OMEGA_50: f64 = TAU * 50.0;
 
 /// Simulation step used by both the numeric build and `Circuit::advance`.
 const DT: f64 = 1.0e-3;
-/// Retry budget of the benchmark steps.
-const MAX_ATTEMPTS: u32 = 8;
 /// Soil resistivity, ohm * metre.
 const RHO: f64 = 100.0;
 /// Equivalent electrode radius, metre.
@@ -233,9 +231,6 @@ struct StepStats {
     /// `modify_element` + `finish_edits` + the next `advance`, i.e. a
     /// station move that only changes the grounding matrix.
     redo: Duration,
-    refactorizations: u64,
-    /// Refactorisations that happened during the timed steady-state loop.
-    step_refactors: u64,
     /// Sum of the load-current envelopes after the steps; a sanity check that
     /// both grounding models describe nearly the same circuit.
     load_current: f64,
@@ -249,23 +244,16 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
 
     // Let the RL transients settle and make sure no lazy rebuild is timed.
     for _ in 0..5 {
-        world
-            .advance(DT, Scheme::Trapezoidal, MAX_ATTEMPTS)
-            .expect("advance");
+        world.advance(DT, Scheme::Trapezoidal).expect("advance");
     }
 
-    let step_before = world.state().refactorizations;
     let start = Instant::now();
     for _ in 0..STEPS {
-        world
-            .advance(DT, Scheme::Trapezoidal, MAX_ATTEMPTS)
-            .expect("step");
+        world.advance(DT, Scheme::Trapezoidal).expect("step");
     }
     let step = start.elapsed() / STEPS as u32;
-    let step_refactors = world.state().refactorizations - step_before;
     let load_current = load_current_sum(&mut world, &case.loads);
 
-    let before = world.state().refactorizations;
     let start = Instant::now();
     let new_data = match case.model {
         Model::Star => ElementData::resistor(self_resistance() * 1.01),
@@ -275,17 +263,14 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
     world.modify_element(element, new_data);
     world.finish_edits().expect("commit");
     world
-        .advance(DT, Scheme::Trapezoidal, MAX_ATTEMPTS)
+        .advance(DT, Scheme::Trapezoidal)
         .expect("advance after edit");
     let redo = start.elapsed();
-    let after = world.state().refactorizations;
 
     StepStats {
         load,
         step,
         redo,
-        refactorizations: after - before,
-        step_refactors,
         load_current,
     }
 }
@@ -334,7 +319,7 @@ fn main() {
     };
 
     println!(
-        "n,model,x_ac,blocks,skipped,k_nnz,fill_nnz,compile_us,numeric_us,solve_us,load_us,step_us,redo_us,refactorizations,step_refactors,load_current"
+        "n,model,x_ac,blocks,skipped,k_nnz,fill_nnz,compile_us,numeric_us,solve_us,load_us,step_us,redo_us,load_current"
     );
 
     for n in sizes {
@@ -343,7 +328,7 @@ fn main() {
             let stats = compile_stats(&case.netlist, &config);
             let steps = step_stats(&case, &config);
             println!(
-                "{n},{},{},{},{},{},{},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{},{},{:.6}",
+                "{n},{},{},{},{},{},{},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.6}",
                 model.name(),
                 stats.x_ac,
                 stats.blocks,
@@ -356,8 +341,6 @@ fn main() {
                 micros(steps.load),
                 micros(steps.step),
                 micros(steps.redo),
-                steps.refactorizations,
-                steps.step_refactors,
                 steps.load_current,
             );
         }

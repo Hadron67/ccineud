@@ -11,7 +11,6 @@
 //! composes these codecs.
 
 use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};
-use crate::diag::{Warning, WarningKind};
 use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::model::{
@@ -31,46 +30,8 @@ fn encode_len<W: Write + ?Sized>(len: usize, sink: &mut W) -> Result<(), CodecEr
 }
 
 // ---------------------------------------------------------------------------
-// Warnings and small enums
+// Small enums
 // ---------------------------------------------------------------------------
-
-impl Encode for WarningKind {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let tag: u8 = match self {
-            WarningKind::LimitSaturated => 0,
-            WarningKind::StepRejected => 1,
-            WarningKind::FrequencyUpdateSkipped => 2,
-        };
-        tag.encode(sink)
-    }
-}
-
-impl Decode for WarningKind {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(WarningKind::LimitSaturated),
-            1 => Ok(WarningKind::StepRejected),
-            2 => Ok(WarningKind::FrequencyUpdateSkipped),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-impl Encode for Warning {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.kind.encode(sink)?;
-        self.element.encode(sink)
-    }
-}
-
-impl Decode for Warning {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Warning {
-            kind: WarningKind::decode(source)?,
-            element: Option::<Id<Element>>::decode(source)?,
-        })
-    }
-}
 
 impl Encode for Scheme {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
@@ -611,11 +572,6 @@ impl Encode for State {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         self.phi.encode(sink)?;
         self.omega.encode(sink)?;
-        self.dt.encode(sink)?;
-        self.scheme.encode(sink)?;
-        self.step_count.encode(sink)?;
-        self.rejected_steps.encode(sink)?;
-        self.refactorizations.encode(sink)?;
         self.omega_update_in.encode(sink)?;
         self.x_dc.encode(sink)?;
         self.x_ac.encode(sink)?;
@@ -624,8 +580,7 @@ impl Encode for State {
         self.z.encode(sink)?;
         self.y.encode(sink)?;
         self.y_prev.encode(sink)?;
-        self.columns.encode(sink)?;
-        self.warnings.encode(sink)
+        self.columns.encode(sink)
     }
 }
 
@@ -634,11 +589,6 @@ impl Decode for State {
         Ok(State {
             phi: f64::decode(source)?,
             omega: f64::decode(source)?,
-            dt: f64::decode(source)?,
-            scheme: Scheme::decode(source)?,
-            step_count: u64::decode(source)?,
-            rejected_steps: u64::decode(source)?,
-            refactorizations: u64::decode(source)?,
             omega_update_in: f64::decode(source)?,
             x_dc: Vec::<f64>::decode(source)?,
             x_ac: Vec::<Complex64>::decode(source)?,
@@ -648,7 +598,6 @@ impl Decode for State {
             y: Vec::<f64>::decode(source)?,
             y_prev: Vec::<f64>::decode(source)?,
             columns: Vec::<f64>::decode(source)?,
-            warnings: Vec::<Warning>::decode(source)?,
             numbering_version: 0,
             columns_dirty: true,
         })
@@ -659,7 +608,7 @@ impl Decode for State {
 mod tests {
     use super::{
         Channel, Complex64, Config, ElementData, Generator, HMode, InitTarget, InitialPlan,
-        InitialValue, Lcc, Mat, Netlist, Scheme, Segment, State, Vsc, Warning, WarningKind,
+        InitialValue, Lcc, Mat, Netlist, Segment, State, Vsc,
     };
     use crate::model::{Element, Node};
     use ccineud_util::id::Id;
@@ -791,28 +740,15 @@ mod tests {
             columns: vec![1.5, 2.5],
             phi: 0.25,
             omega: 2.0,
-            dt: 0.01,
-            scheme: Scheme::ImplicitEuler,
-            step_count: 7,
-            rejected_steps: 2,
-            refactorizations: 5,
             omega_update_in: 0.03,
             numbering_version: 9,
             columns_dirty: false,
-            warnings: vec![
-                Warning::new(WarningKind::LimitSaturated).with_element(Id::<Element>::new(1))
-            ],
         }
     }
 
     fn assert_state_eq(left: &State, right: &State) {
         assert_eq!(left.phi.to_bits(), right.phi.to_bits());
         assert_eq!(left.omega.to_bits(), right.omega.to_bits());
-        assert_eq!(left.dt.to_bits(), right.dt.to_bits());
-        assert_eq!(left.scheme, right.scheme);
-        assert_eq!(left.step_count, right.step_count);
-        assert_eq!(left.rejected_steps, right.rejected_steps);
-        assert_eq!(left.refactorizations, right.refactorizations);
         assert_eq!(
             left.omega_update_in.to_bits(),
             right.omega_update_in.to_bits()
@@ -825,7 +761,6 @@ mod tests {
         assert_eq!(left.y, right.y);
         assert_eq!(left.y_prev, right.y_prev);
         assert_eq!(left.columns, right.columns);
-        assert_eq!(left.warnings, right.warnings);
     }
 
     #[test]
@@ -853,17 +788,6 @@ mod tests {
         assert_state_eq(&state, &decoded);
         assert_eq!(decoded.numbering_version, 0);
         assert!(decoded.columns_dirty);
-    }
-
-    #[test]
-    fn warnings_round_trip() {
-        let warning = Warning::new(WarningKind::StepRejected);
-        let bytes = warning.to_bytes().unwrap();
-        assert_eq!(Warning::from_bytes(&bytes).unwrap(), warning);
-        let attributed =
-            Warning::new(WarningKind::LimitSaturated).with_element(Id::<Element>::new(2));
-        let bytes = attributed.to_bytes().unwrap();
-        assert_eq!(Warning::from_bytes(&bytes).unwrap(), attributed);
     }
 
     #[test]
@@ -900,11 +824,8 @@ mod tests {
                     &crate::model::ctx::EMPTY_MAT,
                 )
             }
-            fn outputs<'a>(
-                &self,
-                _ctx: crate::model::OutputCtx<'a>,
-            ) -> (&'a [f64], &'a [WarningKind]) {
-                (&[], &[])
+            fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> &'a [f64] {
+                &[]
             }
             fn clone_box(&self) -> Box<dyn crate::model::ElementOp> {
                 Box::new(Dynamic)

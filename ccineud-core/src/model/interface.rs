@@ -433,28 +433,15 @@ pub(super) fn generator_residual<'a>(
 }
 
 /// Output columns of a generator.
-pub(super) fn generator_outputs<'a>(
-    generator: &Generator,
-    ctx: OutputCtx<'a>,
-) -> (&'a [f64], &'a [crate::diag::WarningKind]) {
-    let OutputCtx { source, y, .. } = ctx;
-    let u = source.u;
-    let work = source.work;
+pub(super) fn generator_outputs<'a>(generator: &Generator, ctx: OutputCtx<'a>) -> &'a [f64] {
+    let OutputCtx { u, y, work, .. } = ctx;
     if generator.overflow() {
-        return (&work.out, &work.warnings);
+        return &work.out;
     }
     let delta = u.first().copied().unwrap_or(0.0);
     let omega = u.get(1).copied().unwrap_or(0.0);
     let omega_e = generator.p as f64 * omega;
     let amplitude = omega_e * generator.flux;
-    work.clear_warnings();
-    // The mechanical torque is capped at `T_max`; report it while that
-    // limiter is active.
-    let torque_limited =
-        generator.p_m > 0.0 && (omega <= 0.0 || generator.p_m / omega >= generator.t_max);
-    if torque_limited {
-        work.warnings.push(crate::diag::WarningKind::LimitSaturated);
-    }
     let mut active = 0.0;
     let mut reactive = 0.0;
     for k in 0..generator.n {
@@ -472,7 +459,7 @@ pub(super) fn generator_outputs<'a>(
     work.out[2] = omega_e;
     work.out[3] = active;
     work.out[4] = reactive;
-    (&work.out, &work.warnings)
+    &work.out
 }
 
 // ---------------------------------------------------------------------------
@@ -744,42 +731,18 @@ pub(super) fn vsc_residual<'a>(vsc: &Vsc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
 }
 
 /// Output columns of a VSC.
-pub(super) fn vsc_outputs<'a>(
-    vsc: &Vsc,
-    ctx: OutputCtx<'a>,
-) -> (&'a [f64], &'a [crate::diag::WarningKind]) {
-    let OutputCtx { source, y, .. } = ctx;
-    let u = source.u;
-    let work = source.work;
+pub(super) fn vsc_outputs<'a>(vsc: &Vsc, ctx: OutputCtx<'a>) -> &'a [f64] {
+    let OutputCtx { u, y, work, .. } = ctx;
     if vsc.overflow() {
-        return (&work.out, &work.warnings);
+        return &work.out;
     }
     let n = vsc.n as usize;
-    work.clear_warnings();
-    // DC-voltage loop: report the active-power limiter while it is pinned.
-    let u_dc = real_at(y, 2 * n).max(1e-9);
-    let control = vsc.beta * (vsc.u_dc_ref - u_dc) + u[0];
-    if control.abs() > vsc.p_max {
-        work.warnings.push(crate::diag::WarningKind::LimitSaturated);
-    }
-    // Per-phase current limiter: recompute the requested current magnitude.
-    let power = u.get(1).copied().unwrap_or(0.0);
-    let reactive_per_phase = vsc.q_ref / vsc.n as f64;
-    for k in 0..n {
-        let voltage = complex_at(y, 2 * k);
-        let reactive = Complex64::new(power / vsc.n as f64, reactive_per_phase);
-        let (current, _, _, _) = ratio_sensitivities(reactive, voltage, vsc.n);
-        if current.abs() >= vsc.i_max {
-            work.warnings.push(crate::diag::WarningKind::LimitSaturated);
-            break;
-        }
-    }
     work.out[0] = u[1];
     work.out[1] = vsc.q_ref;
     work.out[2] = real_at(y, 2 * n);
     work.out[3] = real_at(y, 2 * n + 1);
     work.out[4] = u[0];
-    (&work.out, &work.warnings)
+    &work.out
 }
 
 /// Computes `s = 2*conj(S)/conj(U)` and its derivatives.
@@ -1224,15 +1187,10 @@ pub(super) fn lcc_residual<'a>(lcc: &Lcc, ctx: ResidualCtx<'a>) -> (&'a [f64], &
 }
 
 /// Output columns of a LCC.
-pub(super) fn lcc_outputs<'a>(
-    lcc: &Lcc,
-    ctx: OutputCtx<'a>,
-) -> (&'a [f64], &'a [crate::diag::WarningKind]) {
-    let OutputCtx { source, y, .. } = ctx;
-    let u = source.u;
-    let work = source.work;
+pub(super) fn lcc_outputs<'a>(lcc: &Lcc, ctx: OutputCtx<'a>) -> &'a [f64] {
+    let OutputCtx { u, y, work, .. } = ctx;
     if lcc.overflow() {
-        return (&work.out, &work.warnings);
+        return &work.out;
     }
     let n = lcc.n;
     let nf = n as f64;
@@ -1245,16 +1203,12 @@ pub(super) fn lcc_outputs<'a>(
     mean_magnitude /= nf;
     let ud0 = ideal_dc_voltage_factor(n, lcc.n_bridges) * line_voltage_factor(n) * mean_magnitude;
     let gamma = lcc.gamma_ref;
-    work.clear_warnings();
     let raw_alpha = u[0] + lcc.beta_r * (id - lcc.i_d_ref);
     let alpha = if lcc.inverter {
         pi - gamma
     } else {
         sat_real(raw_alpha, lcc.alpha_min, lcc.alpha_max)
     };
-    if !lcc.inverter && (raw_alpha < lcc.alpha_min || raw_alpha > lcc.alpha_max) {
-        work.warnings.push(crate::diag::WarningKind::LimitSaturated);
-    }
     let ud = if lcc.inverter {
         -ud0 * gamma.cos()
     } else {
@@ -1269,5 +1223,5 @@ pub(super) fn lcc_outputs<'a>(
     work.out[3] = id;
     work.out[4] = active;
     work.out[5] = reactive;
-    (&work.out, &work.warnings)
+    &work.out
 }

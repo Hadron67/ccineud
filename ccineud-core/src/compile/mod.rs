@@ -950,7 +950,7 @@ mod tests {
     use super::{
         check, compile, compile_reusing, Channel, Compiled, Diagnostics, Netlist, Position,
     };
-    use crate::diag::{IssueCode, WarningKind};
+    use crate::diag::IssueCode;
     use crate::field::Complex64;
     use crate::linalg::SymbolicLu;
     use crate::model::test_support::AcVoltageSource;
@@ -1329,8 +1329,8 @@ mod tests {
                     &crate::model::ctx::EMPTY_MAT,
                 )
             }
-            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-                (&[], &[])
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> &'a [f64] {
+                &[]
             }
             fn clone_box(&self) -> Box<dyn ElementOp> {
                 Box::new(BadElement)
@@ -1448,8 +1448,8 @@ mod tests {
                     &crate::model::ctx::EMPTY_MAT,
                 )
             }
-            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-                (&[], &[])
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> &'a [f64] {
+                &[]
             }
             fn clone_box(&self) -> Box<dyn ElementOp> {
                 Box::new(BadPlan)

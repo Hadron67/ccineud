@@ -1,18 +1,14 @@
 //! The single-step kernel.
 //!
-//! A step is: choose a candidate step size `dt / attempt`, rebuild the numeric
-//! product if `(dt, scheme, omega)` changed, solve `x0 = K^{-1} b0`, gather the
-//! measurements, run the interface Newton, solve `x = K^{-1}(b0 + B z)`, then
-//! commit. Everything before the commit writes into scratch buffers, so a
-//! failed attempt needs no rollback.
+//! A step is: rebuild the numeric product if `(dt, scheme, omega)` changed,
+//! solve `x0 = K^{-1} b0`, gather the measurements, run the interface Newton,
+//! solve `x = K^{-1}(b0 + B z)`, then commit. Everything before the commit
+//! writes into scratch buffers, so a failed step needs no rollback.
 
 use crate::compile::Compiled;
 use crate::config::{Config, HMode};
-use crate::diag::{Warning, WarningKind};
 use crate::field::Complex64;
-use crate::interface::{
-    self, InterfaceStep, InterfaceWorkspace, NewtonFailure, NewtonFailureKind, OutputStep,
-};
+use crate::interface::{self, InterfaceStep, InterfaceWorkspace, NewtonFailure, NewtonFailureKind};
 use crate::model::{Channel, Element, Netlist};
 use crate::scheme::Scheme;
 use crate::solve::{BuildCtx, Numeric, NumericError};
@@ -169,22 +165,11 @@ impl RunWorkspace {
     }
 }
 
-/// Outcome of an accepted step.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct AcceptedStep {
-    /// Accepted step size.
-    pub dt: f64,
-    /// Attempts needed.
-    pub attempts: u32,
-}
-
-/// Advances one step by the largest candidate not exceeding `dt`.
+/// Advances exactly one step of `dt`.
 ///
-/// The candidates are `dt`, `dt / 2`, `dt / 3`, … up to `max_attempts`. The
-/// scheme is fixed for the whole call. On success the state is committed and
-/// the output columns are refreshed; on failure the state is untouched. Rejected
-/// attempts that are retried are reported through `warnings`
-/// (`StepRejectedRetry`).
+/// The scheme is fixed for the call. On success the state is committed and the
+/// output columns are refreshed; on failure nothing is committed and the error
+/// is returned.
 #[allow(clippy::too_many_arguments)]
 pub fn advance(
     compiled: &Compiled,
@@ -192,164 +177,117 @@ pub fn advance(
     config: &Config,
     dt: f64,
     scheme: Scheme,
-    max_attempts: u32,
     state: &mut State,
     numeric: &mut Numeric,
     workspace: &mut RunWorkspace,
-    warnings: &mut Vec<Warning>,
-) -> Result<AcceptedStep, RunError> {
+) -> Result<(), RunError> {
     assert!(
         dt.is_finite() && dt > 0.0,
         "the step size must be finite and positive"
     );
-    assert!(max_attempts >= 1, "the attempt limit must be positive");
-    let mut last_failure: Option<RunError> = None;
 
-    for attempt in 1..=max_attempts {
-        let candidate = dt / f64::from(attempt);
-        if !(candidate.is_finite() && candidate > 0.0) {
-            break;
-        }
-        let build = BuildCtx {
-            dt: candidate,
-            scheme,
-            omega: state.omega,
-        };
-        if !numeric.matches(build) {
-            *numeric = Numeric::build_with(compiled, netlist, build, numeric.h_mode())?;
-            state.refactorizations += 1;
-        }
-
-        let phi_end = state.phi + state.omega * candidate;
-        numeric.b0_dc(compiled, &state.x_dc, &mut workspace.b0_dc);
-        numeric.b0_ac(compiled, &state.x_ac, &mut workspace.b0_ac);
-        numeric.solve_dc(compiled, &workspace.b0_dc, &mut workspace.x0_dc);
-        numeric.solve_ac(compiled, &workspace.b0_ac, &mut workspace.x0_ac);
-        interface::gather_measurements(
-            compiled,
-            &workspace.x0_dc,
-            &workspace.x0_ac,
-            &mut workspace.y0,
-        );
-        interface::gather_measurements(compiled, &state.x_dc, &state.x_ac, &mut workspace.y_prev);
-        workspace.u_scratch.copy_from_slice(&state.u);
-        let step = InterfaceStep {
-            dt: candidate,
-            scheme,
-            omega: state.omega,
-            phi: phi_end,
-            atol: config.atol,
-            rtol: config.rtol,
-            max_iter: config.max_iter,
-        };
-        let newton = workspace.interface.solve_step(
-            compiled,
-            netlist,
-            step,
-            numeric.hy(),
-            &workspace.y0,
-            &state.u,
-            &mut workspace.u_scratch,
-            &mut workspace.z_scratch,
-            &mut workspace.y_scratch,
-            &workspace.y_prev,
-        );
-        match newton {
-            Ok(()) => {
-                if numeric.h_mode() == HMode::Full {
-                    // `x = x0 + H z`, no second triangular solve.
-                    numeric.apply_full_h(
-                        compiled,
-                        &workspace.z_scratch,
-                        &workspace.x0_dc,
-                        &workspace.x0_ac,
-                        &mut workspace.x_new_dc,
-                        &mut workspace.x_new_ac,
-                    );
-                } else {
-                    workspace.b_dc.copy_from_slice(&workspace.b0_dc);
-                    workspace.b_ac.copy_from_slice(&workspace.b0_ac);
-                    numeric.add_interface_rhs_dc(
-                        compiled,
-                        &workspace.z_scratch,
-                        &mut workspace.b_dc,
-                    );
-                    numeric.add_interface_rhs_ac(
-                        compiled,
-                        &workspace.z_scratch,
-                        &mut workspace.b_ac,
-                    );
-                    numeric.solve_dc(compiled, &workspace.b_dc, &mut workspace.x_new_dc);
-                    numeric.solve_ac(compiled, &workspace.b_ac, &mut workspace.x_new_ac);
-                }
-
-                if !solution_is_finite(
-                    &workspace.x_new_dc,
-                    &workspace.x_new_ac,
-                    &workspace.u_scratch,
-                    &workspace.z_scratch,
-                    &workspace.y_scratch,
-                ) {
-                    last_failure = Some(RunError::NonFinite { element: None });
-                    if attempt < max_attempts {
-                        warnings.push(Warning::new(WarningKind::StepRejected));
-                    }
-                    continue;
-                }
-
-                core::mem::swap(&mut state.x_dc, &mut workspace.x_new_dc);
-                core::mem::swap(&mut state.x_ac, &mut workspace.x_new_ac);
-                #[cfg(debug_assertions)]
-                debug_check_kcl(numeric, compiled, &workspace.b_dc, &workspace.b_ac, state);
-                state.u_prev.copy_from_slice(&state.u);
-                state.u.copy_from_slice(&workspace.u_scratch);
-                state.z.copy_from_slice(&workspace.z_scratch);
-                state.y_prev.copy_from_slice(&workspace.y_prev);
-                state.y.copy_from_slice(&workspace.y_scratch);
-                state.phi = phi_end;
-                state.dt = candidate;
-                state.scheme = scheme;
-                state.step_count += 1;
-
-                let output_step = OutputStep {
-                    dt: candidate,
-                    scheme,
-                    omega: state.omega,
-                    phi: state.phi,
-                };
-                let mut output_warnings: Vec<Warning> = Vec::new();
-                interface::evaluate_outputs(
-                    &mut workspace.interface,
-                    compiled,
-                    netlist,
-                    output_step,
-                    &state.u,
-                    &state.u_prev,
-                    &state.y,
-                    &state.y_prev,
-                    &state.x_dc,
-                    &state.x_ac,
-                    &mut state.columns,
-                    &mut output_warnings,
-                );
-                state.warnings = output_warnings;
-                state.columns_dirty = false;
-                return Ok(AcceptedStep {
-                    dt: candidate,
-                    attempts: attempt,
-                });
-            }
-            Err(failure) => {
-                last_failure = Some(failure.into());
-                if attempt < max_attempts {
-                    warnings.push(Warning::new(WarningKind::StepRejected));
-                }
-            }
-        }
+    let build = BuildCtx {
+        dt,
+        scheme,
+        omega: state.omega,
+    };
+    if !numeric.matches(build) {
+        *numeric = Numeric::build_with(compiled, netlist, build, numeric.h_mode())?;
     }
 
-    state.rejected_steps += 1;
-    Err(last_failure.unwrap_or(RunError::NotConverged { iterations: 0 }))
+    let phi_end = state.phi + state.omega * dt;
+    numeric.b0_dc(compiled, &state.x_dc, &mut workspace.b0_dc);
+    numeric.b0_ac(compiled, &state.x_ac, &mut workspace.b0_ac);
+    numeric.solve_dc(compiled, &workspace.b0_dc, &mut workspace.x0_dc);
+    numeric.solve_ac(compiled, &workspace.b0_ac, &mut workspace.x0_ac);
+    interface::gather_measurements(
+        compiled,
+        &workspace.x0_dc,
+        &workspace.x0_ac,
+        &mut workspace.y0,
+    );
+    interface::gather_measurements(compiled, &state.x_dc, &state.x_ac, &mut workspace.y_prev);
+    workspace.u_scratch.copy_from_slice(&state.u);
+    let step = InterfaceStep {
+        dt,
+        scheme,
+        omega: state.omega,
+        phi: phi_end,
+        atol: config.atol,
+        rtol: config.rtol,
+        max_iter: config.max_iter,
+    };
+    let newton = workspace.interface.solve_step(
+        compiled,
+        netlist,
+        step,
+        numeric.hy(),
+        &workspace.y0,
+        &state.u,
+        &mut workspace.u_scratch,
+        &mut workspace.z_scratch,
+        &mut workspace.y_scratch,
+        &workspace.y_prev,
+    );
+    match newton {
+        Ok(()) => {
+            if numeric.h_mode() == HMode::Full {
+                // `x = x0 + H z`, no second triangular solve.
+                numeric.apply_full_h(
+                    compiled,
+                    &workspace.z_scratch,
+                    &workspace.x0_dc,
+                    &workspace.x0_ac,
+                    &mut workspace.x_new_dc,
+                    &mut workspace.x_new_ac,
+                );
+            } else {
+                workspace.b_dc.copy_from_slice(&workspace.b0_dc);
+                workspace.b_ac.copy_from_slice(&workspace.b0_ac);
+                numeric.add_interface_rhs_dc(compiled, &workspace.z_scratch, &mut workspace.b_dc);
+                numeric.add_interface_rhs_ac(compiled, &workspace.z_scratch, &mut workspace.b_ac);
+                numeric.solve_dc(compiled, &workspace.b_dc, &mut workspace.x_new_dc);
+                numeric.solve_ac(compiled, &workspace.b_ac, &mut workspace.x_new_ac);
+            }
+
+            if !solution_is_finite(
+                &workspace.x_new_dc,
+                &workspace.x_new_ac,
+                &workspace.u_scratch,
+                &workspace.z_scratch,
+                &workspace.y_scratch,
+            ) {
+                return Err(RunError::NonFinite { element: None });
+            }
+
+            core::mem::swap(&mut state.x_dc, &mut workspace.x_new_dc);
+            core::mem::swap(&mut state.x_ac, &mut workspace.x_new_ac);
+            #[cfg(debug_assertions)]
+            debug_check_kcl(numeric, compiled, &workspace.b_dc, &workspace.b_ac, state);
+            state.u_prev.copy_from_slice(&state.u);
+            state.u.copy_from_slice(&workspace.u_scratch);
+            state.z.copy_from_slice(&workspace.z_scratch);
+            state.y_prev.copy_from_slice(&workspace.y_prev);
+            state.y.copy_from_slice(&workspace.y_scratch);
+            state.phi = phi_end;
+
+            interface::evaluate_outputs(
+                &mut workspace.interface,
+                compiled,
+                netlist,
+                &state.u,
+                &state.u_prev,
+                &state.y,
+                &state.y_prev,
+                &state.x_dc,
+                &state.x_ac,
+                &mut state.columns,
+            );
+            state.columns_dirty = false;
+            Ok(())
+        }
+        Err(failure) => Err(failure.into()),
+    }
 }
 
 fn solution_is_finite(x_dc: &[f64], x_ac: &[Complex64], u: &[f64], z: &[f64], y: &[f64]) -> bool {
@@ -454,12 +392,9 @@ mod tests {
     use super::{advance, BuildCtx, Config, RunError, RunWorkspace, Scheme, State};
     use crate::compile::compile;
     use crate::config::{InitTarget, InitialValue, Segment};
-    use crate::diag::{Warning, WarningKind};
     use crate::model::{Channel, ElementData, Generator, Netlist, Node};
     use crate::solve::Numeric;
     use ccineud_util::id::Id;
-
-    const MAX_ATTEMPTS: u32 = 8;
 
     fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
@@ -533,23 +468,18 @@ mod tests {
             .unwrap() as usize;
         assert!((state.x_dc[slot] - 1.0).abs() < 1e-12);
 
-        let first = advance(
+        advance(
             &compiled,
             &netlist,
             &config,
             0.1,
             Scheme::Trapezoidal,
-            MAX_ATTEMPTS,
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Vec::<Warning>::new(),
         )
         .expect("first step");
-        assert_eq!(first.attempts, 1);
         assert!((state.x_dc[slot] - 20.0 / 21.0).abs() < 1e-10);
-        assert_eq!(state.step_count, 1);
-        assert!((state.dt - 0.1).abs() < 1e-12);
 
         advance(
             &compiled,
@@ -557,16 +487,13 @@ mod tests {
             &config,
             0.1,
             Scheme::Trapezoidal,
-            MAX_ATTEMPTS,
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Vec::<Warning>::new(),
         )
         .expect("second step");
         let expected = (20.0 / 21.0) * (1.0 - 0.1 / 2.0) / (1.0 + 0.1 / 2.0);
         assert!((state.x_dc[slot] - expected).abs() < 1e-10);
-        assert_eq!(state.step_count, 2);
     }
 
     #[test]
@@ -582,11 +509,9 @@ mod tests {
                 &config,
                 0.1,
                 Scheme::Trapezoidal,
-                MAX_ATTEMPTS,
                 &mut state_a,
                 &mut numeric_a,
                 &mut workspace_a,
-                &mut Vec::<Warning>::new(),
             )
             .unwrap();
             advance(
@@ -595,11 +520,9 @@ mod tests {
                 &config,
                 0.1,
                 Scheme::Trapezoidal,
-                MAX_ATTEMPTS,
                 &mut state_b,
                 &mut numeric_b,
                 &mut workspace_b,
-                &mut Vec::<Warning>::new(),
             )
             .unwrap();
         }
@@ -657,37 +580,33 @@ mod tests {
         let mut workspace = RunWorkspace::new(&compiled);
         assert!((state.u[1] - 1.0).abs() < 1e-12);
 
-        let accepted = advance(
+        advance(
             &compiled,
             &netlist,
             &config,
             0.01,
             Scheme::Trapezoidal,
-            MAX_ATTEMPTS,
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Vec::<Warning>::new(),
         )
         .expect("generator step");
-        assert_eq!(accepted.attempts, 1);
         // First trapezoidal step: the loaded generator brakes, so
         // `Omega = 1/1.0025` and `delta = 0.005*(Omega-1)`.
         assert!((state.u[1] - 1.0 / 1.0025).abs() < 1e-7);
         assert!((state.u[0] + 1.2468826e-5).abs() < 1e-8);
-        assert_eq!(state.step_count, 1);
         assert!(state.columns.iter().all(|value| value.is_finite()));
     }
 
     /// Interface probe whose Jacobian is deliberately wrong above a `dt`
-    /// threshold, so the first attempt cannot converge and a retry must.
+    /// threshold, so a large step cannot converge.
     #[derive(Debug)]
-    struct RetryProbe;
+    struct FailureProbe;
 
-    impl crate::model::ElementOp for RetryProbe {
+    impl crate::model::ElementOp for FailureProbe {
         fn fill_element_spec(&self, spec: &mut crate::model::ElementSpec) {
             spec.clear();
-            spec.name = "retry_probe".into();
+            spec.name = "failure_probe".into();
             spec.unknowns
                 .push(crate::model::InterfaceUnknown::real("u"));
         }
@@ -734,70 +653,22 @@ mod tests {
             (&work.f, &work.dfdu, &work.dfdy)
         }
 
-        fn outputs<'a>(&self, ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-            let work = ctx.source.work;
+        fn outputs<'a>(&self, ctx: crate::model::OutputCtx<'a>) -> &'a [f64] {
+            let work = ctx.work;
             work.out.clear();
-            (&work.out, &[])
+            &work.out
         }
 
         fn clone_box(&self) -> Box<dyn crate::model::ElementOp> {
-            Box::new(RetryProbe)
+            Box::new(FailureProbe)
         }
     }
 
     #[test]
-    fn a_failed_attempt_retries_with_a_smaller_step() {
+    fn a_failed_step_leaves_the_state_uncommitted() {
         let mut netlist = Netlist::new();
         let _g = reference_node(&mut netlist);
-        netlist.add_element(ElementData::dynamic(Box::new(RetryProbe)));
-        let config = Config {
-            atol: 0.0,
-            rtol: 0.0,
-            max_iter: 2,
-            initial_omega: 0.0,
-            ..Config::default()
-        };
-        let compiled = compile(&netlist, config.init.channels, 0).expect("compiles");
-        let mut numeric = Numeric::build(
-            &compiled,
-            &netlist,
-            BuildCtx {
-                dt: 0.02,
-                scheme: Scheme::Trapezoidal,
-                omega: 0.0,
-            },
-        )
-        .expect("factors");
-        let mut state = State::new(&compiled, &config, 0).expect("initializes");
-        let mut workspace = RunWorkspace::new(&compiled);
-        let mut warnings: Vec<Warning> = Vec::new();
-
-        let accepted = advance(
-            &compiled,
-            &netlist,
-            &config,
-            0.02,
-            Scheme::Trapezoidal,
-            3,
-            &mut state,
-            &mut numeric,
-            &mut workspace,
-            &mut warnings,
-        )
-        .expect("the retry converges");
-        assert_eq!(accepted.attempts, 2);
-        assert!((accepted.dt - 0.01).abs() < 1e-12);
-        assert!(warnings
-            .iter()
-            .any(|warning| warning.kind == WarningKind::StepRejected));
-        assert_eq!(state.step_count, 1);
-    }
-
-    #[test]
-    fn exhausting_the_attempts_leaves_the_state_uncommitted() {
-        let mut netlist = Netlist::new();
-        let _g = reference_node(&mut netlist);
-        netlist.add_element(ElementData::dynamic(Box::new(RetryProbe)));
+        netlist.add_element(ElementData::dynamic(Box::new(FailureProbe)));
         let config = Config {
             atol: 0.0,
             rtol: 0.0,
@@ -825,13 +696,11 @@ mod tests {
             &config,
             0.02,
             Scheme::Trapezoidal,
-            1,
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Vec::<Warning>::new(),
         )
-        .expect_err("one attempt is not enough");
+        .expect_err("a large step cannot converge");
         assert_eq!(
             error,
             RunError::Singular {
@@ -839,7 +708,8 @@ mod tests {
                 channel: None
             }
         );
-        assert_eq!(state.step_count, 0);
-        assert_eq!(state.rejected_steps, 1);
+        assert_eq!(state.phi, 0.0);
+        assert!(state.x_dc.iter().all(|value| *value == 0.0));
+        assert!(state.columns.iter().all(|value| *value == 0.0));
     }
 }

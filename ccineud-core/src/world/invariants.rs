@@ -8,7 +8,6 @@
 use super::{Circuit, Config, DirtyLevel, RunError};
 use crate::compile::compile;
 use crate::config::InitialPlan;
-use crate::diag::{Warning, WarningKind};
 use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::model::test_support::AcVoltageSource;
@@ -25,8 +24,8 @@ fn advance_for_1e3(world: &mut Circuit, duration: f64) {
     let mut remaining = duration;
     while remaining > 1e-12 {
         let dt = remaining.min(1e-3);
-        let accepted = world.advance(dt, Scheme::Trapezoidal, 8).expect("advance");
-        remaining -= accepted.dt;
+        world.advance(dt, Scheme::Trapezoidal).expect("advance");
+        remaining -= dt;
     }
 }
 
@@ -297,10 +296,9 @@ fn omega_update_rebuilds_only_the_ac_block() {
         .values()
         .to_vec();
     let rebuilds_before = numeric.clusters[0].rebuilds;
-    let refactorizations_before = world.state.refactorizations;
 
     world
-        .advance(1e-3, Scheme::Trapezoidal, 8)
+        .advance(1e-3, Scheme::Trapezoidal)
         .expect("update and step");
     let numeric = world.numeric.as_ref().expect("numeric");
     let dc_after = numeric.clusters[0].k_dc.as_ref().unwrap().values();
@@ -316,7 +314,6 @@ fn omega_update_rebuilds_only_the_ac_block() {
         numeric.clusters[0].rebuilds[Channel::Ac.index()] > rebuilds_before[Channel::Ac.index()],
         "the AC block was not rebuilt"
     );
-    assert!(world.state.refactorizations > refactorizations_before);
 }
 
 /// An `omega` update records only the AC blocks; the next numeric build
@@ -342,12 +339,8 @@ fn the_frequency_update_records_the_ac_blocks() {
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     advance_for_1e3(&mut world, 2e-3);
-    let mut warnings: Vec<Warning> = Vec::new();
-    world.update_omega(&mut warnings);
-    assert!(
-        world.state().omega > 1.0 && world.state().omega.is_finite(),
-        "the generator reports a frequency: {warnings:?}"
-    );
+    world.update_omega(1e-3);
+    assert!(world.state().omega > 1.0 && world.state().omega.is_finite());
     assert_eq!(
         world.dirty.block(0, Channel::Ac),
         DirtyLevel::Numeric,
@@ -356,8 +349,8 @@ fn the_frequency_update_records_the_ac_blocks() {
     assert_eq!(world.dirty.block(0, Channel::Dc), DirtyLevel::None);
 
     let build = crate::solve::BuildCtx {
-        dt: world.state_ref().dt,
-        scheme: world.state_ref().scheme,
+        dt: 1e-3,
+        scheme: Scheme::Trapezoidal,
         omega: world.state_ref().omega,
     };
     world.ensure_numeric(build).expect("rebuilds");
@@ -422,9 +415,7 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     };
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
-    world
-        .advance(1e-3, Scheme::Trapezoidal, 8)
-        .expect("advance");
+    world.advance(1e-3, Scheme::Trapezoidal).expect("advance");
 
     let extra_before = {
         let range = world.compiled.layout.elements[transformer.index() as usize]
@@ -498,36 +489,10 @@ fn an_unwired_terminal_group_stays_in_its_element_cluster() {
     };
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
-    world
-        .advance(1e-3, Scheme::Trapezoidal, 8)
-        .expect("advances");
+    world.advance(1e-3, Scheme::Trapezoidal).expect("advances");
     let state = world.state_ref();
     assert!(state.x_dc.iter().all(|value| value.is_finite()));
     assert!(state.x_ac.iter().all(|value| value.is_finite()));
-}
-
-/// The generator's torque limiter is reported as a `LimitSaturated` warning.
-#[test]
-fn generator_torque_limiter_is_reported() {
-    let mut netlist = Netlist::new();
-    let g = reference(&mut netlist);
-    let bus = netlist.add_node();
-    let generator = netlist.add_element(ElementData::generator(Generator::new(
-        1, 1.0, 1, 0.1, 0.0, 0.0, 10.0, 1.0, OMEGA_50,
-    )));
-    netlist.connect(generator, 0, bus);
-    netlist.connect(generator, 1, g);
-    let load = netlist.add_element(ElementData::resistor(1.0));
-    netlist.connect(load, 0, bus);
-    netlist.connect(load, 1, g);
-    let mut world = Circuit::new(test_config());
-    world.load(netlist).expect("loads");
-    world.advance(1e-3, Scheme::Trapezoidal, 8).expect("step");
-    assert!(world
-        .state_ref()
-        .warnings
-        .iter()
-        .any(|warning| warning.kind == WarningKind::LimitSaturated));
 }
 
 /// The compiled product is a function of `(netlist, config)` only: compiling
@@ -646,8 +611,8 @@ impl ElementOp for SwappedGroups {
         )
     }
 
-    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-        (&[], &[])
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> &'a [f64] {
+        &[]
     }
 
     fn clone_box(&self) -> Box<dyn ElementOp> {
@@ -826,8 +791,8 @@ impl ElementOp for BrokenInterface {
         )
     }
 
-    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-        (&[], &[])
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> &'a [f64] {
+        &[]
     }
 
     fn clone_box(&self) -> Box<dyn ElementOp> {
@@ -858,34 +823,28 @@ fn broken_interface_world(broken: BrokenEvaluation) -> Circuit {
 fn an_element_with_a_missing_residual_is_rejected() {
     let mut world = broken_interface_world(BrokenEvaluation::Residual);
     let error = world
-        .advance(1e-3, Scheme::Trapezoidal, 8)
+        .advance(1e-3, Scheme::Trapezoidal)
         .expect_err("a short residual must fail the step");
     assert!(
         matches!(error, RunError::ContractViolation { .. }),
         "{error:?}"
     );
-    assert_eq!(
-        world.state().step_count,
-        0,
-        "a rejected step does not advance"
-    );
+    assert_eq!(world.state_ref().phi, 0.0, "a failed step does not advance");
+    assert!(world.state_ref().x_dc.iter().all(|value| *value == 0.0));
 }
 
 #[test]
 fn an_element_with_missing_source_values_is_rejected() {
     let mut world = broken_interface_world(BrokenEvaluation::Sources);
     let error = world
-        .advance(1e-3, Scheme::Trapezoidal, 8)
+        .advance(1e-3, Scheme::Trapezoidal)
         .expect_err("a short source slice must fail the step");
     assert!(
         matches!(error, RunError::ContractViolation { .. }),
         "{error:?}"
     );
-    assert_eq!(
-        world.state().step_count,
-        0,
-        "a rejected step does not advance"
-    );
+    assert_eq!(world.state_ref().phi, 0.0, "a failed step does not advance");
+    assert!(world.state_ref().x_dc.iter().all(|value| *value == 0.0));
 }
 
 /// A dynamic element with an interface source column but no interface
@@ -949,8 +908,8 @@ impl ElementOp for ConstantInterfaceSource {
         )
     }
 
-    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-        (&[], &[])
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> &'a [f64] {
+        &[]
     }
 
     fn clone_box(&self) -> Box<dyn ElementOp> {
@@ -974,7 +933,7 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
     world.load(netlist).expect("loads");
     assert_eq!(world.compiled.layout.n_u, 0, "no interface unknowns");
     assert_eq!(world.compiled.layout.n_z, 1, "one interface source slot");
-    world.advance(1e-3, Scheme::Trapezoidal, 8).expect("step");
+    world.advance(1e-3, Scheme::Trapezoidal).expect("step");
 
     let slot = world.compiled.layout.nodes[a.index() as usize]
         .expect("node")

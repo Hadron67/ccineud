@@ -14,11 +14,9 @@ pub mod residual;
 pub use newton::{NewtonFailure, NewtonFailureKind};
 
 use crate::compile::Compiled;
-use crate::diag::Warning;
 use crate::field::Complex64;
 use crate::linalg::{DenseLu, Mat};
-use crate::model::{Channel, Element, ElementOp, Netlist, Work};
-use ccineud_util::id::Id;
+use crate::model::{Channel, ElementOp, Netlist, Work};
 
 /// Preallocated evaluation buffers of the interface.
 ///
@@ -104,19 +102,6 @@ pub struct InterfaceStep {
     pub max_iter: u32,
 }
 
-/// Parameters of the output column evaluation.
-#[derive(Copy, Clone, Debug)]
-pub struct OutputStep {
-    /// Step size.
-    pub dt: f64,
-    /// Integration scheme.
-    pub scheme: crate::scheme::Scheme,
-    /// Reference angular frequency.
-    pub omega: f64,
-    /// Reference phase angle at the end of the step.
-    pub phi: f64,
-}
-
 /// Gathers `y` from the solution vectors: `y` is a linear combination of the
 /// measured `x` entries, complex measurements taking two adjacent rows.
 pub fn gather_measurements(compiled: &Compiled, x_dc: &[f64], x_ac: &[Complex64], out: &mut [f64]) {
@@ -162,7 +147,6 @@ pub fn evaluate_outputs(
     workspace: &mut InterfaceWorkspace,
     compiled: &Compiled,
     netlist: &Netlist,
-    step: OutputStep,
     u: &[f64],
     u_prev: &[f64],
     y: &[f64],
@@ -170,7 +154,6 @@ pub fn evaluate_outputs(
     x_dc: &[f64],
     x_ac: &[Complex64],
     columns: &mut [f64],
-    warnings: &mut Vec<Warning>,
 ) {
     for value in columns.iter_mut() {
         *value = 0.0;
@@ -225,27 +208,20 @@ pub fn evaluate_outputs(
                 }
             }
         }
-        let element_id = Id::<Element>::new(index as u32);
         let u_range = slots.u.start as usize..slots.u.end as usize;
         let y_range = slots.y.start as usize..slots.y.end as usize;
         let ctx = crate::model::OutputCtx {
             // An element without per-channel `x` slots has no
             // channel-dependent column values; `Dc` is the neutral default.
             channel: channel.unwrap_or(Channel::Dc),
-            source: crate::model::SourceCtx {
-                dt: step.dt,
-                scheme: step.scheme,
-                omega: step.omega,
-                phi: step.phi,
-                u: u.get(u_range.clone()).unwrap_or(&[]),
-                u_prev: u_prev.get(u_range).unwrap_or(&[]),
-                work,
-            },
-            x: &x,
+            u: u.get(u_range.clone()).unwrap_or(&[]),
+            u_prev: u_prev.get(u_range).unwrap_or(&[]),
             y: y.get(y_range.clone()).unwrap_or(&[]),
             y_prev: y_prev.get(y_range).unwrap_or(&[]),
+            x: &x,
+            work,
         };
-        let (values, codes) = netlist_element.data.outputs(ctx);
+        let values = netlist_element.data.outputs(ctx);
         let snapshot = slots.snapshot.start as usize..slots.snapshot.end as usize;
         if let Some(target) = columns.get_mut(snapshot) {
             debug_assert_eq!(
@@ -256,9 +232,6 @@ pub fn evaluate_outputs(
             let count = target.len().min(values.len());
             target[..count].copy_from_slice(&values[..count]);
         }
-        for kind in codes {
-            warnings.push(Warning::new(*kind).with_element(element_id));
-        }
         workspace.x_buffer = x;
     }
 }
@@ -266,8 +239,7 @@ pub fn evaluate_outputs(
 #[cfg(test)]
 mod tests {
     use super::{
-        evaluate_outputs, gather_measurements, Channel, InterfaceStep, InterfaceWorkspace,
-        OutputStep, Work,
+        evaluate_outputs, gather_measurements, Channel, InterfaceStep, InterfaceWorkspace, Work,
     };
     use crate::compile::compile;
     use crate::field::Complex64;
@@ -829,19 +801,12 @@ mod tests {
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let mut workspace = InterfaceWorkspace::new(&compiled);
         let mut columns = vec![0.0; compiled.layout.n_columns as usize];
-        let mut warnings = Vec::new();
         let u = [0.1, 1.0];
         let y = [-0.5, 0.25];
         evaluate_outputs(
             &mut workspace,
             &compiled,
             &netlist,
-            OutputStep {
-                dt: 0.01,
-                scheme: Scheme::Trapezoidal,
-                omega: 1.0,
-                phi: 0.0,
-            },
             &u,
             &u,
             &y,
@@ -849,9 +814,7 @@ mod tests {
             &[],
             &[Complex64::ZERO; 0],
             &mut columns,
-            &mut warnings,
         );
-        assert!(warnings.is_empty());
         assert_eq!(columns.len(), 5);
         assert!((columns[0] - 0.1).abs() < 1e-12);
         assert!((columns[1] - 1.0).abs() < 1e-12);

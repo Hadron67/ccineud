@@ -9,8 +9,6 @@
 #![allow(clippy::needless_range_loop)]
 
 use ccineud_core::config::Config;
-use ccineud_core::diag::Warning;
-use ccineud_core::diag::WarningKind;
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
 use ccineud_core::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
@@ -19,7 +17,7 @@ use ccineud_core::model::{
     Node, PlanCtx, PlanTerm, SourceColumn, StampCtx, TerminalSpec, VarRef, VoltageEdge,
 };
 use ccineud_core::scheme::Scheme;
-use ccineud_core::world::{Circuit, StepReport};
+use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
 
 /// `2π`.
@@ -27,9 +25,6 @@ pub const TAU: f64 = std::f64::consts::TAU;
 
 /// Nominal 50 Hz line frequency in rad/s.
 pub const OMEGA_50: f64 = TAU * 50.0;
-
-/// Retry budget used by the test helpers.
-pub const MAX_ATTEMPTS: u32 = 8;
 
 /// A test configuration (by default) without reference-frequency updates.
 pub fn config(_step: f64) -> Config {
@@ -59,33 +54,16 @@ pub fn loaded(netlist: Netlist, config: Config) -> Circuit {
 
 /// Advances one step of `dt` with the default trapezoidal scheme.
 pub fn step(world: &mut Circuit, dt: f64) {
-    world
-        .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
-        .expect("advance");
+    world.advance(dt, Scheme::Trapezoidal).expect("advance");
 }
 
 /// Advances about `duration` seconds using steps no larger than `step`.
-///
-/// The returned report merges the warnings of every call.
-pub fn advance_for(world: &mut Circuit, step: f64, duration: f64) -> StepReport {
-    let mut warnings: Vec<Warning> = Vec::new();
-    let mut last_dt = 0.0;
+pub fn advance_for(world: &mut Circuit, step: f64, duration: f64) {
     let mut remaining = duration;
     while remaining > step * 1e-9 {
         let dt = remaining.min(step);
-        let report = world
-            .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
-            .expect("advance");
-        remaining -= report.dt;
-        last_dt = report.dt;
-        warnings.extend(report.warnings);
-    }
-    StepReport {
-        dt: last_dt,
-        steps: world.state().step_count,
-        rejected: world.state().rejected_steps,
-        scheme: Scheme::Trapezoidal,
-        warnings,
+        world.advance(dt, Scheme::Trapezoidal).expect("advance");
+        remaining -= dt;
     }
 }
 
@@ -711,11 +689,10 @@ impl ElementOp for TestAcSource {
         (&[], &work.dfdu, &work.dfdy)
     }
 
-    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-        let work = ctx.source.work;
+    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> &'a [f64] {
+        let work = ctx.work;
         work.out.clear();
-        work.warnings.clear();
-        (&work.out, &work.warnings)
+        &work.out
     }
 
     fn clone_box(&self) -> Box<dyn ElementOp> {

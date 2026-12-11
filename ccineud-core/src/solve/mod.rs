@@ -86,7 +86,6 @@ mod tests {
     use super::{BuildCtx, Numeric};
     use crate::compile::{compile, Compiled};
     use crate::config::HMode;
-    use crate::diag::WarningKind;
     use crate::field::Complex64;
     use crate::linalg::Mat;
     use crate::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
@@ -249,8 +248,8 @@ mod tests {
             (&work.f, &work.dfdu, &work.dfdy)
         }
 
-        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-            (&[], &[])
+        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> &'a [f64] {
+            &[]
         }
 
         fn clone_box(&self) -> Box<dyn ElementOp> {

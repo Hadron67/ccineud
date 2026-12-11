@@ -102,16 +102,12 @@ impl Circuit {
             data.terminal_count(),
             "changing the terminal count of element {element:?} requires remove + add"
         );
-        // Grading happens before the first step too, when no accepted `dt`
-        // exists yet. Use a unit step as the provisional comparison context;
-        // the next advance rebuilds with the caller's actual `dt` anyway.
+        // The last accepted step context is not stored, so grading uses a
+        // provisional unit step. The next advance always rebuilds with the
+        // caller's actual `dt` and scheme anyway.
         let ctx = GradeCtx {
-            dt: if self.state.dt > 0.0 {
-                self.state.dt
-            } else {
-                1.0
-            },
-            scheme: self.state.scheme,
+            dt: 1.0,
+            scheme: Scheme::Trapezoidal,
             omega: self.state.omega,
         };
         let level = grade(&old, &data, &ctx);

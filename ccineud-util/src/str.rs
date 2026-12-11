@@ -24,7 +24,9 @@ impl crate::io::Encode for Str {
 }
 
 impl crate::io::Decode for Str {
-    fn decode<R: crate::io::Read + ?Sized>(source: &mut R) -> Result<Self, crate::io::Error<R::Err>> {
+    fn decode<R: crate::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, crate::io::Error<R::Err>> {
         Ok(Str::Dynamic(String::decode(source)?.into_boxed_str()))
     }
 }

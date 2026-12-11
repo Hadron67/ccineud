@@ -12,7 +12,6 @@ mod error;
 #[cfg(test)]
 mod invariants;
 
-pub use advance::StepReport;
 pub use edit::EditReport;
 pub use error::{CompileError, InvalidInitialPlan, RestoreError};
 
@@ -61,10 +60,6 @@ impl std::fmt::Display for DirtyLevel {
 /// Read-only summary of the simulation state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StateInfo {
-    /// Current step size.
-    pub dt: f64,
-    /// Current scheme.
-    pub scheme: crate::scheme::Scheme,
     /// Reference angular frequency.
     pub omega: f64,
     /// Reference phase angle.
@@ -75,15 +70,6 @@ pub struct StateInfo {
     pub dirty: DirtyLevel,
     /// Whether edits are waiting for `finish_edits`.
     pub edits_pending: bool,
-    /// Accepted step counter.
-    pub step_count: u64,
-    /// Rejected step counter.
-    pub rejected_steps: u64,
-    /// Numeric refactorisation counter.
-    pub refactorizations: u64,
-    /// Per-element frequency reports of the current step (the inputs of the
-    /// weighted reference-frequency average); empty when nothing reports.
-    pub frequencies: Vec<crate::run::FreqSample>,
 }
 
 /// Information returned by `load`.
@@ -376,17 +362,11 @@ impl Circuit {
     /// State summary.
     pub fn state(&self) -> StateInfo {
         StateInfo {
-            dt: self.state.dt,
-            scheme: self.state.scheme,
             omega: self.state.omega,
             phi: self.state.phi,
             topo_epoch: self.topo_epoch,
             dirty: self.dirty.level(),
             edits_pending: self.edits_pending,
-            step_count: self.state.step_count,
-            rejected_steps: self.state.rejected_steps,
-            refactorizations: self.state.refactorizations,
-            frequencies: crate::run::frequency_samples(&self.compiled, &self.state),
         }
     }
 
@@ -399,18 +379,10 @@ impl Circuit {
             &mut self.workspace.y0,
         );
         let y = self.workspace.y0.clone();
-        let step = crate::interface::OutputStep {
-            dt: self.state.dt,
-            scheme: self.state.scheme,
-            omega: self.state.omega,
-            phi: self.state.phi,
-        };
-        let mut warnings = Vec::new();
         crate::interface::evaluate_outputs(
             &mut self.workspace.interface,
             &self.compiled,
             &self.netlist,
-            step,
             &self.state.u,
             &self.state.u_prev,
             &y,
@@ -418,9 +390,7 @@ impl Circuit {
             &self.state.x_dc,
             &self.state.x_ac,
             &mut self.state.columns,
-            &mut warnings,
         );
-        self.state.warnings = warnings;
         self.state.columns_dirty = false;
     }
 
@@ -557,7 +527,6 @@ impl Circuit {
         if !live.is_empty() {
             let numeric = self.numeric.as_mut().expect("checked");
             numeric.rebuild_blocks(&self.compiled, &self.netlist, build, &live)?;
-            self.state.refactorizations += 1;
         }
         if let Some(numeric) = self.numeric.as_mut() {
             numeric.omega = build.omega;
@@ -643,7 +612,6 @@ fn validate_state(compiled: &Compiled, state: &State) -> Result<(), ()> {
     }
     if !state.phi.is_finite()
         || !state.omega.is_finite()
-        || !state.dt.is_finite()
         || !state.omega_update_in.is_finite()
         || state.omega_update_in < 0.0
     {
@@ -673,7 +641,6 @@ mod tests {
     use super::error::{CompileError, RestoreError};
     use super::{compile, Circuit, Config, DirtyLevel, Netlist, State};
     use crate::config::{HMode, InitTarget, InitialPlan, InitialValue, Segment};
-    use crate::diag::{Warning, WarningKind};
     use crate::field::Complex64;
     use crate::linalg::Mat;
     use crate::model::test_support::AcVoltageSource;
@@ -683,33 +650,16 @@ mod tests {
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode};
 
-    const MAX_ATTEMPTS: u32 = 8;
-
     fn step(world: &mut Circuit, dt: f64) {
-        world
-            .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
-            .expect("advance");
+        world.advance(dt, Scheme::Trapezoidal).expect("advance");
     }
 
-    fn advance_for(world: &mut Circuit, step: f64, duration: f64) -> crate::world::StepReport {
-        let mut warnings: Vec<Warning> = Vec::new();
+    fn advance_for(world: &mut Circuit, step: f64, duration: f64) {
         let mut remaining = duration;
-        let mut last_dt = 0.0;
         while remaining > step * 1e-9 {
             let dt = remaining.min(step);
-            let report = world
-                .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
-                .expect("advance");
-            remaining -= report.dt;
-            last_dt = report.dt;
-            warnings.extend(report.warnings);
-        }
-        crate::world::StepReport {
-            dt: last_dt,
-            steps: world.state().step_count,
-            rejected: world.state().rejected_steps,
-            scheme: Scheme::Trapezoidal,
-            warnings,
+            world.advance(dt, Scheme::Trapezoidal).expect("advance");
+            remaining -= dt;
         }
     }
 
@@ -777,9 +727,7 @@ mod tests {
         assert!(!world.state().edits_pending);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 1.0).abs() < 1e-12);
 
-        let report = advance_for(&mut world, 0.1, 0.1);
-        assert_eq!(report.steps, 1);
-        assert_eq!(report.dt, 0.1);
+        advance_for(&mut world, 0.1, 0.1);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 20.0 / 21.0).abs() < 1e-10);
     }
 
@@ -797,13 +745,12 @@ mod tests {
     fn advance_panics_on_invalid_arguments() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).expect("loads");
-        for (dt, attempts) in [(0.0, 1), (-1.0, 1), (f64::NAN, 1), (0.1, 0)] {
+        for dt in [0.0, -1.0, f64::NAN] {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = world.advance(dt, Scheme::Trapezoidal, attempts);
+                let _ = world.advance(dt, Scheme::Trapezoidal);
             }));
-            assert!(result.is_err(), "dt = {dt}, attempts = {attempts}");
+            assert!(result.is_err(), "dt = {dt}");
         }
-        assert_eq!(world.state().step_count, 0);
     }
 
     #[test]
@@ -889,7 +836,7 @@ mod tests {
         }))
         .is_err());
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = world.advance(0.1, Scheme::Trapezoidal, 8);
+            let _ = world.advance(0.1, Scheme::Trapezoidal);
         }))
         .is_err());
         assert!(world.state().edits_pending);
@@ -959,7 +906,6 @@ mod tests {
         assert!(report.structure_changed);
         let after = node_value(&mut world, Id::<Node>::new(2));
         assert_eq!(before.to_bits(), after.to_bits());
-        assert_eq!(world.state().step_count, 2);
     }
 
     #[test]
@@ -972,7 +918,6 @@ mod tests {
         let new_b = remap.node(2).expect("node survives");
         let after = node_value(&mut world, new_b);
         assert_eq!(before.to_bits(), after.to_bits());
-        assert_eq!(world.state().step_count, 2);
     }
 
     #[test]
@@ -981,7 +926,7 @@ mod tests {
         world.load(rc_netlist()).unwrap();
         advance_for(&mut world, 0.1, 0.2);
         world.reset().expect("reset");
-        assert_eq!(world.state().step_count, 0);
+        assert_eq!(world.state_ref().phi, 0.0);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 1.0).abs() < 1e-12);
         advance_for(&mut world, 0.1, 0.1);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 20.0 / 21.0).abs() < 1e-10);
@@ -997,7 +942,7 @@ mod tests {
         // carry-over path that has no structural check of its own).
         let version = &world.compiled.numbering_version;
         world.state.numbering_version = version.wrapping_add(1);
-        let _ = world.advance(0.1, Scheme::Trapezoidal, 8);
+        let _ = world.advance(0.1, Scheme::Trapezoidal);
     }
 
     #[test]
@@ -1006,7 +951,6 @@ mod tests {
         world.load(rc_netlist()).unwrap();
         advance_for(&mut world, 0.1, 0.2);
         let phi = world.state_ref().phi;
-        let steps = world.state().step_count;
         let version = world.state_ref().numbering_version;
         let value = node_value(&mut world, Id::<Node>::new(2));
 
@@ -1020,7 +964,6 @@ mod tests {
             .any(|item| item.code == crate::diag::IssueCode::InvalidInitialValue));
         // Nothing was applied: the state keeps running from where it was.
         assert_eq!(world.state_ref().phi, phi);
-        assert_eq!(world.state().step_count, steps);
         assert_eq!(world.state_ref().numbering_version, version);
         assert_eq!(node_value(&mut world, Id::<Node>::new(2)), value);
     }
@@ -1254,7 +1197,6 @@ mod tests {
         assert_eq!(a.x_ac, b.x_ac);
         assert_eq!(a.columns, b.columns);
         assert_eq!(a.phi.to_bits(), b.phi.to_bits());
-        assert_eq!(a.step_count, b.step_count);
     }
 
     #[test]
@@ -1301,21 +1243,12 @@ mod tests {
             restored.state_ref().omega_update_in.to_bits(),
             world.state_ref().omega_update_in.to_bits()
         );
-        assert_eq!(
-            restored.state_ref().step_count,
-            world.state_ref().step_count
-        );
-        assert_eq!(restored.state_ref().scheme, world.state_ref().scheme);
 
         advance_for(&mut world, 0.1, 0.1);
         advance_for(&mut restored, 0.1, 0.1);
         assert_eq!(
             node_value(&mut world, Id::<Node>::new(2)).to_bits(),
             node_value(&mut restored, Id::<Node>::new(2)).to_bits()
-        );
-        assert_eq!(
-            restored.state_ref().step_count,
-            world.state_ref().step_count
         );
     }
 
@@ -1454,25 +1387,9 @@ mod tests {
         world.connect(resistor, 1, g);
         world.finish_edits().unwrap();
         step(&mut world, 0.01);
-        let frequency = crate::run::reported_frequency(&world.compiled, &world.state)
+        let frequency = crate::run::reported_frequency(&world.compiled, &world.state, 0.01)
             .expect("generator reports");
         assert!((frequency - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn frequency_update_without_reports_warns() {
-        let mut config = rc_config();
-        config.omega_update_interval = 0.05;
-        let mut world = Circuit::new(config);
-        world.load(rc_netlist()).unwrap();
-        let mut report = advance_for(&mut world, 0.05, 0.05);
-        report
-            .warnings
-            .extend(advance_for(&mut world, 0.05, 0.05).warnings);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|warning| warning.kind == WarningKind::FrequencyUpdateSkipped));
     }
 
     #[test]
@@ -1631,22 +1548,10 @@ mod tests {
     }
 
     #[test]
-    fn step_and_advance_agree_on_the_schedule() {
-        let mut world = Circuit::new(rc_config());
-        world.load(rc_netlist()).unwrap();
-        step(&mut world, 0.1);
-        assert_eq!(world.state().step_count, 1);
-        assert_eq!(world.state().scheme, Scheme::Trapezoidal);
-        step(&mut world, 0.1);
-        step(&mut world, 0.1);
-        assert_eq!(world.state().step_count, 3);
-    }
-
-    #[test]
     fn solver_failure_is_triggerable_by_extreme_tolerances() {
         let (mut world, _vsc) = vsc_world(0.0);
         let phi = world.state_ref().phi;
-        let steps = world.state().step_count;
+        let value = node_value(&mut world, Id::<Node>::new(0));
         let mut config = world.config.clone();
         // One Newton iteration with a zero convergence threshold cannot pass the
         // implicit solve, so every attempt fails and the step is rejected. This
@@ -1657,16 +1562,14 @@ mod tests {
         world.config = config;
 
         let error = world
-            .advance(2e-4, Scheme::Trapezoidal, 8)
+            .advance(2e-4, Scheme::Trapezoidal)
             .expect_err("the step must fail");
         assert!(
             matches!(error, RunError::NotConverged { .. }),
             "unexpected error: {error:?}"
         );
-        // The failed step is not committed: time and step count stay put, and
-        // the failure is accounted for.
+        // The failed step is not committed.
         assert_eq!(world.state_ref().phi, phi);
-        assert_eq!(world.state().step_count, steps);
-        assert!(world.state().rejected_steps > 0);
+        assert_eq!(node_value(&mut world, Id::<Node>::new(0)), value);
     }
 }

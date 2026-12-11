@@ -1,17 +1,17 @@
 //! Simulation state and initialization.
 //!
 //! `State` is the simulation progress: the two channel solutions, the
-//! interface vectors, the reference phase/frequency, the run counters and the
-//! current output columns. It is the only part of a `Circuit` that cannot be
-//! rebuilt from the netlist and the configuration. It carries no absolute
-//! simulation time: time is owned by the caller.
+//! interface vectors, the reference phase/frequency and the current output
+//! columns. It is the only part of a `Circuit` that cannot be rebuilt from the
+//! netlist and the configuration. It carries no absolute simulation time or
+//! last-step report: time, step size, scheme and counters are owned by the
+//! caller.
 
 use crate::compile::Compiled;
 use crate::config::{Config, InitTarget, InitialPlan, Segment};
-use crate::diag::{Diagnostic, Diagnostics, IssueCode, Warning};
+use crate::diag::{Diagnostic, Diagnostics, IssueCode};
 use crate::field::Complex64;
 use crate::model::{Channel, Element, Node, Remap, UnknownKind};
-use crate::scheme::Scheme;
 use ccineud_util::id::Id;
 
 /// Simulation state.
@@ -37,24 +37,12 @@ pub struct State {
     pub phi: f64,
     /// Reference angular frequency.
     pub omega: f64,
-    /// Step size of the last accepted step; `0.0` before the first step.
-    pub dt: f64,
-    /// Scheme of the last accepted step.
-    pub scheme: Scheme,
-    /// Accepted step counter.
-    pub step_count: u64,
-    /// Rejected attempt counter.
-    pub rejected_steps: u64,
-    /// Numeric refactorisation counter.
-    pub refactorizations: u64,
     /// Seconds until the next reference-frequency update; `0.0` means due.
     pub omega_update_in: f64,
     /// Numbering version of the compiled product this state belongs to.
     pub numbering_version: u32,
     /// Whether the output column buffer needs a rebuild.
     pub columns_dirty: bool,
-    /// Warnings of the last accepted step.
-    pub warnings: Vec<Warning>,
 }
 
 impl State {
@@ -76,15 +64,9 @@ impl State {
             columns: vec![0.0; compiled.layout.n_columns as usize],
             phi: 0.0,
             omega: config.initial_omega,
-            dt: 0.0,
-            scheme: Scheme::Trapezoidal,
-            step_count: 0,
-            rejected_steps: 0,
-            refactorizations: 0,
             omega_update_in: config.omega_update_interval,
             numbering_version,
             columns_dirty: true,
-            warnings: Vec::new(),
         };
         state.initialize(compiled, config, numbering_version, true)?;
         Ok(state)
@@ -107,15 +89,9 @@ impl State {
         self.columns.fill(0.0);
         self.phi = 0.0;
         self.omega = config.initial_omega;
-        self.dt = 0.0;
-        self.scheme = Scheme::Trapezoidal;
-        self.step_count = 0;
-        self.rejected_steps = 0;
-        self.refactorizations = 0;
         self.omega_update_in = config.omega_update_interval;
         self.numbering_version = numbering_version;
         self.columns_dirty = true;
-        self.warnings.clear();
         self.initialize(compiled, config, numbering_version, false)
     }
 
@@ -135,15 +111,9 @@ impl State {
             columns: vec![0.0; compiled.layout.n_columns as usize],
             phi: 0.0,
             omega: config.initial_omega,
-            dt: 0.0,
-            scheme: Scheme::Trapezoidal,
-            step_count: 0,
-            rejected_steps: 0,
-            refactorizations: 0,
             omega_update_in: config.omega_update_interval,
             numbering_version,
             columns_dirty: true,
-            warnings: Vec::new(),
         };
         state.apply_interface_defaults(compiled);
         state
@@ -166,13 +136,7 @@ impl State {
         let mut new = State::blank(new_compiled, &Config::default(), numbering_version);
         new.phi = old.phi;
         new.omega = old.omega;
-        new.dt = old.dt;
-        new.scheme = old.scheme;
-        new.step_count = old.step_count;
-        new.rejected_steps = old.rejected_steps;
-        new.refactorizations = old.refactorizations;
         new.omega_update_in = old.omega_update_in;
-        new.warnings = old.warnings.clone();
         new.columns_dirty = true;
 
         let node_inverse = inverse_nodes(remap);
@@ -579,9 +543,8 @@ pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) ->
 
 /// One element's frequency report at the current step.
 ///
-/// `StateInfo::frequencies` exposes these to the boundary layer, so tests and
-/// the UI can see which element contributed what to the reference-frequency
-/// average instead of only the blended `omega`.
+/// The samples are used by the reference-frequency update; callers can see
+/// which element contributed what to the weighted average.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FreqSample {
     /// Element that declared the report.
@@ -599,9 +562,8 @@ pub struct FreqSample {
 /// A report is skipped when its measurement envelope is (numerically) zero —
 /// its frequency is then undefined — or when the extrapolated frequency or the
 /// weight is not finite. The list is ordered by `Id<Element>`.
-pub fn frequency_samples(compiled: &Compiled, state: &State) -> Vec<FreqSample> {
+pub fn frequency_samples(compiled: &Compiled, state: &State, dt: f64) -> Vec<FreqSample> {
     let mut samples = Vec::new();
-    let dt = state.dt;
     if !(dt > 0.0) {
         return samples;
     }
@@ -662,8 +624,8 @@ pub fn weighted_frequency(samples: &[FreqSample]) -> Option<f64> {
 ///
 /// Returns the new angular frequency, or `None` when no element reports (the
 /// frequency then stays unchanged).
-pub fn reported_frequency(compiled: &Compiled, state: &State) -> Option<f64> {
-    weighted_frequency(&frequency_samples(compiled, state))
+pub fn reported_frequency(compiled: &Compiled, state: &State, dt: f64) -> Option<f64> {
+    weighted_frequency(&frequency_samples(compiled, state, dt))
 }
 
 /// New node index -> old handle, when compacting.

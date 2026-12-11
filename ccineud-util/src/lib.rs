@@ -25,6 +25,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod bitset;
+pub mod codec;
 pub mod id;
 pub mod io;
 pub mod packet;
@@ -32,4 +33,3 @@ pub mod palette;
 pub mod set;
 pub mod slab;
 pub mod str;
-pub mod codec;

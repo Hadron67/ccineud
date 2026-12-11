@@ -7,7 +7,7 @@ use ccineud_core::config::Config;
 use ccineud_core::diag::Diagnostics;
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
 use ccineud_core::scheme::Scheme;
-use ccineud_core::world::{Circuit, EditReport, RestoreError, StateInfo, StepReport};
+use ccineud_core::world::{Circuit, EditReport, RestoreError, StateInfo};
 use ccineud_util::id::Id;
 use ccineud_util::io::{Error as CodecError, Read, Write};
 
@@ -195,8 +195,9 @@ impl WorldCircuit {
 
     /// Returns the core's current structural diagnostics.
     ///
-    /// Used by the document tick after paused edits and for the first frame;
-    /// runtime warnings come from [`StepReport::warnings`].
+    /// Used by the document tick after paused edits and for the first frame.
+    /// The core produces no run-time warnings; a failed advance is reported as
+    /// an error instead.
     pub fn diagnostics(&self) -> Diagnostics {
         let _ = self;
         todo!("check the current netlist and return its diagnostics")
@@ -407,18 +408,13 @@ impl WorldCircuit {
         todo!("finish the pending core edits")
     }
 
-    /// Advances the circuit by exactly one step of at most `dt`.
+    /// Advances the circuit by exactly one step of `dt`.
     ///
-    /// The core tries `dt`, `dt / 2`, … up to `max_attempts` and commits only a
-    /// successful attempt. Time is main-owned: the caller adds the accepted
-    /// `StepReport::dt` to `shared.world.sim`.
-    pub fn advance(
-        &mut self,
-        dt: f64,
-        scheme: Scheme,
-        max_attempts: u32,
-    ) -> Result<StepReport, Diagnostics> {
-        let _ = (self, dt, scheme, max_attempts);
+    /// The core makes a single attempt: on failure the committed state is
+    /// untouched and the error is returned. Time is main-owned: the caller adds
+    /// `dt` to `shared.world.sim` after a successful step.
+    pub fn advance(&mut self, dt: f64, scheme: Scheme) -> Result<(), Diagnostics> {
+        let _ = (self, dt, scheme);
         todo!("advance the circuit by one step")
     }
 

@@ -6,7 +6,6 @@
 //! Results are written into [`Work`], which is sized once per element from the
 //! declaration, so the evaluation path allocates nothing.
 
-use crate::diag::WarningKind;
 use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::scheme::Scheme;
@@ -38,8 +37,6 @@ pub struct Work {
     pub dfdy: Mat,
     /// Output column values of this element.
     pub out: Vec<f64>,
-    /// Warnings produced by the last `outputs` call.
-    pub warnings: Vec<WarningKind>,
 }
 
 impl Work {
@@ -64,12 +61,6 @@ impl Work {
         self.dgdu = Mat::zeros(n_z as u32, n_u as u32);
         self.dfdu = Mat::zeros(n_u as u32, n_u as u32);
         self.dfdy = Mat::zeros(n_u as u32, n_y as u32);
-        self.warnings.clear();
-    }
-
-    /// Clears the warning list before a fresh `outputs` call.
-    pub fn clear_warnings(&mut self) {
-        self.warnings.clear();
     }
 
     /// Writes a real value into the `z` buffer.
@@ -114,18 +105,26 @@ pub struct ResidualCtx<'a> {
     pub y_prev: &'a [f64],
 }
 
-/// Context of `outputs`: adds the element's slice of `x`.
+/// Context of `outputs`: the element's inputs, its `x` slice and `work`.
+///
+/// Unlike [`SourceCtx`] and [`ResidualCtx`], this context carries no step
+/// data: output columns are also recomputed outside a step (after an edit), so
+/// they may only depend on the solution, the interface vectors and `work`.
 #[derive(Debug)]
 pub struct OutputCtx<'a> {
-    /// Lower-level context.
-    pub source: SourceCtx<'a>,
     /// Channel the `x` slice belongs to. On the AC channel every complex
     /// group current and extra unknown is flattened into adjacent re/im slots.
     pub channel: Channel,
-    /// The element's own `x` slice: group currents then extra unknowns.
-    pub x: &'a [f64],
+    /// Interface unknowns at this step.
+    pub u: &'a [f64],
+    /// Interface unknowns at the end of the previous step.
+    pub u_prev: &'a [f64],
     /// Measured values at this step.
     pub y: &'a [f64],
     /// Measured values at the previous step.
     pub y_prev: &'a [f64],
+    /// The element's own `x` slice: group currents then extra unknowns.
+    pub x: &'a [f64],
+    /// Scratch buffer.
+    pub work: &'a mut Work,
 }

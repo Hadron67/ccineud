@@ -330,9 +330,9 @@ impl ServerDocumentPart {
     /// state. In order, the tick:
     /// 1. does nothing for `Faulted`, clearing pending paused-step time;
     /// 2. for `Running`, performs `sim.steps_per_tick` core steps of nominal size
-    ///    `1 / (info.target_tps * sim.steps_per_tick)` and adds each accepted
-    ///    `dt` to `sim.time`. No simulation time is carried into the next tick:
-    ///    if a step is rejected, the next tick starts from the accepted time;
+    ///    `1 / (info.target_tps * sim.steps_per_tick)` and adds each successful
+    ///    step's `dt` to `sim.time`. No simulation time is carried into the next
+    ///    tick: a failed step faults the document and stops time;
     /// 3. for `Paused`, performs the same nominal steps while `pending_sim_time`
     ///    remains, subtracting each accepted `dt`; the remainder stays in
     ///    `pending_sim_time` until `CancelStep`, `Run` or `Pause` clears it;
@@ -341,10 +341,9 @@ impl ServerDocumentPart {
     ///    `frame_requested` is set, builds a frame and queues it on every ready
     ///    session;
     /// 5. replaces the document diagnostics from
-    ///    [`WorldCircuit::diagnostics`] plus this tick's
-    ///    [`ccineud_core::world::StepReport::warnings`] and queues `Diagnostics`
-    ///    when the list changed; a core error faults the document and keeps its
-    ///    diagnostics.
+    ///    [`WorldCircuit::diagnostics`] and queues `Diagnostics` when the list
+    ///    changed; a core error faults the document and keeps its diagnostics.
+    ///    The core produces no run-time warnings.
     ///
     /// Simulation progress, pause/resume, paused stepping and start-time changes
     /// never mark the document dirty. The messages queued here are sent by the

@@ -9,7 +9,6 @@
 mod common;
 
 use ccineud_core::config::{Config, InitTarget, InitialPlan, InitialValue, Segment};
-use ccineud_core::diag::WarningKind;
 use ccineud_core::model::{Element, ElementData, Generator, Netlist};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
@@ -60,17 +59,6 @@ fn steady_generator_keeps_the_reference_frequency() {
     assert_close(rotor_omega, omega, 1e-5, "rotor speed");
     assert_close(omega_e, omega, 1e-5, "electrical speed");
     assert_close(state.omega, omega_e, 1e-5, "reference frequency");
-    assert_eq!(state.frequencies.len(), 1);
-    let sample = state.frequencies[0];
-    assert_eq!(sample.element, generator);
-    assert_eq!(sample.weight, 1.0);
-    assert_close(sample.frequency, omega_e, 1e-5, "reported frequency");
-    // No saturation warnings for a zero-power machine.
-    assert!(!world
-        .state_ref()
-        .warnings
-        .iter()
-        .any(|warning| warning.kind == WarningKind::LimitSaturated));
 }
 
 /// A machine starting from standstill: the reference frequency must follow the
@@ -110,13 +98,7 @@ fn generator_startup_moves_the_reference_frequency() {
             saw_rise = true;
         }
         previous_rotor = rotor_omega;
-        let state = world.state();
-        if let Some(sample) = state.frequencies.first().copied() {
-            if rotor_omega > 1.0 {
-                assert_close(sample.frequency, rotor_omega, 1e-1, "startup report");
-            }
-        }
-        assert!(state.omega.is_finite());
+        assert!(world.state().omega.is_finite());
     }
     assert!(saw_rise, "the machine never accelerated");
     let (_, rotor_omega, _, _, _) = generator_columns(&mut world, generator);
@@ -176,30 +158,7 @@ fn two_generators_average_their_frequencies() {
     advance_for(&mut world, 1e-3, 0.05);
 
     let state = world.state();
-    assert_eq!(state.frequencies.len(), 2);
-    // Each report is the machine's own speed, not a blend: map the sample back
-    // to its generator and compare with the injected initial speed.
-    for (generator, speed) in &generators {
-        let sample = state
-            .frequencies
-            .iter()
-            .find(|sample| sample.element == *generator)
-            .expect("one report per machine");
-        assert_close(sample.frequency, *speed, 2e-2, "per-machine frequency");
-        assert_close(sample.weight, 1.0, 1e-12, "per-machine weight");
-    }
-    let average = state
-        .frequencies
-        .iter()
-        .map(|sample| sample.frequency * sample.weight)
-        .sum::<f64>()
-        / state
-            .frequencies
-            .iter()
-            .map(|sample| sample.weight)
-            .sum::<f64>();
-    assert_close(average, 150.0, 2e-2, "average of the two reports");
-    assert_close(state.omega, 150.0, 2e-2, "reference frequency");
+    assert_close(state.omega, 150.0, 2e-2, "average of the two reports");
 }
 
 /// The `freq_weight` parameter is exposed and used by the average.
@@ -237,29 +196,22 @@ fn frequency_weights_shift_the_average() {
     };
     let mut world = loaded(circuit.netlist, config);
     advance_for(&mut world, 1e-3, 0.05);
-    let state = world.state();
-    assert_eq!(state.frequencies.len(), 2);
-    assert!(state.frequencies.iter().any(|sample| sample.weight == 2.0));
     // (2*200 + 1*100) / 3
-    assert_close(state.omega, 500.0 / 3.0, 2e-2, "weighted average");
+    assert_close(world.state().omega, 500.0 / 3.0, 2e-2, "weighted average");
 }
 
 /// A machine at standstill has a zero envelope: there is nothing to measure, so
-/// the reference frequency stays where it was and a warning is emitted.
+/// the reference frequency stays where it was.
 #[test]
-fn zero_envelope_is_skipped_with_a_warning() {
+fn zero_envelope_is_skipped() {
     let rated = OMEGA_50;
     let (circuit, generator) = generator_circuit(rated);
     let mut config = config_at(1e-3, rated);
     config.omega_update_interval = 0.01;
     config.init = omega_plan(generator, 0.0);
     let mut world = loaded(circuit.netlist, config);
-    let report = advance_for(&mut world, 1e-3, 0.03);
+    advance_for(&mut world, 1e-3, 0.03);
     assert_eq!(world.state().omega, rated);
-    assert!(report
-        .warnings
-        .iter()
-        .any(|warning| warning.kind == WarningKind::FrequencyUpdateSkipped));
     assert_finite(&mut world, "standstill");
 }
 
@@ -277,12 +229,8 @@ fn no_reports_leave_omega_bit_identical() {
     };
     let mut world = loaded(circuit.netlist, config);
     let before = world.state().omega;
-    let report = advance_for(&mut world, 1e-3, 0.05);
+    advance_for(&mut world, 1e-3, 0.05);
     assert_eq!(world.state().omega.to_bits(), before.to_bits());
-    assert!(report
-        .warnings
-        .iter()
-        .any(|warning| warning.kind == WarningKind::FrequencyUpdateSkipped));
 }
 
 /// `phi` is advanced by the step's *old* `omega`, including across updates.
@@ -299,10 +247,9 @@ fn phi_accumulates_with_the_step_start_omega() {
         step(&mut world, 1e-3);
         let after = world.state();
         let dt = 1e-3;
-        assert!((after.dt - dt).abs() < 1e-12);
-        // A due update runs at the top of the step, before the integration, so
-        // the increment uses the omega in effect for the step (`after.omega`).
-        let expected = before.phi + after.omega * dt;
+        // The frequency update runs after the step, so the phase increment uses
+        // the omega in effect when the step started (`before.omega`).
+        let expected = before.phi + before.omega * dt;
         assert!(
             (after.phi - expected).abs() < 1e-9,
             "phi {} vs expected {} (dt {dt}, omega {})",
@@ -371,12 +318,8 @@ fn open_reported_phase_skips_the_update() {
     config.omega_update_interval = 0.01;
     config.init = omega_plan(generator, 200.0);
     let mut world = loaded(circuit.netlist, config);
-    let report = advance_for(&mut world, 1e-3, 0.03);
+    advance_for(&mut world, 1e-3, 0.03);
     assert_eq!(world.state().omega, rated);
-    assert!(report
-        .warnings
-        .iter()
-        .any(|warning| warning.kind == WarningKind::FrequencyUpdateSkipped));
     assert_finite(&mut world, "open phase");
 }
 

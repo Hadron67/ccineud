@@ -33,7 +33,6 @@ pub(crate) mod test_support {
         TerminalSpec, VarRef, VoltageEdge,
     };
     use super::{Channel, ElementOp};
-    use crate::diag::WarningKind;
     use crate::field::Complex64;
     use crate::linalg::Mat;
 
@@ -90,8 +89,8 @@ pub(crate) mod test_support {
             (&[], &EMPTY_MAT, &EMPTY_MAT)
         }
 
-        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-            (&[], &[])
+        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> &'a [f64] {
+            &[]
         }
 
         fn clone_box(&self) -> Box<dyn ElementOp> {

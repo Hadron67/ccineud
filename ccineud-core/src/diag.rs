@@ -1,8 +1,7 @@
-//! Check diagnostics and run-time warnings.
+//! Check diagnostics.
 //!
-//! This module only holds records that the boundary layer displays: the issues
-//! found by the structural check and the typed warnings raised while running.
-//! Errors that abort an API call live with the operation that can fail
+//! This module only holds the records the structural check produces. Errors
+//! that abort an API call live with the operation that can fail
 //! (`world`, `run`, `solve`, `interface`, `config`); a check result is always a
 //! list, because one pass reports every problem it can find and the UI
 //! highlights each target handle.
@@ -82,65 +81,9 @@ impl Diagnostic {
 /// compile/commit errors; it is not a general-purpose error type.
 pub type Diagnostics = Vec<Diagnostic>;
 
-/// Kind of one run-time warning.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum WarningKind {
-    /// A limiter is pinned at its bound.
-    LimitSaturated,
-    /// A step was rejected and retried with a smaller step size.
-    StepRejected,
-    /// The reference-frequency update had no reporting element.
-    FrequencyUpdateSkipped,
-}
-
-impl WarningKind {
-    /// English fallback message.
-    pub fn message(self) -> &'static str {
-        match self {
-            WarningKind::LimitSaturated => "a limiter is pinned at its bound",
-            WarningKind::StepRejected => "a step was rejected and retried with a smaller step",
-            WarningKind::FrequencyUpdateSkipped => {
-                "the reference frequency was not updated: no element reports one"
-            }
-        }
-    }
-}
-
-/// One run-time warning, optionally attributed to an element.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Warning {
-    /// What happened.
-    pub kind: WarningKind,
-    /// Element that caused it, when the warning belongs to one.
-    pub element: Option<Id<Element>>,
-}
-
-impl Warning {
-    /// Builds a warning without a target.
-    pub const fn new(kind: WarningKind) -> Warning {
-        Warning {
-            kind,
-            element: None,
-        }
-    }
-
-    /// Attributes the warning to an element.
-    #[must_use]
-    pub fn with_element(mut self, element: Id<Element>) -> Warning {
-        self.element = Some(element);
-        self
-    }
-}
-
-impl std::fmt::Display for Warning {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.kind.message())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Diagnostic, IssueCode, Warning, WarningKind};
+    use super::{Diagnostic, IssueCode};
     use crate::model::{Element, Node};
     use ccineud_util::id::Id;
 
@@ -153,19 +96,5 @@ mod tests {
         assert_eq!(diagnostic.nodes, [Id::<Node>::new(1)]);
         assert_eq!(diagnostic.elements, [Id::<Element>::new(2)]);
         assert_eq!(diagnostic.message, "r is not finite");
-    }
-
-    #[test]
-    fn warnings_have_fallback_messages() {
-        for kind in [
-            WarningKind::LimitSaturated,
-            WarningKind::StepRejected,
-            WarningKind::FrequencyUpdateSkipped,
-        ] {
-            assert!(!kind.message().is_empty());
-            assert_eq!(Warning::new(kind).to_string(), kind.message());
-        }
-        let warning = Warning::new(WarningKind::StepRejected).with_element(Id::<Element>::new(3));
-        assert_eq!(warning.element, Some(Id::<Element>::new(3)));
     }
 }

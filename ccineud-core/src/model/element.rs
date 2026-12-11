@@ -15,7 +15,6 @@
 
 use std::fmt;
 
-use crate::diag::WarningKind;
 use crate::linalg::Mat;
 
 use super::ctx::{OutputCtx, ResidualCtx, SourceCtx, EMPTY_MAT};
@@ -49,8 +48,8 @@ pub trait ElementOp {
     /// interface side.
     fn residual<'a>(&self, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat);
 
-    /// Output column values and warnings; empty when no column is declared.
-    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]);
+    /// Output column values; empty when no column is declared.
+    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> &'a [f64];
 
     /// Current values of the element's real parameters, keyed by the names in
     /// its declaration.
@@ -434,15 +433,14 @@ impl ElementOp for ElementData {
         }
     }
 
-    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
+    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> &'a [f64] {
         match self {
             ElementData::MutualNetwork(network) => {
                 let OutputCtx {
-                    source, channel, x, ..
+                    channel, x, work, ..
                 } = ctx;
-                let work = source.work;
                 super::mutual::mutual_outputs(network, channel, x, &mut work.out);
-                (&work.out, &work.warnings)
+                &work.out
             }
             ElementData::Generator(generator) => {
                 super::interface::generator_outputs(generator, ctx)
@@ -454,10 +452,7 @@ impl ElementOp for ElementData {
             | ElementData::Capacitor { .. }
             | ElementData::ResistorNetwork { .. }
             | ElementData::CapacitorNetwork { .. }
-            | ElementData::Source { .. } => {
-                let _ = ctx;
-                (&[], &[])
-            }
+            | ElementData::Source { .. } => &[],
         }
     }
 
@@ -522,7 +517,6 @@ mod tests {
         Coefficients, ElementData, ElementOp, ElementPlan, ElementSpec, Generator, Lcc, Mat,
         OutputCtx, ParamIssue, PlanCtx, ResidualCtx, SourceCtx, StampCtx, Vsc, EMPTY_MAT,
     };
-    use crate::diag::WarningKind;
     use crate::field::Complex64;
     use crate::model::spec::SourceColumn;
     use crate::model::{Channel, Netlist};
@@ -661,8 +655,8 @@ mod tests {
             fn residual<'a>(&self, _ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
                 (&[], &EMPTY_MAT, &EMPTY_MAT)
             }
-            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
-                (&[], &[])
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> &'a [f64] {
+                &[]
             }
             fn clone_box(&self) -> Box<dyn ElementOp> {
                 Box::new(Dummy)
