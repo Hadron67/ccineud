@@ -36,7 +36,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use ccineud_common::proto::buffer::ChannelBuffer;
+use ccineud_common::proto::buffer::{ChannelBuffer, PacketLimits};
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::{ContentCatalog, RequestId, PROTOCOL_VERSION};
@@ -45,11 +45,6 @@ use ccineud_common::world::DocId;
 use crate::content::{catalog, ContentPack};
 use crate::document::ServerWorkspace;
 use crate::host::{ConnectionId, Host, HostEvent};
-
-/// Largest number of bytes one session may queue between two ticks.
-///
-/// A session that exceeds it is closed: a message is never silently dropped.
-pub const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Protocol phase of one session.
 #[derive(Debug)]
@@ -71,6 +66,9 @@ pub enum OutboxError {
     Closing,
     /// The outbox is full; the session must be disconnected.
     Full,
+    /// One encoded message exceeds the configured packet limit; the session must
+    /// be disconnected instead of sending it.
+    TooLarge,
 }
 
 /// One connected client.
@@ -78,9 +76,6 @@ pub enum OutboxError {
 pub struct ClientConnection {
     /// Protocol phase.
     state: ClientState,
-    /// Whether the session is closed: no further message may be queued and the
-    /// next tick flushes the outbox and drops the session.
-    closed: bool,
     /// Byte buffer of the connection, receive and send side.
     channel_buffer: ChannelBuffer,
     /// Decoded messages that have not been dispatched yet.
@@ -88,12 +83,11 @@ pub struct ClientConnection {
 }
 
 impl ClientConnection {
-    /// Creates a session waiting for its handshake.
-    pub fn new() -> ClientConnection {
+    /// Creates a session waiting for its handshake with the given size limits.
+    pub fn new(limits: PacketLimits) -> ClientConnection {
         ClientConnection {
             state: ClientState::AwaitingHello,
-            closed: false,
-            channel_buffer: ChannelBuffer::new(),
+            channel_buffer: ChannelBuffer::with_limits(limits),
             incoming: VecDeque::new(),
         }
     }
@@ -104,19 +98,19 @@ impl ClientConnection {
     /// set this flag; the tick that observes it flushes the outbox once and then
     /// removes the session.
     pub fn close(&mut self) {
-        self.closed = true;
         self.state = ClientState::Closing;
     }
 
     /// Whether the session is closed.
     pub fn closed(&self) -> bool {
-        self.closed
+        matches!(self.state, ClientState::Closing)
     }
 
     /// Saves `data` in the channel buffer and decodes every complete packet into
     /// [`ClientConnection::incoming`].
     ///
-    /// A malformed packet is a protocol error for this session only.
+    /// A malformed or oversized packet is a protocol error for this session
+    /// only.
     pub fn on_data(&mut self, data: &[u8]) -> Result<(), ConnectionError> {
         let _ = (self, data);
         todo!("feed the channel buffer and decode the queued packets")
@@ -124,8 +118,9 @@ impl ClientConnection {
 
     /// Queues one message.
     ///
-    /// A closed session is [`OutboxError::Closing`] and a full outbox is
-    /// [`OutboxError::Full`]; the caller must close the session instead of
+    /// A closed session is [`OutboxError::Closing`], a full outbox is
+    /// [`OutboxError::Full`] and one message above the packet limit is
+    /// [`OutboxError::TooLarge`]; the caller must close the session instead of
     /// dropping the message.
     pub fn send(&mut self, message: ServerToClient) -> Result<(), OutboxError> {
         let _ = (message, &mut self.channel_buffer);
@@ -169,7 +164,9 @@ pub enum FileIntent {
         request: RequestId,
         /// Target document.
         doc: DocId,
-        /// Destination path, or `None` to save in place.
+        /// Destination path, or `None` to save in place. Saving in place a
+        /// document that has never been written is rejected with
+        /// `SaveOutcome { ok: false, .. }` instead of inventing a path.
         path: Option<Box<str>>,
     },
 }
@@ -193,7 +190,11 @@ pub enum ConnectionError {
         /// Version supported by the server.
         server: u16,
     },
-    /// The session outbox exceeded [`MAX_OUTBOX_BYTES`].
+    /// An inbound packet exceeded the configured packet limit.
+    PacketTooLarge,
+    /// One outbound message exceeded the configured packet limit.
+    OutboxTooLarge,
+    /// The session outbox exceeded its configured limit.
     OutboxOverflow,
 }
 
@@ -209,6 +210,10 @@ impl core::fmt::Display for ConnectionError {
                 f,
                 "protocol version mismatch: client {client}, server {server}"
             ),
+            ConnectionError::PacketTooLarge => f.write_str("inbound packet exceeds the size limit"),
+            ConnectionError::OutboxTooLarge => {
+                f.write_str("outbound message exceeds the size limit")
+            }
             ConnectionError::OutboxOverflow => f.write_str("session outbox is full"),
         }
     }
@@ -222,6 +227,8 @@ impl core::fmt::Display for ConnectionError {
 pub struct ConnectionManager {
     /// Host connection to session.
     connections: HashMap<ConnectionId, ClientConnection>,
+    /// Limits given to sessions created from now on.
+    limits: PacketLimits,
     /// Workspace commands published by the last tick.
     intents: Vec<SessionIntent>,
     /// File commands published by the last tick.
@@ -232,13 +239,26 @@ impl ConnectionManager {
     /// Protocol version accepted by this server.
     pub const PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 
-    /// An empty connection table.
+    /// An empty connection table with unlimited sessions.
     pub fn new() -> ConnectionManager {
+        ConnectionManager::with_limits(PacketLimits::default())
+    }
+
+    /// An empty connection table whose new sessions inherit `limits`.
+    pub fn with_limits(limits: PacketLimits) -> ConnectionManager {
         ConnectionManager {
             connections: HashMap::new(),
+            limits,
             intents: Vec::new(),
             file_intents: Vec::new(),
         }
+    }
+
+    /// Replaces the limits inherited by sessions created from now on.
+    ///
+    /// Existing sessions keep their buffers; `0` means unlimited.
+    pub fn set_limits(&mut self, limits: PacketLimits) {
+        self.limits = limits;
     }
 
     /// Processes the connection events and all session work of the tick.
@@ -263,7 +283,8 @@ impl ConnectionManager {
     /// Returns the session that already occupied the id, if any; the caller must
     /// close the old host connection before using the new one.
     pub fn insert(&mut self, connection: ConnectionId) -> Option<ClientConnection> {
-        self.connections.insert(connection, ClientConnection::new())
+        self.connections
+            .insert(connection, ClientConnection::new(self.limits))
     }
 
     /// Removes a session.

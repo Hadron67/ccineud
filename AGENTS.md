@@ -8,3 +8,6 @@
 * 使用`use`时不要使用通配符
 * 无指令时不要读取`doc/archived/`中的已归档文件
 * 添加accessor的时候要慎重，因为容易破坏封装原则
+* 以下crate目前还是代码框架，修改和审查时应按照代码框架的要求：
+    * `ccineud-common`
+    * `ccineud-main`

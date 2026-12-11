@@ -106,6 +106,26 @@
 2. **CORE-013**：先做「未变簇跳过数值分解」，再考虑 `Numeric` 的按块重建与 $H_y$ 增量化；两者都不应改变任何对外接口。
 3. **CORE-016**：编号序与组电流表的重排会改变 `Layout`/快照下标的对外口径，宜与下一次编号层改动一起做，并同步 `ccineud-core.md`。
 
+## ccineud-common / ccineud-main 契约缺口
+
+**来源**：2026-12-11 对主框架“进入游戏 + 仿真”最小链路的审查。`todo!()` 空实现不计入缺口；下面是框架契约、内容缺陷与文档偏差。
+
+| ID | 级别 | 摘要 |
+|:--|:--:|:--|
+| MAIN-001 | P1 | 存档拿不到 core `State`；`StoredDocument`/`encode_state` 已删除，改为 `WorldCircuit::save/load`，文档文件只含 shared + circuit |
+| MAIN-002 | P1 | 帧的逐端子电流需要遍历元件/线路现算（含 Ground 接地电阻、线路并联支路），不能只读 core 声明列；`outputs` 改为接收 `&World` |
+| MAIN-003 | P1 | 内建 `element.bus` 两端口不共享 internal net，电气上开路 |
+| MAIN-004 | P2 | `advance` 无步数预算，与文档承诺的 bounded steps 不符；已加 `max_steps` 参数 |
+| MAIN-005 | P2 | 开关只有 `closed` 参数近似；无独立设备状态/接地开关/电弧；投切窗口靠数值级提交触发 |
+| MAIN-006 | P2 | `PacketLimits` 取代硬编码上限，`0` = 无限制；平台负责设实际值 |
+| MAIN-007 | P2 | 打开文档状态未定义（已定：Paused、`sim.time = State.t`、首帧）；`Faulted` 恢复与无路径保存规则已写入文档 |
+| MAIN-008 | P2 | `PresetList` 无失败语义、目录无默认预设（已加 `error`/`default_preset`） |
+| MAIN-009 | P2 | 线长锚点：行为包无锚点，服务端用元件原点折线近似 |
+| MAIN-010 | P2 | 本地化：协议 `message` 改为英文兜底 + 稳定 `code` |
+| MAIN-011 | P2 | 死面清理：`NetOutput`、`ObjIdMap::reset`、`WorldCircuit::set_config` 删除；`Source` 由 validate 拒绝；`Element::decode` 不再声称按定义校验 |
+| MAIN-012 | P2 | 批量请求不能互引；已在 `WorldUpdateRequest` 文档中写明限制 |
+| MAIN-013 | P2 | 仓库没有假 `Host`/端到端测试；验收待补 |
+
 ## 备注
 
 - 本文件只记录问题，不包含修复；已修复项的复现与修复记录见 [issues-archived.md](issues-archived.md)。

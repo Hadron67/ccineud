@@ -652,6 +652,15 @@ impl BehaviorPack {
     /// validate locally and resolve its formal arguments against the owning
     /// definition.
     ///
+    /// Element checks include: every port group is non-empty and references a
+    /// declared internal net; the flattened terminals of a per-phase primitive
+    /// match the port list; every [`ElementPrimitive::Ground`] references a
+    /// declared net and its `resistance` produces an `F64`. The reserved
+    /// [`ElementPrimitive::Source`] variant is rejected until the assembler
+    /// supports it, so content cannot build a pack that faults every document.
+    /// Line checks include the `F64` result types of the characteristics and
+    /// the grounding resistance.
+    ///
     /// Resource references are not checked here: localization, element metadata,
     /// symbols and models belong to the client's [`ResourcePack`], and the client
     /// reports missing resources when it binds them.

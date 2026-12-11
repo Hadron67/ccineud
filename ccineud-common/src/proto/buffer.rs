@@ -4,25 +4,37 @@
 //! incoming stream into packets for the decoder and collects the encoded frames
 //! of the outgoing stream. The connection layer owns one buffer per connection
 //! and drains the outbox once per tick, usually at the end of the main loop.
+//!
+//! Size limits are configured, never hard-coded: [`PacketLimits`] carries the
+//! largest accepted payload and the largest outbox, and `0` means unlimited on
+//! either field. The platform layer is responsible for setting values that fit
+//! its memory budget.
 
 use ccineud_util::{
     io::{Decode, Encode},
     packet::Splitter,
 };
 
-/// Largest accepted payload of one wire packet, in bytes.
+/// Configurable size limits of one session.
 ///
-/// A length prefix above this value is a protocol error: the connection is
-/// closed instead of buffering an unbounded payload.
-pub const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
+/// Both fields count bytes; `0` means unlimited.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PacketLimits {
+    /// Largest accepted payload of one inbound wire packet.
+    pub max_packet_bytes: usize,
+    /// Largest number of encoded bytes one session may queue between two ticks.
+    pub max_outbox_bytes: usize,
+}
 
 /// Failure to consume an inbound byte stream.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChannelError {
-    /// A packet's length prefix exceeds [`MAX_PACKET_BYTES`].
+    /// A packet's length prefix exceeds the configured maximum packet length.
     PacketTooLarge,
     /// A complete packet did not decode into the message type.
     Malformed,
+    /// The encoded packet would overflow the configured outbox limit.
+    OutboxFull,
 }
 
 impl core::fmt::Display for ChannelError {
@@ -30,6 +42,7 @@ impl core::fmt::Display for ChannelError {
         match self {
             ChannelError::PacketTooLarge => f.write_str("packet exceeds the size limit"),
             ChannelError::Malformed => f.write_str("packet payload is malformed"),
+            ChannelError::OutboxFull => f.write_str("session outbox is full"),
         }
     }
 }
@@ -46,22 +59,35 @@ pub struct ChannelBuffer {
     splitter: Splitter,
     /// Encoded outbound frames, in submission order.
     out_buffer: Vec<u8>,
+    /// Configured size limits; `0` means unlimited.
+    limits: PacketLimits,
 }
 
 impl ChannelBuffer {
-    /// An empty buffer with no buffered input and no pending frame.
+    /// An empty buffer with no size limit.
     pub fn new() -> ChannelBuffer {
+        ChannelBuffer::with_limits(PacketLimits::default())
+    }
+
+    /// An empty buffer with the given limits.
+    pub fn with_limits(limits: PacketLimits) -> ChannelBuffer {
         ChannelBuffer {
-            splitter: Splitter::new(),
+            splitter: Splitter::with_max_packet_len(limits.max_packet_bytes),
             out_buffer: Vec::new(),
+            limits,
         }
+    }
+
+    /// Configured limits.
+    pub fn limits(&self) -> PacketLimits {
+        self.limits
     }
 
     /// Feeds received bytes into the splitter and decodes every complete packet,
     /// in stream order.
     ///
     /// Bytes that do not yet form a complete packet stay buffered for the next
-    /// call. A packet above [`MAX_PACKET_BYTES`] or one that does not decode is
+    /// call. A packet above the configured limit or one that does not decode is
     /// returned as the error of the whole call; the caller closes the session.
     pub fn on_data<P: Decode>(&mut self, data: &[u8]) -> Result<Vec<P>, ChannelError> {
         let _ = (data, self);
@@ -70,12 +96,13 @@ impl ChannelBuffer {
 
     /// Encodes one frame and appends it to the outbox.
     ///
-    /// The connection layer enforces the host's per-connection size limit before
-    /// calling this; the buffer appends unconditionally and never drops a queued
-    /// frame.
-    pub fn write<P: Encode>(&mut self, packet: P) {
-        let _ = packet;
-        todo!()
+    /// The encoded payload is checked against `max_packet_bytes` and the whole
+    /// frame against the remaining outbox budget; either limit is skipped when
+    /// it is zero. The buffer appends unconditionally otherwise and never drops
+    /// a queued frame.
+    pub fn write<P: Encode>(&mut self, packet: P) -> Result<(), ChannelError> {
+        let _ = (packet, self);
+        todo!("encode the frame, enforce the configured limits and append it")
     }
 
     /// Number of bytes currently queued for the host.
@@ -95,7 +122,7 @@ impl ChannelBuffer {
 }
 
 impl Default for ChannelBuffer {
-    /// An empty buffer.
+    /// An empty buffer with no size limit.
     fn default() -> ChannelBuffer {
         ChannelBuffer::new()
     }

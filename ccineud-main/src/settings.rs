@@ -1,9 +1,10 @@
-//! Per-game settings and the initial value of every document's settings.
+//! Game-level settings.
 //!
-//! A document clones the game's settings when it is created or opened. Changes
-//! inside a document (for example switching the integration scheme) never flow
-//! back into the game, so opening a second document starts from the same
-//! defaults again.
+//! `Settings` is not part of a document: the document's core configuration lives
+//! in its [`WorldCircuit`](crate::world::WorldCircuit), and `Settings::config`
+//! is only the initial value used when a new document is created. Future
+//! game-wide settings live here too and are saved separately from documents; the
+//! `Encode`/`Decode` implementations are kept for that global settings file.
 
 use ccineud_core::config::Config;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};

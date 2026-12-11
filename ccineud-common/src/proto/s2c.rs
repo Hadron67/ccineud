@@ -61,6 +61,10 @@ pub enum ServerToClient {
         packs: Vec<ContentPackInfo>,
     },
     /// Map presets of one content pack.
+    ///
+    /// A failure (for example a stale catalog naming a pack that was unloaded)
+    /// is reported through `error` with an empty `presets`, never by closing the
+    /// session: the rest of the workspace is still usable.
     PresetList {
         /// Request being answered.
         request: RequestId,
@@ -68,6 +72,8 @@ pub enum ServerToClient {
         pack: Box<str>,
         /// Presets of that pack, in registry order.
         presets: Vec<PresetInfo>,
+        /// Human-readable failure reason, or `None` on success.
+        error: Option<Box<str>>,
     },
     /// Introduces a document and its metadata.
     ///
@@ -139,7 +145,10 @@ pub enum ServerToClient {
     /// Session-level failure (content rejected, message malformed, worker
     /// crashed). Render shows it and stops talking to this session.
     Fatal {
-        /// Human-readable reason; already localized by main.
+        /// Stable main-side code; render localizes it against its own resource
+        /// pack.
+        code: u16,
+        /// English fallback, used when the client has no translation for `code`.
         message: Box<str>,
     },
     /// Answer to [`crate::proto::c2s::ClientToServer::Ping`].
@@ -166,7 +175,9 @@ pub enum ServerToClient {
         request: RequestId,
         /// Path that was opened.
         path: Box<str>,
-        /// Human-readable reason, already localized by main.
+        /// Stable main-side code; render localizes it.
+        code: u16,
+        /// English fallback, used when the client has no translation for `code`.
         message: Box<str>,
     },
 }
@@ -213,7 +224,7 @@ pub enum CommandResult {
         doc: Option<DocId>,
         /// Stable main-side error code; `0` is the generic rejection code.
         code: u16,
-        /// Human-readable reason, already localized by main.
+        /// English fallback, used when the client has no translation for `code`.
         message: Box<str>,
     },
 }
@@ -288,21 +299,6 @@ pub struct FrameColumn {
     pub severity: Severity,
 }
 
-/// Reserved fixed value layout of a net column.
-///
-/// The first version does not emit net columns: frames report element and line
-/// terminals only, and nets remain a diagnostic target. The enum is kept so a
-/// later statistics stream can reuse it without a second net layout.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum NetOutput {
-    /// Net voltage.
-    Voltage,
-    /// Net frequency.
-    Frequency,
-    /// Net voltage angle.
-    Angle,
-}
-
 /// Object a [`FrameColumn`] addresses.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FrameTarget {
@@ -335,17 +331,19 @@ pub enum Severity {
 pub struct SaveOutcome {
     /// Whether the document was written.
     pub ok: bool,
+    /// Stable main-side code; render localizes it. `0` is the generic outcome.
+    pub code: u16,
     /// Path written to, when known.
     pub path: Option<Box<str>>,
-    /// Human-readable failure reason, already localized by main.
+    /// English fallback, used when the client has no translation for `code`.
     pub message: Option<Box<str>>,
 }
 
 /// One diagnostic crossing the boundary.
 ///
-/// The code is the stable identifier; the message is already localized by main,
-/// so render can display it without owning a translation table for engine
-/// diagnostics.
+/// The code is the stable identifier; the message is an English fallback. Render
+/// localizes by `code` against its own resource pack and uses `message` only when
+/// it has no translation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiagnosticWire {
     /// Severity.

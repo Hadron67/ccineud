@@ -74,9 +74,17 @@ pub fn line_route(
 ///
 /// This is the server-side path: it uses the behavior pack to check the line's
 /// endpoints and waypoints, and the world transforms for the polyline. It never
-/// reads a [`ResourcePack`]. The client keeps [`line_route`] for rendering
-/// anchors; the two routes may differ only when content anchors are added to the
-/// behavior pack later.
+/// reads a [`ResourcePack`].
+///
+/// The behavior pack carries no anchor offsets, so the first-version rule is
+/// deliberately coarse: every endpoint and waypoint contributes the ground
+/// projection of its element's [`Transform::pos`], and the length is the sum of
+/// the 3D distances of that polyline. A line without waypoints is one segment;
+/// a degenerate route yields `0.0`; an unresolved endpoint or waypoint yields
+/// `None`. The client keeps [`line_route`] for rendering the resource-pack
+/// anchors, so the visual route and the electrical length may differ until
+/// anchor offsets are added to the behavior pack (which changes the content
+/// hash).
 pub fn line_length_m(world: &World, pack: &BehaviorPack, line: Id<Line>) -> Option<f64> {
     let _ = (world, pack, line);
     todo!("build the transform polyline and validate the line's endpoint contract")

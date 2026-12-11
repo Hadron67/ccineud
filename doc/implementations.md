@@ -5,7 +5,7 @@
 关键目录与文件：
 - `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
 - `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有已加载的行为包列表、权威 `Workspace<ServerDocumentPart>`（打开的文档）与会话表。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的行为包、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocumentPart`（`ccineud-main/src/document.rs`，含编译后的 `Circuit`、bindings、`Settings`、main 私有的待定步数/诊断/帧暂存与会话级 `DocumentIds`），render 侧是会话级 `DocumentIds`。工作区可以为空（起始页），可以同时打开多个文档
+- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有已加载的行为包列表、权威 `Workspace<ServerDocumentPart>`（打开的文档）与会话表。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的行为包、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocumentPart`（`ccineud-main/src/document.rs`，含编译后的 `Circuit`、bindings、投切后的隐式欧拉窗口、main 私有的待定步数/诊断/帧暂存与会话级 `DocumentIds`），render 侧是会话级 `DocumentIds`。文档的核心 `Config` 由 `WorldCircuit` 持有，不再随文档保存一份 `Settings`；`Settings` 是 `Game` 级设置，`config` 只作为新建文档的初始值。工作区可以为空（起始页），可以同时打开多个文档
 - `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
 - `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，行为包（元件与线路定义、标签、地块类型与状态、地形预设）与客户端资源包（本地化、元素名称/描述、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版行为包：构造元件/线路定义、地块与有限地形预设。只依赖标准库，平台无关、确定性；行为包由 Cargo feature `content` 门控，只有 main 启用，资源包不由 main 构造。
 - `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
@@ -15,7 +15,7 @@
 - `dist/`：构建输出目录
 - `build.js`：构建脚本，支持运行本地服务器。
 
-当前工作区只包含 `ccineud-core`、`ccineud-util`、`ccineud-common` 与 `ccineud-main`；`ccineud-render`、`ccineud-lib`、`ccineud-testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界。
+当前工作区只包含 `ccineud-core`、`ccineud-util`、`ccineud-common` 与 `ccineud-main`；`ccineud-render`、`ccineud-lib`、`ccineud-testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试目前也尚未加入，是本轮契约补齐后要补的验收项。
 
 ## 代码总架构
 游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：
@@ -29,6 +29,7 @@ flowchart
     lib --> main
     common[ccineud-common] --> main
     common --> render
+    common --> util
     main <-.->|通信| render
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
@@ -49,7 +50,17 @@ flowchart
 首版明确不实现的功能集中记录在 `doc/todo.md`：站址/站框/线路端子/台区子框、撤销/重做、地形高程与逐格地图、场景预设/开局设施、帧统计与历史曲线、游戏级告警、表达式输出列、文件列表/打开进度、负荷水平与日曲线求值。代码框架中不保留这些功能的空壳协议；单线图只使用 `Element::schematic` 与 `Line::schematic`，线路直接连接元件端口。首版帧不做表达式输出列，只报告每个元件与线路端子的电压、电流：每个端子固定 6 个值 `[u_dc, u_ac_re, u_ac_im, i_dc, i_ac_re, i_ac_im]`，`FrameColumn.terminal_count` 给出端子数。
 
 ### 时钟与仿真
-`ccineud-main` 的循环时钟用 `TickRateManager` 保存目标 tps。每个循环 tick 从宿主的 `Clock` 事件累加墙钟时间，换算为整数个逻辑 tick 与余量；没有时钟事件的 tick 不推进仿真。文档按 `logic_ticks * logic_dt_s * speed` 得到目标仿真时间，核心按自适应步长推进，未完成的仿真时间顺延到下一 tick。每个文档的 `Settings` 持有核心 `Config`（步长档位、容差、积分格式等），`Game` 的 `Settings` 作为新文档/打开文档的初始值。
+`ccineud-main` 的循环时钟用 `TickRateManager` 保存目标 tps。每个循环 tick 从宿主的 `Clock` 事件累加墙钟时间，换算为整数个逻辑 tick 与余量；没有时钟事件的 tick 不推进仿真。文档按 `logic_ticks * logic_dt_s * speed` 得到目标仿真时间，核心按自适应步长推进；`WorldCircuit::advance(until, max_steps)` 带步数预算，未完成的仿真时间顺延到下一 tick。核心 `Config`（步长档位、容差、`h_mode`、初值方案等）由文档的 `WorldCircuit` 持有；`Game` 的 `Settings` 只提供新建文档的初始 `Config` 和未来全局设置，不随文档保存。积分格式是 `SimState.scheme`（用户请求值），实际每步走隐式欧拉还是梯形由 core 的窗口决定；`Config` 里没有 scheme 字段。新建 `WorldCircuit` 时 `Config::init` 为空、行为包尚不能声明初始值，所以新文档一律从默认状态开始；投切等数值级编辑会让文档通过 `WorldCircuit::set_scheme_window` 开一个 20 ms 的隐式欧拉窗口。
+
+### 接地、参考节点与输出
+接地与参考节点是两回事：`ElementPrimitive::Ground` 表示一个接地点，main 为它生成一只两端口接地电阻，一端接被接地 internal net 的节点，另一端接全电路共享的 earth 节点；earth 节点是唯一的 preferred reference，但接地点本身的电压和电流是真实的电气量。earth 只存在于 main 的 `WorldCircuit`，不进入共享世界、不落盘、不走协议；没有接地支路时 `earth = None`，由 core 自行选择每个岛的参考。`ElementBinds::ground` / `LineBinds::ground` 保存这些接地电阻，线路的 `LineBinds::branches` 还包含两端的并联电容网络。
+
+帧的逐端子值由 `WorldCircuit::outputs(&World, &mut Vec<OutputColumn>)` 现算，不保存反查表：遍历世界元件，按定义顺序同时走电气 primitive 与 `Ground` primitive；从 `Layout` 取节点电压和组电流区间，回流端电流取同组其余端子之和的相反数；端子按其节点归到外部端口。Ground 不跳过，接地电阻不单独成列，但它的端子电流计入同节点的外部端口。线路端点列 = 串联支路与并联电容非参考端的电流之和；参考节点上的接地电阻只参与读取与诊断。
+
+### 存档与传输
+文档文件布局：四字节 magic、版本 2、`SharedDocumentPart`（行为包、地形、仿真状态与对象 arena）、`WorldCircuit::save`（核心 `Config` 与 `State`）。没有 `StoredDocument`，也没有 `Settings`；`WorldCircuit::new` 复用 `new_net`/`new_element`/`new_line`/`commit` 建 circuit，`load` 复用同一路径后用 `Circuit::from_netlist_and_state` 安装状态。打开文档时 `status = Paused`、`sim.time` 取 core `State.t`、`frame_requested = true`（首帧）。`Settings` 是 `Game` 级设置，未来单独保存全局设置。
+
+会话大小上限由 `PacketLimits { max_packet_bytes, max_outbox_bytes }` 配置，`0` 表示无限制；`Splitter`/`ChannelBuffer`/`ConnectionManager` 都读它，平台层（`ccineud-lib`）负责按内存预算设置，代码里没有硬编码上限。
 
 ### 内容、行为包与资源包
 

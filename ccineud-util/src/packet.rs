@@ -1,18 +1,45 @@
 use crate::io::{write_u32, Write};
 
+/// Failure to split an inbound byte stream.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SplitterError {
+    /// A length prefix exceeds the configured maximum packet length.
+    PacketTooLarge,
+}
+
 /// A byte stream splitter
 ///
 /// Stream is splitted into packets, by firstly reading a [`u32`]
 /// as the packet length, and then read that length of bytes.
+///
+/// The maximum payload length is configurable; `0` means unlimited. A stream
+/// whose length prefix exceeds a non-zero limit is rejected and the buffered
+/// bytes are dropped, so a corrupted or hostile prefix cannot grow the buffer
+/// without bound.
 #[derive(Debug)]
 pub struct Splitter {
     buffer: Vec<u8>,
+    max_packet_len: usize,
 }
 
 impl Splitter {
-    /// Creates an empty splitter.
+    /// Creates an empty splitter with no packet-length limit.
     pub fn new() -> Splitter {
-        Splitter { buffer: Vec::new() }
+        Splitter::with_max_packet_len(0)
+    }
+
+    /// Creates an empty splitter that rejects payloads longer than `limit`
+    /// bytes; `0` means unlimited.
+    pub fn with_max_packet_len(limit: usize) -> Splitter {
+        Splitter {
+            buffer: Vec::new(),
+            max_packet_len: limit,
+        }
+    }
+
+    /// Configured maximum payload length; `0` means unlimited.
+    pub fn max_packet_len(&self) -> usize {
+        self.max_packet_len
     }
 
     /// Appends `data` to the receive buffer and hands every complete packet to
@@ -21,8 +48,14 @@ impl Splitter {
     /// A packet is complete once its [`u32`] little-endian length prefix and
     /// that many payload bytes have arrived. Bytes that do not yet form a
     /// complete packet stay buffered for the next call, so the caller may feed
-    /// the stream in arbitrarily sized chunks.
-    pub fn on_data(&mut self, data: &[u8], mut handler: impl FnMut(&[u8])) {
+    /// the stream in arbitrarily sized chunks. A length prefix above the
+    /// configured limit drops the buffered stream and returns
+    /// [`SplitterError::PacketTooLarge`].
+    pub fn on_data(
+        &mut self,
+        data: &[u8],
+        mut handler: impl FnMut(&[u8]),
+    ) -> Result<(), SplitterError> {
         self.buffer.extend_from_slice(data);
 
         let mut consumed = 0;
@@ -30,6 +63,10 @@ impl Splitter {
             let mut len_bytes = [0u8; 4];
             len_bytes.copy_from_slice(&self.buffer[consumed..consumed + 4]);
             let len = u32::from_le_bytes(len_bytes) as usize;
+            if self.max_packet_len != 0 && len > self.max_packet_len {
+                self.buffer.clear();
+                return Err(SplitterError::PacketTooLarge);
+            }
             let start = consumed + 4;
             // Saturating arithmetic keeps a corrupted length from wrapping the
             // end offset; such a packet simply waits for more data.
@@ -44,6 +81,7 @@ impl Splitter {
         if consumed > 0 {
             self.buffer.drain(..consumed);
         }
+        Ok(())
     }
 }
 
@@ -67,7 +105,7 @@ pub fn write_packet<W: Write>(w: &mut W, data: &[u8]) -> Result<(), W::Err> {
 
 #[cfg(test)]
 mod tests {
-    use super::{write_packet, Splitter};
+    use super::{write_packet, Splitter, SplitterError};
     use crate::io::Write;
 
     fn build(packets: &[&[u8]]) -> Vec<u8> {
@@ -79,7 +117,9 @@ mod tests {
     }
 
     fn feed(splitter: &mut Splitter, data: &[u8], packets: &mut Vec<Vec<u8>>) {
-        splitter.on_data(data, |packet| packets.push(packet.to_vec()));
+        splitter
+            .on_data(data, |packet| packets.push(packet.to_vec()))
+            .unwrap();
     }
 
     fn split_in_chunks(stream: &[u8], chunk: usize) -> Vec<Vec<u8>> {
@@ -213,6 +253,31 @@ mod tests {
             self.remaining -= bytes.len();
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_nonzero_limit_rejects_an_oversized_prefix() {
+        let mut splitter = Splitter::with_max_packet_len(4);
+        assert_eq!(
+            splitter.on_data(&7u32.to_le_bytes(), |_| panic!("no packet")),
+            Err(SplitterError::PacketTooLarge)
+        );
+
+        // The oversized stream was dropped; a following valid packet works.
+        let stream = build(&[b"ok"]);
+        let mut packets = Vec::new();
+        feed(&mut splitter, &stream, &mut packets);
+        assert_eq!(packets, vec![b"ok".to_vec()]);
+    }
+
+    #[test]
+    fn a_zero_limit_is_unlimited() {
+        let mut splitter = Splitter::with_max_packet_len(0);
+        let payload = vec![0u8; 1024];
+        let stream = build(&[payload.as_slice()]);
+        let mut packets = Vec::new();
+        feed(&mut splitter, &stream, &mut packets);
+        assert_eq!(packets, vec![payload]);
     }
 
     #[test]

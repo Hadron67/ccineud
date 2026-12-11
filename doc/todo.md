@@ -133,3 +133,80 @@
 - 前置条件：杆塔几何与“同一组元件/同一批挂点”的判定规则。
 - 影响：`ccineud-common/src/world/mod.rs`、显示层。
 - 验收：三相线路能自动合并显示，手动组优先，删除组不删导线。
+
+## 开关设备状态与投切语义
+
+**状态**：`partial`
+
+- 内容：把断路器/隔离开关/接地开关建模为带“合/分”状态的设备；当前只用断路器定义里的 `closed: bool` 参数（`r = select(closed, 1e-6, 1e12)`）近似，接地开关、隔离开关和电弧/机械过程都未建模。
+- 原因：先用参数编辑走通“投切 → 数值级重建 → 隐式欧拉窗口”，避免在首版引入独立的设备状态机与协议操作类型。
+- 当前替代：`SetElementParam` 改 `closed`；`ServerDocumentPart` 在 `commit` 为数值/结构级时调用 `set_scheme_window`。
+- 前置条件：确定开关状态是内容参数还是 `Element` 字段；是否需要独立的 `Switch` 操作与状态镜像。
+- 影响：`ccineud-common/src/content/elements.rs`、`ccineud-common/src/proto/c2s.rs`、`ccineud-main/src/document.rs`。
+- 验收：分/合不丢失两侧接线；投切后无梯形法振铃；接地开关可随时合闸。
+
+## 大文档快照分片
+
+**状态**：`open`
+
+- 内容：`NewDocument`/`DocumentUpdate`/`Frame` 的单条消息分片与重组；当前单条消息受 `PacketLimits.max_packet_bytes` 限制，超过即关闭会话。
+- 原因：先由平台按内存预算设上限，分片涉及序号、重组缓冲与失败语义，首版不做。
+- 当前替代：`PacketLimits`（`0` = 无限制）；超过上限以 `Fatal` 关闭会话。
+- 前置条件：确定分片序号、重组超时与半包清理。
+- 影响：`ccineud-common/src/proto/{buffer,s2c,element}.rs`、`ccineud-main/src/connection.rs`。
+- 验收：超大文档能完整传给客户端，失败可诊断。
+
+## 批量请求互引
+
+**状态**：`open`
+
+- 内容：允许一个 `WorldUpdateRequest` 列表里的请求引用同批新建对象（例如一次创建两个元件和它们之间的线路）。
+- 原因：客户端不分配身份，当前只能引用已收到的 `ObjId`；新建对象需要先拿回复。
+- 当前替代：`WorldUpdateRequest` 的目标只接受已有 `ObjId`；`CreatedObject.request_index` 只用于回填结果。
+- 前置条件：确定临时引用（如 `ObjRef::Pending(request_index)`）的解析顺序与失败语义。
+- 影响：`ccineud-common/src/proto/element.rs`、`ccineud-main/src/document.rs`。
+- 验收：一批请求可原子创建元件并接线，失败整组回滚。
+
+## 行为包端子锚点
+
+**状态**：`open`
+
+- 内容：把端子和拐点的局部锚点偏移放进行为包，使服务端线长与客户端视觉路线一致。
+- 原因：锚点目前只在客户端 `ResourcePack::Model3DDef`，服务端 `line_length_m` 只能用元件原点折线近似。
+- 当前替代：端点/拐点元素 `Transform.pos` 的地面投影折线；资源包锚点只用于渲染。
+- 前置条件：确定锚点是否与模型共用数据、如何进入内容哈希。
+- 影响：`ccineud-common/src/registry/{element,line,model}.rs`、`ccineud-common/src/world/geometry.rs`。
+- 验收：同一线路的服务端长度与客户端路线一致。
+
+## main 本地化策略
+
+**状态**：`open`
+
+- 内容：`Fatal`/`OpenFailed`/`SaveOutcome`/`CommandResult::Rejected` 的 `message` 目前是英文兜底，客户端按 `code` 本地化；需要确定 main 是否维护一份最小错误码表。
+- 原因：资源包归客户端，main 不应持有本地化文本；但错误码到文案的映射需要约定。
+- 当前替代：稳定 `code` + 英文 fallback。
+- 前置条件：确定错误码分配与客户端资源包的键规则。
+- 影响：`ccineud-common/src/proto/s2c.rs`、`ccineud-main/src/document.rs`、客户端资源绑定。
+- 验收：切换语言后所有错误提示可翻译，未知 code 回退到 fallback。
+
+## 内容声明初始值
+
+**状态**：`open`
+
+- 内容：行为包/预设声明新文档的初始状态（节点电压、元件内部量等），替代当前为空的 `Config::init`。
+- 原因：`Config.init` 引用 core 句柄，内容层还没有稳定的声明方式；首版新文档一律默认值。
+- 当前替代：`Config::init` 为空，`WorldCircuit::new` 用 `Circuit::new` 的默认状态。
+- 前置条件：确定按世界对象/端口而不是 core 句柄声明初值的映射。
+- 影响：`ccineud-common/src/registry/*`、`ccineud-main/src/world.rs`、`ccineud-core/src/config.rs`。
+- 验收：新建文档按内容初值初始化，保存/重开后保持。
+
+## 接地点独立帧列
+
+**状态**：`open`
+
+- 内容：如果 UI 需要单独显示接地点的电压/电流，给 `FrameTarget` 增加接地点变体（元素 + primitive 序号），而不是只把接地电流并入外部端口。
+- 原因：帧当前按外部端口/线路端点寻址；接地点通常不是外部端口，接地电阻不单独成列。
+- 当前替代：接地点参与 `WorldCircuit::outputs` 的 u/i 读取，电流计入同节点端口；无独立列。
+- 前置条件：确定接地点的显示与身份规则。
+- 影响：`ccineud-common/src/proto/s2c.rs`、`ccineud-main/src/world.rs`。
+- 验收：单线图/地图可显示接地点电压与电流。

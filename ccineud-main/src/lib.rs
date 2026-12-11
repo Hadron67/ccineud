@@ -34,12 +34,14 @@
 //! clock, the file system or a thread directly, and the same initial state plus
 //! the same event sequence produces the same output.
 
+#![forbid(unsafe_code)]
+
 pub mod clock;
 pub mod connection;
 pub mod content;
+pub mod document;
 pub mod file_io;
 pub mod game;
 pub mod host;
 pub mod settings;
-pub mod document;
 pub mod world;

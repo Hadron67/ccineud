@@ -66,16 +66,8 @@ use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity};
 use ccineud_common::proto::{CreatedObject, DocumentIds};
 use ccineud_common::world::terrain::TerrainError;
-use ccineud_common::world::{
-    DocId, Document, Element, Line, Net, SharedDocumentPart, Workspace, World,
-};
-use ccineud_core::config::Config;
-use ccineud_core::diag::{Diagnostics, Severity as CoreSeverity};
-use ccineud_core::run::State;
-use ccineud_core::world::Circuit;
-use ccineud_util::id::Id;
-use ccineud_util::io::{Decode, Encode};
-use ccineud_util::str::Str;
+use ccineud_common::world::{DocId, Document, SharedDocumentPart, Workspace};
+use ccineud_core::diag::Severity as CoreSeverity;
 
 use crate::clock::{Clock, TickInfo};
 use crate::connection::ConnectionManager;
@@ -109,8 +101,9 @@ use crate::world::WorldCircuit;
 #[derive(Debug)]
 pub struct ServerDocumentPart {
     circuit: WorldCircuit,
-    /// Main-only settings of this document, initialised from the game settings.
-    settings: Settings,
+    /// Implicit-Euler window opened after a numeric-level edit (a switching
+    /// operation) so the change does not ring under the trapezoidal rule.
+    transient_window_s: f64,
     /// Steps requested while paused; consumed by the next document tick.
     pending_steps: u32,
     /// Simulation time requested by running ticks but not yet stepped.
@@ -132,40 +125,26 @@ pub struct ServerDocumentPart {
     pending_updates: Vec<DocumentDelta>,
 }
 
-impl ServerDocumentPart {
-    pub fn new(
-        circuit: WorldCircuit,
-        settings: Settings,
-    ) -> Result<ServerDocumentPart, WorkspaceError> {
-        let _ = (circuit, settings);
-        todo!("initialise the document runtime from the compiled circuit and the settings")
-    }
+/// Default implicit-Euler window after a switching operation.
+///
+/// A physical parameter, not a protocol limit; it may become a game setting
+/// later.
+pub const TRANSIENT_WINDOW_S: f64 = 0.02;
 
-    /// Rebuilds the runtime of a saved document from the world, the core
-    /// configuration and the decoded core state.
+impl ServerDocumentPart {
+    /// Creates the runtime of a freshly built circuit.
     ///
-    /// This is the open path: the circuit is rebuilt from `world` first, then
-    /// [`Circuit::from_netlist_and_state`] installs `state`. The caller wraps the
-    /// result in a [`Document`] and assigns the wire identities with
-    /// [`ServerDocumentPart::assign_identities`].
-    pub fn restored(
-        world: &World,
-        config: Config,
-        state: State,
-        settings: Settings,
-    ) -> Result<ServerDocumentPart, WorkspaceError> {
-        let _ = (world, config, state, settings);
-        todo!("rebuild the circuit and runtime from the saved world and core state")
+    /// The document's configuration lives in the circuit; `Settings` is
+    /// game-level and is not copied per document. The first tick produces a
+    /// frame even while paused (`frame_requested` starts `true`).
+    pub fn new(circuit: WorldCircuit) -> Result<ServerDocumentPart, WorkspaceError> {
+        let _ = circuit;
+        todo!("initialise the document runtime from the compiled circuit")
     }
 
     /// Whether a frame was requested and has not been produced yet.
     pub fn frame_requested(&self) -> bool {
         self.frame_requested
-    }
-
-    /// Main-only settings of this document.
-    pub fn settings(&self) -> &Settings {
-        &self.settings
     }
 
     /// Applies one simulation command to this document.
@@ -185,15 +164,16 @@ impl ServerDocumentPart {
 
     /// Builds one frame for a document, even while it is paused.
     ///
-    /// Reads the current terminal voltages and currents from the circuit state,
-    /// groups them per world object through the one-way bindings and the session
-    /// identity tables, and converts each group into a
+    /// Refreshes [`WorldCircuit::outputs`] from the shared world (which walks
+    /// the definitions and the one-way bindings, including grounding resistors
+    /// and line shunt branches), then converts each
+    /// [`crate::world::OutputColumn`] into a
     /// [`ccineud_common::proto::s2c::FrameColumn`] with the terminal-major
-    /// six-value layout. The frame is transient: it is never saved and never
-    /// enters the workspace.
+    /// six-value layout and the session identity tables. The frame is transient:
+    /// it is never saved and never enters the workspace.
     pub fn build_frame(&mut self, shared: &SharedDocumentPart) -> Result<Frame, WorkspaceError> {
         let _ = (self, shared);
-        todo!("refresh the output columns and build a frame")
+        todo!("refresh the terminal values and build a frame")
     }
 
     /// Checks this runtime against the owning document's shared part.
@@ -215,7 +195,8 @@ impl ServerDocumentPart {
     /// `ids`, never by trusting a slot handle from a peer.
     ///
     /// Validation runs first and rejects the whole update before anything is
-    /// mutated. Once accepted, the shared [`World`] is changed, then the
+    /// mutated. Once accepted, the shared
+    /// [`ccineud_common::world::World`] is changed, then the
     /// assembly methods of [`WorldCircuit`] patch the compiled
     /// [`ccineud_core::world::Circuit`] and the
     /// [`crate::world::CircuitBindings`] together, and
@@ -223,6 +204,14 @@ impl ServerDocumentPart {
     /// initial-plan failure does not roll the world back: the world and the
     /// netlist stay in step, the document becomes `Faulted`, and the failure is
     /// broadcast as diagnostics.
+    ///
+    /// A successful commit is also the recovery path: a `Faulted` document
+    /// returns to `Paused` and queues [`DocumentDelta::Sim`]. When the commit
+    /// reports [`ccineud_core::world::DirtyLevel::Numeric`] or
+    /// [`ccineud_core::world::DirtyLevel::Structure`], the document opens an
+    /// implicit-Euler window (`transient_window_s`) through
+    /// [`WorldCircuit::set_scheme_window`] so a switching operation does not
+    /// ring under the trapezoidal rule.
     ///
     /// Terrain and simulation-state updates mutate the shared world only and
     /// leave the circuit and bindings untouched. On success the accepted update
@@ -305,13 +294,15 @@ impl ServerDocumentPart {
     /// 1. does nothing for `Faulted`, dropping any pending step request;
     /// 2. for `Running`, adds
     ///    `info.logic_ticks as f64 * info.logic_dt_s * sim.speed` to
-    ///    `pending_sim_time` and advances toward that target with a bounded
-    ///    number of core steps;
+    ///    `pending_sim_time` and advances toward that target with
+    ///    [`WorldCircuit::advance`]'s step budget; the remaining time stays in
+    ///    `pending_sim_time` for the next tick;
     /// 3. for `Paused`, takes at most `min(pending_steps, step budget)` core
     ///    steps from the pending step request;
     /// 4. after every accepted step, updates `sim.time` and queues one
-    ///    [`DocumentDelta::Sim`]; if at least one step was accepted, builds a
-    ///    frame and queues it on every ready session;
+    ///    [`DocumentDelta::Sim`]; if at least one step was accepted or
+    ///    `frame_requested` is set (the first tick after creation/opening, or a
+    ///    `RequestFrame`), builds a frame and queues it on every ready session;
     /// 5. replaces the document diagnostics with the converted core diagnostics
     ///    and queues `Diagnostics` when the list changed; a core error faults the
     ///    document and is queued the same way.
@@ -368,10 +359,10 @@ impl WorkspaceError {
         todo!("map the error to a stable code")
     }
 
-    /// Human-readable message for a reply.
+    /// English fallback for a reply; the client localizes by [`Self::code`].
     pub fn message(&self) -> Box<str> {
         let _ = self;
-        todo!("localize the error message")
+        todo!("return the English fallback message")
     }
 }
 
@@ -461,7 +452,8 @@ impl ServerWorkspace {
     ///
     /// `packs` supplies the behavior packs for a newly created document; an
     /// opened document decodes its own behavior pack from the save. `settings`
-    /// is the initial per-document main-side settings.
+    /// is the game-level settings; its `config` is the initial configuration of
+    /// a new document, not a per-document copy.
     pub fn apply_command(
         &mut self,
         command: WorkspaceCommand,
@@ -509,8 +501,8 @@ impl ServerWorkspace {
     /// 2. visits the documents in workspace (tab) order and calls
     ///    [`ServerDocumentPart::tick`];
     /// 3. reads the previous connection tick's `Save` intents, encodes the
-    ///    documents after all edits are applied and publishes the bytes in
-    ///    [`ServerWorkspace::file_writes`];
+    ///    documents after all edits are applied with [`DocumentStorage`] and
+    ///    publishes the bytes in [`ServerWorkspace::file_writes`];
     /// 4. removes closed documents; their terrain is part of the shared world, so
     ///    there is no separate terrain cleanup;
     /// 5. drains every document's `pending_updates` and sends `DocumentUpdate`
@@ -520,6 +512,11 @@ impl ServerWorkspace {
     /// The document-level commands and file outcomes are one tick old: they were
     /// published by members that run later in the same tick. The messages queued
     /// here are sent by the final [`ConnectionManager::tick`] of this tick.
+    ///
+    /// `settings` is game-level: only `settings.config` is used, as the initial
+    /// configuration of a newly created document. An opened document takes its
+    /// configuration from the save and normalizes `sim.time` to the core state
+    /// time, `status = Paused` and `frame_requested = true`.
     pub fn tick(
         &mut self,
         clock: &Clock,
@@ -530,6 +527,92 @@ impl ServerWorkspace {
     ) {
         let _ = (self, clock, conn, file_io, packs, settings);
         todo!("apply file outcomes and commands, tick documents, encode saves, broadcast updates and remove closed documents")
+    }
+}
+
+/// Failure to read or write one document file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    /// The magic bytes or the structural layout do not match the save format.
+    Malformed,
+    /// The file was written by another save-format version.
+    VersionMismatch {
+        /// Version found in the file.
+        found: u16,
+        /// Version supported by this build.
+        expected: u16,
+    },
+    /// The behavior pack's schema or content hash does not match its tables.
+    ContentMismatch,
+    /// The core state does not match the configuration or the rebuilt netlist.
+    StateMismatch,
+    /// The core state could not be encoded.
+    Encode,
+}
+
+impl core::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StorageError::Malformed => f.write_str("malformed document file"),
+            StorageError::VersionMismatch { found, expected } => {
+                write!(
+                    f,
+                    "save version {found} is not supported (expected {expected})"
+                )
+            }
+            StorageError::ContentMismatch => {
+                f.write_str("document behavior pack does not match its saved hash")
+            }
+            StorageError::StateMismatch => {
+                f.write_str("document core state does not match its netlist")
+            }
+            StorageError::Encode => f.write_str("document core state could not be encoded"),
+        }
+    }
+}
+
+/// Codec module of one whole document file.
+///
+/// Layout, in order: a four-byte magic, the [`DocumentStorage::VERSION`], the
+/// shared document part (which encodes the behavior pack, terrain, simulation
+/// state and object arenas), and [`WorldCircuit::save`] (core configuration and
+/// run state). `Settings` is game-level and is not part of a document file.
+///
+/// A decode checks the magic and the version before reading any table, checks
+/// the behavior pack's schema and content hash, and lets
+/// [`WorldCircuit::load`] reject a state that does not match the rebuilt
+/// netlist; the workspace is never handed a half-decoded document.
+pub mod storage {
+    use ccineud_common::world::Document;
+
+    use super::{ServerDocumentPart, StorageError};
+
+    /// Magic bytes at the start of every document file.
+    pub const MAGIC: [u8; 4] = *b"CCND";
+
+    /// Save-format version. Pre-alpha: the layout changes without migration.
+    pub const VERSION: u16 = 2;
+
+    /// Encodes one document file.
+    pub fn encode(document: &Document<ServerDocumentPart>) -> Result<Vec<u8>, StorageError> {
+        let _ = document;
+        todo!("write the magic, version, shared part and core configuration/state")
+    }
+
+    /// Decodes one document file.
+    ///
+    /// A malformed file, a mismatching magic or version, a behavior pack whose
+    /// hash does not match its tables and a state that does not fit the rebuilt
+    /// netlist are all rejected. On success the runtime is built and the wire
+    /// identities are assigned before the document is returned.
+    ///
+    /// Opening normalizes the run state: `sim.time` is taken from the core
+    /// `State` (the core is authoritative), the status becomes `Paused` even if
+    /// the file was saved while running, and `frame_requested` starts `true` so
+    /// the first tick produces a frame.
+    pub fn decode(bytes: &[u8]) -> Result<Document<ServerDocumentPart>, StorageError> {
+        let _ = bytes;
+        todo!("check the magic and version, decode the shared part, load the circuit and assign identities")
     }
 }
 

@@ -1125,10 +1125,13 @@ impl Encode for Element {
     }
 }
 
+/// Definition-dependent checks (parameter count and types, port and node
+/// ranges) need the document's behavior pack, so they run in [`World`]'s decode
+/// after the pack has been read, not here.
 impl Decode for Element {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         let _ = source;
-        todo!("read the element and validate its definition slots")
+        todo!("read the element in declaration order")
     }
 }
 
@@ -1139,10 +1142,12 @@ impl Encode for Line {
     }
 }
 
+/// Endpoint and waypoint checks need the behavior pack and the object graph,
+/// so they run after the whole world has been decoded.
 impl Decode for Line {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         let _ = source;
-        todo!("read the line and validate its endpoints")
+        todo!("read the line in declaration order")
     }
 }
 

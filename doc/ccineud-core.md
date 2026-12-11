@@ -765,6 +765,8 @@ function advance(until):
 
 对外接口围绕一个 `World`：它持有网表与仿真状态，提供装载、编辑、推进与取值。所有入口都是同步函数，形状是「构造 → 装载或编辑 → 推进 → 取快照」；没有回调、没有异步句柄、不抛异常。上层只碰 `World`、`Netlist` 与句柄，不接触内部类型。
 
+> **现状（以代码为准）**：代码里的类型叫 `Circuit`（`ccineud_core::world::Circuit`），不是 `World`；本文的 `World` 请按 `Circuit` 读。`Snapshot`、事件表、`export_state`/`import_state`/`restore` 是目标 API，当前只有 `state_ref()`、`output_columns()` 与 `from_netlist_and_state()`；`Config` 没有 `implicit_euler_window`/`event_capacity` 字段。`advance`/`step` 是当前推进入口，快照由上层用 `layout()` + `state_ref()` 自行组装。
+
 建一个 `World` 有两条路，结果等价：
 
 - **外部构造网表**：自己把 `Netlist` 建好（编辑器、关卡加载器、测试夹具），需要时先 `World::check(&netlist)` 单独检查，再把所有权交给 `world.load(netlist)`。

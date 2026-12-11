@@ -255,6 +255,12 @@ pub enum WorldUpdate {
 /// new object. Existing objects are named by the `ObjId` the client received in
 /// the authoritative stream. Main validates the request, allocates every new
 /// identity, and echoes the accepted change as one or more [`WorldUpdate`]s.
+///
+/// A request list is atomic but its items cannot refer to objects created by
+/// another item of the same list: the client does not have those `ObjId`s yet.
+/// Creating two elements and the line between them therefore takes two
+/// round trips (create, then connect). Intra-list temporary references would
+/// need a wire-level `Pending(request_index)` object reference.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorldUpdateRequest {
     /// Creates an element. The new identity is allocated by main.

@@ -104,6 +104,10 @@ impl Decode for RequestId {
 pub struct ContentPackInfo {
     /// Stable pack name.
     pub name: Box<str>,
+    /// Stable key of the preset used when `NewDocument` does not name one, if
+    /// the pack has a default. `None` means the pack requires an explicit
+    /// preset.
+    pub default_preset: Option<Box<str>>,
 }
 
 /// The content packs a server can create documents from.
@@ -342,15 +346,6 @@ impl<T> ObjIdMap<T> {
             .and_then(|entry| *entry)
     }
 
-    /// Drops every binding and retires all handed-out identities.
-    ///
-    /// Used when a document is replayed after a bulk reset; the next
-    /// [`ObjIdMap::allocate_id`] continues above every id ever handed out.
-    pub fn reset(&mut self) {
-        let _ = self;
-        todo!("clear both maps and advance the retired bound")
-    }
-
     /// Visits every bound pair in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (Id<T>, ObjId<T>)> + '_ {
         self.id_to_objid
@@ -452,9 +447,17 @@ mod tests {
     }
 }
 
+/// Encoded in declaration order: `name`, `default_preset`.
 impl Encode for ContentPackInfo {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.name.as_ref().encode(sink)
+        self.name.as_ref().encode(sink)?;
+        match &self.default_preset {
+            None => 0u8.encode(sink),
+            Some(key) => {
+                1u8.encode(sink)?;
+                key.as_ref().encode(sink)
+            }
+        }
     }
 }
 
@@ -462,6 +465,7 @@ impl Decode for ContentPackInfo {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(ContentPackInfo {
             name: String::decode(source)?.into_boxed_str(),
+            default_preset: Option::<String>::decode(source)?.map(String::into_boxed_str),
         })
     }
 }

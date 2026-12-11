@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 
 use ccineud_common::proto::s2c::DiagnosticWire;
 use ccineud_common::proto::DocumentIds;
-use ccineud_common::world::{Element, ElementPortRef, Line, Net, SharedDocumentPart, World};
+use ccineud_common::world::{Element, ElementPortRef, Line, Net, World};
 use ccineud_core::config::Config;
 use ccineud_core::diag::Diagnostics;
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
-use ccineud_core::run::State;
 use ccineud_core::scheme::Scheme;
 use ccineud_core::world::{Circuit, EditReport, StepReport};
 use ccineud_util::id::Id;
+use ccineud_util::io::{Error as CodecError, Read, Write};
 
 /// Core counterpart of one element instance.
 ///
@@ -111,6 +111,29 @@ pub enum OutputTarget {
     Net(Id<Net>),
 }
 
+/// Failure to rebuild a [`WorldCircuit`] from its saved configuration and state.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CircuitLoadError<E> {
+    /// The configuration or state bytes could not be decoded.
+    Codec(CodecError<E>),
+    /// The decoded state does not match the netlist rebuilt from the world.
+    StateMismatch(Diagnostics),
+}
+
+impl<E: core::fmt::Debug> core::fmt::Display for CircuitLoadError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CircuitLoadError::Codec(error) => write!(f, "core state is malformed: {error:?}"),
+            CircuitLoadError::StateMismatch(diagnostics) => {
+                write!(
+                    f,
+                    "core state does not match the rebuilt netlist ({diagnostics:?})"
+                )
+            }
+        }
+    }
+}
+
 /// One document's compiled circuit and the bindings that map it back to the
 /// shared world.
 ///
@@ -146,45 +169,49 @@ impl WorldCircuit {
     /// Builds the circuit and the bindings of a whole world.
     ///
     /// `config` is the owning document's simulation configuration. The build
-    /// runs in a fixed order -- a core node per world net, then every element
-    /// (with its grounding resistors), then every line (with its shunt branches
-    /// and grounding resistors) -- because element assembly attaches primitives
-    /// to net nodes and line assembly to port nodes. The shared earth node is
-    /// created by the first grounding branch and marked as the preferred
-    /// reference. This is the only whole-world builder: it is used when a
-    /// document is inserted or loaded, and to recover after the incremental state
-    /// was lost.
+    /// reuses the incremental assembly methods instead of a second netlist
+    /// builder: `Circuit::new(config)` followed by `new_net` for every world
+    /// net, `new_element` for every element (with its grounding resistors),
+    /// `new_line` for every line (with its shunt branches and grounding
+    /// resistors), and one `commit`. The order is fixed because element
+    /// assembly attaches primitives to net nodes and line assembly to port
+    /// nodes; the shared earth node is created by the first grounding branch and
+    /// marked as the preferred reference.
+    ///
+    /// A new document's `Config::init` is empty and the behavior pack cannot
+    /// declare initial values yet, so the state is `Circuit::new`'s default; no
+    /// init plan is replayed here.
     pub fn new(world: &World, config: Config) -> Result<WorldCircuit, Diagnostics> {
         let _ = (world, config);
-        todo!("build the circuit and the bindings from the whole world")
+        todo!("build the circuit with the update methods and commit it")
     }
 
-    /// Rebuilds the circuit and the bindings from a whole world and installs a
-    /// decoded run state.
+    /// Encodes the core configuration and run state.
     ///
-    /// This is the open path: the netlist and bindings are built exactly like
-    /// [`WorldCircuit::new`], then passed to
+    /// The netlist is rebuilt from the world, so only the configuration and the
+    /// state have to be saved. The document storage writes them after the shared
+    /// document part; no intermediate document struct participates.
+    pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+        let _ = (self, sink);
+        todo!("encode the core configuration and run state")
+    }
+
+    /// Decodes the core configuration and run state and rebuilds the circuit.
+    ///
+    /// This is the open path used by the document storage: it reads exactly what
+    /// [`WorldCircuit::save`] wrote, rebuilds the netlist and bindings from
+    /// `world` with the same update methods as [`WorldCircuit::new`] (same order,
+    /// one `commit`), then clones the netlist and passes it to
     /// [`Circuit::from_netlist_and_state`] so the simulation resumes at the saved
-    /// time instead of restarting from the initial-value plan. The rebuilt
-    /// netlist includes the grounding helpers, so a state saved from a different
-    /// netlist is rejected by the same layout check.
-    pub fn from_world_and_state(
+    /// time. Handles do not move, so the bindings and the earth node stay valid.
+    /// A codec failure or a state whose layout does not match the rebuilt
+    /// netlist is rejected; the caller never receives a half-built circuit.
+    pub fn load<R: Read + ?Sized>(
         world: &World,
-        config: Config,
-        state: State,
-    ) -> Result<WorldCircuit, Diagnostics> {
-        let _ = (world, config, state);
-        todo!("build the netlist, then restore the circuit from the world and the state")
-    }
-
-    /// Encodes the current core run state.
-    ///
-    /// The netlist is rebuilt from the world, so only the state has to be saved;
-    /// the document storage writes it after the shared document part, the
-    /// settings and the core configuration.
-    pub fn encode_state(&self) -> Result<Vec<u8>, ccineud_util::io::Error<std::io::Error>> {
-        let _ = self;
-        todo!("encode the core state")
+        source: &mut R,
+    ) -> Result<WorldCircuit, CircuitLoadError<R::Err>> {
+        let _ = (world, source);
+        todo!("decode the configuration and state, rebuild the netlist and install the state")
     }
 
     /// Adds the core counterpart of a newly added world element.
@@ -359,12 +386,6 @@ impl WorldCircuit {
         todo!("finish the pending core edits")
     }
 
-    /// Replaces the runtime-tunable part of the simulation configuration.
-    pub fn set_config(&mut self, config: Config) -> Result<(), Diagnostics> {
-        let _ = (self, config);
-        todo!("install the runtime configuration")
-    }
-
     /// Requests an integration-scheme window starting at the current time.
     ///
     /// The document uses this for numeric-only changes such as switching
@@ -375,14 +396,18 @@ impl WorldCircuit {
         todo!("request an integration-scheme window")
     }
 
-    /// Advances the circuit to the absolute simulation time `until`.
+    /// Advances toward the absolute simulation time `until`, taking at most
+    /// `max_steps` accepted steps.
     ///
-    /// The call stops at frequency-update boundaries. The returned report
-    /// carries the time, step size, scheme and counters the document mirrors
-    /// into `shared.world.sim` and its next frame.
-    pub fn advance(&mut self, until: f64) -> Result<StepReport, Diagnostics> {
-        let _ = (self, until);
-        todo!("advance the circuit to the given simulation time")
+    /// The call stops at frequency-update boundaries. If the budget is
+    /// exhausted before `until`, the returned report's `t` is short of it and
+    /// the document carries the remaining simulation time into the next tick; a
+    /// zero budget performs no step. The report carries the time, step size,
+    /// scheme and counters the document mirrors into `shared.world.sim` and its
+    /// next frame.
+    pub fn advance(&mut self, until: f64, max_steps: u32) -> Result<StepReport, Diagnostics> {
+        let _ = (self, until, max_steps);
+        todo!("advance toward the given simulation time within the step budget")
     }
 
     /// Advances the circuit by exactly one adaptive step.
@@ -391,17 +416,38 @@ impl WorldCircuit {
         todo!("advance the circuit by one step")
     }
 
-    /// Refreshes the output columns into `out`, grouped by world object.
+    /// Refreshes the terminal values into `out`, grouped by world object.
     ///
     /// `out` is overwritten, not appended, and its slots and the capacity of
     /// their `values` are reused: the caller keeps one buffer per document, so a
-    /// steady-state frame allocates nothing. The core declares columns per core
-    /// element; the bindings are the only way back to the world object that owns
-    /// them. Internal helpers such as grounding resistors emit no terminal
-    /// column.
-    pub fn outputs(&mut self, out: &mut Vec<OutputColumn>) -> Result<(), Diagnostics> {
-        let _ = (self, out);
-        todo!("refresh the output columns and group them by world object")
+    /// steady-state frame allocates nothing.
+    ///
+    /// The values are computed on demand from the definition and the one-way
+    /// bindings; no per-terminal reverse table is stored. For every element the
+    /// electrical primitives and the structural `Ground` primitives are walked
+    /// in definition order: a `Ground` primitive contributes its two-terminal
+    /// grounding resistor, whose grounded terminal sits on the internal net's
+    /// node and whose other terminal sits on the shared earth node. For every
+    /// core element the per-terminal current is read from the group-current
+    /// slots (a return terminal's current is the negated sum of its group's
+    /// carriers), and a terminal is attributed to every external port whose
+    /// `port_node` equals the terminal's node. Port voltage is the node voltage.
+    /// A line sums the line-owned core terminals on each endpoint node (series
+    /// branch and shunt-capacitor terminals); its grounding resistors sit on the
+    /// private reference nodes and do not enter the endpoint columns. Elements
+    /// without core primitives report zero current.
+    ///
+    /// Grounding resistors therefore do not emit a separate column, but their
+    /// voltage and current are read and included wherever their node is an
+    /// external port. The slot order relies on core numbering group currents by
+    /// (element, terminal) with the return terminal unnumbered (CORE-016).
+    pub fn outputs(
+        &mut self,
+        world: &World,
+        out: &mut Vec<OutputColumn>,
+    ) -> Result<(), Diagnostics> {
+        let _ = (self, world, out);
+        todo!("compute the terminal values from the definition and the bindings")
     }
 
     /// Converts core diagnostics into wire diagnostics, overwriting `out`.
@@ -435,98 +481,5 @@ impl WorldCircuit {
     pub fn check_invariants(&self, world: &World) -> Result<(), &'static str> {
         let _ = (self, world);
         todo!("compare circuit shape and binding coverage")
-    }
-}
-
-/// One document file in the main-side save format.
-///
-/// The shared part already owns the behavior pack and the finite terrain inside
-/// its [`World`]. The core configuration and the run state are saved separately
-/// because they belong to main's runtime, not to the mirrored world.
-#[derive(Clone, Debug)]
-pub struct StoredDocument {
-    /// Mirrored document part: world, title, path and dirty flag.
-    pub shared: SharedDocumentPart,
-    /// Main-side settings of the document.
-    pub settings: crate::settings::Settings,
-    /// Core simulation configuration installed when the document was opened.
-    pub config: Config,
-    /// Core simulation progress at save time.
-    pub state: State,
-}
-
-/// Failure to read or write one document file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StorageError {
-    /// The magic bytes or the structural layout do not match the save format.
-    Malformed,
-    /// The file was written by another save-format version.
-    VersionMismatch {
-        /// Version found in the file.
-        found: u16,
-        /// Version supported by this build.
-        expected: u16,
-    },
-    /// The behavior pack's schema or content hash does not match its tables.
-    ContentMismatch,
-    /// The core state does not match the configuration or the rebuilt netlist.
-    StateMismatch,
-}
-
-impl core::fmt::Display for StorageError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            StorageError::Malformed => f.write_str("malformed document file"),
-            StorageError::VersionMismatch { found, expected } => {
-                write!(
-                    f,
-                    "save version {found} is not supported (expected {expected})"
-                )
-            }
-            StorageError::ContentMismatch => {
-                f.write_str("document behavior pack does not match its saved hash")
-            }
-            StorageError::StateMismatch => {
-                f.write_str("document core state does not match its netlist")
-            }
-        }
-    }
-}
-
-/// Codec of one whole document file.
-///
-/// Layout, in order: a four-byte magic, the [`DocumentStorage::VERSION`], the
-/// shared document part (which encodes the behavior pack first), the main-side
-/// settings, the core configuration and the core run state. A decode checks the
-/// magic and the version before reading any table, then checks the behavior
-/// pack's schema and content hash, and finally lets
-/// [`WorldCircuit::from_world_and_state`] reject a state that does not match the
-/// rebuilt netlist.
-pub struct DocumentStorage;
-
-impl DocumentStorage {
-    /// Magic bytes at the start of every document file.
-    pub const MAGIC: [u8; 4] = *b"CCND";
-
-    /// Save-format version. Pre-alpha: the layout changes without migration.
-    pub const VERSION: u16 = 1;
-
-    /// Encodes one document file.
-    pub fn encode(document: &StoredDocument) -> Result<Vec<u8>, StorageError> {
-        let _ = document;
-        todo!("write the magic, version, shared part, settings, config and state")
-    }
-
-    /// Decodes one document file.
-    ///
-    /// A malformed file, a mismatching magic or version, a behavior pack whose
-    /// hash does not match its tables and a state that does not fit the rebuilt
-    /// netlist are all rejected; the workspace is never handed a half-decoded
-    /// document.
-    pub fn decode(bytes: &[u8]) -> Result<StoredDocument, StorageError> {
-        let _ = bytes;
-        todo!(
-            "check the magic and version, then decode the shared part, settings, config and state"
-        )
     }
 }

@@ -17,10 +17,12 @@
 
 use std::collections::HashSet;
 
-use crate::expression::{Function, FunctionType, Inst, Type};
+use crate::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type, Value};
 use crate::registry::element::{ElementDef, ElementPrimitive, GeneratorArgs, InternalNet, PortDef};
+use crate::registry::param::ParamDef;
 use crate::registry::tag::{TagDef, TagSet};
-use crate::registry::{Registry, RegistryBuilder};
+use crate::registry::{L10nKey, Registry, RegistryBuilder, RegistryKey};
+use ccineud_util::str::Str;
 
 use super::ContentError;
 
@@ -61,6 +63,38 @@ fn def(ports: Vec<PortDef>, primitives: Vec<ElementPrimitive>) -> ElementDef {
     }
 }
 
+fn closed_param() -> ParamDef {
+    ParamDef {
+        name: Str::Static("closed"),
+        display_name: RegistryKey::<L10nKey>::from_lit("l10n.param.breaker.closed"),
+        typ: Type::Bool,
+        default: Value::Bool(true),
+        min: None,
+        max: None,
+        unit: None,
+    }
+}
+
+/// Closed: an ideal contact; open: a large resistance. The switch is a numeric
+/// parameter edit, so main opens an implicit-Euler window on the change.
+fn switch_resistance() -> Function {
+    Function::new(
+        FunctionType {
+            formal_args: vec![FormalArg {
+                typ: Type::Bool,
+                source: ParamSource::Param(0),
+            }],
+            outputs: vec![Type::F64],
+        },
+        vec![
+            Inst::Param(0),
+            Inst::PushF64(1e-6),
+            Inst::PushF64(1e12),
+            Inst::Select,
+        ],
+    )
+}
+
 /// Builds the element definition table.
 ///
 /// The first skeleton covers a bus, a breaker, an RLC load and a synchronous
@@ -70,17 +104,23 @@ fn def(ports: Vec<PortDef>, primitives: Vec<ElementPrimitive>) -> ElementDef {
 /// source is the generator primitive, not the reserved `Source` variant.
 pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, ContentError> {
     let mut builder = RegistryBuilder::new();
-    builder.add("element.bus", def(vec![port(0), port(1)], Vec::new()));
+    // A bus is one equipotential conductor; both taps share the same internal
+    // net, so connecting anything to either port joins the same node.
+    builder.add("element.bus", def(vec![port(0), port(0)], Vec::new()));
     builder.add(
         "element.breaker",
-        def(
-            vec![port(0), port(1)],
-            vec![ElementPrimitive::Resistor {
-                r: inst(1e-6),
+        ElementDef {
+            tags: TagSet::new(),
+            ports: vec![port(0), port(1)],
+            waypoint_count: 0,
+            primitives: vec![ElementPrimitive::Resistor {
+                r: switch_resistance(),
                 in_port: InternalNet::new(0),
                 out_port: InternalNet::new(1),
             }],
-        ),
+            params: vec![closed_param()],
+            outputs: Vec::new(),
+        },
     );
     builder.add(
         "element.load",

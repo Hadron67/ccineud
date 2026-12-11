@@ -184,8 +184,9 @@ pub struct LccArgs {
 ///
 /// There is no separate constant-power load variant: a load is content built
 /// from the RLC primitives. [`ElementPrimitive::Source`] is a reserved variant
-/// that the assembler rejects for now; the first-version sources are synchronous
-/// generators.
+/// that the assembler rejects for now; `BehaviorPack::validate` rejects it at
+/// load time so content cannot build a pack that faults every document. The
+/// first-version sources are synchronous generators.
 ///
 /// Every primitive that touches the outside world must go through a declared
 /// [`PortDef`]; a primitive that references an undeclared internal net is a

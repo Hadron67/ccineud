@@ -109,12 +109,19 @@ pub fn validate_packs(packs: &[ContentPack]) -> Result<ContentCatalog, ContentLo
 }
 
 /// The catalog of a loaded pack list.
+///
+/// The default preset is resolved to its stable key here; a pack whose handle
+/// no longer resolves has already been rejected by [`validate_packs`].
 pub fn catalog(packs: &[ContentPack]) -> ContentCatalog {
     ContentCatalog {
         packs: packs
             .iter()
             .map(|pack| ContentPackInfo {
                 name: pack.name.clone(),
+                default_preset: pack
+                    .default_preset
+                    .and_then(|preset| pack.behavior.map_preset.key_of(preset))
+                    .map(Box::from),
             })
             .collect(),
     }

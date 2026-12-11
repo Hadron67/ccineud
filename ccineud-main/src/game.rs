@@ -41,6 +41,8 @@
 //! read becomes a diagnostic and a retry decision. The loop never blocks and
 //! never busy-waits on the host.
 
+use ccineud_common::proto::buffer::PacketLimits;
+
 use crate::clock::Clock;
 use crate::connection::ConnectionManager;
 use crate::content::{validate_packs, ContentLoadError, ContentPack, ContentProvider};
@@ -65,12 +67,15 @@ pub struct Game<'a, R> {
     reg_provider: &'a mut R,
     /// Loaded content packs.
     packs: Vec<ContentPack>,
-    /// Initial settings for new and opened documents.
+    /// Game-level settings; `settings.config` is the initial configuration of a
+    /// new document. Opened documents take their configuration from the save.
     settings: Settings,
     /// Authoritative workspace mirrored to render.
     workspace: ServerWorkspace,
     /// Connection table and per-client state.
     connections: ConnectionManager,
+    /// Session size limits inherited by newly created sessions.
+    limits: PacketLimits,
     /// Global document file request table.
     file_io: FileIo,
 }
@@ -91,8 +96,18 @@ impl<'a, R: ContentProvider> Game<'a, R> {
             settings,
             workspace: ServerWorkspace::new(),
             connections: ConnectionManager::new(),
+            limits: PacketLimits::default(),
             file_io: FileIo::new(),
         })
+    }
+
+    /// Replaces the size limits used by sessions created from now on.
+    ///
+    /// `0` means unlimited; the platform layer sets values that fit its memory
+    /// budget. Existing sessions keep the limits they were created with.
+    pub fn set_limits(&mut self, limits: PacketLimits) {
+        self.limits = limits;
+        self.connections.set_limits(limits);
     }
 
     /// Reloads the content pack list from the provider.

@@ -2,8 +2,10 @@
 //!
 //! A line object in the world carries a definition key, the two element ports it
 //! connects and the element waypoints its route passes through. The definition
-//! does not carry geometry: the route is derived from the port anchors and the
-//! waypoint anchors of the two endpoints and of every element it passes.
+//! does not carry geometry: the electrical length is derived from the element
+//! transforms (first version: the ground projection of each endpoint and
+//! waypoint element's origin), while the client's visual route uses the resource
+//! pack's model anchors.
 
 use crate::expression::Function;
 
