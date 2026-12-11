@@ -82,7 +82,7 @@
 | 8a | `main`: `world.rs` 元素、节点与端子装配（`new/update/delete_element`、`new_net/delete_net`、`attach/detach_terminal`） | done |
 | 8b | `main`: `world.rs` 整体构建、线路装配、状态存取、输出与诊断（`new`、`load`、`save`、`new_line`、`update_line`、`delete_line`、`move_element`、`outputs`、`diagnostics_to_wire`、`check_invariants`） | done |
 | 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | done |
-| 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | pending |
+| 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | done |
 | 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | pending |
 | 12 | `main` 测试：`tests/smoke.rs` | pending |
 | 13 | `main` 测试：`tests/terrain.rs` | pending |
@@ -816,3 +816,85 @@
 - **遗留**：握手成功路径（`Welcome` → 目录 → `workspace.snapshot()`）、`ListPresets` 与 intent
   发布依赖 `document.rs`，本轮无端到端测试，由阶段 10–15 覆盖；`Game::tick` 的意图「慢一 tick」
   语义未在本轮验证。
+
+
+### 阶段 10：main 文档运行时
+
+- **范围**：`ccineud-main/src/document.rs` 的 `ServerDocumentPart` 全部 10 个 `todo!()`：`new`、
+  `apply_sim_command`、`build_frame`、`check_invariants`、`apply_update`、`apply_requests`、
+  `apply_steps`、`assign_identities`、`replay`、`tick`。`ServerWorkspace`、`storage`、
+  `WorkspaceError::{code,message}` 保持 `todo!()`。未改动任何既有签名、字段、枚举变体与 doc 注释。
+- **决定**：
+  - **请求 → 原语更新的只读转换**：`apply_requests` 先对每条请求只读当前 `world` + `ids`
+    规划出 `WorldUpdate` 序列与新对象身份，再整条交给 `apply_steps`；世界与 circuit 的变更只由
+    `apply_steps` 完成，避免同一改动应用两遍。`FreshIds` 记录本次请求列表刚分配的身份，后续请求
+    解析到它们即 `UnknownIdentity`，从而天然拒绝同批互引（不克隆 `World`/`DocumentIds`）。
+  - **`Create` 的身份分配**：`NewElement`/`NewLine`/`NewLineGroup` 在规划阶段分配 `ObjId`，
+    `NewNet` 由 `ConnectElement` 的两端都未连接时分配；`NewLine`/`SetLineSchematic` 的
+    `schematic: None` 用 `World::derive_line_schematic` 只读推导一次。新身份在 `apply_steps`
+    里先检查 `is_fresh`，对象创建成功后才 `bind`，删除时 `remove`。
+  - **原语序列顺序**：元素 = `NewElement` + 可选 `ElementName` + 每个参数一条 `ElementParam`；
+    线路 = `NewLine`（含参数/名称/分组/路线）+ 可选 `LineName` + 每条参数一条 `LineParam` +
+    可选 `LineGroupSet`；`ConnectElement` 按 `World::connect` 策略映射成 `NewNet`+`Connect`、
+    单条 `Connect`、空序列（同网幂等）或「被并网全部终端逐条 `Connect` + `DeleteNet`」；
+    `Disconnect` 在网只剩一个终端时补 `DeleteNet`；`RemoveElement` 先只读检查线路占用，再发
+    每个已接端口的 `Disconnect`、变空网的 `DeleteNet`，最后 `ElementRemoved`。`RemoveElement`
+    的「变空」按「该网所有终端都属于这个元素」判断（覆盖同一元素的多个端口接在同一网的情况）。
+  - **世界先、circuit 后**：`apply_step` 先改 `shared.world`（世界方法需要看到已改后的状态），
+    再镜像 `WorldCircuit`；名称/示意坐标/分组/地形只改世界，参数、移动、端点/waypoint、增删对象、
+    网与端子的变更同时更新 circuit。地形与仿真状态不碰 circuit。
+  - **非事务前缀**：任何一步被世界拒绝时，之前已应用的前缀仍有效；`apply_steps` 对前缀
+    `commit()` 一次并把前缀的 `DocumentDelta::World` 排进 `pending_updates`，然后返回错误。
+    已应用到世界但 circuit 装配失败（`Diagnostics`）或 commit 失败（`CompileError`）的更新也照常
+    广播（该条 `WorldUpdate` 仍入队），文档置 `Faulted`、清空 pending 步进时间并排一条
+    `Sim` delta；不回收世界改动。commit 失败后下一次成功 commit 是恢复路径（置回 `Paused`）。
+  - **dirty / Meta**：任一被接受的世界更新在 `dirty` 从 `false` 变 `true` 时排恰好一条
+    `Meta { title, path, dirty: true }`；之后同一前缀不再重复。仿真命令与时间推进不标脏。
+  - **仿真命令**：`Run` 仅 `Paused`（清 pending）、`Pause` 仅 `Running`（清 pending）、
+    `Step { seconds }` 仅 `Paused` 且正有限（累加 pending）、`CancelStep` 直接清空、
+    `SetStartTime` 校验 `[0, 86400)`；`Faulted` 的 `Run`/`Step` 与错误相位一律
+    `BadParameter`，非法参数不改状态。每条被接受命令排一条 `DocumentDelta::Sim`。
+  - **`build_frame`**：`WorldCircuit::outputs` 写入局部 `Vec<OutputColumn>`（`ServerDocumentPart`
+    字段不可改，暂时不复用每文档缓冲），经 `ids` 翻译成 `FrameColumn`（`terminal_count =
+    values.len() / 6`），解析不到目标身份的列跳过；列按 `FrameTarget` 排序，`time` 取镜像
+    `sim.time`。
+  - **`check_invariants`**：先 `World::check_invariants`（地形/仿真），再
+    `WorldCircuit::check_invariants`（映射 `Invariant`），最后双向检查 `ids`：每个活对象都有身份、
+    每个身份都指向活对象；失败映射 `WorkspaceError::Invariant`（世界自身错误经 `From` 保留
+    `World`/`Terrain` 变体）。
+  - **`assign_identities`**：清空 `DocumentIds` 后按 `nets → elements → lines → line_groups`
+    的槽位升序为每个活对象 `allocate_id` + `bind`，确定性且不写回世界。
+  - **`replay`**：先全部 `NewLineGroup`，再元素（`NewElement` + `ElementName` + 每个参数
+    `ElementParam` + `ElementSchematic`），再每个网 `NewNet` + 其全部终端 `Connect`，最后线路
+    （`NewLine` + `LineName` + 每条参数 `LineParam` + `LineSchematic` + 可选 `LineGroupSet`），
+    对象均按槽位升序；解析不到身份的终端/线路跳过，正常不变量下不会发生。
+  - **`tick`**：按五步顺序。`Faulted` 清 pending 后直接返回；`Running` 做
+    `steps_per_tick` 个 `dt = 1/(target_tps·steps_per_tick)` 的标称步；`Paused` 在
+    `pending_sim_time` 内做同样的标称步并递减（每 tick 至多 `steps_per_tick` 步，余量跨 tick
+    保留；用 `dt·1e-9` 容差吸收浮点残差，最后不足一步的余量整步执行后清 0）。推进失败时把
+    `advanced` 计入 `sim.time`、fault、排一条 `Sim`，若有推进则出帧后停止；成功时合并一条
+    `Sim`，有推进或 `frame_requested` 时出帧并把 `last_frame` 记为最近一帧、清 `frame_requested`；
+    最后刷新 diagnostics（core 列表经 `diagnostics_to_wire` 与上次比较，变化才广播）。帧与
+    diagnostics 按连接 id 升序发给 `Ready` 会话。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅 `document.rs` 既有的 dead_code 警告）。
+  - `cargo test -p ccineud-main --lib` 36 通过（本轮新增 6 个 `document.rs` 用例）；保留原错误
+    `Display` 用例。
+  - `cargo test -p ccineud-common --features content` 35 通过；`rustfmt --check`（`document.rs`）
+    无差异；`cargo clippy -p ccineud-main --lib --tests` 对本文件只剩阶段 11 才使用的
+    `ids`/`PendingFileRequest`/`ServerWorkspace` 字段的 dead_code 警告。
+  - 新增自测覆盖：元素/网/线路创建与 `created` 下标、`check_invariants`、`replay` 的
+    `NewElement`/`NewNet`/`Connect`/`NewLine` 计数；中途失败的前缀与 `partial.request_index`；
+    同批互引 `UnknownIdentity`；仿真命令相位与参数校验；paused 首帧、`Run` 后 `1/target_tps`
+    推进、`Step{0.5}` 跨 tick 消耗；`assign_identities` 覆盖全部活对象。
+- **遗留**：
+  - 集成用例 SIM-3「无 Clock 事件的 tick 不推进」未在本轮实现：`ServerDocumentPart::tick`
+    只接收 `TickInfo`，而 `Clock` 的首个事件 `wall_dt_ms` 为 0，无法与「无事件」区分；
+    建议由下一轮 `ServerWorkspace::tick` 按批次是否含 `HostEvent::Clock` 决定是否调用文档
+    tick（或另行约定首事件基准），否则仅在文档内按 `wall_dt_ms > 0` 门控会让首个时钟 tick
+    不推进。
+  - `build_frame` 每帧新建局部 `Vec<OutputColumn>`；`ServerDocumentPart` 字段冻结，按文档复用
+    缓冲留作性能遗留。
+  - core 装配失败的更新会让世界比 circuit 多一个对象，文档已 fault；恢复依赖后续成功 commit。
+  - `RemoveElement` 的 `DeleteNet` 采用「摘除该元素全部终端后网为空」，比任务文字「只挂一个
+    端子」略宽（覆盖同一元素多端口同网），不改变副本一致性。

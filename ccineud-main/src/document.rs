@@ -67,18 +67,27 @@
 use std::collections::BTreeMap;
 
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
-use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
-use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient};
-use ccineud_common::proto::{CreatedObject, DocumentIds, RequestId};
+use ccineud_common::proto::element::{WaypointRef, WorldUpdate, WorldUpdateRequest};
+use ccineud_common::proto::s2c::{
+    DiagnosticWire, DocumentDelta, Frame, FrameColumn, FrameTarget, ServerToClient,
+};
+use ccineud_common::proto::{CreatedObject, DocumentIds, ObjId, ObjRef, RequestId};
+use ccineud_common::registry::element::ElementPort;
 use ccineud_common::world::terrain::TerrainError;
-use ccineud_common::world::{DocId, Document, SharedDocumentPart, Workspace, WorldError};
+use ccineud_common::world::{
+    DocId, Document, DocumentStatus, Element, ElementPortRef, Line, LineGroup, Net,
+    SharedDocumentPart, WaypointPortRef, Workspace, World, WorldError,
+};
+use ccineud_core::diag::Diagnostics;
+use ccineud_util::id::Id;
+use ccineud_util::str::Str;
 
 use crate::clock::{Clock, TickInfo};
 use crate::connection::ConnectionManager;
 use crate::content::ContentPack;
 use crate::host::{ConnectionId, FileIoManager, FileRequestId, HostEvent};
 use crate::settings::Settings;
-use crate::world::WorldCircuit;
+use crate::world::{AdvanceError, CircuitBuildError, WorldCircuit};
 
 /// Main-side extra data of one open document: everything main keeps that is not
 /// part of the shared [`ccineud_common::world::SharedDocumentPart`].
@@ -132,8 +141,15 @@ impl ServerDocumentPart {
     /// game-level and is not copied per document. The first tick produces a
     /// frame even while paused (`frame_requested` starts `true`).
     pub fn new(circuit: WorldCircuit) -> Result<ServerDocumentPart, WorkspaceError> {
-        let _ = circuit;
-        todo!("initialise the document runtime from the compiled circuit")
+        Ok(ServerDocumentPart {
+            circuit,
+            pending_sim_time: 0.0,
+            frame_requested: true,
+            diagnostics: Vec::new(),
+            last_frame: None,
+            ids: DocumentIds::new(),
+            pending_updates: Vec::new(),
+        })
     }
 
     /// Whether a frame was requested and has not been produced yet.
@@ -156,8 +172,43 @@ impl ServerDocumentPart {
         shared: &mut SharedDocumentPart,
         command: SimCommand,
     ) -> Result<(), WorkspaceError> {
-        let _ = (self, shared, command);
-        todo!("validate the command and update the mirrored simulation state")
+        match command {
+            SimCommand::Run => {
+                if shared.world.data.sim.status != DocumentStatus::Paused {
+                    return Err(WorkspaceError::BadParameter("run"));
+                }
+                shared.world.data.sim.status = DocumentStatus::Running;
+                self.pending_sim_time = 0.0;
+            }
+            SimCommand::Pause => {
+                if shared.world.data.sim.status != DocumentStatus::Running {
+                    return Err(WorkspaceError::BadParameter("pause"));
+                }
+                shared.world.data.sim.status = DocumentStatus::Paused;
+                self.pending_sim_time = 0.0;
+            }
+            SimCommand::Step { seconds } => {
+                if shared.world.data.sim.status != DocumentStatus::Paused {
+                    return Err(WorkspaceError::BadParameter("step"));
+                }
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(WorkspaceError::BadParameter("step seconds"));
+                }
+                self.pending_sim_time += seconds;
+            }
+            SimCommand::CancelStep => {
+                self.pending_sim_time = 0.0;
+            }
+            SimCommand::SetStartTime { seconds } => {
+                if !seconds.is_finite() || !(0.0..86_400.0).contains(&seconds) {
+                    return Err(WorkspaceError::BadParameter("start time"));
+                }
+                shared.world.data.sim.start_time_of_day = seconds;
+            }
+        }
+        self.pending_updates
+            .push(DocumentDelta::Sim(shared.world.data.sim.clone()));
+        Ok(())
     }
 
     /// Builds one frame for a document, even while it is paused.
@@ -171,8 +222,46 @@ impl ServerDocumentPart {
     /// simulation time and columns; the frame is transient and is never saved or
     /// entered into the workspace.
     pub fn build_frame(&mut self, shared: &SharedDocumentPart) -> Result<Frame, WorkspaceError> {
-        let _ = (self, shared);
-        todo!("refresh the terminal values and build a frame")
+        let mut out: Vec<crate::world::OutputColumn> = Vec::new();
+        self.circuit
+            .outputs(&shared.world, &mut out)
+            .map_err(|diagnostics| {
+                WorkspaceError::Core(
+                    CircuitBuildError::Content(diagnostics)
+                        .to_string()
+                        .into_boxed_str(),
+                )
+            })?;
+        let mut columns: Vec<FrameColumn> = Vec::with_capacity(out.len());
+        for column in out {
+            let target = match column.target {
+                crate::world::OutputTarget::Element(element) => {
+                    match self.ids.identity_element(element) {
+                        Some(identity) => FrameTarget::Element(identity),
+                        None => continue,
+                    }
+                }
+                crate::world::OutputTarget::Line(line) => match self.ids.identity_line(line) {
+                    Some(identity) => FrameTarget::Line(identity),
+                    None => continue,
+                },
+                crate::world::OutputTarget::Net(net) => match self.ids.identity_net(net) {
+                    Some(identity) => FrameTarget::Net(identity),
+                    None => continue,
+                },
+            };
+            let terminal_count = u32::try_from(column.values.len() / 6).unwrap_or(u32::MAX);
+            columns.push(FrameColumn {
+                target,
+                terminal_count,
+                values: column.values,
+            });
+        }
+        columns.sort_by_key(|column| column.target);
+        Ok(Frame {
+            time: shared.world.data.sim.time,
+            columns,
+        })
     }
 
     /// Checks this runtime against the owning document's shared part.
@@ -183,8 +272,71 @@ impl ServerDocumentPart {
     /// objects. Terrain and the mirrored simulation state are checked by
     /// [`World::check_invariants`] through the shared part.
     pub fn check_invariants(&self, shared: &SharedDocumentPart) -> Result<(), WorkspaceError> {
-        let _ = (self, shared);
-        todo!("compare circuit shape and binding coverage")
+        shared
+            .world
+            .check_invariants()
+            .map_err(WorkspaceError::from)?;
+        self.circuit
+            .check_invariants(&shared.world)
+            .map_err(WorkspaceError::Invariant)?;
+
+        let data = &shared.world.data;
+        for (index, _) in data.nets.iter() {
+            if self.ids.identity_net(Id::new(index)).is_none() {
+                return Err(WorkspaceError::Invariant("a live net has no wire identity"));
+            }
+        }
+        for (index, _) in data.elements.iter() {
+            if self.ids.identity_element(Id::new(index)).is_none() {
+                return Err(WorkspaceError::Invariant(
+                    "a live element has no wire identity",
+                ));
+            }
+        }
+        for (index, _) in data.lines.iter() {
+            if self.ids.identity_line(Id::new(index)).is_none() {
+                return Err(WorkspaceError::Invariant(
+                    "a live line has no wire identity",
+                ));
+            }
+        }
+        for (index, _) in data.line_groups.iter() {
+            if self.ids.identity_line_group(Id::new(index)).is_none() {
+                return Err(WorkspaceError::Invariant(
+                    "a live line group has no wire identity",
+                ));
+            }
+        }
+
+        for (id, _) in self.ids.nets.iter() {
+            if data.nets.get(id.index()).is_none() {
+                return Err(WorkspaceError::Invariant(
+                    "a wire net identity names a vacant net",
+                ));
+            }
+        }
+        for (id, _) in self.ids.elements.iter() {
+            if data.elements.get(id.index()).is_none() {
+                return Err(WorkspaceError::Invariant(
+                    "a wire element identity names a vacant element",
+                ));
+            }
+        }
+        for (id, _) in self.ids.lines.iter() {
+            if data.lines.get(id.index()).is_none() {
+                return Err(WorkspaceError::Invariant(
+                    "a wire line identity names a vacant line",
+                ));
+            }
+        }
+        for (id, _) in self.ids.line_groups.iter() {
+            if data.line_groups.get(id.index()).is_none() {
+                return Err(WorkspaceError::Invariant(
+                    "a wire line group identity names a vacant line group",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Applies one authoritative world update to the document.
@@ -228,8 +380,7 @@ impl ServerDocumentPart {
         doc: &mut Document<Self>,
         update: &WorldUpdate,
     ) -> Result<(), WorkspaceError> {
-        let _ = (doc, update);
-        todo!("apply one update through the ordered step path")
+        Self::apply_steps(doc, std::iter::once(update.clone()))
     }
 
     /// Applies one client request list and records the resulting authoritative
@@ -259,8 +410,574 @@ impl ServerDocumentPart {
         doc: &mut Document<Self>,
         requests: &[WorldUpdateRequest],
     ) -> RequestOutcome {
-        let _ = (doc, requests);
-        todo!("apply the request list in order and report the applied prefix")
+        let mut outcome = RequestOutcome {
+            created: Vec::new(),
+            partial: None,
+        };
+        let mut fresh = FreshIds::default();
+        for (index, request) in requests.iter().enumerate() {
+            let request_index = u32::try_from(index).unwrap_or(u32::MAX);
+            let planned = match Self::plan_request(
+                &doc.shared.world,
+                &mut doc.extra.ids,
+                &mut fresh,
+                request,
+            ) {
+                Ok(planned) => planned,
+                Err(error) => {
+                    outcome.partial = Some(PartialFailure {
+                        request_index,
+                        error,
+                    });
+                    break;
+                }
+            };
+            let PlannedRequest { updates, objects } = planned;
+            match Self::apply_steps(doc, updates) {
+                Ok(()) => {
+                    for object in objects {
+                        outcome.created.push(CreatedObject {
+                            request_index,
+                            object,
+                        });
+                    }
+                }
+                Err(error) => {
+                    for object in objects {
+                        if object_resolves(&doc.extra.ids, object) {
+                            outcome.created.push(CreatedObject {
+                                request_index,
+                                object,
+                            });
+                        }
+                    }
+                    outcome.partial = Some(PartialFailure {
+                        request_index,
+                        error,
+                    });
+                    break;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Plans one request as a read-only primitive update sequence.
+    ///
+    /// The plan only reads the current world and the identity tables; every
+    /// world and circuit mutation happens later in [`ServerDocumentPart::apply_steps`].
+    /// Fresh identities are registered in `fresh` so a later request of the same
+    /// list cannot resolve an object it did not receive from an earlier echo.
+    fn plan_request(
+        world: &World,
+        ids: &mut DocumentIds,
+        fresh: &mut FreshIds,
+        request: &WorldUpdateRequest,
+    ) -> Result<PlannedRequest, WorkspaceError> {
+        let planned =
+            |updates: Vec<WorldUpdate>, objects: Vec<ObjRef>| PlannedRequest { updates, objects };
+        match request {
+            WorldUpdateRequest::NewElement {
+                proto,
+                transform,
+                schematic,
+                name,
+                params,
+            } => {
+                let element = ids.elements.allocate_id();
+                fresh.elements.push(element);
+                let mut updates = Vec::with_capacity(params.len() + 2);
+                updates.push(WorldUpdate::NewElement {
+                    proto: *proto,
+                    transform: *transform,
+                    schematic: *schematic,
+                    element,
+                });
+                if let Some(name) = name {
+                    updates.push(WorldUpdate::ElementName {
+                        element,
+                        name: name.clone(),
+                    });
+                }
+                for (index, value) in params.iter().enumerate() {
+                    updates.push(WorldUpdate::ElementParam {
+                        element,
+                        index: u32::try_from(index).unwrap_or(u32::MAX),
+                        value: value.clone(),
+                    });
+                }
+                Ok(planned(updates, vec![ObjRef::Element(element)]))
+            }
+            WorldUpdateRequest::NewLine {
+                proto,
+                from_element,
+                from_port,
+                to_element,
+                to_port,
+                waypoints,
+                params,
+                name,
+                schematic,
+                group,
+            } => {
+                let from = ElementPortRef {
+                    element: resolve_element(ids, fresh, *from_element)?,
+                    port: element_port(*from_port)?,
+                };
+                let to = ElementPortRef {
+                    element: resolve_element(ids, fresh, *to_element)?,
+                    port: element_port(*to_port)?,
+                };
+                let mut world_waypoints = Vec::with_capacity(waypoints.len());
+                for waypoint in waypoints {
+                    world_waypoints.push(resolve_waypoint(ids, fresh, *waypoint)?);
+                }
+                let group_obj = *group;
+                if let Some(group) = group_obj {
+                    resolve_group(ids, fresh, group)?;
+                }
+                let route = match schematic {
+                    Some(bends) => bends.clone(),
+                    None => world.derive_line_schematic(from, to, &world_waypoints)?,
+                };
+                let line = ids.lines.allocate_id();
+                fresh.lines.push(line);
+                let mut updates = Vec::with_capacity(params.len() + 4);
+                updates.push(WorldUpdate::NewLine {
+                    proto: *proto,
+                    from_element: *from_element,
+                    from_port: *from_port,
+                    to_element: *to_element,
+                    to_port: *to_port,
+                    waypoints: waypoints.clone(),
+                    params: params.clone(),
+                    name: name.clone().unwrap_or(Str::Static("")),
+                    schematic: route,
+                    group: group_obj,
+                    line,
+                });
+                if let Some(name) = name {
+                    updates.push(WorldUpdate::LineName {
+                        line,
+                        name: name.clone(),
+                    });
+                }
+                for (index, value) in params.iter().enumerate() {
+                    updates.push(WorldUpdate::LineParam {
+                        line,
+                        index: u32::try_from(index).unwrap_or(u32::MAX),
+                        value: value.clone(),
+                    });
+                }
+                if group_obj.is_some() {
+                    updates.push(WorldUpdate::LineGroupSet {
+                        line,
+                        group: group_obj,
+                    });
+                }
+                Ok(planned(updates, vec![ObjRef::Line(line)]))
+            }
+            WorldUpdateRequest::SetElementSchematic { element, placement } => {
+                resolve_element(ids, fresh, *element)?;
+                Ok(planned(
+                    vec![WorldUpdate::ElementSchematic {
+                        element: *element,
+                        placement: *placement,
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::SetLineSchematic { line, bends } => {
+                let handle = resolve_line(ids, fresh, *line)?;
+                let bends = match bends {
+                    Some(bends) => bends.clone(),
+                    None => {
+                        let instance = world
+                            .data
+                            .lines
+                            .get(handle.index())
+                            .ok_or(WorkspaceError::World(WorldError::Vacant))?;
+                        world.derive_line_schematic(
+                            instance.from_port,
+                            instance.to_port,
+                            &instance.waypoints,
+                        )?
+                    }
+                };
+                Ok(planned(
+                    vec![WorldUpdate::LineSchematic { line: *line, bends }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::RenameLine { line, name } => {
+                resolve_line(ids, fresh, *line)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineName {
+                        line: *line,
+                        name: name.clone(),
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::NewLineGroup { name } => {
+                let group = ids.line_groups.allocate_id();
+                fresh.groups.push(group);
+                Ok(planned(
+                    vec![WorldUpdate::NewLineGroup {
+                        group,
+                        name: name.clone().unwrap_or(Str::Static("")),
+                    }],
+                    vec![ObjRef::LineGroup(group)],
+                ))
+            }
+            WorldUpdateRequest::RemoveLineGroup { group } => {
+                resolve_group(ids, fresh, *group)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineGroupRemoved { group: *group }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::RenameLineGroup { group, name } => {
+                resolve_group(ids, fresh, *group)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineGroupName {
+                        group: *group,
+                        name: name.clone(),
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::SetLineGroup { line, group } => {
+                resolve_line(ids, fresh, *line)?;
+                if let Some(group) = group {
+                    resolve_group(ids, fresh, *group)?;
+                }
+                Ok(planned(
+                    vec![WorldUpdate::LineGroupSet {
+                        line: *line,
+                        group: *group,
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::MoveElement { element, transform } => {
+                resolve_element(ids, fresh, *element)?;
+                Ok(planned(
+                    vec![WorldUpdate::ElementMoved {
+                        element: *element,
+                        transform: *transform,
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::RenameElement { element, name } => {
+                resolve_element(ids, fresh, *element)?;
+                Ok(planned(
+                    vec![WorldUpdate::ElementName {
+                        element: *element,
+                        name: name.clone(),
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::SetElementParam {
+                element,
+                index,
+                value,
+            } => {
+                resolve_element(ids, fresh, *element)?;
+                Ok(planned(
+                    vec![WorldUpdate::ElementParam {
+                        element: *element,
+                        index: *index,
+                        value: value.clone(),
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::RemoveElement { element } => {
+                let handle = resolve_element(ids, fresh, *element)?;
+                let instance = world
+                    .data
+                    .elements
+                    .get(handle.index())
+                    .ok_or(WorkspaceError::World(WorldError::Vacant))?;
+                let mut has_endpoint = false;
+                let mut has_waypoint = false;
+                for (_, line) in world.data.lines.iter() {
+                    if line.from_port.element == handle || line.to_port.element == handle {
+                        has_endpoint = true;
+                        break;
+                    }
+                    if line
+                        .waypoints
+                        .iter()
+                        .any(|waypoint| waypoint.element == handle)
+                    {
+                        has_waypoint = true;
+                    }
+                }
+                if has_endpoint {
+                    return Err(WorkspaceError::World(WorldError::ElementInUse));
+                }
+                if has_waypoint {
+                    return Err(WorkspaceError::World(WorldError::WaypointOccupied));
+                }
+                let mut updates = Vec::new();
+                let mut emptied: Vec<Id<Net>> = Vec::new();
+                for (port, net) in instance.nets.iter().enumerate() {
+                    let Some(net) = net else {
+                        continue;
+                    };
+                    updates.push(WorldUpdate::Disconnect {
+                        element: *element,
+                        port: u32::try_from(port).unwrap_or(u32::MAX),
+                    });
+                    let Some(instance) = world.data.nets.get(net.index()) else {
+                        continue;
+                    };
+                    let becomes_empty = instance
+                        .terminals
+                        .iter()
+                        .all(|terminal| terminal.element == handle);
+                    if becomes_empty && !emptied.contains(net) {
+                        emptied.push(*net);
+                    }
+                }
+                emptied.sort();
+                for net in emptied {
+                    let net = ids
+                        .identity_net(net)
+                        .ok_or(WorkspaceError::UnknownIdentity)?;
+                    updates.push(WorldUpdate::DeleteNet { net });
+                }
+                updates.push(WorldUpdate::ElementRemoved { element: *element });
+                Ok(planned(updates, Vec::new()))
+            }
+            WorldUpdateRequest::SetLineParam { line, index, value } => {
+                resolve_line(ids, fresh, *line)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineParam {
+                        line: *line,
+                        index: *index,
+                        value: value.clone(),
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::AttachLineStart {
+                line,
+                element,
+                port,
+            } => {
+                resolve_line(ids, fresh, *line)?;
+                resolve_element(ids, fresh, *element)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineAttachStart {
+                        line: *line,
+                        element: *element,
+                        port: *port,
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::AttachLineEnd {
+                line,
+                element,
+                port,
+            } => {
+                resolve_line(ids, fresh, *line)?;
+                resolve_element(ids, fresh, *element)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineAttachEnd {
+                        line: *line,
+                        element: *element,
+                        port: *port,
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::InsertWaypoint {
+                line,
+                waypoint,
+                prev,
+                next,
+            } => {
+                resolve_line(ids, fresh, *line)?;
+                resolve_waypoint(ids, fresh, *waypoint)?;
+                if let Some(prev) = prev {
+                    resolve_waypoint(ids, fresh, *prev)?;
+                }
+                if let Some(next) = next {
+                    resolve_waypoint(ids, fresh, *next)?;
+                }
+                Ok(planned(
+                    vec![WorldUpdate::LineInsertWaypoint {
+                        line: *line,
+                        waypoint: *waypoint,
+                        prev: *prev,
+                        next: *next,
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::DeleteWaypoint { line, waypoint } => {
+                resolve_line(ids, fresh, *line)?;
+                resolve_waypoint(ids, fresh, *waypoint)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineDeleteWaypoint {
+                        line: *line,
+                        waypoint: *waypoint,
+                    }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::RemoveLine { line } => {
+                resolve_line(ids, fresh, *line)?;
+                Ok(planned(
+                    vec![WorldUpdate::LineRemoved { line: *line }],
+                    Vec::new(),
+                ))
+            }
+            WorldUpdateRequest::ConnectElement {
+                element1,
+                port1,
+                element2,
+                port2,
+            } => {
+                let first = ElementPortRef {
+                    element: resolve_element(ids, fresh, *element1)?,
+                    port: element_port(*port1)?,
+                };
+                let second = ElementPortRef {
+                    element: resolve_element(ids, fresh, *element2)?,
+                    port: element_port(*port2)?,
+                };
+                check_terminal(world, first)?;
+                check_terminal(world, second)?;
+                let first_net = terminal_net(world, first);
+                let second_net = terminal_net(world, second);
+                let first_obj = *element1;
+                let second_obj = *element2;
+                let mut updates = Vec::new();
+                let mut objects = Vec::new();
+                match (first_net, second_net) {
+                    (Some(net), Some(other)) if net == other => {}
+                    (Some(net), Some(other)) => {
+                        let (survivor, absorbed) = if net.index() <= other.index() {
+                            (net, other)
+                        } else {
+                            (other, net)
+                        };
+                        let survivor_obj = ids
+                            .identity_net(survivor)
+                            .ok_or(WorkspaceError::UnknownIdentity)?;
+                        let absorbed_obj = ids
+                            .identity_net(absorbed)
+                            .ok_or(WorkspaceError::UnknownIdentity)?;
+                        let mut moved = world
+                            .data
+                            .nets
+                            .get(absorbed.index())
+                            .map(|instance| instance.terminals.clone())
+                            .unwrap_or_default();
+                        moved.sort();
+                        for terminal in moved {
+                            let element = ids
+                                .identity_element(terminal.element)
+                                .ok_or(WorkspaceError::UnknownIdentity)?;
+                            updates.push(WorldUpdate::Connect {
+                                element,
+                                port: u32::from(terminal.port.index()),
+                                net: survivor_obj,
+                            });
+                        }
+                        updates.push(WorldUpdate::DeleteNet { net: absorbed_obj });
+                    }
+                    (Some(net), None) => {
+                        let net = ids
+                            .identity_net(net)
+                            .ok_or(WorkspaceError::UnknownIdentity)?;
+                        updates.push(WorldUpdate::Connect {
+                            element: second_obj,
+                            port: u32::from(second.port.index()),
+                            net,
+                        });
+                    }
+                    (None, Some(net)) => {
+                        let net = ids
+                            .identity_net(net)
+                            .ok_or(WorkspaceError::UnknownIdentity)?;
+                        updates.push(WorldUpdate::Connect {
+                            element: first_obj,
+                            port: u32::from(first.port.index()),
+                            net,
+                        });
+                    }
+                    (None, None) => {
+                        let net = ids.nets.allocate_id();
+                        updates.push(WorldUpdate::NewNet { net });
+                        objects.push(ObjRef::Net(net));
+                        updates.push(WorldUpdate::Connect {
+                            element: first_obj,
+                            port: u32::from(first.port.index()),
+                            net,
+                        });
+                        if first != second {
+                            updates.push(WorldUpdate::Connect {
+                                element: second_obj,
+                                port: u32::from(second.port.index()),
+                                net,
+                            });
+                        }
+                    }
+                }
+                Ok(planned(updates, objects))
+            }
+            WorldUpdateRequest::Disconnect { element, port } => {
+                let handle = resolve_element(ids, fresh, *element)?;
+                let port = element_port(*port)?;
+                let terminal = ElementPortRef {
+                    element: handle,
+                    port,
+                };
+                check_terminal(world, terminal)?;
+                let net = terminal_net(world, terminal)
+                    .ok_or(WorkspaceError::World(WorldError::TerminalNotConnected))?;
+                let instance = world
+                    .data
+                    .nets
+                    .get(net.index())
+                    .ok_or(WorkspaceError::World(WorldError::Vacant))?;
+                let mut updates = vec![WorldUpdate::Disconnect {
+                    element: *element,
+                    port: u32::from(port.index()),
+                }];
+                if instance.terminals.len() == 1 {
+                    let net = ids
+                        .identity_net(net)
+                        .ok_or(WorkspaceError::UnknownIdentity)?;
+                    updates.push(WorldUpdate::DeleteNet { net });
+                }
+                Ok(planned(updates, Vec::new()))
+            }
+            WorldUpdateRequest::NewTerrainRegion { region } => Ok(planned(
+                vec![WorldUpdate::NewTerrainRegion {
+                    region: region.clone(),
+                }],
+                Vec::new(),
+            )),
+            WorldUpdateRequest::RemoveTerrainRegion { origin } => Ok(planned(
+                vec![WorldUpdate::TerrainRegionRemoved { origin: *origin }],
+                Vec::new(),
+            )),
+            WorldUpdateRequest::SetTiles { tiles } => Ok(planned(
+                vec![WorldUpdate::SetTiles {
+                    tiles: tiles.clone(),
+                }],
+                Vec::new(),
+            )),
+        }
     }
 
     /// Applies an ordered iterator of authoritative updates to one document.
@@ -280,8 +997,390 @@ impl ServerDocumentPart {
     where
         I: IntoIterator<Item = WorldUpdate>,
     {
-        let _ = (doc, steps);
-        todo!("apply the updates in order, commit the applied prefix and queue deltas")
+        let mut deltas: Vec<DocumentDelta> = Vec::new();
+        let mut failure: Option<WorkspaceError> = None;
+        let mut faulted = false;
+        let mut applied_any = false;
+        for update in steps {
+            match Self::apply_step(doc, &update) {
+                Ok(()) => {
+                    applied_any = true;
+                    Self::queue_applied(&mut deltas, doc, update);
+                }
+                Err(step) => {
+                    if step.applied {
+                        applied_any = true;
+                        Self::queue_applied(&mut deltas, doc, update);
+                        faulted = true;
+                    }
+                    failure = Some(step.error);
+                    break;
+                }
+            }
+        }
+        if !applied_any {
+            return match failure {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+
+        match doc.extra.circuit.commit() {
+            Ok(_) => {}
+            Err(error) => {
+                faulted = true;
+                let error = WorkspaceError::Core(error.to_string().into_boxed_str());
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+        if faulted {
+            doc.shared.world.data.sim.status = DocumentStatus::Faulted;
+            doc.extra.pending_sim_time = 0.0;
+            deltas.push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+        } else if failure.is_none() && doc.shared.world.data.sim.status == DocumentStatus::Faulted {
+            doc.shared.world.data.sim.status = DocumentStatus::Paused;
+            doc.extra.pending_sim_time = 0.0;
+            deltas.push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+        }
+        doc.extra.pending_updates.extend(deltas);
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Applies one primitive update to the world and mirrors it into the circuit.
+    ///
+    /// The world is mutated before the circuit, so the assembly methods see the
+    /// state they are documented to expect. A rejected world call has not changed
+    /// anything; a failed assembly has already changed the world, which is why
+    /// the failure says whether the update must still be broadcast.
+    fn apply_step(doc: &mut Document<Self>, update: &WorldUpdate) -> Result<(), StepFailure> {
+        match update {
+            WorldUpdate::NewElement {
+                proto,
+                transform,
+                schematic,
+                element,
+            } => {
+                if !doc.extra.ids.elements.is_fresh(*element) {
+                    return Err(WorkspaceError::IdentityNotFresh.into());
+                }
+                let handle = doc
+                    .shared
+                    .world
+                    .add_element(*proto, *transform, *schematic)?;
+                doc.extra.ids.elements.bind(handle, *element);
+                doc.extra
+                    .circuit
+                    .new_element(&doc.shared.world, handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::ElementName { element, name } => {
+                let handle = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                doc.shared.world.set_element_name(handle, name.clone())?;
+                Ok(())
+            }
+            WorldUpdate::ElementParam {
+                element,
+                index,
+                value,
+            } => {
+                let handle = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                doc.shared
+                    .world
+                    .set_element_param_at(handle, *index, value.clone())?;
+                doc.extra
+                    .circuit
+                    .update_element(&doc.shared.world, handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::ElementMoved { element, transform } => {
+                let handle = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                doc.shared.world.move_element(handle, *transform)?;
+                doc.extra
+                    .circuit
+                    .move_element(&doc.shared.world, handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::ElementSchematic { element, placement } => {
+                let handle = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                doc.shared.world.set_element_schematic(handle, *placement)?;
+                Ok(())
+            }
+            WorldUpdate::LineSchematic { line, bends } => {
+                let handle = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                doc.shared.world.set_line_schematic(handle, bends.clone())?;
+                Ok(())
+            }
+            WorldUpdate::LineName { line, name } => {
+                let handle = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                doc.shared.world.set_line_name(handle, name.clone())?;
+                Ok(())
+            }
+            WorldUpdate::NewLineGroup { group, name } => {
+                if !doc.extra.ids.line_groups.is_fresh(*group) {
+                    return Err(WorkspaceError::IdentityNotFresh.into());
+                }
+                let handle = doc.shared.world.add_line_group();
+                doc.extra.ids.line_groups.bind(handle, *group);
+                doc.shared.world.set_line_group_name(handle, name.clone())?;
+                Ok(())
+            }
+            WorldUpdate::LineGroupRemoved { group } => {
+                let handle = resolve_group(&doc.extra.ids, &FreshIds::default(), *group)?;
+                doc.shared.world.remove_line_group(handle)?;
+                doc.extra.ids.line_groups.remove(handle);
+                Ok(())
+            }
+            WorldUpdate::LineGroupName { group, name } => {
+                let handle = resolve_group(&doc.extra.ids, &FreshIds::default(), *group)?;
+                doc.shared.world.set_line_group_name(handle, name.clone())?;
+                Ok(())
+            }
+            WorldUpdate::LineGroupSet { line, group } => {
+                let line = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                let group = match group {
+                    Some(group) => {
+                        Some(resolve_group(&doc.extra.ids, &FreshIds::default(), *group)?)
+                    }
+                    None => None,
+                };
+                doc.shared.world.set_line_group(line, group)?;
+                Ok(())
+            }
+            WorldUpdate::ElementRemoved { element } => {
+                let handle = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                doc.shared.world.remove_element(handle)?;
+                doc.extra.ids.elements.remove(handle);
+                doc.extra
+                    .circuit
+                    .delete_element(&doc.shared.world, handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::NewLine {
+                proto,
+                from_element,
+                from_port,
+                to_element,
+                to_port,
+                waypoints,
+                params,
+                name,
+                schematic,
+                group,
+                line,
+            } => {
+                if !doc.extra.ids.lines.is_fresh(*line) {
+                    return Err(WorkspaceError::IdentityNotFresh.into());
+                }
+                let fresh = FreshIds::default();
+                let from = ElementPortRef {
+                    element: resolve_element(&doc.extra.ids, &fresh, *from_element)?,
+                    port: element_port(*from_port)?,
+                };
+                let to = ElementPortRef {
+                    element: resolve_element(&doc.extra.ids, &fresh, *to_element)?,
+                    port: element_port(*to_port)?,
+                };
+                let mut world_waypoints = Vec::with_capacity(waypoints.len());
+                for waypoint in waypoints {
+                    world_waypoints.push(resolve_waypoint(&doc.extra.ids, &fresh, *waypoint)?);
+                }
+                let group = match group {
+                    Some(group) => Some(resolve_group(&doc.extra.ids, &fresh, *group)?),
+                    None => None,
+                };
+                if let Some(group) = group {
+                    if doc
+                        .shared
+                        .world
+                        .data
+                        .line_groups
+                        .get(group.index())
+                        .is_none()
+                    {
+                        return Err(WorldError::Vacant.into());
+                    }
+                }
+                let handle = doc.shared.world.add_line(
+                    *proto,
+                    from,
+                    to,
+                    world_waypoints,
+                    params.clone(),
+                    schematic.clone(),
+                )?;
+                doc.extra.ids.lines.bind(handle, *line);
+                doc.shared.world.set_line_name(handle, name.clone())?;
+                doc.shared.world.set_line_group(handle, group)?;
+                doc.extra
+                    .circuit
+                    .new_line(&doc.shared.world, handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::LineParam { line, index, value } => {
+                let handle = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                doc.shared
+                    .world
+                    .set_line_param_at(handle, *index, value.clone())?;
+                doc.extra
+                    .circuit
+                    .update_line(&doc.shared.world, handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::LineAttachStart {
+                line,
+                element,
+                port,
+            } => {
+                let line = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                let element = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                let terminal = ElementPortRef {
+                    element,
+                    port: element_port(*port)?,
+                };
+                doc.shared.world.attach_line_start(line, terminal)?;
+                doc.extra
+                    .circuit
+                    .update_line(&doc.shared.world, line)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::LineAttachEnd {
+                line,
+                element,
+                port,
+            } => {
+                let line = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                let element = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                let terminal = ElementPortRef {
+                    element,
+                    port: element_port(*port)?,
+                };
+                doc.shared.world.attach_line_end(line, terminal)?;
+                doc.extra
+                    .circuit
+                    .update_line(&doc.shared.world, line)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::LineInsertWaypoint {
+                line,
+                waypoint,
+                prev,
+                next,
+            } => {
+                let line = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                let fresh = FreshIds::default();
+                let waypoint = resolve_waypoint(&doc.extra.ids, &fresh, *waypoint)?;
+                let prev = match prev {
+                    Some(prev) => Some(resolve_waypoint(&doc.extra.ids, &fresh, *prev)?),
+                    None => None,
+                };
+                let next = match next {
+                    Some(next) => Some(resolve_waypoint(&doc.extra.ids, &fresh, *next)?),
+                    None => None,
+                };
+                doc.shared
+                    .world
+                    .insert_line_waypoint(line, waypoint, prev, next)?;
+                doc.extra
+                    .circuit
+                    .update_line(&doc.shared.world, line)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::LineDeleteWaypoint { line, waypoint } => {
+                let line = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                let waypoint = resolve_waypoint(&doc.extra.ids, &FreshIds::default(), *waypoint)?;
+                doc.shared.world.delete_line_waypoint(line, waypoint)?;
+                doc.extra
+                    .circuit
+                    .update_line(&doc.shared.world, line)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::LineRemoved { line } => {
+                let handle = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
+                doc.shared.world.remove_line(handle)?;
+                doc.extra.ids.lines.remove(handle);
+                doc.extra
+                    .circuit
+                    .delete_line(&doc.shared.world, handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::NewTerrainRegion { region } => {
+                doc.shared.world.add_terrain_region(region.clone())?;
+                Ok(())
+            }
+            WorldUpdate::TerrainRegionRemoved { origin } => {
+                doc.shared.world.remove_terrain_region(*origin)?;
+                Ok(())
+            }
+            WorldUpdate::SetTiles { tiles } => {
+                doc.shared.world.set_tiles(tiles)?;
+                Ok(())
+            }
+            WorldUpdate::NewNet { net } => {
+                if !doc.extra.ids.nets.is_fresh(*net) {
+                    return Err(WorkspaceError::IdentityNotFresh.into());
+                }
+                let handle = doc.shared.world.add_net();
+                doc.extra.ids.nets.bind(handle, *net);
+                doc.extra.circuit.new_net(handle).map_err(circuit_failure)
+            }
+            WorldUpdate::DeleteNet { net } => {
+                let handle = resolve_net(&doc.extra.ids, *net)?;
+                doc.shared.world.remove_net(handle)?;
+                doc.extra.ids.nets.remove(handle);
+                doc.extra
+                    .circuit
+                    .delete_net(handle)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::Connect { element, port, net } => {
+                let element = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                let net = resolve_net(&doc.extra.ids, *net)?;
+                let terminal = ElementPortRef {
+                    element,
+                    port: element_port(*port)?,
+                };
+                doc.shared.world.attach_terminal(terminal, net)?;
+                doc.extra
+                    .circuit
+                    .attach_terminal(&doc.shared.world, terminal)
+                    .map_err(circuit_failure)
+            }
+            WorldUpdate::Disconnect { element, port } => {
+                let element = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                let terminal = ElementPortRef {
+                    element,
+                    port: element_port(*port)?,
+                };
+                doc.shared.world.detach_terminal(terminal)?;
+                doc.extra
+                    .circuit
+                    .detach_terminal(&doc.shared.world, terminal)
+                    .map_err(circuit_failure)
+            }
+        }
+    }
+
+    /// Queues one applied world update and, on the false-to-true transition,
+    /// exactly one metadata delta.
+    fn queue_applied(
+        deltas: &mut Vec<DocumentDelta>,
+        doc: &mut Document<Self>,
+        update: WorldUpdate,
+    ) {
+        deltas.push(DocumentDelta::World(update));
+        if !doc.shared.dirty {
+            doc.shared.dirty = true;
+            deltas.push(DocumentDelta::Meta {
+                title: doc.shared.title.clone(),
+                path: doc.shared.path.clone(),
+                dirty: true,
+            });
+        }
     }
 
     /// Assigns a fresh identity to every live object of a loaded document.
@@ -291,8 +1390,23 @@ impl ServerDocumentPart {
     /// line-group order. The tables are runtime-only and are never written
     /// back.
     pub fn assign_identities(doc: &mut Document<Self>) {
-        let _ = doc;
-        todo!("allocate a fresh identity for every live object")
+        doc.extra.ids = DocumentIds::new();
+        for (index, _) in doc.shared.world.data.nets.iter() {
+            let identity = doc.extra.ids.nets.allocate_id();
+            doc.extra.ids.nets.bind(Id::new(index), identity);
+        }
+        for (index, _) in doc.shared.world.data.elements.iter() {
+            let identity = doc.extra.ids.elements.allocate_id();
+            doc.extra.ids.elements.bind(Id::new(index), identity);
+        }
+        for (index, _) in doc.shared.world.data.lines.iter() {
+            let identity = doc.extra.ids.lines.allocate_id();
+            doc.extra.ids.lines.bind(Id::new(index), identity);
+        }
+        for (index, _) in doc.shared.world.data.line_groups.iter() {
+            let identity = doc.extra.ids.line_groups.allocate_id();
+            doc.extra.ids.line_groups.bind(Id::new(index), identity);
+        }
     }
 
     /// Builds the snapshot update sequence of an open document.
@@ -306,8 +1420,134 @@ impl ServerDocumentPart {
     /// them. It is used after
     /// `NewDocument` for a new session and after an opened document is inserted.
     pub fn replay(doc: &Document<Self>) -> Vec<DocumentDelta> {
-        let _ = doc;
-        todo!("emit the world as an ordered DocumentDelta::World sequence")
+        let ids = &doc.extra.ids;
+        let world = &doc.shared.world;
+        let mut deltas: Vec<DocumentDelta> = Vec::new();
+
+        for (index, group) in world.data.line_groups.iter() {
+            let Some(identity) = ids.identity_line_group(Id::new(index)) else {
+                continue;
+            };
+            deltas.push(DocumentDelta::World(WorldUpdate::NewLineGroup {
+                group: identity,
+                name: Str::Dynamic(group.display_name.clone()),
+            }));
+        }
+
+        for (index, element) in world.data.elements.iter() {
+            let Some(identity) = ids.identity_element(Id::new(index)) else {
+                continue;
+            };
+            deltas.push(DocumentDelta::World(WorldUpdate::NewElement {
+                proto: element.proto,
+                transform: element.transform,
+                schematic: element.schematic,
+                element: identity,
+            }));
+            deltas.push(DocumentDelta::World(WorldUpdate::ElementName {
+                element: identity,
+                name: Str::Dynamic(element.display_name.clone()),
+            }));
+            for (param_index, value) in element.params.iter().enumerate() {
+                deltas.push(DocumentDelta::World(WorldUpdate::ElementParam {
+                    element: identity,
+                    index: u32::try_from(param_index).unwrap_or(u32::MAX),
+                    value: value.clone(),
+                }));
+            }
+            deltas.push(DocumentDelta::World(WorldUpdate::ElementSchematic {
+                element: identity,
+                placement: element.schematic,
+            }));
+        }
+
+        for (index, net) in world.data.nets.iter() {
+            let Some(identity) = ids.identity_net(Id::new(index)) else {
+                continue;
+            };
+            deltas.push(DocumentDelta::World(WorldUpdate::NewNet { net: identity }));
+            for terminal in &net.terminals {
+                let Some(element) = ids.identity_element(terminal.element) else {
+                    continue;
+                };
+                deltas.push(DocumentDelta::World(WorldUpdate::Connect {
+                    element,
+                    port: u32::from(terminal.port.index()),
+                    net: identity,
+                }));
+            }
+        }
+
+        for (index, line) in world.data.lines.iter() {
+            let Some(identity) = ids.identity_line(Id::new(index)) else {
+                continue;
+            };
+            let (Some(from_element), Some(to_element)) = (
+                ids.identity_element(line.from_port.element),
+                ids.identity_element(line.to_port.element),
+            ) else {
+                continue;
+            };
+            let mut waypoints = Vec::with_capacity(line.waypoints.len());
+            let mut complete = true;
+            for waypoint in &line.waypoints {
+                match ids.identity_element(waypoint.element) {
+                    Some(element) => waypoints.push(WaypointRef {
+                        element,
+                        waypoint: waypoint.waypoint,
+                    }),
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete {
+                continue;
+            }
+            let group = match line.group {
+                Some(group) => match ids.identity_line_group(group) {
+                    Some(identity) => Some(identity),
+                    None => continue,
+                },
+                None => None,
+            };
+            deltas.push(DocumentDelta::World(WorldUpdate::NewLine {
+                proto: line.proto,
+                from_element,
+                from_port: u32::from(line.from_port.port.index()),
+                to_element,
+                to_port: u32::from(line.to_port.port.index()),
+                waypoints,
+                params: line.params.clone(),
+                name: Str::Dynamic(line.display_name.clone()),
+                schematic: line.schematic.clone(),
+                group,
+                line: identity,
+            }));
+            deltas.push(DocumentDelta::World(WorldUpdate::LineName {
+                line: identity,
+                name: Str::Dynamic(line.display_name.clone()),
+            }));
+            for (param_index, value) in line.params.iter().enumerate() {
+                deltas.push(DocumentDelta::World(WorldUpdate::LineParam {
+                    line: identity,
+                    index: u32::try_from(param_index).unwrap_or(u32::MAX),
+                    value: value.clone(),
+                }));
+            }
+            deltas.push(DocumentDelta::World(WorldUpdate::LineSchematic {
+                line: identity,
+                bends: line.schematic.clone(),
+            }));
+            if let Some(group) = group {
+                deltas.push(DocumentDelta::World(WorldUpdate::LineGroupSet {
+                    line: identity,
+                    group: Some(group),
+                }));
+            }
+        }
+        deltas
     }
 
     /// Takes the authoritative updates queued since the last call.
@@ -361,9 +1601,300 @@ impl ServerDocumentPart {
         info: &TickInfo,
         conn: &mut ConnectionManager,
     ) -> Result<(), WorkspaceError> {
-        let _ = (doc_id, doc, info, conn);
-        todo!("advance simulation and queue outgoing messages")
+        if doc.shared.world.data.sim.status == DocumentStatus::Faulted {
+            doc.extra.pending_sim_time = 0.0;
+            return Ok(());
+        }
+        let steps = doc.shared.world.data.sim.steps_per_tick;
+        let rate = f64::from(info.target_tps);
+        if steps == 0 || !rate.is_finite() || rate <= 0.0 {
+            return Err(WorkspaceError::Invariant("simulation step rate is invalid"));
+        }
+        let dt = 1.0 / (rate * f64::from(steps));
+        let tolerance = dt * 1e-9;
+        let mut advanced_total = 0.0;
+        let mut accepted_any = false;
+        let mut failure: Option<AdvanceError> = None;
+
+        if doc.shared.world.data.sim.status == DocumentStatus::Running {
+            for _ in 0..steps {
+                match doc.extra.circuit.advance(dt) {
+                    Ok(()) => {
+                        advanced_total += dt;
+                        accepted_any = true;
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for _ in 0..steps {
+                if doc.extra.pending_sim_time <= tolerance {
+                    break;
+                }
+                match doc.extra.circuit.advance(dt) {
+                    Ok(()) => {
+                        advanced_total += dt;
+                        accepted_any = true;
+                        doc.extra.pending_sim_time -= dt;
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            if doc.extra.pending_sim_time <= tolerance {
+                doc.extra.pending_sim_time = 0.0;
+            }
+        }
+
+        if let Some(error) = failure {
+            let advanced = match &error {
+                AdvanceError::Failed { advanced, .. }
+                | AdvanceError::Exhausted { advanced, .. } => *advanced,
+            };
+            doc.shared.world.data.sim.time += advanced_total + advanced;
+            doc.shared.world.data.sim.status = DocumentStatus::Faulted;
+            doc.extra.pending_sim_time = 0.0;
+            doc.extra
+                .pending_updates
+                .push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+            if accepted_any || advanced > 0.0 {
+                Self::send_frame(doc_id, doc, conn)?;
+            }
+            return Err(WorkspaceError::Core(error.to_string().into_boxed_str()));
+        }
+
+        if accepted_any {
+            doc.shared.world.data.sim.time += advanced_total;
+            doc.extra
+                .pending_updates
+                .push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+        }
+        if accepted_any || doc.extra.frame_requested {
+            Self::send_frame(doc_id, doc, conn)?;
+        }
+        Self::refresh_diagnostics(doc_id, doc, conn);
+        Ok(())
     }
+
+    /// Builds, records and broadcasts one frame.
+    fn send_frame(
+        doc_id: DocId,
+        doc: &mut Document<Self>,
+        conn: &mut ConnectionManager,
+    ) -> Result<(), WorkspaceError> {
+        let frame = match Self::build_frame(&mut doc.extra, &doc.shared) {
+            Ok(frame) => frame,
+            Err(error) => {
+                doc.shared.world.data.sim.status = DocumentStatus::Faulted;
+                doc.extra.pending_sim_time = 0.0;
+                doc.extra
+                    .pending_updates
+                    .push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+                return Err(error);
+            }
+        };
+        doc.extra.last_frame = Some(frame.clone());
+        doc.extra.frame_requested = false;
+        for connection in ready_sessions(conn) {
+            let _ = conn.send(
+                connection,
+                ServerToClient::Frame {
+                    doc: doc_id,
+                    frame: Box::new(frame.clone()),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Replaces the cached diagnostics and broadcasts them when they changed.
+    fn refresh_diagnostics(doc_id: DocId, doc: &mut Document<Self>, conn: &mut ConnectionManager) {
+        let diagnostics = doc.extra.circuit.diagnostics();
+        let mut wire = Vec::new();
+        doc.extra.circuit.diagnostics_to_wire(
+            &diagnostics,
+            &doc.extra.ids,
+            doc.shared.world.data.sim.time,
+            &mut wire,
+        );
+        if wire == doc.extra.diagnostics {
+            return;
+        }
+        doc.extra.diagnostics = wire;
+        let list = doc.extra.diagnostics.clone();
+        for connection in ready_sessions(conn) {
+            let _ = conn.send(
+                connection,
+                ServerToClient::Diagnostics {
+                    doc: doc_id,
+                    list: list.clone(),
+                },
+            );
+        }
+    }
+}
+
+/// Identities allocated by the request list currently being applied.
+///
+/// A request of the same list must not resolve one of them: the client only
+/// learns a new identity from the authoritative echo of an earlier request.
+#[derive(Default)]
+struct FreshIds {
+    elements: Vec<ObjId<Element>>,
+    lines: Vec<ObjId<Line>>,
+    groups: Vec<ObjId<LineGroup>>,
+}
+
+/// Read-only result of planning one request.
+struct PlannedRequest {
+    updates: Vec<WorldUpdate>,
+    objects: Vec<ObjRef>,
+}
+
+/// Failure of one primitive update.
+struct StepFailure {
+    error: WorkspaceError,
+    /// Whether the world change was applied before the failure.
+    applied: bool,
+}
+
+impl From<WorldError> for StepFailure {
+    fn from(error: WorldError) -> StepFailure {
+        StepFailure {
+            error: WorkspaceError::from(error),
+            applied: false,
+        }
+    }
+}
+
+impl From<WorkspaceError> for StepFailure {
+    fn from(error: WorkspaceError) -> StepFailure {
+        StepFailure {
+            error,
+            applied: false,
+        }
+    }
+}
+
+fn circuit_failure(diagnostics: Diagnostics) -> StepFailure {
+    StepFailure {
+        error: WorkspaceError::Core(
+            CircuitBuildError::Content(diagnostics)
+                .to_string()
+                .into_boxed_str(),
+        ),
+        applied: true,
+    }
+}
+
+fn resolve_element(
+    ids: &DocumentIds,
+    fresh: &FreshIds,
+    object: ObjId<Element>,
+) -> Result<Id<Element>, WorkspaceError> {
+    if fresh.elements.contains(&object) {
+        return Err(WorkspaceError::UnknownIdentity);
+    }
+    ids.resolve_element(object)
+        .ok_or(WorkspaceError::UnknownIdentity)
+}
+
+fn resolve_line(
+    ids: &DocumentIds,
+    fresh: &FreshIds,
+    object: ObjId<Line>,
+) -> Result<Id<Line>, WorkspaceError> {
+    if fresh.lines.contains(&object) {
+        return Err(WorkspaceError::UnknownIdentity);
+    }
+    ids.resolve_line(object)
+        .ok_or(WorkspaceError::UnknownIdentity)
+}
+
+fn resolve_group(
+    ids: &DocumentIds,
+    fresh: &FreshIds,
+    object: ObjId<LineGroup>,
+) -> Result<Id<LineGroup>, WorkspaceError> {
+    if fresh.groups.contains(&object) {
+        return Err(WorkspaceError::UnknownIdentity);
+    }
+    ids.resolve_line_group(object)
+        .ok_or(WorkspaceError::UnknownIdentity)
+}
+
+fn resolve_net(ids: &DocumentIds, object: ObjId<Net>) -> Result<Id<Net>, WorkspaceError> {
+    ids.resolve_net(object)
+        .ok_or(WorkspaceError::UnknownIdentity)
+}
+
+fn resolve_waypoint(
+    ids: &DocumentIds,
+    fresh: &FreshIds,
+    waypoint: WaypointRef,
+) -> Result<WaypointPortRef, WorkspaceError> {
+    Ok(WaypointPortRef {
+        element: resolve_element(ids, fresh, waypoint.element)?,
+        waypoint: waypoint.waypoint,
+    })
+}
+
+fn object_resolves(ids: &DocumentIds, object: ObjRef) -> bool {
+    match object {
+        ObjRef::Net(object) => ids.resolve_net(object).is_some(),
+        ObjRef::Element(object) => ids.resolve_element(object).is_some(),
+        ObjRef::Line(object) => ids.resolve_line(object).is_some(),
+        ObjRef::LineGroup(object) => ids.resolve_line_group(object).is_some(),
+    }
+}
+
+/// Converts a wire port index without truncating it.
+fn element_port(index: u32) -> Result<ElementPort, WorkspaceError> {
+    u16::try_from(index)
+        .map(ElementPort::new)
+        .map_err(|_| WorkspaceError::World(WorldError::PortOutOfRange))
+}
+
+/// Read-only terminal validation matching [`World::attach_terminal`].
+fn check_terminal(world: &World, terminal: ElementPortRef) -> Result<(), WorldError> {
+    let instance = world
+        .data
+        .elements
+        .get(terminal.element.index())
+        .ok_or(WorldError::Vacant)?;
+    let definition = world
+        .behavior_pack()
+        .element_def
+        .get(instance.proto)
+        .ok_or(WorldError::UnknownProto)?;
+    if usize::from(terminal.port.index()) >= definition.ports.len() {
+        return Err(WorldError::PortOutOfRange);
+    }
+    Ok(())
+}
+
+/// Net a terminal is attached to, if any.
+fn terminal_net(world: &World, terminal: ElementPortRef) -> Option<Id<Net>> {
+    world
+        .data
+        .elements
+        .get(terminal.element.index())
+        .and_then(|instance| instance.nets.get(terminal.port.index() as usize))
+        .copied()
+        .flatten()
+}
+
+/// Ready sessions in ascending connection-id order.
+fn ready_sessions(conn: &ConnectionManager) -> Vec<ConnectionId> {
+    conn.iter()
+        .filter(|(_, session)| session.is_ready())
+        .map(|(connection, _)| connection)
+        .collect()
 }
 
 /// The first request that stopped a sequential request list.
@@ -779,7 +2310,77 @@ pub mod storage {
 
 #[cfg(test)]
 mod tests {
-    use super::WorkspaceError;
+    use ccineud_common::content::{BuiltinContent, ContentSource};
+    use ccineud_common::math::{SchematicPlacement, Transform};
+    use ccineud_common::proto::c2s::SimCommand;
+    use ccineud_common::proto::element::WorldUpdateRequest;
+    use ccineud_common::proto::s2c::DocumentDelta;
+    use ccineud_common::proto::{DocumentIds, ObjId, ObjRef};
+    use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::RegistryId;
+    use ccineud_common::world::{
+        DocId, Document, DocumentStatus, SharedDocumentPart, World, WorldError,
+    };
+    use ccineud_core::config::Config;
+    use ccineud_util::id::Id;
+    use ccineud_util::str::Str;
+
+    use crate::clock::TickInfo;
+    use crate::connection::ConnectionManager;
+    use crate::world::{StepControl, WorldCircuit};
+
+    use super::{ServerDocumentPart, WorkspaceError};
+
+    type TestDocument = Document<ServerDocumentPart>;
+
+    fn document() -> TestDocument {
+        let world = World::new(BuiltinContent::new().build().expect("builtin content"));
+        let step = StepControl {
+            max_dt_attempts: 0,
+            transient_window_s: 0.0,
+        };
+        let circuit = WorldCircuit::new(&world, Config::default(), step).expect("empty circuit");
+        Document {
+            shared: SharedDocumentPart {
+                world,
+                title: Str::Static("test"),
+                path: None,
+                dirty: false,
+            },
+            extra: ServerDocumentPart::new(circuit).expect("document runtime"),
+        }
+    }
+
+    fn element_proto(doc: &TestDocument, key: &str) -> RegistryId<ElementDef> {
+        doc.shared
+            .world
+            .behavior_pack()
+            .element_def
+            .find(key)
+            .unwrap_or_else(|| panic!("`{key}` is in the builtin pack"))
+    }
+
+    fn line_proto(
+        doc: &TestDocument,
+        key: &str,
+    ) -> RegistryId<ccineud_common::registry::line::LineDef> {
+        doc.shared
+            .world
+            .behavior_pack()
+            .line_def
+            .find(key)
+            .unwrap_or_else(|| panic!("`{key}` is in the builtin pack"))
+    }
+
+    fn new_element(proto: RegistryId<ElementDef>) -> WorldUpdateRequest {
+        WorldUpdateRequest::NewElement {
+            proto,
+            transform: Transform::IDENTITY,
+            schematic: SchematicPlacement::IDENTITY,
+            name: None,
+            params: Vec::new(),
+        }
+    }
 
     #[test]
     fn workspace_errors_render_their_new_variants() {
@@ -791,5 +2392,310 @@ mod tests {
             WorkspaceError::Core("boom".into()).to_string(),
             "runtime failure: boom"
         );
+    }
+
+    #[test]
+    fn requests_create_elements_nets_and_lines_and_replay_them() {
+        let mut doc = document();
+        let bus = element_proto(&doc, "element.bus");
+        let line = line_proto(&doc, "line.overhead");
+
+        let created =
+            ServerDocumentPart::apply_requests(&mut doc, &[new_element(bus), new_element(bus)]);
+        assert!(created.partial.is_none());
+        assert_eq!(created.created.len(), 2);
+        assert_eq!(created.created[0].request_index, 0);
+        assert_eq!(created.created[1].request_index, 1);
+        let ObjRef::Element(first) = created.created[0].object else {
+            panic!("the first request creates an element");
+        };
+        let ObjRef::Element(second) = created.created[1].object else {
+            panic!("the second request creates an element");
+        };
+
+        let connected = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[WorldUpdateRequest::ConnectElement {
+                element1: first,
+                port1: 0,
+                element2: second,
+                port2: 0,
+            }],
+        );
+        assert!(connected.partial.is_none());
+        assert_eq!(connected.created.len(), 1);
+        assert!(matches!(connected.created[0].object, ObjRef::Net(_)));
+        assert_eq!(connected.created[0].request_index, 0);
+
+        let lined = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[WorldUpdateRequest::NewLine {
+                proto: line,
+                from_element: first,
+                from_port: 0,
+                to_element: second,
+                to_port: 0,
+                waypoints: Vec::new(),
+                params: Vec::new(),
+                name: None,
+                schematic: None,
+                group: None,
+            }],
+        );
+        assert!(lined.partial.is_none());
+        assert_eq!(lined.created.len(), 1);
+        assert!(matches!(lined.created[0].object, ObjRef::Line(_)));
+
+        doc.extra
+            .check_invariants(&doc.shared)
+            .expect("runtime matches the shared world");
+        assert_eq!(doc.shared.world.data.elements.iter().count(), 2);
+        assert_eq!(doc.shared.world.data.nets.iter().count(), 1);
+        assert_eq!(doc.shared.world.data.lines.iter().count(), 1);
+
+        let replay = ServerDocumentPart::replay(&doc);
+        let mut new_elements = 0;
+        let mut new_lines = 0;
+        let mut new_nets = 0;
+        let mut connects = 0;
+        for delta in &replay {
+            let DocumentDelta::World(update) = delta else {
+                panic!("replay only emits world updates");
+            };
+            match update {
+                ccineud_common::proto::element::WorldUpdate::NewElement { .. } => new_elements += 1,
+                ccineud_common::proto::element::WorldUpdate::NewLine { .. } => new_lines += 1,
+                ccineud_common::proto::element::WorldUpdate::NewNet { .. } => new_nets += 1,
+                ccineud_common::proto::element::WorldUpdate::Connect { .. } => connects += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(new_elements, 2);
+        assert_eq!(new_lines, 1);
+        assert_eq!(new_nets, 1);
+        assert_eq!(connects, 2);
+        assert!(replay.len() > 6);
+    }
+
+    #[test]
+    fn a_failed_request_keeps_the_applied_prefix() {
+        let mut doc = document();
+        let bus = element_proto(&doc, "element.bus");
+        let unknown = RegistryId::<ElementDef>::new(9_999);
+        let outcome =
+            ServerDocumentPart::apply_requests(&mut doc, &[new_element(bus), new_element(unknown)]);
+        assert_eq!(outcome.created.len(), 1);
+        assert_eq!(outcome.created[0].request_index, 0);
+        let partial = outcome.partial.expect("the second request fails");
+        assert_eq!(partial.request_index, 1);
+        assert_eq!(
+            partial.error,
+            WorkspaceError::World(WorldError::UnknownProto)
+        );
+        assert_eq!(doc.shared.world.data.elements.iter().count(), 1);
+    }
+
+    #[test]
+    fn a_request_cannot_reference_an_object_created_by_the_same_list() {
+        let mut doc = document();
+        let bus = element_proto(&doc, "element.bus");
+        let line = line_proto(&doc, "line.overhead");
+        let outcome = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[
+                new_element(bus),
+                new_element(bus),
+                WorldUpdateRequest::NewLine {
+                    proto: line,
+                    from_element: ObjId::new(0),
+                    from_port: 0,
+                    to_element: ObjId::new(1),
+                    to_port: 0,
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: None,
+                    schematic: None,
+                    group: None,
+                },
+            ],
+        );
+        assert_eq!(outcome.created.len(), 2);
+        let partial = outcome.partial.expect("the line request fails");
+        assert_eq!(partial.request_index, 2);
+        assert_eq!(partial.error, WorkspaceError::UnknownIdentity);
+        assert_eq!(doc.shared.world.data.lines.iter().count(), 0);
+    }
+
+    #[test]
+    fn simulation_commands_validate_phase_and_parameters() {
+        let mut doc = document();
+        let run = |doc: &mut TestDocument| {
+            ServerDocumentPart::apply_sim_command(&mut doc.extra, &mut doc.shared, SimCommand::Run)
+        };
+        run(&mut doc).expect("run while paused");
+        assert_eq!(doc.shared.world.data.sim.status, DocumentStatus::Running);
+        assert!(matches!(
+            doc.extra.pending_updates.last(),
+            Some(DocumentDelta::Sim(_))
+        ));
+        assert!(matches!(
+            run(&mut doc),
+            Err(WorkspaceError::BadParameter(_))
+        ));
+
+        let step = |doc: &mut TestDocument, seconds: f64| {
+            ServerDocumentPart::apply_sim_command(
+                &mut doc.extra,
+                &mut doc.shared,
+                SimCommand::Step { seconds },
+            )
+        };
+        assert!(matches!(
+            step(&mut doc, 0.5),
+            Err(WorkspaceError::BadParameter(_))
+        ));
+        ServerDocumentPart::apply_sim_command(&mut doc.extra, &mut doc.shared, SimCommand::Pause)
+            .expect("pause while running");
+        assert_eq!(doc.shared.world.data.sim.status, DocumentStatus::Paused);
+        for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                step(&mut doc, seconds),
+                Err(WorkspaceError::BadParameter(_))
+            ));
+        }
+        assert_eq!(doc.extra.pending_sim_time, 0.0);
+        step(&mut doc, 0.5).expect("step while paused");
+        assert!((doc.extra.pending_sim_time - 0.5).abs() < 1e-12);
+        ServerDocumentPart::apply_sim_command(
+            &mut doc.extra,
+            &mut doc.shared,
+            SimCommand::CancelStep,
+        )
+        .expect("cancel step");
+        assert_eq!(doc.extra.pending_sim_time, 0.0);
+
+        let start = |doc: &mut TestDocument, seconds: f64| {
+            ServerDocumentPart::apply_sim_command(
+                &mut doc.extra,
+                &mut doc.shared,
+                SimCommand::SetStartTime { seconds },
+            )
+        };
+        assert!(matches!(
+            start(&mut doc, 86_400.0),
+            Err(WorkspaceError::BadParameter(_))
+        ));
+        assert!(matches!(
+            start(&mut doc, -1.0),
+            Err(WorkspaceError::BadParameter(_))
+        ));
+        start(&mut doc, 0.0).expect("start of day");
+        assert_eq!(doc.shared.world.data.sim.start_time_of_day, 0.0);
+
+        doc.shared.world.data.sim.status = DocumentStatus::Faulted;
+        assert!(matches!(
+            run(&mut doc),
+            Err(WorkspaceError::BadParameter(_))
+        ));
+        assert!(matches!(
+            step(&mut doc, 1.0),
+            Err(WorkspaceError::BadParameter(_))
+        ));
+    }
+
+    #[test]
+    fn tick_produces_the_first_frame_runs_and_consumes_paused_steps() {
+        let mut doc = document();
+        let mut conn = ConnectionManager::new();
+        let info = TickInfo {
+            ticks: 1,
+            wall_dt_ms: 100.0,
+            target_tps: 10.0,
+        };
+        let doc_id = DocId::new(0);
+
+        assert!(doc.extra.frame_requested());
+        ServerDocumentPart::tick(doc_id, &mut doc, &info, &mut conn).expect("first tick");
+        assert!(!doc.extra.frame_requested());
+        assert_eq!(
+            doc.extra.last_frame.as_ref().expect("frame").time,
+            doc.shared.world.data.sim.time
+        );
+        assert_eq!(doc.shared.world.data.sim.time, 0.0);
+
+        ServerDocumentPart::apply_sim_command(&mut doc.extra, &mut doc.shared, SimCommand::Run)
+            .expect("run");
+        for _ in 0..10 {
+            ServerDocumentPart::tick(doc_id, &mut doc, &info, &mut conn).expect("running tick");
+        }
+        let time = doc.shared.world.data.sim.time;
+        assert!((time - 1.0).abs() < 1e-9, "simulation time is {time}");
+        assert!((doc.extra.last_frame.as_ref().expect("frame").time - time).abs() < 1e-12);
+
+        ServerDocumentPart::apply_sim_command(&mut doc.extra, &mut doc.shared, SimCommand::Pause)
+            .expect("pause");
+        let start = doc.shared.world.data.sim.time;
+        ServerDocumentPart::apply_sim_command(
+            &mut doc.extra,
+            &mut doc.shared,
+            SimCommand::Step { seconds: 0.5 },
+        )
+        .expect("step");
+        for _ in 0..5 {
+            ServerDocumentPart::tick(doc_id, &mut doc, &info, &mut conn).expect("paused tick");
+        }
+        let time = doc.shared.world.data.sim.time;
+        assert!(
+            (time - (start + 0.5)).abs() < 1e-9,
+            "simulation time is {time}"
+        );
+        assert_eq!(doc.extra.pending_sim_time, 0.0);
+        for _ in 0..3 {
+            ServerDocumentPart::tick(doc_id, &mut doc, &info, &mut conn).expect("idle tick");
+        }
+        assert_eq!(doc.shared.world.data.sim.time, time);
+    }
+
+    #[test]
+    fn assign_identities_covers_every_live_object() {
+        let mut doc = document();
+        let bus = element_proto(&doc, "element.bus");
+        let outcome = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[
+                new_element(bus),
+                new_element(bus),
+                WorldUpdateRequest::NewLineGroup { name: None },
+            ],
+        );
+        assert!(outcome.partial.is_none());
+        doc.extra.ids = DocumentIds::new();
+        ServerDocumentPart::assign_identities(&mut doc);
+
+        assert_eq!(
+            doc.extra.ids.nets.iter().count(),
+            doc.shared.world.data.nets.iter().count()
+        );
+        assert_eq!(
+            doc.extra.ids.elements.iter().count(),
+            doc.shared.world.data.elements.iter().count()
+        );
+        assert_eq!(
+            doc.extra.ids.lines.iter().count(),
+            doc.shared.world.data.lines.iter().count()
+        );
+        assert_eq!(
+            doc.extra.ids.line_groups.iter().count(),
+            doc.shared.world.data.line_groups.iter().count()
+        );
+        for (index, _) in doc.shared.world.data.elements.iter() {
+            assert!(doc.extra.ids.identity_element(Id::new(index)).is_some());
+        }
+        for (index, _) in doc.shared.world.data.line_groups.iter() {
+            assert!(doc.extra.ids.identity_line_group(Id::new(index)).is_some());
+        }
+        doc.extra
+            .check_invariants(&doc.shared)
+            .expect("fresh identities cover the live objects");
     }
 }
