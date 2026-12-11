@@ -61,7 +61,16 @@
 - `Save { path: None }`：用文档现有 `path`；没有则直接回 `Saved { ok: false }`，不接触宿主。
 - 编码在 workspace tick 内完成（写入该 tick 的快照字节），完成事件到达的 tick 才回 `Saved`。
 
-### D-4 阶段收尾
+### D-4 编辑请求列表的回复变体
+
+- 一次 `DocumentRequest` 列表**无论在第几项失败**（包括第 0 项、即完全没有已应用的前缀）都回
+  `CommandResult::PartiallyApplied`，`failed_request` 为失败项下标、`created` 为已应用前缀创建的对象，
+  失败原因按 D-1 给出 `code`/`message`。理由：`doc/integration-test.md` 的 tick 模型写明「failed edit
+  list → PartiallyApplied」，且 `CommandOutcome::partial` 就是为此设计。
+- `CommandResult::Rejected` 只用于命令级失败：未知/已关闭的 `DocId`、空请求列表、未知内容包/预设、
+  非法 `Settings::config`、非法仿真命令等。
+
+### D-5 阶段收尾
 
 - 阶段结束必须 `cargo check --workspace --tests` 通过，`cargo test -p ccineud-core` 保持全绿；
   涉及 `ccineud-common` 时 `cargo test -p ccineud-common` 也须全绿；涉及 `ccineud-main` 时
@@ -86,7 +95,7 @@
 | 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | done |
 | 12 | `main` 测试：`tests/smoke.rs` | done |
 | 13 | `main` 测试：`tests/terrain.rs` | done |
-| 14 | `main` 测试：`tests/edit.rs` | pending |
+| 14 | `main` 测试：`tests/edit.rs` | done |
 | 15 | `main` 测试：`tests/simulation.rs` | pending |
 | 16 | 收尾：全量测试、clippy 自查、文档同步 | pending |
 
@@ -1098,4 +1107,77 @@
 - **遗留**：
   - `tests/{edit,simulation}.rs` 的 25 个用例体仍是 `todo!()`，留待阶段 14–15。
   - `terrain.rs` 文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，
+    属全局文档同步，留到阶段 16。
+
+### 阶段 14：main 编辑集成测试
+
+- **范围**：`ccineud-main/tests/edit.rs` 的 14 个 `todo!()` 用例体（EDT-1 … EDT-14）。未改动用例
+  签名、名字、编号与 doc 注释，未改动 `tests/harness/{mod,host}.rs`、`smoke.rs`、`terrain.rs`、
+  `simulation.rs` 与两个 crate 的产品代码。新增项仅为文件内私有辅助：`sent_messages`（同
+  `smoke.rs`/`terrain.rs`：`FakeHost::sent_total` + `Splitter` + `ServerToClient::from_bytes`，保留
+  到达顺序）、`new_document`（封装 `Harness::new_document` 的 `builtin` + `preset.flat`）、
+  `create_bus` 与 `create_line`（各发一次创建请求、`idle_tick`、取回复并解出分配到的 `ObjId`）。
+- **覆盖**：
+  - EDT-1 自建 `NewDocument` 命令以观察 `NewDocument`：`applied.doc` 有值、`created` 为空；标题
+    `untitled 1`、`path = None`、`dirty = false`、`SimState` 为 `Paused`/`time = 0`。`CloseDocument`
+    `Applied` 且广播，随后再建文档得到不同 `DocId` 与标题 `untitled 2`。
+  - EDT-2 建母线 → `Applied` + 一个 `CreatedObject{request_index: 0, ObjRef::Element}`；仅一条
+    `NewElement` 回声，proto/transform/schematic/身份逐一相等；随后用该 `ObjId` 改名成功并得
+    `ElementName` 回声。
+  - EDT-3 建断路器后改名 → `ElementName`；`SetElementParam(0, Bool(false))` → `ElementParam`
+    回声（index/value 一致）；index 99 与 `Value::F64(1.0)` 各回 `partially_applied`、code 7、
+    `failed_request = 0`，且两批都无任何 `DocumentDelta`（含 `Meta`）。
+  - EDT-4 第一次被接受的编辑只排一条 `Meta{dirty: true}`，第二次编辑无 `Meta`；保存后
+    `Saved{ok, path}` + 恰好一条 `Meta{dirty: false, path = "x.ccineud"}`。
+  - EDT-5 `[合法改名, index 99 参数]` → `partially_applied{failed_request: 1}`、`created` 为空、
+    code 7；`ElementName` 仍被广播，且本批无 `ElementParam`。
+  - EDT-6 同一列表两个 `NewElement` → `partially_applied{failed_request: 2}`、code 8
+    （`UnknownIdentity`），`created` 为两个 `request_index` 0/1 的元素；下一轮用返回的 `ObjId`
+    接线成功并得 `ObjRef::Net`。
+  - EDT-7 两个不同母线端口接线 → `Applied`，本批恰好 `NewNet` + 两条 `Connect`（端口顺序与 net
+    一致）；同对端口再连 → `Applied` 且本批零 `WorldUpdate`（幂等）。
+  - EDT-8 `NewLine`（`schematic: None`，空 waypoints/params/name/group）→ `Applied` + 一个
+    `ObjRef::Line`；恰好一条 `NewLine` 回声，两端/端口/空字段一致、派生 `schematic.len() >= 2`，
+    无额外半成品更新。
+  - EDT-9 端口另接一条 net 后：挂着线路时 `RemoveElement` → `partially_applied` code 7、无更新；
+    `RemoveLine` → `Applied` + `LineRemoved`；再删元素 → `Applied`，回声含 `Disconnect{element,
+    port}` 与 `ElementRemoved`，且 `Disconnect` 先于 `ElementRemoved`（该 net 仍有第二个端子，
+    故无 `DeleteNet`）。
+  - EDT-10 从未分配的 `ObjId::new(9999)` 改名 → `partially_applied` code 8、无 `DocumentDelta`；
+    建元素后删除，再用原 `ObjId` 改名 → 同样 code 8、无 `DocumentDelta`。
+  - EDT-11 `NewLineGroup` → `NewLineGroup` 回声；`RenameLineGroup` → `LineGroupName`；
+    `SetLineGroup` → `LineGroupSet`；`RemoveLineGroup` → `LineGroupRemoved`，随后用线路 `ObjId`
+    改示意图成功并得 `LineSchematic`，证明删组不删线。
+  - EDT-12 两个 ready 会话：`CloseDocument` 被应用且双方都收到该文档的 `CloseDocument`（第二会话
+    先收到过其快照）；旧 `DocId` 的编辑命令与 `RequestFrame` 均 `rejected` code 1（`Vacant`）、无
+    `DocumentDelta`；再建文档得到不同 `DocId`。
+  - EDT-13 `save(Some("p.ccineud"))` 在 `complete_files` 后恰一条 `Saved{ok: true, path}`，`Meta`
+    带 path 且 `dirty = false`；`save(None)` 就地写成功（又恰一条 `Saved{ok: true}`）；新建但从未
+    保存的文档 `save(None)` → `Saved{ok: false}`、`path = None` 且不接触宿主。
+  - EDT-14 宿主 `NotFound`（code 7）、坏 magic（code 1）、`MAGIC` + `VERSION + 1`（code 2）各回
+    `OpenFailed{path}`；三次失败期间全程无 `NewDocument`，随后第一个成功文档的 `DocId` 仍是 0。
+- **发现并修复的产品问题**：无。编辑请求的规划/应用、非事务前缀、身份分配与失效、幂等接线、线
+  路/线路组、dirty 跃迁、保存回包与打开失败路径都与 doc 一致，未改动产品代码。
+- **偏离 doc/提示的地方**：
+  - 全局约定 D-4 已把编辑列表的任何失败定为 `PartiallyApplied`，EDT-3/5/9/10 均按
+    `partially_applied(..).code/failed_request` + 「无任何 `DocumentDelta`」断言。
+  - EDT-6 需要在同一列表里「引用刚创建的身份」：文档为空，main 会从 0 开始按序分配，故该轮用
+    `ObjId::new(0)`/`new(1)` 构造第三项；回复里的 `created` 证实实际分配正是这两个身份，第二轮再
+    用回复中的 `ObjId`。这是测试侧对「新文档身份从 0 起」的推导，不是产品假设。
+  - EDT-9 为了让「拆端子」可观察，额外把两个母线的另一对端口接到同一个 net；因第二个元素仍是
+    net 的端子，删除第一个元素只出现 `Disconnect`、没有 `DeleteNet`（doc 允许「as appropriate」）。
+  - EDT-13 用 `sent_messages` 统计与请求 id 匹配的 `Saved` 条数以断言「恰好一次」：`FakeHost`
+    只记录字节、不记录 `send` 调用次数（阶段 12 已记录该观察点限制）。
+  - EDT-14 额外断言三种失败的稳定 code（7/1/2）与「随后新文档 `DocId` 仍为 0」；doc 只要求
+    `OpenFailed` 与「不插入文档」。
+  - EDT-1 不用 `Harness::new_document`（会丢掉快照），自行 `deliver` 一次 `NewDocument` 命令。
+- **验证**：
+  - `cargo test -p ccineud-main --test edit`：14 passed、0 failed。
+  - `cargo test -p ccineud-main --test smoke`：11 passed、0 failed（无回归）。
+  - `cargo test -p ccineud-main --test terrain`：9 passed、0 failed（无回归）。
+  - `cargo test -p ccineud-main --lib`：42 passed、0 failed；`cargo fmt -p ccineud-main -- --check`
+    通过（本轮只格式化了 `tests/edit.rs`）。
+- **遗留**：
+  - `tests/simulation.rs` 的 10 个用例体仍是 `todo!()`，留待阶段 15。
+  - `edit.rs` 文件头与 `doc/integration-test.md` 的「状态」小节仍描述「用例体为 `todo!()`」，
     属全局文档同步，留到阶段 16。

@@ -8,6 +8,105 @@
 
 mod harness;
 
+use ccineud_common::expression::Value;
+use ccineud_common::math::Vec2;
+use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
+use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
+use ccineud_common::proto::s2c::ServerToClient;
+use ccineud_common::proto::{ObjId, ObjRef};
+use ccineud_common::world::{DocId, DocumentStatus, Element, Line};
+use ccineud_main::content::BuiltinProvider;
+use ccineud_main::document::storage::{MAGIC, VERSION};
+use ccineud_util::io::Decode;
+use ccineud_util::packet::Splitter;
+use ccineud_util::str::Str;
+
+use harness::{Client, Harness, ELEMENT_BREAKER, ELEMENT_BUS, LINE_OVERHEAD, PACK, PRESET_FLAT};
+
+/// Decodes every frame one connection has ever received, in arrival order.
+///
+/// [`Inbox`](harness::Inbox) already decoded the same bytes, but its per-variant
+/// queries hide the order, which the order and count assertions of this suite
+/// need.
+fn sent_messages(h: &Harness<'_>, client: Client) -> Vec<ServerToClient> {
+    let mut splitter = Splitter::new();
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    splitter
+        .on_data(h.host().sent_total(client.connection), |packet| {
+            packets.push(packet.to_vec());
+        })
+        .expect("the server splits its own frames");
+    packets
+        .iter()
+        .map(|packet| ServerToClient::from_bytes(packet).expect("every server frame decodes"))
+        .collect()
+}
+
+/// Creates one flat-preset document through the ordering harness helper.
+fn new_document(h: &mut Harness<'_>, client: Client) -> DocId {
+    h.new_document(client, PACK, Some(PRESET_FLAT))
+}
+
+/// Creates one bus and returns its allocated identity.
+fn create_bus(h: &mut Harness<'_>, client: Client, doc: DocId, index: u32) -> ObjId<Element> {
+    let (transform, schematic) = h.placement(index);
+    let proto = h.element(ELEMENT_BUS);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::NewElement {
+            proto,
+            transform,
+            schematic,
+            name: None,
+            params: Vec::new(),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the bus is created");
+    assert_eq!(applied.created.len(), 1, "one request creates one object");
+    match applied.created[0].object {
+        ObjRef::Element(element) => element,
+        other => panic!("expected an element, got {other:?}"),
+    }
+}
+
+/// Creates one overhead line between two element ports and returns its identity.
+fn create_line(
+    h: &mut Harness<'_>,
+    client: Client,
+    doc: DocId,
+    from: ObjId<Element>,
+    to: ObjId<Element>,
+) -> ObjId<Line> {
+    let proto = h.line(LINE_OVERHEAD);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::NewLine {
+            proto,
+            from_element: from,
+            from_port: 0,
+            to_element: to,
+            to_port: 0,
+            waypoints: Vec::new(),
+            params: Vec::new(),
+            name: None,
+            schematic: None,
+            group: None,
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the line is created");
+    assert_eq!(applied.created.len(), 1, "one request creates one object");
+    match applied.created[0].object {
+        ObjRef::Line(line) => line,
+        other => panic!("expected a line, got {other:?}"),
+    }
+}
+
 /// EDT-1: creating a document allocates its identity and initial metadata.
 ///
 /// `NewDocument` from `builtin` is applied and reports the new `DocId`; the
@@ -16,7 +115,89 @@ mod harness;
 /// yields a different identity, because `DocId`s are never reused.
 #[test]
 fn new_document_allocates_an_identity_and_initial_metadata() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let request = h.request_id();
+    h.deliver(
+        client,
+        ClientToServer::Command {
+            request,
+            command: WorkspaceCommand::NewDocument {
+                name: None,
+                pack: PACK.into(),
+                preset: Some(PRESET_FLAT.into()),
+            },
+        },
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox
+        .applied(request)
+        .expect("`preset.flat` creates the document");
+    assert!(
+        applied.created.is_empty(),
+        "creating a document creates no object"
+    );
+    let doc = applied
+        .doc
+        .expect("`NewDocument` reports the created document");
+    let view = inbox
+        .new_document(doc)
+        .expect("the new document is introduced");
+
+    assert_eq!(view.doc, doc);
+    assert_eq!(
+        view.title, "untitled 1",
+        "the title is derived from the counter"
+    );
+    assert_eq!(view.path, None, "a new document has no path");
+    assert!(!view.dirty, "a new document has no unsaved edits");
+    assert_eq!(
+        view.sim.status,
+        DocumentStatus::Paused,
+        "a new document starts paused"
+    );
+    assert_eq!(view.sim.time, 0.0, "a new document starts at time zero");
+
+    let close = h.close_document(client, doc);
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(
+        inbox.applied(close).is_some(),
+        "closing an open document is applied"
+    );
+    assert!(inbox.closed(doc), "the close is broadcast");
+
+    let request = h.request_id();
+    h.deliver(
+        client,
+        ClientToServer::Command {
+            request,
+            command: WorkspaceCommand::NewDocument {
+                name: None,
+                pack: PACK.into(),
+                preset: Some(PRESET_FLAT.into()),
+            },
+        },
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let second = inbox
+        .applied(request)
+        .expect("the second document is created")
+        .doc
+        .expect("`NewDocument` reports the second document");
+    assert_ne!(second, doc, "`DocId`s are never reused");
+    assert_eq!(
+        inbox
+            .new_document(second)
+            .expect("the second document is introduced")
+            .title,
+        "untitled 2",
+        "the title counter advanced with the identity"
+    );
 }
 
 /// EDT-2: a created element is echoed with its allocated identity.
@@ -27,7 +208,79 @@ fn new_document_allocates_an_identity_and_initial_metadata() {
 /// placement. The identity is usable in the next request.
 #[test]
 fn an_element_is_created_and_echoed_with_its_identity() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+
+    let (transform, schematic) = h.placement(0);
+    let proto = h.element(ELEMENT_BUS);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::NewElement {
+            proto,
+            transform,
+            schematic,
+            name: None,
+            params: Vec::new(),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the bus is created");
+    assert_eq!(applied.doc, Some(doc));
+    assert_eq!(applied.created.len(), 1, "the reply names the new object");
+    let created = applied.created[0];
+    assert_eq!(created.request_index, 0, "the object belongs to request 0");
+    let ObjRef::Element(element) = created.object else {
+        panic!("expected an element, got {:?}", created.object);
+    };
+
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "only the creation is echoed");
+    match updates[0] {
+        WorldUpdate::NewElement {
+            proto: echoed_proto,
+            transform: echoed_transform,
+            schematic: echoed_schematic,
+            element: echoed_element,
+        } => {
+            assert_eq!(*echoed_proto, proto);
+            assert_eq!(*echoed_transform, transform);
+            assert_eq!(*echoed_schematic, schematic);
+            assert_eq!(*echoed_element, element, "the echo names the allocated id");
+        }
+        other => panic!("expected a `NewElement` echo, got {other:?}"),
+    }
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RenameElement {
+            element,
+            name: Str::Static("main bus"),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(
+        inbox.applied(request).is_some(),
+        "the allocated identity is usable in the next request"
+    );
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "the rename is echoed once");
+    match updates[0] {
+        WorldUpdate::ElementName {
+            element: renamed,
+            name,
+        } => {
+            assert_eq!(*renamed, element);
+            assert_eq!(name.as_str(), "main bus");
+        }
+        other => panic!("expected an `ElementName` echo, got {other:?}"),
+    }
 }
 
 /// EDT-3: names and parameters are edited and validated.
@@ -38,7 +291,121 @@ fn an_element_is_created_and_echoed_with_its_identity() {
 /// or a dirty transition.
 #[test]
 fn element_parameters_and_names_are_edited() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+
+    let (transform, schematic) = h.placement(0);
+    let proto = h.element(ELEMENT_BREAKER);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::NewElement {
+            proto,
+            transform,
+            schematic,
+            name: None,
+            params: Vec::new(),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the breaker is created");
+    let ObjRef::Element(breaker) = applied.created[0].object else {
+        panic!("expected an element");
+    };
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RenameElement {
+            element: breaker,
+            name: Str::Static("tie"),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(inbox.applied(request).is_some(), "the rename is applied");
+    let echoed: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(echoed.len(), 1, "the rename is echoed once");
+    match echoed[0] {
+        WorldUpdate::ElementName { element, name } => {
+            assert_eq!(*element, breaker);
+            assert_eq!(name.as_str(), "tie");
+        }
+        other => panic!("expected an `ElementName` echo, got {other:?}"),
+    }
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::SetElementParam {
+            element: breaker,
+            index: 0,
+            value: Value::Bool(false),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(inbox.applied(request).is_some(), "the parameter is applied");
+    let echoed: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(echoed.len(), 1, "the parameter edit is echoed once");
+    match echoed[0] {
+        WorldUpdate::ElementParam {
+            element,
+            index,
+            value,
+        } => {
+            assert_eq!(*element, breaker);
+            assert_eq!(*index, 0);
+            assert_eq!(*value, Value::Bool(false));
+        }
+        other => panic!("expected an `ElementParam` echo, got {other:?}"),
+    }
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::SetElementParam {
+            element: breaker,
+            index: 99,
+            value: Value::Bool(true),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let rejected = inbox
+        .partially_applied(request)
+        .expect("an out-of-range parameter index fails the list");
+    assert_eq!(rejected.failed_request, 0, "the only request failed");
+    assert_eq!(rejected.code, 7, "`World(_)` is code 7");
+    assert!(
+        inbox.deltas(doc).next().is_none(),
+        "a failed parameter edit produces no document update at all"
+    );
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::SetElementParam {
+            element: breaker,
+            index: 0,
+            value: Value::F64(1.0),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let rejected = inbox
+        .partially_applied(request)
+        .expect("a wrongly typed parameter value fails the list");
+    assert_eq!(rejected.failed_request, 0, "the only request failed");
+    assert_eq!(rejected.code, 7, "`World(_)` is code 7");
+    assert!(
+        inbox.deltas(doc).next().is_none(),
+        "a failed parameter edit produces no document update at all"
+    );
 }
 
 /// EDT-4: the first accepted edit marks the document dirty once.
@@ -48,7 +415,80 @@ fn element_parameters_and_names_are_edited() {
 /// single `Meta { dirty: false, path }`.
 #[test]
 fn the_first_edit_marks_the_document_dirty_once() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+
+    let (transform, schematic) = h.placement(0);
+    let proto = h.element(ELEMENT_BUS);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::NewElement {
+            proto,
+            transform,
+            schematic,
+            name: None,
+            params: Vec::new(),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the bus is created");
+    let ObjRef::Element(element) = applied.created[0].object else {
+        panic!("expected an element");
+    };
+    let metas: Vec<_> = inbox.metas(doc).collect();
+    assert_eq!(
+        metas.len(),
+        1,
+        "the first accepted edit queues exactly one `Meta`"
+    );
+    assert!(metas[0].dirty, "the first edit marks the document dirty");
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RenameElement {
+            element,
+            name: Str::Static("bus"),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(inbox.applied(request).is_some(), "the rename is applied");
+    assert_eq!(
+        inbox.metas(doc).count(),
+        0,
+        "a later accepted edit does not repeat the dirty transition"
+    );
+
+    let save = h.save(client, doc, Some("x.ccineud"));
+    h.idle_tick();
+    assert_eq!(
+        h.host().pending_writes.len(),
+        1,
+        "the save is queued for the host"
+    );
+    h.complete_files();
+    let inbox = h.take(client);
+    let outcome = inbox.saved(save).expect("the save is answered");
+    assert!(outcome.ok, "the document is written");
+    assert_eq!(outcome.path.as_deref(), Some("x.ccineud"));
+    let metas: Vec<_> = inbox.metas(doc).collect();
+    assert_eq!(
+        metas.len(),
+        1,
+        "clearing the flag queues exactly one `Meta`"
+    );
+    assert!(!metas[0].dirty, "the save clears the dirty flag");
+    assert_eq!(
+        metas[0].path,
+        Some("x.ccineud"),
+        "the save records the path"
+    );
 }
 
 /// EDT-5: a request list stops at its first failure.
@@ -59,7 +499,61 @@ fn the_first_edit_marks_the_document_dirty_once() {
 /// later request of the list is attempted.
 #[test]
 fn a_request_list_stops_at_its_first_failure() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+    let element = create_bus(&mut h, client, doc, 0);
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![
+            WorldUpdateRequest::RenameElement {
+                element,
+                name: Str::Static("renamed"),
+            },
+            WorldUpdateRequest::SetElementParam {
+                element,
+                index: 99,
+                value: Value::Bool(true),
+            },
+        ],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let partial = inbox
+        .partially_applied(request)
+        .expect("the second request fails the list");
+    assert_eq!(
+        partial.failed_request, 1,
+        "the second request stopped the list"
+    );
+    assert_eq!(partial.doc, Some(doc));
+    assert_eq!(partial.code, 7, "`World(_)` is code 7");
+    assert!(
+        partial.created.is_empty(),
+        "the applied prefix created no objects"
+    );
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "the applied prefix is broadcast");
+    match updates[0] {
+        WorldUpdate::ElementName {
+            element: renamed,
+            name,
+        } => {
+            assert_eq!(*renamed, element);
+            assert_eq!(name.as_str(), "renamed");
+        }
+        other => panic!("expected an `ElementName` echo, got {other:?}"),
+    }
+    assert!(
+        !updates
+            .iter()
+            .any(|update| matches!(update, WorldUpdate::ElementParam { .. })),
+        "the failing request is not applied"
+    );
 }
 
 /// EDT-6: a request cannot refer to an object created by the same list.
@@ -71,7 +565,97 @@ fn a_request_list_stops_at_its_first_failure() {
 /// `WorldUpdateRequest`.
 #[test]
 fn a_request_list_cannot_refer_to_objects_it_creates() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+
+    let (first_transform, first_schematic) = h.placement(0);
+    let (second_transform, second_schematic) = h.placement(1);
+    let proto = h.element(ELEMENT_BUS);
+    // The document is empty, so main hands out the first two identities. The
+    // client knows them but has not received them yet, so referring to them from
+    // the same list must fail.
+    let guessed_first = ObjId::<Element>::new(0);
+    let guessed_second = ObjId::<Element>::new(1);
+    let request = h.edit(
+        client,
+        doc,
+        vec![
+            WorldUpdateRequest::NewElement {
+                proto,
+                transform: first_transform,
+                schematic: first_schematic,
+                name: None,
+                params: Vec::new(),
+            },
+            WorldUpdateRequest::NewElement {
+                proto,
+                transform: second_transform,
+                schematic: second_schematic,
+                name: None,
+                params: Vec::new(),
+            },
+            WorldUpdateRequest::ConnectElement {
+                element1: guessed_first,
+                port1: 0,
+                element2: guessed_second,
+                port2: 0,
+            },
+        ],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let partial = inbox
+        .partially_applied(request)
+        .expect("the connecting request fails the list");
+    assert_eq!(
+        partial.failed_request, 2,
+        "the third request stopped the list"
+    );
+    assert_eq!(
+        partial.code, 8,
+        "an identity created by the same list does not resolve"
+    );
+    assert_eq!(
+        partial.created.len(),
+        2,
+        "the applied prefix created two objects"
+    );
+    assert_eq!(partial.created[0].request_index, 0);
+    assert_eq!(partial.created[1].request_index, 1);
+    let ObjRef::Element(first) = partial.created[0].object else {
+        panic!("the first request creates an element");
+    };
+    let ObjRef::Element(second) = partial.created[1].object else {
+        panic!("the second request creates an element");
+    };
+    assert_eq!(first, guessed_first);
+    assert_eq!(second, guessed_second);
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::ConnectElement {
+            element1: first,
+            port1: 0,
+            element2: second,
+            port2: 0,
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox
+        .applied(request)
+        .expect("the second round trip connects the elements");
+    assert_eq!(
+        applied.created.len(),
+        1,
+        "connecting creates the shared net"
+    );
+    assert_eq!(applied.created[0].request_index, 0);
+    assert!(matches!(applied.created[0].object, ObjRef::Net(_)));
 }
 
 /// EDT-7: connecting two ports creates one shared net.
@@ -82,7 +666,82 @@ fn a_request_list_cannot_refer_to_objects_it_creates() {
 /// appears and neither port changes net.
 #[test]
 fn connecting_two_ports_creates_a_shared_net() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+    let first = create_bus(&mut h, client, doc, 0);
+    let second = create_bus(&mut h, client, doc, 1);
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::ConnectElement {
+            element1: first,
+            port1: 0,
+            element2: second,
+            port2: 0,
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the connection is applied");
+    assert_eq!(applied.created.len(), 1, "the net identity is reported");
+    let ObjRef::Net(net) = applied.created[0].object else {
+        panic!("expected a net, got {:?}", applied.created[0].object);
+    };
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(
+        updates.len(),
+        3,
+        "the primitive sequence is `NewNet` plus two `Connect`s"
+    );
+    assert!(
+        matches!(updates[0], WorldUpdate::NewNet { net: created } if *created == net),
+        "the net is created first"
+    );
+    let mut ports = Vec::new();
+    for update in &updates[1..] {
+        match update {
+            WorldUpdate::Connect {
+                element,
+                port,
+                net: target,
+            } => {
+                assert_eq!(*target, net, "both ports join the same net");
+                ports.push((*element, *port));
+            }
+            other => panic!("expected a `Connect` echo, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        ports,
+        vec![(first, 0), (second, 0)],
+        "the echo names the two connected ports"
+    );
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::ConnectElement {
+            element1: first,
+            port1: 0,
+            element2: second,
+            port2: 0,
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(
+        inbox.applied(request).is_some(),
+        "reconnecting the same ports is accepted"
+    );
+    assert_eq!(
+        inbox.world_updates(doc).count(),
+        0,
+        "an idempotent connection changes no port and creates no net"
+    );
 }
 
 /// EDT-8: a line is created complete between two element ports.
@@ -93,7 +752,78 @@ fn connecting_two_ports_creates_a_shared_net() {
 /// fields. There is no floating-line state and no partial line update.
 #[test]
 fn a_line_is_created_complete_between_two_elements() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+    let from = create_bus(&mut h, client, doc, 0);
+    let to = create_bus(&mut h, client, doc, 1);
+
+    let proto = h.line(LINE_OVERHEAD);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::NewLine {
+            proto,
+            from_element: from,
+            from_port: 0,
+            to_element: to,
+            to_port: 0,
+            waypoints: Vec::new(),
+            params: Vec::new(),
+            name: None,
+            schematic: None,
+            group: None,
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the line is created");
+    assert_eq!(applied.doc, Some(doc));
+    assert_eq!(applied.created.len(), 1, "the reply names the new line");
+    assert_eq!(applied.created[0].request_index, 0);
+    let ObjRef::Line(line) = applied.created[0].object else {
+        panic!("expected a line, got {:?}", applied.created[0].object);
+    };
+
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(
+        updates.len(),
+        1,
+        "the line is echoed as one complete update"
+    );
+    match updates[0] {
+        WorldUpdate::NewLine {
+            proto: echoed_proto,
+            from_element,
+            from_port,
+            to_element,
+            to_port,
+            waypoints,
+            params,
+            name,
+            schematic,
+            group,
+            line: echoed_line,
+        } => {
+            assert_eq!(*echoed_proto, proto);
+            assert_eq!(*from_element, from);
+            assert_eq!(*from_port, 0);
+            assert_eq!(*to_element, to);
+            assert_eq!(*to_port, 0);
+            assert!(waypoints.is_empty(), "the request asked for no waypoints");
+            assert!(params.is_empty(), "the definition has no parameters");
+            assert!(name.as_str().is_empty(), "an unnamed line carries no name");
+            assert_eq!(*group, None, "the line belongs to no group");
+            assert_eq!(*echoed_line, line);
+            assert!(
+                schematic.len() >= 2,
+                "the derived route has at least two points"
+            );
+        }
+        other => panic!("expected a `NewLine` echo, got {other:?}"),
+    }
 }
 
 /// EDT-9: an element in use cannot be removed, and removal detaches terminals.
@@ -104,7 +834,91 @@ fn a_line_is_created_complete_between_two_elements() {
 /// nets that became empty), so no replica keeps a terminal on a removed element.
 #[test]
 fn an_element_in_use_cannot_be_removed() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+    let first = create_bus(&mut h, client, doc, 0);
+    let second = create_bus(&mut h, client, doc, 1);
+    let line = create_line(&mut h, client, doc, first, second);
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::ConnectElement {
+            element1: first,
+            port1: 1,
+            element2: second,
+            port2: 1,
+        }],
+    );
+    h.idle_tick();
+    assert!(
+        h.take(client).applied(request).is_some(),
+        "the other port pair is connected to a net"
+    );
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RemoveElement { element: first }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let rejected = inbox
+        .partially_applied(request)
+        .expect("an element hosting a line endpoint is rejected");
+    assert_eq!(rejected.failed_request, 0);
+    assert_eq!(rejected.code, 7, "`World(_)` is code 7");
+    assert!(
+        inbox.deltas(doc).next().is_none(),
+        "a rejected removal produces no document update at all"
+    );
+
+    let request = h.edit(client, doc, vec![WorldUpdateRequest::RemoveLine { line }]);
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(inbox.applied(request).is_some(), "the line is removed");
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "the line removal is echoed once");
+    assert!(matches!(updates[0], WorldUpdate::LineRemoved { line: removed } if *removed == line));
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RemoveElement { element: first }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(
+        inbox.applied(request).is_some(),
+        "the element can be removed once the line is gone"
+    );
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert!(
+        updates.iter().any(
+            |update| matches!(update, WorldUpdate::ElementRemoved { element } if *element == first)
+        ),
+        "the removal is echoed"
+    );
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, WorldUpdate::Disconnect { element, port } if *element == first && *port == 1)),
+        "the terminal is detached from its net first"
+    );
+    assert!(
+        updates
+            .iter()
+            .position(|update| matches!(update, WorldUpdate::ElementRemoved { .. }))
+            .expect("the removal is echoed")
+            > updates
+                .iter()
+                .position(|update| matches!(update, WorldUpdate::Disconnect { .. }))
+                .expect("the disconnect is echoed"),
+        "the element is removed after its terminals are detached"
+    );
 }
 
 /// EDT-10: unknown or retired identities are rejected.
@@ -114,7 +928,63 @@ fn an_element_in_use_cannot_be_removed() {
 /// update. A recycled local slot is never edited by a stale identity.
 #[test]
 fn unknown_and_stale_identities_are_rejected() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RenameElement {
+            element: ObjId::new(9_999),
+            name: Str::Static("ghost"),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let rejected = inbox
+        .partially_applied(request)
+        .expect("an identity that was never handed out is rejected");
+    assert_eq!(rejected.failed_request, 0);
+    assert_eq!(rejected.code, 8, "`UnknownIdentity` is code 8");
+    assert!(
+        inbox.deltas(doc).next().is_none(),
+        "the rejected rename produces no document update at all"
+    );
+
+    let element = create_bus(&mut h, client, doc, 0);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RemoveElement { element }],
+    );
+    h.idle_tick();
+    assert!(
+        h.take(client).applied(request).is_some(),
+        "the element is removed"
+    );
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RenameElement {
+            element,
+            name: Str::Static("stale"),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let rejected = inbox
+        .partially_applied(request)
+        .expect("a retired identity is rejected");
+    assert_eq!(rejected.failed_request, 0);
+    assert_eq!(rejected.code, 8, "`UnknownIdentity` is code 8");
+    assert!(
+        inbox.deltas(doc).next().is_none(),
+        "the stale rename produces no document update at all"
+    );
 }
 
 /// EDT-11: line groups group and ungroup lines without deleting them.
@@ -125,7 +995,135 @@ fn unknown_and_stale_identities_are_rejected() {
 /// group cleared.
 #[test]
 fn line_groups_group_and_ungroup_lines() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+    let first = create_bus(&mut h, client, doc, 0);
+    let second = create_bus(&mut h, client, doc, 1);
+    let line = create_line(&mut h, client, doc, first, second);
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::NewLineGroup {
+            name: Some(Str::Static("corridor")),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    let applied = inbox.applied(request).expect("the group is created");
+    assert_eq!(applied.created.len(), 1);
+    let ObjRef::LineGroup(group) = applied.created[0].object else {
+        panic!("expected a line group, got {:?}", applied.created[0].object);
+    };
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "the group creation is echoed once");
+    match updates[0] {
+        WorldUpdate::NewLineGroup {
+            group: created,
+            name,
+        } => {
+            assert_eq!(*created, group);
+            assert_eq!(name.as_str(), "corridor");
+        }
+        other => panic!("expected a `NewLineGroup` echo, got {other:?}"),
+    }
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RenameLineGroup {
+            group,
+            name: Str::Static("corridor 2"),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(inbox.applied(request).is_some(), "the group is renamed");
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "the rename is echoed once");
+    match updates[0] {
+        WorldUpdate::LineGroupName {
+            group: renamed,
+            name,
+        } => {
+            assert_eq!(*renamed, group);
+            assert_eq!(name.as_str(), "corridor 2");
+        }
+        other => panic!("expected a `LineGroupName` echo, got {other:?}"),
+    }
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::SetLineGroup {
+            line,
+            group: Some(group),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(inbox.applied(request).is_some(), "the line joins the group");
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "the assignment is echoed once");
+    match updates[0] {
+        WorldUpdate::LineGroupSet {
+            line: target,
+            group: assigned,
+        } => {
+            assert_eq!(*target, line);
+            assert_eq!(*assigned, Some(group));
+        }
+        other => panic!("expected a `LineGroupSet` echo, got {other:?}"),
+    }
+
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RemoveLineGroup { group }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(inbox.applied(request).is_some(), "the group is removed");
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(updates.len(), 1, "the removal is echoed once");
+    assert!(
+        matches!(updates[0], WorldUpdate::LineGroupRemoved { group: removed } if *removed == group)
+    );
+
+    let bends = vec![Vec2::new(0.0, 0.0), Vec2::new(8.0, 0.0)];
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::SetLineSchematic {
+            line,
+            bends: Some(bends.clone()),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(client);
+    assert!(
+        inbox.applied(request).is_some(),
+        "removing the group leaves its lines in place"
+    );
+    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert_eq!(
+        updates.len(),
+        1,
+        "the edit of the surviving line is echoed once"
+    );
+    match updates[0] {
+        WorldUpdate::LineSchematic {
+            line: target,
+            bends: echoed,
+        } => {
+            assert_eq!(*target, line);
+            assert_eq!(*echoed, bends);
+        }
+        other => panic!("expected a `LineSchematic` echo, got {other:?}"),
+    }
 }
 
 /// EDT-12: closing a document is broadcast and retires its identity.
@@ -135,7 +1133,58 @@ fn line_groups_group_and_ungroup_lines() {
 /// newly created document receives a fresh identity.
 #[test]
 fn closing_a_document_broadcasts_close_and_retires_its_identity() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let first = h.connect_ready();
+    let second = h.connect_ready();
+    let doc = new_document(&mut h, first);
+
+    let close = h.close_document(first, doc);
+    h.idle_tick();
+    let inbox = h.take(first);
+    assert!(inbox.applied(close).is_some(), "the close is applied");
+    assert!(inbox.closed(doc), "the requesting session sees the close");
+    let inbox = h.take(second);
+    assert!(
+        inbox.new_document(doc).is_some(),
+        "the second session was introduced to the document"
+    );
+    assert!(
+        inbox.closed(doc),
+        "every ready session receives the close broadcast"
+    );
+
+    let request = h.edit(
+        first,
+        doc,
+        vec![WorldUpdateRequest::RenameElement {
+            element: ObjId::new(0),
+            name: Str::Static("gone"),
+        }],
+    );
+    h.idle_tick();
+    let inbox = h.take(first);
+    let rejected = inbox
+        .rejected(request)
+        .expect("a command addressing the closed document is rejected");
+    assert_eq!(rejected.doc, Some(doc));
+    assert_eq!(rejected.code, 1, "`Vacant` is code 1");
+    assert!(
+        inbox.deltas(doc).next().is_none(),
+        "the rejected command changes nothing"
+    );
+
+    let request = h.request_frame(first, doc);
+    h.idle_tick();
+    let inbox = h.take(first);
+    let rejected = inbox
+        .rejected(request)
+        .expect("another command addressing the closed document is rejected");
+    assert_eq!(rejected.code, 1, "`Vacant` is code 1");
+
+    let fresh = new_document(&mut h, first);
+    assert_ne!(fresh, doc, "a new document receives a fresh identity");
 }
 
 /// EDT-13: saving is answered once and the bytes round trip.
@@ -147,7 +1196,85 @@ fn closing_a_document_broadcasts_close_and_retires_its_identity() {
 /// `Saved { ok: false }` instead of inventing a path.
 #[test]
 fn a_save_is_answered_once_and_the_bytes_round_trip() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+
+    // One accepted edit, so the document has something to write.
+    let element = create_bus(&mut h, client, doc, 0);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::RenameElement {
+            element,
+            name: Str::Static("saved bus"),
+        }],
+    );
+    h.idle_tick();
+    assert!(h.take(client).applied(request).is_some());
+
+    let save = h.save(client, doc, Some("p.ccineud"));
+    h.idle_tick();
+    assert_eq!(
+        h.host().pending_writes.len(),
+        1,
+        "the save is queued for the host"
+    );
+    h.complete_files();
+    let inbox = h.take(client);
+    let outcome = inbox.saved(save).expect("the save is answered");
+    assert!(outcome.ok, "the document is written");
+    assert_eq!(outcome.path.as_deref(), Some("p.ccineud"));
+    let answered = sent_messages(&h, client)
+        .iter()
+        .filter(
+            |message| matches!(message, ServerToClient::Saved { request, .. } if *request == save),
+        )
+        .count();
+    assert_eq!(answered, 1, "the save is answered exactly once");
+    let metas: Vec<_> = inbox.metas(doc).collect();
+    assert_eq!(metas.len(), 1, "the save queues exactly one `Meta`");
+    assert_eq!(metas[0].path, Some("p.ccineud"));
+    assert!(!metas[0].dirty, "the save clears the dirty flag");
+
+    let in_place = h.save(client, doc, None);
+    h.idle_tick();
+    assert_eq!(
+        h.host().pending_writes.len(),
+        1,
+        "saving in place reuses the recorded path"
+    );
+    h.complete_files();
+    let inbox = h.take(client);
+    let outcome = inbox
+        .saved(in_place)
+        .expect("the in-place save is answered");
+    assert!(outcome.ok, "the document is written again");
+    assert_eq!(outcome.path.as_deref(), Some("p.ccineud"));
+    let answered = sent_messages(&h, client)
+        .iter()
+        .filter(|message| matches!(message, ServerToClient::Saved { request, .. } if *request == in_place))
+        .count();
+    assert_eq!(answered, 1, "the in-place save is answered exactly once");
+
+    let unsaved = new_document(&mut h, client);
+    let save = h.save(client, unsaved, None);
+    h.idle_tick();
+    let inbox = h.take(client);
+    let outcome = inbox
+        .saved(save)
+        .expect("a save in place without a path is answered");
+    assert!(
+        !outcome.ok,
+        "a document that was never written cannot be saved in place"
+    );
+    assert_eq!(outcome.path, None, "no path is invented");
+    assert!(
+        h.host().pending_writes.is_empty(),
+        "the failed in-place save touches no file"
+    );
 }
 
 /// EDT-14: a missing or corrupt file fails the open without inserting anything.
@@ -158,5 +1285,64 @@ fn a_save_is_answered_once_and_the_bytes_round_trip() {
 /// unaffected.
 #[test]
 fn a_corrupt_or_missing_file_fails_the_open() {
-    todo!()
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+
+    let missing = h.open(client, "missing.ccineud");
+    h.idle_tick();
+    assert_eq!(
+        h.host().pending_reads.len(),
+        1,
+        "the open is queued for the host"
+    );
+    h.complete_files();
+    let inbox = h.take(client);
+    let failure = inbox
+        .open_failed(missing)
+        .expect("a missing file fails the open");
+    assert_eq!(failure.path, "missing.ccineud");
+    assert_eq!(failure.code, 7, "a host `NotFound` is code 7");
+
+    h.host_mut()
+        .insert_file("bad.ccineud", b"this is not a document");
+    let bad_magic = h.open(client, "bad.ccineud");
+    h.idle_tick();
+    h.complete_files();
+    let inbox = h.take(client);
+    let failure = inbox
+        .open_failed(bad_magic)
+        .expect("a file with a bad magic fails the open");
+    assert_eq!(failure.path, "bad.ccineud");
+    assert_eq!(failure.code, 1, "a malformed file is code 1");
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&(VERSION + 1).to_le_bytes());
+    h.host_mut().insert_file("version.ccineud", &bytes);
+    let version = h.open(client, "version.ccineud");
+    h.idle_tick();
+    h.complete_files();
+    let inbox = h.take(client);
+    let failure = inbox
+        .open_failed(version)
+        .expect("a file with an unsupported version fails the open");
+    assert_eq!(failure.path, "version.ccineud");
+    assert_eq!(failure.code, 2, "a version mismatch is code 2");
+
+    let messages = sent_messages(&h, client);
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, ServerToClient::NewDocument { .. })),
+        "no failed open inserts a document"
+    );
+
+    let doc = new_document(&mut h, client);
+    assert_eq!(
+        doc,
+        DocId::new(0),
+        "no document identity was occupied by a failed open"
+    );
 }
