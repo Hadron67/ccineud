@@ -28,6 +28,7 @@
 //! a bug in the content source, not a valid variation.
 
 use std::cmp::Ordering;
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -41,14 +42,19 @@ pub mod symbol;
 pub mod tag;
 pub mod tile;
 
-use ccineud_util::io::{Decode, Encode};
+use ccineud_util::io::{Decode, Encode, Error as CodecError};
 use ccineud_util::str::Str;
-use element::{ElementDef, ElementMeta};
+use element::{
+    ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, PortDef,
+    VscArgs,
+};
 use line::LineDef;
 use model::Model3DDef;
 use symbol::OneLineSymbolDef;
-use tag::TagDef;
-use tile::{MapPreset, TileRegistry};
+use tag::{TagDef, TagSet};
+use tile::{MapPreset, MapRegion, TileRegistry, TileSource};
+
+use crate::expression::{Function, ParamSource, Type};
 
 /// Version of the [`BehaviorPack`] schema. It is bumped whenever a table layout
 /// or a definition changes in a way that makes old saves or message payloads
@@ -266,7 +272,13 @@ impl<T: Encode> Encode for Registry<T> {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        todo!()
+        let count = u32::try_from(self.keys.len()).map_err(|_| CodecError::Unsupported)?;
+        count.encode(sink)?;
+        for (key, value) in self.keys.iter().zip(self.elems.iter()) {
+            key.as_ref().encode(sink)?;
+            value.encode(sink)?;
+        }
+        Ok(())
     }
 }
 
@@ -274,7 +286,20 @@ impl<T: Decode> Decode for Registry<T> {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        todo!()
+        let count = u32::decode(source)? as usize;
+        let mut keys: Vec<Box<str>> = Vec::with_capacity(count.min(4096));
+        let mut elems: Vec<T> = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let key = String::decode(source)?.into_boxed_str();
+            if let Some(previous) = keys.last() {
+                if previous.as_ref() >= key.as_ref() {
+                    return Err(CodecError::Malformed);
+                }
+            }
+            keys.push(key);
+            elems.push(T::decode(source)?);
+        }
+        Ok(Registry { elems, keys })
     }
 }
 
@@ -566,8 +591,19 @@ impl ContentHasher {
 
     /// Folds a byte slice into the accumulator.
     pub fn write(&mut self, bytes: &[u8]) {
-        let _ = (bytes, self.acc);
-        todo!("fold bytes into the deterministic accumulator")
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        const LANE_SALT: [u64; 4] = [
+            0x9e37_79b9_7f4a_7c15,
+            0xc2b2_ae3d_27d4_eb4f,
+            0x1656_67b1_9e37_79f9,
+            0xd6e8_feb8_6659_fd93,
+        ];
+        for &byte in bytes {
+            let value = u64::from(byte);
+            for (lane, slot) in self.acc.iter_mut().enumerate() {
+                *slot = (*slot ^ (value ^ LANE_SALT[lane])).wrapping_mul(FNV_PRIME);
+            }
+        }
     }
 
     /// Folds a `u32` (little-endian, independent of the platform's endianness).
@@ -642,7 +678,19 @@ impl BehaviorPack {
     /// afterwards) and by validation tests; it must not be used as a cache.
     /// Resources are not part of this hash.
     pub fn recompute_hash(&self) -> ContentHash {
-        todo!("encode every behavior table in slot order and fold it into a ContentHasher")
+        let mut hasher = ContentHasher::new();
+        hasher.write_u32(u32::from(self.schema));
+        hasher.write_u32(0);
+        fold_encoded(&mut hasher, &self.tag);
+        hasher.write_u32(1);
+        fold_encoded(&mut hasher, &self.tiles);
+        hasher.write_u32(2);
+        fold_encoded(&mut hasher, &self.map_preset);
+        hasher.write_u32(3);
+        fold_encoded(&mut hasher, &self.element_def);
+        hasher.write_u32(4);
+        fold_encoded(&mut hasher, &self.line_def);
+        hasher.finish()
     }
 
     /// Cross-table validation of the behavior pack: every tag reference must
@@ -668,8 +716,797 @@ impl BehaviorPack {
     /// Returns every issue found (not just the first) so that a content author
     /// sees the whole list at once.
     pub fn validate(&self) -> Result<(), Vec<ContentIssue>> {
-        todo!("walk the cross references of every behavior table")
+        let mut issues = Vec::new();
+        let tag_count = self.tag.len();
+
+        let mut expected_state = 0u32;
+        for (index, (_, tile)) in self.tiles.iter().enumerate() {
+            check_tag_set(tag_count, "tile", &tile.key, &tile.def.tags, &mut issues);
+            if tile.def.tile_states == 0 {
+                push_issue(
+                    &mut issues,
+                    ContentIssueCode::BadTile,
+                    format!("tile `{}`: declares no visual states", tile.key),
+                );
+            }
+            if tile.id.index() != index as u32 {
+                push_issue(
+                    &mut issues,
+                    ContentIssueCode::BadTile,
+                    format!(
+                        "tile `{}`: handle {} does not match its slot {index}",
+                        tile.key,
+                        tile.id.index()
+                    ),
+                );
+            }
+            if tile.first_state.index() != expected_state {
+                push_issue(
+                    &mut issues,
+                    ContentIssueCode::BadTile,
+                    format!(
+                        "tile `{}`: first state {} does not continue the previous range ({expected_state})",
+                        tile.key,
+                        tile.first_state.index()
+                    ),
+                );
+            }
+            match expected_state.checked_add(tile.def.tile_states) {
+                Some(next) => expected_state = next,
+                None => {
+                    push_issue(
+                        &mut issues,
+                        ContentIssueCode::BadTile,
+                        "the total tile state count overflows u32".to_string(),
+                    );
+                    break;
+                }
+            }
+        }
+
+        for (id, preset) in self.map_preset.iter() {
+            let Some(key) = self.map_preset.key_of(id) else {
+                continue;
+            };
+            if !preset.tile_size_m.is_finite() || preset.tile_size_m <= 0.0 {
+                push_issue(
+                    &mut issues,
+                    ContentIssueCode::BadPreset,
+                    format!("preset `{key}`: `tile_size_m` must be positive and finite"),
+                );
+            }
+            for (index, region) in preset.regions.iter().enumerate() {
+                if region.size.x == 0 || region.size.y == 0 {
+                    push_issue(
+                        &mut issues,
+                        ContentIssueCode::BadPreset,
+                        format!("preset `{key}`: region {index} has a non-positive size"),
+                    );
+                }
+                if let TileSource::Fixed(state) = &region.source {
+                    if !self.tiles.contains_state(*state) {
+                        push_issue(
+                            &mut issues,
+                            ContentIssueCode::BadPreset,
+                            format!(
+                                "preset `{key}`: region {index} source state {} is not in the tile table",
+                                state.index()
+                            ),
+                        );
+                    }
+                }
+            }
+            for right in 1..preset.regions.len() {
+                for left in 0..right {
+                    if regions_overlap(&preset.regions[left], &preset.regions[right]) {
+                        push_issue(
+                            &mut issues,
+                            ContentIssueCode::BadPreset,
+                            format!("preset `{key}`: regions {left} and {right} overlap"),
+                        );
+                    }
+                }
+            }
+        }
+
+        for (id, def) in self.element_def.iter() {
+            let Some(key) = self.element_def.key_of(id) else {
+                continue;
+            };
+            check_tag_set(tag_count, "element", key, &def.tags, &mut issues);
+            let scope = DefinitionScope {
+                table: "element",
+                key,
+                params: def.params.len(),
+                outputs: def.outputs.len(),
+                allows_line_length: false,
+            };
+            let net_count = def.internal_net_count();
+            for (port_index, port) in def.ports.iter().enumerate() {
+                if port.nets.is_empty() {
+                    push_issue(
+                        &mut issues,
+                        ContentIssueCode::PortMismatch,
+                        format!("element `{key}`: port {port_index} connects no internal net"),
+                    );
+                }
+                for net in port.sorted_nets() {
+                    check_internal_net(
+                        "element",
+                        key,
+                        &format!("port {port_index}"),
+                        net,
+                        net_count,
+                        &mut issues,
+                    );
+                }
+            }
+            for (index, primitive) in def.primitives.iter().enumerate() {
+                let label = format!("primitive {index}");
+                match primitive {
+                    ElementPrimitive::Resistor {
+                        r,
+                        in_port,
+                        out_port,
+                    } => {
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            *in_port,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            *out_port,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_expression(
+                            &scope,
+                            &format!("{label} `r`"),
+                            r,
+                            F64_FIELD,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                    ElementPrimitive::Capacitor {
+                        c,
+                        in_port,
+                        out_port,
+                    } => {
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            *in_port,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            *out_port,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_expression(
+                            &scope,
+                            &format!("{label} `c`"),
+                            c,
+                            F64_FIELD,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                    ElementPrimitive::MutualNetwork { ports, l0, l0_mat } => {
+                        check_net_pairs("element", key, &label, ports, net_count, &mut issues);
+                        check_expression(
+                            &scope,
+                            &format!("{label} `l0`"),
+                            l0,
+                            F64_FIELD,
+                            true,
+                            &mut issues,
+                        );
+                        check_expression(
+                            &scope,
+                            &format!("{label} `l0_mat`"),
+                            l0_mat,
+                            MATRIX_FIELD,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                    ElementPrimitive::ResistorNetwork { ports, r } => {
+                        check_net_pairs("element", key, &label, ports, net_count, &mut issues);
+                        check_expression(
+                            &scope,
+                            &format!("{label} `r`"),
+                            r,
+                            MATRIX_FIELD,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                    ElementPrimitive::Source { .. } => {
+                        push_issue(
+                            &mut issues,
+                            ContentIssueCode::MissingReference,
+                            format!(
+                                "element `{key}`: {label} uses the reserved `Source` variant, which the assembler does not support"
+                            ),
+                        );
+                    }
+                    ElementPrimitive::Generator { ports, args } => {
+                        check_net_pairs("element", key, &label, ports, net_count, &mut issues);
+                        check_phase_terminals(
+                            key,
+                            index,
+                            "generator",
+                            &def.ports,
+                            &flatten_nets(ports, None),
+                            &mut issues,
+                        );
+                        check_generator_args(&scope, &label, args, &mut issues);
+                    }
+                    ElementPrimitive::Vsc {
+                        ac_ports,
+                        dc_port,
+                        args,
+                    } => {
+                        check_net_pairs("element", key, &label, ac_ports, net_count, &mut issues);
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            dc_port.0,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            dc_port.1,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_phase_terminals(
+                            key,
+                            index,
+                            "VSC",
+                            &def.ports,
+                            &flatten_nets(ac_ports, Some(*dc_port)),
+                            &mut issues,
+                        );
+                        check_vsc_args(&scope, &label, args, &mut issues);
+                    }
+                    ElementPrimitive::Lcc {
+                        ac_ports,
+                        dc_port,
+                        args,
+                    } => {
+                        check_net_pairs("element", key, &label, ac_ports, net_count, &mut issues);
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            dc_port.0,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_internal_net(
+                            "element",
+                            key,
+                            &label,
+                            dc_port.1,
+                            net_count,
+                            &mut issues,
+                        );
+                        check_phase_terminals(
+                            key,
+                            index,
+                            "LCC",
+                            &def.ports,
+                            &flatten_nets(ac_ports, Some(*dc_port)),
+                            &mut issues,
+                        );
+                        check_lcc_args(&scope, &label, args, &mut issues);
+                    }
+                    ElementPrimitive::Ground { resistance, net } => {
+                        check_internal_net("element", key, &label, *net, net_count, &mut issues);
+                        check_expression(
+                            &scope,
+                            &format!("{label} `resistance`"),
+                            resistance,
+                            F64_FIELD,
+                            true,
+                            &mut issues,
+                        );
+                    }
+                }
+            }
+            for (index, output) in def.outputs.iter().enumerate() {
+                check_expression(
+                    &scope,
+                    &format!("output {index}"),
+                    &output.expr,
+                    ExpectedType::Scalar(output.typ),
+                    false,
+                    &mut issues,
+                );
+            }
+        }
+
+        for (id, def) in self.line_def.iter() {
+            let Some(key) = self.line_def.key_of(id) else {
+                continue;
+            };
+            check_tag_set(tag_count, "line", key, &def.tags, &mut issues);
+            let scope = DefinitionScope {
+                table: "line",
+                key,
+                params: def.params.len(),
+                outputs: def.outputs.len(),
+                allows_line_length: true,
+            };
+            for (name, function) in [
+                ("resistance", &def.characteristics.resistance),
+                ("l", &def.characteristics.l),
+                ("shunt_capacitance", &def.characteristics.shunt_capacitance),
+                (
+                    "grounding_resistance",
+                    &def.characteristics.grounding_resistance,
+                ),
+            ] {
+                check_expression(
+                    &scope,
+                    &format!("characteristic `{name}`"),
+                    function,
+                    F64_FIELD,
+                    true,
+                    &mut issues,
+                );
+            }
+            for (index, output) in def.outputs.iter().enumerate() {
+                check_expression(
+                    &scope,
+                    &format!("output {index}"),
+                    &output.expr,
+                    ExpectedType::Scalar(output.typ),
+                    false,
+                    &mut issues,
+                );
+            }
+        }
+
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues)
+        }
     }
+}
+
+/// A [`ccineud_util::io::Write`] sink that folds everything written into a
+/// [`ContentHasher`], so a table can be hashed without materializing its bytes.
+struct HashSink<'a> {
+    hasher: &'a mut ContentHasher,
+}
+
+impl ccineud_util::io::Write for HashSink<'_> {
+    type Err = Infallible;
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), Infallible> {
+        self.hasher.write(bytes);
+        Ok(())
+    }
+}
+
+/// Encodes one behavior table and folds the bytes into `hasher`.
+///
+/// Encoding a table into this sink cannot fail at the I/O level; the marker byte
+/// only keeps the outcome deterministic if a length does not fit the wire layout.
+fn fold_encoded<T: Encode + ?Sized>(hasher: &mut ContentHasher, value: &T) {
+    let outcome = {
+        let mut sink = HashSink { hasher };
+        value.encode(&mut sink)
+    };
+    if outcome.is_err() {
+        hasher.write(b"encode-error");
+    }
+}
+
+/// Static result type an expression is expected to produce.
+#[derive(Copy, Clone)]
+enum ExpectedType {
+    /// A scalar field type, matched with the numeric widening rules.
+    Scalar(Type),
+    /// Any single-output real matrix.
+    Matrix,
+}
+
+const F64_FIELD: ExpectedType = ExpectedType::Scalar(Type::F64);
+const U32_FIELD: ExpectedType = ExpectedType::Scalar(Type::U32);
+const BOOL_FIELD: ExpectedType = ExpectedType::Scalar(Type::Bool);
+const MATRIX_FIELD: ExpectedType = ExpectedType::Matrix;
+
+/// The definition an expression belongs to, used to resolve its formal
+/// arguments and to prefix diagnostics.
+struct DefinitionScope<'a> {
+    table: &'a str,
+    key: &'a str,
+    params: usize,
+    outputs: usize,
+    allows_line_length: bool,
+}
+
+impl DefinitionScope<'_> {
+    fn prefix(&self) -> String {
+        format!("{} `{}`", self.table, self.key)
+    }
+}
+
+fn push_issue(issues: &mut Vec<ContentIssue>, code: ContentIssueCode, message: String) {
+    issues.push(ContentIssue {
+        code,
+        message: message.into_boxed_str(),
+    });
+}
+
+fn check_tag_set(
+    tag_count: usize,
+    table: &str,
+    key: &str,
+    tags: &TagSet,
+    issues: &mut Vec<ContentIssue>,
+) {
+    for tag in tags.sorted() {
+        if tag.index() as usize >= tag_count {
+            push_issue(
+                issues,
+                ContentIssueCode::MissingReference,
+                format!(
+                    "{table} `{key}`: tag {} does not exist in table `tag`",
+                    tag.index()
+                ),
+            );
+        }
+    }
+}
+
+fn check_internal_net(
+    table: &str,
+    key: &str,
+    label: &str,
+    net: InternalNet,
+    net_count: u32,
+    issues: &mut Vec<ContentIssue>,
+) {
+    if u32::from(net.index()) >= net_count {
+        push_issue(
+            issues,
+            ContentIssueCode::MissingReference,
+            format!(
+                "{table} `{key}`: {label} references internal net {} which the definition does not declare",
+                net.index()
+            ),
+        );
+    }
+}
+
+fn check_net_pairs(
+    table: &str,
+    key: &str,
+    label: &str,
+    pairs: &[(InternalNet, InternalNet)],
+    net_count: u32,
+    issues: &mut Vec<ContentIssue>,
+) {
+    for (index, (first, second)) in pairs.iter().enumerate() {
+        let pair_label = format!("{label} pair {index}");
+        check_internal_net(table, key, &pair_label, *first, net_count, issues);
+        check_internal_net(table, key, &pair_label, *second, net_count, issues);
+    }
+}
+
+fn flatten_nets(
+    pairs: &[(InternalNet, InternalNet)],
+    dc: Option<(InternalNet, InternalNet)>,
+) -> Vec<InternalNet> {
+    let mut nets = Vec::with_capacity(pairs.len() * 2 + dc.map_or(0, |_| 2));
+    for (first, second) in pairs {
+        nets.push(*first);
+        nets.push(*second);
+    }
+    if let Some((first, second)) = dc {
+        nets.push(first);
+        nets.push(second);
+    }
+    nets
+}
+
+fn check_phase_terminals(
+    key: &str,
+    primitive_index: usize,
+    primitive_name: &str,
+    ports: &[PortDef],
+    terminals: &[InternalNet],
+    issues: &mut Vec<ContentIssue>,
+) {
+    if ports.len() != terminals.len() {
+        push_issue(
+            issues,
+            ContentIssueCode::PortMismatch,
+            format!(
+                "element `{key}`: primitive {primitive_index} ({primitive_name}) exposes {} terminals but the definition declares {} external ports",
+                terminals.len(),
+                ports.len()
+            ),
+        );
+    }
+    for (terminal, net) in terminals.iter().enumerate() {
+        if let Some(port) = ports.get(terminal) {
+            if !port.nets.contains(net) {
+                push_issue(
+                    issues,
+                    ContentIssueCode::PortMismatch,
+                    format!(
+                        "element `{key}`: primitive {primitive_index} ({primitive_name}) terminal {terminal} is internal net {} which external port {terminal} does not expose",
+                        net.index()
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn result_matches(actual: Type, expected: ExpectedType) -> bool {
+    match expected {
+        ExpectedType::Matrix => matches!(actual, Type::Matrix { .. }),
+        ExpectedType::Scalar(declared) => {
+            actual == declared || (declared == Type::F64 && actual.is_numeric())
+        }
+    }
+}
+
+fn expected_name(expected: ExpectedType) -> String {
+    match expected {
+        ExpectedType::Matrix => "a matrix".to_string(),
+        ExpectedType::Scalar(typ) => format!("{typ:?}"),
+    }
+}
+
+fn check_expression(
+    scope: &DefinitionScope<'_>,
+    label: &str,
+    function: &Function,
+    expected: ExpectedType,
+    allow_output_source: bool,
+    issues: &mut Vec<ContentIssue>,
+) {
+    let prefix = format!("{}: {label}", scope.prefix());
+    if let Err(error) = function.validate() {
+        push_issue(
+            issues,
+            ContentIssueCode::BadExpression,
+            format!("{prefix} is invalid: {error}"),
+        );
+        return;
+    }
+    for (index, formal) in function.typ().formal_args.iter().enumerate() {
+        let resolved = match &formal.source {
+            ParamSource::Param(param) => (*param as usize) < scope.params,
+            ParamSource::Output(output) => allow_output_source && (*output as usize) < scope.outputs,
+            ParamSource::LineLength => scope.allows_line_length,
+        };
+        if !resolved {
+            push_issue(
+                issues,
+                ContentIssueCode::BadExpression,
+                format!("{prefix}: formal argument {index} does not resolve against the definition"),
+            );
+            return;
+        }
+    }
+    let outputs = &function.typ().outputs;
+    if outputs.len() != 1 {
+        push_issue(
+            issues,
+            ContentIssueCode::BadExpression,
+            format!(
+                "{prefix}: declares {} results but the field takes exactly one",
+                outputs.len()
+            ),
+        );
+        return;
+    }
+    if !result_matches(outputs[0], expected) {
+        push_issue(
+            issues,
+            ContentIssueCode::BadExpression,
+            format!(
+                "{prefix}: result type {:?} does not match {}",
+                outputs[0],
+                expected_name(expected)
+            ),
+        );
+    }
+}
+
+fn check_generator_args(
+    scope: &DefinitionScope<'_>,
+    label: &str,
+    args: &GeneratorArgs,
+    issues: &mut Vec<ContentIssue>,
+) {
+    check_expression(
+        scope,
+        &format!("{label} `flux`"),
+        &args.flux,
+        F64_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `p`"),
+        &args.p,
+        U32_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `j`"),
+        &args.j,
+        F64_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `d`"),
+        &args.d,
+        F64_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `k_g`"),
+        &args.k_g,
+        F64_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `p_m`"),
+        &args.p_m,
+        F64_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `t_max`"),
+        &args.t_max,
+        F64_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `omega_ref`"),
+        &args.omega_ref,
+        F64_FIELD,
+        true,
+        issues,
+    );
+    check_expression(
+        scope,
+        &format!("{label} `freq_weight`"),
+        &args.freq_weight,
+        F64_FIELD,
+        true,
+        issues,
+    );
+}
+
+fn check_vsc_args(
+    scope: &DefinitionScope<'_>,
+    label: &str,
+    args: &VscArgs,
+    issues: &mut Vec<ContentIssue>,
+) {
+    for (name, function) in [
+        ("beta", &args.beta),
+        ("k_i", &args.k_i),
+        ("tau_i", &args.tau_i),
+        ("p_max", &args.p_max),
+        ("i_max", &args.i_max),
+        ("p_loss", &args.p_loss),
+        ("u_dc_ref", &args.u_dc_ref),
+        ("q_ref", &args.q_ref),
+        ("k_aw", &args.k_aw),
+    ] {
+        check_expression(
+            scope,
+            &format!("{label} `{name}`"),
+            function,
+            F64_FIELD,
+            true,
+            issues,
+        );
+    }
+}
+
+fn check_lcc_args(
+    scope: &DefinitionScope<'_>,
+    label: &str,
+    args: &LccArgs,
+    issues: &mut Vec<ContentIssue>,
+) {
+    check_expression(
+        scope,
+        &format!("{label} `n_bridges`"),
+        &args.n_bridges,
+        U32_FIELD,
+        true,
+        issues,
+    );
+    for (name, function) in [
+        ("alpha_min", &args.alpha_min),
+        ("alpha_max", &args.alpha_max),
+        ("i_max", &args.i_max),
+        ("p_loss", &args.p_loss),
+        ("gamma_ref", &args.gamma_ref),
+        ("i_d_ref", &args.i_d_ref),
+        ("k_r", &args.k_r),
+        ("beta_r", &args.beta_r),
+        ("k_aw", &args.k_aw),
+    ] {
+        check_expression(
+            scope,
+            &format!("{label} `{name}`"),
+            function,
+            F64_FIELD,
+            true,
+            issues,
+        );
+    }
+    check_expression(
+        scope,
+        &format!("{label} `inverter`"),
+        &args.inverter,
+        BOOL_FIELD,
+        true,
+        issues,
+    );
+}
+
+/// Whether two preset rectangles share at least one cell; touching edges do not
+/// overlap.
+fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
+    let left_min_x = i64::from(left.origin.x);
+    let left_max_x = left_min_x + i64::from(left.size.x);
+    let left_min_y = i64::from(left.origin.y);
+    let left_max_y = left_min_y + i64::from(left.size.y);
+    let right_min_x = i64::from(right.origin.x);
+    let right_max_x = right_min_x + i64::from(right.size.x);
+    let right_min_y = i64::from(right.origin.y);
+    let right_max_y = right_min_y + i64::from(right.size.y);
+    left_min_x < right_max_x
+        && right_min_x < left_max_x
+        && left_min_y < right_max_y
+        && right_min_y < left_max_y
 }
 
 /// Rendering resources shared by every [`BehaviorPack`] on the client.
@@ -704,8 +1541,13 @@ impl Encode for BehaviorPack {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!()
+        self.schema.encode(sink)?;
+        self.content_hash.encode(sink)?;
+        self.tag.encode(sink)?;
+        self.tiles.encode(sink)?;
+        self.map_preset.encode(sink)?;
+        self.element_def.encode(sink)?;
+        self.line_def.encode(sink)
     }
 }
 
@@ -713,8 +1555,19 @@ impl Decode for BehaviorPack {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!()
+        let schema = u16::decode(source)?;
+        if schema != SCHEMA_VERSION {
+            return Err(CodecError::Malformed);
+        }
+        Ok(BehaviorPack {
+            schema,
+            content_hash: ContentHash::decode(source)?,
+            tag: Registry::<TagDef>::decode(source)?,
+            tiles: TileRegistry::decode(source)?,
+            map_preset: Registry::<MapPreset>::decode(source)?,
+            element_def: Registry::<ElementDef>::decode(source)?,
+            line_def: Registry::<LineDef>::decode(source)?,
+        })
     }
 }
 
@@ -723,8 +1576,10 @@ impl Encode for ResourcePack {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!()
+        self.l10n.encode(sink)?;
+        self.element_meta.encode(sink)?;
+        self.symbol.encode(sink)?;
+        self.model.encode(sink)
     }
 }
 
@@ -732,8 +1587,12 @@ impl Decode for ResourcePack {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!()
+        Ok(ResourcePack {
+            l10n: Registry::<L10nKey>::decode(source)?,
+            element_meta: Registry::<ElementMeta>::decode(source)?,
+            symbol: Registry::<OneLineSymbolDef>::decode(source)?,
+            model: Registry::<Model3DDef>::decode(source)?,
+        })
     }
 }
 
@@ -820,5 +1679,246 @@ impl Decode for ContentHash {
         let mut bytes = [0u8; 32];
         source.read_exact(&mut bytes)?;
         Ok(ContentHash(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ccineud_util::io::{Decode, Encode, Error as CodecError};
+
+    use super::element::InternalNet;
+    use super::tile::{
+        MapPreset, MapRegion, TileDef, TileId, TileRegistry, TileRegistryBuilder, TileSource,
+        TileState, TileStateId,
+    };
+    use super::{L10nKey, Registry, RegistryBuildError, RegistryKey, TagDef};
+    use crate::math::{Rgba, Vec2};
+    use crate::registry::tag::TagSet;
+
+    #[cfg(feature = "content")]
+    use crate::content::{BuiltinContent, ContentSource};
+    #[cfg(feature = "content")]
+    use crate::registry::{BehaviorPack, ContentHash};
+
+    fn tile_def(states: u32) -> TileDef {
+        TileDef {
+            display_name: RegistryKey::<L10nKey>::from_lit("l10n.test.tile"),
+            color: Rgba::rgb(0, 0, 0),
+            tile_states: states,
+            tags: TagSet::new(),
+        }
+    }
+
+    #[test]
+    fn tile_state_ranges_resolve() {
+        let mut builder = TileRegistryBuilder::new();
+        builder.add("tile.a", tile_def(2));
+        builder.add("tile.b", tile_def(1));
+        let tiles = builder.finish().expect("tile table builds");
+
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles.state_count(), 3);
+        assert_eq!(
+            tiles.resolve(TileStateId::new(0)),
+            Some(TileState {
+                tile: TileId::new(0),
+                variant: 0
+            })
+        );
+        assert_eq!(
+            tiles.resolve(TileStateId::new(1)),
+            Some(TileState {
+                tile: TileId::new(0),
+                variant: 1
+            })
+        );
+        assert_eq!(
+            tiles.resolve(TileStateId::new(2)),
+            Some(TileState {
+                tile: TileId::new(1),
+                variant: 0
+            })
+        );
+        assert_eq!(tiles.resolve(TileStateId::new(3)), None);
+    }
+
+    #[test]
+    fn tile_without_states_is_rejected() {
+        let mut builder = TileRegistryBuilder::new();
+        builder.add("tile.a", tile_def(0));
+        assert!(matches!(
+            builder.finish(),
+            Err(RegistryBuildError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn procedural_source_is_stable_and_in_range() {
+        let mut builder = TileRegistryBuilder::new();
+        builder.add("tile.a", tile_def(3));
+        let tiles = builder.finish().expect("tile table builds");
+        let source = TileSource::Procedural { seed: 7 };
+        let first = source.state_at(&tiles, Vec2::new(12, -3));
+        let second = source.state_at(&tiles, Vec2::new(12, -3));
+        assert_eq!(first, second);
+        assert!(first.index() < tiles.state_count());
+
+        let empty = TileRegistry::default();
+        assert_eq!(source.state_at(&empty, Vec2::new(0, 0)), TileStateId::new(0));
+    }
+
+    #[test]
+    fn registry_decode_rejects_unordered_keys() {
+        let mut bytes = Vec::new();
+        2u32.encode(&mut bytes).unwrap();
+        for key in ["b", "a"] {
+            key.encode(&mut bytes).unwrap();
+            TagDef {
+                desc: RegistryKey::<L10nKey>::from_lit("l10n.test"),
+            }
+            .encode(&mut bytes)
+            .unwrap();
+        }
+        assert!(matches!(
+            Registry::<TagDef>::from_bytes(&bytes),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn tile_pairs_round_trip_through_element_primitives() {
+        use super::element::ElementPrimitive;
+        use crate::expression::{Function, FunctionType, Inst, Type};
+
+        let function = Function::new(
+            FunctionType {
+                formal_args: Vec::new(),
+                outputs: vec![Type::F64],
+            },
+            vec![Inst::PushF64(1.0)],
+        );
+        let primitive = ElementPrimitive::MutualNetwork {
+            ports: vec![(InternalNet::new(0), InternalNet::new(1))],
+            l0: function.clone(),
+            l0_mat: function,
+        };
+        let bytes = primitive.to_bytes().expect("primitive encodes");
+        assert_eq!(
+            ElementPrimitive::from_bytes(&bytes).expect("primitive decodes"),
+            primitive
+        );
+    }
+
+    #[cfg(feature = "content")]
+    #[test]
+    fn builtin_pack_builds_validates_and_round_trips() {
+        let pack = BuiltinContent::new().build().expect("built-in content builds");
+        assert_eq!(pack.content_hash, pack.recompute_hash());
+        assert_eq!(pack.validate(), Ok(()));
+
+        let bytes = pack.to_bytes().expect("behavior pack encodes");
+        let decoded = BehaviorPack::from_bytes(&bytes).expect("behavior pack decodes");
+        // Static and dynamic strings share one wire form, so the round trip is
+        // canonical rather than structurally identical.
+        assert_eq!(decoded.to_bytes().expect("re-encodes"), bytes);
+        assert_eq!(decoded.content_hash, decoded.recompute_hash());
+        assert_eq!(decoded.validate(), Ok(()));
+    }
+
+    #[cfg(feature = "content")]
+    #[test]
+    fn builtin_pack_hash_is_deterministic() {
+        let first = BuiltinContent::new().build().expect("built-in content builds");
+        let second = BuiltinContent::new().build().expect("built-in content builds");
+        assert_eq!(first.content_hash, second.content_hash);
+        assert_ne!(first.content_hash, ContentHash::ZERO);
+    }
+
+    #[cfg(feature = "content")]
+    #[test]
+    fn behavior_pack_decode_rejects_another_schema() {
+        let pack = BuiltinContent::new().build().expect("built-in content builds");
+        let mut bytes = pack.to_bytes().expect("behavior pack encodes");
+        bytes[..2].copy_from_slice(&(super::SCHEMA_VERSION + 1).to_le_bytes());
+        assert!(matches!(
+            BehaviorPack::from_bytes(&bytes),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[cfg(feature = "content")]
+    #[test]
+    fn validate_reports_invalid_content() {
+        use super::ContentIssueCode;
+        use crate::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
+        use crate::registry::element::{ElementPrimitive, SourceForm};
+
+        let mut pack = BuiltinContent::new().build().expect("built-in content builds");
+
+        let preset = pack.map_preset.find("preset.flat").expect("preset exists");
+        pack.map_preset.elems[preset.index() as usize].regions[0].source =
+            TileSource::Fixed(TileStateId::new(99));
+
+        let bus = pack.element_def.find("element.bus").expect("bus exists");
+        pack.element_def.elems[bus.index() as usize].ports[0].nets.clear();
+
+        let load = pack.element_def.find("element.load").expect("load exists");
+        let load = &mut pack.element_def.elems[load.index() as usize];
+        if let ElementPrimitive::Resistor { r, .. } = &mut load.primitives[0] {
+            *r = Function::new(
+                FunctionType {
+                    formal_args: vec![FormalArg {
+                        typ: Type::F64,
+                        source: ParamSource::Param(4),
+                    }],
+                    outputs: vec![Type::F64],
+                },
+                vec![Inst::Param(0)],
+            );
+        }
+
+        let breaker = pack
+            .element_def
+            .find("element.breaker")
+            .expect("breaker exists");
+        pack.element_def.elems[breaker.index() as usize]
+            .primitives
+            .push(ElementPrimitive::Source {
+                form: SourceForm::Voltage,
+                dc: None,
+                in_port: InternalNet::new(0),
+                out_port: InternalNet::new(1),
+            });
+
+        let issues = pack.validate().expect_err("content is invalid");
+        for code in [
+            ContentIssueCode::BadPreset,
+            ContentIssueCode::PortMismatch,
+            ContentIssueCode::BadExpression,
+            ContentIssueCode::MissingReference,
+        ] {
+            assert!(
+                issues.iter().any(|issue| issue.code == code),
+                "missing {code:?} in {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_preset_round_trips() {
+        let preset = MapPreset {
+            name: RegistryKey::<L10nKey>::from_lit("l10n.test.preset"),
+            tile_size_m: 2.5,
+            regions: vec![MapRegion {
+                origin: Vec2::new(-4, 7),
+                size: Vec2::new(3, 9),
+                source: TileSource::Fixed(TileStateId::new(5)),
+            }],
+        };
+        let bytes = preset.to_bytes().expect("preset encodes");
+        assert_eq!(
+            MapPreset::from_bytes(&bytes).expect("preset decodes"),
+            preset
+        );
     }
 }

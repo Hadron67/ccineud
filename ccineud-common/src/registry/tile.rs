@@ -167,8 +167,19 @@ impl TileRegistry {
     /// Returns `None` for an id outside `0 .. state_count()`, which a save or a
     /// message from a peer with a different content hash can produce.
     pub fn resolve(&self, state: TileStateId) -> Option<TileState> {
-        let _ = state;
-        todo!("binary-search the state ranges and check the variant bound")
+        let upper = self
+            .tiles
+            .partition_point(|tile| tile.first_state.0 <= state.0);
+        let tile = self.tiles.get(upper.checked_sub(1)?)?;
+        let variant = state.0.checked_sub(tile.first_state.0)?;
+        if variant < tile.def.tile_states {
+            Some(TileState {
+                tile: tile.id,
+                variant,
+            })
+        } else {
+            None
+        }
     }
 
     /// Whether `state` belongs to this registry.
@@ -221,8 +232,44 @@ impl TileRegistryBuilder {
     /// The state count must not overflow `u32`; a table that large is a content
     /// error rather than a wrapping range.
     pub fn finish(self) -> Result<TileRegistry, RegistryBuildError> {
-        let _ = self;
-        todo!("sort by key, validate, and assign first_state ranges")
+        let mut entries = self.entries;
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        for entry in &entries {
+            if entry.0.is_empty() {
+                return Err(RegistryBuildError::EmptyKey);
+            }
+        }
+        for pair in entries.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(RegistryBuildError::DuplicateKey(pair[0].0.clone()));
+            }
+        }
+        if entries.iter().any(|entry| entry.1.tile_states == 0) {
+            return Err(RegistryBuildError::Invalid(
+                "a tile type declares no visual states",
+            ));
+        }
+
+        let mut tiles = Vec::with_capacity(entries.len());
+        let mut first_state = 0u32;
+        for (index, (key, def)) in entries.into_iter().enumerate() {
+            let id = u32::try_from(index)
+                .map(TileId::new)
+                .map_err(|_| RegistryBuildError::Invalid("too many tile types"))?;
+            let next = first_state
+                .checked_add(def.tile_states)
+                .ok_or(RegistryBuildError::Invalid(
+                    "the tile state count overflows u32",
+                ))?;
+            tiles.push(RegisteredTile {
+                key,
+                def,
+                id,
+                first_state: TileStateId::new(first_state),
+            });
+            first_state = next;
+        }
+        Ok(TileRegistry { tiles })
     }
 }
 
@@ -253,8 +300,17 @@ impl TileSource {
     /// registered states; `Fixed` ignores it. The result is a pure function of
     /// the source, the registry and the coordinate.
     pub fn state_at(&self, tiles: &TileRegistry, pos: Vec2<i32>) -> TileStateId {
-        let _ = (tiles, pos);
-        todo!("choose the state of one virgin cell")
+        match self {
+            TileSource::Fixed(state) => *state,
+            TileSource::Procedural { seed } => {
+                let count = tiles.state_count();
+                if count == 0 {
+                    return TileStateId::new(0);
+                }
+                let mixed = procedural_value(*seed, pos);
+                TileStateId::new((mixed % u64::from(count)) as u32)
+            }
+        }
     }
 }
 
@@ -290,6 +346,24 @@ pub struct MapPreset {
     pub tile_size_m: f32,
     /// Finite terrain regions of a new document.
     pub regions: Vec<MapRegion>,
+}
+
+/// Placeholder procedural rule: a deterministic integer mix of the seed and the
+/// map coordinate. The content-side noise rules are not authored yet.
+fn procedural_value(seed: u64, pos: Vec2<i32>) -> u64 {
+    let mut value = seed;
+    value ^= u64::from(pos.x as u32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    value ^= u64::from(pos.y as u32).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    mix64(value)
+}
+
+/// SplitMix64 finalizer: platform-independent bit mixing.
+fn mix64(mut value: u64) -> u64 {
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
 }
 
 impl ccineud_util::io::Encode for TileId {
@@ -333,8 +407,10 @@ impl ccineud_util::io::Encode for TileDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the tile definition in declaration order")
+        self.display_name.encode(sink)?;
+        self.color.encode(sink)?;
+        self.tile_states.encode(sink)?;
+        self.tags.encode(sink)
     }
 }
 
@@ -342,8 +418,12 @@ impl ccineud_util::io::Decode for TileDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the tile definition in declaration order")
+        Ok(TileDef {
+            display_name: RegistryKey::<L10nKey>::decode(source)?,
+            color: Rgba::decode(source)?,
+            tile_states: u32::decode(source)?,
+            tags: TagSet::decode(source)?,
+        })
     }
 }
 
@@ -355,8 +435,10 @@ impl ccineud_util::io::Encode for RegisteredTile {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the registered tile in declaration order")
+        self.key.as_ref().encode(sink)?;
+        self.def.encode(sink)?;
+        self.id.encode(sink)?;
+        self.first_state.encode(sink)
     }
 }
 
@@ -364,8 +446,12 @@ impl ccineud_util::io::Decode for RegisteredTile {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the registered tile in declaration order")
+        Ok(RegisteredTile {
+            key: String::decode(source)?.into_boxed_str(),
+            def: TileDef::decode(source)?,
+            id: TileId::decode(source)?,
+            first_state: TileStateId::decode(source)?,
+        })
     }
 }
 
@@ -375,8 +461,7 @@ impl ccineud_util::io::Encode for TileRegistry {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the tile registry in slot order")
+        self.tiles.encode(sink)
     }
 }
 
@@ -384,8 +469,25 @@ impl ccineud_util::io::Decode for TileRegistry {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the tile registry and check its state ranges")
+        let tiles = Vec::<RegisteredTile>::decode(source)?;
+        let mut first_state = 0u32;
+        let mut previous_key: Option<&str> = None;
+        for (index, tile) in tiles.iter().enumerate() {
+            let slot = u32::try_from(index).map_err(|_| ccineud_util::io::Error::Malformed)?;
+            if tile.key.is_empty()
+                || tile.def.tile_states == 0
+                || tile.id != TileId::new(slot)
+                || tile.first_state.index() != first_state
+                || previous_key.is_some_and(|previous| previous >= tile.key.as_ref())
+            {
+                return Err(ccineud_util::io::Error::Malformed);
+            }
+            first_state = first_state
+                .checked_add(tile.def.tile_states)
+                .ok_or(ccineud_util::io::Error::Malformed)?;
+            previous_key = Some(tile.key.as_ref());
+        }
+        Ok(TileRegistry { tiles })
     }
 }
 
@@ -394,8 +496,16 @@ impl ccineud_util::io::Encode for TileSource {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the source tag: Fixed = 0, Procedural = 1")
+        match self {
+            TileSource::Fixed(state) => {
+                0u8.encode(sink)?;
+                state.encode(sink)
+            }
+            TileSource::Procedural { seed } => {
+                1u8.encode(sink)?;
+                seed.encode(sink)
+            }
+        }
     }
 }
 
@@ -403,8 +513,13 @@ impl ccineud_util::io::Decode for TileSource {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the source tag and its payload, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(TileSource::Fixed(TileStateId::decode(source)?)),
+            1 => Ok(TileSource::Procedural {
+                seed: u64::decode(source)?,
+            }),
+            _ => Err(ccineud_util::io::Error::Malformed),
+        }
     }
 }
 
@@ -414,8 +529,9 @@ impl ccineud_util::io::Encode for MapRegion {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the map region in declaration order")
+        self.origin.encode(sink)?;
+        self.size.encode(sink)?;
+        self.source.encode(sink)
     }
 }
 
@@ -423,8 +539,11 @@ impl ccineud_util::io::Decode for MapRegion {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the map region in declaration order")
+        Ok(MapRegion {
+            origin: Vec2::<i32>::decode(source)?,
+            size: Vec2::<u32>::decode(source)?,
+            source: TileSource::decode(source)?,
+        })
     }
 }
 
@@ -434,8 +553,9 @@ impl ccineud_util::io::Encode for MapPreset {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the map preset in declaration order")
+        self.name.encode(sink)?;
+        self.tile_size_m.encode(sink)?;
+        self.regions.encode(sink)
     }
 }
 
@@ -443,7 +563,10 @@ impl ccineud_util::io::Decode for MapPreset {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the map preset in declaration order")
+        Ok(MapPreset {
+            name: RegistryKey::<L10nKey>::decode(source)?,
+            tile_size_m: f32::decode(source)?,
+            regions: Vec::<MapRegion>::decode(source)?,
+        })
     }
 }

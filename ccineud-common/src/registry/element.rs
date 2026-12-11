@@ -30,6 +30,8 @@
 
 use std::collections::HashSet;
 
+use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+
 use crate::expression::Function;
 
 use super::output::OutputDef;
@@ -395,8 +397,54 @@ impl ElementDef {
     /// [`crate::world::ElementInternalNet`] slots, which keeps the definition
     /// index and the instance index aligned even for unreferenced networks.
     pub fn internal_net_count(&self) -> u32 {
-        let _ = self;
-        todo!("scan the primitives and the port groups for the largest internal net index")
+        let mut count = 0u32;
+        let mut observe = |net: InternalNet| {
+            count = count.max(u32::from(net.index()) + 1);
+        };
+        for port in &self.ports {
+            for net in &port.nets {
+                observe(*net);
+            }
+        }
+        for primitive in &self.primitives {
+            match primitive {
+                ElementPrimitive::Resistor {
+                    in_port, out_port, ..
+                }
+                | ElementPrimitive::Capacitor {
+                    in_port, out_port, ..
+                }
+                | ElementPrimitive::Source {
+                    in_port, out_port, ..
+                } => {
+                    observe(*in_port);
+                    observe(*out_port);
+                }
+                ElementPrimitive::MutualNetwork { ports, .. }
+                | ElementPrimitive::ResistorNetwork { ports, .. }
+                | ElementPrimitive::Generator { ports, .. } => {
+                    for (first, second) in ports {
+                        observe(*first);
+                        observe(*second);
+                    }
+                }
+                ElementPrimitive::Vsc {
+                    ac_ports, dc_port, ..
+                }
+                | ElementPrimitive::Lcc {
+                    ac_ports, dc_port, ..
+                } => {
+                    for (first, second) in ac_ports {
+                        observe(*first);
+                        observe(*second);
+                    }
+                    observe(dc_port.0);
+                    observe(dc_port.1);
+                }
+                ElementPrimitive::Ground { net, .. } => observe(*net),
+            }
+        }
+        count
     }
 
     /// Number of electrical primitives, i.e. the length of the per-instance
@@ -406,8 +454,10 @@ impl ElementDef {
     /// vector. Each of them still produces one core grounding resistor, which
     /// main binds separately.
     pub fn electrical_primitive_count(&self) -> usize {
-        let _ = self;
-        todo!("count the non-structural primitives")
+        self.primitives
+            .iter()
+            .filter(|primitive| !matches!(primitive, ElementPrimitive::Ground { .. }))
+            .count()
     }
 }
 
@@ -430,8 +480,10 @@ impl ccineud_util::io::Encode for SourceForm {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the form tag: Voltage = 0, Current = 1")
+        match self {
+            SourceForm::Voltage => 0u8.encode(sink),
+            SourceForm::Current => 1u8.encode(sink),
+        }
     }
 }
 
@@ -439,8 +491,11 @@ impl ccineud_util::io::Decode for SourceForm {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the form tag and reject unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(SourceForm::Voltage),
+            1 => Ok(SourceForm::Current),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -451,8 +506,15 @@ impl ccineud_util::io::Encode for GeneratorArgs {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the generator arguments in declaration order")
+        self.flux.encode(sink)?;
+        self.p.encode(sink)?;
+        self.j.encode(sink)?;
+        self.d.encode(sink)?;
+        self.k_g.encode(sink)?;
+        self.p_m.encode(sink)?;
+        self.t_max.encode(sink)?;
+        self.omega_ref.encode(sink)?;
+        self.freq_weight.encode(sink)
     }
 }
 
@@ -460,8 +522,17 @@ impl ccineud_util::io::Decode for GeneratorArgs {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the generator arguments in declaration order")
+        Ok(GeneratorArgs {
+            flux: Function::decode(source)?,
+            p: Function::decode(source)?,
+            j: Function::decode(source)?,
+            d: Function::decode(source)?,
+            k_g: Function::decode(source)?,
+            p_m: Function::decode(source)?,
+            t_max: Function::decode(source)?,
+            omega_ref: Function::decode(source)?,
+            freq_weight: Function::decode(source)?,
+        })
     }
 }
 
@@ -472,8 +543,15 @@ impl ccineud_util::io::Encode for VscArgs {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the VSC arguments in declaration order")
+        self.beta.encode(sink)?;
+        self.k_i.encode(sink)?;
+        self.tau_i.encode(sink)?;
+        self.p_max.encode(sink)?;
+        self.i_max.encode(sink)?;
+        self.p_loss.encode(sink)?;
+        self.u_dc_ref.encode(sink)?;
+        self.q_ref.encode(sink)?;
+        self.k_aw.encode(sink)
     }
 }
 
@@ -481,8 +559,17 @@ impl ccineud_util::io::Decode for VscArgs {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the VSC arguments in declaration order")
+        Ok(VscArgs {
+            beta: Function::decode(source)?,
+            k_i: Function::decode(source)?,
+            tau_i: Function::decode(source)?,
+            p_max: Function::decode(source)?,
+            i_max: Function::decode(source)?,
+            p_loss: Function::decode(source)?,
+            u_dc_ref: Function::decode(source)?,
+            q_ref: Function::decode(source)?,
+            k_aw: Function::decode(source)?,
+        })
     }
 }
 
@@ -494,8 +581,17 @@ impl ccineud_util::io::Encode for LccArgs {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the LCC arguments in declaration order")
+        self.n_bridges.encode(sink)?;
+        self.alpha_min.encode(sink)?;
+        self.alpha_max.encode(sink)?;
+        self.i_max.encode(sink)?;
+        self.p_loss.encode(sink)?;
+        self.gamma_ref.encode(sink)?;
+        self.i_d_ref.encode(sink)?;
+        self.k_r.encode(sink)?;
+        self.beta_r.encode(sink)?;
+        self.k_aw.encode(sink)?;
+        self.inverter.encode(sink)
     }
 }
 
@@ -503,8 +599,19 @@ impl ccineud_util::io::Decode for LccArgs {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the LCC arguments in declaration order")
+        Ok(LccArgs {
+            n_bridges: Function::decode(source)?,
+            alpha_min: Function::decode(source)?,
+            alpha_max: Function::decode(source)?,
+            i_max: Function::decode(source)?,
+            p_loss: Function::decode(source)?,
+            gamma_ref: Function::decode(source)?,
+            i_d_ref: Function::decode(source)?,
+            k_r: Function::decode(source)?,
+            beta_r: Function::decode(source)?,
+            k_aw: Function::decode(source)?,
+            inverter: Function::decode(source)?,
+        })
     }
 }
 
@@ -517,8 +624,83 @@ impl ccineud_util::io::Encode for ElementPrimitive {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the primitive tag and its fields in declaration order")
+        match self {
+            ElementPrimitive::Resistor {
+                r,
+                in_port,
+                out_port,
+            } => {
+                0u8.encode(sink)?;
+                r.encode(sink)?;
+                in_port.encode(sink)?;
+                out_port.encode(sink)
+            }
+            ElementPrimitive::Capacitor {
+                c,
+                in_port,
+                out_port,
+            } => {
+                1u8.encode(sink)?;
+                c.encode(sink)?;
+                in_port.encode(sink)?;
+                out_port.encode(sink)
+            }
+            ElementPrimitive::MutualNetwork { ports, l0, l0_mat } => {
+                2u8.encode(sink)?;
+                encode_net_pairs(ports, sink)?;
+                l0.encode(sink)?;
+                l0_mat.encode(sink)
+            }
+            ElementPrimitive::ResistorNetwork { ports, r } => {
+                3u8.encode(sink)?;
+                encode_net_pairs(ports, sink)?;
+                r.encode(sink)
+            }
+            ElementPrimitive::Source {
+                form,
+                dc,
+                in_port,
+                out_port,
+            } => {
+                4u8.encode(sink)?;
+                form.encode(sink)?;
+                dc.encode(sink)?;
+                in_port.encode(sink)?;
+                out_port.encode(sink)
+            }
+            ElementPrimitive::Generator { ports, args } => {
+                5u8.encode(sink)?;
+                encode_net_pairs(ports, sink)?;
+                args.encode(sink)
+            }
+            ElementPrimitive::Vsc {
+                ac_ports,
+                dc_port,
+                args,
+            } => {
+                6u8.encode(sink)?;
+                encode_net_pairs(ac_ports, sink)?;
+                dc_port.0.encode(sink)?;
+                dc_port.1.encode(sink)?;
+                args.encode(sink)
+            }
+            ElementPrimitive::Lcc {
+                ac_ports,
+                dc_port,
+                args,
+            } => {
+                7u8.encode(sink)?;
+                encode_net_pairs(ac_ports, sink)?;
+                dc_port.0.encode(sink)?;
+                dc_port.1.encode(sink)?;
+                args.encode(sink)
+            }
+            ElementPrimitive::Ground { resistance, net } => {
+                8u8.encode(sink)?;
+                resistance.encode(sink)?;
+                net.encode(sink)
+            }
+        }
     }
 }
 
@@ -526,8 +708,52 @@ impl ccineud_util::io::Decode for ElementPrimitive {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the primitive tag and its fields, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(ElementPrimitive::Resistor {
+                r: Function::decode(source)?,
+                in_port: InternalNet::decode(source)?,
+                out_port: InternalNet::decode(source)?,
+            }),
+            1 => Ok(ElementPrimitive::Capacitor {
+                c: Function::decode(source)?,
+                in_port: InternalNet::decode(source)?,
+                out_port: InternalNet::decode(source)?,
+            }),
+            2 => Ok(ElementPrimitive::MutualNetwork {
+                ports: decode_net_pairs(source)?,
+                l0: Function::decode(source)?,
+                l0_mat: Function::decode(source)?,
+            }),
+            3 => Ok(ElementPrimitive::ResistorNetwork {
+                ports: decode_net_pairs(source)?,
+                r: Function::decode(source)?,
+            }),
+            4 => Ok(ElementPrimitive::Source {
+                form: SourceForm::decode(source)?,
+                dc: Option::<Function>::decode(source)?,
+                in_port: InternalNet::decode(source)?,
+                out_port: InternalNet::decode(source)?,
+            }),
+            5 => Ok(ElementPrimitive::Generator {
+                ports: decode_net_pairs(source)?,
+                args: GeneratorArgs::decode(source)?,
+            }),
+            6 => Ok(ElementPrimitive::Vsc {
+                ac_ports: decode_net_pairs(source)?,
+                dc_port: (InternalNet::decode(source)?, InternalNet::decode(source)?),
+                args: VscArgs::decode(source)?,
+            }),
+            7 => Ok(ElementPrimitive::Lcc {
+                ac_ports: decode_net_pairs(source)?,
+                dc_port: (InternalNet::decode(source)?, InternalNet::decode(source)?),
+                args: LccArgs::decode(source)?,
+            }),
+            8 => Ok(ElementPrimitive::Ground {
+                resistance: Function::decode(source)?,
+                net: InternalNet::decode(source)?,
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -538,8 +764,7 @@ impl ccineud_util::io::Encode for PortDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the sorted internal nets")
+        self.sorted_nets().encode(sink)
     }
 }
 
@@ -547,8 +772,12 @@ impl ccineud_util::io::Decode for PortDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the internal nets into a set")
+        let nets = Vec::<InternalNet>::decode(source)?;
+        let mut set = HashSet::with_capacity(nets.len());
+        for net in nets {
+            set.insert(net);
+        }
+        Ok(PortDef { nets: set })
     }
 }
 
@@ -559,8 +788,12 @@ impl ccineud_util::io::Encode for ElementDef {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the element definition in declaration order")
+        self.tags.encode(sink)?;
+        self.ports.encode(sink)?;
+        self.waypoint_count.encode(sink)?;
+        self.primitives.encode(sink)?;
+        self.params.encode(sink)?;
+        self.outputs.encode(sink)
     }
 }
 
@@ -568,8 +801,14 @@ impl ccineud_util::io::Decode for ElementDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the element definition in declaration order")
+        Ok(ElementDef {
+            tags: TagSet::decode(source)?,
+            ports: Vec::<PortDef>::decode(source)?,
+            waypoint_count: u32::decode(source)?,
+            primitives: Vec::<ElementPrimitive>::decode(source)?,
+            params: Vec::<ParamDef>::decode(source)?,
+            outputs: Vec::<OutputDef>::decode(source)?,
+        })
     }
 }
 
@@ -579,8 +818,8 @@ impl ccineud_util::io::Encode for ElementMeta {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the element metadata in declaration order")
+        self.name.encode(sink)?;
+        self.desc.encode(sink)
     }
 }
 
@@ -588,7 +827,37 @@ impl ccineud_util::io::Decode for ElementMeta {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the element metadata in declaration order")
+        Ok(ElementMeta {
+            name: RegistryKey::<L10nKey>::decode(source)?,
+            desc: RegistryKey::<L10nKey>::decode(source)?,
+        })
     }
+}
+
+/// Encodes a `Vec<(InternalNet, InternalNet)>`: a `u32` count followed by the
+/// pairs in order. Like the other tuple vectors it has no tuple codec in
+/// `ccineud_util`, so the layout is spelled out here.
+fn encode_net_pairs<W: Write + ?Sized>(
+    pairs: &[(InternalNet, InternalNet)],
+    sink: &mut W,
+) -> Result<(), CodecError<W::Err>> {
+    let count = u32::try_from(pairs.len()).map_err(|_| CodecError::Unsupported)?;
+    count.encode(sink)?;
+    for (first, second) in pairs {
+        first.encode(sink)?;
+        second.encode(sink)?;
+    }
+    Ok(())
+}
+
+/// Reads a pair vector written by [`encode_net_pairs`].
+fn decode_net_pairs<R: Read + ?Sized>(
+    source: &mut R,
+) -> Result<Vec<(InternalNet, InternalNet)>, CodecError<R::Err>> {
+    let count = u32::decode(source)? as usize;
+    let mut pairs = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        pairs.push((InternalNet::decode(source)?, InternalNet::decode(source)?));
+    }
+    Ok(pairs)
 }

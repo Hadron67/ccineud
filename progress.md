@@ -74,7 +74,7 @@
 |:--|:--|:--|
 | 1 | `common`: `math.rs`、`expression.rs` | done |
 | 2 | `common`: `registry/{param,output,tag,line,model,symbol}.rs` 编解码 | done |
-| 3 | `common`: `registry/{element,tile,mod}.rs` | pending |
+| 3 | `common`: `registry/{element,tile,mod}.rs` | done |
 | 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | pending |
 | 5 | `common`: `world/{terrain,geometry}.rs` | pending |
 | 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | pending |
@@ -274,3 +274,84 @@
   - `registry/{mod,element,tile}.rs` 的编解码与 `BehaviorPack` 的 `validate`/`recompute_hash`
     仍未实现，留待阶段 3。
 
+
+### 阶段 3：common 行为包注册表
+
+- **范围**：`ccineud-common/src/registry/element.rs`（18 个 `todo!()`）、`tile.rs`（15 个）与
+  `mod.rs`（9 个）全部实现；未改动其它源文件、未改动既有签名与 doc 注释。另在
+  `registry/mod.rs` 末尾新增 `#[cfg(test)] mod tests`（含 `content` feature 门控的内置包用例），
+  不改动既有测试。
+- **决定**：
+  - `ElementDef::internal_net_count` 扫描端口组与全部原语（含 `Source` 与 `Vsc`/`Lcc` 的
+    `dc_port`），取最大 `InternalNet` 索引 + 1，无引用为 0；`electrical_primitive_count` 只排除
+    `Ground`。
+  - 编解码沿用阶段 2 约定：字段声明顺序、`u8` 变体标签（`SourceForm` 0/1、`ElementPrimitive`
+    0–8、`TileSource` 0/1），未知标签 `Malformed`；`Vec<(InternalNet, InternalNet)>` 在
+    `ccineud_util` 没有元组实现，按 `Model3DDef::waypoint_ports` 的既有做法手工写成
+    `u32` 数量 + 成对 `u16`。`PortDef` 用 `sorted_nets()` 写升序索引，解码去重装回 `HashSet`。
+  - `ContentHash` 用 4 条并行的 FNV-1a lane（64 位素数 `0x100000001b3`，每条 lane 与固定域常量
+    异或后再折叠字节）。相对阶段设计约定的「64 位 FNV-1a」是多 lane 变体：`ContentHasher`
+    的累加器固定为 `[u64; 4]` 且 `new()` 的四条 lane 初值相同，单 lane 无法产生 256 位差异，
+    故用域常量区分 lane。`write` 逐字节更新，因此与调用方如何分块无关。
+  - `recompute_hash`：先写 `schema`，再对 `tag`、`tiles`、`map_preset`、`element_def`、`line_def`
+    依次写表号（`u32`，即分隔标记）并用私有 `HashSink` 把每张表的 `Encode` 字节直接折进
+    `ContentHasher`（不物化中间 `Vec`）；编码失败（长度超出线上布局）只写固定错误标记，保持确定性。
+  - `Registry<T>` 编解码按槽位序写 `u32` 数量 + 每项的键与值；解码要求键严格升序（自然排除重复），
+    否则 `Malformed`。`TileRegistry` 为 `RegisteredTile` 的 `Vec` 布局，解码额外校验键非空且升序、
+    `id` 等于槽位、`first_state` 从 0 连续累加、`tile_states > 0`、总状态数不溢出 `u32`。
+  - `TileRegistryBuilder::finish`：先按键排序，再依次拒绝空键、重复键、`tile_states == 0`
+    （`RegistryBuildError::Invalid("a tile type declares no visual states")`），然后按顺序用
+    `checked_add` 分配 `first_state`；溢出与瓦片类型数超出 `u32` 都用 `Invalid` 报错。
+  - `TileRegistry::resolve` 用 `partition_point` 在 `first_state` 上二分，取最后一个
+    `first_state <= state` 的条目，再检查 `variant < tile_states`；越界返回 `None`。
+  - `TileSource::state_at`：`Fixed` 直接返回；`Procedural` 尚无内容侧规则，占位实现为
+    `mix64(seed ^ x*constant ^ y*constant) % state_count`（SplitMix64 finalizer，`i32`
+    坐标按补码转 `u32` 再扩 `u64`，平台无关），空注册表返回 `TileStateId(0)`。该规则是占位，
+    等内容侧噪声规则落地时替换。
+  - `BehaviorPack` 编解码按字段声明顺序：`schema`、`content_hash`、`tag`、`tiles`、
+    `map_preset`、`element_def`、`line_def`；解码先比对 `SCHEMA_VERSION`，不一致 `Malformed`。
+    `ResourcePack` 按 `l10n`、`element_meta`、`symbol`、`model` 四张表顺序编解码。
+  - `validate` 按 tag 引用 → tile → map preset → element → line 的固定顺序收集**全部**
+    `ContentIssue`；元素/行定义与瓦片按槽位序遍历，定义内部按端口、原语、输出的声明顺序检查。
+    - tag：瓦片、元素、行的 `TagSet` 中句柄索引必须小于 `tag.len()`（`MissingReference`）。
+    - tile：`tile_states == 0`、`id` 与槽位不符、`first_state` 不连续、总状态数溢出
+      都报 `BadTile`（后三者是注册表不变量，正常构建不会出现）。
+    - preset：`tile_size_m` 必须有限且为正；区域 `size` 两个分量都为正；`Fixed` 源状态必须
+      `TileRegistry::contains_state`；区域两两不重叠。重叠判定用半开矩形（`origin .. origin + size`，
+      `i64` 计算防溢出），边界相接不算重叠。均报 `BadPreset`。
+    - port：端口组为空报 `PortMismatch`（`ContentIssueCode` 没有专门的端口结构变体，这是最接近
+      的一类）；端口引用的内部网索引必须小于 `internal_net_count`（`MissingReference`）。
+    - 原语：引用的内部网同样检查；`Generator`/`Vsc`/`Lcc` 展平后的端子列表长度必须等于
+      `def.ports.len()`，且第 `i` 个端子必须被第 `i` 个端口组包含（`PortMismatch`）。
+      `Source` 变体一律拒绝（`ContentIssueCode` 无「不支持」变体，取 `MissingReference`，
+      消息说明这是保留变体）。
+    - 表达式：先 `Function::validate()`，再逐个解析 `FormalArg::source`（`Param(i)` 需
+      `i < params.len()`；`Output(i)` 需 `i < outputs.len()` 且该表达式本身不是输出表达式；
+      `LineLength` 只允许行定义），最后检查结果类型：字段按 `Type::accepts` 的加宽规则
+      （`F64` 字段接受 `I32`/`U32` 结果），`l0_mat`/`r` 只要求是矩阵，输出列要求匹配声明的
+      `OutputDef::typ`，`Generator::p`/`Lcc::n_bridges` 要求 `U32`、`Lcc::inverter` 要求 `Bool`。
+      失败统一报 `BadExpression`。
+    - 行定义的四条特性表达式都要求 `F64`；`grounding_resistance` 也在此列。
+    - 资源引用（本地化、元素元数据、符号、模型）不校验；`content_hash` 也不在此处比对，
+      由 `ccineud-main` 的 `validate_packs` 负责（`HashMismatch`）。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅既有 warning）。
+  - `cargo test -p ccineud-common --features content`：13 通过、1 失败；唯一失败是已知的
+    `world::tests::a_new_world_is_paused_at_zero_and_owns_its_behavior_pack`（`world/mod.rs`
+    测试体仍是 `todo!()`，后续阶段）。
+  - 新增用例覆盖：内置包 `BuiltinContent::new().build()` 成功且
+    `pack.content_hash == pack.recompute_hash()`、`pack.validate() == Ok(())`；内置包
+    `Encode`/`Decode` 往返后再次编码字节相同、哈希与校验仍一致；两次构建哈希相同且非零；
+    行为包解码拒绝其它 `schema`；篡改内置包（越界 preset 状态、空端口组、无法解析的形参、
+    保留的 `Source` 变体）时 `validate` 报出 `BadPreset`/`PortMismatch`/`BadExpression`/
+    `MissingReference`；`TileRegistry` 状态区间解析与越界、零状态瓦片拒绝、
+    `Procedural` 占位规则稳定性与范围内、`Registry` 解码拒绝乱序键、`MapPreset` 往返、
+    `ElementPrimitive::MutualNetwork` 的端口对往返。
+  - `cargo test -p ccineud-core` 全绿（165 + 3 + 23 + 10 + 6 通过，2 ignored）。
+- **遗留**：
+  - `TileSource::Procedural` 的坐标→状态规则是占位混合，不是内容侧设计的地形规则；等噪声规则
+    确定后替换（只影响新文档的初始地形，不影响已存地形）。
+  - 保留变体 `Source`、空端口组与内部的 `ContentIssueCode` 映射（`MissingReference` /
+    `PortMismatch`）是自行选择的近似类目；若后续给 `ContentIssueCode` 增加专用变体，可迁移。
+  - `Str` 往返仍是 `Static` → `Dynamic`（阶段 2 已记录），行为包往返因此按「再编码字节一致」
+    断言而不是结构相等。
