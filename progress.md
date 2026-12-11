@@ -79,7 +79,8 @@
 | 5 | `common`: `world/{terrain,geometry}.rs` | done |
 | 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | done |
 | 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | done |
-| 8 | `main`: `world.rs`（`WorldCircuit` 与 core 网表装配） | pending |
+| 8a | `main`: `world.rs` 元素、节点与端子装配（`new/update/delete_element`、`new_net/delete_net`、`attach/detach_terminal`） | done |
+| 8b | `main`: `world.rs` 整体构建、线路装配、状态存取、输出与诊断（`new`、`load`、`save`、`new_line`、`update_line`、`delete_line`、`move_element`、`outputs`、`diagnostics_to_wire`、`check_invariants`） | pending |
 | 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | pending |
 | 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | pending |
 | 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | pending |
@@ -615,3 +616,76 @@
     其余不变量返回 `WorldError::Invariant`；`World::decode` 不区分二者，统一 `Malformed`。
   - `check_port` 与 `check_terminal` 逻辑重复（前者是本阶段规定的实现，后者是阶段 6 已实现且
     被大量调用）；如后续允许改动既有函数，可让其中一个委托另一个。
+
+### 阶段 8a：main 元素装配
+
+- **范围**：`ccineud-main/src/world.rs` 的 7 处 `todo!()`：`new_element`、`update_element`、
+  `delete_element`、`new_net`、`delete_net`、`attach_terminal`、`detach_terminal`；其余 12 处
+  （`new`、`state_info`、`diagnostics`、`save`、`load`、`new_line`、`update_line`、`delete_line`、
+  `move_element`、`outputs`、`diagnostics_to_wire`、`check_invariants`）保持 `todo!()`。未改动任何既有签名、字段、枚举变体与 doc 注释；新增项均为文件内私有
+  （`PrimitivePlan`、`ElementAssembly`、`CoreTerminalPlan`、`ElementTerminalPlans`、`UnionFind`、
+  `ElementScope`、`plan_element`/`build_primitive`/`primitive_terminals`/
+  `electrical_terminal_nets`/`plan_core_terminals`/`plan_all_core_terminals`/`group_node_id`/
+  `eval_element_*`/`element_diagnostic`、`install_element`/`rehome_core_node`/
+  `apply_terminal_moves`/`merge_core_node`/`node_referenced`/`remove_node_if_orphaned`）。未改动
+  `ccineud-common` 与 `ccineud-core`。
+- **决定**：
+  - **先算后写**：`plan_element` 求值全部表达式、检查定义/实例形状并算出每个原语的端子到内部网
+    映射；`install_element` 只做不会失败的节点规划与提交。`new_element = plan + install`；
+    `update_element = plan → delete_element → install_element`，因此参数非法时旧绑定与 core 元件
+    原样保留（实测绑定未写入）。诊断码：表达式/参数问题 `InvalidParameter`，结构/定义不符
+    `InvalidElement`；`Source` 保留变体一律 `InvalidElement`。失败发生在任何 core 元件创建之前，
+    所以 `with_element` 目前不会带句柄（没有对应 core 元件可指）。
+  - **core 端子顺序**：`Resistor`/`Capacitor` 为 `[in_port, out_port]`；`MutualNetwork` 与
+    `Generator` 按 `ports` 顺序展平为「非回流端、回流端」；`Vsc`/`Lcc` 先展平 `ac_ports` 再追加
+    `dc_port`。`ResistorNetwork`/`CapacitorNetwork` 的 core 展开是 **n 个输入端 + 1 个共享参考端**
+    （矩阵 n×n），与任务提示里的「每个内部网对 2 个端子」不同：内容侧的 n 个 pair 视为
+    `(输入, 参考)`，要求所有 pair 的第二个网相同，否则报 `InvalidElement`（core 侧没有逐端口回流端）。
+    `Generator` 的相数取 `ports.len()`、`Vsc`/`Lcc` 取 `ac_ports.len()`。
+  - `ElementPrimitive::MutualNetwork` 没有逐端口串联电阻字段，按 0 Ω 构造（`vec![0.0; ports]`），
+    即理想绕组；`Generator::p`、`Lcc::n_bridges` 用 `eval_u32`（只接受 `U32`），`Lcc::inverter` 用
+    `eval_bool`，其余 `F64`。`Function` 的形参解析遇到 `ParamSource::LineLength`/`Output` 直接报诊断
+    （元素不可用）。
+  - **元素节点计划**：每个不同的 `ElementNodeId` 一个 unit，每个已接线的网一个 unit，经端口
+    union；每个分量的代表优先取「最小已装配网」现有的 core 节点（没有则新建节点）。若元素把两个
+    已经落在不同 core 节点上的网短接，还要合并这些既有节点；`install_element` 用第二层
+    union-find 先求出既有节点的合并闭包，再应用，避免「一个分量吸收的节点仍被另一分量引用」
+    时把绑定写成已删除节点（有专门用例覆盖链式合并）。合并由 `merge_core_node` 完成：全 netlist
+    扫描把被吸收节点上的**所有**端子改接（因此接地电阻、线路支路都自动跟随），再重写绑定、
+    删除节点。
+  - **`attach_terminal`**：只做合并。代表节点取目标网的节点（网没有绑定时把该端口组节点登记为
+    网节点），全 netlist 端子迁移 + 绑定改写，最后 `remove_node`。
+  - **`detach_terminal`**：从**编辑后的世界**重算受影响节点的零阻抗分量——成员是绑定到该节点的
+    网与端口组，边是「网 ↔ 世界仍挂在该网上的端口组」；含最小网的分量保留原节点，其余分量各
+    `add_node()`。端子迁移用节点创建前算好的 `CoreTerminalPlan`（按定义重算每个电气/接地原语的
+    端子归属），因此失败不会留下半成品。端口组共享内部网的多端口元件（如 bus 两个抽头接不同网）
+    也按世界连通性正确拆分/保留。
+  - **`delete_element`**：先 `plan_all_core_terminals`（跳过被删元素）把剩余元素的端子结构算好，
+    再删除绑定与 core 元件；对元素用过的每个节点做同样的分量重算（这正是删除「内部短接元件」时
+    把原来被它短接的网重新拆开的地方）；最后只删除「无任何绑定引用且无端子」的节点（网引用自身
+    节点，因此不会出现悬空网，也就无需单独搬网）；接地支路全消失时清 preferred reference 并删除
+    earth。对未建模的元素是幂等空操作。
+  - **`new_net`** 幂等；`delete_net` 只删绑定，且仅当没有别的绑定引用该节点、节点上也没有端子时
+    才 `remove_node`。
+- **验证**：
+  - `cargo check --workspace --tests` 通过；`cargo test -p ccineud-main --lib` 7 通过；
+    `cargo test -p ccineud-common --features content` 35 通过；`rustfmt --check`（该文件）无差异；
+    `cargo clippy -p ccineud-main --lib --tests` 对本文件无警告。
+  - 新增 `world.rs` 的 `#[cfg(test)] mod tests`：内置包 bus/breaker/load 的装配与接线（节点合并、
+    `port_node`/`net_node` 形状、`commit`、`update_element` 后形状不变、`delete_element` 后网仍在）；
+    bus 双抽头接两网时的零阻抗合并、detach 拆分、再 attach 合并；删除内部短接元件后两网重新拆开；
+    「一个分量吸收的共享节点被另一分量引用」的链式合并（自定义行为包）；参数类型错误的
+    `new_element` 返回非空诊断且绑定/core 均未写入；自定义接地元件下两只接地电阻共享 earth、
+    earth 为唯一 preferred reference、删到最后一支时 earth 被删除。
+- **遗留**：
+  - 线路：`attach_terminal` 的合并与 `install_element` 的合并都按全 netlist 端子迁移，线路支路会
+    跟随；但 **split** 路径（`detach_terminal`、`delete_element` 的重算）只迁移元素所有（电气/接地
+    原语）的端子，线路支路端子不会搬到拆分出的新节点。8b 实现线路后需让受影响的线路重建
+    （例如在端口节点变化后调用 `update_line`）或扩展 `apply_terminal_moves`；`LineBinds` 不存节点，
+    当前无线路时不受影响。
+  - 节点回收是保守的：若节点上仍有未归属的端子（将来只有线路会出现），不删除节点，可能留下
+    临时孤立节点；8b 的 `check_invariants` 需把它按「绑定覆盖」而非「无孤立节点」来检查。
+  - `ResistorNetwork` 的「所有 pair 共享同一回流网」约定、`MutualNetwork` 的 0 Ω 串联电阻都是
+    内容侧当前形状决定的；若以后内容要逐端口回流端或绕组电阻，需要 core 侧或内容侧新增字段。
+  - `new`/`load`（8b）应继续复用本轮方法：先 `new_net` 全部网，再 `new_element` 全部元素，再
+    `new_line`，最后一次 `commit`；earth 由第一个接地支路创建并设为 preferred reference。
