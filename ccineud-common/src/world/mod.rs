@@ -64,7 +64,7 @@ use std::fmt;
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 use ccineud_util::palette::PalettedContainer;
-use ccineud_util::slab::Slab;
+use ccineud_util::slab::{Entry, Slab};
 use ccineud_util::str::Str;
 
 use crate::expression::Value;
@@ -1450,16 +1450,200 @@ impl World {
     /// status valid for a loaded document. Every line schematic route must
     /// contain at least two points.
     pub fn check_invariants(&self) -> Result<(), WorldError> {
-        let _ = self;
-        todo!("walk the terrain, simulation state, elements, nets and lines")
+        self.data
+            .terrain
+            .check_invariants()
+            .map_err(WorldError::Terrain)?;
+        for region in self.data.terrain.regions.values() {
+            for state in region.tiles.iter() {
+                if !self.pack.tiles.contains_state(state) {
+                    return Err(WorldError::Invariant(
+                        "terrain tile state is not in the tile registry",
+                    ));
+                }
+            }
+        }
+
+        let sim = &self.data.sim;
+        if sim.steps_per_tick == 0 {
+            return Err(WorldError::Invariant("steps per tick is zero"));
+        }
+        if !(sim.time.is_finite() && sim.time >= 0.0) {
+            return Err(WorldError::Invariant("simulation time is invalid"));
+        }
+        if !sim.start_time_of_day.is_finite() {
+            return Err(WorldError::Invariant("start time of day is not finite"));
+        }
+
+        for (index, element) in self.data.elements.iter() {
+            let handle = Id::new(index);
+            let definition = self
+                .pack
+                .element_def
+                .get(element.proto)
+                .ok_or(WorldError::Invariant(
+                    "element prototype is not in the registry",
+                ))?;
+            if element.params.len() != definition.params.len() {
+                return Err(WorldError::Invariant("element parameter count"));
+            }
+            for (param, value) in definition.params.iter().zip(element.params.iter()) {
+                if !param.typ.accepts(value) {
+                    return Err(WorldError::Invariant("element parameter type"));
+                }
+            }
+            let (expected_nets, expected_nodes) = plan_internal_nets(definition);
+            if element.internal_nets.len() as u32 != definition.internal_net_count()
+                || element.internal_nets != expected_nets
+            {
+                return Err(WorldError::Invariant("element internal net layout"));
+            }
+            if element.node_count != expected_nodes {
+                return Err(WorldError::Invariant("element node count"));
+            }
+            for slot in &element.internal_nets {
+                if u32::from(slot.node.index()) >= element.node_count {
+                    return Err(WorldError::Invariant("element node index"));
+                }
+            }
+            if element.nets.len() != definition.ports.len() {
+                return Err(WorldError::Invariant("element port count"));
+            }
+            if element.waypoints_lines.len() != definition.waypoint_count as usize {
+                return Err(WorldError::Invariant("element waypoint count"));
+            }
+            for (port, net) in element.nets.iter().enumerate() {
+                let Some(net) = net else {
+                    continue;
+                };
+                let Some(instance) = self.data.nets.get(net.index()) else {
+                    return Err(WorldError::Invariant("element net is vacant"));
+                };
+                let terminals = instance
+                    .terminals
+                    .iter()
+                    .filter(|terminal| {
+                        terminal.element == handle && terminal.port.index() as usize == port
+                    })
+                    .count();
+                if terminals != 1 {
+                    return Err(WorldError::Invariant("element net backreference"));
+                }
+            }
+        }
+
+        for (index, net) in self.data.nets.iter() {
+            let handle = Id::new(index);
+            for (position, terminal) in net.terminals.iter().enumerate() {
+                if net.terminals[..position].contains(terminal) {
+                    return Err(WorldError::Invariant("duplicate terminal in net"));
+                }
+                self.check_port(*terminal)
+                    .map_err(|_| WorldError::Invariant("net terminal does not resolve"))?;
+                let element = self
+                    .data
+                    .elements
+                    .get(terminal.element.index())
+                    .ok_or(WorldError::Invariant("net terminal does not resolve"))?;
+                if !matches!(
+                    element.nets.get(terminal.port.index() as usize),
+                    Some(Some(back)) if *back == handle
+                ) {
+                    return Err(WorldError::Invariant("net terminal backreference"));
+                }
+            }
+        }
+
+        for (index, line) in self.data.lines.iter() {
+            let handle = Id::new(index);
+            let definition = self
+                .pack
+                .line_def
+                .get(line.proto)
+                .ok_or(WorldError::Invariant("line prototype is not in the registry"))?;
+            if line.params.len() != definition.params.len() {
+                return Err(WorldError::Invariant("line parameter count"));
+            }
+            for (param, value) in definition.params.iter().zip(line.params.iter()) {
+                if !param.typ.accepts(value) {
+                    return Err(WorldError::Invariant("line parameter type"));
+                }
+            }
+            self.check_port(line.from_port)
+                .map_err(|_| WorldError::Invariant("line endpoint does not resolve"))?;
+            self.check_port(line.to_port)
+                .map_err(|_| WorldError::Invariant("line endpoint does not resolve"))?;
+            if line.from_port.element == line.to_port.element {
+                return Err(WorldError::Invariant(
+                    "line endpoints belong to the same element",
+                ));
+            }
+            if line.from_port > line.to_port {
+                return Err(WorldError::Invariant("line endpoint order"));
+            }
+            let mut seen: Vec<WaypointPortRef> = Vec::with_capacity(line.waypoints.len());
+            for (position, waypoint) in line.waypoints.iter().enumerate() {
+                if seen.contains(waypoint) {
+                    return Err(WorldError::Invariant("duplicate waypoint on line"));
+                }
+                seen.push(*waypoint);
+                let element = self
+                    .data
+                    .elements
+                    .get(waypoint.element.index())
+                    .ok_or(WorldError::Invariant("line waypoint does not resolve"))?;
+                let element_definition =
+                    self.pack
+                        .element_def
+                        .get(element.proto)
+                        .ok_or(WorldError::Invariant(
+                            "line waypoint prototype is not in the registry",
+                        ))?;
+                if waypoint.waypoint >= element_definition.waypoint_count {
+                    return Err(WorldError::Invariant("line waypoint index"));
+                }
+                let Some(Some(reference)) = element.waypoints_lines.get(waypoint.waypoint as usize)
+                else {
+                    return Err(WorldError::Invariant("line waypoint backreference"));
+                };
+                if reference.line != handle {
+                    return Err(WorldError::Invariant("line waypoint backreference"));
+                }
+                if reference.waypoint as usize != position {
+                    return Err(WorldError::Invariant("line waypoint position"));
+                }
+            }
+            if let Some(group) = line.group {
+                if !self.data.line_groups.contains(group.index()) {
+                    return Err(WorldError::Invariant("line group is vacant"));
+                }
+            }
+            if line.schematic.len() < 2 {
+                return Err(WorldError::Invariant("line schematic is too short"));
+            }
+        }
+
+        Ok(())
     }
 
     /// Checks that an endpoint addresses an existing element and a declared
     /// external port.
     #[allow(dead_code)]
     fn check_port(&self, terminal: ElementPortRef) -> Result<(), WorldError> {
-        let _ = terminal;
-        todo!("check_port")
+        let element = self
+            .data
+            .elements
+            .get(terminal.element.index())
+            .ok_or(WorldError::Vacant)?;
+        let definition = self
+            .pack
+            .element_def
+            .get(element.proto)
+            .ok_or(WorldError::UnknownProto)?;
+        if usize::from(terminal.port.index()) >= definition.ports.len() {
+            return Err(WorldError::PortOutOfRange);
+        }
+        Ok(())
     }
 }
 
@@ -1539,6 +1723,44 @@ fn union_sets(parent: &mut [usize], left: usize, right: usize) {
     }
 }
 
+/// Writes a slab slot by slot: the `u32` slot count, then one `u8` tag per slot
+/// (`0` vacant, `1` occupied) followed by the value when occupied.
+fn encode_slab<T: Encode, W: Write + ?Sized>(
+    slab: &Slab<T>,
+    sink: &mut W,
+) -> Result<(), CodecError<W::Err>> {
+    let count = u32::try_from(slab.capacity()).map_err(|_| CodecError::Unsupported)?;
+    count.encode(sink)?;
+    for index in 0..count {
+        match slab.entry(index) {
+            Some(Entry::Occupied { value }) => {
+                1u8.encode(sink)?;
+                value.encode(sink)?;
+            }
+            Some(Entry::Vacant { .. }) => 0u8.encode(sink)?,
+            None => return Err(CodecError::Malformed),
+        }
+    }
+    Ok(())
+}
+
+/// Reads a slab written by [`encode_slab`]; the free list is rebuilt by
+/// [`Slab::from_entries`].
+fn decode_slab<T: Decode, R: Read + ?Sized>(source: &mut R) -> Result<Slab<T>, CodecError<R::Err>> {
+    let count = u32::decode(source)?;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        match u8::decode(source)? {
+            0 => entries.push(Entry::Vacant { next: None }),
+            1 => entries.push(Entry::Occupied {
+                value: T::decode(source)?,
+            }),
+            _ => return Err(CodecError::Malformed),
+        }
+    }
+    Ok(Slab::from_entries(entries))
+}
+
 /// Encodes a world together with the behavior pack it owns.
 ///
 /// Layout: the [`BehaviorPack`] first (schema version, content hash and every
@@ -1555,8 +1777,13 @@ fn union_sets(parent: &mut [usize], left: usize, right: usize) {
 /// encoded.
 impl Encode for World {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (sink, self);
-        todo!("write the behavior pack, the terrain, the simulation state and the arenas")
+        self.pack.encode(sink)?;
+        self.data.terrain.encode(sink)?;
+        self.data.sim.encode(sink)?;
+        encode_slab(&self.data.nets, sink)?;
+        encode_slab(&self.data.elements, sink)?;
+        encode_slab(&self.data.lines, sink)?;
+        encode_slab(&self.data.line_groups, sink)
     }
 }
 
@@ -1570,8 +1797,20 @@ impl Encode for World {
 /// content. The resource pack takes no part in the save.
 impl Decode for World {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the behavior pack, the terrain, the simulation state and the arenas")
+        let pack = BehaviorPack::decode(source)?;
+        let world = World {
+            pack,
+            data: WorldData {
+                terrain: Terrain::decode(source)?,
+                sim: SimState::decode(source)?,
+                nets: decode_slab(source)?,
+                elements: decode_slab(source)?,
+                lines: decode_slab(source)?,
+                line_groups: decode_slab(source)?,
+            },
+        };
+        world.check_invariants().map_err(|_| CodecError::Malformed)?;
+        Ok(world)
     }
 }
 
@@ -1810,8 +2049,13 @@ impl<E> Default for Workspace<E> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DocumentStatus, SimState};
-    use crate::registry::tile::TileRegistry;
+    use ccineud_util::io::{Decode, Encode, Error as CodecError};
+    use ccineud_util::palette::PalettedContainer;
+
+    use super::terrain::{Terrain, TerrainRegion, TilePos};
+    use super::{DocumentStatus, SimState, World, WorldError};
+    use crate::math::Vec2;
+    use crate::registry::tile::{TileRegistry, TileStateId};
     use crate::registry::{BehaviorPack, ContentHash, Registry, SCHEMA_VERSION};
 
     fn empty_behavior_pack() -> BehaviorPack {
@@ -1828,7 +2072,123 @@ mod tests {
 
     #[test]
     fn a_new_world_is_paused_at_zero_and_owns_its_behavior_pack() {
-        todo!()
+        let pack = empty_behavior_pack();
+        let world = World::new(pack.clone());
+        assert_eq!(world.behavior_pack(), &pack);
+        assert_eq!(world.data.sim, SimState::new());
+        assert_eq!(world.data.sim.status, DocumentStatus::Paused);
+        assert_eq!(world.data.sim.time, 0.0);
+        assert!(world.data.nets.is_empty());
+        assert!(world.data.elements.is_empty());
+        assert!(world.data.lines.is_empty());
+        assert!(world.data.line_groups.is_empty());
+        assert!(world.data.terrain.regions.is_empty());
+        assert_eq!(world.check_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn an_empty_world_round_trips_byte_for_byte() {
+        let world = World::new(empty_behavior_pack());
+        let bytes = world.to_bytes().unwrap();
+        let decoded = World::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, world);
+        assert_eq!(decoded.check_invariants(), Ok(()));
+        assert_eq!(decoded.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_damaged_object_arena_is_rejected() {
+        let mut truncated = empty_behavior_pack().to_bytes().unwrap();
+        Terrain::default().encode(&mut truncated).unwrap();
+        SimState::new().encode(&mut truncated).unwrap();
+        2u32.encode(&mut truncated).unwrap();
+        assert!(World::from_bytes(&truncated).is_err());
+
+        let mut bad_tag = empty_behavior_pack().to_bytes().unwrap();
+        Terrain::default().encode(&mut bad_tag).unwrap();
+        SimState::new().encode(&mut bad_tag).unwrap();
+        1u32.encode(&mut bad_tag).unwrap();
+        2u8.encode(&mut bad_tag).unwrap();
+        assert!(matches!(
+            World::from_bytes(&bad_tag),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn a_terrain_state_outside_the_pack_is_rejected() {
+        let mut world = World::new(empty_behavior_pack());
+        let mut terrain = Terrain::new(1.0);
+        terrain
+            .add_region(TerrainRegion {
+                origin: TilePos::new(0, 0),
+                size: Vec2::new(1, 1),
+                tiles: PalettedContainer::new(1, TileStateId::new(0)),
+            })
+            .unwrap();
+        world.data.terrain = terrain;
+        assert!(matches!(
+            world.check_invariants(),
+            Err(WorldError::Invariant(_))
+        ));
+        let bytes = world.to_bytes().unwrap();
+        assert!(matches!(
+            World::from_bytes(&bytes),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "content")]
+    fn an_edited_world_round_trips_byte_for_byte() {
+        use super::{ElementPortRef, Transform};
+        use crate::content::{BuiltinContent, ContentSource};
+        use crate::math::SchematicPlacement;
+        use crate::registry::element::ElementPort;
+
+        let pack = BuiltinContent::new().build().unwrap();
+        let bus = pack.element_def.find("element.bus").unwrap();
+        let load = pack.element_def.find("element.load").unwrap();
+        let overhead = pack.line_def.find("line.overhead").unwrap();
+        let mut world = World::new(pack);
+        let a = world
+            .add_element(bus, Transform::IDENTITY, SchematicPlacement::IDENTITY)
+            .unwrap();
+        let b = world
+            .add_element(load, Transform::IDENTITY, SchematicPlacement::IDENTITY)
+            .unwrap();
+        let from = ElementPortRef {
+            element: a,
+            port: ElementPort::new(0),
+        };
+        let to = ElementPortRef {
+            element: b,
+            port: ElementPort::new(0),
+        };
+        let _empty_net = world.add_net();
+        world.connect(from, to).unwrap();
+        let line = world
+            .add_line(
+                overhead,
+                from,
+                to,
+                Vec::new(),
+                Vec::new(),
+                vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)],
+            )
+            .unwrap();
+        let group = world.add_line_group();
+        world.set_line_group(line, Some(group)).unwrap();
+        assert_eq!(world.check_invariants(), Ok(()));
+
+        let bytes = world.to_bytes().unwrap();
+        let decoded = World::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.check_invariants(), Ok(()));
+        assert_eq!(decoded.data.elements.len(), 2);
+        assert_eq!(decoded.data.nets.len(), 2);
+        assert_eq!(decoded.data.lines.len(), 1);
+        assert_eq!(decoded.data.line_groups.len(), 1);
+        assert_eq!(decoded.to_bytes().unwrap(), bytes);
     }
 
     #[test]
@@ -1880,10 +2240,57 @@ impl Decode for ElementInternalNet {
     }
 }
 
+/// Writes element waypoint slots in slot order with the usual `Option` tag;
+/// [`WaypointNodeRef`] has no codec of its own because it only appears here.
+fn encode_waypoint_slots<W: Write + ?Sized>(
+    slots: &[Option<WaypointNodeRef>],
+    sink: &mut W,
+) -> Result<(), CodecError<W::Err>> {
+    let count = u32::try_from(slots.len()).map_err(|_| CodecError::Unsupported)?;
+    count.encode(sink)?;
+    for slot in slots {
+        match slot {
+            None => 0u8.encode(sink)?,
+            Some(reference) => {
+                1u8.encode(sink)?;
+                reference.line.encode(sink)?;
+                reference.waypoint.encode(sink)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads element waypoint slots written by [`encode_waypoint_slots`].
+fn decode_waypoint_slots<R: Read + ?Sized>(
+    source: &mut R,
+) -> Result<Vec<Option<WaypointNodeRef>>, CodecError<R::Err>> {
+    let count = u32::decode(source)?;
+    let mut slots = Vec::with_capacity(count.min(4096) as usize);
+    for _ in 0..count {
+        match u8::decode(source)? {
+            0 => slots.push(None),
+            1 => slots.push(Some(WaypointNodeRef {
+                line: Id::decode(source)?,
+                waypoint: u32::decode(source)?,
+            })),
+            _ => return Err(CodecError::Malformed),
+        }
+    }
+    Ok(slots)
+}
+
 impl Encode for Element {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the element in declaration order")
+        self.proto.encode(sink)?;
+        self.display_name.as_ref().encode(sink)?;
+        self.params.encode(sink)?;
+        self.internal_nets.encode(sink)?;
+        self.node_count.encode(sink)?;
+        self.nets.encode(sink)?;
+        encode_waypoint_slots(&self.waypoints_lines, sink)?;
+        self.transform.encode(sink)?;
+        self.schematic.encode(sink)
     }
 }
 
@@ -1892,15 +2299,30 @@ impl Encode for Element {
 /// after the pack has been read, not here.
 impl Decode for Element {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the element in declaration order")
+        Ok(Element {
+            proto: RegistryId::<ElementDef>::decode(source)?,
+            display_name: String::decode(source)?.into_boxed_str(),
+            params: Vec::<Value>::decode(source)?,
+            internal_nets: Vec::<ElementInternalNet>::decode(source)?,
+            node_count: u32::decode(source)?,
+            nets: Vec::<Option<Id<Net>>>::decode(source)?,
+            waypoints_lines: decode_waypoint_slots(source)?,
+            transform: Transform::decode(source)?,
+            schematic: SchematicPlacement::decode(source)?,
+        })
     }
 }
 
 impl Encode for Line {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the line in declaration order")
+        self.proto.encode(sink)?;
+        self.display_name.as_ref().encode(sink)?;
+        self.from_port.encode(sink)?;
+        self.to_port.encode(sink)?;
+        self.waypoints.encode(sink)?;
+        self.params.encode(sink)?;
+        self.schematic.encode(sink)?;
+        self.group.encode(sink)
     }
 }
 
@@ -1908,8 +2330,16 @@ impl Encode for Line {
 /// so they run after the whole world has been decoded.
 impl Decode for Line {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the line in declaration order")
+        Ok(Line {
+            proto: RegistryId::<LineDef>::decode(source)?,
+            display_name: String::decode(source)?.into_boxed_str(),
+            from_port: ElementPortRef::decode(source)?,
+            to_port: ElementPortRef::decode(source)?,
+            waypoints: Vec::<WaypointPortRef>::decode(source)?,
+            params: Vec::<Value>::decode(source)?,
+            schematic: Vec::<Vec2<f32>>::decode(source)?,
+            group: Option::<Id<LineGroup>>::decode(source)?,
+        })
     }
 }
 
@@ -1972,15 +2402,21 @@ impl Decode for DocumentStatus {
 /// Encoded in declaration order: `world`, `title`, `path`, `dirty`.
 impl Encode for SharedDocumentPart {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the shared document part in declaration order")
+        self.world.encode(sink)?;
+        self.title.encode(sink)?;
+        self.path.encode(sink)?;
+        self.dirty.encode(sink)
     }
 }
 
 impl Decode for SharedDocumentPart {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the shared document part in declaration order")
+        Ok(SharedDocumentPart {
+            world: World::decode(source)?,
+            title: Str::decode(source)?,
+            path: Option::<Str>::decode(source)?,
+            dirty: bool::decode(source)?,
+        })
     }
 }
 

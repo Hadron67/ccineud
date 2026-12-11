@@ -78,7 +78,7 @@
 | 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | done |
 | 5 | `common`: `world/{terrain,geometry}.rs` | done |
 | 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | done |
-| 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | pending |
+| 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | done |
 | 8 | `main`: `world.rs`（`WorldCircuit` 与 core 网表装配） | pending |
 | 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | pending |
 | 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | pending |
@@ -552,3 +552,66 @@
     proto 优先，其余方法按参数顺序。
   - `apply_preset` 的 `i32` 区域坐标上限检查是新增保护（doc 未规定），用于避免生成不可寻址的
     cell 坐标。
+
+### 阶段 7：common 世界不变量与世界编解码
+
+- **范围**：`ccineud-common/src/world/mod.rs` 剩余的 11 处 `todo!()`：`World::check_invariants`、
+  私有 `World::check_port`、`impl Encode/Decode for World`、`Element`、`Line`、`SharedDocumentPart`，
+  以及 `tests` 模块中 `a_new_world_is_paused_at_zero_and_owns_its_behavior_pack` 的测试体。未改动
+  任何既有签名、字段、枚举变体与 doc 注释，也未改动本文件其它已实现代码与其它源文件；新增项均为
+  文件内私有辅助（`encode_slab`/`decode_slab`、`encode_waypoint_slots`/`decode_waypoint_slots`）。
+- **决定**：
+  - `Slab<T>` 布局：先写 `u32` 槽数（即 `Slab::capacity`），再按槽位序写 `u8` 标签
+    （`0` 空槽、`1` 占用）与占用值；解码用 `Slab::from_entries`，空槽写
+    `Entry::Vacant { next: None }`，空闲链由 `from_entries` 重算。解码不按数量预分配，
+    损坏的长度前缀最多在读到输入末尾时报错。
+  - `World` 布局：`BehaviorPack` → `Terrain` → `SimState` → nets → elements → lines →
+    line_groups（固定顺序）。`World::decode` 先解行为包（`BehaviorPack::decode` 已校验
+    `SCHEMA_VERSION`），再解其余部分并直接构造（`pack` 字段私有），最后调用
+    `check_invariants`，任何失败都映射为 `CodecError::Malformed`。不额外比对 `content_hash`，
+    因为它由 `ccineud-main` 的 `validate_packs` 负责，测试中的手工包也来不及维护该字段。
+  - `Element`/`Line` 严格按字段声明顺序编解码：`Box<str>` 走 `&str` 布局、`Option` 走
+    `u8` 标签（含 `Element::nets`、`Line::group`）。`WaypointNodeRef` 没有独立编解码实现，
+    但只出现在 `Element::waypoints_lines`，故由私有 `encode_waypoint_slots`/
+    `decode_waypoint_slots` 手写「`u32` 数量 + 每槽 `u8` 标签 + `line`/`waypoint`」，避免新增
+    对公开类型的 trait impl。定义相关校验（参数数量/类型、端口与节点范围）不在 `Element`/
+    `Line` 的 `Decode` 里做，统一留给 `World::decode` 的 `check_invariants`。
+  - `SharedDocumentPart` 布局：`world` → `title` → `path`（`Option<Str>`，`u8` 标签）→ `dirty`。
+  - `check_invariants` 非递归，顺序为地形 → sim → 元素 → 网 → 线路：
+    - 地形先走 `Terrain::check_invariants`（失败返回 `WorldError::Terrain`），再逐 cell
+      对照 `pack.tiles.contains_state`（失败 `Invariant`）。
+    - sim：`steps_per_tick > 0`、`time` 有限且 ≥ 0、`start_time_of_day` 有限；`status` 由枚举
+      保证合法。
+    - 元素：proto 存在、参数数量与逐项 `Type::accepts`、`internal_nets` 与 `node_count` 精确等于
+      `plan_internal_nets` 重算结果（同时校验槽位索引）、节点号小于 `node_count`、`nets.len()`
+      等于端口数、`waypoints_lines.len()` 等于 waypoint 数；每个已接端口对应一个活网，且该网恰好
+      有一条指向该端口的终端。
+    - 网：终端无重复、逐条解析元素存在/端口在范围（复用 `check_port`）、元素 `nets[port]` 回指
+      本网。
+    - 线路：proto 存在、参数数量与类型、两端解析、不同元素、`from_port <= to_port`、waypoint
+      存在/索引在范围/无重复/回指本线路且位置一致、`group` 是活组、`schematic.len() >= 2`。
+    - 失败信息统一为简短的英文 `&'static str`，指出违反的条目。
+  - `check_port`：元素存在（否则 `Vacant`）、proto 存在（`UnknownProto`）、端口索引小于
+    `def.ports.len()`（否则 `PortOutOfRange`）；供 `check_invariants` 复用。按约束未改动已有的
+    `check_terminal`，两者逻辑重复但都属于既有/规定实现。
+  - 单测：新世界用例断言持有同一行为包、`sim` 为暂停且时间 0、四个 arena 与地形为空、
+    `check_invariants` 通过。另补 4 个精简用例：空世界编码→解码→再编码字节相同；损坏的 arena
+    槽数（截断）与非法槽标签被 `decode` 拒绝；地形 cell 状态不在空瓦片表中时
+    `check_invariants` 与 `decode` 都拒绝；`content` feature 下用内置包做
+    add_net/add_element/connect/add_line/add_line_group 后的往返（再编码字节相同、不变量通过）。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅既有 warning）。
+  - `cargo test -p ccineud-common --features content`：35 通过、0 失败；`ccineud-common` 至此全绿。
+  - `cargo test -p ccineud-core` 全绿（6 通过、2 ignored；其余测试二进制同样通过）。
+  - 未运行全局 `cargo fmt`：仓库既有代码（如 `registry/mod.rs`）本身不是 rustfmt-clean，格式化会
+    改动本阶段范围外的文件；新增代码手工保持与周围风格一致。
+- **遗留**：
+  - `Str` 仍是解码成 `Dynamic`，因此内置包世界往返不能断言结构相等（参数名会从 `Static` 变
+    `Dynamic`），用例改为断言「再编码字节相同 + 不变量通过 + arena 规模一致」；这是
+    `ccineud-util` 的既有行为。
+  - 解码不做尺寸上限（与阶段 5 的地形解码一致）：极大的 arena 槽数/地形区域会按声明的规模尝试
+    读取/分配，输入耗尽即 `Malformed`；当前存档来源受内容哈希约束，暂未加额外上限。
+  - `check_invariants` 对地形几何错误返回 `WorldError::Terrain`（保留 `TerrainError` 的细节），
+    其余不变量返回 `WorldError::Invariant`；`World::decode` 不区分二者，统一 `Malformed`。
+  - `check_port` 与 `check_terminal` 逻辑重复（前者是本阶段规定的实现，后者是阶段 6 已实现且
+    被大量调用）；如后续允许改动既有函数，可让其中一个委托另一个。
