@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 
 use crate::compile::{Compiled, CompiledMeasure, InterfaceColumn};
 use crate::config::HMode;
-use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::linalg::{Mat, SparseLu, SymbolicLu};
 use crate::model::{Channel, Coefficients};
@@ -22,6 +21,7 @@ use super::coeff::{
     assemble_block, fill_all_coefficients, install_block, refresh_element, BuildCtx,
 };
 use super::ClusterNumeric;
+use super::NumericError;
 
 /// The numeric product: coefficients, factors, `H_y` and solve scratch.
 #[derive(Debug)]
@@ -54,7 +54,7 @@ impl Numeric {
         compiled: &Compiled,
         netlist: &crate::model::Netlist,
         ctx: BuildCtx,
-    ) -> Result<Numeric, Diagnostics> {
+    ) -> Result<Numeric, NumericError> {
         Numeric::build_with(compiled, netlist, ctx, HMode::MeasurementRows)
     }
 
@@ -64,7 +64,7 @@ impl Numeric {
         netlist: &crate::model::Netlist,
         ctx: BuildCtx,
         h_mode: HMode,
-    ) -> Result<Numeric, Diagnostics> {
+    ) -> Result<Numeric, NumericError> {
         let coefficients = fill_all_coefficients(compiled, netlist, ctx)?;
         let mut clusters: Vec<ClusterNumeric> = (0..compiled.clusters.len())
             .map(|_| ClusterNumeric::default())
@@ -78,19 +78,11 @@ impl Numeric {
                 matrices,
             );
         }
-        let mut diagnostics: Diagnostics = Vec::new();
         for cluster_index in 0..clusters.len() {
             let symbolic = compiled.clusters[cluster_index].symbolic.as_ref();
             for channel in Channel::iter() {
-                if let Err(block_diagnostics) =
-                    factor_block(symbolic, &mut clusters, cluster_index, channel)
-                {
-                    diagnostics.extend(block_diagnostics);
-                }
+                factor_block(symbolic, &mut clusters, cluster_index, channel)?;
             }
-        }
-        if has_error(&diagnostics) {
-            return Err(diagnostics);
         }
         for block in &compiled.blocks {
             clusters[block.cluster as usize].rebuilds[block.channel.index()] += 1;
@@ -134,10 +126,9 @@ impl Numeric {
         netlist: &crate::model::Netlist,
         ctx: BuildCtx,
         blocks: &BTreeSet<(u32, Channel)>,
-    ) -> Result<(), Diagnostics> {
+    ) -> Result<(), NumericError> {
         debug_assert_eq!(self.dt, ctx.dt);
         debug_assert_eq!(self.scheme, ctx.scheme);
-        let mut diagnostics = Diagnostics::new();
         for &(cluster_index, channel) in blocks {
             let Some(cluster) = compiled.clusters.get(cluster_index as usize) else {
                 continue;
@@ -169,15 +160,12 @@ impl Numeric {
                 matrices,
             );
             let symbolic = compiled.clusters[cluster_index as usize].symbolic.as_ref();
-            if let Err(block_diagnostics) = factor_block(
+            factor_block(
                 symbolic,
                 &mut self.clusters,
                 cluster_index as usize,
                 channel,
-            ) {
-                diagnostics.extend(block_diagnostics);
-                continue;
-            }
+            )?;
             self.clusters[cluster_index as usize].rebuilds[channel.index()] += 1;
             let block = &compiled.blocks[block_index];
             clear_hy_rows(&mut self.hy, compiled, block);
@@ -191,9 +179,6 @@ impl Numeric {
                 &mut self.hy,
                 self.full_h.as_mut(),
             );
-        }
-        if has_error(&diagnostics) {
-            return Err(diagnostics);
         }
         Ok(())
     }
@@ -273,7 +258,7 @@ fn factor_block(
     clusters: &mut [ClusterNumeric],
     cluster_index: usize,
     channel: Channel,
-) -> Result<(), Diagnostics> {
+) -> Result<(), NumericError> {
     let Some(symbolic) = symbolic else {
         return Ok(());
     };
@@ -285,8 +270,11 @@ fn factor_block(
                 .map(|k| symbolic.factor(k));
             match factor {
                 Some(Ok(lu)) => clusters[cluster_index].lu_dc = Some(lu),
-                Some(Err(error)) => {
-                    return Err(factor_diagnostics(cluster_index, channel, error.step))
+                Some(Err(_)) => {
+                    return Err(NumericError::Singular {
+                        cluster: cluster_index as u32,
+                        channel,
+                    })
                 }
                 None => {}
             }
@@ -298,22 +286,17 @@ fn factor_block(
                 .map(|k| symbolic.factor(k));
             match factor {
                 Some(Ok(lu)) => clusters[cluster_index].lu_ac = Some(lu),
-                Some(Err(error)) => {
-                    return Err(factor_diagnostics(cluster_index, channel, error.step))
+                Some(Err(_)) => {
+                    return Err(NumericError::Singular {
+                        cluster: cluster_index as u32,
+                        channel,
+                    })
                 }
                 None => {}
             }
         }
     }
     Ok(())
-}
-
-fn factor_diagnostics(cluster: usize, channel: Channel, step: u32) -> Diagnostics {
-    vec![
-        Diagnostic::error(Code::NumericSingular).with_message(format!(
-            "numeric LU pivot vanished at step {step} ({channel:?}, cluster {cluster})"
-        )),
-    ]
 }
 
 /// Clears the `H_y` rows of one block before recomputing them.
@@ -482,26 +465,26 @@ mod tests {
     fn both_channel_cache() -> (Netlist, crate::compile::Compiled) {
         let mut netlist = Netlist::new();
         let g = netlist.add_node();
-        netlist.set_preferred_reference(g, true).unwrap();
+        netlist.set_preferred_reference(g, true);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let b = netlist.add_node();
         let ac_source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
             Complex64::new(1.0, 0.0),
         ))));
-        netlist.connect(ac_source, 0, b).unwrap();
-        netlist.connect(ac_source, 1, g).unwrap();
+        netlist.connect(ac_source, 0, b);
+        netlist.connect(ac_source, 1, g);
         let coupling = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(coupling, 0, a).unwrap();
-        netlist.connect(coupling, 1, b).unwrap();
+        netlist.connect(coupling, 0, a);
+        netlist.connect(coupling, 1, b);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
         let capacitor = netlist.add_element(ElementData::capacitor(0.001));
-        netlist.connect(capacitor, 0, a).unwrap();
-        netlist.connect(capacitor, 1, g).unwrap();
+        netlist.connect(capacitor, 0, a);
+        netlist.connect(capacitor, 1, g);
         let compiled = compile(&netlist, [false, false], 0).expect("compiles");
         (netlist, compiled)
     }

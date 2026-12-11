@@ -11,7 +11,7 @@
 //! composes these codecs.
 
 use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};
-use crate::diag::{Code, Diagnostic, Severity};
+use crate::diag::{Warning, WarningKind};
 use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::model::{
@@ -25,72 +25,49 @@ use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 use ccineud_util::set::Set;
 use ccineud_util::slab::{Entry, Slab};
 
-impl<E> From<CodecError<E>> for Code {
-    fn from(error: CodecError<E>) -> Code {
-        match error {
-            CodecError::Io(_) | CodecError::Malformed => Code::MalformedState,
-            CodecError::Unsupported => Code::StateEncodingUnsupported,
-        }
-    }
-}
-
 fn encode_len<W: Write + ?Sized>(len: usize, sink: &mut W) -> Result<(), CodecError<W::Err>> {
     let len = u32::try_from(len).map_err(|_| CodecError::Unsupported)?;
     len.encode(sink)
 }
 
 // ---------------------------------------------------------------------------
-// Diagnostics and small enums
+// Warnings and small enums
 // ---------------------------------------------------------------------------
 
-impl Encode for Severity {
+impl Encode for WarningKind {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        (*self as u8).encode(sink)
+        let tag: u8 = match self {
+            WarningKind::LimitSaturated => 0,
+            WarningKind::StepRejected => 1,
+            WarningKind::FrequencyUpdateSkipped => 2,
+        };
+        tag.encode(sink)
     }
 }
 
-impl Decode for Severity {
+impl Decode for WarningKind {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         match u8::decode(source)? {
-            0 => Ok(Severity::Error),
-            1 => Ok(Severity::Warning),
-            2 => Ok(Severity::Info),
+            0 => Ok(WarningKind::LimitSaturated),
+            1 => Ok(WarningKind::StepRejected),
+            2 => Ok(WarningKind::FrequencyUpdateSkipped),
             _ => Err(CodecError::Malformed),
         }
     }
 }
 
-impl Encode for Code {
+impl Encode for Warning {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.as_u16().encode(sink)
+        self.kind.encode(sink)?;
+        self.element.encode(sink)
     }
 }
 
-impl Decode for Code {
+impl Decode for Warning {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let value = u16::decode(source)?;
-        Code::from_u16(value).ok_or(CodecError::Malformed)
-    }
-}
-
-impl Encode for Diagnostic {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.severity.encode(sink)?;
-        self.code.encode(sink)?;
-        self.nodes.encode(sink)?;
-        self.elements.encode(sink)?;
-        self.message.encode(sink)
-    }
-}
-
-impl Decode for Diagnostic {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Diagnostic {
-            severity: Severity::decode(source)?,
-            code: Code::decode(source)?,
-            nodes: Vec::<Id<Node>>::decode(source)?,
-            elements: Vec::<Id<Element>>::decode(source)?,
-            message: String::decode(source)?,
+        Ok(Warning {
+            kind: WarningKind::decode(source)?,
+            element: Option::<Id<Element>>::decode(source)?,
         })
     }
 }
@@ -671,7 +648,7 @@ impl Decode for State {
             y: Vec::<f64>::decode(source)?,
             y_prev: Vec::<f64>::decode(source)?,
             columns: Vec::<f64>::decode(source)?,
-            warnings: Vec::<Diagnostic>::decode(source)?,
+            warnings: Vec::<Warning>::decode(source)?,
             numbering_version: 0,
             columns_dirty: true,
         })
@@ -681,8 +658,8 @@ impl Decode for State {
 #[cfg(test)]
 mod tests {
     use super::{
-        Channel, Code, Complex64, Config, Diagnostic, ElementData, Generator, HMode, InitTarget,
-        InitialPlan, InitialValue, Lcc, Mat, Netlist, Scheme, Segment, State, Vsc,
+        Channel, Complex64, Config, ElementData, Generator, HMode, InitTarget, InitialPlan,
+        InitialValue, Lcc, Mat, Netlist, Scheme, Segment, State, Vsc, Warning, WarningKind,
     };
     use crate::model::{Element, Node};
     use ccineud_util::id::Id;
@@ -721,33 +698,33 @@ mod tests {
     fn sample_netlist() -> Netlist {
         let mut netlist = Netlist::new();
         let g = netlist.add_node();
-        netlist.set_preferred_reference(g, true).unwrap();
+        netlist.set_preferred_reference(g, true);
         let a = netlist.add_node();
         let b = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor_network(
             Mat::from_rows(&[&[1.0, 0.5], &[0.5, 2.0]]).unwrap(),
         ));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, b).unwrap();
-        netlist.connect(resistor, 2, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, b);
+        netlist.connect(resistor, 2, g);
         let capacitor = netlist.add_element(ElementData::capacitor_network(
             Mat::from_rows(&[&[1.0]]).unwrap(),
         ));
-        netlist.connect(capacitor, 0, b).unwrap();
-        netlist.connect(capacitor, 1, g).unwrap();
+        netlist.connect(capacitor, 0, b);
+        netlist.connect(capacitor, 1, g);
         let mutual = netlist.add_element(ElementData::mutual_network(
             vec![0.1],
             1.0,
             Mat::from_rows(&[&[1.0]]).unwrap(),
         ));
-        netlist.connect(mutual, 0, b).unwrap();
-        netlist.connect(mutual, 1, g).unwrap();
+        netlist.connect(mutual, 0, b);
+        netlist.connect(mutual, 1, g);
         let current = netlist.add_element(ElementData::current_source(Some(2.0)));
-        netlist.connect(current, 0, a).unwrap();
-        netlist.connect(current, 1, g).unwrap();
+        netlist.connect(current, 0, a);
+        netlist.connect(current, 1, g);
         let generator = netlist.add_element(ElementData::generator(Generator {
             n: 1,
             flux: 1.0,
@@ -760,8 +737,8 @@ mod tests {
             omega_ref: 1.0,
             freq_weight: 1.0,
         }));
-        netlist.connect(generator, 0, a).unwrap();
-        netlist.connect(generator, 1, g).unwrap();
+        netlist.connect(generator, 0, a);
+        netlist.connect(generator, 1, g);
         let vsc = netlist.add_element(ElementData::vsc(Vsc {
             n: 1,
             beta: 1.0,
@@ -774,10 +751,10 @@ mod tests {
             q_ref: 0.2,
             k_aw: 0.3,
         }));
-        netlist.connect(vsc, 0, a).unwrap();
-        netlist.connect(vsc, 1, g).unwrap();
-        netlist.connect(vsc, 2, b).unwrap();
-        netlist.connect(vsc, 3, g).unwrap();
+        netlist.connect(vsc, 0, a);
+        netlist.connect(vsc, 1, g);
+        netlist.connect(vsc, 2, b);
+        netlist.connect(vsc, 3, g);
         let lcc = netlist.add_element(ElementData::lcc(Lcc {
             n: 1,
             n_bridges: 1,
@@ -792,13 +769,13 @@ mod tests {
             k_aw: 0.6,
             inverter: false,
         }));
-        netlist.connect(lcc, 0, a).unwrap();
-        netlist.connect(lcc, 1, g).unwrap();
-        netlist.connect(lcc, 2, b).unwrap();
-        netlist.connect(lcc, 3, g).unwrap();
+        netlist.connect(lcc, 0, a);
+        netlist.connect(lcc, 1, g);
+        netlist.connect(lcc, 2, b);
+        netlist.connect(lcc, 3, g);
         // Leave a hole so the slab layout is exercised.
         let hole = netlist.add_element(ElementData::resistor(1.0));
-        netlist.remove_element(hole).unwrap();
+        netlist.remove_element(hole);
         netlist
     }
 
@@ -822,7 +799,9 @@ mod tests {
             omega_update_in: 0.03,
             numbering_version: 9,
             columns_dirty: false,
-            warnings: vec![Diagnostic::warning(Code::LimitSaturated).with_message("pinned")],
+            warnings: vec![
+                Warning::new(WarningKind::LimitSaturated).with_element(Id::<Element>::new(1))
+            ],
         }
     }
 
@@ -877,13 +856,14 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_round_trip() {
-        let diagnostic = Diagnostic::error(Code::ParamOutOfRange)
-            .with_node(Id::<Node>::new(1))
-            .with_element(Id::<Element>::new(2))
-            .with_message("bad");
-        let bytes = diagnostic.to_bytes().unwrap();
-        assert_eq!(Diagnostic::from_bytes(&bytes).unwrap(), diagnostic);
+    fn warnings_round_trip() {
+        let warning = Warning::new(WarningKind::StepRejected);
+        let bytes = warning.to_bytes().unwrap();
+        assert_eq!(Warning::from_bytes(&bytes).unwrap(), warning);
+        let attributed =
+            Warning::new(WarningKind::LimitSaturated).with_element(Id::<Element>::new(2));
+        let bytes = attributed.to_bytes().unwrap();
+        assert_eq!(Warning::from_bytes(&bytes).unwrap(), attributed);
     }
 
     #[test]
@@ -920,7 +900,10 @@ mod tests {
                     &crate::model::ctx::EMPTY_MAT,
                 )
             }
-            fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+            fn outputs<'a>(
+                &self,
+                _ctx: crate::model::OutputCtx<'a>,
+            ) -> (&'a [f64], &'a [WarningKind]) {
                 (&[], &[])
             }
             fn clone_box(&self) -> Box<dyn crate::model::ElementOp> {

@@ -102,9 +102,7 @@ fn potential_matrix(n: usize, rho: f64) -> Mat {
 fn build(n: usize, model: Model) -> Case {
     let mut netlist = Netlist::new();
     let earth = netlist.add_node();
-    netlist
-        .set_preferred_reference(earth, true)
-        .expect("earth is the preferred reference");
+    netlist.set_preferred_reference(earth, true);
 
     let mut phases = Vec::with_capacity(n);
     let mut grounds = Vec::with_capacity(n);
@@ -114,14 +112,14 @@ fn build(n: usize, model: Model) -> Case {
     }
 
     let source = netlist.add_element(ElementData::voltage_source(Some(SOURCE_V)));
-    netlist.connect(source, 0, phases[0]).expect("source +");
-    netlist.connect(source, 1, earth).expect("source -");
+    netlist.connect(source, 0, phases[0]);
+    netlist.connect(source, 1, earth);
 
     let mut loads = Vec::with_capacity(n);
     for k in 0..n {
         let load = netlist.add_element(ElementData::resistor(R_LOAD));
-        netlist.connect(load, 0, phases[k]).expect("load +");
-        netlist.connect(load, 1, grounds[k]).expect("load -");
+        netlist.connect(load, 0, phases[k]);
+        netlist.connect(load, 1, grounds[k]);
         loads.push(load);
     }
 
@@ -131,30 +129,26 @@ fn build(n: usize, model: Model) -> Case {
             L_LINE,
             Mat::from_rows(&[&[1.0]]).expect("1x1"),
         ));
-        netlist.connect(line, 0, phases[k]).expect("line a");
-        netlist.connect(line, 1, phases[k + 1]).expect("line b");
+        netlist.connect(line, 0, phases[k]);
+        netlist.connect(line, 1, phases[k + 1]);
     }
 
     let grounding = match model {
         Model::Star => (0..n)
             .map(|k| {
                 let element = netlist.add_element(ElementData::resistor(self_resistance()));
-                netlist.connect(element, 0, grounds[k]).expect("ground a");
-                netlist.connect(element, 1, earth).expect("ground b");
+                netlist.connect(element, 0, grounds[k]);
+                netlist.connect(element, 1, earth);
                 element
             })
             .collect(),
         Model::Dense => {
             let element =
                 netlist.add_element(ElementData::resistor_network(potential_matrix(n, RHO)));
-            for k in 0..n {
-                netlist
-                    .connect(element, k as u32, grounds[k])
-                    .expect("electrode port");
+            for (k, &node) in grounds.iter().enumerate().take(n) {
+                netlist.connect(element, k as u32, node);
             }
-            netlist
-                .connect(element, n as u32, earth)
-                .expect("reference terminal");
+            netlist.connect(element, n as u32, earth);
             vec![element]
         }
     };
@@ -278,9 +272,7 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
         Model::Dense => ElementData::resistor_network(potential_matrix(case.n, RHO * 1.01)),
     };
     let element = case.grounding[0];
-    world
-        .modify_element(element, new_data)
-        .expect("modify grounding");
+    world.modify_element(element, new_data);
     world.finish_edits().expect("commit");
     world
         .advance(DT, Scheme::Trapezoidal, MAX_ATTEMPTS)
@@ -300,7 +292,7 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
 
 fn load_current_sum(world: &mut Circuit, loads: &[Id<Element>]) -> f64 {
     let slots: Vec<u32> = {
-        let layout = world.layout().expect("layout");
+        let layout = world.layout();
         loads
             .iter()
             .map(|load| {

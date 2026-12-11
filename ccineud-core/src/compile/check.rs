@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::diag::{Code, Diagnostic, Diagnostics};
+use crate::diag::{Diagnostic, Diagnostics, IssueCode};
 use crate::model::spec::{param_in_bounds, ElementSpec, MeasureTarget, ParamType, VarRef};
 use crate::model::{Channel, Element, ElementOp, ElementPlan, ElementTerminal, Node};
 use ccineud_util::id::Id;
@@ -42,14 +42,10 @@ fn group_roles(spec: &ElementSpec) -> Vec<GroupRole> {
 fn push_element_error(
     diagnostics: &mut Diagnostics,
     element: Id<Element>,
-    code: Code,
+    code: IssueCode,
     message: &str,
 ) {
-    diagnostics.push(
-        Diagnostic::error(code)
-            .with_element(element)
-            .with_message(message),
-    );
+    diagnostics.push(Diagnostic::new(code, message).with_element(element));
 }
 
 impl Builder<'_> {
@@ -71,12 +67,31 @@ impl Builder<'_> {
                 push_element_error(
                     &mut self.diags,
                     id,
-                    Code::IndexMismatch,
+                    IssueCode::InvalidConnection,
                     "element terminal table does not match its declaration",
                 );
             }
-            for code in element.data.param_codes() {
-                self.diags.push(Diagnostic::error(code).with_element(id));
+            for issue in element.data.param_issues() {
+                let (code, message) = match issue {
+                    crate::model::element::ParamIssue::NonFinite => (
+                        IssueCode::InvalidParameter,
+                        "an element value is not finite",
+                    ),
+                    crate::model::element::ParamIssue::OutOfRange => (
+                        IssueCode::InvalidParameter,
+                        "an element value is out of range",
+                    ),
+                    crate::model::element::ParamIssue::Dimension => (
+                        IssueCode::InvalidElement,
+                        "an element matrix has the wrong dimensions",
+                    ),
+                    crate::model::element::ParamIssue::Overflow => (
+                        IssueCode::InvalidElement,
+                        "the element declaration cannot be expanded",
+                    ),
+                };
+                self.diags
+                    .push(Diagnostic::new(code, message).with_element(id));
             }
             for terminal in 0..element.terminals.len() {
                 let Some(node) = element.terminals[terminal] else {
@@ -84,9 +99,12 @@ impl Builder<'_> {
                 };
                 let Some(value) = self.netlist.nodes.get(node.index()) else {
                     self.diags.push(
-                        Diagnostic::error(Code::NodeVacant)
-                            .with_node(node)
-                            .with_element(id),
+                        Diagnostic::new(
+                            IssueCode::InvalidConnection,
+                            "a terminal references a vacant node",
+                        )
+                        .with_node(node)
+                        .with_element(id),
                     );
                     continue;
                 };
@@ -95,10 +113,12 @@ impl Builder<'_> {
                     .contains(&ElementTerminal::new(id, terminal as u32))
                 {
                     self.diags.push(
-                        Diagnostic::error(Code::IndexMismatch)
-                            .with_node(node)
-                            .with_element(id)
-                            .with_message("node does not list the terminal in its reverse index"),
+                        Diagnostic::new(
+                            IssueCode::InvalidConnection,
+                            "node does not list the terminal in its reverse index",
+                        )
+                        .with_node(node)
+                        .with_element(id),
                     );
                 }
             }
@@ -115,19 +135,24 @@ impl Builder<'_> {
             for terminal in node.terminals.iter() {
                 let Some(element) = self.netlist.elements.get(terminal.element_id.index()) else {
                     self.diags.push(
-                        Diagnostic::error(Code::ElementVacant)
-                            .with_node(node_id)
-                            .with_element(terminal.element_id),
+                        Diagnostic::new(
+                            IssueCode::InvalidConnection,
+                            "a reverse-index entry references a vacant element",
+                        )
+                        .with_node(node_id)
+                        .with_element(terminal.element_id),
                     );
                     continue;
                 };
                 match element.terminals.get(terminal.terminal_id as usize) {
                     Some(Some(linked)) if *linked == node_id => {}
                     _ => self.diags.push(
-                        Diagnostic::error(Code::IndexMismatch)
-                            .with_node(node_id)
-                            .with_element(terminal.element_id)
-                            .with_message("reverse index disagrees with the element terminal"),
+                        Diagnostic::new(
+                            IssueCode::InvalidConnection,
+                            "reverse index disagrees with the element terminal",
+                        )
+                        .with_node(node_id)
+                        .with_element(terminal.element_id),
                     ),
                 }
             }
@@ -161,7 +186,7 @@ impl Builder<'_> {
                     push_element_error(
                         &mut self.diags,
                         id,
-                        Code::PlanRowMismatch,
+                        IssueCode::InvalidElement,
                         "plan rows do not match group currents + extra unknowns",
                     );
                 }
@@ -173,7 +198,7 @@ impl Builder<'_> {
                 push_element_error(
                     &mut self.diags,
                     id,
-                    Code::ChannelPlanMismatch,
+                    IssueCode::InvalidElement,
                     "the DC and AC plans are not structurally identical",
                 );
             }
@@ -213,7 +238,7 @@ fn check_declaration_shape(diagnostics: &mut Diagnostics, id: Id<Element>, spec:
         push_element_error(
             diagnostics,
             id,
-            Code::ElementOverflow,
+            IssueCode::InvalidElement,
             "element declaration is structurally invalid",
         );
     }
@@ -221,7 +246,7 @@ fn check_declaration_shape(diagnostics: &mut Diagnostics, id: Id<Element>, spec:
         push_element_error(
             diagnostics,
             id,
-            Code::ElementDataInvalid,
+            IssueCode::InvalidElement,
             "an element without terminals cannot declare extra unknowns",
         );
     }
@@ -253,15 +278,19 @@ fn check_parameter_metadata(
         };
         if !value.is_finite() {
             diagnostics.push(
-                Diagnostic::error(Code::ParamNonFinite)
-                    .with_element(id)
-                    .with_message("declared parameter is not finite"),
+                Diagnostic::new(
+                    IssueCode::InvalidParameter,
+                    "declared parameter is not finite",
+                )
+                .with_element(id),
             );
         } else if !param_in_bounds(meta, value) {
             diagnostics.push(
-                Diagnostic::error(Code::ParamOutOfRange)
-                    .with_element(id)
-                    .with_message("declared parameter is outside its bounds"),
+                Diagnostic::new(
+                    IssueCode::InvalidParameter,
+                    "declared parameter is outside its bounds",
+                )
+                .with_element(id),
             );
         }
     }
@@ -273,7 +302,7 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, sp
         push_element_error(
             diagnostics,
             id,
-            Code::MeasureWithoutInterface,
+            IssueCode::InvalidElement,
             "measurements require a non-empty interface side",
         );
     }
@@ -281,7 +310,7 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, sp
         push_element_error(
             diagnostics,
             id,
-            Code::MeasureWithoutInterface,
+            IssueCode::InvalidElement,
             "frequency reporting requires a non-empty interface side",
         );
     }
@@ -294,7 +323,7 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, sp
             push_element_error(
                 diagnostics,
                 id,
-                Code::MeasureInvalid,
+                IssueCode::InvalidElement,
                 "a DC-channel measurement must be real",
             );
         }
@@ -302,7 +331,7 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, sp
             push_element_error(
                 diagnostics,
                 id,
-                Code::MeasureInvalid,
+                IssueCode::InvalidElement,
                 "measurement references an invalid terminal",
             );
         }
@@ -312,7 +341,7 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, sp
             push_element_error(
                 diagnostics,
                 id,
-                Code::MeasureInvalid,
+                IssueCode::InvalidElement,
                 "frequency report references a non-existent measurement",
             );
         }
@@ -320,7 +349,7 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, sp
             push_element_error(
                 diagnostics,
                 id,
-                Code::MeasureInvalid,
+                IssueCode::InvalidElement,
                 "frequency report weight must be finite and non-negative",
             );
         }
@@ -346,7 +375,7 @@ fn check_plan_terms(
             push_element_error(
                 diagnostics,
                 id,
-                Code::PlanSlotOutOfRange,
+                IssueCode::InvalidElement,
                 "a right-hand-side constant cannot appear in the C matrix",
             );
             continue;
@@ -361,14 +390,14 @@ fn check_plan_terms(
                 VarRef::TerminalVoltage(terminal) if terminal >= terminals => push_element_error(
                     diagnostics,
                     id,
-                    Code::PlanSlotOutOfRange,
+                    IssueCode::InvalidElement,
                     "voltage edge terminal is out of range",
                 ),
                 VarRef::TerminalVoltage(_) => {}
                 _ => push_element_error(
                     diagnostics,
                     id,
-                    Code::PlanSlotOutOfRange,
+                    IssueCode::InvalidElement,
                     "voltage edge must connect terminal voltages",
                 ),
             }
@@ -401,7 +430,7 @@ fn check_term(
         push_element_error(
             diagnostics,
             id,
-            Code::PlanSlotOutOfRange,
+            IssueCode::InvalidElement,
             "plan term references an unknown that does not exist",
         );
     }
@@ -409,7 +438,7 @@ fn check_term(
         push_element_error(
             diagnostics,
             id,
-            Code::PlanSlotOutOfRange,
+            IssueCode::InvalidElement,
             "plan term references a row outside the plan",
         );
     }
@@ -428,7 +457,7 @@ fn check_source_columns(
             push_element_error(
                 diagnostics,
                 id,
-                Code::PlanSlotOutOfRange,
+                IssueCode::InvalidElement,
                 "source column references a row outside the plan",
             );
         }
@@ -436,7 +465,7 @@ fn check_source_columns(
             push_element_error(
                 diagnostics,
                 id,
-                Code::PlanSlotOutOfRange,
+                IssueCode::InvalidElement,
                 "a DC channel source column cannot be complex",
             );
         }
@@ -445,7 +474,7 @@ fn check_source_columns(
         push_element_error(
             diagnostics,
             id,
-            Code::PlanDuplicateSourceColumn,
+            IssueCode::InvalidElement,
             "an equation row carries more than one source column",
         );
     }
@@ -469,7 +498,7 @@ fn check_extra_coverage(
         push_element_error(
             diagnostics,
             id,
-            Code::UnusedExtraUnknown,
+            IssueCode::InvalidElement,
             "an extra unknown never appears in the element's equations",
         );
     }
@@ -505,7 +534,7 @@ fn check_measure_targets(
             push_element_error(
                 diagnostics,
                 meta.element,
-                Code::MeasureInvalid,
+                IssueCode::InvalidElement,
                 "measured element has no terminals",
             );
             continue;
@@ -514,7 +543,7 @@ fn check_measure_targets(
             push_element_error(
                 diagnostics,
                 meta.element,
-                Code::MeasureInvalid,
+                IssueCode::InvalidElement,
                 "measured channel's block does not exist",
             );
             continue;
@@ -527,7 +556,7 @@ fn check_measure_targets(
                     push_element_error(
                         diagnostics,
                         meta.element,
-                        Code::MeasureInvalid,
+                        IssueCode::InvalidElement,
                         "measurement terminal does not exist",
                     );
                 }
@@ -542,7 +571,7 @@ fn check_measure_targets(
                     push_element_error(
                         diagnostics,
                         meta.element,
-                        Code::MeasureInvalid,
+                        IssueCode::InvalidElement,
                         "measured terminal carries no group current",
                     );
                 }
@@ -592,7 +621,8 @@ fn check_potential_connectivity(
                 .filter_map(|node| topology.nodes[*node as usize].id)
                 .collect();
             if !disconnected.is_empty() {
-                let mut diagnostic = Diagnostic::error(Code::PotentialNotConnected).with_message(
+                let mut diagnostic = Diagnostic::new(
+                    IssueCode::InvalidTopology,
                     "island nodes are not connected to the reference by voltage edges",
                 );
                 for node in disconnected {
@@ -636,7 +666,11 @@ fn check_voltage_loops(
                 }
                 if union.find(a) == union.find(b) {
                     diagnostics.push(
-                        Diagnostic::error(Code::IdealVoltageSourceLoop).with_element(*element),
+                        Diagnostic::new(
+                            IssueCode::InvalidTopology,
+                            "a cycle of ideal voltage sources",
+                        )
+                        .with_element(*element),
                     );
                 } else {
                     union.union(a, b);
@@ -659,8 +693,13 @@ fn check_voltage_loops(
                     continue;
                 }
                 if union.find(a) == union.find(b) {
-                    diagnostics
-                        .push(Diagnostic::error(Code::ZeroImpedanceLoop).with_element(*element));
+                    diagnostics.push(
+                        Diagnostic::new(
+                            IssueCode::InvalidTopology,
+                            "a cycle of zero-impedance edges",
+                        )
+                        .with_element(*element),
+                    );
                 } else {
                     union.union(a, b);
                 }

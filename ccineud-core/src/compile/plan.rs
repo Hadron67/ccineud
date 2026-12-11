@@ -2,7 +2,6 @@
 //! rows/columns, plus the `K`/`C` non-zero patterns and the symbolic
 //! factorisation shared by both channels.
 
-use crate::diag::{Code, Diagnostic};
 use crate::linalg::{LocalBlock, Pattern, SymbolicLu};
 use crate::model::spec::{Origin, PlanTerm, VarRef};
 use crate::model::{Channel, Element};
@@ -195,20 +194,15 @@ impl Builder<'_> {
                     self.transfers.push((cluster_index, previous_cluster));
                     None
                 }
-                None => match SymbolicLu::analyze_mna(&k_pattern, node_count, &key.local_blocks) {
-                    Ok(symbolic) => Some(symbolic),
-                    Err(_) => {
-                        let mut diagnostic = Diagnostic::error(Code::SymbolicSingular)
-                            .with_message(
-                            "K pattern is structurally singular: no stable pivot ordering exists",
-                        );
-                        for element in &cluster_elements[cluster_index] {
-                            diagnostic = diagnostic.with_element(*element);
-                        }
-                        self.diags.push(diagnostic);
-                        None
-                    }
-                },
+                None => Some(
+                    SymbolicLu::analyze_mna(&k_pattern, node_count, &key.local_blocks)
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "cluster {cluster_index} has a structurally singular K pattern                                  (elements: {:?}); the structural checks should have rejected it",
+                                cluster_elements[cluster_index]
+                            )
+                        }),
+                ),
             };
             self.clusters[cluster_index].k_pattern = Some(k_pattern);
             self.clusters[cluster_index].c_pattern = Some(c_pattern);

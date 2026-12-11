@@ -11,10 +11,10 @@
 pub mod newton;
 pub mod residual;
 
-pub use newton::NewtonFailure;
+pub use newton::{NewtonFailure, NewtonFailureKind};
 
 use crate::compile::Compiled;
-use crate::diag::{Diagnostic, Diagnostics};
+use crate::diag::Warning;
 use crate::field::Complex64;
 use crate::linalg::{DenseLu, Mat};
 use crate::model::{Channel, Element, ElementOp, Netlist, Work};
@@ -170,7 +170,7 @@ pub fn evaluate_outputs(
     x_dc: &[f64],
     x_ac: &[Complex64],
     columns: &mut [f64],
-    warnings: &mut Diagnostics,
+    warnings: &mut Vec<Warning>,
 ) {
     for value in columns.iter_mut() {
         *value = 0.0;
@@ -256,8 +256,8 @@ pub fn evaluate_outputs(
             let count = target.len().min(values.len());
             target[..count].copy_from_slice(&values[..count]);
         }
-        for code in codes {
-            warnings.push(Diagnostic::warning(*code).with_element(element_id));
+        for kind in codes {
+            warnings.push(Warning::new(*kind).with_element(element_id));
         }
         workspace.x_buffer = x;
     }
@@ -506,7 +506,7 @@ mod tests {
 
     fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
-        netlist.set_preferred_reference(node, true).unwrap();
+        netlist.set_preferred_reference(node, true);
         node
     }
 
@@ -518,11 +518,11 @@ mod tests {
         let generator = netlist.add_element(ElementData::generator(Generator::new(
             1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
         )));
-        netlist.connect(generator, 0, a).unwrap();
-        netlist.connect(generator, 1, g).unwrap();
+        netlist.connect(generator, 0, a);
+        netlist.connect(generator, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         assert_eq!(compiled.interface_components.len(), 1);
@@ -595,11 +595,11 @@ mod tests {
             let generator = netlist.add_element(ElementData::generator(Generator::new(
                 1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
             )));
-            netlist.connect(generator, 0, a).unwrap();
-            netlist.connect(generator, 1, g).unwrap();
+            netlist.connect(generator, 0, a);
+            netlist.connect(generator, 1, g);
             let resistor = netlist.add_element(ElementData::resistor(1.0));
-            netlist.connect(resistor, 0, a).unwrap();
-            netlist.connect(resistor, 1, g).unwrap();
+            netlist.connect(resistor, 0, a);
+            netlist.connect(resistor, 1, g);
         }
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         assert_eq!(compiled.interface_components.len(), 2);
@@ -614,12 +614,12 @@ mod tests {
             let generator = netlist.add_element(ElementData::generator(Generator::new(
                 1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
             )));
-            netlist.connect(generator, 0, node).unwrap();
-            netlist.connect(generator, 1, g).unwrap();
+            netlist.connect(generator, 0, node);
+            netlist.connect(generator, 1, g);
         }
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, b).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, b);
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         assert_eq!(compiled.interface_components.len(), 1);
         assert_eq!(compiled.interface_components[0].elements.len(), 2);
@@ -645,17 +645,17 @@ mod tests {
         };
         let device = netlist.add_element(ElementData::vsc(vsc));
         for (terminal, node) in [(0, a), (1, g), (2, d), (3, g)] {
-            netlist.connect(device, terminal, node).unwrap();
+            netlist.connect(device, terminal, node);
         }
         // Ideal sources pin the AC and DC voltages; the VSC injects currents.
         let ac_source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
             Complex64::new(1.0, 0.0),
         ))));
-        netlist.connect(ac_source, 0, a).unwrap();
-        netlist.connect(ac_source, 1, g).unwrap();
+        netlist.connect(ac_source, 0, a);
+        netlist.connect(ac_source, 1, g);
         let dc_source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
-        netlist.connect(dc_source, 0, d).unwrap();
-        netlist.connect(dc_source, 1, g).unwrap();
+        netlist.connect(dc_source, 0, d);
+        netlist.connect(dc_source, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         assert_eq!(compiled.interface_components.len(), 1);
@@ -732,16 +732,16 @@ mod tests {
         };
         let device = netlist.add_element(ElementData::lcc(lcc));
         for (terminal, node) in [(0, a), (1, g), (2, d), (3, g)] {
-            netlist.connect(device, terminal, node).unwrap();
+            netlist.connect(device, terminal, node);
         }
         let ac_source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
             Complex64::new(1.0, 0.0),
         ))));
-        netlist.connect(ac_source, 0, a).unwrap();
-        netlist.connect(ac_source, 1, g).unwrap();
+        netlist.connect(ac_source, 0, a);
+        netlist.connect(ac_source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, d).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, d);
+        netlist.connect(resistor, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let mut numeric = Numeric::build(
@@ -821,11 +821,11 @@ mod tests {
         )));
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        netlist.connect(generator, 0, a).unwrap();
-        netlist.connect(generator, 1, g).unwrap();
+        netlist.connect(generator, 0, a);
+        netlist.connect(generator, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let mut workspace = InterfaceWorkspace::new(&compiled);
         let mut columns = vec![0.0; compiled.layout.n_columns as usize];

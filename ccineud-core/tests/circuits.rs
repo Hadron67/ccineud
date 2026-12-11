@@ -275,7 +275,7 @@ fn opening_a_tie_line_splits_the_islands() {
     advance_for(&mut world, 1e-4, 0.02);
     let epoch = world.state().topo_epoch;
 
-    world.disconnect(tie, 0, bus1).expect("disconnect");
+    world.disconnect(tie, 0, bus1);
     let report = world.finish_edits().expect("commit");
     assert!(report.structure_changed);
     assert!(report.topo_epoch > epoch);

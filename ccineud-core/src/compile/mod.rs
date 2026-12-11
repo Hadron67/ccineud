@@ -18,7 +18,7 @@ pub use topology::{CompiledNode, Island, Topology};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use crate::diag::{has_error, Diagnostics};
+use crate::diag::Diagnostics;
 use crate::linalg::{LocalBlock, Pattern, SymbolicLu};
 use crate::model::spec::{
     ColumnSpec, ElementPlan, FreqReport, InterfaceUnknown, MeasureTarget, Origin,
@@ -315,8 +315,6 @@ pub struct Compiled {
     pub n_z: u32,
     /// Number of real interface unknown slots.
     pub n_u: u32,
-    /// Non-error diagnostics produced while compiling.
-    pub warnings: Diagnostics,
     /// Number of skipped blocks.
     pub skipped_blocks: u32,
     /// Interface Newton components.
@@ -327,35 +325,6 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    /// A deterministic empty product: no nodes, elements, blocks or unknowns.
-    ///
-    /// This is the product of the empty netlist. `Circuit::new` uses it as an
-    /// explicit fallback so the constructor has no panic path even if the
-    /// empty-netlist pipeline ever regresses.
-    pub fn empty(topo_epoch: u32, numbering_version: u32) -> Compiled {
-        Compiled {
-            topo_epoch,
-            numbering_version,
-            topology: Topology::default(),
-            clusters: Vec::new(),
-            blocks: Vec::new(),
-            elements: Vec::new(),
-            measures: Vec::new(),
-            layout: Layout {
-                topo_epoch,
-                ..Layout::default()
-            },
-            x_len: [0; 2],
-            row_len: [0; 2],
-            n_z: 0,
-            n_u: 0,
-            warnings: Vec::new(),
-            skipped_blocks: 0,
-            interface_components: Vec::new(),
-            symbolic_reuses: 0,
-        }
-    }
-
     /// Block of `(cluster, channel)`, if it exists.
     pub fn block(&self, cluster: u32, channel: Channel) -> Option<&Block> {
         self.clusters.get(cluster as usize)?.blocks[channel.index()]
@@ -401,8 +370,7 @@ struct MeasureMeta {
 
 /// Compiles a netlist.
 ///
-/// Returns `Err` when a structural error was found; warnings are attached to
-/// the product instead.
+/// Returns `Err` when the structural check found at least one issue.
 pub fn compile(
     netlist: &Netlist,
     init_channels: InitChannels,
@@ -450,23 +418,23 @@ fn compile_inner(
     let mut builder = Builder::new(netlist, init_channels, topo_epoch, previous);
     builder.fill_specs();
     builder.check_basic();
-    if has_error(&builder.diags) {
+    if !builder.diags.is_empty() {
         return Err(builder.diags);
     }
     builder.compile_plans();
     builder.check_plans();
-    if has_error(&builder.diags) {
+    if !builder.diags.is_empty() {
         return Err(builder.diags);
     }
     builder.build_topology();
     builder.decide_skips();
     builder.number_clusters();
     builder.check_topology();
-    if has_error(&builder.diags) {
+    if !builder.diags.is_empty() {
         return Err(builder.diags);
     }
     builder.build_patterns();
-    if has_error(&builder.diags) {
+    if !builder.diags.is_empty() {
         return Err(builder.diags);
     }
     builder.resolve_plans();
@@ -488,10 +456,7 @@ pub fn check(netlist: &Netlist) -> Diagnostics {
 /// The block-skip criterion depends on `init_channels`, so a check that hard
 /// codes them can skip a block that [`compile`] would actually build.
 pub fn check_with(netlist: &Netlist, init_channels: InitChannels) -> Diagnostics {
-    match compile(netlist, init_channels, 0) {
-        Ok(compiled) => compiled.warnings,
-        Err(diagnostics) => diagnostics,
-    }
+    compile(netlist, init_channels, 0).err().unwrap_or_default()
 }
 
 /// Intermediate builder shared by the pipeline steps.
@@ -918,11 +883,6 @@ impl<'a> Builder<'a> {
             layout.elements[index] = Some(element_layout);
         }
 
-        let warnings: Diagnostics = self
-            .diags
-            .into_iter()
-            .filter(|diagnostic| !diagnostic.is_error())
-            .collect();
         let skipped_blocks = self
             .skip
             .iter()
@@ -942,7 +902,6 @@ impl<'a> Builder<'a> {
                 row_len: self.row_len,
                 n_z: self.n_z,
                 n_u: self.n_u,
-                warnings,
                 skipped_blocks,
                 interface_components: self.interface_components,
                 symbolic_reuses: 0,
@@ -991,14 +950,14 @@ mod tests {
     use super::{
         check, compile, compile_reusing, Channel, Compiled, Diagnostics, Netlist, Position,
     };
-    use crate::diag::Code;
+    use crate::diag::{IssueCode, WarningKind};
     use crate::field::Complex64;
     use crate::linalg::SymbolicLu;
     use crate::model::test_support::AcVoltageSource;
     use crate::model::{Element, ElementData, Generator, Node, Vsc};
     use ccineud_util::id::Id;
 
-    fn codes(diagnostics: &Diagnostics) -> Vec<Code> {
+    fn codes(diagnostics: &Diagnostics) -> Vec<IssueCode> {
         diagnostics
             .iter()
             .map(|diagnostic| diagnostic.code)
@@ -1007,7 +966,7 @@ mod tests {
 
     fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
-        netlist.set_preferred_reference(node, true).unwrap();
+        netlist.set_preferred_reference(node, true);
         node
     }
 
@@ -1026,18 +985,18 @@ mod tests {
             let a = netlist.add_node();
             let b = netlist.add_node();
             let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
-            netlist.connect(source, 0, a).unwrap();
-            netlist.connect(source, 1, g).unwrap();
+            netlist.connect(source, 0, a);
+            netlist.connect(source, 1, g);
             let r1 = netlist.add_element(ElementData::resistor(1.0));
-            netlist.connect(r1, 0, a).unwrap();
-            netlist.connect(r1, 1, b).unwrap();
+            netlist.connect(r1, 0, a);
+            netlist.connect(r1, 1, b);
             let r2 = netlist.add_element(ElementData::resistor(2.0));
-            netlist.connect(r2, 0, b).unwrap();
-            netlist.connect(r2, 1, g).unwrap();
+            netlist.connect(r2, 0, b);
+            netlist.connect(r2, 1, g);
             if extra_branch {
                 let r3 = netlist.add_element(ElementData::resistor(3.0));
-                netlist.connect(r3, 0, b).unwrap();
-                netlist.connect(r3, 1, g).unwrap();
+                netlist.connect(r3, 0, b);
+                netlist.connect(r3, 1, g);
             }
             nodes.push((a, b));
             elements.push(r1);
@@ -1078,8 +1037,8 @@ mod tests {
         // A new branch in the first cluster: its pattern gains a row/column.
         let (a, b) = nodes[0];
         let extra = netlist.add_element(ElementData::resistor(4.0));
-        netlist.connect(extra, 0, a).unwrap();
-        netlist.connect(extra, 1, b).unwrap();
+        netlist.connect(extra, 0, a);
+        netlist.connect(extra, 1, b);
 
         let pending = compile_reusing(&netlist, [false, false], 2, &before).expect("compiles");
         let changed = cluster_of(pending.compiled(), elements[0]);
@@ -1154,11 +1113,11 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(5.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("circuit compiles");
         assert_eq!(compiled.topology.islands.len(), 1);
@@ -1213,11 +1172,11 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         assert_eq!(compiled.blocks.len(), 1);
@@ -1233,8 +1192,8 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         assert_eq!(compiled.blocks.len(), 0);
         assert_eq!(compiled.skipped_blocks, 2);
@@ -1251,10 +1210,10 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
+        netlist.connect(resistor, 0, a);
         // Terminal 1 stays unconnected: a private node is instantiated.
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
@@ -1275,10 +1234,10 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::current_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
-        assert!(codes(&diagnostics).contains(&Code::PotentialNotConnected));
+        assert!(codes(&diagnostics).contains(&IssueCode::InvalidTopology));
     }
 
     #[test]
@@ -1288,11 +1247,11 @@ mod tests {
         let a = netlist.add_node();
         for value in [1.0, 2.0] {
             let source = netlist.add_element(ElementData::voltage_source(Some(value)));
-            netlist.connect(source, 0, a).unwrap();
-            netlist.connect(source, 1, g).unwrap();
+            netlist.connect(source, 0, a);
+            netlist.connect(source, 1, g);
         }
         let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
-        assert!(codes(&diagnostics).contains(&Code::IdealVoltageSourceLoop));
+        assert!(codes(&diagnostics).contains(&IssueCode::InvalidTopology));
     }
 
     #[test]
@@ -1302,15 +1261,15 @@ mod tests {
         let a = netlist.add_node();
         let b = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         for _ in 0..2 {
             let resistor = netlist.add_element(ElementData::resistor(0.0));
-            netlist.connect(resistor, 0, a).unwrap();
-            netlist.connect(resistor, 1, b).unwrap();
+            netlist.connect(resistor, 0, a);
+            netlist.connect(resistor, 1, b);
         }
         let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
-        assert!(codes(&diagnostics).contains(&Code::ZeroImpedanceLoop));
+        assert!(codes(&diagnostics).contains(&IssueCode::InvalidTopology));
     }
 
     #[test]
@@ -1319,11 +1278,11 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
         netlist.nodes.get_mut(a.index()).unwrap().terminals.clear();
         let diagnostics = check(&netlist);
-        assert!(codes(&diagnostics).contains(&Code::IndexMismatch));
+        assert!(codes(&diagnostics).contains(&IssueCode::InvalidConnection));
     }
 
     #[test]
@@ -1370,7 +1329,7 @@ mod tests {
                     &crate::model::ctx::EMPTY_MAT,
                 )
             }
-            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
                 (&[], &[])
             }
             fn clone_box(&self) -> Box<dyn ElementOp> {
@@ -1382,10 +1341,10 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let bad = netlist.add_element(ElementData::dynamic(Box::new(BadElement)));
-        netlist.connect(bad, 0, a).unwrap();
-        netlist.connect(bad, 1, g).unwrap();
+        netlist.connect(bad, 0, a);
+        netlist.connect(bad, 1, g);
         let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
-        assert!(codes(&diagnostics).contains(&Code::PlanRowMismatch));
+        assert!(codes(&diagnostics).contains(&IssueCode::InvalidElement));
         let _: Diagnostics = diagnostics;
     }
 
@@ -1411,14 +1370,14 @@ mod tests {
         reference_node(&mut netlist);
         netlist.add_element(vsc(1.0, 0.0));
         let found = codes(&check(&netlist));
-        assert!(found.contains(&Code::ParamOutOfRange), "{found:?}");
+        assert!(found.contains(&IssueCode::InvalidParameter), "{found:?}");
 
         // Finiteness comes from the same declaration.
         let mut netlist = Netlist::new();
         reference_node(&mut netlist);
         netlist.add_element(vsc(f64::NAN, 1.0e-3));
         let found = codes(&check(&netlist));
-        assert!(found.contains(&Code::ParamNonFinite), "{found:?}");
+        assert!(found.contains(&IssueCode::InvalidParameter), "{found:?}");
 
         // `p` is declared with `1` as its lower bound (pole pairs) and no
         // upper cap.
@@ -1428,7 +1387,7 @@ mod tests {
             1, 1.0, 0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         )));
         let found = codes(&check(&netlist));
-        assert!(found.contains(&Code::ParamOutOfRange), "{found:?}");
+        assert!(found.contains(&IssueCode::InvalidParameter), "{found:?}");
 
         let mut netlist = Netlist::new();
         reference_node(&mut netlist);
@@ -1436,7 +1395,7 @@ mod tests {
             1, 1.0, 513, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         )));
         let found = codes(&check(&netlist));
-        assert!(!found.contains(&Code::ParamOutOfRange), "{found:?}");
+        assert!(!found.contains(&IssueCode::InvalidParameter), "{found:?}");
     }
 
     #[test]
@@ -1489,7 +1448,7 @@ mod tests {
                     &crate::model::ctx::EMPTY_MAT,
                 )
             }
-            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
                 (&[], &[])
             }
             fn clone_box(&self) -> Box<dyn ElementOp> {
@@ -1501,13 +1460,13 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let bad = netlist.add_element(ElementData::dynamic(Box::new(BadPlan)));
-        netlist.connect(bad, 0, a).unwrap();
-        netlist.connect(bad, 1, g).unwrap();
+        netlist.connect(bad, 0, a);
+        netlist.connect(bad, 1, g);
         let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
         let found = codes(&diagnostics);
         let out_of_range = found
             .iter()
-            .filter(|code| **code == Code::PlanSlotOutOfRange)
+            .filter(|code| **code == IssueCode::InvalidElement)
             .count();
         assert!(
             out_of_range >= 2,
@@ -1524,20 +1483,20 @@ mod tests {
         let g = reference_node(&mut netlist);
         let p = netlist.add_node();
         let s = netlist.add_node();
-        netlist.set_preferred_reference(p, true).unwrap();
-        netlist.set_preferred_reference(s, true).unwrap();
+        netlist.set_preferred_reference(p, true);
+        netlist.set_preferred_reference(s, true);
         let a = netlist.add_node();
         let b = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, p).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, p);
         let mutual = netlist.add_element(ElementData::mutual_network(
             vec![0.0, 0.0],
             1.0,
             Mat::from_rows(&[&[1.0, 0.0], &[0.0, 1.0]]).unwrap(),
         ));
         for (terminal, node) in [(0, a), (1, p), (2, b), (3, s)] {
-            netlist.connect(mutual, terminal, node).unwrap();
+            netlist.connect(mutual, terminal, node);
         }
         // Reference nodes of both islands are preferred, the spare `g` is not
         // connected to anything and stays out of the topology.
@@ -1563,11 +1522,11 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(10.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
         assert!(check(&netlist).is_empty());
     }
 
@@ -1580,18 +1539,18 @@ mod tests {
         let a = netlist.add_node();
         for value in [1.0, 2.0] {
             let source = netlist.add_element(ElementData::voltage_source(Some(value)));
-            netlist.connect(source, 0, a).unwrap();
-            netlist.connect(source, 1, g).unwrap();
+            netlist.connect(source, 0, a);
+            netlist.connect(source, 1, g);
         }
         let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
         let found = codes(&diagnostics);
         assert!(
-            found.contains(&Code::IdealVoltageSourceLoop),
+            found.contains(&IssueCode::InvalidTopology),
             "the structural loop error must be reported: {found:?}"
         );
         assert!(
-            !found.contains(&Code::SymbolicSingular) && !found.contains(&Code::NumericSingular),
-            "no factorisation error should be reached: {found:?}"
+            found.iter().all(|code| *code == IssueCode::InvalidTopology),
+            "no other issue should be reached: {found:?}"
         );
 
         // A single source is fine and does reach the symbolic product.
@@ -1599,8 +1558,8 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let compiled = compile(&netlist, [false, false], 1).expect("single source is fine");
         assert!(compiled.clusters[0].symbolic.is_some());
         assert!(compiled.clusters[0].k_pattern.is_some());
@@ -1618,8 +1577,8 @@ mod tests {
         let grid = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
             Complex64::new(1000.0, 0.0),
         ))));
-        netlist.connect(grid, 0, ac_bus).unwrap();
-        netlist.connect(grid, 1, g_ac).unwrap();
+        netlist.connect(grid, 0, ac_bus);
+        netlist.connect(grid, 1, g_ac);
         let vsc = netlist.add_element(ElementData::vsc(Vsc {
             n: 1,
             beta: 1.0,
@@ -1632,16 +1591,16 @@ mod tests {
             q_ref: 0.0,
             k_aw: 1.0,
         }));
-        netlist.connect(vsc, 0, ac_bus).unwrap();
-        netlist.connect(vsc, 1, g_ac).unwrap();
-        netlist.connect(vsc, 2, dc_bus).unwrap();
-        netlist.connect(vsc, 3, g_dc).unwrap();
+        netlist.connect(vsc, 0, ac_bus);
+        netlist.connect(vsc, 1, g_ac);
+        netlist.connect(vsc, 2, dc_bus);
+        netlist.connect(vsc, 3, g_dc);
         let capacitor = netlist.add_element(ElementData::capacitor(0.01));
-        netlist.connect(capacitor, 0, dc_bus).unwrap();
-        netlist.connect(capacitor, 1, g_dc).unwrap();
+        netlist.connect(capacitor, 0, dc_bus);
+        netlist.connect(capacitor, 1, g_dc);
         let resistor = netlist.add_element(ElementData::resistor(1000.0));
-        netlist.connect(resistor, 0, dc_bus).unwrap();
-        netlist.connect(resistor, 1, g_dc).unwrap();
+        netlist.connect(resistor, 0, dc_bus);
+        netlist.connect(resistor, 1, g_dc);
         (netlist, vsc, dc_bus, capacitor, resistor)
     }
 
@@ -1712,12 +1671,12 @@ mod tests {
         // Phase 0 (terminals 0 and 1) stays unconnected: its private nodes form
         // their own island inside the generator's cluster.
         for (terminal, node) in [(2, bus_a), (3, g), (4, bus_b), (5, g)] {
-            netlist.connect(generator, terminal, node).unwrap();
+            netlist.connect(generator, terminal, node);
         }
         for bus in [bus_a, bus_b] {
             let load = netlist.add_element(ElementData::resistor(10.0));
-            netlist.connect(load, 0, bus).unwrap();
-            netlist.connect(load, 1, g).unwrap();
+            netlist.connect(load, 0, bus);
+            netlist.connect(load, 1, g);
         }
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         assert_eq!(compiled.topology.islands.len(), 2, "the unwired phase");

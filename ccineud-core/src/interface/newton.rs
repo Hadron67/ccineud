@@ -6,27 +6,65 @@
 //! each component's dense Jacobian and update `u`.
 
 use crate::compile::Compiled;
-use crate::diag::Code;
 use crate::linalg::Mat;
+use crate::model::Element;
 use crate::model::{ElementOp, Netlist, ResidualCtx, SourceCtx};
+use ccineud_util::id::Id;
 
 use super::{InterfaceStep, InterfaceWorkspace};
 
-/// Newton did not converge (or hit a singular Jacobian / non-finite value /
-/// an element that violated its declaration).
+/// Why the interface Newton failed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NewtonFailureKind {
+    /// The iteration limit was reached without meeting the criterion.
+    NotConverged,
+    /// A component Jacobian was singular.
+    Singular,
+    /// A residual or iterate became non-finite.
+    NonFinite,
+    /// An element implementation returned slices or matrices that do not match
+    /// its declaration.
+    ContractViolation {
+        /// Element that violated its contract.
+        element: Id<Element>,
+    },
+}
+
+/// The interface Newton failed for one step.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct NewtonFailure {
     /// Iterations performed.
     pub iterations: u32,
-    /// Stable failure code for the caller's diagnostic.
-    pub code: Code,
+    /// What went wrong.
+    pub kind: NewtonFailureKind,
 }
 
 impl NewtonFailure {
-    fn new(iterations: u32, code: Code) -> NewtonFailure {
-        NewtonFailure { iterations, code }
+    fn new(iterations: u32, kind: NewtonFailureKind) -> NewtonFailure {
+        NewtonFailure { iterations, kind }
     }
 }
+
+impl std::fmt::Display for NewtonFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            NewtonFailureKind::NotConverged => write!(
+                f,
+                "interface Newton did not converge after {} iteration(s)",
+                self.iterations
+            ),
+            NewtonFailureKind::Singular => f.write_str("interface Newton Jacobian is singular"),
+            NewtonFailureKind::NonFinite => {
+                f.write_str("interface Newton produced a non-finite value")
+            }
+            NewtonFailureKind::ContractViolation { element } => {
+                write!(f, "element {element:?} violated its declaration")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NewtonFailure {}
 
 impl InterfaceWorkspace {
     /// Runs the interface Newton for one step.
@@ -63,7 +101,10 @@ impl InterfaceWorkspace {
             apply_hy(hy, y0, z, y);
             self.evaluate_residual(compiled, netlist, step, u, u_prev, y, y_prev, iteration + 1)?;
             if self.f.iter().any(|value| !value.is_finite()) {
-                return Err(NewtonFailure::new(iteration + 1, Code::NonFiniteValue));
+                return Err(NewtonFailure::new(
+                    iteration + 1,
+                    NewtonFailureKind::NonFinite,
+                ));
             }
 
             // The documented criterion is global: one infinite norm for the
@@ -78,21 +119,30 @@ impl InterfaceWorkspace {
                 }
                 self.assemble_component(compiled, hy, component_index);
                 if self.lu.refactor(&self.jacobian).is_err() {
-                    return Err(NewtonFailure::new(iteration + 1, Code::NumericSingular));
+                    return Err(NewtonFailure::new(
+                        iteration + 1,
+                        NewtonFailureKind::Singular,
+                    ));
                 }
                 if self
                     .lu
                     .solve_with(&mut self.rhs, &mut self.lu_scratch)
                     .is_err()
                 {
-                    return Err(NewtonFailure::new(iteration + 1, Code::NumericSingular));
+                    return Err(NewtonFailure::new(
+                        iteration + 1,
+                        NewtonFailureKind::Singular,
+                    ));
                 }
                 for (local, &slot) in component.u_global.iter().enumerate() {
                     u[slot as usize] -= self.rhs[local];
                 }
             }
         }
-        Err(NewtonFailure::new(max_iterations, Code::NewtonNotConverged))
+        Err(NewtonFailure::new(
+            max_iterations,
+            NewtonFailureKind::NotConverged,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -139,7 +189,9 @@ impl InterfaceWorkspace {
             {
                 return Err(NewtonFailure::new(
                     iteration,
-                    Code::ElementContractViolation,
+                    NewtonFailureKind::ContractViolation {
+                        element: Id::<Element>::new(index as u32),
+                    },
                 ));
             }
             z[z_range.clone()].copy_from_slice(values);
@@ -197,7 +249,9 @@ impl InterfaceWorkspace {
             {
                 return Err(NewtonFailure::new(
                     iteration,
-                    Code::ElementContractViolation,
+                    NewtonFailureKind::ContractViolation {
+                        element: Id::<Element>::new(index as u32),
+                    },
                 ));
             }
             self.f[u_range.clone()].copy_from_slice(values);

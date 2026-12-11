@@ -68,11 +68,10 @@ use std::collections::BTreeMap;
 
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
-use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity};
+use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient};
 use ccineud_common::proto::{CreatedObject, DocumentIds, RequestId};
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{DocId, Document, SharedDocumentPart, Workspace, WorldError};
-use ccineud_core::diag::Severity as CoreSeverity;
 
 use crate::clock::{Clock, TickInfo};
 use crate::connection::ConnectionManager;
@@ -741,15 +740,6 @@ pub mod storage {
     pub fn decode(bytes: &[u8]) -> Result<Document<ServerDocumentPart>, StorageError> {
         let _ = bytes;
         todo!("check the magic and version, decode the shared part, load the circuit and assign identities")
-    }
-}
-
-/// Maps the core's severity onto the protocol severity.
-pub fn severity(severity: CoreSeverity) -> Severity {
-    match severity {
-        CoreSeverity::Error => Severity::Critical,
-        CoreSeverity::Warning => Severity::Warning,
-        CoreSeverity::Info => Severity::Normal,
     }
 }
 

@@ -9,7 +9,7 @@
 mod common;
 
 use ccineud_core::config::{Config, InitTarget, InitialPlan, InitialValue, Segment};
-use ccineud_core::diag::Code;
+use ccineud_core::diag::WarningKind;
 use ccineud_core::model::{Element, ElementData, Generator, Netlist};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
@@ -70,7 +70,7 @@ fn steady_generator_keeps_the_reference_frequency() {
         .state_ref()
         .warnings
         .iter()
-        .any(|warning| warning.code == Code::LimitSaturated));
+        .any(|warning| warning.kind == WarningKind::LimitSaturated));
 }
 
 /// A machine starting from standstill: the reference frequency must follow the
@@ -259,7 +259,7 @@ fn zero_envelope_is_skipped_with_a_warning() {
     assert!(report
         .warnings
         .iter()
-        .any(|warning| warning.code == Code::FrequencyUpdateSkipped));
+        .any(|warning| warning.kind == WarningKind::FrequencyUpdateSkipped));
     assert_finite(&mut world, "standstill");
 }
 
@@ -282,7 +282,7 @@ fn no_reports_leave_omega_bit_identical() {
     assert!(report
         .warnings
         .iter()
-        .any(|warning| warning.code == Code::FrequencyUpdateSkipped));
+        .any(|warning| warning.kind == WarningKind::FrequencyUpdateSkipped));
 }
 
 /// `phi` is advanced by the step's *old* `omega`, including across updates.
@@ -376,7 +376,7 @@ fn open_reported_phase_skips_the_update() {
     assert!(report
         .warnings
         .iter()
-        .any(|warning| warning.code == Code::FrequencyUpdateSkipped));
+        .any(|warning| warning.kind == WarningKind::FrequencyUpdateSkipped));
     assert_finite(&mut world, "open phase");
 }
 

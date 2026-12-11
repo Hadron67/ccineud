@@ -6,14 +6,13 @@
 //! element's cluster and an `omega` update only redoes the AC blocks.
 
 use crate::compile::{Compiled, Position};
-use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::linalg::SparseMatrix;
 use crate::model::{Channel, Coefficients, Element, ElementOp, Netlist, StampCtx};
 use crate::scheme::Scheme;
 use ccineud_util::id::Id;
 
-use super::ClusterNumeric;
+use super::{ClusterNumeric, NumericError};
 
 /// Numeric rebuild parameters.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -54,8 +53,7 @@ pub(super) fn fill_all_coefficients(
     compiled: &Compiled,
     netlist: &Netlist,
     ctx: BuildCtx,
-) -> Result<Vec<Option<[Coefficients; 2]>>, Diagnostics> {
-    let mut diagnostics: Diagnostics = Vec::new();
+) -> Result<Vec<Option<[Coefficients; 2]>>, NumericError> {
     let mut coefficients: Vec<Option<[Coefficients; 2]>> = vec![None; compiled.elements.len()];
     for (index, element) in compiled.elements.iter().enumerate() {
         let Some(element) = element else {
@@ -75,20 +73,15 @@ pub(super) fn fill_all_coefficients(
                 .data
                 .fill_coefficients(stamp, &plan.raw, &mut both[channel.index()]);
             if !both[channel.index()].is_finite() {
-                diagnostics.push(
-                    Diagnostic::error(Code::NonFiniteValue)
-                        .with_element(Id::<Element>::new(index as u32))
-                        .with_message("element coefficients are not finite"),
-                );
+                return Err(NumericError::NonFiniteCoefficients {
+                    element: Id::<Element>::new(index as u32),
+                });
             }
             any = true;
         }
         if any {
             coefficients[index] = Some(both);
         }
-    }
-    if has_error(&diagnostics) {
-        return Err(diagnostics);
     }
     Ok(coefficients)
 }

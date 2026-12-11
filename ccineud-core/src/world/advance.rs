@@ -7,10 +7,12 @@
 //! on a schedule: the upper layer edits the netlist and calls `finish_edits`
 //! when it wants a change to land.
 
-use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
+use crate::diag::{Warning, WarningKind};
 use crate::run::reported_frequency;
 use crate::scheme::Scheme;
 use crate::solve::BuildCtx;
+
+use super::RunError;
 
 use super::Circuit;
 
@@ -26,7 +28,7 @@ pub struct StepReport {
     /// Integration scheme of the accepted step.
     pub scheme: Scheme,
     /// Warnings produced during this call.
-    pub warnings: Diagnostics,
+    pub warnings: Vec<Warning>,
 }
 
 impl Circuit {
@@ -34,30 +36,29 @@ impl Circuit {
     ///
     /// The candidate sizes are `dt`, `dt / 2`, `dt / 3`, … up to
     /// `max_attempts`. The state is committed only for a successful attempt; on
-    /// failure the committed solution is untouched and the diagnostic of the
-    /// last attempt is returned. `scheme` is fixed for the whole call.
+    /// failure the committed solution is untouched and the failure of the last
+    /// attempt is returned. `scheme` is fixed for the whole call.
+    ///
+    /// # Panics
+    ///
+    /// Panics when edits are pending, the state does not match the compiled
+    /// numbering, or `dt` / `max_attempts` are invalid. The caller checks all
+    /// four beforehand.
     pub fn advance(
         &mut self,
         dt: f64,
         scheme: Scheme,
         max_attempts: u32,
-    ) -> Result<StepReport, Diagnostics> {
-        self.ensure_not_editing()?;
-        self.ensure_numbering()?;
-        let config_diagnostics = self.config.validate();
-        if has_error(&config_diagnostics) {
-            return Err(config_diagnostics);
-        }
-        if !dt.is_finite() || dt <= 0.0 {
-            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
-                .with_message("the step size must be finite and positive")]);
-        }
-        if max_attempts == 0 {
-            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
-                .with_message("the attempt limit must be positive")]);
-        }
+    ) -> Result<StepReport, RunError> {
+        self.ensure_not_editing();
+        self.ensure_numbering();
+        assert!(
+            dt.is_finite() && dt > 0.0,
+            "the step size must be finite and positive"
+        );
+        assert!(max_attempts >= 1, "the attempt limit must be positive");
 
-        let mut warnings = Diagnostics::new();
+        let mut warnings = Vec::new();
         let tolerance = 1e-12 * self.config.omega_update_interval;
         if self.state.omega_update_in <= tolerance {
             self.update_omega(&mut warnings);
@@ -96,7 +97,7 @@ impl Circuit {
     }
 
     /// Weighted reference-frequency update; only the AC channel is affected.
-    pub(super) fn update_omega(&mut self, warnings: &mut Diagnostics) {
+    pub(super) fn update_omega(&mut self, warnings: &mut Vec<Warning>) {
         match reported_frequency(&self.compiled, &self.state) {
             Some(omega) => {
                 if omega != self.state.omega {
@@ -106,7 +107,7 @@ impl Circuit {
                     self.mark_omega_dirty();
                 }
             }
-            None => warnings.push(Diagnostic::warning(Code::FrequencyUpdateSkipped)),
+            None => warnings.push(Warning::new(WarningKind::FrequencyUpdateSkipped)),
         }
         self.state.omega_update_in = self.config.omega_update_interval;
     }

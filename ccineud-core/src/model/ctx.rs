@@ -6,7 +6,7 @@
 //! Results are written into [`Work`], which is sized once per element from the
 //! declaration, so the evaluation path allocates nothing.
 
-use crate::diag::Code;
+use crate::diag::WarningKind;
 use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::scheme::Scheme;
@@ -39,7 +39,7 @@ pub struct Work {
     /// Output column values of this element.
     pub out: Vec<f64>,
     /// Warnings produced by the last `outputs` call.
-    pub warnings: Vec<Code>,
+    pub warnings: Vec<WarningKind>,
 }
 
 impl Work {

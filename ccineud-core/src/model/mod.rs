@@ -16,7 +16,7 @@ pub use ctx::{OutputCtx, ResidualCtx, SourceCtx, Work};
 pub use element::{ElementData, ElementOp};
 pub use interface::{Generator, Lcc, Vsc};
 pub use mutual::MutualNetwork;
-pub use netlist::{Element, ElementTerminal, ModelError, Netlist, Node, Remap};
+pub use netlist::{Element, ElementTerminal, Netlist, Node, Remap};
 pub use source::SourceForm;
 pub use spec::{
     param_in_bounds, Coefficients, ColumnCode, ColumnSpec, ElementPlan, ElementSpec, FreqReport,
@@ -33,7 +33,7 @@ pub(crate) mod test_support {
         TerminalSpec, VarRef, VoltageEdge,
     };
     use super::{Channel, ElementOp};
-    use crate::diag::Code;
+    use crate::diag::WarningKind;
     use crate::field::Complex64;
     use crate::linalg::Mat;
 
@@ -90,7 +90,7 @@ pub(crate) mod test_support {
             (&[], &EMPTY_MAT, &EMPTY_MAT)
         }
 
-        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
             (&[], &[])
         }
 

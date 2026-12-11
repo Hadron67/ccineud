@@ -13,16 +13,16 @@ use std::collections::BTreeMap;
 
 use crate::compile::{compile, compile_reusing};
 use crate::config::InitialPlan;
-use crate::diag::{has_error, Diagnostic, Diagnostics};
 use crate::field::Complex64;
 use crate::model::spec::{
     Coefficients, ElementPlan, ElementSpec, FreqReport, InitRule, MeasureTarget, PlanCtx, StampCtx,
 };
-use crate::model::{Channel, Element, ElementData, ElementOp, ModelError, Node, Remap};
+use crate::model::{Channel, Element, ElementData, ElementOp, Node, Remap};
 use crate::run::{validate_initial_plan_lenient, State};
 use crate::scheme::Scheme;
 use ccineud_util::id::Id;
 
+use super::error::{CompileError, InvalidInitialPlan};
 use super::{Circuit, DirtyLevel};
 
 /// Result of one `finish_edits`.
@@ -45,65 +45,63 @@ impl Circuit {
     }
 
     /// Removes a node without terminals.
-    pub fn remove_node(&mut self, node: Id<Node>) -> Result<(), Diagnostics> {
-        self.netlist
-            .remove_node(node)
-            .map_err(|error| model_error(error, None, Some(node)))?;
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant or the node still carries terminals;
+    /// both are visible in [`Circuit::netlist`].
+    pub fn remove_node(&mut self, node: Id<Node>) {
+        self.netlist.remove_node(node);
         self.mark_edit(None, DirtyLevel::Structure);
-        Ok(())
     }
 
     /// Sets the reference-point preference.
-    pub fn set_preferred_reference(
-        &mut self,
-        node: Id<Node>,
-        preferred: bool,
-    ) -> Result<(), Diagnostics> {
-        let changed = self
-            .netlist
-            .set_preferred_reference(node, preferred)
-            .map_err(|error| model_error(error, None, Some(node)))?;
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant.
+    pub fn set_preferred_reference(&mut self, node: Id<Node>, preferred: bool) {
+        let changed = self.netlist.set_preferred_reference(node, preferred);
         if changed {
             self.mark_edit(None, DirtyLevel::Structure);
         }
-        Ok(())
     }
 
     /// Adds an element.
-    pub fn add_element(&mut self, data: ElementData) -> Result<Id<Element>, Diagnostics> {
+    pub fn add_element(&mut self, data: ElementData) -> Id<Element> {
         let element = self.netlist.add_element(data);
         self.mark_edit(None, DirtyLevel::Structure);
-        Ok(element)
+        element
     }
 
     /// Removes an element and its reverse indices.
-    pub fn remove_element(&mut self, element: Id<Element>) -> Result<(), Diagnostics> {
-        self.netlist
-            .remove_element(element)
-            .map_err(|error| model_error(error, Some(element), None))?;
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant.
+    pub fn remove_element(&mut self, element: Id<Element>) {
+        self.netlist.remove_element(element);
         self.mark_edit(None, DirtyLevel::Structure);
-        Ok(())
     }
 
     /// Replaces an element's data in place, grading the change automatically.
-    pub fn modify_element(
-        &mut self,
-        element: Id<Element>,
-        data: ElementData,
-    ) -> Result<(), Diagnostics> {
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant or the new data declares a different
+    /// terminal count; both are checkable through [`Circuit::netlist`].
+    pub fn modify_element(&mut self, element: Id<Element>, data: ElementData) {
         let old = self
             .netlist
             .element(element)
-            .map(|value| &value.data)
-            .cloned()
-            .ok_or_else(|| model_error(ModelError::ElementVacant, Some(element), None))?;
-        if old.terminal_count() != data.terminal_count() {
-            return Err(model_error(
-                ModelError::TerminalCountChanged,
-                Some(element),
-                None,
-            ));
-        }
+            .unwrap_or_else(|| panic!("element {element:?} is vacant"))
+            .data
+            .clone();
+        assert_eq!(
+            old.terminal_count(),
+            data.terminal_count(),
+            "changing the terminal count of element {element:?} requires remove + add"
+        );
         // Grading happens before the first step too, when no accepted `dt`
         // exists yet. Use a unit step as the provisional comparison context;
         // the next advance rebuilds with the caller's actual `dt` anyway.
@@ -117,43 +115,34 @@ impl Circuit {
             omega: self.state.omega,
         };
         let level = grade(&old, &data, &ctx);
-        self.netlist
-            .replace_element_data(element, data)
-            .map_err(|error| model_error(error, Some(element), None))?;
+        self.netlist.replace_element_data(element, data);
         self.mark_edit(Some(element), level);
-        Ok(())
     }
 
     /// Connects a free terminal.
-    pub fn connect(
-        &mut self,
-        element: Id<Element>,
-        terminal: u32,
-        node: Id<Node>,
-    ) -> Result<(), Diagnostics> {
-        self.netlist
-            .connect(element, terminal, node)
-            .map_err(|error| model_error(error, Some(element), Some(node)))?;
+    ///
+    /// # Panics
+    ///
+    /// Panics when a handle is vacant, the terminal is out of range, or it is
+    /// already connected; all are visible in [`Circuit::netlist`].
+    pub fn connect(&mut self, element: Id<Element>, terminal: u32, node: Id<Node>) {
+        self.netlist.connect(element, terminal, node);
         self.mark_edit(None, DirtyLevel::Structure);
-        Ok(())
     }
 
     /// Disconnects a terminal.
-    pub fn disconnect(
-        &mut self,
-        element: Id<Element>,
-        terminal: u32,
-        node: Id<Node>,
-    ) -> Result<(), Diagnostics> {
-        self.netlist
-            .disconnect(element, terminal, node)
-            .map_err(|error| model_error(error, Some(element), Some(node)))?;
+    ///
+    /// # Panics
+    ///
+    /// Panics when a handle is vacant, the terminal is out of range, or it is
+    /// not connected to `node`.
+    pub fn disconnect(&mut self, element: Id<Element>, terminal: u32, node: Id<Node>) {
+        self.netlist.disconnect(element, terminal, node);
         self.mark_edit(None, DirtyLevel::Structure);
-        Ok(())
     }
 }
 
-pub(super) fn finish_edits(world: &mut Circuit) -> Result<EditReport, Diagnostics> {
+pub(super) fn finish_edits(world: &mut Circuit) -> Result<EditReport, CompileError> {
     let level = world.dirty.level();
     if !world.edits_pending {
         return Ok(EditReport {
@@ -174,11 +163,12 @@ pub(super) fn finish_edits(world: &mut Circuit) -> Result<EditReport, Diagnostic
             world.config.init.channels,
             epoch,
             &world.compiled,
-        )?
+        )
+        .map_err(CompileError::InvalidNetlist)?
         .with_numbering_version(version);
-        let diagnostics = validate_initial_plan_lenient(pending.compiled(), &world.config.init);
-        if has_error(&diagnostics) {
-            return Err(diagnostics);
+        let issues = validate_initial_plan_lenient(pending.compiled(), &world.config.init);
+        if !issues.is_empty() {
+            return Err(InvalidInitialPlan(issues).into());
         }
         let state = State::carry_over(
             &world.compiled,
@@ -209,20 +199,21 @@ pub(super) fn finish_edits(world: &mut Circuit) -> Result<EditReport, Diagnostic
     })
 }
 
-pub(super) fn compact(world: &mut Circuit) -> Result<Remap, Diagnostics> {
-    world.ensure_not_editing()?;
+pub(super) fn compact(world: &mut Circuit) -> Result<Remap, CompileError> {
+    world.ensure_not_editing();
     let mut netlist = world.netlist.clone();
     let remap = netlist.compact();
     let epoch = world.topo_epoch.wrapping_add(1);
     let version = world.numbering_version.wrapping_add(1);
-    let compiled =
-        compile(&netlist, world.config.init.channels, epoch)?.with_numbering_version(version);
+    let compiled = compile(&netlist, world.config.init.channels, epoch)
+        .map_err(CompileError::InvalidNetlist)?
+        .with_numbering_version(version);
     // Remap the initial-value plan.
     let mut config = world.config.clone();
     remap_initial_plan(&mut config.init, &remap);
-    let diagnostics = validate_initial_plan_lenient(&compiled, &config.init);
-    if has_error(&diagnostics) {
-        return Err(diagnostics);
+    let issues = validate_initial_plan_lenient(&compiled, &config.init);
+    if !issues.is_empty() {
+        return Err(InvalidInitialPlan(issues).into());
     }
     let state = State::carry_over(
         &world.compiled,
@@ -235,21 +226,6 @@ pub(super) fn compact(world: &mut Circuit) -> Result<Remap, Diagnostics> {
     world.netlist = netlist;
     world.commit_recompiled(compiled, state);
     Ok(remap)
-}
-
-fn model_error(
-    error: ModelError,
-    element: Option<Id<Element>>,
-    node: Option<Id<Node>>,
-) -> Diagnostics {
-    let mut diagnostic = Diagnostic::error(error.code());
-    if let Some(element) = element {
-        diagnostic = diagnostic.with_element(element);
-    }
-    if let Some(node) = node {
-        diagnostic = diagnostic.with_node(node);
-    }
-    vec![diagnostic]
 }
 
 /// Context the grading probe compares the coefficients in.

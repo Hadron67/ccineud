@@ -362,7 +362,7 @@ pub struct SaveOutcome {
 pub struct DiagnosticWire {
     /// Severity.
     pub severity: Severity,
-    /// Stable diagnostic code (the core's `Code` discriminant, or a main code).
+    /// Stable main-side diagnostic code; the client localizes it.
     pub code: u16,
     /// Localized message.
     pub message: Box<str>,

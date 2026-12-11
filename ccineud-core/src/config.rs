@@ -5,7 +5,6 @@
 //! It lives at the crate root (rather than inside `world`) because both `run`
 //! and `world` consume it and it must stay below both.
 
-use crate::diag::Diagnostics;
 use crate::field::Complex64;
 use crate::model::{Channel, Element, Node};
 use ccineud_util::id::Id;
@@ -111,35 +110,114 @@ impl Default for Config {
     }
 }
 
+/// Invalid configuration field.
+///
+/// This is the result of [`Config::validate`]; the boundary functions that
+/// require a valid configuration assert it instead of returning it, so callers
+/// validate explicitly before constructing or reconfiguring a circuit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The Newton absolute tolerance is negative or not finite.
+    Atol,
+    /// The Newton relative tolerance is negative or not finite.
+    Rtol,
+    /// The Newton iteration limit is zero.
+    MaxIter,
+    /// The reference-frequency update interval is not finite or not positive.
+    OmegaUpdateInterval,
+    /// The initial reference angular frequency is not finite.
+    InitialOmega,
+}
+
+impl ConfigError {
+    /// Name of the offending field.
+    pub fn field(self) -> &'static str {
+        match self {
+            ConfigError::Atol => "atol",
+            ConfigError::Rtol => "rtol",
+            ConfigError::MaxIter => "max_iter",
+            ConfigError::OmegaUpdateInterval => "omega_update_interval",
+            ConfigError::InitialOmega => "initial_omega",
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid configuration field `{}`", self.field())
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 impl Config {
-    /// Validates the configuration; returns all problems found.
-    pub fn validate(&self) -> Diagnostics {
-        let mut diagnostics = Diagnostics::new();
-        if !(self.atol >= 0.0) || !self.rtol.is_finite() || self.rtol < 0.0 {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
+    /// Validates the configuration; returns the first invalid field.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.atol.is_finite() || self.atol < 0.0 {
+            return Err(ConfigError::Atol);
+        }
+        if !self.rtol.is_finite() || self.rtol < 0.0 {
+            return Err(ConfigError::Rtol);
         }
         if self.max_iter == 0 {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
+            return Err(ConfigError::MaxIter);
         }
         if !self.omega_update_interval.is_finite() || self.omega_update_interval <= 0.0 {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
+            return Err(ConfigError::OmegaUpdateInterval);
         }
         if !self.initial_omega.is_finite() {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
+            return Err(ConfigError::InitialOmega);
         }
-        diagnostics
+        Ok(())
     }
 }
 
 /// Convenience: interface value of a complex initial value as two entries.
 pub fn complex_value(value: Complex64) -> [f64; 2] {
     [value.re, value.im]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, ConfigError};
+
+    #[test]
+    fn default_config_is_valid() {
+        assert_eq!(Config::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn non_finite_tolerances_are_rejected() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let config = Config {
+                atol: value,
+                ..Config::default()
+            };
+            assert_eq!(config.validate(), Err(ConfigError::Atol));
+            let config = Config {
+                rtol: value,
+                ..Config::default()
+            };
+            assert_eq!(config.validate(), Err(ConfigError::Rtol));
+        }
+    }
+
+    #[test]
+    fn degenerate_limits_are_rejected() {
+        let config = Config {
+            max_iter: 0,
+            ..Config::default()
+        };
+        assert_eq!(config.validate(), Err(ConfigError::MaxIter));
+        let config = Config {
+            omega_update_interval: 0.0,
+            ..Config::default()
+        };
+        assert_eq!(config.validate(), Err(ConfigError::OmegaUpdateInterval));
+        let config = Config {
+            initial_omega: f64::NAN,
+            ..Config::default()
+        };
+        assert_eq!(config.validate(), Err(ConfigError::InitialOmega));
+    }
 }

@@ -9,7 +9,8 @@
 #![allow(clippy::needless_range_loop)]
 
 use ccineud_core::config::Config;
-use ccineud_core::diag::{Code, Diagnostics};
+use ccineud_core::diag::Warning;
+use ccineud_core::diag::WarningKind;
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
 use ccineud_core::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
@@ -67,7 +68,7 @@ pub fn step(world: &mut Circuit, dt: f64) {
 ///
 /// The returned report merges the warnings of every call.
 pub fn advance_for(world: &mut Circuit, step: f64, duration: f64) -> StepReport {
-    let mut warnings = Diagnostics::new();
+    let mut warnings: Vec<Warning> = Vec::new();
     let mut last_dt = 0.0;
     let mut remaining = duration;
     while remaining > step * 1e-9 {
@@ -121,9 +122,7 @@ impl CircuitBuilder {
     /// Adds the reference node (the first one should be preferred).
     pub fn ground(&mut self) -> Id<Node> {
         let node = self.node();
-        self.netlist
-            .set_preferred_reference(node, true)
-            .expect("reference");
+        self.netlist.set_preferred_reference(node, true);
         node
     }
 
@@ -134,9 +133,7 @@ impl CircuitBuilder {
 
     /// Connects a terminal.
     pub fn connect(&mut self, element: Id<Element>, terminal: u32, node: Id<Node>) {
-        self.netlist
-            .connect(element, terminal, node)
-            .expect("terminal connects");
+        self.netlist.connect(element, terminal, node);
     }
 
     /// Two-terminal resistor.
@@ -249,7 +246,7 @@ impl CircuitBuilder {
 
 /// DC node voltage.
 pub fn node_dc(world: &mut Circuit, node: Id<Node>) -> f64 {
-    let slot = world.layout().expect("layout").nodes[node.index() as usize]
+    let slot = world.layout().nodes[node.index() as usize]
         .expect("node in layout")
         .voltage[Channel::Dc.index()];
     match slot {
@@ -265,7 +262,7 @@ pub fn node_dc(world: &mut Circuit, node: Id<Node>) -> f64 {
 
 /// AC node voltage envelope (relative to the reference frame).
 pub fn node_ac(world: &mut Circuit, node: Id<Node>) -> Complex64 {
-    let slot = world.layout().expect("layout").nodes[node.index() as usize]
+    let slot = world.layout().nodes[node.index() as usize]
         .expect("node in layout")
         .voltage[Channel::Ac.index()];
     match slot {
@@ -302,7 +299,7 @@ fn branch_slot(
     channel: Channel,
     offset: usize,
 ) -> usize {
-    let range = world.layout().expect("layout").elements[element.index() as usize]
+    let range = world.layout().elements[element.index() as usize]
         .as_ref()
         .expect("element in layout")
         .group_current[channel.index()]
@@ -314,11 +311,11 @@ fn branch_slot(
 /// One declared output column of an element.
 pub fn column(world: &mut Circuit, element: Id<Element>, offset: usize) -> f64 {
     let slot = column_slot(world, element, offset);
-    world.output_columns().expect("columns")[slot]
+    world.output_columns()[slot]
 }
 
 fn column_slot(world: &mut Circuit, element: Id<Element>, offset: usize) -> usize {
-    let range = world.layout().expect("layout").elements[element.index() as usize]
+    let range = world.layout().elements[element.index() as usize]
         .as_ref()
         .expect("element in layout")
         .columns
@@ -330,7 +327,7 @@ fn column_slot(world: &mut Circuit, element: Id<Element>, offset: usize) -> usiz
 /// Generator columns: `(delta, omega, omega_e, p_e, q_e)`.
 pub fn generator_columns(world: &mut Circuit, generator: Id<Element>) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, generator, 0);
-    let columns = world.output_columns().expect("columns");
+    let columns = world.output_columns();
     (
         columns[slot],
         columns[slot + 1],
@@ -343,7 +340,7 @@ pub fn generator_columns(world: &mut Circuit, generator: Id<Element>) -> (f64, f
 /// VSC columns: `(p, q, u_dc, i_dc, x_i)`.
 pub fn vsc_columns(world: &mut Circuit, vsc: Id<Element>) -> (f64, f64, f64, f64, f64) {
     let slot = column_slot(world, vsc, 0);
-    let columns = world.output_columns().expect("columns");
+    let columns = world.output_columns();
     (
         columns[slot],
         columns[slot + 1],
@@ -356,7 +353,7 @@ pub fn vsc_columns(world: &mut Circuit, vsc: Id<Element>) -> (f64, f64, f64, f64
 /// LCC columns: `(alpha, gamma, u_d, i_d, p_ac, q_ac)`.
 pub fn lcc_columns(world: &mut Circuit, lcc: Id<Element>) -> (f64, f64, f64, f64, f64, f64) {
     let slot = column_slot(world, lcc, 0);
-    let columns = world.output_columns().expect("columns");
+    let columns = world.output_columns();
     (
         columns[slot],
         columns[slot + 1],
@@ -396,11 +393,7 @@ pub fn assert_complex_close(actual: Complex64, expected: Complex64, tolerance: f
 /// Asserts that every run-state value is finite.
 #[track_caller]
 pub fn assert_finite(world: &mut Circuit, label: &str) {
-    let columns_ok = world
-        .output_columns()
-        .expect("columns")
-        .iter()
-        .all(|value| value.is_finite());
+    let columns_ok = world.output_columns().iter().all(|value| value.is_finite());
     let state = world.state_ref();
     assert!(
         state.x_dc.iter().all(|value| value.is_finite())
@@ -718,7 +711,7 @@ impl ElementOp for TestAcSource {
         (&[], &work.dfdu, &work.dfdy)
     }
 
-    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
         let work = ctx.source.work;
         work.out.clear();
         work.warnings.clear();

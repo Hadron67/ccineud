@@ -7,7 +7,7 @@ use ccineud_core::config::Config;
 use ccineud_core::diag::Diagnostics;
 use ccineud_core::model::{Element as CoreElement, Node as CoreNode};
 use ccineud_core::scheme::Scheme;
-use ccineud_core::world::{Circuit, EditReport, StateInfo, StepReport};
+use ccineud_core::world::{Circuit, EditReport, RestoreError, StateInfo, StepReport};
 use ccineud_util::id::Id;
 use ccineud_util::io::{Error as CodecError, Read, Write};
 
@@ -116,19 +116,16 @@ pub enum OutputTarget {
 pub enum CircuitLoadError<E> {
     /// The configuration or state bytes could not be decoded.
     Codec(CodecError<E>),
-    /// The decoded state does not match the netlist rebuilt from the world.
-    StateMismatch(Diagnostics),
+    /// The rebuilt circuit was rejected by the core.
+    Core(RestoreError),
 }
 
 impl<E: core::fmt::Debug> core::fmt::Display for CircuitLoadError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             CircuitLoadError::Codec(error) => write!(f, "core state is malformed: {error:?}"),
-            CircuitLoadError::StateMismatch(diagnostics) => {
-                write!(
-                    f,
-                    "core state does not match the rebuilt netlist ({diagnostics:?})"
-                )
+            CircuitLoadError::Core(error) => {
+                write!(f, "core state does not match the rebuilt netlist ({error})")
             }
         }
     }

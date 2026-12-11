@@ -65,27 +65,25 @@ fn grid(nb: usize) -> (Netlist, Vec<Id<Node>>) {
     for _ in 0..nb * nb {
         nodes.push(netlist.add_node());
     }
-    netlist
-        .set_preferred_reference(nodes[0], true)
-        .expect("reference");
+    netlist.set_preferred_reference(nodes[0], true);
     for row in 0..nb {
         for col in 0..nb {
             let index = row * nb + col;
             if col + 1 < nb {
                 let resistor = netlist.add_element(ElementData::resistor(1.0));
-                netlist.connect(resistor, 0, nodes[index]).unwrap();
-                netlist.connect(resistor, 1, nodes[index + 1]).unwrap();
+                netlist.connect(resistor, 0, nodes[index]);
+                netlist.connect(resistor, 1, nodes[index + 1]);
             }
             if row + 1 < nb {
                 let resistor = netlist.add_element(ElementData::resistor(1.0));
-                netlist.connect(resistor, 0, nodes[index]).unwrap();
-                netlist.connect(resistor, 1, nodes[index + nb]).unwrap();
+                netlist.connect(resistor, 0, nodes[index]);
+                netlist.connect(resistor, 1, nodes[index + nb]);
             }
         }
     }
     let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
-    netlist.connect(source, 0, nodes[0]).unwrap();
-    netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
+    netlist.connect(source, 0, nodes[0]);
+    netlist.connect(source, 1, nodes[nb * nb - 1]);
     (netlist, nodes)
 }
 

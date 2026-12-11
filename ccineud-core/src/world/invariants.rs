@@ -5,10 +5,10 @@
 //! rebuild scope, state carry-over and the no-panic guarantee for odd but legal
 //! netlists.
 
-use super::{Circuit, Config, Diagnostics, DirtyLevel};
+use super::{Circuit, Config, DirtyLevel, RunError};
 use crate::compile::compile;
 use crate::config::InitialPlan;
-use crate::diag::Code;
+use crate::diag::{Warning, WarningKind};
 use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::model::test_support::AcVoltageSource;
@@ -32,7 +32,7 @@ fn advance_for_1e3(world: &mut Circuit, duration: f64) {
 
 fn reference(netlist: &mut Netlist) -> Id<Node> {
     let node = netlist.add_node();
-    netlist.set_preferred_reference(node, true).unwrap();
+    netlist.set_preferred_reference(node, true);
     node
 }
 
@@ -53,17 +53,17 @@ fn generator_circuit(omega: f64) -> (Netlist, Id<Element>) {
     let generator = netlist.add_element(ElementData::generator(Generator::new(
         1, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, omega,
     )));
-    netlist.connect(generator, 0, bus).unwrap();
-    netlist.connect(generator, 1, g).unwrap();
+    netlist.connect(generator, 0, bus);
+    netlist.connect(generator, 1, g);
     netlist.add_element(ElementData::resistor(10.0));
     let load = Id::<Element>::new(1);
-    netlist.connect(load, 0, bus).unwrap();
-    netlist.connect(load, 1, g).unwrap();
+    netlist.connect(load, 0, bus);
+    netlist.connect(load, 1, g);
     // A capacitor makes the AC `K` depend on `omega`, so a frequency update
     // must change it.
     netlist.add_element(ElementData::capacitor(1.0e-3));
-    netlist.connect(Id::<Element>::new(2), 0, bus).unwrap();
-    netlist.connect(Id::<Element>::new(2), 1, g).unwrap();
+    netlist.connect(Id::<Element>::new(2), 0, bus);
+    netlist.connect(Id::<Element>::new(2), 1, g);
     (netlist, generator)
 }
 
@@ -246,7 +246,7 @@ fn pure_ac_circuit_skips_the_dc_block() {
     let info = world.load(netlist.clone()).expect("loads");
     assert_eq!(info.blocks, 1, "only the AC block is live");
     assert_eq!(info.skipped_blocks, 1);
-    let layout = world.layout().unwrap();
+    let layout = world.layout();
     // Node 1 is the generator bus (node 0 is the reference).
     assert!(layout.nodes[1].unwrap().voltage[Channel::Dc.index()].is_none());
     assert!(layout.nodes[1].unwrap().voltage[Channel::Ac.index()].is_some());
@@ -342,7 +342,7 @@ fn the_frequency_update_records_the_ac_blocks() {
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     advance_for_1e3(&mut world, 2e-3);
-    let mut warnings = Diagnostics::new();
+    let mut warnings: Vec<Warning> = Vec::new();
     world.update_omega(&mut warnings);
     assert!(
         world.state().omega > 1.0 && world.state().omega.is_finite(),
@@ -379,15 +379,15 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     let generator = netlist.add_element(ElementData::generator(Generator::new(
         1, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, omega,
     )));
-    netlist.connect(generator, 0, bus1).unwrap();
-    netlist.connect(generator, 1, g1).unwrap();
+    netlist.connect(generator, 0, bus1);
+    netlist.connect(generator, 1, g1);
     netlist.add_element(ElementData::resistor(10.0));
-    netlist.connect(Id::<Element>::new(1), 0, bus1).unwrap();
-    netlist.connect(Id::<Element>::new(1), 1, g1).unwrap();
+    netlist.connect(Id::<Element>::new(1), 0, bus1);
+    netlist.connect(Id::<Element>::new(1), 1, g1);
     // Island B: an ideal (rank deficient) transformer, so it owns an extra
     // unknown for its flux state.
     let g2 = netlist.add_node();
-    netlist.set_preferred_reference(g2, true).unwrap();
+    netlist.set_preferred_reference(g2, true);
     let primary = netlist.add_node();
     let secondary = netlist.add_node();
     let transformer = netlist.add_element(ElementData::mutual_network(
@@ -395,20 +395,18 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
         1.0,
         Mat::from_rows(&[&[1.0, 2.0], &[2.0, 4.0]]).unwrap(),
     ));
-    netlist.connect(transformer, 0, primary).unwrap();
-    netlist.connect(transformer, 1, g2).unwrap();
-    netlist.connect(transformer, 2, secondary).unwrap();
-    netlist.connect(transformer, 3, g2).unwrap();
+    netlist.connect(transformer, 0, primary);
+    netlist.connect(transformer, 1, g2);
+    netlist.connect(transformer, 2, secondary);
+    netlist.connect(transformer, 3, g2);
     let source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
         Complex64::new(10.0, 0.0),
     ))));
-    netlist.connect(source, 0, primary).unwrap();
-    netlist.connect(source, 1, g2).unwrap();
+    netlist.connect(source, 0, primary);
+    netlist.connect(source, 1, g2);
     netlist.add_element(ElementData::resistor(2.0));
-    netlist
-        .connect(Id::<Element>::new(4), 0, secondary)
-        .unwrap();
-    netlist.connect(Id::<Element>::new(4), 1, g2).unwrap();
+    netlist.connect(Id::<Element>::new(4), 0, secondary);
+    netlist.connect(Id::<Element>::new(4), 1, g2);
 
     let mut config = test_config();
     config.initial_omega = omega;
@@ -442,11 +440,9 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     assert!(u_before.iter().any(|value| *value != 0.0));
 
     // Structural edit in island A only.
-    let extra = world
-        .add_element(ElementData::resistor(1000.0))
-        .expect("add");
-    world.connect(extra, 0, bus1).expect("connect");
-    world.connect(extra, 1, g1).expect("connect");
+    let extra = world.add_element(ElementData::resistor(1000.0));
+    world.connect(extra, 0, bus1);
+    world.connect(extra, 1, g1);
     let report = world.finish_edits().expect("commit");
     assert!(report.structure_changed);
 
@@ -477,16 +473,16 @@ fn an_unwired_terminal_group_stays_in_its_element_cluster() {
     )));
     // Phase 0 (terminals 0 and 1) is left unconnected: its private nodes form
     // an island of the generator's cluster.
-    netlist.connect(generator, 2, bus1).unwrap();
-    netlist.connect(generator, 3, g).unwrap();
-    netlist.connect(generator, 4, bus2).unwrap();
-    netlist.connect(generator, 5, g).unwrap();
+    netlist.connect(generator, 2, bus1);
+    netlist.connect(generator, 3, g);
+    netlist.connect(generator, 4, bus2);
+    netlist.connect(generator, 5, g);
     let load1 = netlist.add_element(ElementData::resistor(10.0));
-    netlist.connect(load1, 0, bus1).unwrap();
-    netlist.connect(load1, 1, g).unwrap();
+    netlist.connect(load1, 0, bus1);
+    netlist.connect(load1, 1, g);
     let load2 = netlist.add_element(ElementData::resistor(10.0));
-    netlist.connect(load2, 0, bus2).unwrap();
-    netlist.connect(load2, 1, g).unwrap();
+    netlist.connect(load2, 0, bus2);
+    netlist.connect(load2, 1, g);
 
     assert!(Circuit::check(&netlist).is_empty(), "the netlist is legal");
     let mut config = test_config();
@@ -519,11 +515,11 @@ fn generator_torque_limiter_is_reported() {
     let generator = netlist.add_element(ElementData::generator(Generator::new(
         1, 1.0, 1, 0.1, 0.0, 0.0, 10.0, 1.0, OMEGA_50,
     )));
-    netlist.connect(generator, 0, bus).unwrap();
-    netlist.connect(generator, 1, g).unwrap();
+    netlist.connect(generator, 0, bus);
+    netlist.connect(generator, 1, g);
     let load = netlist.add_element(ElementData::resistor(1.0));
-    netlist.connect(load, 0, bus).unwrap();
-    netlist.connect(load, 1, g).unwrap();
+    netlist.connect(load, 0, bus);
+    netlist.connect(load, 1, g);
     let mut world = Circuit::new(test_config());
     world.load(netlist).expect("loads");
     world.advance(1e-3, Scheme::Trapezoidal, 8).expect("step");
@@ -531,7 +527,7 @@ fn generator_torque_limiter_is_reported() {
         .state_ref()
         .warnings
         .iter()
-        .any(|warning| warning.code == Code::LimitSaturated));
+        .any(|warning| warning.kind == WarningKind::LimitSaturated));
 }
 
 /// The compiled product is a function of `(netlist, config)` only: compiling
@@ -650,7 +646,7 @@ impl ElementOp for SwappedGroups {
         )
     }
 
-    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
         (&[], &[])
     }
 
@@ -673,10 +669,10 @@ fn group_currents_are_carried_over_by_terminal() {
     let element = netlist.add_element(ElementData::dynamic(Box::new(SwappedGroups {
         swap: false,
     })));
-    netlist.connect(element, 0, a).unwrap();
-    netlist.connect(element, 1, g).unwrap();
-    netlist.connect(element, 2, b).unwrap();
-    netlist.connect(element, 3, g).unwrap();
+    netlist.connect(element, 0, a);
+    netlist.connect(element, 1, g);
+    netlist.connect(element, 2, b);
+    netlist.connect(element, 3, g);
 
     let mut config = test_config();
     config.init = InitialPlan {
@@ -722,15 +718,13 @@ fn group_currents_are_carried_over_by_terminal() {
     // declaration's partition signature, so the edit itself is not graded as
     // structural; add a real structural edit to force a recompilation (and
     // hence a fresh numbering order).
-    world
-        .modify_element(
-            element,
-            ElementData::dynamic(Box::new(SwappedGroups { swap: true })),
-        )
-        .expect("modify");
-    let extra = world.add_element(ElementData::resistor(10.0)).expect("add");
-    world.connect(extra, 0, a).expect("connect");
-    world.connect(extra, 1, g).expect("connect");
+    world.modify_element(
+        element,
+        ElementData::dynamic(Box::new(SwappedGroups { swap: true })),
+    );
+    let extra = world.add_element(ElementData::resistor(10.0));
+    world.connect(extra, 0, a);
+    world.connect(extra, 1, g);
     let report = world.finish_edits().expect("commit");
     assert!(report.structure_changed, "the extra element is structural");
 
@@ -832,7 +826,7 @@ impl ElementOp for BrokenInterface {
         )
     }
 
-    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
         (&[], &[])
     }
 
@@ -848,8 +842,8 @@ fn broken_interface_world(broken: BrokenEvaluation) -> Circuit {
     let g = reference(&mut netlist);
     let a = netlist.add_node();
     let element = netlist.add_element(ElementData::dynamic(Box::new(BrokenInterface { broken })));
-    netlist.connect(element, 0, a).unwrap();
-    netlist.connect(element, 1, g).unwrap();
+    netlist.connect(element, 0, a);
+    netlist.connect(element, 1, g);
     let mut config = test_config();
     config.init = InitialPlan {
         channels: [true, false],
@@ -867,9 +861,7 @@ fn an_element_with_a_missing_residual_is_rejected() {
         .advance(1e-3, Scheme::Trapezoidal, 8)
         .expect_err("a short residual must fail the step");
     assert!(
-        error
-            .iter()
-            .any(|diagnostic| diagnostic.code == Code::ElementContractViolation),
+        matches!(error, RunError::ContractViolation { .. }),
         "{error:?}"
     );
     assert_eq!(
@@ -886,9 +878,7 @@ fn an_element_with_missing_source_values_is_rejected() {
         .advance(1e-3, Scheme::Trapezoidal, 8)
         .expect_err("a short source slice must fail the step");
     assert!(
-        error
-            .iter()
-            .any(|diagnostic| diagnostic.code == Code::ElementContractViolation),
+        matches!(error, RunError::ContractViolation { .. }),
         "{error:?}"
     );
     assert_eq!(
@@ -959,7 +949,7 @@ impl ElementOp for ConstantInterfaceSource {
         )
     }
 
-    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+    fn outputs<'a>(&self, _ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
         (&[], &[])
     }
 
@@ -974,11 +964,11 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
     let g = reference(&mut netlist);
     let a = netlist.add_node();
     let source = netlist.add_element(ElementData::dynamic(Box::new(ConstantInterfaceSource)));
-    netlist.connect(source, 0, a).unwrap();
-    netlist.connect(source, 1, g).unwrap();
+    netlist.connect(source, 0, a);
+    netlist.connect(source, 1, g);
     netlist.add_element(ElementData::resistor(1.0));
-    netlist.connect(Id::<Element>::new(1), 0, a).unwrap();
-    netlist.connect(Id::<Element>::new(1), 1, g).unwrap();
+    netlist.connect(Id::<Element>::new(1), 0, a);
+    netlist.connect(Id::<Element>::new(1), 1, g);
 
     let mut world = Circuit::new(test_config());
     world.load(netlist).expect("loads");

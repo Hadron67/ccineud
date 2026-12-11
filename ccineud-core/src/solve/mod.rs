@@ -15,6 +15,44 @@ pub use factor::Numeric;
 
 use crate::field::Complex64;
 use crate::linalg::{SparseLu, SparseMatrix};
+use crate::model::{Channel, Element};
+use ccineud_util::id::Id;
+
+/// Failure to build or rebuild the numeric product.
+///
+/// A caller cannot predict either case without running the factorisation, so
+/// this stays an error rather than an assertion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NumericError {
+    /// An element produced a non-finite coefficient.
+    NonFiniteCoefficients {
+        /// Element whose coefficients are not finite.
+        element: Id<Element>,
+    },
+    /// A numeric LU factorisation hit a zero pivot.
+    Singular {
+        /// Cluster being factorised.
+        cluster: u32,
+        /// Channel of the factorised block.
+        channel: Channel,
+    },
+}
+
+impl std::fmt::Display for NumericError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NumericError::NonFiniteCoefficients { element } => {
+                write!(f, "element {element:?} produced non-finite coefficients")
+            }
+            NumericError::Singular { cluster, channel } => write!(
+                f,
+                "numeric LU pivot vanished in cluster {cluster} ({channel:?})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NumericError {}
 
 /// Numeric matrices, factors and right-hand-side constants of one cluster.
 ///
@@ -48,7 +86,7 @@ mod tests {
     use super::{BuildCtx, Numeric};
     use crate::compile::{compile, Compiled};
     use crate::config::HMode;
-    use crate::diag::Code;
+    use crate::diag::WarningKind;
     use crate::field::Complex64;
     use crate::linalg::Mat;
     use crate::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
@@ -70,7 +108,7 @@ mod tests {
 
     fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
-        netlist.set_preferred_reference(node, true).unwrap();
+        netlist.set_preferred_reference(node, true);
         node
     }
 
@@ -89,14 +127,14 @@ mod tests {
         let a = netlist.add_node();
         let b = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let r1 = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(r1, 0, a).unwrap();
-        netlist.connect(r1, 1, b).unwrap();
+        netlist.connect(r1, 0, a);
+        netlist.connect(r1, 1, b);
         let r2 = netlist.add_element(ElementData::resistor(2.0));
-        netlist.connect(r2, 0, b).unwrap();
-        netlist.connect(r2, 1, g).unwrap();
+        netlist.connect(r2, 0, b);
+        netlist.connect(r2, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let mut numeric = Numeric::build(&compiled, &netlist, build_ctx(0.1)).expect("factors");
@@ -123,14 +161,14 @@ mod tests {
         let b = netlist.add_node();
         // 0 V source keeps the block alive and pins `a` to the reference.
         let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, b).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, b);
         let capacitor = netlist.add_element(ElementData::capacitor(1.0));
-        netlist.connect(capacitor, 0, b).unwrap();
-        netlist.connect(capacitor, 1, g).unwrap();
+        netlist.connect(capacitor, 0, b);
+        netlist.connect(capacitor, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let dt = 0.1;
@@ -211,7 +249,7 @@ mod tests {
             (&work.f, &work.dfdu, &work.dfdy)
         }
 
-        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+        fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
             (&[], &[])
         }
 
@@ -225,11 +263,11 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let device = netlist.add_element(ElementData::dynamic(Box::new(InterfaceSource)));
-        netlist.connect(device, 0, g).unwrap();
-        netlist.connect(device, 1, a).unwrap();
+        netlist.connect(device, 0, g);
+        netlist.connect(device, 1, a);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
         (netlist, g, a, device, resistor)
     }
 
@@ -315,11 +353,11 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(2.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let mut numeric = Numeric::build(&compiled, &netlist, build_ctx(0.1)).expect("factors");
@@ -338,8 +376,8 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let numeric = Numeric::build(&compiled, &netlist, build_ctx(0.1)).expect("factors");
         assert!(numeric.matches(build_ctx(0.1)));

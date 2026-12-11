@@ -12,8 +12,15 @@
 //! | world | [`world`] | editing, layout, run state, diagnostics |
 //!
 //! Rules that hold everywhere: no I/O, no wall clock, no threads, no random
-//! numbers, no panics on user input, and bit-identical results for identical
-//! edit and advance sequences.
+//! numbers, no panics on user **data**, and bit-identical results for identical
+//! edit and advance sequences. Edit-method preconditions (handle occupancy,
+//! terminal range, connection state, pending edits, configuration validity) are
+//! checked by the caller and asserted by the crate; internal invariants panic
+//! instead of being modelled as errors. Element implementations that violate
+//! their declaration are validated by the structural check (diagnostics) or
+//! reported as `RunError::ContractViolation` at run time. Only failures that
+//! need the operation itself (structural check, numeric factorisation, Newton
+//! convergence, state matching, decoding) return errors.
 //!
 //! ## Conventions
 //!

@@ -9,7 +9,7 @@
 mod common;
 
 use ccineud_core::config::{InitTarget, InitialPlan, InitialValue, Segment};
-use ccineud_core::diag::Code;
+use ccineud_core::diag::IssueCode;
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
 use ccineud_core::model::{Channel, Element, ElementData, Generator, Lcc, Node, Vsc};
@@ -585,7 +585,7 @@ fn two_zero_impedance_generators_on_one_bus_are_rejected() {
     let diagnostics = Circuit::check(&circuit.netlist);
     assert!(diagnostics
         .iter()
-        .any(|diagnostic| diagnostic.code == Code::IdealVoltageSourceLoop));
+        .any(|diagnostic| diagnostic.code == IssueCode::InvalidTopology));
 }
 
 /// On the DC channel the generator core is a zero voltage source (a short), so

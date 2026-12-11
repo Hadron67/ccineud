@@ -19,7 +19,7 @@ use ccineud_util::id::Id;
 use common::{advance_for, step as advance_step};
 
 fn node_dc(world: &Circuit, node: Id<Node>) -> f64 {
-    let layout = world.layout().expect("layout");
+    let layout = world.layout();
     let slot = layout.nodes[node.index() as usize]
         .expect("node in layout")
         .voltage[0];
@@ -35,27 +35,25 @@ fn grid(nb: usize) -> (Netlist, Vec<Id<Node>>) {
     for _ in 0..nb * nb {
         nodes.push(netlist.add_node());
     }
-    netlist
-        .set_preferred_reference(nodes[0], true)
-        .expect("reference");
+    netlist.set_preferred_reference(nodes[0], true);
     for row in 0..nb {
         for col in 0..nb {
             let index = row * nb + col;
             if col + 1 < nb {
                 let resistor = netlist.add_element(ElementData::resistor(1.0));
-                netlist.connect(resistor, 0, nodes[index]).unwrap();
-                netlist.connect(resistor, 1, nodes[index + 1]).unwrap();
+                netlist.connect(resistor, 0, nodes[index]);
+                netlist.connect(resistor, 1, nodes[index + 1]);
             }
             if row + 1 < nb {
                 let resistor = netlist.add_element(ElementData::resistor(1.0));
-                netlist.connect(resistor, 0, nodes[index]).unwrap();
-                netlist.connect(resistor, 1, nodes[index + nb]).unwrap();
+                netlist.connect(resistor, 0, nodes[index]);
+                netlist.connect(resistor, 1, nodes[index + nb]);
             }
         }
     }
     let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
-    netlist.connect(source, 0, nodes[0]).unwrap();
-    netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
+    netlist.connect(source, 0, nodes[0]);
+    netlist.connect(source, 1, nodes[nb * nb - 1]);
     (netlist, nodes)
 }
 
@@ -133,18 +131,18 @@ fn zero_impedance_branch_is_solved() {
     // determined by KCL (`analyze_mna`'s phase-2 pivots).
     let mut netlist = Netlist::new();
     let g = netlist.add_node();
-    netlist.set_preferred_reference(g, true).expect("reference");
+    netlist.set_preferred_reference(g, true);
     let a = netlist.add_node();
     let b = netlist.add_node();
     let source = netlist.add_element(ElementData::voltage_source(Some(5.0)));
-    netlist.connect(source, 0, a).unwrap();
-    netlist.connect(source, 1, g).unwrap();
+    netlist.connect(source, 0, a);
+    netlist.connect(source, 1, g);
     let short = netlist.add_element(ElementData::resistor(0.0));
-    netlist.connect(short, 0, a).unwrap();
-    netlist.connect(short, 1, b).unwrap();
+    netlist.connect(short, 0, a);
+    netlist.connect(short, 1, b);
     let load = netlist.add_element(ElementData::resistor(1.0));
-    netlist.connect(load, 0, b).unwrap();
-    netlist.connect(load, 1, g).unwrap();
+    netlist.connect(load, 0, b);
+    netlist.connect(load, 1, g);
 
     let mut world = Circuit::new(Config {
         omega_update_interval: 1.0e9,
@@ -206,9 +204,7 @@ fn random_resistor_grid_is_solvable() {
     for _ in 0..nb * nb {
         nodes.push(netlist.add_node());
     }
-    netlist
-        .set_preferred_reference(nodes[0], true)
-        .expect("reference");
+    netlist.set_preferred_reference(nodes[0], true);
     let mut edges = Vec::new();
     for row in 0..nb {
         for col in 0..nb {
@@ -224,12 +220,12 @@ fn random_resistor_grid_is_solvable() {
     }
     for &(a, b, r) in &edges {
         let resistor = netlist.add_element(ElementData::resistor(r));
-        netlist.connect(resistor, 0, nodes[a]).unwrap();
-        netlist.connect(resistor, 1, nodes[b]).unwrap();
+        netlist.connect(resistor, 0, nodes[a]);
+        netlist.connect(resistor, 1, nodes[b]);
     }
     let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
-    netlist.connect(source, 0, nodes[0]).unwrap();
-    netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
+    netlist.connect(source, 0, nodes[0]);
+    netlist.connect(source, 1, nodes[nb * nb - 1]);
 
     let mut world = Circuit::new(Config {
         omega_update_interval: 1.0e9,
@@ -286,22 +282,22 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
     // ordering must factor them (branch laws first).
     let mut netlist = Netlist::new();
     let g = netlist.add_node();
-    netlist.set_preferred_reference(g, true).expect("reference");
+    netlist.set_preferred_reference(g, true);
     let a = netlist.add_node();
     let b = netlist.add_node();
     let matrix = Mat::from_rows(&[&[1.0, 0.5], &[0.5, 1.0]]).unwrap();
     let transformer = netlist.add_element(ElementData::mutual_network(vec![0.1, 0.1], 1.0, matrix));
-    netlist.connect(transformer, 0, a).unwrap();
-    netlist.connect(transformer, 1, g).unwrap();
-    netlist.connect(transformer, 2, b).unwrap();
-    netlist.connect(transformer, 3, g).unwrap();
+    netlist.connect(transformer, 0, a);
+    netlist.connect(transformer, 1, g);
+    netlist.connect(transformer, 2, b);
+    netlist.connect(transformer, 3, g);
     let source = netlist.add_element(ElementData::voltage_source(Some(5.0)));
-    netlist.connect(source, 0, a).unwrap();
-    netlist.connect(source, 1, g).unwrap();
+    netlist.connect(source, 0, a);
+    netlist.connect(source, 1, g);
     for node in [a, b] {
         let load = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(load, 0, node).unwrap();
-        netlist.connect(load, 1, g).unwrap();
+        netlist.connect(load, 0, node);
+        netlist.connect(load, 1, g);
     }
 
     let mut world = Circuit::new(Config {
@@ -323,16 +319,16 @@ fn full_h_mode_matches_the_second_solve() {
     fn build(mode: HMode) -> Circuit {
         let mut netlist = Netlist::new();
         let g = netlist.add_node();
-        netlist.set_preferred_reference(g, true).expect("reference");
+        netlist.set_preferred_reference(g, true);
         let a = netlist.add_node();
         let generator = netlist.add_element(ElementData::generator(Generator::new(
             1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
         )));
-        netlist.connect(generator, 0, a).unwrap();
-        netlist.connect(generator, 1, g).unwrap();
+        netlist.connect(generator, 0, a);
+        netlist.connect(generator, 1, g);
         let load = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(load, 0, a).unwrap();
-        netlist.connect(load, 1, g).unwrap();
+        netlist.connect(load, 0, a);
+        netlist.connect(load, 1, g);
         let mut world = Circuit::new(Config {
             omega_update_interval: 1.0e9,
             initial_omega: 1.0,
@@ -350,8 +346,8 @@ fn full_h_mode_matches_the_second_solve() {
         advance_step(&mut full, 0.01);
         let a_dc = rows.state_ref().x_dc.clone();
         let b_dc = full.state_ref().x_dc.clone();
-        let a_columns = rows.output_columns().expect("columns").to_vec();
-        let b_columns = full.output_columns().expect("columns").to_vec();
+        let a_columns = rows.output_columns().to_vec();
+        let b_columns = full.output_columns().to_vec();
         for (index, (left, right)) in a_dc.iter().zip(&b_dc).enumerate() {
             assert!(
                 (left - right).abs() < 1e-9,

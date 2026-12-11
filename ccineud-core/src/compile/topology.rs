@@ -317,7 +317,7 @@ mod tests {
         let mut netlist = Netlist::new();
         let node = netlist.add_node();
         let element = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(element, 0, node).unwrap();
+        netlist.connect(element, 0, node);
         let mut specs = vec![None; netlist.elements.capacity()];
         let mut spec = ElementSpec::new();
         netlist
@@ -350,7 +350,7 @@ mod tests {
         let l0m = crate::linalg::Mat::from_rows(&[&[1.0, 0.0], &[0.0, 1.0]]).unwrap();
         let element = netlist.add_element(ElementData::mutual_network(vec![0.0, 0.0], 1.0, l0m));
         for (terminal, node) in [(0, a), (1, b), (2, c), (3, d)] {
-            netlist.connect(element, terminal, node).unwrap();
+            netlist.connect(element, terminal, node);
         }
         let mut specs = vec![None; netlist.elements.capacity()];
         let mut spec = ElementSpec::new();
@@ -390,7 +390,7 @@ mod tests {
             314.1592653589793,
         )));
         for (terminal, node) in [(0, a), (1, b), (2, c), (3, d)] {
-            netlist.connect(element, terminal, node).unwrap();
+            netlist.connect(element, terminal, node);
         }
         let mut specs = vec![None; netlist.elements.capacity()];
         let mut spec = ElementSpec::new();
@@ -412,10 +412,10 @@ mod tests {
         let mut netlist = Netlist::new();
         let a = netlist.add_node();
         let b = netlist.add_node();
-        netlist.set_preferred_reference(b, true).unwrap();
+        netlist.set_preferred_reference(b, true);
         let element = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(element, 0, a).unwrap();
-        netlist.connect(element, 1, b).unwrap();
+        netlist.connect(element, 0, a);
+        netlist.connect(element, 1, b);
         let mut specs = vec![None; netlist.elements.capacity()];
         let mut spec = ElementSpec::new();
         netlist
@@ -436,8 +436,8 @@ mod tests {
         let node = netlist.add_node();
         let a = netlist.add_element(ElementData::resistor(1.0));
         let b = netlist.add_element(ElementData::resistor(2.0));
-        netlist.connect(a, 0, node).unwrap();
-        netlist.connect(b, 0, node).unwrap();
+        netlist.connect(a, 0, node);
+        netlist.connect(b, 0, node);
         let mut specs = vec![None; netlist.elements.capacity()];
         for id in [a, b] {
             let mut spec = ElementSpec::new();

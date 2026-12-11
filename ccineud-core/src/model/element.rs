@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use crate::diag::Code;
+use crate::diag::WarningKind;
 use crate::linalg::Mat;
 
 use super::ctx::{OutputCtx, ResidualCtx, SourceCtx, EMPTY_MAT};
@@ -50,7 +50,7 @@ pub trait ElementOp {
     fn residual<'a>(&self, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat);
 
     /// Output column values and warnings; empty when no column is declared.
-    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]);
+    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]);
 
     /// Current values of the element's real parameters, keyed by the names in
     /// its declaration.
@@ -65,6 +65,19 @@ pub trait ElementOp {
 
     /// Object-safe clone, so a netlist stays cloneable.
     fn clone_box(&self) -> Box<dyn ElementOp>;
+}
+
+/// Element-data problem that the declaration metadata cannot express.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ParamIssue {
+    /// A value is not finite.
+    NonFinite,
+    /// A value is outside its valid range.
+    OutOfRange,
+    /// A matrix has the wrong dimensions.
+    Dimension,
+    /// The declaration cannot be expanded (for example a zero phase count).
+    Overflow,
 }
 
 /// Built-in element parameters plus the dynamic escape hatch.
@@ -180,62 +193,62 @@ impl ElementData {
     /// Scalar range and finiteness checks are driven by the declaration
     /// (`ElementSpec::params` plus [`ElementOp::parameter_values`]); this
     /// method only keeps the checks metadata cannot express: matrix
-    /// dimensions and cross-parameter relations. Only codes
+    /// dimensions and cross-parameter relations. Only coarse issue categories
     /// are returned; `check` turns them into diagnostics carrying the element
-    /// handle. Dynamic variants are not inspected here: their consistency is
-    /// the implementation's own contract.
-    pub fn param_codes(&self) -> Vec<Code> {
-        let mut codes = Vec::new();
+    /// handle and a concrete message. Dynamic variants are not inspected here:
+    /// their consistency is the implementation's own contract.
+    pub(crate) fn param_issues(&self) -> Vec<ParamIssue> {
+        let mut issues = Vec::new();
         match self {
             ElementData::Resistor { .. } | ElementData::Capacitor { .. } => {}
             ElementData::ResistorNetwork { r } | ElementData::CapacitorNetwork { c: r } => {
-                check_matrix(&mut codes, r);
+                check_matrix(&mut issues, r);
             }
             ElementData::MutualNetwork(network) => {
                 if network.overflow() {
-                    codes.push(Code::ElementOverflow);
+                    issues.push(ParamIssue::Overflow);
                 }
                 if !network.has_valid_dimensions() {
-                    codes.push(Code::ParamDimension);
+                    issues.push(ParamIssue::Dimension);
                 }
                 // The winding resistances are a vector parameter without
                 // per-entry metadata.
                 for value in network.r() {
-                    check_finite(&mut codes, *value);
+                    check_finite(&mut issues, *value);
                     if *value < 0.0 {
-                        codes.push(Code::ParamOutOfRange);
+                        issues.push(ParamIssue::OutOfRange);
                     }
                 }
-                check_matrix(&mut codes, network.l0m());
+                check_matrix(&mut issues, network.l0m());
             }
             ElementData::Generator(generator) => {
                 if generator.n == 0 {
-                    codes.push(Code::ElementOverflow);
+                    issues.push(ParamIssue::Overflow);
                 }
             }
             ElementData::Vsc(vsc) => {
                 if vsc.n == 0 {
-                    codes.push(Code::ElementOverflow);
+                    issues.push(ParamIssue::Overflow);
                 }
             }
             ElementData::Lcc(lcc) => {
                 if lcc.n == 0 {
-                    codes.push(Code::ElementOverflow);
+                    issues.push(ParamIssue::Overflow);
                 }
                 if lcc.alpha_min >= lcc.alpha_max {
-                    codes.push(Code::ParamOutOfRange);
+                    issues.push(ParamIssue::OutOfRange);
                 }
             }
             ElementData::Source { dc, .. } => {
                 if let Some(value) = dc {
-                    check_finite(&mut codes, *value);
+                    check_finite(&mut issues, *value);
                 }
                 // A source with no value is legal (it is simply a short /
                 // open), so this is not an error.
             }
             ElementData::Dynamic(_) => {}
         }
-        codes
+        issues
     }
 
     /// Number of declared terminals (fills a scratch declaration).
@@ -246,18 +259,18 @@ impl ElementData {
     }
 }
 
-fn check_finite(codes: &mut Vec<Code>, value: f64) {
+fn check_finite(issues: &mut Vec<ParamIssue>, value: f64) {
     if !value.is_finite() {
-        codes.push(Code::ParamNonFinite);
+        issues.push(ParamIssue::NonFinite);
     }
 }
 
-fn check_matrix(codes: &mut Vec<Code>, matrix: &Mat) {
+fn check_matrix(issues: &mut Vec<ParamIssue>, matrix: &Mat) {
     if matrix.rows != matrix.cols {
-        codes.push(Code::ParamDimension);
+        issues.push(ParamIssue::Dimension);
     }
     if matrix.data.iter().any(|v| !v.is_finite()) {
-        codes.push(Code::ParamNonFinite);
+        issues.push(ParamIssue::NonFinite);
     }
 }
 
@@ -421,7 +434,7 @@ impl ElementOp for ElementData {
         }
     }
 
-    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
         match self {
             ElementData::MutualNetwork(network) => {
                 let OutputCtx {
@@ -506,9 +519,10 @@ impl ElementOp for ElementData {
 #[cfg(test)]
 mod tests {
     use super::{
-        Code, Coefficients, ElementData, ElementOp, ElementPlan, ElementSpec, Generator, Lcc, Mat,
-        OutputCtx, PlanCtx, ResidualCtx, SourceCtx, StampCtx, Vsc, EMPTY_MAT,
+        Coefficients, ElementData, ElementOp, ElementPlan, ElementSpec, Generator, Lcc, Mat,
+        OutputCtx, ParamIssue, PlanCtx, ResidualCtx, SourceCtx, StampCtx, Vsc, EMPTY_MAT,
     };
+    use crate::diag::WarningKind;
     use crate::field::Complex64;
     use crate::model::spec::SourceColumn;
     use crate::model::{Channel, Netlist};
@@ -565,7 +579,7 @@ mod tests {
             inverter: false,
         });
         for data in [generator, vsc, lcc] {
-            assert!(!data.param_codes().contains(&Code::ElementOverflow));
+            assert!(!data.param_issues().contains(&ParamIssue::Overflow));
             let mut spec = ElementSpec::new();
             data.fill_element_spec(&mut spec);
             assert!(!spec.overflow);
@@ -647,7 +661,7 @@ mod tests {
             fn residual<'a>(&self, _ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
                 (&[], &EMPTY_MAT, &EMPTY_MAT)
             }
-            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+            fn outputs<'a>(&self, _ctx: OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
                 (&[], &[])
             }
             fn clone_box(&self) -> Box<dyn ElementOp> {

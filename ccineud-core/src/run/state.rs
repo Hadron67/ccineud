@@ -8,7 +8,7 @@
 
 use crate::compile::Compiled;
 use crate::config::{Config, InitTarget, InitialPlan, Segment};
-use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
+use crate::diag::{Diagnostic, Diagnostics, IssueCode, Warning};
 use crate::field::Complex64;
 use crate::model::{Channel, Element, Node, Remap, UnknownKind};
 use crate::scheme::Scheme;
@@ -54,13 +54,13 @@ pub struct State {
     /// Whether the output column buffer needs a rebuild.
     pub columns_dirty: bool,
     /// Warnings of the last accepted step.
-    pub warnings: Diagnostics,
+    pub warnings: Vec<Warning>,
 }
 
 impl State {
     /// Creates the initial state for a compiled product and applies the
     /// initial-value plan.
-    pub fn new(
+    pub(crate) fn new(
         compiled: &Compiled,
         config: &Config,
         numbering_version: u32,
@@ -91,7 +91,7 @@ impl State {
     }
 
     /// Re-initializes the state from the initial-value plan (`reset`).
-    pub fn reset(
+    pub(crate) fn reset(
         &mut self,
         compiled: &Compiled,
         config: &Config,
@@ -274,7 +274,7 @@ impl State {
         } else {
             validate_initial_plan_lenient(compiled, &config.init)
         };
-        if has_error(&diagnostics) {
+        if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
         self.apply_initial_plan(compiled, &config.init);
@@ -438,13 +438,14 @@ pub fn validate_initial_plan(compiled: &Compiled, plan: &InitialPlan) -> Diagnos
         std::collections::BTreeMap::new();
     for value in &plan.values {
         if !value.value.is_finite() {
-            diagnostics.push(
-                Diagnostic::error(Code::ParamNonFinite).with_message("initial value is not finite"),
-            );
+            diagnostics.push(Diagnostic::new(
+                IssueCode::InvalidInitialValue,
+                "initial value is not finite",
+            ));
             continue;
         }
         let invalid = |diagnostics: &mut Diagnostics, message: &str| {
-            diagnostics.push(Diagnostic::error(Code::InitialValueInvalid).with_message(message));
+            diagnostics.push(Diagnostic::new(IssueCode::InvalidInitialValue, message));
         };
         match value.segment {
             Segment::InterfaceUnknown => {
@@ -512,10 +513,10 @@ pub fn validate_initial_plan(compiled: &Compiled, plan: &InitialPlan) -> Diagnos
                     }
                 }
                 if value.value != 0.0 && !plan.channels[channel.index()] {
-                    diagnostics.push(
-                        Diagnostic::error(Code::InitialValueChannelUndeclared)
-                            .with_message("non-zero initial value on an undeclared channel"),
-                    );
+                    diagnostics.push(Diagnostic::new(
+                        IssueCode::UndeclaredChannel,
+                        "non-zero initial value on an undeclared channel",
+                    ));
                 }
             }
         }
@@ -532,9 +533,10 @@ pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) ->
     let mut diagnostics = Diagnostics::new();
     for value in &plan.values {
         if !value.value.is_finite() {
-            diagnostics.push(
-                Diagnostic::error(Code::ParamNonFinite).with_message("initial value is not finite"),
-            );
+            diagnostics.push(Diagnostic::new(
+                IssueCode::InvalidInitialValue,
+                "initial value is not finite",
+            ));
             continue;
         }
         match value.segment {
@@ -546,28 +548,28 @@ pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) ->
                     continue;
                 };
                 if value.index as usize >= compiled_element.slots.u.len() {
-                    diagnostics.push(
-                        Diagnostic::error(Code::InitialValueInvalid)
-                            .with_message("interface-unknown index out of range"),
-                    );
+                    diagnostics.push(Diagnostic::new(
+                        IssueCode::InvalidInitialValue,
+                        "interface-unknown index out of range",
+                    ));
                 }
             }
             Segment::NodeVoltage | Segment::GroupCurrent | Segment::ExtraUnknown => {
                 let Some(channel) = value.channel else {
-                    diagnostics.push(
-                        Diagnostic::error(Code::InitialValueInvalid)
-                            .with_message("an x initial value needs a channel"),
-                    );
+                    diagnostics.push(Diagnostic::new(
+                        IssueCode::InvalidInitialValue,
+                        "an x initial value needs a channel",
+                    ));
                     continue;
                 };
                 if x_slot(compiled, channel, value).is_none() {
                     continue;
                 }
                 if value.value != 0.0 && !plan.channels[channel.index()] {
-                    diagnostics.push(
-                        Diagnostic::error(Code::InitialValueChannelUndeclared)
-                            .with_message("non-zero initial value on an undeclared channel"),
-                    );
+                    diagnostics.push(Diagnostic::new(
+                        IssueCode::UndeclaredChannel,
+                        "non-zero initial value on an undeclared channel",
+                    ));
                 }
             }
         }

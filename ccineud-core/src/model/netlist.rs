@@ -6,7 +6,6 @@
 //! structural checks and recompilation are deferred to `finish_edits` on the
 //! `Circuit`.
 
-use crate::diag::Code;
 use ccineud_util::id::Id;
 use ccineud_util::set::Set;
 use ccineud_util::slab::Slab;
@@ -94,43 +93,6 @@ impl Remap {
     }
 }
 
-/// Local precondition failure of an edit method.
-///
-/// These are method-level preconditions, not structural checks; the `Circuit`
-/// turns them into diagnostics.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ModelError {
-    /// Node handle is out of range or points at a vacant slot.
-    NodeVacant,
-    /// Element handle is out of range or points at a vacant slot.
-    ElementVacant,
-    /// Terminal index out of range for the element's current declaration.
-    TerminalOutOfRange,
-    /// The terminal is already connected.
-    TerminalAlreadyConnected,
-    /// The terminal is not connected, or to a different node.
-    TerminalNotConnected,
-    /// The node still carries terminals; disconnect them first.
-    NodeNotEmpty,
-    /// The new element data declares a different terminal count.
-    TerminalCountChanged,
-}
-
-impl ModelError {
-    /// Stable diagnostic code.
-    pub fn code(self) -> Code {
-        match self {
-            ModelError::NodeVacant => Code::NodeVacant,
-            ModelError::ElementVacant => Code::ElementVacant,
-            ModelError::TerminalOutOfRange => Code::TerminalOutOfRange,
-            ModelError::TerminalAlreadyConnected => Code::TerminalAlreadyConnected,
-            ModelError::TerminalNotConnected => Code::TerminalNotConnected,
-            ModelError::NodeNotEmpty => Code::NodeNotEmpty,
-            ModelError::TerminalCountChanged => Code::TerminalCountChanged,
-        }
-    }
-}
-
 /// The editable netlist.
 #[derive(Clone, Debug, Default)]
 pub struct Netlist {
@@ -199,22 +161,36 @@ impl Netlist {
     }
 
     /// Removes a node. It must carry no terminal.
-    pub fn remove_node(&mut self, node: Id<Node>) -> Result<(), ModelError> {
-        match self.nodes.get(node.index()) {
-            None => return Err(ModelError::NodeVacant),
-            Some(value) if !value.terminals.is_empty() => return Err(ModelError::NodeNotEmpty),
-            Some(_) => {}
-        }
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant or the node still carries terminals.
+    /// Callers check both before editing (the node table and its terminal set
+    /// are public), so this is a programming error rather than a data error.
+    pub fn remove_node(&mut self, node: Id<Node>) {
+        let value = self
+            .nodes
+            .get(node.index())
+            .unwrap_or_else(|| panic!("node {node:?} is vacant"));
+        assert!(
+            value.terminals.is_empty(),
+            "node {node:?} still carries terminals"
+        );
         self.nodes.remove(node.index());
-        Ok(())
     }
 
     /// Removes an element and its reverse indices.
-    pub fn remove_element(&mut self, element: Id<Element>) -> Result<(), ModelError> {
-        let terminals = match self.elements.get(element.index()) {
-            None => return Err(ModelError::ElementVacant),
-            Some(value) => value.terminals.clone(),
-        };
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant.
+    pub fn remove_element(&mut self, element: Id<Element>) {
+        let terminals = self
+            .elements
+            .get(element.index())
+            .unwrap_or_else(|| panic!("element {element:?} is vacant"))
+            .terminals
+            .clone();
         for (terminal, slot) in terminals.iter().enumerate() {
             if let Some(node) = slot {
                 if let Some(value) = self.nodes.get_mut(node.index()) {
@@ -225,48 +201,50 @@ impl Netlist {
             }
         }
         self.elements.remove(element.index());
-        Ok(())
     }
 
     /// Replaces an element's parameters in place.
     ///
     /// The terminal count must not change; changing it requires removing and
     /// re-adding the element (the architecture document's rule).
-    pub fn replace_element_data(
-        &mut self,
-        element: Id<Element>,
-        data: ElementData,
-    ) -> Result<(), ModelError> {
-        let old_count = match self.elements.get(element.index()) {
-            None => return Err(ModelError::ElementVacant),
-            Some(value) => value.terminals.len(),
-        };
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant or the new data declares a different
+    /// terminal count. The caller checks both through [`ElementData::terminal_count`].
+    pub fn replace_element_data(&mut self, element: Id<Element>, data: ElementData) {
+        let old_count = self
+            .elements
+            .get(element.index())
+            .unwrap_or_else(|| panic!("element {element:?} is vacant"))
+            .terminals
+            .len();
         let new_count = data.terminal_count() as usize;
-        if old_count != new_count {
-            return Err(ModelError::TerminalCountChanged);
-        }
+        assert_eq!(
+            old_count, new_count,
+            "replacing element {element:?} changes its terminal count; remove and re-add it"
+        );
         self.elements
             .get_mut(element.index())
             .expect("checked above")
             .data = data;
-        Ok(())
     }
 
     /// Sets the reference-point preference; returns whether it changed.
-    pub fn set_preferred_reference(
-        &mut self,
-        node: Id<Node>,
-        preferred: bool,
-    ) -> Result<bool, ModelError> {
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle is vacant.
+    pub fn set_preferred_reference(&mut self, node: Id<Node>, preferred: bool) -> bool {
         let value = self
             .nodes
             .get_mut(node.index())
-            .ok_or(ModelError::NodeVacant)?;
+            .unwrap_or_else(|| panic!("node {node:?} is vacant"));
         if value.is_prefered_reference == preferred {
-            return Ok(false);
+            return false;
         }
         value.is_prefered_reference = preferred;
-        Ok(true)
+        true
     }
 
     /// Whether a node carries the reference preference.
@@ -278,60 +256,63 @@ impl Netlist {
     }
 
     /// Connects a terminal to a node; the terminal must currently be free.
-    pub fn connect(
-        &mut self,
-        element: Id<Element>,
-        terminal: u32,
-        node: Id<Node>,
-    ) -> Result<(), ModelError> {
-        if self.nodes.get(node.index()).is_none() {
-            return Err(ModelError::NodeVacant);
-        }
+    ///
+    /// # Panics
+    ///
+    /// Panics when the element or node handle is vacant, the terminal is out of
+    /// range, or the terminal is already connected. Every one of those is
+    /// visible in the public netlist before the call.
+    pub fn connect(&mut self, element: Id<Element>, terminal: u32, node: Id<Node>) {
+        assert!(
+            self.nodes.get(node.index()).is_some(),
+            "node {node:?} is vacant"
+        );
         let value = self
             .elements
             .get_mut(element.index())
-            .ok_or(ModelError::ElementVacant)?;
+            .unwrap_or_else(|| panic!("element {element:?} is vacant"));
         let slot = value
             .terminals
             .get_mut(terminal as usize)
-            .ok_or(ModelError::TerminalOutOfRange)?;
-        if slot.is_some() {
-            return Err(ModelError::TerminalAlreadyConnected);
-        }
+            .unwrap_or_else(|| panic!("element {element:?} has no terminal {terminal}"));
+        assert!(
+            slot.is_none(),
+            "terminal {terminal} of element {element:?} is already connected"
+        );
         *slot = Some(node);
         self.nodes
             .get_mut(node.index())
             .expect("node existence checked above")
             .terminals
             .insert(ElementTerminal::new(element, terminal));
-        Ok(())
     }
 
     /// Disconnects a terminal that is connected to `node`.
-    pub fn disconnect(
-        &mut self,
-        element: Id<Element>,
-        terminal: u32,
-        node: Id<Node>,
-    ) -> Result<(), ModelError> {
+    ///
+    /// # Panics
+    ///
+    /// Panics when the element handle is vacant, the terminal is out of range,
+    /// or the terminal is not connected to `node`.
+    pub fn disconnect(&mut self, element: Id<Element>, terminal: u32, node: Id<Node>) {
         let value = self
             .elements
             .get_mut(element.index())
-            .ok_or(ModelError::ElementVacant)?;
+            .unwrap_or_else(|| panic!("element {element:?} is vacant"));
         let slot = value
             .terminals
             .get_mut(terminal as usize)
-            .ok_or(ModelError::TerminalOutOfRange)?;
-        if *slot != Some(node) {
-            return Err(ModelError::TerminalNotConnected);
-        }
+            .unwrap_or_else(|| panic!("element {element:?} has no terminal {terminal}"));
+        assert_eq!(
+            *slot,
+            Some(node),
+            "terminal {terminal} of element {element:?} is not connected to {node:?}"
+        );
         *slot = None;
         if let Some(value) = self.nodes.get_mut(node.index()) {
             value
                 .terminals
                 .remove(&ElementTerminal::new(element, terminal));
         }
-        Ok(())
     }
 
     /// Node attached to one terminal, if any.
@@ -385,60 +366,71 @@ impl Netlist {
 
 #[cfg(test)]
 mod tests {
-    use super::{Element, ElementTerminal, ModelError, Netlist, Node};
+    use super::{Element, ElementTerminal, Netlist, Node};
     use crate::model::ElementData;
     use ccineud_util::id::Id;
 
-    fn netlist_with_resistor() -> (Netlist, Id<Node>, Id<Node>, Id<Element>) {
+    fn resistor_netlist() -> (Netlist, Id<Node>, Id<Node>, Id<Element>) {
         let mut netlist = Netlist::new();
         let a = netlist.add_node();
         let b = netlist.add_node();
         let element = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(element, 0, a).unwrap();
-        netlist.connect(element, 1, b).unwrap();
+        netlist.connect(element, 0, a);
+        netlist.connect(element, 1, b);
         (netlist, a, b, element)
     }
 
     #[test]
     fn add_connect_disconnect_keeps_indices_consistent() {
-        let (mut netlist, a, b, element) = netlist_with_resistor();
+        let (mut netlist, a, b, element) = resistor_netlist();
         assert_eq!(
             netlist.nodes.get(a.index()).unwrap().terminals.as_slice(),
             &[ElementTerminal::new(element, 0)]
         );
         assert_eq!(netlist.terminal_node(element, 1), Some(b));
-        assert_eq!(
-            netlist.connect(element, 0, b),
-            Err(ModelError::TerminalAlreadyConnected)
-        );
-        assert_eq!(
-            netlist.disconnect(element, 0, b),
-            Err(ModelError::TerminalNotConnected)
-        );
-        netlist.disconnect(element, 1, b).unwrap();
+        netlist.disconnect(element, 1, b);
         assert_eq!(netlist.terminal_node(element, 1), None);
         assert!(netlist.nodes.get(b.index()).unwrap().terminals.is_empty());
-        assert_eq!(
-            netlist.connect(element, 5, a),
-            Err(ModelError::TerminalOutOfRange)
-        );
-        netlist.disconnect(element, 0, a).unwrap();
-        netlist.remove_node(b).unwrap();
-        netlist.remove_node(a).unwrap();
+        netlist.disconnect(element, 0, a);
+        netlist.remove_node(b);
+        netlist.remove_node(a);
         assert_eq!(netlist.node_count(), 0);
     }
 
     #[test]
+    #[should_panic(expected = "is already connected")]
+    fn connecting_a_connected_terminal_panics() {
+        let (mut netlist, _, b, element) = resistor_netlist();
+        netlist.connect(element, 0, b);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not connected to")]
+    fn disconnecting_a_terminal_from_the_wrong_node_panics() {
+        let (mut netlist, _, b, element) = resistor_netlist();
+        netlist.disconnect(element, 0, b);
+    }
+
+    #[test]
+    #[should_panic(expected = "has no terminal 5")]
+    fn connecting_an_out_of_range_terminal_panics() {
+        let (mut netlist, a, _, element) = resistor_netlist();
+        netlist.connect(element, 5, a);
+    }
+
+    #[test]
+    #[should_panic(expected = "still carries terminals")]
     fn remove_node_requires_empty_terminals() {
-        let (mut netlist, a, _, element) = netlist_with_resistor();
-        assert_eq!(netlist.remove_node(a), Err(ModelError::NodeNotEmpty));
-        netlist.remove_element(element).unwrap();
-        netlist.remove_node(a).unwrap();
-        assert_eq!(netlist.element_count(), 0);
-        assert_eq!(
-            netlist.remove_element(element),
-            Err(ModelError::ElementVacant)
-        );
+        let (mut netlist, a, _, _) = resistor_netlist();
+        netlist.remove_node(a);
+    }
+
+    #[test]
+    #[should_panic(expected = "is vacant")]
+    fn removing_a_vacant_element_panics() {
+        let (mut netlist, _, _, element) = resistor_netlist();
+        netlist.remove_element(element);
+        netlist.remove_element(element);
     }
 
     #[test]
@@ -446,23 +438,28 @@ mod tests {
         let mut netlist = Netlist::new();
         let node = netlist.add_node();
         assert!(!netlist.is_preferred_reference(node));
-        assert_eq!(netlist.set_preferred_reference(node, true), Ok(true));
+        assert!(netlist.set_preferred_reference(node, true));
         assert!(netlist.is_preferred_reference(node));
-        assert_eq!(netlist.set_preferred_reference(node, true), Ok(false));
+        assert!(!netlist.set_preferred_reference(node, true));
         let removed = netlist.add_node();
-        netlist.remove_node(removed).unwrap();
-        assert_eq!(
-            netlist.set_preferred_reference(removed, true),
-            Err(ModelError::NodeVacant)
-        );
+        netlist.remove_node(removed);
+    }
+
+    #[test]
+    #[should_panic(expected = "is vacant")]
+    fn preferring_a_vacant_node_panics() {
+        let mut netlist = Netlist::new();
+        let removed = netlist.add_node();
+        netlist.remove_node(removed);
+        netlist.set_preferred_reference(removed, true);
     }
 
     #[test]
     fn compact_remaps_handles() {
-        let (mut netlist, a, b, element) = netlist_with_resistor();
+        let (mut netlist, a, b, element) = resistor_netlist();
         // Leave a hole at node 0 and element 0 by rebuilding around them.
-        netlist.remove_element(element).unwrap();
-        netlist.remove_node(a).unwrap();
+        netlist.remove_element(element);
+        netlist.remove_node(a);
         let remap = netlist.compact();
         assert_eq!(remap.nodes.len(), 2);
         assert_eq!(remap.nodes[0], None);
@@ -475,15 +472,16 @@ mod tests {
 
     #[test]
     fn replace_element_data_requires_same_terminals() {
-        let (mut netlist, _, _, element) = netlist_with_resistor();
-        netlist
-            .replace_element_data(element, ElementData::resistor(2.0))
-            .unwrap();
+        let (mut netlist, _, _, element) = resistor_netlist();
+        netlist.replace_element_data(element, ElementData::resistor(2.0));
+        let _ = netlist.element(element).expect("alive");
+    }
+
+    #[test]
+    #[should_panic(expected = "changes its terminal count")]
+    fn replacing_element_data_with_another_terminal_count_panics() {
+        let (mut netlist, _, _, element) = resistor_netlist();
         let mutual = crate::linalg::Mat::from_rows(&[&[1.0, 0.0], &[0.0, 1.0]]).unwrap();
-        assert_eq!(
-            netlist
-                .replace_element_data(element, ElementData::mutual_network(vec![0.0], 1.0, mutual)),
-            Err(ModelError::TerminalCountChanged)
-        );
+        netlist.replace_element_data(element, ElementData::mutual_network(vec![0.0], 1.0, mutual));
     }
 }

@@ -8,12 +8,107 @@
 
 use crate::compile::Compiled;
 use crate::config::{Config, HMode};
-use crate::diag::{Code, Diagnostic, Diagnostics};
+use crate::diag::{Warning, WarningKind};
 use crate::field::Complex64;
-use crate::interface::{self, InterfaceStep, InterfaceWorkspace, OutputStep};
-use crate::model::Netlist;
+use crate::interface::{
+    self, InterfaceStep, InterfaceWorkspace, NewtonFailure, NewtonFailureKind, OutputStep,
+};
+use crate::model::{Channel, Element, Netlist};
 use crate::scheme::Scheme;
-use crate::solve::{BuildCtx, Numeric};
+use crate::solve::{BuildCtx, Numeric, NumericError};
+use ccineud_util::id::Id;
+
+/// Failure of one `advance` call.
+///
+/// The step machinery cannot be checked without running it, so these failures
+/// are returned; invalid arguments and a pending edit are programming errors and
+/// panic before the step starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunError {
+    /// The interface Newton exhausted its iteration limit.
+    NotConverged {
+        /// Iterations performed.
+        iterations: u32,
+    },
+    /// A factorisation or Newton Jacobian hit a zero pivot.
+    Singular {
+        /// Cluster of the singular block, if it is a network factorisation.
+        cluster: Option<u32>,
+        /// Channel of the singular block.
+        channel: Option<Channel>,
+    },
+    /// A coefficient or solution value became non-finite.
+    NonFinite {
+        /// Element whose coefficients are not finite, if that is the source.
+        element: Option<Id<Element>>,
+    },
+    /// An element implementation violated its declared slice/matrix sizes.
+    ContractViolation {
+        /// Element that violated its contract.
+        element: Id<Element>,
+    },
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::NotConverged { iterations } => {
+                write!(
+                    f,
+                    "simulation did not converge after {iterations} iteration(s)"
+                )
+            }
+            RunError::Singular { cluster, channel } => match (cluster, channel) {
+                (Some(cluster), Some(channel)) => write!(
+                    f,
+                    "numeric factorisation is singular (cluster {cluster}, {channel:?})"
+                ),
+                _ => f.write_str("a simulation Jacobian is singular"),
+            },
+            RunError::NonFinite { element } => match element {
+                Some(element) => write!(f, "element {element:?} produced a non-finite value"),
+                None => f.write_str("the simulation produced a non-finite value"),
+            },
+            RunError::ContractViolation { element } => {
+                write!(f, "element {element:?} violated its declaration")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<NumericError> for RunError {
+    fn from(error: NumericError) -> RunError {
+        match error {
+            NumericError::NonFiniteCoefficients { element } => RunError::NonFinite {
+                element: Some(element),
+            },
+            NumericError::Singular { cluster, channel } => RunError::Singular {
+                cluster: Some(cluster),
+                channel: Some(channel),
+            },
+        }
+    }
+}
+
+impl From<NewtonFailure> for RunError {
+    fn from(failure: NewtonFailure) -> RunError {
+        match failure.kind {
+            NewtonFailureKind::NotConverged => RunError::NotConverged {
+                iterations: failure.iterations,
+            },
+            NewtonFailureKind::Singular => RunError::Singular {
+                cluster: None,
+                channel: None,
+            },
+            NewtonFailureKind::NonFinite => RunError::NonFinite { element: None },
+            NewtonFailureKind::ContractViolation { element } => {
+                RunError::ContractViolation { element }
+            }
+        }
+    }
+}
 
 use super::state::State;
 
@@ -101,11 +196,14 @@ pub fn advance(
     state: &mut State,
     numeric: &mut Numeric,
     workspace: &mut RunWorkspace,
-    warnings: &mut Diagnostics,
-) -> Result<AcceptedStep, Diagnostics> {
-    debug_assert!(dt.is_finite() && dt > 0.0);
-    debug_assert!(max_attempts >= 1);
-    let mut last_failure: Option<Diagnostics> = None;
+    warnings: &mut Vec<Warning>,
+) -> Result<AcceptedStep, RunError> {
+    assert!(
+        dt.is_finite() && dt > 0.0,
+        "the step size must be finite and positive"
+    );
+    assert!(max_attempts >= 1, "the attempt limit must be positive");
+    let mut last_failure: Option<RunError> = None;
 
     for attempt in 1..=max_attempts {
         let candidate = dt / f64::from(attempt);
@@ -192,10 +290,9 @@ pub fn advance(
                     &workspace.z_scratch,
                     &workspace.y_scratch,
                 ) {
-                    last_failure = Some(vec![Diagnostic::error(Code::NonFiniteValue)
-                        .with_message("a non-finite value was produced; step rejected")]);
+                    last_failure = Some(RunError::NonFinite { element: None });
                     if attempt < max_attempts {
-                        warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
+                        warnings.push(Warning::new(WarningKind::StepRejected));
                     }
                     continue;
                 }
@@ -220,7 +317,7 @@ pub fn advance(
                     omega: state.omega,
                     phi: state.phi,
                 };
-                let mut output_warnings = Diagnostics::new();
+                let mut output_warnings: Vec<Warning> = Vec::new();
                 interface::evaluate_outputs(
                     &mut workspace.interface,
                     compiled,
@@ -243,22 +340,16 @@ pub fn advance(
                 });
             }
             Err(failure) => {
-                last_failure = Some(vec![Diagnostic::error(failure.code).with_message(format!(
-                    "interface Newton failed after {} iterations",
-                    failure.iterations
-                ))]);
+                last_failure = Some(failure.into());
                 if attempt < max_attempts {
-                    warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
+                    warnings.push(Warning::new(WarningKind::StepRejected));
                 }
             }
         }
     }
 
     state.rejected_steps += 1;
-    Err(last_failure.unwrap_or_else(|| {
-        vec![Diagnostic::error(Code::NewtonNotConverged)
-            .with_message("step rejected without a recorded failure")]
-    }))
+    Err(last_failure.unwrap_or(RunError::NotConverged { iterations: 0 }))
 }
 
 fn solution_is_finite(x_dc: &[f64], x_ac: &[Complex64], u: &[f64], z: &[f64], y: &[f64]) -> bool {
@@ -360,10 +451,10 @@ fn debug_check_kcl(
 
 #[cfg(test)]
 mod tests {
-    use super::{advance, BuildCtx, Config, Diagnostics, RunWorkspace, Scheme, State};
+    use super::{advance, BuildCtx, Config, RunError, RunWorkspace, Scheme, State};
     use crate::compile::compile;
     use crate::config::{InitTarget, InitialValue, Segment};
-    use crate::diag::Code;
+    use crate::diag::{Warning, WarningKind};
     use crate::model::{Channel, ElementData, Generator, Netlist, Node};
     use crate::solve::Numeric;
     use ccineud_util::id::Id;
@@ -372,7 +463,7 @@ mod tests {
 
     fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
-        netlist.set_preferred_reference(node, true).unwrap();
+        netlist.set_preferred_reference(node, true);
         node
     }
 
@@ -382,14 +473,14 @@ mod tests {
         let a = netlist.add_node();
         let b = netlist.add_node();
         let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
+        netlist.connect(source, 0, a);
+        netlist.connect(source, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, b).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, b);
         let capacitor = netlist.add_element(ElementData::capacitor(1.0));
-        netlist.connect(capacitor, 0, b).unwrap();
-        netlist.connect(capacitor, 1, g).unwrap();
+        netlist.connect(capacitor, 0, b);
+        netlist.connect(capacitor, 1, g);
         (netlist, b, g)
     }
 
@@ -452,7 +543,7 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Diagnostics::new(),
+            &mut Vec::<Warning>::new(),
         )
         .expect("first step");
         assert_eq!(first.attempts, 1);
@@ -470,7 +561,7 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Diagnostics::new(),
+            &mut Vec::<Warning>::new(),
         )
         .expect("second step");
         let expected = (20.0 / 21.0) * (1.0 - 0.1 / 2.0) / (1.0 + 0.1 / 2.0);
@@ -495,7 +586,7 @@ mod tests {
                 &mut state_a,
                 &mut numeric_a,
                 &mut workspace_a,
-                &mut Diagnostics::new(),
+                &mut Vec::<Warning>::new(),
             )
             .unwrap();
             advance(
@@ -508,7 +599,7 @@ mod tests {
                 &mut state_b,
                 &mut numeric_b,
                 &mut workspace_b,
-                &mut Diagnostics::new(),
+                &mut Vec::<Warning>::new(),
             )
             .unwrap();
         }
@@ -528,11 +619,11 @@ mod tests {
         let generator = netlist.add_element(ElementData::generator(Generator::new(
             1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
         )));
-        netlist.connect(generator, 0, a).unwrap();
-        netlist.connect(generator, 1, g).unwrap();
+        netlist.connect(generator, 0, a);
+        netlist.connect(generator, 1, g);
         let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
+        netlist.connect(resistor, 0, a);
+        netlist.connect(resistor, 1, g);
 
         let config = Config {
             atol: 1e-10,
@@ -576,7 +667,7 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Diagnostics::new(),
+            &mut Vec::<Warning>::new(),
         )
         .expect("generator step");
         assert_eq!(accepted.attempts, 1);
@@ -643,7 +734,7 @@ mod tests {
             (&work.f, &work.dfdu, &work.dfdy)
         }
 
-        fn outputs<'a>(&self, ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+        fn outputs<'a>(&self, ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [WarningKind]) {
             let work = ctx.source.work;
             work.out.clear();
             (&work.out, &[])
@@ -679,7 +770,7 @@ mod tests {
         .expect("factors");
         let mut state = State::new(&compiled, &config, 0).expect("initializes");
         let mut workspace = RunWorkspace::new(&compiled);
-        let mut warnings = Diagnostics::new();
+        let mut warnings: Vec<Warning> = Vec::new();
 
         let accepted = advance(
             &compiled,
@@ -698,7 +789,7 @@ mod tests {
         assert!((accepted.dt - 0.01).abs() < 1e-12);
         assert!(warnings
             .iter()
-            .any(|warning| warning.code == Code::StepRejectedRetry));
+            .any(|warning| warning.kind == WarningKind::StepRejected));
         assert_eq!(state.step_count, 1);
     }
 
@@ -738,10 +829,16 @@ mod tests {
             &mut state,
             &mut numeric,
             &mut workspace,
-            &mut Diagnostics::new(),
+            &mut Vec::<Warning>::new(),
         )
         .expect_err("one attempt is not enough");
-        assert_eq!(error[0].code, Code::NumericSingular, "{error:?}");
+        assert_eq!(
+            error,
+            RunError::Singular {
+                cluster: None,
+                channel: None
+            }
+        );
         assert_eq!(state.step_count, 0);
         assert_eq!(state.rejected_steps, 1);
     }

@@ -12,4 +12,4 @@ pub use state::{
     frequency_samples, reported_frequency, validate_initial_plan, validate_initial_plan_lenient,
     weighted_frequency, FreqSample, State,
 };
-pub use stepper::{advance, AcceptedStep, RunWorkspace};
+pub use stepper::{advance, AcceptedStep, RunError, RunWorkspace};
