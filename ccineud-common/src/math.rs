@@ -114,7 +114,13 @@ impl<T: Scalar> Vec2<T> {
     /// The zero case is not an error: degenerate geometry (two coincident
     /// points) is legal while an object is being dragged.
     pub fn normalize_or_zero(self) -> Vec2<T> {
-        todo!("normalize the vector, yielding zero for a zero-length input")
+        let length = self.length();
+        // `length * 0` is zero only for a finite length; infinity and NaN yield NaN.
+        if length > T::ZERO && length * T::ZERO == T::ZERO {
+            Vec2::new(self.x / length, self.y / length)
+        } else {
+            Vec2::ZERO
+        }
     }
 }
 
@@ -177,7 +183,13 @@ impl<T: Scalar> Vec3<T> {
     /// The zero case is not an error: degenerate geometry (two coincident
     /// points) is legal while an object is being dragged.
     pub fn normalize_or_zero(self) -> Vec3<T> {
-        todo!("normalize the vector, yielding zero for a zero-length input")
+        let length = self.length();
+        // `length * 0` is zero only for a finite length; infinity and NaN yield NaN.
+        if length > T::ZERO && length * T::ZERO == T::ZERO {
+            Vec3::new(self.x / length, self.y / length, self.z / length)
+        } else {
+            Vec3::ZERO
+        }
     }
 }
 
@@ -332,8 +344,16 @@ impl Aabb {
 
     /// Grows the box to contain `point`.
     pub fn union_point(&mut self, point: Vec3<f32>) {
-        let _ = point;
-        todo!("grow the box so that it contains `point`")
+        self.min = Vec3::new(
+            self.min.x.min(point.x),
+            self.min.y.min(point.y),
+            self.min.z.min(point.z),
+        );
+        self.max = Vec3::new(
+            self.max.x.max(point.x),
+            self.max.y.max(point.y),
+            self.max.z.max(point.z),
+        );
     }
 
     /// Grows the box to contain another box.

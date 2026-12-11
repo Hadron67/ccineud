@@ -1,0 +1,229 @@
+# 实现进度与决策记录
+
+本文件记录 `ccineud-common` 与 `ccineud-main` 从「代码框架」到「实现完成」的推进过程、每个阶段的范围、
+自行做出的决定以及遗留问题。每个阶段完成后在文末追加一节。
+
+## 目标与约束
+
+- 目标：补全两个 crate 中所有 `todo!()`（含 `ccineud-main` 集成测试用例体），最终 `cargo test -p ccineud-main` 全绿。
+- 不改动任何已定义的函数/类型签名、字段、枚举变体及其 doc 注释；只填函数体与 `todo!()`。
+  允许新增私有辅助项（`fn`/`const`/`use`），新增 `pub` 接口需克制且不得与既有 doc 冲突。
+- `ccineud-core`、`ccineud-util` 已完成，默认不改动；若怀疑其有 bug，先记录并报告。
+- 全局编码规则（`AGENTS.md`）：禁止 `unsafe`；避免 `Rc`/`Arc`/`Cell`/`RefCell`/`UnsafeCell`；
+  `use` 不用通配符；尽量用非递归算法；无指令时不要读 `doc/archived/`。
+- 确定性：进入存档/哈希/线上的遍历顺序一律按稳定键（槽位序、键序），不得依赖 `HashMap` 迭代顺序。
+- 注释与代码不得互相重复；不新增与代码同义的注释。
+
+## 全局决定
+
+### D-1 错误码分配（客户端按 code 本地化）
+
+`WorkspaceError::code()`：
+
+| code | 错误 |
+|:--:|:--|
+| 1 | `Vacant` |
+| 2 | `Occupied` |
+| 3 | `RuntimeMismatch` |
+| 4 | `Terrain(NoTerrain)` |
+| 5 | `Terrain(UnknownTile)` |
+| 6 | `Terrain(Invariant)` |
+| 7 | `World(_)` |
+| 8 | `UnknownIdentity` |
+| 9 | `IdentityNotFresh` |
+| 10 | `BadParameter` |
+| 11 | `Unsupported` |
+| 12 | `Core` |
+| 13 | `Invariant` |
+
+`message()` 返回 `self.to_string()`（`Display` 的英文兜底）。
+
+`ConnectionError` → `Fatal { code }`：`BadPacket` = 1、`UnknownMessage` = 2、`OutOfPhase` = 3、
+`VersionMismatch` = 4、`PacketTooLarge` = 5、`OutboxTooLarge` = 6、`OutboxOverflow` = 7。
+
+`StorageError` / 打开失败 → `OpenFailed { code }`：`Malformed` = 1、`VersionMismatch` = 2、
+`ContentMismatch` = 3、`InvalidConfig` = 4、`StateMismatch` = 5、`Encode` = 6、
+宿主 `HostError::NotFound` = 7、`HostError::Io` = 8、`HostError::TooLarge` = 9、`HostError::Cancelled` = 10。
+
+`DiagnosticWire::code` 用 `IssueCode` 的声明顺序编号：`InvalidParameter` = 1 …
+`UndeclaredChannel` = 6；severity 一律 `Critical`。
+
+### D-2 文档标题与身份
+
+- `DocId` 由 `ServerWorkspace::next_doc` 从 `0` 递增分配，永不复用；`DocId::index()` 即该计数。
+- 新建文档标题 `untitled {DocId::index() + 1}`（第一个是 `untitled 1`）；打开文档标题取文件名主干
+  （最后一个 `.` 之前的部分，没有 `.` 则整串），路径取请求路径。
+- 新文档 `dirty = false`；被接受的世界编辑把 `dirty` 从 `false` 置为 `true`，只排一条 `Meta`。
+
+### D-3 保存
+
+- `Save { path: Some(p) }`：编码当前文档并写 `p`，成功后把 `path = Some(p)`。
+- `Save { path: None }`：用文档现有 `path`；没有则直接回 `Saved { ok: false }`，不接触宿主。
+- 编码在 workspace tick 内完成（写入该 tick 的快照字节），完成事件到达的 tick 才回 `Saved`。
+
+### D-4 阶段收尾
+
+- 阶段结束必须 `cargo check --workspace --tests` 通过，`cargo test -p ccineud-core` 保持全绿；
+  涉及 `ccineud-common` 时 `cargo test -p ccineud-common` 也须全绿；涉及 `ccineud-main` 时
+  `cargo test -p ccineud-main --no-run` 须通过。
+- 每阶段在文末「阶段记录」追加一节：范围、决定、验证、遗留。
+
+## 阶段计划
+
+| 阶段 | 范围 | 状态 |
+|:--|:--|:--|
+| 1 | `common`: `math.rs`、`expression.rs` | done |
+| 2 | `common`: `registry/{param,output,tag,line,model,symbol}.rs` 编解码 | pending |
+| 3 | `common`: `registry/{element,tile,mod}.rs` | pending |
+| 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | pending |
+| 5 | `common`: `world/{terrain,geometry}.rs` | pending |
+| 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | pending |
+| 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | pending |
+| 8 | `main`: `world.rs`（`WorldCircuit` 与 core 网表装配） | pending |
+| 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | pending |
+| 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | pending |
+| 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | pending |
+| 12 | `main` 测试：`tests/smoke.rs` | pending |
+| 13 | `main` 测试：`tests/terrain.rs` | pending |
+| 14 | `main` 测试：`tests/edit.rs` | pending |
+| 15 | `main` 测试：`tests/simulation.rs` | pending |
+| 16 | 收尾：全量测试、clippy 自查、文档同步 | pending |
+
+## 阶段设计约定（先行约定，可被阶段记录修正）
+
+以下是开工前对实现方式的约定，供各阶段遵循；若实现中发现约定不可行，改动需记录在对应阶段小节。
+
+### 阶段 1（`math`、`expression`）
+
+- `Vec2/Vec3::normalize` 对零长度（含非有限分量）返回零向量，不做 `1/0`。
+- `Aabb` 空盒的 `grow` 直接以 `min/max` 包含点，不另设分支。
+- `InstList::validate` 用显式栈做栈深/类型检查（非递归）：形式参数索引越界、输出数量不符、
+  操作数类型不符都拒绝；未知类型/指令标签一律 `Malformed`。
+- 表达式求值用显式值栈，IEEE 语义（`NaN`/`inf` 传播），校验只查结构。
+
+### 阶段 2（资源包编解码）
+
+- 严格按字段声明顺序编解码；枚举按变体声明顺序编号（`0, 1, 2 …`），未知标签 `Malformed`。
+- 集合字段按句柄升序写；`SymbolVariant` 的选择取声明顺序第一个匹配项。
+
+### 阶段 3（行为包注册表）
+
+- `internal_net_count` = 所有原语与端口组引用的最大 `InternalNet` 索引 + 1；
+  `electrical_primitive_count` 只数非 `Ground` 的结构性原语。
+- 内容哈希用确定性 64 位 FNV-1a 折叠，只覆盖行为表与 schema；表按槽位序编码，浮点按位模式。
+- `TileRegistry` 的 `first_state` 按 `states` 数量累加分配，`resolve` 二分查区间。
+- 跨表校验按 tag → tile → map preset → element → line 的固定顺序，收集全部 `ContentIssue`。
+
+### 阶段 4（协议编解码）
+
+- `ChannelBuffer` 复用 `ccineud_util::packet::Splitter`；入站超限 `PacketTooLarge`、
+  出站超限 `TooLarge`、缓冲超限 `Overflow`。
+- 线上枚举按变体声明顺序编号 + 字段声明顺序；未知标签 `Malformed`。
+- `DocumentIds` 双向表删除时双向清理；`ObjId` 递增分配、永不复用。
+
+### 阶段 5（地形与几何）
+
+- 区域 cell 索引 `local_x * size.y + local_y`；`region_at` 用 `BTreeMap::range(..=pos)` 反向
+  取第一个包含 `pos` 的区域。
+- 重叠判定用轴对齐矩形相交，边界相接不算重叠。
+- 几何端点取元素 `Transform.pos` 的地面投影折线（`y` 取 0），长度按欧氏距离累加，退化路线为 `0.0`。
+- 瓦片↔世界坐标用格心约定：`world = tile * tile_size + tile_size / 2`，反向 `floor(pos / tile_size)`。
+
+### 阶段 6（世界结构编辑）
+
+- `connect`：都未连接 → 新建网；一个已连接 → 扩展该网；都连接且不同 → 终端更多的网胜出，
+  数量相同取槽位更小（更老）的网；同网幂等。
+- `attach_terminal` 幂等：先 detach 再 append；`disconnect` 后空网立即删除。
+- `add_element` 的节点合并：同端口组的内部网共用一个 `ElementNodeId`，未被端口暴露的内部网各占
+  一个节点，节点号按内部网声明顺序分配；`node_count` 为最终节点数。
+- 元素参数默认值取定义参数的 default；`set_*_param_at` 校验索引与 `ValueType`。
+- `add_line` 规范化 `from <= to`，若传入顺序相反则同时反转 waypoint 列表。
+- `derive_line_schematic` 用元素 `schematic.pos` 连折线，至少两点。
+
+### 阶段 7（世界不变量与编解码）
+
+- `check_invariants` 非递归：先地形与 `sim`，再依次遍历网、元素、线路；元素校验内部网槽位、
+  节点号上界与端口组到节点的映射，网校验终端回指。
+- `World::decode` 先解行为包并按 `SCHEMA_VERSION` 校验，再解地形/仿真/arena，最后整体
+  `check_invariants`；不一致一律 `CodecError::Malformed`。
+- `Slab` 编解码保留空槽（`entry`/`from_entries`），句柄不移动。
+
+### 阶段 8（`WorldCircuit` 与 core 装配）
+
+- 元素装配：每个电气原语一个 core 元件；每个内部网一个 core 节点（按 `Element::internal_nets`
+  的 `node` 合并）；每个端口组一个 core 节点（未接线独立、接线后并入网节点）；每个接地原语一只
+  接地电阻连到唯一 earth 节点。earth 由第一只接地电阻创建并设为 preferred reference，
+  最后一只有效接地分支消失时删除。
+- 线路装配：串联支路 + 两端各半个并联电容网络 + 每端一只接地电阻（对私有参考节点）；
+  特性表达式通过 `ParamSource::LineLength` 绑定 `World::line_length_m`。
+- `attach_terminal`/`detach_terminal` 用零阻抗连通分量重算：分量内终端迁移到一个代表节点，
+  并重写 `CircuitBindings::nets` 与 `ElementBinds::{port_node,net_node}`。
+- `outputs` 按定义顺序遍历电气原语与接地原语：端口电压取节点电压，端口电流取组电流区间
+  （回流端 = 同组其余端子之和的相反数）；线路端点列 = 串联支路与并联电容非参考端电流之和。
+- `diagnostics_to_wire` 用一次绑定扫描做反向查找，接地电阻归到其所属元素/线路。
+
+### 阶段 9（循环成员）
+
+- `Clock::tick` 只取批次最后一个 `Clock` 事件；首个事件只建立基准（delta 0），之后差值 clamp。
+- `TickRateManager::set_target_tps` 拒绝非正、非有限值。
+- `FileIoManager` 用自增 `u64` 分配 id，`publish` 按入队顺序交给宿主并清空队列。
+- `ConnectionManager::tick` 顺序：`Disconnected` → `Connected` → `Message`（到达序）；
+  握手成功同 tick 末尾 flush；`Closing` 会话 flush 一次后移除。
+- 握手快照顺序：`Welcome` → `ContentCatalog` → 每个文档 `NewDocument` + replay。
+- `validate_packs` 顺序：schema → 跨表 → 默认预设解析 → 内容哈希 → 包名唯一。
+- `Game::shutdown` 标记全部会话关闭、flush 一次、清空在途文件请求。
+
+### 阶段 10（文档运行时）
+
+- `apply_steps` 先累积 core 编辑，整批结束提交一次；提交失败不回收世界改动，只 fault 文档。
+- core 装配失败（`Diagnostics`）映射为 `WorkspaceError::Core` 并 fault 文档，
+  已应用的世界更新照常广播。
+- 请求列表按序应用、首错停止，已应用前缀照常提交与广播；新对象身份在创建时分配，
+  同批内不可再引用（`UnknownIdentity`）。
+- `replay` 顺序：先 `NewLineGroup`，再元素（`NewElement` + 名称/参数/示意坐标），
+  再每个网的 `NewNet` 与 `Connect`，最后线路（`NewLine` + 名称/参数/示意路线/分组）。
+- `tick` 按 doc 注释的五步顺序；`Faulted` 清空 pending 步进时间。
+
+### 阶段 11（工作区与存档）
+
+- `apply_command` 的相位与参数校验在进入文档前完成；`NewDocument` 校验 `settings.config`。
+- workspace tick 按 doc 注释的七步顺序；关闭的文档当 tick 退休，在途保存回失败 `Saved`。
+- `storage::encode` 布局：16 字节 magic → `u16` `VERSION` → `SharedDocumentPart` →
+  `WorldCircuit::save`。
+- 打开文档归一化：`status = Paused`、`sim.time` 取存档值、`frame_requested = true`。
+
+### 阶段 12–15（集成测试）
+
+- 用例体按 doc 注释的断言写，只通过 `Harness`/`FakeHost`/协议观察，不新增产品 accessor。
+- 需要整体比较 `ServerToClient` 的地方用 `Inbox` 的借用视图逐字段断言。
+- 每个用例自建 `BuiltinProvider` 与 `Harness`，不共享状态。
+
+## 阶段记录
+
+### 阶段 1：common 数学与表达式
+
+- **范围**：`ccineud-common/src/math.rs`（3 个 `todo!()`）与 `expression.rs`（13 个 `todo!()`）；未改动其它源文件。
+- **决定**：
+  - `normalize_or_zero` 对零长度及含非有限分量的输入返回零向量；`Scalar` 没有 `is_finite`，用
+    `length * 0 == 0` 判定长度有限，再逐分量除以长度，避免 `inf / inf` 产生 `NaN`。
+  - `Aabb::union_point` 对 `min`/`max` 逐分量取极小/极大，`EMPTY` 直接参与运算，无需特判。
+  - `validate` 用显式类型栈：栈不足为 `StackUnderflow`，`Min`/`Max` 的 `argc == 0` 为 `Arity`，
+    矩阵维度为 0 为 `BadMatrixShape`；F64 位置按 `Type::accepts` 接受 I32/U32，算术四则仍要求两
+    操作数静态类型相同，输出按加宽规则逐个检查，矩阵要求形状一致。
+  - `eval` 的 `Param` 校验 scope 取值是否被形参类型接受；F64 形参收到 I32/U32 时先加宽为 F64，
+    使运行时类型与静态类型一致（doc 未规定，按类型加宽规则决定）。
+  - F64 求值遵循 IEEE（`NaN`/`inf` 传播，因此不产生 `NotFinite`）；整数溢出一律 `Overflow`
+    （含 `I32::MIN / -1`），整数除零 `DivisionByZero`，`Sqrt` 负输入 `Domain`；`Clamp` 按
+    `max`、`min`、`x` 顺序出栈且 `min > max` 为 `Domain`；`Sign` 对 NaN 与 ±0 返回 0；
+    `BuildMatrix` 按栈自底向上的行主序取值；`Convert` 先向零截断再检查目标范围（转 F64 时拒绝
+    非有限值），转 `Bool` 为非零即真。
+  - `eval_into` 校验输出槽数量、结束栈大小与每个结果的 `Type::accepts`；`OutputArity` 的
+    `expected` 取声明数、`found` 取调用方提供的数量。`eval` 要求恰好一个输出。
+  - 编解码按变体/字段声明顺序：`Type` 0–5、`ParamSource` 0–2、`Value` 0–5、`Inst` 0–35；
+    `Value::Matrix` 解码校验 `data.len() == rows * cols`；`Function::decode` 解码后调用
+    `validate`，失败统一为 `Malformed`；`Inst::decode` 只做结构解码，语义约束留给 `validate`。
+- **验证**：`cargo check --workspace --tests` 通过；`cargo test -p ccineud-core` 通过；
+  `cargo test -p ccineud-common` 为 3 通过、1 失败，失败项是 `world/mod.rs` 中测试体的
+  `todo!()`（本阶段范围外，HEAD 已存在）。
+- **遗留**：`cargo test -p ccineud-common` 需等 `world/mod.rs` 实现后才能全绿；`EvalError::NotFinite`
+  目前没有指令会产生（按 IEEE 契约保留）。
