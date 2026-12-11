@@ -38,12 +38,14 @@
 use ccineud_util::str::Str;
 
 use crate::proto::element::WorldUpdate;
-use crate::proto::{ContentPackInfo, CreatedObject, ObjId, PresetInfo, RequestId};
+use crate::proto::{
+    decode_opt_str, encode_opt_str, ContentPackInfo, CreatedObject, ObjId, PresetInfo, RequestId,
+};
 use crate::registry::BehaviorPack;
 use crate::world::terrain::Terrain;
 use crate::world::{DocId, Element, Line, Net, SimState};
 
-use ccineud_util::io::{Decode, Encode};
+use ccineud_util::io::{Decode, Encode, Error as CodecError};
 
 /// Messages main sends to render.
 #[derive(Debug)]
@@ -255,8 +257,98 @@ impl Encode for ServerToClient {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = sink;
-        todo!()
+        match self {
+            ServerToClient::Welcome => 0u8.encode(sink),
+            ServerToClient::ContentCatalog { packs } => {
+                1u8.encode(sink)?;
+                packs.encode(sink)
+            }
+            ServerToClient::PresetList {
+                request,
+                pack,
+                presets,
+                error,
+            } => {
+                2u8.encode(sink)?;
+                request.encode(sink)?;
+                pack.as_ref().encode(sink)?;
+                presets.encode(sink)?;
+                encode_opt_str(error.as_deref(), sink)
+            }
+            ServerToClient::NewDocument {
+                doc,
+                behavior,
+                terrain,
+                sim,
+                title,
+                path,
+                dirty,
+            } => {
+                3u8.encode(sink)?;
+                doc.encode(sink)?;
+                behavior.encode(sink)?;
+                terrain.encode(sink)?;
+                sim.encode(sink)?;
+                title.encode(sink)?;
+                path.encode(sink)?;
+                dirty.encode(sink)
+            }
+            ServerToClient::CommandResult { request, result } => {
+                4u8.encode(sink)?;
+                request.encode(sink)?;
+                result.encode(sink)
+            }
+            ServerToClient::DocumentUpdate { doc, update } => {
+                5u8.encode(sink)?;
+                doc.encode(sink)?;
+                update.encode(sink)
+            }
+            ServerToClient::CloseDocument { doc } => {
+                6u8.encode(sink)?;
+                doc.encode(sink)
+            }
+            ServerToClient::Diagnostics { doc, list } => {
+                7u8.encode(sink)?;
+                doc.encode(sink)?;
+                list.encode(sink)
+            }
+            ServerToClient::Saved {
+                request,
+                doc,
+                outcome,
+            } => {
+                8u8.encode(sink)?;
+                request.encode(sink)?;
+                doc.encode(sink)?;
+                outcome.encode(sink)
+            }
+            ServerToClient::Fatal { code, message } => {
+                9u8.encode(sink)?;
+                code.encode(sink)?;
+                message.as_ref().encode(sink)
+            }
+            ServerToClient::Pong { nonce } => {
+                10u8.encode(sink)?;
+                nonce.encode(sink)
+            }
+            ServerToClient::Frame { doc, frame } => {
+                11u8.encode(sink)?;
+                doc.encode(sink)?;
+                frame.as_ref().encode(sink)
+            }
+            ServerToClient::OpenFailed {
+                request,
+                path,
+                code,
+                message,
+            } => {
+                12u8.encode(sink)?;
+                request.encode(sink)?;
+                path.as_ref().encode(sink)?;
+                code.encode(sink)?;
+                message.as_ref().encode(sink)
+            }
+        }
     }
 }
 
@@ -264,8 +356,65 @@ impl Decode for ServerToClient {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!()
+        match u8::decode(source)? {
+            0 => Ok(ServerToClient::Welcome),
+            1 => Ok(ServerToClient::ContentCatalog {
+                packs: Vec::<ContentPackInfo>::decode(source)?,
+            }),
+            2 => Ok(ServerToClient::PresetList {
+                request: RequestId::decode(source)?,
+                pack: String::decode(source)?.into_boxed_str(),
+                presets: Vec::<PresetInfo>::decode(source)?,
+                error: decode_opt_str(source)?,
+            }),
+            3 => Ok(ServerToClient::NewDocument {
+                doc: DocId::decode(source)?,
+                behavior: BehaviorPack::decode(source)?,
+                terrain: Terrain::decode(source)?,
+                sim: SimState::decode(source)?,
+                title: Str::decode(source)?,
+                path: Option::<Str>::decode(source)?,
+                dirty: bool::decode(source)?,
+            }),
+            4 => Ok(ServerToClient::CommandResult {
+                request: RequestId::decode(source)?,
+                result: CommandResult::decode(source)?,
+            }),
+            5 => Ok(ServerToClient::DocumentUpdate {
+                doc: DocId::decode(source)?,
+                update: DocumentDelta::decode(source)?,
+            }),
+            6 => Ok(ServerToClient::CloseDocument {
+                doc: DocId::decode(source)?,
+            }),
+            7 => Ok(ServerToClient::Diagnostics {
+                doc: DocId::decode(source)?,
+                list: Vec::<DiagnosticWire>::decode(source)?,
+            }),
+            8 => Ok(ServerToClient::Saved {
+                request: RequestId::decode(source)?,
+                doc: DocId::decode(source)?,
+                outcome: SaveOutcome::decode(source)?,
+            }),
+            9 => Ok(ServerToClient::Fatal {
+                code: u16::decode(source)?,
+                message: String::decode(source)?.into_boxed_str(),
+            }),
+            10 => Ok(ServerToClient::Pong {
+                nonce: u32::decode(source)?,
+            }),
+            11 => Ok(ServerToClient::Frame {
+                doc: DocId::decode(source)?,
+                frame: Box::new(Frame::decode(source)?),
+            }),
+            12 => Ok(ServerToClient::OpenFailed {
+                request: RequestId::decode(source)?,
+                path: String::decode(source)?.into_boxed_str(),
+                code: u16::decode(source)?,
+                message: String::decode(source)?.into_boxed_str(),
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -412,8 +561,8 @@ impl Encode for Frame {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the frame header and columns")
+        self.time.encode(sink)?;
+        self.columns.encode(sink)
     }
 }
 
@@ -421,8 +570,10 @@ impl Decode for Frame {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the frame header and columns")
+        Ok(Frame {
+            time: f64::decode(source)?,
+            columns: Vec::<FrameColumn>::decode(source)?,
+        })
     }
 }
 
@@ -431,8 +582,11 @@ impl Encode for DiagnosticWire {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the diagnostic")
+        self.severity.encode(sink)?;
+        self.code.encode(sink)?;
+        self.message.as_ref().encode(sink)?;
+        self.time.encode(sink)?;
+        self.target.encode(sink)
     }
 }
 
@@ -440,8 +594,13 @@ impl Decode for DiagnosticWire {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the diagnostic")
+        Ok(DiagnosticWire {
+            severity: Severity::decode(source)?,
+            code: u16::decode(source)?,
+            message: String::decode(source)?.into_boxed_str(),
+            time: f64::decode(source)?,
+            target: Option::<FrameTarget>::decode(source)?,
+        })
     }
 }
 
@@ -452,8 +611,22 @@ impl Encode for DocumentDelta {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the document delta tag and its payload in declaration order")
+        match self {
+            DocumentDelta::World(update) => {
+                0u8.encode(sink)?;
+                update.encode(sink)
+            }
+            DocumentDelta::Meta { title, path, dirty } => {
+                1u8.encode(sink)?;
+                title.encode(sink)?;
+                path.encode(sink)?;
+                dirty.encode(sink)
+            }
+            DocumentDelta::Sim(sim) => {
+                2u8.encode(sink)?;
+                sim.encode(sink)
+            }
+        }
     }
 }
 
@@ -461,8 +634,16 @@ impl Decode for DocumentDelta {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the document delta tag and its payload, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(DocumentDelta::World(WorldUpdate::decode(source)?)),
+            1 => Ok(DocumentDelta::Meta {
+                title: Str::decode(source)?,
+                path: Option::<Str>::decode(source)?,
+                dirty: bool::decode(source)?,
+            }),
+            2 => Ok(DocumentDelta::Sim(SimState::decode(source)?)),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -473,8 +654,33 @@ impl Encode for CommandResult {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the command result tag and its fields")
+        match self {
+            CommandResult::Applied { doc, created } => {
+                0u8.encode(sink)?;
+                doc.encode(sink)?;
+                created.encode(sink)
+            }
+            CommandResult::PartiallyApplied {
+                doc,
+                created,
+                failed_request,
+                code,
+                message,
+            } => {
+                1u8.encode(sink)?;
+                doc.encode(sink)?;
+                created.encode(sink)?;
+                failed_request.encode(sink)?;
+                code.encode(sink)?;
+                message.as_ref().encode(sink)
+            }
+            CommandResult::Rejected { doc, code, message } => {
+                2u8.encode(sink)?;
+                doc.encode(sink)?;
+                code.encode(sink)?;
+                message.as_ref().encode(sink)
+            }
+        }
     }
 }
 
@@ -482,8 +688,25 @@ impl Decode for CommandResult {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the command result tag and its fields, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(CommandResult::Applied {
+                doc: Option::<DocId>::decode(source)?,
+                created: Vec::<CreatedObject>::decode(source)?,
+            }),
+            1 => Ok(CommandResult::PartiallyApplied {
+                doc: Option::<DocId>::decode(source)?,
+                created: Vec::<CreatedObject>::decode(source)?,
+                failed_request: u32::decode(source)?,
+                code: u16::decode(source)?,
+                message: String::decode(source)?.into_boxed_str(),
+            }),
+            2 => Ok(CommandResult::Rejected {
+                doc: Option::<DocId>::decode(source)?,
+                code: u16::decode(source)?,
+                message: String::decode(source)?.into_boxed_str(),
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -493,8 +716,20 @@ impl Encode for FrameTarget {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the frame target tag and identity")
+        match self {
+            FrameTarget::Element(obj) => {
+                0u8.encode(sink)?;
+                obj.encode(sink)
+            }
+            FrameTarget::Net(obj) => {
+                1u8.encode(sink)?;
+                obj.encode(sink)
+            }
+            FrameTarget::Line(obj) => {
+                2u8.encode(sink)?;
+                obj.encode(sink)
+            }
+        }
     }
 }
 
@@ -502,8 +737,12 @@ impl Decode for FrameTarget {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the frame target tag and identity")
+        match u8::decode(source)? {
+            0 => Ok(FrameTarget::Element(ObjId::decode(source)?)),
+            1 => Ok(FrameTarget::Net(ObjId::decode(source)?)),
+            2 => Ok(FrameTarget::Line(ObjId::decode(source)?)),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -513,8 +752,9 @@ impl Encode for FrameColumn {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the frame column in declaration order")
+        self.target.encode(sink)?;
+        self.terminal_count.encode(sink)?;
+        self.values.encode(sink)
     }
 }
 
@@ -522,8 +762,17 @@ impl Decode for FrameColumn {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the frame column and check the value count")
+        let target = FrameTarget::decode(source)?;
+        let terminal_count = u32::decode(source)?;
+        let values = Vec::<f64>::decode(source)?;
+        if u64::from(terminal_count) * 6 != values.len() as u64 {
+            return Err(CodecError::Malformed);
+        }
+        Ok(FrameColumn {
+            target,
+            terminal_count,
+            values,
+        })
     }
 }
 
@@ -533,8 +782,10 @@ impl Encode for SaveOutcome {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the save outcome in declaration order")
+        self.ok.encode(sink)?;
+        self.code.encode(sink)?;
+        encode_opt_str(self.path.as_deref(), sink)?;
+        encode_opt_str(self.message.as_deref(), sink)
     }
 }
 
@@ -542,7 +793,11 @@ impl Decode for SaveOutcome {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the save outcome in declaration order")
+        Ok(SaveOutcome {
+            ok: bool::decode(source)?,
+            code: u16::decode(source)?,
+            path: decode_opt_str(source)?,
+            message: decode_opt_str(source)?,
+        })
     }
 }

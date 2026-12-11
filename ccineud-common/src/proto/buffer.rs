@@ -12,7 +12,7 @@
 
 use ccineud_util::{
     io::{Decode, Encode},
-    packet::Splitter,
+    packet::{write_packet, Splitter, SplitterError},
 };
 
 /// Configurable size limits of one session.
@@ -90,8 +90,26 @@ impl ChannelBuffer {
     /// call. A packet above the configured limit or one that does not decode is
     /// returned as the error of the whole call; the caller closes the session.
     pub fn on_data<P: Decode>(&mut self, data: &[u8]) -> Result<Vec<P>, ChannelError> {
-        let _ = (data, self);
-        todo!("split the stream, reject oversized packets and decode every packet")
+        let mut packets = Vec::new();
+        let mut malformed = false;
+        let split = self.splitter.on_data(data, |packet| {
+            if malformed {
+                return;
+            }
+            match P::from_bytes(packet) {
+                Ok(message) => packets.push(message),
+                Err(_) => malformed = true,
+            }
+        });
+        if let Err(error) = split {
+            return Err(match error {
+                SplitterError::PacketTooLarge => ChannelError::PacketTooLarge,
+            });
+        }
+        if malformed {
+            return Err(ChannelError::Malformed);
+        }
+        Ok(packets)
     }
 
     /// Encodes one frame and appends it to the outbox.
@@ -101,8 +119,17 @@ impl ChannelBuffer {
     /// it is zero. The buffer appends unconditionally otherwise and never drops
     /// a queued frame.
     pub fn write<P: Encode>(&mut self, packet: P) -> Result<(), ChannelError> {
-        let _ = (packet, self);
-        todo!("encode the frame, enforce the configured limits and append it")
+        let payload = packet.to_bytes().map_err(|_| ChannelError::Malformed)?;
+        let max_packet = self.limits.max_packet_bytes;
+        if max_packet != 0 && payload.len() > max_packet {
+            return Err(ChannelError::PacketTooLarge);
+        }
+        let frame_len = 4 + payload.len();
+        let max_outbox = self.limits.max_outbox_bytes;
+        if max_outbox != 0 && self.out_buffer.len() + frame_len > max_outbox {
+            return Err(ChannelError::OutboxFull);
+        }
+        write_packet(&mut self.out_buffer, &payload).map_err(|_| ChannelError::Malformed)
     }
 
     /// Number of bytes currently queued for the host.
@@ -116,8 +143,7 @@ impl ChannelBuffer {
     /// platform host's `send`; the internal buffer is empty afterwards, so the
     /// next tick starts with a fresh outbox.
     pub fn take_outbox(&mut self) -> Vec<u8> {
-        let _ = self;
-        todo!()
+        core::mem::take(&mut self.out_buffer)
     }
 }
 

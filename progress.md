@@ -75,7 +75,7 @@
 | 1 | `common`: `math.rs`、`expression.rs` | done |
 | 2 | `common`: `registry/{param,output,tag,line,model,symbol}.rs` 编解码 | done |
 | 3 | `common`: `registry/{element,tile,mod}.rs` | done |
-| 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | pending |
+| 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | done |
 | 5 | `common`: `world/{terrain,geometry}.rs` | pending |
 | 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | pending |
 | 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | pending |
@@ -355,3 +355,67 @@
     `PortMismatch`）是自行选择的近似类目；若后续给 `ContentIssueCode` 增加专用变体，可迁移。
   - `Str` 往返仍是 `Static` → `Dynamic`（阶段 2 已记录），行为包往返因此按「再编码字节一致」
     断言而不是结构相等。
+
+### 阶段 4：common 协议编解码
+
+- **范围**：`ccineud-common/src/proto/` 下全部 33 个 `todo!()`
+  （`buffer.rs` 3、`mod.rs` 4、`c2s.rs` 6、`element.rs` 4、`s2c.rs` 16）；未改动函数签名、字段、
+  枚举变体与既有 doc 注释，未触碰 `world/*`。新增 `proto/mod.rs` 内的 `wire_tests` 测试模块与
+  两个 `pub(crate)` 私有辅助函数。
+- **决定**：
+  - 线上布局一律「枚举 `u8` 标签（变体声明顺序，从 0 起）+ 字段声明顺序」；未知标签
+    `CodecError::Malformed`。`ObjRef`：`Net = 0`、`Element = 1`、`Line = 2`、`LineGroup = 3`；
+    `ClientToServer` 0–5（Hello/ListPresets/OpenDocument/Command/Save/Ping）；
+    `WorkspaceCommand` 0–4，`SimCommand` 0–4；`WorldUpdate` 0–25、`WorldUpdateRequest` 0–23
+    （均按声明顺序，`NewElement` 为 0）；`ServerToClient` 0–12
+    （Welcome/ContentCatalog/PresetList/NewDocument/CommandResult/DocumentUpdate/CloseDocument/
+    Diagnostics/Saved/Fatal/Pong/Frame/OpenFailed）；`DocumentDelta` 0–2、`CommandResult` 0–2、
+    `FrameTarget` Element 0 / Net 1 / Line 2（`Severity` 沿用既有 0–3）。
+  - `Box<str>` 与 `Option<Box<str>>` 在 `ccineud_util::io` 没有现成实现：非可选字段按
+    `&str` 布局写（`u32` 长度 + UTF-8），可选字段用 `pub(crate) encode_opt_str` /
+    `decode_opt_str` 手写 `u8` 标签（`0 = None`、`1 = Some`），与 `Option<T>` 的既有约定一致；
+    这两个辅助项是 crate 内部项，不是新增 `pub` API。
+  - `ObjIdMap::bind`：`id_to_objid` 增长到 `id.index() + 1`（不足补 `None`），写入两个方向，
+    若该槽原有一个（复用槽位）先删掉它的反向项；`bound = max(bound, obj.index() + 1)`
+    （`saturating_add`，`u64::MAX` 不 panic）。`next` 只由 `allocate_id` 推进，`bind` 不动它
+    ——解码侧没有分配权。`remove` 清空该槽并删反向项，`bound` 不变（身份继续退休），
+    越界或空槽返回 `None`。
+  - `ChannelBuffer::on_data` 复用 `Splitter`，对每个完整包调用 `P::from_bytes`（因此包内尾部
+    多余字节也算 `Malformed`，与「一个包恰好一条消息」一致）；`SplitterError::PacketTooLarge`
+    → `PacketTooLarge`。`SplitterError` 目前只有一个变体，映射写成穷尽 `match`，将来新增变体
+    需要在 `match` 里补 `Malformed` 分支。首个解码失败后不再解码后续包，但 `Splitter` 已按流
+    消费掉对应字节；调用方直接关会话。
+  - `ChannelBuffer::write`：先把消息编码成载荷（`to_bytes` 失败只能映射为 `Malformed`，
+    `ChannelError` 没有编码错误变体），载荷超过 `max_packet_bytes` → `PacketTooLarge`；
+    再按「`u32` 前缀 + 载荷」计帧长，累计 outbox 超过 `max_outbox_bytes` → `OutboxFull`；
+    两种拒绝都在追加前返回，缓冲保持原样。`0` 一律表示不限。`take_outbox` 用
+    `core::mem::take` 返回并清空。
+  - `FrameColumn::decode` 用 `u64` 计算 `terminal_count * 6` 与 `values.len()` 比较，不等即
+    `Malformed`（避免 `u32` 乘法溢出）。`Frame` 的列按给定顺序写/读，不重排。
+  - `NewDocument` 按 `doc`、`behavior`、`terrain`、`sim`、`title`、`path`、`dirty` 编码，
+    其中 `terrain` 直接走 `Terrain` 的既有 `Encode`/`Decode`。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅既有 warning）。
+  - `cargo test -p ccineud-common --features content`：24 通过、1 失败、2 ignored；唯一失败仍是
+    已知的 `world::tests::a_new_world_is_paused_at_zero_and_owns_its_behavior_pack`
+    （`world/mod.rs` 测试体 `todo!()`）。无 content 时 20 通过、1 失败、1 ignored。
+  - `cargo test -p ccineud-core` 全绿（165 + 3 + 23 + 10 + 6 通过、2 ignored）。
+  - `proto/mod.rs` 的 `wire_tests`：所有可编码变体逐条「编码 → 解码 → 再编码，字节相同」，
+    覆盖 `ClientToServer` 全部 6 个变体、`WorkspaceCommand` 全部 5 个、`SimCommand` 全部 5 个、
+    `ServerToClient` 除 `NewDocument` 外全部 12 个、`WorldUpdate` 除 `NewTerrainRegion` 外 25 个、
+    `WorldUpdateRequest` 除 `NewTerrainRegion` 外 23 个；另测未知标签拒绝、`FrameColumn` 值数量
+    不符拒绝、`ChannelBuffer` 整帧往返（含按 1 字节到整帧的每种分片喂入）、
+    `max_packet_bytes` / `max_outbox_bytes` 拒绝且缓冲不变、恰好压线通过、
+    `ObjIdMap` 的绑定/槽位复用/身份退休。
+  - 已对 `proto/` 跑 `rustfmt`；`cargo fmt --check` 剩余差异只在阶段 3 的
+    `registry/{mod,tile}.rs`（非本阶段改动，未处理）。
+- **遗留**：
+  - `ServerToClient::NewDocument` 与 `WorldUpdate`/`WorldUpdateRequest::NewTerrainRegion` 的往返
+    用例已写好但标 `#[ignore = "pending the world terrain codec"]`：它们要经过
+    `Terrain::{save, load}` 与 `TerrainRegion::{encode, decode}`，这些仍是 `todo!()`
+    （阶段 5/7）。阶段 7 完成后去掉 `#[ignore]` 即生效，届时需一并验证
+    `NewDocument` 的行为包 + 地形组合。
+  - `ChannelBuffer::write` 把「编码失败」映射成 `Malformed` 是权宜：`ChannelError` 没有对应的
+    出站错误变体，实际只有 `to_bytes` 的 `Unsupported` 能触发（比如长度超出 `u32`）。
+  - `Str` 仍只解码成 `Dynamic`（阶段 2 已记录），因此往返断言用字节而不是结构相等；
+    `ServerToClient`、`ClientToServer` 没有 `PartialEq`，同样按字节断言。

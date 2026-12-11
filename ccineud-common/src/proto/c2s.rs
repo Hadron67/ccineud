@@ -31,10 +31,10 @@
 
 use ccineud_util::str::Str;
 
-use ccineud_util::io::{Decode, Encode};
+use ccineud_util::io::{Decode, Encode, Error as CodecError};
 
 use crate::proto::element::WorldUpdateRequest;
-use crate::proto::RequestId;
+use crate::proto::{decode_opt_str, encode_opt_str, RequestId};
 use crate::world::DocId;
 
 /// One workspace-level command of a client.
@@ -135,8 +135,32 @@ impl Decode for ClientToServer {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!()
+        match u8::decode(source)? {
+            0 => Ok(ClientToServer::Hello {
+                protocol_version: u16::decode(source)?,
+            }),
+            1 => Ok(ClientToServer::ListPresets {
+                request: RequestId::decode(source)?,
+                pack: String::decode(source)?.into_boxed_str(),
+            }),
+            2 => Ok(ClientToServer::OpenDocument {
+                request: RequestId::decode(source)?,
+                path: String::decode(source)?.into_boxed_str(),
+            }),
+            3 => Ok(ClientToServer::Command {
+                request: RequestId::decode(source)?,
+                command: WorkspaceCommand::decode(source)?,
+            }),
+            4 => Ok(ClientToServer::Save {
+                request: RequestId::decode(source)?,
+                doc: DocId::decode(source)?,
+                path: decode_opt_str(source)?,
+            }),
+            5 => Ok(ClientToServer::Ping {
+                nonce: u32::decode(source)?,
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -145,8 +169,37 @@ impl Encode for ClientToServer {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = sink;
-        todo!()
+        match self {
+            ClientToServer::Hello { protocol_version } => {
+                0u8.encode(sink)?;
+                protocol_version.encode(sink)
+            }
+            ClientToServer::ListPresets { request, pack } => {
+                1u8.encode(sink)?;
+                request.encode(sink)?;
+                pack.as_ref().encode(sink)
+            }
+            ClientToServer::OpenDocument { request, path } => {
+                2u8.encode(sink)?;
+                request.encode(sink)?;
+                path.as_ref().encode(sink)
+            }
+            ClientToServer::Command { request, command } => {
+                3u8.encode(sink)?;
+                request.encode(sink)?;
+                command.encode(sink)
+            }
+            ClientToServer::Save { request, doc, path } => {
+                4u8.encode(sink)?;
+                request.encode(sink)?;
+                doc.encode(sink)?;
+                encode_opt_str(path.as_deref(), sink)
+            }
+            ClientToServer::Ping { nonce } => {
+                5u8.encode(sink)?;
+                nonce.encode(sink)
+            }
+        }
     }
 }
 
@@ -199,8 +252,32 @@ impl Encode for WorkspaceCommand {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the workspace command tag and its fields in declaration order")
+        match self {
+            WorkspaceCommand::NewDocument { name, pack, preset } => {
+                0u8.encode(sink)?;
+                name.encode(sink)?;
+                pack.as_ref().encode(sink)?;
+                encode_opt_str(preset.as_deref(), sink)
+            }
+            WorkspaceCommand::CloseDocument { doc } => {
+                1u8.encode(sink)?;
+                doc.encode(sink)
+            }
+            WorkspaceCommand::DocumentRequest { doc, request } => {
+                2u8.encode(sink)?;
+                doc.encode(sink)?;
+                request.encode(sink)
+            }
+            WorkspaceCommand::Simulation { doc, command } => {
+                3u8.encode(sink)?;
+                doc.encode(sink)?;
+                command.encode(sink)
+            }
+            WorkspaceCommand::RequestFrame { doc } => {
+                4u8.encode(sink)?;
+                doc.encode(sink)
+            }
+        }
     }
 }
 
@@ -208,8 +285,28 @@ impl Decode for WorkspaceCommand {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the workspace command tag and its fields, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(WorkspaceCommand::NewDocument {
+                name: Option::<Str>::decode(source)?,
+                pack: String::decode(source)?.into_boxed_str(),
+                preset: decode_opt_str(source)?,
+            }),
+            1 => Ok(WorkspaceCommand::CloseDocument {
+                doc: DocId::decode(source)?,
+            }),
+            2 => Ok(WorkspaceCommand::DocumentRequest {
+                doc: DocId::decode(source)?,
+                request: Vec::<WorldUpdateRequest>::decode(source)?,
+            }),
+            3 => Ok(WorkspaceCommand::Simulation {
+                doc: DocId::decode(source)?,
+                command: SimCommand::decode(source)?,
+            }),
+            4 => Ok(WorkspaceCommand::RequestFrame {
+                doc: DocId::decode(source)?,
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }
 
@@ -220,8 +317,19 @@ impl Encode for SimCommand {
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the simulation command tag and its fields in declaration order")
+        match self {
+            SimCommand::Run => 0u8.encode(sink),
+            SimCommand::Pause => 1u8.encode(sink),
+            SimCommand::Step { seconds } => {
+                2u8.encode(sink)?;
+                seconds.encode(sink)
+            }
+            SimCommand::CancelStep => 3u8.encode(sink),
+            SimCommand::SetStartTime { seconds } => {
+                4u8.encode(sink)?;
+                seconds.encode(sink)
+            }
+        }
     }
 }
 
@@ -229,7 +337,17 @@ impl Decode for SimCommand {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let _ = source;
-        todo!("read the simulation command tag and its fields, rejecting unknown tags")
+        match u8::decode(source)? {
+            0 => Ok(SimCommand::Run),
+            1 => Ok(SimCommand::Pause),
+            2 => Ok(SimCommand::Step {
+                seconds: f64::decode(source)?,
+            }),
+            3 => Ok(SimCommand::CancelStep),
+            4 => Ok(SimCommand::SetStartTime {
+                seconds: f64::decode(source)?,
+            }),
+            _ => Err(CodecError::Malformed),
+        }
     }
 }

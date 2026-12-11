@@ -324,15 +324,24 @@ impl<T> ObjIdMap<T> {
     /// an authoritative update. Precondition: [`ObjIdMap::is_fresh`]. The
     /// identity is retired: no later object can receive it.
     pub fn bind(&mut self, id: Id<T>, obj: ObjId<T>) {
-        let _ = (id, obj);
-        todo!("grow id_to_objid, record both directions and advance the counters")
+        let slot = id.index() as usize;
+        if self.id_to_objid.len() <= slot {
+            self.id_to_objid.resize(slot + 1, None);
+        }
+        if let Some(previous) = self.id_to_objid[slot].replace(obj) {
+            self.objid_to_id.remove(&previous);
+        }
+        self.objid_to_id.insert(obj, id);
+        self.bound = self.bound.max(obj.index().saturating_add(1));
     }
 
     /// Drops the binding of a removed object. The slot may be reused; the
     /// identity is retired.
     pub fn remove(&mut self, id: Id<T>) -> Option<ObjId<T>> {
-        let _ = id;
-        todo!("drop both directions of the slot")
+        let slot = id.index() as usize;
+        let obj = self.id_to_objid.get_mut(slot)?.take()?;
+        self.objid_to_id.remove(&obj);
+        Some(obj)
     }
 
     /// Local slot a wire identity resolves to.
@@ -448,6 +457,780 @@ mod tests {
     }
 }
 
+/// Round-trip checks of the wire messages: every value is encoded, decoded and
+/// encoded again, and the two byte strings must match. `ServerToClient` has no
+/// `PartialEq`, so bytes are the observable.
+#[cfg(test)]
+mod wire_tests {
+    use super::buffer::{ChannelBuffer, ChannelError, PacketLimits};
+    use super::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
+    use super::element::{WaypointRef, WorldUpdate, WorldUpdateRequest};
+    use super::s2c::{
+        CommandResult, DiagnosticWire, DocumentDelta, Frame, FrameColumn, FrameTarget, SaveOutcome,
+        ServerToClient, Severity,
+    };
+    use super::{
+        ContentPackInfo, CreatedObject, ObjId, ObjIdMap, ObjRef, PresetInfo, RequestId,
+        PROTOCOL_VERSION,
+    };
+    use crate::expression::Value;
+    use crate::math::{SchematicPlacement, Transform, Vec2, Vec3};
+    use crate::registry::element::ElementDef;
+    use crate::registry::line::LineDef;
+    use crate::registry::tile::TileStateId;
+    use crate::registry::{L10nKey, RegistryId, RegistryKey};
+    use crate::world::terrain::{TerrainRegion, TileEdit};
+    use crate::world::{DocId, DocumentStatus, Element, Line, LineGroup, Net, SimState};
+    use ccineud_util::id::Id;
+    use ccineud_util::io::{Decode, Encode, Error as CodecError};
+    use ccineud_util::str::Str;
+
+    fn check_round_trip<T: Encode + Decode>(value: &T) {
+        let bytes = value.to_bytes().unwrap();
+        let decoded = T::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes().unwrap(), bytes);
+    }
+
+    fn transform() -> Transform {
+        Transform {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            yaw: 0.5,
+            scale: 2.0,
+        }
+    }
+
+    fn schematic() -> SchematicPlacement {
+        SchematicPlacement {
+            pos: Vec2::new(4.0, -1.5),
+            yaw: 0.25,
+        }
+    }
+
+    fn text(value: &str) -> Str {
+        Str::Dynamic(value.into())
+    }
+
+    #[test]
+    fn client_to_server_variants_round_trip() {
+        let messages = [
+            ClientToServer::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            },
+            ClientToServer::ListPresets {
+                request: RequestId::new(1),
+                pack: "builtin".into(),
+            },
+            ClientToServer::OpenDocument {
+                request: RequestId::new(2),
+                path: "saves/a.ce".into(),
+            },
+            ClientToServer::Command {
+                request: RequestId::new(3),
+                command: WorkspaceCommand::NewDocument {
+                    name: Some(text("first")),
+                    pack: "builtin".into(),
+                    preset: Some("flat".into()),
+                },
+            },
+            ClientToServer::Command {
+                request: RequestId::new(4),
+                command: WorkspaceCommand::CloseDocument { doc: DocId::new(7) },
+            },
+            ClientToServer::Command {
+                request: RequestId::new(5),
+                command: WorkspaceCommand::DocumentRequest {
+                    doc: DocId::new(7),
+                    request: vec![
+                        WorldUpdateRequest::RemoveLine {
+                            line: ObjId::new(2),
+                        },
+                        WorldUpdateRequest::Disconnect {
+                            element: ObjId::new(1),
+                            port: 3,
+                        },
+                    ],
+                },
+            },
+            ClientToServer::Command {
+                request: RequestId::new(6),
+                command: WorkspaceCommand::Simulation {
+                    doc: DocId::new(7),
+                    command: SimCommand::Run,
+                },
+            },
+            ClientToServer::Command {
+                request: RequestId::new(7),
+                command: WorkspaceCommand::RequestFrame { doc: DocId::new(7) },
+            },
+            ClientToServer::Save {
+                request: RequestId::new(8),
+                doc: DocId::new(7),
+                path: Some("saves/a.ce".into()),
+            },
+            ClientToServer::Save {
+                request: RequestId::new(9),
+                doc: DocId::new(7),
+                path: None,
+            },
+            ClientToServer::Ping { nonce: 0x1234_5678 },
+        ];
+        for message in &messages {
+            check_round_trip(message);
+        }
+
+        assert!(matches!(
+            ClientToServer::from_bytes(&[6]),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn workspace_and_simulation_command_variants_round_trip() {
+        let commands = [
+            WorkspaceCommand::NewDocument {
+                name: None,
+                pack: "builtin".into(),
+                preset: None,
+            },
+            WorkspaceCommand::CloseDocument { doc: DocId::new(0) },
+            WorkspaceCommand::DocumentRequest {
+                doc: DocId::new(0),
+                request: vec![],
+            },
+            WorkspaceCommand::Simulation {
+                doc: DocId::new(0),
+                command: SimCommand::CancelStep,
+            },
+            WorkspaceCommand::RequestFrame { doc: DocId::new(0) },
+        ];
+        for command in &commands {
+            check_round_trip(command);
+        }
+
+        assert!(matches!(
+            WorkspaceCommand::from_bytes(&[5]),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn simulation_command_variants_round_trip() {
+        let commands = [
+            SimCommand::Run,
+            SimCommand::Pause,
+            SimCommand::Step { seconds: 2.5 },
+            SimCommand::CancelStep,
+            SimCommand::SetStartTime { seconds: 3600.0 },
+        ];
+        for command in &commands {
+            check_round_trip(command);
+        }
+        assert!(matches!(
+            SimCommand::from_bytes(&[5]),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn world_update_variants_round_trip() {
+        let updates = [
+            WorldUpdate::NewElement {
+                proto: RegistryId::<ElementDef>::new(0),
+                transform: transform(),
+                schematic: schematic(),
+                element: ObjId::<Element>::new(0),
+            },
+            WorldUpdate::ElementName {
+                element: ObjId::new(1),
+                name: text("gen"),
+            },
+            WorldUpdate::ElementParam {
+                element: ObjId::new(1),
+                index: 2,
+                value: Value::F64(50.0),
+            },
+            WorldUpdate::ElementMoved {
+                element: ObjId::new(1),
+                transform: transform(),
+            },
+            WorldUpdate::ElementSchematic {
+                element: ObjId::new(1),
+                placement: schematic(),
+            },
+            WorldUpdate::LineSchematic {
+                line: ObjId::new(2),
+                bends: vec![Vec2::new(0.0, 0.0), Vec2::new(3.0, 4.0)],
+            },
+            WorldUpdate::LineName {
+                line: ObjId::new(2),
+                name: text("l1"),
+            },
+            WorldUpdate::NewLineGroup {
+                group: ObjId::<LineGroup>::new(0),
+                name: text("g1"),
+            },
+            WorldUpdate::LineGroupRemoved {
+                group: ObjId::new(0),
+            },
+            WorldUpdate::LineGroupName {
+                group: ObjId::new(0),
+                name: text("g2"),
+            },
+            WorldUpdate::LineGroupSet {
+                line: ObjId::<Line>::new(2),
+                group: Some(ObjId::new(0)),
+            },
+            WorldUpdate::LineGroupSet {
+                line: ObjId::new(2),
+                group: None,
+            },
+            WorldUpdate::ElementRemoved {
+                element: ObjId::new(1),
+            },
+            WorldUpdate::NewLine {
+                proto: RegistryId::<LineDef>::new(0),
+                from_element: ObjId::new(0),
+                from_port: 1,
+                to_element: ObjId::new(1),
+                to_port: 2,
+                waypoints: vec![WaypointRef {
+                    element: ObjId::new(0),
+                    waypoint: 3,
+                }],
+                params: vec![Value::I32(-3), Value::Bool(true)],
+                name: text("l1"),
+                schematic: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)],
+                group: Some(ObjId::new(0)),
+                line: ObjId::<Line>::new(2),
+            },
+            WorldUpdate::LineParam {
+                line: ObjId::new(2),
+                index: 0,
+                value: Value::Text("x".into()),
+            },
+            WorldUpdate::LineAttachStart {
+                line: ObjId::new(2),
+                element: ObjId::new(0),
+                port: 1,
+            },
+            WorldUpdate::LineAttachEnd {
+                line: ObjId::new(2),
+                element: ObjId::new(1),
+                port: 2,
+            },
+            WorldUpdate::LineInsertWaypoint {
+                line: ObjId::new(2),
+                waypoint: WaypointRef {
+                    element: ObjId::new(1),
+                    waypoint: 0,
+                },
+                prev: None,
+                next: Some(WaypointRef {
+                    element: ObjId::new(0),
+                    waypoint: 3,
+                }),
+            },
+            WorldUpdate::LineDeleteWaypoint {
+                line: ObjId::new(2),
+                waypoint: WaypointRef {
+                    element: ObjId::new(1),
+                    waypoint: 0,
+                },
+            },
+            WorldUpdate::LineRemoved {
+                line: ObjId::new(2),
+            },
+            WorldUpdate::TerrainRegionRemoved {
+                origin: Vec2::new(-3, 4),
+            },
+            WorldUpdate::SetTiles {
+                tiles: vec![TileEdit {
+                    pos: Vec2::new(1, 2),
+                    state: TileStateId::new(3),
+                }],
+            },
+            WorldUpdate::NewNet {
+                net: ObjId::<Net>::new(0),
+            },
+            WorldUpdate::DeleteNet { net: ObjId::new(0) },
+            WorldUpdate::Connect {
+                element: ObjId::new(0),
+                port: 2,
+                net: ObjId::new(0),
+            },
+            WorldUpdate::Disconnect {
+                element: ObjId::new(0),
+                port: 2,
+            },
+        ];
+        for update in &updates {
+            check_round_trip(update);
+        }
+        assert!(matches!(
+            WorldUpdate::from_bytes(&[26]),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn world_update_request_variants_round_trip() {
+        let requests = [
+            WorldUpdateRequest::NewElement {
+                proto: RegistryId::<ElementDef>::new(0),
+                transform: transform(),
+                schematic: schematic(),
+                name: Some(text("gen")),
+                params: vec![Value::U32(7)],
+            },
+            WorldUpdateRequest::NewLine {
+                proto: RegistryId::<LineDef>::new(0),
+                from_element: ObjId::new(0),
+                from_port: 1,
+                to_element: ObjId::new(1),
+                to_port: 2,
+                waypoints: vec![WaypointRef {
+                    element: ObjId::new(0),
+                    waypoint: 1,
+                }],
+                params: vec![],
+                name: None,
+                schematic: Some(vec![Vec2::new(0.0, 0.0), Vec2::new(2.0, 2.0)]),
+                group: None,
+            },
+            WorldUpdateRequest::SetElementSchematic {
+                element: ObjId::new(0),
+                placement: schematic(),
+            },
+            WorldUpdateRequest::SetLineSchematic {
+                line: ObjId::new(2),
+                bends: None,
+            },
+            WorldUpdateRequest::RenameLine {
+                line: ObjId::new(2),
+                name: text("l1"),
+            },
+            WorldUpdateRequest::NewLineGroup {
+                name: Some(text("g1")),
+            },
+            WorldUpdateRequest::RemoveLineGroup {
+                group: ObjId::<LineGroup>::new(0),
+            },
+            WorldUpdateRequest::RenameLineGroup {
+                group: ObjId::new(0),
+                name: text("g2"),
+            },
+            WorldUpdateRequest::SetLineGroup {
+                line: ObjId::<Line>::new(2),
+                group: Some(ObjId::new(0)),
+            },
+            WorldUpdateRequest::MoveElement {
+                element: ObjId::new(0),
+                transform: transform(),
+            },
+            WorldUpdateRequest::RenameElement {
+                element: ObjId::new(0),
+                name: text("gen"),
+            },
+            WorldUpdateRequest::SetElementParam {
+                element: ObjId::new(0),
+                index: 1,
+                value: Value::F64(1.0),
+            },
+            WorldUpdateRequest::RemoveElement {
+                element: ObjId::new(0),
+            },
+            WorldUpdateRequest::SetLineParam {
+                line: ObjId::new(2),
+                index: 1,
+                value: Value::F64(2.0),
+            },
+            WorldUpdateRequest::AttachLineStart {
+                line: ObjId::new(2),
+                element: ObjId::new(0),
+                port: 1,
+            },
+            WorldUpdateRequest::AttachLineEnd {
+                line: ObjId::new(2),
+                element: ObjId::new(1),
+                port: 2,
+            },
+            WorldUpdateRequest::InsertWaypoint {
+                line: ObjId::new(2),
+                waypoint: WaypointRef {
+                    element: ObjId::new(1),
+                    waypoint: 0,
+                },
+                prev: Some(WaypointRef {
+                    element: ObjId::new(0),
+                    waypoint: 1,
+                }),
+                next: None,
+            },
+            WorldUpdateRequest::DeleteWaypoint {
+                line: ObjId::new(2),
+                waypoint: WaypointRef {
+                    element: ObjId::new(1),
+                    waypoint: 0,
+                },
+            },
+            WorldUpdateRequest::RemoveLine {
+                line: ObjId::new(2),
+            },
+            WorldUpdateRequest::ConnectElement {
+                element1: ObjId::new(0),
+                port1: 1,
+                element2: ObjId::new(1),
+                port2: 2,
+            },
+            WorldUpdateRequest::Disconnect {
+                element: ObjId::new(0),
+                port: 1,
+            },
+            WorldUpdateRequest::RemoveTerrainRegion {
+                origin: Vec2::new(5, -6),
+            },
+            WorldUpdateRequest::SetTiles {
+                tiles: vec![TileEdit {
+                    pos: Vec2::new(0, 0),
+                    state: TileStateId::new(1),
+                }],
+            },
+        ];
+        for request in &requests {
+            check_round_trip(request);
+        }
+        assert!(matches!(
+            WorldUpdateRequest::from_bytes(&[24]),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    /// `NewDocument` embeds a [`Terrain`], whose codec is still a `todo!()`, so
+    /// this case stays disabled until the world codecs land (phases 5-7).
+    #[cfg(feature = "content")]
+    #[test]
+    #[ignore = "pending the world terrain codec"]
+    fn new_document_round_trips() {
+        use crate::content::{BuiltinContent, ContentSource};
+        use crate::world::terrain::Terrain;
+
+        let behavior = BuiltinContent::new().build().unwrap();
+        let message = ServerToClient::NewDocument {
+            doc: DocId::new(0),
+            behavior,
+            terrain: Terrain::new(10.0),
+            sim: SimState::new(),
+            title: text("untitled 1"),
+            path: Some(text("saves/a.ce")),
+            dirty: true,
+        };
+        check_round_trip(&message);
+    }
+
+    /// [`TerrainRegion`]s travel in world updates but their codec is still a
+    /// `todo!()`; the case is disabled together with `NewDocument`.
+    #[test]
+    #[ignore = "pending the world terrain codec"]
+    fn terrain_region_updates_round_trip() {
+        use ccineud_util::palette::PalettedContainer;
+
+        let region = TerrainRegion {
+            origin: Vec2::new(0, 0),
+            size: Vec2::new(2, 2),
+            tiles: PalettedContainer::new(4, TileStateId::new(1)),
+        };
+        check_round_trip(&WorldUpdate::NewTerrainRegion {
+            region: region.clone(),
+        });
+        check_round_trip(&WorldUpdateRequest::NewTerrainRegion { region });
+    }
+
+    #[test]
+    fn server_to_client_variants_round_trip() {
+        let messages = [
+            ServerToClient::Welcome,
+            ServerToClient::ContentCatalog {
+                packs: vec![
+                    ContentPackInfo {
+                        name: "builtin".into(),
+                        default_preset: Some("flat".into()),
+                    },
+                    ContentPackInfo {
+                        name: "other".into(),
+                        default_preset: None,
+                    },
+                ],
+            },
+            ServerToClient::PresetList {
+                request: RequestId::new(1),
+                pack: "builtin".into(),
+                presets: vec![PresetInfo {
+                    key: "flat".into(),
+                    name: RegistryKey::<L10nKey>::from_lit("l10n.preset.flat"),
+                    tile_size_m: 10.0,
+                }],
+                error: None,
+            },
+            ServerToClient::PresetList {
+                request: RequestId::new(2),
+                pack: "gone".into(),
+                presets: vec![],
+                error: Some("no such pack".into()),
+            },
+            ServerToClient::CommandResult {
+                request: RequestId::new(3),
+                result: CommandResult::Applied {
+                    doc: Some(DocId::new(0)),
+                    created: vec![CreatedObject {
+                        request_index: 0,
+                        object: ObjRef::Element(ObjId::new(4)),
+                    }],
+                },
+            },
+            ServerToClient::CommandResult {
+                request: RequestId::new(4),
+                result: CommandResult::PartiallyApplied {
+                    doc: None,
+                    created: vec![],
+                    failed_request: 2,
+                    code: 9,
+                    message: "unknown identity".into(),
+                },
+            },
+            ServerToClient::CommandResult {
+                request: RequestId::new(5),
+                result: CommandResult::Rejected {
+                    doc: Some(DocId::new(1)),
+                    code: 0,
+                    message: "rejected".into(),
+                },
+            },
+            ServerToClient::DocumentUpdate {
+                doc: DocId::new(0),
+                update: DocumentDelta::World(WorldUpdate::DeleteNet { net: ObjId::new(1) }),
+            },
+            ServerToClient::DocumentUpdate {
+                doc: DocId::new(0),
+                update: DocumentDelta::Meta {
+                    title: text("doc"),
+                    path: None,
+                    dirty: true,
+                },
+            },
+            ServerToClient::DocumentUpdate {
+                doc: DocId::new(0),
+                update: DocumentDelta::Sim(SimState {
+                    status: DocumentStatus::Running,
+                    time: 1.5,
+                    start_time_of_day: 21600.0,
+                    steps_per_tick: 10,
+                }),
+            },
+            ServerToClient::CloseDocument { doc: DocId::new(0) },
+            ServerToClient::Diagnostics {
+                doc: DocId::new(0),
+                list: vec![
+                    DiagnosticWire {
+                        severity: Severity::Critical,
+                        code: 3,
+                        message: "over limit".into(),
+                        time: 0.25,
+                        target: Some(FrameTarget::Line(ObjId::new(2))),
+                    },
+                    DiagnosticWire {
+                        severity: Severity::Normal,
+                        code: 1,
+                        message: "ok".into(),
+                        time: 0.0,
+                        target: None,
+                    },
+                ],
+            },
+            ServerToClient::Saved {
+                request: RequestId::new(6),
+                doc: DocId::new(0),
+                outcome: SaveOutcome {
+                    ok: true,
+                    code: 0,
+                    path: Some("saves/a.ce".into()),
+                    message: None,
+                },
+            },
+            ServerToClient::Saved {
+                request: RequestId::new(7),
+                doc: DocId::new(0),
+                outcome: SaveOutcome {
+                    ok: false,
+                    code: 8,
+                    path: None,
+                    message: Some("io error".into()),
+                },
+            },
+            ServerToClient::Fatal {
+                code: 2,
+                message: "unknown message".into(),
+            },
+            ServerToClient::Pong { nonce: 99 },
+            ServerToClient::Frame {
+                doc: DocId::new(0),
+                frame: Box::new(Frame {
+                    time: 0.1,
+                    columns: vec![
+                        FrameColumn {
+                            target: FrameTarget::Element(ObjId::new(0)),
+                            terminal_count: 2,
+                            values: vec![
+                                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+                            ],
+                        },
+                        FrameColumn {
+                            target: FrameTarget::Net(ObjId::new(1)),
+                            terminal_count: 0,
+                            values: vec![],
+                        },
+                    ],
+                }),
+            },
+            ServerToClient::OpenFailed {
+                request: RequestId::new(8),
+                path: "saves/missing.ce".into(),
+                code: 7,
+                message: "not found".into(),
+            },
+        ];
+        for message in &messages {
+            check_round_trip(message);
+        }
+        assert!(matches!(
+            ServerToClient::from_bytes(&[13]),
+            Err(CodecError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn frame_columns_must_match_the_terminal_count() {
+        let mut bytes = Vec::new();
+        0u8.encode(&mut bytes).unwrap();
+        ObjId::<Element>::new(1).encode(&mut bytes).unwrap();
+        2u32.encode(&mut bytes).unwrap();
+        vec![0.0f64; 6].encode(&mut bytes).unwrap();
+        assert!(matches!(
+            FrameColumn::from_bytes(&bytes),
+            Err(CodecError::Malformed)
+        ));
+
+        let valid = FrameColumn {
+            target: FrameTarget::Element(ObjId::new(1)),
+            terminal_count: 2,
+            values: vec![0.0; 12],
+        };
+        check_round_trip(&valid);
+    }
+
+    #[test]
+    fn channel_buffer_round_trips_a_frame() {
+        let mut sender = ChannelBuffer::new();
+        sender.write(ClientToServer::Ping { nonce: 11 }).unwrap();
+        assert!(sender.outbox_len() > 4);
+        let outbox = sender.take_outbox();
+        assert_eq!(sender.outbox_len(), 0);
+        let payload_len = outbox.len() as u32 - 4;
+        assert_eq!(&outbox[..4], payload_len.to_le_bytes().as_slice());
+
+        for chunk in 1..=outbox.len() {
+            let mut receiver = ChannelBuffer::new();
+            let mut messages = Vec::new();
+            for part in outbox.chunks(chunk) {
+                messages.extend(receiver.on_data::<ClientToServer>(part).unwrap());
+            }
+            assert_eq!(messages.len(), 1, "stream fed in chunks of {chunk}");
+            assert!(matches!(messages[0], ClientToServer::Ping { nonce: 11 }));
+        }
+    }
+
+    #[test]
+    fn channel_buffer_enforces_its_limits() {
+        let payload_len = ClientToServer::Ping { nonce: 0 }.to_bytes().unwrap().len();
+        let frame_len = 4 + payload_len;
+
+        let mut small_packet = ChannelBuffer::with_limits(PacketLimits {
+            max_packet_bytes: payload_len - 1,
+            max_outbox_bytes: 0,
+        });
+        assert_eq!(
+            small_packet.write(ClientToServer::Ping { nonce: 0 }),
+            Err(ChannelError::PacketTooLarge)
+        );
+        assert_eq!(small_packet.outbox_len(), 0);
+
+        let mut small_outbox = ChannelBuffer::with_limits(PacketLimits {
+            max_packet_bytes: payload_len,
+            max_outbox_bytes: frame_len - 1,
+        });
+        assert_eq!(
+            small_outbox.write(ClientToServer::Ping { nonce: 0 }),
+            Err(ChannelError::OutboxFull)
+        );
+        assert_eq!(small_outbox.outbox_len(), 0);
+
+        let mut exact = ChannelBuffer::with_limits(PacketLimits {
+            max_packet_bytes: payload_len,
+            max_outbox_bytes: frame_len,
+        });
+        assert_eq!(exact.write(ClientToServer::Ping { nonce: 0 }), Ok(()));
+        assert_eq!(exact.outbox_len(), frame_len);
+        assert_eq!(
+            exact.write(ClientToServer::Ping { nonce: 0 }),
+            Err(ChannelError::OutboxFull)
+        );
+        exact.take_outbox();
+        assert_eq!(exact.outbox_len(), 0);
+        assert_eq!(exact.write(ClientToServer::Ping { nonce: 0 }), Ok(()));
+    }
+
+    #[test]
+    fn channel_buffer_rejects_malformed_payloads() {
+        let mut buffer = ChannelBuffer::new();
+        let mut stream = Vec::new();
+        ccineud_util::packet::write_packet(&mut stream, &[13]).unwrap();
+        assert!(matches!(
+            buffer.on_data::<ClientToServer>(&stream),
+            Err(ChannelError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn obj_id_map_retires_identities() {
+        let mut map = ObjIdMap::<Element>::new();
+        let first = map.allocate_id();
+        assert!(map.is_fresh(first));
+        map.bind(Id::new(0), first);
+        assert_eq!(map.identity(Id::new(0)), Some(first));
+        assert_eq!(map.resolve(first), Some(Id::new(0)));
+        assert!(!map.is_fresh(first));
+
+        assert_eq!(map.remove(Id::new(0)), Some(first));
+        assert_eq!(map.remove(Id::new(0)), None);
+        assert_eq!(map.resolve(first), None);
+        assert_eq!(map.identity(Id::new(0)), None);
+
+        let second = map.allocate_id();
+        map.bind(Id::new(0), second);
+        assert_eq!(map.identity(Id::new(0)), Some(second));
+        assert_eq!(map.iter().collect::<Vec<_>>(), vec![(Id::new(0), second)]);
+        assert!(!map.is_fresh(first));
+        assert!(!map.is_fresh(second));
+
+        let third = map.allocate_id();
+        assert!(!map.is_fresh(second));
+        assert!(map.is_fresh(third));
+        map.bind(Id::new(3), third);
+        assert_eq!(map.identity(Id::new(3)), Some(third));
+        assert_eq!(map.identity(Id::new(1)), None);
+        assert_eq!(map.iter().count(), 2);
+    }
+}
+
 /// Encoded in declaration order: `name`, `default_preset`.
 impl Encode for ContentPackInfo {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
@@ -505,16 +1288,61 @@ impl Decode for PresetInfo {
 
 impl Encode for ObjRef {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (self, sink);
-        todo!("write the object reference tag and identity")
+        match self {
+            ObjRef::Net(obj) => {
+                0u8.encode(sink)?;
+                obj.encode(sink)
+            }
+            ObjRef::Element(obj) => {
+                1u8.encode(sink)?;
+                obj.encode(sink)
+            }
+            ObjRef::Line(obj) => {
+                2u8.encode(sink)?;
+                obj.encode(sink)
+            }
+            ObjRef::LineGroup(obj) => {
+                3u8.encode(sink)?;
+                obj.encode(sink)
+            }
+        }
     }
 }
 
 impl Decode for ObjRef {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let _ = source;
-        todo!("read the object reference tag and identity")
+        match u8::decode(source)? {
+            0 => Ok(ObjRef::Net(ObjId::decode(source)?)),
+            1 => Ok(ObjRef::Element(ObjId::decode(source)?)),
+            2 => Ok(ObjRef::Line(ObjId::decode(source)?)),
+            3 => Ok(ObjRef::LineGroup(ObjId::decode(source)?)),
+            _ => Err(CodecError::Malformed),
+        }
     }
+}
+
+/// Writes an optional owned string with the shared `Option` tag.
+///
+/// `ccineud_util::io` has no `Encode` implementation for `Box<str>`, so the
+/// tagged form is written by hand.
+pub(crate) fn encode_opt_str<W: Write + ?Sized>(
+    value: Option<&str>,
+    sink: &mut W,
+) -> Result<(), CodecError<W::Err>> {
+    match value {
+        None => 0u8.encode(sink),
+        Some(text) => {
+            1u8.encode(sink)?;
+            text.encode(sink)
+        }
+    }
+}
+
+/// Reads an optional owned string written by [`encode_opt_str`].
+pub(crate) fn decode_opt_str<R: Read + ?Sized>(
+    source: &mut R,
+) -> Result<Option<Box<str>>, CodecError<R::Err>> {
+    Ok(Option::<String>::decode(source)?.map(String::into_boxed_str))
 }
 
 impl Encode for CreatedObject {
