@@ -120,7 +120,7 @@ impl Circuit {
         let netlist = Netlist::new();
         let compiled =
             compile::compile(&netlist, [false, false], 0).expect("the empty netlist must compile");
-        let state = State::blank(&compiled, &config, 0);
+        let state = State::blank(&compiled, &config);
         Circuit::from_products(config, netlist, compiled, state)
     }
 
@@ -135,17 +135,17 @@ impl Circuit {
     /// `netlist`: every solution/interface buffer must have the length the
     /// compiled layout determines, and the run scalars must be finite. That
     /// is the strongest check this representation allows: a `State` carries no
-    /// netlist, layout or numbering fingerprint (its `numbering_version` is not
-    /// encoded), so a state saved with a different netlist of identical
-    /// dimensions is accepted and its slots are reinterpreted. Integrity of the
-    /// pair belongs to the save envelope above this module.
+    /// netlist, layout or numbering fingerprint, so a state saved with a
+    /// different netlist of identical dimensions is accepted and its slots are
+    /// reinterpreted. Integrity of the pair belongs to the save envelope above
+    /// this module.
     ///
     /// The initial-value plan is validated leniently and never replayed:
     /// edits may legitimately have deleted the objects it refers to, and the
-    /// plan does not describe the supplied run state. On success the state is
-    /// stamped with a fresh numbering version and its output columns are marked
-    /// stale, exactly like an in-place state installation. A failure leaves no circuit
-    /// behind.
+    /// plan does not describe the supplied run state. On success the workspace
+    /// is fresh — its derived buffers, including the output-column cache, start
+    /// empty — exactly like an in-place state installation. A failure leaves no
+    /// circuit behind.
     ///
     /// # Panics
     ///
@@ -174,9 +174,6 @@ impl Circuit {
             return Err(InvalidInitialPlan(plan_issues).into());
         }
         validate_state(&compiled, &state).map_err(|()| RestoreError::StateMismatch)?;
-        let mut state = state;
-        state.numbering_version = numbering_version;
-        state.columns_dirty = true;
         Ok(Circuit::from_products(config, netlist, compiled, state))
     }
 
@@ -262,7 +259,7 @@ impl Circuit {
         if !plan_issues.is_empty() {
             return Err(InvalidInitialPlan(plan_issues).into());
         }
-        let state = State::new(&compiled, &self.config, version).map_err(InvalidInitialPlan)?;
+        let state = State::new(&compiled, &self.config).map_err(InvalidInitialPlan)?;
         let info = ModelInfo {
             topo_epoch: self.topo_epoch.wrapping_add(1),
             nodes: occupied_nodes(&netlist),
@@ -314,9 +311,12 @@ impl Circuit {
         // still fail.
         let mut state = self.state.clone();
         state
-            .reset(&self.compiled, &self.config, version)
+            .reset(&self.compiled, &self.config)
             .map_err(InvalidInitialPlan)?;
         self.state = state;
+        // The workspace holds the previous-step buffers and the output-column
+        // cache; a reset invalidates all of them.
+        self.workspace = RunWorkspace::new(&self.compiled);
         self.numbering_version = version;
         self.compiled.numbering_version = version;
         self.numeric = None;
@@ -337,8 +337,8 @@ impl Circuit {
     /// Read-only run state.
     ///
     /// This is a read-only view for inspection and tests; it is not a mutation
-    /// path. The output columns in [`State::columns`] may be stale after an
-    /// edit; call [`Circuit::output_columns`] to refresh them.
+    /// path. Declared output columns are not part of it: call
+    /// [`Circuit::output_columns`] for those.
     pub fn state_ref(&self) -> &State {
         &self.state
     }
@@ -353,10 +353,10 @@ impl Circuit {
     /// Panics when edits are pending.
     pub fn output_columns(&mut self) -> &[f64] {
         self.ensure_not_editing();
-        if self.state.columns_dirty {
+        if self.workspace.columns_dirty {
             self.refresh_columns();
         }
-        &self.state.columns
+        &self.workspace.columns
     }
 
     /// State summary.
@@ -378,20 +378,22 @@ impl Circuit {
             &self.state.x_ac,
             &mut self.workspace.y0,
         );
-        let y = self.workspace.y0.clone();
+        // Split the workspace borrow so the element output buffers, the
+        // gathered measurement and the column buffer stay disjoint.
+        let workspace = &mut self.workspace;
         crate::interface::evaluate_outputs(
-            &mut self.workspace.interface,
+            &mut workspace.interface,
             &self.compiled,
             &self.netlist,
             &self.state.u,
-            &self.state.u_prev,
-            &y,
-            &self.state.y_prev,
+            &workspace.u_prev,
+            &workspace.y0,
+            &workspace.y_prev,
             &self.state.x_dc,
             &self.state.x_ac,
-            &mut self.state.columns,
+            &mut workspace.columns,
         );
-        self.state.columns_dirty = false;
+        self.workspace.columns_dirty = false;
     }
 
     fn ensure_not_editing(&self) {
@@ -401,14 +403,16 @@ impl Circuit {
         );
     }
 
-    /// Rejects a state whose numbering does not match the compiled product.
+    /// Rejects a world whose numbering stamp does not match the compiled
+    /// product.
     ///
-    /// The state may only be advanced against the numbering it was created
-    /// for; carrying `x`/`u` into another numbering would silently reinterpret
-    /// slots.
+    /// `x`/`u` may only be advanced against the numbering they were created
+    /// for; carrying them into another numbering would silently reinterpret
+    /// slots. The two stamps are updated together by every commit path, so a
+    /// mismatch means an internal invariant was broken (or a test forced it).
     fn ensure_numbering(&self) {
         assert_eq!(
-            self.state.numbering_version, self.compiled.numbering_version,
+            self.numbering_version, self.compiled.numbering_version,
             "state and compiled numbering versions differ"
         );
     }
@@ -549,11 +553,6 @@ impl Circuit {
             compiled.x_len(crate::model::Channel::Ac) as usize
         );
         debug_assert_eq!(state.u.len(), compiled.layout.n_u as usize);
-        debug_assert_eq!(state.u_prev.len(), compiled.layout.n_u as usize);
-        debug_assert_eq!(state.z.len(), compiled.n_z as usize);
-        debug_assert_eq!(state.y.len(), compiled.layout.n_y as usize);
-        debug_assert_eq!(state.y_prev.len(), compiled.layout.n_y as usize);
-        debug_assert_eq!(state.columns.len(), compiled.layout.n_columns as usize);
         self.topo_epoch = compiled.topo_epoch;
         self.numbering_version = compiled.numbering_version;
         self.compiled = compiled;
@@ -562,7 +561,6 @@ impl Circuit {
         self.numeric = None;
         self.dirty.clear();
         self.edits_pending = false;
-        self.state.columns_dirty = true;
     }
 
     /// Assembles a circuit whose products have already been built.
@@ -602,11 +600,6 @@ fn validate_state(compiled: &Compiled, state: &State) -> Result<(), ()> {
     if state.x_dc.len() != compiled.x_len(crate::model::Channel::Dc) as usize
         || state.x_ac.len() != compiled.x_len(crate::model::Channel::Ac) as usize
         || state.u.len() != compiled.layout.n_u as usize
-        || state.u_prev.len() != compiled.layout.n_u as usize
-        || state.z.len() != compiled.n_z as usize
-        || state.y.len() != compiled.layout.n_y as usize
-        || state.y_prev.len() != compiled.layout.n_y as usize
-        || state.columns.len() != compiled.layout.n_columns as usize
     {
         return Err(());
     }
@@ -938,10 +931,10 @@ mod tests {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
         advance_for(&mut world, 0.1, 0.1);
-        // Simulate a state carried over from another numbering (the import /
-        // carry-over path that has no structural check of its own).
+        // Force the only invariant left after the state stopped carrying the
+        // stamp: the circuit and the compiled product must agree.
         let version = &world.compiled.numbering_version;
-        world.state.numbering_version = version.wrapping_add(1);
+        world.numbering_version = version.wrapping_add(1);
         let _ = world.advance(0.1, Scheme::Trapezoidal);
     }
 
@@ -951,7 +944,7 @@ mod tests {
         world.load(rc_netlist()).unwrap();
         advance_for(&mut world, 0.1, 0.2);
         let phi = world.state_ref().phi;
-        let version = world.state_ref().numbering_version;
+        let version = world.numbering_version;
         let value = node_value(&mut world, Id::<Node>::new(2));
 
         let mut config = world.config.clone();
@@ -964,7 +957,7 @@ mod tests {
             .any(|item| item.code == crate::diag::IssueCode::InvalidInitialValue));
         // Nothing was applied: the state keeps running from where it was.
         assert_eq!(world.state_ref().phi, phi);
-        assert_eq!(world.state_ref().numbering_version, version);
+        assert_eq!(world.numbering_version, version);
         assert_eq!(node_value(&mut world, Id::<Node>::new(2)), value);
     }
 
@@ -1195,8 +1188,8 @@ mod tests {
         let b = second.state_ref();
         assert_eq!(a.x_dc, b.x_dc);
         assert_eq!(a.x_ac, b.x_ac);
-        assert_eq!(a.columns, b.columns);
         assert_eq!(a.phi.to_bits(), b.phi.to_bits());
+        assert_eq!(first.output_columns(), second.output_columns());
     }
 
     #[test]
@@ -1235,10 +1228,10 @@ mod tests {
         let mut restored =
             Circuit::from_netlist_and_state(config, netlist, decoded).expect("restores");
         assert_eq!(
-            restored.state_ref().numbering_version,
+            restored.numbering_version,
             restored.compiled.numbering_version
         );
-        assert!(restored.state_ref().columns_dirty);
+        assert!(restored.workspace.columns_dirty);
         assert_eq!(
             restored.state_ref().omega_update_in.to_bits(),
             world.state_ref().omega_update_in.to_bits()
@@ -1387,8 +1380,14 @@ mod tests {
         world.connect(resistor, 1, g);
         world.finish_edits().unwrap();
         step(&mut world, 0.01);
-        let frequency = crate::run::reported_frequency(&world.compiled, &world.state, 0.01)
-            .expect("generator reports");
+        let frequency = crate::run::reported_frequency(
+            &world.compiled,
+            &world.workspace.y_scratch,
+            &world.workspace.y_prev,
+            world.state.omega,
+            0.01,
+        )
+        .expect("generator reports");
         assert!((frequency - 1.0).abs() < 1e-6);
     }
 

@@ -575,12 +575,7 @@ impl Encode for State {
         self.omega_update_in.encode(sink)?;
         self.x_dc.encode(sink)?;
         self.x_ac.encode(sink)?;
-        self.u.encode(sink)?;
-        self.u_prev.encode(sink)?;
-        self.z.encode(sink)?;
-        self.y.encode(sink)?;
-        self.y_prev.encode(sink)?;
-        self.columns.encode(sink)
+        self.u.encode(sink)
     }
 }
 
@@ -593,13 +588,6 @@ impl Decode for State {
             x_dc: Vec::<f64>::decode(source)?,
             x_ac: Vec::<Complex64>::decode(source)?,
             u: Vec::<f64>::decode(source)?,
-            u_prev: Vec::<f64>::decode(source)?,
-            z: Vec::<f64>::decode(source)?,
-            y: Vec::<f64>::decode(source)?,
-            y_prev: Vec::<f64>::decode(source)?,
-            columns: Vec::<f64>::decode(source)?,
-            numbering_version: 0,
-            columns_dirty: true,
         })
     }
 }
@@ -733,16 +721,9 @@ mod tests {
             x_dc: vec![1.0, 2.0, 3.0],
             x_ac: vec![Complex64::new(1.0, 2.0)],
             u: vec![0.5],
-            u_prev: vec![0.25],
-            z: vec![0.75],
-            y: vec![0.125],
-            y_prev: vec![0.0625],
-            columns: vec![1.5, 2.5],
             phi: 0.25,
             omega: 2.0,
             omega_update_in: 0.03,
-            numbering_version: 9,
-            columns_dirty: false,
         }
     }
 
@@ -756,11 +737,6 @@ mod tests {
         assert_eq!(left.x_dc, right.x_dc);
         assert_eq!(left.x_ac, right.x_ac);
         assert_eq!(left.u, right.u);
-        assert_eq!(left.u_prev, right.u_prev);
-        assert_eq!(left.z, right.z);
-        assert_eq!(left.y, right.y);
-        assert_eq!(left.y_prev, right.y_prev);
-        assert_eq!(left.columns, right.columns);
     }
 
     #[test]
@@ -786,8 +762,6 @@ mod tests {
         let bytes = state.to_bytes().unwrap();
         let decoded = State::from_bytes(&bytes).unwrap();
         assert_state_eq(&state, &decoded);
-        assert_eq!(decoded.numbering_version, 0);
-        assert!(decoded.columns_dirty);
     }
 
     #[test]

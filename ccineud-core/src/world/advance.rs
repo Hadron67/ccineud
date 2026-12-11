@@ -62,7 +62,13 @@ impl Circuit {
 
     /// Weighted reference-frequency update; only the AC channel is affected.
     pub(super) fn update_omega(&mut self, dt: f64) {
-        if let Some(omega) = reported_frequency(&self.compiled, &self.state, dt) {
+        if let Some(omega) = reported_frequency(
+            &self.compiled,
+            &self.workspace.y_scratch,
+            &self.workspace.y_prev,
+            self.state.omega,
+            dt,
+        ) {
             if omega != self.state.omega {
                 self.state.omega = omega;
                 // A frequency change only redoes the AC coefficients; the

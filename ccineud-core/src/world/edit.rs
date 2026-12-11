@@ -166,13 +166,7 @@ pub(super) fn finish_edits(world: &mut Circuit) -> Result<EditReport, CompileErr
         if !issues.is_empty() {
             return Err(InvalidInitialPlan(issues).into());
         }
-        let state = State::carry_over(
-            &world.compiled,
-            &world.state,
-            pending.compiled(),
-            None,
-            version,
-        );
+        let state = State::carry_over(&world.compiled, &world.state, pending.compiled(), None);
         // Every fallible step is done: move the unchanged clusters' symbolic LU
         // out of the old product and commit the new one.
         let compiled = pending.into_compiled(&mut world.compiled);
@@ -186,7 +180,7 @@ pub(super) fn finish_edits(world: &mut Circuit) -> Result<EditReport, CompileErr
         world.edits_pending = false;
         // A committed edit is a state change outside a step: the element-column
         // buffer must be rebuilt on the next read.
-        world.state.columns_dirty = true;
+        world.workspace.columns_dirty = true;
     }
     Ok(EditReport {
         topo_epoch: world.topo_epoch,
@@ -211,13 +205,7 @@ pub(super) fn compact(world: &mut Circuit) -> Result<Remap, CompileError> {
     if !issues.is_empty() {
         return Err(InvalidInitialPlan(issues).into());
     }
-    let state = State::carry_over(
-        &world.compiled,
-        &world.state,
-        &compiled,
-        Some(&remap),
-        version,
-    );
+    let state = State::carry_over(&world.compiled, &world.state, &compiled, Some(&remap));
     world.config = config;
     world.netlist = netlist;
     world.commit_recompiled(compiled, state);

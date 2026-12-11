@@ -1,10 +1,11 @@
 //! Simulation state and initialization.
 //!
 //! `State` is the simulation progress: the two channel solutions, the
-//! interface vectors, the reference phase/frequency and the current output
-//! columns. It is the only part of a `Circuit` that cannot be rebuilt from the
-//! netlist and the configuration. It carries no absolute simulation time or
-//! last-step report: time, step size, scheme and counters are owned by the
+//! interface unknowns, the reference phase/frequency and the countdown to the
+//! next reference-frequency update. It is the only part of a `Circuit` that
+//! cannot be rebuilt from the netlist and the configuration: measurements,
+//! interface source values and output columns are derived and live in
+//! `RunWorkspace`. Time, step size, scheme and counters are owned by the
 //! caller.
 
 use crate::compile::Compiled;
@@ -23,52 +24,27 @@ pub struct State {
     pub x_ac: Vec<Complex64>,
     /// Interface unknowns.
     pub u: Vec<f64>,
-    /// Interface unknowns at the end of the previous step.
-    pub u_prev: Vec<f64>,
-    /// Interface source values.
-    pub z: Vec<f64>,
-    /// Measurements at this step.
-    pub y: Vec<f64>,
-    /// Measurements at the previous step.
-    pub y_prev: Vec<f64>,
-    /// Output columns of this step.
-    pub columns: Vec<f64>,
     /// Reference phase angle.
     pub phi: f64,
     /// Reference angular frequency.
     pub omega: f64,
     /// Seconds until the next reference-frequency update; `0.0` means due.
     pub omega_update_in: f64,
-    /// Numbering version of the compiled product this state belongs to.
-    pub numbering_version: u32,
-    /// Whether the output column buffer needs a rebuild.
-    pub columns_dirty: bool,
 }
 
 impl State {
     /// Creates the initial state for a compiled product and applies the
     /// initial-value plan.
-    pub(crate) fn new(
-        compiled: &Compiled,
-        config: &Config,
-        numbering_version: u32,
-    ) -> Result<State, Diagnostics> {
+    pub(crate) fn new(compiled: &Compiled, config: &Config) -> Result<State, Diagnostics> {
         let mut state = State {
             x_dc: vec![0.0; compiled.x_len(Channel::Dc) as usize],
             x_ac: vec![Complex64::ZERO; compiled.x_len(Channel::Ac) as usize],
             u: vec![0.0; compiled.layout.n_u as usize],
-            u_prev: vec![0.0; compiled.layout.n_u as usize],
-            z: vec![0.0; compiled.n_z as usize],
-            y: vec![0.0; compiled.layout.n_y as usize],
-            y_prev: vec![0.0; compiled.layout.n_y as usize],
-            columns: vec![0.0; compiled.layout.n_columns as usize],
             phi: 0.0,
             omega: config.initial_omega,
             omega_update_in: config.omega_update_interval,
-            numbering_version,
-            columns_dirty: true,
         };
-        state.initialize(compiled, config, numbering_version, true)?;
+        state.initialize(compiled, config, true)?;
         Ok(state)
     }
 
@@ -77,43 +53,28 @@ impl State {
         &mut self,
         compiled: &Compiled,
         config: &Config,
-        numbering_version: u32,
     ) -> Result<(), Diagnostics> {
         self.x_dc.fill(0.0);
         self.x_ac.fill(Complex64::ZERO);
         self.u.fill(0.0);
-        self.u_prev.fill(0.0);
-        self.z.fill(0.0);
-        self.y.fill(0.0);
-        self.y_prev.fill(0.0);
-        self.columns.fill(0.0);
         self.phi = 0.0;
         self.omega = config.initial_omega;
         self.omega_update_in = config.omega_update_interval;
-        self.numbering_version = numbering_version;
-        self.columns_dirty = true;
-        self.initialize(compiled, config, numbering_version, false)
+        self.initialize(compiled, config, false)
     }
 
     /// Creates an all-default state without applying the initial-value plan.
     ///
     /// Used by `Circuit::new` (an empty netlist cannot satisfy a user plan) and
     /// by structural state carry-over, which must not replay the plan.
-    pub fn blank(compiled: &Compiled, config: &Config, numbering_version: u32) -> State {
+    pub fn blank(compiled: &Compiled, config: &Config) -> State {
         let mut state = State {
             x_dc: vec![0.0; compiled.x_len(Channel::Dc) as usize],
             x_ac: vec![Complex64::ZERO; compiled.x_len(Channel::Ac) as usize],
             u: vec![0.0; compiled.layout.n_u as usize],
-            u_prev: vec![0.0; compiled.layout.n_u as usize],
-            z: vec![0.0; compiled.n_z as usize],
-            y: vec![0.0; compiled.layout.n_y as usize],
-            y_prev: vec![0.0; compiled.layout.n_y as usize],
-            columns: vec![0.0; compiled.layout.n_columns as usize],
             phi: 0.0,
             omega: config.initial_omega,
             omega_update_in: config.omega_update_interval,
-            numbering_version,
-            columns_dirty: true,
         };
         state.apply_interface_defaults(compiled);
         state
@@ -131,13 +92,11 @@ impl State {
         old: &State,
         new_compiled: &Compiled,
         remap: Option<&Remap>,
-        numbering_version: u32,
     ) -> State {
-        let mut new = State::blank(new_compiled, &Config::default(), numbering_version);
+        let mut new = State::blank(new_compiled, &Config::default());
         new.phi = old.phi;
         new.omega = old.omega;
         new.omega_update_in = old.omega_update_in;
-        new.columns_dirty = true;
 
         let node_inverse = inverse_nodes(remap);
         let element_inverse = inverse_elements(remap);
@@ -229,7 +188,6 @@ impl State {
         &mut self,
         compiled: &Compiled,
         config: &Config,
-        numbering_version: u32,
         strict: bool,
     ) -> Result<(), Diagnostics> {
         self.apply_interface_defaults(compiled);
@@ -242,7 +200,6 @@ impl State {
             return Err(diagnostics);
         }
         self.apply_initial_plan(compiled, &config.init);
-        self.numbering_version = numbering_version;
         Ok(())
     }
 
@@ -559,10 +516,18 @@ pub struct FreqSample {
 
 /// Collects the per-element frequency reports of the current step.
 ///
-/// A report is skipped when its measurement envelope is (numerically) zero —
-/// its frequency is then undefined — or when the extrapolated frequency or the
-/// weight is not finite. The list is ordered by `Id<Element>`.
-pub fn frequency_samples(compiled: &Compiled, state: &State, dt: f64) -> Vec<FreqSample> {
+/// The reports are read from the measurement vectors of the current and the
+/// previous step. A report is skipped when its measurement envelope is
+/// (numerically) zero — its frequency is then undefined — or when the
+/// extrapolated frequency or the weight is not finite. The list is ordered by
+/// `Id<Element>`.
+pub fn frequency_samples(
+    compiled: &Compiled,
+    y: &[f64],
+    y_prev: &[f64],
+    omega: f64,
+    dt: f64,
+) -> Vec<FreqSample> {
     let mut samples = Vec::new();
     if !(dt > 0.0) {
         return samples;
@@ -581,18 +546,18 @@ pub fn frequency_samples(compiled: &Compiled, state: &State, dt: f64) -> Vec<Fre
         };
         let slot = element.slots.y.start as usize + offset as usize;
         let current = Complex64::new(
-            state.y.get(slot).copied().unwrap_or(0.0),
-            state.y.get(slot + 1).copied().unwrap_or(0.0),
+            y.get(slot).copied().unwrap_or(0.0),
+            y.get(slot + 1).copied().unwrap_or(0.0),
         );
         let previous = Complex64::new(
-            state.y_prev.get(slot).copied().unwrap_or(0.0),
-            state.y_prev.get(slot + 1).copied().unwrap_or(0.0),
+            y_prev.get(slot).copied().unwrap_or(0.0),
+            y_prev.get(slot + 1).copied().unwrap_or(0.0),
         );
         if current.abs() < 1e-12 {
             continue;
         }
         let derivative = (current - previous).scale(1.0 / dt);
-        let frequency = state.omega + (derivative / current).im;
+        let frequency = omega + (derivative / current).im;
         if !frequency.is_finite() || !report.weight.is_finite() {
             continue;
         }
@@ -624,8 +589,14 @@ pub fn weighted_frequency(samples: &[FreqSample]) -> Option<f64> {
 ///
 /// Returns the new angular frequency, or `None` when no element reports (the
 /// frequency then stays unchanged).
-pub fn reported_frequency(compiled: &Compiled, state: &State, dt: f64) -> Option<f64> {
-    weighted_frequency(&frequency_samples(compiled, state, dt))
+pub fn reported_frequency(
+    compiled: &Compiled,
+    y: &[f64],
+    y_prev: &[f64],
+    omega: f64,
+    dt: f64,
+) -> Option<f64> {
+    weighted_frequency(&frequency_samples(compiled, y, y_prev, omega, dt))
 }
 
 /// New node index -> old handle, when compacting.

@@ -380,8 +380,6 @@ pub fn assert_finite(world: &mut Circuit, label: &str) {
                 .iter()
                 .all(|value| value.re.is_finite() && value.im.is_finite())
             && state.u.iter().all(|value| value.is_finite())
-            && state.z.iter().all(|value| value.is_finite())
-            && state.y.iter().all(|value| value.is_finite())
             && columns_ok,
         "{label}: non-finite value in the run state"
     );

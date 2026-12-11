@@ -133,10 +133,17 @@ pub struct RunWorkspace {
     pub y_prev: Vec<f64>,
     /// Newton guess for `u`.
     pub u_scratch: Vec<f64>,
+    /// Interface unknowns at the end of the previous step, for the output
+    /// evaluation.
+    pub u_prev: Vec<f64>,
     /// Newton iterate of `z`.
     pub z_scratch: Vec<f64>,
     /// Newton iterate of `y`.
     pub y_scratch: Vec<f64>,
+    /// Declared output columns of the last committed step.
+    pub columns: Vec<f64>,
+    /// Whether [`RunWorkspace::columns`] needs a rebuild.
+    pub columns_dirty: bool,
     /// Interface evaluation buffers.
     pub interface: InterfaceWorkspace,
 }
@@ -158,8 +165,11 @@ impl RunWorkspace {
             y0: vec![0.0; compiled.layout.n_y as usize],
             y_prev: vec![0.0; compiled.layout.n_y as usize],
             u_scratch: vec![0.0; compiled.layout.n_u as usize],
+            u_prev: vec![0.0; compiled.layout.n_u as usize],
             z_scratch: vec![0.0; compiled.n_z as usize],
             y_scratch: vec![0.0; compiled.layout.n_y as usize],
+            columns: vec![0.0; compiled.layout.n_columns as usize],
+            columns_dirty: true,
             interface: InterfaceWorkspace::new(compiled),
         }
     }
@@ -264,11 +274,8 @@ pub fn advance(
             core::mem::swap(&mut state.x_ac, &mut workspace.x_new_ac);
             #[cfg(debug_assertions)]
             debug_check_kcl(numeric, compiled, &workspace.b_dc, &workspace.b_ac, state);
-            state.u_prev.copy_from_slice(&state.u);
+            workspace.u_prev.copy_from_slice(&state.u);
             state.u.copy_from_slice(&workspace.u_scratch);
-            state.z.copy_from_slice(&workspace.z_scratch);
-            state.y_prev.copy_from_slice(&workspace.y_prev);
-            state.y.copy_from_slice(&workspace.y_scratch);
             state.phi = phi_end;
 
             interface::evaluate_outputs(
@@ -276,14 +283,14 @@ pub fn advance(
                 compiled,
                 netlist,
                 &state.u,
-                &state.u_prev,
-                &state.y,
-                &state.y_prev,
+                &workspace.u_prev,
+                &workspace.y_scratch,
+                &workspace.y_prev,
                 &state.x_dc,
                 &state.x_ac,
-                &mut state.columns,
+                &mut workspace.columns,
             );
-            state.columns_dirty = false;
+            workspace.columns_dirty = false;
             Ok(())
         }
         Err(failure) => Err(failure.into()),
@@ -454,7 +461,7 @@ mod tests {
             },
         )
         .expect("factors");
-        let state = State::new(&compiled, config, 0).expect("initializes");
+        let state = State::new(&compiled, config).expect("initializes");
         let workspace = RunWorkspace::new(&compiled);
         (compiled, numeric, state, workspace)
     }
@@ -528,7 +535,7 @@ mod tests {
         }
         assert_eq!(state_a.x_dc, state_b.x_dc);
         assert_eq!(state_a.x_ac, state_b.x_ac);
-        assert_eq!(state_a.columns, state_b.columns);
+        assert_eq!(workspace_a.columns, workspace_b.columns);
         let slot = compiled_a.layout.nodes[b.index() as usize].unwrap().voltage[Channel::Dc.index()]
             .unwrap() as usize;
         assert!(state_a.x_dc[slot].abs() < 1.0);
@@ -576,7 +583,7 @@ mod tests {
             },
         )
         .expect("factors");
-        let mut state = State::new(&compiled, &config, 0).expect("initializes");
+        let mut state = State::new(&compiled, &config).expect("initializes");
         let mut workspace = RunWorkspace::new(&compiled);
         assert!((state.u[1] - 1.0).abs() < 1e-12);
 
@@ -595,7 +602,7 @@ mod tests {
         // `Omega = 1/1.0025` and `delta = 0.005*(Omega-1)`.
         assert!((state.u[1] - 1.0 / 1.0025).abs() < 1e-7);
         assert!((state.u[0] + 1.2468826e-5).abs() < 1e-8);
-        assert!(state.columns.iter().all(|value| value.is_finite()));
+        assert!(workspace.columns.iter().all(|value| value.is_finite()));
     }
 
     /// Interface probe whose Jacobian is deliberately wrong above a `dt`
@@ -687,7 +694,7 @@ mod tests {
             },
         )
         .expect("factors");
-        let mut state = State::new(&compiled, &config, 0).expect("initializes");
+        let mut state = State::new(&compiled, &config).expect("initializes");
         let mut workspace = RunWorkspace::new(&compiled);
 
         let error = advance(
@@ -710,6 +717,6 @@ mod tests {
         );
         assert_eq!(state.phi, 0.0);
         assert!(state.x_dc.iter().all(|value| *value == 0.0));
-        assert!(state.columns.iter().all(|value| *value == 0.0));
+        assert!(workspace.columns.iter().all(|value| *value == 0.0));
     }
 }
