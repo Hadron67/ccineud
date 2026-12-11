@@ -77,7 +77,7 @@
 | 3 | `common`: `registry/{element,tile,mod}.rs` | done |
 | 4 | `common`: `proto/*`（buffer、mod、c2s、element、s2c） | done |
 | 5 | `common`: `world/{terrain,geometry}.rs` | done |
-| 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | pending |
+| 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | done |
 | 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | pending |
 | 8 | `main`: `world.rs`（`WorldCircuit` 与 core 网表装配） | pending |
 | 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | pending |
@@ -484,3 +484,71 @@
     协议都按内容哈希/同源约束使用，暂未额外加尺寸上限（doc 未定义上限）。
   - `line_length_m` 的高程处理按 doc 取地面投影；若后续行为包加入锚点偏移或要求含高程，
     需要与文档一起改。
+
+### 阶段 6：common 世界结构编辑
+
+- **范围**：`ccineud-common/src/world/mod.rs` 中 31 处编辑/构造类 `todo!()`（`World::new`、
+  `derive_line_schematic`、地形入口 4 个、net 与 terminal 5 个、元素 8 个、线路与 waypoint 8 个、
+  分组 4 个，以及 `apply_preset`/`set_tiles`）；未改动任何既有签名、字段、枚举变体与 doc 注释。
+  新增文件内私有辅助（`check_terminal`、`check_waypoint_ref`、`check_waypoint_free`、
+  `element_schematic_pos`、`terminal_net`、`link_terminal`、`unlink_terminal`、`normalize_line`、
+  `set_waypoint_backref`、`rewrite_waypoint_backrefs`、`plan_internal_nets`、`find_root`、
+  `union_sets`）与 `#[cfg(all(test, feature = "content"))] mod edit_tests`。
+  `check_invariants`、`check_port`、`World`/`Element`/`Line`/`SharedDocumentPart` 的编解码以及既有
+  测试体的 `todo!()` 保持原样，留给阶段 7。
+- **决定**：
+  - `World::new` 建立空 net/element/line/line-group arena、`SimState::new()`、`Terrain::default()`
+    并接管 `pack`；`derive_line_schematic` 校验两端端点、不同元素与各 waypoint 后返回
+    `[from 元素 schematic.pos, waypoint 元素 schematic.pos…, to 元素 schematic.pos]`。
+  - `connect` 的合并策略：同网 → 幂等（`created = false`、`moved` 为空）；一端未接 → 扩展该网
+    （`moved` 只含该端）；两端都未接 → 新建网（`created = true`，`moved` 含两端，供 main 发
+    `Connect`）；两端不同网 → 槽位更小（更老）的网存活，被并入网的 terminals 按句柄序排序后
+    逐个 `unlink`/`link` 迁入并写回 `element.nets`，`removed` 记被删网，结果与参数顺序无关。
+    `moved` 一律按 `ElementPortRef` 排序，保证确定性。
+  - `add_element` 的节点规划：只在端口组内部做并查集（路径压缩 + 任意并），共享内部网自然把
+    多个端口组连成一个分量；分量按“最小内部网索引”升序编号（迭代索引升序、首次见到 root 时
+    分配即可），未被任何端口组暴露的内部网各成一个单点分量（私有节点）；`node_count` 为分量
+    总数，`internal_nets` 每个索引一槽，`nets`/`waypoints_lines` 按定义数量填 `None`，参数取
+    定义默认值，`display_name` 为空。
+  - 失败不改动世界：`add_line` 先完成 proto、端点（存在/端口范围/不同元素）、waypoint
+    （范围/空闲/不重复）、参数（数量与 `Type::accepts`）、示意图长度（≥2）的全部校验，再统一
+    插入并写回指；`apply_preset` 在本地 `Terrain` 上生成全部区域，全部成功后才替换
+    `data.terrain`；`set_tiles` 先整批校验（区域内 + 状态在瓦片表）再统一写入；
+    `add_terrain_region` 先逐 cell 校验状态再交给 `Terrain::add_region`。
+  - 终态与删除：`attach_terminal` 幂等（同网空操作），先摘旧网再 append；`detach_terminal` 只
+    摘终端并把 `nets[port]` 置 `None`，不删网，未连接返回 `TerminalNotConnected`；
+    `disconnect` 在网变空时删网；`remove_element` 先查线路引用（端口优先 `ElementInUse`，
+    waypoint 次之 `WaypointOccupied`），再摘掉所有终端并释放槽位，不删空网；`remove_line` 先清
+    `waypoints_lines` 回指再释放槽位。
+  - 线路规范化：`from_port <= to_port`；`add_line` 若入参逆序则同时反转 waypoint 列表；
+    `attach_line_start`/`attach_line_end` 校验新端点后替换，若失去规范序则交换端点、反转
+    waypoint 并重写全部回指。waypoint 插入由 `prev`/`next` 定位（`None` 表示头/尾），二者必须
+    属于该线路且同时给出时必须相邻，否则 `Invariant`；插入/删除后从该位置起重写后续索引。
+    waypoint 重复或已被占用报 `WaypointOccupied`。
+  - 参数与简单字段：`set_element_param_at`/`set_line_param_at` 用 `Type::accepts`（`F64` 位置
+    接受 `I32`/`U32`），返回旧值；索引越界 `ParamOutOfRange`、类型不符
+    `ParamTypeMismatch`。`move_element`/`set_*_schematic`/`set_*_name` 直接改字段，槽位不存在
+    `Vacant`；`set_line_schematic` 的路由长度在确认线路存在后检查。
+  - 地形入口：`apply_preset` 校验 `tile_size_m` 正且有限、区域坐标不越过 `i32` 可寻址范围、
+    `Fixed` 状态属于瓦片表（空瓦片表下的 `Procedural` 也拒绝，避免生成非法状态），按
+    `MapRegion` 顺序以 x-major 索引（`local_x * size.y + local_y`）用 `TileSource::state_at`
+    生成并 `add_region`；`remove_terrain_region` 缺 origin → `Terrain(NoTerrain)`。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅既有 warning，新代码无 warning）。
+  - `cargo test -p ccineud-common --features content`：30 通过、1 失败；唯一失败仍是已知的
+    `world::tests::a_new_world_is_paused_at_zero_and_owns_its_behavior_pack`（测试体 `todo!()`，
+    阶段 7）。新增 `world::edit_tests` 的 4 个用例：connect 新建/幂等/合并/断开；元素增删、
+    线路增删与 `ElementInUse` 拒绝；`preset.flat` → `set_tiles`（含整批原子拒绝）→
+    `add_terrain_region`/`remove_terrain_region`；自定义包上的 waypoint 插入/删除/端点替换反转
+    回指与端口组并查集节点合并。
+  - `cargo test -p ccineud-core` 全绿。
+  - 改动文件已按 `rustfmt --edition 2021` 格式化，`--check` 无差异。
+- **遗留**：
+  - `remove_element` 与 `detach_terminal` 一样只摘终端、不删除因此变空的网；main 需要按
+    `disconnect`/`remove_net` 的语义镜像 `DeleteNet`（阶段 8 接线时确认）。
+  - `check_port` 仍为 `todo!()`（阶段 7），本阶段新增的 `check_terminal` 与其逻辑重复；阶段 7
+    可让 `check_port` 委托 `check_terminal`，或删除后者。
+  - 未知 proto 与非法端点同时出现时的错误优先级 doc 未规定；`add_line`/`add_element` 取
+    proto 优先，其余方法按参数顺序。
+  - `apply_preset` 的 `i32` 区域坐标上限检查是新增保护（doc 未规定），用于避免生成不可寻址的
+    cell 坐标。

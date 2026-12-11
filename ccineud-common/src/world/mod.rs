@@ -63,6 +63,7 @@ use std::fmt;
 
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_util::palette::PalettedContainer;
 use ccineud_util::slab::Slab;
 use ccineud_util::str::Str;
 
@@ -70,7 +71,7 @@ use crate::expression::Value;
 use crate::math::{SchematicPlacement, Transform, Vec2};
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
-use crate::registry::tile::MapPreset;
+use crate::registry::tile::{MapPreset, TileSource};
 use crate::registry::{BehaviorPack, RegistryId};
 
 use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
@@ -430,8 +431,17 @@ impl World {
     /// A new document installs its terrain from the map preset with
     /// [`World::apply_preset`]; the simulation starts paused at time zero.
     pub fn new(pack: BehaviorPack) -> World {
-        let _ = pack;
-        todo!()
+        World {
+            pack,
+            data: WorldData {
+                terrain: Terrain::default(),
+                sim: SimState::new(),
+                nets: Slab::new(),
+                elements: Slab::new(),
+                lines: Slab::new(),
+                line_groups: Slab::new(),
+            },
+        }
     }
 
     /// The immutable behavior pack this world was created against.
@@ -469,8 +479,19 @@ impl World {
         to: ElementPortRef,
         waypoints: &[WaypointPortRef],
     ) -> Result<Vec<Vec2<f32>>, WorldError> {
-        let _ = (self, from, to, waypoints);
-        todo!("derive the line route from element schematic placements")
+        self.check_terminal(from)?;
+        self.check_terminal(to)?;
+        if from.element == to.element {
+            return Err(WorldError::LineEndpointsSameElement);
+        }
+        let mut route = Vec::with_capacity(waypoints.len() + 2);
+        route.push(self.element_schematic_pos(from.element)?);
+        for waypoint in waypoints {
+            self.check_waypoint_ref(*waypoint)?;
+            route.push(self.element_schematic_pos(waypoint.element)?);
+        }
+        route.push(self.element_schematic_pos(to.element)?);
+        Ok(route)
     }
 
     /// Replaces the terrain with the finite regions generated from a map preset.
@@ -483,8 +504,50 @@ impl World {
     /// preset only replaces terrain; the simulation run state is whatever
     /// [`World::new`] installed.
     pub fn apply_preset(&mut self, preset: &MapPreset) -> Result<(), TerrainError> {
-        let _ = preset;
-        todo!("generate the preset's finite regions into self.terrain")
+        if !(preset.tile_size_m.is_finite() && preset.tile_size_m > 0.0) {
+            return Err(TerrainError::Invariant(
+                "preset tile size must be positive and finite",
+            ));
+        }
+        let mut terrain = Terrain::new(preset.tile_size_m);
+        for region in &preset.regions {
+            let cells = u64::from(region.size.x) * u64::from(region.size.y);
+            let len = u32::try_from(cells)
+                .map_err(|_| TerrainError::Invariant("preset region is too large"))?;
+            if region.size.x != 0 && region.size.y != 0 {
+                let max_x = i64::from(region.origin.x) + i64::from(region.size.x);
+                let max_y = i64::from(region.origin.y) + i64::from(region.size.y);
+                let limit = i64::from(i32::MAX) + 1;
+                if max_x > limit || max_y > limit {
+                    return Err(TerrainError::Invariant(
+                        "preset region exceeds the map coordinate range",
+                    ));
+                }
+            }
+            if let TileSource::Fixed(state) = region.source {
+                if !self.pack.tiles.contains_state(state) {
+                    return Err(TerrainError::UnknownTile);
+                }
+            } else if len != 0 && self.pack.tiles.state_count() == 0 {
+                return Err(TerrainError::UnknownTile);
+            }
+            let tiles = PalettedContainer::from_fn(len, |index| {
+                let local_x = index / region.size.y;
+                let local_y = index % region.size.y;
+                let pos = Vec2::new(
+                    (i64::from(region.origin.x) + i64::from(local_x)) as i32,
+                    (i64::from(region.origin.y) + i64::from(local_y)) as i32,
+                );
+                region.source.state_at(&self.pack.tiles, pos)
+            });
+            terrain.add_region(TerrainRegion {
+                origin: region.origin,
+                size: region.size,
+                tiles,
+            })?;
+        }
+        self.data.terrain = terrain;
+        Ok(())
     }
 
     /// Overwrites tiles inside existing terrain regions.
@@ -493,22 +556,44 @@ impl World {
     /// must fall inside a region. The whole batch is validated before any cell
     /// is written; a rejected batch leaves the terrain unchanged.
     pub fn set_tiles(&mut self, edits: &[TileEdit]) -> Result<(), WorldError> {
-        let _ = edits;
-        todo!("validate the tile edits and apply them to the terrain")
+        for edit in edits {
+            if self.data.terrain.region_at(edit.pos).is_none() {
+                return Err(WorldError::Terrain(TerrainError::NoTerrain));
+            }
+            if !self.pack.tiles.contains_state(edit.state) {
+                return Err(WorldError::Terrain(TerrainError::UnknownTile));
+            }
+        }
+        for edit in edits {
+            self.data
+                .terrain
+                .set_state(edit.pos, edit.state)
+                .map_err(WorldError::Terrain)?;
+        }
+        Ok(())
     }
 
     /// Adds one finite terrain region, validating its tile states.
     ///
     /// The region is keyed by its origin and must not overlap an existing one.
     pub fn add_terrain_region(&mut self, region: TerrainRegion) -> Result<(), WorldError> {
-        let _ = region;
-        todo!("validate the region's states and insert it into the terrain")
+        for index in 0..region.tiles.len() {
+            if !self.pack.tiles.contains_state(region.tiles.get(index)) {
+                return Err(WorldError::Terrain(TerrainError::UnknownTile));
+            }
+        }
+        self.data
+            .terrain
+            .add_region(region)
+            .map_err(WorldError::Terrain)
     }
 
     /// Removes one terrain region by origin.
     pub fn remove_terrain_region(&mut self, origin: TilePos) -> Result<TerrainRegion, WorldError> {
-        let _ = origin;
-        todo!("remove the region or report that no terrain exists at its origin")
+        self.data
+            .terrain
+            .remove_region(origin)
+            .ok_or(WorldError::Terrain(TerrainError::NoTerrain))
     }
 
     /// Adds an empty net.
@@ -516,14 +601,16 @@ impl World {
     /// Used by the protocol's `NewNet` update; an empty net is legal between
     /// edits and is removed explicitly.
     pub fn add_net(&mut self) -> Id<Net> {
-        let _ = self;
-        todo!("insert an empty net")
+        Id::new(self.data.nets.insert(Net::default()))
     }
 
     /// Removes a net that has no terminals.
     pub fn remove_net(&mut self, net: Id<Net>) -> Result<Net, WorldError> {
-        let _ = (self, net);
-        todo!("remove an empty net")
+        let instance = self.data.nets.get(net.index()).ok_or(WorldError::Vacant)?;
+        if !instance.terminals.is_empty() {
+            return Err(WorldError::NetNotEmpty);
+        }
+        self.data.nets.remove(net.index()).ok_or(WorldError::Vacant)
     }
 
     /// Moves a terminal to an existing net without applying merge policy.
@@ -537,16 +624,28 @@ impl World {
         terminal: ElementPortRef,
         net: Id<Net>,
     ) -> Result<(), WorldError> {
-        let _ = (self, terminal, net);
-        todo!("attach the terminal to the given net")
+        self.check_terminal(terminal)?;
+        if !self.data.nets.contains(net.index()) {
+            return Err(WorldError::Vacant);
+        }
+        if self.terminal_net(terminal) == Some(net) {
+            return Ok(());
+        }
+        self.unlink_terminal(terminal);
+        self.link_terminal(terminal, net);
+        Ok(())
     }
 
     /// Detaches a terminal from its net without removing the emptied net.
     ///
     /// This is the primitive behind the protocol's `Disconnect` update.
     pub fn detach_terminal(&mut self, terminal: ElementPortRef) -> Result<(), WorldError> {
-        let _ = (self, terminal);
-        todo!("detach the terminal from its net")
+        self.check_terminal(terminal)?;
+        if self.terminal_net(terminal).is_none() {
+            return Err(WorldError::TerminalNotConnected);
+        }
+        self.unlink_terminal(terminal);
+        Ok(())
     }
 
     /// Moves an element or changes its placement.
@@ -555,14 +654,24 @@ impl World {
         element: Id<Element>,
         transform: Transform,
     ) -> Result<(), WorldError> {
-        let _ = (self, element, transform);
-        todo!("replace the element transform")
+        let instance = self
+            .data
+            .elements
+            .get_mut(element.index())
+            .ok_or(WorldError::Vacant)?;
+        instance.transform = transform;
+        Ok(())
     }
 
     /// Sets the displayed name of an element; empty means untitled.
     pub fn set_element_name(&mut self, element: Id<Element>, name: Str) -> Result<(), WorldError> {
-        let _ = (self, element, name);
-        todo!("replace the element display name")
+        let instance = self
+            .data
+            .elements
+            .get_mut(element.index())
+            .ok_or(WorldError::Vacant)?;
+        instance.display_name = name.as_str().into();
+        Ok(())
     }
 
     /// Sets one element parameter by definition index; returns the previous
@@ -574,8 +683,27 @@ impl World {
         index: u32,
         value: Value,
     ) -> Result<Option<Value>, WorldError> {
-        let _ = (self, element, index, value);
-        todo!("set the parameter at the definition index")
+        let instance = self
+            .data
+            .elements
+            .get_mut(element.index())
+            .ok_or(WorldError::Vacant)?;
+        let definition = self
+            .pack
+            .element_def
+            .get(instance.proto)
+            .ok_or(WorldError::UnknownProto)?;
+        let param = definition
+            .params
+            .get(index as usize)
+            .ok_or(WorldError::ParamOutOfRange)?;
+        if !param.typ.accepts(&value) {
+            return Err(WorldError::ParamTypeMismatch);
+        }
+        Ok(instance
+            .params
+            .get_mut(index as usize)
+            .map(|slot| core::mem::replace(slot, value)))
     }
 
     /// Sets one line parameter by definition index; returns the previous value.
@@ -586,8 +714,27 @@ impl World {
         index: u32,
         value: Value,
     ) -> Result<Option<Value>, WorldError> {
-        let _ = (self, line, index, value);
-        todo!("set the line parameter at the definition index")
+        let instance = self
+            .data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?;
+        let definition = self
+            .pack
+            .line_def
+            .get(instance.proto)
+            .ok_or(WorldError::UnknownProto)?;
+        let param = definition
+            .params
+            .get(index as usize)
+            .ok_or(WorldError::ParamOutOfRange)?;
+        if !param.typ.accepts(&value) {
+            return Err(WorldError::ParamTypeMismatch);
+        }
+        Ok(instance
+            .params
+            .get_mut(index as usize)
+            .map(|slot| core::mem::replace(slot, value)))
     }
 
     /// Attaches the first line endpoint to an element port.
@@ -601,8 +748,24 @@ impl World {
         line: Id<Line>,
         terminal: ElementPortRef,
     ) -> Result<(), WorldError> {
-        let _ = (self, line, terminal);
-        todo!("replace the first line endpoint")
+        let other = self
+            .data
+            .lines
+            .get(line.index())
+            .ok_or(WorldError::Vacant)?
+            .to_port;
+        self.check_terminal(terminal)?;
+        if terminal.element == other.element {
+            return Err(WorldError::LineEndpointsSameElement);
+        }
+        let instance = self
+            .data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?;
+        instance.from_port = terminal;
+        self.normalize_line(line);
+        Ok(())
     }
 
     /// Attaches the second line endpoint to an element port.
@@ -614,8 +777,24 @@ impl World {
         line: Id<Line>,
         terminal: ElementPortRef,
     ) -> Result<(), WorldError> {
-        let _ = (self, line, terminal);
-        todo!("replace the second line endpoint")
+        let other = self
+            .data
+            .lines
+            .get(line.index())
+            .ok_or(WorldError::Vacant)?
+            .from_port;
+        self.check_terminal(terminal)?;
+        if terminal.element == other.element {
+            return Err(WorldError::LineEndpointsSameElement);
+        }
+        let instance = self
+            .data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?;
+        instance.to_port = terminal;
+        self.normalize_line(line);
+        Ok(())
     }
 
     /// Mounts a line waypoint between two existing waypoints.
@@ -626,8 +805,50 @@ impl World {
         prev: Option<WaypointPortRef>,
         next: Option<WaypointPortRef>,
     ) -> Result<(), WorldError> {
-        let _ = (self, line, waypoint, prev, next);
-        todo!("insert a waypoint into the line route")
+        let instance = self
+            .data
+            .lines
+            .get(line.index())
+            .ok_or(WorldError::Vacant)?;
+        self.check_waypoint_free(waypoint)?;
+        let locate = |target: WaypointPortRef| {
+            instance
+                .waypoints
+                .iter()
+                .position(|waypoint| *waypoint == target)
+        };
+        let index = match (prev, next) {
+            (None, None) => 0,
+            (Some(prev), None) => {
+                locate(prev).ok_or(WorldError::Invariant(
+                    "previous waypoint is not on the line",
+                ))? + 1
+            }
+            (None, Some(next)) => {
+                locate(next).ok_or(WorldError::Invariant("next waypoint is not on the line"))?
+            }
+            (Some(prev), Some(next)) => {
+                let prev_index = locate(prev).ok_or(WorldError::Invariant(
+                    "previous waypoint is not on the line",
+                ))?;
+                let next_index = locate(next)
+                    .ok_or(WorldError::Invariant("next waypoint is not on the line"))?;
+                if next_index != prev_index + 1 {
+                    return Err(WorldError::Invariant(
+                        "previous and next waypoints are not adjacent",
+                    ));
+                }
+                next_index
+            }
+        };
+        self.data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?
+            .waypoints
+            .insert(index, waypoint);
+        self.rewrite_waypoint_backrefs(line, index);
+        Ok(())
     }
 
     /// Removes a waypoint from a line route.
@@ -636,8 +857,31 @@ impl World {
         line: Id<Line>,
         waypoint: WaypointPortRef,
     ) -> Result<(), WorldError> {
-        let _ = (self, line, waypoint);
-        todo!("remove a waypoint from the line route")
+        let index = self
+            .data
+            .lines
+            .get(line.index())
+            .ok_or(WorldError::Vacant)?
+            .waypoints
+            .iter()
+            .position(|candidate| *candidate == waypoint)
+            .ok_or(WorldError::Invariant("waypoint is not on the line"))?;
+        let removed = self
+            .data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?
+            .waypoints
+            .remove(index);
+        if let Some(instance) = self.data.elements.get_mut(removed.element.index()) {
+            if let Some(slot) = instance.waypoints_lines.get_mut(removed.waypoint as usize) {
+                if matches!(*slot, Some(reference) if reference.line == line) {
+                    *slot = None;
+                }
+            }
+        }
+        self.rewrite_waypoint_backrefs(line, index);
+        Ok(())
     }
 
     /// Adds an element with the definition's default parameters, no connections,
@@ -655,11 +899,29 @@ impl World {
         transform: Transform,
         schematic: SchematicPlacement,
     ) -> Result<Id<Element>, WorldError> {
-        let _ = self;
-        let _ = proto;
-        let _ = transform;
-        let _ = schematic;
-        todo!()
+        let definition = self
+            .pack
+            .element_def
+            .get(proto)
+            .ok_or(WorldError::UnknownProto)?;
+        let params: Vec<Value> = definition
+            .params
+            .iter()
+            .map(|param| param.default.clone())
+            .collect();
+        let (internal_nets, node_count) = plan_internal_nets(definition);
+        let instance = Element {
+            proto,
+            display_name: Box::default(),
+            params,
+            internal_nets,
+            node_count,
+            nets: vec![None; definition.ports.len()],
+            waypoints_lines: vec![None; definition.waypoint_count as usize],
+            transform,
+            schematic,
+        };
+        Ok(Id::new(self.data.elements.insert(instance)))
     }
 
     /// Removes an element and detaches its terminals from every net.
@@ -670,9 +932,51 @@ impl World {
     /// ([`WorldError::ElementInUse`] / [`WorldError::WaypointOccupied`]); the
     /// editor removes those lines first.
     pub fn remove_element(&mut self, element: Id<Element>) -> Result<Element, WorldError> {
-        let _ = self;
-        let _ = element;
-        todo!()
+        if !self.data.elements.contains(element.index()) {
+            return Err(WorldError::Vacant);
+        }
+        let mut has_endpoint = false;
+        let mut has_waypoint = false;
+        for (_, line) in self.data.lines.iter() {
+            if line.from_port.element == element || line.to_port.element == element {
+                has_endpoint = true;
+                break;
+            }
+            if line
+                .waypoints
+                .iter()
+                .any(|waypoint| waypoint.element == element)
+            {
+                has_waypoint = true;
+            }
+        }
+        if has_endpoint {
+            return Err(WorldError::ElementInUse);
+        }
+        if has_waypoint {
+            return Err(WorldError::WaypointOccupied);
+        }
+        let nets: Vec<Option<Id<Net>>> = self
+            .data
+            .elements
+            .get(element.index())
+            .ok_or(WorldError::Vacant)?
+            .nets
+            .clone();
+        for (port, net) in nets.iter().enumerate() {
+            let Some(net) = net else {
+                continue;
+            };
+            if let Some(instance) = self.data.nets.get_mut(net.index()) {
+                instance.terminals.retain(|terminal| {
+                    !(terminal.element == element && terminal.port.index() as usize == port)
+                });
+            }
+        }
+        self.data
+            .elements
+            .remove(element.index())
+            .ok_or(WorldError::Vacant)
     }
 
     /// Adds a line between two element ports, through the given element
@@ -694,20 +998,86 @@ impl World {
         params: Vec<Value>,
         schematic: Vec<Vec2<f32>>,
     ) -> Result<Id<Line>, WorldError> {
-        let _ = self;
-        let _ = proto;
-        let _ = from;
-        let _ = to;
-        let _ = waypoints;
-        let _ = params;
-        let _ = schematic;
-        todo!()
+        let definition = self
+            .pack
+            .line_def
+            .get(proto)
+            .ok_or(WorldError::UnknownProto)?;
+        self.check_terminal(from)?;
+        self.check_terminal(to)?;
+        if from.element == to.element {
+            return Err(WorldError::LineEndpointsSameElement);
+        }
+        let mut seen: Vec<WaypointPortRef> = Vec::with_capacity(waypoints.len());
+        for waypoint in &waypoints {
+            self.check_waypoint_free(*waypoint)?;
+            if seen.contains(waypoint) {
+                return Err(WorldError::WaypointOccupied);
+            }
+            seen.push(*waypoint);
+        }
+        let params = if params.is_empty() {
+            definition
+                .params
+                .iter()
+                .map(|param| param.default.clone())
+                .collect()
+        } else {
+            if params.len() != definition.params.len() {
+                return Err(WorldError::ParamOutOfRange);
+            }
+            for (param, value) in definition.params.iter().zip(params.iter()) {
+                if !param.typ.accepts(value) {
+                    return Err(WorldError::ParamTypeMismatch);
+                }
+            }
+            params
+        };
+        if schematic.len() < 2 {
+            return Err(WorldError::LineSchematicTooShort);
+        }
+        let (from_port, to_port, waypoints) = if from <= to {
+            (from, to, waypoints)
+        } else {
+            (to, from, waypoints.into_iter().rev().collect())
+        };
+        let instance = Line {
+            proto,
+            display_name: Box::default(),
+            from_port,
+            to_port,
+            waypoints,
+            params,
+            schematic,
+            group: None,
+        };
+        let line = Id::new(self.data.lines.insert(instance));
+        self.rewrite_waypoint_backrefs(line, 0);
+        Ok(line)
     }
 
     /// Removes a line and frees the element waypoints it occupied.
     pub fn remove_line(&mut self, line: Id<Line>) -> Result<Line, WorldError> {
-        let _ = line;
-        todo!()
+        let waypoints = self
+            .data
+            .lines
+            .get(line.index())
+            .ok_or(WorldError::Vacant)?
+            .waypoints
+            .clone();
+        for waypoint in &waypoints {
+            if let Some(instance) = self.data.elements.get_mut(waypoint.element.index()) {
+                if let Some(slot) = instance.waypoints_lines.get_mut(waypoint.waypoint as usize) {
+                    if matches!(*slot, Some(reference) if reference.line == line) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        self.data
+            .lines
+            .remove(line.index())
+            .ok_or(WorldError::Vacant)
     }
 
     /// Ties two terminals together by merging their nets.
@@ -722,15 +1092,98 @@ impl World {
         a: ElementPortRef,
         b: ElementPortRef,
     ) -> Result<ConnectChange, WorldError> {
-        let _ = (a, b);
-        todo!("merge the terminals' nets and update both element slots")
+        self.check_terminal(a)?;
+        self.check_terminal(b)?;
+        match (self.terminal_net(a), self.terminal_net(b)) {
+            (Some(net), Some(other)) if net == other => Ok(ConnectChange {
+                net,
+                created: false,
+                removed: None,
+                moved: Vec::new(),
+            }),
+            (Some(net), Some(other)) => {
+                let (survivor, absorbed) = if net.index() <= other.index() {
+                    (net, other)
+                } else {
+                    (other, net)
+                };
+                let mut moved = self
+                    .data
+                    .nets
+                    .get(absorbed.index())
+                    .map(|instance| instance.terminals.clone())
+                    .unwrap_or_default();
+                moved.sort();
+                for terminal in &moved {
+                    self.unlink_terminal(*terminal);
+                }
+                for terminal in &moved {
+                    self.link_terminal(*terminal, survivor);
+                }
+                self.data.nets.remove(absorbed.index());
+                Ok(ConnectChange {
+                    net: survivor,
+                    created: false,
+                    removed: Some(absorbed),
+                    moved,
+                })
+            }
+            (Some(net), None) => {
+                self.link_terminal(b, net);
+                Ok(ConnectChange {
+                    net,
+                    created: false,
+                    removed: None,
+                    moved: vec![b],
+                })
+            }
+            (None, Some(net)) => {
+                self.link_terminal(a, net);
+                Ok(ConnectChange {
+                    net,
+                    created: false,
+                    removed: None,
+                    moved: vec![a],
+                })
+            }
+            (None, None) => {
+                let net = self.add_net();
+                self.link_terminal(a, net);
+                if a != b {
+                    self.link_terminal(b, net);
+                }
+                let mut moved = vec![a];
+                if a != b {
+                    moved.push(b);
+                }
+                moved.sort();
+                Ok(ConnectChange {
+                    net,
+                    created: true,
+                    removed: None,
+                    moved,
+                })
+            }
+        }
     }
 
     /// Detaches a terminal from its net. A net that becomes empty is removed.
     pub fn disconnect(&mut self, terminal: ElementPortRef) -> Result<DisconnectChange, WorldError> {
-        let _ = self;
-        let _ = terminal;
-        todo!()
+        self.check_terminal(terminal)?;
+        let net = self
+            .terminal_net(terminal)
+            .ok_or(WorldError::TerminalNotConnected)?;
+        self.unlink_terminal(terminal);
+        let removed = self
+            .data
+            .nets
+            .get(net.index())
+            .map(|instance| instance.terminals.is_empty())
+            .unwrap_or(true);
+        if removed {
+            self.data.nets.remove(net.index());
+        }
+        Ok(DisconnectChange { net, removed })
     }
 
     /// Replaces the single-line placement of one element.
@@ -739,8 +1192,13 @@ impl World {
         element: Id<Element>,
         placement: SchematicPlacement,
     ) -> Result<(), WorldError> {
-        let _ = (self, element, placement);
-        todo!("replace the element's schematic placement")
+        let instance = self
+            .data
+            .elements
+            .get_mut(element.index())
+            .ok_or(WorldError::Vacant)?;
+        instance.schematic = placement;
+        Ok(())
     }
 
     /// Replaces the complete single-line route of one line.
@@ -754,26 +1212,48 @@ impl World {
         line: Id<Line>,
         route: Vec<Vec2<f32>>,
     ) -> Result<(), WorldError> {
-        let _ = (self, line, route);
-        todo!("replace the line's schematic route")
+        let instance = self
+            .data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?;
+        if route.len() < 2 {
+            return Err(WorldError::LineSchematicTooShort);
+        }
+        instance.schematic = route;
+        Ok(())
     }
 
     /// Sets the displayed name of a line; empty means untitled.
     pub fn set_line_name(&mut self, line: Id<Line>, name: Str) -> Result<(), WorldError> {
-        let _ = (self, line, name);
-        todo!("replace the line display name")
+        let instance = self
+            .data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?;
+        instance.display_name = name.as_str().into();
+        Ok(())
     }
 
     /// Adds an empty manual line group.
     pub fn add_line_group(&mut self) -> Id<LineGroup> {
-        let _ = self;
-        todo!("insert an empty line group")
+        Id::new(self.data.line_groups.insert(LineGroup::default()))
     }
 
     /// Removes a line group and clears the member lines' group slots.
     pub fn remove_line_group(&mut self, group: Id<LineGroup>) -> Result<LineGroup, WorldError> {
-        let _ = (self, group);
-        todo!("remove the line group and clear its members")
+        if !self.data.line_groups.contains(group.index()) {
+            return Err(WorldError::Vacant);
+        }
+        for (_, line) in self.data.lines.iter_mut() {
+            if line.group == Some(group) {
+                line.group = None;
+            }
+        }
+        self.data
+            .line_groups
+            .remove(group.index())
+            .ok_or(WorldError::Vacant)
     }
 
     /// Puts a line in a group, or clears its group when `group` is `None`.
@@ -782,8 +1262,20 @@ impl World {
         line: Id<Line>,
         group: Option<Id<LineGroup>>,
     ) -> Result<(), WorldError> {
-        let _ = (self, line, group);
-        todo!("set the line's manual group")
+        if !self.data.lines.contains(line.index()) {
+            return Err(WorldError::Vacant);
+        }
+        if let Some(group) = group {
+            if !self.data.line_groups.contains(group.index()) {
+                return Err(WorldError::Vacant);
+            }
+        }
+        self.data
+            .lines
+            .get_mut(line.index())
+            .ok_or(WorldError::Vacant)?
+            .group = group;
+        Ok(())
     }
 
     /// Sets the displayed name of a line group; empty means untitled.
@@ -792,8 +1284,156 @@ impl World {
         group: Id<LineGroup>,
         name: Str,
     ) -> Result<(), WorldError> {
-        let _ = (self, group, name);
-        todo!("replace the line group display name")
+        let instance = self
+            .data
+            .line_groups
+            .get_mut(group.index())
+            .ok_or(WorldError::Vacant)?;
+        instance.display_name = name.as_str().into();
+        Ok(())
+    }
+
+    /// Checks that an endpoint addresses an existing element and a declared
+    /// external port.
+    fn check_terminal(&self, terminal: ElementPortRef) -> Result<(), WorldError> {
+        let instance = self
+            .data
+            .elements
+            .get(terminal.element.index())
+            .ok_or(WorldError::Vacant)?;
+        let definition = self
+            .pack
+            .element_def
+            .get(instance.proto)
+            .ok_or(WorldError::UnknownProto)?;
+        if usize::from(terminal.port.index()) >= definition.ports.len() {
+            return Err(WorldError::PortOutOfRange);
+        }
+        Ok(())
+    }
+
+    /// Checks that a waypoint reference addresses a declared waypoint slot.
+    fn check_waypoint_ref(&self, waypoint: WaypointPortRef) -> Result<(), WorldError> {
+        let instance = self
+            .data
+            .elements
+            .get(waypoint.element.index())
+            .ok_or(WorldError::Vacant)?;
+        let definition = self
+            .pack
+            .element_def
+            .get(instance.proto)
+            .ok_or(WorldError::UnknownProto)?;
+        if waypoint.waypoint >= definition.waypoint_count {
+            return Err(WorldError::WaypointOutOfRange);
+        }
+        Ok(())
+    }
+
+    /// Checks that a waypoint reference is in range and free.
+    fn check_waypoint_free(&self, waypoint: WaypointPortRef) -> Result<(), WorldError> {
+        self.check_waypoint_ref(waypoint)?;
+        let instance = self
+            .data
+            .elements
+            .get(waypoint.element.index())
+            .ok_or(WorldError::Vacant)?;
+        match instance.waypoints_lines.get(waypoint.waypoint as usize) {
+            Some(None) => Ok(()),
+            Some(Some(_)) => Err(WorldError::WaypointOccupied),
+            None => Err(WorldError::Invariant("element waypoint slot is missing")),
+        }
+    }
+
+    /// Single-line position of one placed element.
+    fn element_schematic_pos(&self, element: Id<Element>) -> Result<Vec2<f32>, WorldError> {
+        self.data
+            .elements
+            .get(element.index())
+            .map(|instance| instance.schematic.pos)
+            .ok_or(WorldError::Vacant)
+    }
+
+    /// Net a terminal is currently attached to, if any.
+    fn terminal_net(&self, terminal: ElementPortRef) -> Option<Id<Net>> {
+        self.data
+            .elements
+            .get(terminal.element.index())
+            .and_then(|instance| instance.nets.get(terminal.port.index() as usize))
+            .copied()
+            .flatten()
+    }
+
+    /// Attaches a validated terminal to an existing net.
+    fn link_terminal(&mut self, terminal: ElementPortRef, net: Id<Net>) {
+        if let Some(instance) = self.data.nets.get_mut(net.index()) {
+            instance.terminals.push(terminal);
+        }
+        if let Some(instance) = self.data.elements.get_mut(terminal.element.index()) {
+            if let Some(slot) = instance.nets.get_mut(terminal.port.index() as usize) {
+                *slot = Some(net);
+            }
+        }
+    }
+
+    /// Removes a terminal from whatever net currently lists it, keeping the net.
+    fn unlink_terminal(&mut self, terminal: ElementPortRef) {
+        if let Some(net) = self.terminal_net(terminal) {
+            if let Some(instance) = self.data.nets.get_mut(net.index()) {
+                instance
+                    .terminals
+                    .retain(|candidate| *candidate != terminal);
+            }
+        }
+        if let Some(instance) = self.data.elements.get_mut(terminal.element.index()) {
+            if let Some(slot) = instance.nets.get_mut(terminal.port.index() as usize) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Restores the canonical `from_port <= to_port` line form.
+    fn normalize_line(&mut self, line: Id<Line>) {
+        let needs_swap = match self.data.lines.get(line.index()) {
+            Some(instance) => instance.from_port > instance.to_port,
+            None => return,
+        };
+        if !needs_swap {
+            return;
+        }
+        let Some(instance) = self.data.lines.get_mut(line.index()) else {
+            return;
+        };
+        core::mem::swap(&mut instance.from_port, &mut instance.to_port);
+        instance.waypoints.reverse();
+        self.rewrite_waypoint_backrefs(line, 0);
+    }
+
+    /// Points one element waypoint slot at the given line position.
+    fn set_waypoint_backref(&mut self, waypoint: WaypointPortRef, line: Id<Line>, index: u32) {
+        if let Some(instance) = self.data.elements.get_mut(waypoint.element.index()) {
+            if let Some(slot) = instance.waypoints_lines.get_mut(waypoint.waypoint as usize) {
+                *slot = Some(WaypointNodeRef {
+                    line,
+                    waypoint: index,
+                });
+            }
+        }
+    }
+
+    /// Rewrites the element backreferences of every line waypoint at or after
+    /// `from`, after an insertion, a deletion or a reversal.
+    fn rewrite_waypoint_backrefs(&mut self, line: Id<Line>, from: usize) {
+        let waypoints = self
+            .data
+            .lines
+            .get(line.index())
+            .and_then(|instance| instance.waypoints.get(from..))
+            .map(|slice| slice.to_vec())
+            .unwrap_or_default();
+        for (offset, waypoint) in waypoints.iter().enumerate() {
+            self.set_waypoint_backref(*waypoint, line, (from + offset) as u32);
+        }
     }
 
     /// Checks the object, terrain and simulation-state invariants; used by
@@ -820,6 +1460,82 @@ impl World {
     fn check_port(&self, terminal: ElementPortRef) -> Result<(), WorldError> {
         let _ = terminal;
         todo!("check_port")
+    }
+}
+
+/// Plans the instance node structure of one element definition.
+///
+/// Internal networks are merged through the definition's port groups with a
+/// union-find: networks of one group share a node, and a network exposed by
+/// several groups makes those groups share theirs. Every component is numbered
+/// by its smallest internal network index, so private networks (exposed by no
+/// group) keep one node each. Returns one slot per internal network and the
+/// total node count.
+fn plan_internal_nets(definition: &ElementDef) -> (Vec<ElementInternalNet>, u32) {
+    let count = definition.internal_net_count() as usize;
+    let mut parent: Vec<usize> = (0..count).collect();
+    for port in &definition.ports {
+        let nets = port.sorted_nets();
+        let Some(first) = nets
+            .iter()
+            .map(|net| net.index() as usize)
+            .find(|index| *index < count)
+        else {
+            continue;
+        };
+        for net in &nets {
+            let index = net.index() as usize;
+            if index < count {
+                union_sets(&mut parent, first, index);
+            }
+        }
+    }
+
+    let mut roots = Vec::with_capacity(count);
+    for index in 0..count {
+        roots.push(find_root(&mut parent, index));
+    }
+    let mut node_of_root: Vec<Option<u16>> = vec![None; count];
+    let mut nodes = Vec::with_capacity(count);
+    let mut node_count = 0u32;
+    for (index, root) in roots.iter().enumerate() {
+        let node = match node_of_root[*root] {
+            Some(node) => node,
+            None => {
+                let node = node_count as u16;
+                node_of_root[*root] = Some(node);
+                node_count += 1;
+                node
+            }
+        };
+        nodes.push(ElementInternalNet {
+            net: InternalNet::new(index as u16),
+            node: ElementNodeId::new(node),
+        });
+    }
+    (nodes, node_count)
+}
+
+/// Finds the representative of a union-find set, compressing the path.
+fn find_root(parent: &mut [usize], mut index: usize) -> usize {
+    let mut root = index;
+    while parent[root] != root {
+        root = parent[root];
+    }
+    while parent[index] != root {
+        let next = parent[index];
+        parent[index] = root;
+        index = next;
+    }
+    root
+}
+
+/// Joins two union-find sets.
+fn union_sets(parent: &mut [usize], left: usize, right: usize) {
+    let left_root = find_root(parent, left);
+    let right_root = find_root(parent, right);
+    if left_root != right_root {
+        parent[right_root] = left_root;
     }
 }
 
@@ -1265,5 +1981,386 @@ impl Decode for SharedDocumentPart {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         let _ = source;
         todo!("read the shared document part in declaration order")
+    }
+}
+
+#[cfg(all(test, feature = "content"))]
+mod edit_tests {
+    use std::collections::HashSet;
+
+    use ccineud_util::palette::PalettedContainer;
+
+    use super::{ElementPortRef, Transform, WaypointNodeRef, WaypointPortRef, World, WorldError};
+    use crate::content::{BuiltinContent, ContentSource};
+    use crate::expression::{Function, FunctionType, Inst, Type};
+    use crate::math::{SchematicPlacement, Vec2};
+    use crate::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+    use crate::registry::line::{Characteristics, LineDef};
+    use crate::registry::tag::TagSet;
+    use crate::registry::tile::{TileRegistry, TileStateId};
+    use crate::registry::{
+        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryKey, SCHEMA_VERSION,
+    };
+    use crate::world::terrain::{TerrainError, TerrainRegion, TileEdit, TilePos};
+
+    fn builtin_world() -> (World, RegistryKeyProxies) {
+        let pack = BuiltinContent::new().build().unwrap();
+        let proxies = RegistryKeyProxies {
+            bus: pack.element_def.find("element.bus").unwrap(),
+            load: pack.element_def.find("element.load").unwrap(),
+            overhead: pack.line_def.find("line.overhead").unwrap(),
+        };
+        (World::new(pack), proxies)
+    }
+
+    struct RegistryKeyProxies {
+        bus: crate::registry::RegistryId<ElementDef>,
+        load: crate::registry::RegistryId<ElementDef>,
+        overhead: crate::registry::RegistryId<LineDef>,
+    }
+
+    fn terminal(element: super::Id<super::Element>, port: u16) -> ElementPortRef {
+        ElementPortRef {
+            element,
+            port: ElementPort::new(port),
+        }
+    }
+
+    #[test]
+    fn connect_is_idempotent_and_merges_into_the_older_net() {
+        let (mut world, proxies) = builtin_world();
+        let identity = Transform::IDENTITY;
+        let placement = SchematicPlacement::IDENTITY;
+        let a = world.add_element(proxies.bus, identity, placement).unwrap();
+        let b = world.add_element(proxies.bus, identity, placement).unwrap();
+        let c = world.add_element(proxies.bus, identity, placement).unwrap();
+        let d = world.add_element(proxies.bus, identity, placement).unwrap();
+        let (ta, tb, tc, td) = (
+            terminal(a, 0),
+            terminal(b, 0),
+            terminal(c, 0),
+            terminal(d, 0),
+        );
+
+        let first = world.connect(ta, tb).unwrap();
+        assert!(first.created);
+        assert_eq!(first.removed, None);
+        assert_eq!(first.moved, vec![ta, tb]);
+        let second = world.connect(tb, ta).unwrap();
+        assert!(!second.created);
+        assert_eq!(second.net, first.net);
+        assert_eq!(second.removed, None);
+        assert!(second.moved.is_empty());
+
+        let second_net = world.connect(tc, td).unwrap();
+        assert!(second_net.created);
+        let merged = world.connect(tb, tc).unwrap();
+        assert_eq!(merged.net, first.net);
+        assert_eq!(merged.removed, Some(second_net.net));
+        assert_eq!(merged.moved, vec![tc, td]);
+        assert!(!world.data.nets.contains(second_net.net.index()));
+        assert_eq!(
+            world
+                .data
+                .nets
+                .get(first.net.index())
+                .unwrap()
+                .terminals
+                .len(),
+            4
+        );
+
+        let disconnected = world.disconnect(td).unwrap();
+        assert_eq!(disconnected.net, first.net);
+        assert!(!disconnected.removed);
+        assert_eq!(world.disconnect(td), Err(WorldError::TerminalNotConnected));
+        for port in [ta, tb, tc] {
+            world.disconnect(port).unwrap();
+        }
+        assert!(!world.data.nets.contains(first.net.index()));
+    }
+
+    #[test]
+    fn a_line_is_added_and_removed_with_its_element_backreferences() {
+        let (mut world, proxies) = builtin_world();
+        let identity = Transform::IDENTITY;
+        let placement = SchematicPlacement::IDENTITY;
+        let a = world.add_element(proxies.bus, identity, placement).unwrap();
+        let b = world
+            .add_element(proxies.load, identity, placement)
+            .unwrap();
+        let route = vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
+        let line = world
+            .add_line(
+                proxies.overhead,
+                terminal(a, 0),
+                terminal(b, 0),
+                Vec::new(),
+                Vec::new(),
+                route,
+            )
+            .unwrap();
+        assert_eq!(world.remove_element(a), Err(WorldError::ElementInUse));
+        world.remove_line(line).unwrap();
+        assert!(world.data.lines.get(line.index()).is_none());
+        let removed = world.remove_element(a).unwrap();
+        assert_eq!(removed.proto, proxies.bus);
+        assert!(world.data.elements.get(a.index()).is_none());
+    }
+
+    #[test]
+    fn terrain_preset_edits_and_regions_round_trip() {
+        let pack = BuiltinContent::new().build().unwrap();
+        let preset = pack
+            .map_preset
+            .get(pack.map_preset.find("preset.flat").unwrap())
+            .unwrap()
+            .clone();
+        let mut world = World::new(pack);
+        world.apply_preset(&preset).unwrap();
+        assert!((world.data.terrain.tile_size_m - 10.0).abs() < f32::EPSILON);
+        let grass = Vec2::new(0, 0);
+        let region = world.data.terrain.region_at(grass).unwrap();
+        assert_eq!(region.size, Vec2::new(16, 16));
+        assert!(region
+            .tiles
+            .iter()
+            .all(|state| state == TileStateId::new(0)));
+
+        let water = TileStateId::new(1);
+        let unknown = TileStateId::new(999);
+        let inside = TilePos::new(1, 1);
+        assert!(matches!(
+            world.set_tiles(&[
+                TileEdit {
+                    pos: inside,
+                    state: water
+                },
+                TileEdit {
+                    pos: TilePos::new(100, 100),
+                    state: grass_state()
+                },
+            ]),
+            Err(WorldError::Terrain(TerrainError::NoTerrain))
+        ));
+        assert_eq!(world.data.terrain.state_at(inside), Some(grass_state()));
+        assert_eq!(
+            world.set_tiles(&[TileEdit {
+                pos: inside,
+                state: unknown
+            }]),
+            Err(WorldError::Terrain(TerrainError::UnknownTile))
+        );
+        world
+            .set_tiles(&[TileEdit {
+                pos: inside,
+                state: water,
+            }])
+            .unwrap();
+        assert_eq!(world.data.terrain.state_at(inside), Some(water));
+
+        let bad = TerrainRegion {
+            origin: Vec2::new(100, 0),
+            size: Vec2::new(2, 2),
+            tiles: PalettedContainer::new(4, unknown),
+        };
+        assert_eq!(
+            world.add_terrain_region(bad),
+            Err(WorldError::Terrain(TerrainError::UnknownTile))
+        );
+        assert!(world.data.terrain.region_at(Vec2::new(100, 0)).is_none());
+        let good = TerrainRegion {
+            origin: Vec2::new(100, 0),
+            size: Vec2::new(2, 2),
+            tiles: PalettedContainer::new(4, grass_state()),
+        };
+        world.add_terrain_region(good).unwrap();
+        assert_eq!(
+            world
+                .remove_terrain_region(Vec2::new(100, 0))
+                .unwrap()
+                .origin,
+            Vec2::new(100, 0)
+        );
+        assert_eq!(
+            world.remove_terrain_region(Vec2::new(100, 0)),
+            Err(WorldError::Terrain(TerrainError::NoTerrain))
+        );
+    }
+
+    fn grass_state() -> TileStateId {
+        TileStateId::new(0)
+    }
+
+    #[test]
+    fn waypoints_are_inserted_deleted_and_reversed_with_the_line() {
+        let (mut world, element, line_def) = waypoint_world();
+        let identity = Transform::IDENTITY;
+        let placement = SchematicPlacement::IDENTITY;
+        let a = world.add_element(element, identity, placement).unwrap();
+        let b = world.add_element(element, identity, placement).unwrap();
+        let c = world.add_element(element, identity, placement).unwrap();
+        let d = world.add_element(element, identity, placement).unwrap();
+        let instance = world.data.elements.get(a.index()).unwrap();
+        assert_eq!(instance.node_count, 2);
+        assert_eq!(
+            instance
+                .internal_nets
+                .iter()
+                .map(|slot| slot.node.index())
+                .collect::<Vec<_>>(),
+            vec![0, 1, 1]
+        );
+        assert_eq!(instance.nets.len(), 2);
+        assert_eq!(instance.waypoints_lines.len(), 2);
+        let first = world_element_waypoint(c, 0);
+        let second = world_element_waypoint(c, 1);
+        let head = world_element_waypoint(d, 0);
+        let line = world
+            .add_line(
+                line_def,
+                terminal(a, 0),
+                terminal(b, 0),
+                vec![first],
+                Vec::new(),
+                vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)],
+            )
+            .unwrap();
+        assert_eq!(
+            world.data.elements.get(c.index()).unwrap().waypoints_lines[0],
+            Some(WaypointNodeRef { line, waypoint: 0 })
+        );
+        world
+            .insert_line_waypoint(line, second, Some(first), None)
+            .unwrap();
+        assert_eq!(
+            world.data.lines.get(line.index()).unwrap().waypoints,
+            vec![first, second]
+        );
+        world
+            .insert_line_waypoint(line, head, None, Some(first))
+            .unwrap();
+        let line_value = world.data.lines.get(line.index()).unwrap();
+        assert_eq!(line_value.waypoints, vec![head, first, second]);
+        assert_eq!(
+            world.data.elements.get(c.index()).unwrap().waypoints_lines,
+            vec![
+                Some(WaypointNodeRef { line, waypoint: 1 }),
+                Some(WaypointNodeRef { line, waypoint: 2 }),
+            ]
+        );
+        assert_eq!(
+            world.data.elements.get(d.index()).unwrap().waypoints_lines[0],
+            Some(WaypointNodeRef { line, waypoint: 0 })
+        );
+        world.delete_line_waypoint(line, head).unwrap();
+        assert_eq!(
+            world.data.lines.get(line.index()).unwrap().waypoints,
+            vec![first, second]
+        );
+        assert_eq!(
+            world.data.elements.get(d.index()).unwrap().waypoints_lines[0],
+            None
+        );
+        assert_eq!(
+            world.data.elements.get(c.index()).unwrap().waypoints_lines,
+            vec![
+                Some(WaypointNodeRef { line, waypoint: 0 }),
+                Some(WaypointNodeRef { line, waypoint: 1 }),
+            ]
+        );
+
+        // Replacing the start with an endpoint on a later element forces the
+        // canonical swap, which reverses the waypoint list and rewrites the
+        // element backreferences.
+        world.attach_line_start(line, terminal(d, 0)).unwrap();
+        let line_value = world.data.lines.get(line.index()).unwrap();
+        assert!(line_value.from_port <= line_value.to_port);
+        assert_eq!(line_value.waypoints, vec![second, first]);
+        assert_eq!(
+            world.data.elements.get(c.index()).unwrap().waypoints_lines,
+            vec![
+                Some(WaypointNodeRef { line, waypoint: 1 }),
+                Some(WaypointNodeRef { line, waypoint: 0 }),
+            ]
+        );
+        world.remove_line(line).unwrap();
+        assert_eq!(
+            world.data.elements.get(c.index()).unwrap().waypoints_lines,
+            vec![None, None]
+        );
+    }
+
+    fn world_element_waypoint(
+        element: super::Id<super::Element>,
+        waypoint: u32,
+    ) -> WaypointPortRef {
+        WaypointPortRef { element, waypoint }
+    }
+
+    fn waypoint_world() -> (
+        World,
+        crate::registry::RegistryId<ElementDef>,
+        crate::registry::RegistryId<LineDef>,
+    ) {
+        let mut elements = RegistryBuilder::new();
+        elements.add(
+            "test.element",
+            ElementDef {
+                tags: TagSet::new(),
+                ports: vec![
+                    PortDef {
+                        nets: HashSet::from([InternalNet::new(1), InternalNet::new(2)]),
+                    },
+                    PortDef {
+                        nets: HashSet::from([InternalNet::new(0)]),
+                    },
+                ],
+                waypoint_count: 2,
+                primitives: Vec::new(),
+                params: Vec::new(),
+                outputs: Vec::new(),
+            },
+        );
+        let element_def = elements.finish().unwrap();
+        let mut lines = RegistryBuilder::new();
+        let constant = || {
+            Function::new(
+                FunctionType {
+                    formal_args: Vec::new(),
+                    outputs: vec![Type::F64],
+                },
+                vec![Inst::PushF64(0.0)],
+            )
+        };
+        lines.add(
+            "test.line",
+            LineDef {
+                name: RegistryKey::<L10nKey>::from_lit("l10n.test.line.name"),
+                desc: RegistryKey::<L10nKey>::from_lit("l10n.test.line.desc"),
+                tags: TagSet::new(),
+                params: Vec::new(),
+                outputs: Vec::new(),
+                characteristics: Characteristics {
+                    resistance: constant(),
+                    l: constant(),
+                    shunt_capacitance: constant(),
+                    grounding_resistance: constant(),
+                },
+            },
+        );
+        let line_def = lines.finish().unwrap();
+        let element = element_def.find("test.element").unwrap();
+        let line = line_def.find("test.line").unwrap();
+        let pack = BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def,
+            line_def,
+        };
+        (World::new(pack), element, line)
     }
 }
