@@ -65,6 +65,8 @@ flowchart
 ### 存档与传输
 文档文件布局：16 字节 magic、版本 2、`SharedDocumentPart`（行为包、地形、仿真状态与对象 arena）、`WorldCircuit::save`（核心 `Config` 与 `State`）。没有 `StoredDocument`，也没有 `Settings`；`WorldCircuit::new` 复用 `new_net`/`new_element`/`new_line`/`commit` 建 circuit，`load` 复用同一路径后用 `Circuit::from_netlist_and_state` 安装状态。打开文档时 `status = Paused`、`sim.time` 取 `WorldCircuit::state_info().t`、`frame_requested = true`（首帧）。`Settings` 是 `Game` 级设置，未来单独保存全局设置；`transient_window_s` 也从这里取。
 
+文档文件 I/O 不是独立成员：需要读写的成员在自己的 tick 里把请求排到共享的 `FileIoManager`，由它分配 `FileRequestId` 并暂存请求；全部成员 tick 完成后，组合根统一 `publish` 给 `Host`。成员各自保存自己在途请求表，完成事件随 `&[HostEvent]` 转发到各成员 tick，由发起方按 id 直接处理。连接层只把 `OpenDocument`/`Save` 翻译成 `FileIntent`，不接触存档编解码。当前打开与保存都由 `ServerWorkspace` 发起和处理。
+
 会话大小上限由 `PacketLimits { max_packet_bytes, max_outbox_bytes }` 配置，`0` 表示无限制；`Splitter`/`ChannelBuffer`/`ConnectionManager` 都读它，平台层（`ccineud-lib`）负责按内存预算设置，代码里没有硬编码上限。
 
 ### 内容、行为包与资源包

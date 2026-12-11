@@ -87,7 +87,7 @@
 - 原因：首版文件接口只做单文件读写；文件列表涉及宿主存储枚举与 UI 语义。
 - 当前替代：只支持按路径 `OpenDocument`/`Save`；`OpenProgress` 已从协议删除。
 - 前置条件：确定宿主存储的目录模型、文件元数据与跨平台实现。
-- 影响：`ccineud-main/src/host.rs`、`ccineud-main/src/file_io.rs`、`ccineud-common/src/proto`、`doc/features.md` 的文件章节。
+- 影响：`ccineud-main/src/host.rs`、`ccineud-main/src/document.rs`、`ccineud-common/src/proto`、`doc/features.md` 的文件章节。
 - 验收：起始页能列出存档，打开大文件有进度，失败有明确错误。
 
 ## 负荷水平与日曲线求值

@@ -30,8 +30,8 @@ pub struct ConnectionId(pub u32);
 
 /// Identifier of one asynchronous file request.
 ///
-/// Chosen by main, unique for the lifetime of the session; a completion with an
-/// id that is not pending is discarded.
+/// Allocated by [`FileIoManager`], unique for the lifetime of the game; a
+/// completion with an id that the requesting member does not know is discarded.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct FileRequestId(pub u64);
 
@@ -69,11 +69,14 @@ impl core::fmt::Display for HostError {
 ///
 /// The events of one batch are consumed by different members, in the fixed tick
 /// order: [`HostEvent::Clock`] by `Clock`, [`HostEvent::FileRead`] and
-/// [`HostEvent::FileWritten`] by `FileIo`, and [`HostEvent::Connected`],
+/// [`HostEvent::FileWritten`] by the member that queued the request (currently
+/// `ServerWorkspace`), and [`HostEvent::Connected`],
 /// [`HostEvent::Disconnected`] and [`HostEvent::Message`] by
 /// `ConnectionManager`. Within one batch, a member applies its events in arrival
-/// order. No event carries a wall-clock timestamp except [`HostEvent::Clock`],
-/// because deterministic replay requires the simulation clock to be an input.
+/// order, except that the workspace applies `Disconnected` before the file
+/// completions so a completion of a disconnected session is discarded. No event
+/// carries a wall-clock timestamp except [`HostEvent::Clock`], because
+/// deterministic replay requires the simulation clock to be an input.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     /// A new connection is open; a session is created for it.
@@ -145,6 +148,77 @@ pub trait Host {
     /// Queues the write of one whole document file.
     ///
     /// The host copies `bytes`; the document format is produced by main's
-    /// [`DocumentStorage`](crate::world::DocumentStorage).
+    /// [`document::storage`](crate::document::storage).
     fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]);
+}
+
+/// Staging area and id allocator for the host file requests of one tick.
+///
+/// Any member may queue reads and writes while it ticks; the composition root
+/// publishes the queued requests to the [`Host`] after every member has ticked.
+/// The manager never sees [`HostEvent`]s: the member that queued a request
+/// matches its completion in its own tick, so no cross-member request table or
+/// result type is needed.
+///
+/// The request ids are unique for the lifetime of the game, so several members
+/// can share one queue without agreeing on an id space. The queue preserves the
+/// order in which the requests were queued.
+#[derive(Debug, Default)]
+pub struct FileIoManager {
+    /// Next request id.
+    next_request: u64,
+    /// Requests queued since the last publish.
+    queued: Vec<QueuedRequest>,
+}
+
+impl FileIoManager {
+    /// An empty staging area with no queued request.
+    pub fn new() -> FileIoManager {
+        FileIoManager::default()
+    }
+
+    /// Queues a read and returns the id its completion will carry.
+    ///
+    /// The queue owns the path and hands it to the host on publish.
+    pub fn read(&mut self, path: Box<str>) -> FileRequestId {
+        let _ = (self, path);
+        todo!("allocate a request id and queue the read")
+    }
+
+    /// Queues a write and returns the id its completion will carry.
+    ///
+    /// The queue owns the encoded bytes until [`FileIoManager::publish`] hands
+    /// them to the host, which copies them before returning.
+    pub fn write(&mut self, path: Box<str>, bytes: Box<[u8]>) -> FileRequestId {
+        let _ = (self, path, bytes);
+        todo!("allocate a request id and queue the write")
+    }
+
+    /// Publishes every queued request to the host in queue order and empties the
+    /// queue.
+    pub fn publish(&mut self, host: &mut dyn Host) {
+        let _ = (self, host);
+        todo!("hand the queued reads and writes to the host and clear the queue")
+    }
+}
+
+/// One request waiting for [`FileIoManager::publish`].
+#[derive(Debug)]
+enum QueuedRequest {
+    /// One document file read.
+    Read {
+        /// Request id handed to the host.
+        request: FileRequestId,
+        /// File to read.
+        path: Box<str>,
+    },
+    /// One document file write.
+    Write {
+        /// Request id handed to the host.
+        request: FileRequestId,
+        /// File to write.
+        path: Box<str>,
+        /// Encoded document bytes.
+        bytes: Box<[u8]>,
+    },
 }

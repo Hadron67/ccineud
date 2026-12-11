@@ -25,9 +25,12 @@
 //!
 //! ## Tick responsibilities
 //!
-//! `ServerWorkspace::tick` is the document owner: it applies the previous
-//! connection tick's intents, ticks every document (which applies edits and
-//! advances simulation) and encodes the requested saves.
+//! `ServerWorkspace::tick` is the document owner: it applies the host file
+//! events, the previous connection tick's intents, ticks every document (which
+//! applies edits and advances simulation) and queues the requested reads and
+//! writes on the shared [`FileIoManager`]. The workspace owns only its own
+//! in-flight file requests: the manager allocates their ids and publishes them
+//! to the host after every member has ticked.
 //! `ServerDocumentPart::tick` is the single-document owner; there is no separate
 //! simulation module. Terrain and the mirrored simulation state have no tick of
 //! their own, because they are ordinary data inside the shared world. Neither
@@ -61,10 +64,12 @@
 //!   concrete runtime differs;
 //! * `ids` covers exactly the live objects of `shared.world` and is never saved.
 
+use std::collections::BTreeMap;
+
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity};
-use ccineud_common::proto::{CreatedObject, DocumentIds};
+use ccineud_common::proto::{CreatedObject, DocumentIds, RequestId};
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{DocId, Document, SharedDocumentPart, Workspace, WorldError};
 use ccineud_core::diag::Severity as CoreSeverity;
@@ -72,7 +77,7 @@ use ccineud_core::diag::Severity as CoreSeverity;
 use crate::clock::{Clock, TickInfo};
 use crate::connection::ConnectionManager;
 use crate::content::ContentPack;
-use crate::file_io::{FileIo, FileWrite};
+use crate::host::{ConnectionId, FileIoManager, FileRequestId, HostEvent};
 use crate::settings::Settings;
 use crate::world::WorldCircuit;
 
@@ -465,13 +470,43 @@ impl From<WorldError> for WorkspaceError {
     }
 }
 
+/// One host file request submitted by the workspace and not completed yet.
+///
+/// The id is allocated by [`FileIoManager`]; the completion arrives in a later
+/// event batch without a document handle, so the request remembers the session,
+/// correlation id and target. A completion whose id is not present here is
+/// discarded.
+#[derive(Debug)]
+enum PendingFileRequest {
+    /// Reading a document file; a successful read is decoded and inserted.
+    Open {
+        /// Session that asked for the open.
+        connection: ConnectionId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
+        /// Path being read.
+        path: Box<str>,
+    },
+    /// Writing one encoded document; the completion updates tab metadata.
+    Save {
+        /// Session that asked for the save.
+        connection: ConnectionId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
+        /// Document being saved.
+        doc: DocId,
+        /// Destination path, already resolved by the workspace.
+        path: Box<str>,
+    },
+}
+
 /// The authoritative workspace held by main.
 ///
 /// The struct is a thin, invariant-preserving wrapper around
 /// `Workspace<ServerDocumentPart>`: it is the only place that inserts or removes
 /// documents, so it can guarantee that the shared part and the runtime enter and
-/// leave together. It also produces the shared projection that is sent to
-/// render and the encoded file writes requested by the sessions.
+/// leave together. It also owns the in-flight host file requests of its
+/// documents and produces the shared projection that is sent to render.
 ///
 /// The workspace is not a per-session value: there is exactly one, and every
 /// ready session mirrors it. Per-session state (the outbox) lives in
@@ -480,36 +515,27 @@ impl From<WorldError> for WorkspaceError {
 pub struct ServerWorkspace {
     /// The mirrored workspace plus main's per-document runtime.
     ws: Workspace<ServerDocumentPart>,
-    /// Encoded document files waiting for the file layer of the same tick.
-    file_writes: Vec<FileWrite>,
+    /// In-flight host file requests of this workspace, keyed by their host id.
+    pending_files: BTreeMap<FileRequestId, PendingFileRequest>,
     /// Next document identity to hand out. Identities are never reused.
     next_doc: u64,
 }
 
 impl Default for ServerWorkspace {
-    /// An empty workspace: no document and no encoded file.
+    /// An empty workspace: no document and no pending file request.
     fn default() -> ServerWorkspace {
         ServerWorkspace::new()
     }
 }
 
 impl ServerWorkspace {
-    /// An empty workspace: no document and no encoded file.
+    /// An empty workspace: no document and no pending file request.
     pub fn new() -> ServerWorkspace {
         ServerWorkspace {
             ws: Workspace::new(),
-            file_writes: Vec::new(),
+            pending_files: BTreeMap::new(),
             next_doc: 0,
         }
-    }
-
-    /// Takes the encoded document files produced by the last [`ServerWorkspace::tick`].
-    ///
-    /// [`FileIo::tick`](crate::file_io::FileIo::tick) drains this in the same tick
-    /// and submits the writes to the host; the workspace does not touch the file
-    /// layer directly.
-    pub(crate) fn take_file_writes(&mut self) -> Vec<FileWrite> {
-        std::mem::take(&mut self.file_writes)
     }
 
     /// Applies one command published by the connection layer.
@@ -568,30 +594,52 @@ impl ServerWorkspace {
     /// Advances the whole workspace by one tick.
     ///
     /// This is the document owner and the only place that enumerates documents.
+    /// It also owns the host file requests of its documents: it queues a read or
+    /// write on the shared [`FileIoManager`] and handles the matching completion
+    /// from `events` itself. The manager allocates the request ids, so several
+    /// members can share the queue.
+    ///
     /// In order, it:
-    /// 1. applies the [`FileOutcome`](crate::file_io::FileOutcome)s published by
-    ///    the previous [`FileIo::tick`] (insert an opened document, update the tab
-    ///    metadata of a saved one and clears its dirty flag, drop a failed one), applies the previous
-    ///    connection tick's [`WorkspaceCommand`]s and queues
+    /// 1. applies the batch's `Disconnected` events first: every in-flight open
+    ///    of the connection is dropped and its open intents of the previous
+    ///    connection tick are not submitted; in-flight saves continue. Then it
+    ///    applies `FileRead`/`FileWritten` in arrival order: a successful read is
+    ///    decoded (see [`storage::decode`]), takes the requested path, its file
+    ///    stem as title and `dirty = false`, is inserted, and is announced with
+    ///    `NewDocument` plus its replay stream to every ready session while the
+    ///    requester is answered with one `CommandResult::Applied`; a failed read
+    ///    is answered with `OpenFailed`. A successful write updates the tab
+    ///    metadata and is announced as one `DocumentUpdate::Meta`; a failed write
+    ///    leaves the metadata untouched. Both are answered with exactly one
+    ///    `Saved`. Unknown request ids are discarded;
+    /// 2. applies the previous connection tick's [`WorkspaceCommand`]s and queues
     ///    `NewDocument`/`CloseDocument` for the sessions; every command is
     ///    answered on the originating session with exactly one `CommandResult`,
-    ///    including `PartiallyApplied` for a failed edit list;
-    /// 2. visits the documents in workspace (tab) order and calls
+    ///    including `PartiallyApplied` for a failed edit list. A closed document
+    ///    is retired immediately: it is not ticked any more, its in-flight saves
+    ///    are answered with a failed `Saved`, and its data is dropped at the end
+    ///    of the tick;
+    /// 3. queues a read on [`FileIoManager::read`] for every `Open` file intent
+    ///    of the previous connection tick, skipping intents whose requesting
+    ///    session is already gone;
+    /// 4. visits the documents in workspace (tab) order and calls
     ///    [`ServerDocumentPart::tick`];
-    /// 3. reads the previous connection tick's `Save` intents, encodes the
-    ///    documents after all edits are applied with [`DocumentStorage`] and
-    ///    publishes the bytes in [`ServerWorkspace::file_writes`];
-    /// 4. removes closed documents and calls
-    ///    [`FileIo::cancel_document`](crate::file_io::FileIo::cancel_document) so
-    ///    in-flight saves for them are answered with a failure; their terrain is
-    ///    part of the shared world, so there is no separate terrain cleanup;
-    /// 5. drains every document's `pending_updates` and sends `DocumentUpdate`
+    /// 5. resolves the previous connection tick's `Save` file intents after all
+    ///    edits are applied, encodes the document with [`storage::encode`] and
+    ///    queues the bytes with [`FileIoManager::write`]. An unknown or retired
+    ///    document and a save in place of a document that has no path are
+    ///    answered with a failed `Saved` without touching the host;
+    /// 6. removes the closed documents and drops their pending updates;
+    /// 7. drains every document's `pending_updates` and sends `DocumentUpdate`
     ///    values in order; simulation deltas and frames queued by the document
     ///    ticks leave in the same outbox flush.
     ///
-    /// The document-level commands and file outcomes are one tick old: they were
-    /// published by members that run later in the same tick. The messages queued
-    /// here are sent by the final [`ConnectionManager::tick`] of this tick.
+    /// The workspace intents are one tick old: they were published by the
+    /// previous connection tick. File completions are applied in the tick that
+    /// delivers them, so a read or write is answered as soon as its event
+    /// arrives. The requests queued here are published to the host by the
+    /// composition root after every member has ticked; the messages queued here
+    /// are sent by the final [`ConnectionManager::tick`] of this tick.
     ///
     /// `settings` is game-level: `config` is the initial configuration of a
     /// newly created document and `transient_window_s` is passed to edits. An
@@ -600,14 +648,15 @@ impl ServerWorkspace {
     /// `frame_requested = true`.
     pub fn tick(
         &mut self,
+        events: &[HostEvent],
         clock: &Clock,
         conn: &mut ConnectionManager,
-        file_io: &mut FileIo,
+        file_io: &mut FileIoManager,
         packs: &[ContentPack],
         settings: &Settings,
     ) {
-        let _ = (self, clock, conn, file_io, packs, settings);
-        todo!("apply file outcomes and commands, tick documents, encode saves, broadcast updates and remove closed documents")
+        let _ = (self, events, clock, conn, file_io, packs, settings);
+        todo!("apply file events and commands, tick documents, queue file requests, broadcast updates and remove closed documents")
     }
 }
 
@@ -708,13 +757,7 @@ pub fn severity(severity: CoreSeverity) -> Severity {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServerWorkspace, WorkspaceError};
-
-    #[test]
-    fn an_empty_workspace_has_no_pending_file_writes() {
-        let mut workspace = ServerWorkspace::new();
-        assert!(workspace.take_file_writes().is_empty());
-    }
+    use super::WorkspaceError;
 
     #[test]
     fn workspace_errors_render_their_new_variants() {

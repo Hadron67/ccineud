@@ -24,9 +24,9 @@
 //! ## Tick coupling
 //!
 //! `ConnectionManager::tick` runs last in the fixed tick order and is the only
-//! outbox sending point: every message queued by the workspace and the file layer
-//! during the same tick is encoded and handed to the host here. The intents it
-//! publishes are read by the workspace tick of the **next** tick.
+//! outbox sending point: every message queued by the workspace during the same
+//! tick is encoded and handed to the host here. The intents it publishes are read
+//! by the workspace tick of the **next** tick.
 //!
 //! ## Ordering
 //!
@@ -145,6 +145,10 @@ pub struct SessionIntent {
 }
 
 /// One file command of a ready session.
+///
+/// The connection layer only translates the wire message; the workspace tick of
+/// the **next** tick consumes the intent, submits the host request and handles
+/// the completion itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileIntent {
     /// Opens a saved document.
@@ -342,7 +346,8 @@ impl ConnectionManager {
         &self.intents
     }
 
-    /// File commands published by the last tick.
+    /// File commands published by the last tick, consumed by the next
+    /// [`ServerWorkspace::tick`](crate::document::ServerWorkspace::tick).
     pub fn file_intents(&self) -> &[FileIntent] {
         &self.file_intents
     }

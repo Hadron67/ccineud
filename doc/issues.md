@@ -143,7 +143,7 @@
 | MAIN-022 | P2 | 用户 scheme/speed 与投切窗口叠加过于复杂；已删除 `SimState::speed`/`scheme` 与对应命令 | fixed |
 | MAIN-023 | P2 | `TRANSIENT_WINDOW_S` 是硬编码常量；已移到 `Settings::transient_window_s` | fixed |
 | MAIN-024 | P2 | 多编辑整组事务化需要克隆大 world；已放弃事务化，改为顺序应用、失败停止、前缀保留与 `PartiallyApplied` | fixed（按设计取舍） |
-| MAIN-025 | P2 | `FileIo` 未处理断线与关闭文档；已加 `cancel_document`，`tick` 处理 `Disconnected` | fixed |
+| MAIN-025 | P2 | `FileIo` 未处理断线与关闭文档；已加 `cancel_document`，`tick` 处理 `Disconnected`；后续重构删除 `FileIo`，文件请求改由 `FileIoManager` 暂存、发起成员自行匹配完成事件 | fixed |
 | MAIN-026 | P2 | `dirty`/`Meta` 规则未定义；已写明编辑标脏、仿真步进不标脏 | fixed |
 | MAIN-013 | P2 | 仓库没有假 `Host`/端到端测试；验收待补 | open |
 

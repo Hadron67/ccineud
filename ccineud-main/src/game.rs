@@ -2,23 +2,27 @@
 //!
 //! [`Game`] owns every main-side member: the loop [`Clock`], the loaded
 //! [`ContentPack`] list, the authoritative [`ServerWorkspace`], the
-//! [`ConnectionManager`] and the file request table [`FileIo`]. The host drives it
-//! by calling [`Game::main_loop`] once per iteration with a batch of
-//! [`HostEvent`]s, and the loop advances exactly one tick and returns.
+//! [`ConnectionManager`] and the [`FileIoManager`] shared by the members. The
+//! host drives it by calling [`Game::main_loop`] once per iteration with a batch
+//! of [`HostEvent`]s, and the loop advances exactly one tick and returns.
 //!
 //! ## Tick model
 //!
-//! [`Game::main_loop`] only calls [`Game::tick`]. [`Game::tick`] only calls the
-//! `tick` of each member, in this fixed order:
+//! [`Game::main_loop`] only calls [`Game::tick`]. [`Game::tick`] calls the `tick`
+//! of each member in this fixed order:
 //!
 //! ```text
-//! clock → workspace → file_io → connections
+//! clock → workspace → connections
 //! ```
+//!
+//! and then publishes the file requests the members queued during the tick with
+//! [`FileIoManager::publish`]. The manager is not a member: it has no tick and
+//! only allocates request ids and stages the requests for the host.
 //!
 //! There is no event matching, no business logic and no loop in `Game::tick`.
 //! Each member has exactly one `tick`; no member `tick` calls another member's
 //! `tick`. Cross-member changes go through public interfaces (`send`, the intent
-//! lists) and still happen inside some member tick.
+//! lists, the file request queue) and still happen inside some member tick.
 //!
 //! The order fixes a single, documented one-tick delay: members that run later
 //! read the state published by earlier members in the same tick, while the
@@ -47,8 +51,7 @@ use crate::clock::Clock;
 use crate::connection::ConnectionManager;
 use crate::content::{validate_packs, ContentLoadError, ContentPack, ContentProvider};
 use crate::document::ServerWorkspace;
-use crate::file_io::FileIo;
-use crate::host::{Host, HostEvent};
+use crate::host::{FileIoManager, Host, HostEvent};
 use crate::settings::Settings;
 
 pub use crate::clock::TickInfo;
@@ -76,8 +79,8 @@ pub struct Game<'a, R> {
     connections: ConnectionManager,
     /// Session size limits inherited by newly created sessions.
     limits: PacketLimits,
-    /// Global document file request table.
-    file_io: FileIo,
+    /// File request ids and the requests queued by the members of one tick.
+    file_io: FileIoManager,
 }
 
 impl<'a, R: ContentProvider> Game<'a, R> {
@@ -97,7 +100,7 @@ impl<'a, R: ContentProvider> Game<'a, R> {
             workspace: ServerWorkspace::new(),
             connections: ConnectionManager::new(),
             limits: PacketLimits::default(),
-            file_io: FileIo::new(),
+            file_io: FileIoManager::new(),
         })
     }
 
@@ -140,30 +143,31 @@ impl<'a, R: ContentProvider> Game<'a, R> {
         self.tick(host, events);
     }
 
-    /// Advances one tick by calling every member `tick` exactly once.
+    /// Advances one tick by calling every member `tick` exactly once and then
+    /// publishing the file requests they queued.
     pub fn tick<H: Host>(&mut self, host: &mut H, events: &[HostEvent]) {
         self.clock.tick(events);
         self.workspace.tick(
+            events,
             &self.clock,
             &mut self.connections,
             &mut self.file_io,
             &self.packs,
             &self.settings,
         );
-        self.file_io
-            .tick(events, &mut self.connections, &mut self.workspace, host);
         self.connections
             .tick(events, &self.workspace, &self.packs, host);
+        self.file_io.publish(host);
     }
 
     /// Closes every session and lets the host release their resources.
     ///
-    /// Every session is marked closed, the outboxes are flushed once without
-    /// processing events, and the file request table is dropped. Called by the
-    /// platform layer before it drops the game; `Drop` cannot call back into the
-    /// host.
+    /// Every session is marked closed and the outboxes are flushed once without
+    /// processing events; file requests queued but not published yet are dropped
+    /// with the game. Called by the platform layer before it drops the game;
+    /// `Drop` cannot call back into the host.
     pub fn shutdown<H: Host>(&mut self, host: &mut H) {
         let _ = (self, host);
-        todo!("cancel file requests, close every session and flush the outboxes")
+        todo!("close every session and flush the outboxes")
     }
 }
