@@ -66,8 +66,11 @@ impl TickRateManager {
 
     /// Changes the target rate.
     pub fn set_target_tps(&mut self, target_tps: f32) -> Result<(), TickRateError> {
-        let _ = (self, target_tps);
-        todo!("validate the rate and store it")
+        if !target_tps.is_finite() || target_tps <= 0.0 {
+            return Err(TickRateError::BadRate);
+        }
+        self.target_tps = target_tps;
+        Ok(())
     }
 }
 
@@ -122,8 +125,22 @@ impl Clock {
     /// the reference; later events update the clamped wall-clock delta. A batch
     /// without a clock event reports a zero delta.
     pub fn tick(&mut self, events: &[HostEvent]) {
-        let _ = (self, events);
-        todo!("apply the last clock event and clamp the wall-clock delta")
+        self.ticks += 1;
+        let mut latest = None;
+        for event in events {
+            if let HostEvent::Clock { now_millis } = event {
+                latest = Some(*now_millis);
+            }
+        }
+        let Some(now_millis) = latest else {
+            self.wall_dt_ms = 0.0;
+            return;
+        };
+        self.wall_dt_ms = match self.last_millis {
+            Some(previous) => (now_millis.saturating_sub(previous) as f64).min(MAX_WALL_DT_MS),
+            None => 0.0,
+        };
+        self.last_millis = Some(now_millis);
     }
 
     /// The current tick's time input.
@@ -140,5 +157,74 @@ impl Default for Clock {
     /// An unset clock at the default target rate.
     fn default() -> Clock {
         Clock::new(TickRateManager::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Clock, TickRateError, TickRateManager, MAX_WALL_DT_MS};
+    use crate::host::HostEvent;
+
+    fn clock_event(now_millis: u64) -> HostEvent {
+        HostEvent::Clock { now_millis }
+    }
+
+    #[test]
+    fn the_first_clock_event_only_establishes_the_reference() {
+        let mut clock = Clock::default();
+        clock.tick(&[clock_event(1_000)]);
+        assert_eq!(clock.info().ticks, 1);
+        assert_eq!(clock.info().wall_dt_ms, 0.0);
+
+        clock.tick(&[clock_event(1_040)]);
+        assert_eq!(clock.info().ticks, 2);
+        assert_eq!(clock.info().wall_dt_ms, 40.0);
+    }
+
+    #[test]
+    fn the_last_clock_event_of_a_batch_wins() {
+        let mut clock = Clock::default();
+        clock.tick(&[clock_event(1_000), clock_event(1_010), clock_event(1_025)]);
+        assert_eq!(clock.info().wall_dt_ms, 0.0);
+
+        clock.tick(&[clock_event(1_030), clock_event(1_070)]);
+        assert_eq!(clock.info().wall_dt_ms, 45.0);
+    }
+
+    #[test]
+    fn a_long_gap_is_clamped_and_a_backward_clock_reports_zero() {
+        let mut clock = Clock::default();
+        clock.tick(&[clock_event(10_000)]);
+        clock.tick(&[clock_event(10_000 + 4 * MAX_WALL_DT_MS as u64)]);
+        assert_eq!(clock.info().wall_dt_ms, MAX_WALL_DT_MS);
+
+        clock.tick(&[clock_event(5)]);
+        assert_eq!(clock.info().wall_dt_ms, 0.0);
+    }
+
+    #[test]
+    fn a_batch_without_a_clock_event_reports_zero_and_still_counts_the_tick() {
+        let mut clock = Clock::default();
+        clock.tick(&[clock_event(1_000)]);
+        clock.tick(&[clock_event(1_100)]);
+        clock.tick(&[]);
+        assert_eq!(clock.info().wall_dt_ms, 0.0);
+        assert_eq!(clock.info().ticks, 3);
+    }
+
+    #[test]
+    fn the_target_rate_must_be_positive_and_finite() {
+        let mut rates = TickRateManager::new(10.0);
+        assert_eq!(rates.set_target_tps(0.0), Err(TickRateError::BadRate));
+        assert_eq!(rates.set_target_tps(-5.0), Err(TickRateError::BadRate));
+        assert_eq!(rates.set_target_tps(f32::NAN), Err(TickRateError::BadRate));
+        assert_eq!(
+            rates.set_target_tps(f32::INFINITY),
+            Err(TickRateError::BadRate)
+        );
+        assert_eq!(rates.target_tps(), 10.0);
+
+        rates.set_target_tps(30.0).expect("30 tps is valid");
+        assert_eq!(rates.target_tps(), 30.0);
     }
 }

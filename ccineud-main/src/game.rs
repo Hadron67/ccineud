@@ -46,10 +46,11 @@
 //! never busy-waits on the host.
 
 use ccineud_common::proto::buffer::PacketLimits;
+use ccineud_common::proto::s2c::ServerToClient;
 
 use crate::clock::Clock;
 use crate::connection::ConnectionManager;
-use crate::content::{validate_packs, ContentLoadError, ContentPack, ContentProvider};
+use crate::content::{catalog, validate_packs, ContentLoadError, ContentPack, ContentProvider};
 use crate::document::ServerWorkspace;
 use crate::host::{FileIoManager, Host, HostEvent};
 use crate::settings::Settings;
@@ -119,8 +120,18 @@ impl<'a, R: ContentProvider> Game<'a, R> {
     /// new list is used by later document creation and is announced to every
     /// ready session. The client reloads its resource pack independently.
     pub fn reload_content(&mut self) -> Result<(), ContentLoadError> {
-        let _ = self;
-        todo!("load, validate, replace the pack list and broadcast the catalog")
+        let packs = self.reg_provider.load().map_err(ContentLoadError::Build)?;
+        validate_packs(&packs)?;
+        let content = catalog(&packs);
+        self.packs = packs;
+        for (_, session) in self.connections.iter_mut() {
+            if session.is_ready() {
+                session.send_or_close(ServerToClient::ContentCatalog {
+                    packs: content.packs.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Changes the target logic rate of the loop clock.
@@ -167,7 +178,6 @@ impl<'a, R: ContentProvider> Game<'a, R> {
     /// with the game. Called by the platform layer before it drops the game;
     /// `Drop` cannot call back into the host.
     pub fn shutdown<H: Host>(&mut self, host: &mut H) {
-        let _ = (self, host);
-        todo!("close every session and flush the outboxes")
+        self.connections.shutdown(host);
     }
 }

@@ -181,8 +181,9 @@ impl FileIoManager {
     ///
     /// The queue owns the path and hands it to the host on publish.
     pub fn read(&mut self, path: Box<str>) -> FileRequestId {
-        let _ = (self, path);
-        todo!("allocate a request id and queue the read")
+        let request = self.allocate();
+        self.queued.push(QueuedRequest::Read { request, path });
+        request
     }
 
     /// Queues a write and returns the id its completion will carry.
@@ -190,15 +191,35 @@ impl FileIoManager {
     /// The queue owns the encoded bytes until [`FileIoManager::publish`] hands
     /// them to the host, which copies them before returning.
     pub fn write(&mut self, path: Box<str>, bytes: Box<[u8]>) -> FileRequestId {
-        let _ = (self, path, bytes);
-        todo!("allocate a request id and queue the write")
+        let request = self.allocate();
+        self.queued.push(QueuedRequest::Write {
+            request,
+            path,
+            bytes,
+        });
+        request
     }
 
     /// Publishes every queued request to the host in queue order and empties the
     /// queue.
     pub fn publish(&mut self, host: &mut dyn Host) {
-        let _ = (self, host);
-        todo!("hand the queued reads and writes to the host and clear the queue")
+        for request in self.queued.drain(..) {
+            match request {
+                QueuedRequest::Read { request, path } => host.read_file(request, &path),
+                QueuedRequest::Write {
+                    request,
+                    path,
+                    bytes,
+                } => host.write_file(request, &path, &bytes),
+            }
+        }
+    }
+
+    /// Allocates the next request id; ids are never reused.
+    fn allocate(&mut self) -> FileRequestId {
+        let request = FileRequestId(self.next_request);
+        self.next_request += 1;
+        request
     }
 }
 
@@ -221,4 +242,76 @@ enum QueuedRequest {
         /// Encoded document bytes.
         bytes: Box<[u8]>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConnectionId, FileIoManager, FileRequestId, Host};
+
+    /// Records what main publishes instead of performing the requests.
+    #[derive(Debug, Default)]
+    struct CountingHost {
+        reads: Vec<(FileRequestId, Box<str>)>,
+        writes: Vec<(FileRequestId, Box<str>, Vec<u8>)>,
+        closes: Vec<ConnectionId>,
+    }
+
+    impl Host for CountingHost {
+        fn send(&mut self, _connection: ConnectionId, _frame: &[u8]) {}
+
+        fn close_connection(&mut self, connection: ConnectionId) {
+            self.closes.push(connection);
+        }
+
+        fn read_file(&mut self, request: FileRequestId, path: &str) {
+            self.reads.push((request, path.into()));
+        }
+
+        fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]) {
+            self.writes.push((request, path.into(), bytes.to_vec()));
+        }
+    }
+
+    #[test]
+    fn request_ids_start_at_zero_and_are_never_reused() {
+        let mut files = FileIoManager::new();
+        let mut host = CountingHost::default();
+
+        let first = files.read("a.ce".into());
+        let second = files.write("b.ce".into(), vec![1, 2, 3].into_boxed_slice());
+        assert_eq!(first, FileRequestId(0));
+        assert_eq!(second, FileRequestId(1));
+
+        files.publish(&mut host);
+        assert_eq!(files.read("c.ce".into()), FileRequestId(2));
+        assert_eq!(host.reads.len(), 1, "the new read is not published yet");
+    }
+
+    #[test]
+    fn publish_hands_the_requests_over_in_queue_order_and_empties_the_queue() {
+        let mut files = FileIoManager::new();
+        let mut host = CountingHost::default();
+
+        files.read("a.ce".into());
+        files.write("b.ce".into(), vec![7, 8].into_boxed_slice());
+        files.read("c.ce".into());
+
+        files.publish(&mut host);
+        assert_eq!(
+            host.reads,
+            vec![
+                (FileRequestId(0), Box::from("a.ce")),
+                (FileRequestId(2), Box::from("c.ce")),
+            ]
+        );
+        assert_eq!(
+            host.writes,
+            vec![(FileRequestId(1), Box::from("b.ce"), vec![7, 8])]
+        );
+
+        files.publish(&mut host);
+        assert_eq!(host.reads.len(), 2);
+        assert_eq!(host.writes.len(), 1);
+        assert!(host.closes.is_empty());
+    }
 }

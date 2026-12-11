@@ -81,7 +81,7 @@
 | 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | done |
 | 8a | `main`: `world.rs` 元素、节点与端子装配（`new/update/delete_element`、`new_net/delete_net`、`attach/detach_terminal`） | done |
 | 8b | `main`: `world.rs` 整体构建、线路装配、状态存取、输出与诊断（`new`、`load`、`save`、`new_line`、`update_line`、`delete_line`、`move_element`、`outputs`、`diagnostics_to_wire`、`check_invariants`） | done |
-| 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | pending |
+| 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | done |
 | 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | pending |
 | 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | pending |
 | 12 | `main` 测试：`tests/smoke.rs` | pending |
@@ -763,3 +763,56 @@
     `InvalidConnection`；文档路径会先 fault，不会走到这里。
   - `check_invariants` 不校验核心元件是否逐一被绑定覆盖（`CircuitBindings` 的 doc 允许存在无世界
     对应物的内部辅助元件），只检查绑定侧与活对象覆盖。
+
+### 阶段 9：main 循环成员
+
+- **范围**：`clock.rs`（`TickRateManager::set_target_tps`、`Clock::tick`）、`host.rs`
+  （`FileIoManager::{read,write,publish}`）、`content.rs`（`validate_packs`、`preset_infos`）、
+  `game.rs`（`Game::reload_content`、`Game::shutdown`）、`connection.rs`
+  （`ClientConnection::{on_data,send}`、`ConnectionManager::tick`）。`document.rs` 不在本轮范围，
+  因此只做编译检查与局部单测，不做端到端（握手快照会调用仍是 `todo!()` 的 `ServerWorkspace::snapshot`）。
+- **时钟基准**：每次循环先把 `ticks` 加一（与是否有时钟事件无关），再在批次里取最后一个
+  `HostEvent::Clock`：无事件 → `wall_dt_ms = 0`；首个事件只记 `last_millis`（delta 0）；之后用
+  `saturating_sub` 求差（时间倒退自然得 0）并 clamp 到 `MAX_WALL_DT_MS`，同时把基准更新为当前值。
+  `set_target_tps` 拒绝 `<= 0`、`NaN`、`±inf`，失败不改旧值。
+- **flush 策略**：连接层 tick 末尾按 `ConnectionId` 升序逐个 `take_outbox`。`Closing` 会话
+  **无条件** `host.send` 一次（空 outbox 也发，满足 SMK-10 的「outbox 多刷一次」）；非关闭会话只在
+  outbox 非空时发。`Closing` 会话 flush 后 `remove` 并向宿主 `close_connection`：`Host::close_connection`
+  的 doc 要求 main 自己决定关闭的会话通知宿主，SMK-3 也断言一次关闭。`shutdown` 同理：全部会话先
+  `close()`，各 flush 一次、各 `close_connection` 一次，最后清空表；队列里未发布的文件请求不发布、
+  不等待完成，随 `Game` 丢弃（不重置 `FileIoManager`，否则请求 id 会被复用）。
+- **Fatal 映射与发送策略**（D-1）：`BadPacket=1`、`UnknownMessage=2`、`OutOfPhase=3`、
+  `VersionMismatch=4`、`PacketTooLarge=5`、`OutboxTooLarge=6`、`OutboxOverflow=7`；
+  `message` 一律取 `ConnectionError` 的 `Display`。协议错误一律「先 `send(Fatal)` 再 `close()`」。
+  业务消息 `send` 返回 `TooLarge`/`Full` 时不再重试该消息：尽量补一条 `Fatal{6}`/`Fatal{7}`
+  （`Full` 时若 outbox 余量还放得下这个小帧就会成功，否则静默丢弃），然后 `close()`。
+  已关闭会话在本 tick 内到达的 `Message` 直接丢弃，避免同一 tick 内重复 `close_connection`。
+- **其他决定**：
+  - `validate_packs` 按本轮指令的固定顺序：包名唯一 → schema → 跨表 `validate()` → 内容哈希 →
+    默认预设可解析。这与文首「阶段 9」预设的「schema → 跨表 → 默认预设 → 哈希 → 包名唯一」不同，
+    以本轮任务说明为准（先报重复包名，便于定位装配脚本错误）。schema 不符没有专用
+    `ContentIssueCode`，取最贴近的 `HashMismatch`（schema 本身参与内容哈希）。
+  - `on_data` 成功后把解出的消息推进 `incoming`，tick 内排空逐条分发；遇到首个错误即发 `Fatal`、
+    关闭会话并丢弃该会话剩余消息。
+  - 握手的三连发（`Welcome`、`ContentCatalog`、`snapshot()`）与所有回包共用 `send_or_close`：
+    任一条队列失败即关闭会话，且不把 `Ready` 写回已关闭的会话。
+  - `reload_content` 在 `load` + `validate_packs` 都成功后才替换 `self.packs`，然后向所有 `Ready`
+    会话按连接 id 升序补发 `ContentCatalog`（目录只构造一次，按会话克隆 `packs`）。
+  - 新增的辅助项都是 `pub(crate)`/私有：`ClientConnection::send_or_close`、
+    `ConnectionManager::shutdown`，以及模块内的 `dispatch`/`fail`/`fatal_code`/`fatal_message`/
+    `map_channel_error`；没有新增 `pub` API，也没有改动既有签名与 doc 注释。
+- **验证**：`cargo check --workspace --tests` 通过（仅 `document.rs` 既有的 dead_code warning）；
+  `cargo test -p ccineud-main --lib` 30 通过（本轮新增 clock 5、host 2、content 6、connection 5）；
+  `cargo test -p ccineud-common --features content` 35 通过；`cargo test -p ccineud-core` 全绿；
+  本轮五个文件的 `rustfmt --check` 无差异；`cargo clippy -p ccineud-main --lib --tests` 对本轮文件
+  无警告。
+- **自测覆盖**：时钟首事件 delta 0 / 后续取差值 / 批次内最后事件生效 / 超限 clamp / 倒退取 0 /
+  无事件 delta 0 且 `ticks` 自增 / 非法速率；`FileIoManager` id 从 0 自增且发布后不复用、
+  `publish` 按入队顺序分流读写并清空；内建包 `validate_packs` 通过且目录里 `builtin` 的默认预设为
+  `preset.flat`、`preset_infos` 含 `preset.flat` 与 10 m；重复包名 / 坏 schema / 坏哈希 / 悬空
+  默认预设各报对应错误；`send` 的 `Closing`/`TooLarge`/`Full` 映射，`on_data` 的解码 /
+  `BadPacket` / `PacketTooLarge` 映射，握手前 `Ping` → `Fatal{3}` 且关闭一次，版本不符 →
+  `Fatal{4}` 且无目录，同一批次重复 `Connected` 关闭旧连接一次。
+- **遗留**：握手成功路径（`Welcome` → 目录 → `workspace.snapshot()`）、`ListPresets` 与 intent
+  发布依赖 `document.rs`，本轮无端到端测试，由阶段 10–15 覆盖；`Game::tick` 的意图「慢一 tick」
+  语义未在本轮验证。
