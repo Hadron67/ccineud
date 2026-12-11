@@ -83,7 +83,7 @@
 | 8b | `main`: `world.rs` 整体构建、线路装配、状态存取、输出与诊断（`new`、`load`、`save`、`new_line`、`update_line`、`delete_line`、`move_element`、`outputs`、`diagnostics_to_wire`、`check_invariants`） | done |
 | 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | done |
 | 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | done |
-| 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | pending |
+| 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | done |
 | 12 | `main` 测试：`tests/smoke.rs` | pending |
 | 13 | `main` 测试：`tests/terrain.rs` | pending |
 | 14 | `main` 测试：`tests/edit.rs` | pending |
@@ -898,3 +898,91 @@
   - core 装配失败的更新会让世界比 circuit 多一个对象，文档已 fault；恢复依赖后续成功 commit。
   - `RemoveElement` 的 `DeleteNet` 采用「摘除该元素全部终端后网为空」，比任务文字「只挂一个
     端子」略宽（覆盖同一元素多端口同网），不改变副本一致性。
+
+### 阶段 11：main 工作区与存档
+
+- **范围**：`ccineud-main/src/document.rs` 剩余的 8 处 `todo!()`：`ServerWorkspace::{apply_command,
+  insert_document, snapshot, tick}`、`storage::{encode, decode}`、
+  `WorkspaceError::{code, message}`。`ServerDocumentPart` 及其私有辅助保持不变；未改动任何既有
+  签名、字段、枚举变体与 doc 注释，只新增私有函数。
+- **决定**：
+  - **`NewDocument` 的校验顺序**：稳定包名（`find_pack`）→ 预设（`preset: Some(key)` 在该包
+    `map_preset` 里 `find`；`None` 取 `default_preset`，缺失或句柄不解析都算 `BadParameter
+    ("preset")`）→ `settings.config.validate()`（在任何文档存在之前）→ `World::new` +
+    `apply_preset`（地形错误 → `Terrain`）→ `WorldCircuit::new`（`Config` →
+    `BadParameter("settings.config")`，`Content`/`Compile` → `Core(Display)`）→
+    `ServerDocumentPart::new`。失败路径不插入、不消耗 `DocId`；标题 `name` 或
+    `untitled {next_doc + 1}`。错误码按 D-1：包/预设/配置分别落在 `BadParameter` 的具体
+    参数名上（code 10），地形 4–6，装配 12。
+  - **文档身份**：`insert_document` 用 `DocId::new(next_doc)` 追加到 `ws`，成功后才自增；冲突
+    → `Occupied`，身份永不复用。`CloseDocument` 在 `apply_command` 内立即 `ws.remove` 并返回
+    `CommandOutcome{doc: Some(doc)}`，因此同批后续命令、后续 tick 的 `Save` 都看到 `Vacant`/
+    已退休；tick 负责广播 `CloseDocument`、把该文档在途 `Save` 逐个回失败 `Saved{code: 1}` 并从
+    `pending_files` 删除，步骤 6 的移除成为幂等兜底（文档已不在 `ws` 中）。
+  - **Clock 门控（SIM-3）**：`ServerWorkspace::tick` 先判断本批 `events` 是否含
+    `HostEvent::Clock{..}`，不含则整段跳过步骤 4（不推进、不出帧、不刷新 diagnostics）；
+    `ServerDocumentPart::tick` 本身不接收事件批次，无法自行区分「无事件」与「首个时钟事件」，
+    所以门控放在工作区。代价是 `RequestFrame` 的即时帧也等到下一个带 Clock 的 tick。
+  - **存档布局**：`MAGIC`（16 字节）→ `u16` `VERSION`（小端）→ `SharedDocumentPart`（内部即
+    `World`：行为包、地形、`SimState`、各 arena）→ `WorldCircuit::save`（core 配置 + 运行状态）。
+    `decode` 先查 magic（`Malformed`）再查版本（`VersionMismatch{found, expected}`），然后
+    `SharedDocumentPart::decode`（失败 `Malformed`）→ 内容哈希校验（`content_hash !=
+    recompute_hash()` → `ContentMismatch`，落实模块 doc 的「checks schema and content hash」，
+    也让 D-1 的 code 3 可达）→ `WorldCircuit::load`（`Codec → Malformed`、`Config →
+    InvalidConfig`、`Core → StateMismatch`）→ `ServerDocumentPart::new`（失败 `Malformed`）→
+    归一化 `sim.status = Paused`（`sim.time` 保留存档值）、`frame_requested = true`、
+    `assign_identities`。`Settings` 不进存档，`StepControl` 由调用方传入。
+  - **Open 应答时机**：`FileIntent::Open` 慢一 tick；工作区在步骤 3 只对仍 `Ready` 且本批未断开
+    的连接排 `FileIoManager::read`；读完成在到达它的 tick 的步骤 1 内解码并插入，随后按连接 id
+    升序向全部 `Ready` 会话发 `NewDocument` + `replay`，并给发起会话回一条
+    `CommandResult::Applied{doc: Some(id), created: vec![]}`。失败回 `OpenFailed`：宿主
+    `NotFound/Io/TooLarge/Cancelled` = 7–10，`StorageError` 1–6；发起会话已不在则由发送辅助静默
+    丢弃。打开文档的标题取请求路径 basename 的「最后一个 `.` 之前」部分（`/`、`\` 都当分隔符），
+    `path = Some(请求路径)`、`dirty = false`。
+  - **Save 应答时机**：`FileIntent::Save` 在步骤 5（编辑都应用之后）解析目标：文档不存在/已退休
+    → `Saved{ok:false, code:1}`（不碰宿主）；路径取意图的 `Some(path)`，否则文档现有 `path`
+    （都没有 → `Saved{ok:false, code:1}`，不碰宿主）；随后 `storage::encode`（失败
+    `Saved{ok:false, code:6}`）并 `FileIoManager::write`，记
+    `PendingFileRequest::Save{connection, request, doc, path}`。写完成在到达它的 tick 内处理：
+    成功 → 文档存在则 `path = Some(记录的路径)`、`dirty = false` 并排一条
+    `DocumentDelta::Meta`（由步骤 7 广播），回 `Saved{ok:true, code:0, path:Some(path)}`；失败
+    → 只回 `Saved{ok:false, code:宿主码, path:None, message:Some(Display)}`，不改元数据。同一请求
+    只回一条（完成时先从 `pending_files` 移除）。
+  - **编码快照语义**：字节在 workspace tick 内生成，因此**第一次**保存写出的文件里 `path` 仍是
+    `None`（路径元数据要等写成功才更新）；重开时由请求路径覆盖 `path`、由文件名主干覆盖标题，
+    所以不影响往返结果。这一行为与 D-3「编码在该 tick 完成、完成事件到达的 tick 才回 `Saved`」
+    一致。
+  - **广播与发送**：新增私有辅助 `send_message`（存在会话才发，outbox 拒绝时走
+    `ClientConnection::send_or_close`，与连接层的关闭策略一致）、`broadcast_document`（
+    `NewDocument` + 完整 `replay`）、`new_document_message`、`saved_failure`、
+    `host_error_code`、`storage_error_code`、`file_stem`；`snapshot` 复用
+    `new_document_message`。步骤 7 按 workspace 顺序逐文档 `take_updates`，每条 delta 按连接 id
+    升序广播 `DocumentUpdate`；无 `Ready` 会话时同样清空队列（迟到会话靠快照补齐）。未新增
+    `pub` API。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仍只有 `document.rs` 既有 `ids()` 的 dead_code
+    warning）。
+  - `cargo test -p ccineud-main --lib` 42 通过（`document.rs` 13 个用例：保留上一轮 7 个，新增
+    6 个）。
+  - `cargo test -p ccineud-common --features content` 35 通过；`cargo test -p ccineud-core`
+    165 + 42 通过（5 个测试目标全绿）；`cargo test -p ccineud-main --no-run` 四个集成目标
+    均可构建；`rustfmt --edition 2021 ccineud-main/src/document.rs` 无差异。
+  - 新增自测覆盖：13 个错误的 `code()` 与 `message() == to_string()`；用 `BuiltinProvider` +
+    `ConnectionManager` + `FileIoManager` + 内存假 `Host` 跑通「建文档 → 编辑（两轮，先元素后
+    线路）→ tick 收到 `Applied` 与 `DocumentUpdate` → 迟到会话快照含 `NewDocument` + replay →
+    Run 后 5 个时钟 tick 推进 0.5 s → 保存字节入假宿主 → `storage::decode` 回来断言地形 /
+    仿真时间 / status=Paused / 对象数量与身份不变量」；非法包名 / 预设 / 缺省预设 / 非法配置
+    各自报错且不留下文档、不消耗身份；关闭后旧 `DocId` 的编辑与求帧命令被拒（`Vacant`）、新
+    文档得到新身份；`OpenDocument` 成功路径（标题取主干、path、Paused、Applied + 广播）；缺失
+    文件（code 7）与坏 magic（code 1）的 `OpenFailed` 且不插入半解码文档。
+- **遗留**：
+  - `ServerDocumentPart::ids()` 仍无调用者（dead_code warning 不变）；按本轮约束不改动该类型
+    的访问器，留待后续确实需要按文档读身份表的模块使用或在下一次允许改动时删除。
+  - 步骤 6「移除已关闭文档」在 `apply_command` 即时退休后实际为 no-op，保留为与 tick doc 的
+    阶段顺序一致的幂等兜底。
+  - 无 Clock 的批次整段跳过文档 tick，因此 diagnostics 也不会刷新；SIM-3 只要求「不推进、不
+    出帧」，若将来要求空批次仍刷新诊断，需要拆分 `ServerDocumentPart::tick`（本轮不允许改）。
+  - `OpenFailed` 的 `ContentMismatch`（code 3）与 `StateMismatch`（code 5）没有专门构造的
+    坏存档用例（需要精确篡改行为表/运行状态字节），仅由映射代码覆盖；集成套件 EDT-14 会补齐。
+  - `ccineud-main/tests/*` 的 45 个用例仍是 `todo!()`；本轮只补库内单测，端到端集成验收在
+    阶段 12–15。

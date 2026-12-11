@@ -69,7 +69,8 @@ use std::collections::BTreeMap;
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WaypointRef, WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{
-    DiagnosticWire, DocumentDelta, Frame, FrameColumn, FrameTarget, ServerToClient,
+    CommandResult, DiagnosticWire, DocumentDelta, Frame, FrameColumn, FrameTarget, SaveOutcome,
+    ServerToClient,
 };
 use ccineud_common::proto::{CreatedObject, DocumentIds, ObjId, ObjRef, RequestId};
 use ccineud_common::registry::element::ElementPort;
@@ -83,11 +84,11 @@ use ccineud_util::id::Id;
 use ccineud_util::str::Str;
 
 use crate::clock::{Clock, TickInfo};
-use crate::connection::ConnectionManager;
-use crate::content::ContentPack;
-use crate::host::{ConnectionId, FileIoManager, FileRequestId, HostEvent};
+use crate::connection::{ConnectionManager, FileIntent};
+use crate::content::{find_pack, ContentPack};
+use crate::host::{ConnectionId, FileIoManager, FileRequestId, HostError, HostEvent};
 use crate::settings::Settings;
-use crate::world::{AdvanceError, CircuitBuildError, WorldCircuit};
+use crate::world::{AdvanceError, CircuitBuildError, StepControl, WorldCircuit};
 
 /// Main-side extra data of one open document: everything main keeps that is not
 /// part of the shared [`ccineud_common::world::SharedDocumentPart`].
@@ -1897,6 +1898,93 @@ fn ready_sessions(conn: &ConnectionManager) -> Vec<ConnectionId> {
         .collect()
 }
 
+/// Sends one message to a live session and closes it when the outbox rejects it.
+fn send_message(conn: &mut ConnectionManager, connection: ConnectionId, message: ServerToClient) {
+    if let Some(session) = conn.get_mut(connection) {
+        session.send_or_close(message);
+    }
+}
+
+/// The introduction of one open document.
+fn new_document_message(doc: DocId, document: &Document<ServerDocumentPart>) -> ServerToClient {
+    ServerToClient::NewDocument {
+        doc,
+        behavior: document.shared.world.behavior_pack().clone(),
+        terrain: document.shared.world.data.terrain.clone(),
+        sim: document.shared.world.data.sim.clone(),
+        title: document.shared.title.clone(),
+        path: document.shared.path.clone(),
+        dirty: document.shared.dirty,
+    }
+}
+
+/// Introduces one document and replays its objects to every ready session.
+fn broadcast_document(
+    conn: &mut ConnectionManager,
+    doc: DocId,
+    document: &Document<ServerDocumentPart>,
+) {
+    let replay = ServerDocumentPart::replay(document);
+    for connection in ready_sessions(conn) {
+        send_message(conn, connection, new_document_message(doc, document));
+        for update in &replay {
+            send_message(
+                conn,
+                connection,
+                ServerToClient::DocumentUpdate {
+                    doc,
+                    update: update.clone(),
+                },
+            );
+        }
+    }
+}
+
+/// One failed save reply.
+fn saved_failure(request: RequestId, doc: DocId, code: u16, message: &str) -> ServerToClient {
+    ServerToClient::Saved {
+        request,
+        doc,
+        outcome: SaveOutcome {
+            ok: false,
+            code,
+            path: None,
+            message: Some(Box::from(message)),
+        },
+    }
+}
+
+/// Stable reply code of one host failure.
+fn host_error_code(error: &HostError) -> u16 {
+    match error {
+        HostError::NotFound => 7,
+        HostError::Io(_) => 8,
+        HostError::TooLarge { .. } => 9,
+        HostError::Cancelled => 10,
+    }
+}
+
+/// Stable reply code of one storage failure.
+fn storage_error_code(error: &StorageError) -> u16 {
+    match error {
+        StorageError::Malformed => 1,
+        StorageError::VersionMismatch { .. } => 2,
+        StorageError::ContentMismatch => 3,
+        StorageError::InvalidConfig => 4,
+        StorageError::StateMismatch => 5,
+        StorageError::Encode => 6,
+    }
+}
+
+/// File stem used as the title of an opened document.
+fn file_stem(path: &str) -> Box<str> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(index) => name[..index].into(),
+        None => name.into(),
+    }
+}
+
 /// The first request that stopped a sequential request list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartialFailure {
@@ -1961,14 +2049,26 @@ pub enum WorkspaceError {
 impl WorkspaceError {
     /// Stable error code used by `CommandResult::Rejected`.
     pub fn code(&self) -> u16 {
-        let _ = self;
-        todo!("map the error to a stable code")
+        match self {
+            WorkspaceError::Vacant => 1,
+            WorkspaceError::Occupied => 2,
+            WorkspaceError::RuntimeMismatch(_) => 3,
+            WorkspaceError::Terrain(TerrainError::NoTerrain) => 4,
+            WorkspaceError::Terrain(TerrainError::UnknownTile) => 5,
+            WorkspaceError::Terrain(TerrainError::Invariant(_)) => 6,
+            WorkspaceError::World(_) => 7,
+            WorkspaceError::UnknownIdentity => 8,
+            WorkspaceError::IdentityNotFresh => 9,
+            WorkspaceError::BadParameter(_) => 10,
+            WorkspaceError::Unsupported(_) => 11,
+            WorkspaceError::Core(_) => 12,
+            WorkspaceError::Invariant(_) => 13,
+        }
     }
 
     /// English fallback for a reply; the client localizes by [`Self::code`].
     pub fn message(&self) -> Box<str> {
-        let _ = self;
-        todo!("return the English fallback message")
+        self.to_string().into_boxed_str()
     }
 }
 
@@ -2107,8 +2207,117 @@ impl ServerWorkspace {
         packs: &[ContentPack],
         settings: &Settings,
     ) -> Result<CommandOutcome, WorkspaceError> {
-        let _ = (self, command, packs, settings);
-        todo!("apply one workspace command")
+        match command {
+            WorkspaceCommand::NewDocument { name, pack, preset } => {
+                let content =
+                    find_pack(packs, &pack).ok_or(WorkspaceError::BadParameter("pack"))?;
+                let preset = match preset {
+                    Some(key) => content
+                        .behavior
+                        .map_preset
+                        .find(&key)
+                        .and_then(|id| content.behavior.map_preset.get(id))
+                        .ok_or(WorkspaceError::BadParameter("preset"))?
+                        .clone(),
+                    None => {
+                        let id = content
+                            .default_preset
+                            .ok_or(WorkspaceError::BadParameter("preset"))?;
+                        content
+                            .behavior
+                            .map_preset
+                            .get(id)
+                            .ok_or(WorkspaceError::BadParameter("preset"))?
+                            .clone()
+                    }
+                };
+                settings
+                    .config
+                    .validate()
+                    .map_err(|_| WorkspaceError::BadParameter("settings.config"))?;
+                let mut world = World::new(content.behavior.clone());
+                world
+                    .apply_preset(&preset)
+                    .map_err(WorkspaceError::Terrain)?;
+                let circuit =
+                    WorldCircuit::new(&world, settings.config.clone(), StepControl::from(settings))
+                        .map_err(|error| match error {
+                            CircuitBuildError::Config(_) => {
+                                WorkspaceError::BadParameter("settings.config")
+                            }
+                            other => WorkspaceError::Core(other.to_string().into_boxed_str()),
+                        })?;
+                let extra = ServerDocumentPart::new(circuit)?;
+                let title = name.unwrap_or_else(|| {
+                    Str::Dynamic(format!("untitled {}", self.next_doc + 1).into_boxed_str())
+                });
+                let document = Document {
+                    shared: SharedDocumentPart {
+                        world,
+                        title,
+                        path: None,
+                        dirty: false,
+                    },
+                    extra,
+                };
+                let doc = self.insert_document(document)?;
+                Ok(CommandOutcome {
+                    doc: Some(doc),
+                    created: Vec::new(),
+                    partial: None,
+                })
+            }
+            WorkspaceCommand::CloseDocument { doc } => {
+                if self.ws.remove(doc).is_none() {
+                    return Err(WorkspaceError::Vacant);
+                }
+                Ok(CommandOutcome {
+                    doc: Some(doc),
+                    created: Vec::new(),
+                    partial: None,
+                })
+            }
+            WorkspaceCommand::DocumentRequest { doc, request } => {
+                let Some(document) = self.ws.get_mut(doc) else {
+                    return Err(WorkspaceError::Vacant);
+                };
+                if request.is_empty() {
+                    return Err(WorkspaceError::BadParameter("request"));
+                }
+                let outcome = ServerDocumentPart::apply_requests(document, &request);
+                Ok(CommandOutcome {
+                    doc: Some(doc),
+                    created: outcome.created,
+                    partial: outcome.partial,
+                })
+            }
+            WorkspaceCommand::Simulation { doc, command } => {
+                let Some(document) = self.ws.get_mut(doc) else {
+                    return Err(WorkspaceError::Vacant);
+                };
+                ServerDocumentPart::apply_sim_command(
+                    &mut document.extra,
+                    &mut document.shared,
+                    command,
+                )?;
+                Ok(CommandOutcome {
+                    doc: Some(doc),
+                    created: Vec::new(),
+                    partial: None,
+                })
+            }
+            WorkspaceCommand::RequestFrame { doc } => {
+                let Some(document) = self.ws.get_mut(doc) else {
+                    return Err(WorkspaceError::Vacant);
+                };
+                document.extra.frame_requested = true;
+                Ok(CommandOutcome {
+                    doc: Some(doc),
+                    created: Vec::new(),
+                    partial: None,
+                })
+            }
+        }
     }
 
     /// Inserts a document and returns its freshly allocated identity.
@@ -2119,8 +2328,12 @@ impl ServerWorkspace {
         &mut self,
         document: Document<ServerDocumentPart>,
     ) -> Result<DocId, WorkspaceError> {
-        let _ = (self, document);
-        todo!("allocate a DocId and append the document")
+        let doc = DocId::new(self.next_doc);
+        if !self.ws.insert(doc, document) {
+            return Err(WorkspaceError::Occupied);
+        }
+        self.next_doc += 1;
+        Ok(doc)
     }
 
     /// Builds the complete snapshot a new session needs.
@@ -2131,8 +2344,14 @@ impl ServerWorkspace {
     /// A new session starts from an empty replica, so this is the only way it
     /// learns the current state without a whole-workspace message.
     pub fn snapshot(&self) -> Vec<ServerToClient> {
-        let _ = self;
-        todo!("emit NewDocument plus the replay stream of every open document")
+        let mut messages = Vec::new();
+        for (doc, document) in &self.ws.docs {
+            messages.push(new_document_message(*doc, document));
+            for update in ServerDocumentPart::replay(document) {
+                messages.push(ServerToClient::DocumentUpdate { doc: *doc, update });
+            }
+        }
+        messages
     }
 
     /// Advances the whole workspace by one tick.
@@ -2200,8 +2419,392 @@ impl ServerWorkspace {
         packs: &[ContentPack],
         settings: &Settings,
     ) {
-        let _ = (self, events, clock, conn, file_io, packs, settings);
-        todo!("apply file events and commands, tick documents, queue file requests, broadcast updates and remove closed documents")
+        let mut disconnected: Vec<ConnectionId> = Vec::new();
+        for event in events {
+            if let HostEvent::Disconnected { connection } = event {
+                disconnected.push(*connection);
+            }
+        }
+        if !disconnected.is_empty() {
+            self.pending_files.retain(|_, pending| match pending {
+                PendingFileRequest::Open { connection, .. } => !disconnected.contains(connection),
+                PendingFileRequest::Save { .. } => true,
+            });
+        }
+        for event in events {
+            match event {
+                HostEvent::FileRead { request, result } => {
+                    self.apply_file_read(*request, result, conn, settings);
+                }
+                HostEvent::FileWritten { request, result } => {
+                    self.apply_file_written(*request, result, conn);
+                }
+                _ => {}
+            }
+        }
+
+        let intents = conn.intents().to_vec();
+        let mut closed: Vec<DocId> = Vec::new();
+        for intent in intents {
+            let outcome = self.apply_command(intent.command.clone(), packs, settings);
+            if let Ok(applied) = &outcome {
+                match &intent.command {
+                    WorkspaceCommand::NewDocument { .. } => {
+                        if let Some(doc) = applied.doc {
+                            if let Some(document) = self.ws.get(doc) {
+                                broadcast_document(conn, doc, document);
+                            }
+                        }
+                    }
+                    WorkspaceCommand::CloseDocument { doc } => {
+                        for connection in ready_sessions(conn) {
+                            send_message(
+                                conn,
+                                connection,
+                                ServerToClient::CloseDocument { doc: *doc },
+                            );
+                        }
+                        self.fail_pending_saves(*doc, conn);
+                        closed.push(*doc);
+                    }
+                    _ => {}
+                }
+            }
+            let result = match outcome {
+                Ok(applied) => {
+                    let CommandOutcome {
+                        doc,
+                        created,
+                        partial,
+                    } = applied;
+                    match partial {
+                        Some(failure) => CommandResult::PartiallyApplied {
+                            doc,
+                            created,
+                            failed_request: failure.request_index,
+                            code: failure.error.code(),
+                            message: failure.error.message(),
+                        },
+                        None => CommandResult::Applied { doc, created },
+                    }
+                }
+                Err(error) => CommandResult::Rejected {
+                    doc: intent.command.doc(),
+                    code: error.code(),
+                    message: error.message(),
+                },
+            };
+            send_message(
+                conn,
+                intent.connection,
+                ServerToClient::CommandResult {
+                    request: intent.request,
+                    result,
+                },
+            );
+        }
+
+        let file_intents = conn.file_intents().to_vec();
+        for intent in &file_intents {
+            if let FileIntent::Open {
+                connection,
+                request,
+                path,
+            } = intent
+            {
+                if disconnected.contains(connection) {
+                    continue;
+                }
+                match conn.get(*connection) {
+                    Some(session) if session.is_ready() => {}
+                    _ => continue,
+                }
+                let pending = file_io.read(path.clone());
+                self.pending_files.insert(
+                    pending,
+                    PendingFileRequest::Open {
+                        connection: *connection,
+                        request: *request,
+                        path: path.clone(),
+                    },
+                );
+            }
+        }
+
+        let has_clock = events
+            .iter()
+            .any(|event| matches!(event, HostEvent::Clock { .. }));
+        if has_clock {
+            let info = clock.info();
+            for (doc, document) in self.ws.docs.iter_mut() {
+                let _ = ServerDocumentPart::tick(*doc, document, &info, conn);
+            }
+        }
+
+        for intent in &file_intents {
+            if let FileIntent::Save {
+                connection,
+                request,
+                doc,
+                path,
+            } = intent
+            {
+                self.queue_save(*connection, *request, *doc, path.as_deref(), file_io, conn);
+            }
+        }
+
+        for doc in closed {
+            self.ws.remove(doc);
+        }
+
+        for (doc, document) in self.ws.docs.iter_mut() {
+            let updates = ServerDocumentPart::take_updates(document);
+            if updates.is_empty() {
+                continue;
+            }
+            let sessions = ready_sessions(conn);
+            for update in updates {
+                for connection in &sessions {
+                    send_message(
+                        conn,
+                        *connection,
+                        ServerToClient::DocumentUpdate {
+                            doc: *doc,
+                            update: update.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Handles one completed read and inserts the decoded document.
+    fn apply_file_read(
+        &mut self,
+        id: FileRequestId,
+        result: &Result<Box<[u8]>, HostError>,
+        conn: &mut ConnectionManager,
+        settings: &Settings,
+    ) {
+        let Some(pending) = self.pending_files.get(&id) else {
+            return;
+        };
+        let PendingFileRequest::Open {
+            connection,
+            request,
+            path,
+        } = pending
+        else {
+            return;
+        };
+        let (connection, request, path) = (*connection, *request, path.clone());
+        self.pending_files.remove(&id);
+
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                send_message(
+                    conn,
+                    connection,
+                    ServerToClient::OpenFailed {
+                        request,
+                        path,
+                        code: host_error_code(error),
+                        message: error.to_string().into_boxed_str(),
+                    },
+                );
+                return;
+            }
+        };
+        let mut document = match storage::decode(bytes, StepControl::from(settings)) {
+            Ok(document) => document,
+            Err(error) => {
+                send_message(
+                    conn,
+                    connection,
+                    ServerToClient::OpenFailed {
+                        request,
+                        path,
+                        code: storage_error_code(&error),
+                        message: error.to_string().into_boxed_str(),
+                    },
+                );
+                return;
+            }
+        };
+        document.shared.title = Str::Dynamic(file_stem(&path));
+        document.shared.path = Some(Str::Dynamic(path.clone()));
+        document.shared.dirty = false;
+        document.shared.world.data.sim.status = DocumentStatus::Paused;
+        match self.insert_document(document) {
+            Ok(doc) => {
+                if let Some(document) = self.ws.get(doc) {
+                    broadcast_document(conn, doc, document);
+                }
+                send_message(
+                    conn,
+                    connection,
+                    ServerToClient::CommandResult {
+                        request,
+                        result: CommandResult::Applied {
+                            doc: Some(doc),
+                            created: Vec::new(),
+                        },
+                    },
+                );
+            }
+            Err(error) => {
+                send_message(
+                    conn,
+                    connection,
+                    ServerToClient::OpenFailed {
+                        request,
+                        path,
+                        code: error.code(),
+                        message: error.message(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Handles one completed write and updates the tab metadata.
+    fn apply_file_written(
+        &mut self,
+        id: FileRequestId,
+        result: &Result<(), HostError>,
+        conn: &mut ConnectionManager,
+    ) {
+        let Some(pending) = self.pending_files.get(&id) else {
+            return;
+        };
+        let PendingFileRequest::Save {
+            connection,
+            request,
+            doc,
+            path,
+        } = pending
+        else {
+            return;
+        };
+        let (connection, request, doc, path) = (*connection, *request, *doc, path.clone());
+        self.pending_files.remove(&id);
+
+        match result {
+            Ok(()) => {
+                if let Some(document) = self.ws.get_mut(doc) {
+                    document.shared.path = Some(Str::Dynamic(path.clone()));
+                    document.shared.dirty = false;
+                    document.extra.pending_updates.push(DocumentDelta::Meta {
+                        title: document.shared.title.clone(),
+                        path: document.shared.path.clone(),
+                        dirty: false,
+                    });
+                }
+                send_message(
+                    conn,
+                    connection,
+                    ServerToClient::Saved {
+                        request,
+                        doc,
+                        outcome: SaveOutcome {
+                            ok: true,
+                            code: 0,
+                            path: Some(path),
+                            message: None,
+                        },
+                    },
+                );
+            }
+            Err(error) => {
+                send_message(
+                    conn,
+                    connection,
+                    saved_failure(request, doc, host_error_code(error), &error.to_string()),
+                );
+            }
+        }
+    }
+
+    /// Encodes one document and queues the host write for it.
+    fn queue_save(
+        &mut self,
+        connection: ConnectionId,
+        request: RequestId,
+        doc: DocId,
+        path: Option<&str>,
+        file_io: &mut FileIoManager,
+        conn: &mut ConnectionManager,
+    ) {
+        let Some(document) = self.ws.get(doc) else {
+            send_message(
+                conn,
+                connection,
+                saved_failure(request, doc, 1, "document is not open"),
+            );
+            return;
+        };
+        let destination: Box<str> = match path {
+            Some(path) => Box::from(path),
+            None => match &document.shared.path {
+                Some(path) => Box::from(path.as_str()),
+                None => {
+                    send_message(
+                        conn,
+                        connection,
+                        saved_failure(request, doc, 1, "document has no path"),
+                    );
+                    return;
+                }
+            },
+        };
+        let bytes = match storage::encode(document) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                send_message(
+                    conn,
+                    connection,
+                    saved_failure(request, doc, storage_error_code(&error), &error.to_string()),
+                );
+                return;
+            }
+        };
+        let pending = file_io.write(destination.clone(), bytes.into_boxed_slice());
+        self.pending_files.insert(
+            pending,
+            PendingFileRequest::Save {
+                connection,
+                request,
+                doc,
+                path: destination,
+            },
+        );
+    }
+
+    /// Answers every in-flight save of a document that was just closed.
+    fn fail_pending_saves(&mut self, doc: DocId, conn: &mut ConnectionManager) {
+        let failed: Vec<FileRequestId> = self
+            .pending_files
+            .iter()
+            .filter(|(_, pending)| matches!(pending, PendingFileRequest::Save { doc: target, .. } if *target == doc))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in failed {
+            let Some(PendingFileRequest::Save {
+                connection,
+                request,
+                doc: target,
+                ..
+            }) = self.pending_files.remove(&id)
+            else {
+                continue;
+            };
+            send_message(
+                conn,
+                connection,
+                saved_failure(request, target, 1, "document is not open"),
+            );
+        }
     }
 }
 
@@ -2262,9 +2865,10 @@ impl core::fmt::Display for StorageError {
 /// netlist or a state that does not match it; the workspace is never handed a
 /// half-decoded document.
 pub mod storage {
-    use ccineud_common::world::Document;
+    use ccineud_common::world::{Document, DocumentStatus, SharedDocumentPart};
+    use ccineud_util::io::{Decode, Encode};
 
-    use crate::world::StepControl;
+    use crate::world::{CircuitLoadError, StepControl, WorldCircuit};
 
     use super::{ServerDocumentPart, StorageError};
 
@@ -2276,8 +2880,21 @@ pub mod storage {
 
     /// Encodes one document file.
     pub fn encode(document: &Document<ServerDocumentPart>) -> Result<Vec<u8>, StorageError> {
-        let _ = document;
-        todo!("write the magic, version, shared part and core configuration/state")
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC);
+        VERSION
+            .encode(&mut bytes)
+            .map_err(|_| StorageError::Encode)?;
+        document
+            .shared
+            .encode(&mut bytes)
+            .map_err(|_| StorageError::Encode)?;
+        document
+            .extra
+            .circuit
+            .save(&mut bytes)
+            .map_err(|_| StorageError::Encode)?;
+        Ok(bytes)
     }
 
     /// Decodes one document file.
@@ -2303,33 +2920,68 @@ pub mod storage {
         bytes: &[u8],
         step: StepControl,
     ) -> Result<Document<ServerDocumentPart>, StorageError> {
-        let _ = (bytes, step);
-        todo!("check the magic and version, decode the shared part, load the circuit and assign identities")
+        if bytes.len() < MAGIC.len() || bytes[..MAGIC.len()] != MAGIC[..] {
+            return Err(StorageError::Malformed);
+        }
+        let mut source = &bytes[MAGIC.len()..];
+        let version = u16::decode(&mut source).map_err(|_| StorageError::Malformed)?;
+        if version != VERSION {
+            return Err(StorageError::VersionMismatch {
+                found: version,
+                expected: VERSION,
+            });
+        }
+        let shared =
+            SharedDocumentPart::decode(&mut source).map_err(|_| StorageError::Malformed)?;
+        let behavior = shared.world.behavior_pack();
+        if behavior.content_hash != behavior.recompute_hash() {
+            return Err(StorageError::ContentMismatch);
+        }
+        let circuit =
+            WorldCircuit::load(&shared.world, &mut source, step).map_err(|error| match error {
+                CircuitLoadError::Codec(_) => StorageError::Malformed,
+                CircuitLoadError::Config(_) => StorageError::InvalidConfig,
+                CircuitLoadError::Core(_) => StorageError::StateMismatch,
+            })?;
+        let extra = ServerDocumentPart::new(circuit).map_err(|_| StorageError::Malformed)?;
+        let mut document = Document { shared, extra };
+        document.shared.world.data.sim.status = DocumentStatus::Paused;
+        document.extra.frame_requested = true;
+        ServerDocumentPart::assign_identities(&mut document);
+        Ok(document)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use ccineud_common::content::{BuiltinContent, ContentSource};
-    use ccineud_common::math::{SchematicPlacement, Transform};
-    use ccineud_common::proto::c2s::SimCommand;
-    use ccineud_common::proto::element::WorldUpdateRequest;
-    use ccineud_common::proto::s2c::DocumentDelta;
-    use ccineud_common::proto::{DocumentIds, ObjId, ObjRef};
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec2, Vec3};
+    use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
+    use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
+    use ccineud_common::proto::s2c::{CommandResult, DocumentDelta, SaveOutcome, ServerToClient};
+    use ccineud_common::proto::{DocumentIds, ObjId, ObjRef, RequestId, PROTOCOL_VERSION};
     use ccineud_common::registry::element::ElementDef;
     use ccineud_common::registry::RegistryId;
+    use ccineud_common::world::terrain::TerrainError;
     use ccineud_common::world::{
         DocId, Document, DocumentStatus, SharedDocumentPart, World, WorldError,
     };
     use ccineud_core::config::Config;
     use ccineud_util::id::Id;
+    use ccineud_util::io::{Decode, Encode};
+    use ccineud_util::packet::{write_packet, Splitter};
     use ccineud_util::str::Str;
 
-    use crate::clock::TickInfo;
+    use crate::clock::{Clock, TickInfo};
     use crate::connection::ConnectionManager;
+    use crate::content::{BuiltinProvider, ContentPack, ContentProvider};
+    use crate::host::{ConnectionId, FileIoManager, FileRequestId, Host, HostError, HostEvent};
+    use crate::settings::Settings;
     use crate::world::{StepControl, WorldCircuit};
 
-    use super::{ServerDocumentPart, WorkspaceError};
+    use super::{storage, ServerDocumentPart, ServerWorkspace, WorkspaceError};
 
     type TestDocument = Document<ServerDocumentPart>;
 
@@ -2697,5 +3349,794 @@ mod tests {
         doc.extra
             .check_invariants(&doc.shared)
             .expect("fresh identities cover the live objects");
+    }
+
+    /// In-memory platform of the workspace tests.
+    #[derive(Debug, Default)]
+    struct TestHost {
+        files: BTreeMap<Box<str>, Vec<u8>>,
+        reads: Vec<(FileRequestId, Box<str>)>,
+        writes: Vec<(FileRequestId, Box<str>, Vec<u8>)>,
+        sent: BTreeMap<ConnectionId, Vec<u8>>,
+    }
+
+    impl TestHost {
+        /// Builds the completions of every queued request and performs them.
+        fn complete(&mut self) -> Vec<HostEvent> {
+            let mut events = Vec::new();
+            for (request, path) in self.reads.drain(..) {
+                let result = match self.files.get(&path) {
+                    Some(bytes) => Ok(bytes.clone().into_boxed_slice()),
+                    None => Err(HostError::NotFound),
+                };
+                events.push(HostEvent::FileRead { request, result });
+            }
+            for (request, path, bytes) in self.writes.drain(..) {
+                self.files.insert(path, bytes);
+                events.push(HostEvent::FileWritten {
+                    request,
+                    result: Ok(()),
+                });
+            }
+            events
+        }
+
+        /// Splits and decodes everything sent to one connection since the last
+        /// call.
+        fn take_sent(&mut self, connection: ConnectionId) -> Vec<ServerToClient> {
+            let bytes = self.sent.remove(&connection).unwrap_or_default();
+            let mut packets: Vec<Vec<u8>> = Vec::new();
+            let mut splitter = Splitter::new();
+            splitter
+                .on_data(&bytes, |packet| packets.push(packet.to_vec()))
+                .expect("the server splits its own frames");
+            packets
+                .iter()
+                .map(|packet| {
+                    let mut source: &[u8] = packet;
+                    ServerToClient::decode(&mut source).expect("a server frame decodes")
+                })
+                .collect()
+        }
+    }
+
+    impl Host for TestHost {
+        fn send(&mut self, connection: ConnectionId, frame: &[u8]) {
+            self.sent
+                .entry(connection)
+                .or_default()
+                .extend_from_slice(frame);
+        }
+
+        fn close_connection(&mut self, _connection: ConnectionId) {}
+
+        fn read_file(&mut self, request: FileRequestId, path: &str) {
+            self.reads.push((request, path.into()));
+        }
+
+        fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]) {
+            self.writes.push((request, path.into(), bytes.to_vec()));
+        }
+    }
+
+    /// The documented tick order without the composition root.
+    struct TestServer {
+        workspace: ServerWorkspace,
+        conn: ConnectionManager,
+        clock: Clock,
+        file_io: FileIoManager,
+        packs: Vec<ContentPack>,
+        settings: Settings,
+        host: TestHost,
+        clock_millis: u64,
+        next_connection: u32,
+    }
+
+    impl TestServer {
+        fn new() -> TestServer {
+            TestServer {
+                workspace: ServerWorkspace::new(),
+                conn: ConnectionManager::new(),
+                clock: Clock::default(),
+                file_io: FileIoManager::new(),
+                packs: builtin_packs(),
+                settings: Settings::default(),
+                host: TestHost::default(),
+                clock_millis: 0,
+                next_connection: 0,
+            }
+        }
+
+        fn tick(&mut self, events: Vec<HostEvent>) {
+            self.clock.tick(&events);
+            self.workspace.tick(
+                &events,
+                &self.clock,
+                &mut self.conn,
+                &mut self.file_io,
+                &self.packs,
+                &self.settings,
+            );
+            self.conn
+                .tick(&events, &self.workspace, &self.packs, &mut self.host);
+            self.file_io.publish(&mut self.host);
+        }
+
+        fn connect(&mut self) -> ConnectionId {
+            let connection = ConnectionId(self.next_connection);
+            self.next_connection += 1;
+            self.tick(vec![HostEvent::Connected { connection }]);
+            connection
+        }
+
+        fn connect_ready(&mut self) -> ConnectionId {
+            let connection = self.connect();
+            self.hello(connection);
+            let messages = self.take(connection);
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, ServerToClient::Welcome)),
+                "the handshake is accepted"
+            );
+            connection
+        }
+
+        fn hello(&mut self, connection: ConnectionId) {
+            self.deliver(
+                connection,
+                ClientToServer::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                },
+            );
+        }
+
+        fn deliver(&mut self, connection: ConnectionId, message: ClientToServer) {
+            let mut payload = Vec::new();
+            message
+                .encode(&mut payload)
+                .expect("a client message encodes");
+            let mut frame = Vec::new();
+            write_packet(&mut frame, &payload).expect("the frame prefix is written");
+            self.tick(vec![HostEvent::Message {
+                connection,
+                frame: frame.into_boxed_slice(),
+            }]);
+        }
+
+        fn take(&mut self, connection: ConnectionId) -> Vec<ServerToClient> {
+            self.host.take_sent(connection)
+        }
+
+        fn clock_tick(&mut self) {
+            self.clock_millis += 100;
+            self.tick(vec![HostEvent::Clock {
+                now_millis: self.clock_millis,
+            }]);
+        }
+
+        fn command(
+            &mut self,
+            connection: ConnectionId,
+            request: RequestId,
+            command: WorkspaceCommand,
+        ) {
+            self.deliver(connection, ClientToServer::Command { request, command });
+        }
+
+        fn new_document(&mut self, connection: ConnectionId, request: RequestId) -> DocId {
+            self.command(
+                connection,
+                request,
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("builtin"),
+                    preset: Some(Box::from("preset.flat")),
+                },
+            );
+            self.tick(Vec::new());
+            let messages = self.take(connection);
+            let Some(CommandResult::Applied { doc: Some(doc), .. }) =
+                command_result(&messages, request)
+            else {
+                panic!("the new document is applied: {messages:?}");
+            };
+            *doc
+        }
+    }
+
+    fn builtin_packs() -> Vec<ContentPack> {
+        let mut provider = BuiltinProvider::new();
+        provider.load().expect("the builtin pack loads")
+    }
+
+    fn command_result(messages: &[ServerToClient], request: RequestId) -> Option<&CommandResult> {
+        messages.iter().find_map(|message| match message {
+            ServerToClient::CommandResult {
+                request: answered,
+                result,
+            } if *answered == request => Some(result),
+            _ => None,
+        })
+    }
+
+    fn saved(messages: &[ServerToClient], request: RequestId) -> Option<&SaveOutcome> {
+        messages.iter().find_map(|message| match message {
+            ServerToClient::Saved {
+                request: answered,
+                outcome,
+                ..
+            } if *answered == request => Some(outcome),
+            _ => None,
+        })
+    }
+
+    fn introduced(messages: &[ServerToClient], doc: DocId) -> Option<&ServerToClient> {
+        messages.iter().find(|message| {
+            matches!(message, ServerToClient::NewDocument { doc: introduced, .. } if *introduced == doc)
+        })
+    }
+
+    fn world_update_counts(messages: &[ServerToClient], doc: DocId) -> (usize, usize) {
+        let mut elements = 0;
+        let mut lines = 0;
+        for message in messages {
+            let ServerToClient::DocumentUpdate {
+                doc: target,
+                update: DocumentDelta::World(update),
+            } = message
+            else {
+                continue;
+            };
+            if *target != doc {
+                continue;
+            }
+            match update {
+                WorldUpdate::NewElement { .. } => elements += 1,
+                WorldUpdate::NewLine { .. } => lines += 1,
+                _ => {}
+            }
+        }
+        (elements, lines)
+    }
+
+    fn placed_element(proto: RegistryId<ElementDef>, offset: f32) -> WorldUpdateRequest {
+        WorldUpdateRequest::NewElement {
+            proto,
+            transform: Transform::at(Vec3::new(offset, 0.0, 0.0)),
+            schematic: SchematicPlacement {
+                pos: Vec2::new(offset, 0.0),
+                yaw: 0.0,
+            },
+            name: None,
+            params: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn workspace_error_codes_follow_the_stable_table() {
+        let cases = [
+            (WorkspaceError::Vacant, 1),
+            (WorkspaceError::Occupied, 2),
+            (WorkspaceError::RuntimeMismatch("x"), 3),
+            (WorkspaceError::Terrain(TerrainError::NoTerrain), 4),
+            (WorkspaceError::Terrain(TerrainError::UnknownTile), 5),
+            (WorkspaceError::Terrain(TerrainError::Invariant("x")), 6),
+            (WorkspaceError::World(WorldError::Vacant), 7),
+            (WorkspaceError::UnknownIdentity, 8),
+            (WorkspaceError::IdentityNotFresh, 9),
+            (WorkspaceError::BadParameter("x"), 10),
+            (WorkspaceError::Unsupported("x"), 11),
+            (WorkspaceError::Core("x".into()), 12),
+            (WorkspaceError::Invariant("x"), 13),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code(), code, "code of {error:?}");
+            assert_eq!(error.message().as_ref(), error.to_string());
+        }
+    }
+
+    #[test]
+    fn a_document_round_trips_through_the_workspace_and_storage() {
+        let mut server = TestServer::new();
+        let client = server.connect_ready();
+        let doc = server.new_document(client, RequestId::new(0));
+
+        let bus = server.packs[0]
+            .behavior
+            .element_def
+            .find("element.bus")
+            .expect("the builtin pack defines a bus");
+        let line = server.packs[0]
+            .behavior
+            .line_def
+            .find("line.overhead")
+            .expect("the builtin pack defines a line");
+
+        let request = RequestId::new(1);
+        server.command(
+            client,
+            request,
+            WorkspaceCommand::DocumentRequest {
+                doc,
+                request: vec![placed_element(bus, 0.0), placed_element(bus, 12.0)],
+            },
+        );
+        server.tick(Vec::new());
+        let messages = server.take(client);
+        let Some(CommandResult::Applied {
+            doc: Some(answered),
+            created,
+        }) = command_result(&messages, request)
+        else {
+            panic!("the element edit is applied");
+        };
+        assert_eq!(*answered, doc);
+        assert_eq!(created.len(), 2);
+        let (ObjRef::Element(first), ObjRef::Element(second)) =
+            (created[0].object, created[1].object)
+        else {
+            panic!("the edit creates two elements");
+        };
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                ServerToClient::DocumentUpdate {
+                    doc: target,
+                    update: DocumentDelta::World(WorldUpdate::NewElement { .. }),
+                } if *target == doc
+            )),
+            "the authoritative update stream echoes the edit"
+        );
+
+        let request = RequestId::new(2);
+        server.command(
+            client,
+            request,
+            WorkspaceCommand::DocumentRequest {
+                doc,
+                request: vec![WorldUpdateRequest::NewLine {
+                    proto: line,
+                    from_element: first,
+                    from_port: 0,
+                    to_element: second,
+                    to_port: 0,
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: None,
+                    schematic: None,
+                    group: None,
+                }],
+            },
+        );
+        server.tick(Vec::new());
+        let messages = server.take(client);
+        assert!(matches!(
+            command_result(&messages, request),
+            Some(CommandResult::Applied { created, .. }) if created.len() == 1
+        ));
+
+        // A late session starts from an empty replica and receives the whole
+        // snapshot: `NewDocument` first, then the replay stream.
+        let late = server.connect();
+        server.hello(late);
+        let messages = server.take(late);
+        assert!(
+            introduced(&messages, doc).is_some(),
+            "the snapshot introduces the document"
+        );
+        let (elements, lines) = world_update_counts(&messages, doc);
+        assert_eq!((elements, lines), (2, 1));
+        let introduction_index = messages
+            .iter()
+            .position(|message| {
+                matches!(message, ServerToClient::NewDocument { doc: target, .. } if *target == doc)
+            })
+            .expect("the snapshot introduces the document");
+        let first_update = messages
+            .iter()
+            .position(|message| matches!(message, ServerToClient::DocumentUpdate { .. }))
+            .expect("the replay stream follows");
+        assert!(introduction_index < first_update);
+
+        // Run the document for five clock ticks; each one advances 0.1 s.
+        let request = RequestId::new(3);
+        server.command(
+            client,
+            request,
+            WorkspaceCommand::Simulation {
+                doc,
+                command: SimCommand::Run,
+            },
+        );
+        server.tick(Vec::new());
+        let messages = server.take(client);
+        assert!(matches!(
+            command_result(&messages, request),
+            Some(CommandResult::Applied { doc: Some(answered), .. }) if *answered == doc
+        ));
+        for _ in 0..5 {
+            server.clock_tick();
+        }
+        let (live_time, live_elements, live_lines, live_nets) = {
+            let live = server
+                .workspace
+                .ws
+                .get(doc)
+                .expect("the document stays open");
+            assert_eq!(live.shared.world.data.sim.status, DocumentStatus::Running);
+            (
+                live.shared.world.data.sim.time,
+                live.shared.world.data.elements.iter().count(),
+                live.shared.world.data.lines.iter().count(),
+                live.shared.world.data.nets.iter().count(),
+            )
+        };
+        assert!(
+            (live_time - 0.5).abs() < 1e-9,
+            "simulation time is {live_time}"
+        );
+        assert_eq!((live_elements, live_lines), (2, 1));
+
+        // Save: the workspace encodes the document and queues one host write.
+        let path = "docs/grid.ceineud";
+        let request = RequestId::new(4);
+        server.deliver(
+            client,
+            ClientToServer::Save {
+                request,
+                doc,
+                path: Some(Box::from(path)),
+            },
+        );
+        server.tick(Vec::new());
+        assert_eq!(server.host.writes.len(), 1, "one host write is queued");
+        let (_, written_path, bytes) = server.host.writes[0].clone();
+        assert_eq!(written_path.as_ref(), path);
+        assert!(bytes.starts_with(&storage::MAGIC));
+
+        let events = server.host.complete();
+        server.tick(events);
+        let messages = server.take(client);
+        let outcome = saved(&messages, request).expect("the save is answered once");
+        assert!(outcome.ok);
+        assert_eq!(outcome.path.as_deref(), Some(path));
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                ServerToClient::DocumentUpdate {
+                    doc: target,
+                    update: DocumentDelta::Meta { path: Some(recorded), dirty: false, .. },
+                } if *target == doc && recorded.as_str() == path
+            )),
+            "a successful save announces the new metadata"
+        );
+
+        // The bytes decode back into the same terrain, simulation time and
+        // object set.
+        let decoded = storage::decode(&bytes, StepControl::from(&server.settings))
+            .expect("the saved bytes decode");
+        let live = server
+            .workspace
+            .ws
+            .get(doc)
+            .expect("the document stays open");
+        assert_eq!(
+            decoded.shared.world.data.terrain,
+            live.shared.world.data.terrain
+        );
+        assert!((decoded.shared.world.data.sim.time - live_time).abs() < 1e-12);
+        assert_eq!(
+            decoded.shared.world.data.sim.status,
+            DocumentStatus::Paused,
+            "opening normalizes the run state"
+        );
+        assert_eq!(
+            decoded.shared.world.data.elements.iter().count(),
+            live_elements
+        );
+        assert_eq!(decoded.shared.world.data.lines.iter().count(), live_lines);
+        assert_eq!(decoded.shared.world.data.nets.iter().count(), live_nets);
+        assert_eq!(decoded.shared.title.as_str(), "untitled 1");
+        assert!(
+            decoded.shared.path.is_none(),
+            "the bytes carry the metadata of the encoding tick, before the write completion"
+        );
+        decoded
+            .extra
+            .check_invariants(&decoded.shared)
+            .expect("the decoded identities cover the live objects");
+    }
+
+    #[test]
+    fn document_creation_rejects_bad_pack_preset_and_config_without_inserting() {
+        let packs = builtin_packs();
+        let settings = Settings::default();
+        let mut workspace = ServerWorkspace::new();
+
+        assert_eq!(
+            workspace.apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("missing"),
+                    preset: None,
+                },
+                &packs,
+                &settings,
+            ),
+            Err(WorkspaceError::BadParameter("pack"))
+        );
+        assert_eq!(
+            workspace.apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("builtin"),
+                    preset: Some(Box::from("missing")),
+                },
+                &packs,
+                &settings,
+            ),
+            Err(WorkspaceError::BadParameter("preset"))
+        );
+
+        let mut no_default = packs.clone();
+        no_default[0].default_preset = None;
+        assert_eq!(
+            workspace.apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("builtin"),
+                    preset: None,
+                },
+                &no_default,
+                &settings,
+            ),
+            Err(WorkspaceError::BadParameter("preset"))
+        );
+
+        let bad_config = Settings {
+            config: Config {
+                max_iter: 0,
+                ..Config::default()
+            },
+            ..settings.clone()
+        };
+        assert_eq!(
+            workspace.apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("builtin"),
+                    preset: Some(Box::from("preset.flat")),
+                },
+                &packs,
+                &bad_config,
+            ),
+            Err(WorkspaceError::BadParameter("settings.config"))
+        );
+
+        assert!(
+            workspace.snapshot().is_empty(),
+            "a failed creation leaves no document behind"
+        );
+        let outcome = workspace
+            .apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("builtin"),
+                    preset: Some(Box::from("preset.flat")),
+                },
+                &packs,
+                &settings,
+            )
+            .expect("the valid creation succeeds");
+        assert_eq!(
+            outcome.doc,
+            Some(DocId::new(0)),
+            "the failed attempts consumed no identity"
+        );
+    }
+
+    #[test]
+    fn closing_a_document_retires_its_identity() {
+        let packs = builtin_packs();
+        let settings = Settings::default();
+        let mut workspace = ServerWorkspace::new();
+        let doc = workspace
+            .apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: Some(Str::Static("grid")),
+                    pack: Box::from("builtin"),
+                    preset: Some(Box::from("preset.flat")),
+                },
+                &packs,
+                &settings,
+            )
+            .expect("creation")
+            .doc
+            .expect("the document identity");
+
+        workspace
+            .apply_command(WorkspaceCommand::CloseDocument { doc }, &packs, &settings)
+            .expect("the close succeeds");
+        assert!(workspace.snapshot().is_empty());
+
+        let bus = packs[0]
+            .behavior
+            .element_def
+            .find("element.bus")
+            .expect("the builtin pack defines a bus");
+        assert_eq!(
+            workspace.apply_command(
+                WorkspaceCommand::DocumentRequest {
+                    doc,
+                    request: vec![new_element(bus)],
+                },
+                &packs,
+                &settings,
+            ),
+            Err(WorkspaceError::Vacant),
+            "a retired identity no longer resolves"
+        );
+        assert_eq!(
+            workspace.apply_command(WorkspaceCommand::RequestFrame { doc }, &packs, &settings,),
+            Err(WorkspaceError::Vacant)
+        );
+
+        let next = workspace
+            .apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("builtin"),
+                    preset: Some(Box::from("preset.flat")),
+                },
+                &packs,
+                &settings,
+            )
+            .expect("a later creation succeeds")
+            .doc
+            .expect("the next document identity");
+        assert_eq!(next, DocId::new(1), "identities are never reused");
+    }
+
+    #[test]
+    fn an_opened_document_is_decoded_and_announced() {
+        let mut server = TestServer::new();
+        let client = server.connect_ready();
+        let doc = server.new_document(client, RequestId::new(0));
+
+        let bus = server.packs[0]
+            .behavior
+            .element_def
+            .find("element.bus")
+            .expect("the builtin pack defines a bus");
+        let request = RequestId::new(1);
+        server.command(
+            client,
+            request,
+            WorkspaceCommand::DocumentRequest {
+                doc,
+                request: vec![placed_element(bus, 0.0)],
+            },
+        );
+        server.tick(Vec::new());
+        server.take(client);
+
+        let path = "grids/saved.ceineud";
+        let request = RequestId::new(2);
+        server.deliver(
+            client,
+            ClientToServer::Save {
+                request,
+                doc,
+                path: Some(Box::from(path)),
+            },
+        );
+        server.tick(Vec::new());
+        let events = server.host.complete();
+        server.tick(events);
+        server.take(client);
+
+        let request = RequestId::new(3);
+        server.deliver(
+            client,
+            ClientToServer::OpenDocument {
+                request,
+                path: Box::from(path),
+            },
+        );
+        server.tick(Vec::new());
+        assert_eq!(server.host.reads.len(), 1, "the open queues one host read");
+        let events = server.host.complete();
+        server.tick(events);
+        let messages = server.take(client);
+
+        let Some(CommandResult::Applied {
+            doc: Some(opened), ..
+        }) = command_result(&messages, request)
+        else {
+            panic!("the open is applied: {messages:?}");
+        };
+        let opened = *opened;
+        assert_eq!(
+            opened,
+            DocId::new(1),
+            "the opened document gets a new identity"
+        );
+        let Some(ServerToClient::NewDocument {
+            title,
+            path: introduced_path,
+            sim,
+            dirty,
+            ..
+        }) = introduced(&messages, opened)
+        else {
+            panic!("the opened document is introduced");
+        };
+        assert_eq!(title.as_str(), "saved", "the title is the file stem");
+        assert_eq!(introduced_path.as_ref().map(Str::as_str), Some(path));
+        assert_eq!(sim.status, DocumentStatus::Paused);
+        assert!(!dirty);
+        assert_eq!(world_update_counts(&messages, opened), (1, 0));
+    }
+
+    #[test]
+    fn opening_a_missing_or_malformed_file_answers_open_failed() {
+        let mut server = TestServer::new();
+        let client = server.connect_ready();
+
+        let request = RequestId::new(0);
+        server.deliver(
+            client,
+            ClientToServer::OpenDocument {
+                request,
+                path: Box::from("missing.ceineud"),
+            },
+        );
+        server.tick(Vec::new());
+        let events = server.host.complete();
+        server.tick(events);
+        let messages = server.take(client);
+        let Some(ServerToClient::OpenFailed {
+            request: answered,
+            path,
+            code,
+            ..
+        }) = messages.iter().find(|message| {
+            matches!(message, ServerToClient::OpenFailed { request: target, .. } if *target == request)
+        })
+        else {
+            panic!("the failed open is answered: {messages:?}");
+        };
+        assert_eq!(*answered, request);
+        assert_eq!(path.as_ref(), "missing.ceineud");
+        assert_eq!(*code, 7, "a missing file is `HostError::NotFound`");
+
+        server
+            .host
+            .files
+            .insert(Box::from("bad.ceineud"), vec![0u8; 32]);
+        let request = RequestId::new(1);
+        server.deliver(
+            client,
+            ClientToServer::OpenDocument {
+                request,
+                path: Box::from("bad.ceineud"),
+            },
+        );
+        server.tick(Vec::new());
+        let events = server.host.complete();
+        server.tick(events);
+        let messages = server.take(client);
+        let Some(ServerToClient::OpenFailed { code, .. }) = messages.iter().find(|message| {
+            matches!(message, ServerToClient::OpenFailed { request: target, .. } if *target == request)
+        })
+        else {
+            panic!("the malformed file is answered: {messages:?}");
+        };
+        assert_eq!(*code, 1, "a mismatching magic is `StorageError::Malformed`");
+        assert!(
+            server.workspace.snapshot().is_empty(),
+            "no half-decoded document is inserted"
+        );
     }
 }
