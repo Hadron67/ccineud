@@ -16,7 +16,7 @@ use crate::field::Complex64;
 use crate::linalg::Mat;
 use crate::model::{
     Channel, Element, ElementData, ElementTerminal, Generator, Lcc, MutualNetwork, Netlist, Node,
-    SourceForm, Vsc, Waveform,
+    SourceForm, Vsc,
 };
 use crate::run::State;
 use crate::scheme::Scheme;
@@ -254,11 +254,9 @@ impl Decode for InitialPlan {
 
 impl Encode for Config {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.step_levels.encode(sink)?;
         self.atol.encode(sink)?;
         self.rtol.encode(sink)?;
         self.max_iter.encode(sink)?;
-        self.max_attempts.encode(sink)?;
         self.omega_update_interval.encode(sink)?;
         self.initial_omega.encode(sink)?;
         self.h_mode.encode(sink)?;
@@ -269,11 +267,9 @@ impl Encode for Config {
 impl Decode for Config {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(Config {
-            step_levels: Vec::<f64>::decode(source)?,
             atol: f64::decode(source)?,
             rtol: f64::decode(source)?,
             max_iter: u32::decode(source)?,
-            max_attempts: u32::decode(source)?,
             omega_update_interval: f64::decode(source)?,
             initial_omega: f64::decode(source)?,
             h_mode: HMode::decode(source)?,
@@ -283,7 +279,7 @@ impl Decode for Config {
 }
 
 // ---------------------------------------------------------------------------
-// Matrices and waveforms
+// Matrices
 // ---------------------------------------------------------------------------
 
 impl Encode for Mat {
@@ -313,97 +309,6 @@ impl Encode for Complex64 {
 impl Decode for Complex64 {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(Complex64::new(f64::decode(source)?, f64::decode(source)?))
-    }
-}
-
-const MAX_WAVEFORM_DEPTH: usize = 32;
-
-fn encode_waveform<W: Write + ?Sized>(
-    waveform: &Waveform,
-    sink: &mut W,
-    depth: usize,
-) -> Result<(), CodecError<W::Err>> {
-    if depth > MAX_WAVEFORM_DEPTH {
-        return Err(CodecError::Unsupported);
-    }
-    match waveform {
-        Waveform::Const(value) => {
-            0u8.encode(sink)?;
-            value.encode(sink)
-        }
-        Waveform::Sine { amp, freq, phase } => {
-            1u8.encode(sink)?;
-            amp.encode(sink)?;
-            freq.encode(sink)?;
-            phase.encode(sink)
-        }
-        Waveform::Step { t0, before, after } => {
-            2u8.encode(sink)?;
-            t0.encode(sink)?;
-            before.encode(sink)?;
-            after.encode(sink)
-        }
-        Waveform::Pwl(points) => {
-            3u8.encode(sink)?;
-            encode_len(points.len(), sink)?;
-            for (time, value) in points {
-                time.encode(sink)?;
-                value.encode(sink)?;
-            }
-            Ok(())
-        }
-        Waveform::Complex(real, imag) => {
-            4u8.encode(sink)?;
-            encode_waveform(real, sink, depth + 1)?;
-            encode_waveform(imag, sink, depth + 1)
-        }
-    }
-}
-
-fn decode_waveform<R: Read + ?Sized>(
-    source: &mut R,
-    depth: usize,
-) -> Result<Waveform, CodecError<R::Err>> {
-    if depth > MAX_WAVEFORM_DEPTH {
-        return Err(CodecError::Malformed);
-    }
-    match u8::decode(source)? {
-        0 => Ok(Waveform::Const(f64::decode(source)?)),
-        1 => Ok(Waveform::Sine {
-            amp: f64::decode(source)?,
-            freq: f64::decode(source)?,
-            phase: f64::decode(source)?,
-        }),
-        2 => Ok(Waveform::Step {
-            t0: f64::decode(source)?,
-            before: f64::decode(source)?,
-            after: f64::decode(source)?,
-        }),
-        3 => {
-            let count = u32::decode(source)? as usize;
-            let mut points = Vec::with_capacity(count.min(4096));
-            for _ in 0..count {
-                points.push((f64::decode(source)?, f64::decode(source)?));
-            }
-            Ok(Waveform::Pwl(points))
-        }
-        4 => Ok(Waveform::Complex(
-            Box::new(decode_waveform(source, depth + 1)?),
-            Box::new(decode_waveform(source, depth + 1)?),
-        )),
-        _ => Err(CodecError::Malformed),
-    }
-}
-
-impl Encode for Waveform {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        encode_waveform(self, sink, 0)
-    }
-}
-
-impl Decode for Waveform {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        decode_waveform(source, 0)
     }
 }
 
@@ -582,11 +487,10 @@ impl Encode for ElementData {
                 TAG_MUTUAL.encode(sink)?;
                 network.encode(sink)
             }
-            ElementData::Source { form, dc, ac } => {
+            ElementData::Source { form, dc } => {
                 TAG_SOURCE.encode(sink)?;
                 form.encode(sink)?;
-                dc.encode(sink)?;
-                ac.encode(sink)
+                dc.encode(sink)
             }
             ElementData::Generator(generator) => {
                 TAG_GENERATOR.encode(sink)?;
@@ -623,8 +527,7 @@ impl Decode for ElementData {
             TAG_MUTUAL => Ok(ElementData::MutualNetwork(MutualNetwork::decode(source)?)),
             TAG_SOURCE => Ok(ElementData::Source {
                 form: SourceForm::decode(source)?,
-                dc: Option::<Waveform>::decode(source)?,
-                ac: Option::<Waveform>::decode(source)?,
+                dc: Option::<f64>::decode(source)?,
             }),
             TAG_GENERATOR => Ok(ElementData::Generator(Generator::decode(source)?)),
             TAG_VSC => Ok(ElementData::Vsc(Vsc::decode(source)?)),
@@ -729,7 +632,6 @@ impl Decode for Netlist {
 
 impl Encode for State {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.t.encode(sink)?;
         self.phi.encode(sink)?;
         self.omega.encode(sink)?;
         self.dt.encode(sink)?;
@@ -737,8 +639,7 @@ impl Encode for State {
         self.step_count.encode(sink)?;
         self.rejected_steps.encode(sink)?;
         self.refactorizations.encode(sink)?;
-        self.next_omega_update.encode(sink)?;
-        self.implicit_until.encode(sink)?;
+        self.omega_update_in.encode(sink)?;
         self.x_dc.encode(sink)?;
         self.x_ac.encode(sink)?;
         self.u.encode(sink)?;
@@ -754,7 +655,6 @@ impl Encode for State {
 impl Decode for State {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
         Ok(State {
-            t: f64::decode(source)?,
             phi: f64::decode(source)?,
             omega: f64::decode(source)?,
             dt: f64::decode(source)?,
@@ -762,8 +662,7 @@ impl Decode for State {
             step_count: u64::decode(source)?,
             rejected_steps: u64::decode(source)?,
             refactorizations: u64::decode(source)?,
-            next_omega_update: f64::decode(source)?,
-            implicit_until: f64::decode(source)?,
+            omega_update_in: f64::decode(source)?,
             x_dc: Vec::<f64>::decode(source)?,
             x_ac: Vec::<Complex64>::decode(source)?,
             u: Vec::<f64>::decode(source)?,
@@ -783,7 +682,7 @@ impl Decode for State {
 mod tests {
     use super::{
         Channel, Code, Complex64, Config, Diagnostic, ElementData, Generator, HMode, InitTarget,
-        InitialPlan, InitialValue, Lcc, Mat, Netlist, Scheme, Segment, State, Vsc, Waveform,
+        InitialPlan, InitialValue, Lcc, Mat, Netlist, Scheme, Segment, State, Vsc,
     };
     use crate::model::{Element, Node};
     use ccineud_util::id::Id;
@@ -791,11 +690,9 @@ mod tests {
 
     fn sample_config() -> Config {
         Config {
-            step_levels: vec![0.2, 0.1],
             atol: 1e-10,
             rtol: 1e-9,
             max_iter: 40,
-            max_attempts: 5,
             omega_update_interval: 0.05,
             initial_omega: 1.0,
             h_mode: HMode::Full,
@@ -827,14 +724,7 @@ mod tests {
         netlist.set_preferred_reference(g, true).unwrap();
         let a = netlist.add_node();
         let b = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            Some(Waveform::Sine {
-                amp: 2.0,
-                freq: 50.0,
-                phase: 0.3,
-            }),
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor_network(
@@ -855,14 +745,7 @@ mod tests {
         ));
         netlist.connect(mutual, 0, b).unwrap();
         netlist.connect(mutual, 1, g).unwrap();
-        let current = netlist.add_element(ElementData::current_source(
-            Some(Waveform::Step {
-                t0: 1.0,
-                before: 0.0,
-                after: 2.0,
-            }),
-            None,
-        ));
+        let current = netlist.add_element(ElementData::current_source(Some(2.0)));
         netlist.connect(current, 0, a).unwrap();
         netlist.connect(current, 1, g).unwrap();
         let generator = netlist.add_element(ElementData::generator(Generator {
@@ -929,7 +812,6 @@ mod tests {
             y: vec![0.125],
             y_prev: vec![0.0625],
             columns: vec![1.5, 2.5],
-            t: 3.5,
             phi: 0.25,
             omega: 2.0,
             dt: 0.01,
@@ -937,8 +819,7 @@ mod tests {
             step_count: 7,
             rejected_steps: 2,
             refactorizations: 5,
-            next_omega_update: 4.0,
-            implicit_until: 3.6,
+            omega_update_in: 0.03,
             numbering_version: 9,
             columns_dirty: false,
             warnings: vec![Diagnostic::warning(Code::LimitSaturated).with_message("pinned")],
@@ -946,7 +827,6 @@ mod tests {
     }
 
     fn assert_state_eq(left: &State, right: &State) {
-        assert_eq!(left.t.to_bits(), right.t.to_bits());
         assert_eq!(left.phi.to_bits(), right.phi.to_bits());
         assert_eq!(left.omega.to_bits(), right.omega.to_bits());
         assert_eq!(left.dt.to_bits(), right.dt.to_bits());
@@ -955,12 +835,8 @@ mod tests {
         assert_eq!(left.rejected_steps, right.rejected_steps);
         assert_eq!(left.refactorizations, right.refactorizations);
         assert_eq!(
-            left.next_omega_update.to_bits(),
-            right.next_omega_update.to_bits()
-        );
-        assert_eq!(
-            left.implicit_until.to_bits(),
-            right.implicit_until.to_bits()
+            left.omega_update_in.to_bits(),
+            right.omega_update_in.to_bits()
         );
         assert_eq!(left.x_dc, right.x_dc);
         assert_eq!(left.x_ac, right.x_ac);

@@ -9,11 +9,14 @@
 //! cargo test -p ccineud-core --release --test regression -- --ignored --nocapture
 //! ```
 
+mod common;
+
 use ccineud_core::config::{Config, HMode};
 use ccineud_core::linalg::{DenseLu, Mat};
-use ccineud_core::model::{ElementData, Generator, Netlist, Node, Waveform};
+use ccineud_core::model::{ElementData, Generator, Netlist, Node};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
+use common::{advance_for, step as advance_step};
 
 fn node_dc(world: &Circuit, node: Id<Node>) -> f64 {
     let layout = world.layout().expect("layout");
@@ -50,10 +53,7 @@ fn grid(nb: usize) -> (Netlist, Vec<Id<Node>>) {
             }
         }
     }
-    let source = netlist.add_element(ElementData::voltage_source(
-        Some(Waveform::Const(10.0)),
-        None,
-    ));
+    let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
     netlist.connect(source, 0, nodes[0]).unwrap();
     netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
     (netlist, nodes)
@@ -109,13 +109,12 @@ fn resistor_grid_matches_dense_nodal_reference() {
     let nb = 5;
     let (netlist, nodes) = grid(nb);
     let config = Config {
-        step_levels: vec![1.0],
         initial_omega: 0.0,
         ..Config::default()
     };
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
-    world.advance_for(1.0).expect("advances");
+    advance_for(&mut world, 1.0, 1.0);
     let expected = dense_reference(nb);
     for (index, node) in nodes.iter().enumerate() {
         let value = node_dc(&world, *node);
@@ -137,10 +136,7 @@ fn zero_impedance_branch_is_solved() {
     netlist.set_preferred_reference(g, true).expect("reference");
     let a = netlist.add_node();
     let b = netlist.add_node();
-    let source = netlist.add_element(ElementData::voltage_source(
-        Some(Waveform::Const(5.0)),
-        None,
-    ));
+    let source = netlist.add_element(ElementData::voltage_source(Some(5.0)));
     netlist.connect(source, 0, a).unwrap();
     netlist.connect(source, 1, g).unwrap();
     let short = netlist.add_element(ElementData::resistor(0.0));
@@ -151,13 +147,12 @@ fn zero_impedance_branch_is_solved() {
     netlist.connect(load, 1, g).unwrap();
 
     let mut world = Circuit::new(Config {
-        step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
-    world.advance_for(1.0).expect("advances");
+    advance_for(&mut world, 1.0, 1.0);
     let voltage_a = node_dc(&world, a);
     let voltage_b = node_dc(&world, b);
     assert!((voltage_a - 5.0).abs() < 1e-9, "a = {voltage_a}");
@@ -172,13 +167,12 @@ fn medium_uniform_grid_is_solvable() {
     let nb = 24;
     let (netlist, nodes) = grid(nb);
     let mut world = Circuit::new(Config {
-        step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
-    world.advance_for(1.0).expect("advances");
+    advance_for(&mut world, 1.0, 1.0);
     assert!(node_dc(&world, nodes[0]).abs() < 1e-9);
     assert!((node_dc(&world, nodes[nb * nb - 1]) + 10.0).abs() < 1e-9);
     for node in &nodes {
@@ -233,21 +227,17 @@ fn random_resistor_grid_is_solvable() {
         netlist.connect(resistor, 0, nodes[a]).unwrap();
         netlist.connect(resistor, 1, nodes[b]).unwrap();
     }
-    let source = netlist.add_element(ElementData::voltage_source(
-        Some(Waveform::Const(10.0)),
-        None,
-    ));
+    let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
     netlist.connect(source, 0, nodes[0]).unwrap();
     netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
 
     let mut world = Circuit::new(Config {
-        step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
-    world.advance_for(1.0).expect("advances");
+    advance_for(&mut world, 1.0, 1.0);
 
     // Independent dense nodal reference of the same resistive network: node 0
     // is the reference and the 10 V source pins the last node to -10 V.
@@ -305,10 +295,7 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
     netlist.connect(transformer, 1, g).unwrap();
     netlist.connect(transformer, 2, b).unwrap();
     netlist.connect(transformer, 3, g).unwrap();
-    let source = netlist.add_element(ElementData::voltage_source(
-        Some(Waveform::Const(5.0)),
-        None,
-    ));
+    let source = netlist.add_element(ElementData::voltage_source(Some(5.0)));
     netlist.connect(source, 0, a).unwrap();
     netlist.connect(source, 1, g).unwrap();
     for node in [a, b] {
@@ -318,13 +305,12 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
     }
 
     let mut world = Circuit::new(Config {
-        step_levels: vec![1.0e-3],
         omega_update_interval: 1.0e9,
         initial_omega: 0.0,
         ..Config::default()
     });
     world.load(netlist).expect("loads");
-    world.advance_for(1.0e-3).expect("advances");
+    advance_for(&mut world, 1.0e-3, 1.0e-3);
     let voltage = node_dc(&world, a);
     assert!((voltage - 5.0).abs() < 1e-6);
     assert!(world.state_ref().x_dc.iter().all(|value| value.is_finite()));
@@ -348,7 +334,6 @@ fn full_h_mode_matches_the_second_solve() {
         netlist.connect(load, 0, a).unwrap();
         netlist.connect(load, 1, g).unwrap();
         let mut world = Circuit::new(Config {
-            step_levels: vec![0.01],
             omega_update_interval: 1.0e9,
             initial_omega: 1.0,
             h_mode: mode,
@@ -361,8 +346,8 @@ fn full_h_mode_matches_the_second_solve() {
     let mut rows = build(HMode::MeasurementRows);
     let mut full = build(HMode::Full);
     for step in 0..5 {
-        rows.step().expect("measurement-rows step");
-        full.step().expect("full-h step");
+        advance_step(&mut rows, 0.01);
+        advance_step(&mut full, 0.01);
         let a_dc = rows.state_ref().x_dc.clone();
         let b_dc = full.state_ref().x_dc.clone();
         let a_columns = rows.output_columns().expect("columns").to_vec();
@@ -398,7 +383,6 @@ fn grid_scale_smoke() {
     // Keep the frequency-update boundary out of the measured interval, so the
     // step size stays at one level and the numeric factorisation is reused.
     let mut world = Circuit::new(Config {
-        step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         initial_omega: 0.0,
         ..Config::default()
@@ -407,14 +391,14 @@ fn grid_scale_smoke() {
     world.load(netlist).expect("loads");
     let loaded = load_start.elapsed();
     let step_start = std::time::Instant::now();
-    world.advance_for(1.0).expect("advances");
+    advance_for(&mut world, 1.0, 1.0);
     let stepped = step_start.elapsed();
     println!(
         "grid {nb}x{nb} = {} nodes: build {built:?}, compile+load {loaded:?}, first step {stepped:?}",
         nb * nb
     );
     let repeated = std::time::Instant::now();
-    world.advance_for(1.0).expect("advances again");
+    advance_for(&mut world, 1.0, 1.0);
     println!("second step {:?}", repeated.elapsed());
 }
 
@@ -475,7 +459,6 @@ fn grid_profile() {
     println!("one solve {:?}", start.elapsed() / 10);
 
     let mut world = Circuit::new(Config {
-        step_levels: vec![1.0],
         omega_update_interval: 1.0e9,
         initial_omega: 0.0,
         ..Config::default()
@@ -484,11 +467,11 @@ fn grid_profile() {
     world.load(netlist).expect("loads");
     println!("world load {:?}", start.elapsed());
     let start = std::time::Instant::now();
-    world.advance_for(1.0).expect("advances");
+    advance_for(&mut world, 1.0, 1.0);
     println!("world first step {:?}", start.elapsed());
     for step in 0..3 {
         let start = std::time::Instant::now();
-        world.advance_for(1.0).expect("advances again");
+        advance_for(&mut world, 1.0, 1.0);
         println!("world step {step} {:?}", start.elapsed());
     }
 }

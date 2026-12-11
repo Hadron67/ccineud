@@ -140,7 +140,7 @@
 
 - 内容：把断路器/隔离开关/接地开关建模为带“合/分”状态的设备；当前只用断路器定义里的 `closed: bool` 参数（`r = select(closed, 1e-6, 1e12)`）近似，接地开关、隔离开关和电弧/机械过程都未建模。
 - 原因：先用参数编辑走通“投切 → 数值级重建 → 隐式欧拉窗口”，避免在首版引入独立的设备状态机与协议操作类型。
-- 当前替代：`SetElementParam` 改 `closed`；`ServerDocumentPart` 在 `commit` 为数值/结构级时按 `Settings::transient_window_s` 调用 `set_scheme_window`。
+- 当前替代：`SetElementParam` 改 `closed`；`ServerDocumentPart` 在 `commit` 为数值/结构级时按 `Settings::transient_window_s` 自己记录隐式欧拉窗口，并在窗口内把 `Scheme::ImplicitEuler` 传给 core。
 - 前置条件：确定开关状态是内容参数还是 `Element` 字段；是否需要独立的 `Switch` 操作与状态镜像。
 - 影响：`ccineud-common/src/content/elements.rs`、`ccineud-common/src/proto/c2s.rs`、`ccineud-main/src/document.rs`。
 - 验收：分/合不丢失两侧接线；投切后无梯形法振铃；接地开关可随时合闸。

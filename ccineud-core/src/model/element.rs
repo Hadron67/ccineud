@@ -21,7 +21,7 @@ use crate::linalg::Mat;
 use super::ctx::{OutputCtx, ResidualCtx, SourceCtx, EMPTY_MAT};
 use super::interface::{Generator, Lcc, Vsc};
 use super::mutual::MutualNetwork;
-use super::source::{SourceForm, Waveform};
+use super::source::SourceForm;
 use super::spec::{Coefficients, ElementPlan, ElementSpec, ParamValue, PlanCtx, StampCtx};
 
 /// The element contract.
@@ -97,15 +97,12 @@ pub enum ElementData {
     Vsc(Vsc),
     /// Line-commutated converter (interface element).
     Lcc(Lcc),
-    /// Independent source; the waveform of each channel is decided
-    /// independently.
+    /// Independent source; only the DC channel carries a value.
     Source {
         /// Voltage or current source.
         form: SourceForm,
-        /// DC-channel waveform; `None` means a zero rhs on that channel.
-        dc: Option<Waveform>,
-        /// AC-channel waveform; `None` means a zero rhs on that channel.
-        ac: Option<Waveform>,
+        /// DC-channel value; `None` means a zero rhs.
+        dc: Option<f64>,
     },
     /// Host-defined element.
     Dynamic(Box<dyn ElementOp>),
@@ -153,20 +150,18 @@ impl ElementData {
     }
 
     /// Builds an independent voltage source.
-    pub fn voltage_source(dc: Option<Waveform>, ac: Option<Waveform>) -> ElementData {
+    pub fn voltage_source(dc: Option<f64>) -> ElementData {
         ElementData::Source {
             form: SourceForm::Voltage,
             dc,
-            ac,
         }
     }
 
     /// Builds an independent current source.
-    pub fn current_source(dc: Option<Waveform>, ac: Option<Waveform>) -> ElementData {
+    pub fn current_source(dc: Option<f64>) -> ElementData {
         ElementData::Source {
             form: SourceForm::Current,
             dc,
-            ac,
         }
     }
 
@@ -231,19 +226,12 @@ impl ElementData {
                     codes.push(Code::ParamOutOfRange);
                 }
             }
-            ElementData::Source { dc, ac, .. } => {
-                if let Some(dc) = dc {
-                    if let Err(code) = dc.validate_real() {
-                        codes.push(code);
-                    }
+            ElementData::Source { dc, .. } => {
+                if let Some(value) = dc {
+                    check_finite(&mut codes, *value);
                 }
-                if let Some(ac) = ac {
-                    if let Err(code) = ac.validate() {
-                        codes.push(code);
-                    }
-                }
-                // A source with no value on either channel is legal (it is
-                // simply a short / open), so this is not an error.
+                // A source with no value is legal (it is simply a short /
+                // open), so this is not an error.
             }
             ElementData::Dynamic(_) => {}
         }
@@ -284,10 +272,9 @@ impl Clone for ElementData {
             ElementData::Generator(generator) => ElementData::Generator(generator.clone()),
             ElementData::Vsc(vsc) => ElementData::Vsc(vsc.clone()),
             ElementData::Lcc(lcc) => ElementData::Lcc(lcc.clone()),
-            ElementData::Source { form, dc, ac } => ElementData::Source {
+            ElementData::Source { form, dc } => ElementData::Source {
                 form: *form,
-                dc: dc.clone(),
-                ac: ac.clone(),
+                dc: *dc,
             },
             ElementData::Dynamic(op) => ElementData::Dynamic(op.clone_box()),
         }
@@ -315,11 +302,10 @@ impl fmt::Debug for ElementData {
                 .finish(),
             ElementData::Vsc(vsc) => f.debug_struct("Vsc").field("vsc", vsc).finish(),
             ElementData::Lcc(lcc) => f.debug_struct("Lcc").field("lcc", lcc).finish(),
-            ElementData::Source { form, dc, ac } => f
+            ElementData::Source { form, dc } => f
                 .debug_struct("Source")
                 .field("form", form)
                 .field("dc", dc)
-                .field("ac", ac)
                 .finish(),
             ElementData::Dynamic(_) => f.write_str("Dynamic(..)"),
         }
@@ -360,9 +346,7 @@ impl ElementOp for ElementData {
             }
             ElementData::Vsc(vsc) => super::interface::vsc_plan(vsc, ctx.channel, plan),
             ElementData::Lcc(lcc) => super::interface::lcc_plan(lcc, ctx.channel, plan),
-            ElementData::Source { form, dc, ac } => {
-                super::source::source_plan(*form, dc.as_ref(), ac.as_ref(), &ctx, plan)
-            }
+            ElementData::Source { form, dc } => super::source::source_plan(*form, *dc, &ctx, plan),
             ElementData::Dynamic(op) => op.compile_plan(spec, ctx, plan),
         }
     }
@@ -387,8 +371,8 @@ impl ElementOp for ElementData {
             }
             ElementData::Vsc(vsc) => super::interface::vsc_coefficients(vsc, plan, out),
             ElementData::Lcc(lcc) => super::interface::lcc_coefficients(lcc, plan, out),
-            ElementData::Source { form, dc, ac } => {
-                super::source::source_coefficients(*form, dc.as_ref(), ac.as_ref(), &ctx, plan, out)
+            ElementData::Source { form, dc } => {
+                super::source::source_coefficients(*form, *dc, &ctx, plan, out)
             }
             ElementData::Dynamic(op) => op.fill_coefficients(ctx, plan, out),
         }
@@ -523,7 +507,7 @@ impl ElementOp for ElementData {
 mod tests {
     use super::{
         Code, Coefficients, ElementData, ElementOp, ElementPlan, ElementSpec, Generator, Lcc, Mat,
-        OutputCtx, PlanCtx, ResidualCtx, SourceCtx, StampCtx, Vsc, Waveform, EMPTY_MAT,
+        OutputCtx, PlanCtx, ResidualCtx, SourceCtx, StampCtx, Vsc, EMPTY_MAT,
     };
     use crate::field::Complex64;
     use crate::model::spec::SourceColumn;
@@ -536,8 +520,6 @@ mod tests {
             dt,
             scheme: Scheme::Trapezoidal,
             omega: 0.0,
-            phi: 0.0,
-            t: dt,
         }
     }
 
@@ -554,9 +536,8 @@ mod tests {
     fn phase_counts_are_not_capped() {
         // Wide machines used to be rejected by `MAX_PHASES`.
         let phases = 40u32;
-        let generator = ElementData::generator(Generator::new(
-            phases, 1.0, 2, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ));
+        let generator =
+            ElementData::generator(Generator::new(phases, 1.0, 2, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0));
         let vsc = ElementData::vsc(Vsc {
             n: phases,
             beta: 1.0,
@@ -593,9 +574,8 @@ mod tests {
     }
 
     #[test]
-    fn source_plan_allocates_per_channel() {
-        let data =
-            ElementData::voltage_source(Some(Waveform::Const(1.0)), Some(Waveform::Const(2.0)));
+    fn source_plan_is_dc_only() {
+        let data = ElementData::voltage_source(Some(1.0));
         let mut spec = ElementSpec::new();
         data.fill_element_spec(&mut spec);
         for channel in [Channel::Dc, Channel::Ac] {
@@ -606,17 +586,22 @@ mod tests {
             let mut plan = ElementPlan::new();
             data.compile_plan(&spec, plan_ctx, &mut plan);
             assert_eq!(plan.rows, 1);
-            assert_eq!(plan.rhs.len(), 1);
-            assert_eq!(plan.rhs[0].origin, crate::model::spec::Origin::Data);
             let mut out = Coefficients::new();
             data.fill_coefficients(scheme_ctx(0.01, channel), &plan, &mut out);
-            assert_eq!(out.e[0].re, if channel == Channel::Dc { 1.0 } else { 2.0 });
+            if channel == Channel::Dc {
+                assert_eq!(plan.rhs.len(), 1);
+                assert_eq!(plan.rhs[0].origin, crate::model::spec::Origin::Data);
+                assert_eq!(out.e[0].re, 1.0);
+            } else {
+                assert!(plan.rhs.is_empty());
+                assert!(out.e.is_empty());
+            }
         }
     }
 
     #[test]
     fn current_source_has_no_voltage_edge() {
-        let data = ElementData::current_source(Some(Waveform::Const(3.0)), None);
+        let data = ElementData::current_source(Some(3.0));
         let mut spec = ElementSpec::new();
         data.fill_element_spec(&mut spec);
         let mut plan = ElementPlan::new();

@@ -21,7 +21,7 @@ use ccineud_core::compile::compile;
 use ccineud_core::config::Config;
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
-use ccineud_core::model::{Channel, Element, ElementData, Netlist, Waveform};
+use ccineud_core::model::{Channel, Element, ElementData, Netlist};
 use ccineud_core::scheme::Scheme;
 use ccineud_core::solve::{BuildCtx, Numeric};
 use ccineud_core::world::Circuit;
@@ -30,8 +30,10 @@ use ccineud_util::id::Id;
 const TAU: f64 = std::f64::consts::TAU;
 const OMEGA_50: f64 = TAU * 50.0;
 
-/// Simulation step used by both the numeric build and `Circuit::advance_for`.
+/// Simulation step used by both the numeric build and `Circuit::advance`.
 const DT: f64 = 1.0e-3;
+/// Retry budget of the benchmark steps.
+const MAX_ATTEMPTS: u32 = 8;
 /// Soil resistivity, ohm * metre.
 const RHO: f64 = 100.0;
 /// Equivalent electrode radius, metre.
@@ -111,10 +113,7 @@ fn build(n: usize, model: Model) -> Case {
         grounds.push(netlist.add_node());
     }
 
-    let source = netlist.add_element(ElementData::voltage_source(
-        None,
-        Some(Waveform::Const(SOURCE_V)),
-    ));
+    let source = netlist.add_element(ElementData::voltage_source(Some(SOURCE_V)));
     netlist.connect(source, 0, phases[0]).expect("source +");
     netlist.connect(source, 1, earth).expect("source -");
 
@@ -237,7 +236,7 @@ fn compile_stats(netlist: &Netlist, config: &Config) -> CompileStats {
 struct StepStats {
     load: Duration,
     step: Duration,
-    /// `modify_element` + `finish_edits` + the next `advance_for`, i.e. a
+    /// `modify_element` + `finish_edits` + the next `advance`, i.e. a
     /// station move that only changes the grounding matrix.
     redo: Duration,
     refactorizations: u64,
@@ -256,13 +255,17 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
 
     // Let the RL transients settle and make sure no lazy rebuild is timed.
     for _ in 0..5 {
-        world.advance_for(DT).expect("advance");
+        world
+            .advance(DT, Scheme::Trapezoidal, MAX_ATTEMPTS)
+            .expect("advance");
     }
 
     let step_before = world.state().refactorizations;
     let start = Instant::now();
     for _ in 0..STEPS {
-        world.step().expect("step");
+        world
+            .advance(DT, Scheme::Trapezoidal, MAX_ATTEMPTS)
+            .expect("step");
     }
     let step = start.elapsed() / STEPS as u32;
     let step_refactors = world.state().refactorizations - step_before;
@@ -279,7 +282,9 @@ fn step_stats(case: &Case, config: &Config) -> StepStats {
         .modify_element(element, new_data)
         .expect("modify grounding");
     world.finish_edits().expect("commit");
-    world.advance_for(DT).expect("advance after edit");
+    world
+        .advance(DT, Scheme::Trapezoidal, MAX_ATTEMPTS)
+        .expect("advance after edit");
     let redo = start.elapsed();
     let after = world.state().refactorizations;
 
@@ -332,7 +337,6 @@ fn main() {
     };
 
     let config = Config {
-        step_levels: vec![DT],
         omega_update_interval: 1.0e9,
         ..Config::default()
     };

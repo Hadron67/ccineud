@@ -92,7 +92,7 @@
 - 「统一」编号规则前后逐位一致：同一网表按统一组电流规则编号与按逐变体条数编号，`x` 槽位与 `K` 的位置、系数逐位相同（[ccineud-core.md:1007](ccineud-core.md#L1007)）。
 - 两通道共享一份符号分解的显式用例：`Cluster.symbolic` 按簇只存一份，属构造性成立；现有单测 `world/invariants.rs::both_channels_generate_isomorphic_plans` 只比两份计划同构。
 - 存档往返的「事件表逐位一致」：现有用例只比 `next_event_time`、`t`/`step_count`/`scheme` 与续跑后的节点值。
-- 「改初值方案后导入被拒」的用例：摘要已覆盖 `Config.init`，但现有拒绝用例改的是 `atol`/`step_levels` 与网表。
+- 「改初值方案后导入被拒」的用例：摘要已覆盖 `Config.init`，但现有拒绝用例改的是 `atol`/`omega_update_interval` 与网表。
 
 **影响**：测试章节承诺的这些验证（[ccineud-core.md:1007](ccineud-core.md#L1007)、[#L1104](ccineud-core.md#L1104)）目前只有构造性论证或间接覆盖；其中 `H_y` 复量路径与「统一」编号是界面/编号层的关键契约。
 
@@ -118,7 +118,7 @@
 | MAIN-004 | P2 | `advance` 无步数预算，与文档承诺的 bounded steps 不符；已加 `max_steps` 参数 |
 | MAIN-005 | P2 | 开关只有 `closed` 参数近似；无独立设备状态/接地开关/电弧；投切窗口靠数值级提交触发 |
 | MAIN-006 | P2 | `PacketLimits` 取代硬编码上限，`0` = 无限制；平台负责设实际值 |
-| MAIN-007 | P2 | 打开文档状态未定义（已定：Paused、`sim.time = State.t`、首帧）；`Faulted` 恢复与无路径保存规则已写入文档 |
+| MAIN-007 | P2 | 打开文档状态未定义（已定：Paused、`sim.time` 来自存档、首帧）；`Faulted` 恢复与无路径保存规则已写入文档 |
 | MAIN-008 | P2 | `PresetList` 无失败语义、目录无默认预设（已加 `error`/`default_preset`） |
 | MAIN-009 | P2 | 线长锚点：行为包无锚点，服务端用元件原点折线近似 |
 | MAIN-010 | P2 | 本地化：协议 `message` 改为英文兜底 + 稳定 `code` |

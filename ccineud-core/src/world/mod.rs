@@ -59,8 +59,6 @@ impl std::fmt::Display for DirtyLevel {
 /// Read-only summary of the simulation state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StateInfo {
-    /// Current time.
-    pub t: f64,
     /// Current step size.
     pub dt: f64,
     /// Current scheme.
@@ -149,7 +147,7 @@ impl Circuit {
     ///
     /// The state is checked against the product compiled from `config` and
     /// `netlist`: every solution/interface buffer must have the length the
-    /// compiled layout determines, and the clock scalars must be finite. That
+    /// compiled layout determines, and the run scalars must be finite. That
     /// is the strongest check this representation allows: a `State` carries no
     /// netlist, layout or numbering fingerprint (its `numbering_version` is not
     /// encoded), so a state saved with a different netlist of identical
@@ -213,16 +211,16 @@ impl Circuit {
     /// Replaces the runtime-tunable part of the configuration.
     ///
     /// Construction-time fields cannot change after the world is built:
-    /// `step_levels` fixes the current `State.dt`, `omega_ref` is the initial
-    /// reference frequency and `init` participates in the compiled block-skip
-    /// decision. When one of them differs this returns `ConfigImmutable` and
-    /// leaves the world untouched; so does an invalid configuration.
+    /// `omega_ref` is the initial reference frequency and `init` participates in
+    /// the compiled block-skip decision. When one of them differs this returns
+    /// `ConfigImmutable` and leaves the world untouched; so does an invalid
+    /// configuration.
     ///
-    /// Runtime fields are `atol`, `rtol`, `max_iter`, `max_attempts`,
-    /// `omega_update_interval` and `h_mode`. Changing `h_mode` marks every
-    /// block numeric-stale so the next `ensure_numeric` rebuilds the
-    /// sensitivity storage; changing `omega_update_interval` re-arms the next
-    /// frequency update at `t + interval`.
+    /// Runtime fields are `atol`, `rtol`, `max_iter`, `omega_update_interval`
+    /// and `h_mode`. Changing `h_mode` marks every block numeric-stale so the
+    /// next `ensure_numeric` rebuilds the sensitivity storage; changing
+    /// `omega_update_interval` re-arms the next frequency update at the new
+    /// interval.
     pub fn set_config(&mut self, config: Config) -> Result<(), Diagnostics> {
         self.ensure_not_editing()?;
         let config_diagnostics = config.validate();
@@ -236,9 +234,6 @@ impl Circuit {
                 )),
             ]
         };
-        if config.sorted_levels() != self.config.sorted_levels() {
-            return Err(immutable("step_levels"));
-        }
         if config.initial_omega != self.config.initial_omega {
             return Err(immutable("omega_ref"));
         }
@@ -249,7 +244,7 @@ impl Circuit {
             self.mark_all_numeric_dirty();
         }
         if config.omega_update_interval != self.config.omega_update_interval {
-            self.state.next_omega_update = self.state.t + config.omega_update_interval;
+            self.state.omega_update_in = config.omega_update_interval;
         }
         self.config = config;
         Ok(())
@@ -386,7 +381,6 @@ impl Circuit {
     /// State summary.
     pub fn state(&self) -> StateInfo {
         StateInfo {
-            t: self.state.t,
             dt: self.state.dt,
             scheme: self.state.scheme,
             omega: self.state.omega,
@@ -411,7 +405,6 @@ impl Circuit {
         );
         let y = self.workspace.y0.clone();
         let step = crate::interface::OutputStep {
-            t: self.state.t,
             dt: self.state.dt,
             scheme: self.state.scheme,
             omega: self.state.omega,
@@ -523,14 +516,9 @@ impl Circuit {
         }
     }
 
-    /// Ensures the numeric product exists for the current state.
-    fn ensure_numeric(&mut self) -> Result<(), Diagnostics> {
+    /// Ensures the numeric product exists for `build`.
+    fn ensure_numeric(&mut self, build: BuildCtx) -> Result<(), Diagnostics> {
         self.ensure_numbering()?;
-        let build = BuildCtx {
-            dt: self.state.dt,
-            scheme: self.state.scheme,
-            omega: self.state.omega,
-        };
         if self.numeric.is_none() {
             self.numeric = Some(Numeric::build_with(
                 &self.compiled,
@@ -665,12 +653,11 @@ fn validate_state(compiled: &Compiled, state: &State) -> Result<(), Diagnostics>
         return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
             .with_message("state does not match the compiled layout")]);
     }
-    if !state.t.is_finite()
-        || !state.phi.is_finite()
+    if !state.phi.is_finite()
         || !state.omega.is_finite()
         || !state.dt.is_finite()
-        || !state.next_omega_update.is_finite()
-        || !state.implicit_until.is_finite()
+        || !state.omega_update_in.is_finite()
+        || state.omega_update_in < 0.0
     {
         return Err(vec![Diagnostic::error(Code::StateVersionMismatch)
             .with_message("state values are not finite")]);
@@ -698,15 +685,46 @@ fn occupied_elements(netlist: &Netlist) -> Vec<Option<Id<Element>>> {
 mod tests {
     use super::{compile, Circuit, Code, Config, DirtyLevel, Netlist, State};
     use crate::config::{HMode, InitTarget, InitialPlan, InitialValue, Segment};
+    use crate::field::Complex64;
     use crate::linalg::Mat;
-    use crate::model::{Element, ElementData, Generator, Node, Waveform};
+    use crate::model::test_support::AcVoltageSource;
+    use crate::model::{Element, ElementData, Generator, Node};
     use crate::scheme::Scheme;
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode};
 
+    const MAX_ATTEMPTS: u32 = 8;
+
+    fn step(world: &mut Circuit, dt: f64) {
+        world
+            .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
+            .expect("advance");
+    }
+
+    fn advance_for(world: &mut Circuit, step: f64, duration: f64) -> crate::world::StepReport {
+        let mut warnings = crate::diag::Diagnostics::new();
+        let mut remaining = duration;
+        let mut last_dt = 0.0;
+        while remaining > step * 1e-9 {
+            let dt = remaining.min(step);
+            let report = world
+                .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
+                .expect("advance");
+            remaining -= report.dt;
+            last_dt = report.dt;
+            warnings.extend(report.warnings);
+        }
+        crate::world::StepReport {
+            dt: last_dt,
+            steps: world.state().step_count,
+            rejected: world.state().rejected_steps,
+            scheme: Scheme::Trapezoidal,
+            warnings,
+        }
+    }
+
     fn test_config() -> Config {
         Config {
-            step_levels: vec![0.1, 0.05],
             atol: 1e-10,
             rtol: 1e-10,
             max_iter: 40,
@@ -721,10 +739,7 @@ mod tests {
         netlist.set_preferred_reference(g, true).unwrap();
         let a = netlist.add_node();
         let b = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(0.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
@@ -772,37 +787,42 @@ mod tests {
         assert!(!world.state().edits_pending);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 1.0).abs() < 1e-12);
 
-        let report = world.advance_for(0.1).expect("advance");
+        let report = advance_for(&mut world, 0.1, 0.1);
         assert_eq!(report.steps, 1);
         assert_eq!(report.dt, 0.1);
-        assert!((world.state().t - 0.1).abs() < 1e-12);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 20.0 / 21.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn advance_rejects_invalid_arguments() {
+        let mut world = Circuit::new(rc_config());
+        world.load(rc_netlist()).expect("loads");
+        for (dt, attempts) in [(0.0, 1), (-1.0, 1), (f64::NAN, 1), (0.1, 0)] {
+            let error = world
+                .advance(dt, Scheme::Trapezoidal, attempts)
+                .expect_err("invalid arguments are rejected");
+            assert_eq!(error[0].code, Code::ParamOutOfRange);
+        }
+        assert_eq!(world.state().step_count, 0);
     }
 
     #[test]
     fn set_config_updates_runtime_fields_and_rejects_construction_fields() {
         let mut world = Circuit::new(test_config());
         world.load(rc_netlist()).expect("loads");
-        world.advance_for(0.1).expect("advance");
+        advance_for(&mut world, 0.1, 0.1);
 
         let mut config = world.config().clone();
         config.atol = 1e-8;
         config.max_iter = 10;
-        config.max_attempts = 4;
         config.omega_update_interval = 0.05;
         world
             .set_config(config.clone())
             .expect("runtime knobs change");
         assert_eq!(world.config(), &config);
-        assert_eq!(world.state_ref().next_omega_update, world.state().t + 0.05);
+        assert_eq!(world.state_ref().omega_update_in, 0.05);
 
         // Construction-time fields are rejected without touching the world.
-        let mut bad = config.clone();
-        bad.step_levels = vec![0.2];
-        let error = world.set_config(bad).unwrap_err();
-        assert!(error
-            .iter()
-            .any(|diagnostic| diagnostic.code == Code::ConfigImmutable));
         let mut bad = config.clone();
         bad.initial_omega = 1.0;
         let error = world.set_config(bad).unwrap_err();
@@ -856,10 +876,7 @@ mod tests {
         let a = world.add_node();
         let b = world.add_node();
         let source = world
-            .add_element(ElementData::voltage_source(
-                Some(Waveform::Const(0.0)),
-                None,
-            ))
+            .add_element(ElementData::voltage_source(Some(0.0)))
             .unwrap();
         world.connect(source, 0, a).unwrap();
         world.connect(source, 1, g).unwrap();
@@ -871,7 +888,7 @@ mod tests {
         world.connect(r2, 1, g).unwrap();
 
         assert!(world.layout().is_err());
-        assert!(world.advance(0.1).is_err());
+        assert!(world.advance(0.1, Scheme::Trapezoidal, 8).is_err());
         assert!(world.state().edits_pending);
         let report = world.finish_edits().expect("commits");
         assert!(report.structure_changed);
@@ -894,10 +911,7 @@ mod tests {
         assert_eq!(report.topo_epoch, epoch + 1);
 
         world
-            .modify_element(
-                source,
-                ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
-            )
+            .modify_element(source, ElementData::voltage_source(Some(1.0)))
             .unwrap();
         let report = world.finish_edits().expect("commits");
         assert_eq!(report.level, DirtyLevel::Rhs);
@@ -939,7 +953,7 @@ mod tests {
     fn structural_edit_carries_the_state() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.2).unwrap();
+        advance_for(&mut world, 0.1, 0.2);
         let before = node_value(&mut world, Id::<Node>::new(2));
         assert!((before - 1.0).abs() > 1e-3);
 
@@ -959,7 +973,7 @@ mod tests {
     fn compact_remaps_handles_and_keeps_state() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.2).unwrap();
+        advance_for(&mut world, 0.1, 0.2);
         let before = node_value(&mut world, Id::<Node>::new(2));
         let remap = world.compact().expect("compacts");
         let new_b = remap.node(2).expect("node survives");
@@ -972,12 +986,11 @@ mod tests {
     fn reset_restores_the_initial_plan() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.2).unwrap();
+        advance_for(&mut world, 0.1, 0.2);
         world.reset().expect("reset");
-        assert_eq!(world.state().t, 0.0);
         assert_eq!(world.state().step_count, 0);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 1.0).abs() < 1e-12);
-        world.advance_for(0.1).unwrap();
+        advance_for(&mut world, 0.1, 0.1);
         assert!((node_value(&mut world, Id::<Node>::new(2)) - 20.0 / 21.0).abs() < 1e-10);
     }
 
@@ -985,30 +998,34 @@ mod tests {
     fn advancing_with_a_mismatched_numbering_is_rejected() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.1).unwrap();
-        let t = world.state().t;
+        advance_for(&mut world, 0.1, 0.1);
+        let phi = world.state_ref().phi;
         let steps = world.state().step_count;
         // Simulate a state carried over from another numbering (the import /
         // carry-over path that has no structural check of its own).
         let version = &world.compiled.numbering_version;
         world.state.numbering_version = version.wrapping_add(1);
 
-        let error = world.advance_for(0.1).expect_err("mismatch is rejected");
+        let error = world
+            .advance(0.1, Scheme::Trapezoidal, 8)
+            .expect_err("mismatch is rejected");
         assert_eq!(error[0].code, Code::StateVersionMismatch);
-        assert_eq!(world.state().t, t);
+        assert_eq!(world.state_ref().phi, phi);
         assert_eq!(world.state().step_count, steps);
 
-        let error = world.step().expect_err("mismatch is rejected");
+        let error = world
+            .advance(0.1, Scheme::Trapezoidal, 8)
+            .expect_err("mismatch is rejected");
         assert_eq!(error[0].code, Code::StateVersionMismatch);
-        assert_eq!(world.state().t, t);
+        assert_eq!(world.state_ref().phi, phi);
     }
 
     #[test]
     fn reset_rejects_an_invalid_plan_and_keeps_the_state() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.2).unwrap();
-        let t = world.state().t;
+        advance_for(&mut world, 0.1, 0.2);
+        let phi = world.state_ref().phi;
         let steps = world.state().step_count;
         let version = world.state_ref().numbering_version;
         let value = node_value(&mut world, Id::<Node>::new(2));
@@ -1019,7 +1036,7 @@ mod tests {
         let error = world.reset().expect_err("invalid plan");
         assert!(error.iter().any(|item| item.code == Code::ParamNonFinite));
         // Nothing was applied: the state keeps running from where it was.
-        assert_eq!(world.state().t, t);
+        assert_eq!(world.state_ref().phi, phi);
         assert_eq!(world.state().step_count, steps);
         assert_eq!(world.state_ref().numbering_version, version);
         assert_eq!(node_value(&mut world, Id::<Node>::new(2)), value);
@@ -1044,10 +1061,9 @@ mod tests {
         netlist.set_preferred_reference(g, true).unwrap();
         let ac_bus = netlist.add_node();
         let dc_bus = netlist.add_node();
-        let grid = netlist.add_element(ElementData::voltage_source(
-            None,
-            Some(Waveform::Const(1000.0)),
-        ));
+        let grid = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
+            Complex64::new(1000.0, 0.0),
+        ))));
         netlist.connect(grid, 0, ac_bus).unwrap();
         netlist.connect(grid, 1, g).unwrap();
         let vsc = netlist.add_element(ElementData::vsc(crate::model::Vsc {
@@ -1073,7 +1089,6 @@ mod tests {
         netlist.connect(load, 0, dc_bus).unwrap();
         netlist.connect(load, 1, g).unwrap();
         let config = Config {
-            step_levels: vec![2e-4],
             omega_update_interval: 1.0e9,
             init: InitialPlan {
                 channels: [true, false],
@@ -1106,7 +1121,7 @@ mod tests {
     #[test]
     fn a_committed_edit_recomputes_the_output_columns() {
         let (mut world, vsc) = vsc_world(0.0);
-        world.advance_for(0.2).unwrap();
+        advance_for(&mut world, 2e-4, 0.2);
         assert_eq!(column_value(&mut world, vsc, 1), 0.0, "Q echoes q_ref");
 
         // Interface-only edit: nothing in `K`/`C` changes, but the `Q` column
@@ -1189,10 +1204,7 @@ mod tests {
         bad.set_preferred_reference(g, true).unwrap();
         let a = bad.add_node();
         for value in [1.0, 2.0] {
-            let source = bad.add_element(ElementData::voltage_source(
-                Some(Waveform::Const(value)),
-                None,
-            ));
+            let source = bad.add_element(ElementData::voltage_source(Some(value)));
             bad.connect(source, 0, a).unwrap();
             bad.connect(source, 1, g).unwrap();
         }
@@ -1254,25 +1266,23 @@ mod tests {
         let mut second = Circuit::new(rc_config());
         second.load(rc_netlist()).unwrap();
         for _ in 0..5 {
-            first.advance_for(0.1).unwrap();
-            second.advance_for(0.1).unwrap();
+            advance_for(&mut first, 0.1, 0.1);
+            advance_for(&mut second, 0.1, 0.1);
         }
         let a = first.state_ref();
         let b = second.state_ref();
         assert_eq!(a.x_dc, b.x_dc);
         assert_eq!(a.x_ac, b.x_ac);
         assert_eq!(a.columns, b.columns);
-        assert_eq!(a.t.to_bits(), b.t.to_bits());
+        assert_eq!(a.phi.to_bits(), b.phi.to_bits());
+        assert_eq!(a.step_count, b.step_count);
     }
 
     #[test]
     fn a_codec_round_trip_resumes_the_run_trajectory() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.2).unwrap();
-        world
-            .set_scheme_window(Scheme::ImplicitEuler, 0.05)
-            .unwrap();
+        advance_for(&mut world, 0.1, 0.2);
         let bytes = world.state_ref().to_bytes().expect("encodes");
         let decoded = State::from_bytes(&bytes).expect("decodes");
 
@@ -1280,20 +1290,12 @@ mod tests {
         restored.load(rc_netlist()).unwrap();
         restored.set_state(decoded).expect("installs");
         assert_eq!(
-            restored.state_ref().t.to_bits(),
-            world.state_ref().t.to_bits()
-        );
-        assert_eq!(
-            restored.state_ref().implicit_until.to_bits(),
-            world.state_ref().implicit_until.to_bits()
-        );
-        assert_eq!(
-            restored.state_ref().next_omega_update.to_bits(),
-            world.state_ref().next_omega_update.to_bits()
+            restored.state_ref().omega_update_in.to_bits(),
+            world.state_ref().omega_update_in.to_bits()
         );
 
-        world.advance_for(0.1).unwrap();
-        restored.advance_for(0.1).unwrap();
+        advance_for(&mut world, 0.1, 0.1);
+        advance_for(&mut restored, 0.1, 0.1);
         assert_eq!(
             node_value(&mut world, Id::<Node>::new(2)).to_bits(),
             node_value(&mut restored, Id::<Node>::new(2)).to_bits()
@@ -1306,10 +1308,7 @@ mod tests {
         let netlist = rc_netlist();
         let mut world = Circuit::new(config.clone());
         world.load(netlist.clone()).unwrap();
-        world.advance_for(0.2).unwrap();
-        world
-            .set_scheme_window(Scheme::ImplicitEuler, 0.05)
-            .unwrap();
+        advance_for(&mut world, 0.1, 0.2);
         let bytes = world.state_ref().to_bytes().expect("encodes");
         let decoded = State::from_bytes(&bytes).expect("decodes");
 
@@ -1321,16 +1320,8 @@ mod tests {
         );
         assert!(restored.state_ref().columns_dirty);
         assert_eq!(
-            restored.state_ref().t.to_bits(),
-            world.state_ref().t.to_bits()
-        );
-        assert_eq!(
-            restored.state_ref().implicit_until.to_bits(),
-            world.state_ref().implicit_until.to_bits()
-        );
-        assert_eq!(
-            restored.state_ref().next_omega_update.to_bits(),
-            world.state_ref().next_omega_update.to_bits()
+            restored.state_ref().omega_update_in.to_bits(),
+            world.state_ref().omega_update_in.to_bits()
         );
         assert_eq!(
             restored.state_ref().step_count,
@@ -1338,8 +1329,8 @@ mod tests {
         );
         assert_eq!(restored.state_ref().scheme, world.state_ref().scheme);
 
-        world.advance_for(0.1).unwrap();
-        restored.advance_for(0.1).unwrap();
+        advance_for(&mut world, 0.1, 0.1);
+        advance_for(&mut restored, 0.1, 0.1);
         assert_eq!(
             node_value(&mut world, Id::<Node>::new(2)).to_bits(),
             node_value(&mut restored, Id::<Node>::new(2)).to_bits()
@@ -1356,7 +1347,7 @@ mod tests {
         let netlist = rc_netlist();
         let mut world = Circuit::new(config.clone());
         world.load(netlist.clone()).unwrap();
-        world.advance_for(0.1).unwrap();
+        advance_for(&mut world, 0.1, 0.1);
 
         let mut bad = world.state_ref().clone();
         bad.x_dc.pop();
@@ -1365,7 +1356,7 @@ mod tests {
         assert_eq!(error[0].code, Code::StateVersionMismatch);
 
         let mut bad = world.state_ref().clone();
-        bad.next_omega_update = f64::NAN;
+        bad.omega_update_in = f64::NAN;
         let error = Circuit::from_netlist_and_state(config, netlist, bad)
             .expect_err("a non-finite state is rejected");
         assert_eq!(error[0].code, Code::StateVersionMismatch);
@@ -1391,10 +1382,7 @@ mod tests {
         bad_netlist.set_preferred_reference(g, true).unwrap();
         let a = bad_netlist.add_node();
         for value in [1.0, 2.0] {
-            let source = bad_netlist.add_element(ElementData::voltage_source(
-                Some(Waveform::Const(value)),
-                None,
-            ));
+            let source = bad_netlist.add_element(ElementData::voltage_source(Some(value)));
             bad_netlist.connect(source, 0, a).unwrap();
             bad_netlist.connect(source, 1, g).unwrap();
         }
@@ -1410,7 +1398,7 @@ mod tests {
         let config = rc_config();
         let mut world = Circuit::new(config.clone());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.2).unwrap();
+        advance_for(&mut world, 0.1, 0.2);
 
         // The initial plan targets node `b`; deleting the node and its branches
         // leaves a dangling entry, exactly like a live document after edits.
@@ -1445,7 +1433,7 @@ mod tests {
         let netlist = rc_netlist();
         let mut world = Circuit::new(config.clone());
         world.load(netlist.clone()).unwrap();
-        world.advance_for(0.1).unwrap();
+        advance_for(&mut world, 0.1, 0.1);
 
         // Same topology and dimensions, different parameter: the state carries
         // no netlist fingerprint, so only the buffer lengths are checkable.
@@ -1462,20 +1450,20 @@ mod tests {
     fn set_state_rejects_a_mismatched_layout_and_pending_edits() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.advance_for(0.1).unwrap();
-        let before = world.state_ref().t;
+        advance_for(&mut world, 0.1, 0.1);
+        let before = world.state_ref().phi;
 
         let mut bad = world.state_ref().clone();
         bad.x_dc.pop();
         let error = world.set_state(bad).unwrap_err();
         assert_eq!(error[0].code, Code::StateVersionMismatch);
-        assert_eq!(world.state_ref().t, before);
+        assert_eq!(world.state_ref().phi, before);
 
         let mut state = world.state_ref().clone();
-        state.next_omega_update = f64::NAN;
+        state.omega_update_in = f64::NAN;
         let error = world.set_state(state).unwrap_err();
         assert_eq!(error[0].code, Code::StateVersionMismatch);
-        assert_eq!(world.state_ref().t, before);
+        assert_eq!(world.state_ref().phi, before);
 
         let state = world.state_ref().clone();
         world
@@ -1491,10 +1479,7 @@ mod tests {
         let g = netlist.add_node();
         netlist.set_preferred_reference(g, true).unwrap();
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::current_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::current_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let diagnostics = Circuit::check(&netlist);
@@ -1506,7 +1491,6 @@ mod tests {
     #[test]
     fn reported_frequency_uses_the_measurement_envelope() {
         let mut config = test_config();
-        config.step_levels = vec![0.01];
         config.initial_omega = 1.0;
         let mut world = Circuit::new(config);
         let g = world.add_node();
@@ -1523,7 +1507,7 @@ mod tests {
         world.connect(resistor, 0, a).unwrap();
         world.connect(resistor, 1, g).unwrap();
         world.finish_edits().unwrap();
-        world.step().unwrap();
+        step(&mut world, 0.01);
         let frequency = crate::run::reported_frequency(&world.compiled, &world.state)
             .expect("generator reports");
         assert!((frequency - 1.0).abs() < 1e-6);
@@ -1535,7 +1519,10 @@ mod tests {
         config.omega_update_interval = 0.05;
         let mut world = Circuit::new(config);
         world.load(rc_netlist()).unwrap();
-        let report = world.advance_for(0.1).unwrap();
+        let mut report = advance_for(&mut world, 0.05, 0.05);
+        report
+            .warnings
+            .extend(advance_for(&mut world, 0.05, 0.05).warnings);
         assert!(report
             .warnings
             .iter()
@@ -1555,10 +1542,7 @@ mod tests {
             netlist.set_preferred_reference(g, true).unwrap();
             let a = netlist.add_node();
             let b = netlist.add_node();
-            let source = netlist.add_element(ElementData::voltage_source(
-                Some(Waveform::Const(0.0)),
-                None,
-            ));
+            let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
             netlist.connect(source, 0, a).unwrap();
             netlist.connect(source, 1, g).unwrap();
             let r1 = netlist.add_element(ElementData::resistor(1.0));
@@ -1570,7 +1554,7 @@ mod tests {
             elements.push((source, r1, r2));
         }
         world.load(netlist).expect("loads");
-        world.advance_for(0.1).expect("first step");
+        advance_for(&mut world, 0.1, 0.1);
         let numeric = world.numeric.as_ref().expect("numeric");
         let untouched_before = numeric.clusters[1].k_dc.as_ref().unwrap().values().to_vec();
         let untouched_rebuilds = numeric.clusters[1].rebuilds;
@@ -1590,7 +1574,7 @@ mod tests {
         );
         let report = world.finish_edits().expect("commits");
         assert_eq!(report.level, DirtyLevel::Numeric);
-        world.advance_for(0.1).expect("second step");
+        advance_for(&mut world, 0.1, 0.1);
 
         let numeric = world.numeric.as_ref().expect("numeric");
         let untouched_after = numeric.clusters[1].k_dc.as_ref().unwrap().values();
@@ -1613,10 +1597,7 @@ mod tests {
             netlist.set_preferred_reference(g, true).unwrap();
             let a = netlist.add_node();
             let b = netlist.add_node();
-            let source = netlist.add_element(ElementData::voltage_source(
-                Some(Waveform::Const(0.0)),
-                None,
-            ));
+            let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
             netlist.connect(source, 0, a).unwrap();
             netlist.connect(source, 1, g).unwrap();
             let r1 = netlist.add_element(ElementData::resistor(1.0));
@@ -1652,7 +1633,7 @@ mod tests {
         let (netlist, nodes, elements) = two_divider_netlist();
         world.load(netlist).expect("loads");
         assert_eq!(world.compiled.symbolic_reuses, 0);
-        world.advance_for(0.1).expect("first step");
+        advance_for(&mut world, 0.1, 0.1);
 
         let changed = cluster_of(&world, elements[0]);
         let unchanged = cluster_of(&world, elements[1]);
@@ -1671,7 +1652,7 @@ mod tests {
         assert!(world.compiled.clusters[unchanged].symbolic.is_some());
         assert!(world.compiled.clusters[changed].symbolic.is_some());
         // The reused factor is a usable one: the next step still solves.
-        world.advance_for(0.1).expect("second step");
+        advance_for(&mut world, 0.1, 0.1);
     }
 
     #[test]
@@ -1703,7 +1684,7 @@ mod tests {
         );
         assert!(!world.state().edits_pending);
 
-        world.advance_for(0.1).unwrap();
+        advance_for(&mut world, 0.1, 0.1);
         assert_eq!(world.state().dirty, DirtyLevel::None);
     }
 
@@ -1711,97 +1692,18 @@ mod tests {
     fn step_and_advance_agree_on_the_schedule() {
         let mut world = Circuit::new(rc_config());
         world.load(rc_netlist()).unwrap();
-        world.step().unwrap();
+        step(&mut world, 0.1);
         assert_eq!(world.state().step_count, 1);
         assert_eq!(world.state().scheme, Scheme::Trapezoidal);
-        world.advance(0.3).unwrap();
-        assert!((world.state().t - 0.3).abs() < 1e-12);
-    }
-
-    fn windowed_config() -> Config {
-        let mut config = test_config();
-        config.step_levels = vec![0.1];
-        config.omega_update_interval = 1.0e9;
-        config
-    }
-
-    #[test]
-    fn a_requested_implicit_window_covers_its_span() {
-        let mut world = Circuit::new(windowed_config());
-        world.load(rc_netlist()).unwrap();
-        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
-        for index in 0..5 {
-            let report = world.advance_for(0.1).unwrap();
-            assert_eq!(report.scheme, Scheme::ImplicitEuler, "step {index}");
-        }
-        let report = world.advance_for(0.1).unwrap();
-        assert_eq!(
-            report.scheme,
-            Scheme::Trapezoidal,
-            "the window ends after its span"
-        );
-        assert_eq!(world.state().scheme, Scheme::Trapezoidal);
-    }
-
-    #[test]
-    fn clearing_the_scheme_window_takes_effect_on_the_next_step() {
-        let mut world = Circuit::new(windowed_config());
-        world.load(rc_netlist()).unwrap();
-        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
-        assert_eq!(
-            world.advance_for(0.1).unwrap().scheme,
-            Scheme::ImplicitEuler
-        );
-
-        // Explicit trapezoidal clears an active window.
-        world.set_scheme_window(Scheme::Trapezoidal, 0.5).unwrap();
-        assert_eq!(world.advance_for(0.1).unwrap().scheme, Scheme::Trapezoidal);
-
-        // A zero window means "no window" as well.
-        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
-        assert_eq!(
-            world.advance_for(0.1).unwrap().scheme,
-            Scheme::ImplicitEuler
-        );
-        world.set_scheme_window(Scheme::ImplicitEuler, 0.0).unwrap();
-        assert_eq!(world.advance_for(0.1).unwrap().scheme, Scheme::Trapezoidal);
-    }
-
-    #[test]
-    fn an_invalid_scheme_window_is_rejected_without_clearing_the_active_one() {
-        let mut world = Circuit::new(windowed_config());
-        world.load(rc_netlist()).unwrap();
-        world.set_scheme_window(Scheme::ImplicitEuler, 0.5).unwrap();
-        for window in [f64::NAN, f64::INFINITY, -0.1] {
-            let error = world
-                .set_scheme_window(Scheme::ImplicitEuler, window)
-                .unwrap_err();
-            assert_eq!(error[0].code, Code::ParamOutOfRange, "window {window}");
-        }
-        // The rejected calls left the active window in place.
-        assert_eq!(
-            world.advance_for(0.1).unwrap().scheme,
-            Scheme::ImplicitEuler
-        );
-
-        // The call is gated while edits are pending, like the run schedule.
-        world
-            .modify_element(Id::<Element>::new(1), ElementData::resistor(2.0))
-            .unwrap();
-        let error = world
-            .set_scheme_window(Scheme::Trapezoidal, 0.0)
-            .unwrap_err();
-        assert_eq!(error[0].code, Code::EditsPending);
-        world.finish_edits().unwrap();
-        world
-            .set_scheme_window(Scheme::Trapezoidal, 0.0)
-            .expect("usable after the commit");
+        step(&mut world, 0.1);
+        step(&mut world, 0.1);
+        assert_eq!(world.state().step_count, 3);
     }
 
     #[test]
     fn solver_failure_is_triggerable_by_extreme_tolerances() {
         let (mut world, _vsc) = vsc_world(0.0);
-        let t = world.state().t;
+        let phi = world.state_ref().phi;
         let steps = world.state().step_count;
         let mut config = world.config.clone();
         // One Newton iteration with a zero convergence threshold cannot pass the
@@ -1812,7 +1714,9 @@ mod tests {
         config.rtol = 0.0;
         world.config = config;
 
-        let error = world.advance_for(0.2).expect_err("the step must fail");
+        let error = world
+            .advance(2e-4, Scheme::Trapezoidal, 8)
+            .expect_err("the step must fail");
         assert!(
             error
                 .iter()
@@ -1821,7 +1725,7 @@ mod tests {
         );
         // The failed step is not committed: time and step count stay put, and
         // the failure is accounted for.
-        assert_eq!(world.state().t, t);
+        assert_eq!(world.state_ref().phi, phi);
         assert_eq!(world.state().step_count, steps);
         assert!(world.state().rejected_steps > 0);
     }

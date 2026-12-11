@@ -1,6 +1,6 @@
 # ccineud-core 架构
 
-本文记录计算核心 `ccineud-core` 的代码架构。数学模型与仿真方法见 `simulation.md`，前端、渲染与跨平台边界见 `implementations.md`。本文不含具体语言的代码：伪代码只描述结构，类型名与模块名在实现时可以调整。类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法（可见性一类的修饰一律省略），`&self`、`&mut self` 就是接收者（其它语言里的 `this`），不依赖 Rust 特有的运行期机制，在多数系统级语言里都能照原样实现。其中 `f64`、`&'static str`、`Mat`、`Waveform`、`Vec`、`Option<T>`、`Box<dyn Trait>` 只是占位：标量、静态字符串、小稠密矩阵、源波形描述、动态列表、可空值与虚表，实现按自己的类型替换。
+本文记录计算核心 `ccineud-core` 的代码架构。数学模型与仿真方法见 `simulation.md`，前端、渲染与跨平台边界见 `implementations.md`。本文不含具体语言的代码：伪代码只描述结构，类型名与模块名在实现时可以调整。类型与接口声明用 Rust 式语法书写：代码块里的 `struct` / `enum` / `trait` 只示意字段、变体与方法（可见性一类的修饰一律省略），`&self`、`&mut self` 就是接收者（其它语言里的 `this`），不依赖 Rust 特有的运行期机制，在多数系统级语言里都能照原样实现。其中 `f64`、`&'static str`、`Mat`、`Vec`、`Option<T>`、`Box<dyn Trait>` 只是占位：标量、静态字符串、小稠密矩阵、动态列表、可空值与虚表，实现按自己的类型替换。
 
 > 实现对照：本文沿用设计期的组合根名称 `World`，当前代码中的对应类型是 `ccineud_core::world::Circuit`。当前实现没有事件表，也没有 `export_state`/`import_state`/`set_events`；存档入口是 `State` 的 `Encode`/`Decode` 与 `Circuit::from_netlist_and_state`。下文提到事件表与 blob 接口的地方是目标设计，不是已实现 API；冲突处以代码为准。
 
@@ -25,7 +25,7 @@
 | 模型层 `model` | 可编辑网表：节点、元件（含界面元件）、参数 | 用户每次编辑 |
 | 编译层 `compile` | 岛与参考节点、簇与块、未知量编号、装配计划、符号分解 | 拓扑、声明或计划骨架变化（由改动分级自动判定，见「结构指纹与改动分级」） |
 | 数值层 `solve` | $K$、$C$、$E$、$B$ 的系数，数值 LU，测量灵敏度 $H_y$ | 不跨结构边界的 R、L、C、$\Delta t$、$\omega$、积分格式变化 |
-| 运行层 `run` | $\vec x$、$\vec u$、$\vec z$、$t$、$\varphi$、$\omega$、事件游标、每块的失效等级 | 每步 |
+| 运行层 `run` | $\vec x$、$\vec u$、$\vec z$、$\varphi$、$\omega$、每块的失效等级 | 每步 |
 | 边界层 `world` | 编辑、布局、快照、诊断 | 每帧 |
 
 界面（非线性耦合，见「界面」）贯穿运行层与数值层，但它只读写运行层状态和数值层的小矩阵，不向下修改编译产物。
@@ -70,7 +70,7 @@ flowchart TB
 | 元件的行为 | `ElementOp`，见「元件的统一定义」 |
 | 元件在编译产物里的槽位 | `ElementSlots`，按 `Id<Element>` 索引；界面侧为空的元件其界面段为空，见「元件的统一定义」 |
 | 顶层对象（电路图 + 仿真现场） | `World`，见「World 的组成」 |
-| 源波形 | `Waveform`，封闭可序列化枚举，见「网表」 |
+| 独立源 | `Source`，只带直流常量，见「网表」 |
 | 事件 | `Event`，见「时间、步长与事件」 |
 | 失效等级（结构 / 数值 / 右端 / 无） | `DirtyLevel`，按 `(簇, 通道)` 累计在 `World` 内部的 `Dirty` 表里（结构级是全局标记），由编辑、事件与 $\omega$ 更新自动判定，见「结构指纹与改动分级」 |
 | $H = \mathbf K^{-1}\mathbf B$ | `Sensitivity`，只保留测量行、按实槽展开，即 $H_y$ |
@@ -103,7 +103,7 @@ enum ElementData {                 // 单一 tagged union，变体自带参数�
     ResistorNetwork { R: Mat },                 // n 端口：参考端 + n 个输入
     CapacitorNetwork { C: Mat },
     MutualNetwork { R: Vec<f64>, l0: f64, L0: Mat },   // R 为逐端口串联电阻；构造时完成 L0 消元
-    Source { form: SourceForm, dc: Option<Waveform>, ac: Option<Waveform> },   // None 表示该通道右端为零
+    Source { form: SourceForm, dc: Option<f64> },   // None 表示直流右端为零
     Generator { n: u32 },          // 相数是变体参数；其余参数见「元件的统一定义」
     Vsc { n: u32 },
     Lcc { n: u32 },
@@ -135,21 +135,7 @@ enum Entry<T> {
 
 只含内置变体时，`Netlist` 是纯数据：`Netlist`、`Slab`、`Node`、`Element` 的成员全公有，库里库外都能直接构造、读写与序列化；`World` 内部那一份只经编辑方法修改（见「编辑」）。内置变体里的激励也是数据而不是函数，见下。`Dynamic(Box<dyn ...>)` 是进程内扩展：trait object 不能直接序列化，含动态变体的网表要存档，必须由上层按「类型 id + 参数 blob + 工厂」重建；没有工厂时，导出接口应返回诊断，而不是写出坏档。接口上的 `clone_box` 保证网表仍可按值复制。
 
-**激励描述。** 独立源的波形用封闭枚举描述，给出的是它在对应通道上的源值：直流通道取实值，交流通道取复包络。求值按求值时刻的 `t` 与参考相角 `φ` 做，是纯函数、不分配，也不取系统时间。
-
-```rust
-enum Waveform {
-    Const(f64),                                   // 常值；交流通道上表示实部为常值、虚部为零
-    Sine { amp: f64, freq: f64, phase: f64 },     // 绝对频率 freq 的单频源
-    Step { t0: f64, before: f64, after: f64 },
-    Pwl(Vec<(f64, f64)>),                         // 分段线性，时间严格递增
-    Complex(Box<Waveform>, Box<Waveform>),        // 复包络：两个分量分别是实部与虚部；只用于交流通道
-}
-```
-
-交流通道上 `Sine` 的源值是 $amp\,e^{j(2\pi\,freq\,t + phase - \varphi)}$：参考频率恰好取 $freq$ 时它退化为常复包络 $amp\,e^{j\,phase}$；$freq \ne \omega$ 时包络以 $2\pi(freq-\omega)$ 旋转，这是该源在绝对频率 $freq$ 上的物理含义。其余变体在交流通道上给出实值包络（`Const` 即实部为常值、虚部为零）。`Complex` 用来表达时变相位与录波回放，两个分量在同一时刻分别充当实部与虚部；它只允许出现在交流通道，直流通道上出现时由 `check` 报诊断。直流通道上 `Sine` 取实值 $amp\sin(2\pi\,freq\,t+phase)$。
-
-波形是存档与 JSON 的一部分，所以它不能留函数指针位置：内置变体覆盖单频、复包络、阶跃与分段线性，仍不够用时才用 `Dynamic`（配合工厂，见上）。点数、时间单调性、`Complex` 的通道归属由 `check` 校验，`fill` 不做防御；求值在热路径上不分配。物理波形到两个通道源值的换算不在这里做（它属于「直-交分解」，见 `simulation.md`）。
+**激励描述。** 独立源只带一个直流常量 `dc`。核心不保存绝对时间，因而也无法定义“在某个绝对频率上振荡的源”：常量交流包络只能表示频率锁在参考系上的源，而参考频率是规范选择，没有物理意义。时变激励由上层在步界编辑 `ElementData` 表达；交流通道的激励来自界面元件（发电机、VSC、LCC）与交流初值。`None` 表示直流右端为零（对电压源是短路、对电流源是开路）。
 
 节点与元件放在 `Slab` 里而不是普通数组里，是因为编辑器会大量删除。空位用索引链串成空闲表（与 Rust 的 slab 容器同一套做法）：插入弹空闲链头（链空时追加），删除把槽位推回链头。分配不记代数，所以删除前发出的旧句柄与复用后的新对象无法区分：槽位还空时它被拒绝，槽位被复用后就静默指向新对象。遍历一律按索引升序，确定性不依赖哈希或分配顺序。`Slab`、`Id<T>` 与 `Set` 都定义在 `ccineud-util`，core 直接使用；编译期产物每次重建都重新排紧，用稠密数组即可，不需要空闲链。
 
@@ -231,7 +217,7 @@ enum ElementData {                    // 单一 tagged union，变体自带参�
     ResistorNetwork { R: Mat },
     CapacitorNetwork { C: Mat },
     MutualNetwork { R: Vec<f64>, l0: f64, L0: Mat },   // R 为逐端口串联电阻；构造时完成 L0 消元
-    Source { form: SourceForm, dc: Option<Waveform>, ac: Option<Waveform> },   // None 表示该通道右端为零
+    Source { form: SourceForm, dc: Option<f64> },   // None 表示直流右端为零
     Generator {
         n: u32,
         Φ: f64,
@@ -347,7 +333,7 @@ enum Origin { Data, Interface }
 1. 第一遍按 `Id<Element>` 对每个元件 `fill` 一次，读端子表、额外未知量条数与界面维数，直接给组电流、额外未知量、界面未知量与方程行编号（组电流条数由端子表推出）；两个通道的编号相同。
 2. 第二遍再 `fill` 一次，随即对两个通道各调用一次 `compile_plan`。它在给定的行/列槽位上写出该元件在该通道上的全部方程（含带源列的行），并把 K/C 的位置、每条方程至多一条的源列及其来源、电压定义边的标记写进 `ElementPlan`；两份计划的行的类型与 K/C 骨架必须同形，不同的只有系数、源值与 E/B 的列（见「两个通道」）。声明用完即弃，只留下计划。
 
-`PlanCtx` 给出该元件在块内的端子节点电压槽、电流/额外未知量槽、方程行槽、通道，以及源列的分配器；`StampCtx` 在 `PlanCtx` 之上再给出 $\Delta t$、格式、$\omega$、参考相角 $\varphi$、当前 $t$ 与**通道**。`compile_plan` 只依赖拓扑、填出的声明、通道与参数里的结构谓词；换 $\Delta t$、格式、$\omega$ 与不跨结构谓词的参数时不重做（换通道才重做，而通道只有两个，编译期一次做两份）。计划骨架是结构指纹的一部分，`modify_element` 用它判断是否需要重编译（见「结构指纹与改动分级」）。`fill_coefficients` 在数值分解时调用，按通道、参数与当前积分格式把数值写进计划的 K/C 位置，并把 `Data` 源列的值写进 E 列；E 列的源值每步按 $t$ 与 $\varphi$ 刷新。含 `Data` 源列的元件在每步再调用一次 `fill_coefficients`（只重写该元件的少量固定项），不含的元件不在每步出现；计划把这些元件标出来，`Compiled` 按通道各收成一张小表，每步只遍历它们。动态变体的虚调用因此只与元件数、源数成正比，不在逐未知量处。
+`PlanCtx` 给出该元件在块内的端子节点电压槽、电流/额外未知量槽、方程行槽、通道，以及源列的分配器；`StampCtx` 在 `PlanCtx` 之上再给出 $\Delta t$、格式、$\omega$ 与**通道**。`compile_plan` 只依赖拓扑、填出的声明、通道与参数里的结构谓词；换 $\Delta t$、格式、$\omega$ 与不跨结构谓词的参数时不重做（换通道才重做，而通道只有两个，编译期一次做两份）。计划骨架是结构指纹的一部分，`modify_element` 用它判断是否需要重编译（见「结构指纹与改动分级」）。`fill_coefficients` 在数值分解时调用，按通道、参数与当前积分格式把数值写进计划的 K/C 位置，并把 `Data` 源列的值写进 E 列；`Data` 值只在构建时填一次，不每步刷新。含 `Data` 源列的元件只在数值重建时出现，步进热路径不遍历它们。
 
 各变体的条数如下（$n$ 为端口数或相数；每通道组电流数 $= |\text{端子}| - |\text{组}|$，每个组电流与每个额外未知量各生成一条方程，两个通道各一份、条数相同）：
 
@@ -395,7 +381,7 @@ struct OutputCtx<'a> {              // 快照求值：ResidualCtx 再加上本�
 }
 ```
 
-三个求值函数把结果写进上下文的 `work`，返回的是指向其中源值/残差/列值与局部导数的借用视图，所以三遍求值都不分配。`omega` 是必须的：发电机的离散摆动方程含 $p\Omega - \omega$（见 `simulation.md`），元件拿不到它就求不出残差；$\omega$ 改变不触发任何重建，元件在下一刻的上下文里直接读到新值。$\varphi$ 同样必须：按绝对频率定义的交流波形要用它把包络换算到参考系（见「网表」的「激励描述」）；$\varphi$ 每步按 $\omega\Delta t$ 推进，同样不触发任何重建。
+三个求值函数把结果写进上下文的 `work`，返回的是指向其中源值/残差/列值与局部导数的借用视图，所以三遍求值都不分配。`omega` 是必须的：发电机的离散摆动方程含 $p\Omega - \omega$（见 `simulation.md`），元件拿不到它就求不出残差；$\omega$ 改变不触发任何重建，元件在下一刻的上下文里直接读到新值。$\varphi$ 同样保留在界面求值上下文里，供元件表达参考系内的相位；它每步按 $\omega\Delta t$ 推进，不触发任何重建。
 
 `self` 已经带上了元件参数，上下文里不再放元件数据。求值由 `ElementOp` 的方法给出：同一份上下文交给具体变体的实现，只有一层分派，函数体里没有标签判断。
 
@@ -459,13 +445,13 @@ struct ElementSlots { u: Range<u32>, z: Range<u32>, y: Range<u32>, snapshot: Ran
 ```rust
 struct World {
     netlist: Netlist,          // 内容：用户编辑的对象；只含内置变体时可序列化
-    config: Config,            // 步长档位、容差、迭代上限、初值方案等
+    config: Config,            // 容差、迭代上限、频率更新间隔、初值方案等
     events: Vec<Event>,        // 事件表；与网表一起构成存档的内容
     topoEpoch: u32,            // 网表结构版本（缓存版本号，不进存档），Layout 的有效性靠它
     dirty: Dirty,              // 按 (簇, 通道) 累计的失效等级；结构级为全局标记
     compiled: Compiled,        // 以下三份是缓存，可从网表与配置重建
     numeric: Numeric,
-    state: State,              // 仿真进度：时间、解、界面量、事件游标
+    state: State,              // 仿真进度：解、界面量、相位/频率与计数器
 }
 ```
 
@@ -473,12 +459,12 @@ struct World {
 |:--|:--|:--|
 | `netlist` | 节点与元件（含界面元件）、参数 | 每次编辑立即写入；结构检查与产物更新在 `finish_edits`（见「编辑」） |
 | `events` | 事件表 `(time, Id<Element>, ElementData)`，按 `time` 严格递增 | `set_events` 整体替换、`clear_events` 清空、`load` 清空、`compact` 按 `Remap` 重映射（落在空位上的事件丢弃）；编辑不改它 |
-| `dirty` | 按 `(簇, 通道)` 累计的失效等级（结构 / 数值 / 右端 / 无）；结构级用一个全局标记表示——整份 `Compiled` 失效，块级明细没有意义 | 编辑方法、事件与 $\omega$ 更新累计；`finish_edits` 消费结构级，`ensure_numeric` 消费数值级并只重建这些块；右端级不需要动作（$\vec b_0$ 与源值每步重算），下一次步进后自然消失 |
+| `dirty` | 按 `(簇, 通道)` 累计的失效等级（结构 / 数值 / 右端 / 无）；结构级用一个全局标记表示——整份 `Compiled` 失效，块级明细没有意义 | 编辑方法、事件与 $\omega$ 更新累计；`finish_edits` 消费结构级，`ensure_numeric` 消费数值级并只重建这些块；右端级不需要动作（$\vec b_0$ 每步重算，`Data` 源值只在数值构建时填一次），下一次步进后自然消失 |
 | `Compiled` | 岛与参考节点（含 `None` 端子的私有节点实例化）、簇与块划分、未知量编号（含组电流表与额外未知量槽）、行编号、编号版本与上一版编号的语义键（供状态搬运）、装配计划（每通道一份）、有 `Data` 源列的元件表（按通道）、源列/测量/界面槽/快照列的全局槽位、每簇一份符号分解（未变的簇跨重建共享）、跳空判定 | `finish_edits` 判定为结构级时重做（未变簇的符号分解按块复用，见「失效与重建」）；判为数值/右端/无时不动 |
 | `Numeric` | 每块的 $K$、$C$、$E$、$B$ 系数、数值 LU、$H_y$ | 结构不变时的 RLC、$\Delta t$、$\omega$、格式变化（可按块、按通道细化） |
-| `State` | $\vec x$、$\vec u$、$\vec z$、$t$、$\varphi$、$\omega$、$\Delta t$、格式、事件游标、编号版本、上一步的告警 | 每步更新 |
+| `State` | $\vec x$、$\vec u$、$\vec z$、$\varphi$、$\omega$、$\Delta t$、格式、频率更新倒计时、编号版本、上一步的告警 | 每步更新 |
 
-这个划分决定存档与重建的边界：`Compiled` 与 `Numeric` 随时可以由网表与配置重建，网表与事件表是「内容」，`State` 是仿真进度、只能保存或从初值重来，所以存档 = `netlist` + `events` + `State`（网表含动态变体时还需要上层的重建工厂，见「网表」）。三份产物分开存放，步进代码只读 `Compiled` 的编号与 `Numeric` 的系数，不回看网表拓扑；有 `Data` 源列的元件的源值刷新只按 `Compiled` 的源表读取少量参数，不遍历网络。
+这个划分决定存档与重建的边界：`Compiled` 与 `Numeric` 随时可以由网表与配置重建，网表与事件表是「内容」，`State` 是仿真进度、只能保存或从初值重来，所以存档 = `netlist` + `State`（网表含动态变体时还需要上层的重建工厂，见「网表」）。三份产物分开存放，步进代码只读 `Compiled` 的编号与 `Numeric` 的系数，不回看网表拓扑；有 `Data` 源列的元件的源值刷新只按 `Compiled` 的源表读取少量参数，不遍历网络。
 
 ## 编译与线性部分
 
@@ -535,7 +521,7 @@ struct World {
 - 编号阶段同时记下每列的 (元件, 端子, 回流端子) 与两端所接节点，构成一张组电流表：KCL 打点、`Layout` 的组电流下标、测量里的组电流解析与结构检查都只读这张表，不再由元件在计划里声明「KCL 贡献」。回流端的节点行由同组各电流的 $-1$ 组成，不另占列。
 - 元件的计划由 `compile_plan` 生成（含带源列的行）：把每条方程编译成「往 K 的哪些位置、C 的哪些位置写哪些系数，右端用哪条源列（来源与系数）」，同时标记电压定义边。每个元件、每个通道各一份计划，两份的行的类型与 K/C 骨架同形（见「两个通道」）。计划只依赖拓扑、填出的声明、通道与参数里的结构谓词，与 $\Delta t$、格式、$\omega$ 及连续量的取值无关；计划骨架也是 `modify_element` 判断要不要重编译的依据（见「结构指纹与改动分级」）。数值由 `fill_coefficients` 按通道、$\Delta t$、$\omega$、格式与 $t$ 填入（含 `Data` 列的源值），所以换格式、换步长只重跑系数填充，不重新生成计划。
 - 源列只有一个来源：计划。每条方程至多一条源列；`Data` 列进 $\mathbf E$、`Interface` 列进 $\mathbf B$，不分配就是右端为零。复源列解析成相邻两列；`Interface` 列按 `Id<Element>` 升序、每元件先直流后交流、各按计划分配顺序编号成 $\vec z$。测量只来自 `ElementSpec`。
-- **跳空判据是结构性的**：某块上不存在任何**结构上可能非零**的源列、也没有任何测量引用它，且初值方案的 `channels` 声明该通道不需要非零初值时，该块恒为零，不装配、不分解、不占槽位。判据只看网表、填出的声明、计划与配置里的初值方案，不读任何运行量，也不读算出来的初值，所以 `Compiled` 仍是「网表 + 配置」的函数，`reset` 也不需要重编译。「结构上可能非零」指该块在该通道上的计划里有源列：`Data` 与 `Interface` 都算可能非零（`Data` 即使波形当前为零也算），不分配源列才点亮不了块。纯交流的部分全部源列在交流通道上，直流块恒为零被跳过；纯直流线路的交流块同理。按「计划里是否有源列」而不是「运行时的源值是否为零」判断，是为了不在源值穿过零时改变语义；代价同样只是少数恒零块仍被装配。额外未知量不算源列：元件若需要非零的内部激励，必须给它分配一条源列，否则所在块可能被跳空跳过。跳空只在结构层决定，不随步进与初值的数值变化；编辑使某通道的源列出现/消失、测量出现/消失、或初值方案的通道声明变化时，结构指纹变化，跳空随之重判。方案要给某通道非零初值却没在 `channels` 里标出它时，由 `load` / `finish_edits` 的检查流水线报诊断（它读得到配置，见「初值与清零」）。
+- **跳空判据是结构性的**：某块上不存在任何**结构上可能非零**的源列、也没有任何测量引用它，且初值方案的 `channels` 声明该通道不需要非零初值时，该块恒为零，不装配、不分解、不占槽位。判据只看网表、填出的声明、计划与配置里的初值方案，不读任何运行量，也不读算出来的初值，所以 `Compiled` 仍是「网表 + 配置」的函数，`reset` 也不需要重编译。「结构上可能非零」指该块在该通道上的计划里有源列：`Data` 与 `Interface` 都算可能非零（`Data` 即使源值当前为零也算），不分配源列才点亮不了块。纯交流的部分全部源列在交流通道上，直流块恒为零被跳过；纯直流线路的交流块同理。按「计划里是否有源列」而不是「运行时的源值是否为零」判断，是为了不在源值穿过零时改变语义；代价同样只是少数恒零块仍被装配。额外未知量不算源列：元件若需要非零的内部激励，必须给它分配一条源列，否则所在块可能被跳空跳过。跳空只在结构层决定，不随步进与初值的数值变化；编辑使某通道的源列出现/消失、测量出现/消失、或初值方案的通道声明变化时，结构指纹变化，跳空随之重判。方案要给某通道非零初值却没在 `channels` 里标出它时，由 `load` / `finish_edits` 的检查流水线报诊断（它读得到配置，见「初值与清零」）。
 
 ### 结构指纹与改动分级
 
@@ -543,10 +529,10 @@ struct World {
 
 1. **声明层**。用 `fill_element_spec` 各填一份声明，比较端子数、连接分组（按等价关系比较，不比较原始编号）、每通道额外未知量条数——组电流条数由端子数与分组推出，清单里本来也没有通道字段，都不单独比较；再比界面未知量维数（实/复与初值规则）、测量、频率上报与快照列（条数、顺序、code 与单位）。源列不在声明里，由计划层比较。任一项不同即结构级。任一边的声明带溢出标记时不做细化，直接留结构级并让 `check` 报诊断。端子数不同不由分级处理：`modify_element` 直接拒绝，要求删掉重加。
 2. **计划层**。对每个元件，在同样的声明结构上用**零基址的局部槽位**生成计划（`compile_plan`），对两个通道各调一次，逐通道比较两份 `ElementPlan` 的骨架：每条方程在 K/C 上的相对位置、电压定义边与零阻抗标记、源列（所属行、来源 `Data`/`Interface`、系数）。KCL 打点不在骨架里——它的两个输入（端子表与连接分组）已经在声明层比较过，打点由它们导出。位置按本元件内部编号，源列按本元件申请顺序重编号，所以比较与全局槽位、句柄无关。骨架逐项比较，不依赖哈希或指针；不同即结构级。同一份数据在两个通道上的骨架还必须同形（行的类型、K/C 位置与电压定义边；E/B 源列按通道不同，不参与同形比较），不同形也是结构级错误。
-3. **系数层**。骨架相同，再用同一组上下文参数（当前 $\Delta t$、格式、$\omega$、$\varphi$、$t$；通道逐次代入）对新旧数据在两个通道上各调一次 `fill_coefficients`，只逐位比较本元件那份 K/C 系数；K/C 有不同即数值级——这是「重新 `solve`」的情形。`Data` 列的数值不在本层下结论。
-4. **源值层**。K/C 逐位相同、只有 `Data` 列的源值不同（例如改独立源的幅值/波形），是右端级；没有 `Data` 源列、K/C 也相同，是「无」。界面侧参数由每步求值直接读取，不改变声明、计划与系数时判为「无」，不需要重建。
+3. **系数层**。骨架相同，再用同一组上下文参数（当前 $\Delta t$、格式、$\omega$；通道逐次代入）对新旧数据在两个通道上各调一次 `fill_coefficients`，只逐位比较本元件那份 K/C 系数；K/C 有不同即数值级——这是「重新 `solve`」的情形。`Data` 列的数值不在本层下结论。
+4. **源值层**。K/C 逐位相同、只有 `Data` 列的源值不同（例如改独立源的直流值），是右端级；没有 `Data` 源列、K/C 也相同，是「无」。界面侧参数由每步求值直接读取，不改变声明、计划与系数时判为「无」，不需要重建。
 
-比较的次序就是等级的次序。比较的对象是两份数据能产生的声明、计划与系数，不要求 `ElementData: PartialEq`，也不逐字段看参数：源波形这类不可直接比较的值，由 `fill_coefficients` 在采样点上体现；两个波形在当前 $t$ 恰好同值时判为「无」也没关系，含 `Data` 源列的元件每步刷新会读新数据。**结构级必须保守**：声明或计划只要有一点不同就不得判低。等级偏保守只是多重建一次，偏乐观才会算错；系数层与源值层因此可以用当前上下文比较，不必追求对所有未来上下文成立——若某个参数的影响只在另一种格式或另一种 $\Delta t$ 下显现，那些格式/步长变化本身已经要求重做数值分解（见「失效与重建」），届时会读到新参数。上下文取 `World` 当前的配置与状态；尚未编译过的 `World` 取配置默认值与初值，两侧用同一上下文，比较的只是新旧数据的差。
+比较的次序就是等级的次序。比较的对象是两份数据能产生的声明、计划与系数，不要求 `ElementData: PartialEq`，也不逐字段看参数：不可直接比较的值由 `fill_coefficients` 在系数上体现；`Data` 源列只在数值构建时填一次，值不再每步刷新。**结构级必须保守**：声明或计划只要有一点不同就不得判低。等级偏保守只是多重建一次，偏乐观才会算错；系数层与源值层因此可以用当前上下文比较，不必追求对所有未来上下文成立——若某个参数的影响只在另一种格式或另一种 $\Delta t$ 下显现，那些格式/步长变化本身已经要求重做数值分解（见「失效与重建」），届时会读到新参数。上下文取 `World` 当前的配置与状态；尚未编译过的 `World` 取配置默认值与初值，两侧用同一上下文，比较的只是新旧数据的差。
 
 局部试探产物每次编辑只算一个元件，不碰全局槽位，也不依赖 `Compiled` 是否最新，所以 `modify_element` 在编辑当下就能累计 `dirty`；`finish_edits` 仍按这个累计等级走原来的提交流程。增删元件、改接线、化简与装载是显式结构操作，不走探针，直接置结构级。探针只读新旧 `ElementData` 与临时缓冲，不写网表、`Compiled`、`Numeric` 或 `State`。试探用的声明、计划与系数缓冲各一份，挂在 `World` 上复用，逐次编辑不重新分配。分级不新增逐变体的方法：它只复用 `fill_element_spec`、`compile_plan`、`fill_coefficients` 这三条已有的纯函数接口，内置变体与 `Dynamic` 变体走同一套规则。动态变体的声明与计划骨架就是它的指纹；若它在参数变化时改变了实际的 K/C、却让骨架与当前上下文下的系数都完全相同，那是它违反了「参数影响必须能在某个通道/状态下被 stamp 出来」的约定，由单元测试与调试断言兜住。
 
@@ -560,7 +546,7 @@ struct World {
 | 电阻 $0 \leftrightarrow$ 非 $0$ | 结构级（零阻抗标记） |
 | 互感网络 $\mathbf L_0$ 的零模式或秩变化 | 结构级（额外未知量/约束条数） |
 | 电阻 $\to$ `Source`（同端子数） | 结构级（方程与边标记） |
-| `Source` 的幅值/波形 | 右端级 |
+| `Source` 的直流值 | 右端级 |
 | 源列的来源换通道或换种类（如 `Data` 由直流改交流、`Data` 改 `Interface`、不分配改 `Data`） | 结构级（源列换边或换列，RHS 结构与跳空也变） |
 | 端子连接分组变（端子数不变） | 结构级（岛与簇重建） |
 | 元件相数、源列分配、测量、快照列变 | 结构级（端子数变则删掉重加） |
@@ -690,33 +676,33 @@ $$\frac{\mathrm d\vec F}{\mathrm d\vec u} = \left.\frac{\partial\vec F}{\partial
 - 初值取上一步的 $\vec u$（热启动）。
 - 收敛判据 $\|\vec F\|_\infty \le \mathrm{atol} + \mathrm{rtol}\|\vec u\|_\infty$，最多迭代 `MAX_ITER` 次。
 - 迭代内逐分量组装 Jacobian、稠密 LU、回代；Jacobian 在实域上组装，复数量已展开。
-- 失败阶梯：该步 $\Delta t$ 减半重试（受步长下限约束）→ 连续失败则本步改用隐式欧拉 → 仍失败则拒绝该步并返回诊断。任何 NaN/Inf 一律当失败处理，不做「宽容」接受。
-- 一步的所有写入落在暂存缓冲，只有界面收敛且第二次回代成功后才整体提交。失败重试因此不需要回滚逻辑，变步长、换格式、事件重放都走同一条路径。
+- 失败阶梯：该步按 `dt / attempt` 依次尝试 `dt`、`dt / 2`、`dt / 3` …… 最多 `max_attempts` 次；每次失败记一条 `StepRejectedRetry` 警告，全部失败则拒绝该步并返回诊断。任何 NaN/Inf 一律当失败处理，不做「宽容」接受。重试期间格式固定为调用方传入的 `scheme`。
+- 一步的所有写入落在暂存缓冲，只有界面收敛且第二次回代成功后才整体提交。失败重试因此不需要回滚逻辑。
 
 ## 一个仿真刻
 
-下面是一个仿真刻的骨架。`tick` 返回接受/拒绝，时间推进与事件处理在 `advance` 里。
+下面是一个仿真刻的骨架。`advance` 只走一步，时间由调用方累加。
 
 ```
-function tick():
-    dt ← controller.propose(t, next_event_time)     # 离散档位，被事件时刻截断
-    for attempt ← 1 … MAX_ATTEMPTS:
-        dirty ← join(dirty, invalidation(dt, scheme))   # 事件、ω 更新、上次失败留下的失效
+function advance(dt, scheme, max_attempts):
+    if ω 倒计时到点: update_omega()                     # 只标脏交流块
+    for attempt ← 1 … max_attempts:
+        candidate ← dt / attempt
+        if candidate 非有限或 ≤ 0: break
+        dirty ← join(dirty, invalidation(candidate, scheme))  # ω 更新、上次失败留下的失效
         rebuild(dirty)                                  # 按等级重建；结构级含结构检查，失败则本步被拒
-        refresh_sources(t + dt)                         # 对含 Data 源列的元件重填 s
-        b0 ← C·x + E·s                                  # 每块一次稀疏乘
+        b0 ← C·x + E·s                                  # 每块一次稀疏乘；Data 值在构建时已填好
         x0 ← solveLU(b0)                                # 每块一次三角回代
         y0 ← gather(M, x0); y_prev ← gather(M, x)
-        (u', z', ok) ← newton(u, y_prev, y0, u_prev, dt, scheme, ω)
-        if ok: break
-        (dt, scheme) ← controller.backoff(dt, attempt)   # 减半 / 切隐式欧拉
+        (u', z', ok) ← newton(u, y_prev, y0, u_prev, candidate, scheme, ω)
+        if ok and solution 有限: break
     if not ok: return Rejected(diagnostics)              # 状态未提交
 
     b ← b0 + B·z'
     x' ← solveLU(b)                                      # 第二次回代（紧凑模式）
-    commit(x', u', z', t + dt, dt, scheme)
-    φ ← φ + ω·dt
-    return Accepted
+    commit(x', u', z', dt=candidate, scheme)
+    φ ← φ + ω·candidate
+    return Accepted { dt: candidate, attempts }
 ```
 
 界面内部：
@@ -734,38 +720,27 @@ function newton(u_guess, y_prev, u_prev, y0, dt, scheme, ω):
     return (u, z, false)
 ```
 
-外层：
-
-```
-function advance(until):
-    while t < until:
-        if 有事件到期:      handle_event()     # 一次元件替换，按分级标脏；拓扑编辑由上层切分
-        elif 到 ω 更新时刻: update_omega()      # 只标脏交流块
-        else:
-            r ← tick()
-            if r 被拒绝: return r.诊断
-```
-
 几点说明：
 
-- 每步的线性代数只有一次稀疏乘法、两次三角回代、界面上的小 Newton，以及只对含 `Data` 源列的元件的少量源值刷新；没有整网络的元件遍历（只有声明了快照列的元件在每步提交后刷新一次列值），也没有系统内外的交错迭代。
-- 所有重建集中在 `rebuild`，步进代码只问「现在是否最新」。事件、$\omega$ 更新与失败留下的失效都在下一次 `tick` 开头被吸收。结构级重建（来自编辑提交，包括上层在步界提交的拓扑编辑）与 `finish_edits` 共用同一段结构检查；检查不通过则本步被拒，状态停在上一刻。
+- 每步的线性代数只有一次稀疏乘法、两次三角回代与界面上的小 Newton；没有整网络的元件遍历，也没有系统内外的交错迭代。
+- 所有重建集中在 `rebuild`，步进代码只问「现在是否最新」。$\omega$ 更新与失败留下的失效都在下一次 `advance` 开头被吸收。结构级重建（来自编辑提交）与 `finish_edits` 共用同一段结构检查；检查不通过则本步被拒，状态停在上一刻。
 - 提交点唯一。「先算 $x_0$、再解界面、最后补第二次回代」的结构使得界面未知量只影响源值，而源值对网络是仿射的，所以网络部分不需要在 Newton 里重解。
-- `advance` 不返回快照、也不保存历史（内部只维护当前刻的列值与告警缓冲）：要逐刻的帧（曲线、录像、回归比对）时，上层用 `step()` 推进并在每刻自己调 `snapshot()` 拷走需要的段。
+- `advance` 不返回快照、也不保存历史（内部只维护当前刻的列值与告警缓冲）：要逐刻的帧（曲线、录像、回归比对）时，上层每步自己拷走需要的段。
 
-## 时间、步长与事件
+## 时间、步长与参考频率
 
-- `t` 用 f64 秒加一个步计数器；$\varphi \leftarrow \varphi + \omega\Delta t$ 用本步开始时的 $\omega$，不参与 Newton。
-- 步长取离散档位（如 10 / 5 / 2.5 / 1.25 ms）。每改一次 $\Delta t$ 就要重做数值分解，所以自适应只在必要时降档，不逐步连续调。
-- 事件表只有一种事件：到点把某个元件换成另一份 `ElementData`，`struct Event { time: f64, element: Id<Element>, data: ElementData }`，按 `time` 严格递增。源值阶跃与界面控制方式切换都表达成这种替换——前者通常判为右端级，后者通常判为「无」；替换若碰到结构谓词就是结构级，走同一条重建路径。上层用 `set_events` 整体设置事件表（见「生命周期」），条数受 `Config` 的事件表容量限制。事件里的替换与 `modify_element` 走同一段自动分级，但只允许不改变端子数的替换；改变端子的（如改相数）必须由上层在步界切分 `advance` 后走编辑流程。被事件引用的元件在到期前被删除时，事件随之丢弃并记一条警告——句柄不带代数，不能等应用时再发现。事件时刻会截断当前步长，使事件落在步界上；不在步内做插值。拓扑类事件（故障投切、开关合分）不放进事件表，由上层在步界切分 `advance` 后提交一批编辑（见「开关」）。**事件的应用是一次原子的网表替换，提交点就在应用处**：换之前保留旧 `ElementData`；结构级替换先走与 `finish_edits` 同一段结构检查（用临时产物，不写网表），不通过就不替换、事件不消耗、`advance` 返回诊断；通过则写入网表、按分级标脏、结构级时递增 `topoEpoch`，并按「编辑」的语义键把存活状态搬到新编号（与 `finish_edits` 第三步同一套）。替换一旦提交，随后的一步即使被驳回也不回滚它——事件发生在该时刻，`t` 停在该事件时刻，下一次 `advance` 用新数据继续。事件的应用不经过编辑方法，也不会把 `World` 留在「编辑中」：分级、结构检查与状态对齐都在 `advance` 内部完成。
-- 事件之后的一段时间切隐式欧拉（梯形法在突变与刚性问题上的非物理振荡），期满切回梯形法；切换点重做一次数值分解。界面状态方程的离散格式跟 $\mathbf K$ 用同一个枚举，所以换格式只改残差与系数，不涉及编号。
-- 参考频率由配置的间隔驱动，不占事件表：每固定仿真时长（或步数）取各界面元件上报项的加权平均（`ElementSpec.freq`，权重由元件参数给出，发电机用 `freq_weight`），上报频率取该测量包络在更新时刻的绝对频率 $\omega + \mathrm{Im}(\dot A/A)$，由本步与上一步的测量值算出，不需要遍历网络；没有上报项的元件不参与，全都没有时 $\omega$ 不变。只改 $\omega$，$\varphi$ 与其他量都不动；交流块重做数值分解，元件残差在下一刻从上下文读到新 $\omega$。$\Delta t$ 与 $\omega$ 的更新节奏分开，避免两者互相触发重分解。`StateInfo.frequencies` 另外暴露当前步的逐项上报（元件、测量下标、频率、权重），是只读摘要；加权平均本身仍由 core 计算，上层不参与。注意这个估计假设包络缓慢变化：包络幅值一步内变化很大时（如机组从零转速起动的第一步）$\mathrm{Im}(\dot A/A)$ 会偏离瞬时频率，测试因此把额定频率取在机组转速附近，或只要求 10% 级吻合。
+- 核心不保存绝对仿真时间 `t`。时间由调用方维护；`Circuit::advance` 只接受一个相对步长 `dt`、本步的积分格式 `scheme` 与重试上限 `max_attempts`。
+- 一次 `advance` 只走一步。候选步长依次为 `dt`、`dt / 2`、`dt / 3` …… `dt / max_attempts`；成功接受第一个收敛的候选，全部失败则返回最后一次尝试的诊断，已提交的解、`phi`、`dt`、`scheme` 与步数都不变，只增加被拒步计数。
+- 重试期间格式固定为调用方传入的 `scheme`，不自动切隐式欧拉；调用方需要隐式窗口时自己维护并在每步传入。
+- `State` 只保存 `phi`、`omega`、上一次接受的 `dt`/`scheme`、计数器，以及相对量 `omega_update_in`（距下一次参考频率更新的剩余秒数）。`omega_update_in` 在每个接受步后按接受的 `dt` 递减并钳到零；到期后的下一次 `advance` 先做频率更新，再重置为配置的间隔。
+- 参考频率由配置的间隔驱动：取各界面元件上报项的加权平均（`ElementSpec.freq`，权重由元件参数给出，发电机用 `freq_weight`），上报频率取该测量包络在更新时刻的绝对频率 `omega + Im(dot A / A)`，由本步与上一步的测量值算出，不需要遍历网络；没有上报项的元件不参与，全都没有时 `omega` 不变。只改 `omega`，交流块重做数值分解；`phi` 每步按 `omega * dt` 推进。
+- 时变激励不由 core 驱动：上层在步界编辑 `ElementData` 并 `finish_edits`。独立源只有直流常量，交流通道的激励来自界面元件与交流初值。
 
 ## 对外 API
 
 对外接口围绕一个 `World`：它持有网表与仿真状态，提供装载、编辑、推进与取值。所有入口都是同步函数，形状是「构造 → 装载或编辑 → 推进 → 取快照」；没有回调、没有异步句柄、不抛异常。上层只碰 `World`、`Netlist` 与句柄，不接触内部类型。
 
-> **现状（以代码为准）**：代码里的类型叫 `Circuit`（`ccineud_core::world::Circuit`），不是 `World`；本文的 `World` 请按 `Circuit` 读。`Snapshot`、事件表、`export_state`/`import_state`/`restore` 是目标 API，当前只有 `state_ref()`、`output_columns()` 与 `from_netlist_and_state()`；`Config` 没有 `implicit_euler_window`/`event_capacity` 字段。`advance`/`step` 是当前推进入口，快照由上层用 `layout()` + `state_ref()` 自行组装。
+> **现状（以代码为准）**：代码里的类型叫 `Circuit`（`ccineud_core::world::Circuit`），不是 `World`；本文的 `World` 请按 `Circuit` 读。`Snapshot`、事件表、`export_state`/`import_state`/`restore` 是目标 API，当前只有 `state_ref()`、`output_columns()` 与 `from_netlist_and_state()`；`Config` 没有 `implicit_euler_window`/`event_capacity` 字段。`advance` 是当前推进入口，快照由上层用 `layout()` + `state_ref()` 自行组装。
 
 建一个 `World` 有两条路，结果等价：
 
@@ -787,11 +762,11 @@ function advance(until):
 World::check(&netlist)                    # 先检查外部构造的网表，不产生 World
 world ← World::new(config)
 world.load(netlist)                       # 装载：编译；首次分解留到第一次推进
-world.advance_for(10ms); world.snapshot()
+world.advance(10ms, Scheme::Trapezoidal, 8)
 world.disconnect(contact, 1, bus_a)       # 上层开关：零欧触点从 bus_a 改接到 bus_b
 world.connect(contact, 1, bus_b)
 world.finish_edits()                      # 结构级：检查 + 重编译
-world.advance_for(20ms)                   # 数值分解留到下一步开头
+world.advance(20ms, Scheme::Trapezoidal, 8)   # 数值分解留到这一步开头
 ```
 
 空白 World 只是把 `load` 换成一组编辑方法，最后 `finish_edits`：
@@ -804,7 +779,7 @@ n ← world.add_node()                     # 建节点
 e ← world.add_element(Resistor { R: r })         # 建元件
 world.connect(e, 0, n); world.connect(e, 1, g)
 world.finish_edits()                     # 检查并编译，第一次推进前必须调用
-world.advance_for(10ms)
+world.advance(10ms, Scheme::Trapezoidal, 8)
 ```
 
 ### 生命周期
@@ -833,13 +808,12 @@ world.import_state_from(source) → Result<(), Diagnostics>    # 从 &mut R 流�
 World::restore(blob)        → Result<World, Diagnostics>     # 从 blob 整体还原（配置、网表、事件与状态）
 World::restore_from(source) → Result<World, Diagnostics>     # 从任意字节源整体还原
 World::from_netlist_and_state(config, netlist, state) → Result<World, Diagnostics> # 当前解码侧还原入口
-world.set_scheme_window(scheme, window) → Result<(), Diagnostics>
 ```
 
 当前实现尚未提供事件表、snapshot 与 blob 级 `export_state`/`import_state`；上表中的这些条目是目标 API。`state_ref`/`output_columns` 是快照移除后的临时只读出口，`from_netlist_and_state` 是当前唯一的解码侧还原入口。
 
-- `config` 只含仿真参数与初值方案：步长档位表、`atol`/`rtol`、最大 Newton 迭代次数、最大尝试次数、隐式欧拉窗口、$\omega$ 更新间隔、$\omega$ 参考值、`H` 的存储模式、初值方案 `init`（通道声明 + 初值表，纯数据，见「初值与清零」）、事件表容量。不含墙钟、随机种子或线程数，也不含回调：`init` 是纯数据，因此 `Compiled` 只是「网表 + 配置」的函数，整份配置能进存档摘要，也随存档保存（见下）。
-- `config()` 是只读借用。`set_config` 只接受运行时可调项（`atol`/`rtol`/`max_iter`/`max_attempts`/`implicit_euler_window`/`omega_update_interval`/`h_mode`/不减小的 `event_capacity`）；`step_levels`、`omega_ref` 与 `init` 在构造后固定，改了返回 `ConfigImmutable` 且世界不变。`h_mode` 改变会把所有块标为数值级失效，`omega_update_interval` 改变会把下一次频率更新重排到 `t + interval`。配置先在完整校验通过后才整体替换；有待提交编辑时返回 `EditsPending`。
+- `config` 只含仿真参数与初值方案：`atol`/`rtol`、最大 Newton 迭代次数、$\omega$ 更新间隔、$\omega$ 参考值、`H` 的存储模式、初值方案 `init`（通道声明 + 初值表，纯数据，见「初值与清零」）。不含墙钟、随机种子或线程数，也不含回调：`init` 是纯数据，因此 `Compiled` 只是「网表 + 配置」的函数，整份配置能进存档摘要，也随存档保存（见下）。
+- `config()` 是只读借用。`set_config` 只接受运行时可调项（`atol`/`rtol`/`max_iter`/`omega_update_interval`/`h_mode`）；`initial_omega` 与 `init` 在构造后固定，改了返回 `ConfigImmutable` 且世界不变。`h_mode` 改变会把所有块标为数值级失效，`omega_update_interval` 改变会把频率更新倒计时重新装填为新间隔。配置先在完整校验通过后才整体替换；有待提交编辑时返回 `EditsPending`。
 - `World::new` 得到空网表（无节点、无元件）的 World：`Compiled`、`Numeric` 为空，`State` 归零，`topoEpoch` 从 0 开始。空网表没有未知量，推进只走时间与事件，所以「先建空 World、编辑完再推进」与「装载后推进」不会出现两套初始化路径。
 - `World::check` 是关联函数而不是方法：它只读一份 `&Netlist`，不碰任何 World，编辑器拿它做「检查」按钮；`check` 与 `finish_edits` 走同一段检查流水线（见「编译与线性部分」），只是前者把编译结果丢掉、也不合法化任何状态。跳空判据依赖初值方案的 `channels`，所以 `check` 默认按空方案检查；要精确复现 `load` 会建的块，用 `check_with(&netlist, config.init.channels)`。
 - `load` 全量替换网表（语义上相当于一次原子的整体替换），成功后旧句柄全部失效，`ModelInfo` 带回新句柄清单与 `topoEpoch`。句柄不带代数，实现只能拒绝越界与空槽位，旧下标若恰好落在新网表的占用槽位上会被当成新对象；上层必须用 `ModelInfo` 里的清单整体换掉自己保存的句柄。`load` 同时清空事件表：事件里的 `Id<Element>` 属于旧网表，留着只会命中别的对象。装载时按「初值与清零」校验初值方案里的句柄并初始化（不通过则整体失败，`load` 的事务性覆盖它）。
@@ -849,10 +823,9 @@ world.set_scheme_window(scheme, window) → Result<(), Diagnostics>
 - `compact` 把网表里的空洞消掉并重编号，见「网表」的「化简」与「编辑」。
 - `set_events` 整体替换事件表（见「时间、步长与事件」）：条数受 `Config` 的事件表容量限制，`time` 必须严格递增，引用的元件必须存在；整体替换而不是逐个增删，避免事件表与网表版本对不上。`clear_events` 清空事件表。`next_event_time` 给出下一个事件的时刻（没有则 `None`），上层据此安排 `advance` 的终点。
 - `reset` 把仿真状态归零（$t$、$\vec x$、$\vec u$、事件表），先按 `finish_edits` 的口径校验初值方案（非有限值、未声明的通道、越界序号都报错；目标已被删除的条目按「事后编辑」跳过）再整体应用，失败时状态完全不变，`Compiled` 保留；有待提交编辑时返回 `EditsPending`。`reset` 把 `Numeric` 置空、`dirty` 清空，下一次 `advance` 开头按当时的 $\Delta t$、格式与 $\omega$ 全量重做数值分解。`Compiled` 不受影响，不需要重编译。
-- `StateInfo` 是只读摘要：$t$、$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、是否有待提交编辑、步数/被拒步数/重分解次数，以及当前步的频率上报项 `frequencies`（`FreqSample`：元件、测量下标、频率、权重）。
-- `export_state` / `import_state` 供存档与回归。blob = 格式版本 + 摘要 + 规范化配置 + 规范化网表 + 事件表 + `State`；摘要覆盖「规范化配置 + 规范化网表」。配置编码会排序步长档位与初值表，因此只有表顺序不同的两份配置得到相同字节与摘要。`import_state` 先要求 blob 里的配置与当前 `World` 的配置逐字节一致，再与当前 `World` 的摘要比对，不匹配就拒绝，不做静默迁移。事件表进 blob 是必须的：事件改变轨迹，只存「事件游标」会让续跑在上层没有重放 `set_events` 时静默丢掉事件；导入时事件表从 blob 安装，游标随之恢复。含动态变体的网表不能按纯数据序列化，需要上层提供 `(factory id, params blob)` 才能参与摘要（事件表里的替换数据若含动态变体同理），缺失时 `export_state` 返回诊断而不是写出坏档（见「网表」）。`topoEpoch` 只是缓存版本号，不进 blob，所以同一份网表在另一个会话里 `load` 之后仍能导入当时导出的状态。导入后 `Numeric` 置空、`dirty` 从空开始：导入的状态可能带着不同的步长、格式与 $\omega$，编辑也可能让系数失效，下一次 `advance` 会按当前网表与状态全量重做数值分解，不需要用 blob 里的缓存状态。编解码对 `ccineud_util::io::Read` / `Write` 泛型（`std::io` 类型由 blanket impl 覆盖），`export_state_to(sink)` 与 `import_state_from(source)` 直接接文件、`Cursor` 或 `&[u8]`，不必先拼出整段 blob；任何 I/O 失败（含截断）返回 `MalformedState`，语义解码错误仍是 `StateEncodingUnsupported`。
+- `StateInfo` 是只读摘要：$\Delta t$、格式、$\omega$、$\varphi$、`topoEpoch`、dirty 等级、是否有待提交编辑、步数/被拒步数/重分解次数，以及当前步的频率上报项 `frequencies`（`FreqSample`：元件、测量下标、频率、权重）。
+- `export_state` / `import_state` 供存档与回归。blob = 格式版本 + 摘要 + 规范化配置 + 规范化网表 + `State`；摘要覆盖「规范化配置 + 规范化网表」。配置编码会排序初值表，因此只有表顺序不同的两份配置得到相同字节与摘要。`import_state` 先要求 blob 里的配置与当前 `World` 的配置逐字节一致，再与当前 `World` 的摘要比对，不匹配就拒绝，不做静默迁移。含动态变体的网表不能按纯数据序列化，需要上层提供 `(factory id, params blob)` 才能参与摘要，缺失时 `export_state` 返回诊断而不是写出坏档（见「网表」）。`topoEpoch` 只是缓存版本号，不进 blob，所以同一份网表在另一个会话里 `load` 之后仍能导入当时导出的状态。导入后 `Numeric` 置空、`dirty` 从空开始：导入的状态可能带着不同的 `dt`、格式与 $\omega$，编辑也可能让系数失效，下一次 `advance` 会按当前网表与状态全量重做数值分解，不需要用 blob 里的缓存状态。编解码对 `ccineud_util::io::Read` / `Write` 泛型（`std::io` 类型由 blanket impl 覆盖），`export_state_to(sink)` 与 `import_state_from(source)` 直接接文件、`Cursor` 或 `&[u8]`，不必先拼出整段 blob；任何 I/O 失败（含截断）返回 `MalformedState`，语义解码错误仍是 `StateEncodingUnsupported`。
 - `World::restore(blob)` 是读档入口：`import_state` 要求目标 World 已经装载同一份网表与配置，而 blob 本身带着配置和网表，所以还原时由它从空 World 起步——先解码并校验配置，再解码网表，用 blob 里的配置与网表复核摘要，然后 `World::new(config)` + `load` 并安装事件表与状态。返回的 World 已编译完，`layout()`、`snapshot()` 与下一次 `advance` 立即可用；任何一步失败都只丢弃这个局部 World，不改变调用方状态，也不做半还原。`topoEpoch` 与 `import_state` 一样只是缓存版本号，还原后从 1 重新开始。配置是 blob 的一部分，调用方不再单独持有或传入它。`World::restore_from(source)` 与它等价，只是从任意字节源读入：blob 要解码两遍（先编译网表再装状态），所以先把整段读进内存再走 `restore`，I/O 失败同样报 `MalformedState`。
-- `set_scheme_window(scheme, window)` 是显式请求积分格式窗口的入口：core 只在事件替换之后自动切一段隐式欧拉，游戏里的开关是数值级编辑、不是事件，所以由上层在投切后主动请求。`Scheme::ImplicitEuler` 加正的 `window` 让所有「起点早于 `t + window`」的步都走隐式欧拉（含从 `t` 起步的那一步），`Scheme::Trapezoidal` 或零窗口立即清掉窗口；再次调用从当前时刻重新计时。负值与非有限窗口返回诊断且不动现有窗口；有待提交编辑时返回 `EditsPending`。它只改推进计划，不推进时间、不重编译，也不改「上一步的格式」`StateInfo.scheme`。
 
 ### 编辑
 
@@ -868,7 +841,7 @@ struct EditReport { topoEpoch: u32, structureChanged: bool, level: DirtyLevel } 
 struct Remap { nodes: Vec<Option<Id<Node>>>, elements: Vec<Option<Id<Element>>> }   // 下标 = 旧 index
 ```
 
-`DirtyLevel` 是偏序上的等级，`Dirty` 按块记录它：编辑方法、事件与 $\omega$ 更新把等级 join 到对应的 `(簇, 通道)`，同一块取最大值。只有「结构」和「数值」会引起重建，「右端」与「无」都不做任何事（$\vec b_0$ 与源值本来就每步重算），保留它们只是让调用方与日志能区分「只改了源值」「只改了界面侧数值参数」这两种编辑。`finish_edits` 消费结构级；数值级的块留在表里，等下一次 `ensure_numeric` 重建时一并清掉（所以提交之后 `StateInfo.dirty` 仍能显示待重分解）。`EditReport.level` 只给最大值，块级明细留在 `World` 内部；上层据此决定要不要重取 `Layout`。
+`DirtyLevel` 是偏序上的等级，`Dirty` 按块记录它：编辑方法、事件与 $\omega$ 更新把等级 join 到对应的 `(簇, 通道)`，同一块取最大值。只有「结构」和「数值」会引起重建，「右端」与「无」都不做任何事（$\vec b_0$ 每步重算，`Data` 源值只在数值构建时填一次），保留它们只是让调用方与日志能区分「只改了源值」「只改了界面侧数值参数」这两种编辑。`finish_edits` 消费结构级；数值级的块留在表里，等下一次 `ensure_numeric` 重建时一并清掉（所以提交之后 `StateInfo.dirty` 仍能显示待重分解）。`EditReport.level` 只给最大值，块级明细留在 `World` 内部；上层据此决定要不要重取 `Layout`。
 
 方法清单：
 
@@ -905,7 +878,7 @@ world.compact()                                      → Result<Remap, Diagnosti
 
 数值分解不在 `finish_edits` 里做，留到下一次 `advance` / `step` 开头，所以一次批量编辑无论多大都只分解一次。没有待提交编辑时调 `finish_edits` 是空操作。
 
-**待提交状态。** 只要还有编辑没有收尾，`World` 就处于「编辑中」：`Compiled`、`Numeric`、`State`、`Layout` 都可能与网表对不上。这期间只允许继续编辑、读网表（`netlist()`）、读摘要（`state()`）与读下一个事件时刻；`advance` / `step` / `reset` / `snapshot` / `layout` / `set_events` / `set_scheme_window` / `export_state` / `import_state` 一律返回 `EditsPending` 诊断，不做隐式提交。一次 `finish_edits` 只结算它之前累积的编辑，之后再调编辑方法又回到编辑中。忘记收尾会立刻暴露，而不是拿错位的状态继续算。
+**待提交状态。** 只要还有编辑没有收尾，`World` 就处于「编辑中」：`Compiled`、`Numeric`、`State`、`Layout` 都可能与网表对不上。这期间只允许继续编辑、读网表（`netlist()`）、读摘要（`state()`）与读下一个事件时刻；`advance` / `reset` / `layout` / `export_state` / `import_state` 一律返回 `EditsPending` 诊断，不做隐式提交。一次 `finish_edits` 只结算它之前累积的编辑，之后再调编辑方法又回到编辑中。忘记收尾会立刻暴露，而不是拿错位的状态继续算。
 
 `finish_edits` 失败时网表保持编辑后的样子，`topoEpoch` 与产物不动，`World` 仍在编辑中；调用方可以继续编辑修正后再调一次，或者 `load` 一份完整网表覆盖。不做逐条回滚——这是批量编辑换取低成本检查的代价。
 
@@ -914,12 +887,10 @@ world.compact()                                      → Result<Remap, Diagnosti
 ### 推进
 
 ```
-world.advance(until)   → Result<StepReport, Diagnostics>   # 推进到绝对时刻
-world.advance_for(dt)  → Result<StepReport, Diagnostics>   # 相对推进
-world.step()           → Result<StepReport, Diagnostics>   # 只走一步
+world.advance(dt, scheme, max_attempts) → Result<StepReport, Diagnostics>   # 只走一步
 ```
 
-`StepReport` 给出 $t$、$\Delta t$、步数、被拒步数、当前格式、本批应用的事件数与警告。`advance` 内部就是「一个仿真刻」的循环，不返回快照、不拷贝历史（只维护当前刻的列值与告警缓冲），到事件时刻会停下把事件应用掉再继续。被拒步只计数不报错；只有「重试到底仍不收敛」、「出现非有限值」或「事件的结构检查不通过」才返回诊断，此时状态停在最后一个被接受的刻。被拒后减小步长或切换格式继续重试的那次尝试记一条 `StepRejectedRetry` 警告；限幅（机械转矩 `T_max`、换流器有功/电流限幅、触发角边界）持续到底时由元件的 `outputs` 记 `LimitSaturated` 警告，两者随 `StepReport.warnings` 与快照的 `warnings` 段返回。`step` 给单步调试、事件前精确定位与测试用，语义与 `advance` 内部的一刻完全相同。
+`StepReport` 给出实际接受的 $\Delta t$、步数、被拒步数、当前格式与警告。`advance` 只做一步，不返回快照、不拷贝历史（只维护当前刻的列值与告警缓冲）。被拒尝试只计数并记一条 `StepRejectedRetry` 警告；只有「重试到底仍不收敛」或「出现非有限值」才返回诊断，此时已提交的状态停在上一刻。限幅（机械转矩 `T_max`、换流器有功/电流限幅、触发角边界）持续到底时由元件的 `outputs` 记 `LimitSaturated` 警告，随 `StepReport.warnings` 返回。
 
 ### 快照与布局
 
@@ -978,7 +949,7 @@ core/
   model/        网表、参数、通道
     element      Element / ElementData 与端子；ElementOp 接口
       spec       ElementSpec、fill_element_spec、compile_plan、系数填充、槽位推导
-      source     源列、Waveform 求值
+      source     独立源的常量源列
       passive    电阻、电容、电阻/电容网络
       mutual     电阻-互感网络与构造时的 L 静态分析
       interface  界面元件：发电机、VSC、LCC
@@ -998,9 +969,9 @@ core/
   run/
     state       运行状态、暂存与提交
     scheme      积分格式
-    controller  步长档位、退避、事件表
-    loop        主循环、参考频率更新
+    stepper     相对步长、dt/n 重试与单步提交
   world/        World：组合根，持有网表与三份产物，生命周期、编辑与推进入口
+    advance     参考频率倒计时与单步入口
     edit        编辑方法、局部试探计划与改动分级（「结构指纹与改动分级」）
   snapshot/     快照组装
 ```
@@ -1036,7 +1007,7 @@ core/
 - 结构指纹一致：一次只改系数的编辑之后，`Compiled`、`Layout`、`topoEpoch` 逐项不变；声明中的结构字段或计划骨架有任何变化时不得判为数值级；反之，两边的这些字段都不变时不得判为结构级。分级按每次替换累计，不做批量往返的降级优化：把结构谓词改过去再改回来仍会重建一次，但结果与原来等价。
 - 分级用例至少覆盖：$R$ 从 $1\,\Omega$ 改到 $2\,\Omega$（数值）、从 $1\,\Omega$ 改到 $0$（结构）、$l_0$ 缩放（数值）、$\mathbf L_0$ 秩变（结构）、独立源幅值（右端）、界面侧给定值（无）；开关合分与改参考点偏好另按拓扑编辑测结构级。每条用例同时断言 `EditReport.level` 与 `topoEpoch` 是否前进。
 - 状态搬运：在已推进若干步后于中间插入/删除元件、或改接线使跳空翻转，存活对象的 $\vec x$/$\vec u$ 逐位不变（含节点电压；键与块无关），新增对象按默认值（界面未知量取初值规则、其它为零），`State` 与 `Compiled` 的编号版本一致。
-- 参考频率与事件：$\omega$ 是各上报项的加权平均（权重由元件参数给出），更新只标脏交流块，元件残差从下一刻读到新值；逐项上报经 `StateInfo.frequencies` 可见；事件在到期的那一步之前应用、落在步界上；事件引用的元件被删除后事件不再触发（记一条警告）；`load` 清空事件表，`compact` 按 `Remap` 重映射它。
+- 参考频率：$\omega$ 是各上报项的加权平均（权重由元件参数给出），更新只标脏交流块，元件残差从下一刻读到新值；逐项上报经 `StateInfo.frequencies` 可见；$\omega$ 更新按相对倒计时触发，落在到期后的第一个步进调用。
 - 编辑门禁：有待提交编辑时 `advance` / `snapshot` / `layout` / `set_events` 返回 `EditsPending`；`finish_edits` 是唯一提交点，成功后 `topoEpoch` 才前进。
 - `Slab` 一致：`len` 等于占用槽位数，空闲链无环且覆盖全部空位；分配只从空闲链取槽位，复用的槽位与删除前不可区分（句柄不带代数）。
 - 化简：`compact` 后网表无空位，`Remap` 覆盖所有存活对象，化简前的旧句柄一律不得再用（句柄不带代数，旧下标可能已落在别的对象上）；化简前后拓扑、参数与参考点偏好逐项相同。
@@ -1055,7 +1026,7 @@ core/
 
 | 位置 | 内容 |
 |:--|:--|
-| `src/model/*`、`src/compile/*`、`src/linalg/*`、`src/solve/*`、`src/interface/*` 内联单测 | 声明维数、计划骨架、系数、静态 L0 分析、波形求值、符号/数值分解、$H_y$、三个器件的局部 Jacobian（中心差分）与 Newton 收敛 |
+| `src/model/*`、`src/compile/*`、`src/linalg/*`、`src/solve/*`、`src/interface/*` 内联单测 | 声明维数、计划骨架、系数、静态 L0 分析、符号/数值分解、$H_y$、三个器件的局部 Jacobian（中心差分）与 Newton 收敛 |
 | `src/world/invariants.rs` | 跨层不变量：两通道计划同构、跳空翻转、$\omega$ 只重建交流块、状态搬运（界面未知量、互感磁通、按端子搬运组电流）、空端子组并入元件所在簇、限幅告警、编译产物的逐字段确定性、元件声明违约（残差/源值条数不符）被拒、无未知量的界面源仍被求值 |
 | `tests/common/mod.rs` | 电路构造器（电阻/电容/单端口 RL/双绕组变压器）、按句柄读快照、稠密复数 MNA 参考求解器、容差断言 |
 | `tests/frequency.rs` | 参考频率与相位 |
@@ -1071,7 +1042,7 @@ core/
 
 - 稳态机组不漂移；两台不同转速的机组取等权平均；`freq_weight` 改变平均；全都没有上报项时 $\omega$ 逐位不变并给 `FrequencyUpdateSkipped`。
 - 机组从零转速起动时 $\omega$ 跟随 $p\Omega$；零包络（停机）跳过上报；上报相开路（该相电流为零）时也跳过。
-- 更新只重分解交流块（`invariants.rs` 比较 DC 系数逐位不变、DC 重建计数不动）；$\varphi$ 按步开始时的 $\omega$ 累加；更新时刻被截断为步界；绝对频率源在 $\omega$ 改变后按 $2\pi(f-\omega)$ 旋转；`reset` 恢复额定频率，重放逐位一致；事件与更新同刻时先用事件替换前的测量更新。
+- 更新只重分解交流块（`invariants.rs` 比较 DC 系数逐位不变、DC 重建计数不动）；$\varphi$ 按步开始时的 $\omega$ 累加；更新在到期后的第一个步进调用发生；`reset` 恢复额定频率，重放逐位一致；事件与更新同刻时先用事件替换前的测量更新。
 - 更新间隔小于一步是退化情形：第一步没有相位历史，返回旧 $\omega$，不产生垃圾值。
 
 ### 元件行为
@@ -1084,7 +1055,7 @@ core/
 | `Capacitor` | 梯形法充电/放电（含半步滞后）、AC 阻抗、能量单调 |
 | `ResistorNetwork` / `CapacitorNetwork` | 多端口对参考端的矩阵关系、端口电流 |
 | `MutualNetwork` | 单端口 RL 的阶跃响应与 AC 阻抗、直流俘获电流按 $L/R$ 衰减、零 $L_0$ 退化为电阻、双绕组变压器的变比/功率/铜损与稠密参考比对 |
-| `Source` | 双通道、交流 `Sine` 在 $f=\omega$ 与 $f\ne\omega$ 下的包络、直流的实正弦、`Step`/`Pwl` 在步末采样、`Complex` 在直流通道报诊断 |
+| `Source` | 直流常量进入右端；交流 plan 没有源列 |
 | `Generator` | $n=3$ 的对称性与相序、无阻抗并机的 `IdealVoltageSourceLoop`、直流通道内电势短路后定子 $LR$ 衰减、转矩限幅告警 |
 | `Vsc` | 单站定直流电压（预充初值）；整流/逆变两个方向都用独立量核对：交流侧取自电网支路电流的 $P$、$Q$，直流侧取 $U_{\rm dc}^2/R$；$P+P_{\rm loss}$ 覆盖损耗项；$P+U_{\rm dc}I_d+P_{\rm loss}=0$ |
 | `Lcc` | 整流侧按 `i_d_ref` 定电流、逆变侧定熄弧角（$\alpha=\pi-\gamma$）；两侧都用交流源支路电流独立核对 $P_{\rm ac},Q_{\rm ac}$，并检查 $Q_{\rm ac}=-|U_dI_d|\tan\varphi<0$ |

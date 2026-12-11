@@ -88,15 +88,13 @@ impl InterfaceWorkspace {
 /// One Newton iteration's parameters.
 #[derive(Copy, Clone, Debug)]
 pub struct InterfaceStep {
-    /// Evaluation time (end of the step).
-    pub t: f64,
     /// Step size.
     pub dt: f64,
     /// Integration scheme.
     pub scheme: crate::scheme::Scheme,
     /// Reference angular frequency.
     pub omega: f64,
-    /// Reference phase angle at `t`.
+    /// Reference phase angle at the end of the step.
     pub phi: f64,
     /// Absolute convergence tolerance.
     pub atol: f64,
@@ -109,15 +107,13 @@ pub struct InterfaceStep {
 /// Parameters of the output column evaluation.
 #[derive(Copy, Clone, Debug)]
 pub struct OutputStep {
-    /// Evaluation time.
-    pub t: f64,
     /// Step size.
     pub dt: f64,
     /// Integration scheme.
     pub scheme: crate::scheme::Scheme,
     /// Reference angular frequency.
     pub omega: f64,
-    /// Reference phase angle at `t`.
+    /// Reference phase angle at the end of the step.
     pub phi: f64,
 }
 
@@ -237,7 +233,6 @@ pub fn evaluate_outputs(
             // channel-dependent column values; `Dc` is the neutral default.
             channel: channel.unwrap_or(Channel::Dc),
             source: crate::model::SourceCtx {
-                t: step.t,
                 dt: step.dt,
                 scheme: step.scheme,
                 omega: step.omega,
@@ -278,9 +273,8 @@ mod tests {
     use crate::field::Complex64;
     use crate::linalg::Mat;
     use crate::model::ctx::{ResidualCtx, SourceCtx};
-    use crate::model::{
-        ElementData, ElementOp, ElementSpec, Generator, Lcc, Netlist, Node, Vsc, Waveform,
-    };
+    use crate::model::test_support::AcVoltageSource;
+    use crate::model::{ElementData, ElementOp, ElementSpec, Generator, Lcc, Netlist, Node, Vsc};
     use crate::scheme::Scheme;
     use crate::solve::{BuildCtx, Numeric};
     use ccineud_util::id::Id;
@@ -321,7 +315,6 @@ mod tests {
         );
         let ctx = ResidualCtx {
             source: SourceCtx {
-                t: dt,
                 dt,
                 scheme: Scheme::Trapezoidal,
                 omega,
@@ -348,7 +341,6 @@ mod tests {
         let mut work = Work::new();
         work.prepare(z_slots(data, spec), u.len(), 0, 0);
         let ctx = SourceCtx {
-            t: dt,
             dt,
             scheme: Scheme::Trapezoidal,
             omega,
@@ -561,7 +553,6 @@ mod tests {
         let mut y = vec![0.0; compiled.layout.n_y as usize];
         let y_prev = y0.clone();
         let step = InterfaceStep {
-            t: 0.01,
             dt: 0.01,
             scheme: Scheme::Trapezoidal,
             omega: 1.0,
@@ -657,16 +648,12 @@ mod tests {
             netlist.connect(device, terminal, node).unwrap();
         }
         // Ideal sources pin the AC and DC voltages; the VSC injects currents.
-        let ac_source = netlist.add_element(ElementData::voltage_source(
-            None,
-            Some(Waveform::Const(1.0)),
-        ));
+        let ac_source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
+            Complex64::new(1.0, 0.0),
+        ))));
         netlist.connect(ac_source, 0, a).unwrap();
         netlist.connect(ac_source, 1, g).unwrap();
-        let dc_source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(10.0)),
-            None,
-        ));
+        let dc_source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
         netlist.connect(dc_source, 0, d).unwrap();
         netlist.connect(dc_source, 1, g).unwrap();
 
@@ -694,7 +681,6 @@ mod tests {
         let mut y = vec![0.0; compiled.layout.n_y as usize];
         let y_prev = y0.clone();
         let step = InterfaceStep {
-            t: 0.01,
             dt: 0.01,
             scheme: Scheme::Trapezoidal,
             omega: 1.0,
@@ -748,10 +734,9 @@ mod tests {
         for (terminal, node) in [(0, a), (1, g), (2, d), (3, g)] {
             netlist.connect(device, terminal, node).unwrap();
         }
-        let ac_source = netlist.add_element(ElementData::voltage_source(
-            None,
-            Some(Waveform::Const(1.0)),
-        ));
+        let ac_source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
+            Complex64::new(1.0, 0.0),
+        ))));
         netlist.connect(ac_source, 0, a).unwrap();
         netlist.connect(ac_source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
@@ -781,7 +766,6 @@ mod tests {
         let mut y = vec![0.0; compiled.layout.n_y as usize];
         let y_prev = y0.clone();
         let step = InterfaceStep {
-            t: 0.01,
             dt: 0.01,
             scheme: Scheme::Trapezoidal,
             omega: 1.0,
@@ -853,7 +837,6 @@ mod tests {
             &compiled,
             &netlist,
             OutputStep {
-                t: 0.0,
                 dt: 0.01,
                 scheme: Scheme::Trapezoidal,
                 omega: 1.0,

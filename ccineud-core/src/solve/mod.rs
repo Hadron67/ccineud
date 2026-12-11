@@ -10,7 +10,7 @@ pub mod coeff;
 pub mod factor;
 pub mod rhs;
 
-pub use coeff::{BuildCtx, TimeCtx};
+pub use coeff::BuildCtx;
 pub use factor::Numeric;
 
 use crate::field::Complex64;
@@ -45,7 +45,7 @@ pub struct ClusterNumeric {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildCtx, Numeric, TimeCtx};
+    use super::{BuildCtx, Numeric};
     use crate::compile::{compile, Compiled};
     use crate::config::HMode;
     use crate::diag::Code;
@@ -56,7 +56,7 @@ mod tests {
         Coefficients, ElementPlan, ElementSpec, InterfaceUnknown, MeasureSpec, MeasureTarget,
         PlanCtx, PlanTerm, SourceColumn, StampCtx, TerminalSpec, VarRef,
     };
-    use crate::model::{Channel, Element, ElementData, ElementOp, Netlist, Node, Waveform};
+    use crate::model::{Channel, Element, ElementData, ElementOp, Netlist, Node};
     use crate::scheme::Scheme;
     use ccineud_util::id::Id;
 
@@ -82,24 +82,13 @@ mod tests {
         x[index as usize]
     }
 
-    fn ac_voltage_of(compiled: &Compiled, node: Id<Node>, x: &[Complex64]) -> Complex64 {
-        let index = compiled.layout.nodes[node.index() as usize]
-            .unwrap()
-            .voltage[Channel::Ac.index()]
-        .expect("node voltage index");
-        x[index as usize]
-    }
-
     #[test]
     fn dc_voltage_divider() {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let b = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(10.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let r1 = netlist.add_element(ElementData::resistor(1.0));
@@ -127,46 +116,13 @@ mod tests {
     }
 
     #[test]
-    fn ac_voltage_source() {
-        let mut netlist = Netlist::new();
-        let g = reference_node(&mut netlist);
-        let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            None,
-            Some(Waveform::Const(2.0)),
-        ));
-        netlist.connect(source, 0, a).unwrap();
-        netlist.connect(source, 1, g).unwrap();
-        let resistor = netlist.add_element(ElementData::resistor(1.0));
-        netlist.connect(resistor, 0, a).unwrap();
-        netlist.connect(resistor, 1, g).unwrap();
-
-        let compiled = compile(&netlist, [false, false], 1).expect("compiles");
-        assert_eq!(compiled.blocks.len(), 1);
-        assert_eq!(compiled.blocks[0].channel, Channel::Ac);
-        let mut numeric = Numeric::build(&compiled, &netlist, build_ctx(0.1)).expect("factors");
-        let len = compiled.x_len[Channel::Ac.index()] as usize;
-        let x_previous = vec![Complex64::ZERO; len];
-        let mut b0 = vec![Complex64::ZERO; len];
-        let mut x = vec![Complex64::ZERO; len];
-        numeric.b0_ac(&compiled, &x_previous, &mut b0);
-        numeric.solve_ac(&compiled, &b0, &mut x);
-        let voltage = ac_voltage_of(&compiled, a, &x);
-        assert!((voltage.re - 2.0).abs() < 1e-12);
-        assert!(voltage.im.abs() < 1e-12);
-    }
-
-    #[test]
     fn rc_discharge_matches_trapezoidal_recurrence() {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let b = netlist.add_node();
         // 0 V source keeps the block alive and pins `a` to the reference.
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(0.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
@@ -354,14 +310,11 @@ mod tests {
     }
 
     #[test]
-    fn refreshing_data_sources_updates_b0() {
+    fn data_source_value_is_baked_at_build() {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Pwl(vec![(0.0, 0.0), (1.0, 4.0)])),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(2.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
@@ -370,40 +323,13 @@ mod tests {
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
         let mut numeric = Numeric::build(&compiled, &netlist, build_ctx(0.1)).expect("factors");
-        let len = compiled.x_len[Channel::Dc.index()] as usize;
+        let len = compiled.x_len(Channel::Dc) as usize;
         let x_previous = vec![0.0; len];
         let mut b0 = vec![0.0; len];
         let mut x = vec![0.0; len];
-
-        numeric.refresh_sources(
-            &compiled,
-            &netlist,
-            TimeCtx {
-                dt: 0.1,
-                scheme: Scheme::Trapezoidal,
-                omega: 0.0,
-                phi: 0.0,
-                t: 0.25,
-            },
-        );
         numeric.b0_dc(&compiled, &x_previous, &mut b0);
         numeric.solve_dc(&compiled, &b0, &mut x);
-        assert!((voltage_of(&compiled, a, Channel::Dc, &x) - 1.0).abs() < 1e-12);
-
-        numeric.refresh_sources(
-            &compiled,
-            &netlist,
-            TimeCtx {
-                dt: 0.1,
-                scheme: Scheme::Trapezoidal,
-                omega: 0.0,
-                phi: 0.0,
-                t: 0.75,
-            },
-        );
-        numeric.b0_dc(&compiled, &x_previous, &mut b0);
-        numeric.solve_dc(&compiled, &b0, &mut x);
-        assert!((voltage_of(&compiled, a, Channel::Dc, &x) - 3.0).abs() < 1e-12);
+        assert!((voltage_of(&compiled, a, Channel::Dc, &x) - 2.0).abs() < 1e-12);
     }
 
     #[test]
@@ -411,10 +337,7 @@ mod tests {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");

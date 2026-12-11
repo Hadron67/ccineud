@@ -188,9 +188,9 @@ impl WorldCircuit {
 
     /// Returns the core's current run state.
     ///
-    /// Opening a document uses `StateInfo::t` to normalize the mirrored
-    /// simulation time. Frames do not expose the step size or integration
-    /// scheme: the UI shows simulation time and circuit state only.
+    /// The core carries no absolute time; `sim.time` is main-owned. Frames do
+    /// not expose the step size or integration scheme: the UI shows simulation
+    /// time and circuit state only.
     pub fn state_info(&self) -> StateInfo {
         let _ = self;
         todo!("return the core run state")
@@ -410,34 +410,18 @@ impl WorldCircuit {
         todo!("finish the pending core edits")
     }
 
-    /// Requests an integration-scheme window starting at the current time.
+    /// Advances the circuit by exactly one step of at most `dt`.
     ///
-    /// The document uses this for numeric-only changes such as switching
-    /// operations, which must not ring under the trapezoidal rule. The call does
-    /// not advance time.
-    pub fn set_scheme_window(&mut self, scheme: Scheme, window: f64) -> Result<(), Diagnostics> {
-        let _ = (self, scheme, window);
-        todo!("request an integration-scheme window")
-    }
-
-    /// Advances toward the absolute simulation time `until`, taking at most
-    /// `max_steps` accepted steps.
-    ///
-    /// The call stops at frequency-update boundaries. If the budget is
-    /// exhausted before `until`, the returned report's `t` is short of it. The
-    /// document decides what to do with the remainder: a running tick starts the
-    /// next tick from the accepted time, while a paused step keeps its remaining
-    /// time in main-only pending state. A zero budget performs no step. The
-    /// report carries time, step size, scheme and counters; only the time is
-    /// mirrored into `shared.world.sim` and frames.
-    pub fn advance(&mut self, until: f64, max_steps: u32) -> Result<StepReport, Diagnostics> {
-        let _ = (self, until, max_steps);
-        todo!("advance toward the given simulation time within the step budget")
-    }
-
-    /// Advances the circuit by exactly one adaptive step.
-    pub fn step(&mut self) -> Result<StepReport, Diagnostics> {
-        let _ = self;
+    /// The core tries `dt`, `dt / 2`, … up to `max_attempts` and commits only a
+    /// successful attempt. Time is main-owned: the caller adds the accepted
+    /// `StepReport::dt` to `shared.world.sim`.
+    pub fn advance(
+        &mut self,
+        dt: f64,
+        scheme: Scheme,
+        max_attempts: u32,
+    ) -> Result<StepReport, Diagnostics> {
+        let _ = (self, dt, scheme, max_attempts);
         todo!("advance the circuit by one step")
     }
 

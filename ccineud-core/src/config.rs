@@ -81,17 +81,12 @@ pub struct InitialPlan {
 /// Simulation configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// Allowed step sizes in seconds. They are sorted internally; they must be
-    /// positive.
-    pub step_levels: Vec<f64>,
     /// Newton absolute tolerance.
     pub atol: f64,
     /// Newton relative tolerance.
     pub rtol: f64,
     /// Newton iteration limit.
     pub max_iter: u32,
-    /// Step attempts before the step is rejected.
-    pub max_attempts: u32,
     /// Reference-frequency update interval (simulation time).
     pub omega_update_interval: f64,
     /// Rated reference angular frequency.
@@ -105,11 +100,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            step_levels: vec![0.01, 0.005, 0.0025, 0.00125],
             atol: 1e-9,
             rtol: 1e-9,
             max_iter: 20,
-            max_attempts: 8,
             omega_update_interval: 0.1,
             initial_omega: std::f64::consts::TAU * 50.0,
             h_mode: HMode::MeasurementRows,
@@ -122,26 +115,12 @@ impl Config {
     /// Validates the configuration; returns all problems found.
     pub fn validate(&self) -> Diagnostics {
         let mut diagnostics = Diagnostics::new();
-        if self.step_levels.is_empty() {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
-        }
-        if self
-            .step_levels
-            .iter()
-            .any(|level| !level.is_finite() || *level <= 0.0)
-        {
-            diagnostics.push(crate::diag::Diagnostic::error(
-                crate::diag::Code::ParamOutOfRange,
-            ));
-        }
         if !(self.atol >= 0.0) || !self.rtol.is_finite() || self.rtol < 0.0 {
             diagnostics.push(crate::diag::Diagnostic::error(
                 crate::diag::Code::ParamOutOfRange,
             ));
         }
-        if self.max_iter == 0 || self.max_attempts == 0 {
+        if self.max_iter == 0 {
             diagnostics.push(crate::diag::Diagnostic::error(
                 crate::diag::Code::ParamOutOfRange,
             ));
@@ -157,13 +136,6 @@ impl Config {
             ));
         }
         diagnostics
-    }
-
-    /// Step levels sorted ascending.
-    pub fn sorted_levels(&self) -> Vec<f64> {
-        let mut levels = self.step_levels.clone();
-        levels.sort_by(f64::total_cmp);
-        levels
     }
 }
 

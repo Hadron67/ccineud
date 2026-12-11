@@ -24,8 +24,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ccineud_core::config::{InitTarget, InitialPlan, InitialValue, Segment};
-use ccineud_core::model::{Channel, ElementData, Vsc, Waveform};
+use ccineud_core::model::{Channel, ElementData, Vsc};
 use ccineud_core::world::Circuit;
+use common::step;
 
 struct Counting;
 
@@ -59,12 +60,7 @@ fn vsc_world() -> Circuit {
     let g = circuit.ground();
     let ac_bus = circuit.node();
     let dc_bus = circuit.node();
-    let grid = circuit.element(ElementData::voltage_source(
-        None,
-        Some(Waveform::Const(1000.0)),
-    ));
-    circuit.connect(grid, 0, ac_bus);
-    circuit.connect(grid, 1, g);
+    let _grid = circuit.voltage_source_ac(1000.0, ac_bus, g);
     let vsc = circuit.element(ElementData::vsc(Vsc {
         n: 1,
         beta: 1.0e3,
@@ -98,7 +94,7 @@ fn vsc_world() -> Circuit {
     common::loaded(circuit.netlist, config)
 }
 
-/// A step that is an exact binary fraction, so `t` stays an exact multiple.
+/// A step that is an exact binary fraction.
 const STEP: f64 = 1.0 / 4096.0;
 
 #[test]
@@ -109,16 +105,20 @@ const STEP: f64 = 1.0 / 4096.0;
 fn an_accepted_step_does_not_allocate() {
     let mut world = vsc_world();
 
-    // Warm up: compile, build `Numeric`, grow the interface scratch and let the
-    // controller settle on `STEP`.
-    world.advance(16.0 * STEP).expect("warm up");
-    assert_eq!(world.state().dt, STEP, "the ladder level must be constant");
+    // Warm up: compile, build `Numeric`, grow the interface scratch and settle
+    // on `STEP`.
+    for _ in 0..16 {
+        step(&mut world, STEP);
+    }
+    assert_eq!(world.state().dt, STEP, "the step size must be constant");
 
     let refactorizations = world.state().refactorizations;
-    let until = world.state().t + 32.0 * STEP;
+    let steps = world.state().step_count;
     let allocations = counted();
     let bytes = BYTES.load(Ordering::Relaxed);
-    world.advance(until).expect("steady state advance");
+    for _ in 0..32 {
+        step(&mut world, STEP);
+    }
     let allocations = counted() - allocations;
     let bytes = BYTES.load(Ordering::Relaxed) - bytes;
     assert_eq!(
@@ -126,7 +126,7 @@ fn an_accepted_step_does_not_allocate() {
         refactorizations,
         "the measured span must not rebuild the numeric product"
     );
-    assert_eq!(world.state().t, until, "the span must be covered exactly");
+    assert_eq!(world.state().step_count, steps + 32);
     assert_eq!(
         allocations, 0,
         "a step allocated {allocations} times ({bytes} bytes) after warm-up"

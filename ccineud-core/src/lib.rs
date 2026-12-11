@@ -8,7 +8,7 @@
 //! | model | [`model`] | editable netlist, elements, parameters |
 //! | compile | [`compile`] | islands, blocks, numbering, assembly plans |
 //! | solve | [`solve`] | `K`, `C`, `E`, `B`, numeric LU, `H_y` |
-//! | run | [`run`] | `x`, `u`, `z`, `t`, `phi`, `omega` |
+//! | run | [`run`] | `x`, `u`, `z`, `phi`, `omega` |
 //! | world | [`world`] | editing, layout, run state, diagnostics |
 //!
 //! Rules that hold everywhere: no I/O, no wall clock, no threads, no random

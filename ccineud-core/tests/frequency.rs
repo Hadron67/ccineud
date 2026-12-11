@@ -10,12 +10,12 @@ mod common;
 
 use ccineud_core::config::{Config, InitTarget, InitialPlan, InitialValue, Segment};
 use ccineud_core::diag::Code;
-use ccineud_core::model::{Element, ElementData, Generator, Netlist, Waveform};
+use ccineud_core::model::{Element, ElementData, Generator, Netlist};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
 use common::{
-    assert_close, assert_finite, config_at, generator_columns, loaded, node_ac, CircuitBuilder,
-    OMEGA_50, TAU,
+    advance_for, assert_close, assert_finite, config_at, generator_columns, loaded, step,
+    CircuitBuilder, OMEGA_50,
 };
 
 fn omega_plan(generator: Id<Element>, omega: f64) -> InitialPlan {
@@ -53,8 +53,7 @@ fn steady_generator_keeps_the_reference_frequency() {
     config.omega_update_interval = 0.01;
     config.init = omega_plan(generator, omega);
     let mut world = loaded(circuit.netlist, config);
-
-    world.advance_for(0.05).expect("advance");
+    advance_for(&mut world, 1e-3, 0.05);
     let state = world.state();
     assert!(state.omega > 0.0 && state.omega.is_finite());
     let (_, rotor_omega, omega_e, _, _) = generator_columns(&mut world, generator);
@@ -100,7 +99,7 @@ fn generator_startup_moves_the_reference_frequency() {
     let mut previous_rotor = 0.0;
     let mut saw_rise = false;
     for _ in 0..6000 {
-        world.step().expect("startup step");
+        step(&mut world, 1e-4);
         let (_, rotor_omega, _, _, _) = generator_columns(&mut world, generator);
         assert!(rotor_omega.is_finite());
         assert!(
@@ -174,7 +173,7 @@ fn two_generators_average_their_frequencies() {
             .collect(),
     };
     let mut world = loaded(circuit.netlist, config);
-    world.advance_for(0.05).expect("advance");
+    advance_for(&mut world, 1e-3, 0.05);
 
     let state = world.state();
     assert_eq!(state.frequencies.len(), 2);
@@ -237,7 +236,7 @@ fn frequency_weights_shift_the_average() {
             .collect(),
     };
     let mut world = loaded(circuit.netlist, config);
-    world.advance_for(0.05).expect("advance");
+    advance_for(&mut world, 1e-3, 0.05);
     let state = world.state();
     assert_eq!(state.frequencies.len(), 2);
     assert!(state.frequencies.iter().any(|sample| sample.weight == 2.0));
@@ -255,7 +254,7 @@ fn zero_envelope_is_skipped_with_a_warning() {
     config.omega_update_interval = 0.01;
     config.init = omega_plan(generator, 0.0);
     let mut world = loaded(circuit.netlist, config);
-    let report = world.advance_for(0.03).expect("advance");
+    let report = advance_for(&mut world, 1e-3, 0.03);
     assert_eq!(world.state().omega, rated);
     assert!(report
         .warnings
@@ -278,7 +277,7 @@ fn no_reports_leave_omega_bit_identical() {
     };
     let mut world = loaded(circuit.netlist, config);
     let before = world.state().omega;
-    let report = world.advance_for(0.05).expect("advance");
+    let report = advance_for(&mut world, 1e-3, 0.05);
     assert_eq!(world.state().omega.to_bits(), before.to_bits());
     assert!(report
         .warnings
@@ -297,10 +296,10 @@ fn phi_accumulates_with_the_step_start_omega() {
     let mut world = loaded(circuit.netlist, config);
     for _ in 0..40 {
         let before = world.state();
-        world.step().expect("step");
+        step(&mut world, 1e-3);
         let after = world.state();
-        let dt = after.t - before.t;
-        assert!(dt > 0.0);
+        let dt = 1e-3;
+        assert!((after.dt - dt).abs() < 1e-12);
         // A due update runs at the top of the step, before the integration, so
         // the increment uses the omega in effect for the step (`after.omega`).
         let expected = before.phi + after.omega * dt;
@@ -314,91 +313,6 @@ fn phi_accumulates_with_the_step_start_omega() {
     }
 }
 
-/// Steps are truncated at the frequency-update boundary, and the update lands
-/// exactly there.
-#[test]
-fn update_boundary_truncates_the_step() {
-    let omega = OMEGA_50;
-    let (circuit, generator) = generator_circuit(omega);
-    let mut config = config_at(0.03, omega);
-    config.omega_update_interval = 0.1;
-    config.init = omega_plan(generator, omega);
-    let mut world = loaded(circuit.netlist, config);
-
-    let mut times = Vec::new();
-    for _ in 0..8 {
-        world.step().expect("step");
-        times.push(world.state().t);
-    }
-    let expected = [0.03, 0.06, 0.09, 0.1, 0.13, 0.16, 0.19, 0.2];
-    for (index, (actual, expected)) in times.iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (actual - expected).abs() < 1e-12,
-            "step {index}: t = {actual}, expected {expected}"
-        );
-    }
-}
-
-/// A source defined at an absolute frequency sees the reference-frame change:
-/// its envelope starts rotating at `freq - omega/2pi` after the update.
-#[test]
-fn absolute_frequency_source_follows_the_reference_frame() {
-    let rated = OMEGA_50;
-    let mut circuit = CircuitBuilder::new();
-    // Island A: a machine that reports 200 rad/s.
-    let g1 = circuit.ground();
-    let bus1 = circuit.node();
-    let generator = circuit.element(ElementData::generator(Generator::new(
-        1, 1.0, 1, 1.0e4, 0.0, 0.0, 0.0, 0.0, 200.0,
-    )));
-    circuit.connect(generator, 0, bus1);
-    circuit.connect(generator, 1, g1);
-    circuit.resistor(10.0, bus1, g1);
-    // Island B: a 50 Hz source.
-    let g2 = circuit.ground();
-    let bus2 = circuit.node();
-    let source = circuit.element(ElementData::voltage_source(
-        None,
-        Some(Waveform::Sine {
-            amp: 10.0,
-            freq: 50.0,
-            phase: 0.0,
-        }),
-    ));
-    circuit.connect(source, 0, bus2);
-    circuit.connect(source, 1, g2);
-    circuit.resistor(10.0, bus2, g2);
-
-    let mut config = config_at(1e-4, rated);
-    config.omega_update_interval = 0.02;
-    config.init = omega_plan(generator, 200.0);
-    let mut world = loaded(circuit.netlist, config);
-
-    // Before the first update the source envelope is constant.
-    world.advance_for(0.019).expect("sedate");
-    let before = node_ac(&mut world, bus2);
-    world.step().expect("step");
-    let after = node_ac(&mut world, bus2);
-    let rate = (after / before).arg() / world.state().dt;
-    assert!(rate.abs() < 1.0, "envelope moved before the update: {rate}");
-
-    // Land exactly on the boundary; the update runs at the top of the next
-    // step, which then uses omega = 200.
-    world.advance_for(0.001).expect("to the boundary");
-    world.step().expect("update step");
-    let updated = world.state().omega;
-    assert_close(updated, 200.0, 5e-3, "updated omega");
-    let first = node_ac(&mut world, bus2);
-    for _ in 0..5 {
-        world.step().expect("rotating step");
-    }
-    let last = node_ac(&mut world, bus2);
-    let elapsed = 5.0 * world.state().dt;
-    let observed = (last / first).arg() / elapsed;
-    let expected = TAU * 50.0 - updated;
-    assert_close(observed, expected, 5e-2, "envelope rotation rate");
-}
-
 /// `reset` returns to the rated frequency and a replay matches a fresh world.
 #[test]
 fn reset_and_replay_restore_the_reference_frequency() {
@@ -408,16 +322,15 @@ fn reset_and_replay_restore_the_reference_frequency() {
     config.omega_update_interval = 0.01;
     config.init = omega_plan(generator, 150.0);
     let mut world = loaded(circuit.netlist.clone(), config.clone());
-    world.advance_for(0.05).expect("advance");
+    advance_for(&mut world, 1e-3, 0.05);
     assert!((world.state().omega - rated).abs() > 1.0);
     world.reset().expect("reset");
     assert_eq!(world.state().omega, rated);
     assert_eq!(world.state().phi, 0.0);
-    assert_eq!(world.state().t, 0.0);
 
     let mut fresh = world_from(circuit.netlist, config);
-    world.advance_for(0.05).expect("replay");
-    fresh.advance_for(0.05).expect("fresh");
+    advance_for(&mut world, 1e-3, 0.05);
+    advance_for(&mut fresh, 1e-3, 0.05);
     assert_eq!(world.state().omega.to_bits(), fresh.state().omega.to_bits());
     assert_eq!(world.state().phi.to_bits(), fresh.state().phi.to_bits());
     assert_eq!(world.state_ref().x_ac, fresh.state_ref().x_ac);
@@ -458,7 +371,7 @@ fn open_reported_phase_skips_the_update() {
     config.omega_update_interval = 0.01;
     config.init = omega_plan(generator, 200.0);
     let mut world = loaded(circuit.netlist, config);
-    let report = world.advance_for(0.03).expect("advance");
+    let report = advance_for(&mut world, 1e-3, 0.03);
     assert_eq!(world.state().omega, rated);
     assert!(report
         .warnings
@@ -478,14 +391,14 @@ fn update_interval_shorter_than_a_step_is_degenerate_but_safe() {
     config.init = omega_plan(generator, 200.0);
     let mut world = loaded(circuit.netlist, config);
     let before = world.state().omega;
-    world.step().expect("first step");
+    step(&mut world, 0.01);
     let after = world.state().omega;
     assert!(
         (after - before).abs() < 1e-9,
         "a one-step interval must not invent a frequency: {before} -> {after}"
     );
     // After a few steps the phase drift is measurable and the report is good.
-    world.step().expect("second step");
-    world.step().expect("third step");
+    step(&mut world, 0.01);
+    step(&mut world, 0.01);
     assert_close(world.state().omega, 200.0, 0.15, "third report");
 }

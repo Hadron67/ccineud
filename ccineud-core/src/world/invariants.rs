@@ -9,14 +9,26 @@ use super::{Circuit, Config, Diagnostics, DirtyLevel};
 use crate::compile::compile;
 use crate::config::InitialPlan;
 use crate::diag::Code;
+use crate::field::Complex64;
 use crate::linalg::Mat;
+use crate::model::test_support::AcVoltageSource;
 use crate::model::{
-    Channel, Element, ElementData, ElementOp, Generator, Lcc, Netlist, Node, PlanCtx, Vsc, Waveform,
+    Channel, Element, ElementData, ElementOp, Generator, Lcc, Netlist, Node, PlanCtx, Vsc,
 };
+use crate::scheme::Scheme;
 use ccineud_util::id::Id;
 
 /// Nominal 50 Hz line frequency in rad/s.
 const OMEGA_50: f64 = std::f64::consts::TAU * 50.0;
+
+fn advance_for_1e3(world: &mut Circuit, duration: f64) {
+    let mut remaining = duration;
+    while remaining > 1e-12 {
+        let dt = remaining.min(1e-3);
+        let accepted = world.advance(dt, Scheme::Trapezoidal, 8).expect("advance");
+        remaining -= accepted.dt;
+    }
+}
 
 fn reference(netlist: &mut Netlist) -> Id<Node> {
     let node = netlist.add_node();
@@ -26,7 +38,6 @@ fn reference(netlist: &mut Netlist) -> Id<Node> {
 
 fn test_config() -> Config {
     Config {
-        step_levels: vec![1e-3],
         atol: 1e-10,
         rtol: 1e-10,
         max_iter: 40,
@@ -107,26 +118,9 @@ fn both_channels_generate_isomorphic_plans() {
                 Mat::from_rows(&[&[1.0, 0.0], &[0.0, 1.0]]).unwrap(),
             ),
         ),
-        (
-            "source_voltage_both",
-            ElementData::voltage_source(Some(Waveform::Const(1.0)), Some(Waveform::Const(2.0))),
-        ),
-        (
-            "source_voltage_dc",
-            ElementData::voltage_source(Some(Waveform::Const(1.0)), None),
-        ),
-        (
-            "source_voltage_ac",
-            ElementData::voltage_source(None, Some(Waveform::Const(2.0))),
-        ),
-        (
-            "source_voltage_none",
-            ElementData::voltage_source(None, None),
-        ),
-        (
-            "source_current_both",
-            ElementData::current_source(Some(Waveform::Const(1.0)), Some(Waveform::Const(2.0))),
-        ),
+        ("source_voltage_dc", ElementData::voltage_source(Some(1.0))),
+        ("source_voltage_none", ElementData::voltage_source(None)),
+        ("source_current_dc", ElementData::current_source(Some(1.0))),
         (
             "generator_1",
             ElementData::generator(Generator::new(1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)),
@@ -288,7 +282,7 @@ fn omega_update_rebuilds_only_the_ac_block() {
     };
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
-    world.advance_for(0.01).expect("reach the boundary");
+    advance_for_1e3(&mut world, 0.01);
     let numeric = world.numeric.as_ref().expect("numeric");
     let dc_before = numeric.clusters[0]
         .k_dc
@@ -305,7 +299,9 @@ fn omega_update_rebuilds_only_the_ac_block() {
     let rebuilds_before = numeric.clusters[0].rebuilds;
     let refactorizations_before = world.state.refactorizations;
 
-    world.step().expect("update and step");
+    world
+        .advance(1e-3, Scheme::Trapezoidal, 8)
+        .expect("update and step");
     let numeric = world.numeric.as_ref().expect("numeric");
     let dc_after = numeric.clusters[0].k_dc.as_ref().unwrap().values();
     let ac_after = numeric.clusters[0].k_ac.as_ref().unwrap().values();
@@ -345,7 +341,7 @@ fn the_frequency_update_records_the_ac_blocks() {
     };
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
-    world.advance_for(2e-3).expect("lets the envelope turn");
+    advance_for_1e3(&mut world, 2e-3);
     let mut warnings = Diagnostics::new();
     world.update_omega(&mut warnings);
     assert!(
@@ -358,7 +354,13 @@ fn the_frequency_update_records_the_ac_blocks() {
         "the AC block must be queued for a numeric rebuild"
     );
     assert_eq!(world.dirty.block(0, Channel::Dc), DirtyLevel::None);
-    world.ensure_numeric().expect("rebuilds");
+
+    let build = crate::solve::BuildCtx {
+        dt: world.state_ref().dt,
+        scheme: world.state_ref().scheme,
+        omega: world.state_ref().omega,
+    };
+    world.ensure_numeric(build).expect("rebuilds");
     assert!(
         world.dirty.is_empty(),
         "the numeric build must consume the record"
@@ -397,10 +399,9 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     netlist.connect(transformer, 1, g2).unwrap();
     netlist.connect(transformer, 2, secondary).unwrap();
     netlist.connect(transformer, 3, g2).unwrap();
-    let source = netlist.add_element(ElementData::voltage_source(
-        None,
-        Some(Waveform::Const(10.0)),
-    ));
+    let source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
+        Complex64::new(10.0, 0.0),
+    ))));
     netlist.connect(source, 0, primary).unwrap();
     netlist.connect(source, 1, g2).unwrap();
     netlist.add_element(ElementData::resistor(2.0));
@@ -423,7 +424,9 @@ fn structural_edit_carries_interface_and_extra_unknowns() {
     };
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
-    world.advance_for(0.01).expect("advance");
+    world
+        .advance(1e-3, Scheme::Trapezoidal, 8)
+        .expect("advance");
 
     let extra_before = {
         let range = world.compiled.layout.elements[transformer.index() as usize]
@@ -499,7 +502,9 @@ fn an_unwired_terminal_group_stays_in_its_element_cluster() {
     };
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
-    world.advance(1e-3).expect("advances");
+    world
+        .advance(1e-3, Scheme::Trapezoidal, 8)
+        .expect("advances");
     let state = world.state_ref();
     assert!(state.x_dc.iter().all(|value| value.is_finite()));
     assert!(state.x_ac.iter().all(|value| value.is_finite()));
@@ -521,7 +526,7 @@ fn generator_torque_limiter_is_reported() {
     netlist.connect(load, 1, g).unwrap();
     let mut world = Circuit::new(test_config());
     world.load(netlist).expect("loads");
-    world.step().expect("step");
+    world.advance(1e-3, Scheme::Trapezoidal, 8).expect("step");
     assert!(world
         .state_ref()
         .warnings
@@ -859,7 +864,7 @@ fn broken_interface_world(broken: BrokenEvaluation) -> Circuit {
 fn an_element_with_a_missing_residual_is_rejected() {
     let mut world = broken_interface_world(BrokenEvaluation::Residual);
     let error = world
-        .advance_for(0.01)
+        .advance(1e-3, Scheme::Trapezoidal, 8)
         .expect_err("a short residual must fail the step");
     assert!(
         error
@@ -867,14 +872,18 @@ fn an_element_with_a_missing_residual_is_rejected() {
             .any(|diagnostic| diagnostic.code == Code::ElementContractViolation),
         "{error:?}"
     );
-    assert_eq!(world.state().t, 0.0, "a rejected step does not advance");
+    assert_eq!(
+        world.state().step_count,
+        0,
+        "a rejected step does not advance"
+    );
 }
 
 #[test]
 fn an_element_with_missing_source_values_is_rejected() {
     let mut world = broken_interface_world(BrokenEvaluation::Sources);
     let error = world
-        .advance_for(0.01)
+        .advance(1e-3, Scheme::Trapezoidal, 8)
         .expect_err("a short source slice must fail the step");
     assert!(
         error
@@ -882,7 +891,11 @@ fn an_element_with_missing_source_values_is_rejected() {
             .any(|diagnostic| diagnostic.code == Code::ElementContractViolation),
         "{error:?}"
     );
-    assert_eq!(world.state().t, 0.0, "a rejected step does not advance");
+    assert_eq!(
+        world.state().step_count,
+        0,
+        "a rejected step does not advance"
+    );
 }
 
 /// A dynamic element with an interface source column but no interface
@@ -971,7 +984,7 @@ fn an_interface_source_without_unknowns_is_still_evaluated() {
     world.load(netlist).expect("loads");
     assert_eq!(world.compiled.layout.n_u, 0, "no interface unknowns");
     assert_eq!(world.compiled.layout.n_z, 1, "one interface source slot");
-    world.advance_for(1e-3).expect("step");
+    world.advance(1e-3, Scheme::Trapezoidal, 8).expect("step");
 
     let slot = world.compiled.layout.nodes[a.index() as usize]
         .expect("node")

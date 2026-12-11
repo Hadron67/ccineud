@@ -104,12 +104,17 @@ impl Circuit {
                 None,
             ));
         }
+        // Grading happens before the first step too, when no accepted `dt`
+        // exists yet. Use a unit step as the provisional comparison context;
+        // the next advance rebuilds with the caller's actual `dt` anyway.
         let ctx = GradeCtx {
-            dt: self.state.dt,
+            dt: if self.state.dt > 0.0 {
+                self.state.dt
+            } else {
+                1.0
+            },
             scheme: self.state.scheme,
             omega: self.state.omega,
-            phi: self.state.phi,
-            t: self.state.t,
         };
         let level = grade(&old, &data, &ctx);
         self.netlist
@@ -253,8 +258,6 @@ struct GradeCtx {
     pub dt: f64,
     pub scheme: Scheme,
     pub omega: f64,
-    pub phi: f64,
-    pub t: f64,
 }
 
 /// Grades a data replacement: structure > numeric > rhs > none.
@@ -307,8 +310,6 @@ fn grade(old: &ElementData, new: &ElementData, ctx: &GradeCtx) -> DirtyLevel {
             dt: ctx.dt,
             scheme: ctx.scheme,
             omega: if channel.is_ac() { ctx.omega } else { 0.0 },
-            phi: ctx.phi,
-            t: ctx.t,
         };
         let mut old_coefficients = Coefficients::new();
         old.fill_coefficients(stamp, plan_old, &mut old_coefficients);

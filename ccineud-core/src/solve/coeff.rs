@@ -1,5 +1,5 @@
-//! Coefficient assembly: `fill_coefficients` into the plan positions, KCL
-//! stamping, and the `Data` source refresh.
+//! Coefficient assembly: `fill_coefficients` into the plan positions and KCL
+//! stamping.
 //!
 //! Assembly is block scoped: `assemble_block` builds one `(cluster, channel)`
 //! pair, so a numeric-level edit only redoes the blocks of the edited
@@ -13,7 +13,7 @@ use crate::model::{Channel, Coefficients, Element, ElementOp, Netlist, StampCtx}
 use crate::scheme::Scheme;
 use ccineud_util::id::Id;
 
-use super::{ClusterNumeric, Numeric};
+use super::ClusterNumeric;
 
 /// Numeric rebuild parameters.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -24,21 +24,6 @@ pub struct BuildCtx {
     pub scheme: Scheme,
     /// Reference angular frequency (used by the AC channel only).
     pub omega: f64,
-}
-
-/// Per-step evaluation parameters for refreshing `Data` source values.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct TimeCtx {
-    /// Step size.
-    pub dt: f64,
-    /// Integration scheme.
-    pub scheme: Scheme,
-    /// Reference angular frequency.
-    pub omega: f64,
-    /// Reference phase angle at `t`.
-    pub phi: f64,
-    /// Evaluation time.
-    pub t: f64,
 }
 
 /// Matrices of one freshly assembled block.
@@ -55,21 +40,16 @@ pub(super) enum BlockMatrices {
     },
 }
 
-fn stamp_ctx(channel: Channel, ctx: BuildCtx, t: f64, phi: f64) -> StampCtx {
+fn stamp_ctx(channel: Channel, ctx: BuildCtx) -> StampCtx {
     StampCtx {
         channel,
         dt: ctx.dt,
         scheme: ctx.scheme,
         omega: if channel.is_ac() { ctx.omega } else { 0.0 },
-        phi,
-        t,
     }
 }
 
 /// Fills every element's coefficients.
-///
-/// The `Data` values written here use `t = 0`, `phi = 0` and are provisional;
-/// `refresh_sources` overwrites them before the first step.
 pub(super) fn fill_all_coefficients(
     compiled: &Compiled,
     netlist: &Netlist,
@@ -90,7 +70,7 @@ pub(super) fn fill_all_coefficients(
             let Some(plan) = element.plans[channel.index()].as_ref() else {
                 continue;
             };
-            let stamp = stamp_ctx(channel, ctx, 0.0, 0.0);
+            let stamp = stamp_ctx(channel, ctx);
             netlist_element
                 .data
                 .fill_coefficients(stamp, &plan.raw, &mut both[channel.index()]);
@@ -125,11 +105,9 @@ pub(super) fn refresh_element(
     let plan = element.plans[channel.index()].as_ref()?;
     let netlist_element = netlist.elements.get(index as u32)?;
     let mut coefficients = Coefficients::new();
-    netlist_element.data.fill_coefficients(
-        stamp_ctx(channel, ctx, 0.0, 0.0),
-        &plan.raw,
-        &mut coefficients,
-    );
+    netlist_element
+        .data
+        .fill_coefficients(stamp_ctx(channel, ctx), &plan.raw, &mut coefficients);
     Some(coefficients)
 }
 
@@ -225,47 +203,6 @@ pub(super) fn assemble_block(
                 }
             }
             BlockMatrices::Ac { k, c, bias }
-        }
-    }
-}
-
-impl Numeric {
-    /// Re-fills the `Data` source values of the elements that own them.
-    ///
-    /// Only the affected elements are touched; their `K`/`C` coefficients are
-    /// recomputed as well but not re-stamped (they do not depend on `t`).
-    pub fn refresh_sources(&mut self, compiled: &Compiled, netlist: &Netlist, ctx: TimeCtx) {
-        for (index, element) in compiled.elements.iter().enumerate() {
-            let Some(element) = element else {
-                continue;
-            };
-            let Some(netlist_element) = netlist.elements.get(index as u32) else {
-                continue;
-            };
-            for channel in Channel::iter() {
-                let Some(plan) = element.plans[channel.index()].as_ref() else {
-                    continue;
-                };
-                if plan.data_columns.is_empty() {
-                    continue;
-                }
-                let Some(coefficients) = self.coefficients[index].as_mut() else {
-                    continue;
-                };
-                let stamp = StampCtx {
-                    channel,
-                    dt: ctx.dt,
-                    scheme: ctx.scheme,
-                    omega: if channel.is_ac() { ctx.omega } else { 0.0 },
-                    phi: ctx.phi,
-                    t: ctx.t,
-                };
-                netlist_element.data.fill_coefficients(
-                    stamp,
-                    &plan.raw,
-                    &mut coefficients[channel.index()],
-                );
-            }
         }
     }
 }

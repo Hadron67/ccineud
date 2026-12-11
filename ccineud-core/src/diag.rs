@@ -54,14 +54,8 @@ pub enum Code {
     ParamOutOfRange = 11,
     /// Parameter matrix has the wrong dimensions.
     ParamDimension = 12,
-    /// Non-finite parameter or waveform value.
+    /// Non-finite parameter or source value.
     ParamNonFinite = 13,
-    /// Empty waveform table or a malformed waveform.
-    WaveformInvalid = 14,
-    /// `Complex` waveform declared on the DC channel.
-    ComplexWaveformOnDc = 15,
-    /// PWL breakpoints are not strictly increasing.
-    PwlNotIncreasing = 16,
     /// Plan rows do not match currents + extra unknowns.
     PlanRowMismatch = 17,
     /// More than one source column on one equation row.
@@ -127,10 +121,6 @@ pub enum Code {
     FrequencyUpdateSkipped = 43,
     /// Dynamic element needed for serialization but no factory is installed.
     DynamicFactoryMissing = 44,
-    /// Waveform exceeds the point-count limit.
-    ///
-    /// Kept as a stable code; no capacity limit produces it any more.
-    WaveformTooLong = 45,
     /// An element's evaluation does not match its declaration (source or
     /// residual length, local Jacobian dimensions).
     ElementContractViolation = 46,
@@ -158,9 +148,6 @@ impl Code {
             Self::ParamOutOfRange => "param_out_of_range",
             Self::ParamDimension => "param_dimension",
             Self::ParamNonFinite => "param_non_finite",
-            Self::WaveformInvalid => "waveform_invalid",
-            Self::ComplexWaveformOnDc => "complex_waveform_on_dc",
-            Self::PwlNotIncreasing => "pwl_not_increasing",
             Self::PlanRowMismatch => "plan_row_mismatch",
             Self::PlanDuplicateSourceColumn => "plan_duplicate_source_column",
             Self::ChannelPlanMismatch => "channel_plan_mismatch",
@@ -189,7 +176,6 @@ impl Code {
             Self::NonFiniteValue => "non_finite_value",
             Self::FrequencyUpdateSkipped => "frequency_update_skipped",
             Self::DynamicFactoryMissing => "dynamic_factory_missing",
-            Self::WaveformTooLong => "waveform_too_long",
             Self::ElementContractViolation => "element_contract_violation",
             Self::ConfigImmutable => "config_immutable",
             Self::MalformedState => "malformed_state",
@@ -223,9 +209,6 @@ impl Code {
             11 => Code::ParamOutOfRange,
             12 => Code::ParamDimension,
             13 => Code::ParamNonFinite,
-            14 => Code::WaveformInvalid,
-            15 => Code::ComplexWaveformOnDc,
-            16 => Code::PwlNotIncreasing,
             17 => Code::PlanRowMismatch,
             18 => Code::PlanDuplicateSourceColumn,
             19 => Code::ChannelPlanMismatch,
@@ -254,7 +237,6 @@ impl Code {
             42 => Code::NonFiniteValue,
             43 => Code::FrequencyUpdateSkipped,
             44 => Code::DynamicFactoryMissing,
-            45 => Code::WaveformTooLong,
             46 => Code::ElementContractViolation,
             47 => Code::ConfigImmutable,
             48 => Code::MalformedState,
@@ -357,10 +339,15 @@ mod tests {
         // The codec encodes codes by discriminant, so the forward and inverse
         // conversions must agree and the discriminants must stay stable.
         for value in 0..=48u16 {
-            let code = Code::from_u16(value).unwrap_or_else(|| panic!("code {value} missing"));
-            assert_eq!(code.as_u16(), value);
-            assert!(!code.as_str().is_empty());
+            if let Some(code) = Code::from_u16(value) {
+                assert_eq!(code.as_u16(), value);
+                assert!(!code.as_str().is_empty());
+            }
         }
+        assert_eq!(Code::from_u16(14), None);
+        assert_eq!(Code::from_u16(15), None);
+        assert_eq!(Code::from_u16(16), None);
+        assert_eq!(Code::from_u16(45), None);
         assert_eq!(Code::from_u16(49), None);
         assert_eq!(Code::ElementContractViolation.as_u16(), 46);
         assert_eq!(Code::ConfigImmutable.as_u16(), 47);

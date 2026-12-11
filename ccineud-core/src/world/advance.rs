@@ -1,169 +1,93 @@
-//! Advancing time and the reference-frequency update.
+//! One relative simulation step and the reference-frequency update.
 //!
-//! `advance` stops at frequency-update boundaries so an update always lands on
-//! a step boundary. Element data is never replaced by the core on a schedule:
-//! the upper layer edits the netlist and calls `finish_edits` when it wants a
-//! change to land.
+//! The core does not own absolute simulation time: the caller passes the desired
+//! step size and the integration scheme, and accumulates the accepted `dt`
+//! itself. The reference-frequency update is driven by a relative countdown so
+//! that no unbounded clock is stored. Element data is never replaced by the core
+//! on a schedule: the upper layer edits the netlist and calls `finish_edits`
+//! when it wants a change to land.
 
 use crate::diag::{has_error, Code, Diagnostic, Diagnostics};
 use crate::run::reported_frequency;
 use crate::scheme::Scheme;
+use crate::solve::BuildCtx;
 
 use super::Circuit;
 
-/// Summary of one `advance` / `advance_for` / `step` call.
+/// Summary of one `advance` call.
 #[derive(Clone, Debug)]
 pub struct StepReport {
-    /// Time after the call.
-    pub t: f64,
-    /// Step size of the last accepted step.
+    /// Step size of the accepted step.
     pub dt: f64,
     /// Cumulative accepted step count.
     pub steps: u64,
     /// Cumulative rejected step count.
     pub rejected: u64,
-    /// Current integration scheme.
+    /// Integration scheme of the accepted step.
     pub scheme: Scheme,
     /// Warnings produced during this call.
     pub warnings: Diagnostics,
 }
 
 impl Circuit {
-    /// Requests an integration-scheme window starting at the current time.
+    /// Advances exactly one step by at most `dt`.
     ///
-    /// The core does not install implicit-Euler windows on its own; this entry
-    /// point lets the upper layer request one for a change that is not part of
-    /// the step trajectory — the game's switches and grounding switches are
-    /// numeric-only edits that can ring under the trapezoidal rule.
-    ///
-    /// A positive window under [`Scheme::ImplicitEuler`] switches every step
-    /// that starts before `t + window` to implicit Euler, including the step
-    /// starting exactly at `t`. [`Scheme::Trapezoidal`] or a zero window clears
-    /// an active window immediately. Calling it again replaces the window from
-    /// the current time. A negative or non-finite window is rejected and leaves
-    /// the schedule untouched.
-    ///
-    /// Like the other calls that touch the run schedule, it is gated while
-    /// edits are pending. It does not advance time, rebuild anything or change
-    /// the scheme reported by the last accepted step.
-    pub fn set_scheme_window(&mut self, scheme: Scheme, window: f64) -> Result<(), Diagnostics> {
-        self.ensure_not_editing()?;
-        if !window.is_finite() || window < 0.0 {
-            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
-                .with_message("the scheme window must be finite and non-negative")]);
-        }
-        let until = match scheme {
-            Scheme::ImplicitEuler => self.state.t + window,
-            Scheme::Trapezoidal => self.state.t,
-        };
-        if !until.is_finite() {
-            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
-                .with_message("the scheme window end is not representable")]);
-        }
-        self.state.implicit_until = until;
-        Ok(())
-    }
-
-    /// Advances to the absolute time `until`.
-    pub fn advance(&mut self, until: f64) -> Result<StepReport, Diagnostics> {
+    /// The candidate sizes are `dt`, `dt / 2`, `dt / 3`, … up to
+    /// `max_attempts`. The state is committed only for a successful attempt; on
+    /// failure the committed solution is untouched and the diagnostic of the
+    /// last attempt is returned. `scheme` is fixed for the whole call.
+    pub fn advance(
+        &mut self,
+        dt: f64,
+        scheme: Scheme,
+        max_attempts: u32,
+    ) -> Result<StepReport, Diagnostics> {
         self.ensure_not_editing()?;
         self.ensure_numbering()?;
         let config_diagnostics = self.config.validate();
         if has_error(&config_diagnostics) {
             return Err(config_diagnostics);
         }
-        let mut warnings = Diagnostics::new();
-        while self.state.t < until {
-            if self.state.t >= self.state.next_omega_update - 1e-12 * (1.0 + self.state.t.abs()) {
-                self.update_omega(&mut warnings);
-            }
-            self.ensure_numeric()?;
-            // The step is truncated at the next frequency-update boundary so
-            // the update lands exactly on a step boundary.
-            let mut stop = until;
-            if self.state.next_omega_update < stop {
-                stop = self.state.next_omega_update;
-            }
-            if stop <= self.state.t {
-                stop = until;
-            }
-            let scheme = if self.state.t < self.state.implicit_until {
-                Scheme::ImplicitEuler
-            } else {
-                Scheme::Trapezoidal
-            };
-            let numeric = self
-                .numeric
-                .as_mut()
-                .expect("numeric product must exist after ensure_numeric");
-            crate::run::tick(
-                &self.compiled,
-                &self.netlist,
-                &self.config,
-                scheme,
-                stop,
-                &mut self.state,
-                numeric,
-                &mut self.workspace,
-                &mut warnings,
-            )?;
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
+                .with_message("the step size must be finite and positive")]);
         }
-        Ok(StepReport {
-            t: self.state.t,
-            dt: self.state.dt,
-            steps: self.state.step_count,
-            rejected: self.state.rejected_steps,
-            scheme: self.state.scheme,
-            warnings,
-        })
-    }
-
-    /// Advances by a relative amount.
-    pub fn advance_for(&mut self, dt: f64) -> Result<StepReport, Diagnostics> {
-        self.advance(self.state.t + dt)
-    }
-
-    /// Performs one step (or applies one frequency update).
-    pub fn step(&mut self) -> Result<StepReport, Diagnostics> {
-        self.ensure_not_editing()?;
-        self.ensure_numbering()?;
-        let config_diagnostics = self.config.validate();
-        if has_error(&config_diagnostics) {
-            return Err(config_diagnostics);
+        if max_attempts == 0 {
+            return Err(vec![Diagnostic::error(Code::ParamOutOfRange)
+                .with_message("the attempt limit must be positive")]);
         }
+
         let mut warnings = Diagnostics::new();
-        if self.state.t >= self.state.next_omega_update - 1e-12 * (1.0 + self.state.t.abs()) {
+        let tolerance = 1e-12 * self.config.omega_update_interval;
+        if self.state.omega_update_in <= tolerance {
             self.update_omega(&mut warnings);
         }
-        self.ensure_numeric()?;
-        let max_step = self.config.step_levels.iter().copied().fold(0.0, f64::max);
-        let mut stop = self.state.t + max_step;
-        if self.state.next_omega_update < stop {
-            stop = self.state.next_omega_update;
-        }
-        let scheme = if self.state.t < self.state.implicit_until {
-            Scheme::ImplicitEuler
-        } else {
-            Scheme::Trapezoidal
+        let build = BuildCtx {
+            dt,
+            scheme,
+            omega: self.state.omega,
         };
+        self.ensure_numeric(build)?;
         let numeric = self
             .numeric
             .as_mut()
             .expect("numeric product must exist after ensure_numeric");
-        crate::run::tick(
+        let accepted = crate::run::advance(
             &self.compiled,
             &self.netlist,
             &self.config,
+            dt,
             scheme,
-            stop,
+            max_attempts,
             &mut self.state,
             numeric,
             &mut self.workspace,
             &mut warnings,
         )?;
+        self.state.omega_update_in = (self.state.omega_update_in - accepted.dt).max(0.0);
+
         Ok(StepReport {
-            t: self.state.t,
-            dt: self.state.dt,
+            dt: accepted.dt,
             steps: self.state.step_count,
             rejected: self.state.rejected_steps,
             scheme: self.state.scheme,
@@ -184,13 +108,6 @@ impl Circuit {
             }
             None => warnings.push(Diagnostic::warning(Code::FrequencyUpdateSkipped)),
         }
-        let interval = self.config.omega_update_interval;
-        let mut next = self.state.next_omega_update;
-        let now = self.state.t;
-        let tolerance = 1e-12 * (1.0 + now.abs());
-        while next <= now + tolerance {
-            next += interval;
-        }
-        self.state.next_omega_update = next;
+        self.state.omega_update_in = self.config.omega_update_interval;
     }
 }

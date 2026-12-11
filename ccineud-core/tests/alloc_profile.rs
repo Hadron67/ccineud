@@ -20,7 +20,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ccineud_core::model::{ElementData, Netlist, Node, Waveform};
+use ccineud_core::model::{ElementData, Netlist, Node};
 use ccineud_util::id::Id;
 
 struct Counting;
@@ -83,10 +83,7 @@ fn grid(nb: usize) -> (Netlist, Vec<Id<Node>>) {
             }
         }
     }
-    let source = netlist.add_element(ElementData::voltage_source(
-        Some(Waveform::Const(10.0)),
-        None,
-    ));
+    let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
     netlist.connect(source, 0, nodes[0]).unwrap();
     netlist.connect(source, 1, nodes[nb * nb - 1]).unwrap();
     (netlist, nodes)

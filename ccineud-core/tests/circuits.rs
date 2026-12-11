@@ -5,10 +5,10 @@ mod common;
 
 use ccineud_core::config::{InitTarget, InitialPlan, InitialValue, Segment};
 use ccineud_core::field::Complex64;
-use ccineud_core::model::{ElementData, Generator, Lcc, Waveform};
+use ccineud_core::model::{ElementData, Generator, Lcc};
 use common::{
-    assert_close, assert_complex_close, assert_finite, branch_ac, config_at, generator_columns,
-    lcc_columns, loaded, node_ac, CircuitBuilder, Phasor, OMEGA_50,
+    advance_for, assert_close, assert_complex_close, assert_finite, branch_ac, config_at,
+    generator_columns, lcc_columns, loaded, node_ac, CircuitBuilder, Phasor, OMEGA_50,
 };
 
 /// Single-phase transmission chain:
@@ -58,7 +58,7 @@ fn single_phase_transformer_line_chain_matches_a_phasor_reference() {
         }],
     };
     let mut world = loaded(circuit.netlist, config);
-    world.advance_for(0.5).expect("advance");
+    advance_for(&mut world, 2e-4, 0.5);
     assert_finite(&mut world, "chain");
 
     // Steady state should be close to the dense phasor solution of the same
@@ -169,12 +169,7 @@ fn lcc_inverter_feeds_the_ac_grid_from_a_dc_source() {
     let dc_bus = circuit.node();
     let source_bus = circuit.node();
 
-    let grid = circuit.element(ElementData::voltage_source(
-        None,
-        Some(Waveform::Const(1000.0)),
-    ));
-    circuit.connect(grid, 0, ac_bus);
-    circuit.connect(grid, 1, g);
+    let grid = circuit.voltage_source_ac(1000.0, ac_bus, g);
     let inverter = circuit.element(ElementData::lcc(Lcc {
         n: 1,
         n_bridges: 1,
@@ -201,7 +196,7 @@ fn lcc_inverter_feeds_the_ac_grid_from_a_dc_source() {
     circuit.resistor(10.0, source_bus, dc_bus);
 
     let mut world = loaded(circuit.netlist, config_at(2e-4, omega));
-    world.advance_for(1.0).expect("advance");
+    advance_for(&mut world, 2e-4, 1.0);
     assert_finite(&mut world, "lcc inverter");
 
     let (alpha, gamma, u_d, i_d, p_ac, q_ac) = lcc_columns(&mut world, inverter);
@@ -277,14 +272,14 @@ fn opening_a_tie_line_splits_the_islands() {
             .collect(),
     };
     let mut world = loaded(circuit.netlist, config);
-    world.advance_for(0.02).expect("tied");
+    advance_for(&mut world, 1e-4, 0.02);
     let epoch = world.state().topo_epoch;
 
     world.disconnect(tie, 0, bus1).expect("disconnect");
     let report = world.finish_edits().expect("commit");
     assert!(report.structure_changed);
     assert!(report.topo_epoch > epoch);
-    world.advance_for(0.02).expect("split");
+    advance_for(&mut world, 1e-4, 0.02);
     assert_finite(&mut world, "split islands");
     // Both islands still carry their machines: the average stays at the rated
     // frequency.

@@ -474,7 +474,9 @@ fn write_hy(
 mod tests {
     use super::{BTreeSet, Channel, Numeric, Scheme};
     use crate::compile::compile;
-    use crate::model::{ElementData, Netlist, Waveform};
+    use crate::field::Complex64;
+    use crate::model::test_support::AcVoltageSource;
+    use crate::model::{ElementData, Netlist};
     use crate::solve::BuildCtx;
 
     fn both_channel_cache() -> (Netlist, crate::compile::Compiled) {
@@ -482,12 +484,18 @@ mod tests {
         let g = netlist.add_node();
         netlist.set_preferred_reference(g, true).unwrap();
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            Some(Waveform::Const(1.0)),
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
+        let b = netlist.add_node();
+        let ac_source = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
+            Complex64::new(1.0, 0.0),
+        ))));
+        netlist.connect(ac_source, 0, b).unwrap();
+        netlist.connect(ac_source, 1, g).unwrap();
+        let coupling = netlist.add_element(ElementData::resistor(1.0));
+        netlist.connect(coupling, 0, a).unwrap();
+        netlist.connect(coupling, 1, b).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
         netlist.connect(resistor, 0, a).unwrap();
         netlist.connect(resistor, 1, g).unwrap();

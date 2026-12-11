@@ -992,8 +992,10 @@ mod tests {
         check, compile, compile_reusing, Channel, Compiled, Diagnostics, Netlist, Position,
     };
     use crate::diag::Code;
+    use crate::field::Complex64;
     use crate::linalg::SymbolicLu;
-    use crate::model::{Element, ElementData, Generator, Node, Vsc, Waveform};
+    use crate::model::test_support::AcVoltageSource;
+    use crate::model::{Element, ElementData, Generator, Node, Vsc};
     use ccineud_util::id::Id;
 
     fn codes(diagnostics: &Diagnostics) -> Vec<Code> {
@@ -1023,10 +1025,7 @@ mod tests {
             let g = reference_node(&mut netlist);
             let a = netlist.add_node();
             let b = netlist.add_node();
-            let source = netlist.add_element(ElementData::voltage_source(
-                Some(Waveform::Const(0.0)),
-                None,
-            ));
+            let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
             netlist.connect(source, 0, a).unwrap();
             netlist.connect(source, 1, g).unwrap();
             let r1 = netlist.add_element(ElementData::resistor(1.0));
@@ -1154,10 +1153,7 @@ mod tests {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(10.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(10.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(5.0));
@@ -1212,14 +1208,11 @@ mod tests {
     }
 
     #[test]
-    fn both_channels_when_source_has_both_waveforms() {
+    fn a_dc_source_builds_only_the_dc_block() {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            Some(Waveform::Const(2.0)),
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
@@ -1227,19 +1220,11 @@ mod tests {
         netlist.connect(resistor, 1, g).unwrap();
 
         let compiled = compile(&netlist, [false, false], 1).expect("compiles");
-        assert_eq!(compiled.blocks.len(), 2);
-        assert_eq!(compiled.skipped_blocks, 0);
-        // Independent sources fill `Data` columns (`E`), so there is no
-        // interface source slot at all.
-        assert_eq!(compiled.n_z, 0);
+        assert_eq!(compiled.blocks.len(), 1);
         let dc = &compiled.blocks[0];
-        let ac = &compiled.blocks[1];
         assert_eq!(dc.channel, Channel::Dc);
-        assert_eq!(ac.channel, Channel::Ac);
         assert_eq!(dc.data_columns.len(), 1);
-        assert_eq!(ac.data_columns.len(), 1);
         assert!(!dc.data_columns[0].channel.is_ac());
-        assert!(ac.data_columns[0].channel.is_ac());
     }
 
     #[test]
@@ -1265,10 +1250,7 @@ mod tests {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
@@ -1292,10 +1274,7 @@ mod tests {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::current_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::current_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let diagnostics = compile(&netlist, [false, false], 1).unwrap_err();
@@ -1308,10 +1287,7 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         for value in [1.0, 2.0] {
-            let source = netlist.add_element(ElementData::voltage_source(
-                Some(Waveform::Const(value)),
-                None,
-            ));
+            let source = netlist.add_element(ElementData::voltage_source(Some(value)));
             netlist.connect(source, 0, a).unwrap();
             netlist.connect(source, 1, g).unwrap();
         }
@@ -1325,10 +1301,7 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let b = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         for _ in 0..2 {
@@ -1555,10 +1528,7 @@ mod tests {
         netlist.set_preferred_reference(s, true).unwrap();
         let a = netlist.add_node();
         let b = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, p).unwrap();
         let mutual = netlist.add_element(ElementData::mutual_network(
@@ -1592,10 +1562,7 @@ mod tests {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(10.0));
@@ -1612,10 +1579,7 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         for value in [1.0, 2.0] {
-            let source = netlist.add_element(ElementData::voltage_source(
-                Some(Waveform::Const(value)),
-                None,
-            ));
+            let source = netlist.add_element(ElementData::voltage_source(Some(value)));
             netlist.connect(source, 0, a).unwrap();
             netlist.connect(source, 1, g).unwrap();
         }
@@ -1634,10 +1598,7 @@ mod tests {
         let mut netlist = Netlist::new();
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(1.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(1.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let compiled = compile(&netlist, [false, false], 1).expect("single source is fine");
@@ -1654,10 +1615,9 @@ mod tests {
         let ac_bus = netlist.add_node();
         let g_dc = reference_node(&mut netlist);
         let dc_bus = netlist.add_node();
-        let grid = netlist.add_element(ElementData::voltage_source(
-            None,
-            Some(Waveform::Const(1000.0)),
-        ));
+        let grid = netlist.add_element(ElementData::dynamic(Box::new(AcVoltageSource::new(
+            Complex64::new(1000.0, 0.0),
+        ))));
         netlist.connect(grid, 0, ac_bus).unwrap();
         netlist.connect(grid, 1, g_ac).unwrap();
         let vsc = netlist.add_element(ElementData::vsc(Vsc {

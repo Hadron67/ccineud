@@ -87,15 +87,13 @@ impl Work {
 /// Context of `sources`: no access to this step's measurements.
 #[derive(Debug)]
 pub struct SourceCtx<'a> {
-    /// Evaluation time (end of the step).
-    pub t: f64,
     /// Step size.
     pub dt: f64,
     /// Integration scheme.
     pub scheme: Scheme,
     /// Reference angular frequency.
     pub omega: f64,
-    /// Reference phase angle at `t`.
+    /// Reference phase angle at the end of the step.
     pub phi: f64,
     /// Interface unknowns at this iteration.
     pub u: &'a [f64],

@@ -1,9 +1,9 @@
 //! The single-step kernel.
 //!
-//! A step is: choose a step size, rebuild the numeric product if `(dt, scheme,
-//! omega)` changed, refresh the `Data` sources, solve `x0 = K^{-1} b0`, gather
-//! the measurements, run the interface Newton, solve `x = K^{-1}(b0 + B z)`,
-//! then commit. Everything before the commit writes into scratch buffers, so a
+//! A step is: choose a candidate step size `dt / attempt`, rebuild the numeric
+//! product if `(dt, scheme, omega)` changed, solve `x0 = K^{-1} b0`, gather the
+//! measurements, run the interface Newton, solve `x = K^{-1}(b0 + B z)`, then
+//! commit. Everything before the commit writes into scratch buffers, so a
 //! failed attempt needs no rollback.
 
 use crate::compile::Compiled;
@@ -13,9 +13,8 @@ use crate::field::Complex64;
 use crate::interface::{self, InterfaceStep, InterfaceWorkspace, OutputStep};
 use crate::model::Netlist;
 use crate::scheme::Scheme;
-use crate::solve::{BuildCtx, Numeric, TimeCtx};
+use crate::solve::{BuildCtx, Numeric};
 
-use super::controller::Controller;
 use super::state::State;
 
 /// Preallocated step scratch.
@@ -84,41 +83,37 @@ pub struct AcceptedStep {
     pub attempts: u32,
 }
 
-/// Runs one step up to `until` (which caps the step).
+/// Advances one step by the largest candidate not exceeding `dt`.
 ///
-/// `scheme_hint` is the starting scheme (the implicit-Euler window requested by
-/// the upper layer). On success the state is committed and the output columns
-/// are refreshed; on failure the state is untouched. Rejected attempts that are
-/// retried are reported through `warnings` (`StepRejectedRetry`).
+/// The candidates are `dt`, `dt / 2`, `dt / 3`, … up to `max_attempts`. The
+/// scheme is fixed for the whole call. On success the state is committed and
+/// the output columns are refreshed; on failure the state is untouched. Rejected
+/// attempts that are retried are reported through `warnings`
+/// (`StepRejectedRetry`).
 #[allow(clippy::too_many_arguments)]
-pub fn tick(
+pub fn advance(
     compiled: &Compiled,
     netlist: &Netlist,
     config: &Config,
-    scheme_hint: Scheme,
-    until: f64,
+    dt: f64,
+    scheme: Scheme,
+    max_attempts: u32,
     state: &mut State,
     numeric: &mut Numeric,
     workspace: &mut RunWorkspace,
     warnings: &mut Diagnostics,
 ) -> Result<AcceptedStep, Diagnostics> {
-    let remaining = until - state.t;
-    if !(remaining > 0.0) {
-        return Ok(AcceptedStep {
-            dt: 0.0,
-            attempts: 0,
-        });
-    }
-    let controller = Controller::new(config);
-    let mut dt = controller.propose(remaining);
-    let mut scheme = scheme_hint;
-    let mut attempts = 0u32;
+    debug_assert!(dt.is_finite() && dt > 0.0);
+    debug_assert!(max_attempts >= 1);
     let mut last_failure: Option<Diagnostics> = None;
 
-    while attempts < config.max_attempts.max(1) {
-        attempts += 1;
+    for attempt in 1..=max_attempts {
+        let candidate = dt / f64::from(attempt);
+        if !(candidate.is_finite() && candidate > 0.0) {
+            break;
+        }
         let build = BuildCtx {
-            dt,
+            dt: candidate,
             scheme,
             omega: state.omega,
         };
@@ -127,19 +122,7 @@ pub fn tick(
             state.refactorizations += 1;
         }
 
-        let t_end = state.t + dt;
-        let phi_end = state.phi + state.omega * dt;
-        numeric.refresh_sources(
-            compiled,
-            netlist,
-            TimeCtx {
-                dt,
-                scheme,
-                omega: state.omega,
-                phi: phi_end,
-                t: t_end,
-            },
-        );
+        let phi_end = state.phi + state.omega * candidate;
         numeric.b0_dc(compiled, &state.x_dc, &mut workspace.b0_dc);
         numeric.b0_ac(compiled, &state.x_ac, &mut workspace.b0_ac);
         numeric.solve_dc(compiled, &workspace.b0_dc, &mut workspace.x0_dc);
@@ -153,8 +136,7 @@ pub fn tick(
         interface::gather_measurements(compiled, &state.x_dc, &state.x_ac, &mut workspace.y_prev);
         workspace.u_scratch.copy_from_slice(&state.u);
         let step = InterfaceStep {
-            t: t_end,
-            dt,
+            dt: candidate,
             scheme,
             omega: state.omega,
             phi: phi_end,
@@ -212,10 +194,9 @@ pub fn tick(
                 ) {
                     last_failure = Some(vec![Diagnostic::error(Code::NonFiniteValue)
                         .with_message("a non-finite value was produced; step rejected")]);
-                    if !backoff(&controller, remaining, &mut dt, &mut scheme) {
-                        break;
+                    if attempt < max_attempts {
+                        warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
                     }
-                    warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
                     continue;
                 }
 
@@ -228,20 +209,18 @@ pub fn tick(
                 state.z.copy_from_slice(&workspace.z_scratch);
                 state.y_prev.copy_from_slice(&workspace.y_prev);
                 state.y.copy_from_slice(&workspace.y_scratch);
-                state.t = t_end;
                 state.phi = phi_end;
-                state.dt = dt;
+                state.dt = candidate;
                 state.scheme = scheme;
                 state.step_count += 1;
 
                 let output_step = OutputStep {
-                    t: state.t,
-                    dt,
+                    dt: candidate,
                     scheme,
                     omega: state.omega,
                     phi: state.phi,
                 };
-                let mut warnings = Diagnostics::new();
+                let mut output_warnings = Diagnostics::new();
                 interface::evaluate_outputs(
                     &mut workspace.interface,
                     compiled,
@@ -254,21 +233,23 @@ pub fn tick(
                     &state.x_dc,
                     &state.x_ac,
                     &mut state.columns,
-                    &mut warnings,
+                    &mut output_warnings,
                 );
-                state.warnings = warnings;
+                state.warnings = output_warnings;
                 state.columns_dirty = false;
-                return Ok(AcceptedStep { dt, attempts });
+                return Ok(AcceptedStep {
+                    dt: candidate,
+                    attempts: attempt,
+                });
             }
             Err(failure) => {
                 last_failure = Some(vec![Diagnostic::error(failure.code).with_message(format!(
                     "interface Newton failed after {} iterations",
                     failure.iterations
                 ))]);
-                if !backoff(&controller, remaining, &mut dt, &mut scheme) {
-                    break;
+                if attempt < max_attempts {
+                    warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
                 }
-                warnings.push(Diagnostic::warning(Code::StepRejectedRetry));
             }
         }
     }
@@ -278,21 +259,6 @@ pub fn tick(
         vec![Diagnostic::error(Code::NewtonNotConverged)
             .with_message("step rejected without a recorded failure")]
     }))
-}
-
-/// Halves the step or switches to implicit Euler; returns `false` when the
-/// failure ladder is exhausted.
-fn backoff(controller: &Controller<'_>, remaining: f64, dt: &mut f64, scheme: &mut Scheme) -> bool {
-    if let Some(smaller) = controller.halve(*dt) {
-        *dt = smaller;
-        return true;
-    }
-    if *scheme == Scheme::Trapezoidal {
-        *scheme = Scheme::ImplicitEuler;
-        *dt = controller.propose(remaining);
-        return true;
-    }
-    false
 }
 
 fn solution_is_finite(x_dc: &[f64], x_ac: &[Complex64], u: &[f64], z: &[f64], y: &[f64]) -> bool {
@@ -394,12 +360,15 @@ fn debug_check_kcl(
 
 #[cfg(test)]
 mod tests {
-    use super::{tick, BuildCtx, Config, Diagnostics, RunWorkspace, Scheme, State};
+    use super::{advance, BuildCtx, Config, Diagnostics, RunWorkspace, Scheme, State};
     use crate::compile::compile;
     use crate::config::{InitTarget, InitialValue, Segment};
-    use crate::model::{Channel, ElementData, Generator, Netlist, Node, Waveform};
+    use crate::diag::Code;
+    use crate::model::{Channel, ElementData, Generator, Netlist, Node};
     use crate::solve::Numeric;
     use ccineud_util::id::Id;
+
+    const MAX_ATTEMPTS: u32 = 8;
 
     fn reference_node(netlist: &mut Netlist) -> Id<Node> {
         let node = netlist.add_node();
@@ -412,10 +381,7 @@ mod tests {
         let g = reference_node(&mut netlist);
         let a = netlist.add_node();
         let b = netlist.add_node();
-        let source = netlist.add_element(ElementData::voltage_source(
-            Some(Waveform::Const(0.0)),
-            None,
-        ));
+        let source = netlist.add_element(ElementData::voltage_source(Some(0.0)));
         netlist.connect(source, 0, a).unwrap();
         netlist.connect(source, 1, g).unwrap();
         let resistor = netlist.add_element(ElementData::resistor(1.0));
@@ -429,7 +395,6 @@ mod tests {
 
     fn rc_config() -> Config {
         Config {
-            step_levels: vec![0.1],
             atol: 1e-10,
             rtol: 1e-10,
             max_iter: 30,
@@ -477,12 +442,13 @@ mod tests {
             .unwrap() as usize;
         assert!((state.x_dc[slot] - 1.0).abs() < 1e-12);
 
-        let first = tick(
+        let first = advance(
             &compiled,
             &netlist,
             &config,
-            Scheme::Trapezoidal,
             0.1,
+            Scheme::Trapezoidal,
+            MAX_ATTEMPTS,
             &mut state,
             &mut numeric,
             &mut workspace,
@@ -492,14 +458,15 @@ mod tests {
         assert_eq!(first.attempts, 1);
         assert!((state.x_dc[slot] - 20.0 / 21.0).abs() < 1e-10);
         assert_eq!(state.step_count, 1);
-        assert!((state.t - 0.1).abs() < 1e-12);
+        assert!((state.dt - 0.1).abs() < 1e-12);
 
-        tick(
+        advance(
             &compiled,
             &netlist,
             &config,
+            0.1,
             Scheme::Trapezoidal,
-            0.2,
+            MAX_ATTEMPTS,
             &mut state,
             &mut numeric,
             &mut workspace,
@@ -518,25 +485,26 @@ mod tests {
         let (compiled_a, mut numeric_a, mut state_a, mut workspace_a) = build(&netlist, &config);
         let (compiled_b, mut numeric_b, mut state_b, mut workspace_b) = build(&netlist, &config);
         for _ in 0..4 {
-            let until = state_a.t + 0.1;
-            tick(
+            advance(
                 &compiled_a,
                 &netlist,
                 &config,
+                0.1,
                 Scheme::Trapezoidal,
-                until,
+                MAX_ATTEMPTS,
                 &mut state_a,
                 &mut numeric_a,
                 &mut workspace_a,
                 &mut Diagnostics::new(),
             )
             .unwrap();
-            tick(
+            advance(
                 &compiled_b,
                 &netlist,
                 &config,
+                0.1,
                 Scheme::Trapezoidal,
-                until,
+                MAX_ATTEMPTS,
                 &mut state_b,
                 &mut numeric_b,
                 &mut workspace_b,
@@ -567,7 +535,6 @@ mod tests {
         netlist.connect(resistor, 1, g).unwrap();
 
         let config = Config {
-            step_levels: vec![0.01],
             atol: 1e-10,
             rtol: 1e-10,
             max_iter: 40,
@@ -599,12 +566,13 @@ mod tests {
         let mut workspace = RunWorkspace::new(&compiled);
         assert!((state.u[1] - 1.0).abs() < 1e-12);
 
-        let accepted = tick(
+        let accepted = advance(
             &compiled,
             &netlist,
             &config,
-            Scheme::Trapezoidal,
             0.01,
+            Scheme::Trapezoidal,
+            MAX_ATTEMPTS,
             &mut state,
             &mut numeric,
             &mut workspace,
@@ -620,25 +588,161 @@ mod tests {
         assert!(state.columns.iter().all(|value| value.is_finite()));
     }
 
+    /// Interface probe whose Jacobian is deliberately wrong above a `dt`
+    /// threshold, so the first attempt cannot converge and a retry must.
+    #[derive(Debug)]
+    struct RetryProbe;
+
+    impl crate::model::ElementOp for RetryProbe {
+        fn fill_element_spec(&self, spec: &mut crate::model::ElementSpec) {
+            spec.clear();
+            spec.name = "retry_probe".into();
+            spec.unknowns
+                .push(crate::model::InterfaceUnknown::real("u"));
+        }
+
+        fn compile_plan(
+            &self,
+            _spec: &crate::model::ElementSpec,
+            _ctx: crate::model::PlanCtx<'_>,
+            plan: &mut crate::model::ElementPlan,
+        ) {
+            plan.clear();
+        }
+
+        fn fill_coefficients(
+            &self,
+            _ctx: crate::model::StampCtx,
+            plan: &crate::model::ElementPlan,
+            out: &mut crate::model::Coefficients,
+        ) {
+            out.prepare(plan);
+        }
+
+        fn sources<'a>(
+            &self,
+            ctx: crate::model::SourceCtx<'a>,
+        ) -> (&'a [f64], &'a crate::linalg::Mat) {
+            let work = ctx.work;
+            work.dgdu = crate::linalg::Mat::zeros(0, 1);
+            (&work.z, &work.dgdu)
+        }
+
+        fn residual<'a>(
+            &self,
+            ctx: crate::model::ResidualCtx<'a>,
+        ) -> (&'a [f64], &'a crate::linalg::Mat, &'a crate::linalg::Mat) {
+            let work = ctx.source.work;
+            work.f[0] = ctx.source.u[0] - 1.0;
+            work.dfdu = if ctx.source.dt > 0.015 {
+                crate::linalg::Mat::zeros(1, 1)
+            } else {
+                crate::linalg::Mat::from_rows(&[&[1.0]]).expect("1x1")
+            };
+            work.dfdy = crate::linalg::Mat::zeros(1, 0);
+            (&work.f, &work.dfdu, &work.dfdy)
+        }
+
+        fn outputs<'a>(&self, ctx: crate::model::OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+            let work = ctx.source.work;
+            work.out.clear();
+            (&work.out, &[])
+        }
+
+        fn clone_box(&self) -> Box<dyn crate::model::ElementOp> {
+            Box::new(RetryProbe)
+        }
+    }
+
     #[test]
-    fn caller_cap_truncates_the_step() {
-        let (netlist, _b, _g) = rc_circuit();
-        let config = rc_config();
-        let (compiled, mut numeric, mut state, mut workspace) = build(&netlist, &config);
-        // The requested end is inside the smallest level; the step is capped.
-        let accepted = tick(
+    fn a_failed_attempt_retries_with_a_smaller_step() {
+        let mut netlist = Netlist::new();
+        let _g = reference_node(&mut netlist);
+        netlist.add_element(ElementData::dynamic(Box::new(RetryProbe)));
+        let config = Config {
+            atol: 0.0,
+            rtol: 0.0,
+            max_iter: 2,
+            initial_omega: 0.0,
+            ..Config::default()
+        };
+        let compiled = compile(&netlist, config.init.channels, 0).expect("compiles");
+        let mut numeric = Numeric::build(
+            &compiled,
+            &netlist,
+            BuildCtx {
+                dt: 0.02,
+                scheme: Scheme::Trapezoidal,
+                omega: 0.0,
+            },
+        )
+        .expect("factors");
+        let mut state = State::new(&compiled, &config, 0).expect("initializes");
+        let mut workspace = RunWorkspace::new(&compiled);
+        let mut warnings = Diagnostics::new();
+
+        let accepted = advance(
             &compiled,
             &netlist,
             &config,
+            0.02,
             Scheme::Trapezoidal,
-            0.03,
+            3,
+            &mut state,
+            &mut numeric,
+            &mut workspace,
+            &mut warnings,
+        )
+        .expect("the retry converges");
+        assert_eq!(accepted.attempts, 2);
+        assert!((accepted.dt - 0.01).abs() < 1e-12);
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.code == Code::StepRejectedRetry));
+        assert_eq!(state.step_count, 1);
+    }
+
+    #[test]
+    fn exhausting_the_attempts_leaves_the_state_uncommitted() {
+        let mut netlist = Netlist::new();
+        let _g = reference_node(&mut netlist);
+        netlist.add_element(ElementData::dynamic(Box::new(RetryProbe)));
+        let config = Config {
+            atol: 0.0,
+            rtol: 0.0,
+            max_iter: 2,
+            initial_omega: 0.0,
+            ..Config::default()
+        };
+        let compiled = compile(&netlist, config.init.channels, 0).expect("compiles");
+        let mut numeric = Numeric::build(
+            &compiled,
+            &netlist,
+            BuildCtx {
+                dt: 0.02,
+                scheme: Scheme::Trapezoidal,
+                omega: 0.0,
+            },
+        )
+        .expect("factors");
+        let mut state = State::new(&compiled, &config, 0).expect("initializes");
+        let mut workspace = RunWorkspace::new(&compiled);
+
+        let error = advance(
+            &compiled,
+            &netlist,
+            &config,
+            0.02,
+            Scheme::Trapezoidal,
+            1,
             &mut state,
             &mut numeric,
             &mut workspace,
             &mut Diagnostics::new(),
         )
-        .expect("capped step");
-        assert!((accepted.dt - 0.03).abs() < 1e-12);
-        assert!((state.t - 0.03).abs() < 1e-12);
+        .expect_err("one attempt is not enough");
+        assert_eq!(error[0].code, Code::NumericSingular, "{error:?}");
+        assert_eq!(state.step_count, 0);
+        assert_eq!(state.rejected_steps, 1);
     }
 }

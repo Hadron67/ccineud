@@ -535,8 +535,6 @@ mod tests {
             dt,
             scheme,
             omega: 0.0,
-            phi: 0.0,
-            t: dt,
         }
     }
 
@@ -633,8 +631,6 @@ mod tests {
             dt: 0.01,
             scheme: Scheme::Trapezoidal,
             omega: 100.0,
-            phi: 0.0,
-            t: 0.01,
         };
         let mut out = Coefficients::new();
         mutual_coefficients(&network, &ctx, &plan, &mut out);

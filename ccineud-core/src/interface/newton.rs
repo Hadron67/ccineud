@@ -121,7 +121,6 @@ impl InterfaceWorkspace {
             let u_range = element.slots.u.start as usize..element.slots.u.end as usize;
             let z_range = element.slots.z.start as usize..element.slots.z.end as usize;
             let ctx = SourceCtx {
-                t: step.t,
                 dt: step.dt,
                 scheme: step.scheme,
                 omega: step.omega,
@@ -176,7 +175,6 @@ impl InterfaceWorkspace {
             let y_range = element.slots.y.start as usize..element.slots.y.end as usize;
             let ctx = ResidualCtx {
                 source: SourceCtx {
-                    t: step.t,
                     dt: step.dt,
                     scheme: step.scheme,
                     omega: step.omega,

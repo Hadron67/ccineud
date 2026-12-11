@@ -685,10 +685,6 @@ pub struct StampCtx {
     pub scheme: Scheme,
     /// Reference angular frequency.
     pub omega: f64,
-    /// Reference phase angle at `t`.
-    pub phi: f64,
-    /// Evaluation time (end of the step).
-    pub t: f64,
 }
 
 /// Numeric coefficients of one element plan, produced by `fill_coefficients`.

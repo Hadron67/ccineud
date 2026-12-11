@@ -206,11 +206,11 @@ impl ServerDocumentPart {
     /// authoritative world has changed.
     ///
     /// When the commit reports [`ccineud_core::world::DirtyLevel::Numeric`] or
-    /// [`ccineud_core::world::DirtyLevel::Structure`], the document opens an
-    /// implicit-Euler window of `transient_window_s` seconds through
-    /// [`WorldCircuit::set_scheme_window`] so a switching operation does not
-    /// ring under the trapezoidal rule. The window length comes from
-    /// [`Settings::transient_window_s`].
+    /// [`ccineud_core::world::DirtyLevel::Structure`], the document starts an
+    /// implicit-Euler window of `transient_window_s` seconds and passes
+    /// `Scheme::ImplicitEuler` to the core steps until it expires, so a switching
+    /// operation does not ring under the trapezoidal rule. The window length
+    /// comes from [`Settings::transient_window_s`].
     ///
     /// Terrain and simulation-state updates mutate the shared world only and
     /// leave the circuit and bindings untouched. Accepted updates are appended
@@ -330,14 +330,13 @@ impl ServerDocumentPart {
     /// [`ServerWorkspace::tick`], and `shared.world.sim` holds the mirrored run
     /// state. In order, the tick:
     /// 1. does nothing for `Faulted`, clearing pending paused-step time;
-    /// 2. for `Running`, advances `1 / info.target_tps` simulation seconds with
-    ///    at most `sim.steps_per_tick` core steps; the nominal step size is
-    ///    `1 / (info.target_tps * sim.steps_per_tick)`. No simulation time is
-    ///    carried into the next tick: if the core stops early, the next tick
-    ///    starts from the accepted time;
-    /// 3. for `Paused`, advances toward `sim.time + pending_sim_time` with the
-    ///    same step budget; the remaining time stays in `pending_sim_time` until
-    ///    `CancelStep`, `Run` or `Pause` clears it;
+    /// 2. for `Running`, performs `sim.steps_per_tick` core steps of nominal size
+    ///    `1 / (info.target_tps * sim.steps_per_tick)` and adds each accepted
+    ///    `dt` to `sim.time`. No simulation time is carried into the next tick:
+    ///    if a step is rejected, the next tick starts from the accepted time;
+    /// 3. for `Paused`, performs the same nominal steps while `pending_sim_time`
+    ///    remains, subtracting each accepted `dt`; the remainder stays in
+    ///    `pending_sim_time` until `CancelStep`, `Run` or `Pause` clears it;
     /// 4. after accepted steps, updates `sim.time` and coalesces the result into
     ///    one [`DocumentDelta::Sim`]; if at least one step was accepted or
     ///    `frame_requested` is set, builds a frame and queues it on every ready
@@ -643,9 +642,8 @@ impl ServerWorkspace {
     ///
     /// `settings` is game-level: `config` is the initial configuration of a
     /// newly created document and `transient_window_s` is passed to edits. An
-    /// opened document takes its configuration from the save and normalizes
-    /// `sim.time` to the core state time, `status = Paused` and
-    /// `frame_requested = true`.
+    /// opened document takes its configuration and `sim.time` from the save,
+    /// sets `status = Paused` and starts with `frame_requested = true`.
     pub fn tick(
         &mut self,
         events: &[HostEvent],
@@ -736,10 +734,10 @@ pub mod storage {
     /// netlist are all rejected. On success the runtime is built and the wire
     /// identities are assigned before the document is returned.
     ///
-    /// Opening normalizes the run state: `sim.time` is taken from the core
-    /// `State` (the core is authoritative), the status becomes `Paused` even if
-    /// the file was saved while running, and `frame_requested` starts `true` so
-    /// the first tick produces a frame.
+    /// Opening normalizes the run state: `sim.time` is the main-owned value from
+    /// the save (the core carries no absolute time), the status becomes `Paused`
+    /// even if the file was saved while running, and `frame_requested` starts
+    /// `true` so the first tick produces a frame.
     pub fn decode(bytes: &[u8]) -> Result<Document<ServerDocumentPart>, StorageError> {
         let _ = bytes;
         todo!("check the magic and version, decode the shared part, load the circuit and assign identities")

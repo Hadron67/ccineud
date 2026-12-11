@@ -1,9 +1,10 @@
 //! Simulation state and initialization.
 //!
 //! `State` is the simulation progress: the two channel solutions, the
-//! interface vectors, the clock, the reference phase/frequency, the run
-//! schedule and the current output columns. It is the only part of a `Circuit`
-//! that cannot be rebuilt from the netlist and the configuration.
+//! interface vectors, the reference phase/frequency, the run counters and the
+//! current output columns. It is the only part of a `Circuit` that cannot be
+//! rebuilt from the netlist and the configuration. It carries no absolute
+//! simulation time: time is owned by the caller.
 
 use crate::compile::Compiled;
 use crate::config::{Config, InitTarget, InitialPlan, Segment};
@@ -32,13 +33,11 @@ pub struct State {
     pub y_prev: Vec<f64>,
     /// Output columns of this step.
     pub columns: Vec<f64>,
-    /// Current simulation time.
-    pub t: f64,
-    /// Reference phase angle at `t`.
+    /// Reference phase angle.
     pub phi: f64,
     /// Reference angular frequency.
     pub omega: f64,
-    /// Step size of the last accepted step.
+    /// Step size of the last accepted step; `0.0` before the first step.
     pub dt: f64,
     /// Scheme of the last accepted step.
     pub scheme: Scheme,
@@ -48,10 +47,8 @@ pub struct State {
     pub rejected_steps: u64,
     /// Numeric refactorisation counter.
     pub refactorizations: u64,
-    /// Time of the next reference-frequency update.
-    pub next_omega_update: f64,
-    /// End of the current implicit-Euler window.
-    pub implicit_until: f64,
+    /// Seconds until the next reference-frequency update; `0.0` means due.
+    pub omega_update_in: f64,
     /// Numbering version of the compiled product this state belongs to.
     pub numbering_version: u32,
     /// Whether the output column buffer needs a rebuild.
@@ -77,16 +74,14 @@ impl State {
             y: vec![0.0; compiled.layout.n_y as usize],
             y_prev: vec![0.0; compiled.layout.n_y as usize],
             columns: vec![0.0; compiled.layout.n_columns as usize],
-            t: 0.0,
             phi: 0.0,
             omega: config.initial_omega,
-            dt: config.sorted_levels().last().copied().unwrap_or(1e-3),
+            dt: 0.0,
             scheme: Scheme::Trapezoidal,
             step_count: 0,
             rejected_steps: 0,
             refactorizations: 0,
-            next_omega_update: config.omega_update_interval,
-            implicit_until: 0.0,
+            omega_update_in: config.omega_update_interval,
             numbering_version,
             columns_dirty: true,
             warnings: Vec::new(),
@@ -110,16 +105,14 @@ impl State {
         self.y.fill(0.0);
         self.y_prev.fill(0.0);
         self.columns.fill(0.0);
-        self.t = 0.0;
         self.phi = 0.0;
         self.omega = config.initial_omega;
-        self.dt = config.sorted_levels().last().copied().unwrap_or(1e-3);
+        self.dt = 0.0;
         self.scheme = Scheme::Trapezoidal;
         self.step_count = 0;
         self.rejected_steps = 0;
         self.refactorizations = 0;
-        self.next_omega_update = self.t + config.omega_update_interval;
-        self.implicit_until = 0.0;
+        self.omega_update_in = config.omega_update_interval;
         self.numbering_version = numbering_version;
         self.columns_dirty = true;
         self.warnings.clear();
@@ -140,16 +133,14 @@ impl State {
             y: vec![0.0; compiled.layout.n_y as usize],
             y_prev: vec![0.0; compiled.layout.n_y as usize],
             columns: vec![0.0; compiled.layout.n_columns as usize],
-            t: 0.0,
             phi: 0.0,
             omega: config.initial_omega,
-            dt: config.sorted_levels().last().copied().unwrap_or(1e-3),
+            dt: 0.0,
             scheme: Scheme::Trapezoidal,
             step_count: 0,
             rejected_steps: 0,
             refactorizations: 0,
-            next_omega_update: config.omega_update_interval,
-            implicit_until: 0.0,
+            omega_update_in: config.omega_update_interval,
             numbering_version,
             columns_dirty: true,
             warnings: Vec::new(),
@@ -173,7 +164,6 @@ impl State {
         numbering_version: u32,
     ) -> State {
         let mut new = State::blank(new_compiled, &Config::default(), numbering_version);
-        new.t = old.t;
         new.phi = old.phi;
         new.omega = old.omega;
         new.dt = old.dt;
@@ -181,8 +171,7 @@ impl State {
         new.step_count = old.step_count;
         new.rejected_steps = old.rejected_steps;
         new.refactorizations = old.refactorizations;
-        new.next_omega_update = old.next_omega_update;
-        new.implicit_until = old.implicit_until;
+        new.omega_update_in = old.omega_update_in;
         new.warnings = old.warnings.clone();
         new.columns_dirty = true;
 

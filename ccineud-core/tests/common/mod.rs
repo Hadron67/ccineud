@@ -9,10 +9,16 @@
 #![allow(clippy::needless_range_loop)]
 
 use ccineud_core::config::Config;
+use ccineud_core::diag::{Code, Diagnostics};
 use ccineud_core::field::Complex64;
 use ccineud_core::linalg::Mat;
-use ccineud_core::model::{Channel, Element, ElementData, Netlist, Node, Waveform};
-use ccineud_core::world::Circuit;
+use ccineud_core::model::ctx::{OutputCtx, ResidualCtx, SourceCtx};
+use ccineud_core::model::{
+    Channel, Coefficients, Element, ElementData, ElementOp, ElementPlan, ElementSpec, Netlist,
+    Node, PlanCtx, PlanTerm, SourceColumn, StampCtx, TerminalSpec, VarRef, VoltageEdge,
+};
+use ccineud_core::scheme::Scheme;
+use ccineud_core::world::{Circuit, StepReport};
 use ccineud_util::id::Id;
 
 /// `2π`.
@@ -21,11 +27,12 @@ pub const TAU: f64 = std::f64::consts::TAU;
 /// Nominal 50 Hz line frequency in rad/s.
 pub const OMEGA_50: f64 = TAU * 50.0;
 
-/// A test configuration with one step level and (by default) no reference
-/// frequency updates.
-pub fn config(step: f64) -> Config {
+/// Retry budget used by the test helpers.
+pub const MAX_ATTEMPTS: u32 = 8;
+
+/// A test configuration (by default) without reference-frequency updates.
+pub fn config(_step: f64) -> Config {
     Config {
-        step_levels: vec![step],
         atol: 1e-10,
         rtol: 1e-10,
         max_iter: 40,
@@ -47,6 +54,38 @@ pub fn loaded(netlist: Netlist, config: Config) -> Circuit {
     let mut world = Circuit::new(config);
     world.load(netlist).expect("netlist loads");
     world
+}
+
+/// Advances one step of `dt` with the default trapezoidal scheme.
+pub fn step(world: &mut Circuit, dt: f64) {
+    world
+        .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
+        .expect("advance");
+}
+
+/// Advances about `duration` seconds using steps no larger than `step`.
+///
+/// The returned report merges the warnings of every call.
+pub fn advance_for(world: &mut Circuit, step: f64, duration: f64) -> StepReport {
+    let mut warnings = Diagnostics::new();
+    let mut last_dt = 0.0;
+    let mut remaining = duration;
+    while remaining > step * 1e-9 {
+        let dt = remaining.min(step);
+        let report = world
+            .advance(dt, Scheme::Trapezoidal, MAX_ATTEMPTS)
+            .expect("advance");
+        remaining -= report.dt;
+        last_dt = report.dt;
+        warnings.extend(report.warnings);
+    }
+    StepReport {
+        dt: last_dt,
+        steps: world.state().step_count,
+        rejected: world.state().rejected_steps,
+        scheme: Scheme::Trapezoidal,
+        warnings,
+    }
 }
 
 /// Netlist builder with convenience constructors for the built-in elements.
@@ -179,21 +218,17 @@ impl CircuitBuilder {
 
     /// DC voltage source.
     pub fn voltage_source_dc(&mut self, value: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
-        let element = self.element(ElementData::voltage_source(
-            Some(Waveform::Const(value)),
-            None,
-        ));
+        let element = self.element(ElementData::voltage_source(Some(value)));
         self.connect(element, 0, a);
         self.connect(element, 1, b);
         element
     }
 
-    /// AC voltage source (constant envelope).
+    /// Test-only ideal AC voltage source with a constant complex envelope.
     pub fn voltage_source_ac(&mut self, value: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
-        let element = self.element(ElementData::voltage_source(
-            None,
-            Some(Waveform::Const(value)),
-        ));
+        let element = self.element(ElementData::dynamic(Box::new(TestAcSource {
+            value: Complex64::new(value, 0.0),
+        })));
         self.connect(element, 0, a);
         self.connect(element, 1, b);
         element
@@ -201,10 +236,7 @@ impl CircuitBuilder {
 
     /// DC current source injecting `value` into node `a`.
     pub fn current_source_dc(&mut self, value: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
-        let element = self.element(ElementData::current_source(
-            Some(Waveform::Const(value)),
-            None,
-        ));
+        let element = self.element(ElementData::current_source(Some(value)));
         self.connect(element, 0, a);
         self.connect(element, 1, b);
         element
@@ -333,12 +365,6 @@ pub fn lcc_columns(world: &mut Circuit, lcc: Id<Element>) -> (f64, f64, f64, f64
         columns[slot + 4],
         columns[slot + 5],
     )
-}
-
-/// Samples the AC envelope of a waveform at the current state.
-pub fn envelope(world: &Circuit, waveform: &Waveform) -> Complex64 {
-    let state = world.state();
-    waveform.ac_value(state.t, state.phi)
 }
 
 // ---------------------------------------------------------------------------
@@ -643,7 +669,63 @@ pub fn dc_node_voltage(world: &mut Circuit, node: Id<Node>) -> Complex64 {
     Complex64::new(node_dc(world, node), 0.0)
 }
 
-/// Whether the reference frame channel is active for a source.
-pub fn channel_value(waveform: &Waveform, channel: Channel, t: f64, phi: f64) -> Complex64 {
-    waveform.value(channel, t, phi)
+/// Test-only ideal AC voltage source: a voltage edge with a constant envelope.
+#[derive(Debug)]
+struct TestAcSource {
+    value: Complex64,
+}
+
+impl ElementOp for TestAcSource {
+    fn fill_element_spec(&self, spec: &mut ElementSpec) {
+        spec.clear();
+        spec.name = "test_ac_source".into();
+        spec.terminals.push(TerminalSpec::new("+", 0));
+        spec.terminals.push(TerminalSpec::new("-", 0));
+    }
+
+    fn compile_plan(&self, _spec: &ElementSpec, ctx: PlanCtx<'_>, plan: &mut ElementPlan) {
+        plan.clear();
+        plan.rows = 1;
+        plan.k_terms
+            .push(PlanTerm::new(0, VarRef::TerminalVoltage(0)));
+        plan.k_terms
+            .push(PlanTerm::new(0, VarRef::TerminalVoltage(1)));
+        plan.edges.push(VoltageEdge::between(0, 1, false, true));
+        if ctx.channel == Channel::Ac {
+            plan.rhs.push(SourceColumn::data(0, 1.0).with_complex(true));
+        }
+    }
+
+    fn fill_coefficients(&self, ctx: StampCtx, plan: &ElementPlan, out: &mut Coefficients) {
+        out.prepare(plan);
+        out.k[0] = Complex64::ONE;
+        out.k[1] = -Complex64::ONE;
+        if ctx.channel == Channel::Ac {
+            out.e[0] = self.value;
+        }
+    }
+
+    fn sources<'a>(&self, ctx: SourceCtx<'a>) -> (&'a [f64], &'a Mat) {
+        let work = ctx.work;
+        work.dgdu = Mat::zeros(0, 0);
+        (&[], &work.dgdu)
+    }
+
+    fn residual<'a>(&self, ctx: ResidualCtx<'a>) -> (&'a [f64], &'a Mat, &'a Mat) {
+        let work = ctx.source.work;
+        work.dfdu = Mat::zeros(0, 0);
+        work.dfdy = Mat::zeros(0, 0);
+        (&[], &work.dfdu, &work.dfdy)
+    }
+
+    fn outputs<'a>(&self, ctx: OutputCtx<'a>) -> (&'a [f64], &'a [Code]) {
+        let work = ctx.source.work;
+        work.out.clear();
+        work.warnings.clear();
+        (&work.out, &work.warnings)
+    }
+
+    fn clone_box(&self) -> Box<dyn ElementOp> {
+        Box::new(TestAcSource { value: self.value })
+    }
 }
