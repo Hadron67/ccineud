@@ -80,7 +80,7 @@
 | 6 | `common`: `world/mod.rs` 结构编辑与地形入口 | done |
 | 7 | `common`: `world/mod.rs` 不变量检查与世界编解码 | done |
 | 8a | `main`: `world.rs` 元素、节点与端子装配（`new/update/delete_element`、`new_net/delete_net`、`attach/detach_terminal`） | done |
-| 8b | `main`: `world.rs` 整体构建、线路装配、状态存取、输出与诊断（`new`、`load`、`save`、`new_line`、`update_line`、`delete_line`、`move_element`、`outputs`、`diagnostics_to_wire`、`check_invariants`） | pending |
+| 8b | `main`: `world.rs` 整体构建、线路装配、状态存取、输出与诊断（`new`、`load`、`save`、`new_line`、`update_line`、`delete_line`、`move_element`、`outputs`、`diagnostics_to_wire`、`check_invariants`） | done |
 | 9 | `main`: `clock.rs`、`host.rs`、`content.rs`、`game.rs`、`connection.rs` | pending |
 | 10 | `main`: `document.rs` 文档运行时（`ServerDocumentPart`） | pending |
 | 11 | `main`: `document.rs` 工作区与存档（`ServerWorkspace`、`storage`） | pending |
@@ -689,3 +689,77 @@
     内容侧当前形状决定的；若以后内容要逐端口回流端或绕组电阻，需要 core 侧或内容侧新增字段。
   - `new`/`load`（8b）应继续复用本轮方法：先 `new_net` 全部网，再 `new_element` 全部元素，再
     `new_line`，最后一次 `commit`；earth 由第一个接地支路创建并设为 preferred reference。
+
+### 阶段 8b：main 线路装配、整世界构建与输出
+
+- **范围**：`ccineud-main/src/world.rs` 剩余的 12 处 `todo!()`：`new`、`move_element`、`new_line`、
+  `update_line`、`delete_line`、`state_info`、`diagnostics`、`save`、`load`、`outputs`、
+  `diagnostics_to_wire`、`check_invariants`。未改动任何既有签名、字段、枚举变体与 doc 注释；
+  新增项均为文件内私有（`LineAssembly`、`LineScope`、`assemble`、`plan_line`、`install_line`、
+  `line_endpoint_nodes`、`port_node_of`、`earth_node`、`remove_earth_if_unused`、
+  `sync_line_terminals`、`diagnostic_target`、`carrier_slots`、`terminal_currents`、
+  `terminal_current_at`、`node_voltage`、`output_slot`、`issue_code_number`、
+  `bound_core_element_is_live`、`ground_branch_returns_to_earth`、`line_scope`、`eval_line_f64`、
+  `build_error_to_restore`）。`ccineud-common` 与 `ccineud-core` 未改动。
+- **决定**：
+  - **线路端子约定**：`LineBinds::branches = [串联支路, from 端并联电容, to 端并联电容]`，
+    `LineBinds::ground = [from, to]`；每个端点节点是 `from_port`/`to_port` 所属元素的
+    `ElementBinds::port_node[port]`，由 `line_endpoint_nodes` 统一解析（`new_line`/`update_line`
+    用它接线，`outputs` 用它取端点电压，拆分路径用它搬线路端子，`check_invariants` 用它校验）。
+    串联支路 `MutualNetwork::new(vec![r], l, I1)` 两端子接两端点；并联电容
+    `CapacitorNetwork` 1×1 的输入端子接端点节点、参考端子接新建私有节点；
+    每端一只接地电阻把该私有节点接到共享 earth（由第一只接地电阻创建并设为 preferred reference，
+    最后一支消失时删除，复用 8a 的 earth 生命周期）。
+  - **特性求值**：`resistance`/`l`/`shunt_capacitance`/`grounding_resistance` 视为总量，直接对实例
+    参数与 `World::line_length_m`（米）求值，不再乘/除长度或 1000；`ParamSource::Output` 报
+    `InvalidParameter`，参数个数不符报 `InvalidParameter`，长度不可导出报 `InvalidConnection`，
+    非有限结果报 `InvalidParameter`。`new_line = plan + install`、`update_line = plan → delete →
+    install`，失败不留下半装配。
+  - **退化参数**：零电容、零接地电阻**不特判跳过**，按 doc 装配。内置 `line.overhead` 的
+    `shunt_capacitance = 0`、`grounding_resistance = 0` 装配成功且一次 `commit` 通过；零长度线路
+    （`r = 0`、`l = 0`，`MutualNetwork` 退化为纯代数约束）也装配成功。core 未拒绝这些组合，
+    因此没有静默跳过，也没有偏离 doc 的处理。
+  - **拆分路径的线路端子**：8a 的 `detach_terminal`/`delete_element` 的节点重算只搬元素端子；
+    新增 `sync_line_terminals`，在两个拆分路径末尾按当前绑定把每条线路的串联支路端子与该端
+    并联电容输入端子重新接到端点节点（参考节点与接地电阻不动）。合并路径
+    （`merge_core_node`）本来就搬全部端子，无需处理。`check_invariants` 额外校验这四个端子确实
+    落在端点节点上，因此漏接线会立即报错。
+  - **`new`/`load`**：共用私有 `assemble`：先 `config.validate()`，再 `Circuit::new`，按
+    nets → elements → lines 调用本轮方法（它们填 `bindings`），最后 `commit()` 一次；装配失败
+    → `Content(diagnostics)`，commit 失败 → `Compile`。`load` 先解 `Config` 并校验、再解 `State`，
+    用同一 `assemble` 重建 netlist/bindings，把 `RestoreError` 映射为
+    `Core(InvalidNetlist/InvalidInitialPlan)`，然后 `netlist.clone()` +
+    `Circuit::from_netlist_and_state` 安装存档状态；恢复后 `primed = true`、
+    `scheme = Trapezoidal`、`scheme_window_left = 0.0`。`save` 依次编码 `config()` 与 `state_ref()`。
+  - **`outputs`**：元素按槽位升序、线路按槽位升序写入；`out` 覆盖写并复用每个槽的 `values`
+    容量。元素每端口 6 值，电压取端口节点电压，电流按「每个 owned core 元件（含接地电阻）的每个
+    端子按其节点归到 `port_node` 相同的所有端口」求和；线路每端一列，只取该端串联支路端子与
+    该端并联电容输入端子，反射端不参与。组结构由 `ElementData` 变体推导（两端口元件一组两端子、
+    网络类全部端子同组且参考端最后、互感/接口元件相邻两两成组）；返回端子电流取同组载流端子
+    之和的相反数。
+  - **`diagnostics_to_wire`**：severity 全 `Critical`；code 按 `IssueCode` 声明顺序 1–6；message 用
+    核心英文消息；time 用入参；target 用一次绑定扫描反查（先 `elements`：元素 `prim_element`/`ground`
+    → 元素、线路 `branches`/`ground` → 线路；再 `nodes`：`bindings.nets` 的值 → 网，元素的
+    `net_node`/`port_node` → 元素），世界句柄再经 `ids` 翻译，取第一个可解析者。
+  - **`check_invariants`**：按「每个活世界对象都有绑定、每个绑定都指向活对象」检查，不要求没有
+    孤立节点（8a 的节点回收是保守的）；另查元素/线路的绑定向量长度与定义一致、核心句柄存活且
+    端子全连接、线路支路类型与端点端子位置、接地电阻确为电阻且第二端子接 earth、earth 存在当且
+    仅当存在接地支路且是唯一 preferred reference。
+  - `move_element`：按世界槽位升序找出端点或 waypoint 引用该元素的线路并逐条 `update_line`。
+- **验证**：
+  - `cargo check --workspace --tests` 通过（仅既有 warning）；`cargo test -p ccineud-main --lib`
+    12 通过；`cargo test -p ccineud-common --features content` 35 通过；`cargo test -p ccineud-core`
+    6 通过、2 ignored；`rustfmt --check`（该文件）无差异；`cargo clippy -p ccineud-main --lib
+    --tests` 对本文件无警告。
+  - 新增 `world.rs` 用例：内置 bus×2 + `line.overhead` 的整世界 `new`（零电容/零接地电阻装配、
+    earth、`commit`、`outputs` 列数与有限性、`diagnostics`、`state_info`、`save`→`load` 往返与
+    `check_invariants`、`diagnostics_to_wire` 的 code/target 反查）；`move_element` 后线路重建
+    （电感随长度增大）；零长度线路装配；删除线路后支路与 earth 清理；拆分（`detach_terminal`）
+    后线路端子跟随新端点节点。
+- **遗留**：
+  - `line.overhead` 的并联电容为 0，core 仍为每个端点保留一个电容网络/参考节点/接地电阻：
+    结构上多出 3 个节点与 2 个零电流支路。这是 doc 规定的按定义装配，不是冗余可以随意省略。
+  - 线路端点若所在元素尚未装配（例如元素装配失败后线路仍存在），`new_line`/`outputs` 报
+    `InvalidConnection`；文档路径会先 fault，不会走到这里。
+  - `check_invariants` 不校验核心元件是否逐一被绑定覆盖（`CircuitBindings` 的 doc 允许存在无世界
+    对应物的内部辅助元件），只检查绑定侧与活对象覆盖。

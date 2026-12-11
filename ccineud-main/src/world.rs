@@ -1,21 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ccineud_common::expression::{EvalScope, FormalArg, Function, ParamSource, Value as ExprValue};
-use ccineud_common::proto::s2c::DiagnosticWire;
+use ccineud_common::proto::s2c::{DiagnosticWire, FrameTarget, Severity};
 use ccineud_common::proto::DocumentIds;
 use ccineud_common::registry::element::{ElementDef, ElementPrimitive, InternalNet};
 use ccineud_common::world::{Element, ElementPortRef, Line, Net, World};
+use ccineud_core::compile::Layout;
 use ccineud_core::config::{Config, ConfigError};
 use ccineud_core::diag::{Diagnostic, Diagnostics, IssueCode};
 use ccineud_core::linalg::Mat;
 use ccineud_core::model::{
-    Element as CoreElement, ElementData, Generator, Lcc, Netlist, Node as CoreNode, Vsc,
+    Channel, Element as CoreElement, ElementData, Generator, Lcc, Netlist, Node as CoreNode, Vsc,
 };
-use ccineud_core::run::RunError;
+use ccineud_core::run::{RunError, State};
 use ccineud_core::scheme::Scheme;
 use ccineud_core::world::{Circuit, CompileError, DirtyLevel, EditReport, RestoreError, StateInfo};
 use ccineud_util::id::Id;
-use ccineud_util::io::{Error as CodecError, Read, Write};
+use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 /// Core counterpart of one element instance.
 ///
@@ -300,8 +301,47 @@ impl WorldCircuit {
         config: Config,
         step: StepControl,
     ) -> Result<WorldCircuit, CircuitBuildError> {
-        let _ = (world, config, step);
-        todo!("build the circuit with the update methods, commit it and install the step control")
+        WorldCircuit::assemble(world, config, step)
+    }
+
+    /// Builds a circuit and its bindings from a whole world.
+    ///
+    /// Shared by [`WorldCircuit::new`] and [`WorldCircuit::load`] so both paths
+    /// assemble the netlist identically: nets, then elements, then lines, then
+    /// one commit. The initial commit never arms the window because `primed`
+    /// starts `false`.
+    fn assemble(
+        world: &World,
+        config: Config,
+        step: StepControl,
+    ) -> Result<WorldCircuit, CircuitBuildError> {
+        config.validate().map_err(CircuitBuildError::Config)?;
+        let mut circuit = WorldCircuit {
+            circuit: Circuit::new(config),
+            bindings: CircuitBindings::default(),
+            earth: None,
+            step,
+            scheme: Scheme::Trapezoidal,
+            scheme_window_left: 0.0,
+            primed: false,
+        };
+        for (index, _) in world.data.nets.iter() {
+            circuit
+                .new_net(Id::<Net>::new(index))
+                .map_err(CircuitBuildError::Content)?;
+        }
+        for (index, _) in world.data.elements.iter() {
+            circuit
+                .new_element(world, Id::<Element>::new(index))
+                .map_err(CircuitBuildError::Content)?;
+        }
+        for (index, _) in world.data.lines.iter() {
+            circuit
+                .new_line(world, Id::<Line>::new(index))
+                .map_err(CircuitBuildError::Content)?;
+        }
+        circuit.commit().map_err(CircuitBuildError::Compile)?;
+        Ok(circuit)
     }
 
     /// Returns the core's current run state.
@@ -310,8 +350,7 @@ impl WorldCircuit {
     /// not expose the step size or integration scheme: the UI shows simulation
     /// time and circuit state only.
     pub fn state_info(&self) -> StateInfo {
-        let _ = self;
-        todo!("return the core run state")
+        self.circuit.state()
     }
 
     /// Returns the core's current structural diagnostics.
@@ -322,8 +361,7 @@ impl WorldCircuit {
     /// pending. The core produces no run-time warnings; a failed advance is
     /// reported as an [`AdvanceError`] instead.
     pub fn diagnostics(&self) -> Diagnostics {
-        let _ = self;
-        todo!("run the structural check with the circuit's init channels")
+        Circuit::check_with(self.circuit.netlist(), self.circuit.config().init.channels)
     }
 
     /// Encodes the core configuration and run state.
@@ -332,8 +370,8 @@ impl WorldCircuit {
     /// state have to be saved. The document storage writes them after the shared
     /// document part; no intermediate document struct participates.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let _ = (self, sink);
-        todo!("encode the core configuration and run state")
+        self.circuit.config().encode(sink)?;
+        self.circuit.state_ref().encode(sink)
     }
 
     /// Decodes the core configuration and run state and rebuilds the circuit.
@@ -358,8 +396,25 @@ impl WorldCircuit {
         source: &mut R,
         step: StepControl,
     ) -> Result<WorldCircuit, CircuitLoadError<R::Err>> {
-        let _ = (world, source, step);
-        todo!("decode and validate the configuration, rebuild the netlist and install the state")
+        let config = Config::decode(source).map_err(CircuitLoadError::Codec)?;
+        config.validate().map_err(CircuitLoadError::Config)?;
+        let state = State::decode(source).map_err(CircuitLoadError::Codec)?;
+        // The netlist is derived data, so it is rebuilt from the world exactly
+        // like a fresh insertion; only the run state is taken from the save.
+        let built =
+            WorldCircuit::assemble(world, config.clone(), step).map_err(build_error_to_restore)?;
+        let netlist = built.circuit.netlist().clone();
+        let circuit = Circuit::from_netlist_and_state(config, netlist, state)
+            .map_err(CircuitLoadError::Core)?;
+        Ok(WorldCircuit {
+            circuit,
+            bindings: built.bindings,
+            earth: built.earth,
+            step,
+            scheme: Scheme::Trapezoidal,
+            scheme_window_left: 0.0,
+            primed: true,
+        })
     }
 
     /// Adds the core counterpart of a newly added world element.
@@ -441,6 +496,7 @@ impl WorldCircuit {
         }
         self.bindings = bindings;
         self.apply_terminal_moves(&terminal_plans, Some(element));
+        self.sync_line_terminals(world);
         for node in candidates {
             self.remove_node_if_orphaned(node);
         }
@@ -475,8 +531,23 @@ impl WorldCircuit {
     /// a grounding resistance that depends on the geometric length follows the
     /// moved element.
     pub fn move_element(&mut self, world: &World, moved: Id<Element>) -> Result<(), Diagnostics> {
-        let _ = (self, world, moved);
-        todo!("rebuild every line attached to the moved element")
+        let mut affected: Vec<Id<Line>> = Vec::new();
+        for (index, line) in world.data.lines.iter() {
+            let touches = line.from_port.element == moved
+                || line.to_port.element == moved
+                || line
+                    .waypoints
+                    .iter()
+                    .any(|waypoint| waypoint.element == moved);
+            if touches {
+                affected.push(Id::<Line>::new(index));
+            }
+        }
+        // Slot order is stable, so the rebuild order is deterministic.
+        for line in affected {
+            self.update_line(world, line)?;
+        }
+        Ok(())
     }
 
     /// Adds the core counterpart of a newly added world line.
@@ -498,8 +569,9 @@ impl WorldCircuit {
     /// transforms and the world's own behavior pack; the client resource pack
     /// plays no part.
     pub fn new_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
-        let _ = (self, world, line);
-        todo!("build one line's branch element and record its bindings")
+        let assembly = self.plan_line(world, line)?;
+        self.install_line(line, assembly);
+        Ok(())
     }
 
     /// Updates the core counterpart of one line.
@@ -509,8 +581,12 @@ impl WorldCircuit {
     /// The old branches, the shunt branches with their private reference nodes,
     /// the grounding resistors and the binding are dropped first.
     pub fn update_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
-        let _ = (self, world, line);
-        todo!("drop and re-build one line's branch element")
+        // Evaluate the whole line first, so a rejected re-assembly leaves the
+        // old branches and binding in place.
+        let assembly = self.plan_line(world, line)?;
+        self.delete_line(world, line)?;
+        self.install_line(line, assembly);
+        Ok(())
     }
 
     /// Removes the core counterpart of a world line that was removed.
@@ -521,8 +597,26 @@ impl WorldCircuit {
     /// the earth node is removed and the preference cleared. The endpoint port
     /// nodes belong to their elements and stay untouched.
     pub fn delete_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
-        let _ = (self, world, line);
-        todo!("remove one line's branch elements and binding")
+        let _ = world;
+        let Some(binds) = self.bindings.lines.remove(&line) else {
+            return Ok(());
+        };
+        // Collect the nodes the branches and grounding resistors sit on before
+        // the elements disappear from the netlist.
+        let mut nodes: BTreeSet<Id<CoreNode>> = BTreeSet::new();
+        for core in binds.branches.iter().chain(binds.ground.iter()) {
+            if let Some(value) = self.circuit.netlist().element(*core) {
+                nodes.extend(value.terminals.iter().flatten().copied());
+            }
+            if self.circuit.netlist().element(*core).is_some() {
+                self.circuit.remove_element(*core);
+            }
+        }
+        for node in nodes {
+            self.remove_node_if_orphaned(node);
+        }
+        self.remove_earth_if_unused();
+        Ok(())
     }
 
     /// Creates the core node of a new, still empty world net.
@@ -720,6 +814,7 @@ impl WorldCircuit {
         self.rehome_core_node(world, affected, &mut bindings);
         self.bindings = bindings;
         self.apply_terminal_moves(&terminal_plans, None);
+        self.sync_line_terminals(world);
         Ok(())
     }
 
@@ -877,8 +972,111 @@ impl WorldCircuit {
         world: &World,
         out: &mut Vec<OutputColumn>,
     ) -> Result<(), Diagnostics> {
-        let _ = (self, world, out);
-        todo!("compute the terminal values from the definition and the bindings")
+        let layout = self.circuit.layout();
+        let state = self.circuit.state_ref();
+        let netlist = self.circuit.netlist();
+        let mut slot_count = 0usize;
+
+        // Elements first, by arena slot: one terminal per external port.
+        for (index, _) in world.data.elements.iter() {
+            let element = Id::<Element>::new(index);
+            let Some(instance) = world.data.elements.get(index) else {
+                continue;
+            };
+            let Some(definition) = world.behavior_pack().element_def.get(instance.proto) else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "an element's definition is not in the behavior pack",
+                ));
+            };
+            let Some(binds) = self.bindings.elements.get(&element) else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidConnection,
+                    "an element has no core counterpart",
+                ));
+            };
+            if binds.port_node.len() != definition.ports.len() {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "an element's port bindings do not match its definition",
+                ));
+            }
+            let values = output_slot(out, slot_count, OutputTarget::Element(element));
+            slot_count += 1;
+            values.clear();
+            // Sum every owned core terminal on the node of each port; a
+            // grounding resistor contributes to the port whose node it grounds.
+            let mut currents = vec![(0.0f64, 0.0f64, 0.0f64); definition.ports.len()];
+            for core in binds.prim_element.iter().chain(binds.ground.iter()) {
+                let Some(value) = netlist.element(*core) else {
+                    continue;
+                };
+                let terminal_count = value.terminals.len();
+                let per_terminal =
+                    terminal_currents(layout, state, *core, &value.data, terminal_count);
+                for (terminal, current) in per_terminal.iter().enumerate() {
+                    let Some(node) = netlist.terminal_node(*core, terminal as u32) else {
+                        continue;
+                    };
+                    for (port, bound) in binds.port_node.iter().enumerate() {
+                        if *bound == node {
+                            currents[port].0 += current.0;
+                            currents[port].1 += current.1;
+                            currents[port].2 += current.2;
+                        }
+                    }
+                }
+            }
+            for (port, node) in binds.port_node.iter().enumerate() {
+                let (u_dc, u_re, u_im) = node_voltage(layout, state, *node);
+                values.push(u_dc);
+                values.push(u_re);
+                values.push(u_im);
+                values.push(currents[port].0);
+                values.push(currents[port].1);
+                values.push(currents[port].2);
+            }
+        }
+
+        // Then lines, by arena slot: one column for each endpoint.
+        for (index, _) in world.data.lines.iter() {
+            let line = Id::<Line>::new(index);
+            let Some(binds) = self.bindings.lines.get(&line) else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidConnection,
+                    "a line has no core counterpart",
+                ));
+            };
+            if binds.branches.len() != 3 {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "a line binding does not hold its series branch and two shunts",
+                ));
+            }
+            let endpoints = self.line_endpoint_nodes(world, line)?;
+            let values = output_slot(out, slot_count, OutputTarget::Line(line));
+            slot_count += 1;
+            values.clear();
+            for endpoint in 0..2 {
+                let (u_dc, u_re, u_im) = node_voltage(layout, state, endpoints[endpoint]);
+                // The series branch of this side plus the input terminal of this
+                // side's shunt network; the ground resistor sits on the private
+                // reference node and does not enter the endpoint column.
+                let series =
+                    terminal_current_at(layout, state, netlist, binds.branches[0], endpoint as u32);
+                let shunt =
+                    terminal_current_at(layout, state, netlist, binds.branches[1 + endpoint], 0);
+                values.push(u_dc);
+                values.push(u_re);
+                values.push(u_im);
+                values.push(series.0 + shunt.0);
+                values.push(series.1 + shunt.1);
+                values.push(series.2 + shunt.2);
+            }
+        }
+
+        out.truncate(slot_count);
+        Ok(())
     }
 
     /// Converts core diagnostics into wire diagnostics, overwriting `out`.
@@ -905,8 +1103,59 @@ impl WorldCircuit {
         time: f64,
         out: &mut Vec<DiagnosticWire>,
     ) {
-        let _ = (self, diagnostics, ids, time, out);
-        todo!("translate the core diagnostics and overwrite the output list")
+        out.clear();
+        for diagnostic in diagnostics {
+            out.push(DiagnosticWire {
+                severity: Severity::Critical,
+                code: issue_code_number(diagnostic.code),
+                message: diagnostic.message.clone().into_boxed_str(),
+                time,
+                target: self.diagnostic_target(diagnostic, ids),
+            });
+        }
+    }
+
+    /// World target of one core diagnostic, resolved by a one-shot scan of the
+    /// one-way bindings.
+    ///
+    /// A core element is attributed to the element or line that owns it; a core
+    /// node is attributed to the net bound to it, then to the first element
+    /// whose internal-network or port node it is. The first candidate the
+    /// session's identity tables can translate wins.
+    fn diagnostic_target(&self, diagnostic: &Diagnostic, ids: &DocumentIds) -> Option<FrameTarget> {
+        for core in &diagnostic.elements {
+            for (element, binds) in &self.bindings.elements {
+                if binds.prim_element.contains(core) || binds.ground.contains(core) {
+                    if let Some(identity) = ids.identity_element(*element) {
+                        return Some(FrameTarget::Element(identity));
+                    }
+                }
+            }
+            for (line, binds) in &self.bindings.lines {
+                if binds.branches.contains(core) || binds.ground.contains(core) {
+                    if let Some(identity) = ids.identity_line(*line) {
+                        return Some(FrameTarget::Line(identity));
+                    }
+                }
+            }
+        }
+        for node in &diagnostic.nodes {
+            for (net, bound) in &self.bindings.nets {
+                if bound == node {
+                    if let Some(identity) = ids.identity_net(*net) {
+                        return Some(FrameTarget::Net(identity));
+                    }
+                }
+            }
+            for (element, binds) in &self.bindings.elements {
+                if binds.net_node.contains(node) || binds.port_node.contains(node) {
+                    if let Some(identity) = ids.identity_element(*element) {
+                        return Some(FrameTarget::Element(identity));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Checks the circuit against the bindings and the bindings against the
@@ -919,8 +1168,431 @@ impl WorldCircuit {
     /// exists; while it exists it is a live node, the only preferred reference,
     /// and every grounding branch returns to it. Returns the violated invariant.
     pub fn check_invariants(&self, world: &World) -> Result<(), &'static str> {
-        let _ = (self, world);
-        todo!("compare circuit shape and binding coverage")
+        let netlist = self.circuit.netlist();
+
+        // Every live world object is modelled.
+        for (index, _) in world.data.nets.iter() {
+            if !self.bindings.nets.contains_key(&Id::<Net>::new(index)) {
+                return Err("a world net has no core node");
+            }
+        }
+        for (index, _) in world.data.elements.iter() {
+            if !self
+                .bindings
+                .elements
+                .contains_key(&Id::<Element>::new(index))
+            {
+                return Err("a world element has no core counterpart");
+            }
+        }
+        for (index, _) in world.data.lines.iter() {
+            if !self.bindings.lines.contains_key(&Id::<Line>::new(index)) {
+                return Err("a world line has no core counterpart");
+            }
+        }
+
+        // Every binding points at a live world object and a live core handle.
+        for (net, node) in &self.bindings.nets {
+            if world.data.nets.get(net.index()).is_none() {
+                return Err("a net binding names a vacant world net");
+            }
+            if netlist.node(*node).is_none() {
+                return Err("a net binding names a vacant core node");
+            }
+        }
+        for (element, binds) in &self.bindings.elements {
+            let Some(instance) = world.data.elements.get(element.index()) else {
+                return Err("an element binding names a vacant world element");
+            };
+            let Some(definition) = world.behavior_pack().element_def.get(instance.proto) else {
+                return Err("a bound element's definition is not in the behavior pack");
+            };
+            if binds.prim_element.len() != definition.electrical_primitive_count() {
+                return Err("an element binding has the wrong electrical-primitive count");
+            }
+            if binds.net_node.len() != definition.internal_net_count() as usize {
+                return Err("an element binding has the wrong internal-network count");
+            }
+            if binds.port_node.len() != definition.ports.len() {
+                return Err("an element binding has the wrong port count");
+            }
+            let grounds = definition
+                .primitives
+                .iter()
+                .filter(|primitive| matches!(primitive, ElementPrimitive::Ground { .. }))
+                .count();
+            if binds.ground.len() != grounds {
+                return Err("an element binding has the wrong grounding-resistor count");
+            }
+            for node in binds.net_node.iter().chain(binds.port_node.iter()) {
+                if netlist.node(*node).is_none() {
+                    return Err("an element binding names a vacant core node");
+                }
+            }
+            for core in binds.prim_element.iter().chain(binds.ground.iter()) {
+                if !self.bound_core_element_is_live(*core) {
+                    return Err("an element binding names a vacant or dangling core element");
+                }
+            }
+        }
+        for (line, binds) in &self.bindings.lines {
+            if world.data.lines.get(line.index()).is_none() {
+                return Err("a line binding names a vacant world line");
+            }
+            if binds.branches.len() != 3 {
+                return Err("a line binding does not hold the series branch and two shunts");
+            }
+            if binds.ground.len() != 2 {
+                return Err("a line binding does not hold two grounding resistors");
+            }
+            if !matches!(
+                netlist.element(binds.branches[0]).map(|value| &value.data),
+                Some(ElementData::MutualNetwork(_))
+            ) {
+                return Err("a line's series branch is not a mutual network");
+            }
+            for shunt in &binds.branches[1..] {
+                if !matches!(
+                    netlist.element(*shunt).map(|value| &value.data),
+                    Some(ElementData::CapacitorNetwork { .. })
+                ) {
+                    return Err("a line's shunt branch is not a capacitor network");
+                }
+            }
+            for core in binds.branches.iter().chain(binds.ground.iter()) {
+                if !self.bound_core_element_is_live(*core) {
+                    return Err("a line binding names a vacant or dangling core element");
+                }
+            }
+            let [from, to] = self
+                .line_endpoint_nodes(world, *line)
+                .map_err(|_| "a line endpoint does not resolve")?;
+            if netlist.terminal_node(binds.branches[0], 0) != Some(from)
+                || netlist.terminal_node(binds.branches[0], 1) != Some(to)
+                || netlist.terminal_node(binds.branches[1], 0) != Some(from)
+                || netlist.terminal_node(binds.branches[2], 0) != Some(to)
+            {
+                return Err("a line terminal is not on its endpoint node");
+            }
+        }
+
+        // Grounding branches and the earth node.
+        let mut any_ground = false;
+        for binds in self.bindings.elements.values() {
+            for core in &binds.ground {
+                any_ground = true;
+                if !self.ground_branch_returns_to_earth(*core) {
+                    return Err("an element grounding branch is not a resistor to earth");
+                }
+            }
+        }
+        for binds in self.bindings.lines.values() {
+            for core in &binds.ground {
+                any_ground = true;
+                if !self.ground_branch_returns_to_earth(*core) {
+                    return Err("a line grounding branch is not a resistor to earth");
+                }
+            }
+        }
+        match self.earth {
+            Some(earth) => {
+                if !any_ground {
+                    return Err("the earth node exists without a grounding branch");
+                }
+                if netlist.node(earth).is_none() {
+                    return Err("the earth node is vacant");
+                }
+                if !netlist.is_preferred_reference(earth) {
+                    return Err("the earth node is not the preferred reference");
+                }
+                let preferred = netlist
+                    .iter_nodes()
+                    .filter(|(_, node)| node.is_prefered_reference)
+                    .count();
+                if preferred != 1 {
+                    return Err("a node other than earth is the preferred reference");
+                }
+            }
+            None => {
+                if any_ground {
+                    return Err("a grounding branch exists without the earth node");
+                }
+                if netlist
+                    .iter_nodes()
+                    .any(|(_, node)| node.is_prefered_reference)
+                {
+                    return Err("a preferred reference exists without the earth node");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a bound core element exists and none of its terminals is free or
+    /// sits on a vacant node.
+    fn bound_core_element_is_live(&self, element: Id<CoreElement>) -> bool {
+        let Some(value) = self.circuit.netlist().element(element) else {
+            return false;
+        };
+        value.terminals.iter().all(|terminal| match terminal {
+            Some(node) => self.circuit.netlist().node(*node).is_some(),
+            None => false,
+        })
+    }
+
+    /// Whether a grounding resistor's second terminal sits on the earth node.
+    fn ground_branch_returns_to_earth(&self, element: Id<CoreElement>) -> bool {
+        let Some(value) = self.circuit.netlist().element(element) else {
+            return false;
+        };
+        if !matches!(&value.data, ElementData::Resistor { .. }) {
+            return false;
+        }
+        value.terminals.get(1).copied().flatten() == self.earth
+    }
+
+    /// Core node of one external port, if the element is bound.
+    fn port_node_of(&self, terminal: ElementPortRef) -> Option<Id<CoreNode>> {
+        let binds = self.bindings.elements.get(&terminal.element)?;
+        binds.port_node.get(terminal.port.index() as usize).copied()
+    }
+
+    /// Core node of each line endpoint, in `(from, to)` order.
+    ///
+    /// This is the single place that maps a line's endpoint ports to core
+    /// nodes: `new_line`/`update_line` attach the series branch and the shunt
+    /// networks with it, `outputs` reads the endpoint voltages with it, the
+    /// split paths re-home the line terminals with it, and `check_invariants`
+    /// compares the bound wiring against it.
+    fn line_endpoint_nodes(
+        &self,
+        world: &World,
+        line: Id<Line>,
+    ) -> Result<[Id<CoreNode>; 2], Diagnostics> {
+        let Some(instance) = world.data.lines.get(line.index()) else {
+            return Err(element_diagnostic(
+                IssueCode::InvalidElement,
+                "line is not in the world",
+            ));
+        };
+        let mut nodes = [Id::<CoreNode>::new(0); 2];
+        for (slot, terminal) in [instance.from_port, instance.to_port].iter().enumerate() {
+            let Some(element) = world.data.elements.get(terminal.element.index()) else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidConnection,
+                    "a line endpoint is not in the world",
+                ));
+            };
+            let Some(definition) = world.behavior_pack().element_def.get(element.proto) else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "a line endpoint's element definition is not in the behavior pack",
+                ));
+            };
+            if terminal.port.index() as usize >= definition.ports.len() {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidConnection,
+                    "a line endpoint port is out of range",
+                ));
+            }
+            let Some(node) = self.port_node_of(*terminal) else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidConnection,
+                    "a line endpoint element has no core counterpart",
+                ));
+            };
+            nodes[slot] = node;
+        }
+        Ok(nodes)
+    }
+
+    /// Shared earth node, created on first use and marked as the preferred
+    /// reference.
+    fn earth_node(&mut self) -> Id<CoreNode> {
+        match self.earth {
+            Some(node) => node,
+            None => {
+                let node = self.circuit.add_node();
+                self.circuit.set_preferred_reference(node, true);
+                self.earth = Some(node);
+                node
+            }
+        }
+    }
+
+    /// Removes the earth node once the last grounding branch is gone.
+    fn remove_earth_if_unused(&mut self) {
+        let other_grounds_exist = self
+            .bindings
+            .elements
+            .values()
+            .any(|binds| !binds.ground.is_empty())
+            || self
+                .bindings
+                .lines
+                .values()
+                .any(|binds| !binds.ground.is_empty());
+        if other_grounds_exist {
+            return;
+        }
+        if let Some(earth) = self.earth.take() {
+            if self.circuit.netlist().node(earth).is_some() {
+                self.circuit.set_preferred_reference(earth, false);
+                self.remove_node_if_orphaned(earth);
+            }
+        }
+    }
+
+    /// Evaluates one line instance without touching the circuit.
+    ///
+    /// The characteristics are totals: they are evaluated against the instance
+    /// parameters and the derived length, and never scaled by main.
+    fn plan_line(&self, world: &World, line: Id<Line>) -> Result<LineAssembly, Diagnostics> {
+        let Some(instance) = world.data.lines.get(line.index()) else {
+            return Err(element_diagnostic(
+                IssueCode::InvalidElement,
+                "line is not in the world",
+            ));
+        };
+        let Some(definition) = world.behavior_pack().line_def.get(instance.proto) else {
+            return Err(element_diagnostic(
+                IssueCode::InvalidElement,
+                "line definition is not in the behavior pack",
+            ));
+        };
+        let key = world
+            .behavior_pack()
+            .line_def
+            .key_of(instance.proto)
+            .unwrap_or("?");
+        if definition.params.len() != instance.params.len() {
+            return Err(element_diagnostic(
+                IssueCode::InvalidParameter,
+                format!(
+                    "line `{key}` has {} parameters but the definition declares {}",
+                    instance.params.len(),
+                    definition.params.len()
+                ),
+            ));
+        }
+        let Some(length) = world.line_length_m(line) else {
+            return Err(element_diagnostic(
+                IssueCode::InvalidConnection,
+                format!("line `{key}` has no derivable electrical length"),
+            ));
+        };
+        let characteristics = &definition.characteristics;
+        let mut values = [0.0f64; 4];
+        for (slot, (name, function)) in [
+            ("resistance", &characteristics.resistance),
+            ("l", &characteristics.l),
+            ("shunt_capacitance", &characteristics.shunt_capacitance),
+            (
+                "grounding_resistance",
+                &characteristics.grounding_resistance,
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let value = eval_line_f64(function, &instance.params, length).map_err(|message| {
+                element_diagnostic(
+                    IssueCode::InvalidParameter,
+                    format!("line `{key}` {name}: {message}"),
+                )
+            })?;
+            if !value.is_finite() {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidParameter,
+                    format!("line `{key}` {name} is not finite"),
+                ));
+            }
+            values[slot] = value;
+        }
+        let endpoints = self.line_endpoint_nodes(world, line)?;
+        let [resistance, inductance, shunt_capacitance, grounding_resistance] = values;
+        Ok(LineAssembly {
+            series: ElementData::mutual_network(vec![resistance], inductance, Mat::identity(1)),
+            shunt_capacitance: shunt_capacitance / 2.0,
+            grounding_resistance,
+            endpoints,
+        })
+    }
+
+    /// Installs an already evaluated line instance into the circuit.
+    ///
+    /// Only infallible node and element creation happens here: the series
+    /// branch on the two endpoint nodes, one shunt capacitor network per
+    /// endpoint on a private reference node, and one grounding resistor from
+    /// each reference node to the shared earth node.
+    fn install_line(&mut self, line: Id<Line>, assembly: LineAssembly) {
+        let mut branches: Vec<Id<CoreElement>> = Vec::with_capacity(3);
+        let mut ground: Vec<Id<CoreElement>> = Vec::with_capacity(2);
+        let mut shunts: Vec<Id<CoreElement>> = Vec::with_capacity(2);
+        for endpoint in 0..2 {
+            let reference = self.circuit.add_node();
+            let shunt = self
+                .circuit
+                .add_element(ElementData::capacitor_network(Mat::filled(
+                    1,
+                    1,
+                    assembly.shunt_capacitance,
+                )));
+            self.circuit.connect(shunt, 0, assembly.endpoints[endpoint]);
+            self.circuit.connect(shunt, 1, reference);
+            shunts.push(shunt);
+            let earth = self.earth_node();
+            let resistor = self
+                .circuit
+                .add_element(ElementData::resistor(assembly.grounding_resistance));
+            self.circuit.connect(resistor, 0, reference);
+            self.circuit.connect(resistor, 1, earth);
+            ground.push(resistor);
+        }
+        let series = self.circuit.add_element(assembly.series);
+        self.circuit.connect(series, 0, assembly.endpoints[0]);
+        self.circuit.connect(series, 1, assembly.endpoints[1]);
+        branches.push(series);
+        branches.extend(shunts);
+        self.bindings
+            .lines
+            .insert(line, LineBinds { branches, ground });
+    }
+
+    /// Reconnects the endpoint terminals of every bound line to the endpoint
+    /// nodes the bindings now resolve to.
+    ///
+    /// The zero-impedance merge path already migrates all netlist terminals;
+    /// the split paths ([`WorldCircuit::detach_terminal`] and
+    /// [`WorldCircuit::delete_element`]) create fresh nodes for the split-off
+    /// port groups, so the line terminals that used to sit on the old node must
+    /// follow their endpoint. Series and shunt input terminals are the only
+    /// line-owned terminals on an endpoint node; the shunt reference terminals
+    /// and the grounding resistors stay on the private reference nodes.
+    fn sync_line_terminals(&mut self, world: &World) {
+        let mut moves: Vec<(Id<CoreElement>, u32, Id<CoreNode>)> = Vec::new();
+        for (line, binds) in &self.bindings.lines {
+            if binds.branches.len() < 3 {
+                continue;
+            }
+            let Ok([from, to]) = self.line_endpoint_nodes(world, *line) else {
+                continue;
+            };
+            moves.push((binds.branches[0], 0, from));
+            moves.push((binds.branches[0], 1, to));
+            moves.push((binds.branches[1], 0, from));
+            moves.push((binds.branches[2], 0, to));
+        }
+        for (core, terminal, target) in moves {
+            match self.circuit.netlist().terminal_node(core, terminal) {
+                Some(current) if current == target => {}
+                Some(current) => {
+                    self.circuit.disconnect(core, terminal, current);
+                    self.circuit.connect(core, terminal, target);
+                }
+                None => self.circuit.connect(core, terminal, target),
+            }
+        }
     }
 
     /// Installs an already evaluated element instance into the circuit.
@@ -1385,6 +2057,18 @@ struct ElementAssembly {
     grounds: Vec<(f64, InternalNet)>,
 }
 
+/// Evaluated line instance, before any core edit.
+struct LineAssembly {
+    /// Series resistance–mutual network, one port.
+    series: ElementData,
+    /// Shunt capacitance of each endpoint (half the total).
+    shunt_capacitance: f64,
+    /// Grounding resistance of each endpoint's reference node.
+    grounding_resistance: f64,
+    /// Core node of each endpoint, in `(from, to)` order.
+    endpoints: [Id<CoreNode>; 2],
+}
+
 /// Terminal structure of every bound element, keyed by its world handle.
 type ElementTerminalPlans = Vec<(Id<Element>, Vec<CoreTerminalPlan>)>;
 
@@ -1450,6 +2134,22 @@ impl EvalScope for ElementScope<'_> {
 
 fn element_diagnostic(code: IssueCode, message: impl Into<String>) -> Diagnostics {
     vec![Diagnostic::new(code, message)]
+}
+
+/// Maps a rebuild failure onto the load path's core-restore error.
+fn build_error_to_restore<E>(error: CircuitBuildError) -> CircuitLoadError<E> {
+    match error {
+        CircuitBuildError::Config(error) => CircuitLoadError::Config(error),
+        CircuitBuildError::Content(issues) => {
+            CircuitLoadError::Core(RestoreError::InvalidNetlist(issues))
+        }
+        CircuitBuildError::Compile(CompileError::InvalidNetlist(issues)) => {
+            CircuitLoadError::Core(RestoreError::InvalidNetlist(issues))
+        }
+        CircuitBuildError::Compile(CompileError::InvalidInitialPlan(error)) => {
+            CircuitLoadError::Core(RestoreError::InvalidInitialPlan(error))
+        }
+    }
 }
 
 /// Element-private node of one external port group.
@@ -1996,26 +2696,265 @@ fn eval_element_matrix(function: &Function, params: &[ExprValue]) -> Result<Mat,
     }
 }
 
+/// Expression scope over one line instance's parameter values and its length.
+struct LineScope<'a> {
+    args: &'a [FormalArg],
+    params: &'a [ExprValue],
+    length: f64,
+}
+
+impl EvalScope for LineScope<'_> {
+    fn param(&self, index: u32) -> Option<ExprValue> {
+        let arg = self.args.get(index as usize)?;
+        match arg.source {
+            ParamSource::Param(index) => self.params.get(index as usize).cloned(),
+            ParamSource::LineLength => Some(ExprValue::F64(self.length)),
+            ParamSource::Output(_) => None,
+        }
+    }
+}
+
+fn line_scope<'a>(
+    function: &'a Function,
+    params: &'a [ExprValue],
+    length: f64,
+) -> Result<LineScope<'a>, String> {
+    for (index, arg) in function.typ().formal_args.iter().enumerate() {
+        match arg.source {
+            ParamSource::Param(param) => {
+                if param as usize >= params.len() {
+                    return Err(format!(
+                        "formal argument {index} reads parameter {param}, but the instance has {}",
+                        params.len()
+                    ));
+                }
+            }
+            ParamSource::LineLength => {}
+            ParamSource::Output(output) => {
+                return Err(format!(
+                    "formal argument {index} reads output {output}, which a line cannot provide"
+                ));
+            }
+        }
+    }
+    Ok(LineScope {
+        args: &function.typ().formal_args,
+        params,
+        length,
+    })
+}
+
+fn eval_line_f64(function: &Function, params: &[ExprValue], length: f64) -> Result<f64, String> {
+    let scope = line_scope(function, params, length)?;
+    function
+        .eval_f64(&scope)
+        .map_err(|error| format!("the expression cannot be evaluated: {error}"))
+}
+
+/// Local group-current carrier index of each terminal of a core element.
+///
+/// Mirrors the core declaration: two-terminal elements and networks have one
+/// terminal per group except the last, which is the return; a mutual network or
+/// an interface device has one group per adjacent terminal pair. `None` for a
+/// return terminal or for an element whose grouping main cannot know.
+fn carrier_slots(data: &ElementData, terminal_count: usize) -> Option<Vec<Option<u32>>> {
+    let mut slots = vec![None; terminal_count];
+    match data {
+        ElementData::Resistor { .. }
+        | ElementData::Capacitor { .. }
+        | ElementData::Source { .. } => {
+            if terminal_count != 2 {
+                return None;
+            }
+            slots[0] = Some(0);
+        }
+        ElementData::ResistorNetwork { .. } | ElementData::CapacitorNetwork { .. } => {
+            if terminal_count < 2 {
+                return None;
+            }
+            for (terminal, slot) in slots.iter_mut().enumerate().take(terminal_count - 1) {
+                *slot = Some(terminal as u32);
+            }
+        }
+        ElementData::MutualNetwork(_)
+        | ElementData::Generator(_)
+        | ElementData::Vsc(_)
+        | ElementData::Lcc(_) => {
+            if terminal_count % 2 != 0 {
+                return None;
+            }
+            for group in 0..terminal_count / 2 {
+                slots[2 * group] = Some(group as u32);
+            }
+        }
+        ElementData::Dynamic(_) => return None,
+    }
+    Some(slots)
+}
+
+/// Voltage of one core node: `(dc, ac_re, ac_im)`.
+fn node_voltage(layout: &Layout, state: &State, node: Id<CoreNode>) -> (f64, f64, f64) {
+    let Some(value) = layout
+        .nodes
+        .get(node.index() as usize)
+        .and_then(Option::as_ref)
+    else {
+        return (0.0, 0.0, 0.0);
+    };
+    let dc = value.voltage[Channel::Dc.index()]
+        .and_then(|index| state.x_dc.get(index as usize))
+        .copied()
+        .unwrap_or(0.0);
+    let ac = value.voltage[Channel::Ac.index()]
+        .and_then(|index| state.x_ac.get(index as usize))
+        .copied()
+        .unwrap_or_default();
+    (dc, ac.re, ac.im)
+}
+
+/// Terminal current of one core element: `(dc, ac_re, ac_im)` per terminal.
+///
+/// A carrier terminal reads its group-current slot; a return terminal is the
+/// negated sum of its group's carriers. An element whose block is skipped on a
+/// channel has no slots there, so that channel's current is zero.
+fn terminal_currents(
+    layout: &Layout,
+    state: &State,
+    element: Id<CoreElement>,
+    data: &ElementData,
+    terminal_count: usize,
+) -> Vec<(f64, f64, f64)> {
+    let mut currents = vec![(0.0, 0.0, 0.0); terminal_count];
+    let Some(slots) = carrier_slots(data, terminal_count) else {
+        return currents;
+    };
+    let layout_value = layout
+        .elements
+        .get(element.index() as usize)
+        .and_then(Option::as_ref);
+    let dc_range = layout_value.and_then(|value| value.group_current[Channel::Dc.index()].clone());
+    let ac_range = layout_value.and_then(|value| value.group_current[Channel::Ac.index()].clone());
+    for (terminal, slot) in slots.iter().enumerate() {
+        let Some(local) = slot else {
+            continue;
+        };
+        let dc = dc_range
+            .as_ref()
+            .and_then(|range| state.x_dc.get((range.start + local) as usize))
+            .copied()
+            .unwrap_or(0.0);
+        let ac = ac_range
+            .as_ref()
+            .and_then(|range| state.x_ac.get((range.start + local) as usize))
+            .copied()
+            .unwrap_or_default();
+        currents[terminal] = (dc, ac.re, ac.im);
+    }
+    let negate = |value: (f64, f64, f64)| (-value.0, -value.1, -value.2);
+    // Return terminals: the negated sum of their group's carriers.
+    match data {
+        ElementData::Resistor { .. }
+        | ElementData::Capacitor { .. }
+        | ElementData::Source { .. } => {
+            currents[1] = negate(currents[0]);
+        }
+        ElementData::ResistorNetwork { .. } | ElementData::CapacitorNetwork { .. } => {
+            if let Some(last) = currents.len().checked_sub(1) {
+                let mut sum = (0.0, 0.0, 0.0);
+                for value in &currents[..last] {
+                    sum.0 += value.0;
+                    sum.1 += value.1;
+                    sum.2 += value.2;
+                }
+                currents[last] = negate(sum);
+            }
+        }
+        _ => {
+            for group in 0..terminal_count / 2 {
+                let carrier = 2 * group;
+                if carrier + 1 < terminal_count {
+                    currents[carrier + 1] = negate(currents[carrier]);
+                }
+            }
+        }
+    }
+    currents
+}
+
+/// Current of one terminal of one core element.
+fn terminal_current_at(
+    layout: &Layout,
+    state: &State,
+    netlist: &Netlist,
+    element: Id<CoreElement>,
+    terminal: u32,
+) -> (f64, f64, f64) {
+    let Some(value) = netlist.element(element) else {
+        return (0.0, 0.0, 0.0);
+    };
+    let terminal_count = value.terminals.len();
+    terminal_currents(layout, state, element, &value.data, terminal_count)
+        .get(terminal as usize)
+        .copied()
+        .unwrap_or((0.0, 0.0, 0.0))
+}
+
+/// Reserves one output slot and returns its reusable value buffer.
+///
+/// Slots and their capacity are kept across calls, so a steady-state frame does
+/// not allocate.
+fn output_slot<'a>(
+    out: &'a mut Vec<OutputColumn>,
+    index: usize,
+    target: OutputTarget,
+) -> &'a mut Vec<f64> {
+    if index == out.len() {
+        out.push(OutputColumn {
+            target,
+            values: Vec::new(),
+        });
+    } else {
+        out[index].target = target;
+    }
+    &mut out[index].values
+}
+
+/// Declaration-order number of an [`IssueCode`], as the wire protocol expects.
+fn issue_code_number(code: IssueCode) -> u16 {
+    match code {
+        IssueCode::InvalidParameter => 1,
+        IssueCode::InvalidElement => 2,
+        IssueCode::InvalidConnection => 3,
+        IssueCode::InvalidTopology => 4,
+        IssueCode::InvalidInitialValue => 5,
+        IssueCode::UndeclaredChannel => 6,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use ccineud_common::content::{BuiltinContent, ContentSource};
     use ccineud_common::expression::{Function, FunctionType, Inst, Type, Value};
-    use ccineud_common::math::{SchematicPlacement, Transform};
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec2, Vec3};
+    use ccineud_common::proto::s2c::{FrameTarget, Severity};
+    use ccineud_common::proto::{DocumentIds, ObjId};
     use ccineud_common::registry::element::{
         ElementDef, ElementPort, ElementPrimitive, InternalNet, PortDef,
     };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryBuilder, SCHEMA_VERSION};
-    use ccineud_common::world::{ElementPortRef, World};
+    use ccineud_common::world::{Element, ElementPortRef, Line, World};
     use ccineud_core::config::Config;
+    use ccineud_core::diag::{Diagnostic, IssueCode};
+    use ccineud_core::model::ElementData;
     use ccineud_core::scheme::Scheme;
     use ccineud_core::world::Circuit;
     use ccineud_util::id::Id;
 
-    use super::{CircuitBindings, StepControl, WorldCircuit};
+    use super::{CircuitBindings, OutputTarget, StepControl, WorldCircuit};
 
     /// Module-private construction: the whole point is the incremental assembly,
     /// not `WorldCircuit::new` (which belongs to the next stage).
@@ -2309,6 +3248,279 @@ mod tests {
         assert_eq!(circuit.earth, None);
         assert!(circuit.circuit.netlist().node(earth).is_none());
         circuit.commit().expect("the empty circuit compiles");
+    }
+
+    /// Two buses joined by a builtin overhead line, placed ten metres apart.
+    fn line_world() -> (World, Id<Element>, Id<Element>, Id<Line>) {
+        let mut world = builtin_world();
+        let from = element(&mut world, "element.bus");
+        let to = element(&mut world, "element.bus");
+        world
+            .move_element(from, Transform::at(Vec3::new(0.0, 0.0, 0.0)))
+            .expect("from placement");
+        world
+            .move_element(to, Transform::at(Vec3::new(12.0, 0.0, 0.0)))
+            .expect("to placement");
+        let n1 = world.add_net();
+        let n2 = world.add_net();
+        world.attach_terminal(port(from, 0), n1).expect("from tap");
+        world.attach_terminal(port(to, 0), n2).expect("to tap");
+        let proto = world
+            .behavior_pack()
+            .line_def
+            .find("line.overhead")
+            .expect("`line.overhead` is in the builtin pack");
+        let line = world
+            .add_line(
+                proto,
+                port(from, 0),
+                port(to, 0),
+                Vec::new(),
+                Vec::new(),
+                vec![Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0)],
+            )
+            .expect("line placement");
+        (world, from, to, line)
+    }
+
+    fn zero_step() -> StepControl {
+        StepControl {
+            max_dt_attempts: 0,
+            transient_window_s: 0.0,
+        }
+    }
+
+    fn series_inductance(circuit: &WorldCircuit, line: Id<Line>) -> f64 {
+        let core = circuit.bindings.lines[&line].branches[0];
+        match &circuit
+            .circuit
+            .netlist()
+            .element(core)
+            .expect("series branch")
+            .data
+        {
+            ElementData::MutualNetwork(network) => network.l0(),
+            other => panic!("the series branch is not a mutual network: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_builtin_line_assembles_reports_and_round_trips() {
+        let (world, from, to, line) = line_world();
+        let mut circuit =
+            WorldCircuit::new(&world, Config::default(), zero_step()).expect("line world compiles");
+        assert!(!circuit.circuit.state().edits_pending);
+
+        // `line.overhead` declares zero shunt capacitance and zero grounding
+        // resistance; both are legal values and must assemble, not be skipped.
+        assert!(circuit.earth.is_some(), "the line grounds its shunt nodes");
+        let binds = &circuit.bindings.lines[&line];
+        assert_eq!(binds.branches.len(), 3);
+        assert_eq!(binds.ground.len(), 2);
+        assert_eq!(circuit.bindings.elements.len(), 2);
+        assert_eq!(circuit.bindings.nets.len(), 2);
+        assert!(series_inductance(&circuit, line) > 0.0);
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
+
+        let mut out = Vec::new();
+        circuit.outputs(&world, &mut out).expect("outputs");
+        assert_eq!(out.len(), 3, "two elements and one line");
+        assert_eq!(out[0].target, OutputTarget::Element(from));
+        assert_eq!(out[1].target, OutputTarget::Element(to));
+        assert_eq!(out[2].target, OutputTarget::Line(line));
+        for column in &out {
+            let expected = match column.target {
+                OutputTarget::Line(_) => 12,
+                OutputTarget::Element(_) => 12,
+                OutputTarget::Net(_) => 0,
+            };
+            assert_eq!(column.values.len(), expected);
+            assert!(column.values.iter().all(|value| value.is_finite()));
+        }
+
+        assert!(circuit.diagnostics().is_empty());
+        let info = circuit.state_info();
+        assert_eq!(info.omega, Config::default().initial_omega);
+        assert!(!info.edits_pending);
+
+        // Advance once so the save carries a non-trivial run state.
+        circuit.advance(0.001).expect("one step converges");
+
+        // Save and load must reproduce the run state and the bindings.
+        let mut bytes = Vec::new();
+        circuit.save(&mut bytes).expect("save");
+        let mut source = &bytes[..];
+        let restored = WorldCircuit::load(&world, &mut source, zero_step()).expect("load");
+        assert_eq!(restored.check_invariants(&world), Ok(()));
+        assert_eq!(restored.bindings, circuit.bindings);
+        assert_eq!(
+            restored.circuit.state_ref().x_dc,
+            circuit.circuit.state_ref().x_dc
+        );
+        assert_eq!(
+            restored.circuit.state_ref().x_ac,
+            circuit.circuit.state_ref().x_ac
+        );
+
+        // Diagnostic translation: a core branch is attributed to its line, a
+        // core node to the net bound to it.
+        let series = circuit.bindings.lines[&line].branches[0];
+        let net = *circuit.bindings.nets.keys().next().expect("a bound net");
+        let diagnostics = vec![
+            Diagnostic::new(IssueCode::InvalidTopology, "boom").with_element(series),
+            Diagnostic::new(IssueCode::InvalidParameter, "net")
+                .with_node(circuit.bindings.nets[&net]),
+        ];
+        let mut ids = DocumentIds::new();
+        ids.lines.bind(line, ObjId::new(1));
+        ids.nets.bind(net, ObjId::new(2));
+        let mut wire = Vec::new();
+        circuit.diagnostics_to_wire(&diagnostics, &ids, 3.5, &mut wire);
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0].severity, Severity::Critical);
+        assert_eq!(wire[0].code, 4);
+        assert_eq!(wire[0].time, 3.5);
+        assert_eq!(wire[0].target, Some(FrameTarget::Line(ObjId::new(1))));
+        assert_eq!(wire[1].code, 1);
+        assert_eq!(wire[1].target, Some(FrameTarget::Net(ObjId::new(2))));
+    }
+
+    #[test]
+    fn a_zero_length_line_assembles() {
+        // Both buses sit at the origin, so the derived characteristics are
+        // `r = 0` and `l = 0`; the core treats the series branch as an ideal
+        // contact but must still compile it.
+        let mut world = builtin_world();
+        let from = element(&mut world, "element.bus");
+        let to = element(&mut world, "element.bus");
+        let a = world.add_net();
+        let b = world.add_net();
+        world.attach_terminal(port(from, 0), a).expect("tap a");
+        world.attach_terminal(port(to, 0), b).expect("tap b");
+        let proto = world
+            .behavior_pack()
+            .line_def
+            .find("line.overhead")
+            .expect("builtin line");
+        let line = world
+            .add_line(
+                proto,
+                port(from, 0),
+                port(to, 0),
+                Vec::new(),
+                Vec::new(),
+                vec![Vec2::ZERO, Vec2::ZERO],
+            )
+            .expect("line placement");
+        assert_eq!(world.line_length_m(line), Some(0.0));
+
+        let mut circuit =
+            WorldCircuit::new(&world, Config::default(), zero_step()).expect("zero line compiles");
+        assert_eq!(series_inductance(&circuit, line), 0.0);
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
+        let mut out = Vec::new();
+        circuit.outputs(&world, &mut out).expect("outputs");
+        assert!(out
+            .iter()
+            .flat_map(|column| &column.values)
+            .all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn moving_an_endpoint_rebuilds_the_line() {
+        let (mut world, _from, to, line) = line_world();
+        let mut circuit =
+            WorldCircuit::new(&world, Config::default(), zero_step()).expect("line world compiles");
+        let before = series_inductance(&circuit, line);
+
+        world
+            .move_element(to, Transform::at(Vec3::new(30.0, 0.0, 0.0)))
+            .expect("endpoint moves");
+        circuit.move_element(&world, to).expect("line rebuild");
+        circuit.commit().expect("the rebuilt circuit compiles");
+
+        // The series branch is re-evaluated: the longer route carries more
+        // inductance. Handles may be recycled by the slab, so they are not
+        // compared.
+        assert!(series_inductance(&circuit, line) > before);
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
+        let mut out = Vec::new();
+        circuit.outputs(&world, &mut out).expect("outputs");
+        assert_eq!(out.len(), 3);
+        assert!(out
+            .iter()
+            .flat_map(|column| &column.values)
+            .all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn a_split_keeps_line_terminals_on_their_endpoint() {
+        let mut world = builtin_world();
+        let from = element(&mut world, "element.bus");
+        let to = element(&mut world, "element.bus");
+        world
+            .move_element(to, Transform::at(Vec3::new(9.0, 0.0, 0.0)))
+            .expect("to placement");
+        let a = world.add_net();
+        let b = world.add_net();
+        let c = world.add_net();
+        world.attach_terminal(port(from, 0), a).expect("tap a");
+        world.attach_terminal(port(from, 1), b).expect("tap b");
+        world.attach_terminal(port(to, 0), c).expect("tap c");
+        let proto = world
+            .behavior_pack()
+            .line_def
+            .find("line.overhead")
+            .expect("builtin line");
+        let line = world
+            .add_line(
+                proto,
+                port(from, 0),
+                port(to, 0),
+                Vec::new(),
+                Vec::new(),
+                vec![Vec2::new(0.0, 0.0), Vec2::new(9.0, 0.0)],
+            )
+            .expect("line placement");
+
+        let mut circuit =
+            WorldCircuit::new(&world, Config::default(), zero_step()).expect("line world compiles");
+        let node = circuit.bindings.nets[&b];
+        assert_eq!(circuit.bindings.nets[&a], node);
+
+        // Detaching the smaller net leaves the bus port group on the larger
+        // one, so the group takes a fresh core node; the line terminal must
+        // follow it.
+        world.detach_terminal(port(from, 0)).expect("world detach");
+        circuit
+            .detach_terminal(&world, port(from, 0))
+            .expect("core split");
+        circuit.commit().expect("the split circuit compiles");
+        assert_ne!(circuit.bindings.nets[&a], circuit.bindings.nets[&b]);
+        let endpoint = circuit.bindings.elements[&from].port_node[0];
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(circuit.bindings.lines[&line].branches[0], 0),
+            Some(endpoint)
+        );
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
+    }
+
+    #[test]
+    fn deleting_a_line_drops_its_branches_and_earth() {
+        let (mut world, _from, _to, line) = line_world();
+        let mut circuit =
+            WorldCircuit::new(&world, Config::default(), zero_step()).expect("line world compiles");
+        let earth = circuit.earth.expect("the line creates earth");
+        world.remove_line(line).expect("world line removal");
+        circuit.delete_line(&world, line).expect("line removal");
+        assert!(circuit.bindings.lines.is_empty());
+        assert_eq!(circuit.earth, None);
+        assert!(circuit.circuit.netlist().node(earth).is_none());
+        circuit.commit().expect("the reduced circuit compiles");
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
     }
 
     fn constant(value: f64) -> Function {
