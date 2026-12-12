@@ -1,5 +1,13 @@
 [workspace]
-members = ["modules/core", "modules/util", "modules/common", "modules/main"]
+members = [
+    "modules/core",
+    "modules/util",
+    "modules/common",
+    "modules/main",
+    "modules/ui",
+    "modules/ui-macros",
+    "modules/client",
+]
 resolver = "2"
 
 [workspace.package]

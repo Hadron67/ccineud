@@ -1338,3 +1338,43 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
 - **验证**：`cargo test -p ccineud-main` 全绿（lib 48 + smoke 11 + edit 14 + terrain 9 + simulation
   11 = 93）；`cargo clippy -p ccineud-main --all-targets` 无 error（仅既有风格 warning）；
   改动文件通过 `rustfmt --check`（`modules/common` 既有未格式化内容未动）。
+
+## 阶段 18：ccineud-client、ccineud-ui 与 ccineud-ui-macros 代码框架
+
+- **范围**：按 `doc/ccineud-client-framework.md` 建立三个 crate 的框架，并把
+  `Cargo.toml` 的 `members` 扩展为 core/util/common/main/client/ui/ui-macros。所有函数与方法体
+  保持 `todo!()`；只固定模块边界、类型、trait、字段与依赖方向。
+- **util**：新增 `ccineud_util::input`，定义 `InputEvent`（PointerMoved/PointerButton/PointerLeft/
+  Wheel/Key/Text）、`Modifiers`、`PointerButton`、`Key`；不改动既有 `math` 类型。
+- **client**：按文档拆出 `host`（`ClientHost`/`ClientEvent`/`CursorIcon`）、`gfx`
+  （`Vec4`/`Mat4`/`RenderApi`/`screen_transform`/`Viewport`/`Vertex`/`TextRun`/`HostPainter`）、
+  `input`、`session`、`document`、`workspace`、`resources`、`view`（含 map/schematic/hit）与
+  `shell`。`Client` 只持有成员并暴露 `new`/`set_limits`/`set_resource_pack`/`main_loop`；
+  `Shell` 的 `AppUi` 是具体类型树，`ShellState` 与控件树并列，供 handler 直接修改。
+- **ui**：只依赖 `ccineud-util`；`paint`/`input`/`widget`/`controls`/`container`/`seq` 六个模块。
+  `Label`/`Button`/`TextInput`/`Checkbox`/`Select`/`RadioGroup`/`Slider` 全部实现基础 trait 与
+  任意 `C` 的事件 trait；`Row`/`Columns`/`Dialog`/`Region`/`Stack` 承载静态组合；`Vec`/`Box`/
+  `Option`/tuple 的 impl 由 crate 内宏生成。
+- **ui-macros**：`#[derive(Widget)]` 解析 struct/enum 的 `#[ui(...)]`，按 `#[ui(ctx = T)]` 生成
+  `Measure`/`Layout`/`Render`/`HitTest`/`Focus` 与 `Click<T>`/`Input<T>` 的 impl。字段标记为
+  widget 时会生成对应的 where 约束，字段类型不满足能力集时在编译期报错。生成代码只引用
+  `::ccineud_ui::...`（矩形/向量经 `ccineud_ui::__private` 重导出），宏 crate 自身不依赖任何
+  ccineud crate。
+- **明确偏差（受编译器限制）**：derive helper 属性只能是单段路径，文档中的
+  `#[ui::widget]`/`#[ui::on_click(...)]` 无法被 Rust 解析，统一改为单段 helper 内的
+  `#[ui(widget)]`/`#[ui(on_click = Self::handler)]` 等；字段上的 `#[ui(layout)]` 语义保留。
+  `LayoutCtx<'a>` 的生命周期没有字段使用、会触发 `E0425/E0392`，框架中去掉该生命周期，改为
+  `LayoutCtx`。
+- **依赖方向核验**：`cargo tree -p ccineud-ui` 只有 `ccineud-util`；`ccineud-ui-macros` 只有
+  `proc-macro2`/`quote`/`syn`（及其传递依赖）；`ccineud-client` 无 `ccineud-core`，`content`
+  feature 未启用。
+- **卫生检查**：`modules/client`、`modules/ui`、`modules/ui-macros` 无 `unsafe`/`Rc`/`Arc`/
+  `Cell`/`RefCell`；`modules/client` 无 `set_camera` 等相机词汇，`ViewCamera` 只作为 view 的
+  导航状态；顶点/文本锚点使用 `Vec4<f32>`。
+- **验证**：`cargo check --workspace` 通过；`cargo test --workspace` 全绿（400 passed，0 failed，
+  既有测试不受影响）；`cargo clippy -p ccineud-client -p ccineud-ui -p ccineud-ui-macros
+  --all-targets` 无 error，只有框架期未使用字段/参数与 `Default` 建议等 warning；新文件通过
+  `rustfmt`。
+- **遗留**：所有函数体仍为 `todo!()`，derive 目前只生成 trait 面与字段约束，尚未生成
+  `clear_focus`/命中顺序/父级 handler 的真实分派；控件集是首版最小集；文档要求的
+  `modules/client/tests/widget_ui` 展开测试待在实现 derive 分派后补上。

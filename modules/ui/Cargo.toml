@@ -1,0 +1,10 @@
+[package]
+name = "ccineud-ui"
+description = "Platform-independent widget tree for the ccineud client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ccineud-util = { path = "../util" }

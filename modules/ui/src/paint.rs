@@ -1,0 +1,55 @@
+//! Drawing and text metrics of the widget tree.
+//!
+//! Both traits are implemented by the host. [`Painter`] exposes rectangle,
+//! line and left-aligned text primitives; [`TextMetrics`] is the host's font
+//! measurement, used by widgets to centre or right-align text without knowing
+//! the renderer's text vocabulary.
+
+use ccineud_util::math::{Rect, Rgba, Vec2};
+
+/// Size of a widget in logical pixels.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Size {
+    /// Width.
+    pub w: f32,
+    /// Height.
+    pub h: f32,
+}
+
+/// Colours and font size of the widget chrome.
+///
+/// The map and single-line views keep their own palettes; this theme only
+/// covers the controls.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Theme {
+    /// Default text colour.
+    pub text: Rgba,
+    /// Panel background.
+    pub panel: Rgba,
+    /// Accent colour of the selected or focused control.
+    pub accent: Rgba,
+    /// Font size in logical pixels.
+    pub font_size: f32,
+}
+
+/// Immediate-mode drawing primitives of the widget tree.
+///
+/// The painter does not clip: a widget that draws outside its rectangle is
+/// still drawn. Layout is expected to keep children inside their parent.
+pub trait Painter {
+    /// Fills `rect` with `color`.
+    fn rect(&mut self, rect: Rect, color: Rgba);
+
+    /// Draws one line from `from` to `to` with the given width in logical
+    /// pixels.
+    fn line(&mut self, from: Vec2<f32>, to: Vec2<f32>, width: f32, color: Rgba);
+
+    /// Draws left-aligned `text` with its baseline anchored at `pos`.
+    fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba);
+}
+
+/// Host-side font measurement.
+pub trait TextMetrics {
+    /// Size of `text` at `size` logical pixels.
+    fn measure(&self, text: &str, size: f32) -> Size;
+}

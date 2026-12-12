@@ -5,37 +5,42 @@
 关键目录与文件：
 - `modules/`：工作区内全部 crate 的父目录，子目录名为 crate 名去掉 `ccineud-` 前缀（`ccineud-core` 位于 `modules/core/`）
 - `modules/core/`：仿真计算的核心实现的crate。必须支持编译成wasm
-- `modules/util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`。只依赖标准库，平台无关，可编译成wasm
-- `modules/main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有已加载的行为包列表、权威 `Workspace<ServerDocumentPart>`（打开的文档）与会话表。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的行为包、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocumentPart`（`modules/main/src/document.rs`，含编译后的 `Circuit`、bindings、main 私有的暂停步进剩余时间/诊断/帧暂存与会话级 `DocumentIds`），render 侧是会话级 `DocumentIds`。文档的核心 `Config` 由 `WorldCircuit` 持有，不再随文档保存一份 `Settings`；`Settings` 是 `Game` 级设置，`config` 只作为新建文档的初始值，`transient_window_s` 是投切后电路自动开启的隐式欧拉窗口长度，`max_dt_attempts` 是每次自适应推进允许的不收敛重试次数。工作区可以为空（起始页），可以同时打开多个文档
-- `modules/render/`：渲染和用户交互部分的crate，对于web端运行于主线程
-- `modules/common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，行为包（元件与线路定义、标签、地块类型与状态、地形预设）与客户端资源包（本地化、元素名称/描述、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版行为包：构造元件/线路定义、地块与有限地形预设。只依赖标准库，平台无关、确定性；行为包由 Cargo feature `content` 门控，只有 main 启用，资源包不由 main 构造。
-- `modules/lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
+- `modules/util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`，以及共享的 `math`（`Scalar`/`Vec2`/`Rect`/`Rgba`）与 `input`（`InputEvent`/`Modifiers`/`PointerButton`/`Key`）词汇。只依赖标准库，平台无关，可编译成wasm
+- `modules/main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有已加载的行为包列表、权威 `Workspace<ServerDocumentPart>`（打开的文档）与会话表。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的行为包、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocumentPart`（`modules/main/src/document.rs`，含编译后的 `Circuit`、bindings、main 私有的暂停步进剩余时间/诊断/帧暂存与会话级 `DocumentIds`），client 侧是会话级 `DocumentIds`。文档的核心 `Config` 由 `WorldCircuit` 持有，不再随文档保存一份 `Settings`；`Settings` 是 `Game` 级设置，`config` 只作为新建文档的初始值，`transient_window_s` 是投切后电路自动开启的隐式欧拉窗口长度，`max_dt_attempts` 是每次自适应推进允许的不收敛重试次数。工作区可以为空（起始页），可以同时打开多个文档
+- `modules/client/`：平台无关客户端的代码框架，对于 web 端运行于主线程；组合根是 `Client`，`Client::main_loop` 是一次显示帧，负责协议收发、世界镜像、视图输入与控件 UI。平台能力由 `ClientHost`（含 `RenderApi`）提供
+- `modules/ui/`：独立的静态控件树 crate，只依赖 `ccineud-util`；提供 `Painter`/`TextMetrics` 宿主缝、控件、容器与 `Widget` trait
+- `modules/ui-macros/`：`#[derive(Widget)]` proc-macro crate，只在编译期生成 `ccineud-ui` trait impl 与事件分派，不进入运行时依赖图
+- `modules/common/`：`ccineud-main` 与 `ccineud-client` 之间的消息定义与编解码，行为包（元件与线路定义、标签、地块类型与状态、地形预设）与客户端资源包（本地化、元素名称/描述、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版行为包：构造元件/线路定义、地块与有限地形预设。只依赖标准库，平台无关、确定性；行为包由 Cargo feature `content` 门控，只有 main 启用，资源包不由 main 构造。
+- `modules/lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-client`使用
 - `modules/testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`。在 testkit 加入仓库前，harness 与用例骨架暂时落在 `modules/main/tests/`，迁移时用例不变
 - `web/`：web端主目录，包括html，js，css，静态资源
 - `doc/`：文档
 - `dist/`：构建输出目录
 - `build.js`：构建脚本，支持运行本地服务器。
 
-当前工作区只包含 `modules/core`、`modules/util`、`modules/common` 与 `modules/main`；`modules/render`、`modules/lib`、`modules/testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试已落在 `modules/main/tests/`（架构与用例见 `doc/integration-test.md`），用例已实现并全部通过（`cargo test -p ccineud-main`）；`ccineud-testkit` 加入后再把 harness 迁过去。
+当前工作区包含 `modules/core`、`modules/util`、`modules/common`、`modules/main` 与客户端框架 `modules/client`、`modules/ui`、`modules/ui-macros`；`modules/lib`、`modules/testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。客户端框架的函数体仍为 `todo!()`，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试已落在 `modules/main/tests/`（架构与用例见 `doc/integration-test.md`），用例已实现并全部通过（`cargo test -p ccineud-main`）；`ccineud-testkit` 加入后再把 harness 迁过去。
 
 ## 代码总架构
-游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：
+游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-client`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：
 ```mermaid
 flowchart
     util[ccineud-util] --> core[ccineud-core]
     util --> main[ccineud-main]
-    util --> render[ccineud-render]
+    util --> client[ccineud-client]
+    util --> ui[ccineud-ui]
+    ui --> client
+    macros[ccineud-ui-macros] -.->|编译期| client
     core --> main
-    lib[ccineud-lib] --> render
+    lib[ccineud-lib] --> client
     lib --> main
     common[ccineud-common] --> main
-    common --> render
+    common --> client
     common --> util
-    main <-.->|通信| render
+    main <-.->|通信| client
 ```
 除了`ccineud-lib`以外的crate要做到平台无关。
 
-`Workspace`（打开的文档与每个文档的 `World`）定义在 `ccineud-common`，main 与 render 各持有一份。一次 `WorkspaceCommand::DocumentRequest` 携带一组 `WorldUpdateRequest`，按顺序应用；第一条失败即停止，已应用的前缀保留并广播，不是事务化整组回滚；回复中的 `CreatedObject` 用请求下标回填新建对象身份，部分成功时回复 `PartiallyApplied`。不采用每次编辑克隆 `World`+`DocumentIds` 的预演方案（大文档 O(n)），也不采用逆操作回滚（net 合并、地形、身份与 core 装配都要可逆）；事务化留到持久化数据结构方案。`Workspace<E>` 的 `E` 是各端私有的文档额外数据，不参与同步；同步与比较的只有每个文档的 `SharedDocumentPart`。`docs` 是 `Vec<(DocId, Document<E>)>`，顺序即标签页/创建顺序。main 持有权威副本，render 持有镜像：连接后 main 用 `NewDocument` 逐个引入已打开的文档，随后用 `DocumentUpdate` 发送重放或增量，关闭用 `CloseDocument`；render 按序应用。`DocId` 与所有 `ObjId<T>` 都由 main 分配且不复用，客户端只发请求（`WorkspaceCommand`/`WorldUpdateRequest`），不携带新对象身份；每个请求带客户端分配的 `RequestId`，服务端只回一条 `Applied`/`PartiallyApplied`/`Rejected` 结果；编辑回复只额外携带新建对象的身份，不携带世界状态。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`）与手动线路分组 `LineGroup`，对象在消息里用 `ObjId<T>` 寻址；`ObjIdMap`/`DocumentIds` 是每端文档运行时内的会话级翻译表，不放进 `World`、不进存档、不随消息发送，负责把 `ObjId` 解析成本地 `Id<T>` 槽位句柄；本地槽位只在单个副本内有效，旧身份在对象被删除后解析失败并被拒绝，而不会静默改到复用了槽位的新对象。地形与仿真运行状态（阶段、仿真时间、起始时刻、每 tick 步数）都是 `World` 的一部分：地图没有边界，但每个文档只保存有限个有限大小的矩形区域，区域外无地形；两者随文档全量镜像，tile/区域编辑与运行状态变化都走普通 `DocumentUpdate`。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
+`Workspace`（打开的文档与每个文档的 `World`）定义在 `ccineud-common`，main 与 client 各持有一份。一次 `WorkspaceCommand::DocumentRequest` 携带一组 `WorldUpdateRequest`，按顺序应用；第一条失败即停止，已应用的前缀保留并广播，不是事务化整组回滚；回复中的 `CreatedObject` 用请求下标回填新建对象身份，部分成功时回复 `PartiallyApplied`。不采用每次编辑克隆 `World`+`DocumentIds` 的预演方案（大文档 O(n)），也不采用逆操作回滚（net 合并、地形、身份与 core 装配都要可逆）；事务化留到持久化数据结构方案。`Workspace<E>` 的 `E` 是各端私有的文档额外数据，不参与同步；同步与比较的只有每个文档的 `SharedDocumentPart`。`docs` 是 `Vec<(DocId, Document<E>)>`，顺序即标签页/创建顺序。main 持有权威副本，client 持有镜像：连接后 main 用 `NewDocument` 逐个引入已打开的文档，随后用 `DocumentUpdate` 发送重放或增量，关闭用 `CloseDocument`；client 按序应用。`DocId` 与所有 `ObjId<T>` 都由 main 分配且不复用，客户端只发请求（`WorkspaceCommand`/`WorldUpdateRequest`），不携带新对象身份；每个请求带客户端分配的 `RequestId`，服务端只回一条 `Applied`/`PartiallyApplied`/`Rejected` 结果；编辑回复只额外携带新建对象的身份，不携带世界状态。对象工作区包含完整的电路对象（`Net`/`Element`/`Line`）与手动线路分组 `LineGroup`，对象在消息里用 `ObjId<T>` 寻址；`ObjIdMap`/`DocumentIds` 是每端文档运行时内的会话级翻译表，不放进 `World`、不进存档、不随消息发送，负责把 `ObjId` 解析成本地 `Id<T>` 槽位句柄；本地槽位只在单个副本内有效，旧身份在对象被删除后解析失败并被拒绝，而不会静默改到复用了槽位的新对象。地形与仿真运行状态（阶段、仿真时间、起始时刻、每 tick 步数）都是 `World` 的一部分：地图没有边界，但每个文档只保存有限个有限大小的矩形区域，区域外无地形；两者随文档全量镜像，tile/区域编辑与运行状态变化都走普通 `DocumentUpdate`。仿真的每帧结果不属于世界模型，仍作为独立的帧消息发送。
 
 ### 地形区域
 地图仍然没有边界，但地形不再是无限生成或按相机窗口加载的：每个文档的 `World` 只含有限个有限大小的矩形区域，区域之外没有地形，渲染为空，元件/线路仍可放在任意位置。
@@ -72,13 +77,13 @@ flowchart
 
 ### 内容、行为包与资源包
 
-游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与行为包，`ccineud-render` 只消费行为包与自己的资源包。行为包（`BehaviorPack`）由 `ccineud-common` 的 `content` 模块经 `ContentSource` 构造，包含元件/线路定义、标签、地块与地形预设，带 schema 版本与内容哈希；其中仍未迁移的显示信息用稳定的 `RegistryKey` 字符串引用资源包，服务端只保存这些字符串、不解析它们。`Game` 在启动时通过 `ContentProvider::load()` 取得**行为包列表**（每个包有稳定名字与一份 `BehaviorPack`），逐包校验 schema、跨表与内容哈希；新建文档按包名选包并克隆该行为包，每个 `World` 仍是它那份行为包的唯一权威。打开存档的世界从 `World` 自身的编解码恢复行为包，不再询问提供者。调用 provider 即（重）加载列表：成功才替换，已打开文档保留自己的行为包，并向就绪会话重发 `ContentCatalog`；客户端先选包，再用 `ListPresets` 查询该包的地形预设（名称是资源包稳定键），最后以稳定 key 请求 `NewDocument`。
+游戏引擎不硬编码元件、地块、建筑与符号的种类：`ccineud-main` 只认识对象角色、原语与行为包，`ccineud-client` 只消费行为包与自己的资源包。行为包（`BehaviorPack`）由 `ccineud-common` 的 `content` 模块经 `ContentSource` 构造，包含元件/线路定义、标签、地块与地形预设，带 schema 版本与内容哈希；其中仍未迁移的显示信息用稳定的 `RegistryKey` 字符串引用资源包，服务端只保存这些字符串、不解析它们。`Game` 在启动时通过 `ContentProvider::load()` 取得**行为包列表**（每个包有稳定名字与一份 `BehaviorPack`），逐包校验 schema、跨表与内容哈希；新建文档按包名选包并克隆该行为包，每个 `World` 仍是它那份行为包的唯一权威。打开存档的世界从 `World` 自身的编解码恢复行为包，不再询问提供者。调用 provider 即（重）加载列表：成功才替换，已打开文档保留自己的行为包，并向就绪会话重发 `ContentCatalog`；客户端先选包，再用 `ListPresets` 查询该包的地形预设（名称是资源包稳定键），最后以稳定 key 请求 `NewDocument`。
 
 资源包（`ResourcePack`）是客户端全局持有的渲染资源集合（本地化字符串、元素元数据、单线图符号、三维模型），可以随时重载；它不属于任何 `World`，不进入存档或服务端协议，服务端既不构造也不校验它。元素定义不再直接保存名称、描述、符号或模型：客户端按元件定义的稳定键，在资源包中自动绑定同名的 `ElementMeta`、符号与模型。行为包中 `LineDef`、`TagDef`、`TileDef`、`MapPreset`、`ParamDef`、`OutputDef` 仍保留显式本地化键，这部分尚未完全解耦，由客户端在绑定时解析。
 
 行为包的构造与校验是确定性的：元件定义按稳定键排序、参数按 schema 顺序、浮点按位模式，同一份内容两次构造得到同一哈希；`World` 的编解码以 `BehaviorPack`（schema/content hash + 行为表）开头，随后是地形、仿真状态与对象 arena，schema 不符时在解码阶段拒绝。资源包不参与该哈希，也不参与存档。
 
-`ccineud-main`不直接调用`ccineud-lib`中的渲染、用户输入、声音控制，这部分通过通信实现，只调用存档和主消息循环。`ccineud-render`类似于 B/S 架构中的前端，`ccineud-main` 类似于后端。render 决定标签页、起始页、对话框与主视图的具体呈现，main 决定文档/文件生命周期、世界与仿真行为。
+`ccineud-main`不直接调用`ccineud-lib`中的渲染、用户输入、声音控制，这部分通过通信实现，只调用存档和主消息循环。`ccineud-client`类似于 B/S 架构中的前端，`ccineud-main` 类似于后端。client 决定标签页、起始页、对话框与主视图的具体呈现，main 决定文档/文件生命周期、世界与仿真行为。
 
 对于wasm，typescript只实现基本的游戏启动，和为`ccineud-lib`提供绑定函数（如canvas渲染/webgl/webgpu）。
 
