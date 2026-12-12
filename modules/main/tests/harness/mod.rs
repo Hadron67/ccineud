@@ -9,7 +9,12 @@
 //!
 //! Time is scripted, never read: a loop iteration gets exactly the events a test
 //! hands it, and [`Harness::clock_tick`] advances a fake clock by a fixed step.
-//! The same script therefore produces the same bytes (see the smoke suite).
+//! A loop iteration is not a tick: only an iteration carrying a clock
+//! notification can advance the game, at the target rate. The event helpers
+//! therefore script their events together with the next clock notification,
+//! while [`Harness::tick`] and [`Harness::idle_tick`] remain the way to drive an
+//! iteration without one. The same script therefore produces the same bytes (see
+//! the smoke suite).
 //!
 //! The architecture, the tick-delay model and the case inventory are documented
 //! in `doc/integration-test.md`; the suites themselves declare their cases and
@@ -58,11 +63,11 @@ pub const ELEMENT_GENERATOR: &str = "element.generator";
 /// Stable key of the built-in line definition.
 pub const LINE_OVERHEAD: &str = "line.overhead";
 
-/// Wall-clock step of [`Harness::clock_tick`], equal to
-/// `ccineud_main::clock::MAX_WALL_DT_MS`.
+/// Wall-clock step of [`Harness::clock_tick`], equal to the tick period of the
+/// default target rate: `1000 / 10 = 100` ms.
 ///
 /// Simulation time does not come from this value: a running document advances
-/// `SimState::steps_per_tick` nominal steps per loop tick. The clock delta only
+/// `SimState::steps_per_tick` nominal steps per logic tick. The clock delta only
 /// feeds `TickInfo`.
 pub const CLOCK_STEP_MS: u64 = 100;
 
@@ -138,21 +143,45 @@ impl<'a> Harness<'a> {
     /// everything the iteration sent.
     ///
     /// This is the only primitive the rest of the harness is built on: every
-    /// other tick helper produces one event batch and calls it. Events inside
-    /// one batch are consumed by the members in the fixed tick order.
+    /// other helper produces one event batch and calls it. An iteration only
+    /// advances a logic tick when the batch carries a clock notification that is
+    /// due at the target rate; the events of a batch without one are buffered by
+    /// the game until the next tick. Events inside one batch are consumed by the
+    /// members in the fixed tick order.
     pub fn tick(&mut self, events: Vec<HostEvent>) {
-        self.game.main_loop(&mut self.host, &events);
+        self.game.main_loop(&mut self.host, events);
         self.collect();
     }
 
+    /// Runs one loop iteration with `events` plus the next clock notification.
+    ///
+    /// The production host notifies the clock on the iterations that wake it, so
+    /// an event batch that must be observed by a logic tick carries one. Without
+    /// a notification the game only buffers the events.
+    fn tick_with_clock(&mut self, mut events: Vec<HostEvent>) {
+        self.clock_millis += CLOCK_STEP_MS;
+        events.push(HostEvent::Clock {
+            now_millis: self.clock_millis,
+        });
+        self.tick(events);
+    }
+
     /// One iteration without any host event.
+    ///
+    /// No clock notification is delivered, so the iteration advances no tick.
     pub fn idle_tick(&mut self) {
         self.tick(Vec::new());
     }
 
     /// One iteration whose only event is the next clock notification.
     pub fn clock_tick(&mut self) {
-        self.clock_millis += CLOCK_STEP_MS;
+        self.tick_with_clock(Vec::new());
+    }
+
+    /// One iteration whose only event is a clock notification `millis` after the
+    /// previous one, so a test can script a notification inside the tick period.
+    pub fn clock_tick_after(&mut self, millis: u64) {
+        self.clock_millis += millis;
         self.tick(vec![HostEvent::Clock {
             now_millis: self.clock_millis,
         }]);
@@ -169,7 +198,7 @@ impl<'a> Harness<'a> {
     pub fn connect(&mut self) -> Client {
         let connection = ConnectionId(self.next_connection);
         self.next_connection += 1;
-        self.tick(vec![HostEvent::Connected { connection }]);
+        self.tick_with_clock(vec![HostEvent::Connected { connection }]);
         Client { connection }
     }
 
@@ -197,7 +226,7 @@ impl<'a> Harness<'a> {
     ///
     /// The session is reclaimed by the same iteration.
     pub fn disconnect(&mut self, client: Client) {
-        self.tick(vec![HostEvent::Disconnected {
+        self.tick_with_clock(vec![HostEvent::Disconnected {
             connection: client.connection,
         }]);
     }
@@ -205,12 +234,12 @@ impl<'a> Harness<'a> {
     /// Completes every file request main queued since the last call.
     ///
     /// Reads are answered from [`FakeHost::files`] and writes from
-    /// [`FakeHost::fail_writes`]; the completions form the event batch of this
-    /// iteration, so the member that queued the request handles them in the
-    /// tick they arrive.
+    /// [`FakeHost::fail_writes`]; the completions form the event batch of an
+    /// iteration that also carries a clock notification, so the member that
+    /// queued a request handles it in the tick of that iteration.
     pub fn complete_files(&mut self) {
         let events = self.host.complete_pending();
-        self.tick(events);
+        self.tick_with_clock(events);
     }
 
     /// Takes the messages one client received since the last call.
@@ -232,7 +261,8 @@ impl<'a> Harness<'a> {
         request
     }
 
-    /// Queues one encoded client message for the next iteration.
+    /// Delivers one encoded client message in an iteration carrying the next
+    /// clock notification, so the tick of that iteration decodes it.
     pub fn deliver(&mut self, client: Client, message: ClientToServer) {
         let mut payload = Vec::new();
         message
@@ -240,7 +270,7 @@ impl<'a> Harness<'a> {
             .expect("a client message encodes into its payload");
         let mut frame = Vec::new();
         write_packet(&mut frame, &payload).expect("the payload gets its length prefix");
-        self.tick(vec![HostEvent::Message {
+        self.tick_with_clock(vec![HostEvent::Message {
             connection: client.connection,
             frame: frame.into_boxed_slice(),
         }]);
@@ -263,12 +293,13 @@ impl<'a> Harness<'a> {
 
     /// Creates a document and returns its identity.
     ///
-    /// A workspace command is applied one iteration after it arrives (the
-    /// connection layer publishes intents, the workspace consumes them on its
-    /// next tick), so this helper delivers the command and then runs one idle
-    /// iteration before reading the reply. The rest of that iteration's messages
-    /// (`NewDocument`, the replay stream) are discarded; a suite that asserts on
-    /// them issues the command itself.
+    /// A workspace command is applied one tick after the tick that decodes it
+    /// (the connection layer publishes intents, the workspace consumes them on
+    /// its next tick), so this helper delivers the command and then runs the
+    /// clock iteration that applies it before reading the reply. The rest of
+    /// that iteration's messages (`NewDocument`, the replay stream, the first
+    /// frame of the document) are discarded; a suite that asserts on them issues
+    /// the command itself.
     pub fn new_document(&mut self, client: Client, pack: &str, preset: Option<&str>) -> DocId {
         let request = self.command(
             client,
@@ -278,7 +309,7 @@ impl<'a> Harness<'a> {
                 preset: preset.map(Box::from),
             },
         );
-        self.idle_tick();
+        self.clock_tick();
         let inbox = self.take(client);
         let applied = inbox
             .applied(request)

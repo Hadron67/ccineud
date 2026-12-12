@@ -89,7 +89,7 @@ fn a_new_document_carries_the_preset_terrain() {
             },
         },
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox
         .applied(request)
@@ -184,7 +184,7 @@ fn tile_edits_are_validated_and_echoed() {
         doc,
         vec![WorldUpdateRequest::SetTiles { tiles: vec![edit] }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -244,7 +244,7 @@ fn a_tile_outside_every_region_is_rejected() {
             }],
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -293,7 +293,7 @@ fn an_unknown_tile_state_is_rejected() {
             }],
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -347,7 +347,7 @@ fn a_batch_of_tile_edits_is_atomic() {
             ],
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -391,7 +391,7 @@ fn terrain_regions_can_be_added_and_removed_at_runtime() {
             region: added.clone(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -418,7 +418,7 @@ fn terrain_regions_can_be_added_and_removed_at_runtime() {
         doc,
         vec![WorldUpdateRequest::RemoveTerrainRegion { origin }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -445,7 +445,7 @@ fn terrain_regions_can_be_added_and_removed_at_runtime() {
         doc,
         vec![WorldUpdateRequest::RemoveTerrainRegion { origin }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -482,7 +482,7 @@ fn invalid_terrain_regions_are_rejected() {
         doc,
         vec![WorldUpdateRequest::NewTerrainRegion { region: overlap }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -499,7 +499,7 @@ fn invalid_terrain_regions_are_rejected() {
         doc,
         vec![WorldUpdateRequest::NewTerrainRegion { region: foreign }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -545,7 +545,7 @@ fn a_late_session_receives_the_edited_terrain() {
             }],
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(first).applied(request).is_some(),
         "the water edit is applied"
@@ -560,7 +560,7 @@ fn a_late_session_receives_the_edited_terrain() {
             region: added.clone(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(first).applied(request).is_some(),
         "the second region is accepted"
@@ -579,7 +579,7 @@ fn a_late_session_receives_the_edited_terrain() {
             params: Vec::new(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(first).applied(request).is_some(),
         "the element is created"
@@ -657,7 +657,7 @@ fn terrain_survives_a_save_and_reopen() {
             }],
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(client).applied(request).is_some(),
         "the water edit is applied"
@@ -672,19 +672,24 @@ fn terrain_survives_a_save_and_reopen() {
             region: added.clone(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(client).applied(request).is_some(),
         "the second region is accepted"
     );
 
     let run = h.simulate(client, doc, SimCommand::Run);
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(client).applied(run).is_some(),
         "the document starts running"
     );
     h.run_ticks(3);
+
+    // The document keeps running while the save is resolved: the bytes are
+    // encoded after the document tick of the tick that resolves the save.
+    let save = h.save(client, doc, Some(SAVE_PATH));
+    h.clock_tick();
     let saved_sim = h
         .take(client)
         .sims(doc)
@@ -695,9 +700,6 @@ fn terrain_survives_a_save_and_reopen() {
         saved_sim.time > 0.0,
         "simulation time advanced before the save"
     );
-
-    let save = h.save(client, doc, Some(SAVE_PATH));
-    h.idle_tick();
     assert_eq!(
         h.host().pending_writes.len(),
         1,
@@ -722,7 +724,7 @@ fn terrain_survives_a_save_and_reopen() {
     h.host_mut().insert_file(SAVE_PATH, &bytes);
     let client = h.connect_ready();
     let open = h.open(client, SAVE_PATH);
-    h.idle_tick();
+    h.clock_tick();
     assert_eq!(
         h.host().pending_reads.len(),
         1,

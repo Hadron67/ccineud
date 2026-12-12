@@ -62,7 +62,7 @@ fn create_bus(h: &mut Harness<'_>, client: Client, doc: DocId, index: u32) -> Ob
             params: Vec::new(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the bus is created");
     assert_eq!(applied.created.len(), 1, "one request creates one object");
@@ -97,7 +97,7 @@ fn create_line(
             group: None,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the line is created");
     assert_eq!(applied.created.len(), 1, "one request creates one object");
@@ -131,7 +131,7 @@ fn new_document_allocates_an_identity_and_initial_metadata() {
             },
         },
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox
         .applied(request)
@@ -162,7 +162,7 @@ fn new_document_allocates_an_identity_and_initial_metadata() {
     assert_eq!(view.sim.time, 0.0, "a new document starts at time zero");
 
     let close = h.close_document(client, doc);
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(close).is_some(),
@@ -182,7 +182,7 @@ fn new_document_allocates_an_identity_and_initial_metadata() {
             },
         },
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let second = inbox
         .applied(request)
@@ -227,7 +227,7 @@ fn an_element_is_created_and_echoed_with_its_identity() {
             params: Vec::new(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the bus is created");
     assert_eq!(applied.doc, Some(doc));
@@ -263,7 +263,7 @@ fn an_element_is_created_and_echoed_with_its_identity() {
             name: Str::Static("main bus"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -310,7 +310,7 @@ fn element_parameters_and_names_are_edited() {
             params: Vec::new(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the breaker is created");
     let ObjRef::Element(breaker) = applied.created[0].object else {
@@ -325,7 +325,7 @@ fn element_parameters_and_names_are_edited() {
             name: Str::Static("tie"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the rename is applied");
     let echoed: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
@@ -347,7 +347,7 @@ fn element_parameters_and_names_are_edited() {
             value: Value::Bool(false),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the parameter is applied");
     let echoed: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
@@ -374,7 +374,7 @@ fn element_parameters_and_names_are_edited() {
             value: Value::Bool(true),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -395,7 +395,7 @@ fn element_parameters_and_names_are_edited() {
             value: Value::F64(1.0),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -434,7 +434,7 @@ fn the_first_edit_marks_the_document_dirty_once() {
             params: Vec::new(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the bus is created");
     let ObjRef::Element(element) = applied.created[0].object else {
@@ -456,7 +456,7 @@ fn the_first_edit_marks_the_document_dirty_once() {
             name: Str::Static("bus"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the rename is applied");
     assert_eq!(
@@ -466,7 +466,7 @@ fn the_first_edit_marks_the_document_dirty_once() {
     );
 
     let save = h.save(client, doc, Some("x.ccineud"));
-    h.idle_tick();
+    h.clock_tick();
     assert_eq!(
         h.host().pending_writes.len(),
         1,
@@ -521,7 +521,7 @@ fn a_request_list_stops_at_its_first_failure() {
             },
         ],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let partial = inbox
         .partially_applied(request)
@@ -605,7 +605,7 @@ fn a_request_list_cannot_refer_to_objects_it_creates() {
             },
         ],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let partial = inbox
         .partially_applied(request)
@@ -644,7 +644,7 @@ fn a_request_list_cannot_refer_to_objects_it_creates() {
             port2: 0,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox
         .applied(request)
@@ -684,7 +684,7 @@ fn connecting_two_ports_creates_a_shared_net() {
             port2: 0,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the connection is applied");
     assert_eq!(applied.created.len(), 1, "the net identity is reported");
@@ -731,7 +731,7 @@ fn connecting_two_ports_creates_a_shared_net() {
             port2: 0,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -777,7 +777,7 @@ fn a_line_is_created_complete_between_two_elements() {
             group: None,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the line is created");
     assert_eq!(applied.doc, Some(doc));
@@ -853,7 +853,7 @@ fn an_element_in_use_cannot_be_removed() {
             port2: 1,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(client).applied(request).is_some(),
         "the other port pair is connected to a net"
@@ -864,7 +864,7 @@ fn an_element_in_use_cannot_be_removed() {
         doc,
         vec![WorldUpdateRequest::RemoveElement { element: first }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -877,7 +877,7 @@ fn an_element_in_use_cannot_be_removed() {
     );
 
     let request = h.edit(client, doc, vec![WorldUpdateRequest::RemoveLine { line }]);
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the line is removed");
     let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
@@ -889,7 +889,7 @@ fn an_element_in_use_cannot_be_removed() {
         doc,
         vec![WorldUpdateRequest::RemoveElement { element: first }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -942,7 +942,7 @@ fn unknown_and_stale_identities_are_rejected() {
             name: Str::Static("ghost"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -960,7 +960,7 @@ fn unknown_and_stale_identities_are_rejected() {
         doc,
         vec![WorldUpdateRequest::RemoveElement { element }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(client).applied(request).is_some(),
         "the element is removed"
@@ -974,7 +974,7 @@ fn unknown_and_stale_identities_are_rejected() {
             name: Str::Static("stale"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .partially_applied(request)
@@ -1011,7 +1011,7 @@ fn line_groups_group_and_ungroup_lines() {
             name: Some(Str::Static("corridor")),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the group is created");
     assert_eq!(applied.created.len(), 1);
@@ -1039,7 +1039,7 @@ fn line_groups_group_and_ungroup_lines() {
             name: Str::Static("corridor 2"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the group is renamed");
     let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
@@ -1063,7 +1063,7 @@ fn line_groups_group_and_ungroup_lines() {
             group: Some(group),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the line joins the group");
     let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
@@ -1084,7 +1084,7 @@ fn line_groups_group_and_ungroup_lines() {
         doc,
         vec![WorldUpdateRequest::RemoveLineGroup { group }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the group is removed");
     let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
@@ -1102,7 +1102,7 @@ fn line_groups_group_and_ungroup_lines() {
             bends: Some(bends.clone()),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -1141,7 +1141,7 @@ fn closing_a_document_broadcasts_close_and_retires_its_identity() {
     let doc = new_document(&mut h, first);
 
     let close = h.close_document(first, doc);
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(first);
     assert!(inbox.applied(close).is_some(), "the close is applied");
     assert!(inbox.closed(doc), "the requesting session sees the close");
@@ -1163,7 +1163,7 @@ fn closing_a_document_broadcasts_close_and_retires_its_identity() {
             name: Str::Static("gone"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(first);
     let rejected = inbox
         .rejected(request)
@@ -1176,7 +1176,7 @@ fn closing_a_document_broadcasts_close_and_retires_its_identity() {
     );
 
     let request = h.request_frame(first, doc);
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(first);
     let rejected = inbox
         .rejected(request)
@@ -1212,11 +1212,11 @@ fn a_save_is_answered_once_and_the_bytes_round_trip() {
             name: Str::Static("saved bus"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(h.take(client).applied(request).is_some());
 
     let save = h.save(client, doc, Some("p.ccineud"));
-    h.idle_tick();
+    h.clock_tick();
     assert_eq!(
         h.host().pending_writes.len(),
         1,
@@ -1240,7 +1240,7 @@ fn a_save_is_answered_once_and_the_bytes_round_trip() {
     assert!(!metas[0].dirty, "the save clears the dirty flag");
 
     let in_place = h.save(client, doc, None);
-    h.idle_tick();
+    h.clock_tick();
     assert_eq!(
         h.host().pending_writes.len(),
         1,
@@ -1261,7 +1261,7 @@ fn a_save_is_answered_once_and_the_bytes_round_trip() {
 
     let unsaved = new_document(&mut h, client);
     let save = h.save(client, unsaved, None);
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let outcome = inbox
         .saved(save)
@@ -1291,7 +1291,7 @@ fn a_corrupt_or_missing_file_fails_the_open() {
     let client = h.connect_ready();
 
     let missing = h.open(client, "missing.ccineud");
-    h.idle_tick();
+    h.clock_tick();
     assert_eq!(
         h.host().pending_reads.len(),
         1,
@@ -1308,7 +1308,7 @@ fn a_corrupt_or_missing_file_fails_the_open() {
     h.host_mut()
         .insert_file("bad.ccineud", b"this is not a document");
     let bad_magic = h.open(client, "bad.ccineud");
-    h.idle_tick();
+    h.clock_tick();
     h.complete_files();
     let inbox = h.take(client);
     let failure = inbox
@@ -1322,7 +1322,7 @@ fn a_corrupt_or_missing_file_fails_the_open() {
     bytes.extend_from_slice(&(VERSION + 1).to_le_bytes());
     h.host_mut().insert_file("version.ccineud", &bytes);
     let version = h.open(client, "version.ccineud");
-    h.idle_tick();
+    h.clock_tick();
     h.complete_files();
     let inbox = h.take(client);
     let failure = inbox

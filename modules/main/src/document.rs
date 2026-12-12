@@ -83,7 +83,7 @@ use ccineud_core::diag::Diagnostics;
 use ccineud_util::id::Id;
 use ccineud_util::str::Str;
 
-use crate::clock::{Clock, TickInfo};
+use crate::clock::{TickInfo, TickRateManager};
 use crate::connection::{ConnectionManager, FileIntent};
 use crate::content::{find_pack, ContentPack};
 use crate::host::{ConnectionId, FileIoManager, FileRequestId, HostError, HostEvent};
@@ -2414,7 +2414,7 @@ impl ServerWorkspace {
     pub fn tick(
         &mut self,
         events: &[HostEvent],
-        clock: &Clock,
+        clock: &TickRateManager,
         conn: &mut ConnectionManager,
         file_io: &mut FileIoManager,
         packs: &[ContentPack],
@@ -2975,7 +2975,7 @@ mod tests {
     use ccineud_util::packet::{write_packet, Splitter};
     use ccineud_util::str::Str;
 
-    use crate::clock::{Clock, TickInfo};
+    use crate::clock::{TickInfo, TickRateManager};
     use crate::connection::ConnectionManager;
     use crate::content::{BuiltinProvider, ContentPack, ContentProvider};
     use crate::host::{ConnectionId, FileIoManager, FileRequestId, Host, HostError, HostEvent};
@@ -3424,7 +3424,7 @@ mod tests {
     struct TestServer {
         workspace: ServerWorkspace,
         conn: ConnectionManager,
-        clock: Clock,
+        clock: TickRateManager,
         file_io: FileIoManager,
         packs: Vec<ContentPack>,
         settings: Settings,
@@ -3438,7 +3438,7 @@ mod tests {
             TestServer {
                 workspace: ServerWorkspace::new(),
                 conn: ConnectionManager::new(),
-                clock: Clock::default(),
+                clock: TickRateManager::default(),
                 file_io: FileIoManager::new(),
                 packs: builtin_packs(),
                 settings: Settings::default(),

@@ -1299,3 +1299,37 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
 推进，导致非整步数请求超调（0.055 s 走到 0.06）；改为把最后一步夹到剩余 pending 后，请求时间被精确
 到达（阶段 15）。其余阶段没有返工，说明「先补基础层（common）→ 再装配 main → 最后写验收」的顺序
 是有效的。
+
+## 阶段 17：循环调度修正（Clock 合并与按 tps 推进）
+
+- **背景（用户设计修正）**：`Game::main_loop` 直接调用 `tick` 不符合设计——`tick` 应按 tps 频率推进，
+  而 `main_loop` 只要有事件就会被宿主调用。同时 `TickRateManager` 名不副实，只是 `target_tps` 的
+  保存者。本轮把 `Clock` 合并进 `TickRateManager`，并让 `main_loop` 只负责暂存事件、由时钟决定
+  何时推进。
+- **类型合并**：删除 `Clock`；`TickRateManager` 同时持有 `target_tps`、`ticks`、上一个 tick 的
+  `last_millis`、`wall_dt_ms` 与下一次 tick 的 `next_millis`。`tick` / `info` / `target_tps` /
+  `set_target_tps` 的行为与签名不变（`info` 的 `ticks` 语义改为「已完成的逻辑 tick 数」）；
+  `document::ServerWorkspace::tick` 与各测试的 `TestServer` 只换了类型名，工作区的 `has_clock`
+  门控保留（手工 tick 的测试仍依赖它）。
+- **调度规则（新增 `TickRateManager::due`）**：首个 Clock 通知立即 tick；此后 `now >=
+  next_millis` 才 tick，到期后 `next += 周期` 以保留余数（16 ms 通知在 1 s 内仍是 10 次 tick）；
+  长间隔只 tick 一次、`next` 重挂到 `now + 周期`（不追帧）；比较留 `1e-6 ms` 的浮点余量；
+  时钟倒退不 tick；`set_target_tps` 从下一个调度点生效。`wall_dt_ms` 仍是「距上一个 tick 的墙钟
+  增量」，仍按 `MAX_WALL_DT_MS` 截断。
+- **`Game` 缓冲**：新增 `pending: Vec<HostEvent>`；`main_loop` 改为按值接收 `Vec<HostEvent>`（避免
+  克隆消息帧），先取本批最后一个 Clock，事件全部追加进 `pending`，`clock.due(now)` 为真才用
+  `mem::take(&mut pending)` 作为批次调用 `tick`（调用后即清空）；本批没有 Clock 或未到期则直接返回。
+  `Game::tick` 的函数体不变；`shutdown` 一并清空 `pending`。消息时延因此为「等到下一个 tick」，
+  命令再等一个 tick 被工作区应用；运行中的文档在被应用命令的那个 tick 里就推进。
+- **测试 harness**：`tick` 保持「一次迭代、恰好这些事件」的原始语义；新增私有 `tick_with_clock`
+  （推进脚本时钟并发一个 Clock）与 `clock_tick_after(ms)`；`connect` / `disconnect` / `deliver` /
+  `complete_files` / `clock_tick` 改为带 Clock 的迭代，`idle_tick` 保持无事件、无 tick；命令辅助
+  函数内部的结算从 `idle_tick` 改为 `clock_tick`。
+- **集成用例**：`edit` / `terrain` 把结算调用换成 `clock_tick`；SMK-5/SMK-6 的原始帧迭代补一次
+  `clock_tick`；SMK-8、SIM-1、TER-1 的首帧改到「应用创建命令的那个 tick」断言；SIM-2/4/5/6/7/8/9/10
+  按新时序重算帧、Sim 与时间（`accepted_sim` 改为丢弃消息迭代的 tick 输出并返回命令自身的 `Sim`
+  镜像）；SIM-3 改为原始消息迭代 + 下一次 clock 迭代；新增 SIM-11「半个周期不 tick」。TER-9 的保存
+  时间改为取「解析保存的那个 tick」的 Sim（保存的字节在该 tick 的文档 tick 之后编码）。
+- **验证**：`cargo test -p ccineud-main` 全绿（lib 48 + smoke 11 + edit 14 + terrain 9 + simulation
+  11 = 93）；`cargo clippy -p ccineud-main --all-targets` 无 error（仅既有风格 warning）；
+  改动文件通过 `rustfmt --check`（`modules/common` 既有未格式化内容未动）。

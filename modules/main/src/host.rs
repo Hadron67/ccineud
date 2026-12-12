@@ -67,16 +67,17 @@ impl core::fmt::Display for HostError {
 
 /// One completion or notification delivered to the main loop.
 ///
-/// The events of one batch are consumed by different members, in the fixed tick
-/// order: [`HostEvent::Clock`] by `Clock`, [`HostEvent::FileRead`] and
-/// [`HostEvent::FileWritten`] by the member that queued the request (currently
-/// `ServerWorkspace`), and [`HostEvent::Connected`],
-/// [`HostEvent::Disconnected`] and [`HostEvent::Message`] by
-/// `ConnectionManager`. Within one batch, a member applies its events in arrival
-/// order, except that the workspace applies `Disconnected` before the file
-/// completions so a completion of a disconnected session is discarded. No event
-/// carries a wall-clock timestamp except [`HostEvent::Clock`], because
-/// deterministic replay requires the simulation clock to be an input.
+/// Events are buffered until the next logic tick and then consumed by different
+/// members in the fixed tick order: [`HostEvent::Clock`] by `TickRateManager`,
+/// [`HostEvent::FileRead`] and [`HostEvent::FileWritten`] by the member that
+/// queued the request (currently `ServerWorkspace`), and
+/// [`HostEvent::Connected`], [`HostEvent::Disconnected`] and
+/// [`HostEvent::Message`] by `ConnectionManager`. Within one batch, a member
+/// applies its events in arrival order, except that the workspace applies
+/// `Disconnected` before the file completions so a completion of a disconnected
+/// session is discarded. No event carries a wall-clock timestamp except
+/// [`HostEvent::Clock`], because deterministic replay requires the simulation
+/// clock to be an input.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     /// A new connection is open; a session is created for it.
@@ -97,7 +98,9 @@ pub enum HostEvent {
         frame: Box<[u8]>,
     },
     /// A clock notification. Main derives its loop delta from successive events
-    /// and advances the simulation from this value alone.
+    /// and, at the target rate, schedules the logic ticks from them: a
+    /// notification that does not make the next tick due only advances the
+    /// schedule.
     Clock {
         /// Monotonic wall-clock milliseconds, as read by the host.
         now_millis: u64,

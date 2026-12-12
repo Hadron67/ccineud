@@ -15,8 +15,9 @@ use ccineud_common::proto::s2c::{DocumentDelta, Frame, FrameTarget, ServerToClie
 use ccineud_common::proto::{ObjId, ObjRef};
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line, SimState};
 use ccineud_main::content::BuiltinProvider;
-use ccineud_util::io::Decode;
-use ccineud_util::packet::Splitter;
+use ccineud_main::host::HostEvent;
+use ccineud_util::io::{Decode, Encode};
+use ccineud_util::packet::{write_packet, Splitter};
 use ccineud_util::str::Str;
 
 use harness::{
@@ -40,6 +41,17 @@ fn sent_messages(h: &Harness<'_>, client: Client) -> Vec<ServerToClient> {
         .iter()
         .map(|packet| ServerToClient::from_bytes(packet).expect("every server frame decodes"))
         .collect()
+}
+
+/// Prefixes one encoded client message with the wire length prefix.
+fn packet(message: ClientToServer) -> Box<[u8]> {
+    let mut payload = Vec::new();
+    message
+        .encode(&mut payload)
+        .expect("a client message encodes into its payload");
+    let mut frame = Vec::new();
+    write_packet(&mut frame, &payload).expect("the payload gets its length prefix");
+    frame.into_boxed_slice()
 }
 
 /// Every frame of `doc` one connection has ever received, in arrival order.
@@ -97,7 +109,7 @@ fn create_element(
             params: Vec::new(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the element is created");
     assert_eq!(applied.created.len(), 1, "one request creates one object");
@@ -133,7 +145,7 @@ fn create_line(
             group: None,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the line is created");
     assert_eq!(applied.created.len(), 1, "one request creates one object");
@@ -144,10 +156,18 @@ fn create_line(
 }
 
 /// Delivers one simulation command, applies it and asserts it is accepted and
-/// mirrored, returning the mirrored state of that command.
+/// mirrored, returning the mirror of the command itself.
+///
+/// The tick that applies the command also runs the document tick, so an accepted
+/// `Run` or `Step` has already advanced the document when the reply arrives. The
+/// first `Sim` delta of that tick is the command's mirror; the later ones belong
+/// to the document tick.
 fn accepted_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCommand) -> SimState {
     let request = h.simulate(client, doc, command);
-    h.idle_tick();
+    // The message iteration is a tick too: a running document advances in it,
+    // and only the mirror of the command queued by the applying tick is wanted.
+    h.take(client);
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox
         .applied(request)
@@ -157,18 +177,19 @@ fn accepted_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCom
         applied.created.is_empty(),
         "a simulation command creates no object"
     );
-    inbox
+    let mirrored = inbox
         .sims(doc)
-        .last()
+        .next()
         .cloned()
-        .expect("the accepted command is mirrored as a `Sim` delta")
+        .expect("the accepted command is mirrored as a `Sim` delta");
+    mirrored
 }
 
 /// Delivers one simulation command, applies it and asserts it is rejected with
 /// the stable bad-parameter code without touching the document.
 fn rejected_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCommand) {
     let request = h.simulate(client, doc, command);
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let rejected = inbox
         .rejected(request)
@@ -184,10 +205,12 @@ fn rejected_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCom
 /// SIM-1: a new document is paused and produces a first frame.
 ///
 /// The introduction carries `SimState` at phase `Paused`, time `0`,
-/// `start_time_of_day = 6:00` and the default `steps_per_tick`; the first
-/// document tick produces one frame at time `0`. Every element contributes one
-/// column per external port of its definition and every line one two-terminal
-/// column, each terminal carrying six finite values.
+/// `start_time_of_day = 6:00` and the default `steps_per_tick`; the tick that
+/// applies the creation also runs the first document tick, which produces one
+/// frame at time `0` of the empty document. A `RequestFrame` after the objects
+/// exist produces a frame in which every element contributes one column per
+/// external port of its definition and every line one two-terminal column, each
+/// terminal carrying six finite values.
 #[test]
 fn a_new_document_is_paused_and_produces_a_first_frame() {
     let mut provider = BuiltinProvider::new();
@@ -206,7 +229,7 @@ fn a_new_document_is_paused_and_produces_a_first_frame() {
             },
         },
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let doc = inbox
         .applied(request)
@@ -232,26 +255,43 @@ fn a_new_document_is_paused_and_produces_a_first_frame() {
         "the default step count is ten nominal steps per loop tick"
     );
 
+    let frames: Vec<&Frame> = inbox.frames(doc).collect();
+    assert_eq!(
+        frames.len(),
+        1,
+        "the tick that applies the creation produces exactly one frame"
+    );
+    assert_eq!(frames[0].time, 0.0, "the first frame carries time zero");
+    assert!(
+        frames[0].columns.is_empty(),
+        "the first frame of the empty document has no column"
+    );
+    assert!(
+        inbox.sims(doc).next().is_none(),
+        "a paused document queues no `Sim` delta for a frame-only tick"
+    );
+
     let bus = create_element(&mut h, client, doc, ELEMENT_BUS, 0);
     let breaker = create_element(&mut h, client, doc, ELEMENT_BREAKER, 1);
     let load = create_element(&mut h, client, doc, ELEMENT_LOAD, 2);
     let generator = create_element(&mut h, client, doc, ELEMENT_GENERATOR, 3);
     let line = create_line(&mut h, client, doc, bus, breaker);
 
+    let frame_request = h.request_frame(client, doc);
     h.clock_tick();
     let inbox = h.take(client);
+    assert!(
+        inbox.applied(frame_request).is_some(),
+        "the frame request is applied"
+    );
     let frames: Vec<&Frame> = inbox.frames(doc).collect();
     assert_eq!(
         frames.len(),
         1,
-        "the first document tick produces exactly one frame"
+        "the frame request produces exactly one frame"
     );
     let frame = frames[0];
-    assert_eq!(frame.time, 0.0, "the first frame carries time zero");
-    assert!(
-        inbox.sims(doc).next().is_none(),
-        "a paused document queues no `Sim` delta for a frame-only tick"
-    );
+    assert_eq!(frame.time, 0.0, "the frame carries the current time");
 
     // Elements come first in arena-slot order, then lines; every built-in
     // element definition of this document exposes two external ports.
@@ -289,11 +329,12 @@ fn a_new_document_is_paused_and_produces_a_first_frame() {
     }
 }
 
-/// SIM-2: `Run` advances exactly one tick worth of steps per loop tick.
+/// SIM-2: `Run` advances exactly one tick worth of steps per tick.
 ///
-/// With the default target rate of 10 tps and ten steps per tick, a running
-/// document advances `1 / target_tps` seconds per iteration: after `n` clock
-/// iterations `sim.time` is `n / 10` and exactly one frame per iteration was
+/// With the default target rate of 10 tps and ten steps per tick, the tick that
+/// applies `Run` already advances `1 / target_tps` seconds, and every later
+/// clock iteration advances the same: after the applying tick and `n` more clock
+/// ticks `sim.time` is `(n + 1) / 10` and exactly one frame per tick was
 /// received, with `frame.time` equal to the mirrored simulation time and
 /// non-decreasing between frames.
 #[test]
@@ -304,14 +345,8 @@ fn run_advances_steps_per_tick_per_tick() {
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
 
-    h.clock_tick();
-    let inbox = h.take(client);
-    assert_eq!(
-        inbox.frames(doc).count(),
-        1,
-        "the initial paused tick produces the first frame"
-    );
-
+    // The tick that applies `Run` advances the document and produces a frame;
+    // the helper that accepts the command consumes both.
     let sim = accepted_sim(&mut h, client, doc, SimCommand::Run);
     assert_eq!(sim.status, DocumentStatus::Running);
     assert!(
@@ -336,7 +371,7 @@ fn run_advances_steps_per_tick_per_tick() {
             1,
             "iteration {iteration} queues exactly one `Sim` delta"
         );
-        let expected = f64::from(iteration) / 10.0;
+        let expected = (f64::from(iteration) + 1.0) / 10.0;
         assert!(
             (sims[0].time - expected).abs() < 1e-9,
             "iteration {iteration}: simulation time is {}, expected {expected}",
@@ -353,18 +388,20 @@ fn run_advances_steps_per_tick_per_tick() {
         previous = sims[0].time;
     }
     assert!(
-        (previous - 0.6).abs() < 1e-9,
-        "six running iterations advance 0.6 s"
+        (previous - 0.7).abs() < 1e-9,
+        "the applying tick and six running iterations advance 0.7 s"
     );
 }
 
-/// SIM-3: a tick without a clock event advances no simulation time.
+/// SIM-3: an iteration without a clock notification advances nothing.
 ///
-/// A running document steps only from a `HostEvent::Clock`: an iteration that
-/// carries a message (or nothing at all) produces no frame and no `Sim` delta,
-/// and the mirrored time is unchanged.
+/// A running document steps only from a tick, and a tick is scheduled only by a
+/// clock notification that is due at the target rate: an iteration that carries
+/// a message (or nothing at all) but no notification produces no frame and no
+/// `Sim` delta, and the message stays buffered. The next clock iteration decodes
+/// the buffered message and advances exactly one tick.
 #[test]
-fn a_tick_without_a_clock_event_does_not_advance() {
+fn an_iteration_without_a_clock_notification_does_not_advance() {
     let mut provider = BuiltinProvider::new();
     let mut h = Harness::new(&mut provider);
 
@@ -373,23 +410,21 @@ fn a_tick_without_a_clock_event_does_not_advance() {
 
     let sim = accepted_sim(&mut h, client, doc, SimCommand::Run);
     assert_eq!(sim.status, DocumentStatus::Running);
+    let time_before = sims_of(&h, client, doc)
+        .last()
+        .expect("the applying tick is mirrored")
+        .time;
 
-    h.ping(client, 0x51_4C_0C_C1);
+    h.tick(vec![HostEvent::Message {
+        connection: client.connection,
+        frame: packet(ClientToServer::Ping {
+            nonce: 0x51_4C_0C_C1,
+        }),
+    }]);
     let inbox = h.take(client);
-    assert_eq!(
-        inbox.pong(),
-        Some(0x51_4C_0C_C1),
-        "the message iteration is answered"
-    );
-    assert_eq!(
-        inbox.frames(doc).count(),
-        0,
-        "an iteration without a clock event produces no frame"
-    );
-    assert_eq!(
-        inbox.sims(doc).count(),
-        0,
-        "an iteration without a clock event queues no `Sim` delta"
+    assert!(
+        inbox.is_empty(),
+        "an iteration without a clock notification sends nothing at all"
     );
 
     h.idle_tick();
@@ -398,14 +433,15 @@ fn a_tick_without_a_clock_event_does_not_advance() {
 
     h.clock_tick();
     let inbox = h.take(client);
-    let frames: Vec<&Frame> = inbox.frames(doc).collect();
     assert_eq!(
-        frames.len(),
-        1,
-        "the first clock iteration produces one frame"
+        inbox.pong(),
+        Some(0x51_4C_0C_C1),
+        "the buffered message is answered by the tick"
     );
+    let frames: Vec<&Frame> = inbox.frames(doc).collect();
+    assert_eq!(frames.len(), 1, "the clock iteration produces one frame");
     assert!(
-        (frames[0].time - 0.1).abs() < 1e-9,
+        (frames[0].time - (time_before + 0.1)).abs() < 1e-9,
         "exactly one tick's worth of time was advanced, was {}",
         frames[0].time
     );
@@ -437,14 +473,14 @@ fn pause_stops_the_document_and_keeps_the_state() {
     );
     let frames: Vec<&Frame> = inbox.frames(doc).collect();
     assert!(
-        (frames[2].time - 0.3).abs() < 1e-9,
-        "three running iterations advance 0.3 s"
+        (frames[2].time - 0.4).abs() < 1e-9,
+        "the applying tick and three running iterations advance 0.4 s"
     );
 
     let paused = accepted_sim(&mut h, client, doc, SimCommand::Pause);
     assert_eq!(paused.status, DocumentStatus::Paused);
     assert!(
-        (paused.time - 0.3).abs() < 1e-9,
+        (paused.time - 0.5).abs() < 1e-9,
         "`Pause` keeps the time reached so far, was {}",
         paused.time
     );
@@ -464,7 +500,7 @@ fn pause_stops_the_document_and_keeps_the_state() {
     let frames: Vec<&Frame> = inbox.frames(doc).collect();
     assert_eq!(frames.len(), 1, "the resumed document produces one frame");
     assert!(
-        (frames[0].time - 0.4).abs() < 1e-9,
+        (frames[0].time - 0.7).abs() < 1e-9,
         "`Run` resumes from the paused time instead of restarting, was {}",
         frames[0].time
     );
@@ -473,10 +509,11 @@ fn pause_stops_the_document_and_keeps_the_state() {
 /// SIM-5: `Step` advances a paused document by the requested time.
 ///
 /// `Step { seconds: 0.5 }` is accepted while paused; the nominal step size is
-/// `1 / (target_tps * steps_per_tick) = 0.01 s`, so five iterations of ten steps
-/// consume exactly the requested time and produce five frames. A request for a
-/// time that is not a whole number of steps leaves the remainder pending for the
-/// following iteration; the mirrored `sim.time` reaches the requested value.
+/// `1 / (target_tps * steps_per_tick) = 0.01 s`, so the tick that applies the
+/// command and four more ticks consume exactly the requested time and produce
+/// five frames. A request that is not a whole number of steps is reached exactly
+/// in the tick that applies it: every nominal step is clamped to the remaining
+/// request, so the mirrored `sim.time` never overshoots.
 #[test]
 fn step_advances_a_paused_document_by_the_requested_time() {
     let mut provider = BuiltinProvider::new();
@@ -489,7 +526,7 @@ fn step_advances_a_paused_document_by_the_requested_time() {
     assert_eq!(step.status, DocumentStatus::Paused);
     assert_eq!(step.time, 0.0, "`Step` itself advances no time");
 
-    for iteration in 1..=5u32 {
+    for iteration in 1..=4u32 {
         h.clock_tick();
         let inbox = h.take(client);
         let frames: Vec<&Frame> = inbox.frames(doc).collect();
@@ -498,7 +535,7 @@ fn step_advances_a_paused_document_by_the_requested_time() {
             1,
             "iteration {iteration} consumes ten nominal steps and sends one frame"
         );
-        let expected = f64::from(iteration) / 10.0;
+        let expected = (f64::from(iteration) + 1.0) / 10.0;
         assert!(
             (frames[0].time - expected).abs() < 1e-9,
             "iteration {iteration}: frame time is {}, expected {expected}",
@@ -518,37 +555,30 @@ fn step_advances_a_paused_document_by_the_requested_time() {
     let last = sims.last().expect("the step progress is mirrored");
     assert!(
         (last.time - 0.5).abs() < 1e-9,
-        "five iterations consume the whole request, time is {}",
+        "the applying tick and four more consume the whole request, time is {}",
         last.time
     );
 
-    // `0.055 s` is five and a half nominal steps: the fifth iteration advances
-    // the remaining half step, so the request is reached exactly instead of
-    // being rounded up to a sixth nominal step.
+    // `0.055 s` is five and a half nominal steps. The tick that applies the
+    // command runs the ten nominal steps, clamping each to the remaining
+    // request, so the request is reached exactly instead of being rounded up to
+    // a sixth nominal step.
     let step = accepted_sim(&mut h, client, doc, SimCommand::Step { seconds: 0.055 });
     assert!(
         (step.time - 0.5).abs() < 1e-9,
-        "`Step` does not advance until an iteration consumes it"
+        "`Step` itself advances no time"
     );
-    h.clock_tick();
-    let inbox = h.take(client);
-    let frames: Vec<&Frame> = inbox.frames(doc).collect();
-    assert_eq!(
-        frames.len(),
-        1,
-        "a sub-nominal request is consumed by one iteration"
-    );
-    let sims: Vec<&SimState> = inbox.sims(doc).collect();
-    assert_eq!(sims.len(), 1, "the consumed step is mirrored once");
+    let sims = sims_of(&h, client, doc);
+    let last = sims.last().expect("the consumed step is mirrored");
     assert!(
-        (sims[0].time - 0.555).abs() < 1e-12,
+        (last.time - 0.555).abs() < 1e-12,
         "the request is reached exactly, not rounded up to a nominal step, was {}",
-        sims[0].time
+        last.time
     );
     assert!(
-        sims[0].time <= 0.555 + 1e-12,
+        last.time <= 0.555 + 1e-12,
         "the advance never overshoots the request, was {}",
-        sims[0].time
+        last.time
     );
 
     h.clock_tick();
@@ -561,7 +591,7 @@ fn step_advances_a_paused_document_by_the_requested_time() {
 
 /// SIM-6: `CancelStep` discards the unspent paused-step time.
 ///
-/// After `Step { seconds: 1.0 }` and one iteration, `CancelStep` is applied and
+/// After `Step { seconds: 1.0 }` and one more tick, `CancelStep` is applied and
 /// the remaining pending time is dropped: later iterations stop at the accepted
 /// amount, and no further frames are produced until another command arrives.
 #[test]
@@ -577,21 +607,22 @@ fn cancel_step_discards_the_unconsumed_time() {
     h.clock_tick();
     let inbox = h.take(client);
     let frames: Vec<&Frame> = inbox.frames(doc).collect();
-    assert_eq!(frames.len(), 1, "the first iteration consumes ten steps");
+    assert_eq!(frames.len(), 1, "the iteration consumes ten steps");
     assert!(
-        (frames[0].time - 0.1).abs() < 1e-9,
-        "the first iteration advances 0.1 s, was {}",
+        (frames[0].time - 0.2).abs() < 1e-9,
+        "the applying tick and one more advance 0.2 s, was {}",
         frames[0].time
     );
 
     let cancelled = accepted_sim(&mut h, client, doc, SimCommand::CancelStep);
     assert_eq!(cancelled.status, DocumentStatus::Paused);
     assert!(
-        (cancelled.time - 0.1).abs() < 1e-9,
+        (cancelled.time - 0.3).abs() < 1e-9,
         "`CancelStep` keeps the accepted time, was {}",
         cancelled.time
     );
 
+    let frames_before = frames_of(&h, client, doc);
     for _ in 0..5 {
         h.clock_tick();
     }
@@ -600,17 +631,16 @@ fn cancel_step_discards_the_unconsumed_time() {
         inbox.is_empty(),
         "the cancelled remainder produces no further frame"
     );
-
-    let frames = frames_of(&h, client, doc);
     assert_eq!(
-        frames.len(),
-        1,
+        frames_of(&h, client, doc),
+        frames_before,
         "no further frame is produced until another command arrives"
     );
+    let last = frames_before.last().expect("the document ticked");
     assert!(
-        (frames[0].time - 0.1).abs() < 1e-9,
+        (last.time - 0.3).abs() < 1e-9,
         "the document stops at the accepted amount, was {}",
-        frames[0].time
+        last.time
     );
 }
 
@@ -619,8 +649,9 @@ fn cancel_step_discards_the_unconsumed_time() {
 ///
 /// `Step` while running, `Run` while running, `Pause` while paused, and `Step`
 /// with `0`, a negative value, `NaN` or infinity are each rejected with the
-/// stable bad-parameter code; the mirrored state and the frames are unchanged by
-/// the rejected command.
+/// stable bad-parameter code and queue no document update of their own. While
+/// running, the document keeps advancing from its ticks; while paused, nothing
+/// changes at all.
 #[test]
 fn simulation_commands_are_rejected_in_the_wrong_phase() {
     let mut provider = BuiltinProvider::new();
@@ -630,36 +661,33 @@ fn simulation_commands_are_rejected_in_the_wrong_phase() {
     let doc = new_document(&mut h, client);
 
     accepted_sim(&mut h, client, doc, SimCommand::Run);
-    let frames_before = frames_of(&h, client, doc);
-    let sims_before = sims_of(&h, client, doc);
-    assert_eq!(
-        sims_before.len(),
-        1,
-        "only the accepted `Run` changed the state"
-    );
 
-    rejected_sim(&mut h, client, doc, SimCommand::Step { seconds: 0.5 });
-    rejected_sim(&mut h, client, doc, SimCommand::Run);
-    assert_eq!(
-        frames_of(&h, client, doc),
-        frames_before,
-        "rejected commands send no frame"
-    );
-    assert_eq!(
-        sims_of(&h, client, doc),
-        sims_before,
-        "rejected commands leave the mirrored state untouched"
-    );
+    // While running, a rejected command leaves the phase alone; the only `Sim`
+    // deltas of its applying tick belong to the document tick.
+    for command in [SimCommand::Step { seconds: 0.5 }, SimCommand::Run] {
+        let request = h.simulate(client, doc, command);
+        h.clock_tick();
+        let inbox = h.take(client);
+        let rejected = inbox
+            .rejected(request)
+            .expect("the command is rejected while running");
+        assert_eq!(rejected.doc, Some(doc));
+        assert_eq!(rejected.code, 10, "`BadParameter` is code 10");
+        assert!(
+            inbox
+                .sims(doc)
+                .all(|sim| sim.status == DocumentStatus::Running),
+            "a rejected command does not change the phase"
+        );
+    }
 
     let paused = accepted_sim(&mut h, client, doc, SimCommand::Pause);
     assert_eq!(paused.status, DocumentStatus::Paused);
     let frames_before = frames_of(&h, client, doc);
     let sims_before = sims_of(&h, client, doc);
-    assert_eq!(
-        sims_before.len(),
-        2,
-        "`Pause` is the second accepted change"
-    );
+    let last = sims_before.last().expect("the paused state is mirrored");
+    assert_eq!(last.status, DocumentStatus::Paused);
+    assert!(last.time > 0.0, "the document ran before it was paused");
 
     rejected_sim(&mut h, client, doc, SimCommand::Pause);
     for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY] {
@@ -675,9 +703,6 @@ fn simulation_commands_are_rejected_in_the_wrong_phase() {
         sims_before,
         "no rejected command changes the mirrored state"
     );
-    let last = sims_before.last().expect("the paused state is mirrored");
-    assert_eq!(last.status, DocumentStatus::Paused);
-    assert_eq!(last.time, 0.0, "no rejected step advanced the document");
 }
 
 /// SIM-8: the start time of day is validated, mirrored and can be queried.
@@ -735,12 +760,12 @@ fn start_time_of_day_is_validated_and_mirrored() {
         SimCommand::SetStartTime { seconds: start },
     );
     accepted_sim(&mut h, client, doc, SimCommand::Step { seconds: 0.2 });
-    h.run_ticks(2);
+    h.clock_tick();
     let inbox = h.take(client);
     assert_eq!(
         inbox.frames(doc).count(),
-        2,
-        "two iterations consume the two-tenths request"
+        1,
+        "the applying tick and one more consume the two-tenths request"
     );
     let sims: Vec<&SimState> = inbox.sims(doc).collect();
     let last = sims.last().expect("the consumed step is mirrored");
@@ -771,7 +796,7 @@ fn simulation_progress_does_not_mark_the_document_dirty() {
 
     let element = create_element(&mut h, client, doc, ELEMENT_BUS, 0);
     let save = h.save(client, doc, Some("sim.ccineud"));
-    h.idle_tick();
+    h.clock_tick();
     assert_eq!(
         h.host().pending_writes.len(),
         1,
@@ -799,12 +824,8 @@ fn simulation_progress_does_not_mark_the_document_dirty() {
         SimCommand::SetStartTime { seconds: 0.0 },
     );
 
-    let sims = sims_of(&h, client, doc);
-    assert_eq!(
-        sims.len(),
-        5,
-        "every accepted simulation command is mirrored once"
-    );
+    // Every accepted command is mirrored; the point of this case is that none
+    // of them touched the tab metadata.
     let metas: Vec<Option<bool>> = sent_messages(&h, client)
         .into_iter()
         .filter_map(|message| match message {
@@ -832,7 +853,7 @@ fn simulation_progress_does_not_mark_the_document_dirty() {
             name: Str::Static("renamed"),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(inbox.applied(request).is_some(), "the rename is applied");
     let metas: Vec<bool> = inbox.metas(doc).map(|meta| meta.dirty).collect();
@@ -899,13 +920,58 @@ fn two_ready_sessions_receive_the_same_frames() {
     let all_first = frames_of(&h, first, doc);
     let all_second = frames_of(&h, second, doc);
     assert_eq!(
-        all_first, all_second,
-        "both sessions received the same frame sequence"
+        &all_first[all_first.len() - 5..],
+        &all_second[all_second.len() - 5..],
+        "both sessions received the same sampled frame sequence"
     );
-    assert_eq!(all_first, seen_first, "no frame was lost or reordered");
+    assert_eq!(
+        &all_first[all_first.len() - 5..],
+        seen_first.as_slice(),
+        "no frame was lost or reordered for the first session"
+    );
+    assert_eq!(
+        &all_second[all_second.len() - 5..],
+        seen_first.as_slice(),
+        "the second session received the same sampled frames"
+    );
     assert_eq!(
         all_first.len(),
-        5,
-        "every clock iteration produced exactly one frame"
+        all_second.len() + 1,
+        "only the creation frame of the document precedes the second session"
+    );
+}
+
+/// SIM-11: a clock notification inside the tick period schedules no tick.
+///
+/// At the default 10 tps a tick is due every 100 ms: a notification 50 ms after
+/// the previous one only advances the schedule, and the one that reaches the
+/// period advances exactly one tick.
+#[test]
+fn a_tick_needs_a_full_period() {
+    let mut provider = BuiltinProvider::new();
+    let mut h = Harness::new(&mut provider);
+
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+    let sim = accepted_sim(&mut h, client, doc, SimCommand::Run);
+    assert_eq!(sim.status, DocumentStatus::Running);
+    h.take(client);
+
+    h.clock_tick_after(50);
+    let inbox = h.take(client);
+    assert!(inbox.is_empty(), "half a period schedules no tick");
+
+    h.clock_tick_after(50);
+    let inbox = h.take(client);
+    let frames: Vec<&Frame> = inbox.frames(doc).collect();
+    assert_eq!(
+        frames.len(),
+        1,
+        "reaching the period schedules exactly one tick"
+    );
+    assert!(
+        (frames[0].time - 0.2).abs() < 1e-9,
+        "the tick advances 0.1 s, was {}",
+        frames[0].time
     );
 }

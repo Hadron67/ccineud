@@ -67,7 +67,7 @@ fn create_element(
             params: Vec::new(),
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the element is created");
     (request, applied.created[0].object)
@@ -270,10 +270,12 @@ fn a_malformed_frame_is_fatal_for_that_session_only() {
     let doc = h.new_document(healthy, PACK, Some(PRESET_FLAT));
     let offender = h.connect_ready();
 
+    // The frame alone only buffers; the clock iteration is what decodes it.
     h.tick(vec![HostEvent::Message {
         connection: offender.connection,
         frame: packet(&[0xFF, 0x00, 0x00]),
     }]);
+    h.clock_tick();
 
     let inbox = h.take(offender);
     assert_eq!(inbox.len(), 1, "the failure is a single message");
@@ -309,10 +311,12 @@ fn an_oversized_inbound_frame_is_fatal() {
     });
     let limited = h.connect_ready();
 
+    // The frame alone only buffers; the clock iteration is what decodes it.
     h.tick(vec![HostEvent::Message {
         connection: limited.connection,
         frame: packet(&[0u8; 128]),
     }]);
+    h.clock_tick();
 
     let inbox = h.take(limited);
     assert_eq!(inbox.len(), 1, "the failure is a single message");
@@ -371,7 +375,7 @@ fn ping_is_answered_with_pong() {
             },
         },
     );
-    h.idle_tick();
+    h.clock_tick();
     let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
@@ -381,23 +385,39 @@ fn ping_is_answered_with_pong() {
 
 /// SMK-8: a quiet loop stays quiet.
 ///
-/// After the workspace is quiescent (no command, no running document), several
-/// idle and clock iterations send no frame, no `Fatal` and no file request; the
-/// tick counter advances without visible output.
+/// The tick that applies the creation of a document also produces its first
+/// frame. After the workspace is quiescent (no command, no running document),
+/// idle and clock iterations send no more frame, no `Fatal` and no file request;
+/// idle iterations advance no tick at all.
 #[test]
 fn an_idle_tick_sends_nothing() {
     let mut provider = BuiltinProvider::new();
     let mut h = Harness::new(&mut provider);
 
     let client = h.connect_ready();
-    let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
-
+    let request = h.request_id();
+    h.deliver(
+        client,
+        ClientToServer::Command {
+            request,
+            command: WorkspaceCommand::NewDocument {
+                name: None,
+                pack: PACK.into(),
+                preset: Some(PRESET_FLAT.into()),
+            },
+        },
+    );
     h.clock_tick();
     let first = h.take(client);
+    let doc = first
+        .applied(request)
+        .expect("`preset.flat` creates the document")
+        .doc
+        .expect("`NewDocument` reports the created document");
     assert_eq!(
         first.frames(doc).count(),
         1,
-        "the first clock iteration produces the first frame"
+        "the tick that applies the creation produces the first frame"
     );
     assert!(first.fatal().is_none());
 
@@ -442,7 +462,7 @@ fn a_late_session_receives_the_whole_snapshot() {
             transform: moved,
         }],
     );
-    h.idle_tick();
+    h.clock_tick();
     assert!(
         h.take(first).applied(move_request).is_some(),
         "the second edit is applied"
@@ -550,7 +570,7 @@ fn shutdown_closes_every_session_and_drops_pending_requests() {
     let second = h.connect_ready();
     let doc = h.new_document(first, PACK, Some(PRESET_FLAT));
     let request = h.save(second, doc, Some("shutdown.ce"));
-    h.idle_tick();
+    h.clock_tick();
     assert_eq!(
         h.host().pending_writes.len(),
         1,
@@ -620,7 +640,7 @@ fn run_determinism_script() -> Vec<(u32, Vec<u8>)> {
     h.ping(second, 7);
     h.run_ticks(2);
     let _ = h.save(second, doc, Some("determinism.ce"));
-    h.idle_tick();
+    h.clock_tick();
     h.complete_files();
 
     vec![

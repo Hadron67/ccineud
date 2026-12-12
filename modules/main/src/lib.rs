@@ -6,8 +6,10 @@
 //! through [`host::Host`].
 //!
 //! The composition root is [`game::Game`]; its [`game::Game::main_loop`] is the
-//! only entry point. One loop iteration advances exactly one tick, and
-//! [`game::Game::tick`] calls the members in the fixed order
+//! only entry point. A loop iteration is not a tick: `main_loop` buffers the
+//! host events and advances a tick only when a clock notification makes the next
+//! one due at the target rate. [`game::Game::tick`] then calls the members in the
+//! fixed order
 //!
 //! ```text
 //! clock → workspace → connections
@@ -15,14 +17,14 @@
 //!
 //! and then publishes the file requests the members queued during the tick. Each
 //! member has one `tick`; no member calls another member's `tick`. See [`game`]
-//! for the one-tick delay this order implies.
+//! for the delays this order and the buffering imply.
 //!
 //! The modules are:
 //!
 //! * [`host`] — the platform seam (connections, files, clock) and the per-tick
 //!   file request queue and id allocator;
-//! * [`clock`] — the loop clock, [`clock::TickRateManager`] and the
-//!   [`clock::TickInfo`] every member reads;
+//! * [`clock`] — the loop clock and target logic rate,
+//!   [`clock::TickRateManager`], and the [`clock::TickInfo`] every member reads;
 //! * [`connection`] — the session table keyed by connection id, handshake,
 //!   intents and the single outbox sending point;
 //! * [`content`] — loaded content packs and the provider seam;
