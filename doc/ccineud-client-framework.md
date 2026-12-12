@@ -235,7 +235,18 @@ pub enum SessionError {
     Outbox(ChannelError),
 }
 
-pub struct Session;
+enum SessionState {
+    Closed,
+    Handshaking,
+    Ready,
+}
+
+pub struct Session {
+    state: SessionState,
+    limits: PacketLimits,
+    channel: ChannelBuffer,
+    next_request: RequestId,
+}
 
 impl Session {
     pub fn new(limits: PacketLimits) -> Session;
@@ -247,10 +258,13 @@ impl Session {
 }
 ```
 
-- `Connected` 时重建 `ChannelBuffer`、清零请求计数器、发送 `Hello { PROTOCOL_VERSION }`；`Disconnected` 进入关闭态。
-- `Welcome` 后进入 `Ready`；未握手前收到业务消息为 `Protocol` 错误。
+- `state` 是连接阶段：`new` 返回 `Closed`；`Connected` 进入 `Handshaking`，重建 `ChannelBuffer`、清零 `next_request` 并写出 `Hello { protocol_version: PROTOCOL_VERSION }`；`Welcome` 后进入 `Ready`；`Disconnected` 与任何错误进入 `Closed`。
+- `limits` 保存 `PacketLimits`；`set_limits` 只覆盖配置，下一次 `Connected` 重建 `ChannelBuffer` 时生效，避免中途改限破坏分包状态。
+- `channel` 是 `common::proto::buffer::ChannelBuffer`，同时承担入站分包解码（`on_data::<ServerToClient>`）与出站编码累积；`take_outbox` 直接转发给它，一帧的连续字节流交给 `host.send`。
+- `next_request` 是请求 id 计数器：`issue` 用当前值发请求并自增，`Connected` 时归零；`NotConnected`/`Closed` 状态下 `issue` 返回 `NotConnected`。
+- `on_events` 只处理 `Connected`/`Disconnected`/`Message`，其余事件（输入、时钟、resize）原样跳过。
+- 未握手前收到业务消息为 `Protocol` 错误（`Handshaking` 只接受 `Welcome`）。
 - `issue` 只构造 `ClientToServer` 并写 outbox，返回 `RequestId`；不跟踪回复，回复由 shell 按 id 匹配。
-- `take_outbox` 返回一帧的连续字节流，交给 `host.send`。
 
 ## `document.rs` 与 `workspace.rs`
 
@@ -287,7 +301,9 @@ pub fn apply(workspace: &mut ClientWorkspace, message: ServerToClient) -> Result
 ## `resources.rs`
 
 ```rust
-pub struct Resources;
+pub struct Resources {
+    pack: ResourcePack,
+}
 
 impl Resources {
     pub fn new(pack: ResourcePack) -> Resources;
@@ -299,7 +315,10 @@ impl Resources {
 }
 ```
 
-资源按行为定义的稳定键绑定：view 用 `world.behavior_pack().element_def.key_of(proto)` 找到键，再查 `symbol`/`model`/`element_meta`。资源包可整体替换，view 不跨帧缓存借用；缺失资源回退到稳定键或跳过图元，不 panic。
+- `pack` 保存当前 `ResourcePack`（`l10n`/`element_meta`/`symbol`/`model` 四张表）；`new`/`replace` 整体替换，不做增量更新。
+- 查询方法只是按稳定键在对应表里 `resolve` 并返回借用：`text` 查 `l10n`，`element_meta`/`symbol`/`model` 用元素定义的稳定键查三张表；不复制条目，也不缓存解析出的 `RegistryId`。
+- 返回的引用只在下一次 `replace` 前有效，view 只在本次渲染中使用，不跨帧保存借用。
+- 资源按行为定义的稳定键绑定：view 用 `world.behavior_pack().element_def.key_of(proto)` 找到键，再查 `symbol`/`model`/`element_meta`。缺失资源回退到稳定键或跳过图元，不 panic。
 
 ## `view/`
 
