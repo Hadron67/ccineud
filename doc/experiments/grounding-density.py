@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """接地网络：对角近似 vs 全局稠密互阻网络 的性能对比
 
-数据由 ccineud-core 的例子产生（见 ccineud-core/examples/grounding_bench.rs）：
+数据由 ccineud-core 的例子产生（见 modules/core/examples/grounding_bench.rs）：
 
     cargo run --release --example grounding_bench -- 50 100 200 400 800 > raw.csv
 

@@ -12,6 +12,6 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-ccineud-util = { path = "../ccineud-util" }
+ccineud-util = { path = "../util" }
 
 [dev-dependencies]

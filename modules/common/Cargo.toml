@@ -19,4 +19,4 @@ default = []
 content = []
 
 [dependencies]
-ccineud-util = { path = "../ccineud-util" }
+ccineud-util = { path = "../util" }

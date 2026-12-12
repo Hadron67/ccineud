@@ -3,19 +3,20 @@
 游戏支持多平台，含wasm，采用Rust实现。
 
 关键目录与文件：
-- `ccineud-core/`：仿真计算的核心实现的crate。必须支持编译成wasm
-- `ccineud-util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`。只依赖标准库，平台无关，可编译成wasm
-- `ccineud-main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有已加载的行为包列表、权威 `Workspace<ServerDocumentPart>`（打开的文档）与会话表。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的行为包、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocumentPart`（`ccineud-main/src/document.rs`，含编译后的 `Circuit`、bindings、main 私有的暂停步进剩余时间/诊断/帧暂存与会话级 `DocumentIds`），render 侧是会话级 `DocumentIds`。文档的核心 `Config` 由 `WorldCircuit` 持有，不再随文档保存一份 `Settings`；`Settings` 是 `Game` 级设置，`config` 只作为新建文档的初始值，`transient_window_s` 是投切后电路自动开启的隐式欧拉窗口长度，`max_dt_attempts` 是每次自适应推进允许的不收敛重试次数。工作区可以为空（起始页），可以同时打开多个文档
-- `ccineud-render/`：渲染和用户交互部分的crate，对于web端运行于主线程
-- `ccineud-common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，行为包（元件与线路定义、标签、地块类型与状态、地形预设）与客户端资源包（本地化、元素名称/描述、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版行为包：构造元件/线路定义、地块与有限地形预设。只依赖标准库，平台无关、确定性；行为包由 Cargo feature `content` 门控，只有 main 启用，资源包不由 main 构造。
-- `ccineud-lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
-- `ccineud-testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`。在 testkit 加入仓库前，harness 与用例骨架暂时落在 `ccineud-main/tests/`，迁移时用例不变
+- `modules/`：工作区内全部 crate 的父目录，子目录名为 crate 名去掉 `ccineud-` 前缀（`ccineud-core` 位于 `modules/core/`）
+- `modules/core/`：仿真计算的核心实现的crate。必须支持编译成wasm
+- `modules/util/`：各 crate 共用的底层容器：类型化句柄 `Id<T>`、带空闲链的槽位容器 `Slab<T>`（含 `Entry`）与保持有序的 `Set<T>`。只依赖标准库，平台无关，可编译成wasm
+- `modules/main/`：游戏逻辑核心 crate，对于 web 端运行于 worker；组合根是 `Game`，它持有已加载的行为包列表、权威 `Workspace<ServerDocumentPart>`（打开的文档）与会话表。每个打开的文件对应一个 `Document<E>`：两端共享的 `SharedDocumentPart`（完整电路对象世界、`World` 自带的行为包、有限地形区域、镜像的仿真运行状态与标签页元数据）加上各自私有的额外数据 `E`——main 侧是 `ServerDocumentPart`（`modules/main/src/document.rs`，含编译后的 `Circuit`、bindings、main 私有的暂停步进剩余时间/诊断/帧暂存与会话级 `DocumentIds`），render 侧是会话级 `DocumentIds`。文档的核心 `Config` 由 `WorldCircuit` 持有，不再随文档保存一份 `Settings`；`Settings` 是 `Game` 级设置，`config` 只作为新建文档的初始值，`transient_window_s` 是投切后电路自动开启的隐式欧拉窗口长度，`max_dt_attempts` 是每次自适应推进允许的不收敛重试次数。工作区可以为空（起始页），可以同时打开多个文档
+- `modules/render/`：渲染和用户交互部分的crate，对于web端运行于主线程
+- `modules/common/`：`ccineud-main` 与 `ccineud-render` 之间的消息定义与编解码，行为包（元件与线路定义、标签、地块类型与状态、地形预设）与客户端资源包（本地化、元素名称/描述、单线图符号、地图三维模型与端子/挂点锚点）的数据结构，表达式指令语言，`World` 内的有限地形区域（`Terrain`/`TerrainRegion`），以及首版行为包：构造元件/线路定义、地块与有限地形预设。只依赖标准库，平台无关、确定性；行为包由 Cargo feature `content` 门控，只有 main 启用，资源包不由 main 构造。
+- `modules/lib/`：跨平台系统支持库，实现消息主循环，渲染，键盘/鼠标/触屏输入，声音，存档。以及平台库部分分两个部分，分别供`ccineud-main`和`ccineud-render`使用
+- `modules/testkit/`：dev-only 的集成测试 harness 与测试套件（`publish = false`），依赖 main/`common`/`core`/`util`/`lib` 的测试入口，不被产品 crate 依赖；架构与用例见 `doc/integration-test.md`。在 testkit 加入仓库前，harness 与用例骨架暂时落在 `modules/main/tests/`，迁移时用例不变
 - `web/`：web端主目录，包括html，js，css，静态资源
 - `doc/`：文档
 - `dist/`：构建输出目录
 - `build.js`：构建脚本，支持运行本地服务器。
 
-当前工作区只包含 `ccineud-core`、`ccineud-util`、`ccineud-common` 与 `ccineud-main`；`ccineud-render`、`ccineud-lib`、`ccineud-testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试已落在 `ccineud-main/tests/`（架构与用例见 `doc/integration-test.md`），用例已实现并全部通过（`cargo test -p ccineud-main`）；`ccineud-testkit` 加入后再把 harness 迁过去。
+当前工作区只包含 `modules/core`、`modules/util`、`modules/common` 与 `modules/main`；`modules/render`、`modules/lib`、`modules/testkit`、`web/`、`dist/` 与 `build.js` 是目标目录，尚未加入本仓库。端到端“进入游戏”的客户端部分不在本工作区，验收以 server 侧和假 `Host` 为边界；假 `Host` 与脚本化会话测试已落在 `modules/main/tests/`（架构与用例见 `doc/integration-test.md`），用例已实现并全部通过（`cargo test -p ccineud-main`）；`ccineud-testkit` 加入后再把 harness 迁过去。
 
 ## 代码总架构
 游戏的渲染和计算需要在不同线程。考虑到web端对线程的限制，将游戏主逻辑和渲染分为两个crate：`ccineud-main`和`ccineud-render`，两者之间通过`ccineud-common`中定义的消息交互。crate的依赖关系：

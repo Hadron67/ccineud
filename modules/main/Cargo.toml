@@ -12,9 +12,9 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-ccineud-util = { path = "../ccineud-util" }
-ccineud-core = { path = "../ccineud-core" }
+ccineud-util = { path = "../util" }
+ccineud-core = { path = "../core" }
 # Main is the only side that compiles behavior content: render receives the
 # behavior pack over the wire and never links the built-in content pack. The
 # client owns and reloads its resource pack independently.
-ccineud-common = { path = "../ccineud-common", features = ["content"] }
+ccineud-common = { path = "../common", features = ["content"] }

@@ -28,7 +28,7 @@
 
 **证据**
 
-- `finish_edits` 结构级重建整个 `Compiled`，随后 `resize_products()` 把 `numeric` 清空，[world/edit.rs:188-227](../ccineud-core/src/world/edit.rs#L188-L227)、[world/mod.rs:494-502](../ccineud-core/src/world/mod.rs#L494-L502)。
+- `finish_edits` 结构级重建整个 `Compiled`，随后 `resize_products()` 把 `numeric` 清空，[world/edit.rs:188-227](../modules/core/src/world/edit.rs#L188-L227)、[world/mod.rs:494-502](../modules/core/src/world/mod.rs#L494-L502)。
 - 文档要求结构级内部按块细化，模式不变时复用已有符号分解，[ccineud-core.md:583](ccineud-core.md#L583)。
 
 **影响**
@@ -62,8 +62,8 @@
 
 **证据**
 
-- 组电流按 `BTreeMap<connection_id, Vec<terminal>>` 编号，[block.rs:227-234](../ccineud-core/src/compile/block.rs#L227-L234)，文档要求按 `(元件, 端子)`，[ccineud-core.md:530](ccineud-core.md#L530)。
-- 组电流表只存 `(element, terminal, return_terminal)`，[block.rs:25-32](../ccineud-core/src/compile/block.rs#L25-L32)；文档要求同时记两端所接节点，并作为 KCL/Layout/测量的唯一读取源，[#L531](ccineud-core.md#L531)；实际测量解析读 `terminal_current_local`，[compile/mod.rs:556-564](../ccineud-core/src/compile/mod.rs#L556-L564)，Layout 读 slots。
+- 组电流按 `BTreeMap<connection_id, Vec<terminal>>` 编号，[block.rs:227-234](../modules/core/src/compile/block.rs#L227-L234)，文档要求按 `(元件, 端子)`，[ccineud-core.md:530](ccineud-core.md#L530)。
+- 组电流表只存 `(element, terminal, return_terminal)`，[block.rs:25-32](../modules/core/src/compile/block.rs#L25-L32)；文档要求同时记两端所接节点，并作为 KCL/Layout/测量的唯一读取源，[#L531](ccineud-core.md#L531)；实际测量解析读 `terminal_current_local`，[compile/mod.rs:556-564](../modules/core/src/compile/mod.rs#L556-L564)，Layout 读 slots。
 
 **影响**
 
@@ -124,7 +124,7 @@
 | MAIN-010 | P2 | 本地化：协议 `message` 改为英文兜底 + 稳定 `code` |
 | MAIN-011 | P2 | 死面清理：`NetOutput`、`ObjIdMap::reset`、`WorldCircuit::set_config` 删除；`Source` 由 validate 拒绝；`Element::decode` 不再声称按定义校验 |
 | MAIN-012 | P2 | 批量请求不能互引；已在 `WorldUpdateRequest` 文档中写明限制 |
-| MAIN-013 | P2 | 假 `Host` 与端到端用例骨架已加入 `ccineud-main/tests/`；验收待补 |
+| MAIN-013 | P2 | 假 `Host` 与端到端用例骨架已加入 `modules/main/tests/`；验收待补 |
 
 ## ccineud-common / ccineud-main 基本链路框架缺口（第二轮）
 
@@ -145,7 +145,7 @@
 | MAIN-024 | P2 | 多编辑整组事务化需要克隆大 world；已放弃事务化，改为顺序应用、失败停止、前缀保留与 `PartiallyApplied` | fixed（按设计取舍） |
 | MAIN-025 | P2 | `FileIo` 未处理断线与关闭文档；已加 `cancel_document`，`tick` 处理 `Disconnected`；后续重构删除 `FileIo`，文件请求改由 `FileIoManager` 暂存、发起成员自行匹配完成事件 | fixed |
 | MAIN-026 | P2 | `dirty`/`Meta` 规则未定义；已写明编辑标脏、仿真步进不标脏 | fixed |
-| MAIN-013 | P2 | 假 `Host` 与端到端用例骨架已加入 `ccineud-main/tests/`（见 `doc/integration-test.md`）；用例体为 `todo!()`，验收待补 | partial |
+| MAIN-013 | P2 | 假 `Host` 与端到端用例骨架已加入 `modules/main/tests/`（见 `doc/integration-test.md`）；用例体为 `todo!()`，验收待补 | partial |
 
 ## 备注
 
