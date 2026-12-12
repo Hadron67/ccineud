@@ -474,7 +474,7 @@ mod wire_tests {
         PROTOCOL_VERSION,
     };
     use crate::expression::Value;
-    use crate::math::{SchematicPlacement, Transform, Vec2, Vec3};
+    use crate::math::{SchematicPlacement, Transform, Vec3};
     use crate::registry::element::ElementDef;
     use crate::registry::line::LineDef;
     use crate::registry::tile::TileStateId;
@@ -483,6 +483,7 @@ mod wire_tests {
     use crate::world::{DocId, DocumentStatus, Element, Line, LineGroup, Net, SimState};
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode, Error as CodecError};
+    use ccineud_util::math::Vec2;
     use ccineud_util::str::Str;
 
     fn check_round_trip<T: Encode + Decode>(value: &T) {

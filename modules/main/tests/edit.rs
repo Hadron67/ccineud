@@ -9,7 +9,6 @@
 mod harness;
 
 use ccineud_common::expression::Value;
-use ccineud_common::math::Vec2;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::ServerToClient;
@@ -18,6 +17,7 @@ use ccineud_common::world::{DocId, DocumentStatus, Element, Line};
 use ccineud_main::content::BuiltinProvider;
 use ccineud_main::document::storage::{MAGIC, VERSION};
 use ccineud_util::io::Decode;
+use ccineud_util::math::Vec2;
 use ccineud_util::packet::Splitter;
 use ccineud_util::str::Str;
 

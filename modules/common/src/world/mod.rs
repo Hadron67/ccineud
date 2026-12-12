@@ -63,12 +63,13 @@ use std::fmt;
 
 use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_util::math::Vec2;
 use ccineud_util::palette::PalettedContainer;
 use ccineud_util::slab::{Entry, Slab};
 use ccineud_util::str::Str;
 
 use crate::expression::Value;
-use crate::math::{SchematicPlacement, Transform, Vec2};
+use crate::math::{SchematicPlacement, Transform};
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
 use crate::registry::tile::{MapPreset, TileSource};
@@ -2050,11 +2051,11 @@ impl<E> Default for Workspace<E> {
 #[cfg(test)]
 mod tests {
     use ccineud_util::io::{Decode, Encode, Error as CodecError};
+    use ccineud_util::math::Vec2;
     use ccineud_util::palette::PalettedContainer;
 
     use super::terrain::{Terrain, TerrainRegion, TilePos};
     use super::{DocumentStatus, SimState, World, WorldError};
-    use crate::math::Vec2;
     use crate::registry::tile::{TileRegistry, TileStateId};
     use crate::registry::{BehaviorPack, ContentHash, Registry, SCHEMA_VERSION};
 
@@ -2424,12 +2425,13 @@ impl Decode for SharedDocumentPart {
 mod edit_tests {
     use std::collections::HashSet;
 
+    use ccineud_util::math::Vec2;
     use ccineud_util::palette::PalettedContainer;
 
     use super::{ElementPortRef, Transform, WaypointNodeRef, WaypointPortRef, World, WorldError};
     use crate::content::{BuiltinContent, ContentSource};
     use crate::expression::{Function, FunctionType, Inst, Type};
-    use crate::math::{SchematicPlacement, Vec2};
+    use crate::math::SchematicPlacement;
     use crate::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
     use crate::registry::line::{Characteristics, LineDef};
     use crate::registry::tag::TagSet;

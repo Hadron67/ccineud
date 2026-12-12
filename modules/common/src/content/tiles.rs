@@ -7,7 +7,8 @@
 //! Tile display names still reference the client resource pack through stable
 //! localization keys; the server does not resolve them.
 
-use crate::math::Rgba;
+use ccineud_util::math::Rgba;
+
 use crate::registry::tag::TagSet;
 use crate::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder};
 use crate::registry::RegistryKey;

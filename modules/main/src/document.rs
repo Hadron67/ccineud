@@ -2958,7 +2958,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use ccineud_common::content::{BuiltinContent, ContentSource};
-    use ccineud_common::math::{SchematicPlacement, Transform, Vec2, Vec3};
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
     use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
     use ccineud_common::proto::s2c::{CommandResult, DocumentDelta, SaveOutcome, ServerToClient};
@@ -2972,6 +2972,7 @@ mod tests {
     use ccineud_core::config::Config;
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode};
+    use ccineud_util::math::Vec2;
     use ccineud_util::packet::{write_packet, Splitter};
     use ccineud_util::str::Str;
 

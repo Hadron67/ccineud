@@ -36,10 +36,10 @@
 //! evaluated against the element's parameters and declared output values.
 
 use ccineud_util::io::Error as CodecError;
+use ccineud_util::math::{Rect, Rgba, Vec2};
 use ccineud_util::str::Str;
 
 use crate::expression::Function;
-use crate::math::{Rect, Rgba, Vec2};
 
 use super::L10nKey;
 use super::RegistryKey;

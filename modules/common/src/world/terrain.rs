@@ -21,9 +21,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_util::math::Vec2;
 use ccineud_util::palette::{PalettedContainer, MAX_PALETTE_SIZE};
 
-use crate::math::Vec2;
 use crate::registry::tile::TileStateId;
 
 /// Position of one tile in the infinite map.

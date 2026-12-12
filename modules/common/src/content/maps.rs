@@ -6,7 +6,8 @@
 //! Preset display names still reference the client resource pack through stable
 //! localization keys; the server does not resolve them.
 
-use crate::math::Vec2;
+use ccineud_util::math::Vec2;
+
 use crate::registry::tile::{MapPreset, MapRegion, TileRegistry, TileSource, TileStateId};
 use crate::registry::{Registry, RegistryBuilder, RegistryKey};
 

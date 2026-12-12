@@ -27,7 +27,7 @@
 - 派生结构体是透明组合节点，宏不添加字段；布局状态只存在叶子和需要 rect/裁剪的容器；`title` 属于 `Dialog<T>` 容器，不是内容 struct 的字段。
 - `Vec<T>` 直接实现所有 trait；动态结构用 `Vec`/`Option`/`enum`/`Box<dyn Widget<Ctx>>`。
 - 本轮只修订本文件，不创建 crate、不改 Cargo；crate 创建与实现按本文件后续执行。
-- 共享叶子类型下沉 `ccineud-util`：`Scalar`、`Vec2<T>`、`Rect`、`Rgba` 在 `ccineud_util::math`，`InputEvent`、`Modifiers`、`PointerButton`、`Key` 在 `ccineud_util::input`；`ccineud-common::math` 重导出前者，`ccineud-client::input` 重导出后者。`Vec3`、`Aabb`、`Transform`、`SchematicPlacement` 仍留在 `ccineud-common::math`。
+- 共享叶子类型在 `ccineud-util`：`Scalar`、`Vec2<T>`、`Rect`、`Rgba` 在 `ccineud_util::math`，`InputEvent`、`Modifiers`、`PointerButton`、`Key` 在 `ccineud_util::input`。`Vec3`、`Aabb`、`Transform`、`SchematicPlacement` 属于 `ccineud-common::math`。
 - 运行时 crate 不引入外部依赖；`ccineud-ui-macros` 使用 `proc-macro2`/`quote`/`syn`，只在编译期生效。
 
 ## 工作区与 Cargo 变更
@@ -57,7 +57,7 @@
 
 `modules/util/Cargo.toml` 与 `modules/common/Cargo.toml` 不新增依赖：
 
-- util 增加 `math`、`input` 模块；common 的 `math` 改为重导出 util 类型，现有路径不变。
+- util 提供 `math`、`input` 模块；common 的 `math` 只含 `Vec3`、`Aabb`、`Transform`、`SchematicPlacement`。
 
 ## 模块划分与耦合方向
 
@@ -137,7 +137,7 @@ impl Client {
 
 ## `host.rs` 与 `gfx.rs`
 
-`ClientHost` 是平台缝，`ccineud-lib` 实现；client 不直接读时钟、文件、socket，也不创建线程。`gfx` 中的 `Vec2`/`Rect`/`Rgba` 统一来自 `ccineud_util::math`（`ccineud_common::math` 重导出同一类型），`TextAlign` 留在 `gfx`。
+`ClientHost` 是平台缝，`ccineud-lib` 实现；client 不直接读时钟、文件、socket，也不创建线程。`gfx` 中的 `Vec2`/`Rect`/`Rgba` 统一来自 `ccineud_util::math`，`TextAlign` 留在 `gfx`。
 
 ```rust
 pub trait ClientHost: RenderApi {
@@ -698,7 +698,7 @@ impl Click<ShellCtx> for Foo {
 - 请求 outbox 满/过大：`SessionError::Outbox`，弹消息，不重试、不静默丢弃。
 - 资源包热替换：下一帧按稳定键重新查找；view 不跨帧持有资源引用。
 - UI crate 只依赖 util；不得为复用 client 类型而反向依赖。需要宿主能力时用 trait（`Painter`/`TextMetrics`）或泛型参数，不把 `ClientHost`、`RenderApi`、协议类型带进 UI。
-- 共享几何/颜色/输入词汇只保留 util 中的一份；`ccineud-common::math` 对下沉类型只重导出，`ccineud-client::input` 对输入词汇只重导出，不复制同名类型，避免跨 crate 转换。
+- 共享几何/颜色/输入词汇只在 util 中定义一份，不复制同名类型，避免跨 crate 转换。
 - 派生结构体没有 layout/measure 字段：透明组合节点只转发；需要自身 rect/背景/裁剪时用显式 `#[ui::layout]` 字段或 `Dialog<T>`/`Region<T>` 容器。derive 不能添加隐藏字段。
 - `#[ui::on_click]` 默认先调用 target 的 `on_click`；如果 target 的 handler 也做业务，用 `no_child` 避免重复处理。target 的 handler 应主要是视觉/焦点等自身状态。
 - `#[ui::on_click_background]` 标在最外层拥有背景区域的 struct；内层内容结构体或普通字段不适合作为背景 fallback。若背景属于泛型 `Region<T>`，给它显式 handler 字段或由外层 struct 处理。
@@ -720,8 +720,7 @@ impl Click<ShellCtx> for Foo {
 - 对新增文件做 `rustfmt --check`
 - `rg -n "unsafe|Rc<|Arc<|RefCell|Cell<" modules/client modules/ui modules/ui-macros` 应为空
 - `cargo tree -p ccineud-ui` 只出现 `ccineud-util`；`cargo tree -p ccineud-ui-macros` 只出现 `proc-macro2`/`quote`/`syn`，无 ccineud crate；`cargo tree -p ccineud-client` 确认没有 `ccineud-core` 和 `content` feature
-- `cargo test -p ccineud-util -p ccineud-common -p ccineud-main`：确认 `Vec2`/`Rect`/`Rgba` 下沉到 util 后，`ccineud_common::math` 的旧路径与编解码结果不变
-- `rg -n "ccineud-client-macros|modules/client-macros|::ccineud_client::ui|ccineud_client::ui" modules/client modules/ui modules/ui-macros` 应为空
+- `cargo test -p ccineud-util -p ccineud-common -p ccineud-main`：确认协议与地形的编解码结果不变
 - `rg -n "ccineud-render|modules/render" doc/implementations.md doc/features.md` 应只剩有意保留的角色描述或为空
 
 只提交本次新增/修改的 client、ui、ui-macros 文件、`Cargo.toml`、`Cargo.lock` 与本次同步的文档；工作区中已有的 core/main 未提交改动不纳入提交。提交信息按仓库风格，例如 `client: split the widget ui into ccineud-ui crates`。
@@ -743,5 +742,4 @@ impl Click<ShellCtx> for Foo {
 - 不做纹理、字体图集、着色器、持久化渲染缓存、静态/动态层分离。
 - 不做菜单栏下拉、表格/数千行虚拟列表、撤销/重做、复制粘贴、拖放、右键菜单、设置对话框。
 - 不做站址/站框/线路端子/台区子框等首版文档已移出的功能。
-- 不保留 `ccineud-client-macros` 名称或兼容别名。
 - 运行时 crate 不新增外部依赖；宏 crate 的 `syn`/`quote` 只在编译期。不引入 `unsafe`、`Rc`/`Arc`/`Cell`/`RefCell`。

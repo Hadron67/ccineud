@@ -852,8 +852,6 @@ impl WorldCircuit {
 
     /// Advances the circuit by `dt` simulation seconds.
     ///
-    /// Framework note: this function is implemented here, since it's too specific. Delete this line when implementing the framework
-    ///
     /// One call covers exactly `dt` on success: it first attempts the whole
     /// remaining target (clamped to the active implicit-Euler window), and on
     /// every [`RunError::NotConverged`] retries `target/2`, `target/3`, … A
@@ -2937,7 +2935,7 @@ mod tests {
 
     use ccineud_common::content::{BuiltinContent, ContentSource};
     use ccineud_common::expression::{Function, FunctionType, Inst, Type, Value};
-    use ccineud_common::math::{SchematicPlacement, Transform, Vec2, Vec3};
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::s2c::{FrameTarget, Severity};
     use ccineud_common::proto::{DocumentIds, ObjId};
     use ccineud_common::registry::element::{
@@ -2953,6 +2951,7 @@ mod tests {
     use ccineud_core::scheme::Scheme;
     use ccineud_core::world::Circuit;
     use ccineud_util::id::Id;
+    use ccineud_util::math::Vec2;
 
     use super::{CircuitBindings, OutputTarget, StepControl, WorldCircuit};
 

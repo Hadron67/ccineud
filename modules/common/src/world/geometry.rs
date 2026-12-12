@@ -8,12 +8,13 @@
 //! server-side path and reads the behavior pack only to validate the line's
 //! endpoint and waypoint contract.
 
-use crate::math::{Transform, Vec2, Vec3};
+use crate::math::{Transform, Vec3};
 use crate::registry::model::{Model3DDef, ModelPort};
 use crate::registry::{BehaviorPack, ResourcePack};
 use crate::world::terrain::{Terrain, TilePos};
 use crate::world::{Element, ElementPortRef, Line, WaypointPortRef, World};
 use ccineud_util::id::Id;
+use ccineud_util::math::Vec2;
 
 /// One resolved attachment point in world space.
 #[derive(Copy, Clone, Debug, PartialEq)]

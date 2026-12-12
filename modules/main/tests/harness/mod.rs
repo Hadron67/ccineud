@@ -28,7 +28,7 @@ pub use host::FakeHost;
 
 use std::collections::BTreeMap;
 
-use ccineud_common::math::{SchematicPlacement, Transform, Vec2, Vec3};
+use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
@@ -46,6 +46,7 @@ use ccineud_main::game::Game;
 use ccineud_main::host::{ConnectionId, HostEvent};
 use ccineud_main::settings::Settings;
 use ccineud_util::io::{Decode, Encode};
+use ccineud_util::math::Vec2;
 use ccineud_util::packet::{write_packet, Splitter};
 
 /// Stable name of the built-in behavior pack.

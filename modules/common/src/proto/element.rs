@@ -30,10 +30,11 @@
 //! Terrain regions carry no `ObjId`; their identity is their origin.
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError};
+use ccineud_util::math::Vec2;
 use ccineud_util::str::Str;
 
 use crate::expression::Value;
-use crate::math::{SchematicPlacement, Transform, Vec2};
+use crate::math::{SchematicPlacement, Transform};
 use crate::proto::ObjId;
 use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;

@@ -16,9 +16,9 @@
 //! terrain initialization is configured, and a [`MapPreset`] bundles a named set
 //! of finite regions for the "new document" menu.
 
+use ccineud_util::math::{Rgba, Vec2};
 use ccineud_util::palette::PalettedContainerElem;
 
-use crate::math::{Rgba, Vec2};
 use crate::registry::tag::TagSet;
 
 use super::{L10nKey, RegistryBuildError, RegistryKey};

@@ -15,7 +15,9 @@
 //!   traits for the data types of the higher layers;
 //! * [`palette`]: the [`palette::PackedIntArray`] bit packer and
 //!   [`palette::PalettedContainer`], which store chunk terrain as a palette
-//!   plus packed indices (or raw values in direct mode).
+//!   plus packed indices (or raw values in direct mode);
+//! * [`math`]: plain geometric and colour value types (vectors, rectangles
+//!   and colours) shared by the simulation and the renderer.
 //!
 //! Handles carry no generation counter: deleting an object and inserting a new
 //! one may reuse its slot, so an old handle can silently address the new
@@ -28,6 +30,7 @@ pub mod bitset;
 pub mod codec;
 pub mod id;
 pub mod io;
+pub mod math;
 pub mod packet;
 pub mod palette;
 pub mod set;

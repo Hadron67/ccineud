@@ -15,9 +15,10 @@
 //! world transform of the object maps them into the world.
 
 use ccineud_util::io::Error as CodecError;
+use ccineud_util::math::{Rgba, Vec2};
 
 use crate::expression::Function;
-use crate::math::{Aabb, Rgba, Vec2, Vec3};
+use crate::math::{Aabb, Vec3};
 
 use super::L10nKey;
 use super::RegistryKey;

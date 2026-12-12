@@ -1685,6 +1685,7 @@ impl Decode for ContentHash {
 #[cfg(test)]
 mod tests {
     use ccineud_util::io::{Decode, Encode, Error as CodecError};
+    use ccineud_util::math::{Rgba, Vec2};
 
     use super::element::InternalNet;
     use super::tile::{
@@ -1692,7 +1693,6 @@ mod tests {
         TileState, TileStateId,
     };
     use super::{L10nKey, Registry, RegistryBuildError, RegistryKey, TagDef};
-    use crate::math::{Rgba, Vec2};
     use crate::registry::tag::TagSet;
 
     #[cfg(feature = "content")]

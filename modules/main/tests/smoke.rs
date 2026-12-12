@@ -5,7 +5,6 @@
 
 mod harness;
 
-use ccineud_common::math::Vec2;
 use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
@@ -17,6 +16,7 @@ use ccineud_common::world::{DocId, SimState};
 use ccineud_main::content::BuiltinProvider;
 use ccineud_main::host::HostEvent;
 use ccineud_util::io::Decode;
+use ccineud_util::math::Vec2;
 use ccineud_util::packet::{write_packet, Splitter};
 
 use harness::{Client, Harness, ELEMENT_BUS, PACK, PRESET_FLAT};
