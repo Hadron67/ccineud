@@ -2357,6 +2357,11 @@ impl ServerWorkspace {
 
     /// Advances the whole workspace by one tick.
     ///
+    /// Called once per logic tick with the events buffered up to that tick, so
+    /// the batch contains the clock notification that scheduled it and every
+    /// document is ticked; the composition root does not call this method for a
+    /// loop iteration that schedules no tick.
+    ///
     /// This is the document owner and the only place that enumerates documents.
     /// It also owns the host file requests of its documents: it queues a read or
     /// write on the shared [`FileIoManager`] and handles the matching completion
@@ -2532,14 +2537,9 @@ impl ServerWorkspace {
             }
         }
 
-        let has_clock = events
-            .iter()
-            .any(|event| matches!(event, HostEvent::Clock { .. }));
-        if has_clock {
-            let info = clock.info();
-            for (doc, document) in self.ws.docs.iter_mut() {
-                let _ = ServerDocumentPart::tick(*doc, document, &info, conn);
-            }
+        let info = clock.info();
+        for (doc, document) in self.ws.docs.iter_mut() {
+            let _ = ServerDocumentPart::tick(*doc, document, &info, conn);
         }
 
         for intent in &file_intents {
@@ -3740,7 +3740,8 @@ mod tests {
             .expect("the replay stream follows");
         assert!(introduction_index < first_update);
 
-        // Run the document for five clock ticks; each one advances 0.1 s.
+        // The tick that applies `Run` already advances 0.1 s; five more clock
+        // ticks advance the same.
         let request = RequestId::new(3);
         server.command(
             client,
@@ -3774,7 +3775,7 @@ mod tests {
             )
         };
         assert!(
-            (live_time - 0.5).abs() < 1e-9,
+            (live_time - 0.6).abs() < 1e-9,
             "simulation time is {live_time}"
         );
         assert_eq!((live_elements, live_lines), (2, 1));
@@ -3791,6 +3792,16 @@ mod tests {
             },
         );
         server.tick(Vec::new());
+        let saved_time = server
+            .workspace
+            .ws
+            .get(doc)
+            .expect("the document stays open")
+            .shared
+            .world
+            .data
+            .sim
+            .time;
         assert_eq!(server.host.writes.len(), 1, "one host write is queued");
         let (_, written_path, bytes) = server.host.writes[0].clone();
         assert_eq!(written_path.as_ref(), path);
@@ -3826,7 +3837,10 @@ mod tests {
             decoded.shared.world.data.terrain,
             live.shared.world.data.terrain
         );
-        assert!((decoded.shared.world.data.sim.time - live_time).abs() < 1e-12);
+        assert!(
+            (decoded.shared.world.data.sim.time - saved_time).abs() < 1e-12,
+            "the bytes carry the time of the tick that encoded them"
+        );
         assert_eq!(
             decoded.shared.world.data.sim.status,
             DocumentStatus::Paused,

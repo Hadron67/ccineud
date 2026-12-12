@@ -1309,8 +1309,7 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
 - **类型合并**：删除 `Clock`；`TickRateManager` 同时持有 `target_tps`、`ticks`、上一个 tick 的
   `last_millis`、`wall_dt_ms` 与下一次 tick 的 `next_millis`。`tick` / `info` / `target_tps` /
   `set_target_tps` 的行为与签名不变（`info` 的 `ticks` 语义改为「已完成的逻辑 tick 数」）；
-  `document::ServerWorkspace::tick` 与各测试的 `TestServer` 只换了类型名，工作区的 `has_clock`
-  门控保留（手工 tick 的测试仍依赖它）。
+  `document::ServerWorkspace::tick` 与各测试的 `TestServer` 只换了类型名。
 - **调度规则（新增 `TickRateManager::due`）**：首个 Clock 通知立即 tick；此后 `now >=
   next_millis` 才 tick，到期后 `next += 周期` 以保留余数（16 ms 通知在 1 s 内仍是 10 次 tick）；
   长间隔只 tick 一次、`next` 重挂到 `now + 周期`（不追帧）；比较留 `1e-6 ms` 的浮点余量；
@@ -1321,6 +1320,12 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
   `mem::take(&mut pending)` 作为批次调用 `tick`（调用后即清空）；本批没有 Clock 或未到期则直接返回。
   `Game::tick` 的函数体不变；`shutdown` 一并清空 `pending`。消息时延因此为「等到下一个 tick」，
   命令再等一个 tick 被工作区应用；运行中的文档在被应用命令的那个 tick 里就推进。
+- **删除冗余门控**：`ServerWorkspace::tick` 里原先按批次是否含 `HostEvent::Clock` 决定是否跑文档
+  tick；现在只有 `Game::main_loop` 在 tick 到期时才会调用它、批次必然含该 Clock，检查已无意义，
+  已删除，改为在 `ServerWorkspace::tick` 的 doc 里写明「每个逻辑 tick 调用一次、批次含调度它的
+  Clock 通知」的契约。文档单测的 `TestServer` 手工派发成员 tick，删除后它的结算迭代也会推进运行中
+  的文档，`a_document_round_trips_through_the_workspace_and_storage` 的时间期望与保存字节时间
+  随之调整（保存字节取编码所在 tick 的仿真时间）。
 - **测试 harness**：`tick` 保持「一次迭代、恰好这些事件」的原始语义；新增私有 `tick_with_clock`
   （推进脚本时钟并发一个 Clock）与 `clock_tick_after(ms)`；`connect` / `disconnect` / `deliver` /
   `complete_files` / `clock_tick` 改为带 Clock 的迭代，`idle_tick` 保持无事件、无 tick；命令辅助
