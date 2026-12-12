@@ -11,7 +11,7 @@
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::{ContentPackInfo, PresetInfo, RequestId};
 use ccineud_common::world::DocId;
-use ccineud_ui::{Button, Label, Region, Row, Select, TextInput};
+use ccineud_ui::{Button, ClickEvent, Label, Region, Row, Select, TextInput};
 use ccineud_ui_macros::Widget;
 
 use crate::document::ClientWorkspace;
@@ -132,7 +132,15 @@ struct AppUi {
 #[ui(ctx = ShellState, layout = row)]
 struct TabBar {
     #[ui(widget)]
+    #[ui(on_click = Self::on_btn_clicked, path = children[..])]
     tabs: Row<Vec<Button>>,
+}
+
+impl TabBar {
+    /// Activates the tab at `index`.
+    fn on_btn_clicked(&mut self, _ctx: &mut ShellState, _index: usize, _event: &ClickEvent) {
+        todo!()
+    }
 }
 
 /// Main toolbar.

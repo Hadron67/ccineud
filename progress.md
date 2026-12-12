@@ -1378,3 +1378,33 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
 - **遗留**：所有函数体仍为 `todo!()`，derive 目前只生成 trait 面与字段约束，尚未生成
   `clear_focus`/命中顺序/父级 handler 的真实分派；控件集是首版最小集；文档要求的
   `modules/client/tests/widget_ui` 展开测试待在实现 derive 分派后补上。
+
+## 阶段 19：Widget derive 的 on_click 路径分派
+
+- **范围**：给 `#[ui(on_click = ...)]` 增加 `path` 修饰项，解决 `TabBar { tabs: Row<Vec<Button>> }`
+  这类动态列表只能把事件交给整个字段、handler 拿不到被点中下标的问题。改动
+  `modules/ui-macros`、`modules/client/src/shell.rs`、框架文档、`progress.md`，并新增宏单测与
+  `modules/client/tests/widget_ui.rs`。
+- **语法**：`#[ui(on_click = Self::handler, path = children[..])]`。`path` 与 `no_child` 一样是
+  `on_click` 的修饰项，可以分散在多个 `#[ui(...)]` 里；`path` 只能出现一个 `[..]` 且必须在末尾，
+  `path`/`no_child` 缺少 `on_click` 时报错。handler 签名为
+  `fn(&mut self, ctx: &mut C, index: usize, event: &ClickEvent)`。
+- **为什么不用 `#[ui::on_click(...)]`**：derive helper 属性名只能是单段标识符，`attributes(ui)`
+  只注册 `ui`；`#[ui::on_click(...)]` 会被当成普通属性路径而无法解析。也没有采用
+  `on_click = { method = ..., path = ... }`：多一层花括号且 `method =` 冗余。
+- **生成策略**：路径是相对被标注字段的真实字段访问，宏直接生成
+  `self.<field>.<path>.iter().rposition(...)` 和下标访问；`[..]` 目标必须是切片类集合。命中时只调用
+  被点中元素的 `on_click`（`no_child` 时跳过），再调用父级 handler；集合按反向顺序扫描。没有新增
+  `ccineud-ui` trait/类型（避免为所有容器实现路径分派），也没有改字段布局。
+- **同时补上的分派**：生成的 `Click::on_click` 现在包含 `clear_focus`、反向字段命中、父级
+  handler、`no_child`、`on_click_background` 与 enum 转发；`Focus::clear_focus` 生成字段转发。
+  Measure/Layout/Render/HitTest/Input/is_focused 仍为 `todo!()`（框架期）。
+- **限制**：enum variant 字段上的 `on_click`/`on_input`/`path`/`no_child` 与 enum 的
+  `on_click_background` 在展开期报错；`on_input` 暂不支持 `path`；泛型路径字段需要自己补元素类型的
+  `HitTest`/`Click<C>` 约束；路径中的 `Option`/tuple 等非切片集合不支持。元素 `on_click` 不应在点击时
+  增删集合元素，否则父级 handler 拿到的 `index` 可能失效。
+- **验证**：`cargo test -p ccineud-ui-macros` 14 passed；`cargo test -p ccineud-client --test widget_ui`
+  9 passed；`cargo test --workspace` 423 passed、0 failed、4 ignored；`cargo clippy -p ccineud-client
+  -p ccineud-ui -p ccineud-ui-macros --all-targets` 无 error；改动文件通过 `rustfmt --check`。
+- **遗留**：控件与布局的 `todo!()` 仍未实现，真实 UI 还不可运行；`widget_ui` 用本地 stub 控件验证
+  宏分派；后续若要支持多层通配路径或 `on_input` 下标，需要重新设计路径返回值/参数形式。
