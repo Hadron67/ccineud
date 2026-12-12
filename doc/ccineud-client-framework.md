@@ -26,7 +26,8 @@
 - UI 是具体类型树；`#[derive(Widget)]` 生成 Measure/Layout/Render/HitTest/Focus 和 `Click<C>`/`Input<C>` 分派；`Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 承载动态节点。
 - 事件 handler 是父节点上的方法，拿 `&mut self` 和 `&mut C`；`C` 是上层应用传入的上下文，UI 不施加任何约束，handler 直接借它修改应用数据。父节点生成的 `on_click` 默认先调用 target 的 `on_click`，再调用父级 handler；背景 handler 标在最外层拥有背景区域的 struct 上。
 - UI crate 不定义命令队列、剪贴板、时钟等上下文类型；应用把需要的数据放进自己的 `C`（client 用 `ShellState`）。
-- 派生结构体是透明组合节点，宏不添加字段；布局状态只存在叶子和需要 rect/裁剪的容器；`title` 属于 `Dialog<T>` 容器，不是内容 struct 的字段。
+- 派生结构体是透明组合节点，宏不添加字段；布局状态只存在叶子和需要 rect 的容器；`title` 属于 `Dialog<T>` 容器，不是内容 struct 的字段。
+- 渲染控件时不限制控件的渲染范围：布局规则一般应保证子控件不会渲染出父控件的范围，但真的越界也不会被裁剪。`RenderApi` 不提供 scissor，`Painter` 也没有 clip 栈。
 - `Vec<T>` 直接实现所有 trait；动态结构用 `Vec`/`Option`/`enum`/`Box<dyn Widget<C>>`。
 - 本轮只修订本文件，不创建 crate、不改 Cargo；crate 创建与实现按本文件后续执行。
 - 共享叶子类型在 `ccineud-util`：`Scalar`、`Vec2<T>`、`Rect`、`Rgba` 在 `ccineud_util::math`，`InputEvent`、`Modifiers`、`PointerButton`、`Key` 在 `ccineud_util::input`。`Vec3`、`Aabb`、`Transform`、`SchematicPlacement` 属于 `ccineud-common::math`。
@@ -186,7 +187,6 @@ pub trait RenderApi {
     fn clear(&mut self, color: Rgba);
     fn set_transform(&mut self, transform: &Mat4);
     fn set_depth_test(&mut self, enabled: bool);
-    fn set_scissor(&mut self, rect: Option<Rect>);
     fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]);
     fn draw_text(&mut self, text: &TextRun<'_>);
 }
@@ -199,8 +199,8 @@ pub fn screen_transform(viewport: Rect) -> Mat4;
 - `RenderApi::set_transform` 指定后续 `draw`/`draw_text` 的当前空间 → 裁剪空间矩阵：后端计算 `m × pos`，再按 `w` 做齐次除法。裁剪空间为 x,y ∈ [-1,1]、y 向上、z ∈ [-1,1]（GLSL/WebGL 约定），深度测试比较 `z/w`；`w <= 0` 或坐标非有限的顶点不绘制。矩阵只影响坐标，不影响颜色与字号。
 - `TextRun { pos: Vec4<f32>, text: &str, size: f32, color: Rgba, align: TextAlign }`：矩阵只变换锚点，`size` 始终是屏幕逻辑像素，`align` 在屏幕空间按字号生效；宿主只负责字形光栅化。
 - `screen_transform(viewport: Rect)` 把逻辑像素矩形（左上原点、y 向下、z=0）映到裁剪空间；3D/单线图标签先投影到屏幕再用它绘制，控件 UI 也用它。
-- `set_scissor` 接收逻辑像素矩形，与当前 `Mat4` 无关。
-- `Painter` 定义在 `ccineud-ui`：`rect`、`line`、`text`、`push_clip`、`pop_clip`；`text` 左对齐，不接收 `TextAlign`。`HostPainter<'a, H>` 实现 `ccineud_ui::Painter`，内部用 `screen_transform` 设置屏幕矩阵、关闭深度、用 scissor 维护裁剪栈；UI 不直接接触 `RenderApi`。
+- `RenderApi` 没有裁剪矩形（不提供 scissor）：绘制范围只由顶点坐标与 viewport 决定，UI 不做裁剪。布局规则一般能保证子控件落在父控件范围内，越界也照常绘制、不被裁剪。
+- `Painter` 定义在 `ccineud-ui`：`rect`、`line`、`text`；`text` 左对齐，不接收 `TextAlign`。`HostPainter<'a, H>` 实现 `ccineud_ui::Painter`，内部用 `screen_transform` 设置屏幕矩阵、关闭深度；UI 不直接接触 `RenderApi`。
 - `Viewport { width, height, scale }` 为逻辑像素；DPI 由宿主处理。
 
 `ClientEvent`：
@@ -383,7 +383,7 @@ UI 是由具体类型组成的静态树：
 - tuple/`Row`/`Columns`/`Vec` 组合静态子树；
 - `Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 承载动态节点；
 - `#[derive(Widget)]` 生成基础 trait 和 `Click<C>`/`Input<C>` 分派；
-- 布局状态只存在叶子和需要 chrome/裁剪的容器，派生结构体是透明组合节点。
+- 布局状态只存在叶子和需要 chrome 的容器，派生结构体是透明组合节点。
 
 下文的 `Vec2`/`Rect`/`Rgba` 均来自 `ccineud_util::math`；`Painter` 与 `TextMetrics` 由本 crate 定义，分别由 client 的 `HostPainter` 与宿主的字体度量实现实现。
 
@@ -446,12 +446,10 @@ pub trait Painter {
     fn rect(&mut self, rect: Rect, color: Rgba);
     fn line(&mut self, from: Vec2<f32>, to: Vec2<f32>, width: f32, color: Rgba);
     fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba);
-    fn push_clip(&mut self, rect: Rect);
-    fn pop_clip(&mut self);
 }
 ```
 
-`Measure` 只算尺寸，`Layout` 才算位置；叶子在 `layout` 里保存 `self.rect = rect`，容器在 `layout` 里算 child rect 并调用 `child.layout(child_rect, cx)`。派生结构体不需要自己的 `rect`，除非它自己画背景/裁剪/整块命中。
+`Measure` 只算尺寸，`Layout` 才算位置；叶子在 `layout` 里保存 `self.rect = rect`，容器在 `layout` 里算 child rect 并调用 `child.layout(child_rect, cx)`。派生结构体不需要自己的 `rect`，除非它自己画背景/整块命中。
 
 `RenderCtx` 持 `&mut dyn Painter` 和 `&Theme`；`Theme` 只含 UI 颜色与字号，地图/单线图配色仍在 `view` 内部，不引入跨层主题类型。`TextMetrics` 由宿主字体实现，`MeasureCtx` 用它算文本尺寸；`Painter::text` 左对齐，控件用 `TextMetrics` 计算居中/右对齐的位置，因此 UI 不依赖 `gfx::TextAlign`。
 
@@ -517,7 +515,7 @@ pub struct Stack<T> { pub children: T }
 - `Button::on_click` 更新 `pressed` 等自身视觉状态；业务动作由父级 handler 做。`TextInput::on_click` 设置 `focused = true`；`TextInput::on_input` 处理文本和键盘。叶子控件对任意 `C` 实现事件 trait，`C` 不进入自身状态。
 - 焦点由控件自身的 `focused` 状态表示，不使用全局 ID：生成的父级 `on_click` 先调用 `self.clear_focus()`，再让 target 的 `on_click` 把自己设为 focused。`Focus::is_focused` 供 `Input` 分派；容器/`Vec`/`Box`/enum 转发。
 - `Dialog<T>` 的标题属于容器；内容结构体不写 `title` 字段。
-- `Region<T>` 是 shell 的绝对布局单元：shell 每帧更新它的 `rect`；`Region` 用自己的 `rect` 裁剪、命中和渲染。`Stack<T>` 给每个 child 同一个窗口矩形，常与 `Region` 搭配。
+- `Region<T>` 是 shell 的绝对布局单元：shell 每帧更新它的 `rect`；`Region` 用自己的 `rect` 命中和渲染。`Stack<T>` 给每个 child 同一个窗口矩形，常与 `Region` 搭配。
 - 中央 3D/单线图不是 `Region` 的一部分：shell 在 viewport 矩形里先画视图，再把标签栏/工具栏/面板等 `Region` 覆盖上去。
 
 ### tuple、Vec、Box、Option、enum
@@ -598,7 +596,7 @@ struct AppUi {
 }
 ```
 
-`AppUi` 是静态类型树；`Region` 的 rect 由 shell 每帧按 viewport 更新，`Stack` 布局把窗口矩形传给每个 child，`Region` 用自己的 rect 裁剪/命中。`TabBar`/`Toolbar`/`BuildPanel`/`Inspector`/`LogPanel`/`StatusBar` 是 shell 私有的具体控件类型（内部用 `Row`/`Columns`/`Vec`/`Box<dyn Widget<ShellState>>` 等组合）。`DialogState` 是 `#[derive(Widget)]` 的 enum（`#[ui(ctx = ShellState)]`，`None`/`New`/`Open`/`Message`/`Custom(Box<dyn Widget<ShellState>>)`），打开/关闭对话框只切换 variant，不重建树。
+`AppUi` 是静态类型树；`Region` 的 rect 由 shell 每帧按 viewport 更新，`Stack` 布局把窗口矩形传给每个 child，`Region` 用自己的 rect 命中。`TabBar`/`Toolbar`/`BuildPanel`/`Inspector`/`LogPanel`/`StatusBar` 是 shell 私有的具体控件类型（内部用 `Row`/`Columns`/`Vec`/`Box<dyn Widget<ShellState>>` 等组合）。`DialogState` 是 `#[derive(Widget)]` 的 enum（`#[ui(ctx = ShellState)]`，`None`/`New`/`Open`/`Message`/`Custom(Box<dyn Widget<ShellState>>)`），打开/关闭对话框只切换 variant，不重建树。
 
 `frame` 的顺序：
 
@@ -639,7 +637,7 @@ struct AppUi {
 - `#[ui::on_click(Self::handler)]`：给该子控件加父级 handler。命中时**默认先调用 `target.on_click(ctx, event)`**，再调用 `Self::handler`；target 先更新自身视觉/焦点状态。
 - `#[ui::on_click(Self::handler, no_child)]`：跳过 target 的自动 `on_click`，只调用父级 handler；用于 target 的 `on_click` 也做业务、避免重复处理的场景。
 - `#[ui::on_input(Self::handler)]`：键盘/文本 handler；聚焦时先调用 target 的 `on_input`，再调用父级 handler。
-- `#[ui::layout]`：该字段保存结构体自己的 rect；只有结构体需要背景/裁剪/整块命中时才加。它是用户显式字段，宏不添加字段。
+- `#[ui::layout]`：该字段保存结构体自己的 rect；只有结构体需要背景/整块命中时才加。它是用户显式字段，宏不添加字段。
 
 struct/enum 属性：
 
@@ -711,7 +709,7 @@ impl Click<AppState> for Foo {
 - 一帧内只有 `ClientHost::begin_frame` 与 `end_frame` 之间允许绘制；所有绘制最终由 `RenderApi` 完成，控件 UI 经 `ccineud_ui::Painter`/`HostPainter` 适配。
 - 地图：视图的 `view_projection` 矩阵 + 深度测试；先画地形/模型/线路，再切 `screen_transform`（关闭深度）画标签和选中覆盖层。
 - 单线图：俯视的 `view_projection` 矩阵 + 深度测试（或关闭）；符号/线路/节点，再切 `screen_transform`（关闭深度）画标签。
-- 控件 UI：`screen_transform`、关闭深度、`HostPainter` 的 scissor 裁剪；`HostPainter` 把 `ccineud_ui::Painter` 适配到 `RenderApi`。在 view 之后绘制。UI 是静态类型树：每帧 `measure/layout`（或 layout dirty 时）→ `on_click`/`on_input` → `render`。`Region` 在 viewport 周围绝对定位，中央 3D/单线图先画。
+- 控件 UI：`screen_transform`、关闭深度；`HostPainter` 把 `ccineud_ui::Painter` 适配到 `RenderApi`，不做裁剪。在 view 之后绘制。UI 是静态类型树：每帧 `measure/layout`（或 layout dirty 时）→ `on_click`/`on_input` → `render`。`Region` 在 viewport 周围绝对定位，中央 3D/单线图先画。
 - 输入：宿主事件 → `ClientEvent::Input(ccineud-util 的 InputEvent)` → `client::input` 更新 `InputState` → view 与 shell/ui 共享事件流；UI 只从事件流读取边沿。协议与存档不参与 UI。
 - 批处理：按材质/图元类型合并相邻 `draw` 调用；顶点是四维齐次坐标，同一批次内 `set_transform` 不变；不产生每帧对象树之外的临时几何缓存；后续可按 doc 要求加静态层/动态层缓存，但框架不预先引入。
 - 后端只需要实现三角形/线段、四维齐次顶点和文本光栅化；坐标变换由 `Mat4` 与齐次除法完成；Canvas2D 与 WebGL2 共用该接口。
@@ -731,12 +729,12 @@ impl Click<AppState> for Foo {
 - 资源包热替换：下一帧按稳定键重新查找；view 不跨帧持有资源引用。
 - UI crate 只依赖 util；不得为复用 client 类型而反向依赖。需要宿主能力时用 trait（`Painter`/`TextMetrics`）或泛型参数，不把 `ClientHost`、`RenderApi`、协议类型带进 UI。
 - 共享几何/颜色/输入词汇只在 util 中定义一份，不复制同名类型，避免跨 crate 转换。
-- 派生结构体没有 layout/measure 字段：透明组合节点只转发；需要自身 rect/背景/裁剪时用显式 `#[ui::layout]` 字段或 `Dialog<T>`/`Region<T>` 容器。derive 不能添加隐藏字段。
+- 派生结构体没有 layout/measure 字段：透明组合节点只转发；需要自身 rect/背景时用显式 `#[ui::layout]` 字段或 `Dialog<T>`/`Region<T>` 容器。derive 不能添加隐藏字段。
 - `#[ui::on_click]` 默认先调用 target 的 `on_click`；如果 target 的 handler 也做业务，用 `no_child` 避免重复处理。target 的 handler 应主要是视觉/焦点等自身状态。
 - `#[ui::on_click_background]` 标在最外层拥有背景区域的 struct；内层内容结构体或普通字段不适合作为背景 fallback。若背景属于泛型 `Region<T>`，给它显式 handler 字段或由外层 struct 处理。
 - 如果容器的 `hit_test` 覆盖整个 Region，它会消费该区域的点击，外层 `on_click_background` 不会再执行；背景 handler 应放在该容器自身（或其内容 struct）上。需要向外层冒泡时，把 `on_click` 改成返回 `bool` 或让容器的 `hit_test` 只命中实际子控件。
 - viewport 指针事件不经过 `AppUi` 的 background handler；否则中央视图点击会被 UI 吃掉。shell 只把 viewport 之外的指针事件交给 `app.on_click`。
-- 命中测试必须在 layout 之后；裁剪/scroll 中的 target 要检查 visible rect，否则区域外会误命中。
+- 命中测试必须在 layout 之后；target 用自身 rect 判断命中，渲染越界不会扩大或转移命中区域。
 - `Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 只要求被装箱的 widget 类型满足默认 `'static`，`C` 本身不受限；`C` 可以是应用状态、自建上下文或 `&mut AppState`，但不能借用拥有控件树的那个结构体自身（自引用借用），应用状态应放成与控件树并列的字段（shell 的 `ShellState`）。若 `C` 含生命周期，含 `C` 的 trait object 类型也会带上该生命周期，需要跨帧保存动态节点时改用拥有型 `C`。UI crate 不定义命令队列/剪贴板/时钟：请求由应用在 `C` 中收集（shell 收集在 `ShellState::commands`）。动态列表不能静态写 `self.items[i]` 的 target；target 整个 `Vec`/`Box`，在 handler 中按位置查找或委托 item 的 `on_click`。
 - handler 改变影响布局的字段时，把 `layout_dirty` 置位；否则下一帧 rect 不会更新。焦点/文本光标状态保存在控件自身，modal 打开时只把事件交给 modal。
 - 所有用户可达路径不得 panic；不使用 `unwrap`/`expect` 处理协议/资源数据。
@@ -774,6 +772,7 @@ impl Click<AppState> for Foo {
 - 不做 derive 扫描 `impl` 块；target/handler 只通过字段属性声明。
 - 不做宏添加隐藏布局字段；不自动把普通字段绑定到控件。
 - 不做纹理、字体图集、着色器、持久化渲染缓存、静态/动态层分离。
+- 不做控件渲染裁剪：不提供 scissor/clip 栈，越界绘制照常输出。
 - 不做相机对象、相机栈或每对象相机：`gfx` 只提供 `Vec4`/`Mat4`/`screen_transform`/`RenderApi` 等渲染词汇，没有 `Camera`；`ViewCamera` 只存在于 view 内部。
 - 不做菜单栏下拉、表格/数千行虚拟列表、撤销/重做、复制粘贴、拖放、右键菜单、设置对话框。
 - 不做 UI 侧事件上下文抽象（`UiContext`、`Ctx<Cmd>` 之类）：`Click<C>`/`Input<C>` 的 `C` 只由上层应用定义，需要的数据由应用自己放进 `C`。
