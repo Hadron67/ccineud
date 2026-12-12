@@ -9,6 +9,27 @@
 //! There is no blob envelope here: versioning, digests and cross-checks between
 //! a configuration, a netlist and a state belong to the upper layer that
 //! composes these codecs.
+//!
+//! # Coverage
+//!
+//! The module encodes the simulation value types (`Scheme`, `Channel`, `HMode`,
+//! source forms and matrices), the initial-value plan, [`Config`], every
+//! built-in [`ElementData`] variant, [`Node`], [`Element`], [`Netlist`] and the
+//! run [`State`]. The encoding is little-endian and length-prefixed; the layout
+//! is an implementation detail, not a stable file format, so a reader and a
+//! writer of the same crate version are assumed.
+//!
+//! A netlist containing [`ElementData::Dynamic`] cannot be encoded as data: a
+//! trait object has no wire representation, so encoding returns
+//! [`ccineud_util::io::Error::Unsupported`]. An upper layer that wants to save
+//! such a circuit must persist `(factory id, parameter blob)` and rebuild the
+//! object itself. [`State`] holds only the progress (solutions, `u`, `phi`,
+//! `omega`, countdown); measurements, `z`, output columns and the compiled/
+//! numeric products are derived and deliberately not saved. The state carries
+//! no netlist or layout fingerprint, so a decoded state can only be checked
+//! against the layout it is installed into (see
+//! [`Circuit::from_netlist_and_state`](crate::world::Circuit::from_netlist_and_state)).
+//! Cross-object integrity is the envelope's job.
 
 use crate::config::{Config, HMode, InitTarget, InitialPlan, InitialValue, Segment};
 use crate::field::Complex64;

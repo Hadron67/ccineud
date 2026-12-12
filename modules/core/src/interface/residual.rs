@@ -8,8 +8,21 @@
 //! elements of one component comes from the `H_y` block between the measured
 //! slots of one element and the source slots of another.
 //!
+//! The assembly walks the elements of the component in compiled order. For each
+//! element it copies the local `dF/du` into the diagonal block and the residual
+//! into the component right-hand side, then, for every element that declares
+//! sources, multiplies the compressed `H_y` block (this element's measurement
+//! rows x the other element's source columns) by `dg/du` of the other element
+//! and adds the product to this row block. Elements with neither measurements
+//! nor sources contribute only their diagonal block.
+//!
+//! The component layout is derived in `compile`: its `u_ranges`, `u_global` and
+//! element order are fixed there, so the assembly never searches for an
+//! element's slot and never depends on hash order.
+//!
 //! Every intermediate matrix lives in the [`InterfaceWorkspace`] and is grown
-//! to the largest component seen; one assembly does not allocate.
+//! to the largest component seen; one assembly does not allocate. The workspace
+//! is sized from the compiled product, so a component can never exceed it.
 
 use std::ops::Range;
 

@@ -1,10 +1,33 @@
 //! Evaluation contexts and the preallocated work buffer.
 //!
 //! The three interface-side evaluations share one read-only context type per
-//! visibility level. `SourceCtx` cannot see this step's `y`, which makes "the
-//! source value may not depend on the current measurement" a type-level fact.
-//! Results are written into [`Work`], which is sized once per element from the
-//! declaration, so the evaluation path allocates nothing.
+//! visibility level. [`SourceCtx`] cannot see this step's `y`, which makes "the
+//! source value may not depend on the current measurement" a type-level fact;
+//! [`ResidualCtx`] adds `y` and `y_prev`; [`OutputCtx`] carries no step
+//! parameters at all, because output columns are also recomputed outside a step
+//! (after an edit, after `reset`) and may only depend on the solution, the
+//! interface vectors and the scratch buffer.
+//!
+//! `self` already holds the element's parameters, so the contexts never contain
+//! element data, a network index or a block index. Results are written into
+//! [`Work`], which is sized once per element from the declaration, so the
+//! evaluation path allocates nothing.
+//!
+//! The three passes always walk the elements in ascending `Id<Element>` order,
+//! which is part of the determinism contract.
+//!
+//! # Visibility levels
+//!
+//! ```text
+//! SourceCtx   dt, scheme, omega, phi, u, u_prev, work
+//! ResidualCtx SourceCtx + y, y_prev
+//! OutputCtx   channel, u, u_prev, y, y_prev, x (own slice), work
+//! ```
+//!
+//! `omega` and `phi` are part of the source/residual contexts because the
+//! discrete swing equations need `p*Omega - omega` and elements express phase
+//! relative to the reference frame. Changes of `omega`/`phi` never rebuild
+//! anything; an element reads the new values in its next evaluation.
 
 use crate::field::Complex64;
 use crate::linalg::Mat;
@@ -76,6 +99,11 @@ impl Work {
 }
 
 /// Context of `sources`: no access to this step's measurements.
+///
+/// A source value may be a function of `u`, `u_prev`, `dt`, the scheme,
+/// `omega`, `phi` and the parameters, never of the current `y`. A source that
+/// must follow a measurement has to be promoted to an interface unknown with
+/// its own residual instead.
 #[derive(Debug)]
 pub struct SourceCtx<'a> {
     /// Step size.

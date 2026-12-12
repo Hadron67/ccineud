@@ -5,6 +5,22 @@
 //! validated against that product, and a decoded state can only be compared
 //! after both exist. Argument and lifecycle preconditions are programme errors
 //! and panic instead (see the crate documentation).
+//!
+//! The boundary uses narrow error types:
+//!
+//! * [`CompileError`] — `load`, `finish_edits` and `compact`;
+//! * [`InvalidInitialPlan`] — `reset` (and the plan branch of `CompileError`);
+//! * [`RestoreError`] — `from_netlist_and_state`;
+//! * [`crate::run::RunError`] — `advance`;
+//! * [`crate::solve::NumericError`] and
+//!   [`crate::interface::NewtonFailure`] — internal numeric/interface failures,
+//!   converted into `RunError` at the step boundary;
+//! * [`crate::config::ConfigError`] — `Config::validate`.
+//!
+//! Structural problems are [`crate::diag::Diagnostics`] (a list, not a
+//! fail-fast error), because one pass reports every problem it can find and the
+//! UI highlights each target handle. A failed operation never leaves a partial
+//! product: the previous product, state and `topo_epoch` stay in place.
 
 use crate::diag::Diagnostics;
 

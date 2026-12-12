@@ -2,6 +2,18 @@
 //!
 //! `b0 = C x_n + E s(t) + bias`, and the two triangular solves that use the
 //! numeric factors (`x0 = K^{-1} b0`, then `x_{n+1} = K^{-1}(b0 + B z)`).
+//!
+//! `C x_n` is a sparse multiplication over the previous committed solution;
+//! `E s(t)` is read from the per-element coefficient slices of the elements
+//! that own `Data` source columns. `Data` values are refreshed when the numeric
+//! product is built, not every step, so the step only reads the small per-block
+//! `data_columns` table and does not walk the netlist.
+//!
+//! The two solves are per block: `solve_dc`/`solve_ac` walk the existing blocks
+//! and call the numeric factors with the block's slice of the right-hand side.
+//! A skipped block has no entries and contributes nothing to the global vector.
+//! `HMode::Full` skips the second solve entirely and instead applies the full
+//! sensitivity to `z` (see [`crate::solve::factor`]).
 
 use crate::compile::Compiled;
 use crate::field::Complex64;

@@ -5,6 +5,101 @@
 //! at compile time). Every edit method only checks its own local preconditions;
 //! structural checks and recompilation are deferred to `finish_edits` on the
 //! `Circuit`.
+//!
+//! # Handles and slots
+//!
+//! Handles are plain `u32` slot indices without generation counters. Nodes and
+//! elements can be deleted, so they live in [`Slab`]s with a free list: an
+//! insertion pops the free head (or appends), a deletion pushes the slot back.
+//! Because no generation is stored, an old handle whose slot is still vacant is
+//! rejected, but an old handle whose slot has been reused silently addresses
+//! the new object. The caller owns handle lifetime: drop handles after
+//! deletion, remap after [`Netlist::compact`], and rebuild the handle list after
+//! loading. Iteration is always in ascending index order, so determinism never
+//! depends on hashing or allocation order.
+//!
+//! Compilation output is rebuilt from scratch and re-densified, so it uses
+//! dense arrays rather than slabs.
+//!
+//! # Terminals and connection groups
+//!
+//! A terminal is not an object: [`ElementTerminal`] is the pair
+//! `(element, terminal index)`, and `terminal_id` is the index into
+//! [`Element::terminals`]. `Element::terminals[i]` gives the node of terminal
+//! `i`; `Node::terminals` gives the reverse relation. An unconnected terminal is
+//! `None` only during editing: before compilation each `None` becomes an
+//! independent private node with no `Id<Node>`, so island finding, numbering and
+//! assembly always see a node.
+//!
+//! [`TerminalSpec::connection_id`](crate::model::TerminalSpec::connection_id)
+//! groups the terminals of one element that belong to the same internal
+//! electrical network. Terminals of one group are unioned into one island;
+//! terminals of different groups are not, even though they belong to the same
+//! element. Group ids need not be consecutive, but for one declaration the same
+//! terminals must keep the same grouping. Mutual coupling is not an electrical
+//! connection: each winding pair of a mutual network is its own group and its
+//! own island.
+//!
+//! The order inside a group is meaningful: the first `|G| - 1` terminals each
+//! carry a current unknown (the **group current**), and the last terminal is
+//! the **return terminal**, which carries the negative sum of the others and
+//! therefore has no unknown of its own. This encodes charge conservation:
+//! inside the element there is no other exit, so the sum of the group's terminal
+//! currents is zero. In every built-in variant the return terminal is the
+//! reference side of the port equations.
+//!
+//! Terminal currents are defined **inward**: the current of a terminal flows
+//! from its node into the element. The group current of a two-terminal element
+//! is therefore the current from terminal 0 through the element to terminal 1.
+//! A source column value is not a terminal current: a current source column
+//! writes the equation `i = -z`, because a positive `z` injects into the
+//! network.
+//!
+//! # Elements
+//!
+//! [`Element::data`] is one tagged union (see
+//! [`ElementData`]); the tag and the parameters
+//! cannot disagree, and the type is the only place parameters live. The
+//! terminal count is part of the declaration the element fills, not a separate
+//! field: [`ElementData`] has no `kind`/`params`
+//! split and no per-variant table in the netlist.
+//!
+//! The core has no switch variant and no switch state. An ideal switch is a
+//! topology edit of the upper layer: a closed contact is a zero-impedance
+//! branch (a [`Resistor`](crate::model::ElementData::Resistor) with `R = 0`) or
+//! a node merge; opening it removes that branch or moves the terminal to a
+//! private node. A non-ideal switch is an ordinary resistor whose value changes;
+//! a breaker is a combination of those two, committed in one `finish_edits`.
+//! Switch position is therefore part of the netlist, not of the run state, and
+//! `reset` does not restore an initial position.
+//!
+//! # Reference preference
+//!
+//! [`Node::is_prefered_reference`] only influences which node becomes the
+//! reference of its island; it does not change connectivity. It is serialised
+//! with the netlist and edited through
+//! [`Circuit::set_preferred_reference`](crate::world::Circuit::set_preferred_reference).
+//!
+//! Grounding is an upper-layer construction, not a core concept: the upper layer
+//! gives each grounding point a grounding resistor to one common earth node and
+//! marks that node as the preferred reference. It should mark at most one node
+//! per island, otherwise the actual reference may be another one; with no marked
+//! node the island still gets a deterministic reference. All grounding points
+//! normally share the earth node, which merges their islands into one.
+//!
+//! # Compaction
+//!
+//! Deleting leaves holes, so handles become sparse. [`Netlist::compact`]
+//! reorders the occupied slots of nodes and elements to `0..n-1`, rewrites both
+//! directions of the terminal index, clears the free lists and keeps
+//! `is_prefered_reference`. The returned [`Remap`] is indexed by the **old**
+//! index: `Some(new_handle)` for an occupied slot, `None` for a vacancy. Because
+//! handles carry no generation, an old handle not covered by the remap may
+//! silently address another object; the caller must replace every handle it
+//! holds. Compaction changes numbering only, never topology, parameters or
+//! reference preference. A `Circuit` only exposes a read-only netlist, so its
+//! own netlist is compacted through
+//! [`Circuit::compact`](crate::world::Circuit::compact).
 
 use ccineud_util::id::Id;
 use ccineud_util::set::Set;
@@ -206,7 +301,8 @@ impl Netlist {
     /// Replaces an element's parameters in place.
     ///
     /// The terminal count must not change; changing it requires removing and
-    /// re-adding the element (the architecture document's rule).
+    /// re-adding the element, so the compiled numbering and the state carry-over
+    /// never have to reinterpret an existing terminal range.
     ///
     /// # Panics
     ///

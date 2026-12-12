@@ -7,6 +7,69 @@
 //!
 //! Newton is solved per coupling component (elements sharing a block), so its
 //! dense linear algebra never grows with the network.
+//!
+//! # The three real vectors
+//!
+//! All three are flat real arrays; a complex quantity takes two adjacent slots
+//! (real part first).
+//!
+//! * `u` — interface unknowns, one contiguous range per element. VSC uses
+//!   `2n+3` slots, LCC `2n+2`, a generator `2`. The ranges are fixed by the
+//!   declaration and exposed through [`crate::compile::ElementSlots`].
+//! * `z` — interface source values, ordered by ascending element handle, DC
+//!   plan before AC plan, then plan allocation order. Its length is the real
+//!   slot count of the compiled `Interface` source columns.
+//! * `y` — measurements, taken from `x` by the compiled selection matrix. One
+//!   real measurement is one row; a complex one is a pair of rows.
+//!
+//! `n_u`, `n_z` and `n_y` in the crate always count real slots.
+//!
+//! # Chain rule
+//!
+//! Elements write `F(u, y) = 0` and `z = g(u)` and provide the local blocks
+//! `dF/du`, `dF/dy` and `dg/du`. The linear layer provides `H_y`, so the
+//! interface assembles
+//!
+//! ```text
+//! dF/du|total = dF/du + (dF/dy) * H_y * (dg/du)
+//! ```
+//!
+//! No element sees a network index, a block index or another element.
+//!
+//! # One evaluation
+//!
+//! An evaluation has three passes over the elements in ascending handle order:
+//!
+//! 1. every element with `Interface` columns computes its source slice
+//!    `z = g(u)` (the direct copy of `u` is part of the element);
+//! 2. `y = y0 + H_y z` is formed once for the whole interface;
+//! 3. every interface element computes `F`, `dF/du` and `dF/dy` under the new
+//!    `y`.
+//!
+//! The order is required: `y` depends on all of `z`, and every element only
+//! reads its own `y` slice. There is no inner fixed point; `u` and the source
+//! values are solved together by the outer Newton.
+//!
+//! # Coupling components
+//!
+//! Two interface elements belong to the same Newton component when they read or
+//! write the same block: one's measurements and the other's source columns land
+//! in that block. The criterion is conservative — `H_y` is dense inside a block,
+//! so sharing a block is enough — and the components are the connected
+//! components of that relation. Each component gets its own dense LU and Newton
+//! iteration; the component size grows with the number of devices on a block or
+//! station, not with the node count.
+//!
+//! # Workspace and failure
+//!
+//! [`InterfaceWorkspace`] holds one preallocated [`Work`] per element and the
+//! component scratch; it is sized from the compiled product once and never
+//! allocates on the step path. On success the Newton leaves the converged `u`,
+//! `z` and `y` in the caller's buffers; on failure it returns
+//! [`NewtonFailure`] and the caller rejects the step, so no rollback is needed.
+//! A device that returns slices or matrices of the wrong size is reported as
+//! `NewtonFailureKind::ContractViolation`; a non-finite value or a singular
+//! component Jacobian has its own failure kind.
 
 pub mod newton;
 pub mod residual;

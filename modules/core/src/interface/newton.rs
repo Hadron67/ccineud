@@ -4,6 +4,24 @@
 //! `y = y0 + H_y z`, evaluate the residuals and local Jacobians, check the
 //! global convergence norm `||F||_inf <= atol + rtol*||u||_inf`, then solve
 //! each component's dense Jacobian and update `u`.
+//!
+//! # Iteration and failure
+//!
+//! The initial guess is the previous step's `u` (hot start). The criterion is
+//! one infinite norm over the whole interface vector, not one test per
+//! component. Each component is assembled, factored densely and solved in
+//! place; the iteration stops successfully when the global residual is below
+//! `atol + rtol*||u||_inf`, or with the last iterate when the limit is reached.
+//!
+//! There is one attempt per step. A non-converged iteration, a non-finite
+//! residual/iterate, a singular component Jacobian or a contract violation
+//! returns [`NewtonFailure`]; the caller rejects the step and does not reduce
+//! `dt` or retry. Nothing is committed before the interface succeeds, so the
+//! failure path needs no rollback.
+//!
+//! When the interface has no unknowns, the Newton still evaluates the source
+//! values and composes `y = y0 + H_y z`, because source values may depend on
+//! time or `omega` even without a Newton system.
 
 use crate::compile::Compiled;
 use crate::linalg::Mat;
@@ -107,7 +125,7 @@ impl InterfaceWorkspace {
                 ));
             }
 
-            // The documented criterion is global: one infinite norm for the
+            // The criterion is global: one infinite norm for the
             // whole interface vector, not one test per Newton component.
             if converged(&self.f, u, step.atol, step.rtol) {
                 return Ok(());
@@ -262,7 +280,7 @@ impl InterfaceWorkspace {
 
 /// Global convergence test: `||F||_inf <= atol + rtol*||u||_inf`.
 ///
-/// One norm over the whole interface vector, as documented; a per-component
+/// One norm over the whole interface vector; a per-component
 /// test would make components with a large `u` looser than components with a
 /// small one.
 fn converged(f: &[f64], u: &[f64], atol: f64, rtol: f64) -> bool {
@@ -292,7 +310,7 @@ mod tests {
     fn the_convergence_norm_is_global_not_per_component() {
         // Component A has a huge `u` and a tiny residual, component B has a
         // zero `u` and the same residual. A per-component test would reject B;
-        // the documented global norm accepts the whole vector.
+        // the global norm accepts the whole vector.
         let f = [0.0, 1.0e-3];
         let u = [1.0e9, 0.0];
         assert!(converged(&f, &u, 1.0e-10, 1.0e-10));

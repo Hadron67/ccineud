@@ -1,9 +1,15 @@
 //! Integration scheme shared by the linear system and the interface residual.
 //!
-//! Living at the crate root (rather than under `run` as the architecture
-//! document sketches) keeps the dependency direction intact: the model layer
-//! needs the scheme to fill `K`/`C` coefficients, and `model` is below `run`.
-//! `run::scheme` re-exports this type.
+//! It lives at the crate root rather than under `run` so the dependency
+//! direction stays one-way: the model layer needs the scheme to fill `K`/`C`
+//! coefficients, and `model` is below `run`. `run::scheme` re-exports this
+//! type.
+//!
+//! The scheme is fixed for one `advance` call. The core never switches schemes
+//! on its own and never reduces a step; a caller that needs an implicit window
+//! passes the scheme for that step. Both element coefficients and interface
+//! residuals use the same `alpha`/`beta`, so a scheme change alters values
+//! only, never the numbering or the plan.
 
 /// Time integration scheme.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]

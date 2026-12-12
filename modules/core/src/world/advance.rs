@@ -5,6 +5,26 @@
 //! driven by a relative countdown so that no unbounded clock is stored. Element
 //! data is never replaced by the core on a schedule: the upper layer edits the
 //! netlist and calls `finish_edits` when it wants a change to land.
+//!
+//! One call attempts exactly one step:
+//!
+//! 1. assert that no edit is pending, the numbering matches and `dt` is finite
+//!    and positive;
+//! 2. ensure the numeric product matches `(dt, scheme, omega)`, rebuilding only
+//!    the stale blocks;
+//! 3. run the step kernel, which commits all of its writes or none;
+//! 4. decrement the frequency countdown by `dt` and clamp it at zero; when it is
+//!    due (within `1e-12 * interval`), compute the weighted reference frequency
+//!    from the committed measurements, install it, mark the AC blocks numeric,
+//!    and re-arm the countdown.
+//!
+//! `phi` is advanced inside the kernel by the `omega` at the start of the step.
+//! A frequency update therefore affects the next step, not the one that
+//! triggered it. `omega` never changes the numbering or triggers a compile.
+//!
+//! A failed step leaves `x`, `u`, `phi` and `omega` at the last committed values
+//! and does not consume the countdown. There is no automatic step reduction and
+//! no retry; the caller decides how to continue.
 
 use crate::run::reported_frequency;
 use crate::scheme::Scheme;

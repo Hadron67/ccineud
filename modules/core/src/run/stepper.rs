@@ -4,6 +4,34 @@
 //! solve `x0 = K^{-1} b0`, gather the measurements, run the interface Newton,
 //! solve `x = K^{-1}(b0 + B z)`, then commit. Everything before the commit
 //! writes into scratch buffers, so a failed step needs no rollback.
+//!
+//! ```text
+//! if numeric does not match (dt, scheme, omega): rebuild it (block scoped)
+//! b0 = C x_prev + E s(t) + bias
+//! x0 = K^{-1} b0
+//! y0 = M x0, y_prev = M x_prev
+//! (u', z', ok) = Newton(u, ...)
+//! if not ok: return Err (nothing committed)
+//! x' = K^{-1}(b0 + B z')          or  x' = x0 + H z'  (HMode::Full)
+//! commit x', u', y', columns, phi_end
+//! ```
+//!
+//! The commit point is unique: only after the interface converged and the second
+//! solve succeeded. `phi` advances by `omega * dt`, where `omega` is the value
+//! at the start of the step; the frequency update runs after the commit, so a
+//! step is always integrated with the frequency that was current when it began.
+//! The kernel does not touch `omega`, the countdown or the caller's time; those
+//! live in [`crate::world::advance`].
+//!
+//! `RunError` carries the failure kind and the offending element/cluster where
+//! available. A step never splits into smaller steps and never retries.
+//!
+//! In debug builds a committed step also recomputes the node rows of every block
+//! from the assembled `K` and compares them with the KCL stamp table. This
+//! catches a stamp that points at another cluster's column, which would
+//! otherwise show up as a merely wrong trajectory. The physical residual left
+//! by the LU solve is not asserted: a static-pivot factorisation at an extreme
+//! `dt` is allowed to be inaccurate.
 
 use crate::compile::Compiled;
 use crate::config::{Config, HMode};

@@ -9,6 +9,31 @@
 //! Codes are deliberately coarse: the UI localises by category and the
 //! `message` carries the concrete reason. New categories may be appended, but
 //! the existing ones keep their meaning.
+//!
+//! # Contract
+//!
+//! * A diagnostic lists every node and element the caller should highlight; a
+//!   problem of one element reports that element.
+//! * `message` is a non-empty English fallback with the specific reason. The UI
+//!   does not parse it; it localizes `code` and may show the message as a
+//!   fallback.
+//! * A check never stops at the first problem: `load`, `finish_edits` and
+//!   `compact` fail with the whole list and change nothing.
+//! * Diagnostics are produced only by the structural check and the
+//!   initial-value plan validation. The core produces no run-time warnings;
+//!   limits and saturation are interpreted by the upper layer from the declared
+//!   output columns.
+//!
+//! The categories map to the check families:
+//!
+//! | code | typical cause |
+//! |:--|:--|
+//! | [`IssueCode::InvalidParameter`] | a declared scalar is out of range or not finite |
+//! | [`IssueCode::InvalidElement`] | the declaration cannot be expanded, plan rows/terms disagree, measurements are inconsistent |
+//! | [`IssueCode::InvalidConnection`] | vacant handle, terminal out of range, two-way index mismatch |
+//! | [`IssueCode::InvalidTopology`] | floating potential, ideal-voltage-source loop, zero-impedance loop |
+//! | [`IssueCode::InvalidInitialValue`] | an initial-value entry has an invalid target/segment/index |
+//! | [`IssueCode::UndeclaredChannel`] | a non-zero initial value on a channel not declared in `InitialPlan::channels` |
 
 use crate::model::{Element, Node};
 use ccineud_util::id::Id;

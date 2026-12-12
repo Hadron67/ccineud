@@ -4,6 +4,25 @@
 //! types: `f64` for the DC channel and [`Complex64`] for the AC channel. The
 //! abstraction is a single [`Scalar`] trait; it never leaks into the interface
 //! or output-column layers, which only ever see real scalars.
+//!
+//! # The two channels
+//!
+//! The DC channel is the AC channel with `omega = 0` and complex numbers
+//! restricted to the reals. The two are not a partition of the elements: every
+//! element plans both channels, and the plans must have the same rows, `K`/`C`
+//! positions and voltage-definition edges. Only coefficients, source values and
+//! `E`/`B` column assignment may differ. A row without a source column on its
+//! channel keeps the same law with a zero right-hand side, so a voltage source
+//! is a short and a current source an open on that channel.
+//!
+//! Consequences used by the rest of the crate:
+//!
+//! * the `K` non-zero pattern is channel independent, so each cluster has one
+//!   symbolic factorisation shared by both channels; numeric LU is per channel;
+//! * the structural check runs once: the potential-connectivity graph and the
+//!   zero-impedance/ideal-source loops are those of the shared edges;
+//! * complex quantities cross the boundary as adjacent real slots (real part
+//!   first), and `H_y` uses 2x2 real blocks.
 
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 

@@ -4,6 +4,27 @@
 //! cross-layer contracts: channel isomorphism, skip decisions, per-block
 //! rebuild scope, state carry-over and the no-panic guarantee for odd but legal
 //! netlists.
+//!
+//! Concretely, the module pins down:
+//!
+//! * every element's DC and AC plans have the same rows, `K`/`C` positions and
+//!   voltage edges (the two channels are isomorphic);
+//! * a purely AC circuit skips the DC block, and an `omega` update rebuilds only
+//!   the AC numeric blocks;
+//! * a structural edit carries interface unknowns, extra unknowns (mutual flux)
+//!   and group currents over by semantic key, not by slot;
+//! * an unwired terminal group still belongs to its element's cluster (the
+//!   private node is an island of one node);
+//! * compilation is a deterministic function of the netlist and the channel
+//!   flags: two compilations are bit-identical;
+//! * a broken interface implementation is rejected with
+//!   `RunError::ContractViolation` when it returns a residual/source slice of
+//!   the wrong length;
+//! * an interface source with no unknowns is still evaluated and composed into
+//!   `y`.
+//!
+//! These are the contracts that cannot be observed through the public API alone,
+//! or whose failure would otherwise only show up as a wrong trajectory.
 
 use super::{Circuit, Config, DirtyLevel, RunError};
 use crate::compile::compile;

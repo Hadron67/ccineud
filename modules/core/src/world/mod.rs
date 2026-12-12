@@ -4,6 +4,89 @@
 //! `Numeric`, `State`), and exposes the lifecycle, editing and advancing entry
 //! points. Rebuild and invalidation decisions are made automatically from the
 //! accumulated per-block [`DirtyLevel`] record; the caller never declares them.
+//!
+//! # Composition
+//!
+//! The circuit is one editable circuit diagram plus its simulation progress:
+//!
+//! | member | role | lifetime |
+//! |:--|:--|:--|
+//! | `netlist` | nodes, elements and parameters | written by every edit, committed by `finish_edits` |
+//! | `config` | tolerances, iteration limit, frequency interval, `H` mode, initial-value plan | construction and `set_config` |
+//! | `compiled` | islands, clusters, blocks, numbering, plans, layout | rebuilt on a structural commit |
+//! | `numeric` | `K`/`C`/`E`/`B`, factors and `H_y` | rebuilt by the next step when stale |
+//! | `state` | `x`, `u`, `phi`, `omega`, frequency countdown | every accepted step |
+//! | `workspace` | step scratch, previous-step buffers, output-column cache | rebuilt with the products |
+//!
+//! `netlist`, `config` and `state` are the content; `compiled` and `numeric` are
+//! caches that can always be rebuilt from them. Measurements, interface source
+//! values and output columns are derived and live in the workspace.
+//!
+//! # Lifecycle and API
+//!
+//! ```text
+//! Circuit::new(config)             empty netlist, no numeric product
+//! Circuit::check(&netlist)         structural check without a circuit
+//! Circuit::check_with(&netlist, channels)
+//! circuit.load(netlist)            atomic replace, compile, initial state
+//! circuit.netlist()                read-only netlist
+//! [edit methods]                   add/remove/connect/disconnect/modify
+//! circuit.finish_edits()           check, rebuild, carry the state over
+//! circuit.compact()                compact the netlist and remap handles
+//! circuit.reset()                  reset state from the initial-value plan
+//! circuit.advance(dt, scheme)      one step, one attempt
+//! circuit.layout()                 handle -> slot map
+//! circuit.state_ref()              read-only run state
+//! circuit.output_columns()         declared columns of the current step
+//! circuit.state()                  read-only summary
+//! circuit.config() / set_config()  read and change runtime configuration
+//! Circuit::from_netlist_and_state(config, netlist, state)  decode-side restore
+//! ```
+//!
+//! There is no event table and no snapshot type in the core. The caller owns
+//! time, decides when to apply an excitation by editing the netlist, and copies
+//! the parts of `layout` / `state_ref` / `output_columns` it needs. The core
+//! keeps no history: `advance` and the read methods only describe the current
+//! step, so curves and recordings are the caller's buffers.
+//!
+//! The save content is `netlist + config + State`: the netlist and the
+//! configuration are the circuit, `State` is the only progress that cannot be
+//! derived, and `Compiled`/`Numeric` are rebuilt on load. Save envelopes,
+//! versioning, digests and the cross-object check belong to the upper layer;
+//! the core only provides the `Config`, `Netlist` and `State` codecs and the
+//! restore entry point [`Circuit::from_netlist_and_state`].
+//!
+//! # Contracts
+//!
+//! * **Single-threaded, synchronous.** A circuit is not `Sync`; every call is
+//!   synchronous and returns when it is complete. There are no callbacks and no
+//!   asynchronous handles.
+//! * **Transactional boundaries.** `load` either replaces everything or nothing
+//!   changes. `finish_edits` and `compact` commit only after the check and the
+//!   state carry-over succeeded; a failed call leaves the previous product,
+//!   state and `topo_epoch` untouched. `reset` validates first and then swaps a
+//!   fully reset state in. `advance` commits only on success.
+//! * **Edit gate.** While `edits_pending` is true, only further edits,
+//!   `netlist()` and `state()` are allowed; `advance`, `layout`,
+//!   `output_columns`, `reset`, `compact` and `set_config` panic. `finish_edits`
+//!   is the only commit point. The caller checks `state().edits_pending` first;
+//!   the methods assert it.
+//! * **Determinism.** The same `(config, netlist, edit and advance sequence)`
+//!   gives a bit-identical trajectory. Compilation and assembly iterate by
+//!   handle, never by hash order.
+//! * **Handles.** Handles are slot indices without generation. `load` and
+//!   `compact` invalidate every old handle; `load` returns [`ModelInfo`] and
+//!   `compact` returns [`crate::model::Remap`] for rebuilding the caller's
+//!   handle list. A stale handle that lands on a reused slot silently addresses
+//!   the new object.
+//! * **Configuration.** `config()` is read-only. `set_config` accepts only the
+//!   runtime-tunable fields (`atol`, `rtol`, `max_iter`,
+//!   `omega_update_interval`, `h_mode`); `initial_omega` and `init` are fixed at
+//!   construction. A new `h_mode` marks every block numeric-stale; a new
+//!   interval re-arms the countdown.
+//!
+//! `Compiled`, `Numeric` and `State` themselves are documented on their own
+//! modules; this layer only decides when to rebuild or install them.
 
 pub mod advance;
 mod dirty;
@@ -87,7 +170,12 @@ pub struct ModelInfo {
     pub skipped_blocks: u32,
 }
 
-/// The simulation world.
+/// One editable circuit and its simulation progress.
+///
+/// The netlist and the configuration are the content; the compiled and numeric
+/// products are caches rebuilt from them, and the state is the only part that
+/// cannot be reconstructed without a save. See the module documentation for the
+/// lifecycle, the edit gate and the transactional boundaries.
 #[derive(Debug)]
 pub struct Circuit {
     netlist: Netlist,
@@ -237,15 +325,30 @@ impl Circuit {
     }
 
     /// Read-only netlist.
+    ///
+    /// The borrow is invalidated by the next edit (the borrow checker prevents
+    /// using it while editing). The caller that needs an independently mutable
+    /// copy clones it explicitly; a dynamic element is cloned through
+    /// `clone_box`. The save content is this netlist plus the configuration and
+    /// the run state; see [`crate::codec`].
     pub fn netlist(&self) -> &Netlist {
         &self.netlist
     }
 
     /// Replaces the whole netlist atomically.
     ///
+    /// On success the new netlist is compiled, the initial-value plan is
+    /// validated against the product, the state is initialized from the plan,
+    /// the numeric product is dropped, the workspace is rebuilt and
+    /// `topo_epoch` advances. Every old handle is invalid: the returned
+    /// [`ModelInfo`] carries the new handle tables (holes are `None`), the new
+    /// epoch and the block/skip counts, and the caller must replace its handle
+    /// list from it. There is no event table to clear.
+    ///
     /// The structural check and the initial-value plan are the only failures:
     /// they need a compilation pass, so the caller cannot predict them without
-    /// running the same pipeline.
+    /// running the same pipeline. A failure leaves the netlist, state,
+    /// products and epoch untouched.
     pub fn load(&mut self, netlist: Netlist) -> Result<ModelInfo, CompileError> {
         let version = self.numbering_version.wrapping_add(1);
         let compiled = compile::compile(
@@ -280,11 +383,29 @@ impl Circuit {
     }
 
     /// Commits the edits accumulated so far.
+    ///
+    /// This is the only commit point. A structural level runs the structural
+    /// check, recompiles (reusing unchanged symbolic factorisations), validates
+    /// the initial-value plan and carries the surviving state over by semantic
+    /// key; a numeric/right-hand-side level keeps the compiled product and only
+    /// queues the affected blocks. The output-column cache is invalidated in
+    /// every committed case.
+    ///
+    /// With no pending edit it is a no-op. On failure the netlist keeps the
+    /// edited form, `topo_epoch` and the products stay in place and the circuit
+    /// remains in the editing state; the caller can fix the netlist and commit
+    /// again. See [`crate::world::edit`] for the grading and commit order.
     pub fn finish_edits(&mut self) -> Result<EditReport, CompileError> {
         edit::finish_edits(self)
     }
 
     /// Compacts the netlist and remaps every handle.
+    ///
+    /// The occupied slots are renumbered densely, the initial-value plan and the
+    /// state are remapped (entries on a vacancy are dropped), `topo_epoch`
+    /// advances and every old handle becomes invalid. The returned
+    /// [`crate::model::Remap`] is indexed by the old index and is the only way to
+    /// translate handles afterwards. The product is recompiled, not reused.
     ///
     /// # Panics
     ///
@@ -296,7 +417,10 @@ impl Circuit {
     /// Resets the simulation state.
     ///
     /// The initial-value plan is validated *before* anything is applied, so an
-    /// invalid plan leaves the world untouched.
+    /// invalid plan leaves the world untouched. On success `Numeric` is
+    /// cleared and the next `advance` rebuilds it for the then-current `dt`,
+    /// scheme and `omega`; `Compiled` is kept and the circuit is not
+    /// recompiled.
     ///
     /// # Panics
     ///
@@ -326,6 +450,13 @@ impl Circuit {
 
     /// Read-only layout.
     ///
+    /// The layout maps a handle to its compiled slots: node voltages per
+    /// channel, an element's group-current and extra-unknown ranges per channel,
+    /// and its `u`/`z`/`y`/output-column ranges. A reference node or a skipped
+    /// block has no voltage slot; a private node has no handle and does not
+    /// appear. The layout is valid until the next `topo_epoch` change, so the UI
+    /// can fetch it once per structural commit.
+    ///
     /// # Panics
     ///
     /// Panics when edits are pending.
@@ -345,8 +476,11 @@ impl Circuit {
 
     /// Refreshes and returns the declared element output columns.
     ///
-    /// The `&mut self` is only the lazy-refresh cache: the returned slice is
-    /// read-only.
+    /// Columns are stored in `Layout` order, grouped per element in declaration
+    /// order, real slots only. The cache is rebuilt on the first read after a
+    /// state change outside a step (load, reset, commit, compact) and after a
+    /// state installation; a step refreshes it at the commit point. The `&mut
+    /// self` is only the lazy-refresh cache: the returned slice is read-only.
     ///
     /// # Panics
     ///
@@ -360,6 +494,11 @@ impl Circuit {
     }
 
     /// State summary.
+    ///
+    /// A read-only snapshot of `omega`, `phi`, the structural version, the
+    /// highest accumulated dirty level and whether edits are pending. Step
+    /// counts, the last step size/scheme, rejected steps and rebuild counts are
+    /// not state; the caller records them.
     pub fn state(&self) -> StateInfo {
         StateInfo {
             omega: self.state.omega,

@@ -16,7 +16,7 @@
 |:--|:--:|:--|:--|
 | CORE-013 | P2 | 结构级重建仍整份丢弃 `Numeric`：数值 LU 与 `H_y` 无按块复用（符号分解已复用） | partial |
 | CORE-016 | P2 | 组电流编号序与组电流表未按文档实现 | deferred |
-| TEST-004 | P2 | 文档承诺的多项测试不存在（`H_y` 复量参考、相数/统一编号逐位一致等） | partial |
+| TEST-004 | P2 | 审查基线承诺的多项测试不存在（`H_y` 复量参考、相数逐位一致等） | partial |
 
 ---
 
@@ -29,7 +29,7 @@
 **证据**
 
 - `finish_edits` 结构级重建整个 `Compiled`，随后 `resize_products()` 把 `numeric` 清空，[world/edit.rs:188-227](../modules/core/src/world/edit.rs#L188-L227)、[world/mod.rs:494-502](../modules/core/src/world/mod.rs#L494-L502)。
-- 文档要求结构级内部按块细化，模式不变时复用已有符号分解，[ccineud-core.md:583](ccineud-core.md#L583)。
+- 结构级内部按块细化、模式不变时复用符号分解的现状与契约见 [world/edit.rs](../modules/core/src/world/edit.rs) 与 [world/dirty.rs](../modules/core/src/world/dirty.rs) 的模块注释。
 
 **影响**
 
@@ -41,7 +41,7 @@
 
 **评估（2026-11-30，本轮未做）**
 
-典型性能架构项：要在 `finish_edits` 的结构级路径上按块比较新旧簇/模式并挑选可复用的 `symbolic`/`Numeric`，还要处理槽位整体平移；正确性风险与工作量都远超局部修补。文档已把「首版全量重建」写成现状（`ccineud-core.md` 的「结构级重建」与测试章节的覆盖缺口），该优化作为后续性能工作保留。
+典型性能架构项：要在 `finish_edits` 的结构级路径上按块比较新旧簇/模式并挑选可复用的 `symbolic`/`Numeric`，还要处理槽位整体平移；正确性风险与工作量都远超局部修补。模块注释已把「首版整份重做 `Numeric`」写成现状（`world/edit.rs`、`world/dirty.rs`），该优化作为后续性能工作保留。
 
 **部分修复（2026-12-01）**：符号分解复用已落地；数值 LU、$H_y$ 的按块重建仍未做，本项保持 `partial`。
 
@@ -62,8 +62,8 @@
 
 **证据**
 
-- 组电流按 `BTreeMap<connection_id, Vec<terminal>>` 编号，[block.rs:227-234](../modules/core/src/compile/block.rs#L227-L234)，文档要求按 `(元件, 端子)`，[ccineud-core.md:530](ccineud-core.md#L530)。
-- 组电流表只存 `(element, terminal, return_terminal)`，[block.rs:25-32](../modules/core/src/compile/block.rs#L25-L32)；文档要求同时记两端所接节点，并作为 KCL/Layout/测量的唯一读取源，[#L531](ccineud-core.md#L531)；实际测量解析读 `terminal_current_local`，[compile/mod.rs:556-564](../modules/core/src/compile/mod.rs#L556-L564)，Layout 读 slots。
+- 组电流按 `BTreeMap<connection_id, Vec<terminal>>` 编号，[block.rs:227-234](../modules/core/src/compile/block.rs#L227-L234)；实际契约是「按 `connection_id` 分组序、组内声明序」，见 [block.rs](../modules/core/src/compile/block.rs) 的模块注释。`connection_id` 非单调的 `Dynamic` 元件因此与端子序不一致。
+- 组电流表只存 `(element, terminal, return_terminal)`，[block.rs:25-32](../modules/core/src/compile/block.rs#L25-L32)；KCL 由编号阶段直接打点，测量解析读 `terminal_current_local`，[compile/mod.rs:556-564](../modules/core/src/compile/mod.rs#L556-L564)，`Layout` 读 slots；组电流表没有记录两端所接节点。
 
 **影响**
 
@@ -79,32 +79,29 @@
 
 ---
 
-### TEST-004 文档承诺但缺失的测试
+### TEST-004 审查基线承诺但缺失的测试
 
 **状态**：`partial`（2026-11-30 补了一批；下列仍缺）。
 
-已补（细节见 [issues-archived.md](issues-archived.md) 的 TEST-004）：`l0` 缩放（数值级）与 `L0` 秩变（结构级）的分级用例、右端编辑不推进 `topo_epoch`、失败 `load`/`finish_edits` 的事务性、`load` 清空事件、删除元件后事件丢弃并告警、`compact` 重映射事件、热路径零分配断言（`tests/alloc_hot_path.rs`，见 CORE-014）、逐块 KCL 的 debug 检查（见 TEST-005）。
+已补（细节见 [issues-archived.md](issues-archived.md) 的 TEST-004）：`l0` 缩放（数值级）与 `L0` 秩变（结构级）的分级用例、右端编辑不推进 `topo_epoch`、失败 `load`/`finish_edits` 的事务性、热路径零分配断言（`tests/alloc_hot_path.rs`，见 CORE-014）、逐块 KCL 的 debug 检查（见 TEST-005）。
 
-仍缺（与 [ccineud-core.md:1104](ccineud-core.md#L1104) 的「覆盖缺口」一致）：
+仍缺（TEST-004 原始审查基线的剩余项）：
 
 - `H_y` 的复源 + 复测量与复数域参考比对；现在只由元件级中心差分 Jacobian 与 VSC/LCC 的 Newton 收敛用例间接覆盖。
 - `n=1` 与 `n=3` 的轨迹逐位一致：同一元件按两种相数各跑一遍，轨迹逐位相同（`n=3` 与写死三相的参考实现对照）。
-- 「统一」编号规则前后逐位一致：同一网表按统一组电流规则编号与按逐变体条数编号，`x` 槽位与 `K` 的位置、系数逐位相同（[ccineud-core.md:1007](ccineud-core.md#L1007)）。
 - 两通道共享一份符号分解的显式用例：`Cluster.symbolic` 按簇只存一份，属构造性成立；现有单测 `world/invariants.rs::both_channels_generate_isomorphic_plans` 只比两份计划同构。
-- 存档往返的「事件表逐位一致」：现有用例只比 `next_event_time`、`t`/`step_count`/`scheme` 与续跑后的节点值。
-- 「改初值方案后导入被拒」的用例：摘要已覆盖 `Config.init`，但现有拒绝用例改的是 `atol`/`omega_update_interval` 与网表。
 
-**影响**：测试章节承诺的这些验证（[ccineud-core.md:1007](ccineud-core.md#L1007)、[#L1104](ccineud-core.md#L1104)）目前只有构造性论证或间接覆盖；其中 `H_y` 复量路径与「统一」编号是界面/编号层的关键契约。
+**影响**：上述验证目前只有构造性论证或间接覆盖；其中 `H_y` 复量路径与两通道共享符号分解是界面/编号层的关键契约。
 
-**修复方向**：按上列逐条补集成或单测；逐位比较只用于同一编辑/推进序列，与解析参考比较一律用相对容差（见 [ccineud-core.md:1096](ccineud-core.md#L1096) 的「确定性与逐位比较」）。
+**修复方向**：按上列逐条补集成或单测；逐位比较只用于同一编辑/推进序列，与解析参考比较一律用相对容差（见 `world/invariants.rs` 与 `tests/common/mod.rs` 的模块注释）。
 
 ---
 
 ## 建议修复顺序
 
-1. **TEST-004**：先补 `H_y` 复量参考与「相数/统一编号」逐位一致用例。它们是 CORE-013 后续按块复用数值产物的回归防线——复用后结果必须与全量重做逐位相同。
+1. **TEST-004**：先补 `H_y` 复量参考与相数逐位一致用例。它们是 CORE-013 后续按块复用数值产物的回归防线——复用后结果必须与全量重做逐位相同。
 2. **CORE-013**：先做「未变簇跳过数值分解」，再考虑 `Numeric` 的按块重建与 $H_y$ 增量化；两者都不应改变任何对外接口。
-3. **CORE-016**：编号序与组电流表的重排会改变 `Layout`/快照下标的对外口径，宜与下一次编号层改动一起做，并同步 `ccineud-core.md`。
+3. **CORE-016**：编号序与组电流表的重排会改变 `Layout`/快照下标的对外口径，宜与下一次编号层改动一起做，并同步 `compile/block.rs` 的模块注释。
 
 ## ccineud-common / ccineud-main 契约缺口
 

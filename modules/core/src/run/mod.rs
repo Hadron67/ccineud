@@ -2,6 +2,13 @@
 //!
 //! `Circuit` drives the steps and the reference-frequency updates; this layer
 //! owns the pure state and the single-attempt step kernel.
+//!
+//! The layer stores only what is needed to continue the integration: the two
+//! channel solutions, the interface unknowns, the reference phase/frequency and
+//! the countdown to the next frequency update. Absolute time, the step size, the
+//! scheme and counters are owned by the caller. A step either commits all of its
+//! writes or leaves the previous state untouched; there is no partial state on
+//! the failure path.
 
 pub mod scheme;
 pub mod state;

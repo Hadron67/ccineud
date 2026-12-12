@@ -4,6 +4,38 @@
 //!
 //! It lives at the crate root (rather than inside `world`) because both `run`
 //! and `world` consume it and it must stay below both.
+//!
+//! # Fields
+//!
+//! [`Config`] contains only simulation parameters and the initial-value plan:
+//!
+//! * Newton tolerances and iteration limit;
+//! * the reference-frequency update interval and the initial reference
+//!   frequency;
+//! * the storage mode of the sensitivity matrix ([`HMode`]);
+//! * the initial-value plan ([`InitialPlan`]).
+//!
+//! It contains no wall clock, random seed, thread count or callback. `init` is
+//! pure data, which keeps `Compiled` a function of `(netlist, config)` and lets
+//! the whole configuration enter a save.
+//!
+//! `initial_omega` and `init` are fixed after construction: the former is the
+//! starting reference frequency, the latter participates in the block-skip
+//! decision through `init.channels`. `atol`, `rtol`, `max_iter`,
+//! `omega_update_interval` and `h_mode` are runtime-tunable through
+//! [`Circuit::set_config`](crate::world::Circuit::set_config). Validation is
+//! explicit ([`Config::validate`]); the boundary functions assert it and panic
+//! on an invalid configuration, so the caller validates first.
+//!
+//! # Initial-value plan
+//!
+//! [`InitialPlan`] is keyed by netlist handles and segment indices, never by
+//! compiled slots, so the upper layer can build it before `load`.
+//! `channels` declares which channels may carry a non-zero initial value; the
+//! block-skip criterion reads only that flag. `values` is a flat table; a
+//! complex value is two entries at adjacent indices (real part first). An empty
+//! table means "all defaults": interface unknowns take their declared rule,
+//! everything else is zero.
 
 use crate::field::Complex64;
 use crate::model::{Channel, Element, Node};
@@ -29,8 +61,8 @@ pub enum HMode {
 /// One initial value.
 ///
 /// `index` is the real slot index inside the segment; a complex quantity is
-/// given by two entries with adjacent indices (real part first). This keeps
-/// the document's single-`f64` record while staying unambiguous.
+/// given by two entries with adjacent indices (real part first). Keeping one
+/// scalar per entry keeps the table flat and unambiguous.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InitialValue {
     /// Channel of an `x` value; `None` only for interface unknowns.

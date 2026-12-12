@@ -16,6 +16,20 @@
 //! the resulting counts and `compile_plan` consumes the template. The pivot is
 //! the first structurally non-zero entry (not the largest), which keeps the
 //! integer relations of `L0` intact.
+//!
+//! The analysis is part of the structural fingerprint: changing the rank or the
+//! zero pattern of `L0` changes the number of state rows and therefore the
+//! declaration and the plan; scaling `l0` or changing the diagonal `R` only
+//! changes `K`/`C` coefficients. `R` is the per-port series resistance; it is
+//! not eliminated and not part of the fingerprint. Each winding pair is its own
+//! connection group (its own island), while the whole network is one element
+//! and therefore one cluster.
+//!
+//! Every state gets one extra unknown (flux) and one complex output column
+//! `Flux`; when `L0` is invertible the port currents are the states and no extra
+//! unknown or column is declared. The constructor validates dimensions and
+//! finiteness first, and only sets an overflow flag instead of running an
+//! `O(n^3)` elimination on invalid parameters; `check` reports it.
 
 use crate::field::Complex64;
 use crate::linalg::Mat;

@@ -8,6 +8,46 @@
 //! The check bodies are free functions taking `&mut Diagnostics` and the
 //! intermediate slices, which keeps the borrows simple: diagnostics are a
 //! separate field from the data being inspected.
+//!
+//! # What is checked
+//!
+//! * **Declarations and parameters** — an expandable declaration, a terminal
+//!   table that matches the netlist element, declared parameter bounds against
+//!   [`crate::model::ElementOp::parameter_values`], matrix dimensions and
+//!   cross-parameter relations that metadata cannot express, and measurement
+//!   declarations.
+//! * **Two-way index** — every terminal points at an occupied node, every
+//!   `Node::terminals` entry points back at the element terminal, and vice
+//!   versa.
+//! * **Plans** — per channel, `rows = |terminals| - |groups| + extra_unknowns`;
+//!   every term is in range; every extra unknown appears in at least one
+//!   equation (otherwise its column would be all zero); each row has at most
+//!   one source column; the DC and AC plans have the same rows, `K`/`C`
+//!   positions and voltage edges.
+//! * **Topology** — every measured channel and node pair / group current
+//!   exists; every node of an island reaches the reference node through
+//!   voltage-definition edges (potential connectivity); ideal-voltage-source
+//!   and zero-impedance loops are searched per block, using only the marked
+//!   edges.
+//! * **Ownership** — measurements and frequency reports may only be declared by
+//!   elements with an interface side (otherwise `y` would have no consumer);
+//!   output columns may be declared by any element; measurement channels,
+//!   node pairs and group currents must exist.
+//!
+//! Two channels generate the same voltage-difference graph, so the potential
+//! connectivity and the loop checks run once. A skipped block is not checked at
+//! all. The current accounting rule is structural: group currents only hang on
+//! non-return terminals, `|G| = 1` groups have none, and an element cannot
+//! declare a current unknown that is not attached to a terminal — internal
+//! freedom must use extra unknowns, which are outside KCL.
+//!
+//! # Reporting
+//!
+//! Checks never stop at the first problem. Every diagnostic carries the
+//! offending node/element handles and a concrete English message; the UI
+//! localizes by [`IssueCode`] and highlights the
+//! handles. A failed check returns the list to the caller and nothing is
+//! committed: `load` / `finish_edits` keep the previous product and state.
 
 use std::collections::BTreeMap;
 

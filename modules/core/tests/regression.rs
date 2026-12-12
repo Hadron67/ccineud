@@ -2,8 +2,11 @@
 //!
 //! The resistor grid is solved twice: once by the core (compile -> assembly ->
 //! sparse LU) and once by a dense nodal analysis written only with `Mat` and
-//! `DenseLu`. A matching grid at larger size is available as an ignored
-//! performance smoke test:
+//! `DenseLu`. The suite covers the uniform and random resistor grids, a
+//! zero-impedance branch, a mutual network with a voltage drive, the
+//! `HMode::Full` path against the second-solve path, and the ignored grid-scale
+//! smoke/profile tests. A matching grid at larger size is available as an
+//! ignored performance smoke test:
 //!
 //! ```text
 //! cargo test -p ccineud-core --release --test regression -- --ignored --nocapture

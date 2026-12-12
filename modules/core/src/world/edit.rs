@@ -8,6 +8,59 @@
 //! * `modify_element` compares the declarations, the plan skeletons and the
 //!   coefficients of the old and new data;
 //! * `finish_edits` runs the structural check and commits the rebuild.
+//!
+//! # Grading `modify_element`
+//!
+//! The library, not the caller, decides the cost of a data replacement. Before
+//! writing the new data it produces a local probe from both the old and the new
+//! element and takes the highest level that differs:
+//!
+//! | level | comparison |
+//! |:--|:--|
+//! | `Structure` | declaration differs: terminal count, connection-group partition, extra unknowns, interface unknowns (kind and default rule), measurements, frequency report, output columns (count, order, code, unit), or either declaration overflows |
+//! | `Structure` | either channel's plan differs: rows, `K`/`C` positions, source columns (row, origin, coefficient, complexity) or voltage edges |
+//! | `Numeric` | same plans, but a `K` or `C` coefficient differs bitwise on either channel |
+//! | `Rhs` | same `K`/`C`, but a `Data` source value differs |
+//! | `None` | all of the above equal (interface-side parameters are read directly by the next evaluation) |
+//!
+//! The probe compares the two elements in isolation: no handles, no global
+//! slots and no dependency on the current compiled product. It uses a
+//! provisional context (`dt = 1.0`, trapezoidal scheme, the current `omega`);
+//! the next numeric build always runs with the caller's real `dt` and scheme, so
+//! a probe never has to be exact for contexts that require a numeric rebuild
+//! anyway. A different terminal count is rejected instead of graded: the caller
+//! has to remove and re-add the element.
+//!
+//! Grading is conservative: any difference in the declaration or in a plan
+//! skeleton must be structural, even if the difference looks numerically
+//! irrelevant. Over-grading costs one extra rebuild; under-grading would solve
+//! the wrong system. A numeric-level edit leaves `Compiled`, `Layout` and
+//! `topo_epoch` bit-identical; only the numeric entries of the affected blocks
+//! are queued.
+//!
+//! # Commit
+//!
+//! `finish_edits` is the only commit point:
+//!
+//! 1. a structural level recompiles with `compile_reusing` (unchanged clusters
+//!    keep their symbolic LU), validates the initial-value plan, carries the
+//!    surviving state values over by semantic key, and only then transfers the
+//!    symbolic factorisations and installs the new product;
+//! 2. a numeric or right-hand-side level keeps the compiled product; the numeric
+//!    entries stay queued for the next `advance`, right-hand-side entries are
+//!    dropped because source values are re-read every step;
+//! 3. the output-column cache is marked dirty, and the edit gate is released.
+//!
+//! A failed compile, check or plan validation changes nothing: the netlist keeps
+//! the edited form, `topo_epoch` and the products stay as they were, and the
+//! circuit remains in the editing state so the caller can fix the netlist and
+//! commit again. There is deliberately no per-edit rollback.
+//!
+//! `compact` is the other commit path: it compacts a clone of the netlist,
+//! compiles it without reuse, remaps the initial-value plan, carries the state
+//! over with the remap and installs everything only after the checks pass. Old
+//! handles are invalid after it returns; the returned `Remap` is the only way to
+//! translate them.
 
 use std::collections::BTreeMap;
 
@@ -38,6 +91,9 @@ pub struct EditReport {
 
 impl Circuit {
     /// Adds a node.
+    ///
+    /// The node has no terminals and `is_prefered_reference == false`; nothing
+    /// else is required before the next `finish_edits`.
     pub fn add_node(&mut self) -> Id<Node> {
         let node = self.netlist.add_node();
         self.mark_edit(None, DirtyLevel::Structure);
@@ -45,6 +101,10 @@ impl Circuit {
     }
 
     /// Removes a node without terminals.
+    ///
+    /// There is no cascade: disconnect the terminals first. The slot returns to
+    /// the netlist free list at the next commit and may be reused by a later
+    /// node.
     ///
     /// # Panics
     ///
@@ -57,6 +117,10 @@ impl Circuit {
 
     /// Sets the reference-point preference.
     ///
+    /// Only reference selection changes, not connectivity. A value change is
+    /// structural (the reference and the numbering may move); setting the
+    /// current value is a no-op and records nothing.
+    ///
     /// # Panics
     ///
     /// Panics when the handle is vacant.
@@ -68,6 +132,12 @@ impl Circuit {
     }
 
     /// Adds an element.
+    ///
+    /// The terminal count and table come from the data's declaration; every
+    /// terminal starts unconnected (`None`). Neither parameter ranges nor the
+    /// connection of the terminals is checked here: the declaration is
+    /// re-filled and validated at `finish_edits`, and `None` becomes a private
+    /// node at compile time.
     pub fn add_element(&mut self, data: ElementData) -> Id<Element> {
         let element = self.netlist.add_element(data);
         self.mark_edit(None, DirtyLevel::Structure);
@@ -75,6 +145,10 @@ impl Circuit {
     }
 
     /// Removes an element and its reverse indices.
+    ///
+    /// The element's reverse entries are removed from the nodes immediately; its
+    /// slots disappear from the compiled product and the state at the next
+    /// `finish_edits`.
     ///
     /// # Panics
     ///
@@ -86,10 +160,17 @@ impl Circuit {
 
     /// Replaces an element's data in place, grading the change automatically.
     ///
+    /// The invalidation level is the highest difference between the old and new
+    /// data (declaration, plan skeleton, `K`/`C` values, `Data` source values);
+    /// the caller does not declare it. The probe context is provisional (unit
+    /// step, trapezoidal scheme, current `omega`); the next numeric build uses
+    /// the real context. See the module documentation for the comparison table.
+    ///
     /// # Panics
     ///
     /// Panics when the handle is vacant or the new data declares a different
-    /// terminal count; both are checkable through [`Circuit::netlist`].
+    /// terminal count; both are checkable through [`Circuit::netlist`]. A
+    /// terminal-count change requires `remove_element` + `add_element`.
     pub fn modify_element(&mut self, element: Id<Element>, data: ElementData) {
         let old = self
             .netlist
@@ -117,6 +198,10 @@ impl Circuit {
 
     /// Connects a free terminal.
     ///
+    /// Writes the element-to-node direction and the node's reverse entry. Two
+    /// elements are connected directly by creating a node and connecting both
+    /// terminals to it; there is no special direct-connection path.
+    ///
     /// # Panics
     ///
     /// Panics when a handle is vacant, the terminal is out of range, or it is
@@ -127,6 +212,9 @@ impl Circuit {
     }
 
     /// Disconnects a terminal.
+    ///
+    /// Clears both index directions and leaves the terminal `None`; the next
+    /// compilation instantiates a private node for it.
     ///
     /// # Panics
     ///

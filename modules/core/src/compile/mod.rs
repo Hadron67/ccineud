@@ -5,6 +5,67 @@
 //! function of the netlist and the initial-plan channel flags, never of the
 //! run-time state, so a rebuild is deterministic and `H_y`/`K` can be reused
 //! until a structural edit invalidates them.
+//!
+//! # Pipeline
+//!
+//! [`compile`] runs the same stages for every caller:
+//!
+//! 1. fill every element's declaration, check the declaration, the parameter
+//!    metadata and the two-way terminal index;
+//! 2. fill the per-channel plans, check their row counts, source columns,
+//!    extra-unknown coverage and the DC/AC shape equality;
+//! 3. densify the topology: private nodes for unconnected terminals, islands,
+//!    reference nodes, clusters;
+//! 4. decide which `(cluster, channel)` blocks are structurally zero;
+//! 5. number unknowns and rows, build the group-current table and the KCL
+//!    stamps, resolve the plans into block coordinates and build the `K`/`C`
+//!    patterns and symbolic factorisations;
+//! 6. resolve measurements into per-element interface slots, build the
+//!    interface Newton components and assemble the layout.
+//!
+//! Every stage reports into one [`Diagnostics`] list instead of stopping at the
+//! first problem. [`check()`] and [`check_with`] run the same pipeline and throw
+//! the product away; [`Circuit::load`](crate::world::Circuit::load),
+//! [`Circuit::finish_edits`](crate::world::Circuit::finish_edits) and
+//! [`Circuit::compact`](crate::world::Circuit::compact) keep it.
+//!
+//! # Blocks and coupling
+//!
+//! A [`Cluster`] joins the islands that carry terminals of the same element. A
+//! [`Block`] is one `(cluster, channel)` pair. Every non-zero coefficient of
+//! `K` stays inside one block by construction: the element's equations, group
+//! currents and extra unknowns live in the cluster of its terminals, and no
+//! element spans two clusters. Islands that only interact through interface
+//! equations (the AC and DC sides of a converter, the phases of a generator)
+//! stay separate islands with their own reference nodes but share one cluster.
+//!
+//! The block boundary must fall where `K` has no coupling; `C` and `E` are block
+//! diagonal for the same reason. If a `C`/`E` coupling crossed blocks, solving
+//! each block separately would lose the Schur-complement term and return the
+//! wrong answer. Consequently an edit to one island redoes the block of its
+//! cluster only; a block that contains several islands (a transformer's two
+//! sides) redos both, which is the price of the coupling, not a defect.
+//!
+//! # Product and reuse
+//!
+//! [`Compiled`] holds the topology, clusters, blocks, per-element slots, plans,
+//! measurements, layout, lengths and interface components. A structural rebuild
+//! can take the symbolic LU of an unchanged cluster over from the previous
+//! product: `compile_reusing` returns a `PendingCompiled` and
+//! `PendingCompiled::into_compiled` performs the transfer only after the
+//! caller's own checks succeeded. The result is bit-identical to a fresh
+//! compilation; only the analysis work is skipped.
+//!
+//! The two channels share one symbolic factorisation because their `K` pattern
+//! is the same; they have separate numeric factors. A block skipped by the skip
+//! criterion has no unknowns, no rows and no factorisation in either product.
+//!
+//! # Determinism
+//!
+//! Every traversal is ordered: elements and nodes by ascending handle, islands
+//! and clusters by their smallest member, connection groups by ascending
+//! `connection_id`, terminals by declaration order, measurements by declaration
+//! order. Nothing depends on hash iteration or allocation addresses.
 
 pub mod block;
 pub mod check;
@@ -291,9 +352,9 @@ pub struct ElementLayout {
 pub struct Compiled {
     /// Structural version the product belongs to.
     pub topo_epoch: u32,
-    /// Numbering version the product was built for. A `State` may only be
-    /// advanced with the `Compiled` product carrying the same version; see
-    /// [`crate::run::State::numbering_version`].
+    /// Numbering version the product was built for. A state may only be
+    /// advanced with the `Compiled` product carrying the same version; the
+    /// circuit holds the other copy and asserts the match before a step.
     pub numbering_version: u32,
     /// Densified node table, islands and clusters.
     pub topology: Topology,

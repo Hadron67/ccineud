@@ -4,6 +4,26 @@
 //! Assembly is block scoped: `assemble_block` builds one `(cluster, channel)`
 //! pair, so a numeric-level edit only redoes the blocks of the edited
 //! element's cluster and an `omega` update only redoes the AC blocks.
+//!
+//! # What is assembled
+//!
+//! For every element of the cluster, [`ElementOp::fill_coefficients`] writes the
+//! `K`/`C`/`E` values for the current channel and `(dt, scheme, omega)`. The
+//! values are stamped into the compiled plan's positions: a `Slot` becomes a
+//! `(row, column)` entry of the cluster matrix, a `Bias` becomes a right-hand
+//! side constant, and a term on a reference node is dropped. KCL is not part of
+//! the element plan: the group-current table contributes `+1` at the terminal
+//! node and `-1` at the return node, computed here from the compiled stamps.
+//!
+//! `Data` source values are copied into the block's `E` column table from the
+//! element coefficient slice; `Interface` columns are left for the step, which
+//! reads them from the interface source vector. A coefficient that is not
+//! finite aborts the build with [`NumericError::NonFiniteCoefficients`] carrying
+//! the element handle, instead of propagating a NaN into the solve.
+//!
+//! The matrices use the fixed patterns built by the compilation layer. Numeric
+//! values never change the pattern, and iteration over the pattern is in
+//! ascending row/column order.
 
 use crate::compile::{Compiled, Position};
 use crate::field::Complex64;

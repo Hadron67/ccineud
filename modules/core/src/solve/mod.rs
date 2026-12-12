@@ -5,6 +5,39 @@
 //! `(dt, scheme, omega)`: a structural rebuild reuses the symbolic
 //! factorisation, while `R`, `L`, `C`, `dt`, `scheme` or `omega` changes only
 //! redo the numeric factorisation.
+//!
+//! # Affine right-hand side
+//!
+//! Every discretisation writes the step as
+//!
+//! ```text
+//! K x = b0 + B z,      b0 = C x_prev + E s(t) + bias
+//! ```
+//!
+//! where `K` holds the left-side coefficients (`R`, `2L/dt`, `2C/dt`,
+//! `j*omega*C`, `j*omega*L`), `C` maps the previous solution to the right-hand
+//! side, `E` holds the `Data` source values and `B` maps the interface source
+//! values `z` to the right-hand side. `B` has at most one entry per row because
+//! an equation has at most one source column.
+//!
+//! This is why a step needs one sparse multiplication `C x_prev`, one sparse
+//! multiplication `B z` and two triangular solves; no re-assembly and no
+//! per-element dispatch happen on the step path.
+//!
+//! # Block scope
+//!
+//! Coefficients and factors are stored per `(cluster, channel)` block. A
+//! numeric-level edit only rebuilds the blocks of the edited element's cluster;
+//! an `omega` change only rebuilds the AC blocks. A structural rebuild throws
+//! the whole numeric product away and the next step builds it again, but the
+//! symbolic factorisations of unchanged clusters are reused.
+//!
+//! # Sensitivity
+//!
+//! `H_y = K^{-1} B` is kept on the measurement rows and expanded into a real
+//! matrix with 2x2 blocks for complex entries. `HMode::Full` optionally also
+//! keeps every `x` row, which lets a step commit `x = x0 + H z` without the
+//! second triangular solve. Both modes expose the same `H_y` to the interface.
 
 pub mod coeff;
 pub mod factor;

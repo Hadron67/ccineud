@@ -10,6 +10,19 @@
 //!
 //! The trapezoidal and implicit-Euler discretisations differ only in the
 //! coefficients of the same slots, so a scheme change never recompiles a plan.
+//!
+//! Both channels use the same plan. The AC channel adds the `j*omega` term to
+//! the capacitor (and the mutual network) coefficients; the DC channel uses
+//! real coefficients and `omega = 0`. A capacitor needs no extra unknown: its
+//! previous voltage and current are already in `x`, so `C` maps them to the
+//! current right-hand side.
+//!
+//! `R = 0` is a structural predicate, not a value: the resistor plan drops the
+//! branch-current term and becomes the ideal voltage row `v0 - v1 = 0`, so the
+//! static pivot choice never picks a structurally zero branch impedance. The
+//! structural check treats that edge as a zero-impedance connection. Networks
+//! are dense `n x n` port matrices with the reference terminal last; their
+//! declaration has one connection group and `n` group currents.
 
 use crate::field::Complex64;
 use crate::linalg::Mat;

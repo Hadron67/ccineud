@@ -1,10 +1,24 @@
 #![allow(clippy::needless_range_loop)]
 //! Reference-frequency and phase behaviour.
 //!
-//! These tests follow `doc/ccineud-core.md` §「时间、步长与事件」 and the
-//! frequency invariants: the reference frequency is the weighted average of the
-//! per-element reports, only the AC blocks are refactorised, `phi` is advanced
-//! by the step's old `omega`, and an update lands exactly on a step boundary.
+//! The reference frequency is the weighted average of the per-element reports;
+//! only the AC blocks are refactorised, `phi` advances by the step-start
+//! `omega`, and an update lands after the step that reaches the countdown, not
+//! in the middle of it. The tests here fix that semantics:
+//!
+//! * a steady machine does not drift; two machines at different speeds give the
+//!   equal-weight average; `freq_weight` changes that average; no reports leave
+//!   `omega` bit-identical;
+//! * a machine starting from standstill follows `p*Omega`; a zero envelope
+//!   (stopped machine) and an open reported phase are skipped;
+//! * an update only rebuilds the AC blocks; `phi` uses the step-start `omega`;
+//!   `reset` restores the rated frequency and a replay is bit-identical;
+//! * an update interval shorter than one step is degenerate but safe: the first
+//!   step has no phase history and returns the old `omega` without producing
+//!   garbage.
+//!
+//! See [`ccineud_core::run`] for the state/initialization contract and
+//! [`ccineud_core::world::advance`] for the countdown.
 
 mod common;
 

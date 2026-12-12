@@ -4,6 +4,42 @@
 //! for *behaviour*: building the circuits a game actually contains, reading the
 //! run state by handle, and comparing against an independent dense phasor
 //! solution.
+//!
+//! # What is here
+//!
+//! * [`CircuitBuilder`] — a small netlist builder with a ground reference and
+//!   convenience constructors for resistors, capacitors, sources, generators and
+//!   converters; [`loaded`] commits it into a [`Circuit`].
+//! * [`advance_for`] — advances a number of equal steps, asserting success.
+//! * [`node_dc`]/[`node_ac`]/[`branch_dc`]/[`branch_ac`]/[`column`] — read the
+//!   solution through [`Circuit::layout`], never by raw slot guess.
+//! * [`Phasor`] — an independent dense complex nodal solver for the AC steady
+//!   state (`R`, `j*omega*C`, `(R + j*omega*L)^{-1}`, mutual networks). It
+//!   shares no code with the sparse core, so a match is evidence, not a
+//!   tautology.
+//! * [`assert_close`]/[`assert_complex_close`]/[`assert_finite`] — relative
+//!   tolerance assertions; bitwise equality is only used for replay/state
+//!   carry-over, never against an analytic or phasor reference.
+//!
+//! # Known boundaries
+//!
+//! * **Half-step sampling** — source values are sampled at the end of the step,
+//!   so the first discrete step response lags the continuous solution by about
+//!   half a step. Transient tolerances are set accordingly (or the step is made
+//!   smaller).
+//! * **Frequency estimate** — the envelope difference over one step is biased
+//!   when the amplitude changes quickly; startup tests use a frequency near the
+//!   machine speed and a looser tolerance, then tighten after settling.
+//! * **VSC DC precharge** — `z_dc = (P - P_loss)/U_dc` is singular at zero DC
+//!   voltage, so a single-station test precharges the DC bus through the
+//!   initial-value plan, as a real converter is charged before it is unlocked.
+//! * **Undamped modes** — an ideal transformer or a zero-resistance mutual
+//!   network does not decay its flux offset; phasor comparisons either wait for
+//!   the transient or choose an energising inductance, and power balances must
+//!   include the copper loss.
+//!
+//! No helper here reaches into crate-private state: these tests use exactly the
+//! public API the upper layer sees.
 
 #![allow(dead_code)]
 #![allow(clippy::needless_range_loop)]

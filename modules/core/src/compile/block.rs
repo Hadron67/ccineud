@@ -10,6 +10,44 @@
 //! and the rows: one KCL row per node voltage, then the element equation rows.
 //! KCL stamping is generated here from the group-current table, never declared
 //! by an element.
+//!
+//! # Numbering
+//!
+//! The three segments are numbered in the order above, and the element rows
+//! follow them. Node voltages are taken island by island in cluster order, and
+//! nodes in ascending compiled order; group currents are taken element by
+//! element in ascending `Id<Element>` order, then by ascending `connection_id`,
+//! then by declaration order inside the group. The last terminal of a group is
+//! the return terminal and gets no column. Extra unknowns follow the group
+//! currents. Both channels have the same numbering, so group currents are shared
+//! by the two channel blocks of a cluster.
+//!
+//! Because group currents are ordered by `connection_id`, a dynamic element
+//! whose group ids are not in terminal order will see its `GroupCurrent`
+//! variables reordered relative to its terminals. Built-in variants assign
+//! group ids monotonically, so their order is the terminal order. The
+//! `Layout` and measurement resolution use the group-current table, never the
+//! assumption that the index equals the terminal index.
+//!
+//! # KCL
+//!
+//! A group current contributes `+1` to the KCL row of the node of its terminal
+//! and `-1` to the row of the return node (a return node that is also a
+//! reference node has no row). The group's current sum is therefore zero by
+//! construction; no extra equation is needed. The [`GroupCurrent`] table is
+//! populated here and stored on the block; `Layout` and measurement resolution
+//! use the per-element slot data derived in the same numbering pass, so they do
+//! not need a second description of the relation.
+//!
+//! # Skip criterion
+//!
+//! A block is skipped when none of its plans has a source column, no
+//! measurement references it and the initial-value plan does not mark that
+//! channel as possibly non-zero. The decision reads the netlist, the
+//! declarations, the plans and the channel flags only — never a run-time value —
+//! so `Compiled` stays a function of `(netlist, config)` and `reset` does not
+//! need to recompile. The skipped block has no unknowns, rows or factorisation;
+//! `Layout` leaves its slots `None` and the numeric product skips it.
 
 use std::collections::BTreeMap;
 

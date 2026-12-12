@@ -1,5 +1,10 @@
 //! Allocation profile of the symbolic and numeric LU path.
 //!
+//! This is a reporting test, not a hot-path assertion: it prints allocation
+//! counts/bytes for compilation, numeric build, one `SymbolicLu::factor` and one
+//! `SparseLu` clone, so a structural copy can be distinguished from elimination
+//! work. It is `#[ignore]` by default.
+//!
 //! A counting global allocator records how many heap allocations (and bytes)
 //! each stage of the sparse solve performs: compilation (symbolic analysis),
 //! the numeric product build, one `SymbolicLu::factor` call — the per-rebuild

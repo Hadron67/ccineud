@@ -1,5 +1,17 @@
 #![allow(clippy::needless_range_loop)]
 //! Realistic circuits: the chains a game builds out of the primitives.
+//!
+//! * a single-phase transmission chain (generator core -> stator `R`/`X` ->
+//!   step-up transformer -> pi line -> step-down transformer -> load), compared
+//!   node by node with the dense phasor reference, with generator `P_e` matching
+//!   the load plus stator/line/transformer copper loss and `omega` settling at
+//!   the machine frequency;
+//! * an LCC inverter fed by a stiff DC source with internal resistance through
+//!   reversed-polarity DC terminals, checking `gamma`, the DC current and the
+//!   AC power balance `P_ac = -U_d*I_d - P_loss`;
+//! * splitting a tie line: the structural rebuild separates two islands, each
+//!   with its own reference and machine; both stay finite and near the rated
+//!   frequency.
 
 mod common;
 

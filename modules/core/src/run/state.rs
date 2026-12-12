@@ -7,6 +7,60 @@
 //! interface source values and output columns are derived and live in
 //! `RunWorkspace`. Time, step size, scheme and counters are owned by the
 //! caller.
+//!
+//! # Initialization
+//!
+//! `load` and `reset` start from the same rules. `x`, `u` and `phi` start at
+//! zero unless the initial-value plan supplies a value; `z` is zero; `omega` is
+//! `Config::initial_omega`; the countdown is `Config::omega_update_interval`.
+//! Interface unknowns not mentioned by the plan take their declared default
+//! rule; extra unknowns and everything else default to zero.
+//!
+//! The plan is pure data keyed by handles and segment indices, never by compiled
+//! slots, so the upper layer can build it before `load` (typically from physical
+//! initial values or a power-flow solution generated outside the core). It is
+//! validated against the compiled product: a handle must be alive, the segment
+//! and index must exist, and a non-zero value on a channel not declared in
+//! `InitialPlan::channels` is an error. The strict validation is used by
+//! `load` and `reset`; the lenient one is used when a live document may still
+//! refer to objects a later edit deleted, in which case the entry is skipped.
+//!
+//! The first step still computes `b0 = C*x + E*s(dt) + bias`; `s(dt)` is
+//! generally non-zero even when the initial state is zero, so the first `b0` is
+//! zero only when the source values at `dt` are zero too. Elements have no
+//! previous step, so residual terms that reference previous-step values start
+//! at zero.
+//!
+//! The plan is bound to the netlist it describes. `load` validates it strictly
+//! against the new product: a handle that is not alive or an index outside the
+//! segment fails, while the empty plan is valid for every netlist. A stale
+//! handle that happens to land on a reused slot with the same segment and index
+//! cannot be detected, because handles carry no generation. `reset` replays the
+//! same plan. After edits that deleted a target, the lenient validation used by
+//! the commit path skips the entry; `compact` remaps the handles and drops
+//! entries that fall on a vacancy.
+//!
+//! # State carry-over
+//!
+//! A structural commit keeps the values of surviving objects by semantic key
+//! `(channel, node, voltage)` and `(channel, element, segment, index)`, never by
+//! slot. The keys are independent of blocks, so splitting or merging islands
+//! does not move values. Deleted objects are dropped, new objects take their
+//! declared defaults (interface unknowns) or zero, and the plan is not replayed.
+//! `State` itself carries no version: the circuit keeps the numbering stamp of
+//! the state next to the stamp on `Compiled`, updates the two together on every
+//! commit, and asserts they match before a step. Advancing against another
+//! numbering would silently reinterpret slots, so the mismatch is an internal
+//! error.
+//!
+//! # Reference frequency
+//!
+//! The frequency samples are the declared `FreqReport` entries: the measured
+//! envelope at the report's measurement slot, with the element-supplied weight.
+//! A zero envelope (stopped machine or open phase) is skipped. The reported
+//! frequency at an update is `omega + Im(dot(A)/A)` from this and the previous
+//! measurement, and the new reference frequency is the weighted average over all
+//! reports; with no reports `omega` is unchanged.
 
 use crate::compile::Compiled;
 use crate::config::{Config, InitTarget, InitialPlan, Segment};
@@ -448,8 +502,9 @@ pub fn validate_initial_plan(compiled: &Compiled, plan: &InitialPlan) -> Diagnos
 /// Lenient initial-plan check used after edits.
 ///
 /// Entries whose target object disappeared are simply dropped at replay time
-/// (the document requires that), so they are not errors here; surviving
-/// entries are still checked for slot ranges and channel declarations.
+/// (a live document may keep them after an edit), so they are not errors here;
+/// surviving entries are still checked for slot ranges and channel
+/// declarations.
 pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) -> Diagnostics {
     let mut diagnostics = Diagnostics::new();
     for value in &plan.values {

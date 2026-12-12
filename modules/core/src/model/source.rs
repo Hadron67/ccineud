@@ -5,6 +5,15 @@
 //! frequency; the reference frequency is a gauge choice, so such a source has
 //! no physical meaning. Time-varying excitation is expressed by the upper layer
 //! editing the element at a step boundary.
+//!
+//! The two terminals are one connection group with one group current. A voltage
+//! source plans `V+ - V- = z` and an ideal edge; the source column is `Data`
+//! and is allocated only on the DC channel when `dc` is `Some`. A current source
+//! plans `i = -z`, because a positive source value injects into the network at
+//! the positive terminal. `None` therefore means a zero right-hand side on the
+//! DC channel: a voltage source is a short and a current source an open. On the
+//! AC channel neither form allocates a column, so the same row degenerates the
+//! same way.
 
 use crate::field::Complex64;
 

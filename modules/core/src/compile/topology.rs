@@ -6,6 +6,49 @@
 //! `Id<Node>` order, then one private node is created for every unconnected
 //! terminal in `(element, terminal)` order. Only participating nodes take part
 //! in the union-find; nodes without terminals never form an island.
+//!
+//! # Islands
+//!
+//! The elements of an island are the connected components of the terminal graph
+//! along `connection_id`: terminals of one element in the same connection group
+//! are unioned, terminals in different groups are not. A two-terminal element
+//! therefore joins its two nodes, an `n`-port network joins all its ports to
+//! the reference terminal, and each winding pair of a mutual network is its own
+//! island because the pairs are only magnetically coupled. An unconnected
+//! terminal has its own private node, so it becomes an island of one node.
+//!
+//! Private nodes have no `Id<Node>`, are never written back to the netlist, and
+//! are generated in `(element, terminal)` order so numbering stays
+//! deterministic. They are electrically equivalent to a node the upper layer
+//! created explicitly (as an ideal switch opening does); the only difference is
+//! that the latter is a netlist node with a handle.
+//!
+//! # Reference nodes
+//!
+//! Every island has exactly one reference node, in both channels: the voltage
+//! difference graph is the same for DC and AC, so no per-channel reference is
+//! needed. The choice is a gauge, not a physical ground:
+//!
+//! * prefer the nodes with `is_prefered_reference`; among several, take the
+//!   first in compiled node order;
+//! * otherwise take the first node in the same order.
+//!
+//! The reference node has no voltage unknown and no KCL row. It is still a
+//! compiled node, and the potential-connectivity check verifies that every
+//! other node of the island can reach it through voltage-definition edges.
+//!
+//! # Clusters
+//!
+//! After islands, the islands touched by the same element are unioned into one
+//! cluster. This is the only merge that crosses island boundaries; it does not
+//! change islands, reference nodes or group currents, it only decides which
+//! block holds the element's rows. Every cluster contains at least one island
+//! and every island has at least one terminal, so every cluster contains at
+//! least one element.
+//!
+//! Both island and cluster lists are ordered by their smallest compiled node /
+//! island index, and the member lists are sorted, so the topology is a
+//! deterministic function of the netlist and the declarations.
 
 use std::collections::BTreeMap;
 

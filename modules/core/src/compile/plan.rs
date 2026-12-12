@@ -1,6 +1,30 @@
 //! Assembly-plan resolution: from element-local variable references to block
 //! rows/columns, plus the `K`/`C` non-zero patterns and the symbolic
 //! factorisation shared by both channels.
+//!
+//! Each element plan is written in local coordinates (`row` plus a
+//! [`VarRef`]). Resolution maps those references to the block that owns the
+//! element: a terminal voltage becomes the block's node-voltage column, a group
+//! current becomes the column allocated by the group-current table, an extra
+//! unknown becomes its element-local slot, and `Constant` becomes a right-hand
+//! side bias. A term on a reference-node voltage contributes zero and is
+//! dropped; it must not create a structural non-zero.
+//!
+//! The resolver produces one [`CompiledElementPlan`] per element and channel
+//! (the raw plan plus the resolved positions and the indices of its `Data`/
+//! `Interface` columns) and one [`Pattern`] for `K` and `C` per cluster. The
+//! `K` pattern is shared by both channels; numeric values are stamped into the
+//! pattern's slots later by the solve layer.
+//!
+//! After the patterns exist, the `K` pattern, the node-voltage count and the
+//! element-local blocks are the complete input of the symbolic factorisation
+//! ([`SymbolicLu::analyze_mna`]). Those three inputs are kept as a
+//! `SymbolicKey` so a rebuild can tell whether a cluster's factorisation can
+//! be taken over unchanged; global block starts are deliberately not part of
+//! the key.
+//!
+//! All ordering here is by handle, cluster and declaration order. Nothing
+//! depends on hash iteration or allocation addresses.
 
 use crate::linalg::{LocalBlock, Pattern, SymbolicLu};
 use crate::model::spec::{Origin, PlanTerm, VarRef};

@@ -12,6 +12,87 @@
 //! [`ElementSpec::overflow`] when the parameters cannot produce a valid
 //! declaration (invalid dimensions, a zero phase count); the diagnostic itself
 //! comes from `check`.
+//!
+//! # Declaration versus plan
+//!
+//! The declaration says *what exists*: the expanded terminal table, how many
+//! extra unknowns each channel has, the interface unknowns with their default
+//! rules, the measurements, the optional frequency report and the output
+//! columns. It carries no source value, no channel field and no equation.
+//!
+//! The plan says *where the equations write*: one [`ElementPlan`] per channel,
+//! with the `K`/`C` positions, the at-most-one source column per row, and the
+//! voltage-definition edges. Both channels must have the same rows, the same
+//! `K`/`C` positions and the same edges; only numeric values, source values and
+//! `E`/`B` column assignment may differ. The structural check enforces that.
+//!
+//! `fill_element_spec` is called once per element per compilation, before the
+//! plans are generated; the compiler stores the completed declaration and reuses
+//! it for both channels, the checks and the skip decision. The buffer is cleared
+//! before each call, so an implementation must call [`ElementSpec::clear`]
+//! before pushing. It is reused across elements and its capacity stops growing
+//! after the first pass. Filling must be a pure function of the element
+//! parameters: no netlist, no clock, no global state, no validation. Parameter
+//! ranges and cross-parameter consistency are checked by `check` after the
+//! declaration is filled.
+//!
+//! # Counts
+//!
+//! The compiler derives dimensions in one direction only:
+//!
+//! * `n_u` = interface unknowns, counting `Real` as one slot and `Complex` as
+//!   two; `n_y` = measurements with the same convention; output columns =
+//!   declared columns, again real slots;
+//! * group currents per channel = `|terminals| - |connection groups|`; the
+//!   declaration does not contain that number;
+//! * `n_z` = the real slots of the `Interface` source columns in the plans, not
+//!   a field of the declaration.
+//!
+//! # Source columns
+//!
+//! A source column is the external value of one equation row; an equation has at
+//! most one. [`Origin`] says where the value comes from:
+//!
+//! * `Data` — the element fills it in `fill_coefficients` and it goes into
+//!   `E`; the two channels decide independently whether to allocate one;
+//! * `Interface` — the interface fills it from `u`, and it goes into `B`.
+//!
+//! A complex source column occupies two adjacent real slots, real part first.
+//! `Interface` columns are numbered globally by ascending `Id<Element>`, DC plan
+//! before AC plan within an element, then by allocation order inside the plan.
+//! [`crate::compile::ElementSlots::z`] and the columns of `H_y` use exactly this
+//! order, and `sources` must write its slice in it.
+//!
+//! The plan stores the column's structural coefficient; for a `Data` column the
+//! value written into `E` already includes it. The plan does not bind a column
+//! to a terminal or to "voltage/current" semantics: that meaning is written by
+//! the element's own equations, so the source form is interpreted only inside
+//! the element's plan.
+//!
+//! # Plan skeleton and structural predicates
+//!
+//! The plan is the element's structural fingerprint together with the
+//! declaration. `compile_plan` may read only the declaration, the channel and
+//! the **structural predicates** of the parameters — discrete facts such as
+//! `R == 0`, the rank or zero pattern of `L0`, whether a source column is
+//! allocated and its origin. It must not read `dt`, the scheme, `omega` or the
+//! continuous values of parameters; those belong to `fill_coefficients`. The
+//! channel is not a parameter: every element plans both channels.
+//!
+//! [`VoltageEdge`] is how the plan tells the structural check that one terminal
+//! voltage is defined relative to another. Every edge takes part in the
+//! potential-connectivity check of its island; the `zero_impedance` and `ideal`
+//! markers additionally drive the zero-impedance and ideal-voltage-source loop
+//! checks.
+//!
+//! # Coefficients and contexts
+//!
+//! [`PlanCtx`] gives the channel and the declaration; [`StampCtx`] additionally
+//! gives `dt`, the scheme and `omega`. [`Coefficients`] is aligned with the
+//! plan: `k` with `k_terms`, `c` with `c_terms`, `e` with `rhs` (entries of
+//! `Interface` columns are ignored). All three are owned by the caller and
+//! reused; `fill_coefficients` must call [`Coefficients::prepare`] and write
+//! every slot it owns.
 
 use std::borrow::Cow;
 

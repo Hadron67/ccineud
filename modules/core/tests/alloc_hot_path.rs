@@ -1,14 +1,15 @@
 //! The step hot path does not allocate.
 //!
-//! The architecture document promises "热路径零分配": all work buffers are
+//! The crate contract is "the hot path does not allocate": all work buffers are
 //! sized from the compiled product and reused, so a step produces no temporary
-//! containers. This test warms the world up (the first step builds `Numeric`
-//! and grows every scratch buffer), then counts the allocations of a plain
-//! `Circuit::advance` over a span of constant step size and asserts zero.
+//! containers (see the crate documentation). This test warms the world up (the
+//! first step builds `Numeric` and grows every scratch buffer), then counts the
+//! allocations of a plain `Circuit::advance` over a span of constant step size
+//! and asserts zero.
 //!
-//! The measured span uses an exactly representable step so that `t` stays a
-//! multiple of the ladder level; otherwise float rounding changes `dt` and the
-//! numeric product is legitimately rebuilt.
+//! The measured span uses an exactly representable step, so `dt` and the
+//! numeric context stay identical across steps; a changing `dt` would
+//! legitimately rebuild the numeric product and allocate.
 //!
 //! Run it in release:
 //!

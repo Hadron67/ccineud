@@ -7,6 +7,28 @@
 //! `x = x0 + H z` without a second triangular solve. Rebuilds are block scoped:
 //! a numeric-level edit only redoes the blocks of the edited element's cluster,
 //! and an `omega` update only redoes the AC blocks.
+//!
+//! # `H_y`
+//!
+//! `H_y = K^{-1} B` is computed by one solve per interface source column, in the
+//! storage of the channel. Its rows follow the compiled measurements: one row
+//! per real measurement, two adjacent rows (real, imaginary) per complex one.
+//! Its columns follow the global interface source order (per element DC plan
+//! first, then AC plan, in plan allocation order). A complex entry expands into
+//! the real 2x2 block `[[re, -im], [im, re]]`, so `H_y` multiplies the flat real
+//! `z` vector and matches the real local blocks `dF/dy` and `dg/du` of the
+//! elements.
+//!
+//! The numeric product records the `(dt, scheme, omega)` it was built for, so
+//! [`Numeric::matches`] can tell whether a step may reuse it. `rebuild` replaces
+//! only the requested `(cluster, channel)` blocks; used together with the
+//! dirty table, this is the per-block invalidation path.
+//!
+//! # Failure
+//!
+//! A zero numeric pivot is [`NumericError::Singular`] with the cluster and
+//! channel; it is never turned into a NaN. The structural pivot pairing makes a
+//! vanishing pivot a real numerical failure rather than a structural one.
 
 use std::collections::BTreeSet;
 

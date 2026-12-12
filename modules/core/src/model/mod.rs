@@ -1,7 +1,47 @@
 //! Model layer: the editable netlist, channels, elements and their contract.
 //!
-//! Nothing in this module knows about blocks, numbering or the linear system;
-//! it only describes what the user drew and what each element can declare.
+//! This layer is the only description of "what the user drew": nodes,
+//! elements, terminals, parameters, and the declarations and assembly plans
+//! those elements produce. Nothing here knows about islands, blocks, numbering
+//! or the linear system; the compilation layer consumes these types and turns
+//! them into a product.
+//!
+//! # Data flow
+//!
+//! Every element is a single tagged union (see [`element::ElementData`]) that
+//! carries its own parameters. For compilation an element answers through
+//! [`element::ElementOp`]:
+//!
+//! * [`element::ElementOp::fill_element_spec`] declares terminals, extra
+//!   unknowns, interface unknowns, measurements and output columns
+//!   ([`spec::ElementSpec`]); the declaration depends only on the parameters,
+//!   never on the network or the clock;
+//! * [`element::ElementOp::compile_plan`] writes the element's equations for one
+//!   channel ([`spec::ElementPlan`]), including the source columns and the
+//!   voltage-definition edges;
+//! * [`element::ElementOp::fill_coefficients`] fills the numeric `K`/`C`/`E`
+//!   values into that plan for the current `(dt, scheme, omega)`;
+//! * `sources`, `residual` and `outputs` implement the optional interface side
+//!   ([`ctx::SourceCtx`], [`ctx::ResidualCtx`], [`ctx::OutputCtx`]).
+//!
+//! The model layer makes no decision about channel selection: every element
+//! produces a plan for both channels, and the same declaration drives both.
+//!
+//! # Channels
+//!
+//! [`Channel`] has exactly two variants. The DC channel is the AC channel with
+//! `omega = 0` restricted to the reals; both channels exist for every island,
+//! and every element generates equations on both. A channel is not a subset of
+//! elements — it is a scalar domain plus a set of source values. See
+//! [`crate::field`] for the scalar abstraction and `crate::compile::Block` for
+//! the per-channel blocks.
+//!
+//! # Two-way index
+//!
+//! [`netlist::Node::terminals`] and [`netlist::Element::terminals`] are the two
+//! directions of one relation: the node knows which terminals hang on it, the
+//! element knows the node of each of its terminals. The edit layer maintains
+//! both, and the structural check verifies they agree.
 
 pub mod ctx;
 pub mod element;

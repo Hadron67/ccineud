@@ -12,6 +12,161 @@
 //!
 //! An element whose interface side is empty is a *linear element*; one with a
 //! non-empty interface side is a *device*. Both are the same type.
+//!
+//! # The contract
+//!
+//! An element supplies four things to the core, all through [`ElementOp`]:
+//!
+//! * **declaration** — the expanded terminal table (with `connection_id`
+//!   groups), the number of extra unknowns, the interface unknowns (kind and
+//!   default rule), measurements, the optional frequency report, the output
+//!   columns and the parameter metadata. It contains no source values and no
+//!   channel field;
+//! * **K-side plan** — [`ElementPlan`] for one channel: the `K`/`C` positions,
+//!   the at-most-one source column of each equation (with its [`crate::model::Origin`] and
+//!   structural coefficient), and the voltage-definition edges;
+//! * **K-side numeric coefficients** — `fill_coefficients` writes the `K`/`C`
+//!   values and the `Data` source values for the current channel, `dt`, scheme,
+//!   `omega` and parameters;
+//! * **interface side** (optional) — `sources` writes `z = g(u)` and
+//!   `dg/du`, `residual` writes `F`, `dF/du` and `dF/dy`, and `outputs` writes
+//!   the declared output columns. A linear element returns empty slices from
+//!   `sources`/`residual`; if it declares columns, `outputs` still evaluates
+//!   them. There is no empty default implementation: forgetting the interface
+//!   side of a variant must be a compile error, exactly like forgetting a
+//!   variant in the dispatch match.
+//!
+//! The accounting invariants are checked by the structural check and, where the
+//! compiled product is the only source of truth, by debug assertions and unit
+//! tests:
+//!
+//! 1. **Accounting** — per channel, `|terminals| - |groups|` group currents plus
+//!    `extra_unknowns` equal the number of planned rows; the interface-unknown
+//!    dimension equals the residual length; the real slots of the `Interface`
+//!    source columns equal the `z` dimension; the measurement rows equal the
+//!    `y` dimension; the declared columns equal the output-column dimension.
+//! 2. **Affine** — the `K`/`C` contexts never see `u` or `y`, and interface
+//!    unknowns enter the right-hand side only through constant `B` columns. A
+//!    source value may depend on `u` and on this element's previous-step values,
+//!    never on the current measurement.
+//! 3. **Source columns** — at most one per equation; `Data` columns go to `E`,
+//!    `Interface` columns go to `B`; no column means a zero right-hand side on
+//!    that channel.
+//! 4. **Interface** — a value that is itself an unknown goes into `u`
+//!    (converter currents, LCC DC voltage); otherwise it is an explicit function
+//!    of `u` (generator EMF). There is no nested fixed point: couplings between
+//!    devices go only through measurements, sources and `H_y`.
+//!
+//! # Declarations are filled, not templated
+//!
+//! [`ElementSpec`] is a reusable scratch buffer: the compiler clears it, lets
+//! the element push the complete list in a fixed order and reads the result.
+//! `fill_element_spec` must be a pure function of the element's parameters; it
+//! never reads the netlist, the clock or global state. Validation does not run
+//! there: when the parameters cannot produce a valid declaration the element
+//! sets [`ElementSpec::overflow`] and `check` reports the diagnostic.
+//!
+//! There is deliberately no per-field getter template: one expansion produces
+//! terminals, unknowns and measurements from the same pass, so their indices
+//! cannot drift apart. A template such as "fixed part plus one part per phase"
+//! cannot express a machine with `2n` terminals on one side and `n` on the
+//! other; an explicit loop in `fill_element_spec` can.
+//!
+//! # Extra unknowns
+//!
+//! Extra unknowns are element-internal `K`-side unknowns. They are **not in
+//! KCL**: numbering never writes their column into a node row, and each one
+//! appears in exactly one element equation. Their order inside the declaration is
+//! stable, because state carry-over and the initial-value plan address them by
+//! `(element, index inside the segment)`. They may carry dynamic or algebraic
+//! content; whether they use the previous step is decided only by the plan
+//! writing them into `C`. The mutual network uses them for flux states.
+//!
+//! Measurements cannot read an extra unknown: the first version only allows
+//! node voltages and group currents. Output columns can read them, because the
+//! output context carries the element's own `x` slice; other code that needs an
+//! element-internal value reads it through the extra-unknown range in
+//! [`crate::compile::Layout`]. A newly added extra unknown takes zero; `load`
+//! and `reset` address it through the initial-value plan by
+//! `(element, index inside the segment)`.
+//!
+//! # Built-in variants
+//!
+//! `n` is the port or phase count. Per channel, group currents are
+//! `|terminals| - |groups|`; `u` and `y` are counted in real slots (a complex
+//! quantity takes two).
+//!
+//! | variant | terminals | groups | currents | extra | `u` | `z` | `y` | columns |
+//! |:--|:--|:--|:--|:--|:--|:--|:--|:--|
+//! | `Resistor` | 2 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
+//! | `Capacitor` | 2 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
+//! | `ResistorNetwork` | `n+1` | 1 | `n` | 0 | 0 | 0 | 0 | 0 |
+//! | `CapacitorNetwork` | `n+1` | 1 | `n` | 0 | 0 | 0 | 0 | 0 |
+//! | `MutualNetwork` | `2n` | `n` | `n` | `L0` analysis | 0 | 0 | 0 | flux, per state |
+//! | `Source` | 2 | 1 | 1 | 0 | 0 | `1` (DC, optional) | 0 | 0 |
+//! | `Generator` | `2n` | `n` | `n` | 0 | 2 | `n` (AC) | `2n` | 5 |
+//! | `Vsc` | `2n+2` | `n+1` | `n+1` | 0 | `2n+3` | `n+1` | `2n+2` | 5 |
+//! | `Lcc` | `2n+2` | `n+1` | `n+1` | 0 | `2n+2` | `n+1` | `2n+2` | 6 |
+//!
+//! The terminals of the converter variants are phase-major: AC pair `k` at
+//! `2k`, `2k+1`, then the DC pair at `2n`, `2n+1`. A generator has one pair per
+//! phase. All built-in plans number phases in ascending `k`.
+//!
+//! Elements fall into three K-side categories; the category is not a type, it is
+//! a consequence of the declaration and the plan:
+//!
+//! | category | members | right-hand side | unknowns | matrices |
+//! |:--|:--|:--|:--|:--|
+//! | passive | resistor, capacitor, resistor/capacitor network, mutual network | none | group currents (+ extra unknowns for mutual states) | `K`, `C` |
+//! | independent source | `Source` | `Data` | one group current | `K`, `E` |
+//! | device | generator, VSC, LCC | `Interface` | group currents; interface unknowns are outside `K` | `K`, `B`, interface |
+//!
+//! A dynamic element has no fixed category: `check` and the plan decide whether
+//! it has an interface side, and its declaration and plan must satisfy the same
+//! invariants.
+//!
+//! Parameters split into two classes that map directly onto the dirty levels.
+//! **Structural** parameters change the declaration or the plan skeleton
+//! (terminal count and grouping, phase count, source-column allocation and
+//! origin, the rank/zero pattern of `L0`); `modify_element` detects them by
+//! comparing the probe products and requires a remove + add when the terminal
+//! count changes. **Numeric** parameters (gains, limits, given values, `R`, `L`,
+//! `C`) leave the declaration and plan unchanged and only affect coefficients
+//! or the interface residual. The core does not need the caller to label the
+//! class: the comparison in `modify_element` derives it.
+//!
+//! # Dispatch
+//!
+//! Built-in variants are matched exhaustively on [`ElementData`]: forgetting a
+//! variant is a compile error, iteration order is fixed and there is no
+//! indirection on the hot path. [`ElementData::Dynamic`] forwards the same
+//! methods to a host object. The costs of a dynamic element are one virtual call
+//! per pass, the loss of exhaustive matching and the need for an upper-layer
+//! factory when saving, because a trait object cannot be serialised as data.
+//! Dynamic implementations must obey the same determinism, no-I/O and
+//! no-panic rules; `check` reports declaration inconsistencies,
+//! [`crate::run::RunError::ContractViolation`] reports slice/matrix sizes that disagree at
+//! run time.
+//!
+//! # Adding a variant
+//!
+//! 1. add a variant with inline parameters to [`ElementData`];
+//! 2. implement `fill_element_spec` (terminals and their connection groups,
+//!    extra unknowns, interface unknowns, measurements, frequency report, output
+//!    columns, parameter metadata) and set [`ElementSpec::overflow`] when the
+//!    parameters cannot be expanded;
+//! 3. implement `compile_plan` for one channel: every equation, including rows
+//!    with a source column, the origin of each source column, voltage-definition
+//!    edges and the zero-impedance/ideal markers that belong to the plan
+//!    skeleton; implement `fill_coefficients`, `sources` and `residual` (empty
+//!    slices when the element has no interface side) and `outputs`;
+//! 4. wire the variant into every exhaustive match on [`ElementData`]; host
+//!    types instead implement [`ElementOp`] and are wrapped in `Dynamic`;
+//! 5. add unit tests for the plan row counts, source-column ownership, the
+//!    interface dimensions, the local Jacobian (against central differences),
+//!    the output columns, `clone_box` and the structural grading of every
+//!    structural predicate. No other layer changes: compile, solve, interface
+//!    and run only see declarations, plans, `H_y` and real vectors.
 
 use std::fmt;
 

@@ -6,6 +6,29 @@
 //! and the reference-frequency update — joins into the same record, and its
 //! consumers (`finish_edits` for the structure flag, `ensure_numeric` for the
 //! numeric blocks) drop the entries they handled.
+//!
+//! # What each level rebuilds
+//!
+//! | change | structure | symbolic | numeric | `H_y` |
+//! |:--|:--:|:--:|:--:|:--:|
+//! | add/remove element or node, rewire, switch open/close, reference preference, declaration/plan skeleton, `R = 0` boundary, `L0` rank/zero pattern | yes | if the pattern changed | yes | yes |
+//! | `R`, `L`, `C` (not crossing a structural boundary) | | | yes | yes |
+//! | `dt`, integration scheme | | | yes | yes |
+//! | `omega` | | | AC blocks only | AC blocks only |
+//! | `Data` source value | | | | |
+//! | interface-side numeric parameter (no `K`/`C` or skeleton change) | | | | |
+//!
+//! The table is the result of the automatic grading, not a caller declaration.
+//! `Rhs` and `None` never trigger a rebuild: `b0` is recomputed every step and
+//! `Data` values are re-read when the numeric product is built. Keeping `Rhs`
+//! in the table only lets `StateInfo` and logs distinguish "source value
+//! changed" from "interface parameter changed"; `clear_rhs` drops those entries
+//! at commit time.
+//!
+//! `omega` marks only the AC blocks of the affected clusters; the DC blocks and
+//! the shared symbolic factorisation stay valid. `take_numeric` returns the
+//! blocks whose coefficients must be rebuilt and consumes every entry (an `Rhs`
+//! entry needs no rebuild, so it is dropped silently).
 
 use std::collections::{BTreeMap, BTreeSet};
 

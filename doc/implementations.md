@@ -82,7 +82,7 @@ flowchart
 
 对于wasm，typescript只实现基本的游戏启动，和为`ccineud-lib`提供绑定函数（如canvas渲染/webgl/webgpu）。
 
-计算核心`ccineud-core`的架构见`doc/ccineud-core.md`：core不含I/O、渲染与平台依赖，只接受网表与指令、推进时间、产出快照与诊断；线性网络与非线性器件分属两层，靠界面方程精确联立。
+计算核心`ccineud-core`的架构见该 crate 的 rustdoc（`cargo doc -p ccineud-core`，入口 `modules/core/src/lib.rs`）：core不含I/O、渲染与平台依赖，只接受网表与编辑、推进时间，产出布局、运行状态与诊断；线性网络与非线性器件分属两层，靠界面方程精确联立。
 
 ## 界面渲染
 
