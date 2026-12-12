@@ -30,6 +30,7 @@
 - `Vec<T>` 直接实现所有 trait；动态结构用 `Vec`/`Option`/`enum`/`Box<dyn Widget<C>>`。
 - 本轮只修订本文件，不创建 crate、不改 Cargo；crate 创建与实现按本文件后续执行。
 - 共享叶子类型在 `ccineud-util`：`Scalar`、`Vec2<T>`、`Rect`、`Rgba` 在 `ccineud_util::math`，`InputEvent`、`Modifiers`、`PointerButton`、`Key` 在 `ccineud_util::input`。`Vec3`、`Aabb`、`Transform`、`SchematicPlacement` 属于 `ccineud-common::math`。
+- `gfx` 的顶点与文本锚点使用四维射影坐标 `Vec4<f32>`，视图与宿主使用列主序 `Mat4`；这两个是渲染词汇，定义在 `client::gfx`，不放进 `ccineud-util`。`ccineud-common::math::Transform` 是世界放置变换，与裁剪空间的 `Mat4` 不是一回事。
 - 运行时 crate 不引入外部依赖；`ccineud-ui-macros` 使用 `proc-macro2`/`quote`/`syn`，只在编译期生效。
 
 ## 工作区与 Cargo 变更
@@ -68,7 +69,7 @@
 ```text
 lib.rs (Client)
 ├── host        ClientHost, ClientEvent, CursorIcon
-├── gfx         RenderApi, HostPainter, Camera, Viewport, Vertex, TextRun, TextAlign
+├── gfx         RenderApi, HostPainter, Vec4, Mat4, screen_transform, Viewport, Vertex, TextRun, TextAlign
 ├── input       InputState（重导出 util 的 InputEvent/Key/Modifiers/PointerButton）
 ├── session     Session, Request, SessionError          → common::proto
 ├── document    ClientDocumentPart, ClientDocument       → common::world/proto
@@ -139,7 +140,7 @@ impl Client {
 
 ## `host.rs` 与 `gfx.rs`
 
-`ClientHost` 是平台缝，`ccineud-lib` 实现；client 不直接读时钟、文件、socket，也不创建线程。`gfx` 中的 `Vec2`/`Rect`/`Rgba` 统一来自 `ccineud_util::math`，`TextAlign` 留在 `gfx`。
+`ClientHost` 是平台缝，`ccineud-lib` 实现；client 不直接读时钟、文件、socket，也不创建线程。`gfx` 中的 `Vec2`/`Rect`/`Rgba` 统一来自 `ccineud_util::math`；`Vec4<f32>`、列主序 `Mat4`、`screen_transform` 与 `TextAlign` 是渲染词汇，留在 `gfx`。渲染 API 不定义相机，调用方用 `Mat4` 描述变换。
 
 ```rust
 pub trait ClientHost: RenderApi {
@@ -151,23 +152,55 @@ pub trait ClientHost: RenderApi {
 }
 ```
 
-`RenderApi` 是类 OpenGL 的立即式绘制子集：不做纹理、着色器、状态机命名；后端可替换为 Canvas2D 或 WebGL2。
+`RenderApi` 是类 OpenGL 的立即式绘制子集：不做相机、纹理、着色器、状态机命名；后端可替换为 Canvas2D 或 WebGL2。
 
 ```rust
+#[derive(Copy, Clone, Debug)]
+pub struct Vec4<T> {
+    pub x: T,
+    pub y: T,
+    pub z: T,
+    pub w: T,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Mat4 {
+    pub cols: [Vec4<f32>; 4],
+}
+
+impl<T> Vec4<T> {
+    pub const fn new(x: T, y: T, z: T, w: T) -> Vec4<T>;
+}
+
+impl Vec4<f32> {
+    pub const fn point(x: f32, y: f32, z: f32) -> Vec4<f32>;
+}
+
+impl Mat4 {
+    pub const IDENTITY: Mat4;
+    pub fn mul(self, rhs: Mat4) -> Mat4;
+    pub fn transform(self, v: Vec4<f32>) -> Vec4<f32>;
+}
+
 pub trait RenderApi {
     fn clear(&mut self, color: Rgba);
-    fn set_camera(&mut self, camera: &Camera);
+    fn set_transform(&mut self, transform: &Mat4);
     fn set_depth_test(&mut self, enabled: bool);
     fn set_scissor(&mut self, rect: Option<Rect>);
     fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]);
     fn draw_text(&mut self, text: &TextRun<'_>);
 }
+
+pub fn screen_transform(viewport: Rect) -> Mat4;
 ```
 
-- `Primitive::{Triangles, Lines}`；`Vertex { pos: Vec3<f32>, color: Rgba }`，顶点按非索引批次提交；粗线由调用方拆成四边形。
-- `TextRun { pos: Vec2<f32>, text: &str, size: f32, color: Rgba, align: TextAlign }`，屏幕逻辑像素坐标；3D 标签由 view 投影到屏幕后用屏幕相机绘制，宿主只负责字形光栅化。
-- `Camera { eye, forward, up, right, half_height }`，正交相机；`Camera::screen(viewport)` 供 view 使用；shell 只把 `Viewport` 转成 UI 的 `Rect`。
-- `Painter` 定义在 `ccineud-ui`：`rect`、`line`、`text`、`push_clip`、`pop_clip`；`text` 左对齐，不接收 `TextAlign`。`HostPainter<'a, H>` 实现 `ccineud_ui::Painter`，内部设置屏幕相机、关闭深度、用 scissor 维护裁剪栈；UI 不直接接触 `RenderApi`。
+- `Vec4` 是四维齐次坐标，`Vec4::point` 取 w=1；`Mat4` 是列主序 4×4 矩阵（`cols[i]` 是第 i 列），`transform` 计算 `m × v`。
+- `Primitive::{Triangles, Lines}`；`Vertex { pos: Vec4<f32>, color: Rgba }`，顶点按非索引批次提交；粗线由调用方拆成四边形。
+- `RenderApi::set_transform` 指定后续 `draw`/`draw_text` 的当前空间 → 裁剪空间矩阵：后端计算 `m × pos`，再按 `w` 做齐次除法。裁剪空间为 x,y ∈ [-1,1]、y 向上、z ∈ [-1,1]（GLSL/WebGL 约定），深度测试比较 `z/w`；`w <= 0` 或坐标非有限的顶点不绘制。矩阵只影响坐标，不影响颜色与字号。
+- `TextRun { pos: Vec4<f32>, text: &str, size: f32, color: Rgba, align: TextAlign }`：矩阵只变换锚点，`size` 始终是屏幕逻辑像素，`align` 在屏幕空间按字号生效；宿主只负责字形光栅化。
+- `screen_transform(viewport: Rect)` 把逻辑像素矩形（左上原点、y 向下、z=0）映到裁剪空间；3D/单线图标签先投影到屏幕再用它绘制，控件 UI 也用它。
+- `set_scissor` 接收逻辑像素矩形，与当前 `Mat4` 无关。
+- `Painter` 定义在 `ccineud-ui`：`rect`、`line`、`text`、`push_clip`、`pop_clip`；`text` 左对齐，不接收 `TextAlign`。`HostPainter<'a, H>` 实现 `ccineud_ui::Painter`，内部用 `screen_transform` 设置屏幕矩阵、关闭深度、用 scissor 维护裁剪栈；UI 不直接接触 `RenderApi`。
 - `Viewport { width, height, scale }` 为逻辑像素；DPI 由宿主处理。
 
 `ClientEvent`：
@@ -331,8 +364,9 @@ impl ViewState {
 }
 ```
 
-- `ViewCamera { center: Vec2<f32>, zoom: f32 }`：`project`/`unproject_ground`/`pan`/`zoom_at`/`fit`/`host_camera`。地图固定 45° 方位、约 30° 俯角；单线图俯视；两者都只能平移/缩放，不旋转。
-- `map.rs`：地形区域/地块、元件 3D 模型（`Model3DDef` 的挤出/盒/圆柱/线段）、线路端点与拐点、端子、标签、选中/悬停；标签投影后用屏幕相机绘制。
+- `ViewCamera { center: Vec2<f32>, zoom: f32 }` 只是导航状态：`project`/`unproject_ground`/`pan`/`zoom_at`/`fit` 负责命中测试与平移缩放；`view_projection(viewport: Rect, basis: &Mat4) -> Mat4` 把固定视角基（地图 45° 方位、约 30° 俯角；单线图俯视）与中心/缩放组合成 world→clip 矩阵，不再产生相机对象。
+- 固定视角基是 `map.rs`/`schematic.rs` 中的 `Mat4` 常量；`ViewCamera` 只保存导航状态，不持有视角基。`project`/`unproject_ground` 与 `view_projection` 接收同一个 `basis`，用同一矩阵（或其逆）做命中测试，保证绘制与命中一致。地图与单线图都只能平移/缩放，不旋转。
+- `map.rs`：地形区域/地块、元件 3D 模型（`Model3DDef` 的挤出/盒/圆柱/线段）、线路端点与拐点、端子、标签、选中/悬停；标签用 `view_projection` 投影到屏幕后，以 `screen_transform` 绘制。
 - `schematic.rs`：`OneLineSymbolDef` 的变体选择与 `DrawInst` 回放（路径填充/描边、圆、文本）、`Line::schematic` 路线与元件端子连接段、节点圆点、标签、LOD。
 - `hit.rs`：屏幕空间命中测试与包围盒计算；地图用投影后的 bounds/端口，单线图用 `SymbolVariant::bounds` 与线段距离；选中/框选/吸附都在这里。
 - 文本/符号中的表达式用 `ccineud_common::expression::EvalScope` 实现：以元件参数与当前 `FrameColumn` 为 scope，求 `SymbolVariant::predicate` 与 `TextPart`；不依赖 core。
@@ -675,12 +709,12 @@ impl Click<AppState> for Foo {
 ## 渲染与输入管线
 
 - 一帧内只有 `ClientHost::begin_frame` 与 `end_frame` 之间允许绘制；所有绘制最终由 `RenderApi` 完成，控件 UI 经 `ccineud_ui::Painter`/`HostPainter` 适配。
-- 地图：世界相机 + 深度测试；先画地形/模型/线路，再切屏幕相机画标签和选中覆盖层。
-- 单线图：俯视相机 + 深度测试（或关闭）；符号/线路/节点，再屏幕相机画标签。
-- 控件 UI：屏幕相机、关闭深度、`HostPainter` 的 scissor 裁剪；`HostPainter` 把 `ccineud_ui::Painter` 适配到 `RenderApi`。在 view 之后绘制。UI 是静态类型树：每帧 `measure/layout`（或 layout dirty 时）→ `on_click`/`on_input` → `render`。`Region` 在 viewport 周围绝对定位，中央 3D/单线图先画。
+- 地图：视图的 `view_projection` 矩阵 + 深度测试；先画地形/模型/线路，再切 `screen_transform`（关闭深度）画标签和选中覆盖层。
+- 单线图：俯视的 `view_projection` 矩阵 + 深度测试（或关闭）；符号/线路/节点，再切 `screen_transform`（关闭深度）画标签。
+- 控件 UI：`screen_transform`、关闭深度、`HostPainter` 的 scissor 裁剪；`HostPainter` 把 `ccineud_ui::Painter` 适配到 `RenderApi`。在 view 之后绘制。UI 是静态类型树：每帧 `measure/layout`（或 layout dirty 时）→ `on_click`/`on_input` → `render`。`Region` 在 viewport 周围绝对定位，中央 3D/单线图先画。
 - 输入：宿主事件 → `ClientEvent::Input(ccineud-util 的 InputEvent)` → `client::input` 更新 `InputState` → view 与 shell/ui 共享事件流；UI 只从事件流读取边沿。协议与存档不参与 UI。
-- 批处理：按材质/图元类型合并相邻 `draw` 调用；不产生每帧对象树之外的临时几何缓存；后续可按 doc 要求加静态层/动态层缓存，但框架不预先引入。
-- 后端只需要实现三角形/线段、纯色顶点和屏幕空间文本；Canvas2D 与 WebGL2 共用该接口。
+- 批处理：按材质/图元类型合并相邻 `draw` 调用；顶点是四维齐次坐标，同一批次内 `set_transform` 不变；不产生每帧对象树之外的临时几何缓存；后续可按 doc 要求加静态层/动态层缓存，但框架不预先引入。
+- 后端只需要实现三角形/线段、四维齐次顶点和文本光栅化；坐标变换由 `Mat4` 与齐次除法完成；Canvas2D 与 WebGL2 共用该接口。
 
 ## 错误、边界与失败模式
 
@@ -692,6 +726,7 @@ impl Click<AppState> for Foo {
 - 关闭活动文档：选中相邻标签或进入起始页；对应 `ViewState` 清除。
 - 连接断开/重连：断开后只读；下一次 `Connected` 清空镜像并重新握手，避免旧文档与新快照重复。
 - 窗口尺寸为 0 或极小：跳过 view/UI 绘制，但仍处理协议消息。
+- 顶点/文本锚点经矩阵后 `w <= 0` 或坐标非有限：后端丢弃该顶点或图元；view 保证 `zoom > 0`，不构造退化矩阵。
 - 请求 outbox 满/过大：`SessionError::Outbox`，弹消息，不重试、不静默丢弃。
 - 资源包热替换：下一帧按稳定键重新查找；view 不跨帧持有资源引用。
 - UI crate 只依赖 util；不得为复用 client 类型而反向依赖。需要宿主能力时用 trait（`Painter`/`TextMetrics`）或泛型参数，不把 `ClientHost`、`RenderApi`、协议类型带进 UI。
@@ -716,6 +751,8 @@ impl Click<AppState> for Foo {
 - `cargo clippy -p ccineud-client -p ccineud-ui -p ccineud-ui-macros --all-targets`（允许框架期未使用字段/参数的 warning，不允许 error）
 - 对新增文件做 `rustfmt --check`
 - `rg -n "unsafe|Rc<|Arc<|RefCell|Cell<" modules/client modules/ui modules/ui-macros` 应为空
+- `rg -n "set_camera|host_camera|Camera::screen|屏幕相机|世界相机|俯视相机" modules/client` 应为空；`ViewCamera` 是唯一保留的相机命名，且只作 view 的导航状态
+- `rg -n 'Vertex \{ pos: Vec3<f32>|TextRun \{ pos: Vec2<f32>' modules/client` 应为空
 - `cargo tree -p ccineud-ui` 只出现 `ccineud-util`；`cargo tree -p ccineud-ui-macros` 只出现 `proc-macro2`/`quote`/`syn`，无 ccineud crate；`cargo tree -p ccineud-client` 确认没有 `ccineud-core` 和 `content` feature
 - `cargo test -p ccineud-util -p ccineud-common -p ccineud-main`：确认协议与地形的编解码结果不变
 - `rg -n "ccineud-render|modules/render" doc/implementations.md doc/features.md` 应只剩有意保留的角色描述或为空
@@ -737,6 +774,7 @@ impl Click<AppState> for Foo {
 - 不做 derive 扫描 `impl` 块；target/handler 只通过字段属性声明。
 - 不做宏添加隐藏布局字段；不自动把普通字段绑定到控件。
 - 不做纹理、字体图集、着色器、持久化渲染缓存、静态/动态层分离。
+- 不做相机对象、相机栈或每对象相机：`gfx` 只提供 `Vec4`/`Mat4`/`screen_transform`/`RenderApi` 等渲染词汇，没有 `Camera`；`ViewCamera` 只存在于 view 内部。
 - 不做菜单栏下拉、表格/数千行虚拟列表、撤销/重做、复制粘贴、拖放、右键菜单、设置对话框。
 - 不做 UI 侧事件上下文抽象（`UiContext`、`Ctx<Cmd>` 之类）：`Click<C>`/`Input<C>` 的 `C` 只由上层应用定义，需要的数据由应用自己放进 `C`。
 - 不做站址/站框/线路端子/台区子框等首版文档已移出的功能。
