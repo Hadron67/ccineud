@@ -40,7 +40,7 @@
 //! connection: each winding pair of a mutual network is its own group and its
 //! own island.
 //!
-//! The order inside a group is meaningful: the first `|G| - 1` terminals each
+//! The order inside a group is meaningful: the first $|G| - 1$ terminals each
 //! carry a current unknown (the **group current**), and the last terminal is
 //! the **return terminal**, which carries the negative sum of the others and
 //! therefore has no unknown of its own. This encodes charge conservation:
@@ -52,7 +52,7 @@
 //! from its node into the element. The group current of a two-terminal element
 //! is therefore the current from terminal 0 through the element to terminal 1.
 //! A source column value is not a terminal current: a current source column
-//! writes the equation `i = -z`, because a positive `z` injects into the
+//! writes the equation $i = -z$, because a positive $z$ injects into the
 //! network.
 //!
 //! # Elements
@@ -66,7 +66,7 @@
 //!
 //! The core has no switch variant and no switch state. An ideal switch is a
 //! topology edit of the upper layer: a closed contact is a zero-impedance
-//! branch (a [`Resistor`](crate::model::ElementData::Resistor) with `R = 0`) or
+//! branch (a [`Resistor`](crate::model::ElementData::Resistor) with $R = 0$) or
 //! a node merge; opening it removes that branch or moves the terminal to a
 //! private node. A non-ideal switch is an ordinary resistor whose value changes;
 //! a breaker is a combination of those two, committed in one `finish_edits`.

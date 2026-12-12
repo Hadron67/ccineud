@@ -1,10 +1,11 @@
 //! Right-hand side of one channel:
 //!
-//! `b0 = C x_n + E s(t) + bias`, and the two triangular solves that use the
-//! numeric factors (`x0 = K^{-1} b0`, then `x_{n+1} = K^{-1}(b0 + B z)`).
+//! $b_0 = Cx_n + Es(t) + \text{bias}$, and the two triangular solves that use
+//! the numeric factors ($x_0 = K^{-1}b_0$, then
+//! $x_{n+1} = K^{-1}(b_0 + Bz)$).
 //!
-//! `C x_n` is a sparse multiplication over the previous committed solution;
-//! `E s(t)` is read from the per-element coefficient slices of the elements
+//! $Cx_n$ is a sparse multiplication over the previous committed solution;
+//! $Es(t)$ is read from the per-element coefficient slices of the elements
 //! that own `Data` source columns. `Data` values are refreshed when the numeric
 //! product is built, not every step, so the step only reads the small per-block
 //! `data_columns` table and does not walk the netlist.
@@ -99,7 +100,7 @@ impl Numeric {
         self.scratch_ac = scratch;
     }
 
-    /// Solves `K x = b` on the DC channel, per cluster.
+    /// Solves $Kx = b$ on the DC channel, per cluster.
     pub fn solve_dc(&mut self, compiled: &Compiled, b: &[f64], x: &mut [f64]) {
         let mut scratch = core::mem::take(&mut self.scratch_dc);
         for cluster_index in 0..self.clusters.len() {
@@ -121,7 +122,7 @@ impl Numeric {
         self.scratch_dc = scratch;
     }
 
-    /// Solves `K x = b` on the AC channel, per cluster.
+    /// Solves $Kx = b$ on the AC channel, per cluster.
     pub fn solve_ac(&mut self, compiled: &Compiled, b: &[Complex64], x: &mut [Complex64]) {
         let mut scratch = core::mem::take(&mut self.scratch_ac);
         for cluster_index in 0..self.clusters.len() {

@@ -1,35 +1,35 @@
-//! Resistance–mutual network with its static `L0` analysis.
+//! Resistance–mutual network with its static $L_0$ analysis.
 //!
-//! Model (see `doc/simulation.md`): `u = R i + L di/dt`, `L = l0 * L0`, `R`
-//! diagonal. Before simulation, `[L0 | I1]` is reduced by Gauss–Jordan
-//! elimination into `[A | W]`:
+//! Model (see `doc/simulation.md`): $u = Ri + L\,\mathrm{d}i/\mathrm{d}t$, $L = l_0 L_0$, `R`
+//! diagonal. Before simulation, $[L_0 \mid I_1]$ is reduced by Gauss–Jordan
+//! elimination into $[A \mid W]$:
 //!
-//! * rows `k >= rank(L0)` give algebraic voltage constraints
-//!   `W_k · (u - R i) = 0`;
-//! * rows `k < rank(L0)` give `rank` state quantities `s_k = A_k · i` with
-//!   `ds_k/dt = (W_k · (u - R i)) / l0`, one extra unknown each;
-//! * if `L0` is invertible the port currents are the states themselves and no
+//! * rows $k \ge \operatorname{rank}(L_0)$ give algebraic voltage constraints
+//!   $W_k \cdot (u - Ri) = 0$;
+//! * rows $k < \operatorname{rank}(L_0)$ give `rank` state quantities $s_k = A_k \cdot i$ with
+//!   $\mathrm{d}s_k/\mathrm{d}t = (W_k \cdot (u - Ri))/l_0$, one extra unknown each;
+//! * if $L_0$ is invertible the port currents are the states themselves and no
 //!   extra unknown is introduced, giving the plain
-//!   `l0 A di/dt = W (u - R i)`.
+//!   $l_0 A\,\mathrm{d}i/\mathrm{d}t = W(u - Ri)$.
 //!
 //! The elimination runs in the constructor, so `fill_element_spec` only reads
 //! the resulting counts and `compile_plan` consumes the template. The pivot is
 //! the first structurally non-zero entry (not the largest), which keeps the
-//! integer relations of `L0` intact.
+//! integer relations of $L_0$ intact.
 //!
 //! The analysis is part of the structural fingerprint: changing the rank or the
-//! zero pattern of `L0` changes the number of state rows and therefore the
-//! declaration and the plan; scaling `l0` or changing the diagonal `R` only
-//! changes `K`/`C` coefficients. `R` is the per-port series resistance; it is
+//! zero pattern of $L_0$ changes the number of state rows and therefore the
+//! declaration and the plan; scaling $l_0$ or changing the diagonal $R$ only
+//! changes $K$/$C$ coefficients. $R$ is the per-port series resistance; it is
 //! not eliminated and not part of the fingerprint. Each winding pair is its own
 //! connection group (its own island), while the whole network is one element
 //! and therefore one cluster.
 //!
 //! Every state gets one extra unknown (flux) and one complex output column
-//! `Flux`; when `L0` is invertible the port currents are the states and no extra
+//! `Flux`; when $L_0$ is invertible the port currents are the states and no extra
 //! unknown or column is declared. The constructor validates dimensions and
 //! finiteness first, and only sets an overflow flag instead of running an
-//! `O(n^3)` elimination on invalid parameters; `check` reports it.
+//! $O(n^3)$ elimination on invalid parameters; `check` reports it.
 
 use crate::field::Complex64;
 use crate::linalg::Mat;
@@ -42,7 +42,7 @@ use super::Channel;
 
 /// Resistance–mutual network.
 ///
-/// The struct owns the user parameters (`r`, `l0`, `l0m`) and the private
+/// The struct owns the user parameters (`r`, $l_0$, `l0m`) and the private
 /// result of the static analysis. Construct it with [`MutualNetwork::new`] so
 /// that the analysis always matches the parameters.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,9 +57,9 @@ pub struct MutualNetwork {
 struct MutualAnalysis {
     ports: u32,
     rank: u32,
-    /// Accumulated row operations: `W * L0 = [A; 0]`.
+    /// Accumulated row operations: $WL_0 = \begin{bmatrix}A\cr0\end{bmatrix}$.
     w: Mat,
-    /// Reduced `L0` rows that carry the states (`rank x ports`).
+    /// Reduced $L_0$ rows that carry the states (`rank x ports`).
     a: Mat,
     /// Set when the dimensions or values make the analysis impossible;
     /// `check` reports it.
@@ -149,7 +149,7 @@ impl MutualNetwork {
         self.analysis.ports
     }
 
-    /// Structural rank of `L` (zero when `l0 == 0`).
+    /// Structural rank of $L$ (zero when $l_0 = 0$).
     #[cfg(test)]
     fn rank(&self) -> u32 {
         self.analysis.rank
@@ -280,13 +280,13 @@ pub(super) fn mutual_coefficients(
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum RowKind {
-    /// State equation `s_k - alpha*dt/l0 * W u' = ...` (rank deficient case).
+    /// State equation $s_k - (\alpha\Delta t/l_0) W u' = \dots$ (rank-deficient case).
     StateVoltage(u32),
-    /// Algebraic voltage constraint from a zero row of `L0`.
+    /// Algebraic voltage constraint from a zero row of $L_0$.
     Constraint(u32),
     /// State/current equation with the port currents as states.
     CurrentAsState(u32),
-    /// `s_k - A_k · i = 0`.
+    /// $s_k - A_k \cdot i = 0$.
     StateCurrent(u32),
 }
 
@@ -463,7 +463,7 @@ pub(super) fn mutual_outputs(
     }
 }
 
-/// Gauss–Jordan reduction of `[L0 | I1]`, returning `W` and `A`.
+/// Gauss–Jordan reduction of $[L_0 \mid I_1]$, returning `W` and `A`.
 fn analyze(l0m: &Mat) -> MutualAnalysis {
     let n = l0m.rows as usize;
     let mut l = l0m.clone();

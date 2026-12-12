@@ -25,7 +25,7 @@
 //!
 //! The probe compares the two elements in isolation: no handles, no global
 //! slots and no dependency on the current compiled product. It uses a
-//! provisional context (`dt = 1.0`, trapezoidal scheme, the current `omega`);
+//! provisional context ($dt = 1$, trapezoidal scheme, the current $\omega$);
 //! the next numeric build always runs with the caller's real `dt` and scheme, so
 //! a probe never has to be exact for contexts that require a numeric rebuild
 //! anyway. A different terminal count is rejected instead of graded: the caller

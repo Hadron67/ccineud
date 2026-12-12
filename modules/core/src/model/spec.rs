@@ -40,12 +40,12 @@
 //!
 //! The compiler derives dimensions in one direction only:
 //!
-//! * `n_u` = interface unknowns, counting `Real` as one slot and `Complex` as
-//!   two; `n_y` = measurements with the same convention; output columns =
+//! * $n_u$ = interface unknowns, counting `Real` as one slot and `Complex` as
+//!   two; $n_y$ = measurements with the same convention; output columns =
 //!   declared columns, again real slots;
-//! * group currents per channel = `|terminals| - |connection groups|`; the
+//! * group currents per channel = $|\text{terminals}| - |\text{connection groups}|$; the
 //!   declaration does not contain that number;
-//! * `n_z` = the real slots of the `Interface` source columns in the plans, not
+//! * $n_z$ = the real slots of the `Interface` source columns in the plans, not
 //!   a field of the declaration.
 //!
 //! # Source columns
@@ -74,7 +74,7 @@
 //! The plan is the element's structural fingerprint together with the
 //! declaration. `compile_plan` may read only the declaration, the channel and
 //! the **structural predicates** of the parameters — discrete facts such as
-//! `R == 0`, the rank or zero pattern of `L0`, whether a source column is
+//! $R = 0$, the rank or zero pattern of $L_0$, whether a source column is
 //! allocated and its origin. It must not read `dt`, the scheme, `omega` or the
 //! continuous values of parameters; those belong to `fill_coefficients`. The
 //! channel is not a parameter: every element plans both channels.
@@ -653,7 +653,7 @@ impl SourceColumn {
 
 /// A voltage-definition edge written by an element plan.
 ///
-/// An edge states `V(a) - V(b) = ...`; `zero_impedance` and `ideal` mark it for
+/// An edge states $V(a) - V(b) = \dots$; `zero_impedance` and `ideal` mark it for
 /// the loop checks, while every edge (marked or not) participates in the
 /// potential-connectivity check of its island.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -662,7 +662,7 @@ pub struct VoltageEdge {
     pub a: VarRef,
     /// Negative side.
     pub b: VarRef,
-    /// The edge is a zero-impedance connection (`R = 0`).
+    /// The edge is a zero-impedance connection ($R = 0$).
     pub zero_impedance: bool,
     /// The edge is an ideal voltage source.
     pub ideal: bool,

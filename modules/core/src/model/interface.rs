@@ -8,11 +8,11 @@
 //!
 //! # Shape
 //!
-//! `n` is the phase count of the element. Terminals are phase-major:
+//! $n$ is the phase count of the element. Terminals are phase-major:
 //!
-//! * a generator has one pair per phase, `2k` / `2k+1`, and one connection
+//! * a generator has one pair per phase, $2k$ / $2k+1$, and one connection
 //!   group per phase;
-//! * a converter has AC pair `2k` / `2k+1`, then the DC pair `2n` / `2n+1`;
+//! * a converter has AC pair $2k$ / $2k+1$, then the DC pair $2n$ / $2n+1$;
 //!   each phase is its own group and the DC pair is one more group.
 //!
 //! Both channels generate the same rows. On a channel without a source column
@@ -21,8 +21,8 @@
 //! voltage row a short.
 //!
 //! The three variants share one convention inside their own implementation:
-//! declaration and plan expand phases in ascending `k`, and the generator phase
-//! offset is `theta_k = -2*pi*k/n`. This is a variant-local convention, not a
+//! declaration and plan expand phases in ascending $k$, and the generator phase
+//! offset is $\theta_k = -2\pi k/n$. This is a variant-local convention, not a
 //! core rule; the core only counts what the declaration and plan contain.
 //!
 //! # Source slots
@@ -37,16 +37,16 @@
 //! # Signs
 //!
 //! All powers are measured as **injected into the network**, so
-//! `P_ac + P_dc + P_loss = 0` holds for a converter. The details are part of
+//! $P_{\text{ac}} + P_{\text{dc}} + P_{\text{loss}} = 0$ holds for a converter. The details are part of
 //! each variant's documentation; the short version:
 //!
 //! * a group-current measurement is the inward terminal current, while the
 //!   machine torque uses the outgoing stator current, so the generator torque
-//!   carries one minus sign, and `P_e > 0` means generation;
+//!   carries one minus sign, and $P_e > 0$ means generation;
 //! * VSC `P` is absorbed from the AC side (rectifier positive), `Q` is absorbed
-//!   from the AC side, and `z_dc = (P - P_loss) / U_dc` is injected into the DC
-//!   network while the DC row is `i_dc = -z_dc`;
-//! * LCC `P_ac = -(U_d I_d + P_loss)` and `Q_ac = -|U_d I_d| tan(phi) < 0`: a
+//!   from the AC side, and $z_{\text{dc}} = (P - P_{\text{loss}})/U_{\text{dc}}$ is injected into the DC
+//!   network while the DC row is $i_{\text{dc}} = -z_{\text{dc}}$;
+//! * LCC $P_{\text{ac}} = -(U_d I_d + P_{\text{loss}})$ and $Q_{\text{ac}} = -|U_d I_d|\tan\varphi < 0$: a
 //!   converter always absorbs reactive power; the DC terminal voltage is the
 //!   source value of the DC row.
 //!
@@ -57,7 +57,7 @@
 //! # Contract checks
 //!
 //! `fill_element_spec` sets [`ElementSpec::overflow`] for a zero phase count and
-//! an LCC with `alpha_min >= alpha_max`; `check` turns that into a diagnostic.
+//! an LCC with $\alpha_{\min} \ge \alpha_{\max}$; `check` turns that into a diagnostic.
 //! At run time the interface checks the residual length against the declaration
 //! and rejects a mismatch with `RunError::ContractViolation`. The local
 //! Jacobians are analytic; the unit tests in [`crate::interface`] compare them
@@ -128,7 +128,7 @@ fn sat_real_with_derivative(x: f64, a: f64, b: f64) -> (f64, f64) {
     (sat_real(x, a, b), sigmoid(x - a) - sigmoid(x - b))
 }
 
-/// Smooth magnitude limiter: `L*tanh(|x|/L)` along the direction of `x`.
+/// Smooth magnitude limiter: $L\tanh(|x|/L)$ along the direction of $x$.
 #[inline]
 fn sat_magnitude(x: Complex64, limit: f64) -> Complex64 {
     let magnitude = x.abs();
@@ -207,20 +207,22 @@ fn real_at(buffer: &[f64], index: usize) -> f64 {
 /// Classic second-order synchronous generator.
 ///
 /// The K side is one voltage-source row per phase:
-/// `(V+ - V-) = z_k`, with `z_k` allocated as an `Interface` column on the AC
+/// $(V_+ - V_-) = z_k$, with `z_k` allocated as an `Interface` column on the AC
 /// channel only. The interface side has two real unknowns, the rotor angle
-/// `delta` and the rotor speed `Omega`, and the discrete swing equations:
+/// $\delta$ and the rotor speed $\Omega$, and the discrete swing equations:
 ///
-/// ```text
-/// delta' = delta + dt * (beta*(p*Omega - omega_ref) + alpha*(p*Omega' - omega_ref))
-/// J*(Omega' - Omega) = dt * (beta*(T_m - T_e - D*Omega) + alpha*(... at the new state))
-/// ```
+/// $$
+/// \begin{aligned}
+/// \delta' &= \delta + \Delta t\left(\beta(p\Omega - \omega_{\text{ref}}) + \alpha(p\Omega' - \omega_{\text{ref}})\right),\cr
+/// J(\Omega' - \Omega) &= \Delta t\left(\beta(T_m - T_e - D\Omega) + \alpha(\cdots)\right),
+/// \end{aligned}
+/// $$
 ///
 /// where `alpha`/`beta` come from the integration scheme, `omega_ref` is the
 /// core's reference frequency (not a parameter) and `T_e` is computed from the
 /// measured inward stator currents with the outgoing-current sign convention.
-/// The EMF is `omega_e = p*Omega`, `z_k = omega_e*flux*exp(j*(delta + theta_k))`;
-/// `theta_k = -2*pi*k/n`. `freq_weight` only weights this machine in the
+/// The EMF is $\omega_e = p\Omega$, $z_k = \omega_e\Phi e^{j(\delta+\theta_k)}$;
+/// $\theta_k = -2\pi k/n$. `freq_weight` only weights this machine in the
 /// reference-frequency average. Output columns are `delta`, `Omega`, `omega_e`,
 /// `P_e` and `Q_e`, with `P_e` measured as power leaving the machine.
 #[derive(Clone, Debug, PartialEq)]
@@ -425,7 +427,7 @@ pub(super) fn generator_coefficients(
     }
 }
 
-/// Interface sources of a generator: `z_k = omega_e*flux*exp(j*(delta+theta_k))`.
+/// Interface sources of a generator: $z_k = \omega_e\Phi e^{j(\delta+\theta_k)}$.
 pub(super) fn generator_sources<'a>(
     generator: &Generator,
     ctx: SourceCtx<'a>,
@@ -547,16 +549,16 @@ pub(super) fn generator_outputs<'a>(generator: &Generator, ctx: OutputCtx<'a>) -
 /// Terminal and group layout is the converter convention described in the
 /// module documentation: AC pair `2k`/`2k+1`, DC pair `2n`/`2n+1`, `n+1` groups.
 /// The K side has `n+1` current rows, one per group: on the AC channel
-/// `i_k = -z_k` with a complex `Interface` column, on the DC channel
-/// `i_dc = -z_dc` with one real `Interface` column. `z` is the current injected
+/// $i_k = -z_k$ with a complex `Interface` column, on the DC channel
+/// $i_{\text{dc}} = -z_{\text{dc}}$ with one real `Interface` column. $z$ is the current injected
 /// into the network; `i_dc` is therefore the current drawn from the DC bus.
 ///
 /// The residual has `2n+3` real rows: the PI integrator `x_I`, the filtered
 /// active power `P`, one complex current row per phase and the DC current
 /// relation. `P > 0` is power absorbed from the AC grid and injected into the
 /// DC network (rectifier); `Q_ref` is absorbed positive. The AC current row is
-/// `z_k = -sat(2*S_k^*/U_k^*, i_max)` with `S_k = P/n + j*Q_ref/n`; the DC
-/// row is `i_dc = -(P - P_loss)/U_dc`. Output columns are `P`, `Q`, `U_dc`,
+/// $z_k = -\operatorname{sat}(2S_k^{\ast}/U_k^{\ast}, i_{\max})$ with $S_k = P/n + jQ_{\text{ref}}/n$; the DC
+/// row is $i_{\text{dc}} = -(P - P_{\text{loss}})/U_{\text{dc}}$. Output columns are `P`, `Q`, `U_dc`,
 /// `I_d` and `x_I`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vsc {
@@ -831,7 +833,7 @@ pub(super) fn vsc_outputs<'a>(vsc: &Vsc, ctx: OutputCtx<'a>) -> &'a [f64] {
     &work.out
 }
 
-/// Computes `s = 2*conj(S)/conj(U)` and its derivatives.
+/// Computes $s = 2\overline{S}/\overline{U}$ and its derivatives.
 ///
 /// `sk` is the per-phase complex power, `voltage` the phase voltage and `n`
 /// the phase count; the last return value is `ds/dP_total`.
@@ -864,20 +866,22 @@ fn ratio_sensitivities(
 /// power balance.
 ///
 /// Terminals and groups follow the converter convention of the module
-/// documentation. The K side has `n` AC current rows and one DC voltage row:
-/// on the AC channel `i_k = -z_k` with a complex `Interface` column; on the DC
-/// channel `V_dc+ - V_dc- = z_dc` with one real `Interface` column. The source
-/// values are interface unknowns, so no source row depends on a measured value.
+/// documentation. The K side has $n$ AC current rows and one DC voltage row:
+/// on the AC channel $i_k = -z_k$ with a complex `Interface` column; on the DC
+/// channel $V_{\text{dc}+} - V_{\text{dc}-} = z_{\text{dc}}$ with one real
+/// `Interface` column. The source values are interface unknowns, so no source
+/// row depends on a measured value.
 ///
-/// The residual has `2n+2` real rows: the control state `x_r`, one complex AC
+/// The residual has $2n+2$ real rows: the control state $x_r$, one complex AC
 /// current row per phase and one DC voltage row. For the rectifier
-/// `U_d = U_d0*cos(alpha)` with the firing angle driven by `id - i_d_ref`
-/// (`id` is the DC current flowing out of the converter); for the inverter
-/// `U_d = -U_d0*cos(gamma)` and the DC terminals are connected with reversed
-/// polarity. The AC current follows from `S = -(U_d*I_d + P_loss)/n +
-/// j*Q_ac/n`, with `Q_ac = -|U_d*I_d|*tan(phi) < 0`; a converter always absorbs
-/// reactive power. Output columns are `alpha`, `gamma`, `U_d`, `I_d`, `P_ac`
-/// and `Q_ac`.
+/// $U_d = U_{d0}\cos\alpha$ with the firing angle driven by
+/// $i_d - i_{d,\text{ref}}$ ($i_d$ is the DC current flowing out of the
+/// converter); for the inverter $U_d = -U_{d0}\cos\gamma$ and the DC terminals
+/// are connected with reversed polarity. The AC current follows from
+/// $S = -(U_d I_d + P_{\text{loss}})/n + jQ_{\text{ac}}/n$, with
+/// $Q_{\text{ac}} = -|U_d I_d|\tan\varphi < 0$; a converter always absorbs
+/// reactive power. Output columns are $\alpha$, $\gamma$, $U_d$, $I_d$,
+/// $P_{\text{ac}}$ and $Q_{\text{ac}}$.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lcc {
     /// Number of valve-side phases.

@@ -1,8 +1,8 @@
 //! Newton iteration of the interface equations.
 //!
-//! One iteration is: evaluate every element's sources `z = g(u)`, compose
-//! `y = y0 + H_y z`, evaluate the residuals and local Jacobians, check the
-//! global convergence norm `||F||_inf <= atol + rtol*||u||_inf`, then solve
+//! One iteration is: evaluate every element's sources $z = g(u)$, compose
+//! $y = y_0 + H_y z$, evaluate the residuals and local Jacobians, check the
+//! global convergence norm $\lVert F\rVert_\infty \le \mathrm{atol} + \mathrm{rtol}\lVert u\rVert_\infty$, then solve
 //! each component's dense Jacobian and update `u`.
 //!
 //! # Iteration and failure
@@ -11,7 +11,7 @@
 //! one infinite norm over the whole interface vector, not one test per
 //! component. Each component is assembled, factored densely and solved in
 //! place; the iteration stops successfully when the global residual is below
-//! `atol + rtol*||u||_inf`, or with the last iterate when the limit is reached.
+//! $\mathrm{atol} + \mathrm{rtol}\lVert u\rVert_\infty$, or with the last iterate when the limit is reached.
 //!
 //! There is one attempt per step. A non-converged iteration, a non-finite
 //! residual/iterate, a singular component Jacobian or a contract violation
@@ -20,7 +20,7 @@
 //! failure path needs no rollback.
 //!
 //! When the interface has no unknowns, the Newton still evaluates the source
-//! values and composes `y = y0 + H_y z`, because source values may depend on
+//! values and composes $y = y_0 + H_y z$, because source values may depend on
 //! time or `omega` even without a Newton system.
 
 use crate::compile::Compiled;
@@ -278,7 +278,7 @@ impl InterfaceWorkspace {
     }
 }
 
-/// Global convergence test: `||F||_inf <= atol + rtol*||u||_inf`.
+/// Global convergence test: $\lVert F\rVert_\infty \le \mathrm{atol} + \mathrm{rtol}\lVert u\rVert_\infty$.
 ///
 /// One norm over the whole interface vector; a per-component
 /// test would make components with a large `u` looser than components with a
@@ -289,7 +289,7 @@ fn converged(f: &[f64], u: &[f64], atol: f64, rtol: f64) -> bool {
     norm_f <= atol + rtol * norm_u
 }
 
-/// `y = y0 + H_y z`.
+/// $y = y_0 + H_y z$.
 fn apply_hy(hy: &Mat, y0: &[f64], z: &[f64], y: &mut [f64]) {
     for (index, target) in y.iter_mut().enumerate() {
         let mut value = y0.get(index).copied().unwrap_or(0.0);

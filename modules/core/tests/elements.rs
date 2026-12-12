@@ -5,21 +5,21 @@
 //! check what each built-in variant actually does to the network solution,
 //! against a dense phasor reference (`common::Phasor`) or a closed-form
 //! transient response. The shared rules are: linear networks are compared with
-//! a complex nodal reference at `omega` (`R`, `j*omega*C`,
-//! `(R + j*omega*L)^{-1}`); transients are compared with the analytic solution;
+//! a complex nodal reference at $\omega$ ($R$, $j\omega C$,
+//! $(R + j\omega L)^{-1}$); transients are compared with the analytic solution;
 //! power and copper loss must balance; a terminal current is positive when it
 //! flows into the element.
 //!
 //! | variant | covered here |
 //! |:--|:--|
-//! | `Resistor` | DC divider, AC phasor, group-current direction; current-source injection sign (`i = -z`) |
+//! | `Resistor` | DC divider, AC phasor, group-current direction; current-source injection sign ($i = -z$) |
 //! | `Capacitor` | trapezoidal charge/discharge (including the half-step lag), AC impedance, monotone energy loss |
 //! | `ResistorNetwork`/`CapacitorNetwork` | multi-port matrix relation to the reference terminal, port currents |
 //! | `MutualNetwork` | single-port RL step and AC impedance, DC trapped-current decay at `L/R`, zero `L0` as a resistor, two-winding ratio/power/copper loss against the dense reference, flux column |
 //! | `Source` | DC value enters the right-hand side; no AC source column |
-//! | `Generator` | `n = 3` balance and phase order, ideal-source loop of two zero-impedance machines, DC-channel EMF short and stator `LR` decay, torque limit |
-//! | `Vsc` | single-station DC-voltage control (precharged), rectifier and inverter checked with independent AC branch and DC `U^2/R` powers, loss term, `P_ac + P_dc + P_loss = 0` |
-//! | `Lcc` | rectifier current control, inverter extinction angle, independent `P_ac`/`Q_ac` checks, `Q_ac = -|U_d I_d| tan(phi) < 0` |
+//! | `Generator` | $n = 3$ balance and phase order, ideal-source loop of two zero-impedance machines, DC-channel EMF short and stator `LR` decay, torque limit |
+//! | `Vsc` | single-station DC-voltage control (precharged), rectifier and inverter checked with independent AC branch and DC $U^2/R$ powers, loss term, $P_{\text{ac}} + P_{\text{dc}} + P_{\text{loss}} = 0$ |
+//! | `Lcc` | rectifier current control, inverter extinction angle, independent `P_ac`/`Q_ac` checks, $Q_{\text{ac}} = -|U_d I_d|\tan\varphi < 0$ |
 
 mod common;
 
@@ -418,7 +418,7 @@ fn two_winding_transformer_steps_the_voltage_up() {
 }
 
 /// The declared flux column of a rank-deficient mutual network reads the
-/// complex flux state `s = A i`, not a neighbouring group-current slot.
+/// complex flux state $s = Ai$, not a neighbouring group-current slot.
 #[test]
 fn mutual_flux_column_reports_the_transformer_state() {
     let omega = OMEGA_50;

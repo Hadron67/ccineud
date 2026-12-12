@@ -19,7 +19,7 @@
 //! * **Two-way index** — every terminal points at an occupied node, every
 //!   `Node::terminals` entry points back at the element terminal, and vice
 //!   versa.
-//! * **Plans** — per channel, `rows = |terminals| - |groups| + extra_unknowns`;
+//! * **Plans** — per channel, $rows = |\text{terminals}| - |\text{groups}| + \text{extra unknowns}$;
 //!   every term is in range; every extra unknown appears in at least one
 //!   equation (otherwise its column would be all zero); each row has at most
 //!   one source column; the DC and AC plans have the same rows, `K`/`C`
@@ -37,7 +37,7 @@
 //! Two channels generate the same voltage-difference graph, so the potential
 //! connectivity and the loop checks run once. A skipped block is not checked at
 //! all. The current accounting rule is structural: group currents only hang on
-//! non-return terminals, `|G| = 1` groups have none, and an element cannot
+//! non-return terminals, $|G| = 1$ groups have none, and an element cannot
 //! declare a current unknown that is not attached to a terminal — internal
 //! freedom must use extra unknowns, which are outside KCL.
 //!

@@ -3,7 +3,7 @@
 //! Three real vectors are the whole interface: `u` (interface unknowns), `z`
 //! (interface source values) and `y` (measurements). The network enters only
 //! through `H_y`, which is computed once per numeric factorisation; the two
-//! chain-rule levels `x = x0 + H z` and `y = y0 + H_y z` are composed here.
+//! chain-rule levels $x = x_0 + Hz$ and $y = y_0 + H_y z$ are composed here.
 //!
 //! Newton is solved per coupling component (elements sharing a block), so its
 //! dense linear algebra never grows with the network.
@@ -14,7 +14,7 @@
 //! (real part first).
 //!
 //! * `u` — interface unknowns, one contiguous range per element. VSC uses
-//!   `2n+3` slots, LCC `2n+2`, a generator `2`. The ranges are fixed by the
+//!   $2n+3$ slots, LCC $2n+2$, a generator $2$. The ranges are fixed by the
 //!   declaration and exposed through [`crate::compile::ElementSlots`].
 //! * `z` — interface source values, ordered by ascending element handle, DC
 //!   plan before AC plan, then plan allocation order. Its length is the real
@@ -26,13 +26,11 @@
 //!
 //! # Chain rule
 //!
-//! Elements write `F(u, y) = 0` and `z = g(u)` and provide the local blocks
+//! Elements write $F(u, y) = 0$ and $z = g(u)$ and provide the local blocks
 //! `dF/du`, `dF/dy` and `dg/du`. The linear layer provides `H_y`, so the
 //! interface assembles
 //!
-//! ```text
-//! dF/du|total = dF/du + (dF/dy) * H_y * (dg/du)
-//! ```
+//! $$\frac{\mathrm{d}F}{\mathrm{d}u} = \left.\frac{\partial F}{\partial u}\right|_y + \frac{\partial F}{\partial y} H_y \frac{\partial g}{\partial u}$$
 //!
 //! No element sees a network index, a block index or another element.
 //!
@@ -41,8 +39,8 @@
 //! An evaluation has three passes over the elements in ascending handle order:
 //!
 //! 1. every element with `Interface` columns computes its source slice
-//!    `z = g(u)` (the direct copy of `u` is part of the element);
-//! 2. `y = y0 + H_y z` is formed once for the whole interface;
+//!    $z = g(u)$ (the direct copy of $u$ is part of the element);
+//! 2. $y = y_0 + H_y z$ is formed once for the whole interface;
 //! 3. every interface element computes `F`, `dF/du` and `dF/dy` under the new
 //!    `y`.
 //!

@@ -25,9 +25,9 @@
 //! `load` and `reset`; the lenient one is used when a live document may still
 //! refer to objects a later edit deleted, in which case the entry is skipped.
 //!
-//! The first step still computes `b0 = C*x + E*s(dt) + bias`; `s(dt)` is
+//! The first step still computes $b_0 = Cx + Es(\Delta t) + \text{bias}$; $s(\Delta t)$ is
 //! generally non-zero even when the initial state is zero, so the first `b0` is
-//! zero only when the source values at `dt` are zero too. Elements have no
+//! zero only when the source values at $\Delta t$ are zero too. Elements have no
 //! previous step, so residual terms that reference previous-step values start
 //! at zero.
 //!
@@ -58,7 +58,8 @@
 //! The frequency samples are the declared `FreqReport` entries: the measured
 //! envelope at the report's measurement slot, with the element-supplied weight.
 //! A zero envelope (stopped machine or open phase) is skipped. The reported
-//! frequency at an update is `omega + Im(dot(A)/A)` from this and the previous
+//! frequency at an update is $\omega + \operatorname{Im}(\dot A/A)$ from this and
+//! the previous
 //! measurement, and the new reference frequency is the weighted average over all
 //! reports; with no reports `omega` is unchanged.
 

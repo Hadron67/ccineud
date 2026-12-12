@@ -25,7 +25,7 @@ pub enum Scheme {
 impl Scheme {
     /// Weight of the new time level in the theta-method form.
     ///
-    /// `alpha = 1/2` for the trapezoidal rule, `1` for implicit Euler. Every
+    /// $\alpha = 1/2$ for the trapezoidal rule, $1$ for implicit Euler. Every
     /// discretisation in the core is written so that only the coefficients
     /// change with the scheme, never the position of a matrix entry.
     #[inline]

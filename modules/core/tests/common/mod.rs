@@ -14,7 +14,7 @@
 //! * [`node_dc`]/[`node_ac`]/[`branch_dc`]/[`branch_ac`]/[`column`] — read the
 //!   solution through [`Circuit::layout`], never by raw slot guess.
 //! * [`Phasor`] — an independent dense complex nodal solver for the AC steady
-//!   state (`R`, `j*omega*C`, `(R + j*omega*L)^{-1}`, mutual networks). It
+//!   state ($R$, $j\omega C$, $(R + j\omega L)^{-1}$, mutual networks). It
 //!   shares no code with the sparse core, so a match is evidence, not a
 //!   tautology.
 //! * [`assert_close`]/[`assert_complex_close`]/[`assert_finite`] — relative
@@ -30,8 +30,9 @@
 //! * **Frequency estimate** — the envelope difference over one step is biased
 //!   when the amplitude changes quickly; startup tests use a frequency near the
 //!   machine speed and a looser tolerance, then tighten after settling.
-//! * **VSC DC precharge** — `z_dc = (P - P_loss)/U_dc` is singular at zero DC
-//!   voltage, so a single-station test precharges the DC bus through the
+//! * **VSC DC precharge** —
+//!   $z_{\text{dc}} = (P - P_{\text{loss}})/U_{\text{dc}}$ is singular at zero
+//!   DC voltage, so a single-station test precharges the DC bus through the
 //!   initial-value plan, as a real converter is charged before it is unlocked.
 //! * **Undamped modes** — an ideal transformer or a zero-resistance mutual
 //!   network does not decay its flux offset; phasor comparisons either wait for
@@ -168,7 +169,7 @@ impl CircuitBuilder {
 
     /// Series RL branch through a one-port mutual network.
     ///
-    /// `l` is the inductance in henry (`l0 = l`, `L0 = [[1]]`).
+    /// $l$ is the inductance in henry ($l_0 = l$, $L_0 = \begin{bmatrix}1\end{bmatrix}$).
     pub fn inductor(&mut self, r: f64, l: f64, a: Id<Node>, b: Id<Node>) -> Id<Element> {
         let element = self.element(ElementData::mutual_network(
             vec![r],
@@ -182,10 +183,18 @@ impl CircuitBuilder {
 
     /// Two-winding transformer with a magnetising inductance and leakage.
     ///
-    /// `l0 = 1`, `L0 = [[lm*n1^2 + leak, lm*n1*n2], [lm*n1*n2, lm*n2^2 + leak]]`.
-    /// A full-rank `L0` keeps the port currents as states, so the AC behaviour
-    /// is the ordinary coupled-inductor model `u = R i + jωL i`; the ratio is
-    /// close to `n1 : n2` when `leak` is small compared with `lm*n^2`.
+    /// $l_0 = 1$,
+    ///
+    /// $$
+    /// L_0 = \begin{bmatrix}
+    /// \ell_m n_1^2 + \ell_{\text{leak}} & \ell_m n_1 n_2 \cr
+    /// \ell_m n_1 n_2 & \ell_m n_2^2 + \ell_{\text{leak}}
+    /// \end{bmatrix}.
+    /// $$
+    ///
+    /// A full-rank $L_0$ keeps the port currents as states, so the AC behaviour
+    /// is the ordinary coupled-inductor model $u = Ri + j\omega Li$; the ratio is
+    /// close to $n_1:n_2$ when $\ell_{\text{leak}}$ is small compared with $\ell_m n^2$.
     #[allow(clippy::too_many_arguments)]
     pub fn transformer(
         &mut self,
@@ -210,7 +219,7 @@ impl CircuitBuilder {
         element
     }
 
-    /// Ideal-transformer-shaped mutual network (`L0 = N Nᵀ`, rank one).
+    /// Ideal-transformer-shaped mutual network ($L_0 = NN^{\mathsf{T}}$, rank one).
     pub fn ideal_transformer(
         &mut self,
         n1: f64,
@@ -429,7 +438,7 @@ pub fn assert_finite(world: &mut Circuit, label: &str) {
 pub mod cplx {
     use ccineud_core::field::Complex64;
 
-    /// Solves `A x = b` with partial pivoting; `None` when singular.
+    /// Solves $Ax = b$ with partial pivoting; `None` when singular.
     pub fn solve(matrix: &mut [Vec<Complex64>], rhs: &mut [Complex64]) -> Option<Vec<Complex64>> {
         let n = rhs.len();
         for column in 0..n {
@@ -527,7 +536,7 @@ pub mod cplx {
 /// A dense complex MNA reference for the AC envelope (or DC) equations.
 ///
 /// The model is the same one the core solves at steady state: `R`, `C` at the
-/// reference frequency, `n`-port mutual networks as `Y = (R + jωL)^{-1}`, ideal
+/// reference frequency, $n$-port mutual networks as $Y = (R + j\omega L)^{-1}$, ideal
 /// voltage sources and injected currents. Use it to assert a whole circuit, not
 /// just one element.
 pub struct Phasor {
@@ -568,7 +577,7 @@ impl Phasor {
         self.admittance(a, b, Complex64::new(0.0, omega * c));
     }
 
-    /// One-port series RL branch (`r + jωl`).
+    /// One-port series RL branch ($r + j\omega l$).
     pub fn inductor(&mut self, a: usize, b: usize, r: f64, l: f64, omega: f64) {
         let z = Complex64::new(r, omega * l);
         self.admittance(a, b, Complex64::ONE / z);
@@ -590,7 +599,7 @@ impl Phasor {
         self.port_admittance(ports, &y);
     }
 
-    /// Stamps a dense `n`-port admittance matrix `i = Y u`.
+    /// Stamps a dense $n$-port admittance matrix $i = Yu$.
     pub fn port_admittance(&mut self, ports: &[(usize, usize)], y: &[Vec<Complex64>]) {
         for row in 0..ports.len() {
             for col in 0..ports.len() {
@@ -605,7 +614,7 @@ impl Phasor {
         }
     }
 
-    /// Ideal voltage source `V(a) - V(b) = e`.
+    /// Ideal voltage source $V(a) - V(b) = e$.
     pub fn voltage_source(&mut self, a: usize, b: usize, e: Complex64) {
         self.voltage_sources.push((a, b, e));
     }

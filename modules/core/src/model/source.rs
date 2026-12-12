@@ -7,9 +7,9 @@
 //! editing the element at a step boundary.
 //!
 //! The two terminals are one connection group with one group current. A voltage
-//! source plans `V+ - V- = z` and an ideal edge; the source column is `Data`
+//! source plans $V_+ - V_- = z$ and an ideal edge; the source column is `Data`
 //! and is allocated only on the DC channel when `dc` is `Some`. A current source
-//! plans `i = -z`, because a positive source value injects into the network at
+//! plans $i = -z$, because a positive source value injects into the network at
 //! the positive terminal. `None` therefore means a zero right-hand side on the
 //! DC channel: a voltage source is a short and a current source an open. On the
 //! AC channel neither form allocates a column, so the same row degenerates the
@@ -23,7 +23,7 @@ use super::{Channel, Coefficients};
 /// Whether an independent source imposes a voltage or a current.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceForm {
-    /// Ideal voltage source: `V(a) - V(b) = z`.
+    /// Ideal voltage source: $V(a) - V(b) = z$.
     Voltage,
     /// Ideal current source: the inward current at terminal 0 equals `-z`.
     Current,

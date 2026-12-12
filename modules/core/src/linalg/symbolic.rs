@@ -11,7 +11,7 @@
 //! Two strategies choose the pairing and order:
 //!
 //! * [`SymbolicLu::analyze_mna`] knows the circuit tableau
-//!   `[0 A; A^T D]`: node voltages first, then group currents and extra
+//!   $\begin{bmatrix}0&A\cr A^{\mathsf{T}}&D\end{bmatrix}$: node voltages first, then group currents and extra
 //!   unknowns, with KCL rows first and element equation rows after them. It
 //!   eliminates the element-local currents and extra unknowns first, pivoting
 //!   on the element rows that define them (the branch laws), which condenses

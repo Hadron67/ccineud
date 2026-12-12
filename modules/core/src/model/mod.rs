@@ -30,7 +30,7 @@
 //! # Channels
 //!
 //! [`Channel`] has exactly two variants. The DC channel is the AC channel with
-//! `omega = 0` restricted to the reals; both channels exist for every island,
+//! $\omega = 0$ restricted to the reals; both channels exist for every island,
 //! and every element generates equations on both. A channel is not a subset of
 //! elements — it is a scalar domain plus a set of source values. See
 //! [`crate::field`] for the scalar abstraction and `crate::compile::Block` for
@@ -141,7 +141,7 @@ pub(crate) mod test_support {
 
 /// Simulation channel.
 ///
-/// The DC channel is the AC channel with `omega = 0` restricted to the reals.
+/// The DC channel is the AC channel with $\omega = 0$ restricted to the reals.
 /// Both channels exist for every island; a block that is structurally zero can
 /// be skipped (see the compilation layer).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

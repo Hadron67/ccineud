@@ -34,16 +34,16 @@
 //! express is added as a new element variant, not as a special case elsewhere.
 //!
 //! There is no global phase count. The network layer only has nodes, branches
-//! and elements; an `n`-phase ideal line is `n` ideal lines (or one `n`-port
+//! and elements; an $n$-phase ideal line is $n$ ideal lines (or one `n`-port
 //! element when mutual coupling is involved). A phase count is a parameter of
 //! the elements that need one ([`model::Generator`], [`model::Vsc`],
 //! [`model::Lcc`]), and those elements expand their own terminals, unknowns
 //! and measurements. Single-phase and three-phase elements coexist in one
-//! circuit; `n = 3` has no special status.
+//! circuit; $n = 3$ has no special status.
 //!
 //! The hot path allocates nothing: after a warm-up step every working buffer is
 //! sized from the compiled product and reused. The scale target is a sparse
-//! system of `N ≈ 2.5e4` with a step cost dominated by two triangular solves
+//! system of $N \approx 2.5 \times 10^4$ with a step cost dominated by two triangular solves
 //! proportional to `nnz`; a numeric factorisation is redone only when the
 //! coefficients or the structure change.
 //!
@@ -105,7 +105,7 @@
 //! | plan | [`model::ElementPlan`], one per channel, positions only |
 //! | slots | [`compile::ElementSlots`], per-element ranges into `u`, `z`, `y`, columns |
 //! | dirty level | [`world::DirtyLevel`]: `Structure` > `Numeric` > `Rhs` > `None` |
-//! | sensitivity | `H_y = K^{-1} B` restricted to the measurement rows |
+//! | sensitivity | $H_y = K^{-1} B$ restricted to the measurement rows |
 //!
 //! # Conventions
 //!
@@ -118,7 +118,7 @@
 //!   [`world::ModelInfo`] after loading.
 //! * Complex quantities are laid out as adjacent `f64` slots, real part first.
 //!   A complex measurement, source column or unknown therefore occupies two
-//!   slots and, in `H_y`, a 2×2 real block.
+//!   slots and, in $H_y$, a $2\times2$ real block.
 //! * Compilation output is ordered by handle, connection group or declaration
 //!   order, never by hash order. This is part of the determinism contract.
 //! * All work buffers are indexed by compiled (`u32`) slots. A handle must go
@@ -144,7 +144,7 @@
 //!
 //! The core deliberately has no switch state, no event table, no absolute time
 //! and no snapshot type. Switches are upper-layer topology edits (an ideal
-//! contact is a `R = 0` branch or a node merge; a non-ideal one is a
+//! contact is a $R = 0$ branch or a node merge; a non-ideal one is a
 //! [`model::ElementData::Resistor`]); time and excitation schedules are owned by
 //! the caller, which edits the netlist at step boundaries; the current step is
 //! read through [`compile::Layout`], [`run::State`] and the declared output

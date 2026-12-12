@@ -9,9 +9,9 @@
 //! * a steady machine does not drift; two machines at different speeds give the
 //!   equal-weight average; `freq_weight` changes that average; no reports leave
 //!   `omega` bit-identical;
-//! * a machine starting from standstill follows `p*Omega`; a zero envelope
+//! * a machine starting from standstill follows $p\Omega$; a zero envelope
 //!   (stopped machine) and an open reported phase are skipped;
-//! * an update only rebuilds the AC blocks; `phi` uses the step-start `omega`;
+//! * an update only rebuilds the AC blocks; $\phi$ uses the step-start $\omega$;
 //!   `reset` restores the rated frequency and a replay is bit-identical;
 //! * an update interval shorter than one step is degenerate but safe: the first
 //!   step has no phase history and returns the old `omega` without producing
@@ -247,7 +247,7 @@ fn no_reports_leave_omega_bit_identical() {
     assert_eq!(world.state().omega.to_bits(), before.to_bits());
 }
 
-/// `phi` is advanced by the step's *old* `omega`, including across updates.
+/// $\phi$ is advanced by the step's *old* $\omega$, including across updates.
 #[test]
 fn phi_accumulates_with_the_step_start_omega() {
     let omega = OMEGA_50;

@@ -562,13 +562,13 @@ impl DenseLu {
         self.lu.nrows()
     }
 
-    /// Solves `A x = b` in place.
+    /// Solves $Ax = b$ in place.
     pub fn solve(&self, b: &mut [f64]) -> Result<(), DenseError> {
         let mut scratch = Vec::new();
         self.solve_with(b, &mut scratch)
     }
 
-    /// Solves `A x = b` in place, using `scratch` as the permutation buffer.
+    /// Solves $Ax = b$ in place, using `scratch` as the permutation buffer.
     ///
     /// The counterpart of [`DenseLu::solve`] for scratch storage: the caller
     /// keeps `scratch` across calls and repeated solves do not allocate.
@@ -604,7 +604,7 @@ impl DenseLu {
         Ok(())
     }
 
-    /// Solves `A X = B` in place; `rhs` is `n x m`.
+    /// Solves $AX = B$ in place; `rhs` is `n x m`.
     pub fn solve_matrix(&self, rhs: &mut Mat) -> Result<(), DenseError> {
         if rhs.nrows() != self.n() {
             return Err(DenseError::DimensionMismatch);
@@ -623,7 +623,7 @@ impl DenseLu {
         Ok(())
     }
 
-    /// Solves `A x = b` for a scalar type, for use with channel-generic code.
+    /// Solves $Ax = b$ for a scalar type, for use with channel-generic code.
     pub fn solve_scalar<S: Scalar>(&self, b: &mut [S]) -> Result<(), DenseError> {
         let n = self.n();
         if b.len() != n {

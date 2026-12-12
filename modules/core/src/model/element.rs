@@ -28,8 +28,8 @@
 //! * **K-side numeric coefficients** — `fill_coefficients` writes the `K`/`C`
 //!   values and the `Data` source values for the current channel, `dt`, scheme,
 //!   `omega` and parameters;
-//! * **interface side** (optional) — `sources` writes `z = g(u)` and
-//!   `dg/du`, `residual` writes `F`, `dF/du` and `dF/dy`, and `outputs` writes
+//! * **interface side** (optional) — `sources` writes $z = g(u)$ and
+//!   $\mathrm{d}g/\mathrm{d}u$, `residual` writes $F$, $\partial F/\partial u$ and $\partial F/\partial y$, and `outputs` writes
 //!   the declared output columns. A linear element returns empty slices from
 //!   `sources`/`residual`; if it declares columns, `outputs` still evaluates
 //!   them. There is no empty default implementation: forgetting the interface
@@ -40,8 +40,8 @@
 //! compiled product is the only source of truth, by debug assertions and unit
 //! tests:
 //!
-//! 1. **Accounting** — per channel, `|terminals| - |groups|` group currents plus
-//!    `extra_unknowns` equal the number of planned rows; the interface-unknown
+//! 1. **Accounting** — per channel, $|\text{terminals}| - |\text{groups}|$ group currents plus
+//!    $\text{extra unknowns}$ equal the number of planned rows; the interface-unknown
 //!    dimension equals the residual length; the real slots of the `Interface`
 //!    source columns equal the `z` dimension; the measurement rows equal the
 //!    `y` dimension; the declared columns equal the output-column dimension.
@@ -92,25 +92,25 @@
 //!
 //! # Built-in variants
 //!
-//! `n` is the port or phase count. Per channel, group currents are
-//! `|terminals| - |groups|`; `u` and `y` are counted in real slots (a complex
-//! quantity takes two).
+//! $n$ is the port or phase count. Per channel, group currents are
+//! $|\text{terminals}| - |\text{groups}|$; $u$ and $y$ are counted in real slots
+//! (a complex quantity takes two).
 //!
 //! | variant | terminals | groups | currents | extra | `u` | `z` | `y` | columns |
 //! |:--|:--|:--|:--|:--|:--|:--|:--|:--|
 //! | `Resistor` | 2 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
 //! | `Capacitor` | 2 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
-//! | `ResistorNetwork` | `n+1` | 1 | `n` | 0 | 0 | 0 | 0 | 0 |
-//! | `CapacitorNetwork` | `n+1` | 1 | `n` | 0 | 0 | 0 | 0 | 0 |
-//! | `MutualNetwork` | `2n` | `n` | `n` | `L0` analysis | 0 | 0 | 0 | flux, per state |
+//! | `ResistorNetwork` | $n+1$ | 1 | $n$ | 0 | 0 | 0 | 0 | 0 |
+//! | `CapacitorNetwork` | $n+1$ | 1 | $n$ | 0 | 0 | 0 | 0 | 0 |
+//! | `MutualNetwork` | $2n$ | $n$ | $n$ | $L_0$ analysis | 0 | 0 | 0 | flux, per state |
 //! | `Source` | 2 | 1 | 1 | 0 | 0 | `1` (DC, optional) | 0 | 0 |
-//! | `Generator` | `2n` | `n` | `n` | 0 | 2 | `n` (AC) | `2n` | 5 |
-//! | `Vsc` | `2n+2` | `n+1` | `n+1` | 0 | `2n+3` | `n+1` | `2n+2` | 5 |
-//! | `Lcc` | `2n+2` | `n+1` | `n+1` | 0 | `2n+2` | `n+1` | `2n+2` | 6 |
+//! | `Generator` | $2n$ | $n$ | $n$ | 0 | 2 | $n$ (AC) | $2n$ | 5 |
+//! | `Vsc` | $2n+2$ | $n+1$ | $n+1$ | 0 | $2n+3$ | $n+1$ | $2n+2$ | 5 |
+//! | `Lcc` | $2n+2$ | $n+1$ | $n+1$ | 0 | $2n+2$ | $n+1$ | $2n+2$ | 6 |
 //!
-//! The terminals of the converter variants are phase-major: AC pair `k` at
-//! `2k`, `2k+1`, then the DC pair at `2n`, `2n+1`. A generator has one pair per
-//! phase. All built-in plans number phases in ascending `k`.
+//! The terminals of the converter variants are phase-major: AC pair $k$ at
+//! $2k$, $2k+1$, then the DC pair at $2n$, $2n+1$. A generator has one pair per
+//! phase. All built-in plans number phases in ascending $k$.
 //!
 //! Elements fall into three K-side categories; the category is not a type, it is
 //! a consequence of the declaration and the plan:
@@ -128,7 +128,7 @@
 //! Parameters split into two classes that map directly onto the dirty levels.
 //! **Structural** parameters change the declaration or the plan skeleton
 //! (terminal count and grouping, phase count, source-column allocation and
-//! origin, the rank/zero pattern of `L0`); `modify_element` detects them by
+//! origin, the rank/zero pattern of $L_0$); `modify_element` detects them by
 //! comparing the probe products and requires a remove + add when the terminal
 //! count changes. **Numeric** parameters (gains, limits, given values, `R`, `L`,
 //! `C`) leave the declaration and plan unchanged and only affect coefficients
@@ -236,7 +236,7 @@ pub(crate) enum ParamIssue {
 
 /// Built-in element parameters plus the dynamic escape hatch.
 pub enum ElementData {
-    /// Ideal resistor; `r = 0` is an ideal contact (structural predicate).
+    /// Ideal resistor; $r = 0$ is an ideal contact (structural predicate).
     Resistor {
         /// Resistance in ohm.
         r: f64,
@@ -246,17 +246,17 @@ pub enum ElementData {
         /// Capacitance in farad.
         c: f64,
     },
-    /// `n`-port resistor network: `u = R i`, reference terminal last.
+    /// $n$-port resistor network: $u = Ri$, reference terminal last.
     ResistorNetwork {
         /// Dense `n x n` resistance matrix.
         r: Mat,
     },
-    /// `n`-port capacitor network: `i = C du/dt`, reference terminal last.
+    /// $n$-port capacitor network: $i = C\,\mathrm{d}u/\mathrm{d}t$, reference terminal last.
     CapacitorNetwork {
         /// Dense `n x n` capacitance matrix.
         c: Mat,
     },
-    /// Resistance–mutual network with its static `L0` analysis.
+    /// Resistance–mutual network with its static $L_0$ analysis.
     MutualNetwork(MutualNetwork),
     /// Classic second-order synchronous generator (interface element).
     Generator(Generator),

@@ -25,7 +25,7 @@
 //! ```
 //!
 //! `omega` and `phi` are part of the source/residual contexts because the
-//! discrete swing equations need `p*Omega - omega` and elements express phase
+//! discrete swing equations need $p\Omega - \omega$ and elements express phase
 //! relative to the reference frame. Changes of `omega`/`phi` never rebuild
 //! anything; an element reads the new values in its next evaluation.
 

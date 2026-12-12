@@ -58,7 +58,7 @@ impl<S: Scalar> SparseLu<S> {
         &self.filled
     }
 
-    /// Solves `K x = b` in place; `b` is indexed by the original row order.
+    /// Solves $Kx = b$ in place; `b` is indexed by the original row order.
     pub fn solve(&mut self, b: &mut [S]) {
         let n = self.n as usize;
         assert_eq!(b.len(), n, "rhs must have one entry per unknown");

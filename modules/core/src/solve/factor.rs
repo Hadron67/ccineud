@@ -4,13 +4,13 @@
 //! factorisation. The sensitivity is assembled from the interface source
 //! columns: `H_y` keeps the measurement rows (the interface always needs those),
 //! and [`HMode::Full`] additionally keeps every `x` row so the step can commit
-//! `x = x0 + H z` without a second triangular solve. Rebuilds are block scoped:
+//! $x = x_0 + Hz$ without a second triangular solve. Rebuilds are block scoped:
 //! a numeric-level edit only redoes the blocks of the edited element's cluster,
 //! and an `omega` update only redoes the AC blocks.
 //!
 //! # `H_y`
 //!
-//! `H_y = K^{-1} B` is computed by one solve per interface source column, in the
+//! $H_y = K^{-1}B$ is computed by one solve per interface source column, in the
 //! storage of the channel. Its rows follow the compiled measurements: one row
 //! per real measurement, two adjacent rows (real, imaginary) per complex one.
 //! Its columns follow the global interface source order (per element DC plan
@@ -223,7 +223,7 @@ impl Numeric {
         self.h_mode
     }
 
-    /// Applies the full sensitivity: `x = x0 + H z`, without a second
+    /// Applies the full sensitivity: $x = x_0 + Hz$, without a second
     /// triangular solve. Does nothing when the product stores measurement rows
     /// only (the caller then falls back to the second solve).
     pub fn apply_full_h(

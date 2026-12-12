@@ -10,14 +10,14 @@
 //!
 //! Every discretisation writes the step as
 //!
-//! ```text
-//! K x = b0 + B z,      b0 = C x_prev + E s(t) + bias
-//! ```
+//! $$
+//! Kx = b_0 + Bz, \qquad b_0 = Cx_{\text{prev}} + Es(t) + \text{bias}.
+//! $$
 //!
-//! where `K` holds the left-side coefficients (`R`, `2L/dt`, `2C/dt`,
-//! `j*omega*C`, `j*omega*L`), `C` maps the previous solution to the right-hand
-//! side, `E` holds the `Data` source values and `B` maps the interface source
-//! values `z` to the right-hand side. `B` has at most one entry per row because
+//! where $K$ holds the left-side coefficients ($R$, $2L/\Delta t$,
+//! $2C/\Delta t$, $j\omega C$, $j\omega L$), $C$ maps the previous solution to
+//! the right-hand side, $E$ holds the `Data` source values and $B$ maps the
+//! interface source values $z$ to the right-hand side. `B` has at most one entry per row because
 //! an equation has at most one source column.
 //!
 //! This is why a step needs one sparse multiplication `C x_prev`, one sparse
@@ -34,9 +34,9 @@
 //!
 //! # Sensitivity
 //!
-//! `H_y = K^{-1} B` is kept on the measurement rows and expanded into a real
+//! $H_y = K^{-1}B$ is kept on the measurement rows and expanded into a real
 //! matrix with 2x2 blocks for complex entries. `HMode::Full` optionally also
-//! keeps every `x` row, which lets a step commit `x = x0 + H z` without the
+//! keeps every `x` row, which lets a step commit $x = x_0 + Hz$ without the
 //! second triangular solve. Both modes expose the same `H_y` to the interface.
 
 pub mod coeff;

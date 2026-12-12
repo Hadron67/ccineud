@@ -47,13 +47,13 @@ pub enum HMode {
     /// Store only the measurement rows (`H_y`), the default.
     ///
     /// The step then needs the second triangular solve
-    /// `x = K^{-1}(b0 + B z)`.
+    /// $x = K^{-1}(b_0 + Bz)$.
     #[default]
     MeasurementRows,
-    /// Also store the full sensitivity `H = K^{-1} B` over every `x` row.
+    /// Also store the full sensitivity $H = K^{-1} B$ over every $x$ row.
     ///
-    /// The step then commits `x = x0 + H z` without a second triangular solve,
-    /// at `O(n_x * n_z)` memory. The interface still reads the measurement
+    /// The step then commits $x = x_0 + Hz$ without a second triangular solve,
+    /// at $O(n_x n_z)$ memory. The interface still reads the measurement
     /// rows, which are the same in both modes.
     Full,
 }

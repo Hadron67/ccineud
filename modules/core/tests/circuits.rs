@@ -8,7 +8,7 @@
 //!   the machine frequency;
 //! * an LCC inverter fed by a stiff DC source with internal resistance through
 //!   reversed-polarity DC terminals, checking `gamma`, the DC current and the
-//!   AC power balance `P_ac = -U_d*I_d - P_loss`;
+//!   AC power balance $P_{\text{ac}} = -U_d I_d - P_{\text{loss}}$;
 //! * splitting a tie line: the structural rebuild separates two islands, each
 //!   with its own reference and machine; both stay finite and near the rated
 //!   frequency.

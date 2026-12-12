@@ -11,7 +11,7 @@
 //!
 //! | change | structure | symbolic | numeric | `H_y` |
 //! |:--|:--:|:--:|:--:|:--:|
-//! | add/remove element or node, rewire, switch open/close, reference preference, declaration/plan skeleton, `R = 0` boundary, `L0` rank/zero pattern | yes | if the pattern changed | yes | yes |
+//! | add/remove element or node, rewire, switch open/close, reference preference, declaration/plan skeleton, $R = 0$ boundary, $L_0$ rank/zero pattern | yes | if the pattern changed | yes | yes |
 //! | `R`, `L`, `C` (not crossing a structural boundary) | | | yes | yes |
 //! | `dt`, integration scheme | | | yes | yes |
 //! | `omega` | | | AC blocks only | AC blocks only |

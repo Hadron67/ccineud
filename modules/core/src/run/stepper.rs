@@ -1,8 +1,8 @@
 //! The single-step kernel.
 //!
-//! A step is: rebuild the numeric product if `(dt, scheme, omega)` changed,
-//! solve `x0 = K^{-1} b0`, gather the measurements, run the interface Newton,
-//! solve `x = K^{-1}(b0 + B z)`, then commit. Everything before the commit
+//! A step is: rebuild the numeric product if $(dt, \text{scheme}, \omega)$
+//! changed, solve $x_0 = K^{-1}b_0$, gather the measurements, run the interface
+//! Newton, solve $x = K^{-1}(b_0 + Bz)$, then commit. Everything before the commit
 //! writes into scratch buffers, so a failed step needs no rollback.
 //!
 //! ```text
@@ -17,8 +17,8 @@
 //! ```
 //!
 //! The commit point is unique: only after the interface converged and the second
-//! solve succeeded. `phi` advances by `omega * dt`, where `omega` is the value
-//! at the start of the step; the frequency update runs after the commit, so a
+//! solve succeeded. $\phi$ advances by $\omega\,dt$, where $\omega$ is the
+//! value at the start of the step; the frequency update runs after the commit, so a
 //! step is always integrated with the frequency that was current when it began.
 //! The kernel does not touch `omega`, the countdown or the caller's time; those
 //! live in [`crate::world::advance`].
@@ -147,13 +147,13 @@ pub struct RunWorkspace {
     pub b_dc: Vec<f64>,
     /// `b0 + B z` of the AC channel.
     pub b_ac: Vec<Complex64>,
-    /// `x0 = K^{-1} b0`.
+    /// $x_0 = K^{-1}b_0$.
     pub x0_dc: Vec<f64>,
-    /// `x0 = K^{-1} b0`.
+    /// $x_0 = K^{-1}b_0$.
     pub x0_ac: Vec<Complex64>,
-    /// `x = K^{-1}(b0 + B z)`.
+    /// $x = K^{-1}(b_0 + Bz)$.
     pub x_new_dc: Vec<f64>,
-    /// `x = K^{-1}(b0 + B z)`.
+    /// $x = K^{-1}(b_0 + Bz)$.
     pub x_new_ac: Vec<Complex64>,
     /// `M x0`.
     pub y0: Vec<f64>,

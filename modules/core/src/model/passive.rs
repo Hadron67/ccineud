@@ -4,21 +4,21 @@
 //! the current unknown is the group current of terminal 0 (the return terminal
 //! carries no variable), so the equation rows are
 //!
-//! * resistor: `(v0 - v1) - r*i = 0`,
-//! * capacitor: `i - g*(v0 - v1) = c_prev` with `g = C/(alpha*dt)`,
+//! * resistor: $(v_0 - v_1) - r i = 0$,
+//! * capacitor: $i - g(v_0 - v_1) = c_{\text{prev}}$ with $g = C/(\alpha\Delta t)$,
 //! * `n`-port networks: one row per port, the reference terminal last.
 //!
 //! The trapezoidal and implicit-Euler discretisations differ only in the
 //! coefficients of the same slots, so a scheme change never recompiles a plan.
 //!
-//! Both channels use the same plan. The AC channel adds the `j*omega` term to
+//! Both channels use the same plan. The AC channel adds the $j\omega$ term to
 //! the capacitor (and the mutual network) coefficients; the DC channel uses
-//! real coefficients and `omega = 0`. A capacitor needs no extra unknown: its
+//! real coefficients and $\omega = 0$. A capacitor needs no extra unknown: its
 //! previous voltage and current are already in `x`, so `C` maps them to the
 //! current right-hand side.
 //!
-//! `R = 0` is a structural predicate, not a value: the resistor plan drops the
-//! branch-current term and becomes the ideal voltage row `v0 - v1 = 0`, so the
+//! $R = 0$ is a structural predicate, not a value: the resistor plan drops the
+//! branch-current term and becomes the ideal voltage row $v_0 - v_1 = 0$, so the
 //! static pivot choice never picks a structurally zero branch impedance. The
 //! structural check treats that edge as a zero-impedance connection. Networks
 //! are dense `n x n` port matrices with the reference terminal last; their
@@ -51,9 +51,9 @@ pub(super) fn resistor_fill_spec(spec: &mut ElementSpec) {
 
 /// Plan of a resistor.
 ///
-/// `r == 0` is a structure predicate (the branch is a zero-impedance
+/// $r = 0$ is a structure predicate (the branch is a zero-impedance
 /// connection), so the plan drops the branch-current term: the equation becomes
-/// `v0 - v1 = 0` and the current is determined by KCL, exactly like an ideal
+/// $v_0 - v_1 = 0$ and the current is determined by KCL, exactly like an ideal
 /// voltage source with a zero value. Keeping a structurally present but
 /// numerically zero diagonal would make the static pivot choice pick a zero
 /// pivot.
@@ -114,8 +114,8 @@ pub(super) fn capacitor_plan(plan: &mut ElementPlan) {
 /// On the AC channel the substitution `d/dt -> d/dt + j*omega` adds a
 /// `j*omega*C` term to the voltage coefficients; on the DC channel `omega` is
 /// zero. The theta discretisation is
-/// `i+ = g*(u+ - u-) - (beta/alpha)*i- + j*omega*C*(u+ + (beta/alpha)*u-)`
-/// with `g = C/(alpha*dt)`.
+/// $i_+ = g(u_+ - u_-) - (\beta/\alpha)i_- + j\omega C(u_+ + (\beta/\alpha)u_-)$
+/// with $g = C/(\alpha\Delta t)$.
 pub(super) fn capacitor_coefficients(
     c: f64,
     ctx: &StampCtx,
@@ -170,7 +170,7 @@ pub(super) fn capacitor_network_fill_spec(c: &Mat, spec: &mut ElementSpec) {
     fill_network_terminals(spec, ports);
 }
 
-/// Plan of a resistor network: `v_k - v_ref - sum_j R[k][j] i_j = 0`.
+/// Plan of a resistor network: $v_k - v_{\text{ref}} - \sum_j R_{kj} i_j = 0$.
 pub(super) fn resistor_network_plan(r: &Mat, plan: &mut ElementPlan) {
     plan.clear();
     let ports = if r.rows == r.cols { r.rows } else { 0 };
@@ -257,7 +257,7 @@ pub(super) fn capacitor_network_coefficients(
         }
     }
 
-    // K: i_k - sum_j (M + j*w*C)[k][j] v_j + row_sum v_ref = 0.
+    // K: $i_k - \sum_j (M + j\omega C)_{kj} v_j + (\sum_j M_{kj}) v_{\text{ref}} = 0$.
     for (slot, term) in plan.k_terms.iter().enumerate() {
         let value = match term.var {
             VarRef::GroupCurrent(t) if t == term.row => Complex64::new(1.0, 0.0),

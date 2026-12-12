@@ -2,17 +2,17 @@
 //!
 //! Two-level chain rule:
 //!
-//! `dF/du = dF/du|_y + (dF/dy) H_y (dg/du)`.
+//! $\frac{\mathrm{d}F}{\mathrm{d}u} = \left.\frac{\partial F}{\partial u}\right|_y + \frac{\partial F}{\partial y} H_y \frac{\partial g}{\partial u}$.
 //!
 //! `dF/du` and `dF/dy` are block diagonal per element; the coupling between
 //! elements of one component comes from the `H_y` block between the measured
 //! slots of one element and the source slots of another.
 //!
 //! The assembly walks the elements of the component in compiled order. For each
-//! element it copies the local `dF/du` into the diagonal block and the residual
+//! element it copies the local $\partial F/\partial u$ into the diagonal block and the residual
 //! into the component right-hand side, then, for every element that declares
 //! sources, multiplies the compressed `H_y` block (this element's measurement
-//! rows x the other element's source columns) by `dg/du` of the other element
+//! rows x the other element's source columns) by $\partial g/\partial u$ of the other element
 //! and adds the product to this row block. Elements with neither measurements
 //! nor sources contribute only their diagonal block.
 //!

@@ -7,7 +7,7 @@
 //!
 //! # The two channels
 //!
-//! The DC channel is the AC channel with `omega = 0` and complex numbers
+//! The DC channel is the AC channel with $\omega = 0$ and complex numbers
 //! restricted to the reals. The two are not a partition of the elements: every
 //! element plans both channels, and the plans must have the same rows, `K`/`C`
 //! positions and voltage-definition edges. Only coefficients, source values and
@@ -58,13 +58,13 @@ impl Complex64 {
     /// `0 + 1i`.
     pub const I: Complex64 = Complex64 { re: 0.0, im: 1.0 };
 
-    /// Complex exponential of the imaginary part only: `e^{iθ}`.
+    /// Complex exponential of the imaginary part only: $e^{i\theta}$.
     #[inline]
     pub fn exp_i(theta: f64) -> Complex64 {
         Complex64::new(theta.cos(), theta.sin())
     }
 
-    /// Builds `r·e^{iθ}`.
+    /// Builds $r e^{i\theta}$.
     #[inline]
     pub fn from_polar(r: f64, theta: f64) -> Complex64 {
         Complex64::new(r * theta.cos(), r * theta.sin())
@@ -235,7 +235,7 @@ pub trait Scalar:
     fn real(self) -> f64;
     /// Imaginary part (`0` for reals).
     fn imag(self) -> f64;
-    /// Magnitude (`|x|` for reals, `hypot(re, im)` for complexes).
+    /// Magnitude ($|x|$ for reals, $\operatorname{hypot}(\text{re}, \text{im})$ for complexes).
     fn magnitude(self) -> f64;
     /// Complex conjugate (`x` for reals).
     fn conjugate(self) -> Self;

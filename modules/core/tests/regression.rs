@@ -316,7 +316,7 @@ fn mutual_network_with_a_voltage_drive_is_solvable() {
 }
 
 /// Both `H` storage modes must produce the same trajectory: the full matrix
-/// only replaces the second triangular solve with `x = x0 + H z`.
+/// only replaces the second triangular solve with $x = x_0 + Hz$.
 #[test]
 fn full_h_mode_matches_the_second_solve() {
     fn build(mode: HMode) -> Circuit {
