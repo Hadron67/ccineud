@@ -10,7 +10,8 @@
 - `modules/client`、`modules/ui` 与 `modules/ui-macros` 无 `unsafe`、`Rc`、`Arc`、`Cell`、`RefCell`。
 - 依赖方向单向：client 不依赖 `ccineud-core`，不启用 `ccineud-common` 的 `content` feature；`ccineud-ui` 只依赖 `ccineud-util`；`ccineud-ui-macros` 只使用编译期宏库。
 - 3D 正交地图、单线图通过 `ClientHost` 提供的类 OpenGL 接口绘制；控件 UI 只通过 `ccineud_ui::Painter` 绘制，由 `HostPainter` 适配到 `RenderApi`。
-- UI 是由具体类型组成的静态树：trait 表示测量/布局/渲染/命中/事件能力，`#[derive(Widget)]` 生成基础 impl 和编译期事件分派；`Box<dyn Widget<Ctx>>`/`Vec<Box<dyn Widget<Ctx>>>` 承载动态节点。
+- UI 是由具体类型组成的静态树：trait 表示测量/布局/渲染/命中/事件能力，`#[derive(Widget)]` 生成基础 impl 和编译期事件分派；`Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 承载动态节点。
+- `ccineud-ui` 不定义应用上下文类型：`Click<C>`/`Input<C>` 的 `C` 由上层应用提供、无任何 bound，handler 通过 `&mut C` 修改应用数据。
 - 每个子模块只依赖相邻层，不出现 shell/view/session 互相调用 `tick` 或共享可变全局状态；view/session/document/workspace 不导入 `ccineud-ui`。
 
 ## 命名与明确假设
@@ -22,10 +23,11 @@
 - 客户端一次只维护一条到 main 的连接；多连接不在首版范围。
 - `Client` 不分配 `DocId`/`ObjId`，只绑定 main 发来的身份。
 - `Client::main_loop` 是“一次显示帧”，不像 `Game::main_loop` 那样按 tps 调度 tick；时钟事件只驱动动画，渲染频率由宿主决定。
-- UI 是具体类型树；`#[derive(Widget)]` 生成 Measure/Layout/Render/HitTest/Focus 和 Click/Input 分派；`Box<dyn Widget<Ctx>>`/`Vec<Box<dyn Widget<Ctx>>>` 承载动态节点。
-- 事件 handler 是父节点上的方法，拿 `&mut self` 和 `&mut Ctx`；父节点生成的 `on_click` 默认先调用 target 的 `on_click`，再调用父级 handler；背景 handler 标在最外层拥有背景区域的 struct 上。
+- UI 是具体类型树；`#[derive(Widget)]` 生成 Measure/Layout/Render/HitTest/Focus 和 `Click<C>`/`Input<C>` 分派；`Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 承载动态节点。
+- 事件 handler 是父节点上的方法，拿 `&mut self` 和 `&mut C`；`C` 是上层应用传入的上下文，UI 不施加任何约束，handler 直接借它修改应用数据。父节点生成的 `on_click` 默认先调用 target 的 `on_click`，再调用父级 handler；背景 handler 标在最外层拥有背景区域的 struct 上。
+- UI crate 不定义命令队列、剪贴板、时钟等上下文类型；应用把需要的数据放进自己的 `C`（client 用 `ShellState`）。
 - 派生结构体是透明组合节点，宏不添加字段；布局状态只存在叶子和需要 rect/裁剪的容器；`title` 属于 `Dialog<T>` 容器，不是内容 struct 的字段。
-- `Vec<T>` 直接实现所有 trait；动态结构用 `Vec`/`Option`/`enum`/`Box<dyn Widget<Ctx>>`。
+- `Vec<T>` 直接实现所有 trait；动态结构用 `Vec`/`Option`/`enum`/`Box<dyn Widget<C>>`。
 - 本轮只修订本文件，不创建 crate、不改 Cargo；crate 创建与实现按本文件后续执行。
 - 共享叶子类型在 `ccineud-util`：`Scalar`、`Vec2<T>`、`Rect`、`Rgba` 在 `ccineud_util::math`，`InputEvent`、`Modifiers`、`PointerButton`、`Key` 在 `ccineud_util::input`。`Vec3`、`Aabb`、`Transform`、`SchematicPlacement` 属于 `ccineud-common::math`。
 - 运行时 crate 不引入外部依赖；`ccineud-ui-macros` 使用 `proc-macro2`/`quote`/`syn`，只在编译期生效。
@@ -73,7 +75,7 @@ lib.rs (Client)
 ├── workspace   apply(ServerToClient), ApplyError        → document, common
 ├── resources   Resources                                → common::registry
 ├── view        ViewState, ViewCamera, Hit, ViewAction   → gfx, input, document, resources, common::world
-└── shell       Shell, AppUi, ShellCtx, frame pipeline    → 以上全部 + session + ccineud-ui
+└── shell       Shell, AppUi, ShellState, frame pipeline  → 以上全部 + session + ccineud-ui
 ```
 
 `ccineud-ui`：
@@ -81,8 +83,8 @@ lib.rs (Client)
 ```text
 lib.rs
 ├── paint       Painter, TextMetrics, Theme, Size
-├── input       ClickEvent, UiContext, Ctx
-├── widget      Measure/Layout/Render/HitTest/Focus/Widget traits
+├── input       ClickEvent, Click<C>, Input<C>
+├── widget      Measure/Layout/Render/HitTest/Focus/Widget<C> traits
 ├── controls    Label, Button, TextInput, Checkbox, Select, RadioGroup, Slider
 ├── container   Row, Columns, Dialog, Region, Stack
 └── seq         WidgetSequence/WidgetSequenceEvents, tuple/Vec/Box/Option impls
@@ -97,7 +99,7 @@ lib.rs
 - `view` 不知道 UI 的控件/布局、`session`、协议；只读 `World`/`ClientDocumentPart`/`Resources`，编辑意图以 `ViewAction`（本地 `Id`）返回。输入事件由 `crate::input` 重导出 util 类型，view 不导入 `ccineud-ui`。
 - `workspace` 只做协议镜像，不知道渲染、UI、输入。
 - `session` 只做连接、握手、编解码、请求 id 分配，不知道 workspace 和 UI。
-- `shell` 是表现层组合根，负责 `AppUi` 的布局/事件路由，并把 `ViewAction`、`ctx.commands` 转成 `Request`。
+- `shell` 是表现层组合根，负责 `AppUi` 的布局/事件路由，并把 `ViewAction` 与 `ShellState::commands` 转成 `Request`。
 - `Client` 只负责事件路由、帧顺序和持有成员，不实现业务。
 
 ## `lib.rs`：`Client`
@@ -339,14 +341,14 @@ impl ViewState {
 
 ## `ccineud-ui`：静态控件与编译期事件分派
 
-`ccineud-ui` 是独立 crate，只依赖 `ccineud-util`：它不知道 client、协议、世界或 `RenderApi`。crate 内部按 `paint`（`Painter`/`TextMetrics`/`Theme`）、`input`（`ClickEvent`/`UiContext`/`Ctx`）、`widget`（基础 trait）、`controls`、`container`、`seq` 划分。
+`ccineud-ui` 是独立 crate，只依赖 `ccineud-util`：它不知道 client、协议、世界或 `RenderApi`。crate 内部按 `paint`（`Painter`/`TextMetrics`/`Theme`）、`input`（`ClickEvent`/`Click<C>`/`Input<C>`）、`widget`（基础 trait 与 `Widget<C>`）、`controls`、`container`、`seq` 划分。UI crate 不定义应用上下文类型，事件 handler 拿到的是应用自己传入的 `&mut C`。
 
 UI 是由具体类型组成的静态树：
 
 - 叶子和容器都是 struct，能力由 trait 表示；
 - tuple/`Row`/`Columns`/`Vec` 组合静态子树；
-- `Box<dyn Widget<Ctx>>`/`Vec<Box<dyn Widget<Ctx>>>` 承载动态节点；
-- `#[derive(Widget)]` 生成基础 trait 和 `Click`/`Input` 分派；
+- `Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 承载动态节点；
+- `#[derive(Widget)]` 生成基础 trait 和 `Click<C>`/`Input<C>` 分派；
 - 布局状态只存在叶子和需要 chrome/裁剪的容器，派生结构体是透明组合节点。
 
 下文的 `Vec2`/`Rect`/`Rgba` 均来自 `ccineud_util::math`；`Painter` 与 `TextMetrics` 由本 crate 定义，分别由 client 的 `HostPainter` 与宿主的字体度量实现实现。
@@ -419,7 +421,7 @@ pub trait Painter {
 
 `RenderCtx` 持 `&mut dyn Painter` 和 `&Theme`；`Theme` 只含 UI 颜色与字号，地图/单线图配色仍在 `view` 内部，不引入跨层主题类型。`TextMetrics` 由宿主字体实现，`MeasureCtx` 用它算文本尺寸；`Painter::text` 左对齐，控件用 `TextMetrics` 计算居中/右对齐的位置，因此 UI 不依赖 `gfx::TextAlign`。
 
-### 事件上下文与 trait
+### 事件 trait 与上层上下文
 
 ```rust
 pub struct ClickEvent {
@@ -428,35 +430,25 @@ pub struct ClickEvent {
     pub modifiers: Modifiers,
 }
 
-pub trait UiContext {
-    type Command;
-    fn send(&mut self, command: Self::Command);
-    fn now_millis(&self) -> u64;
-}
-
-pub struct Ctx<Cmd> {
-    pub commands: Vec<Cmd>,
-    pub clipboard: String,
-    pub now_millis: u64,
-}
-
-impl<Cmd> UiContext for Ctx<Cmd> { ... }
-
-pub trait Click<C: UiContext> {
+pub trait Click<C> {
     fn on_click(&mut self, ctx: &mut C, event: &ClickEvent);
 }
 
-pub trait Input<C: UiContext> {
+pub trait Input<C> {
     fn on_input(&mut self, ctx: &mut C, event: &InputEvent);
 }
 
-pub trait Widget<C: UiContext>: WidgetBase + Click<C> + Input<C> {}
-impl<T, C: UiContext> Widget<C> for T where T: WidgetBase + Click<C> + Input<C> {}
+pub trait Widget<C>: WidgetBase + Click<C> + Input<C> {}
+impl<T, C> Widget<C> for T where T: WidgetBase + Click<C> + Input<C> {}
 ```
 
-`Ctx` 拥有命令队列、剪贴板和时钟，不借用应用状态，所以 `Box<dyn Widget<Ctx<Request>>>` 是 `'static`。handler 通过 `ctx.send(...)` 排命令，shell 在事件 pass 后统一发请求；不要在 `Ctx` 里放 `&mut AppState`，否则动态 trait object 会引入生命周期。
+`C` 由上层应用选择，`ccineud-ui` 对它没有任何 bound：它可以是应用的状态结构体、应用自建的上下文，也可以是 `&mut AppState` 这类借用类型。UI crate 不定义命令队列、剪贴板或时钟；handler 拿 `&mut C` 直接读写应用数据，是否排队、如何分发由应用自己决定。
 
-`ClickEvent` 的 `Vec2`/`PointerButton`/`Modifiers` 与 `Input::on_input` 的 `InputEvent` 都来自 `ccineud-util`；UI 不重复定义输入事件枚举。
+`Box<dyn Widget<C>>` 只要求被装箱的 widget 类型满足 trait object 默认的 `'static`，`C` 只作为 trait 参数出现。若 `C` 含生命周期（如 `&mut AppState`），含 `C` 的 trait object 类型也会带上该生命周期；需要跨帧保存动态节点时用拥有型 `C`（如 shell 的 `ShellState`）。
+
+`C` 不能借用拥有控件树的那个结构体自身（shell 的 `C = &mut Shell` 会自引用借用）；把应用状态放成与控件树并列的字段（`Shell { app, state }`）再传 `&mut state` 即可。
+
+`ClickEvent` 的 `Vec2`/`PointerButton`/`Modifiers` 与 `Input::on_input` 的 `InputEvent` 都来自 `ccineud-util`；UI 不重复定义输入事件枚举，也不定义应用上下文类型。
 
 ### 控件类型
 
@@ -487,8 +479,8 @@ pub struct Stack<T> { pub children: T }
 ```
 
 - 叶子自己保存 `rect`；`Button`/`TextInput` 等实现 `HitTest`，`Label` 的 `hit_test` 返回 false（除非明确要它可点）。
-- 非交互控件（如 `Label`）实现 no-op 的 `Click`/`Input`；派生宏因此可以对所有 `#[ui::widget]` 字段统一生成 `target.on_click` 转发。
-- `Button::on_click` 更新 `pressed` 等自身视觉状态；业务动作由父级 handler 做。`TextInput::on_click` 设置 `focused = true`；`TextInput::on_input` 处理文本和键盘。
+- 非交互控件（如 `Label`）对任意 `C` 实现 no-op 的 `Click<C>`/`Input<C>`；派生宏因此可以对所有 `#[ui::widget]` 字段统一生成 `target.on_click` 转发。
+- `Button::on_click` 更新 `pressed` 等自身视觉状态；业务动作由父级 handler 做。`TextInput::on_click` 设置 `focused = true`；`TextInput::on_input` 处理文本和键盘。叶子控件对任意 `C` 实现事件 trait，`C` 不进入自身状态。
 - 焦点由控件自身的 `focused` 状态表示，不使用全局 ID：生成的父级 `on_click` 先调用 `self.clear_focus()`，再让 target 的 `on_click` 把自己设为 focused。`Focus::is_focused` 供 `Input` 分派；容器/`Vec`/`Box`/enum 转发。
 - `Dialog<T>` 的标题属于容器；内容结构体不写 `title` 字段。
 - `Region<T>` 是 shell 的绝对布局单元：shell 每帧更新它的 `rect`；`Region` 用自己的 `rect` 裁剪、命中和渲染。`Stack<T>` 给每个 child 同一个窗口矩形，常与 `Region` 搭配。
@@ -507,36 +499,39 @@ pub trait WidgetSequence {
     fn clear_focus(&mut self);
 }
 
-pub trait WidgetSequenceEvents<C: UiContext> {
+pub trait WidgetSequenceEvents<C> {
     fn on_click(&mut self, ctx: &mut C, event: &ClickEvent);
     fn on_input(&mut self, ctx: &mut C, event: &InputEvent);
 }
 ```
 - tuple 的 impl 由宏按 arity 1..=N 生成。
-- `Vec<T>` 直接实现所有 trait：默认纵向、gap 0；横向用 `Row<Vec<T>>`，带 gap 的纵向用 `Columns<Vec<T>>`。`Vec<Box<dyn Widget<Ctx>>>` 支持异构动态列表。
-- `Box<T: ?Sized>` 对每个 trait 转发；`Box<dyn Widget<Ctx>>` 因此自动满足 `Widget<Ctx>`。
+- `Vec<T>` 直接实现所有 trait：默认纵向、gap 0；横向用 `Row<Vec<T>>`，带 gap 的纵向用 `Columns<Vec<T>>`。`Vec<Box<dyn Widget<C>>>` 支持异构动态列表。
+- `Box<T: ?Sized>` 对每个 trait 转发；`Box<dyn Widget<C>>` 因此自动满足 `Widget<C>`。
 - `Option<T>` 实现所有 trait：`None` 时 measure 0、layout/render no-op、click/input 返回 false。
 - `#[derive(Widget)]` 也用于 enum：unit variant no-op、单字段 tuple variant 转发、struct variant 按 `#[ui::widget]` 字段转发；自动 `match`。
 
 ## `shell.rs`
 
-`Shell` 持有具体的 `AppUi` 静态类型、`ShellCtx` 和文档/会话状态。控件、trait 与 `Ctx` 来自 `ccineud_ui`，`Widget` derive 来自 `ccineud_ui_macros`：
+`Shell` 持有具体的 `AppUi` 静态类型、应用状态 `ShellState` 和输入状态；`AppUi` 的事件上下文就是 `ShellState`。控件与 trait 来自 `ccineud_ui`，`Widget` derive 来自 `ccineud_ui_macros`：
 
 ```rust
-use ccineud_ui::{Ctx, Dialog, Region, Widget};
+use ccineud_ui::{Dialog, Region, Widget};
 use ccineud_ui_macros::Widget;
-
-type ShellCtx = Ctx<Request>;
 
 pub struct Shell {
     app: AppUi,
-    ctx: ShellCtx,
+    state: ShellState,
     input: InputState,
+}
+
+/// 事件上下文：应用状态，与控件树并列持有；handler 通过 `&mut ShellState` 直接改它。
+struct ShellState {
+    commands: Vec<Request>,
+    pending: Vec<(RequestId, PendingKind)>,
     active: Option<DocId>,
     views: Vec<(DocId, ViewState)>,
     catalog: Vec<ContentPackInfo>,
     presets: Vec<PresetInfo>,
-    pending: Vec<(RequestId, PendingKind)>,
     now_millis: u64,
 }
 
@@ -557,7 +552,7 @@ impl Shell {
 }
 
 #[derive(Widget)]
-#[ui(ctx = ShellCtx, layout = stack)]
+#[ui(ctx = ShellState, layout = stack)]
 struct AppUi {
     #[ui::widget] tabs: Region<TabBar>,
     #[ui::widget] toolbar: Region<Toolbar>,
@@ -569,17 +564,19 @@ struct AppUi {
 }
 ```
 
-`AppUi` 是静态类型树；`Region` 的 rect 由 shell 每帧按 viewport 更新，`Stack` 布局把窗口矩形传给每个 child，`Region` 用自己的 rect 裁剪/命中。`TabBar`/`Toolbar`/`BuildPanel`/`Inspector`/`LogPanel`/`StatusBar` 是 shell 私有的具体控件类型（内部用 `Row`/`Columns`/`Vec`/`Box<dyn Widget<ShellCtx>>` 等组合）。`DialogState` 是 `#[derive(Widget)]` 的 enum（`#[ui(ctx = ShellCtx)]`，`None`/`New`/`Open`/`Message`/`Custom(Box<dyn Widget<ShellCtx>>)`），打开/关闭对话框只切换 variant，不重建树。
+`AppUi` 是静态类型树；`Region` 的 rect 由 shell 每帧按 viewport 更新，`Stack` 布局把窗口矩形传给每个 child，`Region` 用自己的 rect 裁剪/命中。`TabBar`/`Toolbar`/`BuildPanel`/`Inspector`/`LogPanel`/`StatusBar` 是 shell 私有的具体控件类型（内部用 `Row`/`Columns`/`Vec`/`Box<dyn Widget<ShellState>>` 等组合）。`DialogState` 是 `#[derive(Widget)]` 的 enum（`#[ui(ctx = ShellState)]`，`None`/`New`/`Open`/`Message`/`Custom(Box<dyn Widget<ShellState>>)`），打开/关闭对话框只切换 variant，不重建树。
 
 `frame` 的顺序：
 
-1. 更新 `InputState`/`now_millis`；处理全局快捷键；按 viewport 计算各 `Region` 的 `rect`；直接更新动态字段（`app.status.time.text`、`app.toolbar.save.enabled` 等）。文档开关/标签重排只改 `Vec`/`DialogState`，不重建类型。
+1. 更新 `InputState`/`state.now_millis`；处理全局快捷键；按 viewport 计算各 `Region` 的 `rect`；直接更新动态字段（`app.status.time.text`、`app.toolbar.save.enabled` 等）。文档开关/标签重排只改 `Vec`/`DialogState`，不重建类型。
 2. `app.measure`/`app.layout(window_rect)`；可以每帧 layout（O(节点)、无堆分配），或在尺寸/结构变化时标 `layout_dirty`。
-3. 清空 `ctx.commands`；把不在 viewport 内的指针事件交给 `app.on_click`（有打开中的 modal 时只把事件交给 `app.modal`）；键盘/文本事件交给 `app.on_input`；把 `ctx.commands` 逐条经 `session.issue` 发出并记录 `pending`。
+3. 清空 `state.commands`；把不在 viewport 内的指针事件交给 `app.on_click(&mut self.state, event)`（有打开中的 modal 时只把事件交给 `app.modal`）；键盘/文本事件交给 `app.on_input`；事件 pass 结束后把 `state.commands` 逐条经 `session.issue` 发出，并把 `pending` 记录到 `state.pending`。
 4. viewport 内的指针事件不经过 `app.on_click`/background，直接调用 `ViewState::input`，把 `ViewAction` 翻译成 `Request` 发出。
 5. 渲染：`host.clear`；在 viewport 里画 3D/单线图或起始页；`app.render`；有动画/在途请求时 `host.request_redraw`。
 
-`Shell` 的控件状态就是 `AppUi` 的字段，handler 直接修改 `self` 和 `ctx`。`DialogState`/表单的值也保存在对应 struct 字段里；`on_server_message` 直接改这些字段或切 variant。
+`self.app` 与 `self.state` 是 `Shell` 的不相交字段，分派事件时只借用这两者；`session`、`workspace` 在事件 pass 之后才使用，所以 handler 既不需要持有 `&mut Session`，也不会和 frame 的其余步骤抢借用。
+
+`Shell` 的控件状态就是 `AppUi` 的字段，应用状态在 `ShellState`；handler 拿 `&mut self` 与 `&mut ShellState`，两边都可以直接改。`DialogState`/表单的值也保存在对应 struct 字段里；`on_server_message` 直接改这些字段或切 variant。
 
 `Dialog` 内部类型（不公开）：
 
@@ -596,11 +593,11 @@ struct AppUi {
 - `PresetList`：更新 `presets`；错误弹 `Message`。
 - `Fatal`：弹不可关闭的 `Message`，禁止继续发命令。
 
-`on_connected` 清空 `AppUi`、在途请求、catalog/presets；`on_disconnected` 关闭在途请求并显示断开状态，保留最后画面为只读。
+`on_connected` 清空 `AppUi` 与 `ShellState`（在途请求、`commands`、catalog/presets 等）；`on_disconnected` 关闭在途请求并显示断开状态，保留最后画面为只读。
 
 ## `ccineud-ui-macros`
 
-`ccineud-ui-macros` 是独立的 proc-macro crate（目录 `modules/ui-macros/`），只依赖 `syn`/`quote`/`proc-macro2`，不依赖任何 ccineud crate。`#[derive(Widget)]` 是静态 UI 的核心：解析 struct/enum 和 `#[ui]` 属性，生成 Measure/Layout/Render/HitTest/Focus 以及 `Click<Ctx>`/`Input<Ctx>` 的编译期分派；生成代码统一使用绝对路径 `::ccineud_ui::...`，由使用方（如 `ccineud-client`）提供 `ccineud-ui` 依赖。
+`ccineud-ui-macros` 是独立的 proc-macro crate（目录 `modules/ui-macros/`），只依赖 `syn`/`quote`/`proc-macro2`，不依赖任何 ccineud crate。`#[derive(Widget)]` 是静态 UI 的核心：解析 struct/enum 和 `#[ui]` 属性，生成 Measure/Layout/Render/HitTest/Focus 以及 `Click<C>`/`Input<C>` 的编译期分派；`C` 由 `#[ui(ctx = T)]` 指定，derive 不给 `T` 加任何 bound。生成代码统一使用绝对路径 `::ccineud_ui::...`，由使用方（如 `ccineud-client`）提供 `ccineud-ui` 依赖。
 
 字段属性：
 
@@ -612,7 +609,7 @@ struct AppUi {
 
 struct/enum 属性：
 
-- `#[ui(ctx = ShellCtx)]`：生成具体的 `impl Click<ShellCtx>`/`Input<ShellCtx>`；handler 固定签名 `fn(&mut self, ctx: &mut ShellCtx, event: &ClickEvent)`（`on_input` 用 `&InputEvent`）。
+- `#[ui(ctx = T)]`：`T` 是上层应用传入的事件上下文类型（即 trait 的 `C`），生成具体的 `impl Click<T>`/`Input<T>`；handler 固定签名 `fn(&mut self, ctx: &mut T, event: &ClickEvent)`（`on_input` 用 `&InputEvent`）。derive 不要求 `T` 满足任何 trait，也不规定 `T` 里放什么。
 - `#[ui(layout = column | row | stack, gap = ...)]`：多个 widget 字段的布局，默认 column；`stack` 用于 `Region` 的绝对布局。
 - `#[ui::on_click_background(Self::on_background)]`：所有 widget target 都未命中时的 fallback。标在**最外层、真正拥有背景/空白区域的 struct** 上；不要标在内层内容 struct 或普通字段上。若背景由 `Region<T>`/`Dialog<T>` 绘制，容器需要显式的 handler 字段，或者由包含它的外层 struct 处理；泛型容器不能引用外层的 `Self::on_background`。
 
@@ -620,7 +617,7 @@ struct/enum 属性：
 
 ```rust
 #[derive(Widget)]
-#[ui(ctx = ShellCtx, layout = column, gap = 6.0)]
+#[ui(ctx = AppState, layout = column, gap = 6.0)]
 #[ui::on_click_background(Self::on_background)]
 struct Foo {
     #[ui::widget] label: Label,
@@ -630,21 +627,21 @@ struct Foo {
 }
 
 impl Foo {
-    fn on_btn1_clicked(&mut self, ctx: &mut ShellCtx, event: &ClickEvent) {
+    fn on_btn1_clicked(&mut self, ctx: &mut AppState, event: &ClickEvent) {
         self.label.text = "clicked".into();
         self.btn1.enabled = false;
-        ctx.send(Request::Command(/* ... */));
+        ctx.selected = None; // 直接改应用状态
     }
 
-    fn on_background(&mut self, ctx: &mut ShellCtx, event: &ClickEvent) { /* ... */ }
+    fn on_background(&mut self, ctx: &mut AppState, event: &ClickEvent) { /* ... */ }
 }
 ```
 
-生成的 `Click<ShellCtx>`：
+生成的 `Click<AppState>`：
 
 ```rust
-impl Click<ShellCtx> for Foo {
-    fn on_click(&mut self, ctx: &mut ShellCtx, event: &ClickEvent) {
+impl Click<AppState> for Foo {
+    fn on_click(&mut self, ctx: &mut AppState, event: &ClickEvent) {
         self.clear_focus(); // 点击先清焦点；TextInput 的 on_click 会重新设置
         // 反向字段顺序：后画的先命中
         if self.btn1.hit_test(event.position) {
@@ -669,7 +666,7 @@ impl Click<ShellCtx> for Foo {
 - `HitTest`：任一 widget 字段命中即命中；没有 widget 字段时为 false。
 - `Focus`：转发 `clear_focus`/`is_focused`；`Input` 生成对每个 widget 字段的 `is_focused()` 检查，先 target 后父级 handler。
 - 生成的 `on_click` 在所有 target 检查之前调用 `self.clear_focus()`；TextInput 的 `on_click` 再把自己设为 focused。焦点不需要全局 focus ID。
-- enum：unit variant 生成 no-op/零尺寸，单字段 tuple variant 转发，struct variant 按 `#[ui::widget]` 字段转发；`Box<dyn Widget<Ctx>>` 作为 payload 时直接转发。
+- enum：unit variant 生成 no-op/零尺寸，单字段 tuple variant 转发，struct variant 按 `#[ui::widget]` 字段转发；`Box<dyn Widget<C>>` 作为 payload 时直接转发。
 - 多个 handler 按字段/声明顺序反向生成命中检查；重叠时最后画的最先处理。
 - target/handler 只通过字段属性声明；derive 只读取字段，不扫描 `impl` 块，所有分派都由字段顺序在编译期生成。
 - 宏不添加字段；需要自身 rect 用显式 `#[ui::layout]` 字段或 `Dialog<T>`/`Region<T>` 容器。`title` 属于 `Dialog<T>`，内容 struct 不写 `title`。
@@ -705,7 +702,7 @@ impl Click<ShellCtx> for Foo {
 - 如果容器的 `hit_test` 覆盖整个 Region，它会消费该区域的点击，外层 `on_click_background` 不会再执行；背景 handler 应放在该容器自身（或其内容 struct）上。需要向外层冒泡时，把 `on_click` 改成返回 `bool` 或让容器的 `hit_test` 只命中实际子控件。
 - viewport 指针事件不经过 `AppUi` 的 background handler；否则中央视图点击会被 UI 吃掉。shell 只把 viewport 之外的指针事件交给 `app.on_click`。
 - 命中测试必须在 layout 之后；裁剪/scroll 中的 target 要检查 visible rect，否则区域外会误命中。
-- `Box<dyn Widget<Ctx>>`/`Vec<Box<dyn Widget<Ctx>>>` 需要 `Ctx` 是 owned、无借用（`'static`）；不要在 `Ctx` 里放 `&mut AppState`。动态列表不能静态写 `self.items[i]` 的 target；target 整个 `Vec`/`Box`，在 handler 中按位置查找或委托 item 的 `on_click`。
+- `Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 只要求被装箱的 widget 类型满足默认 `'static`，`C` 本身不受限；`C` 可以是应用状态、自建上下文或 `&mut AppState`，但不能借用拥有控件树的那个结构体自身（自引用借用），应用状态应放成与控件树并列的字段（shell 的 `ShellState`）。若 `C` 含生命周期，含 `C` 的 trait object 类型也会带上该生命周期，需要跨帧保存动态节点时改用拥有型 `C`。UI crate 不定义命令队列/剪贴板/时钟：请求由应用在 `C` 中收集（shell 收集在 `ShellState::commands`）。动态列表不能静态写 `self.items[i]` 的 target；target 整个 `Vec`/`Box`，在 handler 中按位置查找或委托 item 的 `on_click`。
 - handler 改变影响布局的字段时，把 `layout_dirty` 置位；否则下一帧 rect 不会更新。焦点/文本光标状态保存在控件自身，modal 打开时只把事件交给 modal。
 - 所有用户可达路径不得 panic；不使用 `unwrap`/`expect` 处理协议/资源数据。
 
@@ -715,7 +712,7 @@ impl Click<ShellCtx> for Foo {
 
 - `cargo check --workspace`
 - `cargo test --workspace`（既有测试全部通过；新 client/ui 无行为测试）
-- `cargo test -p ccineud-client --test widget_ui`：字段属性、auto target call、`no_child`、background、enum match、`Vec`/`Box<dyn Widget<Ctx>>` 的 derive 展开测试。`ccineud-ui-macros` 不 dev-depend `ccineud-ui`，端到端展开测试放在 client 的测试目标。
+- `cargo test -p ccineud-client --test widget_ui`：字段属性、auto target call、`no_child`、background、enum match、`Vec`/`Box<dyn Widget<C>>` 的 derive 展开测试。`ccineud-ui-macros` 不 dev-depend `ccineud-ui`，端到端展开测试放在 client 的测试目标。
 - `cargo clippy -p ccineud-client -p ccineud-ui -p ccineud-ui-macros --all-targets`（允许框架期未使用字段/参数的 warning，不允许 error）
 - 对新增文件做 `rustfmt --check`
 - `rg -n "unsafe|Rc<|Arc<|RefCell|Cell<" modules/client modules/ui modules/ui-macros` 应为空
@@ -741,5 +738,6 @@ impl Click<ShellCtx> for Foo {
 - 不做宏添加隐藏布局字段；不自动把普通字段绑定到控件。
 - 不做纹理、字体图集、着色器、持久化渲染缓存、静态/动态层分离。
 - 不做菜单栏下拉、表格/数千行虚拟列表、撤销/重做、复制粘贴、拖放、右键菜单、设置对话框。
+- 不做 UI 侧事件上下文抽象（`UiContext`、`Ctx<Cmd>` 之类）：`Click<C>`/`Input<C>` 的 `C` 只由上层应用定义，需要的数据由应用自己放进 `C`。
 - 不做站址/站框/线路端子/台区子框等首版文档已移出的功能。
 - 运行时 crate 不新增外部依赖；宏 crate 的 `syn`/`quote` 只在编译期。不引入 `unsafe`、`Rc`/`Arc`/`Cell`/`RefCell`。
