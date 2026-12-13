@@ -7,8 +7,9 @@
 //! position text while it draws.
 //!
 //! A widget whose content the primitive painter cannot express, such as the 3D
-//! view, publishes the rectangle it owns through [`Painter::surface`]; the host
-//! draws that content with its own renderer.
+//! view, publishes its identity and rectangle through [`Painter::surface`]; the
+//! host draws that content with its own renderer, so one render pass may publish
+//! any number of surfaces.
 
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -64,6 +65,14 @@ impl Default for Theme {
     }
 }
 
+/// Application-assigned identity of one host-drawn surface.
+///
+/// The ui crate only carries it from the widget to the painter; the host maps
+/// it to the content it draws. Two surfaces published in one render pass, such
+/// as the 3D view and the single-line diagram, are told apart by their ids.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceId(pub u32);
+
 /// Immediate-mode drawing primitives of the widget tree.
 ///
 /// The painter does not clip: a widget that draws outside its rectangle is
@@ -79,11 +88,12 @@ pub trait Painter: TextMetrics {
     /// Draws left-aligned `text` with its baseline anchored at `pos`.
     fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba);
 
-    /// Hands `rect` to the host renderer for content the painter cannot express.
+    /// Hands the surface `id` at `rect` to the host renderer for content the
+    /// painter cannot express.
     ///
     /// The host draws the content the widget stands for and restores its own
-    /// drawing state; the ui crate assigns no meaning to the rectangle.
-    fn surface(&mut self, rect: Rect);
+    /// drawing state; the ui crate assigns no meaning to the id.
+    fn surface(&mut self, rect: Rect, id: SurfaceId);
 }
 
 /// Host-side font measurement.

@@ -10,7 +10,7 @@
 //! `w`. Clip space is x, y in `[-1, 1]` with y up, and z in `[-1, 1]` as in
 //! GLSL/WebGL. A vertex with `w <= 0` or a non-finite coordinate is dropped.
 
-use ccineud_ui::paint::{Painter, TextMetrics};
+use ccineud_ui::paint::{Painter, SurfaceId, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
 /// Four-dimensional projective coordinate.
@@ -181,13 +181,14 @@ pub fn screen_transform(viewport: Rect) -> Mat4 {
 /// Draws the surfaces the widget tree publishes during one render pass.
 ///
 /// The ui painter hides the renderer from the widgets; a widget whose content
-/// the painter cannot express publishes the rectangle it owns through
-/// [`ccineud_ui::Painter::surface`], and the painter hands it here. The
-/// implementation draws with the renderer and must not clear the frame; the
-/// painter restores the screen transform and depth testing after the call.
+/// the painter cannot express publishes its identity and rectangle through
+/// [`ccineud_ui::Painter::surface`], and the painter hands them here, so one
+/// frame may publish several surfaces. The implementation draws with the
+/// renderer and must not clear the frame; the painter restores the screen
+/// transform and depth testing after every call.
 pub trait SurfaceDrawer {
-    /// Draws the host content of the surface published for `rect`.
-    fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect);
+    /// Draws the host content of the surface `id` published for `rect`.
+    fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect, id: SurfaceId);
 }
 
 /// Adapts [`ccineud_ui::Painter`] to [`RenderApi`].
@@ -287,8 +288,8 @@ impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
         self.api.draw_text(&run);
     }
 
-    fn surface(&mut self, rect: Rect) {
-        self.surfaces.draw(&mut *self.api, rect);
+    fn surface(&mut self, rect: Rect, id: SurfaceId) {
+        self.surfaces.draw(&mut *self.api, rect, id);
         self.api.set_transform(&screen_transform(self.viewport));
         self.api.set_depth_test(false);
     }
@@ -300,7 +301,7 @@ mod tests {
         screen_transform, HostPainter, Mat4, Primitive, RenderApi, SurfaceDrawer, TextRun, Vec4,
         Vertex,
     };
-    use ccineud_ui::paint::{Painter, Size};
+    use ccineud_ui::paint::{Painter, Size, SurfaceId};
     use ccineud_ui::TextMetrics;
     use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -337,13 +338,13 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingSurfaces {
-        rects: Vec<Rect>,
+        surfaces: Vec<(Rect, SurfaceId)>,
     }
 
     impl SurfaceDrawer for RecordingSurfaces {
-        fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect) {
+        fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect, id: SurfaceId) {
             api.set_depth_test(true);
-            self.rects.push(rect);
+            self.surfaces.push((rect, id));
         }
     }
 
@@ -439,10 +440,10 @@ mod tests {
 
         {
             let mut painter = HostPainter::new(&mut api, viewport(100.0, 100.0), &mut surfaces);
-            painter.surface(published);
+            painter.surface(published, SurfaceId(7));
         }
 
-        assert_eq!(surfaces.rects, vec![published]);
+        assert_eq!(surfaces.surfaces, vec![(published, SurfaceId(7))]);
         assert_eq!(api.transforms, 2, "the screen matrix is set again");
         assert_eq!(
             api.depth_calls,

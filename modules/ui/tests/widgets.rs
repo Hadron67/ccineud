@@ -7,7 +7,7 @@ use ccineud_ui::input::InputEvent;
 use ccineud_ui::{
     Align, Axis, Button, Center, Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input,
     Label, Layout, LayoutCtx, Measure, MeasureCtx, Painter, Panel, Render, RenderCtx, Row, Size,
-    Stack, TextMetrics, Theme,
+    Stack, SurfaceId, TextMetrics, Theme,
 };
 use ccineud_util::input::{Modifiers, PointerButton};
 use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -30,7 +30,6 @@ struct RecordingPainter {
     rects: Vec<(Rect, Rgba)>,
     lines: usize,
     texts: Vec<(Vec2<f32>, String, f32, Rgba)>,
-    surfaces: Vec<Rect>,
 }
 
 impl TextMetrics for RecordingPainter {
@@ -52,9 +51,7 @@ impl Painter for RecordingPainter {
         self.texts.push((pos, text.to_owned(), size, color));
     }
 
-    fn surface(&mut self, rect: Rect) {
-        self.surfaces.push(rect);
-    }
+    fn surface(&mut self, _rect: Rect, _id: SurfaceId) {}
 }
 
 fn test_theme() -> Theme {

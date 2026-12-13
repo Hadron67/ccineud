@@ -16,8 +16,9 @@
 //! only declares along which axes it can take extra space
 //! ([`widget::Measure::stretchable`]); its parent decides the flex weight and the
 //! cross-axis [`widget::Align`]. A widget whose content the primitive painter
-//! cannot express publishes it through [`paint::Painter::surface`], which the
-//! host draws with its own renderer.
+//! cannot express publishes it through [`paint::Painter::surface`] with an
+//! application-assigned [`paint::SurfaceId`], which the host resolves and draws
+//! with its own renderer.
 
 #![forbid(unsafe_code)]
 
@@ -31,7 +32,7 @@ pub mod widget;
 pub use container::{Center, Columns, Dialog, Panel, Row, Stack};
 pub use controls::{Button, Checkbox, Label, RadioGroup, Select, Slider, TextInput};
 pub use input::{Click, ClickEvent, Input};
-pub use paint::{Painter, Size, TextMetrics, Theme};
+pub use paint::{Painter, Size, SurfaceId, TextMetrics, Theme};
 pub use seq::IndexedEvents;
 pub use widget::{
     Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx, Widget,

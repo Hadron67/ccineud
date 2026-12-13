@@ -20,7 +20,7 @@ use ccineud_common::registry::RegistryId;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_ui::{
     Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx, Render,
-    RenderCtx, Size,
+    RenderCtx, Size, SurfaceId,
 };
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
@@ -37,6 +37,25 @@ pub enum ViewKind {
     Map,
     /// The single-line diagram.
     Schematic,
+}
+
+impl ViewKind {
+    /// Surface identity this view publishes to the host.
+    pub fn surface_id(self) -> SurfaceId {
+        match self {
+            ViewKind::Map => SurfaceId(0),
+            ViewKind::Schematic => SurfaceId(1),
+        }
+    }
+
+    /// View a published surface identity names, if it names one.
+    pub fn from_surface_id(id: SurfaceId) -> Option<ViewKind> {
+        match id.0 {
+            0 => Some(ViewKind::Map),
+            1 => Some(ViewKind::Schematic),
+            _ => None,
+        }
+    }
 }
 
 /// Current editing tool.
@@ -235,30 +254,42 @@ impl ViewState {
         todo!()
     }
 
-    /// Draws the world; labels and overlays are drawn after the geometry.
+    /// Draws the view `kind` of `world`; labels and overlays are drawn after the
+    /// geometry.
+    ///
+    /// The view is selected by the caller rather than by [`ViewState::kind`],
+    /// because one frame may show both views in separate widgets.
     pub fn render(
         &self,
+        kind: ViewKind,
         host: &mut dyn RenderApi,
         viewport: Rect,
         world: &World,
         document: &ClientDocumentPart,
         resources: &Resources,
     ) {
-        todo!()
+        match kind {
+            ViewKind::Map => map::render(host, viewport, self, world, document, resources),
+            ViewKind::Schematic => {
+                schematic::render(host, viewport, self, world, document, resources)
+            }
+        }
     }
 }
 
 /// Rectangle the active document view is drawn in.
 ///
 /// The shell keeps one tree for every document, so the pane owns no view state:
-/// layout assigns its rectangle and [`Render`] publishes it to the host through
-/// [`ccineud_ui::Painter::surface`]. The host draws the active view there; the
-/// pane is stretchable on both axes, so a flex parent hands it the leftover
-/// space.
+/// layout assigns its rectangle and [`Render`] publishes it together with its
+/// [`ViewKind`] to the host through [`ccineud_ui::Painter::surface`]. The host
+/// draws that view there; the pane is stretchable on both axes, so a flex parent
+/// hands it the leftover space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewPane {
     /// Rectangle assigned by `layout`.
     pub rect: Rect,
+    /// View this pane asks the host to draw.
+    pub kind: ViewKind,
 }
 
 impl Measure for ViewPane {
@@ -281,9 +312,9 @@ impl Layout for ViewPane {
 }
 
 impl Render for ViewPane {
-    /// Publishes the rectangle to the host, which draws the active view.
+    /// Publishes the rectangle and the view kind to the host.
     fn render(&self, cx: &mut RenderCtx<'_>) {
-        cx.painter.surface(self.rect);
+        cx.painter.surface(self.rect, self.kind.surface_id());
     }
 }
 
@@ -313,4 +344,95 @@ impl<C> Click<C> for ViewPane {
 impl<C> Input<C> for ViewPane {
     /// See [`Click`] of this type.
     fn on_input(&mut self, _ctx: &mut C, _event: &crate::input::InputEvent) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ViewKind, ViewPane};
+    use ccineud_ui::paint::{Painter, SurfaceId, TextMetrics};
+    use ccineud_ui::{Align, Render, RenderCtx, Row, Size, Theme};
+    use ccineud_util::math::{Rect, Rgba, Vec2};
+
+    struct TestMetrics;
+
+    impl TextMetrics for TestMetrics {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            Size {
+                w: text.chars().count() as f32 * size,
+                h: size,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPainter {
+        surfaces: Vec<(Rect, SurfaceId)>,
+    }
+
+    impl TextMetrics for RecordingPainter {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            TestMetrics.measure(text, size)
+        }
+    }
+
+    impl Painter for RecordingPainter {
+        fn rect(&mut self, _rect: Rect, _color: Rgba) {}
+
+        fn line(&mut self, _from: Vec2<f32>, _to: Vec2<f32>, _width: f32, _color: Rgba) {}
+
+        fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {}
+
+        fn surface(&mut self, rect: Rect, id: SurfaceId) {
+            self.surfaces.push((rect, id));
+        }
+    }
+
+    fn rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Rect {
+        Rect::from_corners(Vec2::new(min_x, min_y), Vec2::new(max_x, max_y))
+    }
+
+    #[test]
+    fn surface_ids_round_trip_through_view_kinds() {
+        for kind in [ViewKind::Map, ViewKind::Schematic] {
+            assert_eq!(ViewKind::from_surface_id(kind.surface_id()), Some(kind));
+        }
+        assert_eq!(ViewKind::from_surface_id(SurfaceId(99)), None);
+    }
+
+    #[test]
+    fn one_render_pass_publishes_every_pane() {
+        let row = Row {
+            children: vec![
+                ViewPane {
+                    rect: rect(0.0, 0.0, 100.0, 50.0),
+                    kind: ViewKind::Map,
+                },
+                ViewPane {
+                    rect: rect(100.0, 0.0, 200.0, 50.0),
+                    kind: ViewKind::Schematic,
+                },
+            ],
+            gap: 0.0,
+            align: Align::Stretch,
+            flex: 0.0,
+        };
+        let theme = Theme::default();
+        let mut painter = RecordingPainter::default();
+
+        row.render(&mut RenderCtx {
+            painter: &mut painter,
+            theme: &theme,
+        });
+
+        assert_eq!(
+            painter.surfaces,
+            vec![
+                (rect(0.0, 0.0, 100.0, 50.0), ViewKind::Map.surface_id()),
+                (
+                    rect(100.0, 0.0, 200.0, 50.0),
+                    ViewKind::Schematic.surface_id()
+                ),
+            ]
+        );
+    }
 }

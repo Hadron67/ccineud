@@ -22,7 +22,7 @@ use ccineud_common::registry::RegistryId;
 use ccineud_common::world::DocId;
 use ccineud_ui::{
     Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
-    Measure, MeasureCtx, Panel, Render, RenderCtx, Row, Select, TextInput, Theme,
+    Measure, MeasureCtx, Panel, Render, RenderCtx, Row, Select, SurfaceId, TextInput, Theme,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -33,7 +33,7 @@ use crate::host::{ClientEvent, ClientHost};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
 use crate::session::{Request, Session};
-use crate::view::{ViewPane, ViewState};
+use crate::view::{ViewKind, ViewPane, ViewState};
 
 /// The client shell.
 pub struct Shell {
@@ -328,11 +328,11 @@ impl Shell {
     }
 }
 
-/// Draws the active document view into the surface the view widget publishes.
+/// Draws the published surface of the active document view.
 ///
 /// The tree is static and shared by every tab, so the drawer resolves the
-/// active view from the shell state at draw time; a tree without a view pane
-/// never calls it.
+/// active view from the shell state at draw time and uses the surface id to pick
+/// the view; a tree without a view pane never calls it.
 struct ActiveView<'a> {
     state: &'a ShellState,
     workspace: &'a ClientWorkspace,
@@ -340,7 +340,10 @@ struct ActiveView<'a> {
 }
 
 impl SurfaceDrawer for ActiveView<'_> {
-    fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect) {
+    fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect, id: SurfaceId) {
+        let Some(kind) = ViewKind::from_surface_id(id) else {
+            return;
+        };
         let Some(doc) = self.state.active else {
             return;
         };
@@ -351,6 +354,7 @@ impl SurfaceDrawer for ActiveView<'_> {
             return;
         };
         view.render(
+            kind,
             api,
             rect,
             &document.shared.world,
