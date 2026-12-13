@@ -1,12 +1,16 @@
 //! The presentation shell: the static widget tree, the application state and
 //! the per-frame pipeline.
 //!
-//! `Shell` owns the concrete [`AppUi`] tree and the [`ShellState`] its handlers
-//! mutate. The two are separate fields so an event handler can borrow the tree
-//! and the application state at the same time. The shell is the only module
-//! that knows both views and controls: it routes input, translates
-//! [`ViewAction`](crate::view::ViewAction) values and queued [`Request`] values
-//! into session requests, and draws the view before the controls.
+//! The shell is a tab host: the first tab is the permanent welcome tab and
+//! every open document has one game tab behind it. A tab is either the welcome
+//! page or the game screen of exactly one document; the welcome tab carries no
+//! close control, so it cannot be closed. `Shell` owns the concrete [`AppUi`]
+//! tree and the [`ShellState`] its handlers mutate. The two are separate fields
+//! so an event handler can borrow the tree and the application state at the
+//! same time. The shell is the only module that knows both views and controls:
+//! it routes input, translates [`ViewAction`](crate::view::ViewAction) values
+//! and queued [`Request`] values into session requests, and draws the active
+//! game view before the controls.
 
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::{ContentPackInfo, PresetInfo, RequestId};
@@ -38,7 +42,8 @@ struct ShellState {
     commands: Vec<Request>,
     /// Requests already sent, by id.
     pending: Vec<(RequestId, PendingKind)>,
-    /// Active document, if any.
+    /// Active tab: the document of the active game tab, or `None` for the
+    /// welcome tab.
     active: Option<DocId>,
     /// View state of every open document.
     views: Vec<(DocId, ViewState)>,
@@ -46,6 +51,11 @@ struct ShellState {
     catalog: Vec<ContentPackInfo>,
     /// Map presets of the currently selected pack.
     presets: Vec<PresetInfo>,
+    /// Dialog a handler asked for; the next frame applies it to `AppUi::modal`.
+    ///
+    /// Handlers only borrow the owner of their own widget node and this state,
+    /// never `AppUi`, so the switch is queued instead of applied in place.
+    dialog: Option<DialogRequest>,
     /// Last clock value used by animations.
     now_millis: u64,
     /// Whether the connection is gone and the last frame is read-only.
@@ -67,20 +77,39 @@ enum PendingKind {
     ListPresets,
     /// The request edits a document.
     Edit,
+    /// The request closes a document (the close button of a game tab).
+    Close,
+}
+
+/// A shell-owned dialog a handler asks for.
+///
+/// `Close` closes the current dialog; the other variants replace it. The shell
+/// applies the request at the start of the next frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DialogRequest {
+    /// New-document form.
+    NewDocument,
+    /// Open-file form.
+    Open,
+    /// Save-as form of the active document.
+    SaveAs,
+    /// Close the current dialog.
+    Close,
 }
 
 impl Shell {
-    /// An empty shell before the first connection.
+    /// A shell with only the welcome tab.
     pub fn new() -> Shell {
         todo!()
     }
 
-    /// Drops every mirrored document, view and pending request.
+    /// Drops every mirrored document, every game tab and every pending request,
+    /// and returns to the welcome tab.
     pub fn on_connected(&mut self) {
         todo!()
     }
 
-    /// Enters the read-only state and keeps the last frame visible.
+    /// Enters the read-only state and keeps the current tab visible.
     pub fn on_disconnected(&mut self) {
         todo!()
     }
@@ -114,6 +143,94 @@ struct AppUi {
     #[ui(widget)]
     tabs: Region<TabBar>,
     #[ui(widget)]
+    screen: ScreenState,
+    #[ui(widget)]
+    modal: DialogState,
+}
+
+/// Content of the active tab.
+#[derive(Widget)]
+#[ui(ctx = ShellState)]
+enum ScreenState {
+    /// Start page of the welcome tab; its region is the content area.
+    Welcome(Region<WelcomePage>),
+    /// Game screen of the active document.
+    Game(GameScreen),
+}
+
+/// The tab strip.
+///
+/// Every tab is a [`TabEntry`]; the welcome tab is the entry with no document
+/// and no close control and is always kept first.
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = row)]
+struct TabBar {
+    #[ui(widget)]
+    tabs: Row<Vec<TabEntry>>,
+}
+
+/// One tab: a title and, for a game tab, a close button.
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = row)]
+struct TabEntry {
+    #[ui(widget)]
+    #[ui(on_click = Self::on_select)]
+    title: Button,
+    /// `None` on the welcome tab, which is therefore not closable.
+    #[ui(widget)]
+    #[ui(on_click = Self::on_close)]
+    close: Option<Button>,
+    /// Document shown by this tab; `None` on the welcome tab.
+    doc: Option<DocId>,
+}
+
+impl TabEntry {
+    /// Makes this tab active.
+    fn on_select(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Asks main to close the document of this tab; the tab goes away when the
+    /// authoritative `CloseDocument` is applied to the mirror.
+    fn on_close(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+}
+
+/// Start page of the welcome tab.
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = column)]
+struct WelcomePage {
+    #[ui(widget)]
+    title: Label,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_new_document)]
+    new_document: Button,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_open_document)]
+    open_document: Button,
+}
+
+impl WelcomePage {
+    /// Queues the new-document dialog.
+    fn on_new_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Queues the open-file dialog.
+    fn on_open_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+}
+
+/// Game screen of one document: toolbar, side panels, log and status bar.
+///
+/// The central 3D or single-line view is drawn by the shell; the regions do not
+/// cover it, so pointer events inside it reach the view instead of the controls.
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = stack)]
+struct GameScreen {
+    #[ui(widget)]
     toolbar: Region<Toolbar>,
     #[ui(widget)]
     left: Region<BuildPanel>,
@@ -123,36 +240,22 @@ struct AppUi {
     bottom: Region<LogPanel>,
     #[ui(widget)]
     status: Region<StatusBar>,
-    #[ui(widget)]
-    modal: DialogState,
 }
 
-/// Document tabs.
-#[derive(Widget)]
-#[ui(ctx = ShellState, layout = row)]
-struct TabBar {
-    #[ui(widget)]
-    #[ui(on_click = Self::on_btn_clicked, path = children[..])]
-    tabs: Row<Vec<Button>>,
-}
-
-impl TabBar {
-    /// Activates the tab at `index`.
-    fn on_btn_clicked(&mut self, _ctx: &mut ShellState, _index: usize, _event: &ClickEvent) {
-        todo!()
-    }
-}
-
-/// Main toolbar.
+/// Main toolbar of the game screen.
 #[derive(Widget)]
 #[ui(ctx = ShellState, layout = row)]
 struct Toolbar {
     #[ui(widget)]
-    new: Button,
-    #[ui(widget)]
-    open: Button,
-    #[ui(widget)]
+    #[ui(on_click = Self::on_save)]
     save: Button,
+}
+
+impl Toolbar {
+    /// Saves the active document.
+    fn on_save(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
 }
 
 /// Element palette and placement tools.

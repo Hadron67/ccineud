@@ -125,7 +125,7 @@ impl Client {
 
 `main_loop` 的固定顺序：
 
-1. 扫描控制事件：`Resized` 更新 `viewport`；`Connected` 清空镜像 workspace、清空 shell 的标签/对话框/在途请求并重置 input；`Disconnected` 通知 shell 进入只读/断开状态；`Clock` 更新动画时间。
+1. 扫描控制事件：`Resized` 更新 `viewport`；`Connected` 清空镜像 workspace、把 shell 重置回只有欢迎标签的起始状态并清空对话框/在途请求、重置 input；`Disconnected` 通知 shell 进入只读/断开状态；`Clock` 更新动画时间。
 2. `session.on_events(&events)` 解码协议消息；解码失败时让 shell 显示致命错误，本帧继续渲染。
 3. 逐条路由 `ServerToClient`：
    - `NewDocument`、`DocumentUpdate`、`CloseDocument`、`Frame`、`Diagnostics` → `workspace::apply`；
@@ -535,7 +535,7 @@ pub struct Stack<T> { pub children: T }
 - 焦点由控件自身的 `focused` 状态表示，不使用全局 ID：生成的父级 `on_click` 先调用 `self.clear_focus()`，再让 target 的 `on_click` 把自己设为 focused。`Focus::is_focused` 供 `Input` 分派；容器/`Vec`/`Box`/enum 转发。
 - `Dialog<T>` 的标题属于容器；内容结构体不写 `title` 字段。
 - `Region<T>` 是 shell 的绝对布局单元：shell 每帧更新它的 `rect`；`Region` 用自己的 `rect` 命中和渲染。`Stack<T>` 给每个 child 同一个窗口矩形，常与 `Region` 搭配。
-- 中央 3D/单线图不是 `Region` 的一部分：shell 在 viewport 矩形里先画视图，再把标签栏/工具栏/面板等 `Region` 覆盖上去。
+- 中央 3D/单线图不是 `Region` 的一部分：活动标签是游戏标签时，shell 先在标签栏与各面板之间的中央视图矩形里画该文档的视图，再画标签栏/面板等 `Region` 组成的控件树；欢迎标签下没有中央视图，欢迎页自己占满内容区。
 
 ### tuple、Vec、Box、Option、enum
 
@@ -563,10 +563,10 @@ pub trait WidgetSequenceEvents<C> {
 
 ## `shell.rs`
 
-`Shell` 持有具体的 `AppUi` 静态类型、应用状态 `ShellState` 和输入状态；`AppUi` 的事件上下文就是 `ShellState`。控件与 trait 来自 `ccineud_ui`，`Widget` derive 来自 `ccineud_ui_macros`：
+`Shell` 持有具体的 `AppUi` 静态类型、应用状态 `ShellState` 和输入状态；`AppUi` 的事件上下文就是 `ShellState`。控件与 trait 来自 `ccineud_ui`，`Widget` derive 来自 `ccineud_ui_macros`。整个窗口是 tab host：欢迎标签也是普通的 `TabEntry`（`doc = None`、`close = None`），每个打开的文档一个游戏标签（`doc = Some(doc)`、`close = Some(按钮)`）；标签顺序是「欢迎标签 + `workspace.docs` 顺序」，由 shell 每帧与镜像同步。
 
 ```rust
-use ccineud_ui::{Dialog, Region, Widget};
+use ccineud_ui::{Region, Row, Widget};
 use ccineud_ui_macros::Widget;
 
 pub struct Shell {
@@ -579,12 +579,20 @@ pub struct Shell {
 struct ShellState {
     commands: Vec<Request>,
     pending: Vec<(RequestId, PendingKind)>,
+    /// 活动标签：活动文档；`None` 表示欢迎标签。
     active: Option<DocId>,
     views: Vec<(DocId, ViewState)>,
     catalog: Vec<ContentPackInfo>,
     presets: Vec<PresetInfo>,
+    /// handler 请求打开/关闭的对话框；下一帧开头应用。
+    dialog: Option<DialogRequest>,
     now_millis: u64,
 }
+
+enum PendingKind { NewDocument, Open, Save, ListPresets, Edit, Close }
+
+/// handler 不持有 `AppUi`，对话框的打开/关闭经这里排队。
+enum DialogRequest { NewDocument, Open, SaveAs, Close }
 
 impl Shell {
     pub fn new() -> Shell;
@@ -606,24 +614,69 @@ impl Shell {
 #[ui(ctx = ShellState, layout = stack)]
 struct AppUi {
     #[ui(widget)] tabs: Region<TabBar>,
+    #[ui(widget)] screen: ScreenState,
+    #[ui(widget)] modal: DialogState,
+}
+
+#[derive(Widget)]
+#[ui(ctx = ShellState)]
+enum ScreenState {
+    Welcome(Region<WelcomePage>),
+    Game(GameScreen),
+}
+
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = row)]
+struct TabBar {
+    #[ui(widget)] tabs: Row<Vec<TabEntry>>,
+}
+
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = row)]
+struct TabEntry {
+    #[ui(widget)]
+    #[ui(on_click = Self::on_select)]
+    title: Button,
+    /// 欢迎标签为 `None`，不可关闭。
+    #[ui(widget)]
+    #[ui(on_click = Self::on_close)]
+    close: Option<Button>,
+    doc: Option<DocId>,
+}
+
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = column)]
+struct WelcomePage {
+    #[ui(widget)] title: Label,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_new_document)]
+    new_document: Button,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_open_document)]
+    open_document: Button,
+}
+
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = stack)]
+struct GameScreen {
     #[ui(widget)] toolbar: Region<Toolbar>,
     #[ui(widget)] left: Region<BuildPanel>,
     #[ui(widget)] right: Region<Inspector>,
     #[ui(widget)] bottom: Region<LogPanel>,
     #[ui(widget)] status: Region<StatusBar>,
-    #[ui(widget)] modal: DialogState,
 }
 ```
 
-`AppUi` 是静态类型树；`Region` 的 rect 由 shell 每帧按 viewport 更新，`Stack` 布局把窗口矩形传给每个 child，`Region` 用自己的 rect 命中。`TabBar`/`Toolbar`/`BuildPanel`/`Inspector`/`LogPanel`/`StatusBar` 是 shell 私有的具体控件类型（内部用 `Row`/`Columns`/`Vec`/`Box<dyn Widget<ShellState>>` 等组合）。`DialogState` 是 `#[derive(Widget)]` 的 enum（`#[ui(ctx = ShellState)]`，`None`/`New`/`Open`/`Message`/`Custom(Box<dyn Widget<ShellState>>)`），打开/关闭对话框只切换 variant，不重建树。
+`AppUi` 是静态类型树；`Region` 的 rect 由 shell 每帧按 viewport 更新，`Stack` 布局把窗口矩形传给每个 child，`Region` 用自己的 rect 命中。`TabBar`/`TabEntry`/`WelcomePage`/`GameScreen`/`Toolbar`/`BuildPanel`/`Inspector`/`LogPanel`/`StatusBar` 是 shell 私有的具体控件类型（内部用 `Row`/`Columns`/`Vec`/`Option`/`Box<dyn Widget<ShellState>>` 等组合）。`DialogState` 是 `#[derive(Widget)]` 的 enum（`#[ui(ctx = ShellState)]`，`None`/`New`/`Open`/`SaveAs`/`Message`/`Custom(Box<dyn Widget<ShellState>>)`），打开/关闭对话框只切换 variant，不重建树。
+
+`ScreenState` 是活动标签的内容：`active == None` 时是 `Welcome(Region<WelcomePage>)`，欢迎页 Region 的矩形是标签栏下方的内容区；`active == Some(doc)` 时是 `Game(GameScreen)`，它的五个 Region 由 shell 按 viewport 定位，中央 3D/单线图矩形不归任何 Region。游戏标签之间切换复用同一个 `GameScreen` 控件树，只从活动文档刷新；每文档的相机/选择/工具在 `ShellState::views`。欢迎页的「新建」「打开」按钮把 `ShellState::dialog` 设为 `NewDocument`/`Open`，由 `frame` 切到 `DialogState`。欢迎标签与游戏标签都是 `TabEntry`：`doc = None, close = None` 的欢迎标签固定在 `Vec` 首位，`frame` 从不删除它；游戏标签的关闭按钮排队 `Request::Command(WorkspaceCommand::CloseDocument { doc })`，标签在权威 `CloseDocument` 应用到镜像后才移除。
 
 `frame` 的顺序：
 
-1. 更新 `InputState`/`state.now_millis`；处理全局快捷键；按 viewport 计算各 `Region` 的 `rect`；直接更新动态字段（`app.status.time.text`、`app.toolbar.save.enabled` 等）。文档开关/标签重排只改 `Vec`/`DialogState`，不重建类型。
+1. 更新 `InputState`/`state.now_millis`；应用上一帧排队的 `state.dialog`（切换 `AppUi::modal`）；按 `workspace.docs` 同步标签栏（保证欢迎标签还在首位、增删游戏标签、刷新标题/脏标记/关闭按钮），修复 `active`（活动文档被关掉时选下一个游戏标签，没有则选上一个，再没有就回到欢迎标签），切换 `ScreenState` variant；按 viewport 计算各 `Region` 的 `rect` 与中央视图矩形；更新动态字段（`app.status.time.text`、`app.toolbar.save.enabled`、欢迎页入口 enabled 等）。标签增删只改 `Vec`，不重建类型。
 2. `app.measure`/`app.layout(window_rect)`；可以每帧 layout（O(节点)、无堆分配），或在尺寸/结构变化时标 `layout_dirty`。
-3. 清空 `state.commands`；把不在 viewport 内的指针事件交给 `app.on_click(&mut self.state, event)`（有打开中的 modal 时只把事件交给 `app.modal`）；键盘/文本事件交给 `app.on_input`；事件 pass 结束后把 `state.commands` 逐条经 `session.issue` 发出，并把 `pending` 记录到 `state.pending`。
-4. viewport 内的指针事件不经过 `app.on_click`/background，直接调用 `ViewState::input`，把 `ViewAction` 翻译成 `Request` 发出。
-5. 渲染：`host.clear`；在 viewport 里画 3D/单线图或起始页；`app.render`；有动画/在途请求时 `host.request_redraw`。
+3. 清空 `state.commands`；有打开中的 modal 时只把指针事件交给 `app.modal`；否则中央视图矩形内、且活动标签是游戏标签的指针事件交给该文档的 `ViewState::input`，其余指针事件交给 `app.on_click(&mut self.state, event)`，键盘/文本事件交给 `app.on_input`。把 `ViewState::input` 返回的 `ViewAction` 翻译成 `Request`；事件 pass 结束后把 `state.commands` 逐条经 `session.issue` 发出，并把 `pending` 记录到 `state.pending`。
+4. 渲染：`host.clear`；活动标签是游戏标签时先在中央视图矩形里画该文档的 3D/单线图；`app.render`（标签栏、欢迎页或游戏面板、对话框）；有动画/在途请求时 `host.request_redraw`。
 
 `self.app` 与 `self.state` 是 `Shell` 的不相交字段，分派事件时只借用这两者；`session`、`workspace` 在事件 pass 之后才使用，所以 handler 既不需要持有 `&mut Session`，也不会和 frame 的其余步骤抢借用。
 
@@ -631,20 +684,22 @@ struct AppUi {
 
 `Dialog` 内部类型（不公开）：
 
-- `NewDocument { name, pack, preset }`：包列表来自 `catalog`，预设来自 `presets`；切换包时 `Request::ListPresets`，确认时 `Command(WorkspaceCommand::NewDocument)`。
-- `Open { path }`：确认时 `Request::OpenDocument`。
-- `SaveAs { path }`：确认时 `Request::Save { doc, path: Some(path) }`。
+- `NewDocument { name, pack, preset }`：由欢迎页的「新建」请求打开；包列表来自 `catalog`，预设来自 `presets`；切换包时 `Request::ListPresets`，确认时 `Command(WorkspaceCommand::NewDocument)`。
+- `Open { path }`：由欢迎页的「打开」请求打开；确认时 `Request::OpenDocument`。
+- `SaveAs { path }`：需要另存时请求打开，确认时 `Request::Save { doc, path: Some(path) }`。
 - `Message { title, body }`：致命错误、拒绝原因、打开/保存失败。
 
-`PendingKind` 记录新建、打开、保存、列预设、编辑；`on_server_message` 按 `RequestId` 匹配：
+handler 只拿到自己的控件节点和 `ShellState`，看不到 `AppUi`；`DialogRequest` 因此是单槽队列：`frame` 在开头取走它并设置 `AppUi::modal`（`Close` 设为 `DialogState::None`）。打开对话框因此有一帧延迟，与 `layout_dirty` 的下一帧布局一致。
 
-- `CommandResult::Applied`：新建关闭对话框并选中新文档；编辑类再发 `RequestFrame`。
+`PendingKind` 记录新建、打开、保存、列预设、编辑、关闭；`on_server_message` 按 `RequestId` 匹配：
+
+- `CommandResult::Applied`：新建按回复里的 `doc` 关闭对话框并选中新文档；关闭忽略；编辑类再发 `RequestFrame`。
 - `PartiallyApplied`/`Rejected`：弹 `Message`，带 code 与英文兜底。
 - `Saved`/`OpenFailed`：成功关闭对话框，失败弹 `Message`。
 - `PresetList`：更新 `presets`；错误弹 `Message`。
 - `Fatal`：弹不可关闭的 `Message`，禁止继续发命令。
 
-`on_connected` 清空 `AppUi` 与 `ShellState`（在途请求、`commands`、catalog/presets 等）；`on_disconnected` 关闭在途请求并显示断开状态，保留最后画面为只读。
+`on_connected` 清空 `AppUi` 与 `ShellState`（标签栏回到只有欢迎标签、`active = None`、在途请求、`commands`、catalog/presets、`dialog` 等）；`on_disconnected` 关闭在途请求并显示断开状态，保留当前标签为只读。
 
 ## `ccineud-ui-macros`
 
@@ -755,7 +810,7 @@ if let Some(index) = self.tabs.children.iter()
 - 一帧内只有 `ClientHost::begin_frame` 与 `end_frame` 之间允许绘制；所有绘制最终由 `RenderApi` 完成，控件 UI 经 `ccineud_ui::Painter`/`HostPainter` 适配。
 - 地图：视图的 `view_projection` 矩阵 + 深度测试；先画地形/模型/线路，再切 `screen_transform`（关闭深度）画标签和选中覆盖层。
 - 单线图：俯视的 `view_projection` 矩阵 + 深度测试（或关闭）；符号/线路/节点，再切 `screen_transform`（关闭深度）画标签。
-- 控件 UI：`screen_transform`、关闭深度；`HostPainter` 把 `ccineud_ui::Painter` 适配到 `RenderApi`，不做裁剪。在 view 之后绘制。UI 是静态类型树：每帧 `measure/layout`（或 layout dirty 时）→ `on_click`/`on_input` → `render`。`Region` 在 viewport 周围绝对定位，中央 3D/单线图先画。
+- 控件 UI：`screen_transform`、关闭深度；`HostPainter` 把 `ccineud_ui::Painter` 适配到 `RenderApi`，不做裁剪。在 view 之后绘制。UI 是静态类型树：每帧 `measure/layout`（或 layout dirty 时）→ `on_click`/`on_input` → `render`。标签栏、面板与欢迎页的 `Region` 绝对定位；活动标签是游戏标签时先画中央 3D/单线图。
 - 输入：宿主事件 → `ClientEvent::Input(ccineud-util 的 InputEvent)` → `client::input` 更新 `InputState` → view 与 shell/ui 共享事件流；UI 只从事件流读取边沿。协议与存档不参与 UI。
 - 批处理：按材质/图元类型合并相邻 `draw` 调用；顶点是四维齐次坐标，同一批次内 `set_transform` 不变；不产生每帧对象树之外的临时几何缓存；后续可按 doc 要求加静态层/动态层缓存，但框架不预先引入。
 - 后端只需要实现三角形/线段、四维齐次顶点和文本光栅化；坐标变换由 `Mat4` 与齐次除法完成；Canvas2D 与 WebGL2 共用该接口。
@@ -766,8 +821,8 @@ if let Some(index) = self.tabs.children.iter()
 - `DocumentUpdate` 引用未知/过期身份、重复文档、未知文档：`ApplyError`，视为副本分叉，停止应用并显示致命错误；不做静默重同步。
 - 过期 `Frame`/`Diagnostics`：忽略；不视为分叉。
 - 资源缺失：`Resources` 返回 `None`，view 回退到稳定键或跳过该图元；不 panic。
-- 空 workspace：起始页；无活动文档时不渲染 3D/单线图。
-- 关闭活动文档：选中相邻标签或进入起始页；对应 `ViewState` 清除。
+- 空 workspace：只剩欢迎标签，不渲染 3D/单线图；欢迎页的新建/打开入口可用。
+- 关闭活动文档：按标签顺序选相邻游戏标签，没有则回到欢迎标签；对应 `ViewState` 清除；欢迎标签没有关闭控件。
 - 连接断开/重连：断开后只读；下一次 `Connected` 清空镜像并重新握手，避免旧文档与新快照重复。
 - 窗口尺寸为 0 或极小：跳过 view/UI 绘制，但仍处理协议消息。
 - 顶点/文本锚点经矩阵后 `w <= 0` 或坐标非有限：后端丢弃该顶点或图元；view 保证 `zoom > 0`，不构造退化矩阵。
@@ -779,7 +834,7 @@ if let Some(index) = self.tabs.children.iter()
 - `#[ui(on_click = Self::handler)]` 默认先调用 target 的 `on_click`；如果 target 的 handler 也做业务，用 `no_child` 避免重复处理。target 的 handler 应主要是视觉/焦点等自身状态。
 - `#[ui(on_click_background = Self::handler)]` 标在最外层拥有背景区域的 struct；内层内容结构体或普通字段不适合作为背景 fallback。若背景属于泛型 `Region<T>`，给它显式 handler 字段或由外层 struct 处理。
 - 如果容器的 `hit_test` 覆盖整个 Region，它会消费该区域的点击，外层 `on_click_background` 不会再执行；背景 handler 应放在该容器自身（或其内容 struct）上。需要向外层冒泡时，把 `on_click` 改成返回 `bool` 或让容器的 `hit_test` 只命中实际子控件。
-- viewport 指针事件不经过 `AppUi` 的 background handler；否则中央视图点击会被 UI 吃掉。shell 只把 viewport 之外的指针事件交给 `app.on_click`。
+- 中央视图矩形内的指针事件不经过 `AppUi` 的 background handler，直接交给活动文档的 `ViewState::input`；否则中央视图点击会被 UI 吃掉。shell 只把该矩形之外的指针事件交给 `app.on_click`；欢迎标签下没有该矩形，全部指针事件都给控件树。
 - 命中测试必须在 layout 之后；target 用自身 rect 判断命中，渲染越界不会扩大或转移命中区域。
 - `Box<dyn Widget<C>>`/`Vec<Box<dyn Widget<C>>>` 只要求被装箱的 widget 类型满足默认 `'static`，`C` 本身不受限；`C` 可以是应用状态、自建上下文或 `&mut AppState`，但不能借用拥有控件树的那个结构体自身（自引用借用），应用状态应放成与控件树并列的字段（shell 的 `ShellState`）。若 `C` 含生命周期，含 `C` 的 trait object 类型也会带上该生命周期，需要跨帧保存动态节点时改用拥有型 `C`。UI crate 不定义命令队列/剪贴板/时钟：请求由应用在 `C` 中收集（shell 收集在 `ShellState::commands`）。动态列表要精确到元素时用 `#[ui(on_click = ..., path = children[..])]`；没有 `path` 的 `Vec`/`Box` target 仍是整个序列，只有 handler 不需要区分元素时才这样用。
 - handler 改变影响布局的字段时，把 `layout_dirty` 置位；否则下一帧 rect 不会更新。焦点/文本光标状态保存在控件自身，modal 打开时只把事件交给 modal。

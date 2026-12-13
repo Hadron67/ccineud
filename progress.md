@@ -1408,3 +1408,38 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
   -p ccineud-ui -p ccineud-ui-macros --all-targets` 无 error；改动文件通过 `rustfmt --check`。
 - **遗留**：控件与布局的 `todo!()` 仍未实现，真实 UI 还不可运行；`widget_ui` 用本地 stub 控件验证
   宏分派；后续若要支持多层通配路径或 `on_input` 下标，需要重新设计路径返回值/参数形式。
+
+## 阶段 20：客户端 shell 的 tab host
+
+- **范围**：按新 UI 设计把 `modules/client/src/shell.rs` 从「固定面板 + 起始页/模态」改为 tab host：
+  欢迎标签常驻且不可关闭，每个打开的文档一个可关闭的游戏标签；同步框架文档、`features.md` 的
+  界面布局段与 `progress.md`。不改 `ccineud-ui`/`ccineud-ui-macros`，不新增依赖。
+- **控件树**：`AppUi` 收敛为 `tabs: Region<TabBar>` + `screen: ScreenState` + `modal: DialogState`；
+  `TabBar` 只有一个 `Row<Vec<TabEntry>>`，欢迎标签与游戏标签同构（`doc: Option<DocId>`、
+  `close: Option<Button>`），欢迎标签固定为首项且 `close = None`；`Toolbar`/`BuildPanel`/
+  `Inspector`/`LogPanel`/`StatusBar` 移入 `GameScreen`。`ScreenState` 在
+  `Welcome(Region<WelcomePage>)` 与 `Game(GameScreen)` 之间切换；欢迎页放「新建」「打开」两个入口，
+  工具栏只剩本文档的「保存」。
+- **标签生命周期**：`ShellState::active: Option<DocId>` 表示活动标签，`None` 为欢迎标签；标签栏每帧
+  与 `workspace.docs` 同序同步（欢迎标签恒在首位、游戏标签增删/改标题与脏标记），活动文档消失时按
+  标签顺序选下一个游戏标签、再上一个、最后回到欢迎标签。关闭按钮只排队
+  `WorkspaceCommand::CloseDocument` 并记 `PendingKind::Close`，等权威 `CloseDocument` 应用到镜像后
+  才移除标签；新建成功的 `CommandResult::Applied.doc` 用于选中新文档并关闭对话框。
+- **对话框通道**：handler 只能拿到 `&mut self` 与 `&mut ShellState`，看不到 `AppUi`；新增
+  `ShellState::dialog: Option<DialogRequest>` 单槽队列（`NewDocument`/`Open`/`SaveAs`/`Close`），
+  由 `frame` 在下一帧开头切换 `AppUi::modal`，因此打开对话框有一帧延迟，与 `layout_dirty` 的下一帧
+  布局一致。欢迎页入口与未来的对话框确认/取消都不直接改控件树。
+- **渲染与输入**：只有活动标签是游戏标签时，才在标签栏与面板之间的中央视图矩形里画该文档的
+  3D/单线图；欢迎标签下欢迎页 Region 占满内容区。有 modal 时事件只给 `app.modal`；否则中央视图
+  矩形内的指针事件给活动文档 `ViewState::input`，其余给控件树；键盘/文本给 `app.on_input`。游戏标签
+  之间切换复用同一个 `GameScreen`，每文档相机/选择/工具仍在 `ShellState::views`。
+- **明确不做**：不改 ui crate，不扩 `Button` 选中态（激活标签只由 `ShellState.active` 表示）；不做
+  标签拖拽排序、最近文件列表、未保存关闭确认、溢出滚动；`features.md` 的拖拽排序标记为后续。
+- **验证**：`cargo check -p ccineud-client` 通过；`cargo test --workspace` 423 passed、0 failed、
+  4 ignored；`cargo test -p ccineud-client --test widget_ui` 9 passed；
+  `cargo clippy -p ccineud-client -p ccineud-ui -p ccineud-ui-macros --all-targets` 无 error；
+  `rustfmt --check modules/client/src/shell.rs` 通过；client/ui/ui-macros 无
+  `unsafe`/`Rc`/`Arc`/`Cell`/`RefCell`；`cargo tree` 依赖方向不变。
+- **遗留**：控件与布局仍是 `todo!()`，真实 UI 还不可运行；标签顺序完全跟随 `workspace.docs`，本地
+  重排与拖拽未实现；`DialogRequest` 的单槽语义与一帧延迟在实现对话框时需遵守；`Button` 无选中态，
+  标签高亮留给后续控件扩展。
