@@ -1,13 +1,12 @@
 //! Layout containers.
 //!
-//! `Row` and `Columns` arrange a sequence along one axis; `Region` is the
-//! absolute-positioned cell the shell uses for its panels; `Dialog` adds a
-//! title and chrome to one child; `Stack` gives every child the same window
-//! rectangle.
+//! `Row` and `Columns` own a vector of children and arrange it along one axis;
+//! `Region` is the absolute-positioned cell the shell uses for its panels;
+//! `Dialog` adds a title and chrome to one child; `Stack` gives every child the
+//! same window rectangle.
 //!
-//! A sequence is itself a widget, so a container only sets the arrangement its
-//! children receive in the measure and layout passes and forwards every other
-//! capability unchanged.
+//! A container owns its arrangement and gap and iterates its children directly,
+//! so the measure and layout contexts do not carry layout parameters.
 
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -20,7 +19,7 @@ use crate::widget::{Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Rend
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row<T> {
     /// Children in drawing order.
-    pub children: T,
+    pub children: Vec<T>,
     /// Space between adjacent children in logical pixels.
     pub gap: f32,
 }
@@ -29,7 +28,7 @@ pub struct Row<T> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Columns<T> {
     /// Children in drawing order.
-    pub children: T,
+    pub children: Vec<T>,
     /// Space between adjacent children in logical pixels.
     pub gap: f32,
 }
@@ -64,7 +63,7 @@ pub struct Region<T> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stack<T> {
     /// Children in drawing order.
-    pub children: T,
+    pub children: Vec<T>,
 }
 
 macro_rules! sequence_container {
@@ -75,7 +74,7 @@ macro_rules! sequence_container {
             }
         }
 
-        impl<T: Layout> Layout for $ty<T> {
+        impl<T: Measure + Layout> Layout for $ty<T> {
             fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
                 todo!()
             }
@@ -115,7 +114,7 @@ macro_rules! sequence_container {
             }
         }
 
-        impl<C, T: IndexedEvents<C>> IndexedEvents<C> for $ty<T> {
+        impl<C, T: HitTest + Click<C>> IndexedEvents<C> for $ty<T> {
             fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
                 todo!()
             }
@@ -288,12 +287,36 @@ impl<C, T: Input<C>> Input<C> for Stack<T> {
     }
 }
 
-impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Stack<T> {
+impl<C, T: HitTest + Click<C>> IndexedEvents<C> for Stack<T> {
     fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
         todo!()
     }
 
     fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
         todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Columns, Row, Stack};
+    use crate::controls::Label;
+    use crate::seq::IndexedEvents;
+    use crate::widget::Widget;
+
+    fn assert_widget<C, T: Widget<C>>() {}
+
+    fn assert_indexed<C, T: IndexedEvents<C>>() {}
+
+    #[test]
+    fn collections_and_containers_are_widgets() {
+        assert_widget::<(), Vec<Label>>();
+        assert_widget::<(), (Label, Label)>();
+        assert_widget::<(), Row<Label>>();
+        assert_widget::<(), Columns<Label>>();
+        assert_widget::<(), Stack<Label>>();
+        assert_indexed::<(), Row<Label>>();
+        assert_indexed::<(), Columns<Label>>();
+        assert_indexed::<(), Stack<Label>>();
     }
 }

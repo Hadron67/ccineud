@@ -17,7 +17,9 @@ use ccineud_common::proto::{ContentPackInfo, PresetInfo, RequestId};
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::RegistryId;
 use ccineud_common::world::DocId;
-use ccineud_ui::{Button, ClickEvent, Dialog, Label, Region, Row, Select, TextInput, Theme};
+use ccineud_ui::{
+    Button, ClickEvent, Columns, Dialog, Label, Region, Row, Select, TextInput, Theme,
+};
 use ccineud_ui_macros::Widget;
 
 use crate::document::ClientWorkspace;
@@ -192,7 +194,7 @@ enum ScreenState {
 #[ui(ctx = ShellState, layout = row)]
 struct TabBar {
     #[ui(widget)]
-    tabs: Row<Vec<TabEntry>>,
+    tabs: Row<TabEntry>,
 }
 
 /// One tab: a title and, for a game tab, a close button.
@@ -314,7 +316,7 @@ struct BuildPanel {
     /// captions in sync with the active document.
     #[ui(widget)]
     #[ui(on_click = Self::on_palette, path = [..])]
-    palette: Vec<Button>,
+    palette: Columns<Button>,
 }
 
 impl BuildPanel {
@@ -347,7 +349,7 @@ struct Inspector {
 #[ui(ctx = ShellState, layout = column)]
 struct LogPanel {
     #[ui(widget)]
-    rows: Vec<Label>,
+    rows: Columns<Label>,
 }
 
 /// Bottom status line.

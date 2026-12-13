@@ -1,11 +1,11 @@
 //! Transparent implementations of `Box`, `Option`, `Vec` and tuples.
 //!
 //! A tuple or `Vec` is a widget like any other node: it measures, lays out,
-//! renders, hit tests and dispatches events. Its elements are arranged the way
-//! the parent's [`MeasureCtx`] and [`LayoutCtx`] ask for, so `Row`, `Columns`
-//! and `Stack` are thin wrappers that only set that arrangement. `IndexedEvents`
-//! is the element-accurate click path of a `Vec`, the form a parent handler uses
-//! when it has to know which child was clicked.
+//! renders, hit tests and dispatches events. Its elements are always placed
+//! left to right with no gap; use `Row`, `Columns` or `Stack` when another
+//! arrangement is needed. `IndexedEvents` is the element-accurate click path of
+//! a `Vec`, the form a parent handler uses when it has to know which child was
+//! clicked.
 
 use ccineud_util::math::{Rect, Vec2};
 
@@ -181,6 +181,7 @@ impl<C, T: Input<C>> Input<C> for Option<T> {
     }
 }
 
+/// Tuples are fixed horizontal runs with no gap.
 macro_rules! tuple_widget {
     ($($name:ident),+) => {
         impl<$($name: Measure),+> Measure for ($($name,)+) {

@@ -192,12 +192,14 @@ struct WidgetSpec {
     background: Option<ExprPath>,
     /// Arrangement of the widget fields of the deriving type.
     ///
-    /// Consumed when the generated measure and layout bodies are filled in.
+    /// Consumed by the generated measure and layout bodies; it is not written
+    /// into `MeasureCtx`/`LayoutCtx`.
     #[allow(dead_code)]
     arrangement: Arrangement,
     /// Gap between adjacent widget fields of the deriving type.
     ///
-    /// Consumed when the generated measure and layout bodies are filled in.
+    /// Consumed by the generated measure and layout bodies; it is not written
+    /// into `MeasureCtx`/`LayoutCtx`.
     #[allow(dead_code)]
     gap: f32,
     shape: Shape,
@@ -727,7 +729,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[..])]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
         )
@@ -762,7 +764,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_item, path = child.children[..])]
-                panel: Region<Row<Vec<Button>>>,
+                panel: Region<Row<Button>>,
             }
             "#,
         )
@@ -779,7 +781,7 @@ mod tests {
                 #[ui(widget)]
                 #[ui(path = children[..])]
                 #[ui(on_click = Self::on_tab)]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
         )
@@ -795,7 +797,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[..], no_child)]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
         )
@@ -857,7 +859,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(path = children[..])]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
             "`path` requires `on_click`",
@@ -888,7 +890,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[0])]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
             "expected `..`",
@@ -904,7 +906,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[..].label)]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
             "last segment",
@@ -920,7 +922,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children)]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
             "expected `[..]`",
@@ -936,7 +938,7 @@ mod tests {
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children.[..])]
-                tabs: Row<Vec<Button>>,
+                tabs: Row<Button>,
             }
             "#,
             "expected a field name after `.`",

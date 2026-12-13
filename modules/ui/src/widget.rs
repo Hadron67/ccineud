@@ -6,10 +6,9 @@
 //! [`crate::input`].
 //!
 //! Layouting and rendering are separate passes: a widget never renders before
-//! its parent laid it out. The measure and layout passes carry the arrangement
-//! of the parent, so a tuple or `Vec` can lay its elements out the way its
-//! parent asked for; [`Layout`] is the only mutable pass of a frame, so widget
-//! animations advance there.
+//! its parent laid it out. A container owns its layout parameters; the measure
+//! and layout contexts only carry host data. [`Layout`] is the only mutable
+//! pass of a frame, so widget animations advance there.
 
 use ccineud_util::math::{Rect, Vec2};
 
@@ -25,21 +24,6 @@ pub enum Axis {
     Column,
 }
 
-/// How the parent arranges a run of widgets in one measure or layout pass.
-///
-/// The arrangement belongs to the pass, not to the widget: a tuple or `Vec`
-/// arranges its elements the way its parent asked for, and `Row`, `Columns` and
-/// `Stack` only set it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Arrangement {
-    /// Children are placed left to right.
-    Row,
-    /// Children are placed top to bottom.
-    Column,
-    /// Every child receives the same rectangle.
-    Stack,
-}
-
 /// Inputs of the measure pass.
 pub struct MeasureCtx<'a> {
     /// Host font metrics.
@@ -48,10 +32,6 @@ pub struct MeasureCtx<'a> {
     pub scale: f32,
     /// Font size of the control theme.
     pub font_size: f32,
-    /// Arrangement the parent asked for.
-    pub arrangement: Arrangement,
-    /// Space between adjacent children unless the arrangement is `Stack`.
-    pub gap: f32,
 }
 
 /// Inputs of the layout pass.
@@ -62,10 +42,6 @@ pub struct LayoutCtx<'a> {
     pub text: &'a dyn TextMetrics,
     /// Font size of the control theme.
     pub font_size: f32,
-    /// Arrangement the parent asked for.
-    pub arrangement: Arrangement,
-    /// Space between adjacent children unless the arrangement is `Stack`.
-    pub gap: f32,
     /// Clock in milliseconds, used by widget animations.
     pub now_millis: u64,
 }

@@ -27,8 +27,8 @@ pub use input::{Click, ClickEvent, Input};
 pub use paint::{Painter, Size, TextMetrics, Theme};
 pub use seq::IndexedEvents;
 pub use widget::{
-    Arrangement, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx,
-    Widget, WidgetBase,
+    Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx, Widget,
+    WidgetBase,
 };
 
 /// Types the derive macro has to name in generated code.
