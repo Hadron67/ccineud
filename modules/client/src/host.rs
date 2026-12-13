@@ -55,6 +55,8 @@ pub enum CursorIcon {
 }
 
 /// Platform interface the client is compiled against.
+///
+/// The host decides when a frame runs; the client never asks for another one.
 pub trait ClientHost: RenderApi + TextMetrics {
     /// Starts one display frame for `viewport`.
     fn begin_frame(&mut self, viewport: Viewport);
@@ -67,7 +69,4 @@ pub trait ClientHost: RenderApi + TextMetrics {
 
     /// Sets the cursor shape.
     fn set_cursor(&mut self, cursor: CursorIcon);
-
-    /// Asks the host for another frame.
-    fn request_redraw(&mut self);
 }

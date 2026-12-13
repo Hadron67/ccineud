@@ -9,6 +9,7 @@
 use ccineud_common::world::World;
 use ccineud_util::math::{Rect, Vec2};
 
+use crate::document::ClientDocumentPart;
 use crate::resources::Resources;
 use crate::view::{Hit, ViewState};
 
@@ -17,6 +18,7 @@ pub(crate) fn pick(
     _view: &ViewState,
     _viewport: Rect,
     _world: &World,
+    _document: &ClientDocumentPart,
     _resources: &Resources,
     _pos: Vec2<f32>,
 ) -> Option<Hit> {

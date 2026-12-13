@@ -33,6 +33,33 @@ pub struct Theme {
     pub font_size: f32,
 }
 
+impl Default for Theme {
+    /// Neutral dark control colours with a 14 px font.
+    fn default() -> Theme {
+        Theme {
+            text: Rgba {
+                r: 222,
+                g: 222,
+                b: 226,
+                a: 255,
+            },
+            panel: Rgba {
+                r: 30,
+                g: 32,
+                b: 36,
+                a: 235,
+            },
+            accent: Rgba {
+                r: 64,
+                g: 132,
+                b: 214,
+                a: 255,
+            },
+            font_size: 14.0,
+        }
+    }
+}
+
 /// Immediate-mode drawing primitives of the widget tree.
 ///
 /// The painter does not clip: a widget that draws outside its rectangle is

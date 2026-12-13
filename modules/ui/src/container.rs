@@ -1,15 +1,19 @@
 //! Layout containers.
 //!
-//! `Row` and `Columns` place a sequence along one axis; `Region` is the
+//! `Row` and `Columns` arrange a sequence along one axis; `Region` is the
 //! absolute-positioned cell the shell uses for its panels; `Dialog` adds a
 //! title and chrome to one child; `Stack` gives every child the same window
 //! rectangle.
+//!
+//! A sequence is itself a widget, so a container only sets the arrangement its
+//! children receive in the measure and layout passes and forwards every other
+//! capability unchanged.
 
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
 use crate::input::{Click, ClickEvent, Input, InputEvent};
 use crate::paint::Size;
-use crate::seq::{IndexedEvents, WidgetSequence, WidgetSequenceEvents};
+use crate::seq::IndexedEvents;
 use crate::widget::{Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx};
 
 /// Horizontal sequence.
@@ -19,8 +23,6 @@ pub struct Row<T> {
     pub children: T,
     /// Space between adjacent children in logical pixels.
     pub gap: f32,
-    /// Position and size assigned by the parent.
-    pub rect: Rect,
 }
 
 /// Vertical sequence.
@@ -30,8 +32,6 @@ pub struct Columns<T> {
     pub children: T,
     /// Space between adjacent children in logical pixels.
     pub gap: f32,
-    /// Position and size assigned by the parent.
-    pub rect: Rect,
 }
 
 /// Titled dialog around one child.
@@ -41,14 +41,15 @@ pub struct Dialog<T> {
     pub title: String,
     /// Dialog content.
     pub child: T,
-    /// Position and size assigned by the parent.
+    /// Position and size assigned by the shell.
     pub rect: Rect,
 }
 
 /// Absolutely positioned panel with an optional background.
 ///
-/// The shell updates `rect` every frame; the region hit-tests and renders with
-/// its own rectangle.
+/// The shell owns `rect` and updates it every frame; `Layout` ignores the
+/// rectangle passed by the parent and lays the child out inside `self.rect`.
+/// The region hit-tests and renders with its own rectangle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Region<T> {
     /// Position and size assigned by the shell.
@@ -68,31 +69,31 @@ pub struct Stack<T> {
 
 macro_rules! sequence_container {
     ($ty:ident) => {
-        impl<T: WidgetSequence> Measure for $ty<T> {
+        impl<T: Measure> Measure for $ty<T> {
             fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
                 todo!()
             }
         }
 
-        impl<T: WidgetSequence> Layout for $ty<T> {
+        impl<T: Layout> Layout for $ty<T> {
             fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
                 todo!()
             }
         }
 
-        impl<T: WidgetSequence> Render for $ty<T> {
+        impl<T: Render> Render for $ty<T> {
             fn render(&self, _cx: &mut RenderCtx<'_>) {
                 todo!()
             }
         }
 
-        impl<T: WidgetSequence> HitTest for $ty<T> {
+        impl<T: HitTest> HitTest for $ty<T> {
             fn hit_test(&self, _pos: Vec2<f32>) -> bool {
                 todo!()
             }
         }
 
-        impl<T: WidgetSequence> Focus for $ty<T> {
+        impl<T: Focus> Focus for $ty<T> {
             fn clear_focus(&mut self) {
                 todo!()
             }
@@ -102,13 +103,13 @@ macro_rules! sequence_container {
             }
         }
 
-        impl<C, T: WidgetSequenceEvents<C>> Click<C> for $ty<T> {
+        impl<C, T: Click<C>> Click<C> for $ty<T> {
             fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
                 todo!()
             }
         }
 
-        impl<C, T: WidgetSequenceEvents<C>> Input<C> for $ty<T> {
+        impl<C, T: Input<C>> Input<C> for $ty<T> {
             fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
                 todo!()
             }
@@ -241,31 +242,31 @@ impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Region<T> {
     }
 }
 
-impl<T: WidgetSequence> Measure for Stack<T> {
+impl<T: Measure> Measure for Stack<T> {
     fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
         todo!()
     }
 }
 
-impl<T: WidgetSequence> Layout for Stack<T> {
+impl<T: Layout> Layout for Stack<T> {
     fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
         todo!()
     }
 }
 
-impl<T: WidgetSequence> Render for Stack<T> {
+impl<T: Render> Render for Stack<T> {
     fn render(&self, _cx: &mut RenderCtx<'_>) {
         todo!()
     }
 }
 
-impl<T: WidgetSequence> HitTest for Stack<T> {
+impl<T: HitTest> HitTest for Stack<T> {
     fn hit_test(&self, _pos: Vec2<f32>) -> bool {
         todo!()
     }
 }
 
-impl<T: WidgetSequence> Focus for Stack<T> {
+impl<T: Focus> Focus for Stack<T> {
     fn clear_focus(&mut self) {
         todo!()
     }
@@ -275,13 +276,13 @@ impl<T: WidgetSequence> Focus for Stack<T> {
     }
 }
 
-impl<C, T: WidgetSequenceEvents<C>> Click<C> for Stack<T> {
+impl<C, T: Click<C>> Click<C> for Stack<T> {
     fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
         todo!()
     }
 }
 
-impl<C, T: WidgetSequenceEvents<C>> Input<C> for Stack<T> {
+impl<C, T: Input<C>> Input<C> for Stack<T> {
     fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
         todo!()
     }

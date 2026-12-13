@@ -1483,3 +1483,34 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
 - **遗留**：`IndexedEvents for Vec<T>` 等新 trait 的函数体仍是 `todo!()`；`path` 前缀只做形状校验，索引
   由字段的 `IndexedEvents` 转发决定（自定义容器有多个子集合时无法按前缀区分）；`ShellState::palette`
   的刷新与 `ViewState::draft` 的具体状态机留给实现阶段。
+
+## 阶段 22：框架阻塞项与两项设计变更
+
+- **范围**：按用户决定完成两项设计变更（删除 `WidgetSequence`、被动帧驱动），并修掉审查发现的 7 个契约级
+  阻塞项。改动 `modules/ui`、`modules/ui-macros`、`modules/client` 与 `doc/ccineud-client-framework.md`；
+  函数体仍全部是 `todo!()`，未改 `modules/common`/`modules/util`/`modules/core`/`modules/main`。
+- **决定 1：序列不再是独立抽象**。tuple/`Vec`/`Option`/`Box` 本身就是控件，删除 `WidgetSequence` 与
+  `WidgetSequenceEvents`；`Row<T>`/`Columns<T>`/`Stack<T>` 直接实现 Measure/Layout/Render/HitTest/
+  Focus/Click/Input，并在 measure/layout 里把「排布方式 + gap」写进上下文后委托给 `T`。新增
+  `Arrangement { Row, Column, Stack }`；`MeasureCtx`/`LayoutCtx` 增加 `font_size`/`arrangement`/`gap`，
+  `LayoutCtx` 另加 `now_millis`；tuple/`Vec` 的 `Layout` 上界补 `Measure`；`Row`/`Columns` 去掉不再使用
+  的 `rect` 字段。宏的 `WidgetSpec` 保存 `layout`/`gap` 并校验取值（`row`/`column`/`stack`）。
+- **决定 2：客户端被动运行**。删除 `ClientHost::request_redraw` 与 `main_loop` 第 8 步；宿主决定何时调用
+  `main_loop`。动画状态属于控件自身，在每帧的 `Layout` 里用 `LayoutCtx::now_millis` 推进（`Layout` 是
+  每帧唯一的 `&mut` 遍历），`Shell::frame` 因此每帧都 measure/layout；删除 `ShellState::layout_dirty`。
+- **阻塞项修复**：`Theme` 增加 `Default`，`Shell` 持有 `theme: Theme` 并用于三趟上下文（此前
+  `RenderCtx.theme` 没有来源）；`ViewState::input` 与 `hit::pick` 增加 `&ClientDocumentPart`，单线图
+  命中/端子锚点与绘制使用同一 `Frame`/身份表；`Select` 打开时弹层在 measure/layout 里占布局空间，不再
+  被后续兄弟遮挡或抢点击；`ShellState::commands` 改为两段式 drain（`on_server_message` 排队的请求先发，
+  再发事件 pass 新增的），`PendingKind` 补 `Frame`/`Simulation`；新增 `ShellState::pending_active`，新建
+  文档等镜像引入后再激活；`AppUi.modal` 改为 `Region<DialogState>`，四个 variant 包 `Dialog<表单>`，
+  `MessageDialog` 去掉自带 `title`；键盘/文本事件按 modal 与控件焦点分流，避免对话框里打空格触发视图
+  快捷键；`Region::layout` 明确忽略父级矩形、只用自己的 rect。
+- **验证**：`cargo check -p ccineud-ui -p ccineud-ui-macros -p ccineud-client --all-targets` 通过；
+  `cargo test --workspace` 全绿（`ccineud-ui-macros` 16 passed、`widget_ui` 11 passed）；
+  `cargo clippy -p ccineud-client -p ccineud-ui -p ccineud-ui-macros --all-targets` 无 error；
+  `rg "WidgetSequence|request_redraw|layout_dirty" modules doc/ccineud-client-framework.md` 为空；
+  三个 crate 仍无 `unsafe`/`Rc`/`Arc`/`Cell`/`RefCell`，依赖方向不变。
+- **遗留**：所有函数体仍是 `todo!()`；宏生成的 Measure/Layout 仍是空体（arrangement/gap 已保存，待实现
+  阶段使用）；`Select` 采用「占布局空间」而不是浮层/z-order；`path` 前缀仍只做形状校验；`Mat4` 仍无逆
+  矩阵，`unproject_ground` 需按 camera+basis 直接反解。

@@ -60,6 +60,9 @@ pub struct Checkbox {
 }
 
 /// Drop-down selection.
+///
+/// While `open`, the option list takes layout space below `rect`, so it never
+/// overlaps the siblings that follow it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Select {
     /// Position and size assigned by the parent.
@@ -70,8 +73,8 @@ pub struct Select {
     pub selected: usize,
     /// Whether the option list is expanded below `rect`.
     pub open: bool,
-    /// Option list rectangle, computed by `layout`; only meaningful while
-    /// `open`.
+    /// Option list rectangle, computed by `layout` inside the space the open
+    /// list occupies; only meaningful while `open`.
     pub popup: Rect,
 }
 

@@ -4,8 +4,9 @@
 //! resource pack, the views and the widget shell. [`Client::main_loop`] is a
 //! display frame, not a simulation tick: it decodes protocol messages, applies
 //! them to the mirror, then routes input through the shell, draws the view and
-//! the controls and flushes the session outbox. The display rate is the host's
-//! decision; clock events only drive animations.
+//! the controls and flushes the session outbox. The host decides when a frame
+//! runs and the client never requests another one; clock events only update the
+//! time the next layout pass advances widget animations with.
 //!
 //! The crate never reads the clock, the file system or a socket and creates no
 //! thread. Everything platform-specific is behind [`host::ClientHost`].
@@ -67,10 +68,11 @@ impl Client {
     /// 4. `begin_frame`;
     /// 5. let the shell run input, view and UI for the frame;
     /// 6. `end_frame`;
-    /// 7. send the session outbox, if any;
-    /// 8. ask for another frame while an animation or a request is pending.
+    /// 7. send the session outbox, if any.
     ///
-    /// The frame is not a simulation tick: the display rate is the host's.
+    /// The frame is not a simulation tick: the host decides when to call it, and
+    /// the measure and layout passes inside the shell run on every call so that
+    /// widget animations advance. The client never asks for another frame.
     pub fn main_loop<H: ClientHost>(&mut self, host: &mut H, events: Vec<ClientEvent>) {
         todo!()
     }

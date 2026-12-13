@@ -190,7 +190,25 @@ fn with_self_bound(
 struct WidgetSpec {
     ctx: Type,
     background: Option<ExprPath>,
+    /// Arrangement of the widget fields of the deriving type.
+    ///
+    /// Consumed when the generated measure and layout bodies are filled in.
+    #[allow(dead_code)]
+    arrangement: Arrangement,
+    /// Gap between adjacent widget fields of the deriving type.
+    ///
+    /// Consumed when the generated measure and layout bodies are filled in.
+    #[allow(dead_code)]
+    gap: f32,
     shape: Shape,
+}
+
+/// Arrangement of the widget fields of one deriving type.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Arrangement {
+    Row,
+    Column,
+    Stack,
 }
 
 enum Shape {
@@ -236,14 +254,26 @@ enum FieldOwner {
 fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     let mut ctx = None;
     let mut background = None;
+    let mut arrangement = Arrangement::Column;
+    let mut gap = 0.0f32;
     for attribute in input.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
         attribute.parse_nested_meta(|meta| {
             if meta.path.is_ident("ctx") {
                 ctx = Some(meta.value()?.parse::<Type>()?);
             } else if meta.path.is_ident("layout") {
-                let _: Ident = meta.value()?.parse()?;
+                let value: Ident = meta.value()?.parse()?;
+                arrangement = match value.to_string().as_str() {
+                    "row" => Arrangement::Row,
+                    "column" => Arrangement::Column,
+                    "stack" => Arrangement::Stack,
+                    _ => {
+                        return Err(
+                            meta.error("unknown `ui` layout; expected `row`, `column` or `stack`")
+                        )
+                    }
+                };
             } else if meta.path.is_ident("gap") {
-                let _: LitFloat = meta.value()?.parse()?;
+                gap = meta.value()?.parse::<LitFloat>()?.base10_parse()?;
             } else if meta.path.is_ident("on_click_background") {
                 background = Some(meta.value()?.parse::<ExprPath>()?);
             } else {
@@ -264,6 +294,8 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     Ok(WidgetSpec {
         ctx,
         background,
+        arrangement,
+        gap,
         shape,
     })
 }
@@ -784,6 +816,36 @@ mod tests {
             "#,
         )
         .expect("legacy form must expand");
+    }
+
+    #[test]
+    fn accepts_a_layout_and_a_gap() {
+        expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, layout = stack, gap = 6.0)]
+            struct Panel {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+        )
+        .expect("layout and gap must expand");
+    }
+
+    #[test]
+    fn rejects_an_unknown_layout() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, layout = diagonal)]
+            struct Panel {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+            "unknown `ui` layout",
+        );
     }
 
     #[test]

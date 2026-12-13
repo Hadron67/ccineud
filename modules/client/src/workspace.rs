@@ -18,6 +18,9 @@ use crate::document::ClientWorkspace;
 #[derive(Debug)]
 pub enum ApplyError {
     /// The message is not a document message and must go to the shell.
+    ///
+    /// `Client::main_loop` classifies the message stream before calling
+    /// [`apply`], so this is the defensive branch for a direct caller.
     NotDocumentMessage,
     /// The document was introduced twice.
     DuplicateDocument(DocId),

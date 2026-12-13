@@ -216,12 +216,16 @@ impl ViewState {
 
     /// Updates hover, selection and draft state, returning the completed
     /// editing intents.
+    ///
+    /// `document` carries the last frame and the identity tables, so hit
+    /// testing picks the same symbol variant the render pass draws.
     pub fn input(
         &mut self,
         viewport: Rect,
         events: &[InputEvent],
         input: &InputState,
         world: &World,
+        document: &ClientDocumentPart,
         resources: &Resources,
     ) -> Vec<ViewAction> {
         todo!()

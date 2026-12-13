@@ -17,7 +17,7 @@ use ccineud_common::proto::{ContentPackInfo, PresetInfo, RequestId};
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::RegistryId;
 use ccineud_common::world::DocId;
-use ccineud_ui::{Button, ClickEvent, Label, Region, Row, Select, TextInput};
+use ccineud_ui::{Button, ClickEvent, Dialog, Label, Region, Row, Select, TextInput, Theme};
 use ccineud_ui_macros::Widget;
 
 use crate::document::ClientWorkspace;
@@ -33,14 +33,17 @@ pub struct Shell {
     app: AppUi,
     state: ShellState,
     input: InputState,
+    /// Control colours and font size used by the measure, layout and render
+    /// passes of every frame.
+    theme: Theme,
 }
 
 /// Application state passed to every widget handler.
 ///
-/// Handlers mutate this value directly; the frame loop drains `commands` after
-/// the event pass and sends them through the session.
+/// Handlers mutate this value directly; the frame loop drains `commands` before
+/// and after the event pass and sends them through the session.
 struct ShellState {
-    /// Requests queued by handlers during the event pass.
+    /// Requests queued by handlers or by `on_server_message`.
     commands: Vec<Request>,
     /// Requests already sent, by id.
     pending: Vec<(RequestId, PendingKind)>,
@@ -64,8 +67,8 @@ struct ShellState {
     now_millis: u64,
     /// Whether the connection is gone and the last frame is read-only.
     read_only: bool,
-    /// Set by a handler that changed layout-affecting fields.
-    layout_dirty: bool,
+    /// Document whose activation waits for the mirror to introduce it.
+    pending_active: Option<DocId>,
 }
 
 /// What a pending request expects back.
@@ -107,8 +110,11 @@ impl Shell {
         todo!()
     }
 
-    /// Drops every mirrored document, every game tab and every pending request,
-    /// and returns to the welcome tab.
+    /// Drops every tab, every per-document view and every pending request, and
+    /// returns to the welcome tab.
+    ///
+    /// The mirrored workspace belongs to [`crate::Client`] and is cleared there
+    /// before this call.
     pub fn on_connected(&mut self) {
         todo!()
     }
@@ -132,6 +138,14 @@ impl Shell {
     }
 
     /// Runs one display frame: input, view, controls and outgoing requests.
+    ///
+    /// The measure and layout passes run on every call; widget animations
+    /// advance there from the latest clock value, so the shell keeps no
+    /// animation state of its own.
+    ///
+    /// Queued requests are sent in two drains: the ones queued by
+    /// [`Shell::on_server_message`] go out before the event pass, the ones
+    /// queued by this frame's handlers after it.
     pub fn frame<H: ClientHost>(
         &mut self,
         host: &mut H,
@@ -157,7 +171,7 @@ struct AppUi {
     #[ui(widget)]
     screen: ScreenState,
     #[ui(widget)]
-    modal: DialogState,
+    modal: Region<DialogState>,
 }
 
 /// Content of the active tab.
@@ -347,20 +361,21 @@ struct StatusBar {
 /// The open dialog, or `None`.
 ///
 /// Opening and closing a dialog only switches the variant; the tree is never
-/// rebuilt.
+/// rebuilt. The dialog box itself is a `Dialog<T>`: the region rectangle is
+/// sized and centred by the shell, the dialog owns the title and the chrome.
 #[derive(Widget)]
 #[ui(ctx = ShellState)]
 enum DialogState {
     /// No dialog.
     None,
     /// New-document form.
-    New(NewDocumentForm),
+    New(Dialog<NewDocumentForm>),
     /// Open-file form.
-    Open(OpenForm),
+    Open(Dialog<OpenForm>),
     /// Save-as form.
-    SaveAs(SaveAsForm),
+    SaveAs(Dialog<SaveAsForm>),
     /// Fatal error, rejection or open/save failure.
-    Message(MessageDialog),
+    Message(Dialog<MessageDialog>),
 }
 
 /// New-document form.
@@ -459,8 +474,6 @@ impl SaveAsForm {
 #[derive(Widget)]
 #[ui(ctx = ShellState, layout = column)]
 struct MessageDialog {
-    #[ui(widget)]
-    title: Label,
     #[ui(widget)]
     body: Label,
     /// `None` on a fatal message, which cannot be dismissed.
