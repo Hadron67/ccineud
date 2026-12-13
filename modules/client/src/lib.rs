@@ -24,6 +24,7 @@ pub mod view;
 pub mod workspace;
 
 use ccineud_common::proto::buffer::PacketLimits;
+use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::registry::ResourcePack;
 
 use crate::document::ClientWorkspace;
@@ -45,26 +46,32 @@ pub struct Client {
 impl Client {
     /// Builds a client around the given resource pack.
     pub fn new(resources: ResourcePack) -> Client {
-        todo!()
+        Client {
+            session: Session::new(PacketLimits::default()),
+            workspace: ClientWorkspace::new(),
+            resources: Resources::new(resources),
+            shell: Shell::new(),
+            viewport: Viewport::default(),
+        }
     }
 
     /// Replaces the session packet limits.
     pub fn set_limits(&mut self, limits: PacketLimits) {
-        todo!()
+        self.session.set_limits(limits);
     }
 
     /// Replaces the whole resource pack.
     pub fn set_resource_pack(&mut self, pack: ResourcePack) {
-        todo!()
+        self.resources.replace(pack);
     }
 
     /// Runs one display frame in this fixed order:
     ///
-    /// 1. apply control events (resize, connect, disconnect, clock);
+    /// 1. apply control events (resize, connect, disconnect);
     /// 2. decode protocol messages with the session; a decode failure goes to
     ///    `Shell::on_failure`;
-    /// 3. route document messages to the workspace mirror and the rest to the
-    ///    shell; a mirror divergence goes to `Shell::on_failure` as well;
+    /// 3. stop at the first document message with `Shell::on_failure`, because
+    ///    the mirror is not implemented yet, and route the rest to the shell;
     /// 4. `begin_frame`;
     /// 5. let the shell run input, view and UI for the frame;
     /// 6. `end_frame`;
@@ -74,6 +81,56 @@ impl Client {
     /// the measure and layout passes inside the shell run on every call so that
     /// widget animations advance. The client never asks for another frame.
     pub fn main_loop<H: ClientHost>(&mut self, host: &mut H, events: Vec<ClientEvent>) {
-        todo!()
+        for event in &events {
+            match event {
+                ClientEvent::Resized(viewport) => self.viewport = *viewport,
+                ClientEvent::Connected => {
+                    self.workspace = ClientWorkspace::new();
+                    self.shell.on_connected();
+                }
+                ClientEvent::Disconnected => self.shell.on_disconnected(),
+                _ => {}
+            }
+        }
+
+        let messages = match self.session.on_events(&events) {
+            Ok(messages) => messages,
+            Err(_) => {
+                self.shell.on_failure("session error");
+                Vec::new()
+            }
+        };
+        for message in messages {
+            if matches!(
+                &message,
+                ServerToClient::NewDocument { .. }
+                    | ServerToClient::DocumentUpdate { .. }
+                    | ServerToClient::CloseDocument { .. }
+                    | ServerToClient::Frame { .. }
+                    | ServerToClient::Diagnostics { .. }
+            ) {
+                // The mirror is not implemented in this round; applying the
+                // message would reach `workspace::apply`, which is still a stub.
+                self.shell.on_failure("document mirror is not implemented");
+                break;
+            }
+            self.shell.on_server_message(message);
+        }
+
+        host.begin_frame(self.viewport);
+        let viewport = self.viewport;
+        self.shell.frame(
+            host,
+            viewport,
+            &events,
+            &self.workspace,
+            &self.resources,
+            &mut self.session,
+        );
+        host.end_frame();
+        let outbox = self.session.take_outbox();
+        if !outbox.is_empty() {
+            host.send(&outbox);
+        }
     }
 }

@@ -18,14 +18,16 @@ use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::RegistryId;
 use ccineud_common::world::DocId;
 use ccineud_ui::{
-    Button, ClickEvent, Columns, Dialog, Label, Region, Row, Select, TextInput, Theme,
+    Button, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx, Measure,
+    MeasureCtx, Region, Render, RenderCtx, Row, Select, TextInput, Theme,
 };
 use ccineud_ui_macros::Widget;
+use ccineud_util::math::{Rect, Rgba, Vec2};
 
 use crate::document::ClientWorkspace;
-use crate::gfx::Viewport;
+use crate::gfx::{HostPainter, Viewport};
 use crate::host::{ClientEvent, ClientHost};
-use crate::input::InputState;
+use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
 use crate::session::{Request, Session};
 use crate::view::ViewState;
@@ -109,7 +111,42 @@ enum DialogRequest {
 impl Shell {
     /// A shell with only the welcome tab.
     pub fn new() -> Shell {
-        todo!()
+        let theme = Theme::default();
+        Shell {
+            app: AppUi {
+                tabs: Region {
+                    rect: Rect::EMPTY,
+                    background: Some(theme.panel),
+                    child: TabBar {
+                        tabs: Row {
+                            children: vec![welcome_tab()],
+                            gap: 4.0,
+                        },
+                    },
+                },
+                screen: ScreenState::Welcome(welcome_region(&theme)),
+                modal: Region {
+                    rect: Rect::EMPTY,
+                    background: None,
+                    child: DialogState::None,
+                },
+            },
+            state: ShellState {
+                commands: Vec::new(),
+                pending: Vec::new(),
+                active: None,
+                views: Vec::new(),
+                palette: Vec::new(),
+                catalog: Vec::new(),
+                presets: Vec::new(),
+                dialog: None,
+                now_millis: 0,
+                read_only: true,
+                pending_active: None,
+            },
+            input: InputState::new(),
+            theme,
+        }
     }
 
     /// Drops every tab, every per-document view and every pending request, and
@@ -118,25 +155,39 @@ impl Shell {
     /// The mirrored workspace belongs to [`crate::Client`] and is cleared there
     /// before this call.
     pub fn on_connected(&mut self) {
-        todo!()
+        *self = Shell::new();
+        self.state.read_only = false;
     }
 
     /// Enters the read-only state and keeps the current tab visible.
     pub fn on_disconnected(&mut self) {
-        todo!()
+        self.state.read_only = true;
+        self.state.commands.clear();
+        self.state.pending.clear();
     }
 
-    /// Shows `message` as a fatal dialog and stops issuing requests.
+    /// Enters the read-only state and drops queued requests.
     ///
     /// This is the entry for session and mirror failures, which reach the
-    /// client as errors rather than as a server message.
-    pub fn on_failure(&mut self, message: &str) {
-        todo!()
+    /// client as errors rather than as a server message. The message dialog is
+    /// deferred to the server/form round, so `message` is not displayed yet.
+    pub fn on_failure(&mut self, _message: &str) {
+        self.state.read_only = true;
+        self.state.commands.clear();
+        self.state.pending.clear();
     }
 
     /// Handles one non-document server message.
     pub fn on_server_message(&mut self, message: ServerToClient) {
-        todo!()
+        match message {
+            ServerToClient::ContentCatalog { packs } => self.state.catalog = packs,
+            ServerToClient::PresetList { presets, .. } => self.state.presets = presets,
+            ServerToClient::Fatal { message, .. } => self.on_failure(&message),
+            // The remaining variants either carry no state the minimal shell
+            // keeps or are document messages, which `Client::main_loop`
+            // intercepts before this call.
+            _ => {}
+        }
     }
 
     /// Runs one display frame: input, view, controls and outgoing requests.
@@ -154,10 +205,183 @@ impl Shell {
         viewport: Viewport,
         events: &[ClientEvent],
         workspace: &ClientWorkspace,
-        resources: &Resources,
+        _resources: &Resources,
         session: &mut Session,
     ) {
-        todo!()
+        for event in events {
+            match event {
+                ClientEvent::Input(input) => self.input.update(input),
+                ClientEvent::Clock { now_millis } => self.state.now_millis = *now_millis,
+                _ => {}
+            }
+        }
+        if let Some(request) = self.state.dialog.take() {
+            if request == DialogRequest::Close {
+                self.app.modal.child = DialogState::None;
+            }
+        }
+
+        if workspace.docs.is_empty() {
+            self.state.active = None;
+            self.state.views.clear();
+            if !matches!(&self.app.screen, ScreenState::Welcome(_)) {
+                self.app.screen = ScreenState::Welcome(welcome_region(&self.theme));
+            }
+            let tabs = &mut self.app.tabs.child.tabs.children;
+            let has_welcome = matches!(tabs.first(), Some(tab) if tab.doc.is_none());
+            if !has_welcome {
+                tabs.insert(0, welcome_tab());
+            }
+        }
+
+        let window = Rect {
+            min: Vec2::new(0.0, 0.0),
+            max: Vec2::new(viewport.width, viewport.height),
+        };
+        let tab_bottom = (window.min.y + self.theme.font_size + 16.0).min(window.max.y);
+        self.app.tabs.rect = Rect {
+            min: window.min,
+            max: Vec2::new(window.max.x, tab_bottom),
+        };
+        let content = Rect {
+            min: Vec2::new(window.min.x, tab_bottom),
+            max: window.max,
+        };
+        let card_size = Vec2::new(
+            (content.max.x - content.min.x).clamp(0.0, 360.0),
+            (content.max.y - content.min.y).clamp(0.0, 200.0),
+        );
+        let card_min = content.center() - card_size * 0.5;
+        let card = Rect {
+            min: card_min,
+            max: card_min + card_size,
+        };
+        if let ScreenState::Welcome(region) = &mut self.app.screen {
+            region.rect = card;
+        }
+        self.app.modal.rect = Rect::EMPTY;
+
+        let scale = viewport.scale;
+        let font_size = self.theme.font_size;
+        {
+            let mut cx = MeasureCtx {
+                text: host,
+                scale,
+                font_size,
+            };
+            self.app.measure(&mut cx);
+        }
+        {
+            let mut cx = LayoutCtx {
+                scale,
+                text: host,
+                font_size,
+                now_millis: self.state.now_millis,
+            };
+            self.app.layout(window, &mut cx);
+        }
+
+        self.send_commands(session);
+        let modal_active = !matches!(&self.app.modal.child, DialogState::None);
+        for event in events {
+            if let ClientEvent::Input(input) = event {
+                if modal_active {
+                    Self::route(&mut self.app.modal, &mut self.state, input);
+                } else {
+                    Self::route(&mut self.app, &mut self.state, input);
+                }
+            }
+        }
+        self.send_commands(session);
+
+        if viewport.width > 0.0 && viewport.height > 0.0 {
+            host.clear(Rgba::rgb(18, 20, 24));
+            let mut painter = HostPainter::new(host, window);
+            let mut cx = RenderCtx {
+                painter: &mut painter,
+                theme: &self.theme,
+            };
+            self.app.render(&mut cx);
+        }
+    }
+
+    /// Sends every request the handlers queued since the last drain.
+    ///
+    /// The requests are moved out before they are issued so that a failure can
+    /// call [`Shell::on_failure`] without keeping a borrow of the queue.
+    fn send_commands(&mut self, session: &mut Session) {
+        let commands: Vec<Request> = self.state.commands.drain(..).collect();
+        for request in commands {
+            if session.issue(request).is_err() {
+                self.on_failure("not connected");
+            }
+        }
+    }
+
+    /// Forwards one input event, synthesizing a click on a primary press.
+    fn route<W: Input<ShellState> + Click<ShellState>>(
+        widget: &mut W,
+        state: &mut ShellState,
+        event: &InputEvent,
+    ) {
+        widget.on_input(state, event);
+        if let InputEvent::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        } = event
+        {
+            let click = ClickEvent {
+                position: *pos,
+                button: PointerButton::Primary,
+                modifiers: *modifiers,
+            };
+            widget.on_click(state, &click);
+        }
+    }
+}
+
+/// The permanent welcome tab.
+fn welcome_tab() -> TabEntry {
+    TabEntry {
+        title: Button {
+            rect: Rect::EMPTY,
+            label: "欢迎".into(),
+            enabled: true,
+            pressed: false,
+            padding: Vec2::new(12.0, 6.0),
+        },
+        close: None,
+        doc: None,
+    }
+}
+
+/// The centered welcome card; `frame` updates its rectangle every frame.
+fn welcome_region(theme: &Theme) -> Region<WelcomePage> {
+    Region {
+        rect: Rect::EMPTY,
+        background: Some(theme.panel),
+        child: WelcomePage {
+            title: Label {
+                rect: Rect::EMPTY,
+                text: "ccineud".into(),
+            },
+            new_document: Button {
+                rect: Rect::EMPTY,
+                label: "新建文档".into(),
+                enabled: true,
+                pressed: false,
+                padding: Vec2::new(12.0, 6.0),
+            },
+            open_document: Button {
+                rect: Rect::EMPTY,
+                label: "打开文档".into(),
+                enabled: true,
+                pressed: false,
+                padding: Vec2::new(12.0, 6.0),
+            },
+        },
     }
 }
 
@@ -214,8 +438,8 @@ struct TabEntry {
 
 impl TabEntry {
     /// Makes this tab active.
-    fn on_select(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+    fn on_select(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+        ctx.active = self.doc;
     }
 
     /// Asks main to close the document of this tab; the tab goes away when the
@@ -227,7 +451,7 @@ impl TabEntry {
 
 /// Start page of the welcome tab.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = column)]
+#[ui(ctx = ShellState, layout = column, gap = 12.0)]
 struct WelcomePage {
     #[ui(widget)]
     title: Label,
@@ -242,12 +466,14 @@ struct WelcomePage {
 impl WelcomePage {
     /// Queues the new-document dialog.
     fn on_new_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+        // The dialog and its request are deferred to the server/form round:
+        // without a connection the server catalog is empty and the form has
+        // nothing to offer or submit.
     }
 
     /// Queues the open-file dialog.
     fn on_open_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+        // The dialog and its request are deferred to the server/form round.
     }
 }
 

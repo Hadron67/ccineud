@@ -33,6 +33,8 @@ pub struct Button {
     pub enabled: bool,
     /// Whether the button is currently held down.
     pub pressed: bool,
+    /// Inner space between the caption and the button border, per axis.
+    pub padding: Vec2<f32>,
 }
 
 /// Single-line text field.
@@ -111,7 +113,136 @@ pub struct Slider {
     pub dragging: bool,
 }
 
-macro_rules! leaf_widget {
+/// Baseline of a single line of text vertically centred in `rect`.
+fn baseline_y(rect: Rect, font_size: f32) -> f32 {
+    rect.center().y + font_size * 0.35
+}
+
+impl Measure for Label {
+    /// Size of the text at the theme font size.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        cx.text.measure(&self.text, cx.font_size)
+    }
+}
+
+impl Layout for Label {
+    /// Stores the rectangle assigned by the parent.
+    fn layout(&mut self, rect: Rect, _cx: &mut LayoutCtx) {
+        self.rect = rect;
+    }
+}
+
+impl Render for Label {
+    /// Draws the text left-aligned on the rectangle's baseline.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        let pos = Vec2::new(self.rect.min.x, baseline_y(self.rect, cx.theme.font_size));
+        cx.painter
+            .text(pos, &self.text, cx.theme.font_size, cx.theme.text);
+    }
+}
+
+impl HitTest for Label {
+    /// Labels never receive pointer hits.
+    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
+        false
+    }
+}
+
+impl Focus for Label {
+    /// Labels never hold focus.
+    fn clear_focus(&mut self) {}
+
+    /// Labels never hold focus.
+    fn is_focused(&self) -> bool {
+        false
+    }
+}
+
+impl<C> Click<C> for Label {
+    /// Labels ignore clicks.
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {}
+}
+
+impl<C> Input<C> for Label {
+    /// Labels ignore input events.
+    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {}
+}
+
+impl Measure for Button {
+    /// Size of the caption plus the button's own padding on both axes.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        let text = cx.text.measure(&self.label, cx.font_size);
+        Size {
+            w: text.w + self.padding.x * 2.0,
+            h: text.h + self.padding.y * 2.0,
+        }
+    }
+}
+
+impl Layout for Button {
+    /// Stores the rectangle assigned by the parent.
+    fn layout(&mut self, rect: Rect, _cx: &mut LayoutCtx) {
+        self.rect = rect;
+    }
+}
+
+impl Render for Button {
+    /// Fills the button in the accent colour while pressed and centres the
+    /// caption on its baseline.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        let fill = if self.pressed && self.enabled {
+            cx.theme.accent
+        } else {
+            cx.theme.panel
+        };
+        cx.painter.rect(self.rect, fill);
+        let text = cx.painter.measure(&self.label, cx.theme.font_size);
+        let x = self.rect.center().x - text.w * 0.5;
+        let pos = Vec2::new(x, baseline_y(self.rect, cx.theme.font_size));
+        cx.painter
+            .text(pos, &self.label, cx.theme.font_size, cx.theme.text);
+    }
+}
+
+impl HitTest for Button {
+    /// Only an enabled button accepts pointer hits inside its rectangle.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.enabled && self.rect.contains(pos)
+    }
+}
+
+impl Focus for Button {
+    /// Buttons never hold focus.
+    fn clear_focus(&mut self) {}
+
+    /// Buttons never hold focus.
+    fn is_focused(&self) -> bool {
+        false
+    }
+}
+
+impl<C> Click<C> for Button {
+    /// Presses the button; a disabled button ignores the click.
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
+        if self.enabled {
+            self.pressed = true;
+        }
+    }
+}
+
+impl<C> Input<C> for Button {
+    /// Releases the pressed state on pointer release or pointer leave.
+    fn on_input(&mut self, _ctx: &mut C, event: &InputEvent) {
+        match event {
+            InputEvent::PointerButton { pressed: false, .. } | InputEvent::PointerLeft => {
+                self.pressed = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+macro_rules! stub_leaf_widget {
     ($($ty:ty),* $(,)?) => {
         $(
             impl Measure for $ty {
@@ -163,4 +294,4 @@ macro_rules! leaf_widget {
     };
 }
 
-leaf_widget!(Label, Button, TextInput, Checkbox, Select, RadioGroup, Slider);
+stub_leaf_widget!(TextInput, Checkbox, Select, RadioGroup, Slider);

@@ -24,219 +24,339 @@ pub trait IndexedEvents<C> {
 }
 
 impl<T: Measure> Measure for Vec<T> {
-    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-        todo!()
+    /// Widths sum up, heights take the maximum; elements have no gap.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        let mut width = 0.0f32;
+        let mut height = 0.0f32;
+        for child in self {
+            let size = child.measure(&mut *cx);
+            width += size.w;
+            height = height.max(size.h);
+        }
+        Size {
+            w: width,
+            h: height,
+        }
     }
 }
 
 impl<T: Measure + Layout> Layout for Vec<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-        todo!()
+    /// Places the measured elements left to right, stretched to the parent
+    /// height.
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+        let mut cursor = rect.min.x;
+        for child in self.iter_mut() {
+            let size = child.measure(&mut MeasureCtx {
+                text: cx.text,
+                scale: cx.scale,
+                font_size: cx.font_size,
+            });
+            let child_rect = Rect::from_corners(
+                Vec2::new(cursor, rect.min.y),
+                Vec2::new(cursor + size.w, rect.max.y),
+            );
+            child.layout(child_rect, &mut *cx);
+            cursor += size.w;
+        }
     }
 }
 
 impl<T: Render> Render for Vec<T> {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {
-        todo!()
+    /// Renders the elements in order.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        for child in self {
+            child.render(&mut *cx);
+        }
     }
 }
 
 impl<T: HitTest> HitTest for Vec<T> {
-    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-        todo!()
+    /// Any element hits.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.iter().any(|child| child.hit_test(pos))
     }
 }
 
 impl<T: Focus> Focus for Vec<T> {
+    /// Clears the focus of every element.
     fn clear_focus(&mut self) {
-        todo!()
+        for child in self {
+            child.clear_focus();
+        }
     }
 
+    /// Whether any element holds focus.
     fn is_focused(&self) -> bool {
-        todo!()
+        self.iter().any(|child| child.is_focused())
     }
 }
 
 impl<C, T: Click<C>> Click<C> for Vec<T> {
-    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click to every element in order.
+    fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
+        for child in self {
+            child.on_click(&mut *ctx, event);
+        }
     }
 }
 
 impl<C, T: Input<C>> Input<C> for Vec<T> {
-    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
-        todo!()
+    /// Forwards the event to every element in order.
+    fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
+        for child in self {
+            child.on_input(&mut *ctx, event);
+        }
     }
 }
 
 impl<C, T: HitTest + Click<C>> IndexedEvents<C> for Vec<T> {
-    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
-        todo!()
+    /// The last hitting element is on top.
+    fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+        self.iter().rposition(|child| child.hit_test(pos))
     }
 
-    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click to the element at `index`; an out-of-range index is
+    /// a silent no-op.
+    fn on_click_at(&mut self, index: usize, ctx: &mut C, event: &ClickEvent) {
+        if let Some(child) = self.get_mut(index) {
+            child.on_click(ctx, event);
+        }
     }
 }
 
 impl<T: Measure + ?Sized> Measure for Box<T> {
-    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        (**self).measure(cx)
     }
 }
 
 impl<T: Layout + ?Sized> Layout for Box<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+        (**self).layout(rect, cx)
     }
 }
 
 impl<T: Render + ?Sized> Render for Box<T> {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        (**self).render(cx)
     }
 }
 
 impl<T: HitTest + ?Sized> HitTest for Box<T> {
-    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        (**self).hit_test(pos)
     }
 }
 
 impl<T: Focus + ?Sized> Focus for Box<T> {
+    /// Forwards to the boxed widget.
     fn clear_focus(&mut self) {
-        todo!()
+        (**self).clear_focus()
     }
 
+    /// Forwards to the boxed widget.
     fn is_focused(&self) -> bool {
-        todo!()
+        (**self).is_focused()
     }
 }
 
 impl<C, T: Click<C> + ?Sized> Click<C> for Box<T> {
-    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
+        (**self).on_click(ctx, event)
     }
 }
 
 impl<C, T: Input<C> + ?Sized> Input<C> for Box<T> {
-    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
+        (**self).on_input(ctx, event)
     }
 }
 
 impl<C, T: IndexedEvents<C> + ?Sized> IndexedEvents<C> for Box<T> {
-    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+        (**self).hit_index(pos)
     }
 
-    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards to the boxed widget.
+    fn on_click_at(&mut self, index: usize, ctx: &mut C, event: &ClickEvent) {
+        (**self).on_click_at(index, ctx, event)
     }
 }
 
 impl<T: Measure> Measure for Option<T> {
-    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-        todo!()
+    /// `None` takes no space; `Some` forwards.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        match self {
+            Some(inner) => inner.measure(cx),
+            None => Size::default(),
+        }
     }
 }
 
 impl<T: Layout> Layout for Option<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-        todo!()
+    /// `None` ignores the rectangle; `Some` forwards.
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+        if let Some(inner) = self {
+            inner.layout(rect, cx);
+        }
     }
 }
 
 impl<T: Render> Render for Option<T> {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {
-        todo!()
+    /// Renders the child if present.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        if let Some(inner) = self {
+            inner.render(cx);
+        }
     }
 }
 
 impl<T: HitTest> HitTest for Option<T> {
-    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-        todo!()
+    /// `None` never hits; `Some` forwards.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        match self {
+            Some(inner) => inner.hit_test(pos),
+            None => false,
+        }
     }
 }
 
 impl<T: Focus> Focus for Option<T> {
+    /// Clears the focus of the child if present.
     fn clear_focus(&mut self) {
-        todo!()
+        if let Some(inner) = self {
+            inner.clear_focus();
+        }
     }
 
+    /// `None` never holds focus; `Some` forwards.
     fn is_focused(&self) -> bool {
-        todo!()
+        match self {
+            Some(inner) => inner.is_focused(),
+            None => false,
+        }
     }
 }
 
 impl<C, T: Click<C>> Click<C> for Option<T> {
-    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click if the child is present.
+    fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
+        if let Some(inner) = self {
+            inner.on_click(ctx, event);
+        }
     }
 }
 
 impl<C, T: Input<C>> Input<C> for Option<T> {
-    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
-        todo!()
+    /// Forwards the event if the child is present.
+    fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
+        if let Some(inner) = self {
+            inner.on_input(ctx, event);
+        }
     }
 }
 
 /// Tuples are fixed horizontal runs with no gap.
 macro_rules! tuple_widget {
-    ($($name:ident),+) => {
+    ($($name:ident => $binding:ident),+) => {
         impl<$($name: Measure),+> Measure for ($($name,)+) {
-            fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-                todo!()
+            /// Widths sum up, heights take the maximum; elements have no gap.
+            fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+                let ($($binding,)+) = self;
+                let mut width = 0.0f32;
+                let mut height = 0.0f32;
+                $(
+                    let size = $binding.measure(&mut *cx);
+                    width += size.w;
+                    height = height.max(size.h);
+                )+
+                Size { w: width, h: height }
             }
         }
 
         impl<$($name: Measure + Layout),+> Layout for ($($name,)+) {
-            fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-                todo!()
+            /// Places the measured elements left to right, stretched to the
+            /// parent height.
+            fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+                let ($($binding,)+) = self;
+                let mut cursor = rect.min.x;
+                $(
+                    let size = $binding.measure(&mut MeasureCtx {
+                        text: cx.text,
+                        scale: cx.scale,
+                        font_size: cx.font_size,
+                    });
+                    let child_rect = Rect::from_corners(
+                        Vec2::new(cursor, rect.min.y),
+                        Vec2::new(cursor + size.w, rect.max.y),
+                    );
+                    $binding.layout(child_rect, &mut *cx);
+                    cursor += size.w;
+                )+
+                let _ = cursor;
             }
         }
 
         impl<$($name: Render),+> Render for ($($name,)+) {
-            fn render(&self, _cx: &mut RenderCtx<'_>) {
-                todo!()
+            /// Renders the elements in order.
+            fn render(&self, cx: &mut RenderCtx<'_>) {
+                let ($($binding,)+) = self;
+                $($binding.render(&mut *cx);)+
             }
         }
 
         impl<$($name: HitTest),+> HitTest for ($($name,)+) {
-            fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-                todo!()
+            /// Any element hits.
+            fn hit_test(&self, pos: Vec2<f32>) -> bool {
+                let ($($binding,)+) = self;
+                false $(|| $binding.hit_test(pos))+
             }
         }
 
         impl<$($name: Focus),+> Focus for ($($name,)+) {
+            /// Clears the focus of every element.
             fn clear_focus(&mut self) {
-                todo!()
+                let ($($binding,)+) = self;
+                $($binding.clear_focus();)+
             }
 
+            /// Whether any element holds focus.
             fn is_focused(&self) -> bool {
-                todo!()
+                let ($($binding,)+) = self;
+                false $(|| $binding.is_focused())+
             }
         }
 
         impl<Ctx, $($name: Click<Ctx>),+> Click<Ctx> for ($($name,)+) {
-            fn on_click(&mut self, _ctx: &mut Ctx, _event: &ClickEvent) {
-                todo!()
+            /// Forwards the click to every element in order.
+            fn on_click(&mut self, ctx: &mut Ctx, event: &ClickEvent) {
+                let ($($binding,)+) = self;
+                $($binding.on_click(&mut *ctx, event);)+
             }
         }
 
         impl<Ctx, $($name: Input<Ctx>),+> Input<Ctx> for ($($name,)+) {
-            fn on_input(&mut self, _ctx: &mut Ctx, _event: &InputEvent) {
-                todo!()
+            /// Forwards the event to every element in order.
+            fn on_input(&mut self, ctx: &mut Ctx, event: &InputEvent) {
+                let ($($binding,)+) = self;
+                $($binding.on_input(&mut *ctx, event);)+
             }
         }
     };
 }
 
-tuple_widget!(A);
-tuple_widget!(A, B);
-tuple_widget!(A, B, C);
-tuple_widget!(A, B, C, D);
-tuple_widget!(A, B, C, D, E);
-tuple_widget!(A, B, C, D, E, F);
-tuple_widget!(A, B, C, D, E, F, G);
-tuple_widget!(A, B, C, D, E, F, G, H);
+tuple_widget!(A => a);
+tuple_widget!(A => a, B => b);
+tuple_widget!(A => a, B => b, C => c);
+tuple_widget!(A => a, B => b, C => c, D => d);
+tuple_widget!(A => a, B => b, C => c, D => d, E => e);
+tuple_widget!(A => a, B => b, C => c, D => d, E => e, F => f);
+tuple_widget!(A => a, B => b, C => c, D => d, E => e, F => f, G => g);
+tuple_widget!(A => a, B => b, C => c, D => d, E => e, F => f, G => g, H => h);

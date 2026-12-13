@@ -20,8 +20,8 @@
 //! `ccineud_ui::seq::IndexedEvents`, and `[..]` binds the index of the clicked
 //! child in that collection. The handler then takes that index between `ctx`
 //! and `event`. `on_click`, `on_input` and `clear_focus` are generated here;
-//! the remaining dispatch bodies are filled in when the widget tree is
-//! implemented.
+//! measure, layout, render, hit testing and focus are generated from the same
+//! field spec, with the type-level `layout`/`gap` arranging the widget fields.
 //!
 //! Every input event is forwarded to every widget field in declaration order,
 //! with the parent handler of `on_input` after the field's own handler; a leaf
@@ -64,7 +64,9 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     );
     let layout_generics = bounded_generics(
         &input.generics,
-        &uniform(quote!(::ccineud_ui::widget::Layout)),
+        &uniform(quote!(
+            ::ccineud_ui::widget::Measure + ::ccineud_ui::widget::Layout
+        )),
     );
     let render_generics = bounded_generics(
         &input.generics,
@@ -113,29 +115,34 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let click_body = spec.click_body(&ctx_ident, &event_ident);
     let input_body = spec.input_body(&ctx_ident, &event_ident);
     let clear_focus_body = spec.clear_focus_body();
+    let measure_body = spec.measure_body();
+    let layout_body = spec.layout_body();
+    let render_body = spec.render_body();
+    let hit_test_body = spec.hit_test_body();
+    let is_focused_body = spec.is_focused_body();
 
     Ok(quote! {
         impl #measure_impl ::ccineud_ui::widget::Measure for #name #measure_ty #measure_where {
             fn measure(&self, _cx: &mut ::ccineud_ui::widget::MeasureCtx<'_>) -> ::ccineud_ui::paint::Size {
-                todo!()
+                #measure_body
             }
         }
 
         impl #layout_impl ::ccineud_ui::widget::Layout for #name #layout_ty #layout_where {
             fn layout(&mut self, _rect: ::ccineud_ui::__private::Rect, _cx: &mut ::ccineud_ui::widget::LayoutCtx<'_>) {
-                todo!()
+                #layout_body
             }
         }
 
         impl #render_impl ::ccineud_ui::widget::Render for #name #render_ty #render_where {
             fn render(&self, _cx: &mut ::ccineud_ui::widget::RenderCtx<'_>) {
-                todo!()
+                #render_body
             }
         }
 
         impl #hit_impl ::ccineud_ui::widget::HitTest for #name #hit_ty #hit_where {
             fn hit_test(&self, _pos: ::ccineud_ui::__private::Vec2<f32>) -> bool {
-                todo!()
+                #hit_test_body
             }
         }
 
@@ -145,7 +152,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             fn is_focused(&self) -> bool {
-                todo!()
+                #is_focused_body
             }
         }
 
@@ -194,13 +201,11 @@ struct WidgetSpec {
     ///
     /// Consumed by the generated measure and layout bodies; it is not written
     /// into `MeasureCtx`/`LayoutCtx`.
-    #[allow(dead_code)]
     arrangement: Arrangement,
     /// Gap between adjacent widget fields of the deriving type.
     ///
     /// Consumed by the generated measure and layout bodies; it is not written
     /// into `MeasureCtx`/`LayoutCtx`.
-    #[allow(dead_code)]
     gap: f32,
     shape: Shape,
 }
@@ -482,8 +487,11 @@ impl WidgetSpec {
                 let arms = variants
                     .iter()
                     .map(|variant| {
-                        variant.forward_arm(|binding| {
-                            quote!(::ccineud_ui::input::Click::<#ctx_ty>::on_click(#binding, #ctx, #event);)
+                        variant.arms(quote!(), |bindings| {
+                            let calls = bindings.iter().map(|binding| {
+                                quote!(::ccineud_ui::input::Click::<#ctx_ty>::on_click(#binding, #ctx, #event);)
+                            });
+                            quote!(#(#calls)*)
                         })
                     })
                     .collect::<Vec<_>>();
@@ -512,8 +520,11 @@ impl WidgetSpec {
                 let arms = variants
                     .iter()
                     .map(|variant| {
-                        variant.forward_arm(|binding| {
-                            quote!(::ccineud_ui::input::Input::<#ctx_ty>::on_input(#binding, #ctx, #event);)
+                        variant.arms(quote!(), |bindings| {
+                            let calls = bindings.iter().map(|binding| {
+                                quote!(::ccineud_ui::input::Input::<#ctx_ty>::on_input(#binding, #ctx, #event);)
+                            });
+                            quote!(#(#calls)*)
                         })
                     })
                     .collect::<Vec<_>>();
@@ -539,9 +550,166 @@ impl WidgetSpec {
             }
             Shape::Enum(variants) => {
                 let arms = variants.iter().map(|variant| {
-                    variant.forward_arm(
-                        |binding| quote!(::ccineud_ui::widget::Focus::clear_focus(#binding);),
-                    )
+                    variant.arms(quote!(), |bindings| {
+                        let calls = bindings.iter().map(
+                            |binding| quote!(::ccineud_ui::widget::Focus::clear_focus(#binding);),
+                        );
+                        quote!(#(#calls)*)
+                    })
+                });
+                quote! {
+                    match self {
+                        #(#arms)*
+                    }
+                }
+            }
+        }
+    }
+
+    fn measure_body(&self) -> proc_macro2::TokenStream {
+        let gap = self.gap;
+        match &self.shape {
+            Shape::Struct(fields) => {
+                let accessors = fields
+                    .iter()
+                    .map(|field| {
+                        let member = &field.member;
+                        quote!(&self.#member)
+                    })
+                    .collect::<Vec<_>>();
+                arrangement_measure(self.arrangement, gap, &accessors)
+            }
+            Shape::Enum(variants) => {
+                let arms = variants.iter().map(|variant| {
+                    variant.arms(quote!(::ccineud_ui::paint::Size::default()), |bindings| {
+                        let accessors = bindings
+                            .iter()
+                            .map(|binding| quote!(&*#binding))
+                            .collect::<Vec<_>>();
+                        arrangement_measure(self.arrangement, gap, &accessors)
+                    })
+                });
+                quote! {
+                    match self {
+                        #(#arms)*
+                    }
+                }
+            }
+        }
+    }
+
+    fn layout_body(&self) -> proc_macro2::TokenStream {
+        let gap = self.gap;
+        match &self.shape {
+            Shape::Struct(fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|field| {
+                        let member = &field.member;
+                        (quote!(&self.#member), quote!(&mut self.#member))
+                    })
+                    .collect::<Vec<_>>();
+                arrangement_layout(self.arrangement, gap, &fields)
+            }
+            Shape::Enum(variants) => {
+                let arms = variants.iter().map(|variant| {
+                    variant.arms(quote!(), |bindings| {
+                        // A variant with a single widget field forwards the
+                        // parent rectangle unchanged; a variant with several
+                        // fields falls back to the type's arrangement.
+                        if let [binding] = bindings {
+                            quote!(
+                                ::ccineud_ui::widget::Layout::layout(#binding, _rect, &mut *_cx);
+                            )
+                        } else {
+                            let fields = bindings
+                                .iter()
+                                .map(|binding| (quote!(&*#binding), quote!(#binding)))
+                                .collect::<Vec<_>>();
+                            arrangement_layout(self.arrangement, gap, &fields)
+                        }
+                    })
+                });
+                quote! {
+                    match self {
+                        #(#arms)*
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_body(&self) -> proc_macro2::TokenStream {
+        match &self.shape {
+            Shape::Struct(fields) => {
+                let calls = fields.iter().map(|field| {
+                    let member = &field.member;
+                    quote!(::ccineud_ui::widget::Render::render(&self.#member, &mut *_cx);)
+                });
+                quote!(#(#calls)*)
+            }
+            Shape::Enum(variants) => {
+                let arms = variants.iter().map(|variant| {
+                    variant.arms(quote!(), |bindings| {
+                        let calls = bindings.iter().map(|binding| {
+                            quote!(::ccineud_ui::widget::Render::render(&*#binding, &mut *_cx);)
+                        });
+                        quote!(#(#calls)*)
+                    })
+                });
+                quote! {
+                    match self {
+                        #(#arms)*
+                    }
+                }
+            }
+        }
+    }
+
+    fn hit_test_body(&self) -> proc_macro2::TokenStream {
+        match &self.shape {
+            Shape::Struct(fields) => {
+                let checks = fields.iter().map(|field| {
+                    let member = &field.member;
+                    quote!(::ccineud_ui::widget::HitTest::hit_test(&self.#member, _pos))
+                });
+                quote!(false #(|| #checks)*)
+            }
+            Shape::Enum(variants) => {
+                let arms = variants.iter().map(|variant| {
+                    variant.arms(quote!(false), |bindings| {
+                        let checks = bindings.iter().map(|binding| {
+                            quote!(::ccineud_ui::widget::HitTest::hit_test(&*#binding, _pos))
+                        });
+                        quote!(false #(|| #checks)*)
+                    })
+                });
+                quote! {
+                    match self {
+                        #(#arms)*
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_focused_body(&self) -> proc_macro2::TokenStream {
+        match &self.shape {
+            Shape::Struct(fields) => {
+                let checks = fields.iter().map(|field| {
+                    let member = &field.member;
+                    quote!(::ccineud_ui::widget::Focus::is_focused(&self.#member))
+                });
+                quote!(false #(|| #checks)*)
+            }
+            Shape::Enum(variants) => {
+                let arms = variants.iter().map(|variant| {
+                    variant.arms(quote!(false), |bindings| {
+                        let checks = bindings.iter().map(
+                            |binding| quote!(::ccineud_ui::widget::Focus::is_focused(&*#binding)),
+                        );
+                        quote!(false #(|| #checks)*)
+                    })
                 });
                 quote! {
                     match self {
@@ -616,52 +784,201 @@ impl FieldSpec {
             None => target,
         }
     }
-
-    fn binding(&self) -> Option<&Ident> {
-        match &self.member {
-            Member::Named(ident) => Some(ident),
-            Member::Unnamed(_) => None,
-        }
-    }
 }
 
 impl VariantSpec {
-    /// Match arm that applies `call` to every widget field of the variant.
-    fn forward_arm(
+    /// Match arm that applies `body` to the bindings of the variant's widget
+    /// fields; `unit` is the body of a unit variant.
+    fn arms(
         &self,
-        call: impl Fn(&Ident) -> proc_macro2::TokenStream,
+        unit: proc_macro2::TokenStream,
+        body: impl FnOnce(&[Ident]) -> proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
         let ident = &self.ident;
         match &self.kind {
             VariantKind::Unit => quote! {
-                Self::#ident => {},
+                Self::#ident => {
+                    #unit
+                },
             },
             VariantKind::Tuple(fields) => {
                 let bindings = tuple_bindings(fields.len());
-                let calls = bindings
-                    .iter()
-                    .map(|binding| call(binding))
-                    .collect::<Vec<_>>();
+                let body = body(&bindings);
                 quote! {
                     Self::#ident(#(#bindings),*) => {
-                        #(#calls)*
+                        #body
                     },
                 }
             }
             VariantKind::Struct(fields) => {
-                let bindings = fields
+                let bindings = tuple_bindings(fields.len());
+                let patterns = fields
                     .iter()
-                    .filter_map(|field| field.binding().cloned())
+                    .zip(bindings.iter())
+                    .map(|(field, binding)| {
+                        let member = &field.member;
+                        quote!(#member: #binding)
+                    })
                     .collect::<Vec<_>>();
-                let calls = bindings
-                    .iter()
-                    .map(|binding| call(binding))
-                    .collect::<Vec<_>>();
+                let body = body(&bindings);
                 quote! {
-                    Self::#ident { #(#bindings,)* .. } => {
-                        #(#calls)*
+                    Self::#ident { #(#patterns,)* .. } => {
+                        #body
                     },
                 }
+            }
+        }
+    }
+}
+
+/// Measure body of widget fields arranged as `arrangement`, separated by
+/// `gap` on the main axis.
+fn arrangement_measure(
+    arrangement: Arrangement,
+    gap: f32,
+    accessors: &[proc_macro2::TokenStream],
+) -> proc_macro2::TokenStream {
+    if accessors.is_empty() {
+        return quote!(::ccineud_ui::paint::Size::default());
+    }
+    match arrangement {
+        Arrangement::Row => {
+            let steps = accessors.iter().map(|accessor| {
+                quote! {
+                    if count > 0 {
+                        width += #gap;
+                    }
+                    let size = ::ccineud_ui::widget::Measure::measure(#accessor, &mut *_cx);
+                    width += size.w;
+                    height = height.max(size.h);
+                    count += 1;
+                }
+            });
+            quote! {
+                let mut width = 0.0f32;
+                let mut height = 0.0f32;
+                let mut count = 0usize;
+                #(#steps)*
+                ::ccineud_ui::paint::Size { w: width, h: height }
+            }
+        }
+        Arrangement::Column => {
+            let steps = accessors.iter().map(|accessor| {
+                quote! {
+                    if count > 0 {
+                        height += #gap;
+                    }
+                    let size = ::ccineud_ui::widget::Measure::measure(#accessor, &mut *_cx);
+                    width = width.max(size.w);
+                    height += size.h;
+                    count += 1;
+                }
+            });
+            quote! {
+                let mut width = 0.0f32;
+                let mut height = 0.0f32;
+                let mut count = 0usize;
+                #(#steps)*
+                ::ccineud_ui::paint::Size { w: width, h: height }
+            }
+        }
+        Arrangement::Stack => {
+            let steps = accessors.iter().map(|accessor| {
+                quote! {
+                    let size = ::ccineud_ui::widget::Measure::measure(#accessor, &mut *_cx);
+                    width = width.max(size.w);
+                    height = height.max(size.h);
+                }
+            });
+            quote! {
+                let mut width = 0.0f32;
+                let mut height = 0.0f32;
+                #(#steps)*
+                ::ccineud_ui::paint::Size { w: width, h: height }
+            }
+        }
+    }
+}
+
+/// Layout body of widget fields arranged as `arrangement`, separated by `gap`
+/// on the main axis.
+///
+/// Each field is measured again here, because the layout pass does not carry
+/// the sizes of the measure pass, and `fields` holds the shared and mutable
+/// accessors of one widget field each.
+fn arrangement_layout(
+    arrangement: Arrangement,
+    gap: f32,
+    fields: &[(proc_macro2::TokenStream, proc_macro2::TokenStream)],
+) -> proc_macro2::TokenStream {
+    if fields.is_empty() {
+        return quote!();
+    }
+    match arrangement {
+        Arrangement::Row => {
+            let steps = fields.iter().map(|(shared, mutable)| {
+                quote! {
+                    let size = ::ccineud_ui::widget::Measure::measure(
+                        #shared,
+                        &mut ::ccineud_ui::widget::MeasureCtx {
+                            text: _cx.text,
+                            scale: _cx.scale,
+                            font_size: _cx.font_size,
+                        },
+                    );
+                    let child_rect = ::ccineud_ui::__private::Rect::from_corners(
+                        ::ccineud_ui::__private::Vec2::new(cursor, _rect.min.y),
+                        ::ccineud_ui::__private::Vec2::new(cursor + size.w, _rect.max.y),
+                    );
+                    ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
+                    cursor += size.w + #gap;
+                }
+            });
+            quote! {
+                let mut cursor = _rect.min.x;
+                #(#steps)*
+            }
+        }
+        Arrangement::Column => {
+            let steps = fields.iter().map(|(shared, mutable)| {
+                quote! {
+                    let size = ::ccineud_ui::widget::Measure::measure(
+                        #shared,
+                        &mut ::ccineud_ui::widget::MeasureCtx {
+                            text: _cx.text,
+                            scale: _cx.scale,
+                            font_size: _cx.font_size,
+                        },
+                    );
+                    let child_rect = ::ccineud_ui::__private::Rect::from_corners(
+                        ::ccineud_ui::__private::Vec2::new(_rect.min.x, cursor),
+                        ::ccineud_ui::__private::Vec2::new(_rect.max.x, cursor + size.h),
+                    );
+                    ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
+                    cursor += size.h + #gap;
+                }
+            });
+            quote! {
+                let mut cursor = _rect.min.y;
+                #(#steps)*
+            }
+        }
+        Arrangement::Stack => {
+            let steps = fields.iter().map(|(shared, mutable)| {
+                quote! {
+                    let _ = ::ccineud_ui::widget::Measure::measure(
+                        #shared,
+                        &mut ::ccineud_ui::widget::MeasureCtx {
+                            text: _cx.text,
+                            scale: _cx.scale,
+                            font_size: _cx.font_size,
+                        },
+                    );
+                    ::ccineud_ui::widget::Layout::layout(#mutable, _rect, &mut *_cx);
+                }
+            });
+            quote! {
+                #(#steps)*
             }
         }
     }

@@ -17,31 +17,34 @@ pub struct Resources {
 impl Resources {
     /// Wraps a resource pack.
     pub fn new(pack: ResourcePack) -> Resources {
-        todo!()
+        Resources { pack }
     }
 
     /// Replaces the whole pack; no incremental update is attempted.
     pub fn replace(&mut self, pack: ResourcePack) {
-        todo!()
+        self.pack = pack;
     }
 
     /// Localized text of `key`.
     pub fn text(&self, key: &RegistryKey<L10nKey>) -> Option<&str> {
-        todo!()
+        self.pack.l10n.resolve(key).map(L10nKey::as_str)
     }
 
     /// Display metadata of the element definition named by its stable key.
     pub fn element_meta(&self, key: &str) -> Option<&ElementMeta> {
-        todo!()
+        let id = self.pack.element_meta.find(key)?;
+        self.pack.element_meta.get(id)
     }
 
     /// Single-line symbol of the element definition named by its stable key.
     pub fn symbol(&self, key: &str) -> Option<&OneLineSymbolDef> {
-        todo!()
+        let id = self.pack.symbol.find(key)?;
+        self.pack.symbol.get(id)
     }
 
     /// 3D model of the element definition named by its stable key.
     pub fn model(&self, key: &str) -> Option<&Model3DDef> {
-        todo!()
+        let id = self.pack.model.find(key)?;
+        self.pack.model.get(id)
     }
 }

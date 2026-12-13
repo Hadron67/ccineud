@@ -1,0 +1,421 @@
+//! WebGL2 implementation of the client's drawing seam.
+//!
+//! The renderer owns two programs (untextured shapes and alpha-masked text),
+//! their vertex arrays and the rasterized text cache. All coordinate math —
+//! the current matrix, the perspective divide and the screen-space text
+//! placement — happens here; the shaders only receive clip-space vertices and
+//! the text shader has no matrix uniform.
+//!
+//! Text is the one primitive WebGL cannot produce: the glyph bitmaps come from
+//! the platform's Canvas2D rasterizer as white RGBA pixels. The renderer uploads
+//! them into a linear-filtered, clamp-to-edge texture and samples only the alpha
+//! channel, so the vertex colour tints the glyphs.
+
+use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex, Viewport};
+use ccineud_client::host::{ClientHost, CursorIcon};
+use ccineud_ui::paint::{Size, TextMetrics};
+use ccineud_util::math::Rgba;
+
+use crate::frontend::abi;
+use crate::frontend::imports;
+
+/// Most rasterized text runs kept before the oldest texture is dropped.
+const TEXT_CACHE_LIMIT: usize = 64;
+
+const SHAPE_VERTEX: &str = r#"#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_color;
+out vec4 v_color;
+void main() {
+    gl_Position = vec4(a_pos, 1.0);
+    v_color = a_color;
+}
+"#;
+
+const SHAPE_FRAGMENT: &str = r#"#version 300 es
+precision mediump float;
+in vec4 v_color;
+out vec4 f_color;
+void main() {
+    f_color = v_color;
+}
+"#;
+
+const TEXT_VERTEX: &str = r#"#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_color;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_uv = a_uv;
+    v_color = a_color;
+}
+"#;
+
+const TEXT_FRAGMENT: &str = r#"#version 300 es
+precision mediump float;
+uniform sampler2D u_texture;
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 f_color;
+void main() {
+    f_color = vec4(v_color.rgb, v_color.a * texture(u_texture, v_uv).a);
+}
+"#;
+
+/// One rasterized text run kept alive as a texture.
+struct TextTexture {
+    text: String,
+    size: f32,
+    scale: f32,
+    texture: u32,
+    width: f32,
+    height: f32,
+    baseline: f32,
+}
+
+impl TextTexture {
+    /// Whether this entry answers a lookup for the same run.
+    fn matches(&self, text: &str, size: f32, scale: f32) -> bool {
+        self.text == text && self.size == size && self.scale == scale
+    }
+}
+
+/// WebGL2 drawing backend of the client.
+pub struct Renderer {
+    transform: Mat4,
+    depth: bool,
+    viewport: Viewport,
+    shape_program: u32,
+    text_program: u32,
+    shape_vao: u32,
+    shape_vbo: u32,
+    text_vao: u32,
+    text_vbo: u32,
+    text_cache: Vec<TextTexture>,
+    vertex_buf: Vec<f32>,
+    pixel_buf: Vec<u8>,
+}
+
+impl Renderer {
+    /// Builds the GL objects; an error means the shaders or buffers failed and
+    /// the page must show its error overlay.
+    pub fn new() -> Result<Renderer, ()> {
+        let shape_program = build_program(SHAPE_VERTEX, SHAPE_FRAGMENT).ok_or(())?;
+        let text_program = build_program(TEXT_VERTEX, TEXT_FRAGMENT).ok_or(())?;
+        let (shape_vao, shape_vbo) = create_mesh(&[(0, 3, 0), (1, 4, 3 * 4)], 7 * 4).ok_or(())?;
+        let (text_vao, text_vbo) =
+            create_mesh(&[(0, 2, 0), (1, 2, 2 * 4), (2, 4, 4 * 4)], 8 * 4).ok_or(())?;
+        imports::enable(abi::BLEND);
+        imports::blend_func(abi::SRC_ALPHA, abi::ONE_MINUS_SRC_ALPHA);
+        imports::depth_func(abi::LEQUAL);
+        Ok(Renderer {
+            transform: Mat4::IDENTITY,
+            depth: false,
+            viewport: Viewport::default(),
+            shape_program,
+            text_program,
+            shape_vao,
+            shape_vbo,
+            text_vao,
+            text_vbo,
+            text_cache: Vec::new(),
+            vertex_buf: Vec::new(),
+            pixel_buf: Vec::new(),
+        })
+    }
+
+    /// Applies the recorded depth state to the GL context.
+    fn apply_depth(&self) {
+        if self.depth {
+            imports::enable(abi::DEPTH_TEST);
+        } else {
+            imports::disable(abi::DEPTH_TEST);
+        }
+    }
+
+    /// Returns the texture of one text run and its logical metrics, creating
+    /// the texture on the first use.
+    fn text_texture(&mut self, text: &str, size: f32) -> Option<(u32, f32, f32, f32)> {
+        let scale = self.viewport.scale;
+        if let Some(cached) = self
+            .text_cache
+            .iter()
+            .find(|cached| cached.matches(text, size, scale))
+        {
+            return Some((cached.texture, cached.width, cached.height, cached.baseline));
+        }
+
+        let handle = imports::raster_text(text, size, scale);
+        if handle == 0 {
+            return None;
+        }
+        let width = imports::raster_width(handle);
+        let height = imports::raster_height(handle);
+        let baseline = imports::raster_baseline(handle);
+        let pixel_width = imports::raster_pixel_width(handle) as usize;
+        let pixel_height = imports::raster_pixel_height(handle) as usize;
+        let pixels_len = imports::raster_pixels_len(handle) as usize;
+        let valid = width.is_finite()
+            && height.is_finite()
+            && baseline.is_finite()
+            && width > 0.0
+            && height > 0.0
+            && pixel_width > 0
+            && pixel_height > 0
+            && pixels_len == pixel_width * pixel_height * 4;
+        if !valid {
+            imports::raster_release(handle);
+            return None;
+        }
+
+        self.pixel_buf.clear();
+        self.pixel_buf.resize(pixels_len, 0);
+        imports::raster_pixels(handle, &mut self.pixel_buf);
+        let texture = imports::create_texture();
+        if texture == 0 {
+            imports::raster_release(handle);
+            return None;
+        }
+        imports::bind_texture(abi::TEXTURE_2D, texture);
+        imports::tex_parameteri(abi::TEXTURE_2D, abi::TEXTURE_MIN_FILTER, abi::LINEAR);
+        imports::tex_parameteri(abi::TEXTURE_2D, abi::TEXTURE_MAG_FILTER, abi::LINEAR);
+        imports::tex_parameteri(abi::TEXTURE_2D, abi::TEXTURE_WRAP_S, abi::CLAMP_TO_EDGE);
+        imports::tex_parameteri(abi::TEXTURE_2D, abi::TEXTURE_WRAP_T, abi::CLAMP_TO_EDGE);
+        imports::tex_image_2d(
+            abi::TEXTURE_2D,
+            0,
+            abi::RGBA as i32,
+            pixel_width as i32,
+            pixel_height as i32,
+            0,
+            abi::RGBA,
+            abi::UNSIGNED_BYTE,
+            &self.pixel_buf,
+        );
+        imports::raster_release(handle);
+
+        if self.text_cache.len() >= TEXT_CACHE_LIMIT {
+            let evicted = self.text_cache.remove(0);
+            imports::delete_texture(evicted.texture);
+        }
+        self.text_cache.push(TextTexture {
+            text: text.to_owned(),
+            size,
+            scale,
+            texture,
+            width,
+            height,
+            baseline,
+        });
+        Some((texture, width, height, baseline))
+    }
+}
+
+/// Whether a transformed vertex can be divided by `w` and drawn.
+fn valid(vertex: Vec4<f32>) -> bool {
+    vertex.x.is_finite()
+        && vertex.y.is_finite()
+        && vertex.z.is_finite()
+        && vertex.w.is_finite()
+        && vertex.w > 0.0
+}
+
+/// Compiles and links one program; `None` means the platform reported failure.
+fn build_program(vertex_source: &str, fragment_source: &str) -> Option<u32> {
+    let vertex = imports::create_shader(abi::VERTEX_SHADER);
+    if vertex == 0 {
+        return None;
+    }
+    imports::shader_source(vertex, vertex_source);
+    imports::compile_shader(vertex);
+    if imports::shader_parameter(vertex, abi::COMPILE_STATUS) == 0 {
+        return None;
+    }
+    let fragment = imports::create_shader(abi::FRAGMENT_SHADER);
+    if fragment == 0 {
+        return None;
+    }
+    imports::shader_source(fragment, fragment_source);
+    imports::compile_shader(fragment);
+    if imports::shader_parameter(fragment, abi::COMPILE_STATUS) == 0 {
+        return None;
+    }
+    let program = imports::create_program();
+    if program == 0 {
+        return None;
+    }
+    imports::attach_shader(program, vertex);
+    imports::attach_shader(program, fragment);
+    imports::link_program(program);
+    if imports::program_parameter(program, abi::LINK_STATUS) == 0 {
+        return None;
+    }
+    Some(program)
+}
+
+/// Creates a vertex array and its buffer; `attributes` holds
+/// `(location, component count, byte offset)` triples.
+fn create_mesh(attributes: &[(u32, i32, i32)], stride: i32) -> Option<(u32, u32)> {
+    let vao = imports::create_vertex_array();
+    let vbo = imports::create_buffer();
+    if vao == 0 || vbo == 0 {
+        return None;
+    }
+    imports::bind_vertex_array(vao);
+    imports::bind_buffer(abi::ARRAY_BUFFER, vbo);
+    for &(location, size, offset) in attributes {
+        imports::enable_vertex_attrib_array(location);
+        imports::vertex_attrib_pointer(location, size, abi::FLOAT, 0, stride, offset);
+    }
+    Some((vao, vbo))
+}
+
+impl RenderApi for Renderer {
+    fn clear(&mut self, color: Rgba) {
+        let components = abi::color(color);
+        imports::clear_color(components[0], components[1], components[2], components[3]);
+        imports::clear(abi::COLOR_BUFFER_BIT | abi::DEPTH_BUFFER_BIT);
+    }
+
+    fn set_transform(&mut self, transform: &Mat4) {
+        self.transform = *transform;
+    }
+
+    fn set_depth_test(&mut self, enabled: bool) {
+        self.depth = enabled;
+    }
+
+    fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
+        let (group, mode) = match primitive {
+            Primitive::Triangles => (3, abi::TRIANGLES),
+            Primitive::Lines => (2, abi::LINES),
+        };
+        self.vertex_buf.clear();
+        let mut start = 0;
+        while start + group <= vertices.len() {
+            let base = self.vertex_buf.len();
+            for vertex in &vertices[start..start + group] {
+                let clip = self.transform.transform(vertex.pos);
+                if !valid(clip) {
+                    self.vertex_buf.truncate(base);
+                    break;
+                }
+                let color = abi::color(vertex.color);
+                let w = 1.0 / clip.w;
+                self.vertex_buf.extend_from_slice(&[
+                    clip.x * w,
+                    clip.y * w,
+                    clip.z * w,
+                    color[0],
+                    color[1],
+                    color[2],
+                    color[3],
+                ]);
+            }
+            start += group;
+        }
+        if self.vertex_buf.is_empty() {
+            return;
+        }
+        imports::bind_vertex_array(self.shape_vao);
+        imports::bind_buffer(abi::ARRAY_BUFFER, self.shape_vbo);
+        imports::buffer_data(abi::ARRAY_BUFFER, &self.vertex_buf, abi::DYNAMIC_DRAW);
+        imports::use_program(self.shape_program);
+        self.apply_depth();
+        imports::draw_arrays(mode, 0, (self.vertex_buf.len() / 7) as i32);
+    }
+
+    fn draw_text(&mut self, text: &TextRun<'_>) {
+        if text.text.is_empty() || self.viewport.width <= 0.0 || self.viewport.height <= 0.0 {
+            return;
+        }
+        let anchor = self.transform.transform(text.pos);
+        if !valid(anchor) {
+            return;
+        }
+        let ndc_x = anchor.x / anchor.w;
+        let ndc_y = anchor.y / anchor.w;
+        let Some((texture, width, height, baseline)) = self.text_texture(text.text, text.size)
+        else {
+            return;
+        };
+
+        let x = (ndc_x + 1.0) * 0.5 * self.viewport.width;
+        let y = (1.0 - ndc_y) * 0.5 * self.viewport.height;
+        let left = match text.align {
+            TextAlign::Left => x,
+            TextAlign::Center => x - width * 0.5,
+            TextAlign::Right => x - width,
+        };
+        let top = y - baseline;
+        let right = left + width;
+        let bottom = top + height;
+        let color = abi::color(text.color);
+        let corners = [
+            (left, top, 0.0, 0.0),
+            (right, top, 1.0, 0.0),
+            (left, bottom, 0.0, 1.0),
+            (right, top, 1.0, 0.0),
+            (right, bottom, 1.0, 1.0),
+            (left, bottom, 0.0, 1.0),
+        ];
+        self.vertex_buf.clear();
+        for (px, py, u, v) in corners {
+            let clip = self.transform.transform(Vec4::point(px, py, 0.0));
+            if !valid(clip) {
+                self.vertex_buf.clear();
+                return;
+            }
+            let w = 1.0 / clip.w;
+            self.vertex_buf.extend_from_slice(&[
+                clip.x * w,
+                clip.y * w,
+                u,
+                v,
+                color[0],
+                color[1],
+                color[2],
+                color[3],
+            ]);
+        }
+
+        imports::bind_vertex_array(self.text_vao);
+        imports::bind_buffer(abi::ARRAY_BUFFER, self.text_vbo);
+        imports::buffer_data(abi::ARRAY_BUFFER, &self.vertex_buf, abi::DYNAMIC_DRAW);
+        imports::bind_texture(abi::TEXTURE_2D, texture);
+        imports::use_program(self.text_program);
+        self.apply_depth();
+        imports::draw_arrays(abi::TRIANGLES, 0, (self.vertex_buf.len() / 8) as i32);
+    }
+}
+
+impl TextMetrics for Renderer {
+    fn measure(&self, text: &str, size: f32) -> Size {
+        Size {
+            w: imports::measure_text(text, size),
+            h: size,
+        }
+    }
+}
+
+impl ClientHost for Renderer {
+    fn begin_frame(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+        let width = viewport.width * viewport.scale;
+        let height = viewport.height * viewport.scale;
+        if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() {
+            imports::viewport(0, 0, width as i32, height as i32);
+        }
+    }
+
+    fn end_frame(&mut self) {}
+
+    fn send(&mut self, _frame: &[u8]) {}
+
+    fn set_cursor(&mut self, cursor: CursorIcon) {
+        imports::set_cursor(cursor as u32);
+    }
+}

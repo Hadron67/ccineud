@@ -66,61 +66,150 @@ pub struct Stack<T> {
     pub children: Vec<T>,
 }
 
+impl<T: Measure> Measure for Row<T> {
+    /// Widths and gaps sum up, the height takes the maximum.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        let mut width = 0.0f32;
+        let mut height = 0.0f32;
+        for (index, child) in self.children.iter().enumerate() {
+            if index > 0 {
+                width += self.gap;
+            }
+            let size = child.measure(&mut *cx);
+            width += size.w;
+            height = height.max(size.h);
+        }
+        Size {
+            w: width,
+            h: height,
+        }
+    }
+}
+
+impl<T: Measure + Layout> Layout for Row<T> {
+    /// Places the measured children left to right, stretched to the parent
+    /// height, separated by `gap`.
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+        let mut cursor = rect.min.x;
+        for child in self.children.iter_mut() {
+            let size = child.measure(&mut MeasureCtx {
+                text: cx.text,
+                scale: cx.scale,
+                font_size: cx.font_size,
+            });
+            let child_rect = Rect::from_corners(
+                Vec2::new(cursor, rect.min.y),
+                Vec2::new(cursor + size.w, rect.max.y),
+            );
+            child.layout(child_rect, &mut *cx);
+            cursor += size.w + self.gap;
+        }
+    }
+}
+
+impl<T: Measure> Measure for Columns<T> {
+    /// Heights and gaps sum up, the width takes the maximum.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        let mut width = 0.0f32;
+        let mut height = 0.0f32;
+        for (index, child) in self.children.iter().enumerate() {
+            if index > 0 {
+                height += self.gap;
+            }
+            let size = child.measure(&mut *cx);
+            width = width.max(size.w);
+            height += size.h;
+        }
+        Size {
+            w: width,
+            h: height,
+        }
+    }
+}
+
+impl<T: Measure + Layout> Layout for Columns<T> {
+    /// Places the measured children top to bottom, stretched to the parent
+    /// width, separated by `gap`.
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+        let mut cursor = rect.min.y;
+        for child in self.children.iter_mut() {
+            let size = child.measure(&mut MeasureCtx {
+                text: cx.text,
+                scale: cx.scale,
+                font_size: cx.font_size,
+            });
+            let child_rect = Rect::from_corners(
+                Vec2::new(rect.min.x, cursor),
+                Vec2::new(rect.max.x, cursor + size.h),
+            );
+            child.layout(child_rect, &mut *cx);
+            cursor += size.h + self.gap;
+        }
+    }
+}
+
 macro_rules! sequence_container {
     ($ty:ident) => {
-        impl<T: Measure> Measure for $ty<T> {
-            fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-                todo!()
-            }
-        }
-
-        impl<T: Measure + Layout> Layout for $ty<T> {
-            fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-                todo!()
-            }
-        }
-
         impl<T: Render> Render for $ty<T> {
-            fn render(&self, _cx: &mut RenderCtx<'_>) {
-                todo!()
+            /// Renders the children in order.
+            fn render(&self, cx: &mut RenderCtx<'_>) {
+                for child in &self.children {
+                    child.render(&mut *cx);
+                }
             }
         }
 
         impl<T: HitTest> HitTest for $ty<T> {
-            fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-                todo!()
+            /// Any child hits.
+            fn hit_test(&self, pos: Vec2<f32>) -> bool {
+                self.children.iter().any(|child| child.hit_test(pos))
             }
         }
 
         impl<T: Focus> Focus for $ty<T> {
+            /// Clears the focus of every child.
             fn clear_focus(&mut self) {
-                todo!()
+                for child in &mut self.children {
+                    child.clear_focus();
+                }
             }
 
+            /// Whether any child holds focus.
             fn is_focused(&self) -> bool {
-                todo!()
+                self.children.iter().any(|child| child.is_focused())
             }
         }
 
         impl<C, T: Click<C>> Click<C> for $ty<T> {
-            fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-                todo!()
+            /// Forwards the click to every child in order.
+            fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
+                for child in &mut self.children {
+                    child.on_click(&mut *ctx, event);
+                }
             }
         }
 
         impl<C, T: Input<C>> Input<C> for $ty<T> {
-            fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
-                todo!()
+            /// Forwards the event to every child in order.
+            fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
+                for child in &mut self.children {
+                    child.on_input(&mut *ctx, event);
+                }
             }
         }
 
         impl<C, T: HitTest + Click<C>> IndexedEvents<C> for $ty<T> {
-            fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
-                todo!()
+            /// The last hitting child is on top.
+            fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+                self.children.iter().rposition(|child| child.hit_test(pos))
             }
 
-            fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
-                todo!()
+            /// Forwards the click to the child at `index`; an out-of-range
+            /// index is a silent no-op.
+            fn on_click_at(&mut self, index: usize, ctx: &mut C, event: &ClickEvent) {
+                if let Some(child) = self.children.get_mut(index) {
+                    child.on_click(ctx, event);
+                }
             }
         }
     };
@@ -186,114 +275,163 @@ impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Dialog<T> {
 }
 
 impl<T: Measure> Measure for Region<T> {
-    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-        todo!()
+    /// The region is as large as its child.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        self.child.measure(cx)
     }
 }
 
 impl<T: Layout> Layout for Region<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-        todo!()
+    /// Lays the child out inside the region's own rectangle; the parent's
+    /// rectangle is ignored.
+    fn layout(&mut self, _rect: Rect, cx: &mut LayoutCtx<'_>) {
+        self.child.layout(self.rect, cx);
     }
 }
 
 impl<T: Render> Render for Region<T> {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {
-        todo!()
+    /// Fills the background, if any, and then renders the child.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        if let Some(background) = self.background {
+            cx.painter.rect(self.rect, background);
+        }
+        self.child.render(cx);
     }
 }
 
 impl<T> HitTest for Region<T> {
-    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-        todo!()
+    /// The region hits anywhere inside its own rectangle.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.rect.contains(pos)
     }
 }
 
 impl<T: Focus> Focus for Region<T> {
+    /// Forwards to the child.
     fn clear_focus(&mut self) {
-        todo!()
+        self.child.clear_focus();
     }
 
+    /// Forwards to the child.
     fn is_focused(&self) -> bool {
-        todo!()
+        self.child.is_focused()
     }
 }
 
 impl<C, T: Click<C>> Click<C> for Region<T> {
-    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click to the child only when it lands inside the region.
+    fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
+        if self.rect.contains(event.position) {
+            self.child.on_click(ctx, event);
+        }
     }
 }
 
 impl<C, T: Input<C>> Input<C> for Region<T> {
-    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
-        todo!()
+    /// Forwards the event to the child.
+    fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
+        self.child.on_input(ctx, event);
     }
 }
 
 impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Region<T> {
-    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
-        todo!()
+    /// Forwards to the child.
+    fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+        self.child.hit_index(pos)
     }
 
-    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards to the child.
+    fn on_click_at(&mut self, index: usize, ctx: &mut C, event: &ClickEvent) {
+        self.child.on_click_at(index, ctx, event);
     }
 }
 
 impl<T: Measure> Measure for Stack<T> {
-    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-        todo!()
+    /// Width and height take the maximum over the children.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        let mut width = 0.0f32;
+        let mut height = 0.0f32;
+        for child in &self.children {
+            let size = child.measure(&mut *cx);
+            width = width.max(size.w);
+            height = height.max(size.h);
+        }
+        Size {
+            w: width,
+            h: height,
+        }
     }
 }
 
 impl<T: Layout> Layout for Stack<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-        todo!()
+    /// Gives every child the same rectangle.
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+        for child in &mut self.children {
+            child.layout(rect, &mut *cx);
+        }
     }
 }
 
 impl<T: Render> Render for Stack<T> {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {
-        todo!()
+    /// Renders the children in order, the last one on top.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        for child in &self.children {
+            child.render(&mut *cx);
+        }
     }
 }
 
 impl<T: HitTest> HitTest for Stack<T> {
-    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-        todo!()
+    /// Any child hits; later children are drawn on top.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.children.iter().any(|child| child.hit_test(pos))
     }
 }
 
 impl<T: Focus> Focus for Stack<T> {
+    /// Clears the focus of every child.
     fn clear_focus(&mut self) {
-        todo!()
+        for child in &mut self.children {
+            child.clear_focus();
+        }
     }
 
+    /// Whether any child holds focus.
     fn is_focused(&self) -> bool {
-        todo!()
+        self.children.iter().any(|child| child.is_focused())
     }
 }
 
 impl<C, T: Click<C>> Click<C> for Stack<T> {
-    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click to every child in order.
+    fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
+        for child in &mut self.children {
+            child.on_click(&mut *ctx, event);
+        }
     }
 }
 
 impl<C, T: Input<C>> Input<C> for Stack<T> {
-    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
-        todo!()
+    /// Forwards the event to every child in order.
+    fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
+        for child in &mut self.children {
+            child.on_input(&mut *ctx, event);
+        }
     }
 }
 
 impl<C, T: HitTest + Click<C>> IndexedEvents<C> for Stack<T> {
-    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
-        todo!()
+    /// The last hitting child is on top.
+    fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+        self.children.iter().rposition(|child| child.hit_test(pos))
     }
 
-    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click to the child at `index`; an out-of-range index is a
+    /// silent no-op.
+    fn on_click_at(&mut self, index: usize, ctx: &mut C, event: &ClickEvent) {
+        if let Some(child) = self.children.get_mut(index) {
+            child.on_click(ctx, event);
+        }
     }
 }
 

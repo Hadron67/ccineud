@@ -1,0 +1,24 @@
+[package]
+name = "ccineud-wasm"
+description = "WebAssembly front end of ccineud"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "ccineud-front"
+path = "src/bin/front.rs"
+
+[[bin]]
+name = "ccineud-server"
+path = "src/bin/server.rs"
+
+[dependencies]
+ccineud-client = { path = "../client" }
+ccineud-common = { path = "../common" }
+ccineud-ui = { path = "../ui" }
+ccineud-util = { path = "../util" }

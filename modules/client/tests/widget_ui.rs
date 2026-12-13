@@ -5,8 +5,8 @@
 
 use ccineud_ui::input::InputEvent;
 use ccineud_ui::{
-    Click, ClickEvent, Focus, HitTest, IndexedEvents, Input, Layout, LayoutCtx, Measure,
-    MeasureCtx, Render, RenderCtx, Size,
+    Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input, Layout, LayoutCtx, Measure,
+    MeasureCtx, Render, RenderCtx, Size, TextMetrics,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::input::{Modifiers, PointerButton};
@@ -501,4 +501,315 @@ fn input_reaches_every_widget_field() {
     assert_eq!(ui.first.inputs, 1);
     assert_eq!(ui.second.inputs, 1);
     assert_eq!(ctx.calls, vec![5]);
+}
+
+struct FakeMetrics;
+
+impl TextMetrics for FakeMetrics {
+    fn measure(&self, _text: &str, size: f32) -> Size {
+        Size { w: 0.0, h: size }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SizeLeaf {
+    size: Size,
+    rect: Rect,
+}
+
+impl SizeLeaf {
+    fn new(w: f32, h: f32) -> SizeLeaf {
+        SizeLeaf {
+            size: Size { w, h },
+            rect: Rect::EMPTY,
+        }
+    }
+}
+
+impl Measure for SizeLeaf {
+    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
+        self.size
+    }
+}
+
+impl Layout for SizeLeaf {
+    fn layout(&mut self, rect: Rect, _cx: &mut LayoutCtx) {
+        self.rect = rect;
+    }
+}
+
+impl Render for SizeLeaf {
+    fn render(&self, _cx: &mut RenderCtx<'_>) {}
+}
+
+impl HitTest for SizeLeaf {
+    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
+        false
+    }
+}
+
+impl Focus for SizeLeaf {
+    fn clear_focus(&mut self) {}
+
+    fn is_focused(&self) -> bool {
+        false
+    }
+}
+
+impl<C> Click<C> for SizeLeaf {
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {}
+}
+
+impl<C> Input<C> for SizeLeaf {
+    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {}
+}
+
+fn fake_measure_cx<'a>(metrics: &'a FakeMetrics) -> MeasureCtx<'a> {
+    MeasureCtx {
+        text: metrics,
+        scale: 1.0,
+        font_size: 10.0,
+    }
+}
+
+fn fake_layout_cx<'a>(metrics: &'a FakeMetrics) -> LayoutCtx<'a> {
+    LayoutCtx {
+        text: metrics,
+        scale: 1.0,
+        font_size: 10.0,
+        now_millis: 0,
+    }
+}
+
+fn boxed_rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Rect {
+    Rect::from_corners(Vec2::new(min_x, min_y), Vec2::new(max_x, max_y))
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+struct ColumnPanel {
+    #[ui(widget)]
+    top: SizeLeaf,
+    #[ui(widget)]
+    bottom: SizeLeaf,
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = row, gap = 5.0)]
+struct RowPanel {
+    #[ui(widget)]
+    left: SizeLeaf,
+    #[ui(widget)]
+    right: SizeLeaf,
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = stack)]
+struct StackPanel {
+    #[ui(widget)]
+    under: SizeLeaf,
+    #[ui(widget)]
+    over: SizeLeaf,
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+struct OptionalPanel {
+    #[ui(widget)]
+    slot: Option<SizeLeaf>,
+    #[ui(widget)]
+    body: SizeLeaf,
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+struct MixedPanel {
+    #[ui(widget)]
+    header: SizeLeaf,
+    #[ui(widget)]
+    items: Vec<SizeLeaf>,
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = row, gap = 3.0)]
+struct ExplicitColumn {
+    #[ui(widget)]
+    label: SizeLeaf,
+    #[ui(widget)]
+    column: Columns<SizeLeaf>,
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx)]
+enum Slot {
+    None,
+    One(SizeLeaf),
+}
+
+#[test]
+fn derived_column_sums_heights_and_stretches_width() {
+    let metrics = FakeMetrics;
+    let mut panel = ColumnPanel {
+        top: SizeLeaf::new(30.0, 10.0),
+        bottom: SizeLeaf::new(50.0, 20.0),
+    };
+
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 50.0, h: 34.0 }
+    );
+
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.top.rect, boxed_rect(0.0, 0.0, 100.0, 10.0));
+    assert_eq!(panel.bottom.rect, boxed_rect(0.0, 14.0, 100.0, 34.0));
+}
+
+#[test]
+fn derived_row_sums_widths_and_stretches_height() {
+    let metrics = FakeMetrics;
+    let mut panel = RowPanel {
+        left: SizeLeaf::new(10.0, 30.0),
+        right: SizeLeaf::new(20.0, 50.0),
+    };
+
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 35.0, h: 50.0 }
+    );
+
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.left.rect, boxed_rect(0.0, 0.0, 10.0, 100.0));
+    assert_eq!(panel.right.rect, boxed_rect(15.0, 0.0, 35.0, 100.0));
+}
+
+#[test]
+fn derived_stack_gives_every_field_the_same_rect() {
+    let metrics = FakeMetrics;
+    let mut panel = StackPanel {
+        under: SizeLeaf::new(10.0, 20.0),
+        over: SizeLeaf::new(30.0, 40.0),
+    };
+
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 30.0, h: 40.0 }
+    );
+
+    let rect = boxed_rect(5.0, 5.0, 105.0, 105.0);
+    panel.layout(rect, &mut fake_layout_cx(&metrics));
+    assert_eq!(panel.under.rect, rect);
+    assert_eq!(panel.over.rect, rect);
+}
+
+#[test]
+fn derived_option_none_is_still_one_layout_slot() {
+    let metrics = FakeMetrics;
+    let mut panel = OptionalPanel {
+        slot: None,
+        body: SizeLeaf::new(10.0, 20.0),
+    };
+
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 10.0, h: 24.0 }
+    );
+
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.body.rect, boxed_rect(0.0, 4.0, 100.0, 24.0));
+}
+
+#[test]
+fn a_vec_field_keeps_its_fixed_horizontal_run() {
+    let metrics = FakeMetrics;
+    let mut panel = MixedPanel {
+        header: SizeLeaf::new(50.0, 20.0),
+        items: vec![SizeLeaf::new(10.0, 30.0), SizeLeaf::new(20.0, 30.0)],
+    };
+
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 50.0, h: 54.0 }
+    );
+
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.header.rect, boxed_rect(0.0, 0.0, 100.0, 20.0));
+    assert_eq!(panel.items[0].rect, boxed_rect(0.0, 24.0, 10.0, 54.0));
+    assert_eq!(panel.items[1].rect, boxed_rect(10.0, 24.0, 30.0, 54.0));
+}
+
+#[test]
+fn an_explicit_columns_wraps_a_vertical_collection() {
+    let metrics = FakeMetrics;
+    let mut panel = ExplicitColumn {
+        label: SizeLeaf::new(10.0, 10.0),
+        column: Columns {
+            children: vec![SizeLeaf::new(20.0, 10.0), SizeLeaf::new(30.0, 20.0)],
+            gap: 2.0,
+        },
+    };
+
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 43.0, h: 32.0 }
+    );
+
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.label.rect, boxed_rect(0.0, 0.0, 10.0, 100.0));
+    assert_eq!(
+        panel.column.children[0].rect,
+        boxed_rect(13.0, 0.0, 43.0, 10.0)
+    );
+    assert_eq!(
+        panel.column.children[1].rect,
+        boxed_rect(13.0, 12.0, 43.0, 32.0)
+    );
+}
+
+#[test]
+fn derived_enum_forwards_unit_and_single_field_variants() {
+    let metrics = FakeMetrics;
+    let mut ctx = TestCtx::default();
+
+    let mut none = Slot::None;
+    assert_eq!(
+        none.measure(&mut fake_measure_cx(&metrics)),
+        Size::default()
+    );
+    none.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert!(!none.hit_test(Vec2::new(50.0, 50.0)));
+    assert!(!none.is_focused());
+
+    let mut one = Slot::One(SizeLeaf::new(20.0, 10.0));
+    assert_eq!(
+        one.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 20.0, h: 10.0 }
+    );
+
+    let rect = boxed_rect(0.0, 0.0, 100.0, 100.0);
+    one.layout(rect, &mut fake_layout_cx(&metrics));
+    match &one {
+        Slot::One(leaf) => assert_eq!(leaf.rect, rect),
+        Slot::None => panic!("the single-field variant must stay selected"),
+    }
+
+    one.on_click(&mut ctx, &click_at(5.0, 5.0));
+    assert!(ctx.calls.is_empty());
 }

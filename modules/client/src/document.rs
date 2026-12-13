@@ -22,7 +22,11 @@ pub struct ClientDocumentPart {
 impl ClientDocumentPart {
     /// Empty replica data for a newly introduced document.
     pub fn new() -> ClientDocumentPart {
-        todo!()
+        ClientDocumentPart {
+            ids: DocumentIds::new(),
+            frame: None,
+            diagnostics: Vec::new(),
+        }
     }
 }
 

@@ -10,7 +10,8 @@
 //! `w`. Clip space is x, y in `[-1, 1]` with y up, and z in `[-1, 1]` as in
 //! GLSL/WebGL. A vertex with `w <= 0` or a non-finite coordinate is dropped.
 
-use ccineud_util::math::{Rect, Rgba};
+use ccineud_ui::paint::{Painter, TextMetrics};
+use ccineud_util::math::{Rect, Rgba, Vec2};
 
 /// Four-dimensional projective coordinate.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -59,12 +60,25 @@ impl Mat4 {
 
     /// Matrix product `self * rhs`.
     pub fn mul(self, rhs: Mat4) -> Mat4 {
-        todo!()
+        Mat4 {
+            cols: [
+                self.transform(rhs.cols[0]),
+                self.transform(rhs.cols[1]),
+                self.transform(rhs.cols[2]),
+                self.transform(rhs.cols[3]),
+            ],
+        }
     }
 
     /// Matrix-vector product `self * v`.
     pub fn transform(self, v: Vec4<f32>) -> Vec4<f32> {
-        todo!()
+        let cols = self.cols;
+        Vec4::new(
+            cols[0].x * v.x + cols[1].x * v.y + cols[2].x * v.z + cols[3].x * v.w,
+            cols[0].y * v.x + cols[1].y * v.y + cols[2].y * v.z + cols[3].y * v.w,
+            cols[0].z * v.x + cols[1].z * v.y + cols[2].z * v.z + cols[3].z * v.w,
+            cols[0].w * v.x + cols[1].w * v.y + cols[2].w * v.z + cols[3].w * v.w,
+        )
     }
 }
 
@@ -144,7 +158,24 @@ pub trait RenderApi {
 /// Maps a logical-pixel rectangle (top-left origin, y down, z = 0) to clip
 /// space.
 pub fn screen_transform(viewport: Rect) -> Mat4 {
-    todo!()
+    let width = viewport.max.x - viewport.min.x;
+    let height = viewport.max.y - viewport.min.y;
+    if width <= 0.0 || height <= 0.0 {
+        return Mat4::IDENTITY;
+    }
+    Mat4 {
+        cols: [
+            Vec4::new(2.0 / width, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, -2.0 / height, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0, 0.0),
+            Vec4::new(
+                -1.0 - 2.0 * viewport.min.x / width,
+                1.0 + 2.0 * viewport.min.y / height,
+                0.0,
+                1.0,
+            ),
+        ],
+    }
 }
 
 /// Adapts [`ccineud_ui::Painter`] to [`RenderApi`].
@@ -160,32 +191,165 @@ pub struct HostPainter<'a, H: RenderApi> {
 impl<'a, H: RenderApi> HostPainter<'a, H> {
     /// Builds a painter for one frame.
     pub fn new(api: &'a mut H, viewport: Rect) -> HostPainter<'a, H> {
-        todo!()
+        api.set_transform(&screen_transform(viewport));
+        api.set_depth_test(false);
+        HostPainter { api, viewport }
     }
 }
 
-impl<H: RenderApi + ccineud_ui::TextMetrics> ccineud_ui::TextMetrics for HostPainter<'_, H> {
-    fn measure(&self, _text: &str, _size: f32) -> ccineud_ui::Size {
-        todo!()
+impl<H: RenderApi + TextMetrics> TextMetrics for HostPainter<'_, H> {
+    fn measure(&self, text: &str, size: f32) -> ccineud_ui::Size {
+        self.api.measure(text, size)
     }
 }
 
-impl<H: RenderApi + ccineud_ui::TextMetrics> ccineud_ui::paint::Painter for HostPainter<'_, H> {
-    fn rect(&mut self, _rect: Rect, _color: Rgba) {
-        todo!()
+impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
+    fn rect(&mut self, rect: Rect, color: Rgba) {
+        let corners = [
+            Vec2::new(rect.min.x, rect.min.y),
+            Vec2::new(rect.max.x, rect.min.y),
+            Vec2::new(rect.max.x, rect.max.y),
+            Vec2::new(rect.min.x, rect.max.y),
+        ];
+        let vertex = |pos: Vec2<f32>| Vertex {
+            pos: Vec4::point(pos.x, pos.y, 0.0),
+            color,
+        };
+        let vertices = [
+            vertex(corners[0]),
+            vertex(corners[1]),
+            vertex(corners[2]),
+            vertex(corners[0]),
+            vertex(corners[2]),
+            vertex(corners[3]),
+        ];
+        self.api.draw(Primitive::Triangles, &vertices);
     }
 
-    fn line(
-        &mut self,
-        _from: ccineud_util::math::Vec2<f32>,
-        _to: ccineud_util::math::Vec2<f32>,
-        _width: f32,
-        _color: Rgba,
-    ) {
-        todo!()
+    fn line(&mut self, from: Vec2<f32>, to: Vec2<f32>, width: f32, color: Rgba) {
+        if from == to || width <= 0.0 {
+            return;
+        }
+        let direction = (to - from).normalize_or_zero();
+        if direction == Vec2::ZERO {
+            return;
+        }
+        // Left-hand normal of the segment, half a line width long.
+        let offset = direction.perpendicular() * (width * 0.5);
+        let a = from + offset;
+        let b = to + offset;
+        let c = to - offset;
+        let d = from - offset;
+        let vertex = |pos: Vec2<f32>| Vertex {
+            pos: Vec4::point(pos.x, pos.y, 0.0),
+            color,
+        };
+        let vertices = [
+            vertex(a),
+            vertex(b),
+            vertex(c),
+            vertex(a),
+            vertex(c),
+            vertex(d),
+        ];
+        self.api.draw(Primitive::Triangles, &vertices);
     }
 
-    fn text(&mut self, _pos: ccineud_util::math::Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {
-        todo!()
+    fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba) {
+        let run = TextRun {
+            pos: Vec4::point(pos.x, pos.y, 0.0),
+            text,
+            size,
+            color,
+            align: TextAlign::Left,
+        };
+        self.api.draw_text(&run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{screen_transform, Mat4, Vec4};
+    use ccineud_util::math::{Rect, Vec2};
+
+    fn viewport(width: f32, height: f32) -> Rect {
+        Rect {
+            min: Vec2::new(0.0, 0.0),
+            max: Vec2::new(width, height),
+        }
+    }
+
+    #[test]
+    fn identity_multiplies_and_transforms_without_change() {
+        let point = Vec4::point(3.0, -4.0, 5.0);
+        assert_eq!(Mat4::IDENTITY.transform(point), point);
+        assert_eq!(Mat4::IDENTITY.mul(Mat4::IDENTITY), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn multiplication_matches_column_transforms() {
+        let scale = Mat4 {
+            cols: [
+                Vec4::new(2.0, 0.0, 0.0, 0.0),
+                Vec4::new(0.0, 3.0, 0.0, 0.0),
+                Vec4::new(0.0, 0.0, 1.0, 0.0),
+                Vec4::new(1.0, -2.0, 0.0, 1.0),
+            ],
+        };
+        let product = scale.mul(Mat4::IDENTITY);
+        for index in 0..4 {
+            assert_eq!(product.cols[index], scale.cols[index]);
+        }
+        assert_eq!(
+            scale.transform(Vec4::point(2.0, 1.0, 0.0)),
+            Vec4::new(5.0, 1.0, 0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn the_window_rectangle_maps_its_corners_to_the_clip_square() {
+        let transform = screen_transform(viewport(800.0, 600.0));
+        assert_eq!(
+            transform.transform(Vec4::point(0.0, 0.0, 0.0)),
+            Vec4::new(-1.0, 1.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            transform.transform(Vec4::point(800.0, 0.0, 0.0)),
+            Vec4::new(1.0, 1.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            transform.transform(Vec4::point(0.0, 600.0, 0.0)),
+            Vec4::new(-1.0, -1.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            transform.transform(Vec4::point(800.0, 600.0, 0.0)),
+            Vec4::new(1.0, -1.0, 0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn the_window_rectangle_is_respected_as_an_offset() {
+        let transform = screen_transform(Rect {
+            min: Vec2::new(100.0, 50.0),
+            max: Vec2::new(300.0, 250.0),
+        });
+        assert_eq!(
+            transform.transform(Vec4::point(100.0, 50.0, 0.0)),
+            Vec4::new(-1.0, 1.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            transform.transform(Vec4::point(300.0, 250.0, 0.0)),
+            Vec4::new(1.0, -1.0, 0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_degenerate_viewport_falls_back_to_identity() {
+        assert_eq!(screen_transform(Rect::default()), Mat4::IDENTITY);
+        assert_eq!(
+            screen_transform(viewport(-1.0, 10.0)),
+            Mat4::IDENTITY,
+            "a negative width must not divide by zero"
+        );
     }
 }
