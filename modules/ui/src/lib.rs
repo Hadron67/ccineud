@@ -25,7 +25,7 @@ pub use container::{Columns, Dialog, Region, Row, Stack};
 pub use controls::{Button, Checkbox, Label, RadioGroup, Select, Slider, TextInput};
 pub use input::{Click, ClickEvent, Input};
 pub use paint::{Painter, Size, TextMetrics, Theme};
-pub use seq::{WidgetSequence, WidgetSequenceEvents};
+pub use seq::{IndexedEvents, WidgetSequence, WidgetSequenceEvents};
 pub use widget::{
     Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx, Widget,
     WidgetBase,

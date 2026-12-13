@@ -7,6 +7,8 @@
 
 use ccineud_util::input::InputEvent;
 
+use ccineud_ui::TextMetrics;
+
 use crate::gfx::{RenderApi, Viewport};
 
 /// One host notification delivered to [`crate::Client::main_loop`].
@@ -53,7 +55,7 @@ pub enum CursorIcon {
 }
 
 /// Platform interface the client is compiled against.
-pub trait ClientHost: RenderApi {
+pub trait ClientHost: RenderApi + TextMetrics {
     /// Starts one display frame for `viewport`.
     fn begin_frame(&mut self, viewport: Viewport);
 

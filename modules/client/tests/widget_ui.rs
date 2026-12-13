@@ -5,8 +5,8 @@
 
 use ccineud_ui::input::InputEvent;
 use ccineud_ui::{
-    Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx, Render,
-    RenderCtx, Size,
+    Click, ClickEvent, Focus, HitTest, IndexedEvents, Input, Layout, LayoutCtx, Measure,
+    MeasureCtx, Render, RenderCtx, Size,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::input::{Modifiers, PointerButton};
@@ -17,6 +17,7 @@ struct StubButton {
     rect: Rect,
     pressed: bool,
     clicks: usize,
+    inputs: usize,
 }
 
 impl StubButton {
@@ -25,6 +26,7 @@ impl StubButton {
             rect,
             pressed: false,
             clicks: 0,
+            inputs: 0,
         }
     }
 }
@@ -139,6 +141,16 @@ impl<C, T: Input<C>> Input<C> for StubRow<T> {
     }
 }
 
+impl<C, T: HitTest + Click<C>> IndexedEvents<C> for StubRow<T> {
+    fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+        self.children.iter().rposition(|child| child.hit_test(pos))
+    }
+
+    fn on_click_at(&mut self, index: usize, ctx: &mut C, event: &ClickEvent) {
+        self.children[index].on_click(ctx, event);
+    }
+}
+
 #[derive(Default)]
 struct TestCtx {
     calls: Vec<usize>,
@@ -244,6 +256,79 @@ struct Generic<T> {
     child: T,
 }
 
+#[derive(Widget)]
+#[ui(ctx = TestCtx)]
+struct GenericList<T> {
+    #[ui(widget)]
+    #[ui(on_click = Self::on_item, path = children[..])]
+    items: StubRow<T>,
+}
+
+impl<T> GenericList<T> {
+    fn on_item(&mut self, ctx: &mut TestCtx, index: usize, _event: &ClickEvent) {
+        ctx.calls.push(index);
+    }
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx)]
+struct InputForwarding {
+    #[ui(widget)]
+    first: CountingButton,
+    #[ui(widget)]
+    #[ui(on_input = Self::on_key)]
+    second: CountingButton,
+}
+
+impl InputForwarding {
+    fn on_key(&mut self, ctx: &mut TestCtx, _event: &InputEvent) {
+        ctx.calls.push(5);
+    }
+}
+
+#[derive(Default)]
+struct CountingButton {
+    inputs: usize,
+}
+
+impl Measure for CountingButton {
+    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
+        Size { w: 0.0, h: 0.0 }
+    }
+}
+
+impl Layout for CountingButton {
+    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {}
+}
+
+impl Render for CountingButton {
+    fn render(&self, _cx: &mut RenderCtx<'_>) {}
+}
+
+impl HitTest for CountingButton {
+    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
+        true
+    }
+}
+
+impl Focus for CountingButton {
+    fn clear_focus(&mut self) {}
+
+    fn is_focused(&self) -> bool {
+        false
+    }
+}
+
+impl<C> Click<C> for CountingButton {
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {}
+}
+
+impl<C> Input<C> for CountingButton {
+    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
+        self.inputs += 1;
+    }
+}
+
 fn button(x: f32) -> StubButton {
     StubButton::new(Rect::from_corners(
         Vec2::new(x, 0.0),
@@ -257,6 +342,10 @@ fn click_at(x: f32, y: f32) -> ClickEvent {
         button: PointerButton::Primary,
         modifiers: Modifiers::NONE,
     }
+}
+
+fn key_event() -> InputEvent {
+    InputEvent::Text { text: "a".into() }
 }
 
 #[test]
@@ -383,4 +472,33 @@ fn generic_widget_dispatches_clicks() {
     widget.on_click(&mut ctx, &click_at(5.0, 5.0));
 
     assert!(widget.child.pressed);
+}
+
+#[test]
+fn generic_list_dispatches_by_index() {
+    let mut list = GenericList {
+        items: StubRow::new(vec![button(0.0), button(10.0)]),
+    };
+    let mut ctx = TestCtx::default();
+
+    list.on_click(&mut ctx, &click_at(15.0, 5.0));
+
+    assert_eq!(ctx.calls, vec![1]);
+    assert_eq!(list.items.children[0].clicks, 0);
+    assert_eq!(list.items.children[1].clicks, 1);
+}
+
+#[test]
+fn input_reaches_every_widget_field() {
+    let mut ui = InputForwarding {
+        first: CountingButton::default(),
+        second: CountingButton::default(),
+    };
+    let mut ctx = TestCtx::default();
+
+    ui.on_input(&mut ctx, &key_event());
+
+    assert_eq!(ui.first.inputs, 1);
+    assert_eq!(ui.second.inputs, 1);
+    assert_eq!(ctx.calls, vec![5]);
 }

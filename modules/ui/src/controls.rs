@@ -68,6 +68,11 @@ pub struct Select {
     pub options: Vec<Box<str>>,
     /// Index of the selected option.
     pub selected: usize,
+    /// Whether the option list is expanded below `rect`.
+    pub open: bool,
+    /// Option list rectangle, computed by `layout`; only meaningful while
+    /// `open`.
+    pub popup: Rect,
 }
 
 /// Mutually exclusive list of options.
@@ -98,6 +103,9 @@ pub struct Slider {
     pub max: f32,
     /// Smallest accepted increment.
     pub step: f32,
+    /// Whether the pointer was pressed on the track and has not been released
+    /// yet.
+    pub dragging: bool,
 }
 
 macro_rules! leaf_widget {

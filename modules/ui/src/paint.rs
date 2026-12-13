@@ -3,7 +3,8 @@
 //! Both traits are implemented by the host. [`Painter`] exposes rectangle,
 //! line and left-aligned text primitives; [`TextMetrics`] is the host's font
 //! measurement, used by widgets to centre or right-align text without knowing
-//! the renderer's text vocabulary.
+//! the renderer's text vocabulary. A painter measures too, so a widget can
+//! position text while it draws.
 
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -36,7 +37,7 @@ pub struct Theme {
 ///
 /// The painter does not clip: a widget that draws outside its rectangle is
 /// still drawn. Layout is expected to keep children inside their parent.
-pub trait Painter {
+pub trait Painter: TextMetrics {
     /// Fills `rect` with `color`.
     fn rect(&mut self, rect: Rect, color: Rgba);
 

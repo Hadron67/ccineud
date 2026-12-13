@@ -177,6 +177,35 @@ pub struct ViewState {
     pub hover: Option<Hit>,
     /// Current editing tool.
     pub tool: Tool,
+    /// Gesture in progress, if any.
+    pub draft: Option<Draft>,
+}
+
+/// One editing gesture between its press and its release.
+///
+/// A draft only moves the local preview; the view turns it into a
+/// [`ViewAction`] when the pointer is released.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Draft {
+    /// Dragging one element from its current placements.
+    MoveElement {
+        /// Element being dragged.
+        element: Id<Element>,
+        /// Placement on the map when the drag started.
+        transform: Transform,
+        /// Placement in the single-line diagram when the drag started.
+        placement: SchematicPlacement,
+    },
+    /// Dragging a new connection out of one port.
+    Connect {
+        /// Port the connection starts from.
+        from: ElementPortRef,
+    },
+    /// Dragging a selection rectangle.
+    BoxSelect {
+        /// Window position where the rectangle started.
+        anchor: Vec2<f32>,
+    },
 }
 
 impl ViewState {

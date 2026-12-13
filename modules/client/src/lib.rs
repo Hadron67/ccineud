@@ -60,9 +60,10 @@ impl Client {
     /// Runs one display frame in this fixed order:
     ///
     /// 1. apply control events (resize, connect, disconnect, clock);
-    /// 2. decode protocol messages with the session;
+    /// 2. decode protocol messages with the session; a decode failure goes to
+    ///    `Shell::on_failure`;
     /// 3. route document messages to the workspace mirror and the rest to the
-    ///    shell;
+    ///    shell; a mirror divergence goes to `Shell::on_failure` as well;
     /// 4. `begin_frame`;
     /// 5. let the shell run input, view and UI for the frame;
     /// 6. `end_frame`;

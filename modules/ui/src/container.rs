@@ -9,7 +9,7 @@ use ccineud_util::math::{Rect, Rgba, Vec2};
 
 use crate::input::{Click, ClickEvent, Input, InputEvent};
 use crate::paint::Size;
-use crate::seq::{WidgetSequence, WidgetSequenceEvents};
+use crate::seq::{IndexedEvents, WidgetSequence, WidgetSequenceEvents};
 use crate::widget::{Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx};
 
 /// Horizontal sequence.
@@ -75,7 +75,7 @@ macro_rules! sequence_container {
         }
 
         impl<T: WidgetSequence> Layout for $ty<T> {
-            fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx) {
+            fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
                 todo!()
             }
         }
@@ -113,6 +113,16 @@ macro_rules! sequence_container {
                 todo!()
             }
         }
+
+        impl<C, T: IndexedEvents<C>> IndexedEvents<C> for $ty<T> {
+            fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
+                todo!()
+            }
+
+            fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
+                todo!()
+            }
+        }
     };
 }
 
@@ -126,7 +136,7 @@ impl<T: Measure> Measure for Dialog<T> {
 }
 
 impl<T: Layout> Layout for Dialog<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx) {
+    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
         todo!()
     }
 }
@@ -165,6 +175,16 @@ impl<C, T: Input<C>> Input<C> for Dialog<T> {
     }
 }
 
+impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Dialog<T> {
+    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
+        todo!()
+    }
+
+    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
+        todo!()
+    }
+}
+
 impl<T: Measure> Measure for Region<T> {
     fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
         todo!()
@@ -172,7 +192,7 @@ impl<T: Measure> Measure for Region<T> {
 }
 
 impl<T: Layout> Layout for Region<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx) {
+    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
         todo!()
     }
 }
@@ -211,6 +231,16 @@ impl<C, T: Input<C>> Input<C> for Region<T> {
     }
 }
 
+impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Region<T> {
+    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
+        todo!()
+    }
+
+    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
+        todo!()
+    }
+}
+
 impl<T: WidgetSequence> Measure for Stack<T> {
     fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
         todo!()
@@ -218,7 +248,7 @@ impl<T: WidgetSequence> Measure for Stack<T> {
 }
 
 impl<T: WidgetSequence> Layout for Stack<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx) {
+    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
         todo!()
     }
 }
@@ -253,6 +283,16 @@ impl<C, T: WidgetSequenceEvents<C>> Click<C> for Stack<T> {
 
 impl<C, T: WidgetSequenceEvents<C>> Input<C> for Stack<T> {
     fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
+        todo!()
+    }
+}
+
+impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Stack<T> {
+    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
+        todo!()
+    }
+
+    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
         todo!()
     }
 }

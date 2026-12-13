@@ -31,9 +31,11 @@ pub struct MeasureCtx<'a> {
 }
 
 /// Inputs of the layout pass.
-pub struct LayoutCtx {
+pub struct LayoutCtx<'a> {
     /// Display scale of the window.
     pub scale: f32,
+    /// Host font metrics; a container measures its children here.
+    pub text: &'a dyn TextMetrics,
 }
 
 /// Inputs of the render pass.
@@ -54,7 +56,7 @@ pub trait Measure {
 pub trait Layout {
     /// Lays the widget out inside `rect`, already computed by its parent; a
     /// container computes the rectangles of its children here.
-    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx);
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>);
 }
 
 /// Draws a laid-out widget.

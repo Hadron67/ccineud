@@ -150,7 +150,8 @@ pub fn screen_transform(viewport: Rect) -> Mat4 {
 /// Adapts [`ccineud_ui::Painter`] to [`RenderApi`].
 ///
 /// The painter sets the screen matrix and disables depth before drawing; the
-/// widget tree never touches `RenderApi` directly.
+/// widget tree never touches `RenderApi` directly. Font measurement is the
+/// host's, forwarded unchanged.
 pub struct HostPainter<'a, H: RenderApi> {
     api: &'a mut H,
     viewport: Rect,
@@ -163,7 +164,13 @@ impl<'a, H: RenderApi> HostPainter<'a, H> {
     }
 }
 
-impl<H: RenderApi> ccineud_ui::paint::Painter for HostPainter<'_, H> {
+impl<H: RenderApi + ccineud_ui::TextMetrics> ccineud_ui::TextMetrics for HostPainter<'_, H> {
+    fn measure(&self, _text: &str, _size: f32) -> ccineud_ui::Size {
+        todo!()
+    }
+}
+
+impl<H: RenderApi + ccineud_ui::TextMetrics> ccineud_ui::paint::Painter for HostPainter<'_, H> {
     fn rect(&mut self, _rect: Rect, _color: Rgba) {
         todo!()
     }

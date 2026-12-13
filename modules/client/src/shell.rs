@@ -14,6 +14,8 @@
 
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::{ContentPackInfo, PresetInfo, RequestId};
+use ccineud_common::registry::element::ElementDef;
+use ccineud_common::registry::RegistryId;
 use ccineud_common::world::DocId;
 use ccineud_ui::{Button, ClickEvent, Label, Region, Row, Select, TextInput};
 use ccineud_ui_macros::Widget;
@@ -47,6 +49,8 @@ struct ShellState {
     active: Option<DocId>,
     /// View state of every open document.
     views: Vec<(DocId, ViewState)>,
+    /// Element definitions the build panel offers, in button order.
+    palette: Vec<RegistryId<ElementDef>>,
     /// Content packs announced by main.
     catalog: Vec<ContentPackInfo>,
     /// Map presets of the currently selected pack.
@@ -111,6 +115,14 @@ impl Shell {
 
     /// Enters the read-only state and keeps the current tab visible.
     pub fn on_disconnected(&mut self) {
+        todo!()
+    }
+
+    /// Shows `message` as a fatal dialog and stops issuing requests.
+    ///
+    /// This is the entry for session and mirror failures, which reach the
+    /// client as errors rather than as a server message.
+    pub fn on_failure(&mut self, message: &str) {
         todo!()
     }
 
@@ -249,11 +261,27 @@ struct Toolbar {
     #[ui(widget)]
     #[ui(on_click = Self::on_save)]
     save: Button,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_save_as)]
+    save_as: Button,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_toggle_view)]
+    view: Button,
 }
 
 impl Toolbar {
     /// Saves the active document.
     fn on_save(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Queues the save-as dialog of the active document.
+    fn on_save_as(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Switches the active document between the map and the single-line view.
+    fn on_toggle_view(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
         todo!()
     }
 }
@@ -263,9 +291,33 @@ impl Toolbar {
 #[ui(ctx = ShellState, layout = column)]
 struct BuildPanel {
     #[ui(widget)]
+    #[ui(on_click = Self::on_select)]
     select: Button,
     #[ui(widget)]
+    #[ui(on_click = Self::on_place)]
     place: Button,
+    /// One button per definition of `ShellState::palette`; `frame` keeps the
+    /// captions in sync with the active document.
+    #[ui(widget)]
+    #[ui(on_click = Self::on_palette, path = [..])]
+    palette: Vec<Button>,
+}
+
+impl BuildPanel {
+    /// Switches the active view to the select tool.
+    fn on_select(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Starts placing the first definition of the palette.
+    fn on_place(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Starts placing the definition at `index` of `ShellState::palette`.
+    fn on_palette(&mut self, _ctx: &mut ShellState, _index: usize, _event: &ClickEvent) {
+        todo!()
+    }
 }
 
 /// Selected object inspector.
@@ -309,8 +361,6 @@ enum DialogState {
     SaveAs(SaveAsForm),
     /// Fatal error, rejection or open/save failure.
     Message(MessageDialog),
-    /// A caller-provided modal.
-    Custom(Box<dyn ccineud_ui::Widget<ShellState>>),
 }
 
 /// New-document form.
@@ -323,9 +373,34 @@ struct NewDocumentForm {
     #[ui(widget)]
     name: TextInput,
     #[ui(widget)]
+    #[ui(on_click = Self::on_pack)]
     pack: Select,
     #[ui(widget)]
     preset: Select,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_confirm)]
+    confirm: Button,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_cancel)]
+    cancel: Button,
+}
+
+impl NewDocumentForm {
+    /// Queues the preset list of the selected pack; asking again for an
+    /// unchanged pack is harmless.
+    fn on_pack(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Queues the new document with the values of the form.
+    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Closes the dialog without sending anything.
+    fn on_cancel(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
 }
 
 /// Open-file form.
@@ -334,6 +409,24 @@ struct NewDocumentForm {
 struct OpenForm {
     #[ui(widget)]
     path: TextInput,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_confirm)]
+    confirm: Button,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_cancel)]
+    cancel: Button,
+}
+
+impl OpenForm {
+    /// Queues opening the typed path.
+    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Closes the dialog without sending anything.
+    fn on_cancel(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
 }
 
 /// Save-as form.
@@ -342,6 +435,24 @@ struct OpenForm {
 struct SaveAsForm {
     #[ui(widget)]
     path: TextInput,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_confirm)]
+    confirm: Button,
+    #[ui(widget)]
+    #[ui(on_click = Self::on_cancel)]
+    cancel: Button,
+}
+
+impl SaveAsForm {
+    /// Queues saving the active document to the typed path.
+    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
+
+    /// Closes the dialog without sending anything.
+    fn on_cancel(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
 }
 
 /// Read-only message dialog.
@@ -352,4 +463,15 @@ struct MessageDialog {
     title: Label,
     #[ui(widget)]
     body: Label,
+    /// `None` on a fatal message, which cannot be dismissed.
+    #[ui(widget)]
+    #[ui(on_click = Self::on_close)]
+    close: Option<Button>,
+}
+
+impl MessageDialog {
+    /// Closes the dialog.
+    fn on_close(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
+        todo!()
+    }
 }

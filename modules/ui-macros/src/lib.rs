@@ -16,10 +16,16 @@
 //!   `#[ui(on_input = Self::handler)]` on a field.
 //!
 //! `path` is a `on_click` modifier. It names a slice-like child collection by
-//! field path; `[..]` binds the index of the clicked child. The handler then
-//! takes that index between `ctx` and `event`. `on_click` and `clear_focus` are
-//! generated here; the remaining dispatch bodies are filled in when the widget
-//! tree is implemented.
+//! field path; expansion dispatches through the field's
+//! `ccineud_ui::seq::IndexedEvents`, and `[..]` binds the index of the clicked
+//! child in that collection. The handler then takes that index between `ctx`
+//! and `event`. `on_click`, `on_input` and `clear_focus` are generated here;
+//! the remaining dispatch bodies are filled in when the widget tree is
+//! implemented.
+//!
+//! Every input event is forwarded to every widget field in declaration order,
+//! with the parent handler of `on_input` after the field's own handler; a leaf
+//! decides whether the event applies to it.
 
 #![forbid(unsafe_code)]
 
@@ -48,41 +54,40 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
     let name = &input.ident;
 
+    let uniform = |bound: proc_macro2::TokenStream| -> Vec<(Type, proc_macro2::TokenStream)> {
+        types.iter().map(|ty| (ty.clone(), bound.clone())).collect()
+    };
+
     let measure_generics = bounded_generics(
         &input.generics,
-        &types,
-        quote!(::ccineud_ui::widget::Measure),
+        &uniform(quote!(::ccineud_ui::widget::Measure)),
     );
     let layout_generics = bounded_generics(
         &input.generics,
-        &types,
-        quote!(::ccineud_ui::widget::Layout),
+        &uniform(quote!(::ccineud_ui::widget::Layout)),
     );
     let render_generics = bounded_generics(
         &input.generics,
-        &types,
-        quote!(::ccineud_ui::widget::Render),
+        &uniform(quote!(::ccineud_ui::widget::Render)),
     );
     let hit_test_generics = bounded_generics(
         &input.generics,
-        &types,
-        quote!(::ccineud_ui::widget::HitTest),
+        &uniform(quote!(::ccineud_ui::widget::HitTest)),
     );
-    let focus_generics =
-        bounded_generics(&input.generics, &types, quote!(::ccineud_ui::widget::Focus));
-    let click_generics = bounded_generics(
+    let focus_generics = bounded_generics(
         &input.generics,
-        &types,
-        quote!(
-            ::ccineud_ui::input::Click<#ctx>
-                + ::ccineud_ui::widget::HitTest
-                + ::ccineud_ui::widget::Focus
-        ),
+        &uniform(quote!(::ccineud_ui::widget::Focus)),
+    );
+    let (_, ty_generics, _) = input.generics.split_for_impl();
+    let self_ty = quote!(#name #ty_generics);
+    let click_generics = with_self_bound(
+        bounded_generics(&input.generics, &spec.click_bounds(ctx)),
+        &self_ty,
+        quote!(::ccineud_ui::widget::Focus),
     );
     let input_generics = bounded_generics(
         &input.generics,
-        &types,
-        quote!(::ccineud_ui::input::Input<#ctx>),
+        &uniform(quote!(::ccineud_ui::input::Input<#ctx>)),
     );
 
     let (measure_impl, measure_ty, measure_where) = measure_generics.split_for_impl();
@@ -106,6 +111,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     };
 
     let click_body = spec.click_body(&ctx_ident, &event_ident);
+    let input_body = spec.input_body(&ctx_ident, &event_ident);
     let clear_focus_body = spec.clear_focus_body();
 
     Ok(quote! {
@@ -116,7 +122,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
 
         impl #layout_impl ::ccineud_ui::widget::Layout for #name #layout_ty #layout_where {
-            fn layout(&mut self, _rect: ::ccineud_ui::__private::Rect, _cx: &mut ::ccineud_ui::widget::LayoutCtx) {
+            fn layout(&mut self, _rect: ::ccineud_ui::__private::Rect, _cx: &mut ::ccineud_ui::widget::LayoutCtx<'_>) {
                 todo!()
             }
         }
@@ -135,7 +141,6 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
         impl #focus_impl ::ccineud_ui::widget::Focus for #name #focus_ty #focus_where {
             fn clear_focus(&mut self) {
-                use ::ccineud_ui::widget::Focus as _;
                 #clear_focus_body
             }
 
@@ -146,35 +151,39 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
         impl #click_impl ::ccineud_ui::input::Click<#ctx> for #name #click_ty #click_where {
             fn on_click(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::ClickEvent) {
-                use ::ccineud_ui::input::Click as _;
-                use ::ccineud_ui::widget::Focus as _;
-                use ::ccineud_ui::widget::HitTest as _;
                 #click_body
             }
         }
 
         impl #input_impl ::ccineud_ui::input::Input<#ctx> for #name #input_ty #input_where {
-            fn on_input(&mut self, _ctx: &mut #ctx, _event: &::ccineud_ui::input::InputEvent) {
-                todo!()
+            fn on_input(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::InputEvent) {
+                #input_body
             }
         }
     })
 }
 
-fn bounded_generics(
-    generics: &Generics,
-    fields: &[Type],
-    bound: proc_macro2::TokenStream,
-) -> Generics {
+fn bounded_generics(generics: &Generics, fields: &[(Type, proc_macro2::TokenStream)]) -> Generics {
     let mut generics = generics.clone();
     if fields.is_empty() {
         return generics;
     }
     let where_clause = generics.make_where_clause();
-    for field in fields {
+    for (field, bound) in fields {
         let predicate: WherePredicate = parse_quote!(#field: #bound);
         where_clause.predicates.push(predicate);
     }
+    generics
+}
+
+/// Adds one more where predicate on the deriving type itself.
+fn with_self_bound(
+    mut generics: Generics,
+    self_ty: &proc_macro2::TokenStream,
+    bound: proc_macro2::TokenStream,
+) -> Generics {
+    let predicate: WherePredicate = parse_quote!(#self_ty: #bound);
+    generics.make_where_clause().predicates.push(predicate);
     generics
 }
 
@@ -204,6 +213,7 @@ struct FieldSpec {
     member: Member,
     ty: Type,
     click: Option<ClickSpec>,
+    input: Option<ExprPath>,
 }
 
 struct ClickSpec {
@@ -212,9 +222,9 @@ struct ClickSpec {
     no_child: bool,
 }
 
-struct IndexPath {
-    prefix: Vec<Ident>,
-}
+/// Shape of a `path` value; expansion goes through the field's
+/// `IndexedEvents`, so only the form is kept.
+struct IndexPath;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum FieldOwner {
@@ -306,7 +316,7 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
         let mut click = None;
         let mut path = None;
         let mut no_child = false;
-        let mut input = false;
+        let mut input = None;
         for attribute in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
             attribute.parse_nested_meta(|meta| {
                 if meta.path.is_ident("widget") {
@@ -320,8 +330,7 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 } else if meta.path.is_ident("no_child") {
                     no_child = true;
                 } else if meta.path.is_ident("on_input") {
-                    let _: ExprPath = meta.value()?.parse()?;
-                    input = true;
+                    input = Some(meta.value()?.parse::<ExprPath>()?);
                     widget = true;
                 } else {
                     return Err(meta.error("unknown `ui` attribute on a field"));
@@ -329,7 +338,9 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 Ok(())
             })?;
         }
-        if owner != FieldOwner::Struct && (click.is_some() || path.is_some() || no_child || input) {
+        if owner != FieldOwner::Struct
+            && (click.is_some() || path.is_some() || no_child || input.is_some())
+        {
             return Err(syn::Error::new_spanned(
                 field,
                 "handlers are not supported on enum variant fields",
@@ -358,6 +369,7 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 member,
                 ty: field.ty.clone(),
                 click,
+                input,
             });
         }
     }
@@ -389,20 +401,45 @@ impl WidgetSpec {
         !self.field_types().is_empty() || self.background.is_some()
     }
 
+    /// Where-clause bounds of the generated `on_click` for every widget field.
+    fn click_bounds(&self, ctx: &Type) -> Vec<(Type, proc_macro2::TokenStream)> {
+        let mut out = Vec::new();
+        match &self.shape {
+            Shape::Struct(fields) => {
+                for field in fields {
+                    out.push((field.ty.clone(), field.click_bound(ctx)));
+                }
+            }
+            Shape::Enum(variants) => {
+                for variant in variants {
+                    if let VariantKind::Tuple(fields) | VariantKind::Struct(fields) = &variant.kind
+                    {
+                        for field in fields {
+                            let ty = &field.ty;
+                            out.push((ty.clone(), quote!(::ccineud_ui::input::Click<#ctx>)));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn click_body(&self, ctx: &Ident, event: &Ident) -> proc_macro2::TokenStream {
+        let ctx_ty = &self.ctx;
         match &self.shape {
             Shape::Struct(fields) => {
                 let checks = fields
                     .iter()
                     .rev()
-                    .map(|field| field.click_check(ctx, event))
+                    .map(|field| field.click_check(ctx, &self.ctx, event))
                     .collect::<Vec<_>>();
                 let background = match &self.background {
                     Some(handler) => quote!(#handler(self, #ctx, #event);),
                     None => quote!(),
                 };
                 quote! {
-                    self.clear_focus();
+                    ::ccineud_ui::widget::Focus::clear_focus(self);
                     #(#checks)*
                     #background
                 }
@@ -410,10 +447,43 @@ impl WidgetSpec {
             Shape::Enum(variants) => {
                 let arms = variants
                     .iter()
-                    .map(|variant| variant.click_arm(ctx, event))
+                    .map(|variant| {
+                        variant.forward_arm(|binding| {
+                            quote!(::ccineud_ui::input::Click::<#ctx_ty>::on_click(#binding, #ctx, #event);)
+                        })
+                    })
                     .collect::<Vec<_>>();
                 quote! {
-                    self.clear_focus();
+                    ::ccineud_ui::widget::Focus::clear_focus(self);
+                    match self {
+                        #(#arms)*
+                    }
+                }
+            }
+        }
+    }
+
+    fn input_body(&self, ctx: &Ident, event: &Ident) -> proc_macro2::TokenStream {
+        let ctx_ty = &self.ctx;
+        match &self.shape {
+            Shape::Struct(fields) => {
+                let calls = fields
+                    .iter()
+                    .map(|field| field.input_call(ctx, ctx_ty, event));
+                quote! {
+                    #(#calls)*
+                }
+            }
+            Shape::Enum(variants) => {
+                let arms = variants
+                    .iter()
+                    .map(|variant| {
+                        variant.forward_arm(|binding| {
+                            quote!(::ccineud_ui::input::Input::<#ctx_ty>::on_input(#binding, #ctx, #event);)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                quote! {
                     match self {
                         #(#arms)*
                     }
@@ -427,17 +497,18 @@ impl WidgetSpec {
             Shape::Struct(fields) => {
                 let calls = fields.iter().map(|field| {
                     let member = &field.member;
-                    quote!(self.#member.clear_focus();)
+                    quote!(::ccineud_ui::widget::Focus::clear_focus(&mut self.#member);)
                 });
                 quote! {
                     #(#calls)*
                 }
             }
             Shape::Enum(variants) => {
-                let arms = variants
-                    .iter()
-                    .map(|variant| variant.clear_focus_arm())
-                    .collect::<Vec<_>>();
+                let arms = variants.iter().map(|variant| {
+                    variant.forward_arm(
+                        |binding| quote!(::ccineud_ui::widget::Focus::clear_focus(#binding);),
+                    )
+                });
                 quote! {
                     match self {
                         #(#arms)*
@@ -449,12 +520,22 @@ impl WidgetSpec {
 }
 
 impl FieldSpec {
-    fn click_check(&self, ctx: &Ident, event: &Ident) -> proc_macro2::TokenStream {
+    fn click_bound(&self, ctx: &Type) -> proc_macro2::TokenStream {
+        match &self.click {
+            Some(ClickSpec { path: Some(_), .. }) => quote!(::ccineud_ui::seq::IndexedEvents<#ctx>),
+            _ => quote!(
+                ::ccineud_ui::input::Click<#ctx>
+                    + ::ccineud_ui::widget::HitTest
+            ),
+        }
+    }
+
+    fn click_check(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
         let member = &self.member;
         let Some(click) = &self.click else {
             return quote! {
-                if self.#member.hit_test(#event.position) {
-                    self.#member.on_click(#ctx, #event);
+                if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
+                    ::ccineud_ui::input::Click::<#ctx_ty>::on_click(&mut self.#member, #ctx, #event);
                     return;
                 }
             };
@@ -463,31 +544,42 @@ impl FieldSpec {
         let target = if click.no_child {
             quote!()
         } else {
-            quote!(self.#member.on_click(#ctx, #event);)
+            quote!(::ccineud_ui::input::Click::<#ctx_ty>::on_click(&mut self.#member, #ctx, #event);)
         };
         match &click.path {
             None => quote! {
-                if self.#member.hit_test(#event.position) {
+                if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
                     #target
                     #method(self, #ctx, #event);
                     return;
                 }
             },
-            Some(path) => {
-                let collection = path.collection(member);
+            Some(_) => {
                 let target = if click.no_child {
                     quote!()
                 } else {
-                    quote!(#collection[index].on_click(#ctx, #event);)
+                    quote!(::ccineud_ui::seq::IndexedEvents::<#ctx_ty>::on_click_at(&mut self.#member, index, #ctx, #event);)
                 };
                 quote! {
-                    if let Some(index) = #collection.iter().rposition(|child| child.hit_test(#event.position)) {
+                    if let Some(index) = ::ccineud_ui::seq::IndexedEvents::<#ctx_ty>::hit_index(&self.#member, #event.position) {
                         #target
                         #method(self, #ctx, index, #event);
                         return;
                     }
                 }
             }
+        }
+    }
+
+    fn input_call(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
+        let member = &self.member;
+        let target = quote!(::ccineud_ui::input::Input::<#ctx_ty>::on_input(&mut self.#member, #ctx, #event););
+        match &self.input {
+            Some(method) => quote! {
+                #target
+                #method(self, #ctx, #event);
+            },
+            None => target,
         }
     }
 
@@ -499,15 +591,12 @@ impl FieldSpec {
     }
 }
 
-impl IndexPath {
-    fn collection(&self, member: &Member) -> proc_macro2::TokenStream {
-        let prefix = &self.prefix;
-        quote!(self.#member #(.#prefix)*)
-    }
-}
-
 impl VariantSpec {
-    fn click_arm(&self, ctx: &Ident, event: &Ident) -> proc_macro2::TokenStream {
+    /// Match arm that applies `call` to every widget field of the variant.
+    fn forward_arm(
+        &self,
+        call: impl Fn(&Ident) -> proc_macro2::TokenStream,
+    ) -> proc_macro2::TokenStream {
         let ident = &self.ident;
         match &self.kind {
             VariantKind::Unit => quote! {
@@ -517,7 +606,7 @@ impl VariantSpec {
                 let bindings = tuple_bindings(fields.len());
                 let calls = bindings
                     .iter()
-                    .map(|binding| quote!(#binding.on_click(#ctx, #event);))
+                    .map(|binding| call(binding))
                     .collect::<Vec<_>>();
                 quote! {
                     Self::#ident(#(#bindings),*) => {
@@ -532,43 +621,7 @@ impl VariantSpec {
                     .collect::<Vec<_>>();
                 let calls = bindings
                     .iter()
-                    .map(|binding| quote!(#binding.on_click(#ctx, #event);))
-                    .collect::<Vec<_>>();
-                quote! {
-                    Self::#ident { #(#bindings,)* .. } => {
-                        #(#calls)*
-                    },
-                }
-            }
-        }
-    }
-
-    fn clear_focus_arm(&self) -> proc_macro2::TokenStream {
-        let ident = &self.ident;
-        match &self.kind {
-            VariantKind::Unit => quote! {
-                Self::#ident => {},
-            },
-            VariantKind::Tuple(fields) => {
-                let bindings = tuple_bindings(fields.len());
-                let calls = bindings
-                    .iter()
-                    .map(|binding| quote!(#binding.clear_focus();))
-                    .collect::<Vec<_>>();
-                quote! {
-                    Self::#ident(#(#bindings),*) => {
-                        #(#calls)*
-                    },
-                }
-            }
-            VariantKind::Struct(fields) => {
-                let bindings = fields
-                    .iter()
-                    .filter_map(|field| field.binding().cloned())
-                    .collect::<Vec<_>>();
-                let calls = bindings
-                    .iter()
-                    .map(|binding| quote!(#binding.clear_focus();))
+                    .map(|binding| call(binding))
                     .collect::<Vec<_>>();
                 quote! {
                     Self::#ident { #(#bindings,)* .. } => {
@@ -588,9 +641,8 @@ fn tuple_bindings(count: usize) -> Vec<Ident> {
 
 impl Parse for IndexPath {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let mut prefix = Vec::new();
         while input.peek(Ident) {
-            prefix.push(input.parse::<Ident>()?);
+            input.parse::<Ident>()?;
             if input.peek(syn::Token![.]) {
                 input.parse::<syn::Token![.]>()?;
                 if !input.peek(Ident) {
@@ -612,7 +664,7 @@ impl Parse for IndexPath {
         if !input.is_empty() && !input.peek(syn::Token![,]) {
             return Err(input.error("`[..]` must be the last segment of `path`"));
         }
-        Ok(IndexPath { prefix })
+        Ok(IndexPath)
     }
 }
 
@@ -648,7 +700,7 @@ mod tests {
             "#,
         )
         .expect("path form must expand");
-        assert!(tokens.contains("rposition"));
+        assert!(tokens.contains("hit_index"));
         assert!(tokens.contains("on_tab"));
         assert!(tokens.contains("index"));
     }

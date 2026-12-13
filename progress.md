@@ -1443,3 +1443,43 @@ doc 注释一字未改（已脚本复核）；唯一被改写的文档行是 `te
 - **遗留**：控件与布局仍是 `todo!()`，真实 UI 还不可运行；标签顺序完全跟随 `workspace.docs`，本地
   重排与拖拽未实现；`DialogRequest` 的单槽语义与一帧延迟在实现对话框时需遵守；`Button` 无选中态，
   标签高亮留给后续控件扩展。
+
+## 阶段 21：三个 crate 框架的阻塞级问题修复
+
+- **范围**：审查 `modules/client`、`modules/ui`、`modules/ui-macros` 的代码框架后，修掉 9 个按现有签名/字段
+  无法实现框架自身承诺的问题。改动三个 crate、框架文档与 `progress.md`；函数体仍全部是 `todo!()`。
+- **基线**：`cargo check -p ccineud-ui -p ccineud-ui-macros -p ccineud-client --all-targets` 通过、
+  `cargo test -p ccineud-ui-macros -p ccineud-client` 全绿，所以没有编译级阻塞，以下都是契约/结构级问题。
+- **UI-1 文字度量**：`LayoutCtx` 改为 `LayoutCtx<'a> { scale, text: &'a dyn TextMetrics }`（阶段 18 去掉的
+  生命周期因此回来），容器在 `layout` 里重新 `measure` 子控件；`Painter: TextMetrics`，渲染期用
+  `cx.painter.measure(..)`。`RenderCtx` 不另带 `text`，否则 `HostPainter` 持有 `&mut H` 时无法再借 `&H`。
+- **UI-2 事件模型**：`Click<C>` 是按下（shell 在 `PointerButton { pressed: true }` 时合成 `ClickEvent`），
+  `Input<C>` 收到完整事件流；派生的 `on_input` 按声明顺序转发给所有 widget 字段，由叶子自己过滤，
+  `Button`/`Slider`/`Select` 不再需要可聚焦。契约补一句：每个节点的 `on_click` 都先自检命中。
+- **UI-3 交互状态字段**：`Select` 加 `open: bool` 与 `popup: Rect`（`layout` 算好），`Slider` 加
+  `dragging: bool`。
+- **MAC-1 下标分派**：`seq.rs` 新增 `IndexedEvents<C>`（`hit_index`/`on_click_at`），为 `Vec<T>` 实现，
+  `Box` 与 `Row`/`Columns`/`Stack`/`Dialog`/`Region` 转发；`path` 字段只对**字段类型**加
+  `IndexedEvents<C>` 上界并用全限定调用，不再直接索引元素，泛型元素类型因此能展开（旧的
+  `rposition` + 下标访问在 `Vec<T>` 上推不出 `T: HitTest`）。`IndexPath` 退化为纯形状校验。
+- **生成代码的稳健性**：所有转发改为全限定调用（`Click::<C>::on_click`、`HitTest::hit_test`、
+  `Focus::clear_focus`、`Input::<C>::on_input`），`Click` 的 impl 另加 `Self: Focus` 上界；不再依赖
+  `use Trait as _`，泛型字段不会在方法解析上歧义。
+- **CL-1 宿主缝**：`ClientHost: RenderApi + ccineud_ui::TextMetrics`；`HostPainter` 转发 `measure`。
+- **CL-2 错误入口**：新增 `Shell::on_failure(message)`，`main_loop` 的 `SessionError`/`ApplyError` 与
+  `on_server_message` 的 `Fatal` 共用。
+- **CL-3 对话框闭环**：三个表单各加 `confirm`/`cancel` 按钮与 handler，`NewDocumentForm.pack` 加
+  `on_pack`（排队 `ListPresets`），`MessageDialog` 加 `close: Option<Button>`，工具栏加 `save_as`
+  （`DialogRequest::SaveAs` 的来源）。
+- **CL-4 建造与视图**：`BuildPanel` 给 `select`/`place` 加 handler，新增 `palette: Vec<Button>`
+  （`path = [..]`）与 `ShellState::palette: Vec<RegistryId<ElementDef>>`；工具栏加 `view` 切换
+  `ViewState.kind`；键盘/文本事件同时交给活动文档的 `ViewState::input`。
+- **CL-5 草稿**：`ViewState` 加 `draft: Option<Draft>`，新增 `Draft`（移动元件/连线/框选）。
+- **CL-6 死变体**：删除 `DialogState::Custom(Box<dyn Widget<ShellState>>)`——`ShellState` 私有且无设置
+  入口，crate 外无法构造。
+- **测试**：`modules/client/tests/widget_ui.rs` 新增泛型 `path` 展开与 `on_input` 转发用例（11 passed）；
+  `modules/ui-macros` 单测 14 passed（`rposition` 断言改为 `hit_index`）；`cargo clippy` 无 error；
+  `rustfmt --check` 通过；三个 crate 仍无 `unsafe`/`Rc`/`Arc`/`Cell`/`RefCell`，`cargo tree` 依赖方向不变。
+- **遗留**：`IndexedEvents for Vec<T>` 等新 trait 的函数体仍是 `todo!()`；`path` 前缀只做形状校验，索引
+  由字段的 `IndexedEvents` 转发决定（自定义容器有多个子集合时无法按前缀区分）；`ShellState::palette`
+  的刷新与 `ViewState::draft` 的具体状态机留给实现阶段。
