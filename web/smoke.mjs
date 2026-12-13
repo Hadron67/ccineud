@@ -23,6 +23,8 @@ const EXPECTED_IMPORTS = [
   "gl_link_program",
   "gl_get_program_parameter",
   "gl_use_program",
+  "gl_get_uniform_location",
+  "gl_uniform_matrix_4fv",
   "gl_create_buffer",
   "gl_bind_buffer",
   "gl_buffer_data",
@@ -86,6 +88,7 @@ function mockEnvironment() {
     drawArrays: [],
     texImage2D: [],
     useProgram: [],
+    uniforms: [],
     clear: [],
     viewport: [],
   };
@@ -117,6 +120,15 @@ function mockEnvironment() {
     gl_use_program(program) {
       currentProgram = program;
       calls.useProgram.push(program);
+    },
+    gl_get_uniform_location(program, ptr, length) {
+      assert(program > 0, "a uniform needs a linked program");
+      assert.equal(text(ptr, length), "u_transform");
+      return nextHandle++;
+    },
+    gl_uniform_matrix_4fv(location, transpose, ptr) {
+      const values = [...new Float32Array(memory.buffer, ptr, 16)];
+      calls.uniforms.push({ program: currentProgram, location, transpose, values });
     },
     gl_create_buffer() {
       return nextHandle++;
@@ -248,6 +260,10 @@ async function run() {
   for (const source of calls.shaderSources.values()) {
     assert(source.startsWith("#version 300 es"), "shaders must be GLSL 300 es");
   }
+  const transformed = [...calls.shaderSources.values()].filter((source) =>
+    source.includes("uniform mat4 u_transform"),
+  );
+  assert.equal(transformed.length, 2, "both vertex shaders take the transform uniform");
   assert(calls.attachments.length === 4, "each program attaches two shaders");
   for (const [program, shader] of calls.attachments) {
     assert(program > 0 && shader > 0, "gl_attach_shader must get stable non-zero handles");
@@ -274,20 +290,54 @@ async function run() {
   assert(textDraws.every((entry) => entry.upload), "each text draw follows a vertex upload");
   const shapeBatches = shapeDraws.map((entry) => entry.upload);
   const textBatches = textDraws.map((entry) => entry.upload);
-  assert(shapeBatches.every((entry) => entry.data.length % 7 === 0), "shape vertices are 7 floats");
+  assert(shapeBatches.every((entry) => entry.data.length % 8 === 0), "shape vertices are 8 floats");
   assert(
     textBatches.some((entry) => entry.data.length === 6 * 8),
     "one text run is one six-vertex quad",
   );
+  for (const batch of shapeBatches) {
+    for (let index = 0; index < batch.data.length; index += 8) {
+      assert(Number.isFinite(batch.data[index + 3]), "shape vertices carry a projective w");
+    }
+  }
   for (const batch of textBatches) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
     for (let index = 0; index < batch.data.length; index += 8) {
       assert(Number.isFinite(batch.data[index]), "text x is finite");
       assert(Number.isFinite(batch.data[index + 1]), "text y is finite");
-      assert(
-        Math.abs(batch.data[index]) <= 1 && Math.abs(batch.data[index + 1]) <= 1,
-        "text vertices are in clip space",
-      );
+      minX = Math.min(minX, batch.data[index]);
+      maxX = Math.max(maxX, batch.data[index]);
+      minY = Math.min(minY, batch.data[index + 1]);
+      maxY = Math.max(maxY, batch.data[index + 1]);
     }
+    assert(Math.abs(maxX - minX - LOGICAL_WIDTH) < 1e-4, "text quads use logical pixels");
+    assert(Math.abs(maxY - minY - LOGICAL_HEIGHT) < 1e-4, "text quads use logical pixels");
+  }
+  assert.equal(calls.uniforms.length, calls.drawArrays.length, "every draw uploads the transform");
+  assert(
+    calls.uniforms.every((entry) => entry.location > 0 && entry.transpose === 0),
+    "the matrix uploads are column-major and use real locations",
+  );
+  assert(
+    calls.uniforms.some((entry) => entry.program === shapeProgram),
+    "the shape program gets the transform",
+  );
+  assert(
+    calls.uniforms.some((entry) => entry.program === textProgram),
+    "the text program gets the transform",
+  );
+  const screen = [2 / 800, 0, 0, 0, 0, -2 / 600, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1];
+  assert(
+    calls.uniforms.some((entry) =>
+      entry.values.every((value, index) => Math.abs(value - screen[index]) < 1e-6),
+    ),
+    "the screen matrix is uploaded unmodified",
+  );
+  for (const entry of calls.uniforms) {
+    assert.equal(entry.values.length, 16, "a transform is 16 floats");
   }
   assert(calls.texImage2D.length > 0, "text raster pixels are uploaded as a texture");
   for (const upload of calls.texImage2D) {

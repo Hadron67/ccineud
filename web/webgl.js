@@ -31,6 +31,7 @@ export function createWebGLImports(gl, options) {
   const buffers = handleTable();
   const vaos = handleTable();
   const textures = handleTable();
+  const uniforms = handleTable();
 
   let sharedCanvas = null;
   const rasters = [null];
@@ -158,6 +159,22 @@ export function createWebGLImports(gl, options) {
     },
     gl_use_program(program) {
       gl.useProgram(programs.get(program));
+    },
+    gl_get_uniform_location(program, ptr, len) {
+      const object = programs.get(program);
+      const name = readString(ptr, len);
+      if (!object || name === null) {
+        return 0;
+      }
+      return uniforms.add(gl.getUniformLocation(object, name));
+    },
+    gl_uniform_matrix_4fv(location, transpose, ptr) {
+      const object = uniforms.get(location);
+      const values = readFloats(ptr, 16 * 4);
+      if (!object || !values) {
+        return;
+      }
+      gl.uniformMatrix4fv(object, transpose !== 0, values);
     },
     gl_create_buffer() {
       return buffers.add(gl.createBuffer());

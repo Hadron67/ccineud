@@ -19,6 +19,8 @@ extern "C" {
     fn gl_link_program(program: u32);
     fn gl_get_program_parameter(program: u32, pname: u32) -> i32;
     fn gl_use_program(program: u32);
+    fn gl_get_uniform_location(program: u32, ptr: *const u8, len: u32) -> u32;
+    fn gl_uniform_matrix_4fv(location: u32, transpose: u32, ptr: *const f32);
     fn gl_create_buffer() -> u32;
     fn gl_bind_buffer(target: u32, buffer: u32);
     fn gl_buffer_data(target: u32, ptr: *const u8, byte_len: u32, usage: u32);
@@ -116,6 +118,16 @@ pub fn program_parameter(program: u32, pname: u32) -> i32 {
 /// Makes `program` current.
 pub fn use_program(program: u32) {
     unsafe { gl_use_program(program) }
+}
+
+/// Looks up a uniform of a linked program; `0` means the location is missing.
+pub fn uniform_location(program: u32, name: &str) -> u32 {
+    unsafe { gl_get_uniform_location(program, name.as_ptr(), name.len() as u32) }
+}
+
+/// Uploads one column-major 4×4 matrix to `location`.
+pub fn uniform_matrix_4fv(location: u32, values: &[f32; 16]) {
+    unsafe { gl_uniform_matrix_4fv(location, 0, values.as_ptr()) }
 }
 
 /// Creates a buffer object; `0` means failure.

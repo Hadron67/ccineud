@@ -5,10 +5,12 @@
 //! or text. There is no camera object, no texture, no shader and no state
 //! machine; a backend may be Canvas2D, WebGL2 or a native GL wrapper.
 //!
-//! Vertices and text anchors are four-dimensional projective coordinates. The
-//! backend computes `m * pos` with the current [`Mat4`] and then divides by
-//! `w`. Clip space is x, y in `[-1, 1]` with y up, and z in `[-1, 1]` as in
-//! GLSL/WebGL. A vertex with `w <= 0` or a non-finite coordinate is dropped.
+//! Vertices are four-dimensional projective coordinates; text anchors are
+//! points. The backend computes `m * pos` with the current [`Mat4`] and then
+//! divides by `w`; a WebGL2 backend leaves both to its vertex shader and to
+//! GL. Clip space is x, y in `[-1, 1]` with y up, and z in `[-1, 1]` as in
+//! GLSL/WebGL. A vertex with `w <= 0` or a non-finite coordinate is clipped
+//! away.
 
 use ccineud_ui::paint::{Painter, SurfaceId, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -100,7 +102,7 @@ pub struct Vertex {
     pub color: Rgba,
 }
 
-/// Horizontal alignment of a text anchor in screen space.
+/// Horizontal alignment of a text anchor along the current space's x axis.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     /// Left edge at the anchor.
@@ -114,7 +116,7 @@ pub enum TextAlign {
 /// One text run submitted to [`RenderApi::draw_text`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextRun<'a> {
-    /// Anchor position; transformed by the current matrix.
+    /// Anchor point; transformed by the current matrix (`w` is ignored).
     pub pos: Vec4<f32>,
     /// Text to rasterize.
     pub text: &'a str,
@@ -122,7 +124,7 @@ pub struct TextRun<'a> {
     pub size: f32,
     /// Text colour.
     pub color: Rgba,
-    /// Alignment in screen space.
+    /// Alignment offset applied to the anchor in the current space.
     pub align: TextAlign,
 }
 

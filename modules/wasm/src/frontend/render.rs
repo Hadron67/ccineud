@@ -1,17 +1,17 @@
 //! WebGL2 implementation of the client's drawing seam.
 //!
 //! The renderer owns two programs (untextured shapes and alpha-masked text),
-//! their vertex arrays and the rasterized text cache. All coordinate math —
-//! the current matrix, the perspective divide and the screen-space text
-//! placement — happens here; the shaders only receive clip-space vertices and
-//! the text shader has no matrix uniform.
+//! their vertex arrays, the transform uniform and the rasterized text cache.
+//! Rust only assembles geometry and text quads in the current space (logical
+//! pixels under the screen matrix); each vertex shader multiplies them by
+//! `u_transform`, and GL performs clipping and the perspective divide.
 //!
 //! Text is the one primitive WebGL cannot produce: the glyph bitmaps come from
 //! the platform's Canvas2D rasterizer as white RGBA pixels. The renderer uploads
 //! them into a linear-filtered, clamp-to-edge texture and samples only the alpha
 //! channel, so the vertex colour tints the glyphs.
 
-use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex, Viewport};
+use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextAlign, TextRun, Vertex, Viewport};
 use ccineud_client::host::{ClientHost, CursorIcon};
 use ccineud_ui::paint::{Size, TextMetrics};
 use ccineud_util::math::Rgba;
@@ -22,12 +22,16 @@ use crate::frontend::imports;
 /// Most rasterized text runs kept before the oldest texture is dropped.
 const TEXT_CACHE_LIMIT: usize = 64;
 
+/// Uniform name shared by both vertex shaders.
+const TRANSFORM_UNIFORM: &str = "u_transform";
+
 const SHAPE_VERTEX: &str = r#"#version 300 es
-layout(location = 0) in vec3 a_pos;
+uniform mat4 u_transform;
+layout(location = 0) in vec4 a_pos;
 layout(location = 1) in vec4 a_color;
 out vec4 v_color;
 void main() {
-    gl_Position = vec4(a_pos, 1.0);
+    gl_Position = u_transform * a_pos;
     v_color = a_color;
 }
 "#;
@@ -42,13 +46,14 @@ void main() {
 "#;
 
 const TEXT_VERTEX: &str = r#"#version 300 es
+uniform mat4 u_transform;
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec4 a_color;
 out vec2 v_uv;
 out vec4 v_color;
 void main() {
-    gl_Position = vec4(a_pos, 0.0, 1.0);
+    gl_Position = u_transform * vec4(a_pos, 0.0, 1.0);
     v_uv = a_uv;
     v_color = a_color;
 }
@@ -85,11 +90,13 @@ impl TextTexture {
 
 /// WebGL2 drawing backend of the client.
 pub struct Renderer {
-    transform: Mat4,
+    transform: [f32; 16],
     depth: bool,
     viewport: Viewport,
     shape_program: u32,
     text_program: u32,
+    shape_transform: u32,
+    text_transform: u32,
     shape_vao: u32,
     shape_vbo: u32,
     text_vao: u32,
@@ -105,18 +112,25 @@ impl Renderer {
     pub fn new() -> Result<Renderer, ()> {
         let shape_program = build_program(SHAPE_VERTEX, SHAPE_FRAGMENT).ok_or(())?;
         let text_program = build_program(TEXT_VERTEX, TEXT_FRAGMENT).ok_or(())?;
-        let (shape_vao, shape_vbo) = create_mesh(&[(0, 3, 0), (1, 4, 3 * 4)], 7 * 4).ok_or(())?;
+        let shape_transform = imports::uniform_location(shape_program, TRANSFORM_UNIFORM);
+        let text_transform = imports::uniform_location(text_program, TRANSFORM_UNIFORM);
+        if shape_transform == 0 || text_transform == 0 {
+            return Err(());
+        }
+        let (shape_vao, shape_vbo) = create_mesh(&[(0, 4, 0), (1, 4, 4 * 4)], 8 * 4).ok_or(())?;
         let (text_vao, text_vbo) =
             create_mesh(&[(0, 2, 0), (1, 2, 2 * 4), (2, 4, 4 * 4)], 8 * 4).ok_or(())?;
         imports::enable(abi::BLEND);
         imports::blend_func(abi::SRC_ALPHA, abi::ONE_MINUS_SRC_ALPHA);
         imports::depth_func(abi::LEQUAL);
         Ok(Renderer {
-            transform: Mat4::IDENTITY,
+            transform: matrix_values(&Mat4::IDENTITY),
             depth: false,
             viewport: Viewport::default(),
             shape_program,
             text_program,
+            shape_transform,
+            text_transform,
             shape_vao,
             shape_vbo,
             text_vao,
@@ -214,13 +228,16 @@ impl Renderer {
     }
 }
 
-/// Whether a transformed vertex can be divided by `w` and drawn.
-fn valid(vertex: Vec4<f32>) -> bool {
-    vertex.x.is_finite()
-        && vertex.y.is_finite()
-        && vertex.z.is_finite()
-        && vertex.w.is_finite()
-        && vertex.w > 0.0
+/// Flattens a column-major matrix into the order `uniformMatrix4fv` expects.
+fn matrix_values(transform: &Mat4) -> [f32; 16] {
+    let mut values = [0.0; 16];
+    for (index, column) in transform.cols.iter().enumerate() {
+        values[index * 4] = column.x;
+        values[index * 4 + 1] = column.y;
+        values[index * 4 + 2] = column.z;
+        values[index * 4 + 3] = column.w;
+    }
+    values
 }
 
 /// Compiles and links one program; `None` means the platform reported failure.
@@ -281,7 +298,7 @@ impl RenderApi for Renderer {
     }
 
     fn set_transform(&mut self, transform: &Mat4) {
-        self.transform = *transform;
+        self.transform = matrix_values(transform);
     }
 
     fn set_depth_test(&mut self, enabled: bool) {
@@ -294,28 +311,20 @@ impl RenderApi for Renderer {
             Primitive::Lines => (2, abi::LINES),
         };
         self.vertex_buf.clear();
-        let mut start = 0;
-        while start + group <= vertices.len() {
-            let base = self.vertex_buf.len();
-            for vertex in &vertices[start..start + group] {
-                let clip = self.transform.transform(vertex.pos);
-                if !valid(clip) {
-                    self.vertex_buf.truncate(base);
-                    break;
-                }
+        for chunk in vertices.chunks_exact(group) {
+            for vertex in chunk {
                 let color = abi::color(vertex.color);
-                let w = 1.0 / clip.w;
                 self.vertex_buf.extend_from_slice(&[
-                    clip.x * w,
-                    clip.y * w,
-                    clip.z * w,
+                    vertex.pos.x,
+                    vertex.pos.y,
+                    vertex.pos.z,
+                    vertex.pos.w,
                     color[0],
                     color[1],
                     color[2],
                     color[3],
                 ]);
             }
-            start += group;
         }
         if self.vertex_buf.is_empty() {
             return;
@@ -324,33 +333,26 @@ impl RenderApi for Renderer {
         imports::bind_buffer(abi::ARRAY_BUFFER, self.shape_vbo);
         imports::buffer_data(abi::ARRAY_BUFFER, &self.vertex_buf, abi::DYNAMIC_DRAW);
         imports::use_program(self.shape_program);
+        imports::uniform_matrix_4fv(self.shape_transform, &self.transform);
         self.apply_depth();
-        imports::draw_arrays(mode, 0, (self.vertex_buf.len() / 7) as i32);
+        imports::draw_arrays(mode, 0, (self.vertex_buf.len() / 8) as i32);
     }
 
     fn draw_text(&mut self, text: &TextRun<'_>) {
-        if text.text.is_empty() || self.viewport.width <= 0.0 || self.viewport.height <= 0.0 {
+        if text.text.is_empty() {
             return;
         }
-        let anchor = self.transform.transform(text.pos);
-        if !valid(anchor) {
-            return;
-        }
-        let ndc_x = anchor.x / anchor.w;
-        let ndc_y = anchor.y / anchor.w;
         let Some((texture, width, height, baseline)) = self.text_texture(text.text, text.size)
         else {
             return;
         };
 
-        let x = (ndc_x + 1.0) * 0.5 * self.viewport.width;
-        let y = (1.0 - ndc_y) * 0.5 * self.viewport.height;
         let left = match text.align {
-            TextAlign::Left => x,
-            TextAlign::Center => x - width * 0.5,
-            TextAlign::Right => x - width,
+            TextAlign::Left => text.pos.x,
+            TextAlign::Center => text.pos.x - width * 0.5,
+            TextAlign::Right => text.pos.x - width,
         };
-        let top = y - baseline;
+        let top = text.pos.y - baseline;
         let right = left + width;
         let bottom = top + height;
         let color = abi::color(text.color);
@@ -364,22 +366,8 @@ impl RenderApi for Renderer {
         ];
         self.vertex_buf.clear();
         for (px, py, u, v) in corners {
-            let clip = self.transform.transform(Vec4::point(px, py, 0.0));
-            if !valid(clip) {
-                self.vertex_buf.clear();
-                return;
-            }
-            let w = 1.0 / clip.w;
-            self.vertex_buf.extend_from_slice(&[
-                clip.x * w,
-                clip.y * w,
-                u,
-                v,
-                color[0],
-                color[1],
-                color[2],
-                color[3],
-            ]);
+            self.vertex_buf
+                .extend_from_slice(&[px, py, u, v, color[0], color[1], color[2], color[3]]);
         }
 
         imports::bind_vertex_array(self.text_vao);
@@ -387,6 +375,7 @@ impl RenderApi for Renderer {
         imports::buffer_data(abi::ARRAY_BUFFER, &self.vertex_buf, abi::DYNAMIC_DRAW);
         imports::bind_texture(abi::TEXTURE_2D, texture);
         imports::use_program(self.text_program);
+        imports::uniform_matrix_4fv(self.text_transform, &self.transform);
         self.apply_depth();
         imports::draw_arrays(abi::TRIANGLES, 0, (self.vertex_buf.len() / 8) as i32);
     }

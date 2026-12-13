@@ -56,6 +56,8 @@ gl_attach_shader(program, shader)
 gl_link_program(program)
 gl_get_program_parameter(program, pname) -> i32
 gl_use_program(program)
+gl_get_uniform_location(program, ptr, len) -> u32
+gl_uniform_matrix_4fv(location, transpose, ptr)
 gl_create_buffer() -> u32
 gl_bind_buffer(target, buffer)
 gl_buffer_data(target, ptr, byte_len, usage)
@@ -94,20 +96,22 @@ text_raster_pixels(handle, out_ptr, out_len)
 text_raster_release(handle)
 ```
 
-`gl_create_*` 返回 JS 句柄表下标，`0` 表示失败。`webgl.js` 维护五张表（shader/program/buffer/VAO/texture）和一张文本光栅表；`gl_delete_texture` 清槽。
+`gl_create_*` 返回 JS 句柄表下标，`0` 表示失败。`webgl.js` 维护六张表（shader/program/buffer/VAO/texture/uniform location）和一张文本光栅表；`gl_delete_texture` 清槽。
 
 ## WebGL2 渲染器
 
-`Renderer` 实现 `RenderApi + TextMetrics + ClientHost`，由 `Front` 长期持有。两个 GLSL 300 es 程序：
+`Renderer` 实现 `RenderApi + TextMetrics + ClientHost`，由 `Front` 长期持有。两个 GLSL 300 es 程序，各带一个 `uniform mat4 u_transform`：
 
-- shape 顶点 `[x, y, z, r, g, b, a]`，每顶点 7 个 f32；
+- shape 顶点 `[x, y, z, w, r, g, b, a]`，每顶点 8 个 f32；
 - text 顶点 `[x, y, u, v, r, g, b, a]`，每顶点 8 个 f32。
 
-属性位置用 `layout(location = N)` 固定，不查 location。文本 shader 没有矩阵 uniform，顶点已经是 clip 坐标；片元输出 `vec4(v_color.rgb, v_color.a * texture(u_texture, v_uv).a)`，文字纹理只提供 alpha。shape 顶点每三个一组、line 每两个一组；任一点矩阵变换后非有限或 `w <= 0` 则整组丢弃，其余点除以 `w` 后打包上传。混合为 `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`，深度函数 `LEQUAL`，初始深度关闭。
+属性位置用 `layout(location = N)` 固定，不查 location。顶点给在当前空间：屏幕矩阵下就是逻辑像素（y 向下、z 进深度）。顶点着色器做 `gl_Position = u_transform * a_pos`（shape 直接乘四维坐标，text 补 `z = 0, w = 1`），矩阵乘法、齐次除法、`w <= 0` 与越界裁剪都由顶点着色器与 GL 完成，Rust 不再变换、过滤或整组丢弃顶点；尾组不足一个三角形/线段时仍不提交。片元输出 `vec4(v_color.rgb, v_color.a * texture(u_texture, v_uv).a)`，文字纹理只提供 alpha。混合为 `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`，深度函数 `LEQUAL`，初始深度关闭。
 
-文本缓存按 `(text, size, viewport.scale)` 命中，最多 64 条；满时删除最旧纹理。锚点用当前矩阵变换后转回逻辑像素，按 `TextAlign` 求左边界，quad 顶边为 `anchor_y - baseline`，六个逻辑角点再逐个变换到 clip 空间；像素首行是文字顶部，因此顶边 `v = 0`、底边 `v = 1`。`TextMetrics::measure` 的宽来自 `measure_text`、高取 `size`。
+`u_transform` 在链接后各查一次位置（任一取不到即渲染器初始化失败），每次 `draw`/`draw_text` 在 `use_program` 后用 `gl_uniform_matrix_4fv` 按列主序上传（`transpose = 0`，与 GLSL `mat4` 内存布局一致），因此当前变换变化不需要在 Rust 侧做矩阵乘法。
 
-`begin_frame` 保存 viewport 并用 `width * scale` 调 `gl_viewport`；`end_frame`/`send` 是 no-op（本轮没有连接）；`set_cursor` 转发导入。`HostPainter` 只负责把 UI 的 rect/line/text 变成 `RenderApi` 顶点与文本调用，矩阵、齐次除法和 NDC 计算都在 Rust 完成。
+文本缓存按 `(text, size, viewport.scale)` 命中，最多 64 条；满时删除最旧纹理。锚点与 quad 都留在当前空间：按 `TextAlign` 在逻辑像素下求左边界，quad 顶边为 `anchor_y - baseline`，六个角点写 `w = 1` 后直接上传，由同一矩阵变换；`TextRun.pos.w` 不参与。像素首行是文字顶部，因此顶边 `v = 0`、底边 `v = 1`。`TextMetrics::measure` 的宽来自 `measure_text`、高取 `size`。
+
+`begin_frame` 保存 viewport 并用 `width * scale` 调 `gl_viewport`；`end_frame`/`send` 是 no-op（本轮没有连接）；`set_cursor` 转发导入。`HostPainter` 只负责把 UI 的 rect/line/text 变成当前空间的 `RenderApi` 顶点与文本调用；矩阵乘法、齐次除法与文本随矩阵的变换都在顶点着色器完成。
 
 ## 文本光栅缝
 
@@ -127,7 +131,7 @@ node web/serve.mjs   # 127.0.0.1:8099
 
 `web/build.mjs` 运行同一条 cargo 命令，并把 `ccineud-front.wasm`、`ccineud-server.wasm` 拷到 `web/pkg/`；`web/pkg/` 已加入 `.gitignore`。页面必须经 HTTP 提供，`web/serve.mjs` 为零依赖静态服务器：`.wasm` 返回 `application/wasm`，`cache-control: no-store`，并阻止目录穿越。
 
-`web/smoke.mjs` 用 Node mock 全部 40 个 `env` 导入实例化 front：断言导入/导出集合、`init(800,600,1)` 与 `frame` 成功、首帧发生 shape 与 text 绘制、shader 源码为 GLSL 300 es、GL 句柄非零且稳定、文本顶点在 clip 空间的 `[-1,1]`、纹理上传发生；随后实例化 server 并断言 boot 返回 `1`、两个实例的 memory 不同。
+`web/smoke.mjs` 用 Node mock 全部 42 个 `env` 导入实例化 front：断言导入/导出集合、`init(800,600,1)` 与 `frame` 成功、首帧发生 shape 与 text 绘制、shader 源码为 GLSL 300 es 且两个顶点 shader 都含 `u_transform`、GL 句柄非零且稳定、每次绘制前上传 800×600 的屏幕矩阵、文本顶点是逻辑像素（quad 宽高等于 mock 的度量结果）、纹理上传发生；随后实例化 server 并断言 boot 返回 `1`、两个实例的 memory 不同。
 
 ## Headless 验证
 
@@ -148,6 +152,7 @@ node web/serve.mjs   # 127.0.0.1:8099
 - 只支持单行文本；`fillText` 不处理换行，`TextRun` 没有 baseline 字段，固定 alphabetic 基线。
 - `Primitive::Lines` 使用 WebGL 固定 1 像素线宽；粗线必须由调用方拆三角形，UI 的 `Painter::line` 已经这样做。
 - WebGL2 是硬要求，不提供 WebGL1/Canvas2D 回退；context 创建失败或 shader 失败时显示错误覆盖层并停帧。
+- 顶点裁剪与齐次除法交给 GL：Rust 不再按 `w <= 0` 或非有限坐标过滤整组；文本锚点按点处理（`TextRun.pos.w` 不参与），对齐在矩阵之前施加，文本随矩阵旋转/缩放。
 - 只接 resize、指针移动/按下/抬起/离开与时钟；没有键盘、文本输入、滚轮和 IME。
 - 没有 WebSocket/消息协议、`Connected`/`Message` 事件、worker 与前端通信、资源包加载；`Client::main_loop` 收到文档类消息时显示最小 failure 状态，不调用 `workspace::apply`。
 - 没有文档镜像、世界/单线图视图、游戏标签与游戏面板；欢迎页两个按钮的 handler 为空，对话框与请求留待服务端/表单轮次。
@@ -157,6 +162,6 @@ node web/serve.mjs   # 127.0.0.1:8099
 
 - 不用 wasm-bindgen、不引入 npm 依赖：Rust 用 `#[link(wasm_import_module = "env")] extern "C"` 声明导入，JS 用 `WebAssembly.instantiate` 的 `env` 对象提供。所有 WebGL 状态与绘制都从 wasm 发起。
 - `unsafe` 只出现在 `frontend/imports.rs` 的 extern 声明/调用（文件级 `allow`）和两个 bin 的 `#[no_mangle]` 导出函数（逐函数 `allow`）；`lib.rs`、`frontend/mod.rs`、`render.rs`、`abi.rs` 不含 `unsafe`。没有 `Rc`、`Arc`、`Cell`、`RefCell`。
-- WebGL2-first：`RenderApi` 以投影矩阵、齐次坐标和 clip 空间为中心，WebGL2 能直接消费；若先做 Canvas2D 后端，反而要在 JS 或 Rust 里重做透视除法、深度与三角形装配，而且未来三维地图仍要 WebGL2。Canvas2D 仅保留为字形光栅器，UI 绘制始终由 wasm 的 WebGL 渲染器完成。
-- 矩阵、齐次除法和屏幕空间文字定位都在 Rust；shader 只接收 clip 坐标，不上传 `Mat4`。
+- WebGL2-first：`RenderApi` 以投影矩阵、齐次坐标和 clip 空间为中心，WebGL2 顶点着色器能直接消费；Canvas2D 没有顶点着色器，先做 Canvas2D 后端反而要在 JS 或 Rust 里重做透视除法、深度与三角形装配，而且未来三维地图仍要 WebGL2。Canvas2D 仅保留为字形光栅器，UI 绘制始终由 wasm 的 WebGL 渲染器完成。
+- 矩阵乘法、齐次除法与裁剪在顶点着色器/GL 完成：Rust 只按当前空间（屏幕矩阵下即逻辑像素）打包顶点与文本 quad 并上传 `u_transform`，文本与几何共用同一矩阵，因此文本也会随视图矩阵旋转、缩放。
 - GL 对象释放：文档没有 `gl_delete_shader`/`gl_delete_program` 导入，编译/链接失败时由 JS 删除对象并打印 info log；wasm 通过 `get_*_parameter` 判定失败并返回状态 `3`。

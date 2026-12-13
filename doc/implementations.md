@@ -45,9 +45,9 @@ flowchart
 
 ### wasm 平台层与 WebGL2-first
 
-web 端不再等待 `modules/lib`：`modules/wasm` 直接以 `ccineud-client` 的 `ClientHost`/`RenderApi` 为宿主缝，`ccineud-front` 在主线程运行 `Client`，`ccineud-server` 作为第二个 wasm 实例在 worker 中占位。本仓库不引入 wasm-bindgen 或 npm 依赖，Rust 用 `#[link(wasm_import_module = "env")] extern "C"` 声明导入，JS 用 `WebAssembly.instantiate` 的 `env` 对象提供；所有 WebGL 状态、三角形装配、投影矩阵与齐次除法都在 Rust/wasm 内完成，JS 只做参数转接和同步读取内存。
+web 端不再等待 `modules/lib`：`modules/wasm` 直接以 `ccineud-client` 的 `ClientHost`/`RenderApi` 为宿主缝，`ccineud-front` 在主线程运行 `Client`，`ccineud-server` 作为第二个 wasm 实例在 worker 中占位。本仓库不引入 wasm-bindgen 或 npm 依赖，Rust 用 `#[link(wasm_import_module = "env")] extern "C"` 声明导入，JS 用 `WebAssembly.instantiate` 的 `env` 对象提供；所有 WebGL 状态、图元装配、文本 quad 与矩阵上传都在 Rust/wasm 内完成，JS 只做参数转接和同步读取内存；矩阵乘法、齐次除法与裁剪由顶点着色器和 GL 完成。
 
-平台层选择 WebGL2-first，而不是“Canvas2D 先跑通”：`RenderApi` 以 `Mat4`、齐次坐标和 clip 空间为中心，WebGL2 能直接消费这些顶点；Canvas2D 后端反而要在 JS 或 Rust 里重做透视除法、深度、三角形装配和状态缓存，而三维地图最终仍需要 WebGL2。Canvas2D 只保留为字形光栅器：WebGL 没有字体光栅器，JS 把单行文字画成白色 RGBA 位图，wasm 创建纹理、构造 quad、着色并只采样 alpha；UI 的矩形、线条和文字四边形仍全部由 wasm 的 WebGL 渲染器绘制。这与“Canvas2D 先跑通”不矛盾：没有把 UI 绘制交给 Canvas2D，只是把字体度量与光栅留在平台层。
+平台层选择 WebGL2-first，而不是“Canvas2D 先跑通”：`RenderApi` 以 `Mat4`、齐次坐标和 clip 空间为中心，WebGL2 顶点着色器能直接消费这些顶点；Canvas2D 没有顶点着色器，后端反而要在 JS 或 Rust 里重做透视除法、深度、三角形装配和状态缓存，而三维地图最终仍需要 WebGL2。Canvas2D 只保留为字形光栅器：WebGL 没有字体光栅器，JS 把单行文字画成白色 RGBA 位图，wasm 创建纹理、构造 quad、着色并只采样 alpha；UI 的矩形、线条和文字四边形仍全部由 wasm 的 WebGL 渲染器绘制。这与“Canvas2D 先跑通”不矛盾：没有把 UI 绘制交给 Canvas2D，只是把字体度量与光栅留在平台层。
 
 本轮只接通 resize、指针移动/按下/抬起/离开和时钟；没有 WebSocket/协议、键盘/IME、滚轮、资源包加载、文档镜像与世界视图。`Dialog<T>`、`workspace::apply`、游戏标签/面板与未实现控件仍保留 `todo!()`，由空 workspace、恒为 `DialogState::None` 的 modal 和 `Client::main_loop` 的文档消息拦截保证不可达。完整的 ABI、导入表、构建/验证方式与限制见 `doc/ccineud-wasm.md`。
 
