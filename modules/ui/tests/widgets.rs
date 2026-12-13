@@ -5,9 +5,9 @@
 
 use ccineud_ui::input::InputEvent;
 use ccineud_ui::{
-    Button, Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input, Label, Layout,
-    LayoutCtx, Measure, MeasureCtx, Painter, Region, Render, RenderCtx, Row, Size, Stack,
-    TextMetrics, Theme,
+    Align, Axis, Button, Center, Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input,
+    Label, Layout, LayoutCtx, Measure, MeasureCtx, Painter, Panel, Render, RenderCtx, Row, Size,
+    Stack, TextMetrics, Theme,
 };
 use ccineud_util::input::{Modifiers, PointerButton};
 use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -30,6 +30,7 @@ struct RecordingPainter {
     rects: Vec<(Rect, Rgba)>,
     lines: usize,
     texts: Vec<(Vec2<f32>, String, f32, Rgba)>,
+    surfaces: Vec<Rect>,
 }
 
 impl TextMetrics for RecordingPainter {
@@ -49,6 +50,10 @@ impl Painter for RecordingPainter {
 
     fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba) {
         self.texts.push((pos, text.to_owned(), size, color));
+    }
+
+    fn surface(&mut self, rect: Rect) {
+        self.surfaces.push(rect);
     }
 }
 
@@ -172,6 +177,80 @@ impl<C> Click<C> for FocusLeaf {
 }
 
 impl<C> Input<C> for FocusLeaf {
+    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {}
+}
+
+/// Leaf with an explicit size and per-axis stretchability.
+struct FlexLeaf {
+    rect: Rect,
+    size: Size,
+    horizontal: bool,
+    vertical: bool,
+}
+
+impl FlexLeaf {
+    /// A leaf that uses extra space on both axes.
+    fn new(w: f32, h: f32) -> FlexLeaf {
+        FlexLeaf {
+            rect: Rect::EMPTY,
+            size: Size { w, h },
+            horizontal: true,
+            vertical: true,
+        }
+    }
+
+    /// A leaf that keeps its measured size on both axes.
+    fn fixed(w: f32, h: f32) -> FlexLeaf {
+        FlexLeaf {
+            horizontal: false,
+            vertical: false,
+            ..FlexLeaf::new(w, h)
+        }
+    }
+}
+
+impl Measure for FlexLeaf {
+    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
+        self.size
+    }
+
+    fn stretchable(&self, axis: Axis) -> bool {
+        match axis {
+            Axis::Row => self.horizontal,
+            Axis::Column => self.vertical,
+        }
+    }
+}
+
+impl Layout for FlexLeaf {
+    fn layout(&mut self, rect: Rect, _cx: &mut LayoutCtx<'_>) {
+        self.rect = rect;
+    }
+}
+
+impl Render for FlexLeaf {
+    fn render(&self, _cx: &mut RenderCtx<'_>) {}
+}
+
+impl HitTest for FlexLeaf {
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.rect.contains(pos)
+    }
+}
+
+impl Focus for FlexLeaf {
+    fn clear_focus(&mut self) {}
+
+    fn is_focused(&self) -> bool {
+        false
+    }
+}
+
+impl<C> Click<C> for FlexLeaf {
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {}
+}
+
+impl<C> Input<C> for FlexLeaf {
     fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {}
 }
 
@@ -380,6 +459,8 @@ fn row_uses_its_own_gap() {
     let mut row = Row {
         children: vec![label("AA"), label("BBBB")],
         gap: 5.0,
+        align: Align::Stretch,
+        flex: 0.0,
     };
 
     assert_eq!(
@@ -398,6 +479,8 @@ fn columns_uses_its_own_gap() {
     let mut columns = Columns {
         children: vec![label("AA"), label("BBBB")],
         gap: 5.0,
+        align: Align::Stretch,
+        flex: 0.0,
     };
 
     assert_eq!(
@@ -406,8 +489,9 @@ fn columns_uses_its_own_gap() {
     );
 
     columns.layout(rect(0.0, 0.0, 100.0, 40.0), &mut layout_cx(&metrics));
-    assert_eq!(columns.children[0].rect, rect(0.0, 0.0, 100.0, 10.0));
-    assert_eq!(columns.children[1].rect, rect(0.0, 15.0, 100.0, 25.0));
+    // Labels do not use extra width, so `Stretch` keeps their measured width.
+    assert_eq!(columns.children[0].rect, rect(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(columns.children[1].rect, rect(0.0, 15.0, 20.0, 25.0));
 }
 
 #[test]
@@ -432,48 +516,178 @@ fn stack_gives_every_child_the_same_rect() {
 }
 
 #[test]
-fn region_lays_out_inside_its_own_rect_and_gates_clicks() {
+fn panel_fills_the_assigned_rect_and_gates_clicks() {
     let metrics = TestMetrics;
     let theme = test_theme();
     let mut app = ();
     let background = Rgba::rgb(1, 2, 3);
-    let mut region = Region {
-        rect: rect(10.0, 10.0, 50.0, 50.0),
+    let mut panel = Panel {
+        rect: Rect::EMPTY,
         background: Some(background),
         child: button("OK", true, Rect::EMPTY),
     };
 
     assert_eq!(
-        region.measure(&mut measure_cx(&metrics)),
+        panel.measure(&mut measure_cx(&metrics)),
         Size { w: 22.0, h: 18.0 }
     );
 
-    region.layout(rect(100.0, 100.0, 200.0, 200.0), &mut layout_cx(&metrics));
-    assert_eq!(region.child.rect, region.rect);
-    assert!(region.hit_test(Vec2::new(20.0, 20.0)));
-    assert!(!region.hit_test(Vec2::new(120.0, 120.0)));
+    panel.layout(rect(100.0, 100.0, 200.0, 200.0), &mut layout_cx(&metrics));
+    assert_eq!(panel.rect, rect(100.0, 100.0, 200.0, 200.0));
+    assert_eq!(panel.child.rect, panel.rect);
+    assert!(panel.hit_test(Vec2::new(120.0, 120.0)));
+    assert!(!panel.hit_test(Vec2::new(20.0, 20.0)));
 
     let mut painter = RecordingPainter::default();
-    region.render(&mut RenderCtx {
+    panel.render(&mut RenderCtx {
         painter: &mut painter,
         theme: &theme,
     });
-    assert_eq!(painter.rects[0], (region.rect, background));
-    assert_eq!(painter.rects[1], (region.rect, theme.panel));
+    assert_eq!(painter.rects[0], (panel.rect, background));
+    assert_eq!(painter.rects[1], (panel.rect, theme.panel));
 
-    region.on_click(&mut app, &click(120.0, 120.0));
-    assert!(!region.child.pressed);
-    region.on_click(&mut app, &click(20.0, 20.0));
-    assert!(region.child.pressed);
+    panel.on_click(&mut app, &click(20.0, 20.0));
+    assert!(!panel.child.pressed);
+    panel.on_click(&mut app, &click(120.0, 120.0));
+    assert!(panel.child.pressed);
 
-    region.child.pressed = false;
-    region.background = None;
+    panel.child.pressed = false;
+    panel.background = None;
     let mut painter = RecordingPainter::default();
-    region.render(&mut RenderCtx {
+    panel.render(&mut RenderCtx {
         painter: &mut painter,
         theme: &theme,
     });
-    assert_eq!(painter.rects, vec![(region.rect, theme.panel)]);
+    assert_eq!(painter.rects, vec![(panel.rect, theme.panel)]);
+}
+
+#[test]
+fn label_stretches_only_vertically() {
+    let leaf = label("hello");
+
+    assert!(!leaf.stretchable(Axis::Row));
+    assert!(leaf.stretchable(Axis::Column));
+}
+
+#[test]
+fn row_shares_the_leftover_with_its_stretchable_children() {
+    let metrics = TestMetrics;
+    let mut row = Row {
+        children: vec![FlexLeaf::new(10.0, 10.0), FlexLeaf::new(10.0, 10.0)],
+        gap: 5.0,
+        align: Align::Stretch,
+        flex: 1.0,
+    };
+
+    row.layout(rect(0.0, 0.0, 100.0, 40.0), &mut layout_cx(&metrics));
+    assert_eq!(row.children[0].rect, rect(0.0, 0.0, 47.5, 40.0));
+    assert_eq!(row.children[1].rect, rect(52.5, 0.0, 100.0, 40.0));
+}
+
+#[test]
+fn a_flex_weight_does_not_grow_unstretchable_children() {
+    let metrics = TestMetrics;
+    let mut row = Row {
+        children: vec![FlexLeaf::fixed(10.0, 10.0), FlexLeaf::new(10.0, 10.0)],
+        gap: 0.0,
+        align: Align::Stretch,
+        flex: 1.0,
+    };
+
+    row.layout(rect(0.0, 0.0, 100.0, 20.0), &mut layout_cx(&metrics));
+    assert_eq!(row.children[0].rect, rect(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(row.children[1].rect, rect(10.0, 0.0, 100.0, 20.0));
+}
+
+#[test]
+fn columns_share_the_leftover_with_their_stretchable_children() {
+    let metrics = TestMetrics;
+    let mut columns = Columns {
+        children: vec![FlexLeaf::new(100.0, 10.0), FlexLeaf::new(100.0, 10.0)],
+        gap: 0.0,
+        align: Align::Stretch,
+        flex: 2.0,
+    };
+
+    columns.layout(rect(0.0, 0.0, 100.0, 100.0), &mut layout_cx(&metrics));
+    assert_eq!(columns.children[0].rect, rect(0.0, 0.0, 100.0, 50.0));
+    assert_eq!(columns.children[1].rect, rect(0.0, 50.0, 100.0, 100.0));
+}
+
+fn aligned_row(align: Align) -> Row<FlexLeaf> {
+    Row {
+        children: vec![FlexLeaf::fixed(10.0, 10.0), FlexLeaf::fixed(10.0, 20.0)],
+        gap: 0.0,
+        align,
+        flex: 0.0,
+    }
+}
+
+#[test]
+fn align_places_children_across_the_cross_axis() {
+    let metrics = TestMetrics;
+    let bounds = rect(0.0, 0.0, 40.0, 40.0);
+
+    let mut start = aligned_row(Align::Start);
+    start.layout(bounds, &mut layout_cx(&metrics));
+    assert_eq!(start.children[0].rect, rect(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(start.children[1].rect, rect(10.0, 0.0, 20.0, 20.0));
+
+    let mut center = aligned_row(Align::Center);
+    center.layout(bounds, &mut layout_cx(&metrics));
+    assert_eq!(center.children[0].rect, rect(0.0, 15.0, 10.0, 25.0));
+    assert_eq!(center.children[1].rect, rect(10.0, 10.0, 20.0, 30.0));
+
+    let mut end = aligned_row(Align::End);
+    end.layout(bounds, &mut layout_cx(&metrics));
+    assert_eq!(end.children[0].rect, rect(0.0, 30.0, 10.0, 40.0));
+    assert_eq!(end.children[1].rect, rect(10.0, 20.0, 20.0, 40.0));
+
+    let mut stretch = aligned_row(Align::Stretch);
+    stretch.layout(bounds, &mut layout_cx(&metrics));
+    assert_eq!(stretch.children[0].rect, rect(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(stretch.children[1].rect, rect(10.0, 0.0, 20.0, 20.0));
+}
+
+#[test]
+fn stretchability_follows_the_children_and_the_alignment() {
+    let mut row = Row {
+        children: vec![FlexLeaf::new(10.0, 10.0)],
+        gap: 0.0,
+        align: Align::Stretch,
+        flex: 1.0,
+    };
+
+    assert!(row.stretchable(Axis::Row));
+    assert!(row.stretchable(Axis::Column));
+
+    row.flex = 0.0;
+    assert!(!row.stretchable(Axis::Row));
+
+    row.align = Align::Start;
+    assert!(!row.stretchable(Axis::Column));
+    row.align = Align::Center;
+    assert!(row.stretchable(Axis::Column));
+}
+
+#[test]
+fn center_centres_a_preferred_box_and_clamps_it() {
+    let metrics = TestMetrics;
+    let mut center = Center {
+        size: Vec2::new(360.0, 200.0),
+        child: FlexLeaf::fixed(50.0, 40.0),
+    };
+
+    assert_eq!(
+        center.measure(&mut measure_cx(&metrics)),
+        Size { w: 360.0, h: 200.0 }
+    );
+
+    center.layout(rect(0.0, 0.0, 800.0, 600.0), &mut layout_cx(&metrics));
+    assert_eq!(center.child.rect, rect(220.0, 200.0, 580.0, 400.0));
+
+    center.layout(rect(0.0, 0.0, 100.0, 100.0), &mut layout_cx(&metrics));
+    assert_eq!(center.child.rect, rect(0.0, 0.0, 100.0, 100.0));
 }
 
 #[test]
@@ -531,6 +745,8 @@ fn containers_aggregate_focus() {
     let mut row = Row {
         children: vec![FocusLeaf::new(false), FocusLeaf::new(true)],
         gap: 0.0,
+        align: Align::Stretch,
+        flex: 0.0,
     };
 
     assert!(row.is_focused());
@@ -552,13 +768,19 @@ fn columns_can_directly_hold_rows() {
             Row {
                 children: vec![label("A"), label("BB")],
                 gap: 0.0,
+                align: Align::Stretch,
+                flex: 0.0,
             },
             Row {
                 children: vec![label("CCC")],
                 gap: 0.0,
+                align: Align::Stretch,
+                flex: 0.0,
             },
         ],
         gap: 4.0,
+        align: Align::Stretch,
+        flex: 0.0,
     };
 
     assert_eq!(

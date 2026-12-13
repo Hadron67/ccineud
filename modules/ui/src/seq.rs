@@ -2,7 +2,9 @@
 //!
 //! A tuple or `Vec` is a widget like any other node: it measures, lays out,
 //! renders, hit tests and dispatches events. Its elements are always placed
-//! left to right with no gap; use `Row`, `Columns` or `Stack` when another
+//! left to right with no gap and keep their measured width, so they cannot use
+//! extra width; their height is stretched to the parent, so they can use extra
+//! height when an element can. Use `Row`, `Columns` or `Stack` when another
 //! arrangement is needed. `IndexedEvents` is the element-accurate click path of
 //! a `Vec`, the form a parent handler uses when it has to know which child was
 //! clicked.
@@ -11,7 +13,9 @@ use ccineud_util::math::{Rect, Vec2};
 
 use crate::input::{Click, ClickEvent, Input, InputEvent};
 use crate::paint::Size;
-use crate::widget::{Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx};
+use crate::widget::{
+    Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx,
+};
 
 /// Click dispatch that resolves the clicked child of a dynamic collection.
 pub trait IndexedEvents<C> {
@@ -37,6 +41,11 @@ impl<T: Measure> Measure for Vec<T> {
             w: width,
             h: height,
         }
+    }
+
+    /// The elements keep their width but share the parent height.
+    fn stretchable(&self, axis: Axis) -> bool {
+        axis == Axis::Column && self.iter().any(|child| child.stretchable(axis))
     }
 }
 
@@ -129,6 +138,11 @@ impl<T: Measure + ?Sized> Measure for Box<T> {
     fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
         (**self).measure(cx)
     }
+
+    /// Forwards to the boxed widget.
+    fn stretchable(&self, axis: Axis) -> bool {
+        (**self).stretchable(axis)
+    }
 }
 
 impl<T: Layout + ?Sized> Layout for Box<T> {
@@ -196,6 +210,14 @@ impl<T: Measure> Measure for Option<T> {
         match self {
             Some(inner) => inner.measure(cx),
             None => Size::default(),
+        }
+    }
+
+    /// `None` stretches nowhere; `Some` forwards.
+    fn stretchable(&self, axis: Axis) -> bool {
+        match self {
+            Some(inner) => inner.stretchable(axis),
+            None => false,
         }
     }
 }
@@ -278,6 +300,15 @@ macro_rules! tuple_widget {
                     height = height.max(size.h);
                 )+
                 Size { w: width, h: height }
+            }
+
+            /// The elements keep their width but share the parent height.
+            fn stretchable(&self, axis: Axis) -> bool {
+                if axis != Axis::Column {
+                    return false;
+                }
+                let ($($binding,)+) = self;
+                false $(|| $binding.stretchable(axis))+
             }
         }
 

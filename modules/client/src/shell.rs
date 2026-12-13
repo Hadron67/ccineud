@@ -9,8 +9,11 @@
 //! so an event handler can borrow the tree and the application state at the
 //! same time. The shell is the only module that knows both views and controls:
 //! it routes input, translates [`ViewAction`](crate::view::ViewAction) values
-//! and queued [`Request`] values into session requests, and draws the active
-//! game view before the controls.
+//! and queued [`Request`] values into session requests, and supplies the drawer
+//! that paints the active view where the view widget publishes its rectangle.
+//!
+//! The tree computes its own rectangles: only the window rectangle comes from
+//! the viewport, everything else is laid out by the measure and layout passes.
 
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::{ContentPackInfo, PresetInfo, RequestId};
@@ -18,19 +21,19 @@ use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::RegistryId;
 use ccineud_common::world::DocId;
 use ccineud_ui::{
-    Button, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx, Measure,
-    MeasureCtx, Region, Render, RenderCtx, Row, Select, TextInput, Theme,
+    Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
+    Measure, MeasureCtx, Panel, Render, RenderCtx, Row, Select, TextInput, Theme,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
 use crate::document::ClientWorkspace;
-use crate::gfx::{HostPainter, Viewport};
+use crate::gfx::{HostPainter, RenderApi, SurfaceDrawer, Viewport};
 use crate::host::{ClientEvent, ClientHost};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
 use crate::session::{Request, Session};
-use crate::view::ViewState;
+use crate::view::{ViewPane, ViewState};
 
 /// The client shell.
 pub struct Shell {
@@ -114,22 +117,22 @@ impl Shell {
         let theme = Theme::default();
         Shell {
             app: AppUi {
-                tabs: Region {
-                    rect: Rect::EMPTY,
-                    background: Some(theme.panel),
-                    child: TabBar {
-                        tabs: Row {
-                            children: vec![welcome_tab()],
-                            gap: 4.0,
+                body: ShellBody {
+                    tabs: Panel {
+                        rect: Rect::EMPTY,
+                        background: Some(theme.panel),
+                        child: TabBar {
+                            tabs: Row {
+                                children: vec![welcome_tab()],
+                                gap: 4.0,
+                                align: Align::Stretch,
+                                flex: 0.0,
+                            },
                         },
                     },
+                    screen: welcome_screen(&theme),
                 },
-                screen: ScreenState::Welcome(welcome_region(&theme)),
-                modal: Region {
-                    rect: Rect::EMPTY,
-                    background: None,
-                    child: DialogState::None,
-                },
+                modal: DialogState::None,
             },
             state: ShellState {
                 commands: Vec::new(),
@@ -205,7 +208,7 @@ impl Shell {
         viewport: Viewport,
         events: &[ClientEvent],
         workspace: &ClientWorkspace,
-        _resources: &Resources,
+        resources: &Resources,
         session: &mut Session,
     ) {
         for event in events {
@@ -217,17 +220,17 @@ impl Shell {
         }
         if let Some(request) = self.state.dialog.take() {
             if request == DialogRequest::Close {
-                self.app.modal.child = DialogState::None;
+                self.app.modal = DialogState::None;
             }
         }
 
         if workspace.docs.is_empty() {
             self.state.active = None;
             self.state.views.clear();
-            if !matches!(&self.app.screen, ScreenState::Welcome(_)) {
-                self.app.screen = ScreenState::Welcome(welcome_region(&self.theme));
+            if !matches!(&self.app.body.screen, ScreenState::Welcome(_)) {
+                self.app.body.screen = welcome_screen(&self.theme);
             }
-            let tabs = &mut self.app.tabs.child.tabs.children;
+            let tabs = &mut self.app.body.tabs.child.tabs.children;
             let has_welcome = matches!(tabs.first(), Some(tab) if tab.doc.is_none());
             if !has_welcome {
                 tabs.insert(0, welcome_tab());
@@ -235,31 +238,9 @@ impl Shell {
         }
 
         let window = Rect {
-            min: Vec2::new(0.0, 0.0),
+            min: Vec2::ZERO,
             max: Vec2::new(viewport.width, viewport.height),
         };
-        let tab_bottom = (window.min.y + self.theme.font_size + 16.0).min(window.max.y);
-        self.app.tabs.rect = Rect {
-            min: window.min,
-            max: Vec2::new(window.max.x, tab_bottom),
-        };
-        let content = Rect {
-            min: Vec2::new(window.min.x, tab_bottom),
-            max: window.max,
-        };
-        let card_size = Vec2::new(
-            (content.max.x - content.min.x).clamp(0.0, 360.0),
-            (content.max.y - content.min.y).clamp(0.0, 200.0),
-        );
-        let card_min = content.center() - card_size * 0.5;
-        let card = Rect {
-            min: card_min,
-            max: card_min + card_size,
-        };
-        if let ScreenState::Welcome(region) = &mut self.app.screen {
-            region.rect = card;
-        }
-        self.app.modal.rect = Rect::EMPTY;
 
         let scale = viewport.scale;
         let font_size = self.theme.font_size;
@@ -282,7 +263,7 @@ impl Shell {
         }
 
         self.send_commands(session);
-        let modal_active = !matches!(&self.app.modal.child, DialogState::None);
+        let modal_active = !matches!(&self.app.modal, DialogState::None);
         for event in events {
             if let ClientEvent::Input(input) = event {
                 if modal_active {
@@ -296,7 +277,12 @@ impl Shell {
 
         if viewport.width > 0.0 && viewport.height > 0.0 {
             host.clear(Rgba::rgb(18, 20, 24));
-            let mut painter = HostPainter::new(host, window);
+            let mut surfaces = ActiveView {
+                state: &self.state,
+                workspace,
+                resources,
+            };
+            let mut painter = HostPainter::new(host, window, &mut surfaces);
             let mut cx = RenderCtx {
                 painter: &mut painter,
                 theme: &self.theme,
@@ -342,6 +328,38 @@ impl Shell {
     }
 }
 
+/// Draws the active document view into the surface the view widget publishes.
+///
+/// The tree is static and shared by every tab, so the drawer resolves the
+/// active view from the shell state at draw time; a tree without a view pane
+/// never calls it.
+struct ActiveView<'a> {
+    state: &'a ShellState,
+    workspace: &'a ClientWorkspace,
+    resources: &'a Resources,
+}
+
+impl SurfaceDrawer for ActiveView<'_> {
+    fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect) {
+        let Some(doc) = self.state.active else {
+            return;
+        };
+        let Some(document) = self.workspace.get(doc) else {
+            return;
+        };
+        let Some((_, view)) = self.state.views.iter().find(|(id, _)| *id == doc) else {
+            return;
+        };
+        view.render(
+            api,
+            rect,
+            &document.shared.world,
+            &document.extra,
+            self.resources,
+        );
+    }
+}
+
 /// The permanent welcome tab.
 fn welcome_tab() -> TabEntry {
     TabEntry {
@@ -357,57 +375,73 @@ fn welcome_tab() -> TabEntry {
     }
 }
 
-/// The centered welcome card; `frame` updates its rectangle every frame.
-fn welcome_region(theme: &Theme) -> Region<WelcomePage> {
-    Region {
-        rect: Rect::EMPTY,
-        background: Some(theme.panel),
-        child: WelcomePage {
-            title: Label {
-                rect: Rect::EMPTY,
-                text: "ccineud".into(),
-            },
-            new_document: Button {
-                rect: Rect::EMPTY,
-                label: "新建文档".into(),
-                enabled: true,
-                pressed: false,
-                padding: Vec2::new(12.0, 6.0),
-            },
-            open_document: Button {
-                rect: Rect::EMPTY,
-                label: "打开文档".into(),
-                enabled: true,
-                pressed: false,
-                padding: Vec2::new(12.0, 6.0),
+/// Preferred size of the centred welcome card.
+const WELCOME_CARD_SIZE: Vec2<f32> = Vec2::new(360.0, 200.0);
+
+/// The welcome tab content: a card of the preferred size centred in the tab.
+fn welcome_screen(theme: &Theme) -> ScreenState {
+    ScreenState::Welcome(Center {
+        size: WELCOME_CARD_SIZE,
+        child: Panel {
+            rect: Rect::EMPTY,
+            background: Some(theme.panel),
+            child: WelcomePage {
+                title: Label {
+                    rect: Rect::EMPTY,
+                    text: "ccineud".into(),
+                },
+                new_document: Button {
+                    rect: Rect::EMPTY,
+                    label: "新建文档".into(),
+                    enabled: true,
+                    pressed: false,
+                    padding: Vec2::new(12.0, 6.0),
+                },
+                open_document: Button {
+                    rect: Rect::EMPTY,
+                    label: "打开文档".into(),
+                    enabled: true,
+                    pressed: false,
+                    padding: Vec2::new(12.0, 6.0),
+                },
             },
         },
-    }
+    })
 }
 
 /// The static widget tree of the shell.
 ///
-/// `Region` rectangles are updated every frame; the `stack` layout passes the
-/// window rectangle to each region, which hit-tests with its own rectangle.
+/// The `stack` layout gives the body and the modal the window rectangle; only
+/// the modal is hit-tested when it is open, which the shell routes instead of
+/// the tree. Every other rectangle comes from the layout pass.
 #[derive(Widget)]
 #[ui(ctx = ShellState, layout = stack)]
 struct AppUi {
     #[ui(widget)]
-    tabs: Region<TabBar>,
+    body: ShellBody,
     #[ui(widget)]
+    modal: DialogState,
+}
+
+/// Window content above the modal: the tab strip and the active tab.
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = column)]
+struct ShellBody {
+    #[ui(widget)]
+    tabs: Panel<TabBar>,
+    /// Takes every pixel the tab strip leaves.
+    #[ui(widget, flex = 1.0)]
     screen: ScreenState,
-    #[ui(widget)]
-    modal: Region<DialogState>,
 }
 
 /// Content of the active tab.
 #[derive(Widget)]
 #[ui(ctx = ShellState)]
 enum ScreenState {
-    /// Start page of the welcome tab; its region is the content area.
-    Welcome(Region<WelcomePage>),
+    /// Start page of the welcome tab: a card centred in the content area.
+    Welcome(Center<Panel<WelcomePage>>),
     /// Game screen of the active document.
-    Game(GameScreen),
+    Game(Box<GameScreen>),
 }
 
 /// The tab strip.
@@ -479,26 +513,40 @@ impl WelcomePage {
 
 /// Game screen of one document: toolbar, side panels, log and status bar.
 ///
-/// The central 3D or single-line view is drawn by the shell; the regions do not
-/// cover it, so pointer events inside it reach the view instead of the controls.
+/// The central view is a [`ViewPane`]: it takes the leftover width of the
+/// middle row and publishes its rectangle to the host, which draws the active
+/// view there. The view needs the world mirror, so the shell routes pointer
+/// events inside the pane to the view instead of the widget tree.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = stack)]
+#[ui(ctx = ShellState, layout = column)]
 struct GameScreen {
     #[ui(widget)]
-    toolbar: Region<Toolbar>,
+    toolbar: Toolbar,
+    /// Takes every pixel the fixed strips leave.
+    #[ui(widget, flex = 1.0)]
+    middle: GameMiddle,
     #[ui(widget)]
-    left: Region<BuildPanel>,
+    bottom: LogPanel,
     #[ui(widget)]
-    right: Region<Inspector>,
+    status: StatusBar,
+}
+
+/// Side panels around the central view.
+#[derive(Widget)]
+#[ui(ctx = ShellState, layout = row, align = center)]
+struct GameMiddle {
     #[ui(widget)]
-    bottom: Region<LogPanel>,
+    left: BuildPanel,
+    /// Takes every pixel the side panels leave.
+    #[ui(widget, flex = 1.0)]
+    view: ViewPane,
     #[ui(widget)]
-    status: Region<StatusBar>,
+    right: Inspector,
 }
 
 /// Main toolbar of the game screen.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = row)]
+#[ui(ctx = ShellState, layout = row, align = center)]
 struct Toolbar {
     #[ui(widget)]
     #[ui(on_click = Self::on_save)]
@@ -580,7 +628,7 @@ struct LogPanel {
 
 /// Bottom status line.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = row)]
+#[ui(ctx = ShellState, layout = row, align = center)]
 struct StatusBar {
     #[ui(widget)]
     time: Label,
@@ -589,21 +637,22 @@ struct StatusBar {
 /// The open dialog, or `None`.
 ///
 /// Opening and closing a dialog only switches the variant; the tree is never
-/// rebuilt. The dialog box itself is a `Dialog<T>`: the region rectangle is
-/// sized and centred by the shell, the dialog owns the title and the chrome.
+/// rebuilt. The dialog box itself is a `Dialog<T>` centred by a `Center<T>` of
+/// the preferred size, so the ui crate places it and the dialog owns the title
+/// and the chrome. `None` takes no space and does not swallow pointer input.
 #[derive(Widget)]
 #[ui(ctx = ShellState)]
 enum DialogState {
     /// No dialog.
     None,
     /// New-document form.
-    New(Dialog<NewDocumentForm>),
+    New(Center<Dialog<NewDocumentForm>>),
     /// Open-file form.
-    Open(Dialog<OpenForm>),
+    Open(Center<Dialog<OpenForm>>),
     /// Save-as form.
-    SaveAs(Dialog<SaveAsForm>),
+    SaveAs(Center<Dialog<SaveAsForm>>),
     /// Fatal error, rejection or open/save failure.
-    Message(Dialog<MessageDialog>),
+    Message(Center<Dialog<MessageDialog>>),
 }
 
 /// New-document form.

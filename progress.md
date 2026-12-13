@@ -2,56 +2,43 @@
 
 ## 本轮范围
 
-按 `doc/minimal-client.md` 实现最小可运行 wasm 客户端（WebGL2 欢迎页）：
+把游戏视图做成控件，并给 ui 补上 flex 与交叉轴对齐；`Shell::frame` 不再手算控件尺寸。
 
-- `ccineud-ui`：`Label`/`Button`、`Vec`/`Option`/`Box`/tuple、`Row`/`Columns`/`Stack`/`Region`、`IndexedEvents`；`Dialog<T>` 与未实现控件保留 `todo!()`。
-- `ccineud-ui-macros`：`#[derive(Widget)]` 生成 `Measure`/`Layout`/`Render`/`HitTest`/`Focus::is_focused`，字段按 `#[ui(layout = row|column|stack)]` 与 `#[ui(gap = N)]` 排布。
-- `ccineud-client`：`gfx`、`InputState`、`Session`、`Resources`、`ClientDocumentPart::new`、`Shell` 欢迎页帧、`Client::{new,set_limits,set_resource_pack,main_loop}`。
-- `ccineud-wasm`：WebGL2 `Renderer`、ABI、`ccineud-front`/`ccineud-server` 双 bin。
-- `web/`：页面、WebGL 绑定、worker 占位、构建/服务/Node smoke 脚本。
-- 新增 `doc/ccineud-wasm.md`，更新 `doc/implementations.md`。
-
-不包含：WebSocket/消息协议、文档镜像、世界/单线图视图、游戏标签与面板、新建/打开对话框与表单、键盘/文本输入/滚轮/IME。
+- `ccineud-ui`：`Measure::stretchable(axis)`、`Align`、`container::flex_sizes`/`align_cross`；`Row`/`Columns` 增加 `align`/`flex` 字段；`Region` 改为流式 `Panel`；新增 `Center`；`Painter::surface(rect)` 自绘表面缝；`Label`/`Button` 按轴声明可拉伸，`Option`/`Box`/`Vec`/tuple/容器按规则聚合。
+- `ccineud-ui-macros`：类型级 `#[ui(align = start|center|end|stretch)]`（缺省 `Stretch`）、字段级 `#[ui(flex = N)]`；生成的 `Measure` 增加 `stretchable`，布局按父给的权重分主轴剩余空间并按对齐放交叉轴；`stack` 上使用 align/flex、variant 字段使用 flex、非 widget 字段使用 flex 均在编译期报错。
+- `ccineud-client`：`gfx::SurfaceDrawer` 与新的 `HostPainter::new(api, viewport, surfaces)`，`surface` 返回后恢复屏幕矩阵并关闭深度；`view::ViewPane` 控件（measure 0、双向可拉伸、渲染发布矩形）；`ViewState::render` 与 map/schematic 改用 `&mut dyn RenderApi`；`Shell` 的树改为 flex 结构（`AppUi` stack / `ShellBody` column / `ScreenState` / `GameScreen` column / `GameMiddle` row / `DialogState` 的 `Center`），`frame` 只由 viewport 得根矩形，并用 `ActiveView` 绘制当前视图。
+- 测试：ui 的 flex/对齐/Center/Panel/按轴可拉伸、derive 的 align/flex、gfx 的 surface 转发与状态恢复、minimal_frame 的欢迎卡片几何断言。
 
 ## 架构决策
 
-- **WebGL2-first**：`RenderApi` 以 `Mat4`、齐次坐标和 clip 空间为中心，WebGL2 直接消费；Canvas2D 只作为字形光栅器（字体缝），不承担 UI 绘制。没有 WebGL1/Canvas2D 回退。
-- **不用 wasm-bindgen / npm 依赖**：Rust 用 `#[link(wasm_import_module = "env")] extern "C"` 声明导入，JS 用 `WebAssembly.instantiate` 的 `env` 对象提供；所有 WebGL 状态与绘制都从 wasm 发起，JS 只做参数转接。
-- **unsafe 收敛**：只允许在 `modules/wasm/src/frontend/imports.rs`（文件级 `allow`）和两个 bin 的 `#[no_mangle]` 导出（逐函数 `allow`）；`lib.rs`/`mod.rs`/`render.rs`/`abi.rs` 无 `unsafe`。全仓库新增代码无 `Rc`/`Arc`/`Cell`/`RefCell`。
-- **全局状态**：`OnceLock<Mutex<Option<Front>>>`，`Front { client, renderer, pending_events }`；JS import 内不回调 wasm 导出，避免锁重入。
-- **文本**：`(text, size, scale)` 缓存最多 64 条纹理；JS 用 Canvas2D 把白色文字画成透明 RGBA，wasm 建纹理、构造 quad，shader 只采样 alpha。
-- **最小 failure 路径**：收到文档类消息时 `Shell::on_failure("document mirror is not implemented")` 并停止本帧后续消息，不进入 `workspace::apply`；`DialogState::None` 的 modal Region 恒为 `Rect::EMPTY`，不吞点击。
+- 权重与对齐是父容器的决定：`Row`/`Columns` 用容器字段统一给出，derive 容器用字段级 `flex` 与类型级 `align` 给出；子控件只回答 `stretchable(axis)`。
+- `Align::Stretch` 只拉伸该轴上可拉伸的子项，其余按测量尺寸贴交叉轴起点；主轴剩余空间在无弹性子项时留在尾部。flex 只放大、不收缩、不裁剪。
+- 只实现交叉轴对齐；居中盒子由 `Center` 负责（欢迎卡片 360×200 的偏好尺寸留在 `shell` 的 `WELCOME_CARD_SIZE`）。
+- 视图渲染不经 ui 引入 `RenderApi`：控件通过 `Painter::surface` 发布矩形，`gfx::SurfaceDrawer` 用 `RenderApi` 绘制；`HostPainter` 在 drawer 返回后恢复屏幕变换与深度测试。
+- `ScreenState::Game` 持有 `Box<GameScreen>`，避免 `large_enum_variant`（clippy）并保持枚举小尺寸。
 
 ## 验证结果
 
 已实际运行并通过：
 
 ```text
-cargo test --workspace                                  # 全部通过
-cargo check --workspace --all-targets                   # 通过
+cargo test --workspace
+cargo check --workspace --all-targets
+cargo check -p ccineud-client -p ccineud-wasm --target wasm32-unknown-unknown
 cargo build -p ccineud-wasm --target wasm32-unknown-unknown --release --bins
-node web/build.mjs                                      # 产出 web/pkg/ccineud-{front,server}.wasm
-node web/smoke.mjs                                      # smoke ok
-cargo check -p ccineud-client --target wasm32-unknown-unknown
-cargo clippy -p ccineud-ui -p ccineud-ui-macros -p ccineud-client -p ccineud-wasm --all-targets
-rustfmt --edition 2021 --check <所有新增/修改的 .rs 文件>
+cargo clippy -p ccineud-ui -p ccineud-ui-macros -p ccineud-client --all-targets
+rustfmt --edition 2021 --check <本轮改动的 .rs 文件>
+node web/build.mjs && node web/smoke.mjs
 ```
 
-测试明细：`ccineud-ui` 1 + 18 个测试；`ccineud-ui-macros` 16 个；`ccineud-client` 库 16 个 + `minimal_frame` 4 个 + `widget_ui` 18 个；其余 crate 既有测试继续通过。
+测试明细：`ccineud-ui` 1 + 25；`ccineud-ui-macros` 22；`ccineud-client` 库 17 + `minimal_frame` 5 + `widget_ui` 20；其余 crate 既有测试继续通过。
 
-浏览器验证：
-
-- `node web/serve.mjs` 后 Edge headless（`--headless=new --no-sandbox --use-angle=swiftshader --enable-unsafe-swiftshader --disable-gpu --window-size=1280,720 --virtual-time-budget=5000`）截图显示标签栏“欢迎”、居中 360×200 欢迎卡片与“ccineud / 新建文档 / 打开文档”。
-- `--dump-dom` 为 `body[data-status="ready"]`，`#error` 带 `hidden`。
-- 通过 CDP 在“打开文档”按钮上按下/抬起：按下时整行填充 `theme.accent` 蓝色，抬起后恢复；确认指针事件经 wasm 到 WebGL 的完整链路有效。
+浏览器验证：`node web/serve.mjs` 后 Edge headless（`--headless=new --no-sandbox --user-data-dir=/tmp/ccineud-edge --use-angle=swiftshader --enable-unsafe-swiftshader --disable-gpu --window-size=1280,720 --virtual-time-budget=5000`）截图显示标签栏“欢迎”和居中的 360×200 欢迎卡片，内容与按钮位置与之前一致。
 
 ## 与文档的偏移 / 遗留
 
-- `measure_text(ptr, len, size)` 的 ABI 没有 `scale` 参数；JS 侧通过闭包读取当前 DPR，用 `${size * scale}px sans-serif` 测量后除以 `scale`，与 `text_raster` 使用同一字体字符串。未改 ABI。
-- `text_raster_pixels` 的 JS 导入多一个 `out_len` 参数，用于在 JS 侧安全建 view；文档允许包装层多看一个长度。
-- 文档导入表没有 `gl_delete_shader`/`gl_delete_program`；编译/链接失败时由 `webgl.js` 打印 info log 并删除对象，wasm 通过 `get_*_parameter` 返回状态 `3`。`Renderer::new` 第二个程序失败时可能遗留第一个程序/VAO；`ccineud_init` 重复调用不会释放旧 GL 对象（页面只 init 一次）。
-- `on_failure` 本轮只置 `read_only` 并清空命令，不显示消息对话框（文档允许最小实现）。
-- 派生 `Layout` 对多 widget 字段 enum variant 回退到类型级 `layout`/`gap`；当前代码库中的 enum variant 都是 0/1 个 widget 字段，该分支未被测试覆盖。
-- `HostPainter` 保留 scaffold 的 `viewport` 字段但当前无读者，产生 dead_code warning；不影响行为。
-- worker 的 ready 在 `web/smoke.mjs` 中通过直接实例化 server wasm 验证；浏览器页面只验证前端 ready，worker 失败按设计只 `console.warn`。
-- 欢迎卡片内容按 `WelcomePage` 的 column 布局顶对齐；文档没有给 Region 定义内边距，按钮未按下时与卡片同为 `theme.panel`，视觉上只显示文字。按下反馈由 accent 填充提供。
+- 标签栏高度现在由按钮量出（约 26 px），旧实现固定为 `font_size + 16 = 30`。
+- `Row`/`Columns` 的可拉伸子项共享同一权重，不能逐项不同；逐项权重用 derive 容器的字段级 `flex`。
+- `Vec`/tuple 保持固定横向、不参与主轴剩余空间分配，只在垂直方向聚合可拉伸性。
+- 视图输入仍由 shell 驱动（`ViewState::input` 与视图内容仍是 `todo!()`）；`Dialog` 与对话框表单仍未实现。
+- clippy 仍报告 `ccineud-common` 的 `ServerToClient` large_enum_variant，这是既有警告，不属于本轮改动。

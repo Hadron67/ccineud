@@ -9,11 +9,12 @@
 //! field forms live inside the single `#[ui(...)]` helper):
 //!
 //! * `#[ui(ctx = T)]`, `#[ui(layout = row | column | stack)]`,
-//!   `#[ui(gap = N)]`, `#[ui(on_click_background = Self::handler)]` on the type;
+//!   `#[ui(gap = N)]`, `#[ui(align = start | center | end | stretch)]`,
+//!   `#[ui(on_click_background = Self::handler)]` on the type;
 //! * `#[ui(widget)]`, `#[ui(layout)]`, `#[ui(on_click = Self::handler)]`,
 //!   `#[ui(on_click = Self::handler, no_child)]`,
 //!   `#[ui(on_click = Self::handler, path = children[..])]`, and
-//!   `#[ui(on_input = Self::handler)]` on a field.
+//!   `#[ui(on_input = Self::handler)]`, `#[ui(flex = N)]` on a field.
 //!
 //! `path` is a `on_click` modifier. It names a slice-like child collection by
 //! field path; expansion dispatches through the field's
@@ -22,6 +23,12 @@
 //! and `event`. `on_click`, `on_input` and `clear_focus` are generated here;
 //! measure, layout, render, hit testing and focus are generated from the same
 //! field spec, with the type-level `layout`/`gap` arranging the widget fields.
+//!
+//! `flex` and `align` are the parent's decisions about the user of this type:
+//! `flex` is the share of the leftover main-axis space a field takes, `align`
+//! is the cross-axis alignment of every widget field, and `Stretch` is the
+//! default. The type itself only reports whether it can stretch, by combining
+//! the answers of its fields.
 //!
 //! Every input event is forwarded to every widget field in declaration order,
 //! with the parent handler of `on_input` after the field's own handler; a leaf
@@ -116,6 +123,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let input_body = spec.input_body(&ctx_ident, &event_ident);
     let clear_focus_body = spec.clear_focus_body();
     let measure_body = spec.measure_body();
+    let stretchable_body = spec.stretchable_body();
     let layout_body = spec.layout_body();
     let render_body = spec.render_body();
     let hit_test_body = spec.hit_test_body();
@@ -125,6 +133,10 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         impl #measure_impl ::ccineud_ui::widget::Measure for #name #measure_ty #measure_where {
             fn measure(&self, _cx: &mut ::ccineud_ui::widget::MeasureCtx<'_>) -> ::ccineud_ui::paint::Size {
                 #measure_body
+            }
+
+            fn stretchable(&self, _axis: ::ccineud_ui::widget::Axis) -> bool {
+                #stretchable_body
             }
         }
 
@@ -202,6 +214,11 @@ struct WidgetSpec {
     /// Consumed by the generated measure and layout bodies; it is not written
     /// into `MeasureCtx`/`LayoutCtx`.
     arrangement: Arrangement,
+    /// Cross-axis alignment of every widget field.
+    ///
+    /// Consumed by the generated layout and stretchability bodies; it is not
+    /// written into `MeasureCtx`/`LayoutCtx`.
+    align: Alignment,
     /// Gap between adjacent widget fields of the deriving type.
     ///
     /// Consumed by the generated measure and layout bodies; it is not written
@@ -216,6 +233,15 @@ enum Arrangement {
     Row,
     Column,
     Stack,
+}
+
+/// Cross-axis alignment of the widget fields of one deriving type.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Alignment {
+    Start,
+    Center,
+    End,
+    Stretch,
 }
 
 enum Shape {
@@ -239,6 +265,8 @@ struct FieldSpec {
     ty: Type,
     click: Option<ClickSpec>,
     input: Option<ExprPath>,
+    /// Share of the leftover main-axis space this field takes.
+    flex: f32,
 }
 
 struct ClickSpec {
@@ -262,6 +290,8 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     let mut ctx = None;
     let mut background = None;
     let mut arrangement = Arrangement::Column;
+    let mut align = Alignment::Stretch;
+    let mut align_given = false;
     let mut gap = 0.0f32;
     for attribute in input.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
         attribute.parse_nested_meta(|meta| {
@@ -279,6 +309,19 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
                         )
                     }
                 };
+            } else if meta.path.is_ident("align") {
+                let value: Ident = meta.value()?.parse()?;
+                align =
+                    match value.to_string().as_str() {
+                        "start" => Alignment::Start,
+                        "center" => Alignment::Center,
+                        "end" => Alignment::End,
+                        "stretch" => Alignment::Stretch,
+                        _ => return Err(meta.error(
+                            "unknown `ui` align; expected `start`, `center`, `end` or `stretch`",
+                        )),
+                    };
+                align_given = true;
             } else if meta.path.is_ident("gap") {
                 gap = meta.value()?.parse::<LitFloat>()?.base10_parse()?;
             } else if meta.path.is_ident("on_click_background") {
@@ -298,10 +341,27 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
             "`on_click_background` is only supported on structs",
         ));
     }
+    if arrangement == Arrangement::Stack {
+        if align_given {
+            return Err(syn::Error::new_spanned(
+                &input.ident,
+                "`align` requires `layout = row` or `layout = column`",
+            ));
+        }
+        if let Shape::Struct(fields) = &shape {
+            if fields.iter().any(|field| field.flex > 0.0) {
+                return Err(syn::Error::new_spanned(
+                    &input.ident,
+                    "`flex` requires `layout = row` or `layout = column`",
+                ));
+            }
+        }
+    }
     Ok(WidgetSpec {
         ctx,
         background,
         arrangement,
+        align,
         gap,
         shape,
     })
@@ -356,6 +416,7 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
         let mut path = None;
         let mut no_child = false;
         let mut input = None;
+        let mut flex = None;
         for attribute in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
             attribute.parse_nested_meta(|meta| {
                 if meta.path.is_ident("widget") {
@@ -371,11 +432,19 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 } else if meta.path.is_ident("on_input") {
                     input = Some(meta.value()?.parse::<ExprPath>()?);
                     widget = true;
+                } else if meta.path.is_ident("flex") {
+                    flex = Some(meta.value()?.parse::<LitFloat>()?.base10_parse()?);
                 } else {
                     return Err(meta.error("unknown `ui` attribute on a field"));
                 }
                 Ok(())
             })?;
+        }
+        if flex.is_some() && owner != FieldOwner::Struct {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`flex` is not supported on enum variant fields",
+            ));
         }
         if owner != FieldOwner::Struct
             && (click.is_some() || path.is_some() || no_child || input.is_some())
@@ -403,12 +472,19 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
             FieldOwner::Struct | FieldOwner::StructVariant => widget,
             FieldOwner::TupleVariant => true,
         };
+        if flex.is_some() && !include {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`flex` requires a widget field",
+            ));
+        }
         if include {
             out.push(FieldSpec {
                 member,
                 ty: field.ty.clone(),
                 click,
                 input,
+                flex: flex.unwrap_or(0.0),
             });
         }
     }
@@ -602,14 +678,15 @@ impl WidgetSpec {
         let gap = self.gap;
         match &self.shape {
             Shape::Struct(fields) => {
-                let fields = fields
+                let flex = fields.iter().map(|field| field.flex).collect::<Vec<_>>();
+                let pairs = fields
                     .iter()
                     .map(|field| {
                         let member = &field.member;
                         (quote!(&self.#member), quote!(&mut self.#member))
                     })
                     .collect::<Vec<_>>();
-                arrangement_layout(self.arrangement, gap, &fields)
+                arrangement_layout(self.arrangement, self.align, gap, &pairs, &flex)
             }
             Shape::Enum(variants) => {
                 let arms = variants.iter().map(|variant| {
@@ -626,7 +703,8 @@ impl WidgetSpec {
                                 .iter()
                                 .map(|binding| (quote!(&*#binding), quote!(#binding)))
                                 .collect::<Vec<_>>();
-                            arrangement_layout(self.arrangement, gap, &fields)
+                            let flex = vec![0.0f32; fields.len()];
+                            arrangement_layout(self.arrangement, self.align, gap, &fields, &flex)
                         }
                     })
                 });
@@ -709,6 +787,45 @@ impl WidgetSpec {
                             |binding| quote!(::ccineud_ui::widget::Focus::is_focused(&*#binding)),
                         );
                         quote!(false #(|| #checks)*)
+                    })
+                });
+                quote! {
+                    match self {
+                        #(#arms)*
+                    }
+                }
+            }
+        }
+    }
+
+    fn stretchable_body(&self) -> proc_macro2::TokenStream {
+        match &self.shape {
+            Shape::Struct(fields) => {
+                let accessors = fields
+                    .iter()
+                    .map(|field| {
+                        let member = &field.member;
+                        quote!(&self.#member)
+                    })
+                    .collect::<Vec<_>>();
+                let flex = fields.iter().map(|field| field.flex).collect::<Vec<_>>();
+                arrangement_stretchable(self.arrangement, self.align, &accessors, &flex)
+            }
+            Shape::Enum(variants) => {
+                let arms = variants.iter().map(|variant| {
+                    variant.arms(quote!(false), |bindings| {
+                        if let [binding] = bindings {
+                            quote!(
+                                ::ccineud_ui::widget::Measure::stretchable(&*#binding, _axis)
+                            )
+                        } else {
+                            let accessors = bindings
+                                .iter()
+                                .map(|binding| quote!(&*#binding))
+                                .collect::<Vec<_>>();
+                            let flex = vec![0.0f32; accessors.len()];
+                            arrangement_stretchable(self.arrangement, self.align, &accessors, &flex)
+                        }
                     })
                 });
                 quote! {
@@ -901,79 +1018,142 @@ fn arrangement_measure(
 }
 
 /// Layout body of widget fields arranged as `arrangement`, separated by `gap`
-/// on the main axis.
+/// on the main axis and placed by `align` on the cross axis.
 ///
-/// Each field is measured again here, because the layout pass does not carry
-/// the sizes of the measure pass, and `fields` holds the shared and mutable
-/// accessors of one widget field each.
+/// Each field is measured here, because the layout pass does not carry the
+/// sizes of the measure pass. `flex` holds the parent-given weight of each field
+/// and is ignored for fields that report themselves unstretchable on the main
+/// axis; `fields` holds the shared and mutable accessors of one widget field
+/// each.
 fn arrangement_layout(
     arrangement: Arrangement,
+    align: Alignment,
     gap: f32,
     fields: &[(proc_macro2::TokenStream, proc_macro2::TokenStream)],
+    flex: &[f32],
 ) -> proc_macro2::TokenStream {
     if fields.is_empty() {
         return quote!();
     }
+    let align = alignment_tokens(align);
+    let measured = fields.iter().map(|(shared, _)| {
+        quote! {
+            ::ccineud_ui::widget::Measure::measure(
+                #shared,
+                &mut ::ccineud_ui::widget::MeasureCtx {
+                    text: _cx.text,
+                    scale: _cx.scale,
+                    font_size: _cx.font_size,
+                },
+            )
+        }
+    });
     match arrangement {
         Arrangement::Row => {
-            let steps = fields.iter().map(|(shared, mutable)| {
+            let bases = fields
+                .iter()
+                .enumerate()
+                .map(|(index, _)| quote!(measured[#index].w));
+            let weights = flex.iter().zip(fields).map(|(weight, (shared, _))| {
                 quote! {
-                    let size = ::ccineud_ui::widget::Measure::measure(
+                    if ::ccineud_ui::widget::Measure::stretchable(
                         #shared,
-                        &mut ::ccineud_ui::widget::MeasureCtx {
-                            text: _cx.text,
-                            scale: _cx.scale,
-                            font_size: _cx.font_size,
-                        },
+                        ::ccineud_ui::widget::Axis::Row,
+                    ) {
+                        #weight
+                    } else {
+                        0.0f32
+                    }
+                }
+            });
+            let steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
+                quote! {
+                    let (top, bottom) = ::ccineud_ui::container::align_cross(
+                        #align,
+                        _rect.min.y,
+                        _rect.max.y,
+                        measured[#index].h,
+                        ::ccineud_ui::widget::Measure::stretchable(
+                            #shared,
+                            ::ccineud_ui::widget::Axis::Column,
+                        ),
                     );
                     let child_rect = ::ccineud_ui::__private::Rect::from_corners(
-                        ::ccineud_ui::__private::Vec2::new(cursor, _rect.min.y),
-                        ::ccineud_ui::__private::Vec2::new(cursor + size.w, _rect.max.y),
+                        ::ccineud_ui::__private::Vec2::new(cursor, top),
+                        ::ccineud_ui::__private::Vec2::new(cursor + extents[#index], bottom),
                     );
                     ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
-                    cursor += size.w + #gap;
+                    cursor += extents[#index] + #gap;
                 }
             });
             quote! {
+                let measured = [#(#measured),*];
+                let bases = [#(#bases),*];
+                let weights = [#(#weights),*];
+                let extents = ::ccineud_ui::container::flex_sizes(
+                    _rect.max.x - _rect.min.x,
+                    &bases,
+                    &weights,
+                    #gap,
+                );
                 let mut cursor = _rect.min.x;
                 #(#steps)*
             }
         }
         Arrangement::Column => {
-            let steps = fields.iter().map(|(shared, mutable)| {
+            let bases = fields
+                .iter()
+                .enumerate()
+                .map(|(index, _)| quote!(measured[#index].h));
+            let weights = flex.iter().zip(fields).map(|(weight, (shared, _))| {
                 quote! {
-                    let size = ::ccineud_ui::widget::Measure::measure(
+                    if ::ccineud_ui::widget::Measure::stretchable(
                         #shared,
-                        &mut ::ccineud_ui::widget::MeasureCtx {
-                            text: _cx.text,
-                            scale: _cx.scale,
-                            font_size: _cx.font_size,
-                        },
+                        ::ccineud_ui::widget::Axis::Column,
+                    ) {
+                        #weight
+                    } else {
+                        0.0f32
+                    }
+                }
+            });
+            let steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
+                quote! {
+                    let (left, right) = ::ccineud_ui::container::align_cross(
+                        #align,
+                        _rect.min.x,
+                        _rect.max.x,
+                        measured[#index].w,
+                        ::ccineud_ui::widget::Measure::stretchable(
+                            #shared,
+                            ::ccineud_ui::widget::Axis::Row,
+                        ),
                     );
                     let child_rect = ::ccineud_ui::__private::Rect::from_corners(
-                        ::ccineud_ui::__private::Vec2::new(_rect.min.x, cursor),
-                        ::ccineud_ui::__private::Vec2::new(_rect.max.x, cursor + size.h),
+                        ::ccineud_ui::__private::Vec2::new(left, cursor),
+                        ::ccineud_ui::__private::Vec2::new(right, cursor + extents[#index]),
                     );
                     ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
-                    cursor += size.h + #gap;
+                    cursor += extents[#index] + #gap;
                 }
             });
             quote! {
+                let measured = [#(#measured),*];
+                let bases = [#(#bases),*];
+                let weights = [#(#weights),*];
+                let extents = ::ccineud_ui::container::flex_sizes(
+                    _rect.max.y - _rect.min.y,
+                    &bases,
+                    &weights,
+                    #gap,
+                );
                 let mut cursor = _rect.min.y;
                 #(#steps)*
             }
         }
         Arrangement::Stack => {
-            let steps = fields.iter().map(|(shared, mutable)| {
+            let steps = fields.iter().map(|(_, mutable)| {
                 quote! {
-                    let _ = ::ccineud_ui::widget::Measure::measure(
-                        #shared,
-                        &mut ::ccineud_ui::widget::MeasureCtx {
-                            text: _cx.text,
-                            scale: _cx.scale,
-                            font_size: _cx.font_size,
-                        },
-                    );
                     ::ccineud_ui::widget::Layout::layout(#mutable, _rect, &mut *_cx);
                 }
             });
@@ -981,6 +1161,66 @@ fn arrangement_layout(
                 #(#steps)*
             }
         }
+    }
+}
+
+/// Stretchability body of widget fields arranged as `arrangement`.
+///
+/// A sequence container can use extra space on its main axis only when it
+/// passes that space to a stretchable field, and on its cross axis according to
+/// `align`; a stack passes the whole rectangle to every field.
+fn arrangement_stretchable(
+    arrangement: Arrangement,
+    align: Alignment,
+    accessors: &[proc_macro2::TokenStream],
+    flex: &[f32],
+) -> proc_macro2::TokenStream {
+    if accessors.is_empty() {
+        return quote!(false);
+    }
+    let cross_checks = accessors.iter().map(|accessor| {
+        quote! {
+            ::ccineud_ui::widget::Measure::stretchable(#accessor, _axis)
+        }
+    });
+    match arrangement {
+        Arrangement::Stack => quote!(false #(|| #cross_checks)*),
+        Arrangement::Row | Arrangement::Column => {
+            let main = match arrangement {
+                Arrangement::Row => quote!(::ccineud_ui::widget::Axis::Row),
+                _ => quote!(::ccineud_ui::widget::Axis::Column),
+            };
+            let main_checks = flex
+                .iter()
+                .zip(accessors)
+                .filter(|(weight, _)| **weight > 0.0)
+                .map(|(_, accessor)| {
+                    quote! {
+                        ::ccineud_ui::widget::Measure::stretchable(#accessor, #main)
+                    }
+                });
+            let cross = match align {
+                Alignment::Start => quote!(false),
+                Alignment::Center | Alignment::End => quote!(true),
+                Alignment::Stretch => quote!(false #(|| #cross_checks)*),
+            };
+            quote! {
+                match _axis {
+                    #main => false #(|| #main_checks)*,
+                    _ => #cross,
+                }
+            }
+        }
+    }
+}
+
+/// Tokens of one cross-axis alignment value.
+fn alignment_tokens(align: Alignment) -> proc_macro2::TokenStream {
+    match align {
+        Alignment::Start => quote!(::ccineud_ui::widget::Align::Start),
+        Alignment::Center => quote!(::ccineud_ui::widget::Align::Center),
+        Alignment::End => quote!(::ccineud_ui::widget::Align::End),
+        Alignment::Stretch => quote!(::ccineud_ui::widget::Align::Stretch),
     }
 }
 
@@ -1288,6 +1528,103 @@ mod tests {
             }
             "#,
             "`on_click_background` is only supported on structs",
+        );
+    }
+
+    #[test]
+    fn accepts_an_alignment_and_a_flex_weight() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, layout = row, gap = 4.0, align = center)]
+            struct Panel {
+                #[ui(widget)]
+                left: Button,
+                #[ui(widget, flex = 1.5)]
+                right: Button,
+            }
+            "#,
+        )
+        .expect("align and flex must expand");
+        assert!(tokens.contains("flex_sizes"));
+        assert!(tokens.contains("align_cross"));
+        assert!(tokens.contains("stretchable"));
+        assert!(tokens.contains("Align :: Center"));
+        assert!(tokens.contains("1.5"));
+    }
+
+    #[test]
+    fn rejects_an_unknown_alignment() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, layout = row, align = middle)]
+            struct Panel {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+            "unknown `ui` align",
+        );
+    }
+
+    #[test]
+    fn rejects_alignment_on_a_stack() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, layout = stack, align = center)]
+            struct Panel {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+            "`align` requires `layout = row` or `layout = column`",
+        );
+    }
+
+    #[test]
+    fn rejects_flex_on_a_stack() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, layout = stack)]
+            struct Panel {
+                #[ui(widget, flex = 1.0)]
+                body: Button,
+            }
+            "#,
+            "`flex` requires `layout = row` or `layout = column`",
+        );
+    }
+
+    #[test]
+    fn rejects_flex_on_an_enum_variant_field() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            enum Dialog {
+                None,
+                Button(#[ui(flex = 1.0)] Button),
+            }
+            "#,
+            "`flex` is not supported on enum variant fields",
+        );
+    }
+
+    #[test]
+    fn rejects_flex_without_a_widget_field() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, layout = row)]
+            struct Panel {
+                #[ui(flex = 1.0)]
+                label: String,
+            }
+            "#,
+            "`flex` requires a widget field",
         );
     }
 }

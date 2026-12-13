@@ -5,6 +5,10 @@
 //! measurement, used by widgets to centre or right-align text without knowing
 //! the renderer's text vocabulary. A painter measures too, so a widget can
 //! position text while it draws.
+//!
+//! A widget whose content the primitive painter cannot express, such as the 3D
+//! view, publishes the rectangle it owns through [`Painter::surface`]; the host
+//! draws that content with its own renderer.
 
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -74,6 +78,12 @@ pub trait Painter: TextMetrics {
 
     /// Draws left-aligned `text` with its baseline anchored at `pos`.
     fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba);
+
+    /// Hands `rect` to the host renderer for content the painter cannot express.
+    ///
+    /// The host draws the content the widget stands for and restores its own
+    /// drawing state; the ui crate assigns no meaning to the rectangle.
+    fn surface(&mut self, rect: Rect);
 }
 
 /// Host-side font measurement.

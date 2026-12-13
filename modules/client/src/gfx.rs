@@ -178,6 +178,18 @@ pub fn screen_transform(viewport: Rect) -> Mat4 {
     }
 }
 
+/// Draws the surfaces the widget tree publishes during one render pass.
+///
+/// The ui painter hides the renderer from the widgets; a widget whose content
+/// the painter cannot express publishes the rectangle it owns through
+/// [`ccineud_ui::Painter::surface`], and the painter hands it here. The
+/// implementation draws with the renderer and must not clear the frame; the
+/// painter restores the screen transform and depth testing after the call.
+pub trait SurfaceDrawer {
+    /// Draws the host content of the surface published for `rect`.
+    fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect);
+}
+
 /// Adapts [`ccineud_ui::Painter`] to [`RenderApi`].
 ///
 /// The painter sets the screen matrix and disables depth before drawing; the
@@ -186,14 +198,23 @@ pub fn screen_transform(viewport: Rect) -> Mat4 {
 pub struct HostPainter<'a, H: RenderApi> {
     api: &'a mut H,
     viewport: Rect,
+    surfaces: &'a mut dyn SurfaceDrawer,
 }
 
 impl<'a, H: RenderApi> HostPainter<'a, H> {
     /// Builds a painter for one frame.
-    pub fn new(api: &'a mut H, viewport: Rect) -> HostPainter<'a, H> {
+    pub fn new(
+        api: &'a mut H,
+        viewport: Rect,
+        surfaces: &'a mut dyn SurfaceDrawer,
+    ) -> HostPainter<'a, H> {
         api.set_transform(&screen_transform(viewport));
         api.set_depth_test(false);
-        HostPainter { api, viewport }
+        HostPainter {
+            api,
+            viewport,
+            surfaces,
+        }
     }
 }
 
@@ -265,12 +286,66 @@ impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
         };
         self.api.draw_text(&run);
     }
+
+    fn surface(&mut self, rect: Rect) {
+        self.surfaces.draw(&mut *self.api, rect);
+        self.api.set_transform(&screen_transform(self.viewport));
+        self.api.set_depth_test(false);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{screen_transform, Mat4, Vec4};
-    use ccineud_util::math::{Rect, Vec2};
+    use super::{
+        screen_transform, HostPainter, Mat4, Primitive, RenderApi, SurfaceDrawer, TextRun, Vec4,
+        Vertex,
+    };
+    use ccineud_ui::paint::{Painter, Size};
+    use ccineud_ui::TextMetrics;
+    use ccineud_util::math::{Rect, Rgba, Vec2};
+
+    #[derive(Default)]
+    struct RecordingApi {
+        transforms: usize,
+        depth_calls: Vec<bool>,
+    }
+
+    impl TextMetrics for RecordingApi {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            Size {
+                w: text.chars().count() as f32 * size,
+                h: size,
+            }
+        }
+    }
+
+    impl RenderApi for RecordingApi {
+        fn clear(&mut self, _color: Rgba) {}
+
+        fn set_transform(&mut self, _transform: &Mat4) {
+            self.transforms += 1;
+        }
+
+        fn set_depth_test(&mut self, enabled: bool) {
+            self.depth_calls.push(enabled);
+        }
+
+        fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
+
+        fn draw_text(&mut self, _text: &TextRun<'_>) {}
+    }
+
+    #[derive(Default)]
+    struct RecordingSurfaces {
+        rects: Vec<Rect>,
+    }
+
+    impl SurfaceDrawer for RecordingSurfaces {
+        fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect) {
+            api.set_depth_test(true);
+            self.rects.push(rect);
+        }
+    }
 
     fn viewport(width: f32, height: f32) -> Rect {
         Rect {
@@ -350,6 +425,29 @@ mod tests {
             screen_transform(viewport(-1.0, 10.0)),
             Mat4::IDENTITY,
             "a negative width must not divide by zero"
+        );
+    }
+
+    #[test]
+    fn a_published_surface_is_drawn_and_the_painter_restores_its_state() {
+        let mut api = RecordingApi::default();
+        let mut surfaces = RecordingSurfaces::default();
+        let published = Rect {
+            min: Vec2::new(1.0, 2.0),
+            max: Vec2::new(3.0, 4.0),
+        };
+
+        {
+            let mut painter = HostPainter::new(&mut api, viewport(100.0, 100.0), &mut surfaces);
+            painter.surface(published);
+        }
+
+        assert_eq!(surfaces.rects, vec![published]);
+        assert_eq!(api.transforms, 2, "the screen matrix is set again");
+        assert_eq!(
+            api.depth_calls,
+            vec![false, true, false],
+            "the drawer may enable depth; the painter disables it again"
         );
     }
 }

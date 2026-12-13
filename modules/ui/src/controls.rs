@@ -123,6 +123,11 @@ impl Measure for Label {
     fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
         cx.text.measure(&self.text, cx.font_size)
     }
+
+    /// Extra height moves the centred baseline; extra width is unused.
+    fn stretchable(&self, axis: Axis) -> bool {
+        axis == Axis::Column
+    }
 }
 
 impl Layout for Label {
@@ -176,6 +181,11 @@ impl Measure for Button {
             w: text.w + self.padding.x * 2.0,
             h: text.h + self.padding.y * 2.0,
         }
+    }
+
+    /// A button fills its rectangle with its background on both axes.
+    fn stretchable(&self, _axis: Axis) -> bool {
+        true
     }
 }
 

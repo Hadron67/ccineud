@@ -5,8 +5,8 @@
 
 use ccineud_ui::input::InputEvent;
 use ccineud_ui::{
-    Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input, Layout, LayoutCtx, Measure,
-    MeasureCtx, Render, RenderCtx, Size, TextMetrics,
+    Align, Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input, Layout, LayoutCtx,
+    Measure, MeasureCtx, Render, RenderCtx, Size, TextMetrics,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::input::{Modifiers, PointerButton};
@@ -530,6 +530,11 @@ impl Measure for SizeLeaf {
     fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
         self.size
     }
+
+    /// The leaf fills whatever rectangle it is given.
+    fn stretchable(&self, _axis: ccineud_ui::Axis) -> bool {
+        true
+    }
 }
 
 impl Layout for SizeLeaf {
@@ -646,6 +651,25 @@ enum Slot {
     One(SizeLeaf),
 }
 
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+struct FlexColumn {
+    /// Not stretchable, so its weight is ignored even though the parent set one.
+    #[ui(widget, flex = 1.0)]
+    top: StubButton,
+    #[ui(widget, flex = 1.0)]
+    bottom: SizeLeaf,
+}
+
+#[derive(Widget)]
+#[ui(ctx = TestCtx, layout = row, align = center)]
+struct CenteredRow {
+    #[ui(widget)]
+    left: SizeLeaf,
+    #[ui(widget)]
+    right: SizeLeaf,
+}
+
 #[test]
 fn derived_column_sums_heights_and_stretches_width() {
     let metrics = FakeMetrics;
@@ -757,6 +781,8 @@ fn an_explicit_columns_wraps_a_vertical_collection() {
         column: Columns {
             children: vec![SizeLeaf::new(20.0, 10.0), SizeLeaf::new(30.0, 20.0)],
             gap: 2.0,
+            align: Align::Stretch,
+            flex: 0.0,
         },
     };
 
@@ -812,4 +838,36 @@ fn derived_enum_forwards_unit_and_single_field_variants() {
 
     one.on_click(&mut ctx, &click_at(5.0, 5.0));
     assert!(ctx.calls.is_empty());
+}
+
+#[test]
+fn derived_layout_shares_the_leftover_with_the_stretchable_field() {
+    let metrics = FakeMetrics;
+    let mut panel = FlexColumn {
+        top: StubButton::new(boxed_rect(0.0, 0.0, 10.0, 10.0)),
+        bottom: SizeLeaf::new(10.0, 10.0),
+    };
+
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.top.rect, boxed_rect(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(panel.bottom.rect, boxed_rect(0.0, 14.0, 100.0, 100.0));
+}
+
+#[test]
+fn derived_alignment_places_fields_on_the_cross_axis() {
+    let metrics = FakeMetrics;
+    let mut panel = CenteredRow {
+        left: SizeLeaf::new(10.0, 10.0),
+        right: SizeLeaf::new(20.0, 20.0),
+    };
+
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 40.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.left.rect, boxed_rect(0.0, 15.0, 10.0, 25.0));
+    assert_eq!(panel.right.rect, boxed_rect(10.0, 10.0, 30.0, 30.0));
 }

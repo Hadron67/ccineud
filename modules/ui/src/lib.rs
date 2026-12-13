@@ -11,6 +11,13 @@
 //! leaf and container types, and [`seq`] makes tuples, `Vec`, `Box` and
 //! `Option` compose. Event handlers live on the parent node and receive the
 //! application context `C`; the crate never defines that context.
+//!
+//! Layout is a single measure pass and a single layout pass per frame. A child
+//! only declares along which axes it can take extra space
+//! ([`widget::Measure::stretchable`]); its parent decides the flex weight and the
+//! cross-axis [`widget::Align`]. A widget whose content the primitive painter
+//! cannot express publishes it through [`paint::Painter::surface`], which the
+//! host draws with its own renderer.
 
 #![forbid(unsafe_code)]
 
@@ -21,13 +28,13 @@ pub mod paint;
 pub mod seq;
 pub mod widget;
 
-pub use container::{Columns, Dialog, Region, Row, Stack};
+pub use container::{Center, Columns, Dialog, Panel, Row, Stack};
 pub use controls::{Button, Checkbox, Label, RadioGroup, Select, Slider, TextInput};
 pub use input::{Click, ClickEvent, Input};
 pub use paint::{Painter, Size, TextMetrics, Theme};
 pub use seq::IndexedEvents;
 pub use widget::{
-    Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx, Widget,
+    Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx, Widget,
     WidgetBase,
 };
 

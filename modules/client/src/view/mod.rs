@@ -18,6 +18,10 @@ use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::RegistryId;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
+use ccineud_ui::{
+    Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx, Render,
+    RenderCtx, Size,
+};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
@@ -232,9 +236,9 @@ impl ViewState {
     }
 
     /// Draws the world; labels and overlays are drawn after the geometry.
-    pub fn render<H: RenderApi>(
+    pub fn render(
         &self,
-        host: &mut H,
+        host: &mut dyn RenderApi,
         viewport: Rect,
         world: &World,
         document: &ClientDocumentPart,
@@ -242,4 +246,71 @@ impl ViewState {
     ) {
         todo!()
     }
+}
+
+/// Rectangle the active document view is drawn in.
+///
+/// The shell keeps one tree for every document, so the pane owns no view state:
+/// layout assigns its rectangle and [`Render`] publishes it to the host through
+/// [`ccineud_ui::Painter::surface`]. The host draws the active view there; the
+/// pane is stretchable on both axes, so a flex parent hands it the leftover
+/// space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewPane {
+    /// Rectangle assigned by `layout`.
+    pub rect: Rect,
+}
+
+impl Measure for ViewPane {
+    /// The pane wants no space of its own; a flex parent gives it the rest.
+    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
+        Size::default()
+    }
+
+    /// The view fills whatever rectangle it is given.
+    fn stretchable(&self, _axis: Axis) -> bool {
+        true
+    }
+}
+
+impl Layout for ViewPane {
+    /// Stores the rectangle assigned by the parent.
+    fn layout(&mut self, rect: Rect, _cx: &mut LayoutCtx<'_>) {
+        self.rect = rect;
+    }
+}
+
+impl Render for ViewPane {
+    /// Publishes the rectangle to the host, which draws the active view.
+    fn render(&self, cx: &mut RenderCtx<'_>) {
+        cx.painter.surface(self.rect);
+    }
+}
+
+impl HitTest for ViewPane {
+    /// Pointer events inside the pane belong to the view.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.rect.contains(pos)
+    }
+}
+
+impl Focus for ViewPane {
+    /// The view owns no keyboard focus of the widget tree.
+    fn clear_focus(&mut self) {}
+
+    /// The view owns no keyboard focus of the widget tree.
+    fn is_focused(&self) -> bool {
+        false
+    }
+}
+
+impl<C> Click<C> for ViewPane {
+    /// The shell routes pointer events to the view itself, because the view
+    /// needs the world mirror a handler context does not carry.
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {}
+}
+
+impl<C> Input<C> for ViewPane {
+    /// See [`Click`] of this type.
+    fn on_input(&mut self, _ctx: &mut C, _event: &crate::input::InputEvent) {}
 }

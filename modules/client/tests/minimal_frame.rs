@@ -12,7 +12,7 @@ use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::symbol::OneLineSymbolDef;
 use ccineud_common::registry::{L10nKey, Registry, ResourcePack};
 use ccineud_ui::{Size, TextMetrics};
-use ccineud_util::math::Rgba;
+use ccineud_util::math::{Rect, Rgba, Vec2};
 
 /// A host that records the order of the calls the shell makes.
 #[derive(Default)]
@@ -20,6 +20,7 @@ struct RecordingHost {
     calls: Vec<&'static str>,
     begun: Vec<Viewport>,
     sent: Vec<usize>,
+    rects: Vec<Rect>,
 }
 
 impl RecordingHost {
@@ -57,6 +58,20 @@ impl RenderApi for RecordingHost {
         if !vertices.is_empty() {
             self.calls.push("draw");
         }
+        let mut bounds = Rect::EMPTY;
+        for vertex in vertices {
+            bounds = Rect::from_corners(
+                Vec2::new(
+                    bounds.min.x.min(vertex.pos.x),
+                    bounds.min.y.min(vertex.pos.y),
+                ),
+                Vec2::new(
+                    bounds.max.x.max(vertex.pos.x),
+                    bounds.max.y.max(vertex.pos.y),
+                ),
+            );
+        }
+        self.rects.push(bounds);
     }
 
     fn draw_text(&mut self, _text: &TextRun<'_>) {
@@ -146,6 +161,28 @@ fn a_zero_sized_frame_skips_clearing_and_drawing() {
     assert_eq!(host.count("clear"), 0);
     assert_eq!(host.count("draw"), 0);
     assert_eq!(host.count("draw_text"), 0);
+}
+
+#[test]
+fn the_welcome_card_is_the_preferred_size_centred_in_the_content_area() {
+    let mut host = RecordingHost::default();
+    let mut client = Client::new(empty_pack());
+
+    client.main_loop(&mut host, vec![resize(800.0, 600.0), clock(0)]);
+
+    let tabs = Rect::from_corners(Vec2::new(0.0, 0.0), Vec2::new(800.0, 26.0));
+    assert!(
+        host.rects.contains(&tabs),
+        "the tab strip is as tall as its buttons and spans the window: {:?}",
+        host.rects
+    );
+
+    let card = Rect::from_corners(Vec2::new(220.0, 213.0), Vec2::new(580.0, 413.0));
+    assert!(
+        host.rects.contains(&card),
+        "the card is 360x200 and centred in the content area: {:?}",
+        host.rects
+    );
 }
 
 #[test]

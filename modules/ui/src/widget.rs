@@ -1,27 +1,50 @@
 //! The capability traits of one widget node.
 //!
-//! `Measure` computes the desired size, `Layout` assigns the final rectangles,
-//! `Render` draws, `HitTest` answers pointer queries and `Focus` carries the
-//! keyboard focus. [`Widget`] combines them with the event traits of
-//! [`crate::input`].
+//! `Measure` computes the desired size and declares along which axes the node
+//! can take extra space, `Layout` assigns the final rectangles, `Render` draws,
+//! `HitTest` answers pointer queries and `Focus` carries the keyboard focus.
+//! [`Widget`] combines them with the event traits of [`crate::input`].
 //!
 //! Layouting and rendering are separate passes: a widget never renders before
 //! its parent laid it out. A container owns its layout parameters; the measure
 //! and layout contexts only carry host data. [`Layout`] is the only mutable
 //! pass of a frame, so widget animations advance there.
+//!
+//! Whether a node grows and where it sits on the cross axis is the parent's
+//! decision: the parent gives each child a flex weight and one [`Align`], while
+//! the child only answers [`Measure::stretchable`].
 
 use ccineud_util::math::{Rect, Vec2};
 
 use crate::input::{Click, Input};
 use crate::paint::{Painter, Size, TextMetrics, Theme};
 
-/// Main axis of a control that arranges options, such as `RadioGroup`.
+/// One direction of a layout.
+///
+/// `Row` is the horizontal axis and `Column` the vertical one; `RadioGroup`
+/// uses it as the main axis of its option list.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Axis {
-    /// Children are placed left to right.
+    /// Horizontal; children are placed left to right.
     Row,
-    /// Children are placed top to bottom.
+    /// Vertical; children are placed top to bottom.
     Column,
+}
+
+/// Cross-axis alignment of the children of a sequence container.
+///
+/// The main axis is set by the container's arrangement; this type decides where
+/// a child sits across it. A row aligns vertically, a column horizontally.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Align {
+    /// At the low edge of the cross axis: top of a row, left of a column.
+    Start,
+    /// Centred on the cross axis at its measured size.
+    Center,
+    /// At the high edge of the cross axis: bottom of a row, right of a column.
+    End,
+    /// Across the whole cross axis, for the children that can stretch there.
+    Stretch,
 }
 
 /// Inputs of the measure pass.
@@ -58,6 +81,15 @@ pub struct RenderCtx<'a> {
 pub trait Measure {
     /// Size the widget wants inside its parent.
     fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size;
+
+    /// Whether the widget uses space beyond its measured size along `axis`.
+    ///
+    /// A flex parent only grows the children that return `true`, and only a
+    /// cross-axis `Align::Stretch` stretches them; how much space a child gets
+    /// is the parent's decision, not the widget's.
+    fn stretchable(&self, _axis: Axis) -> bool {
+        false
+    }
 }
 
 /// Assigns final rectangles.

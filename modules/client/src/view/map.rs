@@ -19,8 +19,8 @@ pub(crate) fn basis() -> Mat4 {
 }
 
 /// Draws the whole map view in `viewport`.
-pub(crate) fn render<H: RenderApi>(
-    _host: &mut H,
+pub(crate) fn render(
+    _host: &mut dyn RenderApi,
     _viewport: Rect,
     _view: &ViewState,
     _world: &World,
