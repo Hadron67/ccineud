@@ -46,6 +46,12 @@ pub struct Columns<T> {
 }
 
 /// Titled dialog around one child.
+///
+/// The dialog adds a title bar of a fixed height and a padding around its
+/// content, so measuring adds both to the measured content size. A `Center`
+/// gives the dialog that preferred size; the dialog itself is not stretchable.
+/// Hit testing and event forwarding use the dialog rectangle, so pointers
+/// outside the centred box never reach the content.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dialog<T> {
     /// Dialog title, owned by the container rather than the content.
@@ -372,59 +378,124 @@ macro_rules! sequence_container {
 sequence_container!(Row);
 sequence_container!(Columns);
 
+/// Height of the dialog title bar in logical pixels.
+const TITLE_BAR_HEIGHT: f32 = 28.0;
+
+/// Inner space between the dialog chrome and its content in logical pixels.
+const DIALOG_PADDING: f32 = 12.0;
+
 impl<T: Measure> Measure for Dialog<T> {
-    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
-        todo!()
+    /// The title bar and the padding add to the content size on both axes.
+    ///
+    /// A dialog keeps its measured size: a `Center` sizes it, so no axis is
+    /// stretchable.
+    fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        let content = self.child.measure(cx);
+        Size {
+            w: content.w + DIALOG_PADDING * 2.0,
+            h: content.h + TITLE_BAR_HEIGHT + DIALOG_PADDING * 2.0,
+        }
     }
 }
 
 impl<T: Layout> Layout for Dialog<T> {
-    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {
-        todo!()
+    /// Stores the rectangle, gives the title bar its top strip and lays the
+    /// child out in the rest of the rectangle inset by the padding.
+    fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
+        self.rect = rect;
+        let content = Rect {
+            min: Vec2::new(
+                rect.min.x + DIALOG_PADDING,
+                rect.min.y + TITLE_BAR_HEIGHT + DIALOG_PADDING,
+            ),
+            max: Vec2::new(rect.max.x - DIALOG_PADDING, rect.max.y - DIALOG_PADDING),
+        };
+        self.child.layout(content, cx);
     }
 }
 
 impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for Dialog<T> {
-    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {
-        todo!()
+    /// Fills the dialog with the panel colour, paints the title bar in the
+    /// accent colour with the title left-aligned in it, then renders the child.
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
+        renderer.rect(self.rect, theme.panel);
+        let title_bar = Rect {
+            min: self.rect.min,
+            max: Vec2::new(self.rect.max.x, self.rect.min.y + TITLE_BAR_HEIGHT),
+        };
+        renderer.rect(title_bar, theme.accent);
+        let title = renderer.measure(&self.title, theme.font_size);
+        // The host's line height includes the descent, so the baseline sits a
+        // little below the centre of the title bar.
+        let pos = Vec2::new(
+            title_bar.min.x + DIALOG_PADDING,
+            title_bar.center().y + title.h * 0.35,
+        );
+        renderer.text(pos, &self.title, theme.font_size, theme.text);
+        self.child.render(theme, renderer, ctx);
     }
 }
 
 impl<T: HitTest> HitTest for Dialog<T> {
-    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
-        todo!()
+    /// The dialog hits anywhere inside its rectangle, the title bar included.
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.rect.contains(pos)
     }
 }
 
 impl<T: Focus> Focus for Dialog<T> {
+    /// Forwards to the child.
     fn clear_focus(&mut self) {
-        todo!()
+        self.child.clear_focus();
     }
 
+    /// Forwards to the child.
     fn is_focused(&self) -> bool {
-        todo!()
+        self.child.is_focused()
     }
 }
 
 impl<C, T: Click<C>> Click<C> for Dialog<T> {
-    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click to the child only when it lands inside the dialog.
+    fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
+        if self.rect.contains(event.position) {
+            self.child.on_click(ctx, event);
+        }
     }
 }
 
 impl<C, T: Input<C>> Input<C> for Dialog<T> {
-    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
-        todo!()
+    /// Forwards pointer events that land inside the dialog and every event that
+    /// carries no position; a pointer event outside the dialog is dropped.
+    fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
+        let inside = match event {
+            InputEvent::PointerMoved { pos }
+            | InputEvent::PointerButton { pos, .. }
+            | InputEvent::Wheel { pos, .. } => self.rect.contains(*pos),
+            InputEvent::PointerLeft | InputEvent::Key { .. } | InputEvent::Text { .. } => true,
+        };
+        if inside {
+            self.child.on_input(ctx, event);
+        }
     }
 }
 
 impl<C, T: IndexedEvents<C>> IndexedEvents<C> for Dialog<T> {
-    fn hit_index(&self, _pos: Vec2<f32>) -> Option<usize> {
-        todo!()
+    /// Forwards the child's hit index only when `pos` is inside the dialog.
+    fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+        if self.rect.contains(pos) {
+            self.child.hit_index(pos)
+        } else {
+            None
+        }
     }
 
-    fn on_click_at(&mut self, _index: usize, _ctx: &mut C, _event: &ClickEvent) {
-        todo!()
+    /// Forwards the click to the child at `index` only when it lands inside the
+    /// dialog.
+    fn on_click_at(&mut self, index: usize, ctx: &mut C, event: &ClickEvent) {
+        if self.rect.contains(event.position) {
+            self.child.on_click_at(index, ctx, event);
+        }
     }
 }
 
@@ -689,14 +760,24 @@ impl<C, T: HitTest + Click<C>> IndexedEvents<C> for Stack<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Center, Columns, Panel, Row, Stack};
+    use super::{Center, Columns, Dialog, Panel, Row, Stack};
     use crate::controls::Label;
-    use crate::paint::{Painter, Size, TextMetrics};
+    use crate::input::{Click, ClickEvent, Input, InputEvent};
+    use crate::paint::{Painter, Size, TextMetrics, Theme};
     use crate::seq::IndexedEvents;
-    use crate::widget::Widget;
+    use crate::widget::{
+        Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, Widget,
+    };
+    use ccineud_util::input::{Modifiers, PointerButton};
     use ccineud_util::math::{Rect, Rgba, Vec2};
 
-    struct TestPainter;
+    const FONT: f32 = 10.0;
+
+    #[derive(Default)]
+    struct TestPainter {
+        rects: Vec<(Rect, Rgba)>,
+        texts: Vec<(Vec2<f32>, String, f32, Rgba)>,
+    }
 
     impl TextMetrics for TestPainter {
         fn measure(&self, text: &str, size: f32) -> Size {
@@ -708,16 +789,154 @@ mod tests {
     }
 
     impl Painter for TestPainter {
-        fn rect(&mut self, _rect: Rect, _color: Rgba) {}
+        fn rect(&mut self, rect: Rect, color: Rgba) {
+            self.rects.push((rect, color));
+        }
 
         fn line(&mut self, _from: Vec2<f32>, _to: Vec2<f32>, _width: f32, _color: Rgba) {}
 
-        fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {}
+        fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba) {
+            self.texts.push((pos, text.to_owned(), size, color));
+        }
+    }
+
+    /// Dialog content under test: a fixed measured size, a settable rectangle
+    /// and counters for the events the dialog forwards.
+    struct StubChild {
+        rect: Rect,
+        size: Size,
+        clicks: usize,
+        inputs: usize,
+        indexed: Vec<usize>,
+        focused: bool,
+    }
+
+    impl StubChild {
+        /// A child of the given measured size, not yet laid out.
+        fn new(size: Size) -> StubChild {
+            StubChild {
+                rect: Rect::EMPTY,
+                size,
+                clicks: 0,
+                inputs: 0,
+                indexed: Vec::new(),
+                focused: false,
+            }
+        }
+    }
+
+    impl Measure for StubChild {
+        fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
+            self.size
+        }
+    }
+
+    impl Layout for StubChild {
+        fn layout(&mut self, rect: Rect, _cx: &mut LayoutCtx<'_>) {
+            self.rect = rect;
+        }
+    }
+
+    impl<R: Painter, C: ?Sized> Render<R, C> for StubChild {
+        fn render(&self, _theme: &Theme, renderer: &mut R, _ctx: &C) {
+            renderer.rect(self.rect, Rgba::rgb(1, 2, 3));
+        }
+    }
+
+    impl HitTest for StubChild {
+        fn hit_test(&self, pos: Vec2<f32>) -> bool {
+            self.rect.contains(pos)
+        }
+    }
+
+    impl Focus for StubChild {
+        fn clear_focus(&mut self) {
+            self.focused = false;
+        }
+
+        fn is_focused(&self) -> bool {
+            self.focused
+        }
+    }
+
+    impl<C> Click<C> for StubChild {
+        fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
+            self.clicks += 1;
+        }
+    }
+
+    impl<C> Input<C> for StubChild {
+        fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {
+            self.inputs += 1;
+        }
+    }
+
+    impl<C> IndexedEvents<C> for StubChild {
+        fn hit_index(&self, pos: Vec2<f32>) -> Option<usize> {
+            if self.rect.contains(pos) {
+                Some(0)
+            } else {
+                None
+            }
+        }
+
+        fn on_click_at(&mut self, index: usize, _ctx: &mut C, _event: &ClickEvent) {
+            self.indexed.push(index);
+        }
     }
 
     fn assert_widget<R: Painter, RC: ?Sized, EC, T: Widget<R, RC, EC>>() {}
 
     fn assert_indexed<C, T: IndexedEvents<C>>() {}
+
+    fn test_theme() -> Theme {
+        Theme {
+            font_size: FONT,
+            ..Theme::default()
+        }
+    }
+
+    fn dialog_bounds() -> Rect {
+        Rect::from_corners(Vec2::new(100.0, 50.0), Vec2::new(400.0, 300.0))
+    }
+
+    fn stub_dialog() -> Dialog<StubChild> {
+        Dialog {
+            title: "Title".to_owned(),
+            child: StubChild::new(Size { w: 100.0, h: 40.0 }),
+            rect: Rect::EMPTY,
+        }
+    }
+
+    fn layout_dialog(dialog: &mut Dialog<StubChild>) {
+        let metrics = TestPainter::default();
+        dialog.layout(
+            dialog_bounds(),
+            &mut LayoutCtx {
+                text: &metrics,
+                scale: 1.0,
+                font_size: FONT,
+                now_millis: 0,
+            },
+        );
+    }
+
+    fn click(x: f32, y: f32) -> ClickEvent {
+        ClickEvent {
+            position: Vec2::new(x, y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn release(x: f32, y: f32) -> InputEvent {
+        InputEvent::PointerButton {
+            pos: Vec2::new(x, y),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
 
     #[test]
     fn collections_and_containers_are_widgets() {
@@ -728,10 +947,131 @@ mod tests {
         assert_widget::<TestPainter, (), (), Stack<Label>>();
         assert_widget::<TestPainter, (), (), Panel<Label>>();
         assert_widget::<TestPainter, (), (), Center<Label>>();
+        assert_widget::<TestPainter, (), (), Dialog<Label>>();
         assert_indexed::<(), Row<Label>>();
         assert_indexed::<(), Columns<Label>>();
         assert_indexed::<(), Stack<Label>>();
         assert_indexed::<(), Panel<Vec<Label>>>();
         assert_indexed::<(), Center<Vec<Label>>>();
+        assert_indexed::<(), Dialog<Vec<Label>>>();
+    }
+
+    #[test]
+    fn dialog_measure_adds_the_title_bar_and_padding() {
+        let metrics = TestPainter::default();
+        let dialog = stub_dialog();
+
+        assert_eq!(
+            dialog.measure(&mut MeasureCtx {
+                text: &metrics,
+                scale: 1.0,
+                font_size: FONT,
+            }),
+            Size { w: 124.0, h: 92.0 }
+        );
+        assert!(!dialog.stretchable(Axis::Row));
+        assert!(!dialog.stretchable(Axis::Column));
+    }
+
+    #[test]
+    fn dialog_layout_insets_the_child_below_the_title_bar() {
+        let mut dialog = stub_dialog();
+        layout_dialog(&mut dialog);
+
+        assert_eq!(dialog.rect, dialog_bounds());
+        assert_eq!(
+            dialog.child.rect,
+            Rect::from_corners(Vec2::new(112.0, 90.0), Vec2::new(388.0, 288.0))
+        );
+    }
+
+    #[test]
+    fn dialog_render_paints_the_panel_title_bar_title_and_child() {
+        let mut dialog = stub_dialog();
+        layout_dialog(&mut dialog);
+        let theme = test_theme();
+        let mut painter = TestPainter::default();
+
+        dialog.render(&theme, &mut painter, &());
+
+        assert_eq!(
+            painter.rects,
+            vec![
+                (dialog.rect, theme.panel),
+                (
+                    Rect::from_corners(Vec2::new(100.0, 50.0), Vec2::new(400.0, 78.0)),
+                    theme.accent,
+                ),
+                (dialog.child.rect, Rgba::rgb(1, 2, 3)),
+            ]
+        );
+        assert_eq!(
+            painter.texts,
+            vec![(Vec2::new(112.0, 67.5), "Title".to_owned(), FONT, theme.text,)]
+        );
+    }
+
+    #[test]
+    fn dialog_drops_clicks_and_pointer_events_outside() {
+        let mut dialog = stub_dialog();
+        layout_dialog(&mut dialog);
+        let mut app = ();
+
+        dialog.on_click(&mut app, &click(20.0, 20.0));
+        assert_eq!(dialog.child.clicks, 0);
+        dialog.on_click(&mut app, &click(200.0, 200.0));
+        assert_eq!(dialog.child.clicks, 1);
+
+        dialog.on_input(&mut app, &release(20.0, 20.0));
+        assert_eq!(dialog.child.inputs, 0);
+        dialog.on_input(&mut app, &release(200.0, 200.0));
+        assert_eq!(dialog.child.inputs, 1);
+        dialog.on_input(&mut app, &InputEvent::PointerLeft);
+        assert_eq!(dialog.child.inputs, 2);
+    }
+
+    #[test]
+    fn dialog_forwards_focus_to_its_child() {
+        let mut dialog = stub_dialog();
+
+        dialog.child.focused = true;
+        assert!(dialog.is_focused());
+        dialog.clear_focus();
+        assert!(!dialog.is_focused());
+        assert!(!dialog.child.focused);
+    }
+
+    #[test]
+    fn dialog_hit_test_agrees_with_its_rect() {
+        let mut dialog = stub_dialog();
+        assert!(!dialog.hit_test(Vec2::new(100.0, 50.0)));
+
+        layout_dialog(&mut dialog);
+        assert!(dialog.hit_test(Vec2::new(100.0, 50.0)));
+        assert!(dialog.hit_test(Vec2::new(250.0, 150.0)));
+        assert!(dialog.hit_test(Vec2::new(400.0, 300.0)));
+        assert!(!dialog.hit_test(Vec2::new(99.0, 150.0)));
+        assert!(!dialog.hit_test(Vec2::new(250.0, 301.0)));
+    }
+
+    #[test]
+    fn dialog_indexed_events_forward_only_inside() {
+        let mut dialog = stub_dialog();
+        layout_dialog(&mut dialog);
+        let mut app = ();
+
+        assert_eq!(
+            IndexedEvents::<()>::hit_index(&dialog, Vec2::new(20.0, 20.0)),
+            None
+        );
+        assert_eq!(
+            IndexedEvents::<()>::hit_index(&dialog, Vec2::new(120.0, 200.0)),
+            Some(0)
+        );
+
+        dialog.on_click_at(3, &mut app, &click(20.0, 20.0));
+        assert!(dialog.child.indexed.is_empty());
+        dialog.on_click_at(3, &mut app, &click(120.0, 200.0));
+        assert_eq!(dialog.child.indexed, vec![3]);
     }
 }
