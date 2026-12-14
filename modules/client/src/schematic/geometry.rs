@@ -59,10 +59,24 @@ pub(crate) fn element_symbol<'a>(
 ) -> Option<&'a SymbolVariant> {
     let instance = world.data.elements.get(element.index())?;
     let key = world.behavior_pack().element_def.key_of(instance.proto)?;
+    symbol_variant(resources, key, &instance.params)
+}
+
+/// Symbol variant chosen by the parameter predicates of one definition.
+///
+/// A preview calls this with the definition's defaults, which are also the
+/// parameter values of a freshly created element. A predicate that fails to
+/// evaluate counts as false, and the unconditional last variant is the
+/// fallback. `None` means the resource pack has no symbol for `key`.
+pub(crate) fn symbol_variant<'a>(
+    resources: &'a Resources,
+    key: &str,
+    params: &[Value],
+) -> Option<&'a SymbolVariant> {
     let symbol = resources.symbol(key)?;
     symbol.select_variant(|predicate| {
         let scope = ParamScope {
-            params: &instance.params,
+            params,
             formals: &predicate.typ().formal_args,
         };
         predicate.eval_bool(&scope).unwrap_or(false)

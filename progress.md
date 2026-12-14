@@ -1,5 +1,21 @@
 # 实施进度
 
+## 本轮：放置元件预览
+
+### 状态
+
+- `ViewState` 增加仅由 `Shell` 每帧同步的窗口指针；只有活动视图内、可编辑且不在平移草稿时，才按当前投影求地面落点并产生放置预览。预览不保存世界落点，不修改输入、命中、布线或文档状态。
+- 地图和单线图复用真实元件的模型/符号解析与绘制路径；符号变体及符号内文字使用定义默认参数，缺少模型或符号时退回占位图形。预览通过视图内部的 `RenderApi` 适配器把顶点和文字透明度降到 40%，不带标签或端口标记。
+- 点击放置与两个视图的预览共用同一个“地面点到 `Transform`/`SchematicPlacement`”换算。
+- 同步 `doc/implementations.md` 的客户端视图说明。
+
+### 已验证
+
+- `cargo test --workspace` 通过；新增用例覆盖默认参数选符号、透明顶点与文字、占位回退、无标签/端口标记、相机变化后落点更新、平移抑制、指针不可用和只读时清除。
+- `cargo fmt --all --check` 通过。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown` 通过。
+- `cargo clippy -p ccineud-client --all-targets` 没有新增告警。
+
 ## 本轮：单线图自动布线重构
 
 ### 状态

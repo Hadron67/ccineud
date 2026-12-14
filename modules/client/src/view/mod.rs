@@ -37,7 +37,9 @@ use ccineud_ui::{
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
-use crate::gfx::{screen_transform, HostPainter, Mat4, Primitive, RenderApi, Vec4, Vertex};
+use crate::gfx::{
+    screen_transform, HostPainter, Mat4, Primitive, RenderApi, TextRun, Vec4, Vertex,
+};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
 use crate::schematic::SchematicRoutes;
@@ -378,6 +380,20 @@ pub(crate) fn ground_under(projection: &Mat4, pane: Rect, screen: Vec2<f32>) -> 
     unproject_ground(projection, screen_to_ndc(pane, screen))
 }
 
+/// Placement a ground point produces when an element is created there.
+///
+/// The click and the placement preview both use this mapping, so the world
+/// transform and the single-line placement cannot drift apart.
+pub(crate) fn placement_at(ground: Vec3<f32>) -> (Transform, SchematicPlacement) {
+    (
+        Transform::at(ground),
+        SchematicPlacement {
+            pos: Vec2::new(ground.x, ground.y),
+            yaw: 0.0,
+        },
+    )
+}
+
 /// Whether a pane rectangle has a usable area.
 pub(crate) fn valid_pane(pane: Rect) -> bool {
     let width = pane.max.x - pane.min.x;
@@ -643,6 +659,10 @@ pub struct ViewState {
     pub tool: Tool,
     /// Gesture or wiring state in progress, if any.
     pub draft: Option<Draft>,
+    /// Pointer position in window coordinates while a pointer-following
+    /// preview may be drawn, or `None` when the pointer is not available to
+    /// the view.
+    preview_pointer: Option<Vec2<f32>>,
     /// A primary press that may still become a click, a pan or an element
     /// drag.
     press: Option<Press>,
@@ -707,10 +727,38 @@ impl ViewState {
             hover: None,
             tool: Tool::Select,
             draft: None,
+            preview_pointer: None,
             press: None,
             fitted_map: false,
             fitted_schematic: false,
         }
+    }
+
+    /// Records where the shell sees the pointer, or `None` when no
+    /// pointer-following preview may be drawn.
+    pub(crate) fn set_preview_pointer(&mut self, pointer: Option<Vec2<f32>>) {
+        self.preview_pointer = pointer;
+    }
+
+    /// Element and ground point of the placement preview, if the placement
+    /// tool is active and a pointer is available while no pan is in progress.
+    ///
+    /// The ground point is derived from the current projection, so a camera
+    /// change moves the preview without any new pointer input.
+    pub(crate) fn placement_preview(
+        &self,
+        viewport: Rect,
+        projection: &Mat4,
+    ) -> Option<(RegistryId<ElementDef>, Vec3<f32>)> {
+        let Tool::PlaceElement(proto) = self.tool else {
+            return None;
+        };
+        if matches!(self.draft, Some(Draft::Pan { .. })) {
+            return None;
+        }
+        let pointer = self.preview_pointer?;
+        let ground = ground_under(projection, viewport, pointer)?;
+        Some((proto, ground))
     }
 
     /// The camera of `kind`.
@@ -1008,13 +1056,11 @@ impl ViewState {
                 let Some(ground) = ground_under(projection, viewport, pos) else {
                     return;
                 };
+                let (transform, schematic) = placement_at(ground);
                 actions.push(ViewAction::PlaceElement {
                     proto,
-                    transform: Transform::at(ground),
-                    schematic: SchematicPlacement {
-                        pos: Vec2::new(ground.x, ground.y),
-                        yaw: 0.0,
-                    },
+                    transform,
+                    schematic,
                 });
             }
             Tool::PlaceWire { wire } => {
@@ -1326,11 +1372,78 @@ pub(crate) fn draw_triangles(host: &mut dyn RenderApi, vertices: &[Vertex]) {
     }
 }
 
+/// Opacity of an element that is being previewed but not placed yet.
+pub(crate) const PLACEMENT_PREVIEW_OPACITY: f32 = 0.4;
+
+/// Drawing seam that keeps the original colours but fades everything drawn
+/// through it.
+///
+/// State calls are forwarded unchanged. Vertex and text colours have their
+/// alpha scaled, so existing geometry code can be reused for a translucent
+/// preview without an opacity parameter on every drawing helper.
+pub(crate) struct Translucent<'a> {
+    target: &'a mut dyn RenderApi,
+    opacity: f32,
+}
+
+impl<'a> Translucent<'a> {
+    /// Wraps `target`, multiplying the alpha of everything submitted through
+    /// the returned seam by `opacity`.
+    pub(crate) fn new(target: &'a mut dyn RenderApi, opacity: f32) -> Translucent<'a> {
+        Translucent { target, opacity }
+    }
+
+    /// Applies the preview opacity to one colour.
+    fn fade(&self, color: Rgba) -> Rgba {
+        let alpha = (f32::from(color.a) * self.opacity).round();
+        Rgba {
+            a: alpha.clamp(0.0, 255.0) as u8,
+            ..color
+        }
+    }
+}
+
+impl RenderApi for Translucent<'_> {
+    fn clear(&mut self, color: Rgba) {
+        self.target.clear(self.fade(color));
+    }
+
+    fn set_transform(&mut self, transform: &Mat4) {
+        self.target.set_transform(transform);
+    }
+
+    fn set_depth_test(&mut self, enabled: bool) {
+        self.target.set_depth_test(enabled);
+    }
+
+    fn set_scissor(&mut self, rect: Option<Rect>) {
+        self.target.set_scissor(rect);
+    }
+
+    fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
+        let faded: Vec<Vertex> = vertices
+            .iter()
+            .map(|vertex| Vertex {
+                color: self.fade(vertex.color),
+                ..*vertex
+            })
+            .collect();
+        self.target.draw(primitive, &faded);
+    }
+
+    fn draw_text(&mut self, text: &TextRun<'_>) {
+        let mut faded = *text;
+        faded.color = self.fade(text.color);
+        self.target.draw_text(&faded);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        content_bounds, depth_range, ground_under, project, push_stroke, screen_to_ndc,
-        unproject_ground, valid_pane, ViewCamera, ViewDocument, ViewKind, ViewState,
+        content_bounds, depth_range, ground_under, placement_at, project, push_stroke,
+        screen_to_ndc, unproject_ground, valid_pane, Draft, Tool, ViewCamera, ViewDocument,
+        ViewKind, ViewState,
     };
     use crate::gfx::{Mat4, Vertex};
     use crate::input::{InputEvent, InputState, Modifiers, PointerButton};
@@ -2306,5 +2419,66 @@ mod tests {
         assert!(vertices
             .iter()
             .all(|vertex| vertex.pos.x.is_finite() && vertex.pos.y.is_finite()));
+    }
+
+    #[test]
+    fn a_ground_point_has_one_world_and_schematic_placement() {
+        let ground = Vec3::new(3.0, 4.0, 0.0);
+
+        let (transform, schematic) = placement_at(ground);
+
+        assert_eq!(transform, Transform::at(ground));
+        assert_eq!(
+            schematic,
+            SchematicPlacement {
+                pos: Vec2::new(3.0, 4.0),
+                yaw: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_placement_preview_follows_the_camera_and_the_pointer_availability() {
+        let viewport = pane(800.0, 600.0);
+        let proto = RegistryId::<ElementDef>::new(0);
+        let mut view = ViewState::new();
+        view.tool = Tool::PlaceElement(proto);
+        view.set_preview_pointer(Some(viewport.center()));
+
+        let before = view
+            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .expect("the pointer is over the ground");
+        assert_eq!(before.0, proto);
+        assert!(before.1.x.abs() < 1e-4 && before.1.y.abs() < 1e-4);
+
+        view.map_camera.center = Vec2::new(5.0, 0.0);
+        let after = view
+            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .expect("the pointer is still over the ground");
+        assert!(
+            (after.1.x - 5.0).abs() < 1e-4,
+            "the ground point follows the camera without another pointer event"
+        );
+
+        view.draft = Some(Draft::Pan {
+            last: viewport.center(),
+        });
+        assert!(
+            view.placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+                .is_none(),
+            "an active pan hides the preview"
+        );
+
+        view.draft = None;
+        view.set_preview_pointer(None);
+        assert!(view
+            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .is_none());
+
+        view.set_preview_pointer(Some(viewport.center()));
+        view.tool = Tool::Select;
+        assert!(view
+            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .is_none());
     }
 }

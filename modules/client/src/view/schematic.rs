@@ -13,7 +13,7 @@ use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
 use ccineud_common::math::{SchematicPlacement, Vec3};
 use ccineud_common::registry::element::{ElementDef, ElementPort};
 use ccineud_common::registry::symbol::{
-    DrawInst, StrokeStyle, TextAlign as SymbolTextAlign, TextLabel, TextPart,
+    DrawInst, StrokeStyle, SymbolVariant, TextAlign as SymbolTextAlign, TextLabel, TextPart,
 };
 use ccineud_common::registry::RegistryId;
 use ccineud_common::registry::{L10nKey, RegistryKey};
@@ -25,11 +25,12 @@ use crate::gfx::{screen_transform, Mat4, RenderApi, TextAlign, TextRun, Vec4, Ve
 use crate::resources::Resources;
 use crate::schematic::geometry::{
     element_placement, element_symbol, placeholder_rect, schematic_port_anchor,
-    schematic_port_anchor_at, transform_schematic,
+    schematic_port_anchor_at, symbol_variant, transform_schematic,
 };
 use crate::view::{
-    draw_triangles, push_rect, push_rect_outline, push_segment, push_stroke, valid_pane,
-    view_projection, Draft, Hit, Selection, ViewDocument, ViewKind, ViewState,
+    draw_triangles, placement_at, push_rect, push_rect_outline, push_segment, push_stroke,
+    valid_pane, view_projection, Draft, Hit, Selection, Translucent, ViewDocument, ViewKind,
+    ViewState, PLACEMENT_PREVIEW_OPACITY,
 };
 
 /// Number of segments of a replayed circle and of the fan filling it.
@@ -172,6 +173,7 @@ pub(crate) fn render(
 
     draw_lines(host, document);
     draw_elements(host, &projection, world, resources, candidate);
+    draw_placement_preview(host, viewport, view, world, &projection, resources);
     draw_draft(host, view, world, resources);
     draw_overlay(host, view, document, resources, candidate);
     draw_labels(host, &projection, view, document, resources, candidate);
@@ -221,16 +223,14 @@ fn draw_elements(
         };
         match element_symbol(world, resources, id) {
             Some(variant) => {
-                for shape in &variant.shapes {
-                    replay_shape(
-                        host,
-                        projection,
-                        placement,
-                        &shape.draw_insts,
-                        &element.params,
-                        resources,
-                    );
-                }
+                draw_symbol(
+                    host,
+                    projection,
+                    placement,
+                    variant,
+                    &element.params,
+                    resources,
+                );
                 for (slot, port) in variant.ports.iter().enumerate() {
                     let Ok(port_index) = u16::try_from(slot) else {
                         continue;
@@ -250,7 +250,7 @@ fn draw_elements(
             }
             None => {
                 let rect = placeholder_rect(placement.pos);
-                push_rect_outline(&mut markers, rect, OVERLAY_WIDTH, PLACEHOLDER_INK);
+                push_placeholder_symbol(&mut markers, placement);
                 let anchor =
                     Vec2::new(placement.pos.x, rect.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE);
                 draw_label(
@@ -266,6 +266,83 @@ fn draw_elements(
         }
     }
     draw_triangles(host, &markers);
+}
+
+/// Draws the shapes of one symbol variant, without port markers or labels.
+fn draw_symbol(
+    host: &mut dyn RenderApi,
+    projection: &Mat4,
+    placement: SchematicPlacement,
+    variant: &SymbolVariant,
+    params: &[Value],
+    resources: &Resources,
+) {
+    for shape in &variant.shapes {
+        replay_shape(
+            host,
+            projection,
+            placement,
+            &shape.draw_insts,
+            params,
+            resources,
+        );
+    }
+}
+
+/// Appends the outline of an element without a symbol.
+fn push_placeholder_symbol(vertices: &mut Vec<Vertex>, placement: SchematicPlacement) {
+    push_rect_outline(
+        vertices,
+        placeholder_rect(placement.pos),
+        OVERLAY_WIDTH,
+        PLACEHOLDER_INK,
+    );
+}
+
+/// Draws the element that would be placed at the current pointer, faded to
+/// show that it is not part of the document yet.
+fn draw_placement_preview(
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    view: &ViewState,
+    world: &World,
+    projection: &Mat4,
+    resources: &Resources,
+) {
+    let Some((proto, ground)) = view.placement_preview(viewport, projection) else {
+        return;
+    };
+    let pack = world.behavior_pack();
+    let Some(definition) = pack.element_def.get(proto) else {
+        return;
+    };
+    let Some(key) = pack.element_def.key_of(proto) else {
+        return;
+    };
+    let params: Vec<Value> = definition
+        .params
+        .iter()
+        .map(|parameter| parameter.default.clone())
+        .collect();
+    let (_, placement) = placement_at(ground);
+
+    host.set_transform(projection);
+    let mut target = Translucent::new(host, PLACEMENT_PREVIEW_OPACITY);
+    match symbol_variant(resources, key, &params) {
+        Some(variant) => draw_symbol(
+            &mut target,
+            projection,
+            placement,
+            variant,
+            &params,
+            resources,
+        ),
+        None => {
+            let mut vertices = Vec::new();
+            push_placeholder_symbol(&mut vertices, placement);
+            draw_triangles(&mut target, &vertices);
+        }
+    }
 }
 
 /// Replays one display list in order.
@@ -826,12 +903,15 @@ mod tests {
     use crate::resources::Resources;
     use crate::schematic::geometry::element_symbol;
     use crate::schematic::SchematicRoutes;
-    use crate::view::{Draft, ViewDocument, ViewKind, ViewState};
-    use ccineud_common::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
+    use crate::view::{Draft, Tool, ViewDocument, ViewKind, ViewState};
+    use ccineud_common::expression::{
+        FormalArg, Function, FunctionType, Inst, ParamSource, Type, Value,
+    };
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
     use ccineud_common::registry::line::{Characteristics, LineDef};
+    use ccineud_common::registry::param::ParamDef;
     use ccineud_common::registry::symbol::{
         DrawInst, OneLineSymbolDef, StrokeStyle, SymbolPort, SymbolShape, SymbolVariant,
         TextAlign as SymbolTextAlign, TextLabel, TextPart,
@@ -839,8 +919,8 @@ mod tests {
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryId, ResourcePack,
-        SCHEMA_VERSION,
+        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryId, RegistryKey,
+        ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::{ElementPortRef, World};
     use ccineud_util::id::Id;
@@ -856,6 +936,8 @@ mod tests {
         lines: Vec<Vec<Vertex>>,
         /// Text runs in submission order.
         texts: Vec<String>,
+        /// Text colours in submission order.
+        text_colors: Vec<Rgba>,
         /// Transform calls.
         transforms: usize,
         /// Depth-test calls in submission order.
@@ -884,6 +966,7 @@ mod tests {
 
         fn draw_text(&mut self, text: &TextRun<'_>) {
             self.texts.push(text.text.to_string());
+            self.text_colors.push(text.color);
         }
     }
 
@@ -1320,6 +1403,106 @@ mod tests {
         assert!(
             covered(&api, midpoint),
             "the derived route is drawn through its own segment"
+        );
+    }
+
+    #[test]
+    fn a_placement_preview_uses_default_parameters_and_stays_translucent() {
+        let mut definition = element_def(0);
+        definition.params.push(ParamDef {
+            name: Str::Static("enabled"),
+            display_name: RegistryKey::<L10nKey>::from_lit("test.enabled"),
+            typ: Type::Bool,
+            default: Value::Bool(true),
+            min: None,
+            max: None,
+            unit: None,
+        });
+        let world = World::new(power_pack(definition, None));
+        let shape = |offset: f32| SymbolShape {
+            draw_insts: vec![
+                DrawInst::BeginPath {
+                    stroke: None,
+                    fill: Some(Rgba::rgb(40, 50, 60)),
+                },
+                DrawInst::MoveTo(Vec2::new(offset, 0.0)),
+                DrawInst::LineTo(Vec2::new(offset + 0.8, 0.0)),
+                DrawInst::LineTo(Vec2::new(offset, 0.8)),
+                DrawInst::EndPath,
+            ],
+        };
+        let mut chosen_shape = shape(3.0);
+        chosen_shape.draw_insts.push(DrawInst::Text {
+            pos: Vec2::ZERO,
+            size: 0.2,
+            align: SymbolTextAlign::Center,
+            label: TextLabel {
+                parts: vec![TextPart::Literal(Str::Static("T"))],
+            },
+            color: Rgba::rgb(1, 2, 3),
+        });
+        let mut chosen = variant(
+            vec![chosen_shape],
+            vec![symbol_port(5.0, Vec2::new(1.0, 0.0))],
+        );
+        chosen.predicate = Some(Function::new(
+            FunctionType {
+                formal_args: vec![FormalArg {
+                    typ: Type::Bool,
+                    source: ParamSource::Param(0),
+                }],
+                outputs: vec![Type::Bool],
+            },
+            vec![Inst::Param(0)],
+        ));
+        let fallback = variant(vec![shape(-3.0)], Vec::new());
+        let symbol = OneLineSymbolDef {
+            name: RegistryKey::from_lit("l10n.symbol.test"),
+            variants: vec![chosen, fallback],
+        };
+        let resources = resources_with_symbol("element.test", symbol);
+
+        let mut view = view();
+        view.tool = Tool::PlaceElement(RegistryId::new(0));
+        view.set_preview_pointer(Some(Vec2::new(200.0, 150.0)));
+        let mut api = RecordingApi::default();
+        render(
+            &mut api,
+            pane(),
+            &view,
+            document(&world, &DocumentIds::new()),
+            &resources,
+        );
+
+        assert!(
+            covered(&api, Vec2::new(3.1, 0.1)),
+            "the variant selected by the default parameter is drawn"
+        );
+        assert!(
+            !covered(&api, Vec2::new(-2.9, 0.1)),
+            "the fallback variant is not also drawn"
+        );
+        assert!(
+            api.triangles
+                .iter()
+                .skip(1)
+                .flatten()
+                .all(|vertex| { vertex.color.a == 102 }),
+            "every symbol vertex is faded"
+        );
+        assert_eq!(api.texts, vec![String::from("T")]);
+        assert_eq!(
+            api.text_colors.first().map(|color| color.a),
+            Some(102),
+            "text inside the symbol is faded with its geometry"
+        );
+        assert!(
+            api.triangles
+                .iter()
+                .skip(1)
+                .flatten()
+                .all(|vertex| { vertex.pos.x < 4.0 }),
+            "the preview does not draw its port markers"
         );
     }
 }

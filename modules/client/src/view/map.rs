@@ -25,9 +25,9 @@ use ccineud_util::math::{Rect, Rgba, Vec2};
 use crate::gfx::{screen_transform, Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
 use crate::resources::Resources;
 use crate::view::{
-    draw_triangles, grow_rect, project, push_rect, push_rect_outline, push_segment, rect_is_finite,
-    transform_world_point, valid_pane, view_projection, Draft, Hit, Selection, ViewDocument,
-    ViewKind, ViewState,
+    draw_triangles, grow_rect, placement_at, project, push_rect, push_rect_outline, push_segment,
+    rect_is_finite, transform_world_point, valid_pane, view_projection, Draft, Hit, Selection,
+    Translucent, ViewDocument, ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
 };
 
 /// Height above the ground plane lines are drawn at, in metres, so they win the
@@ -101,9 +101,10 @@ pub(crate) fn basis() -> Mat4 {
 /// Draws the whole map view in `viewport`.
 ///
 /// The pass order is fixed: terrain, line routes and endpoints, element models,
-/// ports, the wire draft, then the screen-space selection overlay and labels.
-/// Depth testing is enabled for the world-space passes and disabled for the
-/// labels, so labels stay readable above the geometry.
+/// ports, the wire draft, the element placement preview, then the screen-space
+/// selection overlay and labels. Depth testing is enabled for the world-space
+/// passes and disabled for the preview and labels, so the preview is never
+/// hidden by its own transparent faces and labels stay readable above it.
 pub(crate) fn render(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -126,6 +127,7 @@ pub(crate) fn render(
     draw_elements(host, world, resources);
     draw_ports(host, world, resources, &endpoints);
     draw_draft(host, view, world, resources);
+    draw_placement_preview(host, view, viewport, world, &projection, resources);
     draw_overlay(host, viewport, view, &projection, document, resources);
     draw_labels(host, viewport, view, &projection, document, resources);
 }
@@ -337,15 +339,49 @@ fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources)
             .element_def
             .key_of(element.proto)
             .and_then(|key| resources.model(key));
-        match model {
-            Some(model) => draw_model(host, element.transform, model),
-            None => {
-                let mut vertices = Vec::new();
-                push_placeholder(&mut vertices, element.transform);
-                draw_triangles(host, &vertices);
-            }
+        draw_element_model(host, element.transform, model);
+    }
+}
+
+/// Draws one element's model, or its placeholder box when the model is
+/// missing.
+fn draw_element_model(host: &mut dyn RenderApi, transform: Transform, model: Option<&Model3DDef>) {
+    match model {
+        Some(model) => draw_model(host, transform, model),
+        None => {
+            let mut vertices = Vec::new();
+            push_placeholder(&mut vertices, transform);
+            draw_triangles(host, &vertices);
         }
     }
+}
+
+/// Draws the element that would be placed at the current pointer, faded to
+/// show that it is not part of the document yet.
+fn draw_placement_preview(
+    host: &mut dyn RenderApi,
+    view: &ViewState,
+    viewport: Rect,
+    world: &World,
+    projection: &Mat4,
+    resources: &Resources,
+) {
+    let Some((proto, ground)) = view.placement_preview(viewport, projection) else {
+        return;
+    };
+    let Some(key) = world.behavior_pack().element_def.key_of(proto) else {
+        return;
+    };
+    let model = resources.model(key);
+    let (transform, _) = placement_at(ground);
+
+    host.set_transform(projection);
+    host.set_depth_test(false);
+    {
+        let mut target = Translucent::new(host, PLACEMENT_PREVIEW_OPACITY);
+        draw_element_model(&mut target, transform, model);
+    }
+    host.set_depth_test(true);
 }
 
 /// Draws the primitives of one model through the element transform.
@@ -940,7 +976,7 @@ mod tests {
     use super::render;
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::resources::Resources;
-    use crate::view::{ViewDocument, ViewState};
+    use crate::view::{Tool, ViewDocument, ViewState};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::ElementDef;
@@ -959,6 +995,8 @@ mod tests {
     struct RecordingApi {
         /// Submitted batches with their vertex count.
         draws: Vec<(Primitive, usize)>,
+        /// Submitted batches with their vertices.
+        vertices: Vec<Vec<Vertex>>,
         /// Submitted text, in order.
         texts: Vec<String>,
         /// Depth test state changes, in order.
@@ -978,6 +1016,7 @@ mod tests {
 
         fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
             self.draws.push((primitive, vertices.len()));
+            self.vertices.push(vertices.to_vec());
         }
 
         fn draw_text(&mut self, text: &TextRun<'_>) {
@@ -1159,6 +1198,46 @@ mod tests {
             api.texts,
             vec![String::from("test.unit")],
             "the stable key labels an unnamed element"
+        );
+    }
+
+    #[test]
+    fn a_placement_preview_is_translucent_and_has_no_label() {
+        let element_def = unit_definition();
+        let proto = element_def
+            .find("test.unit")
+            .expect("the definition exists");
+        let world = World::new(pack(TileRegistry::default(), element_def));
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let mut view = ViewState::new();
+        view.tool = Tool::PlaceElement(proto);
+        view.set_preview_pointer(Some(Vec2::new(400.0, 300.0)));
+        let mut api = RecordingApi::default();
+
+        render(
+            &mut api,
+            pane(800.0, 600.0),
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+
+        assert_eq!(
+            api.draws,
+            vec![(Primitive::Triangles, 36)],
+            "the missing model falls back to one placeholder box"
+        );
+        assert!(api.texts.is_empty(), "a preview carries no element label");
+        assert!(api
+            .vertices
+            .iter()
+            .flatten()
+            .all(|vertex| vertex.color.a == 102));
+        assert_eq!(
+            api.depth,
+            vec![true, false, true, false],
+            "only the preview pass turns depth testing off and it is restored"
         );
     }
 }

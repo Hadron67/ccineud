@@ -490,6 +490,7 @@ impl Shell {
         self.drain_close_request(session);
         self.send_commands(session);
 
+        self.sync_preview_pointer();
         self.update_cursor(host, modal_active);
 
         if viewport.width > 0.0 && viewport.height > 0.0 {
@@ -887,6 +888,28 @@ impl Shell {
                 request: vec![request],
             }),
         ));
+    }
+
+    /// Makes the active view's pointer-following preview agree with the
+    /// current window pointer and editing mode.
+    ///
+    /// This runs every frame rather than on pointer events, so a preview also
+    /// disappears when the pointer leaves the pane, a dialog opens or the
+    /// client becomes read-only without any further event. Background views are
+    /// not rendered and are synchronized when they become active.
+    fn sync_preview_pointer(&mut self) {
+        let Some(doc) = self.app.tabs.active().and_then(|tab| tab.content.doc()) else {
+            return;
+        };
+        let Some(pane) = self.game(doc).map(|screen| screen.middle.view.rect) else {
+            return;
+        };
+        let editable = !self.state.read_only && matches!(self.app.modal, DialogState::None);
+        let pointer = (editable && self.input.inside && pane.contains(self.input.pointer))
+            .then_some(self.input.pointer);
+        if let Some(screen) = self.game_mut(doc) {
+            screen.data.view.set_preview_pointer(pointer);
+        }
     }
 
     /// Requests the cursor shape implied by the current mode and pointer.
@@ -2306,6 +2329,63 @@ mod tests {
         assert_eq!(screen.middle.left.palette.children.len(), 2);
         assert_eq!(screen.middle.left.wires.children.len(), 1);
         assert_eq!(screen.data.view.map_camera.zoom, 1.0);
+    }
+
+    #[test]
+    fn a_view_receives_a_preview_pointer_only_while_it_can_edit() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(7, behavior_pack()))
+            .expect("a new document is accepted");
+        layout(&mut shell, 1000.0, 700.0);
+        let doc = DocId::new(7);
+        let proto = shell.game(doc).expect("the page exists").data.palette[0];
+        shell.game_mut(doc).expect("the page exists").data.view.tool = Tool::PlaceElement(proto);
+        let pane = shell.game(doc).expect("the page exists").middle.view.rect;
+        let has_preview = |shell: &Shell| {
+            let screen = shell.game(doc).expect("the page exists");
+            let projection = screen.data.view.map_camera.view_projection(
+                pane,
+                &crate::view::basis_of(ViewKind::Map),
+                -1.0,
+                1.0,
+            );
+            screen
+                .data
+                .view
+                .placement_preview(pane, &projection)
+                .is_some()
+        };
+
+        shell.input.inside = true;
+        shell.input.pointer = pane.center();
+        shell.sync_preview_pointer();
+        assert!(
+            has_preview(&shell),
+            "a pointer inside the pane shows a preview"
+        );
+
+        shell.input.pointer = Vec2::new(pane.max.x + 20.0, pane.max.y + 20.0);
+        shell.sync_preview_pointer();
+        assert!(
+            !has_preview(&shell),
+            "moving the pointer to the panels drops the preview"
+        );
+
+        shell.input.pointer = pane.center();
+        shell.state.read_only = true;
+        shell.sync_preview_pointer();
+        assert!(
+            !has_preview(&shell),
+            "a read-only client draws no placement preview"
+        );
+        shell.state.read_only = false;
+        shell.sync_preview_pointer();
+        assert!(
+            has_preview(&shell),
+            "the preview returns without another pointer event"
+        );
     }
 
     #[test]
