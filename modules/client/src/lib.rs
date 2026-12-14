@@ -1,19 +1,19 @@
 //! `ccineud-client`: the platform-independent client of ccineud.
 //!
-//! The client owns one connection to main, a mirrored workspace, the client
-//! resource pack, the views and the widget shell. [`Client::main_loop`] is a
-//! display frame, not a simulation tick: it decodes protocol messages, applies
-//! them to the mirror, then routes input through the shell, draws the view and
-//! the controls and flushes the session outbox. The host decides when a frame
-//! runs and the client never requests another one; clock events only update the
-//! time the next layout pass advances widget animations with.
+//! The client owns one connection to main, the client resource pack and the
+//! widget shell. Every open document is a `GameScreen` inside the shell's tab
+//! host; the client keeps no workspace of its own. [`Client::main_loop`] is a
+//! display frame, not a simulation tick: it decodes protocol messages, hands
+//! them to the shell, then routes input through the widget tree and flushes the
+//! session outbox. The host decides when a frame runs and the client never
+//! requests another one; clock events only update the time the next layout pass
+//! advances widget animations with.
 //!
 //! The crate never reads the clock, the file system or a socket and creates no
 //! thread. Everything platform-specific is behind [`host::ClientHost`].
 
 #![forbid(unsafe_code)]
 
-pub mod document;
 pub mod gfx;
 pub mod host;
 pub mod input;
@@ -27,7 +27,6 @@ use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::registry::ResourcePack;
 
-use crate::document::ClientWorkspace;
 use crate::gfx::Viewport;
 use crate::host::{ClientEvent, ClientHost};
 use crate::resources::Resources;
@@ -37,7 +36,6 @@ use crate::shell::Shell;
 /// The client composition root.
 pub struct Client {
     session: Session,
-    workspace: ClientWorkspace,
     resources: Resources,
     shell: Shell,
     viewport: Viewport,
@@ -48,7 +46,6 @@ impl Client {
     pub fn new(resources: ResourcePack) -> Client {
         Client {
             session: Session::new(PacketLimits::default()),
-            workspace: ClientWorkspace::new(),
             resources: Resources::new(resources),
             shell: Shell::new(),
             viewport: Viewport::default(),
@@ -71,7 +68,8 @@ impl Client {
     /// 2. decode protocol messages with the session; a decode failure goes to
     ///    `Shell::on_failure`;
     /// 3. stop at the first document message with `Shell::on_failure`, because
-    ///    the mirror is not implemented yet, and route the rest to the shell;
+    ///    the view and the world mirror are not implemented yet, and route the
+    ///    rest to the shell;
     /// 4. `begin_frame`;
     /// 5. let the shell run input, view and UI for the frame;
     /// 6. `end_frame`;
@@ -85,7 +83,6 @@ impl Client {
             match event {
                 ClientEvent::Resized(viewport) => self.viewport = *viewport,
                 ClientEvent::Connected => {
-                    self.workspace = ClientWorkspace::new();
                     self.shell.on_connected();
                 }
                 ClientEvent::Disconnected => self.shell.on_disconnected(),
@@ -109,24 +106,22 @@ impl Client {
                     | ServerToClient::Frame { .. }
                     | ServerToClient::Diagnostics { .. }
             ) {
-                // The mirror is not implemented in this round; applying the
-                // message would reach `workspace::apply`, which is still a stub.
+                // The world mirror and the views are not implemented in this
+                // round; accepting the message would draw the view of the new
+                // game tab, which is still a stub.
                 self.shell.on_failure("document mirror is not implemented");
                 break;
             }
-            self.shell.on_server_message(message);
+            if self.shell.on_server_message(message).is_err() {
+                self.shell.on_failure("document state diverged");
+                break;
+            }
         }
 
         host.begin_frame(self.viewport);
         let viewport = self.viewport;
-        self.shell.frame(
-            host,
-            viewport,
-            &events,
-            &self.workspace,
-            &self.resources,
-            &mut self.session,
-        );
+        self.shell
+            .frame(host, viewport, &events, &self.resources, &mut self.session);
         host.end_frame();
         let outbox = self.session.take_outbox();
         if !outbox.is_empty() {

@@ -15,10 +15,14 @@
 //! Layout is a single measure pass and a single layout pass per frame. A child
 //! only declares along which axes it can take extra space
 //! ([`widget::Measure::stretchable`]); its parent decides the flex weight and the
-//! cross-axis [`widget::Align`]. A widget whose content the primitive painter
-//! cannot express publishes it through [`paint::Painter::surface`] with an
-//! application-assigned [`paint::SurfaceId`], which the host resolves and draws
-//! with its own renderer.
+//! cross-axis [`widget::Align`]. Rendering is [`widget::Render`], which is
+//! generic over the renderer: the controls draw through a [`paint::Painter`],
+//! while a page whose content needs more than the primitive painter names its
+//! own renderer and draws that content inline. No global surface identity is
+//! involved, so several tab hosts and view panes may render in one frame.
+//!
+//! [`tab`] is the generic tab host: it owns the strip, the active page and the
+//! close requests, and knows nothing about documents.
 
 #![forbid(unsafe_code)]
 
@@ -27,16 +31,16 @@ pub mod controls;
 pub mod input;
 pub mod paint;
 pub mod seq;
+pub mod tab;
 pub mod widget;
 
 pub use container::{Center, Columns, Dialog, Panel, Row, Stack};
 pub use controls::{Button, Checkbox, Label, RadioGroup, Select, Slider, TextInput};
 pub use input::{Click, ClickEvent, Input};
-pub use paint::{Painter, Size, SurfaceId, TextMetrics, Theme};
+pub use paint::{Painter, Size, TextMetrics, Theme};
 pub use seq::IndexedEvents;
 pub use widget::{
-    Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx, Widget,
-    WidgetBase,
+    Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, Widget, WidgetBase,
 };
 
 /// Types the derive macro has to name in generated code.

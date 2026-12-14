@@ -6,13 +6,11 @@
 //! selection overlay. It is orthographic and top-down; only pan and zoom are
 //! available.
 
-use ccineud_common::world::World;
 use ccineud_util::math::Rect;
 
-use crate::document::ClientDocumentPart;
 use crate::gfx::{Mat4, RenderApi};
 use crate::resources::Resources;
-use crate::view::ViewState;
+use crate::view::{ViewDocument, ViewState};
 
 /// Fixed view basis of the single-line diagram: top-down.
 pub(crate) fn basis() -> Mat4 {
@@ -24,8 +22,7 @@ pub(crate) fn render(
     _host: &mut dyn RenderApi,
     _viewport: Rect,
     _view: &ViewState,
-    _world: &World,
-    _document: &ClientDocumentPart,
+    _document: ViewDocument<'_>,
     _resources: &Resources,
 ) {
     todo!()

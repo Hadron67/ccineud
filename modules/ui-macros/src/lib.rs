@@ -24,6 +24,18 @@
 //! measure, layout, render, hit testing and focus are generated from the same
 //! field spec, with the type-level `layout`/`gap` arranging the widget fields.
 //!
+//! `ctx_map` is a field modifier: `#[ui(ctx_map = Path)]` dispatches the field's
+//! events with `Path(ctx, self)` instead of the parent's context, so a child can
+//! receive the data of the page it belongs to. The child field is moved out and
+//! back around the mapped dispatch, so it has to implement `Default`; the
+//! mapped dispatch is expressed with the child's own context type at the call
+//! site, which is why the macro adds no context bound to such a field.
+//!
+//! `#[ui(render = manual)]` on the type skips the generated `Render` impl: a
+//! page whose content needs a richer renderer than `Painter` writes its own.
+//! The generated impl is `impl<R: Painter> Render<R>` with a fresh `R`, and
+//! every widget field has to be `Render<R>`.
+//!
 //! `flex` and `align` are the parent's decisions about the user of this type:
 //! `flex` is the share of the leftover main-axis space a field takes, `align`
 //! is the cross-axis alignment of every widget field, and `Stretch` is the
@@ -40,8 +52,8 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{
-    parse_macro_input, parse_quote, Data, DeriveInput, ExprPath, Fields, Generics, Ident, LitFloat,
-    Member, Type, WherePredicate,
+    parse_macro_input, parse_quote, Data, DeriveInput, ExprPath, Fields, GenericParam, Generics,
+    Ident, LitFloat, Member, Type, WherePredicate,
 };
 
 /// Derives the widget traits for a struct or enum.
@@ -56,7 +68,8 @@ pub fn derive_widget(input: TokenStream) -> TokenStream {
 
 fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let spec = parse_spec(input)?;
-    let ctx = &spec.ctx;
+    let (ctx_type, ctx_lifetimes) = fresh_ctx_lifetimes(&spec.ctx);
+    let ctx = &ctx_type;
     let types = spec.field_types();
 
     let name = &input.ident;
@@ -64,6 +77,8 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let uniform = |bound: proc_macro2::TokenStream| -> Vec<(Type, proc_macro2::TokenStream)> {
         types.iter().map(|ty| (ty.clone(), bound.clone())).collect()
     };
+
+    let renderer = fresh_type_param(&input.generics, "R");
 
     let measure_generics = bounded_generics(
         &input.generics,
@@ -75,10 +90,16 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             ::ccineud_ui::widget::Measure + ::ccineud_ui::widget::Layout
         )),
     );
-    let render_generics = bounded_generics(
-        &input.generics,
-        &uniform(quote!(::ccineud_ui::widget::Render)),
-    );
+    let render_generics = {
+        let mut generics = input.generics.clone();
+        generics.params.push(parse_quote!(
+            #renderer: ::ccineud_ui::paint::Painter
+        ));
+        bounded_generics(
+            &generics,
+            &uniform(quote!(::ccineud_ui::widget::Render<#renderer>)),
+        )
+    };
     let hit_test_generics = bounded_generics(
         &input.generics,
         &uniform(quote!(::ccineud_ui::widget::HitTest)),
@@ -90,22 +111,25 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let (_, ty_generics, _) = input.generics.split_for_impl();
     let self_ty = quote!(#name #ty_generics);
     let click_generics = with_self_bound(
-        bounded_generics(&input.generics, &spec.click_bounds(ctx)),
+        bounded_generics(
+            &with_lifetimes(&input.generics, &ctx_lifetimes),
+            &spec.click_bounds(ctx),
+        ),
         &self_ty,
         quote!(::ccineud_ui::widget::Focus),
     );
     let input_generics = bounded_generics(
-        &input.generics,
-        &uniform(quote!(::ccineud_ui::input::Input<#ctx>)),
+        &with_lifetimes(&input.generics, &ctx_lifetimes),
+        &spec.input_bounds(ctx),
     );
 
     let (measure_impl, measure_ty, measure_where) = measure_generics.split_for_impl();
     let (layout_impl, layout_ty, layout_where) = layout_generics.split_for_impl();
-    let (render_impl, render_ty, render_where) = render_generics.split_for_impl();
+    let (render_impl, _, render_where) = render_generics.split_for_impl();
     let (hit_impl, hit_ty, hit_where) = hit_test_generics.split_for_impl();
     let (focus_impl, focus_ty, focus_where) = focus_generics.split_for_impl();
-    let (click_impl, click_ty, click_where) = click_generics.split_for_impl();
-    let (input_impl, input_ty, input_where) = input_generics.split_for_impl();
+    let (click_impl, _, click_where) = click_generics.split_for_impl();
+    let (input_impl, _, input_where) = input_generics.split_for_impl();
 
     let uses_events = spec.uses_events();
     let ctx_ident = if uses_events {
@@ -119,8 +143,8 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         format_ident!("_event")
     };
 
-    let click_body = spec.click_body(&ctx_ident, &event_ident);
-    let input_body = spec.input_body(&ctx_ident, &event_ident);
+    let click_body = spec.click_body(&ctx_ident, ctx, &event_ident);
+    let input_body = spec.input_body(&ctx_ident, ctx, &event_ident);
     let clear_focus_body = spec.clear_focus_body();
     let measure_body = spec.measure_body();
     let stretchable_body = spec.stretchable_body();
@@ -128,6 +152,22 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let render_body = spec.render_body();
     let hit_test_body = spec.hit_test_body();
     let is_focused_body = spec.is_focused_body();
+
+    let render_impl = if spec.manual_render {
+        quote!()
+    } else {
+        quote! {
+            impl #render_impl ::ccineud_ui::widget::Render<#renderer> for #name #ty_generics #render_where {
+                fn render(
+                    &self,
+                    _theme: &::ccineud_ui::paint::Theme,
+                    _renderer: &mut #renderer,
+                ) {
+                    #render_body
+                }
+            }
+        }
+    };
 
     Ok(quote! {
         impl #measure_impl ::ccineud_ui::widget::Measure for #name #measure_ty #measure_where {
@@ -146,11 +186,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
 
-        impl #render_impl ::ccineud_ui::widget::Render for #name #render_ty #render_where {
-            fn render(&self, _cx: &mut ::ccineud_ui::widget::RenderCtx<'_>) {
-                #render_body
-            }
-        }
+        #render_impl
 
         impl #hit_impl ::ccineud_ui::widget::HitTest for #name #hit_ty #hit_where {
             fn hit_test(&self, _pos: ::ccineud_ui::__private::Vec2<f32>) -> bool {
@@ -168,13 +204,13 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
 
-        impl #click_impl ::ccineud_ui::input::Click<#ctx> for #name #click_ty #click_where {
+        impl #click_impl ::ccineud_ui::input::Click<#ctx> for #name #ty_generics #click_where {
             fn on_click(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::ClickEvent) {
                 #click_body
             }
         }
 
-        impl #input_impl ::ccineud_ui::input::Input<#ctx> for #name #input_ty #input_where {
+        impl #input_impl ::ccineud_ui::input::Input<#ctx> for #name #ty_generics #input_where {
             fn on_input(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::InputEvent) {
                 #input_body
             }
@@ -206,9 +242,112 @@ fn with_self_bound(
     generics
 }
 
+/// A type parameter name that the deriving type does not use yet.
+///
+/// The generated `Render` impl needs a renderer parameter; a type that already
+/// has a generic of that name keeps it, so `R2`, `R3`, … are tried in order.
+fn fresh_type_param(generics: &Generics, base: &str) -> Ident {
+    let taken: Vec<String> = generics
+        .params
+        .iter()
+        .map(|param| match param {
+            GenericParam::Type(ty) => ty.ident.to_string(),
+            GenericParam::Lifetime(lifetime) => lifetime.lifetime.ident.to_string(),
+            GenericParam::Const(constant) => constant.ident.to_string(),
+        })
+        .collect();
+    let mut candidate = base.to_owned();
+    let mut suffix = 2;
+    while taken.contains(&candidate) {
+        candidate = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    format_ident!("{candidate}")
+}
+
+/// Type generics plus the lifetimes the `ctx` type needs.
+///
+/// A type attribute may name its context as `Ctx<'_, '_>`; the impl header
+/// accepts that, but the generated where predicates do not. The anonymous
+/// lifetimes are therefore replaced by the named ones the impl declares.
+fn with_lifetimes(generics: &Generics, lifetimes: &[syn::Lifetime]) -> Generics {
+    let mut generics = generics.clone();
+    for lifetime in lifetimes {
+        let param: GenericParam = parse_quote!(#lifetime);
+        generics.params.push(param);
+    }
+    generics
+}
+
+/// Replaces every `'_` of `ty` by a generated lifetime name.
+fn fresh_ctx_lifetimes(ty: &Type) -> (Type, Vec<syn::Lifetime>) {
+    let mut ty = ty.clone();
+    let mut index = 0usize;
+    let mut lifetimes = Vec::new();
+    rename_lifetimes(&mut ty, &mut index, &mut lifetimes);
+    (ty, lifetimes)
+}
+
+fn rename_lifetimes(ty: &mut Type, index: &mut usize, lifetimes: &mut Vec<syn::Lifetime>) {
+    match ty {
+        Type::Path(path) => {
+            for segment in &mut path.path.segments {
+                if let syn::PathArguments::AngleBracketed(bracketed) = &mut segment.arguments {
+                    for argument in &mut bracketed.args {
+                        match argument {
+                            syn::GenericArgument::Lifetime(lifetime) => {
+                                rename_lifetime(lifetime, index, lifetimes)
+                            }
+                            syn::GenericArgument::Type(ty) => {
+                                rename_lifetimes(ty, index, lifetimes)
+                            }
+                            syn::GenericArgument::AssocType(assoc) => {
+                                rename_lifetimes(&mut assoc.ty, index, lifetimes)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Type::Reference(reference) => {
+            if let Some(lifetime) = &mut reference.lifetime {
+                rename_lifetime(lifetime, index, lifetimes);
+            }
+            rename_lifetimes(&mut reference.elem, index, lifetimes);
+        }
+        Type::Tuple(tuple) => {
+            for element in &mut tuple.elems {
+                rename_lifetimes(element, index, lifetimes);
+            }
+        }
+        Type::Group(group) => rename_lifetimes(&mut group.elem, index, lifetimes),
+        Type::Paren(paren) => rename_lifetimes(&mut paren.elem, index, lifetimes),
+        Type::Slice(slice) => rename_lifetimes(&mut slice.elem, index, lifetimes),
+        Type::Array(array) => rename_lifetimes(&mut array.elem, index, lifetimes),
+        _ => {}
+    }
+}
+
+fn rename_lifetime(
+    lifetime: &mut syn::Lifetime,
+    index: &mut usize,
+    lifetimes: &mut Vec<syn::Lifetime>,
+) {
+    if lifetime.ident.to_string().as_str() != "_" {
+        return;
+    }
+    let fresh = syn::Lifetime::new(&format!("'ctx{index}"), lifetime.span());
+    *index += 1;
+    *lifetime = fresh.clone();
+    lifetimes.push(fresh);
+}
+
 struct WidgetSpec {
     ctx: Type,
     background: Option<ExprPath>,
+    /// Whether the type writes its own `Render` impl.
+    manual_render: bool,
     /// Arrangement of the widget fields of the deriving type.
     ///
     /// Consumed by the generated measure and layout bodies; it is not written
@@ -265,6 +404,8 @@ struct FieldSpec {
     ty: Type,
     click: Option<ClickSpec>,
     input: Option<ExprPath>,
+    /// Context mapping the field's events are dispatched with.
+    ctx_map: Option<ExprPath>,
     /// Share of the leftover main-axis space this field takes.
     flex: f32,
 }
@@ -289,6 +430,7 @@ enum FieldOwner {
 fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     let mut ctx = None;
     let mut background = None;
+    let mut manual_render = false;
     let mut arrangement = Arrangement::Column;
     let mut align = Alignment::Stretch;
     let mut align_given = false;
@@ -326,6 +468,12 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
                 gap = meta.value()?.parse::<LitFloat>()?.base10_parse()?;
             } else if meta.path.is_ident("on_click_background") {
                 background = Some(meta.value()?.parse::<ExprPath>()?);
+            } else if meta.path.is_ident("render") {
+                let value: Ident = meta.value()?.parse()?;
+                if value.to_string().as_str() != "manual" {
+                    return Err(meta.error("unknown `ui` render; expected `manual`"));
+                }
+                manual_render = true;
             } else {
                 return Err(meta.error("unknown `ui` attribute on the type"));
             }
@@ -360,6 +508,7 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     Ok(WidgetSpec {
         ctx,
         background,
+        manual_render,
         arrangement,
         align,
         gap,
@@ -416,6 +565,7 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
         let mut path = None;
         let mut no_child = false;
         let mut input = None;
+        let mut ctx_map = None;
         let mut flex = None;
         for attribute in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
             attribute.parse_nested_meta(|meta| {
@@ -432,6 +582,9 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 } else if meta.path.is_ident("on_input") {
                     input = Some(meta.value()?.parse::<ExprPath>()?);
                     widget = true;
+                } else if meta.path.is_ident("ctx_map") {
+                    ctx_map = Some(meta.value()?.parse::<ExprPath>()?);
+                    widget = true;
                 } else if meta.path.is_ident("flex") {
                     flex = Some(meta.value()?.parse::<LitFloat>()?.base10_parse()?);
                 } else {
@@ -444,6 +597,18 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
             return Err(syn::Error::new_spanned(
                 field,
                 "`flex` is not supported on enum variant fields",
+            ));
+        }
+        if ctx_map.is_some() && owner != FieldOwner::Struct {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`ctx_map` is not supported on enum variant fields",
+            ));
+        }
+        if ctx_map.is_some() && path.is_some() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`ctx_map` cannot be combined with `path`",
             ));
         }
         if owner != FieldOwner::Struct
@@ -484,6 +649,7 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 ty: field.ty.clone(),
                 click,
                 input,
+                ctx_map,
                 flex: flex.unwrap_or(0.0),
             });
         }
@@ -540,14 +706,42 @@ impl WidgetSpec {
         out
     }
 
-    fn click_body(&self, ctx: &Ident, event: &Ident) -> proc_macro2::TokenStream {
-        let ctx_ty = &self.ctx;
+    /// Where-clause bounds of the generated `on_input`.
+    ///
+    /// A mapped field receives its own context, which the macro cannot name, so
+    /// it carries no input bound and the mapped call site checks it instead.
+    fn input_bounds(&self, ctx: &Type) -> Vec<(Type, proc_macro2::TokenStream)> {
+        let mut out = Vec::new();
+        match &self.shape {
+            Shape::Struct(fields) => {
+                for field in fields {
+                    if field.ctx_map.is_none() {
+                        out.push((field.ty.clone(), quote!(::ccineud_ui::input::Input<#ctx>)));
+                    }
+                }
+            }
+            Shape::Enum(variants) => {
+                for variant in variants {
+                    if let VariantKind::Tuple(fields) | VariantKind::Struct(fields) = &variant.kind
+                    {
+                        for field in fields {
+                            let ty = &field.ty;
+                            out.push((ty.clone(), quote!(::ccineud_ui::input::Input<#ctx>)));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn click_body(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
         match &self.shape {
             Shape::Struct(fields) => {
                 let checks = fields
                     .iter()
                     .rev()
-                    .map(|field| field.click_check(ctx, &self.ctx, event))
+                    .map(|field| field.click_check(ctx, ctx_ty, event))
                     .collect::<Vec<_>>();
                 let background = match &self.background {
                     Some(handler) => quote!(#handler(self, #ctx, #event);),
@@ -581,8 +775,7 @@ impl WidgetSpec {
         }
     }
 
-    fn input_body(&self, ctx: &Ident, event: &Ident) -> proc_macro2::TokenStream {
-        let ctx_ty = &self.ctx;
+    fn input_body(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
         match &self.shape {
             Shape::Struct(fields) => {
                 let calls = fields
@@ -722,7 +915,11 @@ impl WidgetSpec {
             Shape::Struct(fields) => {
                 let calls = fields.iter().map(|field| {
                     let member = &field.member;
-                    quote!(::ccineud_ui::widget::Render::render(&self.#member, &mut *_cx);)
+                    quote!(::ccineud_ui::widget::Render::render(
+                        &self.#member,
+                        _theme,
+                        _renderer,
+                    );)
                 });
                 quote!(#(#calls)*)
             }
@@ -730,7 +927,11 @@ impl WidgetSpec {
                 let arms = variants.iter().map(|variant| {
                     variant.arms(quote!(), |bindings| {
                         let calls = bindings.iter().map(|binding| {
-                            quote!(::ccineud_ui::widget::Render::render(&*#binding, &mut *_cx);)
+                            quote!(::ccineud_ui::widget::Render::render(
+                                &*#binding,
+                                _theme,
+                                _renderer,
+                            );)
                         });
                         quote!(#(#calls)*)
                     })
@@ -840,6 +1041,9 @@ impl WidgetSpec {
 
 impl FieldSpec {
     fn click_bound(&self, ctx: &Type) -> proc_macro2::TokenStream {
+        if self.ctx_map.is_some() {
+            return quote!(::ccineud_ui::widget::HitTest);
+        }
         match &self.click {
             Some(ClickSpec { path: Some(_), .. }) => quote!(::ccineud_ui::seq::IndexedEvents<#ctx>),
             _ => quote!(
@@ -851,6 +1055,27 @@ impl FieldSpec {
 
     fn click_check(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
         let member = &self.member;
+        if let Some(path) = &self.ctx_map {
+            let handler = match &self.click {
+                Some(click) => {
+                    let method = &click.method;
+                    quote!(#method(self, #ctx, #event);)
+                }
+                None => quote!(),
+            };
+            return quote! {
+                if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
+                    let mut field = ::core::mem::take(&mut self.#member);
+                    {
+                        let mut mapped = #path(#ctx, self);
+                        ::ccineud_ui::input::Click::on_click(&mut field, &mut mapped, #event);
+                    }
+                    self.#member = field;
+                    #handler
+                    return;
+                }
+            };
+        }
         let Some(click) = &self.click else {
             return quote! {
                 if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
@@ -892,6 +1117,21 @@ impl FieldSpec {
 
     fn input_call(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
         let member = &self.member;
+        if let Some(path) = &self.ctx_map {
+            let handler = match &self.input {
+                Some(method) => quote!(#method(self, #ctx, #event);),
+                None => quote!(),
+            };
+            return quote! {
+                let mut field = ::core::mem::take(&mut self.#member);
+                {
+                    let mut mapped = #path(#ctx, self);
+                    ::ccineud_ui::input::Input::on_input(&mut field, &mut mapped, #event);
+                }
+                self.#member = field;
+                #handler
+            };
+        }
         let target = quote!(::ccineud_ui::input::Input::<#ctx_ty>::on_input(&mut self.#member, #ctx, #event););
         match &self.input {
             Some(method) => quote! {
@@ -1625,6 +1865,146 @@ mod tests {
             }
             "#,
             "`flex` requires a widget field",
+        );
+    }
+
+    #[test]
+    fn the_default_render_impl_is_generic_over_a_painter() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            struct Panel {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+        )
+        .expect("a plain widget must expand");
+
+        assert!(tokens.contains("paint :: Painter"));
+        assert!(tokens.contains("Render < R >"));
+        assert!(tokens.contains("Button : :: ccineud_ui :: widget :: Render < R >"));
+    }
+
+    #[test]
+    fn a_taken_renderer_name_is_bumped() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            struct Panel<R> {
+                #[ui(widget)]
+                body: R,
+            }
+            "#,
+        )
+        .expect("a generic widget must expand");
+
+        assert!(tokens.contains("R2"));
+        assert!(tokens.contains("R2 : :: ccineud_ui :: paint :: Painter"));
+    }
+
+    #[test]
+    fn render_manual_skips_the_render_impl() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, render = manual)]
+            struct Page {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+        )
+        .expect("a manual render must expand");
+
+        assert!(!tokens.contains("widget :: Render"));
+        assert!(tokens.contains("widget :: Measure"));
+        assert!(tokens.contains("input :: Click < C >"));
+    }
+
+    #[test]
+    fn rejects_an_unknown_render_mode() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C, render = auto)]
+            struct Page {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+            "unknown `ui` render",
+        );
+    }
+
+    #[test]
+    fn a_ctx_map_field_dispatches_through_the_mapped_context() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            struct Page {
+                #[ui(widget, ctx_map = Mapped::new)]
+                middle: Middle,
+            }
+            "#,
+        )
+        .expect("a mapped field must expand");
+
+        assert!(tokens.contains(":: core :: mem :: take"));
+        assert!(tokens.contains("Mapped :: new"));
+        assert!(tokens.contains("mapped"));
+        assert!(tokens.contains("Middle : :: ccineud_ui :: widget :: HitTest"));
+    }
+
+    #[test]
+    fn an_anonymous_context_lifetime_is_named_in_the_impl() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = Mapped<'_, '_>)]
+            struct Middle {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+        )
+        .expect("a lifetime context must expand");
+
+        assert!(tokens.contains("'ctx0"));
+        assert!(tokens.contains("'ctx1"));
+        assert!(tokens.contains("Click < Mapped < 'ctx0 , 'ctx1 > >"));
+    }
+
+    #[test]
+    fn rejects_ctx_map_on_an_enum_variant_field() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            enum Dialog {
+                None,
+                Form(#[ui(ctx_map = Mapped::new)] Button),
+            }
+            "#,
+            "`ctx_map` is not supported on enum variant fields",
+        );
+    }
+
+    #[test]
+    fn rejects_ctx_map_with_a_path() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            struct Page {
+                #[ui(widget, on_click = Self::on_item, path = [..], ctx_map = Mapped::new)]
+                items: Vec<Button>,
+            }
+            "#,
+            "`ctx_map` cannot be combined with `path`",
         );
     }
 }

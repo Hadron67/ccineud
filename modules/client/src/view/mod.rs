@@ -1,10 +1,11 @@
 //! The 3D map and single-line views.
 //!
 //! A view owns only its navigation state and editing state; the document data
-//! is read from the workspace mirror and the resources from the client pack.
-//! Views do not know about the widget tree, the protocol or the session. Editing
-//! is a draft in the view until the pointer is released, when the view returns
-//! [`ViewAction`] values that the shell translates into requests.
+//! is borrowed from the owning `GameScreen` for one drawing or hit test and the
+//! resources come from the client pack. Views do not know about the widget tree,
+//! the protocol or the session. Editing is a draft in the view until the pointer
+//! is released, when the view returns [`ViewAction`] values that the shell
+//! translates into requests.
 //!
 //! Both views are drawn with the same [`RenderApi`](crate::gfx::RenderApi): a
 //! fixed basis and the camera form the world-to-clip matrix, labels are
@@ -15,20 +16,36 @@ pub mod map;
 pub mod schematic;
 
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
+use ccineud_common::proto::s2c::{DiagnosticWire, Frame};
+use ccineud_common::proto::DocumentIds;
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::RegistryId;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_ui::{
-    Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx, Render,
-    RenderCtx, Size, SurfaceId,
+    Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx,
+    Painter, Render, Size, Theme,
 };
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
-use crate::document::ClientDocumentPart;
 use crate::gfx::{Mat4, RenderApi};
 use crate::input::{InputEvent, InputState};
 use crate::resources::Resources;
+
+/// Read-only document data of one drawing or hit test.
+///
+/// The owner builds it for the call and never stores it; the state itself stays
+/// in the `GameScreen` that owns the view.
+pub struct ViewDocument<'a> {
+    /// Electrical world of the document.
+    pub world: &'a World,
+    /// Wire-to-local identity tables of this replica.
+    pub ids: &'a DocumentIds,
+    /// Last frame received for the document, if any.
+    pub frame: Option<&'a Frame>,
+    /// Last diagnostic list received for the document.
+    pub diagnostics: &'a [DiagnosticWire],
+}
 
 /// Which main view a document tab shows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -37,25 +54,6 @@ pub enum ViewKind {
     Map,
     /// The single-line diagram.
     Schematic,
-}
-
-impl ViewKind {
-    /// Surface identity this view publishes to the host.
-    pub fn surface_id(self) -> SurfaceId {
-        match self {
-            ViewKind::Map => SurfaceId(0),
-            ViewKind::Schematic => SurfaceId(1),
-        }
-    }
-
-    /// View a published surface identity names, if it names one.
-    pub fn from_surface_id(id: SurfaceId) -> Option<ViewKind> {
-        match id.0 {
-            0 => Some(ViewKind::Map),
-            1 => Some(ViewKind::Schematic),
-            _ => None,
-        }
-    }
 }
 
 /// Current editing tool.
@@ -150,7 +148,10 @@ pub struct ViewCamera {
 impl ViewCamera {
     /// A camera at the origin with a unit scale.
     pub fn new() -> ViewCamera {
-        todo!()
+        ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 1.0,
+        }
     }
 
     /// Projects a world point to window coordinates.
@@ -182,6 +183,13 @@ impl ViewCamera {
     /// World-to-clip matrix of this camera for the given fixed basis.
     pub fn view_projection(&self, viewport: Rect, basis: &Mat4) -> Mat4 {
         todo!()
+    }
+}
+
+impl Default for ViewCamera {
+    /// The camera of [`ViewCamera::new`].
+    fn default() -> ViewCamera {
+        ViewCamera::new()
     }
 }
 
@@ -234,7 +242,15 @@ pub enum Draft {
 impl ViewState {
     /// An empty map view with the select tool.
     pub fn new() -> ViewState {
-        todo!()
+        ViewState {
+            kind: ViewKind::Map,
+            map_camera: ViewCamera::new(),
+            schematic_camera: ViewCamera::new(),
+            selection: Vec::new(),
+            hover: None,
+            tool: Tool::Select,
+            draft: None,
+        }
     }
 
     /// Updates hover, selection and draft state, returning the completed
@@ -247,8 +263,7 @@ impl ViewState {
         viewport: Rect,
         events: &[InputEvent],
         input: &InputState,
-        world: &World,
-        document: &ClientDocumentPart,
+        document: ViewDocument<'_>,
         resources: &Resources,
     ) -> Vec<ViewAction> {
         todo!()
@@ -264,32 +279,33 @@ impl ViewState {
         kind: ViewKind,
         host: &mut dyn RenderApi,
         viewport: Rect,
-        world: &World,
-        document: &ClientDocumentPart,
+        document: ViewDocument<'_>,
         resources: &Resources,
     ) {
         match kind {
-            ViewKind::Map => map::render(host, viewport, self, world, document, resources),
-            ViewKind::Schematic => {
-                schematic::render(host, viewport, self, world, document, resources)
-            }
+            ViewKind::Map => map::render(host, viewport, self, document, resources),
+            ViewKind::Schematic => schematic::render(host, viewport, self, document, resources),
         }
     }
 }
 
-/// Rectangle the active document view is drawn in.
+impl Default for ViewState {
+    /// The view state of [`ViewState::new`].
+    fn default() -> ViewState {
+        ViewState::new()
+    }
+}
+
+/// Rectangle the view of one document is drawn in.
 ///
-/// The shell keeps one tree for every document, so the pane owns no view state:
-/// layout assigns its rectangle and [`Render`] publishes it together with its
-/// [`ViewKind`] to the host through [`ccineud_ui::Painter::surface`]. The host
-/// draws that view there; the pane is stretchable on both axes, so a flex parent
-/// hands it the leftover space.
-#[derive(Clone, Debug, PartialEq)]
+/// Every document's `GameScreen` owns its own pane, so the pane only occupies a
+/// slot: layout assigns its rectangle and the owning screen draws the view there
+/// after rendering the middle row. The pane is stretchable on both axes, so a
+/// flex parent hands it the leftover space.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewPane {
     /// Rectangle assigned by `layout`.
     pub rect: Rect,
-    /// View this pane asks the host to draw.
-    pub kind: ViewKind,
 }
 
 impl Measure for ViewPane {
@@ -311,11 +327,9 @@ impl Layout for ViewPane {
     }
 }
 
-impl Render for ViewPane {
-    /// Publishes the rectangle and the view kind to the host.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
-        cx.painter.surface(self.rect, self.kind.surface_id());
-    }
+impl<R: Painter> Render<R> for ViewPane {
+    /// Draws nothing: the owning screen draws the view inline.
+    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
 }
 
 impl HitTest for ViewPane {
@@ -348,9 +362,9 @@ impl<C> Input<C> for ViewPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{ViewKind, ViewPane};
-    use ccineud_ui::paint::{Painter, SurfaceId, TextMetrics};
-    use ccineud_ui::{Align, Render, RenderCtx, Row, Size, Theme};
+    use super::{Tool, ViewKind, ViewPane, ViewState};
+    use ccineud_ui::paint::{Painter, Size, TextMetrics};
+    use ccineud_ui::{Render, Theme};
     use ccineud_util::math::{Rect, Rgba, Vec2};
 
     struct TestMetrics;
@@ -366,7 +380,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingPainter {
-        surfaces: Vec<(Rect, SurfaceId)>,
+        calls: usize,
     }
 
     impl TextMetrics for RecordingPainter {
@@ -376,63 +390,42 @@ mod tests {
     }
 
     impl Painter for RecordingPainter {
-        fn rect(&mut self, _rect: Rect, _color: Rgba) {}
+        fn rect(&mut self, _rect: Rect, _color: Rgba) {
+            self.calls += 1;
+        }
 
-        fn line(&mut self, _from: Vec2<f32>, _to: Vec2<f32>, _width: f32, _color: Rgba) {}
+        fn line(&mut self, _from: Vec2<f32>, _to: Vec2<f32>, _width: f32, _color: Rgba) {
+            self.calls += 1;
+        }
 
-        fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {}
-
-        fn surface(&mut self, rect: Rect, id: SurfaceId) {
-            self.surfaces.push((rect, id));
+        fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {
+            self.calls += 1;
         }
     }
 
-    fn rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Rect {
-        Rect::from_corners(Vec2::new(min_x, min_y), Vec2::new(max_x, max_y))
+    #[test]
+    fn a_new_view_state_is_a_map_with_the_select_tool() {
+        let view = ViewState::new();
+
+        assert_eq!(view.kind, ViewKind::Map);
+        assert_eq!(view.tool, Tool::Select);
+        assert!(view.selection.is_empty());
+        assert_eq!(view.hover, None);
+        assert!(view.draft.is_none());
+        assert_eq!(view.map_camera.center, Vec2::ZERO);
+        assert_eq!(view.map_camera.zoom, 1.0);
     }
 
     #[test]
-    fn surface_ids_round_trip_through_view_kinds() {
-        for kind in [ViewKind::Map, ViewKind::Schematic] {
-            assert_eq!(ViewKind::from_surface_id(kind.surface_id()), Some(kind));
-        }
-        assert_eq!(ViewKind::from_surface_id(SurfaceId(99)), None);
-    }
-
-    #[test]
-    fn one_render_pass_publishes_every_pane() {
-        let row = Row {
-            children: vec![
-                ViewPane {
-                    rect: rect(0.0, 0.0, 100.0, 50.0),
-                    kind: ViewKind::Map,
-                },
-                ViewPane {
-                    rect: rect(100.0, 0.0, 200.0, 50.0),
-                    kind: ViewKind::Schematic,
-                },
-            ],
-            gap: 0.0,
-            align: Align::Stretch,
-            flex: 0.0,
+    fn the_view_pane_draws_nothing() {
+        let pane = ViewPane {
+            rect: Rect::from_corners(Vec2::new(0.0, 0.0), Vec2::new(100.0, 50.0)),
         };
         let theme = Theme::default();
         let mut painter = RecordingPainter::default();
 
-        row.render(&mut RenderCtx {
-            painter: &mut painter,
-            theme: &theme,
-        });
+        pane.render(&theme, &mut painter);
 
-        assert_eq!(
-            painter.surfaces,
-            vec![
-                (rect(0.0, 0.0, 100.0, 50.0), ViewKind::Map.surface_id()),
-                (
-                    rect(100.0, 0.0, 200.0, 50.0),
-                    ViewKind::Schematic.surface_id()
-                ),
-            ]
-        );
+        assert_eq!(painter.calls, 0);
     }
 }

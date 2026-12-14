@@ -1303,14 +1303,18 @@ fn check_expression(
     for (index, formal) in function.typ().formal_args.iter().enumerate() {
         let resolved = match &formal.source {
             ParamSource::Param(param) => (*param as usize) < scope.params,
-            ParamSource::Output(output) => allow_output_source && (*output as usize) < scope.outputs,
+            ParamSource::Output(output) => {
+                allow_output_source && (*output as usize) < scope.outputs
+            }
             ParamSource::LineLength => scope.allows_line_length,
         };
         if !resolved {
             push_issue(
                 issues,
                 ContentIssueCode::BadExpression,
-                format!("{prefix}: formal argument {index} does not resolve against the definition"),
+                format!(
+                    "{prefix}: formal argument {index} does not resolve against the definition"
+                ),
             );
             return;
         }
@@ -1764,7 +1768,10 @@ mod tests {
         assert!(first.index() < tiles.state_count());
 
         let empty = TileRegistry::default();
-        assert_eq!(source.state_at(&empty, Vec2::new(0, 0)), TileStateId::new(0));
+        assert_eq!(
+            source.state_at(&empty, Vec2::new(0, 0)),
+            TileStateId::new(0)
+        );
     }
 
     #[test]
@@ -1812,7 +1819,9 @@ mod tests {
     #[cfg(feature = "content")]
     #[test]
     fn builtin_pack_builds_validates_and_round_trips() {
-        let pack = BuiltinContent::new().build().expect("built-in content builds");
+        let pack = BuiltinContent::new()
+            .build()
+            .expect("built-in content builds");
         assert_eq!(pack.content_hash, pack.recompute_hash());
         assert_eq!(pack.validate(), Ok(()));
 
@@ -1828,8 +1837,12 @@ mod tests {
     #[cfg(feature = "content")]
     #[test]
     fn builtin_pack_hash_is_deterministic() {
-        let first = BuiltinContent::new().build().expect("built-in content builds");
-        let second = BuiltinContent::new().build().expect("built-in content builds");
+        let first = BuiltinContent::new()
+            .build()
+            .expect("built-in content builds");
+        let second = BuiltinContent::new()
+            .build()
+            .expect("built-in content builds");
         assert_eq!(first.content_hash, second.content_hash);
         assert_ne!(first.content_hash, ContentHash::ZERO);
     }
@@ -1837,7 +1850,9 @@ mod tests {
     #[cfg(feature = "content")]
     #[test]
     fn behavior_pack_decode_rejects_another_schema() {
-        let pack = BuiltinContent::new().build().expect("built-in content builds");
+        let pack = BuiltinContent::new()
+            .build()
+            .expect("built-in content builds");
         let mut bytes = pack.to_bytes().expect("behavior pack encodes");
         bytes[..2].copy_from_slice(&(super::SCHEMA_VERSION + 1).to_le_bytes());
         assert!(matches!(
@@ -1853,14 +1868,18 @@ mod tests {
         use crate::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
         use crate::registry::element::{ElementPrimitive, SourceForm};
 
-        let mut pack = BuiltinContent::new().build().expect("built-in content builds");
+        let mut pack = BuiltinContent::new()
+            .build()
+            .expect("built-in content builds");
 
         let preset = pack.map_preset.find("preset.flat").expect("preset exists");
         pack.map_preset.elems[preset.index() as usize].regions[0].source =
             TileSource::Fixed(TileStateId::new(99));
 
         let bus = pack.element_def.find("element.bus").expect("bus exists");
-        pack.element_def.elems[bus.index() as usize].ports[0].nets.clear();
+        pack.element_def.elems[bus.index() as usize].ports[0]
+            .nets
+            .clear();
 
         let load = pack.element_def.find("element.load").expect("load exists");
         let load = &mut pack.element_def.elems[load.index() as usize];

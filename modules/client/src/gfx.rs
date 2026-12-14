@@ -12,8 +12,10 @@
 //! GLSL/WebGL. A vertex with `w <= 0` or a non-finite coordinate is clipped
 //! away.
 
-use ccineud_ui::paint::{Painter, SurfaceId, TextMetrics};
+use ccineud_ui::paint::{Painter, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
+
+use crate::resources::Resources;
 
 /// Four-dimensional projective coordinate.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -180,44 +182,50 @@ pub fn screen_transform(viewport: Rect) -> Mat4 {
     }
 }
 
-/// Draws the surfaces the widget tree publishes during one render pass.
-///
-/// The ui painter hides the renderer from the widgets; a widget whose content
-/// the painter cannot express publishes its identity and rectangle through
-/// [`ccineud_ui::Painter::surface`], and the painter hands them here, so one
-/// frame may publish several surfaces. The implementation draws with the
-/// renderer and must not clear the frame; the painter restores the screen
-/// transform and depth testing after every call.
-pub trait SurfaceDrawer {
-    /// Draws the host content of the surface `id` published for `rect`.
-    fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect, id: SurfaceId);
-}
-
 /// Adapts [`ccineud_ui::Painter`] to [`RenderApi`].
 ///
 /// The painter sets the screen matrix and disables depth before drawing; the
-/// widget tree never touches `RenderApi` directly. Font measurement is the
-/// host's, forwarded unchanged.
+/// widget tree never touches `RenderApi` directly. It is also a [`RenderApi`]
+/// itself: a page that draws its own view inline passes the same painter to the
+/// view, which switches the matrix and the depth state, and the next UI
+/// primitive restores them. Font measurement is the host's, forwarded unchanged.
 pub struct HostPainter<'a, H: RenderApi> {
     api: &'a mut H,
     viewport: Rect,
-    surfaces: &'a mut dyn SurfaceDrawer,
+    resources: &'a Resources,
+    /// Whether the screen transform and depth state are current.
+    ui_valid: bool,
 }
 
 impl<'a, H: RenderApi> HostPainter<'a, H> {
     /// Builds a painter for one frame.
-    pub fn new(
-        api: &'a mut H,
-        viewport: Rect,
-        surfaces: &'a mut dyn SurfaceDrawer,
-    ) -> HostPainter<'a, H> {
-        api.set_transform(&screen_transform(viewport));
-        api.set_depth_test(false);
-        HostPainter {
+    pub fn new(api: &'a mut H, viewport: Rect, resources: &'a Resources) -> HostPainter<'a, H> {
+        let mut painter = HostPainter {
             api,
             viewport,
-            surfaces,
+            resources,
+            ui_valid: false,
+        };
+        painter.ensure_ui();
+        painter
+    }
+
+    /// The resource pack of this frame.
+    ///
+    /// The returned reference outlives the borrow of the painter, so a page may
+    /// take it before borrowing the painter mutably to draw its view.
+    pub fn resources(&self) -> &'a Resources {
+        self.resources
+    }
+
+    /// Restores the screen transform and depth state when a view changed them.
+    fn ensure_ui(&mut self) {
+        if self.ui_valid {
+            return;
         }
+        self.api.set_transform(&screen_transform(self.viewport));
+        self.api.set_depth_test(false);
+        self.ui_valid = true;
     }
 }
 
@@ -229,6 +237,7 @@ impl<H: RenderApi + TextMetrics> TextMetrics for HostPainter<'_, H> {
 
 impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
     fn rect(&mut self, rect: Rect, color: Rgba) {
+        self.ensure_ui();
         let corners = [
             Vec2::new(rect.min.x, rect.min.y),
             Vec2::new(rect.max.x, rect.min.y),
@@ -254,6 +263,7 @@ impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
         if from == to || width <= 0.0 {
             return;
         }
+        self.ensure_ui();
         let direction = (to - from).normalize_or_zero();
         if direction == Vec2::ZERO {
             return;
@@ -280,6 +290,7 @@ impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
     }
 
     fn text(&mut self, pos: Vec2<f32>, text: &str, size: f32, color: Rgba) {
+        self.ensure_ui();
         let run = TextRun {
             pos: Vec4::point(pos.x, pos.y, 0.0),
             text,
@@ -289,28 +300,56 @@ impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
         };
         self.api.draw_text(&run);
     }
+}
 
-    fn surface(&mut self, rect: Rect, id: SurfaceId) {
-        self.surfaces.draw(&mut *self.api, rect, id);
-        self.api.set_transform(&screen_transform(self.viewport));
-        self.api.set_depth_test(false);
+impl<H: RenderApi> RenderApi for HostPainter<'_, H> {
+    /// Forwards to the host renderer.
+    fn clear(&mut self, color: Rgba) {
+        self.api.clear(color);
+    }
+
+    /// Sets the view matrix and marks the UI state stale.
+    fn set_transform(&mut self, transform: &Mat4) {
+        self.api.set_transform(transform);
+        self.ui_valid = false;
+    }
+
+    /// Sets the view depth state and marks the UI state stale.
+    fn set_depth_test(&mut self, enabled: bool) {
+        self.api.set_depth_test(enabled);
+        self.ui_valid = false;
+    }
+
+    /// Forwards to the host renderer.
+    fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
+        self.api.draw(primitive, vertices);
+    }
+
+    /// Forwards to the host renderer.
+    fn draw_text(&mut self, text: &TextRun<'_>) {
+        self.api.draw_text(text);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        screen_transform, HostPainter, Mat4, Primitive, RenderApi, SurfaceDrawer, TextRun, Vec4,
-        Vertex,
-    };
-    use ccineud_ui::paint::{Painter, Size, SurfaceId};
+    use super::{screen_transform, HostPainter, Mat4, Primitive, RenderApi, TextRun, Vec4, Vertex};
+    use ccineud_common::registry::element::ElementMeta;
+    use ccineud_common::registry::model::Model3DDef;
+    use ccineud_common::registry::symbol::OneLineSymbolDef;
+    use ccineud_common::registry::{L10nKey, Registry, ResourcePack};
+    use ccineud_ui::paint::{Painter, Size};
     use ccineud_ui::TextMetrics;
     use ccineud_util::math::{Rect, Rgba, Vec2};
+
+    use crate::resources::Resources;
 
     #[derive(Default)]
     struct RecordingApi {
         transforms: usize,
         depth_calls: Vec<bool>,
+        clears: usize,
+        draws: usize,
     }
 
     impl TextMetrics for RecordingApi {
@@ -323,7 +362,9 @@ mod tests {
     }
 
     impl RenderApi for RecordingApi {
-        fn clear(&mut self, _color: Rgba) {}
+        fn clear(&mut self, _color: Rgba) {
+            self.clears += 1;
+        }
 
         fn set_transform(&mut self, _transform: &Mat4) {
             self.transforms += 1;
@@ -333,21 +374,20 @@ mod tests {
             self.depth_calls.push(enabled);
         }
 
-        fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
+        fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {
+            self.draws += 1;
+        }
 
         fn draw_text(&mut self, _text: &TextRun<'_>) {}
     }
 
-    #[derive(Default)]
-    struct RecordingSurfaces {
-        surfaces: Vec<(Rect, SurfaceId)>,
-    }
-
-    impl SurfaceDrawer for RecordingSurfaces {
-        fn draw(&mut self, api: &mut dyn RenderApi, rect: Rect, id: SurfaceId) {
-            api.set_depth_test(true);
-            self.surfaces.push((rect, id));
-        }
+    fn empty_resources() -> Resources {
+        Resources::new(ResourcePack {
+            l10n: Registry::<L10nKey>::default(),
+            element_meta: Registry::<ElementMeta>::default(),
+            symbol: Registry::<OneLineSymbolDef>::default(),
+            model: Registry::<Model3DDef>::default(),
+        })
     }
 
     fn viewport(width: f32, height: f32) -> Rect {
@@ -432,25 +472,62 @@ mod tests {
     }
 
     #[test]
-    fn a_published_surface_is_drawn_and_the_painter_restores_its_state() {
+    fn a_view_drawn_through_the_painter_restores_the_ui_state() {
         let mut api = RecordingApi::default();
-        let mut surfaces = RecordingSurfaces::default();
-        let published = Rect {
-            min: Vec2::new(1.0, 2.0),
-            max: Vec2::new(3.0, 4.0),
-        };
+        let resources = empty_resources();
 
         {
-            let mut painter = HostPainter::new(&mut api, viewport(100.0, 100.0), &mut surfaces);
-            painter.surface(published, SurfaceId(7));
+            let mut painter = HostPainter::new(&mut api, viewport(100.0, 100.0), &resources);
+            {
+                let view: &mut dyn RenderApi = &mut painter;
+                view.set_transform(&Mat4::IDENTITY);
+                view.set_depth_test(true);
+                view.draw(
+                    Primitive::Lines,
+                    &[Vertex {
+                        pos: Vec4::point(0.0, 0.0, 0.0),
+                        color: Rgba::WHITE,
+                    }],
+                );
+            }
+            painter.rect(
+                Rect {
+                    min: Vec2::new(1.0, 2.0),
+                    max: Vec2::new(3.0, 4.0),
+                },
+                Rgba::WHITE,
+            );
         }
 
-        assert_eq!(surfaces.surfaces, vec![(published, SurfaceId(7))]);
-        assert_eq!(api.transforms, 2, "the screen matrix is set again");
+        assert_eq!(api.transforms, 3, "the screen matrix is set again");
         assert_eq!(
             api.depth_calls,
             vec![false, true, false],
-            "the drawer may enable depth; the painter disables it again"
+            "the view may enable depth; the painter disables it again"
         );
+    }
+
+    #[test]
+    fn the_painter_is_a_render_api_for_the_host() {
+        fn clear_through(api: &mut dyn RenderApi) {
+            api.clear(Rgba::rgb(1, 2, 3));
+        }
+
+        let mut api = RecordingApi::default();
+        let resources = empty_resources();
+        let mut painter = HostPainter::new(&mut api, viewport(10.0, 10.0), &resources);
+        clear_through(&mut painter);
+
+        assert_eq!(api.clears, 1);
+        assert_eq!(api.transforms, 1, "clearing does not touch the UI state");
+    }
+
+    #[test]
+    fn the_painter_exposes_the_resources_of_the_frame() {
+        let mut api = RecordingApi::default();
+        let resources = empty_resources();
+        let painter = HostPainter::new(&mut api, viewport(10.0, 10.0), &resources);
+
+        assert!(painter.resources().element_meta("missing").is_none());
     }
 }

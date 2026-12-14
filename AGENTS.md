@@ -14,7 +14,3 @@
     * 智能指针`Rc`和`Arc`
     * `Cell`，`RefCell`，`UnsafeCell`
     * `unsafe`代码
-* 以下crate目前还是代码框架，修改和审查时应按照代码框架的要求：
-    * `modules/client`
-    * `modules/ui`
-    * `modules/ui-macros`

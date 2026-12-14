@@ -5,13 +5,11 @@
 //! Geometry is drawn with the fixed map basis and the camera matrix; labels are
 //! projected to the screen and drawn with the screen transform.
 
-use ccineud_common::world::World;
 use ccineud_util::math::Rect;
 
-use crate::document::ClientDocumentPart;
 use crate::gfx::{Mat4, RenderApi};
 use crate::resources::Resources;
-use crate::view::ViewState;
+use crate::view::{ViewDocument, ViewState};
 
 /// Fixed view basis of the map: 45° azimuth and about 30° pitch.
 pub(crate) fn basis() -> Mat4 {
@@ -23,8 +21,7 @@ pub(crate) fn render(
     _host: &mut dyn RenderApi,
     _viewport: Rect,
     _view: &ViewState,
-    _world: &World,
-    _document: &ClientDocumentPart,
+    _document: ViewDocument<'_>,
     _resources: &Resources,
 ) {
     todo!()

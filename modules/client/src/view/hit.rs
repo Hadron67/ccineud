@@ -6,19 +6,16 @@
 //! testing always uses the same camera matrix as drawing and must run after
 //! layout of the viewport.
 
-use ccineud_common::world::World;
 use ccineud_util::math::{Rect, Vec2};
 
-use crate::document::ClientDocumentPart;
 use crate::resources::Resources;
-use crate::view::{Hit, ViewState};
+use crate::view::{Hit, ViewDocument, ViewState};
 
 /// Object under the pointer, if any.
 pub(crate) fn pick(
     _view: &ViewState,
     _viewport: Rect,
-    _world: &World,
-    _document: &ClientDocumentPart,
+    _document: ViewDocument<'_>,
     _resources: &Resources,
     _pos: Vec2<f32>,
 ) -> Option<Hit> {

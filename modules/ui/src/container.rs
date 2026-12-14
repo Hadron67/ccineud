@@ -13,11 +13,9 @@
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
 use crate::input::{Click, ClickEvent, Input, InputEvent};
-use crate::paint::Size;
+use crate::paint::{Painter, Size, Theme};
 use crate::seq::IndexedEvents;
-use crate::widget::{
-    Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx,
-};
+use crate::widget::{Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render};
 
 /// Horizontal sequence.
 #[derive(Clone, Debug, PartialEq)]
@@ -306,11 +304,11 @@ impl<T: Measure + Layout> Layout for Columns<T> {
 
 macro_rules! sequence_container {
     ($ty:ident) => {
-        impl<T: Render> Render for $ty<T> {
+        impl<R: Painter, T: Render<R>> Render<R> for $ty<T> {
             /// Renders the children in order.
-            fn render(&self, cx: &mut RenderCtx<'_>) {
+            fn render(&self, theme: &Theme, renderer: &mut R) {
                 for child in &self.children {
-                    child.render(&mut *cx);
+                    child.render(theme, renderer);
                 }
             }
         }
@@ -386,8 +384,8 @@ impl<T: Layout> Layout for Dialog<T> {
     }
 }
 
-impl<T: Render> Render for Dialog<T> {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {
+impl<R: Painter, T: Render<R>> Render<R> for Dialog<T> {
+    fn render(&self, _theme: &Theme, _renderer: &mut R) {
         todo!()
     }
 }
@@ -451,13 +449,13 @@ impl<T: Layout> Layout for Panel<T> {
     }
 }
 
-impl<T: Render> Render for Panel<T> {
+impl<R: Painter, T: Render<R>> Render<R> for Panel<T> {
     /// Fills the background, if any, and then renders the child.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
+    fn render(&self, theme: &Theme, renderer: &mut R) {
         if let Some(background) = self.background {
-            cx.painter.rect(self.rect, background);
+            renderer.rect(self.rect, background);
         }
-        self.child.render(cx);
+        self.child.render(theme, renderer);
     }
 }
 
@@ -543,10 +541,10 @@ impl<T: Layout> Layout for Center<T> {
     }
 }
 
-impl<T: Render> Render for Center<T> {
+impl<R: Painter, T: Render<R>> Render<R> for Center<T> {
     /// Renders the child.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
-        self.child.render(cx);
+    fn render(&self, theme: &Theme, renderer: &mut R) {
+        self.child.render(theme, renderer);
     }
 }
 
@@ -626,11 +624,11 @@ impl<T: Layout> Layout for Stack<T> {
     }
 }
 
-impl<T: Render> Render for Stack<T> {
+impl<R: Painter, T: Render<R>> Render<R> for Stack<T> {
     /// Renders the children in order, the last one on top.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
+    fn render(&self, theme: &Theme, renderer: &mut R) {
         for child in &self.children {
-            child.render(&mut *cx);
+            child.render(theme, renderer);
         }
     }
 }
@@ -693,22 +691,43 @@ impl<C, T: HitTest + Click<C>> IndexedEvents<C> for Stack<T> {
 mod tests {
     use super::{Center, Columns, Panel, Row, Stack};
     use crate::controls::Label;
+    use crate::paint::{Painter, Size, TextMetrics};
     use crate::seq::IndexedEvents;
     use crate::widget::Widget;
+    use ccineud_util::math::{Rect, Rgba, Vec2};
 
-    fn assert_widget<C, T: Widget<C>>() {}
+    struct TestPainter;
+
+    impl TextMetrics for TestPainter {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            Size {
+                w: text.chars().count() as f32 * size * 0.5,
+                h: size,
+            }
+        }
+    }
+
+    impl Painter for TestPainter {
+        fn rect(&mut self, _rect: Rect, _color: Rgba) {}
+
+        fn line(&mut self, _from: Vec2<f32>, _to: Vec2<f32>, _width: f32, _color: Rgba) {}
+
+        fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {}
+    }
+
+    fn assert_widget<R: Painter, C, T: Widget<R, C>>() {}
 
     fn assert_indexed<C, T: IndexedEvents<C>>() {}
 
     #[test]
     fn collections_and_containers_are_widgets() {
-        assert_widget::<(), Vec<Label>>();
-        assert_widget::<(), (Label, Label)>();
-        assert_widget::<(), Row<Label>>();
-        assert_widget::<(), Columns<Label>>();
-        assert_widget::<(), Stack<Label>>();
-        assert_widget::<(), Panel<Label>>();
-        assert_widget::<(), Center<Label>>();
+        assert_widget::<TestPainter, (), Vec<Label>>();
+        assert_widget::<TestPainter, (), (Label, Label)>();
+        assert_widget::<TestPainter, (), Row<Label>>();
+        assert_widget::<TestPainter, (), Columns<Label>>();
+        assert_widget::<TestPainter, (), Stack<Label>>();
+        assert_widget::<TestPainter, (), Panel<Label>>();
+        assert_widget::<TestPainter, (), Center<Label>>();
         assert_indexed::<(), Row<Label>>();
         assert_indexed::<(), Columns<Label>>();
         assert_indexed::<(), Stack<Label>>();

@@ -6,7 +6,7 @@
 use ccineud_ui::input::InputEvent;
 use ccineud_ui::{
     Align, Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input, Layout, LayoutCtx,
-    Measure, MeasureCtx, Render, RenderCtx, Size, TextMetrics,
+    Measure, MeasureCtx, Painter, Render, Size, TextMetrics, Theme,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::input::{Modifiers, PointerButton};
@@ -46,8 +46,8 @@ impl Layout for StubButton {
     }
 }
 
-impl Render for StubButton {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {}
+impl<R: Painter> Render<R> for StubButton {
+    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
 }
 
 impl HitTest for StubButton {
@@ -99,10 +99,10 @@ impl<T: Layout> Layout for StubRow<T> {
     }
 }
 
-impl<T: Render> Render for StubRow<T> {
-    fn render(&self, cx: &mut RenderCtx<'_>) {
+impl<R: Painter, T: Render<R>> Render<R> for StubRow<T> {
+    fn render(&self, theme: &Theme, renderer: &mut R) {
         for child in &self.children {
-            child.render(&mut *cx);
+            child.render(theme, renderer);
         }
     }
 }
@@ -301,8 +301,8 @@ impl Layout for CountingButton {
     fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {}
 }
 
-impl Render for CountingButton {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {}
+impl<R: Painter> Render<R> for CountingButton {
+    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
 }
 
 impl HitTest for CountingButton {
@@ -543,8 +543,8 @@ impl Layout for SizeLeaf {
     }
 }
 
-impl Render for SizeLeaf {
-    fn render(&self, _cx: &mut RenderCtx<'_>) {}
+impl<R: Painter> Render<R> for SizeLeaf {
+    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
 }
 
 impl HitTest for SizeLeaf {

@@ -12,10 +12,8 @@
 use ccineud_util::math::{Rect, Vec2};
 
 use crate::input::{Click, ClickEvent, Input, InputEvent};
-use crate::paint::Size;
-use crate::widget::{
-    Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx,
-};
+use crate::paint::{Painter, Size, Theme};
+use crate::widget::{Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render};
 
 /// Click dispatch that resolves the clicked child of a dynamic collection.
 pub trait IndexedEvents<C> {
@@ -70,11 +68,11 @@ impl<T: Measure + Layout> Layout for Vec<T> {
     }
 }
 
-impl<T: Render> Render for Vec<T> {
+impl<R: Painter, T: Render<R>> Render<R> for Vec<T> {
     /// Renders the elements in order.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
+    fn render(&self, theme: &Theme, renderer: &mut R) {
         for child in self {
-            child.render(&mut *cx);
+            child.render(theme, renderer);
         }
     }
 }
@@ -152,10 +150,10 @@ impl<T: Layout + ?Sized> Layout for Box<T> {
     }
 }
 
-impl<T: Render + ?Sized> Render for Box<T> {
+impl<R: Painter, T: Render<R> + ?Sized> Render<R> for Box<T> {
     /// Forwards to the boxed widget.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
-        (**self).render(cx)
+    fn render(&self, theme: &Theme, renderer: &mut R) {
+        (**self).render(theme, renderer)
     }
 }
 
@@ -231,11 +229,11 @@ impl<T: Layout> Layout for Option<T> {
     }
 }
 
-impl<T: Render> Render for Option<T> {
+impl<R: Painter, T: Render<R>> Render<R> for Option<T> {
     /// Renders the child if present.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
+    fn render(&self, theme: &Theme, renderer: &mut R) {
         if let Some(inner) = self {
-            inner.render(cx);
+            inner.render(theme, renderer);
         }
     }
 }
@@ -335,11 +333,11 @@ macro_rules! tuple_widget {
             }
         }
 
-        impl<$($name: Render),+> Render for ($($name,)+) {
+        impl<R: Painter, $($name: Render<R>),+> Render<R> for ($($name,)+) {
             /// Renders the elements in order.
-            fn render(&self, cx: &mut RenderCtx<'_>) {
+            fn render(&self, theme: &Theme, renderer: &mut R) {
                 let ($($binding,)+) = self;
-                $($binding.render(&mut *cx);)+
+                $($binding.render(theme, renderer);)+
             }
         }
 

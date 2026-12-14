@@ -8,10 +8,8 @@
 use ccineud_util::math::{Rect, Vec2};
 
 use crate::input::{Click, ClickEvent, Input, InputEvent};
-use crate::paint::Size;
-use crate::widget::{
-    Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, RenderCtx,
-};
+use crate::paint::{Painter, Size, Theme};
+use crate::widget::{Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render};
 
 /// Static text.
 #[derive(Clone, Debug, PartialEq)]
@@ -137,12 +135,11 @@ impl Layout for Label {
     }
 }
 
-impl Render for Label {
+impl<R: Painter> Render<R> for Label {
     /// Draws the text left-aligned on the rectangle's baseline.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
-        let pos = Vec2::new(self.rect.min.x, baseline_y(self.rect, cx.theme.font_size));
-        cx.painter
-            .text(pos, &self.text, cx.theme.font_size, cx.theme.text);
+    fn render(&self, theme: &Theme, renderer: &mut R) {
+        let pos = Vec2::new(self.rect.min.x, baseline_y(self.rect, theme.font_size));
+        renderer.text(pos, &self.text, theme.font_size, theme.text);
     }
 }
 
@@ -196,21 +193,20 @@ impl Layout for Button {
     }
 }
 
-impl Render for Button {
+impl<R: Painter> Render<R> for Button {
     /// Fills the button in the accent colour while pressed and centres the
     /// caption on its baseline.
-    fn render(&self, cx: &mut RenderCtx<'_>) {
+    fn render(&self, theme: &Theme, renderer: &mut R) {
         let fill = if self.pressed && self.enabled {
-            cx.theme.accent
+            theme.accent
         } else {
-            cx.theme.panel
+            theme.panel
         };
-        cx.painter.rect(self.rect, fill);
-        let text = cx.painter.measure(&self.label, cx.theme.font_size);
+        renderer.rect(self.rect, fill);
+        let text = renderer.measure(&self.label, theme.font_size);
         let x = self.rect.center().x - text.w * 0.5;
-        let pos = Vec2::new(x, baseline_y(self.rect, cx.theme.font_size));
-        cx.painter
-            .text(pos, &self.label, cx.theme.font_size, cx.theme.text);
+        let pos = Vec2::new(x, baseline_y(self.rect, theme.font_size));
+        renderer.text(pos, &self.label, theme.font_size, theme.text);
     }
 }
 
@@ -267,8 +263,8 @@ macro_rules! stub_leaf_widget {
                 }
             }
 
-            impl Render for $ty {
-                fn render(&self, _cx: &mut RenderCtx<'_>) {
+            impl<R: Painter> Render<R> for $ty {
+                fn render(&self, _theme: &Theme, _renderer: &mut R) {
                     todo!()
                 }
             }

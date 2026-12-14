@@ -256,11 +256,12 @@ impl TileRegistryBuilder {
             let id = u32::try_from(index)
                 .map(TileId::new)
                 .map_err(|_| RegistryBuildError::Invalid("too many tile types"))?;
-            let next = first_state
-                .checked_add(def.tile_states)
-                .ok_or(RegistryBuildError::Invalid(
-                    "the tile state count overflows u32",
-                ))?;
+            let next =
+                first_state
+                    .checked_add(def.tile_states)
+                    .ok_or(RegistryBuildError::Invalid(
+                        "the tile state count overflows u32",
+                    ))?;
             tiles.push(RegisteredTile {
                 key,
                 def,

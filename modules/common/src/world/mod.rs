@@ -1478,13 +1478,13 @@ impl World {
 
         for (index, element) in self.data.elements.iter() {
             let handle = Id::new(index);
-            let definition = self
-                .pack
-                .element_def
-                .get(element.proto)
-                .ok_or(WorldError::Invariant(
-                    "element prototype is not in the registry",
-                ))?;
+            let definition =
+                self.pack
+                    .element_def
+                    .get(element.proto)
+                    .ok_or(WorldError::Invariant(
+                        "element prototype is not in the registry",
+                    ))?;
             if element.params.len() != definition.params.len() {
                 return Err(WorldError::Invariant("element parameter count"));
             }
@@ -1561,7 +1561,9 @@ impl World {
                 .pack
                 .line_def
                 .get(line.proto)
-                .ok_or(WorldError::Invariant("line prototype is not in the registry"))?;
+                .ok_or(WorldError::Invariant(
+                    "line prototype is not in the registry",
+                ))?;
             if line.params.len() != definition.params.len() {
                 return Err(WorldError::Invariant("line parameter count"));
             }
@@ -1810,7 +1812,9 @@ impl Decode for World {
                 line_groups: decode_slab(source)?,
             },
         };
-        world.check_invariants().map_err(|_| CodecError::Malformed)?;
+        world
+            .check_invariants()
+            .map_err(|_| CodecError::Malformed)?;
         Ok(world)
     }
 }

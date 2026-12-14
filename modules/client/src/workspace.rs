@@ -1,27 +1,22 @@
-//! Mirrors the authoritative workspace of main.
+//! Mirrors the authoritative document world into one local replica.
 //!
-//! Applying a [`ServerToClient`] message is a pure structural update of the
-//! local replica: no rendering, no input, no UI and no allocation of wire
-//! identities. The ordered message stream is the only synchronization
-//! mechanism; an update that does not resolve is a divergence and stops the
-//! frame.
+//! The client has no workspace type: the world and the identity tables of an
+//! open document live in the `GameScreen` that shows it. Applying an update is a
+//! pure structural change of that replica: no rendering, no input, no UI and no
+//! allocation of wire identities. The ordered message stream is the only
+//! synchronization mechanism; an update that does not resolve is a divergence
+//! and stops the frame.
 
-use ccineud_common::proto::s2c::ServerToClient;
+use ccineud_common::proto::element::WorldUpdate;
+use ccineud_common::proto::DocumentIds;
 use ccineud_common::proto::ObjRef;
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::DocId;
-use ccineud_common::world::WorldError;
-
-use crate::document::ClientWorkspace;
+use ccineud_common::world::{World, WorldError};
 
 /// Failure to apply one authoritative message.
 #[derive(Debug)]
 pub enum ApplyError {
-    /// The message is not a document message and must go to the shell.
-    ///
-    /// `Client::main_loop` classifies the message stream before calling
-    /// [`apply`], so this is the defensive branch for a direct caller.
-    NotDocumentMessage,
     /// The document was introduced twice.
     DuplicateDocument(DocId),
     /// The message names a document that is not open.
@@ -38,7 +33,15 @@ pub enum ApplyError {
     Invariant,
 }
 
-/// Applies one document message to the mirrored workspace.
-pub fn apply(workspace: &mut ClientWorkspace, message: ServerToClient) -> Result<(), ApplyError> {
+/// Applies one authoritative object update to the replica of one document.
+///
+/// `world` and `ids` belong to the `GameScreen` of that document; both are
+/// updated in place. The update order is authoritative, so a failed update is
+/// not retried.
+pub fn apply_world_update(
+    _world: &mut World,
+    _ids: &mut DocumentIds,
+    _update: WorldUpdate,
+) -> Result<(), ApplyError> {
     todo!()
 }

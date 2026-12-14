@@ -1,9 +1,16 @@
 //! The capability traits of one widget node.
 //!
 //! `Measure` computes the desired size and declares along which axes the node
-//! can take extra space, `Layout` assigns the final rectangles, `Render` draws,
-//! `HitTest` answers pointer queries and `Focus` carries the keyboard focus.
-//! [`Widget`] combines them with the event traits of [`crate::input`].
+//! can take extra space, `Layout` assigns the final rectangles, `Render<R>`
+//! draws with the renderer `R`, `HitTest` answers pointer queries and `Focus`
+//! carries the keyboard focus. [`Widget`] combines them with the event traits of
+//! [`crate::input`].
+//!
+//! The renderer is a parameter of the pass: ui's own controls only need a
+//! [`Painter`], while a widget whose content the primitive painter cannot
+//! express, such as the 3D view, names the richer renderer it draws with. The
+//! theme and the renderer are the only inputs of `Render`; the application
+//! context is not part of rendering, only of event dispatch.
 //!
 //! Layouting and rendering are separate passes: a widget never renders before
 //! its parent laid it out. A container owns its layout parameters; the measure
@@ -69,14 +76,6 @@ pub struct LayoutCtx<'a> {
     pub now_millis: u64,
 }
 
-/// Inputs of the render pass.
-pub struct RenderCtx<'a> {
-    /// Drawing target.
-    pub painter: &'a mut dyn Painter,
-    /// Control colours and font size.
-    pub theme: &'a Theme,
-}
-
 /// Computes the desired size of a widget.
 pub trait Measure {
     /// Size the widget wants inside its parent.
@@ -102,10 +101,14 @@ pub trait Layout {
     fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>);
 }
 
-/// Draws a laid-out widget.
-pub trait Render {
-    /// Renders the widget.
-    fn render(&self, cx: &mut RenderCtx<'_>);
+/// Draws a laid-out widget with the renderer `R`.
+///
+/// `R` is `?Sized` so `dyn RenderApi` can be a renderer: a page pulls its view
+/// out of the widget tree and draws it inline with the host renderer. The
+/// renderer restores its own UI state after such a call; a widget never does.
+pub trait Render<R: ?Sized> {
+    /// Renders the widget with `renderer`.
+    fn render(&self, theme: &Theme, renderer: &mut R);
 }
 
 /// Answers pointer queries in window coordinates.
@@ -128,13 +131,13 @@ pub trait Focus {
 /// The capability set every widget node provides.
 ///
 /// This is a trait alias and shouldn't be implemented directly
-pub trait WidgetBase: Measure + Layout + Render + HitTest + Focus {}
+pub trait WidgetBase: Measure + Layout + HitTest + Focus {}
 
-impl<T: Measure + Layout + Render + HitTest + Focus> WidgetBase for T {}
+impl<T: Measure + Layout + HitTest + Focus> WidgetBase for T {}
 
 /// A node of the static widget tree.
 ///
 /// This is a trait alias and shouldn't be implemented directly
-pub trait Widget<C>: WidgetBase + Click<C> + Input<C> {}
+pub trait Widget<R: Painter, C>: WidgetBase + Render<R> + Click<C> + Input<C> {}
 
-impl<T, C> Widget<C> for T where T: WidgetBase + Click<C> + Input<C> {}
+impl<R: Painter, C, T> Widget<R, C> for T where T: WidgetBase + Render<R> + Click<C> + Input<C> {}
