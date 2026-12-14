@@ -13,7 +13,9 @@
 //! document adds or removes a tab, switching tabs only changes the active index.
 //! The shell only adds and removes pages when a server message arrives, and it
 //! hands the whole tree to one renderer; it never measures, lays out, renders or
-//! clicks the page of a document itself.
+//! clicks the page of a document itself. Each page derives its own render
+//! context from its data, so several tab hosts may render in the same frame
+//! without sharing a page table.
 //!
 //! The tree computes its own rectangles: only the window rectangle comes from
 //! the viewport, everything else is laid out by the measure and layout passes.
@@ -27,18 +29,18 @@ use ccineud_common::world::{DocId, World};
 use ccineud_ui::tab::{Tab, TabHost};
 use ccineud_ui::{
     Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
-    Measure, MeasureCtx, Panel, Render, Select, TextInput, TextMetrics, Theme,
+    Measure, MeasureCtx, Panel, Render, Select, TextInput, Theme,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 use ccineud_util::str::Str;
 
-use crate::gfx::{HostPainter, RenderApi, Viewport};
+use crate::gfx::{HostPainter, Viewport};
 use crate::host::{ClientEvent, ClientHost};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
 use crate::session::{Request, Session};
-use crate::view::{Tool, ViewDocument, ViewKind, ViewPane, ViewState};
+use crate::view::{Tool, ViewDocument, ViewKind, ViewPane, ViewRenderer, ViewState};
 use crate::workspace::{self, ApplyError};
 
 /// Title of the permanent welcome tab.
@@ -208,8 +210,8 @@ impl Shell {
                 let mut world = World::new(behavior);
                 world.data.terrain = terrain;
                 world.data.sim = sim;
-                let screen = GameScreen::new(doc, world, title, path, dirty);
-                let title = screen.tab_title();
+                let screen = GameScreen::new(GameScreenData::new(doc, world, title, path, dirty));
+                let title = screen.data.tab_title();
                 let index = self
                     .app
                     .tabs
@@ -219,7 +221,7 @@ impl Shell {
             }
             ServerToClient::DocumentUpdate { doc, update } => {
                 let screen = self.game_mut(doc).ok_or(ApplyError::UnknownDocument(doc))?;
-                screen.apply_delta(update)
+                screen.data.apply_delta(update)
             }
             ServerToClient::CloseDocument { doc } => {
                 let index = self
@@ -230,12 +232,12 @@ impl Shell {
             }
             ServerToClient::Frame { doc, frame } => {
                 let screen = self.game_mut(doc).ok_or(ApplyError::UnknownDocument(doc))?;
-                screen.frame = Some(*frame);
+                screen.data.frame = Some(*frame);
                 Ok(())
             }
             ServerToClient::Diagnostics { doc, list } => {
                 let screen = self.game_mut(doc).ok_or(ApplyError::UnknownDocument(doc))?;
-                screen.diagnostics = list;
+                screen.data.diagnostics = list;
                 Ok(())
             }
             _ => Ok(()),
@@ -316,7 +318,7 @@ impl Shell {
         if viewport.width > 0.0 && viewport.height > 0.0 {
             host.clear(Rgba::rgb(18, 20, 24));
             let mut painter = HostPainter::new(host, window, resources);
-            self.app.render(&self.theme, &mut painter);
+            self.app.render(&self.theme, &mut painter, &());
         }
     }
 
@@ -380,7 +382,7 @@ impl Shell {
             .tabs()
             .iter()
             .find_map(|tab| match &tab.content {
-                GamePage::Game(screen) if screen.doc == doc => Some(screen),
+                GamePage::Game(screen) if screen.data.doc == doc => Some(screen),
                 _ => None,
             })
     }
@@ -392,7 +394,7 @@ impl Shell {
             .tabs_mut()
             .iter_mut()
             .find_map(|tab| match &mut tab.content {
-                GamePage::Game(screen) if screen.doc == doc => Some(screen),
+                GamePage::Game(screen) if screen.data.doc == doc => Some(screen),
                 _ => None,
             })
     }
@@ -487,7 +489,7 @@ fn welcome_page(theme: &Theme) -> Center<Panel<WelcomePage>> {
 /// only the modal is routed directly when it is open, otherwise the tab host
 /// receives the input and forwards it to the active page.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = stack, render = manual)]
+#[ui(ctx = ShellState, layout = stack)]
 struct AppUi {
     #[ui(widget)]
     tabs: TabHost<GamePage>,
@@ -497,7 +499,7 @@ struct AppUi {
 
 /// One page of the tab host: the start page or one open document.
 #[derive(Widget)]
-#[ui(ctx = ShellState, render = manual)]
+#[ui(ctx = ShellState)]
 enum GamePage {
     /// Start page of the welcome tab: a card centred in the content area.
     Welcome(Center<Panel<WelcomePage>>),
@@ -510,7 +512,7 @@ impl GamePage {
     fn doc(&self) -> Option<DocId> {
         match self {
             GamePage::Welcome(_) => None,
-            GamePage::Game(screen) => Some(screen.doc),
+            GamePage::Game(screen) => Some(screen.data.doc),
         }
     }
 
@@ -518,26 +520,8 @@ impl GamePage {
     fn tab_title(&self) -> String {
         match self {
             GamePage::Welcome(_) => WELCOME_TITLE.to_owned(),
-            GamePage::Game(screen) => screen.tab_title(),
+            GamePage::Game(screen) => screen.data.tab_title(),
         }
-    }
-}
-
-impl<'a, H: RenderApi + TextMetrics> Render<HostPainter<'a, H>> for GamePage {
-    /// Renders the page the tab shows.
-    fn render(&self, theme: &Theme, renderer: &mut HostPainter<'a, H>) {
-        match self {
-            GamePage::Welcome(page) => page.render(theme, renderer),
-            GamePage::Game(screen) => screen.render(theme, renderer),
-        }
-    }
-}
-
-impl<'a, H: RenderApi + TextMetrics> Render<HostPainter<'a, H>> for AppUi {
-    /// Draws the tab host and then the modal above it.
-    fn render(&self, theme: &Theme, renderer: &mut HostPainter<'a, H>) {
-        self.tabs.render(theme, renderer);
-        self.modal.render(theme, renderer);
     }
 }
 
@@ -569,33 +553,28 @@ impl WelcomePage {
     }
 }
 
-/// Session data and the page it belongs to, for the handlers of that page.
+/// Session state and the document data of the page being dispatched.
 ///
 /// It exists only during one `on_click`/`on_input` call of the owning
-/// [`GameScreen`]; a handler reads and writes the document state directly and
+/// [`GameScreen`]; a handler reads and writes the document data directly and
 /// queues its request on the shell.
-struct GameRenderContext<'a, 'b> {
+struct GameEventContext<'a, 'b> {
     shell: &'a mut ShellState,
-    screen: &'b mut GameScreen,
+    data: &'b mut GameScreenData,
 }
 
-impl<'a, 'b> GameRenderContext<'a, 'b> {
-    /// Pairs the session state with the page being dispatched.
-    fn new(shell: &'a mut ShellState, screen: &'b mut GameScreen) -> GameRenderContext<'a, 'b> {
-        GameRenderContext { shell, screen }
+impl<'a, 'b> GameEventContext<'a, 'b> {
+    /// Pairs the session state with the page data being dispatched.
+    fn new(shell: &'a mut ShellState, data: &'b mut GameScreenData) -> GameEventContext<'a, 'b> {
+        GameEventContext { shell, data }
     }
 }
 
-/// All state and controls of one open document.
+/// All pure data of one open document.
 ///
-/// The document data are plain fields, not widget fields: only the page owns
-/// them and only its own handlers reach them, through [`GameRenderContext`].
-/// The central view is a [`ViewPane`] that only holds the rectangle the middle
-/// row assigned; [`GameScreen`] draws the view inline after the controls.
-#[derive(Widget)]
-#[ui(ctx = ShellState, layout = column, render = manual)]
-struct GameScreen {
-    // Document data.
+/// The controls of the page render it and its handlers mutate it, but none of
+/// it is a widget: the page builds its render context from it.
+struct GameScreenData {
     doc: DocId,
     world: World,
     ids: DocumentIds,
@@ -606,30 +585,18 @@ struct GameScreen {
     dirty: bool,
     view: ViewState,
     palette: Vec<RegistryId<ElementDef>>,
-
-    // Controls of this document.
-    #[ui(widget, ctx_map = GameRenderContext::new)]
-    toolbar: Toolbar,
-    /// Takes every pixel the fixed strips leave.
-    #[ui(widget, flex = 1.0, ctx_map = GameRenderContext::new)]
-    middle: GameMiddle,
-    #[ui(widget)]
-    bottom: LogPanel,
-    #[ui(widget)]
-    status: StatusBar,
 }
 
-impl GameScreen {
-    /// A game page for a newly introduced document.
-    fn new(doc: DocId, world: World, title: Str, path: Option<Str>, dirty: bool) -> GameScreen {
+impl GameScreenData {
+    /// Data of a newly introduced document.
+    fn new(doc: DocId, world: World, title: Str, path: Option<Str>, dirty: bool) -> GameScreenData {
         let palette: Vec<RegistryId<ElementDef>> = world
             .behavior_pack()
             .element_def
             .iter()
             .map(|(id, _)| id)
             .collect();
-        let middle = GameMiddle::new(&palette);
-        GameScreen {
+        GameScreenData {
             doc,
             world,
             ids: DocumentIds::new(),
@@ -640,44 +607,7 @@ impl GameScreen {
             dirty,
             view: ViewState::new(),
             palette,
-            toolbar: Toolbar::default(),
-            middle,
-            bottom: LogPanel::default(),
-            status: StatusBar::default(),
         }
-    }
-
-    /// Pushes the document state into the controls of this page.
-    ///
-    /// The palette buttons follow the definitions of the document's behavior
-    /// pack; the toolbar and the build panel are disabled while the client is
-    /// read-only, and the status bar shows the file path.
-    fn sync(&mut self, resources: &Resources, read_only: bool) {
-        let pack = self.world.behavior_pack();
-        let captions: Vec<String> = self
-            .palette
-            .iter()
-            .map(|id| palette_label(resources, pack.element_def.key_of(*id)))
-            .collect();
-        for (entry, caption) in self.middle.left.palette.children.iter_mut().zip(captions) {
-            entry.label = caption;
-            entry.enabled = !read_only;
-        }
-        self.toolbar.save.enabled = !read_only;
-        self.toolbar.save_as.enabled = !read_only;
-        self.toolbar.view.enabled = !read_only;
-        self.middle.left.select.enabled = !read_only;
-        self.middle.left.place.enabled = !read_only;
-        self.status.path.text = self
-            .path
-            .as_ref()
-            .map(|path| path.as_str().to_owned())
-            .unwrap_or_default();
-        self.bottom.rows.children = self
-            .diagnostics
-            .iter()
-            .map(|row| label(&row.message))
-            .collect();
     }
 
     /// Title shown on the tab: the document title plus the unsaved marker.
@@ -709,58 +639,110 @@ impl GameScreen {
     }
 }
 
-impl<'a, H: RenderApi + TextMetrics> Render<HostPainter<'a, H>> for GameScreen {
-    /// Draws the controls of this document and then its own view inline.
-    ///
-    /// The view is drawn last, in the rectangle the middle row gave its pane;
-    /// the painter restores the UI transform and depth state afterwards, so
-    /// several pages may render in one frame without sharing an identity.
-    fn render(&self, theme: &Theme, renderer: &mut HostPainter<'a, H>) {
-        self.toolbar.render(theme, renderer);
-        self.middle.render(theme, renderer);
-        self.bottom.render(theme, renderer);
-        self.status.render(theme, renderer);
+/// One document page: its data and its own control tree.
+///
+/// The data are plain fields, not widget fields: handlers reach them through
+/// [`GameEventContext`], and the render pass borrows them as the page's render
+/// context. The central view is a [`ViewPane`] that only holds the rectangle the
+/// middle row assigned; the pane asks the frame renderer to draw the page's view
+/// from that context. The renderer bound is what lets the pane reach the host
+/// drawing seam while the page impl stays derive-generated.
+#[derive(Widget)]
+#[ui(
+    ctx = ShellState,
+    layout = column,
+    render_bound = crate::view::ViewRenderer
+)]
+struct GameScreen {
+    // Document data.
+    data: GameScreenData,
 
-        let resources = renderer.resources();
-        let surface = ViewSurface {
-            screen: self,
-            rect: self.middle.view.rect,
-            resources,
-        };
-        Render::render(&surface, theme, renderer);
+    // Controls of this document.
+    #[ui(widget, event_ctx = ctx => GameEventContext::new(ctx, &mut self.data))]
+    toolbar: Toolbar,
+    /// Takes every pixel the fixed strips leave.
+    #[ui(
+        widget,
+        flex = 1.0,
+        event_ctx = ctx => GameEventContext::new(ctx, &mut self.data),
+        render_ctx = ctx => &self.data,
+    )]
+    middle: GameMiddle,
+    #[ui(widget)]
+    bottom: LogPanel,
+    #[ui(widget)]
+    status: StatusBar,
+}
+
+impl GameScreen {
+    /// A page for newly introduced document data.
+    fn new(data: GameScreenData) -> GameScreen {
+        let middle = GameMiddle::new(&data.palette);
+        GameScreen {
+            data,
+            toolbar: Toolbar::default(),
+            middle,
+            bottom: LogPanel::default(),
+            status: StatusBar::default(),
+        }
+    }
+
+    /// Pushes the document state into the controls of this page.
+    ///
+    /// The palette buttons follow the definitions of the document's behavior
+    /// pack; the toolbar and the build panel are disabled while the client is
+    /// read-only, and the status bar shows the file path.
+    fn sync(&mut self, resources: &Resources, read_only: bool) {
+        let pack = self.data.world.behavior_pack();
+        let captions: Vec<String> = self
+            .data
+            .palette
+            .iter()
+            .map(|id| palette_label(resources, pack.element_def.key_of(*id)))
+            .collect();
+        for (entry, caption) in self.middle.left.palette.children.iter_mut().zip(captions) {
+            entry.label = caption;
+            entry.enabled = !read_only;
+        }
+        self.toolbar.save.enabled = !read_only;
+        self.toolbar.save_as.enabled = !read_only;
+        self.toolbar.view.enabled = !read_only;
+        self.middle.left.select.enabled = !read_only;
+        self.middle.left.place.enabled = !read_only;
+        self.status.path.text = self
+            .data
+            .path
+            .as_ref()
+            .map(|path| path.as_str().to_owned())
+            .unwrap_or_default();
+        self.bottom.rows.children = self
+            .data
+            .diagnostics
+            .iter()
+            .map(|row| label(&row.message))
+            .collect();
     }
 }
 
-/// Short-lived adapter that draws the view of one screen with the host
-/// renderer.
-struct ViewSurface<'a, 'b> {
-    screen: &'a GameScreen,
-    rect: Rect,
-    resources: &'b Resources,
-}
-
-impl<R: RenderApi> Render<R> for ViewSurface<'_, '_> {
-    /// Draws the current view of the screen in its pane rectangle.
-    fn render(&self, _theme: &Theme, renderer: &mut R) {
-        let document = ViewDocument {
-            world: &self.screen.world,
-            ids: &self.screen.ids,
-            frame: self.screen.frame.as_ref(),
-            diagnostics: &self.screen.diagnostics,
-        };
-        self.screen.view.render(
-            self.screen.view.kind,
-            renderer,
+impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
+    /// Asks the frame renderer to draw this page's view in the pane.
+    fn render(&self, _theme: &Theme, renderer: &mut R, ctx: &GameScreenData) {
+        renderer.draw_view(
             self.rect,
-            document,
-            self.resources,
+            &ctx.view,
+            ViewDocument {
+                world: &ctx.world,
+                ids: &ctx.ids,
+                frame: ctx.frame.as_ref(),
+                diagnostics: &ctx.diagnostics,
+            },
         );
     }
 }
 
 /// Side panels around the central view.
 #[derive(Widget)]
-#[ui(ctx = GameRenderContext<'_, '_>, layout = row, align = center)]
+#[ui(ctx = GameEventContext<'_, '_>, layout = row, align = center)]
 struct GameMiddle {
     #[ui(widget)]
     left: BuildPanel,
@@ -793,7 +775,7 @@ impl Default for GameMiddle {
 
 /// Main toolbar of the game screen.
 #[derive(Widget)]
-#[ui(ctx = GameRenderContext<'_, '_>, layout = row, align = center)]
+#[ui(ctx = GameEventContext<'_, '_>, layout = row, align = center)]
 struct Toolbar {
     #[ui(widget)]
     #[ui(on_click = Self::on_save)]
@@ -819,18 +801,18 @@ impl Default for Toolbar {
 
 impl Toolbar {
     /// Saves the document of this page.
-    fn on_save(&mut self, ctx: &mut GameRenderContext<'_, '_>, _event: &ClickEvent) {
+    fn on_save(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
         if ctx.shell.read_only {
             return;
         }
         ctx.shell.commands.push(Request::Save {
-            doc: ctx.screen.doc,
+            doc: ctx.data.doc,
             path: None,
         });
     }
 
     /// Queues the save-as dialog of the document of this page.
-    fn on_save_as(&mut self, ctx: &mut GameRenderContext<'_, '_>, _event: &ClickEvent) {
+    fn on_save_as(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
         if ctx.shell.read_only {
             return;
         }
@@ -838,8 +820,8 @@ impl Toolbar {
     }
 
     /// Switches the document between the map and the single-line view.
-    fn on_toggle_view(&mut self, ctx: &mut GameRenderContext<'_, '_>, _event: &ClickEvent) {
-        ctx.screen.view.kind = match ctx.screen.view.kind {
+    fn on_toggle_view(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        ctx.data.view.kind = match ctx.data.view.kind {
             ViewKind::Map => ViewKind::Schematic,
             ViewKind::Schematic => ViewKind::Map,
         };
@@ -848,7 +830,7 @@ impl Toolbar {
 
 /// Element palette and placement tools.
 #[derive(Widget)]
-#[ui(ctx = GameRenderContext<'_, '_>, layout = column)]
+#[ui(ctx = GameEventContext<'_, '_>, layout = column)]
 struct BuildPanel {
     #[ui(widget)]
     #[ui(on_click = Self::on_select)]
@@ -881,33 +863,33 @@ impl BuildPanel {
 
 impl BuildPanel {
     /// Switches the view to the select tool.
-    fn on_select(&mut self, ctx: &mut GameRenderContext<'_, '_>, _event: &ClickEvent) {
-        ctx.screen.view.tool = Tool::Select;
+    fn on_select(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        ctx.data.view.tool = Tool::Select;
     }
 
     /// Starts placing the first definition of the palette.
-    fn on_place(&mut self, ctx: &mut GameRenderContext<'_, '_>, _event: &ClickEvent) {
-        if let Some(proto) = ctx.screen.palette.first().copied() {
-            ctx.screen.view.tool = Tool::PlaceElement(proto);
+    fn on_place(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        if let Some(proto) = ctx.data.palette.first().copied() {
+            ctx.data.view.tool = Tool::PlaceElement(proto);
         }
     }
 
     /// Starts placing the definition at `index` of the palette.
     fn on_palette(
         &mut self,
-        ctx: &mut GameRenderContext<'_, '_>,
+        ctx: &mut GameEventContext<'_, '_>,
         index: usize,
         _event: &ClickEvent,
     ) {
-        if let Some(proto) = ctx.screen.palette.get(index).copied() {
-            ctx.screen.view.tool = Tool::PlaceElement(proto);
+        if let Some(proto) = ctx.data.palette.get(index).copied() {
+            ctx.data.view.tool = Tool::PlaceElement(proto);
         }
     }
 }
 
 /// Selected object inspector.
 #[derive(Widget)]
-#[ui(ctx = GameRenderContext<'_, '_>, layout = column)]
+#[ui(ctx = GameEventContext<'_, '_>, layout = column)]
 struct Inspector {
     #[ui(widget)]
     name: Label,
@@ -1091,7 +1073,7 @@ impl MessageDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{GamePage, PendingKind, Shell, WELCOME_TITLE};
+    use super::{GamePage, GameScreen, GameScreenData, PendingKind, Shell, WELCOME_TITLE};
     use ccineud_common::proto::buffer::{ChannelBuffer, PacketLimits};
     use ccineud_common::proto::s2c::{
         DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity,
@@ -1102,14 +1084,19 @@ mod tests {
     };
     use ccineud_common::world::terrain::Terrain;
     use ccineud_common::world::{DocId, SimState};
-    use ccineud_ui::{Click, ClickEvent, Layout, LayoutCtx, Size, TextMetrics};
+    use ccineud_ui::tab::{Tab, TabHost};
+    use ccineud_ui::{
+        Click, ClickEvent, Layout, LayoutCtx, Painter, Render, Size, TextMetrics, Theme,
+    };
     use ccineud_util::input::{Modifiers, PointerButton};
-    use ccineud_util::math::{Rect, Vec2};
+    use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::str::Str;
 
+    use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::host::ClientEvent;
     use crate::resources::Resources;
     use crate::session::{Request, Session};
+    use crate::view::{ViewDocument, ViewRenderer, ViewState};
     use crate::workspace::ApplyError;
 
     const FONT: f32 = 14.0;
@@ -1249,12 +1236,12 @@ mod tests {
         let screen = shell.game(DocId::new(7)).expect("the page exists");
         let mut world = ccineud_common::world::World::new(empty_behavior_pack());
         world.data.sim = SimState::new();
-        assert_eq!(screen.world, world);
-        assert_eq!(screen.title.as_str(), "doc");
-        assert_eq!(screen.path, None);
-        assert!(!screen.dirty);
-        assert!(screen.palette.is_empty());
-        assert_eq!(screen.view.map_camera.zoom, 1.0);
+        assert_eq!(screen.data.world, world);
+        assert_eq!(screen.data.title.as_str(), "doc");
+        assert_eq!(screen.data.path, None);
+        assert!(!screen.data.dirty);
+        assert!(screen.data.palette.is_empty());
+        assert_eq!(screen.data.view.map_camera.zoom, 1.0);
     }
 
     #[test]
@@ -1313,17 +1300,17 @@ mod tests {
             .expect("diagnostics apply");
 
         let first = shell.game(DocId::new(1)).expect("first page");
-        assert_eq!(first.title.as_str(), "renamed");
-        assert!(first.dirty);
-        assert_eq!(first.diagnostics.len(), 1);
-        assert_eq!(first.world.data.sim.time, 0.0);
+        assert_eq!(first.data.title.as_str(), "renamed");
+        assert!(first.data.dirty);
+        assert_eq!(first.data.diagnostics.len(), 1);
+        assert_eq!(first.data.world.data.sim.time, 0.0);
 
         let second = shell.game(DocId::new(2)).expect("second page");
-        assert_eq!(second.title.as_str(), "doc");
-        assert!(!second.dirty);
-        assert!(second.diagnostics.is_empty());
-        assert_eq!(second.world.data.sim.time, 5.0);
-        assert!(second.frame.is_some());
+        assert_eq!(second.data.title.as_str(), "doc");
+        assert!(!second.data.dirty);
+        assert!(second.data.diagnostics.is_empty());
+        assert_eq!(second.data.world.data.sim.time, 5.0);
+        assert!(second.data.frame.is_some());
     }
 
     #[test]
@@ -1440,5 +1427,95 @@ mod tests {
             }
             other => panic!("expected a save request, got {other:?}"),
         }
+    }
+    /// A renderer that records which page's view it was asked to draw.
+    #[derive(Default)]
+    struct FakeRenderer {
+        views: Vec<f64>,
+        controls: usize,
+    }
+
+    impl TextMetrics for FakeRenderer {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            TestMetrics.measure(text, size)
+        }
+    }
+
+    impl Painter for FakeRenderer {
+        fn rect(&mut self, _rect: Rect, _color: Rgba) {
+            self.controls += 1;
+        }
+
+        fn line(&mut self, _from: Vec2<f32>, _to: Vec2<f32>, _width: f32, _color: Rgba) {
+            self.controls += 1;
+        }
+
+        fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {
+            self.controls += 1;
+        }
+    }
+
+    impl RenderApi for FakeRenderer {
+        fn clear(&mut self, _color: Rgba) {}
+
+        fn set_transform(&mut self, _transform: &Mat4) {}
+
+        fn set_depth_test(&mut self, _enabled: bool) {}
+
+        fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
+
+        fn draw_text(&mut self, _text: &TextRun<'_>) {}
+    }
+
+    impl ViewRenderer for FakeRenderer {
+        fn draw_view(&mut self, _rect: Rect, _view: &ViewState, document: ViewDocument<'_>) {
+            self.views.push(document.world.data.sim.time);
+        }
+    }
+
+    fn game_page(doc: u64, sim_time: f64) -> GamePage {
+        let mut world = ccineud_common::world::World::new(empty_behavior_pack());
+        world.data.sim.time = sim_time;
+        GamePage::Game(GameScreen::new(GameScreenData::new(
+            DocId::new(doc),
+            world,
+            Str::Static("doc"),
+            None,
+            false,
+        )))
+    }
+
+    #[test]
+    fn each_tab_host_renders_its_own_page_view() {
+        let mut first = TabHost::new();
+        first.push(Tab::new("a", true, game_page(1, 1.0)));
+        let mut second = TabHost::new();
+        second.push(Tab::new("b", true, game_page(2, 2.0)));
+
+        let metrics = TestMetrics;
+        let window = Rect {
+            min: Vec2::ZERO,
+            max: Vec2::new(400.0, 300.0),
+        };
+        let mut cx = LayoutCtx {
+            text: &metrics,
+            scale: 1.0,
+            font_size: FONT,
+            now_millis: 0,
+        };
+        first.layout(window, &mut cx);
+        second.layout(window, &mut cx);
+
+        let mut renderer = FakeRenderer::default();
+        let theme = Theme::default();
+        first.render(&theme, &mut renderer, &());
+        second.render(&theme, &mut renderer, &());
+
+        assert_eq!(
+            renderer.views,
+            vec![1.0, 2.0],
+            "each pane draws its own page's view"
+        );
+        assert!(renderer.controls > 0, "both pages render their controls");
     }
 }

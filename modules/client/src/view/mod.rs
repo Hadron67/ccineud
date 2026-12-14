@@ -23,12 +23,12 @@ use ccineud_common::registry::RegistryId;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_ui::{
     Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx,
-    Painter, Render, Size, Theme,
+    Painter, Size, TextMetrics,
 };
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
-use crate::gfx::{Mat4, RenderApi};
+use crate::gfx::{HostPainter, Mat4, RenderApi};
 use crate::input::{InputEvent, InputState};
 use crate::resources::Resources;
 
@@ -299,9 +299,10 @@ impl Default for ViewState {
 /// Rectangle the view of one document is drawn in.
 ///
 /// Every document's `GameScreen` owns its own pane, so the pane only occupies a
-/// slot: layout assigns its rectangle and the owning screen draws the view there
-/// after rendering the middle row. The pane is stretchable on both axes, so a
-/// flex parent hands it the leftover space.
+/// slot: layout assigns its rectangle and the pane's render bridge asks the
+/// frame renderer, through the page's render context, to draw the view there.
+/// The pane is stretchable on both axes, so a flex parent hands it the
+/// leftover space.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewPane {
     /// Rectangle assigned by `layout`.
@@ -327,9 +328,21 @@ impl Layout for ViewPane {
     }
 }
 
-impl<R: Painter> Render<R> for ViewPane {
-    /// Draws nothing: the owning screen draws the view inline.
-    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
+/// A painter that can draw the view of one document page.
+///
+/// The render context of a page carries its data; the pane hands it to this
+/// trait, so the page itself never touches the host drawing seam.
+pub(crate) trait ViewRenderer: Painter + RenderApi {
+    /// Draws the current view of `view` for `document` into `rect`.
+    fn draw_view(&mut self, rect: Rect, view: &ViewState, document: ViewDocument<'_>);
+}
+
+impl<'a, H: RenderApi + TextMetrics> ViewRenderer for HostPainter<'a, H> {
+    /// Draws through the host API with the frame's resource pack.
+    fn draw_view(&mut self, rect: Rect, view: &ViewState, document: ViewDocument<'_>) {
+        let (api, resources) = self.view_target();
+        view.render(view.kind, api, rect, document, resources);
+    }
 }
 
 impl HitTest for ViewPane {
@@ -362,46 +375,8 @@ impl<C> Input<C> for ViewPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tool, ViewKind, ViewPane, ViewState};
-    use ccineud_ui::paint::{Painter, Size, TextMetrics};
-    use ccineud_ui::{Render, Theme};
-    use ccineud_util::math::{Rect, Rgba, Vec2};
-
-    struct TestMetrics;
-
-    impl TextMetrics for TestMetrics {
-        fn measure(&self, text: &str, size: f32) -> Size {
-            Size {
-                w: text.chars().count() as f32 * size,
-                h: size,
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingPainter {
-        calls: usize,
-    }
-
-    impl TextMetrics for RecordingPainter {
-        fn measure(&self, text: &str, size: f32) -> Size {
-            TestMetrics.measure(text, size)
-        }
-    }
-
-    impl Painter for RecordingPainter {
-        fn rect(&mut self, _rect: Rect, _color: Rgba) {
-            self.calls += 1;
-        }
-
-        fn line(&mut self, _from: Vec2<f32>, _to: Vec2<f32>, _width: f32, _color: Rgba) {
-            self.calls += 1;
-        }
-
-        fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {
-            self.calls += 1;
-        }
-    }
+    use super::{Tool, ViewKind, ViewState};
+    use ccineud_util::math::Vec2;
 
     #[test]
     fn a_new_view_state_is_a_map_with_the_select_tool() {
@@ -414,18 +389,5 @@ mod tests {
         assert!(view.draft.is_none());
         assert_eq!(view.map_camera.center, Vec2::ZERO);
         assert_eq!(view.map_camera.zoom, 1.0);
-    }
-
-    #[test]
-    fn the_view_pane_draws_nothing() {
-        let pane = ViewPane {
-            rect: Rect::from_corners(Vec2::new(0.0, 0.0), Vec2::new(100.0, 50.0)),
-        };
-        let theme = Theme::default();
-        let mut painter = RecordingPainter::default();
-
-        pane.render(&theme, &mut painter);
-
-        assert_eq!(painter.calls, 0);
     }
 }

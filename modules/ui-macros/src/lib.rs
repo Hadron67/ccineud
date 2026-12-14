@@ -24,17 +24,25 @@
 //! measure, layout, render, hit testing and focus are generated from the same
 //! field spec, with the type-level `layout`/`gap` arranging the widget fields.
 //!
-//! `ctx_map` is a field modifier: `#[ui(ctx_map = Path)]` dispatches the field's
-//! events with `Path(ctx, self)` instead of the parent's context, so a child can
-//! receive the data of the page it belongs to. The child field is moved out and
-//! back around the mapped dispatch, so it has to implement `Default`; the
-//! mapped dispatch is expressed with the child's own context type at the call
-//! site, which is why the macro adds no context bound to such a field.
+//! `event_ctx` maps the event context: `#[ui(event_ctx = ctx => Expr)]`
+//! dispatches the field's events with `Expr` instead of the parent's context,
+//! where `ctx` (the pattern) names the parent context and `self` is the deriving
+//! node. The child field is moved out and back around the mapped dispatch, so it
+//! has to implement `Default`; the mapped dispatch is expressed with the child's
+//! own context type at the call site, which is why the macro adds no context
+//! bound to such a field.
 //!
-//! `#[ui(render = manual)]` on the type skips the generated `Render` impl: a
-//! page whose content needs a richer renderer than `Painter` writes its own.
-//! The generated impl is `impl<R: Painter> Render<R>` with a fresh `R`, and
-//! every widget field has to be `Render<R>`.
+//! `render_ctx` is the render-pass counterpart:
+//! `#[ui(render_ctx = ctx => Expr)]` renders the field with the mapped context.
+//! A type using it gets a generated `Render` impl without field where-clauses:
+//! the mapped context is a fresh type, so the ambient `Render<R, C>` assumptions
+//! would otherwise unify `C` too early. Such a type must therefore be concrete
+//! in its widget field types, like the event side.
+//!
+//! `#[ui(render_bound = Trait)]` on the type appends `Trait` to the renderer
+//! bound of the generated `Render` impl, so a page can require the richer
+//! renderer it draws its content with. The generated impl is
+//! `impl<R: Painter + Trait, C: ?Sized> Render<R, C>` with fresh `R` and `C`.
 //!
 //! `flex` and `align` are the parent's decisions about the user of this type:
 //! `flex` is the share of the leftover main-axis space a field takes, `align`
@@ -52,8 +60,8 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{
-    parse_macro_input, parse_quote, Data, DeriveInput, ExprPath, Fields, GenericParam, Generics,
-    Ident, LitFloat, Member, Type, WherePredicate,
+    parse_macro_input, parse_quote, Data, DeriveInput, Expr, ExprPath, Fields, GenericParam,
+    Generics, Ident, LitFloat, Member, Type, TypeParamBound, WherePredicate,
 };
 
 /// Derives the widget traits for a struct or enum.
@@ -79,6 +87,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     };
 
     let renderer = fresh_type_param(&input.generics, "R");
+    let render_ctx = fresh_type_param(&input.generics, "C");
 
     let measure_generics = bounded_generics(
         &input.generics,
@@ -92,13 +101,29 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     );
     let render_generics = {
         let mut generics = input.generics.clone();
-        generics.params.push(parse_quote!(
-            #renderer: ::ccineud_ui::paint::Painter
-        ));
-        bounded_generics(
-            &generics,
-            &uniform(quote!(::ccineud_ui::widget::Render<#renderer>)),
-        )
+        if let Some(bound) = &spec.render_bound {
+            generics.params.push(parse_quote!(
+                #renderer: ::ccineud_ui::paint::Painter + #bound
+            ));
+        } else {
+            generics.params.push(parse_quote!(
+                #renderer: ::ccineud_ui::paint::Painter
+            ));
+        }
+        generics.params.push(parse_quote!(#render_ctx: ?Sized));
+        if spec.uses_render_ctx() {
+            // A mapped render context is a fresh type; field bounds would let
+            // the ambient `Render<R, C>` assumptions unify `C` too early, so
+            // the body proves them against the concrete field types instead.
+            generics
+        } else {
+            bounded_generics(
+                &generics,
+                &uniform(quote!(
+                    ::ccineud_ui::widget::Render<#renderer, #render_ctx>
+                )),
+            )
+        }
     };
     let hit_test_generics = bounded_generics(
         &input.generics,
@@ -153,18 +178,18 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let hit_test_body = spec.hit_test_body();
     let is_focused_body = spec.is_focused_body();
 
-    let render_impl = if spec.manual_render {
-        quote!()
-    } else {
-        quote! {
-            impl #render_impl ::ccineud_ui::widget::Render<#renderer> for #name #ty_generics #render_where {
-                fn render(
-                    &self,
-                    _theme: &::ccineud_ui::paint::Theme,
-                    _renderer: &mut #renderer,
-                ) {
-                    #render_body
-                }
+    let render_impl = quote! {
+        impl #render_impl ::ccineud_ui::widget::Render<#renderer, #render_ctx>
+            for #name #ty_generics #render_where
+        {
+            #[allow(unused_variables)]
+            fn render(
+                &self,
+                _theme: &::ccineud_ui::paint::Theme,
+                _renderer: &mut #renderer,
+                _ctx: &#render_ctx,
+            ) {
+                #render_body
             }
         }
     };
@@ -205,12 +230,14 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
 
         impl #click_impl ::ccineud_ui::input::Click<#ctx> for #name #ty_generics #click_where {
+            #[allow(unused_variables)]
             fn on_click(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::ClickEvent) {
                 #click_body
             }
         }
 
         impl #input_impl ::ccineud_ui::input::Input<#ctx> for #name #ty_generics #input_where {
+            #[allow(unused_variables)]
             fn on_input(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::InputEvent) {
                 #input_body
             }
@@ -346,8 +373,8 @@ fn rename_lifetime(
 struct WidgetSpec {
     ctx: Type,
     background: Option<ExprPath>,
-    /// Whether the type writes its own `Render` impl.
-    manual_render: bool,
+    /// Extra trait bound the generated `Render` impl requires of the renderer.
+    render_bound: Option<TypeParamBound>,
     /// Arrangement of the widget fields of the deriving type.
     ///
     /// Consumed by the generated measure and layout bodies; it is not written
@@ -404,10 +431,30 @@ struct FieldSpec {
     ty: Type,
     click: Option<ClickSpec>,
     input: Option<ExprPath>,
-    /// Context mapping the field's events are dispatched with.
-    ctx_map: Option<ExprPath>,
+    /// Expression mapping the parent event context to the child's.
+    event_ctx: Option<CtxMap>,
+    /// Expression mapping the parent render context to the child's.
+    render_ctx: Option<CtxMap>,
     /// Share of the leftover main-axis space this field takes.
     flex: f32,
+}
+
+/// `pattern => expression` context mapping of one field.
+///
+/// `pattern` names the parent context inside `expression`; the mapping is
+/// evaluated only when the field is dispatched (events) or rendered.
+struct CtxMap {
+    name: Ident,
+    expr: Expr,
+}
+
+impl Parse for CtxMap {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let name: Ident = input.parse()?;
+        input.parse::<syn::Token![=>]>()?;
+        let expr: Expr = input.parse()?;
+        Ok(CtxMap { name, expr })
+    }
 }
 
 struct ClickSpec {
@@ -430,7 +477,7 @@ enum FieldOwner {
 fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     let mut ctx = None;
     let mut background = None;
-    let mut manual_render = false;
+    let mut render_bound = None;
     let mut arrangement = Arrangement::Column;
     let mut align = Alignment::Stretch;
     let mut align_given = false;
@@ -468,12 +515,8 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
                 gap = meta.value()?.parse::<LitFloat>()?.base10_parse()?;
             } else if meta.path.is_ident("on_click_background") {
                 background = Some(meta.value()?.parse::<ExprPath>()?);
-            } else if meta.path.is_ident("render") {
-                let value: Ident = meta.value()?.parse()?;
-                if value.to_string().as_str() != "manual" {
-                    return Err(meta.error("unknown `ui` render; expected `manual`"));
-                }
-                manual_render = true;
+            } else if meta.path.is_ident("render_bound") {
+                render_bound = Some(meta.value()?.parse::<TypeParamBound>()?);
             } else {
                 return Err(meta.error("unknown `ui` attribute on the type"));
             }
@@ -508,7 +551,7 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     Ok(WidgetSpec {
         ctx,
         background,
-        manual_render,
+        render_bound,
         arrangement,
         align,
         gap,
@@ -565,7 +608,8 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
         let mut path = None;
         let mut no_child = false;
         let mut input = None;
-        let mut ctx_map = None;
+        let mut event_ctx = None;
+        let mut render_ctx = None;
         let mut flex = None;
         for attribute in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
             attribute.parse_nested_meta(|meta| {
@@ -582,8 +626,11 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 } else if meta.path.is_ident("on_input") {
                     input = Some(meta.value()?.parse::<ExprPath>()?);
                     widget = true;
-                } else if meta.path.is_ident("ctx_map") {
-                    ctx_map = Some(meta.value()?.parse::<ExprPath>()?);
+                } else if meta.path.is_ident("event_ctx") {
+                    event_ctx = Some(meta.value()?.parse::<CtxMap>()?);
+                    widget = true;
+                } else if meta.path.is_ident("render_ctx") {
+                    render_ctx = Some(meta.value()?.parse::<CtxMap>()?);
                     widget = true;
                 } else if meta.path.is_ident("flex") {
                     flex = Some(meta.value()?.parse::<LitFloat>()?.base10_parse()?);
@@ -599,16 +646,22 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 "`flex` is not supported on enum variant fields",
             ));
         }
-        if ctx_map.is_some() && owner != FieldOwner::Struct {
+        if event_ctx.is_some() && owner != FieldOwner::Struct {
             return Err(syn::Error::new_spanned(
                 field,
-                "`ctx_map` is not supported on enum variant fields",
+                "`event_ctx` is not supported on enum variant fields",
             ));
         }
-        if ctx_map.is_some() && path.is_some() {
+        if render_ctx.is_some() && owner != FieldOwner::Struct {
             return Err(syn::Error::new_spanned(
                 field,
-                "`ctx_map` cannot be combined with `path`",
+                "`render_ctx` is not supported on enum variant fields",
+            ));
+        }
+        if event_ctx.is_some() && path.is_some() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`event_ctx` cannot be combined with `path`",
             ));
         }
         if owner != FieldOwner::Struct
@@ -649,7 +702,8 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 ty: field.ty.clone(),
                 click,
                 input,
-                ctx_map,
+                event_ctx,
+                render_ctx,
                 flex: flex.unwrap_or(0.0),
             });
         }
@@ -680,6 +734,14 @@ impl WidgetSpec {
 
     fn uses_events(&self) -> bool {
         !self.field_types().is_empty() || self.background.is_some()
+    }
+
+    /// Whether any field maps the render context of its subtree.
+    fn uses_render_ctx(&self) -> bool {
+        match &self.shape {
+            Shape::Struct(fields) => fields.iter().any(|field| field.render_ctx.is_some()),
+            Shape::Enum(_) => false,
+        }
     }
 
     /// Where-clause bounds of the generated `on_click` for every widget field.
@@ -715,7 +777,7 @@ impl WidgetSpec {
         match &self.shape {
             Shape::Struct(fields) => {
                 for field in fields {
-                    if field.ctx_map.is_none() {
+                    if field.event_ctx.is_none() {
                         out.push((field.ty.clone(), quote!(::ccineud_ui::input::Input<#ctx>)));
                     }
                 }
@@ -915,11 +977,30 @@ impl WidgetSpec {
             Shape::Struct(fields) => {
                 let calls = fields.iter().map(|field| {
                     let member = &field.member;
-                    quote!(::ccineud_ui::widget::Render::render(
-                        &self.#member,
-                        _theme,
-                        _renderer,
-                    );)
+                    match &field.render_ctx {
+                        Some(map) => {
+                            let name = &map.name;
+                            let expr = &map.expr;
+                            quote! {
+                                {
+                                    let #name = _ctx;
+                                    let __mapped = #expr;
+                                    ::ccineud_ui::__private::render_with(
+                                        _theme,
+                                        _renderer,
+                                        &self.#member,
+                                        &__mapped,
+                                    );
+                                }
+                            }
+                        }
+                        None => quote!(::ccineud_ui::widget::Render::render(
+                            &self.#member,
+                            _theme,
+                            _renderer,
+                            _ctx,
+                        );),
+                    }
                 });
                 quote!(#(#calls)*)
             }
@@ -931,6 +1012,7 @@ impl WidgetSpec {
                                 &*#binding,
                                 _theme,
                                 _renderer,
+                                _ctx,
                             );)
                         });
                         quote!(#(#calls)*)
@@ -1041,7 +1123,7 @@ impl WidgetSpec {
 
 impl FieldSpec {
     fn click_bound(&self, ctx: &Type) -> proc_macro2::TokenStream {
-        if self.ctx_map.is_some() {
+        if self.event_ctx.is_some() {
             return quote!(::ccineud_ui::widget::HitTest);
         }
         match &self.click {
@@ -1055,7 +1137,9 @@ impl FieldSpec {
 
     fn click_check(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
         let member = &self.member;
-        if let Some(path) = &self.ctx_map {
+        if let Some(map) = &self.event_ctx {
+            let name = &map.name;
+            let expr = &map.expr;
             let handler = match &self.click {
                 Some(click) => {
                     let method = &click.method;
@@ -1065,12 +1149,17 @@ impl FieldSpec {
             };
             return quote! {
                 if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
-                    let mut field = ::core::mem::take(&mut self.#member);
+                    let mut __field = ::core::mem::take(&mut self.#member);
                     {
-                        let mut mapped = #path(#ctx, self);
-                        ::ccineud_ui::input::Click::on_click(&mut field, &mut mapped, #event);
+                        let #name = &mut *#ctx;
+                        let mut __mapped = #expr;
+                        ::ccineud_ui::input::Click::on_click(
+                            &mut __field,
+                            &mut __mapped,
+                            #event,
+                        );
                     }
-                    self.#member = field;
+                    self.#member = __field;
                     #handler
                     return;
                 }
@@ -1117,18 +1206,21 @@ impl FieldSpec {
 
     fn input_call(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
         let member = &self.member;
-        if let Some(path) = &self.ctx_map {
+        if let Some(map) = &self.event_ctx {
+            let name = &map.name;
+            let expr = &map.expr;
             let handler = match &self.input {
                 Some(method) => quote!(#method(self, #ctx, #event);),
                 None => quote!(),
             };
             return quote! {
-                let mut field = ::core::mem::take(&mut self.#member);
+                let mut __field = ::core::mem::take(&mut self.#member);
                 {
-                    let mut mapped = #path(#ctx, self);
-                    ::ccineud_ui::input::Input::on_input(&mut field, &mut mapped, #event);
+                    let #name = &mut *#ctx;
+                    let mut __mapped = #expr;
+                    ::ccineud_ui::input::Input::on_input(&mut __field, &mut __mapped, #event);
                 }
-                self.#member = field;
+                self.#member = __field;
                 #handler
             };
         }
@@ -1869,7 +1961,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_render_impl_is_generic_over_a_painter() {
+    fn the_default_render_impl_is_generic_over_a_painter_and_a_context() {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
@@ -1883,8 +1975,9 @@ mod tests {
         .expect("a plain widget must expand");
 
         assert!(tokens.contains("paint :: Painter"));
-        assert!(tokens.contains("Render < R >"));
-        assert!(tokens.contains("Button : :: ccineud_ui :: widget :: Render < R >"));
+        assert!(tokens.contains("Render < R , C >"));
+        assert!(tokens.contains("C : ? Sized"));
+        assert!(tokens.contains("Button : :: ccineud_ui :: widget :: Render < R , C >"));
     }
 
     #[test]
@@ -1893,7 +1986,7 @@ mod tests {
             r#"
             #[derive(Widget)]
             #[ui(ctx = C)]
-            struct Panel<R> {
+            struct Panel<R, C> {
                 #[ui(widget)]
                 body: R,
             }
@@ -1902,12 +1995,14 @@ mod tests {
         .expect("a generic widget must expand");
 
         assert!(tokens.contains("R2"));
+        assert!(tokens.contains("C2"));
         assert!(tokens.contains("R2 : :: ccineud_ui :: paint :: Painter"));
+        assert!(tokens.contains("C2 : ? Sized"));
     }
 
     #[test]
-    fn render_manual_skips_the_render_impl() {
-        let tokens = expand_source(
+    fn rejects_a_removed_render_mode() {
+        assert_error(
             r#"
             #[derive(Widget)]
             #[ui(ctx = C, render = manual)]
@@ -1916,37 +2011,72 @@ mod tests {
                 body: Button,
             }
             "#,
-        )
-        .expect("a manual render must expand");
-
-        assert!(!tokens.contains("widget :: Render"));
-        assert!(tokens.contains("widget :: Measure"));
-        assert!(tokens.contains("input :: Click < C >"));
+            "unknown `ui` attribute on the type",
+        );
     }
 
     #[test]
-    fn rejects_an_unknown_render_mode() {
-        assert_error(
+    fn a_render_bound_extends_the_renderer_bound() {
+        let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, render = auto)]
+            #[ui(ctx = C, render_bound = crate::view::ViewRenderer)]
             struct Page {
                 #[ui(widget)]
                 body: Button,
             }
             "#,
-            "unknown `ui` render",
-        );
+        )
+        .expect("a render bound must expand");
+
+        assert!(tokens.contains("paint :: Painter + crate :: view :: ViewRenderer"));
     }
 
     #[test]
-    fn a_ctx_map_field_dispatches_through_the_mapped_context() {
+    fn a_render_ctx_field_renders_through_the_mapped_context() {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
             #[ui(ctx = C)]
             struct Page {
-                #[ui(widget, ctx_map = Mapped::new)]
+                #[ui(widget, render_ctx = ctx => PageCtx::new(&self.data))]
+                middle: Middle,
+            }
+            "#,
+        )
+        .expect("a mapped render field must expand");
+
+        assert!(tokens.contains(":: ccineud_ui :: __private :: render_with"));
+        assert!(tokens.contains("PageCtx :: new"));
+        assert!(
+            !tokens.contains("Middle : :: ccineud_ui :: widget :: Render < R , C >"),
+            "a mapped render field must not contribute a where bound: {tokens}"
+        );
+    }
+
+    #[test]
+    fn rejects_render_ctx_on_an_enum_variant_field() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            enum Dialog {
+                None,
+                Form(#[ui(render_ctx = ctx => PageCtx::new())] Button),
+            }
+            "#,
+            "`render_ctx` is not supported on enum variant fields",
+        );
+    }
+
+    #[test]
+    fn an_event_ctx_expression_dispatches_through_the_mapped_context() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(ctx = C)]
+            struct Page {
+                #[ui(widget, event_ctx = ctx => Mapped::new(ctx, &mut self.data))]
                 middle: Middle,
             }
             "#,
@@ -1955,7 +2085,7 @@ mod tests {
 
         assert!(tokens.contains(":: core :: mem :: take"));
         assert!(tokens.contains("Mapped :: new"));
-        assert!(tokens.contains("mapped"));
+        assert!(tokens.contains("__mapped"));
         assert!(tokens.contains("Middle : :: ccineud_ui :: widget :: HitTest"));
     }
 
@@ -1979,32 +2109,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ctx_map_on_an_enum_variant_field() {
+    fn rejects_event_ctx_on_an_enum_variant_field() {
         assert_error(
             r#"
             #[derive(Widget)]
             #[ui(ctx = C)]
             enum Dialog {
                 None,
-                Form(#[ui(ctx_map = Mapped::new)] Button),
+                Form(#[ui(event_ctx = ctx => Mapped::new(ctx))] Button),
             }
             "#,
-            "`ctx_map` is not supported on enum variant fields",
+            "`event_ctx` is not supported on enum variant fields",
         );
     }
 
     #[test]
-    fn rejects_ctx_map_with_a_path() {
+    fn rejects_event_ctx_with_a_path() {
         assert_error(
             r#"
             #[derive(Widget)]
             #[ui(ctx = C)]
             struct Page {
-                #[ui(widget, on_click = Self::on_item, path = [..], ctx_map = Mapped::new)]
+                #[ui(widget, on_click = Self::on_item, path = [..], event_ctx = ctx => Mapped::new(ctx))]
                 items: Vec<Button>,
             }
             "#,
-            "`ctx_map` cannot be combined with `path`",
+            "`event_ctx` cannot be combined with `path`",
         );
     }
 }

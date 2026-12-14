@@ -135,9 +135,9 @@ impl Layout for Label {
     }
 }
 
-impl<R: Painter> Render<R> for Label {
+impl<R: Painter, C: ?Sized> Render<R, C> for Label {
     /// Draws the text left-aligned on the rectangle's baseline.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+    fn render(&self, theme: &Theme, renderer: &mut R, _ctx: &C) {
         let pos = Vec2::new(self.rect.min.x, baseline_y(self.rect, theme.font_size));
         renderer.text(pos, &self.text, theme.font_size, theme.text);
     }
@@ -193,10 +193,10 @@ impl Layout for Button {
     }
 }
 
-impl<R: Painter> Render<R> for Button {
+impl<R: Painter, C: ?Sized> Render<R, C> for Button {
     /// Fills the button in the accent colour while pressed and centres the
     /// caption on its baseline.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+    fn render(&self, theme: &Theme, renderer: &mut R, _ctx: &C) {
         let fill = if self.pressed && self.enabled {
             theme.accent
         } else {
@@ -263,8 +263,8 @@ macro_rules! stub_leaf_widget {
                 }
             }
 
-            impl<R: Painter> Render<R> for $ty {
-                fn render(&self, _theme: &Theme, _renderer: &mut R) {
+            impl<R: Painter, C: ?Sized> Render<R, C> for $ty {
+                fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {
                     todo!()
                 }
             }

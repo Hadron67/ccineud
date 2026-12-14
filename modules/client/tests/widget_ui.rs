@@ -46,8 +46,8 @@ impl Layout for StubButton {
     }
 }
 
-impl<R: Painter> Render<R> for StubButton {
-    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
+impl<R: Painter, C: ?Sized> Render<R, C> for StubButton {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {}
 }
 
 impl HitTest for StubButton {
@@ -99,10 +99,10 @@ impl<T: Layout> Layout for StubRow<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for StubRow<T> {
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for StubRow<T> {
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
         for child in &self.children {
-            child.render(theme, renderer);
+            child.render(theme, renderer, ctx);
         }
     }
 }
@@ -301,8 +301,8 @@ impl Layout for CountingButton {
     fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx<'_>) {}
 }
 
-impl<R: Painter> Render<R> for CountingButton {
-    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
+impl<R: Painter, C: ?Sized> Render<R, C> for CountingButton {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {}
 }
 
 impl HitTest for CountingButton {
@@ -543,8 +543,8 @@ impl Layout for SizeLeaf {
     }
 }
 
-impl<R: Painter> Render<R> for SizeLeaf {
-    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
+impl<R: Painter, C: ?Sized> Render<R, C> for SizeLeaf {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {}
 }
 
 impl HitTest for SizeLeaf {

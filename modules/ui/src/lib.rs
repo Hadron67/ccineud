@@ -15,11 +15,12 @@
 //! Layout is a single measure pass and a single layout pass per frame. A child
 //! only declares along which axes it can take extra space
 //! ([`widget::Measure::stretchable`]); its parent decides the flex weight and the
-//! cross-axis [`widget::Align`]. Rendering is [`widget::Render`], which is
-//! generic over the renderer: the controls draw through a [`paint::Painter`],
-//! while a page whose content needs more than the primitive painter names its
-//! own renderer and draws that content inline. No global surface identity is
-//! involved, so several tab hosts and view panes may render in one frame.
+//! cross-axis [`widget::Align`]. Rendering is [`widget::Render`], generic over
+//! the renderer and over a read-only application context: the controls draw
+//! through a [`paint::Painter`] and ignore the context, while a page whose
+//! content needs more than the primitive painter names its own renderer and
+//! maps the context its children read. No global surface identity is involved,
+//! so several tab hosts and view panes may render in one frame.
 //!
 //! [`tab`] is the generic tab host: it owns the strip, the active page and the
 //! close requests, and knows nothing about documents.
@@ -43,8 +44,25 @@ pub use widget::{
     Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render, Widget, WidgetBase,
 };
 
-/// Types the derive macro has to name in generated code.
+/// Types and helpers the derive macro has to name in generated code.
 #[doc(hidden)]
 pub mod __private {
     pub use ccineud_util::math::{Rect, Vec2};
+
+    use crate::paint::Theme;
+    use crate::widget::Render;
+
+    /// Renders `widget` with a render context mapped by the caller.
+    ///
+    /// A direct method call would let the ambient `Render<R, C>` bounds of the
+    /// enclosing impl unify `C` too early; going through a fresh generic
+    /// function lets the mapped context decide it.
+    pub fn render_with<R: ?Sized, C: ?Sized, T: Render<R, C>>(
+        theme: &Theme,
+        renderer: &mut R,
+        widget: &T,
+        ctx: &C,
+    ) {
+        widget.render(theme, renderer, ctx);
+    }
 }

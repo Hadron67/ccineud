@@ -145,8 +145,8 @@ impl Layout for FocusLeaf {
     }
 }
 
-impl<R: Painter> Render<R> for FocusLeaf {
-    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
+impl<R: Painter, C: ?Sized> Render<R, C> for FocusLeaf {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {}
 }
 
 impl HitTest for FocusLeaf {
@@ -223,8 +223,8 @@ impl Layout for FlexLeaf {
     }
 }
 
-impl<R: Painter> Render<R> for FlexLeaf {
-    fn render(&self, _theme: &Theme, _renderer: &mut R) {}
+impl<R: Painter, C: ?Sized> Render<R, C> for FlexLeaf {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {}
 }
 
 impl HitTest for FlexLeaf {
@@ -264,7 +264,7 @@ fn label_measures_and_renders_its_text() {
 
     let theme = test_theme();
     let mut painter = RecordingPainter::default();
-    label.render(&theme, &mut painter);
+    label.render(&theme, &mut painter, &());
 
     assert!(painter.rects.is_empty());
     assert_eq!(
@@ -344,7 +344,7 @@ fn button_fills_accent_while_pressed_and_centres_its_caption() {
     let mut button = button("abcd", true, rect(0.0, 0.0, 100.0, 40.0));
 
     let mut painter = RecordingPainter::default();
-    button.render(&theme, &mut painter);
+    button.render(&theme, &mut painter, &());
     assert_eq!(
         painter.rects,
         vec![(rect(0.0, 0.0, 100.0, 40.0), theme.panel)]
@@ -356,7 +356,7 @@ fn button_fills_accent_while_pressed_and_centres_its_caption() {
 
     button.pressed = true;
     let mut painter = RecordingPainter::default();
-    button.render(&theme, &mut painter);
+    button.render(&theme, &mut painter, &());
     assert_eq!(
         painter.rects,
         vec![(rect(0.0, 0.0, 100.0, 40.0), theme.accent)]
@@ -379,7 +379,7 @@ fn vec_lays_out_horizontally_without_gap() {
 
     let theme = test_theme();
     let mut painter = RecordingPainter::default();
-    row.render(&theme, &mut painter);
+    row.render(&theme, &mut painter, &());
     assert_eq!(painter.texts[0].1, "AA");
     assert_eq!(painter.texts[1].1, "BBBB");
 }
@@ -522,7 +522,7 @@ fn panel_fills_the_assigned_rect_and_gates_clicks() {
     assert!(!panel.hit_test(Vec2::new(20.0, 20.0)));
 
     let mut painter = RecordingPainter::default();
-    panel.render(&theme, &mut painter);
+    panel.render(&theme, &mut painter, &());
     assert_eq!(painter.rects[0], (panel.rect, background));
     assert_eq!(painter.rects[1], (panel.rect, theme.panel));
 
@@ -534,7 +534,7 @@ fn panel_fills_the_assigned_rect_and_gates_clicks() {
     panel.child.pressed = false;
     panel.background = None;
     let mut painter = RecordingPainter::default();
-    panel.render(&theme, &mut painter);
+    panel.render(&theme, &mut painter, &());
     assert_eq!(painter.rects, vec![(panel.rect, theme.panel)]);
 }
 

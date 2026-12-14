@@ -92,12 +92,12 @@
 6. measure/layout 计算窗口、标签条、活动页、左右面板、视图矩形；非活动页不参与布局。
 7. 先走控件输入（`TabHost` 把标签条以外的点击转发给活动页），再把视图矩形内的输入交给活动文档的 `ViewState`；后者返回 `ViewAction`。
 8. shell 把 `ViewAction` 转成请求，连同控件排队的请求一起在帧末发送。
-9. 渲染控件树；活动 `GameScreen` 手写 `Render<HostPainter>`，先画 toolbar/middle/bottom/status，再用 `middle.view.rect` 构造 `ViewSurface` 内联画 `ViewState::render`。
+9. 渲染控件树；每个 `GameScreen` 用 `render_ctx = ctx => &self.data` 把纯数据 `GameScreenData` 直接作为页的渲染上下文，`ViewPane` 在该上下文下把页内视图交给实现了 `ViewRenderer` 的帧渲染器内联绘制。
 10. `host.end_frame`，刷新 session outbox。
 
 输入路由要显式区分控件和视图：现有 `Widget` 的 `on_input` 会向所有子节点广播，不能依赖它判断「指针在视图内」。shell 在活动 `ViewPane.rect` 内直接调用 `ViewState::input`；弹窗打开或文档只读时只允许相机操作，不产生编辑动作。
 
-视图裁剪由 pane 视口变换完成：`GameScreen` 把 `middle.view.rect` 传给内联的 `ViewSurface`，视图用这个矩形构造 `view_projection(rect, basis, near, far)` 和标签的 `screen_transform(rect)`。矩形内的世界点落在裁剪空间 `[-1, 1]`，矩形外的点自然落到裁剪空间外，由 GL 的裁剪阶段去掉，因此不会盖住侧栏、工具栏和标签栏。视图内部所有投影、命中与文本变换都使用同一个 pane 矩形。
+视图裁剪由 pane 视口变换完成：`ViewPane` 把自己经 layout 得到的矩形交给帧渲染器的视图绘制通道，视图用这个矩形构造 `view_projection(rect, basis, near, far)` 和标签的 `screen_transform(rect)`。矩形内的世界点落在裁剪空间 `[-1, 1]`，矩形外的点自然落到裁剪空间外，由 GL 的裁剪阶段去掉，因此不会盖住侧栏、工具栏和标签栏。视图内部所有投影、命中与文本变换都使用同一个 pane 矩形。
 
 ## 文档镜像与新建文档
 

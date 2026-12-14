@@ -304,11 +304,11 @@ impl<T: Measure + Layout> Layout for Columns<T> {
 
 macro_rules! sequence_container {
     ($ty:ident) => {
-        impl<R: Painter, T: Render<R>> Render<R> for $ty<T> {
+        impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for $ty<T> {
             /// Renders the children in order.
-            fn render(&self, theme: &Theme, renderer: &mut R) {
+            fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
                 for child in &self.children {
-                    child.render(theme, renderer);
+                    child.render(theme, renderer, ctx);
                 }
             }
         }
@@ -384,8 +384,8 @@ impl<T: Layout> Layout for Dialog<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for Dialog<T> {
-    fn render(&self, _theme: &Theme, _renderer: &mut R) {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for Dialog<T> {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {
         todo!()
     }
 }
@@ -449,13 +449,13 @@ impl<T: Layout> Layout for Panel<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for Panel<T> {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for Panel<T> {
     /// Fills the background, if any, and then renders the child.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
         if let Some(background) = self.background {
             renderer.rect(self.rect, background);
         }
-        self.child.render(theme, renderer);
+        self.child.render(theme, renderer, ctx);
     }
 }
 
@@ -541,10 +541,10 @@ impl<T: Layout> Layout for Center<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for Center<T> {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for Center<T> {
     /// Renders the child.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
-        self.child.render(theme, renderer);
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
+        self.child.render(theme, renderer, ctx);
     }
 }
 
@@ -624,11 +624,11 @@ impl<T: Layout> Layout for Stack<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for Stack<T> {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for Stack<T> {
     /// Renders the children in order, the last one on top.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
         for child in &self.children {
-            child.render(theme, renderer);
+            child.render(theme, renderer, ctx);
         }
     }
 }
@@ -715,19 +715,19 @@ mod tests {
         fn text(&mut self, _pos: Vec2<f32>, _text: &str, _size: f32, _color: Rgba) {}
     }
 
-    fn assert_widget<R: Painter, C, T: Widget<R, C>>() {}
+    fn assert_widget<R: Painter, RC: ?Sized, EC, T: Widget<R, RC, EC>>() {}
 
     fn assert_indexed<C, T: IndexedEvents<C>>() {}
 
     #[test]
     fn collections_and_containers_are_widgets() {
-        assert_widget::<TestPainter, (), Vec<Label>>();
-        assert_widget::<TestPainter, (), (Label, Label)>();
-        assert_widget::<TestPainter, (), Row<Label>>();
-        assert_widget::<TestPainter, (), Columns<Label>>();
-        assert_widget::<TestPainter, (), Stack<Label>>();
-        assert_widget::<TestPainter, (), Panel<Label>>();
-        assert_widget::<TestPainter, (), Center<Label>>();
+        assert_widget::<TestPainter, (), (), Vec<Label>>();
+        assert_widget::<TestPainter, (), (), (Label, Label)>();
+        assert_widget::<TestPainter, (), (), Row<Label>>();
+        assert_widget::<TestPainter, (), (), Columns<Label>>();
+        assert_widget::<TestPainter, (), (), Stack<Label>>();
+        assert_widget::<TestPainter, (), (), Panel<Label>>();
+        assert_widget::<TestPainter, (), (), Center<Label>>();
         assert_indexed::<(), Row<Label>>();
         assert_indexed::<(), Columns<Label>>();
         assert_indexed::<(), Stack<Label>>();

@@ -68,11 +68,11 @@ impl<T: Measure + Layout> Layout for Vec<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for Vec<T> {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for Vec<T> {
     /// Renders the elements in order.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
         for child in self {
-            child.render(theme, renderer);
+            child.render(theme, renderer, ctx);
         }
     }
 }
@@ -150,10 +150,10 @@ impl<T: Layout + ?Sized> Layout for Box<T> {
     }
 }
 
-impl<R: Painter, T: Render<R> + ?Sized> Render<R> for Box<T> {
+impl<R: Painter, C: ?Sized, T: Render<R, C> + ?Sized> Render<R, C> for Box<T> {
     /// Forwards to the boxed widget.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
-        (**self).render(theme, renderer)
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
+        (**self).render(theme, renderer, ctx)
     }
 }
 
@@ -229,11 +229,11 @@ impl<T: Layout> Layout for Option<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for Option<T> {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for Option<T> {
     /// Renders the child if present.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
         if let Some(inner) = self {
-            inner.render(theme, renderer);
+            inner.render(theme, renderer, ctx);
         }
     }
 }
@@ -333,11 +333,11 @@ macro_rules! tuple_widget {
             }
         }
 
-        impl<R: Painter, $($name: Render<R>),+> Render<R> for ($($name,)+) {
+        impl<Router: Painter, Ctx: ?Sized, $($name: Render<Router, Ctx>),+> Render<Router, Ctx> for ($($name,)+) {
             /// Renders the elements in order.
-            fn render(&self, theme: &Theme, renderer: &mut R) {
+            fn render(&self, theme: &Theme, renderer: &mut Router, ctx: &Ctx) {
                 let ($($binding,)+) = self;
-                $($binding.render(theme, renderer);)+
+                $($binding.render(theme, renderer, ctx);)+
             }
         }
 

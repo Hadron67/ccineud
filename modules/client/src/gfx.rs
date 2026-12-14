@@ -186,8 +186,8 @@ pub fn screen_transform(viewport: Rect) -> Mat4 {
 ///
 /// The painter sets the screen matrix and disables depth before drawing; the
 /// widget tree never touches `RenderApi` directly. It is also a [`RenderApi`]
-/// itself: a page that draws its own view inline passes the same painter to the
-/// view, which switches the matrix and the depth state, and the next UI
+/// itself, and the view bridge takes the host seam and the frame resources from
+/// it: a drawing view switches the matrix and the depth state, and the next UI
 /// primitive restores them. Font measurement is the host's, forwarded unchanged.
 pub struct HostPainter<'a, H: RenderApi> {
     api: &'a mut H,
@@ -216,6 +216,14 @@ impl<'a, H: RenderApi> HostPainter<'a, H> {
     /// take it before borrowing the painter mutably to draw its view.
     pub fn resources(&self) -> &'a Resources {
         self.resources
+    }
+
+    /// The host drawing seam and the frame resources, for drawing a view.
+    ///
+    /// The resource reference is independent of the borrow of the painter, so
+    /// the caller may use both at once.
+    pub(crate) fn view_target(&mut self) -> (&mut dyn RenderApi, &'a Resources) {
+        (self.api, self.resources)
     }
 
     /// Restores the screen transform and depth state when a view changed them.

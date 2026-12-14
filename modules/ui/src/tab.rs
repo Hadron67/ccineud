@@ -277,9 +277,9 @@ impl<T: Measure + Layout> Layout for TabHost<T> {
     }
 }
 
-impl<R: Painter, T: Render<R>> Render<R> for TabHost<T> {
+impl<R: Painter, C: ?Sized, T: Render<R, C>> Render<R, C> for TabHost<T> {
     /// Draws the strip and then the active page.
-    fn render(&self, theme: &Theme, renderer: &mut R) {
+    fn render(&self, theme: &Theme, renderer: &mut R, ctx: &C) {
         if self.tabs.is_empty() {
             return;
         }
@@ -309,7 +309,7 @@ impl<R: Painter, T: Render<R>> Render<R> for TabHost<T> {
         }
         if let Some(index) = self.active {
             if let Some(tab) = self.tabs.get(index) {
-                tab.content.render(theme, renderer);
+                tab.content.render(theme, renderer, ctx);
             }
         }
     }
@@ -461,8 +461,8 @@ mod tests {
         }
     }
 
-    impl<R: Painter> Render<R> for Page {
-        fn render(&self, _theme: &Theme, renderer: &mut R) {
+    impl<R: Painter, C: ?Sized> Render<R, C> for Page {
+        fn render(&self, _theme: &Theme, renderer: &mut R, _ctx: &C) {
             renderer.rect(self.rect, self.color);
         }
     }
@@ -692,7 +692,7 @@ mod tests {
             ..Theme::default()
         };
         let mut painter = RecordingPainter::default();
-        host.render(&theme, &mut painter);
+        host.render(&theme, &mut painter, &());
 
         assert!(
             painter.rects.contains(&rect(0.0, 0.0, 400.0, STRIP_HEIGHT)),
