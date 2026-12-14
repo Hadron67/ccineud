@@ -1,28 +1,1138 @@
 //! The orthographic 3D map view.
 //!
 //! The map draws terrain regions and tiles, element models (`Model3DDef`),
-//! lines and their bends, ports, labels and the selection/hover overlay.
-//! Geometry is drawn with the fixed map basis and the camera matrix; labels are
-//! projected to the screen and drawn with the screen transform.
+//! lines and their endpoints, ports, labels and the selection/hover overlay.
+//! Geometry is drawn in world space with the fixed map basis and the camera
+//! matrix; the overlay and the labels are projected to screen space and drawn
+//! with `screen_transform`, so no world-space geometry is submitted after that
+//! switch.
+//!
+//! Every pass tolerates missing resources: a tile state that does not resolve
+//! is skipped, an element without a model is drawn as a placeholder box, a port
+//! without an anchor falls back to the element origin, and a line whose route
+//! does not resolve is skipped. The renderer never panics on a missing or
+//! malformed resource.
 
-use ccineud_util::math::Rect;
+use ccineud_common::math::{Aabb, Transform, Vec3};
+use ccineud_common::registry::element::ElementPort;
+use ccineud_common::registry::model::{Model3DDef, ModelShape};
+use ccineud_common::registry::tile::{TileRegistry, TileStateId};
+use ccineud_common::world::geometry::{element_port_anchor, line_route};
+use ccineud_common::world::{Element, ElementPortRef, Line, World};
+use ccineud_util::id::Id;
+use ccineud_util::math::{Rect, Rgba, Vec2};
 
-use crate::gfx::{Mat4, RenderApi};
+use crate::gfx::{screen_transform, Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
 use crate::resources::Resources;
-use crate::view::{ViewDocument, ViewState};
+use crate::view::{
+    draw_triangles, grow_rect, project, push_rect, push_rect_outline, push_segment, rect_is_finite,
+    transform_world_point, valid_pane, view_projection, Draft, Hit, Selection, ViewDocument,
+    ViewKind, ViewState,
+};
+
+/// Height above the ground plane lines are drawn at, in metres, so they win the
+/// depth test against the terrain quads.
+const LINE_LIFT: f32 = 0.05;
+/// Half edge length of the ground square marking one line endpoint, in metres.
+const NODE_HALF: f32 = 0.2;
+/// Half edge length of the ground square marking one port, in metres.
+const PORT_HALF: f32 = 0.18;
+/// Width of the hollow port marker, in metres.
+const PORT_OUTLINE: f32 = 0.08;
+/// Half edge length of the placeholder box of an element without a model, in
+/// metres; the cube therefore stands on the ground under the element origin.
+const PLACEHOLDER_HALF: f32 = 0.3;
+/// Horizontal fallback offset of a port without a model anchor, in metres.
+const PORT_FALLBACK_X: f32 = 0.4;
+/// Vertical fallback offset of a port without a model anchor, in metres.
+const PORT_FALLBACK_Z: f32 = 0.5;
+/// Number of sides of a cylindrical model primitive.
+const CYLINDER_SIDES: usize = 16;
+/// Darkening factor of the vertical faces of a model primitive, giving the
+/// unlit flat colours a basic block feel.
+const SIDE_SHADE: f32 = 0.75;
+/// Width of the selection and hover outline, in logical pixels.
+const OVERLAY_WIDTH: f32 = 2.0;
+/// Half edge length of the screen square around a hovered port, in logical
+/// pixels (an eight-pixel square).
+const PORT_OVERLAY_HALF: f32 = 4.0;
+/// Height of the map labels, in logical pixels.
+const LABEL_SIZE: f32 = 12.0;
+/// Element labels are hidden below this camera zoom, in logical pixels per
+/// metre.
+const ELEMENT_LABEL_ZOOM: f32 = 0.5;
+/// Every label is hidden below this camera zoom, in logical pixels per metre.
+const LINE_LABEL_ZOOM: f32 = 0.15;
+
+/// Colour of a line route.
+const LINE_COLOR: Rgba = Rgba::rgb(226, 230, 238);
+/// Colour of a line endpoint marker.
+const NODE_COLOR: Rgba = Rgba::rgb(255, 236, 160);
+/// Colour of a wired port marker.
+const PORT_CONNECTED_COLOR: Rgba = Rgba::rgb(170, 235, 150);
+/// Colour of a free port marker.
+const PORT_OPEN_COLOR: Rgba = Rgba::rgb(200, 205, 212);
+/// Colour of the placeholder box of an element without a model.
+const PLACEHOLDER_COLOR: Rgba = Rgba::rgb(154, 160, 172);
+/// Colour of the wire draft preview.
+const DRAFT_COLOR: Rgba = Rgba::rgb(110, 245, 225);
+/// Colour of the selection overlay.
+const SELECTION_COLOR: Rgba = Rgba::rgb(120, 200, 255);
+/// Colour of the hover overlay.
+const HOVER_COLOR: Rgba = Rgba::rgb(255, 220, 120);
+/// Colour of the map labels.
+const LABEL_COLOR: Rgba = Rgba::rgb(238, 240, 246);
 
 /// Fixed view basis of the map: 45° azimuth and about 30° pitch.
+///
+/// The rows are the screen right and up directions and the camera forward
+/// direction in the world frame. `forward` is the normal of the ground plane
+/// directions, so the three rows are orthonormal and the projection is
+/// orthographic; the camera never rotates.
 pub(crate) fn basis() -> Mat4 {
-    todo!()
+    let (sin45, cos45) = std::f32::consts::FRAC_PI_4.sin_cos();
+    let (sin30, cos30) = std::f32::consts::FRAC_PI_6.sin_cos();
+    let right = Vec3::new(cos45, -sin45, 0.0);
+    let up = Vec3::new(sin45 * sin30, cos45 * sin30, cos30);
+    let forward = up.cross(right).normalize_or_zero();
+    Mat4::basis(right, up, forward)
 }
 
 /// Draws the whole map view in `viewport`.
+///
+/// The pass order is fixed: terrain, line routes and endpoints, element models,
+/// ports, the wire draft, then the screen-space selection overlay and labels.
+/// Depth testing is enabled for the world-space passes and disabled for the
+/// labels, so labels stay readable above the geometry.
 pub(crate) fn render(
-    _host: &mut dyn RenderApi,
-    _viewport: Rect,
-    _view: &ViewState,
-    _document: ViewDocument<'_>,
-    _resources: &Resources,
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    view: &ViewState,
+    document: ViewDocument<'_>,
+    resources: &Resources,
 ) {
-    todo!()
+    if !valid_pane(viewport) {
+        return;
+    }
+    let world = document.world;
+    let projection = view_projection(view, viewport, document, resources);
+
+    host.set_depth_test(true);
+    host.set_transform(&projection);
+
+    draw_terrain(host, world);
+    let endpoints = line_endpoints(world);
+    draw_lines(host, world, resources);
+    draw_elements(host, world, resources);
+    draw_ports(host, world, resources, &endpoints);
+    draw_draft(host, view, world, resources);
+    draw_overlay(host, viewport, view, &projection, document, resources);
+    draw_labels(host, viewport, view, &projection, document, resources);
+}
+
+/// Builds one world-space vertex.
+fn vertex(x: f32, y: f32, z: f32, color: Rgba) -> Vertex {
+    Vertex {
+        pos: Vec4::point(x, y, z),
+        color,
+    }
+}
+
+/// Appends one world-space triangle.
+fn push_triangle(
+    vertices: &mut Vec<Vertex>,
+    a: Vec3<f32>,
+    b: Vec3<f32>,
+    c: Vec3<f32>,
+    color: Rgba,
+) {
+    vertices.push(vertex(a.x, a.y, a.z, color));
+    vertices.push(vertex(b.x, b.y, b.z, color));
+    vertices.push(vertex(c.x, c.y, c.z, color));
+}
+
+/// Appends one world-space quad as two triangles, in the order `a, b, c, d`.
+fn push_quad(
+    vertices: &mut Vec<Vertex>,
+    a: Vec3<f32>,
+    b: Vec3<f32>,
+    c: Vec3<f32>,
+    d: Vec3<f32>,
+    color: Rgba,
+) {
+    push_triangle(vertices, a, b, c, color);
+    push_triangle(vertices, a, c, d, color);
+}
+
+/// Appends one world-space line segment.
+fn push_world_line(vertices: &mut Vec<Vertex>, from: Vec3<f32>, to: Vec3<f32>, color: Rgba) {
+    vertices.push(vertex(from.x, from.y, from.z, color));
+    vertices.push(vertex(to.x, to.y, to.z, color));
+}
+
+/// Appends one horizontal square centred at `center`.
+fn push_ground_square(vertices: &mut Vec<Vertex>, center: Vec3<f32>, half: f32, color: Rgba) {
+    push_quad(
+        vertices,
+        Vec3::new(center.x - half, center.y - half, center.z),
+        Vec3::new(center.x - half, center.y + half, center.z),
+        Vec3::new(center.x + half, center.y + half, center.z),
+        Vec3::new(center.x + half, center.y - half, center.z),
+        color,
+    );
+}
+
+/// Multiplies the RGB channels of a flat colour by `factor`, keeping alpha.
+fn shade(color: Rgba, factor: f32) -> Rgba {
+    let channel = |value: u8| (f32::from(value) * factor).round().clamp(0.0, 255.0) as u8;
+    Rgba::with_alpha(
+        channel(color.r),
+        channel(color.g),
+        channel(color.b),
+        color.a,
+    )
+}
+
+/// Colour of one tile state, or `None` when the registry cannot resolve it.
+fn tile_color(tiles: &TileRegistry, state: TileStateId) -> Option<Rgba> {
+    let resolved = tiles.resolve(state)?;
+    Some(tiles.get(resolved.tile)?.def.color)
+}
+
+/// Draws the top face of every terrain cell at `z = 0`.
+///
+/// Cells are visited in x-major order, matching [`TerrainRegion::index_of`].
+/// One batch is submitted per region; a cell whose state does not resolve
+/// against the document's tile registry is skipped.
+///
+/// [`TerrainRegion::index_of`]: ccineud_common::world::terrain::TerrainRegion::index_of
+fn draw_terrain(host: &mut dyn RenderApi, world: &World) {
+    let terrain = &world.data.terrain;
+    let tiles = &world.behavior_pack().tiles;
+    let tile_size = terrain.tile_size_m;
+    if !(tile_size.is_finite() && tile_size > 0.0) {
+        return;
+    }
+    for region in terrain.regions.values() {
+        let mut vertices = Vec::with_capacity(region.tiles.len() as usize * 6);
+        for local_x in 0..region.size.x {
+            for local_y in 0..region.size.y {
+                let x = i64::from(region.origin.x) + i64::from(local_x);
+                let y = i64::from(region.origin.y) + i64::from(local_y);
+                let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
+                    continue;
+                };
+                let Some(index) = region.index_of(Vec2::new(x, y)) else {
+                    continue;
+                };
+                let Some(color) = tile_color(tiles, region.tiles.get(index)) else {
+                    continue;
+                };
+                let min_x = x as f32 * tile_size;
+                let min_y = y as f32 * tile_size;
+                let max_x = min_x + tile_size;
+                let max_y = min_y + tile_size;
+                push_quad(
+                    &mut vertices,
+                    Vec3::new(min_x, min_y, 0.0),
+                    Vec3::new(min_x, max_y, 0.0),
+                    Vec3::new(max_x, max_y, 0.0),
+                    Vec3::new(max_x, min_y, 0.0),
+                    color,
+                );
+            }
+        }
+        draw_triangles(host, &vertices);
+    }
+}
+
+/// External ports referenced by the endpoints of every line.
+///
+/// A port with an entry in this list is drawn as a filled marker, because at
+/// least one line is attached to it.
+fn line_endpoints(world: &World) -> Vec<ElementPortRef> {
+    let mut endpoints = Vec::with_capacity(world.data.lines.len() as usize * 2);
+    for (_, line) in world.data.lines.iter() {
+        endpoints.push(line.from_port);
+        endpoints.push(line.to_port);
+    }
+    endpoints
+}
+
+/// Draws every line route and its endpoint markers.
+///
+/// The route is the resource-pack anchor polyline of the line, lifted by
+/// [`LINE_LIFT`] so it does not z-fight with the terrain. Both endpoints get a
+/// ground-plane square at the anchor height. A line whose route does not
+/// resolve is skipped entirely.
+fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+    for (index, _) in world.data.lines.iter() {
+        let Some(route) = line_route(world, resources.pack(), Id::new(index)) else {
+            continue;
+        };
+        let mut segments = Vec::with_capacity(route.len().saturating_sub(1) * 2);
+        for pair in route.windows(2) {
+            push_world_line(
+                &mut segments,
+                Vec3::new(pair[0].x, pair[0].y, pair[0].z + LINE_LIFT),
+                Vec3::new(pair[1].x, pair[1].y, pair[1].z + LINE_LIFT),
+                LINE_COLOR,
+            );
+        }
+        if !segments.is_empty() {
+            host.draw(Primitive::Lines, &segments);
+        }
+
+        let mut nodes = Vec::with_capacity(12);
+        if let (Some(first), Some(last)) = (route.first(), route.last()) {
+            push_ground_square(
+                &mut nodes,
+                Vec3::new(first.x, first.y, first.z + LINE_LIFT),
+                NODE_HALF,
+                NODE_COLOR,
+            );
+            push_ground_square(
+                &mut nodes,
+                Vec3::new(last.x, last.y, last.z + LINE_LIFT),
+                NODE_HALF,
+                NODE_COLOR,
+            );
+        }
+        draw_triangles(host, &nodes);
+    }
+}
+
+/// Draws every element model, or its placeholder box when the model is missing.
+fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+    for (_, element) in world.data.elements.iter() {
+        let model = world
+            .behavior_pack()
+            .element_def
+            .key_of(element.proto)
+            .and_then(|key| resources.model(key));
+        match model {
+            Some(model) => draw_model(host, element.transform, model),
+            None => {
+                let mut vertices = Vec::new();
+                push_placeholder(&mut vertices, element.transform);
+                draw_triangles(host, &vertices);
+            }
+        }
+    }
+}
+
+/// Draws the primitives of one model through the element transform.
+///
+/// Every triangle primitive is batched into one triangle list and every line
+/// primitive into one line list; the flat colours stay per vertex, and the
+/// vertical faces are darkened by [`SIDE_SHADE`].
+fn draw_model(host: &mut dyn RenderApi, transform: Transform, model: &Model3DDef) {
+    let mut triangles = Vec::new();
+    let mut lines = Vec::new();
+    for shape in &model.primitives {
+        match shape {
+            ModelShape::Box {
+                center,
+                size,
+                color,
+            } => push_box(&mut triangles, transform, *center, *size, *color),
+            ModelShape::Cylinder {
+                base,
+                radius,
+                height,
+                color,
+            } => push_cylinder(&mut triangles, transform, *base, *radius, *height, *color),
+            ModelShape::Extrude {
+                outline,
+                base,
+                height,
+                color,
+            } => push_extrude(&mut triangles, transform, outline, *base, *height, *color),
+            ModelShape::Line {
+                from,
+                to,
+                color,
+                // The first version ignores the stroke width: a backend draws
+                // one-pixel lines and a thick quad awaits a later round.
+                width: _,
+            } => push_world_line(
+                &mut lines,
+                transform_world_point(transform, *from),
+                transform_world_point(transform, *to),
+                *color,
+            ),
+        }
+    }
+    draw_triangles(host, &triangles);
+    if !lines.is_empty() {
+        host.draw(Primitive::Lines, &lines);
+    }
+}
+
+/// Appends the twelve triangles of one transformed axis-aligned box.
+fn push_box(
+    vertices: &mut Vec<Vertex>,
+    transform: Transform,
+    center: Vec3<f32>,
+    size: Vec3<f32>,
+    color: Rgba,
+) {
+    let half = size.scale(0.5);
+    let mut corners = [Vec3::ZERO; 8];
+    for (index, corner) in corners.iter_mut().enumerate() {
+        let local = Vec3::new(
+            center.x + if index & 1 == 0 { -half.x } else { half.x },
+            center.y + if index & 2 == 0 { -half.y } else { half.y },
+            center.z + if index & 4 == 0 { -half.z } else { half.z },
+        );
+        *corner = transform_world_point(transform, local);
+    }
+    let side = shade(color, SIDE_SHADE);
+    // Bottom, top, front (`y-`), back (`y+`), left (`x-`) and right (`x+`).
+    const FACES: [[usize; 4]; 6] = [
+        [0, 1, 3, 2],
+        [4, 6, 7, 5],
+        [0, 4, 5, 1],
+        [2, 3, 7, 6],
+        [0, 2, 6, 4],
+        [1, 5, 7, 3],
+    ];
+    for (face, indices) in FACES.iter().enumerate() {
+        let face_color = if face == 1 { color } else { side };
+        push_quad(
+            vertices,
+            corners[indices[0]],
+            corners[indices[1]],
+            corners[indices[2]],
+            corners[indices[3]],
+            face_color,
+        );
+    }
+}
+
+/// Appends the side quads and the two fans of one transformed upright cylinder.
+fn push_cylinder(
+    vertices: &mut Vec<Vertex>,
+    transform: Transform,
+    base: Vec3<f32>,
+    radius: f32,
+    height: f32,
+    color: Rgba,
+) {
+    if !(radius > 0.0) || !(height > 0.0) {
+        return;
+    }
+    let mut bottom = [Vec3::ZERO; CYLINDER_SIDES];
+    let mut top = [Vec3::ZERO; CYLINDER_SIDES];
+    for (index, (bottom, top)) in bottom.iter_mut().zip(top.iter_mut()).enumerate() {
+        let angle = std::f32::consts::TAU * index as f32 / CYLINDER_SIDES as f32;
+        let (sin, cos) = angle.sin_cos();
+        let x = base.x + radius * cos;
+        let y = base.y + radius * sin;
+        *bottom = transform_world_point(transform, Vec3::new(x, y, base.z));
+        *top = transform_world_point(transform, Vec3::new(x, y, base.z + height));
+    }
+    let side = shade(color, SIDE_SHADE);
+    for index in 0..CYLINDER_SIDES {
+        let next = (index + 1) % CYLINDER_SIDES;
+        push_quad(
+            vertices,
+            bottom[index],
+            bottom[next],
+            top[next],
+            top[index],
+            side,
+        );
+    }
+    let bottom_center = transform_world_point(transform, base);
+    let top_center = transform_world_point(transform, Vec3::new(base.x, base.y, base.z + height));
+    for index in 0..CYLINDER_SIDES {
+        let next = (index + 1) % CYLINDER_SIDES;
+        push_triangle(vertices, top_center, top[index], top[next], color);
+        push_triangle(vertices, bottom_center, bottom[next], bottom[index], side);
+    }
+}
+
+/// Appends one transformed vertical extrusion of a closed 2D outline.
+///
+/// The top and bottom caps are fans from the first outline vertex, which is
+/// sufficient for the convex or near-convex outlines the current content
+/// authors; every outline edge contributes one side quad.
+fn push_extrude(
+    vertices: &mut Vec<Vertex>,
+    transform: Transform,
+    outline: &[Vec2<f32>],
+    base: f32,
+    height: f32,
+    color: Rgba,
+) {
+    if outline.len() < 3 || !(height > 0.0) {
+        return;
+    }
+    let mut bottom = Vec::with_capacity(outline.len());
+    let mut top = Vec::with_capacity(outline.len());
+    for point in outline {
+        bottom.push(transform_world_point(
+            transform,
+            Vec3::new(point.x, point.y, base),
+        ));
+        top.push(transform_world_point(
+            transform,
+            Vec3::new(point.x, point.y, base + height),
+        ));
+    }
+    let side = shade(color, SIDE_SHADE);
+    for index in 1..outline.len() - 1 {
+        push_triangle(vertices, top[0], top[index], top[index + 1], color);
+        push_triangle(vertices, bottom[0], bottom[index + 1], bottom[index], side);
+    }
+    for index in 0..outline.len() {
+        let next = (index + 1) % outline.len();
+        push_quad(
+            vertices,
+            bottom[index],
+            bottom[next],
+            top[next],
+            top[index],
+            side,
+        );
+    }
+}
+
+/// Appends a placeholder box standing on the ground at the element origin.
+fn push_placeholder(vertices: &mut Vec<Vertex>, transform: Transform) {
+    let size = Vec3::new(
+        PLACEHOLDER_HALF * 2.0,
+        PLACEHOLDER_HALF * 2.0,
+        PLACEHOLDER_HALF * 2.0,
+    );
+    push_box(
+        vertices,
+        transform,
+        Vec3::up(PLACEHOLDER_HALF),
+        size,
+        PLACEHOLDER_COLOR,
+    );
+}
+
+/// World position of one external port.
+///
+/// The resource-pack model anchor wins; when the element, the model or the
+/// anchor is missing, the position falls back to the element origin plus a
+/// small offset so the port still has a visible marker. `None` only means the
+/// element handle itself does not resolve.
+fn port_position(world: &World, resources: &Resources, port: ElementPortRef) -> Option<Vec3<f32>> {
+    let element = world.data.elements.get(port.element.index())?;
+    Some(
+        element_port_anchor(world, resources.pack(), port)
+            .map(|anchor| anchor.pos)
+            .unwrap_or_else(|| port_fallback(element.transform)),
+    )
+}
+
+/// Fallback world position of a port without a model anchor.
+fn port_fallback(transform: Transform) -> Vec3<f32> {
+    Vec3::new(
+        transform.pos.x + PORT_FALLBACK_X,
+        transform.pos.y,
+        transform.pos.z + PORT_FALLBACK_Z,
+    )
+}
+
+/// Draws a ground marker for every external port of every element.
+///
+/// The marker is filled when a line endpoint references the port and hollow
+/// otherwise. Markers are drawn in the ground plane so they stay visible even
+/// when the port anchor sits above the terrain.
+fn draw_ports(
+    host: &mut dyn RenderApi,
+    world: &World,
+    resources: &Resources,
+    endpoints: &[ElementPortRef],
+) {
+    let mut markers = Vec::new();
+    for (index, element) in world.data.elements.iter() {
+        let Some(definition) = world.behavior_pack().element_def.get(element.proto) else {
+            continue;
+        };
+        let element_id = Id::new(index);
+        for port_index in 0..definition.ports.len() {
+            let Ok(port_index) = u16::try_from(port_index) else {
+                continue;
+            };
+            let port = ElementPortRef {
+                element: element_id,
+                port: ElementPort::new(port_index),
+            };
+            let Some(anchor) = port_position(world, resources, port) else {
+                continue;
+            };
+            let rect = Rect::from_corners(
+                Vec2::new(anchor.x - PORT_HALF, anchor.y - PORT_HALF),
+                Vec2::new(anchor.x + PORT_HALF, anchor.y + PORT_HALF),
+            );
+            if endpoints.contains(&port) {
+                push_rect(&mut markers, rect, PORT_CONNECTED_COLOR);
+            } else {
+                push_rect_outline(&mut markers, rect, PORT_OUTLINE, PORT_OPEN_COLOR);
+            }
+        }
+    }
+    draw_triangles(host, &markers);
+}
+
+/// Draws the committed part of an in-progress wire.
+///
+/// The first version of the map has no free waypoints, so `points` is normally
+/// empty. The route starts at the first port anchor, runs through the committed
+/// points and, while the pointer hovers another port, ends at that port anchor;
+/// the hover ground position is not stored by the view, hence the endpoint is
+/// only drawn for a port hover. A pan draft draws nothing.
+fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
+    let Some(Draft::Wire { from, points }) = &view.draft else {
+        return;
+    };
+    let Some(start) = port_position(world, resources, *from) else {
+        return;
+    };
+    let mut route = Vec::with_capacity(points.len() + 2);
+    route.push(start);
+    for point in points {
+        route.push(Vec3::new(point.x, point.y, LINE_LIFT));
+    }
+    if let Some(Hit::ElementPort(port)) = view.hover {
+        if let Some(anchor) = port_position(world, resources, port) {
+            route.push(anchor);
+        }
+    }
+    let mut vertices = Vec::with_capacity(route.len().saturating_sub(1) * 2);
+    for pair in route.windows(2) {
+        push_world_line(&mut vertices, pair[0], pair[1], DRAFT_COLOR);
+    }
+    if !vertices.is_empty() {
+        host.draw(Primitive::Lines, &vertices);
+    }
+}
+
+/// Model bounds of one element, or the bounds of its placeholder box.
+fn element_bounds(world: &World, resources: &Resources, element: &Element) -> Aabb {
+    if let Some(model) = world
+        .behavior_pack()
+        .element_def
+        .key_of(element.proto)
+        .and_then(|key| resources.model(key))
+    {
+        return model.bounds;
+    }
+    Aabb {
+        min: Vec3::new(-PLACEHOLDER_HALF, -PLACEHOLDER_HALF, 0.0),
+        max: Vec3::new(PLACEHOLDER_HALF, PLACEHOLDER_HALF, PLACEHOLDER_HALF * 2.0),
+    }
+}
+
+/// The eight corners of an axis-aligned box.
+fn aabb_corners(bounds: Aabb) -> [Vec3<f32>; 8] {
+    let mut corners = [Vec3::ZERO; 8];
+    for (index, corner) in corners.iter_mut().enumerate() {
+        *corner = Vec3::new(
+            if index & 1 == 0 {
+                bounds.min.x
+            } else {
+                bounds.max.x
+            },
+            if index & 2 == 0 {
+                bounds.min.y
+            } else {
+                bounds.max.y
+            },
+            if index & 4 == 0 {
+                bounds.min.z
+            } else {
+                bounds.max.z
+            },
+        );
+    }
+    corners
+}
+
+/// Draws the selection and hover overlay in screen space.
+///
+/// An element is outlined by the projection of its transformed model bounds, a
+/// line by its projected route and a hovered port by a small square around its
+/// projected anchor. A selected object is drawn in the selection colour and an
+/// unselected hovered object in the hover colour.
+fn draw_overlay(
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    view: &ViewState,
+    projection: &Mat4,
+    document: ViewDocument<'_>,
+    resources: &Resources,
+) {
+    host.set_transform(&screen_transform(viewport));
+    for entry in &view.selection {
+        match *entry {
+            Selection::Element(element) => draw_element_outline(
+                host,
+                viewport,
+                projection,
+                document.world,
+                resources,
+                element,
+                SELECTION_COLOR,
+            ),
+            Selection::Line(line) => draw_line_outline(
+                host,
+                viewport,
+                projection,
+                document.world,
+                resources,
+                line,
+                SELECTION_COLOR,
+            ),
+        }
+    }
+    match view.hover {
+        Some(Hit::Element(element)) if !view.selection.contains(&Selection::Element(element)) => {
+            draw_element_outline(
+                host,
+                viewport,
+                projection,
+                document.world,
+                resources,
+                element,
+                HOVER_COLOR,
+            );
+        }
+        Some(Hit::ElementPort(port)) => {
+            draw_port_overlay(host, viewport, projection, document.world, resources, port);
+        }
+        Some(Hit::Line(line)) if !view.selection.contains(&Selection::Line(line)) => {
+            draw_line_outline(
+                host,
+                viewport,
+                projection,
+                document.world,
+                resources,
+                line,
+                HOVER_COLOR,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Outlines the screen rectangle of one element's transformed model bounds.
+fn draw_element_outline(
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    projection: &Mat4,
+    world: &World,
+    resources: &Resources,
+    element: Id<Element>,
+    color: Rgba,
+) {
+    let Some(instance) = world.data.elements.get(element.index()) else {
+        return;
+    };
+    let bounds = element_bounds(world, resources, instance);
+    let mut screen = Rect::EMPTY;
+    for corner in aabb_corners(bounds) {
+        if let Some(pos) = project(
+            projection,
+            viewport,
+            transform_world_point(instance.transform, corner),
+        ) {
+            grow_rect(&mut screen, pos);
+        }
+    }
+    if !rect_is_finite(screen) {
+        return;
+    }
+    let mut vertices = Vec::new();
+    push_rect_outline(&mut vertices, screen, OVERLAY_WIDTH, color);
+    draw_triangles(host, &vertices);
+}
+
+/// Outlines the projected route of one line.
+fn draw_line_outline(
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    projection: &Mat4,
+    world: &World,
+    resources: &Resources,
+    line: Id<Line>,
+    color: Rgba,
+) {
+    let Some(route) = line_route(world, resources.pack(), line) else {
+        return;
+    };
+    let mut screen = Vec::with_capacity(route.len());
+    for point in &route {
+        if let Some(pos) = project(projection, viewport, *point) {
+            screen.push(pos);
+        }
+    }
+    let mut vertices = Vec::new();
+    for pair in screen.windows(2) {
+        push_segment(&mut vertices, pair[0], pair[1], OVERLAY_WIDTH, color);
+    }
+    draw_triangles(host, &vertices);
+}
+
+/// Draws the small screen square around one hovered port anchor.
+fn draw_port_overlay(
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    projection: &Mat4,
+    world: &World,
+    resources: &Resources,
+    port: ElementPortRef,
+) {
+    let Some(anchor) = port_position(world, resources, port) else {
+        return;
+    };
+    let Some(screen) = project(projection, viewport, anchor) else {
+        return;
+    };
+    let half = Vec2::new(PORT_OVERLAY_HALF, PORT_OVERLAY_HALF);
+    let mut vertices = Vec::new();
+    push_rect_outline(
+        &mut vertices,
+        Rect::from_corners(screen - half, screen + half),
+        OVERLAY_WIDTH,
+        HOVER_COLOR,
+    );
+    draw_triangles(host, &vertices);
+}
+
+/// Display name of one element instance.
+///
+/// An explicit instance name wins; otherwise the element metadata name is
+/// resolved through the localization table, and the definition's stable key is
+/// the last resort. `None` means the instance has neither a name nor a
+/// resolvable definition key.
+fn element_name<'a>(
+    world: &'a World,
+    resources: &'a Resources,
+    element: &'a Element,
+) -> Option<&'a str> {
+    if !element.display_name.is_empty() {
+        return Some(element.display_name.as_ref());
+    }
+    let key = world.behavior_pack().element_def.key_of(element.proto)?;
+    if let Some(name) = resources
+        .element_meta(key)
+        .and_then(|meta| resources.text(&meta.name))
+    {
+        return Some(name);
+    }
+    Some(key)
+}
+
+/// Display name of one line instance.
+///
+/// An explicit instance name wins; otherwise the line definition's localized
+/// name is used, and the definition's stable key is the last resort. `None`
+/// means the instance has neither a name nor a resolvable definition.
+fn line_name<'a>(world: &'a World, resources: &'a Resources, line: &'a Line) -> Option<&'a str> {
+    if !line.display_name.is_empty() {
+        return Some(line.display_name.as_ref());
+    }
+    let definitions = &world.behavior_pack().line_def;
+    if let Some(name) = definitions
+        .get(line.proto)
+        .and_then(|definition| resources.text(&definition.name))
+    {
+        return Some(name);
+    }
+    definitions.key_of(line.proto)
+}
+
+/// Draws one screen-space label.
+fn draw_label(host: &mut dyn RenderApi, pos: Vec2<f32>, text: &str) {
+    let run = TextRun {
+        pos: Vec4::point(pos.x, pos.y, 0.0),
+        text,
+        size: LABEL_SIZE,
+        color: LABEL_COLOR,
+        align: TextAlign::Center,
+    };
+    host.draw_text(&run);
+}
+
+/// Draws the element and line labels in screen space.
+///
+/// Element labels use the projected centre of the model bounds and appear only
+/// at or above [`ELEMENT_LABEL_ZOOM`]; line labels use the projected middle
+/// route point and appear only at or above [`LINE_LABEL_ZOOM`], so a zoomed-out
+/// map stays uncluttered. Depth testing is disabled for this pass.
+fn draw_labels(
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    view: &ViewState,
+    projection: &Mat4,
+    document: ViewDocument<'_>,
+    resources: &Resources,
+) {
+    host.set_depth_test(false);
+    host.set_transform(&screen_transform(viewport));
+    let zoom = view.camera(ViewKind::Map).zoom;
+    let world = document.world;
+
+    if zoom >= ELEMENT_LABEL_ZOOM {
+        for (_, element) in world.data.elements.iter() {
+            let Some(name) = element_name(world, resources, element) else {
+                continue;
+            };
+            let center = transform_world_point(
+                element.transform,
+                element_bounds(world, resources, element).center(),
+            );
+            if let Some(screen) = project(projection, viewport, center) {
+                draw_label(host, screen, name);
+            }
+        }
+    }
+    if zoom >= LINE_LABEL_ZOOM {
+        for (index, line) in world.data.lines.iter() {
+            let Some(name) = line_name(world, resources, line) else {
+                continue;
+            };
+            let Some(route) = line_route(world, resources.pack(), Id::new(index)) else {
+                continue;
+            };
+            let Some(middle) = route.get(route.len() / 2) else {
+                continue;
+            };
+            if let Some(screen) = project(projection, viewport, *middle) {
+                draw_label(host, screen, name);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+    use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
+    use crate::resources::Resources;
+    use crate::view::{ViewDocument, ViewState};
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
+    use ccineud_common::proto::DocumentIds;
+    use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::tag::TagSet;
+    use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
+    use ccineud_common::registry::{
+        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryKey, SCHEMA_VERSION,
+    };
+    use ccineud_common::world::terrain::TerrainRegion;
+    use ccineud_common::world::World;
+    use ccineud_util::math::{Rect, Rgba, Vec2};
+    use ccineud_util::palette::PalettedContainer;
+
+    /// Render API that records the batches and text runs of one drawing.
+    #[derive(Default)]
+    struct RecordingApi {
+        /// Submitted batches with their vertex count.
+        draws: Vec<(Primitive, usize)>,
+        /// Submitted text, in order.
+        texts: Vec<String>,
+        /// Depth test state changes, in order.
+        depth: Vec<bool>,
+    }
+
+    impl RenderApi for RecordingApi {
+        fn clear(&mut self, _color: Rgba) {}
+
+        fn set_transform(&mut self, _transform: &Mat4) {}
+
+        fn set_depth_test(&mut self, enabled: bool) {
+            self.depth.push(enabled);
+        }
+
+        fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
+            self.draws.push((primitive, vertices.len()));
+        }
+
+        fn draw_text(&mut self, text: &TextRun<'_>) {
+            self.texts.push(text.text.to_owned());
+        }
+    }
+
+    /// A behaviour pack with the given tile table and no objects.
+    fn pack(tiles: TileRegistry, element_def: Registry<ElementDef>) -> BehaviorPack {
+        BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles,
+            map_preset: Registry::default(),
+            element_def,
+            line_def: Registry::default(),
+        }
+    }
+
+    /// Two tile types with one state each, so states `0` and `1` resolve.
+    fn two_state_tiles() -> TileRegistry {
+        let mut builder = TileRegistryBuilder::new();
+        builder.add(
+            "tile.grass",
+            TileDef {
+                display_name: RegistryKey::<L10nKey>::from_lit("l10n.tile.grass.name"),
+                color: Rgba::rgb(64, 160, 64),
+                tile_states: 1,
+                tags: TagSet::new(),
+            },
+        );
+        builder.add(
+            "tile.water",
+            TileDef {
+                display_name: RegistryKey::<L10nKey>::from_lit("l10n.tile.water.name"),
+                color: Rgba::rgb(48, 96, 200),
+                tile_states: 1,
+                tags: TagSet::new(),
+            },
+        );
+        builder.finish().expect("unique tile keys")
+    }
+
+    /// One element definition with no ports and no model resources.
+    fn unit_definition() -> Registry<ElementDef> {
+        let mut builder = RegistryBuilder::new();
+        builder.add(
+            "test.unit",
+            ElementDef {
+                tags: TagSet::new(),
+                ports: Vec::new(),
+                waypoint_count: 0,
+                primitives: Vec::new(),
+                params: Vec::new(),
+                outputs: Vec::new(),
+            },
+        );
+        builder.finish().expect("unique element keys")
+    }
+
+    /// The resource pack of a client without any art.
+    fn empty_resources() -> Resources {
+        Resources::new(ccineud_common::registry::ResourcePack {
+            l10n: Registry::default(),
+            element_meta: Registry::default(),
+            symbol: Registry::default(),
+            model: Registry::default(),
+        })
+    }
+
+    /// A document borrowing `world` and `ids` without a frame.
+    fn document<'a>(world: &'a World, ids: &'a DocumentIds) -> ViewDocument<'a> {
+        ViewDocument {
+            world,
+            ids,
+            frame: None,
+            diagnostics: &[],
+        }
+    }
+
+    /// A viewport rectangle anchored at the origin.
+    fn pane(width: f32, height: f32) -> Rect {
+        Rect::from_corners(Vec2::ZERO, Vec2::new(width, height))
+    }
+
+    #[test]
+    fn an_empty_document_draws_nothing() {
+        let world = World::new(pack(TileRegistry::default(), Registry::default()));
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let view = ViewState::new();
+        let mut api = RecordingApi::default();
+
+        render(
+            &mut api,
+            pane(800.0, 600.0),
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+
+        assert!(api.draws.is_empty(), "no geometry is submitted");
+        assert!(api.texts.is_empty(), "no labels are submitted");
+        assert_eq!(
+            api.depth,
+            vec![true, false],
+            "geometry uses depth, labels do not"
+        );
+    }
+
+    #[test]
+    fn terrain_regions_draw_one_quad_per_cell() {
+        let mut tiles = PalettedContainer::new(2, TileStateId::new(0));
+        tiles.set(1, TileStateId::new(1));
+        let mut world = World::new(pack(two_state_tiles(), Registry::default()));
+        world
+            .add_terrain_region(TerrainRegion {
+                origin: Vec2::new(0, 0),
+                size: Vec2::new(2, 1),
+                tiles,
+            })
+            .expect("the states belong to the tile registry");
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let view = ViewState::new();
+        let mut api = RecordingApi::default();
+
+        render(
+            &mut api,
+            pane(800.0, 600.0),
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+
+        assert_eq!(
+            api.draws,
+            vec![(Primitive::Triangles, 12)],
+            "two cells form one six-vertex batch each"
+        );
+        assert!(api.texts.is_empty());
+    }
+
+    #[test]
+    fn an_element_without_a_model_still_draws_a_placeholder_and_a_label() {
+        let element_def = unit_definition();
+        let proto = element_def
+            .find("test.unit")
+            .expect("the definition exists");
+        let mut world = World::new(pack(TileRegistry::default(), element_def));
+        world
+            .add_element(
+                proto,
+                Transform::at(Vec3::new(2.0, 3.0, 0.0)),
+                SchematicPlacement::IDENTITY,
+            )
+            .expect("the definition is valid");
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let view = ViewState::new();
+        let mut api = RecordingApi::default();
+
+        render(
+            &mut api,
+            pane(800.0, 600.0),
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+
+        assert_eq!(
+            api.draws,
+            vec![(Primitive::Triangles, 36)],
+            "the placeholder is one box, i.e. six quads of six vertices"
+        );
+        assert_eq!(
+            api.texts,
+            vec![String::from("test.unit")],
+            "the stable key labels an unnamed element"
+        );
+    }
 }
