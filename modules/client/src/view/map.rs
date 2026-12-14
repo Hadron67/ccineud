@@ -263,11 +263,15 @@ fn line_endpoints(world: &World) -> Vec<ElementPortRef> {
 ///
 /// The route is the resource-pack anchor polyline of the line, lifted by
 /// [`LINE_LIFT`] so it does not z-fight with the terrain. Both endpoints get a
-/// ground-plane square at the anchor height. A line whose route does not
-/// resolve is skipped entirely.
+/// ground-plane square at the anchor height. When a resource-pack anchor is
+/// missing, the route degrades to the ground positions of the endpoint and
+/// waypoint elements instead of dropping the whole line.
 fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
     for (index, _) in world.data.lines.iter() {
-        let Some(route) = line_route(world, resources.pack(), Id::new(index)) else {
+        let line = Id::new(index);
+        let Some(route) =
+            line_route(world, resources.pack(), line).or_else(|| fallback_route(world, line))
+        else {
             continue;
         };
         let mut segments = Vec::with_capacity(route.len().saturating_sub(1) * 2);
@@ -300,6 +304,25 @@ fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
         }
         draw_triangles(host, &nodes);
     }
+}
+
+/// Route used when resolving an anchor failed: the ground positions of the two
+/// endpoint elements and of every waypoint element, in order.
+fn fallback_route(world: &World, line: Id<Line>) -> Option<Vec<Vec3<f32>>> {
+    let instance = world.data.lines.get(line.index())?;
+    let mut route = Vec::with_capacity(instance.waypoints.len() + 2);
+    route.push(element_ground(world, instance.from_port.element)?);
+    for waypoint in &instance.waypoints {
+        route.push(element_ground(world, waypoint.element)?);
+    }
+    route.push(element_ground(world, instance.to_port.element)?);
+    Some(route)
+}
+
+/// Ground projection of one element's world position.
+fn element_ground(world: &World, element: Id<Element>) -> Option<Vec3<f32>> {
+    let position = world.data.elements.get(element.index())?.transform.pos;
+    Some(Vec3::new(position.x, position.y, 0.0))
 }
 
 /// Draws every element model, or its placeholder box when the model is missing.
@@ -419,7 +442,7 @@ fn push_cylinder(
     height: f32,
     color: Rgba,
 ) {
-    if !(radius > 0.0) || !(height > 0.0) {
+    if !radius.is_finite() || !height.is_finite() || radius <= 0.0 || height <= 0.0 {
         return;
     }
     let mut bottom = [Vec3::ZERO; CYLINDER_SIDES];
@@ -466,7 +489,7 @@ fn push_extrude(
     height: f32,
     color: Rgba,
 ) {
-    if outline.len() < 3 || !(height > 0.0) {
+    if outline.len() < 3 || !height.is_finite() || height <= 0.0 {
         return;
     }
     let mut bottom = Vec::with_capacity(outline.len());
@@ -764,7 +787,9 @@ fn draw_line_outline(
     line: Id<Line>,
     color: Rgba,
 ) {
-    let Some(route) = line_route(world, resources.pack(), line) else {
+    let Some(route) =
+        line_route(world, resources.pack(), line).or_else(|| fallback_route(world, line))
+    else {
         return;
     };
     let mut screen = Vec::with_capacity(route.len());

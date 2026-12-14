@@ -339,7 +339,7 @@ fn push_circle(
     stroke: Option<StrokeStyle>,
     fill: Option<Rgba>,
 ) {
-    if !(radius > 0.0) || !radius.is_finite() {
+    if !radius.is_finite() || radius <= 0.0 {
         return;
     }
     let mut ring = Vec::with_capacity(CIRCLE_SEGMENTS);
@@ -475,7 +475,7 @@ fn polyline_midpoint(points: &[Vec2<f32>]) -> Option<Vec2<f32>> {
     for pair in points.windows(2) {
         total += (pair[1] - pair[0]).length();
     }
-    if !(total > 0.0) {
+    if !total.is_finite() || total <= 0.0 {
         return Some(first);
     }
     let mut remaining = total * 0.5;

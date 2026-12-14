@@ -1,41 +1,63 @@
 //! The 3D map and single-line views.
 //!
 //! A view owns only its navigation state and editing state; the document data
-//! is borrowed from the owning `GameScreen` for one drawing or hit test and the
-//! resources come from the client pack. Views do not know about the widget tree,
-//! the protocol or the session. Editing is a draft in the view until the pointer
-//! is released, when the view returns [`ViewAction`] values that the shell
-//! translates into requests.
+//! is borrowed from the owning `GameScreen` for one drawing, hit test or input
+//! pass and the resources come from the client pack. Views do not know about the
+//! widget tree, the protocol or the session. Editing produces [`ViewAction`]
+//! values that the shell translates into requests; a view never mutates a
+//! document.
 //!
-//! Both views are drawn with the same [`RenderApi`](crate::gfx::RenderApi): a
-//! fixed basis and the camera form the world-to-clip matrix, labels are
-//! projected to screen space and drawn with the screen transform.
+//! Both views draw through the same [`RenderApi`](crate::gfx::RenderApi): a
+//! fixed basis and the camera form the world-to-clip matrix, hit testing uses
+//! the same matrix, and text is submitted in the current space so the matrix
+//! scales it together with the geometry.
+//!
+//! Coordinates: the world is right-handed, Z-up and measured in metres; the
+//! single-line diagram uses the `z = 0` plane and takes `Vec2` schematic metres
+//! directly. Screen positions are logical pixels with the origin at the top
+//! left and `y` pointing down. Every view function takes the rectangle that
+//! layout assigned to its pane and never the whole window.
 
 pub mod hit;
 pub mod map;
 pub mod schematic;
 
+use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::proto::s2c::{DiagnosticWire, Frame};
 use ccineud_common::proto::DocumentIds;
 use ccineud_common::registry::element::ElementDef;
+use ccineud_common::registry::line::LineDef;
+use ccineud_common::registry::symbol::SymbolVariant;
 use ccineud_common::registry::RegistryId;
+use ccineud_common::world::geometry::line_route;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_ui::{
     Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx,
     Painter, Size, TextMetrics,
 };
 use ccineud_util::id::Id;
-use ccineud_util::math::{Rect, Vec2};
+use ccineud_util::math::{Rect, Rgba, Vec2};
 
-use crate::gfx::{HostPainter, Mat4, RenderApi};
-use crate::input::{InputEvent, InputState};
+use crate::gfx::{screen_transform, HostPainter, Mat4, Primitive, RenderApi, Vec4, Vertex};
+use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
 
-/// Read-only document data of one drawing or hit test.
+/// Smallest scale in logical pixels per metre the camera may reach.
+pub const MIN_ZOOM: f32 = 0.05;
+/// Largest scale in logical pixels per metre the camera may reach.
+pub const MAX_ZOOM: f32 = 200.0;
+/// Margin added to the scene depth range so geometry on the boundary survives
+/// clipping.
+const DEPTH_MARGIN: f32 = 2.0;
+/// Depth range used for an empty or degenerate scene.
+const FALLBACK_DEPTH: (f32, f32) = (-50.0, 50.0);
+
+/// Read-only document data of one drawing, hit test or input pass.
 ///
-/// The owner builds it for the call and never stores it; the state itself stays
-/// in the `GameScreen` that owns the view.
+/// The owner builds it for the call and never stores it; the mutable state
+/// itself stays in the `GameScreen` that owns the view.
+#[derive(Clone, Copy)]
 pub struct ViewDocument<'a> {
     /// Electrical world of the document.
     pub world: &'a World,
@@ -57,16 +79,21 @@ pub enum ViewKind {
 }
 
 /// Current editing tool.
+///
+/// Placement tools stay active after one object; [`Tool::Select`] is the
+/// neutral mode. The wire placement tool is the only way to create lines, so a
+/// wire type must be chosen before a port click can create one.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Tool {
-    /// Select, drag and box-select.
+    /// Select objects; navigation is always available.
     Select,
-    /// Pan the view.
-    Pan,
-    /// Connect two element ports.
-    Connect,
-    /// Place a new element of the given definition.
+    /// Place a new element of the given definition on the next ground click.
     PlaceElement(RegistryId<ElementDef>),
+    /// Connect two element ports of the given wire type.
+    PlaceWire {
+        /// Wire type the new line is created with.
+        wire: RegistryId<LineDef>,
+    },
 }
 
 /// One selected object.
@@ -92,37 +119,12 @@ pub enum Hit {
 }
 
 /// One editing intent produced by a view.
+///
+/// The shell translates the local handles into wire identities and requests;
+/// the view never talks to the protocol.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewAction {
-    /// Move an element on the map.
-    MoveElementOnMap {
-        /// Element to move.
-        element: Id<Element>,
-        /// New placement.
-        transform: Transform,
-    },
-    /// Move an element in the single-line diagram.
-    MoveElementInSchematic {
-        /// Element to move.
-        element: Id<Element>,
-        /// New placement.
-        placement: SchematicPlacement,
-    },
-    /// Replace the route of a line in the single-line diagram.
-    SetLineSchematic {
-        /// Line to edit.
-        line: Id<Line>,
-        /// Complete route.
-        bends: Vec<Vec2<f32>>,
-    },
-    /// Connect two element ports.
-    Connect {
-        /// First port.
-        from: ElementPortRef,
-        /// Second port.
-        to: ElementPortRef,
-    },
-    /// Place a new element.
+    /// Place a new element at the clicked ground position.
     PlaceElement {
         /// Definition to instantiate.
         proto: RegistryId<ElementDef>,
@@ -131,15 +133,27 @@ pub enum ViewAction {
         /// Placement in the single-line diagram.
         schematic: SchematicPlacement,
     },
+    /// Complete one wire from `from` to `to`.
+    PlaceWire {
+        /// Wire type the line is created with.
+        wire: RegistryId<LineDef>,
+        /// First port.
+        from: ElementPortRef,
+        /// Second port.
+        to: ElementPortRef,
+        /// Single-line route with the clicked waypoints, or `None` when the
+        /// route has no waypoint and the server derives it.
+        schematic: Option<Vec<Vec2<f32>>>,
+    },
 }
 
 /// Navigation state of one view.
 ///
-/// The camera stores no view basis: the fixed basis lives in the view module
-/// that owns it, and hit testing uses the same matrix as drawing.
+/// The fixed basis lives in the view module that owns it and is not stored
+/// here; the camera only holds the ground-plane centre and the scale.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ViewCamera {
-    /// Centre of the view in world coordinates.
+    /// Centre of the view in ground-plane metres.
     pub center: Vec2<f32>,
     /// Scale in logical pixels per metre.
     pub zoom: f32,
@@ -154,35 +168,117 @@ impl ViewCamera {
         }
     }
 
-    /// Projects a world point to window coordinates.
-    pub fn project(&self, viewport: Rect, basis: &Mat4, point: Vec3<f32>) -> Vec2<f32> {
-        todo!()
-    }
-
-    /// Intersects a window ray with the ground plane and returns the world
-    /// point.
-    pub fn unproject_ground(&self, viewport: Rect, basis: &Mat4, screen: Vec2<f32>) -> Vec3<f32> {
-        todo!()
-    }
-
-    /// Pans by a world-space delta.
+    /// Pans by a world-space delta on the ground plane.
     pub fn pan(&mut self, delta: Vec2<f32>) {
-        todo!()
+        self.center -= delta;
     }
 
-    /// Zooms by `factor` around a world-space anchor.
+    /// Zooms by `factor` around a ground-plane anchor, clamped to the zoom
+    /// range.
+    ///
+    /// The centre moves by the ratio that actually took effect, so the anchor
+    /// stays under the cursor even when the scale is clamped.
     pub fn zoom_at(&mut self, anchor: Vec2<f32>, factor: f32) {
-        todo!()
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let next = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let ratio = self.zoom / next;
+        self.center = anchor + (self.center - anchor).scale(ratio);
+        self.zoom = next;
     }
 
-    /// Fits `bounds` into `viewport`.
+    /// Fits `bounds` into `viewport` with a ten per cent margin.
+    ///
+    /// The fit projects the four bounds corners through the current camera with
+    /// an axis-aligned ground basis. Both fixed bases are rotations of that
+    /// plane, so the resulting scale is conservative: the content always fits.
+    /// A degenerate viewport or an empty bounds leaves the camera unchanged.
     pub fn fit(&mut self, viewport: Rect, bounds: Rect) {
-        todo!()
+        let width = viewport.max.x - viewport.min.x;
+        let height = viewport.max.y - viewport.min.y;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let extent = Vec2::new(bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y);
+        if !extent.x.is_finite() || !extent.y.is_finite() {
+            return;
+        }
+        if extent.x <= 0.0 && extent.y <= 0.0 {
+            return;
+        }
+        self.center = bounds.center();
+        self.zoom = 1.0;
+        let projection = self.view_projection(
+            viewport,
+            &Mat4::basis(
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+            ),
+            -1.0,
+            1.0,
+        );
+        let corners = [
+            bounds.min,
+            Vec2::new(bounds.min.x, bounds.max.y),
+            Vec2::new(bounds.max.x, bounds.min.y),
+            bounds.max,
+        ];
+        let mut screen = Rect::EMPTY;
+        for corner in corners {
+            if let Some(pos) = project(&projection, viewport, Vec3::new(corner.x, corner.y, 0.0)) {
+                grow_rect(&mut screen, pos);
+            }
+        }
+        if !rect_is_finite(screen) {
+            return;
+        }
+        let screen_extent = Vec2::new(screen.max.x - screen.min.x, screen.max.y - screen.min.y);
+        let factor_x = if screen_extent.x > 1e-6 {
+            width / screen_extent.x
+        } else {
+            f32::INFINITY
+        };
+        let factor_y = if screen_extent.y > 1e-6 {
+            height / screen_extent.y
+        } else {
+            f32::INFINITY
+        };
+        let factor = factor_x.min(factor_y);
+        if factor.is_finite() && factor > 0.0 {
+            self.zoom = (factor * 0.9).clamp(MIN_ZOOM, MAX_ZOOM);
+        }
     }
 
     /// World-to-clip matrix of this camera for the given fixed basis.
-    pub fn view_projection(&self, viewport: Rect, basis: &Mat4) -> Mat4 {
-        todo!()
+    ///
+    /// The composition, applied right to left, is: the basis maps the world to
+    /// camera space, `D` maps the depth range to `[-1, 1]`, the scale converts
+    /// metres to pixels with the screen `y` axis flipped, the centre translation
+    /// puts the camera centre at the pane centre, and `screen_transform` maps
+    /// pane pixels to clip space.
+    pub fn view_projection(&self, viewport: Rect, basis: &Mat4, near: f32, far: f32) -> Mat4 {
+        let (near, far) = if far > near && near.is_finite() && far.is_finite() {
+            (near, far)
+        } else {
+            FALLBACK_DEPTH
+        };
+        let depth = far - near;
+        let depth_to_clip = Mat4::from_cols(
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 1.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 2.0 / depth, 0.0),
+            Vec4::new(0.0, 0.0, -(far + near) / depth, 1.0),
+        );
+        let to_camera = basis.mul(Mat4::translation(-self.center.x, -self.center.y, 0.0));
+        let scale = Mat4::scale(self.zoom, -self.zoom, 1.0);
+        let centre = Mat4::translation(viewport.center().x, viewport.center().y, 0.0);
+        screen_transform(viewport)
+            .mul(centre)
+            .mul(scale)
+            .mul(depth_to_clip)
+            .mul(to_camera)
     }
 }
 
@@ -191,6 +287,418 @@ impl Default for ViewCamera {
     fn default() -> ViewCamera {
         ViewCamera::new()
     }
+}
+
+/// Projects a world point to pane pixels through `projection`.
+///
+/// Returns `None` for a point that is not visible: a non-positive or
+/// non-finite `w`, or a non-finite result. The check costs nothing for the
+/// current orthographic camera (`w` is always `1`) and keeps the function valid
+/// for a future perspective projection.
+pub(crate) fn project(projection: &Mat4, pane: Rect, point: Vec3<f32>) -> Option<Vec2<f32>> {
+    let width = pane.max.x - pane.min.x;
+    let height = pane.max.y - pane.min.y;
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let clip = projection.transform(Vec4::point(point.x, point.y, point.z));
+    if !clip.w.is_finite() || clip.w <= 0.0 {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    if !ndc_x.is_finite() || !ndc_y.is_finite() {
+        return None;
+    }
+    Some(Vec2::new(
+        pane.min.x + (ndc_x + 1.0) * 0.5 * width,
+        pane.min.y + (1.0 - ndc_y) * 0.5 * height,
+    ))
+}
+
+/// Intersects the screen ray with the ground plane `z = 0`.
+///
+/// The input is normalized device coordinates; the caller converts pane pixels
+/// once. `projection` absorbs the basis, the centre, the scale and the pane, so
+/// changing the projection type needs no change here. A singular matrix, a ray
+/// parallel to the ground or a non-finite result yields `None`, and the caller
+/// then performs no edit.
+pub(crate) fn unproject_ground(projection: &Mat4, ndc: Vec2<f32>) -> Option<Vec3<f32>> {
+    let inverse = projection.inverse()?;
+    let near = homogeneous(inverse.transform(Vec4::new(ndc.x, ndc.y, -1.0, 1.0)))?;
+    let far = homogeneous(inverse.transform(Vec4::new(ndc.x, ndc.y, 1.0, 1.0)))?;
+    let direction = far - near;
+    if !direction.z.is_finite() || direction.z.abs() < 1e-9 {
+        return None;
+    }
+    let t = -near.z / direction.z;
+    if !t.is_finite() {
+        return None;
+    }
+    let point = near + direction.scale(t);
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return None;
+    }
+    Some(Vec3::new(point.x, point.y, 0.0))
+}
+
+/// Divides a homogeneous point by its `w`.
+fn homogeneous(point: Vec4<f32>) -> Option<Vec3<f32>> {
+    if !point.w.is_finite() || point.w.abs() < 1e-9 {
+        return None;
+    }
+    let x = point.x / point.w;
+    let y = point.y / point.w;
+    let z = point.z / point.w;
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return None;
+    }
+    Some(Vec3::new(x, y, z))
+}
+
+/// Converts a pane position to normalized device coordinates.
+pub(crate) fn screen_to_ndc(pane: Rect, screen: Vec2<f32>) -> Vec2<f32> {
+    let width = pane.max.x - pane.min.x;
+    let height = pane.max.y - pane.min.y;
+    Vec2::new(
+        (screen.x - pane.min.x) / width * 2.0 - 1.0,
+        1.0 - (screen.y - pane.min.y) / height * 2.0,
+    )
+}
+
+/// Intersects a pane position with the ground plane.
+pub(crate) fn ground_under(projection: &Mat4, pane: Rect, screen: Vec2<f32>) -> Option<Vec3<f32>> {
+    unproject_ground(projection, screen_to_ndc(pane, screen))
+}
+
+/// Whether a pane rectangle has a usable area.
+pub(crate) fn valid_pane(pane: Rect) -> bool {
+    let width = pane.max.x - pane.min.x;
+    let height = pane.max.y - pane.min.y;
+    width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0
+}
+
+/// Grows `bounds` to contain `point`.
+pub(crate) fn grow_rect(bounds: &mut Rect, point: Vec2<f32>) {
+    bounds.min.x = bounds.min.x.min(point.x);
+    bounds.min.y = bounds.min.y.min(point.y);
+    bounds.max.x = bounds.max.x.max(point.x);
+    bounds.max.y = bounds.max.y.max(point.y);
+}
+
+/// Grows `bounds` to contain another rectangle.
+pub(crate) fn union_rect(bounds: &mut Rect, other: Rect) {
+    grow_rect(bounds, other.min);
+    grow_rect(bounds, other.max);
+}
+
+/// Whether both corners of a rectangle are finite.
+pub(crate) fn rect_is_finite(rect: Rect) -> bool {
+    rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+}
+
+/// The fixed basis of `kind`.
+pub(crate) fn basis_of(kind: ViewKind) -> Mat4 {
+    match kind {
+        ViewKind::Map => map::basis(),
+        ViewKind::Schematic => schematic::basis(),
+    }
+}
+
+/// One row of a basis matrix; `row` is `0` for right, `1` for up and `2` for
+/// forward.
+fn basis_row(basis: &Mat4, row: usize) -> Vec3<f32> {
+    match row {
+        0 => Vec3::new(basis.cols[0].x, basis.cols[1].x, basis.cols[2].x),
+        1 => Vec3::new(basis.cols[0].y, basis.cols[1].y, basis.cols[2].y),
+        _ => Vec3::new(basis.cols[0].z, basis.cols[1].z, basis.cols[2].z),
+    }
+}
+
+/// Depth range of the visible scene along the camera forward axis.
+///
+/// Every piece of visible geometry contributes: terrain region corners, the
+/// transformed model bounds of each element and the world route of each line.
+/// `far - near` therefore grows with the scene instead of being a fixed global
+/// limit. An empty, non-finite or degenerate scene falls back to a small fixed
+/// range, so the linear depth mapping never collapses.
+pub(crate) fn depth_range(
+    document: &ViewDocument<'_>,
+    resources: &Resources,
+    basis: &Mat4,
+    center: Vec2<f32>,
+) -> (f32, f32) {
+    let forward = basis_row(basis, 2);
+    let origin = Vec3::new(center.x, center.y, 0.0);
+    let depth = |point: Vec3<f32>| point.dot(forward) - origin.dot(forward);
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    let mut observe = |point: Vec3<f32>| {
+        let value = depth(point);
+        if value.is_finite() {
+            min = min.min(value);
+            max = max.max(value);
+        }
+    };
+
+    let terrain = &document.world.data.terrain;
+    for region in terrain.regions.values() {
+        let size = terrain.tile_size_m;
+        let min_x = region.origin.x as f32 * size;
+        let min_y = region.origin.y as f32 * size;
+        let max_x = min_x + region.size.x as f32 * size;
+        let max_y = min_y + region.size.y as f32 * size;
+        for (x, y) in [
+            (min_x, min_y),
+            (min_x, max_y),
+            (max_x, min_y),
+            (max_x, max_y),
+        ] {
+            observe(Vec3::new(x, y, 0.0));
+        }
+    }
+    let pack = document.world.behavior_pack();
+    for (_, element) in document.world.data.elements.iter() {
+        let mut model_bounds = None;
+        if let Some(key) = pack.element_def.key_of(element.proto) {
+            model_bounds = resources.model(key).map(|model| model.bounds);
+        }
+        match model_bounds {
+            Some(bounds) => {
+                for index in 0..8 {
+                    let x = if index & 1 == 0 {
+                        bounds.min.x
+                    } else {
+                        bounds.max.x
+                    };
+                    let y = if index & 2 == 0 {
+                        bounds.min.y
+                    } else {
+                        bounds.max.y
+                    };
+                    let z = if index & 4 == 0 {
+                        bounds.min.z
+                    } else {
+                        bounds.max.z
+                    };
+                    observe(transform_world_point(element.transform, Vec3::new(x, y, z)));
+                }
+            }
+            None => observe(element.transform.pos),
+        }
+    }
+    for (index, instance) in document.world.data.lines.iter() {
+        let route = line_route(document.world, resources.pack(), Id::new(index));
+        match route {
+            Some(route) => {
+                for point in route {
+                    observe(point);
+                }
+            }
+            None => {
+                // The same degradation the map uses: an unresolved anchor
+                // falls back to the endpoint and waypoint element origins.
+                let mut elements = Vec::with_capacity(instance.waypoints.len() + 2);
+                elements.push(instance.from_port.element);
+                for waypoint in &instance.waypoints {
+                    elements.push(waypoint.element);
+                }
+                elements.push(instance.to_port.element);
+                for element in elements {
+                    if let Some(placed) = document.world.data.elements.get(element.index()) {
+                        observe(placed.transform.pos);
+                    }
+                }
+            }
+        }
+    }
+
+    if !min.is_finite() || !max.is_finite() || min >= max {
+        return FALLBACK_DEPTH;
+    }
+    let margin = ((max - min) * 0.05).max(DEPTH_MARGIN);
+    let near = min - margin;
+    let far = max + margin;
+    if !near.is_finite() || !far.is_finite() || far - near < 1e-3 {
+        return FALLBACK_DEPTH;
+    }
+    (near, far)
+}
+
+/// World-to-clip matrix of one view, including its depth range.
+///
+/// Rendering, hit testing and input all go through this function, so they agree
+/// on the projection by construction. The single-line view disables depth
+/// testing; its depth range only satisfies the shared projection entry and is
+/// not used for sorting.
+pub(crate) fn view_projection(
+    view: &ViewState,
+    viewport: Rect,
+    document: ViewDocument<'_>,
+    resources: &Resources,
+) -> Mat4 {
+    let kind = view.kind;
+    let basis = basis_of(kind);
+    let camera = view.camera(kind);
+    let (near, far) = match kind {
+        ViewKind::Map => depth_range(&document, resources, &basis, camera.center),
+        ViewKind::Schematic => (-1.0, 1.0),
+    };
+    camera.view_projection(viewport, &basis, near, far)
+}
+
+/// Scales, rotates around `+z` and translates one model-local point.
+///
+/// This is the same transform the geometry helpers apply on the server; the
+/// client keeps its own copy because the server helper is crate-private.
+pub(crate) fn transform_world_point(transform: Transform, point: Vec3<f32>) -> Vec3<f32> {
+    let (sin, cos) = transform.yaw.sin_cos();
+    let scaled = point.scale(transform.scale);
+    Vec3::new(
+        transform.pos.x + scaled.x * cos - scaled.y * sin,
+        transform.pos.y + scaled.x * sin + scaled.y * cos,
+        transform.pos.z + scaled.z,
+    )
+}
+
+/// Maps one symbol-local point through a single-line placement.
+pub(crate) fn transform_schematic(placement: SchematicPlacement, point: Vec2<f32>) -> Vec2<f32> {
+    let (sin, cos) = placement.yaw.sin_cos();
+    Vec2::new(
+        placement.pos.x + point.x * cos - point.y * sin,
+        placement.pos.y + point.x * sin + point.y * cos,
+    )
+}
+
+/// Formal arguments of one predicate with instance parameters as their source.
+struct ParamScope<'a> {
+    params: &'a [Value],
+    formals: &'a [FormalArg],
+}
+
+impl EvalScope for ParamScope<'_> {
+    /// Reads an instance parameter; line length and output columns are not part
+    /// of the first version of the frame and yield no value.
+    fn param(&self, index: u32) -> Option<Value> {
+        let formal = self.formals.get(index as usize)?;
+        match formal.source {
+            ParamSource::Param(slot) => self.params.get(slot as usize).cloned(),
+            ParamSource::LineLength | ParamSource::Output(_) => None,
+        }
+    }
+}
+
+/// Symbol variant of one element instance, chosen by its parameter predicates.
+///
+/// Variants are tried in declaration order; a predicate that fails to evaluate
+/// counts as false, and the unconditional last variant is the fallback. `None`
+/// means the resource pack has no symbol for the element's stable key.
+pub(crate) fn element_symbol<'a>(
+    world: &World,
+    resources: &'a Resources,
+    element: Id<Element>,
+) -> Option<&'a SymbolVariant> {
+    let instance = world.data.elements.get(element.index())?;
+    let key = world.behavior_pack().element_def.key_of(instance.proto)?;
+    let symbol = resources.symbol(key)?;
+    symbol.select_variant(|predicate| {
+        let scope = ParamScope {
+            params: &instance.params,
+            formals: &predicate.typ().formal_args,
+        };
+        predicate.eval_bool(&scope).unwrap_or(false)
+    })
+}
+
+/// Single-line position of one element port anchor.
+pub(crate) fn schematic_port_anchor(
+    world: &World,
+    resources: &Resources,
+    port: ElementPortRef,
+) -> Option<Vec2<f32>> {
+    let instance = world.data.elements.get(port.element.index())?;
+    let variant = element_symbol(world, resources, port.element)?;
+    let anchor = variant.ports.get(usize::from(port.port.index()))?;
+    Some(transform_schematic(instance.schematic, anchor.pos))
+}
+
+/// Single-line route of a new wire through explicit waypoints.
+///
+/// The route runs from the first port symbol anchor through the clicked
+/// waypoints to the second port anchor. The server stores it as the line's own
+/// shape and the view adds the element-to-line connector segments when drawing.
+pub(crate) fn wire_schematic_route(
+    world: &World,
+    resources: &Resources,
+    from: ElementPortRef,
+    to: ElementPortRef,
+    waypoints: &[Vec2<f32>],
+) -> Option<Vec<Vec2<f32>>> {
+    let mut route = Vec::with_capacity(waypoints.len() + 2);
+    route.push(schematic_port_anchor(world, resources, from)?);
+    route.extend_from_slice(waypoints);
+    route.push(schematic_port_anchor(world, resources, to)?);
+    Some(route)
+}
+
+/// Bounding rectangle of the content of one view, for the first fit.
+///
+/// The map fits the union of its terrain regions and falls back to the element
+/// positions; the single-line view fits the element schematic positions and the
+/// line routes. `None` means there is nothing to fit and the default camera is
+/// kept.
+pub(crate) fn content_bounds(kind: ViewKind, document: &ViewDocument<'_>) -> Option<Rect> {
+    let mut bounds = Rect::EMPTY;
+    let world = document.world;
+    match kind {
+        ViewKind::Map => {
+            let terrain = &world.data.terrain;
+            for region in terrain.regions.values() {
+                let size = terrain.tile_size_m;
+                let min = Vec2::new(region.origin.x as f32 * size, region.origin.y as f32 * size);
+                let max = Vec2::new(
+                    min.x + region.size.x as f32 * size,
+                    min.y + region.size.y as f32 * size,
+                );
+                union_rect(&mut bounds, Rect { min, max });
+            }
+            if !rect_is_finite(bounds) {
+                for (_, element) in world.data.elements.iter() {
+                    grow_rect(
+                        &mut bounds,
+                        Vec2::new(element.transform.pos.x, element.transform.pos.y),
+                    );
+                }
+            }
+        }
+        ViewKind::Schematic => {
+            for (_, element) in world.data.elements.iter() {
+                grow_rect(&mut bounds, element.schematic.pos);
+            }
+            for (_, line) in world.data.lines.iter() {
+                for point in &line.schematic {
+                    grow_rect(&mut bounds, *point);
+                }
+            }
+        }
+    }
+    if !rect_is_finite(bounds) {
+        return None;
+    }
+    // A single point or a straight line still needs a non-degenerate box for the
+    // fit scale computation.
+    if bounds.max.x - bounds.min.x <= 1e-6 {
+        bounds.min.x -= 1.0;
+        bounds.max.x += 1.0;
+    }
+    if bounds.max.y - bounds.min.y <= 1e-6 {
+        bounds.min.y -= 1.0;
+        bounds.max.y += 1.0;
+    }
+    Some(bounds)
 }
 
 /// State of the view of one document.
@@ -208,34 +716,32 @@ pub struct ViewState {
     pub hover: Option<Hit>,
     /// Current editing tool.
     pub tool: Tool,
-    /// Gesture in progress, if any.
+    /// Gesture or wiring state in progress, if any.
     pub draft: Option<Draft>,
+    /// Whether the map camera was fitted once.
+    fitted_map: bool,
+    /// Whether the single-line camera was fitted once.
+    fitted_schematic: bool,
 }
 
-/// One editing gesture between its press and its release.
+/// One gesture or wiring state.
 ///
-/// A draft only moves the local preview; the view turns it into a
-/// [`ViewAction`] when the pointer is released.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// A pan covers one drag between press and release; a wire stores the first
+/// port and the waypoints committed so far. Both are local preview state and
+/// never reach the world.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Draft {
-    /// Dragging one element from its current placements.
-    MoveElement {
-        /// Element being dragged.
-        element: Id<Element>,
-        /// Placement on the map when the drag started.
-        transform: Transform,
-        /// Placement in the single-line diagram when the drag started.
-        placement: SchematicPlacement,
+    /// Dragging the view; `last` is the pane position of the previous move.
+    Pan {
+        /// Pane position of the previous pointer move.
+        last: Vec2<f32>,
     },
-    /// Dragging a new connection out of one port.
-    Connect {
-        /// Port the connection starts from.
+    /// Wiring from one port through already clicked waypoints.
+    Wire {
+        /// First port of the wire.
         from: ElementPortRef,
-    },
-    /// Dragging a selection rectangle.
-    BoxSelect {
-        /// Window position where the rectangle started.
-        anchor: Vec2<f32>,
+        /// Committed single-line waypoints in order.
+        points: Vec<Vec2<f32>>,
     },
 }
 
@@ -250,14 +756,54 @@ impl ViewState {
             hover: None,
             tool: Tool::Select,
             draft: None,
+            fitted_map: false,
+            fitted_schematic: false,
         }
     }
 
-    /// Updates hover, selection and draft state, returning the completed
-    /// editing intents.
+    /// The camera of `kind`.
+    pub(crate) fn camera(&self, kind: ViewKind) -> &ViewCamera {
+        match kind {
+            ViewKind::Map => &self.map_camera,
+            ViewKind::Schematic => &self.schematic_camera,
+        }
+    }
+
+    /// The mutable camera of `kind`.
+    pub(crate) fn camera_mut(&mut self, kind: ViewKind) -> &mut ViewCamera {
+        match kind {
+            ViewKind::Map => &mut self.map_camera,
+            ViewKind::Schematic => &mut self.schematic_camera,
+        }
+    }
+
+    /// Fits the camera of the current view once, when its pane first has an
+    /// area. Returns whether a fit ran.
+    pub fn fit_once(&mut self, viewport: Rect, document: ViewDocument<'_>) -> bool {
+        if !valid_pane(viewport) {
+            return false;
+        }
+        let kind = self.kind;
+        let fitted = match kind {
+            ViewKind::Map => &mut self.fitted_map,
+            ViewKind::Schematic => &mut self.fitted_schematic,
+        };
+        if *fitted {
+            return false;
+        }
+        *fitted = true;
+        if let Some(bounds) = content_bounds(kind, &document) {
+            self.camera_mut(kind).fit(viewport, bounds);
+        }
+        true
+    }
+
+    /// Updates hover, selection, camera and wiring state from one frame's input,
+    /// returning the completed editing intents.
     ///
-    /// `document` carries the last frame and the identity tables, so hit
-    /// testing picks the same symbol variant the render pass draws.
+    /// Navigation is always available. Editing is gated by `editable`: a modal
+    /// dialog or a read-only client passes `false`, so the view still pans and
+    /// zooms but never selects, places or appends waypoints.
     pub fn input(
         &mut self,
         viewport: Rect,
@@ -265,12 +811,194 @@ impl ViewState {
         input: &InputState,
         document: ViewDocument<'_>,
         resources: &Resources,
+        editable: bool,
     ) -> Vec<ViewAction> {
-        todo!()
+        let mut actions = Vec::new();
+        if !valid_pane(viewport) {
+            return actions;
+        }
+        let kind = self.kind;
+        let projection = view_projection(self, viewport, document, resources);
+        for event in events {
+            match event {
+                InputEvent::PointerMoved { pos } => {
+                    self.hover = hit::pick(self, viewport, document, resources, *pos);
+                    if let Some(Draft::Pan { last }) = self.draft.clone() {
+                        if let (Some(from), Some(to)) = (
+                            ground_under(&projection, viewport, last),
+                            ground_under(&projection, viewport, *pos),
+                        ) {
+                            self.camera_mut(kind)
+                                .pan(Vec2::new(to.x - from.x, to.y - from.y));
+                        }
+                        self.draft = Some(Draft::Pan { last: *pos });
+                    }
+                }
+                InputEvent::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers,
+                } => {
+                    self.hover = hit::pick(self, viewport, document, resources, *pos);
+                    match button {
+                        PointerButton::Secondary => {
+                            self.tool = Tool::Select;
+                            self.draft = None;
+                        }
+                        PointerButton::Middle => {
+                            self.draft = Some(Draft::Pan { last: *pos });
+                        }
+                        PointerButton::Primary => {
+                            if modifiers.alt {
+                                self.draft = Some(Draft::Pan { last: *pos });
+                            } else if editable {
+                                self.primary_click(
+                                    viewport,
+                                    *pos,
+                                    kind,
+                                    document,
+                                    resources,
+                                    &projection,
+                                    &mut actions,
+                                );
+                            }
+                        }
+                    }
+                }
+                InputEvent::PointerButton {
+                    button,
+                    pressed: false,
+                    ..
+                } if matches!(self.draft, Some(Draft::Pan { .. }))
+                    && matches!(button, PointerButton::Primary | PointerButton::Middle) =>
+                {
+                    self.draft = None;
+                }
+                InputEvent::PointerButton { pressed: false, .. } => {}
+                InputEvent::PointerLeft => {
+                    self.hover = None;
+                    self.draft = None;
+                }
+                InputEvent::Wheel { pos, delta, .. } if input.inside && viewport.contains(*pos) => {
+                    if let Some(anchor) = ground_under(&projection, viewport, *pos) {
+                        let factor = 1.1f32.powf(-delta.y / 40.0);
+                        self.camera_mut(kind)
+                            .zoom_at(Vec2::new(anchor.x, anchor.y), factor);
+                    }
+                }
+                InputEvent::Wheel { .. } => {}
+                _ => {}
+            }
+        }
+        actions
     }
 
-    /// Draws the view `kind` of `world`; labels and overlays are drawn after the
-    /// geometry.
+    /// Handles one primary press with the current tool.
+    #[allow(clippy::too_many_arguments)]
+    fn primary_click(
+        &mut self,
+        viewport: Rect,
+        pos: Vec2<f32>,
+        kind: ViewKind,
+        document: ViewDocument<'_>,
+        resources: &Resources,
+        projection: &Mat4,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        match self.tool {
+            Tool::Select => {
+                self.selection = match self.hover {
+                    Some(Hit::Element(element)) => vec![Selection::Element(element)],
+                    Some(Hit::ElementPort(port)) => vec![Selection::Element(port.element)],
+                    Some(Hit::Line(line)) => vec![Selection::Line(line)],
+                    _ => Vec::new(),
+                };
+            }
+            Tool::PlaceElement(proto) => {
+                let Some(ground) = ground_under(projection, viewport, pos) else {
+                    return;
+                };
+                actions.push(ViewAction::PlaceElement {
+                    proto,
+                    transform: Transform::at(ground),
+                    schematic: SchematicPlacement {
+                        pos: Vec2::new(ground.x, ground.y),
+                        yaw: 0.0,
+                    },
+                });
+            }
+            Tool::PlaceWire { wire } => {
+                self.wire_click(
+                    viewport, pos, kind, document, resources, projection, wire, actions,
+                );
+            }
+        }
+    }
+
+    /// Handles one primary press while the wire tool is active.
+    #[allow(clippy::too_many_arguments)]
+    fn wire_click(
+        &mut self,
+        viewport: Rect,
+        pos: Vec2<f32>,
+        kind: ViewKind,
+        document: ViewDocument<'_>,
+        resources: &Resources,
+        projection: &Mat4,
+        wire: RegistryId<LineDef>,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        if let Some(Hit::ElementPort(port)) = self.hover {
+            match &self.draft {
+                None => {
+                    self.draft = Some(Draft::Wire {
+                        from: port,
+                        points: Vec::new(),
+                    });
+                }
+                Some(Draft::Wire { from, points }) => {
+                    // A wire must join two different elements; the same port or
+                    // another port of the same element is not a target.
+                    if port == *from || port.element == from.element {
+                        return;
+                    }
+                    let schematic = if points.is_empty() {
+                        None
+                    } else {
+                        wire_schematic_route(document.world, resources, *from, port, points)
+                    };
+                    actions.push(ViewAction::PlaceWire {
+                        wire,
+                        from: *from,
+                        to: port,
+                        schematic,
+                    });
+                    self.draft = None;
+                }
+                Some(Draft::Pan { .. }) => {}
+            }
+            return;
+        }
+        let Some(Draft::Wire { points, .. }) = &mut self.draft else {
+            return;
+        };
+        // Free waypoints belong to the single-line diagram; the map has no
+        // element waypoint slots in the current content.
+        if kind != ViewKind::Schematic {
+            return;
+        }
+        let Some(ground) = ground_under(projection, viewport, pos) else {
+            return;
+        };
+        let point = Vec2::new(ground.x, ground.y);
+        if points.last() != Some(&point) {
+            points.push(point);
+        }
+    }
+
+    /// Draws the view `kind` of the document; labels and overlays are drawn
+    /// after the geometry.
     ///
     /// The view is selected by the caller rather than by [`ViewState::kind`],
     /// because one frame may show both views in separate widgets.
@@ -282,6 +1010,9 @@ impl ViewState {
         document: ViewDocument<'_>,
         resources: &Resources,
     ) {
+        if !valid_pane(viewport) {
+            return;
+        }
         match kind {
             ViewKind::Map => map::render(host, viewport, self, document, resources),
             ViewKind::Schematic => schematic::render(host, viewport, self, document, resources),
@@ -293,6 +1024,65 @@ impl Default for ViewState {
     /// The view state of [`ViewState::new`].
     fn default() -> ViewState {
         ViewState::new()
+    }
+}
+
+/// Appends the two triangles of a quad of `width` from `from` to `to`, in the
+/// current space.
+pub(crate) fn push_segment(
+    vertices: &mut Vec<Vertex>,
+    from: Vec2<f32>,
+    to: Vec2<f32>,
+    width: f32,
+    color: Rgba,
+) {
+    let direction = (to - from).normalize_or_zero();
+    if direction == Vec2::ZERO || !width.is_finite() || width <= 0.0 {
+        return;
+    }
+    let offset = direction.perpendicular().scale(width * 0.5);
+    let corner = |pos: Vec2<f32>| Vertex {
+        pos: Vec4::point(pos.x, pos.y, 0.0),
+        color,
+    };
+    let a = from + offset;
+    let b = to + offset;
+    let c = to - offset;
+    let d = from - offset;
+    vertices.extend_from_slice(&[corner(a), corner(b), corner(c)]);
+    vertices.extend_from_slice(&[corner(a), corner(c), corner(d)]);
+}
+
+/// Appends the two triangles of an axis-aligned rectangle in the current space.
+pub(crate) fn push_rect(vertices: &mut Vec<Vertex>, rect: Rect, color: Rgba) {
+    let corner = |pos: Vec2<f32>| Vertex {
+        pos: Vec4::point(pos.x, pos.y, 0.0),
+        color,
+    };
+    let a = rect.min;
+    let b = Vec2::new(rect.max.x, rect.min.y);
+    let c = rect.max;
+    let d = Vec2::new(rect.min.x, rect.max.y);
+    vertices.extend_from_slice(&[corner(a), corner(b), corner(c)]);
+    vertices.extend_from_slice(&[corner(a), corner(c), corner(d)]);
+}
+
+/// Appends a hollow rectangle outline of `width` in the current space.
+pub(crate) fn push_rect_outline(vertices: &mut Vec<Vertex>, rect: Rect, width: f32, color: Rgba) {
+    let corners = [
+        rect.min,
+        Vec2::new(rect.max.x, rect.min.y),
+        rect.max,
+        Vec2::new(rect.min.x, rect.max.y),
+    ];
+    for index in 0..4 {
+        push_segment(
+            vertices,
+            corners[index],
+            corners[(index + 1) % 4],
+            width,
+            color,
+        );
     }
 }
 
@@ -370,24 +1160,468 @@ impl<C> Click<C> for ViewPane {
 
 impl<C> Input<C> for ViewPane {
     /// See [`Click`] of this type.
-    fn on_input(&mut self, _ctx: &mut C, _event: &crate::input::InputEvent) {}
+    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {}
+}
+
+/// Submits one batch of planar geometry in the current space as triangles.
+pub(crate) fn draw_triangles(host: &mut dyn RenderApi, vertices: &[Vertex]) {
+    if !vertices.is_empty() {
+        host.draw(Primitive::Triangles, vertices);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Tool, ViewKind, ViewState};
-    use ccineud_util::math::Vec2;
+    use super::{
+        content_bounds, depth_range, ground_under, project, screen_to_ndc, unproject_ground,
+        valid_pane, ViewCamera, ViewDocument, ViewKind, ViewState,
+    };
+    use crate::gfx::Mat4;
+    use crate::input::{InputEvent, InputState, Modifiers, PointerButton};
+    use crate::resources::Resources;
+    use ccineud_common::math::Vec3;
+    use ccineud_common::proto::DocumentIds;
+    use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::tile::TileRegistry;
+    use ccineud_common::registry::{
+        BehaviorPack, ContentHash, Registry, RegistryId, ResourcePack, SCHEMA_VERSION,
+    };
+    use ccineud_common::world::World;
+    use ccineud_util::math::{Rect, Vec2};
+
+    fn pane(width: f32, height: f32) -> Rect {
+        Rect::from_corners(Vec2::ZERO, Vec2::new(width, height))
+    }
+
+    fn empty_world() -> World {
+        World::new(BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def: Registry::default(),
+            line_def: Registry::default(),
+        })
+    }
+
+    fn document<'a>(world: &'a World, ids: &'a DocumentIds) -> ViewDocument<'a> {
+        ViewDocument {
+            world,
+            ids,
+            frame: None,
+            diagnostics: &[],
+        }
+    }
+
+    fn empty_resources() -> Resources {
+        Resources::new(ResourcePack {
+            l10n: Registry::default(),
+            element_meta: Registry::default(),
+            symbol: Registry::default(),
+            model: Registry::default(),
+        })
+    }
+
+    fn map_projection(camera: &ViewCamera, viewport: Rect) -> Mat4 {
+        camera.view_projection(viewport, &super::map::basis(), -1.0, 1.0)
+    }
 
     #[test]
-    fn a_new_view_state_is_a_map_with_the_select_tool() {
-        let view = ViewState::new();
+    fn the_camera_centre_projects_to_the_pane_centre() {
+        let camera = ViewCamera {
+            center: Vec2::new(10.0, 20.0),
+            zoom: 4.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let projection = map_projection(&camera, viewport);
+        let screen = project(&projection, viewport, Vec3::new(10.0, 20.0, 0.0))
+            .expect("the centre is visible");
+        assert!((screen.x - 400.0).abs() < 1e-4);
+        assert!((screen.y - 300.0).abs() < 1e-4);
+    }
 
-        assert_eq!(view.kind, ViewKind::Map);
-        assert_eq!(view.tool, Tool::Select);
-        assert!(view.selection.is_empty());
-        assert_eq!(view.hover, None);
+    #[test]
+    fn projecting_a_ground_point_and_unprojecting_it_round_trips() {
+        let camera = ViewCamera {
+            center: Vec2::new(10.0, 20.0),
+            zoom: 4.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let projection = map_projection(&camera, viewport);
+        let point = Vec3::new(13.0, 22.0, 0.0);
+        let screen = project(&projection, viewport, point).expect("visible");
+        let ground = unproject_ground(&projection, screen_to_ndc(viewport, screen))
+            .expect("the ray hits the ground");
+        assert!((ground.x - point.x).abs() < 1e-3);
+        assert!((ground.y - point.y).abs() < 1e-3);
+        assert_eq!(ground.z, 0.0);
+    }
+
+    #[test]
+    fn zooming_keeps_the_anchor_under_the_cursor() {
+        let viewport = pane(800.0, 600.0);
+        let mut camera = ViewCamera {
+            center: Vec2::new(10.0, 20.0),
+            zoom: 4.0,
+        };
+        let anchor_screen = Vec2::new(600.0, 200.0);
+        let anchor = ground_under(&map_projection(&camera, viewport), viewport, anchor_screen)
+            .expect("the cursor is over the ground");
+        let anchor = Vec2::new(anchor.x, anchor.y);
+        camera.zoom_at(anchor, 2.5);
+        let after = project(
+            &map_projection(&camera, viewport),
+            viewport,
+            Vec3::new(anchor.x, anchor.y, 0.0),
+        )
+        .expect("the anchor stays visible");
+        assert!((after.x - anchor_screen.x).abs() < 1e-3);
+        assert!((after.y - anchor_screen.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zooming_clamps_without_moving_the_anchor() {
+        let viewport = pane(800.0, 600.0);
+        let mut camera = ViewCamera {
+            center: Vec2::new(10.0, 20.0),
+            zoom: super::MAX_ZOOM * 0.999,
+        };
+        let anchor_screen = Vec2::new(650.0, 250.0);
+        let anchor = ground_under(&map_projection(&camera, viewport), viewport, anchor_screen)
+            .expect("the cursor is over the ground");
+        let anchor = Vec2::new(anchor.x, anchor.y);
+        camera.zoom_at(anchor, 1000.0);
+        assert_eq!(camera.zoom, super::MAX_ZOOM);
+        let after = project(
+            &map_projection(&camera, viewport),
+            viewport,
+            Vec3::new(anchor.x, anchor.y, 0.0),
+        )
+        .expect("the anchor stays visible");
+        assert!((after.x - anchor_screen.x).abs() < 1e-2);
+        assert!((after.y - anchor_screen.y).abs() < 1e-2);
+    }
+
+    #[test]
+    fn panning_keeps_the_dragged_ground_point_under_the_cursor() {
+        let viewport = pane(800.0, 600.0);
+        let mut camera = ViewCamera {
+            center: Vec2::new(10.0, 20.0),
+            zoom: 4.0,
+        };
+        let start = Vec2::new(400.0, 300.0);
+        let end = Vec2::new(401.0, 301.0);
+        let before = ground_under(&map_projection(&camera, viewport), viewport, start)
+            .expect("the start is over the ground");
+        let from = Vec2::new(before.x, before.y);
+
+        // The drag delta is the difference of the two world points under the
+        // cursor; a vertical drag on the map basis has a non-zero z component,
+        // which the ground-plane projection discards.
+        let projection = map_projection(&camera, viewport);
+        let p0 = ground_under(&projection, viewport, start).expect("ground");
+        let p1 = ground_under(&projection, viewport, end).expect("ground");
+        camera.pan(Vec2::new(p1.x - p0.x, p1.y - p0.y));
+
+        let after = project(
+            &map_projection(&camera, viewport),
+            viewport,
+            Vec3::new(from.x, from.y, 0.0),
+        )
+        .expect("the point stays visible");
+        assert!((after.x - end.x).abs() < 1e-3);
+        assert!((after.y - end.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fitting_places_the_bounds_inside_the_viewport() {
+        let viewport = pane(800.0, 600.0);
+        let bounds = Rect::from_corners(Vec2::new(-80.0, -40.0), Vec2::new(80.0, 40.0));
+        let mut camera = ViewCamera::new();
+        camera.fit(viewport, bounds);
+
+        let projection = map_projection(&camera, viewport);
+        for corner in [
+            bounds.min,
+            Vec2::new(bounds.min.x, bounds.max.y),
+            Vec2::new(bounds.max.x, bounds.min.y),
+            bounds.max,
+        ] {
+            let screen = project(&projection, viewport, Vec3::new(corner.x, corner.y, 0.0))
+                .expect("a corner is visible");
+            assert!(screen.x >= -1e-3 && screen.x <= 800.0 + 1e-3);
+            assert!(screen.y >= -1e-3 && screen.y <= 600.0 + 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_degenerate_fit_leaves_the_camera_alone() {
+        let mut camera = ViewCamera::new();
+        camera.fit(
+            Rect::EMPTY,
+            Rect::from_corners(Vec2::ZERO, Vec2::new(1.0, 1.0)),
+        );
+        assert_eq!(camera, ViewCamera::new());
+        camera.fit(pane(10.0, 10.0), Rect::from_corners(Vec2::ZERO, Vec2::ZERO));
+        assert_eq!(camera, ViewCamera::new());
+    }
+
+    #[test]
+    fn points_outside_the_pane_project_outside_the_clip_square() {
+        let camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let viewport = pane(100.0, 100.0);
+        let projection = map_projection(&camera, viewport);
+        let point = Vec3::new(1000.0, 0.0, 0.0);
+        let screen = project(&projection, viewport, point).expect("visible");
+        let ndc = screen_to_ndc(viewport, screen);
+        assert!(ndc.x > 1.0 || ndc.y.abs() > 1.0);
+    }
+
+    #[test]
+    fn the_inverse_projection_supports_a_perspective_matrix() {
+        // A synthetic perspective projection: clip.w depends on z.
+        let projection = Mat4::from_cols(
+            super::Vec4::new(1.0, 0.0, 0.0, 0.0),
+            super::Vec4::new(0.0, 1.0, 0.0, 0.0),
+            super::Vec4::new(0.0, 0.0, 2.0, -1.0),
+            super::Vec4::new(0.0, 0.0, -5.0, 10.0),
+        );
+        let ground = unproject_ground(&projection, Vec2::new(0.3, 0.4))
+            .expect("a perspective matrix still hits the ground");
+        assert!((ground.x - 3.0).abs() < 1e-4);
+        assert!((ground.y - 4.0).abs() < 1e-4);
+        assert_eq!(ground.z, 0.0);
+    }
+
+    #[test]
+    fn an_empty_scene_has_a_finite_depth_range() {
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let document = document(&world, &ids);
+        let basis = super::map::basis();
+        let (near, far) = depth_range(&document, &resources, &basis, Vec2::ZERO);
+        assert!(near.is_finite() && far.is_finite());
+        assert!(near < far);
+        for depth in [near, 0.0, far] {
+            let clip = 2.0 * (depth - near) / (far - near) - 1.0;
+            assert!((-1.0..=1.0).contains(&clip));
+        }
+    }
+
+    #[test]
+    fn the_map_and_schematic_bases_are_orthonormal() {
+        for basis in [super::map::basis(), super::schematic::basis()] {
+            let rows = [
+                super::basis_row(&basis, 0),
+                super::basis_row(&basis, 1),
+                super::basis_row(&basis, 2),
+            ];
+            for row in rows {
+                assert!((row.length() - 1.0).abs() < 1e-5);
+            }
+            assert!(rows[0].dot(rows[1]).abs() < 1e-5);
+            assert!(rows[0].dot(rows[2]).abs() < 1e-5);
+            assert!(rows[1].dot(rows[2]).abs() < 1e-5);
+        }
+        let schematic = super::schematic::basis();
+        assert_eq!(super::basis_row(&schematic, 0), Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(super::basis_row(&schematic, 1), Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(super::basis_row(&schematic, 2), Vec3::new(0.0, 0.0, -1.0));
+    }
+
+    #[test]
+    fn a_new_view_fits_each_camera_once() {
+        let mut view = ViewState::new();
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let viewport = pane(800.0, 600.0);
+        assert!(view.fit_once(viewport, document(&world, &ids)));
+        assert!(!view.fit_once(viewport, document(&world, &ids)));
+        view.kind = ViewKind::Schematic;
+        assert!(view.fit_once(viewport, document(&world, &ids)));
+    }
+
+    #[test]
+    fn placing_an_element_turns_a_click_into_a_placement_action() {
+        let mut view = ViewState::new();
+        view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let viewport = pane(800.0, 600.0);
+        let mut state = InputState::new();
+        let events = [InputEvent::PointerButton {
+            pos: Vec2::new(400.0, 300.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }];
+        for event in &events {
+            state.update(event);
+        }
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            super::ViewAction::PlaceElement {
+                proto,
+                transform,
+                schematic,
+            } => {
+                assert_eq!(*proto, RegistryId::new(0));
+                assert!((transform.pos.x - view.map_camera.center.x).abs() < 1e-3);
+                assert!((transform.pos.y - view.map_camera.center.y).abs() < 1e-3);
+                assert_eq!(transform.pos.z, 0.0);
+                assert_eq!(schematic.pos, Vec2::new(transform.pos.x, transform.pos.y));
+            }
+            other => panic!("expected a placement action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_read_only_view_does_not_edit_but_still_zooms() {
+        let mut view = ViewState::new();
+        view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let viewport = pane(800.0, 600.0);
+        let mut state = InputState::new();
+        let click = [InputEvent::PointerButton {
+            pos: Vec2::new(400.0, 300.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }];
+        for event in &click {
+            state.update(event);
+        }
+        assert!(view
+            .input(
+                viewport,
+                &click,
+                &state,
+                document(&world, &ids),
+                &resources,
+                false
+            )
+            .is_empty());
+
+        let wheel = [InputEvent::Wheel {
+            pos: Vec2::new(400.0, 300.0),
+            delta: Vec2::new(0.0, -40.0),
+            modifiers: Modifiers::NONE,
+        }];
+        for event in &wheel {
+            state.update(event);
+        }
+        let zoom = view.map_camera.zoom;
+        view.input(
+            viewport,
+            &wheel,
+            &state,
+            document(&world, &ids),
+            &resources,
+            false,
+        );
+        assert!(view.map_camera.zoom > zoom);
+    }
+
+    #[test]
+    fn a_middle_drag_pans_and_a_right_click_exits_the_tool() {
+        let mut view = ViewState::new();
+        view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let viewport = pane(800.0, 600.0);
+        let mut state = InputState::new();
+        let events = [
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            InputEvent::PointerButton {
+                pos: Vec2::new(420.0, 300.0),
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let center = view.map_camera.center;
+        view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert!(view.map_camera.center != center);
         assert!(view.draft.is_none());
-        assert_eq!(view.map_camera.center, Vec2::ZERO);
-        assert_eq!(view.map_camera.zoom, 1.0);
+
+        let right = [InputEvent::PointerButton {
+            pos: Vec2::new(400.0, 300.0),
+            button: PointerButton::Secondary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }];
+        for event in &right {
+            state.update(event);
+        }
+        view.input(
+            viewport,
+            &right,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert_eq!(view.tool, super::Tool::Select);
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn content_bounds_covers_a_document_without_objects() {
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let document = document(&world, &ids);
+        assert!(content_bounds(ViewKind::Map, &document).is_none());
+        assert!(content_bounds(ViewKind::Schematic, &document).is_none());
+    }
+
+    #[test]
+    fn a_degenerate_pane_is_never_used() {
+        assert!(!valid_pane(Rect::EMPTY));
+        assert!(!valid_pane(Rect {
+            min: Vec2::ZERO,
+            max: Vec2::new(-1.0, 10.0),
+        }));
+        assert!(valid_pane(pane(10.0, 10.0)));
+        assert!(ground_under(&Mat4::IDENTITY, Rect::EMPTY, Vec2::ZERO).is_none());
+
+        let mut view = ViewState::new();
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        assert!(!view.fit_once(Rect::EMPTY, document(&world, &ids)));
     }
 }

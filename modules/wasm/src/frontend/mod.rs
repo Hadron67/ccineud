@@ -14,8 +14,8 @@ use std::sync::{Mutex, OnceLock};
 use ccineud_client::gfx::Viewport;
 use ccineud_client::host::{ClientEvent, ClientHost, CursorIcon};
 use ccineud_client::input::InputEvent;
+use ccineud_client::resources::builtin_pack;
 use ccineud_client::Client;
-use ccineud_common::registry::{Registry, ResourcePack};
 use ccineud_util::math::Vec2;
 
 mod abi;
@@ -63,14 +63,8 @@ pub fn init(width: f32, height: f32, scale: f32) -> u32 {
         Err(()) => return abi::RENDERER_FAILED,
     };
     renderer.set_cursor(CursorIcon::Default);
-    let resources = ResourcePack {
-        l10n: Registry::default(),
-        element_meta: Registry::default(),
-        symbol: Registry::default(),
-        model: Registry::default(),
-    };
     let front = Front {
-        client: Client::new(resources),
+        client: Client::new(builtin_pack()),
         renderer,
         pending_events: vec![ClientEvent::Resized(Viewport {
             width,
@@ -169,6 +163,28 @@ pub fn pointer_leave() -> u32 {
         front
             .pending_events
             .push(ClientEvent::Input(InputEvent::PointerLeft));
+        abi::OK
+    })
+    .unwrap_or(abi::NOT_INITIALIZED)
+}
+
+/// Queues one wheel event in logical window coordinates.
+///
+/// `delta_x`/`delta_y` are the DOM wheel deltas; the client turns them into a
+/// zoom around the pointer. `modifiers` uses the same bits as the pointer
+/// entry.
+pub fn wheel(x: f32, y: f32, delta_x: f32, delta_y: f32, modifiers: u32) -> u32 {
+    with_front(|front| {
+        if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() {
+            return abi::INVALID;
+        }
+        front
+            .pending_events
+            .push(ClientEvent::Input(InputEvent::Wheel {
+                pos: Vec2::new(x, y),
+                delta: Vec2::new(delta_x, delta_y),
+                modifiers: abi::modifiers(modifiers),
+            }));
         abi::OK
     })
     .unwrap_or(abi::NOT_INITIALIZED)

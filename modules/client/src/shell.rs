@@ -17,34 +17,55 @@
 //! context from its data, so several tab hosts may render in the same frame
 //! without sharing a page table.
 //!
+//! Input is routed twice per frame: first through the widget tree (the modal
+//! when it is open, otherwise the tab host), then through the active document's
+//! [`ViewState`] when the pointer is inside the view pane. The view only produces
+//! [`crate::view::ViewAction`] values; this module translates their local handles
+//! into wire identities and queues the corresponding workspace requests.
+//!
 //! The tree computes its own rectangles: only the window rectangle comes from
 //! the viewport, everything else is laid out by the measure and layout passes.
 
 use ccineud_common::proto::c2s::WorkspaceCommand;
-use ccineud_common::proto::s2c::{DiagnosticWire, DocumentDelta, Frame, ServerToClient};
+use ccineud_common::proto::element::WorldUpdateRequest;
+use ccineud_common::proto::s2c::{
+    CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient,
+};
 use ccineud_common::proto::{ContentPackInfo, DocumentIds, PresetInfo, RequestId};
 use ccineud_common::registry::element::ElementDef;
+use ccineud_common::registry::line::LineDef;
 use ccineud_common::registry::RegistryId;
-use ccineud_common::world::{DocId, World};
+use ccineud_common::world::{DocId, Element, Line, World};
 use ccineud_ui::tab::{Tab, TabHost};
 use ccineud_ui::{
     Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
-    Measure, MeasureCtx, Panel, Render, Select, TextInput, Theme,
+    Measure, MeasureCtx, Panel, Render, TextInput, Theme,
 };
 use ccineud_ui_macros::Widget;
+use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 use ccineud_util::str::Str;
 
 use crate::gfx::{HostPainter, Viewport};
-use crate::host::{ClientEvent, ClientHost};
+use crate::host::{ClientEvent, ClientHost, CursorIcon};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
 use crate::session::{Request, Session};
-use crate::view::{Tool, ViewDocument, ViewKind, ViewPane, ViewRenderer, ViewState};
+use crate::view::{
+    self, Tool, ViewAction, ViewDocument, ViewKind, ViewPane, ViewRenderer, ViewState,
+};
 use crate::workspace::{self, ApplyError};
 
 /// Title of the permanent welcome tab.
 const WELCOME_TITLE: &str = "欢迎";
+/// Preferred size of the centred welcome card.
+const WELCOME_CARD_SIZE: Vec2<f32> = Vec2::new(360.0, 200.0);
+/// Preferred size of the new-document dialog.
+const NEW_DOCUMENT_SIZE: Vec2<f32> = Vec2::new(420.0, 320.0);
+/// Preferred size of the message dialog.
+const MESSAGE_SIZE: Vec2<f32> = Vec2::new(420.0, 180.0);
+/// Number of latest diagnostics shown in the log panel.
+const LOG_ROWS: usize = 3;
 
 /// The client shell.
 pub struct Shell {
@@ -62,14 +83,22 @@ pub struct Shell {
 /// and after the event pass and sends them through the session. Document state
 /// is not here: each document has its own [`GameScreen`].
 struct ShellState {
-    /// Requests queued by handlers or by `on_server_message`.
-    commands: Vec<Request>,
+    /// Requests queued by handlers or by `on_server_message`, with the kind of
+    /// reply they expect.
+    commands: Vec<(PendingKind, Request)>,
     /// Requests already sent, by id.
     pending: Vec<(RequestId, PendingKind)>,
     /// Content packs announced by main.
     catalog: Vec<ContentPackInfo>,
     /// Map presets of the currently selected pack.
     presets: Vec<PresetInfo>,
+    /// Stable name of the pack selected in the new-document form.
+    selected_pack: Option<Box<str>>,
+    /// Default preset key of the selected pack, applied once the preset list
+    /// arrives.
+    default_preset: Option<Box<str>>,
+    /// Index of the preset selected in the new-document form.
+    selected_preset: Option<usize>,
     /// Dialog a handler asked for; the next frame applies it to `AppUi::modal`.
     ///
     /// Handlers only borrow the owner of their own widget node and this state,
@@ -87,8 +116,16 @@ enum PendingKind {
     /// The request creates a document.
     NewDocument,
     /// The request opens a file.
+    ///
+    /// The open form is out of scope for this round, so the variant is kept
+    /// for the request vocabulary but never queued.
+    #[allow(dead_code)]
     Open,
     /// The request saves a document.
+    ///
+    /// Saving is out of scope for this round, so the variant is kept for the
+    /// request vocabulary but never queued.
+    #[allow(dead_code)]
     Save,
     /// The request lists presets.
     ListPresets,
@@ -100,16 +137,25 @@ enum PendingKind {
 
 /// A shell-owned dialog a handler asks for.
 ///
-/// `Close` closes the current dialog; the other variants replace it. The shell
-/// applies the request at the start of the next frame.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// `Close` closes the current dialog; `Message` replaces it with a read-only
+/// notice; the other variants replace it with a form. The shell applies the
+/// request at the start of the next frame.
+#[derive(Clone, Debug, PartialEq)]
 enum DialogRequest {
     /// New-document form.
     NewDocument,
     /// Open-file form.
+    ///
+    /// The form is part of the shell vocabulary but is not opened this round.
+    #[allow(dead_code)]
     Open,
     /// Save-as form of the active document.
+    ///
+    /// The form is part of the shell vocabulary but is not opened this round.
+    #[allow(dead_code)]
     SaveAs,
+    /// Read-only message dialog.
+    Message(String),
     /// Close the current dialog.
     Close,
 }
@@ -142,6 +188,9 @@ impl Shell {
                 pending: Vec::new(),
                 catalog: Vec::new(),
                 presets: Vec::new(),
+                selected_pack: None,
+                default_preset: None,
+                selected_preset: None,
                 dialog: None,
                 now_millis: 0,
                 read_only: true,
@@ -163,17 +212,18 @@ impl Shell {
         self.state.read_only = true;
         self.state.commands.clear();
         self.state.pending.clear();
+        self.state.dialog = None;
     }
 
     /// Enters the read-only state and drops queued requests.
     ///
     /// This is the entry for session and replica failures, which reach the
-    /// client as errors rather than as a server message. The message dialog is
-    /// deferred to the server/form round, so `message` is not displayed yet.
+    /// client as errors rather than as a server message.
     pub fn on_failure(&mut self, _message: &str) {
         self.state.read_only = true;
         self.state.commands.clear();
         self.state.pending.clear();
+        self.state.dialog = None;
     }
 
     /// Handles one server message.
@@ -185,10 +235,57 @@ impl Shell {
         match message {
             ServerToClient::ContentCatalog { packs } => {
                 self.state.catalog = packs;
+                if let Some(selected) = &self.state.selected_pack {
+                    if !self
+                        .state
+                        .catalog
+                        .iter()
+                        .any(|pack| pack.name.as_ref() == selected.as_ref())
+                    {
+                        self.state.selected_pack = None;
+                        self.state.default_preset = None;
+                        self.state.selected_preset = None;
+                        self.state.presets.clear();
+                    }
+                }
                 Ok(())
             }
-            ServerToClient::PresetList { presets, .. } => {
+            ServerToClient::PresetList {
+                request,
+                pack,
+                presets,
+                error,
+            } => {
+                self.take_pending(request);
+                // A reply for a pack the form no longer selects is stale.
+                if self.state.selected_pack.as_deref() != Some(pack.as_ref()) {
+                    return Ok(());
+                }
+                if let Some(error) = error {
+                    self.state.dialog = Some(DialogRequest::Message(error.to_string()));
+                    return Ok(());
+                }
                 self.state.presets = presets;
+                // Select the pack's declared default preset; a pack without one
+                // leaves the choice to the user, so the confirm button stays
+                // disabled until a preset is clicked.
+                self.state.selected_preset = self.state.default_preset.as_ref().and_then(|key| {
+                    self.state
+                        .presets
+                        .iter()
+                        .position(|preset| preset.key.as_ref() == key.as_ref())
+                });
+                Ok(())
+            }
+            ServerToClient::CommandResult { request, result } => {
+                self.take_pending(request);
+                match result {
+                    CommandResult::Applied { .. } => {}
+                    CommandResult::PartiallyApplied { message, .. }
+                    | CommandResult::Rejected { message, .. } => {
+                        self.state.dialog = Some(DialogRequest::Message(message.to_string()));
+                    }
+                }
                 Ok(())
             }
             ServerToClient::Fatal { message, .. } => {
@@ -240,6 +337,26 @@ impl Shell {
                 screen.data.diagnostics = list;
                 Ok(())
             }
+            ServerToClient::Saved {
+                request,
+                doc,
+                outcome,
+            } => {
+                self.take_pending(request);
+                if !outcome.ok {
+                    let message = outcome.message.as_deref().unwrap_or("保存失败").to_owned();
+                    self.state.dialog = Some(DialogRequest::Message(message));
+                }
+                let _ = doc;
+                Ok(())
+            }
+            ServerToClient::OpenFailed {
+                request, message, ..
+            } => {
+                self.take_pending(request);
+                self.state.dialog = Some(DialogRequest::Message(message.to_string()));
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -251,8 +368,8 @@ impl Shell {
     /// animation state of its own.
     ///
     /// Queued requests are sent in two drains: the ones queued by
-    /// [`Shell::on_server_message`] go out before the event pass, the ones
-    /// queued by this frame's handlers after it.
+    /// [`Shell::on_server_message`] and by the dialog application go out before
+    /// the event pass, the ones queued by this frame's handlers after it.
     pub fn frame<H: ClientHost>(
         &mut self,
         host: &mut H,
@@ -269,13 +386,12 @@ impl Shell {
             }
         }
         if let Some(request) = self.state.dialog.take() {
-            if request == DialogRequest::Close {
-                self.app.modal = DialogState::None;
-            }
+            self.apply_dialog(request);
         }
 
         self.app.tabs.begin_frame();
         self.sync_pages(resources);
+        self.sync_dialog(resources);
 
         let window = Rect {
             min: Vec2::ZERO,
@@ -300,6 +416,7 @@ impl Shell {
             };
             self.app.layout(window, &mut cx);
         }
+        self.fit_active_view();
 
         self.send_commands(session);
         let modal_active = !matches!(&self.app.modal, DialogState::None);
@@ -312,8 +429,11 @@ impl Shell {
                 }
             }
         }
+        self.route_view(events, resources, modal_active);
         self.drain_close_request(session);
         self.send_commands(session);
+
+        self.update_cursor(host, modal_active);
 
         if viewport.width > 0.0 && viewport.height > 0.0 {
             host.clear(Rgba::rgb(18, 20, 24));
@@ -322,17 +442,81 @@ impl Shell {
         }
     }
 
+    /// Applies one queued dialog request to the modal slot.
+    fn apply_dialog(&mut self, request: DialogRequest) {
+        match request {
+            DialogRequest::NewDocument => self.open_new_document(),
+            DialogRequest::Open | DialogRequest::SaveAs => {
+                // This round does not open these forms; the buttons stay
+                // disabled, so the requests are unreachable.
+            }
+            DialogRequest::Message(text) => {
+                self.app.modal = DialogState::Message(Center {
+                    size: MESSAGE_SIZE,
+                    child: Dialog {
+                        title: "提示".to_owned(),
+                        child: MessageDialog::new(text),
+                        rect: Rect::EMPTY,
+                    },
+                });
+            }
+            DialogRequest::Close => self.app.modal = DialogState::None,
+        }
+    }
+
+    /// Opens the new-document form and asks main for the first pack's presets.
+    fn open_new_document(&mut self) {
+        if self.state.read_only || self.state.catalog.is_empty() {
+            return;
+        }
+        let Some(first) = self.state.catalog.first() else {
+            return;
+        };
+        self.state.selected_pack = Some(first.name.clone());
+        self.state.default_preset = first.default_preset.clone();
+        self.state.selected_preset = None;
+        self.state.presets.clear();
+        self.app.modal = DialogState::New(Center {
+            size: NEW_DOCUMENT_SIZE,
+            child: Dialog {
+                title: "新建文档".to_owned(),
+                child: NewDocumentForm::new(),
+                rect: Rect::EMPTY,
+            },
+        });
+        self.state.commands.push((
+            PendingKind::ListPresets,
+            Request::ListPresets {
+                pack: first.name.clone(),
+            },
+        ));
+    }
+
     /// Sends every request the handlers queued since the last drain.
     ///
     /// The requests are moved out before they are issued so that a failure can
     /// call [`Shell::on_failure`] without keeping a borrow of the queue.
     fn send_commands(&mut self, session: &mut Session) {
-        let commands: Vec<Request> = self.state.commands.drain(..).collect();
-        for request in commands {
-            if session.issue(request).is_err() {
-                self.on_failure("not connected");
+        let commands = core::mem::take(&mut self.state.commands);
+        for (kind, request) in commands {
+            match session.issue(request) {
+                Ok(id) => self.state.pending.push((id, kind)),
+                Err(_) => {
+                    self.on_failure("not connected");
+                    break;
+                }
             }
         }
+    }
+
+    /// Removes the pending entry of a replied request.
+    fn take_pending(&mut self, request: RequestId) -> Option<PendingKind> {
+        let index = self
+            .state
+            .pending
+            .iter()
+            .position(|(id, _)| *id == request)?;
+        Some(self.state.pending.remove(index).1)
     }
 
     /// Asks main to close the document of the clicked tab.
@@ -340,7 +524,7 @@ impl Shell {
     /// The close control only records a request; the tab goes away when the
     /// authoritative `CloseDocument` removes it. In the read-only state the
     /// request is ignored.
-    fn drain_close_request(&mut self, session: &mut Session) {
+    fn drain_close_request(&mut self, _session: &mut Session) {
         let Some(index) = self.app.tabs.take_close_request() else {
             return;
         };
@@ -350,11 +534,10 @@ impl Shell {
         let Some(doc) = self.app.tabs.tab(index).and_then(|tab| tab.content.doc()) else {
             return;
         };
-        let request = Request::Command(WorkspaceCommand::CloseDocument { doc });
-        match session.issue(request) {
-            Ok(id) => self.state.pending.push((id, PendingKind::Close)),
-            Err(_) => self.on_failure("not connected"),
-        }
+        self.state.commands.push((
+            PendingKind::Close,
+            Request::Command(WorkspaceCommand::CloseDocument { doc }),
+        ));
     }
 
     /// Pushes the state of every game page and its tab into the controls.
@@ -363,16 +546,247 @@ impl Shell {
     /// never moved or re-created here.
     fn sync_pages(&mut self, resources: &Resources) {
         let read_only = self.state.read_only;
+        let has_catalog = !self.state.catalog.is_empty();
         for tab in self.app.tabs.tabs_mut() {
-            if let GamePage::Game(screen) = &mut tab.content {
-                screen.sync(resources, read_only);
-                tab.closeable = !read_only;
+            match &mut tab.content {
+                GamePage::Welcome(page) => {
+                    page.child.child.new_document.enabled = !read_only && has_catalog;
+                    page.child.child.open_document.enabled = false;
+                }
+                GamePage::Game(screen) => {
+                    screen.sync(resources, read_only);
+                    tab.closeable = !read_only;
+                }
             }
             let title = tab.content.tab_title();
             if tab.title != title {
                 tab.title = title;
             }
         }
+    }
+
+    /// Pushes the session state of the open dialog into its controls.
+    ///
+    /// Button captions, the selected marker and the enabled states are updated
+    /// in place; the form is only rebuilt when the underlying lists change
+    /// length, so a click never loses its visual state.
+    fn sync_dialog(&mut self, resources: &Resources) {
+        let read_only = self.state.read_only;
+        let preset_count = self.state.presets.len();
+        let selected_pack = self.state.selected_pack.clone();
+        let selected_preset = self.state.selected_preset;
+        let pack_captions: Vec<String> = self
+            .state
+            .catalog
+            .iter()
+            .map(|pack| {
+                let selected = selected_pack.as_deref() == Some(pack.name.as_ref());
+                if selected {
+                    format!("● {}", pack.name)
+                } else {
+                    pack.name.to_string()
+                }
+            })
+            .collect();
+        let preset_captions: Vec<String> = self
+            .state
+            .presets
+            .iter()
+            .enumerate()
+            .map(|(index, preset)| {
+                let name = resources
+                    .text(&preset.name)
+                    .map(|text| text.to_owned())
+                    .unwrap_or_else(|| preset.key.to_string());
+                if selected_preset == Some(index) {
+                    format!("● {name}")
+                } else {
+                    name
+                }
+            })
+            .collect();
+
+        let DialogState::New(center) = &mut self.app.modal else {
+            return;
+        };
+        let form = &mut center.child.child;
+        sync_buttons(&mut form.packs, &pack_captions, !read_only);
+        sync_buttons(&mut form.presets, &preset_captions, !read_only);
+        form.confirm.enabled =
+            !read_only && selected_pack.is_some() && selected_preset.is_some() && preset_count > 0;
+        form.cancel.enabled = !read_only;
+    }
+
+    /// Fits the active view once its pane has an area.
+    fn fit_active_view(&mut self) {
+        let Some(doc) = self.app.tabs.active().and_then(|tab| tab.content.doc()) else {
+            return;
+        };
+        let Some(screen) = self.game_mut(doc) else {
+            return;
+        };
+        let pane = screen.middle.view.rect;
+        if !view::valid_pane(pane) {
+            return;
+        }
+        let data = &mut screen.data;
+        let frame = data.frame.as_ref();
+        let document = ViewDocument {
+            world: &data.world,
+            ids: &data.ids,
+            frame,
+            diagnostics: &data.diagnostics,
+        };
+        data.view.fit_once(pane, document);
+    }
+
+    /// Routes the input events that fall inside the active view pane.
+    ///
+    /// Releases and pointer-leave events are always forwarded so a drag that
+    /// ends outside the pane still finishes. A modal dialog or a read-only
+    /// client still allows camera navigation but no edit.
+    fn route_view(&mut self, events: &[ClientEvent], resources: &Resources, modal_active: bool) {
+        let Some(doc) = self.app.tabs.active().and_then(|tab| tab.content.doc()) else {
+            return;
+        };
+        let Some(pane) = self.game(doc).map(|screen| screen.middle.view.rect) else {
+            return;
+        };
+        if !view::valid_pane(pane) {
+            return;
+        }
+        let mut inputs: Vec<InputEvent> = Vec::new();
+        for event in events {
+            let ClientEvent::Input(input) = event else {
+                continue;
+            };
+            let forward = match input {
+                InputEvent::PointerMoved { pos } => pane.contains(*pos),
+                // A release always reaches the view so a drag that ends outside
+                // the pane still finishes.
+                InputEvent::PointerButton { pos, pressed, .. } => !pressed || pane.contains(*pos),
+                InputEvent::Wheel { pos, .. } => pane.contains(*pos),
+                InputEvent::PointerLeft => true,
+                InputEvent::Key { .. } | InputEvent::Text { .. } => false,
+            };
+            if forward {
+                inputs.push(input.clone());
+            }
+        }
+        if inputs.is_empty() {
+            return;
+        }
+        let editable = !self.state.read_only && !modal_active;
+        let input_state = self.input.clone();
+        let actions = {
+            let Some(screen) = self.game_mut(doc) else {
+                return;
+            };
+            let data = &mut screen.data;
+            let frame = data.frame.as_ref();
+            let document = ViewDocument {
+                world: &data.world,
+                ids: &data.ids,
+                frame,
+                diagnostics: &data.diagnostics,
+            };
+            data.view
+                .input(pane, &inputs, &input_state, document, resources, editable)
+        };
+        for action in actions {
+            self.convert_action(doc, action);
+        }
+    }
+
+    /// Translates one view action into a queued workspace request.
+    ///
+    /// Local element handles are replaced by the wire identities of the
+    /// document; an action whose identity no longer resolves is dropped.
+    fn convert_action(&mut self, doc: DocId, action: ViewAction) {
+        if self.state.read_only {
+            return;
+        }
+        match action {
+            ViewAction::PlaceElement {
+                proto,
+                transform,
+                schematic,
+            } => {
+                let request = WorldUpdateRequest::NewElement {
+                    proto,
+                    transform,
+                    schematic,
+                    name: None,
+                    params: Vec::new(),
+                };
+                self.queue_document_request(doc, request);
+            }
+            ViewAction::PlaceWire {
+                wire,
+                from,
+                to,
+                schematic,
+            } => {
+                let Some(screen) = self.game(doc) else {
+                    return;
+                };
+                let from_element = screen.data.ids.identity_element(from.element);
+                let to_element = screen.data.ids.identity_element(to.element);
+                let (Some(from_element), Some(to_element)) = (from_element, to_element) else {
+                    return;
+                };
+                let request = WorldUpdateRequest::NewLine {
+                    proto: wire,
+                    from_element,
+                    from_port: u32::from(from.port.index()),
+                    to_element,
+                    to_port: u32::from(to.port.index()),
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: None,
+                    schematic,
+                    group: None,
+                };
+                self.queue_document_request(doc, request);
+            }
+        }
+    }
+
+    /// Queues one document edit request.
+    fn queue_document_request(&mut self, doc: DocId, request: WorldUpdateRequest) {
+        self.state.commands.push((
+            PendingKind::Edit,
+            Request::Command(WorkspaceCommand::DocumentRequest {
+                doc,
+                request: vec![request],
+            }),
+        ));
+    }
+
+    /// Requests the cursor shape implied by the current mode and pointer.
+    fn update_cursor<H: ClientHost>(&mut self, host: &mut H, modal_active: bool) {
+        if modal_active {
+            host.set_cursor(CursorIcon::Default);
+            return;
+        }
+        let Some(doc) = self.app.tabs.active().and_then(|tab| tab.content.doc()) else {
+            host.set_cursor(CursorIcon::Default);
+            return;
+        };
+        let Some(screen) = self.game(doc) else {
+            host.set_cursor(CursorIcon::Default);
+            return;
+        };
+        if !screen.middle.view.rect.contains(self.input.pointer) {
+            host.set_cursor(CursorIcon::Default);
+            return;
+        }
+        let cursor = match (&screen.data.view.draft, screen.data.view.tool) {
+            (Some(crate::view::Draft::Pan { .. }), _) => CursorIcon::Grabbing,
+            (_, Tool::PlaceElement(_)) | (_, Tool::PlaceWire { .. }) => CursorIcon::Crosshair,
+            _ => CursorIcon::Grab,
+        };
+        host.set_cursor(cursor);
     }
 
     /// The game page of `doc`, if the document is open.
@@ -432,6 +846,20 @@ impl Shell {
     }
 }
 
+/// Sets the children of a button column to `captions`, rebuilding the column
+/// only when the count changed.
+fn sync_buttons(buttons: &mut Columns<Button>, captions: &[String], enabled: bool) {
+    if buttons.children.len() != captions.len() {
+        buttons.children = captions.iter().map(|caption| button(caption)).collect();
+    }
+    for (entry, caption) in buttons.children.iter_mut().zip(captions.iter()) {
+        if &entry.label != caption {
+            entry.label = caption.clone();
+        }
+        entry.enabled = enabled;
+    }
+}
+
 /// A button with the standard padding, initially enabled.
 fn button(label: &str) -> Button {
     Button {
@@ -451,21 +879,47 @@ fn label(text: &str) -> Label {
     }
 }
 
-/// Caption of one palette button: the localized element name, or its stable key
-/// when the resource pack has no metadata for it.
-fn palette_label(resources: &Resources, key: Option<&str>) -> String {
-    let Some(key) = key else {
+/// Display name of an element: its own name, then the resource metadata, then
+/// the stable key.
+fn element_label(resources: &Resources, world: &World, element: Id<Element>) -> String {
+    let pack = world.behavior_pack();
+    let Some(instance) = world.data.elements.get(element.index()) else {
         return String::new();
     };
-    resources
-        .element_meta(key)
-        .and_then(|meta| resources.text(&meta.name))
-        .unwrap_or(key)
-        .to_owned()
+    if !instance.display_name.is_empty() {
+        return instance.display_name.to_string();
+    }
+    let key = pack.element_def.key_of(instance.proto);
+    key.and_then(|key| {
+        resources
+            .element_meta(key)
+            .and_then(|meta| resources.text(&meta.name))
+            .map(|text| text.to_owned())
+            .or_else(|| Some(key.to_owned()))
+    })
+    .unwrap_or_default()
 }
 
-/// Preferred size of the centred welcome card.
-const WELCOME_CARD_SIZE: Vec2<f32> = Vec2::new(360.0, 200.0);
+/// Display name of a line: its own name, then the definition name, then the
+/// stable key.
+fn line_label(resources: &Resources, world: &World, line: Id<Line>) -> String {
+    let pack = world.behavior_pack();
+    let Some(instance) = world.data.lines.get(line.index()) else {
+        return String::new();
+    };
+    if !instance.display_name.is_empty() {
+        return instance.display_name.to_string();
+    }
+    let key = pack.line_def.key_of(instance.proto);
+    key.and_then(|key| {
+        pack.line_def
+            .get(instance.proto)
+            .and_then(|definition| resources.text(&definition.name))
+            .map(|text| text.to_owned())
+            .or_else(|| Some(key.to_owned()))
+    })
+    .unwrap_or_default()
+}
 
 /// The welcome tab content: a card of the preferred size centred in the tab.
 fn welcome_page(theme: &Theme) -> Center<Panel<WelcomePage>> {
@@ -541,16 +995,16 @@ struct WelcomePage {
 
 impl WelcomePage {
     /// Queues the new-document dialog.
-    fn on_new_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        // The dialog and its request are deferred to the server/form round:
-        // without a connection the server catalog is empty and the form has
-        // nothing to offer or submit.
+    fn on_new_document(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+        if ctx.read_only || ctx.catalog.is_empty() {
+            return;
+        }
+        ctx.dialog = Some(DialogRequest::NewDocument);
     }
 
-    /// Queues the open-file dialog.
-    fn on_open_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        // The dialog and its request are deferred to the server/form round.
-    }
+    /// Queues the open-file dialog; opening a saved file is out of scope for
+    /// this round, so the button stays disabled.
+    fn on_open_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {}
 }
 
 /// Session state and the document data of the page being dispatched.
@@ -585,17 +1039,16 @@ struct GameScreenData {
     dirty: bool,
     view: ViewState,
     palette: Vec<RegistryId<ElementDef>>,
+    wires: Vec<RegistryId<LineDef>>,
 }
 
 impl GameScreenData {
     /// Data of a newly introduced document.
     fn new(doc: DocId, world: World, title: Str, path: Option<Str>, dirty: bool) -> GameScreenData {
-        let palette: Vec<RegistryId<ElementDef>> = world
-            .behavior_pack()
-            .element_def
-            .iter()
-            .map(|(id, _)| id)
-            .collect();
+        let pack = world.behavior_pack();
+        let palette: Vec<RegistryId<ElementDef>> =
+            pack.element_def.iter().map(|(id, _)| id).collect();
+        let wires: Vec<RegistryId<LineDef>> = pack.line_def.iter().map(|(id, _)| id).collect();
         GameScreenData {
             doc,
             world,
@@ -607,6 +1060,7 @@ impl GameScreenData {
             dirty,
             view: ViewState::new(),
             palette,
+            wires,
         }
     }
 
@@ -677,7 +1131,7 @@ struct GameScreen {
 impl GameScreen {
     /// A page for newly introduced document data.
     fn new(data: GameScreenData) -> GameScreen {
-        let middle = GameMiddle::new(&data.palette);
+        let middle = GameMiddle::new(&data.palette, &data.wires);
         GameScreen {
             data,
             toolbar: Toolbar::default(),
@@ -689,38 +1143,122 @@ impl GameScreen {
 
     /// Pushes the document state into the controls of this page.
     ///
-    /// The palette buttons follow the definitions of the document's behavior
-    /// pack; the toolbar and the build panel are disabled while the client is
-    /// read-only, and the status bar shows the file path.
+    /// The palette and wire buttons follow the definitions of the document's
+    /// behavior pack; the toolbar, the build panel and the wire list are
+    /// disabled while the client is read-only. The log shows the latest
+    /// diagnostics and the status bar shows the path and the current hint.
     fn sync(&mut self, resources: &Resources, read_only: bool) {
-        let pack = self.data.world.behavior_pack();
-        let captions: Vec<String> = self
+        let world = &self.data.world;
+        let pack = world.behavior_pack();
+        let palette_captions: Vec<String> = self
             .data
             .palette
             .iter()
-            .map(|id| palette_label(resources, pack.element_def.key_of(*id)))
+            .map(|id| {
+                let key = pack.element_def.key_of(*id);
+                key.and_then(|key| {
+                    resources
+                        .element_meta(key)
+                        .and_then(|meta| resources.text(&meta.name))
+                        .map(|text| text.to_owned())
+                        .or_else(|| Some(key.to_owned()))
+                })
+                .unwrap_or_default()
+            })
             .collect();
-        for (entry, caption) in self.middle.left.palette.children.iter_mut().zip(captions) {
-            entry.label = caption;
-            entry.enabled = !read_only;
-        }
-        self.toolbar.save.enabled = !read_only;
-        self.toolbar.save_as.enabled = !read_only;
-        self.toolbar.view.enabled = !read_only;
-        self.middle.left.select.enabled = !read_only;
-        self.middle.left.place.enabled = !read_only;
-        self.status.path.text = self
+        let tool = self.data.view.tool;
+        let wire_captions: Vec<String> = self
+            .data
+            .wires
+            .iter()
+            .map(|id| {
+                let key = pack.line_def.key_of(*id);
+                let name = pack
+                    .line_def
+                    .get(*id)
+                    .and_then(|definition| resources.text(&definition.name))
+                    .map(|text| text.to_owned())
+                    .or_else(|| key.map(|key| key.to_owned()))
+                    .unwrap_or_default();
+                match tool {
+                    Tool::PlaceWire { wire } if wire == *id => format!("● {name}"),
+                    _ => name,
+                }
+            })
+            .collect();
+        let selection = self.data.view.selection.first().copied();
+        let selected_label = match selection {
+            Some(crate::view::Selection::Element(element)) => {
+                element_label(resources, world, element)
+            }
+            Some(crate::view::Selection::Line(line)) => line_label(resources, world, line),
+            None => String::new(),
+        };
+        let diagnostics: Vec<Label> = self
+            .data
+            .diagnostics
+            .iter()
+            .rev()
+            .take(LOG_ROWS)
+            .rev()
+            .map(|row| label(&row.message))
+            .collect();
+        let path = self
             .data
             .path
             .as_ref()
             .map(|path| path.as_str().to_owned())
             .unwrap_or_default();
-        self.bottom.rows.children = self
-            .data
-            .diagnostics
-            .iter()
-            .map(|row| label(&row.message))
-            .collect();
+        let hint = match tool {
+            Tool::PlaceWire { .. } => match &self.data.view.draft {
+                Some(crate::view::Draft::Wire { .. }) => {
+                    "接线：点击第二个端子；单线图空白处添加折点；右键退出"
+                }
+                _ => "接线：点击第一个端子",
+            },
+            Tool::PlaceElement(_) => "放置元件：点击视图中的地面",
+            Tool::Select
+                if matches!(self.data.view.hover, Some(crate::view::Hit::ElementPort(_))) =>
+            {
+                "请先选择导线（点击左侧导线列表）"
+            }
+            Tool::Select => "选择工具",
+        }
+        .to_owned();
+        for (entry, caption) in self
+            .middle
+            .left
+            .palette
+            .children
+            .iter_mut()
+            .zip(palette_captions)
+        {
+            if entry.label != caption {
+                entry.label = caption;
+            }
+            entry.enabled = !read_only;
+        }
+        for (entry, caption) in self
+            .middle
+            .left
+            .wires
+            .children
+            .iter_mut()
+            .zip(wire_captions)
+        {
+            if entry.label != caption {
+                entry.label = caption;
+            }
+            entry.enabled = !read_only;
+        }
+        self.toolbar.save.enabled = false;
+        self.toolbar.save_as.enabled = false;
+        self.toolbar.view.enabled = !read_only;
+        self.middle.left.select.enabled = !read_only;
+        self.middle.right.name.text = selected_label;
+        self.status.path.text = path;
+        self.status.hint.text = hint;
+        self.bottom.rows.children = diagnostics;
     }
 }
 
@@ -742,7 +1280,7 @@ impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
 
 /// Side panels around the central view.
 #[derive(Widget)]
-#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row)]
 struct GameMiddle {
     #[ui(widget)]
     left: BuildPanel,
@@ -754,11 +1292,11 @@ struct GameMiddle {
 }
 
 impl GameMiddle {
-    /// Builds the side panels around an empty pane, one palette button per
-    /// definition.
-    fn new(palette: &[RegistryId<ElementDef>]) -> GameMiddle {
+    /// Builds the side panels around an empty pane, one button per definition
+    /// and one button per wire type.
+    fn new(palette: &[RegistryId<ElementDef>], wires: &[RegistryId<LineDef>]) -> GameMiddle {
         GameMiddle {
-            left: BuildPanel::new(palette),
+            left: BuildPanel::new(palette, wires),
             view: ViewPane { rect: Rect::EMPTY },
             right: Inspector::default(),
         }
@@ -769,7 +1307,7 @@ impl Default for GameMiddle {
     /// The placeholder a mapped dispatch moves the field out with; it carries
     /// no document data, so the reset value is the empty pane.
     fn default() -> GameMiddle {
-        GameMiddle::new(&[])
+        GameMiddle::new(&[], &[])
     }
 }
 
@@ -800,24 +1338,11 @@ impl Default for Toolbar {
 }
 
 impl Toolbar {
-    /// Saves the document of this page.
-    fn on_save(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
-        if ctx.shell.read_only {
-            return;
-        }
-        ctx.shell.commands.push(Request::Save {
-            doc: ctx.data.doc,
-            path: None,
-        });
-    }
+    /// Saving is out of scope for this round; the button stays disabled.
+    fn on_save(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {}
 
-    /// Queues the save-as dialog of the document of this page.
-    fn on_save_as(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
-        if ctx.shell.read_only {
-            return;
-        }
-        ctx.shell.dialog = Some(DialogRequest::SaveAs);
-    }
+    /// The save-as dialog is out of scope for this round.
+    fn on_save_as(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {}
 
     /// Switches the document between the map and the single-line view.
     fn on_toggle_view(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
@@ -828,50 +1353,51 @@ impl Toolbar {
     }
 }
 
-/// Element palette and placement tools.
+/// Element palette and wire list.
 #[derive(Widget)]
-#[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column, gap = 6.0)]
 struct BuildPanel {
     #[ui(widget)]
     #[ui(on_click = Self::on_select)]
     select: Button,
-    #[ui(widget)]
-    #[ui(on_click = Self::on_place)]
-    place: Button,
-    /// One button per definition of the palette; `sync` keeps the captions in
-    /// step with the resource pack.
+    /// One button per element definition; `sync` keeps the captions in step
+    /// with the resource pack.
     #[ui(widget)]
     #[ui(on_click = Self::on_palette, path = [..])]
     palette: Columns<Button>,
+    /// One selectable wire type per line definition.
+    #[ui(widget)]
+    #[ui(on_click = Self::on_wire, path = [..])]
+    wires: Columns<Button>,
 }
 
 impl BuildPanel {
-    /// One palette button per definition, with the captions still unset.
-    fn new(palette: &[RegistryId<ElementDef>]) -> BuildPanel {
+    /// One button per definition, with the captions still unset.
+    fn new(palette: &[RegistryId<ElementDef>], wires: &[RegistryId<LineDef>]) -> BuildPanel {
         BuildPanel {
             select: button("选择"),
-            place: button("放置"),
             palette: Columns {
                 children: palette.iter().map(|_| button("")).collect(),
                 gap: 4.0,
                 align: Align::Stretch,
                 flex: 0.0,
             },
+            wires: Columns {
+                children: wires.iter().map(|_| button("")).collect(),
+                gap: 4.0,
+                align: Align::Stretch,
+                flex: 0.0,
+            },
         }
     }
-}
 
-impl BuildPanel {
-    /// Switches the view to the select tool.
+    /// Switches the view to the select tool and clears an unfinished wire.
     fn on_select(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
-        ctx.data.view.tool = Tool::Select;
-    }
-
-    /// Starts placing the first definition of the palette.
-    fn on_place(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
-        if let Some(proto) = ctx.data.palette.first().copied() {
-            ctx.data.view.tool = Tool::PlaceElement(proto);
+        if ctx.shell.read_only {
+            return;
         }
+        ctx.data.view.tool = Tool::Select;
+        ctx.data.view.draft = None;
     }
 
     /// Starts placing the definition at `index` of the palette.
@@ -881,9 +1407,25 @@ impl BuildPanel {
         index: usize,
         _event: &ClickEvent,
     ) {
+        if ctx.shell.read_only {
+            return;
+        }
         if let Some(proto) = ctx.data.palette.get(index).copied() {
             ctx.data.view.tool = Tool::PlaceElement(proto);
         }
+    }
+
+    /// Starts wiring with the wire type at `index` and clears any draft from a
+    /// previous wire.
+    fn on_wire(&mut self, ctx: &mut GameEventContext<'_, '_>, index: usize, _event: &ClickEvent) {
+        if ctx.shell.read_only {
+            return;
+        }
+        let Some(wire) = ctx.data.wires.get(index).copied() else {
+            return;
+        };
+        ctx.data.view.draft = None;
+        ctx.data.view.tool = Tool::PlaceWire { wire };
     }
 }
 
@@ -930,12 +1472,17 @@ impl Default for LogPanel {
 struct StatusBar {
     #[ui(widget)]
     path: Label,
+    #[ui(widget)]
+    hint: Label,
 }
 
 impl Default for StatusBar {
-    /// A status line without a path.
+    /// A status line without a path or hint.
     fn default() -> StatusBar {
-        StatusBar { path: label("") }
+        StatusBar {
+            path: label(""),
+            hint: label(""),
+        }
     }
 }
 
@@ -953,27 +1500,33 @@ enum DialogState {
     /// New-document form.
     New(Center<Dialog<NewDocumentForm>>),
     /// Open-file form.
+    ///
+    /// Only `apply_dialog` would create it, and that request is not applied
+    /// this round; the variant keeps the tree shape complete.
+    #[allow(dead_code)]
     Open(Center<Dialog<OpenForm>>),
     /// Save-as form.
+    ///
+    /// See the `Open` variant: not reachable this round.
+    #[allow(dead_code)]
     SaveAs(Center<Dialog<SaveAsForm>>),
-    /// Fatal error, rejection or open/save failure.
+    /// Read-only message.
     Message(Center<Dialog<MessageDialog>>),
 }
 
 /// New-document form.
 ///
-/// The pack list comes from `ShellState::catalog` and the presets from
-/// `ShellState::presets`.
+/// Two columns of buttons select the content pack and the map preset; the
+/// session state owns both selections so the form itself stays a plain widget.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellState, layout = column, gap = 8.0)]
 struct NewDocumentForm {
     #[ui(widget)]
-    name: TextInput,
+    #[ui(on_click = Self::on_pack, path = [..])]
+    packs: Columns<Button>,
     #[ui(widget)]
-    #[ui(on_click = Self::on_pack)]
-    pack: Select,
-    #[ui(widget)]
-    preset: Select,
+    #[ui(on_click = Self::on_preset, path = [..])]
+    presets: Columns<Button>,
     #[ui(widget)]
     #[ui(on_click = Self::on_confirm)]
     confirm: Button,
@@ -983,20 +1536,76 @@ struct NewDocumentForm {
 }
 
 impl NewDocumentForm {
-    /// Queues the preset list of the selected pack; asking again for an
-    /// unchanged pack is harmless.
-    fn on_pack(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+    /// An empty form; `sync_dialog` fills both columns from the session state.
+    fn new() -> NewDocumentForm {
+        NewDocumentForm {
+            packs: Columns {
+                children: Vec::new(),
+                gap: 4.0,
+                align: Align::Stretch,
+                flex: 0.0,
+            },
+            presets: Columns {
+                children: Vec::new(),
+                gap: 4.0,
+                align: Align::Stretch,
+                flex: 0.0,
+            },
+            confirm: button("确定"),
+            cancel: button("取消"),
+        }
     }
 
-    /// Queues the new document with the values of the form.
-    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+    /// Selects a pack and queues its preset list.
+    fn on_pack(&mut self, ctx: &mut ShellState, index: usize, _event: &ClickEvent) {
+        let Some(pack) = ctx.catalog.get(index) else {
+            return;
+        };
+        ctx.selected_pack = Some(pack.name.clone());
+        ctx.default_preset = pack.default_preset.clone();
+        ctx.presets.clear();
+        ctx.selected_preset = None;
+        ctx.commands.push((
+            PendingKind::ListPresets,
+            Request::ListPresets {
+                pack: pack.name.clone(),
+            },
+        ));
+    }
+
+    /// Selects the preset at `index`.
+    fn on_preset(&mut self, ctx: &mut ShellState, index: usize, _event: &ClickEvent) {
+        if index < ctx.presets.len() {
+            ctx.selected_preset = Some(index);
+        }
+    }
+
+    /// Queues the new document with the selected pack and preset.
+    fn on_confirm(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+        let Some(pack) = ctx.selected_pack.clone() else {
+            return;
+        };
+        let Some(preset) = ctx
+            .selected_preset
+            .and_then(|index| ctx.presets.get(index))
+            .map(|preset| preset.key.clone())
+        else {
+            return;
+        };
+        ctx.commands.push((
+            PendingKind::NewDocument,
+            Request::Command(WorkspaceCommand::NewDocument {
+                name: None,
+                pack,
+                preset: Some(preset),
+            }),
+        ));
+        ctx.dialog = Some(DialogRequest::Close);
     }
 
     /// Closes the dialog without sending anything.
-    fn on_cancel(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+    fn on_cancel(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+        ctx.dialog = Some(DialogRequest::Close);
     }
 }
 
@@ -1015,14 +1624,12 @@ struct OpenForm {
 }
 
 impl OpenForm {
-    /// Queues opening the typed path.
-    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
-    }
+    /// The open form is out of scope for this round; closing is harmless.
+    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {}
 
     /// Closes the dialog without sending anything.
-    fn on_cancel(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+    fn on_cancel(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+        ctx.dialog = Some(DialogRequest::Close);
     }
 }
 
@@ -1041,14 +1648,12 @@ struct SaveAsForm {
 }
 
 impl SaveAsForm {
-    /// Queues saving the active document to the typed path.
-    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
-    }
+    /// The save-as form is out of scope for this round; closing is harmless.
+    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {}
 
     /// Closes the dialog without sending anything.
-    fn on_cancel(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+    fn on_cancel(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+        ctx.dialog = Some(DialogRequest::Close);
     }
 }
 
@@ -1065,38 +1670,62 @@ struct MessageDialog {
 }
 
 impl MessageDialog {
+    /// A dismissable message.
+    fn new(text: String) -> MessageDialog {
+        MessageDialog {
+            body: label(&text),
+            close: Some(button("确定")),
+        }
+    }
+}
+
+impl MessageDialog {
     /// Closes the dialog.
-    fn on_close(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {
-        todo!()
+    fn on_close(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+        ctx.dialog = Some(DialogRequest::Close);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GamePage, GameScreen, GameScreenData, PendingKind, Shell, WELCOME_TITLE};
-    use ccineud_common::proto::buffer::{ChannelBuffer, PacketLimits};
-    use ccineud_common::proto::s2c::{
-        DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity,
+    use super::{
+        GameEventContext, GamePage, GameScreen, GameScreenData, NewDocumentForm, PendingKind,
+        Shell, ShellState, WELCOME_TITLE,
     };
+    use ccineud_common::expression::{Function, FunctionType, Inst, Type};
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
+    use ccineud_common::proto::buffer::{ChannelBuffer, PacketLimits};
+    use ccineud_common::proto::c2s::WorkspaceCommand;
+    use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
+    use ccineud_common::proto::s2c::{
+        CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity,
+    };
+    use ccineud_common::proto::{ContentPackInfo, ObjId, PresetInfo, RequestId};
+    use ccineud_common::registry::element::{ElementDef, ElementPort, PortDef};
+    use ccineud_common::registry::line::{Characteristics, LineDef};
+    use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, Registry, ResourcePack, SCHEMA_VERSION,
+        BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryKey, ResourcePack,
+        SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::Terrain;
-    use ccineud_common::world::{DocId, SimState};
+    use ccineud_common::world::{DocId, SimState, World};
     use ccineud_ui::tab::{Tab, TabHost};
     use ccineud_ui::{
         Click, ClickEvent, Layout, LayoutCtx, Painter, Render, Size, TextMetrics, Theme,
     };
+    use ccineud_util::id::Id;
     use ccineud_util::input::{Modifiers, PointerButton};
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::str::Str;
 
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
-    use crate::host::ClientEvent;
+    use crate::host::{ClientEvent, ClientHost, CursorIcon};
+    use crate::input::InputEvent;
     use crate::resources::Resources;
     use crate::session::{Request, Session};
-    use crate::view::{ViewDocument, ViewRenderer, ViewState};
+    use crate::view::{Draft, Tool, ViewAction, ViewDocument, ViewKind, ViewRenderer, ViewState};
     use crate::workspace::ApplyError;
 
     const FONT: f32 = 14.0;
@@ -1121,35 +1750,18 @@ mod tests {
         }
     }
 
-    fn empty_behavior_pack() -> BehaviorPack {
-        BehaviorPack {
-            schema: SCHEMA_VERSION,
-            content_hash: ContentHash::ZERO,
-            tag: Registry::default(),
-            tiles: TileRegistry::default(),
-            map_preset: Registry::default(),
-            element_def: Registry::default(),
-            line_def: Registry::default(),
-        }
-    }
-
-    fn new_document(doc: u64) -> ServerToClient {
-        ServerToClient::NewDocument {
-            doc: DocId::new(doc),
-            behavior: empty_behavior_pack(),
-            terrain: Terrain::default(),
-            sim: SimState::new(),
-            title: Str::Static("doc"),
-            path: None,
-            dirty: false,
-        }
-    }
-
-    fn meta(title: &'static str, dirty: bool) -> DocumentDelta {
-        DocumentDelta::Meta {
-            title: Str::Static(title),
-            path: None,
-            dirty,
+    fn shell_state() -> ShellState {
+        ShellState {
+            commands: Vec::new(),
+            pending: Vec::new(),
+            catalog: Vec::new(),
+            presets: Vec::new(),
+            selected_pack: None,
+            default_preset: None,
+            selected_preset: None,
+            dialog: None,
+            now_millis: 0,
+            read_only: false,
         }
     }
 
@@ -1161,31 +1773,6 @@ mod tests {
             .iter()
             .map(|tab| tab.title.as_str())
             .collect()
-    }
-
-    fn layout(shell: &mut Shell) {
-        let metrics = TestMetrics;
-        shell.app.layout(
-            Rect {
-                min: Vec2::ZERO,
-                max: Vec2::new(400.0, 300.0),
-            },
-            &mut LayoutCtx {
-                text: &metrics,
-                scale: 1.0,
-                font_size: FONT,
-                now_millis: 0,
-            },
-        );
-    }
-
-    fn click(shell: &mut Shell, x: f32, y: f32) {
-        let event = ClickEvent {
-            position: Vec2::new(x, y),
-            button: PointerButton::Primary,
-            modifiers: Modifiers::NONE,
-        };
-        Click::on_click(&mut shell.app, &mut shell.state, &event);
     }
 
     fn ready_session() -> Session {
@@ -1206,6 +1793,140 @@ mod tests {
         session
     }
 
+    fn constant(value: f64) -> Function {
+        Function::new(
+            FunctionType {
+                formal_args: Vec::new(),
+                outputs: vec![Type::F64],
+            },
+            vec![Inst::PushF64(value)],
+        )
+    }
+
+    fn behavior_pack() -> BehaviorPack {
+        let mut elements = RegistryBuilder::new();
+        for key in ["element.bus", "element.load"] {
+            elements.add(
+                key,
+                ElementDef {
+                    tags: TagSet::new(),
+                    ports: vec![PortDef::default(), PortDef::default()],
+                    waypoint_count: 0,
+                    primitives: Vec::new(),
+                    params: Vec::new(),
+                    outputs: Vec::new(),
+                },
+            );
+        }
+        let element_def = elements.finish().expect("unique element keys");
+        let mut lines = RegistryBuilder::new();
+        lines.add(
+            "line.overhead",
+            LineDef {
+                name: RegistryKey::from_lit("l10n.line.overhead.name"),
+                desc: RegistryKey::from_lit("l10n.line.overhead.desc"),
+                tags: TagSet::new(),
+                params: Vec::new(),
+                outputs: Vec::new(),
+                characteristics: Characteristics {
+                    resistance: constant(0.0),
+                    l: constant(0.0),
+                    shunt_capacitance: constant(0.0),
+                    grounding_resistance: constant(0.0),
+                },
+            },
+        );
+        let line_def = lines.finish().expect("unique line key");
+        BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def,
+            line_def,
+        }
+    }
+
+    fn empty_behavior_pack() -> BehaviorPack {
+        BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def: Registry::default(),
+            line_def: Registry::default(),
+        }
+    }
+
+    fn new_document(doc: u64, behavior: BehaviorPack) -> ServerToClient {
+        ServerToClient::NewDocument {
+            doc: DocId::new(doc),
+            behavior,
+            terrain: Terrain::default(),
+            sim: SimState::new(),
+            title: Str::Static("doc"),
+            path: None,
+            dirty: false,
+        }
+    }
+
+    fn meta(title: &'static str, dirty: bool) -> DocumentDelta {
+        DocumentDelta::Meta {
+            title: Str::Static(title),
+            path: None,
+            dirty,
+        }
+    }
+
+    fn layout(shell: &mut Shell, width: f32, height: f32) {
+        let metrics = TestMetrics;
+        shell.app.layout(
+            Rect {
+                min: Vec2::ZERO,
+                max: Vec2::new(width, height),
+            },
+            &mut LayoutCtx {
+                text: &metrics,
+                scale: 1.0,
+                font_size: FONT,
+                now_millis: 0,
+            },
+        );
+    }
+
+    fn click(shell: &mut Shell, x: f32, y: f32) {
+        let event = ClickEvent {
+            position: Vec2::new(x, y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        Click::on_click(&mut shell.app, &mut shell.state, &event);
+    }
+
+    fn catalog() -> Vec<ContentPackInfo> {
+        vec![ContentPackInfo {
+            name: "base".into(),
+            default_preset: Some("flat".into()),
+        }]
+    }
+
+    fn presets() -> Vec<PresetInfo> {
+        vec![
+            PresetInfo {
+                key: "flat".into(),
+                name: RegistryKey::from_lit("l10n.preset.flat.name"),
+                tile_size_m: 10.0,
+            },
+            PresetInfo {
+                key: "hills".into(),
+                name: RegistryKey::from_lit("l10n.preset.hills.name"),
+                tile_size_m: 20.0,
+            },
+        ]
+    }
+
     #[test]
     fn the_welcome_tab_is_first_and_not_closeable() {
         let shell = Shell::new();
@@ -1222,9 +1943,10 @@ mod tests {
     #[test]
     fn a_new_document_becomes_the_active_game_tab() {
         let mut shell = Shell::new();
+        shell.state.read_only = false;
 
         shell
-            .on_server_message(new_document(7))
+            .on_server_message(new_document(7, behavior_pack()))
             .expect("a new document is accepted");
 
         assert_eq!(shell.app.tabs.tabs().len(), 2);
@@ -1234,22 +1956,25 @@ mod tests {
             Some(DocId::new(7))
         );
         let screen = shell.game(DocId::new(7)).expect("the page exists");
-        let mut world = ccineud_common::world::World::new(empty_behavior_pack());
-        world.data.sim = SimState::new();
-        assert_eq!(screen.data.world, world);
         assert_eq!(screen.data.title.as_str(), "doc");
         assert_eq!(screen.data.path, None);
         assert!(!screen.data.dirty);
-        assert!(screen.data.palette.is_empty());
+        assert_eq!(screen.data.palette.len(), 2);
+        assert_eq!(screen.data.wires.len(), 1);
+        assert_eq!(screen.middle.left.palette.children.len(), 2);
+        assert_eq!(screen.middle.left.wires.children.len(), 1);
         assert_eq!(screen.data.view.map_camera.zoom, 1.0);
     }
 
     #[test]
     fn a_duplicate_new_document_is_rejected() {
         let mut shell = Shell::new();
-        shell.on_server_message(new_document(7)).expect("first");
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(7, empty_behavior_pack()))
+            .expect("first");
 
-        match shell.on_server_message(new_document(7)) {
+        match shell.on_server_message(new_document(7, empty_behavior_pack())) {
             Err(ApplyError::DuplicateDocument(doc)) => assert_eq!(doc, DocId::new(7)),
             other => panic!("expected DuplicateDocument, got {other:?}"),
         }
@@ -1259,8 +1984,13 @@ mod tests {
     #[test]
     fn updates_write_only_their_own_document() {
         let mut shell = Shell::new();
-        shell.on_server_message(new_document(1)).expect("first");
-        shell.on_server_message(new_document(2)).expect("second");
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, empty_behavior_pack()))
+            .expect("first");
+        shell
+            .on_server_message(new_document(2, empty_behavior_pack()))
+            .expect("second");
 
         shell
             .on_server_message(ServerToClient::DocumentUpdate {
@@ -1333,8 +2063,13 @@ mod tests {
     #[test]
     fn closing_a_document_removes_its_tab_and_falls_back_to_a_neighbour() {
         let mut shell = Shell::new();
-        shell.on_server_message(new_document(1)).expect("first");
-        shell.on_server_message(new_document(2)).expect("second");
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, empty_behavior_pack()))
+            .expect("first");
+        shell
+            .on_server_message(new_document(2, empty_behavior_pack()))
+            .expect("second");
         shell.app.tabs.activate(1);
 
         shell
@@ -1357,10 +2092,12 @@ mod tests {
     }
 
     #[test]
-    fn sync_pages_updates_titles_and_the_read_only_state() {
+    fn sync_pages_updates_titles_buttons_and_the_inspector() {
         let mut shell = Shell::new();
         shell.state.read_only = false;
-        shell.on_server_message(new_document(1)).expect("first");
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("first");
         let resources = Resources::new(empty_pack());
 
         shell
@@ -1373,12 +2110,19 @@ mod tests {
         assert_eq!(game_tabs(&shell), vec![WELCOME_TITLE, "renamed*"]);
         assert!(shell.app.tabs.tabs()[1].closeable);
 
+        let screen = shell.game(DocId::new(1)).expect("the page exists");
+        assert!(screen.middle.left.palette.children[0].enabled);
+        assert!(screen.toolbar.view.enabled);
+        assert!(!screen.toolbar.save.enabled, "saving is out of scope");
+        assert!(!screen.toolbar.save_as.enabled, "saving is out of scope");
+
         shell.state.read_only = true;
         shell.sync_pages(&resources);
         assert!(!shell.app.tabs.tabs()[1].closeable);
         let screen = shell.game(DocId::new(1)).expect("the page exists");
-        assert!(!screen.toolbar.save.enabled);
-        assert!(!screen.middle.left.place.enabled);
+        assert!(!screen.toolbar.view.enabled);
+        assert!(!screen.middle.left.palette.children[0].enabled);
+        assert!(!screen.middle.left.wires.children[0].enabled);
     }
 
     #[test]
@@ -1390,11 +2134,13 @@ mod tests {
     }
 
     #[test]
-    fn a_close_click_issues_a_close_command_and_registers_it() {
+    fn a_close_click_queues_a_close_command() {
         let mut shell = Shell::new();
         shell.state.read_only = false;
-        shell.on_server_message(new_document(1)).expect("first");
-        layout(&mut shell);
+        shell
+            .on_server_message(new_document(1, empty_behavior_pack()))
+            .expect("first");
+        layout(&mut shell, 400.0, 300.0);
 
         let metrics = TestMetrics;
         let welcome = metrics.measure(WELCOME_TITLE, FONT).w + 24.0;
@@ -1403,6 +2149,7 @@ mod tests {
 
         let mut session = ready_session();
         shell.drain_close_request(&mut session);
+        shell.send_commands(&mut session);
 
         assert_eq!(shell.app.tabs.tabs().len(), 2, "the tab waits for main");
         assert_eq!(shell.state.pending.len(), 1);
@@ -1411,23 +2158,482 @@ mod tests {
     }
 
     #[test]
-    fn saving_uses_the_document_of_the_clicked_page() {
+    fn a_welcome_click_opens_the_new_document_form_and_lists_presets() {
         let mut shell = Shell::new();
         shell.state.read_only = false;
-        shell.on_server_message(new_document(4)).expect("first");
-        layout(&mut shell);
+        shell
+            .on_server_message(ServerToClient::ContentCatalog { packs: catalog() })
+            .expect("catalog applies");
+        layout(&mut shell, 400.0, 300.0);
+        click(&mut shell, 200.0, 100.0);
 
-        click(&mut shell, 19.0, 39.0);
+        let request = shell.state.dialog.take().expect("a dialog was queued");
+        shell.apply_dialog(request);
+
+        assert!(matches!(shell.app.modal, super::DialogState::New(_)));
+        assert_eq!(shell.state.selected_pack.as_deref(), Some("base"));
+        assert_eq!(shell.state.default_preset.as_deref(), Some("flat"));
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::ListPresets);
+        assert!(matches!(
+            &shell.state.commands[0].1,
+            Request::ListPresets { pack } if pack.as_ref() == "base"
+        ));
+    }
+
+    #[test]
+    fn a_preset_list_selects_the_default_and_a_stale_one_is_dropped() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(ServerToClient::ContentCatalog { packs: catalog() })
+            .expect("catalog applies");
+        let request = super::DialogRequest::NewDocument;
+        shell.apply_dialog(request);
+        let resources = Resources::new(empty_pack());
+        shell.sync_dialog(&resources);
+
+        // A reply for another pack must not replace the form's preset list.
+        shell
+            .on_server_message(ServerToClient::PresetList {
+                request: RequestId::new(0),
+                pack: "other".into(),
+                presets: presets(),
+                error: None,
+            })
+            .expect("a stale reply is ignored");
+        assert!(shell.state.presets.is_empty());
+
+        shell
+            .on_server_message(ServerToClient::PresetList {
+                request: RequestId::new(1),
+                pack: "base".into(),
+                presets: presets(),
+                error: None,
+            })
+            .expect("the selected pack's presets apply");
+        assert_eq!(shell.state.presets.len(), 2);
+        assert_eq!(shell.state.selected_preset, Some(0), "the default preset");
+
+        shell.sync_dialog(&resources);
+        let super::DialogState::New(center) = &shell.app.modal else {
+            panic!("the form stayed open");
+        };
+        assert!(center.child.child.confirm.enabled);
+        assert_eq!(center.child.child.presets.children.len(), 2);
+        assert!(center.child.child.presets.children[0]
+            .label
+            .starts_with('●'));
+    }
+
+    #[test]
+    fn a_preset_error_opens_a_message_dialog() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell.state.selected_pack = Some("base".into());
+        shell
+            .on_server_message(ServerToClient::PresetList {
+                request: RequestId::new(0),
+                pack: "base".into(),
+                presets: Vec::new(),
+                error: Some("missing".into()),
+            })
+            .expect("the error is reported");
+
+        let request = shell.state.dialog.take().expect("a message is queued");
+        shell.apply_dialog(request);
+        assert!(matches!(shell.app.modal, super::DialogState::Message(_)));
+    }
+
+    #[test]
+    fn confirming_the_form_queues_the_new_document() {
+        let mut shell = Shell::new();
+        let mut form = NewDocumentForm::new();
+        shell.state.selected_pack = Some("base".into());
+        shell.state.presets = presets();
+        shell.state.selected_preset = Some(1);
+        let event = ClickEvent {
+            position: Vec2::ZERO,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        NewDocumentForm::on_confirm(&mut form, &mut shell.state, &event);
 
         assert_eq!(shell.state.commands.len(), 1);
-        match &shell.state.commands[0] {
-            Request::Save { doc, path } => {
-                assert_eq!(*doc, DocId::new(4));
-                assert!(path.is_none());
+        assert_eq!(shell.state.commands[0].0, PendingKind::NewDocument);
+        match &shell.state.commands[0].1 {
+            Request::Command(WorkspaceCommand::NewDocument { name, pack, preset }) => {
+                assert!(name.is_none());
+                assert_eq!(pack.as_ref(), "base");
+                assert_eq!(preset.as_deref(), Some("hills"));
             }
-            other => panic!("expected a save request, got {other:?}"),
+            other => panic!("expected a new-document command, got {other:?}"),
+        }
+        assert_eq!(shell.state.dialog, Some(super::DialogRequest::Close));
+    }
+
+    #[test]
+    fn a_rejected_command_clears_pending_and_opens_a_message() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .state
+            .pending
+            .push((RequestId::new(4), PendingKind::Edit));
+
+        shell
+            .on_server_message(ServerToClient::CommandResult {
+                request: RequestId::new(4),
+                result: CommandResult::Rejected {
+                    doc: Some(DocId::new(1)),
+                    code: 1,
+                    message: "rejected".into(),
+                },
+            })
+            .expect("the rejection applies");
+
+        assert!(shell.state.pending.is_empty());
+        let request = shell.state.dialog.take().expect("a message is queued");
+        shell.apply_dialog(request);
+        let super::DialogState::Message(center) = &shell.app.modal else {
+            panic!("a message dialog is open");
+        };
+        assert_eq!(center.child.child.body.text, "rejected");
+    }
+
+    #[test]
+    fn clicking_a_wire_starts_wire_placement_and_clears_the_draft() {
+        let mut data = GameScreenData::new(
+            DocId::new(1),
+            World::new(behavior_pack()),
+            Str::Static("doc"),
+            None,
+            false,
+        );
+        data.view.draft = Some(Draft::Pan { last: Vec2::ZERO });
+        let wire = data.wires[0];
+        let mut screen = GameScreen::new(data);
+        let mut state = shell_state();
+        let event = ClickEvent {
+            position: Vec2::ZERO,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        {
+            let GameScreen { data, middle, .. } = &mut screen;
+            let mut ctx = GameEventContext::new(&mut state, data);
+            super::BuildPanel::on_wire(&mut middle.left, &mut ctx, 0, &event);
+        }
+
+        assert_eq!(screen.data.view.tool, Tool::PlaceWire { wire });
+        assert!(screen.data.view.draft.is_none());
+    }
+
+    #[test]
+    fn clicking_the_palette_starts_element_placement() {
+        let data = GameScreenData::new(
+            DocId::new(1),
+            World::new(behavior_pack()),
+            Str::Static("doc"),
+            None,
+            false,
+        );
+        let proto = data.palette[1];
+        let mut screen = GameScreen::new(data);
+        let mut state = shell_state();
+        let event = ClickEvent {
+            position: Vec2::ZERO,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        {
+            let GameScreen { data, middle, .. } = &mut screen;
+            let mut ctx = GameEventContext::new(&mut state, data);
+            super::BuildPanel::on_palette(&mut middle.left, &mut ctx, 1, &event);
+        }
+        assert_eq!(screen.data.view.tool, Tool::PlaceElement(proto));
+    }
+
+    #[test]
+    fn placing_an_element_becomes_a_document_request() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("first");
+        let proto = shell.game(DocId::new(1)).expect("the page").data.palette[0];
+
+        shell.convert_action(
+            DocId::new(1),
+            ViewAction::PlaceElement {
+                proto,
+                transform: Transform::at(Vec3::new(3.0, 4.0, 0.0)),
+                schematic: SchematicPlacement {
+                    pos: Vec2::new(3.0, 4.0),
+                    yaw: 0.0,
+                },
+            },
+        );
+
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::Edit);
+        match &shell.state.commands[0].1 {
+            Request::Command(WorkspaceCommand::DocumentRequest { doc, request }) => {
+                assert_eq!(*doc, DocId::new(1));
+                match request.as_slice() {
+                    [WorldUpdateRequest::NewElement {
+                        proto: request_proto,
+                        transform,
+                        schematic,
+                        name,
+                        params,
+                    }] => {
+                        assert_eq!(*request_proto, proto);
+                        assert_eq!(*transform, Transform::at(Vec3::new(3.0, 4.0, 0.0)));
+                        assert_eq!(schematic.pos, Vec2::new(3.0, 4.0));
+                        assert!(name.is_none());
+                        assert!(params.is_empty());
+                    }
+                    other => panic!("expected one NewElement, got {other:?}"),
+                }
+            }
+            other => panic!("expected a document request, got {other:?}"),
         }
     }
+
+    #[test]
+    fn wiring_two_ports_becomes_a_new_line_request() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("first");
+        let doc = DocId::new(1);
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.ids.elements.bind(Id::new(0), ObjId::new(4));
+            screen.data.ids.elements.bind(Id::new(1), ObjId::new(5));
+        }
+        let wire = shell.game(doc).expect("the page").data.wires[0];
+        let from = ccineud_common::world::ElementPortRef {
+            element: Id::new(0),
+            port: ElementPort::new(0),
+        };
+        let to = ccineud_common::world::ElementPortRef {
+            element: Id::new(1),
+            port: ElementPort::new(1),
+        };
+        shell.convert_action(
+            doc,
+            ViewAction::PlaceWire {
+                wire,
+                from,
+                to,
+                schematic: Some(vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)]),
+            },
+        );
+
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::Edit);
+        match &shell.state.commands[0].1 {
+            Request::Command(WorkspaceCommand::DocumentRequest { request, .. }) => {
+                match request.as_slice() {
+                    [WorldUpdateRequest::NewLine {
+                        proto,
+                        from_element,
+                        from_port,
+                        to_element,
+                        to_port,
+                        waypoints,
+                        schematic,
+                        ..
+                    }] => {
+                        assert_eq!(*proto, wire);
+                        assert_eq!(*from_element, ObjId::new(4));
+                        assert_eq!(*from_port, 0);
+                        assert_eq!(*to_element, ObjId::new(5));
+                        assert_eq!(*to_port, 1);
+                        assert!(waypoints.is_empty());
+                        assert_eq!(
+                            schematic.as_ref().map(Vec::len),
+                            Some(2),
+                            "the clicked waypoints travel in the schematic route"
+                        );
+                    }
+                    other => panic!("expected one NewLine, got {other:?}"),
+                }
+            }
+            other => panic!("expected a document request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn view_clicks_are_routed_to_the_active_document() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("first");
+        layout(&mut shell, 400.0, 300.0);
+        let resources = Resources::new(empty_pack());
+        let (doc, pane) = {
+            let screen = shell.game_mut(DocId::new(1)).expect("the page");
+            proto_setup(screen);
+            (screen.data.doc, screen.middle.view.rect)
+        };
+        let event = ClientEvent::Input(InputEvent::PointerButton {
+            pos: pane.center(),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        shell.route_view(&[event], &resources, false);
+
+        assert!(!shell.state.commands.is_empty());
+        assert_eq!(doc, DocId::new(1));
+        assert!(shell
+            .state
+            .commands
+            .iter()
+            .any(|(kind, request)| *kind == PendingKind::Edit
+                && matches!(
+                    request,
+                    Request::Command(WorkspaceCommand::DocumentRequest { request, .. })
+                        if matches!(request.as_slice(), [WorldUpdateRequest::NewElement { .. }])
+                )));
+    }
+
+    fn proto_setup(screen: &mut GameScreen) {
+        screen.data.view.tool = Tool::PlaceElement(screen.data.palette[0]);
+    }
+
+    #[test]
+    fn the_first_fit_runs_once_per_view() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("first");
+        let proto = shell.game(DocId::new(1)).expect("the page").data.palette[0];
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc: DocId::new(1),
+                update: DocumentDelta::World(WorldUpdate::NewElement {
+                    proto,
+                    transform: Transform::at(Vec3::new(20.0, 30.0, 0.0)),
+                    schematic: SchematicPlacement {
+                        pos: Vec2::new(5.0, 6.0),
+                        yaw: 0.0,
+                    },
+                    element: ObjId::new(0),
+                }),
+            })
+            .expect("the element applies");
+        layout(&mut shell, 400.0, 300.0);
+
+        shell.fit_active_view();
+        let screen = shell.game(DocId::new(1)).expect("the page");
+        assert!(screen.data.view.map_camera.center.x > 19.0);
+        assert!(screen.data.view.map_camera.center.y > 29.0);
+        assert!(
+            screen.data.view.map_camera.zoom > 1.0,
+            "the element bounds fit"
+        );
+
+        // A second call must not move the camera again.
+        let camera = shell
+            .game(DocId::new(1))
+            .expect("the page")
+            .data
+            .view
+            .map_camera;
+        shell.fit_active_view();
+        assert_eq!(
+            shell
+                .game(DocId::new(1))
+                .expect("the page")
+                .data
+                .view
+                .map_camera,
+            camera
+        );
+
+        // The single-line view fits its own camera once it is shown.
+        if let Some(screen) = shell.game_mut(DocId::new(1)) {
+            screen.data.view.kind = ViewKind::Schematic;
+        }
+        shell.fit_active_view();
+        let view = &shell.game(DocId::new(1)).expect("the page").data.view;
+        assert!(view.schematic_camera.center.x > 4.0);
+        assert!(view.schematic_camera.center.y > 5.0);
+    }
+
+    #[test]
+    fn a_zero_sized_frame_is_safe() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        let mut host = RecordingHost::default();
+        let mut session = ready_session();
+        let resources = Resources::new(empty_pack());
+        shell.frame(
+            &mut host,
+            crate::gfx::Viewport {
+                width: 0.0,
+                height: 0.0,
+                scale: 1.0,
+            },
+            &[],
+            &resources,
+            &mut session,
+        );
+        assert_eq!(host.clears, 0);
+    }
+
+    #[test]
+    fn each_tab_renders_its_own_page_view() {
+        let mut first = TabHost::new();
+        first.push(Tab::new("a", true, game_page(1, 1.0)));
+        let mut second = TabHost::new();
+        second.push(Tab::new("b", true, game_page(2, 2.0)));
+
+        let metrics = TestMetrics;
+        let window = Rect {
+            min: Vec2::ZERO,
+            max: Vec2::new(400.0, 300.0),
+        };
+        let mut cx = LayoutCtx {
+            text: &metrics,
+            scale: 1.0,
+            font_size: FONT,
+            now_millis: 0,
+        };
+        first.layout(window, &mut cx);
+        second.layout(window, &mut cx);
+
+        let mut renderer = FakeRenderer::default();
+        let theme = Theme::default();
+        first.render(&theme, &mut renderer, &());
+        second.render(&theme, &mut renderer, &());
+
+        assert_eq!(
+            renderer.views,
+            vec![1.0, 2.0],
+            "each pane draws its own page's view"
+        );
+        assert!(renderer.controls > 0, "both pages render their controls");
+    }
+
+    fn game_page(doc: u64, sim_time: f64) -> GamePage {
+        let mut world = World::new(empty_behavior_pack());
+        world.data.sim.time = sim_time;
+        GamePage::Game(GameScreen::new(GameScreenData::new(
+            DocId::new(doc),
+            world,
+            Str::Static("doc"),
+            None,
+            false,
+        )))
+    }
+
     /// A renderer that records which page's view it was asked to draw.
     #[derive(Default)]
     struct FakeRenderer {
@@ -1473,49 +2679,41 @@ mod tests {
         }
     }
 
-    fn game_page(doc: u64, sim_time: f64) -> GamePage {
-        let mut world = ccineud_common::world::World::new(empty_behavior_pack());
-        world.data.sim.time = sim_time;
-        GamePage::Game(GameScreen::new(GameScreenData::new(
-            DocId::new(doc),
-            world,
-            Str::Static("doc"),
-            None,
-            false,
-        )))
+    #[derive(Default)]
+    struct RecordingHost {
+        clears: usize,
+        sent: Vec<usize>,
     }
 
-    #[test]
-    fn each_tab_host_renders_its_own_page_view() {
-        let mut first = TabHost::new();
-        first.push(Tab::new("a", true, game_page(1, 1.0)));
-        let mut second = TabHost::new();
-        second.push(Tab::new("b", true, game_page(2, 2.0)));
+    impl TextMetrics for RecordingHost {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            TestMetrics.measure(text, size)
+        }
+    }
 
-        let metrics = TestMetrics;
-        let window = Rect {
-            min: Vec2::ZERO,
-            max: Vec2::new(400.0, 300.0),
-        };
-        let mut cx = LayoutCtx {
-            text: &metrics,
-            scale: 1.0,
-            font_size: FONT,
-            now_millis: 0,
-        };
-        first.layout(window, &mut cx);
-        second.layout(window, &mut cx);
+    impl RenderApi for RecordingHost {
+        fn clear(&mut self, _color: Rgba) {
+            self.clears += 1;
+        }
 
-        let mut renderer = FakeRenderer::default();
-        let theme = Theme::default();
-        first.render(&theme, &mut renderer, &());
-        second.render(&theme, &mut renderer, &());
+        fn set_transform(&mut self, _transform: &Mat4) {}
 
-        assert_eq!(
-            renderer.views,
-            vec![1.0, 2.0],
-            "each pane draws its own page's view"
-        );
-        assert!(renderer.controls > 0, "both pages render their controls");
+        fn set_depth_test(&mut self, _enabled: bool) {}
+
+        fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
+
+        fn draw_text(&mut self, _text: &TextRun<'_>) {}
+    }
+
+    impl ClientHost for RecordingHost {
+        fn begin_frame(&mut self, _viewport: crate::gfx::Viewport) {}
+
+        fn end_frame(&mut self) {}
+
+        fn send(&mut self, frame: &[u8]) {
+            self.sent.push(frame.len());
+        }
+
+        fn set_cursor(&mut self, _cursor: CursorIcon) {}
     }
 }

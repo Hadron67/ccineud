@@ -65,6 +65,7 @@ const EXPECTED_EXPORTS = [
   "ccineud_pointer_move",
   "ccineud_pointer_button",
   "ccineud_pointer_leave",
+  "ccineud_wheel",
 ];
 
 const PIXEL_WIDTH = 8;
@@ -251,9 +252,11 @@ async function run() {
   assert.equal(front.exports.ccineud_pointer_button(10, 20, 0, 1, 0), 0, "pointer press must succeed");
   assert.equal(front.exports.ccineud_pointer_button(10, 20, 0, 0, 0), 0, "pointer release must succeed");
   assert.equal(front.exports.ccineud_pointer_leave(), 0, "pointer leave must succeed");
+  assert.equal(front.exports.ccineud_wheel(10, 20, 0, -40, 0), 0, "wheel must succeed");
   assert.equal(front.exports.ccineud_frame(16), 0, "a second frame must succeed");
   assert.equal(front.exports.ccineud_pointer_button(10, 20, 3, 1, 0), 2, "a bad button reports 2");
   assert.equal(front.exports.ccineud_pointer_move(Number.NaN, 0), 2, "a bad position reports 2");
+  assert.equal(front.exports.ccineud_wheel(10, 20, 0, Number.NaN, 0), 2, "a bad wheel delta reports 2");
   assert.equal(front.exports.ccineud_resize(0, 0, 0), 2, "a bad scale reports 2");
 
   assert.equal(calls.shaderSources.size, 4, "two programs need four shader sources");
@@ -313,8 +316,12 @@ async function run() {
       minY = Math.min(minY, batch.data[index + 1]);
       maxY = Math.max(maxY, batch.data[index + 1]);
     }
-    assert(Math.abs(maxX - minX - LOGICAL_WIDTH) < 1e-4, "text quads use logical pixels");
-    assert(Math.abs(maxY - minY - LOGICAL_HEIGHT) < 1e-4, "text quads use logical pixels");
+    assert(maxX - minX > 0 && minX >= 0, "text quads have a positive width");
+    assert(maxY - minY > 0 && minY >= 0, "text quads have a positive height");
+    assert(
+      maxX - minX <= LOGICAL_WIDTH + 1e-4,
+      "a text quad is never larger than its rasterized glyph run",
+    );
   }
   assert.equal(calls.uniforms.length, calls.drawArrays.length, "every draw uploads the transform");
   assert(

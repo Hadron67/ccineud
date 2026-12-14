@@ -22,6 +22,14 @@ use crate::frontend::imports;
 /// Most rasterized text runs kept before the oldest texture is dropped.
 const TEXT_CACHE_LIMIT: usize = 64;
 
+/// Logical font size every glyph texture is rasterized at.
+///
+/// Glyphs are rasterized once at this size and the quad is scaled to the size
+/// the text run asks for. A view-space size in metres therefore cannot ask for
+/// a nonsensical pixel size, and the rasterizer stays independent of the
+/// camera scale.
+const GLYPH_RASTER_SIZE: f32 = 16.0;
+
 /// Uniform name shared by both vertex shaders.
 const TRANSFORM_UNIFORM: &str = "u_transform";
 
@@ -152,8 +160,9 @@ impl Renderer {
 
     /// Returns the texture of one text run and its logical metrics, creating
     /// the texture on the first use.
-    fn text_texture(&mut self, text: &str, size: f32) -> Option<(u32, f32, f32, f32)> {
+    fn text_texture(&mut self, text: &str) -> Option<(u32, f32, f32, f32)> {
         let scale = self.viewport.scale;
+        let size = GLYPH_RASTER_SIZE;
         if let Some(cached) = self
             .text_cache
             .iter()
@@ -342,10 +351,16 @@ impl RenderApi for Renderer {
         if text.text.is_empty() {
             return;
         }
-        let Some((texture, width, height, baseline)) = self.text_texture(text.text, text.size)
-        else {
+        let factor = text.size / GLYPH_RASTER_SIZE;
+        if !(factor > 0.0 && factor.is_finite()) {
+            return;
+        }
+        let Some((texture, width, height, baseline)) = self.text_texture(text.text) else {
             return;
         };
+        let width = width * factor;
+        let height = height * factor;
+        let baseline = baseline * factor;
 
         let left = match text.align {
             TextAlign::Left => text.pos.x,

@@ -14,3 +14,8 @@ ccineud-common = { path = "../common" }
 ccineud-util = { path = "../util" }
 ccineud-ui = { path = "../ui" }
 ccineud-ui-macros = { path = "../ui-macros" }
+
+[dev-dependencies]
+# Tests build the first behavior pack to check the built-in resource bindings;
+# the feature is off for the wasm build of this crate.
+ccineud-common = { path = "../common", features = ["content"] }

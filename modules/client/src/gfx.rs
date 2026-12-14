@@ -12,6 +12,7 @@
 //! GLSL/WebGL. A vertex with `w <= 0` or a non-finite coordinate is clipped
 //! away.
 
+use ccineud_common::math::Vec3;
 use ccineud_ui::paint::{Painter, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -74,6 +75,47 @@ impl Mat4 {
         }
     }
 
+    /// Builds a matrix from its four columns.
+    pub const fn from_cols(c0: Vec4<f32>, c1: Vec4<f32>, c2: Vec4<f32>, c3: Vec4<f32>) -> Mat4 {
+        Mat4 {
+            cols: [c0, c1, c2, c3],
+        }
+    }
+
+    /// Translation by `(x, y, z)` in the current space.
+    pub const fn translation(x: f32, y: f32, z: f32) -> Mat4 {
+        Mat4::from_cols(
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 1.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0, 0.0),
+            Vec4::new(x, y, z, 1.0),
+        )
+    }
+
+    /// Axis scaling by `(x, y, z)` in the current space.
+    pub const fn scale(x: f32, y: f32, z: f32) -> Mat4 {
+        Mat4::from_cols(
+            Vec4::new(x, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, y, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, z, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        )
+    }
+
+    /// World-to-camera-basis matrix with rows `right`, `up` and `forward`.
+    ///
+    /// The result is `[right; up; forward]` as a pure rotation: the camera-space
+    /// coordinates of a world point are its dot products with the three basis
+    /// directions. Projective coordinate `w` stays `1`.
+    pub const fn basis(right: Vec3<f32>, up: Vec3<f32>, forward: Vec3<f32>) -> Mat4 {
+        Mat4::from_cols(
+            Vec4::new(right.x, up.x, forward.x, 0.0),
+            Vec4::new(right.y, up.y, forward.y, 0.0),
+            Vec4::new(right.z, up.z, forward.z, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        )
+    }
+
     /// Matrix-vector product `self * v`.
     pub fn transform(self, v: Vec4<f32>) -> Vec4<f32> {
         let cols = self.cols;
@@ -83,6 +125,89 @@ impl Mat4 {
             cols[0].z * v.x + cols[1].z * v.y + cols[2].z * v.z + cols[3].z * v.w,
             cols[0].w * v.x + cols[1].w * v.y + cols[2].w * v.z + cols[3].w * v.w,
         )
+    }
+
+    /// General 4×4 inverse, or `None` for a singular or non-finite matrix.
+    ///
+    /// The inverse is the adjugate divided by the determinant, so it works for
+    /// any projective matrix, not only for the orthographic camera of this
+    /// round. The camera depends on it when converting a screen position back to
+    /// the ground plane, and a synthetic perspective matrix exercises the same
+    /// path in the tests.
+    pub fn inverse(self) -> Option<Mat4> {
+        let m = self.cols;
+        // Column-major entries: `aCR` is row `R` of column `C`.
+        let a00 = m[0].x;
+        let a01 = m[0].y;
+        let a02 = m[0].z;
+        let a03 = m[0].w;
+        let a10 = m[1].x;
+        let a11 = m[1].y;
+        let a12 = m[1].z;
+        let a13 = m[1].w;
+        let a20 = m[2].x;
+        let a21 = m[2].y;
+        let a22 = m[2].z;
+        let a23 = m[2].w;
+        let a30 = m[3].x;
+        let a31 = m[3].y;
+        let a32 = m[3].z;
+        let a33 = m[3].w;
+
+        let b00 = a00 * a11 - a01 * a10;
+        let b01 = a00 * a12 - a02 * a10;
+        let b02 = a00 * a13 - a03 * a10;
+        let b03 = a01 * a12 - a02 * a11;
+        let b04 = a01 * a13 - a03 * a11;
+        let b05 = a02 * a13 - a03 * a12;
+        let b06 = a20 * a31 - a21 * a30;
+        let b07 = a20 * a32 - a22 * a30;
+        let b08 = a20 * a33 - a23 * a30;
+        let b09 = a21 * a32 - a22 * a31;
+        let b10 = a21 * a33 - a23 * a31;
+        let b11 = a22 * a33 - a23 * a32;
+
+        let determinant = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let inv = 1.0 / determinant;
+        let cols = [
+            Vec4::new(
+                (a11 * b11 - a12 * b10 + a13 * b09) * inv,
+                (a02 * b10 - a01 * b11 - a03 * b09) * inv,
+                (a31 * b05 - a32 * b04 + a33 * b03) * inv,
+                (a22 * b04 - a21 * b05 - a23 * b03) * inv,
+            ),
+            Vec4::new(
+                (a12 * b08 - a10 * b11 - a13 * b07) * inv,
+                (a00 * b11 - a02 * b08 + a03 * b07) * inv,
+                (a32 * b02 - a30 * b05 - a33 * b01) * inv,
+                (a20 * b05 - a22 * b02 + a23 * b01) * inv,
+            ),
+            Vec4::new(
+                (a10 * b10 - a11 * b08 + a13 * b06) * inv,
+                (a01 * b08 - a00 * b10 - a03 * b06) * inv,
+                (a30 * b04 - a31 * b02 + a33 * b00) * inv,
+                (a21 * b02 - a20 * b04 - a23 * b00) * inv,
+            ),
+            Vec4::new(
+                (a11 * b07 - a10 * b09 - a12 * b06) * inv,
+                (a00 * b09 - a01 * b07 + a02 * b06) * inv,
+                (a31 * b01 - a30 * b03 - a32 * b00) * inv,
+                (a20 * b03 - a21 * b01 + a22 * b00) * inv,
+            ),
+        ];
+        let inverse = Mat4 { cols };
+        if inverse.cols.iter().any(|column| {
+            !column.x.is_finite()
+                || !column.y.is_finite()
+                || !column.z.is_finite()
+                || !column.w.is_finite()
+        }) {
+            return None;
+        }
+        Some(inverse)
     }
 }
 
@@ -122,7 +247,9 @@ pub struct TextRun<'a> {
     pub pos: Vec4<f32>,
     /// Text to rasterize.
     pub text: &'a str,
-    /// Font size in logical pixels; not scaled by the matrix.
+    /// Text height in the current space; the matrix scales the quad with the
+    /// rest of the geometry, so under a view matrix this is metres and under
+    /// the screen matrix it is logical pixels.
     pub size: f32,
     /// Text colour.
     pub color: Rgba,
@@ -342,6 +469,7 @@ impl<H: RenderApi> RenderApi for HostPainter<'_, H> {
 #[cfg(test)]
 mod tests {
     use super::{screen_transform, HostPainter, Mat4, Primitive, RenderApi, TextRun, Vec4, Vertex};
+    use ccineud_common::math::Vec3;
     use ccineud_common::registry::element::ElementMeta;
     use ccineud_common::registry::model::Model3DDef;
     use ccineud_common::registry::symbol::OneLineSymbolDef;
@@ -537,5 +665,73 @@ mod tests {
         let painter = HostPainter::new(&mut api, viewport(10.0, 10.0), &resources);
 
         assert!(painter.resources().element_meta("missing").is_none());
+    }
+
+    fn assert_matrix_close(left: Mat4, right: Mat4) {
+        for (left, right) in left.cols.iter().zip(right.cols.iter()) {
+            let components = [
+                (left.x, right.x),
+                (left.y, right.y),
+                (left.z, right.z),
+                (left.w, right.w),
+            ];
+            for (left, right) in components {
+                assert!(
+                    (left - right).abs() < 1e-5,
+                    "matrices differ: {left} != {right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_inverse_round_trips_a_rigid_transform() {
+        let transform = Mat4::translation(3.0, -2.0, 1.0)
+            .mul(Mat4::scale(2.0, 3.0, 0.5))
+            .mul(Mat4::basis(
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.0, -1.0, 0.0),
+            ));
+        let inverse = transform
+            .inverse()
+            .expect("a rigid transform is invertible");
+
+        assert_matrix_close(inverse.mul(transform), Mat4::IDENTITY);
+        let point = Vec4::point(1.5, -4.0, 2.0);
+        let round = inverse.transform(transform.transform(point));
+        for (left, right) in [
+            (round.x, point.x),
+            (round.y, point.y),
+            (round.z, point.z),
+            (round.w, point.w),
+        ] {
+            assert!((left - right).abs() < 1e-5, "{left} != {right}");
+        }
+    }
+
+    #[test]
+    fn a_singular_matrix_has_no_inverse() {
+        assert!(Mat4::scale(1.0, 0.0, 1.0).inverse().is_none());
+        assert!(Mat4::scale(0.0, 0.0, 0.0).inverse().is_none());
+        let collapsed = Mat4::from_cols(
+            Vec4::new(1.0, 2.0, 3.0, 4.0),
+            Vec4::new(2.0, 4.0, 6.0, 8.0),
+            Vec4::new(0.0, 0.0, 1.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+        assert!(collapsed.inverse().is_none());
+    }
+
+    #[test]
+    fn a_basis_maps_world_vectors_to_dot_products() {
+        let right = Vec3::new(1.0, 0.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let forward = Vec3::new(0.0, -1.0, 0.0);
+        let basis = Mat4::basis(right, up, forward);
+        let point = Vec3::new(2.0, 3.0, 4.0);
+
+        let camera = basis.transform(Vec4::point(point.x, point.y, point.z));
+        assert_eq!(camera, Vec4::new(2.0, 4.0, -3.0, 1.0));
     }
 }

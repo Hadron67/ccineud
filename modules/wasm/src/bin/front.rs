@@ -62,3 +62,11 @@ pub extern "C" fn ccineud_pointer_button(
 pub extern "C" fn ccineud_pointer_leave() -> u32 {
     ccineud_wasm::frontend::pointer_leave()
 }
+
+/// Delivers one wheel event with its DOM deltas.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_wheel(x: f32, y: f32, delta_x: f32, delta_y: f32, modifiers: u32) -> u32 {
+    ccineud_wasm::frontend::wheel(x, y, delta_x, delta_y, modifiers)
+}

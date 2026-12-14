@@ -143,6 +143,23 @@ function bindInput() {
   canvas.addEventListener("pointerleave", () => {
     call("ccineud_pointer_leave");
   });
+  // The client zooms around the pointer; scrolling must not move the page.
+  canvas.addEventListener(
+    "wheel",
+    (event) => {
+      event.preventDefault();
+      const point = localPoint(event);
+      call(
+        "ccineud_wheel",
+        point.x,
+        point.y,
+        event.deltaX,
+        event.deltaY,
+        modifierBits(event),
+      );
+    },
+    { passive: false },
+  );
 }
 
 async function main() {

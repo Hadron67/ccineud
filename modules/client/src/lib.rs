@@ -24,7 +24,6 @@ pub mod view;
 pub mod workspace;
 
 use ccineud_common::proto::buffer::PacketLimits;
-use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::registry::ResourcePack;
 
 use crate::gfx::Viewport;
@@ -67,9 +66,8 @@ impl Client {
     /// 1. apply control events (resize, connect, disconnect);
     /// 2. decode protocol messages with the session; a decode failure goes to
     ///    `Shell::on_failure`;
-    /// 3. stop at the first document message with `Shell::on_failure`, because
-    ///    the view and the world mirror are not implemented yet, and route the
-    ///    rest to the shell;
+    /// 3. hand every decoded message to `Shell::on_server_message`; a replica
+    ///    divergence enters the read-only state and stops the frame;
     /// 4. `begin_frame`;
     /// 5. let the shell run input, view and UI for the frame;
     /// 6. `end_frame`;
@@ -98,20 +96,6 @@ impl Client {
             }
         };
         for message in messages {
-            if matches!(
-                &message,
-                ServerToClient::NewDocument { .. }
-                    | ServerToClient::DocumentUpdate { .. }
-                    | ServerToClient::CloseDocument { .. }
-                    | ServerToClient::Frame { .. }
-                    | ServerToClient::Diagnostics { .. }
-            ) {
-                // The world mirror and the views are not implemented in this
-                // round; accepting the message would draw the view of the new
-                // game tab, which is still a stub.
-                self.shell.on_failure("document mirror is not implemented");
-                break;
-            }
             if self.shell.on_server_message(message).is_err() {
                 self.shell.on_failure("document state diverged");
                 break;
