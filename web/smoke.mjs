@@ -39,6 +39,7 @@ const EXPECTED_IMPORTS = [
   "gl_clear_color",
   "gl_clear",
   "gl_viewport",
+  "gl_scissor",
   "gl_blend_func",
   "gl_create_texture",
   "gl_bind_texture",
@@ -191,6 +192,7 @@ function mockEnvironment() {
     gl_viewport(x, y, width, height) {
       calls.viewport.push([x, y, width, height]);
     },
+    gl_scissor(x, y, width, height) {},
     gl_blend_func(sf, df) {},
     gl_create_texture() {
       return nextHandle++;

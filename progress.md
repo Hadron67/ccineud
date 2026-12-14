@@ -21,7 +21,8 @@
 - `cargo check -p ccineud-wasm --no-default-features --features server --target wasm32-unknown-unknown`：通过。
 - `cargo xtask build`：两个 wasm 产物写入 `web/pkg/`。
 - `node web/smoke.mjs`：`smoke ok`；断言了 front/server 导入导出表、独立内存、`start/connect/tick`、空目录与文件名列表的完成、`SaveList` 编解码与协议路径排序、服务端在假文件系统上请求命名并写入 `saves/untitled 1-2.ce`、Front 产生的 Hello 经服务端 `post_stream` 得到非空响应，以及 Front 收到 Welcome 后发出 `ListSaves`。
-- `cargo fmt --all` 已执行；`cargo clippy -p ccineud-wasm --all-targets` 无新增 wasm 告警（client 既有 3 条框架期 lint 仍在）。
+- `cargo fmt --all --check`：通过；`cargo clippy -p ccineud-wasm --all-targets` 无新增 wasm 告警（client 既有 3 条框架期 lint 仍在）。
+- Edge（headless + CDP，`http://127.0.0.1:8099/`）实测通过：打开存档后视图只绘制在 `ViewPane` 内，左侧面板、工具栏、底部状态栏正常可见；放置模式下按住左键拖动可平移且不误放置，单击可放置元件；模拟运行/暂停、仿真时间更新、保存清除脏标记正常；单线图浅色底纸、文字方向与标签位置正常；关闭标签回欢迎页后存档列表正常显示；全程无错误浮层。为此补了视图裁剪与 UI 变换恢复、左键拖动平移、单线图底纸/文字翻正与状态栏间距的修正。
 
 ### 与文档/既有实现的偏移
 
@@ -33,8 +34,9 @@
 
 ### 未做/未验证
 
-- 文档的浏览器手动验收（`cargo xtask serve` 后用真实 WebGL2 检查新建、自动保存、OPFS 文件、拖放/接线、运行、刷新后打开、同名避让与失败注入）未在本会话执行：没有可用的浏览器工具；Node 冒烟只模拟了 WebGL 与文件导入。
+- 文档浏览器验收中与 OPFS 文件内容检查、页面刷新后重开、同名避让以及失败注入相关的步骤仍以单元测试和 Node 冒烟为主，未在 Edge 中逐项执行；Edge 验证覆盖了视图裁剪、拖动/放置、运行/保存/关闭标签/欢迎页列表与单线图显示。
 - 失败路径中的真实 OPFS 配额/权限/非安全上下文错误未在浏览器中注入验证；对应 worker 状态码与 main 失败应答由代码路径和单元/冒烟测试覆盖。
+- 单线图首次适应视图仍按元件位置包围盒而非符号 `bounds` 计算（既有偏移，未改动）；`另存为` 按钮保持禁用，按钮禁用态暂无独立外观。
 
 ## 上一轮：xtask 与浏览器验收
 

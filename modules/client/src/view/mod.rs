@@ -47,6 +47,8 @@ use crate::resources::Resources;
 pub const MIN_ZOOM: f32 = 0.05;
 /// Largest scale in logical pixels per metre the camera may reach.
 pub const MAX_ZOOM: f32 = 200.0;
+/// Pointer travel in logical pixels that turns a primary press into a pan.
+const DRAG_THRESHOLD: f32 = 4.0;
 /// Margin added to the scene depth range so geometry on the boundary survives
 /// clipping.
 const DEPTH_MARGIN: f32 = 2.0;
@@ -718,6 +720,8 @@ pub struct ViewState {
     pub tool: Tool,
     /// Gesture or wiring state in progress, if any.
     pub draft: Option<Draft>,
+    /// Position of a primary press that may still become a click or a pan.
+    press: Option<Vec2<f32>>,
     /// Whether the map camera was fitted once.
     fitted_map: bool,
     /// Whether the single-line camera was fitted once.
@@ -756,6 +760,7 @@ impl ViewState {
             hover: None,
             tool: Tool::Select,
             draft: None,
+            press: None,
             fitted_map: false,
             fitted_schematic: false,
         }
@@ -832,6 +837,18 @@ impl ViewState {
                                 .pan(Vec2::new(to.x - from.x, to.y - from.y));
                         }
                         self.draft = Some(Draft::Pan { last: *pos });
+                    } else if let Some(start) = self.press {
+                        if (*pos - start).length() > DRAG_THRESHOLD {
+                            self.press = None;
+                            if let (Some(from), Some(to)) = (
+                                ground_under(&projection, viewport, start),
+                                ground_under(&projection, viewport, *pos),
+                            ) {
+                                self.camera_mut(kind)
+                                    .pan(Vec2::new(to.x - from.x, to.y - from.y));
+                            }
+                            self.draft = Some(Draft::Pan { last: *pos });
+                        }
                     }
                 }
                 InputEvent::PointerButton {
@@ -845,25 +862,39 @@ impl ViewState {
                         PointerButton::Secondary => {
                             self.tool = Tool::Select;
                             self.draft = None;
+                            self.press = None;
                         }
                         PointerButton::Middle => {
+                            self.press = None;
                             self.draft = Some(Draft::Pan { last: *pos });
                         }
                         PointerButton::Primary => {
                             if modifiers.alt {
+                                self.press = None;
                                 self.draft = Some(Draft::Pan { last: *pos });
-                            } else if editable {
-                                self.primary_click(
-                                    viewport,
-                                    *pos,
-                                    kind,
-                                    document,
-                                    resources,
-                                    &projection,
-                                    &mut actions,
-                                );
+                            } else {
+                                self.press = Some(*pos);
                             }
                         }
+                    }
+                }
+                InputEvent::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.press.is_some() && !matches!(self.draft, Some(Draft::Pan { .. })) => {
+                    self.press = None;
+                    if editable {
+                        self.primary_click(
+                            viewport,
+                            *pos,
+                            kind,
+                            document,
+                            resources,
+                            &projection,
+                            &mut actions,
+                        );
                     }
                 }
                 InputEvent::PointerButton {
@@ -879,6 +910,7 @@ impl ViewState {
                 InputEvent::PointerLeft => {
                     self.hover = None;
                     self.draft = None;
+                    self.press = None;
                 }
                 InputEvent::Wheel { pos, delta, .. } if input.inside && viewport.contains(*pos) => {
                     if let Some(anchor) = ground_under(&projection, viewport, *pos) {
@@ -1130,7 +1162,7 @@ pub(crate) trait ViewRenderer: Painter + RenderApi {
 impl<'a, H: RenderApi + TextMetrics> ViewRenderer for HostPainter<'a, H> {
     /// Draws through the host API with the frame's resource pack.
     fn draw_view(&mut self, rect: Rect, view: &ViewState, document: ViewDocument<'_>) {
-        let (api, resources) = self.view_target();
+        let (api, resources) = self.view_target(rect);
         view.render(view.kind, api, rect, document, resources);
     }
 }
@@ -1455,12 +1487,20 @@ mod tests {
         let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
         let mut state = InputState::new();
-        let events = [InputEvent::PointerButton {
-            pos: Vec2::new(400.0, 300.0),
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        }];
+        let events = [
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
         for event in &events {
             state.update(event);
         }
@@ -1498,12 +1538,20 @@ mod tests {
         let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
         let mut state = InputState::new();
-        let click = [InputEvent::PointerButton {
-            pos: Vec2::new(400.0, 300.0),
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        }];
+        let click = [
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
         for event in &click {
             state.update(event);
         }
@@ -1597,6 +1645,91 @@ mod tests {
             true,
         );
         assert_eq!(view.tool, super::Tool::Select);
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn a_primary_drag_pans_with_the_select_tool() {
+        let mut view = ViewState::new();
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let viewport = pane(800.0, 600.0);
+        let mut state = InputState::new();
+        let events = [
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            InputEvent::PointerButton {
+                pos: Vec2::new(420.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let center = view.map_camera.center;
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert!(actions.is_empty());
+        assert!(view.map_camera.center != center);
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn a_primary_drag_pans_instead_of_placing_with_a_placement_tool() {
+        let mut view = ViewState::new();
+        view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
+        let world = empty_world();
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let viewport = pane(800.0, 600.0);
+        let mut state = InputState::new();
+        let events = [
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            InputEvent::PointerButton {
+                pos: Vec2::new(420.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let center = view.map_camera.center;
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert!(actions.is_empty(), "a drag does not place an element");
+        assert!(view.map_camera.center != center);
         assert!(view.draft.is_none());
     }
 

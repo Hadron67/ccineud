@@ -21,7 +21,7 @@ use ccineud_common::world::terrain::Terrain;
 use ccineud_common::world::{DocId, SimState, World};
 use ccineud_ui::TextMetrics;
 use ccineud_util::input::{Modifiers, PointerButton};
-use ccineud_util::math::{Rgba, Vec2};
+use ccineud_util::math::{Rect, Rgba, Vec2};
 use ccineud_util::str::Str;
 
 /// A host that records the drawing calls of one frame.
@@ -50,6 +50,8 @@ impl RenderApi for RecordingHost {
     fn set_depth_test(&mut self, enabled: bool) {
         self.depths.push(enabled);
     }
+
+    fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
     fn draw(&mut self, _primitive: Primitive, vertices: &[Vertex]) {
         if !vertices.is_empty() {
@@ -263,6 +265,12 @@ fn palette_and_view_clicks_send_a_placement_request() {
             pos: Vec2::new(400.0, 150.0),
             button: PointerButton::Primary,
             pressed: true,
+            modifiers: Modifiers::NONE,
+        }),
+        ClientEvent::Input(InputEvent::PointerButton {
+            pos: Vec2::new(400.0, 150.0),
+            button: PointerButton::Primary,
+            pressed: false,
             modifiers: Modifiers::NONE,
         }),
     ];

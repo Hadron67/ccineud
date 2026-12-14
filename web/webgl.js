@@ -222,6 +222,9 @@ export function createWebGLImports(gl, options) {
     gl_viewport(x, y, w, h) {
       gl.viewport(x, y, w, h);
     },
+    gl_scissor(x, y, w, h) {
+      gl.scissor(x, y, w, h);
+    },
     gl_blend_func(sf, df) {
       gl.blendFunc(sf, df);
     },

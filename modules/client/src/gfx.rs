@@ -279,6 +279,14 @@ pub trait RenderApi {
     /// Enables or disables depth testing.
     fn set_depth_test(&mut self, enabled: bool);
 
+    /// Limits later drawing to `rect` in logical pixels, or to the whole
+    /// window when `None`.
+    ///
+    /// The rectangle uses the window's top-left origin with y pointing down,
+    /// like [`screen_transform`]; a backend clips rasterized pixels outside it
+    /// without changing the transform.
+    fn set_scissor(&mut self, rect: Option<Rect>);
+
     /// Submits one non-indexed batch of vertices.
     fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]);
 
@@ -322,6 +330,8 @@ pub struct HostPainter<'a, H: RenderApi> {
     resources: &'a Resources,
     /// Whether the screen transform and depth state are current.
     ui_valid: bool,
+    /// Clip-space correction that maps one view's pane to the window.
+    clip: Option<Mat4>,
 }
 
 impl<'a, H: RenderApi> HostPainter<'a, H> {
@@ -332,6 +342,7 @@ impl<'a, H: RenderApi> HostPainter<'a, H> {
             viewport,
             resources,
             ui_valid: false,
+            clip: None,
         };
         painter.ensure_ui();
         painter
@@ -349,8 +360,14 @@ impl<'a, H: RenderApi> HostPainter<'a, H> {
     ///
     /// The resource reference is independent of the borrow of the painter, so
     /// the caller may use both at once.
-    pub(crate) fn view_target(&mut self) -> (&mut dyn RenderApi, &'a Resources) {
-        (self.api, self.resources)
+    pub(crate) fn view_target(&mut self, pane: Rect) -> (&mut dyn RenderApi, &'a Resources) {
+        let resources = self.resources;
+        self.clip = screen_transform(pane)
+            .inverse()
+            .map(|inverse| screen_transform(self.viewport).mul(inverse));
+        self.ui_valid = false;
+        self.api.set_scissor(Some(pane));
+        (self, resources)
     }
 
     /// Restores the screen transform and depth state when a view changed them.
@@ -358,8 +375,10 @@ impl<'a, H: RenderApi> HostPainter<'a, H> {
         if self.ui_valid {
             return;
         }
+        self.clip = None;
         self.api.set_transform(&screen_transform(self.viewport));
         self.api.set_depth_test(false);
+        self.api.set_scissor(None);
         self.ui_valid = true;
     }
 }
@@ -445,7 +464,11 @@ impl<H: RenderApi> RenderApi for HostPainter<'_, H> {
 
     /// Sets the view matrix and marks the UI state stale.
     fn set_transform(&mut self, transform: &Mat4) {
-        self.api.set_transform(transform);
+        let transform = match self.clip {
+            Some(clip) => clip.mul(*transform),
+            None => *transform,
+        };
+        self.api.set_transform(&transform);
         self.ui_valid = false;
     }
 
@@ -453,6 +476,11 @@ impl<H: RenderApi> RenderApi for HostPainter<'_, H> {
     fn set_depth_test(&mut self, enabled: bool) {
         self.api.set_depth_test(enabled);
         self.ui_valid = false;
+    }
+
+    /// Forwards the scissor rectangle to the host renderer.
+    fn set_scissor(&mut self, rect: Option<Rect>) {
+        self.api.set_scissor(rect);
     }
 
     /// Forwards to the host renderer.
@@ -483,7 +511,9 @@ mod tests {
     #[derive(Default)]
     struct RecordingApi {
         transforms: usize,
+        matrices: Vec<Mat4>,
         depth_calls: Vec<bool>,
+        scissors: Vec<Option<Rect>>,
         clears: usize,
         draws: usize,
     }
@@ -502,12 +532,17 @@ mod tests {
             self.clears += 1;
         }
 
-        fn set_transform(&mut self, _transform: &Mat4) {
+        fn set_transform(&mut self, transform: &Mat4) {
             self.transforms += 1;
+            self.matrices.push(*transform);
         }
 
         fn set_depth_test(&mut self, enabled: bool) {
             self.depth_calls.push(enabled);
+        }
+
+        fn set_scissor(&mut self, rect: Option<Rect>) {
+            self.scissors.push(rect);
         }
 
         fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {
@@ -641,6 +676,7 @@ mod tests {
             vec![false, true, false],
             "the view may enable depth; the painter disables it again"
         );
+        assert_eq!(api.scissors, vec![None, None]);
     }
 
     #[test]
@@ -665,6 +701,39 @@ mod tests {
         let painter = HostPainter::new(&mut api, viewport(10.0, 10.0), &resources);
 
         assert!(painter.resources().element_meta("missing").is_none());
+    }
+
+    #[test]
+    fn a_view_transform_is_clipped_to_its_pane_and_the_ui_is_restored() {
+        let mut api = RecordingApi::default();
+        let resources = empty_resources();
+        let window = viewport(200.0, 100.0);
+        let pane = Rect {
+            min: Vec2::new(50.0, 25.0),
+            max: Vec2::new(150.0, 75.0),
+        };
+        {
+            let mut painter = HostPainter::new(&mut api, window, &resources);
+            {
+                let (view, _) = painter.view_target(pane);
+                view.set_transform(&Mat4::IDENTITY);
+            }
+            painter.rect(
+                Rect {
+                    min: Vec2::ZERO,
+                    max: Vec2::new(10.0, 10.0),
+                },
+                Rgba::WHITE,
+            );
+        }
+        assert_eq!(api.matrices.len(), 3);
+        assert_matrix_close(api.matrices[1], Mat4::scale(0.5, 0.5, 1.0));
+        assert_matrix_close(api.matrices[2], screen_transform(window));
+        assert_eq!(
+            api.scissors,
+            vec![None, Some(pane), None],
+            "the view is scissored to its pane and the UI restores the window"
+        );
     }
 
     fn assert_matrix_close(left: Mat4, right: Mat4) {

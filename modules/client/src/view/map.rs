@@ -976,6 +976,8 @@ mod tests {
             self.depth.push(enabled);
         }
 
+        fn set_scissor(&mut self, _rect: Option<Rect>) {}
+
         fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
             self.draws.push((primitive, vertices.len()));
         }

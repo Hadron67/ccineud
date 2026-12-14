@@ -17,7 +17,7 @@ use ccineud_client::input::InputEvent;
 use ccineud_client::resources::builtin_pack;
 use ccineud_client::Client;
 use ccineud_ui::paint::{Size, TextMetrics};
-use ccineud_util::math::{Rgba, Vec2};
+use ccineud_util::math::{Rect, Rgba, Vec2};
 
 mod abi;
 mod imports;
@@ -49,6 +49,10 @@ impl RenderApi for FrontHost {
 
     fn set_depth_test(&mut self, enabled: bool) {
         self.renderer.set_depth_test(enabled);
+    }
+
+    fn set_scissor(&mut self, rect: Option<Rect>) {
+        self.renderer.set_scissor(rect);
     }
 
     fn draw(&mut self, primitive: Primitive, vertices: &[ccineud_client::gfx::Vertex]) {

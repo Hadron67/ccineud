@@ -1648,7 +1648,7 @@ impl Default for LogPanel {
 
 /// Bottom status line.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = row, align = center)]
+#[ui(event_ctx = ShellState, layout = row, align = center, gap = 16.0)]
 struct StatusBar {
     #[ui(widget)]
     path: Label,
@@ -2699,13 +2699,21 @@ mod tests {
             proto_setup(screen);
             (screen.data.doc, screen.middle.view.rect)
         };
-        let event = ClientEvent::Input(InputEvent::PointerButton {
-            pos: pane.center(),
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        });
-        shell.route_view(&[event], &resources, false);
+        let events = [
+            ClientEvent::Input(InputEvent::PointerButton {
+                pos: pane.center(),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }),
+            ClientEvent::Input(InputEvent::PointerButton {
+                pos: pane.center(),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }),
+        ];
+        shell.route_view(&events, &resources, false);
 
         assert!(!shell.state.commands.is_empty());
         assert_eq!(doc, DocId::new(1));
@@ -2887,6 +2895,8 @@ mod tests {
 
         fn set_depth_test(&mut self, _enabled: bool) {}
 
+        fn set_scissor(&mut self, _rect: Option<Rect>) {}
+
         fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
 
         fn draw_text(&mut self, _text: &TextRun<'_>) {}
@@ -2918,6 +2928,8 @@ mod tests {
         fn set_transform(&mut self, _transform: &Mat4) {}
 
         fn set_depth_test(&mut self, _enabled: bool) {}
+
+        fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
         fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
 

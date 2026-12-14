@@ -52,6 +52,8 @@ pub const LINK_STATUS: u32 = 0x8B82;
 pub const BLEND: u32 = 0x0BE2;
 /// `gl.DEPTH_TEST`.
 pub const DEPTH_TEST: u32 = 0x0B71;
+/// `gl.SCISSOR_TEST`.
+pub const SCISSOR_TEST: u32 = 0x0C11;
 /// `gl.SRC_ALPHA`.
 pub const SRC_ALPHA: u32 = 0x0302;
 /// `gl.ONE_MINUS_SRC_ALPHA`.

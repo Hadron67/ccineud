@@ -19,7 +19,7 @@ use ccineud_common::world::terrain::Terrain;
 use ccineud_common::world::{DocId, SimState};
 use ccineud_ui::TextMetrics;
 use ccineud_util::input::{Modifiers, PointerButton};
-use ccineud_util::math::{Rgba, Vec2};
+use ccineud_util::math::{Rect, Rgba, Vec2};
 use ccineud_util::str::Str;
 
 /// A host that records drawing text and the outgoing protocol bytes.
@@ -44,6 +44,8 @@ impl RenderApi for RecordingHost {
     fn set_transform(&mut self, _transform: &Mat4) {}
 
     fn set_depth_test(&mut self, _enabled: bool) {}
+
+    fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
     fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
 

@@ -54,6 +54,10 @@ impl RenderApi for RecordingHost {
         self.calls.push("set_depth_test");
     }
 
+    fn set_scissor(&mut self, _rect: Option<Rect>) {
+        self.calls.push("set_scissor");
+    }
+
     fn draw(&mut self, _primitive: Primitive, vertices: &[Vertex]) {
         if !vertices.is_empty() {
             self.calls.push("draw");

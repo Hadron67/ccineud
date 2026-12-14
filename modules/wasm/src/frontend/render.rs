@@ -14,7 +14,7 @@
 use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextAlign, TextRun, Vertex, Viewport};
 use ccineud_client::host::CursorIcon;
 use ccineud_ui::paint::{Size, TextMetrics};
-use ccineud_util::math::Rgba;
+use ccineud_util::math::{Rect, Rgba};
 
 use crate::frontend::abi;
 use crate::frontend::imports;
@@ -100,6 +100,7 @@ impl TextTexture {
 pub struct Renderer {
     transform: [f32; 16],
     depth: bool,
+    scissor: Option<Rect>,
     viewport: Viewport,
     shape_program: u32,
     text_program: u32,
@@ -134,6 +135,7 @@ impl Renderer {
         Ok(Renderer {
             transform: matrix_values(&Mat4::IDENTITY),
             depth: false,
+            scissor: None,
             viewport: Viewport::default(),
             shape_program,
             text_program,
@@ -156,6 +158,48 @@ impl Renderer {
         } else {
             imports::disable(abi::DEPTH_TEST);
         }
+    }
+
+    /// Applies the recorded scissor rectangle to the GL context.
+    ///
+    /// The logical window rectangle has its origin at the top left; GL scissor
+    /// boxes are in framebuffer pixels with the origin at the bottom left.
+    fn apply_scissor(&self) {
+        let Some(rect) = self.scissor else {
+            imports::disable(abi::SCISSOR_TEST);
+            return;
+        };
+        let scale = self.viewport.scale;
+        let width = self.viewport.width * scale;
+        let height = self.viewport.height * scale;
+        let finite = rect.min.x.is_finite()
+            && rect.min.y.is_finite()
+            && rect.max.x.is_finite()
+            && rect.max.y.is_finite()
+            && scale.is_finite()
+            && width.is_finite()
+            && height.is_finite();
+        if !finite {
+            imports::disable(abi::SCISSOR_TEST);
+            return;
+        }
+        let clamp = |value: f32, max: f32| value.max(0.0).min(max);
+        let left = clamp((rect.min.x * scale).floor(), width);
+        let right = clamp((rect.max.x * scale).ceil(), width);
+        let bottom = clamp(
+            ((self.viewport.height - rect.max.y) * scale).floor(),
+            height,
+        );
+        let top = clamp(((self.viewport.height - rect.min.y) * scale).ceil(), height);
+        let scissor_width = (right - left).max(0.0);
+        let scissor_height = (top - bottom).max(0.0);
+        imports::scissor(
+            left as i32,
+            bottom as i32,
+            scissor_width as i32,
+            scissor_height as i32,
+        );
+        imports::enable(abi::SCISSOR_TEST);
     }
 
     /// Returns the texture of one text run and its logical metrics, creating
@@ -301,6 +345,7 @@ fn create_mesh(attributes: &[(u32, i32, i32)], stride: i32) -> Option<(u32, u32)
 
 impl RenderApi for Renderer {
     fn clear(&mut self, color: Rgba) {
+        imports::disable(abi::SCISSOR_TEST);
         let components = abi::color(color);
         imports::clear_color(components[0], components[1], components[2], components[3]);
         imports::clear(abi::COLOR_BUFFER_BIT | abi::DEPTH_BUFFER_BIT);
@@ -312,6 +357,10 @@ impl RenderApi for Renderer {
 
     fn set_depth_test(&mut self, enabled: bool) {
         self.depth = enabled;
+    }
+
+    fn set_scissor(&mut self, rect: Option<Rect>) {
+        self.scissor = rect;
     }
 
     fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
@@ -344,6 +393,7 @@ impl RenderApi for Renderer {
         imports::use_program(self.shape_program);
         imports::uniform_matrix_4fv(self.shape_transform, &self.transform);
         self.apply_depth();
+        self.apply_scissor();
         imports::draw_arrays(mode, 0, (self.vertex_buf.len() / 8) as i32);
     }
 
@@ -392,6 +442,7 @@ impl RenderApi for Renderer {
         imports::use_program(self.text_program);
         imports::uniform_matrix_4fv(self.text_transform, &self.transform);
         self.apply_depth();
+        self.apply_scissor();
         imports::draw_arrays(abi::TRIANGLES, 0, (self.vertex_buf.len() / 8) as i32);
     }
 }
@@ -409,6 +460,7 @@ impl Renderer {
     /// Applies the viewport of one display frame to the GL context.
     pub fn begin_frame(&mut self, viewport: Viewport) {
         self.viewport = viewport;
+        self.scissor = None;
         let width = viewport.width * viewport.scale;
         let height = viewport.height * viewport.scale;
         if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() {

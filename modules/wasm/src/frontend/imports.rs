@@ -42,6 +42,7 @@ extern "C" {
     fn gl_clear_color(r: f32, g: f32, b: f32, a: f32);
     fn gl_clear(mask: u32);
     fn gl_viewport(x: i32, y: i32, w: i32, h: i32);
+    fn gl_scissor(x: i32, y: i32, w: i32, h: i32);
     fn gl_blend_func(sf: u32, df: u32);
     fn gl_create_texture() -> u32;
     fn gl_bind_texture(target: u32, texture: u32);
@@ -209,6 +210,11 @@ pub fn clear(mask: u32) {
 /// Sets the pixel viewport.
 pub fn viewport(x: i32, y: i32, w: i32, h: i32) {
     unsafe { gl_viewport(x, y, w, h) }
+}
+
+/// Sets the scissor rectangle in framebuffer pixels.
+pub fn scissor(x: i32, y: i32, w: i32, h: i32) {
+    unsafe { gl_scissor(x, y, w, h) }
 }
 
 /// Sets the blend factors.

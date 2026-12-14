@@ -21,7 +21,7 @@ use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
-use crate::gfx::{Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
+use crate::gfx::{screen_transform, Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
 use crate::resources::Resources;
 use crate::view::{
     draw_triangles, element_symbol, push_rect, push_rect_outline, push_segment,
@@ -66,6 +66,9 @@ const OPEN_PORT_INK: Rgba = Rgba::rgb(120, 120, 120);
 
 /// Ink of the placeholder symbol and its stable-key label.
 const PLACEHOLDER_INK: Rgba = Rgba::rgb(150, 80, 80);
+
+/// Paper colour of the single-line diagram behind its dark ink.
+const PAPER: Rgba = Rgba::rgb(230, 234, 240);
 
 /// Overlay colour of the selection: bright blue.
 const SELECTION_INK: Rgba = Rgba::rgb(48, 120, 240);
@@ -125,15 +128,19 @@ pub(crate) fn render(
         return;
     }
     host.set_depth_test(false);
+    host.set_transform(&screen_transform(viewport));
+    let mut background = Vec::new();
+    push_rect(&mut background, viewport, PAPER);
+    draw_triangles(host, &background);
     let projection = view_projection(view, viewport, document, resources);
     host.set_transform(&projection);
     let world = document.world;
 
     draw_lines(host, world, resources);
-    draw_elements(host, world, resources);
+    draw_elements(host, &projection, world, resources);
     draw_draft(host, view, world, resources);
     draw_overlay(host, view, world, resources);
-    draw_labels(host, view, world, resources);
+    draw_labels(host, &projection, view, world, resources);
 }
 
 /// Draws the routes, the element-to-line connectors and the terminal nodes.
@@ -171,7 +178,12 @@ fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
 }
 
 /// Draws every element symbol, port marker or placeholder.
-fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+fn draw_elements(
+    host: &mut dyn RenderApi,
+    projection: &Mat4,
+    world: &World,
+    resources: &Resources,
+) {
     let mut markers = Vec::new();
     for (index, element) in world.data.elements.iter() {
         let id = Id::new(index);
@@ -180,6 +192,7 @@ fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources)
                 for shape in &variant.shapes {
                     replay_shape(
                         host,
+                        projection,
                         element.schematic,
                         &shape.draw_insts,
                         &element.params,
@@ -206,9 +219,13 @@ fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources)
             None => {
                 let rect = placeholder_rect(element.schematic.pos);
                 push_rect_outline(&mut markers, rect, OVERLAY_WIDTH, PLACEHOLDER_INK);
-                let anchor = Vec2::new(element.schematic.pos.x, rect.min.y - LABEL_GAP);
+                let anchor = Vec2::new(
+                    element.schematic.pos.x,
+                    rect.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE,
+                );
                 draw_label(
                     host,
+                    projection,
                     anchor,
                     element_key(world, element.proto),
                     ELEMENT_LABEL_SIZE,
@@ -229,6 +246,7 @@ fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources)
 /// `Text` are self-contained and are drawn where they appear.
 fn replay_shape(
     host: &mut dyn RenderApi,
+    projection: &Mat4,
     placement: SchematicPlacement,
     draw_insts: &[DrawInst],
     params: &[Value],
@@ -319,6 +337,7 @@ fn replay_shape(
                 let text = build_label(label, params, resources);
                 draw_label(
                     host,
+                    projection,
                     transform_schematic(placement, *pos),
                     &text,
                     *size,
@@ -590,7 +609,13 @@ fn elements_overlay(
 ///
 /// Below [`LABEL_ZOOM`] only selected or hovered objects are labelled, so a
 /// zoomed-out diagram stays readable.
-fn draw_labels(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
+fn draw_labels(
+    host: &mut dyn RenderApi,
+    projection: &Mat4,
+    view: &ViewState,
+    world: &World,
+    resources: &Resources,
+) {
     let show_all = view.camera(ViewKind::Schematic).zoom >= LABEL_ZOOM;
     for (index, element) in world.data.elements.iter() {
         let id = Id::new(index);
@@ -600,10 +625,14 @@ fn draw_labels(host: &mut dyn RenderApi, view: &ViewState, world: &World, resour
         let Some(variant) = element_symbol(world, resources, id) else {
             continue;
         };
-        let local = Vec2::new(variant.bounds.center().x, variant.bounds.min.y - LABEL_GAP);
+        let local = Vec2::new(
+            variant.bounds.center().x,
+            variant.bounds.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE,
+        );
         let anchor = transform_schematic(element.schematic, local);
         draw_label(
             host,
+            projection,
             anchor,
             element_name(world, resources, element),
             ELEMENT_LABEL_SIZE,
@@ -622,6 +651,7 @@ fn draw_labels(host: &mut dyn RenderApi, view: &ViewState, world: &World, resour
         let anchor = Vec2::new(midpoint.x, midpoint.y + LABEL_GAP);
         draw_label(
             host,
+            projection,
             anchor,
             line_name(world, resources, line),
             LINE_LABEL_SIZE,
@@ -720,6 +750,7 @@ fn port_is_connected(world: &World, port: ElementPortRef) -> bool {
 /// Submits one text run in the current space, skipping empty text.
 fn draw_label(
     host: &mut dyn RenderApi,
+    projection: &Mat4,
     pos: Vec2<f32>,
     text: &str,
     size: f32,
@@ -729,6 +760,10 @@ fn draw_label(
     if text.is_empty() {
         return;
     }
+    let flip = Mat4::translation(pos.x, pos.y, 0.0)
+        .mul(Mat4::scale(1.0, -1.0, 1.0))
+        .mul(Mat4::translation(-pos.x, -pos.y, 0.0));
+    host.set_transform(&projection.mul(flip));
     host.draw_text(&TextRun {
         pos: Vec4::point(pos.x, pos.y, 0.0),
         text,
@@ -736,6 +771,7 @@ fn draw_label(
         color,
         align,
     });
+    host.set_transform(projection);
 }
 
 #[cfg(test)]
@@ -790,6 +826,8 @@ mod tests {
         fn set_depth_test(&mut self, enabled: bool) {
             self.depth.push(enabled);
         }
+
+        fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
         fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
             match primitive {
@@ -956,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_document_draws_nothing_and_does_not_panic() {
+    fn an_empty_document_draws_only_the_paper_and_does_not_panic() {
         let world = World::new(power_pack(element_def(0), None));
         let ids = DocumentIds::new();
         let resources = empty_resources();
@@ -968,11 +1006,12 @@ mod tests {
             document(&world, &ids),
             &resources,
         );
-        assert!(api.triangles.is_empty());
+        assert_eq!(api.triangles.len(), 1, "the background covers the pane");
+        assert_eq!(api.triangles[0].len(), 6);
         assert!(api.lines.is_empty());
         assert!(api.texts.is_empty());
         assert_eq!(api.depth, vec![false]);
-        assert_eq!(api.transforms, 1);
+        assert_eq!(api.transforms, 2);
     }
 
     #[test]
