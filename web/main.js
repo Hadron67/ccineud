@@ -1,9 +1,11 @@
 // Page bootstrap of the ccineud client.
 //
-// The page only adapts the browser to the wasm ABI: it creates the WebGL2
-// context, instantiates `ccineud-front.wasm` with the imports from `webgl.js`,
-// forwards resize and pointer events in logical CSS pixels, and runs one
-// `ccineud_frame` per animation frame. All drawing state lives in wasm.
+// The page adapts the browser to the wasm ABI: it creates the WebGL2 context,
+// instantiates `ccineud-front.wasm` with the imports from `webgl.js`, forwards
+// resize and pointer events in logical CSS pixels, runs one `ccineud_frame` per
+// animation frame, and bridges raw protocol byte streams between the front-end
+// wasm and the server worker. All drawing state lives in wasm; the page never
+// parses protocol messages.
 
 import { createWebGLImports } from "./webgl.js";
 
@@ -12,6 +14,7 @@ const errorBox = document.getElementById("error");
 
 let exports = null;
 let memory = null;
+let worker = null;
 let scale = 1;
 let running = false;
 let frameHandle = 0;
@@ -22,6 +25,13 @@ function fail(message) {
     cancelAnimationFrame(frameHandle);
     frameHandle = 0;
   }
+  errorBox.textContent = message;
+  errorBox.hidden = false;
+}
+
+// Shows the error overlay while keeping the current frame loop alive, so a
+// read-only session can still render its last state.
+function showError(message) {
   errorBox.textContent = message;
   errorBox.hidden = false;
 }
@@ -38,6 +48,43 @@ function call(name, ...args) {
     fail(`调用 ${name} 失败：${error}`);
     return -1;
   }
+}
+
+// Hands one encoded stream from the server worker to the front-end wasm through
+// the controlled input buffer. No other wasm export runs between `reserve` and
+// `message`, and the context is read again after `reserve` because a resize may
+// have grown the memory.
+function deliverToFront(data) {
+  if (!exports) {
+    return;
+  }
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const len = bytes.byteLength;
+  if (len > 0) {
+    const ptr = exports.ccineud_input_reserve(len);
+    if (ptr === 0) {
+      fail("无法为入站字节流分配内存。");
+      return;
+    }
+    new Uint8Array(memory.buffer, ptr, len).set(bytes);
+  }
+  const status = exports.ccineud_input_message(len);
+  if (status !== 0) {
+    fail(`ccineud_input_message 失败（状态 ${status}）。`);
+  }
+}
+
+// `post_stream` import of the front-end wasm: passes one outbound byte stream
+// to the server worker. The bytes are copied out of wasm memory immediately.
+function postStream(ptr, len) {
+  if (!worker) {
+    return;
+  }
+  if (len === 0) {
+    return;
+  }
+  const bytes = new Uint8Array(memory.buffer, ptr, len).slice();
+  worker.postMessage({ type: "stream", data: bytes.buffer }, [bytes.buffer]);
 }
 
 function applySize() {
@@ -80,20 +127,31 @@ function pointerButton(event) {
 
 function startWorker() {
   try {
-    const worker = new Worker("./worker.js");
+    worker = new Worker("./worker.js");
     worker.onmessage = (event) => {
       const data = event.data;
-      if (data && data.type === "ready") {
+      if (!data) {
+        return;
+      }
+      if (data.type === "ready") {
         window.__ccineudWorkerReady = true;
-      } else if (data && data.type === "error") {
-        console.warn("ccineud worker:", data.message);
+        call("ccineud_worker_connected");
+      } else if (data.type === "stream") {
+        deliverToFront(data.data);
+      } else if (data.type === "closed") {
+        call("ccineud_worker_disconnected");
+      } else if (data.type === "error") {
+        showError(`ccineud worker：${data.message}`);
+        call("ccineud_worker_disconnected");
       }
     };
     worker.onerror = (event) => {
-      console.warn("ccineud worker failed:", event.message || event);
+      showError(`ccineud worker 失败：${event.message || event}`);
+      call("ccineud_worker_disconnected");
     };
   } catch (error) {
-    console.warn("ccineud worker failed:", error);
+    showError(`ccineud worker 启动失败：${error}`);
+    call("ccineud_worker_disconnected");
   }
 }
 
@@ -192,7 +250,9 @@ async function main() {
     canvas,
   });
   try {
-    const { instance } = await WebAssembly.instantiate(bytes, { env: imports });
+    const { instance } = await WebAssembly.instantiate(bytes, {
+      env: { ...imports, post_stream: postStream },
+    });
     memory = instance.exports.memory;
     exports = instance.exports;
   } catch (error) {
@@ -210,6 +270,7 @@ async function main() {
   // between `applySize` and `init` cannot leave a stale viewport behind.
   call("ccineud_resize", size.width, size.height, scale);
 
+  window.__ccineudWorkerReady = false;
   window.__ccineud = { exports, frameCount: 0 };
   document.body.dataset.status = "ready";
   bindInput();

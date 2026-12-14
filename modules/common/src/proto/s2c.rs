@@ -186,6 +186,19 @@ pub enum ServerToClient {
         /// English fallback, used when the client has no translation for `code`.
         message: Box<str>,
     },
+    /// Reply to a save-list request.
+    ///
+    /// On success `paths` holds the protocol paths under `saves/` in ascending
+    /// path order; on failure `paths` is empty and `error` names the reason. A
+    /// failed list never closes the session.
+    SaveList {
+        /// Request being answered.
+        request: RequestId,
+        /// Protocol paths under `saves/`.
+        paths: Vec<String>,
+        /// Failure reason, or `None` on success.
+        error: Option<Box<str>>,
+    },
 }
 
 /// One document-level change.
@@ -348,6 +361,16 @@ impl Encode for ServerToClient {
                 code.encode(sink)?;
                 message.as_ref().encode(sink)
             }
+            ServerToClient::SaveList {
+                request,
+                paths,
+                error,
+            } => {
+                13u8.encode(sink)?;
+                request.encode(sink)?;
+                paths.encode(sink)?;
+                encode_opt_str(error.as_deref(), sink)
+            }
         }
     }
 }
@@ -412,6 +435,11 @@ impl Decode for ServerToClient {
                 path: String::decode(source)?.into_boxed_str(),
                 code: u16::decode(source)?,
                 message: String::decode(source)?.into_boxed_str(),
+            }),
+            13 => Ok(ServerToClient::SaveList {
+                request: RequestId::decode(source)?,
+                paths: Vec::<String>::decode(source)?,
+                error: decode_opt_str(source)?,
             }),
             _ => Err(CodecError::Malformed),
         }

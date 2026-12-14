@@ -13,7 +13,6 @@ use ccineud_common::proto::{ObjRef, RequestId, PROTOCOL_VERSION};
 use ccineud_common::registry::tile::TileStateId;
 use ccineud_common::world::terrain::TilePos;
 use ccineud_common::world::{DocId, SimState};
-use ccineud_main::content::BuiltinProvider;
 use ccineud_main::host::HostEvent;
 use ccineud_util::io::Decode;
 use ccineud_util::math::Vec2;
@@ -26,7 +25,7 @@ use harness::{Client, Harness, ELEMENT_BUS, PACK, PRESET_FLAT};
 /// The harness already decoded the same bytes into [`Inbox`](harness::Inbox)
 /// values; this second view keeps the arrival order, which the per-variant
 /// queries of `Inbox` intentionally hide.
-fn sent_messages(h: &Harness<'_>, client: Client) -> Vec<ServerToClient> {
+fn sent_messages(h: &Harness, client: Client) -> Vec<ServerToClient> {
     let mut splitter = Splitter::new();
     let mut packets: Vec<Vec<u8>> = Vec::new();
     splitter
@@ -49,12 +48,7 @@ fn packet(payload: &[u8]) -> Box<[u8]> {
 
 /// Creates one element through the ordering harness helpers and returns its
 /// identity.
-fn create_element(
-    h: &mut Harness<'_>,
-    client: Client,
-    doc: DocId,
-    index: u32,
-) -> (RequestId, ObjRef) {
+fn create_element(h: &mut Harness, client: Client, doc: DocId, index: u32) -> (RequestId, ObjRef) {
     let (transform, schematic) = h.placement(index);
     let request = h.edit(
         client,
@@ -82,8 +76,7 @@ fn create_element(
 /// iteration queues no host request and sends no frame.
 #[test]
 fn game_loads_the_builtin_pack_and_starts_empty() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let packs = h.game().packs();
     assert_eq!(packs.len(), 1, "exactly the built-in pack is loaded");
@@ -124,8 +117,7 @@ fn game_loads_the_builtin_pack_and_starts_empty() {
 /// ready afterwards: a following `Ping` is answered.
 #[test]
 fn the_handshake_sends_welcome_and_the_content_catalog() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect();
     h.hello(client);
@@ -170,8 +162,7 @@ fn the_handshake_sends_welcome_and_the_content_catalog() {
 /// the workspace is untouched and another session can still handshake.
 #[test]
 fn a_protocol_version_mismatch_closes_the_session() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let rejected = h.connect();
     h.deliver(
@@ -213,8 +204,7 @@ fn a_protocol_version_mismatch_closes_the_session() {
 /// produced.
 #[test]
 fn a_command_before_hello_is_fatal() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let rejected = h.connect();
     let request = h.request_id();
@@ -263,8 +253,7 @@ fn a_command_before_hello_is_fatal() {
 /// issue a command successfully.
 #[test]
 fn a_malformed_frame_is_fatal_for_that_session_only() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let healthy = h.connect_ready();
     let doc = h.new_document(healthy, PACK, Some(PRESET_FLAT));
@@ -301,8 +290,7 @@ fn a_malformed_frame_is_fatal_for_that_session_only() {
 /// unaffected.
 #[test]
 fn an_oversized_inbound_frame_is_fatal() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let unlimited = h.connect_ready();
     h.set_limits(PacketLimits {
@@ -343,8 +331,7 @@ fn an_oversized_inbound_frame_is_fatal() {
 /// mark any document dirty.
 #[test]
 fn ping_is_answered_with_pong() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -391,8 +378,7 @@ fn ping_is_answered_with_pong() {
 /// idle iterations advance no tick at all.
 #[test]
 fn an_idle_tick_sends_nothing() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let request = h.request_id();
@@ -444,8 +430,7 @@ fn an_idle_tick_sends_nothing() {
 /// history of edits.
 #[test]
 fn a_late_session_receives_the_whole_snapshot() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let first = h.connect_ready();
     let doc = h.new_document(first, PACK, Some(PRESET_FLAT));
@@ -563,8 +548,7 @@ fn a_late_session_receives_the_whole_snapshot() {
 /// the game and no completion is needed.
 #[test]
 fn shutdown_closes_every_session_and_drops_pending_requests() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let first = h.connect_ready();
     let second = h.connect_ready();
@@ -628,8 +612,7 @@ fn identical_event_scripts_produce_identical_bytes() {
 /// Runs one fixed script on a fresh harness and returns the complete outbound
 /// stream of every connection.
 fn run_determinism_script() -> Vec<(u32, Vec<u8>)> {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let first = h.connect_ready();
     let doc = h.new_document(first, PACK, Some(PRESET_FLAT));

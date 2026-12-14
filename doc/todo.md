@@ -79,14 +79,14 @@
 - 影响：`modules/common/src/expression.rs`、`modules/common/src/registry/element.rs`、`modules/common/src/registry/line.rs`、`doc/implementations.md`。
 - 验收：内容校验能拒绝未绑定符号/输出数量不符；帧值按定义可解释；线长等派生参数不可直接写。
 
-## 文件列表与打开进度
+## 最近文件与打开进度
 
 **状态**：`open`
 
-- 内容：应用存储中的存档列表、最近文件、打开进度。
-- 原因：首版文件接口只做单文件读写；文件列表涉及宿主存储枚举与 UI 语义。
-- 当前替代：只支持按路径 `OpenDocument`/`Save`；`OpenProgress` 已从协议删除。
-- 前置条件：确定宿主存储的目录模型、文件元数据与跨平台实现。
+- 内容：最近文件、打开进度。
+- 原因：存档列表已由 `ListSaves`/`SaveList` 与欢迎页 `SavesList` 实现；最近文件与打开进度仍未实现。
+- 当前替代：欢迎页列出应用存储 `saves/` 下的全部存档并直接打开；`OpenProgress` 已从协议删除。
+- 前置条件：确定最近文件的记录语义与跨平台进度模型。
 - 影响：`modules/main/src/host.rs`、`modules/main/src/document.rs`、`modules/common/src/proto`、`doc/features.md` 的文件章节。
 - 验收：起始页能列出存档，打开大文件有进度，失败有明确错误。
 

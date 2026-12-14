@@ -16,7 +16,7 @@
 //!   version mismatch closes the session with `Fatal`;
 //! * a ready session's messages are decoded and published as [`SessionIntent`]s
 //!   carrying a [`RequestId`] and a [`WorkspaceCommand`], plus [`FileIntent`]s
-//!   (`Open`/`Save`) that also carry their request id;
+//!   (`Open`/`Save`/`ListSaves`) that also carry their request id;
 //! * a protocol error closes only that session with a `Fatal`; other sessions and
 //!   the workspace are unaffected. Closing sets [`ClientConnection::closed`];
 //!   the tick flushes the outbox once and then removes the session.
@@ -201,10 +201,16 @@ pub enum FileIntent {
         request: RequestId,
         /// Target document.
         doc: DocId,
-        /// Destination path, or `None` to save in place. Saving in place a
-        /// document that has never been written is rejected with
-        /// `SaveOutcome { ok: false, .. }` instead of inventing a path.
+        /// Destination path, or `None` to save in place; for a document that
+        /// has never been written, main chooses a unique path under `saves/`.
         path: Option<Box<str>>,
+    },
+    /// Lists the saves in application storage.
+    ListSaves {
+        /// Session that asked for the list.
+        connection: ConnectionId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
     },
 }
 
@@ -512,6 +518,13 @@ impl ConnectionManager {
                     });
                     Ok(())
                 }
+                ClientToServer::ListSaves { request } => {
+                    file_intents.push(FileIntent::ListSaves {
+                        connection,
+                        request,
+                    });
+                    Ok(())
+                }
             }
         } else {
             let ClientToServer::Hello { protocol_version } = message else {
@@ -632,7 +645,7 @@ mod tests {
 
     use super::{ClientConnection, ConnectionError, ConnectionManager, OutboxError};
     use crate::document::ServerWorkspace;
-    use crate::host::{ConnectionId, FileRequestId, Host, HostEvent};
+    use crate::host::{ConnectionId, Host, HostEvent};
 
     /// Records what the session layer hands to the platform.
     #[derive(Debug, Default)]
@@ -649,10 +662,6 @@ mod tests {
         fn close_connection(&mut self, connection: ConnectionId) {
             self.closed.push(connection);
         }
-
-        fn read_file(&mut self, _request: FileRequestId, _path: &str) {}
-
-        fn write_file(&mut self, _request: FileRequestId, _path: &str, _bytes: &[u8]) {}
     }
 
     fn frame(message: ClientToServer) -> Box<[u8]> {

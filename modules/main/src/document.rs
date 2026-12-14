@@ -28,7 +28,8 @@
 //! `ServerWorkspace::tick` is the document owner: it applies the host file
 //! events, the previous connection tick's intents, ticks every document (which
 //! applies edits and advances simulation) and queues the requested reads and
-//! writes on the shared [`FileIoManager`]. The workspace owns only its own
+//! writes on the shared [`FileIoManager`] and handles file-system events from
+//! the common `FsApi`/`FsEvent` contract. The workspace owns only its own
 //! in-flight file requests: the manager allocates their ids and publishes them
 //! to the host after every member has ticked.
 //! `ServerDocumentPart::tick` is the single-document owner; there is no separate
@@ -64,8 +65,9 @@
 //!   concrete runtime differs;
 //! * `ids` covers exactly the live objects of `shared.world` and is never saved.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use ccineud_common::fs::{FileRequestId, FsError, FsEvent};
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WaypointRef, WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{
@@ -86,7 +88,7 @@ use ccineud_util::str::Str;
 use crate::clock::{TickInfo, TickRateManager};
 use crate::connection::{ConnectionManager, FileIntent};
 use crate::content::{find_pack, ContentPack};
-use crate::host::{ConnectionId, FileIoManager, FileRequestId, HostError, HostEvent};
+use crate::host::{ConnectionId, FileIoManager, HostEvent};
 use crate::settings::Settings;
 use crate::world::{AdvanceError, CircuitBuildError, StepControl, WorldCircuit};
 
@@ -1955,13 +1957,33 @@ fn saved_failure(request: RequestId, doc: DocId, code: u16, message: &str) -> Se
     }
 }
 
-/// Stable reply code of one host failure.
-fn host_error_code(error: &HostError) -> u16 {
+/// Stable reply code of one file-system failure.
+fn fs_error_code(error: &FsError) -> u16 {
     match error {
-        HostError::NotFound => 7,
-        HostError::Io(_) => 8,
-        HostError::TooLarge { .. } => 9,
-        HostError::Cancelled => 10,
+        FsError::NotFound => 7,
+        FsError::Io(_) => 8,
+        FsError::TooLarge { .. } => 9,
+        FsError::Cancelled => 10,
+    }
+}
+
+/// File name title used when naming a pathless document.
+///
+/// Path separators and control characters become underscores; an empty title
+/// falls back to `untitled`.
+fn save_title(title: &str) -> Box<str> {
+    let mut cleaned = String::with_capacity(title.len());
+    for ch in title.chars() {
+        if ch == '/' || ch == '\\' || ch.is_control() {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    if cleaned.is_empty() {
+        Box::from("untitled")
+    } else {
+        cleaned.into_boxed_str()
     }
 }
 
@@ -2137,6 +2159,38 @@ enum PendingFileRequest {
         /// Destination path, already resolved by the workspace.
         path: Box<str>,
     },
+    /// Listing the saves for a welcome-page request.
+    ListSaves {
+        /// Session that asked for the list.
+        connection: ConnectionId,
+        /// Correlation id chosen by the client.
+        request: RequestId,
+    },
+    /// Listing `saves` to choose a unique name for one pathless document.
+    NamingList {
+        /// Document waiting for a name.
+        doc: DocId,
+    },
+    /// Confirming one candidate path is free.
+    NamingExists {
+        /// Document waiting for a name.
+        doc: DocId,
+        /// Candidate protocol path currently under confirmation.
+        path: Box<str>,
+    },
+}
+
+/// In-flight name assignment for one document that has never been written.
+#[derive(Debug)]
+struct NamingState {
+    /// Save requests waiting for the assigned name.
+    waiters: Vec<(ConnectionId, RequestId)>,
+    /// Direct file names of `saves` from the last listing.
+    listed: BTreeSet<Box<str>>,
+    /// Next suffix number to try; `1` means `<title>.ce`.
+    next_index: u64,
+    /// Candidate path reserved for the in-flight existence query.
+    checking: Option<Box<str>>,
 }
 
 /// The authoritative workspace held by main.
@@ -2145,7 +2199,8 @@ enum PendingFileRequest {
 /// `Workspace<ServerDocumentPart>`: it is the only place that inserts or removes
 /// documents, so it can guarantee that the shared part and the runtime enter and
 /// leave together. It also owns the in-flight host file requests of its
-/// documents and produces the shared projection that is sent to render.
+/// documents, the save-name assignment state and the shared projection that is
+/// sent to render.
 ///
 /// The workspace is not a per-session value: there is exactly one, and every
 /// ready session mirrors it. Per-session state (the outbox) lives in
@@ -2156,6 +2211,13 @@ pub struct ServerWorkspace {
     ws: Workspace<ServerDocumentPart>,
     /// In-flight host file requests of this workspace, keyed by their host id.
     pending_files: BTreeMap<FileRequestId, PendingFileRequest>,
+    /// Documents that are currently being named, keyed by document.
+    naming: BTreeMap<DocId, NamingState>,
+    /// Paths reserved by in-flight naming so concurrent saves never collide.
+    reserved_paths: BTreeSet<Box<str>>,
+    /// Path assigned to a document by naming but not yet committed by a
+    /// successful write.
+    assigned_paths: BTreeMap<DocId, Box<str>>,
     /// Next document identity to hand out. Identities are never reused.
     next_doc: u64,
 }
@@ -2173,6 +2235,9 @@ impl ServerWorkspace {
         ServerWorkspace {
             ws: Workspace::new(),
             pending_files: BTreeMap::new(),
+            naming: BTreeMap::new(),
+            reserved_paths: BTreeSet::new(),
+            assigned_paths: BTreeMap::new(),
             next_doc: 0,
         }
     }
@@ -2357,47 +2422,55 @@ impl ServerWorkspace {
 
     /// Advances the whole workspace by one tick.
     ///
-    /// Called once per logic tick with the events buffered up to that tick, so
-    /// the batch contains the clock notification that scheduled it and every
-    /// document is ticked; the composition root does not call this method for a
-    /// loop iteration that schedules no tick.
+    /// Called once per logic tick with the host events and file-system events
+    /// buffered up to that tick, so the batch contains the clock notification
+    /// that scheduled it and every document is ticked; the composition root does
+    /// not call this method for a loop iteration that schedules no tick.
     ///
     /// This is the document owner and the only place that enumerates documents.
-    /// It also owns the host file requests of its documents: it queues a read or
-    /// write on the shared [`FileIoManager`] and handles the matching completion
-    /// from `events` itself. The manager allocates the request ids, so several
-    /// members can share the queue.
+    /// It also owns the host file requests of its documents: it queues a read,
+    /// write, listing or existence query on the shared [`FileIoManager`] and
+    /// handles the matching completion from `fs_events` itself. The manager
+    /// allocates the request ids, so several members can share the queue.
     ///
     /// In order, it:
     /// 1. applies the batch's `Disconnected` events first: every in-flight open
-    ///    of the connection is dropped and its open intents of the previous
-    ///    connection tick are not submitted; in-flight saves continue. Then it
-    ///    applies `FileRead`/`FileWritten` in arrival order: a successful read is
-    ///    decoded (see [`storage::decode`]), takes the requested path, its file
-    ///    stem as title and `dirty = false`, is inserted, and is announced with
-    ///    `NewDocument` plus its replay stream to every ready session while the
-    ///    requester is answered with one `CommandResult::Applied`; a failed read
-    ///    is answered with `OpenFailed`. A successful write updates the tab
-    ///    metadata and is announced as one `DocumentUpdate::Meta`; a failed write
-    ///    leaves the metadata untouched. Both are answered with exactly one
-    ///    `Saved`. Unknown request ids are discarded;
+    ///    and save-list request of the connection is dropped and its open/list
+    ///    intents of the previous connection tick are not submitted; in-flight
+    ///    saves continue. Then it applies the file-system events in arrival
+    ///    order: a successful read is decoded (see [`storage::decode`]), takes
+    ///    the requested path, its file stem as title and `dirty = false`, is
+    ///    inserted, and is announced with `NewDocument` plus its replay stream to
+    ///    every ready session while the requester is answered with one
+    ///    `CommandResult::Applied`; a failed read is answered with `OpenFailed`.
+    ///    A successful write updates the tab metadata and is announced as one
+    ///    `DocumentUpdate::Meta`; a failed write leaves the metadata untouched.
+    ///    Both are answered with exactly one `Saved`. A listing for the welcome
+    ///    page is answered with `SaveList`; a listing or existence query that
+    ///    names a pathless document drives name assignment. Unknown request ids
+    ///    are discarded;
     /// 2. applies the previous connection tick's [`WorkspaceCommand`]s and queues
     ///    `NewDocument`/`CloseDocument` for the sessions; every command is
     ///    answered on the originating session with exactly one `CommandResult`,
     ///    including `PartiallyApplied` for a failed edit list. A closed document
     ///    is retired immediately: it is not ticked any more, its in-flight saves
-    ///    are answered with a failed `Saved`, and its data is dropped at the end
-    ///    of the tick;
+    ///    are answered with a failed `Saved`, its pending naming is cancelled,
+    ///    and its data is dropped at the end of the tick;
     /// 3. queues a read on [`FileIoManager::read`] for every `Open` file intent
     ///    of the previous connection tick, skipping intents whose requesting
-    ///    session is already gone;
+    ///    session is already gone, and a listing on [`FileIoManager::list`] for
+    ///    every `ListSaves` intent of a live session;
     /// 4. visits the documents in workspace (tab) order and calls
     ///    [`ServerDocumentPart::tick`];
     /// 5. resolves the previous connection tick's `Save` file intents after all
-    ///    edits are applied, encodes the document with [`storage::encode`] and
-    ///    queues the bytes with [`FileIoManager::write`]. An unknown or retired
-    ///    document and a save in place of a document that has no path are
-    ///    answered with a failed `Saved` without touching the host;
+    ///    edits are applied. A save with an explicit path or a document that
+    ///    already has one is encoded with [`storage::encode`] and queued with
+    ///    [`FileIoManager::write`]. A pathless document starts name assignment:
+    ///    the workspace lists `saves`, picks the first free candidate
+    ///    `<title>.ce`, `<title>-2.ce`, ... and confirms it with an existence
+    ///    query before writing; concurrent saves of the same document share that
+    ///    assignment. An unknown or retired document is answered with a failed
+    ///    `Saved` without touching the host;
     /// 6. removes the closed documents and drops their pending updates;
     /// 7. drains every document's `pending_updates` and sends `DocumentUpdate`
     ///    values in order; simulation deltas and frames queued by the document
@@ -2405,10 +2478,11 @@ impl ServerWorkspace {
     ///
     /// The workspace intents are one tick old: they were published by the
     /// previous connection tick. File completions are applied in the tick that
-    /// delivers them, so a read or write is answered as soon as its event
-    /// arrives. The requests queued here are published to the host by the
-    /// composition root after every member has ticked; the messages queued here
-    /// are sent by the final [`ConnectionManager::tick`] of this tick.
+    /// delivers them, so a read, write, listing or existence query is answered
+    /// as soon as its event arrives. The requests queued here are published to
+    /// the platform by the composition root after every member has ticked; the
+    /// messages queued here are sent by the final [`ConnectionManager::tick`] of
+    /// this tick.
     ///
     /// `settings` is game-level: `config` and the step control are the initial
     /// values of a newly created document, and an opened document takes its step
@@ -2419,6 +2493,7 @@ impl ServerWorkspace {
     pub fn tick(
         &mut self,
         events: &[HostEvent],
+        fs_events: &[FsEvent],
         clock: &TickRateManager,
         conn: &mut ConnectionManager,
         file_io: &mut FileIoManager,
@@ -2433,19 +2508,29 @@ impl ServerWorkspace {
         }
         if !disconnected.is_empty() {
             self.pending_files.retain(|_, pending| match pending {
-                PendingFileRequest::Open { connection, .. } => !disconnected.contains(connection),
-                PendingFileRequest::Save { .. } => true,
+                PendingFileRequest::Open { connection, .. }
+                | PendingFileRequest::ListSaves { connection, .. } => {
+                    !disconnected.contains(connection)
+                }
+                PendingFileRequest::Save { .. }
+                | PendingFileRequest::NamingList { .. }
+                | PendingFileRequest::NamingExists { .. } => true,
             });
         }
-        for event in events {
+        for event in fs_events {
             match event {
-                HostEvent::FileRead { request, result } => {
+                FsEvent::Read { request, result } => {
                     self.apply_file_read(*request, result, conn, settings);
                 }
-                HostEvent::FileWritten { request, result } => {
+                FsEvent::Written { request, result } => {
                     self.apply_file_written(*request, result, conn);
                 }
-                _ => {}
+                FsEvent::Listed { request, result } => {
+                    self.apply_files_listed(*request, result, file_io, conn);
+                }
+                FsEvent::Exists { request, result } => {
+                    self.apply_file_exists(*request, result, file_io, conn);
+                }
             }
         }
 
@@ -2512,28 +2597,50 @@ impl ServerWorkspace {
 
         let file_intents = conn.file_intents().to_vec();
         for intent in &file_intents {
-            if let FileIntent::Open {
-                connection,
-                request,
-                path,
-            } = intent
-            {
-                if disconnected.contains(connection) {
-                    continue;
+            match intent {
+                FileIntent::Open {
+                    connection,
+                    request,
+                    path,
+                } => {
+                    if disconnected.contains(connection) {
+                        continue;
+                    }
+                    match conn.get(*connection) {
+                        Some(session) if session.is_ready() => {}
+                        _ => continue,
+                    }
+                    let pending = file_io.read(path.clone());
+                    self.pending_files.insert(
+                        pending,
+                        PendingFileRequest::Open {
+                            connection: *connection,
+                            request: *request,
+                            path: path.clone(),
+                        },
+                    );
                 }
-                match conn.get(*connection) {
-                    Some(session) if session.is_ready() => {}
-                    _ => continue,
+                FileIntent::ListSaves {
+                    connection,
+                    request,
+                } => {
+                    if disconnected.contains(connection) {
+                        continue;
+                    }
+                    match conn.get(*connection) {
+                        Some(session) if session.is_ready() => {}
+                        _ => continue,
+                    }
+                    let pending = file_io.list(Box::from("saves"));
+                    self.pending_files.insert(
+                        pending,
+                        PendingFileRequest::ListSaves {
+                            connection: *connection,
+                            request: *request,
+                        },
+                    );
                 }
-                let pending = file_io.read(path.clone());
-                self.pending_files.insert(
-                    pending,
-                    PendingFileRequest::Open {
-                        connection: *connection,
-                        request: *request,
-                        path: path.clone(),
-                    },
-                );
+                FileIntent::Save { .. } => {}
             }
         }
 
@@ -2583,7 +2690,7 @@ impl ServerWorkspace {
     fn apply_file_read(
         &mut self,
         id: FileRequestId,
-        result: &Result<Box<[u8]>, HostError>,
+        result: &Result<Box<[u8]>, FsError>,
         conn: &mut ConnectionManager,
         settings: &Settings,
     ) {
@@ -2610,7 +2717,7 @@ impl ServerWorkspace {
                     ServerToClient::OpenFailed {
                         request,
                         path,
-                        code: host_error_code(error),
+                        code: fs_error_code(error),
                         message: error.to_string().into_boxed_str(),
                     },
                 );
@@ -2673,7 +2780,7 @@ impl ServerWorkspace {
     fn apply_file_written(
         &mut self,
         id: FileRequestId,
-        result: &Result<(), HostError>,
+        result: &Result<(), FsError>,
         conn: &mut ConnectionManager,
     ) {
         let Some(pending) = self.pending_files.get(&id) else {
@@ -2702,6 +2809,15 @@ impl ServerWorkspace {
                         dirty: false,
                     });
                 }
+                self.reserved_paths.remove(&path);
+                if self
+                    .assigned_paths
+                    .get(&doc)
+                    .map(|assigned| assigned.as_ref() == path.as_ref())
+                    .unwrap_or(false)
+                {
+                    self.assigned_paths.remove(&doc);
+                }
                 send_message(
                     conn,
                     connection,
@@ -2721,9 +2837,203 @@ impl ServerWorkspace {
                 send_message(
                     conn,
                     connection,
-                    saved_failure(request, doc, host_error_code(error), &error.to_string()),
+                    saved_failure(request, doc, fs_error_code(error), &error.to_string()),
+                );
+                self.release_assigned_if_idle(doc);
+            }
+        }
+    }
+
+    /// Handles one completed directory listing.
+    fn apply_files_listed(
+        &mut self,
+        id: FileRequestId,
+        result: &Result<Vec<Box<str>>, FsError>,
+        file_io: &mut FileIoManager,
+        conn: &mut ConnectionManager,
+    ) {
+        let Some(pending) = self.pending_files.remove(&id) else {
+            return;
+        };
+        match pending {
+            PendingFileRequest::ListSaves {
+                connection,
+                request,
+            } => {
+                let (paths, error) = match result {
+                    Ok(names) => {
+                        let mut paths: Vec<String> = names
+                            .iter()
+                            .filter(|name| {
+                                !name.is_empty()
+                                    && name.ends_with(".ce")
+                                    && !name.contains('/')
+                                    && !name.contains('\\')
+                            })
+                            .map(|name| format!("saves/{name}"))
+                            .collect();
+                        paths.sort();
+                        (paths, None)
+                    }
+                    Err(error) => (Vec::new(), Some(error.to_string().into_boxed_str())),
+                };
+                send_message(
+                    conn,
+                    connection,
+                    ServerToClient::SaveList {
+                        request,
+                        paths,
+                        error,
+                    },
                 );
             }
+            PendingFileRequest::NamingList { doc } => match result {
+                Ok(names) => {
+                    let Some(naming) = self.naming.get_mut(&doc) else {
+                        return;
+                    };
+                    naming.listed = names.iter().cloned().collect();
+                    self.advance_naming(doc, file_io, conn);
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    self.fail_naming(doc, fs_error_code(error), &message, conn);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// Handles one completed existence query.
+    fn apply_file_exists(
+        &mut self,
+        id: FileRequestId,
+        result: &Result<bool, FsError>,
+        file_io: &mut FileIoManager,
+        conn: &mut ConnectionManager,
+    ) {
+        let Some(pending) = self.pending_files.remove(&id) else {
+            return;
+        };
+        let PendingFileRequest::NamingExists { doc, path } = pending else {
+            return;
+        };
+        if !self.naming.contains_key(&doc) {
+            self.reserved_paths.remove(&path);
+            return;
+        }
+        match result {
+            Ok(true) => {
+                self.reserved_paths.remove(&path);
+                if let Some(naming) = self.naming.get_mut(&doc) {
+                    naming.checking = None;
+                }
+                self.advance_naming(doc, file_io, conn);
+            }
+            Ok(false) => {
+                if let Some(naming) = self.naming.get_mut(&doc) {
+                    naming.checking = None;
+                }
+                self.finish_naming(doc, path, file_io, conn);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.fail_naming(doc, fs_error_code(error), &message, conn);
+            }
+        }
+    }
+
+    /// Tries the next candidate name for `doc` until one is sent for an
+    /// existence query.
+    fn advance_naming(
+        &mut self,
+        doc: DocId,
+        file_io: &mut FileIoManager,
+        conn: &mut ConnectionManager,
+    ) {
+        let title = match self.ws.get(doc) {
+            Some(document) => save_title(document.shared.title.as_str()),
+            None => {
+                self.fail_naming(doc, 1, "document is not open", conn);
+                return;
+            }
+        };
+        let candidate = loop {
+            let Some(naming) = self.naming.get_mut(&doc) else {
+                return;
+            };
+            let index = naming.next_index;
+            naming.next_index += 1;
+            let name = if index == 1 {
+                format!("{title}.ce")
+            } else {
+                format!("{title}-{index}.ce")
+            };
+            if naming.listed.contains(name.as_str()) {
+                continue;
+            }
+            let path: Box<str> = format!("saves/{name}").into_boxed_str();
+            if self.reserved_paths.contains(&path) {
+                continue;
+            }
+            naming.checking = Some(path.clone());
+            break path;
+        };
+        self.reserved_paths.insert(candidate.clone());
+        let request = file_io.exists(candidate.clone());
+        self.pending_files.insert(
+            request,
+            PendingFileRequest::NamingExists {
+                doc,
+                path: candidate,
+            },
+        );
+    }
+
+    /// Commits the confirmed free path to the waiting saves and queues their
+    /// writes.
+    fn finish_naming(
+        &mut self,
+        doc: DocId,
+        path: Box<str>,
+        file_io: &mut FileIoManager,
+        conn: &mut ConnectionManager,
+    ) {
+        let Some(naming) = self.naming.remove(&doc) else {
+            self.reserved_paths.remove(&path);
+            return;
+        };
+        self.assigned_paths.insert(doc, path.clone());
+        for (connection, request) in naming.waiters {
+            self.queue_write(connection, request, doc, path.clone(), file_io, conn);
+        }
+        self.release_assigned_if_idle(doc);
+    }
+
+    /// Fails every save waiting for the name assignment of `doc`.
+    fn fail_naming(&mut self, doc: DocId, code: u16, message: &str, conn: &mut ConnectionManager) {
+        let Some(naming) = self.naming.remove(&doc) else {
+            return;
+        };
+        if let Some(path) = naming.checking {
+            self.reserved_paths.remove(&path);
+        }
+        for (connection, request) in naming.waiters {
+            send_message(conn, connection, saved_failure(request, doc, code, message));
+        }
+        self.release_assigned_if_idle(doc);
+    }
+
+    /// Releases the in-flight name of `doc` when no write still targets it.
+    fn release_assigned_if_idle(&mut self, doc: DocId) {
+        let has_pending_write = self.pending_files.values().any(
+            |pending| matches!(pending, PendingFileRequest::Save { doc: target, .. } if *target == doc),
+        );
+        if has_pending_write {
+            return;
+        }
+        if let Some(path) = self.assigned_paths.remove(&doc) {
+            self.reserved_paths.remove(&path);
         }
     }
 
@@ -2737,6 +3047,59 @@ impl ServerWorkspace {
         file_io: &mut FileIoManager,
         conn: &mut ConnectionManager,
     ) {
+        if self.ws.get(doc).is_none() {
+            send_message(
+                conn,
+                connection,
+                saved_failure(request, doc, 1, "document is not open"),
+            );
+            return;
+        }
+        if let Some(path) = path {
+            self.queue_write(connection, request, doc, Box::from(path), file_io, conn);
+            return;
+        }
+        let existing_path = self
+            .ws
+            .get(doc)
+            .and_then(|document| document.shared.path.as_ref())
+            .map(|path| Box::from(path.as_str()));
+        if let Some(path) = existing_path {
+            self.queue_write(connection, request, doc, path, file_io, conn);
+            return;
+        }
+        if let Some(path) = self.assigned_paths.get(&doc).cloned() {
+            self.queue_write(connection, request, doc, path, file_io, conn);
+            return;
+        }
+        if let Some(naming) = self.naming.get_mut(&doc) {
+            naming.waiters.push((connection, request));
+            return;
+        }
+        self.naming.insert(
+            doc,
+            NamingState {
+                waiters: vec![(connection, request)],
+                listed: BTreeSet::new(),
+                next_index: 1,
+                checking: None,
+            },
+        );
+        let pending = file_io.list(Box::from("saves"));
+        self.pending_files
+            .insert(pending, PendingFileRequest::NamingList { doc });
+    }
+
+    /// Encodes one document and queues one write to an already chosen path.
+    fn queue_write(
+        &mut self,
+        connection: ConnectionId,
+        request: RequestId,
+        doc: DocId,
+        destination: Box<str>,
+        file_io: &mut FileIoManager,
+        conn: &mut ConnectionManager,
+    ) {
         let Some(document) = self.ws.get(doc) else {
             send_message(
                 conn,
@@ -2744,20 +3107,6 @@ impl ServerWorkspace {
                 saved_failure(request, doc, 1, "document is not open"),
             );
             return;
-        };
-        let destination: Box<str> = match path {
-            Some(path) => Box::from(path),
-            None => match &document.shared.path {
-                Some(path) => Box::from(path.as_str()),
-                None => {
-                    send_message(
-                        conn,
-                        connection,
-                        saved_failure(request, doc, 1, "document has no path"),
-                    );
-                    return;
-                }
-            },
         };
         let bytes = match storage::encode(document) {
             Ok(bytes) => bytes,
@@ -2782,7 +3131,8 @@ impl ServerWorkspace {
         );
     }
 
-    /// Answers every in-flight save of a document that was just closed.
+    /// Answers every in-flight save of a document that was just closed and
+    /// cancels its pending name assignment.
     fn fail_pending_saves(&mut self, doc: DocId, conn: &mut ConnectionManager) {
         let failed: Vec<FileRequestId> = self
             .pending_files
@@ -2806,6 +3156,32 @@ impl ServerWorkspace {
                 saved_failure(request, target, 1, "document is not open"),
             );
         }
+        let naming_files: Vec<FileRequestId> = self
+            .pending_files
+            .iter()
+            .filter(|(_, pending)| match pending {
+                PendingFileRequest::NamingList { doc: target }
+                | PendingFileRequest::NamingExists { doc: target, .. } => *target == doc,
+                _ => false,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in naming_files {
+            self.pending_files.remove(&id);
+        }
+        if let Some(naming) = self.naming.remove(&doc) {
+            if let Some(path) = naming.checking {
+                self.reserved_paths.remove(&path);
+            }
+            for (connection, request) in naming.waiters {
+                send_message(
+                    conn,
+                    connection,
+                    saved_failure(request, doc, 1, "document is not open"),
+                );
+            }
+        }
+        self.release_assigned_if_idle(doc);
     }
 }
 
@@ -2979,9 +3355,10 @@ mod tests {
     use crate::clock::{TickInfo, TickRateManager};
     use crate::connection::ConnectionManager;
     use crate::content::{BuiltinProvider, ContentPack, ContentProvider};
-    use crate::host::{ConnectionId, FileIoManager, FileRequestId, Host, HostError, HostEvent};
+    use crate::host::{ConnectionId, FileIoManager, Host, HostEvent};
     use crate::settings::Settings;
     use crate::world::{StepControl, WorldCircuit};
+    use ccineud_common::fs::{FileRequestId, FsApi, FsError, FsEvent};
 
     use super::{storage, ServerDocumentPart, ServerWorkspace, WorkspaceError};
 
@@ -3359,25 +3736,52 @@ mod tests {
         files: BTreeMap<Box<str>, Vec<u8>>,
         reads: Vec<(FileRequestId, Box<str>)>,
         writes: Vec<(FileRequestId, Box<str>, Vec<u8>)>,
+        lists: Vec<(FileRequestId, Box<str>)>,
+        exists: Vec<(FileRequestId, Box<str>)>,
         sent: BTreeMap<ConnectionId, Vec<u8>>,
     }
 
     impl TestHost {
         /// Builds the completions of every queued request and performs them.
-        fn complete(&mut self) -> Vec<HostEvent> {
+        fn complete(&mut self) -> Vec<FsEvent> {
             let mut events = Vec::new();
             for (request, path) in self.reads.drain(..) {
                 let result = match self.files.get(&path) {
                     Some(bytes) => Ok(bytes.clone().into_boxed_slice()),
-                    None => Err(HostError::NotFound),
+                    None => Err(FsError::NotFound),
                 };
-                events.push(HostEvent::FileRead { request, result });
+                events.push(FsEvent::Read { request, result });
             }
             for (request, path, bytes) in self.writes.drain(..) {
                 self.files.insert(path, bytes);
-                events.push(HostEvent::FileWritten {
+                events.push(FsEvent::Written {
                     request,
                     result: Ok(()),
+                });
+            }
+            for (request, path) in self.lists.drain(..) {
+                let prefix = format!("{path}/");
+                let names: Vec<Box<str>> = self
+                    .files
+                    .keys()
+                    .filter_map(|file| {
+                        let rest = file.strip_prefix(&prefix)?;
+                        if rest.is_empty() || rest.contains('/') {
+                            None
+                        } else {
+                            Some(Box::from(rest))
+                        }
+                    })
+                    .collect();
+                events.push(FsEvent::Listed {
+                    request,
+                    result: Ok(names),
+                });
+            }
+            for (request, path) in self.exists.drain(..) {
+                events.push(FsEvent::Exists {
+                    request,
+                    result: Ok(self.files.contains_key(&path)),
                 });
             }
             events
@@ -3411,13 +3815,23 @@ mod tests {
         }
 
         fn close_connection(&mut self, _connection: ConnectionId) {}
+    }
 
+    impl FsApi for TestHost {
         fn read_file(&mut self, request: FileRequestId, path: &str) {
             self.reads.push((request, path.into()));
         }
 
         fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]) {
             self.writes.push((request, path.into(), bytes.to_vec()));
+        }
+
+        fn list_files(&mut self, request: FileRequestId, path: &str) {
+            self.lists.push((request, path.into()));
+        }
+
+        fn file_exists(&mut self, request: FileRequestId, path: &str) {
+            self.exists.push((request, path.into()));
         }
     }
 
@@ -3450,9 +3864,14 @@ mod tests {
         }
 
         fn tick(&mut self, events: Vec<HostEvent>) {
+            self.tick_with_fs(events, Vec::new());
+        }
+
+        fn tick_with_fs(&mut self, events: Vec<HostEvent>, fs_events: Vec<FsEvent>) {
             self.clock.tick(&events);
             self.workspace.tick(
                 &events,
+                &fs_events,
                 &self.clock,
                 &mut self.conn,
                 &mut self.file_io,
@@ -3809,7 +4228,7 @@ mod tests {
         assert!(bytes.starts_with(&storage::MAGIC));
 
         let events = server.host.complete();
-        server.tick(events);
+        server.tick_with_fs(Vec::new(), events);
         let messages = server.take(client);
         let outcome = saved(&messages, request).expect("the save is answered once");
         assert!(outcome.ok);
@@ -4049,7 +4468,7 @@ mod tests {
         );
         server.tick(Vec::new());
         let events = server.host.complete();
-        server.tick(events);
+        server.tick_with_fs(Vec::new(), events);
         server.take(client);
 
         let request = RequestId::new(3);
@@ -4063,7 +4482,7 @@ mod tests {
         server.tick(Vec::new());
         assert_eq!(server.host.reads.len(), 1, "the open queues one host read");
         let events = server.host.complete();
-        server.tick(events);
+        server.tick_with_fs(Vec::new(), events);
         let messages = server.take(client);
 
         let Some(CommandResult::Applied {
@@ -4110,7 +4529,7 @@ mod tests {
         );
         server.tick(Vec::new());
         let events = server.host.complete();
-        server.tick(events);
+        server.tick_with_fs(Vec::new(), events);
         let messages = server.take(client);
         let Some(ServerToClient::OpenFailed {
             request: answered,
@@ -4125,7 +4544,7 @@ mod tests {
         };
         assert_eq!(*answered, request);
         assert_eq!(path.as_ref(), "missing.ceineud");
-        assert_eq!(*code, 7, "a missing file is `HostError::NotFound`");
+        assert_eq!(*code, 7, "a missing file is `FsError::NotFound`");
 
         server
             .host
@@ -4141,7 +4560,7 @@ mod tests {
         );
         server.tick(Vec::new());
         let events = server.host.complete();
-        server.tick(events);
+        server.tick_with_fs(Vec::new(), events);
         let messages = server.take(client);
         let Some(ServerToClient::OpenFailed { code, .. }) = messages.iter().find(|message| {
             matches!(message, ServerToClient::OpenFailed { request: target, .. } if *target == request)

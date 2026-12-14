@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod expression;
+pub mod fs;
 pub mod math;
 pub mod proto;
 pub mod registry;

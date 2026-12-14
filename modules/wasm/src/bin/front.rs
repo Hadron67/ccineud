@@ -70,3 +70,35 @@ pub extern "C" fn ccineud_pointer_leave() -> u32 {
 pub extern "C" fn ccineud_wheel(x: f32, y: f32, delta_x: f32, delta_y: f32, modifiers: u32) -> u32 {
     ccineud_wasm::frontend::wheel(x, y, delta_x, delta_y, modifiers)
 }
+
+/// Reports that the worker connection opened.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_worker_connected() -> u32 {
+    ccineud_wasm::frontend::worker_connected()
+}
+
+/// Reports that the worker connection closed.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_worker_disconnected() -> u32 {
+    ccineud_wasm::frontend::worker_disconnected()
+}
+
+/// Reserves the shared input buffer and returns its wasm memory pointer.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_input_reserve(len: u32) -> u32 {
+    ccineud_wasm::frontend::input_reserve(len)
+}
+
+/// Turns the reserved bytes into one inbound message.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_input_message(len: u32) -> u32 {
+    ccineud_wasm::frontend::input_message(len)
+}

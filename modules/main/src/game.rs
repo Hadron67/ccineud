@@ -4,7 +4,7 @@
 //! ([`TickRateManager`]), the loaded [`ContentPack`] list, the authoritative
 //! [`ServerWorkspace`], the [`ConnectionManager`] and the [`FileIoManager`]
 //! shared by the members. The host drives it by calling [`Game::main_loop`] once
-//! per loop iteration with the events of that iteration.
+//! per loop iteration with the host and file-system events of that iteration.
 //!
 //! ## Tick model
 //!
@@ -25,7 +25,11 @@
 //!
 //! and then publishes the file requests the members queued during the tick with
 //! [`FileIoManager::publish`]. The manager is not a member: it has no tick and
-//! only allocates request ids and stages the requests for the host.
+//! only allocates request ids and stages the requests for the platform. Within a
+//! tick the workspace handles disconnects before it handles file completions;
+//! the connection layer only reads host events, while the workspace consumes the
+//! file-system events and publishes its file requests through
+//! [`FsApi`](ccineud_common::fs::FsApi).
 //!
 //! There is no event matching, no business logic and no loop in `Game::tick`.
 //! Each member has exactly one `tick`; no member `tick` calls another member's
@@ -56,6 +60,7 @@
 //! read becomes a diagnostic and a retry decision. The loop never blocks and
 //! never busy-waits on the host.
 
+use ccineud_common::fs::{FsApi, FsEvent};
 use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::proto::s2c::ServerToClient;
 
@@ -75,12 +80,12 @@ pub use crate::clock::TickInfo;
 /// [`ServerDocumentPart`](crate::document::ServerDocumentPart) as the
 /// per-document extra data. The session table is keyed by the host's connection
 /// id; every broadcast iterates sessions in ascending connection order.
-pub struct Game<'a, R> {
+pub struct Game<R> {
     /// Loop clock and target logic rate; every member reads the same tick
     /// snapshot from it.
     clock: TickRateManager,
     /// Source of the content pack list, kept for reloads.
-    reg_provider: &'a mut R,
+    reg_provider: R,
     /// Loaded content packs.
     packs: Vec<ContentPack>,
     /// Game-level settings; `settings.config` is the initial configuration of a
@@ -97,15 +102,19 @@ pub struct Game<'a, R> {
     /// Host events received since the last logic tick, in arrival order. The
     /// tick consumes and clears them.
     pending: Vec<HostEvent>,
+    /// File-system events received since the last logic tick, in arrival order.
+    /// They never trigger a tick on their own and are consumed with the next
+    /// due tick.
+    pending_fs: Vec<FsEvent>,
 }
 
-impl<'a, R: ContentProvider> Game<'a, R> {
+impl<R: ContentProvider> Game<R> {
     /// Builds the game and loads the content packs.
     ///
     /// Loading and validating the pack list can fail; there is no partially
     /// loaded game. The workspace starts empty, the session table has no
     /// connections and the loop clock is unset until the first clock event.
-    pub fn new(source: &'a mut R, settings: Settings) -> Result<Self, ContentLoadError> {
+    pub fn new(mut source: R, settings: Settings) -> Result<Self, ContentLoadError> {
         let packs = source.load().map_err(ContentLoadError::Build)?;
         validate_packs(&packs)?;
         Ok(Game {
@@ -118,6 +127,7 @@ impl<'a, R: ContentProvider> Game<'a, R> {
             limits: PacketLimits::default(),
             file_io: FileIoManager::new(),
             pending: Vec::new(),
+            pending_fs: Vec::new(),
         })
     }
 
@@ -163,23 +173,30 @@ impl<'a, R: ContentProvider> Game<'a, R> {
     /// This is the main entry point of the game; the host calls it in its event
     /// loop with the events of one iteration.
     ///
-    /// The events are buffered. When the batch contains a clock notification
-    /// that schedules the next logic tick at the target rate, everything
-    /// buffered so far is passed to [`Game::tick`] in arrival order and the
-    /// buffer is cleared; otherwise the call only records the events. A message
-    /// therefore waits for the tick that consumes it: the connection layer
-    /// publishes its intent in that tick and the workspace applies it in the
-    /// next one.
+    /// The host events and file-system events are buffered in their respective
+    /// queues. When the host batch contains a clock notification that schedules
+    /// the next logic tick at the target rate, everything buffered so far is
+    /// passed to [`Game::tick`] in arrival order and both buffers are cleared;
+    /// otherwise the call only records the events. A file-system event never
+    /// triggers a tick by itself. A message therefore waits for the tick that
+    /// consumes it: the connection layer publishes its intent in that tick and
+    /// the workspace applies it in the next one.
     ///
     /// The method must return promptly: every host request is queued, never
     /// awaited, and work that does not fit the tick budget is carried into the
     /// next tick.
-    pub fn main_loop<H: Host>(&mut self, host: &mut H, events: Vec<HostEvent>) {
+    pub fn main_loop<H: Host + FsApi>(
+        &mut self,
+        host: &mut H,
+        events: Vec<HostEvent>,
+        fs_events: Vec<FsEvent>,
+    ) {
         let now_millis = events.iter().rev().find_map(|event| match event {
             HostEvent::Clock { now_millis } => Some(*now_millis),
             _ => None,
         });
         self.pending.extend(events);
+        self.pending_fs.extend(fs_events);
         let Some(now_millis) = now_millis else {
             return;
         };
@@ -187,7 +204,8 @@ impl<'a, R: ContentProvider> Game<'a, R> {
             return;
         }
         let batch = std::mem::take(&mut self.pending);
-        self.tick(host, &batch);
+        let fs_batch = std::mem::take(&mut self.pending_fs);
+        self.tick(host, &batch, &fs_batch);
     }
 
     /// Advances one tick by calling every member `tick` exactly once and then
@@ -196,10 +214,16 @@ impl<'a, R: ContentProvider> Game<'a, R> {
     /// Called by [`Game::main_loop`] with the events buffered up to the tick it
     /// scheduled; the batch always contains the clock notification that made the
     /// tick due.
-    pub fn tick<H: Host>(&mut self, host: &mut H, events: &[HostEvent]) {
+    pub fn tick<H: Host + FsApi>(
+        &mut self,
+        host: &mut H,
+        events: &[HostEvent],
+        fs_events: &[FsEvent],
+    ) {
         self.clock.tick(events);
         self.workspace.tick(
             events,
+            fs_events,
             &self.clock,
             &mut self.connections,
             &mut self.file_io,
@@ -219,6 +243,7 @@ impl<'a, R: ContentProvider> Game<'a, R> {
     /// before it drops the game; `Drop` cannot call back into the host.
     pub fn shutdown<H: Host>(&mut self, host: &mut H) {
         self.pending.clear();
+        self.pending_fs.clear();
         self.connections.shutdown(host);
     }
 }

@@ -107,29 +107,39 @@ fn parse_port(args: &[String]) -> Result<u16, String> {
     Ok(port)
 }
 
-/// Compiles the wasm binaries and copies them next to the page.
+/// Compiles the two wasm binaries in separate builds and copies them next to
+/// the page.
+///
+/// The `front` and `server` features are mutually exclusive so the two
+/// dependency graphs never merge; in particular the server-only `content`
+/// feature of `ccineud-common` never reaches the front-end wasm.
 fn build() -> Result<(), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(root())
-        .args([
-            "build",
-            "-p",
-            "ccineud-wasm",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--bins",
-        ])
-        .status()
-        .map_err(|error| format!("could not run cargo: {error}"))?;
-    if !status.success() {
-        return Err(format!("cargo build failed ({status})"));
-    }
-    let target = root().join("target/wasm32-unknown-unknown/release");
-    fs::create_dir_all(package_directory())
-        .map_err(|error| format!("could not create web/pkg: {error}"))?;
-    for name in ["ccineud-front.wasm", "ccineud-server.wasm"] {
+    for (feature, name) in [
+        ("front", "ccineud-front.wasm"),
+        ("server", "ccineud-server.wasm"),
+    ] {
+        let status = Command::new(&cargo)
+            .current_dir(root())
+            .args([
+                "build",
+                "-p",
+                "ccineud-wasm",
+                "--no-default-features",
+                "--features",
+                feature,
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+            ])
+            .status()
+            .map_err(|error| format!("could not run cargo: {error}"))?;
+        if !status.success() {
+            return Err(format!("cargo build failed for {feature} ({status})"));
+        }
+        let target = root().join("target/wasm32-unknown-unknown/release");
+        fs::create_dir_all(package_directory())
+            .map_err(|error| format!("could not create web/pkg: {error}"))?;
         fs::copy(target.join(name), package_directory().join(name))
             .map_err(|error| format!("could not copy {name}: {error}"))?;
     }

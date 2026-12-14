@@ -184,7 +184,7 @@ use super::spec::{Coefficients, ElementPlan, ElementSpec, ParamValue, PlanCtx, S
 /// no randomness and never panic. All evaluation results are written into the
 /// context's `Work` buffer, which is preallocated from the declaration, so the
 /// hot path allocates nothing.
-pub trait ElementOp {
+pub trait ElementOp: Send {
     /// Fills the element's declaration. The buffer content is undefined on
     /// entry; the implementation must clear it first.
     fn fill_element_spec(&self, spec: &mut ElementSpec);

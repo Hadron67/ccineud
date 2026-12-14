@@ -11,12 +11,13 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use ccineud_client::gfx::Viewport;
+use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextRun, Viewport};
 use ccineud_client::host::{ClientEvent, ClientHost, CursorIcon};
 use ccineud_client::input::InputEvent;
 use ccineud_client::resources::builtin_pack;
 use ccineud_client::Client;
-use ccineud_util::math::Vec2;
+use ccineud_ui::paint::{Size, TextMetrics};
+use ccineud_util::math::{Rgba, Vec2};
 
 mod abi;
 mod imports;
@@ -24,10 +25,71 @@ mod render;
 
 use crate::frontend::render::Renderer;
 
+/// Client host wrapper: drawing is delegated to the renderer and outbound
+/// protocol bytes go to the page through the `post_stream` import.
+struct FrontHost {
+    renderer: Renderer,
+}
+
+impl FrontHost {
+    /// Wraps one WebGL renderer.
+    fn new(renderer: Renderer) -> FrontHost {
+        FrontHost { renderer }
+    }
+}
+
+impl RenderApi for FrontHost {
+    fn clear(&mut self, color: Rgba) {
+        self.renderer.clear(color);
+    }
+
+    fn set_transform(&mut self, transform: &Mat4) {
+        self.renderer.set_transform(transform);
+    }
+
+    fn set_depth_test(&mut self, enabled: bool) {
+        self.renderer.set_depth_test(enabled);
+    }
+
+    fn draw(&mut self, primitive: Primitive, vertices: &[ccineud_client::gfx::Vertex]) {
+        self.renderer.draw(primitive, vertices);
+    }
+
+    fn draw_text(&mut self, text: &TextRun<'_>) {
+        self.renderer.draw_text(text);
+    }
+}
+
+impl TextMetrics for FrontHost {
+    fn measure(&self, text: &str, size: f32) -> Size {
+        self.renderer.measure(text, size)
+    }
+}
+
+impl ClientHost for FrontHost {
+    fn begin_frame(&mut self, viewport: Viewport) {
+        self.renderer.begin_frame(viewport);
+    }
+
+    fn end_frame(&mut self) {
+        self.renderer.end_frame();
+    }
+
+    fn send(&mut self, frame: &[u8]) {
+        imports::post_stream(frame);
+    }
+
+    fn set_cursor(&mut self, cursor: CursorIcon) {
+        self.renderer.set_cursor(cursor);
+    }
+}
+
 /// Everything one front-end instance owns.
 struct Front {
     client: Client,
-    renderer: Renderer,
+    host: FrontHost,
+    /// Shared input buffer between `input_reserve` and `input_message`.
+    input: Vec<u8>,
     pending_events: Vec<ClientEvent>,
 }
 
@@ -58,14 +120,16 @@ pub fn init(width: f32, height: f32, scale: f32) -> u32 {
     if !valid_viewport(width, height, scale) {
         return abi::INVALID;
     }
-    let mut renderer = match Renderer::new() {
+    let renderer = match Renderer::new() {
         Ok(renderer) => renderer,
         Err(()) => return abi::RENDERER_FAILED,
     };
-    renderer.set_cursor(CursorIcon::Default);
+    let mut host = FrontHost::new(renderer);
+    host.set_cursor(CursorIcon::Default);
     let front = Front {
         client: Client::new(builtin_pack()),
-        renderer,
+        host,
+        input: Vec::new(),
         pending_events: vec![ClientEvent::Resized(Viewport {
             width,
             height,
@@ -110,7 +174,7 @@ pub fn frame(now_millis: f64) -> u32 {
             now_millis: now_millis as u64,
         });
         let events = core::mem::take(&mut front.pending_events);
-        front.client.main_loop(&mut front.renderer, events);
+        front.client.main_loop(&mut front.host, events);
         abi::OK
     })
     .unwrap_or(abi::NOT_INITIALIZED)
@@ -185,6 +249,55 @@ pub fn wheel(x: f32, y: f32, delta_x: f32, delta_y: f32, modifiers: u32) -> u32 
                 delta: Vec2::new(delta_x, delta_y),
                 modifiers: abi::modifiers(modifiers),
             }));
+        abi::OK
+    })
+    .unwrap_or(abi::NOT_INITIALIZED)
+}
+
+/// Queues the connection-opened event for the next frame.
+pub fn worker_connected() -> u32 {
+    with_front(|front| {
+        front.pending_events.push(ClientEvent::Connected);
+        abi::OK
+    })
+    .unwrap_or(abi::NOT_INITIALIZED)
+}
+
+/// Queues the connection-closed event for the next frame.
+pub fn worker_disconnected() -> u32 {
+    with_front(|front| {
+        front.pending_events.push(ClientEvent::Disconnected);
+        abi::OK
+    })
+    .unwrap_or(abi::NOT_INITIALIZED)
+}
+
+/// Resizes the shared input buffer and returns its wasm memory pointer.
+///
+/// `0` means failure; `len == 0` is a valid request the page skips instead.
+pub fn input_reserve(len: u32) -> u32 {
+    with_front(|front| {
+        let len = len as usize;
+        front.input.clear();
+        front.input.resize(len, 0);
+        let ptr = front.input.as_mut_ptr();
+        if len > 0 && ptr.is_null() {
+            return 0;
+        }
+        ptr as usize as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Copies the first `len` input bytes into one message event.
+pub fn input_message(len: u32) -> u32 {
+    with_front(|front| {
+        let len = len as usize;
+        if len > front.input.len() {
+            return abi::INVALID;
+        }
+        let frame = front.input[..len].to_vec().into_boxed_slice();
+        front.pending_events.push(ClientEvent::Message { frame });
         abi::OK
     })
     .unwrap_or(abi::NOT_INITIALIZED)

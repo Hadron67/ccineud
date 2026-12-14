@@ -56,6 +56,7 @@ const EXPECTED_IMPORTS = [
   "text_raster_pixels_len",
   "text_raster_pixels",
   "text_raster_release",
+  "post_stream",
 ];
 
 const EXPECTED_EXPORTS = [
@@ -66,6 +67,32 @@ const EXPECTED_EXPORTS = [
   "ccineud_pointer_button",
   "ccineud_pointer_leave",
   "ccineud_wheel",
+  "ccineud_worker_connected",
+  "ccineud_worker_disconnected",
+  "ccineud_input_reserve",
+  "ccineud_input_message",
+];
+
+const EXPECTED_SERVER_IMPORTS = [
+  "post_stream",
+  "close_connection",
+  "read_file",
+  "write_file",
+  "list_files",
+  "file_exists",
+];
+
+const EXPECTED_SERVER_EXPORTS = [
+  "ccineud_server_start",
+  "ccineud_server_tick",
+  "ccineud_server_connect",
+  "ccineud_server_disconnect",
+  "ccineud_server_input_reserve",
+  "ccineud_server_input_message",
+  "ccineud_server_file_read",
+  "ccineud_server_file_written",
+  "ccineud_server_files_listed",
+  "ccineud_server_file_exists",
 ];
 
 const PIXEL_WIDTH = 8;
@@ -92,6 +119,7 @@ function mockEnvironment() {
     uniforms: [],
     clear: [],
     viewport: [],
+    streams: [],
   };
   let nextHandle = 1;
   let currentProgram = 0;
@@ -203,6 +231,9 @@ function mockEnvironment() {
       new Uint8Array(memory.buffer, outPtr, outLength).fill(255);
     },
     text_raster_release(handle) {},
+    post_stream(ptr, length) {
+      calls.streams.push(new Uint8Array(memory.buffer, ptr, length).slice());
+    },
   };
 
   return { env, calls };
@@ -215,6 +246,169 @@ function programWithSource(calls, needle) {
     }
   }
   return 0;
+}
+
+
+const encoder = new TextEncoder();
+
+function concatBytes(...parts) {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function wireU32(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value, true);
+  return out;
+}
+
+function wireU64(value) {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, BigInt(value), true);
+  return out;
+}
+
+function wireString(text) {
+  const bytes = encoder.encode(text);
+  return concatBytes(wireU32(bytes.length), bytes);
+}
+
+function wireOptString(text) {
+  return text === null || text === undefined
+    ? new Uint8Array([0])
+    : concatBytes(new Uint8Array([1]), wireString(text));
+}
+
+function wirePacket(payload) {
+  return concatBytes(wireU32(payload.length), payload);
+}
+
+function wireNewDocument(request, pack, preset) {
+  const payload = concatBytes(
+    new Uint8Array([3]),
+    wireU64(request),
+    new Uint8Array([0]),
+    new Uint8Array([0]),
+    wireString(pack),
+    wireOptString(preset),
+  );
+  return wirePacket(payload);
+}
+
+function wireSave(request, doc, path) {
+  const payload = concatBytes(
+    new Uint8Array([4]),
+    wireU64(request),
+    wireU64(doc),
+    wireOptString(path),
+  );
+  return wirePacket(payload);
+}
+
+function splitPackets(bytes) {
+  const packets = [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  while (offset + 4 <= bytes.length) {
+    const length = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + length > bytes.length) {
+      break;
+    }
+    packets.push(bytes.slice(offset, offset + length));
+    offset += length;
+  }
+  return packets;
+}
+
+function decodeSaveLists(stream) {
+  const lists = [];
+  for (const packet of splitPackets(stream)) {
+    if (packet[0] !== 13) {
+      continue;
+    }
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    let offset = 1;
+    const request = view.getBigUint64(offset, true);
+    offset += 8;
+    const count = view.getUint32(offset, true);
+    offset += 4;
+    const paths = [];
+    for (let index = 0; index < count; index += 1) {
+      const length = view.getUint32(offset, true);
+      offset += 4;
+      paths.push(decoder.decode(packet.subarray(offset, offset + length)));
+      offset += length;
+    }
+    let error = null;
+    if (packet[offset] === 1) {
+      offset += 1;
+      const length = view.getUint32(offset, true);
+      offset += 4;
+      error = decoder.decode(packet.subarray(offset, offset + length));
+    }
+    lists.push({ request, paths, error });
+  }
+  return lists;
+}
+
+function createServerEnvironment(getMemory) {
+  const calls = {
+    streams: [],
+    reads: [],
+    writes: [],
+    lists: [],
+    exists: [],
+    closed: [],
+  };
+  const env = {
+    post_stream(connection, ptr, length) {
+      if (length === 0) {
+        return;
+      }
+      const memory = getMemory();
+      calls.streams.push(new Uint8Array(memory.buffer, ptr, length).slice());
+    },
+    close_connection(connection) {
+      calls.closed.push(connection);
+    },
+    read_file(request, ptr, length) {
+      const memory = getMemory();
+      calls.reads.push({
+        request,
+        path: decoder.decode(new Uint8Array(memory.buffer, ptr, length)),
+      });
+    },
+    write_file(request, ptr, pathLength, dataPtr, dataLength) {
+      const memory = getMemory();
+      calls.writes.push({
+        request,
+        path: decoder.decode(new Uint8Array(memory.buffer, ptr, pathLength)),
+        data: new Uint8Array(memory.buffer, dataPtr, dataLength).slice(),
+      });
+    },
+    list_files(request, ptr, length) {
+      const memory = getMemory();
+      calls.lists.push({
+        request,
+        path: decoder.decode(new Uint8Array(memory.buffer, ptr, length)),
+      });
+    },
+    file_exists(request, ptr, length) {
+      const memory = getMemory();
+      calls.exists.push({
+        request,
+        path: decoder.decode(new Uint8Array(memory.buffer, ptr, length)),
+      });
+    },
+  };
+  return { env, calls };
 }
 
 async function run() {
@@ -351,12 +545,161 @@ async function run() {
     assert(upload.width > 0 && upload.height > 0, "text textures have a pixel size");
   }
 
+  assert.equal(front.exports.ccineud_input_message(0), 0, "a zero-length input message is valid");
+  assert.equal(front.exports.ccineud_worker_connected(), 0, "the worker connection opens");
+  assert.equal(front.exports.ccineud_frame(32), 0, "the connected frame sends the hello");
+  const helloStream = concatBytes(...calls.streams.splice(0));
+  assert(helloStream.length > 0, "the front sends its Hello stream through post_stream");
+
   const serverModule = await WebAssembly.compile(
     await readFile(join(here, "pkg", "ccineud-server.wasm")),
   );
-  const server = await WebAssembly.instantiate(serverModule, { env: {} });
-  assert.equal(server.exports.ccineud_server_boot(), 1, "the placeholder worker boots");
-  assert.notEqual(frontMemory, server.exports.memory, "each instance owns its memory");
+  const serverImports = WebAssembly.Module.imports(serverModule);
+  assert(
+    serverImports.every((entry) => entry.module === "env"),
+    "the server wasm must import only from env",
+  );
+  assert.deepEqual(
+    serverImports.map((entry) => entry.name).sort(),
+    [...EXPECTED_SERVER_IMPORTS].sort(),
+    "the server wasm imports must match the documented env ABI",
+  );
+  const serverExports = WebAssembly.Module.exports(serverModule).map((entry) => entry.name);
+  for (const name of [...EXPECTED_SERVER_EXPORTS, "memory"]) {
+    assert(serverExports.includes(name), `the server wasm must export ${name}`);
+  }
+
+  let serverMemory = null;
+  const { env: serverEnv, calls: serverCalls } = createServerEnvironment(() => serverMemory);
+  const serverInstance = await WebAssembly.instantiate(serverModule, { env: serverEnv });
+  serverMemory = serverInstance.exports.memory;
+  const server = serverInstance.exports;
+  assert.notEqual(frontMemory, serverMemory, "each instance owns its memory");
+  assert.equal(server.ccineud_server_start(), 0, "ccineud_server_start must succeed");
+  assert.equal(server.ccineud_server_connect(0), 0, "the server connection opens");
+  let serverClock = 1000;
+  function tickServer() {
+    serverClock += 200;
+    assert.equal(
+      server.ccineud_server_tick(serverClock),
+      0,
+      "ccineud_server_tick must succeed",
+    );
+  }
+  function feedServer(bytes) {
+    const length = bytes.length;
+    if (length > 0) {
+      const ptr = server.ccineud_server_input_reserve(length);
+      assert(ptr !== 0, "the server input buffer is reserved");
+      new Uint8Array(serverMemory.buffer, ptr, length).set(bytes);
+    }
+    assert.equal(
+      server.ccineud_server_input_message(0, length),
+      0,
+      "the server input message is accepted",
+    );
+  }
+  function feedFront(bytes) {
+    const length = bytes.length;
+    if (length > 0) {
+      const ptr = front.exports.ccineud_input_reserve(length);
+      assert(ptr !== 0, "the front input buffer is reserved");
+      new Uint8Array(frontMemory.buffer, ptr, length).set(bytes);
+    }
+    assert.equal(
+      front.exports.ccineud_input_message(length),
+      0,
+      "the front input message is accepted",
+    );
+  }
+  function takeServerStream() {
+    return concatBytes(...serverCalls.streams.splice(0));
+  }
+  function feedServerList(request, names) {
+    if (names.length === 0) {
+      assert.equal(
+        server.ccineud_server_files_listed(request, 0, 0),
+        0,
+        "an empty listing completes without reserving a buffer",
+      );
+      return;
+    }
+    const bytes = encoder.encode(names.join("\0"));
+    const ptr = server.ccineud_server_input_reserve(bytes.length);
+    assert(ptr !== 0, "the server list buffer is reserved");
+    new Uint8Array(serverMemory.buffer, ptr, bytes.length).set(bytes);
+    assert.equal(
+      server.ccineud_server_files_listed(request, 0, bytes.length),
+      0,
+      "the file list completes",
+    );
+  }
+  function feedServerExists(request, exists) {
+    assert.equal(
+      server.ccineud_server_file_exists(request, 0, exists ? 1 : 0),
+      0,
+      "the existence query completes",
+    );
+  }
+
+  tickServer();
+  feedServer(helloStream);
+  tickServer();
+  const handshake = takeServerStream();
+  assert(handshake.length > 0, "the server answers the front Hello through post_stream");
+
+  feedFront(handshake);
+  assert.equal(front.exports.ccineud_frame(48), 0, "the front handles the handshake");
+  const listSavesStream = concatBytes(...calls.streams.splice(0));
+  assert(listSavesStream.length > 0, "the front sends ListSaves after Welcome");
+
+  feedServer(listSavesStream);
+  tickServer();
+  tickServer();
+  assert.equal(serverCalls.lists.length, 1, "the server lists saves for the front");
+  assert.equal(serverCalls.lists[0].path, "saves");
+  feedServerList(serverCalls.lists[0].request, ["b.ce", "a.ce", "note.txt"]);
+  tickServer();
+  let lists = decodeSaveLists(takeServerStream());
+  assert.equal(lists.length, 1, "the server answers the list with SaveList");
+  assert.equal(lists[0].error, null);
+  assert.deepEqual(lists[0].paths, ["saves/a.ce", "saves/b.ce"]);
+
+  feedServer(listSavesStream);
+  tickServer();
+  tickServer();
+  assert.equal(serverCalls.lists.length, 2, "the second list is requested again");
+  feedServerList(serverCalls.lists[1].request, []);
+  tickServer();
+  lists = decodeSaveLists(takeServerStream());
+  assert.equal(lists.length, 1, "an empty directory is a successful SaveList");
+  assert.equal(lists[0].error, null);
+  assert.deepEqual(lists[0].paths, []);
+
+  feedServer(wireNewDocument(100, "builtin", "preset.flat"));
+  tickServer();
+  tickServer();
+  takeServerStream();
+  feedServer(wireSave(101, 0, null));
+  tickServer();
+  tickServer();
+  assert.equal(serverCalls.lists.length, 3, "a pathless save lists saves to name itself");
+  assert.equal(serverCalls.lists[2].path, "saves");
+  feedServerList(serverCalls.lists[2].request, ["untitled 1.ce"]);
+  tickServer();
+  assert.equal(serverCalls.exists.length, 1, "the server confirms the candidate name");
+  assert.equal(serverCalls.exists[0].path, "saves/untitled 1-2.ce");
+  feedServerExists(serverCalls.exists[0].request, false);
+  tickServer();
+  assert.equal(serverCalls.writes.length, 1, "the server writes the assigned name");
+  assert.equal(serverCalls.writes[0].path, "saves/untitled 1-2.ce");
+  assert.equal(
+    server.ccineud_server_file_written(serverCalls.writes[0].request, 0),
+    0,
+    "the write completes",
+  );
+  tickServer();
+  assert(takeServerStream().length > 0, "the save is answered after the write");
 
   console.log("smoke ok");
 }

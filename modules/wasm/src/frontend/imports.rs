@@ -61,6 +61,9 @@ extern "C" {
     #[link_name = "set_cursor"]
     fn set_cursor_import(icon: u32);
 
+    #[link_name = "post_stream"]
+    fn post_stream_import(ptr: *const u8, len: u32);
+
     #[link_name = "measure_text"]
     fn measure_text_import(ptr: *const u8, len: u32, size: f32) -> f32;
     #[link_name = "text_raster"]
@@ -258,6 +261,11 @@ pub fn tex_image_2d(
 /// Deletes a texture object.
 pub fn delete_texture(texture: u32) {
     unsafe { gl_delete_texture(texture) }
+}
+
+/// Hands one contiguous stream of encoded protocol frames to the page.
+pub fn post_stream(bytes: &[u8]) {
+    unsafe { post_stream_import(bytes.as_ptr(), bytes.len() as u32) }
 }
 
 /// Asks the platform to show `icon` (a `CursorIcon` tag).

@@ -115,7 +115,11 @@ pub enum ClientToServer {
         /// The command itself.
         command: WorkspaceCommand,
     },
-    /// Saves a document; `path` overrides the document's current path.
+    /// Saves a document.
+    ///
+    /// `path` overrides the document's current path; `None` saves in place or,
+    /// for a document that has never been written, lets main choose a unique
+    /// path under `saves/`.
     Save {
         /// Correlation id of this request.
         request: RequestId,
@@ -128,6 +132,11 @@ pub enum ClientToServer {
     Ping {
         /// Echoed back in [`crate::proto::s2c::ServerToClient::Pong`].
         nonce: u32,
+    },
+    /// Requests the list of saves in the application storage.
+    ListSaves {
+        /// Correlation id of this request.
+        request: RequestId,
     },
 }
 
@@ -158,6 +167,9 @@ impl Decode for ClientToServer {
             }),
             5 => Ok(ClientToServer::Ping {
                 nonce: u32::decode(source)?,
+            }),
+            6 => Ok(ClientToServer::ListSaves {
+                request: RequestId::decode(source)?,
             }),
             _ => Err(CodecError::Malformed),
         }
@@ -198,6 +210,10 @@ impl Encode for ClientToServer {
             ClientToServer::Ping { nonce } => {
                 5u8.encode(sink)?;
                 nonce.encode(sink)
+            }
+            ClientToServer::ListSaves { request } => {
+                6u8.encode(sink)?;
+                request.encode(sink)
             }
         }
     }

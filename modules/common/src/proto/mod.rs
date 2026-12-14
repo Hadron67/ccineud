@@ -29,7 +29,10 @@
 //! Every state-changing client request carries a [`RequestId`] and receives
 //! exactly one correlated reply: [`s2c::ServerToClient::CommandResult`],
 //! [`s2c::ServerToClient::Saved`] or [`s2c::ServerToClient::OpenFailed`] (a
-//! `Ping` is answered by its `Pong` nonce instead). A reply says only whether the
+//! `Ping` is answered by its `Pong` nonce instead). The read-only
+//! [`c2s::ClientToServer::ListSaves`] query is answered by
+//! [`s2c::ServerToClient::SaveList`], which either lists the protocol paths
+//! under `saves/` or reports a failure without closing the session. A reply says only whether the
 //! request was accepted or rejected; it never carries the resulting world
 //! state. Accepted edits are echoed as the authoritative
 //! [`s2c::ServerToClient::DocumentUpdate`] stream, which may arrive in the same
@@ -40,7 +43,8 @@
 //! document's finite terrain regions and its current [`crate::world::SimState`]
 //! arrive with [`s2c::ServerToClient::NewDocument`]; tile edits, region
 //! additions/removals and simulation-state changes are ordinary world updates.
-//! Messages carry no revisions: they are applied in order.
+//! Messages carry no revisions: they are applied in order. The protocol is
+//! pre-release: [`PROTOCOL_VERSION`] stays at 1 while layouts may still change.
 
 use std::{collections::HashMap, marker::PhantomData};
 
@@ -574,13 +578,16 @@ mod wire_tests {
                 path: None,
             },
             ClientToServer::Ping { nonce: 0x1234_5678 },
+            ClientToServer::ListSaves {
+                request: RequestId::new(10),
+            },
         ];
         for message in &messages {
             check_round_trip(message);
         }
 
         assert!(matches!(
-            ClientToServer::from_bytes(&[6]),
+            ClientToServer::from_bytes(&[7]),
             Err(CodecError::Malformed)
         ));
     }
@@ -1094,12 +1101,22 @@ mod wire_tests {
                 code: 7,
                 message: "not found".into(),
             },
+            ServerToClient::SaveList {
+                request: RequestId::new(9),
+                paths: vec!["saves/a.ce".to_owned(), "saves/b-2.ce".to_owned()],
+                error: None,
+            },
+            ServerToClient::SaveList {
+                request: RequestId::new(10),
+                paths: Vec::new(),
+                error: Some("io error".into()),
+            },
         ];
         for message in &messages {
             check_round_trip(message);
         }
         assert!(matches!(
-            ServerToClient::from_bytes(&[13]),
+            ServerToClient::from_bytes(&[14]),
             Err(CodecError::Malformed)
         ));
     }

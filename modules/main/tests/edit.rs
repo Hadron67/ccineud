@@ -14,7 +14,6 @@ use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::{ObjId, ObjRef};
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line};
-use ccineud_main::content::BuiltinProvider;
 use ccineud_main::document::storage::{MAGIC, VERSION};
 use ccineud_util::io::Decode;
 use ccineud_util::math::Vec2;
@@ -28,7 +27,7 @@ use harness::{Client, Harness, ELEMENT_BREAKER, ELEMENT_BUS, LINE_OVERHEAD, PACK
 /// [`Inbox`](harness::Inbox) already decoded the same bytes, but its per-variant
 /// queries hide the order, which the order and count assertions of this suite
 /// need.
-fn sent_messages(h: &Harness<'_>, client: Client) -> Vec<ServerToClient> {
+fn sent_messages(h: &Harness, client: Client) -> Vec<ServerToClient> {
     let mut splitter = Splitter::new();
     let mut packets: Vec<Vec<u8>> = Vec::new();
     splitter
@@ -43,12 +42,12 @@ fn sent_messages(h: &Harness<'_>, client: Client) -> Vec<ServerToClient> {
 }
 
 /// Creates one flat-preset document through the ordering harness helper.
-fn new_document(h: &mut Harness<'_>, client: Client) -> DocId {
+fn new_document(h: &mut Harness, client: Client) -> DocId {
     h.new_document(client, PACK, Some(PRESET_FLAT))
 }
 
 /// Creates one bus and returns its allocated identity.
-fn create_bus(h: &mut Harness<'_>, client: Client, doc: DocId, index: u32) -> ObjId<Element> {
+fn create_bus(h: &mut Harness, client: Client, doc: DocId, index: u32) -> ObjId<Element> {
     let (transform, schematic) = h.placement(index);
     let proto = h.element(ELEMENT_BUS);
     let request = h.edit(
@@ -74,7 +73,7 @@ fn create_bus(h: &mut Harness<'_>, client: Client, doc: DocId, index: u32) -> Ob
 
 /// Creates one overhead line between two element ports and returns its identity.
 fn create_line(
-    h: &mut Harness<'_>,
+    h: &mut Harness,
     client: Client,
     doc: DocId,
     from: ObjId<Element>,
@@ -115,8 +114,7 @@ fn create_line(
 /// yields a different identity, because `DocId`s are never reused.
 #[test]
 fn new_document_allocates_an_identity_and_initial_metadata() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let request = h.request_id();
@@ -208,8 +206,7 @@ fn new_document_allocates_an_identity_and_initial_metadata() {
 /// placement. The identity is usable in the next request.
 #[test]
 fn an_element_is_created_and_echoed_with_its_identity() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -291,8 +288,7 @@ fn an_element_is_created_and_echoed_with_its_identity() {
 /// or a dirty transition.
 #[test]
 fn element_parameters_and_names_are_edited() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -415,8 +411,7 @@ fn element_parameters_and_names_are_edited() {
 /// single `Meta { dirty: false, path }`.
 #[test]
 fn the_first_edit_marks_the_document_dirty_once() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -499,8 +494,7 @@ fn the_first_edit_marks_the_document_dirty_once() {
 /// later request of the list is attempted.
 #[test]
 fn a_request_list_stops_at_its_first_failure() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -565,8 +559,7 @@ fn a_request_list_stops_at_its_first_failure() {
 /// `WorldUpdateRequest`.
 #[test]
 fn a_request_list_cannot_refer_to_objects_it_creates() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -666,8 +659,7 @@ fn a_request_list_cannot_refer_to_objects_it_creates() {
 /// appears and neither port changes net.
 #[test]
 fn connecting_two_ports_creates_a_shared_net() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -752,8 +744,7 @@ fn connecting_two_ports_creates_a_shared_net() {
 /// fields. There is no floating-line state and no partial line update.
 #[test]
 fn a_line_is_created_complete_between_two_elements() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -834,8 +825,7 @@ fn a_line_is_created_complete_between_two_elements() {
 /// nets that became empty), so no replica keeps a terminal on a removed element.
 #[test]
 fn an_element_in_use_cannot_be_removed() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -928,8 +918,7 @@ fn an_element_in_use_cannot_be_removed() {
 /// update. A recycled local slot is never edited by a stale identity.
 #[test]
 fn unknown_and_stale_identities_are_rejected() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -995,8 +984,7 @@ fn unknown_and_stale_identities_are_rejected() {
 /// group cleared.
 #[test]
 fn line_groups_group_and_ungroup_lines() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -1133,8 +1121,7 @@ fn line_groups_group_and_ungroup_lines() {
 /// newly created document receives a fresh identity.
 #[test]
 fn closing_a_document_broadcasts_close_and_retires_its_identity() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let first = h.connect_ready();
     let second = h.connect_ready();
@@ -1192,12 +1179,11 @@ fn closing_a_document_broadcasts_close_and_retires_its_identity() {
 /// `Save { path: Some(..) }` is answered with one `Saved { ok: true }` once the
 /// host reports the write; the resulting `Meta` carries the accepted path and
 /// `dirty = false`. A follow-up `Save { path: None }` writes in place, while
-/// `Save { path: None }` on a document that was never written is answered with
-/// `Saved { ok: false }` instead of inventing a path.
+/// `Save { path: None }` on a document that was never written asks main to name
+/// it under `saves/` and writes that path.
 #[test]
 fn a_save_is_answered_once_and_the_bytes_round_trip() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -1262,19 +1248,38 @@ fn a_save_is_answered_once_and_the_bytes_round_trip() {
     let unsaved = new_document(&mut h, client);
     let save = h.save(client, unsaved, None);
     h.clock_tick();
+    assert_eq!(
+        h.host().pending_lists.len(),
+        1,
+        "a pathless document lists `saves` before naming"
+    );
+    assert_eq!(h.host().pending_lists[0].1.as_ref(), "saves");
+    h.complete_files();
+    assert_eq!(
+        h.host().pending_exists.len(),
+        1,
+        "the first candidate is confirmed with an existence query"
+    );
+    assert_eq!(h.host().pending_exists[0].1.as_ref(), "saves/untitled 2.ce");
+    h.complete_files();
+    assert_eq!(
+        h.host().pending_writes.len(),
+        1,
+        "the confirmed name is written"
+    );
+    assert_eq!(h.host().pending_writes[0].1.as_ref(), "saves/untitled 2.ce");
+    h.complete_files();
     let inbox = h.take(client);
-    let outcome = inbox
-        .saved(save)
-        .expect("a save in place without a path is answered");
+    let outcome = inbox.saved(save).expect("a pathless save is answered");
     assert!(
-        !outcome.ok,
-        "a document that was never written cannot be saved in place"
+        outcome.ok,
+        "the document is written under its assigned name"
     );
-    assert_eq!(outcome.path, None, "no path is invented");
-    assert!(
-        h.host().pending_writes.is_empty(),
-        "the failed in-place save touches no file"
-    );
+    assert_eq!(outcome.path.as_deref(), Some("saves/untitled 2.ce"));
+    let metas: Vec<_> = inbox.metas(unsaved).collect();
+    assert_eq!(metas.len(), 1, "the assigned path is announced once");
+    assert_eq!(metas[0].path, Some("saves/untitled 2.ce"));
+    assert!(!metas[0].dirty);
 }
 
 /// EDT-14: a missing or corrupt file fails the open without inserting anything.
@@ -1285,8 +1290,7 @@ fn a_save_is_answered_once_and_the_bytes_round_trip() {
 /// unaffected.
 #[test]
 fn a_corrupt_or_missing_file_fails_the_open() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
 
@@ -1344,5 +1348,185 @@ fn a_corrupt_or_missing_file_fails_the_open() {
         doc,
         DocId::new(0),
         "no document identity was occupied by a failed open"
+    );
+}
+
+/// Creates a named document through the command protocol and returns its id.
+fn new_named_document(h: &mut Harness, client: Client, name: &str) -> DocId {
+    let request = h.request_id();
+    h.deliver(
+        client,
+        ClientToServer::Command {
+            request,
+            command: WorkspaceCommand::NewDocument {
+                name: Some(Str::Dynamic(Box::from(name))),
+                pack: PACK.into(),
+                preset: Some(PRESET_FLAT.into()),
+            },
+        },
+    );
+    h.clock_tick();
+    let inbox = h.take(client);
+    inbox
+        .applied(request)
+        .expect("the named document is applied")
+        .doc
+        .expect("`NewDocument` reports the created document")
+}
+
+#[test]
+fn a_pathless_save_names_sanitized_titles_and_avoids_existing_files() {
+    let mut h = Harness::new();
+    let client = h.connect_ready();
+    h.host_mut().insert_file("saves/existing.ce", b"occupied");
+    h.host_mut().insert_file("saves/existing-2.ce", b"occupied");
+    let doc = new_named_document(&mut h, client, "existing");
+
+    let save = h.save(client, doc, None);
+    h.clock_tick();
+    assert_eq!(
+        h.host().pending_lists.len(),
+        1,
+        "the name starts with a list"
+    );
+    h.complete_files();
+    assert_eq!(
+        h.host().pending_exists[0].1.as_ref(),
+        "saves/existing-3.ce",
+        "the listed names are skipped"
+    );
+    h.complete_files();
+    assert_eq!(
+        h.host().pending_writes[0].1.as_ref(),
+        "saves/existing-3.ce",
+        "the first free suffix is written"
+    );
+    h.complete_files();
+    let outcome = h.take(client).saved(save).cloned().expect("saved");
+    assert_eq!(outcome.path.as_deref(), Some("saves/existing-3.ce"));
+
+    let sanitized = new_named_document(&mut h, client, "a/b\\c\td");
+    let save = h.save(client, sanitized, None);
+    h.clock_tick();
+    h.complete_files();
+    assert_eq!(
+        h.host().pending_exists[0].1.as_ref(),
+        "saves/a_b_c_d.ce",
+        "path separators and control characters become underscores"
+    );
+    h.complete_files();
+    h.complete_files();
+    let outcome = h.take(client).saved(save).cloned().expect("saved");
+    assert_eq!(outcome.path.as_deref(), Some("saves/a_b_c_d.ce"));
+}
+
+#[test]
+fn saves_of_one_pathless_document_share_one_name() {
+    let mut h = Harness::new();
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+
+    let first = h.save(client, doc, None);
+    h.clock_tick();
+    let second = h.save(client, doc, None);
+    h.clock_tick();
+    assert_eq!(
+        h.host().pending_lists.len(),
+        1,
+        "the second save joins the in-flight name assignment"
+    );
+    h.complete_files();
+    assert_eq!(h.host().pending_exists.len(), 1);
+    h.complete_files();
+    assert_eq!(
+        h.host().pending_writes.len(),
+        2,
+        "both waiting saves write the shared name"
+    );
+    h.complete_files();
+    let inbox = h.take(client);
+    let first_outcome = inbox
+        .saved(first)
+        .cloned()
+        .expect("the first save is answered");
+    let second_outcome = inbox
+        .saved(second)
+        .cloned()
+        .expect("the second save is answered");
+    assert!(first_outcome.ok && second_outcome.ok);
+    assert_eq!(first_outcome.path, second_outcome.path);
+    assert_eq!(first_outcome.path.as_deref(), Some("saves/untitled 1.ce"));
+}
+
+#[test]
+fn concurrent_naming_reserves_distinct_paths() {
+    let mut h = Harness::new();
+    let client = h.connect_ready();
+    let first = new_named_document(&mut h, client, "same");
+    let second = new_named_document(&mut h, client, "same");
+
+    let first_save = h.save(client, first, None);
+    h.clock_tick();
+    let second_save = h.save(client, second, None);
+    h.clock_tick();
+    assert_eq!(h.host().pending_lists.len(), 2);
+    h.complete_files();
+    let mut candidates: Vec<&str> = h
+        .host()
+        .pending_exists
+        .iter()
+        .map(|(_, path)| path.as_ref())
+        .collect();
+    candidates.sort();
+    assert_eq!(candidates, vec!["saves/same-2.ce", "saves/same.ce"]);
+    h.complete_files();
+    assert_eq!(h.host().pending_writes.len(), 2);
+    h.complete_files();
+    let inbox = h.take(client);
+    let first_outcome = inbox.saved(first_save).cloned().expect("first saved");
+    let second_outcome = inbox.saved(second_save).cloned().expect("second saved");
+    let mut paths = vec![
+        first_outcome.path.expect("first has a path"),
+        second_outcome.path.expect("second has a path"),
+    ];
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            Box::<str>::from("saves/same-2.ce"),
+            Box::<str>::from("saves/same.ce")
+        ]
+    );
+}
+
+#[test]
+fn the_save_list_returns_sorted_protocol_paths_and_reports_failures() {
+    let mut h = Harness::new();
+    let client = h.connect_ready();
+    h.host_mut().insert_file("saves/b.ce", b"b");
+    h.host_mut().insert_file("saves/a.ce", b"a");
+    h.host_mut().insert_file("saves/note.txt", b"t");
+    h.host_mut().insert_file("saves/nested/c.ce", b"c");
+
+    let request = h.list_saves(client);
+    h.clock_tick();
+    assert_eq!(h.host().pending_lists.len(), 1);
+    h.complete_files();
+    let inbox = h.take(client);
+    let (paths, error) = inbox.save_list(request).expect("the list is answered");
+    assert!(error.is_none());
+    assert_eq!(paths, &["saves/a.ce".to_owned(), "saves/b.ce".to_owned()]);
+
+    h.host_mut().fail_lists = Some(ccineud_common::fs::FsError::Io("disk".into()));
+    let request = h.list_saves(client);
+    h.clock_tick();
+    h.complete_files();
+    let inbox = h.take(client);
+    let (paths, error) = inbox.save_list(request).expect("the failure is answered");
+    assert!(paths.is_empty());
+    assert_eq!(error, Some("I/O error: disk"));
+    assert!(
+        h.take(client).fatal().is_none(),
+        "a failed list does not close the session"
     );
 }

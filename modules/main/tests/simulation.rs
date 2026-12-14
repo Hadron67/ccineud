@@ -14,7 +14,6 @@ use ccineud_common::proto::element::WorldUpdateRequest;
 use ccineud_common::proto::s2c::{DocumentDelta, Frame, FrameTarget, ServerToClient};
 use ccineud_common::proto::{ObjId, ObjRef};
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line, SimState};
-use ccineud_main::content::BuiltinProvider;
 use ccineud_main::host::HostEvent;
 use ccineud_util::io::{Decode, Encode};
 use ccineud_util::packet::{write_packet, Splitter};
@@ -29,7 +28,7 @@ use harness::{
 ///
 /// [`Inbox`](harness::Inbox) already decoded the same bytes, but its per-variant
 /// queries hide the order, which the count assertions of this suite need.
-fn sent_messages(h: &Harness<'_>, client: Client) -> Vec<ServerToClient> {
+fn sent_messages(h: &Harness, client: Client) -> Vec<ServerToClient> {
     let mut splitter = Splitter::new();
     let mut packets: Vec<Vec<u8>> = Vec::new();
     splitter
@@ -55,7 +54,7 @@ fn packet(message: ClientToServer) -> Box<[u8]> {
 }
 
 /// Every frame of `doc` one connection has ever received, in arrival order.
-fn frames_of(h: &Harness<'_>, client: Client, doc: DocId) -> Vec<Frame> {
+fn frames_of(h: &Harness, client: Client, doc: DocId) -> Vec<Frame> {
     sent_messages(h, client)
         .into_iter()
         .filter_map(|message| match message {
@@ -66,7 +65,7 @@ fn frames_of(h: &Harness<'_>, client: Client, doc: DocId) -> Vec<Frame> {
 }
 
 /// Every mirrored simulation state of `doc` one connection has ever received.
-fn sims_of(h: &Harness<'_>, client: Client, doc: DocId) -> Vec<SimState> {
+fn sims_of(h: &Harness, client: Client, doc: DocId) -> Vec<SimState> {
     sent_messages(h, client)
         .into_iter()
         .filter_map(|message| match message {
@@ -83,14 +82,14 @@ fn sims_of(h: &Harness<'_>, client: Client, doc: DocId) -> Vec<SimState> {
 }
 
 /// Creates one flat-preset document through the ordering harness helper.
-fn new_document(h: &mut Harness<'_>, client: Client) -> DocId {
+fn new_document(h: &mut Harness, client: Client) -> DocId {
     h.new_document(client, PACK, Some(PRESET_FLAT))
 }
 
 /// Creates one element of the given built-in definition and returns its
 /// allocated identity.
 fn create_element(
-    h: &mut Harness<'_>,
+    h: &mut Harness,
     client: Client,
     doc: DocId,
     key: &str,
@@ -122,7 +121,7 @@ fn create_element(
 /// Creates one overhead line between two element ports and returns its
 /// identity.
 fn create_line(
-    h: &mut Harness<'_>,
+    h: &mut Harness,
     client: Client,
     doc: DocId,
     from: ObjId<Element>,
@@ -162,7 +161,7 @@ fn create_line(
 /// `Run` or `Step` has already advanced the document when the reply arrives. The
 /// first `Sim` delta of that tick is the command's mirror; the later ones belong
 /// to the document tick.
-fn accepted_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCommand) -> SimState {
+fn accepted_sim(h: &mut Harness, client: Client, doc: DocId, command: SimCommand) -> SimState {
     let request = h.simulate(client, doc, command);
     // The message iteration is a tick too: a running document advances in it,
     // and only the mirror of the command queued by the applying tick is wanted.
@@ -187,7 +186,7 @@ fn accepted_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCom
 
 /// Delivers one simulation command, applies it and asserts it is rejected with
 /// the stable bad-parameter code without touching the document.
-fn rejected_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCommand) {
+fn rejected_sim(h: &mut Harness, client: Client, doc: DocId, command: SimCommand) {
     let request = h.simulate(client, doc, command);
     h.clock_tick();
     let inbox = h.take(client);
@@ -213,8 +212,7 @@ fn rejected_sim(h: &mut Harness<'_>, client: Client, doc: DocId, command: SimCom
 /// terminal carrying six finite values.
 #[test]
 fn a_new_document_is_paused_and_produces_a_first_frame() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let request = h.request_id();
@@ -339,8 +337,7 @@ fn a_new_document_is_paused_and_produces_a_first_frame() {
 /// non-decreasing between frames.
 #[test]
 fn run_advances_steps_per_tick_per_tick() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -402,8 +399,7 @@ fn run_advances_steps_per_tick_per_tick() {
 /// the buffered message and advances exactly one tick.
 #[test]
 fn an_iteration_without_a_clock_notification_does_not_advance() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -454,8 +450,7 @@ fn an_iteration_without_a_clock_notification_does_not_advance() {
 /// time instead of from a recomputed wall-clock value.
 #[test]
 fn pause_stops_the_document_and_keeps_the_state() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -516,8 +511,7 @@ fn pause_stops_the_document_and_keeps_the_state() {
 /// request, so the mirrored `sim.time` never overshoots.
 #[test]
 fn step_advances_a_paused_document_by_the_requested_time() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -596,8 +590,7 @@ fn step_advances_a_paused_document_by_the_requested_time() {
 /// amount, and no further frames are produced until another command arrives.
 #[test]
 fn cancel_step_discards_the_unconsumed_time() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -654,8 +647,7 @@ fn cancel_step_discards_the_unconsumed_time() {
 /// changes at all.
 #[test]
 fn simulation_commands_are_rejected_in_the_wrong_phase() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -713,8 +705,7 @@ fn simulation_commands_are_rejected_in_the_wrong_phase() {
 /// 23:30 plus two hours reports 01:30.
 #[test]
 fn start_time_of_day_is_validated_and_mirrored() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -788,8 +779,7 @@ fn start_time_of_day_is_validated_and_mirrored() {
 /// `dirty = true`; only an edit does.
 #[test]
 fn simulation_progress_does_not_mark_the_document_dirty() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);
@@ -872,8 +862,7 @@ fn simulation_progress_does_not_mark_the_document_dirty() {
 /// replica depends on.
 #[test]
 fn two_ready_sessions_receive_the_same_frames() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let first = h.connect_ready();
     let doc = new_document(&mut h, first);
@@ -948,8 +937,7 @@ fn two_ready_sessions_receive_the_same_frames() {
 /// period advances exactly one tick.
 #[test]
 fn a_tick_needs_a_full_period() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = new_document(&mut h, client);

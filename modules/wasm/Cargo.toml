@@ -9,16 +9,33 @@ license.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+default = ["front"]
+front = [
+    "dep:ccineud-client",
+    "dep:ccineud-ui",
+    "dep:ccineud-common",
+    "dep:ccineud-util",
+]
+server = [
+    "dep:ccineud-main",
+    "dep:ccineud-common",
+    "dep:ccineud-util",
+]
+
 [[bin]]
 name = "ccineud-front"
 path = "src/bin/front.rs"
+required-features = ["front"]
 
 [[bin]]
 name = "ccineud-server"
 path = "src/bin/server.rs"
+required-features = ["server"]
 
 [dependencies]
-ccineud-client = { path = "../client" }
-ccineud-common = { path = "../common" }
-ccineud-ui = { path = "../ui" }
-ccineud-util = { path = "../util" }
+ccineud-client = { path = "../client", optional = true }
+ccineud-main = { path = "../main", optional = true }
+ccineud-common = { path = "../common", optional = true }
+ccineud-ui = { path = "../ui", optional = true }
+ccineud-util = { path = "../util", optional = true }

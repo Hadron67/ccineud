@@ -26,7 +26,7 @@
 //! The tree computes its own rectangles: only the window rectangle comes from
 //! the viewport, everything else is laid out by the measure and layout passes.
 
-use ccineud_common::proto::c2s::WorkspaceCommand;
+use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::WorldUpdateRequest;
 use ccineud_common::proto::s2c::{
     CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient,
@@ -35,7 +35,7 @@ use ccineud_common::proto::{ContentPackInfo, DocumentIds, PresetInfo, RequestId}
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
 use ccineud_common::registry::RegistryId;
-use ccineud_common::world::{DocId, Element, Line, World};
+use ccineud_common::world::{DocId, DocumentStatus, Element, Line, World};
 use ccineud_ui::tab::{Tab, TabHost};
 use ccineud_ui::{
     Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
@@ -108,6 +108,20 @@ struct ShellState {
     now_millis: u64,
     /// Whether the connection is gone and the last frame is read-only.
     read_only: bool,
+    /// Documents created this frame whose first save must be queued.
+    save_queue: Vec<DocId>,
+    /// Whether another save list is wanted after the in-flight one returns.
+    saves_refresh: bool,
+    /// Whether the active page was the welcome page last time it was checked.
+    welcome_visible: bool,
+}
+
+impl ShellState {
+    /// Whether a request of `kind` is queued or already sent.
+    fn is_in_flight(&self, kind: PendingKind) -> bool {
+        self.pending.iter().any(|(_, pending)| *pending == kind)
+            || self.commands.iter().any(|(queued, _)| *queued == kind)
+    }
 }
 
 /// What a pending request expects back.
@@ -116,17 +130,11 @@ enum PendingKind {
     /// The request creates a document.
     NewDocument,
     /// The request opens a file.
-    ///
-    /// The open form is out of scope for this round, so the variant is kept
-    /// for the request vocabulary but never queued.
-    #[allow(dead_code)]
     Open,
-    /// The request saves a document.
-    ///
-    /// Saving is out of scope for this round, so the variant is kept for the
-    /// request vocabulary but never queued.
-    #[allow(dead_code)]
-    Save,
+    /// The request saves the named document.
+    Save(DocId),
+    /// The request lists the saves.
+    ListSaves,
     /// The request lists presets.
     ListPresets,
     /// The request edits a document.
@@ -194,6 +202,9 @@ impl Shell {
                 dialog: None,
                 now_millis: 0,
                 read_only: true,
+                save_queue: Vec::new(),
+                saves_refresh: false,
+                welcome_visible: true,
             },
             input: InputState::new(),
             theme,
@@ -213,6 +224,8 @@ impl Shell {
         self.state.commands.clear();
         self.state.pending.clear();
         self.state.dialog = None;
+        self.state.save_queue.clear();
+        self.state.saves_refresh = false;
     }
 
     /// Enters the read-only state and drops queued requests.
@@ -224,6 +237,8 @@ impl Shell {
         self.state.commands.clear();
         self.state.pending.clear();
         self.state.dialog = None;
+        self.state.save_queue.clear();
+        self.state.saves_refresh = false;
     }
 
     /// Handles one server message.
@@ -233,6 +248,10 @@ impl Shell {
     /// one twice, is a divergence of the replica.
     pub fn on_server_message(&mut self, message: ServerToClient) -> Result<(), ApplyError> {
         match message {
+            ServerToClient::Welcome => {
+                self.request_save_list();
+                Ok(())
+            }
             ServerToClient::ContentCatalog { packs } => {
                 self.state.catalog = packs;
                 if let Some(selected) = &self.state.selected_pack {
@@ -278,9 +297,15 @@ impl Shell {
                 Ok(())
             }
             ServerToClient::CommandResult { request, result } => {
-                self.take_pending(request);
+                let kind = self.take_pending(request);
                 match result {
-                    CommandResult::Applied { .. } => {}
+                    CommandResult::Applied { doc, .. } => {
+                        if kind == Some(PendingKind::NewDocument) {
+                            if let Some(doc) = doc {
+                                self.state.save_queue.push(doc);
+                            }
+                        }
+                    }
                     CommandResult::PartiallyApplied { message, .. }
                     | CommandResult::Rejected { message, .. } => {
                         self.state.dialog = Some(DialogRequest::Message(message.to_string()));
@@ -314,6 +339,7 @@ impl Shell {
                     .tabs
                     .push(Tab::new(title, true, GamePage::Game(screen)));
                 self.app.tabs.activate(index);
+                self.sync_welcome_visibility();
                 Ok(())
             }
             ServerToClient::DocumentUpdate { doc, update } => {
@@ -325,6 +351,7 @@ impl Shell {
                     .tab_index(doc)
                     .ok_or(ApplyError::UnknownDocument(doc))?;
                 self.app.tabs.remove(index);
+                self.sync_welcome_visibility();
                 Ok(())
             }
             ServerToClient::Frame { doc, frame } => {
@@ -346,6 +373,8 @@ impl Shell {
                 if !outcome.ok {
                     let message = outcome.message.as_deref().unwrap_or("保存失败").to_owned();
                     self.state.dialog = Some(DialogRequest::Message(message));
+                } else if matches!(self.app.tabs.active_content(), Some(GamePage::Welcome(_))) {
+                    self.request_save_list();
                 }
                 let _ = doc;
                 Ok(())
@@ -355,6 +384,25 @@ impl Shell {
             } => {
                 self.take_pending(request);
                 self.state.dialog = Some(DialogRequest::Message(message.to_string()));
+                self.request_save_list();
+                Ok(())
+            }
+            ServerToClient::SaveList {
+                request,
+                paths,
+                error,
+            } => {
+                self.take_pending(request);
+                match error {
+                    Some(error) => {
+                        self.state.dialog = Some(DialogRequest::Message(error.to_string()));
+                    }
+                    None => self.set_saves_list(&paths),
+                }
+                if self.state.saves_refresh {
+                    self.state.saves_refresh = false;
+                    self.request_save_list();
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -390,6 +438,12 @@ impl Shell {
         }
 
         self.app.tabs.begin_frame();
+        self.sync_welcome_visibility();
+        for doc in core::mem::take(&mut self.state.save_queue) {
+            self.state
+                .commands
+                .push((PendingKind::Save(doc), Request::Save { doc, path: None }));
+        }
         self.sync_pages(resources);
         self.sync_dialog(resources);
 
@@ -519,6 +573,39 @@ impl Shell {
         Some(self.state.pending.remove(index).1)
     }
 
+    /// Requests the save list, merging with a request already in flight.
+    fn request_save_list(&mut self) {
+        if self.state.read_only {
+            return;
+        }
+        if self.state.is_in_flight(PendingKind::ListSaves) {
+            self.state.saves_refresh = true;
+            return;
+        }
+        self.state
+            .commands
+            .push((PendingKind::ListSaves, Request::ListSaves));
+    }
+
+    /// Requests a refresh when the active page has just become the welcome
+    /// page.
+    fn sync_welcome_visibility(&mut self) {
+        let welcome = matches!(self.app.tabs.active_content(), Some(GamePage::Welcome(_)));
+        if welcome && !self.state.welcome_visible {
+            self.request_save_list();
+        }
+        self.state.welcome_visible = welcome;
+    }
+
+    /// Replaces the save list shown on the welcome page.
+    fn set_saves_list(&mut self, paths: &[String]) {
+        for tab in self.app.tabs.tabs_mut() {
+            if let GamePage::Welcome(page) = &mut tab.content {
+                page.child.child.saves.set_paths(paths);
+            }
+        }
+    }
+
     /// Asks main to close the document of the clicked tab.
     ///
     /// The close control only records a request; the tab goes away when the
@@ -547,14 +634,19 @@ impl Shell {
     fn sync_pages(&mut self, resources: &Resources) {
         let read_only = self.state.read_only;
         let has_catalog = !self.state.catalog.is_empty();
+        let opening = self.state.is_in_flight(PendingKind::Open);
         for tab in self.app.tabs.tabs_mut() {
             match &mut tab.content {
                 GamePage::Welcome(page) => {
                     page.child.child.new_document.enabled = !read_only && has_catalog;
-                    page.child.child.open_document.enabled = false;
+                    for entry in &mut page.child.child.saves.btns.children {
+                        entry.enabled = !read_only && !opening;
+                    }
                 }
                 GamePage::Game(screen) => {
-                    screen.sync(resources, read_only);
+                    let doc = screen.data.doc;
+                    let saving = self.state.is_in_flight(PendingKind::Save(doc));
+                    screen.sync(resources, read_only, saving);
                     tab.closeable = !read_only;
                 }
             }
@@ -931,7 +1023,16 @@ fn welcome_page(theme: &Theme) -> Center<Panel<WelcomePage>> {
             child: WelcomePage {
                 title: label("ccineud"),
                 new_document: button("新建文档"),
-                open_document: button("打开文档"),
+                saves: SavesList {
+                    paths: Vec::new(),
+                    btns: Columns {
+                        children: Vec::new(),
+                        gap: 4.0,
+                        align: Align::Stretch,
+                        flex: 0.0,
+                    },
+                    empty: label("暂无存档"),
+                },
             },
         },
     }
@@ -989,8 +1090,7 @@ struct WelcomePage {
     #[ui(on_click = Self::on_new_document)]
     new_document: Button,
     #[ui(widget)]
-    #[ui(on_click = Self::on_open_document)]
-    open_document: Button,
+    saves: SavesList,
 }
 
 impl WelcomePage {
@@ -1001,10 +1101,51 @@ impl WelcomePage {
         }
         ctx.dialog = Some(DialogRequest::NewDocument);
     }
+}
 
-    /// Queues the open-file dialog; opening a saved file is out of scope for
-    /// this round, so the button stays disabled.
-    fn on_open_document(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {}
+/// Saves listed on the welcome page.
+///
+/// `paths` holds the exact protocol paths in the order main sent them; the
+/// buttons show only the file names and open the path at the clicked index.
+#[derive(Widget)]
+#[ui(event_ctx = ShellState, layout = column, gap = 4.0)]
+struct SavesList {
+    paths: Vec<Box<str>>,
+    #[ui(widget, on_click = Self::on_save_btn_clicked, path = [..])]
+    btns: Columns<Button>,
+    #[ui(widget)]
+    empty: Label,
+}
+
+impl SavesList {
+    /// Replaces the listed paths and rebuilds one button per path.
+    fn set_paths(&mut self, paths: &[String]) {
+        self.paths = paths.iter().map(|path| Box::from(path.as_str())).collect();
+        let mut children = Vec::with_capacity(self.paths.len());
+        for path in &self.paths {
+            let name = path.strip_prefix("saves/").unwrap_or(path);
+            let name = name.strip_suffix(".ce").unwrap_or(name);
+            children.push(button(name));
+        }
+        self.btns.children = children;
+        self.empty.text = if self.paths.is_empty() {
+            "暂无存档".to_owned()
+        } else {
+            String::new()
+        };
+    }
+
+    /// Queues the open request of the save at `index`.
+    fn on_save_btn_clicked(&mut self, ctx: &mut ShellState, index: usize, _event: &ClickEvent) {
+        if ctx.read_only || ctx.is_in_flight(PendingKind::Open) {
+            return;
+        }
+        let Some(path) = self.paths.get(index).cloned() else {
+            return;
+        };
+        ctx.commands
+            .push((PendingKind::Open, Request::OpenDocument { path }));
+    }
 }
 
 /// Session state and the document data of the page being dispatched.
@@ -1147,7 +1288,7 @@ impl GameScreen {
     /// behavior pack; the toolbar, the build panel and the wire list are
     /// disabled while the client is read-only. The log shows the latest
     /// diagnostics and the status bar shows the path and the current hint.
-    fn sync(&mut self, resources: &Resources, read_only: bool) {
+    fn sync(&mut self, resources: &Resources, read_only: bool, saving: bool) {
         let world = &self.data.world;
         let pack = world.behavior_pack();
         let palette_captions: Vec<String> = self
@@ -1251,12 +1392,19 @@ impl GameScreen {
             }
             entry.enabled = !read_only;
         }
-        self.toolbar.save.enabled = false;
+        let running = matches!(self.data.world.data.sim.status, DocumentStatus::Running);
+        self.toolbar.save.enabled = !read_only && !saving;
         self.toolbar.save_as.enabled = false;
+        self.toolbar.run.enabled = !read_only;
+        let run_label = if running { "暂停" } else { "运行" };
+        if self.toolbar.run.label != run_label {
+            self.toolbar.run.label = run_label.to_owned();
+        }
         self.toolbar.view.enabled = !read_only;
         self.middle.left.select.enabled = !read_only;
         self.middle.right.name.text = selected_label;
         self.status.path.text = path;
+        self.status.sim_time.text = format!("仿真时间 {:.2} s", self.data.world.data.sim.time);
         self.status.hint.text = hint;
         self.bottom.rows.children = diagnostics;
     }
@@ -1322,6 +1470,9 @@ struct Toolbar {
     #[ui(on_click = Self::on_save_as)]
     save_as: Button,
     #[ui(widget)]
+    #[ui(on_click = Self::on_toggle_run)]
+    run: Button,
+    #[ui(widget)]
     #[ui(on_click = Self::on_toggle_view)]
     view: Button,
 }
@@ -1332,17 +1483,46 @@ impl Default for Toolbar {
         Toolbar {
             save: button("保存"),
             save_as: button("另存为"),
+            run: button("运行"),
             view: button("视图"),
         }
     }
 }
 
 impl Toolbar {
-    /// Saving is out of scope for this round; the button stays disabled.
-    fn on_save(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {}
+    /// Queues a save of the page's document without a destination path.
+    fn on_save(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        if ctx.shell.read_only {
+            return;
+        }
+        let doc = ctx.data.doc;
+        if ctx.shell.is_in_flight(PendingKind::Save(doc)) {
+            return;
+        }
+        ctx.shell
+            .commands
+            .push((PendingKind::Save(doc), Request::Save { doc, path: None }));
+    }
 
     /// The save-as dialog is out of scope for this round.
     fn on_save_as(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {}
+
+    /// Starts or pauses the simulation of the page's document.
+    fn on_toggle_run(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        if ctx.shell.read_only {
+            return;
+        }
+        let doc = ctx.data.doc;
+        let command = if matches!(ctx.data.world.data.sim.status, DocumentStatus::Running) {
+            SimCommand::Pause
+        } else {
+            SimCommand::Run
+        };
+        ctx.shell.commands.push((
+            PendingKind::Edit,
+            Request::Command(WorkspaceCommand::Simulation { doc, command }),
+        ));
+    }
 
     /// Switches the document between the map and the single-line view.
     fn on_toggle_view(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
@@ -1473,6 +1653,8 @@ struct StatusBar {
     #[ui(widget)]
     path: Label,
     #[ui(widget)]
+    sim_time: Label,
+    #[ui(widget)]
     hint: Label,
 }
 
@@ -1481,6 +1663,7 @@ impl Default for StatusBar {
     fn default() -> StatusBar {
         StatusBar {
             path: label(""),
+            sim_time: label(""),
             hint: label(""),
         }
     }
@@ -1690,15 +1873,15 @@ impl MessageDialog {
 mod tests {
     use super::{
         GameEventContext, GamePage, GameScreen, GameScreenData, NewDocumentForm, PendingKind,
-        Shell, ShellState, WELCOME_TITLE,
+        SavesList, Shell, ShellState, WELCOME_TITLE,
     };
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::buffer::{ChannelBuffer, PacketLimits};
-    use ccineud_common::proto::c2s::WorkspaceCommand;
+    use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
     use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
     use ccineud_common::proto::s2c::{
-        CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient, Severity,
+        CommandResult, DiagnosticWire, DocumentDelta, Frame, SaveOutcome, ServerToClient, Severity,
     };
     use ccineud_common::proto::{ContentPackInfo, ObjId, PresetInfo, RequestId};
     use ccineud_common::registry::element::{ElementDef, ElementPort, PortDef};
@@ -1710,7 +1893,7 @@ mod tests {
         SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::Terrain;
-    use ccineud_common::world::{DocId, SimState, World};
+    use ccineud_common::world::{DocId, DocumentStatus, SimState, World};
     use ccineud_ui::tab::{Tab, TabHost};
     use ccineud_ui::{
         Click, ClickEvent, Layout, LayoutCtx, Painter, Render, Size, TextMetrics, Theme,
@@ -1762,6 +1945,9 @@ mod tests {
             dialog: None,
             now_millis: 0,
             read_only: false,
+            save_queue: Vec::new(),
+            saves_refresh: false,
+            welcome_visible: true,
         }
     }
 
@@ -1773,6 +1959,35 @@ mod tests {
             .iter()
             .map(|tab| tab.title.as_str())
             .collect()
+    }
+
+    fn welcome_saves(shell: &Shell) -> &SavesList {
+        match &shell.app.tabs.tabs()[0].content {
+            GamePage::Welcome(page) => &page.child.child.saves,
+            _ => panic!("the first tab is the welcome page"),
+        }
+    }
+
+    fn game_and_state_mut(shell: &mut Shell, doc: DocId) -> (&mut GameScreen, &mut ShellState) {
+        let Shell { app, state, .. } = shell;
+        let screen = app
+            .tabs
+            .tabs_mut()
+            .iter_mut()
+            .find_map(|tab| match &mut tab.content {
+                GamePage::Game(screen) if screen.data.doc == doc => Some(screen),
+                _ => None,
+            })
+            .expect("the game page exists");
+        (screen, state)
+    }
+
+    fn click_event() -> ClickEvent {
+        ClickEvent {
+            position: Vec2::ZERO,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        }
     }
 
     fn ready_session() -> Session {
@@ -2113,14 +2328,18 @@ mod tests {
         let screen = shell.game(DocId::new(1)).expect("the page exists");
         assert!(screen.middle.left.palette.children[0].enabled);
         assert!(screen.toolbar.view.enabled);
-        assert!(!screen.toolbar.save.enabled, "saving is out of scope");
-        assert!(!screen.toolbar.save_as.enabled, "saving is out of scope");
+        assert!(screen.toolbar.save.enabled, "a new document can be saved");
+        assert!(!screen.toolbar.save_as.enabled, "saving as is out of scope");
+        assert!(screen.toolbar.run.enabled);
+        assert_eq!(screen.toolbar.run.label, "运行");
 
         shell.state.read_only = true;
         shell.sync_pages(&resources);
         assert!(!shell.app.tabs.tabs()[1].closeable);
         let screen = shell.game(DocId::new(1)).expect("the page exists");
         assert!(!screen.toolbar.view.enabled);
+        assert!(!screen.toolbar.save.enabled);
+        assert!(!screen.toolbar.run.enabled);
         assert!(!screen.middle.left.palette.children[0].enabled);
         assert!(!screen.middle.left.wires.children[0].enabled);
     }
@@ -2715,5 +2934,642 @@ mod tests {
         }
 
         fn set_cursor(&mut self, _cursor: CursorIcon) {}
+    }
+
+    #[test]
+    fn only_an_applied_new_document_queues_an_autosave() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        let doc = DocId::new(5);
+        shell
+            .state
+            .pending
+            .push((RequestId::new(0), PendingKind::NewDocument));
+        shell
+            .on_server_message(ServerToClient::CommandResult {
+                request: RequestId::new(0),
+                result: CommandResult::Applied {
+                    doc: Some(doc),
+                    created: Vec::new(),
+                },
+            })
+            .expect("the applied command is handled");
+        assert_eq!(shell.state.save_queue, vec![doc]);
+
+        shell
+            .state
+            .pending
+            .push((RequestId::new(1), PendingKind::Edit));
+        shell
+            .on_server_message(ServerToClient::CommandResult {
+                request: RequestId::new(1),
+                result: CommandResult::Applied {
+                    doc: Some(doc),
+                    created: Vec::new(),
+                },
+            })
+            .expect("the applied command is handled");
+        assert_eq!(
+            shell.state.save_queue,
+            vec![doc],
+            "an applied edit queues no save"
+        );
+
+        shell
+            .state
+            .pending
+            .push((RequestId::new(2), PendingKind::NewDocument));
+        shell
+            .on_server_message(ServerToClient::CommandResult {
+                request: RequestId::new(2),
+                result: CommandResult::Applied {
+                    doc: None,
+                    created: Vec::new(),
+                },
+            })
+            .expect("the applied command is handled");
+        assert_eq!(
+            shell.state.save_queue,
+            vec![doc],
+            "a reply without a document queues nothing"
+        );
+    }
+
+    #[test]
+    fn the_frame_queues_a_pathless_save_for_a_queued_document() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        let doc = DocId::new(5);
+        shell.state.save_queue.push(doc);
+        let mut session = ready_session();
+        let resources = Resources::new(empty_pack());
+        let mut host = RecordingHost::default();
+
+        shell.frame(
+            &mut host,
+            crate::gfx::Viewport {
+                width: 0.0,
+                height: 0.0,
+                scale: 1.0,
+            },
+            &[],
+            &resources,
+            &mut session,
+        );
+
+        assert!(shell.state.save_queue.is_empty());
+        assert_eq!(shell.state.pending.len(), 1);
+        assert_eq!(shell.state.pending[0].1, PendingKind::Save(doc));
+        assert!(!session.take_outbox().is_empty(), "the save was sent");
+    }
+
+    #[test]
+    fn the_save_button_sends_a_pathless_save_and_ignores_duplicates() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        let doc = DocId::new(2);
+        shell
+            .on_server_message(new_document(2, behavior_pack()))
+            .expect("the document opens");
+        let resources = Resources::new(empty_pack());
+        shell.sync_pages(&resources);
+        assert!(shell.game(doc).expect("the page").toolbar.save.enabled);
+
+        let click = click_event();
+        {
+            let (screen, state) = game_and_state_mut(&mut shell, doc);
+            let mut ctx = GameEventContext::new(state, &mut screen.data);
+            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
+        }
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::Save(doc));
+        match &shell.state.commands[0].1 {
+            Request::Save { doc: target, path } => {
+                assert_eq!(*target, doc);
+                assert!(path.is_none());
+            }
+            other => panic!("expected a save, got {other:?}"),
+        }
+
+        let mut session = ready_session();
+        shell.send_commands(&mut session);
+        shell.sync_pages(&resources);
+        assert!(
+            !shell.game(doc).expect("the page").toolbar.save.enabled,
+            "an in-flight save disables the button"
+        );
+        {
+            let (screen, state) = game_and_state_mut(&mut shell, doc);
+            let mut ctx = GameEventContext::new(state, &mut screen.data);
+            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
+        }
+        assert!(
+            shell.state.commands.is_empty(),
+            "a duplicate save is not queued"
+        );
+    }
+
+    #[test]
+    fn a_failed_first_save_keeps_the_document_and_allows_a_manual_retry() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        let doc = DocId::new(4);
+        shell
+            .on_server_message(new_document(4, behavior_pack()))
+            .expect("the document opens");
+        shell
+            .state
+            .pending
+            .push((RequestId::new(0), PendingKind::Save(doc)));
+        let resources = Resources::new(empty_pack());
+        shell.sync_pages(&resources);
+        assert!(!shell.game(doc).expect("the page").toolbar.save.enabled);
+
+        let click = click_event();
+        {
+            let (screen, state) = game_and_state_mut(&mut shell, doc);
+            let mut ctx = GameEventContext::new(state, &mut screen.data);
+            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
+        }
+        assert!(
+            shell.state.commands.is_empty(),
+            "the click waits for the in-flight save"
+        );
+
+        shell
+            .on_server_message(ServerToClient::Saved {
+                request: RequestId::new(0),
+                doc,
+                outcome: SaveOutcome {
+                    ok: false,
+                    code: 1,
+                    path: None,
+                    message: Some("disk full".into()),
+                },
+            })
+            .expect("the failed save is reported");
+        assert!(shell.state.pending.is_empty());
+        assert_eq!(
+            shell.state.dialog,
+            Some(super::DialogRequest::Message("disk full".to_owned()))
+        );
+        assert!(
+            shell.state.save_queue.is_empty(),
+            "a failed save is not retried automatically"
+        );
+        shell.sync_pages(&resources);
+        let screen = shell.game(doc).expect("the document stays open");
+        assert!(screen.toolbar.save.enabled);
+        assert!(screen.toolbar.view.enabled);
+
+        {
+            let (screen, state) = game_and_state_mut(&mut shell, doc);
+            let mut ctx = GameEventContext::new(state, &mut screen.data);
+            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
+        }
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::Save(doc));
+        match &shell.state.commands[0].1 {
+            Request::Save { doc: target, path } => {
+                assert_eq!(*target, doc);
+                assert!(path.is_none());
+            }
+            other => panic!("expected a retried save, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_save_list_merges_refreshes_while_a_request_is_in_flight() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell
+            .on_server_message(ServerToClient::Welcome)
+            .expect("the handshake applies");
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::ListSaves);
+        assert!(matches!(shell.state.commands[0].1, Request::ListSaves));
+
+        shell
+            .on_server_message(ServerToClient::Saved {
+                request: RequestId::new(99),
+                doc: DocId::new(1),
+                outcome: SaveOutcome {
+                    ok: true,
+                    code: 0,
+                    path: None,
+                    message: None,
+                },
+            })
+            .expect("a successful save while welcome is visible applies");
+        assert_eq!(
+            shell.state.commands.len(),
+            1,
+            "the queued list request is kept"
+        );
+        assert!(shell.state.saves_refresh);
+
+        let mut session = ready_session();
+        shell.send_commands(&mut session);
+        assert_eq!(shell.state.commands.len(), 0);
+        let list_id = shell
+            .state
+            .pending
+            .iter()
+            .find_map(|(id, kind)| (*kind == PendingKind::ListSaves).then_some(*id))
+            .expect("the list request is pending");
+
+        shell
+            .on_server_message(ServerToClient::Saved {
+                request: RequestId::new(98),
+                doc: DocId::new(1),
+                outcome: SaveOutcome {
+                    ok: true,
+                    code: 0,
+                    path: None,
+                    message: None,
+                },
+            })
+            .expect("another successful save applies");
+        assert!(shell.state.commands.is_empty());
+        assert!(shell.state.saves_refresh);
+
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: list_id,
+                paths: vec!["saves/a.ce".to_owned()],
+                error: None,
+            })
+            .expect("the list applies");
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::ListSaves);
+        assert!(!shell.state.saves_refresh);
+        assert_eq!(welcome_saves(&shell).paths.len(), 1);
+
+        shell.send_commands(&mut session);
+        let refresh_id = shell
+            .state
+            .pending
+            .iter()
+            .find_map(|(id, kind)| (*kind == PendingKind::ListSaves).then_some(*id))
+            .expect("the merged refresh is pending");
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: refresh_id,
+                paths: vec!["saves/a.ce".to_owned()],
+                error: None,
+            })
+            .expect("the refreshed list applies");
+        assert!(
+            shell.state.commands.is_empty(),
+            "no third request is queued"
+        );
+    }
+
+    #[test]
+    fn the_saves_list_keeps_exact_paths_and_opens_by_clicked_index() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell
+            .on_server_message(ServerToClient::Welcome)
+            .expect("the handshake applies");
+        let mut session = ready_session();
+        shell.send_commands(&mut session);
+        let list_id = shell.state.pending[0].0;
+        assert_eq!(shell.state.pending[0].1, PendingKind::ListSaves);
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: list_id,
+                paths: vec!["saves/alpha.ce".to_owned(), "saves/beta-2.ce".to_owned()],
+                error: None,
+            })
+            .expect("the list applies");
+        {
+            let saves = welcome_saves(&shell);
+            assert_eq!(saves.paths.len(), 2);
+            assert_eq!(saves.paths[0].as_ref(), "saves/alpha.ce");
+            assert_eq!(saves.paths[1].as_ref(), "saves/beta-2.ce");
+            assert_eq!(saves.btns.children.len(), 2);
+            assert_eq!(saves.btns.children[0].label, "alpha");
+            assert_eq!(saves.btns.children[1].label, "beta-2");
+            assert_eq!(saves.empty.text, "");
+        }
+
+        let click = click_event();
+        {
+            let Shell { app, state, .. } = &mut shell;
+            let saves = match &mut app.tabs.tabs_mut()[0].content {
+                GamePage::Welcome(page) => &mut page.child.child.saves,
+                _ => panic!("the first tab is the welcome page"),
+            };
+            SavesList::on_save_btn_clicked(saves, state, 1, &click);
+        }
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::Open);
+        match &shell.state.commands[0].1 {
+            Request::OpenDocument { path } => assert_eq!(path.as_ref(), "saves/beta-2.ce"),
+            other => panic!("expected an open request, got {other:?}"),
+        }
+        assert!(shell.state.dialog.is_none());
+
+        shell.send_commands(&mut session);
+        let open_id = shell.state.pending[0].0;
+        assert_eq!(shell.state.pending[0].1, PendingKind::Open);
+        let resources = Resources::new(empty_pack());
+        shell.sync_pages(&resources);
+        assert!(welcome_saves(&shell)
+            .btns
+            .children
+            .iter()
+            .all(|entry| !entry.enabled));
+
+        {
+            let Shell { app, state, .. } = &mut shell;
+            let saves = match &mut app.tabs.tabs_mut()[0].content {
+                GamePage::Welcome(page) => &mut page.child.child.saves,
+                _ => panic!("the first tab is the welcome page"),
+            };
+            SavesList::on_save_btn_clicked(saves, state, 0, &click);
+        }
+        assert!(
+            shell.state.commands.is_empty(),
+            "the second click waits for the open reply"
+        );
+        shell
+            .on_server_message(ServerToClient::CommandResult {
+                request: open_id,
+                result: CommandResult::Applied {
+                    doc: Some(DocId::new(9)),
+                    created: Vec::new(),
+                },
+            })
+            .expect("the open reply applies");
+        assert!(shell.state.pending.is_empty());
+        assert!(
+            shell.state.save_queue.is_empty(),
+            "an opened document is not auto-saved"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_shows_a_hint_and_a_save_success_refreshes_it() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell
+            .state
+            .pending
+            .push((RequestId::new(0), PendingKind::ListSaves));
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: RequestId::new(0),
+                paths: Vec::new(),
+                error: None,
+            })
+            .expect("the empty list applies");
+        {
+            let saves = welcome_saves(&shell);
+            assert!(saves.paths.is_empty());
+            assert!(saves.btns.children.is_empty());
+            assert_eq!(saves.empty.text, "暂无存档");
+        }
+
+        shell
+            .on_server_message(ServerToClient::Saved {
+                request: RequestId::new(9),
+                doc: DocId::new(1),
+                outcome: SaveOutcome {
+                    ok: true,
+                    code: 0,
+                    path: Some("saves/a.ce".into()),
+                    message: None,
+                },
+            })
+            .expect("the successful save while welcome is visible applies");
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::ListSaves);
+        let mut session = ready_session();
+        shell.send_commands(&mut session);
+        let list_id = shell.state.pending[0].0;
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: list_id,
+                paths: vec!["saves/a.ce".to_owned()],
+                error: None,
+            })
+            .expect("the refreshed list applies");
+        let saves = welcome_saves(&shell);
+        assert_eq!(saves.paths.len(), 1);
+        assert_eq!(saves.btns.children.len(), 1);
+        assert_eq!(saves.btns.children[0].label, "a");
+        assert_eq!(saves.empty.text, "");
+    }
+
+    #[test]
+    fn a_failed_save_list_keeps_the_current_list_and_stays_writable() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell
+            .state
+            .pending
+            .push((RequestId::new(0), PendingKind::ListSaves));
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: RequestId::new(0),
+                paths: vec!["saves/a.ce".to_owned()],
+                error: None,
+            })
+            .expect("the list applies");
+        shell
+            .state
+            .pending
+            .push((RequestId::new(1), PendingKind::ListSaves));
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: RequestId::new(1),
+                paths: Vec::new(),
+                error: Some("cannot list".into()),
+            })
+            .expect("the list error applies");
+        assert!(!shell.state.read_only);
+        assert_eq!(
+            shell.state.dialog,
+            Some(super::DialogRequest::Message("cannot list".to_owned()))
+        );
+        let saves = welcome_saves(&shell);
+        assert_eq!(saves.paths.len(), 1);
+        assert_eq!(saves.paths[0].as_ref(), "saves/a.ce");
+        assert!(shell.state.commands.is_empty());
+    }
+
+    #[test]
+    fn an_open_failure_shows_a_message_and_refreshes_the_list() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell
+            .state
+            .pending
+            .push((RequestId::new(0), PendingKind::ListSaves));
+        shell
+            .on_server_message(ServerToClient::SaveList {
+                request: RequestId::new(0),
+                paths: vec!["saves/a.ce".to_owned()],
+                error: None,
+            })
+            .expect("the list applies");
+        shell
+            .state
+            .pending
+            .push((RequestId::new(1), PendingKind::Open));
+        shell
+            .on_server_message(ServerToClient::OpenFailed {
+                request: RequestId::new(1),
+                path: "saves/a.ce".into(),
+                code: 1,
+                message: "not found".into(),
+            })
+            .expect("the open failure applies");
+        assert!(shell.state.pending.is_empty());
+        assert!(!shell.state.read_only);
+        assert_eq!(
+            shell.state.dialog,
+            Some(super::DialogRequest::Message("not found".to_owned()))
+        );
+        assert_eq!(
+            welcome_saves(&shell).paths.len(),
+            1,
+            "the list stays until the refresh arrives"
+        );
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::ListSaves);
+        assert_eq!(shell.app.tabs.tabs().len(), 1, "no empty tab is created");
+    }
+
+    #[test]
+    fn the_run_button_sends_simulation_commands_and_shows_the_sim_time() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        let doc = DocId::new(2);
+        shell
+            .on_server_message(new_document(2, empty_behavior_pack()))
+            .expect("the document opens");
+        let resources = Resources::new(empty_pack());
+        shell.sync_pages(&resources);
+        {
+            let screen = shell.game(doc).expect("the page");
+            assert_eq!(screen.toolbar.run.label, "运行");
+            assert!(screen.toolbar.run.enabled);
+            assert_eq!(screen.status.sim_time.text, "仿真时间 0.00 s");
+        }
+
+        let click = click_event();
+        {
+            let (screen, state) = game_and_state_mut(&mut shell, doc);
+            let mut ctx = GameEventContext::new(state, &mut screen.data);
+            super::Toolbar::on_toggle_run(&mut screen.toolbar, &mut ctx, &click);
+        }
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::Edit);
+        match &shell.state.commands[0].1 {
+            Request::Command(WorkspaceCommand::Simulation {
+                doc: target,
+                command,
+            }) => {
+                assert_eq!(*target, doc);
+                assert_eq!(*command, SimCommand::Run);
+            }
+            other => panic!("expected a simulation command, got {other:?}"),
+        }
+
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::Sim(SimState {
+                    status: DocumentStatus::Running,
+                    time: 1.234,
+                    ..SimState::new()
+                }),
+            })
+            .expect("the sim update applies");
+        shell.sync_pages(&resources);
+        {
+            let screen = shell.game(doc).expect("the page");
+            assert_eq!(screen.toolbar.run.label, "暂停");
+            assert_eq!(screen.status.sim_time.text, "仿真时间 1.23 s");
+        }
+
+        shell.state.commands.clear();
+        {
+            let (screen, state) = game_and_state_mut(&mut shell, doc);
+            let mut ctx = GameEventContext::new(state, &mut screen.data);
+            super::Toolbar::on_toggle_run(&mut screen.toolbar, &mut ctx, &click);
+        }
+        match &shell.state.commands[0].1 {
+            Request::Command(WorkspaceCommand::Simulation { command, .. }) => {
+                assert_eq!(*command, SimCommand::Pause);
+            }
+            other => panic!("expected a pause command, got {other:?}"),
+        }
+
+        shell.state.read_only = true;
+        shell.sync_pages(&resources);
+        let screen = shell.game(doc).expect("the page");
+        assert!(!screen.toolbar.run.enabled);
+        assert!(!screen.toolbar.save.enabled);
+    }
+
+    #[test]
+    fn closing_the_last_document_refreshes_the_save_list_on_the_welcome_page() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell
+            .on_server_message(new_document(1, empty_behavior_pack()))
+            .expect("the document opens");
+        assert!(!shell.state.welcome_visible);
+        shell
+            .on_server_message(ServerToClient::CloseDocument { doc: DocId::new(1) })
+            .expect("the document closes");
+        assert!(shell.state.welcome_visible);
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::ListSaves);
+    }
+
+    #[test]
+    fn selecting_the_welcome_tab_refreshes_the_save_list() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell
+            .on_server_message(new_document(1, empty_behavior_pack()))
+            .expect("the document opens");
+        shell.app.tabs.activate(0);
+        shell.sync_welcome_visibility();
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::ListSaves);
+        shell.sync_welcome_visibility();
+        assert_eq!(
+            shell.state.commands.len(),
+            1,
+            "staying on the welcome page does not request again"
+        );
+    }
+
+    #[test]
+    fn disconnecting_clears_the_save_queue_and_list_refresh_state() {
+        let mut shell = Shell::new();
+        shell.on_connected();
+        shell.state.save_queue.push(DocId::new(1));
+        shell.state.saves_refresh = true;
+        shell
+            .state
+            .pending
+            .push((RequestId::new(0), PendingKind::ListSaves));
+        shell
+            .state
+            .commands
+            .push((PendingKind::ListSaves, Request::ListSaves));
+        shell.on_disconnected();
+        assert!(shell.state.save_queue.is_empty());
+        assert!(!shell.state.saves_refresh);
+        assert!(shell.state.pending.is_empty());
+        assert!(shell.state.commands.is_empty());
+        assert!(shell.state.read_only);
     }
 }

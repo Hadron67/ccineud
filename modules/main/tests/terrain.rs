@@ -15,7 +15,6 @@ use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::registry::tile::TileStateId;
 use ccineud_common::world::terrain::{Terrain, TerrainRegion, TileEdit, TilePos};
 use ccineud_common::world::{DocId, DocumentStatus};
-use ccineud_main::content::BuiltinProvider;
 use ccineud_util::io::Decode;
 use ccineud_util::math::Vec2;
 use ccineud_util::packet::Splitter;
@@ -30,7 +29,7 @@ const SAVE_PATH: &str = "save.ccineud";
 ///
 /// [`Inbox`](harness::Inbox) already decoded the same bytes, but its per-variant
 /// queries hide the order, which the order assertions of this suite need.
-fn sent_messages(h: &Harness<'_>, client: Client) -> Vec<ServerToClient> {
+fn sent_messages(h: &Harness, client: Client) -> Vec<ServerToClient> {
     let mut splitter = Splitter::new();
     let mut packets: Vec<Vec<u8>> = Vec::new();
     splitter
@@ -54,7 +53,7 @@ fn region(origin: TilePos, size: Vec2<u32>, state: TileStateId) -> TerrainRegion
 }
 
 /// Terrain a freshly connected session receives in its `NewDocument`.
-fn late_terrain(h: &mut Harness<'_>, doc: DocId) -> Terrain {
+fn late_terrain(h: &mut Harness, doc: DocId) -> Terrain {
     let late = h.connect();
     h.hello(late);
     let inbox = h.take(late);
@@ -73,8 +72,7 @@ fn late_terrain(h: &mut Harness<'_>, doc: DocId) -> Terrain {
 /// document is introduced before any frame of that document.
 #[test]
 fn a_new_document_carries_the_preset_terrain() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let request = h.request_id();
@@ -168,8 +166,7 @@ fn a_new_document_carries_the_preset_terrain() {
 /// document usable.
 #[test]
 fn tile_edits_are_validated_and_echoed() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -221,8 +218,7 @@ fn tile_edits_are_validated_and_echoed() {
 /// joins afterwards still receives the unedited terrain.
 #[test]
 fn a_tile_outside_every_region_is_rejected() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -273,8 +269,7 @@ fn a_tile_outside_every_region_is_rejected() {
 /// keeps its previous state.
 #[test]
 fn an_unknown_tile_state_is_rejected() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -321,8 +316,7 @@ fn an_unknown_tile_state_is_rejected() {
 /// terrain to a late-joining session.
 #[test]
 fn a_batch_of_tile_edits_is_atomic() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -376,8 +370,7 @@ fn a_batch_of_tile_edits_is_atomic() {
 /// and leaves the terrain untouched.
 #[test]
 fn terrain_regions_can_be_added_and_removed_at_runtime() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -469,8 +462,7 @@ fn terrain_regions_can_be_added_and_removed_at_runtime() {
 /// changes the existing regions.
 #[test]
 fn invalid_terrain_regions_are_rejected() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -528,8 +520,7 @@ fn invalid_terrain_regions_are_rejected() {
 /// snapshot is the single source of the terrain a replica starts from.
 #[test]
 fn a_late_session_receives_the_edited_terrain() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let first = h.connect_ready();
     let doc = h.new_document(first, PACK, Some(PRESET_FLAT));
@@ -640,8 +631,7 @@ fn a_late_session_receives_the_edited_terrain() {
 /// the document is paused at the saved simulation time.
 #[test]
 fn terrain_survives_a_save_and_reopen() {
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
@@ -719,8 +709,7 @@ fn terrain_survives_a_save_and_reopen() {
         .expect("the fake host installed the written bytes")
         .to_vec();
 
-    let mut provider = BuiltinProvider::new();
-    let mut h = Harness::new(&mut provider);
+    let mut h = Harness::new();
     h.host_mut().insert_file(SAVE_PATH, &bytes);
     let client = h.connect_ready();
     let open = h.open(client, SAVE_PATH);

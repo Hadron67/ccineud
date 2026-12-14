@@ -38,6 +38,8 @@ pub enum Request {
         /// Destination path, or `None` to save in place.
         path: Option<Box<str>>,
     },
+    /// Lists the saves in the application storage.
+    ListSaves,
 }
 
 /// Failure of one session operation.
@@ -155,6 +157,7 @@ impl Session {
                 doc,
                 path,
             },
+            Request::ListSaves => ClientToServer::ListSaves { request: id },
         };
         self.channel.write(message).map_err(SessionError::Outbox)?;
         self.next_request = RequestId::new(id.index() + 1);
@@ -186,6 +189,7 @@ mod tests {
     use super::{Request, Session, SessionError, SessionState};
     use crate::host::ClientEvent;
     use ccineud_common::proto::buffer::{ChannelBuffer, PacketLimits};
+    use ccineud_common::proto::c2s::ClientToServer;
     use ccineud_common::proto::s2c::ServerToClient;
     use ccineud_common::proto::RequestId;
     use ccineud_common::world::DocId;
@@ -309,5 +313,35 @@ mod tests {
         }
         assert_eq!(session.state, SessionState::Closed);
         assert!(session.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn list_saves_encodes_as_a_list_saves_message() {
+        let mut session = closed_session();
+        session
+            .on_events(&[ClientEvent::Connected])
+            .expect("connecting cannot fail");
+        let mut sender = ChannelBuffer::new();
+        sender
+            .write(ServerToClient::Welcome)
+            .expect("welcome encodes");
+        session
+            .on_events(&[ClientEvent::Message {
+                frame: sender.take_outbox().into_boxed_slice(),
+            }])
+            .expect("a welcome frame decodes");
+        let _ = session.take_outbox();
+
+        let id = session
+            .issue(Request::ListSaves)
+            .expect("a ready session accepts requests");
+        let mut decoder = ChannelBuffer::new();
+        let messages = decoder
+            .on_data::<ClientToServer>(&session.take_outbox())
+            .expect("the outbox decodes");
+        assert!(matches!(
+            messages.as_slice(),
+            [ClientToServer::ListSaves { request }] if *request == id
+        ));
     }
 }

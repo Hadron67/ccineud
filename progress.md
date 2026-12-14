@@ -1,6 +1,42 @@
 # 实施进度
 
-## 本轮：xtask 与浏览器验收
+## 本轮：客户端连接与基础游玩
+
+### 状态
+
+按 `doc/basic-playing.md` 实现完毕：
+
+- `ccineud-common` 新增 `fs` 模块（`FsApi`/`FsEvent`/`FsError`/`FileRequestId`），协议新增 `ClientToServer::ListSaves`/`ServerToClient::SaveList`。
+- `ccineud-main` 的 `Game` 改为拥有 `ContentProvider`，`main_loop` 同时接收宿主事件与 `FsEvent`；`Host` 只保留发送与关闭连接；`FileIoManager` 统一发布读、写、列举与存在性查询；`ServerWorkspace` 负责按标题分配唯一存档名、在途保留、`SaveList` 应答与打开失败处理。
+- `ccineud-client` 完成新文档自动保存、无路径手动保存与失败重试、保存按钮在途禁用、运行/暂停按钮、状态栏仿真时间、欢迎页 `SavesList` 按精确协议路径打开、列表刷新合并与断线清理。
+- `ccineud-wasm` 用 `front`/`server` 两个互斥 feature 拆分依赖图；前端实现 `FrontHost`、受控输入缓冲与 `worker_connected`/`worker_disconnected`/`input_*` ABI；server 运行 `Game<BuiltinProvider>`，实现 `Host + FsApi` 与全部文件完成、tick、连接 ABI。
+- `web/main.js` 与 `web/worker.js` 完成协议字节桥、10 ms tick、OPFS 映射（`ccineud/saves/*.ce`）、错误浮层与断线通知；`cargo xtask build` 分两次构建两个 wasm。
+- `doc/implementations.md` 与 `doc/todo.md` 已同步本轮变化。
+
+### 已验证
+
+- `cargo test --workspace`：通过（含新增的 main 命名/避让/并发命名/`SaveList` 用例与 client 自动保存/列表/打开失败/重试用例）。
+- `cargo check --workspace --all-targets`：通过，仅有既有框架期 warning（`document.rs::ids`、`widget_ui.rs::ComposedDialog::None`）。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown`：通过。
+- `cargo check -p ccineud-wasm --no-default-features --features server --target wasm32-unknown-unknown`：通过。
+- `cargo xtask build`：两个 wasm 产物写入 `web/pkg/`。
+- `node web/smoke.mjs`：`smoke ok`；断言了 front/server 导入导出表、独立内存、`start/connect/tick`、空目录与文件名列表的完成、`SaveList` 编解码与协议路径排序、服务端在假文件系统上请求命名并写入 `saves/untitled 1-2.ce`、Front 产生的 Hello 经服务端 `post_stream` 得到非空响应，以及 Front 收到 Welcome 后发出 `ListSaves`。
+- `cargo fmt --all` 已执行；`cargo clippy -p ccineud-wasm --all-targets` 无新增 wasm 告警（client 既有 3 条框架期 lint 仍在）。
+
+### 与文档/既有实现的偏移
+
+1. 协议 `SaveList.paths` 使用 `Vec<String>`（common 没有 `Vec<Box<str>>` 的 `Decode` 实现，线上编码等价）；客户端欢迎页列表仍保存 `Vec<Box<str>>` 的精确路径。
+2. 文档要求把 `Server` 放进 `OnceLock<Mutex<Option<Server>>>`，因此 `Server` 必须 `Send`。为使 `Game<BuiltinProvider>` 满足该约束，给 `ccineud-core` 的 `ElementOp` 增加了 `Send` 约束（所有现有实现者自动满足）；该改动不在文档改动清单中。
+3. 网络层/页面不解析协议；`web/smoke.mjs` 仅在测试辅助函数里手工编码了少量 `NewDocument`/`Save` 报文以驱动服务端命名与列表流程，Hello 与 `ListSaves` 仍由 front 产生，正式页面与 worker 不包含协议编号。
+4. 客户端运行/暂停命令复用 `PendingKind::Edit`；`SavesList` 在按钮列之外增加一个 `empty: Label` 字段显示“暂无存档”；切回欢迎页后的列表刷新在下一帧检查并发出（文档只要求时机正确，未规定具体帧）。
+5. `web/worker.js` 收到服务端 `close_connection` 后停止 tick 定时器并通知页面 `closed`；页面进入只读，不自动重连。
+
+### 未做/未验证
+
+- 文档的浏览器手动验收（`cargo xtask serve` 后用真实 WebGL2 检查新建、自动保存、OPFS 文件、拖放/接线、运行、刷新后打开、同名避让与失败注入）未在本会话执行：没有可用的浏览器工具；Node 冒烟只模拟了 WebGL 与文件导入。
+- 失败路径中的真实 OPFS 配额/权限/非安全上下文错误未在浏览器中注入验证；对应 worker 状态码与 main 失败应答由代码路径和单元/冒烟测试覆盖。
+
+## 上一轮：xtask 与浏览器验收
 
 ### 状态
 

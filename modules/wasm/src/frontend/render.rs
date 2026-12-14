@@ -12,7 +12,7 @@
 //! channel, so the vertex colour tints the glyphs.
 
 use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextAlign, TextRun, Vertex, Viewport};
-use ccineud_client::host::{ClientHost, CursorIcon};
+use ccineud_client::host::CursorIcon;
 use ccineud_ui::paint::{Size, TextMetrics};
 use ccineud_util::math::Rgba;
 
@@ -405,8 +405,9 @@ impl TextMetrics for Renderer {
     }
 }
 
-impl ClientHost for Renderer {
-    fn begin_frame(&mut self, viewport: Viewport) {
+impl Renderer {
+    /// Applies the viewport of one display frame to the GL context.
+    pub fn begin_frame(&mut self, viewport: Viewport) {
         self.viewport = viewport;
         let width = viewport.width * viewport.scale;
         let height = viewport.height * viewport.scale;
@@ -415,11 +416,11 @@ impl ClientHost for Renderer {
         }
     }
 
-    fn end_frame(&mut self) {}
+    /// Ends the display frame.
+    pub fn end_frame(&mut self) {}
 
-    fn send(&mut self, _frame: &[u8]) {}
-
-    fn set_cursor(&mut self, cursor: CursorIcon) {
+    /// Asks the platform to show `cursor`.
+    pub fn set_cursor(&mut self, cursor: CursorIcon) {
         imports::set_cursor(cursor as u32);
     }
 }

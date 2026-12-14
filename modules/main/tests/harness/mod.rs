@@ -28,6 +28,7 @@ pub use host::FakeHost;
 
 use std::collections::BTreeMap;
 
+use ccineud_common::fs::FsEvent;
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
@@ -81,10 +82,9 @@ pub struct Client {
 
 /// One test server: the game, the fake platform and the scripted sessions.
 ///
-/// The provider is owned by the test and borrowed for the lifetime of the
-/// harness, because [`Game`] keeps it for content reloads.
-pub struct Harness<'a> {
-    game: Game<'a, BuiltinProvider>,
+/// [`Game`] owns its provider internally and the harness owns the game.
+pub struct Harness {
+    game: Game<BuiltinProvider>,
     host: FakeHost,
     clock_millis: u64,
     next_connection: u32,
@@ -93,20 +93,21 @@ pub struct Harness<'a> {
     inbox: BTreeMap<ConnectionId, Vec<ServerToClient>>,
 }
 
-impl<'a> Harness<'a> {
+impl Harness {
     /// Builds a game from the built-in content and the default settings.
     ///
     /// Panics when the built-in pack does not load or validate; a content
     /// failure is a broken build, not a test condition. All other cases in this
     /// framework expect the built-in pack to be valid.
-    pub fn new(provider: &'a mut BuiltinProvider) -> Harness<'a> {
-        Harness::with_settings(provider, Settings::default())
+    pub fn new() -> Harness {
+        Harness::with_settings(Settings::default())
     }
 
     /// Builds a game from the built-in content and the given game-level
     /// settings.
-    pub fn with_settings(provider: &'a mut BuiltinProvider, settings: Settings) -> Harness<'a> {
-        let game = Game::new(provider, settings).expect("the built-in content pack loads");
+    pub fn with_settings(settings: Settings) -> Harness {
+        let game =
+            Game::new(BuiltinProvider::new(), settings).expect("the built-in content pack loads");
         Harness {
             game,
             host: FakeHost::new(),
@@ -120,7 +121,7 @@ impl<'a> Harness<'a> {
 
     /// Read-only view of the game, for the checks that observe its static
     /// configuration (`packs`, limits) rather than its world.
-    pub fn game(&self) -> &Game<'a, BuiltinProvider> {
+    pub fn game(&self) -> &Game<BuiltinProvider> {
         &self.game
     }
 
@@ -150,7 +151,12 @@ impl<'a> Harness<'a> {
     /// the game until the next tick. Events inside one batch are consumed by the
     /// members in the fixed tick order.
     pub fn tick(&mut self, events: Vec<HostEvent>) {
-        self.game.main_loop(&mut self.host, events);
+        self.tick_with(events, Vec::new());
+    }
+
+    /// Runs one loop iteration with host and file-system events.
+    fn tick_with(&mut self, events: Vec<HostEvent>, fs_events: Vec<FsEvent>) {
+        self.game.main_loop(&mut self.host, events, fs_events);
         self.collect();
     }
 
@@ -159,12 +165,18 @@ impl<'a> Harness<'a> {
     /// The production host notifies the clock on the iterations that wake it, so
     /// an event batch that must be observed by a logic tick carries one. Without
     /// a notification the game only buffers the events.
-    fn tick_with_clock(&mut self, mut events: Vec<HostEvent>) {
+    fn tick_with_clock(&mut self, events: Vec<HostEvent>) {
+        self.tick_with_clock_fs(events, Vec::new());
+    }
+
+    /// Runs one loop iteration with host events, file-system events and the next
+    /// clock notification.
+    fn tick_with_clock_fs(&mut self, mut events: Vec<HostEvent>, fs_events: Vec<FsEvent>) {
         self.clock_millis += CLOCK_STEP_MS;
         events.push(HostEvent::Clock {
             now_millis: self.clock_millis,
         });
-        self.tick(events);
+        self.tick_with(events, fs_events);
     }
 
     /// One iteration without any host event.
@@ -239,8 +251,8 @@ impl<'a> Harness<'a> {
     /// iteration that also carries a clock notification, so the member that
     /// queued a request handles it in the tick of that iteration.
     pub fn complete_files(&mut self) {
-        let events = self.host.complete_pending();
-        self.tick_with_clock(events);
+        let (events, fs_events) = self.host.complete_pending();
+        self.tick_with_clock_fs(events, fs_events);
     }
 
     /// Takes the messages one client received since the last call.
@@ -379,6 +391,13 @@ impl<'a> Harness<'a> {
                 path: path.into(),
             },
         );
+        request
+    }
+
+    /// Requests the save list of the application storage.
+    pub fn list_saves(&mut self, client: Client) -> RequestId {
+        let request = self.request_id();
+        self.deliver(client, ClientToServer::ListSaves { request });
         request
     }
 
@@ -636,6 +655,19 @@ impl Inbox {
                 outcome,
                 ..
             } if *answered == request => Some(outcome),
+            _ => None,
+        })
+    }
+
+    /// The `SaveList` reply to `request`, if it was received: the protocol
+    /// paths and the failure reason.
+    pub fn save_list(&self, request: RequestId) -> Option<(&[String], Option<&str>)> {
+        self.0.iter().find_map(|message| match message {
+            ServerToClient::SaveList {
+                request: answered,
+                paths,
+                error,
+            } if *answered == request => Some((paths.as_slice(), error.as_deref())),
             _ => None,
         })
     }

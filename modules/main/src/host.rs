@@ -1,24 +1,28 @@
-//! The platform seam of `ccineud-main`.
+//! The platform seam of `ccineud-main` for connections and the clock.
 //!
 //! Everything the game logic needs from the outside world is expressed as a
 //! request plus an event: main submits a request to the [`Host`], the host
-//! performs it asynchronously (on a worker, a thread pool or the browser's
-//! file API) and reports the completion as a [`HostEvent`] on a later loop
-//! iteration. Main never blocks on a request, never reads the clock itself and
-//! never touches the file system or a socket directly.
+//! performs it asynchronously and reports the completion as a [`HostEvent`] on a
+//! later loop iteration. The file system seam is the separate
+//! [`FsApi`](ccineud_common::fs::FsApi)/[`FsEvent`](ccineud_common::fs::FsEvent)
+//! pair in `ccineud-common`. Main never blocks on a request, never reads the
+//! clock itself and never touches the file system or a socket directly.
 //!
 //! Two consequences shape the rest of the crate:
-//! * every request carries an id chosen by main, so a completion can be matched
-//!   back to the operation that asked for it; an unknown or cancelled id is
-//!   discarded;
-//! * one fake [`Host`] is enough to drive the whole main loop from a native
-//!   test with a scripted event sequence.
+//! * every file request carries an id chosen by main, so a completion can be
+//!   matched back to the operation that asked for it; an unknown or cancelled id
+//!   is discarded;
+//! * one fake [`Host`] plus one fake
+//!   [`FsApi`](ccineud_common::fs::FsApi) are enough to drive the whole main loop
+//!   from a native test with a scripted event sequence.
 //!
 //! The host is single-threaded from main's point of view: requests are handed
 //! over on the loop iteration that produces them, in a deterministic order, and
 //! completions arrive as ordinary events. Ordering between different requests is
 //! not guaranteed by the host; main only relies on the order of the events it
 //! receives.
+
+use ccineud_common::fs::{FileRequestId, FsApi};
 
 /// Handle of one live connection.
 ///
@@ -28,50 +32,11 @@
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ConnectionId(pub u32);
 
-/// Identifier of one asynchronous file request.
-///
-/// Allocated by [`FileIoManager`], unique for the lifetime of the game; a
-/// completion with an id that the requesting member does not know is discarded.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct FileRequestId(pub u64);
-
-/// Failure of one host operation.
-///
-/// Failures are values, never panics: a missing file is a normal open failure,
-/// and a cancelled request is dropped by the caller.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostError {
-    /// The file record does not exist.
-    NotFound,
-    /// The underlying platform reported an error.
-    Io(Box<str>),
-    /// The payload exceeds the host's per-request limit.
-    TooLarge {
-        /// Limit in bytes.
-        limit: usize,
-    },
-    /// The request was cancelled before it completed.
-    Cancelled,
-}
-
-impl core::fmt::Display for HostError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            HostError::NotFound => f.write_str("not found"),
-            HostError::Io(message) => write!(f, "I/O error: {message}"),
-            HostError::TooLarge { limit } => write!(f, "payload exceeds {limit} bytes"),
-            HostError::Cancelled => f.write_str("request cancelled"),
-        }
-    }
-}
-
 /// One completion or notification delivered to the main loop.
 ///
 /// Events are buffered until the next logic tick and then consumed by different
 /// members in the fixed tick order: [`HostEvent::Clock`] by `TickRateManager`,
-/// [`HostEvent::FileRead`] and [`HostEvent::FileWritten`] by the member that
-/// queued the request (currently `ServerWorkspace`), and
-/// [`HostEvent::Connected`], [`HostEvent::Disconnected`] and
+/// and [`HostEvent::Connected`], [`HostEvent::Disconnected`] and
 /// [`HostEvent::Message`] by `ConnectionManager`. Within one batch, a member
 /// applies its events in arrival order, except that the workspace applies
 /// `Disconnected` before the file completions so a completion of a disconnected
@@ -105,20 +70,6 @@ pub enum HostEvent {
         /// Monotonic wall-clock milliseconds, as read by the host.
         now_millis: u64,
     },
-    /// A file read finished.
-    FileRead {
-        /// Request that finished.
-        request: FileRequestId,
-        /// File bytes, or the failure.
-        result: Result<Box<[u8]>, HostError>,
-    },
-    /// A file write finished.
-    FileWritten {
-        /// Request that finished.
-        request: FileRequestId,
-        /// Whether the write succeeded.
-        result: Result<(), HostError>,
-    },
 }
 
 /// The platform interface main is compiled against.
@@ -144,21 +95,13 @@ pub trait Host {
     /// The matching [`HostEvent::Disconnected`] is not required: main already
     /// removed the session when it decided to close.
     fn close_connection(&mut self, connection: ConnectionId);
-
-    /// Queues the read of one whole document file.
-    fn read_file(&mut self, request: FileRequestId, path: &str);
-
-    /// Queues the write of one whole document file.
-    ///
-    /// The host copies `bytes`; the document format is produced by main's
-    /// [`document::storage`](crate::document::storage).
-    fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]);
 }
 
 /// Staging area and id allocator for the host file requests of one tick.
 ///
-/// Any member may queue reads and writes while it ticks; the composition root
-/// publishes the queued requests to the [`Host`] after every member has ticked.
+/// Any member may queue reads, writes, listings and existence queries while it
+/// ticks; the composition root publishes the queued requests to the
+/// [`FsApi`](ccineud_common::fs::FsApi) after every member has ticked.
 /// The manager never sees [`HostEvent`]s: the member that queued a request
 /// matches its completion in its own tick, so no cross-member request table or
 /// result type is needed.
@@ -192,7 +135,7 @@ impl FileIoManager {
     /// Queues a write and returns the id its completion will carry.
     ///
     /// The queue owns the encoded bytes until [`FileIoManager::publish`] hands
-    /// them to the host, which copies them before returning.
+    /// them to the platform, which copies them before returning.
     pub fn write(&mut self, path: Box<str>, bytes: Box<[u8]>) -> FileRequestId {
         let request = self.allocate();
         self.queued.push(QueuedRequest::Write {
@@ -203,17 +146,34 @@ impl FileIoManager {
         request
     }
 
-    /// Publishes every queued request to the host in queue order and empties the
-    /// queue.
-    pub fn publish(&mut self, host: &mut dyn Host) {
+    /// Queues a directory listing and returns the id its completion will carry.
+    pub fn list(&mut self, path: Box<str>) -> FileRequestId {
+        let request = self.allocate();
+        self.queued.push(QueuedRequest::List { request, path });
+        request
+    }
+
+    /// Queues a file existence query and returns the id its completion will
+    /// carry.
+    pub fn exists(&mut self, path: Box<str>) -> FileRequestId {
+        let request = self.allocate();
+        self.queued.push(QueuedRequest::Exists { request, path });
+        request
+    }
+
+    /// Publishes every queued request to the platform in queue order and empties
+    /// the queue.
+    pub fn publish(&mut self, api: &mut dyn FsApi) {
         for request in self.queued.drain(..) {
             match request {
-                QueuedRequest::Read { request, path } => host.read_file(request, &path),
+                QueuedRequest::Read { request, path } => api.read_file(request, &path),
                 QueuedRequest::Write {
                     request,
                     path,
                     bytes,
-                } => host.write_file(request, &path, &bytes),
+                } => api.write_file(request, &path, &bytes),
+                QueuedRequest::List { request, path } => api.list_files(request, &path),
+                QueuedRequest::Exists { request, path } => api.file_exists(request, &path),
             }
         }
     }
@@ -245,27 +205,38 @@ enum QueuedRequest {
         /// Encoded document bytes.
         bytes: Box<[u8]>,
     },
+    /// One directory listing.
+    List {
+        /// Request id handed to the host.
+        request: FileRequestId,
+        /// Directory to list.
+        path: Box<str>,
+    },
+    /// One file existence query.
+    Exists {
+        /// Request id handed to the host.
+        request: FileRequestId,
+        /// File to query.
+        path: Box<str>,
+    },
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionId, FileIoManager, FileRequestId, Host};
+    use ccineud_common::fs::{FileRequestId, FsApi};
+
+    use super::FileIoManager;
 
     /// Records what main publishes instead of performing the requests.
     #[derive(Debug, Default)]
-    struct CountingHost {
+    struct CountingApi {
         reads: Vec<(FileRequestId, Box<str>)>,
         writes: Vec<(FileRequestId, Box<str>, Vec<u8>)>,
-        closes: Vec<ConnectionId>,
+        lists: Vec<(FileRequestId, Box<str>)>,
+        exists: Vec<(FileRequestId, Box<str>)>,
     }
 
-    impl Host for CountingHost {
-        fn send(&mut self, _connection: ConnectionId, _frame: &[u8]) {}
-
-        fn close_connection(&mut self, connection: ConnectionId) {
-            self.closes.push(connection);
-        }
-
+    impl FsApi for CountingApi {
         fn read_file(&mut self, request: FileRequestId, path: &str) {
             self.reads.push((request, path.into()));
         }
@@ -273,12 +244,36 @@ mod tests {
         fn write_file(&mut self, request: FileRequestId, path: &str, bytes: &[u8]) {
             self.writes.push((request, path.into(), bytes.to_vec()));
         }
+
+        fn list_files(&mut self, request: FileRequestId, path: &str) {
+            self.lists.push((request, path.into()));
+        }
+
+        fn file_exists(&mut self, request: FileRequestId, path: &str) {
+            self.exists.push((request, path.into()));
+        }
+    }
+
+    #[test]
+    fn publish_hands_file_requests_to_the_platform() {
+        let mut files = FileIoManager::new();
+        let mut api = CountingApi::default();
+        files.read("a".into());
+        files.list("saves".into());
+        files.exists("saves/a.ce".into());
+        files.publish(&mut api);
+        assert_eq!(api.reads.len(), 1);
+        assert_eq!(api.lists, vec![(FileRequestId(1), Box::from("saves"))]);
+        assert_eq!(
+            api.exists,
+            vec![(FileRequestId(2), Box::from("saves/a.ce"))]
+        );
     }
 
     #[test]
     fn request_ids_start_at_zero_and_are_never_reused() {
         let mut files = FileIoManager::new();
-        let mut host = CountingHost::default();
+        let mut host = CountingApi::default();
 
         let first = files.read("a.ce".into());
         let second = files.write("b.ce".into(), vec![1, 2, 3].into_boxed_slice());
@@ -293,7 +288,7 @@ mod tests {
     #[test]
     fn publish_hands_the_requests_over_in_queue_order_and_empties_the_queue() {
         let mut files = FileIoManager::new();
-        let mut host = CountingHost::default();
+        let mut host = CountingApi::default();
 
         files.read("a.ce".into());
         files.write("b.ce".into(), vec![7, 8].into_boxed_slice());
@@ -315,6 +310,7 @@ mod tests {
         files.publish(&mut host);
         assert_eq!(host.reads.len(), 2);
         assert_eq!(host.writes.len(), 1);
-        assert!(host.closes.is_empty());
+        assert!(host.lists.is_empty());
+        assert!(host.exists.is_empty());
     }
 }

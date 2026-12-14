@@ -1,23 +1,24 @@
 //! `ccineud-wasm`: the WebAssembly platform layer of ccineud.
 //!
-//! Two binaries share this crate:
+//! Two binaries share this crate, built from two mutually exclusive features so
+//! the two products never share a dependency graph:
 //!
-//! - `ccineud-front` runs [`ccineud_client::Client`] on the page's main thread
-//!   and draws it through the WebGL2 [`frontend::render`] backend;
-//! - `ccineud-server` is a placeholder worker binary that proves the second
-//!   wasm instance architecture works.
+//! - `front` (default) builds `ccineud-front`, which runs
+//!   [`ccineud_client::Client`] on the page's main thread and draws it through
+//!   the WebGL2 [`frontend::render`] backend;
+//! - `server` builds `ccineud-server`, which runs `ccineud-main`'s `Game` in a
+//!   worker and implements the platform host through the browser's file
+//!   storage and `post_stream` bridge.
 //!
-//! The browser is the only platform: [`frontend`] exists on `wasm32` only, and
+//! The browser is the only platform: both modules exist on `wasm32` only, and
 //! native builds only check that the shared implementation compiles. The
-//! `#[no_mangle]` ABI wrappers live in the binaries, not here, so the worker
-//! never exports the front-end hooks.
+//! `#[no_mangle]` ABI wrappers live in the binaries, not here, so each worker
+//! never exports the other side's hooks.
 
 #![deny(unsafe_code)]
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "front"))]
 pub mod frontend;
 
-/// The value the placeholder worker boot entry returns.
-pub fn server_boot() -> u32 {
-    1
-}
+#[cfg(all(target_arch = "wasm32", feature = "server"))]
+pub mod server;
