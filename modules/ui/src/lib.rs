@@ -10,14 +10,14 @@
 //! the capabilities of one node, [`controls`] and [`container`] provide the
 //! leaf and container types, and [`seq`] makes tuples, `Vec`, `Box` and
 //! `Option` compose. Event handlers live on the parent node and receive the
-//! application context `C`; the crate never defines that context.
+//! event context `C`; the crate never defines that context.
 //!
 //! Layout is a single measure pass and a single layout pass per frame. A child
 //! only declares along which axes it can take extra space
 //! ([`widget::Measure::stretchable`]); its parent decides the flex weight and the
 //! cross-axis [`widget::Align`]. Rendering is [`widget::Render`], generic over
-//! the renderer and over a read-only application context: the controls draw
-//! through a [`paint::Painter`] and ignore the context, while a page whose
+//! the renderer and over a read-only render context: the controls draw through
+//! a [`paint::Painter`] and ignore the context, while a page whose
 //! content needs more than the primitive painter names its own renderer and
 //! maps the context its children read. No global surface identity is involved,
 //! so several tab hosts and view panes may render in one frame.

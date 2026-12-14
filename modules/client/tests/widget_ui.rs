@@ -157,7 +157,7 @@ struct TestCtx {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = row)]
+#[ui(event_ctx = TestCtx, layout = row)]
 struct Tabs {
     #[ui(widget)]
     #[ui(on_click = Self::on_tab, path = children[..])]
@@ -171,7 +171,7 @@ impl Tabs {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = row)]
+#[ui(event_ctx = TestCtx, layout = row)]
 struct NoChildTabs {
     #[ui(widget)]
     #[ui(on_click = Self::on_tab, path = children[..], no_child)]
@@ -185,7 +185,7 @@ impl NoChildTabs {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = row)]
+#[ui(event_ctx = TestCtx, layout = row)]
 struct Toolbar {
     #[ui(widget)]
     #[ui(on_click = Self::on_save)]
@@ -199,7 +199,7 @@ impl Toolbar {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = row, on_click_background = Self::on_background)]
+#[ui(event_ctx = TestCtx, layout = row, on_click_background = Self::on_background)]
 struct WithBackground {
     #[ui(widget)]
     save: StubButton,
@@ -212,7 +212,7 @@ impl WithBackground {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = stack)]
+#[ui(event_ctx = TestCtx, layout = stack)]
 struct TwoRows {
     #[ui(widget)]
     #[ui(on_click = Self::on_first, path = children[..])]
@@ -233,14 +233,14 @@ impl TwoRows {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx)]
+#[ui(event_ctx = TestCtx)]
 enum Dialog {
     None,
     Button(StubButton),
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx)]
+#[ui(event_ctx = TestCtx)]
 enum ComposedDialog {
     None,
     Form {
@@ -250,14 +250,14 @@ enum ComposedDialog {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx)]
+#[ui(event_ctx = TestCtx)]
 struct Generic<T> {
     #[ui(widget)]
     child: T,
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx)]
+#[ui(event_ctx = TestCtx)]
 struct GenericList<T> {
     #[ui(widget)]
     #[ui(on_click = Self::on_item, path = children[..])]
@@ -271,7 +271,7 @@ impl<T> GenericList<T> {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx)]
+#[ui(event_ctx = TestCtx)]
 struct InputForwarding {
     #[ui(widget)]
     first: CountingButton,
@@ -591,7 +591,7 @@ fn boxed_rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Rect {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+#[ui(event_ctx = TestCtx, layout = column, gap = 4.0)]
 struct ColumnPanel {
     #[ui(widget)]
     top: SizeLeaf,
@@ -600,7 +600,7 @@ struct ColumnPanel {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = row, gap = 5.0)]
+#[ui(event_ctx = TestCtx, layout = row, gap = 5.0)]
 struct RowPanel {
     #[ui(widget)]
     left: SizeLeaf,
@@ -609,7 +609,7 @@ struct RowPanel {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = stack)]
+#[ui(event_ctx = TestCtx, layout = stack)]
 struct StackPanel {
     #[ui(widget)]
     under: SizeLeaf,
@@ -618,7 +618,7 @@ struct StackPanel {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+#[ui(event_ctx = TestCtx, layout = column, gap = 4.0)]
 struct OptionalPanel {
     #[ui(widget)]
     slot: Option<SizeLeaf>,
@@ -627,7 +627,7 @@ struct OptionalPanel {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+#[ui(event_ctx = TestCtx, layout = column, gap = 4.0)]
 struct MixedPanel {
     #[ui(widget)]
     header: SizeLeaf,
@@ -636,7 +636,7 @@ struct MixedPanel {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = row, gap = 3.0)]
+#[ui(event_ctx = TestCtx, layout = row, gap = 3.0)]
 struct ExplicitColumn {
     #[ui(widget)]
     label: SizeLeaf,
@@ -645,14 +645,14 @@ struct ExplicitColumn {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx)]
+#[ui(event_ctx = TestCtx)]
 enum Slot {
     None,
     One(SizeLeaf),
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = column, gap = 4.0)]
+#[ui(event_ctx = TestCtx, layout = column, gap = 4.0)]
 struct FlexColumn {
     /// Not stretchable, so its weight is ignored even though the parent set one.
     #[ui(widget, flex = 1.0)]
@@ -662,7 +662,7 @@ struct FlexColumn {
 }
 
 #[derive(Widget)]
-#[ui(ctx = TestCtx, layout = row, align = center)]
+#[ui(event_ctx = TestCtx, layout = row, align = center)]
 struct CenteredRow {
     #[ui(widget)]
     left: SizeLeaf,

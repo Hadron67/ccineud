@@ -2,13 +2,13 @@
 //!
 //! The macro reads `#[ui(...)]` on the type and its fields and generates the
 //! base `ccineud_ui` trait implementations plus the event dispatch for the
-//! application context declared with `#[ui(ctx = T)]`. It does not add fields:
+//! event context declared with `#[ui(event_ctx = T)]`. It does not add fields:
 //! layout state stays in the declared leaves and containers.
 //!
 //! Attribute grammar (derive helpers are single-segment attributes, so the
 //! field forms live inside the single `#[ui(...)]` helper):
 //!
-//! * `#[ui(ctx = T)]`, `#[ui(layout = row | column | stack)]`,
+//! * `#[ui(event_ctx = T)]`, `#[ui(layout = row | column | stack)]`,
 //!   `#[ui(gap = N)]`, `#[ui(align = start | center | end | stretch)]`,
 //!   `#[ui(on_click_background = Self::handler)]` on the type;
 //! * `#[ui(widget)]`, `#[ui(layout)]`, `#[ui(on_click = Self::handler)]`,
@@ -16,21 +16,26 @@
 //!   `#[ui(on_click = Self::handler, path = children[..])]`, and
 //!   `#[ui(on_input = Self::handler)]`, `#[ui(flex = N)]` on a field.
 //!
+//! `event_ctx` on the type declares the event handler context: the generated
+//! `Click` and `Input` impls are generic over that type. It does not affect
+//! rendering, which has a separate context parameter.
+//!
 //! `path` is a `on_click` modifier. It names a slice-like child collection by
 //! field path; expansion dispatches through the field's
 //! `ccineud_ui::seq::IndexedEvents`, and `[..]` binds the index of the clicked
-//! child in that collection. The handler then takes that index between `ctx`
-//! and `event`. `on_click`, `on_input` and `clear_focus` are generated here;
-//! measure, layout, render, hit testing and focus are generated from the same
-//! field spec, with the type-level `layout`/`gap` arranging the widget fields.
+//! child in that collection. The handler then takes that index between
+//! `event_ctx` and `event`. `on_click`, `on_input` and `clear_focus` are
+//! generated here; measure, layout, render, hit testing and focus are generated
+//! from the same field spec, with the type-level `layout`/`gap` arranging the
+//! widget fields.
 //!
-//! `event_ctx` maps the event context: `#[ui(event_ctx = ctx => Expr)]`
-//! dispatches the field's events with `Expr` instead of the parent's context,
-//! where `ctx` (the pattern) names the parent context and `self` is the deriving
-//! node. The child field is moved out and back around the mapped dispatch, so it
-//! has to implement `Default`; the mapped dispatch is expressed with the child's
-//! own context type at the call site, which is why the macro adds no context
-//! bound to such a field.
+//! On a field, `event_ctx` maps the event context:
+//! `#[ui(event_ctx = ctx => Expr)]` dispatches the field's events with `Expr`
+//! instead of the parent's context, where `ctx` (the pattern) names the parent
+//! context and `self` is the deriving node. The child field is moved out and
+//! back around the mapped dispatch, so it has to implement `Default`; the mapped
+//! dispatch is expressed with the child's own context type at the call site,
+//! which is why the macro adds no context bound to such a field.
 //!
 //! `render_ctx` is the render-pass counterpart:
 //! `#[ui(render_ctx = ctx => Expr)]` renders the field with the mapped context.
@@ -76,8 +81,8 @@ pub fn derive_widget(input: TokenStream) -> TokenStream {
 
 fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let spec = parse_spec(input)?;
-    let (ctx_type, ctx_lifetimes) = fresh_ctx_lifetimes(&spec.ctx);
-    let ctx = &ctx_type;
+    let (event_ctx_type, event_ctx_lifetimes) = fresh_event_ctx_lifetimes(&spec.event_ctx);
+    let event_ctx = &event_ctx_type;
     let types = spec.field_types();
 
     let name = &input.ident;
@@ -137,15 +142,15 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let self_ty = quote!(#name #ty_generics);
     let click_generics = with_self_bound(
         bounded_generics(
-            &with_lifetimes(&input.generics, &ctx_lifetimes),
-            &spec.click_bounds(ctx),
+            &with_lifetimes(&input.generics, &event_ctx_lifetimes),
+            &spec.click_bounds(event_ctx),
         ),
         &self_ty,
         quote!(::ccineud_ui::widget::Focus),
     );
     let input_generics = bounded_generics(
-        &with_lifetimes(&input.generics, &ctx_lifetimes),
-        &spec.input_bounds(ctx),
+        &with_lifetimes(&input.generics, &event_ctx_lifetimes),
+        &spec.input_bounds(event_ctx),
     );
 
     let (measure_impl, measure_ty, measure_where) = measure_generics.split_for_impl();
@@ -157,10 +162,10 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let (input_impl, _, input_where) = input_generics.split_for_impl();
 
     let uses_events = spec.uses_events();
-    let ctx_ident = if uses_events {
-        format_ident!("ctx")
+    let event_ctx_ident = if uses_events {
+        format_ident!("event_ctx")
     } else {
-        format_ident!("_ctx")
+        format_ident!("_event_ctx")
     };
     let event_ident = if uses_events {
         format_ident!("event")
@@ -168,8 +173,8 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         format_ident!("_event")
     };
 
-    let click_body = spec.click_body(&ctx_ident, ctx, &event_ident);
-    let input_body = spec.input_body(&ctx_ident, ctx, &event_ident);
+    let click_body = spec.click_body(&event_ctx_ident, event_ctx, &event_ident);
+    let input_body = spec.input_body(&event_ctx_ident, event_ctx, &event_ident);
     let clear_focus_body = spec.clear_focus_body();
     let measure_body = spec.measure_body();
     let stretchable_body = spec.stretchable_body();
@@ -229,16 +234,16 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
 
-        impl #click_impl ::ccineud_ui::input::Click<#ctx> for #name #ty_generics #click_where {
+        impl #click_impl ::ccineud_ui::input::Click<#event_ctx> for #name #ty_generics #click_where {
             #[allow(unused_variables)]
-            fn on_click(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::ClickEvent) {
+            fn on_click(&mut self, #event_ctx_ident: &mut #event_ctx, #event_ident: &::ccineud_ui::input::ClickEvent) {
                 #click_body
             }
         }
 
-        impl #input_impl ::ccineud_ui::input::Input<#ctx> for #name #ty_generics #input_where {
+        impl #input_impl ::ccineud_ui::input::Input<#event_ctx> for #name #ty_generics #input_where {
             #[allow(unused_variables)]
-            fn on_input(&mut self, #ctx_ident: &mut #ctx, #event_ident: &::ccineud_ui::input::InputEvent) {
+            fn on_input(&mut self, #event_ctx_ident: &mut #event_ctx, #event_ident: &::ccineud_ui::input::InputEvent) {
                 #input_body
             }
         }
@@ -292,7 +297,7 @@ fn fresh_type_param(generics: &Generics, base: &str) -> Ident {
     format_ident!("{candidate}")
 }
 
-/// Type generics plus the lifetimes the `ctx` type needs.
+/// Type generics plus the lifetimes the `event_ctx` type needs.
 ///
 /// A type attribute may name its context as `Ctx<'_, '_>`; the impl header
 /// accepts that, but the generated where predicates do not. The anonymous
@@ -307,7 +312,7 @@ fn with_lifetimes(generics: &Generics, lifetimes: &[syn::Lifetime]) -> Generics 
 }
 
 /// Replaces every `'_` of `ty` by a generated lifetime name.
-fn fresh_ctx_lifetimes(ty: &Type) -> (Type, Vec<syn::Lifetime>) {
+fn fresh_event_ctx_lifetimes(ty: &Type) -> (Type, Vec<syn::Lifetime>) {
     let mut ty = ty.clone();
     let mut index = 0usize;
     let mut lifetimes = Vec::new();
@@ -364,14 +369,15 @@ fn rename_lifetime(
     if lifetime.ident.to_string().as_str() != "_" {
         return;
     }
-    let fresh = syn::Lifetime::new(&format!("'ctx{index}"), lifetime.span());
+    let fresh = syn::Lifetime::new(&format!("'event_ctx{index}"), lifetime.span());
     *index += 1;
     *lifetime = fresh.clone();
     lifetimes.push(fresh);
 }
 
 struct WidgetSpec {
-    ctx: Type,
+    /// Event handler context declared by `#[ui(event_ctx = T)]`.
+    event_ctx: Type,
     background: Option<ExprPath>,
     /// Extra trait bound the generated `Render` impl requires of the renderer.
     render_bound: Option<TypeParamBound>,
@@ -475,7 +481,7 @@ enum FieldOwner {
 }
 
 fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
-    let mut ctx = None;
+    let mut event_ctx = None;
     let mut background = None;
     let mut render_bound = None;
     let mut arrangement = Arrangement::Column;
@@ -484,8 +490,8 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     let mut gap = 0.0f32;
     for attribute in input.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
         attribute.parse_nested_meta(|meta| {
-            if meta.path.is_ident("ctx") {
-                ctx = Some(meta.value()?.parse::<Type>()?);
+            if meta.path.is_ident("event_ctx") {
+                event_ctx = Some(meta.value()?.parse::<Type>()?);
             } else if meta.path.is_ident("layout") {
                 let value: Ident = meta.value()?.parse()?;
                 arrangement = match value.to_string().as_str() {
@@ -523,8 +529,8 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
             Ok(())
         })?;
     }
-    let ctx =
-        ctx.ok_or_else(|| syn::Error::new_spanned(&input.ident, "missing `#[ui(ctx = T)]`"))?;
+    let event_ctx = event_ctx
+        .ok_or_else(|| syn::Error::new_spanned(&input.ident, "missing `#[ui(event_ctx = T)]`"))?;
     let shape = parse_shape(input)?;
     if background.is_some() && matches!(shape, Shape::Enum(_)) {
         return Err(syn::Error::new_spanned(
@@ -549,7 +555,7 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
         }
     }
     Ok(WidgetSpec {
-        ctx,
+        event_ctx,
         background,
         render_bound,
         arrangement,
@@ -745,12 +751,12 @@ impl WidgetSpec {
     }
 
     /// Where-clause bounds of the generated `on_click` for every widget field.
-    fn click_bounds(&self, ctx: &Type) -> Vec<(Type, proc_macro2::TokenStream)> {
+    fn click_bounds(&self, event_ctx: &Type) -> Vec<(Type, proc_macro2::TokenStream)> {
         let mut out = Vec::new();
         match &self.shape {
             Shape::Struct(fields) => {
                 for field in fields {
-                    out.push((field.ty.clone(), field.click_bound(ctx)));
+                    out.push((field.ty.clone(), field.click_bound(event_ctx)));
                 }
             }
             Shape::Enum(variants) => {
@@ -759,7 +765,7 @@ impl WidgetSpec {
                     {
                         for field in fields {
                             let ty = &field.ty;
-                            out.push((ty.clone(), quote!(::ccineud_ui::input::Click<#ctx>)));
+                            out.push((ty.clone(), quote!(::ccineud_ui::input::Click<#event_ctx>)));
                         }
                     }
                 }
@@ -772,13 +778,16 @@ impl WidgetSpec {
     ///
     /// A mapped field receives its own context, which the macro cannot name, so
     /// it carries no input bound and the mapped call site checks it instead.
-    fn input_bounds(&self, ctx: &Type) -> Vec<(Type, proc_macro2::TokenStream)> {
+    fn input_bounds(&self, event_ctx: &Type) -> Vec<(Type, proc_macro2::TokenStream)> {
         let mut out = Vec::new();
         match &self.shape {
             Shape::Struct(fields) => {
                 for field in fields {
                     if field.event_ctx.is_none() {
-                        out.push((field.ty.clone(), quote!(::ccineud_ui::input::Input<#ctx>)));
+                        out.push((
+                            field.ty.clone(),
+                            quote!(::ccineud_ui::input::Input<#event_ctx>),
+                        ));
                     }
                 }
             }
@@ -788,7 +797,7 @@ impl WidgetSpec {
                     {
                         for field in fields {
                             let ty = &field.ty;
-                            out.push((ty.clone(), quote!(::ccineud_ui::input::Input<#ctx>)));
+                            out.push((ty.clone(), quote!(::ccineud_ui::input::Input<#event_ctx>)));
                         }
                     }
                 }
@@ -797,16 +806,21 @@ impl WidgetSpec {
         out
     }
 
-    fn click_body(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
+    fn click_body(
+        &self,
+        event_ctx: &Ident,
+        event_ctx_ty: &Type,
+        event: &Ident,
+    ) -> proc_macro2::TokenStream {
         match &self.shape {
             Shape::Struct(fields) => {
                 let checks = fields
                     .iter()
                     .rev()
-                    .map(|field| field.click_check(ctx, ctx_ty, event))
+                    .map(|field| field.click_check(event_ctx, event_ctx_ty, event))
                     .collect::<Vec<_>>();
                 let background = match &self.background {
-                    Some(handler) => quote!(#handler(self, #ctx, #event);),
+                    Some(handler) => quote!(#handler(self, #event_ctx, #event);),
                     None => quote!(),
                 };
                 quote! {
@@ -821,7 +835,7 @@ impl WidgetSpec {
                     .map(|variant| {
                         variant.arms(quote!(), |bindings| {
                             let calls = bindings.iter().map(|binding| {
-                                quote!(::ccineud_ui::input::Click::<#ctx_ty>::on_click(#binding, #ctx, #event);)
+                                quote!(::ccineud_ui::input::Click::<#event_ctx_ty>::on_click(#binding, #event_ctx, #event);)
                             });
                             quote!(#(#calls)*)
                         })
@@ -837,12 +851,17 @@ impl WidgetSpec {
         }
     }
 
-    fn input_body(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
+    fn input_body(
+        &self,
+        event_ctx: &Ident,
+        event_ctx_ty: &Type,
+        event: &Ident,
+    ) -> proc_macro2::TokenStream {
         match &self.shape {
             Shape::Struct(fields) => {
                 let calls = fields
                     .iter()
-                    .map(|field| field.input_call(ctx, ctx_ty, event));
+                    .map(|field| field.input_call(event_ctx, event_ctx_ty, event));
                 quote! {
                     #(#calls)*
                 }
@@ -853,7 +872,7 @@ impl WidgetSpec {
                     .map(|variant| {
                         variant.arms(quote!(), |bindings| {
                             let calls = bindings.iter().map(|binding| {
-                                quote!(::ccineud_ui::input::Input::<#ctx_ty>::on_input(#binding, #ctx, #event);)
+                                quote!(::ccineud_ui::input::Input::<#event_ctx_ty>::on_input(#binding, #event_ctx, #event);)
                             });
                             quote!(#(#calls)*)
                         })
@@ -1122,20 +1141,27 @@ impl WidgetSpec {
 }
 
 impl FieldSpec {
-    fn click_bound(&self, ctx: &Type) -> proc_macro2::TokenStream {
+    fn click_bound(&self, event_ctx: &Type) -> proc_macro2::TokenStream {
         if self.event_ctx.is_some() {
             return quote!(::ccineud_ui::widget::HitTest);
         }
         match &self.click {
-            Some(ClickSpec { path: Some(_), .. }) => quote!(::ccineud_ui::seq::IndexedEvents<#ctx>),
+            Some(ClickSpec { path: Some(_), .. }) => {
+                quote!(::ccineud_ui::seq::IndexedEvents<#event_ctx>)
+            }
             _ => quote!(
-                ::ccineud_ui::input::Click<#ctx>
+                ::ccineud_ui::input::Click<#event_ctx>
                     + ::ccineud_ui::widget::HitTest
             ),
         }
     }
 
-    fn click_check(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
+    fn click_check(
+        &self,
+        event_ctx: &Ident,
+        event_ctx_ty: &Type,
+        event: &Ident,
+    ) -> proc_macro2::TokenStream {
         let member = &self.member;
         if let Some(map) = &self.event_ctx {
             let name = &map.name;
@@ -1143,7 +1169,7 @@ impl FieldSpec {
             let handler = match &self.click {
                 Some(click) => {
                     let method = &click.method;
-                    quote!(#method(self, #ctx, #event);)
+                    quote!(#method(self, #event_ctx, #event);)
                 }
                 None => quote!(),
             };
@@ -1151,7 +1177,7 @@ impl FieldSpec {
                 if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
                     let mut __field = ::core::mem::take(&mut self.#member);
                     {
-                        let #name = &mut *#ctx;
+                        let #name = &mut *#event_ctx;
                         let mut __mapped = #expr;
                         ::ccineud_ui::input::Click::on_click(
                             &mut __field,
@@ -1168,7 +1194,7 @@ impl FieldSpec {
         let Some(click) = &self.click else {
             return quote! {
                 if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
-                    ::ccineud_ui::input::Click::<#ctx_ty>::on_click(&mut self.#member, #ctx, #event);
+                    ::ccineud_ui::input::Click::<#event_ctx_ty>::on_click(&mut self.#member, #event_ctx, #event);
                     return;
                 }
             };
@@ -1177,13 +1203,13 @@ impl FieldSpec {
         let target = if click.no_child {
             quote!()
         } else {
-            quote!(::ccineud_ui::input::Click::<#ctx_ty>::on_click(&mut self.#member, #ctx, #event);)
+            quote!(::ccineud_ui::input::Click::<#event_ctx_ty>::on_click(&mut self.#member, #event_ctx, #event);)
         };
         match &click.path {
             None => quote! {
                 if ::ccineud_ui::widget::HitTest::hit_test(&self.#member, #event.position) {
                     #target
-                    #method(self, #ctx, #event);
+                    #method(self, #event_ctx, #event);
                     return;
                 }
             },
@@ -1191,12 +1217,12 @@ impl FieldSpec {
                 let target = if click.no_child {
                     quote!()
                 } else {
-                    quote!(::ccineud_ui::seq::IndexedEvents::<#ctx_ty>::on_click_at(&mut self.#member, index, #ctx, #event);)
+                    quote!(::ccineud_ui::seq::IndexedEvents::<#event_ctx_ty>::on_click_at(&mut self.#member, index, #event_ctx, #event);)
                 };
                 quote! {
-                    if let Some(index) = ::ccineud_ui::seq::IndexedEvents::<#ctx_ty>::hit_index(&self.#member, #event.position) {
+                    if let Some(index) = ::ccineud_ui::seq::IndexedEvents::<#event_ctx_ty>::hit_index(&self.#member, #event.position) {
                         #target
-                        #method(self, #ctx, index, #event);
+                        #method(self, #event_ctx, index, #event);
                         return;
                     }
                 }
@@ -1204,19 +1230,24 @@ impl FieldSpec {
         }
     }
 
-    fn input_call(&self, ctx: &Ident, ctx_ty: &Type, event: &Ident) -> proc_macro2::TokenStream {
+    fn input_call(
+        &self,
+        event_ctx: &Ident,
+        event_ctx_ty: &Type,
+        event: &Ident,
+    ) -> proc_macro2::TokenStream {
         let member = &self.member;
         if let Some(map) = &self.event_ctx {
             let name = &map.name;
             let expr = &map.expr;
             let handler = match &self.input {
-                Some(method) => quote!(#method(self, #ctx, #event);),
+                Some(method) => quote!(#method(self, #event_ctx, #event);),
                 None => quote!(),
             };
             return quote! {
                 let mut __field = ::core::mem::take(&mut self.#member);
                 {
-                    let #name = &mut *#ctx;
+                    let #name = &mut *#event_ctx;
                     let mut __mapped = #expr;
                     ::ccineud_ui::input::Input::on_input(&mut __field, &mut __mapped, #event);
                 }
@@ -1224,11 +1255,11 @@ impl FieldSpec {
                 #handler
             };
         }
-        let target = quote!(::ccineud_ui::input::Input::<#ctx_ty>::on_input(&mut self.#member, #ctx, #event););
+        let target = quote!(::ccineud_ui::input::Input::<#event_ctx_ty>::on_input(&mut self.#member, #event_ctx, #event););
         match &self.input {
             Some(method) => quote! {
                 #target
-                #method(self, #ctx, #event);
+                #method(self, #event_ctx, #event);
             },
             None => target,
         }
@@ -1614,7 +1645,7 @@ mod tests {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[..])]
@@ -1633,7 +1664,7 @@ mod tests {
         expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_item, path = [..])]
@@ -1649,7 +1680,7 @@ mod tests {
         expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_item, path = child.children[..])]
@@ -1665,7 +1696,7 @@ mod tests {
         expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(path = children[..])]
@@ -1682,7 +1713,7 @@ mod tests {
         expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[..], no_child)]
@@ -1698,7 +1729,7 @@ mod tests {
         expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_save, no_child)]
@@ -1714,7 +1745,7 @@ mod tests {
         expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, layout = stack, gap = 6.0)]
+            #[ui(event_ctx = C, layout = stack, gap = 6.0)]
             struct Panel {
                 #[ui(widget)]
                 body: Button,
@@ -1729,7 +1760,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, layout = diagonal)]
+            #[ui(event_ctx = C, layout = diagonal)]
             struct Panel {
                 #[ui(widget)]
                 body: Button,
@@ -1744,7 +1775,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(path = children[..])]
@@ -1760,7 +1791,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget, no_child)]
                 save: Button,
@@ -1775,7 +1806,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[0])]
@@ -1791,7 +1822,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children[..].label)]
@@ -1807,7 +1838,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children)]
@@ -1823,7 +1854,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Bar {
                 #[ui(widget)]
                 #[ui(on_click = Self::on_tab, path = children.[..])]
@@ -1839,7 +1870,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             enum Dialog {
                 None,
                 Button(#[ui(on_click = Self::on_button)] Button),
@@ -1854,7 +1885,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, on_click_background = Self::on_background)]
+            #[ui(event_ctx = C, on_click_background = Self::on_background)]
             enum Dialog {
                 None,
             }
@@ -1868,7 +1899,7 @@ mod tests {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, layout = row, gap = 4.0, align = center)]
+            #[ui(event_ctx = C, layout = row, gap = 4.0, align = center)]
             struct Panel {
                 #[ui(widget)]
                 left: Button,
@@ -1890,7 +1921,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, layout = row, align = middle)]
+            #[ui(event_ctx = C, layout = row, align = middle)]
             struct Panel {
                 #[ui(widget)]
                 body: Button,
@@ -1905,7 +1936,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, layout = stack, align = center)]
+            #[ui(event_ctx = C, layout = stack, align = center)]
             struct Panel {
                 #[ui(widget)]
                 body: Button,
@@ -1920,7 +1951,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, layout = stack)]
+            #[ui(event_ctx = C, layout = stack)]
             struct Panel {
                 #[ui(widget, flex = 1.0)]
                 body: Button,
@@ -1935,7 +1966,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             enum Dialog {
                 None,
                 Button(#[ui(flex = 1.0)] Button),
@@ -1950,7 +1981,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, layout = row)]
+            #[ui(event_ctx = C, layout = row)]
             struct Panel {
                 #[ui(flex = 1.0)]
                 label: String,
@@ -1965,7 +1996,7 @@ mod tests {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Panel {
                 #[ui(widget)]
                 body: Button,
@@ -1985,7 +2016,7 @@ mod tests {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Panel<R, C> {
                 #[ui(widget)]
                 body: R,
@@ -2005,7 +2036,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, render = manual)]
+            #[ui(event_ctx = C, render = manual)]
             struct Page {
                 #[ui(widget)]
                 body: Button,
@@ -2016,11 +2047,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_missing_event_ctx() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            struct Page {
+                #[ui(widget)]
+                body: Button,
+            }
+            "#,
+            "missing `#[ui(event_ctx = T)]`",
+        );
+    }
+
+    #[test]
     fn a_render_bound_extends_the_renderer_bound() {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C, render_bound = crate::view::ViewRenderer)]
+            #[ui(event_ctx = C, render_bound = crate::view::ViewRenderer)]
             struct Page {
                 #[ui(widget)]
                 body: Button,
@@ -2037,7 +2082,7 @@ mod tests {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Page {
                 #[ui(widget, render_ctx = ctx => PageCtx::new(&self.data))]
                 middle: Middle,
@@ -2059,7 +2104,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             enum Dialog {
                 None,
                 Form(#[ui(render_ctx = ctx => PageCtx::new())] Button),
@@ -2074,7 +2119,7 @@ mod tests {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Page {
                 #[ui(widget, event_ctx = ctx => Mapped::new(ctx, &mut self.data))]
                 middle: Middle,
@@ -2094,7 +2139,7 @@ mod tests {
         let tokens = expand_source(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = Mapped<'_, '_>)]
+            #[ui(event_ctx = Mapped<'_, '_>)]
             struct Middle {
                 #[ui(widget)]
                 body: Button,
@@ -2103,9 +2148,9 @@ mod tests {
         )
         .expect("a lifetime context must expand");
 
-        assert!(tokens.contains("'ctx0"));
-        assert!(tokens.contains("'ctx1"));
-        assert!(tokens.contains("Click < Mapped < 'ctx0 , 'ctx1 > >"));
+        assert!(tokens.contains("'event_ctx0"));
+        assert!(tokens.contains("'event_ctx1"));
+        assert!(tokens.contains("Click < Mapped < 'event_ctx0 , 'event_ctx1 > >"));
     }
 
     #[test]
@@ -2113,7 +2158,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             enum Dialog {
                 None,
                 Form(#[ui(event_ctx = ctx => Mapped::new(ctx))] Button),
@@ -2128,7 +2173,7 @@ mod tests {
         assert_error(
             r#"
             #[derive(Widget)]
-            #[ui(ctx = C)]
+            #[ui(event_ctx = C)]
             struct Page {
                 #[ui(widget, on_click = Self::on_item, path = [..], event_ctx = ctx => Mapped::new(ctx))]
                 items: Vec<Button>,

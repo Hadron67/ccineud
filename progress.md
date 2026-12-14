@@ -4,8 +4,9 @@
 
 在渲染上下文方案落地后，按用户要求收敛命名与页上下文：
 
-- `ccineud-ui-macros`：字段属性 `ctx_map` 重命名为 `event_ctx`，`render_ctx_map` 重命名为 `render_ctx`；语法仍是 `name => Expr`，解析、错误信息、单测与模块文档一并改名。
+- `ccineud-ui-macros`：字段属性 `ctx_map` 重命名为 `event_ctx`，`render_ctx_map` 重命名为 `render_ctx`；类型属性 `ctx` 重命名为 `event_ctx`（它只声明事件 handler 的上下文类型，渲染上下文由 `Render<R, C>` 的独立参数承担）。字段映射语法仍是 `name => Expr`；类型解析、错误信息、生成的事件 impl 参数名（`event_ctx`/`_event_ctx`）、映射生命周期（`'event_ctx0`）与单测、模块文档一并改名。
 - `ccineud-client`：删除 `GameRenderContext<'a>`，`GameScreen` 用 `render_ctx = ctx => &self.data` 直接把纯数据 `GameScreenData` 作为页渲染上下文；`ViewPane` 的桥接实现改为 `Render<R, GameScreenData>`；`GameEventContext` 不变。
+- `ccineud-ui`：`Click`/`Input`/`Widget` 的文档措辞由 "application context" 改为 "event context"。
 - 文档：`doc/implementations.md`、`doc/client-game-basic-rendering.md` 同步属性名与上下文类型。
 
 ## 关键决策
@@ -20,6 +21,7 @@
 8. **根渲染上下文是 `()`。** 页面自己映射出数据上下文；欢迎页/模态框/工具栏渲染不需要数据。多标签宿主各自映射，Shell 不需要任何页表或 `DocId`。
 9. **`GameScreenData` 与控件树分离**：`doc/world/ids/frame/diagnostics/title/path/dirty/view/palette` 在数据上，`tab_title`/`apply_delta` 也在数据上，`GameScreen` 只保留 `new`/`sync` 和控件树。
 10. **多 `TabHost` 由单元测试验证**：两个 `TabHost<GamePage>` 同帧布局并渲染，假渲染器实现 `Painter` + `RenderApi` + `ViewRenderer`，记录到的视图分别是各自页面的 `sim.time`，证明每页上下文就是自己的 `GameScreenData`，互不干扰。
+11. **类型属性与字段属性共用 `event_ctx` 名字，但形式不同。** 类型上 `#[ui(event_ctx = T)]` 声明生成的 `Click<T>`/`Input<T>` impl 的事件上下文类型；字段上 `event_ctx = name => Expr` 映射子控件的事件上下文。渲染侧只有字段级 `render_ctx`，类型不需要声明渲染上下文。
 
 ## 验证结果
 
@@ -27,7 +29,7 @@
 
 ```text
 cargo test -p ccineud-ui          # 14 + 25
-cargo test -p ccineud-ui-macros   # 32
+cargo test -p ccineud-ui-macros   # 33
 cargo test -p ccineud-client      # 31 + 5 + 20
 cargo check --workspace --all-targets
 cargo clippy -p ccineud-ui -p ccineud-ui-macros -p ccineud-client --all-targets

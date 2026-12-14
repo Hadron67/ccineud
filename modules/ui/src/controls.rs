@@ -2,8 +2,8 @@
 //!
 //! Every control owns its `rect` and its visible state. Interactive controls
 //! update their own visual/focus state in their handlers; business actions
-//! belong to the parent's handlers. Non-interactive controls accept every
-//! application context and ignore the event.
+//! belong to the parent's handlers. Non-interactive controls accept every event
+//! context and ignore the event.
 
 use ccineud_util::math::{Rect, Vec2};
 

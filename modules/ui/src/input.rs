@@ -1,6 +1,6 @@
 //! Event traits of the widget tree.
 //!
-//! Handlers receive the application context `C` chosen by the upper layer; the
+//! Handlers receive the event context `C` chosen by the upper layer; the
 //! crate puts no bound on it. A handler may therefore mutate application data
 //! directly, and whether an action is queued or applied immediately is the
 //! application's decision.
@@ -26,12 +26,12 @@ pub struct ClickEvent {
 
 /// Receives pointer clicks.
 pub trait Click<C> {
-    /// Handles a click. The application context is `ctx`.
+    /// Handles a click. The event context is `ctx`.
     fn on_click(&mut self, ctx: &mut C, event: &ClickEvent);
 }
 
 /// Receives keyboard and text events.
 pub trait Input<C> {
-    /// Handles one input event. The application context is `ctx`.
+    /// Handles one input event. The event context is `ctx`.
     fn on_input(&mut self, ctx: &mut C, event: &InputEvent);
 }

@@ -10,8 +10,8 @@
 //! controls only need `R: Painter` and ignore the context; a page whose content
 //! the primitive painter cannot express names the richer renderer it draws with
 //! and maps the context it needs onto its own children. The theme, the renderer
-//! and the render context are the only inputs of `Render`; the application
-//! context of event dispatch is a different parameter of [`Widget`].
+//! and the render context are the only inputs of `Render`; event dispatch has
+//! its own context, a different parameter of [`Widget`].
 //!
 //! Layouting and rendering are separate passes: a widget never renders before
 //! its parent laid it out. A container owns its layout parameters; the measure

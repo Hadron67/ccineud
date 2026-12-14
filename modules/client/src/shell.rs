@@ -489,7 +489,7 @@ fn welcome_page(theme: &Theme) -> Center<Panel<WelcomePage>> {
 /// only the modal is routed directly when it is open, otherwise the tab host
 /// receives the input and forwards it to the active page.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = stack)]
+#[ui(event_ctx = ShellState, layout = stack)]
 struct AppUi {
     #[ui(widget)]
     tabs: TabHost<GamePage>,
@@ -499,7 +499,7 @@ struct AppUi {
 
 /// One page of the tab host: the start page or one open document.
 #[derive(Widget)]
-#[ui(ctx = ShellState)]
+#[ui(event_ctx = ShellState)]
 enum GamePage {
     /// Start page of the welcome tab: a card centred in the content area.
     Welcome(Center<Panel<WelcomePage>>),
@@ -527,7 +527,7 @@ impl GamePage {
 
 /// Start page of the welcome tab.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = column, gap = 12.0)]
+#[ui(event_ctx = ShellState, layout = column, gap = 12.0)]
 struct WelcomePage {
     #[ui(widget)]
     title: Label,
@@ -649,7 +649,7 @@ impl GameScreenData {
 /// drawing seam while the page impl stays derive-generated.
 #[derive(Widget)]
 #[ui(
-    ctx = ShellState,
+    event_ctx = ShellState,
     layout = column,
     render_bound = crate::view::ViewRenderer
 )]
@@ -742,7 +742,7 @@ impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
 
 /// Side panels around the central view.
 #[derive(Widget)]
-#[ui(ctx = GameEventContext<'_, '_>, layout = row, align = center)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center)]
 struct GameMiddle {
     #[ui(widget)]
     left: BuildPanel,
@@ -775,7 +775,7 @@ impl Default for GameMiddle {
 
 /// Main toolbar of the game screen.
 #[derive(Widget)]
-#[ui(ctx = GameEventContext<'_, '_>, layout = row, align = center)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center)]
 struct Toolbar {
     #[ui(widget)]
     #[ui(on_click = Self::on_save)]
@@ -830,7 +830,7 @@ impl Toolbar {
 
 /// Element palette and placement tools.
 #[derive(Widget)]
-#[ui(ctx = GameEventContext<'_, '_>, layout = column)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
 struct BuildPanel {
     #[ui(widget)]
     #[ui(on_click = Self::on_select)]
@@ -889,7 +889,7 @@ impl BuildPanel {
 
 /// Selected object inspector.
 #[derive(Widget)]
-#[ui(ctx = GameEventContext<'_, '_>, layout = column)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
 struct Inspector {
     #[ui(widget)]
     name: Label,
@@ -904,7 +904,7 @@ impl Default for Inspector {
 
 /// Diagnostics and messages.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellState, layout = column)]
 struct LogPanel {
     #[ui(widget)]
     rows: Columns<Label>,
@@ -926,7 +926,7 @@ impl Default for LogPanel {
 
 /// Bottom status line.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = row, align = center)]
+#[ui(event_ctx = ShellState, layout = row, align = center)]
 struct StatusBar {
     #[ui(widget)]
     path: Label,
@@ -946,7 +946,7 @@ impl Default for StatusBar {
 /// the preferred size, so the ui crate places it and the dialog owns the title
 /// and the chrome. `None` takes no space and does not swallow pointer input.
 #[derive(Widget)]
-#[ui(ctx = ShellState)]
+#[ui(event_ctx = ShellState)]
 enum DialogState {
     /// No dialog.
     None,
@@ -965,7 +965,7 @@ enum DialogState {
 /// The pack list comes from `ShellState::catalog` and the presets from
 /// `ShellState::presets`.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellState, layout = column)]
 struct NewDocumentForm {
     #[ui(widget)]
     name: TextInput,
@@ -1002,7 +1002,7 @@ impl NewDocumentForm {
 
 /// Open-file form.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellState, layout = column)]
 struct OpenForm {
     #[ui(widget)]
     path: TextInput,
@@ -1028,7 +1028,7 @@ impl OpenForm {
 
 /// Save-as form.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellState, layout = column)]
 struct SaveAsForm {
     #[ui(widget)]
     path: TextInput,
@@ -1054,7 +1054,7 @@ impl SaveAsForm {
 
 /// Read-only message dialog.
 #[derive(Widget)]
-#[ui(ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellState, layout = column)]
 struct MessageDialog {
     #[ui(widget)]
     body: Label,
