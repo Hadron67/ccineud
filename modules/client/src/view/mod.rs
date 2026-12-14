@@ -147,6 +147,13 @@ pub enum ViewAction {
         /// route has no waypoint and the server derives it.
         schematic: Option<Vec<Vec2<f32>>>,
     },
+    /// Move one element to a new single-line placement.
+    MoveElement {
+        /// Element to move.
+        element: Id<Element>,
+        /// New placement in the single-line diagram; the rotation is unchanged.
+        schematic: SchematicPlacement,
+    },
 }
 
 /// Navigation state of one view.
@@ -622,9 +629,22 @@ pub(crate) fn schematic_port_anchor(
     port: ElementPortRef,
 ) -> Option<Vec2<f32>> {
     let instance = world.data.elements.get(port.element.index())?;
+    schematic_port_anchor_at(world, resources, port, instance.schematic)
+}
+
+/// Single-line position of one port anchor under an explicit placement.
+///
+/// Rendering uses this to preview an element moved by a drag without changing
+/// the authoritative world.
+pub(crate) fn schematic_port_anchor_at(
+    world: &World,
+    resources: &Resources,
+    port: ElementPortRef,
+    placement: SchematicPlacement,
+) -> Option<Vec2<f32>> {
     let variant = element_symbol(world, resources, port.element)?;
     let anchor = variant.ports.get(usize::from(port.port.index()))?;
-    Some(transform_schematic(instance.schematic, anchor.pos))
+    Some(transform_schematic(placement, anchor.pos))
 }
 
 /// Single-line route of a new wire through explicit waypoints.
@@ -720,12 +740,25 @@ pub struct ViewState {
     pub tool: Tool,
     /// Gesture or wiring state in progress, if any.
     pub draft: Option<Draft>,
-    /// Position of a primary press that may still become a click or a pan.
-    press: Option<Vec2<f32>>,
+    /// A primary press that may still become a click, a pan or an element
+    /// drag.
+    press: Option<Press>,
     /// Whether the map camera was fitted once.
     fitted_map: bool,
     /// Whether the single-line camera was fitted once.
     fitted_schematic: bool,
+}
+
+/// A primary press that has not yet become a gesture.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct Press {
+    /// Pane position of the press.
+    pos: Vec2<f32>,
+    /// Element that dragging from the press may move instead of panning.
+    ///
+    /// `None` when the press must become a pan or a click, for example outside
+    /// the select tool or in the map view.
+    element: Option<Id<Element>>,
 }
 
 /// One gesture or wiring state.
@@ -746,6 +779,19 @@ pub enum Draft {
         from: ElementPortRef,
         /// Committed single-line waypoints in order.
         points: Vec<Vec2<f32>>,
+    },
+    /// Dragging one element to a new single-line position; the position is a
+    /// local preview and is not written to the world.
+    MoveElement {
+        /// Element being moved.
+        element: Id<Element>,
+        /// Placement before the drag started.
+        original: SchematicPlacement,
+        /// Ground offset from the pointer to the element origin, so the symbol
+        /// keeps the point grabbed at the press.
+        grab: Vec2<f32>,
+        /// Current placement under the pointer.
+        placement: SchematicPlacement,
     },
 }
 
@@ -808,7 +854,7 @@ impl ViewState {
     ///
     /// Navigation is always available. Editing is gated by `editable`: a modal
     /// dialog or a read-only client passes `false`, so the view still pans and
-    /// zooms but never selects, places or appends waypoints.
+    /// zooms but never selects, places, moves or appends waypoints.
     pub fn input(
         &mut self,
         viewport: Rect,
@@ -823,12 +869,12 @@ impl ViewState {
             return actions;
         }
         let kind = self.kind;
-        let projection = view_projection(self, viewport, document, resources);
         for event in events {
+            let projection = view_projection(self, viewport, document, resources);
             match event {
-                InputEvent::PointerMoved { pos } => {
-                    self.hover = hit::pick(self, viewport, document, resources, *pos);
-                    if let Some(Draft::Pan { last }) = self.draft.clone() {
+                InputEvent::PointerMoved { pos } => match self.draft.clone() {
+                    Some(Draft::Pan { last }) => {
+                        self.hover = hit::pick(self, viewport, document, resources, *pos);
                         if let (Some(from), Some(to)) = (
                             ground_under(&projection, viewport, last),
                             ground_under(&projection, viewport, *pos),
@@ -837,20 +883,44 @@ impl ViewState {
                                 .pan(Vec2::new(to.x - from.x, to.y - from.y));
                         }
                         self.draft = Some(Draft::Pan { last: *pos });
-                    } else if let Some(start) = self.press {
-                        if (*pos - start).length() > DRAG_THRESHOLD {
-                            self.press = None;
-                            if let (Some(from), Some(to)) = (
-                                ground_under(&projection, viewport, start),
-                                ground_under(&projection, viewport, *pos),
-                            ) {
-                                self.camera_mut(kind)
-                                    .pan(Vec2::new(to.x - from.x, to.y - from.y));
-                            }
-                            self.draft = Some(Draft::Pan { last: *pos });
+                    }
+                    Some(Draft::MoveElement { .. }) => {
+                        if editable {
+                            self.preview_move(*pos, viewport, &projection);
+                        } else {
+                            self.draft = None;
                         }
                     }
-                }
+                    _ => {
+                        self.hover = hit::pick(self, viewport, document, resources, *pos);
+                        if let Some(press) = self.press {
+                            if (*pos - press.pos).length() > DRAG_THRESHOLD {
+                                self.press = None;
+                                match press.element {
+                                    Some(element) if editable => self.begin_element_drag(
+                                        element,
+                                        press.pos,
+                                        *pos,
+                                        viewport,
+                                        &projection,
+                                        document,
+                                    ),
+                                    Some(_) => {}
+                                    None => {
+                                        if let (Some(from), Some(to)) = (
+                                            ground_under(&projection, viewport, press.pos),
+                                            ground_under(&projection, viewport, *pos),
+                                        ) {
+                                            self.camera_mut(kind)
+                                                .pan(Vec2::new(to.x - from.x, to.y - from.y));
+                                        }
+                                        self.draft = Some(Draft::Pan { last: *pos });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 InputEvent::PointerButton {
                     pos,
                     button,
@@ -866,15 +936,54 @@ impl ViewState {
                         }
                         PointerButton::Middle => {
                             self.press = None;
-                            self.draft = Some(Draft::Pan { last: *pos });
+                            if matches!(self.draft, Some(Draft::MoveElement { .. })) {
+                                self.draft = None;
+                            } else {
+                                self.draft = Some(Draft::Pan { last: *pos });
+                            }
                         }
                         PointerButton::Primary => {
                             if modifiers.alt {
                                 self.press = None;
                                 self.draft = Some(Draft::Pan { last: *pos });
                             } else {
-                                self.press = Some(*pos);
+                                let element = if self.tool == Tool::Select
+                                    && kind == ViewKind::Schematic
+                                    && editable
+                                {
+                                    match self.hover {
+                                        Some(Hit::Element(element)) => Some(element),
+                                        Some(Hit::ElementPort(port)) => Some(port.element),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                self.press = Some(Press { pos: *pos, element });
                             }
+                        }
+                    }
+                }
+                InputEvent::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if matches!(self.draft, Some(Draft::MoveElement { .. })) => {
+                    if let Some(Draft::MoveElement {
+                        element,
+                        original,
+                        placement,
+                        ..
+                    }) = self.draft.take()
+                    {
+                        if editable
+                            && placement != original
+                            && document.world.data.elements.get(element.index()).is_some()
+                        {
+                            actions.push(ViewAction::MoveElement {
+                                element,
+                                schematic: placement,
+                            });
                         }
                     }
                 }
@@ -918,12 +1027,70 @@ impl ViewState {
                         self.camera_mut(kind)
                             .zoom_at(Vec2::new(anchor.x, anchor.y), factor);
                     }
+                    if matches!(self.draft, Some(Draft::MoveElement { .. })) {
+                        if editable {
+                            let projection = view_projection(self, viewport, document, resources);
+                            self.preview_move(*pos, viewport, &projection);
+                        } else {
+                            self.draft = None;
+                        }
+                    }
                 }
                 InputEvent::Wheel { .. } => {}
                 _ => {}
             }
         }
         actions
+    }
+
+    /// Turns a primary press on an element into a single-line drag.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_element_drag(
+        &mut self,
+        element: Id<Element>,
+        press: Vec2<f32>,
+        pos: Vec2<f32>,
+        viewport: Rect,
+        projection: &Mat4,
+        document: ViewDocument<'_>,
+    ) {
+        let Some(instance) = document.world.data.elements.get(element.index()) else {
+            return;
+        };
+        let (Some(from), Some(to)) = (
+            ground_under(projection, viewport, press),
+            ground_under(projection, viewport, pos),
+        ) else {
+            return;
+        };
+        let original = instance.schematic;
+        let grab = Vec2::new(original.pos.x - from.x, original.pos.y - from.y);
+        self.selection = vec![Selection::Element(element)];
+        self.hover = None;
+        self.draft = Some(Draft::MoveElement {
+            element,
+            original,
+            grab,
+            placement: SchematicPlacement {
+                pos: Vec2::new(to.x + grab.x, to.y + grab.y),
+                yaw: original.yaw,
+            },
+        });
+    }
+
+    /// Moves the element under the active drag to the ground point below
+    /// `pos`, keeping the grabbed offset and rotation.
+    fn preview_move(&mut self, pos: Vec2<f32>, viewport: Rect, projection: &Mat4) {
+        let Some(Draft::MoveElement {
+            grab, placement, ..
+        }) = &mut self.draft
+        else {
+            return;
+        };
+        let Some(ground) = ground_under(projection, viewport, pos) else {
+            return;
+        };
+        placement.pos = Vec2::new(ground.x + grab.x, ground.y + grab.y);
     }
 
     /// Handles one primary press with the current tool.
@@ -1008,7 +1175,7 @@ impl ViewState {
                     });
                     self.draft = None;
                 }
-                Some(Draft::Pan { .. }) => {}
+                Some(Draft::Pan { .. } | Draft::MoveElement { .. }) => {}
             }
             return;
         }
@@ -1316,18 +1483,31 @@ mod tests {
     use crate::gfx::{Mat4, Vertex};
     use crate::input::{InputEvent, InputState, Modifiers, PointerButton};
     use crate::resources::Resources;
-    use ccineud_common::math::Vec3;
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::symbol::{OneLineSymbolDef, SymbolVariant};
+    use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, Registry, RegistryId, ResourcePack, SCHEMA_VERSION,
+        BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryId, RegistryKey,
+        ResourcePack, SCHEMA_VERSION,
     };
-    use ccineud_common::world::World;
+    use ccineud_common::world::{Element, World};
+    use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
 
     fn pane(width: f32, height: f32) -> Rect {
         Rect::from_corners(Vec2::ZERO, Vec2::new(width, height))
+    }
+
+    fn primary_button(pos: Vec2<f32>, pressed: bool) -> InputEvent {
+        InputEvent::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
     }
 
     fn covered(vertices: &[Vertex], point: Vec2<f32>) -> bool {
@@ -1372,6 +1552,62 @@ mod tests {
             symbol: Registry::default(),
             model: Registry::default(),
         })
+    }
+
+    /// A world with one symbol-bearing element at the origin.
+    fn element_fixture() -> (World, Resources, Id<Element>) {
+        let mut elements = RegistryBuilder::new();
+        elements.add(
+            "test.element",
+            ElementDef {
+                tags: TagSet::default(),
+                ports: Vec::new(),
+                waypoint_count: 0,
+                primitives: Vec::new(),
+                params: Vec::new(),
+                outputs: Vec::new(),
+            },
+        );
+        let pack = BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def: elements.finish().expect("the test key is unique"),
+            line_def: Registry::default(),
+        };
+        let mut world = World::new(pack);
+        let element = world
+            .add_element(
+                RegistryId::new(0),
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement {
+                    pos: Vec2::ZERO,
+                    yaw: 1.0,
+                },
+            )
+            .expect("the test element is valid");
+        let mut symbols = RegistryBuilder::new();
+        symbols.add(
+            "test.element",
+            OneLineSymbolDef {
+                name: RegistryKey::from_lit("l10n.test.symbol"),
+                variants: vec![SymbolVariant {
+                    predicate: None,
+                    shapes: Vec::new(),
+                    ports: Vec::new(),
+                    bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
+                }],
+            },
+        );
+        let resources = Resources::new(ResourcePack {
+            l10n: Registry::default(),
+            element_meta: Registry::default(),
+            symbol: symbols.finish().expect("the test symbol key is unique"),
+            model: Registry::default(),
+        });
+        (world, resources, element)
     }
 
     fn map_projection(camera: &ViewCamera, viewport: Rect) -> Mat4 {
@@ -1849,6 +2085,249 @@ mod tests {
         );
         assert!(actions.is_empty(), "a drag does not place an element");
         assert!(view.map_camera.center != center);
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn dragging_an_element_previews_one_move_and_keeps_its_rotation() {
+        let (world, resources, element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let mut state = InputState::new();
+        let events = [
+            primary_button(Vec2::new(400.0, 300.0), true),
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            primary_button(Vec2::new(420.0, 300.0), false),
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert_eq!(actions.len(), 1);
+        let super::ViewAction::MoveElement {
+            element: moved,
+            schematic,
+        } = &actions[0]
+        else {
+            panic!("expected one element move");
+        };
+        assert_eq!(*moved, element);
+        assert!((schematic.pos.x - 0.5).abs() < 1e-4);
+        assert!(schematic.pos.y.abs() < 1e-4);
+        assert_eq!(schematic.yaw, 1.0);
+        let original = world
+            .data
+            .elements
+            .get(element.index())
+            .expect("the element exists");
+        assert_eq!(original.schematic.pos, Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_primary_move_below_the_threshold_still_selects() {
+        let (world, resources, element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let mut state = InputState::new();
+        let events = [
+            primary_button(Vec2::new(400.0, 300.0), true),
+            InputEvent::PointerMoved {
+                pos: Vec2::new(402.0, 300.0),
+            },
+            primary_button(Vec2::new(402.0, 300.0), false),
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(view.selection, vec![super::Selection::Element(element)]);
+    }
+
+    #[test]
+    fn leaving_the_view_cancels_an_element_drag() {
+        let (world, resources, _element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let mut state = InputState::new();
+        let events = [
+            primary_button(Vec2::new(400.0, 300.0), true),
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            InputEvent::PointerLeft,
+            primary_button(Vec2::new(420.0, 300.0), false),
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert!(actions.is_empty());
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn a_middle_press_cancels_an_element_drag_without_panning() {
+        let (world, resources, _element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let mut state = InputState::new();
+        let events = [
+            primary_button(Vec2::new(400.0, 300.0), true),
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            InputEvent::PointerButton {
+                pos: Vec2::new(420.0, 300.0),
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::PointerButton {
+                pos: Vec2::new(420.0, 300.0),
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert!(actions.is_empty());
+        assert!(view.draft.is_none());
+        assert_eq!(view.schematic_camera.center, Vec2::ZERO);
+    }
+
+    #[test]
+    fn alt_dragging_an_element_pans_instead_of_moving_it() {
+        let (world, resources, _element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let mut state = InputState::new();
+        let events = [
+            InputEvent::PointerButton {
+                pos: Vec2::new(400.0, 300.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::NONE
+                },
+            },
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            primary_button(Vec2::new(420.0, 300.0), false),
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            true,
+        );
+        assert!(actions.is_empty());
+        assert!(view.schematic_camera.center != Vec2::ZERO);
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn a_read_only_view_pans_from_an_element_without_moving_it() {
+        let (world, resources, _element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let mut state = InputState::new();
+        let events = [
+            primary_button(Vec2::new(400.0, 300.0), true),
+            InputEvent::PointerMoved {
+                pos: Vec2::new(420.0, 300.0),
+            },
+            primary_button(Vec2::new(420.0, 300.0), false),
+        ];
+        for event in &events {
+            state.update(event);
+        }
+        let actions = view.input(
+            viewport,
+            &events,
+            &state,
+            document(&world, &ids),
+            &resources,
+            false,
+        );
+        assert!(actions.is_empty());
+        assert!(view.schematic_camera.center != Vec2::ZERO);
         assert!(view.draft.is_none());
     }
 

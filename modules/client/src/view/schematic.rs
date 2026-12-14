@@ -25,8 +25,8 @@ use crate::gfx::{screen_transform, Mat4, RenderApi, TextAlign, TextRun, Vec4, Ve
 use crate::resources::Resources;
 use crate::view::{
     draw_triangles, element_symbol, grow_rect, push_rect, push_rect_outline, push_segment,
-    push_stroke, schematic_port_anchor, transform_schematic, valid_pane, view_projection, Draft,
-    Hit, Selection, ViewDocument, ViewKind, ViewState,
+    push_stroke, schematic_port_anchor, schematic_port_anchor_at, transform_schematic, valid_pane,
+    view_projection, Draft, Hit, Selection, ViewDocument, ViewKind, ViewState,
 };
 
 /// Number of segments of a replayed circle and of the fan filling it.
@@ -120,6 +120,53 @@ impl EvalScope for InstanceScope<'_> {
     }
 }
 
+/// Element whose single-line placement is being previewed by a drag.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct DraggedElement {
+    /// Element being moved.
+    element: Id<Element>,
+    /// Candidate placement under the pointer.
+    placement: SchematicPlacement,
+}
+
+/// Placement override of the element being dragged, if any.
+fn dragged_element(view: &ViewState) -> Option<DraggedElement> {
+    match &view.draft {
+        Some(Draft::MoveElement {
+            element, placement, ..
+        }) => Some(DraggedElement {
+            element: *element,
+            placement: *placement,
+        }),
+        _ => None,
+    }
+}
+
+/// Placement one element has in this drawing: the drag preview for the moved
+/// element and the stored placement for every other element.
+fn placement_of(
+    world: &World,
+    element: Id<Element>,
+    dragged: Option<DraggedElement>,
+) -> Option<SchematicPlacement> {
+    let instance = world.data.elements.get(element.index())?;
+    Some(match dragged {
+        Some(dragged) if dragged.element == element => dragged.placement,
+        _ => instance.schematic,
+    })
+}
+
+/// Port anchor of one element under the drag preview.
+fn port_anchor(
+    world: &World,
+    resources: &Resources,
+    port: ElementPortRef,
+    dragged: Option<DraggedElement>,
+) -> Option<Vec2<f32>> {
+    let placement = placement_of(world, port.element, dragged)?;
+    schematic_port_anchor_at(world, resources, port, placement)
+}
+
 /// Draws the whole single-line view in `viewport`.
 pub(crate) fn render(
     host: &mut dyn RenderApi,
@@ -139,12 +186,13 @@ pub(crate) fn render(
     let projection = view_projection(view, viewport, document, resources);
     host.set_transform(&projection);
     let world = document.world;
+    let dragged = dragged_element(view);
 
-    draw_lines(host, world, resources);
-    draw_elements(host, &projection, world, resources);
+    draw_lines(host, world, resources, dragged);
+    draw_elements(host, &projection, world, resources, dragged);
     draw_draft(host, view, world, resources);
-    draw_overlay(host, view, world, resources);
-    draw_labels(host, &projection, view, world, resources);
+    draw_overlay(host, view, world, resources, dragged);
+    draw_labels(host, &projection, view, world, resources, dragged);
 }
 
 /// Draws the routes, the element-to-line connectors and the terminal nodes.
@@ -153,16 +201,21 @@ pub(crate) fn render(
 /// outside of the endpoint symbols, extended by the connector to each resolved
 /// port anchor. An unresolved endpoint skips only its own connector; the
 /// stored route is still drawn.
-fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+fn draw_lines(
+    host: &mut dyn RenderApi,
+    world: &World,
+    resources: &Resources,
+    dragged: Option<DraggedElement>,
+) {
     let mut ink = Vec::new();
     let mut nodes = Vec::new();
     for (_, line) in world.data.lines.iter() {
-        let path = line_ink(world, resources, line);
+        let path = line_ink(world, resources, line, dragged);
         if !path.is_empty() {
             push_stroke(&mut ink, &path, ROUTE_WIDTH, false, INK);
         }
-        let from_anchor = schematic_port_anchor(world, resources, line.from_port);
-        let to_anchor = schematic_port_anchor(world, resources, line.to_port);
+        let from_anchor = port_anchor(world, resources, line.from_port, dragged);
+        let to_anchor = port_anchor(world, resources, line.to_port, dragged);
         if let Some(pos) = from_anchor.or_else(|| line.schematic.first().copied()) {
             push_rect(&mut nodes, square(pos, NODE_HALF_SIZE), INK);
         }
@@ -181,34 +234,44 @@ fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
 /// connector from each resolved port anchor to the clipped route end makes the
 /// wire reach its terminal. Missing symbols skip their clipping and missing
 /// anchors skip their connector.
-fn line_ink(world: &World, resources: &Resources, line: &Line) -> Vec<Vec2<f32>> {
+fn line_ink(
+    world: &World,
+    resources: &Resources,
+    line: &Line,
+    dragged: Option<DraggedElement>,
+) -> Vec<Vec2<f32>> {
     if line.schematic.is_empty() {
         return Vec::new();
     }
     let mut route = line.schematic.clone();
-    if let Some(bounds) = endpoint_bounds(world, resources, line.from_port) {
+    if let Some(bounds) = endpoint_bounds(world, resources, line.from_port, dragged) {
         trim_route_start(&mut route, bounds);
     }
-    if let Some(bounds) = endpoint_bounds(world, resources, line.to_port) {
+    if let Some(bounds) = endpoint_bounds(world, resources, line.to_port, dragged) {
         route.reverse();
         trim_route_start(&mut route, bounds);
         route.reverse();
     }
     let mut path = Vec::with_capacity(route.len() + 2);
-    if let Some(anchor) = schematic_port_anchor(world, resources, line.from_port) {
+    if let Some(anchor) = port_anchor(world, resources, line.from_port, dragged) {
         path.push(anchor);
     }
     path.extend_from_slice(&route);
-    if let Some(anchor) = schematic_port_anchor(world, resources, line.to_port) {
+    if let Some(anchor) = port_anchor(world, resources, line.to_port, dragged) {
         path.push(anchor);
     }
     path
 }
 
 /// Axis-aligned schematic rectangle around the symbol of one endpoint.
-fn endpoint_bounds(world: &World, resources: &Resources, port: ElementPortRef) -> Option<Rect> {
-    let element = world.data.elements.get(port.element.index())?;
+fn endpoint_bounds(
+    world: &World,
+    resources: &Resources,
+    port: ElementPortRef,
+    dragged: Option<DraggedElement>,
+) -> Option<Rect> {
     let bounds = element_symbol(world, resources, port.element)?.bounds;
+    let placement = placement_of(world, port.element, dragged)?;
     let mut rect = Rect::EMPTY;
     for corner in [
         bounds.min,
@@ -216,7 +279,7 @@ fn endpoint_bounds(world: &World, resources: &Resources, port: ElementPortRef) -
         Vec2::new(bounds.max.x, bounds.min.y),
         bounds.max,
     ] {
-        grow_rect(&mut rect, transform_schematic(element.schematic, corner));
+        grow_rect(&mut rect, transform_schematic(placement, corner));
     }
     Some(rect)
 }
@@ -270,17 +333,21 @@ fn draw_elements(
     projection: &Mat4,
     world: &World,
     resources: &Resources,
+    dragged: Option<DraggedElement>,
 ) {
     let mut markers = Vec::new();
     for (index, element) in world.data.elements.iter() {
         let id = Id::new(index);
+        let Some(placement) = placement_of(world, id, dragged) else {
+            continue;
+        };
         match element_symbol(world, resources, id) {
             Some(variant) => {
                 for shape in &variant.shapes {
                     replay_shape(
                         host,
                         projection,
-                        element.schematic,
+                        placement,
                         &shape.draw_insts,
                         &element.params,
                         resources,
@@ -294,7 +361,7 @@ fn draw_elements(
                         element: id,
                         port: ElementPort::new(port_index),
                     };
-                    let anchor = transform_schematic(element.schematic, port.pos);
+                    let anchor = transform_schematic(placement, port.pos);
                     let rect = square(anchor, PORT_HALF_SIZE);
                     if port_is_connected(world, reference) {
                         push_rect(&mut markers, rect, INK);
@@ -304,12 +371,10 @@ fn draw_elements(
                 }
             }
             None => {
-                let rect = placeholder_rect(element.schematic.pos);
+                let rect = placeholder_rect(placement.pos);
                 push_rect_outline(&mut markers, rect, OVERLAY_WIDTH, PLACEHOLDER_INK);
-                let anchor = Vec2::new(
-                    element.schematic.pos.x,
-                    rect.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE,
-                );
+                let anchor =
+                    Vec2::new(placement.pos.x, rect.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE);
                 draw_label(
                     host,
                     projection,
@@ -647,14 +712,22 @@ fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resourc
 }
 
 /// Draws the selection and hover overlay.
-fn draw_overlay(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
+fn draw_overlay(
+    host: &mut dyn RenderApi,
+    view: &ViewState,
+    world: &World,
+    resources: &Resources,
+    dragged: Option<DraggedElement>,
+) {
     let mut vertices = Vec::new();
     for selection in &view.selection {
         match selection {
-            Selection::Element(id) => elements_overlay(&mut vertices, world, resources, *id),
+            Selection::Element(id) => {
+                elements_overlay(&mut vertices, world, resources, *id, dragged)
+            }
             Selection::Line(id) => {
                 if let Some(line) = world.data.lines.get(id.index()) {
-                    let path = line_ink(world, resources, line);
+                    let path = line_ink(world, resources, line, dragged);
                     push_stroke(&mut vertices, &path, OVERLAY_WIDTH, false, SELECTION_INK);
                 }
             }
@@ -663,13 +736,13 @@ fn draw_overlay(host: &mut dyn RenderApi, view: &ViewState, world: &World, resou
     if let Some(Hit::Line(id)) = view.hover {
         if !view.selection.contains(&Selection::Line(id)) {
             if let Some(line) = world.data.lines.get(id.index()) {
-                let path = line_ink(world, resources, line);
+                let path = line_ink(world, resources, line, dragged);
                 push_stroke(&mut vertices, &path, OVERLAY_WIDTH, false, HOVER_INK);
             }
         }
     }
     if let Some(Hit::ElementPort(port)) = view.hover {
-        if let Some(anchor) = schematic_port_anchor(world, resources, port) {
+        if let Some(anchor) = port_anchor(world, resources, port, dragged) {
             push_rect(
                 &mut vertices,
                 square(anchor, PORT_HALF_SIZE * 1.5),
@@ -687,21 +760,22 @@ fn elements_overlay(
     world: &World,
     resources: &Resources,
     id: Id<Element>,
+    dragged: Option<DraggedElement>,
 ) {
-    let Some(element) = world.data.elements.get(id.index()) else {
+    let Some(placement) = placement_of(world, id, dragged) else {
         return;
     };
     match element_symbol(world, resources, id) {
         Some(variant) => push_placement_rect(
             vertices,
-            element.schematic,
+            placement,
             variant.bounds,
             OVERLAY_WIDTH,
             SELECTION_INK,
         ),
         None => push_rect_outline(
             vertices,
-            placeholder_rect(element.schematic.pos),
+            placeholder_rect(placement.pos),
             OVERLAY_WIDTH,
             SELECTION_INK,
         ),
@@ -718,6 +792,7 @@ fn draw_labels(
     view: &ViewState,
     world: &World,
     resources: &Resources,
+    dragged: Option<DraggedElement>,
 ) {
     let show_all = view.camera(ViewKind::Schematic).zoom >= LABEL_ZOOM;
     for (index, element) in world.data.elements.iter() {
@@ -728,11 +803,14 @@ fn draw_labels(
         let Some(variant) = element_symbol(world, resources, id) else {
             continue;
         };
+        let Some(placement) = placement_of(world, id, dragged) else {
+            continue;
+        };
         let local = Vec2::new(
             variant.bounds.center().x,
             variant.bounds.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE,
         );
-        let anchor = transform_schematic(element.schematic, local);
+        let anchor = transform_schematic(placement, local);
         draw_label(
             host,
             projection,
@@ -868,7 +946,7 @@ mod tests {
     use super::{line_ink, render};
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::resources::Resources;
-    use crate::view::{element_symbol, ViewDocument, ViewKind, ViewState};
+    use crate::view::{element_symbol, Draft, ViewDocument, ViewKind, ViewState};
     use ccineud_common::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
@@ -1190,6 +1268,41 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_preview_draws_the_symbol_at_its_candidate_placement() {
+        let mut world = World::new(power_pack(element_def(0), None));
+        let element = world
+            .add_element(
+                RegistryId::new(0),
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement::IDENTITY,
+            )
+            .expect("the element definition exists");
+        let resources = resources_with_symbol("element.test", simple_symbol());
+        let ids = DocumentIds::new();
+        let mut view = view();
+        let placement = SchematicPlacement {
+            pos: Vec2::new(3.0, 0.0),
+            yaw: 0.0,
+        };
+        view.draft = Some(Draft::MoveElement {
+            element,
+            original: SchematicPlacement::IDENTITY,
+            grab: Vec2::ZERO,
+            placement,
+        });
+        let mut api = RecordingApi::default();
+        render(&mut api, pane(), &view, document(&world, &ids), &resources);
+        assert!(
+            covered(&api, Vec2::new(2.08, 0.0)),
+            "the port marker follows the dragged symbol"
+        );
+        assert!(
+            !covered(&api, Vec2::new(-1.08, 0.0)),
+            "the symbol is not also drawn at its stored placement"
+        );
+    }
+
+    #[test]
     fn a_symbol_predicate_selects_the_first_true_variant_then_the_fallback() {
         let mut world = World::new(power_pack(element_def(0), None));
         let element = world
@@ -1320,7 +1433,7 @@ mod tests {
             "the wire does not run into the symbol"
         );
         assert_eq!(
-            line_ink(&world, &resources, line),
+            line_ink(&world, &resources, line, None),
             vec![
                 Vec2::new(-4.0, 0.0),
                 Vec2::new(-3.0, 0.0),
@@ -1328,6 +1441,23 @@ mod tests {
                 Vec2::new(4.0, 0.0),
             ],
             "the route is clipped to the symbol bounds and joined to the anchors"
+        );
+        let dragged = super::DraggedElement {
+            element: left,
+            placement: SchematicPlacement {
+                pos: Vec2::new(-8.0, 0.0),
+                yaw: 0.0,
+            },
+        };
+        assert_eq!(
+            line_ink(&world, &resources, line, Some(dragged)),
+            vec![
+                Vec2::new(-7.0, 0.0),
+                Vec2::new(-5.0, 0.0),
+                Vec2::new(3.0, 0.0),
+                Vec2::new(4.0, 0.0),
+            ],
+            "the connector follows the moved port while the stored route stays put"
         );
     }
 }

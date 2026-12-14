@@ -841,6 +841,19 @@ impl Shell {
                 };
                 self.queue_document_request(doc, request);
             }
+            ViewAction::MoveElement { element, schematic } => {
+                let Some(screen) = self.game(doc) else {
+                    return;
+                };
+                let Some(element) = screen.data.ids.identity_element(element) else {
+                    return;
+                };
+                let request = WorldUpdateRequest::SetElementSchematic {
+                    element,
+                    placement: schematic,
+                };
+                self.queue_document_request(doc, request);
+            }
         }
     }
 
@@ -874,7 +887,9 @@ impl Shell {
             return;
         }
         let cursor = match (&screen.data.view.draft, screen.data.view.tool) {
-            (Some(crate::view::Draft::Pan { .. }), _) => CursorIcon::Grabbing,
+            (Some(crate::view::Draft::Pan { .. } | crate::view::Draft::MoveElement { .. }), _) => {
+                CursorIcon::Grabbing
+            }
             (_, Tool::PlaceElement(_)) | (_, Tool::PlaceWire { .. }) => CursorIcon::Crosshair,
             _ => CursorIcon::Grab,
         };
@@ -2683,6 +2698,59 @@ mod tests {
             }
             other => panic!("expected a document request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn moving_an_element_becomes_a_schematic_update_with_the_wire_identity() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("first");
+        let doc = DocId::new(1);
+        let local = Id::new(0);
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.ids.elements.bind(local, ObjId::new(7));
+        }
+        shell.convert_action(
+            doc,
+            ViewAction::MoveElement {
+                element: local,
+                schematic: SchematicPlacement {
+                    pos: Vec2::new(3.0, 4.0),
+                    yaw: 0.5,
+                },
+            },
+        );
+
+        assert_eq!(shell.state.commands.len(), 1);
+        assert_eq!(shell.state.commands[0].0, PendingKind::Edit);
+        match &shell.state.commands[0].1 {
+            Request::Command(WorkspaceCommand::DocumentRequest { request, .. }) => {
+                match request.as_slice() {
+                    [WorldUpdateRequest::SetElementSchematic { element, placement }] => {
+                        assert_eq!(*element, ObjId::new(7));
+                        assert_eq!(placement.pos, Vec2::new(3.0, 4.0));
+                        assert_eq!(placement.yaw, 0.5);
+                    }
+                    other => panic!("expected one SetElementSchematic, got {other:?}"),
+                }
+            }
+            other => panic!("expected a document request, got {other:?}"),
+        }
+
+        shell.convert_action(
+            doc,
+            ViewAction::MoveElement {
+                element: Id::new(99),
+                schematic: SchematicPlacement::IDENTITY,
+            },
+        );
+        assert_eq!(
+            shell.state.commands.len(),
+            1,
+            "an element without a wire identity is dropped"
+        );
     }
 
     #[test]
