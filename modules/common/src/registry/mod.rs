@@ -60,9 +60,7 @@ use crate::expression::{Function, ParamSource, Type};
 /// or a definition changes in a way that makes old saves or message payloads
 /// unreadable; a behavior pack whose schema differs is rejected while decoding
 /// instead of being reinterpreted.
-///
-/// Pre-alpha: do not bump this until first stable release.
-pub const SCHEMA_VERSION: u16 = 1;
+pub const SCHEMA_VERSION: u16 = 2;
 
 /// A localization entry of a [`ResourcePack`].
 ///
@@ -813,6 +811,13 @@ impl BehaviorPack {
             let Some(key) = self.element_def.key_of(id) else {
                 continue;
             };
+            if !def.bounding_box.is_valid() {
+                push_issue(
+                    &mut issues,
+                    ContentIssueCode::BadBoundingBox,
+                    format!("element `{key}`: bounding box must be finite with positive extents"),
+                );
+            }
             check_tag_set(tag_count, "element", key, &def.tags, &mut issues);
             let scope = DefinitionScope {
                 table: "element",
@@ -1624,6 +1629,8 @@ pub enum ContentIssueCode {
     BadExpression,
     /// A parameter default violates its own type or bounds.
     BadDefault,
+    /// An element's bounding box has non-finite corners or no positive extent.
+    BadBoundingBox,
     /// A tile has no states, or a state range is inconsistent.
     BadTile,
     /// A terrain preset has an invalid tile size, region geometry or tile state.
@@ -1880,6 +1887,13 @@ mod tests {
         pack.element_def.elems[bus.index() as usize].ports[0]
             .nets
             .clear();
+        pack.element_def.elems[bus.index() as usize]
+            .bounding_box
+            .upper
+            .x = pack.element_def.elems[bus.index() as usize]
+            .bounding_box
+            .lower
+            .x;
 
         let load = pack.element_def.find("element.load").expect("load exists");
         let load = &mut pack.element_def.elems[load.index() as usize];
@@ -1912,6 +1926,7 @@ mod tests {
         let issues = pack.validate().expect_err("content is invalid");
         for code in [
             ContentIssueCode::BadPreset,
+            ContentIssueCode::BadBoundingBox,
             ContentIssueCode::PortMismatch,
             ContentIssueCode::BadExpression,
             ContentIssueCode::MissingReference,

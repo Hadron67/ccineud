@@ -18,7 +18,10 @@
 use std::collections::HashSet;
 
 use crate::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type, Value};
-use crate::registry::element::{ElementDef, ElementPrimitive, GeneratorArgs, InternalNet, PortDef};
+use crate::math::Vec3;
+use crate::registry::element::{
+    BoundingBox, ElementDef, ElementPrimitive, GeneratorArgs, InternalNet, PortDef,
+};
 use crate::registry::param::ParamDef;
 use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::{L10nKey, Registry, RegistryBuilder, RegistryKey};
@@ -52,8 +55,20 @@ fn port(net: u16) -> PortDef {
     }
 }
 
-fn def(ports: Vec<PortDef>, primitives: Vec<ElementPrimitive>) -> ElementDef {
+fn footprint(width: f32, depth: f32, height: f32) -> BoundingBox {
+    BoundingBox {
+        lower: Vec3::new(-width / 2.0, -depth / 2.0, 0.0),
+        upper: Vec3::new(width / 2.0, depth / 2.0, height),
+    }
+}
+
+fn def(
+    bounding_box: BoundingBox,
+    ports: Vec<PortDef>,
+    primitives: Vec<ElementPrimitive>,
+) -> ElementDef {
     ElementDef {
+        bounding_box,
         tags: TagSet::new(),
         ports,
         waypoint_count: 0,
@@ -106,10 +121,14 @@ pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, Co
     let mut builder = RegistryBuilder::new();
     // A bus is one equipotential conductor; both taps share the same internal
     // net, so connecting anything to either port joins the same node.
-    builder.add("element.bus", def(vec![port(0), port(0)], Vec::new()));
+    builder.add(
+        "element.bus",
+        def(footprint(3.0, 1.0, 2.0), vec![port(0), port(0)], Vec::new()),
+    );
     builder.add(
         "element.breaker",
         ElementDef {
+            bounding_box: footprint(1.0, 1.0, 2.0),
             tags: TagSet::new(),
             ports: vec![port(0), port(1)],
             waypoint_count: 0,
@@ -125,6 +144,7 @@ pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, Co
     builder.add(
         "element.load",
         def(
+            footprint(1.0, 1.0, 2.0),
             vec![port(0), port(1)],
             vec![
                 ElementPrimitive::Resistor {
@@ -143,6 +163,7 @@ pub(super) fn build(_tags: &Registry<TagDef>) -> Result<Registry<ElementDef>, Co
     builder.add(
         "element.generator",
         def(
+            footprint(1.0, 1.0, 2.0),
             vec![port(0), port(1)],
             vec![ElementPrimitive::Generator {
                 ports: vec![(InternalNet::new(0), InternalNet::new(1))],

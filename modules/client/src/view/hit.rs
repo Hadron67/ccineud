@@ -374,6 +374,10 @@ mod tests {
     /// the port groups only.
     fn test_element_def() -> ElementDef {
         ElementDef {
+            bounding_box: ccineud_common::registry::element::BoundingBox {
+                lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+            },
             tags: TagSet::new(),
             ports: vec![
                 PortDef {

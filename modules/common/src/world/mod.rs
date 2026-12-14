@@ -299,6 +299,10 @@ pub enum WorldError {
     ParamTypeMismatch,
     /// The two line endpoints would belong to the same element.
     LineEndpointsSameElement,
+    /// A placement transform has a non-finite component or non-positive scale.
+    InvalidTransform,
+    /// The placement would overlap another element.
+    ElementOverlap,
     /// An invariant of the world was violated.
     Invariant(&'static str),
 }
@@ -322,6 +326,8 @@ impl fmt::Display for WorldError {
             WorldError::LineEndpointsSameElement => {
                 f.write_str("both line endpoints belong to the same element")
             }
+            WorldError::InvalidTransform => f.write_str("placement transform is invalid"),
+            WorldError::ElementOverlap => f.write_str("placement overlaps another element"),
             WorldError::Invariant(message) => write!(f, "world invariant violated: {message}"),
         }
     }
@@ -602,7 +608,10 @@ impl World {
         Ok(())
     }
 
-    /// Moves an element or changes its placement.
+    /// Moves an element or changes its placement without checking overlap.
+    ///
+    /// The editing authority checks with [`World::placement_overlaps`] first;
+    /// a replica applies accepted transforms as they are.
     pub fn move_element(
         &mut self,
         element: Id<Element>,
@@ -838,6 +847,47 @@ impl World {
         Ok(())
     }
 
+    /// Whether placing `proto` with `transform` would overlap an element other
+    /// than `ignore`.
+    ///
+    /// This is a query, not a write rule: reading state for prediction and
+    /// checking an edit before committing both use the same geometry. The
+    /// definition and the transform must be valid; an invalid candidate is an
+    /// error rather than a non-overlap result.
+    pub fn placement_overlaps(
+        &self,
+        proto: RegistryId<ElementDef>,
+        transform: Transform,
+        ignore: Option<Id<Element>>,
+    ) -> Result<bool, WorldError> {
+        let definition = self
+            .pack
+            .element_def
+            .get(proto)
+            .ok_or(WorldError::UnknownProto)?;
+        let candidate = footprint(definition, transform)?;
+        if let Some(handle) = ignore {
+            if !self.data.elements.contains(handle.index()) {
+                return Err(WorldError::Vacant);
+            }
+        }
+        for (index, instance) in self.data.elements.iter() {
+            if ignore == Some(Id::new(index)) {
+                continue;
+            }
+            let definition = self
+                .pack
+                .element_def
+                .get(instance.proto)
+                .ok_or(WorldError::UnknownProto)?;
+            let existing = footprint(definition, instance.transform)?;
+            if footprints_overlap(candidate, existing) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Adds an element with the definition's default parameters, no connections,
     /// every waypoint free and the given single-line placement.
     ///
@@ -847,6 +897,10 @@ impl World {
     /// that no port exposes; `node_count` is the resulting node count. The
     /// element starts with no external connection, so its ports still use their
     /// private port nodes; attaching it to a net is [`World::connect`]'s job.
+    ///
+    /// This does not check overlap: an editing authority checks with
+    /// [`World::placement_overlaps`] before committing, while a replica applies
+    /// accepted worlds as they are.
     pub fn add_element(
         &mut self,
         proto: RegistryId<ElementDef>,
@@ -1561,6 +1615,67 @@ impl World {
     }
 }
 
+/// World-space vertical extent and horizontal rectangle of a transformed box.
+#[derive(Copy, Clone)]
+struct Footprint {
+    center: Vec2<f32>,
+    half: Vec2<f32>,
+    ux: Vec2<f32>,
+    uy: Vec2<f32>,
+    bottom: f32,
+    top: f32,
+}
+
+fn footprint(definition: &ElementDef, transform: Transform) -> Result<Footprint, WorldError> {
+    if !(transform.pos.x.is_finite()
+        && transform.pos.y.is_finite()
+        && transform.pos.z.is_finite()
+        && transform.yaw.is_finite()
+        && transform.scale.is_finite()
+        && transform.scale > 0.0)
+    {
+        return Err(WorldError::InvalidTransform);
+    }
+    let lower = definition.bounding_box.lower;
+    let upper = definition.bounding_box.upper;
+    let (sin, cos) = transform.yaw.sin_cos();
+    let ux = Vec2::new(cos, sin);
+    let uy = Vec2::new(-sin, cos);
+    let center_x = (lower.x + upper.x) * 0.5 * transform.scale;
+    let center_y = (lower.y + upper.y) * 0.5 * transform.scale;
+    Ok(Footprint {
+        center: Vec2::new(
+            transform.pos.x + center_x * ux.x + center_y * uy.x,
+            transform.pos.y + center_x * ux.y + center_y * uy.y,
+        ),
+        half: Vec2::new(
+            (upper.x - lower.x) * 0.5 * transform.scale,
+            (upper.y - lower.y) * 0.5 * transform.scale,
+        ),
+        ux,
+        uy,
+        bottom: transform.pos.z + lower.z * transform.scale,
+        top: transform.pos.z + upper.z * transform.scale,
+    })
+}
+
+fn footprints_overlap(first: Footprint, second: Footprint) -> bool {
+    if first.bottom >= second.top || second.bottom >= first.top {
+        return false;
+    }
+    let delta = second.center - first.center;
+    for axis in [first.ux, first.uy, second.ux, second.uy] {
+        let first_radius =
+            first.half.x * axis.dot(first.ux).abs() + first.half.y * axis.dot(first.uy).abs();
+        let second_radius =
+            second.half.x * axis.dot(second.ux).abs() + second.half.y * axis.dot(second.uy).abs();
+        if delta.dot(axis).abs() >= first_radius + second_radius {
+            return false;
+        }
+    }
+    true
+}
+
 /// Plans the instance node structure of one element definition.
 ///
 /// Internal networks are merged through the definition's port groups with a
@@ -1965,14 +2080,18 @@ impl<E> Default for Workspace<E> {
 
 #[cfg(test)]
 mod tests {
+    use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode, Error as CodecError};
     use ccineud_util::math::Vec2;
     use ccineud_util::palette::PalettedContainer;
 
     use super::terrain::{Terrain, TerrainRegion, TilePos};
     use super::{DocumentStatus, SimState, World, WorldError};
+    use crate::math::{SchematicPlacement, Transform};
+    use crate::registry::element::ElementDef;
+    use crate::registry::tag::TagSet;
     use crate::registry::tile::{TileRegistry, TileStateId};
-    use crate::registry::{BehaviorPack, ContentHash, Registry, SCHEMA_VERSION};
+    use crate::registry::{BehaviorPack, ContentHash, Registry, RegistryId, SCHEMA_VERSION};
 
     fn empty_behavior_pack() -> BehaviorPack {
         BehaviorPack {
@@ -1984,6 +2103,125 @@ mod tests {
             element_def: Registry::default(),
             line_def: Registry::default(),
         }
+    }
+
+    fn box_world(
+        lower: crate::math::Vec3<f32>,
+        upper: crate::math::Vec3<f32>,
+    ) -> (World, crate::registry::RegistryId<ElementDef>) {
+        let mut elements = crate::registry::RegistryBuilder::new();
+        elements.add(
+            "test.box",
+            ElementDef {
+                bounding_box: crate::registry::element::BoundingBox { lower, upper },
+                tags: TagSet::new(),
+                ports: Vec::new(),
+                waypoint_count: 0,
+                primitives: Vec::new(),
+                params: Vec::new(),
+                outputs: Vec::new(),
+            },
+        );
+        let element_def = elements.finish().unwrap();
+        let proto = element_def.find("test.box").unwrap();
+        let pack = BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def,
+            line_def: Registry::default(),
+        };
+        (World::new(pack), proto)
+    }
+
+    #[test]
+    fn placement_overlap_uses_the_three_dimensional_box() {
+        let (mut world, proto) = box_world(
+            crate::math::Vec3::new(0.0, 0.0, 0.0),
+            crate::math::Vec3::new(2.0, 2.0, 2.0),
+        );
+        let at = |x, y, z| Transform {
+            pos: crate::math::Vec3::new(x, y, z),
+            yaw: 0.0,
+            scale: 1.0,
+        };
+        assert!(!world
+            .placement_overlaps(proto, at(0.0, 0.0, 0.0), None)
+            .unwrap());
+        let a = world
+            .add_element(proto, Transform::IDENTITY, SchematicPlacement::IDENTITY)
+            .unwrap();
+        assert!(world
+            .placement_overlaps(proto, at(1.0, 1.0, 1.0), None)
+            .unwrap());
+        assert!(!world
+            .placement_overlaps(proto, at(1.0, 1.0, 1.0), Some(a))
+            .unwrap());
+        assert!(!world
+            .placement_overlaps(proto, at(2.0, 0.0, 0.0), None)
+            .unwrap());
+        assert!(world
+            .placement_overlaps(proto, at(1.9, 0.0, 0.0), None)
+            .unwrap());
+        assert!(!world
+            .placement_overlaps(proto, at(0.0, 0.0, 2.0), None)
+            .unwrap());
+        assert!(world
+            .placement_overlaps(proto, at(0.0, 0.0, 1.9), None)
+            .unwrap());
+        assert_eq!(
+            world.placement_overlaps(proto, at(f32::NAN, 0.0, 0.0), None),
+            Err(WorldError::InvalidTransform)
+        );
+        assert_eq!(
+            world.placement_overlaps(proto, at(0.0, 0.0, 0.0), Some(Id::new(9))),
+            Err(WorldError::Vacant)
+        );
+        assert_eq!(
+            world.placement_overlaps(RegistryId::<ElementDef>::new(9), at(0.0, 0.0, 0.0), None),
+            Err(WorldError::UnknownProto)
+        );
+    }
+
+    #[test]
+    fn placement_overlap_follows_rotation_and_scale() {
+        let (mut world, proto) = box_world(
+            crate::math::Vec3::new(-1.0, -1.0, -1.0),
+            crate::math::Vec3::new(1.0, 1.0, 1.0),
+        );
+        world
+            .add_element(
+                proto,
+                Transform {
+                    pos: crate::math::Vec3::ZERO,
+                    yaw: std::f32::consts::FRAC_PI_4,
+                    scale: 2.0,
+                },
+                SchematicPlacement::IDENTITY,
+            )
+            .unwrap();
+        let at = |x| Transform {
+            pos: crate::math::Vec3::new(x, 0.0, 0.0),
+            yaw: 0.0,
+            scale: 1.0,
+        };
+        // The doubled, quarter-turned box reaches about 2.83 along x.
+        assert!(!world.placement_overlaps(proto, at(4.0), None).unwrap());
+        assert!(world.placement_overlaps(proto, at(3.8), None).unwrap());
+        assert_eq!(
+            world.placement_overlaps(
+                proto,
+                Transform {
+                    pos: crate::math::Vec3::ZERO,
+                    yaw: 0.0,
+                    scale: 0.0,
+                },
+                None
+            ),
+            Err(WorldError::InvalidTransform)
+        );
     }
 
     #[test]
@@ -2648,6 +2886,10 @@ mod edit_tests {
         elements.add(
             "test.element",
             ElementDef {
+                bounding_box: crate::registry::element::BoundingBox {
+                    lower: crate::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: crate::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::new(),
                 ports: vec![
                     PortDef {

@@ -1038,6 +1038,13 @@ impl ServerDocumentPart {
                 if !doc.extra.ids.elements.is_fresh(*element) {
                     return Err(WorkspaceError::IdentityNotFresh.into());
                 }
+                if doc
+                    .shared
+                    .world
+                    .placement_overlaps(*proto, *transform, None)?
+                {
+                    return Err(WorldError::ElementOverlap.into());
+                }
                 let handle = doc
                     .shared
                     .world
@@ -1069,6 +1076,21 @@ impl ServerDocumentPart {
             }
             WorldUpdate::ElementMoved { element, transform } => {
                 let handle = resolve_element(&doc.extra.ids, &FreshIds::default(), *element)?;
+                let proto = doc
+                    .shared
+                    .world
+                    .data
+                    .elements
+                    .get(handle.index())
+                    .ok_or(WorldError::Vacant)?
+                    .proto;
+                if doc
+                    .shared
+                    .world
+                    .placement_overlaps(proto, *transform, Some(handle))?
+                {
+                    return Err(WorldError::ElementOverlap.into());
+                }
                 doc.shared.world.move_element(handle, *transform)?;
                 doc.extra
                     .circuit
@@ -3382,8 +3404,10 @@ mod tests {
         let bus = element_proto(&doc, "element.bus");
         let line = line_proto(&doc, "line.overhead");
 
-        let created =
-            ServerDocumentPart::apply_requests(&mut doc, &[new_element(bus), new_element(bus)]);
+        let created = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[placed_element(bus, 0.0), placed_element(bus, 5.0)],
+        );
         assert!(created.partial.is_none());
         assert_eq!(created.created.len(), 2);
         assert_eq!(created.created[0].request_index, 0);
@@ -3484,8 +3508,8 @@ mod tests {
         let outcome = ServerDocumentPart::apply_requests(
             &mut doc,
             &[
-                new_element(bus),
-                new_element(bus),
+                placed_element(bus, 0.0),
+                placed_element(bus, 5.0),
                 WorldUpdateRequest::NewLine {
                     proto: line,
                     from_element: ObjId::new(0),
@@ -3643,8 +3667,8 @@ mod tests {
         let outcome = ServerDocumentPart::apply_requests(
             &mut doc,
             &[
-                new_element(bus),
-                new_element(bus),
+                placed_element(bus, 0.0),
+                placed_element(bus, 5.0),
                 WorldUpdateRequest::NewLineGroup { name: None },
             ],
         );
@@ -3981,6 +4005,56 @@ mod tests {
             name: None,
             params: Vec::new(),
         }
+    }
+
+    #[test]
+    fn overlapping_placements_are_rejected_in_order() {
+        let mut doc = document();
+        let bus = element_proto(&doc, "element.bus");
+        let outcome = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[placed_element(bus, 0.0), placed_element(bus, 0.0)],
+        );
+        assert_eq!(outcome.created.len(), 1);
+        let partial = outcome.partial.expect("the second placement fails");
+        assert_eq!(partial.request_index, 1);
+        assert_eq!(
+            partial.error,
+            WorkspaceError::World(WorldError::ElementOverlap)
+        );
+        assert_eq!(doc.shared.world.data.elements.iter().count(), 1);
+    }
+
+    #[test]
+    fn an_overlapping_move_is_rejected_without_moving_the_element() {
+        let mut doc = document();
+        let bus = element_proto(&doc, "element.bus");
+        let outcome = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[placed_element(bus, 0.0), placed_element(bus, 5.0)],
+        );
+        let second = outcome.created[1].object;
+        let ObjRef::Element(element) = second else {
+            panic!("the second request creates an element");
+        };
+        let outcome = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[WorldUpdateRequest::MoveElement {
+                element,
+                transform: Transform::at(Vec3::new(0.0, 0.0, 0.0)),
+            }],
+        );
+        assert_eq!(
+            outcome.partial.expect("the move fails").error,
+            WorkspaceError::World(WorldError::ElementOverlap)
+        );
+        assert!(doc
+            .shared
+            .world
+            .data
+            .elements
+            .iter()
+            .any(|(_, instance)| instance.transform.pos.x == 5.0));
     }
 
     #[test]

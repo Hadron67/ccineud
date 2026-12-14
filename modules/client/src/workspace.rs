@@ -398,6 +398,10 @@ mod tests {
         elements.add(
             "test.gen",
             ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::new(),
                 ports: vec![port(0), port(1)],
                 waypoint_count: 2,
@@ -417,6 +421,10 @@ mod tests {
         elements.add(
             "test.load",
             ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::new(),
                 ports: vec![port(0)],
                 waypoint_count: 0,

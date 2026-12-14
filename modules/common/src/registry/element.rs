@@ -16,6 +16,7 @@
 //! resource reference for elements.
 //!
 //! Invariants enforced by [`crate::registry::BehaviorPack::validate`]:
+//! * every bounding box has finite corners and a positive extent on every axis;
 //! * every [`ElementPrimitive`] references an [`InternalNet`] that the builder
 //!   actually creates;
 //! * the flattened terminal pairs of a per-phase primitive have one corresponding
@@ -33,6 +34,7 @@ use std::collections::HashSet;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 use crate::expression::Function;
+use crate::math::Vec3;
 
 use super::output::OutputDef;
 use super::param::ParamDef;
@@ -359,6 +361,32 @@ impl ccineud_util::io::Decode for ElementPort {
     }
 }
 
+/// Local-space volume occupied by an element.
+///
+/// The box is aligned with the element's local axes and spans from `lower` to
+/// `upper`; it need not be centred on the element origin. It is content, not a
+/// rendering boundary, and is scaled, yawed and translated with the instance.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BoundingBox {
+    /// Minimum corner in element-local coordinates.
+    pub lower: Vec3<f32>,
+    /// Maximum corner in element-local coordinates.
+    pub upper: Vec3<f32>,
+}
+
+impl BoundingBox {
+    /// Whether the box has finite corners and a positive extent on every axis.
+    pub fn is_valid(&self) -> bool {
+        let finite =
+            |value: Vec3<f32>| value.x.is_finite() && value.y.is_finite() && value.z.is_finite();
+        finite(self.lower)
+            && finite(self.upper)
+            && self.lower.x < self.upper.x
+            && self.lower.y < self.upper.y
+            && self.lower.z < self.upper.z
+    }
+}
+
 /// One element definition.
 ///
 /// Instances are placed by referencing this definition, filling in the parameter
@@ -371,6 +399,8 @@ impl ccineud_util::io::Decode for ElementPort {
 /// by chaining several fixed-port bus elements with wires or a tie breaker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementDef {
+    /// Space occupied by the element in local coordinates.
+    pub bounding_box: BoundingBox,
     /// Tags for rule and UI dispatch.
     pub tags: TagSet,
     /// External connection groups, in terminal order. Each of them connects
@@ -781,13 +811,15 @@ impl ccineud_util::io::Decode for PortDef {
     }
 }
 
-/// Encoded in declaration order: `tags`, `ports`, `waypoint_count`,
-/// `primitives`, `params`, `outputs`.
+/// Encoded in declaration order: `bounding_box`, `tags`, `ports`,
+/// `waypoint_count`, `primitives`, `params`, `outputs`.
 impl ccineud_util::io::Encode for ElementDef {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.bounding_box.lower.encode(sink)?;
+        self.bounding_box.upper.encode(sink)?;
         self.tags.encode(sink)?;
         self.ports.encode(sink)?;
         self.waypoint_count.encode(sink)?;
@@ -802,6 +834,10 @@ impl ccineud_util::io::Decode for ElementDef {
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
         Ok(ElementDef {
+            bounding_box: BoundingBox {
+                lower: Vec3::decode(source)?,
+                upper: Vec3::decode(source)?,
+            },
             tags: TagSet::decode(source)?,
             ports: Vec::<PortDef>::decode(source)?,
             waypoint_count: u32::decode(source)?,

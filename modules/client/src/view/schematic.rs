@@ -28,9 +28,9 @@ use crate::schematic::geometry::{
     schematic_port_anchor_at, symbol_variant, transform_schematic,
 };
 use crate::view::{
-    draw_triangles, placement_at, push_rect, push_rect_outline, push_segment, push_stroke,
-    valid_pane, view_projection, Draft, Hit, Selection, Translucent, ViewDocument, ViewKind,
-    ViewState, PLACEMENT_PREVIEW_OPACITY,
+    draw_triangles, push_rect, push_rect_outline, push_segment, push_stroke, valid_pane,
+    view_projection, Draft, Hit, Selection, Translucent, ViewDocument, ViewKind, ViewState,
+    PLACEMENT_PREVIEW_OPACITY,
 };
 
 /// Number of segments of a replayed circle and of the fan filling it.
@@ -309,7 +309,8 @@ fn draw_placement_preview(
     projection: &Mat4,
     resources: &Resources,
 ) {
-    let Some((proto, ground)) = view.placement_preview(viewport, projection) else {
+    let Some((proto, _transform, schematic)) = view.placement_preview(viewport, projection, world)
+    else {
         return;
     };
     let pack = world.behavior_pack();
@@ -324,7 +325,7 @@ fn draw_placement_preview(
         .iter()
         .map(|parameter| parameter.default.clone())
         .collect();
-    let (_, placement) = placement_at(ground);
+    let placement = schematic;
 
     host.set_transform(projection);
     let mut target = Translucent::new(host, PLACEMENT_PREVIEW_OPACITY);
@@ -1017,6 +1018,10 @@ mod tests {
             })
             .collect();
         ElementDef {
+            bounding_box: ccineud_common::registry::element::BoundingBox {
+                lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+            },
             tags: TagSet::default(),
             ports,
             waypoint_count: 0,

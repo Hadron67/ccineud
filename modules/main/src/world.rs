@@ -3527,6 +3527,10 @@ mod tests {
         elements.add(
             "element.grounded",
             ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::new(),
                 ports: vec![PortDef {
                     nets: HashSet::from([InternalNet::new(0)]),
@@ -3558,6 +3562,10 @@ mod tests {
         elements.add(
             "element.bus",
             ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::new(),
                 ports: vec![
                     PortDef {
@@ -3576,6 +3584,10 @@ mod tests {
         elements.add(
             "element.shorted",
             ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::new(),
                 ports: vec![
                     PortDef {

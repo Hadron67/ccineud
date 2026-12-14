@@ -740,25 +740,40 @@ impl ViewState {
         self.preview_pointer = pointer;
     }
 
-    /// Element and ground point of the placement preview, if the placement
-    /// tool is active and a pointer is available while no pan is in progress.
-    ///
-    /// The ground point is derived from the current projection, so a camera
-    /// change moves the preview without any new pointer input.
+    /// Element, world transform and schematic placement of the placement
+    /// preview, if the tool is active, a pointer is available and the result
+    /// does not overlap an existing element.
     pub(crate) fn placement_preview(
         &self,
         viewport: Rect,
         projection: &Mat4,
-    ) -> Option<(RegistryId<ElementDef>, Vec3<f32>)> {
-        let Tool::PlaceElement(proto) = self.tool else {
-            return None;
-        };
+        world: &World,
+    ) -> Option<(RegistryId<ElementDef>, Transform, SchematicPlacement)> {
         if matches!(self.draft, Some(Draft::Pan { .. })) {
             return None;
         }
-        let pointer = self.preview_pointer?;
+        self.placement_candidate(viewport, projection, self.preview_pointer?, world)
+    }
+
+    /// Placement the tool would perform at `pointer`, or `None` when the
+    /// pointer misses the ground, the definition is unknown or the result
+    /// overlaps an existing element.
+    fn placement_candidate(
+        &self,
+        viewport: Rect,
+        projection: &Mat4,
+        pointer: Vec2<f32>,
+        world: &World,
+    ) -> Option<(RegistryId<ElementDef>, Transform, SchematicPlacement)> {
+        let Tool::PlaceElement(proto) = self.tool else {
+            return None;
+        };
         let ground = ground_under(projection, viewport, pointer)?;
-        Some((proto, ground))
+        let (transform, schematic) = placement_at(ground);
+        match world.placement_overlaps(proto, transform, None) {
+            Ok(false) => Some((proto, transform, schematic)),
+            Ok(true) | Err(_) => None,
+        }
     }
 
     /// The camera of `kind`.
@@ -944,7 +959,13 @@ impl ViewState {
                 } if self.press.is_some() && !matches!(self.draft, Some(Draft::Pan { .. })) => {
                     self.press = None;
                     if editable {
-                        self.primary_click(viewport, *pos, &projection, &mut actions);
+                        self.primary_click(
+                            viewport,
+                            *pos,
+                            &projection,
+                            document.world,
+                            &mut actions,
+                        );
                     }
                 }
                 InputEvent::PointerButton {
@@ -1041,6 +1062,7 @@ impl ViewState {
         viewport: Rect,
         pos: Vec2<f32>,
         projection: &Mat4,
+        world: &World,
         actions: &mut Vec<ViewAction>,
     ) {
         match self.tool {
@@ -1052,16 +1074,16 @@ impl ViewState {
                     _ => Vec::new(),
                 };
             }
-            Tool::PlaceElement(proto) => {
-                let Some(ground) = ground_under(projection, viewport, pos) else {
-                    return;
-                };
-                let (transform, schematic) = placement_at(ground);
-                actions.push(ViewAction::PlaceElement {
-                    proto,
-                    transform,
-                    schematic,
-                });
+            Tool::PlaceElement(_) => {
+                if let Some((proto, transform, schematic)) =
+                    self.placement_candidate(viewport, projection, pos, world)
+                {
+                    actions.push(ViewAction::PlaceElement {
+                        proto,
+                        transform,
+                        schematic,
+                    });
+                }
             }
             Tool::PlaceWire { wire } => {
                 self.wire_click(wire, actions);
@@ -1526,6 +1548,10 @@ mod tests {
         elements.add(
             "test.element",
             ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::default(),
                 ports: Vec::new(),
                 waypoint_count: 0,
@@ -1803,9 +1829,11 @@ mod tests {
     fn placing_an_element_turns_a_click_into_a_placement_action() {
         let mut view = ViewState::new();
         view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
-        let world = empty_world();
+        let (mut world, resources, element) = element_fixture();
+        world
+            .remove_element(element)
+            .expect("removing the fixture element");
         let ids = DocumentIds::new();
-        let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
         let mut state = InputState::new();
         let events = [
@@ -1854,9 +1882,11 @@ mod tests {
     fn a_read_only_view_does_not_edit_but_still_zooms() {
         let mut view = ViewState::new();
         view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
-        let world = empty_world();
+        let (mut world, resources, element) = element_fixture();
+        world
+            .remove_element(element)
+            .expect("removing the fixture element");
         let ids = DocumentIds::new();
-        let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
         let mut state = InputState::new();
         let click = [
@@ -1911,9 +1941,11 @@ mod tests {
     fn a_middle_drag_pans_and_a_right_click_exits_the_tool() {
         let mut view = ViewState::new();
         view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
-        let world = empty_world();
+        let (mut world, resources, element) = element_fixture();
+        world
+            .remove_element(element)
+            .expect("removing the fixture element");
         let ids = DocumentIds::new();
-        let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
         let mut state = InputState::new();
         let events = [
@@ -2015,9 +2047,11 @@ mod tests {
     fn a_primary_drag_pans_instead_of_placing_with_a_placement_tool() {
         let mut view = ViewState::new();
         view.tool = super::Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
-        let world = empty_world();
+        let (mut world, resources, element) = element_fixture();
+        world
+            .remove_element(element)
+            .expect("removing the fixture element");
         let ids = DocumentIds::new();
-        let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
         let mut state = InputState::new();
         let events = [
@@ -2438,25 +2472,97 @@ mod tests {
     }
 
     #[test]
+    fn an_occupied_placement_has_no_preview_and_no_click_action() {
+        let viewport = pane(800.0, 600.0);
+        let (mut world, resources, element) = element_fixture();
+        let ids = DocumentIds::new();
+        let mut view = ViewState::new();
+        view.tool = Tool::PlaceElement(RegistryId::<ElementDef>::new(0));
+        view.set_preview_pointer(Some(viewport.center()));
+        let projection = map_projection(&view.map_camera, viewport);
+        assert_eq!(view.placement_preview(viewport, &projection, &world), None);
+
+        let events = [
+            InputEvent::PointerButton {
+                pos: viewport.center(),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            InputEvent::PointerButton {
+                pos: viewport.center(),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let mut state = InputState::new();
+        for event in &events {
+            state.update(event);
+        }
+        assert!(view
+            .input(
+                viewport,
+                &events,
+                &state,
+                document(&world, &ids),
+                &resources,
+                true
+            )
+            .is_empty());
+
+        world
+            .move_element(element, Transform::at(Vec3::new(10.0, 0.0, 0.0)))
+            .expect("moving the fixture element");
+        assert!(view
+            .placement_preview(viewport, &projection, &world)
+            .is_some());
+        assert_eq!(
+            view.input(
+                viewport,
+                &events,
+                &state,
+                document(&world, &ids),
+                &resources,
+                true
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
     fn a_placement_preview_follows_the_camera_and_the_pointer_availability() {
         let viewport = pane(800.0, 600.0);
         let proto = RegistryId::<ElementDef>::new(0);
+        let (mut world, _, element) = element_fixture();
+        world
+            .remove_element(element)
+            .expect("removing the fixture element");
         let mut view = ViewState::new();
         view.tool = Tool::PlaceElement(proto);
         view.set_preview_pointer(Some(viewport.center()));
 
         let before = view
-            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .placement_preview(
+                viewport,
+                &map_projection(&view.map_camera, viewport),
+                &world,
+            )
             .expect("the pointer is over the ground");
         assert_eq!(before.0, proto);
-        assert!(before.1.x.abs() < 1e-4 && before.1.y.abs() < 1e-4);
+        assert!(before.1.pos.x.abs() < 1e-4 && before.1.pos.y.abs() < 1e-4);
 
         view.map_camera.center = Vec2::new(5.0, 0.0);
         let after = view
-            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .placement_preview(
+                viewport,
+                &map_projection(&view.map_camera, viewport),
+                &world,
+            )
             .expect("the pointer is still over the ground");
         assert!(
-            (after.1.x - 5.0).abs() < 1e-4,
+            (after.1.pos.x - 5.0).abs() < 1e-4,
             "the ground point follows the camera without another pointer event"
         );
 
@@ -2464,21 +2570,33 @@ mod tests {
             last: viewport.center(),
         });
         assert!(
-            view.placement_preview(viewport, &map_projection(&view.map_camera, viewport))
-                .is_none(),
+            view.placement_preview(
+                viewport,
+                &map_projection(&view.map_camera, viewport),
+                &world
+            )
+            .is_none(),
             "an active pan hides the preview"
         );
 
         view.draft = None;
         view.set_preview_pointer(None);
         assert!(view
-            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .placement_preview(
+                viewport,
+                &map_projection(&view.map_camera, viewport),
+                &world
+            )
             .is_none());
 
         view.set_preview_pointer(Some(viewport.center()));
         view.tool = Tool::Select;
         assert!(view
-            .placement_preview(viewport, &map_projection(&view.map_camera, viewport))
+            .placement_preview(
+                viewport,
+                &map_projection(&view.map_camera, viewport),
+                &world
+            )
             .is_none());
     }
 }

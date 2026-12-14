@@ -25,9 +25,9 @@ use ccineud_util::math::{Rect, Rgba, Vec2};
 use crate::gfx::{screen_transform, Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
 use crate::resources::Resources;
 use crate::view::{
-    draw_triangles, grow_rect, placement_at, project, push_rect, push_rect_outline, push_segment,
-    rect_is_finite, transform_world_point, valid_pane, view_projection, Draft, Hit, Selection,
-    Translucent, ViewDocument, ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
+    draw_triangles, grow_rect, project, push_rect, push_rect_outline, push_segment, rect_is_finite,
+    transform_world_point, valid_pane, view_projection, Draft, Hit, Selection, Translucent,
+    ViewDocument, ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
 };
 
 /// Height above the ground plane lines are drawn at, in metres, so they win the
@@ -366,14 +366,14 @@ fn draw_placement_preview(
     projection: &Mat4,
     resources: &Resources,
 ) {
-    let Some((proto, ground)) = view.placement_preview(viewport, projection) else {
+    let Some((proto, transform, _schematic)) = view.placement_preview(viewport, projection, world)
+    else {
         return;
     };
     let Some(key) = world.behavior_pack().element_def.key_of(proto) else {
         return;
     };
     let model = resources.model(key);
-    let (transform, _) = placement_at(ground);
 
     host.set_transform(projection);
     host.set_depth_test(false);
@@ -1067,6 +1067,10 @@ mod tests {
         builder.add(
             "test.unit",
             ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
                 tags: TagSet::new(),
                 ports: Vec::new(),
                 waypoint_count: 0,

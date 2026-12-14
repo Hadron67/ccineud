@@ -716,6 +716,10 @@ mod tests {
             Vec::new()
         };
         ElementDef {
+            bounding_box: ccineud_common::registry::element::BoundingBox {
+                lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+            },
             tags: TagSet::default(),
             ports,
             waypoint_count: waypoints,

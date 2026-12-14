@@ -2174,6 +2174,10 @@ mod tests {
             elements.add(
                 key,
                 ElementDef {
+                    bounding_box: ccineud_common::registry::element::BoundingBox {
+                        lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                        upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                    },
                     tags: TagSet::new(),
                     ports: vec![PortDef::default(), PortDef::default()],
                     waypoint_count: 0,
@@ -2354,7 +2358,7 @@ mod tests {
             screen
                 .data
                 .view
-                .placement_preview(pane, &projection)
+                .placement_preview(pane, &projection, &screen.data.world)
                 .is_some()
         };
 
