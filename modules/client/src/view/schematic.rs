@@ -1,29 +1,1181 @@
 //! The single-line diagram view.
 //!
-//! The view selects a symbol variant from the element parameters and the last
-//! frame, replays its `DrawInst` list, draws the line routes, the connector
-//! segments between element ports and line ends, the node dots, labels and the
-//! selection overlay. It is orthographic and top-down; only pan and zoom are
-//! available.
+//! Every object is drawn in schematic-plane metres through the shared view
+//! matrix, so geometry, stroke widths and text scale with the camera. The
+//! renderer draws line routes and the connector segments between element ports
+//! and route ends, terminal nodes, element symbols (variant selection and
+//! `DrawInst` replay), port markers, the draft wire, the selection/hover
+//! overlay and the labels. A missing symbol becomes a placeholder rectangle
+//! labelled with the stable element key; a missing text part falls back to its
+//! key or to nothing, never to a panic.
 
-use ccineud_util::math::Rect;
+use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
+use ccineud_common::math::{SchematicPlacement, Vec3};
+use ccineud_common::registry::element::{ElementDef, ElementPort};
+use ccineud_common::registry::symbol::{
+    DrawInst, StrokeStyle, TextAlign as SymbolTextAlign, TextLabel, TextPart,
+};
+use ccineud_common::registry::RegistryId;
+use ccineud_common::registry::{L10nKey, RegistryKey};
+use ccineud_common::world::{Element, ElementPortRef, Line, World};
+use ccineud_util::id::Id;
+use ccineud_util::math::{Rect, Rgba, Vec2};
 
-use crate::gfx::{Mat4, RenderApi};
+use crate::gfx::{Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
 use crate::resources::Resources;
-use crate::view::{ViewDocument, ViewState};
+use crate::view::{
+    draw_triangles, element_symbol, push_rect, push_rect_outline, push_segment,
+    schematic_port_anchor, transform_schematic, valid_pane, view_projection, Draft, Hit, Selection,
+    ViewDocument, ViewKind, ViewState,
+};
+
+/// Number of segments of a replayed circle and of the fan filling it.
+const CIRCLE_SEGMENTS: usize = 24;
+
+/// Half side of one line terminal node, in schematic metres.
+const NODE_HALF_SIZE: f32 = 0.06;
+
+/// Half side of one port marker, in schematic metres.
+const PORT_HALF_SIZE: f32 = 0.08;
+
+/// Stroke width of overlays, outlines and draft geometry, in schematic metres.
+const OVERLAY_WIDTH: f32 = 0.06;
+
+/// Zoom in logical pixels per metre below which only selected or hovered
+/// objects show their labels.
+const LABEL_ZOOM: f32 = 12.0;
+
+/// Text height of an element label, in schematic metres.
+const ELEMENT_LABEL_SIZE: f32 = 0.6;
+
+/// Text height of a line label, in schematic metres.
+const LINE_LABEL_SIZE: f32 = 0.5;
+
+/// Distance between a symbol bounds and its label, in schematic metres.
+const LABEL_GAP: f32 = 0.4;
+
+/// Half side of the placeholder rectangle of an element without a symbol, in
+/// schematic metres.
+const PLACEHOLDER_HALF_SIZE: f32 = 1.0;
+
+/// Ink of line routes, terminal nodes and labels.
+const INK: Rgba = Rgba::rgb(32, 32, 32);
+
+/// Ink of an unconnected port marker.
+const OPEN_PORT_INK: Rgba = Rgba::rgb(120, 120, 120);
+
+/// Ink of the placeholder symbol and its stable-key label.
+const PLACEHOLDER_INK: Rgba = Rgba::rgb(150, 80, 80);
+
+/// Overlay colour of the selection: bright blue.
+const SELECTION_INK: Rgba = Rgba::rgb(48, 120, 240);
+
+/// Overlay colour of the hover: amber.
+const HOVER_INK: Rgba = Rgba::rgb(240, 170, 40);
+
+/// Colour of the uncommitted draft segment: teal, distinct from both overlays.
+const PREVIEW_INK: Rgba = Rgba::rgb(20, 150, 140);
 
 /// Fixed view basis of the single-line diagram: top-down.
+///
+/// Screen right is world `+x`, screen up is world `+y` and the camera looks
+/// down the `-z` axis, so schematic `Vec2` positions are plan metres read
+/// directly. The projection is orthographic.
 pub(crate) fn basis() -> Mat4 {
-    todo!()
+    Mat4::basis(
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    )
+}
+
+/// Formal arguments of one expression with instance parameters as their
+/// source.
+///
+/// This is the renderer's copy of the private parameter scope of the view
+/// module; it only reads instance parameters, because line length and output
+/// columns are not part of the first version of the frame.
+struct InstanceScope<'a> {
+    /// Parameter values of the instance, in definition order.
+    params: &'a [Value],
+    /// Declared arguments of the expression being evaluated.
+    formals: &'a [FormalArg],
+}
+
+impl EvalScope for InstanceScope<'_> {
+    /// Reads one instance parameter; line length and outputs yield no value.
+    fn param(&self, index: u32) -> Option<Value> {
+        let formal = self.formals.get(index as usize)?;
+        match formal.source {
+            ParamSource::Param(slot) => self.params.get(slot as usize).cloned(),
+            ParamSource::LineLength | ParamSource::Output(_) => None,
+        }
+    }
 }
 
 /// Draws the whole single-line view in `viewport`.
 pub(crate) fn render(
-    _host: &mut dyn RenderApi,
-    _viewport: Rect,
-    _view: &ViewState,
-    _document: ViewDocument<'_>,
-    _resources: &Resources,
+    host: &mut dyn RenderApi,
+    viewport: Rect,
+    view: &ViewState,
+    document: ViewDocument<'_>,
+    resources: &Resources,
 ) {
-    todo!()
+    if !valid_pane(viewport) {
+        return;
+    }
+    host.set_depth_test(false);
+    let projection = view_projection(view, viewport, document, resources);
+    host.set_transform(&projection);
+    let world = document.world;
+
+    draw_lines(host, world, resources);
+    draw_elements(host, world, resources);
+    draw_draft(host, view, world, resources);
+    draw_overlay(host, view, world, resources);
+    draw_labels(host, view, world, resources);
+}
+
+/// Draws the routes, the element-to-line connectors and the terminal nodes.
+///
+/// A server-derived route only spans the space between elements, so the
+/// connector from each resolved port anchor to the first or last route point is
+/// what makes the line reach the terminal. An unresolved endpoint skips only
+/// its own connector; the stored route is still drawn.
+fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+    let mut segments = Vec::new();
+    let mut nodes = Vec::new();
+    for (_, line) in world.data.lines.iter() {
+        for pair in line.schematic.windows(2) {
+            push_line(&mut segments, pair[0], pair[1], INK);
+        }
+        let from_anchor = schematic_port_anchor(world, resources, line.from_port);
+        let to_anchor = schematic_port_anchor(world, resources, line.to_port);
+        if let (Some(anchor), Some(first)) = (from_anchor, line.schematic.first()) {
+            push_line(&mut segments, anchor, *first, INK);
+        }
+        if let (Some(anchor), Some(last)) = (to_anchor, line.schematic.last()) {
+            push_line(&mut segments, anchor, *last, INK);
+        }
+        if let Some(pos) = from_anchor.or_else(|| line.schematic.first().copied()) {
+            push_rect(&mut nodes, square(pos, NODE_HALF_SIZE), INK);
+        }
+        if let Some(pos) = to_anchor.or_else(|| line.schematic.last().copied()) {
+            push_rect(&mut nodes, square(pos, NODE_HALF_SIZE), INK);
+        }
+    }
+    if !segments.is_empty() {
+        host.draw(Primitive::Lines, &segments);
+    }
+    draw_triangles(host, &nodes);
+}
+
+/// Draws every element symbol, port marker or placeholder.
+fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+    let mut markers = Vec::new();
+    for (index, element) in world.data.elements.iter() {
+        let id = Id::new(index);
+        match element_symbol(world, resources, id) {
+            Some(variant) => {
+                for shape in &variant.shapes {
+                    replay_shape(
+                        host,
+                        element.schematic,
+                        &shape.draw_insts,
+                        &element.params,
+                        resources,
+                    );
+                }
+                for (slot, port) in variant.ports.iter().enumerate() {
+                    let Ok(port_index) = u16::try_from(slot) else {
+                        continue;
+                    };
+                    let reference = ElementPortRef {
+                        element: id,
+                        port: ElementPort::new(port_index),
+                    };
+                    let anchor = transform_schematic(element.schematic, port.pos);
+                    let rect = square(anchor, PORT_HALF_SIZE);
+                    if port_is_connected(world, reference) {
+                        push_rect(&mut markers, rect, INK);
+                    } else {
+                        push_rect_outline(&mut markers, rect, OVERLAY_WIDTH, OPEN_PORT_INK);
+                    }
+                }
+            }
+            None => {
+                let rect = placeholder_rect(element.schematic.pos);
+                push_rect_outline(&mut markers, rect, OVERLAY_WIDTH, PLACEHOLDER_INK);
+                let anchor = Vec2::new(element.schematic.pos.x, rect.min.y - LABEL_GAP);
+                draw_label(
+                    host,
+                    anchor,
+                    element_key(world, element.proto),
+                    ELEMENT_LABEL_SIZE,
+                    TextAlign::Center,
+                    PLACEHOLDER_INK,
+                );
+            }
+        }
+    }
+    draw_triangles(host, &markers);
+}
+
+/// Replays one display list in order.
+///
+/// A path is accumulated between `BeginPath` and `EndPath`: `MoveTo` starts a
+/// new subpath, the subpaths are filled with a fan and stroked segment by
+/// segment, and a path left open by malformed content is dropped. `Circle` and
+/// `Text` are self-contained and are drawn where they appear.
+fn replay_shape(
+    host: &mut dyn RenderApi,
+    placement: SchematicPlacement,
+    draw_insts: &[DrawInst],
+    params: &[Value],
+    resources: &Resources,
+) {
+    let mut vertices = Vec::new();
+    let mut stroke: Option<StrokeStyle> = None;
+    let mut fill: Option<Rgba> = None;
+    let mut current: Vec<Vec2<f32>> = Vec::new();
+    let mut subpaths: Vec<Vec<Vec2<f32>>> = Vec::new();
+    let mut open = false;
+    for inst in draw_insts {
+        match inst {
+            DrawInst::BeginPath {
+                stroke: path_stroke,
+                fill: path_fill,
+            } => {
+                stroke = *path_stroke;
+                fill = *path_fill;
+                open = true;
+                current.clear();
+                subpaths.clear();
+            }
+            DrawInst::MoveTo(point) => {
+                if !open {
+                    continue;
+                }
+                if !current.is_empty() {
+                    subpaths.push(std::mem::take(&mut current));
+                }
+                current.push(transform_schematic(placement, *point));
+            }
+            DrawInst::LineTo(point) => {
+                if open {
+                    current.push(transform_schematic(placement, *point));
+                }
+            }
+            DrawInst::EndPath => {
+                if !open {
+                    continue;
+                }
+                if !current.is_empty() {
+                    subpaths.push(std::mem::take(&mut current));
+                }
+                for subpath in &subpaths {
+                    if let Some(color) = fill {
+                        push_polygon_fill(&mut vertices, subpath, color);
+                    }
+                }
+                draw_triangles(host, &vertices);
+                vertices.clear();
+                for subpath in &subpaths {
+                    if let Some(style) = stroke {
+                        push_polyline(&mut vertices, subpath, style.width, style.color);
+                    }
+                }
+                draw_triangles(host, &vertices);
+                vertices.clear();
+                subpaths.clear();
+                stroke = None;
+                fill = None;
+                open = false;
+            }
+            DrawInst::Circle {
+                centre,
+                radius,
+                stroke: circle_stroke,
+                fill: circle_fill,
+            } => {
+                push_circle(
+                    &mut vertices,
+                    placement,
+                    *centre,
+                    *radius,
+                    *circle_stroke,
+                    *circle_fill,
+                );
+                draw_triangles(host, &vertices);
+                vertices.clear();
+            }
+            DrawInst::Text {
+                pos,
+                size,
+                align,
+                label,
+                color,
+            } => {
+                let text = build_label(label, params, resources);
+                draw_label(
+                    host,
+                    transform_schematic(placement, *pos),
+                    &text,
+                    *size,
+                    text_align(*align),
+                    *color,
+                );
+            }
+        }
+    }
+}
+
+/// Appends one filled or stroked circle in the current space.
+fn push_circle(
+    vertices: &mut Vec<Vertex>,
+    placement: SchematicPlacement,
+    centre: Vec2<f32>,
+    radius: f32,
+    stroke: Option<StrokeStyle>,
+    fill: Option<Rgba>,
+) {
+    if !(radius > 0.0) || !radius.is_finite() {
+        return;
+    }
+    let mut ring = Vec::with_capacity(CIRCLE_SEGMENTS);
+    for index in 0..CIRCLE_SEGMENTS {
+        let angle = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
+        let point = Vec2::new(
+            centre.x + radius * angle.cos(),
+            centre.y + radius * angle.sin(),
+        );
+        ring.push(transform_schematic(placement, point));
+    }
+    let centre = transform_schematic(placement, centre);
+    if let Some(color) = fill {
+        for index in 0..CIRCLE_SEGMENTS {
+            let next = (index + 1) % CIRCLE_SEGMENTS;
+            vertices.extend_from_slice(&[
+                vertex(centre, color),
+                vertex(ring[index], color),
+                vertex(ring[next], color),
+            ]);
+        }
+    }
+    if let Some(style) = stroke {
+        for index in 0..CIRCLE_SEGMENTS {
+            let next = (index + 1) % CIRCLE_SEGMENTS;
+            push_segment(vertices, ring[index], ring[next], style.width, style.color);
+        }
+    }
+}
+
+/// Builds the text of one label from its localized literals and expression
+/// parts.
+///
+/// A missing localization entry falls back to its key and a failing or
+/// mistyped expression contributes nothing; the renderer never fails on
+/// content.
+fn build_label(label: &TextLabel, params: &[Value], resources: &Resources) -> String {
+    let mut text = String::new();
+    for part in &label.parts {
+        match part {
+            TextPart::Literal(value) => text.push_str(value.as_str()),
+            TextPart::L10n(key) => {
+                let key = RegistryKey::<L10nKey>::from_str(key.as_str());
+                text.push_str(resources.text(&key).unwrap_or(key.as_str()));
+            }
+            TextPart::Number { expr, decimals } => {
+                let scope = InstanceScope {
+                    params,
+                    formals: &expr.typ().formal_args,
+                };
+                if let Ok(value) = expr.eval_f64(&scope) {
+                    let decimals = usize::from(*decimals);
+                    text.push_str(&format!("{value:.decimals$}"));
+                }
+            }
+            TextPart::Text { expr } => {
+                let scope = InstanceScope {
+                    params,
+                    formals: &expr.typ().formal_args,
+                };
+                if let Ok(Value::Text(value)) = expr.eval(&scope) {
+                    text.push_str(&value);
+                }
+            }
+        }
+    }
+    text
+}
+
+/// Maps a symbol text alignment onto the host text alignment.
+fn text_align(align: SymbolTextAlign) -> TextAlign {
+    match align {
+        SymbolTextAlign::Left => TextAlign::Left,
+        SymbolTextAlign::Center => TextAlign::Center,
+        SymbolTextAlign::Right => TextAlign::Right,
+    }
+}
+
+/// Stable key of an element definition, or `?` when the handle does not
+/// resolve.
+fn element_key(world: &World, proto: RegistryId<ElementDef>) -> &str {
+    world
+        .behavior_pack()
+        .element_def
+        .key_of(proto)
+        .unwrap_or("?")
+}
+
+/// Displayed name of one element: the instance override, then the localized
+/// metadata name, then the stable key.
+fn element_name<'a>(world: &'a World, resources: &'a Resources, element: &'a Element) -> &'a str {
+    if !element.display_name.is_empty() {
+        return element.display_name.as_ref();
+    }
+    let key = element_key(world, element.proto);
+    resources
+        .element_meta(key)
+        .and_then(|meta| resources.text(&meta.name))
+        .unwrap_or(key)
+}
+
+/// Displayed name of one line: the instance override, then the localized
+/// definition name, then the stable key.
+fn line_name<'a>(world: &'a World, resources: &'a Resources, line: &'a Line) -> &'a str {
+    if !line.display_name.is_empty() {
+        return line.display_name.as_ref();
+    }
+    let pack = world.behavior_pack();
+    let key = pack.line_def.key_of(line.proto).unwrap_or("?");
+    match pack.line_def.get(line.proto) {
+        Some(definition) => resources.text(&definition.name).unwrap_or(key),
+        None => key,
+    }
+}
+
+/// Whether an element needs its label even below the label zoom threshold.
+fn element_focused(view: &ViewState, id: Id<Element>) -> bool {
+    view.selection.contains(&Selection::Element(id))
+        || matches!(view.hover, Some(Hit::Element(hovered)) if hovered == id)
+        || matches!(view.hover, Some(Hit::ElementPort(port)) if port.element == id)
+}
+
+/// Whether a line needs its label even below the label zoom threshold.
+fn line_focused(view: &ViewState, id: Id<Line>) -> bool {
+    view.selection.contains(&Selection::Line(id))
+        || matches!(view.hover, Some(Hit::Line(hovered)) if hovered == id)
+}
+
+/// Point at half the arc length of a polyline, or `None` for no point.
+fn polyline_midpoint(points: &[Vec2<f32>]) -> Option<Vec2<f32>> {
+    let first = *points.first()?;
+    let mut total = 0.0;
+    for pair in points.windows(2) {
+        total += (pair[1] - pair[0]).length();
+    }
+    if !(total > 0.0) {
+        return Some(first);
+    }
+    let mut remaining = total * 0.5;
+    for pair in points.windows(2) {
+        let delta = pair[1] - pair[0];
+        let length = delta.length();
+        if length >= remaining {
+            let t = if length > 0.0 {
+                remaining / length
+            } else {
+                0.0
+            };
+            return Some(Vec2::new(pair[0].x + delta.x * t, pair[0].y + delta.y * t));
+        }
+        remaining -= length;
+    }
+    points.last().copied()
+}
+
+/// Draws the committed draft wire, its first port marker and the preview to
+/// the hovered port.
+///
+/// The view stores no pointer position, so a preview exists only while the
+/// hover names a port. A pan draft draws nothing.
+fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
+    let Some(Draft::Wire { from, points }) = &view.draft else {
+        return;
+    };
+    let Some(anchor) = schematic_port_anchor(world, resources, *from) else {
+        return;
+    };
+    let mut vertices = Vec::new();
+    let mut last = anchor;
+    for point in points {
+        push_segment(&mut vertices, last, *point, OVERLAY_WIDTH, INK);
+        last = *point;
+    }
+    push_rect(
+        &mut vertices,
+        square(anchor, PORT_HALF_SIZE * 1.5),
+        SELECTION_INK,
+    );
+    if let Some(Hit::ElementPort(port)) = view.hover {
+        if let Some(target) = schematic_port_anchor(world, resources, port) {
+            push_segment(&mut vertices, last, target, OVERLAY_WIDTH, PREVIEW_INK);
+        }
+    }
+    draw_triangles(host, &vertices);
+}
+
+/// Draws the selection and hover overlay.
+fn draw_overlay(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
+    let mut vertices = Vec::new();
+    for selection in &view.selection {
+        match selection {
+            Selection::Element(id) => elements_overlay(&mut vertices, world, resources, *id),
+            Selection::Line(id) => {
+                if let Some(line) = world.data.lines.get(id.index()) {
+                    push_polyline(&mut vertices, &line.schematic, OVERLAY_WIDTH, SELECTION_INK);
+                }
+            }
+        }
+    }
+    if let Some(Hit::Line(id)) = view.hover {
+        if !view.selection.contains(&Selection::Line(id)) {
+            if let Some(line) = world.data.lines.get(id.index()) {
+                push_polyline(&mut vertices, &line.schematic, OVERLAY_WIDTH, HOVER_INK);
+            }
+        }
+    }
+    if let Some(Hit::ElementPort(port)) = view.hover {
+        if let Some(anchor) = schematic_port_anchor(world, resources, port) {
+            push_rect(
+                &mut vertices,
+                square(anchor, PORT_HALF_SIZE * 1.5),
+                HOVER_INK,
+            );
+        }
+    }
+    draw_triangles(host, &vertices);
+}
+
+/// Appends the selection outline of one element: its symbol bounds, or the
+/// placeholder rectangle when the symbol is missing.
+fn elements_overlay(
+    vertices: &mut Vec<Vertex>,
+    world: &World,
+    resources: &Resources,
+    id: Id<Element>,
+) {
+    let Some(element) = world.data.elements.get(id.index()) else {
+        return;
+    };
+    match element_symbol(world, resources, id) {
+        Some(variant) => push_placement_rect(
+            vertices,
+            element.schematic,
+            variant.bounds,
+            OVERLAY_WIDTH,
+            SELECTION_INK,
+        ),
+        None => push_rect_outline(
+            vertices,
+            placeholder_rect(element.schematic.pos),
+            OVERLAY_WIDTH,
+            SELECTION_INK,
+        ),
+    }
+}
+
+/// Draws element and line labels below or above their geometry.
+///
+/// Below [`LABEL_ZOOM`] only selected or hovered objects are labelled, so a
+/// zoomed-out diagram stays readable.
+fn draw_labels(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
+    let show_all = view.camera(ViewKind::Schematic).zoom >= LABEL_ZOOM;
+    for (index, element) in world.data.elements.iter() {
+        let id = Id::new(index);
+        if !show_all && !element_focused(view, id) {
+            continue;
+        }
+        let Some(variant) = element_symbol(world, resources, id) else {
+            continue;
+        };
+        let local = Vec2::new(variant.bounds.center().x, variant.bounds.min.y - LABEL_GAP);
+        let anchor = transform_schematic(element.schematic, local);
+        draw_label(
+            host,
+            anchor,
+            element_name(world, resources, element),
+            ELEMENT_LABEL_SIZE,
+            TextAlign::Center,
+            INK,
+        );
+    }
+    for (index, line) in world.data.lines.iter() {
+        let id = Id::new(index);
+        if !show_all && !line_focused(view, id) {
+            continue;
+        }
+        let Some(midpoint) = polyline_midpoint(&line.schematic) else {
+            continue;
+        };
+        let anchor = Vec2::new(midpoint.x, midpoint.y + LABEL_GAP);
+        draw_label(
+            host,
+            anchor,
+            line_name(world, resources, line),
+            LINE_LABEL_SIZE,
+            TextAlign::Center,
+            INK,
+        );
+    }
+}
+
+/// Appends one segment to a `Primitive::Lines` batch.
+fn push_line(vertices: &mut Vec<Vertex>, from: Vec2<f32>, to: Vec2<f32>, color: Rgba) {
+    if from == to {
+        return;
+    }
+    vertices.push(vertex(from, color));
+    vertices.push(vertex(to, color));
+}
+
+/// Appends one stroked polyline of `width` in the current space.
+fn push_polyline(vertices: &mut Vec<Vertex>, points: &[Vec2<f32>], width: f32, color: Rgba) {
+    for pair in points.windows(2) {
+        push_segment(vertices, pair[0], pair[1], width, color);
+    }
+}
+
+/// Appends the fan triangles that fill a convex polygon.
+fn push_polygon_fill(vertices: &mut Vec<Vertex>, points: &[Vec2<f32>], color: Rgba) {
+    if points.len() < 3 {
+        return;
+    }
+    for index in 1..points.len() - 1 {
+        vertices.extend_from_slice(&[
+            vertex(points[0], color),
+            vertex(points[index], color),
+            vertex(points[index + 1], color),
+        ]);
+    }
+}
+
+/// One vertex of a planar batch in the current space.
+fn vertex(pos: Vec2<f32>, color: Rgba) -> Vertex {
+    Vertex {
+        pos: Vec4::point(pos.x, pos.y, 0.0),
+        color,
+    }
+}
+
+/// Axis-aligned square of the given half side around `center`.
+fn square(center: Vec2<f32>, half: f32) -> Rect {
+    Rect::from_corners(
+        Vec2::new(center.x - half, center.y - half),
+        Vec2::new(center.x + half, center.y + half),
+    )
+}
+
+/// Placeholder rectangle of an element without a symbol.
+fn placeholder_rect(center: Vec2<f32>) -> Rect {
+    square(center, PLACEHOLDER_HALF_SIZE)
+}
+
+/// Appends the outline of a symbol-local rectangle transformed by a placement.
+fn push_placement_rect(
+    vertices: &mut Vec<Vertex>,
+    placement: SchematicPlacement,
+    rect: Rect,
+    width: f32,
+    color: Rgba,
+) {
+    let corners = [
+        Vec2::new(rect.min.x, rect.min.y),
+        Vec2::new(rect.max.x, rect.min.y),
+        Vec2::new(rect.max.x, rect.max.y),
+        Vec2::new(rect.min.x, rect.max.y),
+    ]
+    .map(|point| transform_schematic(placement, point));
+    for index in 0..4 {
+        push_segment(
+            vertices,
+            corners[index],
+            corners[(index + 1) % 4],
+            width,
+            color,
+        );
+    }
+}
+
+/// Whether any line endpoint references `port`.
+fn port_is_connected(world: &World, port: ElementPortRef) -> bool {
+    world
+        .data
+        .lines
+        .iter()
+        .any(|(_, line)| line.from_port == port || line.to_port == port)
+}
+
+/// Submits one text run in the current space, skipping empty text.
+fn draw_label(
+    host: &mut dyn RenderApi,
+    pos: Vec2<f32>,
+    text: &str,
+    size: f32,
+    align: TextAlign,
+    color: Rgba,
+) {
+    if text.is_empty() {
+        return;
+    }
+    host.draw_text(&TextRun {
+        pos: Vec4::point(pos.x, pos.y, 0.0),
+        text,
+        size,
+        color,
+        align,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::render;
+    use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
+    use crate::resources::Resources;
+    use crate::view::{element_symbol, ViewDocument, ViewKind, ViewState};
+    use ccineud_common::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
+    use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
+    use ccineud_common::proto::DocumentIds;
+    use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+    use ccineud_common::registry::line::{Characteristics, LineDef};
+    use ccineud_common::registry::symbol::{
+        DrawInst, OneLineSymbolDef, StrokeStyle, SymbolPort, SymbolShape, SymbolVariant,
+        TextAlign as SymbolTextAlign, TextLabel, TextPart,
+    };
+    use ccineud_common::registry::tag::TagSet;
+    use ccineud_common::registry::tile::TileRegistry;
+    use ccineud_common::registry::{
+        BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryId, ResourcePack,
+        SCHEMA_VERSION,
+    };
+    use ccineud_common::world::{ElementPortRef, World};
+    use ccineud_util::math::{Rect, Rgba, Vec2};
+    use ccineud_util::str::Str;
+
+    /// Host seam that records every submitted batch and text.
+    #[derive(Default)]
+    struct RecordingApi {
+        /// Triangle batches in submission order.
+        triangles: Vec<Vec<Vertex>>,
+        /// Line batches in submission order.
+        lines: Vec<Vec<Vertex>>,
+        /// Text runs in submission order.
+        texts: Vec<String>,
+        /// Transform calls.
+        transforms: usize,
+        /// Depth-test calls in submission order.
+        depth: Vec<bool>,
+    }
+
+    impl RenderApi for RecordingApi {
+        fn clear(&mut self, _color: Rgba) {}
+
+        fn set_transform(&mut self, _transform: &Mat4) {
+            self.transforms += 1;
+        }
+
+        fn set_depth_test(&mut self, enabled: bool) {
+            self.depth.push(enabled);
+        }
+
+        fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
+            match primitive {
+                Primitive::Triangles => self.triangles.push(vertices.to_vec()),
+                Primitive::Lines => self.lines.push(vertices.to_vec()),
+            }
+        }
+
+        fn draw_text(&mut self, text: &TextRun<'_>) {
+            self.texts.push(text.text.to_string());
+        }
+    }
+
+    fn pane() -> Rect {
+        Rect::from_corners(Vec2::ZERO, Vec2::new(400.0, 300.0))
+    }
+
+    fn document<'a>(world: &'a World, ids: &'a DocumentIds) -> ViewDocument<'a> {
+        ViewDocument {
+            world,
+            ids,
+            frame: None,
+            diagnostics: &[],
+        }
+    }
+
+    fn view() -> ViewState {
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view
+    }
+
+    fn empty_resources() -> Resources {
+        Resources::new(ResourcePack {
+            l10n: Registry::default(),
+            element_meta: Registry::default(),
+            symbol: Registry::default(),
+            model: Registry::default(),
+        })
+    }
+
+    fn resources_with_symbol(key: &str, symbol: OneLineSymbolDef) -> Resources {
+        let mut symbols = RegistryBuilder::new();
+        symbols.add(key, symbol);
+        Resources::new(ResourcePack {
+            l10n: Registry::default(),
+            element_meta: Registry::default(),
+            symbol: symbols.finish().expect("the test key is unique"),
+            model: Registry::default(),
+        })
+    }
+
+    fn element_def(ports: usize) -> ElementDef {
+        let ports = (0..ports)
+            .map(|index| PortDef {
+                nets: HashSet::from([InternalNet::new(index as u16)]),
+            })
+            .collect();
+        ElementDef {
+            tags: TagSet::default(),
+            ports,
+            waypoint_count: 0,
+            primitives: Vec::new(),
+            params: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+
+    fn power_pack(element: ElementDef, line: Option<LineDef>) -> BehaviorPack {
+        let mut elements = RegistryBuilder::new();
+        elements.add("element.test", element);
+        let mut lines = RegistryBuilder::new();
+        if let Some(line) = line {
+            lines.add("line.test", line);
+        }
+        BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def: elements.finish().expect("the test key is unique"),
+            line_def: lines.finish().expect("the test key is unique"),
+        }
+    }
+
+    fn constant(value: f64) -> Function {
+        Function::new(
+            FunctionType {
+                formal_args: Vec::new(),
+                outputs: vec![Type::F64],
+            },
+            vec![Inst::PushF64(value)],
+        )
+    }
+
+    fn line_def() -> LineDef {
+        LineDef {
+            name: ccineud_common::registry::RegistryKey::from_lit("l10n.line.test"),
+            desc: ccineud_common::registry::RegistryKey::from_lit("l10n.line.test.desc"),
+            tags: TagSet::default(),
+            params: Vec::new(),
+            outputs: Vec::new(),
+            characteristics: Characteristics {
+                resistance: constant(0.0),
+                l: constant(0.0),
+                shunt_capacitance: constant(0.0),
+                grounding_resistance: constant(0.0),
+            },
+        }
+    }
+
+    fn symbol_port(x: f32, direction: Vec2<f32>) -> SymbolPort {
+        SymbolPort {
+            pos: Vec2::new(x, 0.0),
+            direction,
+            phase_group: 0,
+            phase_group_port_priority: 0,
+        }
+    }
+
+    fn variant(shapes: Vec<SymbolShape>, ports: Vec<SymbolPort>) -> SymbolVariant {
+        SymbolVariant {
+            predicate: None,
+            shapes,
+            ports,
+            bounds: Rect::from_corners(Vec2::new(-2.0, -2.0), Vec2::new(2.0, 2.0)),
+        }
+    }
+
+    fn simple_symbol() -> OneLineSymbolDef {
+        OneLineSymbolDef {
+            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            variants: vec![variant(
+                Vec::new(),
+                vec![
+                    symbol_port(-1.0, Vec2::new(-1.0, 0.0)),
+                    symbol_port(1.0, Vec2::new(1.0, 0.0)),
+                ],
+            )],
+        }
+    }
+
+    fn close(left: f32, right: f32) -> bool {
+        (left - right).abs() < 1e-5
+    }
+
+    fn has_segment(api: &RecordingApi, from: Vec2<f32>, to: Vec2<f32>) -> bool {
+        api.lines
+            .iter()
+            .flat_map(|batch| batch.chunks_exact(2))
+            .any(|pair| {
+                let start = Vec2::new(pair[0].pos.x, pair[0].pos.y);
+                let end = Vec2::new(pair[1].pos.x, pair[1].pos.y);
+                (close(start.x, from.x)
+                    && close(start.y, from.y)
+                    && close(end.x, to.x)
+                    && close(end.y, to.y))
+                    || (close(start.x, to.x)
+                        && close(start.y, to.y)
+                        && close(end.x, from.x)
+                        && close(end.y, from.y))
+            })
+    }
+
+    #[test]
+    fn an_empty_document_draws_nothing_and_does_not_panic() {
+        let world = World::new(power_pack(element_def(0), None));
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let mut api = RecordingApi::default();
+        render(
+            &mut api,
+            pane(),
+            &view(),
+            document(&world, &ids),
+            &resources,
+        );
+        assert!(api.triangles.is_empty());
+        assert!(api.lines.is_empty());
+        assert!(api.texts.is_empty());
+        assert_eq!(api.depth, vec![false]);
+        assert_eq!(api.transforms, 1);
+    }
+
+    #[test]
+    fn a_synthetic_symbol_replays_its_path_circle_and_text() {
+        let mut world = World::new(power_pack(element_def(2), None));
+        world
+            .add_element(
+                RegistryId::new(0),
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement {
+                    pos: Vec2::ZERO,
+                    yaw: 0.0,
+                },
+            )
+            .expect("the element definition exists");
+        let symbol = OneLineSymbolDef {
+            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            variants: vec![variant(
+                vec![SymbolShape {
+                    draw_insts: vec![
+                        DrawInst::BeginPath {
+                            stroke: Some(StrokeStyle {
+                                color: Rgba::rgb(10, 20, 30),
+                                width: 0.05,
+                            }),
+                            fill: Some(Rgba::rgb(40, 50, 60)),
+                        },
+                        DrawInst::MoveTo(Vec2::new(-0.5, 0.0)),
+                        DrawInst::LineTo(Vec2::new(0.5, 0.0)),
+                        DrawInst::LineTo(Vec2::new(0.0, 0.5)),
+                        DrawInst::EndPath,
+                        DrawInst::Circle {
+                            centre: Vec2::ZERO,
+                            radius: 0.25,
+                            stroke: Some(StrokeStyle {
+                                color: Rgba::rgb(70, 80, 90),
+                                width: 0.04,
+                            }),
+                            fill: Some(Rgba::rgb(100, 110, 120)),
+                        },
+                        DrawInst::Text {
+                            pos: Vec2::ZERO,
+                            size: 0.2,
+                            align: SymbolTextAlign::Center,
+                            label: TextLabel {
+                                parts: vec![TextPart::Literal(Str::Static("T"))],
+                            },
+                            color: Rgba::rgb(1, 2, 3),
+                        },
+                    ],
+                }],
+                vec![
+                    symbol_port(-1.0, Vec2::new(-1.0, 0.0)),
+                    symbol_port(1.0, Vec2::new(1.0, 0.0)),
+                ],
+            )],
+        };
+        let resources = resources_with_symbol("element.test", symbol);
+        let ids = DocumentIds::new();
+        let mut api = RecordingApi::default();
+        render(
+            &mut api,
+            pane(),
+            &view(),
+            document(&world, &ids),
+            &resources,
+        );
+        assert!(
+            api.triangles.iter().any(|batch| batch.len() == 3),
+            "the filled path is one triangle"
+        );
+        assert!(
+            api.triangles.iter().any(|batch| batch.len() == 12),
+            "the two path edges are two quads"
+        );
+        assert!(
+            api.triangles.iter().any(|batch| batch.len() == 216),
+            "the circle is a 24-triangle fan plus 24 stroke quads"
+        );
+        assert_eq!(api.texts, vec![String::from("T")]);
+    }
+
+    #[test]
+    fn a_symbol_predicate_selects_the_first_true_variant_then_the_fallback() {
+        let mut world = World::new(power_pack(element_def(0), None));
+        let element = world
+            .add_element(
+                RegistryId::new(0),
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement {
+                    pos: Vec2::ZERO,
+                    yaw: 0.0,
+                },
+            )
+            .expect("the element definition exists");
+
+        let mut selected = variant(Vec::new(), Vec::new());
+        selected.predicate = Some(Function::new(
+            FunctionType {
+                formal_args: Vec::new(),
+                outputs: vec![Type::Bool],
+            },
+            vec![Inst::PushBool(true)],
+        ));
+        let symbol = OneLineSymbolDef {
+            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            variants: vec![selected, variant(Vec::new(), Vec::new())],
+        };
+        let resources = resources_with_symbol("element.test", symbol);
+        let chosen =
+            element_symbol(&world, &resources, element).expect("the fallback variant exists");
+        let first = &resources
+            .symbol("element.test")
+            .expect("the symbol exists")
+            .variants[0];
+        assert!(std::ptr::eq(chosen, first));
+
+        let mut failing = variant(Vec::new(), Vec::new());
+        failing.predicate = Some(Function::new(
+            FunctionType {
+                formal_args: vec![FormalArg {
+                    typ: Type::F64,
+                    source: ParamSource::Param(0),
+                }],
+                outputs: vec![Type::Bool],
+            },
+            vec![Inst::Param(0)],
+        ));
+        let symbol = OneLineSymbolDef {
+            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            variants: vec![failing, variant(Vec::new(), Vec::new())],
+        };
+        let resources = resources_with_symbol("element.test", symbol);
+        let chosen =
+            element_symbol(&world, &resources, element).expect("the fallback variant exists");
+        let last = &resources
+            .symbol("element.test")
+            .expect("the symbol exists")
+            .variants[1];
+        assert!(std::ptr::eq(chosen, last));
+    }
+
+    #[test]
+    fn a_line_connects_the_port_anchor_to_the_stored_route() {
+        let mut world = World::new(power_pack(element_def(2), Some(line_def())));
+        let left = world
+            .add_element(
+                RegistryId::new(0),
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement {
+                    pos: Vec2::new(-5.0, 0.0),
+                    yaw: 0.0,
+                },
+            )
+            .expect("the element definition exists");
+        let right = world
+            .add_element(
+                RegistryId::new(0),
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement {
+                    pos: Vec2::new(5.0, 0.0),
+                    yaw: 0.0,
+                },
+            )
+            .expect("the element definition exists");
+        world
+            .add_line(
+                RegistryId::new(0),
+                ElementPortRef {
+                    element: left,
+                    port: ElementPort::new(0),
+                },
+                ElementPortRef {
+                    element: right,
+                    port: ElementPort::new(1),
+                },
+                Vec::new(),
+                Vec::new(),
+                vec![Vec2::new(-3.0, 0.0), Vec2::new(3.0, 0.0)],
+            )
+            .expect("the endpoints and the route are valid");
+
+        let resources = resources_with_symbol("element.test", simple_symbol());
+        let ids = DocumentIds::new();
+        let mut api = RecordingApi::default();
+        render(
+            &mut api,
+            pane(),
+            &view(),
+            document(&world, &ids),
+            &resources,
+        );
+        assert!(
+            has_segment(&api, Vec2::new(-6.0, 0.0), Vec2::new(-3.0, 0.0)),
+            "the left connector reaches the first route point"
+        );
+        assert!(
+            has_segment(&api, Vec2::new(3.0, 0.0), Vec2::new(6.0, 0.0)),
+            "the right connector reaches the last route point"
+        );
+        assert!(
+            has_segment(&api, Vec2::new(-3.0, 0.0), Vec2::new(3.0, 0.0)),
+            "the stored route itself is drawn"
+        );
+    }
 }
