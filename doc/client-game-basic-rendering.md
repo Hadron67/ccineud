@@ -528,7 +528,7 @@ WorldUpdateRequest::NewLine {
 ### 阶段 F：收尾
 
 - 所有本轮可达路径没有 `todo!()`；`save` 与 `save_as` 按钮保持禁用。
-- 运行 `cargo test --workspace`、`cargo check --workspace --all-targets`、`cargo check -p ccineud-wasm --target wasm32-unknown-unknown`、wasm release 构建、`node web/build.mjs && node web/smoke.mjs`。
+- 运行 `cargo test --workspace`、`cargo check --workspace --all-targets`、`cargo check -p ccineud-wasm --target wasm32-unknown-unknown`、wasm release 构建（`cargo xtask build`）、`node web/smoke.mjs`。
 - `rustfmt`/`clippy` 通过；只保留既有框架期 warning。
 - 手动浏览器验证：新建、视图切换、拖动、缩放、放置、接线。
 

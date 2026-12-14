@@ -1,21 +1,53 @@
-# 客户端游戏基础渲染实施进度
+# 实施进度
 
-## 状态
+## 本轮：xtask 与浏览器验收
+
+### 状态
+
+`cargo xtask build` 把 `ccineud-front`/`ccineud-server` 以 release 编到 `wasm32-unknown-unknown` 并拷进 `web/pkg/`；`cargo xtask serve` 构建后在 `127.0.0.1:8099` 提供 `web/`。`web/build.mjs` 与 `web/serve.mjs` 已删除，`.cargo/config.toml` 增加 `xtask` alias，`doc/implementations.md` 同步。
+
+在本地服务器上用 edge MCP（headless Edge + CDP）做了浏览器验收：欢迎页在真实 WebGL2（ANGLE Metal、Apple M2）下正常渲染，窗口缩放、指针与滚轮输入、worker 启动都正常，全新标签页控制台无错误。文档级功能（新建、视图切换、放置、接线）在浏览器中仍不可达：`ccineud-server` 只是 boot 占位、前端没有会话/协议入口，`ContentCatalog` 永不送达，欢迎页的「新建文档」因此按设计保持禁用。
+
+### 已验证
+
+- `cargo xtask build`：两个 wasm 落到 `web/pkg/`（front 600413 字节）。
+- `cargo xtask serve`：`/` 与 `/pkg/*.wasm` 返回 200 与正确 MIME；缺失 404、`POST` 405、`..` 与 `%2e%2e` 403。
+- edge MCP 工具链路：`browser_status`、`open_tab`、`list_tabs`、`evaluate`、`screenshot`、`cdp_command` 可用；页面 `dataset.status == "ready"`、`frameCount` 持续增长、`__ccineudWorkerReady == true`、错误浮层隐藏。
+- WebGL2：`ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)`；drawing buffer 与窗口同步。
+- 窗口 1440×900 → 992×616：canvas 尺寸同步，欢迎卡片重新居中。
+- 指针移动/按下/松开/滚轮：帧循环不中断、无错误浮层（按钮禁用时不接受命中，按下不变色符合现状）。
+- 新标签页从 `about:blank` 加载：`Runtime`/`Log` 无 console/log 条目（此前两条 404 是旧标签页的 favicon；Canvas2D 的 `willReadFrequently` 提示已修）。
+- `cargo test --workspace`、`cargo check --workspace --all-targets`、`cargo check -p ccineud-wasm --target wasm32-unknown-unknown`、`node web/smoke.mjs`：通过；`cargo fmt --all --check` 通过；`cargo clippy -p xtask --all-targets` 无告警。
+
+### 与文档/旧实现的偏移
+
+1. `doc/implementations.md` 原先计划的 `build.js`（构建并运行本地服务器）由 `cargo xtask` 取代；`web/build.mjs`、`web/serve.mjs` 删除，构建与服务只保留一条路径。
+2. `web/index.html` 加 `data:` favicon，`web/webgl.js` 的字体 2D 上下文加 `willReadFrequently: true`，消除浏览器控制台噪声。
+3. 浏览器验收只覆盖 headless Edge、DPR=1、Metal 后端；有头窗口、高 DPI、Firefox/Safari 与其他 GPU 后端未测。
+
+### 未做/未验证
+
+- 浏览器中的新建、视图切换、相机拖动/缩放、放置、接线：需要让 `ccineud-server` 运行 `ccineud-main` 并通过 postMessage 与前端交换协议字节；当前 worker 只导出 boot 占位，前端也没有消息入口，无法进入游戏页。
+- 地图/单线图渲染、放置与接线请求目前只在 Rust 集成测试与 Node smoke 中覆盖，未在真实浏览器中看到画面。
+
+## 客户端基础渲染（上一轮）
+
+### 状态
 
 按 `doc/client-game-basic-rendering.md` 实现完毕：文档镜像、固定正交 3D 地图、单线图、相机、命中、新建文档表单、元件/导线列表、放置、接线，以及 wasm/网页的滚轮输入与内置资源包。所有本轮可达路径不再有 `todo!()`（仅 `ccineud-ui` 中未接线的 `TextInput`/`Select` 等控件保留占位，open/save-as 表单本轮不打开，因此不可达）。
 
-## 已验证
+### 已验证
 
 - `cargo test --workspace`：通过。
 - `cargo check --workspace --all-targets`：通过（仅既有框架期 warning）。
 - `cargo check -p ccineud-wasm --target wasm32-unknown-unknown`：通过。
-- `node web/build.mjs && node web/smoke.mjs`：通过（`smoke ok`）。
+- `cargo xtask build && node web/smoke.mjs`：通过（`smoke ok`）。
 - `cargo fmt --all`：已格式化。
 - `cargo clippy -p ccineud-client --all-targets`：客户端仅剩框架期的 `Mat4::mul` 命名、`InputState` 缺 `Default`、`GamePage` 枚举尺寸三条 warning。
 
 新增测试：相机/投影/平移/缩放/fit/深度/视口裁剪/透视矩阵兼容、视图输入状态机、`apply_world_update` 全变体镜像、内置资源绑定、`Dialog`、新建/预设/命令结果流程、放置/接线请求转换、视图点击路由、`Client::main_loop` 端到端（编码后的 `Welcome`/`ContentCatalog`/`NewDocument`/`DocumentUpdate`/`CloseDocument`）。
 
-## 与文档的偏移
+### 与文档的偏移
 
 1. `ViewCamera::fit(viewport, bounds)` 没有 `basis` 参数，因此按轴对齐地面基投影四个角来计算屏幕范围。地图基是地面平面的旋转，结果偏保守（内容必定落在视口内，但略小），单线图基即轴对齐。
 2. 首次 fit 用两个每文档布尔量（地图/单线图各一次），而不是文档说的一个布尔量；这样切换视图时各自首次显示都会 fit，切换标签不重置相机。
@@ -33,8 +65,8 @@
 14. 单线图的首次 fit 只使用元件示意坐标与导线路径的包围盒，没有把符号 `bounds` 并入；文档在“符号选择”一节提到 bounds 可作为 fit 输入，与前面“fit 到示意坐标与导线路径”的表述略有出入。
 15. 多条导线共用端口时，地图/单线图按线各画一次端点标记；标记完全重叠，视觉上等价于只画一个节点，但未做显式去重。
 
-## 未做/未验证
+### 未做/未验证
 
-- 文档中的浏览器手动验收（新建、拖动、缩放、放置、接线）未在本环境执行；自动化测试、wasm 构建和 Node smoke 已覆盖对应代码路径。
+- 文档中的浏览器手动验收：本轮完成了欢迎页部分；新建、拖动、缩放、放置、接线的浏览器验收仍被 worker 占位阻塞（见上一节）。
 - 未接入键盘通道，`Esc` 退出放置模式按文档留待后续；右键与建造栏「选择」已实现退出。
 - 地图自由 waypoint、元件移动/旋转/删除、撤销/重做、保存/打开、检查器参数、帧值着色、告警配色等按文档范围排除。

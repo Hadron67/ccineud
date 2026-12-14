@@ -8,6 +8,7 @@ members = [
     "modules/ui-macros",
     "modules/client",
     "modules/wasm",
+    "modules/xtask",
 ]
 resolver = "2"
 

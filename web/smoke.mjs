@@ -3,7 +3,7 @@
 // The WebGL imports are mocked: the test records every GL call, feeds fake font
 // metrics and pixels, and checks that the first frame actually draws shapes and
 // text in clip space. It also boots the worker binary and proves the two
-// instances have separate memories. Run `node web/build.mjs` first.
+// instances have separate memories. Run `cargo xtask build` first.
 
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";

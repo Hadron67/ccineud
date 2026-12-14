@@ -1,3 +1,6 @@
 [build]
 # Render `$...$` / `$$...$$` in rustdoc with KaTeX.
 rustdocflags = ["--html-in-header", "doc/katex-header.html"]
+
+[alias]
+xtask = "run --package xtask --"

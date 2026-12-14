@@ -86,7 +86,7 @@ export function createWebGLImports(gl, options) {
 
   function measureContext() {
     const target = getCanvas(1, 1, false);
-    return target ? target.getContext("2d") : null;
+    return target ? target.getContext("2d", { willReadFrequently: true }) : null;
   }
 
   /** @param {number} size font size in logical pixels */
@@ -295,7 +295,9 @@ export function createWebGLImports(gl, options) {
       const pixelWidth = Math.max(1, Math.ceil(metrics.width));
       const pixelHeight = Math.max(1, Math.ceil(ascent + descent));
       const target = getCanvas(pixelWidth, pixelHeight, true);
-      const context = target ? target.getContext("2d") : null;
+      const context = target
+        ? target.getContext("2d", { willReadFrequently: true })
+        : null;
       if (!context) {
         return 0;
       }
