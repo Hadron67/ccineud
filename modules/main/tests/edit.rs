@@ -16,7 +16,6 @@ use ccineud_common::proto::{ObjId, ObjRef};
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line};
 use ccineud_main::document::storage::{MAGIC, VERSION};
 use ccineud_util::io::Decode;
-use ccineud_util::math::Vec2;
 use ccineud_util::packet::Splitter;
 use ccineud_util::str::Str;
 
@@ -92,7 +91,6 @@ fn create_line(
             waypoints: Vec::new(),
             params: Vec::new(),
             name: None,
-            schematic: None,
             group: None,
         }],
     );
@@ -738,10 +736,11 @@ fn connecting_two_ports_creates_a_shared_net() {
 
 /// EDT-8: a line is created complete between two element ports.
 ///
-/// `NewLine` names both endpoints, the optional waypoints, the parameters and
-/// the schematic route; it is answered with `Applied` and one `CreatedObject`
-/// for the line, and echoed as a single `NewLine` update carrying the same
-/// fields. There is no floating-line state and no partial line update.
+/// `NewLine` names both endpoints, the optional waypoints, the parameters, the
+/// display name and the group; it is answered with `Applied` and one
+/// `CreatedObject` for the line, and echoed as a single `NewLine` update
+/// carrying the same fields. There is no floating-line state and no partial
+/// line update.
 #[test]
 fn a_line_is_created_complete_between_two_elements() {
     let mut h = Harness::new();
@@ -764,7 +763,6 @@ fn a_line_is_created_complete_between_two_elements() {
             waypoints: Vec::new(),
             params: Vec::new(),
             name: None,
-            schematic: None,
             group: None,
         }],
     );
@@ -794,7 +792,6 @@ fn a_line_is_created_complete_between_two_elements() {
             waypoints,
             params,
             name,
-            schematic,
             group,
             line: echoed_line,
         } => {
@@ -808,10 +805,6 @@ fn a_line_is_created_complete_between_two_elements() {
             assert!(name.as_str().is_empty(), "an unnamed line carries no name");
             assert_eq!(*group, None, "the line belongs to no group");
             assert_eq!(*echoed_line, line);
-            assert!(
-                schematic.len() >= 2,
-                "the derived route has at least two points"
-            );
         }
         other => panic!("expected a `NewLine` echo, got {other:?}"),
     }
@@ -1080,38 +1073,6 @@ fn line_groups_group_and_ungroup_lines() {
     assert!(
         matches!(updates[0], WorldUpdate::LineGroupRemoved { group: removed } if *removed == group)
     );
-
-    let bends = vec![Vec2::new(0.0, 0.0), Vec2::new(8.0, 0.0)];
-    let request = h.edit(
-        client,
-        doc,
-        vec![WorldUpdateRequest::SetLineSchematic {
-            line,
-            bends: Some(bends.clone()),
-        }],
-    );
-    h.clock_tick();
-    let inbox = h.take(client);
-    assert!(
-        inbox.applied(request).is_some(),
-        "removing the group leaves its lines in place"
-    );
-    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
-    assert_eq!(
-        updates.len(),
-        1,
-        "the edit of the surviving line is echoed once"
-    );
-    match updates[0] {
-        WorldUpdate::LineSchematic {
-            line: target,
-            bends: echoed,
-        } => {
-            assert_eq!(*target, line);
-            assert_eq!(*echoed, bends);
-        }
-        other => panic!("expected a `LineSchematic` echo, got {other:?}"),
-    }
 }
 
 /// EDT-12: closing a document is broadcast and retires its identity.
@@ -1334,6 +1295,20 @@ fn a_corrupt_or_missing_file_fails_the_open() {
         .expect("a file with an unsupported version fails the open");
     assert_eq!(failure.path, "version.ccineud");
     assert_eq!(failure.code, 2, "a version mismatch is code 2");
+
+    let mut old_bytes = Vec::new();
+    old_bytes.extend_from_slice(&MAGIC);
+    old_bytes.extend_from_slice(&(VERSION - 1).to_le_bytes());
+    h.host_mut().insert_file("old.ccineud", &old_bytes);
+    let old_version = h.open(client, "old.ccineud");
+    h.clock_tick();
+    h.complete_files();
+    let inbox = h.take(client);
+    let failure = inbox
+        .open_failed(old_version)
+        .expect("a save written by an older version fails the open");
+    assert_eq!(failure.path, "old.ccineud");
+    assert_eq!(failure.code, 2, "an older save version is code 2");
 
     let messages = sent_messages(&h, client);
     assert!(

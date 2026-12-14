@@ -18,6 +18,7 @@ pub mod gfx;
 pub mod host;
 pub mod input;
 pub mod resources;
+pub(crate) mod schematic;
 pub mod session;
 pub mod shell;
 pub mod view;

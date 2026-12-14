@@ -520,29 +520,19 @@ impl ServerDocumentPart {
                 waypoints,
                 params,
                 name,
-                schematic,
                 group,
             } => {
-                let from = ElementPortRef {
-                    element: resolve_element(ids, fresh, *from_element)?,
-                    port: element_port(*from_port)?,
-                };
-                let to = ElementPortRef {
-                    element: resolve_element(ids, fresh, *to_element)?,
-                    port: element_port(*to_port)?,
-                };
-                let mut world_waypoints = Vec::with_capacity(waypoints.len());
+                resolve_element(ids, fresh, *from_element)?;
+                element_port(*from_port)?;
+                resolve_element(ids, fresh, *to_element)?;
+                element_port(*to_port)?;
                 for waypoint in waypoints {
-                    world_waypoints.push(resolve_waypoint(ids, fresh, *waypoint)?);
+                    resolve_waypoint(ids, fresh, *waypoint)?;
                 }
                 let group_obj = *group;
                 if let Some(group) = group_obj {
                     resolve_group(ids, fresh, group)?;
                 }
-                let route = match schematic {
-                    Some(bends) => bends.clone(),
-                    None => world.derive_line_schematic(from, to, &world_waypoints)?,
-                };
                 let line = ids.lines.allocate_id();
                 fresh.lines.push(line);
                 let mut updates = Vec::with_capacity(params.len() + 4);
@@ -555,7 +545,6 @@ impl ServerDocumentPart {
                     waypoints: waypoints.clone(),
                     params: params.clone(),
                     name: name.clone().unwrap_or(Str::Static("")),
-                    schematic: route,
                     group: group_obj,
                     line,
                 });
@@ -587,28 +576,6 @@ impl ServerDocumentPart {
                         element: *element,
                         placement: *placement,
                     }],
-                    Vec::new(),
-                ))
-            }
-            WorldUpdateRequest::SetLineSchematic { line, bends } => {
-                let handle = resolve_line(ids, fresh, *line)?;
-                let bends = match bends {
-                    Some(bends) => bends.clone(),
-                    None => {
-                        let instance = world
-                            .data
-                            .lines
-                            .get(handle.index())
-                            .ok_or(WorkspaceError::World(WorldError::Vacant))?;
-                        world.derive_line_schematic(
-                            instance.from_port,
-                            instance.to_port,
-                            &instance.waypoints,
-                        )?
-                    }
-                };
-                Ok(planned(
-                    vec![WorldUpdate::LineSchematic { line: *line, bends }],
                     Vec::new(),
                 ))
             }
@@ -1113,11 +1080,6 @@ impl ServerDocumentPart {
                 doc.shared.world.set_element_schematic(handle, *placement)?;
                 Ok(())
             }
-            WorldUpdate::LineSchematic { line, bends } => {
-                let handle = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
-                doc.shared.world.set_line_schematic(handle, bends.clone())?;
-                Ok(())
-            }
             WorldUpdate::LineName { line, name } => {
                 let handle = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
                 doc.shared.world.set_line_name(handle, name.clone())?;
@@ -1172,7 +1134,6 @@ impl ServerDocumentPart {
                 waypoints,
                 params,
                 name,
-                schematic,
                 group,
                 line,
             } => {
@@ -1208,14 +1169,10 @@ impl ServerDocumentPart {
                         return Err(WorldError::Vacant.into());
                     }
                 }
-                let handle = doc.shared.world.add_line(
-                    *proto,
-                    from,
-                    to,
-                    world_waypoints,
-                    params.clone(),
-                    schematic.clone(),
-                )?;
+                let handle =
+                    doc.shared
+                        .world
+                        .add_line(*proto, from, to, world_waypoints, params.clone())?;
                 doc.extra.ids.lines.bind(handle, *line);
                 doc.shared.world.set_line_name(handle, name.clone())?;
                 doc.shared.world.set_line_group(handle, group)?;
@@ -1417,10 +1374,9 @@ impl ServerDocumentPart {
     /// The sequence starts from an empty object replica and reproduces the
     /// current shared world's objects: elements with their names/parameters and
     /// schematic placement, empty nets plus their terminal connections, complete
-    /// lines with endpoints, waypoints, parameters, display names, schematic
-    /// routes and manual groups, plus the line groups themselves. Terrain and
-    /// simulation run state are not replayed: `NewDocument` already carries
-    /// them. It is used after
+    /// lines with endpoints, waypoints, parameters, display names and manual
+    /// groups, plus the line groups themselves. Terrain and simulation run state
+    /// are not replayed: `NewDocument` already carries them. It is used after
     /// `NewDocument` for a new session and after an opened document is inserted.
     pub fn replay(doc: &Document<Self>) -> Vec<DocumentDelta> {
         let ids = &doc.extra.ids;
@@ -1524,7 +1480,6 @@ impl ServerDocumentPart {
                 waypoints,
                 params: line.params.clone(),
                 name: Str::Dynamic(line.display_name.clone()),
-                schematic: line.schematic.clone(),
                 group,
                 line: identity,
             }));
@@ -1539,10 +1494,6 @@ impl ServerDocumentPart {
                     value: value.clone(),
                 }));
             }
-            deltas.push(DocumentDelta::World(WorldUpdate::LineSchematic {
-                line: identity,
-                bends: line.schematic.clone(),
-            }));
             if let Some(group) = group {
                 deltas.push(DocumentDelta::World(WorldUpdate::LineGroupSet {
                     line: identity,
@@ -3253,7 +3204,7 @@ pub mod storage {
     pub const MAGIC: [u8; 16] = *b"__CCINEUD_SAVE__";
 
     /// Save-format version. Pre-alpha: the layout changes without migration.
-    pub const VERSION: u16 = 2;
+    pub const VERSION: u16 = 3;
 
     /// Encodes one document file.
     pub fn encode(document: &Document<ServerDocumentPart>) -> Result<Vec<u8>, StorageError> {
@@ -3469,7 +3420,6 @@ mod tests {
                 waypoints: Vec::new(),
                 params: Vec::new(),
                 name: None,
-                schematic: None,
                 group: None,
             }],
         );
@@ -3545,7 +3495,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: None,
-                    schematic: None,
                     group: None,
                 },
             ],
@@ -4125,7 +4074,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: None,
-                    schematic: None,
                     group: None,
                 }],
             },
@@ -4226,6 +4174,11 @@ mod tests {
         let (_, written_path, bytes) = server.host.writes[0].clone();
         assert_eq!(written_path.as_ref(), path);
         assert!(bytes.starts_with(&storage::MAGIC));
+        assert_eq!(
+            &bytes[storage::MAGIC.len()..storage::MAGIC.len() + 2],
+            &storage::VERSION.to_le_bytes(),
+            "the file carries the current save version"
+        );
 
         let events = server.host.complete();
         server.tick_with_fs(Vec::new(), events);

@@ -121,7 +121,7 @@ pub(crate) fn render(
     host.set_transform(&projection);
 
     draw_terrain(host, world);
-    let endpoints = line_endpoints(world);
+    let endpoints = connected_ports(world);
     draw_lines(host, world, resources);
     draw_elements(host, world, resources);
     draw_ports(host, world, resources, &endpoints);
@@ -246,15 +246,19 @@ fn draw_terrain(host: &mut dyn RenderApi, world: &World) {
     }
 }
 
-/// External ports referenced by the endpoints of every line.
-///
-/// A port with an entry in this list is drawn as a filled marker, because at
-/// least one line is attached to it.
-fn line_endpoints(world: &World) -> Vec<ElementPortRef> {
-    let mut endpoints = Vec::with_capacity(world.data.lines.len() as usize * 2);
+/// External ports connected by a line endpoint or attached to a net.
+fn connected_ports(world: &World) -> Vec<ElementPortRef> {
+    let mut endpoints = Vec::with_capacity(world.data.lines.len() as usize * 2 + 4);
     for (_, line) in world.data.lines.iter() {
         endpoints.push(line.from_port);
         endpoints.push(line.to_port);
+    }
+    for (_, net) in world.data.nets.iter() {
+        for terminal in &net.terminals {
+            if !endpoints.contains(terminal) {
+                endpoints.push(*terminal);
+            }
+        }
     }
     endpoints
 }
@@ -606,23 +610,17 @@ fn draw_ports(
 
 /// Draws the committed part of an in-progress wire.
 ///
-/// The first version of the map has no free waypoints, so `points` is normally
-/// empty. The route starts at the first port anchor, runs through the committed
-/// points and, while the pointer hovers another port, ends at that port anchor;
-/// the hover ground position is not stored by the view, hence the endpoint is
-/// only drawn for a port hover. A pan draft draws nothing.
+/// The wire stores only its first port; while the pointer hovers another port,
+/// the preview ends at that port anchor. A pan draft draws nothing.
 fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
-    let Some(Draft::Wire { from, points }) = &view.draft else {
+    let Some(Draft::Wire { from }) = &view.draft else {
         return;
     };
     let Some(start) = port_position(world, resources, *from) else {
         return;
     };
-    let mut route = Vec::with_capacity(points.len() + 2);
+    let mut route = Vec::with_capacity(2);
     route.push(start);
-    for point in points {
-        route.push(Vec3::new(point.x, point.y, LINE_LIFT));
-    }
     if let Some(Hit::ElementPort(port)) = view.hover {
         if let Some(anchor) = port_position(world, resources, port) {
             route.push(anchor);
@@ -1058,6 +1056,7 @@ mod tests {
             ids,
             frame: None,
             diagnostics: &[],
+            routes: crate::schematic::empty_test_routes(),
         }
     }
 

@@ -665,10 +665,6 @@ mod wire_tests {
                 element: ObjId::new(1),
                 placement: schematic(),
             },
-            WorldUpdate::LineSchematic {
-                line: ObjId::new(2),
-                bends: vec![Vec2::new(0.0, 0.0), Vec2::new(3.0, 4.0)],
-            },
             WorldUpdate::LineName {
                 line: ObjId::new(2),
                 name: text("l1"),
@@ -707,7 +703,6 @@ mod wire_tests {
                 }],
                 params: vec![Value::I32(-3), Value::Bool(true)],
                 name: text("l1"),
-                schematic: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)],
                 group: Some(ObjId::new(0)),
                 line: ObjId::<Line>::new(2),
             },
@@ -775,7 +770,7 @@ mod wire_tests {
             check_round_trip(update);
         }
         assert!(matches!(
-            WorldUpdate::from_bytes(&[26]),
+            WorldUpdate::from_bytes(&[25]),
             Err(CodecError::Malformed)
         ));
     }
@@ -802,16 +797,11 @@ mod wire_tests {
                 }],
                 params: vec![],
                 name: None,
-                schematic: Some(vec![Vec2::new(0.0, 0.0), Vec2::new(2.0, 2.0)]),
                 group: None,
             },
             WorldUpdateRequest::SetElementSchematic {
                 element: ObjId::new(0),
                 placement: schematic(),
-            },
-            WorldUpdateRequest::SetLineSchematic {
-                line: ObjId::new(2),
-                bends: None,
             },
             WorldUpdateRequest::RenameLine {
                 line: ObjId::new(2),
@@ -908,7 +898,7 @@ mod wire_tests {
             check_round_trip(request);
         }
         assert!(matches!(
-            WorldUpdateRequest::from_bytes(&[24]),
+            WorldUpdateRequest::from_bytes(&[23]),
             Err(CodecError::Malformed)
         ));
     }

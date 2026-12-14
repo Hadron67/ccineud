@@ -255,15 +255,6 @@ pub struct Line {
     pub waypoints: Vec<WaypointPortRef>,
     /// Parameter values in definition order.
     pub params: Vec<Value>,
-    /// Complete single-line route, at least two points.
-    ///
-    /// A route supplied by the client is stored as-is. When the server has to
-    /// derive one, it can use only the element schematic placements: terminal
-    /// anchors live in the client resource pack, so the derived route is the
-    /// line's own shape between elements and does not include the
-    /// element-to-line connector segments. The client derives those connectors
-    /// from the resource-pack anchors when rendering.
-    pub schematic: Vec<Vec2<f32>>,
     /// Manual line group, if any.
     pub group: Option<Id<LineGroup>>,
 }
@@ -306,8 +297,6 @@ pub enum WorldError {
     ParamOutOfRange,
     /// A parameter value does not match the declared type.
     ParamTypeMismatch,
-    /// A line schematic route must contain at least two points.
-    LineSchematicTooShort,
     /// The two line endpoints would belong to the same element.
     LineEndpointsSameElement,
     /// An invariant of the world was violated.
@@ -330,9 +319,6 @@ impl fmt::Display for WorldError {
             WorldError::Terrain(error) => error.fmt(f),
             WorldError::ParamOutOfRange => f.write_str("parameter index out of range"),
             WorldError::ParamTypeMismatch => f.write_str("parameter value type mismatch"),
-            WorldError::LineSchematicTooShort => {
-                f.write_str("line schematic route needs at least two points")
-            }
             WorldError::LineEndpointsSameElement => {
                 f.write_str("both line endpoints belong to the same element")
             }
@@ -460,39 +446,6 @@ impl World {
     /// one of its endpoints does not resolve. A degenerate route yields `0.0`.
     pub fn line_length_m(&self, line: Id<Line>) -> Option<f64> {
         geometry::line_length_m(self, &self.pack, line)
-    }
-
-    /// Derives a line's single-line route from the element schematic
-    /// placements only.
-    ///
-    /// The single-line terminal anchors of the element models live in the
-    /// client resource pack, which the server does not have, so the server can
-    /// only route through the elements' schematic positions. The result is the
-    /// line's own shape and never includes the element-to-line connector
-    /// segments; the client derives those from the resource-pack anchors when
-    /// rendering.
-    ///
-    /// The returned route contains at least two points. Endpoints, ports and
-    /// waypoints are validated against this world.
-    pub fn derive_line_schematic(
-        &self,
-        from: ElementPortRef,
-        to: ElementPortRef,
-        waypoints: &[WaypointPortRef],
-    ) -> Result<Vec<Vec2<f32>>, WorldError> {
-        self.check_terminal(from)?;
-        self.check_terminal(to)?;
-        if from.element == to.element {
-            return Err(WorldError::LineEndpointsSameElement);
-        }
-        let mut route = Vec::with_capacity(waypoints.len() + 2);
-        route.push(self.element_schematic_pos(from.element)?);
-        for waypoint in waypoints {
-            self.check_waypoint_ref(*waypoint)?;
-            route.push(self.element_schematic_pos(waypoint.element)?);
-        }
-        route.push(self.element_schematic_pos(to.element)?);
-        Ok(route)
     }
 
     /// Replaces the terrain with the finite regions generated from a map preset.
@@ -987,9 +940,8 @@ impl World {
     /// endpoints must belong to different elements, every waypoint must be in
     /// range, free and listed at most once, and the stored endpoints are
     /// normalized to `from <= to`. `params` is empty for the definition defaults
-    /// or contains exactly one correctly typed value per declared parameter. The
-    /// schematic route must contain at least two points. A failed call leaves the
-    /// world unchanged.
+    /// or contains exactly one correctly typed value per declared parameter. A
+    /// failed call leaves the world unchanged.
     pub fn add_line(
         &mut self,
         proto: RegistryId<LineDef>,
@@ -997,7 +949,6 @@ impl World {
         to: ElementPortRef,
         waypoints: Vec<WaypointPortRef>,
         params: Vec<Value>,
-        schematic: Vec<Vec2<f32>>,
     ) -> Result<Id<Line>, WorldError> {
         let definition = self
             .pack
@@ -1034,9 +985,6 @@ impl World {
             }
             params
         };
-        if schematic.len() < 2 {
-            return Err(WorldError::LineSchematicTooShort);
-        }
         let (from_port, to_port, waypoints) = if from <= to {
             (from, to, waypoints)
         } else {
@@ -1049,7 +997,6 @@ impl World {
             to_port,
             waypoints,
             params,
-            schematic,
             group: None,
         };
         let line = Id::new(self.data.lines.insert(instance));
@@ -1202,29 +1149,6 @@ impl World {
         Ok(())
     }
 
-    /// Replaces the complete single-line route of one line.
-    ///
-    /// The route must contain at least two points. The derived route from
-    /// [`World::derive_line_schematic`] is only the line's own shape; client
-    /// rendering adds the element-to-line connector segments from its resource
-    /// pack anchors.
-    pub fn set_line_schematic(
-        &mut self,
-        line: Id<Line>,
-        route: Vec<Vec2<f32>>,
-    ) -> Result<(), WorldError> {
-        let instance = self
-            .data
-            .lines
-            .get_mut(line.index())
-            .ok_or(WorldError::Vacant)?;
-        if route.len() < 2 {
-            return Err(WorldError::LineSchematicTooShort);
-        }
-        instance.schematic = route;
-        Ok(())
-    }
-
     /// Sets the displayed name of a line; empty means untitled.
     pub fn set_line_name(&mut self, line: Id<Line>, name: Str) -> Result<(), WorldError> {
         let instance = self
@@ -1346,15 +1270,6 @@ impl World {
         }
     }
 
-    /// Single-line position of one placed element.
-    fn element_schematic_pos(&self, element: Id<Element>) -> Result<Vec2<f32>, WorldError> {
-        self.data
-            .elements
-            .get(element.index())
-            .map(|instance| instance.schematic.pos)
-            .ok_or(WorldError::Vacant)
-    }
-
     /// Net a terminal is currently attached to, if any.
     fn terminal_net(&self, terminal: ElementPortRef) -> Option<Id<Net>> {
         self.data
@@ -1448,8 +1363,7 @@ impl World {
     /// [`Terrain::check_invariants`], and every stored tile state is checked
     /// against the world's immutable tile registry. The simulation state must
     /// have a positive `steps_per_tick`, a finite non-negative time and a
-    /// status valid for a loaded document. Every line schematic route must
-    /// contain at least two points.
+    /// status valid for a loaded document.
     pub fn check_invariants(&self) -> Result<(), WorldError> {
         self.data
             .terrain
@@ -1620,9 +1534,6 @@ impl World {
                 if !self.data.line_groups.contains(group.index()) {
                     return Err(WorldError::Invariant("line group is vacant"));
                 }
-            }
-            if line.schematic.len() < 2 {
-                return Err(WorldError::Invariant("line schematic is too short"));
             }
         }
 
@@ -2173,14 +2084,7 @@ mod tests {
         let _empty_net = world.add_net();
         world.connect(from, to).unwrap();
         let line = world
-            .add_line(
-                overhead,
-                from,
-                to,
-                Vec::new(),
-                Vec::new(),
-                vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)],
-            )
+            .add_line(overhead, from, to, Vec::new(), Vec::new())
             .unwrap();
         let group = world.add_line_group();
         world.set_line_group(line, Some(group)).unwrap();
@@ -2326,7 +2230,6 @@ impl Encode for Line {
         self.to_port.encode(sink)?;
         self.waypoints.encode(sink)?;
         self.params.encode(sink)?;
-        self.schematic.encode(sink)?;
         self.group.encode(sink)
     }
 }
@@ -2342,7 +2245,6 @@ impl Decode for Line {
             to_port: ElementPortRef::decode(source)?,
             waypoints: Vec::<WaypointPortRef>::decode(source)?,
             params: Vec::<Value>::decode(source)?,
-            schematic: Vec::<Vec2<f32>>::decode(source)?,
             group: Option::<Id<LineGroup>>::decode(source)?,
         })
     }
@@ -2531,7 +2433,6 @@ mod edit_tests {
         let b = world
             .add_element(proxies.load, identity, placement)
             .unwrap();
-        let route = vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
         let line = world
             .add_line(
                 proxies.overhead,
@@ -2539,7 +2440,6 @@ mod edit_tests {
                 terminal(b, 0),
                 Vec::new(),
                 Vec::new(),
-                route,
             )
             .unwrap();
         assert_eq!(world.remove_element(a), Err(WorldError::ElementInUse));
@@ -2665,7 +2565,6 @@ mod edit_tests {
                 terminal(b, 0),
                 vec![first],
                 Vec::new(),
-                vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)],
             )
             .unwrap();
         assert_eq!(

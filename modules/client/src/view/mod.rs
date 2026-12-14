@@ -22,13 +22,11 @@ pub mod hit;
 pub mod map;
 pub mod schematic;
 
-use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::proto::s2c::{DiagnosticWire, Frame};
 use ccineud_common::proto::DocumentIds;
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
-use ccineud_common::registry::symbol::SymbolVariant;
 use ccineud_common::registry::RegistryId;
 use ccineud_common::world::geometry::line_route;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
@@ -42,6 +40,7 @@ use ccineud_util::math::{Rect, Rgba, Vec2};
 use crate::gfx::{screen_transform, HostPainter, Mat4, Primitive, RenderApi, Vec4, Vertex};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
+use crate::schematic::SchematicRoutes;
 
 /// Smallest scale in logical pixels per metre the camera may reach.
 pub const MIN_ZOOM: f32 = 0.05;
@@ -69,6 +68,8 @@ pub struct ViewDocument<'a> {
     pub frame: Option<&'a Frame>,
     /// Last diagnostic list received for the document.
     pub diagnostics: &'a [DiagnosticWire],
+    /// Derived single-line routes of the document.
+    pub(crate) routes: &'a SchematicRoutes,
 }
 
 /// Which main view a document tab shows.
@@ -143,9 +144,6 @@ pub enum ViewAction {
         from: ElementPortRef,
         /// Second port.
         to: ElementPortRef,
-        /// Single-line route with the clicked waypoints, or `None` when the
-        /// route has no waypoint and the server derives it.
-        schematic: Option<Vec<Vec2<f32>>>,
     },
     /// Move one element to a new single-line placement.
     MoveElement {
@@ -573,99 +571,6 @@ pub(crate) fn transform_world_point(transform: Transform, point: Vec3<f32>) -> V
     )
 }
 
-/// Maps one symbol-local point through a single-line placement.
-pub(crate) fn transform_schematic(placement: SchematicPlacement, point: Vec2<f32>) -> Vec2<f32> {
-    let (sin, cos) = placement.yaw.sin_cos();
-    Vec2::new(
-        placement.pos.x + point.x * cos - point.y * sin,
-        placement.pos.y + point.x * sin + point.y * cos,
-    )
-}
-
-/// Formal arguments of one predicate with instance parameters as their source.
-struct ParamScope<'a> {
-    params: &'a [Value],
-    formals: &'a [FormalArg],
-}
-
-impl EvalScope for ParamScope<'_> {
-    /// Reads an instance parameter; line length and output columns are not part
-    /// of the first version of the frame and yield no value.
-    fn param(&self, index: u32) -> Option<Value> {
-        let formal = self.formals.get(index as usize)?;
-        match formal.source {
-            ParamSource::Param(slot) => self.params.get(slot as usize).cloned(),
-            ParamSource::LineLength | ParamSource::Output(_) => None,
-        }
-    }
-}
-
-/// Symbol variant of one element instance, chosen by its parameter predicates.
-///
-/// Variants are tried in declaration order; a predicate that fails to evaluate
-/// counts as false, and the unconditional last variant is the fallback. `None`
-/// means the resource pack has no symbol for the element's stable key.
-pub(crate) fn element_symbol<'a>(
-    world: &World,
-    resources: &'a Resources,
-    element: Id<Element>,
-) -> Option<&'a SymbolVariant> {
-    let instance = world.data.elements.get(element.index())?;
-    let key = world.behavior_pack().element_def.key_of(instance.proto)?;
-    let symbol = resources.symbol(key)?;
-    symbol.select_variant(|predicate| {
-        let scope = ParamScope {
-            params: &instance.params,
-            formals: &predicate.typ().formal_args,
-        };
-        predicate.eval_bool(&scope).unwrap_or(false)
-    })
-}
-
-/// Single-line position of one element port anchor.
-pub(crate) fn schematic_port_anchor(
-    world: &World,
-    resources: &Resources,
-    port: ElementPortRef,
-) -> Option<Vec2<f32>> {
-    let instance = world.data.elements.get(port.element.index())?;
-    schematic_port_anchor_at(world, resources, port, instance.schematic)
-}
-
-/// Single-line position of one port anchor under an explicit placement.
-///
-/// Rendering uses this to preview an element moved by a drag without changing
-/// the authoritative world.
-pub(crate) fn schematic_port_anchor_at(
-    world: &World,
-    resources: &Resources,
-    port: ElementPortRef,
-    placement: SchematicPlacement,
-) -> Option<Vec2<f32>> {
-    let variant = element_symbol(world, resources, port.element)?;
-    let anchor = variant.ports.get(usize::from(port.port.index()))?;
-    Some(transform_schematic(placement, anchor.pos))
-}
-
-/// Single-line route of a new wire through explicit waypoints.
-///
-/// The route runs from the first port symbol anchor through the clicked
-/// waypoints to the second port anchor. The server stores it as the line's own
-/// shape and the view adds the element-to-line connector segments when drawing.
-pub(crate) fn wire_schematic_route(
-    world: &World,
-    resources: &Resources,
-    from: ElementPortRef,
-    to: ElementPortRef,
-    waypoints: &[Vec2<f32>],
-) -> Option<Vec<Vec2<f32>>> {
-    let mut route = Vec::with_capacity(waypoints.len() + 2);
-    route.push(schematic_port_anchor(world, resources, from)?);
-    route.extend_from_slice(waypoints);
-    route.push(schematic_port_anchor(world, resources, to)?);
-    Some(route)
-}
-
 /// Bounding rectangle of the content of one view, for the first fit.
 ///
 /// The map fits the union of its terrain regions and falls back to the element
@@ -700,10 +605,8 @@ pub(crate) fn content_bounds(kind: ViewKind, document: &ViewDocument<'_>) -> Opt
             for (_, element) in world.data.elements.iter() {
                 grow_rect(&mut bounds, element.schematic.pos);
             }
-            for (_, line) in world.data.lines.iter() {
-                for point in &line.schematic {
-                    grow_rect(&mut bounds, *point);
-                }
+            if let Some(route_bounds) = document.routes.bounds() {
+                union_rect(&mut bounds, route_bounds);
             }
         }
     }
@@ -773,12 +676,10 @@ pub enum Draft {
         /// Pane position of the previous pointer move.
         last: Vec2<f32>,
     },
-    /// Wiring from one port through already clicked waypoints.
+    /// Wiring from one port to a second port.
     Wire {
         /// First port of the wire.
         from: ElementPortRef,
-        /// Committed single-line waypoints in order.
-        points: Vec<Vec2<f32>>,
     },
     /// Dragging one element to a new single-line position; the position is a
     /// local preview and is not written to the world.
@@ -995,15 +896,7 @@ impl ViewState {
                 } if self.press.is_some() && !matches!(self.draft, Some(Draft::Pan { .. })) => {
                     self.press = None;
                     if editable {
-                        self.primary_click(
-                            viewport,
-                            *pos,
-                            kind,
-                            document,
-                            resources,
-                            &projection,
-                            &mut actions,
-                        );
+                        self.primary_click(viewport, *pos, &projection, &mut actions);
                     }
                 }
                 InputEvent::PointerButton {
@@ -1099,9 +992,6 @@ impl ViewState {
         &mut self,
         viewport: Rect,
         pos: Vec2<f32>,
-        kind: ViewKind,
-        document: ViewDocument<'_>,
-        resources: &Resources,
         projection: &Mat4,
         actions: &mut Vec<ViewAction>,
     ) {
@@ -1128,71 +1018,33 @@ impl ViewState {
                 });
             }
             Tool::PlaceWire { wire } => {
-                self.wire_click(
-                    viewport, pos, kind, document, resources, projection, wire, actions,
-                );
+                self.wire_click(wire, actions);
             }
         }
     }
 
     /// Handles one primary press while the wire tool is active.
-    #[allow(clippy::too_many_arguments)]
-    fn wire_click(
-        &mut self,
-        viewport: Rect,
-        pos: Vec2<f32>,
-        kind: ViewKind,
-        document: ViewDocument<'_>,
-        resources: &Resources,
-        projection: &Mat4,
-        wire: RegistryId<LineDef>,
-        actions: &mut Vec<ViewAction>,
-    ) {
+    fn wire_click(&mut self, wire: RegistryId<LineDef>, actions: &mut Vec<ViewAction>) {
         if let Some(Hit::ElementPort(port)) = self.hover {
             match &self.draft {
                 None => {
-                    self.draft = Some(Draft::Wire {
-                        from: port,
-                        points: Vec::new(),
-                    });
+                    self.draft = Some(Draft::Wire { from: port });
                 }
-                Some(Draft::Wire { from, points }) => {
+                Some(Draft::Wire { from }) => {
                     // A wire must join two different elements; the same port or
                     // another port of the same element is not a target.
                     if port == *from || port.element == from.element {
                         return;
                     }
-                    let schematic = if points.is_empty() {
-                        None
-                    } else {
-                        wire_schematic_route(document.world, resources, *from, port, points)
-                    };
                     actions.push(ViewAction::PlaceWire {
                         wire,
                         from: *from,
                         to: port,
-                        schematic,
                     });
                     self.draft = None;
                 }
                 Some(Draft::Pan { .. } | Draft::MoveElement { .. }) => {}
             }
-            return;
-        }
-        let Some(Draft::Wire { points, .. }) = &mut self.draft else {
-            return;
-        };
-        // Free waypoints belong to the single-line diagram; the map has no
-        // element waypoint slots in the current content.
-        if kind != ViewKind::Schematic {
-            return;
-        }
-        let Some(ground) = ground_under(projection, viewport, pos) else {
-            return;
-        };
-        let point = Vec2::new(ground.x, ground.y);
-        if points.last() != Some(&point) {
-            points.push(point);
         }
     }
 
@@ -1542,6 +1394,7 @@ mod tests {
             ids,
             frame: None,
             diagnostics: &[],
+            routes: crate::schematic::empty_test_routes(),
         }
     }
 

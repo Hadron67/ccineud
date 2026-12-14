@@ -27,7 +27,7 @@
 //! the viewport, everything else is laid out by the measure and layout passes.
 
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
-use ccineud_common::proto::element::WorldUpdateRequest;
+use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{
     CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient,
 };
@@ -50,9 +50,10 @@ use crate::gfx::{HostPainter, Viewport};
 use crate::host::{ClientEvent, ClientHost, CursorIcon};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
+use crate::schematic::SchematicRoutes;
 use crate::session::{Request, Session};
 use crate::view::{
-    self, Tool, ViewAction, ViewDocument, ViewKind, ViewPane, ViewRenderer, ViewState,
+    self, Draft, Tool, ViewAction, ViewDocument, ViewKind, ViewPane, ViewRenderer, ViewState,
 };
 use crate::workspace::{self, ApplyError};
 
@@ -470,6 +471,7 @@ impl Shell {
             };
             self.app.layout(window, &mut cx);
         }
+        self.refresh_active_routes(resources);
         self.fit_active_view();
 
         self.send_commands(session);
@@ -484,6 +486,7 @@ impl Shell {
             }
         }
         self.route_view(events, resources, modal_active);
+        self.refresh_active_routes(resources);
         self.drain_close_request(session);
         self.send_commands(session);
 
@@ -728,8 +731,31 @@ impl Shell {
             ids: &data.ids,
             frame,
             diagnostics: &data.diagnostics,
+            routes: &data.routes,
         };
         data.view.fit_once(pane, document);
+    }
+
+    /// Refreshes the derived single-line layout of the active document when
+    /// the single-line view is the one being consumed.
+    fn refresh_active_routes(&mut self, resources: &Resources) {
+        let Some(doc) = self.app.tabs.active().and_then(|tab| tab.content.doc()) else {
+            return;
+        };
+        let Some(screen) = self.game_mut(doc) else {
+            return;
+        };
+        if screen.data.view.kind != ViewKind::Schematic {
+            return;
+        }
+        let candidate = match &screen.data.view.draft {
+            Some(Draft::MoveElement {
+                element, placement, ..
+            }) => Some((*element, *placement)),
+            _ => None,
+        };
+        let data = &mut screen.data;
+        data.routes.refresh(&data.world, resources, candidate);
     }
 
     /// Routes the input events that fall inside the active view pane.
@@ -781,6 +807,7 @@ impl Shell {
                 ids: &data.ids,
                 frame,
                 diagnostics: &data.diagnostics,
+                routes: &data.routes,
             };
             data.view
                 .input(pane, &inputs, &input_state, document, resources, editable)
@@ -813,12 +840,7 @@ impl Shell {
                 };
                 self.queue_document_request(doc, request);
             }
-            ViewAction::PlaceWire {
-                wire,
-                from,
-                to,
-                schematic,
-            } => {
+            ViewAction::PlaceWire { wire, from, to } => {
                 let Some(screen) = self.game(doc) else {
                     return;
                 };
@@ -836,7 +858,6 @@ impl Shell {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: None,
-                    schematic,
                     group: None,
                 };
                 self.queue_document_request(doc, request);
@@ -1188,6 +1209,7 @@ struct GameScreenData {
     doc: DocId,
     world: World,
     ids: DocumentIds,
+    routes: SchematicRoutes,
     frame: Option<Frame>,
     diagnostics: Vec<DiagnosticWire>,
     title: Str,
@@ -1209,6 +1231,7 @@ impl GameScreenData {
             doc,
             world,
             ids: DocumentIds::new(),
+            routes: SchematicRoutes::new(),
             frame: None,
             diagnostics: Vec::new(),
             title,
@@ -1233,7 +1256,27 @@ impl GameScreenData {
     fn apply_delta(&mut self, delta: DocumentDelta) -> Result<(), ApplyError> {
         match delta {
             DocumentDelta::World(update) => {
-                workspace::apply_world_update(&mut self.world, &mut self.ids, update)
+                let new_element = match &update {
+                    WorldUpdate::NewElement { element, .. } => Some(*element),
+                    _ => None,
+                };
+                let new_line = match &update {
+                    WorldUpdate::NewLine { line, .. } => Some(*line),
+                    _ => None,
+                };
+                self.invalidate_before_update(&update);
+                workspace::apply_world_update(&mut self.world, &mut self.ids, update)?;
+                if let Some(element) = new_element {
+                    if let Some(handle) = self.ids.resolve_element(element) {
+                        self.routes.element_changed(handle);
+                    }
+                }
+                if let Some(line) = new_line {
+                    if let Some(handle) = self.ids.resolve_line(line) {
+                        self.routes.line_changed(handle);
+                    }
+                }
+                Ok(())
             }
             DocumentDelta::Meta { title, path, dirty } => {
                 self.title = title;
@@ -1244,6 +1287,76 @@ impl GameScreenData {
             DocumentDelta::Sim(sim) => {
                 self.world.data.sim = sim;
                 Ok(())
+            }
+        }
+    }
+
+    /// Registers routing invalidations known before an update is applied.
+    fn invalidate_before_update(&mut self, update: &WorldUpdate) {
+        match update {
+            WorldUpdate::NewElement { .. }
+            | WorldUpdate::NewLine { .. }
+            | WorldUpdate::ElementName { .. }
+            | WorldUpdate::ElementMoved { .. }
+            | WorldUpdate::LineName { .. }
+            | WorldUpdate::LineParam { .. }
+            | WorldUpdate::NewLineGroup { .. }
+            | WorldUpdate::LineGroupRemoved { .. }
+            | WorldUpdate::LineGroupName { .. }
+            | WorldUpdate::LineGroupSet { .. }
+            | WorldUpdate::NewTerrainRegion { .. }
+            | WorldUpdate::TerrainRegionRemoved { .. }
+            | WorldUpdate::SetTiles { .. }
+            | WorldUpdate::NewNet { .. } => {}
+            WorldUpdate::ElementParam { element, .. }
+            | WorldUpdate::ElementSchematic { element, .. } => {
+                if let Some(handle) = self.ids.resolve_element(*element) {
+                    self.routes.element_changed(handle);
+                }
+            }
+            WorldUpdate::ElementRemoved { element } => {
+                if let Some(handle) = self.ids.resolve_element(*element) {
+                    self.routes.element_removed(handle);
+                }
+            }
+            WorldUpdate::LineAttachStart { line, .. }
+            | WorldUpdate::LineAttachEnd { line, .. }
+            | WorldUpdate::LineInsertWaypoint { line, .. }
+            | WorldUpdate::LineDeleteWaypoint { line, .. } => {
+                if let Some(handle) = self.ids.resolve_line(*line) {
+                    self.routes.line_changed(handle);
+                }
+            }
+            WorldUpdate::LineRemoved { line } => {
+                if let Some(handle) = self.ids.resolve_line(*line) {
+                    self.routes.line_removed(handle);
+                }
+            }
+            WorldUpdate::DeleteNet { net } => {
+                if let Some(handle) = self.ids.resolve_net(*net) {
+                    self.routes.net_removed(handle);
+                }
+            }
+            WorldUpdate::Connect { net, .. } => {
+                if let Some(handle) = self.ids.resolve_net(*net) {
+                    self.routes.net_changed(handle);
+                }
+            }
+            WorldUpdate::Disconnect { element, port } => {
+                if let Some(handle) = self.ids.resolve_element(*element) {
+                    let port = usize::try_from(*port).ok();
+                    if let Some(net) = port.and_then(|port| {
+                        self.world
+                            .data
+                            .elements
+                            .get(handle.index())
+                            .and_then(|instance| instance.nets.get(port))
+                            .copied()
+                            .flatten()
+                    }) {
+                        self.routes.net_changed(net);
+                    }
+                }
             }
         }
     }
@@ -1367,9 +1480,7 @@ impl GameScreen {
             .unwrap_or_default();
         let hint = match tool {
             Tool::PlaceWire { .. } => match &self.data.view.draft {
-                Some(crate::view::Draft::Wire { .. }) => {
-                    "接线：点击第二个端子；单线图空白处添加折点；右键退出"
-                }
+                Some(crate::view::Draft::Wire { .. }) => "接线：点击第二个端子；右键退出",
                 _ => "接线：点击第一个端子",
             },
             Tool::PlaceElement(_) => "放置元件：点击视图中的地面",
@@ -1436,6 +1547,7 @@ impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
                 ids: &ctx.ids,
                 frame: ctx.frame.as_ref(),
                 diagnostics: &ctx.diagnostics,
+                routes: &ctx.routes,
             },
         );
     }
@@ -1918,7 +2030,7 @@ mod tests {
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::str::Str;
 
-    use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
+    use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex, Viewport};
     use crate::host::{ClientEvent, ClientHost, CursorIcon};
     use crate::input::InputEvent;
     use crate::resources::Resources;
@@ -2656,15 +2768,7 @@ mod tests {
             element: Id::new(1),
             port: ElementPort::new(1),
         };
-        shell.convert_action(
-            doc,
-            ViewAction::PlaceWire {
-                wire,
-                from,
-                to,
-                schematic: Some(vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)]),
-            },
-        );
+        shell.convert_action(doc, ViewAction::PlaceWire { wire, from, to });
 
         assert_eq!(shell.state.commands.len(), 1);
         assert_eq!(shell.state.commands[0].0, PendingKind::Edit);
@@ -2678,7 +2782,6 @@ mod tests {
                         to_element,
                         to_port,
                         waypoints,
-                        schematic,
                         ..
                     }] => {
                         assert_eq!(*proto, wire);
@@ -2687,11 +2790,6 @@ mod tests {
                         assert_eq!(*to_element, ObjId::new(5));
                         assert_eq!(*to_port, 1);
                         assert!(waypoints.is_empty());
-                        assert_eq!(
-                            schematic.as_ref().map(Vec::len),
-                            Some(2),
-                            "the clicked waypoints travel in the schematic route"
-                        );
                     }
                     other => panic!("expected one NewLine, got {other:?}"),
                 }
@@ -2799,6 +2897,132 @@ mod tests {
 
     fn proto_setup(screen: &mut GameScreen) {
         screen.data.view.tool = Tool::PlaceElement(screen.data.palette[0]);
+    }
+
+    #[test]
+    fn only_the_active_schematic_view_refreshes_derived_routes() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let (bus, load, line_proto) = {
+            let pack = shell
+                .game(doc)
+                .expect("the page")
+                .data
+                .world
+                .behavior_pack();
+            (
+                pack.element_def.find("element.bus").unwrap(),
+                pack.element_def.find("element.load").unwrap(),
+                pack.line_def.find("line.overhead").unwrap(),
+            )
+        };
+        for (proto, x, id) in [(bus, -5.0, 10u64), (load, 5.0, 11u64)] {
+            shell
+                .on_server_message(ServerToClient::DocumentUpdate {
+                    doc,
+                    update: DocumentDelta::World(WorldUpdate::NewElement {
+                        proto,
+                        transform: Transform::at(Vec3::ZERO),
+                        schematic: SchematicPlacement {
+                            pos: Vec2::new(x, 0.0),
+                            yaw: 0.0,
+                        },
+                        element: ObjId::new(id),
+                    }),
+                })
+                .expect("the element applies");
+        }
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::NewLine {
+                    proto: line_proto,
+                    from_element: ObjId::new(10),
+                    from_port: 1,
+                    to_element: ObjId::new(11),
+                    to_port: 0,
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: Str::Static("first"),
+                    group: None,
+                    line: ObjId::new(20),
+                }),
+            })
+            .expect("the first line applies");
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.kind = ViewKind::Schematic;
+        }
+        let resources = Resources::new(empty_pack());
+        let mut host = RecordingHost::default();
+        let mut session = ready_session();
+        let viewport = Viewport {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        shell.frame(&mut host, viewport, &[], &resources, &mut session);
+        assert!(
+            shell
+                .game(doc)
+                .unwrap()
+                .data
+                .routes
+                .line_route(Id::new(0))
+                .is_some(),
+            "the active schematic view refreshes its layout in the frame"
+        );
+
+        // A new line arrives while the map is shown: the background document
+        // keeps the invalidation and is not refreshed by the map frame.
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.kind = ViewKind::Map;
+        }
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::NewLine {
+                    proto: line_proto,
+                    from_element: ObjId::new(10),
+                    from_port: 0,
+                    to_element: ObjId::new(11),
+                    to_port: 1,
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: Str::Static("second"),
+                    group: None,
+                    line: ObjId::new(21),
+                }),
+            })
+            .expect("the second line applies");
+        shell.frame(&mut host, viewport, &[], &resources, &mut session);
+        assert!(
+            shell
+                .game(doc)
+                .unwrap()
+                .data
+                .routes
+                .line_route(Id::new(1))
+                .is_none(),
+            "a map frame leaves the inactive schematic layout dirty"
+        );
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.kind = ViewKind::Schematic;
+        }
+        shell.frame(&mut host, viewport, &[], &resources, &mut session);
+        assert!(
+            shell
+                .game(doc)
+                .unwrap()
+                .data
+                .routes
+                .line_route(Id::new(1))
+                .is_some(),
+            "switching back to the schematic catches the dirty entry up"
+        );
     }
 
     #[test]

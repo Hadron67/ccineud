@@ -34,17 +34,30 @@ use ccineud_util::str::Str;
 /// The current resource pack.
 pub struct Resources {
     pack: ResourcePack,
+    generation: u64,
 }
 
 impl Resources {
     /// Wraps a resource pack.
     pub fn new(pack: ResourcePack) -> Resources {
-        Resources { pack }
+        Resources {
+            pack,
+            generation: 0,
+        }
     }
 
     /// Replaces the whole pack; no incremental update is attempted.
     pub fn replace(&mut self, pack: ResourcePack) {
         self.pack = pack;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Generation counter incremented on every whole-pack replacement.
+    ///
+    /// Derived clients compare it with the generation of their last refresh to
+    /// decide that their cached geometry must be rebuilt.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The whole pack, for geometry resolution that walks the tables directly

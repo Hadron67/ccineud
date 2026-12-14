@@ -30,7 +30,6 @@
 //! Terrain regions carry no `ObjId`; their identity is their origin.
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError};
-use ccineud_util::math::Vec2;
 use ccineud_util::str::Str;
 
 use crate::expression::Value;
@@ -105,13 +104,6 @@ pub enum WorldUpdate {
         /// New placement in the single-line diagram.
         placement: SchematicPlacement,
     },
-    /// Replaces the complete single-line route of a line.
-    LineSchematic {
-        /// Target line.
-        line: ObjId<Line>,
-        /// Complete route in order; at least two points.
-        bends: Vec<Vec2<f32>>,
-    },
     /// Renames a line; an empty name renders as untitled.
     LineName {
         /// Target line.
@@ -176,8 +168,6 @@ pub enum WorldUpdate {
         params: Vec<Value>,
         /// Displayed name; empty means the UI derives one.
         name: Str,
-        /// Complete single-line route; at least two points.
-        schematic: Vec<Vec2<f32>>,
         /// Manual line group, if any.
         group: Option<ObjId<LineGroup>>,
         /// Identity of the new instance; allocated by main.
@@ -320,9 +310,6 @@ pub enum WorldUpdateRequest {
         params: Vec<Value>,
         /// Displayed name; `None` means empty and the UI derives one.
         name: Option<Str>,
-        /// Complete single-line route; `None` derives it once from element
-        /// schematic placements. A supplied route needs at least two points.
-        schematic: Option<Vec<Vec2<f32>>>,
         /// Manual line group, if any.
         group: Option<ObjId<LineGroup>>,
     },
@@ -332,14 +319,6 @@ pub enum WorldUpdateRequest {
         element: ObjId<Element>,
         /// New placement in the single-line diagram.
         placement: SchematicPlacement,
-    },
-    /// Replaces the complete single-line route of a line, or derives it once.
-    SetLineSchematic {
-        /// Target line.
-        line: ObjId<Line>,
-        /// Complete route; `None` re-derives it once from element schematic
-        /// placements, `Some` needs at least two points.
-        bends: Option<Vec<Vec2<f32>>>,
     },
     /// Renames a line.
     RenameLine {
@@ -534,37 +513,32 @@ impl Encode for WorldUpdate {
                 element.encode(sink)?;
                 placement.encode(sink)
             }
-            WorldUpdate::LineSchematic { line, bends } => {
-                5u8.encode(sink)?;
-                line.encode(sink)?;
-                bends.encode(sink)
-            }
             WorldUpdate::LineName { line, name } => {
-                6u8.encode(sink)?;
+                5u8.encode(sink)?;
                 line.encode(sink)?;
                 name.encode(sink)
             }
             WorldUpdate::NewLineGroup { group, name } => {
-                7u8.encode(sink)?;
+                6u8.encode(sink)?;
                 group.encode(sink)?;
                 name.encode(sink)
             }
             WorldUpdate::LineGroupRemoved { group } => {
-                8u8.encode(sink)?;
+                7u8.encode(sink)?;
                 group.encode(sink)
             }
             WorldUpdate::LineGroupName { group, name } => {
-                9u8.encode(sink)?;
+                8u8.encode(sink)?;
                 group.encode(sink)?;
                 name.encode(sink)
             }
             WorldUpdate::LineGroupSet { line, group } => {
-                10u8.encode(sink)?;
+                9u8.encode(sink)?;
                 line.encode(sink)?;
                 group.encode(sink)
             }
             WorldUpdate::ElementRemoved { element } => {
-                11u8.encode(sink)?;
+                10u8.encode(sink)?;
                 element.encode(sink)
             }
             WorldUpdate::NewLine {
@@ -576,11 +550,10 @@ impl Encode for WorldUpdate {
                 waypoints,
                 params,
                 name,
-                schematic,
                 group,
                 line,
             } => {
-                12u8.encode(sink)?;
+                11u8.encode(sink)?;
                 proto.encode(sink)?;
                 from_element.encode(sink)?;
                 from_port.encode(sink)?;
@@ -589,12 +562,11 @@ impl Encode for WorldUpdate {
                 waypoints.encode(sink)?;
                 params.encode(sink)?;
                 name.encode(sink)?;
-                schematic.encode(sink)?;
                 group.encode(sink)?;
                 line.encode(sink)
             }
             WorldUpdate::LineParam { line, index, value } => {
-                13u8.encode(sink)?;
+                12u8.encode(sink)?;
                 line.encode(sink)?;
                 index.encode(sink)?;
                 value.encode(sink)
@@ -604,7 +576,7 @@ impl Encode for WorldUpdate {
                 element,
                 port,
             } => {
-                14u8.encode(sink)?;
+                13u8.encode(sink)?;
                 line.encode(sink)?;
                 element.encode(sink)?;
                 port.encode(sink)
@@ -614,7 +586,7 @@ impl Encode for WorldUpdate {
                 element,
                 port,
             } => {
-                15u8.encode(sink)?;
+                14u8.encode(sink)?;
                 line.encode(sink)?;
                 element.encode(sink)?;
                 port.encode(sink)
@@ -625,49 +597,49 @@ impl Encode for WorldUpdate {
                 prev,
                 next,
             } => {
-                16u8.encode(sink)?;
+                15u8.encode(sink)?;
                 line.encode(sink)?;
                 waypoint.encode(sink)?;
                 prev.encode(sink)?;
                 next.encode(sink)
             }
             WorldUpdate::LineDeleteWaypoint { line, waypoint } => {
-                17u8.encode(sink)?;
+                16u8.encode(sink)?;
                 line.encode(sink)?;
                 waypoint.encode(sink)
             }
             WorldUpdate::LineRemoved { line } => {
-                18u8.encode(sink)?;
+                17u8.encode(sink)?;
                 line.encode(sink)
             }
             WorldUpdate::NewTerrainRegion { region } => {
-                19u8.encode(sink)?;
+                18u8.encode(sink)?;
                 region.encode(sink)
             }
             WorldUpdate::TerrainRegionRemoved { origin } => {
-                20u8.encode(sink)?;
+                19u8.encode(sink)?;
                 origin.encode(sink)
             }
             WorldUpdate::SetTiles { tiles } => {
-                21u8.encode(sink)?;
+                20u8.encode(sink)?;
                 tiles.encode(sink)
             }
             WorldUpdate::NewNet { net } => {
-                22u8.encode(sink)?;
+                21u8.encode(sink)?;
                 net.encode(sink)
             }
             WorldUpdate::DeleteNet { net } => {
-                23u8.encode(sink)?;
+                22u8.encode(sink)?;
                 net.encode(sink)
             }
             WorldUpdate::Connect { element, port, net } => {
-                24u8.encode(sink)?;
+                23u8.encode(sink)?;
                 element.encode(sink)?;
                 port.encode(sink)?;
                 net.encode(sink)
             }
             WorldUpdate::Disconnect { element, port } => {
-                25u8.encode(sink)?;
+                24u8.encode(sink)?;
                 element.encode(sink)?;
                 port.encode(sink)
             }
@@ -703,33 +675,29 @@ impl Decode for WorldUpdate {
                 element: ObjId::decode(source)?,
                 placement: SchematicPlacement::decode(source)?,
             }),
-            5 => Ok(WorldUpdate::LineSchematic {
-                line: ObjId::decode(source)?,
-                bends: Vec::<Vec2<f32>>::decode(source)?,
-            }),
-            6 => Ok(WorldUpdate::LineName {
+            5 => Ok(WorldUpdate::LineName {
                 line: ObjId::decode(source)?,
                 name: Str::decode(source)?,
             }),
-            7 => Ok(WorldUpdate::NewLineGroup {
+            6 => Ok(WorldUpdate::NewLineGroup {
                 group: ObjId::decode(source)?,
                 name: Str::decode(source)?,
             }),
-            8 => Ok(WorldUpdate::LineGroupRemoved {
+            7 => Ok(WorldUpdate::LineGroupRemoved {
                 group: ObjId::decode(source)?,
             }),
-            9 => Ok(WorldUpdate::LineGroupName {
+            8 => Ok(WorldUpdate::LineGroupName {
                 group: ObjId::decode(source)?,
                 name: Str::decode(source)?,
             }),
-            10 => Ok(WorldUpdate::LineGroupSet {
+            9 => Ok(WorldUpdate::LineGroupSet {
                 line: ObjId::decode(source)?,
                 group: Option::<ObjId<LineGroup>>::decode(source)?,
             }),
-            11 => Ok(WorldUpdate::ElementRemoved {
+            10 => Ok(WorldUpdate::ElementRemoved {
                 element: ObjId::decode(source)?,
             }),
-            12 => Ok(WorldUpdate::NewLine {
+            11 => Ok(WorldUpdate::NewLine {
                 proto: RegistryId::decode(source)?,
                 from_element: ObjId::decode(source)?,
                 from_port: u32::decode(source)?,
@@ -738,59 +706,58 @@ impl Decode for WorldUpdate {
                 waypoints: Vec::<WaypointRef>::decode(source)?,
                 params: Vec::<Value>::decode(source)?,
                 name: Str::decode(source)?,
-                schematic: Vec::<Vec2<f32>>::decode(source)?,
                 group: Option::<ObjId<LineGroup>>::decode(source)?,
                 line: ObjId::decode(source)?,
             }),
-            13 => Ok(WorldUpdate::LineParam {
+            12 => Ok(WorldUpdate::LineParam {
                 line: ObjId::decode(source)?,
                 index: u32::decode(source)?,
                 value: Value::decode(source)?,
             }),
-            14 => Ok(WorldUpdate::LineAttachStart {
+            13 => Ok(WorldUpdate::LineAttachStart {
                 line: ObjId::decode(source)?,
                 element: ObjId::decode(source)?,
                 port: u32::decode(source)?,
             }),
-            15 => Ok(WorldUpdate::LineAttachEnd {
+            14 => Ok(WorldUpdate::LineAttachEnd {
                 line: ObjId::decode(source)?,
                 element: ObjId::decode(source)?,
                 port: u32::decode(source)?,
             }),
-            16 => Ok(WorldUpdate::LineInsertWaypoint {
+            15 => Ok(WorldUpdate::LineInsertWaypoint {
                 line: ObjId::decode(source)?,
                 waypoint: WaypointRef::decode(source)?,
                 prev: Option::<WaypointRef>::decode(source)?,
                 next: Option::<WaypointRef>::decode(source)?,
             }),
-            17 => Ok(WorldUpdate::LineDeleteWaypoint {
+            16 => Ok(WorldUpdate::LineDeleteWaypoint {
                 line: ObjId::decode(source)?,
                 waypoint: WaypointRef::decode(source)?,
             }),
-            18 => Ok(WorldUpdate::LineRemoved {
+            17 => Ok(WorldUpdate::LineRemoved {
                 line: ObjId::decode(source)?,
             }),
-            19 => Ok(WorldUpdate::NewTerrainRegion {
+            18 => Ok(WorldUpdate::NewTerrainRegion {
                 region: TerrainRegion::decode(source)?,
             }),
-            20 => Ok(WorldUpdate::TerrainRegionRemoved {
+            19 => Ok(WorldUpdate::TerrainRegionRemoved {
                 origin: TilePos::decode(source)?,
             }),
-            21 => Ok(WorldUpdate::SetTiles {
+            20 => Ok(WorldUpdate::SetTiles {
                 tiles: Vec::<TileEdit>::decode(source)?,
             }),
-            22 => Ok(WorldUpdate::NewNet {
+            21 => Ok(WorldUpdate::NewNet {
                 net: ObjId::decode(source)?,
             }),
-            23 => Ok(WorldUpdate::DeleteNet {
+            22 => Ok(WorldUpdate::DeleteNet {
                 net: ObjId::decode(source)?,
             }),
-            24 => Ok(WorldUpdate::Connect {
+            23 => Ok(WorldUpdate::Connect {
                 element: ObjId::decode(source)?,
                 port: u32::decode(source)?,
                 net: ObjId::decode(source)?,
             }),
-            25 => Ok(WorldUpdate::Disconnect {
+            24 => Ok(WorldUpdate::Disconnect {
                 element: ObjId::decode(source)?,
                 port: u32::decode(source)?,
             }),
@@ -829,7 +796,6 @@ impl Encode for WorldUpdateRequest {
                 waypoints,
                 params,
                 name,
-                schematic,
                 group,
             } => {
                 1u8.encode(sink)?;
@@ -841,7 +807,6 @@ impl Encode for WorldUpdateRequest {
                 waypoints.encode(sink)?;
                 params.encode(sink)?;
                 name.encode(sink)?;
-                schematic.encode(sink)?;
                 group.encode(sink)
             }
             WorldUpdateRequest::SetElementSchematic { element, placement } => {
@@ -849,41 +814,36 @@ impl Encode for WorldUpdateRequest {
                 element.encode(sink)?;
                 placement.encode(sink)
             }
-            WorldUpdateRequest::SetLineSchematic { line, bends } => {
-                3u8.encode(sink)?;
-                line.encode(sink)?;
-                bends.encode(sink)
-            }
             WorldUpdateRequest::RenameLine { line, name } => {
-                4u8.encode(sink)?;
+                3u8.encode(sink)?;
                 line.encode(sink)?;
                 name.encode(sink)
             }
             WorldUpdateRequest::NewLineGroup { name } => {
-                5u8.encode(sink)?;
+                4u8.encode(sink)?;
                 name.encode(sink)
             }
             WorldUpdateRequest::RemoveLineGroup { group } => {
-                6u8.encode(sink)?;
+                5u8.encode(sink)?;
                 group.encode(sink)
             }
             WorldUpdateRequest::RenameLineGroup { group, name } => {
-                7u8.encode(sink)?;
+                6u8.encode(sink)?;
                 group.encode(sink)?;
                 name.encode(sink)
             }
             WorldUpdateRequest::SetLineGroup { line, group } => {
-                8u8.encode(sink)?;
+                7u8.encode(sink)?;
                 line.encode(sink)?;
                 group.encode(sink)
             }
             WorldUpdateRequest::MoveElement { element, transform } => {
-                9u8.encode(sink)?;
+                8u8.encode(sink)?;
                 element.encode(sink)?;
                 transform.encode(sink)
             }
             WorldUpdateRequest::RenameElement { element, name } => {
-                10u8.encode(sink)?;
+                9u8.encode(sink)?;
                 element.encode(sink)?;
                 name.encode(sink)
             }
@@ -892,17 +852,17 @@ impl Encode for WorldUpdateRequest {
                 index,
                 value,
             } => {
-                11u8.encode(sink)?;
+                10u8.encode(sink)?;
                 element.encode(sink)?;
                 index.encode(sink)?;
                 value.encode(sink)
             }
             WorldUpdateRequest::RemoveElement { element } => {
-                12u8.encode(sink)?;
+                11u8.encode(sink)?;
                 element.encode(sink)
             }
             WorldUpdateRequest::SetLineParam { line, index, value } => {
-                13u8.encode(sink)?;
+                12u8.encode(sink)?;
                 line.encode(sink)?;
                 index.encode(sink)?;
                 value.encode(sink)
@@ -912,7 +872,7 @@ impl Encode for WorldUpdateRequest {
                 element,
                 port,
             } => {
-                14u8.encode(sink)?;
+                13u8.encode(sink)?;
                 line.encode(sink)?;
                 element.encode(sink)?;
                 port.encode(sink)
@@ -922,7 +882,7 @@ impl Encode for WorldUpdateRequest {
                 element,
                 port,
             } => {
-                15u8.encode(sink)?;
+                14u8.encode(sink)?;
                 line.encode(sink)?;
                 element.encode(sink)?;
                 port.encode(sink)
@@ -933,19 +893,19 @@ impl Encode for WorldUpdateRequest {
                 prev,
                 next,
             } => {
-                16u8.encode(sink)?;
+                15u8.encode(sink)?;
                 line.encode(sink)?;
                 waypoint.encode(sink)?;
                 prev.encode(sink)?;
                 next.encode(sink)
             }
             WorldUpdateRequest::DeleteWaypoint { line, waypoint } => {
-                17u8.encode(sink)?;
+                16u8.encode(sink)?;
                 line.encode(sink)?;
                 waypoint.encode(sink)
             }
             WorldUpdateRequest::RemoveLine { line } => {
-                18u8.encode(sink)?;
+                17u8.encode(sink)?;
                 line.encode(sink)
             }
             WorldUpdateRequest::ConnectElement {
@@ -954,27 +914,27 @@ impl Encode for WorldUpdateRequest {
                 element2,
                 port2,
             } => {
-                19u8.encode(sink)?;
+                18u8.encode(sink)?;
                 element1.encode(sink)?;
                 port1.encode(sink)?;
                 element2.encode(sink)?;
                 port2.encode(sink)
             }
             WorldUpdateRequest::Disconnect { element, port } => {
-                20u8.encode(sink)?;
+                19u8.encode(sink)?;
                 element.encode(sink)?;
                 port.encode(sink)
             }
             WorldUpdateRequest::NewTerrainRegion { region } => {
-                21u8.encode(sink)?;
+                20u8.encode(sink)?;
                 region.encode(sink)
             }
             WorldUpdateRequest::RemoveTerrainRegion { origin } => {
-                22u8.encode(sink)?;
+                21u8.encode(sink)?;
                 origin.encode(sink)
             }
             WorldUpdateRequest::SetTiles { tiles } => {
-                23u8.encode(sink)?;
+                22u8.encode(sink)?;
                 tiles.encode(sink)
             }
         }
@@ -1002,96 +962,91 @@ impl Decode for WorldUpdateRequest {
                 waypoints: Vec::<WaypointRef>::decode(source)?,
                 params: Vec::<Value>::decode(source)?,
                 name: Option::<Str>::decode(source)?,
-                schematic: Option::<Vec<Vec2<f32>>>::decode(source)?,
                 group: Option::<ObjId<LineGroup>>::decode(source)?,
             }),
             2 => Ok(WorldUpdateRequest::SetElementSchematic {
                 element: ObjId::decode(source)?,
                 placement: SchematicPlacement::decode(source)?,
             }),
-            3 => Ok(WorldUpdateRequest::SetLineSchematic {
-                line: ObjId::decode(source)?,
-                bends: Option::<Vec<Vec2<f32>>>::decode(source)?,
-            }),
-            4 => Ok(WorldUpdateRequest::RenameLine {
+            3 => Ok(WorldUpdateRequest::RenameLine {
                 line: ObjId::decode(source)?,
                 name: Str::decode(source)?,
             }),
-            5 => Ok(WorldUpdateRequest::NewLineGroup {
+            4 => Ok(WorldUpdateRequest::NewLineGroup {
                 name: Option::<Str>::decode(source)?,
             }),
-            6 => Ok(WorldUpdateRequest::RemoveLineGroup {
+            5 => Ok(WorldUpdateRequest::RemoveLineGroup {
                 group: ObjId::decode(source)?,
             }),
-            7 => Ok(WorldUpdateRequest::RenameLineGroup {
+            6 => Ok(WorldUpdateRequest::RenameLineGroup {
                 group: ObjId::decode(source)?,
                 name: Str::decode(source)?,
             }),
-            8 => Ok(WorldUpdateRequest::SetLineGroup {
+            7 => Ok(WorldUpdateRequest::SetLineGroup {
                 line: ObjId::decode(source)?,
                 group: Option::<ObjId<LineGroup>>::decode(source)?,
             }),
-            9 => Ok(WorldUpdateRequest::MoveElement {
+            8 => Ok(WorldUpdateRequest::MoveElement {
                 element: ObjId::decode(source)?,
                 transform: Transform::decode(source)?,
             }),
-            10 => Ok(WorldUpdateRequest::RenameElement {
+            9 => Ok(WorldUpdateRequest::RenameElement {
                 element: ObjId::decode(source)?,
                 name: Str::decode(source)?,
             }),
-            11 => Ok(WorldUpdateRequest::SetElementParam {
+            10 => Ok(WorldUpdateRequest::SetElementParam {
                 element: ObjId::decode(source)?,
                 index: u32::decode(source)?,
                 value: Value::decode(source)?,
             }),
-            12 => Ok(WorldUpdateRequest::RemoveElement {
+            11 => Ok(WorldUpdateRequest::RemoveElement {
                 element: ObjId::decode(source)?,
             }),
-            13 => Ok(WorldUpdateRequest::SetLineParam {
+            12 => Ok(WorldUpdateRequest::SetLineParam {
                 line: ObjId::decode(source)?,
                 index: u32::decode(source)?,
                 value: Value::decode(source)?,
             }),
-            14 => Ok(WorldUpdateRequest::AttachLineStart {
+            13 => Ok(WorldUpdateRequest::AttachLineStart {
                 line: ObjId::decode(source)?,
                 element: ObjId::decode(source)?,
                 port: u32::decode(source)?,
             }),
-            15 => Ok(WorldUpdateRequest::AttachLineEnd {
+            14 => Ok(WorldUpdateRequest::AttachLineEnd {
                 line: ObjId::decode(source)?,
                 element: ObjId::decode(source)?,
                 port: u32::decode(source)?,
             }),
-            16 => Ok(WorldUpdateRequest::InsertWaypoint {
+            15 => Ok(WorldUpdateRequest::InsertWaypoint {
                 line: ObjId::decode(source)?,
                 waypoint: WaypointRef::decode(source)?,
                 prev: Option::<WaypointRef>::decode(source)?,
                 next: Option::<WaypointRef>::decode(source)?,
             }),
-            17 => Ok(WorldUpdateRequest::DeleteWaypoint {
+            16 => Ok(WorldUpdateRequest::DeleteWaypoint {
                 line: ObjId::decode(source)?,
                 waypoint: WaypointRef::decode(source)?,
             }),
-            18 => Ok(WorldUpdateRequest::RemoveLine {
+            17 => Ok(WorldUpdateRequest::RemoveLine {
                 line: ObjId::decode(source)?,
             }),
-            19 => Ok(WorldUpdateRequest::ConnectElement {
+            18 => Ok(WorldUpdateRequest::ConnectElement {
                 element1: ObjId::decode(source)?,
                 port1: u32::decode(source)?,
                 element2: ObjId::decode(source)?,
                 port2: u32::decode(source)?,
             }),
-            20 => Ok(WorldUpdateRequest::Disconnect {
+            19 => Ok(WorldUpdateRequest::Disconnect {
                 element: ObjId::decode(source)?,
                 port: u32::decode(source)?,
             }),
-            21 => Ok(WorldUpdateRequest::NewTerrainRegion {
+            20 => Ok(WorldUpdateRequest::NewTerrainRegion {
                 region: TerrainRegion::decode(source)?,
             }),
-            22 => Ok(WorldUpdateRequest::RemoveTerrainRegion {
+            21 => Ok(WorldUpdateRequest::RemoveTerrainRegion {
                 origin: TilePos::decode(source)?,
             }),
-            23 => Ok(WorldUpdateRequest::SetTiles {
+            22 => Ok(WorldUpdateRequest::SetTiles {
                 tiles: Vec::<TileEdit>::decode(source)?,
             }),
             _ => Err(CodecError::Malformed),

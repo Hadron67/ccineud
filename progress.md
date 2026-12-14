@@ -1,5 +1,44 @@
 # 实施进度
 
+## 本轮：单线图自动布线重构
+
+### 状态
+
+按 `doc/line-schematic-refactor.md` 实现完毕：
+
+- `ccineud-common` 删除 `Line::schematic`、`World::derive_line_schematic`/`set_line_schematic`、`WorldError::LineSchematicTooShort`、`WorldUpdate::LineSchematic`、`WorldUpdateRequest::SetLineSchematic` 及两个 `NewLine` 结构上的走线字段；更新枚举编码顺序与测试，`PROTOCOL_VERSION` 保持 1。
+- `ccineud-main` 的请求规划、应用、重放与快照描述不再读写走线；存档版本从 2 升到 3，并补旧版本拒绝与往返测试。
+- `ccineud-client` 新增 `modules/client/src/schematic/`：
+  - `geometry.rs` 统一符号变体选择、放置变换、端口锚点/方向、符号包围盒、占位矩形与障碍外扩；
+  - `route.rs` 实现压缩正交网格 A*（方向状态、拐弯/交叉/重合/过近代价、端口引出段、挂点穿越、Net 增量斯坦纳树）以及 `Line` 不退化回退（重合端点矩形环路、小于 `MIN_LINE_EXTENT` 的绕行/环路、缺失几何回退锚点）；
+  - `mod.rs` 的 `SchematicRoutes` 按 `Line`/`Net` 分表保存折线与包围盒、保存元件几何/障碍记录；失效登记与刷新分离，刷新按资源代次、失效集合与拖动候选增量处理，维护只含受影响条目的拖动叠加层。
+- `GameScreenData` 持有每个文档的 `SchematicRoutes`，`apply_delta` 按本地句柄登记失效；`Shell::frame` 仅在激活文档显示单线图时于布局后、`fit_active_view`/输入前以及 `route_view` 后刷新；`ViewPane`、`fit_active_view`、`route_view` 的 `ViewDocument` 都携带缓存引用。
+- `view` 改为自动布局的只读消费者：先画 Net 折线再画 Line 折线，选择/悬停/命中/标签/视图适应/端口连接状态都查询缓存；删除旧 `line_ink`、路线裁剪与 `wire_schematic_route`；删除 `Draft::Wire::points`、`ViewAction::PlaceWire::schematic` 与接线提示中的自由折点文案。
+- `Resources` 增加 `generation` 代次并在 `replace` 时递增。
+- 同步 `doc/implementations.md` 的单线图坐标与线路路线、客户端架构描述，以及 `doc/features.md` 中线路走线不可保存/不可手工编辑的说明。
+
+### 已验证
+
+- `cargo test --workspace`：全部通过（common 35、main 单元 49/集成 18+11+11+9、client 单元 139、client 集成 4+5+4+20 等）。
+- 新增 schematic 模块单元测试覆盖：正交与避障、旋转/零方向端口、确定性、三端口 Net 树、挂点穿越与其它线路避让、重合端点环路、近距绕行、缺失符号回退、非有限坐标、缓存无变更不寻路、移动元件只重算相关线路、Net 端口变化只重算该 Net、线路增删/端点变化只重算该线路、参数几何不变不重算、名称/仿真变化不重算、删除后立即查不到旧路由与槽位复用、资源包替换全量重建、拖动叠加层增量与丢弃恢复、退化仍保留两条非退化线路、Net 跳过被其它符号包住的端口。
+- `ViewDocument` 构造路径、命中测试线路、接线请求不含路线、Shell 仅激活单线图刷新与后台脏状态延迟补齐均有测试。
+- `cargo fmt --all --check` 通过；`cargo clippy -p ccineud-client --all-targets` 只剩既有框架告警。
+- Edge headless + CDP（`http://127.0.0.1:8099/`）实测：新建文档 → 单线图 → 放置两个发电机和中间母线 → 选择架空线路工具连接两个发电机端口，线路自动正交绕过母线符号并折线，标签位于线路中点；拖动发电机后符号、选择框、标签和走线按新位置更新，走线重新绕过母线，无错误浮层。
+
+### 与文档的偏移/实现细节
+
+1. `SchematicRoutes` 除文档要求的障碍矩形外，还保存每个元件的完整派生几何（包围盒、端口锚点/方向、挂点通过点），用于判断参数变化是否改变符号几何；布局仍只保存线路/节点折线与拖动叠加层。
+2. 端口/挂点落在其它元件障碍矩形内部时，回退端点截到该障碍的最近边界；`Line` 引出段按自身障碍外沿生成。`Net` 跳过被其它符号障碍包住的端口；两个重合符号的端口因此都会被视为不可解析。
+3. 布线网格采用固定一次轨道偏移（±0.35 m）加 2 m 外边界，代价常量为长度 1/m、拐弯 0.8、交叉 4、同源端口重合 4/m、贴近 1；均集中在 `route.rs`。
+4. `MIN_LINE_EXTENT` 取 0.25 m；重合端点环路锚在端口引出后的边界点（路径仍以同一端口锚点为起终点），近距折返同样加在合法路线顶点上；障碍空间不足时按 0.5 递减尝试，最后仍保留正长度小环路。
+5. `SchematicRoutes` 与 `geometry`/`route` 为 crate 内部模块；`ViewDocument.routes` 为 `pub(crate)` 字段，外部集成测试只通过 `Client` 公共入口验证。
+6. 地图视图的端口连接标记也同步按“已加入 Net 或为线路端点”判断（与单线图状态一致）。
+
+### 未做/未验证
+
+- 浏览器验收只覆盖 headless Edge/SwiftShader、单个文档、两个发电机加母线的放置、接线和拖动；未逐项注入所有异常几何、多文档切换与资源包重载场景（由单元测试覆盖）。
+- 没有修改 `doc/archived/client-game-basic-rendering.md` 相关的既有工作区移动；该文件变更在本轮开始前已存在，未纳入本次提交。
+
 ## 本轮：客户端连接与基础游玩
 
 ### 状态

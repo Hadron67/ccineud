@@ -2951,7 +2951,6 @@ mod tests {
     use ccineud_core::scheme::Scheme;
     use ccineud_core::world::Circuit;
     use ccineud_util::id::Id;
-    use ccineud_util::math::Vec2;
 
     use super::{CircuitBindings, OutputTarget, StepControl, WorldCircuit};
 
@@ -3270,14 +3269,7 @@ mod tests {
             .find("line.overhead")
             .expect("`line.overhead` is in the builtin pack");
         let line = world
-            .add_line(
-                proto,
-                port(from, 0),
-                port(to, 0),
-                Vec::new(),
-                Vec::new(),
-                vec![Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0)],
-            )
+            .add_line(proto, port(from, 0), port(to, 0), Vec::new(), Vec::new())
             .expect("line placement");
         (world, from, to, line)
     }
@@ -3402,14 +3394,7 @@ mod tests {
             .find("line.overhead")
             .expect("builtin line");
         let line = world
-            .add_line(
-                proto,
-                port(from, 0),
-                port(to, 0),
-                Vec::new(),
-                Vec::new(),
-                vec![Vec2::ZERO, Vec2::ZERO],
-            )
+            .add_line(proto, port(from, 0), port(to, 0), Vec::new(), Vec::new())
             .expect("line placement");
         assert_eq!(world.line_length_m(line), Some(0.0));
 
@@ -3472,14 +3457,7 @@ mod tests {
             .find("line.overhead")
             .expect("builtin line");
         let line = world
-            .add_line(
-                proto,
-                port(from, 0),
-                port(to, 0),
-                Vec::new(),
-                Vec::new(),
-                vec![Vec2::new(0.0, 0.0), Vec2::new(9.0, 0.0)],
-            )
+            .add_line(proto, port(from, 0), port(to, 0), Vec::new(), Vec::new())
             .expect("line placement");
 
         let mut circuit =

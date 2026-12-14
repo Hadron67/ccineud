@@ -89,12 +89,6 @@ pub fn apply_world_update(
                 .set_element_schematic(handle, placement)
                 .map_err(world_failure)
         }
-        WorldUpdate::LineSchematic { line, bends } => {
-            let handle = resolve_line(ids, line)?;
-            world
-                .set_line_schematic(handle, bends)
-                .map_err(world_failure)
-        }
         WorldUpdate::LineName { line, name } => {
             let handle = resolve_line(ids, line)?;
             world.set_line_name(handle, name).map_err(world_failure)
@@ -144,7 +138,6 @@ pub fn apply_world_update(
             waypoints,
             params,
             name,
-            schematic,
             group,
             line,
         } => {
@@ -173,7 +166,7 @@ pub fn apply_world_update(
                 }
             }
             let handle = world
-                .add_line(proto, from, to, world_waypoints, params, schematic)
+                .add_line(proto, from, to, world_waypoints, params)
                 .map_err(world_failure)?;
             ids.lines.bind(handle, line);
             world.set_line_name(handle, name).map_err(world_failure)?;
@@ -542,7 +535,6 @@ mod tests {
             waypoints: Vec::new(),
             params: Vec::new(),
             name: text(""),
-            schematic: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)],
             group: None,
             line,
         }
@@ -745,7 +737,6 @@ mod tests {
                 }],
                 params: Vec::new(),
                 name: text("main"),
-                schematic: vec![Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0)],
                 group: Some(group_id),
                 line: line_id,
             },
@@ -779,10 +770,6 @@ mod tests {
         );
         assert_eq!(line.params, vec![Value::F64(2.0)]);
         assert_eq!(line.display_name.as_ref(), "main");
-        assert_eq!(
-            line.schematic,
-            vec![Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0)]
-        );
         let group_handle = ids.resolve_line_group(group_id).unwrap();
         assert_eq!(line.group, Some(group_handle));
         assert_eq!(
@@ -825,7 +812,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: text(""),
-                    schematic: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)],
                     group: None,
                     line: ObjId::new(1),
                 },
@@ -885,21 +871,6 @@ mod tests {
                 .display_name
                 .as_ref(),
             "l1"
-        );
-
-        let route = vec![Vec2::new(0.0, 0.0), Vec2::new(4.0, 4.0)];
-        apply_world_update(
-            &mut world,
-            &mut ids,
-            WorldUpdate::LineSchematic {
-                line: line_id,
-                bends: route.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            world.data.lines.get(line_handle.index()).unwrap().schematic,
-            route
         );
 
         apply_world_update(

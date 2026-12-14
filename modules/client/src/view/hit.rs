@@ -24,10 +24,10 @@ use ccineud_util::math::{Rect, Vec2};
 
 use crate::gfx::Mat4;
 use crate::resources::Resources;
+use crate::schematic::geometry::{element_symbol, schematic_port_anchor, transform_schematic};
 use crate::view::{
-    element_symbol, ground_under, grow_rect, project, rect_is_finite, schematic_port_anchor,
-    transform_schematic, transform_world_point, valid_pane, view_projection, Hit, ViewDocument,
-    ViewKind, ViewState,
+    ground_under, grow_rect, project, rect_is_finite, transform_world_point, valid_pane,
+    view_projection, Hit, ViewDocument, ViewKind, ViewState,
 };
 
 /// Screen-space radius of an external port hit, in logical pixels.
@@ -164,9 +164,8 @@ fn pick_map(
 /// Hit test of the single-line view through an already built projection.
 ///
 /// Ports are tested before bodies exactly as on the map. A body without a
-/// symbol uses a small screen box around its placement; lines test the stored
-/// `Line::schematic` polyline and the two connector segments from the endpoint
-/// symbol anchors to the route ends. There is no terrain in this view.
+/// symbol uses a small screen box around its placement; lines test the derived
+/// route of their own `Line` table entry. There is no terrain in this view.
 fn pick_schematic(
     projection: &Mat4,
     viewport: Rect,
@@ -224,40 +223,18 @@ fn pick_schematic(
         }
     }
 
-    for (index, line) in world.data.lines.iter() {
+    for (index, _) in world.data.lines.iter() {
         let id = Id::new(index);
-        let (Some(first), Some(last)) = (line.schematic.first(), line.schematic.last()) else {
+        let Some(route) = document.routes.line_route(id) else {
             continue;
         };
-        if let Some(anchor) = schematic_port_anchor(world, resources, line.from_port) {
-            if segment_hit(
-                projection,
-                viewport,
-                pos,
-                schematic_point(anchor),
-                schematic_point(*first),
-            ) {
-                return Some(Hit::Line(id));
-            }
-        }
-        for pair in line.schematic.windows(2) {
+        for pair in route.windows(2) {
             if segment_hit(
                 projection,
                 viewport,
                 pos,
                 schematic_point(pair[0]),
                 schematic_point(pair[1]),
-            ) {
-                return Some(Hit::Line(id));
-            }
-        }
-        if let Some(anchor) = schematic_port_anchor(world, resources, line.to_port) {
-            if segment_hit(
-                projection,
-                viewport,
-                pos,
-                schematic_point(*last),
-                schematic_point(anchor),
             ) {
                 return Some(Hit::Line(id));
             }
@@ -337,11 +314,12 @@ mod tests {
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;
 
-    use super::pick;
+    use super::{pick, schematic_point};
     use crate::resources::Resources;
+    use crate::schematic::geometry::transform_schematic;
+    use crate::schematic::SchematicRoutes;
     use crate::view::{
-        grow_rect, project, transform_schematic, view_projection, Hit, ViewCamera, ViewDocument,
-        ViewKind, ViewState,
+        grow_rect, project, view_projection, Hit, ViewCamera, ViewDocument, ViewKind, ViewState,
     };
 
     fn pane(width: f32, height: f32) -> Rect {
@@ -354,6 +332,7 @@ mod tests {
             ids,
             frame: None,
             diagnostics: &[],
+            routes: crate::schematic::empty_test_routes(),
         }
     }
 
@@ -585,14 +564,7 @@ mod tests {
             port: ElementPort::new(0),
         };
         let line = world
-            .add_line(
-                line_proto,
-                from_port,
-                to_port,
-                Vec::new(),
-                Vec::new(),
-                vec![Vec2::new(0.2, 0.0), Vec2::new(9.8, 0.0)],
-            )
+            .add_line(line_proto, from_port, to_port, Vec::new(), Vec::new())
             .expect("the test line is valid");
         let resources = resources_with(test_model(), test_symbol());
         (world, resources, line)
@@ -686,6 +658,93 @@ mod tests {
             .scale(20.0);
         let outside = screen + offset;
         assert_eq!(pick(&view, viewport, document, &resources, outside), None);
+    }
+
+    #[test]
+    fn a_schematic_line_is_picked_on_its_derived_route() {
+        let mut world = World::new(behavior_pack());
+        let (element_proto, line_proto) = {
+            let pack = world.behavior_pack();
+            (
+                pack.element_def.find("test.element").unwrap(),
+                pack.line_def.find("test.line").unwrap(),
+            )
+        };
+        let from = world
+            .add_element(
+                element_proto,
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement {
+                    pos: Vec2::new(-5.0, 0.0),
+                    yaw: 0.0,
+                },
+            )
+            .expect("the test element is valid");
+        let to = world
+            .add_element(
+                element_proto,
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement {
+                    pos: Vec2::new(5.0, 0.0),
+                    yaw: 0.0,
+                },
+            )
+            .expect("the test element is valid");
+        let line = world
+            .add_line(
+                line_proto,
+                ElementPortRef {
+                    element: from,
+                    port: ElementPort::new(0),
+                },
+                ElementPortRef {
+                    element: to,
+                    port: ElementPort::new(0),
+                },
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("the test line is valid");
+        let resources = resources_with(test_model(), test_symbol());
+        let ids = DocumentIds::new();
+        let mut routes = SchematicRoutes::new();
+        routes.refresh(&world, &resources, None);
+        let route = routes
+            .line_route(line)
+            .expect("the line has a derived route")
+            .to_vec();
+        let document = ViewDocument {
+            world: &world,
+            ids: &ids,
+            frame: None,
+            diagnostics: &[],
+            routes: &routes,
+        };
+        let viewport = pane(800.0, 600.0);
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        let longest = route
+            .windows(2)
+            .max_by(|a, b| (a[1] - a[0]).length().total_cmp(&(b[1] - b[0]).length()))
+            .expect("the route has segments");
+        let midpoint = (longest[0] + longest[1]).scale(0.5);
+        view.schematic_camera = ViewCamera {
+            center: midpoint,
+            zoom: 20.0,
+        };
+        let projection = view_projection(&view, viewport, document, &resources);
+        let screen = project(&projection, viewport, schematic_point(midpoint))
+            .expect("the route midpoint is visible");
+        assert_eq!(
+            pick(&view, viewport, document, &resources, screen),
+            Some(Hit::Line(line))
+        );
+
+        // A point on an empty part of the canvas selects nothing.
+        assert_eq!(
+            pick(&view, viewport, document, &resources, Vec2::new(1.0, 1.0)),
+            None
+        );
     }
 
     #[test]
