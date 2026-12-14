@@ -17,8 +17,10 @@
 //!   and are not built here.
 //!
 //! Rules that hold everywhere:
-//! * no I/O, no wall clock, no threads, no random numbers, no platform APIs;
-//!   the crate compiles for wasm unchanged;
+//! * no concrete implementation of I/O, wall clock, threads, random numbers or
+//!   platform APIs; interface declarations such as the file-system
+//!   request/event contract are allowed, with their implementations living in
+//!   the platform crates. The crate compiles for wasm unchanged;
 //! * only the standard library plus [`ccineud_util`] are used, so there is one
 //!   definition of every wire type instead of one per side;
 //! * content is descriptive: the engine dispatches on tags and expressions, never
