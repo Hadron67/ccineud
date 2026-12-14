@@ -1085,6 +1085,119 @@ pub(crate) fn push_segment(
     vertices.extend_from_slice(&[corner(a), corner(c), corner(d)]);
 }
 
+/// Limit of a miter corner measured from the vertex, in multiples of the
+/// stroke half width. Corners beyond it fall back to a bevel.
+const MITER_LIMIT: f32 = 4.0;
+
+/// Appends a polyline stroked with `width` in the current space.
+///
+/// Every segment becomes a quad and adjacent segments share the intersection
+/// of their offset edges as the corner vertex, so a bent stroke closes with a
+/// sharp corner instead of leaving a notch. Open ends are cut flat at their
+/// endpoints; a path whose last point repeats its first is closed and joins
+/// its last and first segments. Parallel segments and corners beyond
+/// [`MITER_LIMIT`] half widths fall back to a bevel.
+pub(crate) fn push_stroke(
+    vertices: &mut Vec<Vertex>,
+    points: &[Vec2<f32>],
+    width: f32,
+    closed: bool,
+    color: Rgba,
+) {
+    let mut path: Vec<Vec2<f32>> = Vec::with_capacity(points.len());
+    for &point in points {
+        if path.last() != Some(&point) {
+            path.push(point);
+        }
+    }
+    let mut closed = closed;
+    if path.len() > 2 && path.first() == path.last() {
+        path.pop();
+        closed = true;
+    }
+    let count = path.len();
+    if count < 2 || !width.is_finite() || width <= 0.0 {
+        return;
+    }
+    let half = width * 0.5;
+    let segment = |index: usize| {
+        let from = path[index];
+        let to = path[(index + 1) % count];
+        let direction = (to - from).normalize_or_zero();
+        (direction, direction.perpendicular())
+    };
+    let segments = if closed { count } else { count - 1 };
+    // Miter point of each vertex per side; `None` means an open end or a
+    // beveled corner, where each segment keeps its own offset.
+    let mut left: Vec<Option<Vec2<f32>>> = vec![None; count];
+    let mut right: Vec<Option<Vec2<f32>>> = vec![None; count];
+    let corner = |point: Vec2<f32>| Vertex {
+        pos: Vec4::point(point.x, point.y, 0.0),
+        color,
+    };
+    for index in 0..count {
+        let has_previous = closed || index > 0;
+        let has_next = closed || index + 1 < count;
+        if !has_previous || !has_next {
+            continue;
+        }
+        let (previous_direction, previous_normal) = segment((index + count - 1) % count);
+        let (next_direction, next_normal) = segment(index);
+        for (side, slot) in [(1.0, &mut left), (-1.0, &mut right)] {
+            let previous_offset = previous_normal.scale(half * side);
+            let next_offset = next_normal.scale(half * side);
+            match miter_point(
+                path[index],
+                previous_offset,
+                previous_direction,
+                next_offset,
+                next_direction,
+                half,
+            ) {
+                Some(point) => slot[index] = Some(point),
+                None => vertices.extend_from_slice(&[
+                    corner(path[index]),
+                    corner(path[index] + previous_offset),
+                    corner(path[index] + next_offset),
+                ]),
+            }
+        }
+    }
+    for index in 0..segments {
+        let (_, normal) = segment(index);
+        let start = index;
+        let end = (index + 1) % count;
+        let offset = normal.scale(half);
+        let start_left = left[start].unwrap_or(path[start] + offset);
+        let start_right = right[start].unwrap_or(path[start] - offset);
+        let end_left = left[end].unwrap_or(path[end] + offset);
+        let end_right = right[end].unwrap_or(path[end] - offset);
+        vertices.extend_from_slice(&[corner(start_left), corner(end_left), corner(end_right)]);
+        vertices.extend_from_slice(&[corner(start_left), corner(end_right), corner(start_right)]);
+    }
+}
+
+/// Intersection of the two offset edges at `vertex`, or `None` when they are
+/// parallel or the corner exceeds the miter limit.
+fn miter_point(
+    vertex: Vec2<f32>,
+    previous_offset: Vec2<f32>,
+    previous_direction: Vec2<f32>,
+    next_offset: Vec2<f32>,
+    next_direction: Vec2<f32>,
+    half_width: f32,
+) -> Option<Vec2<f32>> {
+    let denominator =
+        previous_direction.x * next_direction.y - previous_direction.y * next_direction.x;
+    if denominator.abs() < 1e-6 {
+        return None;
+    }
+    let delta = next_offset - previous_offset;
+    let distance = (delta.x * next_direction.y - delta.y * next_direction.x) / denominator;
+    let point = vertex + previous_offset + previous_direction.scale(distance);
+    ((point - vertex).length() <= MITER_LIMIT * half_width).then_some(point)
+}
+
 /// Appends the two triangles of an axis-aligned rectangle in the current space.
 pub(crate) fn push_rect(vertices: &mut Vec<Vertex>, rect: Rect, color: Rgba) {
     let corner = |pos: Vec2<f32>| Vertex {
@@ -1107,15 +1220,7 @@ pub(crate) fn push_rect_outline(vertices: &mut Vec<Vertex>, rect: Rect, width: f
         rect.max,
         Vec2::new(rect.min.x, rect.max.y),
     ];
-    for index in 0..4 {
-        push_segment(
-            vertices,
-            corners[index],
-            corners[(index + 1) % 4],
-            width,
-            color,
-        );
-    }
+    push_stroke(vertices, &corners, width, true, color);
 }
 
 /// Rectangle the view of one document is drawn in.
@@ -1205,10 +1310,10 @@ pub(crate) fn draw_triangles(host: &mut dyn RenderApi, vertices: &[Vertex]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        content_bounds, depth_range, ground_under, project, screen_to_ndc, unproject_ground,
-        valid_pane, ViewCamera, ViewDocument, ViewKind, ViewState,
+        content_bounds, depth_range, ground_under, project, push_stroke, screen_to_ndc,
+        unproject_ground, valid_pane, ViewCamera, ViewDocument, ViewKind, ViewState,
     };
-    use crate::gfx::Mat4;
+    use crate::gfx::{Mat4, Vertex};
     use crate::input::{InputEvent, InputState, Modifiers, PointerButton};
     use crate::resources::Resources;
     use ccineud_common::math::Vec3;
@@ -1219,10 +1324,24 @@ mod tests {
         BehaviorPack, ContentHash, Registry, RegistryId, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::World;
-    use ccineud_util::math::{Rect, Vec2};
+    use ccineud_util::math::{Rect, Rgba, Vec2};
 
     fn pane(width: f32, height: f32) -> Rect {
         Rect::from_corners(Vec2::ZERO, Vec2::new(width, height))
+    }
+
+    fn covered(vertices: &[Vertex], point: Vec2<f32>) -> bool {
+        let edge = |from: Vec2<f32>, to: Vec2<f32>| {
+            (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x)
+        };
+        vertices.chunks_exact(3).any(|triangle| {
+            let corner = |vertex: &Vertex| Vec2::new(vertex.pos.x, vertex.pos.y);
+            let ab = edge(corner(&triangle[0]), corner(&triangle[1]));
+            let bc = edge(corner(&triangle[1]), corner(&triangle[2]));
+            let ca = edge(corner(&triangle[2]), corner(&triangle[0]));
+            let eps = 1e-6;
+            (ab >= -eps && bc >= -eps && ca >= -eps) || (ab <= eps && bc <= eps && ca <= eps)
+        })
     }
 
     fn empty_world() -> World {
@@ -1756,5 +1875,104 @@ mod tests {
         let world = empty_world();
         let ids = DocumentIds::new();
         assert!(!view.fit_once(Rect::EMPTY, document(&world, &ids)));
+    }
+
+    #[test]
+    fn a_joined_stroke_closes_a_corner_at_its_miter_point() {
+        let mut vertices = Vec::new();
+        push_stroke(
+            &mut vertices,
+            &[
+                Vec2::new(-1.0, 0.0),
+                Vec2::new(0.0, 0.0),
+                Vec2::new(0.0, 1.0),
+            ],
+            0.1,
+            false,
+            Rgba::rgb(0, 0, 0),
+        );
+        let half = 0.05;
+        assert!(
+            covered(&vertices, Vec2::new(0.95 * half, -0.9 * half)),
+            "the outer corner reaches the miter point"
+        );
+        assert!(
+            !covered(&vertices, Vec2::new(1.1 * half, -1.1 * half)),
+            "the corner is not rounded past the miter point"
+        );
+        assert!(
+            covered(&vertices, Vec2::new(-0.5, 0.0)),
+            "the segment itself is covered"
+        );
+        assert!(
+            !covered(&vertices, Vec2::new(-1.0 - 0.1 * half, 0.0)),
+            "an open end is cut flat at its endpoint"
+        );
+    }
+
+    #[test]
+    fn a_closed_stroke_joins_its_last_and_first_segments() {
+        let mut vertices = Vec::new();
+        push_stroke(
+            &mut vertices,
+            &[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+            ],
+            0.1,
+            true,
+            Rgba::rgb(0, 0, 0),
+        );
+        let half = 0.05;
+        assert!(
+            covered(&vertices, Vec2::new(1.0 + 0.9 * half, 1.0 + 0.9 * half)),
+            "the closing corner is joined like the others"
+        );
+        assert!(
+            covered(&vertices, Vec2::new(-0.9 * half, -0.9 * half)),
+            "the seam between the last and first segments is covered"
+        );
+    }
+
+    #[test]
+    fn a_stroke_drops_degenerate_input() {
+        let mut vertices = Vec::new();
+        push_stroke(
+            &mut vertices,
+            &[Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)],
+            0.1,
+            false,
+            Rgba::rgb(0, 0, 0),
+        );
+        push_stroke(
+            &mut vertices,
+            &[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(2.0, 0.0),
+            ],
+            0.0,
+            false,
+            Rgba::rgb(0, 0, 0),
+        );
+        assert!(vertices.is_empty());
+
+        push_stroke(
+            &mut vertices,
+            &[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, 0.0),
+            ],
+            0.1,
+            false,
+            Rgba::rgb(0, 0, 0),
+        );
+        assert!(!vertices.is_empty());
+        assert!(vertices
+            .iter()
+            .all(|vertex| vertex.pos.x.is_finite() && vertex.pos.y.is_finite()));
     }
 }

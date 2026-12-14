@@ -21,12 +21,12 @@ use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
-use crate::gfx::{screen_transform, Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
+use crate::gfx::{screen_transform, Mat4, RenderApi, TextAlign, TextRun, Vec4, Vertex};
 use crate::resources::Resources;
 use crate::view::{
-    draw_triangles, element_symbol, push_rect, push_rect_outline, push_segment,
-    schematic_port_anchor, transform_schematic, valid_pane, view_projection, Draft, Hit, Selection,
-    ViewDocument, ViewKind, ViewState,
+    draw_triangles, element_symbol, grow_rect, push_rect, push_rect_outline, push_segment,
+    push_stroke, schematic_port_anchor, transform_schematic, valid_pane, view_projection, Draft,
+    Hit, Selection, ViewDocument, ViewKind, ViewState,
 };
 
 /// Number of segments of a replayed circle and of the fan filling it.
@@ -40,6 +40,10 @@ const PORT_HALF_SIZE: f32 = 0.08;
 
 /// Stroke width of overlays, outlines and draft geometry, in schematic metres.
 const OVERLAY_WIDTH: f32 = 0.06;
+
+/// Stroke width of line routes and their terminal connectors, in schematic
+/// metres; equal to the built-in symbol ink so the two meet seamlessly.
+const ROUTE_WIDTH: f32 = 0.06;
 
 /// Zoom in logical pixels per metre below which only selected or hovered
 /// objects show their labels.
@@ -145,25 +149,20 @@ pub(crate) fn render(
 
 /// Draws the routes, the element-to-line connectors and the terminal nodes.
 ///
-/// A server-derived route only spans the space between elements, so the
-/// connector from each resolved port anchor to the first or last route point is
-/// what makes the line reach the terminal. An unresolved endpoint skips only
-/// its own connector; the stored route is still drawn.
+/// The visible ink of a line is [`line_ink`]: the stored route clipped to the
+/// outside of the endpoint symbols, extended by the connector to each resolved
+/// port anchor. An unresolved endpoint skips only its own connector; the
+/// stored route is still drawn.
 fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
-    let mut segments = Vec::new();
+    let mut ink = Vec::new();
     let mut nodes = Vec::new();
     for (_, line) in world.data.lines.iter() {
-        for pair in line.schematic.windows(2) {
-            push_line(&mut segments, pair[0], pair[1], INK);
+        let path = line_ink(world, resources, line);
+        if !path.is_empty() {
+            push_stroke(&mut ink, &path, ROUTE_WIDTH, false, INK);
         }
         let from_anchor = schematic_port_anchor(world, resources, line.from_port);
         let to_anchor = schematic_port_anchor(world, resources, line.to_port);
-        if let (Some(anchor), Some(first)) = (from_anchor, line.schematic.first()) {
-            push_line(&mut segments, anchor, *first, INK);
-        }
-        if let (Some(anchor), Some(last)) = (to_anchor, line.schematic.last()) {
-            push_line(&mut segments, anchor, *last, INK);
-        }
         if let Some(pos) = from_anchor.or_else(|| line.schematic.first().copied()) {
             push_rect(&mut nodes, square(pos, NODE_HALF_SIZE), INK);
         }
@@ -171,10 +170,98 @@ fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
             push_rect(&mut nodes, square(pos, NODE_HALF_SIZE), INK);
         }
     }
-    if !segments.is_empty() {
-        host.draw(Primitive::Lines, &segments);
-    }
+    draw_triangles(host, &ink);
     draw_triangles(host, &nodes);
+}
+
+/// Visible ink path of one line in schematic metres.
+///
+/// The stored route is clipped to the outside of the endpoint symbols, so a
+/// route derived from element centres does not cross the symbol art. The
+/// connector from each resolved port anchor to the clipped route end makes the
+/// wire reach its terminal. Missing symbols skip their clipping and missing
+/// anchors skip their connector.
+fn line_ink(world: &World, resources: &Resources, line: &Line) -> Vec<Vec2<f32>> {
+    if line.schematic.is_empty() {
+        return Vec::new();
+    }
+    let mut route = line.schematic.clone();
+    if let Some(bounds) = endpoint_bounds(world, resources, line.from_port) {
+        trim_route_start(&mut route, bounds);
+    }
+    if let Some(bounds) = endpoint_bounds(world, resources, line.to_port) {
+        route.reverse();
+        trim_route_start(&mut route, bounds);
+        route.reverse();
+    }
+    let mut path = Vec::with_capacity(route.len() + 2);
+    if let Some(anchor) = schematic_port_anchor(world, resources, line.from_port) {
+        path.push(anchor);
+    }
+    path.extend_from_slice(&route);
+    if let Some(anchor) = schematic_port_anchor(world, resources, line.to_port) {
+        path.push(anchor);
+    }
+    path
+}
+
+/// Axis-aligned schematic rectangle around the symbol of one endpoint.
+fn endpoint_bounds(world: &World, resources: &Resources, port: ElementPortRef) -> Option<Rect> {
+    let element = world.data.elements.get(port.element.index())?;
+    let bounds = element_symbol(world, resources, port.element)?.bounds;
+    let mut rect = Rect::EMPTY;
+    for corner in [
+        bounds.min,
+        Vec2::new(bounds.min.x, bounds.max.y),
+        Vec2::new(bounds.max.x, bounds.min.y),
+        bounds.max,
+    ] {
+        grow_rect(&mut rect, transform_schematic(element.schematic, corner));
+    }
+    Some(rect)
+}
+
+/// Removes the leading part of a route that lies inside `bounds`, leaving the
+/// point where the route leaves it.
+fn trim_route_start(points: &mut Vec<Vec2<f32>>, bounds: Rect) {
+    loop {
+        let Some(&first) = points.first() else {
+            return;
+        };
+        if !bounds.contains(first) {
+            return;
+        }
+        let Some(&second) = points.get(1) else {
+            points.clear();
+            return;
+        };
+        if bounds.contains(second) {
+            points.remove(0);
+            continue;
+        }
+        points[0] = rect_exit_point(first, second, bounds);
+        return;
+    }
+}
+
+/// Point where the segment from a point inside `rect` leaves it towards a
+/// point outside.
+fn rect_exit_point(inside: Vec2<f32>, outside: Vec2<f32>, rect: Rect) -> Vec2<f32> {
+    let delta = outside - inside;
+    let mut exit = 1.0f32;
+    if delta.x > 0.0 {
+        exit = exit.min((rect.max.x - inside.x) / delta.x);
+    }
+    if delta.x < 0.0 {
+        exit = exit.min((rect.min.x - inside.x) / delta.x);
+    }
+    if delta.y > 0.0 {
+        exit = exit.min((rect.max.y - inside.y) / delta.y);
+    }
+    if delta.y < 0.0 {
+        exit = exit.min((rect.min.y - inside.y) / delta.y);
+    }
+    Vec2::new(inside.x + delta.x * exit, inside.y + delta.y * exit)
 }
 
 /// Draws every element symbol, port marker or placeholder.
@@ -300,7 +387,7 @@ fn replay_shape(
                 vertices.clear();
                 for subpath in &subpaths {
                     if let Some(style) = stroke {
-                        push_polyline(&mut vertices, subpath, style.width, style.color);
+                        push_stroke(&mut vertices, subpath, style.width, false, style.color);
                     }
                 }
                 draw_triangles(host, &vertices);
@@ -361,17 +448,21 @@ fn push_circle(
     if !radius.is_finite() || radius <= 0.0 {
         return;
     }
-    let mut ring = Vec::with_capacity(CIRCLE_SEGMENTS);
-    for index in 0..CIRCLE_SEGMENTS {
-        let angle = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
-        let point = Vec2::new(
-            centre.x + radius * angle.cos(),
-            centre.y + radius * angle.sin(),
-        );
-        ring.push(transform_schematic(placement, point));
-    }
+    let ring = |ring_radius: f32| -> Vec<Vec2<f32>> {
+        (0..CIRCLE_SEGMENTS)
+            .map(|index| {
+                let angle = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
+                let point = Vec2::new(
+                    centre.x + ring_radius * angle.cos(),
+                    centre.y + ring_radius * angle.sin(),
+                );
+                transform_schematic(placement, point)
+            })
+            .collect()
+    };
     let centre = transform_schematic(placement, centre);
     if let Some(color) = fill {
+        let ring = ring(radius);
         for index in 0..CIRCLE_SEGMENTS {
             let next = (index + 1) % CIRCLE_SEGMENTS;
             vertices.extend_from_slice(&[
@@ -382,9 +473,18 @@ fn push_circle(
         }
     }
     if let Some(style) = stroke {
+        let outer = ring(radius + style.width * 0.5);
+        let inner = ring((radius - style.width * 0.5).max(0.0));
         for index in 0..CIRCLE_SEGMENTS {
             let next = (index + 1) % CIRCLE_SEGMENTS;
-            push_segment(vertices, ring[index], ring[next], style.width, style.color);
+            vertices.extend_from_slice(&[
+                vertex(outer[index], style.color),
+                vertex(outer[next], style.color),
+                vertex(inner[next], style.color),
+                vertex(outer[index], style.color),
+                vertex(inner[next], style.color),
+                vertex(inner[index], style.color),
+            ]);
         }
     }
 }
@@ -527,11 +627,12 @@ fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resourc
         return;
     };
     let mut vertices = Vec::new();
-    let mut last = anchor;
+    let mut path = vec![anchor];
     for point in points {
-        push_segment(&mut vertices, last, *point, OVERLAY_WIDTH, INK);
-        last = *point;
+        path.push(*point);
     }
+    push_stroke(&mut vertices, &path, OVERLAY_WIDTH, false, INK);
+    let last = path.last().copied().unwrap_or(anchor);
     push_rect(
         &mut vertices,
         square(anchor, PORT_HALF_SIZE * 1.5),
@@ -553,7 +654,8 @@ fn draw_overlay(host: &mut dyn RenderApi, view: &ViewState, world: &World, resou
             Selection::Element(id) => elements_overlay(&mut vertices, world, resources, *id),
             Selection::Line(id) => {
                 if let Some(line) = world.data.lines.get(id.index()) {
-                    push_polyline(&mut vertices, &line.schematic, OVERLAY_WIDTH, SELECTION_INK);
+                    let path = line_ink(world, resources, line);
+                    push_stroke(&mut vertices, &path, OVERLAY_WIDTH, false, SELECTION_INK);
                 }
             }
         }
@@ -561,7 +663,8 @@ fn draw_overlay(host: &mut dyn RenderApi, view: &ViewState, world: &World, resou
     if let Some(Hit::Line(id)) = view.hover {
         if !view.selection.contains(&Selection::Line(id)) {
             if let Some(line) = world.data.lines.get(id.index()) {
-                push_polyline(&mut vertices, &line.schematic, OVERLAY_WIDTH, HOVER_INK);
+                let path = line_ink(world, resources, line);
+                push_stroke(&mut vertices, &path, OVERLAY_WIDTH, false, HOVER_INK);
             }
         }
     }
@@ -658,22 +761,6 @@ fn draw_labels(
             TextAlign::Center,
             INK,
         );
-    }
-}
-
-/// Appends one segment to a `Primitive::Lines` batch.
-fn push_line(vertices: &mut Vec<Vertex>, from: Vec2<f32>, to: Vec2<f32>, color: Rgba) {
-    if from == to {
-        return;
-    }
-    vertices.push(vertex(from, color));
-    vertices.push(vertex(to, color));
-}
-
-/// Appends one stroked polyline of `width` in the current space.
-fn push_polyline(vertices: &mut Vec<Vertex>, points: &[Vec2<f32>], width: f32, color: Rgba) {
-    for pair in points.windows(2) {
-        push_segment(vertices, pair[0], pair[1], width, color);
     }
 }
 
@@ -778,7 +865,7 @@ fn draw_label(
 mod tests {
     use std::collections::HashSet;
 
-    use super::render;
+    use super::{line_ink, render};
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::resources::Resources;
     use crate::view::{element_symbol, ViewDocument, ViewKind, ViewState};
@@ -971,26 +1058,33 @@ mod tests {
         }
     }
 
-    fn close(left: f32, right: f32) -> bool {
-        (left - right).abs() < 1e-5
+    /// Whether the drawn view geometry covers `point`, ignoring the paper
+    /// batch submitted before it.
+    fn covered(api: &RecordingApi, point: Vec2<f32>) -> bool {
+        api.triangles
+            .iter()
+            .skip(1)
+            .flat_map(|batch| batch.chunks_exact(3))
+            .any(|triangle| {
+                let corner = |vertex: &Vertex| Vec2::new(vertex.pos.x, vertex.pos.y);
+                in_triangle(
+                    point,
+                    corner(&triangle[0]),
+                    corner(&triangle[1]),
+                    corner(&triangle[2]),
+                )
+            })
     }
 
-    fn has_segment(api: &RecordingApi, from: Vec2<f32>, to: Vec2<f32>) -> bool {
-        api.lines
-            .iter()
-            .flat_map(|batch| batch.chunks_exact(2))
-            .any(|pair| {
-                let start = Vec2::new(pair[0].pos.x, pair[0].pos.y);
-                let end = Vec2::new(pair[1].pos.x, pair[1].pos.y);
-                (close(start.x, from.x)
-                    && close(start.y, from.y)
-                    && close(end.x, to.x)
-                    && close(end.y, to.y))
-                    || (close(start.x, to.x)
-                        && close(start.y, to.y)
-                        && close(end.x, from.x)
-                        && close(end.y, from.y))
-            })
+    fn in_triangle(point: Vec2<f32>, a: Vec2<f32>, b: Vec2<f32>, c: Vec2<f32>) -> bool {
+        let edge = |from: Vec2<f32>, to: Vec2<f32>| {
+            (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x)
+        };
+        let ab = edge(a, b);
+        let bc = edge(b, c);
+        let ca = edge(c, a);
+        let eps = 1e-6;
+        (ab >= -eps && bc >= -eps && ca >= -eps) || (ab <= eps && bc <= eps && ca <= eps)
     }
 
     #[test]
@@ -1079,17 +1173,18 @@ mod tests {
             document(&world, &ids),
             &resources,
         );
+        assert!(api.lines.is_empty(), "the view draws only triangles");
         assert!(
-            api.triangles.iter().any(|batch| batch.len() == 3),
-            "the filled path is one triangle"
+            covered(&api, Vec2::new(0.0, 0.1)),
+            "the filled path covers its interior"
         );
         assert!(
-            api.triangles.iter().any(|batch| batch.len() == 12),
-            "the two path edges are two quads"
+            covered(&api, Vec2::new(-0.25, 0.25)),
+            "the path stroke covers its edge"
         );
         assert!(
-            api.triangles.iter().any(|batch| batch.len() == 216),
-            "the circle is a 24-triangle fan plus 24 stroke quads"
+            covered(&api, Vec2::new(0.26, 0.0)),
+            "the circle stroke reaches its outer radius"
         );
         assert_eq!(api.texts, vec![String::from("T")]);
     }
@@ -1182,15 +1277,17 @@ mod tests {
                 RegistryId::new(0),
                 ElementPortRef {
                     element: left,
-                    port: ElementPort::new(0),
+                    port: ElementPort::new(1),
                 },
                 ElementPortRef {
                     element: right,
-                    port: ElementPort::new(1),
+                    port: ElementPort::new(0),
                 },
                 Vec::new(),
                 Vec::new(),
-                vec![Vec2::new(-3.0, 0.0), Vec2::new(3.0, 0.0)],
+                // The server derives routes from the element centres, which
+                // lie inside the symbols.
+                vec![Vec2::new(-5.0, 0.0), Vec2::new(5.0, 0.0)],
             )
             .expect("the endpoints and the route are valid");
 
@@ -1204,17 +1301,33 @@ mod tests {
             document(&world, &ids),
             &resources,
         );
+        assert!(api.lines.is_empty(), "the wire is drawn with triangles");
+        let line = world.data.lines.get(0).expect("the line exists");
         assert!(
-            has_segment(&api, Vec2::new(-6.0, 0.0), Vec2::new(-3.0, 0.0)),
-            "the left connector reaches the first route point"
+            covered(&api, Vec2::new(-4.0, 0.0)),
+            "the connector starts at the port anchor"
         );
         assert!(
-            has_segment(&api, Vec2::new(3.0, 0.0), Vec2::new(6.0, 0.0)),
-            "the right connector reaches the last route point"
+            covered(&api, Vec2::new(0.0, 0.0)),
+            "the route itself is drawn"
         );
         assert!(
-            has_segment(&api, Vec2::new(-3.0, 0.0), Vec2::new(3.0, 0.0)),
-            "the stored route itself is drawn"
+            covered(&api, Vec2::new(4.0, 0.0)),
+            "the connector ends at the port anchor"
+        );
+        assert!(
+            !covered(&api, Vec2::new(-5.0, 0.0)),
+            "the wire does not run into the symbol"
+        );
+        assert_eq!(
+            line_ink(&world, &resources, line),
+            vec![
+                Vec2::new(-4.0, 0.0),
+                Vec2::new(-3.0, 0.0),
+                Vec2::new(3.0, 0.0),
+                Vec2::new(4.0, 0.0),
+            ],
+            "the route is clipped to the symbol bounds and joined to the anchors"
         );
     }
 }
