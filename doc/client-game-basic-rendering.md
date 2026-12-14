@@ -75,11 +75,11 @@
 | `workspace.rs` | 只做镜像：把权威 `WorldUpdate` 变成某个 `GameScreenData` 的 `world`/`ids` 的结构更新；不画图、不处理输入、不分配身份 |
 | `shell.rs` 的 `GameScreenData` | 每文档的纯数据：`World`、身份表、最后一帧、诊断、视图状态、标题/路径/脏标记、元件 palette、`DocId`；不包含任何控件 |
 | `shell.rs` 的 `GameScreen` | 每文档的控件树；字段级 `event_ctx` 把事件映射成 `GameEventContext`（`ShellState` + `GameScreenData`），`render_ctx` 把 `&self.data` 作为页渲染上下文，`render_bound` 要求渲染器实现 `ViewRenderer` |
-| `view/mod.rs` | 相机、视图状态、手势输入、`ViewDocument`、`ViewPane`、`ViewRenderer`、`ViewApi`、`ViewAction`；几何走 `RenderApi`，文本只走 `Painter::text` |
+| `view/mod.rs` | 相机、视图状态、手势输入、`ViewDocument`、`ViewPane`、`ViewRenderer`、`ViewAction`；几何与文本都走 `RenderApi`（文本用 `draw_text`）：单线图文本在视图矩阵下画，地图标签由视图自己切到屏幕矩阵 |
 | `view/map.rs` | 地图的固定基、地形/模型/导线/端口绘制 |
 | `view/schematic.rs` | 单线图的固定基、符号回放、导线/连接段/节点绘制 |
 | `view/hit.rs` | 两个视图的屏幕空间拾取和包围盒 |
-| `gfx.rs` | `Vec4`/`Mat4`、`RenderApi`、`screen_transform`、`HostPainter`、`ViewApi`（`RenderApi + Painter` 的组合 trait）与宿主专用文本图元 `TextApi`；`RenderApi` 只保留形状、矩阵与深度，删除 `draw_text`；视图通过 `HostPainter::view_target` 取得 `ViewApi` 与资源 |
+| `gfx.rs` | `Vec4`/`Mat4`、`RenderApi`（含 `draw_text`）、`screen_transform`，以及包装 `RenderApi`、提供 `Painter` 的 `HostPainter`；`TextRun.size` 是当前空间的字高（屏幕空间下就是逻辑像素）；视图通过 `view_target` 取得宿主绘制接口和资源 |
 | `resources.rs` | 资源包查询与内置资源包；视图只通过这里取名称、符号、模型（几何解析还要只读的 `ResourcePack` 访问） |
 | `modules/ui/src/container.rs` | `Dialog<T>`：标题条、内容矩形、背景、命中与点击/输入转发；本轮唯一的对话框容器 |
 | `shell.rs` | 标签宿主 `TabHost<GamePage>`、面板、对话框、请求队列、`event_ctx`/`render_ctx` 映射、输入路由、`ViewAction` 到协议请求的转换 |
@@ -103,7 +103,7 @@
 
 输入路由要显式区分控件和视图。shell 在控件输入之后，用 `TabHost::active()` 取活动页的 `DocId`，再 `game_mut(doc)` 取对应 `GameScreen`，把 `middle.view.rect` 内的输入批量交给 `data.view.input(...)`；弹窗打开或文档只读时只允许相机操作，不产生编辑动作。
 
-视图裁剪由 pane 视口变换完成：`ViewPane` 把自己经 layout 得到的矩形交给 `ViewRenderer::draw_view`，视图用这个矩形构造 `view_projection(rect, basis, near, far)`。矩形内的世界点落在裁剪空间 `[-1, 1]`，矩形外的点自然落到裁剪空间外，由 GL 的裁剪阶段去掉，因此不会盖住侧栏、工具栏和标签栏。视图内部所有投影和命中都使用同一个 pane 矩形。标签锚点投影成屏幕坐标后统一用 `Painter::text` 画：它在内部切到屏幕矩阵、关闭深度测试，字号按逻辑像素解释，所以文本必须在几何之后画，画完不要再画几何。`HostPainter` 在视图改变矩阵/深度状态后，下一次控件绘制时恢复屏幕矩阵并关闭深度测试，因此多个页面、多个 `TabHost` 同帧渲染互不影响。
+视图裁剪由 pane 视口变换完成：`ViewPane` 把自己经 layout 得到的矩形交给 `ViewRenderer::draw_view`，视图用这个矩形构造 `view_projection(rect, basis, near, far)`。矩形内的世界点落在裁剪空间 `[-1, 1]`，矩形外的点自然落到裁剪空间外，由 GL 的裁剪阶段去掉，因此不会盖住侧栏、工具栏和标签栏。视图内部所有投影和命中都使用同一个 pane 矩形。文本与几何共用 `RenderApi`：单线图文本在视图矩阵下与几何一起画；地图标签在所有几何之后切到 `screen_transform(rect)` 再画，切到屏幕矩阵后不再画几何。`HostPainter` 在视图改变矩阵/深度状态后，下一次控件绘制时恢复屏幕矩阵并关闭深度测试，因此多个页面、多个 `TabHost` 同帧渲染互不影响。
 
 ## 文档镜像与新建文档
 
@@ -280,8 +280,8 @@ unproject_ground(projection: &Mat4, ndc: Vec2<f32>) -> Option<Vec3<f32>>
 4. 导线端点/节点：在每个 `Line` 的 `from_port`、`to_port` 锚点画小圆点；同一端口有多条导线时仍画一个节点，不合并电气对象。
 5. 元件模型：按 `Element::transform` 变换模型局部顶点，画 `Box`、`Cylinder`、`Extrude`、`Line` 四类图元。
 6. 端口：对每个元件的每个外部端口调用 `geometry::element_port_anchor`；「已接线」指任一 `Line` 端点引用该端口，画实心小方块，否则画空心方框；端口的 `normal/direction` 首版不用于自动走线。
-7. 选中/悬停覆盖：投影包围盒或端口，用 `Painter::line` 画屏幕空间描边（定宽像素）。
-8. 标签：几何与覆盖画完后，把锚点投影成屏幕坐标，用 `Painter::text` 画元件名、导线名；缩放过小时隐藏细节标签。
+7. 选中/悬停覆盖：投影包围盒或端口，切到 `screen_transform(rect)` 后用像素宽的条带画描边（此后不再画几何）。
+8. 标签：`set_depth_test(false)`，`set_transform(screen_transform(rect))`，投影锚点后用 `draw_text` 画元件名、导线名；缩放过小时隐藏细节标签。
 
 模型图元的处理：
 
@@ -321,7 +321,7 @@ ParamSource::LineLength / Output -> None
 
 - `BeginPath { stroke, fill }`：开始一个路径；`MoveTo`/`LineTo` 累积点；`EndPath` 时如果 `fill` 存在，用简单多边形扇形填充，如果 `stroke` 存在，逐段画带宽度的四边形。
 - `Circle`：填充用三角扇，描边用首尾相接的线段；半径和颜色直接来自指令。
-- `Text`：标签由 `TextPart` 组成；`Literal` 原样、`L10n` 查资源包、`Number`/`Text` 用同一 `EvalScope` 求值并格式化。回放时只把结果收进一个文本列表（符号局部锚点、字号米数、对齐、颜色），等几何和覆盖全部画完后，再投影锚点并用 `Painter::text` 在屏幕空间绘制：字号 = 局部米数 × zoom 并设最小像素；`Painter::text` 只画左对齐，`TextAlign::Center`/`Right` 由视图用 `Painter::measure` 换算横向偏移。不要在回放中途切到屏幕矩阵，否则后续几何会沿用屏幕矩阵。
+- `Text`：标签由 `TextPart` 组成；`Literal` 原样、`L10n` 查资源包、`Number`/`Text` 用同一 `EvalScope` 求值并格式化。回放到 `Text` 时直接在当前空间用 `draw_text` 画：位置是符号局部锚点经 `SchematicPlacement` 变换后的示意平面点，字号是符号局部米数，`draw_text` 会用当前视图矩阵把两者一起变换到屏幕，所以文本随缩放变化；对齐由 `TextRun.align`（来自 `DrawInst::Text.align`）给出，不需要另算宽度。文本和几何在同一次回放里交错提交，不需要先收集。
 - 符号局部坐标先按 `SchematicPlacement { pos, yaw }` 旋转/平移；首版没有符号局部缩放。
 
 符号的 `bounds` 用作命中框和 fit 输入；`ports` 的下标与 `ElementDef::ports` 一一对应。端口锚点用于画空心/实心端子，也用于生成到导线的连接段。
@@ -333,14 +333,14 @@ ParamSource::LineLength / Output -> None
 3. 导线端点：在每个导线的首/尾端口锚点画小圆点；多条导线共用端口时只画一个节点。
 4. 元件符号：按 `Element::schematic` 回放；符号在导线之上，避免线穿过符号。
 5. 端口：已接线（任一 `Line` 端点）实心、未接线空心，端口位置来自符号变体。
-6. 选中/悬停：投影符号 `bounds` 后用 `Painter::line` 画屏幕空间描边；悬停端口高亮。
-7. 标签：几何与覆盖画完后，投影锚点用 `Painter::text` 画元件名、导线名；缩放低于阈值时只画选中对象的标签。符号内的 `Text` 也在这一步统一画，见「符号回放」。
+6. 选中/悬停：在视图矩阵下按示意平面米画描边（线宽随缩放）；悬停端口高亮。
+7. 标签：在视图矩阵下用 `draw_text` 画元件名、导线名（随缩放变化）；缩放低于阈值时只画选中对象的标签。符号内的 `Text` 在步骤 4 回放时已经画过。
 
 导线颜色和元件颜色首版用中性色/固定符号色；电压配色、告警着色和帧值显示不在本轮。
 
 ### 坐标系细节
 
-单线图的 `Line::schematic` 是示意平面米，不是屏幕像素。相机缩放时符号、线宽和间距一起缩放；文本单独经 `Painter::text` 在屏幕空间保持可读字号。`Vec2<f32>` 的 `y` 向上与屏幕 `y` 向下相反，投影公式里的负号只出现一次，避免在命中与绘制各写一套。
+单线图的 `Line::schematic` 是示意平面米，不是屏幕像素。相机缩放时符号、线宽、间距和文本一起缩放。`Vec2<f32>` 的 `y` 向上与屏幕 `y` 向下相反，投影公式里的负号只出现一次，避免在命中与绘制各写一套。
 
 ## 元件与导线列表、放置与接线
 
@@ -394,7 +394,7 @@ for (id, def) in world.behavior_pack().line_def.iter():
 - 第一段：没有 draft 时，左键只能点元件端口。命中端口后进入 `Draft::Wire { from, points: Vec::new() }`；点空白不产生动作。
 - 中间段：有 draft 时，左键点单线图空白追加一个 waypoint；点另一个元件的端口完成导线；点同一个端口、与第一个端口同属一个元件的端口、或空白以外的东西忽略。
 - 结束段：命中第二个端口时产生 `ViewAction::PlaceWire { wire, from, to, schematic }`，清空 draft，但仍停留在 `Tool::PlaceWire`，可以立刻开始下一条。
-- 预览：指针移动只更新「最后一个已提交点 → 光标」的预览线和目标端口高亮；不依赖按住鼠标，也不在按住期间提交点。两个视图的 render 在已放置导线之后画 draft 折线、已提交 waypoint 点和第一端子高亮；draft 是视图矩阵下的几何，必须在屏幕空间的选中/悬停覆盖与标签之前画。draft 只存在于 `ViewState`，不写入世界。
+- 预览：指针移动只更新「最后一个已提交点 → 光标」的预览线和目标端口高亮；不依赖按住鼠标，也不在按住期间提交点。两个视图的 render 在已放置导线之后画 draft 折线、已提交 waypoint 点和第一端子高亮；draft 是视图矩阵下的几何，必须在选中/悬停覆盖与标签之前画。draft 只存在于 `ViewState`，不写入世界。
 - waypoint 只允许在单线图视图点击空白产生：把屏幕点反投影到示意平面，追加 `Vec2<f32>`，相邻重复点去重。地图视图本轮只支持零 waypoint（第一个端口 → 第二个端口），点空白不追加 waypoint；当前 `Line::waypoints` 只能引用元件 waypoint 槽位，而现有内容 `waypoint_count = 0`。
 - `Draft::Wire` 含 `Vec`，`Draft` 派发 `Clone`/`Debug`/`PartialEq`；`ViewState.draft` 为 `Option<Draft>`。
 
@@ -434,7 +434,7 @@ WorldUpdateRequest::NewLine {
 
 客户端需要提供内置资源包，至少覆盖当前行为包的全部键；wasm 初始化时使用它。内容扩充时按稳定键追加，不修改视图。
 
-视图绘制时 `HostPainter` 持有本次帧的 `&Resources`，`ViewRenderer::draw_view` 通过 `view_target` 同时取得 `ViewApi`（几何用 `RenderApi`、文本用 `Painter::text`）和资源，视图不跨帧保存资源引用。`Resources` 还要提供只读的 `pack()`，供 `geometry::line_route`/`element_port_anchor` 等几何解析使用。
+视图绘制时 `HostPainter` 持有本次帧的 `&Resources`，`ViewRenderer::draw_view` 通过 `view_target` 同时取得宿主绘制接口（`RenderApi`）和资源，视图不跨帧保存资源引用。`Resources` 还要提供只读的 `pack()`，供 `geometry::line_route`/`element_port_anchor` 等几何解析使用。
 
 ### 内容
 
@@ -462,21 +462,20 @@ WorldUpdateRequest::NewLine {
 | `modules/client/src/workspace.rs` | 实现 `apply_world_update`；保持纯结构更新 |
 | `modules/client/src/shell.rs` | `NewDocumentForm` 改成两个 `Columns<Button>`（去掉 `TextInput`/`Select`）、默认 `default_preset`、`DialogRequest` 应用、导线列表、`PresetList` 的 pack/error 与 `CommandResult` 的 pending 清理、`ShellState.commands` 改为 `Vec<(PendingKind, Request)>` 并由 `send_commands` 登记 `(RequestId, PendingKind)`、视图输入路由（`TabHost::active` + `game_mut` + `ViewState::input`）、`ViewAction` 转换 |
 | `modules/client/src/resources.rs` | 内置 `ResourcePack` 构造函数；供几何解析使用的 `pack()` 只读访问；名称/符号/模型查询的兜底 |
-| `modules/client/src/gfx.rs` | 补 `Mat4` 的平移/缩放/列构造辅助与通用 `inverse`（奇异矩阵返回 `None`）；`RenderApi` 删除 `draw_text`，`TextRun` 的消费方法移到宿主专用 `TextApi`（只由 `HostPainter::text` 调用）；新增 `ViewApi = RenderApi + Painter`，`view_target` 返回 `(&mut dyn ViewApi, &Resources)`；裁剪由视图的 pane 变换完成 |
-| `modules/client/src/host.rs` | `ClientHost` 的 supertrait 增加 `TextApi`，即 `RenderApi + TextApi + TextMetrics` |
+| `modules/client/src/gfx.rs` | 补 `Mat4` 的平移/缩放/列构造辅助与通用 `inverse`（奇异矩阵返回 `None`）；`RenderApi` 保留 `draw_text`，`TextRun.size` 改为当前空间的字高（屏幕空间下就是逻辑像素）；`HostPainter` 包装 `RenderApi` 并实现 `Painter`（`Painter` 由 `RenderApi` 提供），控件树与屏幕空间文本用它；裁剪由视图的 pane 变换完成 |
 | `modules/ui/src/container.rs` | 实现 `Dialog<T>` 的 `Measure`/`Layout`/`Render`/`HitTest`/`Focus`/`Click`/`Input`/`IndexedEvents`：标题条、内容矩形、背景、命中与点击转发 |
-| `modules/client/src/view/mod.rs` | 实现 `ViewCamera` 的矩阵投影、基于矩阵逆的 `unproject_ground`、平移、缩放、fit，以及 `ViewState::input`；`project`/`unproject_ground` 改成接收 `&Mat4` 的模块级函数，`depth_range(document)` 由 render 与 hit 共用；`render` 接 `&mut dyn ViewApi`，文本只走 `Painter::text`；接线状态用 `Tool::PlaceWire { wire }`、`Draft::Wire`、`ViewAction::PlaceWire`；`view_projection` 增加 near/far，平移手势进入 `Draft` |
+| `modules/client/src/view/mod.rs` | 实现 `ViewCamera` 的矩阵投影、基于矩阵逆的 `unproject_ground`、平移、缩放、fit，以及 `ViewState::input`；`project`/`unproject_ground` 改成接收 `&Mat4` 的模块级函数，`depth_range(document)` 由 render 与 hit 共用；`render` 接 `&mut dyn RenderApi`，单线图文本在视图矩阵下用 `draw_text` 画；接线状态用 `Tool::PlaceWire { wire }`、`Draft::Wire`、`ViewAction::PlaceWire`；`view_projection` 增加 near/far，平移手势进入 `Draft` |
 | `modules/client/src/view/map.rs` | 固定基、地形/模型/导线/端口/标签/覆盖绘制；按可见几何计算本帧深度范围 |
 | `modules/client/src/view/schematic.rs` | 固定基、符号选择/回放、导线/连接段/节点/标签/覆盖绘制 |
 | `modules/client/src/view/hit.rs` | 两个视图的端口/元件/导线/地形拾取与屏幕距离；用与 render 相同的 `depth_range` + `view_projection` 构造矩阵 |
 | `modules/wasm/src/frontend/mod.rs` | 使用客户端内置资源包；新增滚轮事件入口 |
 | `modules/wasm/src/frontend/abi.rs` | 如需要，补滚轮相关的边界常量；不改变 ABI 状态码 |
 | `modules/wasm/src/bin/front.rs` | 导出 `ccineud_wheel` |
-| `modules/wasm/src/frontend/render.rs` | 现有的 `RenderApi::draw_text` 实现改为 `TextApi`；字形 quad 仍在这里拼装并上传纹理 |
+| `modules/wasm/src/frontend/render.rs` | `draw_text` 的 quad 尺寸改用当前空间的 `size`；字形纹理按固定像素字号光栅化（与 `size` 解耦），quad 再按 `size` 的当前空间尺寸画，单线图文本才能既随缩放又清晰 |
 | `web/main.js` | canvas 上监听 `wheel`，`preventDefault` 后把逻辑像素位置和 `deltaX/Y` 传给 wasm |
 | `web/smoke.mjs` | 更新滚轮导出的预期列表；不新增 GL 导入 |
 | `modules/client/Cargo.toml` | `[dev-dependencies]` 为测试打开 `ccineud-common` 的 `content` feature（不影响 wasm 构建） |
-| `modules/client/tests/*` | 相机往返、垂直平移、镜像、资源绑定、`HostPainter`/`Dialog`/文本路径、新建/放置/接线流程测试；测试宿主补 `TextApi` 实现；`minimal_frame.rs`/`widget_ui.rs` 保持通过 |
+| `modules/client/tests/*` | 相机往返、垂直平移、镜像、资源绑定、`HostPainter`/`Dialog`/文本路径、新建/放置/接线流程测试；`minimal_frame.rs`/`widget_ui.rs` 保持通过 |
 
 不修改 `ccineud-common` 的世界/协议结构；如果实现中发现必须补公共字段，先停下来单独评审，避免把客户端显示需求写进服务端模型。
 
@@ -509,7 +508,7 @@ WorldUpdateRequest::NewLine {
 
 ### 阶段 D：单线图渲染
 
-- 符号变体选择、路径填充/描边、圆、文本回放正确；符号内 `Text` 与标签都经 `Painter::text` 画在屏幕空间，像素字号 = 局部米数 × zoom。
+- 符号变体选择、路径填充/描边、圆、文本回放正确；符号内 `Text` 与标签都在视图矩阵下用 `draw_text` 画，随缩放变化；地图标签仍在屏幕空间。
 - 导线路径、端口到导线的连接段、节点圆点、标签可见。
 - 与地图共享同一文档、同一相机操作习惯。
 
@@ -541,8 +540,8 @@ WorldUpdateRequest::NewLine {
 - 平移：水平与垂直各拖动一个像素，拖动前光标下的地面点仍落在光标下；`A · delta = (-dx/zoom, dy/zoom)` 与两次 `unproject_ground` 相减的结果一致。
 - 透视兼容：用一个合成的透视矩阵走同一段 `project`/`unproject_ground`，验证反投影代码只依赖矩阵和 NDC，不依赖正交基或 zoom/center。
 - 深度范围：空文档有有限兜底；`near < far`；所有可见几何的深度落在 `[near, far]` 并映射到 `[-1, 1]`；场景变大时 `far` 增长。
-- 视口裁剪：视图用 pane 矩形构造 `view_projection`；pane 外的世界点投影到裁剪空间之外（`|ndc.x| > 1` 或 `|ndc.y| > 1`）；标签锚点投影后经 `Painter::text` 画出，位置以同一 pane 为基准。
-- 文本：`RenderApi` 没有文本方法；视图与控件都只经 `Painter::text` 画文字，且文本总是在几何之后，屏幕矩阵由 `Painter` 自己恢复。
+- 视口裁剪：视图用 pane 矩形构造 `view_projection`；pane 外的世界点投影到裁剪空间之外（`|ndc.x| > 1` 或 `|ndc.y| > 1`）；地图标签在 `screen_transform(pane)` 下画，越界部分同样被裁剪。
+- 文本：单线图文本与几何共用视图矩阵，`draw_text` 的 quad 随缩放变化，字号是示意平面米；地图标签与控件文本在屏幕空间；`RenderApi` 保留 `draw_text`。
 - 基：`r·u = 0`、`|r| = |u| = |f| = 1`；地图基与单线图基方向符合约定。
 - 镜像：每个 `WorldUpdate` 变体各一条；`New*` 重复身份被拒；删除后已删除对象的身份解析失败；`Meta`/`Sim`/`Frame`/`Diagnostics` 正确替换。
 - 资源：每个元件定义都有三张资源表条目；端口数匹配；兜底变体存在。
@@ -580,7 +579,7 @@ WorldUpdateRequest::NewLine {
 - **矩阵符号错误**：投影、反投影、命中、渲染必须共用同一基和同一公式；用往返测试和四个角的测试锁定。单线图的 `y` 方向是易错点，只允许在一个 helper 里翻转。
 - **矩阵求逆**：`Mat4::inverse` 用通用 4×4 求逆（伴随矩阵/行列式），行列式为 0 返回 `None`；透视投影下 `w` 可能接近 0，`project`/`unproject_ground` 都要检查 `w` 和结果有限性。不要用正交特化的近似逆，否则以后换透视投影还要重写反投影。
 - **资源包工作量**：四个元件的美术数据是纯数据，先做可辨认的占位体块和符号；不追求最终美术。缺失资源必须可兜底，不能让渲染依赖内容完整。
-- **文本图元的归属**：`RenderApi` 只有形状、矩阵与深度，文本统一走 `Painter::text`；宿主文本图元 `TextApi` 只由 `HostPainter::text` 使用。视图不得在几何之前画文字，因为 `Painter::text` 会把当前矩阵切到屏幕矩阵。
+- **文本的空间**：`RenderApi::draw_text` 把 quad 放在当前空间，单线图文本因此直接随视图矩阵缩放，字号用示意平面米；地图标签和控件文本在屏幕空间，视图画完地图标签后不得再画几何。后端不能把 `size` 直接当像素去光栅化：字形纹理按固定像素字号生成，quad 再按 `size` 的当前空间尺寸画。
 - **UI 控件范围**：新建表单只用按钮列表；`save` 与 `save_as` 保持禁用，本轮不打开打开/另存为对话框。不要为了本轮顺手实现整套控件，避免范围失控。
 - **字段级上下文映射**：带 `render_ctx` 的类型在 derive 时字段类型必须具体，`render_bound` 只能收紧渲染器；`GameScreen` 因此固定持有具体控件类型，不要把页面控件泛型化，否则 `ViewPane: Render<R, GameScreenData>` 的推断会失败。`ViewPane` 的 `Render<R, GameScreenData>` 桥接放在 `shell.rs`，避免 `view` 依赖 `shell`。
 - **导线对象语义**：本轮把「导线」映射到现有 `LineDef`/`Line`。如果后续要区分「站内导线」和「跨站线路」，或者需要独立的导线型号/长度/载流量对象，必须先改公共世界模型与协议，再把客户端接到新对象上。
