@@ -1,26 +1,26 @@
 # 客户端游戏基础渲染实施计划
 
-> 状态：计划，尚未实施。本轮只写本文件，不修改任何代码。
+> 状态：计划，尚未实施。
 >
 > 范围：新建文档、固定正交 3D 地图、单线图、视图拖动与缩放、元件/导线列表、放置元件、选线后导线放置模式。目标是让 `ccineud-client` 首次拥有一条可玩的「新建 → 看 → 放 → 选线 → 点端子/waypoint → 接」链路。
 >
-> 术语：本文的「导线」对应当前数据模型的 `LineDef`（导线类型）与 `Line`（已放置的导线实例）。
+> 术语：「导线」对应当前数据模型的 `LineDef`（导线类型）与 `Line`（已放置的导线实例）。
 
 ## 现状与缺口
 
-客户端目前只有欢迎页和一套静态控件树，游戏视图、文档镜像和编辑动作都还是框架：
+客户端目前只有欢迎页、标签宿主和游戏面板骨架，游戏视图、文档镜像和编辑动作都还是框架：
 
 | 位置 | 现状 | 本轮要补的缺口 |
 |:--|:--|:--|
 | `Client::main_loop` | 一旦收到文档消息就调用 `on_failure` 并中断帧 | 把文档消息交给 `Shell::on_server_message` |
 | `workspace::apply_world_update` | `todo!()` | 实现 `WorldUpdate` 的对象镜像 |
-| `shell::GameScreen` | 每文档的 `World`、`DocumentIds`、最后一帧与诊断已有字段，但文档消息仍被拦截 | 由 `Shell::on_server_message` 填满这些字段 |
-| `view::ViewCamera` | 全部 `todo!()` | 相机矩阵构造、基于矩阵逆的反投影、平移、缩放、fit |
+| `shell::GameScreenData` | 每文档的 `World`、`DocumentIds`、帧/诊断、`ViewState`、palette 和元数据已收进纯数据类型；`Shell::on_server_message` 已能创建、更新和关闭页面，`DocumentUpdate::World` 仍落到 `apply_world_update` 的 `todo!()` | 实现 `apply_world_update`，由 `GameScreenData::apply_delta` 维护其余增量 |
+| `view::ViewCamera` | `new`/`Default` 已返回原点、缩放 1；其余方法 `todo!()` | 相机矩阵构造、基于矩阵逆的反投影、平移、缩放、fit |
 | `view::map` | 全部 `todo!()` | 地形、元件 3D 模型、导线、端口、标签的绘制 |
 | `view::schematic` | 全部 `todo!()` | 单线图符号、导线、连接段、节点、标签的绘制 |
 | `view::hit` | `todo!()` | 两个视图的屏幕空间命中 |
 | `view::ViewState::input` | `todo!()` | 平移、缩放、选择、放置、选线后的导线放置模式点击状态机 |
-| `shell` | 欢迎页、标签栏和游戏面板已有控件形状 | 新建表单、文档标签、元件/导线列表、视图输入路由、请求转换 |
+| `shell` | 欢迎页、标签宿主、游戏面板、对话框枚举、工具栏/建造面板/状态栏/日志和元件 palette 已有控件形状；新建/打开/另存为表单的 handler 与 `Shell::frame` 的对话框应用仍是占位 | 新建表单、导线列表、视图输入路由、`ViewAction` 转换、`PresetList` 的 pack/error 处理与 `CommandResult` 的 pending 清理 |
 | `Resources` | 只包装 `ResourcePack`，wasm 注入的是空包 | 提供内置资源包，至少覆盖当前四个元件和一种导线的显示 |
 | `wasm`/`web` | 只有指针移动、按下、抬起和离开 | 增加滚轮，供视图以光标为中心缩放 |
 
@@ -53,8 +53,8 @@
 ### 计划假设
 
 - 新建文档标题由 main 派生（`name: None`），本轮不做标题输入框。
-- 新文档对话框使用 `Button` 列表选择内容包与预设，不使用仍是 `todo!()` 的 `TextInput`/`Select`/`Checkbox`/`Slider`。
-- 当前 `Toolbar` 的保存/另存为按钮暂时禁用，避免游戏视图可达后触发未实现的 `todo!()`；本轮不补保存。
+- 新文档对话框使用 `Button` 列表选择内容包与预设，不引入其他表单控件。
+- 本轮不补保存/另存为：`save` 与 `save_as` 按钮在 `sync` 中保持禁用，也不打开保存/另存为对话框。
 - 地图模型由客户端内置资源包提供程序化占位美术；不引入外部资源格式或美术管线。
 - 导线类型来自活动文档的 `BehaviorPack::line_def`；当前只有一个 `line.overhead`，但 UI 必须按列表呈现，不能硬编码为单一选项。
 - 接线前必须先选中一种导线；未选中导线时点击端口不产生 `NewLine` 请求，只提示先选导线。
@@ -67,80 +67,84 @@
 
 ### 模块边界
 
-保持现有分层，不新增 crate，也不把渲染逻辑塞进协议或世界模型：
+保持 `workspace`/`shell`/`view` 的分层，不新增 crate，也不把渲染逻辑塞进协议或世界模型：
 
 | 模块 | 职责 |
 |:--|:--|
-| `workspace.rs` | 只做镜像：把权威 `WorldUpdate` 变成某个 `GameScreen` 的 `World`/`DocumentIds` 的结构更新；不画图、不处理输入、不分配身份 |
-| `shell.rs` 的 `GameScreen` | 每文档的客户端私有数据：`World`、身份表、最后一帧、诊断、视图状态、标题/路径/脏标记 |
-| `view/mod.rs` | 相机、视图状态、手势输入、`ViewAction` |
+| `workspace.rs` | 只做镜像：把权威 `WorldUpdate` 变成某个 `GameScreenData` 的 `world`/`ids` 的结构更新；不画图、不处理输入、不分配身份 |
+| `shell.rs` 的 `GameScreenData` | 每文档的纯数据：`World`、身份表、最后一帧、诊断、视图状态、标题/路径/脏标记、元件 palette、`DocId`；不包含任何控件 |
+| `shell.rs` 的 `GameScreen` | 每文档的控件树；字段级 `event_ctx` 把事件映射成 `GameEventContext`（`ShellState` + `GameScreenData`），`render_ctx` 把 `&self.data` 作为页渲染上下文，`render_bound` 要求渲染器实现 `ViewRenderer` |
+| `view/mod.rs` | 相机、视图状态、手势输入、`ViewDocument`、`ViewPane`、`ViewRenderer`、`ViewAction` |
 | `view/map.rs` | 地图的固定基、地形/模型/导线/端口绘制 |
 | `view/schematic.rs` | 单线图的固定基、符号回放、导线/连接段/节点绘制 |
 | `view/hit.rs` | 两个视图的屏幕空间拾取和包围盒 |
-| `resources.rs` | 资源包查询与内置资源包；视图只通过这里取名称、符号、模型 |
-| `shell.rs` | 标签宿主 `TabHost<GamePage>`、面板、对话框、请求队列、输入路由、`ViewAction` 到协议请求的转换 |
+| `gfx.rs` | `Vec4`/`Mat4`、`RenderApi`、`screen_transform`，以及把 `Painter` 适配成 `RenderApi` 的 `HostPainter`；视图通过它的 `view_target` 取得宿主绘制接口 |
+| `resources.rs` | 资源包查询与内置资源包；视图只通过这里取名称、符号、模型（几何解析还要只读的 `ResourcePack` 访问） |
+| `shell.rs` | 标签宿主 `TabHost<GamePage>`、面板、对话框、请求队列、`event_ctx`/`render_ctx` 映射、输入路由、`ViewAction` 到协议请求的转换 |
 
-视图不直接发协议请求，也不改文档；它只产生 `ViewAction`。shell 负责把本地 `Id<T>` 翻译成 `ObjId<T>`，再构造 `WorldUpdateRequest`。这样文档镜像、视图和协议三者仍然可以分别测试。
+视图不直接发协议请求，也不改文档；它通过 `ViewDocument` 只读借用 `world`/`ids`/`frame`/`diagnostics`，只产生 `ViewAction`。shell 负责把本地 `Id<T>` 翻译成 `ObjId<T>`，再构造 `WorldUpdateRequest`。这样文档镜像、视图和协议三者仍然可以分别测试。
 
 ### 每帧流水线
 
-1. 处理 `ClientEvent` 中的连接、尺寸、时钟和输入。
+1. `Client::main_loop` 处理 `ClientEvent` 中的连接、尺寸和时钟。
 2. `Session::on_events` 解码消息。
 3. 每条消息交给 `Shell::on_server_message`：文档消息增删或更新对应 `GameScreen` 页面，其余消息更新会话级状态。
 4. `host.begin_frame`。
-5. shell 调用 `TabHost::begin_frame` 应用上一帧排队的标签点击，再 `sync_pages` 同步每个 `GameScreen`（调色板标题、工具栏 enabled、状态栏/日志文本），只在变化时改写标签标题与关闭态。
-6. measure/layout 计算窗口、标签条、活动页、左右面板、视图矩形；非活动页不参与布局。
-7. 先走控件输入（`TabHost` 把标签条以外的点击转发给活动页），再把视图矩形内的输入交给活动文档的 `ViewState`；后者返回 `ViewAction`。
-8. shell 把 `ViewAction` 转成请求，连同控件排队的请求一起在帧末发送。
-9. 渲染控件树；每个 `GameScreen` 用 `render_ctx = ctx => &self.data` 把纯数据 `GameScreenData` 直接作为页的渲染上下文，`ViewPane` 在该上下文下把页内视图交给实现了 `ViewRenderer` 的帧渲染器内联绘制。
-10. `host.end_frame`，刷新 session outbox。
+5. `Shell::frame` 把本帧输入累积进 `InputState`，应用上一帧排队的对话框请求，再调用 `TabHost::begin_frame` 应用上一帧排队的标签点击。
+6. `sync_pages` 把每个 `GameScreenData` 推到控件（palette 文案、工具栏/建造面板 enabled、状态栏 path、日志行），只在变化时改写标签标题与关闭态。
+7. measure/layout 计算窗口、标签条、活动页、左右面板、视图矩形；非活动页不参与布局。
+8. 发送 `on_server_message` 期间排队的请求。
+9. 先走控件输入（`TabHost` 把标签条以外的点击转发给活动页，页内控件各自做命中），再把视图矩形内的输入交给活动文档的 `ViewState::input`；后者返回 `ViewAction`。
+10. 处理标签关闭请求，再把控件和视图排队的请求转换成协议请求并发送；失败进入只读。
+11. 渲染控件树；每个 `GameScreen` 用 `render_ctx = ctx => &self.data` 把纯数据 `GameScreenData` 直接作为页的渲染上下文，`ViewPane` 在该上下文下通过 `ViewRenderer` 把页内视图内联绘制。
+12. `host.end_frame`，刷新 session outbox。
 
-输入路由要显式区分控件和视图：现有 `Widget` 的 `on_input` 会向所有子节点广播，不能依赖它判断「指针在视图内」。shell 在活动 `ViewPane.rect` 内直接调用 `ViewState::input`；弹窗打开或文档只读时只允许相机操作，不产生编辑动作。
+输入路由要显式区分控件和视图。shell 在控件输入之后，用 `TabHost::active()` 取活动页的 `DocId`，再 `game_mut(doc)` 取对应 `GameScreen`，把 `middle.view.rect` 内的输入批量交给 `data.view.input(...)`；弹窗打开或文档只读时只允许相机操作，不产生编辑动作。
 
-视图裁剪由 pane 视口变换完成：`ViewPane` 把自己经 layout 得到的矩形交给帧渲染器的视图绘制通道，视图用这个矩形构造 `view_projection(rect, basis, near, far)` 和标签的 `screen_transform(rect)`。矩形内的世界点落在裁剪空间 `[-1, 1]`，矩形外的点自然落到裁剪空间外，由 GL 的裁剪阶段去掉，因此不会盖住侧栏、工具栏和标签栏。视图内部所有投影、命中与文本变换都使用同一个 pane 矩形。
+视图裁剪由 pane 视口变换完成：`ViewPane` 把自己经 layout 得到的矩形交给 `ViewRenderer::draw_view`，视图用这个矩形构造 `view_projection(rect, basis, near, far)` 和标签的 `screen_transform(rect)`。矩形内的世界点落在裁剪空间 `[-1, 1]`，矩形外的点自然落到裁剪空间外，由 GL 的裁剪阶段去掉，因此不会盖住侧栏、工具栏和标签栏。视图内部所有投影、命中与文本变换都使用同一个 pane 矩形。`HostPainter` 在视图改变矩阵/深度状态后，下一次控件绘制时恢复屏幕矩阵并关闭深度测试，因此多个页面、多个 `TabHost` 同帧渲染互不影响。
 
 ## 文档镜像与新建文档
 
 ### `workspace::apply_world_update` 与文档消息
 
-`apply_world_update` 实现为逐 `WorldUpdate` 的结构更新，作用于一个 `GameScreen` 的 `world`/`ids`，失败就返回 `ApplyError`，由 `Client` 进入只读并停止本帧。文档级消息由 `Shell::on_server_message` 路由到对应页面：
+`apply_world_update` 实现为逐 `WorldUpdate` 的结构更新，作用于一个 `GameScreenData` 的 `world`/`ids`，失败就返回 `ApplyError`，由 `Client` 进入只读并停止本帧。文档级消息由 `Shell::on_server_message` 路由到对应页面，`DocumentUpdate` 先进入 `GameScreenData::apply_delta`：
 
 | 消息 | 处理 |
 |:--|:--|
-| `NewDocument` | 拒绝重复 `DocId`；用消息里的 `BehaviorPack` 建 `World::new`，安装 `terrain` 与 `sim`，创建 `GameScreen` 并 `TabHost::push` + `activate` |
-| `DocumentUpdate::World` | 调用 `workspace::apply_world_update(&mut screen.world, &mut screen.ids, update)` |
-| `DocumentUpdate::Meta` | 更新 `screen.title`、`screen.path`、`screen.dirty` |
-| `DocumentUpdate::Sim` | 替换 `screen.world.data.sim` |
+| `NewDocument` | 拒绝重复 `DocId`；用消息里的 `BehaviorPack` 建 `World::new`，安装 `terrain` 与 `sim`，用 `GameScreenData::new` 建数据、`GameScreen::new` 建页面并 `TabHost::push` + `activate` |
+| `DocumentUpdate::World` | 调用 `workspace::apply_world_update(&mut data.world, &mut data.ids, update)` |
+| `DocumentUpdate::Meta` | 更新 `data.title`、`data.path`、`data.dirty` |
+| `DocumentUpdate::Sim` | 替换 `data.world.data.sim` |
 | `CloseDocument` | `TabHost::remove` 对应页面；活动页回退由 `TabHost` 负责 |
-| `Frame` | `screen.frame = Some(*frame)` |
-| `Diagnostics` | `screen.diagnostics = list` |
+| `Frame` | `data.frame = Some(*frame)` |
+| `Diagnostics` | `data.diagnostics = list` |
 
-`WorldUpdate` 的镜像不能复用 main 的 `apply_step`（它同时更新 core、绑定和广播，且是私有实现），但必须调用同一组 `World` 方法，按相同顺序做「解析身份 → 改世界 → 绑定/解绑身份」。解析本地句柄时先取出 `Id<T>`，再借用 `world`，避免同时借用 `extra.ids` 和 `shared.world`。
+`WorldUpdate` 的镜像不能复用 main 的 `apply_step`（它同时更新 core、绑定和广播，且是私有实现），但必须调用同一组 `World` 方法，按相同顺序做「解析身份 → 改世界 → 绑定/解绑身份」。`GameScreenData` 把 `world` 和 `ids` 放在同一结构里，解析本地句柄时先取出 `Id<T>`，再把两个字段分别借用，不要构造同时持有 `&mut ids` 与 `&world` 的临时结构。
 
 `ApplyError` 已有的 `UnknownDocument`、`UnknownObject`、`StaleIdentity`、`World`、`Terrain`、`Invariant` 足够覆盖本轮；不新增错误类型。对象身份一律通过 `DocumentIds` 解析，禁止把本地槽位写进消息。
 
 ### 新建文档流程
 
 1. 欢迎页「新建文档」按钮只在 `read_only == false` 且 `ContentCatalog` 非空时可用。
-2. 点击后 shell 请求打开新建对话框；默认选中目录中的第一个内容包，并发送该包的 `ListPresets`。
+2. 点击后 shell 把 `DialogRequest::NewDocument` 应用到 `AppUi.modal` 打开新建对话框，默认选中目录中的第一个内容包，并发送该包的 `ListPresets`。
 3. `PresetList` 到达后，只有 `pack` 名称与当前选择一致才更新预设列表；`error` 非空时显示消息对话框，不关闭新建对话框。
-4. 对话框用两个 `Columns<Button>` 分别列出内容包和预设；当前项用高亮/标题区分。确认按钮在包、预设都选定后可用。
+4. 对话框用两个 `Columns<Button>` 分别列出内容包和预设；当前项用高亮/标题区分。确认按钮在包、预设都选定后可用。对话框不包含名称输入框（`name: None`）。
 5. 确认时发送 `WorkspaceCommand::NewDocument { name: None, pack, preset }`，并登记 `PendingKind::NewDocument`。
-6. 收到权威 `NewDocument` 后，`Shell::on_server_message` 创建 `GameScreen`（`World`、`ViewState`、元件列表和导线列表），`TabHost::push` 入标签并 `activate`；`CommandResult::Applied` 只用于清除 pending 和错误提示，不作为文档已经存在的依据。
+6. 收到权威 `NewDocument` 后，`Shell::on_server_message` 用 `GameScreenData::new` 建数据（`World`、`ViewState`、元件 palette、`DocId`），再用 `GameScreen::new` 建控件树并 `TabHost::push` 入标签、`activate`；导线列表也在数据就位后按行为包生成。`CommandResult::Applied` 只用于清除 pending 和错误提示，不作为文档已经存在的依据。
 7. 关闭控件只写 `TabHost` 的关闭请求；shell 取走后发送 `CloseDocument`。权威 `CloseDocument` 到达后 `TabHost::remove` 移除页面，活动页回退到同位置的下一个、否则前一个；欢迎标签始终存在，所以最坏回到欢迎页。
 
-复用现有的 `PendingKind::ListPresets`，并在 shell 状态里额外记住当前选择的 `pack`，以便丢弃过期的 `PresetList`；`CommandResult` 的 `Applied`/`PartiallyApplied`/`Rejected` 统一清 pending，失败时打开 `MessageDialog`。`Saved`、`OpenFailed` 在本轮只保证不 panic。
+复用 `PendingKind::ListPresets`，并在 shell 状态里额外记住当前选择的 `pack`，以便丢弃过期的 `PresetList`；`CommandResult` 的 `Applied`/`PartiallyApplied`/`Rejected` 统一清 pending，失败时打开 `MessageDialog`。`Saved`、`OpenFailed` 在本轮只保证不 panic。
 
 ### shell 状态同步
 
-shell 每帧从 `TabHost<GamePage>` 里的 `GameScreen` 派生 UI；`ShellState` 只保留会话级状态（请求、catalog、presets、对话框、read_only），没有活动文档、每文档视图或 palette 表：
+shell 每帧从 `TabHost<GamePage>` 里的 `GameScreen` 派生 UI；`ShellState` 只保留会话级状态（请求、pending、catalog、presets、对话框、`now_millis`、`read_only`），没有活动文档、每文档视图或 palette 表：
 
-- 文档标签：欢迎标签固定第一且不可关闭，每个文档恰好一个 `GamePage::Game(GameScreen)`。标题由 `GameScreen::tab_title()` 派生（标题 + 脏标记），`sync_pages` 比较 `GamePage::tab_title()` 与 `Tab.title`，只在变化时改写，避免每帧覆盖按钮按压状态。
+- 文档标签：欢迎标签固定第一且不可关闭，每个文档恰好一个 `GamePage::Game(GameScreen)`。标题由 `GameScreenData::tab_title()` 派生（标题 + 脏标记），`sync_pages` 比较 `GamePage::tab_title()` 与 `Tab.title`，只在变化时改写，避免每帧覆盖按钮按压状态。
 - 活动页：由 `TabHost` 拥有。页面从不搬进搬出；删除活动标签时 `TabHost::remove` 回退到同位置的下一个、否则前一个。
-- 每文档视图：`ViewState` 是 `GameScreen` 的字段，随页面一起创建和丢弃；相机与选择状态按文档保留。
-- 页面：标签内容是 `GamePage`（欢迎页或某个文档的 `GameScreen`）。`GameScreen` 自己渲染视图，不再有共享 `GameScreen`，`ViewPane` 也不再保存 `ViewKind`。
-- 元件/导线列表：`GameScreen.palette` 在新建页面时从 `world.behavior_pack().element_def` 生成；导线列表后续按同样方式加入。`sync` 只更新按钮文案与 enabled，不重建页面。若 `Tool::PlaceWire { wire }` 的 wire 不在当前文档列表里，切回 `Tool::Select` 并清空 draft，避免把其他文档的索引带进来。
-- 检查器/状态栏/日志：由 `GameScreen::sync` 推送，只在内容变化时更新文本；本轮分别显示选中对象名称、仿真时间/状态、最后几条诊断。
+- 每文档视图：`ViewState` 是 `GameScreenData` 的字段，随页面一起创建和丢弃；相机与选择状态按文档保留。
+- 页面：标签内容是 `GamePage`（欢迎页或某个文档的 `GameScreen`）。`GameScreen` 用 `render_ctx = ctx => &self.data` 把 `GameScreenData` 作为 `middle` 的渲染上下文，`ViewPane` 的 `Render<R, GameScreenData>` 桥接再调用 `ViewRenderer::draw_view`。
+- 元件/导线列表：`GameScreenData.palette` 在 `GameScreenData::new` 时从 `world.behavior_pack().element_def` 生成，`GameScreen::new` 用它在 `BuildPanel` 里建按钮；导线列表后续按同样方式加入。`sync` 只更新按钮文案与 enabled，不重建页面。若 `Tool::PlaceWire { wire }` 的 wire 不在当前文档列表里，切回 `Tool::Select` 并清空 draft，避免把其他文档的索引带进来。
+- 检查器/状态栏/日志：由 `GameScreen::sync` 推送，只在内容变化时更新文本；本轮分别显示选中对象名称、仿真时间/状态、最后几条诊断和状态栏 path。
 
 ### 首次 fit 与默认视角
 
@@ -235,7 +239,7 @@ unproject_ground(projection: &Mat4, ndc: Vec2<f32>) -> Option<Vec3<f32>>
 
 ### 相机操作
 
-- `new`：`center = 0`、`zoom = 8 px/m`，作为空文档兜底。
+- `new`：`center = 0`、`zoom = 1 px/m`（`Default` 同），作为空文档兜底；有内容时由首次 fit 覆盖。
 - `pan(delta)`：`center -= delta`；输入层把屏幕位移换算成世界位移：`r·(dx/zoom) - u·(dy/zoom)`。
 - `zoom_at(anchor, factor)`：`center = anchor + (center - anchor) / factor`，保证光标下的地面点不动；`zoom` 限制在 `[MIN_ZOOM, MAX_ZOOM]`（首版约 0.2–200 px/m）。
 - `fit(viewport, bounds)`：先把 `center` 设为包围盒中心、`zoom = 1`，用基投影四个角得到屏幕范围，再取 `min(width/extent.x, height/extent.y) * 0.9`；空包围盒或退化视口不做修改。
@@ -341,12 +345,14 @@ for (id, def) in world.behavior_pack().line_def.iter():
     caption = resources.text(&def.name).unwrap_or(key)
 ```
 
+元件列表存放在 `GameScreenData.palette`，`BuildPanel` 在 `GameScreen::new` 时按它建按钮；导线列表是同一栏里新增的按钮列表，同样只从活动文档的 `line_def` 派生。
+
 - 元件按钮点击设置 `ViewState.tool = Tool::PlaceElement(id)`，不立即发请求。
 - 导线按钮点击把活动文档的 `ViewState.tool` 设为 `Tool::PlaceWire { wire: id }`，并清空未完成的 draft；列表高亮来自当前工具。用户必须先选导线，之后在视图里点端子/waypoint 才会创建 `Line`。
 - 没有选中导线时不会进入接线工具：点击端口只是选择/无动作，不创建导线；状态栏提示「请先选择导线」。
 - 即使行为包只有一个 `LineDef`，也不自动选中；必须显式点击导线列表项，保证「接线前先选择导线」的流程一致。
-- 切换标签时每个文档的 `Tool` 按 `ViewState` 保留，导线列表高亮跟随活动文档的接线工具；活动文档变化时重建两个列表。
-- 现有 `Button` 只有 `pressed`，松开后就会复位，不能作为持久的「已选导线」标记；首版用标题前缀（如 `●`）或按钮旁的选中标记表示当前导线，不为此新增控件类型。
+- 切换标签时每个文档的 `Tool` 按 `ViewState` 保留，导线列表高亮跟随该文档的接线工具；列表是页面自己的控件，切换标签不重建，只在 `sync` 时更新文案与 enabled。
+- 导线的选中状态用列表项标题前缀（如 `●`）或按钮旁的选中标记表示，不新增控件类型。
 - 已放置的导线由视图绘制和选中，不在建造面板中重复列出；如果后续需要「已放置导线」对象列表，放到检查器而不是建造面板。
 
 导线名称来自 `LineDef::name` 的本地化键；当前行为包只有 `line.overhead`，但列表必须按定义遍历，后续新增电缆或其他导线时自动出现。
@@ -364,6 +370,8 @@ for (id, def) in world.behavior_pack().line_def.iter():
 
 导线放置是一串单击。进入模式后保持激活，完成一条导线后可以继续下一条；右键或点击建造栏的「选择」按钮退出。
 
+本轮接线工具是 `Tool::PlaceWire { wire }`，草稿是 `Draft::Wire`，完成时产生 `ViewAction::PlaceWire`；`ViewAction` 只产生 `PlaceElement` 和 `PlaceWire`。
+
 - 进入：点击导线列表项，设置 `Tool::PlaceWire { wire: RegistryId<LineDef> }`，清空 draft，光标变为十字。
 - 退出：右键、点击「选择」按钮、切换到其他工具或切换地图/单线图视图时清空 draft，回到 `Tool::Select`；退出不发任何请求。切换标签、活动文档变化或导线列表重建时也清空未完成 draft，避免把本地 `Id` 带到另一份文档。
 - 第一段：没有 draft 时，左键只能点元件端口。命中端口后进入 `Draft::Wire { from, points: Vec::new() }`；点空白不产生动作。
@@ -373,7 +381,7 @@ for (id, def) in world.behavior_pack().line_def.iter():
 - waypoint 只允许在单线图视图点击空白产生：把屏幕点反投影到示意平面，追加 `Vec2<f32>`，相邻重复点去重。地图视图本轮只支持零 waypoint（第一个端口 → 第二个端口），点空白不追加 waypoint；当前 `Line::waypoints` 只能引用元件 waypoint 槽位，而现有内容 `waypoint_count = 0`。
 - `Draft::Wire` 含 `Vec`，`Draft` 派发 `Clone`/`Debug`/`PartialEq`；`ViewState.draft` 为 `Option<Draft>`。
 
-完成时 shell 把两个 `ElementPortRef` 通过 `document.extra.ids.identity_element` 翻译成 `ObjId<Element>`，构造：
+完成时 shell 把两个 `ElementPortRef` 通过活动文档的 `GameScreenData.ids.identity_element` 翻译成 `ObjId<Element>`，构造：
 
 ```text
 WorldUpdateRequest::NewLine {
@@ -403,11 +411,13 @@ WorldUpdateRequest::NewLine {
 - 只读或弹窗打开时，只允许平移/缩放，不产生 `PlaceElement`/`PlaceWire`，也不追加 waypoint。
 - 光标：元件放置和导线放置模式用 `CursorIcon::Crosshair`，平移拖动中 `Grabbing`，可平移时 `Grab`，其余 `Default`；由 shell 在输入处理后调用 `host.set_cursor`。
 
-为了让 `CommandResult` 能匹配请求，`send_commands` 在 `session.issue` 成功拿到 `RequestId` 后，把 `(RequestId, PendingKind)` 登记到 `ShellState.pending`；请求队列本身也携带 `PendingKind`。
+为了让 `CommandResult` 能匹配请求，请求队列携带 `PendingKind`；`send_commands` 在 `session.issue` 成功拿到 `RequestId` 后把 `(RequestId, PendingKind)` 登记到 `ShellState.pending`。
 
 ## 内置资源包
 
-wasm 现在注入空 `ResourcePack`，导致任何元件都没有名称、符号和模型。需要新增客户端内置资源包，至少覆盖当前行为包的全部键；内容扩充时按稳定键追加，不修改视图。
+客户端需要提供内置资源包，至少覆盖当前行为包的全部键；wasm 初始化时使用它。内容扩充时按稳定键追加，不修改视图。
+
+视图绘制时 `HostPainter` 持有本次帧的 `&Resources`，`ViewRenderer::draw_view` 通过 `view_target` 同时取得宿主绘制接口和资源，视图不跨帧保存资源引用。`Resources` 还要提供只读的 `pack()`，供 `geometry::line_route`/`element_port_anchor` 等几何解析使用。
 
 ### 内容
 
@@ -431,22 +441,21 @@ wasm 现在注入空 `ResourcePack`，导致任何元件都没有名称、符号
 
 | 文件 | 改动 |
 |:--|:--|
-| `modules/client/src/lib.rs` | 去掉文档消息拦截；逐条调用 `Shell::on_server_message`；失败进入只读；更新帧顺序注释 |
+| `modules/client/src/lib.rs` | 逐条调用 `Shell::on_server_message`；失败进入只读；更新帧顺序注释 |
 | `modules/client/src/workspace.rs` | 实现 `apply_world_update`；保持纯结构更新 |
-| `modules/client/src/shell.rs` | 新建表单、`TabHost<GamePage>` 同步、元件/导线列表、按文档保留接线工具、视图输入路由、`ViewAction` 转换、关闭/视图切换、错误消息 |
-| `modules/client/src/resources.rs` | 内置 `ResourcePack` 构造函数；供几何解析使用的只读资源包访问；名称/符号/模型查询的兜底 |
-| `modules/client/src/gfx.rs` | 补 `Mat4` 的平移/缩放/列构造辅助与通用 `inverse`（奇异矩阵返回 `None`）；不改 `RenderApi`，裁剪由视图的 pane 变换完成 |
-| `modules/client/src/view/mod.rs` | 实现 `ViewCamera`、`ViewState::new`、`ViewState::input`、`render` 分派；`view_projection` 的 near/far 参数、基于矩阵逆的 `unproject_ground`、`Tool::PlaceWire { wire }`、`Draft::Wire`、`ViewAction::PlaceWire`、平移手势状态 |
+| `modules/client/src/shell.rs` | 新建/打开/另存为表单 handler 与 `DialogRequest` 应用、导线列表、`PresetList` 的 pack/error 与 `CommandResult` 的 pending 清理、`send_commands` 登记 pending、视图输入路由（`TabHost::active` + `game_mut` + `ViewState::input`）、`ViewAction` 转换 |
+| `modules/client/src/resources.rs` | 内置 `ResourcePack` 构造函数；供几何解析使用的 `pack()` 只读访问；名称/符号/模型查询的兜底 |
+| `modules/client/src/gfx.rs` | 补 `Mat4` 的平移/缩放/列构造辅助与通用 `inverse`（奇异矩阵返回 `None`）；`RenderApi` 与 `HostPainter` 保持不变，裁剪由视图的 pane 变换完成 |
+| `modules/client/src/view/mod.rs` | 实现 `ViewCamera` 的矩阵投影、基于矩阵逆的 `unproject_ground`、平移、缩放、fit，以及 `ViewState::input`；接线状态用 `Tool::PlaceWire { wire }`、`Draft::Wire`、`ViewAction::PlaceWire`；`view_projection` 增加 near/far，平移手势进入 `Draft` |
 | `modules/client/src/view/map.rs` | 固定基、地形/模型/导线/端口/标签/覆盖绘制；按可见几何计算本帧深度范围 |
 | `modules/client/src/view/schematic.rs` | 固定基、符号选择/回放、导线/连接段/节点/标签/覆盖绘制 |
 | `modules/client/src/view/hit.rs` | 两个视图的端口/元件/导线/地形拾取与屏幕距离 |
 | `modules/wasm/src/frontend/mod.rs` | 使用客户端内置资源包；新增滚轮事件入口 |
-| `modules/wasm/src/frontend/abi.rs` | 如需要，补滚轮相关的边界常量；不改变现有 ABI 状态码 |
+| `modules/wasm/src/frontend/abi.rs` | 如需要，补滚轮相关的边界常量；不改变 ABI 状态码 |
 | `modules/wasm/src/bin/front.rs` | 导出 `ccineud_wheel` |
 | `web/main.js` | canvas 上监听 `wheel`，`preventDefault` 后把逻辑像素位置和 `deltaX/Y` 传给 wasm |
 | `web/smoke.mjs` | 更新滚轮导出的预期列表；不新增 GL 导入 |
-| `modules/client/tests/*` | 相机往返、镜像、资源绑定、渲染调用、新建/放置/接线流程测试 |
-| `doc/implementations.md` | 实施完成后更新「客户端本轮只实现欢迎页」等过期描述；本计划阶段不修改 |
+| `modules/client/tests/*` | 相机往返、镜像、资源绑定、`HostPainter` 渲染调用、新建/放置/接线流程测试；`minimal_frame.rs`/`widget_ui.rs` 保持通过 |
 
 不修改 `ccineud-common` 的世界/协议结构；如果实现中发现必须补公共字段，先停下来单独评审，避免把客户端显示需求写进服务端模型。
 
@@ -462,11 +471,11 @@ wasm 现在注入空 `ResourcePack`，导致任何元件都没有名称、符号
 
 ### 阶段 B：文档镜像与新建
 
-- `workspace::apply_world_update` 覆盖全部 `WorldUpdate`；`Shell::on_server_message` 创建、更新、关闭 `GameScreen` 页面。
+- `workspace::apply_world_update` 覆盖全部 `WorldUpdate`；`Shell::on_server_message` 创建、更新、关闭 `GameScreen` 页面，`GameScreenData::apply_delta` 处理 `Meta`/`Sim`。
 - 欢迎页可打开新建对话框，选择包/预设，成功创建标签并进入游戏界面。
 - 关闭标签、切换标签、活动文档失效都正确回退。
 
-验收：用编码后的 `ContentCatalog`、`NewDocument`、`NewElement`、`NewLine` 消息驱动 `Client::main_loop`，对应 `GameScreen` 中出现预期对象，标签与活动页正确。
+验收：用编码后的 `ContentCatalog`、`NewDocument`、`NewElement`、`NewLine` 消息驱动 `Client::main_loop`，对应 `GameScreenData` 中出现预期对象，标签与活动页正确。
 
 ### 阶段 C：地图渲染
 
@@ -497,7 +506,7 @@ wasm 现在注入空 `ResourcePack`，导致任何元件都没有名称、符号
 
 ### 阶段 F：收尾
 
-- 所有本轮可达路径没有 `todo!()`；未实现的保存/另存为按钮禁用。
+- 所有本轮可达路径没有 `todo!()`；`save` 与 `save_as` 按钮保持禁用。
 - 运行 `cargo test --workspace`、`cargo check --workspace --all-targets`、`cargo check -p ccineud-wasm --target wasm32-unknown-unknown`、wasm release 构建、`node web/build.mjs && node web/smoke.mjs`。
 - `rustfmt`/`clippy` 通过；只保留既有框架期 warning。
 - 手动浏览器验证：新建、视图切换、拖动、缩放、放置、接线。
@@ -521,11 +530,13 @@ wasm 现在注入空 `ResourcePack`，导致任何元件都没有名称、符号
 
 - `Client::main_loop` 接收编码后的 `NewDocument` 后进入游戏界面并开始绘制。
 - 新建流程：模拟 catalog/preset 消息，点击新建按钮，检查发出的 `WorkspaceCommand::NewDocument`。
+- 新建流程的过期响应：`PresetList` 的 `pack` 与当前选择不一致时丢弃，`error` 非空时打开消息对话框；`CommandResult` 的 `Rejected` 清 pending 并打开 `MessageDialog`。
 - 放置流程：模拟点击视图，检查发出的 `NewElement` 请求；注入权威 `NewElement` 后世界和标签更新。
 - 接线流程：未选导线时点击端口不发请求；选导线后依次点击两个端口，检查发出的 `NewLine`（零 waypoint）；再测点击「端口 A → 空白点 → 端口 B」产生带 `schematic` 的 `NewLine`；注入权威 `NewLine` 后 `World::data.lines` 增加。
 - 放置模式：完成一条后仍可开始下一条；右键/「选择」清空 draft、退出模式且不发请求；切标签清空未完成 draft。
 - 断言接线流程只发送 `NewLine`，且权威更新后 `World::data.lines` 增加。
-- 空 viewport、空 workspace、断线只读仍有定义行为。
+- 视图输入：`ViewPane` 内的点击/滚轮产生 `PlaceElement`/`PlaceWire` 请求；弹窗打开或只读时不产生编辑请求，只允许相机操作。
+- 空 viewport、空标签宿主、断线只读仍有定义行为。
 
 ### 手动验收
 
@@ -545,7 +556,8 @@ wasm 现在注入空 `ResourcePack`，导致任何元件都没有名称、符号
 - **矩阵符号错误**：投影、反投影、命中、渲染必须共用同一基和同一公式；用往返测试和四个角的测试锁定。单线图的 `y` 方向是易错点，只允许在一个 helper 里翻转。
 - **矩阵求逆**：`Mat4::inverse` 用通用 4×4 求逆（伴随矩阵/行列式），行列式为 0 返回 `None`；透视投影下 `w` 可能接近 0，`project`/`unproject_ground` 都要检查 `w` 和结果有限性。不要用正交特化的近似逆，否则以后换透视投影还要重写反投影。
 - **资源包工作量**：四个元件的美术数据是纯数据，先做可辨认的占位体块和符号；不追求最终美术。缺失资源必须可兜底，不能让渲染依赖内容完整。
-- **UI 控件不完整**：`TextInput`/`Select` 等仍是 `todo!()`，所以新建表单改用按钮列表；保存/另存为按钮禁用。不要为了本轮顺手实现整套控件，避免范围失控。
+- **UI 控件范围**：新建表单只用按钮列表；`save` 与 `save_as` 保持禁用，本轮不打开打开/另存为对话框。不要为了本轮顺手实现整套控件，避免范围失控。
+- **字段级上下文映射**：带 `render_ctx` 的类型在 derive 时字段类型必须具体，`render_bound` 只能收紧渲染器；`GameScreen` 因此固定持有具体控件类型，不要把页面控件泛型化，否则 `ViewPane: Render<R, GameScreenData>` 的推断会失败。`ViewPane` 的 `Render<R, GameScreenData>` 桥接放在 `shell.rs`，避免 `view` 依赖 `shell`。
 - **导线对象语义**：本轮把「导线」映射到现有 `LineDef`/`Line`。如果后续要区分「站内导线」和「跨站线路」，或者需要独立的导线型号/长度/载流量对象，必须先改公共世界模型与协议，再把客户端接到新对象上。
 - **多导线共用端口**：`World::add_line` 允许同一端口挂多条导线，客户端只画一个节点并分别画线；不自动合并为多相回路。自动分组见 `doc/todo.md`。
 - **性能**：本轮按文档全量绘制，不做空间索引/LOD；当前内容规模很小。地形按区域批量提交，模型/符号逐对象提交，先保证正确性和可读性。
