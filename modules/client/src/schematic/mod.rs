@@ -969,6 +969,26 @@ mod tests {
         })
     }
 
+    fn proper_crossing(first: &[Vec2<f32>], second: &[Vec2<f32>]) -> bool {
+        first.windows(2).any(|a| {
+            second.windows(2).any(|b| {
+                let a_horizontal = (a[0].y - a[1].y).abs() <= 1e-5;
+                let b_horizontal = (b[0].y - b[1].y).abs() <= 1e-5;
+                if a_horizontal == b_horizontal {
+                    return false;
+                }
+                let (horizontal, vertical) = if a_horizontal { (a, b) } else { (b, a) };
+                let y = horizontal[0].y;
+                let x = vertical[0].x;
+                let horizontal_interior = x > horizontal[0].x.min(horizontal[1].x) + 1e-4
+                    && x < horizontal[0].x.max(horizontal[1].x) - 1e-4;
+                let vertical_interior = y > vertical[0].y.min(vertical[1].y) + 1e-4
+                    && y < vertical[0].y.max(vertical[1].y) - 1e-4;
+                horizontal_interior && vertical_interior
+            })
+        })
+    }
+
     fn segment_enters_open_rect(a: Vec2<f32>, b: Vec2<f32>, rect: Rect) -> bool {
         let horizontal = (a.y - b.y).abs() <= 1e-5;
         let vertical = (a.x - b.x).abs() <= 1e-5;
@@ -1017,6 +1037,70 @@ mod tests {
             route.iter().any(|point| point.y.abs() > 1e-4),
             "the line detours around the blocker instead of crossing it"
         );
+    }
+
+    #[test]
+    fn a_required_crossing_is_charged_in_the_search_not_left_to_the_fallback() {
+        let mut world = World::new(behavior_pack(element_def(2, 0, false), Some(line_def())));
+        let resources = resources_with(simple_ports());
+        let left = add_element(&mut world, placement(-5.0, 0.0));
+        let right = add_element(&mut world, placement(5.0, 0.0));
+        let top = add_element(
+            &mut world,
+            SchematicPlacement {
+                pos: Vec2::new(0.0, 5.0),
+                yaw: std::f32::consts::FRAC_PI_2,
+            },
+        );
+        let bottom = add_element(
+            &mut world,
+            SchematicPlacement {
+                pos: Vec2::new(0.0, -3.0),
+                yaw: std::f32::consts::FRAC_PI_2,
+            },
+        );
+        // Sits above the horizontal route and forces the vertical route to
+        // cross it instead of taking the unchecked straight fallback.
+        let blocker = add_element(&mut world, placement(0.8, 1.8));
+        let horizontal_line = add_line(&mut world, port(left, 1), port(right, 0), Vec::new());
+        let vertical_line = add_line(&mut world, port(top, 0), port(bottom, 1), Vec::new());
+        let mut routes = SchematicRoutes::new();
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let horizontal = routes
+            .line_route(horizontal_line, &merge)
+            .expect("the horizontal line has a route");
+        let vertical = routes
+            .line_route(vertical_line, &merge)
+            .expect("the vertical line has a route");
+        assert!(orthogonal(horizontal));
+        assert!(orthogonal(vertical));
+        assert!(nondegenerate(horizontal));
+        assert!(nondegenerate(vertical));
+        assert!(
+            proper_crossing(horizontal, vertical),
+            "the required crossing must come from the search"
+        );
+        for point in vertical.iter().skip(1).take(vertical.len() - 2) {
+            assert!(
+                !point_on_route(horizontal, *point),
+                "the vertical route must not bend on the horizontal route"
+            );
+        }
+        for point in horizontal.iter().skip(1).take(horizontal.len() - 2) {
+            assert!(
+                !point_on_route(vertical, *point),
+                "the horizontal route must not bend on the vertical route"
+            );
+        }
+        let blocker_bounds =
+            geometry::element_geometry(&world, &resources, &merge, blocker, None).expect("blocker");
+        for pair in vertical.windows(2) {
+            assert!(
+                !segment_enters_open_rect(pair[0], pair[1], blocker_bounds.obstacle),
+                "a crossing must still route around symbols"
+            );
+        }
     }
 
     #[test]

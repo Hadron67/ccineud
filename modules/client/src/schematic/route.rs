@@ -668,21 +668,30 @@ fn edge_cost(
                     if allowed_terminal {
                         continue;
                     }
-                    let candidate_endpoint = point_equals(point, a) || point_equals(point, b);
-                    let other_endpoint = point_equals(point, c) || point_equals(point, d);
                     let candidate_interior = point_on_segment_interior(point, a, b);
                     let other_interior = point_on_segment_interior(point, c, d);
-                    if candidate_endpoint || other_endpoint {
-                        if candidate_interior && other_interior {
-                            penalty += CROSS_COST;
-                        } else {
-                            return None;
-                        }
-                    } else if candidate_interior && other_interior {
+                    if candidate_interior && other_interior {
                         penalty += CROSS_COST;
-                    } else {
-                        return None;
+                        continue;
                     }
+                    // Every crossing between orthogonal grid routes lands on
+                    // a grid node, so it is split across the edge arriving at
+                    // and the edge leaving that node. Only the arriving edge
+                    // pays; the search enforces a straight continuation
+                    // through the node.
+                    let candidate_horizontal = (a.y - b.y).abs() <= EPS;
+                    let other_horizontal = (c.y - d.y).abs() <= EPS;
+                    let enters_interior = point_equals(point, b) && other_interior;
+                    let leaves_interior = point_equals(point, a) && other_interior;
+                    if (enters_interior || leaves_interior)
+                        && candidate_horizontal != other_horizontal
+                    {
+                        if enters_interior {
+                            penalty += CROSS_COST;
+                        }
+                        continue;
+                    }
+                    return None;
                 }
             }
         }
@@ -940,7 +949,24 @@ fn search(
                 best_state = Some(state);
             }
         }
+        // A grid node inside another route is a crossing point. The arriving
+        // edge has already paid for it; continuing straight is the only way
+        // to complete the crossing. Turning or stopping here would look like
+        // a connection.
+        let point = grid.point(entry.node);
+        let through_crossing = !terminal_points
+            .iter()
+            .any(|terminal| point_equals(*terminal, point))
+            && context.avoid.iter().any(|avoid| {
+                avoid
+                    .points
+                    .windows(2)
+                    .any(|pair| point_on_segment_interior(point, pair[0], pair[1]))
+            });
         for dir in Dir::ALL {
+            if through_crossing && dir != entry.dir {
+                continue;
+            }
             let Some(next) = grid.neighbor(entry.node, dir) else {
                 continue;
             };
