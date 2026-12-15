@@ -123,16 +123,15 @@
 - 影响：`modules/common/src/registry/{line,tag,tile,output,param}.rs`、`modules/common/src/proto/mod.rs`、客户端资源绑定。
 - 验收：`BehaviorPack` 中不再出现 `RegistryKey`；预设名称、参数名与输出名仍能本地化。
 
-## 自动回路分组
+## 客户端显式合并闭包
 
-**状态**：`open`
+**状态**：`partial`
 
-- 内容：按同塔/同端自动把多条单导线合并为回路显示。
-- 原因：手动 `LineGroup` 已足够表达玩家分组；自动分组依赖杆塔/路径几何与显示规则。
-- 当前替代：`LineGroup` 只存手动分组。
-- 前置条件：杆塔几何与“同一组元件/同一批挂点”的判定规则。
-- 影响：`modules/common/src/world/mod.rs`、显示层。
-- 验收：三相线路能自动合并显示，手动组优先，删除组不删导线。
+- 内容：单线图按资源包单线图模型的端口组/合并组和线路上的 `merge_anchor` 派生合并闭包，把同一对端口组之间的线路折叠为显示线段；合并/解合并通过状态栏按钮只修改线路锚点。
+- 现状：显式合并闭包、合并视图、显示线段路由、资源包端口组校验、符号谓词合并状态查询和状态栏按钮已实现；手工 `LineGroup` 已删除。
+- 未做：按同塔/同端等拓扑线索自动推测合并意图、自动展开/折叠完整 n 线显示、杆塔几何与“同一批挂点”的判定规则。自动推测分组不在当前方案范围内。
+- 影响：`modules/client/src/schematic/merge.rs`、`geometry.rs`、`route.rs`、`mod.rs`、`shell.rs`、`resources.rs`，以及 `modules/common/src/registry/symbol.rs` 和 `proto`。
+- 验收：显式合并不改变电路；不可折叠闭包拒绝设置锚点；资源包替换后合并关系按新模型重新派生。
 
 ## 开关设备状态与投切语义
 

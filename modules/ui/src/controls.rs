@@ -29,6 +29,9 @@ pub struct Button {
     pub label: String,
     /// Whether the button accepts clicks.
     pub enabled: bool,
+    /// Whether the button is laid out and drawn; a hidden button takes no
+    /// space and accepts no hits.
+    pub visible: bool,
     /// Whether the button is currently held down.
     pub pressed: bool,
     /// Inner space between the caption and the button border, per axis.
@@ -173,6 +176,9 @@ impl<C> Input<C> for Label {
 impl Measure for Button {
     /// Size of the caption plus the button's own padding on both axes.
     fn measure(&self, cx: &mut MeasureCtx<'_>) -> Size {
+        if !self.visible {
+            return Size { w: 0.0, h: 0.0 };
+        }
         let text = cx.text.measure(&self.label, cx.font_size);
         Size {
             w: text.w + self.padding.x * 2.0,
@@ -197,6 +203,9 @@ impl<R: Painter, C: ?Sized> Render<R, C> for Button {
     /// Fills the button in the accent colour while pressed and centres the
     /// caption on its baseline.
     fn render(&self, theme: &Theme, renderer: &mut R, _ctx: &C) {
+        if !self.visible {
+            return;
+        }
         let fill = if self.pressed && self.enabled {
             theme.accent
         } else {
@@ -213,7 +222,7 @@ impl<R: Painter, C: ?Sized> Render<R, C> for Button {
 impl HitTest for Button {
     /// Only an enabled button accepts pointer hits inside its rectangle.
     fn hit_test(&self, pos: Vec2<f32>) -> bool {
-        self.enabled && self.rect.contains(pos)
+        self.visible && self.enabled && self.rect.contains(pos)
     }
 }
 
@@ -230,7 +239,7 @@ impl Focus for Button {
 impl<C> Click<C> for Button {
     /// Presses the button; a disabled button ignores the click.
     fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
-        if self.enabled {
+        if self.visible && self.enabled {
             self.pressed = true;
         }
     }

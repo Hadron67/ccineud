@@ -43,6 +43,7 @@ use crate::gfx::{
 };
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
+use crate::schematic::merge::MergeView;
 use crate::schematic::SchematicRoutes;
 
 /// Smallest scale in logical pixels per metre the camera may reach.
@@ -73,6 +74,8 @@ pub struct ViewDocument<'a> {
     pub diagnostics: &'a [DiagnosticWire],
     /// Derived single-line routes of the document.
     pub(crate) routes: &'a SchematicRoutes,
+    /// Derived single-line merge view of the document.
+    pub(crate) merge: &'a MergeView,
 }
 
 /// Which main view a document tab shows.
@@ -1471,10 +1474,11 @@ mod tests {
     use crate::gfx::{Mat4, Vertex};
     use crate::input::{InputEvent, InputState, Modifiers, PointerButton};
     use crate::resources::Resources;
+    use crate::schematic::merge::MergeView;
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::ElementDef;
-    use ccineud_common::registry::symbol::{OneLineSymbolDef, SymbolVariant};
+    use ccineud_common::registry::symbol::{OneLineModelDef, SymbolVariant};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
@@ -1524,13 +1528,24 @@ mod tests {
         })
     }
 
-    fn document<'a>(world: &'a World, ids: &'a DocumentIds) -> ViewDocument<'a> {
+    fn test_merge(world: &World, resources: &Resources) -> MergeView {
+        let mut merge = MergeView::new();
+        merge.refresh(world, resources);
+        merge
+    }
+
+    fn document<'a>(
+        world: &'a World,
+        ids: &'a DocumentIds,
+        merge: &'a MergeView,
+    ) -> ViewDocument<'a> {
         ViewDocument {
             world,
             ids,
             frame: None,
             diagnostics: &[],
             routes: crate::schematic::empty_test_routes(),
+            merge,
         }
     }
 
@@ -1538,7 +1553,7 @@ mod tests {
         Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: Registry::default(),
+            one_line_model: Registry::default(),
             model: Registry::default(),
         })
     }
@@ -1584,7 +1599,7 @@ mod tests {
         let mut symbols = RegistryBuilder::new();
         symbols.add(
             "test.element",
-            OneLineSymbolDef {
+            OneLineModelDef {
                 name: RegistryKey::from_lit("l10n.test.symbol"),
                 variants: vec![SymbolVariant {
                     predicate: None,
@@ -1592,12 +1607,14 @@ mod tests {
                     ports: Vec::new(),
                     bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
                 }],
+                port_group: Vec::new(),
+                port_group_def: Vec::new(),
             },
         );
         let resources = Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: symbols.finish().expect("the test symbol key is unique"),
+            one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: Registry::default(),
         });
         (world, resources, element)
@@ -1782,7 +1799,8 @@ mod tests {
         let world = empty_world();
         let ids = DocumentIds::new();
         let resources = empty_resources();
-        let document = document(&world, &ids);
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         let basis = super::map::basis();
         let (near, far) = depth_range(&document, &resources, &basis, Vec2::ZERO);
         assert!(near.is_finite() && far.is_finite());
@@ -1819,11 +1837,21 @@ mod tests {
         let mut view = ViewState::new();
         let world = empty_world();
         let ids = DocumentIds::new();
+        let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
-        assert!(view.fit_once(viewport, document(&world, &ids)));
-        assert!(!view.fit_once(viewport, document(&world, &ids)));
+        assert!(view.fit_once(
+            viewport,
+            document(&world, &ids, &test_merge(&world, &resources))
+        ));
+        assert!(!view.fit_once(
+            viewport,
+            document(&world, &ids, &test_merge(&world, &resources))
+        ));
         view.kind = ViewKind::Schematic;
-        assert!(view.fit_once(viewport, document(&world, &ids)));
+        assert!(view.fit_once(
+            viewport,
+            document(&world, &ids, &test_merge(&world, &resources))
+        ));
     }
 
     #[test]
@@ -1858,7 +1886,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -1912,7 +1940,7 @@ mod tests {
                 viewport,
                 &click,
                 &state,
-                document(&world, &ids),
+                document(&world, &ids, &test_merge(&world, &resources)),
                 &resources,
                 false
             )
@@ -1931,7 +1959,7 @@ mod tests {
             viewport,
             &wheel,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             false,
         );
@@ -1974,7 +2002,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -1994,7 +2022,7 @@ mod tests {
             viewport,
             &right,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2035,7 +2063,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2080,7 +2108,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2115,7 +2143,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2165,7 +2193,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2200,7 +2228,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2245,7 +2273,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2288,7 +2316,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             true,
         );
@@ -2323,7 +2351,7 @@ mod tests {
             viewport,
             &events,
             &state,
-            document(&world, &ids),
+            document(&world, &ids, &test_merge(&world, &resources)),
             &resources,
             false,
         );
@@ -2336,7 +2364,9 @@ mod tests {
     fn content_bounds_covers_a_document_without_objects() {
         let world = empty_world();
         let ids = DocumentIds::new();
-        let document = document(&world, &ids);
+        let resources = empty_resources();
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         assert!(content_bounds(ViewKind::Map, &document).is_none());
         assert!(content_bounds(ViewKind::Schematic, &document).is_none());
     }
@@ -2354,7 +2384,11 @@ mod tests {
         let mut view = ViewState::new();
         let world = empty_world();
         let ids = DocumentIds::new();
-        assert!(!view.fit_once(Rect::EMPTY, document(&world, &ids)));
+        let resources = empty_resources();
+        assert!(!view.fit_once(
+            Rect::EMPTY,
+            document(&world, &ids, &test_merge(&world, &resources))
+        ));
     }
 
     #[test]
@@ -2506,7 +2540,7 @@ mod tests {
                 viewport,
                 &events,
                 &state,
-                document(&world, &ids),
+                document(&world, &ids, &test_merge(&world, &resources)),
                 &resources,
                 true
             )
@@ -2523,7 +2557,7 @@ mod tests {
                 viewport,
                 &events,
                 &state,
-                document(&world, &ids),
+                document(&world, &ids, &test_merge(&world, &resources)),
                 &resources,
                 true
             )

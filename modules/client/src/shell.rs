@@ -50,6 +50,7 @@ use crate::gfx::{HostPainter, Viewport};
 use crate::host::{ClientEvent, ClientHost, CursorIcon};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
+use crate::schematic::merge::MergeView;
 use crate::schematic::SchematicRoutes;
 use crate::session::{Request, Session};
 use crate::view::{
@@ -445,6 +446,7 @@ impl Shell {
                 .commands
                 .push((PendingKind::Save(doc), Request::Save { doc, path: None }));
         }
+        self.refresh_merge_views(resources);
         self.sync_pages(resources);
         self.sync_dialog(resources);
 
@@ -650,13 +652,24 @@ impl Shell {
                 GamePage::Game(screen) => {
                     let doc = screen.data.doc;
                     let saving = self.state.is_in_flight(PendingKind::Save(doc));
-                    screen.sync(resources, read_only, saving);
+                    let editing = self.state.is_in_flight(PendingKind::Edit);
+                    screen.sync(resources, read_only, saving, editing);
                     tab.closeable = !read_only;
                 }
             }
             let title = tab.content.tab_title();
             if tab.title != title {
                 tab.title = title;
+            }
+        }
+    }
+
+    /// Rebuilds the derived merge view of every open document after the
+    /// authoritative updates of a frame have been applied.
+    fn refresh_merge_views(&mut self, resources: &Resources) {
+        for tab in self.app.tabs.tabs_mut() {
+            if let GamePage::Game(screen) = &mut tab.content {
+                screen.data.refresh_merge(resources);
             }
         }
     }
@@ -733,6 +746,7 @@ impl Shell {
             frame,
             diagnostics: &data.diagnostics,
             routes: &data.routes,
+            merge: &data.merge,
         };
         data.view.fit_once(pane, document);
     }
@@ -756,7 +770,9 @@ impl Shell {
             _ => None,
         };
         let data = &mut screen.data;
-        data.routes.refresh(&data.world, resources, candidate);
+        data.refresh_merge(resources);
+        data.routes
+            .refresh(&data.world, resources, &data.merge, candidate);
     }
 
     /// Routes the input events that fall inside the active view pane.
@@ -809,6 +825,7 @@ impl Shell {
                 frame,
                 diagnostics: &data.diagnostics,
                 routes: &data.routes,
+                merge: &data.merge,
             };
             data.view
                 .input(pane, &inputs, &input_state, document, resources, editable)
@@ -859,7 +876,6 @@ impl Shell {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: None,
-                    group: None,
                 };
                 self.queue_document_request(doc, request);
             }
@@ -1017,6 +1033,7 @@ fn button(label: &str) -> Button {
         rect: Rect::EMPTY,
         label: label.to_owned(),
         enabled: true,
+        visible: true,
         pressed: false,
         padding: Vec2::new(12.0, 6.0),
     }
@@ -1233,6 +1250,7 @@ struct GameScreenData {
     world: World,
     ids: DocumentIds,
     routes: SchematicRoutes,
+    merge: MergeView,
     frame: Option<Frame>,
     diagnostics: Vec<DiagnosticWire>,
     title: Str,
@@ -1255,6 +1273,7 @@ impl GameScreenData {
             world,
             ids: DocumentIds::new(),
             routes: SchematicRoutes::new(),
+            merge: MergeView::new(),
             frame: None,
             diagnostics: Vec::new(),
             title,
@@ -1275,6 +1294,22 @@ impl GameScreenData {
         }
     }
 
+    /// Currently selected physical line, if the selection is a line.
+    fn selected_line(&self) -> Option<Id<Line>> {
+        match self.view.selection.first().copied() {
+            Some(crate::view::Selection::Line(line)) => Some(line),
+            _ => None,
+        }
+    }
+
+    /// Refreshes the merge view and hands its invalidations to the route cache.
+    fn refresh_merge(&mut self, resources: &Resources) {
+        let changes = self.merge.refresh(&self.world, resources);
+        if !changes.is_empty() {
+            self.routes.apply_merge_changes(&changes, &self.merge);
+        }
+    }
+
     /// Applies one authoritative change of this document.
     fn apply_delta(&mut self, delta: DocumentDelta) -> Result<(), ApplyError> {
         match delta {
@@ -1283,20 +1318,11 @@ impl GameScreenData {
                     WorldUpdate::NewElement { element, .. } => Some(*element),
                     _ => None,
                 };
-                let new_line = match &update {
-                    WorldUpdate::NewLine { line, .. } => Some(*line),
-                    _ => None,
-                };
                 self.invalidate_before_update(&update);
                 workspace::apply_world_update(&mut self.world, &mut self.ids, update)?;
                 if let Some(element) = new_element {
                     if let Some(handle) = self.ids.resolve_element(element) {
                         self.routes.element_changed(handle);
-                    }
-                }
-                if let Some(line) = new_line {
-                    if let Some(handle) = self.ids.resolve_line(line) {
-                        self.routes.line_changed(handle);
                     }
                 }
                 Ok(())
@@ -1317,43 +1343,63 @@ impl GameScreenData {
     /// Registers routing invalidations known before an update is applied.
     fn invalidate_before_update(&mut self, update: &WorldUpdate) {
         match update {
-            WorldUpdate::NewElement { .. }
-            | WorldUpdate::NewLine { .. }
-            | WorldUpdate::ElementName { .. }
+            WorldUpdate::NewElement { .. } => self.merge.invalidate(),
+            WorldUpdate::NewLine { .. } => self.merge.invalidate(),
+            WorldUpdate::ElementName { .. }
             | WorldUpdate::ElementMoved { .. }
             | WorldUpdate::LineName { .. }
-            | WorldUpdate::LineParam { .. }
-            | WorldUpdate::NewLineGroup { .. }
-            | WorldUpdate::LineGroupRemoved { .. }
-            | WorldUpdate::LineGroupName { .. }
-            | WorldUpdate::LineGroupSet { .. }
             | WorldUpdate::NewTerrainRegion { .. }
             | WorldUpdate::TerrainRegionRemoved { .. }
             | WorldUpdate::SetTiles { .. }
             | WorldUpdate::NewNet { .. } => {}
+            WorldUpdate::LineParam { line, .. } => {
+                if let Some(handle) = self.ids.resolve_line(*line) {
+                    if let Some(segment) = self.merge.segment_for_line(handle) {
+                        self.routes.segment_changed(segment.key);
+                    }
+                }
+            }
             WorldUpdate::ElementParam { element, .. }
             | WorldUpdate::ElementSchematic { element, .. } => {
                 if let Some(handle) = self.ids.resolve_element(*element) {
                     self.routes.element_changed(handle);
+                }
+                if matches!(update, WorldUpdate::ElementParam { .. }) {
+                    self.merge.invalidate();
                 }
             }
             WorldUpdate::ElementRemoved { element } => {
                 if let Some(handle) = self.ids.resolve_element(*element) {
                     self.routes.element_removed(handle);
                 }
+                self.merge.invalidate();
             }
-            WorldUpdate::LineAttachStart { line, .. }
-            | WorldUpdate::LineAttachEnd { line, .. }
-            | WorldUpdate::LineInsertWaypoint { line, .. }
+            WorldUpdate::LineAttachStart { line, .. } | WorldUpdate::LineAttachEnd { line, .. } => {
+                if let Some(handle) = self.ids.resolve_line(*line) {
+                    if let Some(segment) = self.merge.segment_for_line(handle) {
+                        self.routes.segment_changed(segment.key);
+                    }
+                }
+                self.merge.invalidate();
+            }
+            WorldUpdate::LineInsertWaypoint { line, .. }
             | WorldUpdate::LineDeleteWaypoint { line, .. } => {
                 if let Some(handle) = self.ids.resolve_line(*line) {
-                    self.routes.line_changed(handle);
+                    if let Some(segment) = self.merge.segment_for_line(handle) {
+                        self.routes.segment_changed(segment.key);
+                    }
                 }
             }
             WorldUpdate::LineRemoved { line } => {
                 if let Some(handle) = self.ids.resolve_line(*line) {
-                    self.routes.line_removed(handle);
+                    if let Some(segment) = self.merge.segment_for_line(handle) {
+                        self.routes.segment_removed(segment.key);
+                    }
                 }
+                self.merge.invalidate();
+            }
+            WorldUpdate::LineMergeAnchor { .. } => {
+                self.merge.invalidate();
             }
             WorldUpdate::DeleteNet { net } => {
                 if let Some(handle) = self.ids.resolve_net(*net) {
@@ -1416,7 +1462,7 @@ struct GameScreen {
     middle: GameMiddle,
     #[ui(widget)]
     bottom: LogPanel,
-    #[ui(widget)]
+    #[ui(widget, event_ctx = ctx => GameEventContext::new(ctx, &mut self.data))]
     status: StatusBar,
 }
 
@@ -1439,7 +1485,7 @@ impl GameScreen {
     /// behavior pack; the toolbar, the build panel and the wire list are
     /// disabled while the client is read-only. The log shows the latest
     /// diagnostics and the status bar shows the path and the current hint.
-    fn sync(&mut self, resources: &Resources, read_only: bool, saving: bool) {
+    fn sync(&mut self, resources: &Resources, read_only: bool, saving: bool, editing: bool) {
         let world = &self.data.world;
         let pack = world.behavior_pack();
         let palette_captions: Vec<String> = self
@@ -1486,14 +1532,25 @@ impl GameScreen {
             Some(crate::view::Selection::Line(line)) => line_label(resources, world, line),
             None => String::new(),
         };
-        let diagnostics: Vec<Label> = self
+        let mut messages: Vec<String> = self
             .data
             .diagnostics
+            .iter()
+            .map(|row| row.message.to_string())
+            .collect();
+        messages.extend(
+            self.data
+                .merge
+                .errors()
+                .iter()
+                .map(|error| error.message.to_string()),
+        );
+        let diagnostics: Vec<Label> = messages
             .iter()
             .rev()
             .take(LOG_ROWS)
             .rev()
-            .map(|row| label(&row.message))
+            .map(|message| label(message))
             .collect();
         let path = self
             .data
@@ -1555,6 +1612,18 @@ impl GameScreen {
         self.status.path.text = path;
         self.status.sim_time.text = format!("仿真时间 {:.2} s", self.data.world.data.sim.time);
         self.status.hint.text = hint;
+        let closure = self
+            .data
+            .selected_line()
+            .and_then(|line| self.data.merge.line_closure(line));
+        let has_line = self.data.selected_line().is_some();
+        self.status.merge.visible = has_line;
+        self.status.unmerge.visible = has_line;
+        self.status.merge.enabled = !read_only
+            && !editing
+            && closure.is_some_and(|closure| !closure.active && closure.foldable);
+        self.status.unmerge.enabled =
+            !read_only && !editing && closure.is_some_and(|closure| closure.active);
         self.bottom.rows.children = diagnostics;
     }
 }
@@ -1571,6 +1640,7 @@ impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
                 frame: ctx.frame.as_ref(),
                 diagnostics: &ctx.diagnostics,
                 routes: &ctx.routes,
+                merge: &ctx.merge,
             },
         );
     }
@@ -1798,7 +1868,7 @@ impl Default for LogPanel {
 
 /// Bottom status line.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = row, align = center, gap = 16.0)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center, gap = 16.0)]
 struct StatusBar {
     #[ui(widget)]
     path: Label,
@@ -1806,6 +1876,10 @@ struct StatusBar {
     sim_time: Label,
     #[ui(widget)]
     hint: Label,
+    #[ui(widget, on_click = Self::on_merge_lines)]
+    merge: Button,
+    #[ui(widget, on_click = Self::on_unmerge_lines)]
+    unmerge: Button,
 }
 
 impl Default for StatusBar {
@@ -1815,7 +1889,86 @@ impl Default for StatusBar {
             path: label(""),
             sim_time: label(""),
             hint: label(""),
+            merge: {
+                let mut button = button("合并线路");
+                button.visible = false;
+                button
+            },
+            unmerge: {
+                let mut button = button("解合并");
+                button.visible = false;
+                button
+            },
         }
+    }
+}
+
+impl StatusBar {
+    /// Sends the anchor change that merges the selected line's closure.
+    fn on_merge_lines(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+            return;
+        }
+        let Some(line) = ctx.data.selected_line() else {
+            return;
+        };
+        let Some(closure) = ctx.data.merge.line_closure(line).cloned() else {
+            ctx.shell.dialog = Some(DialogRequest::Message(
+                "线路缺少有效的单线图模型，无法合并".to_owned(),
+            ));
+            return;
+        };
+        if closure.active {
+            return;
+        }
+        if !closure.foldable {
+            ctx.shell.dialog = Some(DialogRequest::Message(
+                "线路所在合并闭包不可折叠".to_owned(),
+            ));
+            return;
+        }
+        let Some(line_obj) = ctx.data.ids.identity_line(line) else {
+            return;
+        };
+        ctx.shell.commands.push((
+            PendingKind::Edit,
+            Request::Command(WorkspaceCommand::DocumentRequest {
+                doc: ctx.data.doc,
+                request: vec![WorldUpdateRequest::SetLineMergeAnchors {
+                    changes: vec![(line_obj, true)],
+                }],
+            }),
+        ));
+    }
+
+    /// Sends one request clearing every anchor of the selected line's closure.
+    fn on_unmerge_lines(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+            return;
+        }
+        let Some(line) = ctx.data.selected_line() else {
+            return;
+        };
+        let Some(closure) = ctx.data.merge.line_closure(line).cloned() else {
+            return;
+        };
+        if !closure.active {
+            return;
+        }
+        let mut changes = Vec::with_capacity(closure.lines.len());
+        for member in closure.lines {
+            let Some(identity) = ctx.data.ids.identity_line(member) else {
+                return;
+            };
+            changes.push((identity, false));
+        }
+        ctx.shell.commands.push((
+            PendingKind::Edit,
+            Request::Command(WorkspaceCommand::DocumentRequest {
+                doc: ctx.data.doc,
+                request: vec![WorldUpdateRequest::SetLineMergeAnchors { changes }],
+            }),
+        ));
     }
 }
 
@@ -2023,7 +2176,7 @@ impl MessageDialog {
 mod tests {
     use super::{
         GameEventContext, GamePage, GameScreen, GameScreenData, NewDocumentForm, PendingKind,
-        SavesList, Shell, ShellState, WELCOME_TITLE,
+        SavesList, Shell, ShellState, StatusBar, WELCOME_TITLE,
     };
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
@@ -2036,6 +2189,9 @@ mod tests {
     use ccineud_common::proto::{ContentPackInfo, ObjId, PresetInfo, RequestId};
     use ccineud_common::registry::element::{ElementDef, ElementPort, PortDef};
     use ccineud_common::registry::line::{Characteristics, LineDef};
+    use ccineud_common::registry::symbol::{
+        OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant,
+    };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
@@ -2043,7 +2199,7 @@ mod tests {
         SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::Terrain;
-    use ccineud_common::world::{DocId, DocumentStatus, SimState, World};
+    use ccineud_common::world::{DocId, DocumentStatus, Line, SimState, World};
     use ccineud_ui::tab::{Tab, TabHost};
     use ccineud_ui::{
         Click, ClickEvent, Layout, LayoutCtx, Painter, Render, Size, TextMetrics, Theme,
@@ -2058,7 +2214,9 @@ mod tests {
     use crate::input::InputEvent;
     use crate::resources::Resources;
     use crate::session::{Request, Session};
-    use crate::view::{Draft, Tool, ViewAction, ViewDocument, ViewKind, ViewRenderer, ViewState};
+    use crate::view::{
+        Draft, Selection, Tool, ViewAction, ViewDocument, ViewKind, ViewRenderer, ViewState,
+    };
     use crate::workspace::ApplyError;
 
     const FONT: f32 = 14.0;
@@ -2078,9 +2236,47 @@ mod tests {
         ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: Registry::default(),
+            one_line_model: Registry::default(),
             model: Registry::default(),
         }
+    }
+
+    fn merge_resources() -> Resources {
+        let mut models = RegistryBuilder::new();
+        for key in ["element.bus", "element.load"] {
+            models.add(
+                key,
+                OneLineModelDef {
+                    name: RegistryKey::from_lit("l10n.symbol.test"),
+                    variants: vec![SymbolVariant {
+                        predicate: None,
+                        shapes: Vec::new(),
+                        ports: vec![
+                            SymbolPort {
+                                pos: Vec2::new(-1.0, 0.0),
+                                direction: Vec2::new(-1.0, 0.0),
+                            },
+                            SymbolPort {
+                                pos: Vec2::new(1.0, 0.0),
+                                direction: Vec2::new(1.0, 0.0),
+                            },
+                        ],
+                        bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
+                    }],
+                    port_group: vec![0, 1],
+                    port_group_def: vec![
+                        PortGroupDef { merge_group: 0 },
+                        PortGroupDef { merge_group: 1 },
+                    ],
+                },
+            );
+        }
+        Resources::new(ResourcePack {
+            l10n: Registry::default(),
+            element_meta: Registry::default(),
+            one_line_model: models.finish().expect("unique test keys"),
+            model: Registry::default(),
+        })
     }
 
     fn shell_state() -> ShellState {
@@ -2984,6 +3180,164 @@ mod tests {
     }
 
     #[test]
+    fn merge_buttons_request_anchor_changes_for_the_selected_line_closure() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let (bus, line_proto) = {
+            let pack = shell
+                .game(doc)
+                .expect("the page")
+                .data
+                .world
+                .behavior_pack();
+            (
+                pack.element_def.find("element.bus").unwrap(),
+                pack.line_def.find("line.overhead").unwrap(),
+            )
+        };
+        for (element, x, id) in [(bus, -5.0, 10u64), (bus, 5.0, 11u64)] {
+            shell
+                .on_server_message(ServerToClient::DocumentUpdate {
+                    doc,
+                    update: DocumentDelta::World(WorldUpdate::NewElement {
+                        proto: element,
+                        transform: Transform::at(Vec3::ZERO),
+                        schematic: SchematicPlacement {
+                            pos: Vec2::new(x, 0.0),
+                            yaw: 0.0,
+                        },
+                        element: ObjId::new(id),
+                    }),
+                })
+                .expect("the element applies");
+        }
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::NewLine {
+                    proto: line_proto,
+                    from_element: ObjId::new(10),
+                    from_port: 1,
+                    to_element: ObjId::new(11),
+                    to_port: 0,
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: Str::Static("line"),
+                    line: ObjId::new(20),
+                }),
+            })
+            .expect("the line applies");
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.kind = ViewKind::Schematic;
+        }
+        let resources = merge_resources();
+        let line_handle = shell
+            .game(doc)
+            .expect("the page")
+            .data
+            .ids
+            .resolve_line(ObjId::new(20))
+            .expect("the line has a local handle");
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.selection = vec![Selection::Line(line_handle)];
+        }
+        let mut host = RecordingHost::default();
+        let mut session = ready_session();
+        let viewport = Viewport {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        shell.frame(&mut host, viewport, &[], &resources, &mut session);
+        let (screen, state) = game_and_state_mut(&mut shell, doc);
+        assert!(screen.status.merge.visible, "a selected line shows merge");
+        assert!(
+            screen.status.unmerge.visible,
+            "a selected line shows unmerge"
+        );
+        assert!(
+            screen.status.merge.enabled,
+            "the inactive foldable closure can merge"
+        );
+        assert!(
+            !screen.status.unmerge.enabled,
+            "there is no anchor to clear yet"
+        );
+        let mut ctx = GameEventContext::new(state, &mut screen.data);
+        StatusBar::on_merge_lines(&mut screen.status, &mut ctx, &click_event());
+        assert!(shell_state_has_line_anchor_request(
+            &shell,
+            doc,
+            ObjId::new(20),
+            true
+        ));
+
+        shell.state.commands.clear();
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::LineMergeAnchor {
+                    line: ObjId::new(20),
+                    anchored: true,
+                }),
+            })
+            .expect("the anchor applies");
+        shell.frame(&mut host, viewport, &[], &resources, &mut session);
+        let (screen, state) = game_and_state_mut(&mut shell, doc);
+        assert!(
+            !screen.status.merge.enabled,
+            "an active closure cannot merge again"
+        );
+        assert!(
+            screen.status.unmerge.enabled,
+            "an active closure can be unmerged"
+        );
+        let mut ctx = GameEventContext::new(state, &mut screen.data);
+        StatusBar::on_unmerge_lines(&mut screen.status, &mut ctx, &click_event());
+        assert!(shell_state_has_line_anchor_request(
+            &shell,
+            doc,
+            ObjId::new(20),
+            false
+        ));
+
+        let (screen, _) = game_and_state_mut(&mut shell, doc);
+        screen.sync(&resources, true, false, false);
+        assert!(!screen.status.merge.enabled);
+        assert!(!screen.status.unmerge.enabled);
+        screen.sync(&resources, false, false, true);
+        assert!(!screen.status.merge.enabled);
+        assert!(!screen.status.unmerge.enabled);
+    }
+
+    fn shell_state_has_line_anchor_request(
+        shell: &Shell,
+        doc: DocId,
+        line: ObjId<Line>,
+        anchored: bool,
+    ) -> bool {
+        shell.state.commands.iter().any(|(kind, request)| {
+            *kind == PendingKind::Edit
+                && matches!(
+                    request,
+                    Request::Command(WorkspaceCommand::DocumentRequest {
+                        doc: requested,
+                        request,
+                    }) if *requested == doc
+                        && matches!(
+                            request.as_slice(),
+                            [WorldUpdateRequest::SetLineMergeAnchors { changes }]
+                                if changes == &vec![(line, anchored)]
+                        )
+                )
+        })
+    }
+
+    #[test]
     fn only_the_active_schematic_view_refreshes_derived_routes() {
         let mut shell = Shell::new();
         shell.state.read_only = false;
@@ -3032,7 +3386,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: Str::Static("first"),
-                    group: None,
                     line: ObjId::new(20),
                 }),
             })
@@ -3055,7 +3408,7 @@ mod tests {
                 .unwrap()
                 .data
                 .routes
-                .line_route(Id::new(0))
+                .line_route(Id::new(0), &shell.game(doc).unwrap().data.merge)
                 .is_some(),
             "the active schematic view refreshes its layout in the frame"
         );
@@ -3077,7 +3430,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: Str::Static("second"),
-                    group: None,
                     line: ObjId::new(21),
                 }),
             })
@@ -3089,7 +3441,7 @@ mod tests {
                 .unwrap()
                 .data
                 .routes
-                .line_route(Id::new(1))
+                .line_route(Id::new(1), &shell.game(doc).unwrap().data.merge)
                 .is_none(),
             "a map frame leaves the inactive schematic layout dirty"
         );
@@ -3103,7 +3455,7 @@ mod tests {
                 .unwrap()
                 .data
                 .routes
-                .line_route(Id::new(1))
+                .line_route(Id::new(1), &shell.game(doc).unwrap().data.merge)
                 .is_some(),
             "switching back to the schematic catches the dirty entry up"
         );

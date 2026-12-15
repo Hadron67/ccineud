@@ -188,7 +188,7 @@ fn pick_schematic(
                 element: Id::new(index),
                 port: ElementPort::new(port_index),
             };
-            let Some(anchor) = schematic_port_anchor(world, resources, port) else {
+            let Some(anchor) = schematic_port_anchor(world, resources, document.merge, port) else {
                 continue;
             };
             let Some(screen) = project(projection, viewport, schematic_point(anchor)) else {
@@ -201,7 +201,7 @@ fn pick_schematic(
     }
 
     for (index, element) in world.data.elements.iter() {
-        let rect = match element_symbol(world, resources, Id::new(index)) {
+        let rect = match element_symbol(world, resources, document.merge, Id::new(index)) {
             Some(variant) => {
                 let bounds = variant.bounds;
                 let mut rect = Rect::EMPTY;
@@ -225,9 +225,8 @@ fn pick_schematic(
         }
     }
 
-    for (index, _) in world.data.lines.iter() {
-        let id = Id::new(index);
-        let Some(route) = document.routes.line_route(id) else {
+    for segment in document.merge.segments() {
+        let Some(route) = document.routes.segment_route(segment.key) else {
             continue;
         };
         for pair in route.windows(2) {
@@ -238,7 +237,7 @@ fn pick_schematic(
                 schematic_point(pair[0]),
                 schematic_point(pair[1]),
             ) {
-                return Some(Hit::Line(id));
+                return Some(Hit::Line(segment.representative));
             }
         }
     }
@@ -303,7 +302,9 @@ mod tests {
     use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
     use ccineud_common::registry::line::{Characteristics, LineDef};
     use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
-    use ccineud_common::registry::symbol::{OneLineSymbolDef, SymbolPort, SymbolVariant};
+    use ccineud_common::registry::symbol::{
+        OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant,
+    };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
     use ccineud_common::registry::{
@@ -320,6 +321,7 @@ mod tests {
     use super::{pick, schematic_point};
     use crate::resources::Resources;
     use crate::schematic::geometry::transform_schematic;
+    use crate::schematic::merge::MergeView;
     use crate::schematic::SchematicRoutes;
     use crate::view::{
         grow_rect, project, view_projection, Hit, ViewCamera, ViewDocument, ViewKind, ViewState,
@@ -329,13 +331,24 @@ mod tests {
         Rect::from_corners(Vec2::ZERO, Vec2::new(width, height))
     }
 
-    fn document<'a>(world: &'a World, ids: &'a DocumentIds) -> ViewDocument<'a> {
+    fn test_merge(world: &World, resources: &Resources) -> MergeView {
+        let mut merge = MergeView::new();
+        merge.refresh(world, resources);
+        merge
+    }
+
+    fn document<'a>(
+        world: &'a World,
+        ids: &'a DocumentIds,
+        merge: &'a MergeView,
+    ) -> ViewDocument<'a> {
         ViewDocument {
             world,
             ids,
             frame: None,
             diagnostics: &[],
             routes: crate::schematic::empty_test_routes(),
+            merge,
         }
     }
 
@@ -355,12 +368,12 @@ mod tests {
         Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: Registry::default(),
+            one_line_model: Registry::default(),
             model: Registry::default(),
         })
     }
 
-    fn resources_with(model: Model3DDef, symbol: OneLineSymbolDef) -> Resources {
+    fn resources_with(model: Model3DDef, symbol: OneLineModelDef) -> Resources {
         let mut models = RegistryBuilder::new();
         models.add("test.element", model);
         let mut symbols = RegistryBuilder::new();
@@ -368,7 +381,7 @@ mod tests {
         Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: symbols.finish().expect("the test symbol key is unique"),
+            one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: models.finish().expect("the test model key is unique"),
         })
     }
@@ -462,8 +475,8 @@ mod tests {
 
     /// One unconditional symbol variant with two anchors and a hand-written
     /// bounds rectangle.
-    fn test_symbol() -> OneLineSymbolDef {
-        OneLineSymbolDef {
+    fn test_symbol() -> OneLineModelDef {
+        OneLineModelDef {
             name: RegistryKey::from_lit("l10n.test.symbol.name"),
             variants: vec![SymbolVariant {
                 predicate: None,
@@ -472,18 +485,19 @@ mod tests {
                     SymbolPort {
                         pos: Vec2::new(-1.0, 0.0),
                         direction: Vec2::new(-1.0, 0.0),
-                        phase_group: 0,
-                        phase_group_port_priority: 0,
                     },
                     SymbolPort {
                         pos: Vec2::new(1.0, 0.0),
                         direction: Vec2::new(1.0, 0.0),
-                        phase_group: 1,
-                        phase_group_port_priority: 0,
                     },
                 ],
                 bounds: test_symbol_bounds(),
             }],
+            port_group: vec![0, 1],
+            port_group_def: vec![
+                PortGroupDef { merge_group: 0 },
+                PortGroupDef { merge_group: 1 },
+            ],
         }
     }
 
@@ -583,7 +597,8 @@ mod tests {
         let ids = DocumentIds::new();
         let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
-        let document = document(&world, &ids);
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         let mut view = ViewState::new();
         for kind in [ViewKind::Map, ViewKind::Schematic] {
             view.kind = kind;
@@ -607,7 +622,8 @@ mod tests {
         let (world, resources, element) = element_world();
         let ids = DocumentIds::new();
         let viewport = pane(800.0, 600.0);
-        let document = document(&world, &ids);
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         let mut view = ViewState::new();
         view.map_camera = ViewCamera {
             center: Vec2::ZERO,
@@ -640,7 +656,8 @@ mod tests {
         let (world, resources, line) = line_world();
         let ids = DocumentIds::new();
         let viewport = pane(800.0, 600.0);
-        let document = document(&world, &ids);
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         let mut view = ViewState::new();
         view.map_camera = ViewCamera {
             center: Vec2::new(5.0, 0.0),
@@ -725,9 +742,10 @@ mod tests {
         let resources = resources_with(test_model(), test_symbol());
         let ids = DocumentIds::new();
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         let route = routes
-            .line_route(line)
+            .line_route(line, &merge)
             .expect("the line has a derived route")
             .to_vec();
         let document = ViewDocument {
@@ -736,6 +754,7 @@ mod tests {
             frame: None,
             diagnostics: &[],
             routes: &routes,
+            merge: &merge,
         };
         let viewport = pane(800.0, 600.0);
         let mut view = ViewState::new();
@@ -777,7 +796,8 @@ mod tests {
         let ids = DocumentIds::new();
         let resources = empty_resources();
         let viewport = pane(800.0, 600.0);
-        let document = document(&world, &ids);
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         let mut view = ViewState::new();
         view.map_camera = ViewCamera {
             center: Vec2::new(2.0, 2.0),
@@ -809,7 +829,8 @@ mod tests {
             .expect("the element is present");
         let ids = DocumentIds::new();
         let viewport = pane(800.0, 600.0);
-        let document = document(&world, &ids);
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         let mut view = ViewState::new();
         view.kind = ViewKind::Schematic;
         view.schematic_camera = ViewCamera {
@@ -852,7 +873,8 @@ mod tests {
         let (world, resources, element) = element_world();
         let ids = DocumentIds::new();
         let viewport = pane(800.0, 600.0);
-        let document = document(&world, &ids);
+        let merge = test_merge(&world, &resources);
+        let document = document(&world, &ids, &merge);
         let port = ElementPortRef {
             element,
             port: ElementPort::new(0),

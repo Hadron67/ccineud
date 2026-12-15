@@ -109,6 +109,7 @@ fn button(label: &str, enabled: bool, rect: Rect) -> Button {
         rect,
         label: label.to_owned(),
         enabled,
+        visible: true,
         pressed: false,
         padding: Vec2::new(6.0, 4.0),
     }

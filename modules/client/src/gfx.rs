@@ -500,7 +500,7 @@ mod tests {
     use ccineud_common::math::Vec3;
     use ccineud_common::registry::element::ElementMeta;
     use ccineud_common::registry::model::Model3DDef;
-    use ccineud_common::registry::symbol::OneLineSymbolDef;
+    use ccineud_common::registry::symbol::OneLineModelDef;
     use ccineud_common::registry::{L10nKey, Registry, ResourcePack};
     use ccineud_ui::paint::{Painter, Size};
     use ccineud_ui::TextMetrics;
@@ -556,7 +556,7 @@ mod tests {
         Resources::new(ResourcePack {
             l10n: Registry::<L10nKey>::default(),
             element_meta: Registry::<ElementMeta>::default(),
-            symbol: Registry::<OneLineSymbolDef>::default(),
+            one_line_model: Registry::<OneLineModelDef>::default(),
             model: Registry::<Model3DDef>::default(),
         })
     }

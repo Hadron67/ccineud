@@ -78,8 +78,8 @@ use ccineud_common::proto::{CreatedObject, DocumentIds, ObjId, ObjRef, RequestId
 use ccineud_common::registry::element::ElementPort;
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{
-    DocId, Document, DocumentStatus, Element, ElementPortRef, Line, LineGroup, Net,
-    SharedDocumentPart, WaypointPortRef, Workspace, World, WorldError,
+    DocId, Document, DocumentStatus, Element, ElementPortRef, Line, Net, SharedDocumentPart,
+    WaypointPortRef, Workspace, World, WorldError,
 };
 use ccineud_core::diag::Diagnostics;
 use ccineud_util::id::Id;
@@ -303,13 +303,6 @@ impl ServerDocumentPart {
                 ));
             }
         }
-        for (index, _) in data.line_groups.iter() {
-            if self.ids.identity_line_group(Id::new(index)).is_none() {
-                return Err(WorkspaceError::Invariant(
-                    "a live line group has no wire identity",
-                ));
-            }
-        }
 
         for (id, _) in self.ids.nets.iter() {
             if data.nets.get(id.index()).is_none() {
@@ -329,13 +322,6 @@ impl ServerDocumentPart {
             if data.lines.get(id.index()).is_none() {
                 return Err(WorkspaceError::Invariant(
                     "a wire line identity names a vacant line",
-                ));
-            }
-        }
-        for (id, _) in self.ids.line_groups.iter() {
-            if data.line_groups.get(id.index()).is_none() {
-                return Err(WorkspaceError::Invariant(
-                    "a wire line group identity names a vacant line group",
                 ));
             }
         }
@@ -520,7 +506,6 @@ impl ServerDocumentPart {
                 waypoints,
                 params,
                 name,
-                group,
             } => {
                 resolve_element(ids, fresh, *from_element)?;
                 element_port(*from_port)?;
@@ -528,10 +513,6 @@ impl ServerDocumentPart {
                 element_port(*to_port)?;
                 for waypoint in waypoints {
                     resolve_waypoint(ids, fresh, *waypoint)?;
-                }
-                let group_obj = *group;
-                if let Some(group) = group_obj {
-                    resolve_group(ids, fresh, group)?;
                 }
                 let line = ids.lines.allocate_id();
                 fresh.lines.push(line);
@@ -545,7 +526,6 @@ impl ServerDocumentPart {
                     waypoints: waypoints.clone(),
                     params: params.clone(),
                     name: name.clone().unwrap_or(Str::Static("")),
-                    group: group_obj,
                     line,
                 });
                 if let Some(name) = name {
@@ -559,12 +539,6 @@ impl ServerDocumentPart {
                         line,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         value: value.clone(),
-                    });
-                }
-                if group_obj.is_some() {
-                    updates.push(WorldUpdate::LineGroupSet {
-                        line,
-                        group: group_obj,
                     });
                 }
                 Ok(planned(updates, vec![ObjRef::Line(line)]))
@@ -589,46 +563,33 @@ impl ServerDocumentPart {
                     Vec::new(),
                 ))
             }
-            WorldUpdateRequest::NewLineGroup { name } => {
-                let group = ids.line_groups.allocate_id();
-                fresh.groups.push(group);
-                Ok(planned(
-                    vec![WorldUpdate::NewLineGroup {
-                        group,
-                        name: name.clone().unwrap_or(Str::Static("")),
-                    }],
-                    vec![ObjRef::LineGroup(group)],
-                ))
-            }
-            WorldUpdateRequest::RemoveLineGroup { group } => {
-                resolve_group(ids, fresh, *group)?;
-                Ok(planned(
-                    vec![WorldUpdate::LineGroupRemoved { group: *group }],
-                    Vec::new(),
-                ))
-            }
-            WorldUpdateRequest::RenameLineGroup { group, name } => {
-                resolve_group(ids, fresh, *group)?;
-                Ok(planned(
-                    vec![WorldUpdate::LineGroupName {
-                        group: *group,
-                        name: name.clone(),
-                    }],
-                    Vec::new(),
-                ))
-            }
-            WorldUpdateRequest::SetLineGroup { line, group } => {
-                resolve_line(ids, fresh, *line)?;
-                if let Some(group) = group {
-                    resolve_group(ids, fresh, *group)?;
+            WorldUpdateRequest::SetLineMergeAnchors { changes } => {
+                let mut resolved: Vec<(ObjId<Line>, Id<Line>, bool)> =
+                    Vec::with_capacity(changes.len());
+                for (line, anchored) in changes {
+                    let handle = resolve_line(ids, fresh, *line)?;
+                    if let Some(existing) = resolved
+                        .iter_mut()
+                        .find(|(existing, _, _)| existing == line)
+                    {
+                        existing.2 = *anchored;
+                    } else {
+                        resolved.push((*line, handle, *anchored));
+                    }
                 }
-                Ok(planned(
-                    vec![WorldUpdate::LineGroupSet {
-                        line: *line,
-                        group: *group,
-                    }],
-                    Vec::new(),
-                ))
+                let mut updates = Vec::new();
+                for (line, handle, anchored) in resolved {
+                    let current = world
+                        .data
+                        .lines
+                        .get(handle.index())
+                        .ok_or(WorkspaceError::UnknownIdentity)?
+                        .merge_anchor;
+                    if current != anchored {
+                        updates.push(WorldUpdate::LineMergeAnchor { line, anchored });
+                    }
+                }
+                Ok(planned(updates, Vec::new()))
             }
             WorldUpdateRequest::MoveElement { element, transform } => {
                 resolve_element(ids, fresh, *element)?;
@@ -971,15 +932,19 @@ impl ServerDocumentPart {
         let mut failure: Option<WorkspaceError> = None;
         let mut faulted = false;
         let mut applied_any = false;
+        let mut circuit_edited = false;
         for update in steps {
+            let touches_circuit = update_touches_circuit(&update);
             match Self::apply_step(doc, &update) {
                 Ok(()) => {
                     applied_any = true;
+                    circuit_edited |= touches_circuit;
                     Self::queue_applied(&mut deltas, doc, update);
                 }
                 Err(step) => {
                     if step.applied {
                         applied_any = true;
+                        circuit_edited |= touches_circuit;
                         Self::queue_applied(&mut deltas, doc, update);
                         faulted = true;
                     }
@@ -995,24 +960,28 @@ impl ServerDocumentPart {
             };
         }
 
-        match doc.extra.circuit.commit() {
-            Ok(_) => {}
-            Err(error) => {
-                faulted = true;
-                let error = WorkspaceError::Core(error.to_string().into_boxed_str());
-                if failure.is_none() {
-                    failure = Some(error);
+        if circuit_edited {
+            match doc.extra.circuit.commit() {
+                Ok(_) => {}
+                Err(error) => {
+                    faulted = true;
+                    let error = WorkspaceError::Core(error.to_string().into_boxed_str());
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
                 }
             }
-        }
-        if faulted {
-            doc.shared.world.data.sim.status = DocumentStatus::Faulted;
-            doc.extra.pending_sim_time = 0.0;
-            deltas.push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
-        } else if failure.is_none() && doc.shared.world.data.sim.status == DocumentStatus::Faulted {
-            doc.shared.world.data.sim.status = DocumentStatus::Paused;
-            doc.extra.pending_sim_time = 0.0;
-            deltas.push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+            if faulted {
+                doc.shared.world.data.sim.status = DocumentStatus::Faulted;
+                doc.extra.pending_sim_time = 0.0;
+                deltas.push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+            } else if failure.is_none()
+                && doc.shared.world.data.sim.status == DocumentStatus::Faulted
+            {
+                doc.shared.world.data.sim.status = DocumentStatus::Paused;
+                doc.extra.pending_sim_time = 0.0;
+                deltas.push(DocumentDelta::Sim(doc.shared.world.data.sim.clone()));
+            }
         }
         doc.extra.pending_updates.extend(deltas);
         match failure {
@@ -1107,35 +1076,9 @@ impl ServerDocumentPart {
                 doc.shared.world.set_line_name(handle, name.clone())?;
                 Ok(())
             }
-            WorldUpdate::NewLineGroup { group, name } => {
-                if !doc.extra.ids.line_groups.is_fresh(*group) {
-                    return Err(WorkspaceError::IdentityNotFresh.into());
-                }
-                let handle = doc.shared.world.add_line_group();
-                doc.extra.ids.line_groups.bind(handle, *group);
-                doc.shared.world.set_line_group_name(handle, name.clone())?;
-                Ok(())
-            }
-            WorldUpdate::LineGroupRemoved { group } => {
-                let handle = resolve_group(&doc.extra.ids, &FreshIds::default(), *group)?;
-                doc.shared.world.remove_line_group(handle)?;
-                doc.extra.ids.line_groups.remove(handle);
-                Ok(())
-            }
-            WorldUpdate::LineGroupName { group, name } => {
-                let handle = resolve_group(&doc.extra.ids, &FreshIds::default(), *group)?;
-                doc.shared.world.set_line_group_name(handle, name.clone())?;
-                Ok(())
-            }
-            WorldUpdate::LineGroupSet { line, group } => {
+            WorldUpdate::LineMergeAnchor { line, anchored } => {
                 let line = resolve_line(&doc.extra.ids, &FreshIds::default(), *line)?;
-                let group = match group {
-                    Some(group) => {
-                        Some(resolve_group(&doc.extra.ids, &FreshIds::default(), *group)?)
-                    }
-                    None => None,
-                };
-                doc.shared.world.set_line_group(line, group)?;
+                doc.shared.world.set_line_merge_anchor(line, *anchored)?;
                 Ok(())
             }
             WorldUpdate::ElementRemoved { element } => {
@@ -1156,7 +1099,6 @@ impl ServerDocumentPart {
                 waypoints,
                 params,
                 name,
-                group,
                 line,
             } => {
                 if !doc.extra.ids.lines.is_fresh(*line) {
@@ -1175,29 +1117,12 @@ impl ServerDocumentPart {
                 for waypoint in waypoints {
                     world_waypoints.push(resolve_waypoint(&doc.extra.ids, &fresh, *waypoint)?);
                 }
-                let group = match group {
-                    Some(group) => Some(resolve_group(&doc.extra.ids, &fresh, *group)?),
-                    None => None,
-                };
-                if let Some(group) = group {
-                    if doc
-                        .shared
-                        .world
-                        .data
-                        .line_groups
-                        .get(group.index())
-                        .is_none()
-                    {
-                        return Err(WorldError::Vacant.into());
-                    }
-                }
                 let handle =
                     doc.shared
                         .world
                         .add_line(*proto, from, to, world_waypoints, params.clone())?;
                 doc.extra.ids.lines.bind(handle, *line);
                 doc.shared.world.set_line_name(handle, name.clone())?;
-                doc.shared.world.set_line_group(handle, group)?;
                 doc.extra
                     .circuit
                     .new_line(&doc.shared.world, handle)
@@ -1369,7 +1294,7 @@ impl ServerDocumentPart {
     ///
     /// Used when a saved document is opened: the file stores only local slots,
     /// so main allocates a new identity set in deterministic net/element/line/
-    /// line-group order. The tables are runtime-only and are never written
+    /// order. The tables are runtime-only and are never written
     /// back.
     pub fn assign_identities(doc: &mut Document<Self>) {
         doc.extra.ids = DocumentIds::new();
@@ -1385,10 +1310,6 @@ impl ServerDocumentPart {
             let identity = doc.extra.ids.lines.allocate_id();
             doc.extra.ids.lines.bind(Id::new(index), identity);
         }
-        for (index, _) in doc.shared.world.data.line_groups.iter() {
-            let identity = doc.extra.ids.line_groups.allocate_id();
-            doc.extra.ids.line_groups.bind(Id::new(index), identity);
-        }
     }
 
     /// Builds the snapshot update sequence of an open document.
@@ -1397,23 +1318,13 @@ impl ServerDocumentPart {
     /// current shared world's objects: elements with their names/parameters and
     /// schematic placement, empty nets plus their terminal connections, complete
     /// lines with endpoints, waypoints, parameters, display names and manual
-    /// groups, plus the line groups themselves. Terrain and simulation run state
+    /// anchors. Terrain and simulation run state
     /// are not replayed: `NewDocument` already carries them. It is used after
     /// `NewDocument` for a new session and after an opened document is inserted.
     pub fn replay(doc: &Document<Self>) -> Vec<DocumentDelta> {
         let ids = &doc.extra.ids;
         let world = &doc.shared.world;
         let mut deltas: Vec<DocumentDelta> = Vec::new();
-
-        for (index, group) in world.data.line_groups.iter() {
-            let Some(identity) = ids.identity_line_group(Id::new(index)) else {
-                continue;
-            };
-            deltas.push(DocumentDelta::World(WorldUpdate::NewLineGroup {
-                group: identity,
-                name: Str::Dynamic(group.display_name.clone()),
-            }));
-        }
 
         for (index, element) in world.data.elements.iter() {
             let Some(identity) = ids.identity_element(Id::new(index)) else {
@@ -1486,13 +1397,6 @@ impl ServerDocumentPart {
             if !complete {
                 continue;
             }
-            let group = match line.group {
-                Some(group) => match ids.identity_line_group(group) {
-                    Some(identity) => Some(identity),
-                    None => continue,
-                },
-                None => None,
-            };
             deltas.push(DocumentDelta::World(WorldUpdate::NewLine {
                 proto: line.proto,
                 from_element,
@@ -1502,7 +1406,6 @@ impl ServerDocumentPart {
                 waypoints,
                 params: line.params.clone(),
                 name: Str::Dynamic(line.display_name.clone()),
-                group,
                 line: identity,
             }));
             deltas.push(DocumentDelta::World(WorldUpdate::LineName {
@@ -1516,10 +1419,10 @@ impl ServerDocumentPart {
                     value: value.clone(),
                 }));
             }
-            if let Some(group) = group {
-                deltas.push(DocumentDelta::World(WorldUpdate::LineGroupSet {
+            if line.merge_anchor {
+                deltas.push(DocumentDelta::World(WorldUpdate::LineMergeAnchor {
                     line: identity,
-                    group: Some(group),
+                    anchored: true,
                 }));
             }
         }
@@ -1724,7 +1627,6 @@ impl ServerDocumentPart {
 struct FreshIds {
     elements: Vec<ObjId<Element>>,
     lines: Vec<ObjId<Line>>,
-    groups: Vec<ObjId<LineGroup>>,
 }
 
 /// Read-only result of planning one request.
@@ -1793,18 +1695,6 @@ fn resolve_line(
         .ok_or(WorkspaceError::UnknownIdentity)
 }
 
-fn resolve_group(
-    ids: &DocumentIds,
-    fresh: &FreshIds,
-    object: ObjId<LineGroup>,
-) -> Result<Id<LineGroup>, WorkspaceError> {
-    if fresh.groups.contains(&object) {
-        return Err(WorkspaceError::UnknownIdentity);
-    }
-    ids.resolve_line_group(object)
-        .ok_or(WorkspaceError::UnknownIdentity)
-}
-
 fn resolve_net(ids: &DocumentIds, object: ObjId<Net>) -> Result<Id<Net>, WorkspaceError> {
     ids.resolve_net(object)
         .ok_or(WorkspaceError::UnknownIdentity)
@@ -1826,7 +1716,37 @@ fn object_resolves(ids: &DocumentIds, object: ObjRef) -> bool {
         ObjRef::Net(object) => ids.resolve_net(object).is_some(),
         ObjRef::Element(object) => ids.resolve_element(object).is_some(),
         ObjRef::Line(object) => ids.resolve_line(object).is_some(),
-        ObjRef::LineGroup(object) => ids.resolve_line_group(object).is_some(),
+    }
+}
+
+/// Whether applying one authoritative update changes the electrical circuit.
+///
+/// Names, single-line placements, merge anchors and terrain are pure world
+/// attributes: they never enter circuit assembly or simulation state.
+fn update_touches_circuit(update: &WorldUpdate) -> bool {
+    match update {
+        WorldUpdate::ElementName { .. }
+        | WorldUpdate::ElementSchematic { .. }
+        | WorldUpdate::LineName { .. }
+        | WorldUpdate::LineMergeAnchor { .. }
+        | WorldUpdate::NewTerrainRegion { .. }
+        | WorldUpdate::TerrainRegionRemoved { .. }
+        | WorldUpdate::SetTiles { .. } => false,
+        WorldUpdate::NewElement { .. }
+        | WorldUpdate::ElementParam { .. }
+        | WorldUpdate::ElementMoved { .. }
+        | WorldUpdate::ElementRemoved { .. }
+        | WorldUpdate::NewLine { .. }
+        | WorldUpdate::LineParam { .. }
+        | WorldUpdate::LineAttachStart { .. }
+        | WorldUpdate::LineAttachEnd { .. }
+        | WorldUpdate::LineInsertWaypoint { .. }
+        | WorldUpdate::LineDeleteWaypoint { .. }
+        | WorldUpdate::LineRemoved { .. }
+        | WorldUpdate::NewNet { .. }
+        | WorldUpdate::DeleteNet { .. }
+        | WorldUpdate::Connect { .. }
+        | WorldUpdate::Disconnect { .. } => true,
     }
 }
 
@@ -3226,7 +3146,7 @@ pub mod storage {
     pub const MAGIC: [u8; 16] = *b"__CCINEUD_SAVE__";
 
     /// Save-format version. Pre-alpha: the layout changes without migration.
-    pub const VERSION: u16 = 3;
+    pub const VERSION: u16 = 4;
 
     /// Encodes one document file.
     pub fn encode(document: &Document<ServerDocumentPart>) -> Result<Vec<u8>, StorageError> {
@@ -3444,7 +3364,6 @@ mod tests {
                 waypoints: Vec::new(),
                 params: Vec::new(),
                 name: None,
-                group: None,
             }],
         );
         assert!(lined.partial.is_none());
@@ -3519,7 +3438,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: None,
-                    group: None,
                 },
             ],
         );
@@ -3528,6 +3446,109 @@ mod tests {
         assert_eq!(partial.request_index, 2);
         assert_eq!(partial.error, WorkspaceError::UnknownIdentity);
         assert_eq!(doc.shared.world.data.lines.iter().count(), 0);
+    }
+
+    #[test]
+    fn merge_anchors_persist_in_replay_and_saves_without_touching_simulation() {
+        let mut doc = document();
+        let bus = element_proto(&doc, "element.bus");
+        let line = line_proto(&doc, "line.overhead");
+        let outcome = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[placed_element(bus, 0.0), placed_element(bus, 5.0)],
+        );
+        assert!(outcome.partial.is_none());
+        let ObjRef::Element(first) = outcome.created[0].object else {
+            panic!("first element");
+        };
+        let ObjRef::Element(second) = outcome.created[1].object else {
+            panic!("second element");
+        };
+        let lined = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[WorldUpdateRequest::NewLine {
+                proto: line,
+                from_element: first,
+                from_port: 0,
+                to_element: second,
+                to_port: 0,
+                waypoints: Vec::new(),
+                params: Vec::new(),
+                name: None,
+            }],
+        );
+        assert!(lined.partial.is_none());
+        let ObjRef::Line(line_obj) = lined.created[0].object else {
+            panic!("line");
+        };
+        let anchored = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[WorldUpdateRequest::SetLineMergeAnchors {
+                changes: vec![(line_obj, true)],
+            }],
+        );
+        assert!(anchored.partial.is_none());
+        let handle = doc.extra.ids.resolve_line(line_obj).expect("line identity");
+        assert!(
+            doc.shared
+                .world
+                .data
+                .lines
+                .get(handle.index())
+                .unwrap()
+                .merge_anchor
+        );
+        assert_eq!(
+            doc.shared.world.data.sim.status,
+            DocumentStatus::Paused,
+            "an anchor edit never faults or recompiles the circuit"
+        );
+
+        let replay = ServerDocumentPart::replay(&doc);
+        let new_line = replay
+            .iter()
+            .position(|delta| {
+                matches!(
+                    delta,
+                    DocumentDelta::World(WorldUpdate::NewLine { line, .. })
+                        if *line == line_obj
+                )
+            })
+            .expect("the replay creates the line");
+        let anchor = replay
+            .iter()
+            .position(|delta| {
+                matches!(
+                    delta,
+                    DocumentDelta::World(WorldUpdate::LineMergeAnchor {
+                        line,
+                        anchored: true,
+                    }) if *line == line_obj
+                )
+            })
+            .expect("the replay restores the anchor");
+        assert!(anchor > new_line, "the anchor follows the line creation");
+
+        let bytes = storage::encode(&doc).expect("the document saves");
+        let decoded = storage::decode(
+            &bytes,
+            StepControl {
+                max_dt_attempts: 0,
+                transient_window_s: 0.0,
+            },
+        )
+        .expect("the document opens");
+        assert!(
+            decoded
+                .shared
+                .world
+                .data
+                .lines
+                .get(handle.index())
+                .unwrap()
+                .merge_anchor,
+            "the anchor survives save and open"
+        );
     }
 
     #[test]
@@ -3666,11 +3687,7 @@ mod tests {
         let bus = element_proto(&doc, "element.bus");
         let outcome = ServerDocumentPart::apply_requests(
             &mut doc,
-            &[
-                placed_element(bus, 0.0),
-                placed_element(bus, 5.0),
-                WorldUpdateRequest::NewLineGroup { name: None },
-            ],
+            &[placed_element(bus, 0.0), placed_element(bus, 5.0)],
         );
         assert!(outcome.partial.is_none());
         doc.extra.ids = DocumentIds::new();
@@ -3688,15 +3705,8 @@ mod tests {
             doc.extra.ids.lines.iter().count(),
             doc.shared.world.data.lines.iter().count()
         );
-        assert_eq!(
-            doc.extra.ids.line_groups.iter().count(),
-            doc.shared.world.data.line_groups.iter().count()
-        );
         for (index, _) in doc.shared.world.data.elements.iter() {
             assert!(doc.extra.ids.identity_element(Id::new(index)).is_some());
-        }
-        for (index, _) in doc.shared.world.data.line_groups.iter() {
-            assert!(doc.extra.ids.identity_line_group(Id::new(index)).is_some());
         }
         doc.extra
             .check_invariants(&doc.shared)
@@ -4148,7 +4158,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: None,
-                    group: None,
                 }],
             },
         );

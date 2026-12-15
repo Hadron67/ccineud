@@ -10,13 +10,14 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use ccineud_common::math::SchematicPlacement;
-use ccineud_common::world::{Element, ElementPortRef, Line, Net, WaypointPortRef, World};
+use ccineud_common::world::{Element, ElementPortRef, Net, WaypointPortRef, World};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
 use super::geometry::{
     self, boundary_point_towards, clip_to_rect_edge, ElementGeometry, PortGeometry,
 };
+use super::merge::{MergeView, SegmentKey};
 use crate::resources::Resources;
 
 /// Minimum visible extent of a line route, in schematic metres.
@@ -146,8 +147,8 @@ impl Dir {
 /// Owner table of one cached route.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum RouteOwner {
-    /// Route of one line.
-    Line(Id<Line>),
+    /// Route of one displayed line segment.
+    Segment(SegmentKey),
     /// One polyline of a net tree.
     Net(Id<Net>),
 }
@@ -181,6 +182,7 @@ struct Terminal {
 struct RouteContext<'a> {
     world: &'a World,
     resources: &'a Resources,
+    merge_view: &'a MergeView,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
     obstacles: Vec<(Id<Element>, Rect)>,
     avoid: Vec<ResolvedAvoid>,
@@ -191,13 +193,15 @@ impl<'a> RouteContext<'a> {
     fn new(
         world: &'a World,
         resources: &'a Resources,
+        merge_view: &'a MergeView,
         candidate: Option<(Id<Element>, SchematicPlacement)>,
         avoidance: &[AvoidRoute<'_>],
     ) -> RouteContext<'a> {
         let mut obstacles = Vec::new();
         for (index, _) in world.data.elements.iter() {
             let element = Id::new(index);
-            if let Some(geometry) = geometry::element_geometry(world, resources, element, candidate)
+            if let Some(geometry) =
+                geometry::element_geometry(world, resources, merge_view, element, candidate)
             {
                 obstacles.push((element, geometry.obstacle));
             }
@@ -206,12 +210,13 @@ impl<'a> RouteContext<'a> {
             .iter()
             .map(|route| ResolvedAvoid {
                 points: route.points.to_vec(),
-                anchors: owner_anchors(world, resources, route.owner, candidate),
+                anchors: owner_anchors(world, resources, merge_view, route.owner, candidate),
             })
             .collect();
         RouteContext {
             world,
             resources,
+            merge_view,
             candidate,
             obstacles,
             avoid,
@@ -235,24 +240,34 @@ impl<'a> RouteContext<'a> {
 
 /// Resolves one element's geometry at the candidate placement.
 fn geometry_of(context: &RouteContext<'_>, element: Id<Element>) -> Option<ElementGeometry> {
-    geometry::element_geometry(context.world, context.resources, element, context.candidate)
+    geometry::element_geometry(
+        context.world,
+        context.resources,
+        context.merge_view,
+        element,
+        context.candidate,
+    )
 }
 
 /// Actual port anchors of one owner, used for the shared-port overlap rule.
 fn owner_anchors(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     owner: RouteOwner,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Vec<Vec2<f32>> {
     let mut anchors = Vec::new();
     match owner {
-        RouteOwner::Line(id) => {
+        RouteOwner::Segment(key) => {
+            let Some(id) = merge_view.representative(&key) else {
+                return anchors;
+            };
             let Some(line) = world.data.lines.get(id.index()) else {
                 return anchors;
             };
             for port in [line.from_port, line.to_port] {
-                if let Some(anchor) = port_anchor(world, resources, port, candidate) {
+                if let Some(anchor) = port_anchor(world, resources, merge_view, port, candidate) {
                     anchors.push(anchor);
                 }
             }
@@ -262,7 +277,9 @@ fn owner_anchors(
                 return anchors;
             };
             for terminal in &net.terminals {
-                if let Some(anchor) = port_anchor(world, resources, *terminal, candidate) {
+                if let Some(anchor) =
+                    port_anchor(world, resources, merge_view, *terminal, candidate)
+                {
                     anchors.push(anchor);
                 }
             }
@@ -275,11 +292,12 @@ fn owner_anchors(
 fn port_anchor(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     port: ElementPortRef,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Option<Vec2<f32>> {
     let placement = geometry::element_placement(world, port.element, candidate)?;
-    geometry::schematic_port_anchor_at(world, resources, port, placement)
+    geometry::schematic_port_anchor_at(world, resources, merge_view, port, placement)
 }
 
 /// Cardinal direction that leaves an obstacle in its shortest direction.
@@ -1229,21 +1247,33 @@ fn orthogonal_fallback(a: Vec2<f32>, b: Vec2<f32>, context: &RouteContext<'_>) -
     }
 }
 
-/// Routes one line's complete polyline through its waypoints.
+/// Routes one display segment's complete polyline through its representative
+/// line's waypoints.
 ///
 /// The result always contains at least two distinct points and at least one
 /// positive-length orthogonal segment. Missing symbol data and degenerate
 /// geometry fall back to boundary anchors and loops instead of removing the
-/// line.
-pub(crate) fn route_line(
+/// segment.
+pub(crate) fn route_segment(
     world: &World,
     resources: &Resources,
-    line: Id<Line>,
+    merge_view: &MergeView,
+    key: SegmentKey,
     avoidance: &[AvoidRoute<'_>],
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Vec<Vec2<f32>> {
-    let context = RouteContext::new(world, resources, candidate, avoidance);
-    let own_anchors = owner_anchors(world, resources, RouteOwner::Line(line), candidate);
+    let Some(segment) = merge_view.segment(&key) else {
+        return Vec::new();
+    };
+    let line = segment.representative;
+    let context = RouteContext::new(world, resources, merge_view, candidate, avoidance);
+    let own_anchors = owner_anchors(
+        world,
+        resources,
+        merge_view,
+        RouteOwner::Segment(key),
+        candidate,
+    );
     let Some(instance) = world.data.lines.get(line.index()) else {
         return Vec::new();
     };
@@ -1355,15 +1385,22 @@ pub(crate) fn route_line(
 pub(crate) fn route_net(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     net: Id<Net>,
     avoidance: &[AvoidRoute<'_>],
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Vec<Vec<Vec2<f32>>> {
-    let context = RouteContext::new(world, resources, candidate, avoidance);
+    let context = RouteContext::new(world, resources, merge_view, candidate, avoidance);
     let Some(instance) = world.data.nets.get(net.index()) else {
         return Vec::new();
     };
-    let own_anchors = owner_anchors(world, resources, RouteOwner::Net(net), candidate);
+    let own_anchors = owner_anchors(
+        world,
+        resources,
+        merge_view,
+        RouteOwner::Net(net),
+        candidate,
+    );
     let mut terminals: Vec<Terminal> = Vec::new();
     for terminal in &instance.terminals {
         let Some(geometry) = geometry_of(&context, terminal.element) else {
@@ -1376,11 +1413,12 @@ pub(crate) fn route_net(
             Some(placement) => placement,
             None => continue,
         };
-        let anchor =
-            match geometry::schematic_port_anchor_at(world, resources, *terminal, placement) {
-                Some(anchor) => anchor,
-                None => continue,
-            };
+        let anchor = match geometry::schematic_port_anchor_at(
+            world, resources, merge_view, *terminal, placement,
+        ) {
+            Some(anchor) => anchor,
+            None => continue,
+        };
         if context
             .inside_other_obstacle(terminal.element, anchor)
             .is_some()

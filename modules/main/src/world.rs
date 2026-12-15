@@ -2125,7 +2125,9 @@ impl EvalScope for ElementScope<'_> {
         let arg = self.args.get(index as usize)?;
         match arg.source {
             ParamSource::Param(index) => self.params.get(index as usize).cloned(),
-            ParamSource::LineLength | ParamSource::Output(_) => None,
+            ParamSource::LineLength | ParamSource::Output(_) | ParamSource::PortGroupMerged(_) => {
+                None
+            }
         }
     }
 }
@@ -2647,6 +2649,11 @@ fn element_scope<'a>(
                     "formal argument {index} reads output {output}, which an element cannot provide"
                 ));
             }
+            ParamSource::PortGroupMerged(_) => {
+                return Err(format!(
+                    "formal argument {index} reads a port-group merge state, which an element expression cannot provide"
+                ));
+            }
         }
     }
     Ok(ElementScope {
@@ -2707,7 +2714,7 @@ impl EvalScope for LineScope<'_> {
         match arg.source {
             ParamSource::Param(index) => self.params.get(index as usize).cloned(),
             ParamSource::LineLength => Some(ExprValue::F64(self.length)),
-            ParamSource::Output(_) => None,
+            ParamSource::Output(_) | ParamSource::PortGroupMerged(_) => None,
         }
     }
 }
@@ -2731,6 +2738,11 @@ fn line_scope<'a>(
             ParamSource::Output(output) => {
                 return Err(format!(
                     "formal argument {index} reads output {output}, which a line cannot provide"
+                ));
+            }
+            ParamSource::PortGroupMerged(_) => {
+                return Err(format!(
+                    "formal argument {index} reads a port-group merge state, which a line expression cannot provide"
                 ));
             }
         }

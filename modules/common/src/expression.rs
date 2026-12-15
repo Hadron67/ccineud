@@ -377,6 +377,10 @@ pub enum ParamSource {
     /// [`crate::registry::output::OutputDef`]. Output expressions themselves do
     /// not use this source, so the output list cannot form a cycle.
     Output(u32),
+    /// Port group index of the owning element; only single-line symbol
+    /// predicates may use it. The client supplies whether that port group is
+    /// currently in an effective merge state.
+    PortGroupMerged(u32),
 }
 
 /// The type of one [`Function`]: its formal arguments and its result types.
@@ -1362,6 +1366,10 @@ impl Encode for ParamSource {
                 2u8.encode(sink)?;
                 index.encode(sink)
             }
+            ParamSource::PortGroupMerged(index) => {
+                3u8.encode(sink)?;
+                index.encode(sink)
+            }
         }
     }
 }
@@ -1374,6 +1382,7 @@ impl Decode for ParamSource {
             0 => Ok(ParamSource::Param(u32::decode(source)?)),
             1 => Ok(ParamSource::LineLength),
             2 => Ok(ParamSource::Output(u32::decode(source)?)),
+            3 => Ok(ParamSource::PortGroupMerged(u32::decode(source)?)),
             _ => Err(CodecError::Malformed),
         }
     }

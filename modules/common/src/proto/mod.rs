@@ -52,7 +52,7 @@ use ccineud_util::id::Id;
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 use crate::registry::{L10nKey, RegistryKey};
-use crate::world::{Element, Line, LineGroup, Net};
+use crate::world::{Element, Line, Net};
 
 pub mod buffer;
 pub mod c2s;
@@ -151,8 +151,6 @@ pub enum ObjRef {
     Element(ObjId<Element>),
     /// A line instance.
     Line(ObjId<Line>),
-    /// A manual line group.
-    LineGroup(ObjId<LineGroup>),
 }
 
 /// One object created by a request, tagged with its request index.
@@ -391,8 +389,6 @@ pub struct DocumentIds {
     pub elements: ObjIdMap<Element>,
     /// Identity map of the document's lines.
     pub lines: ObjIdMap<Line>,
-    /// Identity map of the document's manual line groups.
-    pub line_groups: ObjIdMap<LineGroup>,
 }
 
 impl DocumentIds {
@@ -402,7 +398,6 @@ impl DocumentIds {
             nets: ObjIdMap::new(),
             elements: ObjIdMap::new(),
             lines: ObjIdMap::new(),
-            line_groups: ObjIdMap::new(),
         }
     }
 
@@ -434,16 +429,6 @@ impl DocumentIds {
     /// Wire identity of a local line slot.
     pub fn identity_line(&self, line: Id<Line>) -> Option<ObjId<Line>> {
         self.lines.identity(line)
-    }
-
-    /// Local slot of a wire line-group identity.
-    pub fn resolve_line_group(&self, group: ObjId<LineGroup>) -> Option<Id<LineGroup>> {
-        self.line_groups.resolve(group)
-    }
-
-    /// Wire identity of a local line-group slot.
-    pub fn identity_line_group(&self, group: Id<LineGroup>) -> Option<ObjId<LineGroup>> {
-        self.line_groups.identity(group)
     }
 }
 
@@ -484,7 +469,7 @@ mod wire_tests {
     use crate::registry::tile::TileStateId;
     use crate::registry::{L10nKey, RegistryId, RegistryKey};
     use crate::world::terrain::{TerrainRegion, TileEdit};
-    use crate::world::{DocId, DocumentStatus, Element, Line, LineGroup, Net, SimState};
+    use crate::world::{DocId, DocumentStatus, Element, Line, Net, SimState};
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode, Error as CodecError};
     use ccineud_util::math::Vec2;
@@ -669,24 +654,13 @@ mod wire_tests {
                 line: ObjId::new(2),
                 name: text("l1"),
             },
-            WorldUpdate::NewLineGroup {
-                group: ObjId::<LineGroup>::new(0),
-                name: text("g1"),
-            },
-            WorldUpdate::LineGroupRemoved {
-                group: ObjId::new(0),
-            },
-            WorldUpdate::LineGroupName {
-                group: ObjId::new(0),
-                name: text("g2"),
-            },
-            WorldUpdate::LineGroupSet {
+            WorldUpdate::LineMergeAnchor {
                 line: ObjId::<Line>::new(2),
-                group: Some(ObjId::new(0)),
+                anchored: true,
             },
-            WorldUpdate::LineGroupSet {
+            WorldUpdate::LineMergeAnchor {
                 line: ObjId::new(2),
-                group: None,
+                anchored: false,
             },
             WorldUpdate::ElementRemoved {
                 element: ObjId::new(1),
@@ -703,7 +677,6 @@ mod wire_tests {
                 }],
                 params: vec![Value::I32(-3), Value::Bool(true)],
                 name: text("l1"),
-                group: Some(ObjId::new(0)),
                 line: ObjId::<Line>::new(2),
             },
             WorldUpdate::LineParam {
@@ -797,7 +770,6 @@ mod wire_tests {
                 }],
                 params: vec![],
                 name: None,
-                group: None,
             },
             WorldUpdateRequest::SetElementSchematic {
                 element: ObjId::new(0),
@@ -807,19 +779,8 @@ mod wire_tests {
                 line: ObjId::new(2),
                 name: text("l1"),
             },
-            WorldUpdateRequest::NewLineGroup {
-                name: Some(text("g1")),
-            },
-            WorldUpdateRequest::RemoveLineGroup {
-                group: ObjId::<LineGroup>::new(0),
-            },
-            WorldUpdateRequest::RenameLineGroup {
-                group: ObjId::new(0),
-                name: text("g2"),
-            },
-            WorldUpdateRequest::SetLineGroup {
-                line: ObjId::<Line>::new(2),
-                group: Some(ObjId::new(0)),
+            WorldUpdateRequest::SetLineMergeAnchors {
+                changes: vec![(ObjId::<Line>::new(2), true), (ObjId::new(3), false)],
             },
             WorldUpdateRequest::MoveElement {
                 element: ObjId::new(0),
@@ -1305,10 +1266,6 @@ impl Encode for ObjRef {
                 2u8.encode(sink)?;
                 obj.encode(sink)
             }
-            ObjRef::LineGroup(obj) => {
-                3u8.encode(sink)?;
-                obj.encode(sink)
-            }
         }
     }
 }
@@ -1319,7 +1276,6 @@ impl Decode for ObjRef {
             0 => Ok(ObjRef::Net(ObjId::decode(source)?)),
             1 => Ok(ObjRef::Element(ObjId::decode(source)?)),
             2 => Ok(ObjRef::Line(ObjId::decode(source)?)),
-            3 => Ok(ObjRef::LineGroup(ObjId::decode(source)?)),
             _ => Err(CodecError::Malformed),
         }
     }

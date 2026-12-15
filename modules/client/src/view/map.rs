@@ -1177,7 +1177,7 @@ mod tests {
         Resources::new(ccineud_common::registry::ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: Registry::default(),
+            one_line_model: Registry::default(),
             model: Registry::default(),
         })
     }
@@ -1238,7 +1238,7 @@ mod tests {
         let resources = Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: Registry::default(),
+            one_line_model: Registry::default(),
             model: models.finish().expect("the test model key is unique"),
         });
         let port = ElementPortRef {
@@ -1267,6 +1267,7 @@ mod tests {
             frame: None,
             diagnostics: &[],
             routes: crate::schematic::empty_test_routes(),
+            merge: crate::schematic::merge::empty_test_merge(),
         }
     }
 

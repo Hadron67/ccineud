@@ -140,7 +140,6 @@ fn create_line(
             waypoints: Vec::new(),
             params: Vec::new(),
             name: None,
-            group: None,
         }],
     );
     h.clock_tick();

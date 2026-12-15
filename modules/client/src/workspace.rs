@@ -12,7 +12,7 @@ use ccineud_common::proto::{DocumentIds, ObjId, ObjRef};
 use ccineud_common::registry::element::ElementPort;
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{
-    DocId, Element, ElementPortRef, Line, LineGroup, Net, WaypointPortRef, World, WorldError,
+    DocId, Element, ElementPortRef, Line, Net, WaypointPortRef, World, WorldError,
 };
 use ccineud_util::id::Id;
 
@@ -93,35 +93,11 @@ pub fn apply_world_update(
             let handle = resolve_line(ids, line)?;
             world.set_line_name(handle, name).map_err(world_failure)
         }
-        WorldUpdate::NewLineGroup { group, name } => {
-            if !ids.line_groups.is_fresh(group) {
-                return Err(ApplyError::StaleIdentity(ObjRef::LineGroup(group)));
-            }
-            let handle = world.add_line_group();
-            ids.line_groups.bind(handle, group);
+        WorldUpdate::LineMergeAnchor { line, anchored } => {
+            let handle = resolve_line(ids, line)?;
             world
-                .set_line_group_name(handle, name)
+                .set_line_merge_anchor(handle, anchored)
                 .map_err(world_failure)
-        }
-        WorldUpdate::LineGroupRemoved { group } => {
-            let handle = resolve_group(ids, group)?;
-            world.remove_line_group(handle).map_err(world_failure)?;
-            ids.line_groups.remove(handle);
-            Ok(())
-        }
-        WorldUpdate::LineGroupName { group, name } => {
-            let handle = resolve_group(ids, group)?;
-            world
-                .set_line_group_name(handle, name)
-                .map_err(world_failure)
-        }
-        WorldUpdate::LineGroupSet { line, group } => {
-            let line = resolve_line(ids, line)?;
-            let group = match group {
-                Some(group) => Some(resolve_group(ids, group)?),
-                None => None,
-            };
-            world.set_line_group(line, group).map_err(world_failure)
         }
         WorldUpdate::ElementRemoved { element } => {
             let handle = resolve_element(ids, element)?;
@@ -138,7 +114,6 @@ pub fn apply_world_update(
             waypoints,
             params,
             name,
-            group,
             line,
         } => {
             if !ids.lines.is_fresh(line) {
@@ -156,21 +131,11 @@ pub fn apply_world_update(
             for waypoint in waypoints {
                 world_waypoints.push(resolve_waypoint(ids, waypoint)?);
             }
-            let group = match group {
-                Some(group) => Some(resolve_group(ids, group)?),
-                None => None,
-            };
-            if let Some(group) = group {
-                if world.data.line_groups.get(group.index()).is_none() {
-                    return Err(ApplyError::World(WorldError::Vacant));
-                }
-            }
             let handle = world
                 .add_line(proto, from, to, world_waypoints, params)
                 .map_err(world_failure)?;
             ids.lines.bind(handle, line);
-            world.set_line_name(handle, name).map_err(world_failure)?;
-            world.set_line_group(handle, group).map_err(world_failure)
+            world.set_line_name(handle, name).map_err(world_failure)
         }
         WorldUpdate::LineParam { line, index, value } => {
             let handle = resolve_line(ids, line)?;
@@ -315,17 +280,6 @@ fn resolve_line(ids: &DocumentIds, object: ObjId<Line>) -> Result<Id<Line>, Appl
     }
 }
 
-/// Resolves a line-group identity of the replica; see [`resolve_element`].
-fn resolve_group(ids: &DocumentIds, object: ObjId<LineGroup>) -> Result<Id<LineGroup>, ApplyError> {
-    match ids.resolve_line_group(object) {
-        Some(handle) => Ok(handle),
-        None if ids.line_groups.is_fresh(object) => {
-            Err(ApplyError::UnknownObject(ObjRef::LineGroup(object)))
-        }
-        None => Err(ApplyError::StaleIdentity(ObjRef::LineGroup(object))),
-    }
-}
-
 /// Resolves a net identity of the replica; see [`resolve_element`].
 fn resolve_net(ids: &DocumentIds, object: ObjId<Net>) -> Result<Id<Net>, ApplyError> {
     match ids.resolve_net(object) {
@@ -376,8 +330,7 @@ mod tests {
     };
     use ccineud_common::world::terrain::{TerrainError, TerrainRegion, TileEdit, TilePos};
     use ccineud_common::world::{
-        Element, ElementPortRef, Line, LineGroup, Net, WaypointNodeRef, WaypointPortRef, World,
-        WorldError,
+        Element, ElementPortRef, Line, Net, WaypointNodeRef, WaypointPortRef, World, WorldError,
     };
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rgba, Vec2};
@@ -543,7 +496,6 @@ mod tests {
             waypoints: Vec::new(),
             params: Vec::new(),
             name: text(""),
-            group: None,
             line,
         }
     }
@@ -717,19 +669,9 @@ mod tests {
         let mut ids = DocumentIds::new();
         let gen_id = ObjId::<Element>::new(0);
         let load_id = ObjId::<Element>::new(1);
-        let group_id = ObjId::<LineGroup>::new(0);
         let line_id = ObjId::<Line>::new(0);
         apply_world_update(&mut world, &mut ids, new_element(gen, gen_id)).unwrap();
         apply_world_update(&mut world, &mut ids, new_element(load, load_id)).unwrap();
-        apply_world_update(
-            &mut world,
-            &mut ids,
-            WorldUpdate::NewLineGroup {
-                group: group_id,
-                name: text("feeder"),
-            },
-        )
-        .unwrap();
         apply_world_update(
             &mut world,
             &mut ids,
@@ -745,8 +687,16 @@ mod tests {
                 }],
                 params: Vec::new(),
                 name: text("main"),
-                group: Some(group_id),
                 line: line_id,
+            },
+        )
+        .unwrap();
+        apply_world_update(
+            &mut world,
+            &mut ids,
+            WorldUpdate::LineMergeAnchor {
+                line: line_id,
+                anchored: true,
             },
         )
         .unwrap();
@@ -778,18 +728,7 @@ mod tests {
         );
         assert_eq!(line.params, vec![Value::F64(2.0)]);
         assert_eq!(line.display_name.as_ref(), "main");
-        let group_handle = ids.resolve_line_group(group_id).unwrap();
-        assert_eq!(line.group, Some(group_handle));
-        assert_eq!(
-            world
-                .data
-                .line_groups
-                .get(group_handle.index())
-                .unwrap()
-                .display_name
-                .as_ref(),
-            "feeder"
-        );
+        assert!(line.merge_anchor);
         assert_eq!(
             world.data.elements.get(0).unwrap().waypoints_lines[1],
             Some(WaypointNodeRef {
@@ -820,7 +759,6 @@ mod tests {
                     waypoints: Vec::new(),
                     params: Vec::new(),
                     name: text(""),
-                    group: None,
                     line: ObjId::new(1),
                 },
             ),
@@ -1020,13 +958,12 @@ mod tests {
     }
 
     #[test]
-    fn line_groups_are_created_renamed_assigned_and_removed() {
+    fn line_merge_anchor_is_mirrored() {
         let (mut world, gen, load, line_def) = test_world();
         let mut ids = DocumentIds::new();
         let gen_id = ObjId::<Element>::new(0);
         let load_id = ObjId::<Element>::new(1);
         let line_id = ObjId::<Line>::new(0);
-        let group_id = ObjId::<LineGroup>::new(0);
         apply_world_update(&mut world, &mut ids, new_element(gen, gen_id)).unwrap();
         apply_world_update(&mut world, &mut ids, new_element(load, load_id)).unwrap();
         apply_world_update(
@@ -1038,86 +975,39 @@ mod tests {
         apply_world_update(
             &mut world,
             &mut ids,
-            WorldUpdate::NewLineGroup {
-                group: group_id,
-                name: text("a"),
-            },
-        )
-        .unwrap();
-        let group_handle = ids.resolve_line_group(group_id).unwrap();
-        assert_eq!(ids.identity_line_group(group_handle), Some(group_id));
-
-        apply_world_update(
-            &mut world,
-            &mut ids,
-            WorldUpdate::LineGroupName {
-                group: group_id,
-                name: text("b"),
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            world
-                .data
-                .line_groups
-                .get(group_handle.index())
-                .unwrap()
-                .display_name
-                .as_ref(),
-            "b"
-        );
-
-        assert!(matches!(
-            apply_world_update(
-                &mut world,
-                &mut ids,
-                WorldUpdate::NewLineGroup {
-                    group: group_id,
-                    name: text("again"),
-                },
-            ),
-            Err(ApplyError::StaleIdentity(ObjRef::LineGroup(group))) if group == group_id
-        ));
-
-        apply_world_update(
-            &mut world,
-            &mut ids,
-            WorldUpdate::LineGroupSet {
+            WorldUpdate::LineMergeAnchor {
                 line: line_id,
-                group: Some(group_id),
+                anchored: true,
             },
         )
         .unwrap();
         let line_handle = ids.resolve_line(line_id).unwrap();
-        assert_eq!(
-            world.data.lines.get(line_handle.index()).unwrap().group,
-            Some(group_handle)
+        assert!(
+            world
+                .data
+                .lines
+                .get(line_handle.index())
+                .unwrap()
+                .merge_anchor
         );
 
         apply_world_update(
             &mut world,
             &mut ids,
-            WorldUpdate::LineGroupRemoved { group: group_id },
+            WorldUpdate::LineMergeAnchor {
+                line: line_id,
+                anchored: false,
+            },
         )
         .unwrap();
-        assert!(world.data.line_groups.get(group_handle.index()).is_none());
-        assert_eq!(ids.resolve_line_group(group_id), None);
-        assert_eq!(
-            world.data.lines.get(line_handle.index()).unwrap().group,
-            None
+        assert!(
+            !world
+                .data
+                .lines
+                .get(line_handle.index())
+                .unwrap()
+                .merge_anchor
         );
-
-        assert!(matches!(
-            apply_world_update(
-                &mut world,
-                &mut ids,
-                WorldUpdate::LineGroupSet {
-                    line: line_id,
-                    group: Some(group_id),
-                },
-            ),
-            Err(ApplyError::StaleIdentity(ObjRef::LineGroup(group))) if group == group_id
-        ));
     }
 
     #[test]
@@ -1276,7 +1166,6 @@ mod tests {
         let mut ids = DocumentIds::new();
         let element = ObjId::<Element>::new(9);
         let line = ObjId::<Line>::new(9);
-        let group = ObjId::<LineGroup>::new(9);
         let net = ObjId::<Net>::new(9);
 
         assert!(matches!(
@@ -1300,17 +1189,6 @@ mod tests {
                 },
             ),
             Err(ApplyError::UnknownObject(ObjRef::Line(stale))) if stale == line
-        ));
-        assert!(matches!(
-            apply_world_update(
-                &mut world,
-                &mut ids,
-                WorldUpdate::LineGroupName {
-                    group,
-                    name: text("x"),
-                },
-            ),
-            Err(ApplyError::UnknownObject(ObjRef::LineGroup(stale))) if stale == group
         ));
         assert!(matches!(
             apply_world_update(&mut world, &mut ids, WorldUpdate::DeleteNet { net }),

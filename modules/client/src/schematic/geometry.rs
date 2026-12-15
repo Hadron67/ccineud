@@ -4,7 +4,7 @@
 //! placement transform, port anchors, bounds and placeholder rectangle through
 //! this module, so the picture, the pointer and the obstacle set agree.
 
-use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
+use ccineud_common::expression::Value;
 use ccineud_common::math::SchematicPlacement;
 use ccineud_common::registry::symbol::SymbolVariant;
 use ccineud_common::world::{Element, ElementPortRef, WaypointPortRef, World};
@@ -13,30 +13,14 @@ use ccineud_util::math::{Rect, Vec2};
 
 use crate::resources::Resources;
 
+use super::merge::{self, MergeView};
+
 /// Half side of the placeholder rectangle of an element without a symbol, in
 /// schematic metres.
 pub(crate) const PLACEHOLDER_HALF_SIZE: f32 = 1.0;
 
 /// Safety gap between a symbol's bounds and a routed line, in schematic metres.
 pub(crate) const ROUTE_CLEARANCE: f32 = 0.2;
-
-/// Formal arguments of one predicate with instance parameters as their source.
-struct ParamScope<'a> {
-    params: &'a [Value],
-    formals: &'a [FormalArg],
-}
-
-impl EvalScope for ParamScope<'_> {
-    /// Reads an instance parameter; line length and output columns are not part
-    /// of the first version of the frame and yield no value.
-    fn param(&self, index: u32) -> Option<Value> {
-        let formal = self.formals.get(index as usize)?;
-        match formal.source {
-            ParamSource::Param(slot) => self.params.get(slot as usize).cloned(),
-            ParamSource::LineLength | ParamSource::Output(_) => None,
-        }
-    }
-}
 
 /// Maps one symbol-local point through a single-line placement.
 pub(crate) fn transform_schematic(placement: SchematicPlacement, point: Vec2<f32>) -> Vec2<f32> {
@@ -55,32 +39,41 @@ pub(crate) fn transform_schematic(placement: SchematicPlacement, point: Vec2<f32
 pub(crate) fn element_symbol<'a>(
     world: &World,
     resources: &'a Resources,
+    merge_view: &MergeView,
     element: Id<Element>,
 ) -> Option<&'a SymbolVariant> {
     let instance = world.data.elements.get(element.index())?;
     let key = world.behavior_pack().element_def.key_of(instance.proto)?;
-    symbol_variant(resources, key, &instance.params)
+    if !merge_view.element_model_valid(element) {
+        return None;
+    }
+    let model = resources.one_line_model(key)?;
+    let variant = merge::select_variant(resources, key, &instance.params, |group| {
+        merge_view.port_group_merged(element, group)
+    })?;
+    let matches = merge::variant_matches_merge(model, variant, |group| {
+        merge_view.port_group_merged(element, group)
+    });
+    matches.then_some(variant)
 }
 
-/// Symbol variant chosen by the parameter predicates of one definition.
+/// Symbol variant of a placement preview, where no world anchor exists.
 ///
-/// A preview calls this with the definition's defaults, which are also the
-/// parameter values of a freshly created element. A predicate that fails to
-/// evaluate counts as false, and the unconditional last variant is the
-/// fallback. `None` means the resource pack has no symbol for `key`.
-pub(crate) fn symbol_variant<'a>(
+/// Every port-group merge query is false in a preview, and the model must bind
+/// to the owning definition's port count. `None` means the resource pack has
+/// no usable model or no matching variant.
+pub(crate) fn preview_symbol<'a>(
     resources: &'a Resources,
     key: &str,
+    port_count: usize,
     params: &[Value],
 ) -> Option<&'a SymbolVariant> {
-    let symbol = resources.symbol(key)?;
-    symbol.select_variant(|predicate| {
-        let scope = ParamScope {
-            params,
-            formals: &predicate.typ().formal_args,
-        };
-        predicate.eval_bool(&scope).unwrap_or(false)
-    })
+    let model = resources.one_line_model(key)?;
+    if merge::model_binding_error(port_count, Some(model)).is_some() {
+        return None;
+    }
+    let variant = merge::select_variant(resources, key, params, |_| false)?;
+    merge::variant_matches_merge(model, variant, |_| false).then_some(variant)
 }
 
 /// Placement of one element in one drawing: the drag candidate for the moved
@@ -101,10 +94,11 @@ pub(crate) fn element_placement(
 pub(crate) fn schematic_port_anchor_at(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     port: ElementPortRef,
     placement: SchematicPlacement,
 ) -> Option<Vec2<f32>> {
-    let variant = element_symbol(world, resources, port.element)?;
+    let variant = element_symbol(world, resources, merge_view, port.element)?;
     let anchor = variant.ports.get(usize::from(port.port.index()))?;
     Some(transform_schematic(placement, anchor.pos))
 }
@@ -113,10 +107,11 @@ pub(crate) fn schematic_port_anchor_at(
 pub(crate) fn schematic_port_anchor(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     port: ElementPortRef,
 ) -> Option<Vec2<f32>> {
     let placement = element_placement(world, port.element, None)?;
-    schematic_port_anchor_at(world, resources, port, placement)
+    schematic_port_anchor_at(world, resources, merge_view, port, placement)
 }
 
 /// Axis-aligned rectangle of a symbol-local rectangle after a placement.
@@ -171,10 +166,11 @@ pub(crate) fn placeholder_rect(center: Vec2<f32>) -> Rect {
 pub(crate) fn element_bounds_at(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     element: Id<Element>,
     placement: SchematicPlacement,
 ) -> Option<Rect> {
-    match element_symbol(world, resources, element) {
+    match element_symbol(world, resources, merge_view, element) {
         Some(variant) => transform_rect(placement, variant.bounds),
         None => {
             if placement.pos.x.is_finite() && placement.pos.y.is_finite() {
@@ -193,10 +189,11 @@ pub(crate) fn element_bounds_at(
 pub(crate) fn element_obstacle(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     element: Id<Element>,
     placement: SchematicPlacement,
 ) -> Option<Rect> {
-    let bounds = element_bounds_at(world, resources, element, placement)?;
+    let bounds = element_bounds_at(world, resources, merge_view, element, placement)?;
     let mut rect = bounds;
     rect.min.x -= ROUTE_CLEARANCE;
     rect.min.y -= ROUTE_CLEARANCE;
@@ -241,6 +238,7 @@ pub(crate) struct ElementGeometry {
 pub(crate) fn element_geometry(
     world: &World,
     resources: &Resources,
+    merge_view: &MergeView,
     element: Id<Element>,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Option<ElementGeometry> {
@@ -252,9 +250,9 @@ pub(crate) fn element_geometry(
     if !placement.pos.x.is_finite() || !placement.pos.y.is_finite() || !placement.yaw.is_finite() {
         return None;
     }
-    let bounds = element_bounds_at(world, resources, element, placement)?;
-    let obstacle = element_obstacle(world, resources, element, placement)?;
-    let ports = match element_symbol(world, resources, element) {
+    let bounds = element_bounds_at(world, resources, merge_view, element, placement)?;
+    let obstacle = element_obstacle(world, resources, merge_view, element, placement)?;
+    let ports = match element_symbol(world, resources, merge_view, element) {
         Some(variant) => variant
             .ports
             .iter()

@@ -1,5 +1,44 @@
 # 实施进度
 
+## 本轮：线路合并
+
+### 状态
+
+按 `doc/line_merge.md` 实现完毕：
+
+- `ccineud-common`：`Line` 增加 `merge_anchor`、删除 `LineGroup`/`group`/`WorldData.line_groups` 与相关方法和编解码；新增唯一写入口 `World::set_line_merge_anchor`。协议删除线路组对象/请求/更新，新增 `LineMergeAnchor` 与一次提交多个目标的 `SetLineMergeAnchors`；`NewLine` 不带分组和锚点入口。`OneLineModelDef` 取代 `OneLineSymbolDef`，持有 `port_group` 与 `port_group_def`；`SymbolPort` 删除相位字段；`ParamSource` 新增只供符号谓词使用的 `PortGroupMerged`；资源包编解码跟随结构变化。行为包新增 `element.generator.star`、`element.generator.delta`、`element.breaker.3p`、`element.grounding`、`element.transformer.dyn11` 五个元件，均使用现有电气原语；放宽 `check_phase_terminals` 以允许共享/重复内部网（星形中性点、三角形绕组、变压器绕组），行为包 schema 不变。
+- `ccineud-main`：请求规划对 `SetLineMergeAnchors` 先解析整批线路身份，任一失效则整项拒绝，只有目标值与当前值不同的线路规划 `LineMergeAnchor`；`apply_step` 只调用世界锚点写入口，`apply_steps` 只对电路编辑提交电路/投切窗口/故障状态，锚点与名称/示意位置/地形不进入电路路径。重放为带锚点线路在 `NewLine` 后补发 `LineMergeAnchor`；存档版本由 3 升到 4，不迁移旧线路组。
+- `ccineud-client`：
+  - `resources.rs` 用 `Resources::one_line_model` 替代符号查询，内置资源包为全部元件提供单线图模型、端口组/合并组、符号与三维模型；新元件具备未合并/合并符号变体（星形发电机和 Dyn11 分别用不同端口组谓词区分相线与中性点）。
+  - 新增 `schematic/merge.rs` 的 `MergeView`：绑定并校验模型、构造端口组图、派生每条线路闭包/激活/可折叠/有效合并状态、端口组合并状态及显示线段（同组对多线路折叠，代表取最小本地槽位）；刷新时与旧状态比较并产出 `MergeChanges`，资源包代次变化触发重建；记录模型/谓词/锚点对齐资源错误，并由日志面板显示。
+  - `schematic/geometry.rs` 的符号变体、端口锚点与几何解析改为经过 `MergeView` 查询端口组合并状态并检查合并组锚点对齐；放置预览无世界锚点时查询为假。
+  - `schematic/route.rs` 与 `mod.rs` 把布线约束键从物理 `Line` 改为显示线段与 `Net`：合并闭包内同一对端口组一个显示线段、无独立物理线路约束；路由缓存按 `MergeChanges`、世界编辑、拖拽候选和资源代次失效，支持代表删除后重选代表。
+  - `view` 的渲染、命中、标签和覆盖层改为遍历显示线段；命中显示线段返回代表物理线路，选择仍保存物理线路身份；被折叠线路的选区按其显示线段绘制。`ViewDocument` 持有合并视图只读引用。
+  - `workspace` 镜像应用 `LineMergeAnchor` 而不应用线路组。`shell` 每帧在应用服务端消息后刷新所有文档的合并视图；状态栏在选中线路时显示「合并线路」「解合并」按钮，按闭包激活/可折叠状态启用，只读或编辑请求在途时禁用；点击用本地句柄换 `ObjId<Line>` 发出单个 `SetLineMergeAnchors` 请求，不先改本地世界。`ui::Button` 增加通用 `visible` 字段以隐藏未选中线路时的状态栏按钮。
+  - 测试：新增 client `merge_tests`（22 个）覆盖闭包/闭包联动/多端口折叠/空端口/拓扑变化/模型缺失/资源替换/谓词与符号对齐；新增 `route_merge_tests` 覆盖合并显示线段约束与代表删除；新增 resources 端口组/合并变体对齐测试；shell 合并按钮测试；main 锚点重放/存档/整批语义测试；common content 新元件测试。
+- 文档：同步 `doc/implementations.md`（工作区对象、资源包、单线图路线、存档版本 4、客户端合并视图描述）、`doc/features.md`（线路合并显示能力）、`doc/todo.md`（手工分组与自动分组整合为「客户端显式合并闭包」现状）、`doc/line-schematic-refactor.md`（每条线路走线不变量改为按显示线段成立）。
+
+### 已验证
+
+- `cargo test --workspace`：通过（client 单元测试 178、集成测试 33、common content 新测试、main 单元/集成测试等全部通过）。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown` 与 `--no-default-features --features server` 均通过。
+- `cargo fmt --all --check`：通过。
+
+### 与文档的偏移/实现细节
+
+1. 端口组/合并组类型放在 `registry::symbol` 模块的 `OneLineModelDef`/`PortGroupDef`，资源包字段命名为 `one_line_model`。
+2. 资源包错误除了在 `MergeView::errors()` 中保留，还追加显示在客户端日志面板；符号谓词选中未对齐变体、模型缺失/映射不完整均记入该列表。
+3. `MergeView` 在任一相关世界编辑或资源代次变化时重建整张小型派生图，然后与旧闭包/线段比较产出增量失效；没有做图结构的局部增量修补。失效按受影响闭包的全部线路登记，较文档的精确集合保守。
+4. 状态栏在点击后到响应到达前以 `PendingKind::Edit` 判定「请求在途」并禁用两个按钮；客户端任何文档的编辑请求在途时都会禁用当前文档的合并按钮，比文档的「对应请求在途」更保守。
+5. 为使新元件的共享内部网可通过既有行为包校验，放宽了 `check_phase_terminals`：只要求每个原始端子内部网被至少一个外部端口暴露，不再要求原始端子数/顺序与端口列表严格一一对应；main 的 core 端子映射不变。
+6. `ui::Button` 增加 `visible` 字段：隐藏时不占测量空间、不绘制、不接受命中/点击；这是状态栏按钮「只在选中线路时出现」的通用支持改动。
+7. 新元件的客户端符号与三维模型仍是程序化占位美术（沿用内置资源包风格）；未引入外部美术资源。
+
+### 未做/未验证
+
+- 未在浏览器中执行线路合并的交互验收（新增服务端布局/协议已由 Rust 测试覆盖）；已通过 workspace 测试、wasm 目标检查和格式检查。
+- 未实现 `doc/features.md` 中早于本轮就存在的双击展开完整 n 线显示功能；本轮范围是合并/解合并闭包与显示线段。
+
 ## 本轮：放置元件预览
 
 ### 状态

@@ -5,12 +5,11 @@
 //! current pack and the view never keeps a borrow across frames.
 //!
 //! [`builtin_pack`] builds the pack the client ships with. It covers every key of
-//! the first behavior pack: element metadata, one-line symbols and placeholder
-//! models for `element.bus`, `element.breaker`, `element.load` and
-//! `element.generator`, the localization entries their definitions refer to, and
-//! the strings the new-document dialog and the wire tool need. Keys added by
-//! another content pack resolve to `None`; the views then fall back to
-//! placeholders instead of panicking.
+//! the first behavior pack: element metadata, one-line models and placeholder
+//! models for every built-in element, the localization entries their
+//! definitions refer to, and the strings the new-document dialog and the wire
+//! tool need. Keys added by another content pack resolve to `None`; the views
+//! then fall back to placeholders instead of panicking.
 //!
 //! Art conventions: symbols live in the schematic plane (x along the conductor,
 //! y up), are about two metres wide and put the two port anchors at `(-1, 0)`
@@ -21,12 +20,13 @@
 //! bounds are computed from the geometry, so a hit box or camera fit never
 //! falls behind the art.
 
+use ccineud_common::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
 use ccineud_common::math::{BoundingBox, Vec3};
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId, ModelShape};
 use ccineud_common::registry::symbol::{
-    DrawInst, OneLineSymbolDef, StrokeStyle, SymbolPort, SymbolShape, SymbolVariant, TextAlign,
-    TextLabel, TextPart,
+    DrawInst, OneLineModelDef, PortGroupDef, StrokeStyle, SymbolPort, SymbolShape, SymbolVariant,
+    TextAlign, TextLabel, TextPart,
 };
 use ccineud_common::registry::{L10nKey, Registry, RegistryBuilder, RegistryKey, ResourcePack};
 use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -78,10 +78,10 @@ impl Resources {
         self.pack.element_meta.get(id)
     }
 
-    /// Single-line symbol of the element definition named by its stable key.
-    pub fn symbol(&self, key: &str) -> Option<&OneLineSymbolDef> {
-        let id = self.pack.symbol.find(key)?;
-        self.pack.symbol.get(id)
+    /// Single-line model of the element definition named by its stable key.
+    pub fn one_line_model(&self, key: &str) -> Option<&OneLineModelDef> {
+        let id = self.pack.one_line_model.find(key)?;
+        self.pack.one_line_model.get(id)
     }
 
     /// 3D model of the element definition named by its stable key.
@@ -100,7 +100,7 @@ pub fn builtin_pack() -> ResourcePack {
     ResourcePack {
         l10n: build_l10n(),
         element_meta: build_element_meta(),
-        symbol: build_symbols(),
+        one_line_model: build_one_line_models(),
         model: build_models(),
     }
 }
@@ -162,6 +162,43 @@ fn build_l10n() -> Registry<L10nKey> {
         "l10n.element.generator.desc",
         L10nKey::from_lit("向电网注入有功功率的同步发电机。"),
     );
+    builder.add(
+        "l10n.element.generator.star.name",
+        L10nKey::from_lit("星形三相发电机"),
+    );
+    builder.add(
+        "l10n.element.generator.star.desc",
+        L10nKey::from_lit("三个绕组共用一个内部中性点的三相同步发电机。"),
+    );
+    builder.add(
+        "l10n.element.generator.delta.name",
+        L10nKey::from_lit("三角形三相发电机"),
+    );
+    builder.add(
+        "l10n.element.generator.delta.desc",
+        L10nKey::from_lit("三个绕组内部首尾相接的三相同步发电机。"),
+    );
+    builder.add(
+        "l10n.element.breaker.3p.name",
+        L10nKey::from_lit("三相断路器"),
+    );
+    builder.add(
+        "l10n.element.breaker.3p.desc",
+        L10nKey::from_lit("三相同步投切的三极断路器。"),
+    );
+    builder.add("l10n.element.grounding.name", L10nKey::from_lit("接地线"));
+    builder.add(
+        "l10n.element.grounding.desc",
+        L10nKey::from_lit("通过参数化接地电阻连接公共地的单端口元件。"),
+    );
+    builder.add(
+        "l10n.element.transformer.dyn11.name",
+        L10nKey::from_lit("Dyn11 变压器"),
+    );
+    builder.add(
+        "l10n.element.transformer.dyn11.desc",
+        L10nKey::from_lit("高压侧三角形、低压侧星形的三相双绕组变压器。"),
+    );
 
     // Line type name and description.
     builder.add("l10n.line.overhead.name", L10nKey::from_lit("架空线路"));
@@ -177,6 +214,23 @@ fn build_l10n() -> Registry<L10nKey> {
 
     // Parameter and tag names referred to by definitions.
     builder.add("l10n.param.breaker.closed", L10nKey::from_lit("闭合"));
+    for (key, text) in [
+        ("l10n.param.generator.flux", "磁链幅值"),
+        ("l10n.param.generator.p", "极对数"),
+        ("l10n.param.generator.j", "转子惯量"),
+        ("l10n.param.generator.d", "阻尼系数"),
+        ("l10n.param.generator.k_g", "调差系数"),
+        ("l10n.param.generator.p_m", "机械功率"),
+        ("l10n.param.generator.t_max", "最大机械转矩"),
+        ("l10n.param.generator.omega_ref", "参考机械角速度"),
+        ("l10n.param.generator.freq_weight", "频率权重"),
+        ("l10n.param.grounding.resistance", "接地电阻"),
+        ("l10n.param.transformer.ratio", "高低压侧线电压比"),
+        ("l10n.param.transformer.leakage", "漏抗系数"),
+        ("l10n.param.transformer.magnetizing", "励磁电感"),
+    ] {
+        builder.add(key, L10nKey::from_lit(text));
+    }
     builder.add(
         "l10n.tag.device.desc",
         L10nKey::from_lit("可放置为电网设备的元件。"),
@@ -193,10 +247,49 @@ fn build_l10n() -> Registry<L10nKey> {
     // The `G` inside the generator circle is a text part, not art, so it is an
     // entry like every other label instead of a hard-coded string.
     builder.add("l10n.symbol.generator.glyph", L10nKey::from_lit("G"));
+    builder.add(
+        "l10n.symbol.generator.star.name",
+        L10nKey::from_lit("星形三相发电机符号"),
+    );
+    builder.add("l10n.symbol.generator.star.glyph", L10nKey::from_lit("Y"));
+    builder.add(
+        "l10n.symbol.generator.delta.name",
+        L10nKey::from_lit("三角形三相发电机符号"),
+    );
+    builder.add("l10n.symbol.generator.delta.glyph", L10nKey::from_lit("Δ"));
+    builder.add(
+        "l10n.symbol.breaker.3p.name",
+        L10nKey::from_lit("三相断路器符号"),
+    );
+    builder.add(
+        "l10n.symbol.grounding.name",
+        L10nKey::from_lit("接地线符号"),
+    );
+    builder.add(
+        "l10n.symbol.transformer.dyn11.name",
+        L10nKey::from_lit("Dyn11 变压器符号"),
+    );
     builder.add("l10n.model.bus.name", L10nKey::from_lit("母线模型"));
     builder.add("l10n.model.breaker.name", L10nKey::from_lit("断路器模型"));
     builder.add("l10n.model.load.name", L10nKey::from_lit("负荷模型"));
     builder.add("l10n.model.generator.name", L10nKey::from_lit("发电机模型"));
+    builder.add(
+        "l10n.model.generator.star.name",
+        L10nKey::from_lit("星形三相发电机模型"),
+    );
+    builder.add(
+        "l10n.model.generator.delta.name",
+        L10nKey::from_lit("三角形三相发电机模型"),
+    );
+    builder.add(
+        "l10n.model.breaker.3p.name",
+        L10nKey::from_lit("三相断路器模型"),
+    );
+    builder.add("l10n.model.grounding.name", L10nKey::from_lit("接地线模型"));
+    builder.add(
+        "l10n.model.transformer.dyn11.name",
+        L10nKey::from_lit("Dyn11 变压器模型"),
+    );
 
     // New-document dialog and wire-tool strings.
     builder.add("l10n.ui.new_document.title", L10nKey::from_lit("新建文档"));
@@ -232,29 +325,52 @@ fn build_element_meta() -> Registry<ElementMeta> {
         "element.generator",
         describe("l10n.element.generator.name", "l10n.element.generator.desc"),
     );
+    builder.add(
+        "element.generator.star",
+        describe(
+            "l10n.element.generator.star.name",
+            "l10n.element.generator.star.desc",
+        ),
+    );
+    builder.add(
+        "element.generator.delta",
+        describe(
+            "l10n.element.generator.delta.name",
+            "l10n.element.generator.delta.desc",
+        ),
+    );
+    builder.add(
+        "element.breaker.3p",
+        describe(
+            "l10n.element.breaker.3p.name",
+            "l10n.element.breaker.3p.desc",
+        ),
+    );
+    builder.add(
+        "element.grounding",
+        describe("l10n.element.grounding.name", "l10n.element.grounding.desc"),
+    );
+    builder.add(
+        "element.transformer.dyn11",
+        describe(
+            "l10n.element.transformer.dyn11.name",
+            "l10n.element.transformer.dyn11.desc",
+        ),
+    );
 
     seal(builder)
 }
 
-/// Anchors shared by every built-in symbol.
-///
-/// Port 0 is in phase group 0 and port 1 in phase group 1: they are the two
-/// opposite sides of the device, and schematic merging must never collapse them
-/// into one connection. The art is single-conductor placeholder content, so both
-/// priorities are zero.
+/// Anchors shared by every built-in two-terminal symbol.
 fn symbol_ports() -> Vec<SymbolPort> {
     vec![
         SymbolPort {
             pos: Vec2::new(-1.0, 0.0),
             direction: Vec2::new(-1.0, 0.0),
-            phase_group: 0,
-            phase_group_port_priority: 0,
         },
         SymbolPort {
             pos: Vec2::new(1.0, 0.0),
             direction: Vec2::new(1.0, 0.0),
-            phase_group: 1,
-            phase_group_port_priority: 0,
         },
     ]
 }
@@ -275,17 +391,161 @@ fn build_symbol(
     name: &'static str,
     draw_insts: Vec<DrawInst>,
     ports: Vec<SymbolPort>,
-) -> OneLineSymbolDef {
-    let bounds = symbol_bounds(&draw_insts, &ports);
-    OneLineSymbolDef {
+) -> OneLineModelDef {
+    let port_group: Vec<u16> = (0..ports.len()).map(|index| index as u16).collect();
+    let port_group_def: Vec<PortGroupDef> = (0..ports.len())
+        .map(|index| PortGroupDef {
+            merge_group: index as u16,
+        })
+        .collect();
+    build_symbol_model(
+        name,
+        vec![make_variant(None, draw_insts, ports)],
+        port_group,
+        port_group_def,
+    )
+}
+
+fn build_symbol_model(
+    name: &'static str,
+    variants: Vec<SymbolVariant>,
+    port_group: Vec<u16>,
+    port_group_def: Vec<PortGroupDef>,
+) -> OneLineModelDef {
+    OneLineModelDef {
         name: RegistryKey::from_lit(name),
-        variants: vec![SymbolVariant {
-            predicate: None,
-            shapes: vec![SymbolShape { draw_insts }],
-            ports,
-            bounds,
-        }],
+        variants,
+        port_group,
+        port_group_def,
     }
+}
+
+/// Builds one symbol variant and derives its bounds from its art and anchors.
+fn make_variant(
+    predicate: Option<Function>,
+    draw_insts: Vec<DrawInst>,
+    ports: Vec<SymbolPort>,
+) -> SymbolVariant {
+    let bounds = symbol_bounds(&draw_insts, &ports);
+    SymbolVariant {
+        predicate,
+        shapes: vec![SymbolShape { draw_insts }],
+        ports,
+        bounds,
+    }
+}
+
+/// Predicate matching `PortGroupMerged(group)`.
+fn port_group_merged_predicate(group: u32) -> Function {
+    Function::new(
+        FunctionType {
+            formal_args: vec![FormalArg {
+                typ: Type::Bool,
+                source: ParamSource::PortGroupMerged(group),
+            }],
+            outputs: vec![Type::Bool],
+        },
+        vec![Inst::Param(0)],
+    )
+}
+
+fn anchor(pos: Vec2<f32>, direction: Vec2<f32>) -> SymbolPort {
+    SymbolPort { pos, direction }
+}
+
+/// Stroke lines from one body centre to a set of port anchors.
+fn stub_insts(center: Vec2<f32>, ports: &[SymbolPort], mut insts: Vec<DrawInst>) -> Vec<DrawInst> {
+    insts.push(DrawInst::BeginPath {
+        stroke: symbol_stroke(SYMBOL_STROKE),
+        fill: None,
+    });
+    for port in ports {
+        insts.push(DrawInst::MoveTo(center));
+        insts.push(DrawInst::LineTo(port.pos));
+    }
+    insts.push(DrawInst::EndPath);
+    insts
+}
+
+fn generator_insts(ports: &[SymbolPort], glyph: &'static str) -> Vec<DrawInst> {
+    let mut insts = vec![
+        DrawInst::Circle {
+            centre: Vec2::ZERO,
+            radius: 0.4,
+            stroke: symbol_stroke(SYMBOL_STROKE),
+            fill: None,
+        },
+        DrawInst::Text {
+            pos: Vec2::ZERO,
+            size: 0.42,
+            align: TextAlign::Center,
+            label: TextLabel {
+                parts: vec![TextPart::L10n(Str::Static(glyph))],
+            },
+            color: SYMBOL_INK,
+        },
+    ];
+    insts = stub_insts(Vec2::ZERO, ports, insts);
+    insts
+}
+
+fn breaker_3p_insts(ports: &[SymbolPort], half_height: f32) -> Vec<DrawInst> {
+    let mut insts = vec![
+        DrawInst::BeginPath {
+            stroke: symbol_stroke(SYMBOL_STROKE),
+            fill: None,
+        },
+        DrawInst::MoveTo(Vec2::new(-0.3, -half_height)),
+        DrawInst::LineTo(Vec2::new(0.3, -half_height)),
+        DrawInst::LineTo(Vec2::new(0.3, half_height)),
+        DrawInst::LineTo(Vec2::new(-0.3, half_height)),
+        DrawInst::LineTo(Vec2::new(-0.3, -half_height)),
+        DrawInst::EndPath,
+    ];
+    insts = stub_insts(Vec2::ZERO, ports, insts);
+    insts
+}
+
+fn transformer_insts(ports: &[SymbolPort]) -> Vec<DrawInst> {
+    let mut insts = Vec::new();
+    for centre in [Vec2::new(-0.25, 0.0), Vec2::new(0.25, 0.0)] {
+        insts.push(DrawInst::Circle {
+            centre,
+            radius: 0.3,
+            stroke: symbol_stroke(SYMBOL_STROKE),
+            fill: None,
+        });
+    }
+    stub_insts(Vec2::ZERO, ports, insts)
+}
+
+fn grounding_insts(ports: &[SymbolPort]) -> Vec<DrawInst> {
+    let mut insts = vec![
+        DrawInst::BeginPath {
+            stroke: symbol_stroke(SYMBOL_STROKE),
+            fill: None,
+        },
+        DrawInst::MoveTo(Vec2::new(0.0, 1.0)),
+        DrawInst::LineTo(Vec2::new(0.0, -0.2)),
+        DrawInst::MoveTo(Vec2::new(-0.35, -0.2)),
+        DrawInst::LineTo(Vec2::new(0.35, -0.2)),
+        DrawInst::MoveTo(Vec2::new(-0.22, -0.36)),
+        DrawInst::LineTo(Vec2::new(0.22, -0.36)),
+        DrawInst::MoveTo(Vec2::new(-0.1, -0.52)),
+        DrawInst::LineTo(Vec2::new(0.1, -0.52)),
+        DrawInst::EndPath,
+    ];
+    let _ = ports;
+    insts.push(DrawInst::BeginPath {
+        stroke: symbol_stroke(SYMBOL_STROKE),
+        fill: None,
+    });
+    for port in ports {
+        insts.push(DrawInst::MoveTo(Vec2::new(0.0, 1.0)));
+        insts.push(DrawInst::LineTo(port.pos));
+    }
+    insts.push(DrawInst::EndPath);
+    insts
 }
 
 /// Builds the single-line symbol table.
@@ -294,7 +554,7 @@ fn build_symbol(
 /// breaker a square, a load a downward arrow and a generator a circle with `G`.
 /// All four end at the shared terminal anchors, so lines meet the art at the same
 /// points the definition declares.
-fn build_symbols() -> Registry<OneLineSymbolDef> {
+fn build_one_line_models() -> Registry<OneLineModelDef> {
     let mut builder = RegistryBuilder::new();
 
     // Bus: a heavy equipotential bar with a filled end terminal at each anchor.
@@ -421,6 +681,190 @@ fn build_symbols() -> Registry<OneLineSymbolDef> {
         ),
     );
 
+    // Star generator: phases A/B/C share one port group, the neutral port is a
+    // separate group and never merges with them.
+    let star_merged_ports = vec![
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+    ];
+    let star_plain_ports = vec![
+        anchor(Vec2::new(-1.0, 0.6), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, -0.6), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+    ];
+    builder.add(
+        "element.generator.star",
+        build_symbol_model(
+            "l10n.symbol.generator.star.name",
+            vec![
+                make_variant(
+                    Some(port_group_merged_predicate(0)),
+                    generator_insts(&star_merged_ports, "l10n.symbol.generator.star.glyph"),
+                    star_merged_ports.clone(),
+                ),
+                make_variant(
+                    Some(port_group_merged_predicate(1)),
+                    generator_insts(&star_plain_ports, "l10n.symbol.generator.star.glyph"),
+                    star_plain_ports.clone(),
+                ),
+                make_variant(
+                    None,
+                    generator_insts(&star_plain_ports, "l10n.symbol.generator.star.glyph"),
+                    star_plain_ports,
+                ),
+            ],
+            vec![0, 0, 0, 1],
+            vec![
+                PortGroupDef { merge_group: 0 },
+                PortGroupDef { merge_group: 1 },
+            ],
+        ),
+    );
+
+    // Delta generator: the three line terminals share one port group.
+    let delta_merged_ports = vec![
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+    ];
+    let delta_plain_ports = vec![
+        anchor(Vec2::new(-1.0, 0.6), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, -0.6), Vec2::new(-1.0, 0.0)),
+    ];
+    builder.add(
+        "element.generator.delta",
+        build_symbol_model(
+            "l10n.symbol.generator.delta.name",
+            vec![
+                make_variant(
+                    Some(port_group_merged_predicate(0)),
+                    generator_insts(&delta_merged_ports, "l10n.symbol.generator.delta.glyph"),
+                    delta_merged_ports,
+                ),
+                make_variant(
+                    None,
+                    generator_insts(&delta_plain_ports, "l10n.symbol.generator.delta.glyph"),
+                    delta_plain_ports,
+                ),
+            ],
+            vec![0, 0, 0],
+            vec![PortGroupDef { merge_group: 0 }],
+        ),
+    );
+
+    // Three-phase breaker: three inputs share group 0 and three outputs share
+    // group 1; both groups belong to the same merge group.
+    let breaker_plain_ports = vec![
+        anchor(Vec2::new(-1.0, 0.5), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, -0.5), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.5), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, -0.5), Vec2::new(1.0, 0.0)),
+    ];
+    let breaker_merged_ports = vec![
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+    ];
+    builder.add(
+        "element.breaker.3p",
+        build_symbol_model(
+            "l10n.symbol.breaker.3p.name",
+            vec![
+                make_variant(
+                    Some(port_group_merged_predicate(0)),
+                    breaker_3p_insts(&breaker_merged_ports, 0.3),
+                    breaker_merged_ports,
+                ),
+                make_variant(
+                    None,
+                    breaker_3p_insts(&breaker_plain_ports, 0.65),
+                    breaker_plain_ports,
+                ),
+            ],
+            vec![0, 0, 0, 1, 1, 1],
+            vec![
+                PortGroupDef { merge_group: 0 },
+                PortGroupDef { merge_group: 0 },
+            ],
+        ),
+    );
+
+    // Grounding wire: one port, no merge variant needed.
+    let grounding_ports = vec![anchor(Vec2::new(0.0, 1.0), Vec2::new(0.0, 1.0))];
+    builder.add(
+        "element.grounding",
+        build_symbol_model(
+            "l10n.symbol.grounding.name",
+            vec![make_variant(
+                None,
+                grounding_insts(&grounding_ports),
+                grounding_ports,
+            )],
+            vec![0],
+            vec![PortGroupDef { merge_group: 0 }],
+        ),
+    );
+
+    // Dyn11 transformer: high-voltage and low-voltage phase groups share one
+    // merge group, while the neutral port is its own port group and merge
+    // group.
+    let transformer_plain_ports = vec![
+        anchor(Vec2::new(-1.0, 0.6), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, -0.6), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.6), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, -0.6), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, -1.2), Vec2::new(1.0, 0.0)),
+    ];
+    let transformer_merged_ports = vec![
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0)),
+        anchor(Vec2::new(1.0, -1.2), Vec2::new(1.0, 0.0)),
+    ];
+    builder.add(
+        "element.transformer.dyn11",
+        build_symbol_model(
+            "l10n.symbol.transformer.dyn11.name",
+            vec![
+                make_variant(
+                    Some(port_group_merged_predicate(0)),
+                    transformer_insts(&transformer_merged_ports),
+                    transformer_merged_ports,
+                ),
+                make_variant(
+                    Some(port_group_merged_predicate(2)),
+                    transformer_insts(&transformer_plain_ports),
+                    transformer_plain_ports.clone(),
+                ),
+                make_variant(
+                    None,
+                    transformer_insts(&transformer_plain_ports),
+                    transformer_plain_ports,
+                ),
+            ],
+            vec![0, 0, 0, 1, 1, 1, 2],
+            vec![
+                PortGroupDef { merge_group: 0 },
+                PortGroupDef { merge_group: 0 },
+                PortGroupDef { merge_group: 1 },
+            ],
+        ),
+    );
+
     seal(builder)
 }
 
@@ -463,7 +907,101 @@ fn build_models() -> Registry<Model3DDef> {
     builder.add("element.breaker", breaker_model());
     builder.add("element.load", load_model());
     builder.add("element.generator", generator_model());
+    builder.add(
+        "element.generator.star",
+        generator_multi_model("l10n.model.generator.star.name", 4),
+    );
+    builder.add(
+        "element.generator.delta",
+        generator_multi_model("l10n.model.generator.delta.name", 3),
+    );
+    builder.add("element.breaker.3p", breaker_3p_model());
+    builder.add("element.grounding", grounding_model());
+    builder.add("element.transformer.dyn11", transformer_model());
     seal(builder)
+}
+
+/// Spreads `count` roof terminals across the roof and returns their anchors.
+fn roof_terminals(shapes: &mut Vec<ModelShape>, count: usize, roof: f32) -> Vec<ModelPort> {
+    (0..count)
+        .map(|index| {
+            let x = if count <= 1 {
+                0.0
+            } else {
+                -0.9 + 1.8 * index as f32 / (count - 1) as f32
+            };
+            roof_terminal(shapes, x, roof)
+        })
+        .collect()
+}
+
+fn generator_multi_model(name: &'static str, port_count: usize) -> Model3DDef {
+    let mut shapes = vec![
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.1),
+            size: Vec3::new(1.8, 1.4, 0.2),
+            color: CONCRETE,
+        },
+        ModelShape::Cylinder {
+            base: Vec3::new(0.0, 0.0, 0.2),
+            radius: 0.8,
+            height: 1.6,
+            color: STEEL,
+        },
+    ];
+    let ports = roof_terminals(&mut shapes, port_count, 1.8);
+    build_model(name, shapes, ports)
+}
+
+fn breaker_3p_model() -> Model3DDef {
+    let mut shapes = vec![
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.05),
+            size: Vec3::new(2.0, 1.2, 0.1),
+            color: CONCRETE,
+        },
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.7),
+            size: Vec3::new(1.8, 0.9, 1.2),
+            color: STEEL,
+        },
+    ];
+    let ports = roof_terminals(&mut shapes, 6, 1.3);
+    build_model("l10n.model.breaker.3p.name", shapes, ports)
+}
+
+fn grounding_model() -> Model3DDef {
+    let mut shapes = vec![
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.05),
+            size: Vec3::new(0.7, 0.7, 0.1),
+            color: CONCRETE,
+        },
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.55),
+            size: Vec3::new(0.5, 0.5, 0.9),
+            color: STEEL,
+        },
+    ];
+    let ports = roof_terminals(&mut shapes, 1, 1.0);
+    build_model("l10n.model.grounding.name", shapes, ports)
+}
+
+fn transformer_model() -> Model3DDef {
+    let mut shapes = vec![
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.05),
+            size: Vec3::new(2.3, 1.3, 0.1),
+            color: CONCRETE,
+        },
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.75),
+            size: Vec3::new(2.0, 1.0, 1.3),
+            color: STEEL,
+        },
+    ];
+    let ports = roof_terminals(&mut shapes, 7, 1.4);
+    build_model("l10n.model.transformer.dyn11.name", shapes, ports)
 }
 
 /// Mounts a terminal on the roof of a body: an insulator bushing carrying a
@@ -701,6 +1239,7 @@ mod tests {
     use ccineud_util::math::Vec2;
 
     use super::{builtin_pack, Resources};
+    use crate::schematic::merge::{model_binding_error, select_variant, variant_matches_merge};
 
     fn builtin_behavior() -> BehaviorPack {
         BuiltinContent::new()
@@ -733,12 +1272,70 @@ mod tests {
                 "element `{key}` has no localized description"
             );
             assert!(
-                resources.symbol(key).is_some(),
+                resources.one_line_model(key).is_some(),
                 "element `{key}` has no symbol"
             );
             assert!(
                 resources.model(key).is_some(),
                 "element `{key}` has no model"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_one_line_models_bind_port_groups_and_align_merged_variants() {
+        let resources = resources();
+        let behavior = builtin_behavior();
+        for (id, definition) in behavior.element_def.iter() {
+            let key = behavior
+                .element_def
+                .key_of(id)
+                .expect("a definition handle has a key");
+            let model = resources
+                .one_line_model(key)
+                .unwrap_or_else(|| panic!("element `{key}` has no single-line model"));
+            assert_eq!(
+                model_binding_error(definition.ports.len(), Some(model)),
+                None,
+                "element `{key}` has an incomplete single-line model binding"
+            );
+            let params: Vec<_> = definition
+                .params
+                .iter()
+                .map(|param| param.default.clone())
+                .collect();
+            let variant = select_variant(&resources, key, &params, |_| true)
+                .unwrap_or_else(|| panic!("element `{key}` selects no variant when merged"));
+            assert!(
+                variant_matches_merge(model, variant, |_| true),
+                "element `{key}` selects a variant that does not align merged port groups"
+            );
+        }
+
+        let expected = [
+            ("element.generator.star", vec![0, 0, 0, 1], vec![0, 1]),
+            ("element.generator.delta", vec![0, 0, 0], vec![0]),
+            ("element.breaker.3p", vec![0, 0, 0, 1, 1, 1], vec![0, 0]),
+            ("element.grounding", vec![0], vec![0]),
+            (
+                "element.transformer.dyn11",
+                vec![0, 0, 0, 1, 1, 1, 2],
+                vec![0, 0, 1],
+            ),
+        ];
+        for (key, port_group, merge_groups) in expected {
+            let model = resources
+                .one_line_model(key)
+                .unwrap_or_else(|| panic!("missing `{key}`"));
+            assert_eq!(model.port_group, port_group, "port groups of `{key}`");
+            assert_eq!(
+                model
+                    .port_group_def
+                    .iter()
+                    .map(|group| group.merge_group)
+                    .collect::<Vec<_>>(),
+                merge_groups,
+                "merge groups of `{key}`"
             );
         }
     }
@@ -753,12 +1350,11 @@ mod tests {
                 .key_of(id)
                 .expect("a definition handle has a key");
             let symbol = resources
-                .symbol(key)
+                .one_line_model(key)
                 .unwrap_or_else(|| panic!("element `{key}` has no symbol"));
-            assert_eq!(
-                symbol.variants.len(),
-                1,
-                "symbol `{key}` has one unconditional placeholder variant"
+            assert!(
+                !symbol.variants.is_empty(),
+                "symbol `{key}` has at least one variant"
             );
             let variant = symbol
                 .variants
@@ -768,11 +1364,22 @@ mod tests {
                 variant.predicate.is_none(),
                 "the last variant of `{key}` must be the unconditional fallback"
             );
+            for variant in &symbol.variants {
+                assert_eq!(
+                    variant.ports.len(),
+                    definition.ports.len(),
+                    "symbol `{key}` declares one anchor per external port"
+                );
+            }
             assert_eq!(
-                variant.ports.len(),
+                symbol.port_group.len(),
                 definition.ports.len(),
-                "symbol `{key}` declares one anchor per external port"
+                "symbol `{key}` maps one port group per external port"
             );
+            assert!(symbol
+                .port_group
+                .iter()
+                .all(|group| usize::from(*group) < symbol.port_group_def.len()));
         }
     }
 
@@ -782,7 +1389,7 @@ mod tests {
         let behavior = builtin_behavior();
         for key in behavior.element_def.keys() {
             let symbol = resources
-                .symbol(key)
+                .one_line_model(key)
                 .unwrap_or_else(|| panic!("element `{key}` has no symbol"));
             for variant in &symbol.variants {
                 for point in variant_points(variant) {
@@ -930,12 +1537,12 @@ mod tests {
 
         for key in behavior.element_def.keys() {
             assert!(first.element_meta.find(key).is_some(), "meta `{key}`");
-            assert!(first.symbol.find(key).is_some(), "symbol `{key}`");
+            assert!(first.one_line_model.find(key).is_some(), "symbol `{key}`");
             assert!(first.model.find(key).is_some(), "model `{key}`");
         }
         assert_eq!(
-            first.symbol.keys().collect::<Vec<_>>(),
-            second.symbol.keys().collect::<Vec<_>>(),
+            first.one_line_model.keys().collect::<Vec<_>>(),
+            second.one_line_model.keys().collect::<Vec<_>>(),
             "symbol keys are stable across builds"
         );
         assert_eq!(
@@ -948,7 +1555,11 @@ mod tests {
             second.l10n.keys().collect::<Vec<_>>(),
             "localization keys are stable across builds"
         );
-        assert!(resources.pack().symbol.find("element.bus").is_some());
+        assert!(resources
+            .pack()
+            .one_line_model
+            .find("element.bus")
+            .is_some());
     }
 
     /// Every point one variant's display list can paint, plus its anchors.

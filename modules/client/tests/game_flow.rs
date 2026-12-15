@@ -151,7 +151,6 @@ fn document() -> (BehaviorPack, Terrain, Vec<ServerToClient>) {
                 waypoints: Vec::new(),
                 params: Vec::new(),
                 name: Str::Static(""),
-                group: None,
                 line: ObjId::new(0),
             }),
         },

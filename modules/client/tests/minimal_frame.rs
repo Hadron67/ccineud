@@ -9,7 +9,7 @@ use ccineud_client::host::{ClientEvent, ClientHost, CursorIcon};
 use ccineud_client::Client;
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::Model3DDef;
-use ccineud_common::registry::symbol::OneLineSymbolDef;
+use ccineud_common::registry::symbol::OneLineModelDef;
 use ccineud_common::registry::{L10nKey, Registry, ResourcePack};
 use ccineud_ui::{Size, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -105,7 +105,7 @@ fn empty_pack() -> ResourcePack {
     ResourcePack {
         l10n: Registry::<L10nKey>::default(),
         element_meta: Registry::<ElementMeta>::default(),
-        symbol: Registry::<OneLineSymbolDef>::default(),
+        one_line_model: Registry::<OneLineModelDef>::default(),
         model: Registry::<Model3DDef>::default(),
     }
 }

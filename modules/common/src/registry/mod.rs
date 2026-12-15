@@ -12,13 +12,13 @@
 //! them.
 //!
 //! A [`ResourcePack`] holds the rendering resources: localization entries,
-//! element metadata, single-line symbols and 3D models. It is owned globally by
+//! element metadata, single-line models and 3D models. It is owned globally by
 //! the client, may be rebuilt or reloaded at any time, and is never part of a
 //! world, a save or the server protocol. Definitions address resources through
 //! [`RegistryKey`] stable keys, so a reload never invalidates a definition;
 //! [`RegistryId`] indices are only valid inside one built registry. Element
 //! resources use the same stable key as the element definition: the client binds
-//! `element_meta`, `symbol` and `model` automatically, so [`ElementDef`] itself
+//! `element_meta`, `one_line_model` and `model` automatically, so [`ElementDef`] itself
 //! stores none of them.
 //!
 //! Determinism contract: every table is keyed by a stable ASCII key and stored
@@ -50,7 +50,7 @@ use element::{
 };
 use line::LineDef;
 use model::Model3DDef;
-use symbol::OneLineSymbolDef;
+use symbol::OneLineModelDef;
 use tag::{TagDef, TagSet};
 use tile::{MapPreset, MapRegion, TileRegistry, TileSource};
 
@@ -699,9 +699,10 @@ impl BehaviorPack {
     /// definition.
     ///
     /// Element checks include: every port group is non-empty and references a
-    /// declared internal net; the flattened terminals of a per-phase primitive
-    /// match the port list; every [`ElementPrimitive::Ground`] references a
-    /// declared net and its `resistance` produces an `F64`. The reserved
+    /// declared internal net; every internal net referenced by a terminal of a
+    /// per-phase primitive is exposed by at least one external port; every
+    /// [`ElementPrimitive::Ground`] references a declared net and its
+    /// `resistance` produces an `F64`. The reserved
     /// [`ElementPrimitive::Source`] variant is rejected until the assembler
     /// supports it, so content cannot build a pack that faults every document.
     /// Line checks include the `F64` result types of the characteristics and
@@ -1245,29 +1246,16 @@ fn check_phase_terminals(
     terminals: &[InternalNet],
     issues: &mut Vec<ContentIssue>,
 ) {
-    if ports.len() != terminals.len() {
-        push_issue(
-            issues,
-            ContentIssueCode::PortMismatch,
-            format!(
-                "element `{key}`: primitive {primitive_index} ({primitive_name}) exposes {} terminals but the definition declares {} external ports",
-                terminals.len(),
-                ports.len()
-            ),
-        );
-    }
     for (terminal, net) in terminals.iter().enumerate() {
-        if let Some(port) = ports.get(terminal) {
-            if !port.nets.contains(net) {
-                push_issue(
-                    issues,
-                    ContentIssueCode::PortMismatch,
-                    format!(
-                        "element `{key}`: primitive {primitive_index} ({primitive_name}) terminal {terminal} is internal net {} which external port {terminal} does not expose",
-                        net.index()
-                    ),
-                );
-            }
+        if !ports.iter().any(|port| port.nets.contains(net)) {
+            push_issue(
+                issues,
+                ContentIssueCode::PortMismatch,
+                format!(
+                    "element `{key}`: primitive {primitive_index} ({primitive_name}) terminal {terminal} is internal net {} which no external port exposes",
+                    net.index()
+                ),
+            );
         }
     }
 }
@@ -1312,6 +1300,7 @@ fn check_expression(
                 allow_output_source && (*output as usize) < scope.outputs
             }
             ParamSource::LineLength => scope.allows_line_length,
+            ParamSource::PortGroupMerged(_) => false,
         };
         if !resolved {
             push_issue(
@@ -1527,7 +1516,7 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// indices change.
 ///
 /// Element resources use the stable key of the element definition: entry
-/// `element.bus` of `element_meta`, `symbol` and `model` belongs to
+/// `element.bus` of `element_meta`, `one_line_model` and `model` belongs to
 /// `BehaviorPack::element_def["element.bus"]`. The client resolves all three
 /// automatically.
 #[derive(Clone, Debug, PartialEq)]
@@ -1538,8 +1527,9 @@ pub struct ResourcePack {
     /// Display name and description of each element definition, keyed by the
     /// element definition's stable key.
     pub element_meta: Registry<ElementMeta>,
-    /// Single-line symbols, keyed by the owning element definition's stable key.
-    pub symbol: Registry<OneLineSymbolDef>,
+    /// Single-line diagram models, keyed by the owning element definition's
+    /// stable key.
+    pub one_line_model: Registry<OneLineModelDef>,
     /// 3D map models with terminal and waypoint anchors, keyed by the owning
     /// element definition's stable key.
     pub model: Registry<Model3DDef>,
@@ -1587,7 +1577,7 @@ impl Encode for ResourcePack {
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
         self.l10n.encode(sink)?;
         self.element_meta.encode(sink)?;
-        self.symbol.encode(sink)?;
+        self.one_line_model.encode(sink)?;
         self.model.encode(sink)
     }
 }
@@ -1599,7 +1589,7 @@ impl Decode for ResourcePack {
         Ok(ResourcePack {
             l10n: Registry::<L10nKey>::decode(source)?,
             element_meta: Registry::<ElementMeta>::decode(source)?,
-            symbol: Registry::<OneLineSymbolDef>::decode(source)?,
+            one_line_model: Registry::<OneLineModelDef>::decode(source)?,
             model: Registry::<Model3DDef>::decode(source)?,
         })
     }
@@ -1936,6 +1926,32 @@ mod tests {
                 "missing {code:?} in {issues:?}"
             );
         }
+    }
+
+    #[cfg(feature = "content")]
+    #[test]
+    fn validate_rejects_a_phase_terminal_without_an_exposing_port() {
+        use super::ContentIssueCode;
+
+        let mut pack = BuiltinContent::new()
+            .build()
+            .expect("built-in content builds");
+        let star = pack
+            .element_def
+            .find("element.generator.star")
+            .expect("star generator exists");
+        // Dropping the neutral port leaves the shared neutral terminal net
+        // referenced by the generator but exposed by no external port.
+        pack.element_def.elems[star.index() as usize].ports.pop();
+
+        let issues = pack.validate().expect_err("the neutral net is unexposed");
+        assert!(
+            issues.iter().any(|issue| {
+                issue.code == ContentIssueCode::PortMismatch
+                    && issue.message.contains("no external port exposes")
+            }),
+            "missing unexposed-terminal issue in {issues:?}"
+        );
     }
 
     #[test]

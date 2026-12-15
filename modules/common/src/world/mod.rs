@@ -255,19 +255,10 @@ pub struct Line {
     pub waypoints: Vec<WaypointPortRef>,
     /// Parameter values in definition order.
     pub params: Vec<Value>,
-    /// Manual line group, if any.
-    pub group: Option<Id<LineGroup>>,
-}
-
-/// One manual grouping of conductors, for example the three single-conductor
-/// lines that form one three-phase circuit.
-///
-/// A group is display-only: deleting it never deletes a line. Automatic grouping
-/// is derived by the viewer and is not stored here.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LineGroup {
-    /// Displayed name; empty means the UI derives one.
-    pub display_name: Box<str>,
+    /// Single-line display intent: when true, the line asks the client's merge
+    /// model to display its merge closure folded. Membership, foldability and
+    /// actual display are derived by the client and never stored here.
+    pub merge_anchor: bool,
 }
 
 /// Structural edit failure of the world model.
@@ -355,8 +346,7 @@ impl fmt::Display for WorldError {
 /// terrain regions: objects may sit outside every region.
 ///
 /// [`World`] is encoded as its behavior pack, then its finite terrain, then its
-/// [`SimState`], then the object arenas (nets, elements, lines and manual line
-/// groups).
+/// [`SimState`], then the object arenas (nets, elements and lines).
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
     /// Behavior pack this world was created against; immutable for its lifetime.
@@ -382,8 +372,6 @@ pub struct WorldData {
     pub elements: Slab<Element>,
     /// Line instances.
     pub lines: Slab<Line>,
-    /// Manual line groups.
-    pub line_groups: Slab<LineGroup>,
 }
 
 /// Structural result of [`World::connect`].
@@ -432,7 +420,6 @@ impl World {
                 nets: Slab::new(),
                 elements: Slab::new(),
                 lines: Slab::new(),
-                line_groups: Slab::new(),
             },
         }
     }
@@ -1051,7 +1038,7 @@ impl World {
             to_port,
             waypoints,
             params,
-            group: None,
+            merge_anchor: false,
         };
         let line = Id::new(self.data.lines.insert(instance));
         self.rewrite_waypoint_backrefs(line, 0);
@@ -1214,61 +1201,22 @@ impl World {
         Ok(())
     }
 
-    /// Adds an empty manual line group.
-    pub fn add_line_group(&mut self) -> Id<LineGroup> {
-        Id::new(self.data.line_groups.insert(LineGroup::default()))
-    }
-
-    /// Removes a line group and clears the member lines' group slots.
-    pub fn remove_line_group(&mut self, group: Id<LineGroup>) -> Result<LineGroup, WorldError> {
-        if !self.data.line_groups.contains(group.index()) {
-            return Err(WorldError::Vacant);
-        }
-        for (_, line) in self.data.lines.iter_mut() {
-            if line.group == Some(group) {
-                line.group = None;
-            }
-        }
-        self.data
-            .line_groups
-            .remove(group.index())
-            .ok_or(WorldError::Vacant)
-    }
-
-    /// Puts a line in a group, or clears its group when `group` is `None`.
-    pub fn set_line_group(
+    /// Sets the single-line merge anchor of one line.
+    ///
+    /// This is the only write path for the anchor in the world model. It does
+    /// not interpret the anchor, check any closure or touch the line's
+    /// endpoints or parameters.
+    pub fn set_line_merge_anchor(
         &mut self,
         line: Id<Line>,
-        group: Option<Id<LineGroup>>,
-    ) -> Result<(), WorldError> {
-        if !self.data.lines.contains(line.index()) {
-            return Err(WorldError::Vacant);
-        }
-        if let Some(group) = group {
-            if !self.data.line_groups.contains(group.index()) {
-                return Err(WorldError::Vacant);
-            }
-        }
-        self.data
-            .lines
-            .get_mut(line.index())
-            .ok_or(WorldError::Vacant)?
-            .group = group;
-        Ok(())
-    }
-
-    /// Sets the displayed name of a line group; empty means untitled.
-    pub fn set_line_group_name(
-        &mut self,
-        group: Id<LineGroup>,
-        name: Str,
+        anchored: bool,
     ) -> Result<(), WorldError> {
         let instance = self
             .data
-            .line_groups
-            .get_mut(group.index())
+            .lines
+            .get_mut(line.index())
             .ok_or(WorldError::Vacant)?;
-        instance.display_name = name.as_str().into();
+        instance.merge_anchor = anchored;
         Ok(())
     }
 
@@ -1584,11 +1532,6 @@ impl World {
                     return Err(WorldError::Invariant("line waypoint position"));
                 }
             }
-            if let Some(group) = line.group {
-                if !self.data.line_groups.contains(group.index()) {
-                    return Err(WorldError::Invariant("line group is vacant"));
-                }
-            }
         }
 
         Ok(())
@@ -1794,7 +1737,7 @@ fn decode_slab<T: Decode, R: Read + ?Sized>(source: &mut R) -> Result<Slab<T>, C
 ///
 /// Layout: the [`BehaviorPack`] first (schema version, content hash and every
 /// behavior table), then the finite terrain, the [`SimState`], and the object
-/// arenas in fixed order (nets, elements, lines, manual line groups). Element
+/// arenas in fixed order (nets, elements, lines). Element
 /// instances are written whole, including their internal networks and node
 /// counts, so a decoded document reproduces the same internal topology without
 /// recomputing it. Vacant slots are preserved (`Slab::entry` /
@@ -1811,8 +1754,7 @@ impl Encode for World {
         self.data.sim.encode(sink)?;
         encode_slab(&self.data.nets, sink)?;
         encode_slab(&self.data.elements, sink)?;
-        encode_slab(&self.data.lines, sink)?;
-        encode_slab(&self.data.line_groups, sink)
+        encode_slab(&self.data.lines, sink)
     }
 }
 
@@ -1835,7 +1777,6 @@ impl Decode for World {
                 nets: decode_slab(source)?,
                 elements: decode_slab(source)?,
                 lines: decode_slab(source)?,
-                line_groups: decode_slab(source)?,
             },
         };
         world
@@ -2235,7 +2176,6 @@ mod tests {
         assert!(world.data.nets.is_empty());
         assert!(world.data.elements.is_empty());
         assert!(world.data.lines.is_empty());
-        assert!(world.data.line_groups.is_empty());
         assert!(world.data.terrain.regions.is_empty());
         assert_eq!(world.check_invariants(), Ok(()));
     }
@@ -2324,8 +2264,7 @@ mod tests {
         let line = world
             .add_line(overhead, from, to, Vec::new(), Vec::new())
             .unwrap();
-        let group = world.add_line_group();
-        world.set_line_group(line, Some(group)).unwrap();
+        world.set_line_merge_anchor(line, true).unwrap();
         assert_eq!(world.check_invariants(), Ok(()));
 
         let bytes = world.to_bytes().unwrap();
@@ -2334,7 +2273,7 @@ mod tests {
         assert_eq!(decoded.data.elements.len(), 2);
         assert_eq!(decoded.data.nets.len(), 2);
         assert_eq!(decoded.data.lines.len(), 1);
-        assert_eq!(decoded.data.line_groups.len(), 1);
+        assert!(decoded.data.lines.get(line.index()).unwrap().merge_anchor);
         assert_eq!(decoded.to_bytes().unwrap(), bytes);
     }
 
@@ -2468,7 +2407,7 @@ impl Encode for Line {
         self.to_port.encode(sink)?;
         self.waypoints.encode(sink)?;
         self.params.encode(sink)?;
-        self.group.encode(sink)
+        self.merge_anchor.encode(sink)
     }
 }
 
@@ -2483,21 +2422,7 @@ impl Decode for Line {
             to_port: ElementPortRef::decode(source)?,
             waypoints: Vec::<WaypointPortRef>::decode(source)?,
             params: Vec::<Value>::decode(source)?,
-            group: Option::<Id<LineGroup>>::decode(source)?,
-        })
-    }
-}
-
-impl Encode for LineGroup {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.display_name.as_ref().encode(sink)
-    }
-}
-
-impl Decode for LineGroup {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(LineGroup {
-            display_name: String::decode(source)?.into_boxed_str(),
+            merge_anchor: bool::decode(source)?,
         })
     }
 }

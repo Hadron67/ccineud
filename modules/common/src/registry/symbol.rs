@@ -168,30 +168,6 @@ pub struct SymbolPort {
     pub pos: Vec2<f32>,
     /// Preferred outgoing direction, usually a unit vector.
     pub direction: Vec2<f32>,
-    /// Phase group of the port, used to collapse parallel phase conductors. This
-    /// only affects displaying, the engine is agnostic of phases: n phases is
-    /// simply n connections.
-    ///
-    /// When displaying in the single-line diagram, the engine will attempt to
-    /// merge ports and lines with the same phase group into one line. After
-    /// merging, the port with the highest priority within the group is displayed.
-    /// E.g.:
-    ///
-    /// ```text
-    ///           [port1, PG = 0, priority = 2] --------- [port1, PG = 1, priority = 1]
-    /// element A [port2, PG = 0, priority = 1] --------- [port2, PG = 1, priority = 3] element B
-    ///           [port3, PG = 0, priority = 3] --------- [port3, PG = 1, priority = 2]
-    /// ```
-    ///
-    /// becomes
-    ///
-    /// ```text
-    /// element A [port3] -------------- [port2] element B
-    /// ```
-    pub phase_group: u32,
-    /// Priority of this port inside its phase group; the largest priority of a
-    /// connected group is the one drawn.
-    pub phase_group_port_priority: u32,
 }
 
 /// One selectable drawing variant of a symbol.
@@ -209,16 +185,34 @@ pub struct SymbolVariant {
     pub bounds: Rect,
 }
 
-/// One single-line symbol of a [`crate::registry::ResourcePack`].
+/// Merge grouping of one port group of the owning element.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PortGroupDef {
+    /// Groups of one element with the same merge-group number are merged and
+    /// unmerged as one unit, while remaining separate terminals.
+    pub merge_group: u16,
+}
+
+/// One single-line diagram model of a [`crate::registry::ResourcePack`].
+///
+/// The model is bound to an element definition by its stable key. It carries
+/// the selectable drawing variants and the element-level port grouping that
+/// decides which ports a merged single-line symbol collapses. The port group
+/// mapping is ordered like the owning definition's ports and is shared by all
+/// variants.
 #[derive(Clone, Debug, PartialEq)]
-pub struct OneLineSymbolDef {
+pub struct OneLineModelDef {
     /// Displayed name (used in the content browser).
     pub name: RegistryKey<L10nKey>,
     /// Variants in selection order; never empty, last has `predicate == None`.
     pub variants: Vec<SymbolVariant>,
+    /// Port group index of each external port, in definition port order.
+    pub port_group: Vec<u16>,
+    /// Merge groups of the port groups, indexed by port group index.
+    pub port_group_def: Vec<PortGroupDef>,
 }
 
-impl OneLineSymbolDef {
+impl OneLineModelDef {
     /// Picks the first variant whose predicate holds for the given object.
     ///
     /// `select` maps a predicate program to its truth value; main supplies a
@@ -454,17 +448,14 @@ impl ccineud_util::io::Decode for SymbolShape {
     }
 }
 
-/// Encoded in declaration order: `pos`, `direction`, `phase_group`,
-/// `phase_group_port_priority`.
+/// Encoded in declaration order: `pos`, `direction`.
 impl ccineud_util::io::Encode for SymbolPort {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
         self.pos.encode(sink)?;
-        self.direction.encode(sink)?;
-        self.phase_group.encode(sink)?;
-        self.phase_group_port_priority.encode(sink)
+        self.direction.encode(sink)
     }
 }
 
@@ -475,8 +466,6 @@ impl ccineud_util::io::Decode for SymbolPort {
         Ok(SymbolPort {
             pos: Vec2::decode(source)?,
             direction: Vec2::decode(source)?,
-            phase_group: u32::decode(source)?,
-            phase_group_port_priority: u32::decode(source)?,
         })
     }
 }
@@ -507,24 +496,49 @@ impl ccineud_util::io::Decode for SymbolVariant {
     }
 }
 
-/// Encoded in declaration order: `name`, `variants`.
-impl ccineud_util::io::Encode for OneLineSymbolDef {
+/// Encoded in declaration order: `name`, `variants`, `port_group`,
+/// `port_group_def`.
+impl ccineud_util::io::Encode for OneLineModelDef {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
         self.name.encode(sink)?;
-        self.variants.encode(sink)
+        self.variants.encode(sink)?;
+        self.port_group.encode(sink)?;
+        self.port_group_def.encode(sink)
     }
 }
 
-impl ccineud_util::io::Decode for OneLineSymbolDef {
+impl ccineud_util::io::Decode for OneLineModelDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(OneLineSymbolDef {
+        Ok(OneLineModelDef {
             name: RegistryKey::<L10nKey>::decode(source)?,
             variants: Vec::<SymbolVariant>::decode(source)?,
+            port_group: Vec::<u16>::decode(source)?,
+            port_group_def: Vec::<PortGroupDef>::decode(source)?,
+        })
+    }
+}
+
+/// Encoded as one `u16`: `merge_group`.
+impl ccineud_util::io::Encode for PortGroupDef {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.merge_group.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for PortGroupDef {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(PortGroupDef {
+            merge_group: u16::decode(source)?,
         })
     }
 }

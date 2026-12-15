@@ -91,7 +91,6 @@ fn create_line(
             waypoints: Vec::new(),
             params: Vec::new(),
             name: None,
-            group: None,
         }],
     );
     h.clock_tick();
@@ -763,7 +762,6 @@ fn a_line_is_created_complete_between_two_elements() {
             waypoints: Vec::new(),
             params: Vec::new(),
             name: None,
-            group: None,
         }],
     );
     h.clock_tick();
@@ -792,7 +790,6 @@ fn a_line_is_created_complete_between_two_elements() {
             waypoints,
             params,
             name,
-            group,
             line: echoed_line,
         } => {
             assert_eq!(*echoed_proto, proto);
@@ -803,7 +800,6 @@ fn a_line_is_created_complete_between_two_elements() {
             assert!(waypoints.is_empty(), "the request asked for no waypoints");
             assert!(params.is_empty(), "the definition has no parameters");
             assert!(name.as_str().is_empty(), "an unnamed line carries no name");
-            assert_eq!(*group, None, "the line belongs to no group");
             assert_eq!(*echoed_line, line);
         }
         other => panic!("expected a `NewLine` echo, got {other:?}"),
@@ -969,14 +965,9 @@ fn unknown_and_stale_identities_are_rejected() {
     );
 }
 
-/// EDT-11: line groups group and ungroup lines without deleting them.
-///
-/// `NewLineGroup`, `RenameLineGroup` and `SetLineGroup` are applied and echoed
-/// as `NewLineGroup`, `LineGroupName` and `LineGroupSet`; removing the group is
-/// echoed as `LineGroupRemoved` and leaves the member lines in place with their
-/// group cleared.
+/// EDT-11: merge anchors are set in one batch and echoed per changed line.
 #[test]
-fn line_groups_group_and_ungroup_lines() {
+fn line_merge_anchors_are_set_in_one_batch() {
     let mut h = Harness::new();
 
     let client = h.connect_ready();
@@ -988,91 +979,50 @@ fn line_groups_group_and_ungroup_lines() {
     let request = h.edit(
         client,
         doc,
-        vec![WorldUpdateRequest::NewLineGroup {
-            name: Some(Str::Static("corridor")),
+        vec![WorldUpdateRequest::SetLineMergeAnchors {
+            changes: vec![(line, true)],
         }],
     );
     h.clock_tick();
     let inbox = h.take(client);
     let applied = inbox.applied(request).expect("the group is created");
-    assert_eq!(applied.created.len(), 1);
-    let ObjRef::LineGroup(group) = applied.created[0].object else {
-        panic!("expected a line group, got {:?}", applied.created[0].object);
-    };
+    assert!(applied.created.is_empty());
     let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
-    assert_eq!(updates.len(), 1, "the group creation is echoed once");
-    match updates[0] {
-        WorldUpdate::NewLineGroup {
-            group: created,
-            name,
-        } => {
-            assert_eq!(*created, group);
-            assert_eq!(name.as_str(), "corridor");
-        }
-        other => panic!("expected a `NewLineGroup` echo, got {other:?}"),
-    }
-
-    let request = h.edit(
-        client,
-        doc,
-        vec![WorldUpdateRequest::RenameLineGroup {
-            group,
-            name: Str::Static("corridor 2"),
-        }],
-    );
-    h.clock_tick();
-    let inbox = h.take(client);
-    assert!(inbox.applied(request).is_some(), "the group is renamed");
-    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
-    assert_eq!(updates.len(), 1, "the rename is echoed once");
-    match updates[0] {
-        WorldUpdate::LineGroupName {
-            group: renamed,
-            name,
-        } => {
-            assert_eq!(*renamed, group);
-            assert_eq!(name.as_str(), "corridor 2");
-        }
-        other => panic!("expected a `LineGroupName` echo, got {other:?}"),
-    }
-
-    let request = h.edit(
-        client,
-        doc,
-        vec![WorldUpdateRequest::SetLineGroup {
-            line,
-            group: Some(group),
-        }],
-    );
-    h.clock_tick();
-    let inbox = h.take(client);
-    assert!(inbox.applied(request).is_some(), "the line joins the group");
-    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
-    assert_eq!(updates.len(), 1, "the assignment is echoed once");
-    match updates[0] {
-        WorldUpdate::LineGroupSet {
+    assert_eq!(updates.len(), 1, "the anchor change is echoed once");
+    assert!(matches!(
+        updates[0],
+        WorldUpdate::LineMergeAnchor {
             line: target,
-            group: assigned,
-        } => {
-            assert_eq!(*target, line);
-            assert_eq!(*assigned, Some(group));
-        }
-        other => panic!("expected a `LineGroupSet` echo, got {other:?}"),
-    }
+            anchored: true
+        } if *target == line
+    ));
 
+    // Repeating the same target produces no change and therefore no echo.
     let request = h.edit(
         client,
         doc,
-        vec![WorldUpdateRequest::RemoveLineGroup { group }],
+        vec![WorldUpdateRequest::SetLineMergeAnchors {
+            changes: vec![(line, true)],
+        }],
     );
     h.clock_tick();
     let inbox = h.take(client);
-    assert!(inbox.applied(request).is_some(), "the group is removed");
-    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
-    assert_eq!(updates.len(), 1, "the removal is echoed once");
-    assert!(
-        matches!(updates[0], WorldUpdate::LineGroupRemoved { group: removed } if *removed == group)
+    assert!(inbox.applied(request).is_some());
+    assert!(inbox.deltas(doc).next().is_none());
+
+    // A stale identity rejects the whole batch without applying any part.
+    let stale = ObjId::<Line>::new(999);
+    let request = h.edit(
+        client,
+        doc,
+        vec![WorldUpdateRequest::SetLineMergeAnchors {
+            changes: vec![(line, false), (stale, true)],
+        }],
     );
+    h.clock_tick();
+    let inbox = h.take(client);
+    assert!(inbox.partially_applied(request).is_some());
+    assert!(inbox.deltas(doc).next().is_none());
 }
 
 /// EDT-12: closing a document is broadcast and retires its identity.

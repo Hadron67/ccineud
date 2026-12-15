@@ -9,6 +9,7 @@
 //! drag overlay.
 
 pub(crate) mod geometry;
+pub(crate) mod merge;
 pub(crate) mod route;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,7 @@ use ccineud_util::math::{Rect, Vec2};
 
 use crate::resources::Resources;
 use geometry::ElementGeometry;
+use merge::{MergeChanges, MergeView, SegmentKey};
 use route::{AvoidRoute, RouteOwner};
 
 /// One routed polyline with its bounding box.
@@ -70,18 +72,18 @@ impl RouteEntry {
 struct Overlay {
     candidate: Option<(Id<Element>, SchematicPlacement)>,
     obstacle: Option<Rect>,
-    lines: BTreeMap<Id<Line>, RouteEntry>,
+    segments: BTreeMap<SegmentKey, RouteEntry>,
     nets: BTreeMap<Id<Net>, Vec<RouteEntry>>,
-    overridden_lines: BTreeSet<Id<Line>>,
+    overridden_segments: BTreeSet<SegmentKey>,
     overridden_nets: BTreeSet<Id<Net>>,
 }
 
 /// Document-level derived route cache.
 pub(crate) struct SchematicRoutes {
-    lines: BTreeMap<Id<Line>, RouteEntry>,
+    segments: BTreeMap<SegmentKey, RouteEntry>,
     nets: BTreeMap<Id<Net>, Vec<RouteEntry>>,
     geometries: BTreeMap<Id<Element>, ElementGeometry>,
-    dirty_lines: BTreeSet<Id<Line>>,
+    dirty_segments: BTreeSet<SegmentKey>,
     dirty_nets: BTreeSet<Id<Net>>,
     dirty_elements: BTreeSet<Id<Element>>,
     resource_generation: u64,
@@ -101,10 +103,10 @@ impl SchematicRoutes {
     /// Creates an empty cache; the first refresh performs a full build.
     pub(crate) fn new() -> SchematicRoutes {
         SchematicRoutes {
-            lines: BTreeMap::new(),
+            segments: BTreeMap::new(),
             nets: BTreeMap::new(),
             geometries: BTreeMap::new(),
-            dirty_lines: BTreeSet::new(),
+            dirty_segments: BTreeSet::new(),
             dirty_nets: BTreeSet::new(),
             dirty_elements: BTreeSet::new(),
             resource_generation: u64::MAX,
@@ -115,12 +117,22 @@ impl SchematicRoutes {
         }
     }
 
-    /// Current route of one line, including the drag overlay.
-    pub(crate) fn line_route(&self, line: Id<Line>) -> Option<&[Vec2<f32>]> {
-        if self.overlay.overridden_lines.contains(&line) {
-            return self.overlay.lines.get(&line).map(RouteEntry::points);
+    /// Current route of one display segment, including the drag overlay.
+    pub(crate) fn segment_route(&self, key: SegmentKey) -> Option<&[Vec2<f32>]> {
+        if self.overlay.overridden_segments.contains(&key) {
+            return self.overlay.segments.get(&key).map(RouteEntry::points);
         }
-        self.lines.get(&line).map(RouteEntry::points)
+        self.segments.get(&key).map(RouteEntry::points)
+    }
+
+    /// Current route of the display segment containing one physical line.
+    pub(crate) fn line_route(
+        &self,
+        line: Id<Line>,
+        merge_view: &MergeView,
+    ) -> Option<&[Vec2<f32>]> {
+        let key = merge_view.segment_for_line(line)?.key;
+        self.segment_route(key)
     }
 
     /// Current polylines of one net, including the drag overlay.
@@ -145,7 +157,7 @@ impl SchematicRoutes {
             }
             bounds_union(&mut self_bounds, rect);
         };
-        for entry in self.overlay.lines.values() {
+        for entry in self.overlay.segments.values() {
             union(entry.bounds);
         }
         for entries in self.overlay.nets.values() {
@@ -153,8 +165,8 @@ impl SchematicRoutes {
                 union(entry.bounds);
             }
         }
-        for (id, entry) in &self.lines {
-            if !self.overlay.overridden_lines.contains(id) {
+        for (id, entry) in &self.segments {
+            if !self.overlay.overridden_segments.contains(id) {
                 union(entry.bounds);
             }
         }
@@ -177,17 +189,38 @@ impl SchematicRoutes {
         }
     }
 
-    /// Registers that one line's constraint changed or it was added.
-    pub(crate) fn line_changed(&mut self, line: Id<Line>) {
-        self.dirty_lines.insert(line);
+    /// Registers that one display segment changed or was added.
+    pub(crate) fn segment_changed(&mut self, key: SegmentKey) {
+        self.dirty_segments.insert(key);
     }
 
-    /// Registers that one line was removed; its route disappears immediately.
-    pub(crate) fn line_removed(&mut self, line: Id<Line>) {
-        self.lines.remove(&line);
-        self.dirty_lines.remove(&line);
-        self.overlay.lines.remove(&line);
-        self.overlay.overridden_lines.remove(&line);
+    /// Registers that one display segment disappeared; its route disappears
+    /// immediately.
+    pub(crate) fn segment_removed(&mut self, key: SegmentKey) {
+        self.segments.remove(&key);
+        self.dirty_segments.remove(&key);
+        self.overlay.segments.remove(&key);
+        self.overlay.overridden_segments.remove(&key);
+    }
+
+    /// Applies the segment and element invalidations reported by a merge-view
+    /// refresh.
+    pub(crate) fn apply_merge_changes(&mut self, changes: &MergeChanges, merge_view: &MergeView) {
+        for key in &changes.segments {
+            if merge_view.segment(key).is_some() {
+                self.segment_changed(*key);
+            } else {
+                self.segment_removed(*key);
+            }
+        }
+        for line in &changes.lines {
+            if let Some(segment) = merge_view.segment_for_line(*line) {
+                self.segment_changed(segment.key);
+            }
+        }
+        for element in &changes.elements {
+            self.element_changed(*element);
+        }
     }
 
     /// Registers that one net's terminal set changed or it was added.
@@ -223,6 +256,7 @@ impl SchematicRoutes {
         &mut self,
         world: &World,
         resources: &Resources,
+        merge_view: &MergeView,
         candidate: Option<(Id<Element>, SchematicPlacement)>,
     ) {
         #[cfg(test)]
@@ -231,7 +265,7 @@ impl SchematicRoutes {
         }
         let generation = resources.generation();
         let resource_changed = generation != self.resource_generation;
-        let dirty = !self.dirty_lines.is_empty()
+        let dirty = !self.dirty_segments.is_empty()
             || !self.dirty_nets.is_empty()
             || !self.dirty_elements.is_empty();
         let candidate_changed = candidate != self.overlay.candidate;
@@ -239,26 +273,26 @@ impl SchematicRoutes {
             return;
         }
         if !self.initialized || resource_changed {
-            self.full_rebuild(world, resources);
+            self.full_rebuild(world, resources, merge_view);
             self.resource_generation = generation;
             self.initialized = true;
             self.clear_overlay();
             if let Some(candidate) = candidate {
-                self.update_overlay(world, resources, candidate);
+                self.update_overlay(world, resources, merge_view, candidate);
             }
             return;
         }
         if dirty {
-            self.apply_dirty(world, resources);
+            self.apply_dirty(world, resources, merge_view);
             self.clear_overlay();
             if let Some(candidate) = candidate {
-                self.update_overlay(world, resources, candidate);
+                self.update_overlay(world, resources, merge_view, candidate);
             }
             return;
         }
         if candidate_changed {
             match candidate {
-                Some(candidate) => self.update_overlay(world, resources, candidate),
+                Some(candidate) => self.update_overlay(world, resources, merge_view, candidate),
                 None => self.clear_overlay(),
             }
         }
@@ -280,17 +314,19 @@ impl SchematicRoutes {
     }
 
     /// Full rebuild of the base layout and obstacle records.
-    fn full_rebuild(&mut self, world: &World, resources: &Resources) {
-        self.lines.clear();
+    fn full_rebuild(&mut self, world: &World, resources: &Resources, merge_view: &MergeView) {
+        self.segments.clear();
         self.nets.clear();
         self.geometries.clear();
-        self.dirty_lines.clear();
+        self.dirty_segments.clear();
         self.dirty_nets.clear();
         self.dirty_elements.clear();
         self.clear_overlay();
         for (index, _) in world.data.elements.iter() {
             let element = Id::new(index);
-            if let Some(geometry) = geometry::element_geometry(world, resources, element, None) {
+            if let Some(geometry) =
+                geometry::element_geometry(world, resources, merge_view, element, None)
+            {
                 self.geometries.insert(element, geometry);
             }
         }
@@ -300,23 +336,19 @@ impl SchematicRoutes {
             .iter()
             .map(|(index, _)| Id::new(index))
             .collect();
-        let lines: BTreeSet<Id<Line>> = world
-            .data
-            .lines
-            .iter()
-            .map(|(index, _)| Id::new(index))
-            .collect();
-        self.recompute_base(&nets, &lines, world, resources);
+        let segments: BTreeSet<SegmentKey> =
+            merge_view.segments().map(|segment| segment.key).collect();
+        self.recompute_base(&nets, &segments, world, resources, merge_view);
     }
 
     /// Applies registered invalidations to the base layout.
-    fn apply_dirty(&mut self, world: &World, resources: &Resources) {
+    fn apply_dirty(&mut self, world: &World, resources: &Resources, merge_view: &MergeView) {
         let dirty_elements = std::mem::take(&mut self.dirty_elements);
-        let mut affected_lines = std::mem::take(&mut self.dirty_lines);
+        let mut affected_segments = std::mem::take(&mut self.dirty_segments);
         let mut affected_nets = std::mem::take(&mut self.dirty_nets);
         for element in dirty_elements {
             let old = self.geometries.get(&element).cloned();
-            let new = geometry::element_geometry(world, resources, element, None);
+            let new = geometry::element_geometry(world, resources, merge_view, element, None);
             match (&old, &new) {
                 (Some(old), Some(new)) if old == new => {}
                 (None, None) => {}
@@ -324,19 +356,19 @@ impl SchematicRoutes {
                     if let Some(old) = &old {
                         self.routes_intersecting_rect(
                             old.obstacle,
-                            &mut affected_lines,
+                            &mut affected_segments,
                             &mut affected_nets,
                         );
                     }
                     if let Some(new) = &new {
                         self.routes_intersecting_rect(
                             new.obstacle,
-                            &mut affected_lines,
+                            &mut affected_segments,
                             &mut affected_nets,
                         );
                     }
-                    let (lines, nets) = incident_objects(world, element);
-                    affected_lines.extend(lines);
+                    let (segments, nets) = incident_objects(world, element, merge_view);
+                    affected_segments.extend(segments);
                     affected_nets.extend(nets);
                 }
             }
@@ -349,24 +381,31 @@ impl SchematicRoutes {
                 }
             }
         }
-        for line in &affected_lines {
-            self.lines.remove(line);
+        for segment in &affected_segments {
+            self.segments.remove(segment);
         }
-        affected_lines.retain(|line| world.data.lines.get(line.index()).is_some());
+        affected_segments.retain(|segment| merge_view.segment(segment).is_some());
         for net in &affected_nets {
             self.nets.remove(net);
         }
         affected_nets.retain(|net| world.data.nets.get(net.index()).is_some());
-        self.recompute_base(&affected_nets, &affected_lines, world, resources);
+        self.recompute_base(
+            &affected_nets,
+            &affected_segments,
+            world,
+            resources,
+            merge_view,
+        );
     }
 
     /// Recomputes the given base entries in fixed order, nets before lines.
     fn recompute_base(
         &mut self,
         nets: &BTreeSet<Id<Net>>,
-        lines: &BTreeSet<Id<Line>>,
+        segments: &BTreeSet<SegmentKey>,
         world: &World,
         resources: &Resources,
+        merge_view: &MergeView,
     ) {
         for &net in nets {
             if world.data.nets.get(net.index()).is_none() {
@@ -375,23 +414,23 @@ impl SchematicRoutes {
             }
             let polylines = {
                 let avoidance = self.base_avoidances();
-                route::route_net(world, resources, net, &avoidance, None)
+                route::route_net(world, resources, merge_view, net, &avoidance, None)
             };
             self.record(RouteOwner::Net(net));
             let entries = polylines.into_iter().map(RouteEntry::new).collect();
             self.nets.insert(net, entries);
         }
-        for &line in lines {
-            if world.data.lines.get(line.index()).is_none() {
-                self.lines.remove(&line);
+        for &segment in segments {
+            if merge_view.segment(&segment).is_none() {
+                self.segments.remove(&segment);
                 continue;
             }
             let points = {
                 let avoidance = self.base_avoidances();
-                route::route_line(world, resources, line, &avoidance, None)
+                route::route_segment(world, resources, merge_view, segment, &avoidance, None)
             };
-            self.record(RouteOwner::Line(line));
-            self.lines.insert(line, RouteEntry::new(points));
+            self.record(RouteOwner::Segment(segment));
+            self.segments.insert(segment, RouteEntry::new(points));
         }
     }
 
@@ -400,6 +439,7 @@ impl SchematicRoutes {
         &mut self,
         world: &World,
         resources: &Resources,
+        merge_view: &MergeView,
         candidate: (Id<Element>, SchematicPlacement),
     ) {
         let element = candidate.0;
@@ -417,21 +457,34 @@ impl SchematicRoutes {
                 .get(&element)
                 .map(|geometry| geometry.obstacle),
         };
-        let new_geometry = geometry::element_geometry(world, resources, element, Some(candidate));
+        let new_geometry =
+            geometry::element_geometry(world, resources, merge_view, element, Some(candidate));
         let new_obstacle = new_geometry.map(|geometry| geometry.obstacle);
-        let (mut affected_lines, mut affected_nets) = incident_objects(world, element);
+        let (mut affected_segments, mut affected_nets) =
+            incident_objects(world, element, merge_view);
         for rect in [old_obstacle, new_obstacle].into_iter().flatten() {
-            self.effective_routes_intersecting_rect(rect, &mut affected_lines, &mut affected_nets);
+            self.effective_routes_intersecting_rect(
+                rect,
+                &mut affected_segments,
+                &mut affected_nets,
+            );
         }
-        for line in &affected_lines {
-            self.overlay.overridden_lines.insert(*line);
-            self.overlay.lines.remove(line);
+        for segment in &affected_segments {
+            self.overlay.overridden_segments.insert(*segment);
+            self.overlay.segments.remove(segment);
         }
         for net in &affected_nets {
             self.overlay.overridden_nets.insert(*net);
             self.overlay.nets.remove(net);
         }
-        self.recompute_overlay(&affected_nets, &affected_lines, world, resources, candidate);
+        self.recompute_overlay(
+            &affected_nets,
+            &affected_segments,
+            world,
+            resources,
+            merge_view,
+            candidate,
+        );
         self.overlay.candidate = Some(candidate);
         self.overlay.obstacle = new_obstacle;
     }
@@ -440,9 +493,10 @@ impl SchematicRoutes {
     fn recompute_overlay(
         &mut self,
         nets: &BTreeSet<Id<Net>>,
-        lines: &BTreeSet<Id<Line>>,
+        segments: &BTreeSet<SegmentKey>,
         world: &World,
         resources: &Resources,
+        merge_view: &MergeView,
         candidate: (Id<Element>, SchematicPlacement),
     ) {
         for &net in nets {
@@ -453,24 +507,40 @@ impl SchematicRoutes {
             }
             let polylines = {
                 let avoidance = self.overlay_avoidances();
-                route::route_net(world, resources, net, &avoidance, Some(candidate))
+                route::route_net(
+                    world,
+                    resources,
+                    merge_view,
+                    net,
+                    &avoidance,
+                    Some(candidate),
+                )
             };
             self.record(RouteOwner::Net(net));
             let entries = polylines.into_iter().map(RouteEntry::new).collect();
             self.overlay.nets.insert(net, entries);
         }
-        for &line in lines {
-            if world.data.lines.get(line.index()).is_none() {
-                self.overlay.lines.remove(&line);
-                self.overlay.overridden_lines.remove(&line);
+        for &segment in segments {
+            if merge_view.segment(&segment).is_none() {
+                self.overlay.segments.remove(&segment);
+                self.overlay.overridden_segments.remove(&segment);
                 continue;
             }
             let points = {
                 let avoidance = self.overlay_avoidances();
-                route::route_line(world, resources, line, &avoidance, Some(candidate))
+                route::route_segment(
+                    world,
+                    resources,
+                    merge_view,
+                    segment,
+                    &avoidance,
+                    Some(candidate),
+                )
             };
-            self.record(RouteOwner::Line(line));
-            self.overlay.lines.insert(line, RouteEntry::new(points));
+            self.record(RouteOwner::Segment(segment));
+            self.overlay
+                .segments
+                .insert(segment, RouteEntry::new(points));
         }
     }
 
@@ -487,10 +557,10 @@ impl SchematicRoutes {
                 }
             }
         }
-        for (id, entry) in &self.lines {
+        for (id, entry) in &self.segments {
             if entry.points.len() >= 2 {
                 avoidance.push(AvoidRoute {
-                    owner: RouteOwner::Line(*id),
+                    owner: RouteOwner::Segment(*id),
                     points: &entry.points,
                 });
             }
@@ -524,21 +594,21 @@ impl SchematicRoutes {
                 }
             }
         }
-        for (id, entry) in &self.lines {
-            if self.overlay.overridden_lines.contains(id) {
+        for (id, entry) in &self.segments {
+            if self.overlay.overridden_segments.contains(id) {
                 continue;
             }
             if entry.points.len() >= 2 {
                 avoidance.push(AvoidRoute {
-                    owner: RouteOwner::Line(*id),
+                    owner: RouteOwner::Segment(*id),
                     points: &entry.points,
                 });
             }
         }
-        for (id, entry) in &self.overlay.lines {
+        for (id, entry) in &self.overlay.segments {
             if entry.points.len() >= 2 {
                 avoidance.push(AvoidRoute {
-                    owner: RouteOwner::Line(*id),
+                    owner: RouteOwner::Segment(*id),
                     points: &entry.points,
                 });
             }
@@ -550,12 +620,12 @@ impl SchematicRoutes {
     fn routes_intersecting_rect(
         &self,
         rect: Rect,
-        lines: &mut BTreeSet<Id<Line>>,
+        segments: &mut BTreeSet<SegmentKey>,
         nets: &mut BTreeSet<Id<Net>>,
     ) {
-        for (id, entry) in &self.lines {
+        for (id, entry) in &self.segments {
             if entry.intersects_rect(rect) {
-                lines.insert(*id);
+                segments.insert(*id);
             }
         }
         for (id, entries) in &self.nets {
@@ -569,20 +639,20 @@ impl SchematicRoutes {
     fn effective_routes_intersecting_rect(
         &self,
         rect: Rect,
-        lines: &mut BTreeSet<Id<Line>>,
+        segments: &mut BTreeSet<SegmentKey>,
         nets: &mut BTreeSet<Id<Net>>,
     ) {
-        for (id, entry) in &self.lines {
-            if self.overlay.overridden_lines.contains(id) {
+        for (id, entry) in &self.segments {
+            if self.overlay.overridden_segments.contains(id) {
                 continue;
             }
             if entry.intersects_rect(rect) {
-                lines.insert(*id);
+                segments.insert(*id);
             }
         }
-        for (id, entry) in &self.overlay.lines {
+        for (id, entry) in &self.overlay.segments {
             if entry.intersects_rect(rect) {
-                lines.insert(*id);
+                segments.insert(*id);
             }
         }
         for (id, entries) in &self.nets {
@@ -618,8 +688,9 @@ fn bounds_union(bounds: &mut Rect, other: Rect) {
 fn incident_objects(
     world: &World,
     element: Id<Element>,
-) -> (BTreeSet<Id<Line>>, BTreeSet<Id<Net>>) {
-    let mut lines = BTreeSet::new();
+    merge_view: &MergeView,
+) -> (BTreeSet<SegmentKey>, BTreeSet<Id<Net>>) {
+    let mut segments = BTreeSet::new();
     let mut nets = BTreeSet::new();
     for (index, line) in world.data.lines.iter() {
         if line.from_port.element == element
@@ -629,7 +700,9 @@ fn incident_objects(
                 .iter()
                 .any(|waypoint| waypoint.element == element)
         {
-            lines.insert(Id::new(index));
+            if let Some(segment) = merge_view.segment_for_line(Id::new(index)) {
+                segments.insert(segment.key);
+            }
         }
     }
     for (index, net) in world.data.nets.iter() {
@@ -641,7 +714,7 @@ fn incident_objects(
             nets.insert(Id::new(index));
         }
     }
-    (lines, nets)
+    (segments, nets)
 }
 
 #[cfg(test)]
@@ -653,7 +726,9 @@ mod tests {
     use ccineud_common::registry::element::{ElementDef, InternalNet, PortDef};
     use ccineud_common::registry::line::{Characteristics, LineDef};
     use ccineud_common::registry::param::ParamDef;
-    use ccineud_common::registry::symbol::{OneLineSymbolDef, SymbolPort, SymbolVariant};
+    use ccineud_common::registry::symbol::{
+        OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant,
+    };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
@@ -666,6 +741,7 @@ mod tests {
     use ccineud_util::str::Str;
 
     use super::geometry;
+    use super::merge::{MergeView, SegmentKey};
     use super::route::{self, RouteOwner, MIN_LINE_EXTENT};
     use super::SchematicRoutes;
     use crate::resources::Resources;
@@ -751,8 +827,6 @@ mod tests {
         SymbolPort {
             pos: Vec2::new(x, y),
             direction: Vec2::new(dx, dy),
-            phase_group: 0,
-            phase_group_port_priority: 0,
         }
     }
 
@@ -773,9 +847,15 @@ mod tests {
 
     fn symbol_pack(ports: Vec<SymbolPort>) -> ResourcePack {
         let mut symbols = RegistryBuilder::new();
+        let port_group: Vec<u16> = (0..ports.len()).map(|index| index as u16).collect();
+        let port_group_def: Vec<PortGroupDef> = (0..ports.len())
+            .map(|index| PortGroupDef {
+                merge_group: index as u16,
+            })
+            .collect();
         symbols.add(
             "element.test",
-            OneLineSymbolDef {
+            OneLineModelDef {
                 name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
                 variants: vec![SymbolVariant {
                     predicate: None,
@@ -783,12 +863,14 @@ mod tests {
                     ports,
                     bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
                 }],
+                port_group,
+                port_group_def,
             },
         );
         ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: symbols.finish().expect("the test key is unique"),
+            one_line_model: symbols.finish().expect("the test key is unique"),
             model: Registry::default(),
         }
     }
@@ -801,9 +883,15 @@ mod tests {
         Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
-            symbol: Registry::default(),
+            one_line_model: Registry::default(),
             model: Registry::default(),
         })
+    }
+
+    fn test_merge(world: &World, resources: &Resources) -> MergeView {
+        let mut merge = MergeView::new();
+        merge.refresh(world, resources);
+        merge
     }
 
     fn placement(x: f32, y: f32) -> SchematicPlacement {
@@ -908,14 +996,17 @@ mod tests {
         let right = add_element(&mut world, placement(5.0, 0.0));
         let line = add_line(&mut world, port(left, 1), port(right, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let route = routes.line_route(line).expect("the line has a route");
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let route = routes
+            .line_route(line, &merge)
+            .expect("the line has a route");
         assert!(orthogonal(route));
         assert!(nondegenerate(route));
         assert_eq!(route.first(), Some(&Vec2::new(-4.0, 0.0)));
         assert_eq!(route.last(), Some(&Vec2::new(4.0, 0.0)));
         let blocker_bounds =
-            geometry::element_geometry(&world, &resources, blocker, None).expect("blocker");
+            geometry::element_geometry(&world, &resources, &merge, blocker, None).expect("blocker");
         for pair in route.windows(2) {
             assert!(
                 !segment_enters_open_rect(pair[0], pair[1], blocker_bounds.bounds),
@@ -951,18 +1042,33 @@ mod tests {
         );
         let line = add_line(&mut world, port(left, 1), port(right, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let route = routes.line_route(line).expect("the line has a route");
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let route = routes
+            .line_route(line, &merge)
+            .expect("the line has a route");
         assert!(orthogonal(route));
         assert!(nondegenerate(route));
         let left_anchor = geometry::element_placement(&world, left, None)
             .and_then(|placement| {
-                geometry::schematic_port_anchor_at(&world, &resources, port(left, 1), placement)
+                geometry::schematic_port_anchor_at(
+                    &world,
+                    &resources,
+                    &merge,
+                    port(left, 1),
+                    placement,
+                )
             })
             .expect("left anchor");
         let right_anchor = geometry::element_placement(&world, right, None)
             .and_then(|placement| {
-                geometry::schematic_port_anchor_at(&world, &resources, port(right, 0), placement)
+                geometry::schematic_port_anchor_at(
+                    &world,
+                    &resources,
+                    &merge,
+                    port(right, 0),
+                    placement,
+                )
             })
             .expect("right anchor");
         assert!((route.first().unwrap().x - left_anchor.x).abs() < 1e-4);
@@ -981,10 +1087,14 @@ mod tests {
         let _ = blocker;
         let line = add_line(&mut world, port(left, 1), port(right, 0), Vec::new());
         let mut first = SchematicRoutes::new();
-        first.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        first.refresh(&world, &resources, &merge, None);
         let mut second = SchematicRoutes::new();
-        second.refresh(&world, &resources, None);
-        assert_eq!(first.line_route(line), second.line_route(line));
+        second.refresh(&world, &resources, &merge, None);
+        assert_eq!(
+            first.line_route(line, &merge),
+            second.line_route(line, &merge)
+        );
         let turn_cost = std::hint::black_box(route::TURN_COST_MAGNITUDE_FOR_TESTS);
         let cross_cost = std::hint::black_box(route::CROSS_COST_MAGNITUDE_FOR_TESTS);
         assert!(turn_cost > 0.0);
@@ -1004,8 +1114,9 @@ mod tests {
         let net = world.connect(a, b).expect("first connection").net;
         world.attach_terminal(c, net).expect("third terminal");
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        assert!(routes.lines.is_empty());
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        assert!(routes.segments.is_empty());
         let entries = routes.net_routes(net);
         assert!(!entries.is_empty(), "the net tree has branches");
         for entry in entries {
@@ -1013,10 +1124,12 @@ mod tests {
             assert!(nondegenerate(entry.points()));
         }
         let anchors = [
-            geometry::schematic_port_anchor_at(&world, &resources, a, placement(-5.0, 0.0))
+            geometry::schematic_port_anchor_at(&world, &resources, &merge, a, placement(-5.0, 0.0))
                 .unwrap(),
-            geometry::schematic_port_anchor_at(&world, &resources, b, placement(5.0, 0.0)).unwrap(),
-            geometry::schematic_port_anchor_at(&world, &resources, c, placement(0.0, 5.0)).unwrap(),
+            geometry::schematic_port_anchor_at(&world, &resources, &merge, b, placement(5.0, 0.0))
+                .unwrap(),
+            geometry::schematic_port_anchor_at(&world, &resources, &merge, c, placement(0.0, 5.0))
+                .unwrap(),
         ];
         let all: Vec<Vec2<f32>> = entries
             .iter()
@@ -1044,14 +1157,16 @@ mod tests {
         let through = add_line(&mut world, port(left, 1), port(right, 0), vec![via]);
         let other = add_line(&mut world, port(left, 1), port(right, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let through_route = routes.line_route(through).expect("waypoint line");
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let through_route = routes.line_route(through, &merge).expect("waypoint line");
         assert!(orthogonal(through_route));
         assert!(point_on_route(through_route, Vec2::new(0.0, 0.0)));
-        let other_route = routes.line_route(other).expect("other line");
+        let other_route = routes.line_route(other, &merge).expect("other line");
         assert!(orthogonal(other_route));
         let waypoint_bounds =
-            geometry::element_geometry(&world, &resources, waypoint, None).expect("waypoint");
+            geometry::element_geometry(&world, &resources, &merge, waypoint, None)
+                .expect("waypoint");
         for pair in other_route.windows(2) {
             assert!(
                 !segment_enters_open_rect(pair[0], pair[1], waypoint_bounds.bounds),
@@ -1069,9 +1184,12 @@ mod tests {
         let one = add_line(&mut world, port(first, 0), port(second, 0), Vec::new());
         let two = add_line(&mut world, port(first, 0), port(second, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         for line in [one, two] {
-            let route = routes.line_route(line).expect("every line keeps an entry");
+            let route = routes
+                .line_route(line, &merge)
+                .expect("every line keeps an entry");
             assert!(orthogonal(route));
             assert!(nondegenerate(route));
             assert_eq!(route.first(), route.last());
@@ -1094,8 +1212,11 @@ mod tests {
         let second = add_element(&mut world, placement(2.1, 0.0));
         let line = add_line(&mut world, port(first, 1), port(second, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let route = routes.line_route(line).expect("every line keeps an entry");
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let route = routes
+            .line_route(line, &merge)
+            .expect("every line keeps an entry");
         assert!(orthogonal(route));
         assert!(nondegenerate(route));
         assert!(
@@ -1119,8 +1240,9 @@ mod tests {
             .expect("net connection")
             .net;
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let route = routes.line_route(line).expect("fallback route");
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let route = routes.line_route(line, &merge).expect("fallback route");
         assert!(orthogonal(route));
         assert!(nondegenerate(route));
         assert!(routes.net_routes(net).is_empty());
@@ -1134,10 +1256,15 @@ mod tests {
         let right = add_element(&mut world, placement(5.0, 0.0));
         let line = add_line(&mut world, port(left, 1), port(right, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        assert_eq!(routes.routed, vec![RouteOwner::Line(line)]);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        assert_eq!(
+            routes.routed,
+            vec![RouteOwner::Segment(SegmentKey::Line(line))]
+        );
         routes.routed.clear();
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         assert!(routes.routed.is_empty());
     }
 
@@ -1152,17 +1279,28 @@ mod tests {
         let first = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let second = add_line(&mut world, port(c, 1), port(d, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let second_before = routes.line_route(second).expect("second").to_vec();
-        let first_before = routes.line_route(first).expect("first").to_vec();
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let second_before = routes.line_route(second, &merge).expect("second").to_vec();
+        let first_before = routes.line_route(first, &merge).expect("first").to_vec();
         world
             .set_element_schematic(a, placement(-8.0, 2.0))
             .expect("move element");
         routes.element_changed(a);
-        routes.refresh(&world, &resources, None);
-        assert_eq!(routes.routed, vec![RouteOwner::Line(first)]);
-        assert_eq!(routes.line_route(second), Some(second_before.as_slice()));
-        assert_ne!(routes.line_route(first), Some(first_before.as_slice()));
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        assert_eq!(
+            routes.routed,
+            vec![RouteOwner::Segment(SegmentKey::Line(first))]
+        );
+        assert_eq!(
+            routes.line_route(second, &merge),
+            Some(second_before.as_slice())
+        );
+        assert_ne!(
+            routes.line_route(first, &merge),
+            Some(first_before.as_slice())
+        );
     }
 
     #[test]
@@ -1180,15 +1318,20 @@ mod tests {
             .expect("net connection")
             .net;
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let line_before = routes.line_route(line).expect("line").to_vec();
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let line_before = routes.line_route(line, &merge).expect("line").to_vec();
         world
             .attach_terminal(port(e, 0), net)
             .expect("attach third terminal");
         routes.net_changed(net);
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         assert_eq!(routes.routed, vec![RouteOwner::Net(net)]);
-        assert_eq!(routes.line_route(line), Some(line_before.as_slice()));
+        assert_eq!(
+            routes.line_route(line, &merge),
+            Some(line_before.as_slice())
+        );
     }
 
     #[test]
@@ -1201,24 +1344,36 @@ mod tests {
         let d = add_element(&mut world, placement(8.0, 0.0));
         let existing = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let existing_before = routes.line_route(existing).expect("existing").to_vec();
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let existing_before = routes
+            .line_route(existing, &merge)
+            .expect("existing")
+            .to_vec();
         let added = add_line(&mut world, port(c, 1), port(d, 0), Vec::new());
-        routes.line_changed(added);
-        routes.refresh(&world, &resources, None);
-        assert_eq!(routes.routed, vec![RouteOwner::Line(added)]);
+        routes.segment_changed(SegmentKey::Line(added));
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         assert_eq!(
-            routes.line_route(existing),
+            routes.routed,
+            vec![RouteOwner::Segment(SegmentKey::Line(added))]
+        );
+        assert_eq!(
+            routes.line_route(existing, &merge),
             Some(existing_before.as_slice())
         );
         world
             .attach_line_start(added, port(c, 0))
             .expect("move endpoint");
-        routes.line_changed(added);
-        routes.refresh(&world, &resources, None);
-        assert_eq!(routes.routed, vec![RouteOwner::Line(added)]);
+        routes.segment_changed(SegmentKey::Line(added));
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         assert_eq!(
-            routes.line_route(existing),
+            routes.routed,
+            vec![RouteOwner::Segment(SegmentKey::Line(added))]
+        );
+        assert_eq!(
+            routes.line_route(existing, &merge),
             Some(existing_before.as_slice())
         );
     }
@@ -1231,15 +1386,17 @@ mod tests {
         let b = add_element(&mut world, placement(5.0, 0.0));
         let line = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let before = routes.line_route(line).expect("line").to_vec();
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let before = routes.line_route(line, &merge).expect("line").to_vec();
         world
             .set_element_param_at(a, 0, Value::F64(1.0))
             .expect("set param");
         routes.element_changed(a);
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         assert!(routes.routed.is_empty());
-        assert_eq!(routes.line_route(line), Some(before.as_slice()));
+        assert_eq!(routes.line_route(line, &merge), Some(before.as_slice()));
     }
 
     #[test]
@@ -1250,15 +1407,17 @@ mod tests {
         let b = add_element(&mut world, placement(5.0, 0.0));
         let line = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         routes.routed.clear();
         world
             .set_element_name(a, Str::Static("renamed"))
             .expect("rename");
         world.data.sim.time = 12.0;
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         assert!(routes.routed.is_empty());
-        assert!(routes.line_route(line).is_some());
+        assert!(routes.line_route(line, &merge).is_some());
     }
 
     #[test]
@@ -1271,15 +1430,17 @@ mod tests {
         let d = add_element(&mut world, placement(8.0, 0.0));
         let old = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        routes.line_removed(old);
-        assert!(routes.line_route(old).is_none());
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        routes.segment_removed(SegmentKey::Line(old));
+        assert!(routes.line_route(old, &merge).is_none());
         world.remove_line(old).expect("remove old line");
         let new = add_line(&mut world, port(c, 1), port(d, 0), Vec::new());
         assert_eq!(old, new, "the arena reuses the freed slot");
-        routes.line_changed(new);
-        routes.refresh(&world, &resources, None);
-        let route = routes.line_route(new).expect("new route");
+        routes.segment_changed(SegmentKey::Line(new));
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let route = routes.line_route(new, &merge).expect("new route");
         assert!(nondegenerate(route));
         assert_eq!(route.first(), Some(&Vec2::new(3.0, 0.0)));
         assert_eq!(route.last(), Some(&Vec2::new(7.0, 0.0)));
@@ -1294,12 +1455,19 @@ mod tests {
         let b = add_element(&mut world, placement(5.0, 0.0));
         let line = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         routes.routed.clear();
         resources.replace(pack);
-        routes.refresh(&world, &resources, None);
-        assert_eq!(routes.routed, vec![RouteOwner::Line(line)]);
-        assert!(nondegenerate(routes.line_route(line).expect("line")));
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        assert_eq!(
+            routes.routed,
+            vec![RouteOwner::Segment(SegmentKey::Line(line))]
+        );
+        assert!(nondegenerate(
+            routes.line_route(line, &merge).expect("line")
+        ));
     }
 
     #[test]
@@ -1313,41 +1481,53 @@ mod tests {
         let moved = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let other = add_line(&mut world, port(c, 1), port(d, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let moved_before = routes.line_route(moved).expect("moved").to_vec();
-        let other_before = routes.line_route(other).expect("other").to_vec();
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let moved_before = routes.line_route(moved, &merge).expect("moved").to_vec();
+        let other_before = routes.line_route(other, &merge).expect("other").to_vec();
         routes.routed.clear();
         let candidate = (b, placement(5.0, 2.0));
-        routes.refresh(&world, &resources, Some(candidate));
-        assert_eq!(routes.routed, vec![RouteOwner::Line(moved)]);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, Some(candidate));
+        assert_eq!(
+            routes.routed,
+            vec![RouteOwner::Segment(SegmentKey::Line(moved))]
+        );
         assert_ne!(
-            routes.line_route(moved),
+            routes.line_route(moved, &merge),
             Some(moved_before.as_slice()),
             "the connected line follows the preview placement"
         );
         assert_eq!(
-            routes.line_route(other),
+            routes.line_route(other, &merge),
             Some(other_before.as_slice()),
             "an unrelated line is not rerouted"
         );
         assert_eq!(
             routes
                 .overlay
-                .lines
+                .segments
                 .keys()
                 .copied()
-                .collect::<Vec<Id<Line>>>(),
-            vec![moved]
+                .collect::<Vec<SegmentKey>>(),
+            vec![SegmentKey::Line(moved)]
         );
         assert_eq!(
             world.data.elements.get(b.index()).unwrap().schematic,
             placement(5.0, 0.0),
             "the preview does not edit the authoritative world"
         );
-        routes.refresh(&world, &resources, None);
-        assert!(routes.overlay.lines.is_empty());
-        assert_eq!(routes.line_route(moved), Some(moved_before.as_slice()));
-        assert_eq!(routes.line_route(other), Some(other_before.as_slice()));
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        assert!(routes.overlay.segments.is_empty());
+        assert_eq!(
+            routes.line_route(moved, &merge),
+            Some(moved_before.as_slice())
+        );
+        assert_eq!(
+            routes.line_route(other, &merge),
+            Some(other_before.as_slice())
+        );
     }
 
     #[test]
@@ -1360,14 +1540,18 @@ mod tests {
         let first = add_line(&mut world, port(a, 1), port(b, 0), Vec::new());
         let second = add_line(&mut world, port(a, 1), port(c, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         world
             .set_element_schematic(c, placement(2.0, 0.0))
             .expect("move c");
         routes.element_changed(c);
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         for line in [first, second] {
-            let route = routes.line_route(line).expect("line keeps its entry");
+            let route = routes
+                .line_route(line, &merge)
+                .expect("line keeps its entry");
             assert!(orthogonal(route));
             assert!(nondegenerate(route));
         }
@@ -1393,8 +1577,11 @@ mod tests {
         );
         let line = add_line(&mut world, port(a, 0), port(b, 0), Vec::new());
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
-        let route = routes.line_route(line).expect("every line keeps an entry");
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
+        let route = routes
+            .line_route(line, &merge)
+            .expect("every line keeps an entry");
         assert!(orthogonal(route));
         assert!(nondegenerate(route));
     }
@@ -1410,10 +1597,17 @@ mod tests {
             .expect("net connection")
             .net;
         let mut routes = SchematicRoutes::new();
-        routes.refresh(&world, &resources, None);
+        let merge = test_merge(&world, &resources);
+        routes.refresh(&world, &resources, &merge, None);
         assert!(
             routes.net_routes(net).is_empty(),
             "ports buried in another symbol's obstacle are not put into the tree"
         );
     }
 }
+
+#[cfg(test)]
+mod merge_tests;
+
+#[cfg(test)]
+mod route_merge_tests;
