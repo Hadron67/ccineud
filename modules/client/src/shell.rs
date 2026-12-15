@@ -54,7 +54,7 @@ use crate::gfx::{HostPainter, Viewport};
 use crate::host::{ClientEvent, ClientHost, CursorIcon};
 use crate::input::{InputEvent, InputState, PointerButton};
 use crate::resources::Resources;
-use crate::schematic::merge::MergeView;
+use crate::schematic::merge::{LineClosure, MergeView};
 use crate::schematic::SchematicRoutes;
 use crate::session::{Request, Session};
 use crate::view::{
@@ -979,6 +979,17 @@ fn label(text: &str) -> Label {
     }
 }
 
+/// Text shown for the selected line's merge state.
+fn merge_state_label(closure: Option<&LineClosure>) -> &'static str {
+    match closure {
+        None => "合并状态不可用",
+        Some(closure) if closure.active && closure.foldable => "已合并",
+        Some(closure) if closure.active => "已设置合并，当前不可折叠",
+        Some(closure) if closure.foldable => "未合并",
+        Some(_) => "未合并，当前不可折叠",
+    }
+}
+
 /// Display name of an element: its own name, then the resource metadata, then
 /// the stable key.
 fn element_label(resources: &Resources, world: &World, element: Id<Element>) -> String {
@@ -1640,22 +1651,36 @@ impl GameScreen {
         }
         self.toolbar.view.enabled = !read_only;
         self.middle.left.child.select.enabled = !read_only;
-        self.middle.right.child.name.text = selected_label;
+        let selected_line = self.data.selected_line();
+        let closure = selected_line.and_then(|line| self.data.merge.line_closure(line));
+        let merge_state = selected_line.map(|_| merge_state_label(closure));
+        if selection.is_none() {
+            self.middle.right = None;
+        } else {
+            let panel = self.middle.object_panel();
+            panel.name.text = selected_label;
+            panel.merge.visible = selected_line.is_some();
+            panel.merge.enabled = !read_only
+                && !editing
+                && closure.is_some_and(|closure| !closure.active && closure.foldable);
+            panel.unmerge.visible = selected_line.is_some();
+            panel.unmerge.enabled =
+                !read_only && !editing && closure.is_some_and(|closure| closure.active);
+            if let Some(text) = merge_state {
+                if let Some(state) = &mut panel.state {
+                    if state.text != text {
+                        state.text = text.to_owned();
+                    }
+                } else {
+                    panel.state = Some(label(text));
+                }
+            } else {
+                panel.state = None;
+            }
+        }
         self.status.path.text = path;
         self.status.sim_time.text = format!("仿真时间 {:.2} s", self.data.world.data.sim.time);
         self.status.hint.text = hint;
-        let closure = self
-            .data
-            .selected_line()
-            .and_then(|line| self.data.merge.line_closure(line));
-        let has_line = self.data.selected_line().is_some();
-        self.status.merge.visible = has_line;
-        self.status.unmerge.visible = has_line;
-        self.status.merge.enabled = !read_only
-            && !editing
-            && closure.is_some_and(|closure| !closure.active && closure.foldable);
-        self.status.unmerge.enabled =
-            !read_only && !editing && closure.is_some_and(|closure| closure.active);
         self.bottom.rows.children = diagnostics;
     }
 }
@@ -1682,7 +1707,9 @@ impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
 ///
 /// The view fills the whole area; the panels are positioned at the top-left
 /// and top-right corners by the stack's two alignments. Later fields render on
-/// top and are hit-tested first.
+/// top and are hit-tested first. The right panel exists only while an object is
+/// selected, so without a selection it neither covers the view nor receives
+/// its input.
 #[derive(Widget)]
 #[ui(event_ctx = GameEventContext<'_, '_>, layout = stack)]
 struct GameMiddle {
@@ -1693,12 +1720,12 @@ struct GameMiddle {
     #[ui(widget, align_x = start, align_y = start)]
     left: Panel<BuildPanel>,
     #[ui(widget, align_x = end, align_y = start)]
-    right: Panel<Inspector>,
+    right: Option<Panel<ObjectPanel>>,
 }
 
 impl GameMiddle {
-    /// Builds the two side panels around an empty pane, one button per
-    /// definition and one button per wire type.
+    /// Builds the left panel around an empty pane, one button per definition
+    /// and one button per wire type. The right panel appears on selection.
     fn new(
         palette: &[RegistryId<ElementDef>],
         wires: &[RegistryId<LineDef>],
@@ -1711,12 +1738,24 @@ impl GameMiddle {
                 background: Some(background),
                 child: BuildPanel::new(palette, wires),
             },
-            right: Panel {
-                rect: Rect::EMPTY,
-                background: Some(background),
-                child: Inspector::default(),
-            },
+            right: None,
         }
+    }
+
+    /// Creates the right panel on first use and returns its content.
+    fn object_panel(&mut self) -> &mut ObjectPanel {
+        if self.right.is_none() {
+            self.right = Some(Panel {
+                rect: Rect::EMPTY,
+                background: self.left.background,
+                child: ObjectPanel::default(),
+            });
+        }
+        &mut self
+            .right
+            .as_mut()
+            .expect("the object panel was just created")
+            .child
     }
 
     /// Forwards one input event to the view.
@@ -1890,66 +1929,30 @@ impl BuildPanel {
     }
 }
 
-/// Selected object inspector.
+/// State and available controls of the selected object.
+///
+/// The panel is only in the tree while an object is selected. Its name is
+/// always present; state and controls appear only when the selected object has
+/// them, so an element without such data shows just its name.
 #[derive(Widget)]
 #[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
-struct Inspector {
+struct ObjectPanel {
     #[ui(widget)]
     name: Label,
-}
-
-impl Default for Inspector {
-    /// An inspector without a selection.
-    fn default() -> Inspector {
-        Inspector { name: label("") }
-    }
-}
-
-/// Diagnostics and messages.
-#[derive(Widget)]
-#[ui(event_ctx = ShellCtx<'_>, layout = column)]
-struct LogPanel {
     #[ui(widget)]
-    rows: Columns<Label>,
-}
-
-impl Default for LogPanel {
-    /// A log without rows.
-    fn default() -> LogPanel {
-        LogPanel {
-            rows: Columns {
-                children: Vec::new(),
-                gap: 2.0,
-                align: Align::Stretch,
-                flex: 0.0,
-            },
-        }
-    }
-}
-
-/// Bottom status line.
-#[derive(Widget)]
-#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center, gap = 16.0)]
-struct StatusBar {
-    #[ui(widget)]
-    path: Label,
-    #[ui(widget)]
-    sim_time: Label,
-    #[ui(widget)]
-    hint: Label,
+    state: Option<Label>,
     #[ui(widget, on_click = Self::on_merge_lines)]
     merge: Button,
     #[ui(widget, on_click = Self::on_unmerge_lines)]
     unmerge: Button,
 }
 
-impl Default for StatusBar {
-    /// A status line without a path or hint.
-    fn default() -> StatusBar {
-        StatusBar {
-            path: label(""),
-            sim_time: label(""),
-            hint: label(""),
+impl Default for ObjectPanel {
+    /// An object panel whose fields are filled by `GameScreen::sync`.
+    fn default() -> ObjectPanel {
+        ObjectPanel {
+            name: label(""),
+            state: None,
             merge: {
                 let mut button = button("合并线路");
                 button.visible = false;
@@ -1964,7 +1967,7 @@ impl Default for StatusBar {
     }
 }
 
-impl StatusBar {
+impl ObjectPanel {
     /// Sends the anchor change that merges the selected line's closure.
     fn on_merge_lines(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
         if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
@@ -2030,6 +2033,51 @@ impl StatusBar {
                 request: vec![WorldUpdateRequest::SetLineMergeAnchors { changes }],
             }),
         ));
+    }
+}
+
+/// Diagnostics and messages.
+#[derive(Widget)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column)]
+struct LogPanel {
+    #[ui(widget)]
+    rows: Columns<Label>,
+}
+
+impl Default for LogPanel {
+    /// A log without rows.
+    fn default() -> LogPanel {
+        LogPanel {
+            rows: Columns {
+                children: Vec::new(),
+                gap: 2.0,
+                align: Align::Stretch,
+                flex: 0.0,
+            },
+        }
+    }
+}
+
+/// Bottom status line.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center, gap = 16.0)]
+struct StatusBar {
+    #[ui(widget)]
+    path: Label,
+    #[ui(widget)]
+    sim_time: Label,
+    #[ui(widget)]
+    hint: Label,
+}
+
+impl Default for StatusBar {
+    /// A status line without a path or hint.
+    fn default() -> StatusBar {
+        StatusBar {
+            path: label(""),
+            sim_time: label(""),
+            hint: label(""),
+        }
     }
 }
 
@@ -2238,8 +2286,8 @@ impl MessageDialog {
 #[cfg(test)]
 mod tests {
     use super::{
-        GameEventContext, GamePage, GameScreen, GameScreenData, NewDocumentForm, PendingKind,
-        SavesList, Shell, ShellCtx, ShellState, StatusBar, WELCOME_TITLE,
+        merge_state_label, GameEventContext, GamePage, GameScreen, GameScreenData, NewDocumentForm,
+        ObjectPanel, PendingKind, SavesList, Shell, ShellCtx, ShellState, WELCOME_TITLE,
     };
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
@@ -2276,6 +2324,7 @@ mod tests {
     use crate::host::{ClientEvent, ClientHost, CursorIcon};
     use crate::input::{InputEvent, InputState};
     use crate::resources::Resources;
+    use crate::schematic::merge::LineClosure;
     use crate::session::{Request, Session};
     use crate::view::{
         Draft, Selection, Tool, ViewAction, ViewDocument, ViewKind, ViewRenderer, ViewState,
@@ -2571,18 +2620,23 @@ mod tests {
         );
     }
 
-    /// Lays out a game page with a non-empty inspector and returns the view,
+    /// Lays out a game page with a non-empty object panel and returns the view,
     /// left panel and right panel rectangles.
     fn overlay_rects(shell: &mut Shell, doc: DocId, width: f32, height: f32) -> (Rect, Rect, Rect) {
         if let Some(screen) = shell.game_mut(doc) {
-            screen.middle.right.child.name.text = "选中".to_owned();
+            screen.middle.object_panel().name.text = "选中".to_owned();
         }
         layout(shell, width, height);
         let screen = shell.game(doc).expect("the game page exists");
         (
             screen.middle.view.rect,
             screen.middle.left.rect,
-            screen.middle.right.rect,
+            screen
+                .middle
+                .right
+                .as_ref()
+                .expect("the object panel exists")
+                .rect,
         )
     }
 
@@ -2750,7 +2804,56 @@ mod tests {
 
         let screen = shell.game(doc).expect("the page exists");
         assert_eq!(screen.middle.left.background, Some(Theme::default().panel));
-        assert_eq!(screen.middle.right.background, Some(Theme::default().panel));
+        assert_eq!(
+            screen.middle.right.as_ref().map(|panel| panel.background),
+            Some(Some(Theme::default().panel))
+        );
+    }
+
+    #[test]
+    fn pointer_input_passes_through_where_the_panel_would_be() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        layout(&mut shell, 1000.0, 700.0);
+        let view = shell.game(doc).expect("the page exists").middle.view.rect;
+        assert!(shell
+            .game(doc)
+            .expect("the page exists")
+            .middle
+            .right
+            .is_none());
+        let pos = Vec2::new(view.max.x - 30.0, view.center().y);
+        let zoom = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .view
+            .map_camera
+            .zoom;
+
+        route_input(
+            &mut shell,
+            &InputEvent::Wheel {
+                pos,
+                delta: Vec2::new(0.0, 40.0),
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert_ne!(
+            shell
+                .game(doc)
+                .expect("the page exists")
+                .data
+                .view
+                .map_camera
+                .zoom,
+            zoom,
+            "the view receives input where no object panel is shown"
+        );
     }
 
     #[test]
@@ -3086,7 +3189,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_pages_updates_titles_buttons_and_the_inspector() {
+    fn sync_pages_updates_titles_buttons_and_the_object_panel() {
         let mut shell = Shell::new();
         shell.state.read_only = false;
         shell
@@ -3121,6 +3224,95 @@ mod tests {
         assert!(!screen.toolbar.run.enabled);
         assert!(!screen.middle.left.child.palette.children[0].enabled);
         assert!(!screen.middle.left.child.wires.children[0].enabled);
+        assert!(
+            screen.middle.right.is_none(),
+            "an empty selection has no object panel"
+        );
+    }
+
+    #[test]
+    fn the_object_panel_follows_the_selection() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let resources = Resources::new(empty_pack());
+        let proto = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .world
+            .behavior_pack()
+            .element_def
+            .find("element.bus")
+            .expect("the pack defines a bus");
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::NewElement {
+                    proto,
+                    transform: Transform::at(Vec3::ZERO),
+                    schematic: SchematicPlacement {
+                        pos: Vec2::ZERO,
+                        yaw: 0.0,
+                    },
+                    element: ObjId::new(10),
+                }),
+            })
+            .expect("the element applies");
+        let element = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .ids
+            .resolve_element(ObjId::new(10))
+            .expect("the element has a local handle");
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.selection = vec![Selection::Element(element)];
+        }
+        shell.sync_pages(&resources);
+        let screen = shell.game(doc).expect("the page exists");
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("a selection shows the panel")
+            .child;
+        assert!(!panel.name.text.is_empty());
+        assert!(panel.state.is_none());
+        assert!(!panel.merge.visible);
+        assert!(!panel.unmerge.visible);
+
+        shell
+            .game_mut(doc)
+            .expect("the page exists")
+            .data
+            .view
+            .selection
+            .clear();
+        shell.sync_pages(&resources);
+        let screen = shell.game(doc).expect("the page exists");
+        assert!(screen.middle.right.is_none());
+    }
+
+    #[test]
+    fn merge_panel_text_distinguishes_active_and_nonfoldable_closures() {
+        assert_eq!(merge_state_label(None), "合并状态不可用");
+        for (active, foldable, text) in [
+            (false, true, "未合并"),
+            (true, true, "已合并"),
+            (true, false, "已设置合并，当前不可折叠"),
+            (false, false, "未合并，当前不可折叠"),
+        ] {
+            let closure = LineClosure {
+                active,
+                foldable,
+                lines: Vec::new(),
+            };
+            assert_eq!(merge_state_label(Some(&closure)), text);
+        }
     }
 
     #[test]
@@ -3639,26 +3831,51 @@ mod tests {
             scale: 1.0,
         };
         shell.frame(&mut host, viewport, &[], &resources, &mut session);
-        let (screen, state) = game_and_state_mut(&mut shell, doc);
-        assert!(screen.status.merge.visible, "a selected line shows merge");
+        let (screen, _) = game_and_state_mut(&mut shell, doc);
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        assert!(panel.merge.visible, "a selected line shows merge");
+        assert!(panel.unmerge.visible, "a selected line shows unmerge");
         assert!(
-            screen.status.unmerge.visible,
-            "a selected line shows unmerge"
-        );
-        assert!(
-            screen.status.merge.enabled,
+            panel.merge.enabled,
             "the inactive foldable closure can merge"
         );
-        assert!(
-            !screen.status.unmerge.enabled,
-            "there is no anchor to clear yet"
+        assert!(!panel.unmerge.enabled, "there is no anchor to clear yet");
+        assert_eq!(
+            panel.state.as_ref().map(|state| state.text.as_str()),
+            Some("未合并")
         );
-        {
-            let GameScreen { data, status, .. } = screen;
-            with_game_ctx(state, data, |ctx| {
-                StatusBar::on_merge_lines(status, ctx, &click_event());
-            });
-        }
+        let merge_button = screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child
+            .merge
+            .rect
+            .center();
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: merge_button,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: merge_button,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
         assert!(shell_state_has_line_anchor_request(
             &shell,
             doc,
@@ -3678,18 +3895,23 @@ mod tests {
             .expect("the anchor applies");
         shell.frame(&mut host, viewport, &[], &resources, &mut session);
         let (screen, state) = game_and_state_mut(&mut shell, doc);
-        assert!(
-            !screen.status.merge.enabled,
-            "an active closure cannot merge again"
-        );
-        assert!(
-            screen.status.unmerge.enabled,
-            "an active closure can be unmerged"
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        assert!(!panel.merge.enabled, "an active closure cannot merge again");
+        assert!(panel.unmerge.enabled, "an active closure can be unmerged");
+        assert_eq!(
+            panel.state.as_ref().map(|state| state.text.as_str()),
+            Some("已合并")
         );
         {
-            let GameScreen { data, status, .. } = screen;
+            let GameScreen { data, middle, .. } = screen;
+            let panel = &mut middle.right.as_mut().expect("the panel exists").child;
             with_game_ctx(state, data, |ctx| {
-                StatusBar::on_unmerge_lines(status, ctx, &click_event());
+                ObjectPanel::on_unmerge_lines(panel, ctx, &click_event());
             });
         }
         assert!(shell_state_has_line_anchor_request(
@@ -3701,11 +3923,23 @@ mod tests {
 
         let (screen, _) = game_and_state_mut(&mut shell, doc);
         screen.sync(&resources, true, false, false);
-        assert!(!screen.status.merge.enabled);
-        assert!(!screen.status.unmerge.enabled);
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        assert!(!panel.merge.enabled);
+        assert!(!panel.unmerge.enabled);
         screen.sync(&resources, false, false, true);
-        assert!(!screen.status.merge.enabled);
-        assert!(!screen.status.unmerge.enabled);
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        assert!(!panel.merge.enabled);
+        assert!(!panel.unmerge.enabled);
     }
 
     fn shell_state_has_line_anchor_request(
