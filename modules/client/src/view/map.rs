@@ -33,12 +33,6 @@ use crate::view::{
 /// Height above the ground plane lines are drawn at, in metres, so they win the
 /// depth test against the terrain quads.
 const LINE_LIFT: f32 = 0.05;
-/// Half edge length of the ground square marking one line endpoint, in metres.
-const NODE_HALF: f32 = 0.2;
-/// Half edge length of the ground square marking one port, in metres.
-const PORT_HALF: f32 = 0.18;
-/// Width of the hollow port marker, in metres.
-const PORT_OUTLINE: f32 = 0.08;
 /// Half edge length of the placeholder box of an element without a model, in
 /// metres; the cube therefore stands on the ground under the element origin.
 const PLACEHOLDER_HALF: f32 = 0.3;
@@ -56,6 +50,13 @@ const OVERLAY_WIDTH: f32 = 2.0;
 /// Half edge length of the screen square around a hovered port, in logical
 /// pixels (an eight-pixel square).
 const PORT_OVERLAY_HALF: f32 = 4.0;
+/// Half edge length of the screen square marking a port, in logical pixels.
+const PORT_MARKER_HALF: f32 = 3.0;
+/// Width of the hollow port marker outline, in logical pixels.
+const PORT_MARKER_WIDTH: f32 = 1.5;
+/// Port markers are hidden below this camera zoom, in logical pixels per metre,
+/// so they only appear when the terminal itself is large enough to read.
+const PORT_MARKER_ZOOM: f32 = 8.0;
 /// Height of the map labels, in logical pixels.
 const LABEL_SIZE: f32 = 12.0;
 /// Element labels are hidden below this camera zoom, in logical pixels per
@@ -66,8 +67,6 @@ const LINE_LABEL_ZOOM: f32 = 0.15;
 
 /// Colour of a line route.
 const LINE_COLOR: Rgba = Rgba::rgb(226, 230, 238);
-/// Colour of a line endpoint marker.
-const NODE_COLOR: Rgba = Rgba::rgb(255, 236, 160);
 /// Colour of a wired port marker.
 const PORT_CONNECTED_COLOR: Rgba = Rgba::rgb(170, 235, 150);
 /// Colour of a free port marker.
@@ -100,11 +99,12 @@ pub(crate) fn basis() -> Mat4 {
 
 /// Draws the whole map view in `viewport`.
 ///
-/// The pass order is fixed: terrain, line routes and endpoints, element models,
-/// ports, the wire draft, the element placement preview, then the screen-space
+/// The pass order is fixed: terrain, line routes, element models, the wire
+/// draft, the element placement preview, then the screen-space port markers,
 /// selection overlay and labels. Depth testing is enabled for the world-space
 /// passes and disabled for the preview and labels, so the preview is never
-/// hidden by its own transparent faces and labels stay readable above it.
+/// hidden by its own transparent faces and labels stay readable above it. Port
+/// markers are drawn only at close zoom, on the projected terminal anchors.
 pub(crate) fn render(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -125,10 +125,17 @@ pub(crate) fn render(
     let endpoints = connected_ports(world);
     draw_lines(host, world, resources);
     draw_elements(host, world, resources);
-    draw_ports(host, world, resources, &endpoints);
     draw_draft(host, view, world, resources);
     draw_placement_preview(host, view, viewport, world, &projection, resources);
-    draw_overlay(host, viewport, view, &projection, document, resources);
+    draw_overlay(
+        host,
+        viewport,
+        view,
+        &projection,
+        document,
+        &endpoints,
+        resources,
+    );
     draw_labels(host, viewport, view, &projection, document, resources);
 }
 
@@ -170,18 +177,6 @@ fn push_quad(
 fn push_world_line(vertices: &mut Vec<Vertex>, from: Vec3<f32>, to: Vec3<f32>, color: Rgba) {
     vertices.push(vertex(from.x, from.y, from.z, color));
     vertices.push(vertex(to.x, to.y, to.z, color));
-}
-
-/// Appends one horizontal square centred at `center`.
-fn push_ground_square(vertices: &mut Vec<Vertex>, center: Vec3<f32>, half: f32, color: Rgba) {
-    push_quad(
-        vertices,
-        Vec3::new(center.x - half, center.y - half, center.z),
-        Vec3::new(center.x - half, center.y + half, center.z),
-        Vec3::new(center.x + half, center.y + half, center.z),
-        Vec3::new(center.x + half, center.y - half, center.z),
-        color,
-    );
 }
 
 /// Multiplies the RGB channels of a flat colour by `factor`, keeping alpha.
@@ -265,13 +260,13 @@ fn connected_ports(world: &World) -> Vec<ElementPortRef> {
     endpoints
 }
 
-/// Draws every line route and its endpoint markers.
+/// Draws every line route.
 ///
 /// The route is the resource-pack anchor polyline of the line, lifted by
-/// [`LINE_LIFT`] so it does not z-fight with the terrain. Both endpoints get a
-/// ground-plane square at the anchor height. When a resource-pack anchor is
-/// missing, the route degrades to the ground positions of the endpoint and
-/// waypoint elements instead of dropping the whole line.
+/// [`LINE_LIFT`] so it does not z-fight with the terrain. Its ends are the
+/// terminal anchors themselves, so no extra endpoint marker is drawn. When a
+/// resource-pack anchor is missing, the route degrades to the ground positions
+/// of the endpoint and waypoint elements instead of dropping the whole line.
 fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
     for (index, _) in world.data.lines.iter() {
         let line = Id::new(index);
@@ -292,23 +287,6 @@ fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
         if !segments.is_empty() {
             host.draw(Primitive::Lines, &segments);
         }
-
-        let mut nodes = Vec::with_capacity(12);
-        if let (Some(first), Some(last)) = (route.first(), route.last()) {
-            push_ground_square(
-                &mut nodes,
-                Vec3::new(first.x, first.y, first.z + LINE_LIFT),
-                NODE_HALF,
-                NODE_COLOR,
-            );
-            push_ground_square(
-                &mut nodes,
-                Vec3::new(last.x, last.y, last.z + LINE_LIFT),
-                NODE_HALF,
-                NODE_COLOR,
-            );
-        }
-        draw_triangles(host, &nodes);
     }
 }
 
@@ -602,13 +580,15 @@ fn port_fallback(transform: Transform) -> Vec3<f32> {
     )
 }
 
-/// Draws a ground marker for every external port of every element.
+/// Draws a screen-space marker on the projected anchor of every external port.
 ///
-/// The marker is filled when a line endpoint references the port and hollow
-/// otherwise. Markers are drawn in the ground plane so they stay visible even
-/// when the port anchor sits above the terrain.
-fn draw_ports(
+/// The marker is filled when a line endpoint or a net references the port and
+/// hollow otherwise. It marks the actual terminal position rather than a ground
+/// projection, and the caller limits it to close zoom.
+fn draw_port_markers(
     host: &mut dyn RenderApi,
+    viewport: Rect,
+    projection: &Mat4,
     world: &World,
     resources: &Resources,
     endpoints: &[ElementPortRef],
@@ -630,14 +610,15 @@ fn draw_ports(
             let Some(anchor) = port_position(world, resources, port) else {
                 continue;
             };
-            let rect = Rect::from_corners(
-                Vec2::new(anchor.x - PORT_HALF, anchor.y - PORT_HALF),
-                Vec2::new(anchor.x + PORT_HALF, anchor.y + PORT_HALF),
-            );
+            let Some(screen) = project(projection, viewport, anchor) else {
+                continue;
+            };
+            let half = Vec2::new(PORT_MARKER_HALF, PORT_MARKER_HALF);
+            let rect = Rect::from_corners(screen - half, screen + half);
             if endpoints.contains(&port) {
                 push_rect(&mut markers, rect, PORT_CONNECTED_COLOR);
             } else {
-                push_rect_outline(&mut markers, rect, PORT_OUTLINE, PORT_OPEN_COLOR);
+                push_rect_outline(&mut markers, rect, PORT_MARKER_WIDTH, PORT_OPEN_COLOR);
             }
         }
     }
@@ -712,21 +693,34 @@ fn aabb_corners(bounds: Aabb) -> [Vec3<f32>; 8] {
     corners
 }
 
-/// Draws the selection and hover overlay in screen space.
+/// Draws the port markers and the selection and hover overlay in screen space.
 ///
 /// An element is outlined by the projection of its transformed model bounds, a
 /// line by its projected route and a hovered port by a small square around its
 /// projected anchor. A selected object is drawn in the selection colour and an
-/// unselected hovered object in the hover colour.
+/// unselected hovered object in the hover colour. Port markers are drawn first,
+/// only at or above [`PORT_MARKER_ZOOM`], so the hover square stays visible on
+/// top of them.
 fn draw_overlay(
     host: &mut dyn RenderApi,
     viewport: Rect,
     view: &ViewState,
     projection: &Mat4,
     document: ViewDocument<'_>,
+    endpoints: &[ElementPortRef],
     resources: &Resources,
 ) {
     host.set_transform(&screen_transform(viewport));
+    if view.camera(ViewKind::Map).zoom >= PORT_MARKER_ZOOM {
+        draw_port_markers(
+            host,
+            viewport,
+            projection,
+            document.world,
+            resources,
+            endpoints,
+        );
+    }
     for entry in &view.selection {
         match *entry {
             Selection::Element(element) => draw_element_outline(
@@ -973,20 +967,27 @@ fn draw_labels(
 
 #[cfg(test)]
 mod tests {
-    use super::render;
+    use std::collections::HashSet;
+
+    use super::{
+        draw_port_markers, port_position, render, PORT_CONNECTED_COLOR, PORT_MARKER_ZOOM,
+        PORT_OPEN_COLOR,
+    };
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::resources::Resources;
-    use crate::view::{Tool, ViewDocument, ViewState};
-    use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
+    use crate::view::{project, view_projection, Tool, ViewDocument, ViewKind, ViewState};
+    use ccineud_common::math::{Aabb, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
-    use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+    use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryKey, SCHEMA_VERSION,
+        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryKey, ResourcePack,
+        SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::TerrainRegion;
-    use ccineud_common::world::World;
+    use ccineud_common::world::{ElementPortRef, World};
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;
 
@@ -1090,6 +1091,83 @@ mod tests {
             symbol: Registry::default(),
             model: Registry::default(),
         })
+    }
+
+    /// A world with one element whose single port has a model anchor well above
+    /// the ground, so a ground-projected marker is visibly misplaced.
+    fn terminal_fixture() -> (World, Resources, ElementPortRef) {
+        let mut elements = RegistryBuilder::new();
+        elements.add(
+            "test.unit",
+            ElementDef {
+                bounding_box: ccineud_common::registry::element::BoundingBox {
+                    lower: Vec3::new(-0.5, -0.5, 0.0),
+                    upper: Vec3::new(0.5, 0.5, 2.0),
+                },
+                tags: TagSet::new(),
+                ports: vec![PortDef {
+                    nets: HashSet::from([InternalNet::new(0)]),
+                }],
+                waypoint_count: 0,
+                primitives: Vec::new(),
+                params: Vec::new(),
+                outputs: Vec::new(),
+            },
+        );
+        let definitions = elements.finish().expect("unique element keys");
+        let proto = definitions
+            .find("test.unit")
+            .expect("the definition exists");
+        let mut world = World::new(pack(TileRegistry::default(), definitions));
+        let element = world
+            .add_element(
+                proto,
+                Transform::at(Vec3::ZERO),
+                SchematicPlacement::IDENTITY,
+            )
+            .expect("the definition is valid");
+
+        let mut models = RegistryBuilder::new();
+        models.add(
+            "test.unit",
+            Model3DDef {
+                name: RegistryKey::<L10nKey>::from_lit("l10n.test.unit.model"),
+                primitives: Vec::new(),
+                port_defs: vec![ModelPort {
+                    position: Vec3::new(0.3, 0.1, 1.5),
+                    normal: Vec3::new(1.0, 0.0, 0.0),
+                    direction: Vec3::new(1.0, 0.0, 0.0),
+                }],
+                external_ports: vec![ModelPortId::new(0)],
+                waypoint_ports: Vec::new(),
+                bounds: Aabb {
+                    min: Vec3::new(-1.0, -1.0, 0.0),
+                    max: Vec3::new(1.0, 1.0, 2.0),
+                },
+            },
+        );
+        let resources = Resources::new(ResourcePack {
+            l10n: Registry::default(),
+            element_meta: Registry::default(),
+            symbol: Registry::default(),
+            model: models.finish().expect("the test model key is unique"),
+        });
+        let port = ElementPortRef {
+            element,
+            port: ElementPort::new(0),
+        };
+        (world, resources, port)
+    }
+
+    /// Centre of the bounding box of a set of vertices.
+    fn vertex_center<'a>(vertices: impl Iterator<Item = &'a Vertex>) -> Vec2<f32> {
+        let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for vertex in vertices {
+            min = Vec2::new(min.x.min(vertex.pos.x), min.y.min(vertex.pos.y));
+            max = Vec2::new(max.x.max(vertex.pos.x), max.y.max(vertex.pos.y));
+        }
+        Vec2::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5)
     }
 
     /// A document borrowing `world` and `ids` without a frame.
@@ -1242,6 +1320,102 @@ mod tests {
             api.depth,
             vec![true, false, true, false],
             "only the preview pass turns depth testing off and it is restored"
+        );
+    }
+
+    #[test]
+    fn a_port_marker_is_centred_on_the_projected_terminal_anchor() {
+        let (world, resources, port) = terminal_fixture();
+        let ids = DocumentIds::new();
+        let viewport = pane(800.0, 600.0);
+        let view = ViewState::new();
+        let projection = view_projection(&view, viewport, document(&world, &ids), &resources);
+        let anchor = port_position(&world, &resources, port).expect("the port resolves");
+        let expected = project(&projection, viewport, anchor).expect("the anchor projects");
+
+        let mut open = RecordingApi::default();
+        draw_port_markers(&mut open, viewport, &projection, &world, &resources, &[]);
+        let open_vertices: Vec<&Vertex> = open
+            .vertices
+            .iter()
+            .flatten()
+            .filter(|vertex| vertex.color == PORT_OPEN_COLOR)
+            .collect();
+        assert!(
+            !open_vertices.is_empty(),
+            "a free port submits its hollow marker"
+        );
+        let center = vertex_center(open_vertices.into_iter());
+        assert!(
+            (center.x - expected.x).abs() < 1e-3 && (center.y - expected.y).abs() < 1e-3,
+            "marker centre {center:?} differs from the anchor projection {expected:?}"
+        );
+
+        let mut connected = RecordingApi::default();
+        draw_port_markers(
+            &mut connected,
+            viewport,
+            &projection,
+            &world,
+            &resources,
+            &[port],
+        );
+        assert!(
+            connected
+                .vertices
+                .iter()
+                .flatten()
+                .any(|vertex| vertex.color == PORT_CONNECTED_COLOR),
+            "a wired port submits its filled marker"
+        );
+        assert!(
+            connected
+                .vertices
+                .iter()
+                .flatten()
+                .all(|vertex| vertex.color != PORT_OPEN_COLOR),
+            "a wired port has no hollow marker"
+        );
+    }
+
+    #[test]
+    fn port_markers_wait_for_close_zoom() {
+        let (world, resources, _) = terminal_fixture();
+        let ids = DocumentIds::new();
+        let viewport = pane(800.0, 600.0);
+        let mut view = ViewState::new();
+
+        let mut far = RecordingApi::default();
+        render(
+            &mut far,
+            viewport,
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+        assert!(
+            far.vertices
+                .iter()
+                .flatten()
+                .all(|vertex| vertex.color != PORT_OPEN_COLOR),
+            "no terminal marker appears below the marker zoom"
+        );
+
+        view.camera_mut(ViewKind::Map).zoom = PORT_MARKER_ZOOM;
+        let mut near = RecordingApi::default();
+        render(
+            &mut near,
+            viewport,
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+        assert!(
+            near.vertices
+                .iter()
+                .flatten()
+                .any(|vertex| vertex.color == PORT_OPEN_COLOR),
+            "the terminal marker appears at the marker zoom"
         );
     }
 }

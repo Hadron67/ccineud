@@ -16,8 +16,9 @@
 //! y up), are about two metres wide and put the two port anchors at `(-1, 0)`
 //! and `(1, 0)`. Models live in model-local metres (x along the conductor, y
 //! depth, z up) with the origin on the ground under the body; their visible
-//! terminal stubs end exactly at the two external-port positions. Symbol and
-//! model bounds are computed from the geometry, so a hit box or camera fit never
+//! terminals are solid assemblies mounted on the body, and each external-port
+//! anchor is a point on the exposed face of its terminal. Symbol and model
+//! bounds are computed from the geometry, so a hit box or camera fit never
 //! falls behind the art.
 
 use ccineud_common::math::{Aabb, Vec3};
@@ -129,6 +130,9 @@ const STEEL: Rgba = Rgba::rgb(108, 120, 132);
 
 /// Copper colour of the visible model terminals.
 const COPPER: Rgba = Rgba::rgb(176, 104, 48);
+
+/// Glazed insulator colour of the terminal bushings.
+const INSULATOR: Rgba = Rgba::rgb(126, 92, 74);
 
 /// Builds the localization table.
 ///
@@ -462,32 +466,53 @@ fn build_models() -> Registry<Model3DDef> {
     seal(builder)
 }
 
-/// One horizontal terminal stub at `height`, running from `from` to `to` on the
-/// `x` axis.
-fn stub(from: f32, to: f32, height: f32) -> ModelShape {
-    ModelShape::Line {
-        from: Vec3::new(from, 0.0, height),
-        to: Vec3::new(to, 0.0, height),
-        width: 0.06,
+/// Mounts a terminal on the roof of a body: an insulator bushing carrying a
+/// copper terminal head, whose exposed outer face is the attachment point.
+///
+/// The bushing starts below the roof and the head overlaps the bushing, so the
+/// assembly is visibly attached to the body. The anchor leaves along `±x`,
+/// away from the body axis.
+fn roof_terminal(shapes: &mut Vec<ModelShape>, x: f32, roof: f32) -> ModelPort {
+    const BUSHING_HEIGHT: f32 = 0.32;
+    const HEAD_HEIGHT: f32 = 0.12;
+    const HEAD_SIZE: Vec3<f32> = Vec3::new(0.28, 0.22, HEAD_HEIGHT);
+    const EMBED: f32 = 0.03;
+    let head_bottom = roof + BUSHING_HEIGHT - EMBED;
+    let head_center = Vec3::new(x, 0.0, head_bottom + HEAD_HEIGHT * 0.5);
+    shapes.push(ModelShape::Cylinder {
+        base: Vec3::new(x, 0.0, roof - EMBED),
+        radius: 0.11,
+        height: BUSHING_HEIGHT,
+        color: INSULATOR,
+    });
+    shapes.push(ModelShape::Box {
+        center: head_center,
+        size: HEAD_SIZE,
         color: COPPER,
+    });
+    let outward = if x < 0.0 { -1.0 } else { 1.0 };
+    ModelPort {
+        position: Vec3::new(x + outward * HEAD_SIZE.x * 0.5, 0.0, head_center.z),
+        normal: Vec3::new(outward, 0.0, 0.0),
+        direction: Vec3::new(outward, 0.0, 0.0),
     }
 }
 
-/// The two external ports of a placeholder model: `width` metres left and right
-/// of the body axis at `height`, leaving along `±x`.
-fn model_ports(width: f32, height: f32) -> Vec<ModelPort> {
-    vec![
-        ModelPort {
-            position: Vec3::new(-width, 0.0, height),
-            normal: Vec3::new(-1.0, 0.0, 0.0),
-            direction: Vec3::new(-1.0, 0.0, 0.0),
-        },
-        ModelPort {
-            position: Vec3::new(width, 0.0, height),
-            normal: Vec3::new(1.0, 0.0, 0.0),
-            direction: Vec3::new(1.0, 0.0, 0.0),
-        },
-    ]
+/// Clamps the end of the bus bar and returns the attachment point on the
+/// clamp's outer face.
+fn bus_clamp(shapes: &mut Vec<ModelShape>, x: f32) -> ModelPort {
+    const SIZE: Vec3<f32> = Vec3::new(0.16, 0.30, 0.22);
+    let outward = if x < 0.0 { -1.0 } else { 1.0 };
+    shapes.push(ModelShape::Box {
+        center: Vec3::new(x, 0.0, 2.05),
+        size: SIZE,
+        color: COPPER,
+    });
+    ModelPort {
+        position: Vec3::new(x + outward * SIZE.x * 0.5, 0.0, 2.05),
+        normal: Vec3::new(outward, 0.0, 0.0),
+        direction: Vec3::new(outward, 0.0, 0.0),
+    }
 }
 
 /// Assembles a model from its primitives and ports.
@@ -581,104 +606,89 @@ fn model_bounds(primitives: &[ModelShape], ports: &[ModelPort]) -> Aabb {
     bounds
 }
 
-/// Bus model: a bus bar on two post insulators, with the terminals at the bar
-/// ends. The bar is the topmost primitive so the port height matches the copper.
+/// Bus model: a bus bar on two post insulators, with a clamp at each bar end.
 fn bus_model() -> Model3DDef {
-    build_model(
-        "l10n.model.bus.name",
-        vec![
-            ModelShape::Cylinder {
-                base: Vec3::new(-0.9, 0.0, 0.0),
-                radius: 0.12,
-                height: 2.0,
-                color: CONCRETE,
-            },
-            ModelShape::Cylinder {
-                base: Vec3::new(0.9, 0.0, 0.0),
-                radius: 0.12,
-                height: 2.0,
-                color: CONCRETE,
-            },
-            ModelShape::Box {
-                center: Vec3::new(0.0, 0.0, 2.05),
-                size: Vec3::new(2.4, 0.22, 0.12),
-                color: STEEL,
-            },
-            stub(-1.2, -1.5, 2.05),
-            stub(1.2, 1.5, 2.05),
-        ],
-        model_ports(1.5, 2.05),
-    )
+    let mut shapes = vec![
+        ModelShape::Cylinder {
+            base: Vec3::new(-0.9, 0.0, 0.0),
+            radius: 0.12,
+            height: 2.0,
+            color: CONCRETE,
+        },
+        ModelShape::Cylinder {
+            base: Vec3::new(0.9, 0.0, 0.0),
+            radius: 0.12,
+            height: 2.0,
+            color: CONCRETE,
+        },
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 2.05),
+            size: Vec3::new(2.4, 0.22, 0.12),
+            color: STEEL,
+        },
+    ];
+    let left = bus_clamp(&mut shapes, -1.16);
+    let right = bus_clamp(&mut shapes, 1.16);
+    build_model("l10n.model.bus.name", shapes, vec![left, right])
 }
 
-/// Breaker model: a steel body on a concrete pad, with the terminals at mid-body
-/// height where the horizontal stubs leave.
+/// Breaker model: a steel body on a concrete pad, with roof terminals.
 fn breaker_model() -> Model3DDef {
-    build_model(
-        "l10n.model.breaker.name",
-        vec![
-            ModelShape::Box {
-                center: Vec3::new(0.0, 0.0, 0.05),
-                size: Vec3::new(1.4, 1.0, 0.1),
-                color: CONCRETE,
-            },
-            ModelShape::Box {
-                center: Vec3::new(0.0, 0.0, 0.65),
-                size: Vec3::new(1.0, 0.7, 1.1),
-                color: STEEL,
-            },
-            stub(-0.5, -1.5, 0.65),
-            stub(0.5, 1.5, 0.65),
-        ],
-        model_ports(1.5, 0.65),
-    )
+    let mut shapes = vec![
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.05),
+            size: Vec3::new(1.4, 1.0, 0.1),
+            color: CONCRETE,
+        },
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.65),
+            size: Vec3::new(1.0, 0.7, 1.1),
+            color: STEEL,
+        },
+    ];
+    let left = roof_terminal(&mut shapes, -0.3, 1.2);
+    let right = roof_terminal(&mut shapes, 0.3, 1.2);
+    build_model("l10n.model.breaker.name", shapes, vec![left, right])
 }
 
-/// Load model: a compact steel cabinet on a pad, with the terminals at mid-body
-/// height.
+/// Load model: a compact steel cabinet on a pad, with roof terminals.
 fn load_model() -> Model3DDef {
-    build_model(
-        "l10n.model.load.name",
-        vec![
-            ModelShape::Box {
-                center: Vec3::new(0.0, 0.0, 0.05),
-                size: Vec3::new(0.8, 0.8, 0.1),
-                color: CONCRETE,
-            },
-            ModelShape::Box {
-                center: Vec3::new(0.0, 0.0, 0.65),
-                size: Vec3::new(0.7, 0.7, 1.1),
-                color: STEEL,
-            },
-            stub(-0.35, -1.5, 0.65),
-            stub(0.35, 1.5, 0.65),
-        ],
-        model_ports(1.5, 0.65),
-    )
+    let mut shapes = vec![
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.05),
+            size: Vec3::new(0.8, 0.8, 0.1),
+            color: CONCRETE,
+        },
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.65),
+            size: Vec3::new(0.7, 0.7, 1.1),
+            color: STEEL,
+        },
+    ];
+    let left = roof_terminal(&mut shapes, -0.25, 1.2);
+    let right = roof_terminal(&mut shapes, 0.25, 1.2);
+    build_model("l10n.model.load.name", shapes, vec![left, right])
 }
 
-/// Generator model: a cylindrical stator on a slab, with the terminals at
-/// mid-height on the `x` axis.
+/// Generator model: a cylindrical stator on a slab, with roof terminals inside
+/// the rim of the stator top.
 fn generator_model() -> Model3DDef {
-    build_model(
-        "l10n.model.generator.name",
-        vec![
-            ModelShape::Box {
-                center: Vec3::new(0.0, 0.0, 0.1),
-                size: Vec3::new(1.6, 1.4, 0.2),
-                color: CONCRETE,
-            },
-            ModelShape::Cylinder {
-                base: Vec3::new(0.0, 0.0, 0.2),
-                radius: 0.8,
-                height: 1.8,
-                color: STEEL,
-            },
-            stub(-0.8, -1.5, 1.1),
-            stub(0.8, 1.5, 1.1),
-        ],
-        model_ports(1.5, 1.1),
-    )
+    let mut shapes = vec![
+        ModelShape::Box {
+            center: Vec3::new(0.0, 0.0, 0.1),
+            size: Vec3::new(1.6, 1.4, 0.2),
+            color: CONCRETE,
+        },
+        ModelShape::Cylinder {
+            base: Vec3::new(0.0, 0.0, 0.2),
+            radius: 0.8,
+            height: 1.8,
+            color: STEEL,
+        },
+    ];
+    let left = roof_terminal(&mut shapes, -0.5, 2.0);
+    let right = roof_terminal(&mut shapes, 0.5, 2.0);
+    build_model("l10n.model.generator.name", shapes, vec![left, right])
 }
 
 #[cfg(test)]
@@ -824,8 +834,35 @@ mod tests {
                     "model `{key}` bounds {:?} miss external port {position:?}",
                     model.bounds
                 );
+                assert!(
+                    model.primitives.iter().any(|primitive| match primitive {
+                        ModelShape::Box { center, size, .. } => {
+                            on_box_face(position, *center, *size)
+                        }
+                        _ => false,
+                    }),
+                    "model `{key}` external port {position:?} is not on a terminal face"
+                );
             }
         }
+    }
+
+    /// Whether `point` lies on the boundary of a box, within a small tolerance.
+    fn on_box_face(point: Vec3<f32>, center: Vec3<f32>, size: Vec3<f32>) -> bool {
+        const EPSILON: f32 = 1e-4;
+        let half = size.scale(0.5);
+        let offset = Vec3::new(
+            (point.x - center.x).abs(),
+            (point.y - center.y).abs(),
+            (point.z - center.z).abs(),
+        );
+        let inside = offset.x <= half.x + EPSILON
+            && offset.y <= half.y + EPSILON
+            && offset.z <= half.z + EPSILON;
+        let on_face = (offset.x - half.x).abs() <= EPSILON
+            || (offset.y - half.y).abs() <= EPSILON
+            || (offset.z - half.z).abs() <= EPSILON;
+        inside && on_face
     }
 
     #[test]
