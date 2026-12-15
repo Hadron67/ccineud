@@ -25,6 +25,7 @@ use ccineud_util::math::{Rect, Vec2};
 use crate::gfx::Mat4;
 use crate::resources::Resources;
 use crate::schematic::geometry::{element_symbol, schematic_port_anchor, transform_schematic};
+use crate::view::line_curve::overhead_curve;
 use crate::view::{
     ground_under, grow_rect, project, rect_is_finite, transform_world_point, valid_pane,
     view_projection, Hit, ViewDocument, ViewKind, ViewState,
@@ -145,7 +146,8 @@ fn pick_map(
         let Some(route) = line_route(world, resources.pack(), line) else {
             continue;
         };
-        for pair in route.windows(2) {
+        let curve = overhead_curve(&route);
+        for pair in curve.windows(2) {
             if segment_hit(projection, viewport, pos, pair[0], pair[1]) {
                 return Some(Hit::Line(line));
             }
@@ -294,6 +296,7 @@ fn fallback_box(projection: &Mat4, viewport: Rect, center: Vec3<f32>) -> Option<
 mod tests {
     use std::collections::HashSet;
 
+    use crate::view::line_curve::overhead_curve;
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
     use ccineud_common::math::{Aabb, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
@@ -646,11 +649,21 @@ mod tests {
         let projection = view_projection(&view, viewport, document, &resources);
 
         let route = line_route(&world, resources.pack(), line).expect("the line route resolves");
-        let midpoint = (route[0] + route[route.len() - 1]).scale(0.5);
+        let curve = overhead_curve(&route);
+        let midpoint = curve[curve.len() / 2];
         let screen = project(&projection, viewport, midpoint).expect("the line is visible");
         assert_eq!(
             pick(&view, viewport, document, &resources, screen),
             Some(Hit::Line(line))
+        );
+
+        let chord_midpoint = (route[0] + route[route.len() - 1]).scale(0.5);
+        let chord =
+            project(&projection, viewport, chord_midpoint).expect("the chord midpoint is visible");
+        assert_ne!(
+            pick(&view, viewport, document, &resources, chord),
+            Some(Hit::Line(line)),
+            "the picked line follows the catenary, not the straight chord"
         );
 
         let start = project(&projection, viewport, route[0]).expect("the line start is visible");

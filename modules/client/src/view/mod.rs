@@ -19,6 +19,7 @@
 //! layout assigned to its pane and never the whole window.
 
 pub mod hit;
+pub(crate) mod line_curve;
 pub mod map;
 pub mod schematic;
 

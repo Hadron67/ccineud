@@ -1,11 +1,11 @@
 //! The orthographic 3D map view.
 //!
 //! The map draws terrain regions and tiles, element models (`Model3DDef`),
-//! lines and their endpoints, ports, labels and the selection/hover overlay.
-//! Geometry is drawn in world space with the fixed map basis and the camera
-//! matrix; the overlay and the labels are projected to screen space and drawn
-//! with `screen_transform`, so no world-space geometry is submitted after that
-//! switch.
+//! overhead lines as solid catenary tubes, ports, labels and the
+//! selection/hover overlay. Geometry is drawn in world space with the fixed map
+//! basis and the camera matrix; the overlay and the labels are projected to
+//! screen space and drawn with `screen_transform`, so no world-space geometry
+//! is submitted after that switch.
 //!
 //! Every pass tolerates missing resources: a tile state that does not resolve
 //! is skipped, an element without a model is drawn as a placeholder box, a port
@@ -24,15 +24,13 @@ use ccineud_util::math::{Rect, Rgba, Vec2};
 
 use crate::gfx::{screen_transform, Mat4, Primitive, RenderApi, TextAlign, TextRun, Vec4, Vertex};
 use crate::resources::Resources;
+use crate::view::line_curve::overhead_curve;
 use crate::view::{
     draw_triangles, grow_rect, project, push_rect, push_rect_outline, push_segment, rect_is_finite,
     transform_world_point, valid_pane, view_projection, Draft, Hit, Selection, Translucent,
     ViewDocument, ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
 };
 
-/// Height above the ground plane lines are drawn at, in metres, so they win the
-/// depth test against the terrain quads.
-const LINE_LIFT: f32 = 0.05;
 /// Half edge length of the placeholder box of an element without a model, in
 /// metres; the cube therefore stands on the ground under the element origin.
 const PLACEHOLDER_HALF: f32 = 0.3;
@@ -67,6 +65,12 @@ const LINE_LABEL_ZOOM: f32 = 0.15;
 
 /// Colour of a line route.
 const LINE_COLOR: Rgba = Rgba::rgb(226, 230, 238);
+/// Physical radius of an overhead conductor, in metres.
+const CONDUCTOR_RADIUS: f32 = 0.02;
+/// Smallest projected conductor width at any zoom, in logical pixels.
+const MIN_CONDUCTOR_WIDTH: f32 = 2.0;
+/// Number of faces around a conductor cross-section.
+const CONDUCTOR_SIDES: usize = 6;
 /// Colour of a wired port marker.
 const PORT_CONNECTED_COLOR: Rgba = Rgba::rgb(170, 235, 150);
 /// Colour of a free port marker.
@@ -123,7 +127,7 @@ pub(crate) fn render(
 
     draw_terrain(host, world);
     let endpoints = connected_ports(world);
-    draw_lines(host, world, resources);
+    draw_lines(host, world, resources, view.camera(ViewKind::Map).zoom);
     draw_elements(host, world, resources);
     draw_draft(host, view, world, resources);
     draw_placement_preview(host, view, viewport, world, &projection, resources);
@@ -260,14 +264,13 @@ fn connected_ports(world: &World) -> Vec<ElementPortRef> {
     endpoints
 }
 
-/// Draws every line route.
+/// Draws every overhead line as a solid catenary.
 ///
-/// The route is the resource-pack anchor polyline of the line, lifted by
-/// [`LINE_LIFT`] so it does not z-fight with the terrain. Its ends are the
+/// The route is the resource-pack anchor polyline of the line. Its ends are the
 /// terminal anchors themselves, so no extra endpoint marker is drawn. When a
 /// resource-pack anchor is missing, the route degrades to the ground positions
 /// of the endpoint and waypoint elements instead of dropping the whole line.
-fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources, zoom: f32) {
     for (index, _) in world.data.lines.iter() {
         let line = Id::new(index);
         let Some(route) =
@@ -275,18 +278,99 @@ fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
         else {
             continue;
         };
-        let mut segments = Vec::with_capacity(route.len().saturating_sub(1) * 2);
-        for pair in route.windows(2) {
-            push_world_line(
-                &mut segments,
-                Vec3::new(pair[0].x, pair[0].y, pair[0].z + LINE_LIFT),
-                Vec3::new(pair[1].x, pair[1].y, pair[1].z + LINE_LIFT),
-                LINE_COLOR,
+        draw_overhead_line(host, &route, zoom);
+    }
+}
+
+/// Draws one overhead line through its support points.
+fn draw_overhead_line(host: &mut dyn RenderApi, supports: &[Vec3<f32>], zoom: f32) {
+    let curve = overhead_curve(supports);
+    let radius = conductor_radius(zoom);
+    let mut triangles = Vec::new();
+    push_conductor(&mut triangles, &curve, radius, LINE_COLOR);
+    draw_triangles(host, &triangles);
+}
+
+/// Radius of a conductor as drawn at `zoom` logical pixels per metre.
+///
+/// The physical radius wins when it projects to at least the minimum width;
+/// farther out the radius grows so a wire never collapses into a sub-pixel
+/// hairline.
+fn conductor_radius(zoom: f32) -> f32 {
+    let minimum = if zoom.is_finite() && zoom > 0.0 {
+        MIN_CONDUCTOR_WIDTH * 0.5 / zoom
+    } else {
+        0.0
+    };
+    CONDUCTOR_RADIUS.max(minimum)
+}
+
+/// Appends the triangles of a closed conductor tube around `curve`.
+///
+/// Each ring is built across the curve tangent; a vertical tangent falls back
+/// to the x axis as its reference so the frame stays defined. Facets facing up
+/// keep the full colour and downward facets are shaded, giving the tube a solid
+/// round read without vertex normals.
+fn push_conductor(vertices: &mut Vec<Vertex>, curve: &[Vec3<f32>], radius: f32, color: Rgba) {
+    if curve.len() < 2 || !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let mut rings = Vec::with_capacity(curve.len());
+    for index in 0..curve.len() {
+        let before = curve[index.saturating_sub(1)];
+        let after = curve[(index + 1).min(curve.len() - 1)];
+        let mut tangent = (after - before).normalize_or_zero();
+        if tangent.length() == 0.0 {
+            tangent = Vec3::up(1.0);
+        }
+        let reference = if tangent.z.abs() > 0.99 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::up(1.0)
+        };
+        let side = tangent.cross(reference).normalize_or_zero();
+        let up = side.cross(tangent).normalize_or_zero();
+        let mut ring = [Vec3::ZERO; CONDUCTOR_SIDES];
+        for (face, slot) in ring.iter_mut().enumerate() {
+            let angle = std::f32::consts::TAU * face as f32 / CONDUCTOR_SIDES as f32;
+            let radial = side.scale(angle.cos()) + up.scale(angle.sin());
+            *slot = curve[index] + radial.scale(radius);
+        }
+        rings.push(ring);
+    }
+
+    for index in 1..rings.len() {
+        let previous = rings[index - 1];
+        let current = rings[index];
+        for face in 0..CONDUCTOR_SIDES {
+            let next = (face + 1) % CONDUCTOR_SIDES;
+            let normal = ((previous[face] - curve[index - 1])
+                + (previous[next] - curve[index - 1]))
+                .normalize_or_zero();
+            let brightness = 0.78 + 0.22 * (normal.z * 0.5 + 0.5);
+            push_quad(
+                vertices,
+                previous[face],
+                previous[next],
+                current[next],
+                current[face],
+                shade(color, brightness),
             );
         }
-        if !segments.is_empty() {
-            host.draw(Primitive::Lines, &segments);
-        }
+    }
+
+    let cap = shade(color, 0.88);
+    for face in 0..CONDUCTOR_SIDES {
+        let next = (face + 1) % CONDUCTOR_SIDES;
+        push_triangle(vertices, curve[0], rings[0][next], rings[0][face], cap);
+        let last = rings.len() - 1;
+        push_triangle(
+            vertices,
+            curve[last],
+            rings[last][face],
+            rings[last][next],
+            cap,
+        );
     }
 }
 
@@ -805,7 +889,7 @@ fn draw_element_outline(
     draw_triangles(host, &vertices);
 }
 
-/// Outlines the projected route of one line.
+/// Outlines the projected catenary of one line.
 fn draw_line_outline(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -820,8 +904,9 @@ fn draw_line_outline(
     else {
         return;
     };
-    let mut screen = Vec::with_capacity(route.len());
-    for point in &route {
+    let curve = overhead_curve(&route);
+    let mut screen = Vec::with_capacity(curve.len());
+    for point in &curve {
         if let Some(pos) = project(projection, viewport, *point) {
             screen.push(pos);
         }
@@ -952,10 +1037,14 @@ fn draw_labels(
             let Some(name) = line_name(world, resources, line) else {
                 continue;
             };
-            let Some(route) = line_route(world, resources.pack(), Id::new(index)) else {
+            let id = Id::new(index);
+            let Some(route) =
+                line_route(world, resources.pack(), id).or_else(|| fallback_route(world, id))
+            else {
                 continue;
             };
-            let Some(middle) = route.get(route.len() / 2) else {
+            let curve = overhead_curve(&route);
+            let Some(middle) = curve.get(curve.len() / 2) else {
                 continue;
             };
             if let Some(screen) = project(projection, viewport, *middle) {
@@ -970,8 +1059,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        draw_port_markers, port_position, render, PORT_CONNECTED_COLOR, PORT_MARKER_ZOOM,
-        PORT_OPEN_COLOR,
+        conductor_radius, draw_overhead_line, draw_port_markers, port_position, render,
+        PORT_CONNECTED_COLOR, PORT_MARKER_ZOOM, PORT_OPEN_COLOR,
     };
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::resources::Resources;
@@ -1416,6 +1505,39 @@ mod tests {
                 .flatten()
                 .any(|vertex| vertex.color == PORT_OPEN_COLOR),
             "the terminal marker appears at the marker zoom"
+        );
+    }
+
+    #[test]
+    fn an_overhead_line_is_a_solid_catenary() {
+        let supports = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 0.0, 5.0)];
+        let mut api = RecordingApi::default();
+        draw_overhead_line(&mut api, &supports, 100.0);
+
+        assert!(
+            api.draws
+                .iter()
+                .all(|(primitive, _)| *primitive == Primitive::Triangles),
+            "a committed overhead line submits triangles, never a line primitive"
+        );
+        let vertices: Vec<&Vertex> = api.vertices.iter().flatten().collect();
+        assert!(vertices.iter().all(|vertex| {
+            vertex.pos.x.is_finite() && vertex.pos.y.is_finite() && vertex.pos.z.is_finite()
+        }));
+        let lowest = vertices
+            .iter()
+            .map(|vertex| vertex.pos.z)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            lowest < 4.6 && lowest > 4.55,
+            "the solid tube minimum {lowest} is not on the 0.4 m sag"
+        );
+
+        assert!((conductor_radius(100.0) - 0.02).abs() < 1e-6);
+        let far = conductor_radius(1.0);
+        assert!(
+            far * 2.0 * 1.0 >= 2.0 - 1e-5,
+            "a far conductor keeps its two-pixel projected width"
         );
     }
 }
