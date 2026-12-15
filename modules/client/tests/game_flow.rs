@@ -5,18 +5,18 @@
 //! encodes the requests its input produces. This is the executable form of the
 //! "新建 → 看 → 放" loop of the rendering plan.
 
+mod support;
+
 use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex, Viewport};
 use ccineud_client::host::{ClientEvent, ClientHost, CursorIcon};
 use ccineud_client::input::InputEvent;
-use ccineud_client::resources::builtin_pack;
 use ccineud_client::Client;
-use ccineud_common::content::{BuiltinContent, ContentSource};
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::proto::buffer::ChannelBuffer;
 use ccineud_common::proto::element::WorldUpdate;
 use ccineud_common::proto::s2c::{DocumentDelta, ServerToClient};
 use ccineud_common::proto::{ContentPackInfo, ObjId};
-use ccineud_common::registry::{BehaviorPack, RegistryKey};
+use ccineud_common::registry::BehaviorPack;
 use ccineud_common::world::terrain::Terrain;
 use ccineud_common::world::{DocId, SimState, World};
 use ccineud_ui::TextMetrics;
@@ -94,11 +94,12 @@ fn message(message: ServerToClient) -> ClientEvent {
 
 /// The first behavior pack plus a generated terrain and two placed objects.
 fn document() -> (BehaviorPack, Terrain, Vec<ServerToClient>) {
-    let pack = BuiltinContent.build().expect("the built-in content builds");
+    let pack = support::builtin_behavior_pack();
     let mut world = World::new(pack.clone());
     let preset = pack
         .map_preset
-        .resolve(&RegistryKey::from_lit("preset.flat"))
+        .find("preset.flat")
+        .and_then(|id| pack.map_preset.get(id))
         .expect("the flat preset exists");
     world.apply_preset(preset).expect("the preset applies");
     let terrain = world.data.terrain.clone();
@@ -166,7 +167,7 @@ fn ready(client: &mut Client, host: &mut RecordingHost) {
 #[test]
 fn a_new_document_is_drawn_with_terrain_elements_and_a_line() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     ready(&mut client, &mut host);
 
     client.main_loop(
@@ -225,7 +226,7 @@ fn a_new_document_is_drawn_with_terrain_elements_and_a_line() {
 #[test]
 fn palette_and_view_clicks_send_a_placement_request() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     ready(&mut client, &mut host);
     let (pack, terrain, updates) = document();
     client.main_loop(
@@ -283,7 +284,7 @@ fn palette_and_view_clicks_send_a_placement_request() {
 #[test]
 fn a_wheel_event_zooms_without_closing_the_session() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     ready(&mut client, &mut host);
     let (pack, terrain, updates) = document();
     client.main_loop(
@@ -329,7 +330,7 @@ fn a_wheel_event_zooms_without_closing_the_session() {
 #[test]
 fn closing_the_document_returns_to_the_welcome_page() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     ready(&mut client, &mut host);
     let (pack, terrain, _) = document();
     client.main_loop(

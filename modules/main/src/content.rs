@@ -11,13 +11,15 @@
 //! Resource packs (localization, element metadata, symbols and models) are owned
 //! by the client and are never loaded, held, validated or sent by the server.
 
-use ccineud_common::content::BuiltinContent;
-use ccineud_common::content::{ContentError, ContentSource};
+use ccineud_common::load::BehaviorContext;
 use ccineud_common::proto::{ContentCatalog, ContentPackInfo, PresetInfo};
 use ccineud_common::registry::tile::MapPreset;
 use ccineud_common::registry::{
-    BehaviorPack, ContentHash, ContentIssue, ContentIssueCode, RegistryId, SCHEMA_VERSION,
+    BehaviorPack, ContentHash, ContentIssue, ContentIssueCode, SCHEMA_VERSION,
 };
+use ccineud_pack::error::PackError;
+use ccineud_pack::loader::{Load, Loader, NodeId};
+use ccineud_pack::registry::RegistryId;
 
 /// One named behavior pack.
 #[derive(Clone, Debug)]
@@ -37,8 +39,8 @@ pub struct ContentPack {
 /// Failure to load or validate the content pack list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentLoadError {
-    /// The provider could not build a behavior pack.
-    Build(ContentError),
+    /// A pack archive failed to load or parse.
+    Pack(PackError),
     /// A behavior pack failed cross-table validation.
     Invalid(Vec<ContentIssue>),
     /// A pack's stored hash does not match a freshly computed one.
@@ -55,7 +57,7 @@ pub enum ContentLoadError {
 impl core::fmt::Display for ContentLoadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ContentLoadError::Build(error) => write!(f, "content build failed: {error}"),
+            ContentLoadError::Pack(error) => write!(f, "content pack failed to load: {error}"),
             ContentLoadError::Invalid(issues) => {
                 write!(f, "behavior pack is invalid ({} issue(s))", issues.len())
             }
@@ -74,29 +76,148 @@ impl core::fmt::Display for ContentLoadError {
 /// document, and it does not produce resource packs.
 pub trait ContentProvider {
     /// Loads the complete behavior pack list.
-    fn load(&mut self) -> Result<Vec<ContentPack>, ContentError>;
+    fn load(&mut self) -> Result<Vec<ContentPack>, ContentLoadError>;
 }
 
-/// The content provider of the built-in pack.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct BuiltinProvider;
+/// A loaded behavior pack manifest: its identity and default preset plus the
+/// five behavior tables.
+pub struct BehaviorPackFile {
+    /// Stable pack name.
+    pub name: Box<str>,
+    /// Default preset handle, resolved against [`BehaviorPack::map_preset`].
+    pub default_preset: Option<RegistryId<MapPreset>>,
+    /// Behavior tables.
+    pub behavior: BehaviorPack,
+}
 
-impl BuiltinProvider {
-    /// Creates the built-in provider.
-    pub const fn new() -> BuiltinProvider {
-        BuiltinProvider
+const BEHAVIOR_PACK_FIELDS: [&str; 8] = [
+    "format",
+    "name",
+    "default_preset",
+    "tag",
+    "tiles",
+    "map_preset",
+    "element_def",
+    "line_def",
+];
+
+const BEHAVIOR_TABLE_FIELDS: [&str; 5] = ["tag", "tiles", "map_preset", "element_def", "line_def"];
+
+fn manifest_field(
+    loader: &Loader<BehaviorContext>,
+    node: NodeId,
+    fields: &[(Box<str>, NodeId)],
+    name: &str,
+) -> Result<NodeId, PackError> {
+    fields
+        .iter()
+        .find(|(key, _)| key.as_ref() == name)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| loader.error(node, format!("missing field `{name}`")))
+}
+
+fn require_direct(
+    loader: &Loader<BehaviorContext>,
+    node: NodeId,
+    name: &str,
+) -> Result<(), PackError> {
+    if loader.file_ref_path(node).is_some() {
+        return Err(loader.error(
+            node,
+            format!("manifest field `{name}` must be written directly, not as a file reference"),
+        ));
+    }
+    Ok(())
+}
+
+impl Load<BehaviorContext> for BehaviorPackFile {
+    fn load(node: NodeId, loader: &mut Loader<BehaviorContext>) -> Result<Self, PackError> {
+        let fields = loader.mapping(node)?;
+        for (key, value) in &fields {
+            if !BEHAVIOR_PACK_FIELDS.contains(&key.as_ref()) {
+                return Err(loader.error(*value, format!("unknown manifest field `{key}`")));
+            }
+        }
+        let format_node = manifest_field(loader, node, &fields, "format")?;
+        require_direct(loader, format_node, "format")?;
+        let format = loader.u32(format_node)?;
+        if format != 1 {
+            return Err(loader.error(
+                format_node,
+                format!("unsupported behavior pack format {format}; expected 1"),
+            ));
+        }
+        let name_node = manifest_field(loader, node, &fields, "name")?;
+        require_direct(loader, name_node, "name")?;
+        let name = loader.string(name_node)?;
+        if name.is_empty() {
+            return Err(loader.error(name_node, "pack name must not be empty"));
+        }
+        let default_node = fields
+            .iter()
+            .find(|(key, _)| key.as_ref() == "default_preset")
+            .map(|(_, value)| *value);
+        let default_key = match default_node {
+            Some(node) => {
+                require_direct(loader, node, "default_preset")?;
+                Some(loader.string(node)?)
+            }
+            None => None,
+        };
+        let view = loader.mapping_subset(node, &BEHAVIOR_TABLE_FIELDS)?;
+        let behavior: BehaviorPack = loader.load(view)?;
+        let default_preset = match (default_key, default_node) {
+            (Some(key), Some(node)) => match behavior.map_preset.find(&key) {
+                Some(id) => Some(id),
+                None => {
+                    return Err(loader.error(
+                        node,
+                        format!("default preset `{key}` is not in the map preset table"),
+                    ))
+                }
+            },
+            _ => None,
+        };
+        Ok(BehaviorPackFile {
+            name: name.into_boxed_str(),
+            default_preset,
+            behavior,
+        })
     }
 }
 
-impl ContentProvider for BuiltinProvider {
-    fn load(&mut self) -> Result<Vec<ContentPack>, ContentError> {
-        let behavior = BuiltinContent::new().build()?;
-        let default_preset = behavior.map_preset.find("preset.flat");
-        Ok(vec![ContentPack {
-            name: Box::from("builtin"),
-            behavior,
-            default_preset,
-        }])
+/// Behavior pack provider over archives supplied by the host.
+pub struct PackProvider {
+    archives: Vec<Box<[u8]>>,
+}
+
+impl PackProvider {
+    /// Builds a provider from raw ZIP archives.
+    pub fn new(archives: Vec<Box<[u8]>>) -> PackProvider {
+        PackProvider { archives }
+    }
+
+    /// Builds a provider holding one archive.
+    pub fn single(bytes: impl Into<Box<[u8]>>) -> PackProvider {
+        PackProvider {
+            archives: vec![bytes.into()],
+        }
+    }
+}
+
+impl ContentProvider for PackProvider {
+    fn load(&mut self) -> Result<Vec<ContentPack>, ContentLoadError> {
+        let mut packs = Vec::with_capacity(self.archives.len());
+        for bytes in &self.archives {
+            let entry: BehaviorPackFile = ccineud_pack::load(bytes, BehaviorContext::new())
+                .map_err(ContentLoadError::Pack)?;
+            packs.push(ContentPack {
+                name: entry.name,
+                behavior: entry.behavior,
+                default_preset: entry.default_preset,
+            });
+        }
+        Ok(packs)
     }
 }
 
@@ -198,12 +319,13 @@ pub fn find_pack<'a>(packs: &'a [ContentPack], name: &str) -> Option<&'a Content
 
 #[cfg(test)]
 mod tests {
-    use ccineud_common::registry::{ContentHash, ContentIssueCode, RegistryId, SCHEMA_VERSION};
+    use ccineud_common::registry::{ContentHash, ContentIssueCode, SCHEMA_VERSION};
+    use ccineud_pack::registry::RegistryId;
 
-    use super::{preset_infos, validate_packs, BuiltinProvider, ContentLoadError, ContentProvider};
+    use super::{preset_infos, validate_packs, ContentLoadError, ContentProvider, PackProvider};
 
     fn builtin_packs() -> Vec<super::ContentPack> {
-        let mut provider = BuiltinProvider::new();
+        let mut provider = PackProvider::single(crate::test_support::builtin_behavior_zip());
         provider.load().expect("the built-in pack builds")
     }
 
@@ -285,5 +407,42 @@ mod tests {
             }
             other => panic!("an unknown default preset must be invalid, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn equivalent_table_splits_produce_the_same_content_hash() {
+        use ccineud_common::load::BehaviorContext;
+
+        let element_body = "bounding_box:\n  lower:\n    - -0.5\n    - -0.5\n    - 0.0\n  upper:\n    - 0.5\n    - 0.5\n    - 1.0\ntags: []\nports: []\nwaypoint_count: 0\nprimitives: []\nparams: []\noutputs: []\n";
+        let mut inline_manifest = String::from(
+            "format: 1\nname: builtin\ntag: []\ntiles: []\nmap_preset: []\nelement_def:\n  element.a:\n",
+        );
+        for line in element_body.lines() {
+            inline_manifest.push_str("    ");
+            inline_manifest.push_str(line);
+            inline_manifest.push('\n');
+        }
+        inline_manifest.push_str("line_def: []\n");
+        let split_manifest = "format: 1\nname: builtin\ntag: []\ntiles: []\nmap_preset: []\nelement_def:\n  - \"@file:elements/element.a.yml\"\nline_def: []\n";
+        let inline = ccineud_pack::zip::write_stored(&[("pack.yml", inline_manifest.as_bytes())])
+            .expect("inline archive");
+        let split = ccineud_pack::zip::write_stored(&[
+            ("pack.yml", split_manifest.as_bytes()),
+            ("elements/element.a.yml", element_body.as_bytes()),
+        ])
+        .expect("split archive");
+        let first: super::BehaviorPackFile =
+            ccineud_pack::load(&inline, BehaviorContext::new()).expect("inline pack loads");
+        let second: super::BehaviorPackFile =
+            ccineud_pack::load(&split, BehaviorContext::new()).expect("split pack loads");
+        assert_eq!(first.behavior.content_hash, second.behavior.content_hash);
+        assert_eq!(
+            first.behavior.element_def.keys().collect::<Vec<_>>(),
+            vec!["element.a"]
+        );
+        assert_eq!(
+            second.behavior.element_def.keys().collect::<Vec<_>>(),
+            vec!["element.a"]
+        );
     }
 }

@@ -32,10 +32,11 @@
 
 pub mod expression;
 pub mod fs;
+pub mod load;
 pub mod math;
 pub mod proto;
 pub mod registry;
 pub mod world;
 
-#[cfg(feature = "content")]
-pub mod content;
+#[cfg(test)]
+pub(crate) mod test_support;

@@ -35,6 +35,7 @@
 //! `predicate == None` so that a symbol is always renderable. The predicate is
 //! evaluated against the element's parameters and declared output values.
 
+use ccineud_pack_macros::Load as DeriveLoad;
 use ccineud_util::io::Error as CodecError;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 use ccineud_util::str::Str;
@@ -45,7 +46,7 @@ use super::L10nKey;
 use super::RegistryKey;
 
 /// Horizontal alignment of a text primitive.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveLoad)]
 pub enum TextAlign {
     /// Left edge at the anchor.
     Left,
@@ -58,7 +59,7 @@ pub enum TextAlign {
 /// Stroke paint of one path or circle.
 ///
 /// `width` is in symbol-local metres and must be positive and finite.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, DeriveLoad)]
 pub struct StrokeStyle {
     /// Stroke colour.
     pub color: Rgba,
@@ -92,7 +93,7 @@ pub enum TextPart {
 }
 
 /// A symbol text label: localized literals interleaved with expression values.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveLoad)]
 pub struct TextLabel {
     /// Parts in drawing order.
     pub parts: Vec<TextPart>,
@@ -103,7 +104,7 @@ pub struct TextLabel {
 /// The variants mirror SVG's `<path>`, `<circle>` and `<text>` elements, except
 /// that a path is built incrementally between [`DrawInst::BeginPath`] and
 /// [`DrawInst::EndPath`] instead of being one `d` attribute.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub enum DrawInst {
     /// Opens a path and sets its paints.
     ///
@@ -151,7 +152,7 @@ pub enum DrawInst {
 ///
 /// The instructions are stored in replay order; the list is never empty for a
 /// renderable variant, and its `BeginPath`/`EndPath` pairs are balanced.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveLoad)]
 pub struct SymbolShape {
     /// Instructions in replay order.
     pub draw_insts: Vec<DrawInst>,
@@ -162,7 +163,7 @@ pub struct SymbolShape {
 /// Anchors are ordered like [`super::element::ElementDef::ports`], so anchor `i`
 /// is port `i`. A direction of length zero means "any direction" (the router may
 /// leave in any direction).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct SymbolPort {
     /// Position in symbol-local metres.
     pub pos: Vec2<f32>,
@@ -186,7 +187,7 @@ pub struct SymbolVariant {
 }
 
 /// Merge grouping of one port group of the owning element.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, DeriveLoad)]
 pub struct PortGroupDef {
     /// Groups of one element with the same merge-group number are merged and
     /// unmerged as one unit, while remaining separate terminals.

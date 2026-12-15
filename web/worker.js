@@ -307,6 +307,19 @@ async function main() {
   exports = instance.exports;
   memory = exports.memory;
 
+  const contentResponse = await fetch("./pkg/ccineud-behavior.zip");
+  if (!contentResponse.ok) {
+    throw new Error(`HTTP ${contentResponse.status}`);
+  }
+  const contentBytes = new Uint8Array(await contentResponse.arrayBuffer());
+  if (contentBytes.byteLength > 0) {
+    const ptr = exports.ccineud_server_content_reserve(contentBytes.byteLength);
+    if (ptr === 0) {
+      throw new Error("could not allocate the content staging buffer");
+    }
+    new Uint8Array(memory.buffer, ptr, contentBytes.byteLength).set(contentBytes);
+  }
+
   const status = exports.ccineud_server_start();
   if (status !== 0) {
     throw new Error(`ccineud_server_start failed (${status})`);

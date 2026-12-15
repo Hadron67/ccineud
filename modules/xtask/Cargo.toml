@@ -12,3 +12,7 @@ name = "xtask"
 path = "src/main.rs"
 
 [dependencies]
+ccineud-common = { path = "../common" }
+ccineud-main = { path = "../main" }
+ccineud-client = { path = "../client" }
+ccineud-pack = { path = "../pack" }

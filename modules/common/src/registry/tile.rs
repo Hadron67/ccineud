@@ -16,19 +16,22 @@
 //! terrain initialization is configured, and a [`MapPreset`] bundles a named set
 //! of finite regions for the "new document" menu.
 
+use ccineud_pack_macros::Load as DeriveLoad;
 use ccineud_util::math::{Rgba, Vec2};
 use ccineud_util::palette::PalettedContainerElem;
 
 use crate::registry::tag::TagSet;
 
-use super::{L10nKey, RegistryBuildError, RegistryKey};
+use ccineud_pack::registry::RegistryBuildError;
+
+use super::{L10nKey, RegistryKey};
 
 /// One terrain type.
 ///
 /// The stable key of the entry is its identifier (for example `tile.grassland`);
 /// `tile_states` is the number of visual variants the generator may pick from for
 /// one tile. A tile type with zero states is a content error.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct TileDef {
     /// Displayed name.
     pub display_name: RegistryKey<L10nKey>,
@@ -320,7 +323,7 @@ impl TileSource {
 /// `origin` and `size` describe an axis-aligned rectangle in absolute map
 /// coordinates; `source` initializes its cells. The runtime world stores the
 /// generated cells, not the source.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct MapRegion {
     /// Absolute map position of the region's `(0, 0)` cell.
     pub origin: Vec2<i32>,
@@ -336,7 +339,7 @@ pub struct MapRegion {
 /// only the finite terrain regions come from the preset. Presets are registry
 /// entries so that the "new document" menu is content-driven and every region
 /// source is validated against the tile table.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct MapPreset {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,

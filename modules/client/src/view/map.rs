@@ -1072,11 +1072,11 @@ mod tests {
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryKey, ResourcePack,
-        SCHEMA_VERSION,
+        BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::TerrainRegion;
     use ccineud_common::world::{ElementPortRef, World};
+    use ccineud_pack::registry::{Registry, RegistryBuilder};
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;
 

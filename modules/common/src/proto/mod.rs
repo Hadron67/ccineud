@@ -467,9 +467,10 @@ mod wire_tests {
     use crate::registry::element::ElementDef;
     use crate::registry::line::LineDef;
     use crate::registry::tile::TileStateId;
-    use crate::registry::{L10nKey, RegistryId, RegistryKey};
+    use crate::registry::{L10nKey, RegistryKey};
     use crate::world::terrain::{TerrainRegion, TileEdit};
     use crate::world::{DocId, DocumentStatus, Element, Line, Net, SimState};
+    use ccineud_pack::registry::RegistryId;
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode, Error as CodecError};
     use ccineud_util::math::Vec2;
@@ -865,13 +866,11 @@ mod wire_tests {
     }
 
     /// `NewDocument` embeds the document's behavior pack and its finite terrain.
-    #[cfg(feature = "content")]
     #[test]
     fn new_document_round_trips() {
-        use crate::content::{BuiltinContent, ContentSource};
         use crate::world::terrain::Terrain;
 
-        let behavior = BuiltinContent::new().build().unwrap();
+        let behavior = crate::test_support::builtin_behavior_pack();
         let message = ServerToClient::NewDocument {
             doc: DocId::new(0),
             behavior,

@@ -3226,19 +3226,18 @@ pub mod storage {
 mod tests {
     use std::collections::BTreeMap;
 
-    use ccineud_common::content::{BuiltinContent, ContentSource};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
     use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
     use ccineud_common::proto::s2c::{CommandResult, DocumentDelta, SaveOutcome, ServerToClient};
     use ccineud_common::proto::{DocumentIds, ObjId, ObjRef, RequestId, PROTOCOL_VERSION};
     use ccineud_common::registry::element::ElementDef;
-    use ccineud_common::registry::RegistryId;
     use ccineud_common::world::terrain::TerrainError;
     use ccineud_common::world::{
         DocId, Document, DocumentStatus, SharedDocumentPart, World, WorldError,
     };
     use ccineud_core::config::Config;
+    use ccineud_pack::registry::RegistryId;
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode};
     use ccineud_util::math::Vec2;
@@ -3247,7 +3246,7 @@ mod tests {
 
     use crate::clock::{TickInfo, TickRateManager};
     use crate::connection::ConnectionManager;
-    use crate::content::{BuiltinProvider, ContentPack, ContentProvider};
+    use crate::content::{ContentPack, ContentProvider, PackProvider};
     use crate::host::{ConnectionId, FileIoManager, Host, HostEvent};
     use crate::settings::Settings;
     use crate::world::{StepControl, WorldCircuit};
@@ -3258,7 +3257,7 @@ mod tests {
     type TestDocument = Document<ServerDocumentPart>;
 
     fn document() -> TestDocument {
-        let world = World::new(BuiltinContent::new().build().expect("builtin content"));
+        let world = World::new(crate::test_support::builtin_behavior_pack());
         let step = StepControl {
             max_dt_attempts: 0,
             transient_window_s: 0.0,
@@ -3950,7 +3949,7 @@ mod tests {
     }
 
     fn builtin_packs() -> Vec<ContentPack> {
-        let mut provider = BuiltinProvider::new();
+        let mut provider = PackProvider::single(crate::test_support::builtin_behavior_zip());
         provider.load().expect("the builtin pack loads")
     }
 

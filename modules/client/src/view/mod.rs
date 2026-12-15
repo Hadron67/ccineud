@@ -28,9 +28,9 @@ use ccineud_common::proto::s2c::{DiagnosticWire, Frame};
 use ccineud_common::proto::DocumentIds;
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
-use ccineud_common::registry::RegistryId;
 use ccineud_common::world::geometry::line_route;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
+use ccineud_pack::registry::RegistryId;
 use ccineud_ui::{
     Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx,
     Painter, Size, TextMetrics,
@@ -1482,10 +1482,10 @@ mod tests {
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryId, RegistryKey,
-        ResourcePack, SCHEMA_VERSION,
+        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::{Element, World};
+    use ccineud_pack::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
 

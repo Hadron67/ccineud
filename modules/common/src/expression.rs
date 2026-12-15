@@ -26,6 +26,8 @@ use std::fmt;
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError};
 
+pub(crate) mod compile;
+
 /// Static type of a value, a parameter declaration or an expression result.
 ///
 /// Numeric types are not implicitly interchangeable in declarations: an `I32`

@@ -34,6 +34,7 @@ path = "src/bin/server.rs"
 required-features = ["server"]
 
 [dependencies]
+ccineud-pack = { path = "../pack" }
 ccineud-client = { path = "../client", optional = true }
 ccineud-main = { path = "../main", optional = true }
 ccineud-common = { path = "../common", optional = true }

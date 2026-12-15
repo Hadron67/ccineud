@@ -1,0 +1,14 @@
+preset.flat:
+  name: "l10n.preset.flat.name"
+  tile_size_m: 10.0
+  regions:
+    - origin:
+        - 0
+        - 0
+      size:
+        - 16
+        - 16
+      source:
+        fixed:
+          key: "tile.grassland"
+          variant: 0

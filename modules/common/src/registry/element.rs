@@ -30,6 +30,7 @@
 //! anchor counts match `ports`, and a symbol variant is always renderable) are
 //! the client's binding checks, not behavior-pack validation.
 
+use ccineud_pack_macros::Load as DeriveLoad;
 use std::collections::HashSet;
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
@@ -48,7 +49,7 @@ use super::RegistryKey;
 /// Structural primitives wire external ports and device primitives together
 /// through internal networks; the casing of the device (which terminals are
 /// galvanically tied) is thus expressed in content, not in main.
-#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, DeriveLoad)]
 pub struct InternalNet(u16);
 
 impl InternalNet {
@@ -81,7 +82,7 @@ impl ccineud_util::io::Decode for InternalNet {
 }
 
 /// Whether a source primitive drives a voltage or a current.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveLoad)]
 pub enum SourceForm {
     /// Ideal voltage source.
     Voltage,
@@ -312,7 +313,7 @@ pub enum ElementPrimitive {
 /// simulation, the symbol anchors and the model anchors. A group with a single
 /// internal net is the common case; a group with several nets models a device
 /// whose phases share a casing node.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, DeriveLoad)]
 pub struct PortDef {
     /// Internal networks shorted together at this terminal.
     pub nets: HashSet<InternalNet>,
@@ -333,7 +334,7 @@ impl PortDef {
 /// The same index addresses the net slot of an element instance, the symbol anchor
 /// and the model external port; content must keep the three lists in the same
 /// order.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveLoad)]
 pub struct ElementPort(u16);
 
 impl ElementPort {
@@ -477,7 +478,7 @@ impl ElementDef {
 /// key of the [`ElementDef`] it describes. The behavior pack stores no reference
 /// to this entry: the client binds the element's definition, metadata, symbol and
 /// model by that same stable key.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct ElementMeta {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,

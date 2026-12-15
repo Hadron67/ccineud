@@ -2945,7 +2945,6 @@ fn issue_code_number(code: IssueCode) -> u16 {
 mod tests {
     use std::collections::HashSet;
 
-    use ccineud_common::content::{BuiltinContent, ContentSource};
     use ccineud_common::expression::{Function, FunctionType, Inst, Type, Value};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::s2c::{FrameTarget, Severity};
@@ -2955,13 +2954,14 @@ mod tests {
     };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryBuilder, SCHEMA_VERSION};
+    use ccineud_common::registry::{BehaviorPack, ContentHash, SCHEMA_VERSION};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
     use ccineud_core::config::Config;
     use ccineud_core::diag::{Diagnostic, IssueCode};
     use ccineud_core::model::ElementData;
     use ccineud_core::scheme::Scheme;
     use ccineud_core::world::Circuit;
+    use ccineud_pack::registry::RegistryBuilder;
     use ccineud_util::id::Id;
 
     use super::{CircuitBindings, OutputTarget, StepControl, WorldCircuit};
@@ -2984,7 +2984,7 @@ mod tests {
     }
 
     fn builtin_world() -> World {
-        World::new(BuiltinContent::new().build().expect("builtin content"))
+        World::new(crate::test_support::builtin_behavior_pack())
     }
 
     fn port(element: Id<ccineud_common::world::Element>, index: u16) -> ElementPortRef {

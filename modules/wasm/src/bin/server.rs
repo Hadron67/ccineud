@@ -8,7 +8,15 @@
 
 fn main() {}
 
-/// Creates the game from the built-in content pack.
+/// Reserves the behavior-pack staging buffer and returns its memory pointer.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_server_content_reserve(len: u32) -> u32 {
+    ccineud_wasm::server::content_reserve(len)
+}
+
+/// Creates the game from the staged behavior-pack archive.
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
 #[no_mangle]

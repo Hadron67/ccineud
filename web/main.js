@@ -260,6 +260,26 @@ async function main() {
     return;
   }
 
+  let resourceBytes;
+  try {
+    const response = await fetch("./pkg/ccineud-resource.zip");
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    resourceBytes = new Uint8Array(await response.arrayBuffer());
+  } catch (error) {
+    fail(`加载资源包失败：${error}`);
+    return;
+  }
+  if (resourceBytes.byteLength > 0) {
+    const ptr = call("ccineud_resource_reserve", resourceBytes.byteLength);
+    if (ptr === 0) {
+      fail("无法为资源包分配内存。");
+      return;
+    }
+    new Uint8Array(memory.buffer, ptr, resourceBytes.byteLength).set(resourceBytes);
+  }
+
   const size = applySize();
   const status = call("ccineud_init", size.width, size.height, scale);
   if (status !== 0) {

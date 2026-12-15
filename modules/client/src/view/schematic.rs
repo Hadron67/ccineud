@@ -15,9 +15,9 @@ use ccineud_common::registry::element::{ElementDef, ElementPort};
 use ccineud_common::registry::symbol::{
     DrawInst, StrokeStyle, SymbolVariant, TextAlign as SymbolTextAlign, TextLabel, TextPart,
 };
-use ccineud_common::registry::RegistryId;
 use ccineud_common::registry::{L10nKey, RegistryKey};
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
+use ccineud_pack::registry::RegistryId;
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -981,10 +981,10 @@ mod tests {
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryId, RegistryKey,
-        ResourcePack, SCHEMA_VERSION,
+        BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::{ElementPortRef, World};
+    use ccineud_pack::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::str::Str;

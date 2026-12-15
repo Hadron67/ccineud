@@ -72,6 +72,8 @@ const EXPECTED_EXPORTS = [
   "ccineud_worker_disconnected",
   "ccineud_input_reserve",
   "ccineud_input_message",
+  "ccineud_resource_reserve",
+  "ccineud_resource_replace",
 ];
 
 const EXPECTED_SERVER_IMPORTS = [
@@ -94,6 +96,7 @@ const EXPECTED_SERVER_EXPORTS = [
   "ccineud_server_file_written",
   "ccineud_server_files_listed",
   "ccineud_server_file_exists",
+  "ccineud_server_content_reserve",
 ];
 
 const PIXEL_WIDTH = 8;
@@ -440,6 +443,10 @@ async function run() {
   const front = await WebAssembly.instantiate(frontModule, { env });
   memory = front.exports.memory;
   const frontMemory = memory;
+  const resourceBytes = await readFile(join(here, "pkg/ccineud-resource.zip"));
+  const resourcePtr = front.exports.ccineud_resource_reserve(resourceBytes.byteLength);
+  assert(resourcePtr !== 0, "the resource staging buffer is reserved");
+  new Uint8Array(frontMemory.buffer, resourcePtr, resourceBytes.byteLength).set(resourceBytes);
 
   assert.equal(front.exports.ccineud_init(800, 600, 1), 0, "ccineud_init must succeed");
   assert.equal(front.exports.ccineud_frame(0), 0, "the first frame must succeed");
@@ -577,6 +584,10 @@ async function run() {
   serverMemory = serverInstance.exports.memory;
   const server = serverInstance.exports;
   assert.notEqual(frontMemory, serverMemory, "each instance owns its memory");
+  const contentBytes = await readFile(join(here, "pkg/ccineud-behavior.zip"));
+  const contentPtr = server.ccineud_server_content_reserve(contentBytes.byteLength);
+  assert(contentPtr !== 0, "the content staging buffer is reserved");
+  new Uint8Array(serverMemory.buffer, contentPtr, contentBytes.byteLength).set(contentBytes);
   assert.equal(server.ccineud_server_start(), 0, "ccineud_server_start must succeed");
   assert.equal(server.ccineud_server_connect(0), 0, "the server connection opens");
   let serverClock = 1000;

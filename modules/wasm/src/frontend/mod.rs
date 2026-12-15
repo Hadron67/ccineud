@@ -14,7 +14,6 @@ use std::sync::{Mutex, OnceLock};
 use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextRun, Viewport};
 use ccineud_client::host::{ClientEvent, ClientHost, CursorIcon};
 use ccineud_client::input::InputEvent;
-use ccineud_client::resources::builtin_pack;
 use ccineud_client::Client;
 use ccineud_ui::paint::{Size, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -99,6 +98,34 @@ struct Front {
 
 static FRONT: OnceLock<Mutex<Option<Front>>> = OnceLock::new();
 
+/// Staging buffer for the resource-pack archive supplied by the page.
+static RESOURCE_STAGING: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+
+/// Reserves the resource staging buffer and returns its wasm memory pointer.
+pub fn resource_reserve(len: u32) -> u32 {
+    let slot = RESOURCE_STAGING.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(_) => return 0,
+    };
+    let len = len as usize;
+    guard.clear();
+    guard.resize(len, 0);
+    if len == 0 {
+        return 0;
+    }
+    guard.as_mut_ptr() as usize as u32
+}
+
+fn take_staged_resource() -> Option<Box<[u8]>> {
+    let slot = RESOURCE_STAGING.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = slot.lock().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    Some(core::mem::take(&mut *guard).into_boxed_slice())
+}
+
 /// Runs `f` on the live front end, if there is one and the lock is healthy.
 fn with_front<R>(f: impl FnOnce(&mut Front) -> R) -> Option<R> {
     let slot = FRONT.get_or_init(|| Mutex::new(None));
@@ -128,10 +155,17 @@ pub fn init(width: f32, height: f32, scale: f32) -> u32 {
         Ok(renderer) => renderer,
         Err(()) => return abi::RENDERER_FAILED,
     };
+    let Some(resources) = take_staged_resource() else {
+        return abi::RESOURCE_FAILED;
+    };
+    let client = match Client::from_archive(&resources) {
+        Ok(client) => client,
+        Err(_) => return abi::RESOURCE_FAILED,
+    };
     let mut host = FrontHost::new(renderer);
     host.set_cursor(CursorIcon::Default);
     let front = Front {
-        client: Client::new(builtin_pack()),
+        client,
         host,
         input: Vec::new(),
         pending_events: vec![ClientEvent::Resized(Viewport {
@@ -147,6 +181,20 @@ pub fn init(width: f32, height: f32, scale: f32) -> u32 {
     };
     *guard = Some(front);
     abi::OK
+}
+
+/// Replaces the resource pack with the staged archive bytes.
+pub fn resource_replace() -> u32 {
+    let Some(bytes) = take_staged_resource() else {
+        return abi::RESOURCE_FAILED;
+    };
+    with_front(
+        |front| match front.client.replace_resource_archive(&bytes) {
+            Ok(()) => abi::OK,
+            Err(_) => abi::RESOURCE_FAILED,
+        },
+    )
+    .unwrap_or(abi::NOT_INITIALIZED)
 }
 
 /// Queues a new logical window size and display scale.

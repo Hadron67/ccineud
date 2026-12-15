@@ -10,9 +10,10 @@ use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort
 use ccineud_common::registry::tag::TagSet;
 use ccineud_common::registry::tile::TileRegistry;
 use ccineud_common::registry::{
-    BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryKey, ResourcePack, SCHEMA_VERSION,
+    BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
 };
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
+use ccineud_pack::registry::{Registry, RegistryBuilder};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 

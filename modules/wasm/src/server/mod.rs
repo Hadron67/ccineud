@@ -10,7 +10,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use ccineud_common::fs::{FileRequestId, FsApi, FsError, FsEvent};
-use ccineud_main::content::BuiltinProvider;
+use ccineud_main::content::PackProvider;
 use ccineud_main::game::Game;
 use ccineud_main::host::{ConnectionId, Host, HostEvent};
 use ccineud_main::settings::Settings;
@@ -59,7 +59,7 @@ impl FsApi for WasmHost {
 
 /// Everything one worker instance owns.
 struct Server {
-    game: Game<BuiltinProvider>,
+    game: Game<PackProvider>,
     host: WasmHost,
     /// Host events queued by `connect`/`disconnect`/`input_message` and consumed
     /// by the next tick.
@@ -73,6 +73,34 @@ struct Server {
 }
 
 static SERVER: OnceLock<Mutex<Option<Server>>> = OnceLock::new();
+
+/// Staging buffer for the behavior-pack archive supplied by the worker.
+static CONTENT_STAGING: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+
+/// Reserves the content staging buffer and returns its wasm memory pointer.
+pub fn content_reserve(len: u32) -> u32 {
+    let slot = CONTENT_STAGING.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(_) => return 0,
+    };
+    let len = len as usize;
+    guard.clear();
+    guard.resize(len, 0);
+    if len == 0 {
+        return 0;
+    }
+    guard.as_mut_ptr() as usize as u32
+}
+
+fn staged_content() -> Option<Box<[u8]>> {
+    let slot = CONTENT_STAGING.get_or_init(|| Mutex::new(Vec::new()));
+    let guard = slot.lock().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    Some(guard.clone().into_boxed_slice())
+}
 
 /// Runs `f` on the live server, if there is one and the lock is healthy.
 fn with_server<R>(f: impl FnOnce(&mut Server) -> R) -> Option<R> {
@@ -109,7 +137,10 @@ fn parse_names(bytes: &[u8]) -> Result<Vec<Box<str>>, FsError> {
 
 /// Builds the game from the built-in content pack.
 pub fn start() -> u32 {
-    let game = match Game::new(BuiltinProvider::new(), Settings::default()) {
+    let Some(bytes) = staged_content() else {
+        return START_FAILED;
+    };
+    let game = match Game::new(PackProvider::single(bytes), Settings::default()) {
         Ok(game) => game,
         Err(_) => return START_FAILED,
     };

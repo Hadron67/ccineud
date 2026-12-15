@@ -1,0 +1,10 @@
+[package]
+name = "ccineud-pack"
+description = "Archive, YAML and registry loading for ccineud content packs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ccineud-util = { path = "../util" }

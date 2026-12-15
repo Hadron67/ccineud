@@ -1,0 +1,1498 @@
+element.breaker:
+  name: "l10n.model.breaker.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.05
+        size:
+          - 1.4
+          - 1.0
+          - 0.1
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.65
+        size:
+          - 1.0
+          - 0.7
+          - 1.1
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - -0.3
+          - 0.0
+          - 1.1700001
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.3
+          - 0.0
+          - 1.55
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.3
+          - 0.0
+          - 1.1700001
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.3
+          - 0.0
+          - 1.55
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -0.44
+        - 0.0
+        - 1.55
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.44
+        - 0.0
+        - 1.55
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -0.7
+      - -0.5
+      - 0.0
+    upper:
+      - 0.7
+      - 0.5
+      - 1.6099999
+element.breaker.3p:
+  name: "l10n.model.breaker.3p.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.05
+        size:
+          - 2.0
+          - 1.2
+          - 0.1
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.7
+        size:
+          - 1.8
+          - 0.9
+          - 1.2
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - -0.9
+          - 0.0
+          - 1.27
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.9
+          - 0.0
+          - 1.6499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - -0.53999996
+          - 0.0
+          - 1.27
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.53999996
+          - 0.0
+          - 1.6499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - -0.18
+          - 0.0
+          - 1.27
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.18
+          - 0.0
+          - 1.6499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.17999995
+          - 0.0
+          - 1.27
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.17999995
+          - 0.0
+          - 1.6499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.53999996
+          - 0.0
+          - 1.27
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.53999996
+          - 0.0
+          - 1.6499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.9
+          - 0.0
+          - 1.27
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.9
+          - 0.0
+          - 1.6499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -1.04
+        - 0.0
+        - 1.6499999
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - -0.67999995
+        - 0.0
+        - 1.6499999
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - -0.32
+        - 0.0
+        - 1.6499999
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.31999993
+        - 0.0
+        - 1.6499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.67999995
+        - 0.0
+        - 1.6499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 1.04
+        - 0.0
+        - 1.6499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -1.04
+      - -0.6
+      - 0.0
+    upper:
+      - 1.04
+      - 0.6
+      - 1.7099998
+element.bus:
+  name: "l10n.model.bus.name"
+  primitives:
+    - cylinder:
+        base:
+          - -0.9
+          - 0.0
+          - 0.0
+        radius: 0.12
+        height: 2.0
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - cylinder:
+        base:
+          - 0.9
+          - 0.0
+          - 0.0
+        radius: 0.12
+        height: 2.0
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 2.05
+        size:
+          - 2.4
+          - 0.22
+          - 0.12
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - box:
+        center:
+          - -1.16
+          - 0.0
+          - 2.05
+        size:
+          - 0.16
+          - 0.3
+          - 0.22
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - box:
+        center:
+          - 1.16
+          - 0.0
+          - 2.05
+        size:
+          - 0.16
+          - 0.3
+          - 0.22
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -1.24
+        - 0.0
+        - 2.05
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 1.24
+        - 0.0
+        - 2.05
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -1.24
+      - -0.15
+      - 0.0
+    upper:
+      - 1.24
+      - 0.15
+      - 2.1599998
+element.generator:
+  name: "l10n.model.generator.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.1
+        size:
+          - 1.6
+          - 1.4
+          - 0.2
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - cylinder:
+        base:
+          - 0.0
+          - 0.0
+          - 0.2
+        radius: 0.8
+        height: 1.8
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - -0.5
+          - 0.0
+          - 1.97
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.5
+          - 0.0
+          - 2.35
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.5
+          - 0.0
+          - 1.97
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.5
+          - 0.0
+          - 2.35
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -0.64
+        - 0.0
+        - 2.35
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.64
+        - 0.0
+        - 2.35
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -0.8
+      - -0.8
+      - 0.0
+    upper:
+      - 0.8
+      - 0.8
+      - 2.4099998
+element.generator.delta:
+  name: "l10n.model.generator.delta.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.1
+        size:
+          - 1.8
+          - 1.4
+          - 0.2
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - cylinder:
+        base:
+          - 0.0
+          - 0.0
+          - 0.2
+        radius: 0.8
+        height: 1.6
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - -0.9
+          - 0.0
+          - 1.77
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.9
+          - 0.0
+          - 2.1499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.0
+          - 0.0
+          - 1.77
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 2.1499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.9
+          - 0.0
+          - 1.77
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.9
+          - 0.0
+          - 2.1499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -1.04
+        - 0.0
+        - 2.1499999
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.14
+        - 0.0
+        - 2.1499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 1.04
+        - 0.0
+        - 2.1499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+    - 2
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -1.04
+      - -0.8
+      - 0.0
+    upper:
+      - 1.04
+      - 0.8
+      - 2.2099998
+element.generator.star:
+  name: "l10n.model.generator.star.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.1
+        size:
+          - 1.8
+          - 1.4
+          - 0.2
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - cylinder:
+        base:
+          - 0.0
+          - 0.0
+          - 0.2
+        radius: 0.8
+        height: 1.6
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - -0.9
+          - 0.0
+          - 1.77
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.9
+          - 0.0
+          - 2.1499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - -0.3
+          - 0.0
+          - 1.77
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.3
+          - 0.0
+          - 2.1499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.29999995
+          - 0.0
+          - 1.77
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.29999995
+          - 0.0
+          - 2.1499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.89999986
+          - 0.0
+          - 1.77
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.89999986
+          - 0.0
+          - 2.1499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -1.04
+        - 0.0
+        - 2.1499999
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - -0.44
+        - 0.0
+        - 2.1499999
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.43999994
+        - 0.0
+        - 2.1499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 1.0399998
+        - 0.0
+        - 2.1499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+    - 2
+    - 3
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -1.04
+      - -0.8
+      - 0.0
+    upper:
+      - 1.0399998
+      - 0.8
+      - 2.2099998
+element.grounding:
+  name: "l10n.model.grounding.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.05
+        size:
+          - 0.7
+          - 0.7
+          - 0.1
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.55
+        size:
+          - 0.5
+          - 0.5
+          - 0.9
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - 0.0
+          - 0.0
+          - 0.97
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 1.3499999
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - 0.14
+        - 0.0
+        - 1.3499999
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -0.35
+      - -0.35
+      - 0.0
+    upper:
+      - 0.35
+      - 0.35
+      - 1.4099998
+element.load:
+  name: "l10n.model.load.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.05
+        size:
+          - 0.8
+          - 0.8
+          - 0.1
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.65
+        size:
+          - 0.7
+          - 0.7
+          - 1.1
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - -0.25
+          - 0.0
+          - 1.1700001
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.25
+          - 0.0
+          - 1.55
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.25
+          - 0.0
+          - 1.1700001
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.25
+          - 0.0
+          - 1.55
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -0.39
+        - 0.0
+        - 1.55
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.39
+        - 0.0
+        - 1.55
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -0.4
+      - -0.4
+      - 0.0
+    upper:
+      - 0.4
+      - 0.4
+      - 1.6099999
+element.transformer.dyn11:
+  name: "l10n.model.transformer.dyn11.name"
+  primitives:
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.05
+        size:
+          - 2.3
+          - 1.3
+          - 0.1
+        color:
+          - 150
+          - 152
+          - 148
+          - 255
+    - box:
+        center:
+          - 0.0
+          - 0.0
+          - 0.75
+        size:
+          - 2.0
+          - 1.0
+          - 1.3
+        color:
+          - 108
+          - 120
+          - 132
+          - 255
+    - cylinder:
+        base:
+          - -0.9
+          - 0.0
+          - 1.37
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.9
+          - 0.0
+          - 1.75
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - -0.6
+          - 0.0
+          - 1.37
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.6
+          - 0.0
+          - 1.75
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - -0.3
+          - 0.0
+          - 1.37
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -0.3
+          - 0.0
+          - 1.75
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - -5.9604645e-8
+          - 0.0
+          - 1.37
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - -5.9604645e-8
+          - 0.0
+          - 1.75
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.29999995
+          - 0.0
+          - 1.37
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.29999995
+          - 0.0
+          - 1.75
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.6
+          - 0.0
+          - 1.37
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.6
+          - 0.0
+          - 1.75
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+    - cylinder:
+        base:
+          - 0.89999986
+          - 0.0
+          - 1.37
+        radius: 0.11
+        height: 0.32
+        color:
+          - 126
+          - 92
+          - 74
+          - 255
+    - box:
+        center:
+          - 0.89999986
+          - 0.0
+          - 1.75
+        size:
+          - 0.28
+          - 0.22
+          - 0.12
+        color:
+          - 176
+          - 104
+          - 48
+          - 255
+  port_defs:
+    - position:
+        - -1.04
+        - 0.0
+        - 1.75
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - -0.74
+        - 0.0
+        - 1.75
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - -0.44
+        - 0.0
+        - 1.75
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - -0.14000006
+        - 0.0
+        - 1.75
+      normal:
+        - -1.0
+        - 0.0
+        - 0.0
+      direction:
+        - -1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.43999994
+        - 0.0
+        - 1.75
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 0.74
+        - 0.0
+        - 1.75
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+    - position:
+        - 1.0399998
+        - 0.0
+        - 1.75
+      normal:
+        - 1.0
+        - 0.0
+        - 0.0
+      direction:
+        - 1.0
+        - 0.0
+        - 0.0
+  external_ports:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+  waypoint_ports: []
+  bounds:
+    lower:
+      - -1.15
+      - -0.65
+      - 0.0
+    upper:
+      - 1.15
+      - 0.65
+      - 1.81

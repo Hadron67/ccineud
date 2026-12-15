@@ -4,12 +4,12 @@
 //! client decodes encoded `ServerToClient` messages, drives its widget tree
 //! through real pointer clicks and encodes the requests those clicks produce.
 
+mod support;
+
 use ccineud_client::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex, Viewport};
 use ccineud_client::host::{ClientEvent, ClientHost, CursorIcon};
 use ccineud_client::input::InputEvent;
-use ccineud_client::resources::builtin_pack;
 use ccineud_client::Client;
-use ccineud_common::content::{BuiltinContent, ContentSource};
 use ccineud_common::proto::buffer::ChannelBuffer;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::{CommandResult, SaveOutcome, ServerToClient};
@@ -133,7 +133,7 @@ fn flat_presets() -> Vec<PresetInfo> {
 #[test]
 fn the_welcome_list_shows_file_names_and_opens_the_clicked_path() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     let list_id = ready(&mut client, &mut host);
 
     host.texts.clear();
@@ -168,7 +168,7 @@ fn the_welcome_list_shows_file_names_and_opens_the_clicked_path() {
         })
         .expect("the clicked entry sends its exact path");
 
-    let pack = BuiltinContent.build().expect("the built-in content builds");
+    let pack = support::builtin_behavior_pack();
     let doc = DocId::new(1);
     client.main_loop(
         &mut host,
@@ -208,7 +208,7 @@ fn the_welcome_list_shows_file_names_and_opens_the_clicked_path() {
 #[test]
 fn a_failed_open_shows_a_message_and_refreshes_the_list() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     let list_id = ready(&mut client, &mut host);
     client.main_loop(
         &mut host,
@@ -283,7 +283,7 @@ fn a_failed_open_shows_a_message_and_refreshes_the_list() {
 #[test]
 fn a_new_document_is_auto_saved_and_retried_after_a_failed_first_save() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     let list_id = ready(&mut client, &mut host);
 
     client.main_loop(
@@ -347,7 +347,7 @@ fn a_new_document_is_auto_saved_and_retried_after_a_failed_first_save() {
         })
         .expect("confirming sends NewDocument");
 
-    let pack = BuiltinContent.build().expect("the built-in content builds");
+    let pack = support::builtin_behavior_pack();
     let doc = DocId::new(1);
     client.main_loop(
         &mut host,
@@ -438,7 +438,7 @@ fn a_new_document_is_auto_saved_and_retried_after_a_failed_first_save() {
 #[test]
 fn list_refreshes_are_merged_while_one_request_is_in_flight() {
     let mut host = RecordingHost::default();
-    let mut client = Client::new(builtin_pack());
+    let mut client = support::builtin_client();
     let list_id = ready(&mut client, &mut host);
 
     client.main_loop(

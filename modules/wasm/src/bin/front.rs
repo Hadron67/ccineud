@@ -17,6 +17,22 @@ pub extern "C" fn ccineud_init(width: f32, height: f32, scale: f32) -> u32 {
     ccineud_wasm::frontend::init(width, height, scale)
 }
 
+/// Reserves the resource-pack staging buffer and returns its memory pointer.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_resource_reserve(len: u32) -> u32 {
+    ccineud_wasm::frontend::resource_reserve(len)
+}
+
+/// Replaces the active resource pack with the staged archive.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn ccineud_resource_replace() -> u32 {
+    ccineud_wasm::frontend::resource_replace()
+}
+
 /// Replaces the logical window size and display scale.
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]

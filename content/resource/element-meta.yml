@@ -1,0 +1,27 @@
+element.breaker:
+  name: "l10n.element.breaker.name"
+  desc: "l10n.element.breaker.desc"
+element.breaker.3p:
+  name: "l10n.element.breaker.3p.name"
+  desc: "l10n.element.breaker.3p.desc"
+element.bus:
+  name: "l10n.element.bus.name"
+  desc: "l10n.element.bus.desc"
+element.generator:
+  name: "l10n.element.generator.name"
+  desc: "l10n.element.generator.desc"
+element.generator.delta:
+  name: "l10n.element.generator.delta.name"
+  desc: "l10n.element.generator.delta.desc"
+element.generator.star:
+  name: "l10n.element.generator.star.name"
+  desc: "l10n.element.generator.star.desc"
+element.grounding:
+  name: "l10n.element.grounding.name"
+  desc: "l10n.element.grounding.desc"
+element.load:
+  name: "l10n.element.load.name"
+  desc: "l10n.element.load.desc"
+element.transformer.dyn11:
+  name: "l10n.element.transformer.dyn11.name"
+  desc: "l10n.element.transformer.dyn11.desc"

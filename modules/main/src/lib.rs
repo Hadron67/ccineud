@@ -48,3 +48,6 @@ pub mod game;
 pub mod host;
 pub mod settings;
 pub mod world;
+
+#[cfg(test)]
+pub(crate) mod test_support;

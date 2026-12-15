@@ -325,13 +325,13 @@ mod tests {
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistryBuilder, TileStateId};
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryId, RegistryKey,
-        SCHEMA_VERSION,
+        BehaviorPack, ContentHash, L10nKey, RegistryKey, SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::{TerrainError, TerrainRegion, TileEdit, TilePos};
     use ccineud_common::world::{
         Element, ElementPortRef, Line, Net, WaypointNodeRef, WaypointPortRef, World, WorldError,
     };
+    use ccineud_pack::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;

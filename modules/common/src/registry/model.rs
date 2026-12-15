@@ -14,6 +14,7 @@
 //! through the output port. Position, normal and direction are model-local; the
 //! world transform of the object maps them into the world.
 
+use ccineud_pack_macros::Load as DeriveLoad;
 use ccineud_util::io::Error as CodecError;
 use ccineud_util::math::{Rgba, Vec2};
 
@@ -24,7 +25,7 @@ use super::L10nKey;
 use super::RegistryKey;
 
 /// One model primitive.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub enum ModelShape {
     /// Vertical extrusion of a closed 2D outline between `base` and
     /// `base + height`.
@@ -72,7 +73,7 @@ pub enum ModelShape {
 }
 
 /// The attachment point of one external port or waypoint side on a model.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct ModelPort {
     /// Position in model-local metres.
     pub position: Vec3<f32>,
@@ -84,7 +85,7 @@ pub struct ModelPort {
 }
 
 /// Index of one [`ModelPort`] inside [`Model3DDef::port_defs`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveLoad)]
 pub struct ModelPortId(u16);
 
 impl ModelPortId {
@@ -100,7 +101,7 @@ impl ModelPortId {
 }
 
 /// One 3D model.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct Model3DDef {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,

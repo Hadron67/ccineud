@@ -25,7 +25,8 @@ pub mod view;
 pub mod workspace;
 
 use ccineud_common::proto::buffer::PacketLimits;
-use ccineud_common::registry::ResourcePack;
+use ccineud_common::registry::{ContentHash, ResourcePack};
+use ccineud_pack::error::PackError;
 
 use crate::gfx::Viewport;
 use crate::host::{ClientEvent, ClientHost};
@@ -39,6 +40,10 @@ pub struct Client {
     resources: Resources,
     shell: Shell,
     viewport: Viewport,
+    resource_archive: Option<Box<[u8]>>,
+    resource_cache: Vec<(ContentHash, ResourcePack)>,
+    current_interface: Option<ContentHash>,
+    failed_interface: Option<ContentHash>,
 }
 
 impl Client {
@@ -49,7 +54,37 @@ impl Client {
             resources: Resources::new(resources),
             shell: Shell::new(),
             viewport: Viewport::default(),
+            resource_archive: None,
+            resource_cache: Vec::new(),
+            current_interface: None,
+            failed_interface: None,
         }
+    }
+
+    /// Builds a client from a resource-pack archive supplied by the host.
+    ///
+    /// Only the tables that do not depend on a behavior interface are loaded
+    /// eagerly; symbol models are loaded and cached per behavior interface as
+    /// documents arrive.
+    pub fn from_archive(bytes: &[u8]) -> Result<Client, PackError> {
+        let base = resources::load_resource_pack_base(bytes)?;
+        let mut client = Client::new(base);
+        client.resource_archive = Some(bytes.to_vec().into_boxed_slice());
+        Ok(client)
+    }
+
+    /// Replaces the whole resource-pack archive.
+    ///
+    /// The new archive is loaded as the base pack first; a failure leaves the
+    /// previous pack and its cached interface results untouched.
+    pub fn replace_resource_archive(&mut self, bytes: &[u8]) -> Result<(), PackError> {
+        let base = resources::load_resource_pack_base(bytes)?;
+        self.resource_archive = Some(bytes.to_vec().into_boxed_slice());
+        self.resource_cache.clear();
+        self.current_interface = None;
+        self.failed_interface = None;
+        self.resources.replace(base);
+        Ok(())
     }
 
     /// Replaces the session packet limits.
@@ -57,9 +92,43 @@ impl Client {
         self.session.set_limits(limits);
     }
 
-    /// Replaces the whole resource pack.
+    /// Replaces the whole resource pack with an already built value.
     pub fn set_resource_pack(&mut self, pack: ResourcePack) {
         self.resources.replace(pack);
+        self.resource_archive = None;
+        self.resource_cache.clear();
+        self.current_interface = None;
+        self.failed_interface = None;
+    }
+
+    fn sync_resources(&mut self) {
+        let Some(behavior) = self.shell.active_behavior() else {
+            return;
+        };
+        let key = behavior.content_hash;
+        if self.current_interface == Some(key) || self.failed_interface == Some(key) {
+            return;
+        }
+        if let Some((_, pack)) = self.resource_cache.iter().find(|(hash, _)| *hash == key) {
+            let pack = pack.clone();
+            self.resources.replace(pack);
+            self.current_interface = Some(key);
+            return;
+        }
+        let Some(archive) = self.resource_archive.as_deref() else {
+            return;
+        };
+        let loaded = resources::load_resource_pack(archive, behavior);
+        match loaded {
+            Ok(pack) => {
+                self.resource_cache.push((key, pack.clone()));
+                self.resources.replace(pack);
+                self.current_interface = Some(key);
+            }
+            Err(_) => {
+                self.failed_interface = Some(key);
+            }
+        }
     }
 
     /// Runs one display frame in this fixed order:
@@ -103,6 +172,7 @@ impl Client {
             }
         }
 
+        self.sync_resources();
         host.begin_frame(self.viewport);
         let viewport = self.viewport;
         self.shell

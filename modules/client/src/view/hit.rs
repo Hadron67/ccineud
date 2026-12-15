@@ -308,12 +308,12 @@ mod tests {
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryKey, ResourcePack,
-        SCHEMA_VERSION,
+        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::geometry::{element_port_anchor, line_route};
     use ccineud_common::world::terrain::{TerrainRegion, TilePos};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
+    use ccineud_pack::registry::{Registry, RegistryBuilder};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;

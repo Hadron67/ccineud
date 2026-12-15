@@ -1,0 +1,1475 @@
+element.breaker:
+  name: "l10n.symbol.breaker.name"
+  variants:
+    - shapes:
+        - draw_insts:
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - -1.0
+                - 0.0
+            - line_to:
+                - -0.3
+                - 0.0
+            - move_to:
+                - 0.3
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - -0.3
+                - -0.3
+            - line_to:
+                - 0.3
+                - -0.3
+            - line_to:
+                - 0.3
+                - 0.3
+            - line_to:
+                - -0.3
+                - 0.3
+            - line_to:
+                - -0.3
+                - -0.3
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.3
+        max:
+          - 1.0
+          - 0.3
+  port_group:
+    - 0
+    - 1
+  port_group_def:
+    - merge_group: 0
+    - merge_group: 1
+element.breaker.3p:
+  name: "l10n.symbol.breaker.3p.name"
+  variants:
+    - predicate: "merged(0)"
+      shapes:
+        - draw_insts:
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - -0.3
+                - -0.3
+            - line_to:
+                - 0.3
+                - -0.3
+            - line_to:
+                - 0.3
+                - 0.3
+            - line_to:
+                - -0.3
+                - 0.3
+            - line_to:
+                - -0.3
+                - -0.3
+            - "end_path"
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.3
+        max:
+          - 1.0
+          - 0.3
+    - shapes:
+        - draw_insts:
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - -0.3
+                - -0.65
+            - line_to:
+                - 0.3
+                - -0.65
+            - line_to:
+                - 0.3
+                - 0.65
+            - line_to:
+                - -0.3
+                - 0.65
+            - line_to:
+                - -0.3
+                - -0.65
+            - "end_path"
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.5
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - -0.5
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.5
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - -0.5
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.5
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - -0.5
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.5
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - -0.5
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.65
+        max:
+          - 1.0
+          - 0.65
+  port_group:
+    - 0
+    - 0
+    - 0
+    - 1
+    - 1
+    - 1
+  port_group_def:
+    - merge_group: 0
+    - merge_group: 0
+element.bus:
+  name: "l10n.symbol.bus.name"
+  variants:
+    - shapes:
+        - draw_insts:
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.14
+            - move_to:
+                - -1.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+            - circle:
+                centre:
+                  - -1.0
+                  - 0.0
+                radius: 0.08
+                fill:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+            - circle:
+                centre:
+                  - 1.0
+                  - 0.0
+                radius: 0.08
+                fill:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.08
+          - -0.08
+        max:
+          - 1.08
+          - 0.08
+  port_group:
+    - 0
+    - 1
+  port_group_def:
+    - merge_group: 0
+    - merge_group: 1
+element.generator:
+  name: "l10n.symbol.generator.name"
+  variants:
+    - shapes:
+        - draw_insts:
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - -1.0
+                - 0.0
+            - line_to:
+                - -0.4
+                - 0.0
+            - move_to:
+                - 0.4
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+            - circle:
+                centre:
+                  - 0.0
+                  - 0.0
+                radius: 0.4
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - text:
+                pos:
+                  - 0.0
+                  - 0.0
+                size: 0.42
+                align: "center"
+                label:
+                  parts:
+                    - l10n: "l10n.symbol.generator.glyph"
+                color:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.42
+        max:
+          - 1.0
+          - 0.42
+  port_group:
+    - 0
+    - 1
+  port_group_def:
+    - merge_group: 0
+    - merge_group: 1
+element.generator.delta:
+  name: "l10n.symbol.generator.delta.name"
+  variants:
+    - predicate: "merged(0)"
+      shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - 0.0
+                  - 0.0
+                radius: 0.4
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - text:
+                pos:
+                  - 0.0
+                  - 0.0
+                size: 0.42
+                align: "center"
+                label:
+                  parts:
+                    - l10n: "l10n.symbol.generator.delta.glyph"
+                color:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.42
+        max:
+          - 0.42
+          - 0.42
+    - shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - 0.0
+                  - 0.0
+                radius: 0.4
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - text:
+                pos:
+                  - 0.0
+                  - 0.0
+                size: 0.42
+                align: "center"
+                label:
+                  parts:
+                    - l10n: "l10n.symbol.generator.delta.glyph"
+                color:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - -0.6
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - -0.6
+          direction:
+            - -1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.6
+        max:
+          - 0.42
+          - 0.6
+  port_group:
+    - 0
+    - 0
+    - 0
+  port_group_def:
+    - merge_group: 0
+element.generator.star:
+  name: "l10n.symbol.generator.star.name"
+  variants:
+    - predicate: "merged(0)"
+      shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - 0.0
+                  - 0.0
+                radius: 0.4
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - text:
+                pos:
+                  - 0.0
+                  - 0.0
+                size: 0.42
+                align: "center"
+                label:
+                  parts:
+                    - l10n: "l10n.symbol.generator.star.glyph"
+                color:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.42
+        max:
+          - 1.0
+          - 0.42
+    - predicate: "merged(1)"
+      shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - 0.0
+                  - 0.0
+                radius: 0.4
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - text:
+                pos:
+                  - 0.0
+                  - 0.0
+                size: 0.42
+                align: "center"
+                label:
+                  parts:
+                    - l10n: "l10n.symbol.generator.star.glyph"
+                color:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - -0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - -0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.6
+        max:
+          - 1.0
+          - 0.6
+    - shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - 0.0
+                  - 0.0
+                radius: 0.4
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - text:
+                pos:
+                  - 0.0
+                  - 0.0
+                size: 0.42
+                align: "center"
+                label:
+                  parts:
+                    - l10n: "l10n.symbol.generator.star.glyph"
+                color:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - -0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - -0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.6
+        max:
+          - 1.0
+          - 0.6
+  port_group:
+    - 0
+    - 0
+    - 0
+    - 1
+  port_group_def:
+    - merge_group: 0
+    - merge_group: 1
+element.grounding:
+  name: "l10n.symbol.grounding.name"
+  variants:
+    - shapes:
+        - draw_insts:
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 1.0
+            - line_to:
+                - 0.0
+                - -0.2
+            - move_to:
+                - -0.35
+                - -0.2
+            - line_to:
+                - 0.35
+                - -0.2
+            - move_to:
+                - -0.22
+                - -0.36
+            - line_to:
+                - 0.22
+                - -0.36
+            - move_to:
+                - -0.1
+                - -0.52
+            - line_to:
+                - 0.1
+                - -0.52
+            - "end_path"
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 1.0
+            - line_to:
+                - 0.0
+                - 1.0
+            - "end_path"
+      ports:
+        - pos:
+            - 0.0
+            - 1.0
+          direction:
+            - 0.0
+            - 1.0
+      bounds:
+        min:
+          - -0.35
+          - -0.52
+        max:
+          - 0.35
+          - 1.0
+  port_group:
+    - 0
+  port_group_def:
+    - merge_group: 0
+element.load:
+  name: "l10n.symbol.load.name"
+  variants:
+    - shapes:
+        - draw_insts:
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - -1.0
+                - 0.0
+            - line_to:
+                - -0.15
+                - 0.0
+            - move_to:
+                - 0.15
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - "end_path"
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+                fill:
+                  - 32
+                  - 32
+                  - 32
+                  - 255
+            - move_to:
+                - -0.3
+                - 0.35
+            - line_to:
+                - 0.3
+                - 0.35
+            - line_to:
+                - 0.0
+                - -0.35
+            - line_to:
+                - -0.3
+                - 0.35
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -0.35
+        max:
+          - 1.0
+          - 0.35
+  port_group:
+    - 0
+    - 1
+  port_group_def:
+    - merge_group: 0
+    - merge_group: 1
+element.transformer.dyn11:
+  name: "l10n.symbol.transformer.dyn11.name"
+  variants:
+    - predicate: "merged(0)"
+      shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - -0.25
+                  - 0.0
+                radius: 0.3
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - circle:
+                centre:
+                  - 0.25
+                  - 0.0
+                radius: 0.3
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - -1.2
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - -1.2
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -1.2
+        max:
+          - 1.0
+          - 0.3
+    - predicate: "merged(2)"
+      shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - -0.25
+                  - 0.0
+                radius: 0.3
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - circle:
+                centre:
+                  - 0.25
+                  - 0.0
+                radius: 0.3
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - -0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - -0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - -1.2
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - -0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.6
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - -0.6
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - -1.2
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -1.2
+        max:
+          - 1.0
+          - 0.6
+    - shapes:
+        - draw_insts:
+            - circle:
+                centre:
+                  - -0.25
+                  - 0.0
+                radius: 0.3
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - circle:
+                centre:
+                  - 0.25
+                  - 0.0
+                radius: 0.3
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - begin_path:
+                stroke:
+                  color:
+                    - 32
+                    - 32
+                    - 32
+                    - 255
+                  width: 0.06
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - -1.0
+                - -0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - 0.0
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - -0.6
+            - move_to:
+                - 0.0
+                - 0.0
+            - line_to:
+                - 1.0
+                - -1.2
+            - "end_path"
+      ports:
+        - pos:
+            - -1.0
+            - 0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - 0.0
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - -1.0
+            - -0.6
+          direction:
+            - -1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.6
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - 0.0
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - -0.6
+          direction:
+            - 1.0
+            - 0.0
+        - pos:
+            - 1.0
+            - -1.2
+          direction:
+            - 1.0
+            - 0.0
+      bounds:
+        min:
+          - -1.0
+          - -1.2
+        max:
+          - 1.0
+          - 0.6
+  port_group:
+    - 0
+    - 0
+    - 0
+    - 1
+    - 1
+    - 1
+    - 2
+  port_group_def:
+    - merge_group: 0
+    - merge_group: 0
+    - merge_group: 1

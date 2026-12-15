@@ -110,6 +110,68 @@ fn parse_port(args: &[String]) -> Result<u16, String> {
     Ok(port)
 }
 
+/// Reads every file below `root` as a sorted archive member.
+fn collect_entries(
+    root: &Path,
+    current: &Path,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let mut children: Vec<PathBuf> = fs::read_dir(root.join(current))
+        .map_err(|error| format!("cannot read {}: {error}", root.join(current).display()))?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|error| format!("cannot read directory entry: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    children.sort();
+    for path in children {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "content entry is outside its root".to_owned())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if path.is_dir() {
+            collect_entries(root, Path::new(&relative), entries)?;
+        } else {
+            let bytes = fs::read(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            entries.push((relative, bytes));
+        }
+    }
+    Ok(())
+}
+
+/// Packs a content directory into a stored ZIP archive.
+fn pack_directory(root: &Path) -> Result<Vec<u8>, String> {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    collect_entries(root, Path::new(""), &mut entries)?;
+    let borrowed: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    ccineud_pack::zip::write_stored(&borrowed).map_err(|error| error.to_string())
+}
+
+/// Packs, validates and writes the built-in content archives.
+fn package_content() -> Result<(), String> {
+    let root = root();
+    let behavior = pack_directory(&root.join("content/behavior"))?;
+    let resource = pack_directory(&root.join("content/resource"))?;
+    let file: ccineud_main::content::BehaviorPackFile =
+        ccineud_pack::load(&behavior, ccineud_common::load::BehaviorContext::new())
+            .map_err(|error| format!("behavior pack: {error}"))?;
+    ccineud_client::resources::load_resource_pack(&resource, &file.behavior)
+        .map_err(|error| format!("resource pack: {error}"))?;
+    fs::create_dir_all(package_directory())
+        .map_err(|error| format!("could not create web/pkg: {error}"))?;
+    fs::write(package_directory().join("ccineud-behavior.zip"), behavior)
+        .map_err(|error| format!("could not write behavior archive: {error}"))?;
+    fs::write(package_directory().join("ccineud-resource.zip"), resource)
+        .map_err(|error| format!("could not write resource archive: {error}"))?;
+    Ok(())
+}
+
 /// Compiles the two wasm binaries in separate builds and copies them next to
 /// the page.
 ///
@@ -122,6 +184,7 @@ fn parse_port(args: &[String]) -> Result<u16, String> {
 /// target directory therefore overwrites and recompiles their artifacts on
 /// every alternating build, so each feature gets its own target directory.
 fn build() -> Result<(), String> {
+    package_content()?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     for (feature, name) in [
         ("front", "ccineud-front.wasm"),

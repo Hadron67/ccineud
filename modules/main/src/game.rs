@@ -115,7 +115,7 @@ impl<R: ContentProvider> Game<R> {
     /// loaded game. The workspace starts empty, the session table has no
     /// connections and the loop clock is unset until the first clock event.
     pub fn new(mut source: R, settings: Settings) -> Result<Self, ContentLoadError> {
-        let packs = source.load().map_err(ContentLoadError::Build)?;
+        let packs = source.load()?;
         validate_packs(&packs)?;
         Ok(Game {
             clock: TickRateManager::default(),
@@ -146,7 +146,7 @@ impl<R: ContentProvider> Game<R> {
     /// new list is used by later document creation and is announced to every
     /// ready session. The client reloads its resource pack independently.
     pub fn reload_content(&mut self) -> Result<(), ContentLoadError> {
-        let packs = self.reg_provider.load().map_err(ContentLoadError::Build)?;
+        let packs = self.reg_provider.load()?;
         validate_packs(&packs)?;
         let content = catalog(&packs);
         self.packs = packs;

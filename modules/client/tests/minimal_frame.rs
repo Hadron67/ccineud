@@ -10,7 +10,8 @@ use ccineud_client::Client;
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::symbol::OneLineModelDef;
-use ccineud_common::registry::{L10nKey, Registry, ResourcePack};
+use ccineud_common::registry::{L10nKey, ResourcePack};
+use ccineud_pack::registry::Registry;
 use ccineud_ui::{Size, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
 

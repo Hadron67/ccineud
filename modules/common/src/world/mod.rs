@@ -73,7 +73,8 @@ use crate::math::{SchematicPlacement, Transform};
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
 use crate::registry::tile::{MapPreset, TileSource};
-use crate::registry::{BehaviorPack, RegistryId};
+use crate::registry::BehaviorPack;
+use ccineud_pack::registry::RegistryId;
 
 use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 
@@ -2032,7 +2033,8 @@ mod tests {
     use crate::registry::element::ElementDef;
     use crate::registry::tag::TagSet;
     use crate::registry::tile::{TileRegistry, TileStateId};
-    use crate::registry::{BehaviorPack, ContentHash, Registry, RegistryId, SCHEMA_VERSION};
+    use crate::registry::{BehaviorPack, ContentHash, SCHEMA_VERSION};
+    use ccineud_pack::registry::{Registry, RegistryId};
 
     fn empty_behavior_pack() -> BehaviorPack {
         BehaviorPack {
@@ -2049,8 +2051,8 @@ mod tests {
     fn box_world(
         lower: crate::math::Vec3<f32>,
         upper: crate::math::Vec3<f32>,
-    ) -> (World, crate::registry::RegistryId<ElementDef>) {
-        let mut elements = crate::registry::RegistryBuilder::new();
+    ) -> (World, ccineud_pack::registry::RegistryId<ElementDef>) {
+        let mut elements = ccineud_pack::registry::RegistryBuilder::new();
         elements.add(
             "test.box",
             ElementDef {
@@ -2233,14 +2235,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "content")]
     fn an_edited_world_round_trips_byte_for_byte() {
         use super::{ElementPortRef, Transform};
-        use crate::content::{BuiltinContent, ContentSource};
         use crate::math::SchematicPlacement;
         use crate::registry::element::ElementPort;
 
-        let pack = BuiltinContent::new().build().unwrap();
+        let pack = crate::test_support::builtin_behavior_pack();
         let bus = pack.element_def.find("element.bus").unwrap();
         let load = pack.element_def.find("element.load").unwrap();
         let overhead = pack.line_def.find("line.overhead").unwrap();
@@ -2490,7 +2490,7 @@ impl Decode for SharedDocumentPart {
     }
 }
 
-#[cfg(all(test, feature = "content"))]
+#[cfg(test)]
 mod edit_tests {
     use std::collections::HashSet;
 
@@ -2498,20 +2498,18 @@ mod edit_tests {
     use ccineud_util::palette::PalettedContainer;
 
     use super::{ElementPortRef, Transform, WaypointNodeRef, WaypointPortRef, World, WorldError};
-    use crate::content::{BuiltinContent, ContentSource};
     use crate::expression::{Function, FunctionType, Inst, Type};
     use crate::math::SchematicPlacement;
     use crate::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
     use crate::registry::line::{Characteristics, LineDef};
     use crate::registry::tag::TagSet;
     use crate::registry::tile::{TileRegistry, TileStateId};
-    use crate::registry::{
-        BehaviorPack, ContentHash, L10nKey, Registry, RegistryBuilder, RegistryKey, SCHEMA_VERSION,
-    };
+    use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, SCHEMA_VERSION};
     use crate::world::terrain::{TerrainError, TerrainRegion, TileEdit, TilePos};
+    use ccineud_pack::registry::{Registry, RegistryBuilder};
 
     fn builtin_world() -> (World, RegistryKeyProxies) {
-        let pack = BuiltinContent::new().build().unwrap();
+        let pack = crate::test_support::builtin_behavior_pack();
         let proxies = RegistryKeyProxies {
             bus: pack.element_def.find("element.bus").unwrap(),
             load: pack.element_def.find("element.load").unwrap(),
@@ -2521,9 +2519,9 @@ mod edit_tests {
     }
 
     struct RegistryKeyProxies {
-        bus: crate::registry::RegistryId<ElementDef>,
-        load: crate::registry::RegistryId<ElementDef>,
-        overhead: crate::registry::RegistryId<LineDef>,
+        bus: ccineud_pack::registry::RegistryId<ElementDef>,
+        load: ccineud_pack::registry::RegistryId<ElementDef>,
+        overhead: ccineud_pack::registry::RegistryId<LineDef>,
     }
 
     fn terminal(element: super::Id<super::Element>, port: u16) -> ElementPortRef {
@@ -2615,7 +2613,7 @@ mod edit_tests {
 
     #[test]
     fn terrain_preset_edits_and_regions_round_trip() {
-        let pack = BuiltinContent::new().build().unwrap();
+        let pack = crate::test_support::builtin_behavior_pack();
         let preset = pack
             .map_preset
             .get(pack.map_preset.find("preset.flat").unwrap())
@@ -2804,8 +2802,8 @@ mod edit_tests {
 
     fn waypoint_world() -> (
         World,
-        crate::registry::RegistryId<ElementDef>,
-        crate::registry::RegistryId<LineDef>,
+        ccineud_pack::registry::RegistryId<ElementDef>,
+        ccineud_pack::registry::RegistryId<LineDef>,
     ) {
         let mut elements = RegistryBuilder::new();
         elements.add(

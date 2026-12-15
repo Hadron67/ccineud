@@ -1,0 +1,11 @@
+line.overhead:
+  name: "l10n.line.overhead.name"
+  desc: "l10n.line.overhead.desc"
+  tags: []
+  params: []
+  outputs: []
+  characteristics:
+    resistance: "(length * 0.0001)"
+    l: "(length * 1e-6)"
+    shunt_capacitance: "0.0"
+    grounding_resistance: "0.0"

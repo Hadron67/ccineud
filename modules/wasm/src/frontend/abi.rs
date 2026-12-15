@@ -15,6 +15,8 @@ pub const NOT_INITIALIZED: u32 = 1;
 pub const INVALID: u32 = 2;
 /// The renderer could not create its shaders or programs.
 pub const RENDERER_FAILED: u32 = 3;
+/// The resource pack archive failed to load.
+pub const RESOURCE_FAILED: u32 = 4;
 
 /// Left pointer button tag.
 pub const POINTER_PRIMARY: u32 = 0;

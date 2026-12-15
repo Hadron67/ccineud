@@ -2,6 +2,8 @@
 members = [
     "modules/core",
     "modules/util",
+    "modules/pack",
+    "modules/pack-macros",
     "modules/common",
     "modules/main",
     "modules/ui",

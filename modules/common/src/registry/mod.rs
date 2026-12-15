@@ -27,6 +27,7 @@
 //! bit pattern. Content that builds differently on two runs or two platforms is
 //! a bug in the content source, not a valid variation.
 
+use ccineud_pack_macros::Load as DeriveLoad;
 use std::cmp::Ordering;
 use std::convert::Infallible;
 use std::fmt;
@@ -42,6 +43,7 @@ pub mod symbol;
 pub mod tag;
 pub mod tile;
 
+use ccineud_pack::registry::Registry;
 use ccineud_util::io::{Decode, Encode, Error as CodecError};
 use ccineud_util::str::Str;
 use element::{
@@ -104,81 +106,6 @@ impl Decode for L10nKey {
     }
 }
 
-/// Identifier of one entry of a [`Registry`].
-///
-/// The handle is a plain slot index tagged with the entry type; it carries no
-/// generation. It addresses exactly one registry instance: cloning a registry
-/// preserves the indices, rebuilding content from the same source reproduces
-/// them, but a different content source may reuse an index for a different
-/// entry.
-pub struct RegistryId<T> {
-    /// Slot index.
-    index: u32,
-    /// Type tag only; ownership is the registry's.
-    _marker: PhantomData<T>,
-}
-
-impl<T> RegistryId<T> {
-    /// Builds a handle from a raw slot index.
-    pub const fn new(index: u32) -> RegistryId<T> {
-        RegistryId {
-            index,
-            _marker: PhantomData,
-        }
-    }
-
-    /// Raw slot index.
-    pub const fn index(self) -> u32 {
-        self.index
-    }
-}
-
-impl<T> Clone for RegistryId<T> {
-    /// Handles are plain indices; cloning copies the index.
-    fn clone(&self) -> RegistryId<T> {
-        *self
-    }
-}
-
-impl<T> Copy for RegistryId<T> {}
-
-impl<T> PartialEq for RegistryId<T> {
-    /// Two handles are equal when their indices are equal, whatever `T` is.
-    fn eq(&self, other: &RegistryId<T>) -> bool {
-        self.index == other.index
-    }
-}
-
-impl<T> Eq for RegistryId<T> {}
-
-impl<T> PartialOrd for RegistryId<T> {
-    /// Orders by slot index.
-    fn partial_cmp(&self, other: &RegistryId<T>) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T> Ord for RegistryId<T> {
-    /// Orders by slot index.
-    fn cmp(&self, other: &RegistryId<T>) -> Ordering {
-        self.index.cmp(&other.index)
-    }
-}
-
-impl<T> Hash for RegistryId<T> {
-    /// Hashes the slot index only.
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.index.hash(state);
-    }
-}
-
-impl<T> fmt::Debug for RegistryId<T> {
-    /// Prints the index without requiring `T: Debug`.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RegistryId({})", self.index)
-    }
-}
-
 /// Stable reference to one entry of a registry by its key string.
 ///
 /// Behavior definitions use this handle for the resources of the client's
@@ -228,6 +155,12 @@ impl<T> Clone for RegistryKey<T> {
     }
 }
 
+impl<T> AsRef<str> for RegistryKey<T> {
+    fn as_ref(&self) -> &str {
+        self.key.as_str()
+    }
+}
+
 impl<T> PartialEq for RegistryKey<T> {
     /// Two handles are equal when their key texts are equal, whatever `T` is.
     fn eq(&self, other: &RegistryKey<T>) -> bool {
@@ -265,248 +198,6 @@ impl<T> fmt::Debug for RegistryKey<T> {
     }
 }
 
-impl<T: Encode> Encode for Registry<T> {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        let count = u32::try_from(self.keys.len()).map_err(|_| CodecError::Unsupported)?;
-        count.encode(sink)?;
-        for (key, value) in self.keys.iter().zip(self.elems.iter()) {
-            key.as_ref().encode(sink)?;
-            value.encode(sink)?;
-        }
-        Ok(())
-    }
-}
-
-impl<T: Decode> Decode for Registry<T> {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let count = u32::decode(source)? as usize;
-        let mut keys: Vec<Box<str>> = Vec::with_capacity(count.min(4096));
-        let mut elems: Vec<T> = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            let key = String::decode(source)?.into_boxed_str();
-            if let Some(previous) = keys.last() {
-                if previous.as_ref() >= key.as_ref() {
-                    return Err(CodecError::Malformed);
-                }
-            }
-            keys.push(key);
-            elems.push(T::decode(source)?);
-        }
-        Ok(Registry { elems, keys })
-    }
-}
-
-/// One immutable, deterministic table.
-///
-/// Invariants:
-/// * `keys` and `elems` have the same length;
-/// * `keys` is strictly ascending, which fixes the slot index of every entry;
-/// * a registry is never mutated after construction. Changing content means
-///   building a new registry (and therefore a new content hash), never editing
-///   an existing one in place.
-pub struct Registry<T> {
-    /// Entries, indexed by [`RegistryId`].
-    elems: Vec<T>,
-    /// Stable key of each entry, sorted ascending.
-    keys: Vec<Box<str>>,
-}
-
-impl<T> Registry<T> {
-    /// Number of entries.
-    pub fn len(&self) -> usize {
-        self.elems.len()
-    }
-
-    /// Whether the table has no entries.
-    pub fn is_empty(&self) -> bool {
-        self.elems.is_empty()
-    }
-
-    /// Entry of a handle, or `None` when the index is out of range.
-    pub fn get(&self, id: RegistryId<T>) -> Option<&T> {
-        self.elems.get(id.index as usize)
-    }
-
-    /// Stable key of an entry.
-    pub fn key_of(&self, id: RegistryId<T>) -> Option<&str> {
-        self.keys.get(id.index as usize).map(|key| key.as_ref())
-    }
-
-    /// Looks an entry up by its stable key; `O(log n)`.
-    pub fn find(&self, key: &str) -> Option<RegistryId<T>> {
-        self.keys
-            .binary_search_by(|candidate| candidate.as_ref().cmp(key))
-            .ok()
-            .map(|index| RegistryId::new(index as u32))
-    }
-
-    /// Entry addressed by its stable key, independent of slot order.
-    pub fn resolve(&self, key: &RegistryKey<T>) -> Option<&T> {
-        self.get(self.find(key.as_str())?)
-    }
-
-    /// Entries in slot order, paired with their handles.
-    pub fn iter(&self) -> impl Iterator<Item = (RegistryId<T>, &T)> + '_ {
-        self.elems
-            .iter()
-            .enumerate()
-            .map(|(index, value)| (RegistryId::new(index as u32), value))
-    }
-
-    /// Stable keys in slot order.
-    pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
-        self.keys.iter().map(|key| key.as_ref())
-    }
-}
-
-impl<T: Clone> Clone for Registry<T> {
-    /// Clones the table; slot indices and keys are preserved.
-    fn clone(&self) -> Registry<T> {
-        Registry {
-            elems: self.elems.clone(),
-            keys: self.keys.clone(),
-        }
-    }
-}
-
-impl<T: PartialEq> PartialEq for Registry<T> {
-    /// Two tables are equal when they hold equal entries under equal keys in the
-    /// same order.
-    fn eq(&self, other: &Registry<T>) -> bool {
-        self.elems == other.elems && self.keys == other.keys
-    }
-}
-
-impl<T> Default for Registry<T> {
-    /// The empty table.
-    fn default() -> Registry<T> {
-        Registry {
-            elems: Vec::new(),
-            keys: Vec::new(),
-        }
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for Registry<T> {
-    /// Prints the stable keys in slot order.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut map = f.debug_map();
-        for (key, value) in self.keys.iter().zip(self.elems.iter()) {
-            map.entry(&key.as_ref(), value);
-        }
-        map.finish()
-    }
-}
-
-/// Failure of [`RegistryBuilder::finish`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RegistryBuildError {
-    /// Two entries share one stable key.
-    DuplicateKey(Box<str>),
-    /// An entry has an empty stable key.
-    EmptyKey,
-    /// A table-specific invariant was violated (for example a tile without
-    /// states, or a state range that overflows).
-    Invalid(&'static str),
-}
-
-impl fmt::Display for RegistryBuildError {
-    /// Human-readable description for content diagnostics.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RegistryBuildError::DuplicateKey(key) => {
-                write!(f, "duplicate registry key `{key}`")
-            }
-            RegistryBuildError::EmptyKey => f.write_str("empty registry key"),
-            RegistryBuildError::Invalid(reason) => write!(f, "invalid table entry: {reason}"),
-        }
-    }
-}
-
-/// Collects entries by stable key and seals them into a [`Registry`].
-///
-/// The builder does not hand out [`RegistryId`] handles: indices are only
-/// defined once `finish` has sorted the entries. Cross-table references within
-/// one behavior pack are therefore resolved by looking the stable key up in an
-/// already finished registry (`Registry::find`), which is also what keeps
-/// content construction phase-ordered and deterministic. References to the
-/// client's resource pack use the durable [`RegistryKey`] text and need no
-/// resource table at build time.
-pub struct RegistryBuilder<T> {
-    /// Pending entries in insertion order.
-    entries: Vec<(Box<str>, T)>,
-}
-
-impl<T> Default for RegistryBuilder<T> {
-    /// An empty builder.
-    fn default() -> RegistryBuilder<T> {
-        RegistryBuilder::new()
-    }
-}
-
-impl<T> RegistryBuilder<T> {
-    /// An empty builder.
-    pub fn new() -> RegistryBuilder<T> {
-        RegistryBuilder {
-            entries: Vec::new(),
-        }
-    }
-
-    /// An empty builder with room for `capacity` entries.
-    pub fn with_capacity(capacity: usize) -> RegistryBuilder<T> {
-        RegistryBuilder {
-            entries: Vec::with_capacity(capacity),
-        }
-    }
-
-    /// Adds one entry; duplicates are detected by [`RegistryBuilder::finish`].
-    pub fn add(&mut self, key: &str, value: T) -> &mut RegistryBuilder<T> {
-        self.entries.push((Box::from(key), value));
-        self
-    }
-
-    /// Number of pending entries.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether no entries are pending.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Seals the table: sorts by stable key, rejects empty and duplicate keys
-    /// and freezes the slot indices.
-    pub fn finish(self) -> Result<Registry<T>, RegistryBuildError> {
-        let mut entries = self.entries;
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for entry in &entries {
-            if entry.0.is_empty() {
-                return Err(RegistryBuildError::EmptyKey);
-            }
-        }
-        for pair in entries.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(RegistryBuildError::DuplicateKey(pair[0].0.clone()));
-            }
-        }
-        let (keys, elems) = entries.into_iter().unzip();
-        Ok(Registry { elems, keys })
-    }
-}
-
-/// A 256-bit behavior-pack content hash.
-///
-/// It identifies one built [`BehaviorPack`]: equal hashes mean the same behavior
-/// tables in the same order. It is carried inside the pack that travels with a
-/// world; the pack's `schema` is the decode gate, while the hash identifies the
-/// content. The value is produced by [`ContentHasher`] and must be stable across
-/// runs and platforms. Resource packs are not covered: they reload independently.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct ContentHash([u8; 32]);
 
@@ -1519,7 +1210,7 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// `element.bus` of `element_meta`, `one_line_model` and `model` belongs to
 /// `BehaviorPack::element_def["element.bus"]`. The client resolves all three
 /// automatically.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct ResourcePack {
     /// Localization entries referenced by behavior definitions and element
     /// metadata.
@@ -1629,23 +1320,6 @@ pub enum ContentIssueCode {
     HashMismatch,
 }
 
-impl<T> Encode for RegistryId<T> {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.index.encode(sink)
-    }
-}
-
-impl<T> Decode for RegistryId<T> {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(RegistryId::new(u32::decode(source)?))
-    }
-}
-
 impl<T> Encode for RegistryKey<T> {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
@@ -1693,13 +1367,25 @@ mod tests {
         MapPreset, MapRegion, TileDef, TileId, TileRegistry, TileRegistryBuilder, TileSource,
         TileState, TileStateId,
     };
-    use super::{L10nKey, Registry, RegistryBuildError, RegistryKey, TagDef};
+    use super::{L10nKey, Registry, RegistryKey, TagDef};
     use crate::registry::tag::TagSet;
+    use ccineud_pack::registry::{RegistryBuildError, RegistryBuilder};
 
-    #[cfg(feature = "content")]
-    use crate::content::{BuiltinContent, ContentSource};
-    #[cfg(feature = "content")]
     use crate::registry::{BehaviorPack, ContentHash};
+
+    fn rebuild_registry<T: Clone>(
+        registry: &Registry<T>,
+        mut edit: impl FnMut(&str, &mut T),
+    ) -> Registry<T> {
+        let mut builder = RegistryBuilder::new();
+        for (id, value) in registry.iter() {
+            let key = registry.key_of(id).expect("entry key").to_owned();
+            let mut value = value.clone();
+            edit(&key, &mut value);
+            builder.add(&key, value);
+        }
+        builder.finish().expect("rebuilt registry is valid")
+    }
 
     fn tile_def(states: u32) -> TileDef {
         TileDef {
@@ -1813,12 +1499,9 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "content")]
     #[test]
     fn builtin_pack_builds_validates_and_round_trips() {
-        let pack = BuiltinContent::new()
-            .build()
-            .expect("built-in content builds");
+        let pack = crate::test_support::builtin_behavior_pack();
         assert_eq!(pack.content_hash, pack.recompute_hash());
         assert_eq!(pack.validate(), Ok(()));
 
@@ -1831,25 +1514,17 @@ mod tests {
         assert_eq!(decoded.validate(), Ok(()));
     }
 
-    #[cfg(feature = "content")]
     #[test]
     fn builtin_pack_hash_is_deterministic() {
-        let first = BuiltinContent::new()
-            .build()
-            .expect("built-in content builds");
-        let second = BuiltinContent::new()
-            .build()
-            .expect("built-in content builds");
+        let first = crate::test_support::builtin_behavior_pack();
+        let second = crate::test_support::builtin_behavior_pack();
         assert_eq!(first.content_hash, second.content_hash);
         assert_ne!(first.content_hash, ContentHash::ZERO);
     }
 
-    #[cfg(feature = "content")]
     #[test]
     fn behavior_pack_decode_rejects_another_schema() {
-        let pack = BuiltinContent::new()
-            .build()
-            .expect("built-in content builds");
+        let pack = crate::test_support::builtin_behavior_pack();
         let mut bytes = pack.to_bytes().expect("behavior pack encodes");
         bytes[..2].copy_from_slice(&(super::SCHEMA_VERSION + 1).to_le_bytes());
         assert!(matches!(
@@ -1858,60 +1533,48 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "content")]
     #[test]
     fn validate_reports_invalid_content() {
         use super::ContentIssueCode;
         use crate::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
         use crate::registry::element::{ElementPrimitive, SourceForm};
 
-        let mut pack = BuiltinContent::new()
-            .build()
-            .expect("built-in content builds");
+        let mut pack = crate::test_support::builtin_behavior_pack();
 
-        let preset = pack.map_preset.find("preset.flat").expect("preset exists");
-        pack.map_preset.elems[preset.index() as usize].regions[0].source =
-            TileSource::Fixed(TileStateId::new(99));
-
-        let bus = pack.element_def.find("element.bus").expect("bus exists");
-        pack.element_def.elems[bus.index() as usize].ports[0]
-            .nets
-            .clear();
-        pack.element_def.elems[bus.index() as usize]
-            .bounding_box
-            .upper
-            .x = pack.element_def.elems[bus.index() as usize]
-            .bounding_box
-            .lower
-            .x;
-
-        let load = pack.element_def.find("element.load").expect("load exists");
-        let load = &mut pack.element_def.elems[load.index() as usize];
-        if let ElementPrimitive::Resistor { r, .. } = &mut load.primitives[0] {
-            *r = Function::new(
-                FunctionType {
-                    formal_args: vec![FormalArg {
-                        typ: Type::F64,
-                        source: ParamSource::Param(4),
-                    }],
-                    outputs: vec![Type::F64],
-                },
-                vec![Inst::Param(0)],
-            );
-        }
-
-        let breaker = pack
-            .element_def
-            .find("element.breaker")
-            .expect("breaker exists");
-        pack.element_def.elems[breaker.index() as usize]
-            .primitives
-            .push(ElementPrimitive::Source {
-                form: SourceForm::Voltage,
-                dc: None,
-                in_port: InternalNet::new(0),
-                out_port: InternalNet::new(1),
-            });
+        pack.map_preset = rebuild_registry(&pack.map_preset, |key, preset| {
+            if key == "preset.flat" {
+                preset.regions[0].source = TileSource::Fixed(TileStateId::new(99));
+            }
+        });
+        pack.element_def = rebuild_registry(&pack.element_def, |key, def| match key {
+            "element.bus" => {
+                def.ports[0].nets.clear();
+                def.bounding_box.upper.x = def.bounding_box.lower.x;
+            }
+            "element.load" => {
+                if let ElementPrimitive::Resistor { r, .. } = &mut def.primitives[0] {
+                    *r = Function::new(
+                        FunctionType {
+                            formal_args: vec![FormalArg {
+                                typ: Type::F64,
+                                source: ParamSource::Param(4),
+                            }],
+                            outputs: vec![Type::F64],
+                        },
+                        vec![Inst::Param(0)],
+                    );
+                }
+            }
+            "element.breaker" => {
+                def.primitives.push(ElementPrimitive::Source {
+                    form: SourceForm::Voltage,
+                    dc: None,
+                    in_port: InternalNet::new(0),
+                    out_port: InternalNet::new(1),
+                });
+            }
+            _ => {}
+        });
 
         let issues = pack.validate().expect_err("content is invalid");
         for code in [
@@ -1928,21 +1591,18 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "content")]
     #[test]
     fn validate_rejects_a_phase_terminal_without_an_exposing_port() {
         use super::ContentIssueCode;
 
-        let mut pack = BuiltinContent::new()
-            .build()
-            .expect("built-in content builds");
-        let star = pack
-            .element_def
-            .find("element.generator.star")
-            .expect("star generator exists");
+        let mut pack = crate::test_support::builtin_behavior_pack();
         // Dropping the neutral port leaves the shared neutral terminal net
         // referenced by the generator but exposed by no external port.
-        pack.element_def.elems[star.index() as usize].ports.pop();
+        pack.element_def = rebuild_registry(&pack.element_def, |key, def| {
+            if key == "element.generator.star" {
+                def.ports.pop();
+            }
+        });
 
         let issues = pack.validate().expect_err("the neutral net is unexposed");
         assert!(

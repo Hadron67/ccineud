@@ -5,15 +5,17 @@
 //! no rule change. The stable key of a tag is the identifier; its payload is the
 //! localized description.
 
+use ccineud_pack_macros::Load as DeriveLoad;
 use std::collections::HashSet;
 
-use crate::registry::{L10nKey, RegistryId, RegistryKey};
+use crate::registry::{L10nKey, RegistryKey};
+use ccineud_pack::registry::RegistryId;
 
 /// Tag definition: a stable key plus its displayed description.
 ///
 /// Tags are the only dispatch mechanism rules and the UI may use; the engine
 /// never branches on the element type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct TagDef {
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,

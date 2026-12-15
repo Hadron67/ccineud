@@ -34,8 +34,9 @@ use ccineud_common::proto::s2c::{
 use ccineud_common::proto::{ContentPackInfo, DocumentIds, PresetInfo, RequestId};
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
-use ccineud_common::registry::RegistryId;
+use ccineud_common::registry::BehaviorPack;
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line, World};
+use ccineud_pack::registry::RegistryId;
 use ccineud_ui::tab::{Tab, TabHost};
 use ccineud_ui::{
     Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
@@ -210,6 +211,17 @@ impl Shell {
             },
             input: InputState::new(),
             theme,
+        }
+    }
+
+    /// Behavior pack of the active document, if any.
+    pub fn active_behavior(&self) -> Option<&BehaviorPack> {
+        let Some(tab) = self.app.tabs.active() else {
+            return None;
+        };
+        match &tab.content {
+            GamePage::Welcome(_) => None,
+            GamePage::Game(screen) => Some(screen.data.world.behavior_pack()),
         }
     }
 
@@ -2195,11 +2207,11 @@ mod tests {
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
-        BehaviorPack, ContentHash, Registry, RegistryBuilder, RegistryKey, ResourcePack,
-        SCHEMA_VERSION,
+        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::Terrain;
     use ccineud_common::world::{DocId, DocumentStatus, Line, SimState, World};
+    use ccineud_pack::registry::{Registry, RegistryBuilder};
     use ccineud_ui::tab::{Tab, TabHost};
     use ccineud_ui::{
         Click, ClickEvent, Layout, LayoutCtx, Painter, Render, Size, TextMetrics, Theme,

@@ -39,16 +39,51 @@ use ccineud_common::proto::s2c::{
 use ccineud_common::proto::{ContentPackInfo, CreatedObject, RequestId, PROTOCOL_VERSION};
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
-use ccineud_common::registry::RegistryId;
 use ccineud_common::world::terrain::Terrain;
 use ccineud_common::world::{DocId, SimState};
-use ccineud_main::content::{BuiltinProvider, ContentPack};
+use ccineud_main::content::{ContentPack, PackProvider};
 use ccineud_main::game::Game;
 use ccineud_main::host::{ConnectionId, HostEvent};
 use ccineud_main::settings::Settings;
+use ccineud_pack::registry::RegistryId;
 use ccineud_util::io::{Decode, Encode};
 use ccineud_util::math::Vec2;
 use ccineud_util::packet::{write_packet, Splitter};
+
+/// Archive bytes of the built-in behavior pack source directory.
+pub fn builtin_behavior_zip() -> Box<[u8]> {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/behavior");
+    fn collect(root: &Path, current: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
+        let mut children: Vec<PathBuf> = fs::read_dir(root.join(current))
+            .expect("content directory is readable")
+            .map(|entry| entry.expect("directory entry is readable").path())
+            .collect();
+        children.sort();
+        for path in children {
+            let relative = path
+                .strip_prefix(root)
+                .expect("entry lies under the root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                collect(root, Path::new(&relative), entries);
+            } else {
+                entries.push((relative, fs::read(&path).expect("content file is readable")));
+            }
+        }
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    collect(&root, Path::new(""), &mut entries);
+    let borrowed: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    ccineud_pack::zip::write_stored(&borrowed)
+        .expect("test archive is valid")
+        .into_boxed_slice()
+}
 
 /// Stable name of the built-in behavior pack.
 pub const PACK: &str = "builtin";
@@ -84,7 +119,7 @@ pub struct Client {
 ///
 /// [`Game`] owns its provider internally and the harness owns the game.
 pub struct Harness {
-    game: Game<BuiltinProvider>,
+    game: Game<PackProvider>,
     host: FakeHost,
     clock_millis: u64,
     next_connection: u32,
@@ -106,8 +141,8 @@ impl Harness {
     /// Builds a game from the built-in content and the given game-level
     /// settings.
     pub fn with_settings(settings: Settings) -> Harness {
-        let game =
-            Game::new(BuiltinProvider::new(), settings).expect("the built-in content pack loads");
+        let game = Game::new(PackProvider::single(builtin_behavior_zip()), settings)
+            .expect("the built-in content pack loads");
         Harness {
             game,
             host: FakeHost::new(),
@@ -121,7 +156,7 @@ impl Harness {
 
     /// Read-only view of the game, for the checks that observe its static
     /// configuration (`packs`, limits) rather than its world.
-    pub fn game(&self) -> &Game<BuiltinProvider> {
+    pub fn game(&self) -> &Game<PackProvider> {
         &self.game
     }
 

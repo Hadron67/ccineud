@@ -1,5 +1,40 @@
 # 实施进度
 
+## 本轮：外部内容包
+
+### 状态
+
+按 `doc/external-packs.md` 实现完毕，按用户补充要求未引入任何外部依赖，ZIP 只支持 STORED（不压缩）成员。
+
+- 新增工作区 crate `modules/pack`（`ccineud-pack`）：自有 YAML 1.2 核心模式解析器（拒绝重复键、锚点/别名/标签/合并键/多文档）、自有只读 ZIP 读取器（仅 STORED、CRC/路径/大小限制校验、成员懒读取）与 STORED ZIP 写入工具（供构建和测试）、节点 arena 与 `NodeId`、`@file:` 引用解析（相对路径、`.yml` 补全、`@@file:` 转义、循环/越界报错并携带完整引用链）、通用 `Load`/`Loader`、内容位置化 `PackError`，以及从 `ccineud-common` 移入的 `Registry`/`RegistryId`/`RegistryBuilder`/`RegistryBuildError` 与编解码。为 util 的 `Str`、`Vec2`、`Rgba`、`Rect` 等底层类型以及 common 的 `Vec3` 等值类型提供 `Load` 实现；`RegistryKey`、`TileRegistry` 仍留在 common。
+- 新增 `modules/pack-macros`（`ccineud-pack-macros`）：`#[derive(Load)]` 生成命名结构体映射读取、元组结构体序列读取、枚举单元/单键载荷规则、`Option` 缺失走 `load_missing`、未知字段与缺失字段报错；支持泛型。
+- `ccineud-common` 新增 `load` 模块与上下文：`BehaviorContext` 按标签、地块、预设、元件、线路顺序提供表上下文；`ResourceContext` 提供元件参数接口；`BehaviorPack`、`ElementDef`、`LineDef`、`ElementPrimitive`、`ParamDef`、`OutputDef`、`TagSet`、`TileSource`、`TileRegistry`、`OneLineModelDef`、`SymbolVariant`、`TextPart` 等手写/派生 `Load`。表达式源码编译器加入 `expression::compile`，支持字面量、变量、运算符、条件、函数、转换、矩阵/矩阵缩放、`length` 与 `merged(group)`，按首次出现顺序生成形式参数并检查字段结果类型。
+- 主侧新增 `BehaviorPackFile` 入口类型（读取 `format/name/default_preset` 与五个表，拒绝文件引用充当清单字段）和持有 ZIP 字节的 `PackProvider`（每次 `load` 重新从字节加载，支持多包）；`ContentLoadError` 增加 `Pack`。`Game::reload_content` 仍保持成功才替换旧列表。客户端新增 `ResourcePackFile` 入口、`load_resource_pack_base`（无行为接口时只读 l10n/element_meta/model）、`load_resource_pack`（携带行为元件接口）；`Client` 保存资源 ZIP 字节、按行为内容哈希缓存接口资源包，并在活动文档行为接口变化时加载/切换，资源替换先加载新包成功后才整体替换并递增资源代次。
+- 内置内容改建为 `content/behavior` 与 `content/resource` 两个 YAML 源目录（各自有 `pack.yml`），`cargo xtask build` 先用同一入口类型和上下文校验目录，再压缩成 `web/pkg/ccineud-behavior.zip` 与 `web/pkg/ccineud-resource.zip`；主机 `web/main.js`/`web/worker.js` 通过新的 wasm 暂存导出把 ZIP 字节交给前端/服务端。已删除 `BuiltinContent`、`ContentSource`、common 的 `content` feature/装配代码和客户端 `builtin_pack()` 生产构造器。测试改为从仓库内容目录临时打包加载。
+
+### 已验证
+
+- `cargo test --workspace`：通过（包括新增的 pack YAML/ZIP 测试、common 的 derive/Registry/文件引用/表达式测试、主侧内容入口与等价拆分测试、客户端资源加载测试）。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown` 与 `--no-default-features --features server`：通过。
+- `cargo xtask build`：打包校验成功后产出行为包/资源包 ZIP 和两个 wasm。
+- `node web/smoke.mjs`：`smoke ok`。
+- `cargo fmt --all --check`：通过。
+
+### 与文档的偏移/实现细节
+
+1. 用户补充要求 ZIP 先不支持解压缩，只支持 STORED；本实现直接拒绝其他压缩方法，无新增第三方依赖。
+2. `RegistryKey<T>` 留在 common，为保留 `Registry::resolve(&RegistryKey)` 调用，pack 的 `Registry::resolve` 改为泛型 `K: AsRef<str>`，common 为 `RegistryKey<T>` 实现 `AsRef<str>`。
+3. `TileSource` 的 YAML 形状取 `fixed: { key, variant }` 与 `procedural: { seed }`；`Rgba` 写成四通道数组，`Rect`/`BoundingBox` 写成 `min/max`、`lower/upper` 映射，`Vec2/Vec3` 写成元素序列，参数 `F64` 默认值严格使用浮点字面量。
+4. 资源包无接口加载由客户端入口类型自行读取 l10n/element_meta/model 三表并留空 `one_line_model`；完整加载才走 `ResourcePack` 的 `Load` 与 `ResourceContext`。客户端按活动文档行为内容哈希缓存完整资源包；符号表达式编译失败保留旧资源包/旧缓存，并给错误消息加上元件稳定键前缀，但未把这类错误接入既有 MergeView/日志面板的绑定错误列表。
+5. 内置资源包的 YAML 由临时导出程序从原构造器生成后删除，生产路径不再保留内容构造器；`content/behavior` 使用每表一个映射文件（不是数组引用），数组引用与等价拆分通过单独测试覆盖。
+6. wasm 前端新增 `ccineud_resource_reserve`/`ccineud_resource_replace`，服务端新增 `ccineud_server_content_reserve`；页面/worker 启动时从 `web/pkg/*.zip` 取字节，未做浏览器端整局交互回归。
+7. `BehaviorPackFile`/`ResourcePackFile` 直接读取清单字段并委托容器表；行为表加载按依赖顺序进行，资源完整加载沿用 `ResourcePack` 字段派生实现（符号表条目自身的手写 `Load` 建立参数作用域）。
+
+### 未做/未验证
+
+- 未在浏览器中重新做完整交互验收；本轮通过 workspace 测试、两个 wasm 目标检查、`cargo xtask build` 与 `node web/smoke.mjs` 验证。
+- 资源包符号编译失败尚未转成客户端绑定错误列表条目，只表现为资源包加载错误/保留旧包；旧 MergeView 的端口数/锚点检查仍沿用。
+
 ## 本轮：线路合并
 
 ### 状态
