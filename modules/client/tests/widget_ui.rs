@@ -5,8 +5,8 @@
 
 use ccineud_ui::input::InputEvent;
 use ccineud_ui::{
-    Align, Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input, Layout, LayoutCtx,
-    Measure, MeasureCtx, Painter, Render, Size, TextMetrics, Theme,
+    Align, Axis, Click, ClickEvent, Columns, Focus, HitTest, IndexedEvents, Input, Layout,
+    LayoutCtx, Measure, MeasureCtx, Painter, Render, Size, TextMetrics, Theme,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::input::{Modifiers, PointerButton};
@@ -618,6 +618,15 @@ struct StackPanel {
 }
 
 #[derive(Widget)]
+#[ui(event_ctx = TestCtx, layout = stack)]
+struct AnchoredPanel {
+    #[ui(widget)]
+    fill: SizeLeaf,
+    #[ui(widget, align_x = end, align_y = start)]
+    corner: SizeLeaf,
+}
+
+#[derive(Widget)]
 #[ui(event_ctx = TestCtx, layout = column, gap = 4.0)]
 struct OptionalPanel {
     #[ui(widget)]
@@ -729,6 +738,22 @@ fn derived_stack_gives_every_field_the_same_rect() {
     panel.layout(rect, &mut fake_layout_cx(&metrics));
     assert_eq!(panel.under.rect, rect);
     assert_eq!(panel.over.rect, rect);
+}
+
+#[test]
+fn derived_stack_aligns_each_field_on_both_axes() {
+    let metrics = FakeMetrics;
+    let mut panel = AnchoredPanel {
+        fill: SizeLeaf::new(10.0, 20.0),
+        corner: SizeLeaf::new(20.0, 10.0),
+    };
+
+    let rect = boxed_rect(5.0, 5.0, 105.0, 105.0);
+    panel.layout(rect, &mut fake_layout_cx(&metrics));
+    assert_eq!(panel.fill.rect, rect);
+    assert_eq!(panel.corner.rect, boxed_rect(85.0, 5.0, 105.0, 15.0));
+    assert!(panel.stretchable(Axis::Row));
+    assert!(panel.stretchable(Axis::Column));
 }
 
 #[test]

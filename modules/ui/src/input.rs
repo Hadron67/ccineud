@@ -35,3 +35,26 @@ pub trait Input<C> {
     /// Handles one input event. The event context is `ctx`.
     fn on_input(&mut self, ctx: &mut C, event: &InputEvent);
 }
+
+/// Position of a pointer event that selects the widget under the pointer.
+///
+/// Overlapping containers use this to choose the topmost child: movement,
+/// button presses and releases, and the wheel all carry a position. An event
+/// without one is delivered to every child.
+pub fn pointer_position(event: &InputEvent) -> Option<Vec2<f32>> {
+    match event {
+        InputEvent::PointerMoved { pos }
+        | InputEvent::PointerButton { pos, .. }
+        | InputEvent::Wheel { pos, .. } => Some(*pos),
+        InputEvent::PointerLeft | InputEvent::Key { .. } | InputEvent::Text { .. } => None,
+    }
+}
+
+/// Whether `event` releases a pointer button.
+///
+/// A release reaches every child after the children that are not under the
+/// pointer have received [`InputEvent::PointerLeft`], so a drag that ends
+/// outside its widget still finishes.
+pub fn is_pointer_release(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::PointerButton { pressed: false, .. })
+}

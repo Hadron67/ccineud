@@ -15,7 +15,12 @@
 //! Layout is a single measure pass and a single layout pass per frame. A child
 //! only declares along which axes it can take extra space
 //! ([`widget::Measure::stretchable`]); its parent decides the flex weight and the
-//! cross-axis [`widget::Align`]. Rendering is [`widget::Render`], generic over
+//! cross-axis [`widget::Align`]. An overlapping [`container::Stack`] has one
+//! alignment per axis; derived stack containers can set them per field with
+//! `align_x` and `align_y`. Their children are rendered in declaration order
+//! and hit-tested in reverse; positional pointer input goes to the topmost hit
+//! child while the others receive a leave event. Rendering is
+//! [`widget::Render`], generic over
 //! the renderer and over a read-only render context: the controls draw through
 //! a [`paint::Painter`] and ignore the context, while a page whose
 //! content needs more than the primitive painter names its own renderer and

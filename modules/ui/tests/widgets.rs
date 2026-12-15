@@ -122,6 +122,79 @@ struct FocusLeaf {
     focused: bool,
 }
 
+/// Leaf that records every input event it receives and whether a hit lands.
+struct TraceLeaf {
+    rect: Rect,
+    hit: bool,
+    events: Vec<&'static str>,
+    clicks: usize,
+}
+
+impl TraceLeaf {
+    fn new(rect: Rect, hit: bool) -> TraceLeaf {
+        TraceLeaf {
+            rect,
+            hit,
+            events: Vec::new(),
+            clicks: 0,
+        }
+    }
+}
+
+impl Measure for TraceLeaf {
+    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
+        Size {
+            w: self.rect.max.x - self.rect.min.x,
+            h: self.rect.max.y - self.rect.min.y,
+        }
+    }
+}
+
+impl Layout for TraceLeaf {
+    fn layout(&mut self, rect: Rect, _cx: &mut LayoutCtx<'_>) {
+        self.rect = rect;
+    }
+}
+
+impl<R: Painter, C: ?Sized> Render<R, C> for TraceLeaf {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {}
+}
+
+impl HitTest for TraceLeaf {
+    fn hit_test(&self, pos: Vec2<f32>) -> bool {
+        self.hit && self.rect.contains(pos)
+    }
+}
+
+impl Focus for TraceLeaf {
+    fn clear_focus(&mut self) {}
+
+    fn is_focused(&self) -> bool {
+        false
+    }
+}
+
+impl<C> Click<C> for TraceLeaf {
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {
+        self.clicks += 1;
+    }
+}
+
+impl<C> Input<C> for TraceLeaf {
+    fn on_input(&mut self, _ctx: &mut C, event: &InputEvent) {
+        let name = match event {
+            InputEvent::PointerMoved { .. } => "move",
+            InputEvent::PointerButton { pressed: true, .. } => "press",
+            InputEvent::PointerButton { pressed: false, .. } => "release",
+            InputEvent::Wheel { .. } => "wheel",
+            InputEvent::PointerLeft => "left",
+            InputEvent::Key { .. } => "key",
+            InputEvent::Text { .. } => "text",
+        };
+        self.events.push(name);
+    }
+}
+
 impl FocusLeaf {
     fn new(focused: bool) -> FocusLeaf {
         FocusLeaf {
@@ -486,6 +559,8 @@ fn stack_gives_every_child_the_same_rect() {
             button("AA", true, Rect::EMPTY),
             button("BBBB", true, Rect::EMPTY),
         ],
+        align_x: Align::Stretch,
+        align_y: Align::Stretch,
     };
 
     assert_eq!(
@@ -497,6 +572,147 @@ fn stack_gives_every_child_the_same_rect() {
     assert_eq!(stack.children[0].rect, rect(0.0, 0.0, 100.0, 40.0));
     assert_eq!(stack.children[1].rect, rect(0.0, 0.0, 100.0, 40.0));
     assert!(stack.hit_test(Vec2::new(50.0, 20.0)));
+}
+
+#[test]
+fn stack_positions_each_child_with_its_two_alignments() {
+    let metrics = TestMetrics;
+    let mut stack = Stack {
+        children: vec![FlexLeaf::fixed(10.0, 20.0), FlexLeaf::fixed(20.0, 10.0)],
+        align_x: Align::End,
+        align_y: Align::Center,
+    };
+
+    stack.layout(rect(0.0, 0.0, 100.0, 40.0), &mut layout_cx(&metrics));
+    assert_eq!(stack.children[0].rect, rect(90.0, 10.0, 100.0, 30.0));
+    assert_eq!(stack.children[1].rect, rect(80.0, 15.0, 100.0, 25.0));
+
+    let mut stretched = Stack {
+        children: vec![FlexLeaf::new(10.0, 20.0), FlexLeaf::fixed(20.0, 10.0)],
+        align_x: Align::Stretch,
+        align_y: Align::Stretch,
+    };
+    stretched.layout(rect(0.0, 0.0, 100.0, 40.0), &mut layout_cx(&metrics));
+    assert_eq!(stretched.children[0].rect, rect(0.0, 0.0, 100.0, 40.0));
+    assert_eq!(stretched.children[1].rect, rect(0.0, 0.0, 20.0, 10.0));
+    assert!(stretched.stretchable(Axis::Row));
+    assert!(stretched.stretchable(Axis::Column));
+
+    stretched.align_x = Align::Start;
+    assert!(!stretched.stretchable(Axis::Row));
+    stretched.align_x = Align::Stretch;
+    stretched.align_y = Align::Start;
+    assert!(!stretched.stretchable(Axis::Column));
+}
+
+#[test]
+fn stack_renders_forward_and_hits_in_reverse() {
+    let theme = test_theme();
+    let mut painter = RecordingPainter::default();
+    let stack = Stack {
+        children: vec![label("AA"), label("BBBB")],
+        align_x: Align::Start,
+        align_y: Align::Start,
+    };
+    stack.render(&theme, &mut painter, &());
+    assert_eq!(
+        painter
+            .texts
+            .iter()
+            .map(|(_, text, _, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["AA", "BBBB"]
+    );
+
+    let mut app = ();
+    let mut stack = Stack {
+        children: vec![
+            TraceLeaf::new(rect(0.0, 0.0, 100.0, 40.0), true),
+            TraceLeaf::new(rect(0.0, 0.0, 100.0, 40.0), true),
+        ],
+        align_x: Align::Stretch,
+        align_y: Align::Stretch,
+    };
+    stack.on_click(&mut app, &click(20.0, 20.0));
+    assert_eq!(stack.children[0].clicks, 0);
+    assert_eq!(stack.children[1].clicks, 1);
+}
+
+#[test]
+fn stack_routes_pointer_input_to_the_topmost_hit_child() {
+    let mut app = ();
+    let mut stack = Stack {
+        children: vec![
+            TraceLeaf::new(rect(0.0, 0.0, 100.0, 40.0), true),
+            TraceLeaf::new(rect(0.0, 0.0, 50.0, 40.0), true),
+        ],
+        align_x: Align::Stretch,
+        align_y: Align::Stretch,
+    };
+
+    stack.on_input(
+        &mut app,
+        &InputEvent::PointerMoved {
+            pos: Vec2::new(10.0, 10.0),
+        },
+    );
+    assert_eq!(stack.children[0].events, vec!["left"]);
+    assert_eq!(stack.children[1].events, vec!["move"]);
+
+    for leaf in &mut stack.children {
+        leaf.events.clear();
+    }
+    stack.on_input(
+        &mut app,
+        &InputEvent::PointerMoved {
+            pos: Vec2::new(80.0, 10.0),
+        },
+    );
+    assert_eq!(stack.children[0].events, vec!["move"]);
+    assert_eq!(stack.children[1].events, vec!["left"]);
+
+    for leaf in &mut stack.children {
+        leaf.events.clear();
+    }
+    stack.on_input(
+        &mut app,
+        &InputEvent::PointerButton {
+            pos: Vec2::new(10.0, 10.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+    );
+    assert_eq!(stack.children[0].events, vec!["left", "release"]);
+    assert_eq!(stack.children[1].events, vec!["release"]);
+
+    for leaf in &mut stack.children {
+        leaf.events.clear();
+    }
+    stack.on_input(
+        &mut app,
+        &InputEvent::Wheel {
+            pos: Vec2::new(150.0, 150.0),
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: Modifiers::NONE,
+        },
+    );
+    assert_eq!(stack.children[0].events, vec!["left"]);
+    assert_eq!(stack.children[1].events, vec!["left"]);
+
+    for leaf in &mut stack.children {
+        leaf.events.clear();
+    }
+    stack.on_input(&mut app, &InputEvent::PointerLeft);
+    assert_eq!(stack.children[0].events, vec!["left"]);
+    assert_eq!(stack.children[1].events, vec!["left"]);
+
+    for leaf in &mut stack.children {
+        leaf.events.clear();
+    }
+    stack.on_input(&mut app, &InputEvent::Text { text: "a".into() });
+    assert_eq!(stack.children[0].events, vec!["text"]);
+    assert_eq!(stack.children[1].events, vec!["text"]);
 }
 
 #[test]
@@ -702,6 +918,8 @@ fn stack_indexed_events_are_reverse_and_bounds_checked() {
             button("A", true, rect(0.0, 0.0, 100.0, 40.0)),
             button("B", true, rect(0.0, 0.0, 100.0, 40.0)),
         ],
+        align_x: Align::Stretch,
+        align_y: Align::Stretch,
     };
 
     assert_eq!(

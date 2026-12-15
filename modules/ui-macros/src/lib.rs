@@ -14,7 +14,8 @@
 //! * `#[ui(widget)]`, `#[ui(layout)]`, `#[ui(on_click = Self::handler)]`,
 //!   `#[ui(on_click = Self::handler, no_child)]`,
 //!   `#[ui(on_click = Self::handler, path = children[..])]`, and
-//!   `#[ui(on_input = Self::handler)]`, `#[ui(flex = N)]` on a field.
+//!   `#[ui(on_input = Self::handler)]`, `#[ui(flex = N)]`,
+//!   `#[ui(align_x = ...)]`, `#[ui(align_y = ...)]` on a field.
 //!
 //! `event_ctx` on the type declares the event handler context: the generated
 //! `Click` and `Input` impls are generic over that type. It does not affect
@@ -52,12 +53,15 @@
 //! `flex` and `align` are the parent's decisions about the user of this type:
 //! `flex` is the share of the leftover main-axis space a field takes, `align`
 //! is the cross-axis alignment of every widget field, and `Stretch` is the
-//! default. The type itself only reports whether it can stretch, by combining
-//! the answers of its fields.
+//! default; `align` requires `layout = row` or `column`. For `layout = stack`,
+//! each field may set `align_x` and `align_y` (defaulting to `Stretch`); the
+//! type itself only reports whether it can stretch, by combining the fields.
 //!
-//! Every input event is forwarded to every widget field in declaration order,
-//! with the parent handler of `on_input` after the field's own handler; a leaf
-//! decides whether the event applies to it.
+//! Input events are forwarded to every widget field in declaration order, with
+//! the parent handler of `on_input` after the field's own handler; a leaf
+//! decides whether the event applies to it. In a stack the position-carrying
+//! pointer events go only to the topmost hit field, the other fields receive
+//! `PointerLeft` first, and a button release is also forwarded to all fields.
 
 #![forbid(unsafe_code)]
 
@@ -443,6 +447,10 @@ struct FieldSpec {
     render_ctx: Option<CtxMap>,
     /// Share of the leftover main-axis space this field takes.
     flex: f32,
+    /// Horizontal alignment of this field in a `layout = stack` container.
+    align_x: Option<Alignment>,
+    /// Vertical alignment of this field in a `layout = stack` container.
+    align_y: Option<Alignment>,
 }
 
 /// `pattern => expression` context mapping of one field.
@@ -505,17 +513,7 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
                     }
                 };
             } else if meta.path.is_ident("align") {
-                let value: Ident = meta.value()?.parse()?;
-                align =
-                    match value.to_string().as_str() {
-                        "start" => Alignment::Start,
-                        "center" => Alignment::Center,
-                        "end" => Alignment::End,
-                        "stretch" => Alignment::Stretch,
-                        _ => return Err(meta.error(
-                            "unknown `ui` align; expected `start`, `center`, `end` or `stretch`",
-                        )),
-                    };
+                align = parse_alignment(&meta)?;
                 align_given = true;
             } else if meta.path.is_ident("gap") {
                 gap = meta.value()?.parse::<LitFloat>()?.base10_parse()?;
@@ -531,7 +529,7 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     }
     let event_ctx = event_ctx
         .ok_or_else(|| syn::Error::new_spanned(&input.ident, "missing `#[ui(event_ctx = T)]`"))?;
-    let shape = parse_shape(input)?;
+    let shape = parse_shape(input, arrangement)?;
     if background.is_some() && matches!(shape, Shape::Enum(_)) {
         return Err(syn::Error::new_spanned(
             &input.ident,
@@ -542,7 +540,7 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
         if align_given {
             return Err(syn::Error::new_spanned(
                 &input.ident,
-                "`align` requires `layout = row` or `layout = column`",
+                "`align` requires `layout = row` or `layout = column`; use field `align_x` and `align_y` with `layout = stack`",
             ));
         }
         if let Shape::Struct(fields) = &shape {
@@ -565,18 +563,30 @@ fn parse_spec(input: &DeriveInput) -> syn::Result<WidgetSpec> {
     })
 }
 
-fn parse_shape(input: &DeriveInput) -> syn::Result<Shape> {
+fn parse_alignment(meta: &syn::meta::ParseNestedMeta) -> syn::Result<Alignment> {
+    let value: Ident = meta.value()?.parse()?;
+    match value.to_string().as_str() {
+        "start" => Ok(Alignment::Start),
+        "center" => Ok(Alignment::Center),
+        "end" => Ok(Alignment::End),
+        "stretch" => Ok(Alignment::Stretch),
+        _ => Err(meta.error("unknown `ui` align; expected `start`, `center`, `end` or `stretch`")),
+    }
+}
+
+fn parse_shape(input: &DeriveInput, arrangement: Arrangement) -> syn::Result<Shape> {
     match &input.data {
         Data::Struct(data) => Ok(Shape::Struct(parse_fields(
             &data.fields,
             FieldOwner::Struct,
+            arrangement,
         )?)),
         Data::Enum(data) => {
             let mut variants = Vec::with_capacity(data.variants.len());
             for variant in &data.variants {
                 variants.push(VariantSpec {
                     ident: variant.ident.clone(),
-                    kind: parse_variant(&variant.fields)?,
+                    kind: parse_variant(&variant.fields, arrangement)?,
                 });
             }
             Ok(Shape::Enum(variants))
@@ -588,21 +598,27 @@ fn parse_shape(input: &DeriveInput) -> syn::Result<Shape> {
     }
 }
 
-fn parse_variant(fields: &Fields) -> syn::Result<VariantKind> {
+fn parse_variant(fields: &Fields, arrangement: Arrangement) -> syn::Result<VariantKind> {
     match fields {
         Fields::Unit => Ok(VariantKind::Unit),
         Fields::Unnamed(_) => Ok(VariantKind::Tuple(parse_fields(
             fields,
             FieldOwner::TupleVariant,
+            arrangement,
         )?)),
         Fields::Named(_) => Ok(VariantKind::Struct(parse_fields(
             fields,
             FieldOwner::StructVariant,
+            arrangement,
         )?)),
     }
 }
 
-fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec>> {
+fn parse_fields(
+    fields: &Fields,
+    owner: FieldOwner,
+    arrangement: Arrangement,
+) -> syn::Result<Vec<FieldSpec>> {
     let mut out = Vec::new();
     for (position, field) in fields.iter().enumerate() {
         let member = match &field.ident {
@@ -617,6 +633,8 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
         let mut event_ctx = None;
         let mut render_ctx = None;
         let mut flex = None;
+        let mut align_x = None;
+        let mut align_y = None;
         for attribute in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
             attribute.parse_nested_meta(|meta| {
                 if meta.path.is_ident("widget") {
@@ -640,6 +658,10 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                     widget = true;
                 } else if meta.path.is_ident("flex") {
                     flex = Some(meta.value()?.parse::<LitFloat>()?.base10_parse()?);
+                } else if meta.path.is_ident("align_x") {
+                    align_x = Some(parse_alignment(&meta)?);
+                } else if meta.path.is_ident("align_y") {
+                    align_y = Some(parse_alignment(&meta)?);
                 } else {
                     return Err(meta.error("unknown `ui` attribute on a field"));
                 }
@@ -650,6 +672,14 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
             return Err(syn::Error::new_spanned(
                 field,
                 "`flex` is not supported on enum variant fields",
+            ));
+        }
+        if (align_x.is_some() || align_y.is_some())
+            && (owner != FieldOwner::Struct || arrangement != Arrangement::Stack)
+        {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`align_x` and `align_y` require a struct field of a `layout = stack` container",
             ));
         }
         if event_ctx.is_some() && owner != FieldOwner::Struct {
@@ -702,6 +732,12 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 "`flex` requires a widget field",
             ));
         }
+        if (align_x.is_some() || align_y.is_some()) && !include {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`align_x` and `align_y` require a widget field",
+            ));
+        }
         if include {
             out.push(FieldSpec {
                 member,
@@ -711,6 +747,8 @@ fn parse_fields(fields: &Fields, owner: FieldOwner) -> syn::Result<Vec<FieldSpec
                 event_ctx,
                 render_ctx,
                 flex: flex.unwrap_or(0.0),
+                align_x,
+                align_y,
             });
         }
     }
@@ -783,6 +821,9 @@ impl WidgetSpec {
         match &self.shape {
             Shape::Struct(fields) => {
                 for field in fields {
+                    if self.arrangement == Arrangement::Stack {
+                        out.push((field.ty.clone(), quote!(::ccineud_ui::widget::HitTest)));
+                    }
                     if field.event_ctx.is_none() {
                         out.push((
                             field.ty.clone(),
@@ -859,9 +900,52 @@ impl WidgetSpec {
     ) -> proc_macro2::TokenStream {
         match &self.shape {
             Shape::Struct(fields) => {
+                if self.arrangement == Arrangement::Stack && !fields.is_empty() {
+                    let mut hit_checks = Vec::new();
+                    for (index, field) in fields.iter().enumerate().rev() {
+                        let member = &field.member;
+                        hit_checks.push(quote! {
+                            if __target.is_none()
+                                && ::ccineud_ui::widget::HitTest::hit_test(&self.#member, __pos)
+                            {
+                                __target = Some(#index);
+                            }
+                        });
+                    }
+                    let event_expr = quote!(event);
+                    let left_expr = quote!(&__left);
+                    let dispatches = fields.iter().enumerate().map(|(index, field)| {
+                        let call = field.input_call(event_ctx, event_ctx_ty, &event_expr);
+                        let left_call = field.input_call(event_ctx, event_ctx_ty, &left_expr);
+                        quote! {
+                            if __target == Some(#index) {
+                                #call
+                            } else {
+                                #left_call
+                                if __release {
+                                    #call
+                                }
+                            }
+                        }
+                    });
+                    let broadcasts = fields
+                        .iter()
+                        .map(|field| field.input_call(event_ctx, event_ctx_ty, &event_expr));
+                    return quote! {
+                        if let Some(__pos) = ::ccineud_ui::input::pointer_position(event) {
+                            let mut __target: Option<usize> = None;
+                            #(#hit_checks)*
+                            let __release = ::ccineud_ui::input::is_pointer_release(event);
+                            let __left = ::ccineud_ui::input::InputEvent::PointerLeft;
+                            #(#dispatches)*
+                        } else {
+                            #(#broadcasts)*
+                        }
+                    };
+                }
                 let calls = fields
                     .iter()
-                    .map(|field| field.input_call(event_ctx, event_ctx_ty, event));
+                    .map(|field| field.input_call(event_ctx, event_ctx_ty, &quote!(event)));
                 quote! {
                     #(#calls)*
                 }
@@ -953,6 +1037,14 @@ impl WidgetSpec {
         match &self.shape {
             Shape::Struct(fields) => {
                 let flex = fields.iter().map(|field| field.flex).collect::<Vec<_>>();
+                let align_x = fields
+                    .iter()
+                    .map(|field| field.align_x.unwrap_or(Alignment::Stretch))
+                    .collect::<Vec<_>>();
+                let align_y = fields
+                    .iter()
+                    .map(|field| field.align_y.unwrap_or(Alignment::Stretch))
+                    .collect::<Vec<_>>();
                 let pairs = fields
                     .iter()
                     .map(|field| {
@@ -960,7 +1052,15 @@ impl WidgetSpec {
                         (quote!(&self.#member), quote!(&mut self.#member))
                     })
                     .collect::<Vec<_>>();
-                arrangement_layout(self.arrangement, self.align, gap, &pairs, &flex)
+                arrangement_layout(
+                    self.arrangement,
+                    self.align,
+                    gap,
+                    &pairs,
+                    &flex,
+                    &align_x,
+                    &align_y,
+                )
             }
             Shape::Enum(variants) => {
                 let arms = variants.iter().map(|variant| {
@@ -978,7 +1078,17 @@ impl WidgetSpec {
                                 .map(|binding| (quote!(&*#binding), quote!(#binding)))
                                 .collect::<Vec<_>>();
                             let flex = vec![0.0f32; fields.len()];
-                            arrangement_layout(self.arrangement, self.align, gap, &fields, &flex)
+                            let align_x = vec![Alignment::Stretch; fields.len()];
+                            let align_y = vec![Alignment::Stretch; fields.len()];
+                            arrangement_layout(
+                                self.arrangement,
+                                self.align,
+                                gap,
+                                &fields,
+                                &flex,
+                                &align_x,
+                                &align_y,
+                            )
                         }
                     })
                 });
@@ -1111,7 +1221,22 @@ impl WidgetSpec {
                     })
                     .collect::<Vec<_>>();
                 let flex = fields.iter().map(|field| field.flex).collect::<Vec<_>>();
-                arrangement_stretchable(self.arrangement, self.align, &accessors, &flex)
+                let align_x = fields
+                    .iter()
+                    .map(|field| field.align_x.unwrap_or(Alignment::Stretch))
+                    .collect::<Vec<_>>();
+                let align_y = fields
+                    .iter()
+                    .map(|field| field.align_y.unwrap_or(Alignment::Stretch))
+                    .collect::<Vec<_>>();
+                arrangement_stretchable(
+                    self.arrangement,
+                    self.align,
+                    &accessors,
+                    &flex,
+                    &align_x,
+                    &align_y,
+                )
             }
             Shape::Enum(variants) => {
                 let arms = variants.iter().map(|variant| {
@@ -1126,7 +1251,16 @@ impl WidgetSpec {
                                 .map(|binding| quote!(&*#binding))
                                 .collect::<Vec<_>>();
                             let flex = vec![0.0f32; accessors.len()];
-                            arrangement_stretchable(self.arrangement, self.align, &accessors, &flex)
+                            let align_x = vec![Alignment::Stretch; accessors.len()];
+                            let align_y = vec![Alignment::Stretch; accessors.len()];
+                            arrangement_stretchable(
+                                self.arrangement,
+                                self.align,
+                                &accessors,
+                                &flex,
+                                &align_x,
+                                &align_y,
+                            )
                         }
                     })
                 });
@@ -1234,7 +1368,7 @@ impl FieldSpec {
         &self,
         event_ctx: &Ident,
         event_ctx_ty: &Type,
-        event: &Ident,
+        event: &proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
         let member = &self.member;
         if let Some(map) = &self.event_ctx {
@@ -1394,6 +1528,8 @@ fn arrangement_layout(
     gap: f32,
     fields: &[(proc_macro2::TokenStream, proc_macro2::TokenStream)],
     flex: &[f32],
+    align_x: &[Alignment],
+    align_y: &[Alignment],
 ) -> proc_macro2::TokenStream {
     if fields.is_empty() {
         return quote!();
@@ -1515,12 +1651,39 @@ fn arrangement_layout(
             }
         }
         Arrangement::Stack => {
-            let steps = fields.iter().map(|(_, mutable)| {
+            let steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
+                let align_x = alignment_tokens(align_x[index]);
+                let align_y = alignment_tokens(align_y[index]);
                 quote! {
-                    ::ccineud_ui::widget::Layout::layout(#mutable, _rect, &mut *_cx);
+                    let (left, right) = ::ccineud_ui::container::align_cross(
+                        #align_x,
+                        _rect.min.x,
+                        _rect.max.x,
+                        measured[#index].w,
+                        ::ccineud_ui::widget::Measure::stretchable(
+                            #shared,
+                            ::ccineud_ui::widget::Axis::Row,
+                        ),
+                    );
+                    let (top, bottom) = ::ccineud_ui::container::align_cross(
+                        #align_y,
+                        _rect.min.y,
+                        _rect.max.y,
+                        measured[#index].h,
+                        ::ccineud_ui::widget::Measure::stretchable(
+                            #shared,
+                            ::ccineud_ui::widget::Axis::Column,
+                        ),
+                    );
+                    let child_rect = ::ccineud_ui::__private::Rect::from_corners(
+                        ::ccineud_ui::__private::Vec2::new(left, top),
+                        ::ccineud_ui::__private::Vec2::new(right, bottom),
+                    );
+                    ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
                 }
             });
             quote! {
+                let measured = [#(#measured),*];
                 #(#steps)*
             }
         }
@@ -1537,6 +1700,8 @@ fn arrangement_stretchable(
     align: Alignment,
     accessors: &[proc_macro2::TokenStream],
     flex: &[f32],
+    align_x: &[Alignment],
+    align_y: &[Alignment],
 ) -> proc_macro2::TokenStream {
     if accessors.is_empty() {
         return quote!(false);
@@ -1547,7 +1712,38 @@ fn arrangement_stretchable(
         }
     });
     match arrangement {
-        Arrangement::Stack => quote!(false #(|| #cross_checks)*),
+        Arrangement::Stack => {
+            let row_checks = accessors.iter().enumerate().map(|(index, accessor)| {
+                let align = alignment_tokens(align_x[index]);
+                quote! {
+                    ::ccineud_ui::container::align_uses_space(
+                        #align,
+                        ::ccineud_ui::widget::Measure::stretchable(
+                            #accessor,
+                            ::ccineud_ui::widget::Axis::Row,
+                        ),
+                    )
+                }
+            });
+            let column_checks = accessors.iter().enumerate().map(|(index, accessor)| {
+                let align = alignment_tokens(align_y[index]);
+                quote! {
+                    ::ccineud_ui::container::align_uses_space(
+                        #align,
+                        ::ccineud_ui::widget::Measure::stretchable(
+                            #accessor,
+                            ::ccineud_ui::widget::Axis::Column,
+                        ),
+                    )
+                }
+            });
+            quote! {
+                match _axis {
+                    ::ccineud_ui::widget::Axis::Row => false #(|| #row_checks)*,
+                    ::ccineud_ui::widget::Axis::Column => false #(|| #column_checks)*,
+                }
+            }
+        }
         Arrangement::Row | Arrangement::Column => {
             let main = match arrangement {
                 Arrangement::Row => quote!(::ccineud_ui::widget::Axis::Row),
@@ -1753,6 +1949,56 @@ mod tests {
             "#,
         )
         .expect("layout and gap must expand");
+    }
+
+    #[test]
+    fn accepts_field_alignments_in_a_stack() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(event_ctx = C, layout = stack)]
+            struct Panel {
+                #[ui(widget)]
+                fill: Button,
+                #[ui(widget, align_x = end, align_y = start)]
+                corner: Button,
+            }
+            "#,
+        )
+        .expect("field alignments must expand");
+        assert!(tokens.contains("align_cross"));
+        assert!(tokens.contains("align_uses_space"));
+        assert!(tokens.contains("pointer_position"));
+        assert!(tokens.contains("is_pointer_release"));
+    }
+
+    #[test]
+    fn rejects_field_alignments_outside_a_stack() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(event_ctx = C, layout = row)]
+            struct Panel {
+                #[ui(widget, align_x = start)]
+                body: Button,
+            }
+            "#,
+            "`align_x` and `align_y` require a struct field of a `layout = stack` container",
+        );
+    }
+
+    #[test]
+    fn rejects_field_alignments_on_enum_fields() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(event_ctx = C, layout = stack)]
+            enum Panel {
+                Form(#[ui(align_y = start)] Button),
+            }
+            "#,
+            "`align_x` and `align_y` require a struct field of a `layout = stack` container",
+        );
     }
 
     #[test]

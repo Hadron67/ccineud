@@ -3,7 +3,11 @@
 //! `Row` and `Columns` own a vector of children and arrange it along one axis;
 //! `Panel` fills the rectangle its parent assigns and paints an optional
 //! background; `Center` centres a box of a preferred size; `Dialog` adds a title
-//! and chrome to one child; `Stack` gives every child the same window rectangle.
+//! and chrome to one child; `Stack` overlays its children in the same rectangle,
+//! positioning each one with a horizontal and a vertical alignment.
+//! Stack children render in declaration order and collide in reverse; pointer
+//! input goes to the topmost hit child, the others receive `PointerLeft`, and
+//! releases are still broadcast so a drag finishes outside its origin.
 //!
 //! A container owns its arrangement, gap, cross-axis alignment and flex weight
 //! and iterates its children directly, so the measure and layout contexts do not
@@ -12,7 +16,7 @@
 
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
-use crate::input::{Click, ClickEvent, Input, InputEvent};
+use crate::input::{is_pointer_release, pointer_position, Click, ClickEvent, Input, InputEvent};
 use crate::paint::{Painter, Size, Theme};
 use crate::seq::IndexedEvents;
 use crate::widget::{Align, Axis, Focus, HitTest, Layout, LayoutCtx, Measure, MeasureCtx, Render};
@@ -90,11 +94,19 @@ pub struct Center<T> {
     pub child: T,
 }
 
-/// Overlay that passes the same rectangle to every child.
+/// Overlay that positions every child in the same rectangle.
+///
+/// Children are laid out and rendered in declaration order, the last one on
+/// top. Pointer collision tests run in the opposite order: the last child that
+/// hits is the target. The same alignment applies to every child on each axis.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stack<T> {
     /// Children in drawing order.
     pub children: Vec<T>,
+    /// Horizontal alignment of every child in the assigned rectangle.
+    pub align_x: Align,
+    /// Vertical alignment of every child in the assigned rectangle.
+    pub align_y: Align,
 }
 
 /// Main-axis extents of the children of a flex sequence.
@@ -133,6 +145,19 @@ pub fn align_cross(align: Align, min: f32, max: f32, extent: f32, stretchable: b
         Align::End => (max - extent, max),
         Align::Stretch if stretchable => (min, max),
         Align::Stretch => (min, min + extent),
+    }
+}
+
+/// Whether a child aligned by `align` uses extra space on that axis.
+///
+/// `Center` and `End` move the child with the available space, so they use it
+/// even when the child itself cannot stretch; `Stretch` uses it only for a
+/// stretchable child.
+pub fn align_uses_space(align: Align, stretchable: bool) -> bool {
+    match align {
+        Align::Start => false,
+        Align::Center | Align::End => true,
+        Align::Stretch => stretchable,
     }
 }
 
@@ -680,17 +705,57 @@ impl<T: Measure> Measure for Stack<T> {
         }
     }
 
-    /// Every child gets the whole rectangle, so any of them may use it.
+    /// Extra space is used according to the alignment of each axis.
     fn stretchable(&self, axis: Axis) -> bool {
-        self.children.iter().any(|child| child.stretchable(axis))
+        if self.children.is_empty() {
+            return false;
+        }
+        let align = match axis {
+            Axis::Row => self.align_x,
+            Axis::Column => self.align_y,
+        };
+        self.children
+            .iter()
+            .any(|child| align_uses_space(align, child.stretchable(axis)))
     }
 }
 
-impl<T: Layout> Layout for Stack<T> {
-    /// Gives every child the same rectangle.
+impl<T: Measure + Layout> Layout for Stack<T> {
+    /// Places every child at its measured size according to the two alignments.
     fn layout(&mut self, rect: Rect, cx: &mut LayoutCtx<'_>) {
-        for child in &mut self.children {
-            child.layout(rect, &mut *cx);
+        let measured: Vec<Size> = self
+            .children
+            .iter()
+            .map(|child| {
+                child.measure(&mut MeasureCtx {
+                    text: cx.text,
+                    scale: cx.scale,
+                    font_size: cx.font_size,
+                })
+            })
+            .collect();
+        for (child, size) in self.children.iter_mut().zip(measured) {
+            let (left, right) = align_cross(
+                self.align_x,
+                rect.min.x,
+                rect.max.x,
+                size.w,
+                child.stretchable(Axis::Row),
+            );
+            let (top, bottom) = align_cross(
+                self.align_y,
+                rect.min.y,
+                rect.max.y,
+                size.h,
+                child.stretchable(Axis::Column),
+            );
+            child.layout(
+                Rect {
+                    min: Vec2::new(left, top),
+                    max: Vec2::new(right, bottom),
+                },
+                &mut *cx,
+            );
         }
     }
 }
@@ -725,20 +790,47 @@ impl<T: Focus> Focus for Stack<T> {
     }
 }
 
-impl<C, T: Click<C>> Click<C> for Stack<T> {
-    /// Forwards the click to every child in order.
+impl<C, T: HitTest + Click<C>> Click<C> for Stack<T> {
+    /// Forwards the click to the topmost hit child.
+    ///
+    /// The search runs in reverse declaration order because later children are
+    /// rendered above earlier ones.
     fn on_click(&mut self, ctx: &mut C, event: &ClickEvent) {
-        for child in &mut self.children {
-            child.on_click(&mut *ctx, event);
+        if let Some(index) = self
+            .children
+            .iter()
+            .rposition(|child| child.hit_test(event.position))
+        {
+            self.children[index].on_click(ctx, event);
         }
     }
 }
 
-impl<C, T: Input<C>> Input<C> for Stack<T> {
-    /// Forwards the event to every child in order.
+impl<C, T: HitTest + Input<C>> Input<C> for Stack<T> {
+    /// Routes positional pointer events to the topmost hit child.
+    ///
+    /// Every other child first receives `PointerLeft` so it clears hover and
+    /// pointer ownership. A button release still reaches every child after
+    /// that, so a drag that ends outside its child finishes. Events without a
+    /// position are broadcast.
     fn on_input(&mut self, ctx: &mut C, event: &InputEvent) {
-        for child in &mut self.children {
-            child.on_input(&mut *ctx, event);
+        let Some(pos) = pointer_position(event) else {
+            for child in &mut self.children {
+                child.on_input(&mut *ctx, event);
+            }
+            return;
+        };
+        let target = self.children.iter().rposition(|child| child.hit_test(pos));
+        let release = is_pointer_release(event);
+        for (index, child) in self.children.iter_mut().enumerate() {
+            if target == Some(index) {
+                child.on_input(&mut *ctx, event);
+            } else {
+                child.on_input(&mut *ctx, &InputEvent::PointerLeft);
+                if release {
+                    child.on_input(&mut *ctx, event);
+                }
+            }
         }
     }
 }

@@ -667,6 +667,12 @@ pub struct ViewState {
     /// preview may be drawn, or `None` when the pointer is not available to
     /// the view.
     preview_pointer: Option<Vec2<f32>>,
+    /// Whether the last pointer event forwarded to the view targeted it.
+    ///
+    /// Overlapping containers route pointer input to the topmost hit widget and
+    /// send `PointerLeft` to the covered ones, so this follows the hit tests of
+    /// the widget tree without any geometry in the view.
+    pointer_over: bool,
     /// A primary press that may still become a click, a pan or an element
     /// drag.
     press: Option<Press>,
@@ -732,6 +738,7 @@ impl ViewState {
             tool: Tool::Select,
             draft: None,
             preview_pointer: None,
+            pointer_over: false,
             press: None,
             fitted_map: false,
             fitted_schematic: false,
@@ -742,6 +749,12 @@ impl ViewState {
     /// pointer-following preview may be drawn.
     pub(crate) fn set_preview_pointer(&mut self, pointer: Option<Vec2<f32>>) {
         self.preview_pointer = pointer;
+    }
+
+    /// Whether the pointer is currently over the view according to the input
+    /// events the widget tree forwarded.
+    pub(crate) fn pointer_over(&self) -> bool {
+        self.pointer_over
     }
 
     /// Element, world transform and schematic placement of the placement
@@ -839,6 +852,14 @@ impl ViewState {
         let kind = self.kind;
         for event in events {
             let projection = view_projection(self, viewport, document, resources);
+            if matches!(
+                event,
+                InputEvent::PointerMoved { .. }
+                    | InputEvent::PointerButton { pressed: true, .. }
+                    | InputEvent::Wheel { .. }
+            ) {
+                self.pointer_over = true;
+            }
             match event {
                 InputEvent::PointerMoved { pos } => match self.draft.clone() {
                     Some(Draft::Pan { last }) => {
@@ -962,7 +983,7 @@ impl ViewState {
                     ..
                 } if self.press.is_some() && !matches!(self.draft, Some(Draft::Pan { .. })) => {
                     self.press = None;
-                    if editable {
+                    if editable && self.pointer_over {
                         self.primary_click(
                             viewport,
                             *pos,
@@ -984,8 +1005,14 @@ impl ViewState {
                 InputEvent::PointerButton { pressed: false, .. } => {}
                 InputEvent::PointerLeft => {
                     self.hover = None;
-                    self.draft = None;
-                    self.press = None;
+                    self.pointer_over = false;
+                    // A synthetic leave from an overlapping container arrives
+                    // while the pointer is still inside the window; it only
+                    // clears hover. The window leave clears an unfinished drag.
+                    if !input.inside {
+                        self.draft = None;
+                        self.press = None;
+                    }
                 }
                 InputEvent::Wheel { pos, delta, .. } if input.inside && viewport.contains(*pos) => {
                     if let Some(anchor) = ground_under(&projection, viewport, *pos) {
@@ -1319,8 +1346,9 @@ pub(crate) fn push_rect_outline(vertices: &mut Vec<Vertex>, rect: Rect, width: f
 /// Every document's `GameScreen` owns its own pane, so the pane only occupies a
 /// slot: layout assigns its rectangle and the pane's render bridge asks the
 /// frame renderer, through the page's render context, to draw the view there.
-/// The pane is stretchable on both axes, so a flex parent hands it the
-/// leftover space.
+/// The pane is stretchable on both axes, so a stack gives it the whole middle
+/// area behind the side panels. Its pointer input is forwarded by the owning
+/// page from the widget tree's hit-tested dispatch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewPane {
     /// Rectangle assigned by `layout`.
@@ -1328,7 +1356,7 @@ pub struct ViewPane {
 }
 
 impl Measure for ViewPane {
-    /// The pane wants no space of its own; a flex parent gives it the rest.
+    /// The pane wants no space of its own; a stack parent gives it the area.
     fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
         Size::default()
     }
@@ -1381,8 +1409,7 @@ impl Focus for ViewPane {
 }
 
 impl<C> Click<C> for ViewPane {
-    /// The shell routes pointer events to the view itself, because the view
-    /// needs the world mirror a handler context does not carry.
+    /// The pane is a layout slot; the owning page handles its input.
     fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {}
 }
 
@@ -2221,19 +2248,132 @@ mod tests {
             InputEvent::PointerLeft,
             primary_button(Vec2::new(420.0, 300.0), false),
         ];
+        let merge = test_merge(&world, &resources);
+        let mut actions = Vec::new();
         for event in &events {
             state.update(event);
+            actions.extend(view.input(
+                viewport,
+                core::slice::from_ref(event),
+                &state,
+                document(&world, &ids, &merge),
+                &resources,
+                true,
+            ));
         }
+        assert!(actions.is_empty());
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn a_covered_pointer_left_keeps_an_element_drag() {
+        let (world, resources, element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let merge = test_merge(&world, &resources);
+        let mut state = InputState::new();
+        let press = primary_button(Vec2::new(400.0, 300.0), true);
+        state.update(&press);
+        view.input(
+            viewport,
+            core::slice::from_ref(&press),
+            &state,
+            document(&world, &ids, &merge),
+            &resources,
+            true,
+        );
+        let moved = InputEvent::PointerMoved {
+            pos: Vec2::new(420.0, 300.0),
+        };
+        state.update(&moved);
+        view.input(
+            viewport,
+            core::slice::from_ref(&moved),
+            &state,
+            document(&world, &ids, &merge),
+            &resources,
+            true,
+        );
+        assert!(matches!(view.draft, Some(super::Draft::MoveElement { .. })));
+
+        view.input(
+            viewport,
+            &[InputEvent::PointerLeft],
+            &state,
+            document(&world, &ids, &merge),
+            &resources,
+            true,
+        );
+        assert!(!view.pointer_over());
+        assert!(matches!(view.draft, Some(super::Draft::MoveElement { .. })));
+
+        let release = primary_button(Vec2::new(420.0, 300.0), false);
+        state.update(&release);
         let actions = view.input(
             viewport,
-            &events,
+            core::slice::from_ref(&release),
             &state,
-            document(&world, &ids, &test_merge(&world, &resources)),
+            document(&world, &ids, &merge),
+            &resources,
+            true,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [super::ViewAction::MoveElement { element: moved, .. }] if *moved == element
+        ));
+        assert!(view.draft.is_none());
+    }
+
+    #[test]
+    fn a_covered_leave_then_release_does_not_click() {
+        let (world, resources, _element) = element_fixture();
+        let mut view = ViewState::new();
+        view.kind = ViewKind::Schematic;
+        view.schematic_camera = ViewCamera {
+            center: Vec2::ZERO,
+            zoom: 40.0,
+        };
+        let viewport = pane(800.0, 600.0);
+        let ids = DocumentIds::new();
+        let merge = test_merge(&world, &resources);
+        let mut state = InputState::new();
+        let press = primary_button(Vec2::new(400.0, 300.0), true);
+        state.update(&press);
+        view.input(
+            viewport,
+            core::slice::from_ref(&press),
+            &state,
+            document(&world, &ids, &merge),
+            &resources,
+            true,
+        );
+        view.input(
+            viewport,
+            &[InputEvent::PointerLeft],
+            &state,
+            document(&world, &ids, &merge),
+            &resources,
+            true,
+        );
+        let release = primary_button(Vec2::new(400.0, 300.0), false);
+        state.update(&release);
+        let actions = view.input(
+            viewport,
+            core::slice::from_ref(&release),
+            &state,
+            document(&world, &ids, &merge),
             &resources,
             true,
         );
         assert!(actions.is_empty());
-        assert!(view.draft.is_none());
+        assert!(view.selection.is_empty());
+        assert!(view.press.is_none());
     }
 
     #[test]

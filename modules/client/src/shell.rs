@@ -17,11 +17,12 @@
 //! context from its data, so several tab hosts may render in the same frame
 //! without sharing a page table.
 //!
-//! Input is routed twice per frame: first through the widget tree (the modal
-//! when it is open, otherwise the tab host), then through the active document's
-//! [`ViewState`] when the pointer is inside the view pane. The view only produces
-//! [`crate::view::ViewAction`] values; this module translates their local handles
-//! into wire identities and queues the corresponding workspace requests.
+//! Input enters the widget tree once per event: the modal when it is open,
+//! otherwise the tab host. The view input is part of that forwarding: the
+//! owning page translates the events it receives into [`crate::view::ViewAction`]
+//! values, and this module turns their local handles into wire identities and
+//! queues the corresponding workspace requests. Overlapping containers perform
+//! the hit tests in `ccineud-ui`.
 //!
 //! The tree computes its own rectangles: only the window rectangle comes from
 //! the viewport, everything else is laid out by the measure and layout passes.
@@ -46,6 +47,8 @@ use ccineud_ui_macros::Widget;
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 use ccineud_util::str::Str;
+
+use std::ops::{Deref, DerefMut};
 
 use crate::gfx::{HostPainter, Viewport};
 use crate::host::{ClientEvent, ClientHost, CursorIcon};
@@ -117,6 +120,50 @@ struct ShellState {
     saves_refresh: bool,
     /// Whether the active page was the welcome page last time it was checked.
     welcome_visible: bool,
+}
+
+/// Per-frame event context handed to the widget tree.
+///
+/// It pairs the durable application state with the frame inputs that widget
+/// handlers need but must not store: the resource tables and the accumulated
+/// input state. It dereferences to [`ShellState`] so handlers keep accessing
+/// the application state directly.
+struct ShellCtx<'a> {
+    /// Durable application state.
+    state: &'a mut ShellState,
+    /// Resource tables of the current frame.
+    resources: &'a Resources,
+    /// Input state accumulated from the frame's event stream.
+    input: &'a InputState,
+}
+
+impl<'a> ShellCtx<'a> {
+    /// A context over the given state and frame inputs.
+    fn new(
+        state: &'a mut ShellState,
+        resources: &'a Resources,
+        input: &'a InputState,
+    ) -> ShellCtx<'a> {
+        ShellCtx {
+            state,
+            resources,
+            input,
+        }
+    }
+}
+
+impl Deref for ShellCtx<'_> {
+    type Target = ShellState;
+
+    fn deref(&self) -> &ShellState {
+        self.state
+    }
+}
+
+impl DerefMut for ShellCtx<'_> {
+    fn deref_mut(&mut self) -> &mut ShellState {
+        self.state
+    }
 }
 
 impl ShellState {
@@ -346,7 +393,10 @@ impl Shell {
                 let mut world = World::new(behavior);
                 world.data.terrain = terrain;
                 world.data.sim = sim;
-                let screen = GameScreen::new(GameScreenData::new(doc, world, title, path, dirty));
+                let screen = GameScreen::new(
+                    GameScreenData::new(doc, world, title, path, dirty),
+                    &self.theme,
+                );
                 let title = screen.data.tab_title();
                 let index = self
                     .app
@@ -442,7 +492,6 @@ impl Shell {
     ) {
         for event in events {
             match event {
-                ClientEvent::Input(input) => self.input.update(input),
                 ClientEvent::Clock { now_millis } => self.state.now_millis = *now_millis,
                 _ => {}
             }
@@ -492,14 +541,15 @@ impl Shell {
         let modal_active = !matches!(&self.app.modal, DialogState::None);
         for event in events {
             if let ClientEvent::Input(input) = event {
+                self.input.update(input);
+                let mut ctx = ShellCtx::new(&mut self.state, resources, &self.input);
                 if modal_active {
-                    Self::route(&mut self.app.modal, &mut self.state, input);
+                    Self::route(&mut self.app.modal, &mut ctx, input);
                 } else {
-                    Self::route(&mut self.app, &mut self.state, input);
+                    Self::route(&mut self.app, &mut ctx, input);
                 }
             }
         }
-        self.route_view(events, resources, modal_active);
         self.refresh_active_routes(resources);
         self.drain_close_request(session);
         self.send_commands(session);
@@ -787,154 +837,24 @@ impl Shell {
             .refresh(&data.world, resources, &data.merge, candidate);
     }
 
-    /// Routes the input events that fall inside the active view pane.
-    ///
-    /// Releases and pointer-leave events are always forwarded so a drag that
-    /// ends outside the pane still finishes. A modal dialog or a read-only
-    /// client still allows camera navigation but no edit.
-    fn route_view(&mut self, events: &[ClientEvent], resources: &Resources, modal_active: bool) {
-        let Some(doc) = self.app.tabs.active().and_then(|tab| tab.content.doc()) else {
-            return;
-        };
-        let Some(pane) = self.game(doc).map(|screen| screen.middle.view.rect) else {
-            return;
-        };
-        if !view::valid_pane(pane) {
-            return;
-        }
-        let mut inputs: Vec<InputEvent> = Vec::new();
-        for event in events {
-            let ClientEvent::Input(input) = event else {
-                continue;
-            };
-            let forward = match input {
-                InputEvent::PointerMoved { pos } => pane.contains(*pos),
-                // A release always reaches the view so a drag that ends outside
-                // the pane still finishes.
-                InputEvent::PointerButton { pos, pressed, .. } => !pressed || pane.contains(*pos),
-                InputEvent::Wheel { pos, .. } => pane.contains(*pos),
-                InputEvent::PointerLeft => true,
-                InputEvent::Key { .. } | InputEvent::Text { .. } => false,
-            };
-            if forward {
-                inputs.push(input.clone());
-            }
-        }
-        if inputs.is_empty() {
-            return;
-        }
-        let editable = !self.state.read_only && !modal_active;
-        let input_state = self.input.clone();
-        let actions = {
-            let Some(screen) = self.game_mut(doc) else {
-                return;
-            };
-            let data = &mut screen.data;
-            let frame = data.frame.as_ref();
-            let document = ViewDocument {
-                world: &data.world,
-                ids: &data.ids,
-                frame,
-                diagnostics: &data.diagnostics,
-                routes: &data.routes,
-                merge: &data.merge,
-            };
-            data.view
-                .input(pane, &inputs, &input_state, document, resources, editable)
-        };
-        for action in actions {
-            self.convert_action(doc, action);
-        }
-    }
-
-    /// Translates one view action into a queued workspace request.
-    ///
-    /// Local element handles are replaced by the wire identities of the
-    /// document; an action whose identity no longer resolves is dropped.
-    fn convert_action(&mut self, doc: DocId, action: ViewAction) {
-        if self.state.read_only {
-            return;
-        }
-        match action {
-            ViewAction::PlaceElement {
-                proto,
-                transform,
-                schematic,
-            } => {
-                let request = WorldUpdateRequest::NewElement {
-                    proto,
-                    transform,
-                    schematic,
-                    name: None,
-                    params: Vec::new(),
-                };
-                self.queue_document_request(doc, request);
-            }
-            ViewAction::PlaceWire { wire, from, to } => {
-                let Some(screen) = self.game(doc) else {
-                    return;
-                };
-                let from_element = screen.data.ids.identity_element(from.element);
-                let to_element = screen.data.ids.identity_element(to.element);
-                let (Some(from_element), Some(to_element)) = (from_element, to_element) else {
-                    return;
-                };
-                let request = WorldUpdateRequest::NewLine {
-                    proto: wire,
-                    from_element,
-                    from_port: u32::from(from.port.index()),
-                    to_element,
-                    to_port: u32::from(to.port.index()),
-                    waypoints: Vec::new(),
-                    params: Vec::new(),
-                    name: None,
-                };
-                self.queue_document_request(doc, request);
-            }
-            ViewAction::MoveElement { element, schematic } => {
-                let Some(screen) = self.game(doc) else {
-                    return;
-                };
-                let Some(element) = screen.data.ids.identity_element(element) else {
-                    return;
-                };
-                let request = WorldUpdateRequest::SetElementSchematic {
-                    element,
-                    placement: schematic,
-                };
-                self.queue_document_request(doc, request);
-            }
-        }
-    }
-
-    /// Queues one document edit request.
-    fn queue_document_request(&mut self, doc: DocId, request: WorldUpdateRequest) {
-        self.state.commands.push((
-            PendingKind::Edit,
-            Request::Command(WorkspaceCommand::DocumentRequest {
-                doc,
-                request: vec![request],
-            }),
-        ));
-    }
-
     /// Makes the active view's pointer-following preview agree with the
     /// current window pointer and editing mode.
     ///
     /// This runs every frame rather than on pointer events, so a preview also
-    /// disappears when the pointer leaves the pane, a dialog opens or the
-    /// client becomes read-only without any further event. Background views are
-    /// not rendered and are synchronized when they become active.
+    /// disappears when a dialog opens or the client becomes read-only without
+    /// any further event. Whether the pointer is over the view is tracked by
+    /// the view from the input events forwarded by the widget tree. Background
+    /// views are not rendered and are synchronized when they become active.
     fn sync_preview_pointer(&mut self) {
         let Some(doc) = self.app.tabs.active().and_then(|tab| tab.content.doc()) else {
             return;
         };
-        let Some(pane) = self.game(doc).map(|screen| screen.middle.view.rect) else {
+        let Some(pointer_over) = self.game(doc).map(|screen| screen.data.view.pointer_over())
+        else {
             return;
         };
         let editable = !self.state.read_only && matches!(self.app.modal, DialogState::None);
-        let pointer = (editable && self.input.inside && pane.contains(self.input.pointer))
-            .then_some(self.input.pointer);
+        let pointer = (editable && self.input.inside && pointer_over).then_some(self.input.pointer);
         if let Some(screen) = self.game_mut(doc) {
             screen.data.view.set_preview_pointer(pointer);
         }
@@ -954,7 +874,7 @@ impl Shell {
             host.set_cursor(CursorIcon::Default);
             return;
         };
-        if !screen.middle.view.rect.contains(self.input.pointer) {
+        if !self.input.inside || !screen.data.view.pointer_over() {
             host.set_cursor(CursorIcon::Default);
             return;
         }
@@ -1002,9 +922,9 @@ impl Shell {
     }
 
     /// Forwards one input event, synthesizing a click on a primary press.
-    fn route<W: Input<ShellState> + Click<ShellState>>(
+    fn route<'a, W: Input<ShellCtx<'a>> + Click<ShellCtx<'a>>>(
         widget: &mut W,
-        state: &mut ShellState,
+        state: &mut ShellCtx<'a>,
         event: &InputEvent,
     ) {
         widget.on_input(state, event);
@@ -1132,7 +1052,7 @@ fn welcome_page(theme: &Theme) -> Center<Panel<WelcomePage>> {
 /// only the modal is routed directly when it is open, otherwise the tab host
 /// receives the input and forwards it to the active page.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = stack)]
+#[ui(event_ctx = ShellCtx<'_>, layout = stack)]
 struct AppUi {
     #[ui(widget)]
     tabs: TabHost<GamePage>,
@@ -1142,7 +1062,7 @@ struct AppUi {
 
 /// One page of the tab host: the start page or one open document.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState)]
+#[ui(event_ctx = ShellCtx<'_>)]
 enum GamePage {
     /// Start page of the welcome tab: a card centred in the content area.
     Welcome(Center<Panel<WelcomePage>>),
@@ -1170,7 +1090,7 @@ impl GamePage {
 
 /// Start page of the welcome tab.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column, gap = 12.0)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column, gap = 12.0)]
 struct WelcomePage {
     #[ui(widget)]
     title: Label,
@@ -1183,7 +1103,7 @@ struct WelcomePage {
 
 impl WelcomePage {
     /// Queues the new-document dialog.
-    fn on_new_document(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+    fn on_new_document(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
         if ctx.read_only || ctx.catalog.is_empty() {
             return;
         }
@@ -1196,7 +1116,7 @@ impl WelcomePage {
 /// `paths` holds the exact protocol paths in the order main sent them; the
 /// buttons show only the file names and open the path at the clicked index.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column, gap = 4.0)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column, gap = 4.0)]
 struct SavesList {
     paths: Vec<Box<str>>,
     #[ui(widget, on_click = Self::on_save_btn_clicked, path = [..])]
@@ -1224,7 +1144,7 @@ impl SavesList {
     }
 
     /// Queues the open request of the save at `index`.
-    fn on_save_btn_clicked(&mut self, ctx: &mut ShellState, index: usize, _event: &ClickEvent) {
+    fn on_save_btn_clicked(&mut self, ctx: &mut ShellCtx<'_>, index: usize, _event: &ClickEvent) {
         if ctx.read_only || ctx.is_in_flight(PendingKind::Open) {
             return;
         }
@@ -1242,14 +1162,112 @@ impl SavesList {
 /// [`GameScreen`]; a handler reads and writes the document data directly and
 /// queues its request on the shell.
 struct GameEventContext<'a, 'b> {
-    shell: &'a mut ShellState,
-    data: &'b mut GameScreenData,
+    shell: &'a mut ShellCtx<'b>,
+    data: &'a mut GameScreenData,
 }
 
 impl<'a, 'b> GameEventContext<'a, 'b> {
     /// Pairs the session state with the page data being dispatched.
-    fn new(shell: &'a mut ShellState, data: &'b mut GameScreenData) -> GameEventContext<'a, 'b> {
+    fn new(shell: &'a mut ShellCtx<'b>, data: &'a mut GameScreenData) -> GameEventContext<'a, 'b> {
         GameEventContext { shell, data }
+    }
+
+    /// Dispatches one raw input event to the page's view and applies the
+    /// resulting editing intents.
+    ///
+    /// The widget tree has already performed the hit tests: the owning page
+    /// only forwards events that `ccineud-ui` delivered to the view or to the
+    /// whole stack. `editable` follows the read-only state; camera navigation
+    /// remains available in a read-only client.
+    fn handle_view_input(&mut self, viewport: Rect, event: &InputEvent) {
+        let editable = !self.shell.state.read_only;
+        let actions = {
+            let data = &mut *self.data;
+            let frame = data.frame.as_ref();
+            let document = ViewDocument {
+                world: &data.world,
+                ids: &data.ids,
+                frame,
+                diagnostics: &data.diagnostics,
+                routes: &data.routes,
+                merge: &data.merge,
+            };
+            data.view.input(
+                viewport,
+                core::slice::from_ref(event),
+                self.shell.input,
+                document,
+                self.shell.resources,
+                editable,
+            )
+        };
+        for action in actions {
+            self.apply_view_action(action);
+        }
+    }
+
+    /// Translates one view action into a queued workspace request.
+    ///
+    /// Local element handles are replaced by the wire identities of the
+    /// document; an action whose identity no longer resolves is dropped.
+    fn apply_view_action(&mut self, action: ViewAction) {
+        if self.shell.state.read_only {
+            return;
+        }
+        match action {
+            ViewAction::PlaceElement {
+                proto,
+                transform,
+                schematic,
+            } => {
+                self.queue_document_request(WorldUpdateRequest::NewElement {
+                    proto,
+                    transform,
+                    schematic,
+                    name: None,
+                    params: Vec::new(),
+                });
+            }
+            ViewAction::PlaceWire { wire, from, to } => {
+                let ids = &self.data.ids;
+                let from_element = ids.identity_element(from.element);
+                let to_element = ids.identity_element(to.element);
+                let (Some(from_element), Some(to_element)) = (from_element, to_element) else {
+                    return;
+                };
+                self.queue_document_request(WorldUpdateRequest::NewLine {
+                    proto: wire,
+                    from_element,
+                    from_port: u32::from(from.port.index()),
+                    to_element,
+                    to_port: u32::from(to.port.index()),
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: None,
+                });
+            }
+            ViewAction::MoveElement { element, schematic } => {
+                let Some(element) = self.data.ids.identity_element(element) else {
+                    return;
+                };
+                self.queue_document_request(WorldUpdateRequest::SetElementSchematic {
+                    element,
+                    placement: schematic,
+                });
+            }
+        }
+    }
+
+    /// Queues one document edit request.
+    fn queue_document_request(&mut self, request: WorldUpdateRequest) {
+        let doc = self.data.doc;
+        self.shell.state.commands.push((
+            PendingKind::Edit,
+            Request::Command(WorkspaceCommand::DocumentRequest {
+                doc,
+                request: vec![request],
+            }),
+        ));
     }
 }
 
@@ -1453,7 +1471,7 @@ impl GameScreenData {
 /// drawing seam while the page impl stays derive-generated.
 #[derive(Widget)]
 #[ui(
-    event_ctx = ShellState,
+    event_ctx = ShellCtx<'_>,
     layout = column,
     render_bound = crate::view::ViewRenderer
 )]
@@ -1480,8 +1498,8 @@ struct GameScreen {
 
 impl GameScreen {
     /// A page for newly introduced document data.
-    fn new(data: GameScreenData) -> GameScreen {
-        let middle = GameMiddle::new(&data.palette, &data.wires);
+    fn new(data: GameScreenData, theme: &Theme) -> GameScreen {
+        let middle = GameMiddle::new(&data.palette, &data.wires, theme.panel);
         GameScreen {
             data,
             toolbar: Toolbar::default(),
@@ -1587,6 +1605,7 @@ impl GameScreen {
         for (entry, caption) in self
             .middle
             .left
+            .child
             .palette
             .children
             .iter_mut()
@@ -1600,6 +1619,7 @@ impl GameScreen {
         for (entry, caption) in self
             .middle
             .left
+            .child
             .wires
             .children
             .iter_mut()
@@ -1619,8 +1639,8 @@ impl GameScreen {
             self.toolbar.run.label = run_label.to_owned();
         }
         self.toolbar.view.enabled = !read_only;
-        self.middle.left.select.enabled = !read_only;
-        self.middle.right.name.text = selected_label;
+        self.middle.left.child.select.enabled = !read_only;
+        self.middle.right.child.name.text = selected_label;
         self.status.path.text = path;
         self.status.sim_time.text = format!("仿真时间 {:.2} s", self.data.world.data.sim.time);
         self.status.hint.text = hint;
@@ -1658,27 +1678,56 @@ impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
     }
 }
 
-/// Side panels around the central view.
+/// Side panels overlaid on the central view.
+///
+/// The view fills the whole area; the panels are positioned at the top-left
+/// and top-right corners by the stack's two alignments. Later fields render on
+/// top and are hit-tested first.
 #[derive(Widget)]
-#[ui(event_ctx = GameEventContext<'_, '_>, layout = row)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = stack)]
 struct GameMiddle {
-    #[ui(widget)]
-    left: BuildPanel,
-    /// Takes every pixel the side panels leave.
-    #[ui(widget, flex = 1.0)]
+    /// Fills the whole middle area behind the panels.
+    #[ui(widget, align_x = stretch, align_y = stretch)]
+    #[ui(on_input = Self::on_view_input)]
     view: ViewPane,
-    #[ui(widget)]
-    right: Inspector,
+    #[ui(widget, align_x = start, align_y = start)]
+    left: Panel<BuildPanel>,
+    #[ui(widget, align_x = end, align_y = start)]
+    right: Panel<Inspector>,
 }
 
 impl GameMiddle {
-    /// Builds the side panels around an empty pane, one button per definition
-    /// and one button per wire type.
-    fn new(palette: &[RegistryId<ElementDef>], wires: &[RegistryId<LineDef>]) -> GameMiddle {
+    /// Builds the two side panels around an empty pane, one button per
+    /// definition and one button per wire type.
+    fn new(
+        palette: &[RegistryId<ElementDef>],
+        wires: &[RegistryId<LineDef>],
+        background: Rgba,
+    ) -> GameMiddle {
         GameMiddle {
-            left: BuildPanel::new(palette, wires),
             view: ViewPane { rect: Rect::EMPTY },
-            right: Inspector::default(),
+            left: Panel {
+                rect: Rect::EMPTY,
+                background: Some(background),
+                child: BuildPanel::new(palette, wires),
+            },
+            right: Panel {
+                rect: Rect::EMPTY,
+                background: Some(background),
+                child: Inspector::default(),
+            },
+        }
+    }
+
+    /// Forwards one input event to the view.
+    ///
+    /// The stack already routed the event by hit testing: the view receives
+    /// pointer events only while it is the topmost hit field, plus the
+    /// synthetic leave and release events that clear or finish its gestures.
+    fn on_view_input(&mut self, ctx: &mut GameEventContext<'_, '_>, event: &InputEvent) {
+        match event {
+            InputEvent::Key { .. } | InputEvent::Text { .. } => {}
+            _ => ctx.handle_view_input(self.view.rect, event),
         }
     }
 }
@@ -1687,7 +1736,7 @@ impl Default for GameMiddle {
     /// The placeholder a mapped dispatch moves the field out with; it carries
     /// no document data, so the reset value is the empty pane.
     fn default() -> GameMiddle {
-        GameMiddle::new(&[], &[])
+        GameMiddle::new(&[], &[], Theme::default().panel)
     }
 }
 
@@ -1858,7 +1907,7 @@ impl Default for Inspector {
 
 /// Diagnostics and messages.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column)]
 struct LogPanel {
     #[ui(widget)]
     rows: Columns<Label>,
@@ -1991,7 +2040,7 @@ impl StatusBar {
 /// the preferred size, so the ui crate places it and the dialog owns the title
 /// and the chrome. `None` takes no space and does not swallow pointer input.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState)]
+#[ui(event_ctx = ShellCtx<'_>)]
 enum DialogState {
     /// No dialog.
     None,
@@ -2017,7 +2066,7 @@ enum DialogState {
 /// Two columns of buttons select the content pack and the map preset; the
 /// session state owns both selections so the form itself stays a plain widget.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column, gap = 8.0)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column, gap = 8.0)]
 struct NewDocumentForm {
     #[ui(widget)]
     #[ui(on_click = Self::on_pack, path = [..])]
@@ -2055,31 +2104,33 @@ impl NewDocumentForm {
     }
 
     /// Selects a pack and queues its preset list.
-    fn on_pack(&mut self, ctx: &mut ShellState, index: usize, _event: &ClickEvent) {
-        let Some(pack) = ctx.catalog.get(index) else {
+    fn on_pack(&mut self, ctx: &mut ShellCtx<'_>, index: usize, _event: &ClickEvent) {
+        let Some((name, default_preset)) = ctx
+            .catalog
+            .get(index)
+            .map(|pack| (pack.name.clone(), pack.default_preset.clone()))
+        else {
             return;
         };
-        ctx.selected_pack = Some(pack.name.clone());
-        ctx.default_preset = pack.default_preset.clone();
+        ctx.selected_pack = Some(name.clone());
+        ctx.default_preset = default_preset;
         ctx.presets.clear();
         ctx.selected_preset = None;
         ctx.commands.push((
             PendingKind::ListPresets,
-            Request::ListPresets {
-                pack: pack.name.clone(),
-            },
+            Request::ListPresets { pack: name },
         ));
     }
 
     /// Selects the preset at `index`.
-    fn on_preset(&mut self, ctx: &mut ShellState, index: usize, _event: &ClickEvent) {
+    fn on_preset(&mut self, ctx: &mut ShellCtx<'_>, index: usize, _event: &ClickEvent) {
         if index < ctx.presets.len() {
             ctx.selected_preset = Some(index);
         }
     }
 
     /// Queues the new document with the selected pack and preset.
-    fn on_confirm(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+    fn on_confirm(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
         let Some(pack) = ctx.selected_pack.clone() else {
             return;
         };
@@ -2102,14 +2153,14 @@ impl NewDocumentForm {
     }
 
     /// Closes the dialog without sending anything.
-    fn on_cancel(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+    fn on_cancel(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
         ctx.dialog = Some(DialogRequest::Close);
     }
 }
 
 /// Open-file form.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column)]
 struct OpenForm {
     #[ui(widget)]
     path: TextInput,
@@ -2123,17 +2174,17 @@ struct OpenForm {
 
 impl OpenForm {
     /// The open form is out of scope for this round; closing is harmless.
-    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {}
+    fn on_confirm(&mut self, _ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {}
 
     /// Closes the dialog without sending anything.
-    fn on_cancel(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+    fn on_cancel(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
         ctx.dialog = Some(DialogRequest::Close);
     }
 }
 
 /// Save-as form.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column)]
 struct SaveAsForm {
     #[ui(widget)]
     path: TextInput,
@@ -2147,17 +2198,17 @@ struct SaveAsForm {
 
 impl SaveAsForm {
     /// The save-as form is out of scope for this round; closing is harmless.
-    fn on_confirm(&mut self, _ctx: &mut ShellState, _event: &ClickEvent) {}
+    fn on_confirm(&mut self, _ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {}
 
     /// Closes the dialog without sending anything.
-    fn on_cancel(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+    fn on_cancel(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
         ctx.dialog = Some(DialogRequest::Close);
     }
 }
 
 /// Read-only message dialog.
 #[derive(Widget)]
-#[ui(event_ctx = ShellState, layout = column)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column)]
 struct MessageDialog {
     #[ui(widget)]
     body: Label,
@@ -2179,7 +2230,7 @@ impl MessageDialog {
 
 impl MessageDialog {
     /// Closes the dialog.
-    fn on_close(&mut self, ctx: &mut ShellState, _event: &ClickEvent) {
+    fn on_close(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
         ctx.dialog = Some(DialogRequest::Close);
     }
 }
@@ -2188,7 +2239,7 @@ impl MessageDialog {
 mod tests {
     use super::{
         GameEventContext, GamePage, GameScreen, GameScreenData, NewDocumentForm, PendingKind,
-        SavesList, Shell, ShellState, StatusBar, WELCOME_TITLE,
+        SavesList, Shell, ShellCtx, ShellState, StatusBar, WELCOME_TITLE,
     };
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
@@ -2223,7 +2274,7 @@ mod tests {
 
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex, Viewport};
     use crate::host::{ClientEvent, ClientHost, CursorIcon};
-    use crate::input::InputEvent;
+    use crate::input::{InputEvent, InputState};
     use crate::resources::Resources;
     use crate::session::{Request, Session};
     use crate::view::{
@@ -2309,6 +2360,27 @@ mod tests {
         }
     }
 
+    /// Runs `f` with an event context over `state` and dummy frame inputs.
+    fn with_shell_ctx<R>(state: &mut ShellState, f: impl FnOnce(&mut ShellCtx<'_>) -> R) -> R {
+        let resources = Resources::new(empty_pack());
+        let input = InputState::new();
+        let mut ctx = ShellCtx::new(state, &resources, &input);
+        f(&mut ctx)
+    }
+
+    /// Runs `f` with a document event context over `state` and `data`.
+    fn with_game_ctx<R>(
+        state: &mut ShellState,
+        data: &mut GameScreenData,
+        f: impl FnOnce(&mut GameEventContext<'_, '_>) -> R,
+    ) -> R {
+        let resources = Resources::new(empty_pack());
+        let input = InputState::new();
+        let mut shell = ShellCtx::new(state, &resources, &input);
+        let mut ctx = GameEventContext::new(&mut shell, data);
+        f(&mut ctx)
+    }
+
     fn game_tabs(shell: &Shell) -> Vec<&str> {
         shell
             .app
@@ -2338,6 +2410,32 @@ mod tests {
             })
             .expect("the game page exists");
         (screen, state)
+    }
+
+    /// Applies one view action through the document's event context.
+    fn apply_view_action(shell: &mut Shell, doc: DocId, action: ViewAction) {
+        let (screen, state) = game_and_state_mut(shell, doc);
+        with_game_ctx(state, &mut screen.data, |ctx| {
+            ctx.apply_view_action(action);
+        });
+    }
+
+    /// Clicks the save button of `doc` through its event context.
+    fn click_toolbar_save(shell: &mut Shell, doc: DocId) {
+        let (screen, state) = game_and_state_mut(shell, doc);
+        let GameScreen { data, toolbar, .. } = screen;
+        with_game_ctx(state, data, |ctx| {
+            super::Toolbar::on_save(toolbar, ctx, &click_event());
+        });
+    }
+
+    /// Clicks the run/pause button of `doc` through its event context.
+    fn click_toolbar_run(shell: &mut Shell, doc: DocId) {
+        let (screen, state) = game_and_state_mut(shell, doc);
+        let GameScreen { data, toolbar, .. } = screen;
+        with_game_ctx(state, data, |ctx| {
+            super::Toolbar::on_toggle_run(toolbar, ctx, &click_event());
+        });
     }
 
     fn click_event() -> ClickEvent {
@@ -2473,13 +2571,39 @@ mod tests {
         );
     }
 
+    /// Lays out a game page with a non-empty inspector and returns the view,
+    /// left panel and right panel rectangles.
+    fn overlay_rects(shell: &mut Shell, doc: DocId, width: f32, height: f32) -> (Rect, Rect, Rect) {
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.middle.right.child.name.text = "选中".to_owned();
+        }
+        layout(shell, width, height);
+        let screen = shell.game(doc).expect("the game page exists");
+        (
+            screen.middle.view.rect,
+            screen.middle.left.rect,
+            screen.middle.right.rect,
+        )
+    }
+
     fn click(shell: &mut Shell, x: f32, y: f32) {
         let event = ClickEvent {
             position: Vec2::new(x, y),
             button: PointerButton::Primary,
             modifiers: Modifiers::NONE,
         };
-        Click::on_click(&mut shell.app, &mut shell.state, &event);
+        let resources = Resources::new(empty_pack());
+        let input = InputState::new();
+        let mut ctx = ShellCtx::new(&mut shell.state, &resources, &input);
+        Click::on_click(&mut shell.app, &mut ctx, &event);
+    }
+
+    /// Routes one input event through the shell's widget tree.
+    fn route_input(shell: &mut Shell, input: &InputEvent) {
+        let resources = Resources::new(empty_pack());
+        shell.input.update(input);
+        let mut ctx = ShellCtx::new(&mut shell.state, &resources, &shell.input);
+        super::Shell::route(&mut shell.app, &mut ctx, input);
     }
 
     fn catalog() -> Vec<ContentPackInfo> {
@@ -2538,8 +2662,8 @@ mod tests {
         assert!(!screen.data.dirty);
         assert_eq!(screen.data.palette.len(), 2);
         assert_eq!(screen.data.wires.len(), 1);
-        assert_eq!(screen.middle.left.palette.children.len(), 2);
-        assert_eq!(screen.middle.left.wires.children.len(), 1);
+        assert_eq!(screen.middle.left.child.palette.children.len(), 2);
+        assert_eq!(screen.middle.left.child.wires.children.len(), 1);
         assert_eq!(screen.data.view.map_camera.zoom, 1.0);
     }
 
@@ -2570,22 +2694,26 @@ mod tests {
                 .is_some()
         };
 
-        shell.input.inside = true;
-        shell.input.pointer = pane.center();
+        route_input(&mut shell, &InputEvent::PointerMoved { pos: pane.center() });
         shell.sync_preview_pointer();
         assert!(
             has_preview(&shell),
             "a pointer inside the pane shows a preview"
         );
 
-        shell.input.pointer = Vec2::new(pane.max.x + 20.0, pane.max.y + 20.0);
+        route_input(
+            &mut shell,
+            &InputEvent::PointerMoved {
+                pos: Vec2::new(pane.max.x + 20.0, pane.max.y + 20.0),
+            },
+        );
         shell.sync_preview_pointer();
         assert!(
             !has_preview(&shell),
             "moving the pointer to the panels drops the preview"
         );
 
-        shell.input.pointer = pane.center();
+        route_input(&mut shell, &InputEvent::PointerMoved { pos: pane.center() });
         shell.state.read_only = true;
         shell.sync_preview_pointer();
         assert!(
@@ -2598,6 +2726,238 @@ mod tests {
             has_preview(&shell),
             "the preview returns without another pointer event"
         );
+    }
+
+    #[test]
+    fn side_panels_overlay_the_whole_view() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let (view, left, right) = overlay_rects(&mut shell, doc, 1000.0, 700.0);
+
+        assert_eq!(view.min.x, 0.0);
+        assert_eq!(view.max.x, 1000.0);
+        assert_eq!(left.min.x, view.min.x);
+        assert_eq!(left.min.y, view.min.y);
+        assert_eq!(right.max.x, view.max.x);
+        assert_eq!(right.min.y, view.min.y);
+        assert!(left.max.x > left.min.x);
+        assert!(right.max.x > right.min.x);
+        assert!(left.max.x <= right.min.x);
+
+        let screen = shell.game(doc).expect("the page exists");
+        assert_eq!(screen.middle.left.background, Some(Theme::default().panel));
+        assert_eq!(screen.middle.right.background, Some(Theme::default().panel));
+    }
+
+    #[test]
+    fn panel_pointer_input_does_not_reach_the_view() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let proto = shell.game(doc).expect("the page exists").data.palette[0];
+        shell.game_mut(doc).expect("the page exists").data.view.tool = Tool::PlaceElement(proto);
+        let (view, _left, right) = overlay_rects(&mut shell, doc, 1000.0, 700.0);
+        let panel = right.center();
+
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: panel,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: panel,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert!(
+            shell.state.commands.is_empty(),
+            "a click on the panel never clicks the view underneath"
+        );
+
+        let zoom = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .view
+            .map_camera
+            .zoom;
+        route_input(
+            &mut shell,
+            &InputEvent::Wheel {
+                pos: panel,
+                delta: Vec2::new(0.0, 40.0),
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert_eq!(
+            shell
+                .game(doc)
+                .expect("the page exists")
+                .data
+                .view
+                .map_camera
+                .zoom,
+            zoom,
+            "the wheel over a panel does not zoom the view"
+        );
+
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: view.center(),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: view.center(),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert!(!shell.state.commands.is_empty());
+    }
+
+    #[test]
+    fn view_gestures_finish_over_a_panel_without_clicking_the_view() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let proto = shell.game(doc).expect("the page exists").data.palette[0];
+        shell.game_mut(doc).expect("the page exists").data.view.tool = Tool::PlaceElement(proto);
+        let (view, _left, right) = overlay_rects(&mut shell, doc, 1000.0, 700.0);
+
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: view.center(),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: right.center(),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert!(
+            shell.state.commands.is_empty(),
+            "a press in the view released over a panel is not a view click"
+        );
+
+        shell.game_mut(doc).expect("the page exists").data.view.tool = Tool::Select;
+        let center = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .view
+            .map_camera
+            .center;
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: view.center(),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerMoved {
+                pos: view.center() + Vec2::new(40.0, 0.0),
+            },
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerMoved {
+                pos: right.center(),
+            },
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: right.center(),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        let screen = shell.game(doc).expect("the page exists");
+        assert!(screen.data.view.draft.is_none());
+        assert_ne!(screen.data.view.map_camera.center, center);
+    }
+
+    #[test]
+    fn pointer_over_a_panel_hides_the_preview_and_uses_the_default_cursor() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let proto = shell.game(doc).expect("the page exists").data.palette[0];
+        shell.game_mut(doc).expect("the page exists").data.view.tool = Tool::PlaceElement(proto);
+        let (view, _left, right) = overlay_rects(&mut shell, doc, 1000.0, 700.0);
+        let has_preview = |shell: &Shell| {
+            let screen = shell.game(doc).expect("the page exists");
+            let projection = screen.data.view.map_camera.view_projection(
+                view,
+                &crate::view::basis_of(ViewKind::Map),
+                -1.0,
+                1.0,
+            );
+            screen
+                .data
+                .view
+                .placement_preview(view, &projection, &screen.data.world)
+                .is_some()
+        };
+        let mut host = RecordingHost::default();
+
+        route_input(&mut shell, &InputEvent::PointerMoved { pos: view.center() });
+        shell.sync_preview_pointer();
+        shell.update_cursor(&mut host, false);
+        assert!(has_preview(&shell));
+        assert_eq!(host.cursor, CursorIcon::Crosshair);
+
+        route_input(
+            &mut shell,
+            &InputEvent::PointerMoved {
+                pos: right.center(),
+            },
+        );
+        shell.sync_preview_pointer();
+        shell.update_cursor(&mut host, false);
+        assert!(!has_preview(&shell));
+        assert_eq!(host.cursor, CursorIcon::Default);
     }
 
     #[test]
@@ -2745,7 +3105,7 @@ mod tests {
         assert!(shell.app.tabs.tabs()[1].closeable);
 
         let screen = shell.game(DocId::new(1)).expect("the page exists");
-        assert!(screen.middle.left.palette.children[0].enabled);
+        assert!(screen.middle.left.child.palette.children[0].enabled);
         assert!(screen.toolbar.view.enabled);
         assert!(screen.toolbar.save.enabled, "a new document can be saved");
         assert!(!screen.toolbar.save_as.enabled, "saving as is out of scope");
@@ -2759,8 +3119,8 @@ mod tests {
         assert!(!screen.toolbar.view.enabled);
         assert!(!screen.toolbar.save.enabled);
         assert!(!screen.toolbar.run.enabled);
-        assert!(!screen.middle.left.palette.children[0].enabled);
-        assert!(!screen.middle.left.wires.children[0].enabled);
+        assert!(!screen.middle.left.child.palette.children[0].enabled);
+        assert!(!screen.middle.left.child.wires.children[0].enabled);
     }
 
     #[test]
@@ -2895,7 +3255,9 @@ mod tests {
             button: PointerButton::Primary,
             modifiers: Modifiers::NONE,
         };
-        NewDocumentForm::on_confirm(&mut form, &mut shell.state, &event);
+        with_shell_ctx(&mut shell.state, |ctx| {
+            NewDocumentForm::on_confirm(&mut form, ctx, &event);
+        });
 
         assert_eq!(shell.state.commands.len(), 1);
         assert_eq!(shell.state.commands[0].0, PendingKind::NewDocument);
@@ -2950,7 +3312,7 @@ mod tests {
         );
         data.view.draft = Some(Draft::Pan { last: Vec2::ZERO });
         let wire = data.wires[0];
-        let mut screen = GameScreen::new(data);
+        let mut screen = GameScreen::new(data, &Theme::default());
         let mut state = shell_state();
         let event = ClickEvent {
             position: Vec2::ZERO,
@@ -2959,8 +3321,9 @@ mod tests {
         };
         {
             let GameScreen { data, middle, .. } = &mut screen;
-            let mut ctx = GameEventContext::new(&mut state, data);
-            super::BuildPanel::on_wire(&mut middle.left, &mut ctx, 0, &event);
+            with_game_ctx(&mut state, data, |ctx| {
+                super::BuildPanel::on_wire(&mut middle.left.child, ctx, 0, &event);
+            });
         }
 
         assert_eq!(screen.data.view.tool, Tool::PlaceWire { wire });
@@ -2977,7 +3340,7 @@ mod tests {
             false,
         );
         let proto = data.palette[1];
-        let mut screen = GameScreen::new(data);
+        let mut screen = GameScreen::new(data, &Theme::default());
         let mut state = shell_state();
         let event = ClickEvent {
             position: Vec2::ZERO,
@@ -2986,8 +3349,9 @@ mod tests {
         };
         {
             let GameScreen { data, middle, .. } = &mut screen;
-            let mut ctx = GameEventContext::new(&mut state, data);
-            super::BuildPanel::on_palette(&mut middle.left, &mut ctx, 1, &event);
+            with_game_ctx(&mut state, data, |ctx| {
+                super::BuildPanel::on_palette(&mut middle.left.child, ctx, 1, &event);
+            });
         }
         assert_eq!(screen.data.view.tool, Tool::PlaceElement(proto));
     }
@@ -3001,7 +3365,8 @@ mod tests {
             .expect("first");
         let proto = shell.game(DocId::new(1)).expect("the page").data.palette[0];
 
-        shell.convert_action(
+        apply_view_action(
+            &mut shell,
             DocId::new(1),
             ViewAction::PlaceElement {
                 proto,
@@ -3060,7 +3425,7 @@ mod tests {
             element: Id::new(1),
             port: ElementPort::new(1),
         };
-        shell.convert_action(doc, ViewAction::PlaceWire { wire, from, to });
+        apply_view_action(&mut shell, doc, ViewAction::PlaceWire { wire, from, to });
 
         assert_eq!(shell.state.commands.len(), 1);
         assert_eq!(shell.state.commands[0].0, PendingKind::Edit);
@@ -3102,7 +3467,8 @@ mod tests {
         if let Some(screen) = shell.game_mut(doc) {
             screen.data.ids.elements.bind(local, ObjId::new(7));
         }
-        shell.convert_action(
+        apply_view_action(
+            &mut shell,
             doc,
             ViewAction::MoveElement {
                 element: local,
@@ -3129,7 +3495,8 @@ mod tests {
             other => panic!("expected a document request, got {other:?}"),
         }
 
-        shell.convert_action(
+        apply_view_action(
+            &mut shell,
             doc,
             ViewAction::MoveElement {
                 element: Id::new(99),
@@ -3171,7 +3538,14 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }),
         ];
-        shell.route_view(&events, &resources, false);
+        for event in &events {
+            let ClientEvent::Input(input) = event else {
+                continue;
+            };
+            shell.input.update(input);
+            let mut ctx = ShellCtx::new(&mut shell.state, &resources, &shell.input);
+            super::Shell::route(&mut shell.app, &mut ctx, input);
+        }
 
         assert!(!shell.state.commands.is_empty());
         assert_eq!(doc, DocId::new(1));
@@ -3279,8 +3653,12 @@ mod tests {
             !screen.status.unmerge.enabled,
             "there is no anchor to clear yet"
         );
-        let mut ctx = GameEventContext::new(state, &mut screen.data);
-        StatusBar::on_merge_lines(&mut screen.status, &mut ctx, &click_event());
+        {
+            let GameScreen { data, status, .. } = screen;
+            with_game_ctx(state, data, |ctx| {
+                StatusBar::on_merge_lines(status, ctx, &click_event());
+            });
+        }
         assert!(shell_state_has_line_anchor_request(
             &shell,
             doc,
@@ -3308,8 +3686,12 @@ mod tests {
             screen.status.unmerge.enabled,
             "an active closure can be unmerged"
         );
-        let mut ctx = GameEventContext::new(state, &mut screen.data);
-        StatusBar::on_unmerge_lines(&mut screen.status, &mut ctx, &click_event());
+        {
+            let GameScreen { data, status, .. } = screen;
+            with_game_ctx(state, data, |ctx| {
+                StatusBar::on_unmerge_lines(status, ctx, &click_event());
+            });
+        }
         assert!(shell_state_has_line_anchor_request(
             &shell,
             doc,
@@ -3592,13 +3974,10 @@ mod tests {
     fn game_page(doc: u64, sim_time: f64) -> GamePage {
         let mut world = World::new(empty_behavior_pack());
         world.data.sim.time = sim_time;
-        GamePage::Game(GameScreen::new(GameScreenData::new(
-            DocId::new(doc),
-            world,
-            Str::Static("doc"),
-            None,
-            false,
-        )))
+        GamePage::Game(GameScreen::new(
+            GameScreenData::new(DocId::new(doc), world, Str::Static("doc"), None, false),
+            &Theme::default(),
+        ))
     }
 
     /// A renderer that records which page's view it was asked to draw.
@@ -3652,6 +4031,7 @@ mod tests {
     struct RecordingHost {
         clears: usize,
         sent: Vec<usize>,
+        cursor: CursorIcon,
     }
 
     impl TextMetrics for RecordingHost {
@@ -3685,7 +4065,9 @@ mod tests {
             self.sent.push(frame.len());
         }
 
-        fn set_cursor(&mut self, _cursor: CursorIcon) {}
+        fn set_cursor(&mut self, cursor: CursorIcon) {
+            self.cursor = cursor;
+        }
     }
 
     #[test]
@@ -3787,12 +4169,7 @@ mod tests {
         shell.sync_pages(&resources);
         assert!(shell.game(doc).expect("the page").toolbar.save.enabled);
 
-        let click = click_event();
-        {
-            let (screen, state) = game_and_state_mut(&mut shell, doc);
-            let mut ctx = GameEventContext::new(state, &mut screen.data);
-            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
-        }
+        click_toolbar_save(&mut shell, doc);
         assert_eq!(shell.state.commands.len(), 1);
         assert_eq!(shell.state.commands[0].0, PendingKind::Save(doc));
         match &shell.state.commands[0].1 {
@@ -3810,11 +4187,7 @@ mod tests {
             !shell.game(doc).expect("the page").toolbar.save.enabled,
             "an in-flight save disables the button"
         );
-        {
-            let (screen, state) = game_and_state_mut(&mut shell, doc);
-            let mut ctx = GameEventContext::new(state, &mut screen.data);
-            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
-        }
+        click_toolbar_save(&mut shell, doc);
         assert!(
             shell.state.commands.is_empty(),
             "a duplicate save is not queued"
@@ -3837,12 +4210,7 @@ mod tests {
         shell.sync_pages(&resources);
         assert!(!shell.game(doc).expect("the page").toolbar.save.enabled);
 
-        let click = click_event();
-        {
-            let (screen, state) = game_and_state_mut(&mut shell, doc);
-            let mut ctx = GameEventContext::new(state, &mut screen.data);
-            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
-        }
+        click_toolbar_save(&mut shell, doc);
         assert!(
             shell.state.commands.is_empty(),
             "the click waits for the in-flight save"
@@ -3874,11 +4242,7 @@ mod tests {
         assert!(screen.toolbar.save.enabled);
         assert!(screen.toolbar.view.enabled);
 
-        {
-            let (screen, state) = game_and_state_mut(&mut shell, doc);
-            let mut ctx = GameEventContext::new(state, &mut screen.data);
-            super::Toolbar::on_save(&mut screen.toolbar, &mut ctx, &click);
-        }
+        click_toolbar_save(&mut shell, doc);
         assert_eq!(shell.state.commands.len(), 1);
         assert_eq!(shell.state.commands[0].0, PendingKind::Save(doc));
         match &shell.state.commands[0].1 {
@@ -4013,7 +4377,9 @@ mod tests {
                 GamePage::Welcome(page) => &mut page.child.child.saves,
                 _ => panic!("the first tab is the welcome page"),
             };
-            SavesList::on_save_btn_clicked(saves, state, 1, &click);
+            with_shell_ctx(state, |ctx| {
+                SavesList::on_save_btn_clicked(saves, ctx, 1, &click);
+            });
         }
         assert_eq!(shell.state.commands.len(), 1);
         assert_eq!(shell.state.commands[0].0, PendingKind::Open);
@@ -4040,7 +4406,9 @@ mod tests {
                 GamePage::Welcome(page) => &mut page.child.child.saves,
                 _ => panic!("the first tab is the welcome page"),
             };
-            SavesList::on_save_btn_clicked(saves, state, 0, &click);
+            with_shell_ctx(state, |ctx| {
+                SavesList::on_save_btn_clicked(saves, ctx, 0, &click);
+            });
         }
         assert!(
             shell.state.commands.is_empty(),
@@ -4212,12 +4580,7 @@ mod tests {
             assert_eq!(screen.status.sim_time.text, "仿真时间 0.00 s");
         }
 
-        let click = click_event();
-        {
-            let (screen, state) = game_and_state_mut(&mut shell, doc);
-            let mut ctx = GameEventContext::new(state, &mut screen.data);
-            super::Toolbar::on_toggle_run(&mut screen.toolbar, &mut ctx, &click);
-        }
+        click_toolbar_run(&mut shell, doc);
         assert_eq!(shell.state.commands.len(), 1);
         assert_eq!(shell.state.commands[0].0, PendingKind::Edit);
         match &shell.state.commands[0].1 {
@@ -4249,11 +4612,7 @@ mod tests {
         }
 
         shell.state.commands.clear();
-        {
-            let (screen, state) = game_and_state_mut(&mut shell, doc);
-            let mut ctx = GameEventContext::new(state, &mut screen.data);
-            super::Toolbar::on_toggle_run(&mut screen.toolbar, &mut ctx, &click);
-        }
+        click_toolbar_run(&mut shell, doc);
         match &shell.state.commands[0].1 {
             Request::Command(WorkspaceCommand::Simulation { command, .. }) => {
                 assert_eq!(*command, SimCommand::Pause);
