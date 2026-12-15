@@ -18,7 +18,7 @@ use ccineud_util::io::Error as CodecError;
 use ccineud_util::math::{Rgba, Vec2};
 
 use crate::expression::Function;
-use crate::math::{Aabb, Vec3};
+use crate::math::{BoundingBox, Vec3};
 
 use super::L10nKey;
 use super::RegistryKey;
@@ -113,7 +113,7 @@ pub struct Model3DDef {
     /// Input and output model ports of each waypoint, indexed by waypoint.
     pub waypoint_ports: Vec<(ModelPortId, ModelPortId)>,
     /// Bounding box of the primitives, used for culling and camera fitting.
-    pub bounds: Aabb,
+    pub bounds: BoundingBox,
 }
 
 impl Model3DDef {
@@ -313,7 +313,7 @@ impl ccineud_util::io::Decode for Model3DDef {
         for _ in 0..waypoint_count {
             waypoint_ports.push((ModelPortId::decode(source)?, ModelPortId::decode(source)?));
         }
-        let bounds = Aabb::decode(source)?;
+        let bounds = BoundingBox::decode(source)?;
 
         let port_count = port_defs.len();
         let valid = |id: &ModelPortId| (id.index() as usize) < port_count;

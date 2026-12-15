@@ -13,7 +13,7 @@
 //! does not resolve is skipped. The renderer never panics on a missing or
 //! malformed resource.
 
-use ccineud_common::math::{Aabb, Transform, Vec3};
+use ccineud_common::math::{BoundingBox, Transform, Vec3};
 use ccineud_common::registry::element::ElementPort;
 use ccineud_common::registry::model::{Model3DDef, ModelShape};
 use ccineud_common::registry::tile::{TileRegistry, TileStateId};
@@ -737,7 +737,7 @@ fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resourc
 }
 
 /// Model bounds of one element, or the bounds of its placeholder box.
-fn element_bounds(world: &World, resources: &Resources, element: &Element) -> Aabb {
+fn element_bounds(world: &World, resources: &Resources, element: &Element) -> BoundingBox {
     if let Some(model) = world
         .behavior_pack()
         .element_def
@@ -746,31 +746,31 @@ fn element_bounds(world: &World, resources: &Resources, element: &Element) -> Aa
     {
         return model.bounds;
     }
-    Aabb {
-        min: Vec3::new(-PLACEHOLDER_HALF, -PLACEHOLDER_HALF, 0.0),
-        max: Vec3::new(PLACEHOLDER_HALF, PLACEHOLDER_HALF, PLACEHOLDER_HALF * 2.0),
+    BoundingBox {
+        lower: Vec3::new(-PLACEHOLDER_HALF, -PLACEHOLDER_HALF, 0.0),
+        upper: Vec3::new(PLACEHOLDER_HALF, PLACEHOLDER_HALF, PLACEHOLDER_HALF * 2.0),
     }
 }
 
 /// The eight corners of an axis-aligned box.
-fn aabb_corners(bounds: Aabb) -> [Vec3<f32>; 8] {
+fn bounds_corners(bounds: BoundingBox) -> [Vec3<f32>; 8] {
     let mut corners = [Vec3::ZERO; 8];
     for (index, corner) in corners.iter_mut().enumerate() {
         *corner = Vec3::new(
             if index & 1 == 0 {
-                bounds.min.x
+                bounds.lower.x
             } else {
-                bounds.max.x
+                bounds.upper.x
             },
             if index & 2 == 0 {
-                bounds.min.y
+                bounds.lower.y
             } else {
-                bounds.max.y
+                bounds.upper.y
             },
             if index & 4 == 0 {
-                bounds.min.z
+                bounds.lower.z
             } else {
-                bounds.max.z
+                bounds.upper.z
             },
         );
     }
@@ -872,7 +872,7 @@ fn draw_element_outline(
     };
     let bounds = element_bounds(world, resources, instance);
     let mut screen = Rect::EMPTY;
-    for corner in aabb_corners(bounds) {
+    for corner in bounds_corners(bounds) {
         if let Some(pos) = project(
             projection,
             viewport,
@@ -1065,7 +1065,7 @@ mod tests {
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::resources::Resources;
     use crate::view::{project, view_projection, Tool, ViewDocument, ViewKind, ViewState};
-    use ccineud_common::math::{Aabb, SchematicPlacement, Transform, Vec3};
+    use ccineud_common::math::{BoundingBox, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
     use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
@@ -1157,7 +1157,7 @@ mod tests {
         builder.add(
             "test.unit",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
                 },
@@ -1189,7 +1189,7 @@ mod tests {
         elements.add(
             "test.unit",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: Vec3::new(-0.5, -0.5, 0.0),
                     upper: Vec3::new(0.5, 0.5, 2.0),
                 },
@@ -1229,9 +1229,9 @@ mod tests {
                 }],
                 external_ports: vec![ModelPortId::new(0)],
                 waypoint_ports: Vec::new(),
-                bounds: Aabb {
-                    min: Vec3::new(-1.0, -1.0, 0.0),
-                    max: Vec3::new(1.0, 1.0, 2.0),
+                bounds: BoundingBox {
+                    lower: Vec3::new(-1.0, -1.0, 0.0),
+                    upper: Vec3::new(1.0, 1.0, 2.0),
                 },
             },
         );

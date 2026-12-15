@@ -398,7 +398,7 @@ mod tests {
         elements.add(
             "test.gen",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
                 },
@@ -421,7 +421,7 @@ mod tests {
         elements.add(
             "test.load",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
                 },

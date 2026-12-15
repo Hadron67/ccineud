@@ -21,7 +21,7 @@
 //! bounds are computed from the geometry, so a hit box or camera fit never
 //! falls behind the art.
 
-use ccineud_common::math::{Aabb, Vec3};
+use ccineud_common::math::{BoundingBox, Vec3};
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId, ModelShape};
 use ccineud_common::registry::symbol::{
@@ -544,8 +544,8 @@ fn build_model(
 ///
 /// Cylinders contribute the four side extents at both elevations, so the box
 /// contains the whole body rather than just its axis.
-fn model_bounds(primitives: &[ModelShape], ports: &[ModelPort]) -> Aabb {
-    let mut bounds = Aabb::EMPTY;
+fn model_bounds(primitives: &[ModelShape], ports: &[ModelPort]) -> BoundingBox {
+    let mut bounds = BoundingBox::EMPTY;
     for primitive in primitives {
         match primitive {
             ModelShape::Extrude {

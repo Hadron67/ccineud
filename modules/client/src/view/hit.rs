@@ -114,19 +114,19 @@ fn pick_map(
                     let mut rect = Rect::EMPTY;
                     for corner in 0..8 {
                         let x = if corner & 1 == 0 {
-                            model.bounds.min.x
+                            model.bounds.lower.x
                         } else {
-                            model.bounds.max.x
+                            model.bounds.upper.x
                         };
                         let y = if corner & 2 == 0 {
-                            model.bounds.min.y
+                            model.bounds.lower.y
                         } else {
-                            model.bounds.max.y
+                            model.bounds.upper.y
                         };
                         let z = if corner & 4 == 0 {
-                            model.bounds.min.z
+                            model.bounds.lower.z
                         } else {
-                            model.bounds.max.z
+                            model.bounds.upper.z
                         };
                         let point = transform_world_point(element.transform, Vec3::new(x, y, z));
                         if let Some(screen) = project(projection, viewport, point) {
@@ -298,7 +298,7 @@ mod tests {
 
     use crate::view::line_curve::overhead_curve;
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
-    use ccineud_common::math::{Aabb, SchematicPlacement, Transform, Vec3};
+    use ccineud_common::math::{BoundingBox, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
     use ccineud_common::registry::line::{Characteristics, LineDef};
@@ -377,7 +377,7 @@ mod tests {
     /// the port groups only.
     fn test_element_def() -> ElementDef {
         ElementDef {
-            bounding_box: ccineud_common::registry::element::BoundingBox {
+            bounding_box: ccineud_common::math::BoundingBox {
                 lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                 upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
             },
@@ -425,10 +425,10 @@ mod tests {
     }
 
     /// Bounding box of [`test_model`] around the element origin.
-    fn test_model_bounds() -> Aabb {
-        Aabb {
-            min: Vec3::new(-2.0, -2.0, -1.0),
-            max: Vec3::new(2.0, 2.0, 2.0),
+    fn test_model_bounds() -> BoundingBox {
+        BoundingBox {
+            lower: Vec3::new(-2.0, -2.0, -1.0),
+            upper: Vec3::new(2.0, 2.0, 2.0),
         }
     }
 

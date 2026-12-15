@@ -150,60 +150,63 @@ impl<T: Copy + Sub<Output = T>> SubAssign for Vec3<T> {
     }
 }
 
-/// An axis-aligned bounding box; `min` is component-wise smaller than `max`.
+/// An axis-aligned bounding box.
+///
+/// The box spans from `lower` to `upper`; it need not be centred on the origin.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct Aabb {
+pub struct BoundingBox {
     /// Lower corner.
-    pub min: Vec3<f32>,
+    pub lower: Vec3<f32>,
     /// Upper corner.
-    pub max: Vec3<f32>,
+    pub upper: Vec3<f32>,
 }
 
-impl Aabb {
-    /// An empty box (inverted bounds) that can be grown by [`Aabb::union_point`].
-    pub const EMPTY: Aabb = Aabb {
-        min: Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
-        max: Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+impl BoundingBox {
+    /// An empty box (inverted bounds) that can be grown by
+    /// [`BoundingBox::union_point`].
+    pub const EMPTY: BoundingBox = BoundingBox {
+        lower: Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
+        upper: Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
     };
-
-    /// Whether the box contains no point, i.e. it is still [`Aabb::EMPTY`].
-    pub fn is_empty(&self) -> bool {
-        self.min.x > self.max.x || self.min.y > self.max.y || self.min.z > self.max.z
-    }
 
     /// Grows the box to contain `point`.
     pub fn union_point(&mut self, point: Vec3<f32>) {
-        self.min = Vec3::new(
-            self.min.x.min(point.x),
-            self.min.y.min(point.y),
-            self.min.z.min(point.z),
+        self.lower = Vec3::new(
+            self.lower.x.min(point.x),
+            self.lower.y.min(point.y),
+            self.lower.z.min(point.z),
         );
-        self.max = Vec3::new(
-            self.max.x.max(point.x),
-            self.max.y.max(point.y),
-            self.max.z.max(point.z),
+        self.upper = Vec3::new(
+            self.upper.x.max(point.x),
+            self.upper.y.max(point.y),
+            self.upper.z.max(point.z),
         );
-    }
-
-    /// Grows the box to contain another box.
-    pub fn union(&mut self, other: Aabb) {
-        self.union_point(other.min);
-        self.union_point(other.max);
     }
 
     /// Whether `point` lies inside or on the box.
     pub fn contains(&self, point: Vec3<f32>) -> bool {
-        point.x >= self.min.x
-            && point.x <= self.max.x
-            && point.y >= self.min.y
-            && point.y <= self.max.y
-            && point.z >= self.min.z
-            && point.z <= self.max.z
+        point.x >= self.lower.x
+            && point.x <= self.upper.x
+            && point.y >= self.lower.y
+            && point.y <= self.upper.y
+            && point.z >= self.lower.z
+            && point.z <= self.upper.z
     }
 
     /// Box centre; meaningless for the empty box.
     pub fn center(&self) -> Vec3<f32> {
-        (self.min + self.max).scale(0.5)
+        (self.lower + self.upper).scale(0.5)
+    }
+
+    /// Whether the box has finite corners and a positive extent on every axis.
+    pub fn is_valid(&self) -> bool {
+        let finite =
+            |value: Vec3<f32>| value.x.is_finite() && value.y.is_finite() && value.z.is_finite();
+        finite(self.lower)
+            && finite(self.upper)
+            && self.lower.x < self.upper.x
+            && self.lower.y < self.upper.y
+            && self.lower.z < self.upper.z
     }
 }
 
@@ -295,18 +298,18 @@ where
     }
 }
 
-impl Encode for Aabb {
+impl Encode for BoundingBox {
     fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.min.encode(sink)?;
-        self.max.encode(sink)
+        self.lower.encode(sink)?;
+        self.upper.encode(sink)
     }
 }
 
-impl Decode for Aabb {
+impl Decode for BoundingBox {
     fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Aabb {
-            min: Vec3::decode(source)?,
-            max: Vec3::decode(source)?,
+        Ok(BoundingBox {
+            lower: Vec3::decode(source)?,
+            upper: Vec3::decode(source)?,
         })
     }
 }

@@ -3527,7 +3527,7 @@ mod tests {
         elements.add(
             "element.grounded",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
                 },
@@ -3562,7 +3562,7 @@ mod tests {
         elements.add(
             "element.bus",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
                 },
@@ -3584,7 +3584,7 @@ mod tests {
         elements.add(
             "element.shorted",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
                 },

@@ -2113,7 +2113,7 @@ mod tests {
         elements.add(
             "test.box",
             ElementDef {
-                bounding_box: crate::registry::element::BoundingBox { lower, upper },
+                bounding_box: crate::math::BoundingBox { lower, upper },
                 tags: TagSet::new(),
                 ports: Vec::new(),
                 waypoint_count: 0,
@@ -2886,7 +2886,7 @@ mod edit_tests {
         elements.add(
             "test.element",
             ElementDef {
-                bounding_box: crate::registry::element::BoundingBox {
+                bounding_box: crate::math::BoundingBox {
                     lower: crate::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: crate::math::Vec3::new(0.05, 0.05, 0.05),
                 },

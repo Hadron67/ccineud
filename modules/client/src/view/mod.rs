@@ -494,19 +494,19 @@ pub(crate) fn depth_range(
             Some(bounds) => {
                 for index in 0..8 {
                     let x = if index & 1 == 0 {
-                        bounds.min.x
+                        bounds.lower.x
                     } else {
-                        bounds.max.x
+                        bounds.upper.x
                     };
                     let y = if index & 2 == 0 {
-                        bounds.min.y
+                        bounds.lower.y
                     } else {
-                        bounds.max.y
+                        bounds.upper.y
                     };
                     let z = if index & 4 == 0 {
-                        bounds.min.z
+                        bounds.lower.z
                     } else {
-                        bounds.max.z
+                        bounds.upper.z
                     };
                     observe(transform_world_point(element.transform, Vec3::new(x, y, z)));
                 }
@@ -1549,7 +1549,7 @@ mod tests {
         elements.add(
             "test.element",
             ElementDef {
-                bounding_box: ccineud_common::registry::element::BoundingBox {
+                bounding_box: ccineud_common::math::BoundingBox {
                     lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
                     upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
                 },

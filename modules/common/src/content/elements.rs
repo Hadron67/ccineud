@@ -18,10 +18,8 @@
 use std::collections::HashSet;
 
 use crate::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type, Value};
-use crate::math::Vec3;
-use crate::registry::element::{
-    BoundingBox, ElementDef, ElementPrimitive, GeneratorArgs, InternalNet, PortDef,
-};
+use crate::math::{BoundingBox, Vec3};
+use crate::registry::element::{ElementDef, ElementPrimitive, GeneratorArgs, InternalNet, PortDef};
 use crate::registry::param::ParamDef;
 use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::{L10nKey, Registry, RegistryBuilder, RegistryKey};
