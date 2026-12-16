@@ -49,8 +49,7 @@ use ccineud_resources::shape::SymbolShape;
 use ccineud_util::io::{Decode, Encode, Error as CodecError};
 use ccineud_util::str::Str;
 use element::{
-    ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, PortDef,
-    VscArgs,
+    ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, VscArgs,
 };
 use line::LineDef;
 use model::Model3DDef;
@@ -392,13 +391,12 @@ impl BehaviorPack {
     /// definition.
     ///
     /// Element checks include: every port group is non-empty and references a
-    /// declared internal net; every internal net referenced by a terminal of a
-    /// per-phase primitive is exposed by at least one external port or
-    /// referenced by an [`ElementPrimitive::Ground`]; every ground primitive
-    /// references a declared net and its `resistance` produces an `F64`. The
+    /// declared internal net; every primitive references declared internal
+    /// networks; every ground primitive's `resistance` produces an `F64`. The
     /// reserved [`ElementPrimitive::Source`] variant is rejected until the
     /// assembler supports it, so content cannot build a pack that faults every
-    /// document.
+    /// document. Internal networks are otherwise unrestricted: a terminal may
+    /// be connected only inside the element and need not appear in any port.
     /// Line checks include the `F64` result types of the characteristics and
     /// the grounding resistance.
     ///
@@ -522,14 +520,6 @@ impl BehaviorPack {
                 allows_line_length: false,
             };
             let net_count = def.internal_net_count();
-            let grounded_nets: Vec<InternalNet> = def
-                .primitives
-                .iter()
-                .filter_map(|primitive| match primitive {
-                    ElementPrimitive::Ground { net, .. } => Some(*net),
-                    _ => None,
-                })
-                .collect();
             for (port_index, port) in def.ports.iter().enumerate() {
                 if port.nets.is_empty() {
                     push_issue(
@@ -653,15 +643,6 @@ impl BehaviorPack {
                     }
                     ElementPrimitive::Generator { ports, args } => {
                         check_net_pairs("element", key, &label, ports, net_count, &mut issues);
-                        check_phase_terminals(
-                            key,
-                            index,
-                            "generator",
-                            &def.ports,
-                            &flatten_nets(ports, None),
-                            &grounded_nets,
-                            &mut issues,
-                        );
                         check_generator_args(&scope, &label, args, &mut issues);
                     }
                     ElementPrimitive::Vsc {
@@ -686,15 +667,6 @@ impl BehaviorPack {
                             net_count,
                             &mut issues,
                         );
-                        check_phase_terminals(
-                            key,
-                            index,
-                            "VSC",
-                            &def.ports,
-                            &flatten_nets(ac_ports, Some(*dc_port)),
-                            &grounded_nets,
-                            &mut issues,
-                        );
                         check_vsc_args(&scope, &label, args, &mut issues);
                     }
                     ElementPrimitive::Lcc {
@@ -717,15 +689,6 @@ impl BehaviorPack {
                             &label,
                             dc_port.1,
                             net_count,
-                            &mut issues,
-                        );
-                        check_phase_terminals(
-                            key,
-                            index,
-                            "LCC",
-                            &def.ports,
-                            &flatten_nets(ac_ports, Some(*dc_port)),
-                            &grounded_nets,
                             &mut issues,
                         );
                         check_lcc_args(&scope, &label, args, &mut issues);
@@ -924,45 +887,6 @@ fn check_net_pairs(
         let pair_label = format!("{label} pair {index}");
         check_internal_net(table, key, &pair_label, *first, net_count, issues);
         check_internal_net(table, key, &pair_label, *second, net_count, issues);
-    }
-}
-
-fn flatten_nets(
-    pairs: &[(InternalNet, InternalNet)],
-    dc: Option<(InternalNet, InternalNet)>,
-) -> Vec<InternalNet> {
-    let mut nets = Vec::with_capacity(pairs.len() * 2 + dc.map_or(0, |_| 2));
-    for (first, second) in pairs {
-        nets.push(*first);
-        nets.push(*second);
-    }
-    if let Some((first, second)) = dc {
-        nets.push(first);
-        nets.push(second);
-    }
-    nets
-}
-
-fn check_phase_terminals(
-    key: &str,
-    primitive_index: usize,
-    primitive_name: &str,
-    ports: &[PortDef],
-    terminals: &[InternalNet],
-    grounded_nets: &[InternalNet],
-    issues: &mut Vec<ContentIssue>,
-) {
-    for (terminal, net) in terminals.iter().enumerate() {
-        if !ports.iter().any(|port| port.nets.contains(net)) && !grounded_nets.contains(net) {
-            push_issue(
-                issues,
-                ContentIssueCode::PortMismatch,
-                format!(
-                    "element `{key}`: primitive {primitive_index} ({primitive_name}) terminal {terminal} is internal net {} which no external port exposes and no ground primitive grounds",
-                    net.index()
-                ),
-            );
-        }
     }
 }
 
@@ -1380,9 +1304,7 @@ pub struct ContentIssue {
 pub enum ContentIssueCode {
     /// A definition references a key that is not in the target table.
     MissingReference,
-    /// An element's external ports cannot be matched to the anchors of its
-    /// same-named resource symbol or model; checked by the client when it binds a
-    /// behavior pack to its resource pack.
+    /// An element has an external port that connects no internal net.
     PortMismatch,
     /// An expression is malformed, or one of its formal arguments does not
     /// resolve against the owning definition.
@@ -1671,13 +1593,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_a_phase_terminal_without_an_exposing_port() {
+    fn validate_accepts_a_phase_terminal_on_an_internal_only_net() {
         use super::element::ElementPrimitive;
-        use super::ContentIssueCode;
 
         let mut pack = crate::test_support::builtin_behavior_pack();
-        // Removing the ground primitive leaves the star point referenced by
-        // the generator but exposed by no port and grounded nowhere.
+        // Removing the ground primitive leaves the star point referenced only
+        // by the generator windings: neither a port nor a ground primitive uses it.
         pack.element_def = rebuild_registry(&pack.element_def, |key, def| {
             if key == "element.generator.workshop" {
                 def.primitives
@@ -1685,14 +1606,8 @@ mod tests {
             }
         });
 
-        let issues = pack.validate().expect_err("the neutral net is unexposed");
-        assert!(
-            issues.iter().any(|issue| {
-                issue.code == ContentIssueCode::PortMismatch
-                    && issue.message.contains("no external port exposes")
-            }),
-            "missing unexposed-terminal issue in {issues:?}"
-        );
+        pack.validate()
+            .expect("an internal-only terminal network is legal content");
     }
 
     #[test]

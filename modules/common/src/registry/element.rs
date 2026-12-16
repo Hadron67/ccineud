@@ -19,10 +19,6 @@
 //! * every bounding box has finite corners and a positive extent on every axis;
 //! * every [`ElementPrimitive`] references an [`InternalNet`] that the builder
 //!   actually creates;
-//! * every internal net a per-phase primitive terminal references is either
-//!   exposed by at least one [`ElementDef::ports`] entry or grounded by an
-//!   [`ElementPrimitive::Ground`]; several terminals or phases may share one
-//!   external port through their internal nets;
 //! * every expression's formal arguments resolve against the definition's
 //!   parameters or declared outputs, and its result type matches the field it
 //!   fills.
@@ -203,12 +199,11 @@ pub struct LccArgs {
 /// [`ElementPrimitive::Vsc`] and [`ElementPrimitive::Lcc`]) declare one
 /// internal-net pair per terminal pair. The pairs flatten in the core's terminal
 /// order, the first net of a pair being the non-return terminal, and their count
-/// is the device's phase count. Every flattened internal net must be exposed by
-/// at least one external [`PortDef`] or grounded by an
-/// [`ElementPrimitive::Ground`]; multiple terminals may share one external port
-/// (for example the neutral of a star generator), a grounded neutral may stay
-/// inside the enclosure, and one terminal pair may reference the same internal
-/// net on both sides (for example a generator winding).
+/// is the device's phase count. Terminal nets are internal wiring and need not
+/// appear in any external [`PortDef`]; multiple terminals may share one external
+/// port (for example the neutral of a star generator), a neutral may stay
+/// entirely inside the enclosure, and one terminal pair may reference the same
+/// internal net on both sides (for example a generator winding).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ElementPrimitive {
     /// Ideal resistor between two internal ports.
