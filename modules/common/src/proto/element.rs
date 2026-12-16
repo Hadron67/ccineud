@@ -118,8 +118,9 @@ pub enum WorldUpdate {
         /// New anchor value.
         anchored: bool,
     },
-    /// Removes an element. The editor removes its lines first: an element that
-    /// still hosts a line endpoint or waypoint rejects the removal.
+    /// Removes an element. The authority emits `LineRemoved` for its lines
+    /// first: an element that still hosts a line endpoint or waypoint rejects
+    /// the removal.
     ElementRemoved {
         /// Target element.
         element: ObjId<Element>,
@@ -332,8 +333,8 @@ pub enum WorldUpdateRequest {
         /// New value.
         value: Value,
     },
-    /// Removes an element. An element that still hosts a line endpoint or
-    /// waypoint rejects the removal; the editor removes those lines first.
+    /// Removes an element together with every line that uses it as an endpoint
+    /// or hosts one of its waypoints.
     RemoveElement {
         /// Target element.
         element: ObjId<Element>,

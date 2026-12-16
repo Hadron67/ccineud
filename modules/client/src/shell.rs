@@ -32,7 +32,7 @@ use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{
     CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient,
 };
-use ccineud_common::proto::{ContentPackInfo, DocumentIds, PresetInfo, RequestId};
+use ccineud_common::proto::{ContentPackInfo, DocumentIds, ObjId, PresetInfo, RequestId};
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
 use ccineud_common::registry::BehaviorPack;
@@ -70,6 +70,8 @@ const WELCOME_CARD_SIZE: Vec2<f32> = Vec2::new(360.0, 200.0);
 const NEW_DOCUMENT_SIZE: Vec2<f32> = Vec2::new(420.0, 320.0);
 /// Preferred size of the message dialog.
 const MESSAGE_SIZE: Vec2<f32> = Vec2::new(420.0, 180.0);
+/// Preferred size of the delete confirmation.
+const DELETE_SIZE: Vec2<f32> = Vec2::new(420.0, 180.0);
 /// Number of latest diagnostics shown in the log panel.
 const LOG_ROWS: usize = 3;
 
@@ -214,8 +216,26 @@ enum DialogRequest {
     SaveAs,
     /// Read-only message dialog.
     Message(String),
+    /// Confirmation for deleting an element or a line.
+    Delete {
+        /// Document the target belongs to.
+        doc: DocId,
+        /// Object the deletion names.
+        target: DeleteTarget,
+        /// Body text of the confirmation.
+        message: String,
+    },
     /// Close the current dialog.
     Close,
+}
+
+/// The object a deletion request names.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DeleteTarget {
+    /// An element, deleted together with its lines.
+    Element(ObjId<Element>),
+    /// A line.
+    Line(ObjId<Line>),
 }
 
 impl Default for Shell {
@@ -578,6 +598,20 @@ impl Shell {
                     child: Dialog {
                         title: "提示".to_owned(),
                         child: MessageDialog::new(text),
+                        rect: Rect::EMPTY,
+                    },
+                });
+            }
+            DialogRequest::Delete {
+                doc,
+                target,
+                message,
+            } => {
+                self.app.modal = DialogState::Delete(Center {
+                    size: DELETE_SIZE,
+                    child: Dialog {
+                        title: "删除".to_owned(),
+                        child: DeleteDialog::new(doc, target, message),
                         rect: Rect::EMPTY,
                     },
                 });
@@ -1359,6 +1393,7 @@ impl GameScreenData {
                     WorldUpdate::NewElement { element, .. } => Some(*element),
                     _ => None,
                 };
+                self.discard_view_references(&update);
                 self.invalidate_before_update(&update);
                 workspace::apply_world_update(&mut self.world, &mut self.ids, update)?;
                 if let Some(element) = new_element {
@@ -1378,6 +1413,23 @@ impl GameScreenData {
                 self.world.data.sim = sim;
                 Ok(())
             }
+        }
+    }
+
+    /// Drops view state that still names an object removed by this update.
+    fn discard_view_references(&mut self, update: &WorldUpdate) {
+        match update {
+            WorldUpdate::ElementRemoved { element } => {
+                if let Some(handle) = self.ids.resolve_element(*element) {
+                    self.view.discard_element(handle);
+                }
+            }
+            WorldUpdate::LineRemoved { line } => {
+                if let Some(handle) = self.ids.resolve_line(*line) {
+                    self.view.discard_line(handle);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1653,29 +1705,38 @@ impl GameScreen {
         self.middle.left.child.select.enabled = !read_only;
         let selected_line = self.data.selected_line();
         let closure = selected_line.and_then(|line| self.data.merge.line_closure(line));
-        let merge_state = selected_line.map(|_| merge_state_label(closure));
         if selection.is_none() {
             self.middle.right = None;
         } else {
             let panel = self.middle.object_panel();
             panel.name.text = selected_label;
-            panel.merge.visible = selected_line.is_some();
-            panel.merge.enabled = !read_only
-                && !editing
-                && closure.is_some_and(|closure| !closure.active && closure.foldable);
-            panel.unmerge.visible = selected_line.is_some();
-            panel.unmerge.enabled =
-                !read_only && !editing && closure.is_some_and(|closure| closure.active);
-            if let Some(text) = merge_state {
-                if let Some(state) = &mut panel.state {
-                    if state.text != text {
-                        state.text = text.to_owned();
+            match selection {
+                Some(crate::view::Selection::Element(_)) => {
+                    if !matches!(&panel.controls, ObjectPanelControls::Element(_)) {
+                        panel.controls = ObjectPanelControls::Element(ElementControls::default());
                     }
-                } else {
-                    panel.state = Some(label(text));
+                    if let ObjectPanelControls::Element(controls) = &mut panel.controls {
+                        controls.delete.enabled = !read_only && !editing;
+                    }
                 }
-            } else {
-                panel.state = None;
+                Some(crate::view::Selection::Line(_)) => {
+                    if !matches!(&panel.controls, ObjectPanelControls::Line(_)) {
+                        panel.controls = ObjectPanelControls::Line(LineControls::default());
+                    }
+                    if let ObjectPanelControls::Line(controls) = &mut panel.controls {
+                        let text = merge_state_label(closure);
+                        if controls.state.text != text {
+                            controls.state.text = text.to_owned();
+                        }
+                        controls.merge.enabled = !read_only
+                            && !editing
+                            && closure.is_some_and(|closure| !closure.active && closure.foldable);
+                        controls.unmerge.enabled =
+                            !read_only && !editing && closure.is_some_and(|closure| closure.active);
+                        controls.delete.enabled = !read_only && !editing;
+                    }
+                }
+                None => {}
             }
         }
         self.status.path.text = path;
@@ -1932,42 +1993,96 @@ impl BuildPanel {
 /// State and available controls of the selected object.
 ///
 /// The panel is only in the tree while an object is selected. Its name is
-/// always present; state and controls appear only when the selected object has
-/// them, so an element without such data shows just its name.
+/// always present; the controls are the variant for the selected object.
 #[derive(Widget)]
 #[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
 struct ObjectPanel {
     #[ui(widget)]
     name: Label,
     #[ui(widget)]
-    state: Option<Label>,
-    #[ui(widget, on_click = Self::on_merge_lines)]
-    merge: Button,
-    #[ui(widget, on_click = Self::on_unmerge_lines)]
-    unmerge: Button,
+    controls: ObjectPanelControls,
 }
 
-impl Default for ObjectPanel {
-    /// An object panel whose fields are filled by `GameScreen::sync`.
-    fn default() -> ObjectPanel {
-        ObjectPanel {
-            name: label(""),
-            state: None,
-            merge: {
-                let mut button = button("合并线路");
-                button.visible = false;
-                button
-            },
-            unmerge: {
-                let mut button = button("解合并");
-                button.visible = false;
-                button
-            },
+/// Controls that depend on the kind of selected object.
+#[derive(Widget, Default)]
+#[ui(event_ctx = GameEventContext<'_, '_>)]
+enum ObjectPanelControls {
+    /// No controls, also the placeholder used while dispatching input.
+    #[default]
+    None,
+    /// Controls for an element.
+    Element(ElementControls),
+    /// Controls for a line.
+    Line(LineControls),
+}
+
+/// Controls for a selected element.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
+struct ElementControls {
+    #[ui(widget, on_click = Self::on_delete)]
+    delete: Button,
+}
+
+impl Default for ElementControls {
+    /// The standard delete button.
+    fn default() -> ElementControls {
+        ElementControls {
+            delete: button("删除"),
         }
     }
 }
 
-impl ObjectPanel {
+impl ElementControls {
+    /// Opens the confirmation for deleting the selected element.
+    fn on_delete(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+            return;
+        }
+        let Some(crate::view::Selection::Element(element)) =
+            ctx.data.view.selection.first().copied()
+        else {
+            return;
+        };
+        let Some(target) = ctx.data.ids.identity_element(element) else {
+            return;
+        };
+        let name = element_label(ctx.shell.resources, &ctx.data.world, element);
+        ctx.shell.dialog = Some(DialogRequest::Delete {
+            doc: ctx.data.doc,
+            target: DeleteTarget::Element(target),
+            message: format!("确定删除元件「{name}」吗？与它相连的接线也会一并删除。"),
+        });
+    }
+}
+
+/// Controls for a selected line.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
+struct LineControls {
+    #[ui(widget)]
+    state: Label,
+    #[ui(widget, on_click = Self::on_merge_lines)]
+    merge: Button,
+    #[ui(widget, on_click = Self::on_unmerge_lines)]
+    unmerge: Button,
+    #[ui(widget, on_click = Self::on_delete)]
+    delete: Button,
+}
+
+impl Default for LineControls {
+    /// A line control group whose state and availability are filled by `sync`.
+    fn default() -> LineControls {
+        LineControls {
+            state: label(""),
+            merge: button("合并线路"),
+            unmerge: button("解合并"),
+            delete: button("删除"),
+        }
+    }
+}
+
+impl LineControls {
     /// Sends the anchor change that merges the selected line's closure.
     fn on_merge_lines(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
         if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
@@ -2033,6 +2148,35 @@ impl ObjectPanel {
                 request: vec![WorldUpdateRequest::SetLineMergeAnchors { changes }],
             }),
         ));
+    }
+
+    /// Opens the confirmation for deleting the selected line.
+    fn on_delete(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+            return;
+        }
+        let Some(line) = ctx.data.selected_line() else {
+            return;
+        };
+        let Some(target) = ctx.data.ids.identity_line(line) else {
+            return;
+        };
+        let name = line_label(ctx.shell.resources, &ctx.data.world, line);
+        ctx.shell.dialog = Some(DialogRequest::Delete {
+            doc: ctx.data.doc,
+            target: DeleteTarget::Line(target),
+            message: format!("确定删除线路「{name}」吗？"),
+        });
+    }
+}
+
+impl Default for ObjectPanel {
+    /// An object panel whose name and controls are filled by `GameScreen::sync`.
+    fn default() -> ObjectPanel {
+        ObjectPanel {
+            name: label(""),
+            controls: ObjectPanelControls::default(),
+        }
     }
 }
 
@@ -2107,6 +2251,8 @@ enum DialogState {
     SaveAs(Center<Dialog<SaveAsForm>>),
     /// Read-only message.
     Message(Center<Dialog<MessageDialog>>),
+    /// Delete confirmation.
+    Delete(Center<Dialog<DeleteDialog>>),
 }
 
 /// New-document form.
@@ -2283,11 +2429,65 @@ impl MessageDialog {
     }
 }
 
+/// Confirmation of one element or line deletion.
+#[derive(Widget)]
+#[ui(event_ctx = ShellCtx<'_>, layout = column)]
+struct DeleteDialog {
+    #[ui(widget)]
+    body: Label,
+    #[ui(widget, on_click = Self::on_confirm)]
+    confirm: Button,
+    #[ui(widget, on_click = Self::on_cancel)]
+    cancel: Button,
+    /// Document the captured target belongs to.
+    doc: DocId,
+    /// Captured target identity.
+    target: DeleteTarget,
+}
+
+impl DeleteDialog {
+    /// A confirmation for the given target.
+    fn new(doc: DocId, target: DeleteTarget, message: String) -> DeleteDialog {
+        DeleteDialog {
+            body: label(&message),
+            confirm: button("删除"),
+            cancel: button("取消"),
+            doc,
+            target,
+        }
+    }
+
+    /// Queues the deletion of the captured target and closes the dialog.
+    fn on_confirm(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
+        if ctx.read_only || ctx.is_in_flight(PendingKind::Edit) {
+            return;
+        }
+        let request = match self.target {
+            DeleteTarget::Element(element) => WorldUpdateRequest::RemoveElement { element },
+            DeleteTarget::Line(line) => WorldUpdateRequest::RemoveLine { line },
+        };
+        ctx.commands.push((
+            PendingKind::Edit,
+            Request::Command(WorkspaceCommand::DocumentRequest {
+                doc: self.doc,
+                request: vec![request],
+            }),
+        ));
+        ctx.dialog = Some(DialogRequest::Close);
+    }
+
+    /// Closes the dialog without deleting anything.
+    fn on_cancel(&mut self, ctx: &mut ShellCtx<'_>, _event: &ClickEvent) {
+        ctx.dialog = Some(DialogRequest::Close);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_state_label, GameEventContext, GamePage, GameScreen, GameScreenData, NewDocumentForm,
-        ObjectPanel, PendingKind, SavesList, Shell, ShellCtx, ShellState, WELCOME_TITLE,
+        merge_state_label, DeleteDialog, DeleteTarget, ElementControls, GameEventContext, GamePage,
+        GameScreen, GameScreenData, LineControls, NewDocumentForm, ObjectPanelControls,
+        PendingKind, SavesList, Shell, ShellCtx, ShellState, WELCOME_TITLE,
     };
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
@@ -2309,7 +2509,7 @@ mod tests {
         BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::Terrain;
-    use ccineud_common::world::{DocId, DocumentStatus, Line, SimState, World};
+    use ccineud_common::world::{DocId, DocumentStatus, ElementPortRef, Line, SimState, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_ui::tab::{Tab, TabHost};
     use ccineud_ui::{
@@ -2327,7 +2527,7 @@ mod tests {
     use crate::schematic::merge::LineClosure;
     use crate::session::{Request, Session};
     use crate::view::{
-        Draft, Selection, Tool, ViewAction, ViewDocument, ViewKind, ViewRenderer, ViewState,
+        Draft, Hit, Selection, Tool, ViewAction, ViewDocument, ViewKind, ViewRenderer, ViewState,
     };
     use crate::workspace::ApplyError;
 
@@ -2599,6 +2799,64 @@ mod tests {
             path: None,
             dirty: false,
         }
+    }
+
+    /// Opens a document with two buses and one line between them.
+    fn open_document_with_line(shell: &mut Shell) -> DocId {
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let (bus, line) = {
+            let pack = shell
+                .game(doc)
+                .expect("the page exists")
+                .data
+                .world
+                .behavior_pack();
+            (
+                pack.element_def
+                    .find("element.bus")
+                    .expect("the bus exists"),
+                pack.line_def
+                    .find("line.overhead")
+                    .expect("the line exists"),
+            )
+        };
+        for (x, id) in [(-5.0, 10u64), (5.0, 11)] {
+            shell
+                .on_server_message(ServerToClient::DocumentUpdate {
+                    doc,
+                    update: DocumentDelta::World(WorldUpdate::NewElement {
+                        proto: bus,
+                        transform: Transform::at(Vec3::ZERO),
+                        schematic: SchematicPlacement {
+                            pos: Vec2::new(x, 0.0),
+                            yaw: 0.0,
+                        },
+                        element: ObjId::new(id),
+                    }),
+                })
+                .expect("the element applies");
+        }
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::NewLine {
+                    proto: line,
+                    from_element: ObjId::new(10),
+                    from_port: 1,
+                    to_element: ObjId::new(11),
+                    to_port: 0,
+                    waypoints: Vec::new(),
+                    params: Vec::new(),
+                    name: Str::Static("line"),
+                    line: ObjId::new(20),
+                }),
+            })
+            .expect("the line applies");
+        doc
     }
 
     fn meta(title: &'static str, dirty: bool) -> DocumentDelta {
@@ -3237,6 +3495,10 @@ mod tests {
 
     #[test]
     fn the_object_panel_follows_the_selection() {
+        assert!(matches!(
+            ObjectPanelControls::default(),
+            ObjectPanelControls::None
+        ));
         let mut shell = Shell::new();
         shell.state.read_only = false;
         shell
@@ -3286,9 +3548,24 @@ mod tests {
             .expect("a selection shows the panel")
             .child;
         assert!(!panel.name.text.is_empty());
-        assert!(panel.state.is_none());
-        assert!(!panel.merge.visible);
-        assert!(!panel.unmerge.visible);
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("an element selection shows the element controls");
+        };
+        assert!(controls.delete.enabled);
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.sync(&resources, true, false, false);
+        }
+        let screen = shell.game(doc).expect("the page exists");
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("a selection shows the panel")
+            .child;
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("the element controls remain");
+        };
+        assert!(!controls.delete.enabled);
 
         shell
             .game_mut(doc)
@@ -3300,6 +3577,202 @@ mod tests {
         shell.sync_pages(&resources);
         let screen = shell.game(doc).expect("the page exists");
         assert!(screen.middle.right.is_none());
+    }
+
+    #[test]
+    fn deleting_an_element_or_line_waits_for_confirmation() {
+        let mut shell = Shell::new();
+        let doc = open_document_with_line(&mut shell);
+        let (element_handle, line_handle) = {
+            let data = &shell.game(doc).expect("the page exists").data;
+            (
+                data.ids
+                    .resolve_element(ObjId::new(10))
+                    .expect("the element has a local handle"),
+                data.ids
+                    .resolve_line(ObjId::new(20))
+                    .expect("the line has a local handle"),
+            )
+        };
+
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.selection = vec![Selection::Line(line_handle)];
+        }
+        let (screen, state) = game_and_state_mut(&mut shell, doc);
+        let mut controls = LineControls::default();
+        with_game_ctx(state, &mut screen.data, |ctx| {
+            LineControls::on_delete(&mut controls, ctx, &click_event());
+        });
+        assert!(
+            shell.state.commands.is_empty(),
+            "delete waits for confirmation"
+        );
+        let request = shell.state.dialog.take().expect("a confirmation is queued");
+        let super::DialogRequest::Delete {
+            doc: dialog_doc,
+            target,
+            message,
+        } = &request
+        else {
+            panic!("the delete confirmation is queued");
+        };
+        assert_eq!(*dialog_doc, doc);
+        assert_eq!(*target, DeleteTarget::Line(ObjId::new(20)));
+        assert!(message.contains("线路"));
+        shell.apply_dialog(request);
+        let super::DialogState::Delete(center) = &mut shell.app.modal else {
+            panic!("the delete confirmation is open");
+        };
+        with_shell_ctx(&mut shell.state, |ctx| {
+            DeleteDialog::on_confirm(&mut center.child.child, ctx, &click_event());
+        });
+        assert_eq!(shell.state.dialog, Some(super::DialogRequest::Close));
+        match &shell.state.commands[0] {
+            (
+                PendingKind::Edit,
+                Request::Command(WorkspaceCommand::DocumentRequest {
+                    doc: queued_doc,
+                    request,
+                }),
+            ) => {
+                assert_eq!(*queued_doc, doc);
+                assert!(matches!(
+                    request.as_slice(),
+                    [WorldUpdateRequest::RemoveLine { line }] if *line == ObjId::new(20)
+                ));
+            }
+            other => panic!("expected one remove-line request, got {other:?}"),
+        }
+
+        shell.state.commands.clear();
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.selection = vec![Selection::Element(element_handle)];
+        }
+        let (screen, state) = game_and_state_mut(&mut shell, doc);
+        let mut controls = ElementControls::default();
+        with_game_ctx(state, &mut screen.data, |ctx| {
+            ElementControls::on_delete(&mut controls, ctx, &click_event());
+        });
+        assert!(
+            shell.state.commands.is_empty(),
+            "delete waits for confirmation"
+        );
+        let request = shell.state.dialog.take().expect("a confirmation is queued");
+        let super::DialogRequest::Delete {
+            doc: dialog_doc,
+            target,
+            message,
+        } = &request
+        else {
+            panic!("the delete confirmation is queued");
+        };
+        assert_eq!(*dialog_doc, doc);
+        assert_eq!(*target, DeleteTarget::Element(ObjId::new(10)));
+        assert!(message.contains("接线"));
+        shell.apply_dialog(request);
+        let super::DialogState::Delete(center) = &mut shell.app.modal else {
+            panic!("the delete confirmation is open");
+        };
+        with_shell_ctx(&mut shell.state, |ctx| {
+            DeleteDialog::on_confirm(&mut center.child.child, ctx, &click_event());
+        });
+        assert_eq!(shell.state.dialog, Some(super::DialogRequest::Close));
+        match &shell.state.commands[0] {
+            (
+                PendingKind::Edit,
+                Request::Command(WorkspaceCommand::DocumentRequest {
+                    doc: queued_doc,
+                    request,
+                }),
+            ) => {
+                assert_eq!(*queued_doc, doc);
+                assert!(matches!(
+                    request.as_slice(),
+                    [WorldUpdateRequest::RemoveElement { element }]
+                        if *element == ObjId::new(10)
+                ));
+            }
+            other => panic!("expected one remove-element request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancelling_a_delete_confirmation_sends_nothing() {
+        let mut shell = Shell::new();
+        let mut dialog = DeleteDialog::new(
+            DocId::new(1),
+            DeleteTarget::Element(ObjId::new(10)),
+            "确定删除吗".to_owned(),
+        );
+        shell.state.read_only = true;
+        with_shell_ctx(&mut shell.state, |ctx| {
+            DeleteDialog::on_confirm(&mut dialog, ctx, &click_event());
+        });
+        assert!(shell.state.commands.is_empty());
+        assert!(shell.state.dialog.is_none());
+        shell.state.read_only = false;
+        with_shell_ctx(&mut shell.state, |ctx| {
+            DeleteDialog::on_cancel(&mut dialog, ctx, &click_event());
+        });
+        assert!(shell.state.commands.is_empty());
+        assert_eq!(shell.state.dialog, Some(super::DialogRequest::Close));
+    }
+
+    #[test]
+    fn removed_objects_are_dropped_from_selection_hover_and_draft() {
+        let mut shell = Shell::new();
+        let doc = open_document_with_line(&mut shell);
+        let (element, line) = {
+            let data = &shell.game(doc).expect("the page exists").data;
+            (
+                data.ids
+                    .resolve_element(ObjId::new(10))
+                    .expect("the element has a local handle"),
+                data.ids
+                    .resolve_line(ObjId::new(20))
+                    .expect("the line has a local handle"),
+            )
+        };
+        let port = ElementPortRef {
+            element,
+            port: ElementPort::new(0),
+        };
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.selection = vec![Selection::Element(element), Selection::Line(line)];
+            screen.data.view.hover = Some(Hit::ElementPort(port));
+            screen.data.view.draft = Some(Draft::Wire { from: port });
+        }
+
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::LineRemoved {
+                    line: ObjId::new(20),
+                }),
+            })
+            .expect("the line removal applies");
+        {
+            let screen = shell.game(doc).expect("the page exists");
+            assert_eq!(
+                screen.data.view.selection,
+                vec![Selection::Element(element)]
+            );
+            assert_eq!(screen.data.view.hover, Some(Hit::ElementPort(port)));
+            assert!(screen.data.view.draft.is_some());
+        }
+
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::ElementRemoved {
+                    element: ObjId::new(10),
+                }),
+            })
+            .expect("the element removal applies");
+        let screen = shell.game(doc).expect("the page exists");
+        assert!(screen.data.view.selection.is_empty());
+        assert!(screen.data.view.hover.is_none());
+        assert!(screen.data.view.draft.is_none());
     }
 
     #[test]
@@ -3843,26 +4316,16 @@ mod tests {
             .as_ref()
             .expect("the panel exists")
             .child;
-        assert!(panel.merge.visible, "a selected line shows merge");
-        assert!(panel.unmerge.visible, "a selected line shows unmerge");
+        let ObjectPanelControls::Line(controls) = &panel.controls else {
+            panic!("a selected line shows the line controls");
+        };
         assert!(
-            panel.merge.enabled,
+            controls.merge.enabled,
             "the inactive foldable closure can merge"
         );
-        assert!(!panel.unmerge.enabled, "there is no anchor to clear yet");
-        assert_eq!(
-            panel.state.as_ref().map(|state| state.text.as_str()),
-            Some("未合并")
-        );
-        let merge_button = screen
-            .middle
-            .right
-            .as_ref()
-            .expect("the panel exists")
-            .child
-            .merge
-            .rect
-            .center();
+        assert!(!controls.unmerge.enabled, "there is no anchor to clear yet");
+        assert_eq!(controls.state.text, "未合并");
+        let merge_button = controls.merge.rect.center();
         route_input(
             &mut shell,
             &InputEvent::PointerButton {
@@ -3906,17 +4369,26 @@ mod tests {
             .as_ref()
             .expect("the panel exists")
             .child;
-        assert!(!panel.merge.enabled, "an active closure cannot merge again");
-        assert!(panel.unmerge.enabled, "an active closure can be unmerged");
-        assert_eq!(
-            panel.state.as_ref().map(|state| state.text.as_str()),
-            Some("已合并")
+        let ObjectPanelControls::Line(controls) = &panel.controls else {
+            panic!("the line controls remain selected");
+        };
+        assert!(
+            !controls.merge.enabled,
+            "an active closure cannot merge again"
         );
+        assert!(
+            controls.unmerge.enabled,
+            "an active closure can be unmerged"
+        );
+        assert_eq!(controls.state.text, "已合并");
         {
             let GameScreen { data, middle, .. } = screen;
             let panel = &mut middle.right.as_mut().expect("the panel exists").child;
+            let ObjectPanelControls::Line(controls) = &mut panel.controls else {
+                panic!("the line controls remain selected");
+            };
             with_game_ctx(state, data, |ctx| {
-                ObjectPanel::on_unmerge_lines(panel, ctx, &click_event());
+                LineControls::on_unmerge_lines(controls, ctx, &click_event());
             });
         }
         assert!(shell_state_has_line_anchor_request(
@@ -3934,8 +4406,12 @@ mod tests {
             .as_ref()
             .expect("the panel exists")
             .child;
-        assert!(!panel.merge.enabled);
-        assert!(!panel.unmerge.enabled);
+        let ObjectPanelControls::Line(controls) = &panel.controls else {
+            panic!("the line controls remain selected");
+        };
+        assert!(!controls.merge.enabled);
+        assert!(!controls.unmerge.enabled);
+        assert!(!controls.delete.enabled);
         screen.sync(&resources, false, false, true);
         let panel = &screen
             .middle
@@ -3943,8 +4419,12 @@ mod tests {
             .as_ref()
             .expect("the panel exists")
             .child;
-        assert!(!panel.merge.enabled);
-        assert!(!panel.unmerge.enabled);
+        let ObjectPanelControls::Line(controls) = &panel.controls else {
+            panic!("the line controls remain selected");
+        };
+        assert!(!controls.merge.enabled);
+        assert!(!controls.unmerge.enabled);
+        assert!(!controls.delete.enabled);
     }
 
     fn shell_state_has_line_anchor_request(

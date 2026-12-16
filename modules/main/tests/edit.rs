@@ -806,14 +806,15 @@ fn a_line_is_created_complete_between_two_elements() {
     }
 }
 
-/// EDT-9: an element in use cannot be removed, and removal detaches terminals.
+/// EDT-9: removing an element also removes its lines and detaches terminals.
 ///
-/// `RemoveElement` is rejected while a line still attaches to one of its ports;
-/// after the line is removed the element can be deleted. The delete is echoed
-/// as `ElementRemoved` together with the `Disconnect`s (and the `DeleteNet`s for
-/// nets that became empty), so no replica keeps a terminal on a removed element.
+/// `RemoveElement` removes every line that uses the element as an endpoint or
+/// hosts a waypoint on it. The echo carries the `LineRemoved`s first, then the
+/// `Disconnect`s (and the `DeleteNet`s for nets that became empty) and finally
+/// `ElementRemoved`, so no replica keeps a line or terminal on a removed
+/// element.
 #[test]
-fn an_element_in_use_cannot_be_removed() {
+fn removing_an_element_also_removes_its_lines() {
     let mut h = Harness::new();
 
     let client = h.connect_ready();
@@ -845,36 +846,17 @@ fn an_element_in_use_cannot_be_removed() {
     );
     h.clock_tick();
     let inbox = h.take(client);
-    let rejected = inbox
-        .partially_applied(request)
-        .expect("an element hosting a line endpoint is rejected");
-    assert_eq!(rejected.failed_request, 0);
-    assert_eq!(rejected.code, 7, "`World(_)` is code 7");
-    assert!(
-        inbox.deltas(doc).next().is_none(),
-        "a rejected removal produces no document update at all"
-    );
-
-    let request = h.edit(client, doc, vec![WorldUpdateRequest::RemoveLine { line }]);
-    h.clock_tick();
-    let inbox = h.take(client);
-    assert!(inbox.applied(request).is_some(), "the line is removed");
-    let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
-    assert_eq!(updates.len(), 1, "the line removal is echoed once");
-    assert!(matches!(updates[0], WorldUpdate::LineRemoved { line: removed } if *removed == line));
-
-    let request = h.edit(
-        client,
-        doc,
-        vec![WorldUpdateRequest::RemoveElement { element: first }],
-    );
-    h.clock_tick();
-    let inbox = h.take(client);
     assert!(
         inbox.applied(request).is_some(),
-        "the element can be removed once the line is gone"
+        "the element is removed together with its line"
     );
     let updates: Vec<&WorldUpdate> = inbox.world_updates(doc).collect();
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, WorldUpdate::LineRemoved { line: removed } if *removed == line)),
+        "the line is removed"
+    );
     assert!(
         updates.iter().any(
             |update| matches!(update, WorldUpdate::ElementRemoved { element } if *element == first)
@@ -897,6 +879,17 @@ fn an_element_in_use_cannot_be_removed() {
                 .position(|update| matches!(update, WorldUpdate::Disconnect { .. }))
                 .expect("the disconnect is echoed"),
         "the element is removed after its terminals are detached"
+    );
+    assert!(
+        updates
+            .iter()
+            .position(|update| matches!(update, WorldUpdate::ElementRemoved { .. }))
+            .expect("the removal is echoed")
+            > updates
+                .iter()
+                .position(|update| matches!(update, WorldUpdate::LineRemoved { .. }))
+                .expect("the line removal is echoed"),
+        "the line is removed before its endpoint"
     );
 }
 

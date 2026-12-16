@@ -757,6 +757,49 @@ impl ViewState {
         self.pointer_over
     }
 
+    /// Drops selections and gestures that still name a removed element.
+    pub(crate) fn discard_element(&mut self, element: Id<Element>) {
+        self.selection.retain(
+            |selection| !matches!(selection, Selection::Element(selected) if *selected == element),
+        );
+        if matches!(
+            self.hover,
+            Some(Hit::Element(hovered)) if hovered == element
+        ) || matches!(
+            self.hover,
+            Some(Hit::ElementPort(port)) if port.element == element
+        ) {
+            self.hover = None;
+        }
+        if self
+            .press
+            .is_some_and(|press| press.element == Some(element))
+        {
+            self.press = None;
+        }
+        if matches!(&self.draft, Some(Draft::Wire { from }) if from.element == element)
+            || matches!(
+                &self.draft,
+                Some(Draft::MoveElement {
+                    element: moved,
+                    ..
+                }) if *moved == element
+            )
+        {
+            self.draft = None;
+        }
+    }
+
+    /// Drops selections and gestures that still name a removed line.
+    pub(crate) fn discard_line(&mut self, line: Id<Line>) {
+        self.selection.retain(
+            |selection| !matches!(selection, Selection::Line(selected) if *selected == line),
+        );
+        if matches!(self.hover, Some(Hit::Line(hovered)) if hovered == line) {
+            self.hover = None;
+        }
+    }
+
     /// Element, world transform and schematic placement of the placement
     /// preview, if the tool is active, a pointer is available and the result
     /// does not overlap an existing element.
@@ -1531,8 +1574,8 @@ impl Drop for TransparentPass<'_> {
 mod tests {
     use super::{
         content_bounds, depth_range, ground_under, placement_at, project, push_stroke,
-        screen_to_ndc, unproject_ground, valid_pane, Draft, Tool, ViewCamera, ViewDocument,
-        ViewKind, ViewState,
+        screen_to_ndc, unproject_ground, valid_pane, Draft, Hit, Press, Selection, Tool,
+        ViewCamera, ViewDocument, ViewKind, ViewState,
     };
     use crate::gfx::{Mat4, Vertex};
     use crate::input::{InputEvent, InputState, Modifiers, PointerButton};
@@ -1541,11 +1584,12 @@ mod tests {
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::element::ElementPort;
     use ccineud_common::registry::symbol::{OneLineModelDef, SymbolVariant};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{BehaviorPack, ContentHash, ResourcePack, SCHEMA_VERSION};
-    use ccineud_common::world::{Element, World};
+    use ccineud_common::world::{Element, ElementPortRef, Line, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
@@ -1575,6 +1619,41 @@ mod tests {
             let eps = 1e-6;
             (ab >= -eps && bc >= -eps && ca >= -eps) || (ab <= eps && bc <= eps && ca <= eps)
         })
+    }
+
+    #[test]
+    fn discarding_removed_objects_clears_only_their_view_references() {
+        let element = Id::<Element>::new(1);
+        let other = Id::<Element>::new(2);
+        let line = Id::<Line>::new(3);
+        let mut view = ViewState::new();
+        view.selection = vec![Selection::Element(element), Selection::Line(line)];
+        view.hover = Some(Hit::ElementPort(ElementPortRef {
+            element,
+            port: ElementPort::new(0),
+        }));
+        view.draft = Some(Draft::Wire {
+            from: ElementPortRef {
+                element,
+                port: ElementPort::new(0),
+            },
+        });
+        view.press = Some(Press {
+            pos: Vec2::ZERO,
+            element: Some(element),
+        });
+
+        view.discard_element(element);
+        assert_eq!(view.selection, vec![Selection::Line(line)]);
+        assert!(view.hover.is_none());
+        assert!(view.draft.is_none());
+        assert!(view.press.is_none());
+
+        view.selection = vec![Selection::Element(other), Selection::Line(line)];
+        view.hover = Some(Hit::Line(line));
+        view.discard_line(line);
+        assert_eq!(view.selection, vec![Selection::Element(other)]);
+        assert!(view.hover.is_none());
     }
 
     fn empty_world() -> World {

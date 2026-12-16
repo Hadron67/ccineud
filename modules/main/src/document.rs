@@ -633,28 +633,21 @@ impl ServerDocumentPart {
                     .elements
                     .get(handle.index())
                     .ok_or(WorkspaceError::World(WorldError::Vacant))?;
-                let mut has_endpoint = false;
-                let mut has_waypoint = false;
-                for (_, line) in world.data.lines.iter() {
-                    if line.from_port.element == handle || line.to_port.element == handle {
-                        has_endpoint = true;
-                        break;
-                    }
-                    if line
-                        .waypoints
-                        .iter()
-                        .any(|waypoint| waypoint.element == handle)
-                    {
-                        has_waypoint = true;
-                    }
-                }
-                if has_endpoint {
-                    return Err(WorkspaceError::World(WorldError::ElementInUse));
-                }
-                if has_waypoint {
-                    return Err(WorkspaceError::World(WorldError::WaypointOccupied));
-                }
                 let mut updates = Vec::new();
+                for (index, line) in world.data.lines.iter() {
+                    let touches = line.from_port.element == handle
+                        || line.to_port.element == handle
+                        || line
+                            .waypoints
+                            .iter()
+                            .any(|waypoint| waypoint.element == handle);
+                    if touches {
+                        let line = ids
+                            .identity_line(Id::<Line>::new(index))
+                            .ok_or(WorkspaceError::UnknownIdentity)?;
+                        updates.push(WorldUpdate::LineRemoved { line });
+                    }
+                }
                 let mut emptied: Vec<Id<Net>> = Vec::new();
                 for (port, net) in instance.nets.iter().enumerate() {
                     let Some(net) = net else {
@@ -3231,13 +3224,14 @@ mod tests {
     use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
     use ccineud_common::proto::s2c::{CommandResult, DocumentDelta, SaveOutcome, ServerToClient};
     use ccineud_common::proto::{DocumentIds, ObjId, ObjRef, RequestId, PROTOCOL_VERSION};
-    use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::element::{ElementDef, ElementPort};
     use ccineud_common::world::terrain::TerrainError;
     use ccineud_common::world::{
-        DocId, Document, DocumentStatus, SharedDocumentPart, World, WorldError,
+        DocId, Document, DocumentStatus, ElementPortRef, SharedDocumentPart, WaypointPortRef,
+        World, WorldError,
     };
     use ccineud_core::config::Config;
-    use ccineud_resources::registry::RegistryId;
+    use ccineud_resources::registry::{RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode};
     use ccineud_util::math::Vec2;
@@ -3252,7 +3246,7 @@ mod tests {
     use crate::world::{StepControl, WorldCircuit};
     use ccineud_common::fs::{FileRequestId, FsApi, FsError, FsEvent};
 
-    use super::{storage, ServerDocumentPart, ServerWorkspace, WorkspaceError};
+    use super::{storage, FreshIds, ServerDocumentPart, ServerWorkspace, WorkspaceError};
 
     type TestDocument = Document<ServerDocumentPart>;
 
@@ -3314,6 +3308,89 @@ mod tests {
         assert_eq!(
             WorkspaceError::Core("boom".into()).to_string(),
             "runtime failure: boom"
+        );
+    }
+
+    #[test]
+    fn planning_element_removal_also_removes_lines_hosted_by_its_waypoints() {
+        let mut pack = crate::test_support::builtin_behavior_pack();
+        let mut elements = RegistryBuilder::new();
+        for (id, definition) in pack.element_def.iter() {
+            let key = pack
+                .element_def
+                .key_of(id)
+                .expect("every definition has a key")
+                .to_owned();
+            let mut definition = definition.clone();
+            if key == "element.bus" {
+                definition.waypoint_count = 1;
+            }
+            elements.add(&key, definition);
+        }
+        pack.element_def = elements.finish().expect("the keys stay unique");
+        let mut world = World::new(pack);
+        let bus = world
+            .behavior_pack()
+            .element_def
+            .find("element.bus")
+            .expect("the bus exists");
+        let line_proto = world
+            .behavior_pack()
+            .line_def
+            .find("line.overhead")
+            .expect("the line exists");
+        let first = world
+            .add_element(bus, Transform::IDENTITY, SchematicPlacement::IDENTITY)
+            .expect("the first bus is added");
+        let second = world
+            .add_element(bus, Transform::IDENTITY, SchematicPlacement::IDENTITY)
+            .expect("the second bus is added");
+        let host = world
+            .add_element(bus, Transform::IDENTITY, SchematicPlacement::IDENTITY)
+            .expect("the waypoint host is added");
+        let line = world
+            .add_line(
+                line_proto,
+                ElementPortRef {
+                    element: first,
+                    port: ElementPort::new(0),
+                },
+                ElementPortRef {
+                    element: second,
+                    port: ElementPort::new(0),
+                },
+                vec![WaypointPortRef {
+                    element: host,
+                    waypoint: 0,
+                }],
+                Vec::new(),
+            )
+            .expect("the line is added");
+        let mut ids = DocumentIds::new();
+        ids.elements.bind(first, ObjId::new(0));
+        ids.elements.bind(second, ObjId::new(1));
+        ids.elements.bind(host, ObjId::new(2));
+        ids.lines.bind(line, ObjId::new(0));
+
+        let planned = ServerDocumentPart::plan_request(
+            &world,
+            &mut ids,
+            &mut FreshIds::default(),
+            &WorldUpdateRequest::RemoveElement {
+                element: ObjId::new(2),
+            },
+        )
+        .expect("the removal is planned");
+        assert_eq!(
+            planned.updates,
+            vec![
+                WorldUpdate::LineRemoved {
+                    line: ObjId::new(0)
+                },
+                WorldUpdate::ElementRemoved {
+                    element: ObjId::new(2)
+                },
+            ]
         );
     }
 
