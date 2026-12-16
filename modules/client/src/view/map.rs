@@ -29,8 +29,8 @@ use crate::resources::Resources;
 use crate::view::line_curve::overhead_curve;
 use crate::view::{
     draw_triangles, project, push_rect, push_rect_outline, push_segment, transform_world_point,
-    valid_pane, view_projection, Draft, Hit, Selection, Translucent, TransparentPass, ViewDocument,
-    ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
+    valid_pane, view_projection, Draft, Hit, Selection, Tool, Translucent, TransparentPass,
+    ViewDocument, ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
 };
 
 /// Half edge length of the placeholder box of an element without a model, in
@@ -143,7 +143,8 @@ pub(crate) fn basis() -> Mat4 {
 /// world-space passes, and the translucent faces keep it enabled without
 /// writing depth. The preview turns depth testing off locally, so it is never
 /// hidden by the scene, and labels stay readable above it. Port markers are
-/// drawn only at close zoom, on the projected terminal anchors.
+/// drawn only by the wire placement tool at close zoom, on the projected
+/// terminal anchors.
 pub(crate) fn render(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -618,7 +619,8 @@ fn port_fallback(transform: Transform) -> Vec3<f32> {
 ///
 /// The marker is filled when a line endpoint or a net references the port and
 /// hollow otherwise. It marks the actual terminal position rather than a ground
-/// projection, and the caller limits it to close zoom.
+/// projection, and the caller limits it to the wire placement tool at close
+/// zoom.
 fn draw_port_markers(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -871,7 +873,8 @@ fn collect_element_box_faces(
 /// Draws the port markers and the line selection and hover outlines.
 ///
 /// Both are screen-space annotations on top of the model view. Port markers
-/// are drawn first, only at or above [`PORT_MARKER_ZOOM`], so the hover square
+/// and the port hover square belong to the wire placement tool; markers are
+/// drawn first, only at or above [`PORT_MARKER_ZOOM`], so the hover square
 /// stays visible on top of them. Element frames are not here: they are scene
 /// geometry drawn with the models.
 fn draw_overlay(
@@ -884,7 +887,8 @@ fn draw_overlay(
     resources: &Resources,
 ) {
     host.set_transform(&screen_transform(viewport));
-    if view.camera(ViewKind::Map).zoom >= PORT_MARKER_ZOOM {
+    let wiring = matches!(view.tool, Tool::PlaceWire { .. });
+    if wiring && view.camera(ViewKind::Map).zoom >= PORT_MARKER_ZOOM {
         draw_port_markers(
             host,
             viewport,
@@ -908,7 +912,7 @@ fn draw_overlay(
         }
     }
     match view.hover {
-        Some(Hit::ElementPort(port)) => {
+        Some(Hit::ElementPort(port)) if wiring => {
             draw_port_overlay(host, viewport, projection, document.world, resources, port);
         }
         Some(Hit::Line(line)) if !view.selection.contains(&Selection::Line(line)) => {
@@ -1125,6 +1129,7 @@ mod tests {
     use ccineud_common::math::{BoundingBox, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+    use ccineud_common::registry::line::LineDef;
     use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
@@ -1723,6 +1728,26 @@ mod tests {
         );
 
         view.camera_mut(ViewKind::Map).zoom = PORT_MARKER_ZOOM;
+        let mut selecting = RecordingApi::default();
+        render(
+            &mut selecting,
+            viewport,
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+        assert!(
+            selecting
+                .vertices
+                .iter()
+                .flatten()
+                .all(|vertex| vertex.color != PORT_OPEN_COLOR),
+            "the select tool shows no terminal marker at the marker zoom"
+        );
+
+        view.tool = Tool::PlaceWire {
+            wire: RegistryId::<LineDef>::new(0),
+        };
         let mut near = RecordingApi::default();
         render(
             &mut near,
@@ -1736,7 +1761,7 @@ mod tests {
                 .iter()
                 .flatten()
                 .any(|vertex| vertex.color == PORT_OPEN_COLOR),
-            "the terminal marker appears at the marker zoom"
+            "the wire placement tool shows the terminal marker at the marker zoom"
         );
     }
 
