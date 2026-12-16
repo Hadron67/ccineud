@@ -142,9 +142,10 @@ pub(crate) fn basis() -> Mat4 {
 /// and line outlines and finally the labels. Depth testing is enabled for the
 /// world-space passes, and the translucent faces keep it enabled without
 /// writing depth. The preview turns depth testing off locally, so it is never
-/// hidden by the scene, and labels stay readable above it. Port markers are
-/// drawn only by the wire placement tool at close zoom, on the projected
-/// terminal anchors.
+/// hidden by the scene, and labels stay readable above it. The screen-space
+/// annotations and labels are drawn without depth testing so they stay above
+/// the models. Port markers are drawn only by the wire placement tool at close
+/// zoom, on the projected terminal anchors.
 pub(crate) fn render(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -872,11 +873,11 @@ fn collect_element_box_faces(
 
 /// Draws the port markers and the line selection and hover outlines.
 ///
-/// Both are screen-space annotations on top of the model view. Port markers
-/// and the port hover square belong to the wire placement tool; markers are
-/// drawn first, only at or above [`PORT_MARKER_ZOOM`], so the hover square
-/// stays visible on top of them. Element frames are not here: they are scene
-/// geometry drawn with the models.
+/// Both are screen-space annotations on top of the model view, so depth testing
+/// is disabled before they are drawn. Port markers and the port hover square
+/// belong to the wire placement tool; markers are drawn first, only at or above
+/// [`PORT_MARKER_ZOOM`], so the hover square stays visible on top of them.
+/// Element frames are not here: they are scene geometry drawn with the models.
 fn draw_overlay(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -887,6 +888,7 @@ fn draw_overlay(
     resources: &Resources,
 ) {
     host.set_transform(&screen_transform(viewport));
+    host.set_depth_test(false);
     let wiring = matches!(view.tool, Tool::PlaceWire { .. });
     if wiring && view.camera(ViewKind::Map).zoom >= PORT_MARKER_ZOOM {
         draw_port_markers(
@@ -1374,8 +1376,8 @@ mod tests {
         assert!(api.texts.is_empty(), "no labels are submitted");
         assert_eq!(
             api.depth,
-            vec![true, false],
-            "geometry uses depth, labels do not"
+            vec![true, false, false],
+            "geometry uses depth, annotations and labels do not"
         );
     }
 
@@ -1486,8 +1488,8 @@ mod tests {
             .all(|vertex| vertex.color.a == 102));
         assert_eq!(
             api.depth,
-            vec![true, false, true, false],
-            "only the preview pass turns depth testing off and it is restored"
+            vec![true, false, true, false, false],
+            "only the preview pass turns depth testing off and it is restored; annotations and labels do not use depth"
         );
     }
 
@@ -1763,6 +1765,14 @@ mod tests {
                 .any(|vertex| vertex.color == PORT_OPEN_COLOR),
             "the wire placement tool shows the terminal marker at the marker zoom"
         );
+        for (batch, (depth_test, _)) in near.vertices.iter().zip(&near.draw_states) {
+            if batch.iter().any(|vertex| vertex.color == PORT_OPEN_COLOR) {
+                assert!(
+                    !depth_test,
+                    "the terminal marker is not occluded by the model depth"
+                );
+            }
+        }
     }
 
     #[test]
