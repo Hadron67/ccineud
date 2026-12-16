@@ -63,6 +63,9 @@ const LINE_LABEL_SIZE: f32 = 0.5;
 /// Distance between a symbol bounds and its label, in schematic metres.
 const LABEL_GAP: f32 = 0.4;
 
+/// Gap between a symbol bounds and its selection outline, in schematic metres.
+const SELECTION_PADDING: f32 = 0.15;
+
 /// Ink of line routes, terminal nodes and labels.
 const INK: Rgba = Rgba::rgb(32, 32, 32);
 
@@ -758,8 +761,9 @@ fn draw_overlay(
     draw_triangles(host, &vertices);
 }
 
-/// Appends the selection outline of one element: its symbol bounds, or the
-/// placeholder rectangle when the symbol is missing.
+/// Appends the selection outline of one element: its symbol bounds padded by
+/// [`SELECTION_PADDING`], or the likewise padded placeholder rectangle when
+/// the symbol is missing.
 fn elements_overlay(
     vertices: &mut Vec<Vertex>,
     world: &World,
@@ -771,17 +775,21 @@ fn elements_overlay(
     let Some(placement) = placement_of(world, id, candidate) else {
         return;
     };
+    let pad = |rect: Rect| {
+        let padding = Vec2::new(SELECTION_PADDING, SELECTION_PADDING);
+        Rect::from_corners(rect.min - padding, rect.max + padding)
+    };
     match element_symbol(world, resources, merge_view, id) {
         Some(variant) => push_placement_rect(
             vertices,
             placement,
-            variant.bounds,
+            pad(variant.bounds),
             OVERLAY_WIDTH,
             SELECTION_INK,
         ),
         None => push_rect_outline(
             vertices,
-            placeholder_rect(placement.pos),
+            pad(placeholder_rect(placement.pos)),
             OVERLAY_WIDTH,
             SELECTION_INK,
         ),
@@ -900,15 +908,7 @@ fn push_placement_rect(
         Vec2::new(rect.min.x, rect.max.y),
     ]
     .map(|point| transform_schematic(placement, point));
-    for index in 0..4 {
-        push_segment(
-            vertices,
-            corners[index],
-            corners[(index + 1) % 4],
-            width,
-            color,
-        );
-    }
+    push_stroke(vertices, &corners, width, true, color);
 }
 
 /// Whether a line endpoint references `port` or the port is attached to a net.
