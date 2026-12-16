@@ -46,16 +46,8 @@ const CYLINDER_SIDES: usize = 16;
 const SIDE_SHADE: f32 = 0.75;
 /// Width of the line outline and the port hover outline, in logical pixels.
 const OVERLAY_WIDTH: f32 = 2.0;
-/// Width of the edges of an element's bounding box, in logical pixels.
-const BOX_EDGE_WIDTH: f32 = 3.0;
-/// Largest world thickness of a frame bar, in metres.
-///
-/// The map projection always leaves at least two metres of depth on both
-/// sides of its content, so this keeps the frame inside the depth range at
-/// every zoom. Below the zoom where the bar reaches this size, the frame gets
-/// thinner than [`BOX_EDGE_WIDTH`] on screen instead of extending far past the
-/// model and being clipped.
-const MAX_BOX_BAR_THICKNESS: f32 = 1.0;
+/// World thickness of a frame bar, in metres.
+const BOX_BAR_THICKNESS: f32 = 0.05;
 /// Opacity of the translucent faces of an element's bounding box.
 const BOX_FILL_OPACITY: f32 = 0.15;
 /// Margin around an element's model bounds for its bounding box, in metres, so
@@ -838,19 +830,6 @@ fn bounds_corners(bounds: BoundingBox) -> [Vec3<f32>; 8] {
     corners
 }
 
-/// World-space thickness of the selection frame bars at the current zoom.
-///
-/// The frame is ordinary scene geometry, so its width is a physical size. It
-/// is derived from the logical stroke width so the frame stays about the same
-/// width on screen as the camera zooms.
-fn box_frame_thickness(zoom: f32) -> f32 {
-    if zoom.is_finite() && zoom > 0.0 {
-        (BOX_EDGE_WIDTH / zoom).min(MAX_BOX_BAR_THICKNESS)
-    } else {
-        BOX_MARGIN * 2.0
-    }
-}
-
 /// Draws the opaque edge bars of every selected and hovered element frame.
 fn draw_element_frames(
     host: &mut dyn RenderApi,
@@ -858,7 +837,7 @@ fn draw_element_frames(
     world: &World,
     resources: &Resources,
 ) {
-    let thickness = box_frame_thickness(view.camera(ViewKind::Map).zoom);
+    let thickness = BOX_BAR_THICKNESS;
     for entry in &view.selection {
         if let Selection::Element(element) = *entry {
             draw_element_box_bars(host, world, resources, element, thickness, SELECTION_COLOR);
@@ -912,7 +891,7 @@ fn draw_element_box_faces(
     world: &World,
     resources: &Resources,
 ) {
-    let thickness = box_frame_thickness(view.camera(ViewKind::Map).zoom);
+    let thickness = BOX_BAR_THICKNESS;
     let mut faces: Vec<(f32, [Vertex; 6])> = Vec::new();
     for entry in &view.selection {
         if let Selection::Element(element) = *entry {
@@ -1058,7 +1037,9 @@ fn element_box_bounds(
     thickness: f32,
 ) -> BoundingBox {
     let bounds = element_bounds(world, resources, element);
-    let margin = BOX_MARGIN.max(thickness * 0.5);
+    // The bars are centred on the bounds and reach half a bar thickness
+    // inward, so keep that thickness plus a separate gap from the model.
+    let margin = BOX_MARGIN + thickness * 0.5;
     let margin = Vec3::new(margin, margin, margin);
     BoundingBox {
         lower: bounds.lower - margin,
