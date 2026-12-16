@@ -116,8 +116,8 @@
 
 **状态**：`open`
 
-- 内容：把 `LineDef.name/desc`、`TagDef.desc`、`TileDef.display_name`、`MapPreset.name`、`ParamDef.display_name`、`OutputDef.name` 迁移到资源包或改为客户端按稳定键自动解析。
-- 原因：本轮只解耦了 `ElementDef`；这些字段仍让 `BehaviorPack` 显式引用资源包，服务端不解析它们，客户端绑定资源包时负责报告缺失。
+- 内容：`LineDef.name/desc`、`TagDef.desc`、`TileDef.display_name`、`MapPreset.name`、`ParamDef.display_name`、`OutputDef.name` 以 `@key:` 稳定本地化键引用资源包。
+- 现状：这些字段属于跨容器引用，继续保留 `RegistryKey`；服务端不解析，客户端绑定资源包时负责报告缺失。同容器引用已迁移为 `RegistryId`，缺失在加载时报错。
 - 当前替代：保留 `RegistryKey<L10nKey>` 字段。
 - 前置条件：确定各类条目的同名元数据约定与参数/输出列的稳定键。
 - 影响：`modules/common/src/registry/{line,tag,tile,output,param}.rs`、`modules/common/src/proto/mod.rs`、客户端资源绑定。

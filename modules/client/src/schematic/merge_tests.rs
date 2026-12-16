@@ -13,7 +13,7 @@ use ccineud_common::registry::{
     BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
 };
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
-use ccineud_pack::registry::{Registry, RegistryBuilder};
+use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
@@ -113,7 +113,8 @@ fn separate_ports(count: usize) -> Vec<SymbolPort> {
 fn fallback_variant(ports: Vec<SymbolPort>) -> SymbolVariant {
     SymbolVariant {
         predicate: None,
-        shapes: Vec::new(),
+        drawing: RegistryId::new(0),
+        labels: Vec::new(),
         ports,
         bounds: test_bounds(),
     }
@@ -125,7 +126,7 @@ fn test_model(
     variants: Vec<SymbolVariant>,
 ) -> OneLineModelDef {
     OneLineModelDef {
-        name: RegistryKey::from_lit("l10n.symbol.test"),
+        name: RegistryId::new(0),
         variants,
         port_group,
         port_group_def: merge_groups
@@ -167,6 +168,8 @@ fn test_resource_pack(entries: Vec<(&str, OneLineModelDef)>) -> ResourcePack {
         element_meta: Registry::default(),
         one_line_model: models.finish().expect("the test keys are unique"),
         model: Registry::default(),
+        symbol_shape: Registry::default(),
+        model_geometry: Registry::default(),
     }
 }
 
@@ -999,7 +1002,8 @@ fn symbol_predicate_selects_variant_from_merge_state() {
         vec![
             SymbolVariant {
                 predicate: Some(port_group_merged_predicate(0)),
-                shapes: Vec::new(),
+                drawing: RegistryId::new(0),
+                labels: Vec::new(),
                 ports: aligned_ports(&groups),
                 bounds: test_bounds(),
             },
@@ -1062,7 +1066,8 @@ fn selected_unaligned_variant_reports_symbol_error() {
         vec![
             SymbolVariant {
                 predicate: Some(port_group_merged_predicate(0)),
-                shapes: Vec::new(),
+                drawing: RegistryId::new(0),
+                labels: Vec::new(),
                 ports: separate_ports(2),
                 bounds: test_bounds(),
             },

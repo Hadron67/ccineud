@@ -39,7 +39,7 @@ use crate::registry::element::ElementDef;
 use crate::registry::line::LineDef;
 use crate::world::terrain::{TerrainRegion, TileEdit, TilePos};
 use crate::world::{Element, Line, Net};
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::registry::RegistryId;
 
 /// Wire reference to one waypoint slot of one element.
 ///

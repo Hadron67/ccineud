@@ -2,17 +2,17 @@
 
 行为包与资源包的源数据全部放在 ZIP 中，游戏直接读取 ZIP 成员，不再由 Rust 代码构造内容。包内文件是 YAML；Registry 可以拆成多个文件，通过文件引用拼装；表达式以源文本书写，加载时编译成 `Function`。
 
-`ccineud-pack` 只提供通用的包加载能力，不认识元件、行为包、表达式和内容校验。`Registry<T>` 属于这个 crate；具体类型怎样从 YAML 读出来由 `Load` trait 决定，行为包、资源包、它们的条目以及表达式字段都各自实现这个 trait。`ccineud-pack-macros` 把普通结构体和枚举的字段搬运生成 `Load` 实现。运行时数据模型基本不变，但 `Registry` 的来源和加载路径变了。
+`ccineud-resources` 只提供通用的包加载能力，不认识元件、行为包、表达式和内容校验。`Registry<T>` 属于这个 crate；具体类型怎样从 YAML 读出来由 `Load` trait 决定，行为包、资源包、它们的条目以及表达式字段都各自实现这个 trait。`ccineud-resources-macros` 把普通结构体和枚举的字段搬运生成 `Load` 实现。运行时数据模型基本不变，但 `Registry` 的来源和加载路径变了。
 
 ## 分层与依赖
 
-工作区新增 `modules/pack`（包名 `ccineud-pack`）和 `modules/pack-macros`（包名 `ccineud-pack-macros`）两个 crate。`ccineud-pack` 负责 ZIP、YAML、文件引用、`Loader`、`Registry<T>`、注册表编号与构造器，以及通用的 `Load` trait 和值类型的实现。它不知道 `BehaviorPack`、`ResourcePack`、`ElementDef`、表达式、标签、内容哈希或任何校验规则。它也不做文件 I/O：入口接收压缩包字节和游戏提供的加载上下文，不读磁盘、不联网、不启动异步任务。
+工作区新增 `modules/resources`（包名 `ccineud-resources`）和 `modules/resources-macros`（包名 `ccineud-resources-macros`）两个 crate。`ccineud-resources` 负责 ZIP、YAML、文件引用、`Loader`、`Registry<T>`、注册表编号与构造器，以及通用的 `Load` trait 和值类型的实现。它不知道 `BehaviorPack`、`ResourcePack`、`ElementDef`、表达式、标签、内容哈希或任何校验规则。它也不做文件 I/O：入口接收压缩包字节和游戏提供的加载上下文，不读磁盘、不联网、不启动异步任务。
 
-`Registry<T>` 连同 `RegistryId<T>`、`RegistryBuilder<T>`、`RegistryBuildError` 和它们的二进制编解码一起移入 `ccineud-pack`。`RegistryKey<T>` 是内容层用来引用资源条目的稳定键，仍留在 `ccineud-common`；`TileRegistry` 带有地块状态编号这类内容规则，也留在 `ccineud-common`。`ContentHash`、内容哈希的计算和 `BehaviorPack::validate` 同样留在内容层。
+`Registry<T>` 连同 `RegistryId<T>`、`RegistryBuilder<T>`、`RegistryBuildError` 和它们的二进制编解码一起移入 `ccineud-resources`。`RegistryKey<T>` 是内容层用来引用资源条目的稳定键，仍留在 `ccineud-common`；`TileRegistry` 带有地块状态编号这类内容规则，也留在 `ccineud-common`。`ContentHash`、内容哈希的计算和 `BehaviorPack::validate` 同样留在内容层。
 
-`ccineud-pack` 可以依赖 `ccineud-util`。这个底层 crate 提供与游戏内容无关的通用值和二进制读写 trait；`Registry` 的现有 `Encode`/`Decode` 随类型一起移动，因此协议和存档的编码不变。由于 `Load` 定义在 `ccineud-pack`，util 中的 `Str`、`Vec2`、`Rgba` 等值类型要读写 YAML 时，由 `ccineud-pack` 为它们提供 `Load` 实现；util 不能反过来依赖 pack。
+`ccineud-resources` 可以依赖 `ccineud-util`。这个底层 crate 提供与游戏内容无关的通用值和二进制读写 trait；`Registry` 的现有 `Encode`/`Decode` 随类型一起移动，因此协议和存档的编码不变。由于 `Load` 定义在 `ccineud-resources`，util 中的 `Str`、`Vec2`、`Rgba` 等值类型要读写 YAML 时，由 `ccineud-resources` 为它们提供 `Load` 实现；util 不能反过来依赖 pack。
 
-`ccineud-pack-macros` 是只在编译期使用的过程宏 crate，定义 `#[derive(Load)]`。它只认识 Rust 的类型结构，生成引用 `ccineud-pack` 的代码，不认识任何游戏类型。包含待加载类型的 crate（主要是 `ccineud-common`）直接依赖这个宏 crate；运行时 crate `ccineud-pack` 不依赖它。
+`ccineud-resources-macros` 是只在编译期使用的过程宏 crate，定义 `#[derive(Load)]`。它只认识 Rust 的类型结构，生成引用 `ccineud-resources` 的代码，不认识任何游戏类型。包含待加载类型的 crate（主要是 `ccineud-common`）直接依赖这个宏 crate；运行时 crate `ccineud-resources` 不依赖它。
 
 `ccineud-common` 持有行为包和资源包的数据类型，并为它们、它们的条目、表达式和语义引用实现 `Load`。具体的加载上下文类型和这些实现一起放在定义数据类型的 crate 中；主侧与客户端提供入口类型和宿主字节，并构造、填充上下文。入口类型负责读取包清单字段，再把容器的字段交给 `BehaviorPack::load` 或 `ResourcePack::load`。依赖方向始终是 `common/main/client -> pack -> util`，`pack` 不依赖任何上层 crate。
 
@@ -27,7 +27,7 @@ YAML 文件必须是 UTF-8、单个文档，按 YAML 1.2 的核心模式解析�
 ```yml
 format: 1
 name: builtin
-default_preset: preset.flat
+default_preset: "@key:preset.flat"
 
 tag: '@file:tags.yml'
 tiles: '@file:tiles.yml'
@@ -41,22 +41,24 @@ line_def: '@file:lines.yml'
 
 * `format` 是 YAML 清单结构的版本，入口类型只接受自己实现的版本。它不等同于 `BehaviorPack::schema`，后者随运行时的表结构变化，并由内容层的加载实现写入。
 * `name` 是稳定的包名，进入 `ContentPack` 和 `ContentCatalog`；它不依赖 ZIP 文件名。
-* `default_preset` 可省略，存在时必须是 `map_preset` 中的一个稳定键；省略时新建文档必须显式给出预设，加载器不会替玩家挑第一个。包自己的默认预设不能由代码写死。
+* `default_preset` 可省略，存在时用 `@key:` 引用 `map_preset` 中的一个稳定键；省略时新建文档必须显式给出预设，加载器不会替玩家挑第一个。包自己的默认预设不能由代码写死。
 * 五个表都必须出现，空表写 `{}` 或 `[]`。`schema` 和 `content_hash` 是派生值，不在文件里写：`BehaviorPack` 的 `Load` 在表全部构造完后设置 `schema` 并计算哈希。包名、默认预设和文件路径不参与内容哈希，清单里也不会出现与内容不一致的哈希。
 
-这些包字段不属于 `BehaviorPack`。主侧的行为包入口类型读取它们，然后把只含五个表字段的映射交给 `BehaviorPack::load`；`BehaviorPack` 的实现因此仍可把自己的字段检查得足够严格。文件引用和映射视图由通用的加载层提供，入口类型不需要自己解析 YAML。资源包的入口类型同理：读 `format`，把四个表交给 `ResourcePack::load`。
+这些包字段不属于 `BehaviorPack`。主侧的行为包入口类型读取它们，然后把只含五个表字段的映射交给 `BehaviorPack::load`；`BehaviorPack` 的实现因此仍可把自己的字段检查得足够严格。文件引用和映射视图由通用的加载层提供，入口类型不需要自己解析 YAML。资源包入口读 `format` 后，把六项交给 `ResourcePack::load`。
 
-资源包清单没有包名和默认预设，只有版本与四个表：
+资源包清单没有包名和默认预设，只有版本、四张元数据表与两个资产目录：
 
 ```yml
-format: 1
+format: 2
 l10n: '@file:l10n.yml'
 element_meta: '@file:element-meta.yml'
 one_line_model: '@file:one-line.yml'
 model: '@file:models.yml'
+symbol_shape: '@dir:symbols'
+model_geometry: '@dir:meshes'
 ```
 
-四个表也都必须出现。资源包没有跨存档的身份，客户端不需要把资源包名字放进协议；加载诊断用文件路径说明位置。清单的 `format`，以及行为包的 `name`、`default_preset` 必须直接写值，不能写成文件引用。
+六项都必须出现；资产目录字段只能直接写 `@dir:`，不能写成文件引用。资源包元数据用 `@key:<键>` 引用同容器目标表的条目并被解析成 `RegistryId`，跨容器的 `RegistryKey` 引用保留键文本。资源包入口读 `format` 后把六项交给 `ResourcePack::load`。资源包没有跨存档的身份，客户端不需要把资源包名字放进协议；加载诊断用文件路径说明位置。清单的 `format`，以及行为包的 `name`、`default_preset` 必须直接写值，不能写成文件引用。
 
 一个 ZIP 只装一个包。服务器可以加载多个行为包 ZIP；客户端仍只有一份当前资源包文件，由这一个 ZIP 整份替换，多个资源包文件如何叠加不在本方案范围内。行为包与资源包分属不同的加载入口：同一份 `pack.yml` 不会被自动识别成两者之一，服务器只用行为包入口，客户端只用资源包入口。这样包文件里不需要再放一个种类字段。
 
@@ -82,7 +84,7 @@ element_def:
 
 读取一个值位置的节点时，加载器会先跟随 `@file:` 得到实际节点的 `NodeId`；类型自己的 `Load` 在解引用后的下标上工作，不必处理文件引用。Registry 的数组是例外：它要在读取条目值之前看到原始引用节点的路径来取得键，这一步由 Registry 自己完成。
 
-语义引用和文件引用是两回事。`@file:` 只拼装 YAML 节点；`TagSet` 引用标签、`TileSource::Fixed` 引用地块状态，这些引用要在某个具体表已经构造之后，由内容层在自己的 `Load` 里按上下文中已有的表解析。`ccineud-pack` 不知道哪些字段是这种引用。
+语义引用和文件引用是两回事。`@file:` 只拼装 YAML 节点；`TagSet` 引用标签、`TileSource::Fixed` 引用地块状态，这些引用要在某个具体表已经构造之后，由内容层在自己的 `Load` 里按上下文中已有的表解析。`ccineud-resources` 不知道哪些字段是这种引用。
 
 ## 加载 trait 与 derive
 
@@ -104,15 +106,15 @@ enum Kind {
 加载协议是：
 
 ```rust
-pub trait Load<C>: Sized {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError>;
-    fn load_missing(loader: &mut Loader<C>, field: &str) -> Result<Self, PackError> {
+pub trait Load<C: ?Sized>: Sized {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError>;
+    fn load_missing(loader: &mut Loader, ctx: &mut C, field: &str) -> Result<Self, PackError> {
         Err(PackError::missing(field))
     }
 }
 ```
 
-`NodeId` 是节点 arena 的下标，复制它不涉及引用计数；`Loader<C>` 持有节点 arena、压缩包、已解析文件的根节点和引用目标缓存，以及游戏提供的上下文 `C`。未实现 `load_missing` 的类型不能省略，`Option<T>` 覆盖它并在字段缺失时返回 `None`；`null` 的读取仍由 `Option<T>` 的 `load` 处理。类型通过 `loader` 用 `NodeId` 读取嵌套字段、序列和映射，也可以通过 `loader` 取得游戏上下文，但通用层不解释上下文的含义。加载结果拥有自己的数据，不借用 arena 或 YAML 文档的生命周期。
+`NodeId` 是节点 arena 的下标，复制它不涉及引用计数；`Loader` 持有节点 arena、压缩包、已解析文件的根节点和引用目标缓存；内容上下文 `C` 是 `Load` 的显式 `&mut C` 参数。未实现 `load_missing` 的类型不能省略，`Option<T>` 覆盖它并在字段缺失时返回 `None`；`null` 的读取仍由 `Option<T>` 的 `load` 处理。类型通过 `loader` 用 `NodeId` 读取嵌套字段、序列和映射，也可以通过 `loader` 取得游戏上下文，但通用层不解释上下文的含义。加载结果拥有自己的数据，不借用 arena 或 YAML 文档的生命周期。
 
 根加载入口只做一件事：从 ZIP 读 `pack.yml`，把这个根节点的 `NodeId` 交给调用者选择的类型：
 
@@ -120,7 +122,7 @@ pub trait Load<C>: Sized {
 pub fn load<C, T: Load<C>>(bytes: &[u8], context: C) -> Result<T, PackError>
 ```
 
-`ccineud-pack` 不知道 `T` 是行为包、资源包还是别的结构；具体入口类型由主侧或客户端定义，并在自己的 `Load` 中读取清单和委托容器。`Option`、`Vec`、数值、`String`/`Box<str>`、序列和映射这些通用形态由 pack crate 提供实现；`ccineud-common` 的类型实现内容相关的部分。
+`ccineud-resources` 不知道 `T` 是行为包、资源包还是别的结构；具体入口类型由主侧或客户端定义，并在自己的 `Load` 中读取清单和委托容器。`Option`、`Vec`、数值、`String`/`Box<str>`、序列和映射这些通用形态由 resources crate 提供实现；`ccineud-common` 的类型实现内容相关的部分。
 
 具体类型的加载关系由 trait 串联起来：
 
@@ -130,9 +132,9 @@ pub fn load<C, T: Load<C>>(bytes: &[u8], context: C) -> Result<T, PackError>
 * `ElementDef`、`LineDef` 这类拥有局部表达式作用域的定义自己写 `Load`：先读到参数声明，把参数名和类型放进上下文，再读其余字段和表达式。嵌套的 `ElementPrimitive` 等普通结构可以用 derive；`Function` 自己的 `Load` 从当前上下文取作用域并调用表达式编译器。表达式规则不进入通用加载层。
 * 清单入口类型也实现 `Load`：读包字段，取出只含容器字段的映射视图，调用 `BehaviorPack::load` 或 `ResourcePack::load`。
 
-这些实现可以访问和修改上下文，所以加载过程不是把 YAML 机械地变成扁平结构：表之间的依赖、当前的元件作用域、资源绑定的接口都由内容层在 `Load` 中维护顺序。`ccineud-pack` 只负责在正确的节点、路径和引用状态下调用它们。
+这些实现可以访问和修改上下文，所以加载过程不是把 YAML 机械地变成扁平结构：表之间的依赖、当前的元件作用域、资源绑定的接口都由内容层在 `Load` 中维护顺序。`ccineud-resources` 只负责在正确的节点、路径和引用状态下调用它们。
 
-普通结构由 `ccineud-pack-macros` 的 `#[derive(Load)]` 生成实现。宏为结构体生成一个对上下文 `C` 泛型的实现，要求每个字段类型实现 `Load<C>`；结构体的字段写成同名映射字段，未知字段报错，缺失字段走该字段类型的 `load_missing`，因此只有实现为可缺失的类型（通常是 `Option<T>`）才能省略。元组结构按序列读，只有一个字段的元组结构直接读内部值；枚举没有载荷的变体写名称字符串，有载荷的变体写成以变体名为键的单键映射，载荷再按字段规则读取。名称使用 Rust 字段名和蛇形的枚举变体名，不提供改名、跳过或默认值属性；这些情况下直接手写 `Load`。宏只生成字段转发，不生成字段之间的逻辑，也不为任何具体类型写特例。
+普通结构由 `ccineud-resources-macros` 的 `#[derive(Load)]` 生成实现。宏为结构体生成一个对上下文 `C` 泛型的实现，要求每个字段类型实现 `Load<C>`；结构体的字段写成同名映射字段，未知字段报错，缺失字段走该字段类型的 `load_missing`，因此只有实现为可缺失的类型（通常是 `Option<T>`）才能省略。元组结构按序列读，只有一个字段的元组结构直接读内部值；枚举没有载荷的变体写名称字符串，有载荷的变体写成以变体名为键的单键映射，载荷再按字段规则读取。名称使用 Rust 字段名和蛇形的枚举变体名，不提供改名、跳过或默认值属性；这些情况下直接手写 `Load`。宏只生成字段转发，不生成字段之间的逻辑，也不为任何具体类型写特例。
 
 `BehaviorPack`、`ResourcePack` 和拥有局部作用域的定义不靠字段顺序碰运气。行为包要按依赖顺序使用上下文，资源包要访问元件接口，元件定义要先建立参数作用域；这些类型的 `Load` 实现是手写的，或者只把其中最普通的结构交给 derive。derive 不是另一个加载器，只是实现同一个 trait 的简写。它的泛型实现也让同一个条目类型能用于不同的上下文，只要字段都支持那个上下文。
 
@@ -161,10 +163,10 @@ primitives:
 内容层中需要特别说明的形状有：
 
 * `Function` 字段写成字符串表达式，不写指令数组；它的 `Load` 从上下文取得作用域，所以这个字段只能出现在已经建立了相应作用域的类型中。
-* `TagSet` 写标签的稳定键序列，不写 `RegistryId`；它的 `Load` 查上下文中的标签表，未知标签是错误。标签集合的顺序和重复不参与内容。
-* `TileSource::Fixed` 写地块类型的稳定键和该类型内的变体号，加载时在上下文中的地块表里换成扁平的 `TileStateId`；`Procedural` 写随机种子。`TileRegistry` 及地块条目中的 `TileId`、`first_state`、总状态编号都是构造时算出的值，不在文件里出现。`TileRegistry` 因此有自己的 `Load`。
+* `TagSet` 写标签的稳定键序列（`@key:` 引用），加载时按父容器上下文解析成 `RegistryId<TagDef>`；未知标签是错误。标签集合的顺序和重复不参与内容。
+* `TileSource::Fixed` 用 `@key:` 写地块类型的稳定键和该类型内的变体号，加载时在上下文中的地块表里换成扁平的 `TileStateId`；`Procedural` 写随机种子。`TileRegistry` 及地块条目中的 `TileId`、`first_state`、总状态编号都是构造时算出的值，不在文件里出现。`TileRegistry` 因此有自己的 `Load`。
 * 块内部的结构编号仍是数字，例如 `InternalNet` 的编号和 `PortDef.nets`；它们是单条定义内的局部编号，不是跨表的稳定引用。
-* 本地化键、资源表键仍是字符串。元素资源用元件定义的稳定键命名，和现在一样。
+* 本地化键、资源表键在同容器引用字段中写成 `@key:<键>`，跨容器引用保留 `RegistryKey` 文本；表自身的条目键仍是映射键或文件名。
 
 Registry 条目的键总是在条目外，条目正文不包含键；条目文件的根就是值类型本身。条目文件的文件名只在数组写法中成为键。运行时产生的 `RegistryId`、`TileId`、`TileStateId` 都不写进文件。所有表的键都使用稳定键；只要键和值不变，文件被拆分、移动到别的目录或与其他条目合并都不改变运行时句柄的排序结果。
 
@@ -180,7 +182,7 @@ primitives:
     out_port: 1
 ```
 
-不再写指令数组，不在 Rust 代码里拼 `Inst`，也没有 `Param(0)` 这样的编号。`ccineud-common` 为表达式新增解析器和编译器，得到原来的 `Function`；`ccineud-pack` 不认识这门语言。表达式保存在文件里的形态是源代码，按所在文件的实际字符串加载，编译发生在拥有者的 `Load` 中。不会在求值时解释 YAML 或语法树。
+不再写指令数组，不在 Rust 代码里拼 `Inst`，也没有 `Param(0)` 这样的编号。`ccineud-common` 为表达式新增解析器和编译器，得到原来的 `Function`；`ccineud-resources` 不认识这门语言。表达式保存在文件里的形态是源代码，按所在文件的实际字符串加载，编译发生在拥有者的 `Load` 中。不会在求值时解释 YAML 或语法树。
 
 表达式沿用现有指令集的能力，不引入新运算。语法是：
 
@@ -200,11 +202,11 @@ primitives:
 
 参数名必须是唯一的 ASCII 标识符，不能与在该位置有特殊含义的关键字或函数名相同；同一元件或线路定义里参数名重复会报错，否则名字解析没有唯一结果。输出列的显示名是本地化键，不是这种标识符；目前不在表达式中按名字引用输出列。
 
-表达式编译器在内容层自己的 `Load` 中使用。行为包的 `ElementDef::load` 先读参数声明、建立参数作用域，再加载原语和输出表达式；`Function` 的 `Load` 随后把源文交给编译器。资源包的符号表达式引用另一个包中的元件参数，所以 `ResourcePack` 的 `Load` 必须携带元件定义上下文；它执行时按当前 registry 条目的键找到同名元件，用其参数接口编译。这样同一份资源文件可按不同接口加载成不同的资源包，`ccineud-pack` 不需要知道表达式，也不需要把行为包类型放进资源加载器。客户端保存已解析的文件和每个接口的加载结果，接口或资源包失效时丢弃对应结果。
+表达式编译器在内容层自己的 `Load` 中使用。行为包的 `ElementDef::load` 先读参数声明、建立参数作用域，再加载原语和输出表达式；`Function` 的 `Load` 随后把源文交给编译器。资源包的符号表达式引用另一个包中的元件参数，所以 `ResourcePack` 的 `Load` 必须携带元件定义上下文；它执行时按当前 registry 条目的键找到同名元件，用其参数接口编译。这样同一份资源文件可按不同接口加载成不同的资源包，`ccineud-resources` 不需要知道表达式，也不需要把行为包类型放进资源加载器。客户端保存已解析的文件和每个接口的加载结果，接口或资源包失效时丢弃对应结果。
 
 ## 加载、校验与确定性
 
-一次加载失败不产生半个包。行为包列表只有在所有包都成功时才替换当前列表，失败时继续使用旧列表；资源包同样整体替换，失败时保留上一份。加载错误至少包含 ZIP 内文件、YAML 中的位置、引用链（如果有）和表达式内的位置；`ccineud-pack` 报告引用、语法和形状错误，内容层报告的语义错误会把这些位置一起带出。未知字段、类型错误和表达式错误都应指出可以修正的位置，而不是只有一句「内容无效」。
+一次加载失败不产生半个包。行为包列表只有在所有包都成功时才替换当前列表，失败时继续使用旧列表；资源包同样整体替换，失败时保留上一份。加载错误至少包含 ZIP 内文件、YAML 中的位置、引用链（如果有）和表达式内的位置；`ccineud-resources` 报告引用、语法和形状错误，内容层报告的语义错误会把这些位置一起带出。未知字段、类型错误和表达式错误都应指出可以修正的位置，而不是只有一句「内容无效」。
 
 成功与否和结果只由包的内容决定。Registry 在构造时按稳定键排序，所以清单、映射中的字段顺序和 ZIP 成员的排列都不影响结果；把一张表从内联对象拆成数组引用同样的文件，或把条目在文件之间移动，只要键和值不变，构造出的 `BehaviorPack` 和内容哈希就相同。表达式编译按首次出现顺序生成形式参数，同样的表达式文本得到同样的 `Function`，文件路径和表达式在 YAML 中的位置不进入内容哈希。资源包不参与行为包的内容哈希。浮点数从 YAML 解析到 `f64`/`f32` 后按位模式进入现有哈希；加载器不额外做字符串格式化再解析。
 
@@ -218,11 +220,11 @@ primitives:
 
 仓库中的内置内容改为 YAML 源文件，每个包一个目录，目录根有 `pack.yml`，构建步骤把目录压成 ZIP，游戏加载这份 ZIP。行为包 ZIP 只进入服务器侧，资源包 ZIP 只进入客户端侧，保持现在渲染构建不携带行为内容的边界。原先生成内置行为包的 `BuiltinContent`、`content` feature 中的装配代码，以及客户端构造 `builtin_pack()` 的代码都要删掉；测试可以继续用 Rust 直接构造小包做边界用例，但游戏运行时不应保留这些生产构造器，否则同一份内容会有两个来源。构建脚本或 `xtask` 在打包前用同一个入口类型和加载上下文校验目录，避免只把错误留到启动时。
 
-`Registry` 移到 `ccineud-pack` 后，`ccineud-common` 中引用 `Registry`、`RegistryId`、`RegistryBuilder` 的路径改为从 pack crate 引入；`ContentHasher`、`BehaviorPack` 的哈希和编解码保持原有行为。加载 trait、宏和内容类型不在同一个 crate 中：pack 提供机制与 `Registry`，macros 提供字段转发，common 决定行为内容的数据形状和语义。三者之间不需要互相知道对方的具体类型定义，只需要在具体类型的 crate 里实现 trait。
+`Registry` 移到 `ccineud-resources` 后，`ccineud-common` 中引用 `Registry`、`RegistryId`、`RegistryBuilder` 的路径改为从 resources crate 引入；`ContentHasher`、`BehaviorPack` 的哈希和编解码保持原有行为。加载 trait、宏和内容类型不在同一个 crate 中：pack 提供机制与 `Registry`，macros 提供字段转发，common 决定行为内容的数据形状和语义。三者之间不需要互相知道对方的具体类型定义，只需要在具体类型的 crate 里实现 trait。
 
 ## 实施顺序与验收
 
-先把 `Registry`、编号、构造器和它们的编解码移到 `ccineud-pack`，补上 `Load`/`Loader`、通用值类型的实现和包归档/引用层。同时建立 `ccineud-pack-macros`，用普通结构、枚举、可选字段和嵌套字段验证 derive 只生成字段转发。用依赖检查确认 pack crate 不依赖 common、main、client 或表达式模块。
+先把 `Registry`、编号、构造器和它们的编解码移到 `ccineud-resources`，补上 `Load`/`Loader`、通用值类型的实现和包归档/引用层。同时建立 `ccineud-resources-macros`，用普通结构、枚举、可选字段和嵌套字段验证 derive 只生成字段转发。用依赖检查确认 resources crate 不依赖 common、main、client 或表达式模块。
 
 然后在 `ccineud-common` 中实现具体类型的 `Load`：`Function` 通过内容层的表达式编译器加载；`TagSet`、`TileSource`、`TileRegistry` 用上下文解析语义引用；`ElementDef`、`LineDef` 自己建立局部作用域；`BehaviorPack` 自己实现表的依赖顺序、派生字段和哈希；`ResourcePack` 在元件接口上下文中加载。能用 derive 的普通结构直接派生，不能由字段顺序表达的规则留在手写实现里。主侧和客户端的入口类型再负责清单字段与容器委托。
 

@@ -45,7 +45,7 @@ use ccineud_main::content::{ContentPack, PackProvider};
 use ccineud_main::game::Game;
 use ccineud_main::host::{ConnectionId, HostEvent};
 use ccineud_main::settings::Settings;
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::registry::RegistryId;
 use ccineud_util::io::{Decode, Encode};
 use ccineud_util::math::Vec2;
 use ccineud_util::packet::{write_packet, Splitter};
@@ -80,7 +80,7 @@ pub fn builtin_behavior_zip() -> Box<[u8]> {
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    ccineud_pack::zip::write_stored(&borrowed)
+    ccineud_resources::zip::write_stored(&borrowed)
         .expect("test archive is valid")
         .into_boxed_slice()
 }

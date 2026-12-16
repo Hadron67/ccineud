@@ -150,7 +150,7 @@ fn pack_directory(root: &Path) -> Result<Vec<u8>, String> {
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    ccineud_pack::zip::write_stored(&borrowed).map_err(|error| error.to_string())
+    ccineud_resources::zip::write_stored(&borrowed).map_err(|error| error.to_string())
 }
 
 /// Packs, validates and writes the built-in content archives.
@@ -159,7 +159,7 @@ fn package_content() -> Result<(), String> {
     let behavior = pack_directory(&root.join("content/behavior"))?;
     let resource = pack_directory(&root.join("content/resource"))?;
     let file: ccineud_main::content::BehaviorPackFile =
-        ccineud_pack::load(&behavior, ccineud_common::load::BehaviorContext::new())
+        ccineud_resources::load(&behavior, ccineud_common::load::BehaviorContext::new())
             .map_err(|error| format!("behavior pack: {error}"))?;
     ccineud_client::resources::load_resource_pack(&resource, &file.behavior)
         .map_err(|error| format!("resource pack: {error}"))?;

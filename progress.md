@@ -1,5 +1,44 @@
 # 实施进度
 
+## 本轮：单线图与三维模型文件化
+
+### 状态
+
+按 `doc/models-refactor.md` 实现完毕：
+
+- `ccineud-pack` 重命名为 `ccineud-resources`（目录 `modules/resources`），派生宏 crate 同步为 `ccineud-resources-macros`（`modules/resources-macros`）；workspace、依赖、import、派生宏展开路径和现有文档名称已更新，两个 crate 的 crate 级注释明确了 shared game logic 与资源文件格式解析的边界。
+- `Load<C: ?Sized>` 改为显式 `&mut C` 上下文参数，`Loader` 不再携带上下文泛型；`load_missing`、派生宏生成代码与全部调用点已更新。`BehaviorContext` 与 `ResourceContext` 提供统一的 `RegistryResolver`/`RegistryIdMap` 查询，并保留表达式作用域和临时表。
+- `@key:<键>` 引用语法覆盖 `RegistryId<T>` 与 `RegistryKey<T>` 引用字段：同容器引用在父容器预收集全部子表键并按稳定键预分配槽位后解析为 `RegistryId`，缺键、类型错误或普通字符串均报错；跨容器 `RegistryKey` 只保留键文本。`BehaviorPack`/`ResourcePack` 在装值前预收集全部表键；`RegistryId` 编解码在 `BehaviorPack`/`ResourcePack` 解码后校验槽位范围。现有资源包本地化引用、行为包标签/地块引用、`default_preset` 及行为包显示名字段已迁移为 `@key:`。
+- `ccineud-resources` 新增只读目录读取、SVG/XML 子集解析与 `SymbolShape`/资源层绘制类型、GLB/glTF 与 JSON 子集解析与 `ModelGeometry` 类型；全部解析迭代实现，URL/外部引用、未知必需扩展、纹理、蒙皮、形变、曲线、变换、`viewBox`、`evenodd` 等不支持特性报错并带路径与行列/偏移。
+- 资源包清单升为格式 2，声明 `symbol_shape: "@dir:symbols"` 与 `model_geometry: "@dir:meshes"`；目录只接受直接 `.svg`/`.glb` 文件，去扩展名建键，按稳定键排序，处理重名、未知扩展名、子目录与缺失目录。`ResourcePack` 增加两张表与 `RegistryId` 引用；模型元数据 YAML 删除 `shapes`/`bounds`/`primitives`，加载时按引用资源、绘制与端口计算有限包围盒。基础模式加载不含 `one_line_model` 的其余表，完整模式加载全部表。
+- 单线图渲染/命中/标签改为通过变体的 `drawing` 槽位从资源包取 `SymbolShape`，按文本元素 `id` 应用变体 `labels` 覆盖；地图渲染改为通过 `geometry` 槽位取 `ModelGeometry`，删除旧 YAML 内联几何加载与程序化模型绘制辅助。
+- 内置内容已离线迁移：`one-line.yml` 拆出 15 个 SVG 文件到 `content/resource/symbols/`，`models.yml` 拆出 9 个 GLB 文件到 `content/resource/meshes/`；保留原有端口、挂点、合并组、文字标签（迁移为变体 `labels`）和颜色语义，包围盒由新加载器计算。转换脚本未进入仓库。
+- 同步 `doc/implementations.md`、`doc/external-packs.md`、`doc/todo.md`。
+
+### 已验证
+
+- `cargo test --workspace`：通过（新增 `@key` 引用语法、资源包格式与目录错误、缺键诊断、迁移后包围盒/标签/几何/颜色及资源包编解码往返测试；资源 crate 含 14 个 SVG 与 18 个 GLB 解析测试）。
+- `cargo check --workspace --all-targets`：通过（仅既有 `ids` 未用与测试枚举告警）。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown` 与 `--no-default-features --features server`：通过。
+- `cargo xtask build`：通过并产出 `web/pkg/ccineud-behavior.zip`、`ccineud-resource.zip` 与两个 wasm。
+- `node web/smoke.mjs`：`smoke ok`。
+- `cargo fmt --all --check`：通过。
+
+### 与文档的偏移/实现细节
+
+1. 派生宏 crate 也随 `pack → resources` 同步改名为 `ccineud-resources-macros`，以满足派生宏展开路径不再引用旧 `ccineud_pack` 的要求。
+2. `default_preset` 与 `TileSource::Fixed.key` 也按“引用注册表条目的字段”处理为 `@key:`；内置行为清单与地块来源已同步迁移。
+3. 资源层 `SymbolShape` 的 `DrawInst::Text` 保留可选的文本元素 `id` 作为与变体 `labels` 关联的结构标识；`labels` 在运行时保存为按 `id` 排序的键值列表，渲染时按 `id` 覆盖默认字面量。其余 SVG 编辑器 `id` 不保留。
+4. 包围盒按绘制点/圆半径/文字位置与字号（沿用旧模型的实际范围口径，不含描边宽度）及端口位置计算；迁移后的内置单线图与三维模型包围盒与原 YAML 数值一致（按 f32 运算）。
+5. 迁移 GLB 时把旧渲染器对盒/圆柱侧面与底面施加的 `0.75` 明暗系数烘焙为材质基础色，并按连续同色图元分组建材质，保证几何颜色与顺序语义与旧模型一致；GLB 加载器本身不再做灯光或着色。
+6. 基础资源包模式除 `model`/`model_geometry` 外也加载不需行为接口的 `symbol_shape`，仍跳过需要元件接口的 `one_line_model`；与文档“基础模式仍不加载需要行为接口的单线图元数据”一致。
+7. 目录资产解析错误与加载错误带包内路径；SVG/XML 与 JSON 错误使用文件行列位置，GLB 二进制错误在消息中带偏移且位置文件为包内路径。
+
+### 未做/未验证
+
+- 未在浏览器中重新做完整交互验收；本轮通过 workspace 测试、两个 wasm 目标检查、`cargo xtask build` 与 `node web/smoke.mjs` 验证。
+- 未保留离线迁移脚本或旧 YAML 内联几何兼容加载。
+
 ## 本轮：外部内容包
 
 ### 状态

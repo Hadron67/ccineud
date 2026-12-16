@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ccineud_common::load::BehaviorContext;
 use ccineud_common::registry::BehaviorPack;
-use ccineud_pack::zip::write_stored;
+use ccineud_resources::zip::write_stored;
 
 /// Packs one source directory into a stored ZIP archive.
 pub(crate) fn pack_directory(root: &Path) -> Box<[u8]> {
@@ -50,6 +50,7 @@ pub(crate) fn builtin_behavior_zip() -> Box<[u8]> {
 pub(crate) fn builtin_behavior_pack() -> BehaviorPack {
     let bytes = builtin_behavior_zip();
     let file: crate::content::BehaviorPackFile =
-        ccineud_pack::load(&bytes, BehaviorContext::new()).expect("built-in behavior pack loads");
+        ccineud_resources::load(&bytes, BehaviorContext::new())
+            .expect("built-in behavior pack loads");
     file.behavior
 }

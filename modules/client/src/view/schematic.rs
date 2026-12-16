@@ -12,12 +12,10 @@
 use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
 use ccineud_common::math::{SchematicPlacement, Vec3};
 use ccineud_common::registry::element::{ElementDef, ElementPort};
-use ccineud_common::registry::symbol::{
-    DrawInst, StrokeStyle, SymbolVariant, TextAlign as SymbolTextAlign, TextLabel, TextPart,
-};
-use ccineud_common::registry::{L10nKey, RegistryKey};
+use ccineud_common::registry::symbol::{SymbolVariant, TextLabel, TextPart};
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::registry::RegistryId;
+use ccineud_resources::shape::{DrawInst, StrokeStyle, TextAlign as SymbolTextAlign};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -323,16 +321,18 @@ fn draw_symbol(
     params: &[Value],
     resources: &Resources,
 ) {
-    for shape in &variant.shapes {
-        replay_shape(
-            host,
-            projection,
-            placement,
-            &shape.draw_insts,
-            params,
-            resources,
-        );
-    }
+    let Some(shape) = resources.symbol_shape(variant.drawing) else {
+        return;
+    };
+    replay_shape(
+        host,
+        projection,
+        placement,
+        &shape.draw_insts,
+        variant,
+        params,
+        resources,
+    );
 }
 
 /// Appends the outline of an element without a symbol.
@@ -403,6 +403,7 @@ fn replay_shape(
     projection: &Mat4,
     placement: SchematicPlacement,
     draw_insts: &[DrawInst],
+    variant: &SymbolVariant,
     params: &[Value],
     resources: &Resources,
 ) {
@@ -485,15 +486,25 @@ fn replay_shape(
                 pos,
                 size,
                 align,
-                label,
+                id,
+                text,
                 color,
             } => {
-                let text = build_label(label, params, resources);
+                let resolved = id
+                    .as_ref()
+                    .and_then(|id| {
+                        variant
+                            .labels
+                            .iter()
+                            .find(|(label_id, _)| label_id.as_ref() == id.as_ref())
+                    })
+                    .map(|(_, label)| build_label(label, params, resources))
+                    .unwrap_or_else(|| text.to_string());
                 draw_label(
                     host,
                     projection,
                     transform_schematic(placement, *pos),
-                    &text,
+                    &resolved,
                     *size,
                     text_align(*align),
                     *color,
@@ -567,9 +578,10 @@ fn build_label(label: &TextLabel, params: &[Value], resources: &Resources) -> St
     for part in &label.parts {
         match part {
             TextPart::Literal(value) => text.push_str(value.as_str()),
-            TextPart::L10n(key) => {
-                let key = RegistryKey::<L10nKey>::from_str(key.as_str());
-                text.push_str(resources.text(&key).unwrap_or(key.as_str()));
+            TextPart::L10n(id) => {
+                if let Some(value) = resources.l10n_text(*id) {
+                    text.push_str(value);
+                }
             }
             TextPart::Number { expr, decimals } => {
                 let scope = InstanceScope {
@@ -623,7 +635,7 @@ fn element_name<'a>(world: &'a World, resources: &'a Resources, element: &'a Ele
     let key = element_key(world, element.proto);
     resources
         .element_meta(key)
-        .and_then(|meta| resources.text(&meta.name))
+        .and_then(|meta| resources.l10n_text(meta.name))
         .unwrap_or(key)
 }
 
@@ -975,8 +987,7 @@ mod tests {
     use ccineud_common::registry::line::{Characteristics, LineDef};
     use ccineud_common::registry::param::ParamDef;
     use ccineud_common::registry::symbol::{
-        DrawInst, OneLineModelDef, PortGroupDef, StrokeStyle, SymbolPort, SymbolShape,
-        SymbolVariant, TextAlign as SymbolTextAlign, TextLabel, TextPart,
+        OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant,
     };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
@@ -984,7 +995,10 @@ mod tests {
         BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::{ElementPortRef, World};
-    use ccineud_pack::registry::{Registry, RegistryBuilder, RegistryId};
+    use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
+    use ccineud_resources::shape::{
+        DrawInst, StrokeStyle, SymbolShape, TextAlign as SymbolTextAlign,
+    };
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::str::Str;
@@ -1071,17 +1085,35 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         })
     }
 
     fn resources_with_symbol(key: &str, symbol: OneLineModelDef) -> Resources {
+        resources_with_symbol_and_shapes(key, symbol, Vec::new())
+    }
+
+    fn resources_with_symbol_and_shapes(
+        key: &str,
+        symbol: OneLineModelDef,
+        shapes: Vec<SymbolShape>,
+    ) -> Resources {
         let mut symbols = RegistryBuilder::new();
         symbols.add(key, symbol);
+        let mut shape_table = RegistryBuilder::new();
+        for (index, shape) in shapes.into_iter().enumerate() {
+            shape_table.add(&index.to_string(), shape);
+        }
         Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: Registry::default(),
             one_line_model: symbols.finish().expect("the test key is unique"),
             model: Registry::default(),
+            symbol_shape: shape_table
+                .finish()
+                .expect("the test shape keys are unique"),
+            model_geometry: Registry::default(),
         })
     }
 
@@ -1156,10 +1188,11 @@ mod tests {
         }
     }
 
-    fn variant(shapes: Vec<SymbolShape>, ports: Vec<SymbolPort>) -> SymbolVariant {
+    fn variant(_shapes: Vec<SymbolShape>, ports: Vec<SymbolPort>) -> SymbolVariant {
         SymbolVariant {
             predicate: None,
-            shapes,
+            drawing: RegistryId::new(0),
+            labels: Vec::new(),
             ports,
             bounds: Rect::from_corners(Vec2::new(-2.0, -2.0), Vec2::new(2.0, 2.0)),
         }
@@ -1167,7 +1200,7 @@ mod tests {
 
     fn simple_symbol() -> OneLineModelDef {
         OneLineModelDef {
-            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            name: RegistryId::new(0),
             variants: vec![variant(
                 Vec::new(),
                 vec![
@@ -1246,42 +1279,42 @@ mod tests {
                 },
             )
             .expect("the element definition exists");
+        let shape = SymbolShape {
+            draw_insts: vec![
+                DrawInst::BeginPath {
+                    stroke: Some(StrokeStyle {
+                        color: Rgba::rgb(10, 20, 30),
+                        width: 0.05,
+                    }),
+                    fill: Some(Rgba::rgb(40, 50, 60)),
+                },
+                DrawInst::MoveTo(Vec2::new(-0.5, 0.0)),
+                DrawInst::LineTo(Vec2::new(0.5, 0.0)),
+                DrawInst::LineTo(Vec2::new(0.0, 0.5)),
+                DrawInst::EndPath,
+                DrawInst::Circle {
+                    centre: Vec2::ZERO,
+                    radius: 0.25,
+                    stroke: Some(StrokeStyle {
+                        color: Rgba::rgb(70, 80, 90),
+                        width: 0.04,
+                    }),
+                    fill: Some(Rgba::rgb(100, 110, 120)),
+                },
+                DrawInst::Text {
+                    pos: Vec2::ZERO,
+                    size: 0.2,
+                    align: SymbolTextAlign::Center,
+                    id: None,
+                    text: Box::from("T"),
+                    color: Rgba::rgb(1, 2, 3),
+                },
+            ],
+        };
         let symbol = OneLineModelDef {
-            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            name: RegistryId::new(0),
             variants: vec![variant(
-                vec![SymbolShape {
-                    draw_insts: vec![
-                        DrawInst::BeginPath {
-                            stroke: Some(StrokeStyle {
-                                color: Rgba::rgb(10, 20, 30),
-                                width: 0.05,
-                            }),
-                            fill: Some(Rgba::rgb(40, 50, 60)),
-                        },
-                        DrawInst::MoveTo(Vec2::new(-0.5, 0.0)),
-                        DrawInst::LineTo(Vec2::new(0.5, 0.0)),
-                        DrawInst::LineTo(Vec2::new(0.0, 0.5)),
-                        DrawInst::EndPath,
-                        DrawInst::Circle {
-                            centre: Vec2::ZERO,
-                            radius: 0.25,
-                            stroke: Some(StrokeStyle {
-                                color: Rgba::rgb(70, 80, 90),
-                                width: 0.04,
-                            }),
-                            fill: Some(Rgba::rgb(100, 110, 120)),
-                        },
-                        DrawInst::Text {
-                            pos: Vec2::ZERO,
-                            size: 0.2,
-                            align: SymbolTextAlign::Center,
-                            label: TextLabel {
-                                parts: vec![TextPart::Literal(Str::Static("T"))],
-                            },
-                            color: Rgba::rgb(1, 2, 3),
-                        },
-                    ],
-                }],
+                Vec::new(),
                 vec![
                     symbol_port(-1.0, Vec2::new(-1.0, 0.0)),
                     symbol_port(1.0, Vec2::new(1.0, 0.0)),
@@ -1293,7 +1326,7 @@ mod tests {
                 PortGroupDef { merge_group: 1 },
             ],
         };
-        let resources = resources_with_symbol("element.test", symbol);
+        let resources = resources_with_symbol_and_shapes("element.test", symbol, vec![shape]);
         let ids = DocumentIds::new();
         let mut api = RecordingApi::default();
         render(
@@ -1383,7 +1416,7 @@ mod tests {
             vec![Inst::PushBool(true)],
         ));
         let symbol = OneLineModelDef {
-            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            name: RegistryId::new(0),
             variants: vec![selected, variant(Vec::new(), Vec::new())],
             port_group: Vec::new(),
             port_group_def: Vec::new(),
@@ -1410,7 +1443,7 @@ mod tests {
             vec![Inst::Param(0)],
         ));
         let symbol = OneLineModelDef {
-            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            name: RegistryId::new(0),
             variants: vec![failing, variant(Vec::new(), Vec::new())],
             port_group: Vec::new(),
             port_group_def: Vec::new(),
@@ -1537,15 +1570,11 @@ mod tests {
             pos: Vec2::ZERO,
             size: 0.2,
             align: SymbolTextAlign::Center,
-            label: TextLabel {
-                parts: vec![TextPart::Literal(Str::Static("T"))],
-            },
+            id: None,
+            text: Box::from("T"),
             color: Rgba::rgb(1, 2, 3),
         });
-        let mut chosen = variant(
-            vec![chosen_shape],
-            vec![symbol_port(5.0, Vec2::new(1.0, 0.0))],
-        );
+        let mut chosen = variant(Vec::new(), vec![symbol_port(5.0, Vec2::new(1.0, 0.0))]);
         chosen.predicate = Some(Function::new(
             FunctionType {
                 formal_args: vec![FormalArg {
@@ -1556,17 +1585,19 @@ mod tests {
             },
             vec![Inst::Param(0)],
         ));
-        let fallback = variant(
-            vec![shape(-3.0)],
-            vec![symbol_port(-1.0, Vec2::new(-1.0, 0.0))],
-        );
+        let fallback_shape = shape(-3.0);
+        let fallback = variant(Vec::new(), vec![symbol_port(-1.0, Vec2::new(-1.0, 0.0))]);
         let symbol = OneLineModelDef {
-            name: RegistryKey::from_lit("l10n.symbol.test"),
+            name: RegistryId::new(0),
             variants: vec![chosen, fallback],
             port_group: vec![0],
             port_group_def: vec![PortGroupDef { merge_group: 0 }],
         };
-        let resources = resources_with_symbol("element.test", symbol);
+        let resources = resources_with_symbol_and_shapes(
+            "element.test",
+            symbol,
+            vec![chosen_shape, fallback_shape],
+        );
 
         let mut view = view();
         view.tool = Tool::PlaceElement(RegistryId::new(0));

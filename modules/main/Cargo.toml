@@ -12,7 +12,7 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-ccineud-pack = { path = "../pack" }
+ccineud-resources = { path = "../resources" }
 ccineud-util = { path = "../util" }
 ccineud-core = { path = "../core" }
 # Main is the only side that compiles behavior content: render receives the

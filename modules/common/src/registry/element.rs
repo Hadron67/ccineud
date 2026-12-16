@@ -30,7 +30,8 @@
 //! anchor counts match `ports`, and a symbol variant is always renderable) are
 //! the client's binding checks, not behavior-pack validation.
 
-use ccineud_pack_macros::Load as DeriveLoad;
+use ccineud_resources::registry::RegistryId;
+use ccineud_resources_macros::Load as DeriveLoad;
 use std::collections::HashSet;
 
 use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
@@ -42,7 +43,6 @@ use super::output::OutputDef;
 use super::param::ParamDef;
 use super::tag::TagSet;
 use super::L10nKey;
-use super::RegistryKey;
 
 /// Index of an internal electrical network inside one element definition.
 ///
@@ -481,9 +481,9 @@ impl ElementDef {
 #[derive(Clone, Debug, PartialEq, DeriveLoad)]
 pub struct ElementMeta {
     /// Displayed name.
-    pub name: RegistryKey<L10nKey>,
+    pub name: RegistryId<L10nKey>,
     /// Displayed description.
-    pub desc: RegistryKey<L10nKey>,
+    pub desc: RegistryId<L10nKey>,
 }
 
 impl ccineud_util::io::Encode for SourceForm {
@@ -841,8 +841,8 @@ impl ccineud_util::io::Decode for ElementMeta {
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
         Ok(ElementMeta {
-            name: RegistryKey::<L10nKey>::decode(source)?,
-            desc: RegistryKey::<L10nKey>::decode(source)?,
+            name: RegistryId::<L10nKey>::decode(source)?,
+            desc: RegistryId::<L10nKey>::decode(source)?,
         })
     }
 }

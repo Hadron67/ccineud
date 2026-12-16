@@ -26,7 +26,7 @@ pub mod workspace;
 
 use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::registry::{ContentHash, ResourcePack};
-use ccineud_pack::error::PackError;
+use ccineud_resources::error::PackError;
 
 use crate::gfx::Viewport;
 use crate::host::{ClientEvent, ClientHost};

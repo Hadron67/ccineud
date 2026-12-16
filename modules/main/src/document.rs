@@ -3237,7 +3237,7 @@ mod tests {
         DocId, Document, DocumentStatus, SharedDocumentPart, World, WorldError,
     };
     use ccineud_core::config::Config;
-    use ccineud_pack::registry::RegistryId;
+    use ccineud_resources::registry::RegistryId;
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode};
     use ccineud_util::math::Vec2;

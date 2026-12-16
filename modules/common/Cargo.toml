@@ -13,5 +13,5 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 ccineud-util = { path = "../util" }
-ccineud-pack = { path = "../pack" }
-ccineud-pack-macros = { path = "../pack-macros" }
+ccineud-resources = { path = "../resources" }
+ccineud-resources-macros = { path = "../resources-macros" }

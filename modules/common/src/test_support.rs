@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ccineud_pack::zip::write_stored;
+use ccineud_resources::zip::write_stored;
 
 use crate::load::BehaviorContext;
 use crate::registry::BehaviorPack;
@@ -53,6 +53,6 @@ pub(crate) fn builtin_behavior_zip() -> Box<[u8]> {
 /// The built-in behavior pack loaded from its source directory.
 pub(crate) fn builtin_behavior_pack() -> BehaviorPack {
     let bytes = builtin_behavior_zip();
-    ccineud_pack::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
+    ccineud_resources::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
         .expect("built-in behavior pack loads")
 }

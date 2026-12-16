@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use ccineud_client::Client;
 use ccineud_common::load::BehaviorContext;
 use ccineud_common::registry::BehaviorPack;
-use ccineud_pack::zip::write_stored;
+use ccineud_resources::zip::write_stored;
 
 fn pack_directory(root: &Path, replace_pack_yml: Option<&str>) -> Box<[u8]> {
     fn collect(root: &Path, current: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
@@ -51,7 +51,7 @@ pub fn builtin_behavior_zip() -> Box<[u8]> {
 
 pub fn builtin_behavior_pack() -> BehaviorPack {
     let bytes = builtin_behavior_zip();
-    ccineud_pack::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
+    ccineud_resources::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
         .expect("built-in behavior pack loads")
 }
 

@@ -22,7 +22,7 @@ element.breaker:
         out_port: 1
   params:
     - name: "closed"
-      display_name: "l10n.param.breaker.closed"
+      display_name: "@key:l10n.param.breaker.closed"
       typ: "bool"
       default: true
   outputs: []
@@ -66,7 +66,7 @@ element.breaker.3p:
         out_port: 5
   params:
     - name: "closed"
-      display_name: "l10n.param.breaker.closed"
+      display_name: "@key:l10n.param.breaker.closed"
       typ: "bool"
       default: true
   outputs: []
@@ -168,39 +168,39 @@ element.generator.delta:
           freq_weight: "freq_weight"
   params:
     - name: "flux"
-      display_name: "l10n.param.generator.flux"
+      display_name: "@key:l10n.param.generator.flux"
       typ: "f64"
       default: 1.0
     - name: "p"
-      display_name: "l10n.param.generator.p"
+      display_name: "@key:l10n.param.generator.p"
       typ: "u32"
       default: 1
     - name: "j"
-      display_name: "l10n.param.generator.j"
+      display_name: "@key:l10n.param.generator.j"
       typ: "f64"
       default: 1.0
     - name: "d"
-      display_name: "l10n.param.generator.d"
+      display_name: "@key:l10n.param.generator.d"
       typ: "f64"
       default: 0.0
     - name: "k_g"
-      display_name: "l10n.param.generator.k_g"
+      display_name: "@key:l10n.param.generator.k_g"
       typ: "f64"
       default: 0.0
     - name: "p_m"
-      display_name: "l10n.param.generator.p_m"
+      display_name: "@key:l10n.param.generator.p_m"
       typ: "f64"
       default: 0.0
     - name: "t_max"
-      display_name: "l10n.param.generator.t_max"
+      display_name: "@key:l10n.param.generator.t_max"
       typ: "f64"
       default: 0.0
     - name: "omega_ref"
-      display_name: "l10n.param.generator.omega_ref"
+      display_name: "@key:l10n.param.generator.omega_ref"
       typ: "f64"
       default: 0.0
     - name: "freq_weight"
-      display_name: "l10n.param.generator.freq_weight"
+      display_name: "@key:l10n.param.generator.freq_weight"
       typ: "f64"
       default: 1.0
   outputs: []
@@ -249,39 +249,39 @@ element.generator.star:
           freq_weight: "freq_weight"
   params:
     - name: "flux"
-      display_name: "l10n.param.generator.flux"
+      display_name: "@key:l10n.param.generator.flux"
       typ: "f64"
       default: 1.0
     - name: "p"
-      display_name: "l10n.param.generator.p"
+      display_name: "@key:l10n.param.generator.p"
       typ: "u32"
       default: 1
     - name: "j"
-      display_name: "l10n.param.generator.j"
+      display_name: "@key:l10n.param.generator.j"
       typ: "f64"
       default: 1.0
     - name: "d"
-      display_name: "l10n.param.generator.d"
+      display_name: "@key:l10n.param.generator.d"
       typ: "f64"
       default: 0.0
     - name: "k_g"
-      display_name: "l10n.param.generator.k_g"
+      display_name: "@key:l10n.param.generator.k_g"
       typ: "f64"
       default: 0.0
     - name: "p_m"
-      display_name: "l10n.param.generator.p_m"
+      display_name: "@key:l10n.param.generator.p_m"
       typ: "f64"
       default: 0.0
     - name: "t_max"
-      display_name: "l10n.param.generator.t_max"
+      display_name: "@key:l10n.param.generator.t_max"
       typ: "f64"
       default: 0.0
     - name: "omega_ref"
-      display_name: "l10n.param.generator.omega_ref"
+      display_name: "@key:l10n.param.generator.omega_ref"
       typ: "f64"
       default: 0.0
     - name: "freq_weight"
-      display_name: "l10n.param.generator.freq_weight"
+      display_name: "@key:l10n.param.generator.freq_weight"
       typ: "f64"
       default: 1.0
   outputs: []
@@ -306,7 +306,7 @@ element.grounding:
         net: 0
   params:
     - name: "resistance"
-      display_name: "l10n.param.grounding.resistance"
+      display_name: "@key:l10n.param.grounding.resistance"
       typ: "f64"
       default: 0.0
       min: 0.0
@@ -391,17 +391,17 @@ element.transformer.dyn11:
         l0_mat: "[[(((ratio * sqrt(3.0)) * (ratio * sqrt(3.0))) * (1.0 + leakage)), 0.0, 0.0, (ratio * sqrt(3.0)), 0.0, 0.0], [0.0, (((ratio * sqrt(3.0)) * (ratio * sqrt(3.0))) * (1.0 + leakage)), 0.0, 0.0, (ratio * sqrt(3.0)), 0.0], [0.0, 0.0, (((ratio * sqrt(3.0)) * (ratio * sqrt(3.0))) * (1.0 + leakage)), 0.0, 0.0, (ratio * sqrt(3.0))], [(ratio * sqrt(3.0)), 0.0, 0.0, (1.0 + leakage), 0.0, 0.0], [0.0, (ratio * sqrt(3.0)), 0.0, 0.0, (1.0 + leakage), 0.0], [0.0, 0.0, (ratio * sqrt(3.0)), 0.0, 0.0, (1.0 + leakage)]]"
   params:
     - name: "ratio"
-      display_name: "l10n.param.transformer.ratio"
+      display_name: "@key:l10n.param.transformer.ratio"
       typ: "f64"
       default: 10.0
       min: 0.001
     - name: "leakage"
-      display_name: "l10n.param.transformer.leakage"
+      display_name: "@key:l10n.param.transformer.leakage"
       typ: "f64"
       default: 0.05
       min: 0.0
     - name: "magnetizing"
-      display_name: "l10n.param.transformer.magnetizing"
+      display_name: "@key:l10n.param.transformer.magnetizing"
       typ: "f64"
       default: 1.0
       min: 0.0001

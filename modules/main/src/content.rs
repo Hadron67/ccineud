@@ -17,9 +17,9 @@ use ccineud_common::registry::tile::MapPreset;
 use ccineud_common::registry::{
     BehaviorPack, ContentHash, ContentIssue, ContentIssueCode, SCHEMA_VERSION,
 };
-use ccineud_pack::error::PackError;
-use ccineud_pack::loader::{Load, Loader, NodeId};
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::error::PackError;
+use ccineud_resources::loader::{Load, Loader, NodeId};
+use ccineud_resources::registry::RegistryId;
 
 /// One named behavior pack.
 #[derive(Clone, Debug)]
@@ -104,7 +104,7 @@ const BEHAVIOR_PACK_FIELDS: [&str; 8] = [
 const BEHAVIOR_TABLE_FIELDS: [&str; 5] = ["tag", "tiles", "map_preset", "element_def", "line_def"];
 
 fn manifest_field(
-    loader: &Loader<BehaviorContext>,
+    loader: &Loader,
     node: NodeId,
     fields: &[(Box<str>, NodeId)],
     name: &str,
@@ -116,11 +116,7 @@ fn manifest_field(
         .ok_or_else(|| loader.error(node, format!("missing field `{name}`")))
 }
 
-fn require_direct(
-    loader: &Loader<BehaviorContext>,
-    node: NodeId,
-    name: &str,
-) -> Result<(), PackError> {
+fn require_direct(loader: &Loader, node: NodeId, name: &str) -> Result<(), PackError> {
     if loader.file_ref_path(node).is_some() {
         return Err(loader.error(
             node,
@@ -131,7 +127,11 @@ fn require_direct(
 }
 
 impl Load<BehaviorContext> for BehaviorPackFile {
-    fn load(node: NodeId, loader: &mut Loader<BehaviorContext>) -> Result<Self, PackError> {
+    fn load(
+        node: NodeId,
+        loader: &mut Loader,
+        ctx: &mut BehaviorContext,
+    ) -> Result<Self, PackError> {
         let fields = loader.mapping(node)?;
         for (key, value) in &fields {
             if !BEHAVIOR_PACK_FIELDS.contains(&key.as_ref()) {
@@ -160,12 +160,12 @@ impl Load<BehaviorContext> for BehaviorPackFile {
         let default_key = match default_node {
             Some(node) => {
                 require_direct(loader, node, "default_preset")?;
-                Some(loader.string(node)?)
+                Some(loader.key_reference(node)?)
             }
             None => None,
         };
         let view = loader.mapping_subset(node, &BEHAVIOR_TABLE_FIELDS)?;
-        let behavior: BehaviorPack = loader.load(view)?;
+        let behavior: BehaviorPack = loader.load(view, ctx)?;
         let default_preset = match (default_key, default_node) {
             (Some(key), Some(node)) => match behavior.map_preset.find(&key) {
                 Some(id) => Some(id),
@@ -209,7 +209,7 @@ impl ContentProvider for PackProvider {
     fn load(&mut self) -> Result<Vec<ContentPack>, ContentLoadError> {
         let mut packs = Vec::with_capacity(self.archives.len());
         for bytes in &self.archives {
-            let entry: BehaviorPackFile = ccineud_pack::load(bytes, BehaviorContext::new())
+            let entry: BehaviorPackFile = ccineud_resources::load(bytes, BehaviorContext::new())
                 .map_err(ContentLoadError::Pack)?;
             packs.push(ContentPack {
                 name: entry.name,
@@ -320,7 +320,7 @@ pub fn find_pack<'a>(packs: &'a [ContentPack], name: &str) -> Option<&'a Content
 #[cfg(test)]
 mod tests {
     use ccineud_common::registry::{ContentHash, ContentIssueCode, SCHEMA_VERSION};
-    use ccineud_pack::registry::RegistryId;
+    use ccineud_resources::registry::RegistryId;
 
     use super::{preset_infos, validate_packs, ContentLoadError, ContentProvider, PackProvider};
 
@@ -424,17 +424,18 @@ mod tests {
         }
         inline_manifest.push_str("line_def: []\n");
         let split_manifest = "format: 1\nname: builtin\ntag: []\ntiles: []\nmap_preset: []\nelement_def:\n  - \"@file:elements/element.a.yml\"\nline_def: []\n";
-        let inline = ccineud_pack::zip::write_stored(&[("pack.yml", inline_manifest.as_bytes())])
-            .expect("inline archive");
-        let split = ccineud_pack::zip::write_stored(&[
+        let inline =
+            ccineud_resources::zip::write_stored(&[("pack.yml", inline_manifest.as_bytes())])
+                .expect("inline archive");
+        let split = ccineud_resources::zip::write_stored(&[
             ("pack.yml", split_manifest.as_bytes()),
             ("elements/element.a.yml", element_body.as_bytes()),
         ])
         .expect("split archive");
         let first: super::BehaviorPackFile =
-            ccineud_pack::load(&inline, BehaviorContext::new()).expect("inline pack loads");
+            ccineud_resources::load(&inline, BehaviorContext::new()).expect("inline pack loads");
         let second: super::BehaviorPackFile =
-            ccineud_pack::load(&split, BehaviorContext::new()).expect("split pack loads");
+            ccineud_resources::load(&split, BehaviorContext::new()).expect("split pack loads");
         assert_eq!(first.behavior.content_hash, second.behavior.content_hash);
         assert_eq!(
             first.behavior.element_def.keys().collect::<Vec<_>>(),

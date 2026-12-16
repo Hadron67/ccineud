@@ -2961,7 +2961,7 @@ mod tests {
     use ccineud_core::model::ElementData;
     use ccineud_core::scheme::Scheme;
     use ccineud_core::world::Circuit;
-    use ccineud_pack::registry::RegistryBuilder;
+    use ccineud_resources::registry::RegistryBuilder;
     use ccineud_util::id::Id;
 
     use super::{CircuitBindings, OutputTarget, StepControl, WorldCircuit};

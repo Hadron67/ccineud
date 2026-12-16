@@ -12,14 +12,15 @@
 //! them.
 //!
 //! A [`ResourcePack`] holds the rendering resources: localization entries,
-//! element metadata, single-line models and 3D models. It is owned globally by
-//! the client, may be rebuilt or reloaded at any time, and is never part of a
-//! world, a save or the server protocol. Definitions address resources through
-//! [`RegistryKey`] stable keys, so a reload never invalidates a definition;
-//! [`RegistryId`] indices are only valid inside one built registry. Element
-//! resources use the same stable key as the element definition: the client binds
-//! `element_meta`, `one_line_model` and `model` automatically, so [`ElementDef`] itself
-//! stores none of them.
+//! element metadata, single-line model metadata, 3D model metadata, SVG symbol
+//! shapes and expanded model geometry. It is owned globally by the client, may
+//! be rebuilt or reloaded at any time, and is never part of a world, a save or
+//! the server protocol. Definitions address resources through [`RegistryKey`]
+//! stable keys across containers, or through [`RegistryId`] slots inside one
+//! loaded resource pack; model metadata references its drawing and geometry by
+//! slot. Element resources use the same stable key as the element definition:
+//! the client binds `element_meta`, `one_line_model` and `model` automatically,
+//! so [`ElementDef`] itself stores none of them.
 //!
 //! Determinism contract: every table is keyed by a stable ASCII key and stored
 //! in ascending key order, so the same content source always produces the same
@@ -27,7 +28,6 @@
 //! bit pattern. Content that builds differently on two runs or two platforms is
 //! a bug in the content source, not a valid variation.
 
-use ccineud_pack_macros::Load as DeriveLoad;
 use std::cmp::Ordering;
 use std::convert::Infallible;
 use std::fmt;
@@ -43,7 +43,9 @@ pub mod symbol;
 pub mod tag;
 pub mod tile;
 
-use ccineud_pack::registry::Registry;
+use ccineud_resources::geometry::ModelGeometry;
+use ccineud_resources::registry::{Registry, RegistryId};
+use ccineud_resources::shape::SymbolShape;
 use ccineud_util::io::{Decode, Encode, Error as CodecError};
 use ccineud_util::str::Str;
 use element::{
@@ -1210,7 +1212,7 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// `element.bus` of `element_meta`, `one_line_model` and `model` belongs to
 /// `BehaviorPack::element_def["element.bus"]`. The client resolves all three
 /// automatically.
-#[derive(Clone, Debug, PartialEq, DeriveLoad)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResourcePack {
     /// Localization entries referenced by behavior definitions and element
     /// metadata.
@@ -1224,6 +1226,10 @@ pub struct ResourcePack {
     /// 3D map models with terminal and waypoint anchors, keyed by the owning
     /// element definition's stable key.
     pub model: Registry<Model3DDef>,
+    /// Drawing content parsed from SVG files, keyed by file stem.
+    pub symbol_shape: Registry<SymbolShape>,
+    /// Expanded meshes parsed from GLB files, keyed by file stem.
+    pub model_geometry: Registry<ModelGeometry>,
 }
 
 impl Encode for BehaviorPack {
@@ -1249,7 +1255,7 @@ impl Decode for BehaviorPack {
         if schema != SCHEMA_VERSION {
             return Err(CodecError::Malformed);
         }
-        Ok(BehaviorPack {
+        let pack = BehaviorPack {
             schema,
             content_hash: ContentHash::decode(source)?,
             tag: Registry::<TagDef>::decode(source)?,
@@ -1257,7 +1263,27 @@ impl Decode for BehaviorPack {
             map_preset: Registry::<MapPreset>::decode(source)?,
             element_def: Registry::<ElementDef>::decode(source)?,
             line_def: Registry::<LineDef>::decode(source)?,
-        })
+        };
+        let tag_count = pack.tag.len() as u32;
+        let tags_ok = |set: &TagSet| set.sorted().iter().all(|id| id.index() < tag_count);
+        let mut valid = pack.tiles.iter().all(|(_, tile)| tags_ok(&tile.def.tags));
+        valid &= pack
+            .element_def
+            .iter()
+            .all(|(_, element)| tags_ok(&element.tags));
+        valid &= pack.line_def.iter().all(|(_, line)| tags_ok(&line.tags));
+        let state_count = pack.tiles.state_count();
+        for (_, preset) in pack.map_preset.iter() {
+            for region in &preset.regions {
+                if let TileSource::Fixed(state) = region.source {
+                    valid &= state.index() < state_count;
+                }
+            }
+        }
+        if !valid {
+            return Err(CodecError::Malformed);
+        }
+        Ok(pack)
     }
 }
 
@@ -1269,7 +1295,9 @@ impl Encode for ResourcePack {
         self.l10n.encode(sink)?;
         self.element_meta.encode(sink)?;
         self.one_line_model.encode(sink)?;
-        self.model.encode(sink)
+        self.model.encode(sink)?;
+        self.symbol_shape.encode(sink)?;
+        self.model_geometry.encode(sink)
     }
 }
 
@@ -1277,12 +1305,50 @@ impl Decode for ResourcePack {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(ResourcePack {
+        let pack = ResourcePack {
             l10n: Registry::<L10nKey>::decode(source)?,
             element_meta: Registry::<ElementMeta>::decode(source)?,
             one_line_model: Registry::<OneLineModelDef>::decode(source)?,
             model: Registry::<Model3DDef>::decode(source)?,
-        })
+            symbol_shape: Registry::<SymbolShape>::decode(source)?,
+            model_geometry: Registry::<ModelGeometry>::decode(source)?,
+        };
+        let l10n_len = pack.l10n.len() as u32;
+        let shape_len = pack.symbol_shape.len() as u32;
+        let geometry_len = pack.model_geometry.len() as u32;
+        let l10n_ok = |id: RegistryId<L10nKey>| id.index() < l10n_len;
+        let mut valid = true;
+        for (_, meta) in pack.element_meta.iter() {
+            valid &= l10n_ok(meta.name) && l10n_ok(meta.desc);
+        }
+        for (_, model) in pack.one_line_model.iter() {
+            valid &= l10n_ok(model.name);
+            for variant in &model.variants {
+                valid &= variant.drawing.index() < shape_len;
+                let Some(shape) = pack.symbol_shape.get(variant.drawing) else {
+                    valid = false;
+                    continue;
+                };
+                for (label_id, label) in &variant.labels {
+                    let text_exists = shape.draw_insts.iter().any(|inst| {
+                        matches!(inst, ccineud_resources::shape::DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
+                    });
+                    valid &= text_exists;
+                    for part in &label.parts {
+                        if let crate::registry::symbol::TextPart::L10n(id) = part {
+                            valid &= l10n_ok(*id);
+                        }
+                    }
+                }
+            }
+        }
+        for (_, model) in pack.model.iter() {
+            valid &= l10n_ok(model.name) && model.geometry.index() < geometry_len;
+        }
+        if !valid {
+            return Err(CodecError::Malformed);
+        }
+        Ok(pack)
     }
 }
 
@@ -1369,7 +1435,7 @@ mod tests {
     };
     use super::{L10nKey, Registry, RegistryKey, TagDef};
     use crate::registry::tag::TagSet;
-    use ccineud_pack::registry::{RegistryBuildError, RegistryBuilder};
+    use ccineud_resources::registry::{RegistryBuildError, RegistryBuilder};
 
     use crate::registry::{BehaviorPack, ContentHash};
 

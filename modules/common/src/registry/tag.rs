@@ -5,11 +5,11 @@
 //! no rule change. The stable key of a tag is the identifier; its payload is the
 //! localized description.
 
-use ccineud_pack_macros::Load as DeriveLoad;
+use ccineud_resources_macros::Load as DeriveLoad;
 use std::collections::HashSet;
 
 use crate::registry::{L10nKey, RegistryKey};
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::registry::RegistryId;
 
 /// Tag definition: a stable key plus its displayed description.
 ///

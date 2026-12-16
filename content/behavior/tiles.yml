@@ -1,5 +1,5 @@
 tile.grassland:
-  display_name: "l10n.tile.grassland.name"
+  display_name: "@key:l10n.tile.grassland.name"
   color:
     - 96
     - 140
@@ -8,7 +8,7 @@ tile.grassland:
   tile_states: 1
   tags: []
 tile.water:
-  display_name: "l10n.tile.water.name"
+  display_name: "@key:l10n.tile.water.name"
   color:
     - 64
     - 112

@@ -1,83 +1,42 @@
-//! Single-line diagram symbols: the SVG-like vector art render draws in the
-//! single-line view.
+//! Single-line diagram symbols: the drawing metadata and port anchors the
+//! single-line view uses.
 //!
-//! Symbols belong to the client's [`crate::registry::ResourcePack`] and are keyed
-//! by the stable key of the element definition they represent; the behavior pack
-//! stores no symbol reference.
+//! A symbol model belongs to the client's [`crate::registry::ResourcePack`] and
+//! is keyed by the stable key of the element definition it represents. The
+//! actual drawing instructions live in the resource layer's `symbol_shape`
+//! table (parsed from SVG files); a variant references them through a
+//! [`RegistryId`], optionally overrides text element parts through `labels`,
+//! carries its port anchors and its computed bounds.
 //!
-//! A symbol is authored as a *display list* of drawing instructions, in the spirit
-//! of SVG but without a document tree: render replays the list with one current
-//! path and two optional paints. That is enough for schematic art (buses, breaker
-//! squares, disconnector blades, transformer circles, ground symbols) while
-//! keeping the format trivial to hash, compare and serialize.
-//!
-//! Replay contract:
-//! * instructions apply in order; `BeginPath` opens a path and sets its paints,
-//!   `MoveTo`/`LineTo` extend it, and `EndPath` closes the sub-list. A path is
-//!   filled as if it were closed; `Circle` and `Text` are self-contained and may
-//!   appear inside or outside a path;
-//! * coordinates are symbol-local metres, stroke widths are metres as well, so a
-//!   symbol scales uniformly with the camera; render may clamp the width to a
-//!   device-pixel minimum;
-//! * `BeginPath` and `EndPath` are balanced, and no `MoveTo`/`LineTo` appears
-//!   outside a path;
-//! * text is a template of localized literals and expression-valued parts,
-//!   never a hard-coded string, so one symbol serves all instances of a
-//!   definition and render keeps the localization table;
-//!
-//! A symbol is a list of variants; each variant is a display list plus one anchor
-//! per external port of the owning definition. Render only replays the list and
-//! picks a variant: it never invents geometry and never branches on the element
-//! type.
-//!
-//! Variant selection contract: variants are tried in declaration order, the first
-//! whose `predicate` evaluates to true wins, and the last variant must have
-//! `predicate == None` so that a symbol is always renderable. The predicate is
-//! evaluated against the element's parameters and declared output values.
+//! Variant selection contract: variants are tried in declaration order, the
+//! first whose `predicate` evaluates to true wins, and the last variant must
+//! have `predicate == None` so that a symbol is always renderable. The
+//! predicate is evaluated against the element's parameters and declared output
+//! values.
 
-use ccineud_pack_macros::Load as DeriveLoad;
+use ccineud_resources::registry::RegistryId;
+use ccineud_resources::shape::SymbolShape;
+use ccineud_resources_macros::Load as DeriveLoad;
 use ccineud_util::io::Error as CodecError;
-use ccineud_util::math::{Rect, Rgba, Vec2};
+use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
 use crate::expression::Function;
 
 use super::L10nKey;
-use super::RegistryKey;
-
-/// Horizontal alignment of a text primitive.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveLoad)]
-pub enum TextAlign {
-    /// Left edge at the anchor.
-    Left,
-    /// Centred on the anchor.
-    Center,
-    /// Right edge at the anchor.
-    Right,
-}
-
-/// Stroke paint of one path or circle.
-///
-/// `width` is in symbol-local metres and must be positive and finite.
-#[derive(Copy, Clone, Debug, PartialEq, DeriveLoad)]
-pub struct StrokeStyle {
-    /// Stroke colour.
-    pub color: Rgba,
-    /// Stroke width in metres.
-    pub width: f32,
-}
 
 /// One part of a symbol text label.
 ///
-/// A label is composed at draw time: literals are localized through
-/// [`L10nKey`] and expression parts are evaluated and formatted. The expression
-/// language therefore never concatenates strings by itself.
+/// A label is composed at draw time: literals are copied unchanged, localized
+/// parts resolve through the localized table, and expression parts are
+/// evaluated and formatted. The expression language therefore never
+/// concatenates strings by itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextPart {
     /// Literal text.
     Literal(Str),
-    /// Localized text, with args
-    L10n(Str),
+    /// Localized text by resource table slot.
+    L10n(RegistryId<L10nKey>),
     /// Numeric expression formatted with a fixed number of decimals.
     Number {
         /// Single-output numeric program.
@@ -92,70 +51,11 @@ pub enum TextPart {
     },
 }
 
-/// A symbol text label: localized literals interleaved with expression values.
+/// A symbol text label: localized and expression-valued parts.
 #[derive(Clone, Debug, Default, PartialEq, DeriveLoad)]
 pub struct TextLabel {
     /// Parts in drawing order.
     pub parts: Vec<TextPart>,
-}
-
-/// One instruction of a symbol's display list.
-///
-/// The variants mirror SVG's `<path>`, `<circle>` and `<text>` elements, except
-/// that a path is built incrementally between [`DrawInst::BeginPath`] and
-/// [`DrawInst::EndPath`] instead of being one `d` attribute.
-#[derive(Clone, Debug, PartialEq, DeriveLoad)]
-pub enum DrawInst {
-    /// Opens a path and sets its paints.
-    ///
-    /// A path with no paint is legal (it draws nothing); a path with neither
-    /// stroke nor fill is dropped by render.
-    BeginPath {
-        /// Stroke paint, when the outline is drawn.
-        stroke: Option<StrokeStyle>,
-        /// Fill paint, when the interior is filled.
-        fill: Option<Rgba>,
-    },
-    /// Closes the current path.
-    EndPath,
-    /// Starts a new subpath at `to`.
-    MoveTo(Vec2<f32>),
-    /// Appends a straight segment to the current subpath.
-    LineTo(Vec2<f32>),
-    /// Filled and/or stroked circle, self-contained.
-    Circle {
-        /// Centre in symbol-local metres.
-        centre: Vec2<f32>,
-        /// Radius in metres; must be positive.
-        radius: f32,
-        /// Stroke paint, when the outline is drawn.
-        stroke: Option<StrokeStyle>,
-        /// Fill paint, when the interior is filled.
-        fill: Option<Rgba>,
-    },
-    /// One text label.
-    Text {
-        /// Anchor position.
-        pos: Vec2<f32>,
-        /// Cap height in metres.
-        size: f32,
-        /// Horizontal alignment.
-        align: TextAlign,
-        /// Localized literals and expression-valued parts.
-        label: TextLabel,
-        /// Colour.
-        color: Rgba,
-    },
-}
-
-/// One display list of a symbol variant.
-///
-/// The instructions are stored in replay order; the list is never empty for a
-/// renderable variant, and its `BeginPath`/`EndPath` pairs are balanced.
-#[derive(Clone, Debug, Default, PartialEq, DeriveLoad)]
-pub struct SymbolShape {
-    /// Instructions in replay order.
-    pub draw_insts: Vec<DrawInst>,
 }
 
 /// Where one external port of the owning definition attaches to the symbol.
@@ -177,12 +77,13 @@ pub struct SymbolVariant {
     /// Selector; `None` marks the unconditional fallback variant, which must be
     /// the last one.
     pub predicate: Option<Function>,
-    /// Geometry in replay order.
-    pub shapes: Vec<SymbolShape>,
+    /// Drawing table slot of this variant's [`SymbolShape`].
+    pub drawing: RegistryId<SymbolShape>,
+    /// Text part overrides keyed by SVG text element `id`, sorted by `id`.
+    pub labels: Vec<(Box<str>, TextLabel)>,
     /// Port anchors, one per external port of the owning definition.
     pub ports: Vec<SymbolPort>,
-    /// Bounding box used for hit testing and camera fitting; it must contain
-    /// every shape and anchor.
+    /// Bounding box computed from the referenced drawing and the port anchors.
     pub bounds: Rect,
 }
 
@@ -203,8 +104,8 @@ pub struct PortGroupDef {
 /// variants.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OneLineModelDef {
-    /// Displayed name (used in the content browser).
-    pub name: RegistryKey<L10nKey>,
+    /// Displayed name (resource localization table slot).
+    pub name: RegistryId<L10nKey>,
     /// Variants in selection order; never empty, last has `predicate == None`.
     pub variants: Vec<SymbolVariant>,
     /// Port group index of each external port, in definition port order.
@@ -233,55 +134,7 @@ impl OneLineModelDef {
     }
 }
 
-impl ccineud_util::io::Encode for TextAlign {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            TextAlign::Left => 0u8.encode(sink),
-            TextAlign::Center => 1u8.encode(sink),
-            TextAlign::Right => 2u8.encode(sink),
-        }
-    }
-}
-
-impl ccineud_util::io::Decode for TextAlign {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(TextAlign::Left),
-            1 => Ok(TextAlign::Center),
-            2 => Ok(TextAlign::Right),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-/// Encoded in declaration order: `color`, `width`.
-impl ccineud_util::io::Encode for StrokeStyle {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.color.encode(sink)?;
-        self.width.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for StrokeStyle {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(StrokeStyle {
-            color: Rgba::decode(source)?,
-            width: f32::decode(source)?,
-        })
-    }
-}
-
-/// Variants are numbered in declaration order: `Literal = 0`, `L10n = 1`,
+/// Text parts are numbered in declaration order: `Literal = 0`, `L10n = 1`,
 /// `Number = 2`, `Text = 3`.
 impl ccineud_util::io::Encode for TextPart {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
@@ -293,9 +146,9 @@ impl ccineud_util::io::Encode for TextPart {
                 0u8.encode(sink)?;
                 text.encode(sink)
             }
-            TextPart::L10n(text) => {
+            TextPart::L10n(id) => {
                 1u8.encode(sink)?;
-                text.encode(sink)
+                id.encode(sink)
             }
             TextPart::Number { expr, decimals } => {
                 2u8.encode(sink)?;
@@ -316,7 +169,7 @@ impl ccineud_util::io::Decode for TextPart {
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
         match u8::decode(source)? {
             0 => Ok(TextPart::Literal(Str::decode(source)?)),
-            1 => Ok(TextPart::L10n(Str::decode(source)?)),
+            1 => Ok(TextPart::L10n(RegistryId::<L10nKey>::decode(source)?)),
             2 => Ok(TextPart::Number {
                 expr: Function::decode(source)?,
                 decimals: u8::decode(source)?,
@@ -348,107 +201,6 @@ impl ccineud_util::io::Decode for TextLabel {
     }
 }
 
-/// Variants are numbered in declaration order: `BeginPath = 0`,
-/// `EndPath = 1`, `MoveTo = 2`, `LineTo = 3`, `Circle = 4`, `Text = 5`.
-impl ccineud_util::io::Encode for DrawInst {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            DrawInst::BeginPath { stroke, fill } => {
-                0u8.encode(sink)?;
-                stroke.encode(sink)?;
-                fill.encode(sink)
-            }
-            DrawInst::EndPath => 1u8.encode(sink),
-            DrawInst::MoveTo(to) => {
-                2u8.encode(sink)?;
-                to.encode(sink)
-            }
-            DrawInst::LineTo(to) => {
-                3u8.encode(sink)?;
-                to.encode(sink)
-            }
-            DrawInst::Circle {
-                centre,
-                radius,
-                stroke,
-                fill,
-            } => {
-                4u8.encode(sink)?;
-                centre.encode(sink)?;
-                radius.encode(sink)?;
-                stroke.encode(sink)?;
-                fill.encode(sink)
-            }
-            DrawInst::Text {
-                pos,
-                size,
-                align,
-                label,
-                color,
-            } => {
-                5u8.encode(sink)?;
-                pos.encode(sink)?;
-                size.encode(sink)?;
-                align.encode(sink)?;
-                label.encode(sink)?;
-                color.encode(sink)
-            }
-        }
-    }
-}
-
-impl ccineud_util::io::Decode for DrawInst {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(DrawInst::BeginPath {
-                stroke: Option::<StrokeStyle>::decode(source)?,
-                fill: Option::<Rgba>::decode(source)?,
-            }),
-            1 => Ok(DrawInst::EndPath),
-            2 => Ok(DrawInst::MoveTo(Vec2::decode(source)?)),
-            3 => Ok(DrawInst::LineTo(Vec2::decode(source)?)),
-            4 => Ok(DrawInst::Circle {
-                centre: Vec2::decode(source)?,
-                radius: f32::decode(source)?,
-                stroke: Option::<StrokeStyle>::decode(source)?,
-                fill: Option::<Rgba>::decode(source)?,
-            }),
-            5 => Ok(DrawInst::Text {
-                pos: Vec2::decode(source)?,
-                size: f32::decode(source)?,
-                align: TextAlign::decode(source)?,
-                label: TextLabel::decode(source)?,
-                color: Rgba::decode(source)?,
-            }),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-impl ccineud_util::io::Encode for SymbolShape {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.draw_insts.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for SymbolShape {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(SymbolShape {
-            draw_insts: Vec::decode(source)?,
-        })
-    }
-}
-
 /// Encoded in declaration order: `pos`, `direction`.
 impl ccineud_util::io::Encode for SymbolPort {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
@@ -471,14 +223,21 @@ impl ccineud_util::io::Decode for SymbolPort {
     }
 }
 
-/// Encoded in declaration order: `predicate`, `shapes`, `ports`, `bounds`.
+/// Encoded in declaration order: `predicate`, `drawing`, `labels`, `ports`,
+/// `bounds`.
 impl ccineud_util::io::Encode for SymbolVariant {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
         self.predicate.encode(sink)?;
-        self.shapes.encode(sink)?;
+        self.drawing.encode(sink)?;
+        let count = u32::try_from(self.labels.len()).map_err(|_| CodecError::Unsupported)?;
+        count.encode(sink)?;
+        for (id, label) in &self.labels {
+            id.as_ref().encode(sink)?;
+            label.encode(sink)?;
+        }
         self.ports.encode(sink)?;
         self.bounds.encode(sink)
     }
@@ -488,11 +247,23 @@ impl ccineud_util::io::Decode for SymbolVariant {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let predicate = Option::<Function>::decode(source)?;
+        let drawing = RegistryId::<SymbolShape>::decode(source)?;
+        let count = u32::decode(source)? as usize;
+        let mut labels = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let id = String::decode(source)?.into_boxed_str();
+            let label = TextLabel::decode(source)?;
+            labels.push((id, label));
+        }
+        let ports = Vec::<SymbolPort>::decode(source)?;
+        let bounds = Rect::decode(source)?;
         Ok(SymbolVariant {
-            predicate: Option::<Function>::decode(source)?,
-            shapes: Vec::<SymbolShape>::decode(source)?,
-            ports: Vec::<SymbolPort>::decode(source)?,
-            bounds: Rect::decode(source)?,
+            predicate,
+            drawing,
+            labels,
+            ports,
+            bounds,
         })
     }
 }
@@ -516,7 +287,7 @@ impl ccineud_util::io::Decode for OneLineModelDef {
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
         Ok(OneLineModelDef {
-            name: RegistryKey::<L10nKey>::decode(source)?,
+            name: RegistryId::<L10nKey>::decode(source)?,
             variants: Vec::<SymbolVariant>::decode(source)?,
             port_group: Vec::<u16>::decode(source)?,
             port_group_def: Vec::<PortGroupDef>::decode(source)?,

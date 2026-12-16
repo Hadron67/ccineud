@@ -11,9 +11,10 @@ use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::symbol::OneLineModelDef;
 use ccineud_common::registry::{BehaviorPack, L10nKey, RegistryKey, ResourcePack};
-use ccineud_pack::error::PackError;
-use ccineud_pack::loader::{Load, Loader, NodeId};
-use ccineud_pack::registry::Registry;
+use ccineud_resources::error::PackError;
+use ccineud_resources::geometry::ModelGeometry;
+use ccineud_resources::loader::{Load, Loader, NodeId};
+use ccineud_resources::shape::SymbolShape;
 
 /// The current resource pack.
 pub struct Resources {
@@ -55,6 +56,11 @@ impl Resources {
         self.pack.l10n.resolve(key).map(L10nKey::as_str)
     }
 
+    /// Localized text of a resource table slot.
+    pub fn l10n_text(&self, id: ccineud_resources::registry::RegistryId<L10nKey>) -> Option<&str> {
+        self.pack.l10n.get(id).map(L10nKey::as_str)
+    }
+
     /// Display metadata of the element definition named by its stable key.
     pub fn element_meta(&self, key: &str) -> Option<&ElementMeta> {
         let id = self.pack.element_meta.find(key)?;
@@ -67,10 +73,26 @@ impl Resources {
         self.pack.one_line_model.get(id)
     }
 
+    /// Drawing data addressed by a variant's `drawing` handle.
+    pub fn symbol_shape(
+        &self,
+        id: ccineud_resources::registry::RegistryId<SymbolShape>,
+    ) -> Option<&SymbolShape> {
+        self.pack.symbol_shape.get(id)
+    }
+
     /// 3D model of the element definition named by its stable key.
     pub fn model(&self, key: &str) -> Option<&Model3DDef> {
         let id = self.pack.model.find(key)?;
         self.pack.model.get(id)
+    }
+
+    /// Expanded mesh addressed by a model's `geometry` handle.
+    pub fn model_geometry(
+        &self,
+        id: ccineud_resources::registry::RegistryId<ModelGeometry>,
+    ) -> Option<&ModelGeometry> {
+        self.pack.model_geometry.get(id)
     }
 }
 
@@ -80,13 +102,27 @@ pub struct ResourcePackFile {
     pub pack: ResourcePack,
 }
 
-const RESOURCE_PACK_FIELDS: [&str; 5] =
-    ["format", "l10n", "element_meta", "one_line_model", "model"];
+const RESOURCE_PACK_FIELDS: [&str; 7] = [
+    "format",
+    "l10n",
+    "element_meta",
+    "one_line_model",
+    "model",
+    "symbol_shape",
+    "model_geometry",
+];
 
-const RESOURCE_TABLE_FIELDS: [&str; 4] = ["l10n", "element_meta", "one_line_model", "model"];
+const RESOURCE_TABLE_FIELDS: [&str; 6] = [
+    "l10n",
+    "element_meta",
+    "one_line_model",
+    "model",
+    "symbol_shape",
+    "model_geometry",
+];
 
 fn manifest_field(
-    loader: &Loader<ResourceContext<'_>>,
+    loader: &Loader,
     node: NodeId,
     fields: &[(Box<str>, NodeId)],
     name: &str,
@@ -99,7 +135,11 @@ fn manifest_field(
 }
 
 impl<'a> Load<ResourceContext<'a>> for ResourcePackFile {
-    fn load(node: NodeId, loader: &mut Loader<ResourceContext<'a>>) -> Result<Self, PackError> {
+    fn load(
+        node: NodeId,
+        loader: &mut Loader,
+        ctx: &mut ResourceContext<'a>,
+    ) -> Result<Self, PackError> {
         let fields = loader.mapping(node)?;
         for (key, value) in &fields {
             if !RESOURCE_PACK_FIELDS.contains(&key.as_ref()) {
@@ -114,36 +154,27 @@ impl<'a> Load<ResourceContext<'a>> for ResourcePackFile {
             ));
         }
         let format = loader.u32(format_node)?;
-        if format != 1 {
+        if format != 2 {
             return Err(loader.error(
                 format_node,
-                format!("unsupported resource pack format {format}; expected 1"),
+                format!("unsupported resource pack format {format}; expected 2"),
             ));
         }
         for name in RESOURCE_TABLE_FIELDS {
-            let _ = manifest_field(loader, node, &fields, name)?;
-        }
-        let pack = if loader.context().has_interface() {
-            let view = loader.mapping_subset(node, &RESOURCE_TABLE_FIELDS)?;
-            loader.load::<ResourcePack>(view)?
-        } else {
-            let l10n =
-                loader.load::<Registry<L10nKey>>(manifest_field(loader, node, &fields, "l10n")?)?;
-            let element_meta = loader.load::<Registry<ElementMeta>>(manifest_field(
-                loader,
-                node,
-                &fields,
-                "element_meta",
-            )?)?;
-            let model = loader
-                .load::<Registry<Model3DDef>>(manifest_field(loader, node, &fields, "model")?)?;
-            ResourcePack {
-                l10n,
-                element_meta,
-                one_line_model: Registry::default(),
-                model,
+            let node = manifest_field(loader, node, &fields, name)?;
+            if matches!(name, "symbol_shape" | "model_geometry")
+                && loader.file_ref_path(node).is_some()
+            {
+                return Err(loader.error(
+                    node,
+                    format!(
+                        "manifest field `{name}` must be written directly as `@dir:...`, not as a file reference"
+                    ),
+                ));
             }
-        };
+        }
+        let view = loader.mapping_subset(node, &RESOURCE_TABLE_FIELDS)?;
+        let pack = loader.load::<ResourcePack, ResourceContext<'a>>(view, ctx)?;
         Ok(ResourcePackFile { pack })
     }
 }
@@ -151,7 +182,7 @@ impl<'a> Load<ResourceContext<'a>> for ResourcePackFile {
 /// Loads the resource pack tables that do not need a behavior interface.
 pub fn load_resource_pack_base(bytes: &[u8]) -> Result<ResourcePack, PackError> {
     let context = ResourceContext::new(None);
-    let file: ResourcePackFile = ccineud_pack::load(bytes, context)?;
+    let file: ResourcePackFile = ccineud_resources::load(bytes, context)?;
     Ok(file.pack)
 }
 
@@ -161,7 +192,7 @@ pub fn load_resource_pack(
     behavior: &BehaviorPack,
 ) -> Result<ResourcePack, PackError> {
     let context = ResourceContext::new(Some(&behavior.element_def));
-    let file: ResourcePackFile = ccineud_pack::load(bytes, context)?;
+    let file: ResourcePackFile = ccineud_resources::load(bytes, context)?;
     Ok(file.pack)
 }
 
@@ -172,7 +203,7 @@ mod tests {
 
     use ccineud_common::load::BehaviorContext;
     use ccineud_common::registry::BehaviorPack;
-    use ccineud_pack::zip::write_stored;
+    use ccineud_resources::zip::write_stored;
 
     use super::{load_resource_pack, load_resource_pack_base, ResourcePackFile};
     use crate::resources::Resources;
@@ -214,7 +245,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/behavior");
         let manifest = b"tag: \"@file:tags.yml\"\ntiles: \"@file:tiles.yml\"\nmap_preset: \"@file:presets.yml\"\nelement_def: \"@file:elements.yml\"\nline_def: \"@file:lines.yml\"\n";
         let bytes = pack_entries(&root, Some(("pack.yml", manifest.to_vec())));
-        ccineud_pack::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
+        ccineud_resources::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
             .expect("behavior pack loads")
     }
 
@@ -231,6 +262,8 @@ mod tests {
         assert!(!base.l10n.is_empty());
         assert!(!base.element_meta.is_empty());
         assert!(!base.model.is_empty());
+        assert!(!base.symbol_shape.is_empty());
+        assert!(!base.model_geometry.is_empty());
 
         let behavior = behavior_pack();
         let full = load_resource_pack(&bytes, &behavior).expect("full resource pack loads");
@@ -247,11 +280,121 @@ mod tests {
     }
 
     #[test]
+    fn resource_manifest_requires_format_two_and_direct_asset_directories() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
+        let format_one = b"format: 1\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@file:one-line.yml\"\nmodel: \"@file:models.yml\"\nsymbol_shape: \"@dir:symbols\"\nmodel_geometry: \"@dir:meshes\"\n";
+        let bytes = pack_entries(&root, Some(("pack.yml", format_one.to_vec())));
+        let error = load_resource_pack_base(&bytes).expect_err("format 1 is rejected");
+        assert!(error.message.contains("expected 2"));
+
+        let file_ref = b"format: 2\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@file:one-line.yml\"\nmodel: \"@file:models.yml\"\nsymbol_shape: \"@file:symbols.yml\"\nmodel_geometry: \"@dir:meshes\"\n";
+        let bytes = pack_entries(&root, Some(("pack.yml", file_ref.to_vec())));
+        let error =
+            load_resource_pack_base(&bytes).expect_err("@dir field cannot be a file reference");
+        assert!(error.message.contains("directly"));
+
+        let bad_extension = pack_entries(&root, Some(("symbols/bad.png", b"not an svg".to_vec())));
+        let error =
+            load_resource_pack_base(&bad_extension).expect_err("unknown extension is rejected");
+        assert!(error.message.contains(".svg"));
+
+        let nested = pack_entries(&root, Some(("symbols/sub/nested.svg", b"<svg/>".to_vec())));
+        let error = load_resource_pack_base(&nested).expect_err("subdirectory is rejected");
+        assert!(error.message.contains("subdirectory"));
+    }
+
+    #[test]
+    fn resource_metadata_missing_l10n_target_fails_at_load() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
+        let meta = "element.breaker:\n  name: \"@key:l10n.missing.entry\"\n  desc: \"@key:l10n.element.breaker.desc\"\n";
+        let bytes = pack_entries(&root, Some(("element-meta.yml", meta.as_bytes().to_vec())));
+        let error = load_resource_pack_base(&bytes).expect_err("missing localization target fails");
+        assert!(error.message.contains("l10n.missing.entry"));
+        assert!(error.message.contains("l10n"));
+    }
+
+    #[test]
+    fn migrated_builtin_assets_keep_bounds_labels_and_geometry() {
+        use ccineud_common::registry::symbol::TextPart;
+        use ccineud_resources::shape::DrawInst;
+        use ccineud_util::io::{Decode, Encode};
+        use ccineud_util::math::Rgba;
+
+        let bytes = resource_archive();
+        let behavior = behavior_pack();
+        let pack = load_resource_pack(&bytes, &behavior).expect("full pack loads");
+        assert_eq!(pack.symbol_shape.len(), 15);
+        assert_eq!(pack.model_geometry.len(), 9);
+
+        let breaker = pack
+            .one_line_model
+            .resolve("element.breaker")
+            .expect("symbol");
+        let bounds = breaker.variants[0].bounds;
+        assert!((bounds.min.x + 1.0).abs() < 1e-5);
+        assert!((bounds.min.y + 0.3).abs() < 1e-5);
+        assert!((bounds.max.x - 1.0).abs() < 1e-5);
+        assert!((bounds.max.y - 0.3).abs() < 1e-5);
+
+        let generator = pack
+            .one_line_model
+            .resolve("element.generator")
+            .expect("generator symbol");
+        let variant = &generator.variants[0];
+        let shape = pack
+            .symbol_shape
+            .get(variant.drawing)
+            .expect("drawing exists");
+        let text = shape
+            .draw_insts
+            .iter()
+            .find_map(|inst| match inst {
+                DrawInst::Text { id, text, .. } => Some((id.as_deref(), text.as_ref())),
+                _ => None,
+            })
+            .expect("text instruction");
+        assert_eq!(text, (Some("text0"), "G"));
+        let (_, label) = variant
+            .labels
+            .iter()
+            .find(|(id, _)| id.as_ref() == "text0")
+            .expect("label override");
+        match &label.parts[0] {
+            TextPart::L10n(id) => {
+                assert_eq!(pack.l10n.key_of(*id), Some("l10n.symbol.generator.glyph"));
+            }
+            other => panic!("unexpected label part {other:?}"),
+        }
+
+        let model = pack.model.resolve("element.breaker").expect("model");
+        assert!((model.bounds.lower.z).abs() < 1e-5);
+        assert!((model.bounds.upper.z - 1.61).abs() < 1e-4);
+        let geometry = pack
+            .model_geometry
+            .get(model.geometry)
+            .expect("geometry exists");
+        assert_eq!(geometry.triangles.len(), 176);
+        assert!(geometry
+            .triangles
+            .iter()
+            .any(|triangle| triangle.color == Rgba::rgb(150, 152, 148)));
+        assert!(geometry
+            .triangles
+            .iter()
+            .any(|triangle| triangle.color == Rgba::rgb(113, 114, 111)));
+
+        let encoded = pack.to_bytes().expect("resource pack encodes");
+        let decoded = ccineud_common::registry::ResourcePack::from_bytes(&encoded)
+            .expect("resource pack decodes");
+        assert_eq!(decoded, pack);
+    }
+
+    #[test]
     fn resource_manifest_rejects_file_references_for_format() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
-        let manifest = b"format: \"@file:other.yml\"\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@file:one-line.yml\"\nmodel: \"@file:models.yml\"\n";
+        let manifest = b"format: \"@file:other.yml\"\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@file:one-line.yml\"\nmodel: \"@file:models.yml\"\nsymbol_shape: \"@dir:symbols\"\nmodel_geometry: \"@dir:meshes\"\n";
         let bytes = pack_entries(&root, Some(("pack.yml", manifest.to_vec())));
-        let result = ccineud_pack::load::<_, ResourcePackFile>(
+        let result = ccineud_resources::load::<_, ResourcePackFile>(
             &bytes,
             ccineud_common::load::ResourceContext::new(None),
         );

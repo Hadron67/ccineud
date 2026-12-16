@@ -16,10 +16,11 @@
 
 use ccineud_common::math::{BoundingBox, Transform, Vec3};
 use ccineud_common::registry::element::ElementPort;
-use ccineud_common::registry::model::{Model3DDef, ModelShape};
+use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::tile::{TileRegistry, TileStateId};
 use ccineud_common::world::geometry::{element_port_anchor, line_route};
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
+use ccineud_resources::geometry::ModelGeometry;
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -39,8 +40,6 @@ const PLACEHOLDER_HALF: f32 = 0.3;
 const PORT_FALLBACK_X: f32 = 0.4;
 /// Vertical fallback offset of a port without a model anchor, in metres.
 const PORT_FALLBACK_Z: f32 = 0.5;
-/// Number of sides of a cylindrical model primitive.
-const CYLINDER_SIDES: usize = 16;
 /// Darkening factor of the vertical faces of a model primitive, giving the
 /// unlit flat colours a basic block feel.
 const SIDE_SHADE: f32 = 0.75;
@@ -457,16 +456,22 @@ fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources)
             .element_def
             .key_of(element.proto)
             .and_then(|key| resources.model(key));
-        draw_element_model(host, element.transform, model);
+        let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
+        draw_element_model(host, element.transform, model, geometry);
     }
 }
 
 /// Draws one element's model, or its placeholder box when the model is
 /// missing.
-fn draw_element_model(host: &mut dyn RenderApi, transform: Transform, model: Option<&Model3DDef>) {
-    match model {
-        Some(model) => draw_model(host, transform, model),
-        None => {
+fn draw_element_model(
+    host: &mut dyn RenderApi,
+    transform: Transform,
+    model: Option<&Model3DDef>,
+    geometry: Option<&ModelGeometry>,
+) {
+    match (model, geometry) {
+        (Some(_), Some(geometry)) => draw_model(host, transform, geometry),
+        _ => {
             let mut vertices = Vec::new();
             push_placeholder(&mut vertices, transform);
             draw_triangles(host, &vertices);
@@ -492,57 +497,38 @@ fn draw_placement_preview(
         return;
     };
     let model = resources.model(key);
+    let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
 
     host.set_transform(projection);
     host.set_depth_test(false);
     {
         let mut target = Translucent::new(host, PLACEMENT_PREVIEW_OPACITY);
-        draw_element_model(&mut target, transform, model);
+        draw_element_model(&mut target, transform, model, geometry);
     }
     host.set_depth_test(true);
 }
 
-/// Draws the primitives of one model through the element transform.
+/// Draws one expanded model geometry through the element transform.
 ///
-/// Every triangle primitive is batched into one triangle list and every line
-/// primitive into one line list; the flat colours stay per vertex, and the
-/// vertical faces are darkened by [`SIDE_SHADE`].
-fn draw_model(host: &mut dyn RenderApi, transform: Transform, model: &Model3DDef) {
+/// Every triangle is batched into one triangle list and every line segment
+/// into one line list; the flat colours stay per vertex.
+fn draw_model(host: &mut dyn RenderApi, transform: Transform, geometry: &ModelGeometry) {
     let mut triangles = Vec::new();
     let mut lines = Vec::new();
-    for shape in &model.primitives {
-        match shape {
-            ModelShape::Box {
-                center,
-                size,
-                color,
-            } => push_box(&mut triangles, transform, *center, *size, *color),
-            ModelShape::Cylinder {
-                base,
-                radius,
-                height,
-                color,
-            } => push_cylinder(&mut triangles, transform, *base, *radius, *height, *color),
-            ModelShape::Extrude {
-                outline,
-                base,
-                height,
-                color,
-            } => push_extrude(&mut triangles, transform, outline, *base, *height, *color),
-            ModelShape::Line {
-                from,
-                to,
-                color,
-                // The first version ignores the stroke width: a backend draws
-                // one-pixel lines and a thick quad awaits a later round.
-                width: _,
-            } => push_world_line(
-                &mut lines,
-                transform_world_point(transform, *from),
-                transform_world_point(transform, *to),
-                *color,
-            ),
+    for triangle in &geometry.triangles {
+        for corner in triangle.corners {
+            let point =
+                transform_world_point(transform, Vec3::new(corner[0], corner[1], corner[2]));
+            triangles.push(vertex(point.x, point.y, point.z, triangle.color));
         }
+    }
+    for line in &geometry.lines {
+        let from = transform_world_point(
+            transform,
+            Vec3::new(line.from[0], line.from[1], line.from[2]),
+        );
+        let to = transform_world_point(transform, Vec3::new(line.to[0], line.to[1], line.to[2]));
+        push_world_line(&mut lines, from, to, line.color);
     }
     draw_triangles(host, &triangles);
     if !lines.is_empty() {
@@ -584,95 +570,6 @@ fn push_box(
             corners[indices[2]],
             corners[indices[3]],
             face_color,
-        );
-    }
-}
-
-/// Appends the side quads and the two fans of one transformed upright cylinder.
-fn push_cylinder(
-    vertices: &mut Vec<Vertex>,
-    transform: Transform,
-    base: Vec3<f32>,
-    radius: f32,
-    height: f32,
-    color: Rgba,
-) {
-    if !radius.is_finite() || !height.is_finite() || radius <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let mut bottom = [Vec3::ZERO; CYLINDER_SIDES];
-    let mut top = [Vec3::ZERO; CYLINDER_SIDES];
-    for (index, (bottom, top)) in bottom.iter_mut().zip(top.iter_mut()).enumerate() {
-        let angle = std::f32::consts::TAU * index as f32 / CYLINDER_SIDES as f32;
-        let (sin, cos) = angle.sin_cos();
-        let x = base.x + radius * cos;
-        let y = base.y + radius * sin;
-        *bottom = transform_world_point(transform, Vec3::new(x, y, base.z));
-        *top = transform_world_point(transform, Vec3::new(x, y, base.z + height));
-    }
-    let side = shade(color, SIDE_SHADE);
-    for index in 0..CYLINDER_SIDES {
-        let next = (index + 1) % CYLINDER_SIDES;
-        push_quad(
-            vertices,
-            bottom[index],
-            bottom[next],
-            top[next],
-            top[index],
-            side,
-        );
-    }
-    let bottom_center = transform_world_point(transform, base);
-    let top_center = transform_world_point(transform, Vec3::new(base.x, base.y, base.z + height));
-    for index in 0..CYLINDER_SIDES {
-        let next = (index + 1) % CYLINDER_SIDES;
-        push_triangle(vertices, top_center, top[index], top[next], color);
-        push_triangle(vertices, bottom_center, bottom[next], bottom[index], side);
-    }
-}
-
-/// Appends one transformed vertical extrusion of a closed 2D outline.
-///
-/// The top and bottom caps are fans from the first outline vertex, which is
-/// sufficient for the convex or near-convex outlines the current content
-/// authors; every outline edge contributes one side quad.
-fn push_extrude(
-    vertices: &mut Vec<Vertex>,
-    transform: Transform,
-    outline: &[Vec2<f32>],
-    base: f32,
-    height: f32,
-    color: Rgba,
-) {
-    if outline.len() < 3 || !height.is_finite() || height <= 0.0 {
-        return;
-    }
-    let mut bottom = Vec::with_capacity(outline.len());
-    let mut top = Vec::with_capacity(outline.len());
-    for point in outline {
-        bottom.push(transform_world_point(
-            transform,
-            Vec3::new(point.x, point.y, base),
-        ));
-        top.push(transform_world_point(
-            transform,
-            Vec3::new(point.x, point.y, base + height),
-        ));
-    }
-    let side = shade(color, SIDE_SHADE);
-    for index in 1..outline.len() - 1 {
-        push_triangle(vertices, top[0], top[index], top[index + 1], color);
-        push_triangle(vertices, bottom[0], bottom[index + 1], bottom[index], side);
-    }
-    for index in 0..outline.len() {
-        let next = (index + 1) % outline.len();
-        push_quad(
-            vertices,
-            bottom[index],
-            bottom[next],
-            top[next],
-            top[index],
-            side,
         );
     }
 }
@@ -1119,7 +1016,7 @@ fn element_name<'a>(
     let key = world.behavior_pack().element_def.key_of(element.proto)?;
     if let Some(name) = resources
         .element_meta(key)
-        .and_then(|meta| resources.text(&meta.name))
+        .and_then(|meta| resources.l10n_text(meta.name))
     {
         return Some(name);
     }
@@ -1236,7 +1133,7 @@ mod tests {
     };
     use ccineud_common::world::terrain::TerrainRegion;
     use ccineud_common::world::{ElementPortRef, World};
-    use ccineud_pack::registry::{Registry, RegistryBuilder};
+    use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;
 
@@ -1351,6 +1248,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         })
     }
 
@@ -1392,8 +1291,8 @@ mod tests {
         models.add(
             "test.unit",
             Model3DDef {
-                name: RegistryKey::<L10nKey>::from_lit("l10n.test.unit.model"),
-                primitives: Vec::new(),
+                name: RegistryId::new(0),
+                geometry: RegistryId::new(0),
                 port_defs: vec![ModelPort {
                     position: Vec3::new(0.3, 0.1, 1.5),
                     normal: Vec3::new(1.0, 0.0, 0.0),
@@ -1412,6 +1311,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: models.finish().expect("the test model key is unique"),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         });
         let port = ElementPortRef {
             element,

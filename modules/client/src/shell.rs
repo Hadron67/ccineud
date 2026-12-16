@@ -37,7 +37,7 @@ use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
 use ccineud_common::registry::BehaviorPack;
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line, World};
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::registry::RegistryId;
 use ccineud_ui::tab::{Tab, TabHost};
 use ccineud_ui::{
     Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
@@ -1004,7 +1004,7 @@ fn element_label(resources: &Resources, world: &World, element: Id<Element>) -> 
     key.and_then(|key| {
         resources
             .element_meta(key)
-            .and_then(|meta| resources.text(&meta.name))
+            .and_then(|meta| resources.l10n_text(meta.name))
             .map(|text| text.to_owned())
             .or_else(|| Some(key.to_owned()))
     })
@@ -1538,7 +1538,7 @@ impl GameScreen {
                 key.and_then(|key| {
                     resources
                         .element_meta(key)
-                        .and_then(|meta| resources.text(&meta.name))
+                        .and_then(|meta| resources.l10n_text(meta.name))
                         .map(|text| text.to_owned())
                         .or_else(|| Some(key.to_owned()))
                 })
@@ -2310,7 +2310,7 @@ mod tests {
     };
     use ccineud_common::world::terrain::Terrain;
     use ccineud_common::world::{DocId, DocumentStatus, Line, SimState, World};
-    use ccineud_pack::registry::{Registry, RegistryBuilder};
+    use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_ui::tab::{Tab, TabHost};
     use ccineud_ui::{
         Click, ClickEvent, Layout, LayoutCtx, Painter, Render, Size, TextMetrics, Theme,
@@ -2350,6 +2350,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         }
     }
 
@@ -2359,10 +2361,11 @@ mod tests {
             models.add(
                 key,
                 OneLineModelDef {
-                    name: RegistryKey::from_lit("l10n.symbol.test"),
+                    name: RegistryId::new(0),
                     variants: vec![SymbolVariant {
                         predicate: None,
-                        shapes: Vec::new(),
+                        drawing: RegistryId::new(0),
+                        labels: Vec::new(),
                         ports: vec![
                             SymbolPort {
                                 pos: Vec2::new(-1.0, 0.0),
@@ -2388,6 +2391,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: models.finish().expect("unique test keys"),
             model: Registry::default(),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         })
     }
 

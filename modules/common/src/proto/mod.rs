@@ -470,7 +470,7 @@ mod wire_tests {
     use crate::registry::{L10nKey, RegistryKey};
     use crate::world::terrain::{TerrainRegion, TileEdit};
     use crate::world::{DocId, DocumentStatus, Element, Line, Net, SimState};
-    use ccineud_pack::registry::RegistryId;
+    use ccineud_resources::registry::RegistryId;
     use ccineud_util::id::Id;
     use ccineud_util::io::{Decode, Encode, Error as CodecError};
     use ccineud_util::math::Vec2;

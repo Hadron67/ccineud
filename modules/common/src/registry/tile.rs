@@ -16,13 +16,13 @@
 //! terrain initialization is configured, and a [`MapPreset`] bundles a named set
 //! of finite regions for the "new document" menu.
 
-use ccineud_pack_macros::Load as DeriveLoad;
+use ccineud_resources_macros::Load as DeriveLoad;
 use ccineud_util::math::{Rgba, Vec2};
 use ccineud_util::palette::PalettedContainerElem;
 
 use crate::registry::tag::TagSet;
 
-use ccineud_pack::registry::RegistryBuildError;
+use ccineud_resources::registry::RegistryBuildError;
 
 use super::{L10nKey, RegistryKey};
 

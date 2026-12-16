@@ -56,40 +56,41 @@ struct SourceFile {
     line_starts: Vec<u32>,
 }
 
-/// Reads a YAML value of type `T` from a node.
-pub trait Load<C>: Sized {
+/// Reads a YAML value of type `T` from a node using the caller-supplied
+/// loading context `C`.
+pub trait Load<C: ?Sized>: Sized {
     /// Loads a value from a node that has already been dereferenced by the
     /// loader. Implementations must not expect the node to be a file reference.
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError>;
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError>;
 
     /// Loads the value of an absent mapping field.
     ///
     /// `Option<T>` overrides this to return `None`; every other type reports a
     /// missing field.
-    fn load_missing(loader: &mut Loader<C>, field: &str) -> Result<Self, PackError> {
-        let _ = loader;
+    fn load_missing(loader: &mut Loader, ctx: &mut C, field: &str) -> Result<Self, PackError> {
+        let _ = (loader, ctx);
         Err(PackError::missing(field))
     }
 }
 
-/// Shared loading state: the archive, the YAML node arena, parsed file roots,
-/// the game context and the current registry key.
-pub struct Loader<C> {
+/// Shared loading state: the archive, the YAML node arena, parsed file roots
+/// and the current registry key. Content contexts are explicit parameters of
+/// [`Load`] and live outside the loader.
+pub struct Loader {
     bytes: Box<[u8]>,
     limits: Limits,
     nodes: Vec<Node>,
     children: Vec<NodeId>,
     sources: Vec<SourceFile>,
     roots: BTreeMap<Box<str>, NodeId>,
-    context: C,
     key: Option<Box<str>>,
 }
 
-impl<C> Loader<C> {
+impl Loader {
     /// Builds a loader over the bytes of one pack archive and the game
-    /// context. The archive metadata is validated immediately; file contents
-    /// are read lazily on first use.
-    pub fn new(bytes: &[u8], context: C, limits: Limits) -> Result<Loader<C>, PackError> {
+    /// archive limits. The archive metadata is validated immediately; file
+    /// contents are read lazily on first use.
+    pub fn new(bytes: &[u8], limits: Limits) -> Result<Loader, PackError> {
         Archive::parse(bytes, limits).map_err(|error| PackError::new(error.to_string()))?;
         Ok(Loader {
             bytes: bytes.to_vec().into_boxed_slice(),
@@ -98,13 +99,12 @@ impl<C> Loader<C> {
             children: Vec::new(),
             sources: Vec::new(),
             roots: BTreeMap::new(),
-            context,
             key: None,
         })
     }
 
     /// Loads the root of `pack.yml`.
-    pub fn load_pack<T: Load<C>>(&mut self) -> Result<T, PackError> {
+    pub fn load_pack<T: Load<C>, C: ?Sized>(&mut self, ctx: &mut C) -> Result<T, PackError> {
         let root = match self.parse_file("pack.yml") {
             Ok(root) => root,
             Err(error) => {
@@ -114,29 +114,23 @@ impl<C> Loader<C> {
                 return Err(error);
             }
         };
-        self.load(root)
+        self.load(root, ctx)
     }
 
     /// Resolves file references and then calls [`Load::load`].
-    pub fn load<T: Load<C>>(&mut self, node: NodeId) -> Result<T, PackError> {
+    pub fn load<T: Load<C>, C: ?Sized>(
+        &mut self,
+        node: NodeId,
+        ctx: &mut C,
+    ) -> Result<T, PackError> {
         let (resolved, chain) = self.resolve_chain(node)?;
-        match T::load(resolved, self) {
+        match T::load(resolved, self, ctx) {
             Ok(value) => Ok(value),
             Err(mut error) => {
                 error.prepend_chain(&chain);
                 Err(error)
             }
         }
-    }
-
-    /// Game context made available to content implementations.
-    pub fn context(&self) -> &C {
-        &self.context
-    }
-
-    /// Mutable game context.
-    pub fn context_mut(&mut self) -> &mut C {
-        &mut self.context
     }
 
     /// Stable key of the registry entry currently being loaded.
@@ -146,10 +140,11 @@ impl<C> Loader<C> {
 
     /// Runs `f` with the current registry key set to `key`, restoring the
     /// previous key afterwards.
+    #[allow(clippy::type_complexity)]
     pub fn with_key<T>(
         &mut self,
         key: &str,
-        f: impl FnOnce(&mut Loader<C>) -> Result<T, PackError>,
+        f: impl FnOnce(&mut Loader) -> Result<T, PackError>,
     ) -> Result<T, PackError> {
         let previous = self.key.replace(Box::from(key));
         let result = f(self);
@@ -333,6 +328,89 @@ impl<C> Loader<C> {
             Kind::FileRef { path, .. } => Some(path),
             _ => None,
         }
+    }
+
+    /// Reads one `@key:<stable-key>` reference field. Any other scalar form is
+    /// rejected so registry references cannot be confused with plain strings.
+    pub fn key_reference(&mut self, node: NodeId) -> Result<String, PackError> {
+        let text = self.string(node)?;
+        let Some(key) = text.strip_prefix("@key:") else {
+            return Err(self.error(
+                node,
+                format!("expected a `@key:<key>` registry reference, found `{text}`"),
+            ));
+        };
+        if key.is_empty() {
+            return Err(self.error(node, "registry reference key is empty"));
+        }
+        Ok(key.to_owned())
+    }
+
+    /// Reads an `@dir:<archive-directory>` manifest field. The directive must
+    /// be written directly (not through `@file:`) and names a relative archive
+    /// directory.
+    pub fn directory_path(&mut self, node: NodeId) -> Result<Box<str>, PackError> {
+        if self.file_ref_path(node).is_some() {
+            return Err(self.error(
+                node,
+                "asset directory field must be written directly, not as a file reference",
+            ));
+        }
+        let text = self.string(node)?;
+        let Some(dir) = text.strip_prefix("@dir:") else {
+            return Err(self.error(
+                node,
+                format!("expected an `@dir:<directory>` field, found `{text}`"),
+            ));
+        };
+        if dir.is_empty()
+            || dir.starts_with('/')
+            || dir.ends_with('/')
+            || dir.contains('\\')
+            || dir.contains('*')
+            || dir.contains('?')
+            || dir.contains('#')
+            || dir
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(self.error(node, format!("invalid asset directory `{dir}`")));
+        }
+        Ok(Box::from(dir))
+    }
+
+    /// Reads every direct file of one archive directory. Entries are sorted by
+    /// file name so the caller's registry order does not depend on archive
+    /// storage order. A missing directory, a subdirectory or a CRC mismatch is
+    /// an error.
+    pub fn directory_files(&self, dir: &str) -> Result<Vec<(Box<str>, Vec<u8>)>, PackError> {
+        let archive = Archive::parse(&self.bytes, self.limits)
+            .map_err(|error| PackError::new(error.to_string()))?;
+        let prefix = format!("{dir}/");
+        let mut files: Vec<(Box<str>, Vec<u8>)> = Vec::new();
+        let mut found = false;
+        for name in archive.entries() {
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            found = true;
+            if rest.contains('/') {
+                return Err(PackError::new(format!(
+                    "asset directory `{dir}` contains subdirectory entry `{name}`"
+                )));
+            }
+            let bytes = archive
+                .read(name)
+                .map_err(|error| PackError::new(format!("could not read `{name}`: {error}")))?;
+            files.push((Box::from(rest), bytes.to_vec()));
+        }
+        if !found {
+            return Err(PackError::new(format!(
+                "asset directory `{dir}` is missing"
+            )));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(files)
     }
 
     /// Builds a new mapping node containing only the entries whose keys are in
@@ -779,116 +857,132 @@ fn parse_float(text: &str) -> Option<f64> {
     }
 }
 
-impl<C> Load<C> for String {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for String {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.string(node)
     }
 }
 
-impl<C> Load<C> for Box<str> {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for Box<str> {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         Ok(loader.string(node)?.into_boxed_str())
     }
 }
 
-impl<C> Load<C> for Str {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for Str {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         Ok(Str::Dynamic(loader.string(node)?.into_boxed_str()))
     }
 }
 
-impl<C> Load<C> for bool {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for bool {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.bool(node)
     }
 }
 
-impl<C> Load<C> for u8 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for u8 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.u8(node)
     }
 }
 
-impl<C> Load<C> for u16 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for u16 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.u16(node)
     }
 }
 
-impl<C> Load<C> for u32 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for u32 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.u32(node)
     }
 }
 
-impl<C> Load<C> for u64 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for u64 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.u64(node)
     }
 }
 
-impl<C> Load<C> for i32 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for i32 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.i32(node)
     }
 }
 
-impl<C> Load<C> for i64 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for i64 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.i64(node)
     }
 }
 
-impl<C> Load<C> for f32 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for f32 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.f32(node)
     }
 }
 
-impl<C> Load<C> for f64 {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for f64 {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         loader.f64(node)
     }
 }
 
-impl<C, T: Load<C>> Load<C> for Option<T> {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized, T: Load<C>> Load<C> for Option<T> {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         if loader.is_null(node)? {
             Ok(None)
         } else {
-            loader.load(node).map(Some)
+            loader.load(node, ctx).map(Some)
         }
     }
 
-    fn load_missing(_loader: &mut Loader<C>, _field: &str) -> Result<Self, PackError> {
+    fn load_missing(_loader: &mut Loader, _ctx: &mut C, _field: &str) -> Result<Self, PackError> {
         Ok(None)
     }
 }
 
-impl<C, T: Load<C>> Load<C> for Vec<T> {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized, T: Load<C>> Load<C> for Vec<T> {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         let items = loader.sequence(node)?;
         let mut values = Vec::with_capacity(items.len());
         for item in items {
-            values.push(loader.load(item)?);
+            values.push(loader.load(item, ctx)?);
         }
         Ok(values)
     }
 }
 
-impl<C, T: Load<C> + Eq + std::hash::Hash> Load<C> for HashSet<T> {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized, T: Load<C> + Eq + std::hash::Hash> Load<C> for HashSet<T> {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         let items = loader.sequence(node)?;
         let mut values = HashSet::with_capacity(items.len());
         for item in items {
-            values.insert(loader.load(item)?);
+            values.insert(loader.load(item, ctx)?);
         }
         Ok(values)
     }
 }
 
-impl<C, T: Load<C>, U: Load<C>> Load<C> for (T, U) {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized, T: Load<C>, U: Load<C>> Load<C> for (T, U) {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         let items = loader.sequence(node)?;
         let location = loader.location(node);
         if items.len() != 2 {
@@ -898,12 +992,13 @@ impl<C, T: Load<C>, U: Load<C>> Load<C> for (T, U) {
             ))
             .at(location));
         }
-        Ok((loader.load(items[0])?, loader.load(items[1])?))
+        Ok((loader.load(items[0], ctx)?, loader.load(items[1], ctx)?))
     }
 }
 
-impl<C, T: Load<C>> Load<C> for Vec2<T> {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized, T: Load<C>> Load<C> for Vec2<T> {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         let items = loader.sequence(node)?;
         let location = loader.location(node);
         if items.len() != 2 {
@@ -914,14 +1009,15 @@ impl<C, T: Load<C>> Load<C> for Vec2<T> {
             .at(location));
         }
         Ok(Vec2::new(
-            loader.load::<T>(items[0])?,
-            loader.load::<T>(items[1])?,
+            loader.load::<T, C>(items[0], ctx)?,
+            loader.load::<T, C>(items[1], ctx)?,
         ))
     }
 }
 
-impl<C> Load<C> for Rgba {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for Rgba {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         let items = loader.sequence(node)?;
         let location = loader.location(node);
         if items.len() != 4 {
@@ -932,23 +1028,24 @@ impl<C> Load<C> for Rgba {
             .at(location));
         }
         Ok(Rgba {
-            r: loader.load::<u8>(items[0])?,
-            g: loader.load::<u8>(items[1])?,
-            b: loader.load::<u8>(items[2])?,
-            a: loader.load::<u8>(items[3])?,
+            r: loader.load::<u8, C>(items[0], ctx)?,
+            g: loader.load::<u8, C>(items[1], ctx)?,
+            b: loader.load::<u8, C>(items[2], ctx)?,
+            a: loader.load::<u8, C>(items[3], ctx)?,
         })
     }
 }
 
-impl<C> Load<C> for Rect {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
+impl<C: ?Sized> Load<C> for Rect {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let _ = ctx;
         let fields = loader.mapping(node)?;
         let mut min: Option<Vec2<f32>> = None;
         let mut max: Option<Vec2<f32>> = None;
         for (key, value) in fields {
             match key.as_ref() {
-                "min" => min = Some(loader.load::<Vec2<f32>>(value)?),
-                "max" => max = Some(loader.load::<Vec2<f32>>(value)?),
+                "min" => min = Some(loader.load::<Vec2<f32>, C>(value, ctx)?),
+                "max" => max = Some(loader.load::<Vec2<f32>, C>(value, ctx)?),
                 other => {
                     return Err(loader.error(value, format!("unknown field `{other}`")));
                 }

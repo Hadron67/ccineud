@@ -1,5 +1,5 @@
 [package]
-name = "ccineud-pack"
+name = "ccineud-resources"
 description = "Archive, YAML and registry loading for ccineud content packs"
 version.workspace = true
 edition.workspace = true

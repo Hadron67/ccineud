@@ -1,6 +1,6 @@
 format: 1
 name: "builtin"
-default_preset: "preset.flat"
+default_preset: "@key:preset.flat"
 tag: "@file:tags.yml"
 tiles: "@file:tiles.yml"
 map_preset: "@file:presets.yml"

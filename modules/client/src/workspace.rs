@@ -331,7 +331,7 @@ mod tests {
     use ccineud_common::world::{
         Element, ElementPortRef, Line, Net, WaypointNodeRef, WaypointPortRef, World, WorldError,
     };
-    use ccineud_pack::registry::{Registry, RegistryBuilder, RegistryId};
+    use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;

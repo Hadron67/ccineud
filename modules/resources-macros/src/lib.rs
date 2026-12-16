@@ -1,4 +1,4 @@
-//! `#[derive(Load)]` for `ccineud_pack::loader::Load`.
+//! `#[derive(Load)]` for `ccineud_resources::loader::Load`.
 //!
 //! The macro only forwards fields to the loader: named fields are read from a
 //! mapping, tuple structs from a sequence (a single field directly), and enum
@@ -53,9 +53,13 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     impl_source
         .params
         .push(GenericParam::Type(syn::parse_quote! { #ctx }));
+    {
+        let predicate: WherePredicate = syn::parse_quote! { #ctx: ?Sized };
+        impl_source.make_where_clause().predicates.push(predicate);
+    }
     for ty in &field_types {
         let predicate: WherePredicate =
-            syn::parse_quote! { #ty: ::ccineud_pack::loader::Load<#ctx> };
+            syn::parse_quote! { #ty: ::ccineud_resources::loader::Load<#ctx> };
         impl_source.make_where_clause().predicates.push(predicate);
     }
     let (_, ty_generics, _) = generics.split_for_impl();
@@ -73,11 +77,12 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
-        impl #impl_generics ::ccineud_pack::loader::Load<#ctx> for #ident #ty_generics #where_clause {
+        impl #impl_generics ::ccineud_resources::loader::Load<#ctx> for #ident #ty_generics #where_clause {
             fn load(
-                node: ::ccineud_pack::loader::NodeId,
-                loader: &mut ::ccineud_pack::loader::Loader<#ctx>,
-            ) -> ::core::result::Result<Self, ::ccineud_pack::error::PackError> {
+                node: ::ccineud_resources::loader::NodeId,
+                loader: &mut ::ccineud_resources::loader::Loader,
+                ctx: &mut #ctx,
+            ) -> ::core::result::Result<Self, ::ccineud_resources::error::PackError> {
                 #body
             }
         }
@@ -166,7 +171,7 @@ fn struct_body(data: &DataStruct, ident: &Ident, ctx: &Ident) -> syn::Result<Tok
                     "`#[derive(Load)]` does not support empty tuple structs; implement `Load` manually",
                 ));
             }
-            let (setup, values) = tuple_setup(&types, &node);
+            let (setup, values) = tuple_setup(&types, &node, ctx);
             Ok(quote! {
                 #setup
                 ::core::result::Result::Ok(Self(#(#values),*))
@@ -209,7 +214,7 @@ fn enum_body(data: &DataEnum, ctx: &Ident) -> syn::Result<TokenStream2> {
             Fields::Unnamed(unnamed) => {
                 let types = unnamed_types(unnamed);
                 let payload = quote!(__ccineud_payload_node);
-                let (setup, values) = tuple_setup(&types, &payload);
+                let (setup, values) = tuple_setup(&types, &payload, ctx);
                 payload_arms.push(quote! {
                     #key => {
                         #setup
@@ -324,7 +329,7 @@ fn named_setup(
                     ));
                 }
                 #slot = ::core::option::Option::Some(
-                    loader.load::<#ty>(__ccineud_value_node)?,
+                    loader.load::<#ty, #ctx>(__ccineud_value_node, ctx)?,
                 );
             }
         });
@@ -332,7 +337,7 @@ fn named_setup(
             let #value = match #slot {
                 ::core::option::Option::Some(__ccineud_loaded) => __ccineud_loaded,
                 ::core::option::Option::None => {
-                    <#ty as ::ccineud_pack::loader::Load<#ctx>>::load_missing(loader, #key)
+                    <#ty as ::ccineud_resources::loader::Load<#ctx>>::load_missing(loader, ctx, #key)
                         .map_err(|__ccineud_error| loader.locate(#node, __ccineud_error))?
                 }
             };
@@ -360,13 +365,13 @@ fn named_setup(
 /// Reads the fields of a tuple struct or tuple variant at `node` into local
 /// variables. A single field is read directly from `node`; two or more fields
 /// are read from a sequence with an exact length.
-fn tuple_setup(fields: &[Type], node: &TokenStream2) -> (TokenStream2, Vec<Ident>) {
+fn tuple_setup(fields: &[Type], node: &TokenStream2, ctx: &Ident) -> (TokenStream2, Vec<Ident>) {
     let count = fields.len();
     if count == 1 {
         let ty = &fields[0];
         let value = Ident::new("__ccineud_value_0", Span::call_site());
         let setup = quote! {
-            let #value = loader.load::<#ty>(#node)?;
+            let #value = loader.load::<#ty, #ctx>(#node, ctx)?;
         };
         return (setup, vec![value]);
     }
@@ -400,7 +405,7 @@ fn tuple_setup(fields: &[Type], node: &TokenStream2) -> (TokenStream2, Vec<Ident
                     ));
                 }
             };
-            let #value = loader.load::<#ty>(#item)?;
+            let #value = loader.load::<#ty, #ctx>(#item, ctx)?;
         });
         values.push(value);
     }

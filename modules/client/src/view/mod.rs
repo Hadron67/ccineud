@@ -30,7 +30,7 @@ use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
 use ccineud_common::world::geometry::line_route;
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::registry::RegistryId;
 use ccineud_ui::{
     Axis, Click, ClickEvent, Focus, HitTest, Input, Layout, LayoutCtx, Measure, MeasureCtx,
     Painter, Size, TextMetrics,
@@ -1544,11 +1544,9 @@ mod tests {
     use ccineud_common::registry::symbol::{OneLineModelDef, SymbolVariant};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, ResourcePack, SCHEMA_VERSION};
     use ccineud_common::world::{Element, World};
-    use ccineud_pack::registry::{Registry, RegistryBuilder, RegistryId};
+    use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -1618,6 +1616,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         })
     }
 
@@ -1663,10 +1663,11 @@ mod tests {
         symbols.add(
             "test.element",
             OneLineModelDef {
-                name: RegistryKey::from_lit("l10n.test.symbol"),
+                name: RegistryId::new(0),
                 variants: vec![SymbolVariant {
                     predicate: None,
-                    shapes: Vec::new(),
+                    drawing: RegistryId::new(0),
+                    labels: Vec::new(),
                     ports: Vec::new(),
                     bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
                 }],
@@ -1679,6 +1680,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: Registry::default(),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         });
         (world, resources, element)
     }

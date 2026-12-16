@@ -1,6 +1,8 @@
 //! Deterministic, immutable content tables and their stable handles.
 
+use std::any::{type_name, TypeId};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -337,40 +339,214 @@ impl<T> Decode for RegistryId<T> {
     }
 }
 
-impl<C, T: Load<C>> Load<C> for Registry<T> {
-    fn load(node: NodeId, loader: &mut Loader<C>) -> Result<Self, PackError> {
-        let mut builder = RegistryBuilder::new();
-        if loader.is_mapping(node)? {
-            let entries = loader.mapping(node)?;
-            for (key, value) in entries {
-                let value = loader.with_key(&key, |loader| loader.load::<T>(value))?;
-                builder.add(&key, value);
+impl<C: ?Sized, T: Load<C>> Load<C> for Registry<T> {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        load_registry(loader, node, ctx)
+    }
+}
+
+/// Collects the stable keys and value nodes of one registry table without
+/// loading any value.
+///
+/// Mapping keys and the file names of registry arrays are checked for emptiness
+/// and duplicates; the result is sorted by stable key, which is the slot order
+/// of the finished [`Registry`].
+pub fn collect_registry_entries(
+    loader: &mut Loader,
+    node: NodeId,
+) -> Result<Vec<(Box<str>, NodeId)>, PackError> {
+    let mut entries: Vec<(Box<str>, NodeId)> = Vec::new();
+    if loader.is_mapping(node)? {
+        for (key, value) in loader.mapping(node)? {
+            if key.is_empty() {
+                return Err(loader.error(value, "registry key is empty"));
             }
-        } else if loader.is_sequence(node)? {
-            let items = loader.sequence(node)?;
-            for item in items {
-                let Some(path) = loader.file_ref_path(item) else {
-                    return Err(
-                        loader.error(item, "a registry array may contain only file references")
-                    );
-                };
-                let file_name = path.rsplit('/').next().unwrap_or(path);
-                let key = file_name.strip_suffix(".yml").unwrap_or(file_name);
-                if key.is_empty() {
-                    return Err(loader.error(item, "registry entry file name is empty"));
-                }
-                let key = Box::from(key);
-                let value = loader.with_key(&key, |loader| loader.load::<T>(item))?;
-                builder.add(&key, value);
-            }
-        } else {
-            return Err(loader.error(
-                node,
-                "a registry is written as a mapping or as an array of file references",
-            ));
+            entries.push((key, value));
         }
-        builder
-            .finish()
-            .map_err(|error| loader.error(node, error.to_string()))
+    } else if loader.is_sequence(node)? {
+        for item in loader.sequence(node)? {
+            let Some(path) = loader.file_ref_path(item) else {
+                return Err(loader.error(item, "a registry array may contain only file references"));
+            };
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            let key = file_name.strip_suffix(".yml").unwrap_or(file_name);
+            if key.is_empty() {
+                return Err(loader.error(item, "registry entry file name is empty"));
+            }
+            entries.push((Box::from(key), item));
+        }
+    } else {
+        return Err(loader.error(
+            node,
+            "a registry is written as a mapping or as an array of file references",
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for pair in entries.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(loader.error(pair[1].1, format!("duplicate registry key `{}`", pair[0].0)));
+        }
+    }
+    Ok(entries)
+}
+
+/// Loads the values of entries collected by [`collect_registry_entries`] into
+/// a sorted registry. `origin` locates table-wide errors such as a duplicate
+/// key found while sealing the table.
+pub fn load_registry_entries<C: ?Sized, T: Load<C>>(
+    loader: &mut Loader,
+    entries: Vec<(Box<str>, NodeId)>,
+    ctx: &mut C,
+    origin: NodeId,
+) -> Result<Registry<T>, PackError> {
+    let mut builder = RegistryBuilder::with_capacity(entries.len());
+    for (key, value) in entries {
+        let value = loader.with_key(&key, |loader| loader.load::<T, C>(value, ctx))?;
+        builder.add(&key, value);
+    }
+    builder
+        .finish()
+        .map_err(|error| loader.error(origin, error.to_string()))
+}
+
+/// Collects and loads one registry table.
+pub fn load_registry<C: ?Sized, T: Load<C>>(
+    loader: &mut Loader,
+    node: NodeId,
+    ctx: &mut C,
+) -> Result<Registry<T>, PackError> {
+    let entries = collect_registry_entries(loader, node)?;
+    load_registry_entries(loader, entries, ctx, node)
+}
+
+/// Loads one registry table and checks that its actual key set still equals
+/// the keys collected during parent-container precollection.
+pub fn load_registry_checked<C: ?Sized, T: Load<C>>(
+    loader: &mut Loader,
+    node: NodeId,
+    ctx: &mut C,
+    expected_keys: &[Box<str>],
+) -> Result<Registry<T>, PackError> {
+    let registry = load_registry(loader, node, ctx)?;
+    check_registry_keys(loader, node, &registry, expected_keys)?;
+    Ok(registry)
+}
+
+/// Verifies that a loaded table's stable keys equal the precollected keys in
+/// order.
+pub fn check_registry_keys<T>(
+    loader: &Loader,
+    node: NodeId,
+    registry: &Registry<T>,
+    expected_keys: &[Box<str>],
+) -> Result<(), PackError> {
+    let same = registry.len() == expected_keys.len()
+        && registry
+            .keys()
+            .zip(expected_keys.iter())
+            .all(|(actual, expected)| actual == expected.as_ref());
+    if same {
+        Ok(())
+    } else {
+        Err(loader.error(node, "the registry key set changed after precollection"))
+    }
+}
+
+/// Stable-key to slot-index mapping for the registry tables of one parent
+/// container.
+#[derive(Clone, Debug, Default)]
+pub struct RegistryIdMap {
+    tables: BTreeMap<TypeId, RegistryTableIds>,
+}
+
+#[derive(Clone, Debug)]
+struct RegistryTableIds {
+    name: Box<str>,
+    slots: BTreeMap<Box<str>, u32>,
+}
+
+/// Failure of resolving one `@key:` reference in a parent container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryResolveError {
+    /// The context carries no registry for the target type.
+    UnknownTable(&'static str),
+    /// The target table exists but has no entry with the key.
+    MissingKey {
+        /// Name of the target table.
+        table: Box<str>,
+        /// Referenced stable key.
+        key: Box<str>,
+    },
+}
+
+impl RegistryIdMap {
+    /// An empty map.
+    pub fn new() -> RegistryIdMap {
+        RegistryIdMap::default()
+    }
+
+    /// Registers the sorted stable keys of one target table with the given
+    /// diagnostic name.
+    pub fn insert<T: 'static>(&mut self, table: &str, keys: &[Box<str>]) {
+        let mut slots = BTreeMap::new();
+        for (index, key) in keys.iter().enumerate() {
+            slots.insert(key.clone(), index as u32);
+        }
+        self.tables.insert(
+            TypeId::of::<T>(),
+            RegistryTableIds {
+                name: Box::from(table),
+                slots,
+            },
+        );
+    }
+
+    /// Resolves `key` to a slot of the table of type `T`.
+    pub fn resolve<T: 'static>(&self, key: &str) -> Result<RegistryId<T>, RegistryResolveError> {
+        let Some(table) = self.tables.get(&TypeId::of::<T>()) else {
+            return Err(RegistryResolveError::UnknownTable(type_name::<T>()));
+        };
+        match table.slots.get(key) {
+            Some(index) => Ok(RegistryId::new(*index)),
+            None => Err(RegistryResolveError::MissingKey {
+                table: table.name.clone(),
+                key: Box::from(key),
+            }),
+        }
+    }
+}
+
+/// Target-type lookup capability used by [`Load`] for [`RegistryId`] fields.
+pub trait RegistryResolver {
+    /// Resolves a stable key to a slot of the registry holding `T`.
+    fn resolve_registry<T: 'static>(
+        &self,
+        key: &str,
+    ) -> Result<RegistryId<T>, RegistryResolveError>;
+}
+
+impl RegistryResolver for RegistryIdMap {
+    fn resolve_registry<T: 'static>(
+        &self,
+        key: &str,
+    ) -> Result<RegistryId<T>, RegistryResolveError> {
+        self.resolve(key)
+    }
+}
+
+impl<C: RegistryResolver + ?Sized, T: 'static> Load<C> for RegistryId<T> {
+    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
+        let key = loader.key_reference(node)?;
+        match ctx.resolve_registry::<T>(&key) {
+            Ok(id) => Ok(id),
+            Err(RegistryResolveError::UnknownTable(target)) => Err(loader.error(
+                node,
+                format!("cannot resolve `@key:{key}`: no registry of type `{target}` is available in this container"),
+            )),
+            Err(RegistryResolveError::MissingKey { table, key }) => Err(loader.error(
+                node,
+                format!("`@key:{key}` does not name an entry of registry `{table}`"),
+            )),
+        }
     }
 }

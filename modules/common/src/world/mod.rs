@@ -74,7 +74,7 @@ use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
 use crate::registry::tile::{MapPreset, TileSource};
 use crate::registry::BehaviorPack;
-use ccineud_pack::registry::RegistryId;
+use ccineud_resources::registry::RegistryId;
 
 use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 
@@ -2034,7 +2034,7 @@ mod tests {
     use crate::registry::tag::TagSet;
     use crate::registry::tile::{TileRegistry, TileStateId};
     use crate::registry::{BehaviorPack, ContentHash, SCHEMA_VERSION};
-    use ccineud_pack::registry::{Registry, RegistryId};
+    use ccineud_resources::registry::{Registry, RegistryId};
 
     fn empty_behavior_pack() -> BehaviorPack {
         BehaviorPack {
@@ -2051,8 +2051,8 @@ mod tests {
     fn box_world(
         lower: crate::math::Vec3<f32>,
         upper: crate::math::Vec3<f32>,
-    ) -> (World, ccineud_pack::registry::RegistryId<ElementDef>) {
-        let mut elements = ccineud_pack::registry::RegistryBuilder::new();
+    ) -> (World, ccineud_resources::registry::RegistryId<ElementDef>) {
+        let mut elements = ccineud_resources::registry::RegistryBuilder::new();
         elements.add(
             "test.box",
             ElementDef {
@@ -2506,7 +2506,7 @@ mod edit_tests {
     use crate::registry::tile::{TileRegistry, TileStateId};
     use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, SCHEMA_VERSION};
     use crate::world::terrain::{TerrainError, TerrainRegion, TileEdit, TilePos};
-    use ccineud_pack::registry::{Registry, RegistryBuilder};
+    use ccineud_resources::registry::{Registry, RegistryBuilder};
 
     fn builtin_world() -> (World, RegistryKeyProxies) {
         let pack = crate::test_support::builtin_behavior_pack();
@@ -2519,9 +2519,9 @@ mod edit_tests {
     }
 
     struct RegistryKeyProxies {
-        bus: ccineud_pack::registry::RegistryId<ElementDef>,
-        load: ccineud_pack::registry::RegistryId<ElementDef>,
-        overhead: ccineud_pack::registry::RegistryId<LineDef>,
+        bus: ccineud_resources::registry::RegistryId<ElementDef>,
+        load: ccineud_resources::registry::RegistryId<ElementDef>,
+        overhead: ccineud_resources::registry::RegistryId<LineDef>,
     }
 
     fn terminal(element: super::Id<super::Element>, port: u16) -> ElementPortRef {
@@ -2802,8 +2802,8 @@ mod edit_tests {
 
     fn waypoint_world() -> (
         World,
-        ccineud_pack::registry::RegistryId<ElementDef>,
-        ccineud_pack::registry::RegistryId<LineDef>,
+        ccineud_resources::registry::RegistryId<ElementDef>,
+        ccineud_resources::registry::RegistryId<LineDef>,
     ) {
         let mut elements = RegistryBuilder::new();
         elements.add(

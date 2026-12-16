@@ -313,7 +313,7 @@ mod tests {
     use ccineud_common::world::geometry::{element_port_anchor, line_route};
     use ccineud_common::world::terrain::{TerrainRegion, TilePos};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
-    use ccineud_pack::registry::{Registry, RegistryBuilder};
+    use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
     use ccineud_util::math::{Rect, Rgba, Vec2};
     use ccineud_util::palette::PalettedContainer;
@@ -370,6 +370,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         })
     }
 
@@ -383,6 +385,8 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: models.finish().expect("the test model key is unique"),
+            symbol_shape: Registry::default(),
+            model_geometry: Registry::default(),
         })
     }
 
@@ -449,8 +453,8 @@ mod tests {
     /// ports sit inside the projected body rectangle.
     fn test_model() -> Model3DDef {
         Model3DDef {
-            name: RegistryKey::from_lit("l10n.test.model.name"),
-            primitives: Vec::new(),
+            name: RegistryId::new(0),
+            geometry: RegistryId::new(0),
             port_defs: vec![
                 ModelPort {
                     position: Vec3::new(0.2, 0.0, 0.0),
@@ -477,10 +481,11 @@ mod tests {
     /// bounds rectangle.
     fn test_symbol() -> OneLineModelDef {
         OneLineModelDef {
-            name: RegistryKey::from_lit("l10n.test.symbol.name"),
+            name: RegistryId::new(0),
             variants: vec![SymbolVariant {
                 predicate: None,
-                shapes: Vec::new(),
+                drawing: RegistryId::new(0),
+                labels: Vec::new(),
                 ports: vec![
                     SymbolPort {
                         pos: Vec2::new(-1.0, 0.0),

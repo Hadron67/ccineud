@@ -1,4 +1,12 @@
-//! `ccineud-common`: everything `ccineud-main` and `ccineud-render` share.
+//! `ccineud-common`: the **shared game logic** of ccineud.
+//!
+//! This crate contains what `ccineud-main` and `ccineud-client` share:
+//! expression evaluation, behavior content definitions, world rules and
+//! protocol definitions. It does **not** carry resource file format parsing
+//! (不承载资源文件格式解析): ZIP/YAML/SVG/XML/GLB/JSON parsing, coordinate and
+//! colour file conversions and the resource-layer drawing/mesh data live in
+//! `ccineud-resources`, which this crate depends on. Only game metadata and
+//! expressions built on top of those resource-layer values are defined here.
 //!
 //! The crate holds:
 //! * [`expression`]: the typed instruction-list expression language content uses

@@ -11,7 +11,7 @@ use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::symbol::OneLineModelDef;
 use ccineud_common::registry::{L10nKey, ResourcePack};
-use ccineud_pack::registry::Registry;
+use ccineud_resources::registry::Registry;
 use ccineud_ui::{Size, TextMetrics};
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -110,6 +110,8 @@ fn empty_pack() -> ResourcePack {
         element_meta: Registry::<ElementMeta>::default(),
         one_line_model: Registry::<OneLineModelDef>::default(),
         model: Registry::<Model3DDef>::default(),
+        symbol_shape: Registry::default(),
+        model_geometry: Registry::default(),
     }
 }
 

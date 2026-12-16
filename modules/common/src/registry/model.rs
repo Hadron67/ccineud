@@ -1,11 +1,12 @@
 //! 3D map models and their terminal anchors.
 //!
-//! A model is a list of vector/extrusion primitives in metres, model-local. It is
-//! part of the client's [`crate::registry::ResourcePack`], keyed by the stable key
-//! of the element definition it belongs to. The client extrudes the polygons,
-//! draws the main 3D view and uses the terminal and waypoint anchors to route
-//! conductors to the exact positions instead of guessing. The server never sees
-//! this table.
+//! A model definition carries only metadata: its display name, a reference to
+//! the resource layer's expanded mesh, its port attachment points and the
+//! mapping of external ports and waypoints to those ports. It is part of the
+//! client's [`crate::registry::ResourcePack`], keyed by the stable key of the
+//! element definition it belongs to. The actual geometry lives in the client's
+//! `model_geometry` registry parsed from GLB files. The server never sees this
+//! table.
 //!
 //! Anchor contract: `external_ports[i]` is the model port of external port `i`,
 //! and there is exactly one entry per external port of the owning definition. Each
@@ -14,63 +15,15 @@
 //! through the output port. Position, normal and direction are model-local; the
 //! world transform of the object maps them into the world.
 
-use ccineud_pack_macros::Load as DeriveLoad;
+use ccineud_resources::geometry::ModelGeometry;
+use ccineud_resources::registry::RegistryId;
+use ccineud_resources_macros::Load as DeriveLoad;
 use ccineud_util::io::Error as CodecError;
-use ccineud_util::math::{Rgba, Vec2};
 
 use crate::expression::Function;
 use crate::math::{BoundingBox, Vec3};
 
 use super::L10nKey;
-use super::RegistryKey;
-
-/// One model primitive.
-#[derive(Clone, Debug, PartialEq, DeriveLoad)]
-pub enum ModelShape {
-    /// Vertical extrusion of a closed 2D outline between `base` and
-    /// `base + height`.
-    Extrude {
-        /// Outline in model-local metres, counter-clockwise.
-        outline: Vec<Vec2<f32>>,
-        /// Bottom elevation.
-        base: f32,
-        /// Extrusion height; positive.
-        height: f32,
-        /// Flat colour.
-        color: Rgba,
-    },
-    /// Axis-aligned box.
-    Box {
-        /// Centre.
-        center: Vec3<f32>,
-        /// Full size along each axis.
-        size: Vec3<f32>,
-        /// Flat colour.
-        color: Rgba,
-    },
-    /// Upright cylinder.
-    Cylinder {
-        /// Bottom centre.
-        base: Vec3<f32>,
-        /// Radius.
-        radius: f32,
-        /// Height; positive.
-        height: f32,
-        /// Flat colour.
-        color: Rgba,
-    },
-    /// Single segment, used for conductors, tower cross arms and cables.
-    Line {
-        /// Start.
-        from: Vec3<f32>,
-        /// End.
-        to: Vec3<f32>,
-        /// Stroke width.
-        width: f32,
-        /// Stroke colour.
-        color: Rgba,
-    },
-}
 
 /// The attachment point of one external port or waypoint side on a model.
 #[derive(Clone, Debug, PartialEq, DeriveLoad)]
@@ -100,20 +53,20 @@ impl ModelPortId {
     }
 }
 
-/// One 3D model.
-#[derive(Clone, Debug, PartialEq, DeriveLoad)]
+/// One 3D model metadata entry.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model3DDef {
-    /// Displayed name.
-    pub name: RegistryKey<L10nKey>,
-    /// Primitives.
-    pub primitives: Vec<ModelShape>,
+    /// Displayed name (resource localization table slot).
+    pub name: RegistryId<L10nKey>,
+    /// Geometry table slot of this model's expanded mesh.
+    pub geometry: RegistryId<ModelGeometry>,
     /// Attachment points referenced by `external_ports` and `waypoint_ports`.
     pub port_defs: Vec<ModelPort>,
     /// Model port of each external port, in terminal order.
     pub external_ports: Vec<ModelPortId>,
     /// Input and output model ports of each waypoint, indexed by waypoint.
     pub waypoint_ports: Vec<(ModelPortId, ModelPortId)>,
-    /// Bounding box of the primitives, used for culling and camera fitting.
+    /// Bounding box computed from the referenced geometry and the port points.
     pub bounds: BoundingBox,
 }
 
@@ -145,97 +98,6 @@ pub struct Selector<T> {
     pub predicate: Function,
     /// Selected data.
     pub data: T,
-}
-
-/// Variants are numbered in declaration order: `Extrude = 0`, `Box = 1`,
-/// `Cylinder = 2`, `Line = 3`.
-impl ccineud_util::io::Encode for ModelShape {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            ModelShape::Extrude {
-                outline,
-                base,
-                height,
-                color,
-            } => {
-                0u8.encode(sink)?;
-                outline.encode(sink)?;
-                base.encode(sink)?;
-                height.encode(sink)?;
-                color.encode(sink)
-            }
-            ModelShape::Box {
-                center,
-                size,
-                color,
-            } => {
-                1u8.encode(sink)?;
-                center.encode(sink)?;
-                size.encode(sink)?;
-                color.encode(sink)
-            }
-            ModelShape::Cylinder {
-                base,
-                radius,
-                height,
-                color,
-            } => {
-                2u8.encode(sink)?;
-                base.encode(sink)?;
-                radius.encode(sink)?;
-                height.encode(sink)?;
-                color.encode(sink)
-            }
-            ModelShape::Line {
-                from,
-                to,
-                width,
-                color,
-            } => {
-                3u8.encode(sink)?;
-                from.encode(sink)?;
-                to.encode(sink)?;
-                width.encode(sink)?;
-                color.encode(sink)
-            }
-        }
-    }
-}
-
-impl ccineud_util::io::Decode for ModelShape {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(ModelShape::Extrude {
-                outline: Vec::<Vec2<f32>>::decode(source)?,
-                base: f32::decode(source)?,
-                height: f32::decode(source)?,
-                color: Rgba::decode(source)?,
-            }),
-            1 => Ok(ModelShape::Box {
-                center: Vec3::decode(source)?,
-                size: Vec3::decode(source)?,
-                color: Rgba::decode(source)?,
-            }),
-            2 => Ok(ModelShape::Cylinder {
-                base: Vec3::decode(source)?,
-                radius: f32::decode(source)?,
-                height: f32::decode(source)?,
-                color: Rgba::decode(source)?,
-            }),
-            3 => Ok(ModelShape::Line {
-                from: Vec3::decode(source)?,
-                to: Vec3::decode(source)?,
-                width: f32::decode(source)?,
-                color: Rgba::decode(source)?,
-            }),
-            _ => Err(CodecError::Malformed),
-        }
-    }
 }
 
 impl ccineud_util::io::Encode for ModelPortId {
@@ -279,7 +141,7 @@ impl ccineud_util::io::Decode for ModelPort {
     }
 }
 
-/// Encoded in declaration order: `name`, `primitives`, `port_defs`,
+/// Encoded in declaration order: `name`, `geometry`, `port_defs`,
 /// `external_ports`, `waypoint_ports`, `bounds`.
 impl ccineud_util::io::Encode for Model3DDef {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
@@ -287,7 +149,7 @@ impl ccineud_util::io::Encode for Model3DDef {
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
         self.name.encode(sink)?;
-        self.primitives.encode(sink)?;
+        self.geometry.encode(sink)?;
         self.port_defs.encode(sink)?;
         self.external_ports.encode(sink)?;
         let waypoint_count =
@@ -305,8 +167,8 @@ impl ccineud_util::io::Decode for Model3DDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let name = RegistryKey::<L10nKey>::decode(source)?;
-        let primitives = Vec::<ModelShape>::decode(source)?;
+        let name = RegistryId::<L10nKey>::decode(source)?;
+        let geometry = RegistryId::<ModelGeometry>::decode(source)?;
         let port_defs = Vec::<ModelPort>::decode(source)?;
         let external_ports = Vec::<ModelPortId>::decode(source)?;
         let waypoint_count = u32::decode(source)? as usize;
@@ -328,7 +190,7 @@ impl ccineud_util::io::Decode for Model3DDef {
 
         Ok(Model3DDef {
             name,
-            primitives,
+            geometry,
             port_defs,
             external_ports,
             waypoint_ports,

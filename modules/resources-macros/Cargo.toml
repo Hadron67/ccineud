@@ -1,6 +1,6 @@
 [package]
-name = "ccineud-pack-macros"
-description = "Derive macro for ccineud-pack Load"
+name = "ccineud-resources-macros"
+description = "Derive macro for ccineud-resources Load"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

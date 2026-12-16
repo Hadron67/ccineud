@@ -13,7 +13,7 @@ use ccineud_common::registry::tag::TagSet;
 use ccineud_common::registry::tile::TileRegistry;
 use ccineud_common::registry::{BehaviorPack, ContentHash, ResourcePack, SCHEMA_VERSION};
 use ccineud_common::world::{ElementPortRef, Line, World};
-use ccineud_pack::registry::{Registry, RegistryBuilder, RegistryId};
+use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
@@ -91,10 +91,11 @@ fn resources() -> Resources {
     models.add(
         "test.two",
         OneLineModelDef {
-            name: ccineud_common::registry::RegistryKey::from_lit("l10n.symbol.test"),
+            name: RegistryId::new(0),
             variants: vec![SymbolVariant {
                 predicate: None,
-                shapes: Vec::new(),
+                drawing: RegistryId::new(0),
+                labels: Vec::new(),
                 ports: vec![
                     SymbolPort {
                         pos: Vec2::new(-1.0, 0.0),
@@ -116,6 +117,8 @@ fn resources() -> Resources {
         element_meta: Registry::default(),
         one_line_model: models.finish().expect("unique model key"),
         model: Registry::default(),
+        symbol_shape: Registry::default(),
+        model_geometry: Registry::default(),
     })
 }
 
