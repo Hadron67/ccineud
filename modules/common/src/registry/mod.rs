@@ -393,11 +393,12 @@ impl BehaviorPack {
     ///
     /// Element checks include: every port group is non-empty and references a
     /// declared internal net; every internal net referenced by a terminal of a
-    /// per-phase primitive is exposed by at least one external port; every
-    /// [`ElementPrimitive::Ground`] references a declared net and its
-    /// `resistance` produces an `F64`. The reserved
-    /// [`ElementPrimitive::Source`] variant is rejected until the assembler
-    /// supports it, so content cannot build a pack that faults every document.
+    /// per-phase primitive is exposed by at least one external port or
+    /// referenced by an [`ElementPrimitive::Ground`]; every ground primitive
+    /// references a declared net and its `resistance` produces an `F64`. The
+    /// reserved [`ElementPrimitive::Source`] variant is rejected until the
+    /// assembler supports it, so content cannot build a pack that faults every
+    /// document.
     /// Line checks include the `F64` result types of the characteristics and
     /// the grounding resistance.
     ///
@@ -521,6 +522,14 @@ impl BehaviorPack {
                 allows_line_length: false,
             };
             let net_count = def.internal_net_count();
+            let grounded_nets: Vec<InternalNet> = def
+                .primitives
+                .iter()
+                .filter_map(|primitive| match primitive {
+                    ElementPrimitive::Ground { net, .. } => Some(*net),
+                    _ => None,
+                })
+                .collect();
             for (port_index, port) in def.ports.iter().enumerate() {
                 if port.nets.is_empty() {
                     push_issue(
@@ -650,6 +659,7 @@ impl BehaviorPack {
                             "generator",
                             &def.ports,
                             &flatten_nets(ports, None),
+                            &grounded_nets,
                             &mut issues,
                         );
                         check_generator_args(&scope, &label, args, &mut issues);
@@ -682,6 +692,7 @@ impl BehaviorPack {
                             "VSC",
                             &def.ports,
                             &flatten_nets(ac_ports, Some(*dc_port)),
+                            &grounded_nets,
                             &mut issues,
                         );
                         check_vsc_args(&scope, &label, args, &mut issues);
@@ -714,6 +725,7 @@ impl BehaviorPack {
                             "LCC",
                             &def.ports,
                             &flatten_nets(ac_ports, Some(*dc_port)),
+                            &grounded_nets,
                             &mut issues,
                         );
                         check_lcc_args(&scope, &label, args, &mut issues);
@@ -937,15 +949,16 @@ fn check_phase_terminals(
     primitive_name: &str,
     ports: &[PortDef],
     terminals: &[InternalNet],
+    grounded_nets: &[InternalNet],
     issues: &mut Vec<ContentIssue>,
 ) {
     for (terminal, net) in terminals.iter().enumerate() {
-        if !ports.iter().any(|port| port.nets.contains(net)) {
+        if !ports.iter().any(|port| port.nets.contains(net)) && !grounded_nets.contains(net) {
             push_issue(
                 issues,
                 ContentIssueCode::PortMismatch,
                 format!(
-                    "element `{key}`: primitive {primitive_index} ({primitive_name}) terminal {terminal} is internal net {} which no external port exposes",
+                    "element `{key}`: primitive {primitive_index} ({primitive_name}) terminal {terminal} is internal net {} which no external port exposes and no ground primitive grounds",
                     net.index()
                 ),
             );
@@ -1659,14 +1672,16 @@ mod tests {
 
     #[test]
     fn validate_rejects_a_phase_terminal_without_an_exposing_port() {
+        use super::element::ElementPrimitive;
         use super::ContentIssueCode;
 
         let mut pack = crate::test_support::builtin_behavior_pack();
-        // Dropping the neutral port leaves the shared neutral terminal net
-        // referenced by the generator but exposed by no external port.
+        // Removing the ground primitive leaves the star point referenced by
+        // the generator but exposed by no port and grounded nowhere.
         pack.element_def = rebuild_registry(&pack.element_def, |key, def| {
-            if key == "element.generator.star" {
-                def.ports.pop();
+            if key == "element.generator.workshop" {
+                def.primitives
+                    .retain(|primitive| !matches!(primitive, ElementPrimitive::Ground { .. }));
             }
         });
 
@@ -1678,6 +1693,43 @@ mod tests {
             }),
             "missing unexposed-terminal issue in {issues:?}"
         );
+    }
+
+    #[test]
+    fn workshop_generator_grounds_an_internal_star_point() {
+        use super::element::ElementPrimitive;
+
+        let pack = crate::test_support::builtin_behavior_pack();
+        pack.validate().expect("built-in behavior pack is valid");
+        assert!(pack.element_def.resolve("element.generator.star").is_none());
+        let def = pack
+            .element_def
+            .resolve("element.generator.workshop")
+            .expect("workshop generator exists");
+        assert_eq!(def.ports.len(), 3);
+        for port in &def.ports {
+            assert!(!port.nets.contains(&InternalNet::new(3)));
+        }
+        let generator_ports = def
+            .primitives
+            .iter()
+            .find_map(|primitive| match primitive {
+                ElementPrimitive::Generator { ports, .. } => Some(ports),
+                _ => None,
+            })
+            .expect("generator primitive");
+        assert_eq!(
+            generator_ports.as_slice(),
+            &[
+                (InternalNet::new(0), InternalNet::new(3)),
+                (InternalNet::new(1), InternalNet::new(3)),
+                (InternalNet::new(2), InternalNet::new(3)),
+            ]
+        );
+        assert!(def.primitives.iter().any(|primitive| matches!(
+            primitive,
+            ElementPrimitive::Ground { net, .. } if *net == InternalNet::new(3)
+        )));
     }
 
     #[test]

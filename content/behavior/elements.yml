@@ -204,16 +204,16 @@ element.generator.delta:
       typ: "f64"
       default: 1.0
   outputs: []
-element.generator.star:
+element.generator.workshop:
   bounding_box:
     lower:
-      - -1.0
-      - -0.5
+      - -1.4
+      - -0.9
       - 0.0
     upper:
-      - 1.0
-      - 0.5
-      - 2.0
+      - 1.4
+      - 0.9
+      - 3.0
   tags: []
   ports:
     - nets:
@@ -222,8 +222,6 @@ element.generator.star:
         - 1
     - nets:
         - 2
-    - nets:
-        - 3
   waypoint_count: 0
   primitives:
     - generator:
@@ -247,6 +245,9 @@ element.generator.star:
           t_max: "t_max"
           omega_ref: "omega_ref"
           freq_weight: "freq_weight"
+    - ground:
+        resistance: "0.0"
+        net: 3
   params:
     - name: "flux"
       display_name: "@key:l10n.param.generator.flux"

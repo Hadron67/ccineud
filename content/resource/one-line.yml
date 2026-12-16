@@ -108,15 +108,15 @@ element.generator.delta:
   port_group: [0, 0, 0]
   port_group_def:
     - merge_group: 0
-element.generator.star:
-  name: "@key:l10n.symbol.generator.star.name"
+element.generator.workshop:
+  name: "@key:l10n.symbol.generator.workshop.name"
   variants:
     - predicate: "merged(0)"
-      drawing: "@key:element.generator.star.v0"
+      drawing: "@key:element.generator.workshop.v0"
       labels:
         text0:
           parts:
-            - l10n: "@key:l10n.symbol.generator.star.glyph"
+            - l10n: "@key:l10n.symbol.generator.workshop.glyph"
       ports:
         - pos: [-1.0, 0.0]
           direction: [-1.0, 0.0]
@@ -124,14 +124,11 @@ element.generator.star:
           direction: [-1.0, 0.0]
         - pos: [-1.0, 0.0]
           direction: [-1.0, 0.0]
-        - pos: [1.0, 0.0]
-          direction: [1.0, 0.0]
-    - predicate: "merged(1)"
-      drawing: "@key:element.generator.star.v1"
+    - drawing: "@key:element.generator.workshop.v1"
       labels:
         text0:
           parts:
-            - l10n: "@key:l10n.symbol.generator.star.glyph"
+            - l10n: "@key:l10n.symbol.generator.workshop.glyph"
       ports:
         - pos: [-1.0, 0.6]
           direction: [-1.0, 0.0]
@@ -139,26 +136,9 @@ element.generator.star:
           direction: [-1.0, 0.0]
         - pos: [-1.0, -0.6]
           direction: [-1.0, 0.0]
-        - pos: [1.0, 0.0]
-          direction: [1.0, 0.0]
-    - drawing: "@key:element.generator.star.v2"
-      labels:
-        text0:
-          parts:
-            - l10n: "@key:l10n.symbol.generator.star.glyph"
-      ports:
-        - pos: [-1.0, 0.6]
-          direction: [-1.0, 0.0]
-        - pos: [-1.0, 0.0]
-          direction: [-1.0, 0.0]
-        - pos: [-1.0, -0.6]
-          direction: [-1.0, 0.0]
-        - pos: [1.0, 0.0]
-          direction: [1.0, 0.0]
-  port_group: [0, 0, 0, 1]
+  port_group: [0, 0, 0]
   port_group_def:
     - merge_group: 0
-    - merge_group: 1
 element.grounding:
   name: "@key:l10n.symbol.grounding.name"
   variants:

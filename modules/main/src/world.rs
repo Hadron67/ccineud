@@ -3260,6 +3260,36 @@ mod tests {
         circuit.commit().expect("the empty circuit compiles");
     }
 
+    #[test]
+    fn workshop_generator_grounds_its_internal_neutral_node() {
+        let mut world = builtin_world();
+        let workshop = element(&mut world, "element.generator.workshop");
+        let mut circuit = circuit();
+        circuit
+            .new_element(&world, workshop)
+            .expect("workshop assembly");
+        circuit.commit().expect("the workshop circuit compiles");
+
+        let binds = &circuit.bindings.elements[&workshop];
+        assert_eq!(binds.port_node.len(), 3);
+        assert_eq!(binds.net_node.len(), 4);
+        assert_eq!(binds.prim_element.len(), 1);
+        assert_eq!(binds.ground.len(), 1);
+
+        let neutral = binds.net_node[3];
+        assert!(binds.port_node.iter().all(|node| *node != neutral));
+        let earth = circuit.earth.expect("the neutral ground creates earth");
+        assert!(circuit.circuit.netlist().is_preferred_reference(earth));
+        assert_eq!(
+            circuit.circuit.netlist().terminal_node(binds.ground[0], 0),
+            Some(neutral)
+        );
+        assert_eq!(
+            circuit.circuit.netlist().terminal_node(binds.ground[0], 1),
+            Some(earth)
+        );
+    }
+
     /// Two buses joined by a builtin overhead line, placed ten metres apart.
     fn line_world() -> (World, Id<Element>, Id<Element>, Id<Line>) {
         let mut world = builtin_world();

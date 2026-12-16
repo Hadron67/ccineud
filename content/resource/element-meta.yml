@@ -13,9 +13,9 @@ element.generator:
 element.generator.delta:
   name: "@key:l10n.element.generator.delta.name"
   desc: "@key:l10n.element.generator.delta.desc"
-element.generator.star:
-  name: "@key:l10n.element.generator.star.name"
-  desc: "@key:l10n.element.generator.star.desc"
+element.generator.workshop:
+  name: "@key:l10n.element.generator.workshop.name"
+  desc: "@key:l10n.element.generator.workshop.desc"
 element.grounding:
   name: "@key:l10n.element.grounding.name"
   desc: "@key:l10n.element.grounding.desc"

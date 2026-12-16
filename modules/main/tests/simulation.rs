@@ -961,3 +961,30 @@ fn a_tick_needs_a_full_period() {
         frames[0].time
     );
 }
+
+/// The grounded-neutral workshop star generator is assembled from the built-in
+/// behavior pack with exactly three external terminals and advances normally.
+#[test]
+fn workshop_generator_exposes_three_terminals_and_runs() {
+    let mut h = Harness::new();
+    let client = h.connect_ready();
+    let doc = new_document(&mut h, client);
+    let workshop = create_element(&mut h, client, doc, "element.generator.workshop", 0);
+    let sim = accepted_sim(&mut h, client, doc, SimCommand::Run);
+    assert_eq!(sim.status, DocumentStatus::Running);
+    h.take(client);
+
+    h.clock_tick();
+    let inbox = h.take(client);
+    let frames: Vec<&Frame> = inbox.frames(doc).collect();
+    let frame = *frames.last().expect("a running tick produces a frame");
+    let columns: Vec<_> = frame
+        .columns
+        .iter()
+        .filter(|column| column.target == FrameTarget::Element(workshop))
+        .collect();
+    assert_eq!(columns.len(), 1, "one column for the workshop element");
+    assert_eq!(columns[0].terminal_count, 3);
+    assert_eq!(columns[0].values.len(), 18);
+    assert!(columns[0].values.iter().all(|value| value.is_finite()));
+}

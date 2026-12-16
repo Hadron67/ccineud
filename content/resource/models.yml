@@ -73,23 +73,20 @@ element.generator.delta:
       direction: [1.0, 0.0, 0.0]
   external_ports: [0, 1, 2]
   waypoint_ports: []
-element.generator.star:
-  name: "@key:l10n.model.generator.star.name"
-  geometry: "@key:element.generator.star"
+element.generator.workshop:
+  name: "@key:l10n.model.generator.workshop.name"
+  geometry: "@key:element.generator.workshop"
   port_defs:
-    - position: [-1.04, 0.0, 2.1499999]
-      normal: [-1.0, 0.0, 0.0]
-      direction: [-1.0, 0.0, 0.0]
-    - position: [-0.44, 0.0, 2.1499999]
-      normal: [-1.0, 0.0, 0.0]
-      direction: [-1.0, 0.0, 0.0]
-    - position: [0.43999994, 0.0, 2.1499999]
-      normal: [1.0, 0.0, 0.0]
-      direction: [1.0, 0.0, 0.0]
-    - position: [1.0399998, 0.0, 2.1499999]
-      normal: [1.0, 0.0, 0.0]
-      direction: [1.0, 0.0, 0.0]
-  external_ports: [0, 1, 2, 3]
+    - position: [-0.65, 0.0, 3.0]
+      normal: [0.0, 0.0, 1.0]
+      direction: [0.0, 0.0, 1.0]
+    - position: [0.0, 0.0, 3.0]
+      normal: [0.0, 0.0, 1.0]
+      direction: [0.0, 0.0, 1.0]
+    - position: [0.65, 0.0, 3.0]
+      normal: [0.0, 0.0, 1.0]
+      direction: [0.0, 0.0, 1.0]
+  external_ports: [0, 1, 2]
   waypoint_ports: []
 element.grounding:
   name: "@key:l10n.model.grounding.name"

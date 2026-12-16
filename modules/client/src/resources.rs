@@ -323,7 +323,7 @@ mod tests {
         let bytes = resource_archive();
         let behavior = behavior_pack();
         let pack = load_resource_pack(&bytes, &behavior).expect("full pack loads");
-        assert_eq!(pack.symbol_shape.len(), 15);
+        assert_eq!(pack.symbol_shape.len(), 14);
         assert_eq!(pack.model_geometry.len(), 9);
 
         let breaker = pack
@@ -382,6 +382,60 @@ mod tests {
             .triangles
             .iter()
             .any(|triangle| triangle.color == Rgba::rgb(113, 114, 111)));
+
+        let workshop = pack
+            .model
+            .resolve("element.generator.workshop")
+            .expect("workshop model");
+        assert_eq!(workshop.external_ports.len(), 3);
+        assert_eq!(workshop.port_defs.len(), 3);
+        assert_eq!(
+            workshop
+                .port_defs
+                .iter()
+                .map(|port| (port.position.x, port.position.y, port.position.z))
+                .collect::<Vec<_>>(),
+            vec![(-0.65, 0.0, 3.0), (0.0, 0.0, 3.0), (0.65, 0.0, 3.0)]
+        );
+        let workshop_geometry = pack
+            .model_geometry
+            .get(workshop.geometry)
+            .expect("workshop geometry");
+        assert!(workshop_geometry.triangles.len() > 10_000);
+        let top_vertices: Vec<_> = workshop_geometry
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.corners)
+            .filter(|corner| corner[2] > 2.999)
+            .collect();
+        assert!(!top_vertices.is_empty());
+        for x in [-0.65, 0.0, 0.65] {
+            assert!(top_vertices
+                .iter()
+                .any(|corner| (corner[0] - x).abs() < 0.06 && corner[1].abs() < 0.06));
+        }
+        assert!(top_vertices.iter().all(|corner| {
+            [-0.65, 0.0, 0.65]
+                .iter()
+                .any(|x| (corner[0] - x).abs() < 0.06 && corner[1].abs() < 0.06)
+        }));
+
+        let workshop_symbol = pack
+            .one_line_model
+            .resolve("element.generator.workshop")
+            .expect("workshop symbol");
+        assert_eq!(workshop_symbol.variants.len(), 2);
+        for variant in &workshop_symbol.variants {
+            assert_eq!(variant.ports.len(), 3);
+        }
+        assert_eq!(workshop_symbol.port_group, vec![0, 0, 0]);
+        assert_eq!(workshop_symbol.port_group_def.len(), 1);
+        assert_eq!(workshop_symbol.port_group_def[0].merge_group, 0);
+        assert!(pack
+            .one_line_model
+            .resolve("element.generator.star")
+            .is_none());
+        assert!(pack.model.resolve("element.generator.star").is_none());
 
         let encoded = pack.to_bytes().expect("resource pack encodes");
         let decoded = ccineud_common::registry::ResourcePack::from_bytes(&encoded)
