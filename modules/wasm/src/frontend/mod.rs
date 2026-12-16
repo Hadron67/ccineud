@@ -50,6 +50,10 @@ impl RenderApi for FrontHost {
         self.renderer.set_depth_test(enabled);
     }
 
+    fn set_depth_write(&mut self, enabled: bool) {
+        self.renderer.set_depth_write(enabled);
+    }
+
     fn set_scissor(&mut self, rect: Option<Rect>) {
         self.renderer.set_scissor(rect);
     }

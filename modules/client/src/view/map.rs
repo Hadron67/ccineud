@@ -3,9 +3,10 @@
 //! The map draws terrain regions and tiles, element models (`Model3DDef`),
 //! overhead lines as solid catenary tubes, ports, labels and the
 //! selection/hover overlay. Geometry is drawn in world space with the fixed map
-//! basis and the camera matrix; the overlay and the labels are projected to
-//! screen space and drawn with `screen_transform`, so no world-space geometry
-//! is submitted after that switch.
+//! basis and the camera matrix. Element selection frames are part of that
+//! geometry: opaque edge bars are drawn with the element models and the
+//! translucent faces after them. The line outline, port markers and labels
+//! are screen-space annotations drawn with `screen_transform`.
 //!
 //! Every pass tolerates missing resources: a tile state that does not resolve
 //! is skipped, an element without a model is drawn as a placeholder box, a port
@@ -26,9 +27,9 @@ use crate::gfx::{screen_transform, Mat4, Primitive, RenderApi, TextAlign, TextRu
 use crate::resources::Resources;
 use crate::view::line_curve::overhead_curve;
 use crate::view::{
-    draw_triangles, grow_rect, project, push_rect, push_rect_outline, push_segment, rect_is_finite,
-    transform_world_point, valid_pane, view_projection, Draft, Hit, Selection, Translucent,
-    ViewDocument, ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
+    draw_triangles, project, push_rect, push_rect_outline, push_segment, transform_world_point,
+    valid_pane, view_projection, Draft, Hit, Selection, Translucent, TransparentPass, ViewDocument,
+    ViewKind, ViewState, PLACEMENT_PREVIEW_OPACITY,
 };
 
 /// Half edge length of the placeholder box of an element without a model, in
@@ -43,8 +44,49 @@ const CYLINDER_SIDES: usize = 16;
 /// Darkening factor of the vertical faces of a model primitive, giving the
 /// unlit flat colours a basic block feel.
 const SIDE_SHADE: f32 = 0.75;
-/// Width of the selection and hover outline, in logical pixels.
+/// Width of the line outline and the port hover outline, in logical pixels.
 const OVERLAY_WIDTH: f32 = 2.0;
+/// Width of the edges of an element's bounding box, in logical pixels.
+const BOX_EDGE_WIDTH: f32 = 3.0;
+/// Largest world thickness of a frame bar, in metres.
+///
+/// The map projection always leaves at least two metres of depth on both
+/// sides of its content, so this keeps the frame inside the depth range at
+/// every zoom. Below the zoom where the bar reaches this size, the frame gets
+/// thinner than [`BOX_EDGE_WIDTH`] on screen instead of extending far past the
+/// model and being clipped.
+const MAX_BOX_BAR_THICKNESS: f32 = 1.0;
+/// Opacity of the translucent faces of an element's bounding box.
+const BOX_FILL_OPACITY: f32 = 0.15;
+/// Margin around an element's model bounds for its bounding box, in metres, so
+/// coincident faces do not z-fight with the model.
+const BOX_MARGIN: f32 = 0.02;
+/// The twelve edges of a box as pairs of corner indices, where bit 0, 1 and 2
+/// of an index select the upper corner on the x, y and z axis.
+const BOX_EDGES: [[usize; 2]; 12] = [
+    [0, 1],
+    [2, 3],
+    [4, 5],
+    [6, 7],
+    [0, 2],
+    [1, 3],
+    [4, 6],
+    [5, 7],
+    [0, 4],
+    [1, 5],
+    [2, 6],
+    [3, 7],
+];
+/// The six faces of a box as corner indices, in the order bottom, top,
+/// front (`y-`), back (`y+`), left (`x-`) and right (`x+`).
+const BOX_FACES: [[usize; 4]; 6] = [
+    [0, 1, 3, 2],
+    [4, 6, 7, 5],
+    [0, 4, 5, 1],
+    [2, 3, 7, 6],
+    [0, 2, 6, 4],
+    [1, 5, 7, 3],
+];
 /// Half edge length of the screen square around a hovered port, in logical
 /// pixels (an eight-pixel square).
 const PORT_OVERLAY_HALF: f32 = 4.0;
@@ -103,12 +145,14 @@ pub(crate) fn basis() -> Mat4 {
 
 /// Draws the whole map view in `viewport`.
 ///
-/// The pass order is fixed: terrain, line routes, element models, the wire
-/// draft, the element placement preview, then the screen-space port markers,
-/// selection overlay and labels. Depth testing is enabled for the world-space
-/// passes and disabled for the preview and labels, so the preview is never
-/// hidden by its own transparent faces and labels stay readable above it. Port
-/// markers are drawn only at close zoom, on the projected terminal anchors.
+/// The pass order is fixed: terrain, line routes, element models, the opaque
+/// edge bars of element selection frames, their translucent faces, the wire
+/// draft, the element placement preview, then the screen-space port markers
+/// and line outlines and finally the labels. Depth testing is enabled for the
+/// world-space passes, and the translucent faces keep it enabled without
+/// writing depth. The preview turns depth testing off locally, so it is never
+/// hidden by the scene, and labels stay readable above it. Port markers are
+/// drawn only at close zoom, on the projected terminal anchors.
 pub(crate) fn render(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -123,12 +167,15 @@ pub(crate) fn render(
     let projection = view_projection(view, viewport, document, resources);
 
     host.set_depth_test(true);
+    host.set_depth_write(true);
     host.set_transform(&projection);
 
     draw_terrain(host, world);
     let endpoints = connected_ports(world);
     draw_lines(host, world, resources, view.camera(ViewKind::Map).zoom);
     draw_elements(host, world, resources);
+    draw_element_frames(host, view, world, resources);
+    draw_element_box_faces(host, &projection, view, world, resources);
     draw_draft(host, view, world, resources);
     draw_placement_preview(host, view, viewport, world, &projection, resources);
     draw_overlay(
@@ -173,8 +220,25 @@ fn push_quad(
     d: Vec3<f32>,
     color: Rgba,
 ) {
-    push_triangle(vertices, a, b, c, color);
-    push_triangle(vertices, a, c, d, color);
+    vertices.extend_from_slice(&quad_vertices(a, b, c, d, color));
+}
+
+/// The two triangles of one quad, in the order `a, b, c, a, c, d`.
+fn quad_vertices(
+    a: Vec3<f32>,
+    b: Vec3<f32>,
+    c: Vec3<f32>,
+    d: Vec3<f32>,
+    color: Rgba,
+) -> [Vertex; 6] {
+    [
+        vertex(a.x, a.y, a.z, color),
+        vertex(b.x, b.y, b.z, color),
+        vertex(c.x, c.y, c.z, color),
+        vertex(a.x, a.y, a.z, color),
+        vertex(c.x, c.y, c.z, color),
+        vertex(d.x, d.y, d.z, color),
+    ]
 }
 
 /// Appends one world-space line segment.
@@ -494,14 +558,8 @@ fn draw_model(host: &mut dyn RenderApi, transform: Transform, model: &Model3DDef
     }
 }
 
-/// Appends the twelve triangles of one transformed axis-aligned box.
-fn push_box(
-    vertices: &mut Vec<Vertex>,
-    transform: Transform,
-    center: Vec3<f32>,
-    size: Vec3<f32>,
-    color: Rgba,
-) {
+/// The eight corners of one transformed box, in the bit order of its axes.
+fn box_corners(transform: Transform, center: Vec3<f32>, size: Vec3<f32>) -> [Vec3<f32>; 8] {
     let half = size.scale(0.5);
     let mut corners = [Vec3::ZERO; 8];
     for (index, corner) in corners.iter_mut().enumerate() {
@@ -512,17 +570,20 @@ fn push_box(
         );
         *corner = transform_world_point(transform, local);
     }
+    corners
+}
+
+/// Appends the twelve triangles of one transformed axis-aligned box.
+fn push_box(
+    vertices: &mut Vec<Vertex>,
+    transform: Transform,
+    center: Vec3<f32>,
+    size: Vec3<f32>,
+    color: Rgba,
+) {
+    let corners = box_corners(transform, center, size);
     let side = shade(color, SIDE_SHADE);
-    // Bottom, top, front (`y-`), back (`y+`), left (`x-`) and right (`x+`).
-    const FACES: [[usize; 4]; 6] = [
-        [0, 1, 3, 2],
-        [4, 6, 7, 5],
-        [0, 4, 5, 1],
-        [2, 3, 7, 6],
-        [0, 2, 6, 4],
-        [1, 5, 7, 3],
-    ];
-    for (face, indices) in FACES.iter().enumerate() {
+    for (face, indices) in BOX_FACES.iter().enumerate() {
         let face_color = if face == 1 { color } else { side };
         push_quad(
             vertices,
@@ -777,14 +838,166 @@ fn bounds_corners(bounds: BoundingBox) -> [Vec3<f32>; 8] {
     corners
 }
 
-/// Draws the port markers and the selection and hover overlay in screen space.
+/// World-space thickness of the selection frame bars at the current zoom.
 ///
-/// An element is outlined by the projection of its transformed model bounds, a
-/// line by its projected route and a hovered port by a small square around its
-/// projected anchor. A selected object is drawn in the selection colour and an
-/// unselected hovered object in the hover colour. Port markers are drawn first,
-/// only at or above [`PORT_MARKER_ZOOM`], so the hover square stays visible on
-/// top of them.
+/// The frame is ordinary scene geometry, so its width is a physical size. It
+/// is derived from the logical stroke width so the frame stays about the same
+/// width on screen as the camera zooms.
+fn box_frame_thickness(zoom: f32) -> f32 {
+    if zoom.is_finite() && zoom > 0.0 {
+        (BOX_EDGE_WIDTH / zoom).min(MAX_BOX_BAR_THICKNESS)
+    } else {
+        BOX_MARGIN * 2.0
+    }
+}
+
+/// Draws the opaque edge bars of every selected and hovered element frame.
+fn draw_element_frames(
+    host: &mut dyn RenderApi,
+    view: &ViewState,
+    world: &World,
+    resources: &Resources,
+) {
+    let thickness = box_frame_thickness(view.camera(ViewKind::Map).zoom);
+    for entry in &view.selection {
+        if let Selection::Element(element) = *entry {
+            draw_element_box_bars(host, world, resources, element, thickness, SELECTION_COLOR);
+        }
+    }
+    if let Some(Hit::Element(element)) = view.hover {
+        if !view.selection.contains(&Selection::Element(element)) {
+            draw_element_box_bars(host, world, resources, element, thickness, HOVER_COLOR);
+        }
+    }
+}
+
+/// Draws the twelve solid bars of one element's bounding frame.
+fn draw_element_box_bars(
+    host: &mut dyn RenderApi,
+    world: &World,
+    resources: &Resources,
+    element: Id<Element>,
+    thickness: f32,
+    color: Rgba,
+) {
+    let Some(instance) = world.data.elements.get(element.index()) else {
+        return;
+    };
+    let corners = bounds_corners(element_box_bounds(world, resources, instance, thickness));
+    let mut vertices = Vec::new();
+    for [from, to] in BOX_EDGES {
+        let a = corners[from];
+        let b = corners[to];
+        let center = (a + b) * 0.5;
+        let size = Vec3::new(
+            (a.x - b.x).abs() + thickness,
+            (a.y - b.y).abs() + thickness,
+            (a.z - b.z).abs() + thickness,
+        );
+        push_box(&mut vertices, instance.transform, center, size, color);
+    }
+    draw_triangles(host, &vertices);
+}
+
+/// Draws the translucent faces of every selected and hovered element frame.
+///
+/// Faces of all frames share one back-to-front order, because translucent
+/// surfaces must never be ordered by draw call alone. The pass keeps depth
+/// testing so opaque geometry hides the faces behind it, but does not write
+/// depth, so overlapping faces and later translucent geometry still show.
+fn draw_element_box_faces(
+    host: &mut dyn RenderApi,
+    projection: &Mat4,
+    view: &ViewState,
+    world: &World,
+    resources: &Resources,
+) {
+    let thickness = box_frame_thickness(view.camera(ViewKind::Map).zoom);
+    let mut faces: Vec<(f32, [Vertex; 6])> = Vec::new();
+    for entry in &view.selection {
+        if let Selection::Element(element) = *entry {
+            collect_element_box_faces(
+                &mut faces,
+                projection,
+                world,
+                resources,
+                element,
+                thickness,
+                SELECTION_COLOR,
+            );
+        }
+    }
+    if let Some(Hit::Element(element)) = view.hover {
+        if !view.selection.contains(&Selection::Element(element)) {
+            collect_element_box_faces(
+                &mut faces,
+                projection,
+                world,
+                resources,
+                element,
+                thickness,
+                HOVER_COLOR,
+            );
+        }
+    }
+    if faces.is_empty() {
+        return;
+    }
+    faces.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut pass = TransparentPass::new(host);
+    for (_, vertices) in &faces {
+        draw_triangles(pass.target(), vertices);
+    }
+}
+
+/// Collects the six translucent faces of one element's bounding frame.
+fn collect_element_box_faces(
+    faces: &mut Vec<(f32, [Vertex; 6])>,
+    projection: &Mat4,
+    world: &World,
+    resources: &Resources,
+    element: Id<Element>,
+    thickness: f32,
+    color: Rgba,
+) {
+    let Some(instance) = world.data.elements.get(element.index()) else {
+        return;
+    };
+    let corners = bounds_corners(element_box_bounds(world, resources, instance, thickness))
+        .map(|corner| transform_world_point(instance.transform, corner));
+    let alpha = (f32::from(color.a) * BOX_FILL_OPACITY)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    for (face, indices) in BOX_FACES.iter().enumerate() {
+        let a = corners[indices[0]];
+        let b = corners[indices[1]];
+        let c = corners[indices[2]];
+        let d = corners[indices[3]];
+        let center = (a + b + c + d) * 0.25;
+        let clip = projection.transform(Vec4::point(center.x, center.y, center.z));
+        if !clip.w.is_finite() || clip.w <= 0.0 {
+            continue;
+        }
+        let depth = clip.z / clip.w;
+        if !depth.is_finite() {
+            continue;
+        }
+        let shaded = if face == 1 {
+            color
+        } else {
+            shade(color, SIDE_SHADE)
+        };
+        let fill = Rgba::with_alpha(shaded.r, shaded.g, shaded.b, alpha);
+        faces.push((depth, quad_vertices(a, b, c, d, fill)));
+    }
+}
+
+/// Draws the port markers and the line selection and hover outlines.
+///
+/// Both are screen-space annotations on top of the model view. Port markers
+/// are drawn first, only at or above [`PORT_MARKER_ZOOM`], so the hover square
+/// stays visible on top of them. Element frames are not here: they are scene
+/// geometry drawn with the models.
 fn draw_overlay(
     host: &mut dyn RenderApi,
     viewport: Rect,
@@ -806,17 +1019,8 @@ fn draw_overlay(
         );
     }
     for entry in &view.selection {
-        match *entry {
-            Selection::Element(element) => draw_element_outline(
-                host,
-                viewport,
-                projection,
-                document.world,
-                resources,
-                element,
-                SELECTION_COLOR,
-            ),
-            Selection::Line(line) => draw_line_outline(
+        if let Selection::Line(line) = *entry {
+            draw_line_outline(
                 host,
                 viewport,
                 projection,
@@ -824,21 +1028,10 @@ fn draw_overlay(
                 resources,
                 line,
                 SELECTION_COLOR,
-            ),
+            );
         }
     }
     match view.hover {
-        Some(Hit::Element(element)) if !view.selection.contains(&Selection::Element(element)) => {
-            draw_element_outline(
-                host,
-                viewport,
-                projection,
-                document.world,
-                resources,
-                element,
-                HOVER_COLOR,
-            );
-        }
         Some(Hit::ElementPort(port)) => {
             draw_port_overlay(host, viewport, projection, document.world, resources, port);
         }
@@ -857,36 +1050,20 @@ fn draw_overlay(
     }
 }
 
-/// Outlines the screen rectangle of one element's transformed model bounds.
-fn draw_element_outline(
-    host: &mut dyn RenderApi,
-    viewport: Rect,
-    projection: &Mat4,
+/// Bounds of the box around one element, with room for its frame bars.
+fn element_box_bounds(
     world: &World,
     resources: &Resources,
-    element: Id<Element>,
-    color: Rgba,
-) {
-    let Some(instance) = world.data.elements.get(element.index()) else {
-        return;
-    };
-    let bounds = element_bounds(world, resources, instance);
-    let mut screen = Rect::EMPTY;
-    for corner in bounds_corners(bounds) {
-        if let Some(pos) = project(
-            projection,
-            viewport,
-            transform_world_point(instance.transform, corner),
-        ) {
-            grow_rect(&mut screen, pos);
-        }
+    element: &Element,
+    thickness: f32,
+) -> BoundingBox {
+    let bounds = element_bounds(world, resources, element);
+    let margin = BOX_MARGIN.max(thickness * 0.5);
+    let margin = Vec3::new(margin, margin, margin);
+    BoundingBox {
+        lower: bounds.lower - margin,
+        upper: bounds.upper + margin,
     }
-    if !rect_is_finite(screen) {
-        return;
-    }
-    let mut vertices = Vec::new();
-    push_rect_outline(&mut vertices, screen, OVERLAY_WIDTH, color);
-    draw_triangles(host, &vertices);
 }
 
 /// Outlines the projected catenary of one line.
@@ -1060,11 +1237,13 @@ mod tests {
 
     use super::{
         conductor_radius, draw_overhead_line, draw_port_markers, port_position, render,
-        PORT_CONNECTED_COLOR, PORT_MARKER_ZOOM, PORT_OPEN_COLOR,
+        PORT_CONNECTED_COLOR, PORT_MARKER_ZOOM, PORT_OPEN_COLOR, SELECTION_COLOR,
     };
-    use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
+    use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vec4, Vertex};
     use crate::resources::Resources;
-    use crate::view::{project, view_projection, Tool, ViewDocument, ViewKind, ViewState};
+    use crate::view::{
+        project, view_projection, Selection, Tool, ViewDocument, ViewKind, ViewState,
+    };
     use ccineud_common::math::{BoundingBox, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
     use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
@@ -1091,6 +1270,10 @@ mod tests {
         texts: Vec<String>,
         /// Depth test state changes, in order.
         depth: Vec<bool>,
+        /// Depth write state changes, in order.
+        depth_writes: Vec<bool>,
+        /// Depth test and depth write state of every submitted batch.
+        draw_states: Vec<(bool, bool)>,
     }
 
     impl RenderApi for RecordingApi {
@@ -1102,9 +1285,17 @@ mod tests {
             self.depth.push(enabled);
         }
 
+        fn set_depth_write(&mut self, enabled: bool) {
+            self.depth_writes.push(enabled);
+        }
+
         fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
         fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {
+            self.draw_states.push((
+                *self.depth.last().unwrap_or(&false),
+                *self.depth_writes.last().unwrap_or(&true),
+            ));
             self.draws.push((primitive, vertices.len()));
             self.vertices.push(vertices.to_vec());
         }
@@ -1411,6 +1602,164 @@ mod tests {
             vec![true, false, true, false],
             "only the preview pass turns depth testing off and it is restored"
         );
+    }
+
+    #[test]
+    fn a_selected_element_draws_a_world_space_frame_with_transparent_faces() {
+        let element_def = unit_definition();
+        let proto = element_def
+            .find("test.unit")
+            .expect("the definition exists");
+        let mut world = World::new(pack(TileRegistry::default(), element_def));
+        let mut transform = Transform::at(Vec3::new(2.0, 3.0, 0.0));
+        transform.yaw = 0.6;
+        let element = world
+            .add_element(proto, transform, SchematicPlacement::IDENTITY)
+            .expect("the definition is valid");
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let mut view = ViewState::new();
+        view.selection = vec![Selection::Element(element)];
+        let mut api = RecordingApi::default();
+
+        render(
+            &mut api,
+            pane(800.0, 600.0),
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+
+        assert_eq!(
+            api.draws,
+            vec![
+                (Primitive::Triangles, 36),
+                (Primitive::Triangles, 432),
+                (Primitive::Triangles, 6),
+                (Primitive::Triangles, 6),
+                (Primitive::Triangles, 6),
+                (Primitive::Triangles, 6),
+                (Primitive::Triangles, 6),
+                (Primitive::Triangles, 6),
+            ],
+            "the placeholder, the twelve solid edge bars and six translucent faces are batches"
+        );
+        let bars = &api.vertices[1];
+        assert!(
+            bars.iter().all(|vertex| vertex.color.a == 255)
+                && bars.iter().any(|vertex| vertex.color == SELECTION_COLOR),
+            "the frame bars are opaque selection-coloured scene geometry"
+        );
+        let z_extent = bars
+            .iter()
+            .map(|vertex| vertex.pos.z)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), z| {
+                (min.min(z), max.max(z))
+            });
+        assert!(
+            z_extent.0 < 0.0 && z_extent.1 > 0.5,
+            "the bars span the model height in world space"
+        );
+        let x_extent = bars
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), x| {
+                (min.min(x), max.max(x))
+            });
+        assert!(
+            x_extent.1 - x_extent.0 > 0.75,
+            "the frame follows the element rotation"
+        );
+        let faces: Vec<&Vertex> = api.vertices[2..].iter().flatten().collect();
+        assert!(
+            faces.iter().all(|vertex| vertex.color.a == 38),
+            "the box faces are translucent"
+        );
+        assert_eq!(
+            api.vertices[2..]
+                .iter()
+                .map(|batch| batch.len())
+                .collect::<Vec<_>>(),
+            vec![6, 6, 6, 6, 6, 6],
+            "each translucent face is submitted separately for depth sorting"
+        );
+        assert_eq!(
+            api.draw_states,
+            vec![
+                (true, true),
+                (true, true),
+                (true, false),
+                (true, false),
+                (true, false),
+                (true, false),
+                (true, false),
+                (true, false),
+            ],
+            "the bars write depth while the faces are tested but never write depth"
+        );
+        assert_eq!(
+            api.depth_writes,
+            vec![true, false, true],
+            "the translucent pass restores depth writing"
+        );
+    }
+
+    #[test]
+    fn translucent_frame_faces_are_sorted_back_to_front_across_elements() {
+        let element_def = unit_definition();
+        let proto = element_def
+            .find("test.unit")
+            .expect("the definition exists");
+        let mut world = World::new(pack(TileRegistry::default(), element_def));
+        let first = world
+            .add_element(
+                proto,
+                Transform::at(Vec3::new(2.0, 3.0, 0.0)),
+                SchematicPlacement::IDENTITY,
+            )
+            .expect("the definition is valid");
+        let second = world
+            .add_element(
+                proto,
+                Transform::at(Vec3::new(-8.0, 7.0, 0.0)),
+                SchematicPlacement::IDENTITY,
+            )
+            .expect("the definition is valid");
+        let ids = DocumentIds::new();
+        let resources = empty_resources();
+        let viewport = pane(800.0, 600.0);
+        let mut view = ViewState::new();
+        view.selection = vec![Selection::Element(first), Selection::Element(second)];
+        let projection = view_projection(&view, viewport, document(&world, &ids), &resources);
+        let mut api = RecordingApi::default();
+
+        render(
+            &mut api,
+            viewport,
+            &view,
+            document(&world, &ids),
+            &resources,
+        );
+
+        let faces = &api.vertices[4..];
+        assert_eq!(faces.len(), 12, "both frames submit their six faces");
+        let mut previous = f32::INFINITY;
+        for face in faces {
+            assert_eq!(face.len(), 6);
+            let center = [face[0], face[1], face[2], face[5]]
+                .into_iter()
+                .fold(Vec3::ZERO, |sum, vertex| {
+                    sum + Vec3::new(vertex.pos.x, vertex.pos.y, vertex.pos.z)
+                })
+                * 0.25;
+            let clip = projection.transform(Vec4::point(center.x, center.y, center.z));
+            let depth = clip.z / clip.w;
+            assert!(
+                depth <= previous + 1e-5,
+                "faces are drawn from the farthest to the nearest"
+            );
+            previous = depth;
+        }
     }
 
     #[test]

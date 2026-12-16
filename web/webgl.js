@@ -213,6 +213,9 @@ export function createWebGLImports(gl, options) {
     gl_depth_func(func) {
       gl.depthFunc(func);
     },
+    gl_depth_mask(enabled) {
+      gl.depthMask(enabled !== 0);
+    },
     gl_clear_color(r, g, b, a) {
       gl.clearColor(r, g, b, a);
     },

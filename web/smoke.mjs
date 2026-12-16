@@ -36,6 +36,7 @@ const EXPECTED_IMPORTS = [
   "gl_enable",
   "gl_disable",
   "gl_depth_func",
+  "gl_depth_mask",
   "gl_clear_color",
   "gl_clear",
   "gl_viewport",
@@ -188,6 +189,7 @@ function mockEnvironment() {
     gl_enable(cap) {},
     gl_disable(cap) {},
     gl_depth_func(func) {},
+    gl_depth_mask(enabled) {},
     gl_clear_color(r, g, b, a) {},
     gl_clear(mask) {
       calls.clear.push(mask);

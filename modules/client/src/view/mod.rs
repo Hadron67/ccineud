@@ -1469,6 +1469,10 @@ impl RenderApi for Translucent<'_> {
         self.target.set_depth_test(enabled);
     }
 
+    fn set_depth_write(&mut self, enabled: bool) {
+        self.target.set_depth_write(enabled);
+    }
+
     fn set_scissor(&mut self, rect: Option<Rect>) {
         self.target.set_scissor(rect);
     }
@@ -1488,6 +1492,38 @@ impl RenderApi for Translucent<'_> {
         let mut faded = *text;
         faded.color = self.fade(text.color);
         self.target.draw_text(&faded);
+    }
+}
+
+/// Drawing seam for depth-tested translucent scene geometry.
+///
+/// The vertices keep their own colours and alpha. On entry depth testing is
+/// enabled and depth writing is disabled, so the geometry is hidden by opaque
+/// geometry in front of it without recording depth for geometry drawn later.
+/// Geometry must already be ordered from far to near. Leaving the seam
+/// restores the normal scene state: depth testing and writing both enabled.
+pub(crate) struct TransparentPass<'a> {
+    target: &'a mut dyn RenderApi,
+}
+
+impl<'a> TransparentPass<'a> {
+    /// Starts the translucent pass on `target`.
+    pub(crate) fn new(target: &'a mut dyn RenderApi) -> TransparentPass<'a> {
+        target.set_depth_test(true);
+        target.set_depth_write(false);
+        TransparentPass { target }
+    }
+
+    /// The drawing host of the pass.
+    pub(crate) fn target(&mut self) -> &mut dyn RenderApi {
+        self.target
+    }
+}
+
+impl Drop for TransparentPass<'_> {
+    fn drop(&mut self) {
+        self.target.set_depth_write(true);
+        self.target.set_depth_test(true);
     }
 }
 

@@ -55,6 +55,8 @@ impl RenderApi for RecordingHost {
         self.calls.push("set_depth_test");
     }
 
+    fn set_depth_write(&mut self, _enabled: bool) {}
+
     fn set_scissor(&mut self, _rect: Option<Rect>) {
         self.calls.push("set_scissor");
     }

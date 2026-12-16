@@ -279,6 +279,13 @@ pub trait RenderApi {
     /// Enables or disables depth testing.
     fn set_depth_test(&mut self, enabled: bool);
 
+    /// Enables or disables recording fragments in the depth buffer.
+    ///
+    /// Depth writing is independent of [`RenderApi::set_depth_test`].
+    /// Translucent geometry is tested against opaque geometry but must not
+    /// write depth, or it hides geometry drawn later.
+    fn set_depth_write(&mut self, enabled: bool);
+
     /// Limits later drawing to `rect` in logical pixels, or to the whole
     /// window when `None`.
     ///
@@ -378,6 +385,7 @@ impl<'a, H: RenderApi> HostPainter<'a, H> {
         self.clip = None;
         self.api.set_transform(&screen_transform(self.viewport));
         self.api.set_depth_test(false);
+        self.api.set_depth_write(true);
         self.api.set_scissor(None);
         self.ui_valid = true;
     }
@@ -478,6 +486,12 @@ impl<H: RenderApi> RenderApi for HostPainter<'_, H> {
         self.ui_valid = false;
     }
 
+    /// Sets the view depth write state and marks the UI state stale.
+    fn set_depth_write(&mut self, enabled: bool) {
+        self.api.set_depth_write(enabled);
+        self.ui_valid = false;
+    }
+
     /// Forwards the scissor rectangle to the host renderer.
     fn set_scissor(&mut self, rect: Option<Rect>) {
         self.api.set_scissor(rect);
@@ -514,6 +528,7 @@ mod tests {
         transforms: usize,
         matrices: Vec<Mat4>,
         depth_calls: Vec<bool>,
+        depth_write_calls: Vec<bool>,
         scissors: Vec<Option<Rect>>,
         clears: usize,
         draws: usize,
@@ -540,6 +555,10 @@ mod tests {
 
         fn set_depth_test(&mut self, enabled: bool) {
             self.depth_calls.push(enabled);
+        }
+
+        fn set_depth_write(&mut self, enabled: bool) {
+            self.depth_write_calls.push(enabled);
         }
 
         fn set_scissor(&mut self, rect: Option<Rect>) {
@@ -676,6 +695,11 @@ mod tests {
             api.depth_calls,
             vec![false, true, false],
             "the view may enable depth; the painter disables it again"
+        );
+        assert_eq!(
+            api.depth_write_calls,
+            vec![true, true],
+            "the painter starts with and restores depth writing for the next scene"
         );
         assert_eq!(api.scissors, vec![None, None]);
     }

@@ -39,6 +39,7 @@ extern "C" {
     fn gl_enable(cap: u32);
     fn gl_disable(cap: u32);
     fn gl_depth_func(func: u32);
+    fn gl_depth_mask(enabled: u32);
     fn gl_clear_color(r: f32, g: f32, b: f32, a: f32);
     fn gl_clear(mask: u32);
     fn gl_viewport(x: i32, y: i32, w: i32, h: i32);
@@ -195,6 +196,11 @@ pub fn disable(cap: u32) {
 /// Sets the depth comparison function.
 pub fn depth_func(func: u32) {
     unsafe { gl_depth_func(func) }
+}
+
+/// Enables or disables recording fragments in the depth buffer.
+pub fn depth_mask(enabled: bool) {
+    unsafe { gl_depth_mask(u32::from(enabled)) }
 }
 
 /// Sets the frame clear colour.

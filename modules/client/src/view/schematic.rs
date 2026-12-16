@@ -1017,6 +1017,8 @@ mod tests {
             self.depth.push(enabled);
         }
 
+        fn set_depth_write(&mut self, _enabled: bool) {}
+
         fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
         fn draw(&mut self, primitive: Primitive, vertices: &[Vertex]) {

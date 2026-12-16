@@ -4248,6 +4248,8 @@ mod tests {
 
         fn set_depth_test(&mut self, _enabled: bool) {}
 
+        fn set_depth_write(&mut self, _enabled: bool) {}
+
         fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
         fn draw(&mut self, _primitive: Primitive, _vertices: &[Vertex]) {}
@@ -4282,6 +4284,8 @@ mod tests {
         fn set_transform(&mut self, _transform: &Mat4) {}
 
         fn set_depth_test(&mut self, _enabled: bool) {}
+
+        fn set_depth_write(&mut self, _enabled: bool) {}
 
         fn set_scissor(&mut self, _rect: Option<Rect>) {}
 

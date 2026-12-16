@@ -51,6 +51,8 @@ impl RenderApi for RecordingHost {
         self.depths.push(enabled);
     }
 
+    fn set_depth_write(&mut self, _enabled: bool) {}
+
     fn set_scissor(&mut self, _rect: Option<Rect>) {}
 
     fn draw(&mut self, _primitive: Primitive, vertices: &[Vertex]) {

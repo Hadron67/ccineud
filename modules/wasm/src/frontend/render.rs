@@ -100,6 +100,7 @@ impl TextTexture {
 pub struct Renderer {
     transform: [f32; 16],
     depth: bool,
+    depth_write: bool,
     scissor: Option<Rect>,
     viewport: Viewport,
     shape_program: u32,
@@ -135,6 +136,7 @@ impl Renderer {
         Ok(Renderer {
             transform: matrix_values(&Mat4::IDENTITY),
             depth: false,
+            depth_write: true,
             scissor: None,
             viewport: Viewport::default(),
             shape_program,
@@ -158,6 +160,7 @@ impl Renderer {
         } else {
             imports::disable(abi::DEPTH_TEST);
         }
+        imports::depth_mask(self.depth_write);
     }
 
     /// Applies the recorded scissor rectangle to the GL context.
@@ -357,6 +360,10 @@ impl RenderApi for Renderer {
 
     fn set_depth_test(&mut self, enabled: bool) {
         self.depth = enabled;
+    }
+
+    fn set_depth_write(&mut self, enabled: bool) {
+        self.depth_write = enabled;
     }
 
     fn set_scissor(&mut self, rect: Option<Rect>) {
