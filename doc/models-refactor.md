@@ -20,9 +20,9 @@
 资源包中的模型拆成四张表：
 
 - `one_line_model`：`Registry<OneLineModelDef>`，保持以元件稳定键为键。值是单线图模型元数据：`name`、`variants`（每个变体的 `predicate`、`drawing`、`labels`、`ports`）、`port_group` 和 `port_group_def`。`shapes` 和 `bounds` 不再是 YAML 字段。
-- `symbol_shape`：`Registry<SymbolShape>`，以 SVG 文件去掉扩展名后的文件名为键。每个值是一个 SVG 文件的绘制内容，即运行时已有的绘制指令列表，不再内嵌在模型变体里。
+- `symbol_shape`：`Registry<SymbolShape>`，以 SVG 文件去掉扩展名后的文件名为键。每个值是一个 SVG 文件的绘制内容，即资源层的绘制指令列表，不再内嵌在模型变体里。`SymbolShape` 和它的绘制指令属于 `ccineud-resources` 的资源层类型，只描述几何、样式、文字位置和文字元素身份，不含表达式或本地化标签。
 - `model`：`Registry<Model3DDef>`，保持以元件稳定键为键。值是三维模型元数据：`name`、`geometry`、`port_defs`、`external_ports` 和 `waypoint_ports`。`primitives` 和 `bounds` 不再是 YAML 字段。
-- `model_geometry`：`Registry<ModelGeometry>`，以三维模型文件去掉扩展名后的文件名为键。每个值是一个模型文件展开到模型局部坐标后的几何，包括三角形和线段批次及其扁平颜色。
+- `model_geometry`：`Registry<ModelGeometry>`，以三维模型文件去掉扩展名后的文件名为键。每个值是一个模型文件展开到模型局部坐标后的几何，包括三角形和线段批次及其扁平颜色。`ModelGeometry` 同样定义在 `ccineud-resources` 的资源层。
 
 模型元数据中的 `drawing` 和 `geometry` 是新的 `RegistryKey` 字段：`drawing` 指向 `symbol_shape`，`geometry` 指向 `model_geometry`。变体的几何由模型加载时查表得到；渲染、命中和布线几何查询从资源包解析出被引用的绘制或网格。模型定义不再保存另一份展开后的几何，实际文件对应的注册表是几何的唯一所有者。
 
@@ -107,9 +107,9 @@ element.breaker:
 - 路径只支持绝对和相对的直线命令 `M`、`L`、`H`、`V` 以及闭合命令 `Z`；曲线和圆弧不支持。`<rect>` 展开为四条直线，`<line>`、`<polyline>`、`<polygon>` 展开为折线。
 - 表现属性只支持 `fill`、`stroke`、`stroke-width`、`fill-opacity`、`stroke-opacity`、`font-size`、`text-anchor`。颜色支持 `none` 和 `#rgb`、`#rrggbb`；长度只接受不带单位的数值，不支持百分比、`em` 等依赖字体或视口的单位。表现属性按 SVG 的继承规则从祖先组解析到最终形状；内联 `style`、CSS、渐变、图案、虚线、标记、裁剪、蒙版、滤镜、`<use>`、`<defs>`、`<image>` 等改变外观的特性报错。`id`、命名空间和不影响呈现的编辑器属性可以忽略，但带 `id` 的 `<text>` 是 `labels` 的关联依据，其 `id` 必须唯一。
 - 路径的填充按当前渲染器的封闭子路径规则处理，描边只沿实际折线绘制；`Z` 形成一段回到子路径起点的直线。`<circle>` 与 `<text>` 和现有绘制指令一一对应。填充规则只接受非零规则；`fill-rule="evenodd"` 报错，因为当前渲染器不表达它。
-- `<text>` 的位置、字号、对齐和颜色来自 SVG，文字内容是没有对应 `labels` 条目时的字面量。YAML 变体的 `labels` 按元素 `id` 给出文字组成部分，组成部分沿用现有文字部分的四种语义（字面量、本地化键、带小数位数的数字表达式、文本表达式），不引入新的字符串拼接方式。SVG 只提供文字的位置和几何，本地化与表达式语义留在 YAML 元数据中；渲染仍走现有文字部分的求值路径。
+- `<text>` 的位置、字号、对齐和颜色来自 SVG，文字内容是没有对应 `labels` 条目时的字面量。YAML 变体的 `labels` 按元素 `id` 给出文字组成部分，组成部分沿用现有文字部分的四种语义（字面量、本地化键、带小数位数的数字表达式、文本表达式），不引入新的字符串拼接方式。SVG 只提供文字的位置、样式、元素 `id` 和缺省字面量，本地化与表达式语义留在 YAML 元数据中；渲染时客户端用变体的标签取代资源层的缺省文字，仍走现有文字部分的求值路径。
 
-SVG 文件不引用外部图片、字体或其他文件。它解析成 `SymbolShape` 后进入 `symbol_shape` 注册表；`OneLineModelDef` 的变体只保留对它的键引用、可选的标签覆盖和包围盒，不把 SVG 文档树、路径命令或 XML 结构带入运行时类型，文字元素的 `id` 只是加载时关联标签覆盖的结构标识。
+SVG 文件不引用外部图片、字体或其他文件。它解析成资源层的 `SymbolShape`（不携带编译后的文字标签）后进入 `symbol_shape` 注册表；`OneLineModelDef` 的变体只保留对它的键引用、可选的标签覆盖和包围盒，不把 SVG 文档树、路径命令或 XML 结构带入游戏模型类型，文字元素的 `id` 只是关联资源层文字指令与变体标签的结构标识。
 
 ## 三维模型文件：GLB
 
@@ -124,13 +124,27 @@ SVG 文件不引用外部图片、字体或其他文件。它解析成 `SymbolSh
 - 材质只读取 `pbrMetallicRoughness.baseColorFactor`，把线性颜色转换成渲染器使用的 sRGB RGBA，透明度一并保留；未指定材质时使用 glTF 默认的白色。纹理、图片和光照效果不参与渲染；引用了纹理的材质不能悄悄丢掉贴图，应报错。渲染器仍按每个三角形或线段的扁平颜色绘制，不新增灯光或着色模型。
 - 展开后的几何按模型局部坐标和扁平颜色存入 `model_geometry` 注册表，一个文件对应一个注册表条目；运行时类型不保存 glTF 的网格、访问器、节点或材质对象。
 
-## 加载边界与运行时
+## crate 边界
 
-资源包加载按现有分工扩展：
+`ccineud-pack` 重命名为 `ccineud-resources`。这是 crate 改名，不借机改变已有加载语义：目录、workspace 成员、依赖名、所有 import、派生宏展开中引用的 crate 路径以及现有文档中的名字一并从 `pack`/`ccineud_pack` 改成 `resources`/`ccineud_resources`。
 
-- `ccineud-pack` 增加按包内目录列出成员和读取成员原始字节的能力，以及用于清单中模型资产目录的必要接口。它不知道 SVG、glTF 或模型类型，`@file:` 的 YAML 引用语义也不变。
-- `ccineud-common` 负责 SVG、GLB 及 glTF 所需的只读 JSON 解析，把文件加载成 `SymbolShape` 和 `ModelGeometry`，并在资源包组装时校验模型元数据的 `drawing`、`geometry` 键、计算包围盒。`RegistryKey` 的 `@key:` 写法在这里统一实现；元数据中的谓词和标签仍用现有 `ResourceContext` 编译和诊断。`ResourcePack` 增加两个资产注册表字段，并随运行时模型类型的变化更新编解码；模型和资产仍不进入世界存档或服务端协议。
-- `ccineud-client` 的 `resources.rs` 处理清单格式和字段检查、资产目录、基础/完整两种加载模式的分派。基础模式仍不加载需要行为接口的单线图元数据，但可以加载三维模型元数据和 `model_geometry`；完整模式加载全部四张表。资源代次、整体替换和缓存失效逻辑不变。渲染和命中通过资源包把元数据中的键解析到 `SymbolShape` 或 `ModelGeometry`，元数据本身不保存文件内容。
+`ccineud-resources` 拥有全部资源文件和内容加载的格式知识：
+
+- 现有归档、YAML、注册表和清单加载机制。
+- SVG、SVG 所需 XML 和 GLB/glTF 所需 JSON 的只读子集解析，包括坐标轴转换、材质颜色转换、错误位置和资源目录读取。
+- SVG 绘制数据和网格几何这类资源层数据，以及 `SymbolShape`、`ModelGeometry` 和它们的绘制/图元类型。
+
+资源层的绘制数据只描述几何、样式、文字位置、文字元素身份和缺省字面量，不依赖游戏表达式或本地化标签。`ccineud-resources` 不依赖 `ccineud-common`，也不包含世界、元件行为、表达式求值或其它游戏规则；它只认识文件格式、资源数据以及通用的表和加载机制。`@file:` 的 YAML 引用语义不变。
+
+`ccineud-common` 的定位是服务端和客户端共用的**游戏逻辑**部分：表达式、行为内容定义、世界、协议以及客户端和服务端共同遵守的规则。SVG、glTF/GLB、XML/JSON 等资源文件格式的解析、轴向与颜色转换、资源层绘制/网格数据都不算游戏逻辑，不得放进 `ccineud-common`；它们属于 `ccineud-resources`。两个 crate 的 crate 级模块注释都要明确写这一点，尤其是 `ccineud-common` 的注释要标明“shared game logic”和“不承载资源文件格式解析”，避免后续再把资源格式代码放回 common。模型元数据中的谓词、文字标签组成部分等需要表达式和本地化求值的共享内容定义仍按现有归属留在 common，由加载层与 resources 解析出的资源数据组合；格式解析本身不反向依赖 common。
+
+依赖方向保持 `ccineud-common` 依赖 `ccineud-resources`（原来的 pack）。当前这个依赖关系不变，所以解析结果不能引用 common 的游戏类型：SVG/GLB 解析先产生 resources 自己的资源层类型，再由 common 侧的模型元数据与这些资源组合。`SymbolShape`/`DrawInst` 中原来和表达式绑定的文字标签一分为二：几何、样式、文字位置和缺省文字留在 resources 的绘制数据中，`TextLabel`/`TextPart` 和文字求值留在 common，变体元数据提供标签覆盖。
+
+资源包加载按这个边界扩展：
+
+- `ccineud-resources` 增加按包内目录列出成员和读取成员原始字节的能力，解析 SVG、GLB 和它们所需的 XML/JSON 子集，生成 `SymbolShape` 和 `ModelGeometry`，并提供资产注册表所需的资源层数据。格式解析的错误带包内路径以及 XML/JSON 行列或 GLB 偏移。
+- `ccineud-common` 在资源包组装时装入四张表，校验模型元数据的 `drawing`、`geometry` 键，计算包围盒，并编译元数据中的谓词和标签。`RegistryKey` 的 `@key:` 写法在这里统一实现；`ResourcePack` 增加两个资产注册表字段，并随模型/资源类型的变化更新编解码。模型和资产仍不进入世界存档或服务端协议。
+- `ccineud-client` 的 `resources.rs` 处理清单格式和字段检查、资产目录、基础/完整两种加载模式的分派。基础模式仍不加载需要行为接口的单线图元数据，但可以加载三维模型元数据和 `model_geometry`；完整模式加载全部四张表。资源代次、整体替换和缓存失效逻辑不变。渲染和命中通过资源包把元数据中的键解析到 resources 的 `SymbolShape` 或 `ModelGeometry`，再把变体的文字标签交给现有求值路径；元数据本身不保存文件内容。
 
 加载失败的诊断带资源包内路径以及 XML/JSON 的行列或 GLB 的偏移；引用键缺失时同时指出元数据文件和目标键。成功加载后不保留文件内容、路径、文件中的文本 id 或解析器结构。SVG 绘制和三维几何的包围盒在资源包组装时计算并检查有限，不再依赖 YAML 中可能和几何不一致的数值。
 
@@ -153,13 +167,14 @@ SVG 文件不引用外部图片、字体或其他文件。它解析成 `SymbolSh
 - GLB 解析：用测试内构造的最小 GLB 覆盖三角形和线段、有无索引、节点平移/旋转/缩放/矩阵组合、默认场景选择、材质基础色到 RGBA 的转换、轴向转换和由几何计算的包围盒；验证文件内 `extras` 不会被当作模型元数据。验证错误路径，包括坏块、外部 URI、必需扩展、蒙皮或形变、不支持的图元模式、缺失 `POSITION`、非法访问器、越界端口索引和非有限变换。
 - 资源包与渲染：验证元数据键解析到资产注册表、缺失引用使加载失败、文字标签覆盖作用于被引用变体、模型缺省或资产缺失时的现有兜底行为不被破坏；用现有渲染相关测试验证加载后的三维几何能被绘制、单线图变体被正确回放、缺模型仍画占位盒。
 - 内容迁移：对转换前后每个内置模型的绘制几何、颜色、文字、端口、挂点和包围盒做一次离线比对；保留完整资源包的加载测试。
+- crate 边界：确认 SVG/GLB/XML/JSON 解析、资源层绘制和网格类型位于 `ccineud-resources`，`ccineud-resources` 不依赖 `ccineud-common`；确认 `ccineud-common` 的 crate 级注释写明了共享游戏逻辑的定位和不承载资源文件格式解析，且没有新增格式解析入口。
 - 构建与约束：`xtask package_content`、原生测试和两个 wasm 构建通过；确认为这些格式新增的代码没有引入外部依赖，解析遍历不使用无界递归。
 
 验收标准是：在游戏外制作或修改一个元件的实际模型只需编辑对应的 SVG 或三维模型文件，模型元数据由引用它的 YAML 描述；模型文件内不要求写入任何游戏元数据，YAML 中也不再保存几何副本；变体、端口、挂点、合并组、标签和颜色语义与现有模型一致，不支持的特性会得到可定位的错误而不是被忽略。
 
 ## 实施顺序
 
-- 先实现 `RegistryKey<T>` 的 `@key:` 加载写法并迁移现有 YAML，同时给资源包加载器增加原始文件目录的枚举和读取以及格式 2 清单的资产目录字段。
-- 实现 SVG 子集和 `symbol_shape` 注册表，改造单线图模型元数据、变体引用、文字标签覆盖、包围盒计算和运行时查询。
-- 改造三维模型的运行时几何表示与渲染器，实现 GLB 子集和 `model_geometry` 注册表及元数据引用，删除旧的 YAML 内联几何加载实现。
-- 迁移内置单线图和三维模型文件，更新资源包说明和模型相关测试。
+- 先把 `ccineud-pack` 改名为 `ccineud-resources` 并同步目录、依赖、import 和派生宏路径，更新两个 crate 的 crate 级注释；同时实现 `RegistryKey<T>` 的 `@key:` 加载写法并迁移现有 YAML。
+- 在 `ccineud-resources` 中增加原始文件目录的枚举和读取、SVG 子集解析及资源层绘制类型；给资源包清单增加格式 2 的资产目录字段并实现 `symbol_shape` 注册表。
+- 在 `ccineud-resources` 中实现 GLB 子集解析及资源层网格类型；由 common 侧接入三维模型元数据、`model_geometry` 注册表、包围盒计算和渲染器改造，删除旧的 YAML 内联几何加载实现。
+- 改造单线图模型元数据、变体引用、文字标签覆盖、运行时查询和渲染，再迁移内置单线图和三维模型文件，更新资源包说明和模型相关测试。
