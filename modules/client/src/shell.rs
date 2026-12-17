@@ -1760,7 +1760,6 @@ impl GameScreen {
         self.middle.left.child.select.enabled = !read_only;
         let selected_line = self.data.selected_line();
         let closure = selected_line.and_then(|line| self.data.merge.line_closure(line));
-        let editable = !read_only && !editing;
         if selection.is_none() {
             self.middle.right = None;
         } else {
@@ -1772,10 +1771,8 @@ impl GameScreen {
                         panel.controls = ObjectPanelControls::Element(ElementControls::default());
                     }
                     if let ObjectPanelControls::Element(controls) = &mut panel.controls {
-                        controls.delete.enabled = editable;
-                        controls
-                            .params
-                            .sync(resources, world, element, editable, editing);
+                        controls.delete.enabled = !read_only && !editing;
+                        controls.params.sync(resources, world, element, !read_only);
                     }
                 }
                 Some(crate::view::Selection::Line(_)) => {
@@ -2157,16 +2154,9 @@ impl ParameterList {
     /// Rebuilds or updates the rows from the selected element's definition and
     /// current parameter values.
     ///
-    /// `editable` disables every control; `frozen` additionally keeps local
-    /// drag and submitted values on screen until the pending edit resolves.
-    fn sync(
-        &mut self,
-        resources: &Resources,
-        world: &World,
-        element: Id<Element>,
-        editable: bool,
-        frozen: bool,
-    ) {
+    /// Parameter edits are applied to the local world immediately, so values
+    /// read from it already include every change this client has sent.
+    fn sync(&mut self, resources: &Resources, world: &World, element: Id<Element>, editable: bool) {
         let Some(instance) = world.data.elements.get(element.index()) else {
             return;
         };
@@ -2198,7 +2188,7 @@ impl ParameterList {
                 break;
             };
             let value = instance.params.get(position).unwrap_or(&param.default);
-            row.sync(param, value, resources, editable, frozen);
+            row.sync(param, value, resources, editable);
         }
     }
 
@@ -2209,7 +2199,7 @@ impl ParameterList {
         index: usize,
         _event: &ClickEvent,
     ) {
-        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+        if ctx.shell.read_only {
             return;
         }
         let change = self
@@ -2224,7 +2214,7 @@ impl ParameterList {
 
     /// Sends changes completed by pointer input, such as a seek bar release.
     fn on_row_input(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &InputEvent) {
-        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+        if ctx.shell.read_only {
             return;
         }
         let mut changes = Vec::new();
@@ -2258,6 +2248,14 @@ impl ParameterList {
         let Some(element) = ctx.data.ids.identity_element(selected) else {
             return;
         };
+        if ctx
+            .data
+            .world
+            .set_element_param_at(selected, param_index, value.clone())
+            .is_err()
+        {
+            return;
+        }
         ctx.shell.commands.push((
             PendingKind::Edit,
             Request::Command(WorkspaceCommand::DocumentRequest {
@@ -2401,14 +2399,7 @@ impl ParamRow {
     }
 
     /// Updates the row from the authoritative value and parameter metadata.
-    fn sync(
-        &mut self,
-        param: &ParamDef,
-        value: &Value,
-        resources: &Resources,
-        editable: bool,
-        frozen: bool,
-    ) {
+    fn sync(&mut self, param: &ParamDef, value: &Value, resources: &Resources, editable: bool) {
         let title = param_title(param, resources);
         let unit = param.unit.as_ref().map(Str::as_str).unwrap_or("");
         match self {
@@ -2416,10 +2407,8 @@ impl ParamRow {
                 set_text(&mut row.name.child, &title);
                 let valid = match value {
                     Value::Bool(next) => {
-                        if !frozen {
-                            row.switch.value = *next;
-                            row.switch.changed = false;
-                        }
+                        row.switch.value = *next;
+                        row.switch.changed = false;
                         true
                     }
                     _ => false,
@@ -2448,14 +2437,14 @@ impl ParamRow {
                 row.bar.min = min;
                 row.bar.max = max;
                 row.bar.step = (max - min) / 1000.0;
-                if !frozen && !row.bar.dragging {
+                if !row.bar.dragging {
                     row.bar.value = current.unwrap_or(f64::NAN);
                     row.bar.commit = None;
                 }
                 row.bar.enabled = editable && current.is_some_and(f64::is_finite);
                 row.update_value();
             }
-            ParamRow::Integer(row) => row.sync(param, &title, unit, value, editable, frozen),
+            ParamRow::Integer(row) => row.sync(param, &title, unit, value, editable),
             ParamRow::ReadOnly(row) => {
                 set_text(&mut row.name.child, &title);
                 let mut text = format_value(value);
@@ -2478,11 +2467,11 @@ impl ParamRow {
                     None
                 }
             }
-            ParamRow::Float(row) => row
-                .bar
-                .commit
-                .take()
-                .map(|value| (row.index, Value::F64(value))),
+            ParamRow::Float(row) => {
+                let value = row.bar.commit.take()?;
+                row.update_value();
+                Some((row.index, Value::F64(value)))
+            }
             ParamRow::Integer(row) => row.take_commit(),
             ParamRow::ReadOnly(_) => None,
         }
@@ -2500,15 +2489,7 @@ impl FloatParam {
 
 impl IntegerParam {
     /// Updates the row from the authoritative integer and its bounds.
-    fn sync(
-        &mut self,
-        param: &ParamDef,
-        title: &str,
-        unit: &str,
-        value: &Value,
-        editable: bool,
-        frozen: bool,
-    ) {
+    fn sync(&mut self, param: &ParamDef, title: &str, unit: &str, value: &Value, editable: bool) {
         set_text(&mut self.name.child, title);
         self.unit = unit.to_owned();
         let current = match (self.typ, value) {
@@ -2519,9 +2500,7 @@ impl IntegerParam {
         let limits = integer_limits(param, self.typ);
         let valid = current.is_some() && limits.is_some();
         if let (Some(_), Some((min, max))) = (current, limits) {
-            if !frozen {
-                self.changed = false;
-            }
+            self.changed = false;
             self.min = min;
             self.max = max;
         } else {
@@ -2530,11 +2509,7 @@ impl IntegerParam {
         self.editable = editable && valid;
         match current {
             Some(current) if valid => {
-                if frozen {
-                    // Keep the locally displayed number until the edit resolves.
-                } else {
-                    self.number = current;
-                }
+                self.number = current;
                 self.update_text();
             }
             Some(current) if !valid => {
@@ -6431,6 +6406,23 @@ mod tests {
                 ..
             }] if (*value - 9.0).abs() < 1.0e-9
         ));
+        let screen = shell.game(doc).expect("the page exists");
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("the element controls are shown");
+        };
+        let ParamRow::Float(gain) = &controls.params.rows.children[1] else {
+            panic!("the float row exists");
+        };
+        assert_eq!(
+            gain.header.value.text, "9.00 pu",
+            "the value readout updates before the next synchronization pass"
+        );
     }
 
     #[test]
@@ -6484,9 +6476,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_parameter_edit_keeps_its_preview_and_reverts_after_it_ends() {
+    fn a_parameter_can_be_changed_while_an_earlier_edit_is_pending() {
         let mut shell = Shell::new();
-        let (doc, _) = open_parameter_document(&mut shell);
+        let (doc, element) = open_parameter_document(&mut shell);
         let position = {
             let screen = shell.game(doc).expect("the page exists");
             let panel = &screen
@@ -6526,6 +6518,17 @@ mod tests {
                 ..
             }]
         ));
+        {
+            let screen = shell.game(doc).expect("the page exists");
+            let instance = screen
+                .data
+                .world
+                .data
+                .elements
+                .get(element.index())
+                .expect("the element exists");
+            assert_eq!(instance.params[0], Value::Bool(false));
+        }
         shell.state.commands.clear();
         shell
             .state
@@ -6547,29 +6550,47 @@ mod tests {
             let ParamRow::Bool(closed) = &controls.params.rows.children[0] else {
                 panic!("the boolean row exists");
             };
-            assert!(!closed.switch.value, "the local preview is kept");
-            assert!(!closed.switch.enabled);
+            assert!(
+                !closed.switch.value,
+                "the local world already has the submitted value"
+            );
+            assert!(
+                closed.switch.enabled,
+                "a request in flight does not disable parameter controls"
+            );
         }
 
-        shell.state.pending.clear();
-        shell.sync_pages(&Resources::new(empty_pack()));
-        let screen = shell.game(doc).expect("the page exists");
-        let panel = &screen
-            .middle
-            .right
-            .as_ref()
-            .expect("the panel exists")
-            .child;
-        let ObjectPanelControls::Element(controls) = &panel.controls else {
-            panic!("the element controls are shown");
-        };
-        let ParamRow::Bool(closed) = &controls.params.rows.children[0] else {
-            panic!("the boolean row exists");
-        };
-        assert!(
-            closed.switch.value,
-            "without an accepted update the authoritative value returns"
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: position,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
         );
-        assert!(closed.switch.enabled);
+        assert_eq!(shell.state.commands.len(), 1);
+        let Request::Command(WorkspaceCommand::DocumentRequest { request, .. }) =
+            &shell.state.commands[0].1
+        else {
+            panic!("a second document request is queued");
+        };
+        assert!(matches!(
+            request.as_slice(),
+            [WorldUpdateRequest::SetElementParam {
+                index: 0,
+                value: Value::Bool(true),
+                ..
+            }]
+        ));
+        let screen = shell.game(doc).expect("the page exists");
+        let instance = screen
+            .data
+            .world
+            .data
+            .elements
+            .get(element.index())
+            .expect("the element exists");
+        assert_eq!(instance.params[0], Value::Bool(true));
     }
 }
