@@ -41,7 +41,9 @@ pub mod tab;
 pub mod widget;
 
 pub use container::{Center, Columns, Dialog, Panel, Row, Stack};
-pub use controls::{Button, Checkbox, Label, RadioGroup, Select, Slider, TextInput};
+pub use controls::{
+    Button, Checkbox, Label, RadioGroup, SeekBar, Select, Slider, Switch, TextInput,
+};
 pub use input::{Click, ClickEvent, Input};
 pub use paint::{Painter, Size, TextMetrics, Theme};
 pub use seq::IndexedEvents;

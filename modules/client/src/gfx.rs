@@ -421,6 +421,78 @@ impl<H: RenderApi + TextMetrics> Painter for HostPainter<'_, H> {
         self.api.draw(Primitive::Triangles, &vertices);
     }
 
+    fn round_rect(&mut self, rect: Rect, radius: f32, color: Rgba) {
+        let width = rect.max.x - rect.min.x;
+        let height = rect.max.y - rect.min.y;
+        let radius = radius.min(width * 0.5).min(height * 0.5);
+        if !(width > 0.0 && height > 0.0 && radius.is_finite()) {
+            return;
+        }
+        if radius <= 0.0 {
+            self.rect(rect, color);
+            return;
+        }
+        self.ensure_ui();
+        const ARC_STEPS: usize = 8;
+        let centers = [
+            Vec2::new(rect.max.x - radius, rect.min.y + radius),
+            Vec2::new(rect.max.x - radius, rect.max.y - radius),
+            Vec2::new(rect.min.x + radius, rect.max.y - radius),
+            Vec2::new(rect.min.x + radius, rect.min.y + radius),
+        ];
+        let mut boundary = Vec::with_capacity(4 * (ARC_STEPS + 1));
+        for (corner, center) in centers.iter().enumerate() {
+            let start = corner as f32 * core::f32::consts::FRAC_PI_2 - core::f32::consts::FRAC_PI_2;
+            for step in 0..=ARC_STEPS {
+                let angle = start + core::f32::consts::FRAC_PI_2 * step as f32 / ARC_STEPS as f32;
+                boundary.push(Vec2::new(
+                    center.x + radius * angle.cos(),
+                    center.y + radius * angle.sin(),
+                ));
+            }
+        }
+        let center = rect.center();
+        let vertex = |pos: Vec2<f32>| Vertex {
+            pos: Vec4::point(pos.x, pos.y, 0.0),
+            color,
+        };
+        let mut vertices = Vec::with_capacity(boundary.len() * 3);
+        for index in 0..boundary.len() {
+            let next = (index + 1) % boundary.len();
+            vertices.push(vertex(center));
+            vertices.push(vertex(boundary[index]));
+            vertices.push(vertex(boundary[next]));
+        }
+        self.api.draw(Primitive::Triangles, &vertices);
+    }
+
+    fn circle(&mut self, center: Vec2<f32>, radius: f32, color: Rgba) {
+        if !(radius > 0.0 && radius.is_finite() && center.x.is_finite() && center.y.is_finite()) {
+            return;
+        }
+        self.ensure_ui();
+        const SEGMENTS: usize = 24;
+        let vertex = |pos: Vec2<f32>| Vertex {
+            pos: Vec4::point(pos.x, pos.y, 0.0),
+            color,
+        };
+        let mut vertices = Vec::with_capacity(SEGMENTS * 3);
+        for index in 0..SEGMENTS {
+            let angle = core::f32::consts::TAU * index as f32 / SEGMENTS as f32;
+            let next = core::f32::consts::TAU * (index + 1) as f32 / SEGMENTS as f32;
+            vertices.push(vertex(center));
+            vertices.push(vertex(Vec2::new(
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            )));
+            vertices.push(vertex(Vec2::new(
+                center.x + radius * next.cos(),
+                center.y + radius * next.sin(),
+            )));
+        }
+        self.api.draw(Primitive::Triangles, &vertices);
+    }
+
     fn line(&mut self, from: Vec2<f32>, to: Vec2<f32>, width: f32, color: Rgba) {
         if from == to || width <= 0.0 {
             return;

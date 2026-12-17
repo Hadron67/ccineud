@@ -171,38 +171,56 @@ element.generator.delta:
       display_name: "@key:l10n.param.generator.flux"
       typ: "f64"
       default: 1.0
+      min: 0.0
+      max: 10.0
     - name: "p"
       display_name: "@key:l10n.param.generator.p"
       typ: "u32"
       default: 1
+      min: 1
+      max: 100
     - name: "j"
       display_name: "@key:l10n.param.generator.j"
       typ: "f64"
       default: 1.0
+      min: 0.0
+      max: 10.0
     - name: "d"
       display_name: "@key:l10n.param.generator.d"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 10.0
     - name: "k_g"
       display_name: "@key:l10n.param.generator.k_g"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 10.0
     - name: "p_m"
       display_name: "@key:l10n.param.generator.p_m"
       typ: "f64"
       default: 0.0
+      min: -10.0
+      max: 10.0
     - name: "t_max"
       display_name: "@key:l10n.param.generator.t_max"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 10.0
     - name: "omega_ref"
       display_name: "@key:l10n.param.generator.omega_ref"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 100.0
     - name: "freq_weight"
       display_name: "@key:l10n.param.generator.freq_weight"
       typ: "f64"
       default: 1.0
+      min: 0.0
+      max: 10.0
   outputs: []
 element.generator.workshop:
   bounding_box:
@@ -253,38 +271,56 @@ element.generator.workshop:
       display_name: "@key:l10n.param.generator.flux"
       typ: "f64"
       default: 1.0
+      min: 0.0
+      max: 10.0
     - name: "p"
       display_name: "@key:l10n.param.generator.p"
       typ: "u32"
       default: 1
+      min: 1
+      max: 100
     - name: "j"
       display_name: "@key:l10n.param.generator.j"
       typ: "f64"
       default: 1.0
+      min: 0.0
+      max: 10.0
     - name: "d"
       display_name: "@key:l10n.param.generator.d"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 10.0
     - name: "k_g"
       display_name: "@key:l10n.param.generator.k_g"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 10.0
     - name: "p_m"
       display_name: "@key:l10n.param.generator.p_m"
       typ: "f64"
       default: 0.0
+      min: -10.0
+      max: 10.0
     - name: "t_max"
       display_name: "@key:l10n.param.generator.t_max"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 10.0
     - name: "omega_ref"
       display_name: "@key:l10n.param.generator.omega_ref"
       typ: "f64"
       default: 0.0
+      min: 0.0
+      max: 100.0
     - name: "freq_weight"
       display_name: "@key:l10n.param.generator.freq_weight"
       typ: "f64"
       default: 1.0
+      min: 0.0
+      max: 10.0
   outputs: []
 element.grounding:
   bounding_box:
@@ -311,6 +347,7 @@ element.grounding:
       typ: "f64"
       default: 0.0
       min: 0.0
+      max: 100.0
   outputs: []
 element.load:
   bounding_box:
@@ -396,14 +433,17 @@ element.transformer.dyn11:
       typ: "f64"
       default: 10.0
       min: 0.001
+      max: 100.0
     - name: "leakage"
       display_name: "@key:l10n.param.transformer.leakage"
       typ: "f64"
       default: 0.05
       min: 0.0
+      max: 10.0
     - name: "magnetizing"
       display_name: "@key:l10n.param.transformer.magnetizing"
       typ: "f64"
       default: 1.0
       min: 0.0001
+      max: 100.0
   outputs: []

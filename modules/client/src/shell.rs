@@ -27,6 +27,7 @@
 //! The tree computes its own rectangles: only the window rectangle comes from
 //! the viewport, everything else is laid out by the measure and layout passes.
 
+use ccineud_common::expression::{Type, Value};
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{
@@ -36,13 +37,14 @@ use ccineud_common::proto::{ContentPackInfo, DocumentIds, ObjId, PresetInfo, Req
 use ccineud_common::registry::bindings::ResourceBindings;
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
+use ccineud_common::registry::param::ParamDef;
 use ccineud_common::registry::BehaviorPack;
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line, World};
 use ccineud_resources::registry::RegistryId;
 use ccineud_ui::tab::{Tab, TabHost};
 use ccineud_ui::{
     Align, Button, Center, Click, ClickEvent, Columns, Dialog, Input, Label, Layout, LayoutCtx,
-    Measure, MeasureCtx, Panel, Render, TextInput, Theme,
+    Measure, MeasureCtx, Panel, Render, SeekBar, Switch, TextInput, Theme,
 };
 use ccineud_ui_macros::Widget;
 use ccineud_util::id::Id;
@@ -1039,6 +1041,15 @@ fn label(text: &str) -> Label {
     }
 }
 
+/// A label that takes the remaining width of a parameter row.
+fn stretch_label() -> Panel<Label> {
+    Panel {
+        rect: Rect::EMPTY,
+        background: None,
+        child: label(""),
+    }
+}
+
 /// Text shown for the selected line's merge state.
 fn merge_state_label(closure: Option<&LineClosure>) -> &'static str {
     match closure {
@@ -1749,18 +1760,22 @@ impl GameScreen {
         self.middle.left.child.select.enabled = !read_only;
         let selected_line = self.data.selected_line();
         let closure = selected_line.and_then(|line| self.data.merge.line_closure(line));
+        let editable = !read_only && !editing;
         if selection.is_none() {
             self.middle.right = None;
         } else {
             let panel = self.middle.object_panel();
             panel.name.text = selected_label;
             match selection {
-                Some(crate::view::Selection::Element(_)) => {
+                Some(crate::view::Selection::Element(element)) => {
                     if !matches!(&panel.controls, ObjectPanelControls::Element(_)) {
                         panel.controls = ObjectPanelControls::Element(ElementControls::default());
                     }
                     if let ObjectPanelControls::Element(controls) = &mut panel.controls {
-                        controls.delete.enabled = !read_only && !editing;
+                        controls.delete.enabled = editable;
+                        controls
+                            .params
+                            .sync(resources, world, element, editable, editing);
                     }
                 }
                 Some(crate::view::Selection::Line(_)) => {
@@ -2065,6 +2080,8 @@ enum ObjectPanelControls {
 #[derive(Widget)]
 #[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
 struct ElementControls {
+    #[ui(widget)]
+    params: ParameterList,
     #[ui(widget, on_click = Self::on_delete)]
     delete: Button,
 }
@@ -2073,6 +2090,7 @@ impl Default for ElementControls {
     /// The standard delete button.
     fn default() -> ElementControls {
         ElementControls {
+            params: ParameterList::default(),
             delete: button("删除"),
         }
     }
@@ -2099,6 +2117,608 @@ impl ElementControls {
             message: format!("确定删除元件「{name}」吗？与它相连的接线也会一并删除。"),
         });
     }
+}
+
+/// Parameter controls of the selected element.
+///
+/// The rows follow the definition's parameter list. They are rebuilt only when
+/// the selected object, its definition or the declared parameter types change;
+/// an ordinary value update rewrites the controls in place so a drag is not
+/// interrupted by the frame's synchronization pass.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column, gap = 8.0)]
+struct ParameterList {
+    selected: Option<Id<Element>>,
+    proto: Option<RegistryId<ElementDef>>,
+    schema: Vec<Type>,
+    #[ui(widget, on_click = Self::on_row_click, path = [..])]
+    #[ui(on_input = Self::on_row_input)]
+    rows: Columns<ParamRow>,
+}
+
+impl Default for ParameterList {
+    /// A list without rows, rebuilt by `sync` for the selected element.
+    fn default() -> ParameterList {
+        ParameterList {
+            selected: None,
+            proto: None,
+            schema: Vec::new(),
+            rows: Columns {
+                children: Vec::new(),
+                gap: 8.0,
+                align: Align::Stretch,
+                flex: 0.0,
+            },
+        }
+    }
+}
+
+impl ParameterList {
+    /// Rebuilds or updates the rows from the selected element's definition and
+    /// current parameter values.
+    ///
+    /// `editable` disables every control; `frozen` additionally keeps local
+    /// drag and submitted values on screen until the pending edit resolves.
+    fn sync(
+        &mut self,
+        resources: &Resources,
+        world: &World,
+        element: Id<Element>,
+        editable: bool,
+        frozen: bool,
+    ) {
+        let Some(instance) = world.data.elements.get(element.index()) else {
+            return;
+        };
+        let Some(definition) = world.behavior_pack().element_def.get(instance.proto) else {
+            return;
+        };
+        let same_schema = self.selected == Some(element)
+            && self.proto == Some(instance.proto)
+            && self.rows.children.len() == definition.params.len()
+            && self.schema.len() == definition.params.len()
+            && self
+                .schema
+                .iter()
+                .zip(definition.params.iter())
+                .all(|(stored, param)| *stored == param.typ);
+        if !same_schema {
+            self.rows.children = definition
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| ParamRow::new(index as u32, param))
+                .collect();
+            self.schema = definition.params.iter().map(|param| param.typ).collect();
+            self.selected = Some(element);
+            self.proto = Some(instance.proto);
+        }
+        for (position, row) in self.rows.children.iter_mut().enumerate() {
+            let Some(param) = definition.params.get(position) else {
+                break;
+            };
+            let value = instance.params.get(position).unwrap_or(&param.default);
+            row.sync(param, value, resources, editable, frozen);
+        }
+    }
+
+    /// Sends the change produced by clicking the row at `index`, if any.
+    fn on_row_click(
+        &mut self,
+        ctx: &mut GameEventContext<'_, '_>,
+        index: usize,
+        _event: &ClickEvent,
+    ) {
+        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+            return;
+        }
+        let change = self
+            .rows
+            .children
+            .get_mut(index)
+            .and_then(ParamRow::take_commit);
+        if let Some((param_index, value)) = change {
+            self.send_param(ctx, param_index, value);
+        }
+    }
+
+    /// Sends changes completed by pointer input, such as a seek bar release.
+    fn on_row_input(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &InputEvent) {
+        if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
+            return;
+        }
+        let mut changes = Vec::new();
+        for row in &mut self.rows.children {
+            if let Some((param_index, value)) = row.take_commit() {
+                changes.push((param_index, value));
+            }
+        }
+        for (param_index, value) in changes {
+            self.send_param(ctx, param_index, value);
+        }
+    }
+
+    /// Queues one parameter edit for the element the rows were built for.
+    fn send_param(&mut self, ctx: &mut GameEventContext<'_, '_>, param_index: u32, value: Value) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        let Some(crate::view::Selection::Element(current)) = ctx.data.view.selection.first() else {
+            return;
+        };
+        if *current != selected {
+            return;
+        }
+        let Some(instance) = ctx.data.world.data.elements.get(selected.index()) else {
+            return;
+        };
+        if instance.params.get(param_index as usize) == Some(&value) {
+            return;
+        }
+        let Some(element) = ctx.data.ids.identity_element(selected) else {
+            return;
+        };
+        ctx.shell.commands.push((
+            PendingKind::Edit,
+            Request::Command(WorkspaceCommand::DocumentRequest {
+                doc: ctx.data.doc,
+                request: vec![WorldUpdateRequest::SetElementParam {
+                    element,
+                    index: param_index,
+                    value,
+                }],
+            }),
+        ));
+    }
+}
+
+/// Controls for one parameter kind.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>)]
+enum ParamRow {
+    Bool(BoolParam),
+    Float(FloatParam),
+    Integer(IntegerParam),
+    ReadOnly(ReadOnlyParam),
+}
+
+/// One boolean parameter: a caption and a switch.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center, gap = 8.0)]
+struct BoolParam {
+    #[ui(widget, flex = 1.0)]
+    name: Panel<Label>,
+    #[ui(widget)]
+    switch: Switch,
+    index: u32,
+}
+
+/// One floating-point parameter: a caption, a value readout and a seek bar.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column, gap = 4.0)]
+struct FloatParam {
+    #[ui(widget)]
+    header: ParamHeader,
+    #[ui(widget)]
+    bar: SeekBar,
+    index: u32,
+    unit: String,
+}
+
+/// Caption and current value of a parameter row.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center, gap = 8.0)]
+struct ParamHeader {
+    #[ui(widget, flex = 1.0)]
+    name: Panel<Label>,
+    #[ui(widget)]
+    value: Label,
+}
+
+/// One integer parameter: a caption, the value and two step buttons.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center, gap = 6.0)]
+struct IntegerParam {
+    #[ui(widget, flex = 1.0)]
+    name: Panel<Label>,
+    #[ui(widget, on_click = Self::on_decrement)]
+    decrement: Button,
+    #[ui(widget)]
+    value: Label,
+    #[ui(widget, on_click = Self::on_increment)]
+    increment: Button,
+    index: u32,
+    typ: Type,
+    unit: String,
+    min: i64,
+    max: i64,
+    number: i64,
+    editable: bool,
+    changed: bool,
+}
+
+/// One parameter with a type that has no control of its own.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = row, align = center, gap = 8.0)]
+struct ReadOnlyParam {
+    #[ui(widget, flex = 1.0)]
+    name: Panel<Label>,
+    #[ui(widget)]
+    value: Label,
+}
+
+impl ParamRow {
+    /// Builds the empty control row for `param`; `sync` fills it.
+    fn new(index: u32, param: &ParamDef) -> ParamRow {
+        match param.typ {
+            Type::Bool => ParamRow::Bool(BoolParam {
+                name: stretch_label(),
+                switch: Switch {
+                    rect: Rect::EMPTY,
+                    value: false,
+                    enabled: false,
+                    changed: false,
+                },
+                index,
+            }),
+            Type::F64 => ParamRow::Float(FloatParam {
+                header: ParamHeader {
+                    name: stretch_label(),
+                    value: label(""),
+                },
+                bar: SeekBar {
+                    rect: Rect::EMPTY,
+                    value: 0.0,
+                    min: 0.0,
+                    max: 0.0,
+                    step: 0.0,
+                    enabled: false,
+                    dragging: false,
+                    commit: None,
+                },
+                index,
+                unit: String::new(),
+            }),
+            Type::I32 | Type::U32 => ParamRow::Integer(IntegerParam {
+                name: stretch_label(),
+                decrement: button("-"),
+                value: label(""),
+                increment: button("+"),
+                index,
+                typ: param.typ,
+                unit: String::new(),
+                min: 0,
+                max: 0,
+                number: 0,
+                editable: false,
+                changed: false,
+            }),
+            Type::Text | Type::Matrix { .. } => ParamRow::ReadOnly(ReadOnlyParam {
+                name: stretch_label(),
+                value: label(""),
+            }),
+        }
+    }
+
+    /// Updates the row from the authoritative value and parameter metadata.
+    fn sync(
+        &mut self,
+        param: &ParamDef,
+        value: &Value,
+        resources: &Resources,
+        editable: bool,
+        frozen: bool,
+    ) {
+        let title = param_title(param, resources);
+        let unit = param.unit.as_ref().map(Str::as_str).unwrap_or("");
+        match self {
+            ParamRow::Bool(row) => {
+                set_text(&mut row.name.child, &title);
+                let valid = match value {
+                    Value::Bool(next) => {
+                        if !frozen {
+                            row.switch.value = *next;
+                            row.switch.changed = false;
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    row.switch.value = false;
+                    row.switch.changed = false;
+                }
+                row.switch.enabled = editable && valid;
+            }
+            ParamRow::Float(row) => {
+                set_text(&mut row.header.name.child, &title);
+                row.unit = unit.to_owned();
+                let min = param
+                    .min
+                    .as_ref()
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite());
+                let max = param
+                    .max
+                    .as_ref()
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite());
+                let range = match (min, max) {
+                    (Some(min), Some(max)) if max > min => Some((min, max)),
+                    _ => None,
+                };
+                let current = value.as_f64();
+                if let Some((min, max)) = range {
+                    row.bar.min = min;
+                    row.bar.max = max;
+                    row.bar.step = (max - min) / 1000.0;
+                } else {
+                    row.bar.min = 0.0;
+                    row.bar.max = 1.0;
+                    row.bar.step = 0.0;
+                }
+                if !frozen && !row.bar.dragging {
+                    row.bar.value = current.unwrap_or(f64::NAN);
+                    row.bar.commit = None;
+                }
+                row.bar.enabled =
+                    editable && range.is_some() && current.is_some_and(f64::is_finite);
+                row.update_value();
+            }
+            ParamRow::Integer(row) => row.sync(param, &title, unit, value, editable, frozen),
+            ParamRow::ReadOnly(row) => {
+                set_text(&mut row.name.child, &title);
+                let mut text = format_value(value);
+                append_unit(&mut text, unit);
+                set_text(&mut row.value, &text);
+            }
+        }
+    }
+
+    /// Takes the value produced by a click or a finished drag.
+    ///
+    /// The returned pair is the definition index and the new value.
+    fn take_commit(&mut self) -> Option<(u32, Value)> {
+        match self {
+            ParamRow::Bool(row) => {
+                if row.switch.changed {
+                    row.switch.changed = false;
+                    Some((row.index, Value::Bool(row.switch.value)))
+                } else {
+                    None
+                }
+            }
+            ParamRow::Float(row) => row
+                .bar
+                .commit
+                .take()
+                .map(|value| (row.index, Value::F64(value))),
+            ParamRow::Integer(row) => row.take_commit(),
+            ParamRow::ReadOnly(_) => None,
+        }
+    }
+}
+
+impl FloatParam {
+    /// Rewrites the numeric readout from the bar's current value.
+    fn update_value(&mut self) {
+        let mut text = format_float(self.bar.value, self.bar.step);
+        append_unit(&mut text, &self.unit);
+        set_text(&mut self.header.value, &text);
+    }
+}
+
+impl IntegerParam {
+    /// Updates the row from the authoritative integer and its bounds.
+    fn sync(
+        &mut self,
+        param: &ParamDef,
+        title: &str,
+        unit: &str,
+        value: &Value,
+        editable: bool,
+        frozen: bool,
+    ) {
+        set_text(&mut self.name.child, title);
+        self.unit = unit.to_owned();
+        let current = match (self.typ, value) {
+            (Type::I32, Value::I32(value)) => Some(i64::from(*value)),
+            (Type::U32, Value::U32(value)) => Some(i64::from(*value)),
+            _ => None,
+        };
+        let limits = integer_limits(param, self.typ);
+        let valid = current.is_some() && limits.is_some();
+        if let (Some(_), Some((min, max))) = (current, limits) {
+            if !frozen {
+                self.changed = false;
+            }
+            self.min = min;
+            self.max = max;
+        } else {
+            self.changed = false;
+        }
+        self.editable = editable && valid;
+        match current {
+            Some(current) if valid => {
+                if frozen {
+                    // Keep the locally displayed number until the edit resolves.
+                } else {
+                    self.number = current;
+                }
+                self.update_text();
+            }
+            Some(current) if !valid => {
+                self.number = current;
+                self.update_text();
+            }
+            _ => {
+                let mut text = format_value(value);
+                append_unit(&mut text, unit);
+                set_text(&mut self.value, &text);
+            }
+        }
+        self.update_buttons();
+    }
+
+    /// Moves the displayed integer toward the nearest allowed value.
+    fn step(&mut self, delta: i64) {
+        if !self.editable {
+            return;
+        }
+        let next = self.number.saturating_add(delta).clamp(self.min, self.max);
+        if next == self.number {
+            return;
+        }
+        self.number = next;
+        self.changed = true;
+        self.update_text();
+        self.update_buttons();
+    }
+
+    /// Handles the decrement button.
+    fn on_decrement(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        self.step(-1);
+    }
+
+    /// Handles the increment button.
+    fn on_increment(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        self.step(1);
+    }
+
+    /// Rewrites the value label from the displayed integer.
+    fn update_text(&mut self) {
+        let mut text = self.number.to_string();
+        append_unit(&mut text, &self.unit);
+        set_text(&mut self.value, &text);
+    }
+
+    /// Enables each button only when it can move the value further inside the
+    /// allowed range.
+    fn update_buttons(&mut self) {
+        if !self.editable {
+            self.decrement.enabled = false;
+            self.increment.enabled = false;
+            return;
+        }
+        self.decrement.enabled = self.number > self.min;
+        self.increment.enabled = self.number < self.max;
+    }
+
+    /// Takes the pending integer edit, if the user changed it.
+    fn take_commit(&mut self) -> Option<(u32, Value)> {
+        if !self.changed {
+            return None;
+        }
+        self.changed = false;
+        let value = match self.typ {
+            Type::I32 => Value::I32(self.number as i32),
+            Type::U32 => Value::U32(self.number as u32),
+            _ => return None,
+        };
+        Some((self.index, value))
+    }
+}
+
+/// Localized caption of a parameter, falling back to its stable name.
+fn param_title(param: &ParamDef, resources: &Resources) -> String {
+    resources
+        .text(&param.display_name)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(param.name.as_str())
+        .to_owned()
+}
+
+/// Appends a unit to a formatted value.
+fn append_unit(text: &mut String, unit: &str) {
+    if !unit.is_empty() {
+        text.push(' ');
+        text.push_str(unit);
+    }
+}
+
+/// Sets a label's text, avoiding a new allocation when it already matches.
+fn set_text(label: &mut Label, text: &str) {
+    if label.text != text {
+        label.text = text.to_owned();
+    }
+}
+
+/// Formats a float with enough decimals to distinguish adjacent bar steps.
+fn format_float(value: f64, step: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_positive() {
+            "∞".to_owned()
+        } else {
+            "-∞".to_owned()
+        };
+    }
+    let places = if step.is_finite() && step > 0.0 {
+        let places = (-step.log10()).ceil();
+        places.clamp(0.0, 9.0) as usize
+    } else {
+        3
+    };
+    format!("{value:.places$}")
+}
+
+/// Formats an unsupported parameter value as read-only text.
+fn format_value(value: &Value) -> String {
+    match value {
+        Value::F64(value) => format_float(*value, 0.0),
+        Value::I32(value) => value.to_string(),
+        Value::U32(value) => value.to_string(),
+        Value::Bool(value) => {
+            if *value {
+                "开".to_owned()
+            } else {
+                "关".to_owned()
+            }
+        }
+        Value::Text(text) => text.to_string(),
+        Value::Matrix { rows, cols, .. } => format!("{rows}×{cols} 矩阵"),
+    }
+}
+
+/// Converts a numeric bound of an integer parameter, rounding into the
+/// inclusive range.
+fn integer_bound(value: &Value, round_up: bool) -> Option<i64> {
+    match value {
+        Value::I32(value) => Some(i64::from(*value)),
+        Value::U32(value) => Some(i64::from(*value)),
+        Value::F64(value) if value.is_finite() => Some(if round_up {
+            value.ceil() as i64
+        } else {
+            value.floor() as i64
+        }),
+        _ => None,
+    }
+}
+
+/// Allowed integer range: the declared bounds on top of the type's own range.
+fn integer_limits(param: &ParamDef, typ: Type) -> Option<(i64, i64)> {
+    let (mut min, mut max) = match typ {
+        Type::I32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        Type::U32 => (0, i64::from(u32::MAX)),
+        _ => return None,
+    };
+    if let Some(bound) = param
+        .min
+        .as_ref()
+        .and_then(|value| integer_bound(value, true))
+    {
+        min = min.max(bound);
+    }
+    if let Some(bound) = param
+        .max
+        .as_ref()
+        .and_then(|value| integer_bound(value, false))
+    {
+        max = max.min(bound);
+    }
+    (min <= max).then_some((min, max))
 }
 
 /// Controls for a selected line.
@@ -2531,10 +3151,10 @@ impl DeleteDialog {
 mod tests {
     use super::{
         merge_state_label, DeleteDialog, DeleteTarget, ElementControls, GameEventContext, GamePage,
-        GameScreen, GameScreenData, LineControls, NewDocumentForm, ObjectPanelControls,
+        GameScreen, GameScreenData, LineControls, NewDocumentForm, ObjectPanelControls, ParamRow,
         PendingKind, SavesList, Shell, ShellCtx, ShellState, WELCOME_TITLE,
     };
-    use ccineud_common::expression::{Function, FunctionType, Inst, Type};
+    use ccineud_common::expression::{Function, FunctionType, Inst, Type, Value};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::buffer::{ChannelBuffer, PacketLimits};
     use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
@@ -2545,6 +3165,7 @@ mod tests {
     use ccineud_common::proto::{ContentPackInfo, ObjId, PresetInfo, RequestId};
     use ccineud_common::registry::element::{ElementDef, ElementMeta, ElementPort, PortDef};
     use ccineud_common::registry::line::{Characteristics, LineDef};
+    use ccineud_common::registry::param::ParamDef;
     use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
@@ -2552,7 +3173,9 @@ mod tests {
         BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
     };
     use ccineud_common::world::terrain::Terrain;
-    use ccineud_common::world::{DocId, DocumentStatus, ElementPortRef, Line, SimState, World};
+    use ccineud_common::world::{
+        DocId, DocumentStatus, Element, ElementPortRef, Line, SimState, World,
+    };
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_ui::tab::{Tab, TabHost};
     use ccineud_ui::{
@@ -2843,6 +3466,126 @@ mod tests {
             element_def: Registry::default(),
             line_def: Registry::default(),
         }
+    }
+
+    /// A pack whose one element declares every parameter kind the panel shows.
+    fn parameter_pack() -> BehaviorPack {
+        let mut elements = RegistryBuilder::new();
+        elements.add(
+            "element.test",
+            ElementDef {
+                bounding_box: ccineud_common::math::BoundingBox {
+                    lower: ccineud_common::math::Vec3::new(-0.05, -0.05, -0.05),
+                    upper: ccineud_common::math::Vec3::new(0.05, 0.05, 0.05),
+                },
+                tags: TagSet::new(),
+                ports: vec![PortDef::default(), PortDef::default()],
+                waypoint_count: 0,
+                primitives: Vec::new(),
+                params: vec![
+                    ParamDef {
+                        name: Str::Static("closed"),
+                        display_name: RegistryKey::from_lit("l10n.test.closed"),
+                        typ: Type::Bool,
+                        default: Value::Bool(true),
+                        min: None,
+                        max: None,
+                        unit: None,
+                    },
+                    ParamDef {
+                        name: Str::Static("gain"),
+                        display_name: RegistryKey::from_lit("l10n.test.gain"),
+                        typ: Type::F64,
+                        default: Value::F64(1.0),
+                        min: Some(Value::F64(0.0)),
+                        max: Some(Value::F64(10.0)),
+                        unit: Some(Str::Static("pu")),
+                    },
+                    ParamDef {
+                        name: Str::Static("poles"),
+                        display_name: RegistryKey::from_lit("l10n.test.poles"),
+                        typ: Type::U32,
+                        default: Value::U32(2),
+                        min: Some(Value::U32(1)),
+                        max: Some(Value::U32(4)),
+                        unit: None,
+                    },
+                    ParamDef {
+                        name: Str::Static("free"),
+                        display_name: RegistryKey::from_lit("l10n.test.free"),
+                        typ: Type::F64,
+                        default: Value::F64(0.5),
+                        min: None,
+                        max: None,
+                        unit: None,
+                    },
+                    ParamDef {
+                        name: Str::Static("note"),
+                        display_name: RegistryKey::from_lit("l10n.test.note"),
+                        typ: Type::Text,
+                        default: Value::Text("note".into()),
+                        min: None,
+                        max: None,
+                        unit: None,
+                    },
+                ],
+                outputs: Vec::new(),
+            },
+        );
+        BehaviorPack {
+            schema: SCHEMA_VERSION,
+            content_hash: ContentHash::ZERO,
+            tag: Registry::default(),
+            tiles: TileRegistry::default(),
+            map_preset: Registry::default(),
+            element_def: elements.finish().expect("unique element keys"),
+            line_def: Registry::default(),
+        }
+    }
+
+    /// Opens a document with one selected element from [`parameter_pack`].
+    fn open_parameter_document(shell: &mut Shell) -> (DocId, Id<Element>) {
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, parameter_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let proto = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .world
+            .behavior_pack()
+            .element_def
+            .find("element.test")
+            .expect("the element exists");
+        shell
+            .on_server_message(ServerToClient::DocumentUpdate {
+                doc,
+                update: DocumentDelta::World(WorldUpdate::NewElement {
+                    proto,
+                    transform: Transform::at(Vec3::ZERO),
+                    schematic: SchematicPlacement {
+                        pos: Vec2::ZERO,
+                        yaw: 0.0,
+                    },
+                    element: ObjId::new(10),
+                }),
+            })
+            .expect("the element applies");
+        let element = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .ids
+            .resolve_element(ObjId::new(10))
+            .expect("the element has a local handle");
+        if let Some(screen) = shell.game_mut(doc) {
+            screen.data.view.selection = vec![Selection::Element(element)];
+        }
+        shell.sync_pages(&Resources::new(empty_pack()));
+        layout(shell, 1200.0, 900.0);
+        (doc, element)
     }
 
     fn new_document(doc: u64, behavior: BehaviorPack) -> ServerToClient {
@@ -5461,5 +6204,320 @@ mod tests {
         assert!(shell.state.pending.is_empty());
         assert!(shell.state.commands.is_empty());
         assert!(shell.state.read_only);
+    }
+
+    #[test]
+    fn element_parameters_get_controls_for_their_declared_types() {
+        let mut shell = Shell::new();
+        let (doc, _) = open_parameter_document(&mut shell);
+        let screen = shell.game(doc).expect("the page exists");
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("a selection shows the panel")
+            .child;
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("the element controls are shown");
+        };
+        let rows = &controls.params.rows.children;
+        assert_eq!(rows.len(), 5);
+
+        let ParamRow::Bool(closed) = &rows[0] else {
+            panic!("the boolean parameter uses a switch");
+        };
+        assert_eq!(closed.name.child.text, "closed");
+        assert!(closed.switch.enabled);
+        assert!(closed.switch.value);
+
+        let ParamRow::Float(gain) = &rows[1] else {
+            panic!("the float parameter uses a seek bar");
+        };
+        assert_eq!(gain.header.name.child.text, "gain");
+        assert_eq!(gain.header.value.text, "1.00 pu");
+        assert_eq!((gain.bar.min, gain.bar.max), (0.0, 10.0));
+        assert!(gain.bar.enabled);
+
+        let ParamRow::Integer(poles) = &rows[2] else {
+            panic!("the unsigned parameter uses step buttons");
+        };
+        assert_eq!(poles.name.child.text, "poles");
+        assert_eq!(poles.value.text, "2");
+        assert!(poles.decrement.enabled);
+        assert!(poles.increment.enabled);
+
+        let ParamRow::Float(free) = &rows[3] else {
+            panic!("an unbounded float still has a float row");
+        };
+        assert_eq!(free.header.value.text, "0.500");
+        assert!(!free.bar.enabled, "an unbounded float cannot have a range");
+
+        let ParamRow::ReadOnly(note) = &rows[4] else {
+            panic!("text uses a read-only row");
+        };
+        assert_eq!(note.name.child.text, "note");
+        assert_eq!(note.value.text, "note");
+    }
+
+    #[test]
+    fn clicking_a_parameter_control_sends_one_set_param_request() {
+        let mut shell = Shell::new();
+        let (doc, _) = open_parameter_document(&mut shell);
+
+        let position = {
+            let screen = shell.game(doc).expect("the page exists");
+            let panel = &screen
+                .middle
+                .right
+                .as_ref()
+                .expect("the panel exists")
+                .child;
+            let ObjectPanelControls::Element(controls) = &panel.controls else {
+                panic!("the element controls are shown");
+            };
+            let ParamRow::Integer(poles) = &controls.params.rows.children[2] else {
+                panic!("the unsigned row exists");
+            };
+            poles.increment.rect.center()
+        };
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: position,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+
+        assert_eq!(shell.state.commands.len(), 1);
+        let (kind, request) = &shell.state.commands[0];
+        assert_eq!(*kind, PendingKind::Edit);
+        let Request::Command(WorkspaceCommand::DocumentRequest {
+            doc: queued_doc,
+            request,
+        }) = request
+        else {
+            panic!("one document request is queued");
+        };
+        assert_eq!(*queued_doc, doc);
+        assert!(matches!(
+            request.as_slice(),
+            [WorldUpdateRequest::SetElementParam {
+                element,
+                index: 2,
+                value: Value::U32(3),
+            }] if *element == ObjId::new(10)
+        ));
+    }
+
+    #[test]
+    fn dragging_a_float_parameter_sends_only_the_released_value() {
+        let mut shell = Shell::new();
+        let (doc, _) = open_parameter_document(&mut shell);
+
+        let bar = {
+            let screen = shell.game(doc).expect("the page exists");
+            let panel = &screen
+                .middle
+                .right
+                .as_ref()
+                .expect("the panel exists")
+                .child;
+            let ObjectPanelControls::Element(controls) = &panel.controls else {
+                panic!("the element controls are shown");
+            };
+            let ParamRow::Float(gain) = &controls.params.rows.children[1] else {
+                panic!("the float row exists");
+            };
+            gain.bar.rect
+        };
+        let x_at = |fraction: f32| bar.min.x + (bar.max.x - bar.min.x) * fraction;
+        let y = bar.center().y;
+
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: Vec2::new(x_at(0.5), y),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert!(shell.state.commands.is_empty());
+        route_input(
+            &mut shell,
+            &InputEvent::PointerMoved {
+                pos: Vec2::new(x_at(0.9), y),
+            },
+        );
+        assert!(
+            shell.state.commands.is_empty(),
+            "dragging shows a preview without sending edits"
+        );
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: Vec2::new(x_at(0.9), y),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
+
+        assert_eq!(shell.state.commands.len(), 1);
+        let Request::Command(WorkspaceCommand::DocumentRequest { request, .. }) =
+            &shell.state.commands[0].1
+        else {
+            panic!("one document request is queued");
+        };
+        assert!(matches!(
+            request.as_slice(),
+            [WorldUpdateRequest::SetElementParam {
+                index: 1,
+                value: Value::F64(value),
+                ..
+            }] if (*value - 9.0).abs() < 1.0e-9
+        ));
+    }
+
+    #[test]
+    fn a_read_only_document_disables_parameter_controls() {
+        let mut shell = Shell::new();
+        let (doc, _) = open_parameter_document(&mut shell);
+        shell.state.read_only = true;
+        shell.sync_pages(&Resources::new(empty_pack()));
+
+        let screen = shell.game(doc).expect("the page exists");
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("the element controls are shown");
+        };
+        let rows = &controls.params.rows.children;
+        let ParamRow::Bool(closed) = &rows[0] else {
+            panic!("the boolean row exists");
+        };
+        let ParamRow::Float(gain) = &rows[1] else {
+            panic!("the float row exists");
+        };
+        let ParamRow::Integer(poles) = &rows[2] else {
+            panic!("the integer row exists");
+        };
+        assert!(!closed.switch.enabled);
+        assert!(!gain.bar.enabled);
+        assert!(!poles.decrement.enabled);
+        assert!(!poles.increment.enabled);
+
+        shell.state.read_only = false;
+        shell.sync_pages(&Resources::new(empty_pack()));
+        let screen = shell.game(doc).expect("the page exists");
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("the element controls are shown");
+        };
+        let ParamRow::Bool(closed) = &controls.params.rows.children[0] else {
+            panic!("the boolean row exists");
+        };
+        assert!(closed.switch.enabled);
+    }
+
+    #[test]
+    fn a_pending_parameter_edit_keeps_its_preview_and_reverts_after_it_ends() {
+        let mut shell = Shell::new();
+        let (doc, _) = open_parameter_document(&mut shell);
+        let position = {
+            let screen = shell.game(doc).expect("the page exists");
+            let panel = &screen
+                .middle
+                .right
+                .as_ref()
+                .expect("the panel exists")
+                .child;
+            let ObjectPanelControls::Element(controls) = &panel.controls else {
+                panic!("the element controls are shown");
+            };
+            let ParamRow::Bool(closed) = &controls.params.rows.children[0] else {
+                panic!("the boolean row exists");
+            };
+            closed.switch.rect.center()
+        };
+        route_input(
+            &mut shell,
+            &InputEvent::PointerButton {
+                pos: position,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert_eq!(shell.state.commands.len(), 1);
+        let Request::Command(WorkspaceCommand::DocumentRequest { request, .. }) =
+            &shell.state.commands[0].1
+        else {
+            panic!("one document request is queued");
+        };
+        assert!(matches!(
+            request.as_slice(),
+            [WorldUpdateRequest::SetElementParam {
+                index: 0,
+                value: Value::Bool(false),
+                ..
+            }]
+        ));
+        shell.state.commands.clear();
+        shell
+            .state
+            .pending
+            .push((RequestId::new(0), PendingKind::Edit));
+
+        shell.sync_pages(&Resources::new(empty_pack()));
+        {
+            let screen = shell.game(doc).expect("the page exists");
+            let panel = &screen
+                .middle
+                .right
+                .as_ref()
+                .expect("the panel exists")
+                .child;
+            let ObjectPanelControls::Element(controls) = &panel.controls else {
+                panic!("the element controls are shown");
+            };
+            let ParamRow::Bool(closed) = &controls.params.rows.children[0] else {
+                panic!("the boolean row exists");
+            };
+            assert!(!closed.switch.value, "the local preview is kept");
+            assert!(!closed.switch.enabled);
+        }
+
+        shell.state.pending.clear();
+        shell.sync_pages(&Resources::new(empty_pack()));
+        let screen = shell.game(doc).expect("the page exists");
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("the panel exists")
+            .child;
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("the element controls are shown");
+        };
+        let ParamRow::Bool(closed) = &controls.params.rows.children[0] else {
+            panic!("the boolean row exists");
+        };
+        assert!(
+            closed.switch.value,
+            "without an accepted update the authoritative value returns"
+        );
+        assert!(closed.switch.enabled);
     }
 }

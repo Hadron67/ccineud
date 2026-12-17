@@ -343,6 +343,43 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_numeric_element_parameter_has_a_range_containing_its_default() {
+        let packs = builtin_packs();
+        let pack = &packs[0].behavior;
+        for (id, element) in pack.element_def.iter() {
+            let key = pack.element_def.key_of(id).unwrap_or("?");
+            for param in &element.params {
+                if !param.typ.is_numeric() {
+                    continue;
+                }
+                let min = param
+                    .min
+                    .as_ref()
+                    .and_then(ccineud_common::expression::Value::as_f64);
+                let max = param
+                    .max
+                    .as_ref()
+                    .and_then(ccineud_common::expression::Value::as_f64);
+                let default = param
+                    .default
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{key}.{} has a numeric value", param.name.as_str()));
+                let (Some(min), Some(max)) = (min, max) else {
+                    panic!(
+                        "{key}.{} must declare both bounds for the panel",
+                        param.name.as_str()
+                    );
+                };
+                assert!(
+                    min <= default && default <= max,
+                    "{key}.{} default is outside its declared range",
+                    param.name.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn preset_infos_follow_slot_order_and_carry_the_resource_key() {
         let packs = builtin_packs();
         let presets = preset_infos(&packs[0].behavior);

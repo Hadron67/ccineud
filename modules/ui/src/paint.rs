@@ -1,10 +1,10 @@
 //! Drawing and text metrics of the widget tree.
 //!
 //! Both traits are implemented by the host. [`Painter`] exposes rectangle,
-//! line and left-aligned text primitives; [`TextMetrics`] is the host's font
-//! measurement, used by widgets to centre or right-align text without knowing
-//! the renderer's text vocabulary. A painter measures too, so a widget can
-//! position text while it draws.
+//! rounded rectangle, circle, line and left-aligned text primitives;
+//! [`TextMetrics`] is the host's font measurement, used by widgets to centre or
+//! right-align text without knowing the renderer's text vocabulary. A painter
+//! measures too, so a widget can position text while it draws.
 
 use ccineud_util::math::{Rect, Rgba, Vec2};
 
@@ -67,6 +67,27 @@ impl Default for Theme {
 pub trait Painter: TextMetrics {
     /// Fills `rect` with `color`.
     fn rect(&mut self, rect: Rect, color: Rgba);
+
+    /// Fills a rectangle whose corners are rounded by `radius`.
+    ///
+    /// The default implementation is a plain rectangle; renderers that can
+    /// draw curves override it so controls keep their intended shape.
+    fn round_rect(&mut self, rect: Rect, _radius: f32, color: Rgba) {
+        self.rect(rect, color);
+    }
+
+    /// Fills a circle centred at `center`.
+    ///
+    /// The default implementation fills the bounding rectangle.
+    fn circle(&mut self, center: Vec2<f32>, radius: f32, color: Rgba) {
+        self.rect(
+            Rect::from_corners(
+                Vec2::new(center.x - radius, center.y - radius),
+                Vec2::new(center.x + radius, center.y + radius),
+            ),
+            color,
+        );
+    }
 
     /// Draws one line from `from` to `to` with the given width in logical
     /// pixels.
