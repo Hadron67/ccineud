@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <path d="M -1.0 -0.0 L -0.4 -0.0 M 0.4 -0.0 L 1.0 -0.0" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <circle cx="0.0" cy="-0.0" r="0.4" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <text id="text0" x="0.0" y="-0.0" font-size="0.42" text-anchor="middle" fill="#202020"><tspan data-l10n="l10n.symbol.generator.glyph">G</tspan></text>
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M -0.5 0 L -1 0" fill="none" stroke="none"/>
+  <path data-port="1" data-port-group="1" data-merge-group="1" d="M 0.5 0 L 1 0" fill="none" stroke="none"/>
+</svg>

@@ -1,7 +1,9 @@
 """Build the grounded-neutral generator workshop model and export its game GLB."""
 
+import json
 import math
 import os
+import struct
 import sys
 
 import bmesh
@@ -14,6 +16,15 @@ BLEND_PATH = os.path.join(ROOT, "blender", "element.generator.workshop.blend")
 GLB_PATH = os.path.join(ROOT, "content", "resource", "meshes", "element.generator.workshop.glb")
 PREVIEW_DIR = os.path.join(ROOT, "blender", "previews")
 RENDER = "--render" in sys.argv
+
+# Game-space model ports of the workshop generator: (position, normal, direction).
+# The export step below turns each into a marker node with a single three-point
+# LINE_STRIP mesh and an `extras.port` role, matching the GLB model format.
+PORT_MARKERS = (
+    ((-0.65, 0.0, 3.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0)),
+    ((0.0, 0.0, 3.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0)),
+    ((0.65, 0.0, 3.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0)),
+)
 
 for obj in list(bpy.data.objects):
     bpy.data.objects.remove(obj, do_unlink=True)
@@ -1152,6 +1163,90 @@ scene.view_settings.look = "AgX - Medium High Contrast"
 scene.render.image_settings.color_mode = "RGB"
 aim_camera((-4.5, -6.3, 3.7), (0.0, 0.0, 1.42))
 
+def append_port_markers(path, markers):
+    """Adds marker nodes and single three-point LINE_STRIP meshes to a GLB.
+
+    The Blender exporter emits ordinary geometry only; port markers are
+    appended here so each node carries the role extras and each marker mesh is
+    a single LINE_STRIP primitive exactly as the resource loader requires.
+    """
+    with open(path, "rb") as source:
+        data = source.read()
+    if data[:4] != b"glTF":
+        raise RuntimeError("unexpected GLB header")
+    position = 12
+    chunks = []
+    while position < len(data):
+        length, chunk_type = struct.unpack_from("<II", data, position)
+        chunks.append((chunk_type, data[position + 8 : position + 8 + length]))
+        position += 8 + length
+    document = json.loads(chunks[0][1].decode("utf-8"))
+    binary = bytearray(chunks[1][1]) if len(chunks) > 1 else bytearray()
+
+    def to_gltf(point):
+        x, y, z = point
+        return [x, z, -y]
+
+    scene_index = document.get("scene", 0)
+    roots = document["scenes"][scene_index].setdefault("nodes", [])
+    for role_index, (position, normal, direction) in enumerate(markers):
+        end = position
+        middle = [position[k] - direction[k] for k in range(3)]
+        start = [middle[k] - normal[k] for k in range(3)]
+        while len(binary) % 4:
+            binary.append(0)
+        offset = len(binary)
+        for point in (start, middle, end):
+            binary += struct.pack("<3f", *to_gltf(point))
+        view_index = len(document.setdefault("bufferViews", []))
+        document["bufferViews"].append(
+            {"buffer": 0, "byteOffset": offset, "byteLength": 36}
+        )
+        accessor_index = len(document.setdefault("accessors", []))
+        document["accessors"].append(
+            {
+                "bufferView": view_index,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+            }
+        )
+        mesh_index = len(document.setdefault("meshes", []))
+        document["meshes"].append(
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": accessor_index},
+                        "mode": 3,
+                    }
+                ]
+            }
+        )
+        node_index = len(document.setdefault("nodes", []))
+        document["nodes"].append(
+            {"mesh": mesh_index, "extras": {"port": role_index}}
+        )
+        roots.append(node_index)
+
+    while len(binary) % 4:
+        binary.append(0)
+    if document.get("buffers"):
+        document["buffers"][0]["byteLength"] = len(binary)
+    json_bytes = json.dumps(
+        document, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    while len(json_bytes) % 4:
+        json_bytes += b" "
+    total = 12 + 8 + len(json_bytes) + (8 + len(binary) if binary else 0)
+    output = bytearray()
+    output += struct.pack("<4sII", b"glTF", 2, total)
+    output += struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes
+    if binary:
+        output += struct.pack("<II", len(binary), 0x004E4942) + binary
+    with open(path, "wb") as target:
+        target.write(output)
+
+
 # Select only model objects for the GLB export.
 for obj in bpy.data.objects:
     obj.select_set(False)
@@ -1180,6 +1275,7 @@ bpy.ops.export_scene.gltf(
     export_morph=False,
     export_extras=False,
 )
+append_port_markers(GLB_PATH, PORT_MARKERS)
 
 # Geometry report
 minimum = Vector((1e9, 1e9, 1e9))

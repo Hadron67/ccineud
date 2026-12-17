@@ -2,11 +2,14 @@
 
 use std::collections::HashSet;
 
-use ccineud_common::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
+use ccineud_common::expression::{Function, FunctionType, Inst, Type};
 use ccineud_common::math::{BoundingBox, SchematicPlacement, Transform, Vec3};
-use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+use ccineud_common::registry::bindings::ResourceBindings;
+use ccineud_common::registry::element::{
+    ElementDef, ElementMeta, ElementPort, InternalNet, PortDef,
+};
 use ccineud_common::registry::line::{Characteristics, LineDef};
-use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant};
+use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
 use ccineud_common::registry::tag::TagSet;
 use ccineud_common::registry::tile::TileRegistry;
 use ccineud_common::registry::{
@@ -17,9 +20,7 @@ use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
-use super::merge::{
-    select_variant, variant_matches_merge, MergeChanges, MergeView, PortGroupRef, SegmentKey,
-};
+use super::merge::{MergeChanges, MergeView, PortGroupRef, SegmentKey};
 use crate::resources::Resources;
 
 fn constant_f64(value: f64) -> Function {
@@ -110,62 +111,62 @@ fn separate_ports(count: usize) -> Vec<SymbolPort> {
         .collect()
 }
 
-fn fallback_variant(ports: Vec<SymbolPort>) -> SymbolVariant {
-    SymbolVariant {
-        predicate: None,
+fn test_model(
+    port_group: Vec<u16>,
+    merge_groups: Vec<u16>,
+    ports: Vec<SymbolPort>,
+) -> OneLineModelDef {
+    let port_group_def = merge_groups
+        .into_iter()
+        .map(|merge_group| {
+            let main_port = port_group
+                .iter()
+                .position(|group| *group == merge_group)
+                .map_or(0, |index| index as u16);
+            PortGroupDef {
+                merge_group,
+                main_port,
+            }
+        })
+        .collect();
+    OneLineModelDef {
         drawing: RegistryId::new(0),
         labels: Vec::new(),
         ports,
         bounds: test_bounds(),
-    }
-}
-
-fn test_model(
-    port_group: Vec<u16>,
-    merge_groups: Vec<u16>,
-    variants: Vec<SymbolVariant>,
-) -> OneLineModelDef {
-    OneLineModelDef {
-        name: RegistryId::new(0),
-        variants,
+        params: Vec::new(),
         port_group,
-        port_group_def: merge_groups
-            .into_iter()
-            .map(|merge_group| PortGroupDef { merge_group })
-            .collect(),
+        port_group_def,
     }
 }
 
-/// One fallback variant whose anchors align every port group.
+/// One model whose anchors align every port group.
 fn aligned_model(port_group: &[u16], merge_groups: &[u16]) -> OneLineModelDef {
     test_model(
         port_group.to_vec(),
         merge_groups.to_vec(),
-        vec![fallback_variant(aligned_ports(port_group))],
-    )
-}
-
-fn port_group_merged_predicate(group: u32) -> Function {
-    Function::new(
-        FunctionType {
-            formal_args: vec![FormalArg {
-                typ: Type::Bool,
-                source: ParamSource::PortGroupMerged(group),
-            }],
-            outputs: vec![Type::Bool],
-        },
-        vec![Inst::Param(0)],
+        aligned_ports(port_group),
     )
 }
 
 fn test_resource_pack(entries: Vec<(&str, OneLineModelDef)>) -> ResourcePack {
     let mut models: RegistryBuilder<OneLineModelDef> = RegistryBuilder::new();
+    let mut metas: RegistryBuilder<ElementMeta> = RegistryBuilder::new();
     for (key, model) in entries {
         models.add(key, model);
+        metas.add(
+            key,
+            ElementMeta {
+                name: RegistryId::new(0),
+                desc: RegistryId::new(0),
+                one_line_model: Some(RegistryKey::from_str(key)),
+                model: None,
+            },
+        );
     }
     ResourcePack {
         l10n: Registry::default(),
-        element_meta: Registry::default(),
+        element_meta: metas.finish().expect("the test keys are unique"),
         one_line_model: models.finish().expect("the test keys are unique"),
         model: Registry::default(),
         symbol_shape: Registry::default(),
@@ -221,9 +222,14 @@ fn merged_key(a: PortGroupRef, b: PortGroupRef) -> SegmentKey {
     }
 }
 
+fn refresh_view(merge: &mut MergeView, world: &World, resources: &Resources) -> MergeChanges {
+    let bindings = ResourceBindings::new(world.behavior_pack(), resources.pack());
+    merge.refresh(world, resources, &bindings)
+}
+
 fn refresh_after_edit(merge: &mut MergeView, world: &World, resources: &Resources) -> MergeChanges {
     merge.invalidate();
-    merge.refresh(world, resources)
+    refresh_view(merge, world, resources)
 }
 
 fn assert_closure(
@@ -307,7 +313,7 @@ fn single_line_closure_activates_after_anchor() {
     let l0 = add_line(&mut world, port(a, 0), port(b, 0));
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert!(merge.element_model_valid(a));
     assert_eq!(merge.port_group_of(port(a, 0)), Some(0));
@@ -360,7 +366,7 @@ fn switch_links_input_and_output_groups_into_two_segments() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     let all = [l0, l1, l2, l3, l4, l5];
     assert_closure(&merge, l0, true, true, &all);
@@ -416,7 +422,7 @@ fn parallel_lines_fold_to_smallest_representative() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert_closure(&merge, l0, true, true, &[l0, l1, l2]);
     assert_merged_segment(
@@ -452,7 +458,7 @@ fn group_with_two_opposite_groups_is_not_foldable() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert_closure(&merge, l0, true, false, &[l0, l1]);
     assert_closure(&merge, l1, true, false, &[l0, l1]);
@@ -493,7 +499,7 @@ fn linked_group_with_branching_opposite_blocks_the_closure() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     // Group 1 is pulled into the component by the shared merge group even
     // though only the input group is wired to the anchored input line.
@@ -532,7 +538,7 @@ fn star_generator_neutral_group_is_independent() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert_closure(&merge, l0, true, true, &[l0, l1, l2]);
     assert_closure(&merge, l3, false, true, &[l3]);
@@ -599,7 +605,7 @@ fn dyn11_links_high_and_low_but_not_neutral() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert_closure(&merge, l0, true, true, &[l0, l1, l2, l3, l4, l5]);
     assert_closure(&merge, l3, true, true, &[l0, l1, l2, l3, l4, l5]);
@@ -650,7 +656,7 @@ fn single_phase_ports_do_not_propagate_merge() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert_closure(&merge, l0, true, true, &[l0]);
     assert_closure(&merge, l1, false, true, &[l1]);
@@ -699,7 +705,7 @@ fn reconnecting_line_toggles_foldability_and_keeps_anchor() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
     assert_closure(&merge, l0, true, true, &[l0, l1, l2]);
     assert_merged_segment(
         &merge,
@@ -769,7 +775,7 @@ fn deleting_branching_line_restores_foldable_merge() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
     // The middle group has two different opposite groups.
     assert_closure(&merge, l0, true, false, &[l0, l1]);
     assert_closure(&merge, l1, true, false, &[l0, l1]);
@@ -807,7 +813,7 @@ fn deleting_anchored_line_deactivates_remaining_parallel_line() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
     assert_closure(&merge, l0, true, true, &[l0, l1]);
     assert_merged_segment(&merge, l0, &[l0, l1], l0, group_ref(a, 0), group_ref(b, 0));
 
@@ -843,7 +849,7 @@ fn multiple_anchors_share_one_effective_state() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
     assert_closure(&merge, l0, true, true, &[l0, l1]);
     assert_merged_segment(&merge, l0, &[l0, l1], l0, group_ref(a, 0), group_ref(b, 0));
 
@@ -883,7 +889,7 @@ fn assert_invalid_model_then_repaired(bad_model: Option<OneLineModelDef>) {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert!(!merge.element_model_valid(bad));
     assert!(merge.element_model_valid(good));
@@ -901,7 +907,7 @@ fn assert_invalid_model_then_repaired(bad_model: Option<OneLineModelDef>) {
         ("element.bad", fixed.clone()),
         ("element.good", fixed),
     ]));
-    let changes = merge.refresh(&world, &resources);
+    let changes = refresh_view(&mut merge, &world, &resources);
 
     assert!(!changes.is_empty());
     assert!(changes.lines.contains(&l0));
@@ -928,27 +934,13 @@ fn missing_model_is_invalid_then_recovers() {
 
 #[test]
 fn mismatched_port_group_mapping_is_invalid_then_recovers() {
-    let bad = test_model(
-        Vec::new(),
-        Vec::new(),
-        vec![fallback_variant(separate_ports(1))],
-    );
+    let bad = test_model(Vec::new(), Vec::new(), separate_ports(1));
     assert_invalid_model_then_repaired(Some(bad));
 }
 
 #[test]
-fn unused_port_group_mapping_is_invalid_then_recovers() {
-    let bad = test_model(
-        vec![0],
-        vec![0, 1],
-        vec![fallback_variant(separate_ports(1))],
-    );
-    assert_invalid_model_then_repaired(Some(bad));
-}
-
-#[test]
-fn mismatched_variant_port_anchor_count_is_invalid_then_recovers() {
-    let bad = test_model(vec![0], vec![0], vec![fallback_variant(Vec::new())]);
+fn mismatched_port_anchor_count_is_invalid_then_recovers() {
+    let bad = test_model(vec![0], vec![0], Vec::new());
     assert_invalid_model_then_repaired(Some(bad));
 }
 
@@ -978,7 +970,7 @@ fn empty_port_group_and_portless_model_are_valid() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     assert!(merge.element_model_valid(switch));
     assert!(merge.element_model_valid(phase));
@@ -991,126 +983,6 @@ fn empty_port_group_and_portless_model_are_valid() {
     assert!(merge.port_group_merged(switch, 1));
     assert!(merge.port_group_merged(phase, 0));
     assert!(!merge.port_group_merged(portless, 0));
-}
-
-#[test]
-fn symbol_predicate_selects_variant_from_merge_state() {
-    let groups = [0u16, 0];
-    let switch_model = test_model(
-        groups.to_vec(),
-        vec![0],
-        vec![
-            SymbolVariant {
-                predicate: Some(port_group_merged_predicate(0)),
-                drawing: RegistryId::new(0),
-                labels: Vec::new(),
-                ports: aligned_ports(&groups),
-                bounds: test_bounds(),
-            },
-            fallback_variant(separate_ports(2)),
-        ],
-    );
-    let mut world = World::new(test_behavior_pack(vec![
-        ("element.switch", test_element_def(2)),
-        ("element.load", test_element_def(2)),
-    ]));
-    let resources = Resources::new(test_resource_pack(vec![
-        ("element.switch", switch_model),
-        ("element.load", aligned_model(&[0, 0], &[0])),
-    ]));
-    let switch = add_element(&mut world, "element.switch");
-    let load = add_element(&mut world, "element.load");
-    let l0 = add_line(&mut world, port(switch, 0), port(load, 0));
-    let l1 = add_line(&mut world, port(switch, 1), port(load, 1));
-
-    let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
-    assert_closure(&merge, l0, false, true, &[l0, l1]);
-    assert!(merge.errors().is_empty());
-
-    let model = resources
-        .one_line_model("element.switch")
-        .expect("the switch model exists");
-    let fallback = select_variant(&resources, "element.switch", &[], |_| false)
-        .expect("the unconditional fallback is always selectable");
-    assert!(fallback.predicate.is_none());
-    assert_eq!(fallback.ports, separate_ports(2));
-    let selected = select_variant(&resources, "element.switch", &[], |group| group == 0)
-        .expect("the predicate variant is selectable");
-    assert!(selected.predicate.is_some());
-    assert_eq!(selected.ports, aligned_ports(&groups));
-    assert!(variant_matches_merge(model, &model.variants[0], |group| {
-        group == 0
-    }));
-    assert!(!variant_matches_merge(model, &model.variants[1], |group| {
-        group == 0
-    }));
-    assert!(variant_matches_merge(model, &model.variants[1], |_| false));
-
-    world
-        .set_line_merge_anchor(l0, true)
-        .expect("the line exists");
-    refresh_after_edit(&mut merge, &world, &resources);
-    assert_closure(&merge, l0, true, true, &[l0, l1]);
-    assert!(merge.port_group_merged(switch, 0));
-    // The predicate picked the aligned variant for the merged group.
-    assert!(merge.errors().is_empty());
-}
-
-#[test]
-fn selected_unaligned_variant_reports_symbol_error() {
-    let groups = [0u16, 0];
-    let bad_model = test_model(
-        groups.to_vec(),
-        vec![0],
-        vec![
-            SymbolVariant {
-                predicate: Some(port_group_merged_predicate(0)),
-                drawing: RegistryId::new(0),
-                labels: Vec::new(),
-                ports: separate_ports(2),
-                bounds: test_bounds(),
-            },
-            fallback_variant(aligned_ports(&groups)),
-        ],
-    );
-    let mut world = World::new(test_behavior_pack(vec![
-        ("element.bad", test_element_def(2)),
-        ("element.load", test_element_def(2)),
-    ]));
-    let resources = Resources::new(test_resource_pack(vec![
-        ("element.bad", bad_model),
-        ("element.load", aligned_model(&[0, 0], &[0])),
-    ]));
-    let bad = add_element(&mut world, "element.bad");
-    let load = add_element(&mut world, "element.load");
-    let l0 = add_line(&mut world, port(bad, 0), port(load, 0));
-    let l1 = add_line(&mut world, port(bad, 1), port(load, 1));
-    world
-        .set_line_merge_anchor(l0, true)
-        .expect("the line exists");
-
-    let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
-
-    assert!(merge.element_model_valid(bad));
-    assert_closure(&merge, l0, true, true, &[l0, l1]);
-    assert!(merge.port_group_merged(bad, 0));
-    let model = resources
-        .one_line_model("element.bad")
-        .expect("the model exists");
-    assert!(model.variants[0].predicate.is_some());
-    assert!(!variant_matches_merge(model, &model.variants[0], |group| {
-        group == 0
-    }));
-    let selected = select_variant(&resources, "element.bad", &[], |group| group == 0)
-        .expect("the predicate variant is selectable");
-    assert!(selected.predicate.is_some());
-    assert!(merge.errors().iter().any(|error| error.element == bad));
-    assert!(merge
-        .errors()
-        .iter()
-        .any(|error| error.message.contains("align")));
 }
 
 #[test]
@@ -1136,7 +1008,7 @@ fn resource_replacement_recomputes_closures_and_keeps_anchor() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
     assert_line_anchor(&world, l0, true);
     assert_closure(&merge, l0, true, true, &[l0, l1]);
     assert_closure(&merge, l2, false, true, &[l2, l3]);
@@ -1159,7 +1031,7 @@ fn resource_replacement_recomputes_closures_and_keeps_anchor() {
         ("element.switch", aligned_model(&[0, 0, 1, 1], &[0, 0])),
         ("element.phase", phase_model.clone()),
     ]));
-    let changes = merge.refresh(&world, &resources);
+    let changes = refresh_view(&mut merge, &world, &resources);
     assert!(!changes.is_empty());
     assert!(changes.lines.contains(&l2));
     assert!(changes.lines.contains(&l3));
@@ -1188,7 +1060,7 @@ fn resource_replacement_recomputes_closures_and_keeps_anchor() {
         ("element.switch", aligned_model(&[0, 1, 0, 1], &[0, 1])),
         ("element.phase", phase_model),
     ]));
-    let changes = merge.refresh(&world, &resources);
+    let changes = refresh_view(&mut merge, &world, &resources);
     assert!(!changes.is_empty());
     assert!(changes.lines.contains(&l0));
     assert!(changes.elements.contains(&switch));
@@ -1222,7 +1094,7 @@ fn refresh_reports_anchor_change_and_noop_is_empty() {
     let l0 = add_line(&mut world, port(a, 0), port(b, 0));
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
 
     world
         .set_line_merge_anchor(l0, true)
@@ -1236,7 +1108,7 @@ fn refresh_reports_anchor_change_and_noop_is_empty() {
         .segments
         .contains(&merged_key(group_ref(a, 0), group_ref(b, 0))));
 
-    let noop = merge.refresh(&world, &resources);
+    let noop = refresh_view(&mut merge, &world, &resources);
     assert!(noop.is_empty());
     assert!(noop.segments.is_empty());
     assert!(noop.lines.is_empty());
@@ -1265,7 +1137,7 @@ fn refresh_reports_endpoint_change() {
         .expect("the line exists");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    refresh_view(&mut merge, &world, &resources);
     assert_closure(&merge, l0, true, true, &[l0]);
     assert_closure(&merge, l1, false, true, &[l1]);
 

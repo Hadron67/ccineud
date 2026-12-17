@@ -9,11 +9,12 @@
 //! structure and assembles the object.
 //!
 //! An [`ElementDef`] carries no display name, description, single-line symbol or
-//! 3D model. The client looks those up in its global
-//! [`crate::registry::ResourcePack`] by the definition's stable key:
-//! [`ElementMeta`] for the name and description, `symbol` and `model` tables for
-//! the art. The same-name binding is automatic, so the behavior pack stores no
-//! resource reference for elements.
+//! 3D model. The client looks those up through its document-level
+//! [`crate::registry::bindings::ResourceBindings`], which resolves the
+//! element's stable key in the resource pack's `element_meta` table and follows
+//! that entry's explicit `one_line_model` and `model` references. The behavior
+//! pack therefore stores no resource reference for elements and models may be
+//! shared freely between element definitions.
 //!
 //! Invariants enforced by [`crate::registry::BehaviorPack::validate`]:
 //! * every bounding box has finite corners and a positive extent on every axis;
@@ -23,9 +24,10 @@
 //!   parameters or declared outputs, and its result type matches the field it
 //!   fills.
 //!
-//! Resource-level checks (the symbol and model of the element's key exist, their
-//! anchor counts match `ports`, and a symbol variant is always renderable) are
-//! the client's binding checks, not behavior-pack validation.
+//! Resource-level checks (a referenced model exists and is structurally
+//! compatible, its parameter declarations match the element definition and its
+//! port and waypoint counts match) are the client's binding checks, not
+//! behavior-pack validation.
 
 use ccineud_resources::registry::RegistryId;
 use ccineud_resources_macros::Load as DeriveLoad;
@@ -39,7 +41,7 @@ use crate::math::BoundingBox;
 use super::output::OutputDef;
 use super::param::ParamDef;
 use super::tag::TagSet;
-use super::L10nKey;
+use super::{L10nKey, RegistryKey};
 
 /// Index of an internal electrical network inside one element definition.
 ///
@@ -472,15 +474,31 @@ impl ElementDef {
 /// Display metadata of one element definition.
 ///
 /// Stored in the client's [`crate::registry::ResourcePack`], keyed by the stable
-/// key of the [`ElementDef`] it describes. The behavior pack stores no reference
-/// to this entry: the client binds the element's definition, metadata, symbol and
-/// model by that same stable key.
-#[derive(Clone, Debug, PartialEq, DeriveLoad)]
+/// key of the [`ElementDef`] it describes. It is loaded from the resource pack's
+/// `element-meta.yml` table; each entry has the following fields, all written
+/// as YAML:
+///
+/// * `name` (required): `@key:` reference to a localization entry;
+/// * `desc` (required): `@key:` reference to a localization entry;
+/// * `one_line_model` (optional, omitted or `null` means none): `@key:` reference
+///   to the single-line model table; the reference must name an existing SVG
+///   model;
+/// * `model` (optional, omitted or `null` means none): `@key:` reference to the
+///   3D model table; the reference must name an existing GLB model.
+///
+/// References are validated when the resource pack is loaded; parameter, port
+/// and waypoint compatibility is checked only when a document's
+/// [`crate::registry::bindings::ResourceBindings`] is built.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ElementMeta {
     /// Displayed name.
     pub name: RegistryId<L10nKey>,
     /// Displayed description.
     pub desc: RegistryId<L10nKey>,
+    /// Referenced single-line model key, when this element has one.
+    pub one_line_model: Option<RegistryKey<super::symbol::OneLineModelDef>>,
+    /// Referenced 3D model key, when this element has one.
+    pub model: Option<RegistryKey<super::model::Model3DDef>>,
 }
 
 impl ccineud_util::io::Encode for SourceForm {
@@ -822,14 +840,16 @@ impl ccineud_util::io::Decode for ElementDef {
     }
 }
 
-/// Encoded in declaration order: `name`, `desc`.
+/// Encoded in declaration order: `name`, `desc`, `one_line_model`, `model`.
 impl ccineud_util::io::Encode for ElementMeta {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
         self.name.encode(sink)?;
-        self.desc.encode(sink)
+        self.desc.encode(sink)?;
+        self.one_line_model.encode(sink)?;
+        self.model.encode(sink)
     }
 }
 
@@ -840,6 +860,8 @@ impl ccineud_util::io::Decode for ElementMeta {
         Ok(ElementMeta {
             name: RegistryId::<L10nKey>::decode(source)?,
             desc: RegistryId::<L10nKey>::decode(source)?,
+            one_line_model: Option::decode(source)?,
+            model: Option::decode(source)?,
         })
     }
 }

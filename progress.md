@@ -1,5 +1,55 @@
 # 实施进度
 
+## 本轮：模型元数据直接嵌入模型文件
+
+### 状态
+
+按 `doc/models-refactor2.md` 实现完毕：
+
+- `ccineud-resources`：
+  - 新增 `annotation` 模块，仅承载语法层原始标注：元素种类、嵌套与内容顺序、完整属性列表及位置、SVG 路径类元素的末顶点/末线段摘要、GLB 标记节点派生出的位置/法线/方向与角色映射、默认场景 `extras.params` 的原始 JSON 及位置。
+  - `svg.rs` 接受任意合法 `data-*` 并原样保留，接受根上的 `xmlns`/`xmlns:ccineud`，按原始限定名识别 `<ccineud:param>`（仅在根声明 `ccineud` 前缀时）与 `<tspan>`，拒绝其它带前缀元素/属性与未知元素；支持 `<tspan>` 原始结构、`text` 默认字面量按全文字数据拼装，并计算 `<path>`/`<line>`/`<polyline>` 的端口几何摘要（`Z`、相对命令、多子路径、零长度线段、y 轴翻转与归一化）。
+  - `glb.rs` 支持标记节点的三点 `LINE_STRIP` 网格，按节点世界变换（平移/旋转/缩放/矩阵）与轴向转换派生端口位置、法线、方向，校验标记节点无子节点/无网格/结构错误、角色编号重复与空洞、普通节点引用 `LINE_STRIP` 网格、标记网格与普通渲染网格混用，并把标记网格排除出 `ModelGeometry`；原样提取默认场景 `extras.params`。
+  - `asset.rs` 的目录装载新增 `load_directory_assets`，同时返回 `Registry<T>` 与同键的原始标注表，原 `load_directory_registry` 保留为丢弃标注的包装；`ResourceAsset` 新增关联类型 `Annotation` 与成对解析。
+- `ccineud-common`：
+  - 新增 `registry::bindings::ResourceBindings`（`ElementBinding` 保存单线图/三维模型槽位、模型参数到元件参数的 `Vec<u32>` 映射和绑定错误），由 `BehaviorPack` 与 `ResourcePack` 构造，检查端口/挂点数量与模型参数名称/类型匹配，不读取文件、不进入全局资源或世界。
+  - 新增 `ModelParam` 并给 `OneLineModelDef`/`Model3DDef` 增加 `params`；`OneLineModelDef` 去掉 `name`/`variants` 直接保存 `drawing`/`labels`/`ports`/`bounds`/`params`/`port_group`/`port_group_def`，删除 `SymbolVariant`/`Selector`/`select_variant`；`PortGroupDef` 增加 `main_port`；`Model3DDef` 去掉 `name`；`ElementMeta` 增加 `one_line_model`/`model` 可选 `RegistryKey` 引用；编解码同步并补充解码校验。
+  - `ResourcePack::load` 删除行为包接口依赖，按 `l10n`/`element_meta` 预收集 + 两个 `@dir:` 目录标注装载 + 组装 `model`/`one_line_model` + 校验 `element_meta` 引用的顺序一次性组装四张 YAML/资产表和两张模型表；`ResourceContext` 去掉行为接口。
+  - 新增 `resource_models` 模块：按模型自身参数声明编译 SVG 标签表达式（`merged(group)` 对模型端口组校验）、从 `<ccineud:param>`/GLB `extras.params` 构造参数列表、从端口元素构造端口/端口组/主端口、从 GLB 标记节点构造 `port_defs`/`external_ports`/`waypoint_ports`，并从完整属性列表校验 `data-*`、`<ccineud:param>`、`<tspan>` 结构及本地化键。
+  - `world::geometry` 的 `element_port_anchor`/`element_waypoint_anchor`/`line_route` 改为接收并使用文档 `ResourceBindings` 的模型引用与兼容性结果。
+- `ccineud-client`：
+  - 资源清单常量与格式升为 3，删除 `one_line_model`/`model` 字段，资源加载只保留单入口 `load_resource_pack(bytes)`；删除 `ResourcePackFile` 的基础/完整模式、行为接口和按行为哈希缓存逻辑；`Resources` 只保存全局资源包与代次，提供按模型键和表槽位访问模型/绘制/几何的方法。
+  - 每个文档 `GameScreenData` 持有自己的 `ResourceBindings`，在文档首次进入帧时或资源包替换（`Client::replace_resource_archive`/`set_resource_pack`）时重新构造，不共享缓存。
+  - 删除客户端整 SVG 变体选择、`variant_matches_merge` 和变体对齐错误路径；单线图几何、命中、端口标记与布线统一通过 `ResourceBindings` 解析模型，并按当前端口组合并状态把组内端口收敛到 `main_port`（合并后非主端口不显示/不命中）。
+  - 单线图标签求值使用文档绑定中的参数下标映射和实例当前端口组合并状态（预览按全部未合并）；共享模型的 `Function` 只编译一次。
+  - 客户端资源替换时重建所有打开文档的绑定；`doc/implementations.md` 同步为架构级描述。
+- 内置内容：
+  - 9 个 SVG 由旧 14 个变体收敛而来，删除旧合并变体与旧模型 YAML；每个端口写入带 `data-port`/`data-port-group`/`data-merge-group`（及必要 `data-main-port`）的不可见路径，标签覆盖改为 `<tspan data-l10n>`。
+  - 9 个 GLB 在默认场景追加端口标记节点与单图元三点 `LINE_STRIP` 网格，保持原几何缓冲区、节点层次、材质与包围盒语义；`pack.yml` 升为格式 3，`element-meta.yml` 为 9 个元件补上模型引用，`l10n.yml` 清理模型/符号名称条目；`blender/build_workshop.py` 导出后追加端口标记节点与三点线段网格。
+
+### 已验证
+
+- `cargo test --workspace`：通过（client 187 单元 + 34 集成、common 64、resources 64、main 等全部通过）。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown` 与 `--no-default-features --features server`：通过。
+- `cargo xtask build`：通过并生成 wasm 与资源/行为 ZIP。
+- `node web/smoke.mjs`：`smoke ok`。
+- `cargo fmt --all --check`：通过。
+- 新增测试覆盖 SVG 原始标注/参数/端口组/主端口/`merged(group)` 标签编译校验、GLB 标记节点派生与法线/参数声明提取、`ResourceBindings` 参数顺序映射与不兼容隔离；内置资源包迁移测试验证了 9 个 SVG/GLB、标签本地化、端口位置/颜色/几何与编解码往返。
+
+### 与文档的偏移/实现细节
+
+1. `ResourceBindings` 放在 `ccineud_common::registry::bindings`，公开字段为 `one_line_model`/`one_line_params`/`one_line_error`/`model`/`model_params`/`model_error`，`element(RegistryId<ElementDef>)` 按行为元件槽位查询。
+2. 客户端文档在 `Shell::on_server_message` 处理 `NewDocument` 时还没有资源引用，因此 `GameScreenData` 先放空绑定，首次 `frame` 开始前统一 `ensure_bindings` 新建，并在 `Client` 替换资源包时立即重建全部文档绑定；对外行为等价于“创建/替换时新建”。
+3. 原始 SVG/GLB 标注类型命名为 `SvgAnnotation`/`GlbAnnotation`（位于 `ccineud_resources::annotation`），解析入口为 `parse_svg_annotation`/`parse_glb_annotation`；原有 `parse_symbol_shape`/`parse_model_geometry` 保留为丢弃标注的包装。
+4. 内置 SVG 的端口路径使用 `fill="none" stroke="none"` 的不可见 `<path>`，其端点位于旧变体的端口锚点、末段方向等于旧端口方向；主端口选择按文档指定（`breaker.3p` 1/4、`dyn11` 1/4/6、`delta`/`workshop` 1），单端口组省略标记。
+5. GLB 迁移与 Blender 导出脚本都在导出结果上追加标记网格/节点（而非让 Blender 的普通网格导出器直接生成 `LINE_STRIP`），以保证标记网格恰好一个三点 `LINE_STRIP` 图元。
+6. 删除的过时客户端测试包括整 SVG 变体选择/谓词/未对齐错误路径测试，以及新 `ResourceBindings` 不再校验“未使用 port_group_def”的旧恢复测试；其余测试按新签名与显式 `element_meta` 绑定更新。
+
+### 未做/未验证
+
+- 未在浏览器中重新执行交互验收；本轮通过 workspace 测试、两个 wasm 目标检查、`cargo xtask build` 与 `node web/smoke.mjs` 验证。
+- 未实际运行 Blender 脚本重新导出车间模型（Python 侧仅更新脚本逻辑，现有 GLB 由独立迁移脚本写入标记）。
+
 ## 本轮：单线图与三维模型文件化
 
 ### 状态

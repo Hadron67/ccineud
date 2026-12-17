@@ -1,7 +1,5 @@
-format: 2
+format: 3
 l10n: "@file:l10n.yml"
 element_meta: "@file:element-meta.yml"
-one_line_model: "@file:one-line.yml"
-model: "@file:models.yml"
 symbol_shape: "@dir:symbols"
 model_geometry: "@dir:meshes"

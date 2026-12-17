@@ -26,6 +26,7 @@ pub mod schematic;
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::proto::s2c::{DiagnosticWire, Frame};
 use ccineud_common::proto::DocumentIds;
+use ccineud_common::registry::bindings::ResourceBindings;
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
 use ccineud_common::world::geometry::line_route;
@@ -76,6 +77,8 @@ pub struct ViewDocument<'a> {
     pub(crate) routes: &'a SchematicRoutes,
     /// Derived single-line merge view of the document.
     pub(crate) merge: &'a MergeView,
+    /// Element-to-model bindings of the document.
+    pub(crate) bindings: &'a ResourceBindings,
 }
 
 /// Which main view a document tab shows.
@@ -490,9 +493,15 @@ pub(crate) fn depth_range(
     let pack = document.world.behavior_pack();
     for (_, element) in document.world.data.elements.iter() {
         let mut model_bounds = None;
-        if let Some(key) = pack.element_def.key_of(element.proto) {
-            model_bounds = resources.model(key).map(|model| model.bounds);
+        if let Some(binding) = document.bindings.element(element.proto) {
+            if binding.model_error.is_none() {
+                model_bounds = binding
+                    .model
+                    .and_then(|id| resources.model_at(id))
+                    .map(|model| model.bounds);
+            }
         }
+        let _ = pack;
         match model_bounds {
             Some(bounds) => {
                 for index in 0..8 {
@@ -518,7 +527,12 @@ pub(crate) fn depth_range(
         }
     }
     for (index, instance) in document.world.data.lines.iter() {
-        let route = line_route(document.world, resources.pack(), Id::new(index));
+        let route = line_route(
+            document.world,
+            document.bindings,
+            resources.pack(),
+            Id::new(index),
+        );
         match route {
             Some(route) => {
                 for point in route {
@@ -1583,12 +1597,15 @@ mod tests {
     use crate::schematic::merge::MergeView;
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
-    use ccineud_common::registry::element::ElementDef;
+    use ccineud_common::registry::bindings::ResourceBindings;
     use ccineud_common::registry::element::ElementPort;
-    use ccineud_common::registry::symbol::{OneLineModelDef, SymbolVariant};
+    use ccineud_common::registry::element::{ElementDef, ElementMeta};
+    use ccineud_common::registry::symbol::OneLineModelDef;
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{BehaviorPack, ContentHash, ResourcePack, SCHEMA_VERSION};
+    use ccineud_common::registry::{
+        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
+    };
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
@@ -1668,16 +1685,33 @@ mod tests {
         })
     }
 
-    fn test_merge(world: &World, resources: &Resources) -> MergeView {
+    struct TestMerge {
+        view: MergeView,
+        bindings: ResourceBindings,
+    }
+
+    impl std::ops::Deref for TestMerge {
+        type Target = MergeView;
+
+        fn deref(&self) -> &MergeView {
+            &self.view
+        }
+    }
+
+    fn test_merge(world: &World, resources: &Resources) -> TestMerge {
+        let bindings = ResourceBindings::new(world.behavior_pack(), resources.pack());
         let mut merge = MergeView::new();
-        merge.refresh(world, resources);
-        merge
+        merge.refresh(world, resources, &bindings);
+        TestMerge {
+            view: merge,
+            bindings,
+        }
     }
 
     fn document<'a>(
         world: &'a World,
         ids: &'a DocumentIds,
-        merge: &'a MergeView,
+        merge: &'a TestMerge,
     ) -> ViewDocument<'a> {
         ViewDocument {
             world,
@@ -1685,7 +1719,8 @@ mod tests {
             frame: None,
             diagnostics: &[],
             routes: crate::schematic::empty_test_routes(),
-            merge,
+            merge: &merge.view,
+            bindings: &merge.bindings,
         }
     }
 
@@ -1742,21 +1777,28 @@ mod tests {
         symbols.add(
             "test.element",
             OneLineModelDef {
-                name: RegistryId::new(0),
-                variants: vec![SymbolVariant {
-                    predicate: None,
-                    drawing: RegistryId::new(0),
-                    labels: Vec::new(),
-                    ports: Vec::new(),
-                    bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
-                }],
+                drawing: RegistryId::new(0),
+                labels: Vec::new(),
+                ports: Vec::new(),
+                bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
+                params: Vec::new(),
                 port_group: Vec::new(),
                 port_group_def: Vec::new(),
             },
         );
+        let mut metas = RegistryBuilder::new();
+        metas.add(
+            "test.element",
+            ElementMeta {
+                name: RegistryId::new(0),
+                desc: RegistryId::new(0),
+                one_line_model: Some(RegistryKey::from_str("test.element")),
+                model: None,
+            },
+        );
         let resources = Resources::new(ResourcePack {
             l10n: Registry::default(),
-            element_meta: Registry::default(),
+            element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: Registry::default(),
             symbol_shape: Registry::default(),

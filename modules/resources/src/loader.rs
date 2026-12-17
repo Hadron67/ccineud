@@ -1,4 +1,19 @@
 //! The node arena, file-reference resolver and generic [`Load`] protocol.
+//!
+//! Reference syntax accepted in YAML pack files:
+//! * `@file:<path>` names another YAML file in the archive; relative paths
+//!   resolve from the referencing file, a missing `.yml` extension is added,
+//!   and `@@file:` escapes a literal `@file:` text. Cycles and archive escapes
+//!   are errors. File references are dereferenced transparently before
+//!   [`Load::load`] unless a field requires the raw form (manifest `format`
+//!   and `@dir:` fields reject `@file:` references).
+//! * `@key:<stable-key>` is a reference to an entry of another table in the
+//!   same parent container; it is preserved as a [`crate::registry::RegistryKey`]
+//!   or resolved to a [`crate::registry::RegistryId`] when the target table is
+//!   known to the loading context.
+//! * `@dir:<path>` names an archive directory for an asset table. The field
+//!   must be written directly; see [`crate::asset::load_directory_assets`] for
+//!   the directory entry rules.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;

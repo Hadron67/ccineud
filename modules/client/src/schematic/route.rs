@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use ccineud_common::math::SchematicPlacement;
+use ccineud_common::registry::bindings::ResourceBindings;
 use ccineud_common::world::{Element, ElementPortRef, Net, WaypointPortRef, World};
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
@@ -182,6 +183,7 @@ struct Terminal {
 struct RouteContext<'a> {
     world: &'a World,
     resources: &'a Resources,
+    bindings: &'a ResourceBindings,
     merge_view: &'a MergeView,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
     obstacles: Vec<(Id<Element>, Rect)>,
@@ -193,6 +195,7 @@ impl<'a> RouteContext<'a> {
     fn new(
         world: &'a World,
         resources: &'a Resources,
+        bindings: &'a ResourceBindings,
         merge_view: &'a MergeView,
         candidate: Option<(Id<Element>, SchematicPlacement)>,
         avoidance: &[AvoidRoute<'_>],
@@ -200,9 +203,9 @@ impl<'a> RouteContext<'a> {
         let mut obstacles = Vec::new();
         for (index, _) in world.data.elements.iter() {
             let element = Id::new(index);
-            if let Some(geometry) =
-                geometry::element_geometry(world, resources, merge_view, element, candidate)
-            {
+            if let Some(geometry) = geometry::element_geometry(
+                world, resources, bindings, merge_view, element, candidate,
+            ) {
                 obstacles.push((element, geometry.obstacle));
             }
         }
@@ -210,12 +213,20 @@ impl<'a> RouteContext<'a> {
             .iter()
             .map(|route| ResolvedAvoid {
                 points: route.points.to_vec(),
-                anchors: owner_anchors(world, resources, merge_view, route.owner, candidate),
+                anchors: owner_anchors(
+                    world,
+                    resources,
+                    bindings,
+                    merge_view,
+                    route.owner,
+                    candidate,
+                ),
             })
             .collect();
         RouteContext {
             world,
             resources,
+            bindings,
             merge_view,
             candidate,
             obstacles,
@@ -243,6 +254,7 @@ fn geometry_of(context: &RouteContext<'_>, element: Id<Element>) -> Option<Eleme
     geometry::element_geometry(
         context.world,
         context.resources,
+        context.bindings,
         context.merge_view,
         element,
         context.candidate,
@@ -253,6 +265,7 @@ fn geometry_of(context: &RouteContext<'_>, element: Id<Element>) -> Option<Eleme
 fn owner_anchors(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     owner: RouteOwner,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
@@ -267,7 +280,9 @@ fn owner_anchors(
                 return anchors;
             };
             for port in [line.from_port, line.to_port] {
-                if let Some(anchor) = port_anchor(world, resources, merge_view, port, candidate) {
+                if let Some(anchor) =
+                    port_anchor(world, resources, bindings, merge_view, port, candidate)
+                {
                     anchors.push(anchor);
                 }
             }
@@ -278,7 +293,7 @@ fn owner_anchors(
             };
             for terminal in &net.terminals {
                 if let Some(anchor) =
-                    port_anchor(world, resources, merge_view, *terminal, candidate)
+                    port_anchor(world, resources, bindings, merge_view, *terminal, candidate)
                 {
                     anchors.push(anchor);
                 }
@@ -292,12 +307,13 @@ fn owner_anchors(
 fn port_anchor(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     port: ElementPortRef,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Option<Vec2<f32>> {
     let placement = geometry::element_placement(world, port.element, candidate)?;
-    geometry::schematic_port_anchor_at(world, resources, merge_view, port, placement)
+    geometry::schematic_port_anchor_at(world, resources, bindings, merge_view, port, placement)
 }
 
 /// Cardinal direction that leaves an obstacle in its shortest direction.
@@ -1283,6 +1299,7 @@ fn orthogonal_fallback(a: Vec2<f32>, b: Vec2<f32>, context: &RouteContext<'_>) -
 pub(crate) fn route_segment(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     key: SegmentKey,
     avoidance: &[AvoidRoute<'_>],
@@ -1292,10 +1309,11 @@ pub(crate) fn route_segment(
         return Vec::new();
     };
     let line = segment.representative;
-    let context = RouteContext::new(world, resources, merge_view, candidate, avoidance);
+    let context = RouteContext::new(world, resources, bindings, merge_view, candidate, avoidance);
     let own_anchors = owner_anchors(
         world,
         resources,
+        bindings,
         merge_view,
         RouteOwner::Segment(key),
         candidate,
@@ -1411,18 +1429,20 @@ pub(crate) fn route_segment(
 pub(crate) fn route_net(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     net: Id<Net>,
     avoidance: &[AvoidRoute<'_>],
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Vec<Vec<Vec2<f32>>> {
-    let context = RouteContext::new(world, resources, merge_view, candidate, avoidance);
+    let context = RouteContext::new(world, resources, bindings, merge_view, candidate, avoidance);
     let Some(instance) = world.data.nets.get(net.index()) else {
         return Vec::new();
     };
     let own_anchors = owner_anchors(
         world,
         resources,
+        bindings,
         merge_view,
         RouteOwner::Net(net),
         candidate,
@@ -1440,7 +1460,7 @@ pub(crate) fn route_net(
             None => continue,
         };
         let anchor = match geometry::schematic_port_anchor_at(
-            world, resources, merge_view, *terminal, placement,
+            world, resources, bindings, merge_view, *terminal, placement,
         ) {
             Some(anchor) => anchor,
             None => continue,

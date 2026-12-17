@@ -870,7 +870,7 @@ mod wire_tests {
     fn new_document_round_trips() {
         use crate::world::terrain::Terrain;
 
-        let behavior = crate::test_support::builtin_behavior_pack();
+        let behavior = crate::testing::builtin_behavior_pack();
         let message = ServerToClient::NewDocument {
             doc: DocId::new(0),
             behavior,

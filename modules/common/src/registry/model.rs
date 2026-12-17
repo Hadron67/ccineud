@@ -1,29 +1,71 @@
 //! 3D map models and their terminal anchors.
 //!
-//! A model definition carries only metadata: its display name, a reference to
-//! the resource layer's expanded mesh, its port attachment points and the
+//! A model definition is assembled from one GLB file and carries the expanded
+//! mesh slot, its parameter declarations, its port attachment points and the
 //! mapping of external ports and waypoints to those ports. It is part of the
-//! client's [`crate::registry::ResourcePack`], keyed by the stable key of the
-//! element definition it belongs to. The actual geometry lives in the client's
-//! `model_geometry` registry parsed from GLB files. The server never sees this
-//! table.
+//! client's [`crate::registry::ResourcePack`], keyed by the GLB file stem; the
+//! actual geometry lives in the `model_geometry` registry parsed from the same
+//! GLB files. The file itself carries port markers as scene nodes and optional
+//! default-scene `extras.params` declarations; resource-level validation and
+//! conversion live in `ccineud-resources::glb`, and the game semantics of the
+//! annotation live in `ccineud-common`'s resource pack loader.
 //!
 //! Anchor contract: `external_ports[i]` is the model port of external port `i`,
-//! and there is exactly one entry per external port of the owning definition. Each
-//! waypoint of the definition has one input and one output model port in
-//! `waypoint_ports`; a line entering the waypoint uses the input port and leaves
-//! through the output port. Position, normal and direction are model-local; the
-//! world transform of the object maps them into the world.
+//! and there is exactly one entry per external port of the owning definition.
+//! Each waypoint of the definition has one input and one output model port in
+//! `waypoint_ports`; a line entering the waypoint uses the input port and
+//! leaves through the output port. Position, normal and direction are
+//! model-local; the world transform of the object maps them into the world.
+//!
+//! `params` declares the behavior parameters the model reads. Order is the
+//! model's own layout: index `i` is the index used by `ParamSource::Param(i)` in
+//! functions compiled for this model. A document's
+//! [`crate::registry::bindings::ResourceBindings`] maps each model parameter to
+//! the owning element definition's parameter by name and type.
 
 use ccineud_resources::geometry::ModelGeometry;
 use ccineud_resources::registry::RegistryId;
 use ccineud_resources_macros::Load as DeriveLoad;
 use ccineud_util::io::Error as CodecError;
+use ccineud_util::str::Str;
 
-use crate::expression::Function;
+use crate::expression::Type;
 use crate::math::{BoundingBox, Vec3};
 
-use super::L10nKey;
+/// One parameter declared by a model.
+///
+/// `name` follows the expression parameter naming rules and `typ` is one of
+/// the expression types. Model parameter order is the model's own layout; it is
+/// matched against an element definition's parameters by name and type when a
+/// document's bindings are built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelParam {
+    /// Parameter name.
+    pub name: Str,
+    /// Static parameter type.
+    pub typ: Type,
+}
+
+impl ccineud_util::io::Encode for ModelParam {
+    fn encode<W: ccineud_util::io::Write + ?Sized>(
+        &self,
+        sink: &mut W,
+    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
+        self.name.encode(sink)?;
+        self.typ.encode(sink)
+    }
+}
+
+impl ccineud_util::io::Decode for ModelParam {
+    fn decode<R: ccineud_util::io::Read + ?Sized>(
+        source: &mut R,
+    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        Ok(ModelParam {
+            name: Str::decode(source)?,
+            typ: Type::decode(source)?,
+        })
+    }
+}
 
 /// The attachment point of one external port or waypoint side on a model.
 #[derive(Clone, Debug, PartialEq, DeriveLoad)]
@@ -56,8 +98,6 @@ impl ModelPortId {
 /// One 3D model metadata entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model3DDef {
-    /// Displayed name (resource localization table slot).
-    pub name: RegistryId<L10nKey>,
     /// Geometry table slot of this model's expanded mesh.
     pub geometry: RegistryId<ModelGeometry>,
     /// Attachment points referenced by `external_ports` and `waypoint_ports`.
@@ -66,6 +106,8 @@ pub struct Model3DDef {
     pub external_ports: Vec<ModelPortId>,
     /// Input and output model ports of each waypoint, indexed by waypoint.
     pub waypoint_ports: Vec<(ModelPortId, ModelPortId)>,
+    /// Behavior parameters the model reads, in the model's own layout.
+    pub params: Vec<ModelParam>,
     /// Bounding box computed from the referenced geometry and the port points.
     pub bounds: BoundingBox,
 }
@@ -84,20 +126,6 @@ impl Model3DDef {
         let output = self.port_defs.get(output.index() as usize)?;
         Some((input, output))
     }
-}
-
-/// A predicate-programmed choice: the first selector whose predicate is true
-/// decides the data used, typically a drawing variant or an alternative port set.
-///
-/// `predicate` is evaluated against the object's parameters and declared output
-/// values; the last selector of a list must have a predicate that is true for
-/// every object, so a choice is always defined.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Selector<T> {
-    /// The predicate program; true selects `data`.
-    pub predicate: Function,
-    /// Selected data.
-    pub data: T,
 }
 
 impl ccineud_util::io::Encode for ModelPortId {
@@ -141,14 +169,13 @@ impl ccineud_util::io::Decode for ModelPort {
     }
 }
 
-/// Encoded in declaration order: `name`, `geometry`, `port_defs`,
-/// `external_ports`, `waypoint_ports`, `bounds`.
+/// Encoded in declaration order: `geometry`, `port_defs`, `external_ports`,
+/// `waypoint_ports`, `params`, `bounds`.
 impl ccineud_util::io::Encode for Model3DDef {
     fn encode<W: ccineud_util::io::Write + ?Sized>(
         &self,
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.name.encode(sink)?;
         self.geometry.encode(sink)?;
         self.port_defs.encode(sink)?;
         self.external_ports.encode(sink)?;
@@ -159,6 +186,7 @@ impl ccineud_util::io::Encode for Model3DDef {
             input.encode(sink)?;
             output.encode(sink)?;
         }
+        self.params.encode(sink)?;
         self.bounds.encode(sink)
     }
 }
@@ -167,7 +195,6 @@ impl ccineud_util::io::Decode for Model3DDef {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let name = RegistryId::<L10nKey>::decode(source)?;
         let geometry = RegistryId::<ModelGeometry>::decode(source)?;
         let port_defs = Vec::<ModelPort>::decode(source)?;
         let external_ports = Vec::<ModelPortId>::decode(source)?;
@@ -176,6 +203,7 @@ impl ccineud_util::io::Decode for Model3DDef {
         for _ in 0..waypoint_count {
             waypoint_ports.push((ModelPortId::decode(source)?, ModelPortId::decode(source)?));
         }
+        let params = Vec::<ModelParam>::decode(source)?;
         let bounds = BoundingBox::decode(source)?;
 
         let port_count = port_defs.len();
@@ -187,36 +215,23 @@ impl ccineud_util::io::Decode for Model3DDef {
         {
             return Err(CodecError::Malformed);
         }
+        let mut names: Vec<&str> = Vec::with_capacity(params.len());
+        for param in &params {
+            if param.name.as_str().is_empty()
+                || names.iter().any(|name| *name == param.name.as_str())
+            {
+                return Err(CodecError::Malformed);
+            }
+            names.push(param.name.as_str());
+        }
 
         Ok(Model3DDef {
-            name,
             geometry,
             port_defs,
             external_ports,
             waypoint_ports,
+            params,
             bounds,
-        })
-    }
-}
-
-/// Encoded in declaration order: `predicate`, `data`.
-impl<T: ccineud_util::io::Encode> ccineud_util::io::Encode for Selector<T> {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.predicate.encode(sink)?;
-        self.data.encode(sink)
-    }
-}
-
-impl<T: ccineud_util::io::Decode> ccineud_util::io::Decode for Selector<T> {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(Selector {
-            predicate: Function::decode(source)?,
-            data: T::decode(source)?,
         })
     }
 }

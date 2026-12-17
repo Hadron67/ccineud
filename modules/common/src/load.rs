@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use ccineud_resources::asset::load_directory_registry;
+use ccineud_resources::asset::load_directory_assets;
 use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
 use ccineud_resources::loader::{Load, Loader, NodeId};
@@ -21,12 +21,10 @@ use crate::registry::element::{
     ElementDef, ElementPrimitive, GeneratorArgs, LccArgs, PortDef, VscArgs,
 };
 use crate::registry::line::{Characteristics, LineDef};
-use crate::registry::model::{Model3DDef, ModelPort, ModelPortId};
+use crate::registry::model::{Model3DDef, ModelPort};
 use crate::registry::output::OutputDef;
 use crate::registry::param::ParamDef;
-use crate::registry::symbol::{
-    OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant, TextLabel, TextPart,
-};
+use crate::registry::symbol::{OneLineModelDef, SymbolPort};
 use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::tile::{MapPreset, TileDef, TileRegistry, TileRegistryBuilder, TileSource};
 use crate::registry::{element::ElementMeta, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION};
@@ -108,71 +106,33 @@ impl RegistryResolver for BehaviorContext {
     }
 }
 
-/// Loading context for resource packs.
-pub struct ResourceContext<'a> {
-    elements: Option<&'a Registry<ElementDef>>,
+/// Loading context for resource packs. Resource loading is independent of any
+/// behavior pack; the context carries only the resource pack's own cross-table
+/// handles and temporary symbol/mesh tables.
+#[derive(Default)]
+pub struct ResourceContext {
     ids: RegistryIdMap,
     symbol_shapes: Option<Registry<SymbolShape>>,
     model_geometry: Option<Registry<ModelGeometry>>,
     scope: ScopeState,
 }
 
-impl<'a> ResourceContext<'a> {
-    /// Builds a context with an optional behavior element interface.
-    pub fn new(elements: Option<&'a Registry<ElementDef>>) -> ResourceContext<'a> {
-        ResourceContext {
-            elements,
-            ids: RegistryIdMap::new(),
-            symbol_shapes: None,
-            model_geometry: None,
-            scope: ScopeState::default(),
-        }
-    }
-
-    /// Whether a behavior element interface is available.
-    pub fn has_interface(&self) -> bool {
-        self.elements.is_some()
+impl ResourceContext {
+    /// Builds an empty resource loading context.
+    pub fn new() -> ResourceContext {
+        ResourceContext::default()
     }
 
     fn set_ids(&mut self, ids: RegistryIdMap) {
         self.ids = ids;
     }
 
-    fn elements(&self) -> Option<&'a Registry<ElementDef>> {
-        self.elements
-    }
-
-    fn replace_scope(
-        &mut self,
-        variables: Vec<Variable>,
-        line_length: bool,
-        merged: bool,
-    ) -> ScopeState {
-        std::mem::replace(
-            &mut self.scope,
-            ScopeState {
-                variables,
-                line_length,
-                merged,
-                expected: None,
-            },
-        )
-    }
-
-    fn restore_scope(&mut self, previous: ScopeState) {
-        self.scope = previous;
-    }
-
     fn scope(&self) -> &ScopeState {
         &self.scope
     }
-
-    fn scope_mut(&mut self) -> &mut ScopeState {
-        &mut self.scope
-    }
 }
 
-impl RegistryResolver for ResourceContext<'_> {
+impl RegistryResolver for ResourceContext {
     fn resolve_registry<T: 'static>(
         &self,
         key: &str,
@@ -196,29 +156,6 @@ fn load_behavior_function(
         previous
     };
     let result = loader.load::<Function, BehaviorContext>(node, ctx);
-    {
-        let scope = ctx.scope_mut();
-        scope.expected = previous.0;
-        scope.merged = previous.1;
-    }
-    result
-}
-
-fn load_resource_function<'a>(
-    loader: &mut Loader,
-    ctx: &mut ResourceContext<'a>,
-    node: NodeId,
-    expected: Expected,
-    merged: bool,
-) -> Result<Function, PackError> {
-    let previous = {
-        let scope = ctx.scope_mut();
-        let previous = (scope.expected, scope.merged);
-        scope.expected = Some(expected);
-        scope.merged = merged;
-        previous
-    };
-    let result = loader.load::<Function, ResourceContext<'a>>(node, ctx);
     {
         let scope = ctx.scope_mut();
         scope.expected = previous.0;
@@ -257,11 +194,11 @@ impl Load<BehaviorContext> for Function {
     }
 }
 
-impl<'a> Load<ResourceContext<'a>> for Function {
+impl<'a> Load<ResourceContext> for Function {
     fn load(
         node: NodeId,
         loader: &mut Loader,
-        ctx: &mut ResourceContext<'a>,
+        ctx: &mut ResourceContext,
     ) -> Result<Self, PackError> {
         let scope = ctx.scope().clone();
         compile_function(node, loader, scope)
@@ -306,7 +243,7 @@ impl<C: ?Sized> Load<C> for Type {
     }
 }
 
-fn parse_type(text: &str) -> Result<Type, Box<str>> {
+pub(crate) fn parse_type(text: &str) -> Result<Type, Box<str>> {
     match text {
         "f64" => Ok(Type::F64),
         "i32" => Ok(Type::I32),
@@ -534,7 +471,7 @@ impl Load<BehaviorContext> for ParamDef {
     }
 }
 
-fn validate_identifier(name: &str, allow_length: bool) -> Result<(), Box<str>> {
+pub(crate) fn validate_identifier(name: &str, allow_length: bool) -> Result<(), Box<str>> {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return Err(Box::from("parameter name is empty"));
@@ -1227,7 +1164,7 @@ impl Load<BehaviorContext> for crate::registry::BehaviorPack {
     }
 }
 
-fn symbol_bounds(shape: &SymbolShape, ports: &[SymbolPort]) -> Result<Rect, Box<str>> {
+pub(crate) fn symbol_bounds(shape: &SymbolShape, ports: &[SymbolPort]) -> Result<Rect, Box<str>> {
     let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
     let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut any = false;
@@ -1273,7 +1210,10 @@ fn symbol_bounds(shape: &SymbolShape, ports: &[SymbolPort]) -> Result<Rect, Box<
     Ok(Rect { min, max })
 }
 
-fn model_bounds(geometry: &ModelGeometry, ports: &[ModelPort]) -> Result<BoundingBox, Box<str>> {
+pub(crate) fn model_bounds(
+    geometry: &ModelGeometry,
+    ports: &[ModelPort],
+) -> Result<BoundingBox, Box<str>> {
     if !geometry_is_finite(geometry) {
         return Err(Box::from("model geometry contains a non-finite coordinate"));
     }
@@ -1325,318 +1265,136 @@ fn model_bounds(geometry: &ModelGeometry, ports: &[ModelPort]) -> Result<Boundin
     Ok(BoundingBox { lower, upper })
 }
 
-impl<'a> Load<ResourceContext<'a>> for OneLineModelDef {
+impl<'a> Load<ResourceContext> for ElementMeta {
     fn load(
         node: NodeId,
         loader: &mut Loader,
-        ctx: &mut ResourceContext<'a>,
+        ctx: &mut ResourceContext,
     ) -> Result<Self, PackError> {
-        let key = loader
-            .key()
-            .ok_or_else(|| loader.error(node, "single-line model has no element key"))?
-            .to_owned();
-        let variables: Vec<Variable> = {
-            let elements = ctx
-                .elements()
-                .ok_or_else(|| loader.error(node, "resource pack requires an element interface"))?;
-            let element = elements
-                .find(&key)
-                .and_then(|id| elements.get(id))
-                .ok_or_else(|| {
-                    loader.error(
-                        node,
-                        format!("no behavior element definition named `{key}`"),
-                    )
-                })?;
-            element
-                .params
-                .iter()
-                .enumerate()
-                .map(|(index, param)| Variable {
-                    name: Box::from(param.name.as_str()),
-                    typ: param.typ,
-                    source: ParamSource::Param(index as u32),
-                })
-                .collect()
-        };
-        let previous = ctx.replace_scope(variables, false, false);
-        let result = (|| -> Result<OneLineModelDef, PackError> {
-            let fields = mapping_fields(
-                loader,
-                node,
-                &["name", "variants", "port_group", "port_group_def"],
-            )?;
-            let name = loader.load::<RegistryId<L10nKey>, ResourceContext<'a>>(
-                required_field(loader, node, &fields, "name")?,
-                ctx,
-            )?;
-            let variants = loader.load::<Vec<SymbolVariant>, ResourceContext<'a>>(
-                required_field(loader, node, &fields, "variants")?,
-                ctx,
-            )?;
-            let port_group = loader.load::<Vec<u16>, ResourceContext<'a>>(
-                required_field(loader, node, &fields, "port_group")?,
-                ctx,
-            )?;
-            let port_group_def = loader.load::<Vec<PortGroupDef>, ResourceContext<'a>>(
-                required_field(loader, node, &fields, "port_group_def")?,
-                ctx,
-            )?;
-            Ok(OneLineModelDef {
-                name,
-                variants,
-                port_group,
-                port_group_def,
-            })
-        })();
-        ctx.restore_scope(previous);
-        result.map_err(|mut error| {
-            error.message = format!("element `{key}`: {}", error.message).into_boxed_str();
-            error
-        })
-    }
-}
-
-impl<'a> Load<ResourceContext<'a>> for SymbolVariant {
-    fn load(
-        node: NodeId,
-        loader: &mut Loader,
-        ctx: &mut ResourceContext<'a>,
-    ) -> Result<Self, PackError> {
-        let fields = mapping_fields(loader, node, &["predicate", "drawing", "labels", "ports"])?;
-        let predicate = match find_field(&fields, "predicate") {
-            Some(value) if !loader.is_null(value)? => Some(load_resource_function(
-                loader,
-                ctx,
-                value,
-                Expected::Value(Type::Bool),
-                true,
-            )?),
-            _ => None,
-        };
-        let drawing = loader.load::<RegistryId<SymbolShape>, ResourceContext<'a>>(
-            required_field(loader, node, &fields, "drawing")?,
-            ctx,
-        )?;
-        let text_ids: Vec<Box<str>> = {
-            let shape = ctx
-                .symbol_shapes
-                .as_ref()
-                .and_then(|shapes| shapes.get(drawing))
-                .ok_or_else(|| loader.error(node, "referenced symbol drawing is not available"))?;
-            shape
-                .draw_insts
-                .iter()
-                .filter_map(|inst| match inst {
-                    DrawInst::Text { id: Some(id), .. } => Some(id.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
-        let mut labels: Vec<(Box<str>, TextLabel)> = Vec::new();
-        if let Some(value) = find_field(&fields, "labels") {
-            if !loader.is_null(value)? {
-                let mut seen: HashSet<Box<str>> = HashSet::new();
-                for (id, label_node) in loader.mapping(value)? {
-                    let text_exists = text_ids
-                        .iter()
-                        .any(|text_id| text_id.as_ref() == id.as_ref());
-                    if !text_exists {
-                        return Err(loader.error(
-                            label_node,
-                            format!("labels key `{id}` does not name a text element of the referenced drawing"),
-                        ));
-                    }
-                    if !seen.insert(id.clone()) {
-                        return Err(
-                            loader.error(label_node, format!("duplicate labels key `{id}`"))
-                        );
-                    }
-                    let label = loader.load::<TextLabel, ResourceContext<'a>>(label_node, ctx)?;
-                    labels.push((id, label));
-                }
-                labels.sort_by(|a, b| a.0.cmp(&b.0));
-            }
-        }
-        let ports = loader.load::<Vec<SymbolPort>, ResourceContext<'a>>(
-            required_field(loader, node, &fields, "ports")?,
-            ctx,
-        )?;
-        let bounds = {
-            let shape = ctx
-                .symbol_shapes
-                .as_ref()
-                .and_then(|shapes| shapes.get(drawing))
-                .ok_or_else(|| loader.error(node, "referenced symbol drawing is not available"))?;
-            symbol_bounds(shape, &ports)
-        }
-        .map_err(|message| loader.error(node, message))?;
-        Ok(SymbolVariant {
-            predicate,
-            drawing,
-            labels,
-            ports,
-            bounds,
-        })
-    }
-}
-
-impl<'a> Load<ResourceContext<'a>> for Model3DDef {
-    fn load(
-        node: NodeId,
-        loader: &mut Loader,
-        ctx: &mut ResourceContext<'a>,
-    ) -> Result<Self, PackError> {
-        let fields = mapping_fields(
-            loader,
-            node,
-            &[
-                "name",
-                "geometry",
-                "port_defs",
-                "external_ports",
-                "waypoint_ports",
-            ],
-        )?;
-        let name = loader.load::<RegistryId<L10nKey>, ResourceContext<'a>>(
+        let fields = mapping_fields(loader, node, &["name", "desc", "one_line_model", "model"])?;
+        let name = loader.load::<RegistryId<L10nKey>, ResourceContext>(
             required_field(loader, node, &fields, "name")?,
             ctx,
         )?;
-        let geometry = loader.load::<RegistryId<ModelGeometry>, ResourceContext<'a>>(
-            required_field(loader, node, &fields, "geometry")?,
+        let desc = loader.load::<RegistryId<L10nKey>, ResourceContext>(
+            required_field(loader, node, &fields, "desc")?,
             ctx,
         )?;
-        let port_defs = loader.load::<Vec<ModelPort>, ResourceContext<'a>>(
-            required_field(loader, node, &fields, "port_defs")?,
+        let one_line_model = load_optional_model_reference::<OneLineModelDef>(
+            loader,
             ctx,
+            find_field(&fields, "one_line_model"),
         )?;
-        let external_ports = loader.load::<Vec<ModelPortId>, ResourceContext<'a>>(
-            required_field(loader, node, &fields, "external_ports")?,
-            ctx,
-        )?;
-        let waypoint_ports = loader.load::<Vec<(ModelPortId, ModelPortId)>, ResourceContext<'a>>(
-            required_field(loader, node, &fields, "waypoint_ports")?,
-            ctx,
-        )?;
-        let port_count = port_defs.len();
-        for id in &external_ports {
-            if id.index() as usize >= port_count {
-                return Err(loader.error(
-                    node,
-                    format!("external port model port {} is out of range", id.index()),
-                ));
-            }
-        }
-        for (input, output) in &waypoint_ports {
-            if input.index() as usize >= port_count || output.index() as usize >= port_count {
-                return Err(loader.error(
-                    node,
-                    format!(
-                        "waypoint model ports ({}, {}) are out of range",
-                        input.index(),
-                        output.index()
-                    ),
-                ));
-            }
-        }
-        let geometry_def = ctx
-            .model_geometry
-            .as_ref()
-            .and_then(|geometries| geometries.get(geometry))
-            .ok_or_else(|| loader.error(node, "referenced model geometry is not available"))?;
-        let bounds = model_bounds(geometry_def, &port_defs)
-            .map_err(|message| loader.error(node, message))?;
-        Ok(Model3DDef {
+        let model =
+            load_optional_model_reference::<Model3DDef>(loader, ctx, find_field(&fields, "model"))?;
+        Ok(ElementMeta {
             name,
-            geometry,
-            port_defs,
-            external_ports,
-            waypoint_ports,
-            bounds,
+            desc,
+            one_line_model,
+            model,
         })
     }
 }
 
-impl<'a> Load<ResourceContext<'a>> for ResourcePack {
+fn load_optional_model_reference<T: 'static>(
+    loader: &mut Loader,
+    ctx: &mut ResourceContext,
+    node: Option<NodeId>,
+) -> Result<Option<RegistryKey<T>>, PackError> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    if loader.is_null(node)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        loader.load::<RegistryKey<T>, ResourceContext>(node, ctx)?,
+    ))
+}
+
+impl<'a> Load<ResourceContext> for ResourcePack {
     fn load(
         node: NodeId,
         loader: &mut Loader,
-        ctx: &mut ResourceContext<'a>,
+        ctx: &mut ResourceContext,
     ) -> Result<Self, PackError> {
         let fields = mapping_fields(
             loader,
             node,
-            &[
-                "l10n",
-                "element_meta",
-                "one_line_model",
-                "model",
-                "symbol_shape",
-                "model_geometry",
-            ],
+            &["l10n", "element_meta", "symbol_shape", "model_geometry"],
         )?;
         let l10n_node = required_field(loader, node, &fields, "l10n")?;
         let meta_node = required_field(loader, node, &fields, "element_meta")?;
-        let one_line_node = required_field(loader, node, &fields, "one_line_model")?;
-        let model_node = required_field(loader, node, &fields, "model")?;
         let shape_node = required_field(loader, node, &fields, "symbol_shape")?;
         let geometry_node = required_field(loader, node, &fields, "model_geometry")?;
 
         let l10n_entries = collect_registry_entries(loader, l10n_node)?;
         let meta_entries = collect_registry_entries(loader, meta_node)?;
-        let model_entries = collect_registry_entries(loader, model_node)?;
-        let load_models = ctx.has_interface();
-        let one_line_entries = if load_models {
-            Some(collect_registry_entries(loader, one_line_node)?)
-        } else {
-            None
-        };
         let l10n_keys = keys_from_entries(&l10n_entries);
         let meta_keys = keys_from_entries(&meta_entries);
-        let model_keys = keys_from_entries(&model_entries);
-        let one_line_keys = one_line_entries
-            .as_ref()
-            .map(|entries| keys_from_entries(entries));
 
-        let symbol_shape = load_directory_registry::<SymbolShape>(loader, shape_node)?;
-        let model_geometry = load_directory_registry::<ModelGeometry>(loader, geometry_node)?;
-        let shape_keys: Vec<Box<str>> = symbol_shape.keys().map(Box::from).collect();
-        let geometry_keys: Vec<Box<str>> = model_geometry.keys().map(Box::from).collect();
+        let shapes = load_directory_assets::<SymbolShape>(loader, shape_node)?;
+        let geometries = load_directory_assets::<ModelGeometry>(loader, geometry_node)?;
+        let shape_keys: Vec<Box<str>> = shapes.registry.keys().map(Box::from).collect();
+        let geometry_keys: Vec<Box<str>> = geometries.registry.keys().map(Box::from).collect();
 
         let mut ids = RegistryIdMap::new();
         ids.insert::<L10nKey>("l10n", &l10n_keys);
         ids.insert::<ElementMeta>("element_meta", &meta_keys);
         ids.insert::<SymbolShape>("symbol_shape", &shape_keys);
         ids.insert::<ModelGeometry>("model_geometry", &geometry_keys);
-        ids.insert::<Model3DDef>("model", &model_keys);
-        if let Some(keys) = &one_line_keys {
-            ids.insert::<OneLineModelDef>("one_line_model", keys);
-        }
+        ids.insert::<Model3DDef>("model", &geometry_keys);
+        ids.insert::<OneLineModelDef>("one_line_model", &shape_keys);
         ctx.set_ids(ids);
-        ctx.symbol_shapes = Some(symbol_shape);
-        ctx.model_geometry = Some(model_geometry);
+        ctx.symbol_shapes = Some(shapes.registry.clone());
+        ctx.model_geometry = Some(geometries.registry.clone());
 
-        let l10n = load_registry_checked::<ResourceContext<'a>, L10nKey>(
-            loader, l10n_node, ctx, &l10n_keys,
+        let l10n =
+            load_registry_checked::<ResourceContext, L10nKey>(loader, l10n_node, ctx, &l10n_keys)?;
+        let model =
+            crate::resource_models::build_models(&geometries.annotations, &geometries.registry)?;
+        let one_line_model = crate::resource_models::build_one_line_models(
+            &shapes.annotations,
+            &shapes.registry,
+            &l10n,
         )?;
-        let element_meta = load_registry_checked::<ResourceContext<'a>, ElementMeta>(
-            loader, meta_node, ctx, &meta_keys,
-        )?;
-        let model = load_registry_checked::<ResourceContext<'a>, Model3DDef>(
-            loader,
-            model_node,
-            ctx,
-            &model_keys,
-        )?;
-        let one_line_model = match &one_line_keys {
-            Some(keys) => load_registry_checked::<ResourceContext<'a>, OneLineModelDef>(
-                loader,
-                one_line_node,
-                ctx,
-                keys,
-            )?,
-            None => Registry::default(),
-        };
+
+        let mut metas: Vec<(Box<str>, ElementMeta)> = Vec::with_capacity(meta_entries.len());
+        for (key, value) in meta_entries {
+            let meta = loader.with_key(&key, |loader| {
+                loader.load::<ElementMeta, ResourceContext>(value, ctx)
+            })?;
+            if let Some(model_key) = &meta.one_line_model {
+                if one_line_model.find(model_key.as_str()).is_none() {
+                    return Err(loader.error(
+                        value,
+                        format!(
+                            "element `{key}` references missing single-line model `{}`",
+                            model_key.as_str()
+                        ),
+                    ));
+                }
+            }
+            if let Some(model_key) = &meta.model {
+                if model.find(model_key.as_str()).is_none() {
+                    return Err(loader.error(
+                        value,
+                        format!(
+                            "element `{key}` references missing 3D model `{}`",
+                            model_key.as_str()
+                        ),
+                    ));
+                }
+            }
+            metas.push((key, meta));
+        }
+        let mut builder = ccineud_resources::registry::RegistryBuilder::with_capacity(metas.len());
+        for (key, meta) in metas {
+            builder.add(&key, meta);
+        }
+        let element_meta = builder
+            .finish()
+            .map_err(|error| loader.error(meta_node, error.to_string()))?;
         let symbol_shape = ctx
             .symbol_shapes
             .take()
@@ -1653,58 +1411,6 @@ impl<'a> Load<ResourceContext<'a>> for ResourcePack {
             symbol_shape,
             model_geometry,
         })
-    }
-}
-
-impl<'a> Load<ResourceContext<'a>> for TextPart {
-    fn load(
-        node: NodeId,
-        loader: &mut Loader,
-        ctx: &mut ResourceContext<'a>,
-    ) -> Result<Self, PackError> {
-        let variants = loader.mapping(node)?;
-        if variants.len() != 1 {
-            return Err(loader.error(
-                node,
-                "a text part is a single-key mapping naming its variant",
-            ));
-        }
-        let (variant, payload) = &variants[0];
-        match variant.as_ref() {
-            "literal" => Ok(TextPart::Literal(Str::Dynamic(
-                loader.string(*payload)?.into_boxed_str(),
-            ))),
-            "l10n" => Ok(TextPart::L10n(
-                loader.load::<RegistryId<L10nKey>, ResourceContext<'a>>(*payload, ctx)?,
-            )),
-            "number" => {
-                let fields = mapping_fields(loader, *payload, &["expr", "decimals"])?;
-                let expr = load_resource_function(
-                    loader,
-                    ctx,
-                    required_field(loader, *payload, &fields, "expr")?,
-                    Expected::Value(Type::F64),
-                    false,
-                )?;
-                let decimals = loader.load::<u8, ResourceContext<'a>>(
-                    required_field(loader, *payload, &fields, "decimals")?,
-                    ctx,
-                )?;
-                Ok(TextPart::Number { expr, decimals })
-            }
-            "text" => {
-                let fields = mapping_fields(loader, *payload, &["expr"])?;
-                let expr = load_resource_function(
-                    loader,
-                    ctx,
-                    required_field(loader, *payload, &fields, "expr")?,
-                    Expected::Value(Type::Text),
-                    false,
-                )?;
-                Ok(TextPart::Text { expr })
-            }
-            other => Err(loader.error(*payload, format!("unknown text part `{other}`"))),
-        }
     }
 }
 

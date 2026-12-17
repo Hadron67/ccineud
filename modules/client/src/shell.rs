@@ -33,6 +33,7 @@ use ccineud_common::proto::s2c::{
     CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient,
 };
 use ccineud_common::proto::{ContentPackInfo, DocumentIds, ObjId, PresetInfo, RequestId};
+use ccineud_common::registry::bindings::ResourceBindings;
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
 use ccineud_common::registry::BehaviorPack;
@@ -527,6 +528,7 @@ impl Shell {
                 .commands
                 .push((PendingKind::Save(doc), Request::Save { doc, path: None }));
         }
+        self.ensure_bindings(resources);
         self.refresh_merge_views(resources);
         self.sync_pages(resources);
         self.sync_dialog(resources);
@@ -770,6 +772,24 @@ impl Shell {
         }
     }
 
+    /// Rebuilds the bindings of every open document.
+    pub(crate) fn rebuild_bindings(&mut self, resources: &Resources) {
+        for tab in self.app.tabs.tabs_mut() {
+            if let GamePage::Game(screen) = &mut tab.content {
+                screen.data.rebind(resources);
+            }
+        }
+    }
+
+    /// Ensures every open document has bindings for the current resource pack.
+    fn ensure_bindings(&mut self, resources: &Resources) {
+        for tab in self.app.tabs.tabs_mut() {
+            if let GamePage::Game(screen) = &mut tab.content {
+                screen.data.ensure_bindings(resources);
+            }
+        }
+    }
+
     /// Pushes the session state of the open dialog into its controls.
     ///
     /// Button captions, the selected marker and the enabled states are updated
@@ -843,6 +863,7 @@ impl Shell {
             diagnostics: &data.diagnostics,
             routes: &data.routes,
             merge: &data.merge,
+            bindings: &data.bindings,
         };
         data.view.fit_once(pane, document);
     }
@@ -867,8 +888,13 @@ impl Shell {
         };
         let data = &mut screen.data;
         data.refresh_merge(resources);
-        data.routes
-            .refresh(&data.world, resources, &data.merge, candidate);
+        data.routes.refresh(
+            &data.world,
+            resources,
+            &data.bindings,
+            &data.merge,
+            candidate,
+        );
     }
 
     /// Makes the active view's pointer-following preview agree with the
@@ -1236,6 +1262,7 @@ impl<'a, 'b> GameEventContext<'a, 'b> {
                 diagnostics: &data.diagnostics,
                 routes: &data.routes,
                 merge: &data.merge,
+                bindings: &data.bindings,
             };
             data.view.input(
                 viewport,
@@ -1324,6 +1351,8 @@ struct GameScreenData {
     doc: DocId,
     world: World,
     ids: DocumentIds,
+    bindings: ResourceBindings,
+    bindings_generation: u64,
     routes: SchematicRoutes,
     merge: MergeView,
     frame: Option<Frame>,
@@ -1347,6 +1376,8 @@ impl GameScreenData {
             doc,
             world,
             ids: DocumentIds::new(),
+            bindings: ResourceBindings::default(),
+            bindings_generation: u64::MAX,
             routes: SchematicRoutes::new(),
             merge: MergeView::new(),
             frame: None,
@@ -1357,6 +1388,19 @@ impl GameScreenData {
             view: ViewState::new(),
             palette,
             wires,
+        }
+    }
+
+    /// Rebuilds this document's bindings against the current resource pack.
+    fn rebind(&mut self, resources: &Resources) {
+        self.bindings = ResourceBindings::new(self.world.behavior_pack(), resources.pack());
+        self.bindings_generation = resources.generation();
+    }
+
+    /// Rebuilds the bindings when the resource pack generation changed.
+    fn ensure_bindings(&mut self, resources: &Resources) {
+        if self.bindings_generation != resources.generation() {
+            self.rebind(resources);
         }
     }
 
@@ -1379,7 +1423,7 @@ impl GameScreenData {
 
     /// Refreshes the merge view and hands its invalidations to the route cache.
     fn refresh_merge(&mut self, resources: &Resources) {
-        let changes = self.merge.refresh(&self.world, resources);
+        let changes = self.merge.refresh(&self.world, resources, &self.bindings);
         if !changes.is_empty() {
             self.routes.apply_merge_changes(&changes, &self.merge);
         }
@@ -1759,6 +1803,7 @@ impl<R: ViewRenderer> Render<R, GameScreenData> for ViewPane {
                 diagnostics: &ctx.diagnostics,
                 routes: &ctx.routes,
                 merge: &ctx.merge,
+                bindings: &ctx.bindings,
             },
         );
     }
@@ -2498,11 +2543,9 @@ mod tests {
         CommandResult, DiagnosticWire, DocumentDelta, Frame, SaveOutcome, ServerToClient, Severity,
     };
     use ccineud_common::proto::{ContentPackInfo, ObjId, PresetInfo, RequestId};
-    use ccineud_common::registry::element::{ElementDef, ElementPort, PortDef};
+    use ccineud_common::registry::element::{ElementDef, ElementMeta, ElementPort, PortDef};
     use ccineud_common::registry::line::{Characteristics, LineDef};
-    use ccineud_common::registry::symbol::{
-        OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant,
-    };
+    use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
     use ccineud_common::registry::{
@@ -2557,38 +2600,51 @@ mod tests {
 
     fn merge_resources() -> Resources {
         let mut models = RegistryBuilder::new();
+        let mut metas = RegistryBuilder::new();
         for key in ["element.bus", "element.load"] {
             models.add(
                 key,
                 OneLineModelDef {
-                    name: RegistryId::new(0),
-                    variants: vec![SymbolVariant {
-                        predicate: None,
-                        drawing: RegistryId::new(0),
-                        labels: Vec::new(),
-                        ports: vec![
-                            SymbolPort {
-                                pos: Vec2::new(-1.0, 0.0),
-                                direction: Vec2::new(-1.0, 0.0),
-                            },
-                            SymbolPort {
-                                pos: Vec2::new(1.0, 0.0),
-                                direction: Vec2::new(1.0, 0.0),
-                            },
-                        ],
-                        bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
-                    }],
+                    drawing: RegistryId::new(0),
+                    labels: Vec::new(),
+                    ports: vec![
+                        SymbolPort {
+                            pos: Vec2::new(-1.0, 0.0),
+                            direction: Vec2::new(-1.0, 0.0),
+                        },
+                        SymbolPort {
+                            pos: Vec2::new(1.0, 0.0),
+                            direction: Vec2::new(1.0, 0.0),
+                        },
+                    ],
+                    bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
+                    params: Vec::new(),
                     port_group: vec![0, 1],
                     port_group_def: vec![
-                        PortGroupDef { merge_group: 0 },
-                        PortGroupDef { merge_group: 1 },
+                        PortGroupDef {
+                            merge_group: 0,
+                            main_port: 0,
+                        },
+                        PortGroupDef {
+                            merge_group: 1,
+                            main_port: 1,
+                        },
                     ],
+                },
+            );
+            metas.add(
+                key,
+                ElementMeta {
+                    name: RegistryId::new(0),
+                    desc: RegistryId::new(0),
+                    one_line_model: Some(RegistryKey::from_str(key)),
+                    model: None,
                 },
             );
         }
         Resources::new(ResourcePack {
             l10n: Registry::default(),
-            element_meta: Registry::default(),
+            element_meta: metas.finish().expect("unique test keys"),
             one_line_model: models.finish().expect("unique test keys"),
             model: Registry::default(),
             symbol_shape: Registry::default(),

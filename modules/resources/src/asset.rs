@@ -1,4 +1,12 @@
 //! Directory-backed resource asset registries.
+//!
+//! A manifest `@dir:<path>` field names an archive directory of model files.
+//! Only direct files carrying the asset's accepted extension are accepted:
+//! subdirectories, other extensions, empty file stems and duplicate stems are
+//! load errors. File stems (the file name without the extension) are the stable
+//! keys of the resulting registry, sorted ascending. The same load also returns
+//! the raw annotation of every file under the same key; annotations are used by
+//! the caller for semantic checks and are then discarded.
 
 use crate::error::PackError;
 use crate::loader::{Loader, NodeId};
@@ -9,17 +17,34 @@ pub trait ResourceAsset: Sized {
     /// File extension accepted for this asset, including the leading dot.
     const EXTENSION: &'static str;
 
-    /// Parses one model file whose archive path is `path`.
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<Self, PackError>;
+    /// Raw annotation retained for semantic validation by the content layer.
+    type Annotation;
+
+    /// Parses one model file whose archive path is `path`, returning its
+    /// runtime value together with its raw annotation.
+    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, Self::Annotation), PackError>;
+}
+
+/// One loaded directory field: the runtime registry and the raw annotations of
+/// the same files in the same key order.
+pub struct DirectoryAssets<T: ResourceAsset> {
+    /// Runtime table keyed by file stem.
+    pub registry: Registry<T>,
+    /// Raw annotation of each file, keyed by the same file stem.
+    pub annotations: Vec<(Box<str>, T::Annotation)>,
 }
 
 /// Loads one `@dir:` manifest field into a registry keyed by the file names
-/// with their last extension removed. Only direct files with the asset's
-/// accepted extension are allowed.
-pub fn load_directory_registry<T: ResourceAsset>(
+/// with their last extension removed, preserving each file's raw annotation.
+///
+/// The manifest field itself must hold a directory path (the `@dir:` form);
+/// `@file:` references are not accepted for directory fields. Only direct
+/// files with `T::EXTENSION` are read; anything else in the directory is an
+/// error. Missing directories are errors.
+pub fn load_directory_assets<T: ResourceAsset>(
     loader: &mut Loader,
     node: NodeId,
-) -> Result<Registry<T>, PackError> {
+) -> Result<DirectoryAssets<T>, PackError> {
     let dir = loader.directory_path(node)?;
     let files = loader
         .directory_files(&dir)
@@ -51,11 +76,25 @@ pub fn load_directory_registry<T: ResourceAsset>(
         }
     }
     let mut builder = RegistryBuilder::with_capacity(entries.len());
+    let mut annotations = Vec::with_capacity(entries.len());
     for (key, bytes, path) in entries {
-        let value = T::parse_asset(&bytes, &path)?;
+        let (value, annotation) = T::parse_asset(&bytes, &path)?;
         builder.add(&key, value);
+        annotations.push((key, annotation));
     }
-    builder
+    let registry = builder
         .finish()
-        .map_err(|error| loader.error(node, error.to_string()))
+        .map_err(|error| loader.error(node, error.to_string()))?;
+    Ok(DirectoryAssets {
+        registry,
+        annotations,
+    })
+}
+
+/// Loads one `@dir:` manifest field into a registry, discarding annotations.
+pub fn load_directory_registry<T: ResourceAsset>(
+    loader: &mut Loader,
+    node: NodeId,
+) -> Result<Registry<T>, PackError> {
+    Ok(load_directory_assets::<T>(loader, node)?.registry)
 }

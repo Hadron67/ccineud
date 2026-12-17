@@ -2240,7 +2240,7 @@ mod tests {
         use crate::math::SchematicPlacement;
         use crate::registry::element::ElementPort;
 
-        let pack = crate::test_support::builtin_behavior_pack();
+        let pack = crate::testing::builtin_behavior_pack();
         let bus = pack.element_def.find("element.bus").unwrap();
         let load = pack.element_def.find("element.load").unwrap();
         let overhead = pack.line_def.find("line.overhead").unwrap();
@@ -2509,7 +2509,7 @@ mod edit_tests {
     use ccineud_resources::registry::{Registry, RegistryBuilder};
 
     fn builtin_world() -> (World, RegistryKeyProxies) {
-        let pack = crate::test_support::builtin_behavior_pack();
+        let pack = crate::testing::builtin_behavior_pack();
         let proxies = RegistryKeyProxies {
             bus: pack.element_def.find("element.bus").unwrap(),
             load: pack.element_def.find("element.load").unwrap(),
@@ -2613,7 +2613,7 @@ mod edit_tests {
 
     #[test]
     fn terrain_preset_edits_and_regions_round_trip() {
-        let pack = crate::test_support::builtin_behavior_pack();
+        let pack = crate::testing::builtin_behavior_pack();
         let preset = pack
             .map_preset
             .get(pack.map_preset.find("preset.flat").unwrap())

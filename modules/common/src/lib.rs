@@ -44,7 +44,8 @@ pub mod load;
 pub mod math;
 pub mod proto;
 pub mod registry;
+mod resource_models;
 pub mod world;
 
 #[cfg(test)]
-pub(crate) mod test_support;
+pub(crate) mod testing;

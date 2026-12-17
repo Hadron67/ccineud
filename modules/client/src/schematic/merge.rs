@@ -9,9 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
+use ccineud_common::registry::bindings::ResourceBindings;
 use ccineud_common::registry::element::ElementPort;
-use ccineud_common::registry::symbol::{OneLineModelDef, SymbolVariant};
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_util::id::Id;
 
@@ -112,6 +111,8 @@ struct ElementBinding {
     valid: bool,
     /// Port group of each external port, when valid.
     port_group: Vec<u16>,
+    /// Merge group of each port group, when valid.
+    merge_groups: Vec<u16>,
 }
 
 impl ElementBinding {
@@ -164,7 +165,12 @@ impl MergeView {
     }
 
     /// Rebuilds the derived state when needed and returns what changed.
-    pub(crate) fn refresh(&mut self, world: &World, resources: &Resources) -> MergeChanges {
+    pub(crate) fn refresh(
+        &mut self,
+        world: &World,
+        resources: &Resources,
+        bindings: &ResourceBindings,
+    ) -> MergeChanges {
         let generation = resources.generation();
         let resource_changed = generation != self.resources_generation;
         if self.initialized && !self.dirty && !resource_changed {
@@ -174,7 +180,7 @@ impl MergeView {
         let old_group_merged = std::mem::take(&mut self.group_merged);
         let old_segments = std::mem::take(&mut self.segments);
         let old_line_segments = std::mem::take(&mut self.line_segments);
-        self.rebuild(world, resources, resource_changed);
+        self.rebuild(world, resources, bindings, resource_changed);
         let mut changes = MergeChanges::default();
         for (line, new_closure) in &self.closures {
             let old = old_closures.get(line);
@@ -246,7 +252,13 @@ impl MergeView {
         changes
     }
 
-    fn rebuild(&mut self, world: &World, resources: &Resources, _resource_changed: bool) {
+    fn rebuild(
+        &mut self,
+        world: &World,
+        resources: &Resources,
+        resource_bindings: &ResourceBindings,
+        _resource_changed: bool,
+    ) {
         self.bindings.clear();
         self.group_merged.clear();
         self.closures.clear();
@@ -260,14 +272,42 @@ impl MergeView {
             let element = Id::new(index);
             let key = world.behavior_pack().element_def.key_of(instance.proto);
             let definition = world.behavior_pack().element_def.get(instance.proto);
-            let model = key.and_then(|key| resources.one_line_model(key));
-            let error = match (key, definition) {
-                (Some(_), Some(definition)) => model_binding_error(definition.ports.len(), model),
-                _ => Some("element definition is not in the behavior pack".to_owned()),
+            let binding = resource_bindings.element(instance.proto);
+            let (model, error) = match (key, definition, binding) {
+                (Some(_), Some(_), Some(binding)) if binding.one_line_error.is_none() => {
+                    let model = binding
+                        .one_line_model
+                        .and_then(|id| resources.one_line_model_at(id));
+                    match model {
+                        Some(model) => (Some(model), None),
+                        None => (None, Some("single-line model is invalid".to_owned())),
+                    }
+                }
+                (Some(_), Some(_), Some(binding)) => (
+                    None,
+                    binding
+                        .one_line_error
+                        .as_ref()
+                        .map(|message| message.to_string())
+                        .or_else(|| Some("single-line model is invalid".to_owned())),
+                ),
+                (Some(_), Some(_), None) => (
+                    None,
+                    Some("element definition is not bound to a resource model".to_owned()),
+                ),
+                _ => (
+                    None,
+                    Some("element definition is not in the behavior pack".to_owned()),
+                ),
             };
             match (model, error) {
                 (Some(model), None) => {
                     let port_group = model.port_group.clone();
+                    let merge_groups = model
+                        .port_group_def
+                        .iter()
+                        .map(|definition| definition.merge_group)
+                        .collect();
                     for group in 0..model.port_group_def.len() {
                         vertices.push(PortGroupRef {
                             element,
@@ -279,6 +319,7 @@ impl MergeView {
                         ElementBinding {
                             valid: true,
                             port_group,
+                            merge_groups,
                         },
                     );
                 }
@@ -297,6 +338,7 @@ impl MergeView {
                         ElementBinding {
                             valid: false,
                             port_group: Vec::new(),
+                            merge_groups: Vec::new(),
                         },
                     );
                 }
@@ -310,25 +352,17 @@ impl MergeView {
         }
         let mut union = UnionFind::new(vertices.len());
 
-        for (index, instance) in world.data.elements.iter() {
+        for (index, _) in world.data.elements.iter() {
             let element = Id::new(index);
-            let Some(model) = world
-                .behavior_pack()
-                .element_def
-                .key_of(instance.proto)
-                .and_then(|key| resources.one_line_model(key))
-            else {
+            let Some(binding) = self.bindings.get(&element) else {
                 continue;
             };
-            if !self
-                .bindings
-                .get(&element)
-                .is_some_and(|binding| binding.valid)
-            {
+            if !binding.valid {
                 continue;
             }
+            let merge_groups = binding.merge_groups.clone();
             let mut first_of_group: BTreeMap<u16, usize> = BTreeMap::new();
-            for group in 0..model.port_group_def.len() {
+            for (group, merge_group) in merge_groups.iter().enumerate() {
                 let vertex = PortGroupRef {
                     element,
                     group: group as u16,
@@ -336,11 +370,10 @@ impl MergeView {
                 let Some(&index) = vertex_index.get(&vertex) else {
                     continue;
                 };
-                let merge_group = model.port_group_def[group].merge_group;
-                if let Some(previous) = first_of_group.get(&merge_group).copied() {
+                if let Some(previous) = first_of_group.get(merge_group).copied() {
                     union.union(previous, index);
                 } else {
-                    first_of_group.insert(merge_group, index);
+                    first_of_group.insert(*merge_group, index);
                 }
             }
         }
@@ -509,48 +542,6 @@ impl MergeView {
         }
         self.closures = closures;
 
-        let mut symbol_errors = Vec::new();
-        for (element, binding) in &self.bindings {
-            if !binding.valid {
-                continue;
-            }
-            let Some(instance) = world.data.elements.get(element.index()) else {
-                continue;
-            };
-            let Some(key) = world.behavior_pack().element_def.key_of(instance.proto) else {
-                continue;
-            };
-            let Some(model) = resources.one_line_model(key) else {
-                continue;
-            };
-            let merged = |group: u16| {
-                self.group_merged
-                    .get(&PortGroupRef {
-                        element: *element,
-                        group,
-                    })
-                    .copied()
-                    .unwrap_or(false)
-            };
-            let Some(variant) = select_variant(resources, key, &instance.params, merged) else {
-                symbol_errors.push(MergeError {
-                    element: *element,
-                    message: format!("element `{key}`: no single-line symbol variant matches")
-                        .into_boxed_str(),
-                });
-                continue;
-            };
-            if !variant_matches_merge(model, variant, merged) {
-                symbol_errors.push(MergeError {
-                    element: *element,
-                    message: format!(
-                        "element `{key}`: selected symbol variant does not align every merged port group"
-                    )
-                    .into_boxed_str(),
-                });
-            }
-        }
-        errors.extend(symbol_errors);
         self.errors = errors;
     }
 
@@ -628,152 +619,6 @@ fn line_endpoint_port(world: &World, line: Id<Line>, from: bool) -> ElementPortR
     } else {
         instance.to_port
     }
-}
-
-/// Validates one single-line model against the owning definition's port count.
-///
-/// Returns `None` when the binding is complete and structurally valid.
-pub(crate) fn model_binding_error(
-    port_count: usize,
-    model: Option<&OneLineModelDef>,
-) -> Option<String> {
-    let Some(model) = model else {
-        return Some("no single-line model".to_owned());
-    };
-    if model.port_group.len() != port_count {
-        return Some(format!(
-            "single-line model maps {} port groups for {port_count} external ports",
-            model.port_group.len()
-        ));
-    }
-    if port_count == 0 {
-        if !model.port_group_def.is_empty() {
-            return Some("port-less single-line model defines port groups".to_owned());
-        }
-        if model
-            .variants
-            .iter()
-            .any(|variant| !variant.ports.is_empty())
-        {
-            return Some("port-less single-line variant carries port anchors".to_owned());
-        }
-        return None;
-    }
-    if model.port_group_def.is_empty() {
-        return Some("single-line model defines no port groups".to_owned());
-    }
-    let mut used = vec![false; model.port_group_def.len()];
-    for group in &model.port_group {
-        let index = usize::from(*group);
-        if index >= model.port_group_def.len() {
-            return Some(format!(
-                "single-line port group index {index} is outside the {} declared groups",
-                model.port_group_def.len()
-            ));
-        }
-        used[index] = true;
-    }
-    if used.iter().any(|used| !used) {
-        return Some("single-line model declares an unused port group".to_owned());
-    }
-    if model
-        .variants
-        .iter()
-        .any(|variant| variant.ports.len() != port_count)
-    {
-        return Some("a single-line variant has a mismatched port anchor count".to_owned());
-    }
-    None
-}
-
-/// Predicate scope for one element instance plus the port-group merge query.
-struct PredicateScope<'a> {
-    params: &'a [Value],
-    formals: &'a [FormalArg],
-    merged: &'a [bool],
-}
-
-impl EvalScope for PredicateScope<'_> {
-    fn param(&self, index: u32) -> Option<Value> {
-        let formal = self.formals.get(index as usize)?;
-        match formal.source {
-            ParamSource::Param(slot) => self.params.get(slot as usize).cloned(),
-            ParamSource::PortGroupMerged(group) => {
-                let group = u16::try_from(group).ok()?;
-                self.merged
-                    .get(usize::from(group))
-                    .copied()
-                    .map(Value::Bool)
-            }
-            ParamSource::LineLength | ParamSource::Output(_) => None,
-        }
-    }
-}
-
-/// Selects the first symbol variant whose predicate holds for `params`.
-///
-/// The port-group query is available only to single-line symbol predicates and
-/// is passed as `merged`; a preview passes a query that is always false.
-pub(crate) fn select_variant<'a>(
-    resources: &'a Resources,
-    key: &str,
-    params: &[Value],
-    merged: impl Fn(u16) -> bool,
-) -> Option<&'a SymbolVariant> {
-    let model = resources.one_line_model(key)?;
-    let merged: Vec<bool> = (0..model.port_group_def.len())
-        .map(|group| merged(group as u16))
-        .collect();
-    model.select_variant(|predicate| {
-        let scope = PredicateScope {
-            params,
-            formals: &predicate.typ().formal_args,
-            merged: &merged,
-        };
-        predicate.eval_bool(&scope).unwrap_or(false)
-    })
-}
-
-/// Whether the selected variant aligns every currently merged port group.
-///
-/// A merged group must put all its ports at the same position and direction.
-pub(crate) fn variant_matches_merge(
-    model: &OneLineModelDef,
-    variant: &SymbolVariant,
-    mut merged: impl FnMut(u16) -> bool,
-) -> bool {
-    let mut checked = vec![false; model.port_group_def.len()];
-    for port in 0..model.port_group.len() {
-        let Some(&group) = model.port_group.get(port) else {
-            return false;
-        };
-        let group_index = usize::from(group);
-        if group_index >= checked.len() || checked[group_index] {
-            continue;
-        }
-        checked[group_index] = true;
-        if !merged(group) {
-            continue;
-        }
-        let mut reference = None;
-        for (other_port, other_group) in model.port_group.iter().enumerate() {
-            if *other_group != group {
-                continue;
-            }
-            let Some(anchor) = variant.ports.get(other_port) else {
-                return false;
-            };
-            match reference {
-                Some((pos, direction)) => {
-                    if anchor.pos != pos || anchor.direction != direction {
-                        return false;
-                    }
-                }
-                None => reference = Some((anchor.pos, anchor.direction)),
-            }
-        }
-    }
-    true
 }
 
 /// Disjoint-set forest over port-group vertices.

@@ -12,15 +12,16 @@
 //! them.
 //!
 //! A [`ResourcePack`] holds the rendering resources: localization entries,
-//! element metadata, single-line model metadata, 3D model metadata, SVG symbol
-//! shapes and expanded model geometry. It is owned globally by the client, may
-//! be rebuilt or reloaded at any time, and is never part of a world, a save or
-//! the server protocol. Definitions address resources through [`RegistryKey`]
-//! stable keys across containers, or through [`RegistryId`] slots inside one
-//! loaded resource pack; model metadata references its drawing and geometry by
-//! slot. Element resources use the same stable key as the element definition:
-//! the client binds `element_meta`, `one_line_model` and `model` automatically,
-//! so [`ElementDef`] itself stores none of them.
+//! element metadata, single-line models, 3D models, SVG symbol shapes and
+//! expanded model geometry. It is owned globally by the client, may be rebuilt
+//! or reloaded at any time, and is never part of a world, a save or the server
+//! protocol. Definitions address resources through [`RegistryKey`] stable keys
+//! across containers, or through [`RegistryId`] slots inside one loaded
+//! resource pack. Model tables are keyed by the stems of their SVG/GLB files
+//! and codec slots point at the corresponding drawing/geometry tables. Element
+//! definitions reference models only through their `element_meta` entry; a
+//! document's [`bindings::ResourceBindings`] resolves those references and
+//! checks compatibility.
 //!
 //! Determinism contract: every table is keyed by a stable ASCII key and stored
 //! in ascending key order, so the same content source always produces the same
@@ -34,6 +35,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+pub mod bindings;
 pub mod element;
 pub mod line;
 pub mod model;
@@ -1145,10 +1147,15 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// so a reload invalidates no reference even though the local [`RegistryId`]
 /// indices change.
 ///
-/// Element resources use the stable key of the element definition: entry
-/// `element.bus` of `element_meta`, `one_line_model` and `model` belongs to
-/// `BehaviorPack::element_def["element.bus"]`. The client resolves all three
-/// automatically.
+/// The resource pack is loaded from a format-3 `pack.yml` with `l10n` and
+/// `element_meta` YAML tables plus the `symbol_shape` and `model_geometry`
+/// asset directories. Both model tables are assembled unconditionally from
+/// each SVG/GLB file's own annotations: the model key is the file stem, the
+/// file declares its parameters and (for SVG) labels, ports and port groups or
+/// (for GLB) port marker nodes. `element_meta` entries carry optional
+/// `one_line_model`/`model` references, which must exist in those tables.
+/// Resource loading never reads a behavior pack or constructs
+/// [`bindings::ResourceBindings`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResourcePack {
     /// Localization entries referenced by behavior definitions and element
@@ -1257,30 +1264,33 @@ impl Decode for ResourcePack {
         let mut valid = true;
         for (_, meta) in pack.element_meta.iter() {
             valid &= l10n_ok(meta.name) && l10n_ok(meta.desc);
+            if let Some(key) = &meta.one_line_model {
+                valid &= pack.one_line_model.find(key.as_str()).is_some();
+            }
+            if let Some(key) = &meta.model {
+                valid &= pack.model.find(key.as_str()).is_some();
+            }
         }
         for (_, model) in pack.one_line_model.iter() {
-            valid &= l10n_ok(model.name);
-            for variant in &model.variants {
-                valid &= variant.drawing.index() < shape_len;
-                let Some(shape) = pack.symbol_shape.get(variant.drawing) else {
-                    valid = false;
-                    continue;
-                };
-                for (label_id, label) in &variant.labels {
-                    let text_exists = shape.draw_insts.iter().any(|inst| {
-                        matches!(inst, ccineud_resources::shape::DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
-                    });
-                    valid &= text_exists;
-                    for part in &label.parts {
-                        if let crate::registry::symbol::TextPart::L10n(id) = part {
-                            valid &= l10n_ok(*id);
-                        }
+            valid &= model.drawing.index() < shape_len;
+            let Some(shape) = pack.symbol_shape.get(model.drawing) else {
+                valid = false;
+                continue;
+            };
+            for (label_id, label) in &model.labels {
+                let text_exists = shape.draw_insts.iter().any(|inst| {
+                    matches!(inst, ccineud_resources::shape::DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
+                });
+                valid &= text_exists;
+                for part in &label.parts {
+                    if let crate::registry::symbol::TextPart::L10n(id) = part {
+                        valid &= l10n_ok(*id);
                     }
                 }
             }
         }
         for (_, model) in pack.model.iter() {
-            valid &= l10n_ok(model.name) && model.geometry.index() < geometry_len;
+            valid &= model.geometry.index() < geometry_len;
         }
         if !valid {
             return Err(CodecError::Malformed);
@@ -1502,7 +1512,7 @@ mod tests {
 
     #[test]
     fn builtin_pack_builds_validates_and_round_trips() {
-        let pack = crate::test_support::builtin_behavior_pack();
+        let pack = crate::testing::builtin_behavior_pack();
         assert_eq!(pack.content_hash, pack.recompute_hash());
         assert_eq!(pack.validate(), Ok(()));
 
@@ -1517,15 +1527,15 @@ mod tests {
 
     #[test]
     fn builtin_pack_hash_is_deterministic() {
-        let first = crate::test_support::builtin_behavior_pack();
-        let second = crate::test_support::builtin_behavior_pack();
+        let first = crate::testing::builtin_behavior_pack();
+        let second = crate::testing::builtin_behavior_pack();
         assert_eq!(first.content_hash, second.content_hash);
         assert_ne!(first.content_hash, ContentHash::ZERO);
     }
 
     #[test]
     fn behavior_pack_decode_rejects_another_schema() {
-        let pack = crate::test_support::builtin_behavior_pack();
+        let pack = crate::testing::builtin_behavior_pack();
         let mut bytes = pack.to_bytes().expect("behavior pack encodes");
         bytes[..2].copy_from_slice(&(super::SCHEMA_VERSION + 1).to_le_bytes());
         assert!(matches!(
@@ -1540,7 +1550,7 @@ mod tests {
         use crate::expression::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
         use crate::registry::element::{ElementPrimitive, SourceForm};
 
-        let mut pack = crate::test_support::builtin_behavior_pack();
+        let mut pack = crate::testing::builtin_behavior_pack();
 
         pack.map_preset = rebuild_registry(&pack.map_preset, |key, preset| {
             if key == "preset.flat" {
@@ -1596,7 +1606,7 @@ mod tests {
     fn validate_accepts_a_phase_terminal_on_an_internal_only_net() {
         use super::element::ElementPrimitive;
 
-        let mut pack = crate::test_support::builtin_behavior_pack();
+        let mut pack = crate::testing::builtin_behavior_pack();
         // Removing the ground primitive leaves the star point referenced only
         // by the generator windings: neither a port nor a ground primitive uses it.
         pack.element_def = rebuild_registry(&pack.element_def, |key, def| {
@@ -1614,7 +1624,7 @@ mod tests {
     fn workshop_generator_grounds_an_internal_star_point() {
         use super::element::ElementPrimitive;
 
-        let pack = crate::test_support::builtin_behavior_pack();
+        let pack = crate::testing::builtin_behavior_pack();
         pack.validate().expect("built-in behavior pack is valid");
         assert!(pack.element_def.resolve("element.generator.star").is_none());
         let def = pack

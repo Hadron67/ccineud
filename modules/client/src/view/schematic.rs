@@ -11,8 +11,9 @@
 
 use ccineud_common::expression::{EvalScope, FormalArg, ParamSource, Value};
 use ccineud_common::math::{SchematicPlacement, Vec3};
+use ccineud_common::registry::bindings::ResourceBindings;
 use ccineud_common::registry::element::{ElementDef, ElementPort};
-use ccineud_common::registry::symbol::{SymbolVariant, TextLabel, TextPart};
+use ccineud_common::registry::symbol::{OneLineModelDef, TextLabel, TextPart};
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_resources::registry::RegistryId;
 use ccineud_resources::shape::{DrawInst, StrokeStyle, TextAlign as SymbolTextAlign};
@@ -23,7 +24,7 @@ use crate::gfx::{screen_transform, Mat4, RenderApi, TextAlign, TextRun, Vec4, Ve
 use crate::resources::Resources;
 use crate::schematic::geometry::{
     element_placement, element_symbol, placeholder_rect, preview_symbol, schematic_port_anchor,
-    schematic_port_anchor_at, transform_schematic,
+    schematic_port_anchor_at, transform_schematic, visible_port_index,
 };
 use crate::schematic::merge::MergeView;
 use crate::view::{
@@ -98,28 +99,34 @@ pub(crate) fn basis() -> Mat4 {
     )
 }
 
-/// Formal arguments of one expression with instance parameters as their
-/// source.
+/// Evaluation scope of one model expression: formal arguments are resolved
+/// through the model-parameter-to-element-parameter map of the document's
+/// bindings and the current port-group merge query.
 ///
-/// This is the renderer's copy of the private parameter scope of the view
-/// module; it only reads instance parameters, because line length and output
-/// columns are not part of the first version of the frame.
-struct InstanceScope<'a> {
-    /// Parameter values of the instance, in definition order.
+struct ModelScope<'a> {
+    /// Parameter values of the instance, in element definition order.
     params: &'a [Value],
+    /// Model parameter index to element parameter index mapping.
+    param_map: &'a [u32],
+    /// Current port-group merge query of the owning instance.
+    merged: &'a dyn Fn(u16) -> bool,
     /// Declared arguments of the expression being evaluated.
     formals: &'a [FormalArg],
 }
 
-impl EvalScope for InstanceScope<'_> {
-    /// Reads one instance parameter; line length and outputs yield no value.
+impl EvalScope for ModelScope<'_> {
     fn param(&self, index: u32) -> Option<Value> {
         let formal = self.formals.get(index as usize)?;
         match formal.source {
-            ParamSource::Param(slot) => self.params.get(slot as usize).cloned(),
-            ParamSource::LineLength | ParamSource::Output(_) | ParamSource::PortGroupMerged(_) => {
-                None
+            ParamSource::Param(model_index) => {
+                let element_index = *self.param_map.get(model_index as usize)?;
+                self.params.get(element_index as usize).cloned()
             }
+            ParamSource::PortGroupMerged(group) => {
+                let group = u16::try_from(group).ok()?;
+                Some(Value::Bool((self.merged)(group)))
+            }
+            ParamSource::LineLength | ParamSource::Output(_) => None,
         }
     }
 }
@@ -147,12 +154,13 @@ fn placement_of(
 fn port_anchor(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     port: ElementPortRef,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) -> Option<Vec2<f32>> {
     let placement = placement_of(world, port.element, candidate)?;
-    schematic_port_anchor_at(world, resources, merge_view, port, placement)
+    schematic_port_anchor_at(world, resources, bindings, merge_view, port, placement)
 }
 
 /// Draws the whole single-line view in `viewport`.
@@ -182,11 +190,27 @@ pub(crate) fn render(
         &projection,
         world,
         resources,
+        document.bindings,
         document.merge,
         candidate,
     );
-    draw_placement_preview(host, viewport, view, world, &projection, resources);
-    draw_draft(host, view, world, resources, document.merge);
+    draw_placement_preview(
+        host,
+        viewport,
+        view,
+        world,
+        &projection,
+        resources,
+        document.bindings,
+    );
+    draw_draft(
+        host,
+        view,
+        world,
+        resources,
+        document.bindings,
+        document.merge,
+    );
     draw_overlay(host, view, document, resources, candidate);
     draw_labels(host, &projection, view, document, resources, candidate);
 }
@@ -224,6 +248,7 @@ fn draw_elements(
     projection: &Mat4,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) {
@@ -233,18 +258,23 @@ fn draw_elements(
         let Some(placement) = placement_of(world, id, candidate) else {
             continue;
         };
-        match element_symbol(world, resources, merge_view, id) {
-            Some(variant) => {
+        match element_symbol(world, resources, bindings, id) {
+            Some(model) => {
+                let Some(binding) = bindings.element(element.proto) else {
+                    continue;
+                };
+                let merged = |group: u16| merge_view.port_group_merged(id, group);
                 draw_symbol(
                     host,
                     projection,
                     placement,
-                    variant,
+                    model,
                     &element.params,
+                    &binding.one_line_params,
+                    &merged,
                     resources,
                 );
-                let mut seen_groups: Vec<Option<u16>> = Vec::new();
-                for (slot, port) in variant.ports.iter().enumerate() {
+                for (slot, _) in model.ports.iter().enumerate() {
                     let Ok(port_index) = u16::try_from(slot) else {
                         continue;
                     };
@@ -252,19 +282,20 @@ fn draw_elements(
                         element: id,
                         port: ElementPort::new(port_index),
                     };
+                    let Some(resolved) = visible_port_index(model, merge_view, id, port_index)
+                    else {
+                        continue;
+                    };
                     let group = merge_view.port_group_of(reference);
-                    let merged = group.is_some_and(|group| {
+                    let is_merged = group.is_some_and(|group| {
                         merge_view.port_group_merged(reference.element, group)
                     });
-                    if merged {
-                        if seen_groups.contains(&group) {
-                            continue;
-                        }
-                        seen_groups.push(group);
-                    }
-                    let anchor = transform_schematic(placement, port.pos);
+                    let Some(symbol_port) = model.ports.get(usize::from(resolved)) else {
+                        continue;
+                    };
+                    let anchor = transform_schematic(placement, symbol_port.pos);
                     let rect = square(anchor, PORT_HALF_SIZE);
-                    let connected = if merged {
+                    let connected = if is_merged {
                         let group = group.expect("a merged port has a group");
                         let ports = world
                             .behavior_pack()
@@ -317,11 +348,13 @@ fn draw_symbol(
     host: &mut dyn RenderApi,
     projection: &Mat4,
     placement: SchematicPlacement,
-    variant: &SymbolVariant,
+    model: &OneLineModelDef,
     params: &[Value],
+    param_map: &[u32],
+    merged: &dyn Fn(u16) -> bool,
     resources: &Resources,
 ) {
-    let Some(shape) = resources.symbol_shape(variant.drawing) else {
+    let Some(shape) = resources.symbol_shape(model.drawing) else {
         return;
     };
     replay_shape(
@@ -329,8 +362,10 @@ fn draw_symbol(
         projection,
         placement,
         &shape.draw_insts,
-        variant,
+        model,
         params,
+        param_map,
+        merged,
         resources,
     );
 }
@@ -354,6 +389,7 @@ fn draw_placement_preview(
     world: &World,
     projection: &Mat4,
     resources: &Resources,
+    bindings: &ResourceBindings,
 ) {
     let Some((proto, _transform, schematic)) = view.placement_preview(viewport, projection, world)
     else {
@@ -361,9 +397,6 @@ fn draw_placement_preview(
     };
     let pack = world.behavior_pack();
     let Some(definition) = pack.element_def.get(proto) else {
-        return;
-    };
-    let Some(key) = pack.element_def.key_of(proto) else {
         return;
     };
     let params: Vec<Value> = definition
@@ -375,16 +408,22 @@ fn draw_placement_preview(
 
     host.set_transform(projection);
     let mut target = Translucent::new(host, PLACEMENT_PREVIEW_OPACITY);
-    match preview_symbol(resources, key, definition.ports.len(), &params) {
-        Some(variant) => draw_symbol(
+    let merged = |_group: u16| false;
+    match (
+        preview_symbol(resources, bindings, proto),
+        bindings.element(proto),
+    ) {
+        (Some(model), Some(binding)) => draw_symbol(
             &mut target,
             projection,
             placement,
-            variant,
+            model,
             &params,
+            &binding.one_line_params,
+            &merged,
             resources,
         ),
-        None => {
+        _ => {
             let mut vertices = Vec::new();
             push_placeholder_symbol(&mut vertices, placement);
             draw_triangles(&mut target, &vertices);
@@ -403,8 +442,10 @@ fn replay_shape(
     projection: &Mat4,
     placement: SchematicPlacement,
     draw_insts: &[DrawInst],
-    variant: &SymbolVariant,
+    model: &OneLineModelDef,
     params: &[Value],
+    param_map: &[u32],
+    merged: &dyn Fn(u16) -> bool,
     resources: &Resources,
 ) {
     let mut vertices = Vec::new();
@@ -493,12 +534,12 @@ fn replay_shape(
                 let resolved = id
                     .as_ref()
                     .and_then(|id| {
-                        variant
+                        model
                             .labels
                             .iter()
                             .find(|(label_id, _)| label_id.as_ref() == id.as_ref())
                     })
-                    .map(|(_, label)| build_label(label, params, resources))
+                    .map(|(_, label)| build_label(label, params, param_map, merged, resources))
                     .unwrap_or_else(|| text.to_string());
                 draw_label(
                     host,
@@ -573,7 +614,13 @@ fn push_circle(
 /// A missing localization entry falls back to its key and a failing or
 /// mistyped expression contributes nothing; the renderer never fails on
 /// content.
-fn build_label(label: &TextLabel, params: &[Value], resources: &Resources) -> String {
+fn build_label(
+    label: &TextLabel,
+    params: &[Value],
+    param_map: &[u32],
+    merged: &dyn Fn(u16) -> bool,
+    resources: &Resources,
+) -> String {
     let mut text = String::new();
     for part in &label.parts {
         match part {
@@ -584,8 +631,10 @@ fn build_label(label: &TextLabel, params: &[Value], resources: &Resources) -> St
                 }
             }
             TextPart::Number { expr, decimals } => {
-                let scope = InstanceScope {
+                let scope = ModelScope {
                     params,
+                    param_map,
+                    merged,
                     formals: &expr.typ().formal_args,
                 };
                 if let Ok(value) = expr.eval_f64(&scope) {
@@ -594,8 +643,10 @@ fn build_label(label: &TextLabel, params: &[Value], resources: &Resources) -> St
                 }
             }
             TextPart::Text { expr } => {
-                let scope = InstanceScope {
+                let scope = ModelScope {
                     params,
+                    param_map,
+                    merged,
                     formals: &expr.typ().formal_args,
                 };
                 if let Ok(Value::Text(value)) = expr.eval(&scope) {
@@ -703,12 +754,13 @@ fn draw_draft(
     view: &ViewState,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
 ) {
     let Some(Draft::Wire { from }) = &view.draft else {
         return;
     };
-    let Some(anchor) = schematic_port_anchor(world, resources, merge_view, *from) else {
+    let Some(anchor) = schematic_port_anchor(world, resources, bindings, merge_view, *from) else {
         return;
     };
     let mut vertices = Vec::new();
@@ -719,7 +771,7 @@ fn draw_draft(
         SELECTION_INK,
     );
     if let Some(Hit::ElementPort(port)) = view.hover {
-        if let Some(target) = schematic_port_anchor(world, resources, merge_view, port) {
+        if let Some(target) = schematic_port_anchor(world, resources, bindings, merge_view, port) {
             push_segment(&mut vertices, anchor, target, OVERLAY_WIDTH, PREVIEW_INK);
         }
     }
@@ -743,7 +795,7 @@ fn draw_overlay(
                 &mut vertices,
                 world,
                 resources,
-                document.merge,
+                document.bindings,
                 *id,
                 candidate,
             ),
@@ -762,7 +814,14 @@ fn draw_overlay(
         }
     }
     if let Some(Hit::ElementPort(port)) = view.hover {
-        if let Some(anchor) = port_anchor(world, resources, document.merge, port, candidate) {
+        if let Some(anchor) = port_anchor(
+            world,
+            resources,
+            document.bindings,
+            document.merge,
+            port,
+            candidate,
+        ) {
             push_rect(
                 &mut vertices,
                 square(anchor, PORT_HALF_SIZE * 1.5),
@@ -780,7 +839,7 @@ fn elements_overlay(
     vertices: &mut Vec<Vertex>,
     world: &World,
     resources: &Resources,
-    merge_view: &MergeView,
+    bindings: &ResourceBindings,
     id: Id<Element>,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
 ) {
@@ -791,11 +850,11 @@ fn elements_overlay(
         let padding = Vec2::new(SELECTION_PADDING, SELECTION_PADDING);
         Rect::from_corners(rect.min - padding, rect.max + padding)
     };
-    match element_symbol(world, resources, merge_view, id) {
-        Some(variant) => push_placement_rect(
+    match element_symbol(world, resources, bindings, id) {
+        Some(model) => push_placement_rect(
             vertices,
             placement,
-            pad(variant.bounds),
+            pad(model.bounds),
             OVERLAY_WIDTH,
             SELECTION_INK,
         ),
@@ -828,15 +887,15 @@ fn draw_labels(
         if !show_all && !element_focused(view, id) {
             continue;
         }
-        let Some(variant) = element_symbol(world, resources, document.merge, id) else {
+        let Some(model) = element_symbol(world, resources, document.bindings, id) else {
             continue;
         };
         let Some(placement) = placement_of(world, id, candidate) else {
             continue;
         };
         let local = Vec2::new(
-            variant.bounds.center().x,
-            variant.bounds.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE,
+            model.bounds.center().x,
+            model.bounds.min.y - LABEL_GAP - ELEMENT_LABEL_SIZE,
         );
         let anchor = transform_schematic(placement, local);
         draw_label(
@@ -974,7 +1033,6 @@ mod tests {
     use super::render;
     use crate::gfx::{Mat4, Primitive, RenderApi, TextRun, Vertex};
     use crate::resources::Resources;
-    use crate::schematic::geometry::element_symbol;
     use crate::schematic::merge::MergeView;
     use crate::schematic::SchematicRoutes;
     use crate::view::{Draft, Tool, ViewDocument, ViewKind, ViewState};
@@ -983,11 +1041,15 @@ mod tests {
     };
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
-    use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+    use ccineud_common::registry::bindings::ResourceBindings;
+    use ccineud_common::registry::element::{
+        ElementDef, ElementMeta, ElementPort, InternalNet, PortDef,
+    };
     use ccineud_common::registry::line::{Characteristics, LineDef};
+    use ccineud_common::registry::model::ModelParam;
     use ccineud_common::registry::param::ParamDef;
     use ccineud_common::registry::symbol::{
-        OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant,
+        OneLineModelDef, PortGroupDef, SymbolPort, TextLabel, TextPart,
     };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
@@ -1052,16 +1114,33 @@ mod tests {
         Rect::from_corners(Vec2::ZERO, Vec2::new(400.0, 300.0))
     }
 
-    fn test_merge(world: &World, resources: &Resources) -> MergeView {
+    struct TestMerge {
+        view: MergeView,
+        bindings: ResourceBindings,
+    }
+
+    impl std::ops::Deref for TestMerge {
+        type Target = MergeView;
+
+        fn deref(&self) -> &MergeView {
+            &self.view
+        }
+    }
+
+    fn test_merge(world: &World, resources: &Resources) -> TestMerge {
+        let bindings = ResourceBindings::new(world.behavior_pack(), resources.pack());
         let mut merge = MergeView::new();
-        merge.refresh(world, resources);
-        merge
+        merge.refresh(world, resources, &bindings);
+        TestMerge {
+            view: merge,
+            bindings,
+        }
     }
 
     fn document<'a>(
         world: &'a World,
         ids: &'a DocumentIds,
-        merge: &'a MergeView,
+        merge: &'a TestMerge,
     ) -> ViewDocument<'a> {
         ViewDocument {
             world,
@@ -1069,7 +1148,8 @@ mod tests {
             frame: None,
             diagnostics: &[],
             routes: crate::schematic::empty_test_routes(),
-            merge,
+            merge: &merge.view,
+            bindings: &merge.bindings,
         }
     }
 
@@ -1101,13 +1181,23 @@ mod tests {
     ) -> Resources {
         let mut symbols = RegistryBuilder::new();
         symbols.add(key, symbol);
+        let mut metas = RegistryBuilder::new();
+        metas.add(
+            key,
+            ElementMeta {
+                name: RegistryId::new(0),
+                desc: RegistryId::new(0),
+                one_line_model: Some(RegistryKey::from_str(key)),
+                model: None,
+            },
+        );
         let mut shape_table = RegistryBuilder::new();
         for (index, shape) in shapes.into_iter().enumerate() {
             shape_table.add(&index.to_string(), shape);
         }
         Resources::new(ResourcePack {
             l10n: Registry::default(),
-            element_meta: Registry::default(),
+            element_meta: metas.finish().expect("the test key is unique"),
             one_line_model: symbols.finish().expect("the test key is unique"),
             model: Registry::default(),
             symbol_shape: shape_table
@@ -1188,30 +1278,26 @@ mod tests {
         }
     }
 
-    fn variant(_shapes: Vec<SymbolShape>, ports: Vec<SymbolPort>) -> SymbolVariant {
-        SymbolVariant {
-            predicate: None,
-            drawing: RegistryId::new(0),
-            labels: Vec::new(),
-            ports,
-            bounds: Rect::from_corners(Vec2::new(-2.0, -2.0), Vec2::new(2.0, 2.0)),
-        }
-    }
-
     fn simple_symbol() -> OneLineModelDef {
         OneLineModelDef {
-            name: RegistryId::new(0),
-            variants: vec![variant(
-                Vec::new(),
-                vec![
-                    symbol_port(-1.0, Vec2::new(-1.0, 0.0)),
-                    symbol_port(1.0, Vec2::new(1.0, 0.0)),
-                ],
-            )],
+            drawing: RegistryId::new(0),
+            labels: Vec::new(),
+            ports: vec![
+                symbol_port(-1.0, Vec2::new(-1.0, 0.0)),
+                symbol_port(1.0, Vec2::new(1.0, 0.0)),
+            ],
+            bounds: Rect::from_corners(Vec2::new(-2.0, -2.0), Vec2::new(2.0, 2.0)),
+            params: Vec::new(),
             port_group: vec![0, 1],
             port_group_def: vec![
-                PortGroupDef { merge_group: 0 },
-                PortGroupDef { merge_group: 1 },
+                PortGroupDef {
+                    merge_group: 0,
+                    main_port: 0,
+                },
+                PortGroupDef {
+                    merge_group: 1,
+                    main_port: 1,
+                },
             ],
         }
     }
@@ -1311,22 +1397,8 @@ mod tests {
                 },
             ],
         };
-        let symbol = OneLineModelDef {
-            name: RegistryId::new(0),
-            variants: vec![variant(
-                Vec::new(),
-                vec![
-                    symbol_port(-1.0, Vec2::new(-1.0, 0.0)),
-                    symbol_port(1.0, Vec2::new(1.0, 0.0)),
-                ],
-            )],
-            port_group: vec![0, 1],
-            port_group_def: vec![
-                PortGroupDef { merge_group: 0 },
-                PortGroupDef { merge_group: 1 },
-            ],
-        };
-        let resources = resources_with_symbol_and_shapes("element.test", symbol, vec![shape]);
+        let resources =
+            resources_with_symbol_and_shapes("element.test", simple_symbol(), vec![shape]);
         let ids = DocumentIds::new();
         let mut api = RecordingApi::default();
         render(
@@ -1394,72 +1466,6 @@ mod tests {
     }
 
     #[test]
-    fn a_symbol_predicate_selects_the_first_true_variant_then_the_fallback() {
-        let mut world = World::new(power_pack(element_def(0), None));
-        let element = world
-            .add_element(
-                RegistryId::new(0),
-                Transform::at(Vec3::ZERO),
-                SchematicPlacement {
-                    pos: Vec2::ZERO,
-                    yaw: 0.0,
-                },
-            )
-            .expect("the element definition exists");
-
-        let mut selected = variant(Vec::new(), Vec::new());
-        selected.predicate = Some(Function::new(
-            FunctionType {
-                formal_args: Vec::new(),
-                outputs: vec![Type::Bool],
-            },
-            vec![Inst::PushBool(true)],
-        ));
-        let symbol = OneLineModelDef {
-            name: RegistryId::new(0),
-            variants: vec![selected, variant(Vec::new(), Vec::new())],
-            port_group: Vec::new(),
-            port_group_def: Vec::new(),
-        };
-        let resources = resources_with_symbol("element.test", symbol);
-        let merge = test_merge(&world, &resources);
-        let chosen = element_symbol(&world, &resources, &merge, element)
-            .expect("the fallback variant exists");
-        let first = &resources
-            .one_line_model("element.test")
-            .expect("the symbol exists")
-            .variants[0];
-        assert!(std::ptr::eq(chosen, first));
-
-        let mut failing = variant(Vec::new(), Vec::new());
-        failing.predicate = Some(Function::new(
-            FunctionType {
-                formal_args: vec![FormalArg {
-                    typ: Type::F64,
-                    source: ParamSource::Param(0),
-                }],
-                outputs: vec![Type::Bool],
-            },
-            vec![Inst::Param(0)],
-        ));
-        let symbol = OneLineModelDef {
-            name: RegistryId::new(0),
-            variants: vec![failing, variant(Vec::new(), Vec::new())],
-            port_group: Vec::new(),
-            port_group_def: Vec::new(),
-        };
-        let resources = resources_with_symbol("element.test", symbol);
-        let merge = test_merge(&world, &resources);
-        let chosen = element_symbol(&world, &resources, &merge, element)
-            .expect("the fallback variant exists");
-        let last = &resources
-            .one_line_model("element.test")
-            .expect("the symbol exists")
-            .variants[1];
-        assert!(std::ptr::eq(chosen, last));
-    }
-
-    #[test]
     fn a_line_draws_its_derived_route_from_port_anchor_to_port_anchor() {
         let mut world = World::new(power_pack(element_def(2), Some(line_def())));
         let left = world
@@ -1502,7 +1508,7 @@ mod tests {
         let ids = DocumentIds::new();
         let mut routes = SchematicRoutes::new();
         let merge = test_merge(&world, &resources);
-        routes.refresh(&world, &resources, &merge, None);
+        routes.refresh(&world, &resources, &merge.bindings, &merge.view, None);
         let line = Id::new(0);
         let route = routes
             .line_route(line, &merge)
@@ -1524,7 +1530,8 @@ mod tests {
             frame: None,
             diagnostics: &[],
             routes: &routes,
-            merge: &merge,
+            merge: &merge.view,
+            bindings: &merge.bindings,
         };
         let mut api = RecordingApi::default();
         render(&mut api, pane(), &view(), document, &resources);
@@ -1544,60 +1551,66 @@ mod tests {
     fn a_placement_preview_uses_default_parameters_and_stays_translucent() {
         let mut definition = element_def(1);
         definition.params.push(ParamDef {
-            name: Str::Static("enabled"),
-            display_name: RegistryKey::<L10nKey>::from_lit("test.enabled"),
-            typ: Type::Bool,
-            default: Value::Bool(true),
+            name: Str::Static("value"),
+            display_name: RegistryKey::<L10nKey>::from_lit("test.value"),
+            typ: Type::F64,
+            default: Value::F64(7.0),
             min: None,
             max: None,
             unit: None,
         });
         let world = World::new(power_pack(definition, None));
-        let shape = |offset: f32| SymbolShape {
+        let shape = SymbolShape {
             draw_insts: vec![
                 DrawInst::BeginPath {
                     stroke: None,
                     fill: Some(Rgba::rgb(40, 50, 60)),
                 },
-                DrawInst::MoveTo(Vec2::new(offset, 0.0)),
-                DrawInst::LineTo(Vec2::new(offset + 0.8, 0.0)),
-                DrawInst::LineTo(Vec2::new(offset, 0.8)),
+                DrawInst::MoveTo(Vec2::new(3.0, 0.0)),
+                DrawInst::LineTo(Vec2::new(3.8, 0.0)),
+                DrawInst::LineTo(Vec2::new(3.0, 0.8)),
                 DrawInst::EndPath,
+                DrawInst::Text {
+                    pos: Vec2::ZERO,
+                    size: 0.2,
+                    align: SymbolTextAlign::Center,
+                    id: Some(Box::from("text0")),
+                    text: Box::from("T"),
+                    color: Rgba::rgb(1, 2, 3),
+                },
             ],
         };
-        let mut chosen_shape = shape(3.0);
-        chosen_shape.draw_insts.push(DrawInst::Text {
-            pos: Vec2::ZERO,
-            size: 0.2,
-            align: SymbolTextAlign::Center,
-            id: None,
-            text: Box::from("T"),
-            color: Rgba::rgb(1, 2, 3),
-        });
-        let mut chosen = variant(Vec::new(), vec![symbol_port(5.0, Vec2::new(1.0, 0.0))]);
-        chosen.predicate = Some(Function::new(
-            FunctionType {
-                formal_args: vec![FormalArg {
-                    typ: Type::Bool,
-                    source: ParamSource::Param(0),
-                }],
-                outputs: vec![Type::Bool],
-            },
-            vec![Inst::Param(0)],
-        ));
-        let fallback_shape = shape(-3.0);
-        let fallback = variant(Vec::new(), vec![symbol_port(-1.0, Vec2::new(-1.0, 0.0))]);
-        let symbol = OneLineModelDef {
-            name: RegistryId::new(0),
-            variants: vec![chosen, fallback],
-            port_group: vec![0],
-            port_group_def: vec![PortGroupDef { merge_group: 0 }],
+        let label = TextLabel {
+            parts: vec![TextPart::Number {
+                expr: Function::new(
+                    FunctionType {
+                        formal_args: vec![FormalArg {
+                            typ: Type::F64,
+                            source: ParamSource::Param(0),
+                        }],
+                        outputs: vec![Type::F64],
+                    },
+                    vec![Inst::Param(0)],
+                ),
+                decimals: 0,
+            }],
         };
-        let resources = resources_with_symbol_and_shapes(
-            "element.test",
-            symbol,
-            vec![chosen_shape, fallback_shape],
-        );
+        let symbol = OneLineModelDef {
+            drawing: RegistryId::new(0),
+            labels: vec![(Box::from("text0"), label)],
+            ports: vec![symbol_port(5.0, Vec2::new(1.0, 0.0))],
+            bounds: Rect::from_corners(Vec2::new(-2.0, -2.0), Vec2::new(2.0, 2.0)),
+            params: vec![ModelParam {
+                name: Str::Static("value"),
+                typ: Type::F64,
+            }],
+            port_group: vec![0],
+            port_group_def: vec![PortGroupDef {
+                merge_group: 0,
+                main_port: 0,
+            }],
+        };
+        let resources = resources_with_symbol_and_shapes("element.test", symbol, vec![shape]);
 
         let mut view = view();
         view.tool = Tool::PlaceElement(RegistryId::new(0));
@@ -1613,11 +1626,7 @@ mod tests {
 
         assert!(
             covered(&api, Vec2::new(3.1, 0.1)),
-            "the variant selected by the default parameter is drawn"
-        );
-        assert!(
-            !covered(&api, Vec2::new(-2.9, 0.1)),
-            "the fallback variant is not also drawn"
+            "the symbol selected by the default parameter is drawn"
         );
         assert!(
             api.triangles
@@ -1627,7 +1636,7 @@ mod tests {
                 .all(|vertex| { vertex.color.a == 102 }),
             "every symbol vertex is faded"
         );
-        assert_eq!(api.texts, vec![String::from("T")]);
+        assert_eq!(api.texts, vec![String::from("7")]);
         assert_eq!(
             api.text_colors.first().map(|color| color.a),
             Some(102),

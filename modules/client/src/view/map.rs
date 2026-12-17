@@ -15,6 +15,7 @@
 //! malformed resource.
 
 use ccineud_common::math::{BoundingBox, Transform, Vec3};
+use ccineud_common::registry::bindings::ResourceBindings;
 use ccineud_common::registry::element::ElementPort;
 use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::tile::{TileRegistry, TileStateId};
@@ -165,12 +166,26 @@ pub(crate) fn render(
 
     draw_terrain(host, world);
     let endpoints = connected_ports(world);
-    draw_lines(host, world, resources, view.camera(ViewKind::Map).zoom);
-    draw_elements(host, world, resources);
-    draw_element_frames(host, view, world, resources);
-    draw_element_box_faces(host, &projection, view, world, resources);
-    draw_draft(host, view, world, resources);
-    draw_placement_preview(host, view, viewport, world, &projection, resources);
+    draw_lines(
+        host,
+        world,
+        resources,
+        document.bindings,
+        view.camera(ViewKind::Map).zoom,
+    );
+    draw_elements(host, world, resources, document.bindings);
+    draw_element_frames(host, view, world, resources, document.bindings);
+    draw_element_box_faces(host, &projection, view, world, resources, document.bindings);
+    draw_draft(host, view, world, resources, document.bindings);
+    draw_placement_preview(
+        host,
+        view,
+        viewport,
+        world,
+        &projection,
+        resources,
+        document.bindings,
+    );
     draw_overlay(
         host,
         viewport,
@@ -327,11 +342,17 @@ fn connected_ports(world: &World) -> Vec<ElementPortRef> {
 /// terminal anchors themselves, so no extra endpoint marker is drawn. When a
 /// resource-pack anchor is missing, the route degrades to the ground positions
 /// of the endpoint and waypoint elements instead of dropping the whole line.
-fn draw_lines(host: &mut dyn RenderApi, world: &World, resources: &Resources, zoom: f32) {
+fn draw_lines(
+    host: &mut dyn RenderApi,
+    world: &World,
+    resources: &Resources,
+    bindings: &ResourceBindings,
+    zoom: f32,
+) {
     for (index, _) in world.data.lines.iter() {
         let line = Id::new(index);
-        let Some(route) =
-            line_route(world, resources.pack(), line).or_else(|| fallback_route(world, line))
+        let Some(route) = line_route(world, bindings, resources.pack(), line)
+            .or_else(|| fallback_route(world, line))
         else {
             continue;
         };
@@ -451,13 +472,18 @@ fn element_ground(world: &World, element: Id<Element>) -> Option<Vec3<f32>> {
 }
 
 /// Draws every element model, or its placeholder box when the model is missing.
-fn draw_elements(host: &mut dyn RenderApi, world: &World, resources: &Resources) {
+fn draw_elements(
+    host: &mut dyn RenderApi,
+    world: &World,
+    resources: &Resources,
+    bindings: &ResourceBindings,
+) {
     for (_, element) in world.data.elements.iter() {
-        let model = world
-            .behavior_pack()
-            .element_def
-            .key_of(element.proto)
-            .and_then(|key| resources.model(key));
+        let model = bindings
+            .element(element.proto)
+            .filter(|binding| binding.model_error.is_none())
+            .and_then(|binding| binding.model)
+            .and_then(|id| resources.model_at(id));
         let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
         draw_element_model(host, element.transform, model, geometry);
     }
@@ -490,15 +516,17 @@ fn draw_placement_preview(
     world: &World,
     projection: &Mat4,
     resources: &Resources,
+    bindings: &ResourceBindings,
 ) {
     let Some((proto, transform, _schematic)) = view.placement_preview(viewport, projection, world)
     else {
         return;
     };
-    let Some(key) = world.behavior_pack().element_def.key_of(proto) else {
-        return;
-    };
-    let model = resources.model(key);
+    let model = bindings
+        .element(proto)
+        .filter(|binding| binding.model_error.is_none())
+        .and_then(|binding| binding.model)
+        .and_then(|id| resources.model_at(id));
     let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
 
     host.set_transform(projection);
@@ -598,10 +626,15 @@ fn push_placeholder(vertices: &mut Vec<Vertex>, transform: Transform) {
 /// anchor is missing, the position falls back to the element origin plus a
 /// small offset so the port still has a visible marker. `None` only means the
 /// element handle itself does not resolve.
-fn port_position(world: &World, resources: &Resources, port: ElementPortRef) -> Option<Vec3<f32>> {
+fn port_position(
+    world: &World,
+    resources: &Resources,
+    bindings: &ResourceBindings,
+    port: ElementPortRef,
+) -> Option<Vec3<f32>> {
     let element = world.data.elements.get(port.element.index())?;
     Some(
-        element_port_anchor(world, resources.pack(), port)
+        element_port_anchor(world, bindings, resources.pack(), port)
             .map(|anchor| anchor.pos)
             .unwrap_or_else(|| port_fallback(element.transform)),
     )
@@ -628,6 +661,7 @@ fn draw_port_markers(
     projection: &Mat4,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     endpoints: &[ElementPortRef],
 ) {
     let mut markers = Vec::new();
@@ -644,7 +678,7 @@ fn draw_port_markers(
                 element: element_id,
                 port: ElementPort::new(port_index),
             };
-            let Some(anchor) = port_position(world, resources, port) else {
+            let Some(anchor) = port_position(world, resources, bindings, port) else {
                 continue;
             };
             let Some(screen) = project(projection, viewport, anchor) else {
@@ -666,17 +700,23 @@ fn draw_port_markers(
 ///
 /// The wire stores only its first port; while the pointer hovers another port,
 /// the preview ends at that port anchor. A pan draft draws nothing.
-fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resources: &Resources) {
+fn draw_draft(
+    host: &mut dyn RenderApi,
+    view: &ViewState,
+    world: &World,
+    resources: &Resources,
+    bindings: &ResourceBindings,
+) {
     let Some(Draft::Wire { from }) = &view.draft else {
         return;
     };
-    let Some(start) = port_position(world, resources, *from) else {
+    let Some(start) = port_position(world, resources, bindings, *from) else {
         return;
     };
     let mut route = Vec::with_capacity(2);
     route.push(start);
     if let Some(Hit::ElementPort(port)) = view.hover {
-        if let Some(anchor) = port_position(world, resources, port) {
+        if let Some(anchor) = port_position(world, resources, bindings, port) {
             route.push(anchor);
         }
     }
@@ -690,12 +730,18 @@ fn draw_draft(host: &mut dyn RenderApi, view: &ViewState, world: &World, resourc
 }
 
 /// Model bounds of one element, or the bounds of its placeholder box.
-fn element_bounds(world: &World, resources: &Resources, element: &Element) -> BoundingBox {
-    if let Some(model) = world
-        .behavior_pack()
-        .element_def
-        .key_of(element.proto)
-        .and_then(|key| resources.model(key))
+fn element_bounds(
+    world: &World,
+    resources: &Resources,
+    bindings: &ResourceBindings,
+    element: &Element,
+) -> BoundingBox {
+    let _ = world;
+    if let Some(model) = bindings
+        .element(element.proto)
+        .filter(|binding| binding.model_error.is_none())
+        .and_then(|binding| binding.model)
+        .and_then(|id| resources.model_at(id))
     {
         return model.bounds;
     }
@@ -736,16 +782,33 @@ fn draw_element_frames(
     view: &ViewState,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
 ) {
     let thickness = BOX_BAR_THICKNESS;
     for entry in &view.selection {
         if let Selection::Element(element) = *entry {
-            draw_element_box_bars(host, world, resources, element, thickness, SELECTION_COLOR);
+            draw_element_box_bars(
+                host,
+                world,
+                resources,
+                bindings,
+                element,
+                thickness,
+                SELECTION_COLOR,
+            );
         }
     }
     if let Some(Hit::Element(element)) = view.hover {
         if !view.selection.contains(&Selection::Element(element)) {
-            draw_element_box_bars(host, world, resources, element, thickness, HOVER_COLOR);
+            draw_element_box_bars(
+                host,
+                world,
+                resources,
+                bindings,
+                element,
+                thickness,
+                HOVER_COLOR,
+            );
         }
     }
 }
@@ -755,6 +818,7 @@ fn draw_element_box_bars(
     host: &mut dyn RenderApi,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     element: Id<Element>,
     thickness: f32,
     color: Rgba,
@@ -762,7 +826,9 @@ fn draw_element_box_bars(
     let Some(instance) = world.data.elements.get(element.index()) else {
         return;
     };
-    let corners = bounds_corners(element_box_bounds(world, resources, instance, thickness));
+    let corners = bounds_corners(element_box_bounds(
+        world, resources, bindings, instance, thickness,
+    ));
     let mut vertices = Vec::new();
     for [from, to] in BOX_EDGES {
         let a = corners[from];
@@ -790,6 +856,7 @@ fn draw_element_box_faces(
     view: &ViewState,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
 ) {
     let thickness = BOX_BAR_THICKNESS;
     let mut faces: Vec<(f32, [Vertex; 6])> = Vec::new();
@@ -800,6 +867,7 @@ fn draw_element_box_faces(
                 projection,
                 world,
                 resources,
+                bindings,
                 element,
                 thickness,
                 SELECTION_COLOR,
@@ -813,6 +881,7 @@ fn draw_element_box_faces(
                 projection,
                 world,
                 resources,
+                bindings,
                 element,
                 thickness,
                 HOVER_COLOR,
@@ -835,6 +904,7 @@ fn collect_element_box_faces(
     projection: &Mat4,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     element: Id<Element>,
     thickness: f32,
     color: Rgba,
@@ -842,8 +912,10 @@ fn collect_element_box_faces(
     let Some(instance) = world.data.elements.get(element.index()) else {
         return;
     };
-    let corners = bounds_corners(element_box_bounds(world, resources, instance, thickness))
-        .map(|corner| transform_world_point(instance.transform, corner));
+    let corners = bounds_corners(element_box_bounds(
+        world, resources, bindings, instance, thickness,
+    ))
+    .map(|corner| transform_world_point(instance.transform, corner));
     let alpha = (f32::from(color.a) * BOX_FILL_OPACITY)
         .round()
         .clamp(0.0, 255.0) as u8;
@@ -897,6 +969,7 @@ fn draw_overlay(
             projection,
             document.world,
             resources,
+            document.bindings,
             endpoints,
         );
     }
@@ -908,6 +981,7 @@ fn draw_overlay(
                 projection,
                 document.world,
                 resources,
+                document.bindings,
                 line,
                 SELECTION_COLOR,
             );
@@ -915,7 +989,15 @@ fn draw_overlay(
     }
     match view.hover {
         Some(Hit::ElementPort(port)) if wiring => {
-            draw_port_overlay(host, viewport, projection, document.world, resources, port);
+            draw_port_overlay(
+                host,
+                viewport,
+                projection,
+                document.world,
+                resources,
+                document.bindings,
+                port,
+            );
         }
         Some(Hit::Line(line)) if !view.selection.contains(&Selection::Line(line)) => {
             draw_line_outline(
@@ -924,6 +1006,7 @@ fn draw_overlay(
                 projection,
                 document.world,
                 resources,
+                document.bindings,
                 line,
                 HOVER_COLOR,
             );
@@ -936,10 +1019,11 @@ fn draw_overlay(
 fn element_box_bounds(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     element: &Element,
     thickness: f32,
 ) -> BoundingBox {
-    let bounds = element_bounds(world, resources, element);
+    let bounds = element_bounds(world, resources, bindings, element);
     // The bars are centred on the bounds and reach half a bar thickness
     // inward, so keep that thickness plus a separate gap from the model.
     let margin = BOX_MARGIN + thickness * 0.5;
@@ -957,11 +1041,12 @@ fn draw_line_outline(
     projection: &Mat4,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     line: Id<Line>,
     color: Rgba,
 ) {
     let Some(route) =
-        line_route(world, resources.pack(), line).or_else(|| fallback_route(world, line))
+        line_route(world, bindings, resources.pack(), line).or_else(|| fallback_route(world, line))
     else {
         return;
     };
@@ -986,9 +1071,10 @@ fn draw_port_overlay(
     projection: &Mat4,
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     port: ElementPortRef,
 ) {
-    let Some(anchor) = port_position(world, resources, port) else {
+    let Some(anchor) = port_position(world, resources, bindings, port) else {
         return;
     };
     let Some(screen) = project(projection, viewport, anchor) else {
@@ -1086,7 +1172,7 @@ fn draw_labels(
             };
             let center = transform_world_point(
                 element.transform,
-                element_bounds(world, resources, element).center(),
+                element_bounds(world, resources, document.bindings, element).center(),
             );
             if let Some(screen) = project(projection, viewport, center) {
                 draw_label(host, screen, name);
@@ -1099,8 +1185,8 @@ fn draw_labels(
                 continue;
             };
             let id = Id::new(index);
-            let Some(route) =
-                line_route(world, resources.pack(), id).or_else(|| fallback_route(world, id))
+            let Some(route) = line_route(world, document.bindings, resources.pack(), id)
+                .or_else(|| fallback_route(world, id))
             else {
                 continue;
             };
@@ -1130,7 +1216,10 @@ mod tests {
     };
     use ccineud_common::math::{BoundingBox, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
-    use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+    use ccineud_common::registry::bindings::ResourceBindings;
+    use ccineud_common::registry::element::{
+        ElementDef, ElementMeta, ElementPort, InternalNet, PortDef,
+    };
     use ccineud_common::registry::line::LineDef;
     use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
     use ccineud_common::registry::tag::TagSet;
@@ -1298,7 +1387,6 @@ mod tests {
         models.add(
             "test.unit",
             Model3DDef {
-                name: RegistryId::new(0),
                 geometry: RegistryId::new(0),
                 port_defs: vec![ModelPort {
                     position: Vec3::new(0.3, 0.1, 1.5),
@@ -1307,15 +1395,26 @@ mod tests {
                 }],
                 external_ports: vec![ModelPortId::new(0)],
                 waypoint_ports: Vec::new(),
+                params: Vec::new(),
                 bounds: BoundingBox {
                     lower: Vec3::new(-1.0, -1.0, 0.0),
                     upper: Vec3::new(1.0, 1.0, 2.0),
                 },
             },
         );
+        let mut metas = RegistryBuilder::new();
+        metas.add(
+            "test.unit",
+            ElementMeta {
+                name: RegistryId::new(0),
+                desc: RegistryId::new(0),
+                one_line_model: None,
+                model: Some(RegistryKey::from_str("test.unit")),
+            },
+        );
         let resources = Resources::new(ResourcePack {
             l10n: Registry::default(),
-            element_meta: Registry::default(),
+            element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: Registry::default(),
             model: models.finish().expect("the test model key is unique"),
             symbol_shape: Registry::default(),
@@ -1339,8 +1438,17 @@ mod tests {
         Vec2::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5)
     }
 
-    /// A document borrowing `world` and `ids` without a frame.
-    fn document<'a>(world: &'a World, ids: &'a DocumentIds) -> ViewDocument<'a> {
+    fn test_bindings(world: &World, resources: &Resources) -> ResourceBindings {
+        ResourceBindings::new(world.behavior_pack(), resources.pack())
+    }
+
+    /// A document borrowing `world`, `ids` and its element bindings without a
+    /// frame.
+    fn document<'a>(
+        world: &'a World,
+        ids: &'a DocumentIds,
+        bindings: &'a ResourceBindings,
+    ) -> ViewDocument<'a> {
         ViewDocument {
             world,
             ids,
@@ -1348,6 +1456,7 @@ mod tests {
             diagnostics: &[],
             routes: crate::schematic::empty_test_routes(),
             merge: crate::schematic::merge::empty_test_merge(),
+            bindings,
         }
     }
 
@@ -1368,7 +1477,7 @@ mod tests {
             &mut api,
             pane(800.0, 600.0),
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
 
@@ -1402,7 +1511,7 @@ mod tests {
             &mut api,
             pane(800.0, 600.0),
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
 
@@ -1437,7 +1546,7 @@ mod tests {
             &mut api,
             pane(800.0, 600.0),
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
 
@@ -1471,7 +1580,7 @@ mod tests {
             &mut api,
             pane(800.0, 600.0),
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
 
@@ -1515,7 +1624,7 @@ mod tests {
             &mut api,
             pane(800.0, 600.0),
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
 
@@ -1619,14 +1728,19 @@ mod tests {
         let viewport = pane(800.0, 600.0);
         let mut view = ViewState::new();
         view.selection = vec![Selection::Element(first), Selection::Element(second)];
-        let projection = view_projection(&view, viewport, document(&world, &ids), &resources);
+        let projection = view_projection(
+            &view,
+            viewport,
+            document(&world, &ids, &test_bindings(&world, &resources)),
+            &resources,
+        );
         let mut api = RecordingApi::default();
 
         render(
             &mut api,
             viewport,
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
 
@@ -1657,12 +1771,26 @@ mod tests {
         let ids = DocumentIds::new();
         let viewport = pane(800.0, 600.0);
         let view = ViewState::new();
-        let projection = view_projection(&view, viewport, document(&world, &ids), &resources);
-        let anchor = port_position(&world, &resources, port).expect("the port resolves");
+        let projection = view_projection(
+            &view,
+            viewport,
+            document(&world, &ids, &test_bindings(&world, &resources)),
+            &resources,
+        );
+        let bindings = test_bindings(&world, &resources);
+        let anchor = port_position(&world, &resources, &bindings, port).expect("the port resolves");
         let expected = project(&projection, viewport, anchor).expect("the anchor projects");
 
         let mut open = RecordingApi::default();
-        draw_port_markers(&mut open, viewport, &projection, &world, &resources, &[]);
+        draw_port_markers(
+            &mut open,
+            viewport,
+            &projection,
+            &world,
+            &resources,
+            &bindings,
+            &[],
+        );
         let open_vertices: Vec<&Vertex> = open
             .vertices
             .iter()
@@ -1686,6 +1814,7 @@ mod tests {
             &projection,
             &world,
             &resources,
+            &bindings,
             &[port],
         );
         assert!(
@@ -1718,7 +1847,7 @@ mod tests {
             &mut far,
             viewport,
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
         assert!(
@@ -1735,7 +1864,7 @@ mod tests {
             &mut selecting,
             viewport,
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
         assert!(
@@ -1755,7 +1884,7 @@ mod tests {
             &mut near,
             viewport,
             &view,
-            document(&world, &ids),
+            document(&world, &ids, &test_bindings(&world, &resources)),
             &resources,
         );
         assert!(

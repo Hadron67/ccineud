@@ -6,12 +6,15 @@ use ccineud_common::expression::Function;
 use ccineud_common::expression::FunctionType;
 use ccineud_common::expression::Type;
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
-use ccineud_common::registry::element::{ElementDef, InternalNet, PortDef};
+use ccineud_common::registry::bindings::ResourceBindings;
+use ccineud_common::registry::element::{ElementDef, ElementMeta, InternalNet, PortDef};
 use ccineud_common::registry::line::{Characteristics, LineDef};
-use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant};
+use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
 use ccineud_common::registry::tag::TagSet;
 use ccineud_common::registry::tile::TileRegistry;
-use ccineud_common::registry::{BehaviorPack, ContentHash, ResourcePack, SCHEMA_VERSION};
+use ccineud_common::registry::{
+    BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
+};
 use ccineud_common::world::{ElementPortRef, Line, World};
 use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_util::id::Id;
@@ -91,35 +94,49 @@ fn resources() -> Resources {
     models.add(
         "test.two",
         OneLineModelDef {
-            name: RegistryId::new(0),
-            variants: vec![SymbolVariant {
-                predicate: None,
-                drawing: RegistryId::new(0),
-                labels: Vec::new(),
-                ports: vec![
-                    SymbolPort {
-                        pos: Vec2::new(-1.0, 0.0),
-                        direction: Vec2::new(-1.0, 0.0),
-                    },
-                    SymbolPort {
-                        pos: Vec2::new(1.0, 0.0),
-                        direction: Vec2::new(1.0, 0.0),
-                    },
-                ],
-                bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
-            }],
+            drawing: RegistryId::new(0),
+            labels: Vec::new(),
+            ports: vec![
+                SymbolPort {
+                    pos: Vec2::new(-1.0, 0.0),
+                    direction: Vec2::new(-1.0, 0.0),
+                },
+                SymbolPort {
+                    pos: Vec2::new(1.0, 0.0),
+                    direction: Vec2::new(1.0, 0.0),
+                },
+            ],
+            bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
+            params: Vec::new(),
             port_group: vec![0, 0],
-            port_group_def: vec![PortGroupDef { merge_group: 0 }],
+            port_group_def: vec![PortGroupDef {
+                merge_group: 0,
+                main_port: 0,
+            }],
+        },
+    );
+    let mut metas = RegistryBuilder::new();
+    metas.add(
+        "test.two",
+        ElementMeta {
+            name: RegistryId::new(0),
+            desc: RegistryId::new(0),
+            one_line_model: Some(RegistryKey::from_str("test.two")),
+            model: None,
         },
     );
     Resources::new(ResourcePack {
         l10n: Registry::default(),
-        element_meta: Registry::default(),
+        element_meta: metas.finish().expect("unique meta key"),
         one_line_model: models.finish().expect("unique model key"),
         model: Registry::default(),
         symbol_shape: Registry::default(),
         model_geometry: Registry::default(),
     })
+}
+
+fn bindings(world: &World, resources: &Resources) -> ResourceBindings {
+    ResourceBindings::new(world.behavior_pack(), resources.pack())
 }
 
 fn placement(x: f32) -> SchematicPlacement {
@@ -167,7 +184,7 @@ fn merged_lines_collapse_to_one_display_segment_and_unfold_again() {
         .expect("anchor applies");
 
     let mut merge = MergeView::new();
-    let changes = merge.refresh(&world, &resources);
+    let changes = merge.refresh(&world, &resources, &bindings(&world, &resources));
     assert!(!changes.segments.is_empty());
     let segment = merge
         .segment_for_line(first)
@@ -180,7 +197,13 @@ fn merged_lines_collapse_to_one_display_segment_and_unfold_again() {
     assert!(merge.segment(&SegmentKey::Line(second)).is_none());
 
     let mut routes = SchematicRoutes::new();
-    routes.refresh(&world, &resources, &merge, None);
+    routes.refresh(
+        &world,
+        &resources,
+        &bindings(&world, &resources),
+        &merge,
+        None,
+    );
     assert_eq!(routes.routed, vec![RouteOwner::Segment(key)]);
     assert!(routes.segments.len() == 1);
     let merged_route = routes
@@ -204,10 +227,16 @@ fn merged_lines_collapse_to_one_display_segment_and_unfold_again() {
         .set_line_merge_anchor(first, false)
         .expect("anchor clears");
     merge.invalidate();
-    let changes = merge.refresh(&world, &resources);
+    let changes = merge.refresh(&world, &resources, &bindings(&world, &resources));
     assert!(!changes.segments.is_empty());
     routes.apply_merge_changes(&changes, &merge);
-    routes.refresh(&world, &resources, &merge, None);
+    routes.refresh(
+        &world,
+        &resources,
+        &bindings(&world, &resources),
+        &merge,
+        None,
+    );
     assert_eq!(
         routes.routed,
         vec![
@@ -247,18 +276,30 @@ fn deleting_the_representative_reselects_another_member() {
         .expect("anchor applies");
 
     let mut merge = MergeView::new();
-    merge.refresh(&world, &resources);
+    merge.refresh(&world, &resources, &bindings(&world, &resources));
     let key = merge.segment_for_line(first).unwrap().key;
     let mut routes = SchematicRoutes::new();
-    routes.refresh(&world, &resources, &merge, None);
+    routes.refresh(
+        &world,
+        &resources,
+        &bindings(&world, &resources),
+        &merge,
+        None,
+    );
     assert_eq!(merge.segment(&key).unwrap().representative, first);
 
     world.remove_line(first).expect("remove representative");
     merge.invalidate();
-    let changes = merge.refresh(&world, &resources);
+    let changes = merge.refresh(&world, &resources, &bindings(&world, &resources));
     assert!(!changes.segments.is_empty());
     routes.apply_merge_changes(&changes, &merge);
-    routes.refresh(&world, &resources, &merge, None);
+    routes.refresh(
+        &world,
+        &resources,
+        &bindings(&world, &resources),
+        &merge,
+        None,
+    );
     let segment = merge.segment(&key).expect("key remains the same pair");
     assert_eq!(segment.representative, second);
     assert_eq!(segment.members, vec![second]);

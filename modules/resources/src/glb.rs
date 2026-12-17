@@ -1,11 +1,32 @@
-//! Read-only glTF 2.0 binary (GLB) loading into expanded model geometry.
+//! Read-only glTF 2.0 binary (GLB) loading into expanded model geometry and
+//! raw port annotations.
 //!
 //! Only the subset used by ccineud models is accepted: a single embedded
 //! buffer, dense accessors with standard positive component types, triangle
-//! and line primitives, flat base colours and a default scene whose node graph
-//! is expanded into model-local geometry. Errors carry the archive path and
-//! either the GLB byte offset or the JSON line and column.
+//! (`TRIANGLES`), line (`LINES`) and marker (`LINE_STRIP`) primitives, flat
+//! base colours and a default scene whose node graph is expanded into
+//! model-local geometry. Errors carry the archive path and either the GLB byte
+//! offset or the JSON line and column.
+//!
+//! Port markers are nodes reachable from the default scene whose `extras`
+//! contain one or more of the role keys `port`, `waypoint_in` and
+//! `waypoint_out` with non-negative integer values. A marker node must have no
+//! children and must reference a mesh containing exactly one `LINE_STRIP`
+//! primitive with exactly three expanded vertices. The three points are
+//! `v0 = position - direction - normal`, `v1 = position - direction` and
+//! `v2 = position`: the last vertex is the attachment position, the last
+//! segment gives the direction and the first segment gives the normal. Both
+//! directions are transformed by the linear part of the node world transform
+//! and the `(x, y, z) -> (x, -z, y)` glTF-to-game axis conversion, then
+//! normalized; a zero-length direction means unconstrained, while a
+//! zero-length normal is an error. Marker meshes are excluded from the
+//! expanded [`ModelGeometry`] and may not be shared with ordinary nodes.
+//!
+//! The default scene object's `extras.params` entry is retained verbatim as raw
+//! JSON for the content layer, which validates parameter names and types.
+//! Other scene `extras` keys and all other object `extras` are ignored.
 
+use crate::annotation::{GlbAnnotation, GlbMarker, GlbRole, RawJson, RawJsonField, RawJsonKind};
 use crate::asset::ResourceAsset;
 use crate::error::{Location, PackError};
 use crate::geometry::{LineSegment, ModelGeometry, Triangle};
@@ -17,6 +38,14 @@ const CHUNK_TYPE_BIN: u32 = 0x004E4942;
 
 /// Parses one GLB model file whose archive path is `path`.
 pub fn parse_model_geometry(bytes: &[u8], path: &str) -> Result<ModelGeometry, PackError> {
+    Ok(parse_glb_annotation(bytes, path)?.0)
+}
+
+/// Parses one GLB model file into its rendering geometry and raw annotation.
+pub fn parse_glb_annotation(
+    bytes: &[u8],
+    path: &str,
+) -> Result<(ModelGeometry, GlbAnnotation), PackError> {
     let container = parse_container(bytes, path)?;
     let json_text = decode_json_chunk(container.json, path)?;
     let doc = parse_json(json_text, path)?;
@@ -44,15 +73,19 @@ pub fn parse_model_geometry(bytes: &[u8], path: &str) -> Result<ModelGeometry, P
     let materials = parse_materials(&ctx)?;
     let meshes = parse_meshes(&ctx, &accessors, &views, &materials)?;
     let nodes = parse_nodes(&ctx, meshes.len())?;
-    let roots = parse_default_scene(&ctx, nodes.len())?;
-    expand_geometry(&ctx, &nodes, &meshes, &roots)
+    let scene = parse_default_scene(&ctx, nodes.len())?;
+    let params = scene_params(&ctx, scene.scene);
+    let (geometry, markers) = expand_model(&ctx, &nodes, &meshes, &scene.roots)?;
+    validate_roles(&ctx, &markers)?;
+    Ok((geometry, GlbAnnotation { markers, params }))
 }
 
 impl ResourceAsset for ModelGeometry {
     const EXTENSION: &'static str = ".glb";
+    type Annotation = GlbAnnotation;
 
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<Self, PackError> {
-        parse_model_geometry(bytes, path)
+    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, Self::Annotation), PackError> {
+        parse_glb_annotation(bytes, path)
     }
 }
 
@@ -1399,6 +1432,7 @@ fn rgba_from_linear(values: [f64; 4]) -> Rgba {
 enum PrimitiveMode {
     Triangles,
     Lines,
+    LineStrip,
 }
 
 struct PrimitiveData {
@@ -1410,6 +1444,7 @@ struct PrimitiveData {
 
 struct MeshData {
     primitives: Vec<PrimitiveData>,
+    offset: usize,
 }
 
 fn parse_meshes(
@@ -1464,6 +1499,7 @@ fn parse_meshes(
                     let mode = ctx.integer(mode_id, "primitive mode")?;
                     match mode {
                         1 => PrimitiveMode::Lines,
+                        3 => PrimitiveMode::LineStrip,
                         4 => PrimitiveMode::Triangles,
                         _ => {
                             return Err(ctx.err(
@@ -1557,6 +1593,16 @@ fn parse_meshes(
                         ));
                     }
                 }
+                PrimitiveMode::LineStrip => {
+                    if sequence_count != 3 {
+                        return Err(ctx.err(
+                            ctx.offset(primitive_id),
+                            format!(
+                                "LINE_STRIP primitive {primitive_index} of mesh {mesh_index} has {sequence_count} vertices; expected exactly 3"
+                            ),
+                        ));
+                    }
+                }
             }
             let color = match ctx.field_non_null(primitive_id, "material") {
                 Some(material_id) => {
@@ -1572,7 +1618,10 @@ fn parse_meshes(
                 color,
             });
         }
-        meshes.push(MeshData { primitives });
+        meshes.push(MeshData {
+            primitives,
+            offset: ctx.offset(mesh_id),
+        });
     }
     Ok(meshes)
 }
@@ -1781,6 +1830,7 @@ struct NodeData {
     local: Mat4,
     mesh: Option<usize>,
     children: Vec<usize>,
+    extras: Option<usize>,
     offset: usize,
 }
 
@@ -1827,6 +1877,9 @@ fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<NodeData>, Pa
             }
             None => Vec::new(),
         };
+        let extras = ctx
+            .field_non_null(item, "extras")
+            .filter(|id| matches!(ctx.kind(*id), JsonKind::Object(_)));
         let matrix_field = ctx.field_non_null(item, "matrix");
         let translation_field = ctx.field_non_null(item, "translation");
         let rotation_field = ctx.field_non_null(item, "rotation");
@@ -1891,14 +1944,20 @@ fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<NodeData>, Pa
             local,
             mesh,
             children,
+            extras,
             offset: ctx.offset(item),
         });
     }
     Ok(nodes)
 }
 
-fn parse_default_scene(ctx: &Context<'_>, node_count: usize) -> Result<Vec<usize>, PackError> {
-    let mut scenes: Vec<Vec<usize>> = Vec::new();
+struct DefaultScene {
+    roots: Vec<usize>,
+    scene: usize,
+}
+
+fn parse_default_scene(ctx: &Context<'_>, node_count: usize) -> Result<DefaultScene, PackError> {
+    let mut scenes: Vec<(usize, Vec<usize>)> = Vec::new();
     if let Some(field) = ctx.field_non_null(ctx.root, "scenes") {
         let items = ctx.expect_array(field, "`scenes`")?;
         scenes.reserve(items.len());
@@ -1912,7 +1971,7 @@ fn parse_default_scene(ctx: &Context<'_>, node_count: usize) -> Result<Vec<usize
                     scene_nodes.push(ctx.index(node, node_count, "scene node")?);
                 }
             }
-            scenes.push(scene_nodes);
+            scenes.push((item, scene_nodes));
         }
     }
     let Some(scene_id) = ctx.field_non_null(ctx.root, "scene") else {
@@ -1937,15 +1996,22 @@ fn parse_default_scene(ctx: &Context<'_>, node_count: usize) -> Result<Vec<usize
             ),
         ));
     };
-    Ok(scene.clone())
+    Ok(DefaultScene {
+        roots: scene.1.clone(),
+        scene: scene.0,
+    })
 }
 
-fn expand_geometry(
+struct Visit {
+    node: usize,
+    world: Mat4,
+}
+
+fn collect_visits(
     ctx: &Context<'_>,
     nodes: &[NodeData],
-    meshes: &[MeshData],
     roots: &[usize],
-) -> Result<ModelGeometry, PackError> {
+) -> Result<Vec<Visit>, PackError> {
     enum Task {
         Enter { node: usize, parent: Mat4 },
         Exit(usize),
@@ -1958,7 +2024,7 @@ fn expand_geometry(
         });
     }
     let mut active = vec![false; nodes.len()];
-    let mut geometry = ModelGeometry::default();
+    let mut visits_out = Vec::new();
     let max_visits = nodes.len().saturating_mul(1024).saturating_add(1024);
     let mut visits = 0usize;
     while let Some(task) = stack.pop() {
@@ -1985,11 +2051,7 @@ fn expand_geometry(
                         ctx.err(data.offset, "node graph expands to too many node instances")
                     );
                 }
-                if let Some(mesh_index) = data.mesh {
-                    for primitive in &meshes[mesh_index].primitives {
-                        append_primitive(&mut geometry, primitive, &world, ctx, data.offset)?;
-                    }
-                }
+                visits_out.push(Visit { node, world });
                 stack.push(Task::Exit(node));
                 for &child in data.children.iter().rev() {
                     stack.push(Task::Enter {
@@ -2003,7 +2065,303 @@ fn expand_geometry(
             }
         }
     }
-    Ok(geometry)
+    Ok(visits_out)
+}
+
+fn json_location(ctx: &Context<'_>, offset: usize) -> Location {
+    text_location(ctx.path, ctx.json_text, offset)
+}
+
+fn raw_json(ctx: &Context<'_>, id: usize) -> RawJson {
+    let node = &ctx.doc.nodes[id];
+    let location = json_location(ctx, node.offset);
+    let kind = match &node.kind {
+        JsonKind::Null => RawJsonKind::Null,
+        JsonKind::Bool(value) => RawJsonKind::Bool(*value),
+        JsonKind::Number(value) => RawJsonKind::Number(*value),
+        JsonKind::String(value) => RawJsonKind::String(Box::from(value.as_str())),
+        JsonKind::Array(items) => {
+            RawJsonKind::Array(items.iter().map(|&item| raw_json(ctx, item)).collect())
+        }
+        JsonKind::Object(entries) => RawJsonKind::Object(
+            entries
+                .iter()
+                .map(|(name, value)| {
+                    let value_json = raw_json(ctx, *value);
+                    RawJsonField {
+                        name: Box::from(name.as_str()),
+                        location: value_json.location.clone(),
+                        value: value_json,
+                    }
+                })
+                .collect(),
+        ),
+    };
+    RawJson { location, kind }
+}
+
+fn scene_params(ctx: &Context<'_>, scene: usize) -> Option<RawJson> {
+    let extras = ctx.field_non_null(scene, "extras")?;
+    if !matches!(ctx.kind(extras), JsonKind::Object(_)) {
+        return None;
+    }
+    let params = ctx.field(extras, "params")?;
+    Some(raw_json(ctx, params))
+}
+
+fn role_key(role: GlbRole) -> &'static str {
+    match role {
+        GlbRole::Port => "port",
+        GlbRole::WaypointIn => "waypoint_in",
+        GlbRole::WaypointOut => "waypoint_out",
+    }
+}
+
+fn node_roles(
+    ctx: &Context<'_>,
+    node: usize,
+    data: &NodeData,
+) -> Result<Vec<(GlbRole, u32)>, PackError> {
+    let Some(extras) = data.extras else {
+        return Ok(Vec::new());
+    };
+    let mut roles = Vec::new();
+    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
+        let Some(value) = ctx.field(extras, role_key(role)) else {
+            continue;
+        };
+        let number = ctx.integer(value, role_key(role))?;
+        let index = u32::try_from(number).map_err(|_| {
+            ctx.err(
+                ctx.offset(value),
+                format!("{} index {number} is too large", role_key(role)),
+            )
+        })?;
+        if index > u32::from(u16::MAX) {
+            return Err(ctx.err(
+                ctx.offset(value),
+                format!(
+                    "{} index {index} does not fit in a model port id",
+                    role_key(role)
+                ),
+            ));
+        }
+        roles.push((role, index));
+    }
+    let _ = node;
+    Ok(roles)
+}
+
+fn axial_point(point: [f64; 3]) -> [f64; 3] {
+    [point[0], -point[2], point[1]]
+}
+
+fn normalize(value: [f64; 3]) -> Option<[f64; 3]> {
+    let length = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
+    if !length.is_finite() {
+        return None;
+    }
+    if length == 0.0 {
+        return Some([0.0, 0.0, 0.0]);
+    }
+    Some([value[0] / length, value[1] / length, value[2] / length])
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn expand_model(
+    ctx: &Context<'_>,
+    nodes: &[NodeData],
+    meshes: &[MeshData],
+    roots: &[usize],
+) -> Result<(ModelGeometry, Vec<GlbMarker>), PackError> {
+    let visits = collect_visits(ctx, nodes, roots)?;
+    let mut mesh_marker = vec![false; meshes.len()];
+    let mut mesh_render = vec![false; meshes.len()];
+    let mut geometry = ModelGeometry::default();
+    let mut markers = Vec::new();
+    for visit in &visits {
+        let data = &nodes[visit.node];
+        let roles = node_roles(ctx, visit.node, data)?;
+        if !roles.is_empty() {
+            if !data.children.is_empty() {
+                return Err(ctx.err(
+                    data.offset,
+                    format!("port marker node {} must not have child nodes", visit.node),
+                ));
+            }
+            let Some(mesh_index) = data.mesh else {
+                return Err(ctx.err(
+                    data.offset,
+                    format!("port marker node {} does not reference a mesh", visit.node),
+                ));
+            };
+            let mesh = &meshes[mesh_index];
+            if mesh.primitives.len() != 1 {
+                return Err(ctx.err(
+                    data.offset,
+                    format!("port marker mesh {mesh_index} must contain exactly one primitive"),
+                ));
+            }
+            let primitive = &mesh.primitives[0];
+            if primitive.mode != PrimitiveMode::LineStrip {
+                return Err(ctx.err(
+                    data.offset,
+                    format!("port marker mesh {mesh_index} must have a LINE_STRIP primitive"),
+                ));
+            }
+            let local: Vec<[f32; 3]> = match &primitive.indices {
+                Some(indices) => indices
+                    .iter()
+                    .map(|index| primitive.positions[*index as usize])
+                    .collect(),
+                None => primitive.positions.clone(),
+            };
+            if local.len() != 3 {
+                return Err(ctx.err(
+                    data.offset,
+                    format!("port marker mesh {mesh_index} must expand to exactly three vertices"),
+                ));
+            }
+            let mut points = [[0.0f64; 3]; 3];
+            for (slot, vertex) in local.iter().enumerate() {
+                let point = axial_point(visit.world.transform_point(*vertex));
+                if point.iter().any(|value| !value.is_finite()) {
+                    return Err(ctx.err(
+                        data.offset,
+                        format!("port marker node {} has a non-finite position", visit.node),
+                    ));
+                }
+                points[slot] = point;
+            }
+            let direction = normalize(sub3(points[2], points[1])).ok_or_else(|| {
+                ctx.err(
+                    data.offset,
+                    format!("port marker node {} has a non-finite direction", visit.node),
+                )
+            })?;
+            let normal = normalize(sub3(points[1], points[0])).ok_or_else(|| {
+                ctx.err(
+                    data.offset,
+                    format!("port marker node {} has a non-finite normal", visit.node),
+                )
+            })?;
+            if normal == [0.0, 0.0, 0.0] {
+                return Err(ctx.err(
+                    data.offset,
+                    format!(
+                        "port marker node {} has a zero-length normal segment",
+                        visit.node
+                    ),
+                ));
+            }
+            let to_f32 = |value: [f64; 3]| -> Result<[f32; 3], PackError> {
+                let converted = [value[0] as f32, value[1] as f32, value[2] as f32];
+                if converted.iter().any(|component| !component.is_finite()) {
+                    Err(ctx.err(
+                        data.offset,
+                        format!("port marker node {} has a non-finite value", visit.node),
+                    ))
+                } else {
+                    Ok(converted)
+                }
+            };
+            markers.push(GlbMarker {
+                location: json_location(ctx, data.offset),
+                position: to_f32(points[2])?,
+                normal: to_f32(normal)?,
+                direction: to_f32(direction)?,
+                roles,
+            });
+            mesh_marker[mesh_index] = true;
+            continue;
+        }
+        if let Some(mesh_index) = data.mesh {
+            mesh_render[mesh_index] = true;
+            let mesh = &meshes[mesh_index];
+            for primitive in &mesh.primitives {
+                if primitive.mode == PrimitiveMode::LineStrip {
+                    return Err(ctx.err(
+                        data.offset,
+                        format!(
+                            "node {} references LINE_STRIP mesh {mesh_index}; LINE_STRIP is only allowed in port marker meshes",
+                            visit.node
+                        ),
+                    ));
+                }
+                append_primitive(&mut geometry, primitive, &visit.world, ctx, data.offset)?;
+            }
+        }
+    }
+    for (index, mesh) in meshes.iter().enumerate() {
+        if mesh_marker[index] && mesh_render[index] {
+            return Err(ctx.err(
+                mesh.offset,
+                format!(
+                    "mesh {index} is used by both port marker nodes and ordinary rendering nodes"
+                ),
+            ));
+        }
+    }
+    Ok((geometry, markers))
+}
+
+fn validate_roles(ctx: &Context<'_>, markers: &[GlbMarker]) -> Result<(), PackError> {
+    let mut in_count = 0usize;
+    let mut out_count = 0usize;
+    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
+        let mut seen: std::collections::BTreeMap<u32, &Location> =
+            std::collections::BTreeMap::new();
+        for marker in markers {
+            for (assigned_role, index) in &marker.roles {
+                if *assigned_role != role {
+                    continue;
+                }
+                if let Some(previous) = seen.insert(*index, &marker.location) {
+                    let _ = previous;
+                    return Err(PackError::new(format!(
+                        "duplicate {} role index {index}",
+                        role_key(role)
+                    ))
+                    .at(marker.location.clone()));
+                }
+            }
+        }
+        for (expected, (index, location)) in seen.iter().enumerate() {
+            if *index as usize != expected {
+                return Err(PackError::new(format!(
+                    "{} role indices must be contiguous from 0; expected {expected}, found {index}",
+                    role_key(role)
+                ))
+                .at((*location).clone()));
+            }
+        }
+        match role {
+            GlbRole::WaypointIn => in_count = seen.len(),
+            GlbRole::WaypointOut => out_count = seen.len(),
+            GlbRole::Port => {}
+        }
+    }
+    if in_count != out_count {
+        let location = markers
+            .first()
+            .map(|marker| marker.location.clone())
+            .or_else(|| {
+                Some(Location {
+                    file: Box::from(ctx.path),
+                    line: 1,
+                    column: 1,
+                })
+            })
+            .expect("location");
+        return Err(PackError::new(format!(
+            "waypoint_in and waypoint_out roles must have the same count ({in_count} vs {out_count})"
+        ))
+        .at(location));
+    }
+    Ok(())
 }
 
 fn append_primitive(
@@ -2077,6 +2435,12 @@ fn append_primitive(
                     });
                 }
             }
+        }
+        PrimitiveMode::LineStrip => {
+            return Err(ctx.err(
+                node_offset,
+                "LINE_STRIP primitives are only allowed in port marker meshes",
+            ));
         }
     }
     Ok(())
@@ -2212,7 +2576,7 @@ mod tests {
     #[test]
     fn resource_asset_uses_glb_extension() {
         assert_eq!(<ModelGeometry as ResourceAsset>::EXTENSION, ".glb");
-        let geometry = <ModelGeometry as ResourceAsset>::parse_asset(
+        let (geometry, _) = <ModelGeometry as ResourceAsset>::parse_asset(
             &glb(TRIANGLE_JSON, &triangle_bin()),
             PATH,
         )
@@ -2795,5 +3159,61 @@ mod tests {
         let error = expect_error(&glb(TRIANGLE_JSON, &non_finite_position), path);
         assert_has_path(&error, path);
         assert_error_contains(&error, "non-finite");
+    }
+
+    #[test]
+    fn marker_nodes_derive_ports_and_default_scene_params_stay_raw() {
+        use super::parse_glb_annotation;
+
+        let json = r#"{
+  "asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 36}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 3}]}],
+  "nodes": [{"mesh": 0, "extras": {"port": 0}}],
+  "scenes": [{"nodes": [0], "extras": {"params": [{"name": "closed", "typ": "bool"}]}}],
+  "scene": 0
+}"#;
+        let mut bin = Vec::new();
+        // Game points v0=(0,0,0), v1=(0,1,0), v2=(0,1,1); glTF (x, y, z) -> game (x, -z, y).
+        push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, -1.0]);
+        let (geometry, annotation) =
+            parse_glb_annotation(&glb(json, &bin), PATH).expect("GLB parses");
+        assert!(geometry.triangles.is_empty());
+        assert!(geometry.lines.is_empty());
+        assert_eq!(annotation.markers.len(), 1);
+        let marker = &annotation.markers[0];
+        assert_eq!(marker.position, [0.0, 1.0, 1.0]);
+        assert_eq!(marker.normal, [0.0, 1.0, 0.0]);
+        assert_eq!(marker.direction, [0.0, 0.0, 1.0]);
+        assert_eq!(marker.roles.len(), 1);
+        assert!(annotation.params.is_some());
+    }
+
+    #[test]
+    fn marker_nodes_reject_missing_meshes_and_zero_normals() {
+        use super::parse_glb_annotation;
+
+        let missing = r#"{
+  "asset": {"version": "2.0"},
+  "nodes": [{"extras": {"port": 0}}],
+  "scenes": [{"nodes": [0]}],
+  "scene": 0
+}"#;
+        assert!(parse_glb_annotation(&glb(missing, &[]), PATH).is_err());
+        let zero_normal = r#"{
+  "asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 36}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 3}]}],
+  "nodes": [{"mesh": 0, "extras": {"port": 0}}],
+  "scenes": [{"nodes": [0]}],
+  "scene": 0
+}"#;
+        let mut bin = Vec::new();
+        push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert!(parse_glb_annotation(&glb(zero_normal, &bin), PATH).is_err());
     }
 }

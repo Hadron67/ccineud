@@ -24,7 +24,9 @@ use ccineud_util::math::{Rect, Vec2};
 
 use crate::gfx::Mat4;
 use crate::resources::Resources;
-use crate::schematic::geometry::{element_symbol, schematic_port_anchor, transform_schematic};
+use crate::schematic::geometry::{
+    element_symbol, schematic_port_anchor, transform_schematic, visible_port_index,
+};
 use crate::view::line_curve::overhead_curve;
 use crate::view::{
     ground_under, grow_rect, project, rect_is_finite, transform_world_point, valid_pane,
@@ -90,7 +92,7 @@ fn pick_map(
             };
             // A missing model anchor falls back to the element origin, which
             // keeps the port pickable instead of making the element unusable.
-            let position = element_port_anchor(world, resources.pack(), port)
+            let position = element_port_anchor(world, document.bindings, resources.pack(), port)
                 .map(|anchor| anchor.pos)
                 .unwrap_or(element.transform.pos);
             let Some(screen) = project(projection, viewport, position) else {
@@ -103,11 +105,12 @@ fn pick_map(
     }
 
     for (index, element) in world.data.elements.iter() {
-        let rect = world
-            .behavior_pack()
-            .element_def
-            .key_of(element.proto)
-            .and_then(|key| resources.model(key))
+        let rect = document
+            .bindings
+            .element(element.proto)
+            .filter(|binding| binding.model_error.is_none())
+            .and_then(|binding| binding.model)
+            .and_then(|id| resources.model_at(id))
             .map_or_else(
                 || fallback_box(projection, viewport, element.transform.pos),
                 |model| {
@@ -143,7 +146,7 @@ fn pick_map(
 
     for (index, _) in world.data.lines.iter() {
         let line = Id::new(index);
-        let Some(route) = line_route(world, resources.pack(), line) else {
+        let Some(route) = line_route(world, document.bindings, resources.pack(), line) else {
             continue;
         };
         let curve = overhead_curve(&route);
@@ -188,7 +191,16 @@ fn pick_schematic(
                 element: Id::new(index),
                 port: ElementPort::new(port_index),
             };
-            let Some(anchor) = schematic_port_anchor(world, resources, document.merge, port) else {
+            let Some(model) = element_symbol(world, resources, document.bindings, Id::new(index))
+            else {
+                continue;
+            };
+            if visible_port_index(model, document.merge, Id::new(index), port_index).is_none() {
+                continue;
+            }
+            let Some(anchor) =
+                schematic_port_anchor(world, resources, document.bindings, document.merge, port)
+            else {
                 continue;
             };
             let Some(screen) = project(projection, viewport, schematic_point(anchor)) else {
@@ -201,9 +213,9 @@ fn pick_schematic(
     }
 
     for (index, element) in world.data.elements.iter() {
-        let rect = match element_symbol(world, resources, document.merge, Id::new(index)) {
-            Some(variant) => {
-                let bounds = variant.bounds;
+        let rect = match element_symbol(world, resources, document.bindings, Id::new(index)) {
+            Some(model) => {
+                let bounds = model.bounds;
                 let mut rect = Rect::EMPTY;
                 for corner in [
                     bounds.min,
@@ -299,12 +311,13 @@ mod tests {
     use ccineud_common::expression::{Function, FunctionType, Inst, Type};
     use ccineud_common::math::{BoundingBox, SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::DocumentIds;
-    use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet, PortDef};
+    use ccineud_common::registry::bindings::ResourceBindings;
+    use ccineud_common::registry::element::{
+        ElementDef, ElementMeta, ElementPort, InternalNet, PortDef,
+    };
     use ccineud_common::registry::line::{Characteristics, LineDef};
     use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
-    use ccineud_common::registry::symbol::{
-        OneLineModelDef, PortGroupDef, SymbolPort, SymbolVariant,
-    };
+    use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
     use ccineud_common::registry::{
@@ -331,16 +344,33 @@ mod tests {
         Rect::from_corners(Vec2::ZERO, Vec2::new(width, height))
     }
 
-    fn test_merge(world: &World, resources: &Resources) -> MergeView {
+    struct TestMerge {
+        view: MergeView,
+        bindings: ResourceBindings,
+    }
+
+    impl std::ops::Deref for TestMerge {
+        type Target = MergeView;
+
+        fn deref(&self) -> &MergeView {
+            &self.view
+        }
+    }
+
+    fn test_merge(world: &World, resources: &Resources) -> TestMerge {
+        let bindings = ResourceBindings::new(world.behavior_pack(), resources.pack());
         let mut merge = MergeView::new();
-        merge.refresh(world, resources);
-        merge
+        merge.refresh(world, resources, &bindings);
+        TestMerge {
+            view: merge,
+            bindings,
+        }
     }
 
     fn document<'a>(
         world: &'a World,
         ids: &'a DocumentIds,
-        merge: &'a MergeView,
+        merge: &'a TestMerge,
     ) -> ViewDocument<'a> {
         ViewDocument {
             world,
@@ -348,7 +378,8 @@ mod tests {
             frame: None,
             diagnostics: &[],
             routes: crate::schematic::empty_test_routes(),
-            merge,
+            merge: &merge.view,
+            bindings: &merge.bindings,
         }
     }
 
@@ -380,9 +411,19 @@ mod tests {
         models.add("test.element", model);
         let mut symbols = RegistryBuilder::new();
         symbols.add("test.element", symbol);
+        let mut metas = RegistryBuilder::new();
+        metas.add(
+            "test.element",
+            ElementMeta {
+                name: RegistryId::new(0),
+                desc: RegistryId::new(0),
+                one_line_model: Some(RegistryKey::from_str("test.element")),
+                model: Some(RegistryKey::from_str("test.element")),
+            },
+        );
         Resources::new(ResourcePack {
             l10n: Registry::default(),
-            element_meta: Registry::default(),
+            element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: models.finish().expect("the test model key is unique"),
             symbol_shape: Registry::default(),
@@ -453,7 +494,6 @@ mod tests {
     /// ports sit inside the projected body rectangle.
     fn test_model() -> Model3DDef {
         Model3DDef {
-            name: RegistryId::new(0),
             geometry: RegistryId::new(0),
             port_defs: vec![
                 ModelPort {
@@ -469,6 +509,7 @@ mod tests {
             ],
             external_ports: vec![ModelPortId::new(0), ModelPortId::new(1)],
             waypoint_ports: Vec::new(),
+            params: Vec::new(),
             bounds: test_model_bounds(),
         }
     }
@@ -481,27 +522,30 @@ mod tests {
     /// bounds rectangle.
     fn test_symbol() -> OneLineModelDef {
         OneLineModelDef {
-            name: RegistryId::new(0),
-            variants: vec![SymbolVariant {
-                predicate: None,
-                drawing: RegistryId::new(0),
-                labels: Vec::new(),
-                ports: vec![
-                    SymbolPort {
-                        pos: Vec2::new(-1.0, 0.0),
-                        direction: Vec2::new(-1.0, 0.0),
-                    },
-                    SymbolPort {
-                        pos: Vec2::new(1.0, 0.0),
-                        direction: Vec2::new(1.0, 0.0),
-                    },
-                ],
-                bounds: test_symbol_bounds(),
-            }],
+            drawing: RegistryId::new(0),
+            labels: Vec::new(),
+            ports: vec![
+                SymbolPort {
+                    pos: Vec2::new(-1.0, 0.0),
+                    direction: Vec2::new(-1.0, 0.0),
+                },
+                SymbolPort {
+                    pos: Vec2::new(1.0, 0.0),
+                    direction: Vec2::new(1.0, 0.0),
+                },
+            ],
+            bounds: test_symbol_bounds(),
+            params: Vec::new(),
             port_group: vec![0, 1],
             port_group_def: vec![
-                PortGroupDef { merge_group: 0 },
-                PortGroupDef { merge_group: 1 },
+                PortGroupDef {
+                    merge_group: 0,
+                    main_port: 0,
+                },
+                PortGroupDef {
+                    merge_group: 1,
+                    main_port: 1,
+                },
             ],
         }
     }
@@ -640,7 +684,7 @@ mod tests {
             element,
             port: ElementPort::new(0),
         };
-        let anchor = element_port_anchor(&world, resources.pack(), port)
+        let anchor = element_port_anchor(&world, &merge.bindings, resources.pack(), port)
             .expect("the model declares the port anchor");
         let screen = project(&projection, viewport, anchor.pos).expect("the port is visible");
         assert_eq!(
@@ -670,7 +714,8 @@ mod tests {
         };
         let projection = view_projection(&view, viewport, document, &resources);
 
-        let route = line_route(&world, resources.pack(), line).expect("the line route resolves");
+        let route = line_route(&world, &merge.bindings, resources.pack(), line)
+            .expect("the line route resolves");
         let curve = overhead_curve(&route);
         let midpoint = curve[curve.len() / 2];
         let screen = project(&projection, viewport, midpoint).expect("the line is visible");
@@ -748,7 +793,7 @@ mod tests {
         let ids = DocumentIds::new();
         let mut routes = SchematicRoutes::new();
         let merge = test_merge(&world, &resources);
-        routes.refresh(&world, &resources, &merge, None);
+        routes.refresh(&world, &resources, &merge.bindings, &merge.view, None);
         let route = routes
             .line_route(line, &merge)
             .expect("the line has a derived route")
@@ -759,7 +804,8 @@ mod tests {
             frame: None,
             diagnostics: &[],
             routes: &routes,
-            merge: &merge,
+            merge: &merge.view,
+            bindings: &merge.bindings,
         };
         let viewport = pane(800.0, 600.0);
         let mut view = ViewState::new();
@@ -884,7 +930,7 @@ mod tests {
             element,
             port: ElementPort::new(0),
         };
-        let anchor = element_port_anchor(&world, resources.pack(), port)
+        let anchor = element_port_anchor(&world, &merge.bindings, resources.pack(), port)
             .expect("the model declares the port anchor");
 
         for zoom in [5.0, 100.0] {

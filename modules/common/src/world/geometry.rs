@@ -2,13 +2,15 @@
 //! line length.
 //!
 //! Model art and its port anchors live in the client's global resource pack, not
-//! in the world. Render resolves an element's route through the model registered
-//! under the element definition's stable key. The server derives the electrical
-//! length from the element transforms instead; [`line_length_m`] is that
+//! in the world. Render resolves an element's route through the model reference
+//! and compatibility result stored in the owning document's
+//! [`ResourceBindings`]. The server derives the electrical length from the
+//! element transforms instead; [`line_length_m`] is that
 //! server-side path and reads the behavior pack only to validate the line's
 //! endpoint and waypoint contract.
 
 use crate::math::{Transform, Vec3};
+use crate::registry::bindings::ResourceBindings;
 use crate::registry::model::{Model3DDef, ModelPort};
 use crate::registry::{BehaviorPack, ResourcePack};
 use crate::world::terrain::{Terrain, TilePos};
@@ -37,9 +39,10 @@ pub enum WaypointSide {
 }
 
 /// Resolves one external port of an element into world space using the model
-/// registered under the element definition's stable key.
+/// reference and compatibility result of the document's [`ResourceBindings`].
 pub fn element_port_anchor(
     world: &World,
+    bindings: &ResourceBindings,
     resources: &ResourcePack,
     terminal: ElementPortRef,
 ) -> Option<PortAnchor> {
@@ -48,15 +51,16 @@ pub fn element_port_anchor(
     if usize::from(terminal.port.index()) >= definition.ports.len() {
         return None;
     }
-    let (transform, model) = element_model(world, resources, terminal.element)?;
+    let (transform, model) = element_model(world, bindings, resources, terminal.element)?;
     let port = model.external_port(usize::from(terminal.port.index()))?;
     Some(transform_anchor(transform, port))
 }
 
 /// Resolves one side of an element waypoint into world space using the model
-/// registered under the element definition's stable key.
+/// reference and compatibility result of the document's [`ResourceBindings`].
 pub fn element_waypoint_anchor(
     world: &World,
+    bindings: &ResourceBindings,
     resources: &ResourcePack,
     waypoint: WaypointPortRef,
     side: WaypointSide,
@@ -66,7 +70,7 @@ pub fn element_waypoint_anchor(
     if waypoint.waypoint >= definition.waypoint_count {
         return None;
     }
-    let (transform, model) = element_model(world, resources, waypoint.element)?;
+    let (transform, model) = element_model(world, bindings, resources, waypoint.element)?;
     let (input, output) = model.waypoint_ports(waypoint.waypoint as usize)?;
     let port = match side {
         WaypointSide::In => input,
@@ -81,17 +85,22 @@ pub fn element_waypoint_anchor(
 /// anchor to the second endpoint. A line without waypoints is a straight segment.
 pub fn line_route(
     world: &World,
+    bindings: &ResourceBindings,
     resources: &ResourcePack,
     line: Id<Line>,
 ) -> Option<Vec<Vec3<f32>>> {
     let instance = world.data.lines.get(line.index())?;
     let mut route = Vec::with_capacity(instance.waypoints.len() * 2 + 2);
-    route.push(element_port_anchor(world, resources, instance.from_port)?.pos);
+    route.push(element_port_anchor(world, bindings, resources, instance.from_port)?.pos);
     for waypoint in &instance.waypoints {
-        route.push(element_waypoint_anchor(world, resources, *waypoint, WaypointSide::In)?.pos);
-        route.push(element_waypoint_anchor(world, resources, *waypoint, WaypointSide::Out)?.pos);
+        route.push(
+            element_waypoint_anchor(world, bindings, resources, *waypoint, WaypointSide::In)?.pos,
+        );
+        route.push(
+            element_waypoint_anchor(world, bindings, resources, *waypoint, WaypointSide::Out)?.pos,
+        );
     }
-    route.push(element_port_anchor(world, resources, instance.to_port)?.pos);
+    route.push(element_port_anchor(world, bindings, resources, instance.to_port)?.pos);
     Some(route)
 }
 
@@ -150,12 +159,16 @@ pub fn world_to_tile(terrain: &Terrain, pos: Vec2<f32>) -> TilePos {
 /// World transform and resource model of one element.
 fn element_model<'a>(
     world: &World,
+    bindings: &ResourceBindings,
     resources: &'a ResourcePack,
     element: Id<Element>,
 ) -> Option<(Transform, &'a Model3DDef)> {
     let instance = world.data.elements.get(element.index())?;
-    let key = world.behavior_pack().element_def.key_of(instance.proto)?;
-    let model = resources.model.get(resources.model.find(key)?)?;
+    let binding = bindings.element(instance.proto)?;
+    if binding.model_error.is_some() {
+        return None;
+    }
+    let model = resources.model.get(binding.model?)?;
     Some((instance.transform, model))
 }
 

@@ -161,7 +161,7 @@ fn package_content() -> Result<(), String> {
     let file: ccineud_main::content::BehaviorPackFile =
         ccineud_resources::load(&behavior, ccineud_common::load::BehaviorContext::new())
             .map_err(|error| format!("behavior pack: {error}"))?;
-    ccineud_client::resources::load_resource_pack(&resource, &file.behavior)
+    ccineud_client::resources::load_resource_pack(&resource)
         .map_err(|error| format!("resource pack: {error}"))?;
     fs::create_dir_all(package_directory())
         .map_err(|error| format!("could not create web/pkg: {error}"))?;

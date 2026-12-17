@@ -4,16 +4,18 @@
 //! placement transform, port anchors, bounds and placeholder rectangle through
 //! this module, so the picture, the pointer and the obstacle set agree.
 
-use ccineud_common::expression::Value;
 use ccineud_common::math::SchematicPlacement;
-use ccineud_common::registry::symbol::SymbolVariant;
+use ccineud_common::registry::bindings::ResourceBindings;
+use ccineud_common::registry::element::ElementDef;
+use ccineud_common::registry::symbol::OneLineModelDef;
 use ccineud_common::world::{Element, ElementPortRef, WaypointPortRef, World};
+use ccineud_resources::registry::RegistryId;
 use ccineud_util::id::Id;
 use ccineud_util::math::{Rect, Vec2};
 
 use crate::resources::Resources;
 
-use super::merge::{self, MergeView};
+use super::merge::MergeView;
 
 /// Half side of the placeholder rectangle of an element without a symbol, in
 /// schematic metres.
@@ -31,49 +33,74 @@ pub(crate) fn transform_schematic(placement: SchematicPlacement, point: Vec2<f32
     )
 }
 
-/// Symbol variant of one element instance, chosen by its parameter predicates.
+/// Single-line model of one element instance through the document bindings.
 ///
-/// Variants are tried in declaration order; a predicate that fails to evaluate
-/// counts as false, and the unconditional last variant is the fallback. `None`
-/// means the resource pack has no symbol for the element's stable key.
+/// `None` means the element's model binding failed or the resource pack has no
+/// model for the element's `element_meta` entry.
 pub(crate) fn element_symbol<'a>(
     world: &World,
     resources: &'a Resources,
-    merge_view: &MergeView,
+    bindings: &ResourceBindings,
     element: Id<Element>,
-) -> Option<&'a SymbolVariant> {
+) -> Option<&'a OneLineModelDef> {
     let instance = world.data.elements.get(element.index())?;
-    let key = world.behavior_pack().element_def.key_of(instance.proto)?;
-    if !merge_view.element_model_valid(element) {
+    let binding = bindings.element(instance.proto)?;
+    if binding.one_line_error.is_some() {
         return None;
     }
-    let model = resources.one_line_model(key)?;
-    let variant = merge::select_variant(resources, key, &instance.params, |group| {
-        merge_view.port_group_merged(element, group)
-    })?;
-    let matches = merge::variant_matches_merge(model, variant, |group| {
-        merge_view.port_group_merged(element, group)
-    });
-    matches.then_some(variant)
+    resources.one_line_model_at(binding.one_line_model?)
 }
 
-/// Symbol variant of a placement preview, where no world anchor exists.
+/// Single-line model of a placement preview, where no world instance exists.
 ///
-/// Every port-group merge query is false in a preview, and the model must bind
-/// to the owning definition's port count. `None` means the resource pack has
-/// no usable model or no matching variant.
+/// The preview uses the same document bindings as placed elements; every
+/// `merged(group)` query is false. `None` means the element has no usable model.
 pub(crate) fn preview_symbol<'a>(
     resources: &'a Resources,
-    key: &str,
-    port_count: usize,
-    params: &[Value],
-) -> Option<&'a SymbolVariant> {
-    let model = resources.one_line_model(key)?;
-    if merge::model_binding_error(port_count, Some(model)).is_some() {
+    bindings: &ResourceBindings,
+    proto: RegistryId<ElementDef>,
+) -> Option<&'a OneLineModelDef> {
+    let binding = bindings.element(proto)?;
+    if binding.one_line_error.is_some() {
         return None;
     }
-    let variant = merge::select_variant(resources, key, params, |_| false)?;
-    merge::variant_matches_merge(model, variant, |_| false).then_some(variant)
+    resources.one_line_model_at(binding.one_line_model?)
+}
+
+/// Effective model port index of one external port under the current merge
+/// state. Merged port groups resolve every member to the group's main port.
+pub(crate) fn resolved_port_index(
+    model: &OneLineModelDef,
+    merge_view: &MergeView,
+    element: Id<Element>,
+    port_index: u16,
+) -> Option<u16> {
+    let group = *model.port_group.get(usize::from(port_index))?;
+    if merge_view.port_group_merged(element, group) {
+        let definition = model.port_group_def.get(usize::from(group))?;
+        let main = definition.main_port;
+        (usize::from(main) < model.ports.len()).then_some(main)
+    } else {
+        (usize::from(port_index) < model.ports.len()).then_some(port_index)
+    }
+}
+
+/// Effective port index when the port marker is visible: merged non-main ports
+/// are hidden and resolved only through :meth:`resolved_port_index` for
+/// routing and anchors.
+pub(crate) fn visible_port_index(
+    model: &OneLineModelDef,
+    merge_view: &MergeView,
+    element: Id<Element>,
+    port_index: u16,
+) -> Option<u16> {
+    let group = *model.port_group.get(usize::from(port_index))?;
+    if merge_view.port_group_merged(element, group) {
+        let main = model.port_group_def.get(usize::from(group))?.main_port;
+        (main == port_index).then_some(main)
+    } else {
+        (usize::from(port_index) < model.ports.len()).then_some(port_index)
+    }
 }
 
 /// Placement of one element in one drawing: the drag candidate for the moved
@@ -91,15 +118,20 @@ pub(crate) fn element_placement(
 }
 
 /// Single-line position of one element port anchor under an explicit placement.
+///
+/// The anchor is resolved through the model binding and the current merge
+/// state; a merged port group resolves to its main port anchor.
 pub(crate) fn schematic_port_anchor_at(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     port: ElementPortRef,
     placement: SchematicPlacement,
 ) -> Option<Vec2<f32>> {
-    let variant = element_symbol(world, resources, merge_view, port.element)?;
-    let anchor = variant.ports.get(usize::from(port.port.index()))?;
+    let model = element_symbol(world, resources, bindings, port.element)?;
+    let resolved = resolved_port_index(model, merge_view, port.element, port.port.index())?;
+    let anchor = model.ports.get(usize::from(resolved))?;
     Some(transform_schematic(placement, anchor.pos))
 }
 
@@ -107,11 +139,12 @@ pub(crate) fn schematic_port_anchor_at(
 pub(crate) fn schematic_port_anchor(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     port: ElementPortRef,
 ) -> Option<Vec2<f32>> {
     let placement = element_placement(world, port.element, None)?;
-    schematic_port_anchor_at(world, resources, merge_view, port, placement)
+    schematic_port_anchor_at(world, resources, bindings, merge_view, port, placement)
 }
 
 /// Axis-aligned rectangle of a symbol-local rectangle after a placement.
@@ -166,12 +199,14 @@ pub(crate) fn placeholder_rect(center: Vec2<f32>) -> Rect {
 pub(crate) fn element_bounds_at(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     element: Id<Element>,
     placement: SchematicPlacement,
 ) -> Option<Rect> {
-    match element_symbol(world, resources, merge_view, element) {
-        Some(variant) => transform_rect(placement, variant.bounds),
+    let _ = merge_view;
+    match element_symbol(world, resources, bindings, element) {
+        Some(model) => transform_rect(placement, model.bounds),
         None => {
             if placement.pos.x.is_finite() && placement.pos.y.is_finite() {
                 Some(placeholder_rect(placement.pos))
@@ -189,11 +224,12 @@ pub(crate) fn element_bounds_at(
 pub(crate) fn element_obstacle(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     element: Id<Element>,
     placement: SchematicPlacement,
 ) -> Option<Rect> {
-    let bounds = element_bounds_at(world, resources, merge_view, element, placement)?;
+    let bounds = element_bounds_at(world, resources, bindings, merge_view, element, placement)?;
     let mut rect = bounds;
     rect.min.x -= ROUTE_CLEARANCE;
     rect.min.y -= ROUTE_CLEARANCE;
@@ -238,6 +274,7 @@ pub(crate) struct ElementGeometry {
 pub(crate) fn element_geometry(
     world: &World,
     resources: &Resources,
+    bindings: &ResourceBindings,
     merge_view: &MergeView,
     element: Id<Element>,
     candidate: Option<(Id<Element>, SchematicPlacement)>,
@@ -250,13 +287,18 @@ pub(crate) fn element_geometry(
     if !placement.pos.x.is_finite() || !placement.pos.y.is_finite() || !placement.yaw.is_finite() {
         return None;
     }
-    let bounds = element_bounds_at(world, resources, merge_view, element, placement)?;
-    let obstacle = element_obstacle(world, resources, merge_view, element, placement)?;
-    let ports = match element_symbol(world, resources, merge_view, element) {
-        Some(variant) => variant
-            .ports
-            .iter()
-            .map(|symbol_port| {
+    let bounds = element_bounds_at(world, resources, bindings, merge_view, element, placement)?;
+    let obstacle = element_obstacle(world, resources, bindings, merge_view, element, placement)?;
+    let ports = match element_symbol(world, resources, bindings, element) {
+        Some(model) => (0..model.ports.len())
+            .map(|port_index| {
+                let resolved = u16::try_from(port_index)
+                    .ok()
+                    .and_then(|port_index| {
+                        resolved_port_index(model, merge_view, element, port_index)
+                    })
+                    .unwrap_or(0);
+                let symbol_port = &model.ports[usize::from(resolved)];
                 let anchor = transform_schematic(placement, symbol_port.pos);
                 let (sin, cos) = placement.yaw.sin_cos();
                 let direction = Vec2::new(

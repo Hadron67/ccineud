@@ -1,21 +1,71 @@
-//! Read-only parser for the SVG subset used by single-line symbol shapes.
+//! Read-only parser for the SVG subset used by single-line models.
 //!
-//! The parser accepts one `<svg>` root with untransformed `<g>` groups and the
+//! A model is one `<svg>` root containing untransformed `<g>` groups, the
 //! drawing elements `<path>`, `<line>`, `<polyline>`, `<polygon>`, unrounded
-//! `<rect>`, `<circle>` and `<text>`. The XML and SVG parsing are iterative and
-//! dependency-free. SVG y coordinates are flipped to the single-line model's
-//! y-up coordinates while instructions are emitted.
+//! `<rect>`, `<circle>` and `<text>`, and model metadata written as XML:
+//!
+//! * the root may declare `xmlns` and `xmlns:<prefix>` namespace prefixes; only
+//!   the `ccineud` prefix is semantically known to the content layer;
+//! * `<ccineud:param name="..." type="..."/>` is a model parameter declaration.
+//!   It is accepted anywhere under the root (so the content layer can report
+//!   misplaced declarations) and never produces drawing instructions;
+//! * any attribute whose name starts with `data-` is accepted on any element and
+//!   retained verbatim; the resource parser never decides whether a `data-*`
+//!   attribute is known, allowed on that element or has a valid value;
+//! * `<tspan>` children of `<text>` are accepted and retained as raw elements
+//!   with their complete attribute lists and text content; their semantics are
+//!   validated by the content layer;
+//! * every other prefixed element name or attribute, and every unknown element
+//!   or non-`data-*` attribute, is a parse error with its file location.
+//!
+//! Content-layer attribute semantics validated from the retained annotation:
+//! `data-port="<i>"` on `<path>`, `<line>` or `<polyline>` declares port `i`
+//! (indices are contiguous from 0, no duplicates); `data-port-group="<g>"` and
+//! `data-merge-group="<m>"` are required on every port element; optional
+//! `data-main-port="true"` marks the main port of its port group (a group
+//! without one defaults to its smallest port index). A port's position is the
+//! last vertex of its element's last subpath and its direction is the
+//! normalized last nonzero segment (zero when there is no segment); `<path>`
+//! includes `Z` closing segments, `<line>` uses `(x2, y2)` and
+//! `(x1, y1) -> (x2, y2)`, and `<polyline>` uses its last point and last
+//! segment. Positions and directions are already y-flipped to the game frame.
+//! In `<text>`, direct character data are literal label parts and `<tspan>`
+//! children carry exactly one of `data-l10n`, `data-number`/`data-decimals`
+//! or `data-text`; unannotated text keeps its literal content. All other
+//! `data-*` names, misplaced known names, deleted attributes (`data-element`,
+//! `data-name`, `data-order`, `data-predicate`), malformed `<ccineud:param>`
+//! declarations and malformed `<tspan>` structures are rejected by the content
+//! layer from the raw annotation retained here.
+//!
+//! The parser returns both the runtime [`SymbolShape`] and a raw
+//! [`SvgAnnotation`] that retains the complete attribute list, nesting, text
+//! content and last-vertex/last-segment geometry summary of every element.
+//! Game-level validation of annotations, expressions and localization happens
+//! in `ccineud-common`. SVG y coordinates are flipped to the single-line
+//! model's y-up coordinates while drawing instructions and geometry summaries
+//! are produced.
 
 use std::collections::HashSet;
 
 use ccineud_util::math::{Rgba, Vec2};
 
+use crate::annotation::{
+    LineEnd, RawAttribute, RawContent, SvgAnnotation, SvgElement, SvgElementKind,
+};
 use crate::asset::ResourceAsset;
 use crate::error::{Location, PackError};
 use crate::shape::{DrawInst, StrokeStyle, SymbolShape, TextAlign};
 
 /// Parses one SVG symbol shape whose archive path is `path`.
 pub fn parse_symbol_shape(bytes: &[u8], path: &str) -> Result<SymbolShape, PackError> {
+    Ok(parse_svg_annotation(bytes, path)?.0)
+}
+
+/// Parses one SVG model file into its drawing instructions and raw annotation.
+pub fn parse_svg_annotation(
+    bytes: &[u8],
+    path: &str,
+) -> Result<(SymbolShape, SvgAnnotation), PackError> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => {
@@ -27,9 +77,10 @@ pub fn parse_symbol_shape(bytes: &[u8], path: &str) -> Result<SymbolShape, PackE
 
 impl ResourceAsset for SymbolShape {
     const EXTENSION: &'static str = ".svg";
+    type Annotation = SvgAnnotation;
 
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<Self, PackError> {
-        parse_symbol_shape(bytes, path)
+    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, Self::Annotation), PackError> {
+        parse_svg_annotation(bytes, path)
     }
 }
 
@@ -92,6 +143,7 @@ enum PathSeg {
 struct Frame {
     name: Box<str>,
     kind: FrameKind,
+    element: usize,
 }
 
 enum FrameKind {
@@ -99,15 +151,16 @@ enum FrameKind {
     Group { style: Style },
     /// A drawing element whose only legal children are whitespace.
     Shape,
-    /// A `<text>` element collecting its literal character data.
+    /// A `<text>` element collecting its content in the raw annotation.
     Text {
         pos: Vec2<f32>,
         size: f32,
         align: TextAlign,
         color: Rgba,
         id: Option<Box<str>>,
-        text: String,
     },
+    /// A `<tspan>` or `<ccineud:param>` element retained only as raw metadata.
+    Raw,
 }
 
 struct Attr {
@@ -122,6 +175,8 @@ struct SvgParser<'a> {
     line_starts: Vec<u32>,
     pos: usize,
     stack: Vec<Frame>,
+    elements: Vec<SvgElement>,
+    root_ccineud: bool,
     draw_insts: Vec<DrawInst>,
     text_ids: HashSet<Box<str>>,
     root_closed: bool,
@@ -141,6 +196,8 @@ impl<'a> SvgParser<'a> {
             line_starts,
             pos: 0,
             stack: Vec::new(),
+            elements: Vec::new(),
+            root_ccineud: false,
             draw_insts: Vec::new(),
             text_ids: HashSet::new(),
             root_closed: false,
@@ -169,7 +226,7 @@ impl<'a> SvgParser<'a> {
         PackError::new(message).at(self.location(offset))
     }
 
-    fn parse(mut self) -> Result<SymbolShape, PackError> {
+    fn parse(mut self) -> Result<(SymbolShape, SvgAnnotation), PackError> {
         if self.source.starts_with('\u{feff}') {
             self.pos = '\u{feff}'.len_utf8();
         }
@@ -196,30 +253,35 @@ impl<'a> SvgParser<'a> {
         if !self.root_closed {
             return Err(self.error_at(self.source.len(), "missing root `<svg>` element"));
         }
-        Ok(SymbolShape {
-            draw_insts: self.draw_insts,
-        })
+        Ok((
+            SymbolShape {
+                draw_insts: self.draw_insts,
+            },
+            SvgAnnotation {
+                elements: self.elements,
+            },
+        ))
     }
 
     fn handle_text(&mut self, start: usize, end: usize) -> Result<(), PackError> {
         let chunk = &self.source[start..end];
-        let is_text = matches!(
-            self.stack.last().map(|frame| &frame.kind),
-            Some(FrameKind::Text { .. })
-        );
-        if is_text {
-            let decoded = match decode_entities(chunk) {
-                Ok(decoded) => decoded,
-                Err((offset, message)) => return Err(self.error_at(start + offset, message)),
-            };
-            if let Some(Frame {
-                kind: FrameKind::Text { text, .. },
-                ..
-            }) = self.stack.last_mut()
-            {
-                text.push_str(&decoded);
+        if let Some(frame) = self.stack.last() {
+            match &frame.kind {
+                FrameKind::Text { .. } | FrameKind::Raw => {
+                    let decoded = match decode_entities(chunk) {
+                        Ok(decoded) => decoded,
+                        Err((offset, message)) => {
+                            return Err(self.error_at(start + offset, message))
+                        }
+                    };
+                    let element = frame.element;
+                    self.elements[element]
+                        .content
+                        .push(RawContent::Text(decoded.into_boxed_str()));
+                    return Ok(());
+                }
+                FrameKind::Group { .. } | FrameKind::Shape => {}
             }
-            return Ok(());
         }
         if chunk
             .chars()
@@ -453,15 +515,15 @@ impl<'a> SvgParser<'a> {
             align,
             color,
             id,
-            text,
         } = frame.kind
         {
+            let text = element_text(&self.elements, frame.element);
             self.draw_insts.push(DrawInst::Text {
                 pos,
                 size,
                 align,
                 id,
-                text: text.into_boxed_str(),
+                text,
                 color,
             });
         }
@@ -490,53 +552,114 @@ impl<'a> SvgParser<'a> {
         self_closing: bool,
         offset: usize,
     ) -> Result<(), PackError> {
-        let local = local_name(&raw_name).map_err(|message| self.error_at(offset, message))?;
-        if self.stack.is_empty() {
+        let is_root = self.stack.is_empty();
+        if is_root {
             if self.root_closed {
                 return Err(self.error_at(
                     offset,
                     format!("unexpected element `<{raw_name}>` after the root `<svg>` element"),
                 ));
             }
-            if local.as_ref() != "svg" {
+            if raw_name.as_ref() != "svg" {
                 return Err(self.error_at(
                     offset,
                     format!("expected root element `<svg>`, found `<{raw_name}>`"),
                 ));
             }
-        } else if local.as_ref() == "svg" {
-            return Err(self.error_at(offset, "nested `<svg>` elements are not supported"));
         }
-        let parent_style = match self.stack.last() {
-            None => Style::default(),
-            Some(Frame {
-                kind: FrameKind::Group { style },
-                ..
-            }) => *style,
-            Some(Frame {
-                kind: FrameKind::Text { .. },
-                ..
-            }) => {
-                return Err(self.error_at(
-                    offset,
-                    format!("unsupported element `<{raw_name}>` inside `<text>`"),
-                ))
-            }
-            Some(Frame {
-                kind: FrameKind::Shape,
-                name,
-            }) => {
-                return Err(self.error_at(
-                    offset,
-                    format!("element `<{name}>` cannot contain child elements"),
-                ))
+        let kind = if is_root {
+            SvgElementKind::Root
+        } else if raw_name.as_ref() == "ccineud:param" && self.root_ccineud {
+            SvgElementKind::Param
+        } else if raw_name.as_ref() == "tspan" {
+            SvgElementKind::Tspan
+        } else if raw_name.contains(':') {
+            return Err(self.error_at(offset, format!("unsupported element `<{raw_name}>`")));
+        } else {
+            match raw_name.as_ref() {
+                "svg" => {
+                    return Err(self.error_at(offset, "nested `<svg>` elements are not supported"))
+                }
+                "g" => SvgElementKind::Group,
+                "path" => SvgElementKind::Path,
+                "line" => SvgElementKind::Line,
+                "polyline" => SvgElementKind::Polyline,
+                "polygon" => SvgElementKind::Polygon,
+                "rect" => SvgElementKind::Rect,
+                "circle" => SvgElementKind::Circle,
+                "text" => SvgElementKind::Text,
+                _ => {
+                    return Err(self.error_at(offset, format!("unsupported element `<{raw_name}>`")))
+                }
             }
         };
-        if !matches!(
-            local.as_ref(),
-            "svg" | "g" | "path" | "line" | "polyline" | "polygon" | "rect" | "circle" | "text"
-        ) {
-            return Err(self.error_at(offset, format!("unsupported element `<{local}>`")));
+        let parent_kind = self.stack.last().map(|frame| &frame.kind);
+        if let Some(parent) = parent_kind {
+            match parent {
+                FrameKind::Group { .. } => {}
+                FrameKind::Shape => {
+                    let name = &self.stack.last().expect("parent exists").name;
+                    return Err(self.error_at(
+                        offset,
+                        format!("element `<{name}>` cannot contain child elements"),
+                    ));
+                }
+                FrameKind::Text { .. } => {
+                    if kind != SvgElementKind::Tspan {
+                        return Err(self.error_at(
+                            offset,
+                            format!("unsupported element `<{raw_name}>` inside `<text>`"),
+                        ));
+                    }
+                }
+                FrameKind::Raw => {
+                    if !matches!(kind, SvgElementKind::Tspan | SvgElementKind::Param) {
+                        return Err(self.error_at(
+                            offset,
+                            format!("unsupported element `<{raw_name}>` inside a metadata element"),
+                        ));
+                    }
+                }
+            }
+        }
+        let parent_style = match parent_kind {
+            None => Style::default(),
+            Some(FrameKind::Group { style }) => *style,
+            Some(_) => Style::default(),
+        };
+        let raw_attributes: Vec<RawAttribute> = attrs
+            .iter()
+            .map(|attr| RawAttribute {
+                name: attr.name.clone(),
+                value: attr.value.clone(),
+                location: self.location(attr.offset),
+            })
+            .collect();
+        let parent_element = self.stack.last().map(|frame| frame.element);
+        let element_index = self.elements.len();
+        self.elements.push(SvgElement {
+            kind,
+            attributes: raw_attributes,
+            location: self.location(offset),
+            parent: parent_element,
+            content: Vec::new(),
+            geometry: None,
+        });
+        if let Some(parent) = parent_element {
+            self.elements[parent]
+                .content
+                .push(RawContent::Child(element_index));
+        }
+        if matches!(kind, SvgElementKind::Tspan | SvgElementKind::Param) {
+            self.stack.push(Frame {
+                name: raw_name,
+                kind: FrameKind::Raw,
+                element: element_index,
+            });
+            if self_closing {
+                self.close_top();
+            }
+            return Ok(());
         }
 
         let mut style = parent_style;
@@ -555,20 +678,43 @@ impl<'a> SvgParser<'a> {
         let mut points: Vec<(f32, f32)> = Vec::new();
         let mut text_id: Option<Box<str>> = None;
 
+        let declares_ccineud = attrs
+            .iter()
+            .any(|attr| attr.name.as_ref() == "xmlns:ccineud");
         for attr in attrs {
             let attr_name = attr.name.as_ref();
             let attr_value = attr.value.as_ref();
-            if is_ignored_attribute(attr_name) {
+            if attr_name == "xmlns" {
                 continue;
+            }
+            if attr_name == "xmlns:ccineud" {
+                if !is_root {
+                    return Err(self.error_at(
+                        attr.offset,
+                        "namespace declarations are only allowed on the root `<svg>` element",
+                    ));
+                }
+                continue;
+            }
+            if attr_name.starts_with("data-") {
+                continue;
+            }
+            if attr_name.contains(':') {
+                return Err(self.error_at(
+                    attr.offset,
+                    format!("unsupported attribute `{attr_name}` on `<{raw_name}>`"),
+                ));
             }
             if let Some(handled) = apply_presentation(attr_name, attr_value, &mut style) {
                 handled.map_err(|message| self.error_at(attr.offset, message))?;
                 continue;
             }
-            match (local.as_ref(), attr_name) {
-                ("svg", "width") | ("svg", "height") | ("svg", "version") => {}
+            match (kind, attr_name) {
+                (SvgElementKind::Root, "width")
+                | (SvgElementKind::Root, "height")
+                | (SvgElementKind::Root, "version") => {}
                 (_, "id") => {
-                    if local.as_ref() == "text" {
+                    if kind == SvgElementKind::Text {
                         if attr_value.is_empty() {
                             return Err(
                                 self.error_at(attr.offset, "text element `id` must not be empty")
@@ -594,16 +740,16 @@ impl<'a> SvgParser<'a> {
                 (_, "style") => {
                     return Err(self.error_at(attr.offset, "inline `style` is not supported"));
                 }
-                ("path", "d") => {
+                (SvgElementKind::Path, "d") => {
                     path_segs = parse_path_data(attr_value).map_err(|message| {
                         self.error_at(attr.offset, format!("invalid path data: {message}"))
                     })?;
                 }
-                ("line", "x1") => x1 = self.length_attr(&attr, attr_value)?,
-                ("line", "y1") => y1 = self.length_attr(&attr, attr_value)?,
-                ("line", "x2") => x2 = self.length_attr(&attr, attr_value)?,
-                ("line", "y2") => y2 = self.length_attr(&attr, attr_value)?,
-                ("polyline", "points") | ("polygon", "points") => {
+                (SvgElementKind::Line, "x1") => x1 = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Line, "y1") => y1 = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Line, "x2") => x2 = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Line, "y2") => y2 = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Polyline, "points") | (SvgElementKind::Polygon, "points") => {
                     let values = parse_point_list(attr_value).map_err(|message| {
                         self.error_at(
                             attr.offset,
@@ -621,23 +767,23 @@ impl<'a> SvgParser<'a> {
                         .map(|pair| (pair[0], pair[1]))
                         .collect();
                 }
-                ("rect", "x") => x = self.length_attr(&attr, attr_value)?,
-                ("rect", "y") => y = self.length_attr(&attr, attr_value)?,
-                ("rect", "width") => {
+                (SvgElementKind::Rect, "x") => x = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Rect, "y") => y = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Rect, "width") => {
                     let value = self.length_attr(&attr, attr_value)?;
                     if value < 0.0 {
                         return Err(self.error_at(attr.offset, "rect width must not be negative"));
                     }
                     width = value;
                 }
-                ("rect", "height") => {
+                (SvgElementKind::Rect, "height") => {
                     let value = self.length_attr(&attr, attr_value)?;
                     if value < 0.0 {
                         return Err(self.error_at(attr.offset, "rect height must not be negative"));
                     }
                     height = value;
                 }
-                ("rect", "rx") | ("rect", "ry") => {
+                (SvgElementKind::Rect, "rx") | (SvgElementKind::Rect, "ry") => {
                     let value = self.length_attr(&attr, attr_value)?;
                     if value < 0.0 {
                         return Err(self.error_at(
@@ -652,9 +798,9 @@ impl<'a> SvgParser<'a> {
                         ));
                     }
                 }
-                ("circle", "cx") => cx = self.length_attr(&attr, attr_value)?,
-                ("circle", "cy") => cy = self.length_attr(&attr, attr_value)?,
-                ("circle", "r") => {
+                (SvgElementKind::Circle, "cx") => cx = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Circle, "cy") => cy = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Circle, "r") => {
                     let value = self.length_attr(&attr, attr_value)?;
                     if value < 0.0 {
                         return Err(
@@ -663,18 +809,23 @@ impl<'a> SvgParser<'a> {
                     }
                     radius = value;
                 }
-                ("text", "x") => x = self.length_attr(&attr, attr_value)?,
-                ("text", "y") => y = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Text, "x") => x = self.length_attr(&attr, attr_value)?,
+                (SvgElementKind::Text, "y") => y = self.length_attr(&attr, attr_value)?,
                 _ => {
                     return Err(self.error_at(
                         attr.offset,
-                        format!("unsupported attribute `{attr_name}` on `<{local}>`"),
+                        format!("unsupported attribute `{attr_name}` on `<{raw_name}>`"),
                     ))
                 }
             }
         }
+        if is_root {
+            self.root_ccineud = declares_ccineud;
+        }
+        // The root namespace declaration decides how prefixed descendants are
+        // classified; it is always parsed before any child element.
 
-        if local.as_ref() == "text" {
+        if kind == SvgElementKind::Text {
             let Some(color) = style.fill_paint() else {
                 return Err(self.error_at(
                     offset,
@@ -695,8 +846,8 @@ impl<'a> SvgParser<'a> {
                     align: style.text_anchor,
                     color,
                     id: text_id,
-                    text: String::new(),
                 },
+                element: element_index,
             };
             self.stack.push(frame);
             if self_closing {
@@ -705,10 +856,11 @@ impl<'a> SvgParser<'a> {
             return Ok(());
         }
 
-        if local.as_ref() == "svg" || local.as_ref() == "g" {
+        if is_root || kind == SvgElementKind::Group {
             let frame = Frame {
                 name: raw_name,
                 kind: FrameKind::Group { style },
+                element: element_index,
             };
             self.stack.push(frame);
             if self_closing {
@@ -717,8 +869,9 @@ impl<'a> SvgParser<'a> {
             return Ok(());
         }
 
-        match local.as_ref() {
-            "path" => {
+        match kind {
+            SvgElementKind::Path => {
+                let geometry = path_line_end(&path_segs);
                 self.draw_insts.push(DrawInst::BeginPath {
                     stroke: style.stroke_paint(),
                     fill: style.fill_paint(),
@@ -736,8 +889,9 @@ impl<'a> SvgParser<'a> {
                     }
                 }
                 self.draw_insts.push(DrawInst::EndPath);
+                self.elements[element_index].geometry = geometry;
             }
-            "line" => {
+            SvgElementKind::Line => {
                 self.draw_insts.push(DrawInst::BeginPath {
                     stroke: style.stroke_paint(),
                     fill: None,
@@ -745,10 +899,12 @@ impl<'a> SvgParser<'a> {
                 self.draw_insts.push(DrawInst::MoveTo(Vec2::new(x1, -y1)));
                 self.draw_insts.push(DrawInst::LineTo(Vec2::new(x2, -y2)));
                 self.draw_insts.push(DrawInst::EndPath);
+                self.elements[element_index].geometry =
+                    line_end(Vec2::new(x1, -y1), Vec2::new(x2, -y2));
             }
-            "polyline" | "polygon" => {
+            SvgElementKind::Polyline | SvgElementKind::Polygon => {
                 if !points.is_empty() {
-                    let close = local.as_ref() == "polygon";
+                    let close = kind == SvgElementKind::Polygon;
                     let first = points[0];
                     self.draw_insts.push(DrawInst::BeginPath {
                         stroke: style.stroke_paint(),
@@ -765,8 +921,11 @@ impl<'a> SvgParser<'a> {
                     }
                     self.draw_insts.push(DrawInst::EndPath);
                 }
+                if kind == SvgElementKind::Polyline {
+                    self.elements[element_index].geometry = polyline_line_end(&points);
+                }
             }
-            "rect" => {
+            SvgElementKind::Rect => {
                 let right = x + width;
                 let bottom = y + height;
                 if !right.is_finite() || !bottom.is_finite() {
@@ -787,7 +946,7 @@ impl<'a> SvgParser<'a> {
                     self.draw_insts.push(DrawInst::EndPath);
                 }
             }
-            "circle" => {
+            SvgElementKind::Circle => {
                 if radius > 0.0 {
                     self.draw_insts.push(DrawInst::Circle {
                         centre: Vec2::new(cx, -cy),
@@ -803,6 +962,7 @@ impl<'a> SvgParser<'a> {
         self.stack.push(Frame {
             name: raw_name,
             kind: FrameKind::Shape,
+            element: element_index,
         });
         if self_closing {
             self.close_top();
@@ -811,21 +971,94 @@ impl<'a> SvgParser<'a> {
     }
 }
 
-fn local_name(raw: &str) -> Result<Box<str>, Box<str>> {
-    match raw.split_once(':') {
-        Some((prefix, local)) => {
-            if prefix.is_empty() || local.is_empty() || local.contains(':') {
-                Err(format!("invalid qualified name `{raw}`").into_boxed_str())
-            } else {
-                Ok(Box::from(local))
-            }
-        }
-        None => Ok(Box::from(raw)),
+fn direction_of(delta: Vec2<f32>) -> Vec2<f32> {
+    let length = (delta.x * delta.x + delta.y * delta.y).sqrt();
+    if length > 0.0 && length.is_finite() {
+        Vec2::new(delta.x / length, delta.y / length)
+    } else {
+        Vec2::ZERO
     }
 }
 
-fn is_ignored_attribute(name: &str) -> bool {
-    name == "xmlns" || name.contains(':') || name.starts_with("data-")
+fn line_end(from: Vec2<f32>, to: Vec2<f32>) -> Option<LineEnd> {
+    if !to.x.is_finite() || !to.y.is_finite() {
+        return None;
+    }
+    Some(LineEnd {
+        position: to,
+        direction: direction_of(to - from),
+    })
+}
+
+fn path_line_end(segs: &[PathSeg]) -> Option<LineEnd> {
+    let last_move = segs
+        .iter()
+        .rposition(|seg| matches!(seg, PathSeg::Move(..)))?;
+    let mut current: Option<Vec2<f32>> = None;
+    let mut last_position: Option<Vec2<f32>> = None;
+    let mut last_direction = Vec2::ZERO;
+    for seg in &segs[last_move..] {
+        let (x, y) = match *seg {
+            PathSeg::Move(x, y) | PathSeg::Line(x, y) => (x, y),
+        };
+        let next = Vec2::new(x, -y);
+        if let PathSeg::Line(..) = seg {
+            if let Some(previous) = current {
+                let delta = next - previous;
+                if delta.x != 0.0 || delta.y != 0.0 {
+                    last_direction = direction_of(delta);
+                }
+            }
+        }
+        current = Some(next);
+        last_position = Some(next);
+    }
+    last_position.map(|position| LineEnd {
+        position,
+        direction: last_direction,
+    })
+}
+
+fn polyline_line_end(points: &[(f32, f32)]) -> Option<LineEnd> {
+    let last = *points.last()?;
+    let position = Vec2::new(last.0, -last.1);
+    let direction = if points.len() >= 2 {
+        let previous = points[points.len() - 2];
+        direction_of(position - Vec2::new(previous.0, -previous.1))
+    } else {
+        Vec2::ZERO
+    };
+    Some(LineEnd {
+        position,
+        direction,
+    })
+}
+
+fn element_text(elements: &[SvgElement], root: usize) -> Box<str> {
+    let mut text = String::new();
+    let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+    loop {
+        let Some((index, position)) = stack.last_mut().map(|(index, position)| (*index, position))
+        else {
+            break;
+        };
+        let Some(content) = elements[index].content.get(*position) else {
+            stack.pop();
+            continue;
+        };
+        *position += 1;
+        let child = match content {
+            RawContent::Text(value) => {
+                text.push_str(value);
+                None
+            }
+            RawContent::Child(child) => Some(*child),
+        };
+        if let Some(child) = child {
+            stack.push((child, 0));
+        }
+    }
+    text.into_boxed_str()
 }
 
 fn is_xml_whitespace(byte: u8) -> bool {
@@ -1624,7 +1857,7 @@ mod tests {
     #[test]
     fn asset_trait_uses_the_svg_extension_and_parser() {
         assert_eq!(SymbolShape::EXTENSION, ".svg");
-        let shape = SymbolShape::parse_asset(b"<svg/>", PATH).unwrap();
+        let (shape, _) = SymbolShape::parse_asset(b"<svg/>", PATH).unwrap();
         assert!(shape.draw_insts.is_empty());
     }
 
@@ -1661,7 +1894,6 @@ mod tests {
             "<svg><mask id=\"m\"/></svg>",
             "<svg><filter id=\"f\"/></svg>",
             "<svg><symbol id=\"s\"/></svg>",
-            "<svg><text>a<tspan>b</tspan></text></svg>",
             "<svg><g><svg/></g></svg>",
         ] {
             assert!(
@@ -1738,5 +1970,80 @@ mod tests {
         assert_eq!(location.file.as_ref(), "symbols/bad.svg");
         assert_eq!((location.line, location.column), (1, 1));
         assert!(error.message.contains("UTF-8"));
+    }
+
+    #[test]
+    fn annotations_retain_data_attributes_parameters_tspans_and_geometry_summaries() {
+        use super::parse_svg_annotation;
+        use crate::annotation::{RawContent, SvgElementKind};
+        use ccineud_util::math::Vec2;
+
+        let source = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:ccineud="urn:ccineud">
+  <ccineud:param name="closed" type="bool"/>
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 2 3 L 2 -3" fill="none" stroke="#000"/>
+  <text id="t" x="0" y="0">A<tspan data-l10n="key">B</tspan>C</text>
+</svg>"##;
+        let (shape, annotation) =
+            parse_svg_annotation(source.as_bytes(), PATH).expect("SVG parses");
+        let param = annotation
+            .elements
+            .iter()
+            .find(|element| element.kind == SvgElementKind::Param)
+            .expect("parameter element");
+        assert_eq!(param.parent, Some(0));
+        assert_eq!(param.attributes.len(), 2);
+        assert_eq!(param.attributes[0].name.as_ref(), "name");
+        let port = annotation
+            .elements
+            .iter()
+            .find(|element| element.kind == SvgElementKind::Path)
+            .expect("path element");
+        assert_eq!(port.attributes.len(), 6);
+        assert!(port
+            .attributes
+            .iter()
+            .any(|attr| attr.name.as_ref() == "data-port"));
+        let end = port.geometry.expect("geometry summary");
+        assert_eq!(end.position, Vec2::new(2.0, 3.0));
+        assert_eq!(end.direction, Vec2::new(0.0, 1.0));
+        let text = annotation
+            .elements
+            .iter()
+            .find(|element| element.kind == SvgElementKind::Text)
+            .expect("text element");
+        assert!(matches!(&text.content[0], RawContent::Text(value) if value.as_ref() == "A"));
+        assert!(matches!(&text.content[1], RawContent::Child(_)));
+        assert!(matches!(&text.content[2], RawContent::Text(value) if value.as_ref() == "C"));
+        let tspan = annotation
+            .elements
+            .iter()
+            .find(|element| element.kind == SvgElementKind::Tspan)
+            .expect("tspan element");
+        assert_eq!(tspan.attributes[0].name.as_ref(), "data-l10n");
+        let text_inst = shape
+            .draw_insts
+            .iter()
+            .find_map(|inst| match inst {
+                DrawInst::Text { text, .. } => Some(text.as_ref()),
+                _ => None,
+            })
+            .expect("text instruction");
+        assert_eq!(text_inst, "ABC");
+
+        assert!(parse_svg_annotation(
+            b"<svg><ccineud:param name=\"x\" type=\"bool\"/></svg>",
+            PATH
+        )
+        .is_err());
+        assert!(parse_svg_annotation(
+            b"<svg xmlns:ccineud=\"urn:x\"><x:param name=\"x\"/></svg>",
+            PATH
+        )
+        .is_err());
+        assert!(parse_svg_annotation(
+            b"<svg xmlns:other=\"urn:x\"><path d=\"M0 0 L1 1\" other:foo=\"1\"/></svg>",
+            PATH
+        )
+        .is_err());
     }
 }

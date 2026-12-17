@@ -11,6 +11,7 @@
 //! `ccineud-common`, which depends on this crate. This crate never depends on
 //! `ccineud-common` and performs no filesystem or network I/O.
 
+pub mod annotation;
 pub mod asset;
 pub mod error;
 pub mod geometry;
