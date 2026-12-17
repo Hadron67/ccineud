@@ -2443,26 +2443,16 @@ impl ParamRow {
                     .as_ref()
                     .and_then(Value::as_f64)
                     .filter(|value| value.is_finite());
-                let range = match (min, max) {
-                    (Some(min), Some(max)) if max > min => Some((min, max)),
-                    _ => None,
-                };
                 let current = value.as_f64();
-                if let Some((min, max)) = range {
-                    row.bar.min = min;
-                    row.bar.max = max;
-                    row.bar.step = (max - min) / 1000.0;
-                } else {
-                    row.bar.min = 0.0;
-                    row.bar.max = 1.0;
-                    row.bar.step = 0.0;
-                }
+                let (min, max) = float_range(param, min, max);
+                row.bar.min = min;
+                row.bar.max = max;
+                row.bar.step = (max - min) / 1000.0;
                 if !frozen && !row.bar.dragging {
                     row.bar.value = current.unwrap_or(f64::NAN);
                     row.bar.commit = None;
                 }
-                row.bar.enabled =
-                    editable && range.is_some() && current.is_some_and(f64::is_finite);
+                row.bar.enabled = editable && current.is_some_and(f64::is_finite);
                 row.update_value();
             }
             ParamRow::Integer(row) => row.sync(param, &title, unit, value, editable, frozen),
@@ -2679,6 +2669,43 @@ fn format_value(value: &Value) -> String {
         }
         Value::Text(text) => text.to_string(),
         Value::Matrix { rows, cols, .. } => format!("{rows}×{cols} 矩阵"),
+    }
+}
+
+/// Editing range of a float seek bar.
+///
+/// A complete declared range is authoritative. When content omits an endpoint,
+/// the bar still needs a finite range, so the missing side is derived from the
+/// default value instead of disabling the control. Built-in numeric parameters
+/// declare both bounds; this fallback keeps older or partially described packs
+/// editable.
+fn float_range(param: &ParamDef, min: Option<f64>, max: Option<f64>) -> (f64, f64) {
+    if let (Some(min), Some(max)) = (min, max) {
+        if max > min {
+            return (min, max);
+        }
+    }
+    let default = param
+        .default
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let scale = default.abs().max(1.0);
+    let mut span = scale * 10.0;
+    if !span.is_finite() {
+        span = 10.0;
+    }
+    let (min, max) = match (min, max) {
+        (Some(min), _) => (min, min + span),
+        (None, Some(max)) => (max - span, max),
+        (None, None) if default > 0.0 => (0.0, default * 10.0),
+        (None, None) if default < 0.0 => (default * 10.0, 0.0),
+        (None, None) => (-span, span),
+    };
+    if min.is_finite() && max.is_finite() && max > min {
+        (min, max)
+    } else {
+        (-span, span)
     }
 }
 
@@ -3150,9 +3177,10 @@ impl DeleteDialog {
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_state_label, DeleteDialog, DeleteTarget, ElementControls, GameEventContext, GamePage,
-        GameScreen, GameScreenData, LineControls, NewDocumentForm, ObjectPanelControls, ParamRow,
-        PendingKind, SavesList, Shell, ShellCtx, ShellState, WELCOME_TITLE,
+        float_range, merge_state_label, DeleteDialog, DeleteTarget, ElementControls,
+        GameEventContext, GamePage, GameScreen, GameScreenData, LineControls, NewDocumentForm,
+        ObjectPanelControls, ParamRow, PendingKind, SavesList, Shell, ShellCtx, ShellState,
+        WELCOME_TITLE,
     };
     use ccineud_common::expression::{Function, FunctionType, Inst, Type, Value};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
@@ -6250,13 +6278,37 @@ mod tests {
             panic!("an unbounded float still has a float row");
         };
         assert_eq!(free.header.value.text, "0.500");
-        assert!(!free.bar.enabled, "an unbounded float cannot have a range");
+        assert!(free.bar.enabled, "an unbounded float still gets a range");
+        assert_eq!(
+            (free.bar.min, free.bar.max),
+            (0.0, 5.0),
+            "the fallback range is based on the default value"
+        );
 
         let ParamRow::ReadOnly(note) = &rows[4] else {
             panic!("text uses a read-only row");
         };
         assert_eq!(note.name.child.text, "note");
         assert_eq!(note.value.text, "note");
+    }
+
+    #[test]
+    fn a_float_without_complete_bounds_still_gets_an_editing_range() {
+        let param = |default: f64| ParamDef {
+            name: Str::Static("value"),
+            display_name: RegistryKey::from_lit("l10n.test.value"),
+            typ: Type::F64,
+            default: Value::F64(default),
+            min: None,
+            max: None,
+            unit: None,
+        };
+        assert_eq!(float_range(&param(0.0), None, None), (-10.0, 10.0));
+        assert_eq!(float_range(&param(2.0), None, None), (0.0, 20.0));
+        assert_eq!(float_range(&param(-2.0), None, None), (-20.0, 0.0));
+        assert_eq!(float_range(&param(0.0), Some(0.0), None), (0.0, 10.0));
+        assert_eq!(float_range(&param(0.0), None, Some(1.0)), (-9.0, 1.0));
+        assert_eq!(float_range(&param(1.0), Some(0.0), Some(10.0)), (0.0, 10.0));
     }
 
     #[test]
