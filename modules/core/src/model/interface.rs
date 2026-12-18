@@ -371,7 +371,8 @@ pub(super) fn generator_fill_spec(generator: &Generator, spec: &mut ElementSpec)
         ));
     }
     spec.freq = Some(super::FreqReport {
-        measure: 0,
+        slot: 1,
+        scale: generator.p as f64,
         weight: generator.freq_weight,
     });
     spec.snapshot
@@ -540,6 +541,9 @@ pub(super) fn generator_outputs<'a>(generator: &Generator, ctx: OutputCtx<'a>) -
 // ---------------------------------------------------------------------------
 
 /// Average-value voltage-source converter.
+///
+/// The converter is grid-following: its AC current follows the measured bus
+/// voltage, so it has no frequency of its own and declares no frequency report.
 ///
 /// The state is the DC-voltage PI integrator `x_I` and the filtered active
 /// power `P`; the per-phase AC current and the DC current are interface
@@ -858,6 +862,9 @@ fn ratio_sensitivities(
 // ---------------------------------------------------------------------------
 
 /// Quasi-steady line-commutated converter.
+///
+/// The converter is grid-following: its AC current follows the measured bus
+/// voltage, so it has no frequency of its own and declares no frequency report.
 ///
 /// The rectifier controls the DC current with a PI integrator `x_r` and a
 /// smoothly limited firing angle; the inverter holds the extinction angle at

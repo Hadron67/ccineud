@@ -344,7 +344,7 @@ fn the_frequency_update_records_the_ac_blocks() {
     let (netlist, generator) = generator_circuit(OMEGA_50);
     let mut config = test_config();
     // The machine spins at the rated frequency while the reference starts near
-    // standstill, so the first real update changes `omega`.
+    // zero, so the update changes `omega`.
     config.initial_omega = 1.0;
     // Keep the DC block alive so the test can tell the channels apart.
     config.init = InitialPlan {
@@ -360,7 +360,7 @@ fn the_frequency_update_records_the_ac_blocks() {
     let mut world = Circuit::new(config);
     world.load(netlist).expect("loads");
     advance_for_1e3(&mut world, 2e-3);
-    world.update_omega(1e-3);
+    world.update_omega();
     assert!(world.state().omega > 1.0 && world.state().omega.is_finite());
     assert_eq!(
         world.dirty.block(0, Channel::Ac),

@@ -1502,15 +1502,13 @@ mod tests {
     }
 
     #[test]
-    fn reported_frequency_uses_the_measurement_envelope() {
-        let mut config = test_config();
-        config.initial_omega = 1.0;
-        let mut world = Circuit::new(config);
+    fn reported_frequency_reads_the_declared_interface_unknown() {
+        let mut world = Circuit::new(test_config());
         let g = world.add_node();
         world.set_preferred_reference(g, true);
         let a = world.add_node();
         let generator = world.add_element(ElementData::generator(Generator::new(
-            1, 1.0, 1, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+            1, 1.0, 2, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
         )));
         world.connect(generator, 0, a);
         world.connect(generator, 1, g);
@@ -1518,16 +1516,14 @@ mod tests {
         world.connect(resistor, 0, a);
         world.connect(resistor, 1, g);
         world.finish_edits().unwrap();
-        step(&mut world, 0.01);
-        let frequency = crate::run::reported_frequency(
-            &world.compiled,
-            &world.workspace.y_scratch,
-            &world.workspace.y_prev,
-            world.state.omega,
-            0.01,
-        )
-        .expect("generator reports");
-        assert!((frequency - 1.0).abs() < 1e-6);
+        let slots = &world.compiled.elements[generator.index() as usize]
+            .as_ref()
+            .expect("generator compiled")
+            .slots;
+        world.state.u[slots.u.start as usize + 1] = 2.5;
+        let frequency = crate::run::reported_frequency(&world.compiled, &world.state.u)
+            .expect("generator reports");
+        assert!((frequency - 5.0).abs() < 1e-12);
     }
 
     #[test]

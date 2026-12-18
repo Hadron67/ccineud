@@ -446,7 +446,11 @@ fn same_measure_target(a: MeasureTarget, b: MeasureTarget) -> bool {
 fn same_freq(a: Option<FreqReport>, b: Option<FreqReport>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => x.measure == y.measure && x.weight.to_bits() == y.weight.to_bits(),
+        (Some(x), Some(y)) => {
+            x.slot == y.slot
+                && x.scale.to_bits() == y.scale.to_bits()
+                && x.weight.to_bits() == y.weight.to_bits()
+        }
         _ => false,
     }
 }

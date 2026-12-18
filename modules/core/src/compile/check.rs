@@ -29,10 +29,11 @@
 //!   voltage-definition edges (potential connectivity); ideal-voltage-source
 //!   and zero-impedance loops are searched per block, using only the marked
 //!   edges.
-//! * **Ownership** — measurements and frequency reports may only be declared by
-//!   elements with an interface side (otherwise `y` would have no consumer);
-//!   output columns may be declared by any element; measurement channels,
-//!   node pairs and group currents must exist.
+//! * **Ownership** — measurements may only be declared by elements with an
+//!   interface side (otherwise `y` would have no consumer); frequency reports
+//!   name an existing interface-unknown slot and a finite scale; output columns
+//!   may be declared by any element; measurement channels, node pairs and group
+//!   currents must exist.
 //!
 //! Two channels generate the same voltage-difference graph, so the potential
 //! connectivity and the loop checks run once. A skipped block is not checked at
@@ -377,12 +378,20 @@ fn check_measure_declarations(diagnostics: &mut Diagnostics, id: Id<Element>, sp
         }
     }
     if let Some(freq) = spec.freq {
-        if freq.measure as usize >= spec.measures.len() {
+        if freq.slot >= spec.interface_slots() {
             push_element_error(
                 diagnostics,
                 id,
                 IssueCode::InvalidElement,
-                "frequency report references a non-existent measurement",
+                "frequency report references a non-existent interface unknown",
+            );
+        }
+        if !freq.scale.is_finite() {
+            push_element_error(
+                diagnostics,
+                id,
+                IssueCode::InvalidElement,
+                "frequency report scale must be finite",
             );
         }
         if !freq.weight.is_finite() || freq.weight < 0.0 {
@@ -813,5 +822,41 @@ impl Dsu {
         if self.rank[root_a as usize] == self.rank[root_b as usize] {
             self.rank[root_a as usize] += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_measure_declarations;
+    use crate::diag::{Diagnostics, IssueCode};
+    use crate::model::spec::{ElementSpec, FreqReport, InterfaceUnknown};
+    use crate::model::Element;
+    use ccineud_util::id::Id;
+
+    fn frequency_diagnostics(slot: u32, scale: f64, weight: f64) -> Diagnostics {
+        let mut spec = ElementSpec::new();
+        spec.unknowns.push(InterfaceUnknown::real("omega"));
+        spec.freq = Some(FreqReport {
+            slot,
+            scale,
+            weight,
+        });
+        let mut diagnostics = Diagnostics::new();
+        check_measure_declarations(&mut diagnostics, Id::<Element>::new(0), &spec);
+        diagnostics
+    }
+
+    #[test]
+    fn frequency_report_must_reference_an_interface_unknown_with_finite_scale() {
+        assert!(frequency_diagnostics(0, 2.0, 1.0).is_empty());
+        assert!(frequency_diagnostics(1, 2.0, 1.0)
+            .iter()
+            .any(|diagnostic| diagnostic.code == IssueCode::InvalidElement));
+        assert!(frequency_diagnostics(0, f64::NAN, 1.0)
+            .iter()
+            .any(|diagnostic| diagnostic.code == IssueCode::InvalidElement));
+        assert!(frequency_diagnostics(0, 2.0, -1.0)
+            .iter()
+            .any(|diagnostic| diagnostic.code == IssueCode::InvalidElement));
     }
 }

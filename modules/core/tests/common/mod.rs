@@ -27,9 +27,6 @@
 //!   so the first discrete step response lags the continuous solution by about
 //!   half a step. Transient tolerances are set accordingly (or the step is made
 //!   smaller).
-//! * **Frequency estimate** — the envelope difference over one step is biased
-//!   when the amplitude changes quickly; startup tests use a frequency near the
-//!   machine speed and a looser tolerance, then tighten after settling.
 //! * **VSC DC precharge** —
 //!   $z_{\text{dc}} = (P - P_{\text{loss}})/U_{\text{dc}}$ is singular at zero
 //!   DC voltage, so a single-station test precharges the DC bus through the

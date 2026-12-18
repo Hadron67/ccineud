@@ -338,10 +338,17 @@ impl MeasureSpec {
 }
 
 /// Optional frequency report used by the reference-frequency update.
+///
+/// The report names one interface unknown whose scaled value is the element's
+/// absolute angular frequency: `scale * u[slot]`. The element chooses what to
+/// report; passive elements and elements whose AC quantities only follow the
+/// network do not declare one.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FreqReport {
-    /// Index into the element's `measures`.
-    pub measure: u32,
+    /// Real slot inside the element's interface unknowns.
+    pub slot: u32,
+    /// Multiplier from the unknown to the absolute angular frequency.
+    pub scale: f64,
     /// Weight in the weighted average.
     pub weight: f64,
 }

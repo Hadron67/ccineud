@@ -15,8 +15,8 @@
 //! 3. run the step kernel, which commits all of its writes or none;
 //! 4. decrement the frequency countdown by `dt` and clamp it at zero; when it is
 //!    due (within `1e-12 * interval`), compute the weighted reference frequency
-//!    from the committed measurements, install it, mark the AC blocks numeric,
-//!    and re-arm the countdown.
+//!    from the committed interface unknowns, install it, mark the AC blocks
+//!    numeric, and re-arm the countdown.
 //!
 //! `phi` is advanced inside the kernel by the `omega` at the start of the step.
 //! A frequency update therefore affects the next step, not the one that
@@ -75,20 +75,14 @@ impl Circuit {
         self.state.omega_update_in = (self.state.omega_update_in - dt).max(0.0);
         let tolerance = 1e-12 * self.config.omega_update_interval;
         if self.state.omega_update_in <= tolerance {
-            self.update_omega(dt);
+            self.update_omega();
         }
         Ok(())
     }
 
     /// Weighted reference-frequency update; only the AC channel is affected.
-    pub(super) fn update_omega(&mut self, dt: f64) {
-        if let Some(omega) = reported_frequency(
-            &self.compiled,
-            &self.workspace.y_scratch,
-            &self.workspace.y_prev,
-            self.state.omega,
-            dt,
-        ) {
+    pub(super) fn update_omega(&mut self) {
+        if let Some(omega) = reported_frequency(&self.compiled, &self.state.u) {
             if omega != self.state.omega {
                 self.state.omega = omega;
                 // A frequency change only redoes the AC coefficients; the

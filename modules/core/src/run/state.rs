@@ -55,13 +55,13 @@
 //!
 //! # Reference frequency
 //!
-//! The frequency samples are the declared `FreqReport` entries: the measured
-//! envelope at the report's measurement slot, with the element-supplied weight.
-//! A zero envelope (stopped machine or open phase) is skipped. The reported
-//! frequency at an update is $\omega + \operatorname{Im}(\dot A/A)$ from this and
-//! the previous
-//! measurement, and the new reference frequency is the weighted average over all
-//! reports; with no reports `omega` is unchanged.
+//! The frequency samples are the declared `FreqReport` entries: one interface
+//! unknown at the report's slot multiplied by its scale, with the
+//! element-supplied weight. The samples are absolute angular frequencies (for a
+//! generator, $p\Omega$), not frequencies relative to the reference frame, and
+//! they need no history. Non-finite samples are skipped, and the reference
+//! frequency is the weighted average over all reports; with no reports `omega`
+//! is unchanged.
 
 use crate::compile::Compiled;
 use crate::config::{Config, InitTarget, InitialPlan, Segment};
@@ -562,9 +562,7 @@ pub fn validate_initial_plan_lenient(compiled: &Compiled, plan: &InitialPlan) ->
 pub struct FreqSample {
     /// Element that declared the report.
     pub element: Id<Element>,
-    /// Index into the element's measurements.
-    pub measure: u32,
-    /// Extrapolated absolute angular frequency of the measurement.
+    /// Absolute angular frequency reported by the element.
     pub frequency: f64,
     /// Weight of this report in the weighted average.
     pub weight: f64,
@@ -572,54 +570,26 @@ pub struct FreqSample {
 
 /// Collects the per-element frequency reports of the current step.
 ///
-/// The reports are read from the measurement vectors of the current and the
-/// previous step. A report is skipped when its measurement envelope is
-/// (numerically) zero — its frequency is then undefined — or when the
-/// extrapolated frequency or the weight is not finite. The list is ordered by
-/// `Id<Element>`.
-pub fn frequency_samples(
-    compiled: &Compiled,
-    y: &[f64],
-    y_prev: &[f64],
-    omega: f64,
-    dt: f64,
-) -> Vec<FreqSample> {
+/// The reports read their interface unknown from `u`. A report is skipped when
+/// the referenced slot is missing or the reported frequency or weight is not
+/// finite. The list is ordered by `Id<Element>`.
+pub fn frequency_samples(compiled: &Compiled, u: &[f64]) -> Vec<FreqSample> {
     let mut samples = Vec::new();
-    if !(dt > 0.0) {
-        return samples;
-    }
     for (index, element) in compiled.elements.iter().enumerate() {
         let Some(element) = element else { continue };
         let Some(report) = element.freq else {
             continue;
         };
-        let Some(offset) = element
-            .measure_y_offsets
-            .get(report.measure as usize)
-            .copied()
-        else {
+        let slot = element.slots.u.start as usize + report.slot as usize;
+        let Some(value) = u.get(slot).copied() else {
             continue;
         };
-        let slot = element.slots.y.start as usize + offset as usize;
-        let current = Complex64::new(
-            y.get(slot).copied().unwrap_or(0.0),
-            y.get(slot + 1).copied().unwrap_or(0.0),
-        );
-        let previous = Complex64::new(
-            y_prev.get(slot).copied().unwrap_or(0.0),
-            y_prev.get(slot + 1).copied().unwrap_or(0.0),
-        );
-        if current.abs() < 1e-12 {
-            continue;
-        }
-        let derivative = (current - previous).scale(1.0 / dt);
-        let frequency = omega + (derivative / current).im;
+        let frequency = report.scale * value;
         if !frequency.is_finite() || !report.weight.is_finite() {
             continue;
         }
         samples.push(FreqSample {
             element: Id::<Element>::new(index as u32),
-            measure: report.measure,
             frequency,
             weight: report.weight,
         });
@@ -645,14 +615,8 @@ pub fn weighted_frequency(samples: &[FreqSample]) -> Option<f64> {
 ///
 /// Returns the new angular frequency, or `None` when no element reports (the
 /// frequency then stays unchanged).
-pub fn reported_frequency(
-    compiled: &Compiled,
-    y: &[f64],
-    y_prev: &[f64],
-    omega: f64,
-    dt: f64,
-) -> Option<f64> {
-    weighted_frequency(&frequency_samples(compiled, y, y_prev, omega, dt))
+pub fn reported_frequency(compiled: &Compiled, u: &[f64]) -> Option<f64> {
+    weighted_frequency(&frequency_samples(compiled, u))
 }
 
 /// New node index -> old handle, when compacting.

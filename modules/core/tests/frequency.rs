@@ -9,13 +9,14 @@
 //! * a steady machine does not drift; two machines at different speeds give the
 //!   equal-weight average; `freq_weight` changes that average; no reports leave
 //!   `omega` bit-identical;
-//! * a machine starting from standstill follows $p\Omega$; a zero envelope
-//!   (stopped machine) and an open reported phase are skipped;
+//! * a machine starting from standstill follows $p\Omega$; a stopped machine
+//!   reports its zero speed and an open phase does not hide the report;
 //! * an update only rebuilds the AC blocks; $\phi$ uses the step-start $\omega$;
 //!   `reset` restores the rated frequency and a replay is bit-identical;
-//! * an update interval shorter than one step is degenerate but safe: the first
-//!   step has no phase history and returns the old `omega` without producing
-//!   garbage.
+//! * an update interval shorter than one step reports the current speed on the
+//!   first step;
+//! * a three-phase generator-transformer-load chain keeps the reference on the
+//!   rotor speed instead of drifting or going negative.
 //!
 //! See [`ccineud_core::run`] for the state/initialization contract and
 //! [`ccineud_core::world::advance`] for the countdown.
@@ -23,12 +24,13 @@
 mod common;
 
 use ccineud_core::config::{Config, InitTarget, InitialPlan, InitialValue, Segment};
+use ccineud_core::linalg::Mat;
 use ccineud_core::model::{Element, ElementData, Generator, Netlist};
 use ccineud_core::world::Circuit;
 use ccineud_util::id::Id;
 use common::{
     advance_for, assert_close, assert_finite, config_at, generator_columns, loaded, step,
-    CircuitBuilder, OMEGA_50,
+    CircuitBuilder, OMEGA_50, TAU,
 };
 
 fn omega_plan(generator: Id<Element>, omega: f64) -> InitialPlan {
@@ -75,12 +77,8 @@ fn steady_generator_keeps_the_reference_frequency() {
     assert_close(state.omega, omega_e, 1e-5, "reference frequency");
 }
 
-/// A machine starting from standstill: the reference frequency must follow the
-/// measured stator frequency, which rises with the rotor.
-///
-/// The rated frequency is deliberately close to the machine's no-load speed so
-/// that the per-step envelope derivative is not dominated by the frame
-/// rotation: the estimator assumes a slowly varying envelope.
+/// A machine starting from standstill: the reference frequency follows its
+/// electrical speed, which rises with the rotor.
 #[test]
 fn generator_startup_moves_the_reference_frequency() {
     let rated = 5.0;
@@ -214,10 +212,9 @@ fn frequency_weights_shift_the_average() {
     assert_close(world.state().omega, 500.0 / 3.0, 2e-2, "weighted average");
 }
 
-/// A machine at standstill has a zero envelope: there is nothing to measure, so
-/// the reference frequency stays where it was.
+/// A machine at standstill reports its zero speed; the reference follows it.
 #[test]
-fn zero_envelope_is_skipped() {
+fn standstill_machine_reports_zero_speed() {
     let rated = OMEGA_50;
     let (circuit, generator) = generator_circuit(rated);
     let mut config = config_at(1e-3, rated);
@@ -225,7 +222,7 @@ fn zero_envelope_is_skipped() {
     config.init = omega_plan(generator, 0.0);
     let mut world = loaded(circuit.netlist, config);
     advance_for(&mut world, 1e-3, 0.03);
-    assert_eq!(world.state().omega, rated);
+    assert_eq!(world.state().omega, 0.0);
     assert_finite(&mut world, "standstill");
 }
 
@@ -303,12 +300,12 @@ fn world_from(netlist: Netlist, config: Config) -> Circuit {
     world
 }
 
-/// An open phase zero hides the reported measurement; the update is skipped.
+/// The frequency report does not depend on the stator current.
 ///
-/// Phase zero is still connected to its own (load-free) bus and to the neutral,
-/// so the machine keeps one island; only its stator current is zero.
+/// Phase zero is connected to an open bus, so its stator current is zero while
+/// the rotor still turns; the reference frequency must still follow the rotor.
 #[test]
-fn open_reported_phase_skips_the_update() {
+fn open_phase_does_not_hide_the_report() {
     let rated = OMEGA_50;
     let mut circuit = CircuitBuilder::new();
     let g = circuit.ground();
@@ -333,29 +330,106 @@ fn open_reported_phase_skips_the_update() {
     config.init = omega_plan(generator, 200.0);
     let mut world = loaded(circuit.netlist, config);
     advance_for(&mut world, 1e-3, 0.03);
-    assert_eq!(world.state().omega, rated);
+    assert_close(world.state().omega, 200.0, 1e-3, "open-phase report");
     assert_finite(&mut world, "open phase");
 }
 
-/// An update interval shorter than one step still behaves: the first report has
-/// no phase history, so it returns the pre-update reference frequency.
+/// An update interval shorter than one step reports the current speed on the
+/// first step; the report needs no history.
 #[test]
-fn update_interval_shorter_than_a_step_is_degenerate_but_safe() {
+fn update_interval_shorter_than_a_step_reports_the_current_speed() {
     let rated = OMEGA_50;
     let (circuit, generator) = generator_circuit(200.0);
     let mut config = config_at(0.01, rated);
     config.omega_update_interval = 0.005;
     config.init = omega_plan(generator, 200.0);
     let mut world = loaded(circuit.netlist, config);
-    let before = world.state().omega;
     step(&mut world, 0.01);
-    let after = world.state().omega;
+    assert_close(world.state().omega, 200.0, 1e-3, "first report");
+    assert_finite(&mut world, "short interval");
+}
+
+/// A three-phase generator feeding a Dyn11 transformer and three loads must
+/// keep the reference frequency on the generator's electrical speed.
+///
+/// The transformer and the loads (48 Ω ∥ 0.1 F) make the stator current a mix
+/// of modes, and the machine starts from rest with a 50 Hz reference. The
+/// reference must follow the rotor without drifting or going negative.
+#[test]
+fn three_phase_transformer_chain_tracks_the_rotor_frequency() {
+    let mut circuit = CircuitBuilder::new();
+    let g = circuit.ground();
+    let neutral = circuit.node();
+    let generator = circuit.element(ElementData::generator(Generator::new(
+        3, 1.0, 2, 1.0, 0.44, 0.56, 7.42, 0.0, 50.8,
+    )));
+    let mut primary = [neutral; 3];
+    for k in 0..3u32 {
+        let bus = circuit.node();
+        primary[k as usize] = bus;
+        circuit.connect(generator, 2 * k, bus);
+        circuit.connect(generator, 2 * k + 1, neutral);
+    }
+    circuit.resistor(0.0, neutral, g);
+
+    let ratio = 10.0f64;
+    let leakage = 0.05;
+    let referred = ratio * 3.0f64.sqrt();
+    let primary_l0 = referred * referred * (1.0 + leakage);
+    let secondary_l0 = 1.0 + leakage;
+    let rows = [
+        [primary_l0, 0.0, 0.0, referred, 0.0, 0.0],
+        [0.0, primary_l0, 0.0, 0.0, referred, 0.0],
+        [0.0, 0.0, primary_l0, 0.0, 0.0, referred],
+        [referred, 0.0, 0.0, secondary_l0, 0.0, 0.0],
+        [0.0, referred, 0.0, 0.0, secondary_l0, 0.0],
+        [0.0, 0.0, referred, 0.0, 0.0, secondary_l0],
+    ];
+    let l0 =
+        Mat::from_rows(&[&rows[0], &rows[1], &rows[2], &rows[3], &rows[4], &rows[5]]).expect("6x6");
+    let transformer = circuit.element(ElementData::mutual_network(vec![0.0; 6], 1.0, l0));
+    let secondary_neutral = circuit.node();
+    let secondary = [circuit.node(), circuit.node(), circuit.node()];
+    let pairs = [
+        (primary[0], primary[1]),
+        (primary[1], primary[2]),
+        (primary[2], primary[0]),
+        (secondary[0], secondary_neutral),
+        (secondary[1], secondary_neutral),
+        (secondary[2], secondary_neutral),
+    ];
+    for (port, (a, b)) in pairs.into_iter().enumerate() {
+        circuit.connect(transformer, 2 * port as u32, a);
+        circuit.connect(transformer, 2 * port as u32 + 1, b);
+    }
+
+    let load_neutral = circuit.node();
+    for bus in secondary {
+        circuit.resistor(48.0, bus, load_neutral);
+        circuit.capacitor(0.1, bus, load_neutral);
+    }
+
+    let mut config = config_at(0.01, OMEGA_50);
+    config.omega_update_interval = 0.1;
+    let mut world = loaded(circuit.netlist, config);
+    for _ in 0..500 {
+        step(&mut world, 0.01);
+        let omega = world.state().omega;
+        assert!(omega.is_finite());
+        assert!(
+            omega >= 0.0,
+            "reference frequency {omega} rad/s became negative"
+        );
+    }
+    let (_, _, omega_e, _, _) = generator_columns(&mut world, generator);
     assert!(
-        (after - before).abs() < 1e-9,
-        "a one-step interval must not invent a frequency: {before} -> {after}"
+        TAU * 8.8 < omega_e && omega_e < TAU * 9.2,
+        "electrical speed {omega_e}"
     );
-    // After a few steps the phase drift is measurable and the report is good.
-    step(&mut world, 0.01);
-    step(&mut world, 0.01);
-    assert_close(world.state().omega, 200.0, 0.15, "third report");
+    assert_close(
+        world.state().omega,
+        omega_e,
+        0.01,
+        "reference follows the rotor",
+    );
 }
