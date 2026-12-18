@@ -1,5 +1,29 @@
 # 实施进度
 
+## 本轮：合并时跳过非主端口绘制
+
+### 状态
+
+- `ccineud-resources`：
+  - `DrawInst` 新增唯一的条件跳转指令 `BrIfMerged { cond, target }`：`cond` 是按模型端口组下标判定的合并状态，`target` 为绝对指令下标，`draw_insts.len()` 表示回放结束。没有增加无条件跳转指令，当前只用于“条件成立就跳过完整元素”的绘制。
+  - 指令只在端口组合并未闭合时生效语义；解码后校验分支与目标均为向前目标、位于未打开路径的指令边界、允许目标等于指令表末尾，非法流按 `Malformed` 拒绝。标签编码在 `Text` 之后新增 6。
+  - SVG 解析在标注的绘制元素上记录其生成的指令区间（`SvgElement.drawing`），不读取 `data-*` 语义、不改变生成的指令。
+- `ccineud-common`：
+  - 单线图模型组装在确定主端口后，为每个非主端口元素的完整指令区间插入一条 `BrIfMerged`，目标指向区间之后；主端口、无端口元素与单端口组不插入分支。守卫后的绘制表替换 `symbol_shape` 中的同名条目，`OneLineModelDef::drawing` 槽位和键顺序不变。
+  - 模型组装与 `ResourcePack` 解码校验 `BrIfMerged.cond` 小于模型端口组数量；包围盒计算把条件跳转当作空指令，不随合并状态变化。
+- `ccineud-client`：绘制回放改为带程序计数器的顺序执行，条件跳转与端口标记共用当前合并状态查询，预览保持全未合并，跳转不重置路径、笔画与填充累积。
+- 文档：更新 `shape.rs`、`resource_models.rs`、客户端回放注释、`doc/models-refactor2.md`、`doc/implementations.md` 中“绘制内容不随合并切换”的旧表述；内置 SVG 无需迁移，其端口路径本身不可见。
+
+### 已验证
+
+- 新增测试覆盖：条件跳转的编解码与目标等于末尾；解码拒绝越界、回退或落在未闭合路径内的分支/目标；非主端口绘制区间前的分支及默认主端口不分支、单端口组不分支；客户端合并时跳过守卫区间并继续绘制目标指令。
+- `cargo test --workspace`、`cargo fmt --all --check`、wasm 目标与 `--no-default-features --features server` 检查、`cargo xtask build`、`node web/smoke.mjs` 均通过。
+
+### 未做/未验证
+
+- 未在浏览器中重新执行交互验收。
+- `BrIfMerged.cond` 本轮只表示端口组合并状态；不实现 `<g data-predicate>`、表达式条件或向后跳转循环，也未加入无条件跳转指令。
+
 ## 本轮：模型元数据直接嵌入模型文件
 
 ### 状态

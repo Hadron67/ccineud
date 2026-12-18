@@ -644,6 +644,7 @@ impl<'a> SvgParser<'a> {
             parent: parent_element,
             content: Vec::new(),
             geometry: None,
+            drawing: None,
         });
         if let Some(parent) = parent_element {
             self.elements[parent]
@@ -869,6 +870,7 @@ impl<'a> SvgParser<'a> {
             return Ok(());
         }
 
+        let drawing_start = self.draw_insts.len();
         match kind {
             SvgElementKind::Path => {
                 let geometry = path_line_end(&path_segs);
@@ -957,6 +959,10 @@ impl<'a> SvgParser<'a> {
                 }
             }
             _ => {}
+        }
+        let drawing_end = self.draw_insts.len();
+        if drawing_end > drawing_start {
+            self.elements[element_index].drawing = Some(drawing_start..drawing_end);
         }
 
         self.stack.push(Frame {

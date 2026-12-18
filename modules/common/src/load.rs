@@ -1182,6 +1182,7 @@ pub(crate) fn symbol_bounds(shape: &SymbolShape, ports: &[SymbolPort]) -> Result
     for inst in &shape.draw_insts {
         match inst {
             DrawInst::BeginPath { .. } | DrawInst::EndPath => {}
+            DrawInst::BrIfMerged { .. } => {}
             DrawInst::MoveTo(point) | DrawInst::LineTo(point) => grow(point.x, point.y)?,
             DrawInst::Circle { centre, radius, .. } => {
                 if !radius.is_finite() || *radius < 0.0 {
@@ -1346,18 +1347,18 @@ impl<'a> Load<ResourceContext> for ResourcePack {
         ids.insert::<Model3DDef>("model", &geometry_keys);
         ids.insert::<OneLineModelDef>("one_line_model", &shape_keys);
         ctx.set_ids(ids);
-        ctx.symbol_shapes = Some(shapes.registry.clone());
         ctx.model_geometry = Some(geometries.registry.clone());
 
         let l10n =
             load_registry_checked::<ResourceContext, L10nKey>(loader, l10n_node, ctx, &l10n_keys)?;
         let model =
             crate::resource_models::build_models(&geometries.annotations, &geometries.registry)?;
-        let one_line_model = crate::resource_models::build_one_line_models(
+        let (one_line_model, symbol_shape) = crate::resource_models::build_one_line_models(
             &shapes.annotations,
             &shapes.registry,
             &l10n,
         )?;
+        ctx.symbol_shapes = Some(symbol_shape);
 
         let mut metas: Vec<(Box<str>, ElementMeta)> = Vec::with_capacity(meta_entries.len());
         for (key, value) in meta_entries {

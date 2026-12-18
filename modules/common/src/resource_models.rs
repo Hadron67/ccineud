@@ -10,7 +10,10 @@
 //! * SVG: `<ccineud:param>` declarations define the model parameter list in
 //!   document order; `data-port` elements (`path`, `line`, `polyline`) define
 //!   ports and `data-port-group`/`data-merge-group`/`data-main-port` define
-//!   port groups and their main port; `<tspan data-l10n>` resolves an l10n key
+//!   port groups and their main port. The complete drawing of each non-main
+//!   port element is skipped by a `BrIfMerged` instruction while its port
+//!   group is merged, while the main port element keeps its drawing;
+//!   `<tspan data-l10n>` resolves an l10n key
 //!   and `<tspan data-number>`/`<tspan data-text>` compile expressions against
 //!   the model's own parameter list with `merged(group)` enabled. Labels are
 //!   generated for text elements that have `tspan` children.
@@ -31,7 +34,7 @@ use ccineud_resources::annotation::{
 use ccineud_resources::error::{Location, PackError};
 use ccineud_resources::geometry::ModelGeometry;
 use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
-use ccineud_resources::shape::SymbolShape;
+use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::Rect;
 use ccineud_util::str::Str;
 
@@ -206,6 +209,7 @@ fn collect_params(annotation: &SvgAnnotation, root: usize) -> Result<Vec<ModelPa
 }
 
 struct PortInfo {
+    element: usize,
     port_index: u32,
     group: u32,
     merge: u32,
@@ -220,7 +224,7 @@ fn collect_ports(
     annotation: &SvgAnnotation,
 ) -> Result<(Vec<PortInfo>, Vec<PortGroupDef>), PackError> {
     let mut ports: Vec<PortInfo> = Vec::new();
-    for element in &annotation.elements {
+    for (element_index, element) in annotation.elements.iter().enumerate() {
         let Some(port_attr) = attr(element, "data-port") else {
             for name in ["data-port-group", "data-merge-group", "data-main-port"] {
                 if let Some(attribute) = attr(element, name) {
@@ -292,6 +296,7 @@ fn collect_ports(
             ));
         }
         ports.push(PortInfo {
+            element: element_index,
             port_index,
             group,
             merge,
@@ -559,15 +564,87 @@ pub(crate) fn build_one_line_models(
     annotations: &[(Box<str>, SvgAnnotation)],
     shapes: &Registry<SymbolShape>,
     l10n: &Registry<L10nKey>,
-) -> Result<Registry<OneLineModelDef>, PackError> {
+) -> Result<(Registry<OneLineModelDef>, Registry<SymbolShape>), PackError> {
+    let mut shape_builder = RegistryBuilder::with_capacity(annotations.len());
+    for (key, annotation) in annotations {
+        let drawing = shapes.find(key).ok_or_else(|| {
+            PackError::new(format!(
+                "`{key}`: single-line model has no matching symbol shape"
+            ))
+        })?;
+        let shape = shapes.get(drawing).expect("shape slot resolves");
+        shape_builder.add(key, guard_port_drawings(annotation, shape)?);
+    }
+    let shapes = shape_builder
+        .finish()
+        .map_err(|error| PackError::new(error.to_string()))?;
     let mut builder = RegistryBuilder::with_capacity(annotations.len());
     for (key, annotation) in annotations {
-        let model = build_one_line_model(key, annotation, shapes, l10n)?;
+        let model = build_one_line_model(key, annotation, &shapes, l10n)?;
         builder.add(key, model);
     }
-    builder
+    let models = builder
         .finish()
-        .map_err(|error| PackError::new(error.to_string()))
+        .map_err(|error| PackError::new(error.to_string()))?;
+    Ok((models, shapes))
+}
+
+/// Wraps the drawing of every non-main port element in a merged-state jump.
+///
+/// The whole instruction range of the element is skipped when its port group
+/// is merged; the group's main port element and all other elements keep their
+/// drawing. Port elements of a group emit disjoint ranges, so the guarded
+/// stream is rebuilt in one pass with each branch target pointing just past
+/// its element's original range.
+fn guard_port_drawings(
+    annotation: &SvgAnnotation,
+    shape: &SymbolShape,
+) -> Result<SymbolShape, PackError> {
+    let (ports, definitions) = collect_ports(annotation)?;
+    struct Guard {
+        start: usize,
+        end: usize,
+        group: u16,
+    }
+    let mut guards: Vec<Guard> = Vec::new();
+    for port in &ports {
+        let definition = &definitions[port.group as usize];
+        if port.port_index == u32::from(definition.main_port) {
+            continue;
+        }
+        let Some(drawing) = &annotation.elements[port.element].drawing else {
+            continue;
+        };
+        if drawing.start < drawing.end {
+            guards.push(Guard {
+                start: drawing.start,
+                end: drawing.end,
+                group: port.group as u16,
+            });
+        }
+    }
+    guards.sort_by_key(|guard| guard.start);
+    let mut draw_insts = Vec::with_capacity(shape.draw_insts.len() + guards.len());
+    let mut cursor = 0;
+    for guard in guards {
+        debug_assert!(guard.start >= cursor);
+        draw_insts.extend(shape.draw_insts[cursor..guard.start].iter().cloned());
+        let branch = draw_insts.len();
+        draw_insts.push(DrawInst::BrIfMerged {
+            cond: guard.group,
+            target: 0,
+        });
+        draw_insts.extend(shape.draw_insts[guard.start..guard.end].iter().cloned());
+        let target = u32::try_from(draw_insts.len())
+            .map_err(|_| PackError::new("single-line drawing is too long"))?;
+        draw_insts[branch] = DrawInst::BrIfMerged {
+            cond: guard.group,
+            target,
+        };
+        cursor = guard.end;
+    }
+    draw_insts.extend(shape.draw_insts[cursor..].iter().cloned());
+    Ok(SymbolShape { draw_insts })
 }
 
 fn build_one_line_model(
@@ -670,8 +747,19 @@ fn build_one_line_model(
             "`{key}`: single-line model has no matching symbol shape"
         ))
     })?;
-    let bounds: Rect = symbol_bounds(shapes.get(drawing).expect("shape slot resolves"), &ports)
-        .map_err(|message| at(&root.location, message))?;
+    let shape = shapes.get(drawing).expect("shape slot resolves");
+    for inst in &shape.draw_insts {
+        if let DrawInst::BrIfMerged { cond, .. } = inst {
+            if usize::from(*cond) >= port_group_def.len() {
+                return Err(at(
+                    &root.location,
+                    format!("conditional drawing references unknown port group {cond}"),
+                ));
+            }
+        }
+    }
+    let bounds: Rect =
+        symbol_bounds(shape, &ports).map_err(|message| at(&root.location, message))?;
     Ok(OneLineModelDef {
         drawing,
         labels,
@@ -918,14 +1006,85 @@ mod tests {
     fn model_from_svg(
         source: &str,
     ) -> Result<crate::registry::symbol::OneLineModelDef, ccineud_resources::error::PackError> {
+        Ok(model_and_drawing_from_svg(source)?.0)
+    }
+
+    fn model_and_drawing_from_svg(
+        source: &str,
+    ) -> Result<
+        (
+            crate::registry::symbol::OneLineModelDef,
+            ccineud_resources::shape::SymbolShape,
+        ),
+        ccineud_resources::error::PackError,
+    > {
         let (shape, annotation) = parse_svg_annotation(source.as_bytes(), "symbols/test.svg")?;
         let mut shapes = RegistryBuilder::new();
         shapes.add("test", shape);
         let shapes = shapes.finish().expect("shape table");
         let l10n = ccineud_resources::registry::Registry::default();
         let annotations = vec![(Box::from("test"), annotation)];
-        let registry = build_one_line_models(&annotations, &shapes, &l10n)?;
-        Ok(registry.resolve("test").expect("model").clone())
+        let (registry, shapes) = build_one_line_models(&annotations, &shapes, &l10n)?;
+        let model = registry.resolve("test").expect("model").clone();
+        let drawing = shapes
+            .get(model.drawing)
+            .expect("guarded drawing exists")
+            .clone();
+        Ok((model, drawing))
+    }
+
+    #[test]
+    fn non_main_port_drawings_are_guarded_by_the_group_state() {
+        let (model, shape) = model_and_drawing_from_svg(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0" stroke="#000" stroke-width="0.1"/>
+  <path data-port="1" data-port-group="0" data-merge-group="0" data-main-port="true" d="M 0 0 L 0 1" stroke="#000" stroke-width="0.1"/>
+</svg>"##,
+        )
+        .expect("model loads");
+        assert_eq!(model.port_group_def[0].main_port, 1);
+        assert_eq!(shape.draw_insts.len(), 9);
+        assert_eq!(
+            shape.draw_insts[0],
+            DrawInst::BrIfMerged { cond: 0, target: 5 }
+        );
+        assert!(matches!(shape.draw_insts[5], DrawInst::BeginPath { .. }));
+        assert!(shape
+            .draw_insts
+            .iter()
+            .enumerate()
+            .all(|(index, inst)| !matches!(inst, DrawInst::BrIfMerged { .. }) || index == 0));
+    }
+
+    #[test]
+    fn the_default_main_port_keeps_its_drawing_and_single_port_groups_are_unguarded() {
+        let (model, shape) = model_and_drawing_from_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+  <path data-port="1" data-port-group="0" data-merge-group="0" d="M 0 0 L 0 1"/>
+</svg>"#,
+        )
+        .expect("model loads");
+        assert_eq!(model.port_group_def[0].main_port, 0);
+        assert_eq!(shape.draw_insts.len(), 9);
+        assert_eq!(
+            shape.draw_insts[4],
+            DrawInst::BrIfMerged { cond: 0, target: 9 }
+        );
+        assert!(matches!(shape.draw_insts[0], DrawInst::BeginPath { .. }));
+        assert!(matches!(shape.draw_insts[5], DrawInst::BeginPath { .. }));
+
+        let (_, single) = model_and_drawing_from_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+</svg>"#,
+        )
+        .expect("single-port model loads");
+        assert_eq!(single.draw_insts.len(), 4);
+        assert!(single
+            .draw_insts
+            .iter()
+            .all(|inst| !matches!(inst, DrawInst::BrIfMerged { .. })));
     }
 
     #[test]

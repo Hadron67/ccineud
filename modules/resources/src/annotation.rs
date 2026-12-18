@@ -8,6 +8,8 @@
 //! pack load and never enter [`crate::shape::SymbolShape`],
 //! [`crate::geometry::ModelGeometry`] or the final resource pack.
 
+use std::ops::Range;
+
 use ccineud_util::math::Vec2;
 
 use crate::error::Location;
@@ -89,6 +91,12 @@ pub struct SvgElement {
     pub content: Vec<RawContent>,
     /// Geometry summary of a `<path>`, `<line>` or `<polyline>`.
     pub geometry: Option<LineEnd>,
+    /// Range of drawing instructions emitted for this element.
+    ///
+    /// Shape elements whose instructions are emitted as the element is parsed
+    /// have their range recorded; elements that emit none, and `<text>` whose
+    /// instructions are emitted when the element closes, have `None`.
+    pub drawing: Option<Range<usize>>,
 }
 
 /// Raw annotation of one SVG model file.

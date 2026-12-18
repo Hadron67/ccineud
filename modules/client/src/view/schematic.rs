@@ -436,7 +436,10 @@ fn draw_placement_preview(
 /// A path is accumulated between `BeginPath` and `EndPath`: `MoveTo` starts a
 /// new subpath, the subpaths are filled with a fan and stroked segment by
 /// segment, and a path left open by malformed content is dropped. `Circle` and
-/// `Text` are self-contained and are drawn where they appear.
+/// `Text` are self-contained and are drawn where they appear. Instructions
+/// execute in order until `BrIfMerged` jumps forward to a target outside an
+/// open path while its port group is merged; the jump keeps the path, stroke
+/// and fill state so conditional blocks always enclose complete elements.
 fn replay_shape(
     host: &mut dyn RenderApi,
     projection: &Mat4,
@@ -454,8 +457,18 @@ fn replay_shape(
     let mut current: Vec<Vec2<f32>> = Vec::new();
     let mut subpaths: Vec<Vec<Vec2<f32>>> = Vec::new();
     let mut open = false;
-    for inst in draw_insts {
+    let mut pc = 0;
+    while pc < draw_insts.len() {
+        let inst = &draw_insts[pc];
         match inst {
+            DrawInst::BrIfMerged { cond, target } => {
+                if merged(*cond) {
+                    pc = usize::try_from(*target).unwrap_or(draw_insts.len());
+                } else {
+                    pc += 1;
+                }
+                continue;
+            }
             DrawInst::BeginPath {
                 stroke: path_stroke,
                 fill: path_fill,
@@ -467,13 +480,12 @@ fn replay_shape(
                 subpaths.clear();
             }
             DrawInst::MoveTo(point) => {
-                if !open {
-                    continue;
+                if open {
+                    if !current.is_empty() {
+                        subpaths.push(std::mem::take(&mut current));
+                    }
+                    current.push(transform_schematic(placement, *point));
                 }
-                if !current.is_empty() {
-                    subpaths.push(std::mem::take(&mut current));
-                }
-                current.push(transform_schematic(placement, *point));
             }
             DrawInst::LineTo(point) => {
                 if open {
@@ -481,30 +493,29 @@ fn replay_shape(
                 }
             }
             DrawInst::EndPath => {
-                if !open {
-                    continue;
-                }
-                if !current.is_empty() {
-                    subpaths.push(std::mem::take(&mut current));
-                }
-                for subpath in &subpaths {
-                    if let Some(color) = fill {
-                        push_polygon_fill(&mut vertices, subpath, color);
+                if open {
+                    if !current.is_empty() {
+                        subpaths.push(std::mem::take(&mut current));
                     }
-                }
-                draw_triangles(host, &vertices);
-                vertices.clear();
-                for subpath in &subpaths {
-                    if let Some(style) = stroke {
-                        push_stroke(&mut vertices, subpath, style.width, false, style.color);
+                    for subpath in &subpaths {
+                        if let Some(color) = fill {
+                            push_polygon_fill(&mut vertices, subpath, color);
+                        }
                     }
+                    draw_triangles(host, &vertices);
+                    vertices.clear();
+                    for subpath in &subpaths {
+                        if let Some(style) = stroke {
+                            push_stroke(&mut vertices, subpath, style.width, false, style.color);
+                        }
+                    }
+                    draw_triangles(host, &vertices);
+                    vertices.clear();
+                    subpaths.clear();
+                    stroke = None;
+                    fill = None;
+                    open = false;
                 }
-                draw_triangles(host, &vertices);
-                vertices.clear();
-                subpaths.clear();
-                stroke = None;
-                fill = None;
-                open = false;
             }
             DrawInst::Circle {
                 centre,
@@ -552,6 +563,7 @@ fn replay_shape(
                 );
             }
         }
+        pc += 1;
     }
 }
 
@@ -1650,5 +1662,47 @@ mod tests {
                 .all(|vertex| { vertex.pos.x < 4.0 }),
             "the preview does not draw its port markers"
         );
+    }
+
+    #[test]
+    fn merged_groups_skip_the_guarded_drawing_and_continue_at_the_target() {
+        let shape = SymbolShape {
+            draw_insts: vec![
+                DrawInst::BrIfMerged { cond: 0, target: 6 },
+                DrawInst::BeginPath {
+                    stroke: None,
+                    fill: Some(Rgba::rgb(10, 20, 30)),
+                },
+                DrawInst::MoveTo(Vec2::new(-1.0, -1.0)),
+                DrawInst::LineTo(Vec2::new(1.0, -1.0)),
+                DrawInst::LineTo(Vec2::new(0.0, 1.0)),
+                DrawInst::EndPath,
+                DrawInst::Circle {
+                    centre: Vec2::new(3.0, 0.0),
+                    radius: 0.5,
+                    stroke: None,
+                    fill: Some(Rgba::rgb(40, 50, 60)),
+                },
+            ],
+        };
+        let resources = empty_resources();
+        let triangles = |merged: bool| {
+            let mut api = RecordingApi::default();
+            let merged_group = |group: u16| merged && group == 0;
+            super::replay_shape(
+                &mut api,
+                &Mat4::IDENTITY,
+                SchematicPlacement::IDENTITY,
+                &shape.draw_insts,
+                &simple_symbol(),
+                &[],
+                &[],
+                &merged_group,
+                &resources,
+            );
+            api.triangles.iter().map(Vec::len).sum::<usize>()
+        };
+        assert!(triangles(false) > triangles(true));
+        assert!(triangles(true) > 0, "the jump target is still drawn");
     }
 }

@@ -1288,6 +1288,12 @@ impl Decode for ResourcePack {
                     }
                 }
             }
+            valid &= shape.draw_insts.iter().all(|inst| match inst {
+                ccineud_resources::shape::DrawInst::BrIfMerged { cond, .. } => {
+                    usize::from(*cond) < model.port_group_def.len()
+                }
+                _ => true,
+            });
         }
         for (_, model) in pack.model.iter() {
             valid &= model.geometry.index() < geometry_len;

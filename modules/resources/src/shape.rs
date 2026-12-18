@@ -30,6 +30,21 @@ pub struct StrokeStyle {
 /// One drawing instruction replayed by the client renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawInst {
+    /// Skips a block of instructions while a port group is merged.
+    ///
+    /// `cond` is a port group index of the model using this drawing; the jump
+    /// is taken when that group is currently in an effective merged state.
+    /// `target` is an absolute instruction index; `draw_insts.len()` ends the
+    /// replay. Targets are forward only and both the branch and its target
+    /// must lie outside an open path, so a branch never cuts through a
+    /// `BeginPath`..`EndPath` sequence or forms a loop. The jump leaves path,
+    /// stroke and fill accumulation untouched.
+    BrIfMerged {
+        /// Port group whose merged state selects the jump.
+        cond: u16,
+        /// Absolute instruction index to continue at.
+        target: u32,
+    },
     /// Opens a path and sets its paints.
     BeginPath {
         /// Stroke paint, when the outline is drawn.
@@ -180,6 +195,11 @@ impl Encode for DrawInst {
                 text.as_ref().encode(sink)?;
                 color.encode(sink)
             }
+            DrawInst::BrIfMerged { cond, target } => {
+                6u8.encode(sink)?;
+                cond.encode(sink)?;
+                target.encode(sink)
+            }
         }
     }
 }
@@ -222,9 +242,46 @@ impl Decode for DrawInst {
                     color,
                 })
             }
+            6 => Ok(DrawInst::BrIfMerged {
+                cond: u16::decode(source)?,
+                target: u32::decode(source)?,
+            }),
             _ => Err(CodecError::Malformed),
         }
     }
+}
+
+/// Whether every conditional branch jumps forward to an instruction boundary.
+///
+/// A boundary is a position outside any `BeginPath`..`EndPath` sequence, or
+/// the end of the instruction list.
+fn branches_are_forward_at_boundaries(draw_insts: &[DrawInst]) -> bool {
+    let mut boundary = vec![false; draw_insts.len() + 1];
+    let mut open = false;
+    for (index, inst) in draw_insts.iter().enumerate() {
+        boundary[index] = !open;
+        match inst {
+            DrawInst::BeginPath { .. } => open = true,
+            DrawInst::EndPath => open = false,
+            _ => {}
+        }
+    }
+    boundary[draw_insts.len()] = !open;
+    for (index, inst) in draw_insts.iter().enumerate() {
+        let DrawInst::BrIfMerged { target, .. } = inst else {
+            continue;
+        };
+        let Ok(target) = usize::try_from(*target) else {
+            return false;
+        };
+        if !boundary[index] || target <= index || target > draw_insts.len() {
+            return false;
+        }
+        if !boundary[target] {
+            return false;
+        }
+    }
+    true
 }
 
 impl Encode for SymbolShape {
@@ -240,8 +297,84 @@ impl Decode for SymbolShape {
     fn decode<R: ccineud_util::io::Read + ?Sized>(
         source: &mut R,
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(SymbolShape {
-            draw_insts: Vec::decode(source)?,
-        })
+        let draw_insts = Vec::decode(source)?;
+        if !branches_are_forward_at_boundaries(&draw_insts) {
+            return Err(CodecError::Malformed);
+        }
+        Ok(SymbolShape { draw_insts })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DrawInst;
+    use super::SymbolShape;
+    use ccineud_util::io::{Decode, Encode};
+    use ccineud_util::math::Vec2;
+
+    fn shape(insts: Vec<DrawInst>) -> Result<SymbolShape, ()> {
+        let bytes = SymbolShape { draw_insts: insts }
+            .to_bytes()
+            .expect("encoding succeeds");
+        SymbolShape::from_bytes(&bytes).map_err(|_| ())
+    }
+
+    fn begin() -> DrawInst {
+        DrawInst::BeginPath {
+            stroke: None,
+            fill: None,
+        }
+    }
+
+    fn circle() -> DrawInst {
+        DrawInst::Circle {
+            centre: Vec2::ZERO,
+            radius: 1.0,
+            stroke: None,
+            fill: None,
+        }
+    }
+
+    #[test]
+    fn merged_branch_round_trips_and_skips_complete_paths() {
+        let insts = vec![
+            DrawInst::BrIfMerged { cond: 2, target: 3 },
+            begin(),
+            DrawInst::EndPath,
+            circle(),
+        ];
+        let decoded = shape(insts.clone()).expect("valid branch decodes");
+        assert_eq!(decoded.draw_insts, insts);
+    }
+
+    #[test]
+    fn merged_branch_may_jump_to_the_end() {
+        let insts = vec![
+            DrawInst::BrIfMerged { cond: 0, target: 3 },
+            begin(),
+            DrawInst::EndPath,
+        ];
+        assert!(shape(insts).is_ok());
+    }
+
+    #[test]
+    fn merged_branch_rejects_invalid_targets_and_path_boundaries() {
+        let out_of_range = vec![DrawInst::BrIfMerged { cond: 0, target: 4 }, circle()];
+        assert!(shape(out_of_range).is_err());
+        let backwards = vec![DrawInst::BrIfMerged { cond: 0, target: 0 }, circle()];
+        assert!(shape(backwards).is_err());
+        let branch_inside_path = vec![
+            begin(),
+            DrawInst::BrIfMerged { cond: 0, target: 3 },
+            DrawInst::EndPath,
+            circle(),
+        ];
+        assert!(shape(branch_inside_path).is_err());
+        let target_inside_path = vec![
+            DrawInst::BrIfMerged { cond: 0, target: 2 },
+            begin(),
+            DrawInst::EndPath,
+        ];
+        assert!(shape(target_inside_path).is_err());
     }
 }
