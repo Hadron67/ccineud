@@ -439,22 +439,124 @@ impl WorldCircuit {
     /// Updates the core counterpart of one element after its parameters
     /// changed.
     ///
-    /// A parameter change may add, remove or reshape the electrical primitives,
-    /// so the old primitives, nodes, grounding resistors and bindings are dropped
-    /// before the instance is assembled again. The earth node is created or
-    /// removed as the resulting set of grounding branches requires. The call is
-    /// idempotent: it ends in exactly the state [`WorldCircuit::new_element`]
-    /// would have produced for the same world.
+    /// Only the electrical primitive data and the grounding resistances are
+    /// replaced in place: the core element handles, element-private nodes, port
+    /// nodes, net bindings and earth node stay untouched, and so do the
+    /// terminals of every line and other element attached to those nodes. The
+    /// call is idempotent: an element without a core counterpart is installed
+    /// as [`WorldCircuit::new_element`] would install it.
+    ///
+    /// A parameter change must not alter the primitive layout derived from the
+    /// element definition (primitive count, terminal layout or grounding
+    /// branch count). A plan whose layout differs from the bound core elements
+    /// is rejected with a diagnostic and changes nothing; such a structural
+    /// change requires removing and re-adding the element.
     pub fn update_element(
         &mut self,
         world: &World,
         element: Id<Element>,
     ) -> Result<(), Diagnostics> {
-        // Evaluate the whole instance before the old one is dropped, so a
-        // rejected re-assembly leaves the circuit and the bindings as they were.
+        // Evaluate and validate the whole instance before anything is written,
+        // so a rejected plan leaves the circuit and the bindings as they were.
         let assembly = plan_element(world, element)?;
-        self.delete_element(world, element)?;
-        self.install_element(world, element, assembly)
+        if !self.bindings.elements.contains_key(&element) {
+            return self.install_element(world, element, assembly);
+        }
+        let prim_element;
+        let ground;
+        {
+            let binds = self
+                .bindings
+                .elements
+                .get(&element)
+                .expect("the binding was checked above");
+            if binds.prim_element.len() != assembly.electrical.len()
+                || binds.ground.len() != assembly.grounds.len()
+            {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "an element parameter update cannot change its electrical primitives or grounding branches; remove and re-add the element",
+                ));
+            }
+            for (core, plan) in binds.prim_element.iter().zip(&assembly.electrical) {
+                let Some(value) = self.circuit.netlist().element(*core) else {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a bound electrical primitive is missing from the circuit",
+                    ));
+                };
+                if value.terminals.len() != plan.terminals.len()
+                    || plan.data.terminal_count() as usize != plan.terminals.len()
+                {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "an element parameter update would change a primitive's terminals; remove and re-add the element",
+                    ));
+                }
+                for (terminal, net) in plan.terminals.iter().enumerate() {
+                    let Some(expected) = binds.net_node.get(net.index() as usize).copied() else {
+                        return Err(element_diagnostic(
+                            IssueCode::InvalidElement,
+                            "an electrical primitive references an undeclared internal network",
+                        ));
+                    };
+                    if self.circuit.netlist().terminal_node(*core, terminal as u32)
+                        != Some(expected)
+                    {
+                        return Err(element_diagnostic(
+                            IssueCode::InvalidElement,
+                            "an electrical primitive is not on its internal network's node",
+                        ));
+                    }
+                }
+            }
+            for (core, (_, net)) in binds.ground.iter().zip(&assembly.grounds) {
+                let Some(value) = self.circuit.netlist().element(*core) else {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a bound grounding resistor is missing from the circuit",
+                    ));
+                };
+                if value.terminals.len() != 2
+                    || !matches!(&value.data, ElementData::Resistor { .. })
+                {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a grounding branch is not a two-terminal resistor",
+                    ));
+                }
+                let Some(expected) = binds.net_node.get(net.index() as usize).copied() else {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a grounding branch references an undeclared internal network",
+                    ));
+                };
+                let Some(earth) = self.earth else {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a grounding branch has no earth node",
+                    ));
+                };
+                if self.circuit.netlist().terminal_node(*core, 0) != Some(expected)
+                    || self.circuit.netlist().terminal_node(*core, 1) != Some(earth)
+                {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a grounding branch is not attached to its internal network and earth",
+                    ));
+                }
+            }
+            prim_element = binds.prim_element.clone();
+            ground = binds.ground.clone();
+        }
+        for (core, plan) in prim_element.into_iter().zip(assembly.electrical) {
+            self.circuit.modify_element(core, plan.data);
+        }
+        for (core, (resistance, _)) in ground.into_iter().zip(assembly.grounds) {
+            self.circuit
+                .modify_element(core, ElementData::resistor(resistance));
+        }
+        Ok(())
     }
 
     /// Removes the core counterpart of a world element that was removed.
@@ -578,14 +680,132 @@ impl WorldCircuit {
     ///
     /// Used after a parameter change, an endpoint change or a waypoint change:
     /// all three can change either the characteristics or the terminal nodes.
-    /// The old branches, the shunt branches with their private reference nodes,
-    /// the grounding resistors and the binding are dropped first.
+    /// The existing branches, shunt reference nodes, grounding resistors and
+    /// binding are kept; only the branch data is replaced and the endpoint
+    /// terminals are moved when the endpoints changed. A line without a core
+    /// counterpart is installed as [`WorldCircuit::new_line`] would install it.
+    ///
+    /// The line's branch layout is fixed by its definition. A bound line whose
+    /// core elements do not match that layout is rejected with a diagnostic and
+    /// changes nothing.
     pub fn update_line(&mut self, world: &World, line: Id<Line>) -> Result<(), Diagnostics> {
-        // Evaluate the whole line first, so a rejected re-assembly leaves the
-        // old branches and binding in place.
+        // Evaluate and validate the whole line before anything is written, so
+        // a rejected plan leaves the old branches and binding in place.
         let assembly = self.plan_line(world, line)?;
-        self.delete_line(world, line)?;
-        self.install_line(line, assembly);
+        if !self.bindings.lines.contains_key(&line) {
+            self.install_line(line, assembly);
+            return Ok(());
+        }
+        let branches;
+        let ground;
+        {
+            let binds = self
+                .bindings
+                .lines
+                .get(&line)
+                .expect("the binding was checked above");
+            if binds.branches.len() != 3 || binds.ground.len() != 2 {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "a bound line does not have its series branch, two shunts and two grounding resistors",
+                ));
+            }
+            for core in binds.branches.iter().chain(binds.ground.iter()) {
+                let Some(value) = self.circuit.netlist().element(*core) else {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a bound line branch is missing from the circuit",
+                    ));
+                };
+                if value.terminals.len() != 2 {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidElement,
+                        "a line branch is not a two-terminal element",
+                    ));
+                }
+            }
+            let Some(reference_from) = self.circuit.netlist().terminal_node(binds.branches[1], 1)
+            else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "the first shunt branch is not attached to its reference node",
+                ));
+            };
+            let Some(reference_to) = self.circuit.netlist().terminal_node(binds.branches[2], 1)
+            else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "the second shunt branch is not attached to its reference node",
+                ));
+            };
+            let Some(earth) = self.earth else {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "a bound line has no earth node",
+                ));
+            };
+            if self.circuit.netlist().terminal_node(binds.ground[0], 0) != Some(reference_from)
+                || self.circuit.netlist().terminal_node(binds.ground[0], 1) != Some(earth)
+                || self.circuit.netlist().terminal_node(binds.ground[1], 0) != Some(reference_to)
+                || self.circuit.netlist().terminal_node(binds.ground[1], 1) != Some(earth)
+            {
+                return Err(element_diagnostic(
+                    IssueCode::InvalidElement,
+                    "a line grounding resistor is not attached to its reference node and earth",
+                ));
+            }
+            for endpoint in assembly.endpoints {
+                if self.circuit.netlist().node(endpoint).is_none() {
+                    return Err(element_diagnostic(
+                        IssueCode::InvalidConnection,
+                        "a line endpoint node is missing from the circuit",
+                    ));
+                }
+            }
+            branches = binds.branches.clone();
+            ground = binds.ground.clone();
+        }
+        let LineAssembly {
+            series,
+            shunt_capacitance,
+            grounding_resistance,
+            endpoints,
+        } = assembly;
+        if series.terminal_count() != 2 {
+            return Err(element_diagnostic(
+                IssueCode::InvalidElement,
+                "the line's series branch is not a two-terminal element",
+            ));
+        }
+        let shunt = ElementData::capacitor_network(Mat::filled(1, 1, shunt_capacitance));
+        if shunt.terminal_count() != 2 {
+            return Err(element_diagnostic(
+                IssueCode::InvalidElement,
+                "the line's shunt branch is not a two-terminal element",
+            ));
+        }
+        self.circuit.modify_element(branches[0], series);
+        self.circuit.modify_element(branches[1], shunt.clone());
+        self.circuit.modify_element(branches[2], shunt);
+        self.circuit
+            .modify_element(ground[0], ElementData::resistor(grounding_resistance));
+        self.circuit
+            .modify_element(ground[1], ElementData::resistor(grounding_resistance));
+        for (core, terminal, target) in [
+            (branches[0], 0u32, endpoints[0]),
+            (branches[0], 1, endpoints[1]),
+            (branches[1], 0, endpoints[0]),
+            (branches[2], 0, endpoints[1]),
+        ] {
+            match self.circuit.netlist().terminal_node(core, terminal) {
+                Some(current) if current == target => {}
+                Some(current) => {
+                    self.circuit.disconnect(core, terminal, current);
+                    self.circuit.connect(core, terminal, target);
+                }
+                None => self.circuit.connect(core, terminal, target),
+            }
+        }
         Ok(())
     }
 
@@ -3048,27 +3268,39 @@ mod tests {
         assert_eq!(breaker_binds.prim_element.len(), 1);
         assert_eq!(breaker_binds.net_node, vec![node1, node2]);
         assert_eq!(breaker_binds.port_node, vec![node1, node2]);
+        let breaker_primitive = breaker_binds.prim_element[0];
 
         let load_binds = &circuit.bindings.elements[&load];
         assert_eq!(load_binds.prim_element.len(), 2);
         assert_eq!(load_binds.net_node, vec![node2, node1]);
         assert_eq!(load_binds.port_node, vec![node2, node1]);
 
-        // A parameter change re-assembles the instance without reshaping it.
+        // A parameter change replaces the primitive data in place and keeps
+        // every handle, node and binding.
         world
             .set_element_param_at(breaker, 0, Value::Bool(false))
             .expect("breaker opens");
         circuit
             .update_element(&world, breaker)
             .expect("breaker rebuild");
-        circuit.commit().expect("the rebuilt circuit compiles");
+        circuit.commit().expect("the updated circuit compiles");
         assert!(!circuit.circuit.state().edits_pending);
         let rebuilt = &circuit.bindings.elements[&breaker];
+        assert_eq!(rebuilt.prim_element, vec![breaker_primitive]);
         assert_eq!(rebuilt.prim_element.len(), 1);
         assert_eq!(rebuilt.net_node, vec![node1, node2]);
         assert_eq!(rebuilt.port_node, vec![node1, node2]);
         assert_eq!(circuit.bindings.nets[&n1], node1);
         assert_eq!(circuit.bindings.nets[&n2], node2);
+        assert!(matches!(
+            circuit
+                .circuit
+                .netlist()
+                .element(breaker_primitive)
+                .expect("the primitive still exists")
+                .data,
+            ElementData::Resistor { r } if r > 1.0e9
+        ));
 
         // Deleting the load keeps both nets and their nodes.
         circuit.delete_element(&world, load).expect("load removal");
@@ -3076,6 +3308,84 @@ mod tests {
         assert!(!circuit.bindings.elements.contains_key(&load));
         assert_eq!(circuit.bindings.nets[&n1], node1);
         assert_eq!(circuit.bindings.nets[&n2], node2);
+    }
+
+    #[test]
+    fn updating_an_element_keeps_its_line_connected() {
+        let mut world = builtin_world();
+        let from = element(&mut world, "element.breaker");
+        let to = element(&mut world, "element.breaker");
+        world
+            .move_element(from, Transform::at(Vec3::new(0.0, 0.0, 0.0)))
+            .expect("from placement");
+        world
+            .move_element(to, Transform::at(Vec3::new(12.0, 0.0, 0.0)))
+            .expect("to placement");
+        let n1 = world.add_net();
+        let n2 = world.add_net();
+        // Only the far ports join world nets; the line endpoints live on the
+        // breakers' free port groups, which the old rebuild used to replace.
+        world.attach_terminal(port(from, 1), n1).expect("from out");
+        world.attach_terminal(port(to, 1), n2).expect("to out");
+        let proto = world
+            .behavior_pack()
+            .line_def
+            .find("line.overhead")
+            .expect("`line.overhead` is in the builtin pack");
+        let line = world
+            .add_line(proto, port(from, 0), port(to, 0), Vec::new(), Vec::new())
+            .expect("line placement");
+
+        let mut circuit =
+            WorldCircuit::new(&world, Config::default(), zero_step()).expect("line world compiles");
+        let element_before = circuit.bindings.elements[&from].clone();
+        let line_before = circuit.bindings.lines[&line].clone();
+        let nets_before = circuit.bindings.nets.clone();
+        let endpoints = circuit
+            .line_endpoint_nodes(&world, line)
+            .expect("line endpoints resolve");
+
+        world
+            .set_element_param_at(from, 0, Value::Bool(false))
+            .expect("breaker opens");
+        circuit
+            .update_element(&world, from)
+            .expect("breaker update");
+        circuit.commit().expect("the updated circuit compiles");
+
+        assert_eq!(circuit.bindings.elements[&from], element_before);
+        assert_eq!(circuit.bindings.lines[&line], line_before);
+        assert_eq!(circuit.bindings.nets, nets_before);
+        assert_eq!(
+            circuit
+                .line_endpoint_nodes(&world, line)
+                .expect("line endpoints still resolve"),
+            endpoints
+        );
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(line_before.branches[0], 0),
+            Some(endpoints[0])
+        );
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(line_before.branches[0], 1),
+            Some(endpoints[1])
+        );
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
+        assert!(matches!(
+            circuit
+                .circuit
+                .netlist()
+                .element(element_before.prim_element[0])
+                .expect("the primitive still exists")
+                .data,
+            ElementData::Resistor { r } if r > 1.0e9
+        ));
     }
 
     #[test]
@@ -3167,6 +3477,53 @@ mod tests {
         assert!(circuit.bindings.elements.is_empty());
         assert_eq!(circuit.circuit.netlist().node_count(), 0);
         assert_eq!(circuit.circuit.netlist().element_count(), 0);
+    }
+
+    #[test]
+    fn a_rejected_element_update_leaves_the_core_element_alone() {
+        let mut world = builtin_world();
+        let breaker = element(&mut world, "element.breaker");
+        let mut circuit = circuit();
+        circuit
+            .new_element(&world, breaker)
+            .expect("breaker assembly");
+        circuit.commit().expect("the breaker circuit compiles");
+        let bindings_before = circuit.bindings.clone();
+        let primitive = bindings_before.elements[&breaker].prim_element[0];
+        let resistance_before = match &circuit
+            .circuit
+            .netlist()
+            .element(primitive)
+            .expect("breaker primitive")
+            .data
+        {
+            ElementData::Resistor { r } => *r,
+            other => panic!("the breaker primitive is not a resistor: {other:?}"),
+        };
+
+        let (_pack, data) = world.behavior_pack_and_data_mut();
+        data.elements
+            .get_mut(breaker.index())
+            .expect("breaker")
+            .params[0] = Value::F64(1.0);
+
+        let diagnostics = circuit
+            .update_element(&world, breaker)
+            .expect_err("a rejected plan must fail the update");
+        assert!(!diagnostics.is_empty());
+        assert_eq!(circuit.bindings, bindings_before);
+        let resistance_after = match &circuit
+            .circuit
+            .netlist()
+            .element(primitive)
+            .expect("breaker primitive")
+            .data
+        {
+            ElementData::Resistor { r } => *r,
+            other => panic!("the breaker primitive is not a resistor: {other:?}"),
+        };
+        assert_eq!(resistance_before.to_bits(), resistance_after.to_bits());
+        assert!(!circuit.circuit.state().edits_pending);
     }
 
     #[test]
@@ -3288,6 +3645,17 @@ mod tests {
             circuit.circuit.netlist().terminal_node(binds.ground[0], 1),
             Some(earth)
         );
+        let before = binds.clone();
+        world
+            .set_element_param_at(workshop, 0, Value::F64(2.0))
+            .expect("flux changes");
+        circuit
+            .update_element(&world, workshop)
+            .expect("workshop update");
+        circuit.commit().expect("the updated workshop compiles");
+        assert_eq!(circuit.bindings.elements[&workshop], before);
+        assert_eq!(circuit.earth, Some(earth));
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
     }
 
     /// Two buses joined by a builtin overhead line, placed ten metres apart.
@@ -3458,6 +3826,17 @@ mod tests {
         let mut circuit =
             WorldCircuit::new(&world, Config::default(), zero_step()).expect("line world compiles");
         let before = series_inductance(&circuit, line);
+        let binds_before = circuit.bindings.lines[&line].clone();
+        let reference_from = circuit
+            .circuit
+            .netlist()
+            .terminal_node(binds_before.branches[1], 1)
+            .expect("first shunt reference node");
+        let reference_to = circuit
+            .circuit
+            .netlist()
+            .terminal_node(binds_before.branches[2], 1)
+            .expect("second shunt reference node");
 
         world
             .move_element(to, Transform::at(Vec3::new(30.0, 0.0, 0.0)))
@@ -3465,10 +3844,24 @@ mod tests {
         circuit.move_element(&world, to).expect("line rebuild");
         circuit.commit().expect("the rebuilt circuit compiles");
 
-        // The series branch is re-evaluated: the longer route carries more
-        // inductance. Handles may be recycled by the slab, so they are not
-        // compared.
+        // The series branch is re-evaluated in place: the longer route carries
+        // more inductance and every line handle and reference node survives.
         assert!(series_inductance(&circuit, line) > before);
+        assert_eq!(circuit.bindings.lines[&line], binds_before);
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[1], 1),
+            Some(reference_from)
+        );
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[2], 1),
+            Some(reference_to)
+        );
         assert_eq!(circuit.check_invariants(&world), Ok(()));
         let mut out = Vec::new();
         circuit.outputs(&world, &mut out).expect("outputs");
@@ -3477,6 +3870,109 @@ mod tests {
             .iter()
             .flat_map(|column| &column.values)
             .all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn moving_a_line_endpoint_keeps_its_branches_and_reference_nodes() {
+        let mut world = builtin_world();
+        let from = element(&mut world, "element.bus");
+        let to = element(&mut world, "element.bus");
+        let other = element(&mut world, "element.bus");
+        world
+            .move_element(to, Transform::at(Vec3::new(12.0, 0.0, 0.0)))
+            .expect("to placement");
+        world
+            .move_element(other, Transform::at(Vec3::new(24.0, 0.0, 0.0)))
+            .expect("other placement");
+        let n1 = world.add_net();
+        let n2 = world.add_net();
+        let n3 = world.add_net();
+        world.attach_terminal(port(from, 0), n1).expect("from tap");
+        world.attach_terminal(port(to, 0), n2).expect("to tap");
+        world
+            .attach_terminal(port(other, 0), n3)
+            .expect("other tap");
+        let proto = world
+            .behavior_pack()
+            .line_def
+            .find("line.overhead")
+            .expect("`line.overhead` is in the builtin pack");
+        let line = world
+            .add_line(proto, port(from, 0), port(to, 0), Vec::new(), Vec::new())
+            .expect("line placement");
+
+        let mut circuit =
+            WorldCircuit::new(&world, Config::default(), zero_step()).expect("line world compiles");
+        let binds_before = circuit.bindings.lines[&line].clone();
+        let references = [
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[1], 1)
+                .expect("first shunt reference node"),
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[2], 1)
+                .expect("second shunt reference node"),
+        ];
+        let old_to_node = circuit.bindings.elements[&to].port_node[0];
+
+        world
+            .attach_line_end(line, port(other, 0))
+            .expect("line endpoint moves");
+        circuit.update_line(&world, line).expect("line update");
+        circuit.commit().expect("the updated circuit compiles");
+
+        assert_eq!(circuit.bindings.lines[&line], binds_before);
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[1], 1),
+            Some(references[0])
+        );
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[2], 1),
+            Some(references[1])
+        );
+        assert_eq!(circuit.bindings.elements[&to].port_node[0], old_to_node);
+        let endpoints = circuit
+            .line_endpoint_nodes(&world, line)
+            .expect("line endpoints resolve");
+        assert!(endpoints.contains(&circuit.bindings.elements[&other].port_node[0]));
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[0], 0),
+            Some(endpoints[0])
+        );
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[0], 1),
+            Some(endpoints[1])
+        );
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[1], 0),
+            Some(endpoints[0])
+        );
+        assert_eq!(
+            circuit
+                .circuit
+                .netlist()
+                .terminal_node(binds_before.branches[2], 0),
+            Some(endpoints[1])
+        );
+        assert_eq!(circuit.check_invariants(&world), Ok(()));
     }
 
     #[test]
