@@ -1029,6 +1029,7 @@ mod wire_tests {
                 doc: DocId::new(0),
                 frame: Box::new(Frame {
                     time: 0.1,
+                    omega: 314.159,
                     columns: vec![
                         FrameColumn {
                             target: FrameTarget::Element(ObjId::new(0)),

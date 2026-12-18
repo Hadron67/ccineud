@@ -15,7 +15,16 @@
 //!   `#[ui(on_click = Self::handler, no_child)]`,
 //!   `#[ui(on_click = Self::handler, path = children[..])]`, and
 //!   `#[ui(on_input = Self::handler)]`, `#[ui(flex = N)]`,
-//!   `#[ui(align_x = ...)]`, `#[ui(align_y = ...)]` on a field.
+//!   `#[ui(align_x = ...)]`, `#[ui(align_y = ...)]`, `#[ui(visible = expr)]`
+//!   on a field.
+//!
+//! `visible` requires a widget field of a struct. The expression is evaluated
+//! with `self` in every generated method; while it is false the field is
+//! treated as if it were absent: it measures to nothing and takes no gap or
+//! flex share, is not laid out or rendered, never hits, receives no input or
+//! click, and reports no focus. Its focus is still cleared so a field that
+//! becomes visible again does not reappear focused. `clear_focus` reaches
+//! every field, including invisible ones.
 //!
 //! `event_ctx` on the type declares the event handler context: the generated
 //! `Click` and `Input` impls are generic over that type. It does not affect
@@ -451,6 +460,9 @@ struct FieldSpec {
     align_x: Option<Alignment>,
     /// Vertical alignment of this field in a `layout = stack` container.
     align_y: Option<Alignment>,
+    /// Expression that gates the field: while false the field behaves as if
+    /// it were absent from the tree.
+    visible: Option<Expr>,
 }
 
 /// `pattern => expression` context mapping of one field.
@@ -635,6 +647,7 @@ fn parse_fields(
         let mut flex = None;
         let mut align_x = None;
         let mut align_y = None;
+        let mut visible = None;
         for attribute in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
             attribute.parse_nested_meta(|meta| {
                 if meta.path.is_ident("widget") {
@@ -662,6 +675,8 @@ fn parse_fields(
                     align_x = Some(parse_alignment(&meta)?);
                 } else if meta.path.is_ident("align_y") {
                     align_y = Some(parse_alignment(&meta)?);
+                } else if meta.path.is_ident("visible") {
+                    visible = Some(meta.value()?.parse::<Expr>()?);
                 } else {
                     return Err(meta.error("unknown `ui` attribute on a field"));
                 }
@@ -692,6 +707,12 @@ fn parse_fields(
             return Err(syn::Error::new_spanned(
                 field,
                 "`render_ctx` is not supported on enum variant fields",
+            ));
+        }
+        if visible.is_some() && owner != FieldOwner::Struct {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`visible` is not supported on enum variant fields",
             ));
         }
         if event_ctx.is_some() && path.is_some() {
@@ -738,6 +759,12 @@ fn parse_fields(
                 "`align_x` and `align_y` require a widget field",
             ));
         }
+        if visible.is_some() && !include {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`visible` requires a widget field",
+            ));
+        }
         if include {
             out.push(FieldSpec {
                 member,
@@ -749,6 +776,7 @@ fn parse_fields(
                 flex: flex.unwrap_or(0.0),
                 align_x,
                 align_y,
+                visible,
             });
         }
     }
@@ -858,7 +886,10 @@ impl WidgetSpec {
                 let checks = fields
                     .iter()
                     .rev()
-                    .map(|field| field.click_check(event_ctx, event_ctx_ty, event))
+                    .map(|field| {
+                        let check = field.click_check(event_ctx, event_ctx_ty, event);
+                        field.guarded(check)
+                    })
                     .collect::<Vec<_>>();
                 let background = match &self.background {
                     Some(handler) => quote!(#handler(self, #event_ctx, #event);),
@@ -904,10 +935,11 @@ impl WidgetSpec {
                     let mut hit_checks = Vec::new();
                     for (index, field) in fields.iter().enumerate().rev() {
                         let member = &field.member;
+                        let test = field.visible_test(quote!(
+                            ::ccineud_ui::widget::HitTest::hit_test(&self.#member, __pos)
+                        ));
                         hit_checks.push(quote! {
-                            if __target.is_none()
-                                && ::ccineud_ui::widget::HitTest::hit_test(&self.#member, __pos)
-                            {
+                            if __target.is_none() && #test {
                                 __target = Some(#index);
                             }
                         });
@@ -915,8 +947,10 @@ impl WidgetSpec {
                     let event_expr = quote!(event);
                     let left_expr = quote!(&__left);
                     let dispatches = fields.iter().enumerate().map(|(index, field)| {
-                        let call = field.input_call(event_ctx, event_ctx_ty, &event_expr);
-                        let left_call = field.input_call(event_ctx, event_ctx_ty, &left_expr);
+                        let call =
+                            field.guarded(field.input_call(event_ctx, event_ctx_ty, &event_expr));
+                        let left_call =
+                            field.guarded(field.input_call(event_ctx, event_ctx_ty, &left_expr));
                         quote! {
                             if __target == Some(#index) {
                                 #call
@@ -928,9 +962,9 @@ impl WidgetSpec {
                             }
                         }
                     });
-                    let broadcasts = fields
-                        .iter()
-                        .map(|field| field.input_call(event_ctx, event_ctx_ty, &event_expr));
+                    let broadcasts = fields.iter().map(|field| {
+                        field.guarded(field.input_call(event_ctx, event_ctx_ty, &event_expr))
+                    });
                     return quote! {
                         if let Some(__pos) = ::ccineud_ui::input::pointer_position(event) {
                             let mut __target: Option<usize> = None;
@@ -943,9 +977,9 @@ impl WidgetSpec {
                         }
                     };
                 }
-                let calls = fields
-                    .iter()
-                    .map(|field| field.input_call(event_ctx, event_ctx_ty, &quote!(event)));
+                let calls = fields.iter().map(|field| {
+                    field.guarded(field.input_call(event_ctx, event_ctx_ty, &quote!(event)))
+                });
                 quote! {
                     #(#calls)*
                 }
@@ -1011,7 +1045,11 @@ impl WidgetSpec {
                         quote!(&self.#member)
                     })
                     .collect::<Vec<_>>();
-                arrangement_measure(self.arrangement, gap, &accessors)
+                let visible = fields
+                    .iter()
+                    .map(|field| field.visible.clone())
+                    .collect::<Vec<_>>();
+                arrangement_measure(self.arrangement, gap, &accessors, &visible)
             }
             Shape::Enum(variants) => {
                 let arms = variants.iter().map(|variant| {
@@ -1020,7 +1058,12 @@ impl WidgetSpec {
                             .iter()
                             .map(|binding| quote!(&*#binding))
                             .collect::<Vec<_>>();
-                        arrangement_measure(self.arrangement, gap, &accessors)
+                        arrangement_measure(
+                            self.arrangement,
+                            gap,
+                            &accessors,
+                            &vec![None::<Expr>; accessors.len()],
+                        )
                     })
                 });
                 quote! {
@@ -1052,6 +1095,10 @@ impl WidgetSpec {
                         (quote!(&self.#member), quote!(&mut self.#member))
                     })
                     .collect::<Vec<_>>();
+                let visible = fields
+                    .iter()
+                    .map(|field| field.visible.clone())
+                    .collect::<Vec<_>>();
                 arrangement_layout(
                     self.arrangement,
                     self.align,
@@ -1060,6 +1107,7 @@ impl WidgetSpec {
                     &flex,
                     &align_x,
                     &align_y,
+                    &visible,
                 )
             }
             Shape::Enum(variants) => {
@@ -1088,6 +1136,7 @@ impl WidgetSpec {
                                 &flex,
                                 &align_x,
                                 &align_y,
+                                &fields.iter().map(|_| None).collect::<Vec<_>>(),
                             )
                         }
                     })
@@ -1106,7 +1155,7 @@ impl WidgetSpec {
             Shape::Struct(fields) => {
                 let calls = fields.iter().map(|field| {
                     let member = &field.member;
-                    match &field.render_ctx {
+                    let call = match &field.render_ctx {
                         Some(map) => {
                             let name = &map.name;
                             let expr = &map.expr;
@@ -1129,7 +1178,8 @@ impl WidgetSpec {
                             _renderer,
                             _ctx,
                         );),
-                    }
+                    };
+                    field.guarded(call)
                 });
                 quote!(#(#calls)*)
             }
@@ -1161,9 +1211,20 @@ impl WidgetSpec {
             Shape::Struct(fields) => {
                 let checks = fields.iter().map(|field| {
                     let member = &field.member;
-                    quote!(::ccineud_ui::widget::HitTest::hit_test(&self.#member, _pos))
+                    let test = field.visible_test(
+                        quote!(::ccineud_ui::widget::HitTest::hit_test(&self.#member, _pos)),
+                    );
+                    quote! {
+                        if #test {
+                            __hit = true;
+                        }
+                    }
                 });
-                quote!(false #(|| #checks)*)
+                quote! {
+                    let mut __hit = false;
+                    #(#checks)*
+                    __hit
+                }
             }
             Shape::Enum(variants) => {
                 let arms = variants.iter().map(|variant| {
@@ -1188,9 +1249,20 @@ impl WidgetSpec {
             Shape::Struct(fields) => {
                 let checks = fields.iter().map(|field| {
                     let member = &field.member;
-                    quote!(::ccineud_ui::widget::Focus::is_focused(&self.#member))
+                    let test = field.visible_test(
+                        quote!(::ccineud_ui::widget::Focus::is_focused(&self.#member)),
+                    );
+                    quote! {
+                        if #test {
+                            __focused = true;
+                        }
+                    }
                 });
-                quote!(false #(|| #checks)*)
+                quote! {
+                    let mut __focused = false;
+                    #(#checks)*
+                    __focused
+                }
             }
             Shape::Enum(variants) => {
                 let arms = variants.iter().map(|variant| {
@@ -1221,6 +1293,10 @@ impl WidgetSpec {
                     })
                     .collect::<Vec<_>>();
                 let flex = fields.iter().map(|field| field.flex).collect::<Vec<_>>();
+                let visible = fields
+                    .iter()
+                    .map(|field| field.visible.clone())
+                    .collect::<Vec<_>>();
                 let align_x = fields
                     .iter()
                     .map(|field| field.align_x.unwrap_or(Alignment::Stretch))
@@ -1236,6 +1312,7 @@ impl WidgetSpec {
                     &flex,
                     &align_x,
                     &align_y,
+                    &visible,
                 )
             }
             Shape::Enum(variants) => {
@@ -1260,6 +1337,7 @@ impl WidgetSpec {
                                 &flex,
                                 &align_x,
                                 &align_y,
+                                &vec![None::<Expr>; accessors.len()],
                             )
                         }
                     })
@@ -1275,6 +1353,26 @@ impl WidgetSpec {
 }
 
 impl FieldSpec {
+    /// `test` gated by this field's visibility expression.
+    fn visible_test(&self, test: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        match &self.visible {
+            Some(expr) => quote!((#expr) && (#test)),
+            None => test,
+        }
+    }
+
+    /// A statement that runs only while this field is visible.
+    fn guarded(&self, body: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        match &self.visible {
+            Some(expr) => quote! {
+                if #expr {
+                    #body
+                }
+            },
+            None => body,
+        }
+    }
+
     fn click_bound(&self, event_ctx: &Type) -> proc_macro2::TokenStream {
         if self.event_ctx.is_some() {
             return quote!(::ccineud_ui::widget::HitTest);
@@ -1451,14 +1549,15 @@ fn arrangement_measure(
     arrangement: Arrangement,
     gap: f32,
     accessors: &[proc_macro2::TokenStream],
+    visible: &[Option<Expr>],
 ) -> proc_macro2::TokenStream {
     if accessors.is_empty() {
         return quote!(::ccineud_ui::paint::Size::default());
     }
     match arrangement {
         Arrangement::Row => {
-            let steps = accessors.iter().map(|accessor| {
-                quote! {
+            let steps = accessors.iter().zip(visible).map(|(accessor, visible)| {
+                let step = quote! {
                     if count > 0 {
                         width += #gap;
                     }
@@ -1466,7 +1565,8 @@ fn arrangement_measure(
                     width += size.w;
                     height = height.max(size.h);
                     count += 1;
-                }
+                };
+                conditional(visible.as_ref(), step)
             });
             quote! {
                 let mut width = 0.0f32;
@@ -1477,8 +1577,8 @@ fn arrangement_measure(
             }
         }
         Arrangement::Column => {
-            let steps = accessors.iter().map(|accessor| {
-                quote! {
+            let steps = accessors.iter().zip(visible).map(|(accessor, visible)| {
+                let step = quote! {
                     if count > 0 {
                         height += #gap;
                     }
@@ -1486,7 +1586,8 @@ fn arrangement_measure(
                     width = width.max(size.w);
                     height += size.h;
                     count += 1;
-                }
+                };
+                conditional(visible.as_ref(), step)
             });
             quote! {
                 let mut width = 0.0f32;
@@ -1497,12 +1598,13 @@ fn arrangement_measure(
             }
         }
         Arrangement::Stack => {
-            let steps = accessors.iter().map(|accessor| {
-                quote! {
+            let steps = accessors.iter().zip(visible).map(|(accessor, visible)| {
+                let step = quote! {
                     let size = ::ccineud_ui::widget::Measure::measure(#accessor, &mut *_cx);
                     width = width.max(size.w);
                     height = height.max(size.h);
-                }
+                };
+                conditional(visible.as_ref(), step)
             });
             quote! {
                 let mut width = 0.0f32;
@@ -1530,48 +1632,49 @@ fn arrangement_layout(
     flex: &[f32],
     align_x: &[Alignment],
     align_y: &[Alignment],
+    visible: &[Option<Expr>],
 ) -> proc_macro2::TokenStream {
     if fields.is_empty() {
         return quote!();
     }
     let align = alignment_tokens(align);
-    let measured = fields.iter().map(|(shared, _)| {
-        quote! {
-            ::ccineud_ui::widget::Measure::measure(
-                #shared,
-                &mut ::ccineud_ui::widget::MeasureCtx {
-                    text: _cx.text,
-                    scale: _cx.scale,
-                    font_size: _cx.font_size,
-                },
-            )
-        }
-    });
+    let count = fields.len();
     match arrangement {
         Arrangement::Row => {
-            let bases = fields
-                .iter()
-                .enumerate()
-                .map(|(index, _)| quote!(measured[#index].w));
-            let weights = flex.iter().zip(fields).map(|(weight, (shared, _))| {
-                quote! {
-                    if ::ccineud_ui::widget::Measure::stretchable(
+            let measure_steps = fields.iter().enumerate().map(|(index, (shared, _))| {
+                let weight = flex[index];
+                let step = quote! {
+                    let size = ::ccineud_ui::widget::Measure::measure(
+                        #shared,
+                        &mut ::ccineud_ui::widget::MeasureCtx {
+                            text: _cx.text,
+                            scale: _cx.scale,
+                            font_size: _cx.font_size,
+                        },
+                    );
+                    measured[count] = size;
+                    bases[count] = size.w;
+                    weights[count] = if ::ccineud_ui::widget::Measure::stretchable(
                         #shared,
                         ::ccineud_ui::widget::Axis::Row,
                     ) {
                         #weight
                     } else {
                         0.0f32
-                    }
-                }
+                    };
+                    count += 1;
+                };
+                conditional(visible[index].as_ref(), step)
             });
-            let steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
-                quote! {
+            let place_steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
+                let step = quote! {
+                    let size = measured[slot];
+                    let extent = extents[slot];
                     let (top, bottom) = ::ccineud_ui::container::align_cross(
                         #align,
                         _rect.min.y,
                         _rect.max.y,
-                        measured[#index].h,
+                        size.h,
                         ::ccineud_ui::widget::Measure::stretchable(
                             #shared,
                             ::ccineud_ui::widget::Axis::Column,
@@ -1579,50 +1682,70 @@ fn arrangement_layout(
                     );
                     let child_rect = ::ccineud_ui::__private::Rect::from_corners(
                         ::ccineud_ui::__private::Vec2::new(cursor, top),
-                        ::ccineud_ui::__private::Vec2::new(cursor + extents[#index], bottom),
+                        ::ccineud_ui::__private::Vec2::new(cursor + extent, bottom),
                     );
                     ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
-                    cursor += extents[#index] + #gap;
-                }
+                    cursor += extent + #gap;
+                    slot += 1;
+                };
+                conditional_with_else(
+                    visible[index].as_ref(),
+                    step,
+                    quote!(::ccineud_ui::widget::Focus::clear_focus(#mutable);),
+                )
             });
             quote! {
-                let measured = [#(#measured),*];
-                let bases = [#(#bases),*];
-                let weights = [#(#weights),*];
+                let mut measured = [::ccineud_ui::paint::Size::default(); #count];
+                let mut bases = [0.0f32; #count];
+                let mut weights = [0.0f32; #count];
+                let mut count = 0usize;
+                #(#measure_steps)*
                 let extents = ::ccineud_ui::container::flex_sizes(
                     _rect.max.x - _rect.min.x,
-                    &bases,
-                    &weights,
+                    &bases[..count],
+                    &weights[..count],
                     #gap,
                 );
                 let mut cursor = _rect.min.x;
-                #(#steps)*
+                let mut slot = 0usize;
+                #(#place_steps)*
             }
         }
         Arrangement::Column => {
-            let bases = fields
-                .iter()
-                .enumerate()
-                .map(|(index, _)| quote!(measured[#index].h));
-            let weights = flex.iter().zip(fields).map(|(weight, (shared, _))| {
-                quote! {
-                    if ::ccineud_ui::widget::Measure::stretchable(
+            let measure_steps = fields.iter().enumerate().map(|(index, (shared, _))| {
+                let weight = flex[index];
+                let step = quote! {
+                    let size = ::ccineud_ui::widget::Measure::measure(
+                        #shared,
+                        &mut ::ccineud_ui::widget::MeasureCtx {
+                            text: _cx.text,
+                            scale: _cx.scale,
+                            font_size: _cx.font_size,
+                        },
+                    );
+                    measured[count] = size;
+                    bases[count] = size.h;
+                    weights[count] = if ::ccineud_ui::widget::Measure::stretchable(
                         #shared,
                         ::ccineud_ui::widget::Axis::Column,
                     ) {
                         #weight
                     } else {
                         0.0f32
-                    }
-                }
+                    };
+                    count += 1;
+                };
+                conditional(visible[index].as_ref(), step)
             });
-            let steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
-                quote! {
+            let place_steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
+                let step = quote! {
+                    let size = measured[slot];
+                    let extent = extents[slot];
                     let (left, right) = ::ccineud_ui::container::align_cross(
                         #align,
                         _rect.min.x,
                         _rect.max.x,
-                        measured[#index].w,
+                        size.w,
                         ::ccineud_ui::widget::Measure::stretchable(
                             #shared,
                             ::ccineud_ui::widget::Axis::Row,
@@ -1630,36 +1753,59 @@ fn arrangement_layout(
                     );
                     let child_rect = ::ccineud_ui::__private::Rect::from_corners(
                         ::ccineud_ui::__private::Vec2::new(left, cursor),
-                        ::ccineud_ui::__private::Vec2::new(right, cursor + extents[#index]),
+                        ::ccineud_ui::__private::Vec2::new(right, cursor + extent),
                     );
                     ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
-                    cursor += extents[#index] + #gap;
-                }
+                    cursor += extent + #gap;
+                    slot += 1;
+                };
+                conditional_with_else(
+                    visible[index].as_ref(),
+                    step,
+                    quote!(::ccineud_ui::widget::Focus::clear_focus(#mutable);),
+                )
             });
             quote! {
-                let measured = [#(#measured),*];
-                let bases = [#(#bases),*];
-                let weights = [#(#weights),*];
+                let mut measured = [::ccineud_ui::paint::Size::default(); #count];
+                let mut bases = [0.0f32; #count];
+                let mut weights = [0.0f32; #count];
+                let mut count = 0usize;
+                #(#measure_steps)*
                 let extents = ::ccineud_ui::container::flex_sizes(
                     _rect.max.y - _rect.min.y,
-                    &bases,
-                    &weights,
+                    &bases[..count],
+                    &weights[..count],
                     #gap,
                 );
                 let mut cursor = _rect.min.y;
-                #(#steps)*
+                let mut slot = 0usize;
+                #(#place_steps)*
             }
         }
         Arrangement::Stack => {
-            let steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
+            let measure_steps = fields.iter().enumerate().map(|(index, (shared, _))| {
+                let step = quote! {
+                    measured[#index] = ::ccineud_ui::widget::Measure::measure(
+                        #shared,
+                        &mut ::ccineud_ui::widget::MeasureCtx {
+                            text: _cx.text,
+                            scale: _cx.scale,
+                            font_size: _cx.font_size,
+                        },
+                    );
+                };
+                conditional(visible[index].as_ref(), step)
+            });
+            let place_steps = fields.iter().enumerate().map(|(index, (shared, mutable))| {
                 let align_x = alignment_tokens(align_x[index]);
                 let align_y = alignment_tokens(align_y[index]);
-                quote! {
+                let step = quote! {
+                    let size = measured[#index];
                     let (left, right) = ::ccineud_ui::container::align_cross(
                         #align_x,
                         _rect.min.x,
                         _rect.max.x,
-                        measured[#index].w,
+                        size.w,
                         ::ccineud_ui::widget::Measure::stretchable(
                             #shared,
                             ::ccineud_ui::widget::Axis::Row,
@@ -1669,7 +1815,7 @@ fn arrangement_layout(
                         #align_y,
                         _rect.min.y,
                         _rect.max.y,
-                        measured[#index].h,
+                        size.h,
                         ::ccineud_ui::widget::Measure::stretchable(
                             #shared,
                             ::ccineud_ui::widget::Axis::Column,
@@ -1680,11 +1826,17 @@ fn arrangement_layout(
                         ::ccineud_ui::__private::Vec2::new(right, bottom),
                     );
                     ::ccineud_ui::widget::Layout::layout(#mutable, child_rect, &mut *_cx);
-                }
+                };
+                conditional_with_else(
+                    visible[index].as_ref(),
+                    step,
+                    quote!(::ccineud_ui::widget::Focus::clear_focus(#mutable);),
+                )
             });
             quote! {
-                let measured = [#(#measured),*];
-                #(#steps)*
+                let mut measured = [::ccineud_ui::paint::Size::default(); #count];
+                #(#measure_steps)*
+                #(#place_steps)*
             }
         }
     }
@@ -1702,41 +1854,61 @@ fn arrangement_stretchable(
     flex: &[f32],
     align_x: &[Alignment],
     align_y: &[Alignment],
+    visible: &[Option<Expr>],
 ) -> proc_macro2::TokenStream {
     if accessors.is_empty() {
         return quote!(false);
     }
-    let cross_checks = accessors.iter().map(|accessor| {
-        quote! {
+    let cross_checks = accessors.iter().zip(visible).map(|(accessor, visible)| {
+        visible_and(
+            visible.as_ref(),
+            quote! {
             ::ccineud_ui::widget::Measure::stretchable(#accessor, _axis)
-        }
+            },
+        )
     });
     match arrangement {
         Arrangement::Stack => {
-            let row_checks = accessors.iter().enumerate().map(|(index, accessor)| {
-                let align = alignment_tokens(align_x[index]);
-                quote! {
-                    ::ccineud_ui::container::align_uses_space(
-                        #align,
-                        ::ccineud_ui::widget::Measure::stretchable(
-                            #accessor,
-                            ::ccineud_ui::widget::Axis::Row,
-                        ),
-                    )
-                }
-            });
-            let column_checks = accessors.iter().enumerate().map(|(index, accessor)| {
-                let align = alignment_tokens(align_y[index]);
-                quote! {
-                    ::ccineud_ui::container::align_uses_space(
-                        #align,
-                        ::ccineud_ui::widget::Measure::stretchable(
-                            #accessor,
-                            ::ccineud_ui::widget::Axis::Column,
-                        ),
-                    )
-                }
-            });
+            let row_checks =
+                accessors
+                    .iter()
+                    .zip(visible)
+                    .enumerate()
+                    .map(|(index, (accessor, visible))| {
+                        let align = alignment_tokens(align_x[index]);
+                        visible_and(
+                            visible.as_ref(),
+                            quote! {
+                            ::ccineud_ui::container::align_uses_space(
+                                #align,
+                                ::ccineud_ui::widget::Measure::stretchable(
+                                    #accessor,
+                                    ::ccineud_ui::widget::Axis::Row,
+                                ),
+                            )
+                            },
+                        )
+                    });
+            let column_checks =
+                accessors
+                    .iter()
+                    .zip(visible)
+                    .enumerate()
+                    .map(|(index, (accessor, visible))| {
+                        let align = alignment_tokens(align_y[index]);
+                        visible_and(
+                            visible.as_ref(),
+                            quote! {
+                            ::ccineud_ui::container::align_uses_space(
+                                #align,
+                                ::ccineud_ui::widget::Measure::stretchable(
+                                    #accessor,
+                                    ::ccineud_ui::widget::Axis::Column,
+                                ),
+                            )
+                            },
+                        )
+                    });
             quote! {
                 match _axis {
                     ::ccineud_ui::widget::Axis::Row => false #(|| #row_checks)*,
@@ -1752,11 +1924,15 @@ fn arrangement_stretchable(
             let main_checks = flex
                 .iter()
                 .zip(accessors)
-                .filter(|(weight, _)| **weight > 0.0)
-                .map(|(_, accessor)| {
-                    quote! {
+                .zip(visible)
+                .filter(|((weight, _), _)| **weight > 0.0)
+                .map(|((_, accessor), visible)| {
+                    visible_and(
+                        visible.as_ref(),
+                        quote! {
                         ::ccineud_ui::widget::Measure::stretchable(#accessor, #main)
-                    }
+                        },
+                    )
                 });
             let cross = match align {
                 Alignment::Start => quote!(false),
@@ -1780,6 +1956,44 @@ fn alignment_tokens(align: Alignment) -> proc_macro2::TokenStream {
         Alignment::Center => quote!(::ccineud_ui::widget::Align::Center),
         Alignment::End => quote!(::ccineud_ui::widget::Align::End),
         Alignment::Stretch => quote!(::ccineud_ui::widget::Align::Stretch),
+    }
+}
+
+/// A statement that runs only while the field is visible.
+fn conditional(visible: Option<&Expr>, body: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    match visible {
+        Some(expr) => quote! {
+            if #expr {
+                #body
+            }
+        },
+        None => body,
+    }
+}
+
+/// A statement for the visible case and another for the hidden case.
+fn conditional_with_else(
+    visible: Option<&Expr>,
+    body: proc_macro2::TokenStream,
+    hidden: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    match visible {
+        Some(expr) => quote! {
+            if #expr {
+                #body
+            } else {
+                #hidden
+            }
+        },
+        None => body,
+    }
+}
+
+/// `test` narrowed by the field's visibility when it has one.
+fn visible_and(visible: Option<&Expr>, test: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    match visible {
+        Some(expr) => quote!((#expr) && (#test)),
+        None => test,
     }
 }
 
@@ -1970,6 +2184,51 @@ mod tests {
         assert!(tokens.contains("align_uses_space"));
         assert!(tokens.contains("pointer_position"));
         assert!(tokens.contains("is_pointer_release"));
+    }
+
+    #[test]
+    fn accepts_a_visibility_condition() {
+        let tokens = expand_source(
+            r#"
+            #[derive(Widget)]
+            #[ui(event_ctx = C)]
+            struct Panel {
+                #[ui(widget, visible = self.shown)]
+                body: Button,
+            }
+            "#,
+        )
+        .expect("a visibility condition must expand");
+        assert!(tokens.contains("self . shown"));
+    }
+
+    #[test]
+    fn rejects_visibility_without_a_widget_field() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(event_ctx = C)]
+            struct Panel {
+                #[ui(visible = self.shown)]
+                shown: bool,
+            }
+            "#,
+            "`visible` requires a widget field",
+        );
+    }
+
+    #[test]
+    fn rejects_visibility_on_enum_fields() {
+        assert_error(
+            r#"
+            #[derive(Widget)]
+            #[ui(event_ctx = C)]
+            enum Panel {
+                Form(#[ui(visible = self.shown)] Button),
+            }
+            "#,
+            "`visible` is not supported on enum variant fields",
+        );
     }
 
     #[test]

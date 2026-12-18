@@ -221,9 +221,9 @@ impl ServerDocumentPart {
     /// and line shunt branches), then converts each
     /// [`crate::world::OutputColumn`] into a
     /// [`ccineud_common::proto::s2c::FrameColumn`] with the terminal-major
-    /// six-value layout and the session identity tables. The frame carries only
-    /// simulation time and columns; the frame is transient and is never saved or
-    /// entered into the workspace.
+    /// six-value layout and the session identity tables. The frame carries the
+    /// simulation time, the core's reference angular frequency and the columns;
+    /// the frame is transient and is never saved or entered into the workspace.
     pub fn build_frame(&mut self, shared: &SharedDocumentPart) -> Result<Frame, WorkspaceError> {
         let mut out: Vec<crate::world::OutputColumn> = Vec::new();
         self.circuit
@@ -263,6 +263,7 @@ impl ServerDocumentPart {
         columns.sort_by_key(|column| column.target);
         Ok(Frame {
             time: shared.world.data.sim.time,
+            omega: self.circuit.state_info().omega,
             columns,
         })
     }
@@ -3722,6 +3723,10 @@ mod tests {
             doc.extra.last_frame.as_ref().expect("frame").time,
             doc.shared.world.data.sim.time
         );
+        assert_eq!(
+            doc.extra.last_frame.as_ref().expect("frame").omega,
+            doc.extra.circuit.state_info().omega
+        );
         assert_eq!(doc.shared.world.data.sim.time, 0.0);
 
         ServerDocumentPart::apply_sim_command(&mut doc.extra, &mut doc.shared, SimCommand::Run)
@@ -3732,6 +3737,10 @@ mod tests {
         let time = doc.shared.world.data.sim.time;
         assert!((time - 1.0).abs() < 1e-9, "simulation time is {time}");
         assert!((doc.extra.last_frame.as_ref().expect("frame").time - time).abs() < 1e-12);
+        assert_eq!(
+            doc.extra.last_frame.as_ref().expect("frame").omega,
+            doc.extra.circuit.state_info().omega
+        );
 
         ServerDocumentPart::apply_sim_command(&mut doc.extra, &mut doc.shared, SimCommand::Pause)
             .expect("pause");

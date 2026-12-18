@@ -31,7 +31,7 @@ use ccineud_common::expression::{Type, Value};
 use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
 use ccineud_common::proto::s2c::{
-    CommandResult, DiagnosticWire, DocumentDelta, Frame, ServerToClient,
+    CommandResult, DiagnosticWire, DocumentDelta, Frame, FrameColumn, FrameTarget, ServerToClient,
 };
 use ccineud_common::proto::{ContentPackInfo, DocumentIds, ObjId, PresetInfo, RequestId};
 use ccineud_common::registry::bindings::ResourceBindings;
@@ -1770,8 +1770,32 @@ impl GameScreen {
                     if !matches!(&panel.controls, ObjectPanelControls::Element(_)) {
                         panel.controls = ObjectPanelControls::Element(ElementControls::default());
                     }
+                    let column = self.data.frame.as_ref().and_then(|frame| {
+                        let identity = self.data.ids.identity_element(element)?;
+                        frame
+                            .columns
+                            .iter()
+                            .find(|column| column.target == FrameTarget::Element(identity))
+                    });
                     if let ObjectPanelControls::Element(controls) = &mut panel.controls {
                         controls.delete.enabled = !read_only && !editing;
+                        let params_caption = if controls.show_params {
+                            "隐藏参数"
+                        } else {
+                            "显示参数"
+                        };
+                        if controls.toggle_params.label != params_caption {
+                            controls.toggle_params.label = params_caption.to_owned();
+                        }
+                        let ports_caption = if controls.show_ports {
+                            "隐藏端口"
+                        } else {
+                            "显示端口"
+                        };
+                        if controls.toggle_ports.label != ports_caption {
+                            controls.toggle_ports.label = ports_caption.to_owned();
+                        }
+                        controls.readouts.sync(world, element, column);
                         controls.params.sync(resources, world, element, !read_only);
                     }
                 }
@@ -1797,6 +1821,14 @@ impl GameScreen {
         }
         self.status.path.text = path;
         self.status.sim_time.text = format!("仿真时间 {:.2} s", self.data.world.data.sim.time);
+        let frequency = match self.data.frame.as_ref() {
+            Some(frame) => format!(
+                "参考频率 f_ref {:.2} Hz",
+                frame.omega / std::f64::consts::TAU
+            ),
+            None => "参考频率 f_ref —".to_owned(),
+        };
+        set_text(&mut self.status.frequency, &frequency);
         self.status.hint.text = hint;
         self.bottom.rows.children = diagnostics;
     }
@@ -2077,16 +2109,29 @@ enum ObjectPanelControls {
 #[derive(Widget)]
 #[ui(event_ctx = GameEventContext<'_, '_>, layout = column)]
 struct ElementControls {
-    #[ui(widget)]
+    #[ui(widget, on_click = Self::on_toggle_params)]
+    toggle_params: Button,
+    #[ui(widget, on_click = Self::on_toggle_ports)]
+    toggle_ports: Button,
+    show_params: bool,
+    show_ports: bool,
+    #[ui(widget, visible = self.show_ports)]
+    readouts: PortReadouts,
+    #[ui(widget, visible = self.show_params)]
     params: ParameterList,
     #[ui(widget, on_click = Self::on_delete)]
     delete: Button,
 }
 
 impl Default for ElementControls {
-    /// The standard delete button.
+    /// Both sections shown, without rows or a selection to fill them.
     fn default() -> ElementControls {
         ElementControls {
+            toggle_params: button("隐藏参数"),
+            toggle_ports: button("隐藏端口"),
+            show_params: true,
+            show_ports: true,
+            readouts: PortReadouts::default(),
             params: ParameterList::default(),
             delete: button("删除"),
         }
@@ -2094,6 +2139,16 @@ impl Default for ElementControls {
 }
 
 impl ElementControls {
+    /// Shows or hides the parameter list.
+    fn on_toggle_params(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        self.show_params = !self.show_params;
+    }
+
+    /// Shows or hides the port readouts.
+    fn on_toggle_ports(&mut self, _ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
+        self.show_ports = !self.show_ports;
+    }
+
     /// Opens the confirmation for deleting the selected element.
     fn on_delete(&mut self, ctx: &mut GameEventContext<'_, '_>, _event: &ClickEvent) {
         if ctx.shell.read_only || ctx.shell.is_in_flight(PendingKind::Edit) {
@@ -2113,6 +2168,108 @@ impl ElementControls {
             target: DeleteTarget::Element(target),
             message: format!("确定删除元件「{name}」吗？与它相连的接线也会一并删除。"),
         });
+    }
+}
+
+/// Voltage and current readouts of the selected element's external ports.
+///
+/// The rows follow the definition's external port order. They are rebuilt only
+/// when the selected element or its definition changes; every new frame
+/// rewrites the texts in place. A port without a value in the latest frame
+/// shows a dash.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column, gap = 6.0)]
+struct PortReadouts {
+    selected: Option<Id<Element>>,
+    proto: Option<RegistryId<ElementDef>>,
+    #[ui(widget)]
+    rows: Columns<PortReadout>,
+}
+
+impl Default for PortReadouts {
+    /// A readout list without rows, rebuilt by `sync` for the selected element.
+    fn default() -> PortReadouts {
+        PortReadouts {
+            selected: None,
+            proto: None,
+            rows: Columns {
+                children: Vec::new(),
+                gap: 6.0,
+                align: Align::Stretch,
+                flex: 0.0,
+            },
+        }
+    }
+}
+
+impl PortReadouts {
+    /// Rebuilds or updates the rows from the selected element's definition and
+    /// the latest frame column of that element.
+    fn sync(&mut self, world: &World, element: Id<Element>, column: Option<&FrameColumn>) {
+        let Some(instance) = world.data.elements.get(element.index()) else {
+            return;
+        };
+        let Some(definition) = world.behavior_pack().element_def.get(instance.proto) else {
+            return;
+        };
+        let same_schema = self.selected == Some(element)
+            && self.proto == Some(instance.proto)
+            && self.rows.children.len() == definition.ports.len();
+        if !same_schema {
+            self.rows.children = (0..definition.ports.len())
+                .map(|index| PortReadout::new(index + 1))
+                .collect();
+            self.selected = Some(element);
+            self.proto = Some(instance.proto);
+        }
+        for (index, row) in self.rows.children.iter_mut().enumerate() {
+            let values = column.and_then(|column| column.values.get(index * 6..index * 6 + 6));
+            match values {
+                Some(values) => row.sync(
+                    Some((values[0], values[1], values[2])),
+                    Some((values[3], values[4], values[5])),
+                ),
+                None => row.sync(None, None),
+            }
+        }
+    }
+}
+
+/// One external port of the selected element.
+#[derive(Widget)]
+#[ui(event_ctx = GameEventContext<'_, '_>, layout = column, gap = 2.0)]
+struct PortReadout {
+    #[ui(widget)]
+    name: Label,
+    #[ui(widget)]
+    voltage: Label,
+    #[ui(widget)]
+    current: Label,
+}
+
+impl PortReadout {
+    /// A row for port `number` (one based) without a frame value yet.
+    fn new(number: usize) -> PortReadout {
+        PortReadout {
+            name: label(&format!("端口 {number}")),
+            voltage: label("电压 —"),
+            current: label("电流 —"),
+        }
+    }
+
+    /// Rewrites the voltage and current texts from the dc and AC envelope
+    /// components of one terminal, or from `None` when the frame has none.
+    fn sync(&mut self, voltage: Option<(f64, f64, f64)>, current: Option<(f64, f64, f64)>) {
+        let voltage = match voltage {
+            Some((dc, re, im)) => format_phase_quantity("电压", dc, re, im, "V"),
+            None => "电压 —".to_owned(),
+        };
+        let current = match current {
+            Some((dc, re, im)) => format_phase_quantity("电流", dc, re, im, "A"),
+            None => "电流 —".to_owned(),
+        };
+        set_text(&mut self.voltage, &voltage);
+        set_text(&mut self.current, &current);
     }
 }
 
@@ -2629,6 +2786,17 @@ fn format_float(value: f64, step: f64) -> String {
     format!("{value:.places$}")
 }
 
+/// Formats one terminal quantity as its DC component plus the amplitude and
+/// phase angle of its AC envelope, in the reference frame.
+fn format_phase_quantity(prefix: &str, dc: f64, re: f64, im: f64, unit: &str) -> String {
+    format!(
+        "{prefix} {} {unit}，交流 {} {unit}∠{:.1}°",
+        format_float(dc, 0.0),
+        format_float(re.hypot(im), 0.0),
+        im.atan2(re).to_degrees(),
+    )
+}
+
 /// Formats an unsupported parameter value as read-only text.
 fn format_value(value: &Value) -> String {
     match value {
@@ -2878,6 +3046,8 @@ struct StatusBar {
     #[ui(widget)]
     sim_time: Label,
     #[ui(widget)]
+    frequency: Label,
+    #[ui(widget)]
     hint: Label,
 }
 
@@ -2887,6 +3057,7 @@ impl Default for StatusBar {
         StatusBar {
             path: label(""),
             sim_time: label(""),
+            frequency: label(""),
             hint: label(""),
         }
     }
@@ -3152,10 +3323,10 @@ impl DeleteDialog {
 #[cfg(test)]
 mod tests {
     use super::{
-        float_range, merge_state_label, DeleteDialog, DeleteTarget, ElementControls,
-        GameEventContext, GamePage, GameScreen, GameScreenData, LineControls, NewDocumentForm,
-        ObjectPanelControls, ParamRow, PendingKind, SavesList, Shell, ShellCtx, ShellState,
-        WELCOME_TITLE,
+        float_range, format_phase_quantity, merge_state_label, DeleteDialog, DeleteTarget,
+        ElementControls, GameEventContext, GamePage, GameScreen, GameScreenData, LineControls,
+        NewDocumentForm, ObjectPanelControls, ParamRow, PendingKind, SavesList, Shell, ShellCtx,
+        ShellState, WELCOME_TITLE,
     };
     use ccineud_common::expression::{Function, FunctionType, Inst, Type, Value};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
@@ -3163,7 +3334,8 @@ mod tests {
     use ccineud_common::proto::c2s::{SimCommand, WorkspaceCommand};
     use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
     use ccineud_common::proto::s2c::{
-        CommandResult, DiagnosticWire, DocumentDelta, Frame, SaveOutcome, ServerToClient, Severity,
+        CommandResult, DiagnosticWire, DocumentDelta, Frame, FrameColumn, FrameTarget, SaveOutcome,
+        ServerToClient, Severity,
     };
     use ccineud_common::proto::{ContentPackInfo, ObjId, PresetInfo, RequestId};
     use ccineud_common::registry::element::{ElementDef, ElementMeta, ElementPort, PortDef};
@@ -4174,6 +4346,7 @@ mod tests {
                 doc: DocId::new(2),
                 frame: Box::new(Frame {
                     time: 5.0,
+                    omega: 0.0,
                     columns: Vec::new(),
                 }),
             })
@@ -6207,6 +6380,169 @@ mod tests {
         assert!(shell.state.pending.is_empty());
         assert!(shell.state.commands.is_empty());
         assert!(shell.state.read_only);
+    }
+
+    #[test]
+    fn element_port_readouts_and_reference_frequency_follow_frames() {
+        let mut shell = Shell::new();
+        let (doc, _element) = open_parameter_document(&mut shell);
+        let resources = Resources::new(empty_pack());
+        {
+            let screen = shell.game(doc).expect("the page exists");
+            let controls = element_controls(screen);
+            assert_eq!(controls.readouts.rows.children.len(), 2);
+            assert_eq!(controls.readouts.rows.children[0].name.text, "端口 1");
+            assert_eq!(controls.readouts.rows.children[0].voltage.text, "电压 —");
+            assert_eq!(controls.readouts.rows.children[0].current.text, "电流 —");
+            assert_eq!(screen.status.frequency.text, "参考频率 f_ref —");
+        }
+
+        let frame = |omega: f64, values: Vec<f64>| Frame {
+            time: 0.5,
+            omega,
+            columns: vec![FrameColumn {
+                target: FrameTarget::Element(ObjId::new(10)),
+                terminal_count: 2,
+                values,
+            }],
+        };
+        shell
+            .on_server_message(ServerToClient::Frame {
+                doc,
+                frame: Box::new(frame(
+                    std::f64::consts::TAU * 50.0,
+                    vec![1.0, 3.0, 4.0, 0.5, 0.0, -2.0, 7.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+                )),
+            })
+            .expect("the frame applies");
+        shell.sync_pages(&resources);
+        {
+            let screen = shell.game(doc).expect("the page exists");
+            let controls = element_controls(screen);
+            assert_eq!(
+                controls.readouts.rows.children[0].voltage.text,
+                "电压 1.000 V，交流 5.000 V∠53.1°"
+            );
+            assert_eq!(
+                controls.readouts.rows.children[0].current.text,
+                "电流 0.500 A，交流 2.000 A∠-90.0°"
+            );
+            assert_eq!(
+                controls.readouts.rows.children[1].voltage.text,
+                "电压 7.000 V，交流 1.000 V∠180.0°"
+            );
+            assert_eq!(
+                controls.readouts.rows.children[1].current.text,
+                "电流 0.000 A，交流 0.000 A∠0.0°"
+            );
+            assert_eq!(screen.status.frequency.text, "参考频率 f_ref 50.00 Hz");
+        }
+
+        shell
+            .on_server_message(ServerToClient::Frame {
+                doc,
+                frame: Box::new(frame(
+                    std::f64::consts::TAU * 60.0,
+                    vec![2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                )),
+            })
+            .expect("the frame applies");
+        shell.sync_pages(&resources);
+        {
+            let screen = shell.game(doc).expect("the page exists");
+            let controls = element_controls(screen);
+            assert_eq!(controls.readouts.rows.children.len(), 2);
+            assert_eq!(
+                controls.readouts.rows.children[0].voltage.text,
+                "电压 2.000 V，交流 0.000 V∠0.0°"
+            );
+            assert_eq!(screen.status.frequency.text, "参考频率 f_ref 60.00 Hz");
+        }
+
+        shell
+            .on_server_message(ServerToClient::Frame {
+                doc,
+                frame: Box::new(Frame {
+                    time: 0.6,
+                    omega: std::f64::consts::TAU * 50.0,
+                    columns: Vec::new(),
+                }),
+            })
+            .expect("an empty frame applies");
+        shell.sync_pages(&resources);
+        let screen = shell.game(doc).expect("the page exists");
+        let controls = element_controls(screen);
+        assert_eq!(controls.readouts.rows.children[1].voltage.text, "电压 —");
+        assert_eq!(controls.readouts.rows.children[1].current.text, "电流 —");
+    }
+
+    #[test]
+    fn element_controls_buttons_toggle_parameters_and_port_readouts() {
+        let mut shell = Shell::new();
+        let (doc, _element) = open_parameter_document(&mut shell);
+        let resources = Resources::new(empty_pack());
+        shell.state.read_only = true;
+        let (params_center, ports_center) = {
+            let screen = shell.game(doc).expect("the page exists");
+            let controls = element_controls(screen);
+            (
+                controls.toggle_params.rect.center(),
+                controls.toggle_ports.rect.center(),
+            )
+        };
+
+        click(&mut shell, params_center.x, params_center.y);
+        shell.sync_pages(&resources);
+        {
+            let controls = element_controls(shell.game(doc).expect("the page exists"));
+            assert!(!controls.show_params);
+            assert_eq!(controls.toggle_params.label, "显示参数");
+            assert!(controls.show_ports);
+        }
+
+        click(&mut shell, ports_center.x, ports_center.y);
+        shell.sync_pages(&resources);
+        {
+            let controls = element_controls(shell.game(doc).expect("the page exists"));
+            assert!(!controls.show_params);
+            assert!(!controls.show_ports);
+            assert_eq!(controls.toggle_ports.label, "显示端口");
+        }
+
+        click(&mut shell, params_center.x, params_center.y);
+        shell.sync_pages(&resources);
+        let controls = element_controls(shell.game(doc).expect("the page exists"));
+        assert!(controls.show_params);
+        assert_eq!(controls.toggle_params.label, "隐藏参数");
+    }
+
+    #[test]
+    fn phase_quantities_format_dc_amplitude_and_phase() {
+        assert_eq!(
+            format_phase_quantity("电压", 0.0, 0.0, 0.0, "V"),
+            "电压 0.000 V，交流 0.000 V∠0.0°"
+        );
+        assert_eq!(
+            format_phase_quantity("电流", 1.5, 1.0, -1.0, "A"),
+            "电流 1.500 A，交流 1.414 A∠-45.0°"
+        );
+        assert_eq!(
+            format_phase_quantity("电压", f64::NAN, f64::NAN, f64::NAN, "V"),
+            "电压 NaN V，交流 NaN V∠NaN°"
+        );
+    }
+
+    fn element_controls(screen: &GameScreen) -> &ElementControls {
+        let panel = &screen
+            .middle
+            .right
+            .as_ref()
+            .expect("a selection shows the panel")
+            .child;
+        let ObjectPanelControls::Element(controls) = &panel.controls else {
+            panic!("an element selection shows the element controls");
+        };
+        controls
     }
 
     #[test]

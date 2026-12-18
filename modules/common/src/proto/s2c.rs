@@ -452,8 +452,9 @@ impl Decode for ServerToClient {
 /// carries no revision and is never saved: a frame only describes the results
 /// of the step that produced it. Values are grouped per addressed object, and
 /// every element and line column uses the fixed terminal layout documented on
-/// [`FrameColumn`]. A frame carries the simulation time and the circuit state
-/// only; the integration scheme and step size are not part of the protocol.
+/// [`FrameColumn`]. A frame carries the simulation time, the reference angular
+/// frequency and the circuit state only; the integration scheme and step size
+/// are not part of the protocol.
 ///
 /// A frame addresses objects by their wire identity in the workspace revision
 /// the session holds. A frame never introduces an object: its document must
@@ -464,6 +465,8 @@ impl Decode for ServerToClient {
 pub struct Frame {
     /// Simulation time at the end of the step.
     pub time: f64,
+    /// Reference angular frequency at the end of the step, in radians per second.
+    pub omega: f64,
     /// Result columns, ordered by target identity.
     pub columns: Vec<FrameColumn>,
 }
@@ -590,6 +593,7 @@ impl Encode for Frame {
         sink: &mut W,
     ) -> Result<(), ccineud_util::io::Error<W::Err>> {
         self.time.encode(sink)?;
+        self.omega.encode(sink)?;
         self.columns.encode(sink)
     }
 }
@@ -600,6 +604,7 @@ impl Decode for Frame {
     ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
         Ok(Frame {
             time: f64::decode(source)?,
+            omega: f64::decode(source)?,
             columns: Vec::<FrameColumn>::decode(source)?,
         })
     }

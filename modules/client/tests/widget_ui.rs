@@ -645,6 +645,97 @@ struct MixedPanel {
 }
 
 #[derive(Widget)]
+#[ui(event_ctx = TestCtx, layout = column, gap = 4.0)]
+struct VisibilityColumn {
+    #[ui(widget)]
+    top: SizeLeaf,
+    #[ui(widget, visible = self.show)]
+    hidden: SizeLeaf,
+    #[ui(widget)]
+    bottom: SizeLeaf,
+    show: bool,
+}
+
+#[derive(Widget)]
+#[ui(event_ctx = TestCtx)]
+struct VisibilityButton {
+    #[ui(widget, visible = self.show)]
+    save: StubButton,
+    show: bool,
+}
+
+#[derive(Widget)]
+#[ui(event_ctx = TestCtx, layout = stack)]
+struct VisibilityStack {
+    #[ui(widget)]
+    under: StubButton,
+    #[ui(widget, visible = self.show)]
+    over: StubButton,
+    show: bool,
+}
+
+#[derive(Widget)]
+#[ui(event_ctx = TestCtx)]
+struct VisibilityInput {
+    #[ui(widget, visible = self.show)]
+    field: CountingButton,
+    show: bool,
+}
+
+#[derive(Widget)]
+#[ui(event_ctx = TestCtx)]
+struct VisibilityFocus {
+    #[ui(widget, visible = self.show)]
+    field: FocusLeaf,
+    show: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FocusLeaf {
+    focused: bool,
+    cleared: usize,
+}
+
+impl Measure for FocusLeaf {
+    fn measure(&self, _cx: &mut MeasureCtx<'_>) -> Size {
+        Size { w: 10.0, h: 10.0 }
+    }
+}
+
+impl Layout for FocusLeaf {
+    fn layout(&mut self, _rect: Rect, _cx: &mut LayoutCtx) {}
+}
+
+impl<R: Painter, C: ?Sized> Render<R, C> for FocusLeaf {
+    fn render(&self, _theme: &Theme, _renderer: &mut R, _ctx: &C) {}
+}
+
+impl HitTest for FocusLeaf {
+    fn hit_test(&self, _pos: Vec2<f32>) -> bool {
+        false
+    }
+}
+
+impl Focus for FocusLeaf {
+    fn clear_focus(&mut self) {
+        self.focused = false;
+        self.cleared += 1;
+    }
+
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+}
+
+impl<C> Click<C> for FocusLeaf {
+    fn on_click(&mut self, _ctx: &mut C, _event: &ClickEvent) {}
+}
+
+impl<C> Input<C> for FocusLeaf {
+    fn on_input(&mut self, _ctx: &mut C, _event: &InputEvent) {}
+}
+
+#[derive(Widget)]
 #[ui(event_ctx = TestCtx, layout = row, gap = 3.0)]
 struct ExplicitColumn {
     #[ui(widget)]
@@ -774,6 +865,114 @@ fn derived_option_none_is_still_one_layout_slot() {
         &mut fake_layout_cx(&metrics),
     );
     assert_eq!(panel.body.rect, boxed_rect(0.0, 4.0, 100.0, 24.0));
+}
+
+#[test]
+fn a_hidden_field_takes_no_space_or_gap() {
+    let metrics = FakeMetrics;
+    let mut panel = VisibilityColumn {
+        top: SizeLeaf::new(30.0, 10.0),
+        hidden: SizeLeaf::new(50.0, 40.0),
+        bottom: SizeLeaf::new(20.0, 20.0),
+        show: false,
+    };
+
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 30.0, h: 34.0 }
+    );
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.top.rect, boxed_rect(0.0, 0.0, 100.0, 10.0));
+    assert_eq!(panel.bottom.rect, boxed_rect(0.0, 14.0, 100.0, 34.0));
+    assert_eq!(panel.hidden.rect, Rect::EMPTY);
+
+    panel.show = true;
+    assert_eq!(
+        panel.measure(&mut fake_measure_cx(&metrics)),
+        Size { w: 50.0, h: 78.0 }
+    );
+}
+
+#[test]
+fn a_hidden_button_neither_hits_nor_receives_events() {
+    let mut panel = VisibilityButton {
+        save: button(0.0),
+        show: false,
+    };
+    let mut ctx = TestCtx::default();
+
+    assert!(!panel.hit_test(Vec2::new(5.0, 5.0)));
+    panel.on_click(&mut ctx, &click_at(5.0, 5.0));
+    assert_eq!(panel.save.clicks, 0);
+
+    panel.show = true;
+    assert!(panel.hit_test(Vec2::new(5.0, 5.0)));
+    panel.on_click(&mut ctx, &click_at(5.0, 5.0));
+    assert_eq!(panel.save.clicks, 1);
+}
+
+#[test]
+fn a_hidden_field_receives_no_input() {
+    let mut panel = VisibilityInput {
+        field: CountingButton::default(),
+        show: false,
+    };
+    let mut ctx = TestCtx::default();
+
+    panel.on_input(&mut ctx, &key_event());
+    assert_eq!(panel.field.inputs, 0);
+
+    panel.show = true;
+    panel.on_input(&mut ctx, &key_event());
+    assert_eq!(panel.field.inputs, 1);
+}
+
+#[test]
+fn a_stack_ignores_hidden_fields_when_dispatching_clicks() {
+    let mut panel = VisibilityStack {
+        under: button(0.0),
+        over: button(0.0),
+        show: false,
+    };
+    let mut ctx = TestCtx::default();
+
+    assert!(panel.hit_test(Vec2::new(5.0, 5.0)));
+    panel.on_click(&mut ctx, &click_at(5.0, 5.0));
+    assert_eq!(panel.under.clicks, 1);
+    assert_eq!(panel.over.clicks, 0);
+
+    panel.show = true;
+    panel.on_click(&mut ctx, &click_at(5.0, 5.0));
+    assert_eq!(panel.under.clicks, 1);
+    assert_eq!(panel.over.clicks, 1);
+}
+
+#[test]
+fn a_hidden_field_reports_no_focus_and_loses_it() {
+    let metrics = FakeMetrics;
+    let mut panel = VisibilityFocus {
+        field: FocusLeaf {
+            focused: true,
+            cleared: 0,
+        },
+        show: false,
+    };
+
+    assert!(!panel.is_focused());
+    panel.layout(
+        boxed_rect(0.0, 0.0, 100.0, 100.0),
+        &mut fake_layout_cx(&metrics),
+    );
+    assert_eq!(panel.field.cleared, 1);
+    assert!(!panel.field.focused);
+
+    panel.field.focused = true;
+    panel.clear_focus();
+    assert_eq!(panel.field.cleared, 2);
+    assert!(!panel.field.focused);
 }
 
 #[test]
