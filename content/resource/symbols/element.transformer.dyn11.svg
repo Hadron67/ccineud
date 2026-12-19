@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg">
   <circle cx="-0.25" cy="-0.0" r="0.3" fill="none" stroke="#202020" stroke-width="0.06"/>
   <circle cx="0.25" cy="-0.0" r="0.3" fill="none" stroke="#202020" stroke-width="0.06"/>
-  <path d="M 0.0 -0.0 L -1.0 -0.6 M 0.0 -0.0 L -1.0 -0.0 M 0.0 -0.0 L -1.0 0.6 M 0.0 -0.0 L 1.0 -0.6 M 0.0 -0.0 L 1.0 -0.0 M 0.0 -0.0 L 1.0 0.6 M 0.0 -0.0 L 1.0 1.2" fill="none" stroke="#202020" stroke-width="0.06"/>
-  <path data-port="0" data-port-group="0" data-merge-group="0" d="M -0.5 -0.6 L -1 -0.6" fill="none" stroke="none"/>
-  <path data-port="1" data-port-group="0" data-merge-group="0" data-main-port="true" d="M -0.5 0 L -1 0" fill="none" stroke="none"/>
-  <path data-port="2" data-port-group="0" data-merge-group="0" d="M -0.5 0.6 L -1 0.6" fill="none" stroke="none"/>
-  <path data-port="3" data-port-group="1" data-merge-group="0" d="M 0.5 -0.6 L 1 -0.6" fill="none" stroke="none"/>
-  <path data-port="4" data-port-group="1" data-merge-group="0" data-main-port="true" d="M 0.5 0 L 1 0" fill="none" stroke="none"/>
-  <path data-port="5" data-port-group="1" data-merge-group="0" d="M 0.5 0.6 L 1 0.6" fill="none" stroke="none"/>
+  <path d="M 0.0 0.0 L 1.0 1.2" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0.0 0.0 L -1 -0.6" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <path data-port="1" data-port-group="0" data-merge-group="0" data-main-port="true" d="M 0.0 0.0 L -1 0" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <path data-port="2" data-port-group="0" data-merge-group="0" d="M 0.0 0.0 L -1 0.6" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <path data-port="3" data-port-group="1" data-merge-group="0" d="M 0.0 0.0 L 1 -0.6" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <path data-port="4" data-port-group="1" data-merge-group="0" data-main-port="true" d="M 0.0 0.0 L 1 0" fill="none" stroke="#202020" stroke-width="0.06"/>
+  <path data-port="5" data-port-group="1" data-merge-group="0" d="M 0.0 0.0 L 1 0.6" fill="none" stroke="#202020" stroke-width="0.06"/>
   <path data-port="6" data-port-group="2" data-merge-group="1" data-main-port="true" d="M 0.5 1.2 L 1 1.2" fill="none" stroke="none"/>
 </svg>

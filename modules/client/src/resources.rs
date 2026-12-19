@@ -343,6 +343,39 @@ mod tests {
         assert!((bounds.max.x - 1.0).abs() < 1e-5);
         assert!((bounds.max.y - 0.3).abs() < 1e-5);
 
+        for (key, hidden_groups) in [
+            ("element.breaker.3p", vec![0, 0, 1, 1]),
+            ("element.transformer.dyn11", vec![0, 0, 1, 1]),
+            ("element.generator.delta", vec![0, 0]),
+            ("element.generator.workshop", vec![0, 0]),
+        ] {
+            let model = pack
+                .one_line_model
+                .resolve(key)
+                .expect("multi-port model exists");
+            let shape = pack
+                .symbol_shape
+                .get(model.drawing)
+                .expect("model drawing exists");
+            let mut hidden = Vec::new();
+            for pair in shape.draw_insts.windows(2) {
+                if let DrawInst::BrIfMerged { cond, .. } = &pair[0] {
+                    assert!(
+                        matches!(
+                            &pair[1],
+                            DrawInst::BeginPath {
+                                stroke: Some(_),
+                                ..
+                            }
+                        ),
+                        "the guarded port path draws the visible arm"
+                    );
+                    hidden.push(*cond);
+                }
+            }
+            assert_eq!(hidden, hidden_groups, "guarded port paths of `{key}`");
+        }
+
         let generator = pack
             .one_line_model
             .resolve("element.generator")

@@ -12,11 +12,11 @@
   - 单线图模型组装在确定主端口后，为每个非主端口元素的完整指令区间插入一条 `BrIfMerged`，目标指向区间之后；主端口、无端口元素与单端口组不插入分支。守卫后的绘制表替换 `symbol_shape` 中的同名条目，`OneLineModelDef::drawing` 槽位和键顺序不变。
   - 模型组装与 `ResourcePack` 解码校验 `BrIfMerged.cond` 小于模型端口组数量；包围盒计算把条件跳转当作空指令，不随合并状态变化。
 - `ccineud-client`：绘制回放改为带程序计数器的顺序执行，条件跳转与端口标记共用当前合并状态查询，预览保持全未合并，跳转不重置路径、笔画与填充累积。
-- 文档：更新 `shape.rs`、`resource_models.rs`、客户端回放注释、`doc/models-refactor2.md`、`doc/implementations.md` 中“绘制内容不随合并切换”的旧表述；内置 SVG 无需迁移，其端口路径本身不可见。
+- 文档：更新 `shape.rs`、`resource_models.rs`、客户端回放注释、`doc/models-refactor2.md`、`doc/implementations.md` 中“绘制内容不随合并切换”的旧表述；内置 4 个多端口 SVG（`breaker.3p`、`transformer.dyn11`、`generator.delta`、`generator.workshop`）把原先画在共享底图路径里的非主端口可见引线拆到各自的 `data-port` 路径，合并时随该路径跳过；主端口与单端口的可见引线不变，`dyn11` 端口 6 的引线仍独立常绘以保持端口方向。
 
 ### 已验证
 
-- 新增测试覆盖：条件跳转的编解码与目标等于末尾；解码拒绝越界、回退或落在未闭合路径内的分支/目标；非主端口绘制区间前的分支及默认主端口不分支、单端口组不分支；客户端合并时跳过守卫区间并继续绘制目标指令。
+- 新增测试覆盖：条件跳转的编解码与目标等于末尾；解码拒绝越界、回退或落在未闭合路径内的分支/目标；非主端口绘制区间前的分支及默认主端口不分支、单端口组不分支；客户端合并时跳过守卫区间并继续绘制目标指令；内置多端口符号的可见端口引线都位于被守卫的 `data-port` 绘制中。
 - `cargo test --workspace`、`cargo fmt --all --check`、wasm 目标与 `--no-default-features --features server` 检查、`cargo xtask build`、`node web/smoke.mjs` 均通过。
 
 ### 未做/未验证
