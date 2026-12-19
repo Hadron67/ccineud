@@ -1,4 +1,4 @@
-use crate::io::{write_u32, Write};
+use ccineud_codec::bytes::{write_u32, Write};
 
 /// Failure to split an inbound byte stream.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -106,7 +106,7 @@ pub fn write_packet<W: Write>(w: &mut W, data: &[u8]) -> Result<(), W::Err> {
 #[cfg(test)]
 mod tests {
     use super::{write_packet, Splitter, SplitterError};
-    use crate::io::Write;
+    use ccineud_codec::bytes::Write;
 
     fn build(packets: &[&[u8]]) -> Vec<u8> {
         let mut stream = Vec::new();

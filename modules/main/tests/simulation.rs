@@ -9,13 +9,13 @@
 
 mod harness;
 
+use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
 use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
 use ccineud_common::proto::element::WorldUpdateRequest;
 use ccineud_common::proto::s2c::{DocumentDelta, Frame, FrameTarget, ServerToClient};
 use ccineud_common::proto::{ObjId, ObjRef};
 use ccineud_common::world::{DocId, DocumentStatus, Element, Line, SimState};
 use ccineud_main::host::HostEvent;
-use ccineud_util::io::{Decode, Encode};
 use ccineud_util::packet::{write_packet, Splitter};
 use ccineud_util::str::Str;
 
@@ -44,9 +44,8 @@ fn sent_messages(h: &Harness, client: Client) -> Vec<ServerToClient> {
 
 /// Prefixes one encoded client message with the wire length prefix.
 fn packet(message: ClientToServer) -> Box<[u8]> {
-    let mut payload = Vec::new();
-    message
-        .encode(&mut payload)
+    let payload = message
+        .to_bytes()
         .expect("a client message encodes into its payload");
     let mut frame = Vec::new();
     write_packet(&mut frame, &payload).expect("the payload gets its length prefix");

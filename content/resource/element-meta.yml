@@ -1,45 +1,45 @@
 element.breaker:
   name: "@key:l10n.element.breaker.name"
   desc: "@key:l10n.element.breaker.desc"
-  one_line_model: "@key:element.breaker"
-  model: "@key:element.breaker"
+  one_line_model: {some: "@key:element.breaker"}
+  model: {some: "@key:element.breaker"}
 element.breaker.3p:
   name: "@key:l10n.element.breaker.3p.name"
   desc: "@key:l10n.element.breaker.3p.desc"
-  one_line_model: "@key:element.breaker.3p"
-  model: "@key:element.breaker.3p"
+  one_line_model: {some: "@key:element.breaker.3p"}
+  model: {some: "@key:element.breaker.3p"}
 element.bus:
   name: "@key:l10n.element.bus.name"
   desc: "@key:l10n.element.bus.desc"
-  one_line_model: "@key:element.bus"
-  model: "@key:element.bus"
+  one_line_model: {some: "@key:element.bus"}
+  model: {some: "@key:element.bus"}
 element.generator:
   name: "@key:l10n.element.generator.name"
   desc: "@key:l10n.element.generator.desc"
-  one_line_model: "@key:element.generator"
-  model: "@key:element.generator"
+  one_line_model: {some: "@key:element.generator"}
+  model: {some: "@key:element.generator"}
 element.generator.delta:
   name: "@key:l10n.element.generator.delta.name"
   desc: "@key:l10n.element.generator.delta.desc"
-  one_line_model: "@key:element.generator.delta"
-  model: "@key:element.generator.delta"
+  one_line_model: {some: "@key:element.generator.delta"}
+  model: {some: "@key:element.generator.delta"}
 element.generator.workshop:
   name: "@key:l10n.element.generator.workshop.name"
   desc: "@key:l10n.element.generator.workshop.desc"
-  one_line_model: "@key:element.generator.workshop"
-  model: "@key:element.generator.workshop"
+  one_line_model: {some: "@key:element.generator.workshop"}
+  model: {some: "@key:element.generator.workshop"}
 element.grounding:
   name: "@key:l10n.element.grounding.name"
   desc: "@key:l10n.element.grounding.desc"
-  one_line_model: "@key:element.grounding"
-  model: "@key:element.grounding"
+  one_line_model: {some: "@key:element.grounding"}
+  model: {some: "@key:element.grounding"}
 element.load:
   name: "@key:l10n.element.load.name"
   desc: "@key:l10n.element.load.desc"
-  one_line_model: "@key:element.load"
-  model: "@key:element.load"
+  one_line_model: {some: "@key:element.load"}
+  model: {some: "@key:element.load"}
 element.transformer.dyn11:
   name: "@key:l10n.element.transformer.dyn11.name"
   desc: "@key:l10n.element.transformer.dyn11.desc"
-  one_line_model: "@key:element.transformer.dyn11"
-  model: "@key:element.transformer.dyn11"
+  one_line_model: {some: "@key:element.transformer.dyn11"}
+  model: {some: "@key:element.transformer.dyn11"}

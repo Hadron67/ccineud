@@ -45,10 +45,11 @@ pub mod symbol;
 pub mod tag;
 pub mod tile;
 
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::registry::{Registry, RegistryId};
+use ccineud_resources::registry::{Registry, RegistryContext, RegistryId};
 use ccineud_resources::shape::SymbolShape;
-use ccineud_util::io::{Decode, Encode, Error as CodecError};
 use ccineud_util::str::Str;
 use element::{
     ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, VscArgs,
@@ -59,7 +60,8 @@ use symbol::OneLineModelDef;
 use tag::{TagDef, TagSet};
 use tile::{MapPreset, MapRegion, TileRegistry, TileSource};
 
-use crate::expression::{Function, ParamSource, Type};
+use crate::expression::{Function, FunctionContext, ParamSource, Type};
+use crate::load::ContentContext;
 
 /// Version of the [`BehaviorPack`] schema. It is bumped whenever a table layout
 /// or a definition changes in a way that makes old saves or message payloads
@@ -73,7 +75,7 @@ pub const SCHEMA_VERSION: u16 = 2;
 /// `"l10n.element.bus.name"`); the payload is the default Simplified Chinese
 /// text. Renderers keep their own translation tables keyed by the same stable
 /// keys, so the resource pack can be rebuilt without invalidating translations.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
 pub struct L10nKey(Str);
 
 impl L10nKey {
@@ -89,23 +91,6 @@ impl L10nKey {
     /// Default text.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
-    }
-}
-
-impl Encode for L10nKey {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.0.encode(sink)
-    }
-}
-
-impl Decode for L10nKey {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(L10nKey::new(Str::decode(source)?))
     }
 }
 
@@ -345,7 +330,7 @@ impl ContentHasher {
 /// lines, tags, tiles, presets, parameters and outputs) through [`RegistryKey`].
 /// These are opaque stable strings here: the server never resolves them against a
 /// [`ResourcePack`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct BehaviorPack {
     /// Behavior-pack schema version.
     pub schema: u16,
@@ -770,13 +755,13 @@ impl BehaviorPack {
     }
 }
 
-/// A [`ccineud_util::io::Write`] sink that folds everything written into a
-/// [`ContentHasher`], so a table can be hashed without materializing its bytes.
+/// A byte sink that folds everything written into a [`ContentHasher`], so a
+/// table can be hashed without materializing its bytes.
 struct HashSink<'a> {
     hasher: &'a mut ContentHasher,
 }
 
-impl ccineud_util::io::Write for HashSink<'_> {
+impl ccineud_codec::bytes::Write for HashSink<'_> {
     type Err = Infallible;
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), Infallible> {
@@ -789,10 +774,11 @@ impl ccineud_util::io::Write for HashSink<'_> {
 ///
 /// Encoding a table into this sink cannot fail at the I/O level; the marker byte
 /// only keeps the outcome deterministic if a length does not fit the wire layout.
-fn fold_encoded<T: Encode + ?Sized>(hasher: &mut ContentHasher, value: &T) {
+fn fold_encoded<T: Encode<()> + ?Sized>(hasher: &mut ContentHasher, value: &T) {
     let outcome = {
         let mut sink = HashSink { hasher };
-        value.encode(&mut sink)
+        let mut encoder = ccineud_codec::binary::BinaryEncoder::new(&mut sink);
+        value.encode(&mut encoder, &mut ())
     };
     if outcome.is_err() {
         hasher.write(b"encode-error");
@@ -1156,7 +1142,7 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// `one_line_model`/`model` references, which must exist in those tables.
 /// Resource loading never reads a behavior pack or constructs
 /// [`bindings::ResourceBindings`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct ResourcePack {
     /// Localization entries referenced by behavior definitions and element
     /// metadata.
@@ -1176,37 +1162,54 @@ pub struct ResourcePack {
     pub model_geometry: Registry<ModelGeometry>,
 }
 
-impl Encode for BehaviorPack {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.schema.encode(sink)?;
-        self.content_hash.encode(sink)?;
-        self.tag.encode(sink)?;
-        self.tiles.encode(sink)?;
-        self.map_preset.encode(sink)?;
-        self.element_def.encode(sink)?;
-        self.line_def.encode(sink)
-    }
-}
-
-impl Decode for BehaviorPack {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let schema = u16::decode(source)?;
+impl<C: FunctionContext + RegistryContext + ContentContext + ?Sized> Decode<C> for BehaviorPack
+where
+    TileSource: Decode<C>,
+{
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "BehaviorPack")?;
+        if !Decoder::field(decoder, "schema")? {
+            return Err(CodecError::invalid("missing field `schema`"));
+        }
+        let schema = decoder.decode::<u16, C>(ctx)?;
+        if !Decoder::field(decoder, "content_hash")? {
+            return Err(CodecError::invalid("missing field `content_hash`"));
+        }
+        let content_hash = decoder.decode::<ContentHash, C>(ctx)?;
+        if !Decoder::field(decoder, "tag")? {
+            return Err(CodecError::invalid("missing field `tag`"));
+        }
+        let tag = decoder.decode::<Registry<TagDef>, C>(ctx)?;
+        if !Decoder::field(decoder, "tiles")? {
+            return Err(CodecError::invalid("missing field `tiles`"));
+        }
+        let tiles = decoder.decode::<TileRegistry, C>(ctx)?;
+        if !Decoder::field(decoder, "map_preset")? {
+            return Err(CodecError::invalid("missing field `map_preset`"));
+        }
+        let map_preset = decoder.decode::<Registry<MapPreset>, C>(ctx)?;
+        if !Decoder::field(decoder, "element_def")? {
+            return Err(CodecError::invalid("missing field `element_def`"));
+        }
+        let element_def = decoder.decode::<Registry<ElementDef>, C>(ctx)?;
+        if !Decoder::field(decoder, "line_def")? {
+            return Err(CodecError::invalid("missing field `line_def`"));
+        }
+        let line_def = decoder.decode::<Registry<LineDef>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
         if schema != SCHEMA_VERSION {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid(
+                "behavior pack schema version does not match",
+            ));
         }
         let pack = BehaviorPack {
             schema,
-            content_hash: ContentHash::decode(source)?,
-            tag: Registry::<TagDef>::decode(source)?,
-            tiles: TileRegistry::decode(source)?,
-            map_preset: Registry::<MapPreset>::decode(source)?,
-            element_def: Registry::<ElementDef>::decode(source)?,
-            line_def: Registry::<LineDef>::decode(source)?,
+            content_hash,
+            tag,
+            tiles,
+            map_preset,
+            element_def,
+            line_def,
         };
         let tag_count = pack.tag.len() as u32;
         let tags_ok = |set: &TagSet| set.sorted().iter().all(|id| id.index() < tag_count);
@@ -1225,37 +1228,49 @@ impl Decode for BehaviorPack {
             }
         }
         if !valid {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid(
+                "behavior pack references are inconsistent",
+            ));
         }
         Ok(pack)
     }
 }
 
-impl Encode for ResourcePack {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.l10n.encode(sink)?;
-        self.element_meta.encode(sink)?;
-        self.one_line_model.encode(sink)?;
-        self.model.encode(sink)?;
-        self.symbol_shape.encode(sink)?;
-        self.model_geometry.encode(sink)
-    }
-}
-
-impl Decode for ResourcePack {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for ResourcePack {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "ResourcePack")?;
+        if !Decoder::field(decoder, "l10n")? {
+            return Err(CodecError::invalid("missing field `l10n`"));
+        }
+        let l10n = decoder.decode::<Registry<L10nKey>, C>(ctx)?;
+        if !Decoder::field(decoder, "element_meta")? {
+            return Err(CodecError::invalid("missing field `element_meta`"));
+        }
+        let element_meta = decoder.decode::<Registry<ElementMeta>, C>(ctx)?;
+        if !Decoder::field(decoder, "one_line_model")? {
+            return Err(CodecError::invalid("missing field `one_line_model`"));
+        }
+        let one_line_model = decoder.decode::<Registry<OneLineModelDef>, C>(ctx)?;
+        if !Decoder::field(decoder, "model")? {
+            return Err(CodecError::invalid("missing field `model`"));
+        }
+        let model = decoder.decode::<Registry<Model3DDef>, C>(ctx)?;
+        if !Decoder::field(decoder, "symbol_shape")? {
+            return Err(CodecError::invalid("missing field `symbol_shape`"));
+        }
+        let symbol_shape = decoder.decode::<Registry<SymbolShape>, C>(ctx)?;
+        if !Decoder::field(decoder, "model_geometry")? {
+            return Err(CodecError::invalid("missing field `model_geometry`"));
+        }
+        let model_geometry = decoder.decode::<Registry<ModelGeometry>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
         let pack = ResourcePack {
-            l10n: Registry::<L10nKey>::decode(source)?,
-            element_meta: Registry::<ElementMeta>::decode(source)?,
-            one_line_model: Registry::<OneLineModelDef>::decode(source)?,
-            model: Registry::<Model3DDef>::decode(source)?,
-            symbol_shape: Registry::<SymbolShape>::decode(source)?,
-            model_geometry: Registry::<ModelGeometry>::decode(source)?,
+            l10n,
+            element_meta,
+            one_line_model,
+            model,
+            symbol_shape,
+            model_geometry,
         };
         let l10n_len = pack.l10n.len() as u32;
         let shape_len = pack.symbol_shape.len() as u32;
@@ -1299,7 +1314,9 @@ impl Decode for ResourcePack {
             valid &= model.geometry.index() < geometry_len;
         }
         if !valid {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid(
+                "resource pack references are inconsistent",
+            ));
         }
         Ok(pack)
     }
@@ -1337,46 +1354,47 @@ pub enum ContentIssueCode {
     HashMismatch,
 }
 
-impl<T> Encode for RegistryKey<T> {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
+impl<T, C: ?Sized> Encode<C> for RegistryKey<T> {
+    fn encode<E: Encoder>(
         &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.key.encode(sink)
+        encoder: &mut E,
+        _ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.str(self.as_str())
     }
 }
 
-impl<T> Decode for RegistryKey<T> {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(RegistryKey::new(Str::decode(source)?))
+impl<T, C: RegistryContext + ?Sized> Decode<C> for RegistryKey<T> {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        let key = ctx.decode_registry_key(decoder)?;
+        Ok(RegistryKey::new(Str::Dynamic(key)))
     }
 }
 
-impl Encode for ContentHash {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
+impl<C: ?Sized> Encode<C> for ContentHash {
+    fn encode<E: Encoder>(
         &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        sink.write_all(self.0.as_slice())?;
-        Ok(())
+        encoder: &mut E,
+        _ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.bytes(self.0.as_slice())
     }
 }
 
-impl Decode for ContentHash {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let mut bytes = [0u8; 32];
-        source.read_exact(&mut bytes)?;
+impl<C: ?Sized> Decode<C> for ContentHash {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        let bytes = decoder.bytes()?;
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| CodecError::invalid("content hash must be 32 bytes"))?;
         Ok(ContentHash(bytes))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ccineud_util::io::{Decode, Encode, Error as CodecError};
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+    use ccineud_codec::{Encode, Encoder, ErrorKind};
     use ccineud_util::math::{Rgba, Vec2};
 
     use super::element::InternalNet;
@@ -1477,19 +1495,21 @@ mod tests {
     #[test]
     fn registry_decode_rejects_unordered_keys() {
         let mut bytes = Vec::new();
-        2u32.encode(&mut bytes).unwrap();
+        let mut encoder = ccineud_codec::binary::BinaryEncoder::new(&mut bytes);
+        encoder.begin_seq(2).unwrap();
         for key in ["b", "a"] {
-            key.encode(&mut bytes).unwrap();
+            encoder.begin_seq(2).unwrap();
+            encoder.str(key).unwrap();
             TagDef {
                 desc: RegistryKey::<L10nKey>::from_lit("l10n.test"),
             }
-            .encode(&mut bytes)
+            .encode(&mut encoder, &mut ())
             .unwrap();
+            encoder.end_seq().unwrap();
         }
-        assert!(matches!(
-            Registry::<TagDef>::from_bytes(&bytes),
-            Err(CodecError::Malformed)
-        ));
+        encoder.end_seq().unwrap();
+        let error = Registry::<TagDef>::from_bytes(&bytes).expect_err("unordered keys");
+        assert_eq!(error.kind(), ErrorKind::Invalid);
     }
 
     #[test]
@@ -1544,10 +1564,8 @@ mod tests {
         let pack = crate::testing::builtin_behavior_pack();
         let mut bytes = pack.to_bytes().expect("behavior pack encodes");
         bytes[..2].copy_from_slice(&(super::SCHEMA_VERSION + 1).to_le_bytes());
-        assert!(matches!(
-            BehaviorPack::from_bytes(&bytes),
-            Err(CodecError::Malformed)
-        ));
+        let error = BehaviorPack::from_bytes(&bytes).expect_err("schema mismatch");
+        assert_eq!(error.kind(), ErrorKind::Invalid);
     }
 
     #[test]

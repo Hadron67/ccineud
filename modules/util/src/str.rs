@@ -14,19 +14,21 @@ impl Str {
     }
 }
 
-impl crate::io::Encode for Str {
-    fn encode<W: crate::io::Write + ?Sized>(
+impl<C: ?Sized> ccineud_codec::Encode<C> for Str {
+    fn encode<E: ccineud_codec::Encoder>(
         &self,
-        sink: &mut W,
-    ) -> Result<(), crate::io::Error<W::Err>> {
-        self.as_str().encode(sink)
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), ccineud_codec::Error<E::Source>> {
+        self.as_str().encode(encoder, ctx)
     }
 }
 
-impl crate::io::Decode for Str {
-    fn decode<R: crate::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, crate::io::Error<R::Err>> {
-        Ok(Str::Dynamic(String::decode(source)?.into_boxed_str()))
+impl<C: ?Sized> ccineud_codec::Decode<C> for Str {
+    fn decode<D: ccineud_codec::Decoder>(
+        decoder: &mut D,
+        _ctx: &mut C,
+    ) -> Result<Self, ccineud_codec::Error<D::Source>> {
+        Ok(Str::Dynamic(decoder.str()?.into_boxed_str()))
     }
 }

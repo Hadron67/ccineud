@@ -28,6 +28,7 @@ pub use host::FakeHost;
 
 use std::collections::BTreeMap;
 
+use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
 use ccineud_common::fs::FsEvent;
 use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
 use ccineud_common::proto::buffer::PacketLimits;
@@ -46,7 +47,6 @@ use ccineud_main::game::Game;
 use ccineud_main::host::{ConnectionId, HostEvent};
 use ccineud_main::settings::Settings;
 use ccineud_resources::registry::RegistryId;
-use ccineud_util::io::{Decode, Encode};
 use ccineud_util::math::Vec2;
 use ccineud_util::packet::{write_packet, Splitter};
 
@@ -312,9 +312,8 @@ impl Harness {
     /// Delivers one encoded client message in an iteration carrying the next
     /// clock notification, so the tick of that iteration decodes it.
     pub fn deliver(&mut self, client: Client, message: ClientToServer) {
-        let mut payload = Vec::new();
-        message
-            .encode(&mut payload)
+        let payload = message
+            .to_bytes()
             .expect("a client message encodes into its payload");
         let mut frame = Vec::new();
         write_packet(&mut frame, &payload).expect("the payload gets its length prefix");
@@ -506,9 +505,8 @@ impl Harness {
                 .expect("the server splits its own frames");
             let inbox = self.inbox.entry(connection).or_default();
             for packet in packets {
-                let mut source: &[u8] = &packet;
                 inbox.push(
-                    ServerToClient::decode(&mut source)
+                    ServerToClient::from_bytes(&packet)
                         .expect("every server frame decodes into a message"),
                 );
             }

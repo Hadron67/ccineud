@@ -636,11 +636,11 @@ impl Default for ConnectionManager {
 
 #[cfg(test)]
 mod tests {
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
     use ccineud_common::proto::buffer::PacketLimits;
     use ccineud_common::proto::c2s::ClientToServer;
     use ccineud_common::proto::s2c::ServerToClient;
     use ccineud_common::proto::PROTOCOL_VERSION;
-    use ccineud_util::io::{Decode, Encode};
     use ccineud_util::packet::{write_packet, Splitter};
 
     use super::{ClientConnection, ConnectionError, ConnectionManager, OutboxError};
@@ -665,10 +665,7 @@ mod tests {
     }
 
     fn frame(message: ClientToServer) -> Box<[u8]> {
-        let mut payload = Vec::new();
-        message
-            .encode(&mut payload)
-            .expect("a client message encodes");
+        let payload = message.to_bytes().expect("a client message encodes");
         let mut frame = Vec::new();
         write_packet(&mut frame, &payload).expect("the payload gets its length prefix");
         frame.into_boxed_slice()

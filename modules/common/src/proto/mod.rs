@@ -48,8 +48,9 @@
 
 use std::{collections::HashMap, marker::PhantomData};
 
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 use crate::registry::{L10nKey, RegistryKey};
 use crate::world::{Element, Line, Net};
@@ -90,22 +91,26 @@ impl RequestId {
     }
 }
 
-impl Encode for RequestId {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.0.encode(sink)
+impl<C: ?Sized> Encode<C> for RequestId {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        _ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.u64(self.0)
     }
 }
 
-impl Decode for RequestId {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(RequestId::new(u64::decode(source)?))
+impl<C: ?Sized> Decode<C> for RequestId {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Ok(RequestId::new(decoder.u64()?))
     }
 }
 
 /// One loaded content pack as announced to a client.
 ///
 /// The name is a stable key: document creation names the pack, never an index.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct ContentPackInfo {
     /// Stable pack name.
     pub name: Box<str>,
@@ -116,7 +121,7 @@ pub struct ContentPackInfo {
 }
 
 /// The content packs a server can create documents from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct ContentCatalog {
     /// Packs in provider order.
     pub packs: Vec<ContentPackInfo>,
@@ -129,7 +134,7 @@ pub struct ContentCatalog {
 /// `RegistryId<MapPreset>` never crosses the wire before the document exists.
 /// The display name is a stable resource key: the client resolves it against its
 /// global resource pack, because the server does not own localization data.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct PresetInfo {
     /// Stable key inside the pack's map-preset registry.
     pub key: Box<str>,
@@ -143,7 +148,7 @@ pub struct PresetInfo {
 ///
 /// Used only in replies that report objects created by a request; the request
 /// index lets a client match a created object back to the request that made it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum ObjRef {
     /// A world net.
     Net(ObjId<Net>),
@@ -154,7 +159,7 @@ pub enum ObjRef {
 }
 
 /// One object created by a request, tagged with its request index.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub struct CreatedObject {
     /// Index of the [`crate::proto::c2s::WorkspaceCommand::DocumentRequest`]
     /// list item that created the object. Several objects may share one index.
@@ -239,15 +244,19 @@ impl<T> std::fmt::Debug for ObjId<T> {
     }
 }
 
-impl<T> Encode for ObjId<T> {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.index.encode(sink)
+impl<T, C: ?Sized> Encode<C> for ObjId<T> {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        _ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.u64(self.index)
     }
 }
 
-impl<T> Decode for ObjId<T> {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ObjId::new(u64::decode(source)?))
+impl<T, C: ?Sized> Decode<C> for ObjId<T> {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Ok(ObjId::new(decoder.u64()?))
     }
 }
 
@@ -435,14 +444,12 @@ impl DocumentIds {
 #[cfg(test)]
 mod tests {
     use super::RequestId;
-    use ccineud_util::io::{Decode, Encode};
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
 
     #[test]
     fn request_ids_round_trip() {
-        let mut bytes = Vec::new();
-        RequestId::new(42).encode(&mut bytes).unwrap();
-        let mut source = &bytes[..];
-        assert_eq!(RequestId::decode(&mut source).unwrap(), RequestId::new(42));
+        let bytes = RequestId::new(42).to_bytes().unwrap();
+        assert_eq!(RequestId::from_bytes(&bytes).unwrap(), RequestId::new(42));
     }
 }
 
@@ -470,13 +477,14 @@ mod wire_tests {
     use crate::registry::{L10nKey, RegistryKey};
     use crate::world::terrain::{TerrainRegion, TileEdit};
     use crate::world::{DocId, DocumentStatus, Element, Line, Net, SimState};
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+    use ccineud_codec::ErrorKind;
     use ccineud_resources::registry::RegistryId;
     use ccineud_util::id::Id;
-    use ccineud_util::io::{Decode, Encode, Error as CodecError};
     use ccineud_util::math::Vec2;
     use ccineud_util::str::Str;
 
-    fn check_round_trip<T: Encode + Decode>(value: &T) {
+    fn check_round_trip<T: BinaryEncode + BinaryDecode>(value: &T) {
         let bytes = value.to_bytes().unwrap();
         let decoded = T::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.to_bytes().unwrap(), bytes);
@@ -574,7 +582,7 @@ mod wire_tests {
 
         assert!(matches!(
             ClientToServer::from_bytes(&[7]),
-            Err(CodecError::Malformed)
+            Err(error) if error.kind() == ErrorKind::Invalid
         ));
     }
 
@@ -603,7 +611,7 @@ mod wire_tests {
 
         assert!(matches!(
             WorkspaceCommand::from_bytes(&[5]),
-            Err(CodecError::Malformed)
+            Err(error) if error.kind() == ErrorKind::Invalid
         ));
     }
 
@@ -621,7 +629,7 @@ mod wire_tests {
         }
         assert!(matches!(
             SimCommand::from_bytes(&[5]),
-            Err(CodecError::Malformed)
+            Err(error) if error.kind() == ErrorKind::Invalid
         ));
     }
 
@@ -745,7 +753,7 @@ mod wire_tests {
         }
         assert!(matches!(
             WorldUpdate::from_bytes(&[25]),
-            Err(CodecError::Malformed)
+            Err(error) if error.kind() == ErrorKind::Invalid
         ));
     }
 
@@ -861,7 +869,7 @@ mod wire_tests {
         }
         assert!(matches!(
             WorldUpdateRequest::from_bytes(&[23]),
-            Err(CodecError::Malformed)
+            Err(error) if error.kind() == ErrorKind::Invalid
         ));
     }
 
@@ -1068,20 +1076,21 @@ mod wire_tests {
         }
         assert!(matches!(
             ServerToClient::from_bytes(&[14]),
-            Err(CodecError::Malformed)
+            Err(error) if error.kind() == ErrorKind::Invalid
         ));
     }
 
     #[test]
     fn frame_columns_must_match_the_terminal_count() {
         let mut bytes = Vec::new();
-        0u8.encode(&mut bytes).unwrap();
-        ObjId::<Element>::new(1).encode(&mut bytes).unwrap();
-        2u32.encode(&mut bytes).unwrap();
-        vec![0.0f64; 6].encode(&mut bytes).unwrap();
+        FrameTarget::Element(ObjId::<Element>::new(1))
+            .encode_to(&mut bytes)
+            .unwrap();
+        2u32.encode_to(&mut bytes).unwrap();
+        vec![0.0f64; 6].encode_to(&mut bytes).unwrap();
         assert!(matches!(
             FrameColumn::from_bytes(&bytes),
-            Err(CodecError::Malformed)
+            Err(error) if error.kind() == ErrorKind::Invalid
         ));
 
         let valid = FrameColumn {
@@ -1090,6 +1099,21 @@ mod wire_tests {
             values: vec![0.0; 12],
         };
         check_round_trip(&valid);
+    }
+
+    #[test]
+    fn binary_messages_reject_truncated_and_trailing_bytes() {
+        let bytes = ClientToServer::Ping { nonce: 7 }.to_bytes().unwrap();
+        assert!(matches!(
+            ClientToServer::from_bytes(&bytes[..bytes.len() - 1]),
+            Err(error) if error.kind() == ErrorKind::Backend
+        ));
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(matches!(
+            ClientToServer::from_bytes(&trailing),
+            Err(error) if error.kind() == ErrorKind::Invalid
+        ));
     }
 
     #[test]
@@ -1193,130 +1217,5 @@ mod wire_tests {
         assert_eq!(map.identity(Id::new(3)), Some(third));
         assert_eq!(map.identity(Id::new(1)), None);
         assert_eq!(map.iter().count(), 2);
-    }
-}
-
-/// Encoded in declaration order: `name`, `default_preset`.
-impl Encode for ContentPackInfo {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.name.as_ref().encode(sink)?;
-        match &self.default_preset {
-            None => 0u8.encode(sink),
-            Some(key) => {
-                1u8.encode(sink)?;
-                key.as_ref().encode(sink)
-            }
-        }
-    }
-}
-
-impl Decode for ContentPackInfo {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ContentPackInfo {
-            name: String::decode(source)?.into_boxed_str(),
-            default_preset: Option::<String>::decode(source)?.map(String::into_boxed_str),
-        })
-    }
-}
-
-impl Encode for ContentCatalog {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.packs.encode(sink)
-    }
-}
-
-impl Decode for ContentCatalog {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ContentCatalog {
-            packs: Vec::decode(source)?,
-        })
-    }
-}
-
-impl Encode for PresetInfo {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.key.as_ref().encode(sink)?;
-        self.name.encode(sink)?;
-        self.tile_size_m.encode(sink)
-    }
-}
-
-impl Decode for PresetInfo {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(PresetInfo {
-            key: String::decode(source)?.into_boxed_str(),
-            name: RegistryKey::decode(source)?,
-            tile_size_m: f32::decode(source)?,
-        })
-    }
-}
-
-impl Encode for ObjRef {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        match self {
-            ObjRef::Net(obj) => {
-                0u8.encode(sink)?;
-                obj.encode(sink)
-            }
-            ObjRef::Element(obj) => {
-                1u8.encode(sink)?;
-                obj.encode(sink)
-            }
-            ObjRef::Line(obj) => {
-                2u8.encode(sink)?;
-                obj.encode(sink)
-            }
-        }
-    }
-}
-
-impl Decode for ObjRef {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(ObjRef::Net(ObjId::decode(source)?)),
-            1 => Ok(ObjRef::Element(ObjId::decode(source)?)),
-            2 => Ok(ObjRef::Line(ObjId::decode(source)?)),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-/// Writes an optional owned string with the shared `Option` tag.
-///
-/// `ccineud_util::io` has no `Encode` implementation for `Box<str>`, so the
-/// tagged form is written by hand.
-pub(crate) fn encode_opt_str<W: Write + ?Sized>(
-    value: Option<&str>,
-    sink: &mut W,
-) -> Result<(), CodecError<W::Err>> {
-    match value {
-        None => 0u8.encode(sink),
-        Some(text) => {
-            1u8.encode(sink)?;
-            text.encode(sink)
-        }
-    }
-}
-
-/// Reads an optional owned string written by [`encode_opt_str`].
-pub(crate) fn decode_opt_str<R: Read + ?Sized>(
-    source: &mut R,
-) -> Result<Option<Box<str>>, CodecError<R::Err>> {
-    Ok(Option::<String>::decode(source)?.map(String::into_boxed_str))
-}
-
-impl Encode for CreatedObject {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.request_index.encode(sink)?;
-        self.object.encode(sink)
-    }
-}
-
-impl Decode for CreatedObject {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(CreatedObject {
-            request_index: u32::decode(source)?,
-            object: ObjRef::decode(source)?,
-        })
     }
 }

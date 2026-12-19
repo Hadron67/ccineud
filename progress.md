@@ -1,5 +1,47 @@
 # 实施进度
 
+## 本轮：基于状态机的统一 codec
+
+### 状态
+
+按 `doc/codec-refactor.md` 实现完毕：
+
+- 新增 `ccineud-codec`：
+  - 定义 `Encoder`/`Decoder` 状态机协议与类型侧 `Encode<C>`/`Decode<C>`，不定义值树、访问器或字段描述 trait；后端维护打开的记录、序列和枚举栈，拒绝不平衡/乱序调用。
+  - 公共 `Error<E>` + `ErrorKind::{Backend, Protocol, Invalid, Unsupported}`，可携带消息与后端来源/节点错误；协议调用错误不再依赖 panic。
+  - `bytes` 层接收 util 的 `Read`/`Write` 与小端标量/长度辅助；`binary` 非结构化后端按调用顺序写读，记录/字段/枚举名不占字节，序列长度 `u32`、枚举下标 `u8`、串/字节串长度 `u32`；严格校验布尔字节、非法枚举下标、截断、超长与尾随数据；标量按请求宽度直接读取不做转换。
+  - 提供 `BinaryEncoder`/`BinaryDecoder`、`finish()` 尾随检查以及 `BinaryEncode`/`BinaryDecode` 扩展。
+- 新增 `ccineud-codec-macros`：
+  - `#[derive(Encode)]`/`#[derive(Decode)]`：命名记录、单字段透明元组、元组记录序列、枚举单元/单键载荷分支；拒绝单元结构体、空元组结构体、union 与空枚举（编译失败用例覆盖）。
+  - 字段属性 `encode_ctx`/`decode_ctx`/`ctx`/`default`，支持重复/冲突编译期拒绝、`ctx` 同时作用于两方向且可为两方向写不同目标类型、默认表达式仅在缺失时求值、上下文字段级覆盖与修改延续；泛型/生命周期不遮蔽（含 `r#` 字段名与 snake_case 变体名）。
+  - `ctx`/属性解析兼容 `Type = expr`、`Type, expr`、仅 `Type`（默认 `&mut *ctx`）以及 `ctx(Enc = e; Dec = d)` 等写法。
+- 资源层：
+  - `Loader` 内实现基于节点与位置的结构化 YAML `Decoder`：按字段名乱序/回访访问、缺失/重复/未知/形状校验、结束结构时处理未消费字段、`@file:` 透明跟随并保留引用链、取得子值经解码器入口给语义错误补节点位置；标量精确数值转换（宽度/符号边界、精确浮点缩窄、整数-浮点精确互转、字符串/布尔与数字不互转），不支持 null 作为普通标量。
+  - `RegistryContext` 负责 `RegistryId`/`RegistryKey` 的二进制索引与 YAML `@key:` 解析；`Registry`、清单与目录约束仍由资源层预收集/检查，值通过 codec 解码。
+  - `BehaviorPack`/`ResourcePack` 仍实现二进制 `Decode<C>` 并保留跨表校验；清单入口改为显式 `load_behavior_pack_file`/`load_resource_pack_file` + `decode_behavior_pack`/`decode_resource_pack`。
+  - 删除 `ccineud-resources-macros`、旧 `Load` trait 及实现。
+- 迁移所有 crate 与内置内容：
+  - `util`、`core`、`common`、`main`、`client`、`xtask` 全部改用新 trait/二进制扩展；删除 `ccineud_util::io` 与旧 `util`/`core` codec 草稿。
+  - 网络消息与共享/内容类型改用派生或手写新协议，二进制布局按声明字段/枚举顺序更新；协议世界/文档/存档/资源校验测试更新到新表示。
+  - 内置 YAML 内容调整为新表示：`Vec2`/`Vec3`/`Rgba`/`BoundingBox`/`Rect` 用命名映射、`Option` 用 `none`/`some: ...`、参数默认与界值用带标签的 `Value` 映射、矩阵用 `matrix: {rows, cols, data}`。
+  - 文档：更新 `doc/implementations.md` 与模块注释。
+
+### 已验证
+
+- `cargo test --workspace`：全部通过（含新增 codec 二进制协议/错误用例、YAML 结构化/数值/引用链/语义错误定位用例、宏派生与编译失败用例）。
+- `cargo fmt --all --check`、`cargo check --workspace --all-targets` 通过。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown`、`cargo check -p ccineud-wasm --no-default-features --features server` 通过。
+- `cargo xtask build` 通过并打包行为/资源内容；`node web/smoke.mjs` 输出 `smoke ok`。
+- 确认仓库内已无旧 `ccineud_util::io`、`Load` trait/派生与 `ccineud-resources-macros` 残留。
+
+### 与文档的偏移/实现细节
+
+1. 字段上下文表达式若直接访问具体外层上下文（如 `ctx.inner`），派生实现需要知道外层上下文类型，因此额外支持容器属性 `#[encode_context(Type)]` / `#[decode_context(Type)]`（无该属性时实现对所有 `C` 泛型成立，表达式须能泛型通过）。
+2. 结构化 YAML 后端的错误在 codec 内部保留 `ErrorKind` 分类，经 `Loader::decode` 资源入口转换为现有 `PackError`；`PackError` 继续携带位置/引用链。`ccineud_resources::load` 仅适用于普通 YAML 值，清单与注册表组装通过显式资源层入口完成。
+3. 内置 `element.generator.workshop` 的 f32 包围盒从 `±1.4/±0.9` 调整为 `±1.5/±1.0`，因为新规则要求浮点缩窄必须精确，十进制 `1.4`/`0.9` 无法被 f32 无舍入保留。
+4. `core` 所有编解码仍为手写 impl（保持既有校验与布局控制），字段协议顺序已与声明顺序对齐（含 `State`/`Node`），`InitialPlan.channels` 按 `[bool; 2]` 序列编码。
+5. 序列中的 `Registry` 每条目以二元序列包裹键和值（序列协议每项只能是一个值）；相关内容哈希与二进制布局随表示更新，不兼容旧字节。
+
 ## 本轮：合并时跳过非主端口绘制
 
 ### 状态

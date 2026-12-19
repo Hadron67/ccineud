@@ -9,8 +9,8 @@
 //! documents; the `Encode`/`Decode` implementations are kept for that global
 //! settings file.
 
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_core::config::Config;
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 use crate::world::StepControl;
 
@@ -61,24 +61,46 @@ impl From<&Settings> for StepControl {
 
 /// Encoded in declaration order: `config`, `transient_window_s`,
 /// `max_dt_attempts`.
-impl Encode for Settings {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.config.encode(sink)?;
-        self.transient_window_s.encode(sink)?;
-        self.max_dt_attempts.encode(sink)
+impl Encode<()> for Settings {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        ctx: &mut (),
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.begin_struct("Settings")?;
+        encoder.field("config")?;
+        self.config.encode(encoder, ctx)?;
+        encoder.field("transient_window_s")?;
+        self.transient_window_s.encode(encoder, ctx)?;
+        encoder.field("max_dt_attempts")?;
+        self.max_dt_attempts.encode(encoder, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Settings {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let config = Config::decode(source)?;
-        if config.validate().is_err() {
-            return Err(CodecError::Malformed);
+impl Decode<()> for Settings {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut ()) -> Result<Self, CodecError<D::Source>> {
+        decoder.begin_struct("Settings")?;
+        if !decoder.field("config")? {
+            return Err(CodecError::invalid("missing field `config`"));
         }
+        let config = Config::decode(decoder, ctx)?;
+        if config.validate().is_err() {
+            return Err(CodecError::invalid("invalid simulation configuration"));
+        }
+        if !decoder.field("transient_window_s")? {
+            return Err(CodecError::invalid("missing field `transient_window_s`"));
+        }
+        let transient_window_s = decoder.decode::<f64, ()>(ctx)?;
+        if !decoder.field("max_dt_attempts")? {
+            return Err(CodecError::invalid("missing field `max_dt_attempts`"));
+        }
+        let max_dt_attempts = decoder.decode::<u32, ()>(ctx)?;
+        decoder.end_struct()?;
         Ok(Settings {
             config,
-            transient_window_s: f64::decode(source)?,
-            max_dt_attempts: u32::decode(source)?,
+            transient_window_s,
+            max_dt_attempts,
         })
     }
 }

@@ -61,8 +61,9 @@ pub mod terrain;
 
 use std::fmt;
 
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 use ccineud_util::math::Vec2;
 use ccineud_util::palette::PalettedContainer;
 use ccineud_util::slab::{Entry, Slab};
@@ -82,7 +83,7 @@ use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 ///
 /// This is the identity of a terminal across the world model, edit commands and
 /// the protocol: the element handle plus the external port index content assigns.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
 pub struct ElementPortRef {
     /// Element the port belongs to.
     pub element: Id<Element>,
@@ -90,26 +91,10 @@ pub struct ElementPortRef {
     pub port: ElementPort,
 }
 
-impl Encode for ElementPortRef {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.element.encode(sink)?;
-        self.port.encode(sink)
-    }
-}
-
-impl Decode for ElementPortRef {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ElementPortRef {
-            element: Id::decode(source)?,
-            port: ElementPort::decode(source)?,
-        })
-    }
-}
-
 /// Reference to one waypoint slot of one element.
 ///
 /// `waypoint` is below the element definition's `waypoint_count`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
 pub struct WaypointPortRef {
     /// Element that hosts the waypoint.
     pub element: Id<Element>,
@@ -117,24 +102,8 @@ pub struct WaypointPortRef {
     pub waypoint: u32,
 }
 
-impl Encode for WaypointPortRef {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.element.encode(sink)?;
-        self.waypoint.encode(sink)
-    }
-}
-
-impl Decode for WaypointPortRef {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(WaypointPortRef {
-            element: Id::decode(source)?,
-            waypoint: u32::decode(source)?,
-        })
-    }
-}
-
 /// Backreference from an element waypoint slot to the line mounted there.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
 pub struct WaypointNodeRef {
     /// Line mounted on the waypoint.
     pub line: Id<Line>,
@@ -148,7 +117,7 @@ pub struct WaypointNodeRef {
 /// net is legal between edits and is removed by [`World::disconnect`]. A net
 /// carries no solver state: the reference preference lives in main's core
 /// netlist, not in the shared world.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Net {
     /// Terminals on this net, in insertion order.
     pub terminals: Vec<ElementPortRef>,
@@ -160,7 +129,9 @@ pub struct Net {
 /// generation: nodes live exactly as long as the element instance and are
 /// rebuilt together with it. Two internal networks share a node exactly when
 /// their handles are equal.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode,
+)]
 pub struct ElementNodeId(u16);
 
 impl ElementNodeId {
@@ -177,25 +148,13 @@ impl ElementNodeId {
     }
 }
 
-impl Encode for ElementNodeId {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.0.encode(sink)
-    }
-}
-
-impl Decode for ElementNodeId {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ElementNodeId(u16::decode(source)?))
-    }
-}
-
 /// Instance slot of one internal network declared by an element definition.
 ///
 /// The slot is indexed by [`InternalNet`] in definition order, so
 /// `internal_nets[net.index()]` names the node that network belongs to. Slots
 /// are kept even for internal networks no primitive or port references, which
 /// keeps the definition index and the instance index aligned.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct ElementInternalNet {
     /// Definition index this slot instantiates.
     pub net: InternalNet,
@@ -214,7 +173,7 @@ pub struct ElementInternalNet {
 /// the node slots those networks belong to. Internal networks of one port group
 /// share that port's node; an internal network only used inside the device gets
 /// a node of its own. [`Element::node_count`] is the resulting node count.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Element {
     /// Definition.
     pub proto: RegistryId<ElementDef>,
@@ -242,7 +201,7 @@ pub struct Element {
 ///
 /// The endpoints are normalized so that `from_port <= to_port`; the electrical
 /// model is symmetric, so the order only exists to make the stored form unique.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Line {
     /// Definition.
     pub proto: RegistryId<LineDef>,
@@ -348,7 +307,7 @@ impl fmt::Display for WorldError {
 ///
 /// [`World`] is encoded as its behavior pack, then its finite terrain, then its
 /// [`SimState`], then the object arenas (nets, elements and lines).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct World {
     /// Behavior pack this world was created against; immutable for its lifetime.
     pack: BehaviorPack,
@@ -1696,100 +1655,160 @@ fn union_sets(parent: &mut [usize], left: usize, right: usize) {
     }
 }
 
-/// Writes a slab slot by slot: the `u32` slot count, then one `u8` tag per slot
-/// (`0` vacant, `1` occupied) followed by the value when occupied.
-fn encode_slab<T: Encode, W: Write + ?Sized>(
+/// Writes a slab as a sequence of optional slots: each slot is encoded as
+/// [`Option<T>`] in index order, so the vacant/occupied tag and the value
+/// travel together and the free list is rebuilt on decode.
+fn encode_slab<T, C: ?Sized, E: Encoder>(
     slab: &Slab<T>,
-    sink: &mut W,
-) -> Result<(), CodecError<W::Err>> {
-    let count = u32::try_from(slab.capacity()).map_err(|_| CodecError::Unsupported)?;
-    count.encode(sink)?;
+    encoder: &mut E,
+    ctx: &mut C,
+) -> Result<(), CodecError<E::Source>>
+where
+    T: Encode<C>,
+{
+    let count = u32::try_from(slab.capacity())
+        .map_err(|_| CodecError::unsupported("slab capacity exceeds u32"))?;
+    encoder.begin_seq(count as usize)?;
     for index in 0..count {
-        match slab.entry(index) {
-            Some(Entry::Occupied { value }) => {
-                1u8.encode(sink)?;
-                value.encode(sink)?;
-            }
-            Some(Entry::Vacant { .. }) => 0u8.encode(sink)?,
-            None => return Err(CodecError::Malformed),
-        }
+        let slot = match slab.entry(index) {
+            Some(Entry::Occupied { value }) => Some(value),
+            Some(Entry::Vacant { .. }) => None,
+            None => return Err(CodecError::invalid("slab slot is missing")),
+        };
+        slot.encode(encoder, ctx)?;
     }
-    Ok(())
+    encoder.end_seq()
 }
 
 /// Reads a slab written by [`encode_slab`]; the free list is rebuilt by
 /// [`Slab::from_entries`].
-fn decode_slab<T: Decode, R: Read + ?Sized>(source: &mut R) -> Result<Slab<T>, CodecError<R::Err>> {
-    let count = u32::decode(source)?;
-    let mut entries = Vec::new();
+fn decode_slab<T, C: ?Sized, D: Decoder>(
+    decoder: &mut D,
+    ctx: &mut C,
+) -> Result<Slab<T>, CodecError<D::Source>>
+where
+    T: Decode<C>,
+{
+    let count = decoder.begin_seq()?;
+    let mut entries = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        match u8::decode(source)? {
-            0 => entries.push(Entry::Vacant { next: None }),
-            1 => entries.push(Entry::Occupied {
-                value: T::decode(source)?,
-            }),
-            _ => return Err(CodecError::Malformed),
+        match decoder.decode::<Option<T>, C>(ctx)? {
+            Some(value) => entries.push(Entry::Occupied { value }),
+            None => entries.push(Entry::Vacant { next: None }),
         }
     }
+    decoder.end_seq()?;
     Ok(Slab::from_entries(entries))
 }
 
-/// Encodes a world together with the behavior pack it owns.
-///
-/// Layout: the [`BehaviorPack`] first (schema version, content hash and every
-/// behavior table), then the finite terrain, the [`SimState`], and the object
-/// arenas in fixed order (nets, elements, lines). Element
-/// instances are written whole, including their internal networks and node
-/// counts, so a decoded document reproduces the same internal topology without
-/// recomputing it. Vacant slots are preserved (`Slab::entry` /
-/// `Slab::from_entries`) so handles in other parts of the document keep
-/// addressing the same objects.
-///
-/// The behavior pack is part of the world, so a save needs no external content
-/// header and no external registry argument. The client's resource pack is never
-/// encoded.
-impl Encode for World {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.pack.encode(sink)?;
-        self.data.terrain.encode(sink)?;
-        self.data.sim.encode(sink)?;
-        encode_slab(&self.data.nets, sink)?;
-        encode_slab(&self.data.elements, sink)?;
-        encode_slab(&self.data.lines, sink)
+/// Encodes the world's data in declaration order: `terrain`, `sim`, `nets`,
+/// `elements`, `lines`.
+impl<C: ?Sized> Encode<C> for WorldData
+where
+    Terrain: Encode<C>,
+    SimState: Encode<C>,
+    Net: Encode<C>,
+    Element: Encode<C>,
+    Line: Encode<C>,
+{
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.begin_struct("WorldData")?;
+        encoder.field("terrain")?;
+        self.terrain.encode(encoder, ctx)?;
+        encoder.field("sim")?;
+        self.sim.encode(encoder, ctx)?;
+        encoder.field("nets")?;
+        encode_slab(&self.nets, encoder, ctx)?;
+        encoder.field("elements")?;
+        encode_slab(&self.elements, encoder, ctx)?;
+        encoder.field("lines")?;
+        encode_slab(&self.lines, encoder, ctx)?;
+        encoder.end_struct()
     }
 }
 
-/// Decodes a world written by [`World::encode`](Encode::encode).
+/// Decodes the world's data in declaration order; the world-level checks run
+/// after [`World`] has decoded its behavior pack and data together.
+impl<C: ?Sized> Decode<C> for WorldData
+where
+    Terrain: Decode<C>,
+    SimState: Decode<C>,
+    Net: Decode<C>,
+    Element: Decode<C>,
+    Line: Decode<C>,
+{
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        decoder.begin_struct("WorldData")?;
+        if !decoder.field("terrain")? {
+            return Err(CodecError::invalid("missing field `terrain`"));
+        }
+        let terrain = decoder.decode::<Terrain, C>(ctx)?;
+        if !decoder.field("sim")? {
+            return Err(CodecError::invalid("missing field `sim`"));
+        }
+        let sim = decoder.decode::<SimState, C>(ctx)?;
+        if !decoder.field("nets")? {
+            return Err(CodecError::invalid("missing field `nets`"));
+        }
+        let nets = decode_slab::<Net, C, D>(decoder, ctx)?;
+        if !decoder.field("elements")? {
+            return Err(CodecError::invalid("missing field `elements`"));
+        }
+        let elements = decode_slab::<Element, C, D>(decoder, ctx)?;
+        if !decoder.field("lines")? {
+            return Err(CodecError::invalid("missing field `lines`"));
+        }
+        let lines = decode_slab::<Line, C, D>(decoder, ctx)?;
+        decoder.end_struct()?;
+        Ok(WorldData {
+            terrain,
+            sim,
+            nets,
+            elements,
+            lines,
+        })
+    }
+}
+
+/// Decodes a world written by its [`Encode`] implementation.
 ///
-/// The behavior pack is decoded first and its schema is checked against
-/// [`crate::registry::SCHEMA_VERSION`]; a mismatching schema is rejected before
-/// any table is reinterpreted. The decoded terrain, tile states and object
-/// references are validated against that pack. A corrupted save is rejected
-/// here; it is never silently reinterpreted against the platform's current
-/// content. The resource pack takes no part in the save.
-impl Decode for World {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let pack = BehaviorPack::decode(source)?;
-        let world = World {
-            pack,
-            data: WorldData {
-                terrain: Terrain::decode(source)?,
-                sim: SimState::decode(source)?,
-                nets: decode_slab(source)?,
-                elements: decode_slab(source)?,
-                lines: decode_slab(source)?,
-            },
-        };
+/// The behavior pack is decoded first and its schema is checked by the pack's
+/// own decoder; any mismatch is rejected before the tables are reinterpreted.
+/// The decoded terrain, tile states and object references are validated against
+/// that pack. A corrupted save is rejected here; it is never silently
+/// reinterpreted against the platform's current content. The resource pack
+/// takes no part in the save.
+impl<C: ?Sized> Decode<C> for World
+where
+    BehaviorPack: Decode<C>,
+    WorldData: Decode<C>,
+{
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        decoder.begin_struct("World")?;
+        if !decoder.field("pack")? {
+            return Err(CodecError::invalid("missing field `pack`"));
+        }
+        let pack = decoder.decode::<BehaviorPack, C>(ctx)?;
+        if !decoder.field("data")? {
+            return Err(CodecError::invalid("missing field `data`"));
+        }
+        let data = decoder.decode::<WorldData, C>(ctx)?;
+        decoder.end_struct()?;
+        let world = World { pack, data };
         world
             .check_invariants()
-            .map_err(|_| CodecError::Malformed)?;
+            .map_err(|error| CodecError::invalid(error.to_string()))?;
         Ok(world)
     }
 }
 
 /// Simulation phase of one document, mirrored to render for the tab and the
 /// view chrome.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum DocumentStatus {
     /// Loaded and paused.
     Paused,
@@ -1806,7 +1825,7 @@ pub enum DocumentStatus {
 /// time, start time of day and steps per tick. Main-only transient data
 /// (pending paused-step time, diagnostics and the last frame) is not part of
 /// this value; it stays in main's document runtime.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct SimState {
     /// Simulation phase shown in the tab; a document steps only when
     /// [`DocumentStatus::Running`].
@@ -1863,7 +1882,7 @@ impl Default for SimState {
 /// introduced; a replica builds its world from the same pack. It is never a
 /// session-wide value and never changes after the world is created. The client's
 /// global resource pack is not part of the shared document.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct SharedDocumentPart {
     /// The document's electrical object world, its terrain and its simulation
     /// run state.
@@ -1911,7 +1930,7 @@ pub struct Document<E> {
 /// its identity. The identity names a document, not a stable slot in
 /// [`Workspace::docs`]; the workspace stores documents in a vector so its order
 /// is the tab/creation order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, DeriveEncode, DeriveDecode)]
 pub struct DocId(u64);
 
 impl DocId {
@@ -1925,18 +1944,6 @@ impl DocId {
     #[inline]
     pub const fn index(self) -> u64 {
         self.0
-    }
-}
-
-impl Encode for DocId {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.0.encode(sink)
-    }
-}
-
-impl Decode for DocId {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(DocId::new(u64::decode(source)?))
     }
 }
 
@@ -2022,8 +2029,9 @@ impl<E> Default for Workspace<E> {
 
 #[cfg(test)]
 mod tests {
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode, BinaryEncoder};
+    use ccineud_codec::{Encode, ErrorKind};
     use ccineud_util::id::Id;
-    use ccineud_util::io::{Decode, Encode, Error as CodecError};
     use ccineud_util::math::Vec2;
     use ccineud_util::palette::PalettedContainer;
 
@@ -2195,20 +2203,48 @@ mod tests {
     #[test]
     fn a_damaged_object_arena_is_rejected() {
         let mut truncated = empty_behavior_pack().to_bytes().unwrap();
-        Terrain::default().encode(&mut truncated).unwrap();
-        SimState::new().encode(&mut truncated).unwrap();
-        2u32.encode(&mut truncated).unwrap();
-        assert!(World::from_bytes(&truncated).is_err());
+        {
+            let mut encoder = BinaryEncoder::new(&mut truncated);
+            Terrain::default().encode(&mut encoder, &mut ()).unwrap();
+            SimState::new().encode(&mut encoder, &mut ()).unwrap();
+            2u32.encode(&mut encoder, &mut ()).unwrap();
+        }
+        assert_eq!(
+            World::from_bytes(&truncated).unwrap_err().kind(),
+            ErrorKind::Backend
+        );
 
         let mut bad_tag = empty_behavior_pack().to_bytes().unwrap();
-        Terrain::default().encode(&mut bad_tag).unwrap();
-        SimState::new().encode(&mut bad_tag).unwrap();
-        1u32.encode(&mut bad_tag).unwrap();
-        2u8.encode(&mut bad_tag).unwrap();
-        assert!(matches!(
-            World::from_bytes(&bad_tag),
-            Err(CodecError::Malformed)
-        ));
+        {
+            let mut encoder = BinaryEncoder::new(&mut bad_tag);
+            Terrain::default().encode(&mut encoder, &mut ()).unwrap();
+            SimState::new().encode(&mut encoder, &mut ()).unwrap();
+            1u32.encode(&mut encoder, &mut ()).unwrap();
+            2u8.encode(&mut encoder, &mut ()).unwrap();
+        }
+        assert_eq!(
+            World::from_bytes(&bad_tag).unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
+
+        let mut world_bytes = World::new(empty_behavior_pack()).to_bytes().unwrap();
+        world_bytes.pop();
+        assert_eq!(
+            World::from_bytes(&world_bytes).unwrap_err().kind(),
+            ErrorKind::Backend
+        );
+
+        let mut trailing = World::new(empty_behavior_pack()).to_bytes().unwrap();
+        trailing.push(0);
+        assert_eq!(
+            World::from_bytes(&trailing).unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
+
+        assert_eq!(
+            DocumentStatus::from_bytes(&[3]).unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
     }
 
     #[test]
@@ -2228,10 +2264,28 @@ mod tests {
             Err(WorldError::Invariant(_))
         ));
         let bytes = world.to_bytes().unwrap();
-        assert!(matches!(
-            World::from_bytes(&bytes),
-            Err(CodecError::Malformed)
-        ));
+        assert_eq!(
+            World::from_bytes(&bytes).unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn terrain_regions_round_trip() {
+        let region = TerrainRegion {
+            origin: TilePos::new(-3, 7),
+            size: Vec2::new(3, 2),
+            tiles: PalettedContainer::from_fn(6, |index| TileStateId::new(index % 3)),
+        };
+        let bytes = region.to_bytes().unwrap();
+        let decoded = TerrainRegion::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.origin, region.origin);
+        assert_eq!(decoded.size, region.size);
+        assert_eq!(
+            decoded.tiles.iter().collect::<Vec<_>>(),
+            region.tiles.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(decoded.to_bytes().unwrap(), bytes);
     }
 
     #[test]
@@ -2293,200 +2347,6 @@ mod tests {
         assert!(sim.running());
         sim.status = DocumentStatus::Faulted;
         assert!(!sim.running());
-    }
-}
-
-impl Encode for Net {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.terminals.encode(sink)
-    }
-}
-
-impl Decode for Net {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Net {
-            terminals: Vec::decode(source)?,
-        })
-    }
-}
-
-impl Encode for ElementInternalNet {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.net.encode(sink)?;
-        self.node.encode(sink)
-    }
-}
-
-impl Decode for ElementInternalNet {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ElementInternalNet {
-            net: InternalNet::decode(source)?,
-            node: ElementNodeId::decode(source)?,
-        })
-    }
-}
-
-/// Writes element waypoint slots in slot order with the usual `Option` tag;
-/// [`WaypointNodeRef`] has no codec of its own because it only appears here.
-fn encode_waypoint_slots<W: Write + ?Sized>(
-    slots: &[Option<WaypointNodeRef>],
-    sink: &mut W,
-) -> Result<(), CodecError<W::Err>> {
-    let count = u32::try_from(slots.len()).map_err(|_| CodecError::Unsupported)?;
-    count.encode(sink)?;
-    for slot in slots {
-        match slot {
-            None => 0u8.encode(sink)?,
-            Some(reference) => {
-                1u8.encode(sink)?;
-                reference.line.encode(sink)?;
-                reference.waypoint.encode(sink)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Reads element waypoint slots written by [`encode_waypoint_slots`].
-fn decode_waypoint_slots<R: Read + ?Sized>(
-    source: &mut R,
-) -> Result<Vec<Option<WaypointNodeRef>>, CodecError<R::Err>> {
-    let count = u32::decode(source)?;
-    let mut slots = Vec::with_capacity(count.min(4096) as usize);
-    for _ in 0..count {
-        match u8::decode(source)? {
-            0 => slots.push(None),
-            1 => slots.push(Some(WaypointNodeRef {
-                line: Id::decode(source)?,
-                waypoint: u32::decode(source)?,
-            })),
-            _ => return Err(CodecError::Malformed),
-        }
-    }
-    Ok(slots)
-}
-
-impl Encode for Element {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.proto.encode(sink)?;
-        self.display_name.as_ref().encode(sink)?;
-        self.params.encode(sink)?;
-        self.internal_nets.encode(sink)?;
-        self.node_count.encode(sink)?;
-        self.nets.encode(sink)?;
-        encode_waypoint_slots(&self.waypoints_lines, sink)?;
-        self.transform.encode(sink)?;
-        self.schematic.encode(sink)
-    }
-}
-
-/// Definition-dependent checks (parameter count and types, port and node
-/// ranges) need the document's behavior pack, so they run in [`World`]'s decode
-/// after the pack has been read, not here.
-impl Decode for Element {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Element {
-            proto: RegistryId::<ElementDef>::decode(source)?,
-            display_name: String::decode(source)?.into_boxed_str(),
-            params: Vec::<Value>::decode(source)?,
-            internal_nets: Vec::<ElementInternalNet>::decode(source)?,
-            node_count: u32::decode(source)?,
-            nets: Vec::<Option<Id<Net>>>::decode(source)?,
-            waypoints_lines: decode_waypoint_slots(source)?,
-            transform: Transform::decode(source)?,
-            schematic: SchematicPlacement::decode(source)?,
-        })
-    }
-}
-
-impl Encode for Line {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.proto.encode(sink)?;
-        self.display_name.as_ref().encode(sink)?;
-        self.from_port.encode(sink)?;
-        self.to_port.encode(sink)?;
-        self.waypoints.encode(sink)?;
-        self.params.encode(sink)?;
-        self.merge_anchor.encode(sink)
-    }
-}
-
-/// Endpoint and waypoint checks need the behavior pack and the object graph,
-/// so they run after the whole world has been decoded.
-impl Decode for Line {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Line {
-            proto: RegistryId::<LineDef>::decode(source)?,
-            display_name: String::decode(source)?.into_boxed_str(),
-            from_port: ElementPortRef::decode(source)?,
-            to_port: ElementPortRef::decode(source)?,
-            waypoints: Vec::<WaypointPortRef>::decode(source)?,
-            params: Vec::<Value>::decode(source)?,
-            merge_anchor: bool::decode(source)?,
-        })
-    }
-}
-
-impl Encode for SimState {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.status.encode(sink)?;
-        self.time.encode(sink)?;
-        self.start_time_of_day.encode(sink)?;
-        self.steps_per_tick.encode(sink)
-    }
-}
-
-impl Decode for SimState {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(SimState {
-            status: DocumentStatus::decode(source)?,
-            time: f64::decode(source)?,
-            start_time_of_day: f64::decode(source)?,
-            steps_per_tick: u32::decode(source)?,
-        })
-    }
-}
-
-impl Encode for DocumentStatus {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let tag: u8 = match self {
-            DocumentStatus::Paused => 0,
-            DocumentStatus::Running => 1,
-            DocumentStatus::Faulted => 2,
-        };
-        tag.encode(sink)
-    }
-}
-
-impl Decode for DocumentStatus {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(DocumentStatus::Paused),
-            1 => Ok(DocumentStatus::Running),
-            2 => Ok(DocumentStatus::Faulted),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-/// Encoded in declaration order: `world`, `title`, `path`, `dirty`.
-impl Encode for SharedDocumentPart {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.world.encode(sink)?;
-        self.title.encode(sink)?;
-        self.path.encode(sink)?;
-        self.dirty.encode(sink)
-    }
-}
-
-impl Decode for SharedDocumentPart {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(SharedDocumentPart {
-            world: World::decode(source)?,
-            title: Str::decode(source)?,
-            path: Option::<Str>::decode(source)?,
-            dirty: bool::decode(source)?,
-        })
     }
 }
 

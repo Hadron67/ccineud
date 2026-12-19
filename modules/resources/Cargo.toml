@@ -8,3 +8,5 @@ license.workspace = true
 
 [dependencies]
 ccineud-util = { path = "../util" }
+ccineud-codec = { path = "../codec" }
+ccineud-codec-macros = { path = "../codec-macros" }

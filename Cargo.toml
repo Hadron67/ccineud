@@ -1,9 +1,10 @@
 [workspace]
 members = [
     "modules/core",
+    "modules/codec",
+    "modules/codec-macros",
     "modules/util",
     "modules/resources",
-    "modules/resources-macros",
     "modules/common",
     "modules/main",
     "modules/ui",

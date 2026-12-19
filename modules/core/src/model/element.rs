@@ -258,12 +258,6 @@ pub enum ElementData {
     },
     /// Resistance–mutual network with its static $L_0$ analysis.
     MutualNetwork(MutualNetwork),
-    /// Classic second-order synchronous generator (interface element).
-    Generator(Generator),
-    /// Voltage-source converter (interface element).
-    Vsc(Vsc),
-    /// Line-commutated converter (interface element).
-    Lcc(Lcc),
     /// Independent source; only the DC channel carries a value.
     Source {
         /// Voltage or current source.
@@ -271,6 +265,12 @@ pub enum ElementData {
         /// DC-channel value; `None` means a zero rhs.
         dc: Option<f64>,
     },
+    /// Classic second-order synchronous generator (interface element).
+    Generator(Generator),
+    /// Voltage-source converter (interface element).
+    Vsc(Vsc),
+    /// Line-commutated converter (interface element).
+    Lcc(Lcc),
     /// Host-defined element.
     Dynamic(Box<dyn ElementOp>),
 }

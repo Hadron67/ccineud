@@ -10,9 +10,6 @@
 //!   specific free slot;
 //! * [`set::Set<T>`]: a sorted set whose iteration order is part of the
 //!   result, used where determinism must not depend on hashing;
-//! * [`io`]: little-endian byte codecs, the [`io::Read`] / [`io::Write`]
-//!   traits they are generic over, and the [`io::Encode`] / [`io::Decode`]
-//!   traits for the data types of the higher layers;
 //! * [`palette`]: the [`palette::PackedIntArray`] bit packer and
 //!   [`palette::PalettedContainer`], which store chunk terrain as a palette
 //!   plus packed indices (or raw values in direct mode);
@@ -29,10 +26,8 @@
 #![warn(missing_debug_implementations)]
 
 pub mod bitset;
-pub mod codec;
 pub mod id;
 pub mod input;
-pub mod io;
 pub mod math;
 pub mod packet;
 pub mod palette;

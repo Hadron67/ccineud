@@ -9,7 +9,7 @@
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
-use crate::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 
 /// Scalar type the metric helpers ([`Vec2::length`], [`Vec2::lerp`], …) are
 /// generic over.
@@ -57,7 +57,9 @@ impl Scalar for f64 {
 /// The scalar is `f32` for world and symbol coordinates and `i32` for tile and
 /// terrain region coordinates; the operations that need a metric are only
 /// implemented for [`Scalar`] types.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode,
+)]
 pub struct Vec2<T> {
     /// East component.
     pub x: T,
@@ -182,7 +184,7 @@ impl<T: Copy + Sub<Output = T>> SubAssign for Vec2<T> {
 
 /// An axis-aligned rectangle in the symbol plane, used as the hit box of one
 /// single-line symbol variant.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Rect {
     /// Lower-left corner.
     pub min: Vec2<f32>,
@@ -220,7 +222,7 @@ impl Rect {
 }
 
 /// Straight non-premultiplied RGBA colour; render-facing data only.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub struct Rgba {
     /// Red channel.
     pub r: u8,
@@ -271,66 +273,11 @@ impl fmt::Display for Rgba {
     }
 }
 
-impl<T> Encode for Vec2<T>
-where
-    T: Encode,
-{
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.x.encode(sink)?;
-        self.y.encode(sink)
-    }
-}
-
-impl<T> Decode for Vec2<T>
-where
-    T: Decode,
-{
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Vec2::new(T::decode(source)?, T::decode(source)?))
-    }
-}
-
-impl Encode for Rect {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.min.encode(sink)?;
-        self.max.encode(sink)
-    }
-}
-
-impl Decode for Rect {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Rect {
-            min: Vec2::decode(source)?,
-            max: Vec2::decode(source)?,
-        })
-    }
-}
-
-impl Encode for Rgba {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.r.encode(sink)?;
-        self.g.encode(sink)?;
-        self.b.encode(sink)?;
-        self.a.encode(sink)
-    }
-}
-
-impl Decode for Rgba {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Rgba {
-            r: u8::decode(source)?,
-            g: u8::decode(source)?,
-            b: u8::decode(source)?,
-            a: u8::decode(source)?,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Rect, Rgba, Vec2};
 
-    use crate::io::Encode;
+    use ccineud_codec::binary::BinaryEncode;
 
     #[test]
     fn vec2_metric_helpers() {
@@ -353,12 +300,10 @@ mod tests {
 
     #[test]
     fn codecs_are_little_endian() {
-        let mut bytes = Vec::new();
-        Vec2::new(1u16, 2u16).encode(&mut bytes).unwrap();
+        let bytes = Vec2::new(1u16, 2u16).to_bytes().unwrap();
         assert_eq!(bytes, [1, 0, 2, 0]);
 
-        let mut bytes = Vec::new();
-        Rgba::rgb(1, 2, 3).encode(&mut bytes).unwrap();
+        let bytes = Rgba::rgb(1, 2, 3).to_bytes().unwrap();
         assert_eq!(bytes, [1, 2, 3, 255]);
     }
 }

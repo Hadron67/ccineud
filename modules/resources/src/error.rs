@@ -1,4 +1,4 @@
-//! Load errors with source location and reference chain.
+//! Pack loading errors with source location and reference chain.
 
 use std::fmt;
 
@@ -41,7 +41,7 @@ impl PackError {
         }
     }
 
-    /// Builds the missing-field error of a `Load` implementation.
+    /// Builds the missing-field error of a decoder.
     pub fn missing(field: &str) -> PackError {
         PackError::new(format!("missing field `{field}`"))
     }

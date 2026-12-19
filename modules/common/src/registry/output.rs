@@ -14,14 +14,18 @@
 //! edited in a world. The displayed name is a [`crate::registry::RegistryKey`]
 //! into the client resource pack.
 
+use ccineud_codec::{Decode, Decoder, Error as CodecError};
+use ccineud_codec_macros::Encode as DeriveEncode;
+use ccineud_resources::registry::RegistryContext;
 use ccineud_util::str::Str;
 
-use crate::expression::{Function, Type};
+use crate::expression::compile::Expected;
+use crate::expression::{Function, FunctionContext, Type};
 
 use super::{L10nKey, RegistryKey};
 
 /// One output column of an element or line definition.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct OutputDef {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,
@@ -37,28 +41,32 @@ pub struct OutputDef {
     pub expr: Function,
 }
 
-/// Encoded in declaration order: `name`, `unit`, `typ`, `expr`.
-impl ccineud_util::io::Encode for OutputDef {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.name.encode(sink)?;
-        self.unit.encode(sink)?;
-        self.typ.encode(sink)?;
-        self.expr.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for OutputDef {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for OutputDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "OutputDef")?;
+        if !Decoder::field(decoder, "name")? {
+            return Err(CodecError::invalid("missing field `name`"));
+        }
+        let name = decoder.decode::<RegistryKey<L10nKey>, C>(ctx)?;
+        let unit = if Decoder::field(decoder, "unit")? {
+            decoder.decode::<Option<Str>, C>(ctx)?
+        } else {
+            None
+        };
+        if !Decoder::field(decoder, "typ")? {
+            return Err(CodecError::invalid("missing field `typ`"));
+        }
+        let typ = decoder.decode::<Type, C>(ctx)?;
+        if !Decoder::field(decoder, "expr")? {
+            return Err(CodecError::invalid("missing field `expr`"));
+        }
+        let expr = ctx.decode_function(decoder, Expected::Value(typ))?;
+        Decoder::end_struct(decoder)?;
         Ok(OutputDef {
-            name: RegistryKey::<L10nKey>::decode(source)?,
-            unit: Option::<Str>::decode(source)?,
-            typ: Type::decode(source)?,
-            expr: Function::decode(source)?,
+            name,
+            unit,
+            typ,
+            expr,
         })
     }
 }

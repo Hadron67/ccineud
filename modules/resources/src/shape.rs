@@ -4,11 +4,12 @@
 //! literals only. Expressions and localized text parts belong to the content
 //! layer and are attached to variants by their text element identities.
 
-use ccineud_util::io::{Decode, Encode, Error as CodecError};
+use ccineud_codec::{Decode, Decoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::{Rgba, Vec2};
 
 /// Horizontal alignment of a text element.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum TextAlign {
     /// Left edge at the anchor.
     Left,
@@ -19,7 +20,7 @@ pub enum TextAlign {
 }
 
 /// Stroke paint of one path or circle.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct StrokeStyle {
     /// Stroke colour.
     pub color: Rgba,
@@ -28,7 +29,7 @@ pub struct StrokeStyle {
 }
 
 /// One drawing instruction replayed by the client renderer.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub enum DrawInst {
     /// Skips a block of instructions while a port group is merged.
     ///
@@ -88,167 +89,10 @@ pub enum DrawInst {
 }
 
 /// The drawing content of one SVG file.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveEncode)]
 pub struct SymbolShape {
     /// Instructions in replay order.
     pub draw_insts: Vec<DrawInst>,
-}
-
-impl Encode for TextAlign {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            TextAlign::Left => 0u8.encode(sink),
-            TextAlign::Center => 1u8.encode(sink),
-            TextAlign::Right => 2u8.encode(sink),
-        }
-    }
-}
-
-impl Decode for TextAlign {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(TextAlign::Left),
-            1 => Ok(TextAlign::Center),
-            2 => Ok(TextAlign::Right),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-impl Encode for StrokeStyle {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.color.encode(sink)?;
-        self.width.encode(sink)
-    }
-}
-
-impl Decode for StrokeStyle {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(StrokeStyle {
-            color: Rgba::decode(source)?,
-            width: f32::decode(source)?,
-        })
-    }
-}
-
-impl Encode for DrawInst {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            DrawInst::BeginPath { stroke, fill } => {
-                0u8.encode(sink)?;
-                stroke.encode(sink)?;
-                fill.encode(sink)
-            }
-            DrawInst::EndPath => 1u8.encode(sink),
-            DrawInst::MoveTo(to) => {
-                2u8.encode(sink)?;
-                to.encode(sink)
-            }
-            DrawInst::LineTo(to) => {
-                3u8.encode(sink)?;
-                to.encode(sink)
-            }
-            DrawInst::Circle {
-                centre,
-                radius,
-                stroke,
-                fill,
-            } => {
-                4u8.encode(sink)?;
-                centre.encode(sink)?;
-                radius.encode(sink)?;
-                stroke.encode(sink)?;
-                fill.encode(sink)
-            }
-            DrawInst::Text {
-                pos,
-                size,
-                align,
-                id,
-                text,
-                color,
-            } => {
-                5u8.encode(sink)?;
-                pos.encode(sink)?;
-                size.encode(sink)?;
-                align.encode(sink)?;
-                match id {
-                    None => 0u8.encode(sink)?,
-                    Some(id) => {
-                        1u8.encode(sink)?;
-                        id.as_ref().encode(sink)?;
-                    }
-                }
-                text.as_ref().encode(sink)?;
-                color.encode(sink)
-            }
-            DrawInst::BrIfMerged { cond, target } => {
-                6u8.encode(sink)?;
-                cond.encode(sink)?;
-                target.encode(sink)
-            }
-        }
-    }
-}
-
-impl Decode for DrawInst {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(DrawInst::BeginPath {
-                stroke: Option::<StrokeStyle>::decode(source)?,
-                fill: Option::<Rgba>::decode(source)?,
-            }),
-            1 => Ok(DrawInst::EndPath),
-            2 => Ok(DrawInst::MoveTo(Vec2::decode(source)?)),
-            3 => Ok(DrawInst::LineTo(Vec2::decode(source)?)),
-            4 => Ok(DrawInst::Circle {
-                centre: Vec2::decode(source)?,
-                radius: f32::decode(source)?,
-                stroke: Option::<StrokeStyle>::decode(source)?,
-                fill: Option::<Rgba>::decode(source)?,
-            }),
-            5 => {
-                let pos = Vec2::decode(source)?;
-                let size = f32::decode(source)?;
-                let align = TextAlign::decode(source)?;
-                let id = match u8::decode(source)? {
-                    0 => None,
-                    1 => Some(String::decode(source)?.into_boxed_str()),
-                    _ => return Err(CodecError::Malformed),
-                };
-                let text = String::decode(source)?.into_boxed_str();
-                let color = Rgba::decode(source)?;
-                Ok(DrawInst::Text {
-                    pos,
-                    size,
-                    align,
-                    id,
-                    text,
-                    color,
-                })
-            }
-            6 => Ok(DrawInst::BrIfMerged {
-                cond: u16::decode(source)?,
-                target: u32::decode(source)?,
-            }),
-            _ => Err(CodecError::Malformed),
-        }
-    }
 }
 
 /// Whether every conditional branch jumps forward to an instruction boundary.
@@ -284,22 +128,18 @@ fn branches_are_forward_at_boundaries(draw_insts: &[DrawInst]) -> bool {
     true
 }
 
-impl Encode for SymbolShape {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.draw_insts.encode(sink)
-    }
-}
-
-impl Decode for SymbolShape {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let draw_insts = Vec::decode(source)?;
+impl<C: ?Sized> Decode<C> for SymbolShape {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "SymbolShape")?;
+        if !Decoder::field(decoder, "draw_insts")? {
+            return Err(CodecError::invalid("missing field `draw_insts`"));
+        }
+        let draw_insts = decoder.decode::<Vec<DrawInst>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
         if !branches_are_forward_at_boundaries(&draw_insts) {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid(
+                "conditional branch jumps outside a forward instruction boundary",
+            ));
         }
         Ok(SymbolShape { draw_insts })
     }
@@ -309,7 +149,7 @@ impl Decode for SymbolShape {
 mod tests {
     use super::DrawInst;
     use super::SymbolShape;
-    use ccineud_util::io::{Decode, Encode};
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
     use ccineud_util::math::Vec2;
 
     fn shape(insts: Vec<DrawInst>) -> Result<SymbolShape, ()> {

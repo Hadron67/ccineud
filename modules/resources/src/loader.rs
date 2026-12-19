@@ -1,16 +1,16 @@
-//! The node arena, file-reference resolver and generic [`Load`] protocol.
+//! The node arena, file-reference resolver and structured YAML decoder.
 //!
 //! Reference syntax accepted in YAML pack files:
 //! * `@file:<path>` names another YAML file in the archive; relative paths
 //!   resolve from the referencing file, a missing `.yml` extension is added,
 //!   and `@@file:` escapes a literal `@file:` text. Cycles and archive escapes
-//!   are errors. File references are dereferenced transparently before
-//!   [`Load::load`] unless a field requires the raw form (manifest `format`
-//!   and `@dir:` fields reject `@file:` references).
+//!   are errors. File references are dereferenced transparently while decoding
+//!   a value unless a field requires the raw form (manifest `format` and
+//!   `@dir:` fields reject `@file:` references).
 //! * `@key:<stable-key>` is a reference to an entry of another table in the
-//!   same parent container; it is preserved as a [`crate::registry::RegistryKey`]
-//!   or resolved to a [`crate::registry::RegistryId`] when the target table is
-//!   known to the loading context.
+//!   same parent container; it is preserved as a reference key or resolved to a
+//!   [`crate::registry::RegistryId`] when the target table is known to the
+//!   loading context.
 //! * `@dir:<path>` names an archive directory for an asset table. The field
 //!   must be written directly; see [`crate::asset::load_directory_assets`] for
 //!   the directory entry rules.
@@ -18,8 +18,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use ccineud_util::math::{Rect, Rgba, Vec2};
-use ccineud_util::str::Str;
+use ccineud_codec::{Decode, Decoder, Error as CodecError, ErrorKind};
 
 use crate::error::{Location, PackError};
 use crate::yaml::{NodeKind as YamlNodeKind, ParsedNode, ScalarKind, Span};
@@ -71,26 +70,9 @@ struct SourceFile {
     line_starts: Vec<u32>,
 }
 
-/// Reads a YAML value of type `T` from a node using the caller-supplied
-/// loading context `C`.
-pub trait Load<C: ?Sized>: Sized {
-    /// Loads a value from a node that has already been dereferenced by the
-    /// loader. Implementations must not expect the node to be a file reference.
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError>;
-
-    /// Loads the value of an absent mapping field.
-    ///
-    /// `Option<T>` overrides this to return `None`; every other type reports a
-    /// missing field.
-    fn load_missing(loader: &mut Loader, ctx: &mut C, field: &str) -> Result<Self, PackError> {
-        let _ = (loader, ctx);
-        Err(PackError::missing(field))
-    }
-}
-
 /// Shared loading state: the archive, the YAML node arena, parsed file roots
-/// and the current registry key. Content contexts are explicit parameters of
-/// [`Load`] and live outside the loader.
+/// and the current registry key. Decoding contexts are explicit parameters of
+/// the codec traits and live outside the loader.
 pub struct Loader {
     bytes: Box<[u8]>,
     limits: Limits,
@@ -118,8 +100,23 @@ impl Loader {
         })
     }
 
-    /// Loads the root of `pack.yml`.
-    pub fn load_pack<T: Load<C>, C: ?Sized>(&mut self, ctx: &mut C) -> Result<T, PackError> {
+    /// Parses `pack.yml` and returns its root node for resource-layer entry
+    /// loading.
+    pub fn pack_root(&mut self) -> Result<NodeId, PackError> {
+        match self.parse_file("pack.yml") {
+            Ok(root) => Ok(root),
+            Err(error) => {
+                if error.message.as_ref() == "file not found" {
+                    Err(PackError::new("missing `pack.yml`"))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Decodes the root of `pack.yml`.
+    pub fn load_pack<T: Decode<C>, C: ?Sized>(&mut self, ctx: &mut C) -> Result<T, PackError> {
         let root = match self.parse_file("pack.yml") {
             Ok(root) => root,
             Err(error) => {
@@ -129,22 +126,34 @@ impl Loader {
                 return Err(error);
             }
         };
-        self.load(root, ctx)
+        self.decode(root, ctx)
     }
 
-    /// Resolves file references and then calls [`Load::load`].
-    pub fn load<T: Load<C>, C: ?Sized>(
+    /// Decodes a YAML node with the structured backend.
+    ///
+    /// File references are followed transparently and their chain is kept on
+    /// errors. The returned value must consume the whole node.
+    pub fn decode<T: Decode<C>, C: ?Sized>(
         &mut self,
         node: NodeId,
         ctx: &mut C,
     ) -> Result<T, PackError> {
-        let (resolved, chain) = self.resolve_chain(node)?;
-        match T::load(resolved, self, ctx) {
-            Ok(value) => Ok(value),
-            Err(mut error) => {
-                error.prepend_chain(&chain);
-                Err(error)
-            }
+        let (result, balanced) = {
+            let mut decoder = YamlDecoder {
+                loader: self,
+                stack: vec![Frame::Root {
+                    pending: Some(node),
+                }],
+            };
+            let result = decoder.decode::<T, C>(ctx);
+            let balanced = decoder.stack.len() == 1
+                && matches!(decoder.stack.first(), Some(Frame::Root { pending: None }));
+            (result, balanced)
+        };
+        match result {
+            Ok(value) if balanced => Ok(value),
+            Ok(_) => Err(PackError::new("decoder did not consume its root value")),
+            Err(error) => Err(error_to_pack(error)),
         }
     }
 
@@ -429,8 +438,7 @@ impl Loader {
     }
 
     /// Builds a new mapping node containing only the entries whose keys are in
-    /// `fields`. Missing fields are allowed here; the called `Load`
-    /// implementation reports them.
+    /// `fields`. Missing fields are allowed here; the caller reports them.
     pub fn mapping_subset(&mut self, node: NodeId, fields: &[&str]) -> Result<NodeId, PackError> {
         let resolved = self.resolve(node)?;
         let entries = self.mapping(resolved)?;
@@ -872,204 +880,798 @@ fn parse_float(text: &str) -> Option<f64> {
     }
 }
 
-impl<C: ?Sized> Load<C> for String {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.string(node)
-    }
+// ---------------------------------------------------------------------------
+// Structured YAML decoder
+// ---------------------------------------------------------------------------
+
+struct StructField {
+    key: Box<str>,
+    node: NodeId,
+    used: bool,
 }
 
-impl<C: ?Sized> Load<C> for Box<str> {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        Ok(loader.string(node)?.into_boxed_str())
-    }
+enum EnumShape {
+    Unit { name: Box<str> },
+    Payload { name: Box<str>, payload: NodeId },
 }
 
-impl<C: ?Sized> Load<C> for Str {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        Ok(Str::Dynamic(loader.string(node)?.into_boxed_str()))
-    }
+enum Frame {
+    Root {
+        pending: Option<NodeId>,
+    },
+    Value {
+        node: NodeId,
+        chain: Vec<Box<str>>,
+    },
+    Struct {
+        chain: Vec<Box<str>>,
+        fields: Vec<StructField>,
+        pending: Option<usize>,
+    },
+    Seq {
+        chain: Vec<Box<str>>,
+        items: Vec<NodeId>,
+        next: usize,
+    },
+    Enum {
+        node: NodeId,
+        chain: Vec<Box<str>>,
+        shape: EnumShape,
+        queries: u32,
+        matched: bool,
+        payload_consumed: bool,
+    },
 }
 
-impl<C: ?Sized> Load<C> for bool {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.bool(node)
-    }
+struct YamlDecoder<'a> {
+    loader: &'a mut Loader,
+    stack: Vec<Frame>,
 }
 
-impl<C: ?Sized> Load<C> for u8 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.u8(node)
-    }
-}
-
-impl<C: ?Sized> Load<C> for u16 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.u16(node)
-    }
-}
-
-impl<C: ?Sized> Load<C> for u32 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.u32(node)
-    }
-}
-
-impl<C: ?Sized> Load<C> for u64 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.u64(node)
-    }
-}
-
-impl<C: ?Sized> Load<C> for i32 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.i32(node)
-    }
-}
-
-impl<C: ?Sized> Load<C> for i64 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.i64(node)
-    }
-}
-
-impl<C: ?Sized> Load<C> for f32 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.f32(node)
-    }
-}
-
-impl<C: ?Sized> Load<C> for f64 {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        loader.f64(node)
-    }
-}
-
-impl<C: ?Sized, T: Load<C>> Load<C> for Option<T> {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        if loader.is_null(node)? {
-            Ok(None)
-        } else {
-            loader.load(node, ctx).map(Some)
+fn error_to_pack(error: CodecError<PackError>) -> PackError {
+    let (kind, message, source) = error.into_parts();
+    match source {
+        Some(mut pack) => {
+            if pack.message.is_empty() && !message.is_empty() {
+                pack.message = message;
+            }
+            pack
         }
-    }
-
-    fn load_missing(_loader: &mut Loader, _ctx: &mut C, _field: &str) -> Result<Self, PackError> {
-        Ok(None)
-    }
-}
-
-impl<C: ?Sized, T: Load<C>> Load<C> for Vec<T> {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        let items = loader.sequence(node)?;
-        let mut values = Vec::with_capacity(items.len());
-        for item in items {
-            values.push(loader.load(item, ctx)?);
-        }
-        Ok(values)
-    }
-}
-
-impl<C: ?Sized, T: Load<C> + Eq + std::hash::Hash> Load<C> for HashSet<T> {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        let items = loader.sequence(node)?;
-        let mut values = HashSet::with_capacity(items.len());
-        for item in items {
-            values.insert(loader.load(item, ctx)?);
-        }
-        Ok(values)
-    }
-}
-
-impl<C: ?Sized, T: Load<C>, U: Load<C>> Load<C> for (T, U) {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        let items = loader.sequence(node)?;
-        let location = loader.location(node);
-        if items.len() != 2 {
-            return Err(PackError::new(format!(
-                "expected a two-element sequence, found {} elements",
-                items.len()
-            ))
-            .at(location));
-        }
-        Ok((loader.load(items[0], ctx)?, loader.load(items[1], ctx)?))
-    }
-}
-
-impl<C: ?Sized, T: Load<C>> Load<C> for Vec2<T> {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        let items = loader.sequence(node)?;
-        let location = loader.location(node);
-        if items.len() != 2 {
-            return Err(PackError::new(format!(
-                "expected a two-element vector, found {} elements",
-                items.len()
-            ))
-            .at(location));
-        }
-        Ok(Vec2::new(
-            loader.load::<T, C>(items[0], ctx)?,
-            loader.load::<T, C>(items[1], ctx)?,
-        ))
-    }
-}
-
-impl<C: ?Sized> Load<C> for Rgba {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        let items = loader.sequence(node)?;
-        let location = loader.location(node);
-        if items.len() != 4 {
-            return Err(PackError::new(format!(
-                "expected a four-channel colour, found {} elements",
-                items.len()
-            ))
-            .at(location));
-        }
-        Ok(Rgba {
-            r: loader.load::<u8, C>(items[0], ctx)?,
-            g: loader.load::<u8, C>(items[1], ctx)?,
-            b: loader.load::<u8, C>(items[2], ctx)?,
-            a: loader.load::<u8, C>(items[3], ctx)?,
-        })
-    }
-}
-
-impl<C: ?Sized> Load<C> for Rect {
-    fn load(node: NodeId, loader: &mut Loader, ctx: &mut C) -> Result<Self, PackError> {
-        let _ = ctx;
-        let fields = loader.mapping(node)?;
-        let mut min: Option<Vec2<f32>> = None;
-        let mut max: Option<Vec2<f32>> = None;
-        for (key, value) in fields {
-            match key.as_ref() {
-                "min" => min = Some(loader.load::<Vec2<f32>, C>(value, ctx)?),
-                "max" => max = Some(loader.load::<Vec2<f32>, C>(value, ctx)?),
-                other => {
-                    return Err(loader.error(value, format!("unknown field `{other}`")));
-                }
+        None => {
+            let prefix = match kind {
+                ErrorKind::Backend => "backend error: ",
+                ErrorKind::Protocol => "codec protocol error: ",
+                ErrorKind::Invalid => "",
+                ErrorKind::Unsupported => "unsupported value: ",
+            };
+            if prefix.is_empty() {
+                PackError::new(message)
+            } else {
+                PackError::new(format!("{prefix}{message}"))
             }
         }
-        let missing = |field: &str| loader.error(node, format!("missing field `{field}`"));
-        Ok(Rect {
-            min: min.ok_or_else(|| missing("min"))?,
-            max: max.ok_or_else(|| missing("max"))?,
-        })
+    }
+}
+
+impl<'a> YamlDecoder<'a> {
+    fn invalid_at(
+        &self,
+        node: NodeId,
+        chain: &[Box<str>],
+        message: impl Into<Box<str>>,
+    ) -> CodecError<PackError> {
+        let message = message.into();
+        let mut pack = PackError::new(message.clone()).at(self.loader.location(node));
+        if !chain.is_empty() {
+            pack.prepend_chain(chain);
+        }
+        CodecError::from_parts(ErrorKind::Invalid, message, Some(pack))
+    }
+
+    fn protocol_at(
+        &self,
+        node: NodeId,
+        chain: &[Box<str>],
+        message: impl Into<Box<str>>,
+    ) -> CodecError<PackError> {
+        let message = message.into();
+        let mut pack = PackError::new(message.clone()).at(self.loader.location(node));
+        if !chain.is_empty() {
+            pack.prepend_chain(chain);
+        }
+        CodecError::from_parts(ErrorKind::Protocol, message, Some(pack))
+    }
+
+    fn mapped_pack(
+        &self,
+        mut pack: PackError,
+        node: NodeId,
+        chain: &[Box<str>],
+    ) -> CodecError<PackError> {
+        if pack.location.is_none() {
+            pack.location = Some(self.loader.location(node));
+        }
+        if !chain.is_empty() {
+            pack.prepend_chain(chain);
+        }
+        CodecError::from_parts(ErrorKind::Invalid, "", Some(pack))
+    }
+
+    fn locate_error(
+        &self,
+        error: CodecError<PackError>,
+        node: NodeId,
+        chain: &[Box<str>],
+    ) -> CodecError<PackError> {
+        let (kind, message, source) = error.into_parts();
+        match source {
+            Some(mut pack) => {
+                if pack.location.is_none() {
+                    pack.location = Some(self.loader.location(node));
+                    if !chain.is_empty() {
+                        pack.prepend_chain(chain);
+                    }
+                }
+                CodecError::from_parts(kind, message, Some(pack))
+            }
+            None => {
+                let mut pack = PackError::new(message.clone()).at(self.loader.location(node));
+                if !chain.is_empty() {
+                    pack.prepend_chain(chain);
+                }
+                CodecError::from_parts(kind, message, Some(pack))
+            }
+        }
+    }
+
+    fn take_next(&mut self) -> Result<(NodeId, Vec<Box<str>>), CodecError<PackError>> {
+        let top = match self.stack.last_mut() {
+            Some(top) => top,
+            None => return Err(CodecError::protocol("decoder has no open frame")),
+        };
+        match top {
+            Frame::Root { pending } => {
+                let node = pending
+                    .take()
+                    .ok_or_else(|| CodecError::protocol("root value was already read"))?;
+                Ok((node, Vec::new()))
+            }
+            Frame::Struct {
+                fields,
+                pending,
+                chain,
+                ..
+            } => {
+                let index = pending
+                    .take()
+                    .ok_or_else(|| CodecError::protocol("value requested without a field"))?;
+                Ok((fields[index].node, chain.clone()))
+            }
+            Frame::Seq {
+                items, next, chain, ..
+            } => {
+                if *next >= items.len() {
+                    return Err(CodecError::protocol(
+                        "value requested past the end of a sequence",
+                    ));
+                }
+                let node = items[*next];
+                *next += 1;
+                Ok((node, chain.clone()))
+            }
+            Frame::Enum {
+                shape,
+                chain,
+                matched,
+                payload_consumed,
+                ..
+            } => {
+                if !*matched {
+                    return Err(CodecError::protocol(
+                        "enum payload requested before a variant was selected",
+                    ));
+                }
+                if *payload_consumed {
+                    return Err(CodecError::protocol("enum payload requested twice"));
+                }
+                match shape {
+                    EnumShape::Unit { .. } => {
+                        Err(CodecError::protocol("a unit enum variant has no payload"))
+                    }
+                    EnumShape::Payload { payload, .. } => {
+                        let node = *payload;
+                        *payload_consumed = true;
+                        Ok((node, chain.clone()))
+                    }
+                }
+            }
+            Frame::Value { .. } => Err(CodecError::protocol(
+                "a value is already waiting to be decoded",
+            )),
+        }
+    }
+
+    fn decode_value<T, C>(&mut self, ctx: &mut C) -> Result<T, CodecError<PackError>>
+    where
+        T: Decode<C>,
+        C: ?Sized,
+    {
+        let base = self.stack.len();
+        let (raw, ancestor_chain) = self.take_next()?;
+        let (resolved, extra_chain) = match self.loader.resolve_chain(raw) {
+            Ok(resolved) => resolved,
+            Err(mut pack) => {
+                if !ancestor_chain.is_empty() {
+                    pack.prepend_chain(&ancestor_chain);
+                }
+                return Err(CodecError::from_parts(ErrorKind::Backend, "", Some(pack)));
+            }
+        };
+        let mut chain = ancestor_chain;
+        chain.extend(extra_chain);
+        self.stack.push(Frame::Value {
+            node: resolved,
+            chain: chain.clone(),
+        });
+        let result = T::decode(self, ctx);
+        match result {
+            Ok(value) => {
+                if self.stack.len() != base {
+                    let error = self.protocol_at(
+                        resolved,
+                        &chain,
+                        "value did not consume exactly one node",
+                    );
+                    self.stack.truncate(base);
+                    Err(error)
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(error) => {
+                let error = self.locate_error(error, resolved, &chain);
+                self.stack.truncate(base);
+                Err(error)
+            }
+        }
+    }
+
+    fn take_value(&mut self) -> Result<(NodeId, Vec<Box<str>>), CodecError<PackError>> {
+        if matches!(self.stack.last(), Some(Frame::Value { .. })) {
+            if let Some(Frame::Value { node, chain }) = self.stack.pop() {
+                return Ok((node, chain));
+            }
+        }
+        let (raw, ancestor_chain) = self.take_next()?;
+        let (resolved, extra_chain) = match self.loader.resolve_chain(raw) {
+            Ok(resolved) => resolved,
+            Err(mut pack) => {
+                if !ancestor_chain.is_empty() {
+                    pack.prepend_chain(&ancestor_chain);
+                }
+                return Err(CodecError::from_parts(ErrorKind::Backend, "", Some(pack)));
+            }
+        };
+        let mut chain = ancestor_chain;
+        chain.extend(extra_chain);
+        Ok((resolved, chain))
+    }
+
+    fn take_scalar(
+        &mut self,
+    ) -> Result<(NodeId, Vec<Box<str>>, ScalarKind, Box<str>), CodecError<PackError>> {
+        let (node, chain) = self.take_value()?;
+        let data = match &self.loader.nodes[node.0 as usize].kind {
+            Kind::Scalar { kind, text } => (*kind, text.clone()),
+            _ => {
+                let shape = self.loader.shape_name(node);
+                return Err(self.invalid_at(
+                    node,
+                    &chain,
+                    format!("expected a scalar, found {shape}"),
+                ));
+            }
+        };
+        Ok((node, chain, data.0, data.1))
+    }
+
+    fn finish_scalar<T>(
+        &self,
+        node: NodeId,
+        chain: &[Box<str>],
+        result: Result<T, Box<str>>,
+    ) -> Result<T, CodecError<PackError>> {
+        result.map_err(|message| self.invalid_at(node, chain, message))
+    }
+}
+
+impl Decoder for YamlDecoder<'_> {
+    type Source = PackError;
+
+    fn begin_struct(&mut self, _name: &str) -> Result<(), CodecError<Self::Source>> {
+        let (node, chain) = self.take_value()?;
+        let entries = match self.loader.mapping(node) {
+            Ok(entries) => entries,
+            Err(pack) => return Err(self.mapped_pack(pack, node, &chain)),
+        };
+        let mut seen = HashSet::new();
+        let mut fields = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            if !seen.insert(key.clone()) {
+                return Err(self.invalid_at(value, &chain, format!("duplicate field `{key}`")));
+            }
+            fields.push(StructField {
+                key,
+                node: value,
+                used: false,
+            });
+        }
+        self.stack.push(Frame::Struct {
+            chain,
+            fields,
+            pending: None,
+        });
+        Ok(())
+    }
+
+    fn field(&mut self, name: &str) -> Result<bool, CodecError<Self::Source>> {
+        match self.stack.last_mut() {
+            Some(Frame::Struct {
+                fields, pending, ..
+            }) => {
+                if pending.is_some() {
+                    return Err(CodecError::protocol("previous field value was not decoded"));
+                }
+                let Some(index) = fields.iter().position(|field| field.key.as_ref() == name) else {
+                    return Ok(false);
+                };
+                if fields[index].used {
+                    return Ok(false);
+                }
+                fields[index].used = true;
+                *pending = Some(index);
+                Ok(true)
+            }
+            _ => Err(CodecError::protocol("field queried outside a record")),
+        }
+    }
+
+    fn end_struct(&mut self) -> Result<(), CodecError<Self::Source>> {
+        let (pending, unused, chain) = match self.stack.last() {
+            Some(Frame::Struct {
+                chain,
+                fields,
+                pending,
+                ..
+            }) => (
+                *pending,
+                fields
+                    .iter()
+                    .find(|field| !field.used)
+                    .map(|field| (field.node, field.key.clone())),
+                chain.clone(),
+            ),
+            _ => return Err(CodecError::protocol("end_struct outside a record")),
+        };
+        if pending.is_some() {
+            return Err(CodecError::protocol(
+                "a record ended before its last field value was decoded",
+            ));
+        }
+        if let Some((node, key)) = unused {
+            return Err(self.invalid_at(node, &chain, format!("unknown field `{key}`")));
+        }
+        self.stack.pop();
+        Ok(())
+    }
+
+    fn begin_seq(&mut self) -> Result<usize, CodecError<Self::Source>> {
+        let (node, chain) = self.take_value()?;
+        let items = match self.loader.sequence(node) {
+            Ok(items) => items,
+            Err(pack) => return Err(self.mapped_pack(pack, node, &chain)),
+        };
+        let len = items.len();
+        self.stack.push(Frame::Seq {
+            chain,
+            items,
+            next: 0,
+        });
+        Ok(len)
+    }
+
+    fn end_seq(&mut self) -> Result<(), CodecError<Self::Source>> {
+        let complete = match self.stack.last() {
+            Some(Frame::Seq { items, next, .. }) => *next == items.len(),
+            _ => return Err(CodecError::protocol("end_seq outside a sequence")),
+        };
+        if !complete {
+            return Err(CodecError::protocol(
+                "a sequence ended before all items were decoded",
+            ));
+        }
+        self.stack.pop();
+        Ok(())
+    }
+
+    fn begin_enum(&mut self, _name: &str) -> Result<(), CodecError<Self::Source>> {
+        let (node, chain) = self.take_value()?;
+        let shape = match &self.loader.nodes[node.0 as usize].kind {
+            Kind::Scalar {
+                kind: ScalarKind::String,
+                text,
+            } => EnumShape::Unit { name: text.clone() },
+            Kind::Scalar { kind, .. } => {
+                return Err(self.invalid_at(
+                    node,
+                    &chain,
+                    format!(
+                        "expected a string or a single-key mapping for an enum variant, found {}",
+                        scalar_kind_name(*kind)
+                    ),
+                ));
+            }
+            Kind::Mapping { .. } => {
+                let entries = match self.loader.mapping(node) {
+                    Ok(entries) => entries,
+                    Err(pack) => return Err(self.mapped_pack(pack, node, &chain)),
+                };
+                if entries.len() != 1 {
+                    return Err(self.invalid_at(
+                        node,
+                        &chain,
+                        format!(
+                            "expected a single-key mapping for an enum variant, found {} keys",
+                            entries.len()
+                        ),
+                    ));
+                }
+                let Some((name, payload)) = entries.into_iter().next() else {
+                    return Err(self.invalid_at(
+                        node,
+                        &chain,
+                        "expected a single-key mapping for an enum variant",
+                    ));
+                };
+                EnumShape::Payload { name, payload }
+            }
+            _ => {
+                let shape = self.loader.shape_name(node);
+                return Err(self.invalid_at(
+                    node,
+                    &chain,
+                    format!(
+                        "expected a string or a single-key mapping for an enum variant, found {shape}"
+                    ),
+                ));
+            }
+        };
+        self.stack.push(Frame::Enum {
+            node,
+            chain,
+            shape,
+            queries: 0,
+            matched: false,
+            payload_consumed: false,
+        });
+        Ok(())
+    }
+
+    fn variant(&mut self, name: &str) -> Result<Option<u32>, CodecError<Self::Source>> {
+        match self.stack.last_mut() {
+            Some(Frame::Enum {
+                shape,
+                queries,
+                matched,
+                payload_consumed,
+                ..
+            }) => {
+                if *payload_consumed {
+                    return Err(CodecError::protocol(
+                        "variant queried after its payload was decoded",
+                    ));
+                }
+                if *matched {
+                    return Err(CodecError::protocol("enum variant matched twice"));
+                }
+                let selected = match shape {
+                    EnumShape::Unit { name } => name,
+                    EnumShape::Payload { name, .. } => name,
+                };
+                let index = *queries;
+                *queries = queries
+                    .checked_add(1)
+                    .ok_or_else(|| CodecError::protocol("too many variant queries"))?;
+                if selected.as_ref() == name {
+                    *matched = true;
+                    Ok(Some(index))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Err(CodecError::protocol("variant queried outside an enum")),
+        }
+    }
+
+    fn end_enum(&mut self) -> Result<(), CodecError<Self::Source>> {
+        let (node, chain, matched, name, payload_missing) = match self.stack.last() {
+            Some(Frame::Enum {
+                node,
+                chain,
+                shape,
+                matched,
+                payload_consumed,
+                ..
+            }) => {
+                let (name, payload_missing) = match shape {
+                    EnumShape::Unit { name } => (name.clone(), false),
+                    EnumShape::Payload { name, .. } => (name.clone(), !*payload_consumed),
+                };
+                (*node, chain.clone(), *matched, name, payload_missing)
+            }
+            _ => return Err(CodecError::protocol("end_enum outside an enum")),
+        };
+        if !matched {
+            return Err(self.invalid_at(node, &chain, format!("unknown variant `{name}`")));
+        }
+        if payload_missing {
+            return Err(self.invalid_at(
+                node,
+                &chain,
+                format!("variant `{name}` payload was not decoded"),
+            ));
+        }
+        self.stack.pop();
+        Ok(())
+    }
+
+    fn bool(&mut self) -> Result<bool, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = match kind {
+            ScalarKind::Bool => match text.as_ref() {
+                "true" | "True" | "TRUE" => Ok(true),
+                "false" | "False" | "FALSE" => Ok(false),
+                _ => Err(Box::from("invalid boolean scalar")),
+            },
+            _ => Err(
+                format!("expected a boolean, found {}", scalar_kind_name(kind)).into_boxed_str(),
+            ),
+        };
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn i8(&mut self) -> Result<i8, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_signed::<8>(kind, &text, "i8").and_then(|value| {
+            i8::try_from(value).map_err(|_| Box::from("integer does not fit in i8"))
+        });
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn i16(&mut self) -> Result<i16, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_signed::<16>(kind, &text, "i16").and_then(|value| {
+            i16::try_from(value).map_err(|_| Box::from("integer does not fit in i16"))
+        });
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn i32(&mut self) -> Result<i32, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_signed::<32>(kind, &text, "i32").and_then(|value| {
+            i32::try_from(value).map_err(|_| Box::from("integer does not fit in i32"))
+        });
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn i64(&mut self) -> Result<i64, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_signed::<64>(kind, &text, "i64");
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn u8(&mut self) -> Result<u8, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_unsigned::<8>(kind, &text, "u8").and_then(|value| {
+            u8::try_from(value).map_err(|_| Box::from("integer does not fit in u8"))
+        });
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn u16(&mut self) -> Result<u16, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_unsigned::<16>(kind, &text, "u16").and_then(|value| {
+            u16::try_from(value).map_err(|_| Box::from("integer does not fit in u16"))
+        });
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn u32(&mut self) -> Result<u32, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_unsigned::<32>(kind, &text, "u32").and_then(|value| {
+            u32::try_from(value).map_err(|_| Box::from("integer does not fit in u32"))
+        });
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn u64(&mut self) -> Result<u64, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_unsigned::<64>(kind, &text, "u64");
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn f32(&mut self) -> Result<f32, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_f32_scalar(kind, &text);
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn f64(&mut self) -> Result<f64, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = parse_f64_scalar(kind, &text);
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn str(&mut self) -> Result<String, CodecError<Self::Source>> {
+        let (node, chain, kind, text) = self.take_scalar()?;
+        let result = if kind == ScalarKind::String {
+            Ok(text.into_string())
+        } else {
+            Err(format!("expected a string, found {}", scalar_kind_name(kind)).into_boxed_str())
+        };
+        self.finish_scalar(node, &chain, result)
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>, CodecError<Self::Source>> {
+        let (node, chain, _kind, _text) = self.take_scalar()?;
+        Err(self.invalid_at(node, &chain, "byte strings are not representable in YAML"))
+    }
+
+    fn decode<T, C>(&mut self, ctx: &mut C) -> Result<T, CodecError<Self::Source>>
+    where
+        T: Decode<C>,
+        C: ?Sized,
+    {
+        self.decode_value(ctx)
+    }
+}
+
+fn scalar_kind_name(kind: ScalarKind) -> &'static str {
+    match kind {
+        ScalarKind::Null => "null",
+        ScalarKind::Bool => "a boolean",
+        ScalarKind::Int => "an integer",
+        ScalarKind::Float => "a floating-point number",
+        ScalarKind::String => "a string",
+    }
+}
+
+fn integer_magnitude(value: i128) -> u128 {
+    if value < 0 {
+        (-(value + 1)) as u128 + 1
+    } else {
+        value as u128
+    }
+}
+
+fn integer_fits_float(value: i128, precision: u32) -> bool {
+    let magnitude = integer_magnitude(value);
+    if magnitude == 0 {
+        return true;
+    }
+    let bits = 128 - magnitude.leading_zeros();
+    if bits <= precision {
+        return true;
+    }
+    let shift = bits - precision;
+    if shift >= 128 {
+        return false;
+    }
+    magnitude & ((1u128 << shift) - 1) == 0
+}
+
+fn parse_unsigned<const BITS: u32>(
+    kind: ScalarKind,
+    text: &str,
+    target: &'static str,
+) -> Result<u64, Box<str>> {
+    let limit = 1i128 << BITS;
+    match kind {
+        ScalarKind::Int => {
+            let value = parse_integer(text)?;
+            if value < 0 || value >= limit {
+                return Err(format!("integer does not fit in {target}").into_boxed_str());
+            }
+            Ok(value as u64)
+        }
+        ScalarKind::Float => {
+            let value =
+                parse_float(text).ok_or_else(|| Box::from("invalid floating-point number"))?;
+            if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value >= limit as f64 {
+                return Err(
+                    format!("number cannot be represented exactly as {target}").into_boxed_str()
+                );
+            }
+            Ok(value as u64)
+        }
+        _ => Err(format!("expected an integer, found {}", scalar_kind_name(kind)).into_boxed_str()),
+    }
+}
+
+fn parse_signed<const BITS: u32>(
+    kind: ScalarKind,
+    text: &str,
+    target: &'static str,
+) -> Result<i64, Box<str>> {
+    let limit = 1i128 << (BITS - 1);
+    match kind {
+        ScalarKind::Int => {
+            let value = parse_integer(text)?;
+            if value < -limit || value >= limit {
+                return Err(format!("integer does not fit in {target}").into_boxed_str());
+            }
+            Ok(value as i64)
+        }
+        ScalarKind::Float => {
+            let value =
+                parse_float(text).ok_or_else(|| Box::from("invalid floating-point number"))?;
+            if !value.is_finite()
+                || value.fract() != 0.0
+                || value < -(limit as f64)
+                || value >= limit as f64
+            {
+                return Err(
+                    format!("number cannot be represented exactly as {target}").into_boxed_str()
+                );
+            }
+            Ok(value as i64)
+        }
+        _ => Err(format!("expected an integer, found {}", scalar_kind_name(kind)).into_boxed_str()),
+    }
+}
+
+fn parse_f64_scalar(kind: ScalarKind, text: &str) -> Result<f64, Box<str>> {
+    match kind {
+        ScalarKind::Float => {
+            parse_float(text).ok_or_else(|| Box::from("invalid floating-point number"))
+        }
+        ScalarKind::Int => {
+            let value = parse_integer(text)?;
+            if !integer_fits_float(value, 53) {
+                return Err(Box::from("integer cannot be represented exactly as f64"));
+            }
+            Ok(value as f64)
+        }
+        _ => Err(format!("expected a number, found {}", scalar_kind_name(kind)).into_boxed_str()),
+    }
+}
+
+fn parse_f32_scalar(kind: ScalarKind, text: &str) -> Result<f32, Box<str>> {
+    match kind {
+        ScalarKind::Float => {
+            let value =
+                parse_float(text).ok_or_else(|| Box::from("invalid floating-point number"))?;
+            let narrowed = value as f32;
+            let preserved = if value.is_nan() {
+                narrowed.is_nan()
+            } else {
+                (narrowed as f64).to_bits() == value.to_bits()
+            };
+            if preserved {
+                Ok(narrowed)
+            } else {
+                Err(Box::from(
+                    "floating-point number cannot be represented exactly as f32",
+                ))
+            }
+        }
+        ScalarKind::Int => {
+            let value = parse_integer(text)?;
+            if !integer_fits_float(value, 24) {
+                return Err(Box::from("integer cannot be represented exactly as f32"));
+            }
+            Ok(value as f32)
+        }
+        _ => Err(format!("expected a number, found {}", scalar_kind_name(kind)).into_boxed_str()),
     }
 }

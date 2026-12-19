@@ -14,14 +14,16 @@
 
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::{Scalar, Vec2};
 
 /// A point or direction in the world frame, in metres.
 ///
 /// The z component is the elevation above the reference plane; this type is only
 /// used by objects and models.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode,
+)]
 pub struct Vec3<T> {
     /// East component.
     pub x: T,
@@ -153,7 +155,7 @@ impl<T: Copy + Sub<Output = T>> SubAssign for Vec3<T> {
 /// An axis-aligned bounding box.
 ///
 /// The box spans from `lower` to `upper`; it need not be centred on the origin.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct BoundingBox {
     /// Lower corner.
     pub lower: Vec3<f32>,
@@ -212,7 +214,7 @@ impl BoundingBox {
 
 /// Placement of one object in the world: `pos` is the world position of the
 /// object origin, `yaw` rotates around `+z`, and `scale` is uniform.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Transform {
     /// World position of the object origin.
     pub pos: Vec3<f32>,
@@ -251,7 +253,7 @@ impl Transform {
 ///
 /// It is independent of the map [`Transform`]: moving an object on the map does
 /// not move its schematic symbol and vice versa.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct SchematicPlacement {
     /// Position in schematic plane metres.
     pub pos: Vec2<f32>,
@@ -272,78 +274,4 @@ impl SchematicPlacement {
         pos: Vec2::ZERO,
         yaw: 0.0,
     };
-}
-
-impl<T> Encode for Vec3<T>
-where
-    T: Encode,
-{
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.x.encode(sink)?;
-        self.y.encode(sink)?;
-        self.z.encode(sink)
-    }
-}
-
-impl<T> Decode for Vec3<T>
-where
-    T: Decode,
-{
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Vec3::new(
-            T::decode(source)?,
-            T::decode(source)?,
-            T::decode(source)?,
-        ))
-    }
-}
-
-impl Encode for BoundingBox {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.lower.encode(sink)?;
-        self.upper.encode(sink)
-    }
-}
-
-impl Decode for BoundingBox {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(BoundingBox {
-            lower: Vec3::decode(source)?,
-            upper: Vec3::decode(source)?,
-        })
-    }
-}
-
-impl Encode for Transform {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.pos.encode(sink)?;
-        self.yaw.encode(sink)?;
-        self.scale.encode(sink)
-    }
-}
-
-impl Decode for Transform {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Transform {
-            pos: Vec3::decode(source)?,
-            yaw: f32::decode(source)?,
-            scale: f32::decode(source)?,
-        })
-    }
-}
-
-impl Encode for SchematicPlacement {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.pos.encode(sink)?;
-        self.yaw.encode(sink)
-    }
-}
-
-impl Decode for SchematicPlacement {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(SchematicPlacement {
-            pos: Vec2::decode(source)?,
-            yaw: f32::decode(source)?,
-        })
-    }
 }

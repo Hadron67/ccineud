@@ -779,8 +779,8 @@ mod tests {
     use crate::model::{Element, ElementData, Generator, Node};
     use crate::run::RunError;
     use crate::scheme::Scheme;
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
     use ccineud_util::id::Id;
-    use ccineud_util::io::{Decode, Encode};
 
     fn step(world: &mut Circuit, dt: f64) {
         world.advance(dt, Scheme::Trapezoidal).expect("advance");

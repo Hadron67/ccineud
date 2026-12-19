@@ -10,10 +10,8 @@
 //! either field. The platform layer is responsible for setting values that fit
 //! its memory budget.
 
-use ccineud_util::{
-    io::{Decode, Encode},
-    packet::{write_packet, Splitter, SplitterError},
-};
+use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+use ccineud_util::packet::{write_packet, Splitter, SplitterError};
 
 /// Configurable size limits of one session.
 ///
@@ -89,7 +87,7 @@ impl ChannelBuffer {
     /// Bytes that do not yet form a complete packet stay buffered for the next
     /// call. A packet above the configured limit or one that does not decode is
     /// returned as the error of the whole call; the caller closes the session.
-    pub fn on_data<P: Decode>(&mut self, data: &[u8]) -> Result<Vec<P>, ChannelError> {
+    pub fn on_data<P: BinaryDecode>(&mut self, data: &[u8]) -> Result<Vec<P>, ChannelError> {
         let mut packets = Vec::new();
         let mut malformed = false;
         let split = self.splitter.on_data(data, |packet| {
@@ -118,7 +116,7 @@ impl ChannelBuffer {
     /// frame against the remaining outbox budget; either limit is skipped when
     /// it is zero. The buffer appends unconditionally otherwise and never drops
     /// a queued frame.
-    pub fn write<P: Encode>(&mut self, packet: P) -> Result<(), ChannelError> {
+    pub fn write<P: BinaryEncode>(&mut self, packet: P) -> Result<(), ChannelError> {
         let payload = packet.to_bytes().map_err(|_| ChannelError::Malformed)?;
         let max_packet = self.limits.max_packet_bytes;
         if max_packet != 0 && payload.len() > max_packet {

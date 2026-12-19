@@ -5,6 +5,7 @@
 
 mod harness;
 
+use ccineud_codec::binary::BinaryDecode;
 use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
@@ -14,7 +15,6 @@ use ccineud_common::registry::tile::TileStateId;
 use ccineud_common::world::terrain::TilePos;
 use ccineud_common::world::{DocId, SimState};
 use ccineud_main::host::HostEvent;
-use ccineud_util::io::Decode;
 use ccineud_util::math::Vec2;
 use ccineud_util::packet::{write_packet, Splitter};
 

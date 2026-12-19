@@ -2,7 +2,7 @@
 //!
 //! This crate owns all resource file format knowledge: the dependency-free
 //! YAML core parser, read-only STORED ZIP reader, `@file:`/`@key:` reference
-//! handling, the [`loader::Load`] protocol and deterministic [`registry::Registry`]
+//! handling, the structured YAML [`loader::Loader`] and deterministic [`registry::Registry`]
 //! tables, plus the read-only SVG/XML and GLB/JSON parsers and the
 //! resource-layer [`shape::SymbolShape`] / [`geometry::ModelGeometry`] types.
 //!
@@ -30,7 +30,10 @@ pub const DEFAULT_TOTAL_SIZE: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MEMBER_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Loads `pack.yml` from `bytes` through the entry type `T`.
-pub fn load<C, T: loader::Load<C>>(bytes: &[u8], context: C) -> Result<T, error::PackError> {
+pub fn load<C, T: ccineud_codec::Decode<C>>(
+    bytes: &[u8],
+    context: C,
+) -> Result<T, error::PackError> {
     let limits = zip::Limits {
         max_total_size: DEFAULT_TOTAL_SIZE,
         max_member_size: DEFAULT_MEMBER_SIZE,
@@ -39,7 +42,7 @@ pub fn load<C, T: loader::Load<C>>(bytes: &[u8], context: C) -> Result<T, error:
 }
 
 /// Loads `pack.yml` with explicit archive limits.
-pub fn load_with_limits<C, T: loader::Load<C>>(
+pub fn load_with_limits<C, T: ccineud_codec::Decode<C>>(
     bytes: &[u8],
     mut context: C,
     limits: zip::Limits,

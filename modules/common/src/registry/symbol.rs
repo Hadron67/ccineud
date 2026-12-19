@@ -18,13 +18,15 @@
 //! When a port group is merged, all its ports resolve to the anchor and
 //! direction of the main port; unmerged ports keep their own anchors.
 
-use ccineud_resources::registry::RegistryId;
+use ccineud_codec::{Decode, Decoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_resources::registry::{RegistryContext, RegistryId};
 use ccineud_resources::shape::SymbolShape;
-use ccineud_util::io::Error as CodecError;
 use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
-use crate::expression::Function;
+use crate::expression::compile::Expected;
+use crate::expression::{Function, FunctionContext, Type};
 use crate::registry::model::ModelParam;
 
 use super::L10nKey;
@@ -35,7 +37,7 @@ use super::L10nKey;
 /// parts resolve through the localized table, and expression parts are
 /// evaluated and formatted. The expression language therefore never
 /// concatenates strings by itself.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub enum TextPart {
     /// Literal text.
     Literal(Str),
@@ -56,7 +58,7 @@ pub enum TextPart {
 }
 
 /// A symbol text label: localized and expression-valued parts.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct TextLabel {
     /// Parts in drawing order.
     pub parts: Vec<TextPart>,
@@ -67,7 +69,7 @@ pub struct TextLabel {
 /// Anchors are ordered like [`super::element::ElementDef::ports`], so anchor `i`
 /// is port `i`. A direction of length zero means "any direction" (the router may
 /// leave in any direction).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct SymbolPort {
     /// Position in symbol-local metres.
     pub pos: Vec2<f32>,
@@ -76,7 +78,7 @@ pub struct SymbolPort {
 }
 
 /// One port group of the model.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct PortGroupDef {
     /// Groups of one element with the same merge-group number are merged and
     /// unmerged as one unit, while remaining separate terminals.
@@ -87,7 +89,7 @@ pub struct PortGroupDef {
 }
 
 /// One single-line diagram model of a [`crate::registry::ResourcePack`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct OneLineModelDef {
     /// Drawing table slot of this model's [`SymbolShape`].
     pub drawing: RegistryId<SymbolShape>,
@@ -105,164 +107,90 @@ pub struct OneLineModelDef {
     pub port_group_def: Vec<PortGroupDef>,
 }
 
-/// Text parts are numbered in declaration order: `Literal = 0`, `L10n = 1`,
-/// `Number = 2`, `Text = 3`.
-impl ccineud_util::io::Encode for TextPart {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            TextPart::Literal(text) => {
-                0u8.encode(sink)?;
-                text.encode(sink)
-            }
-            TextPart::L10n(id) => {
-                1u8.encode(sink)?;
-                id.encode(sink)
-            }
-            TextPart::Number { expr, decimals } => {
-                2u8.encode(sink)?;
-                expr.encode(sink)?;
-                decimals.encode(sink)
-            }
-            TextPart::Text { expr } => {
-                3u8.encode(sink)?;
-                expr.encode(sink)
-            }
+impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for TextPart {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_enum(decoder, "TextPart")?;
+        if Decoder::variant(decoder, "literal")?.is_some() {
+            let text = decoder.decode::<Str, C>(ctx)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(TextPart::Literal(text));
         }
-    }
-}
-
-impl ccineud_util::io::Decode for TextPart {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(TextPart::Literal(Str::decode(source)?)),
-            1 => Ok(TextPart::L10n(RegistryId::<L10nKey>::decode(source)?)),
-            2 => Ok(TextPart::Number {
-                expr: Function::decode(source)?,
-                decimals: u8::decode(source)?,
-            }),
-            3 => Ok(TextPart::Text {
-                expr: Function::decode(source)?,
-            }),
-            _ => Err(CodecError::Malformed),
+        if Decoder::variant(decoder, "l10n")?.is_some() {
+            let id = decoder.decode::<RegistryId<L10nKey>, C>(ctx)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(TextPart::L10n(id));
         }
-    }
-}
-
-impl ccineud_util::io::Encode for TextLabel {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.parts.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for TextLabel {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(TextLabel {
-            parts: Vec::decode(source)?,
-        })
-    }
-}
-
-/// Encoded in declaration order: `pos`, `direction`.
-impl ccineud_util::io::Encode for SymbolPort {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.pos.encode(sink)?;
-        self.direction.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for SymbolPort {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(SymbolPort {
-            pos: Vec2::decode(source)?,
-            direction: Vec2::decode(source)?,
-        })
-    }
-}
-
-/// Encoded in declaration order: `merge_group`, `main_port`.
-impl ccineud_util::io::Encode for PortGroupDef {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.merge_group.encode(sink)?;
-        self.main_port.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for PortGroupDef {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(PortGroupDef {
-            merge_group: u16::decode(source)?,
-            main_port: u16::decode(source)?,
-        })
-    }
-}
-
-/// Encoded in declaration order: `drawing`, `labels`, `ports`, `bounds`,
-/// `params`, `port_group`, `port_group_def`.
-impl ccineud_util::io::Encode for OneLineModelDef {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.drawing.encode(sink)?;
-        let count = u32::try_from(self.labels.len()).map_err(|_| CodecError::Unsupported)?;
-        count.encode(sink)?;
-        for (id, label) in &self.labels {
-            id.as_ref().encode(sink)?;
-            label.encode(sink)?;
+        if Decoder::variant(decoder, "number")?.is_some() {
+            Decoder::begin_struct(decoder, "Number")?;
+            if !Decoder::field(decoder, "expr")? {
+                return Err(CodecError::invalid("missing field `expr`"));
+            }
+            let expr = ctx.decode_function(decoder, Expected::Value(Type::F64))?;
+            if !Decoder::field(decoder, "decimals")? {
+                return Err(CodecError::invalid("missing field `decimals`"));
+            }
+            let decimals = decoder.decode::<u8, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(TextPart::Number { expr, decimals });
         }
-        self.ports.encode(sink)?;
-        self.bounds.encode(sink)?;
-        self.params.encode(sink)?;
-        self.port_group.encode(sink)?;
-        self.port_group_def.encode(sink)
+        if Decoder::variant(decoder, "text")?.is_some() {
+            Decoder::begin_struct(decoder, "Text")?;
+            if !Decoder::field(decoder, "expr")? {
+                return Err(CodecError::invalid("missing field `expr`"));
+            }
+            let expr = ctx.decode_function(decoder, Expected::Value(Type::Text))?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(TextPart::Text { expr });
+        }
+        Decoder::end_enum(decoder)?;
+        Err(CodecError::invalid("unknown TextPart variant"))
     }
 }
 
-impl ccineud_util::io::Decode for OneLineModelDef {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let drawing = RegistryId::<SymbolShape>::decode(source)?;
-        let count = u32::decode(source)? as usize;
-        let mut labels = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            let id = String::decode(source)?.into_boxed_str();
-            let label = TextLabel::decode(source)?;
-            labels.push((id, label));
+impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for OneLineModelDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "OneLineModelDef")?;
+        if !Decoder::field(decoder, "drawing")? {
+            return Err(CodecError::invalid("missing field `drawing`"));
         }
-        let ports = Vec::<SymbolPort>::decode(source)?;
-        let bounds = Rect::decode(source)?;
-        let params = Vec::<ModelParam>::decode(source)?;
-        let port_group = Vec::<u16>::decode(source)?;
-        let port_group_def = Vec::<PortGroupDef>::decode(source)?;
+        let drawing = decoder.decode::<RegistryId<SymbolShape>, C>(ctx)?;
+        if !Decoder::field(decoder, "labels")? {
+            return Err(CodecError::invalid("missing field `labels`"));
+        }
+        let labels = decoder.decode::<Vec<(Box<str>, TextLabel)>, C>(ctx)?;
+        if !Decoder::field(decoder, "ports")? {
+            return Err(CodecError::invalid("missing field `ports`"));
+        }
+        let ports = decoder.decode::<Vec<SymbolPort>, C>(ctx)?;
+        if !Decoder::field(decoder, "bounds")? {
+            return Err(CodecError::invalid("missing field `bounds`"));
+        }
+        let bounds = decoder.decode::<Rect, C>(ctx)?;
+        if !Decoder::field(decoder, "params")? {
+            return Err(CodecError::invalid("missing field `params`"));
+        }
+        let params = decoder.decode::<Vec<ModelParam>, C>(ctx)?;
+        if !Decoder::field(decoder, "port_group")? {
+            return Err(CodecError::invalid("missing field `port_group`"));
+        }
+        let port_group = decoder.decode::<Vec<u16>, C>(ctx)?;
+        if !Decoder::field(decoder, "port_group_def")? {
+            return Err(CodecError::invalid("missing field `port_group_def`"));
+        }
+        let port_group_def = decoder.decode::<Vec<PortGroupDef>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
         if ports.len() != port_group.len() || port_group_def.len() > ports.len() {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid(
+                "port group table does not match the port list",
+            ));
         }
         let mut used = vec![false; port_group_def.len()];
         for (port_index, group) in port_group.iter().enumerate() {
             let index = usize::from(*group);
             if index >= port_group_def.len() {
-                return Err(CodecError::Malformed);
+                return Err(CodecError::invalid("port group index is out of range"));
             }
             used[index] = true;
             if port_index == usize::from(port_group_def[index].main_port) {
@@ -270,18 +198,20 @@ impl ccineud_util::io::Decode for OneLineModelDef {
             }
             let main = usize::from(port_group_def[index].main_port);
             if main >= ports.len() || port_group[main] != *group {
-                return Err(CodecError::Malformed);
+                return Err(CodecError::invalid("port group main port is inconsistent"));
             }
         }
         if used.iter().any(|used| !used) {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid("port group is unused"));
         }
         let mut names: Vec<&str> = Vec::with_capacity(params.len());
         for param in &params {
             if param.name.as_str().is_empty()
                 || names.iter().any(|name| *name == param.name.as_str())
             {
-                return Err(CodecError::Malformed);
+                return Err(CodecError::invalid(
+                    "model parameter name is empty or duplicated",
+                ));
             }
             names.push(param.name.as_str());
         }

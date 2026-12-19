@@ -7,7 +7,7 @@
 
 use core::iter::FromIterator;
 
-use crate::io::{Decode, Encode, Error, Read, Write};
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error};
 
 /// Sorted set backed by a `Vec`; iteration order is ascending.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -86,19 +86,24 @@ impl<T: Ord> Set<T> {
     }
 }
 
-impl<T: Encode + Ord> Encode for Set<T> {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
-        self.as_slice().encode(sink)
+impl<T: Encode<C> + Ord, C: ?Sized> Encode<C> for Set<T> {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_seq(self.items.len())?;
+        for item in &self.items {
+            item.encode(encoder, ctx)?;
+        }
+        encoder.end_seq()
     }
 }
 
-impl<T: Decode + Ord> Decode for Set<T> {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
-        let items = Vec::<T>::decode(source)?;
+impl<T: Decode<C> + Ord, C: ?Sized> Decode<C> for Set<T> {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        let len = decoder.begin_seq()?;
         let mut set = Set::new();
-        for item in items {
-            set.insert(item);
+        for _ in 0..len {
+            set.insert(decoder.decode::<T, C>(ctx)?);
         }
+        decoder.end_seq()?;
         Ok(set)
     }
 }

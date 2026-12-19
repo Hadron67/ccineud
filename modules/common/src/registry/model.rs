@@ -23,10 +23,10 @@
 //! [`crate::registry::bindings::ResourceBindings`] maps each model parameter to
 //! the owning element definition's parameter by name and type.
 
+use ccineud_codec::{Decode, Decoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::registry::RegistryId;
-use ccineud_resources_macros::Load as DeriveLoad;
-use ccineud_util::io::Error as CodecError;
+use ccineud_resources::registry::{RegistryContext, RegistryId};
 use ccineud_util::str::Str;
 
 use crate::expression::Type;
@@ -38,7 +38,7 @@ use crate::math::{BoundingBox, Vec3};
 /// the expression types. Model parameter order is the model's own layout; it is
 /// matched against an element definition's parameters by name and type when a
 /// document's bindings are built.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct ModelParam {
     /// Parameter name.
     pub name: Str,
@@ -46,29 +46,8 @@ pub struct ModelParam {
     pub typ: Type,
 }
 
-impl ccineud_util::io::Encode for ModelParam {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.name.encode(sink)?;
-        self.typ.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for ModelParam {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(ModelParam {
-            name: Str::decode(source)?,
-            typ: Type::decode(source)?,
-        })
-    }
-}
-
 /// The attachment point of one external port or waypoint side on a model.
-#[derive(Clone, Debug, PartialEq, DeriveLoad)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct ModelPort {
     /// Position in model-local metres.
     pub position: Vec3<f32>,
@@ -80,7 +59,7 @@ pub struct ModelPort {
 }
 
 /// Index of one [`ModelPort`] inside [`Model3DDef::port_defs`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveLoad)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
 pub struct ModelPortId(u16);
 
 impl ModelPortId {
@@ -96,7 +75,7 @@ impl ModelPortId {
 }
 
 /// One 3D model metadata entry.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct Model3DDef {
     /// Geometry table slot of this model's expanded mesh.
     pub geometry: RegistryId<ModelGeometry>,
@@ -128,83 +107,34 @@ impl Model3DDef {
     }
 }
 
-impl ccineud_util::io::Encode for ModelPortId {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.0.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for ModelPortId {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(ModelPortId(u16::decode(source)?))
-    }
-}
-
-/// Encoded in declaration order: `position`, `normal`, `direction`.
-impl ccineud_util::io::Encode for ModelPort {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.position.encode(sink)?;
-        self.normal.encode(sink)?;
-        self.direction.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for ModelPort {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(ModelPort {
-            position: Vec3::decode(source)?,
-            normal: Vec3::decode(source)?,
-            direction: Vec3::decode(source)?,
-        })
-    }
-}
-
-/// Encoded in declaration order: `geometry`, `port_defs`, `external_ports`,
-/// `waypoint_ports`, `params`, `bounds`.
-impl ccineud_util::io::Encode for Model3DDef {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.geometry.encode(sink)?;
-        self.port_defs.encode(sink)?;
-        self.external_ports.encode(sink)?;
-        let waypoint_count =
-            u32::try_from(self.waypoint_ports.len()).map_err(|_| CodecError::Unsupported)?;
-        waypoint_count.encode(sink)?;
-        for (input, output) in &self.waypoint_ports {
-            input.encode(sink)?;
-            output.encode(sink)?;
+impl<C: RegistryContext + ?Sized> Decode<C> for Model3DDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "Model3DDef")?;
+        if !Decoder::field(decoder, "geometry")? {
+            return Err(CodecError::invalid("missing field `geometry`"));
         }
-        self.params.encode(sink)?;
-        self.bounds.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for Model3DDef {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let geometry = RegistryId::<ModelGeometry>::decode(source)?;
-        let port_defs = Vec::<ModelPort>::decode(source)?;
-        let external_ports = Vec::<ModelPortId>::decode(source)?;
-        let waypoint_count = u32::decode(source)? as usize;
-        let mut waypoint_ports = Vec::with_capacity(waypoint_count.min(4096));
-        for _ in 0..waypoint_count {
-            waypoint_ports.push((ModelPortId::decode(source)?, ModelPortId::decode(source)?));
+        let geometry = decoder.decode::<RegistryId<ModelGeometry>, C>(ctx)?;
+        if !Decoder::field(decoder, "port_defs")? {
+            return Err(CodecError::invalid("missing field `port_defs`"));
         }
-        let params = Vec::<ModelParam>::decode(source)?;
-        let bounds = BoundingBox::decode(source)?;
+        let port_defs = decoder.decode::<Vec<ModelPort>, C>(ctx)?;
+        if !Decoder::field(decoder, "external_ports")? {
+            return Err(CodecError::invalid("missing field `external_ports`"));
+        }
+        let external_ports = decoder.decode::<Vec<ModelPortId>, C>(ctx)?;
+        if !Decoder::field(decoder, "waypoint_ports")? {
+            return Err(CodecError::invalid("missing field `waypoint_ports`"));
+        }
+        let waypoint_ports = decoder.decode::<Vec<(ModelPortId, ModelPortId)>, C>(ctx)?;
+        if !Decoder::field(decoder, "params")? {
+            return Err(CodecError::invalid("missing field `params`"));
+        }
+        let params = decoder.decode::<Vec<ModelParam>, C>(ctx)?;
+        if !Decoder::field(decoder, "bounds")? {
+            return Err(CodecError::invalid("missing field `bounds`"));
+        }
+        let bounds = decoder.decode::<BoundingBox, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
 
         let port_count = port_defs.len();
         let valid = |id: &ModelPortId| (id.index() as usize) < port_count;
@@ -213,18 +143,19 @@ impl ccineud_util::io::Decode for Model3DDef {
                 .iter()
                 .all(|(input, output)| valid(input) && valid(output))
         {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid("model port index is out of range"));
         }
         let mut names: Vec<&str> = Vec::with_capacity(params.len());
         for param in &params {
             if param.name.as_str().is_empty()
                 || names.iter().any(|name| *name == param.name.as_str())
             {
-                return Err(CodecError::Malformed);
+                return Err(CodecError::invalid(
+                    "model parameter name is empty or duplicated",
+                ));
             }
             names.push(param.name.as_str());
         }
-
         Ok(Model3DDef {
             geometry,
             port_defs,

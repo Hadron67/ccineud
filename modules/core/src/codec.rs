@@ -1,10 +1,9 @@
-//! Little-endian byte codecs for the core data types.
+//! Byte codecs for the core data types using the state-machine protocol.
 //!
-//! The [`Encode`] and [`Decode`] traits, the error type and the primitive /
-//! container implementations live in [`ccineud_util::io`]. This module only
-//! implements them for the core's own types; `ccineud-util` cannot depend on
-//! `ccineud-core`, so the impls necessarily stay on this side of the
-//! dependency edge.
+//! The [`Encode`] and [`Decode`] protocol traits, their error type and the
+//! binary backend live in `ccineud_codec`. This module implements the traits
+//! for the core's own types; `ccineud-util` cannot depend on `ccineud-core`,
+//! so the impls necessarily stay on this side of the dependency edge.
 //!
 //! There is no blob envelope here: versioning, digests and cross-checks between
 //! a configuration, a netlist and a state belong to the upper layer that
@@ -20,8 +19,8 @@
 //! writer of the same crate version are assumed.
 //!
 //! A netlist containing [`ElementData::Dynamic`] cannot be encoded as data: a
-//! trait object has no wire representation, so encoding returns
-//! [`ccineud_util::io::Error::Unsupported`]. An upper layer that wants to save
+//! trait object has no wire representation, so encoding returns an error with
+//! [`ccineud_codec::ErrorKind::Unsupported`]. An upper layer that wants to save
 //! such a circuit must persist `(factory id, parameter blob)` and rebuild the
 //! object itself. [`State`] holds only the progress (solutions, `u`, `phi`,
 //! `omega`, countdown); measurements, `z`, output columns and the compiled/
@@ -40,62 +39,141 @@ use crate::model::{
 };
 use crate::run::State;
 use crate::scheme::Scheme;
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error};
 use ccineud_util::id::Id;
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 use ccineud_util::set::Set;
 use ccineud_util::slab::{Entry, Slab};
 
-fn encode_len<W: Write + ?Sized>(len: usize, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-    let len = u32::try_from(len).map_err(|_| CodecError::Unsupported)?;
-    len.encode(sink)
+fn encode_field<T, C, E>(
+    encoder: &mut E,
+    name: &str,
+    value: &T,
+    ctx: &mut C,
+) -> Result<(), Error<E::Source>>
+where
+    T: Encode<C> + ?Sized,
+    C: ?Sized,
+    E: Encoder,
+{
+    encoder.field(name)?;
+    value.encode(encoder, ctx)
+}
+
+fn decode_field<T, C, D>(decoder: &mut D, name: &str, ctx: &mut C) -> Result<T, Error<D::Source>>
+where
+    T: Decode<C>,
+    C: ?Sized,
+    D: Decoder,
+{
+    if !decoder.field(name)? {
+        return Err(Error::invalid(format!("missing field `{name}`")));
+    }
+    decoder.decode::<T, C>(ctx)
+}
+
+fn encode_option<T, C, E>(
+    value: Option<&T>,
+    encoder: &mut E,
+    ctx: &mut C,
+) -> Result<(), Error<E::Source>>
+where
+    T: Encode<C>,
+    C: ?Sized,
+    E: Encoder,
+{
+    encoder.begin_enum("Option")?;
+    match value {
+        None => encoder.variant(0, "none")?,
+        Some(value) => {
+            encoder.variant(1, "some")?;
+            value.encode(encoder, ctx)?;
+        }
+    }
+    encoder.end_enum()
 }
 
 // ---------------------------------------------------------------------------
 // Small enums
 // ---------------------------------------------------------------------------
 
-impl Encode for Scheme {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        (*self as u8).encode(sink)
+impl<C: ?Sized> Encode<C> for Scheme {
+    fn encode<E: Encoder>(&self, encoder: &mut E, _ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_enum("Scheme")?;
+        let (index, name) = match self {
+            Scheme::Trapezoidal => (0, "trapezoidal"),
+            Scheme::ImplicitEuler => (1, "implicit_euler"),
+        };
+        encoder.variant(index, name)?;
+        encoder.end_enum()
     }
 }
 
-impl Decode for Scheme {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(Scheme::Trapezoidal),
-            1 => Ok(Scheme::ImplicitEuler),
-            _ => Err(CodecError::Malformed),
-        }
+impl<C: ?Sized> Decode<C> for Scheme {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_enum("Scheme")?;
+        let value = if decoder.variant("trapezoidal")?.is_some() {
+            Some(Scheme::Trapezoidal)
+        } else if decoder.variant("implicit_euler")?.is_some() {
+            Some(Scheme::ImplicitEuler)
+        } else {
+            None
+        };
+        decoder.end_enum()?;
+        value.ok_or_else(|| Error::invalid("unknown Scheme variant"))
     }
 }
 
-impl Encode for Channel {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        (*self as u8).encode(sink)
+impl<C: ?Sized> Encode<C> for Channel {
+    fn encode<E: Encoder>(&self, encoder: &mut E, _ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_enum("Channel")?;
+        let (index, name) = match self {
+            Channel::Dc => (0, "dc"),
+            Channel::Ac => (1, "ac"),
+        };
+        encoder.variant(index, name)?;
+        encoder.end_enum()
     }
 }
 
-impl Decode for Channel {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let value = u8::decode(source)? as usize;
-        Channel::from_index(value).ok_or(CodecError::Malformed)
+impl<C: ?Sized> Decode<C> for Channel {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_enum("Channel")?;
+        let value = if decoder.variant("dc")?.is_some() {
+            Some(Channel::Dc)
+        } else if decoder.variant("ac")?.is_some() {
+            Some(Channel::Ac)
+        } else {
+            None
+        };
+        decoder.end_enum()?;
+        value.ok_or_else(|| Error::invalid("unknown Channel variant"))
     }
 }
 
-impl Encode for HMode {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        (*self as u8).encode(sink)
+impl<C: ?Sized> Encode<C> for HMode {
+    fn encode<E: Encoder>(&self, encoder: &mut E, _ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_enum("HMode")?;
+        let (index, name) = match self {
+            HMode::MeasurementRows => (0, "measurement_rows"),
+            HMode::Full => (1, "full"),
+        };
+        encoder.variant(index, name)?;
+        encoder.end_enum()
     }
 }
 
-impl Decode for HMode {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(HMode::MeasurementRows),
-            1 => Ok(HMode::Full),
-            _ => Err(CodecError::Malformed),
-        }
+impl<C: ?Sized> Decode<C> for HMode {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_enum("HMode")?;
+        let value = if decoder.variant("measurement_rows")?.is_some() {
+            Some(HMode::MeasurementRows)
+        } else if decoder.variant("full")?.is_some() {
+            Some(HMode::Full)
+        } else {
+            None
+        };
+        decoder.end_enum()?;
+        value.ok_or_else(|| Error::invalid("unknown HMode variant"))
     }
 }
 
@@ -103,19 +181,22 @@ impl Decode for HMode {
 // Terminals
 // ---------------------------------------------------------------------------
 
-impl Encode for ElementTerminal {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.element_id.encode(sink)?;
-        self.terminal_id.encode(sink)
+impl<C: ?Sized> Encode<C> for ElementTerminal {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("ElementTerminal")?;
+        encode_field(encoder, "element_id", &self.element_id, ctx)?;
+        encode_field(encoder, "terminal_id", &self.terminal_id, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for ElementTerminal {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(ElementTerminal::new(
-            Id::<Element>::decode(source)?,
-            u32::decode(source)?,
-        ))
+impl<C: ?Sized> Decode<C> for ElementTerminal {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("ElementTerminal")?;
+        let element_id = decode_field(decoder, "element_id", ctx)?;
+        let terminal_id = decode_field(decoder, "terminal_id", ctx)?;
+        decoder.end_struct()?;
+        Ok(ElementTerminal::new(element_id, terminal_id))
     }
 }
 
@@ -123,116 +204,162 @@ impl Decode for ElementTerminal {
 // Configuration
 // ---------------------------------------------------------------------------
 
-impl Encode for InitTarget {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+impl<C: ?Sized> Encode<C> for InitTarget {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_enum("InitTarget")?;
         match self {
             InitTarget::Node(node) => {
-                0u8.encode(sink)?;
-                node.encode(sink)
+                encoder.variant(0, "node")?;
+                node.encode(encoder, ctx)?;
             }
             InitTarget::Element(element) => {
-                1u8.encode(sink)?;
-                element.encode(sink)
+                encoder.variant(1, "element")?;
+                element.encode(encoder, ctx)?;
             }
         }
+        encoder.end_enum()
     }
 }
 
-impl Decode for InitTarget {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(InitTarget::Node(Id::<Node>::decode(source)?)),
-            1 => Ok(InitTarget::Element(Id::<Element>::decode(source)?)),
-            _ => Err(CodecError::Malformed),
+impl<C: ?Sized> Decode<C> for InitTarget {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_enum("InitTarget")?;
+        if decoder.variant("node")?.is_some() {
+            let node = decoder.decode::<Id<Node>, C>(ctx)?;
+            decoder.end_enum()?;
+            return Ok(InitTarget::Node(node));
         }
+        if decoder.variant("element")?.is_some() {
+            let element = decoder.decode::<Id<Element>, C>(ctx)?;
+            decoder.end_enum()?;
+            return Ok(InitTarget::Element(element));
+        }
+        decoder.end_enum()?;
+        Err(Error::invalid("unknown InitTarget variant"))
     }
 }
 
-impl Encode for Segment {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let tag = match self {
-            Segment::NodeVoltage => 0u8,
-            Segment::GroupCurrent => 1,
-            Segment::ExtraUnknown => 2,
-            Segment::InterfaceUnknown => 3,
+impl<C: ?Sized> Encode<C> for Segment {
+    fn encode<E: Encoder>(&self, encoder: &mut E, _ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_enum("Segment")?;
+        let (index, name) = match self {
+            Segment::NodeVoltage => (0, "node_voltage"),
+            Segment::GroupCurrent => (1, "group_current"),
+            Segment::ExtraUnknown => (2, "extra_unknown"),
+            Segment::InterfaceUnknown => (3, "interface_unknown"),
         };
-        tag.encode(sink)
+        encoder.variant(index, name)?;
+        encoder.end_enum()
     }
 }
 
-impl Decode for Segment {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(Segment::NodeVoltage),
-            1 => Ok(Segment::GroupCurrent),
-            2 => Ok(Segment::ExtraUnknown),
-            3 => Ok(Segment::InterfaceUnknown),
-            _ => Err(CodecError::Malformed),
-        }
+impl<C: ?Sized> Decode<C> for Segment {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_enum("Segment")?;
+        let value = if decoder.variant("node_voltage")?.is_some() {
+            Some(Segment::NodeVoltage)
+        } else if decoder.variant("group_current")?.is_some() {
+            Some(Segment::GroupCurrent)
+        } else if decoder.variant("extra_unknown")?.is_some() {
+            Some(Segment::ExtraUnknown)
+        } else if decoder.variant("interface_unknown")?.is_some() {
+            Some(Segment::InterfaceUnknown)
+        } else {
+            None
+        };
+        decoder.end_enum()?;
+        value.ok_or_else(|| Error::invalid("unknown Segment variant"))
     }
 }
 
-impl Encode for InitialValue {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.channel.encode(sink)?;
-        self.target.encode(sink)?;
-        self.segment.encode(sink)?;
-        self.index.encode(sink)?;
-        self.value.encode(sink)
+impl<C: ?Sized> Encode<C> for InitialValue {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("InitialValue")?;
+        encode_field(encoder, "channel", &self.channel, ctx)?;
+        encode_field(encoder, "target", &self.target, ctx)?;
+        encode_field(encoder, "segment", &self.segment, ctx)?;
+        encode_field(encoder, "index", &self.index, ctx)?;
+        encode_field(encoder, "value", &self.value, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for InitialValue {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+impl<C: ?Sized> Decode<C> for InitialValue {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("InitialValue")?;
+        let channel = decode_field(decoder, "channel", ctx)?;
+        let target = decode_field(decoder, "target", ctx)?;
+        let segment = decode_field(decoder, "segment", ctx)?;
+        let index = decode_field(decoder, "index", ctx)?;
+        let value = decode_field(decoder, "value", ctx)?;
+        decoder.end_struct()?;
         Ok(InitialValue {
-            channel: Option::<Channel>::decode(source)?,
-            target: InitTarget::decode(source)?,
-            segment: Segment::decode(source)?,
-            index: u32::decode(source)?,
-            value: f64::decode(source)?,
+            channel,
+            target,
+            segment,
+            index,
+            value,
         })
     }
 }
 
-impl Encode for InitialPlan {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.channels[0].encode(sink)?;
-        self.channels[1].encode(sink)?;
-        self.values.encode(sink)
+impl<C: ?Sized> Encode<C> for InitialPlan {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("InitialPlan")?;
+        encode_field(encoder, "channels", &self.channels, ctx)?;
+        encode_field(encoder, "values", &self.values, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for InitialPlan {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(InitialPlan {
-            channels: [bool::decode(source)?, bool::decode(source)?],
-            values: Vec::<InitialValue>::decode(source)?,
-        })
+impl<C: ?Sized> Decode<C> for InitialPlan {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("InitialPlan")?;
+        let channels = decode_field::<[bool; 2], C, D>(decoder, "channels", ctx)?;
+        let values = decode_field(decoder, "values", ctx)?;
+        decoder.end_struct()?;
+        Ok(InitialPlan { channels, values })
     }
 }
 
-impl Encode for Config {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.atol.encode(sink)?;
-        self.rtol.encode(sink)?;
-        self.max_iter.encode(sink)?;
-        self.omega_update_interval.encode(sink)?;
-        self.initial_omega.encode(sink)?;
-        self.h_mode.encode(sink)?;
-        self.init.encode(sink)
+impl<C: ?Sized> Encode<C> for Config {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Config")?;
+        encode_field(encoder, "atol", &self.atol, ctx)?;
+        encode_field(encoder, "rtol", &self.rtol, ctx)?;
+        encode_field(encoder, "max_iter", &self.max_iter, ctx)?;
+        encode_field(
+            encoder,
+            "omega_update_interval",
+            &self.omega_update_interval,
+            ctx,
+        )?;
+        encode_field(encoder, "initial_omega", &self.initial_omega, ctx)?;
+        encode_field(encoder, "h_mode", &self.h_mode, ctx)?;
+        encode_field(encoder, "init", &self.init, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Config {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+impl<C: ?Sized> Decode<C> for Config {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Config")?;
+        let atol = decode_field(decoder, "atol", ctx)?;
+        let rtol = decode_field(decoder, "rtol", ctx)?;
+        let max_iter = decode_field(decoder, "max_iter", ctx)?;
+        let omega_update_interval = decode_field(decoder, "omega_update_interval", ctx)?;
+        let initial_omega = decode_field(decoder, "initial_omega", ctx)?;
+        let h_mode = decode_field(decoder, "h_mode", ctx)?;
+        let init = decode_field(decoder, "init", ctx)?;
+        decoder.end_struct()?;
         Ok(Config {
-            atol: f64::decode(source)?,
-            rtol: f64::decode(source)?,
-            max_iter: u32::decode(source)?,
-            omega_update_interval: f64::decode(source)?,
-            initial_omega: f64::decode(source)?,
-            h_mode: HMode::decode(source)?,
-            init: InitialPlan::decode(source)?,
+            atol,
+            rtol,
+            max_iter,
+            omega_update_interval,
+            initial_omega,
+            h_mode,
+            init,
         })
     }
 }
@@ -241,53 +368,71 @@ impl Decode for Config {
 // Matrices
 // ---------------------------------------------------------------------------
 
-impl Encode for Mat {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.rows.encode(sink)?;
-        self.cols.encode(sink)?;
-        self.data.encode(sink)
+impl<C: ?Sized> Encode<C> for Mat {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Mat")?;
+        encode_field(encoder, "rows", &self.rows, ctx)?;
+        encode_field(encoder, "cols", &self.cols, ctx)?;
+        encode_field(encoder, "data", &self.data, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Mat {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let rows = u32::decode(source)?;
-        let cols = u32::decode(source)?;
-        let data = Vec::<f64>::decode(source)?;
-        Mat::try_new(rows, cols, data).ok_or(CodecError::Malformed)
+impl<C: ?Sized> Decode<C> for Mat {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Mat")?;
+        let rows = decode_field(decoder, "rows", ctx)?;
+        let cols = decode_field(decoder, "cols", ctx)?;
+        let data = decode_field(decoder, "data", ctx)?;
+        decoder.end_struct()?;
+        Mat::try_new(rows, cols, data)
+            .ok_or_else(|| Error::invalid("matrix dimensions do not match its data"))
     }
 }
 
-impl Encode for Complex64 {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.re.encode(sink)?;
-        self.im.encode(sink)
+impl<C: ?Sized> Encode<C> for Complex64 {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Complex64")?;
+        encode_field(encoder, "re", &self.re, ctx)?;
+        encode_field(encoder, "im", &self.im, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Complex64 {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Complex64::new(f64::decode(source)?, f64::decode(source)?))
+impl<C: ?Sized> Decode<C> for Complex64 {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Complex64")?;
+        let re = decode_field(decoder, "re", ctx)?;
+        let im = decode_field(decoder, "im", ctx)?;
+        decoder.end_struct()?;
+        Ok(Complex64::new(re, im))
     }
 }
 
-impl Encode for SourceForm {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        let tag = match self {
-            SourceForm::Voltage => 0u8,
-            SourceForm::Current => 1,
+impl<C: ?Sized> Encode<C> for SourceForm {
+    fn encode<E: Encoder>(&self, encoder: &mut E, _ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_enum("SourceForm")?;
+        let (index, name) = match self {
+            SourceForm::Voltage => (0, "voltage"),
+            SourceForm::Current => (1, "current"),
         };
-        tag.encode(sink)
+        encoder.variant(index, name)?;
+        encoder.end_enum()
     }
 }
 
-impl Decode for SourceForm {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(SourceForm::Voltage),
-            1 => Ok(SourceForm::Current),
-            _ => Err(CodecError::Malformed),
-        }
+impl<C: ?Sized> Decode<C> for SourceForm {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_enum("SourceForm")?;
+        let value = if decoder.variant("voltage")?.is_some() {
+            Some(SourceForm::Voltage)
+        } else if decoder.variant("current")?.is_some() {
+            Some(SourceForm::Current)
+        } else {
+            None
+        };
+        decoder.end_enum()?;
+        value.ok_or_else(|| Error::invalid("unknown SourceForm variant"))
     }
 }
 
@@ -295,289 +440,390 @@ impl Decode for SourceForm {
 // Elements and netlist
 // ---------------------------------------------------------------------------
 
-impl Encode for MutualNetwork {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.r().encode(sink)?;
-        self.l0().encode(sink)?;
-        self.l0m().encode(sink)
+impl<C: ?Sized> Encode<C> for MutualNetwork {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("MutualNetwork")?;
+        encode_field(encoder, "r", self.r(), ctx)?;
+        encode_field(encoder, "l0", &self.l0(), ctx)?;
+        encode_field(encoder, "l0m", self.l0m(), ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for MutualNetwork {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(MutualNetwork::new(
-            Vec::<f64>::decode(source)?,
-            f64::decode(source)?,
-            Mat::decode(source)?,
-        ))
+impl<C: ?Sized> Decode<C> for MutualNetwork {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("MutualNetwork")?;
+        let r = decode_field(decoder, "r", ctx)?;
+        let l0 = decode_field(decoder, "l0", ctx)?;
+        let l0m = decode_field(decoder, "l0m", ctx)?;
+        decoder.end_struct()?;
+        Ok(MutualNetwork::new(r, l0, l0m))
     }
 }
 
-impl Encode for Generator {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.n.encode(sink)?;
-        self.flux.encode(sink)?;
-        self.p.encode(sink)?;
-        self.j.encode(sink)?;
-        self.d.encode(sink)?;
-        self.k_g.encode(sink)?;
-        self.p_m.encode(sink)?;
-        self.t_max.encode(sink)?;
-        self.omega_ref.encode(sink)?;
-        self.freq_weight.encode(sink)
+impl<C: ?Sized> Encode<C> for Generator {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Generator")?;
+        encode_field(encoder, "n", &self.n, ctx)?;
+        encode_field(encoder, "flux", &self.flux, ctx)?;
+        encode_field(encoder, "p", &self.p, ctx)?;
+        encode_field(encoder, "j", &self.j, ctx)?;
+        encode_field(encoder, "d", &self.d, ctx)?;
+        encode_field(encoder, "k_g", &self.k_g, ctx)?;
+        encode_field(encoder, "p_m", &self.p_m, ctx)?;
+        encode_field(encoder, "t_max", &self.t_max, ctx)?;
+        encode_field(encoder, "omega_ref", &self.omega_ref, ctx)?;
+        encode_field(encoder, "freq_weight", &self.freq_weight, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Generator {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+impl<C: ?Sized> Decode<C> for Generator {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Generator")?;
+        let n = decode_field(decoder, "n", ctx)?;
+        let flux = decode_field(decoder, "flux", ctx)?;
+        let p = decode_field(decoder, "p", ctx)?;
+        let j = decode_field(decoder, "j", ctx)?;
+        let d = decode_field(decoder, "d", ctx)?;
+        let k_g = decode_field(decoder, "k_g", ctx)?;
+        let p_m = decode_field(decoder, "p_m", ctx)?;
+        let t_max = decode_field(decoder, "t_max", ctx)?;
+        let omega_ref = decode_field(decoder, "omega_ref", ctx)?;
+        let freq_weight = decode_field(decoder, "freq_weight", ctx)?;
+        decoder.end_struct()?;
         Ok(Generator {
-            n: u32::decode(source)?,
-            flux: f64::decode(source)?,
-            p: u32::decode(source)?,
-            j: f64::decode(source)?,
-            d: f64::decode(source)?,
-            k_g: f64::decode(source)?,
-            p_m: f64::decode(source)?,
-            t_max: f64::decode(source)?,
-            omega_ref: f64::decode(source)?,
-            freq_weight: f64::decode(source)?,
+            n,
+            flux,
+            p,
+            j,
+            d,
+            k_g,
+            p_m,
+            t_max,
+            omega_ref,
+            freq_weight,
         })
     }
 }
 
-impl Encode for Vsc {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.n.encode(sink)?;
-        self.beta.encode(sink)?;
-        self.k_i.encode(sink)?;
-        self.tau_i.encode(sink)?;
-        self.p_max.encode(sink)?;
-        self.i_max.encode(sink)?;
-        self.p_loss.encode(sink)?;
-        self.u_dc_ref.encode(sink)?;
-        self.q_ref.encode(sink)?;
-        self.k_aw.encode(sink)
+impl<C: ?Sized> Encode<C> for Vsc {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Vsc")?;
+        encode_field(encoder, "n", &self.n, ctx)?;
+        encode_field(encoder, "beta", &self.beta, ctx)?;
+        encode_field(encoder, "k_i", &self.k_i, ctx)?;
+        encode_field(encoder, "tau_i", &self.tau_i, ctx)?;
+        encode_field(encoder, "p_max", &self.p_max, ctx)?;
+        encode_field(encoder, "i_max", &self.i_max, ctx)?;
+        encode_field(encoder, "p_loss", &self.p_loss, ctx)?;
+        encode_field(encoder, "u_dc_ref", &self.u_dc_ref, ctx)?;
+        encode_field(encoder, "q_ref", &self.q_ref, ctx)?;
+        encode_field(encoder, "k_aw", &self.k_aw, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Vsc {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+impl<C: ?Sized> Decode<C> for Vsc {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Vsc")?;
+        let n = decode_field(decoder, "n", ctx)?;
+        let beta = decode_field(decoder, "beta", ctx)?;
+        let k_i = decode_field(decoder, "k_i", ctx)?;
+        let tau_i = decode_field(decoder, "tau_i", ctx)?;
+        let p_max = decode_field(decoder, "p_max", ctx)?;
+        let i_max = decode_field(decoder, "i_max", ctx)?;
+        let p_loss = decode_field(decoder, "p_loss", ctx)?;
+        let u_dc_ref = decode_field(decoder, "u_dc_ref", ctx)?;
+        let q_ref = decode_field(decoder, "q_ref", ctx)?;
+        let k_aw = decode_field(decoder, "k_aw", ctx)?;
+        decoder.end_struct()?;
         Ok(Vsc {
-            n: u32::decode(source)?,
-            beta: f64::decode(source)?,
-            k_i: f64::decode(source)?,
-            tau_i: f64::decode(source)?,
-            p_max: f64::decode(source)?,
-            i_max: f64::decode(source)?,
-            p_loss: f64::decode(source)?,
-            u_dc_ref: f64::decode(source)?,
-            q_ref: f64::decode(source)?,
-            k_aw: f64::decode(source)?,
+            n,
+            beta,
+            k_i,
+            tau_i,
+            p_max,
+            i_max,
+            p_loss,
+            u_dc_ref,
+            q_ref,
+            k_aw,
         })
     }
 }
 
-impl Encode for Lcc {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.n.encode(sink)?;
-        self.n_bridges.encode(sink)?;
-        self.alpha_min.encode(sink)?;
-        self.alpha_max.encode(sink)?;
-        self.i_max.encode(sink)?;
-        self.p_loss.encode(sink)?;
-        self.gamma_ref.encode(sink)?;
-        self.i_d_ref.encode(sink)?;
-        self.k_r.encode(sink)?;
-        self.beta_r.encode(sink)?;
-        self.k_aw.encode(sink)?;
-        self.inverter.encode(sink)
+impl<C: ?Sized> Encode<C> for Lcc {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Lcc")?;
+        encode_field(encoder, "n", &self.n, ctx)?;
+        encode_field(encoder, "n_bridges", &self.n_bridges, ctx)?;
+        encode_field(encoder, "alpha_min", &self.alpha_min, ctx)?;
+        encode_field(encoder, "alpha_max", &self.alpha_max, ctx)?;
+        encode_field(encoder, "i_max", &self.i_max, ctx)?;
+        encode_field(encoder, "p_loss", &self.p_loss, ctx)?;
+        encode_field(encoder, "gamma_ref", &self.gamma_ref, ctx)?;
+        encode_field(encoder, "i_d_ref", &self.i_d_ref, ctx)?;
+        encode_field(encoder, "k_r", &self.k_r, ctx)?;
+        encode_field(encoder, "beta_r", &self.beta_r, ctx)?;
+        encode_field(encoder, "k_aw", &self.k_aw, ctx)?;
+        encode_field(encoder, "inverter", &self.inverter, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Lcc {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+impl<C: ?Sized> Decode<C> for Lcc {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Lcc")?;
+        let n = decode_field(decoder, "n", ctx)?;
+        let n_bridges = decode_field(decoder, "n_bridges", ctx)?;
+        let alpha_min = decode_field(decoder, "alpha_min", ctx)?;
+        let alpha_max = decode_field(decoder, "alpha_max", ctx)?;
+        let i_max = decode_field(decoder, "i_max", ctx)?;
+        let p_loss = decode_field(decoder, "p_loss", ctx)?;
+        let gamma_ref = decode_field(decoder, "gamma_ref", ctx)?;
+        let i_d_ref = decode_field(decoder, "i_d_ref", ctx)?;
+        let k_r = decode_field(decoder, "k_r", ctx)?;
+        let beta_r = decode_field(decoder, "beta_r", ctx)?;
+        let k_aw = decode_field(decoder, "k_aw", ctx)?;
+        let inverter = decode_field(decoder, "inverter", ctx)?;
+        decoder.end_struct()?;
         Ok(Lcc {
-            n: u32::decode(source)?,
-            n_bridges: u32::decode(source)?,
-            alpha_min: f64::decode(source)?,
-            alpha_max: f64::decode(source)?,
-            i_max: f64::decode(source)?,
-            p_loss: f64::decode(source)?,
-            gamma_ref: f64::decode(source)?,
-            i_d_ref: f64::decode(source)?,
-            k_r: f64::decode(source)?,
-            beta_r: f64::decode(source)?,
-            k_aw: f64::decode(source)?,
-            inverter: bool::decode(source)?,
+            n,
+            n_bridges,
+            alpha_min,
+            alpha_max,
+            i_max,
+            p_loss,
+            gamma_ref,
+            i_d_ref,
+            k_r,
+            beta_r,
+            k_aw,
+            inverter,
         })
     }
 }
 
-const TAG_RESISTOR: u8 = 0;
-const TAG_CAPACITOR: u8 = 1;
-const TAG_RESISTOR_NETWORK: u8 = 2;
-const TAG_CAPACITOR_NETWORK: u8 = 3;
-const TAG_MUTUAL: u8 = 4;
-const TAG_SOURCE: u8 = 5;
-const TAG_GENERATOR: u8 = 6;
-const TAG_VSC: u8 = 7;
-const TAG_LCC: u8 = 8;
-
-impl Encode for ElementData {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+impl<C: ?Sized> Encode<C> for ElementData {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        if matches!(self, ElementData::Dynamic(_)) {
+            return Err(Error::unsupported("dynamic elements cannot be encoded"));
+        }
+        encoder.begin_enum("ElementData")?;
         match self {
             ElementData::Resistor { r } => {
-                TAG_RESISTOR.encode(sink)?;
-                r.encode(sink)
+                encoder.variant(0, "resistor")?;
+                encoder.begin_struct("Resistor")?;
+                encode_field(encoder, "r", r, ctx)?;
+                encoder.end_struct()?;
             }
             ElementData::Capacitor { c } => {
-                TAG_CAPACITOR.encode(sink)?;
-                c.encode(sink)
+                encoder.variant(1, "capacitor")?;
+                encoder.begin_struct("Capacitor")?;
+                encode_field(encoder, "c", c, ctx)?;
+                encoder.end_struct()?;
             }
             ElementData::ResistorNetwork { r } => {
-                TAG_RESISTOR_NETWORK.encode(sink)?;
-                r.encode(sink)
+                encoder.variant(2, "resistor_network")?;
+                encoder.begin_struct("ResistorNetwork")?;
+                encode_field(encoder, "r", r, ctx)?;
+                encoder.end_struct()?;
             }
             ElementData::CapacitorNetwork { c } => {
-                TAG_CAPACITOR_NETWORK.encode(sink)?;
-                c.encode(sink)
+                encoder.variant(3, "capacitor_network")?;
+                encoder.begin_struct("CapacitorNetwork")?;
+                encode_field(encoder, "c", c, ctx)?;
+                encoder.end_struct()?;
             }
             ElementData::MutualNetwork(network) => {
-                TAG_MUTUAL.encode(sink)?;
-                network.encode(sink)
+                encoder.variant(4, "mutual_network")?;
+                network.encode(encoder, ctx)?;
             }
             ElementData::Source { form, dc } => {
-                TAG_SOURCE.encode(sink)?;
-                form.encode(sink)?;
-                dc.encode(sink)
+                encoder.variant(5, "source")?;
+                encoder.begin_struct("Source")?;
+                encode_field(encoder, "form", form, ctx)?;
+                encode_field(encoder, "dc", dc, ctx)?;
+                encoder.end_struct()?;
             }
             ElementData::Generator(generator) => {
-                TAG_GENERATOR.encode(sink)?;
-                generator.encode(sink)
+                encoder.variant(6, "generator")?;
+                generator.encode(encoder, ctx)?;
             }
             ElementData::Vsc(vsc) => {
-                TAG_VSC.encode(sink)?;
-                vsc.encode(sink)
+                encoder.variant(7, "vsc")?;
+                vsc.encode(encoder, ctx)?;
             }
             ElementData::Lcc(lcc) => {
-                TAG_LCC.encode(sink)?;
-                lcc.encode(sink)
+                encoder.variant(8, "lcc")?;
+                lcc.encode(encoder, ctx)?;
             }
-            ElementData::Dynamic(_) => Err(CodecError::Unsupported),
+            ElementData::Dynamic(_) => {
+                return Err(Error::unsupported("dynamic elements cannot be encoded"));
+            }
         }
+        encoder.end_enum()
     }
 }
 
-impl Decode for ElementData {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        match u8::decode(source)? {
-            TAG_RESISTOR => Ok(ElementData::Resistor {
-                r: f64::decode(source)?,
-            }),
-            TAG_CAPACITOR => Ok(ElementData::Capacitor {
-                c: f64::decode(source)?,
-            }),
-            TAG_RESISTOR_NETWORK => Ok(ElementData::ResistorNetwork {
-                r: Mat::decode(source)?,
-            }),
-            TAG_CAPACITOR_NETWORK => Ok(ElementData::CapacitorNetwork {
-                c: Mat::decode(source)?,
-            }),
-            TAG_MUTUAL => Ok(ElementData::MutualNetwork(MutualNetwork::decode(source)?)),
-            TAG_SOURCE => Ok(ElementData::Source {
-                form: SourceForm::decode(source)?,
-                dc: Option::<f64>::decode(source)?,
-            }),
-            TAG_GENERATOR => Ok(ElementData::Generator(Generator::decode(source)?)),
-            TAG_VSC => Ok(ElementData::Vsc(Vsc::decode(source)?)),
-            TAG_LCC => Ok(ElementData::Lcc(Lcc::decode(source)?)),
-            _ => Err(CodecError::Malformed),
+impl<C: ?Sized> Decode<C> for ElementData {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_enum("ElementData")?;
+        if decoder.variant("resistor")?.is_some() {
+            decoder.begin_struct("Resistor")?;
+            let r = decode_field(decoder, "r", ctx)?;
+            decoder.end_struct()?;
+            decoder.end_enum()?;
+            return Ok(ElementData::Resistor { r });
         }
+        if decoder.variant("capacitor")?.is_some() {
+            decoder.begin_struct("Capacitor")?;
+            let c = decode_field(decoder, "c", ctx)?;
+            decoder.end_struct()?;
+            decoder.end_enum()?;
+            return Ok(ElementData::Capacitor { c });
+        }
+        if decoder.variant("resistor_network")?.is_some() {
+            decoder.begin_struct("ResistorNetwork")?;
+            let r = decode_field(decoder, "r", ctx)?;
+            decoder.end_struct()?;
+            decoder.end_enum()?;
+            return Ok(ElementData::ResistorNetwork { r });
+        }
+        if decoder.variant("capacitor_network")?.is_some() {
+            decoder.begin_struct("CapacitorNetwork")?;
+            let c = decode_field(decoder, "c", ctx)?;
+            decoder.end_struct()?;
+            decoder.end_enum()?;
+            return Ok(ElementData::CapacitorNetwork { c });
+        }
+        if decoder.variant("mutual_network")?.is_some() {
+            let network = decoder.decode::<MutualNetwork, C>(ctx)?;
+            decoder.end_enum()?;
+            return Ok(ElementData::MutualNetwork(network));
+        }
+        if decoder.variant("source")?.is_some() {
+            decoder.begin_struct("Source")?;
+            let form = decode_field(decoder, "form", ctx)?;
+            let dc = decode_field(decoder, "dc", ctx)?;
+            decoder.end_struct()?;
+            decoder.end_enum()?;
+            return Ok(ElementData::Source { form, dc });
+        }
+        if decoder.variant("generator")?.is_some() {
+            let generator = decoder.decode::<Generator, C>(ctx)?;
+            decoder.end_enum()?;
+            return Ok(ElementData::Generator(generator));
+        }
+        if decoder.variant("vsc")?.is_some() {
+            let vsc = decoder.decode::<Vsc, C>(ctx)?;
+            decoder.end_enum()?;
+            return Ok(ElementData::Vsc(vsc));
+        }
+        if decoder.variant("lcc")?.is_some() {
+            let lcc = decoder.decode::<Lcc, C>(ctx)?;
+            decoder.end_enum()?;
+            return Ok(ElementData::Lcc(lcc));
+        }
+        decoder.end_enum()?;
+        Err(Error::invalid("unknown ElementData variant"))
     }
 }
 
-impl Encode for Node {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.is_prefered_reference.encode(sink)?;
-        self.terminals.encode(sink)
+impl<C: ?Sized> Encode<C> for Node {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Node")?;
+        encode_field(encoder, "terminals", &self.terminals, ctx)?;
+        encode_field(
+            encoder,
+            "is_prefered_reference",
+            &self.is_prefered_reference,
+            ctx,
+        )?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Node {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+impl<C: ?Sized> Decode<C> for Node {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Node")?;
+        let terminals: Set<ElementTerminal> = decode_field(decoder, "terminals", ctx)?;
+        let is_prefered_reference = decode_field(decoder, "is_prefered_reference", ctx)?;
+        decoder.end_struct()?;
         Ok(Node {
-            is_prefered_reference: bool::decode(source)?,
-            terminals: Set::<ElementTerminal>::decode(source)?,
+            terminals,
+            is_prefered_reference,
         })
     }
 }
 
-impl Encode for Element {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.terminals.encode(sink)?;
-        self.data.encode(sink)
+impl<C: ?Sized> Encode<C> for Element {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Element")?;
+        encode_field(encoder, "terminals", &self.terminals, ctx)?;
+        encode_field(encoder, "data", &self.data, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Element {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(Element {
-            terminals: Vec::<Option<Id<Node>>>::decode(source)?,
-            data: ElementData::decode(source)?,
-        })
+impl<C: ?Sized> Decode<C> for Element {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Element")?;
+        let terminals: Vec<Option<Id<Node>>> = decode_field(decoder, "terminals", ctx)?;
+        let data = decode_field(decoder, "data", ctx)?;
+        decoder.end_struct()?;
+        Ok(Element { terminals, data })
     }
 }
 
-impl Encode for Netlist {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        encode_len(self.nodes.capacity(), sink)?;
+impl<C: ?Sized> Encode<C> for Netlist {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("Netlist")?;
+        encoder.field("nodes")?;
+        encoder.begin_seq(self.nodes.capacity())?;
         for index in 0..self.nodes.capacity() {
-            match self.nodes.entry(index as u32) {
-                Some(Entry::Occupied { value }) => {
-                    1u8.encode(sink)?;
-                    value.encode(sink)?;
-                }
-                _ => 0u8.encode(sink)?,
-            }
+            let slot = match self.nodes.entry(index as u32) {
+                Some(Entry::Occupied { value }) => Some(value),
+                _ => None,
+            };
+            encode_option(slot, encoder, ctx)?;
         }
-        encode_len(self.elements.capacity(), sink)?;
+        encoder.end_seq()?;
+        encoder.field("elements")?;
+        encoder.begin_seq(self.elements.capacity())?;
         for index in 0..self.elements.capacity() {
-            match self.elements.entry(index as u32) {
-                Some(Entry::Occupied { value }) => {
-                    1u8.encode(sink)?;
-                    value.encode(sink)?;
-                }
-                _ => 0u8.encode(sink)?,
-            }
+            let slot = match self.elements.entry(index as u32) {
+                Some(Entry::Occupied { value }) => Some(value),
+                _ => None,
+            };
+            encode_option(slot, encoder, ctx)?;
         }
-        Ok(())
+        encoder.end_seq()?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for Netlist {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let node_slots = u32::decode(source)? as usize;
-        let mut nodes = Vec::with_capacity(node_slots.min(4096));
-        for _ in 0..node_slots {
-            match u8::decode(source)? {
-                0 => nodes.push(Entry::Vacant { next: None }),
-                1 => nodes.push(Entry::Occupied {
-                    value: Node::decode(source)?,
-                }),
-                _ => return Err(CodecError::Malformed),
-            }
-        }
-        let element_slots = u32::decode(source)? as usize;
-        let mut elements = Vec::with_capacity(element_slots.min(4096));
-        for _ in 0..element_slots {
-            match u8::decode(source)? {
-                0 => elements.push(Entry::Vacant { next: None }),
-                1 => elements.push(Entry::Occupied {
-                    value: Element::decode(source)?,
-                }),
-                _ => return Err(CodecError::Malformed),
-            }
-        }
+impl<C: ?Sized> Decode<C> for Netlist {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("Netlist")?;
+        let nodes = decode_field::<Vec<Option<Node>>, C, D>(decoder, "nodes", ctx)?;
+        let elements = decode_field::<Vec<Option<Element>>, C, D>(decoder, "elements", ctx)?;
+        decoder.end_struct()?;
+        let nodes: Vec<Entry<Node>> = nodes
+            .into_iter()
+            .map(|slot| match slot {
+                Some(value) => Entry::Occupied { value },
+                None => Entry::Vacant { next: None },
+            })
+            .collect();
+        let elements: Vec<Entry<Element>> = elements
+            .into_iter()
+            .map(|slot| match slot {
+                Some(value) => Entry::Occupied { value },
+                None => Entry::Vacant { next: None },
+            })
+            .collect();
         Ok(Netlist {
             nodes: Slab::from_entries(nodes),
             elements: Slab::from_entries(elements),
@@ -589,26 +835,36 @@ impl Decode for Netlist {
 // Run state
 // ---------------------------------------------------------------------------
 
-impl Encode for State {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.phi.encode(sink)?;
-        self.omega.encode(sink)?;
-        self.omega_update_in.encode(sink)?;
-        self.x_dc.encode(sink)?;
-        self.x_ac.encode(sink)?;
-        self.u.encode(sink)
+impl<C: ?Sized> Encode<C> for State {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        encoder.begin_struct("State")?;
+        encode_field(encoder, "x_dc", &self.x_dc, ctx)?;
+        encode_field(encoder, "x_ac", &self.x_ac, ctx)?;
+        encode_field(encoder, "u", &self.u, ctx)?;
+        encode_field(encoder, "phi", &self.phi, ctx)?;
+        encode_field(encoder, "omega", &self.omega, ctx)?;
+        encode_field(encoder, "omega_update_in", &self.omega_update_in, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for State {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
+impl<C: ?Sized> Decode<C> for State {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        decoder.begin_struct("State")?;
+        let x_dc = decode_field(decoder, "x_dc", ctx)?;
+        let x_ac = decode_field(decoder, "x_ac", ctx)?;
+        let u = decode_field(decoder, "u", ctx)?;
+        let phi = decode_field(decoder, "phi", ctx)?;
+        let omega = decode_field(decoder, "omega", ctx)?;
+        let omega_update_in = decode_field(decoder, "omega_update_in", ctx)?;
+        decoder.end_struct()?;
         Ok(State {
-            phi: f64::decode(source)?,
-            omega: f64::decode(source)?,
-            omega_update_in: f64::decode(source)?,
-            x_dc: Vec::<f64>::decode(source)?,
-            x_ac: Vec::<Complex64>::decode(source)?,
-            u: Vec::<f64>::decode(source)?,
+            x_dc,
+            x_ac,
+            u,
+            phi,
+            omega,
+            omega_update_in,
         })
     }
 }
@@ -620,8 +876,9 @@ mod tests {
         InitialValue, Lcc, Mat, Netlist, Segment, State, Vsc,
     };
     use crate::model::{Element, Node};
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+    use ccineud_codec::ErrorKind;
     use ccineud_util::id::Id;
-    use ccineud_util::io::{Decode, Encode, Error as IoError};
 
     fn sample_config() -> Config {
         Config {
@@ -827,15 +1084,34 @@ mod tests {
             }
         }
         let data = ElementData::dynamic(Box::new(Dynamic));
-        assert!(matches!(data.to_bytes(), Err(IoError::Unsupported)));
+        let error = data
+            .to_bytes()
+            .expect_err("dynamic encodings are unsupported");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
 
     #[test]
     fn truncated_input_is_rejected() {
         let bytes = sample_config().to_bytes().unwrap();
-        assert!(matches!(
-            Config::from_bytes(&bytes[..bytes.len() - 1]),
-            Err(IoError::Io(_))
-        ));
+        let error = Config::from_bytes(&bytes[..bytes.len() - 1]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Backend);
+    }
+
+    #[test]
+    fn illegal_enum_tags_are_rejected() {
+        let error = crate::scheme::Scheme::from_bytes(&[2]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        let error = ElementData::from_bytes(&[9]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        let error = ElementData::from_bytes(&[255]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut bytes = sample_config().to_bytes().unwrap();
+        bytes.push(0);
+        let error = Config::from_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
     }
 }

@@ -5,17 +5,19 @@
 //! no rule change. The stable key of a tag is the identifier; its payload is the
 //! localized description.
 
-use ccineud_resources_macros::Load as DeriveLoad;
 use std::collections::HashSet;
 
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_resources::registry::{RegistryContext, RegistryId};
+
 use crate::registry::{L10nKey, RegistryKey};
-use ccineud_resources::registry::RegistryId;
 
 /// Tag definition: a stable key plus its displayed description.
 ///
 /// Tags are the only dispatch mechanism rules and the UI may use; the engine
 /// never branches on the element type.
-#[derive(Clone, Debug, PartialEq, DeriveLoad)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct TagDef {
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,
@@ -64,45 +66,30 @@ impl TagSet {
     }
 }
 
-impl ccineud_util::io::Encode for TagDef {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
+impl<C: ?Sized> Encode<C> for TagSet {
+    fn encode<E: Encoder>(
         &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.desc.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for TagDef {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(TagDef {
-            desc: RegistryKey::<L10nKey>::decode(source)?,
-        })
-    }
-}
-
-/// Encodes [`TagSet::sorted`] so the byte form does not depend on hash
-/// iteration order.
-impl ccineud_util::io::Encode for TagSet {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.sorted().encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for TagSet {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let tags = Vec::<RegistryId<TagDef>>::decode(source)?;
-        let mut set = TagSet::new();
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        let tags = self.sorted();
+        encoder.begin_seq(tags.len())?;
         for tag in tags {
+            tag.encode(encoder, ctx)?;
+        }
+        encoder.end_seq()
+    }
+}
+
+impl<C: RegistryContext + ?Sized> Decode<C> for TagSet {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        let len = decoder.begin_seq()?;
+        let mut set = TagSet::new();
+        for _ in 0..len {
+            let tag = decoder.decode::<RegistryId<TagDef>, C>(ctx)?;
             set.insert(tag);
         }
+        decoder.end_seq()?;
         Ok(set)
     }
 }

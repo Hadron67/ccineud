@@ -1,0 +1,10 @@
+[package]
+name = "ccineud-codec"
+description = "State-machine codec protocol with binary and structured backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ccineud_codec"

@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use ccineud_codec::binary::{BinaryDecoder, BinaryEncoder};
+use ccineud_codec::bytes::{Read, Write};
+use ccineud_codec::{Decode, Encode, Error as CodecError};
 use ccineud_common::expression::{EvalScope, FormalArg, Function, ParamSource, Value as ExprValue};
 use ccineud_common::proto::s2c::{DiagnosticWire, FrameTarget, Severity};
 use ccineud_common::proto::DocumentIds;
@@ -16,7 +19,6 @@ use ccineud_core::run::{RunError, State};
 use ccineud_core::scheme::Scheme;
 use ccineud_core::world::{Circuit, CompileError, DirtyLevel, EditReport, RestoreError, StateInfo};
 use ccineud_util::id::Id;
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
 
 /// Core counterpart of one element instance.
 ///
@@ -370,8 +372,9 @@ impl WorldCircuit {
     /// state have to be saved. The document storage writes them after the shared
     /// document part; no intermediate document struct participates.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.circuit.config().encode(sink)?;
-        self.circuit.state_ref().encode(sink)
+        let mut encoder = BinaryEncoder::new(sink);
+        self.circuit.config().encode(&mut encoder, &mut ())?;
+        self.circuit.state_ref().encode(&mut encoder, &mut ())
     }
 
     /// Decodes the core configuration and run state and rebuilds the circuit.
@@ -396,9 +399,11 @@ impl WorldCircuit {
         source: &mut R,
         step: StepControl,
     ) -> Result<WorldCircuit, CircuitLoadError<R::Err>> {
-        let config = Config::decode(source).map_err(CircuitLoadError::Codec)?;
+        let mut decoder = BinaryDecoder::new(source);
+        let config = Config::decode(&mut decoder, &mut ()).map_err(CircuitLoadError::Codec)?;
         config.validate().map_err(CircuitLoadError::Config)?;
-        let state = State::decode(source).map_err(CircuitLoadError::Codec)?;
+        let state = State::decode(&mut decoder, &mut ()).map_err(CircuitLoadError::Codec)?;
+        decoder.finish().map_err(CircuitLoadError::Codec)?;
         // The netlist is derived data, so it is rebuilt from the world exactly
         // like a fresh insertion; only the run state is taken from the save.
         let built =

@@ -12,6 +12,7 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+ccineud-codec = { path = "../codec" }
 ccineud-resources = { path = "../resources" }
 ccineud-util = { path = "../util" }
 ccineud-core = { path = "../core" }

@@ -1,13 +1,7 @@
 element.breaker:
   bounding_box:
-    lower:
-      - -0.5
-      - -0.5
-      - 0.0
-    upper:
-      - 0.5
-      - 0.5
-      - 2.0
+    lower: {x: -0.5, y: -0.5, z: 0.0}
+    upper: {x: 0.5, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -24,18 +18,12 @@ element.breaker:
     - name: "closed"
       display_name: "@key:l10n.param.breaker.closed"
       typ: "bool"
-      default: true
+      default: {bool: true}
   outputs: []
 element.breaker.3p:
   bounding_box:
-    lower:
-      - -1.0
-      - -0.5
-      - 0.0
-    upper:
-      - 1.0
-      - 0.5
-      - 2.0
+    lower: {x: -1.0, y: -0.5, z: 0.0}
+    upper: {x: 1.0, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -68,18 +56,12 @@ element.breaker.3p:
     - name: "closed"
       display_name: "@key:l10n.param.breaker.closed"
       typ: "bool"
-      default: true
+      default: {bool: true}
   outputs: []
 element.bus:
   bounding_box:
-    lower:
-      - -1.5
-      - -0.5
-      - 0.0
-    upper:
-      - 1.5
-      - 0.5
-      - 2.0
+    lower: {x: -1.5, y: -0.5, z: 0.0}
+    upper: {x: 1.5, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -92,14 +74,8 @@ element.bus:
   outputs: []
 element.generator:
   bounding_box:
-    lower:
-      - -0.5
-      - -0.5
-      - 0.0
-    upper:
-      - 0.5
-      - 0.5
-      - 2.0
+    lower: {x: -0.5, y: -0.5, z: 0.0}
+    upper: {x: 0.5, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -127,14 +103,8 @@ element.generator:
   outputs: []
 element.generator.delta:
   bounding_box:
-    lower:
-      - -1.0
-      - -0.5
-      - 0.0
-    upper:
-      - 1.0
-      - 0.5
-      - 2.0
+    lower: {x: -1.0, y: -0.5, z: 0.0}
+    upper: {x: 1.0, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -170,68 +140,62 @@ element.generator.delta:
     - name: "flux"
       display_name: "@key:l10n.param.generator.flux"
       typ: "f64"
-      default: 1.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 1.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "p"
       display_name: "@key:l10n.param.generator.p"
       typ: "u32"
-      default: 1
-      min: 1
-      max: 100
+      default: {u32: 1}
+      min: {some: {u32: 1}}
+      max: {some: {u32: 100}}
     - name: "j"
       display_name: "@key:l10n.param.generator.j"
       typ: "f64"
-      default: 1.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 1.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "d"
       display_name: "@key:l10n.param.generator.d"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "k_g"
       display_name: "@key:l10n.param.generator.k_g"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "p_m"
       display_name: "@key:l10n.param.generator.p_m"
       typ: "f64"
-      default: 0.0
-      min: -10.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: -10.0}}
+      max: {some: {f64: 10.0}}
     - name: "t_max"
       display_name: "@key:l10n.param.generator.t_max"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "omega_ref"
       display_name: "@key:l10n.param.generator.omega_ref"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 100.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 100.0}}
     - name: "freq_weight"
       display_name: "@key:l10n.param.generator.freq_weight"
       typ: "f64"
-      default: 1.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 1.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
   outputs: []
 element.generator.workshop:
   bounding_box:
-    lower:
-      - -1.4
-      - -0.9
-      - 0.0
-    upper:
-      - 1.4
-      - 0.9
-      - 3.0
+    lower: {x: -1.5, y: -1.0, z: 0.0}
+    upper: {x: 1.5, y: 1.0, z: 3.0}
   tags: []
   ports:
     - nets:
@@ -270,68 +234,62 @@ element.generator.workshop:
     - name: "flux"
       display_name: "@key:l10n.param.generator.flux"
       typ: "f64"
-      default: 1.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 1.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "p"
       display_name: "@key:l10n.param.generator.p"
       typ: "u32"
-      default: 1
-      min: 1
-      max: 100
+      default: {u32: 1}
+      min: {some: {u32: 1}}
+      max: {some: {u32: 100}}
     - name: "j"
       display_name: "@key:l10n.param.generator.j"
       typ: "f64"
-      default: 1.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 1.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "d"
       display_name: "@key:l10n.param.generator.d"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "k_g"
       display_name: "@key:l10n.param.generator.k_g"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "p_m"
       display_name: "@key:l10n.param.generator.p_m"
       typ: "f64"
-      default: 0.0
-      min: -10.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: -10.0}}
+      max: {some: {f64: 10.0}}
     - name: "t_max"
       display_name: "@key:l10n.param.generator.t_max"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "omega_ref"
       display_name: "@key:l10n.param.generator.omega_ref"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 100.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 100.0}}
     - name: "freq_weight"
       display_name: "@key:l10n.param.generator.freq_weight"
       typ: "f64"
-      default: 1.0
-      min: 0.0
-      max: 10.0
+      default: {f64: 1.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
   outputs: []
 element.grounding:
   bounding_box:
-    lower:
-      - -0.5
-      - -0.5
-      - 0.0
-    upper:
-      - 0.5
-      - 0.5
-      - 2.0
+    lower: {x: -0.5, y: -0.5, z: 0.0}
+    upper: {x: 0.5, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -345,20 +303,14 @@ element.grounding:
     - name: "resistance"
       display_name: "@key:l10n.param.grounding.resistance"
       typ: "f64"
-      default: 0.0
-      min: 0.0
-      max: 100.0
+      default: {f64: 0.0}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 100.0}}
   outputs: []
 element.load:
   bounding_box:
-    lower:
-      - -0.5
-      - -0.5
-      - 0.0
-    upper:
-      - 0.5
-      - 0.5
-      - 2.0
+    lower: {x: -0.5, y: -0.5, z: 0.0}
+    upper: {x: 0.5, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -379,14 +331,8 @@ element.load:
   outputs: []
 element.transformer.dyn11:
   bounding_box:
-    lower:
-      - -1.0
-      - -0.5
-      - 0.0
-    upper:
-      - 1.0
-      - 0.5
-      - 2.0
+    lower: {x: -1.0, y: -0.5, z: 0.0}
+    upper: {x: 1.0, y: 0.5, z: 2.0}
   tags: []
   ports:
     - nets:
@@ -431,19 +377,19 @@ element.transformer.dyn11:
     - name: "ratio"
       display_name: "@key:l10n.param.transformer.ratio"
       typ: "f64"
-      default: 10.0
-      min: 0.001
-      max: 100.0
+      default: {f64: 10.0}
+      min: {some: {f64: 0.001}}
+      max: {some: {f64: 100.0}}
     - name: "leakage"
       display_name: "@key:l10n.param.transformer.leakage"
       typ: "f64"
-      default: 0.05
-      min: 0.0
-      max: 10.0
+      default: {f64: 0.05}
+      min: {some: {f64: 0.0}}
+      max: {some: {f64: 10.0}}
     - name: "magnetizing"
       display_name: "@key:l10n.param.transformer.magnetizing"
       typ: "f64"
-      default: 1.0
-      min: 0.0001
-      max: 100.0
+      default: {f64: 1.0}
+      min: {some: {f64: 0.0001}}
+      max: {some: {f64: 100.0}}
   outputs: []

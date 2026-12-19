@@ -4,8 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ccineud_client::Client;
-use ccineud_common::load::BehaviorContext;
+use ccineud_common::load::{decode_behavior_pack, BehaviorContext};
 use ccineud_common::registry::BehaviorPack;
+use ccineud_resources::loader::Loader;
 use ccineud_resources::zip::write_stored;
 
 fn pack_directory(root: &Path, replace_pack_yml: Option<&str>) -> Box<[u8]> {
@@ -51,8 +52,17 @@ pub fn builtin_behavior_zip() -> Box<[u8]> {
 
 pub fn builtin_behavior_pack() -> BehaviorPack {
     let bytes = builtin_behavior_zip();
-    ccineud_resources::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
-        .expect("built-in behavior pack loads")
+    let mut loader = Loader::new(
+        &bytes,
+        ccineud_resources::zip::Limits {
+            max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
+            max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
+        },
+    )
+    .expect("built-in archive is valid");
+    let root = loader.pack_root().expect("manifest exists");
+    let mut context = BehaviorContext::new();
+    decode_behavior_pack(&mut loader, root, &mut context).expect("built-in behavior pack loads")
 }
 
 pub fn builtin_resource_zip() -> Box<[u8]> {

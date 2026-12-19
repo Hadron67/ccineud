@@ -5,16 +5,17 @@
 //! is independent of any behavior pack and produces the complete resource pack.
 //! Replacing the archive replaces the whole pack and increments its generation.
 
-use ccineud_common::load::ResourceContext;
+use ccineud_common::load::{decode_resource_pack, ResourceContext};
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::symbol::OneLineModelDef;
 use ccineud_common::registry::{L10nKey, RegistryKey, ResourcePack};
 use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::loader::{Load, Loader, NodeId};
+use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::RegistryId;
 use ccineud_resources::shape::SymbolShape;
+use ccineud_resources::zip::Limits;
 
 /// The current resource pack.
 pub struct Resources {
@@ -144,55 +145,62 @@ fn manifest_field(
         .ok_or_else(|| loader.error(node, format!("missing field `{name}`")))
 }
 
-impl<'a> Load<ResourceContext> for ResourcePackFile {
-    fn load(
-        node: NodeId,
-        loader: &mut Loader,
-        ctx: &mut ResourceContext,
-    ) -> Result<Self, PackError> {
-        let fields = loader.mapping(node)?;
-        for (key, value) in &fields {
-            if !RESOURCE_PACK_FIELDS.contains(&key.as_ref()) {
-                return Err(loader.error(*value, format!("unknown manifest field `{key}`")));
-            }
+/// Loads a resource pack manifest node, enforcing the manifest field rules
+/// before handing the table fields to the resource loader.
+pub fn load_resource_pack_file(
+    loader: &mut Loader,
+    node: NodeId,
+    ctx: &mut ResourceContext,
+) -> Result<ResourcePackFile, PackError> {
+    let fields = loader.mapping(node)?;
+    for (key, value) in &fields {
+        if !RESOURCE_PACK_FIELDS.contains(&key.as_ref()) {
+            return Err(loader.error(*value, format!("unknown manifest field `{key}`")));
         }
-        let format_node = manifest_field(loader, node, &fields, "format")?;
-        if loader.file_ref_path(format_node).is_some() {
-            return Err(loader.error(
-                format_node,
-                "manifest field `format` must be written directly, not as a file reference",
-            ));
-        }
-        let format = loader.u32(format_node)?;
-        if format != 3 {
-            return Err(loader.error(
-                format_node,
-                format!("unsupported resource pack format {format}; expected 3"),
-            ));
-        }
-        for name in RESOURCE_TABLE_FIELDS {
-            let node = manifest_field(loader, node, &fields, name)?;
-            if matches!(name, "symbol_shape" | "model_geometry")
-                && loader.file_ref_path(node).is_some()
-            {
-                return Err(loader.error(
-                    node,
-                    format!(
-                        "manifest field `{name}` must be written directly as `@dir:...`, not as a file reference"
-                    ),
-                ));
-            }
-        }
-        let view = loader.mapping_subset(node, &RESOURCE_TABLE_FIELDS)?;
-        let pack = loader.load::<ResourcePack, ResourceContext>(view, ctx)?;
-        Ok(ResourcePackFile { pack })
     }
+    let format_node = manifest_field(loader, node, &fields, "format")?;
+    if loader.file_ref_path(format_node).is_some() {
+        return Err(loader.error(
+            format_node,
+            "manifest field `format` must be written directly, not as a file reference",
+        ));
+    }
+    let format = loader.u32(format_node)?;
+    if format != 3 {
+        return Err(loader.error(
+            format_node,
+            format!("unsupported resource pack format {format}; expected 3"),
+        ));
+    }
+    for name in RESOURCE_TABLE_FIELDS {
+        let node = manifest_field(loader, node, &fields, name)?;
+        if matches!(name, "symbol_shape" | "model_geometry") && loader.file_ref_path(node).is_some()
+        {
+            return Err(loader.error(
+                node,
+                format!(
+                    "manifest field `{name}` must be written directly as `@dir:...`, not as a file reference"
+                ),
+            ));
+        }
+    }
+    let view = loader.mapping_subset(node, &RESOURCE_TABLE_FIELDS)?;
+    let pack = decode_resource_pack(loader, view, ctx)?;
+    Ok(ResourcePackFile { pack })
 }
 
 /// Loads the complete resource pack from an archive.
 pub fn load_resource_pack(bytes: &[u8]) -> Result<ResourcePack, PackError> {
-    let context = ResourceContext::new();
-    let file: ResourcePackFile = ccineud_resources::load(bytes, context)?;
+    let mut loader = Loader::new(
+        bytes,
+        Limits {
+            max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
+            max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
+        },
+    )?;
+    let node = loader.pack_root()?;
+    let mut context = ResourceContext::new();
+    let file = load_resource_pack_file(&mut loader, node, &mut context)?;
     Ok(file.pack)
 }
 
@@ -201,11 +209,15 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use ccineud_common::load::BehaviorContext;
+    use ccineud_common::load::{decode_behavior_pack, BehaviorContext};
     use ccineud_common::registry::BehaviorPack;
     use ccineud_resources::zip::write_stored;
 
-    use super::{load_resource_pack, ResourcePackFile};
+    use ccineud_common::load::ResourceContext;
+    use ccineud_resources::loader::Loader;
+    use ccineud_resources::zip::Limits;
+
+    use super::{load_resource_pack, load_resource_pack_file};
     use crate::resources::Resources;
 
     fn pack_entries(root: &Path, extra: Option<(&str, Vec<u8>)>) -> Box<[u8]> {
@@ -245,8 +257,17 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/behavior");
         let manifest = b"tag: \"@file:tags.yml\"\ntiles: \"@file:tiles.yml\"\nmap_preset: \"@file:presets.yml\"\nelement_def: \"@file:elements.yml\"\nline_def: \"@file:lines.yml\"\n";
         let bytes = pack_entries(&root, Some(("pack.yml", manifest.to_vec())));
-        ccineud_resources::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
-            .expect("behavior pack loads")
+        let mut loader = Loader::new(
+            &bytes,
+            Limits {
+                max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
+                max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
+            },
+        )
+        .expect("behavior archive is valid");
+        let node = loader.pack_root().expect("manifest exists");
+        let mut context = BehaviorContext::new();
+        decode_behavior_pack(&mut loader, node, &mut context).expect("behavior pack loads")
     }
 
     fn resource_archive() -> Box<[u8]> {
@@ -323,9 +344,9 @@ mod tests {
 
     #[test]
     fn migrated_builtin_assets_keep_bounds_labels_and_geometry() {
+        use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
         use ccineud_common::registry::symbol::TextPart;
         use ccineud_resources::shape::DrawInst;
-        use ccineud_util::io::{Decode, Encode};
         use ccineud_util::math::Rgba;
 
         let bytes = resource_archive();
@@ -484,10 +505,17 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
         let manifest = b"format: \"@file:other.yml\"\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\nsymbol_shape: \"@dir:symbols\"\nmodel_geometry: \"@dir:meshes\"\n";
         let bytes = pack_entries(&root, Some(("pack.yml", manifest.to_vec())));
-        let result = ccineud_resources::load::<_, ResourcePackFile>(
+        let mut loader = Loader::new(
             &bytes,
-            ccineud_common::load::ResourceContext::new(),
-        );
+            Limits {
+                max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
+                max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
+            },
+        )
+        .expect("archive is valid");
+        let node = loader.pack_root().expect("manifest exists");
+        let mut context = ResourceContext::new();
+        let result = load_resource_pack_file(&mut loader, node, &mut context);
         let error = match result {
             Ok(_) => panic!("format cannot be a reference"),
             Err(error) => error,

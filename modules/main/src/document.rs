@@ -3129,8 +3129,9 @@ impl core::fmt::Display for StorageError {
 /// netlist or a state that does not match it; the workspace is never handed a
 /// half-decoded document.
 pub mod storage {
+    use ccineud_codec::binary::{BinaryDecoder, BinaryEncoder};
+    use ccineud_codec::{Decode, Encode};
     use ccineud_common::world::{Document, DocumentStatus, SharedDocumentPart};
-    use ccineud_util::io::{Decode, Encode};
 
     use crate::world::{CircuitLoadError, StepControl, WorldCircuit};
 
@@ -3146,13 +3147,16 @@ pub mod storage {
     pub fn encode(document: &Document<ServerDocumentPart>) -> Result<Vec<u8>, StorageError> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
-        VERSION
-            .encode(&mut bytes)
-            .map_err(|_| StorageError::Encode)?;
-        document
-            .shared
-            .encode(&mut bytes)
-            .map_err(|_| StorageError::Encode)?;
+        {
+            let mut encoder = BinaryEncoder::new(&mut bytes);
+            VERSION
+                .encode(&mut encoder, &mut ())
+                .map_err(|_| StorageError::Encode)?;
+            document
+                .shared
+                .encode(&mut encoder, &mut ())
+                .map_err(|_| StorageError::Encode)?;
+        }
         document
             .extra
             .circuit
@@ -3188,15 +3192,19 @@ pub mod storage {
             return Err(StorageError::Malformed);
         }
         let mut source = &bytes[MAGIC.len()..];
-        let version = u16::decode(&mut source).map_err(|_| StorageError::Malformed)?;
-        if version != VERSION {
-            return Err(StorageError::VersionMismatch {
-                found: version,
-                expected: VERSION,
-            });
-        }
-        let shared =
-            SharedDocumentPart::decode(&mut source).map_err(|_| StorageError::Malformed)?;
+        let shared = {
+            let mut decoder = BinaryDecoder::new(&mut source);
+            let version =
+                u16::decode(&mut decoder, &mut ()).map_err(|_| StorageError::Malformed)?;
+            if version != VERSION {
+                return Err(StorageError::VersionMismatch {
+                    found: version,
+                    expected: VERSION,
+                });
+            }
+            SharedDocumentPart::decode(&mut decoder, &mut ())
+                .map_err(|_| StorageError::Malformed)?
+        };
         let behavior = shared.world.behavior_pack();
         if behavior.content_hash != behavior.recompute_hash() {
             return Err(StorageError::ContentMismatch);
@@ -3220,6 +3228,7 @@ pub mod storage {
 mod tests {
     use std::collections::BTreeMap;
 
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
     use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
@@ -3234,7 +3243,6 @@ mod tests {
     use ccineud_core::config::Config;
     use ccineud_resources::registry::{RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
-    use ccineud_util::io::{Decode, Encode};
     use ccineud_util::math::Vec2;
     use ccineud_util::packet::{write_packet, Splitter};
     use ccineud_util::str::Str;
@@ -3866,10 +3874,7 @@ mod tests {
                 .expect("the server splits its own frames");
             packets
                 .iter()
-                .map(|packet| {
-                    let mut source: &[u8] = packet;
-                    ServerToClient::decode(&mut source).expect("a server frame decodes")
-                })
+                .map(|packet| ServerToClient::from_bytes(packet).expect("a server frame decodes"))
                 .collect()
         }
     }
@@ -3981,10 +3986,7 @@ mod tests {
         }
 
         fn deliver(&mut self, connection: ConnectionId, message: ClientToServer) {
-            let mut payload = Vec::new();
-            message
-                .encode(&mut payload)
-                .expect("a client message encodes");
+            let payload = message.to_bytes().expect("a client message encodes");
             let mut frame = Vec::new();
             write_packet(&mut frame, &payload).expect("the frame prefix is written");
             self.tick(vec![HostEvent::Message {

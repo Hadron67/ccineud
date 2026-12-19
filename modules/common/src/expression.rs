@@ -24,7 +24,8 @@
 
 use std::fmt;
 
-use ccineud_util::io::{Decode, Encode, Error as CodecError};
+use ccineud_codec::{Decode, Decoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 
 pub(crate) mod compile;
 
@@ -37,7 +38,7 @@ pub(crate) mod compile;
 /// Arithmetic does not widen implicitly either: [`Inst::Add`] and its siblings
 /// require both operands to have the same numeric type. A program that needs a
 /// different result type uses [`Inst::Convert`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum Type {
     /// Double-precision real.
     F64,
@@ -100,7 +101,7 @@ impl Type {
 }
 
 /// One runtime value an expression can produce or read.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub enum Value {
     /// Double-precision real.
     F64(f64),
@@ -163,7 +164,7 @@ impl Value {
 /// remaining variant pops its operands and pushes its result. Operands are
 /// popped in reverse source order, so with `a` and `b` pushed in that order the
 /// top of the stack is `b`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub enum Inst {
     /// Push a real literal.
     PushF64(f64),
@@ -354,7 +355,7 @@ impl Inst {
 }
 
 /// One formal argument of an [`Function`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct FormalArg {
     /// Type of the value passed for this argument.
     pub typ: Type,
@@ -368,7 +369,7 @@ pub struct FormalArg {
 /// expression itself only sees a positional argument. A symbol is validated
 /// against every element definition that references it, so all of them must
 /// expose a compatible source layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub enum ParamSource {
     /// Index into the owning definition's parameter list.
     Param(u32),
@@ -392,7 +393,7 @@ pub enum ParamSource {
 /// * `outputs` is not empty;
 /// * a valid program leaves exactly `outputs.len()` values on the stack, in
 ///   declaration order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct FunctionType {
     /// Declared arguments, in [`Inst::Param`] index order.
     pub formal_args: Vec<FormalArg>,
@@ -407,7 +408,7 @@ pub struct FunctionType {
 /// underflows. [`Function::validate`] checks the stack balance, the result types,
 /// every formal argument index and the shape of every matrix instruction; the
 /// owner of the program checks [`ParamSource`] against its own declarations.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct Function {
     typ: FunctionType,
     insts: Box<[Inst]>,
@@ -1314,339 +1315,111 @@ impl fmt::Display for ExprError {
     }
 }
 
-impl Encode for Type {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            Type::F64 => 0u8.encode(sink),
-            Type::I32 => 1u8.encode(sink),
-            Type::U32 => 2u8.encode(sink),
-            Type::Bool => 3u8.encode(sink),
-            Type::Text => 4u8.encode(sink),
-            Type::Matrix { rows, cols } => {
-                5u8.encode(sink)?;
-                rows.encode(sink)?;
-                cols.encode(sink)
-            }
+impl<C: ?Sized> Decode<C> for Value {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_enum(decoder, "Value")?;
+        if Decoder::variant(decoder, "f64")?.is_some() {
+            let value = decoder.decode::<f64, C>(ctx)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(Value::F64(value));
         }
-    }
-}
-
-impl Decode for Type {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(Type::F64),
-            1 => Ok(Type::I32),
-            2 => Ok(Type::U32),
-            3 => Ok(Type::Bool),
-            4 => Ok(Type::Text),
-            5 => Ok(Type::Matrix {
-                rows: u16::decode(source)?,
-                cols: u16::decode(source)?,
-            }),
-            _ => Err(CodecError::Malformed),
+        if Decoder::variant(decoder, "i32")?.is_some() {
+            let value = decoder.decode::<i32, C>(ctx)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(Value::I32(value));
         }
-    }
-}
-
-impl Encode for ParamSource {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            ParamSource::Param(index) => {
-                0u8.encode(sink)?;
-                index.encode(sink)
-            }
-            ParamSource::LineLength => 1u8.encode(sink),
-            ParamSource::Output(index) => {
-                2u8.encode(sink)?;
-                index.encode(sink)
-            }
-            ParamSource::PortGroupMerged(index) => {
-                3u8.encode(sink)?;
-                index.encode(sink)
-            }
+        if Decoder::variant(decoder, "u32")?.is_some() {
+            let value = decoder.decode::<u32, C>(ctx)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(Value::U32(value));
         }
-    }
-}
-
-impl Decode for ParamSource {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(ParamSource::Param(u32::decode(source)?)),
-            1 => Ok(ParamSource::LineLength),
-            2 => Ok(ParamSource::Output(u32::decode(source)?)),
-            3 => Ok(ParamSource::PortGroupMerged(u32::decode(source)?)),
-            _ => Err(CodecError::Malformed),
+        if Decoder::variant(decoder, "bool")?.is_some() {
+            let value = decoder.decode::<bool, C>(ctx)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(Value::Bool(value));
         }
-    }
-}
-
-impl Encode for FormalArg {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.typ.encode(sink)?;
-        self.source.encode(sink)
-    }
-}
-
-impl Decode for FormalArg {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(FormalArg {
-            typ: Type::decode(source)?,
-            source: ParamSource::decode(source)?,
-        })
-    }
-}
-
-impl Encode for FunctionType {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.formal_args.encode(sink)?;
-        self.outputs.encode(sink)
-    }
-}
-
-impl Decode for FunctionType {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(FunctionType {
-            formal_args: <Vec<FormalArg>>::decode(source)?,
-            outputs: <Vec<Type>>::decode(source)?,
-        })
-    }
-}
-
-impl Encode for Value {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            Value::F64(value) => {
-                0u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Value::I32(value) => {
-                1u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Value::U32(value) => {
-                2u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Value::Bool(value) => {
-                3u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Value::Text(value) => {
-                4u8.encode(sink)?;
-                let value: &str = value;
-                value.encode(sink)
-            }
-            Value::Matrix { rows, cols, data } => {
-                5u8.encode(sink)?;
-                rows.encode(sink)?;
-                cols.encode(sink)?;
-                data.encode(sink)
-            }
+        if Decoder::variant(decoder, "text")?.is_some() {
+            let value = decoder.decode::<Box<str>, C>(ctx)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(Value::Text(value));
         }
-    }
-}
-
-impl Decode for Value {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(Value::F64(f64::decode(source)?)),
-            1 => Ok(Value::I32(i32::decode(source)?)),
-            2 => Ok(Value::U32(u32::decode(source)?)),
-            3 => Ok(Value::Bool(bool::decode(source)?)),
-            4 => Ok(Value::Text(String::decode(source)?.into_boxed_str())),
-            5 => {
-                let rows = u16::decode(source)?;
-                let cols = u16::decode(source)?;
-                let data = Vec::<f64>::decode(source)?;
-                let expected = usize::from(rows)
-                    .checked_mul(usize::from(cols))
-                    .ok_or(CodecError::Malformed)?;
-                if data.len() != expected {
-                    return Err(CodecError::Malformed);
-                }
-                Ok(Value::Matrix { rows, cols, data })
+        if Decoder::variant(decoder, "matrix")?.is_some() {
+            Decoder::begin_struct(decoder, "Matrix")?;
+            if !Decoder::field(decoder, "rows")? {
+                return Err(CodecError::invalid("missing field `rows`"));
             }
-            _ => Err(CodecError::Malformed),
+            let rows = decoder.decode::<u16, C>(ctx)?;
+            if !Decoder::field(decoder, "cols")? {
+                return Err(CodecError::invalid("missing field `cols`"));
+            }
+            let cols = decoder.decode::<u16, C>(ctx)?;
+            if !Decoder::field(decoder, "data")? {
+                return Err(CodecError::invalid("missing field `data`"));
+            }
+            let data = decoder.decode::<Vec<f64>, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            let expected = usize::from(rows)
+                .checked_mul(usize::from(cols))
+                .ok_or_else(|| CodecError::invalid("matrix shape overflows usize"))?;
+            if data.len() != expected {
+                return Err(CodecError::invalid(
+                    "matrix data length does not match its shape",
+                ));
+            }
+            return Ok(Value::Matrix { rows, cols, data });
         }
+        Decoder::end_enum(decoder)?;
+        Err(CodecError::invalid("unknown Value variant"))
     }
 }
 
-impl Encode for Inst {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            Inst::PushF64(value) => {
-                0u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Inst::PushI32(value) => {
-                1u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Inst::PushU32(value) => {
-                2u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Inst::PushBool(value) => {
-                3u8.encode(sink)?;
-                value.encode(sink)
-            }
-            Inst::PushText(value) => {
-                4u8.encode(sink)?;
-                let value: &str = value;
-                value.encode(sink)
-            }
-            Inst::Param(index) => {
-                5u8.encode(sink)?;
-                index.encode(sink)
-            }
-            Inst::Neg => 6u8.encode(sink),
-            Inst::Not => 7u8.encode(sink),
-            Inst::Add => 8u8.encode(sink),
-            Inst::Sub => 9u8.encode(sink),
-            Inst::Mul => 10u8.encode(sink),
-            Inst::Div => 11u8.encode(sink),
-            Inst::Less => 12u8.encode(sink),
-            Inst::LessEqual => 13u8.encode(sink),
-            Inst::Greater => 14u8.encode(sink),
-            Inst::GreaterEqual => 15u8.encode(sink),
-            Inst::Equal => 16u8.encode(sink),
-            Inst::NotEqual => 17u8.encode(sink),
-            Inst::And => 18u8.encode(sink),
-            Inst::Or => 19u8.encode(sink),
-            Inst::Abs => 20u8.encode(sink),
-            Inst::Sqrt => 21u8.encode(sink),
-            Inst::Min { argc } => {
-                22u8.encode(sink)?;
-                argc.encode(sink)
-            }
-            Inst::Max { argc } => {
-                23u8.encode(sink)?;
-                argc.encode(sink)
-            }
-            Inst::Pow => 24u8.encode(sink),
-            Inst::Sin => 25u8.encode(sink),
-            Inst::Cos => 26u8.encode(sink),
-            Inst::Atan2 => 27u8.encode(sink),
-            Inst::Floor => 28u8.encode(sink),
-            Inst::Ceil => 29u8.encode(sink),
-            Inst::Clamp => 30u8.encode(sink),
-            Inst::Sign => 31u8.encode(sink),
-            Inst::BuildMatrix { rows, cols } => {
-                32u8.encode(sink)?;
-                rows.encode(sink)?;
-                cols.encode(sink)
-            }
-            Inst::MatScale => 33u8.encode(sink),
-            Inst::Convert { to } => {
-                34u8.encode(sink)?;
-                to.encode(sink)
-            }
-            Inst::Select => 35u8.encode(sink),
-        }
-    }
+/// Context-specific decoding of an expression field.
+pub(crate) trait FunctionContext {
+    /// Reads one expression in the context's scope with the expected result.
+    fn decode_function<D: Decoder>(
+        &mut self,
+        decoder: &mut D,
+        expected: compile::Expected,
+    ) -> Result<Function, CodecError<D::Source>>;
 }
 
-impl Decode for Inst {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(Inst::PushF64(f64::decode(source)?)),
-            1 => Ok(Inst::PushI32(i32::decode(source)?)),
-            2 => Ok(Inst::PushU32(u32::decode(source)?)),
-            3 => Ok(Inst::PushBool(bool::decode(source)?)),
-            4 => Ok(Inst::PushText(String::decode(source)?.into_boxed_str())),
-            5 => Ok(Inst::Param(u32::decode(source)?)),
-            6 => Ok(Inst::Neg),
-            7 => Ok(Inst::Not),
-            8 => Ok(Inst::Add),
-            9 => Ok(Inst::Sub),
-            10 => Ok(Inst::Mul),
-            11 => Ok(Inst::Div),
-            12 => Ok(Inst::Less),
-            13 => Ok(Inst::LessEqual),
-            14 => Ok(Inst::Greater),
-            15 => Ok(Inst::GreaterEqual),
-            16 => Ok(Inst::Equal),
-            17 => Ok(Inst::NotEqual),
-            18 => Ok(Inst::And),
-            19 => Ok(Inst::Or),
-            20 => Ok(Inst::Abs),
-            21 => Ok(Inst::Sqrt),
-            22 => Ok(Inst::Min {
-                argc: u8::decode(source)?,
-            }),
-            23 => Ok(Inst::Max {
-                argc: u8::decode(source)?,
-            }),
-            24 => Ok(Inst::Pow),
-            25 => Ok(Inst::Sin),
-            26 => Ok(Inst::Cos),
-            27 => Ok(Inst::Atan2),
-            28 => Ok(Inst::Floor),
-            29 => Ok(Inst::Ceil),
-            30 => Ok(Inst::Clamp),
-            31 => Ok(Inst::Sign),
-            32 => Ok(Inst::BuildMatrix {
-                rows: u16::decode(source)?,
-                cols: u16::decode(source)?,
-            }),
-            33 => Ok(Inst::MatScale),
-            34 => Ok(Inst::Convert {
-                to: Type::decode(source)?,
-            }),
-            35 => Ok(Inst::Select),
-            _ => Err(CodecError::Malformed),
-        }
-    }
+pub(crate) fn decode_function_source<D: Decoder>(
+    decoder: &mut D,
+    scope: compile::Scope<'_>,
+    expected: compile::Expected,
+) -> Result<Function, CodecError<D::Source>> {
+    let source = decoder.str()?;
+    compile::compile(&source, scope, expected).map_err(|error| CodecError::invalid(error.message))
 }
 
-impl Encode for Function {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.typ.encode(sink)?;
-        self.insts.as_ref().encode(sink)
+pub(crate) fn decode_compiled_function<D: Decoder>(
+    decoder: &mut D,
+) -> Result<Function, CodecError<D::Source>> {
+    Decoder::begin_struct(decoder, "Function")?;
+    let mut unit = ();
+    if !Decoder::field(decoder, "typ")? {
+        return Err(CodecError::invalid("missing field `typ`"));
     }
+    let typ = decoder.decode::<FunctionType, ()>(&mut unit)?;
+    if !Decoder::field(decoder, "insts")? {
+        return Err(CodecError::invalid("missing field `insts`"));
+    }
+    let insts = decoder.decode::<Box<[Inst]>, ()>(&mut unit)?;
+    Decoder::end_struct(decoder)?;
+    let function = Function::new(typ, insts.into_vec());
+    function
+        .validate()
+        .map_err(|_| CodecError::invalid("invalid expression program"))?;
+    Ok(function)
 }
 
-impl Decode for Function {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let typ = FunctionType::decode(source)?;
-        let insts = Vec::<Inst>::decode(source)?;
-        let function = Function::new(typ, insts);
-        function.validate().map_err(|_| CodecError::Malformed)?;
-        Ok(function)
+impl FunctionContext for () {
+    fn decode_function<D: Decoder>(
+        &mut self,
+        decoder: &mut D,
+        _expected: compile::Expected,
+    ) -> Result<Function, CodecError<D::Source>> {
+        decode_compiled_function(decoder)
     }
 }

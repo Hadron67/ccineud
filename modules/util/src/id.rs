@@ -5,7 +5,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 
-use crate::io::{Decode, Encode, Error, Read, Write};
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error};
 
 /// A typed slot index into a [`Slab`](crate::Slab).
 ///
@@ -91,15 +91,15 @@ impl<T> fmt::Debug for Id<T> {
     }
 }
 
-impl<T> Encode for Id<T> {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), Error<W::Err>> {
-        self.index.encode(sink)
+impl<T, C: ?Sized> Encode<C> for Id<T> {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        self.index.encode(encoder, ctx)
     }
 }
 
-impl<T> Decode for Id<T> {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, Error<R::Err>> {
-        Ok(Id::new(u32::decode(source)?))
+impl<T, C: ?Sized> Decode<C> for Id<T> {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        Ok(Id::new(u32::decode(decoder, ctx)?))
     }
 }
 

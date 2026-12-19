@@ -20,7 +20,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_codec::binary::{BinaryDecoder, BinaryEncoder};
+use ccineud_codec::bytes::{Read, Write};
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::Vec2;
 use ccineud_util::palette::{PalettedContainer, MAX_PALETTE_SIZE};
 
@@ -218,13 +221,8 @@ impl Terrain {
     /// behavior pack before the terrain, and tile state validity is a world
     /// check.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.tile_size_m.encode(sink)?;
-        let count = u32::try_from(self.regions.len()).map_err(|_| CodecError::Unsupported)?;
-        count.encode(sink)?;
-        for region in self.regions.values() {
-            region.encode(sink)?;
-        }
-        Ok(())
+        let mut encoder = BinaryEncoder::new(sink);
+        <Terrain as Encode<()>>::encode(self, &mut encoder, &mut ())
     }
 
     /// Decodes terrain written by [`Terrain::save`].
@@ -232,18 +230,57 @@ impl Terrain {
     /// This checks geometry only; the caller validates every state against its
     /// tile registry.
     pub fn load<R: Read + ?Sized>(source: &mut R) -> Result<Terrain, CodecError<R::Err>> {
-        let tile_size_m = f32::decode(source)?;
-        if !(tile_size_m.is_finite() && tile_size_m > 0.0) {
-            return Err(CodecError::Malformed);
+        let mut decoder = BinaryDecoder::new(source);
+        let terrain = <Terrain as Decode<()>>::decode(&mut decoder, &mut ())?;
+        decoder.finish()?;
+        Ok(terrain)
+    }
+}
+
+impl<C: ?Sized> Encode<C> for Terrain {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.begin_struct("Terrain")?;
+        encoder.field("tile_size_m")?;
+        self.tile_size_m.encode(encoder, ctx)?;
+        encoder.field("regions")?;
+        encoder.begin_seq(self.regions.len())?;
+        for region in self.regions.values() {
+            region.encode(encoder, ctx)?;
         }
+        encoder.end_seq()?;
+        encoder.end_struct()
+    }
+}
+
+impl<C: ?Sized> Decode<C> for Terrain {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        decoder.begin_struct("Terrain")?;
+        if !decoder.field("tile_size_m")? {
+            return Err(CodecError::invalid("missing field `tile_size_m`"));
+        }
+        let tile_size_m = decoder.decode::<f32, C>(ctx)?;
+        if !(tile_size_m.is_finite() && tile_size_m > 0.0) {
+            return Err(CodecError::invalid(
+                "terrain tile size must be positive and finite",
+            ));
+        }
+        if !decoder.field("regions")? {
+            return Err(CodecError::invalid("missing field `regions`"));
+        }
+        let count = decoder.begin_seq()?;
         let mut terrain = Terrain::new(tile_size_m);
-        let count = u32::decode(source)?;
         for _ in 0..count {
-            let region = TerrainRegion::decode(source)?;
+            let region = decoder.decode::<TerrainRegion, C>(ctx)?;
             terrain
                 .add_region(region)
-                .map_err(|_| CodecError::Malformed)?;
+                .map_err(|error| CodecError::invalid(error.to_string()))?;
         }
+        decoder.end_seq()?;
+        decoder.end_struct()?;
         Ok(terrain)
     }
 }
@@ -259,7 +296,7 @@ impl Default for Terrain {
 }
 
 /// One tile overwrite in the world protocol.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub struct TileEdit {
     /// Absolute map position.
     pub pos: TilePos,
@@ -294,45 +331,54 @@ impl fmt::Display for TerrainError {
     }
 }
 
-/// Encoded in declaration order: `pos`, `state`.
-impl Encode for TileEdit {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.pos.encode(sink)?;
-        self.state.encode(sink)
-    }
-}
-
-impl Decode for TileEdit {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Ok(TileEdit {
-            pos: TilePos::decode(source)?,
-            state: TileStateId::decode(source)?,
-        })
-    }
-}
-
 /// Encoded in declaration order: `origin`, `size`, `tiles`. The palette
 /// container is written in its compacted form so equal cells produce equal
 /// bytes.
-impl Encode for TerrainRegion {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
+impl<C: ?Sized> Encode<C> for TerrainRegion {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
         let mut tiles = self.tiles.clone();
         tiles.compact();
-        self.origin.encode(sink)?;
-        self.size.encode(sink)?;
-        encode_tiles(&tiles, sink)
+        encoder.begin_struct("TerrainRegion")?;
+        encoder.field("origin")?;
+        self.origin.encode(encoder, ctx)?;
+        encoder.field("size")?;
+        self.size.encode(encoder, ctx)?;
+        encoder.field("tiles")?;
+        encode_tiles(&tiles, encoder, ctx)?;
+        encoder.end_struct()
     }
 }
 
-impl Decode for TerrainRegion {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        let origin = TilePos::decode(source)?;
-        let size = Vec2::<u32>::decode(source)?;
+impl<C: ?Sized> Decode<C> for TerrainRegion {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        decoder.begin_struct("TerrainRegion")?;
+        if !decoder.field("origin")? {
+            return Err(CodecError::invalid("missing field `origin`"));
+        }
+        let origin = decoder.decode::<TilePos, C>(ctx)?;
+        if !decoder.field("size")? {
+            return Err(CodecError::invalid("missing field `size`"));
+        }
+        let size = decoder.decode::<Vec2<u32>, C>(ctx)?;
+        if size.x == 0 || size.y == 0 {
+            return Err(CodecError::invalid("region size must be positive"));
+        }
         let cells = u64::from(size.x) * u64::from(size.y);
-        let len = u32::try_from(cells).map_err(|_| CodecError::Malformed)?;
-        let tiles = decode_tiles(source, len)?;
+        let len = u32::try_from(cells)
+            .map_err(|_| CodecError::invalid("region cell count exceeds u32"))?;
+        if !decoder.field("tiles")? {
+            return Err(CodecError::invalid("missing field `tiles`"));
+        }
+        let tiles = decode_tiles(decoder, len, ctx)?;
+        decoder.end_struct()?;
         if tiles.len() != len {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid(
+                "region cell count does not match its size",
+            ));
         }
         Ok(TerrainRegion {
             origin,
@@ -393,52 +439,82 @@ fn packed_value(words: &[u64], bits: u8, index: u32) -> u32 {
 
 /// Writes a palette container in its compacted form: the palette, the packed
 /// cell width and the packed words.
-fn encode_tiles<W: Write + ?Sized>(
+fn encode_tiles<C: ?Sized, E: Encoder>(
     tiles: &PalettedContainer<TileStateId>,
-    sink: &mut W,
-) -> Result<(), CodecError<W::Err>> {
+    encoder: &mut E,
+    ctx: &mut C,
+) -> Result<(), CodecError<E::Source>> {
     let palette = tiles.palette().values();
-    let palette_len = u32::try_from(palette.len()).map_err(|_| CodecError::Unsupported)?;
-    palette_len.encode(sink)?;
+    encoder.begin_struct("PalettedContainer")?;
+    encoder.field("palette")?;
+    encoder.begin_seq(palette.len())?;
     for value in palette {
-        value.encode(sink)?;
+        value.encode(encoder, ctx)?;
     }
-    tiles.bits().encode(sink)?;
+    encoder.end_seq()?;
+    encoder.field("bits")?;
+    tiles.bits().encode(encoder, ctx)?;
+    encoder.field("words")?;
     let words = tiles.data().words();
-    let word_count = u32::try_from(words.len()).map_err(|_| CodecError::Unsupported)?;
-    word_count.encode(sink)?;
+    encoder.begin_seq(words.len())?;
     for word in words {
-        word.encode(sink)?;
+        word.encode(encoder, ctx)?;
     }
-    Ok(())
+    encoder.end_seq()?;
+    encoder.end_struct()
 }
 
 /// Reads a palette container written by [`encode_tiles`] for `len` cells.
-fn decode_tiles<R: Read + ?Sized>(
-    source: &mut R,
+fn decode_tiles<C: ?Sized, D: Decoder>(
+    decoder: &mut D,
     len: u32,
-) -> Result<PalettedContainer<TileStateId>, CodecError<R::Err>> {
-    let palette_len = u32::decode(source)? as usize;
+    ctx: &mut C,
+) -> Result<PalettedContainer<TileStateId>, CodecError<D::Source>> {
+    decoder.begin_struct("PalettedContainer")?;
+    if !decoder.field("palette")? {
+        return Err(CodecError::invalid("missing field `palette`"));
+    }
+    let palette_len = decoder.begin_seq()?;
     if palette_len > MAX_PALETTE_SIZE {
-        return Err(CodecError::Malformed);
+        return Err(CodecError::invalid("palette exceeds maximum size"));
     }
     let mut palette = Vec::with_capacity(palette_len);
     for _ in 0..palette_len {
-        palette.push(u32::decode(source)?);
+        palette.push(decoder.decode::<u32, C>(ctx)?);
     }
-    let bits = u8::decode(source)?;
+    decoder.end_seq()?;
+    if !decoder.field("bits")? {
+        return Err(CodecError::invalid("missing field `bits`"));
+    }
+    let bits = decoder.decode::<u8, C>(ctx)?;
     if bits > 32 || (!palette.is_empty() && bits > 8) {
-        return Err(CodecError::Malformed);
+        return Err(CodecError::invalid("invalid packed cell width"));
     }
-    let word_count = u32::decode(source)? as usize;
+    if !decoder.field("words")? {
+        return Err(CodecError::invalid("missing field `words`"));
+    }
+    let word_count = decoder.begin_seq()?;
     if word_count != packed_word_count(len, bits) {
-        return Err(CodecError::Malformed);
+        return Err(CodecError::invalid(
+            "packed cell word count does not match the region size",
+        ));
     }
-    let mut words = Vec::with_capacity(word_count);
+    let mut words = Vec::with_capacity(word_count.min(4096));
     for _ in 0..word_count {
-        words.push(u64::decode(source)?);
+        words.push(decoder.decode::<u64, C>(ctx)?);
     }
+    decoder.end_seq()?;
+    decoder.end_struct()?;
 
+    if len == 0 {
+        return Ok(PalettedContainer::new(0, TileStateId::new(0)));
+    }
+    if bits == 0 {
+        let value = if palette.is_empty() { 0 } else { palette[0] };
+        let mut tiles = PalettedContainer::<TileStateId>::new(len, TileStateId::new(value));
+        tiles.compact();
+        return Ok(tiles);
+    }
     if palette.is_empty() {
         let mut tiles = PalettedContainer::<TileStateId>::from_fn(len, |index| {
             TileStateId::new(packed_value(&words, bits, index))
@@ -449,7 +525,7 @@ fn decode_tiles<R: Read + ?Sized>(
 
     for index in 0..len {
         if packed_value(&words, bits, index) as usize >= palette.len() {
-            return Err(CodecError::Malformed);
+            return Err(CodecError::invalid("palette index is out of range"));
         }
     }
     let mut tiles = PalettedContainer::<TileStateId>::from_fn(len, |index| {
@@ -457,19 +533,4 @@ fn decode_tiles<R: Read + ?Sized>(
     });
     tiles.compact();
     Ok(tiles)
-}
-
-/// Delegate of [`Terrain::save`], so a whole world or a `NewDocument` message can
-/// encode the terrain through the generic codec traits.
-impl Encode for Terrain {
-    fn encode<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
-        self.save(sink)
-    }
-}
-
-/// Delegate of [`Terrain::load`].
-impl Decode for Terrain {
-    fn decode<R: Read + ?Sized>(source: &mut R) -> Result<Self, CodecError<R::Err>> {
-        Terrain::load(source)
-    }
 }

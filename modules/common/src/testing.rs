@@ -3,9 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ccineud_resources::zip::write_stored;
+use ccineud_resources::loader::Loader;
+use ccineud_resources::zip::{write_stored, Limits};
 
-use crate::load::BehaviorContext;
+use crate::load::{decode_behavior_pack, BehaviorContext};
 use crate::registry::BehaviorPack;
 
 fn pack_directory(root: &Path, pack_manifest: Option<&str>) -> Box<[u8]> {
@@ -53,6 +54,15 @@ pub(crate) fn builtin_behavior_zip() -> Box<[u8]> {
 /// The built-in behavior pack loaded from its source directory.
 pub(crate) fn builtin_behavior_pack() -> BehaviorPack {
     let bytes = builtin_behavior_zip();
-    ccineud_resources::load::<BehaviorContext, BehaviorPack>(&bytes, BehaviorContext::new())
-        .expect("built-in behavior pack loads")
+    let mut loader = Loader::new(
+        &bytes,
+        Limits {
+            max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
+            max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
+        },
+    )
+    .expect("built-in archive is valid");
+    let root = loader.pack_root().expect("manifest exists");
+    let mut ctx = BehaviorContext::new();
+    decode_behavior_pack(&mut loader, root, &mut ctx).expect("built-in behavior pack loads")
 }

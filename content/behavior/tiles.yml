@@ -1,18 +1,10 @@
 tile.grassland:
   display_name: "@key:l10n.tile.grassland.name"
-  color:
-    - 96
-    - 140
-    - 72
-    - 255
+  color: {r: 96, g: 140, b: 72, a: 255}
   tile_states: 1
   tags: []
 tile.water:
   display_name: "@key:l10n.tile.water.name"
-  color:
-    - 64
-    - 112
-    - 176
-    - 255
+  color: {r: 64, g: 112, b: 176, a: 255}
   tile_states: 1
   tags: []

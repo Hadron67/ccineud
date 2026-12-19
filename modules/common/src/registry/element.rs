@@ -29,13 +29,15 @@
 //! port and waypoint counts match) are the client's binding checks, not
 //! behavior-pack validation.
 
-use ccineud_resources::registry::RegistryId;
-use ccineud_resources_macros::Load as DeriveLoad;
 use std::collections::HashSet;
 
-use ccineud_util::io::{Decode, Encode, Error as CodecError, Read, Write};
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_resources::registry::{RegistryContext, RegistryId};
 
-use crate::expression::Function;
+use crate::expression::compile::Expected;
+use crate::expression::{Function, FunctionContext, Type};
+use crate::load::ContentContext;
 use crate::math::BoundingBox;
 
 use super::output::OutputDef;
@@ -48,7 +50,7 @@ use super::{L10nKey, RegistryKey};
 /// Structural primitives wire external ports and device primitives together
 /// through internal networks; the casing of the device (which terminals are
 /// galvanically tied) is thus expressed in content, not in main.
-#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, DeriveLoad)]
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
 pub struct InternalNet(u16);
 
 impl InternalNet {
@@ -63,25 +65,8 @@ impl InternalNet {
     }
 }
 
-impl ccineud_util::io::Encode for InternalNet {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.0.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for InternalNet {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(InternalNet(u16::decode(source)?))
-    }
-}
-
 /// Whether a source primitive drives a voltage or a current.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveLoad)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum SourceForm {
     /// Ideal voltage source.
     Voltage,
@@ -97,7 +82,7 @@ pub enum SourceForm {
 /// vector into the content layer. The phase count is not an argument: it is the
 /// number of terminal pairs the primitive declares. `p` must produce a `U32`
 /// value; the remaining fields produce `F64` values.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct GeneratorArgs {
     /// Flux amplitude.
     pub flux: Function,
@@ -124,7 +109,7 @@ pub struct GeneratorArgs {
 ///
 /// The phase count is not an argument: it is the number of AC terminal pairs
 /// the primitive declares. Every field produces an `F64` value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct VscArgs {
     /// Proportional gain of the DC-voltage loop.
     pub beta: Function,
@@ -152,7 +137,7 @@ pub struct VscArgs {
 /// The valve-side phase count is not an argument: it is the number of AC
 /// terminal pairs the primitive declares. `n_bridges` must produce a `U32`
 /// value, `inverter` a `Bool` value and the remaining fields `F64` values.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct LccArgs {
     /// Number of series bridges.
     pub n_bridges: Function,
@@ -206,7 +191,7 @@ pub struct LccArgs {
 /// port (for example the neutral of a star generator), a neutral may stay
 /// entirely inside the enclosure, and one terminal pair may reference the same
 /// internal net on both sides (for example a generator winding).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub enum ElementPrimitive {
     /// Ideal resistor between two internal ports.
     Resistor {
@@ -312,7 +297,7 @@ pub enum ElementPrimitive {
 /// simulation, the symbol anchors and the model anchors. A group with a single
 /// internal net is the common case; a group with several nets models a device
 /// whose phases share a casing node.
-#[derive(Clone, Debug, Default, PartialEq, Eq, DeriveLoad)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortDef {
     /// Internal networks shorted together at this terminal.
     pub nets: HashSet<InternalNet>,
@@ -333,7 +318,9 @@ impl PortDef {
 /// The same index addresses the net slot of an element instance, the symbol anchor
 /// and the model external port; content must keep the three lists in the same
 /// order.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveLoad)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode,
+)]
 pub struct ElementPort(u16);
 
 impl ElementPort {
@@ -348,23 +335,6 @@ impl ElementPort {
     }
 }
 
-impl ccineud_util::io::Encode for ElementPort {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.0.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for ElementPort {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(ElementPort(u16::decode(source)?))
-    }
-}
-
 /// One element definition.
 ///
 /// Instances are placed by referencing this definition, filling in the parameter
@@ -375,7 +345,7 @@ impl ccineud_util::io::Decode for ElementPort {
 /// count is a different definition; the phase count of a per-phase primitive is
 /// the number of terminal pairs it declares. A bus that needs more taps is built
 /// by chaining several fixed-port bus elements with wires or a tie breaker.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct ElementDef {
     /// Local-space volume occupied by the element; it need not be centred on the
     /// element origin. It is content, not a rendering boundary, and is scaled,
@@ -388,11 +358,11 @@ pub struct ElementDef {
     pub ports: Vec<PortDef>,
     /// Number of waypoints lines may attach to this element.
     pub waypoint_count: u32,
-    /// Electrical and structural primitives.
-    pub primitives: Vec<ElementPrimitive>,
     /// Parameters passed to the [`Function`]'s in this definition, in
     /// [`crate::expression::ParamSource::Param`] index order.
     pub params: Vec<ParamDef>,
+    /// Electrical and structural primitives.
+    pub primitives: Vec<ElementPrimitive>,
     /// Output columns declared by the definition; content metadata in the first
     /// version, not part of frame evaluation.
     pub outputs: Vec<OutputDef>,
@@ -480,416 +450,498 @@ impl ElementDef {
 ///
 /// * `name` (required): `@key:` reference to a localization entry;
 /// * `desc` (required): `@key:` reference to a localization entry;
-/// * `one_line_model` (optional, omitted or `null` means none): `@key:` reference
-///   to the single-line model table; the reference must name an existing SVG
-///   model;
-/// * `model` (optional, omitted or `null` means none): `@key:` reference to the
-///   3D model table; the reference must name an existing GLB model.
+/// * `one_line_model` (optional; absent decodes as `None`, a present value uses
+///   the `Option` `some` branch with a `@key:` reference): reference to the
+///   single-line model table; the reference must name an existing SVG model;
+/// * `model` (optional; absent decodes as `None`, a present value uses the
+///   `Option` `some` branch with a `@key:` reference): reference to the 3D
+///   model table; the reference must name an existing GLB model.
 ///
 /// References are validated when the resource pack is loaded; parameter, port
 /// and waypoint compatibility is checked only when a document's
 /// [`crate::registry::bindings::ResourceBindings`] is built.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct ElementMeta {
     /// Displayed name.
     pub name: RegistryId<L10nKey>,
     /// Displayed description.
     pub desc: RegistryId<L10nKey>,
     /// Referenced single-line model key, when this element has one.
+    #[default(None)]
     pub one_line_model: Option<RegistryKey<super::symbol::OneLineModelDef>>,
     /// Referenced 3D model key, when this element has one.
+    #[default(None)]
     pub model: Option<RegistryKey<super::model::Model3DDef>>,
-}
-
-impl ccineud_util::io::Encode for SourceForm {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            SourceForm::Voltage => 0u8.encode(sink),
-            SourceForm::Current => 1u8.encode(sink),
-        }
-    }
-}
-
-impl ccineud_util::io::Decode for SourceForm {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(SourceForm::Voltage),
-            1 => Ok(SourceForm::Current),
-            _ => Err(CodecError::Malformed),
-        }
-    }
-}
-
-/// Encoded in declaration order: `flux`, `p`, `j`, `d`, `k_g`, `p_m`, `t_max`,
-/// `omega_ref`, `freq_weight`.
-impl ccineud_util::io::Encode for GeneratorArgs {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.flux.encode(sink)?;
-        self.p.encode(sink)?;
-        self.j.encode(sink)?;
-        self.d.encode(sink)?;
-        self.k_g.encode(sink)?;
-        self.p_m.encode(sink)?;
-        self.t_max.encode(sink)?;
-        self.omega_ref.encode(sink)?;
-        self.freq_weight.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for GeneratorArgs {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(GeneratorArgs {
-            flux: Function::decode(source)?,
-            p: Function::decode(source)?,
-            j: Function::decode(source)?,
-            d: Function::decode(source)?,
-            k_g: Function::decode(source)?,
-            p_m: Function::decode(source)?,
-            t_max: Function::decode(source)?,
-            omega_ref: Function::decode(source)?,
-            freq_weight: Function::decode(source)?,
-        })
-    }
-}
-
-/// Encoded in declaration order: `beta`, `k_i`, `tau_i`, `p_max`, `i_max`,
-/// `p_loss`, `u_dc_ref`, `q_ref`, `k_aw`.
-impl ccineud_util::io::Encode for VscArgs {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.beta.encode(sink)?;
-        self.k_i.encode(sink)?;
-        self.tau_i.encode(sink)?;
-        self.p_max.encode(sink)?;
-        self.i_max.encode(sink)?;
-        self.p_loss.encode(sink)?;
-        self.u_dc_ref.encode(sink)?;
-        self.q_ref.encode(sink)?;
-        self.k_aw.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for VscArgs {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(VscArgs {
-            beta: Function::decode(source)?,
-            k_i: Function::decode(source)?,
-            tau_i: Function::decode(source)?,
-            p_max: Function::decode(source)?,
-            i_max: Function::decode(source)?,
-            p_loss: Function::decode(source)?,
-            u_dc_ref: Function::decode(source)?,
-            q_ref: Function::decode(source)?,
-            k_aw: Function::decode(source)?,
-        })
-    }
-}
-
-/// Encoded in declaration order: `n_bridges`, `alpha_min`, `alpha_max`,
-/// `i_max`, `p_loss`, `gamma_ref`, `i_d_ref`, `k_r`, `beta_r`, `k_aw`,
-/// `inverter`.
-impl ccineud_util::io::Encode for LccArgs {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.n_bridges.encode(sink)?;
-        self.alpha_min.encode(sink)?;
-        self.alpha_max.encode(sink)?;
-        self.i_max.encode(sink)?;
-        self.p_loss.encode(sink)?;
-        self.gamma_ref.encode(sink)?;
-        self.i_d_ref.encode(sink)?;
-        self.k_r.encode(sink)?;
-        self.beta_r.encode(sink)?;
-        self.k_aw.encode(sink)?;
-        self.inverter.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for LccArgs {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(LccArgs {
-            n_bridges: Function::decode(source)?,
-            alpha_min: Function::decode(source)?,
-            alpha_max: Function::decode(source)?,
-            i_max: Function::decode(source)?,
-            p_loss: Function::decode(source)?,
-            gamma_ref: Function::decode(source)?,
-            i_d_ref: Function::decode(source)?,
-            k_r: Function::decode(source)?,
-            beta_r: Function::decode(source)?,
-            k_aw: Function::decode(source)?,
-            inverter: Function::decode(source)?,
-        })
-    }
 }
 
 /// Variants are numbered in declaration order:
 /// `Resistor = 0`, `Capacitor = 1`, `MutualNetwork = 2`,
 /// `ResistorNetwork = 3`, `Source = 4`, `Generator = 5`, `Vsc = 6`,
 /// `Lcc = 7`, `Ground = 8`.
-impl ccineud_util::io::Encode for ElementPrimitive {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
+
+/// Encodes the internal networks through [`PortDef::sorted_nets`] so the byte
+/// form does not depend on hash iteration order.
+
+impl<C: ?Sized> Encode<C> for PortDef {
+    fn encode<E: Encoder>(
         &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        match self {
-            ElementPrimitive::Resistor {
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.begin_struct("PortDef")?;
+        encoder.field("nets")?;
+        let nets = self.sorted_nets();
+        encoder.begin_seq(nets.len())?;
+        for net in nets {
+            net.encode(encoder, ctx)?;
+        }
+        encoder.end_seq()?;
+        encoder.end_struct()
+    }
+}
+
+impl<C: ?Sized> Decode<C> for PortDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "PortDef")?;
+        if !Decoder::field(decoder, "nets")? {
+            return Err(CodecError::invalid("missing field `nets`"));
+        }
+        let len = Decoder::begin_seq(decoder)?;
+        let mut nets = HashSet::with_capacity(len);
+        for _ in 0..len {
+            let net = decoder.decode::<InternalNet, C>(ctx)?;
+            nets.insert(net);
+        }
+        Decoder::end_seq(decoder)?;
+        Decoder::end_struct(decoder)?;
+        Ok(PortDef { nets })
+    }
+}
+
+fn decode_args_function<D: Decoder, C: FunctionContext + ?Sized>(
+    decoder: &mut D,
+    ctx: &mut C,
+    expected: Expected,
+) -> Result<Function, CodecError<D::Source>> {
+    ctx.decode_function(decoder, expected)
+}
+
+fn decode_optional_function<D: Decoder, C: FunctionContext + ?Sized>(
+    decoder: &mut D,
+    ctx: &mut C,
+    expected: Expected,
+) -> Result<Option<Function>, CodecError<D::Source>> {
+    Decoder::begin_enum(decoder, "Option")?;
+    if Decoder::variant(decoder, "none")?.is_some() {
+        Decoder::end_enum(decoder)?;
+        return Ok(None);
+    }
+    if Decoder::variant(decoder, "some")?.is_some() {
+        let value = ctx.decode_function(decoder, expected)?;
+        Decoder::end_enum(decoder)?;
+        return Ok(Some(value));
+    }
+    Decoder::end_enum(decoder)?;
+    Err(CodecError::invalid("unknown Option variant"))
+}
+
+impl<C: FunctionContext + ?Sized> Decode<C> for GeneratorArgs {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "GeneratorArgs")?;
+        if !Decoder::field(decoder, "flux")? {
+            return Err(CodecError::invalid("missing field `flux`"));
+        }
+        let flux = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        if !Decoder::field(decoder, "p")? {
+            return Err(CodecError::invalid("missing field `p`"));
+        }
+        let p = decode_args_function(decoder, ctx, Expected::Value(Type::U32))?;
+        if !Decoder::field(decoder, "j")? {
+            return Err(CodecError::invalid("missing field `j`"));
+        }
+        let j = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        if !Decoder::field(decoder, "d")? {
+            return Err(CodecError::invalid("missing field `d`"));
+        }
+        let d = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        if !Decoder::field(decoder, "k_g")? {
+            return Err(CodecError::invalid("missing field `k_g`"));
+        }
+        let k_g = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        if !Decoder::field(decoder, "p_m")? {
+            return Err(CodecError::invalid("missing field `p_m`"));
+        }
+        let p_m = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        if !Decoder::field(decoder, "t_max")? {
+            return Err(CodecError::invalid("missing field `t_max`"));
+        }
+        let t_max = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        if !Decoder::field(decoder, "omega_ref")? {
+            return Err(CodecError::invalid("missing field `omega_ref`"));
+        }
+        let omega_ref = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        if !Decoder::field(decoder, "freq_weight")? {
+            return Err(CodecError::invalid("missing field `freq_weight`"));
+        }
+        let freq_weight = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+        Decoder::end_struct(decoder)?;
+        Ok(GeneratorArgs {
+            flux,
+            p,
+            j,
+            d,
+            k_g,
+            p_m,
+            t_max,
+            omega_ref,
+            freq_weight,
+        })
+    }
+}
+
+impl<C: FunctionContext + ?Sized> Decode<C> for VscArgs {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "VscArgs")?;
+        let beta = {
+            if !Decoder::field(decoder, "beta")? {
+                return Err(CodecError::invalid("missing field `beta`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let k_i = {
+            if !Decoder::field(decoder, "k_i")? {
+                return Err(CodecError::invalid("missing field `k_i`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let tau_i = {
+            if !Decoder::field(decoder, "tau_i")? {
+                return Err(CodecError::invalid("missing field `tau_i`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let p_max = {
+            if !Decoder::field(decoder, "p_max")? {
+                return Err(CodecError::invalid("missing field `p_max`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let i_max = {
+            if !Decoder::field(decoder, "i_max")? {
+                return Err(CodecError::invalid("missing field `i_max`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let p_loss = {
+            if !Decoder::field(decoder, "p_loss")? {
+                return Err(CodecError::invalid("missing field `p_loss`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let u_dc_ref = {
+            if !Decoder::field(decoder, "u_dc_ref")? {
+                return Err(CodecError::invalid("missing field `u_dc_ref`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let q_ref = {
+            if !Decoder::field(decoder, "q_ref")? {
+                return Err(CodecError::invalid("missing field `q_ref`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        let k_aw = {
+            if !Decoder::field(decoder, "k_aw")? {
+                return Err(CodecError::invalid("missing field `k_aw`"));
+            }
+            decode_args_function(decoder, ctx, Expected::Value(Type::F64))?
+        };
+        Decoder::end_struct(decoder)?;
+        Ok(VscArgs {
+            beta,
+            k_i,
+            tau_i,
+            p_max,
+            i_max,
+            p_loss,
+            u_dc_ref,
+            q_ref,
+            k_aw,
+        })
+    }
+}
+
+impl<C: FunctionContext + ?Sized> Decode<C> for LccArgs {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "LccArgs")?;
+        let next = |name: &'static str,
+                    expected: Expected,
+                    decoder: &mut D,
+                    ctx: &mut C|
+         -> Result<Function, CodecError<D::Source>> {
+            if !Decoder::field(decoder, name)? {
+                return Err(CodecError::invalid(format!("missing field `{name}`")));
+            }
+            decode_args_function(decoder, ctx, expected)
+        };
+        let n_bridges = next("n_bridges", Expected::Value(Type::U32), decoder, ctx)?;
+        let alpha_min = next("alpha_min", Expected::Value(Type::F64), decoder, ctx)?;
+        let alpha_max = next("alpha_max", Expected::Value(Type::F64), decoder, ctx)?;
+        let i_max = next("i_max", Expected::Value(Type::F64), decoder, ctx)?;
+        let p_loss = next("p_loss", Expected::Value(Type::F64), decoder, ctx)?;
+        let gamma_ref = next("gamma_ref", Expected::Value(Type::F64), decoder, ctx)?;
+        let i_d_ref = next("i_d_ref", Expected::Value(Type::F64), decoder, ctx)?;
+        let k_r = next("k_r", Expected::Value(Type::F64), decoder, ctx)?;
+        let beta_r = next("beta_r", Expected::Value(Type::F64), decoder, ctx)?;
+        let k_aw = next("k_aw", Expected::Value(Type::F64), decoder, ctx)?;
+        let inverter = next("inverter", Expected::Value(Type::Bool), decoder, ctx)?;
+        Decoder::end_struct(decoder)?;
+        Ok(LccArgs {
+            n_bridges,
+            alpha_min,
+            alpha_max,
+            i_max,
+            p_loss,
+            gamma_ref,
+            i_d_ref,
+            k_r,
+            beta_r,
+            k_aw,
+            inverter,
+        })
+    }
+}
+
+impl<C: FunctionContext + ?Sized> Decode<C> for ElementPrimitive {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_enum(decoder, "ElementPrimitive")?;
+        if Decoder::variant(decoder, "resistor")?.is_some() {
+            Decoder::begin_struct(decoder, "Resistor")?;
+            if !Decoder::field(decoder, "r")? {
+                return Err(CodecError::invalid("missing field `r`"));
+            }
+            let r = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+            if !Decoder::field(decoder, "in_port")? {
+                return Err(CodecError::invalid("missing field `in_port`"));
+            }
+            let in_port = decoder.decode::<InternalNet, C>(ctx)?;
+            if !Decoder::field(decoder, "out_port")? {
+                return Err(CodecError::invalid("missing field `out_port`"));
+            }
+            let out_port = decoder.decode::<InternalNet, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::Resistor {
                 r,
                 in_port,
                 out_port,
-            } => {
-                0u8.encode(sink)?;
-                r.encode(sink)?;
-                in_port.encode(sink)?;
-                out_port.encode(sink)
+            });
+        }
+        if Decoder::variant(decoder, "capacitor")?.is_some() {
+            Decoder::begin_struct(decoder, "Capacitor")?;
+            if !Decoder::field(decoder, "c")? {
+                return Err(CodecError::invalid("missing field `c`"));
             }
-            ElementPrimitive::Capacitor {
+            let c = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+            if !Decoder::field(decoder, "in_port")? {
+                return Err(CodecError::invalid("missing field `in_port`"));
+            }
+            let in_port = decoder.decode::<InternalNet, C>(ctx)?;
+            if !Decoder::field(decoder, "out_port")? {
+                return Err(CodecError::invalid("missing field `out_port`"));
+            }
+            let out_port = decoder.decode::<InternalNet, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::Capacitor {
                 c,
                 in_port,
                 out_port,
-            } => {
-                1u8.encode(sink)?;
-                c.encode(sink)?;
-                in_port.encode(sink)?;
-                out_port.encode(sink)
+            });
+        }
+        if Decoder::variant(decoder, "mutual_network")?.is_some() {
+            Decoder::begin_struct(decoder, "MutualNetwork")?;
+            if !Decoder::field(decoder, "ports")? {
+                return Err(CodecError::invalid("missing field `ports`"));
             }
-            ElementPrimitive::MutualNetwork { ports, l0, l0_mat } => {
-                2u8.encode(sink)?;
-                encode_net_pairs(ports, sink)?;
-                l0.encode(sink)?;
-                l0_mat.encode(sink)
+            let ports = decoder.decode::<Vec<(InternalNet, InternalNet)>, C>(ctx)?;
+            if !Decoder::field(decoder, "l0")? {
+                return Err(CodecError::invalid("missing field `l0`"));
             }
-            ElementPrimitive::ResistorNetwork { ports, r } => {
-                3u8.encode(sink)?;
-                encode_net_pairs(ports, sink)?;
-                r.encode(sink)
+            let l0 = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+            if !Decoder::field(decoder, "l0_mat")? {
+                return Err(CodecError::invalid("missing field `l0_mat`"));
             }
-            ElementPrimitive::Source {
+            let l0_mat = decode_args_function(decoder, ctx, Expected::Matrix)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::MutualNetwork { ports, l0, l0_mat });
+        }
+        if Decoder::variant(decoder, "resistor_network")?.is_some() {
+            Decoder::begin_struct(decoder, "ResistorNetwork")?;
+            if !Decoder::field(decoder, "ports")? {
+                return Err(CodecError::invalid("missing field `ports`"));
+            }
+            let ports = decoder.decode::<Vec<(InternalNet, InternalNet)>, C>(ctx)?;
+            if !Decoder::field(decoder, "r")? {
+                return Err(CodecError::invalid("missing field `r`"));
+            }
+            let r = decode_args_function(decoder, ctx, Expected::Matrix)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::ResistorNetwork { ports, r });
+        }
+        if Decoder::variant(decoder, "source")?.is_some() {
+            Decoder::begin_struct(decoder, "Source")?;
+            if !Decoder::field(decoder, "form")? {
+                return Err(CodecError::invalid("missing field `form`"));
+            }
+            let form = decoder.decode::<SourceForm, C>(ctx)?;
+            if !Decoder::field(decoder, "dc")? {
+                return Err(CodecError::invalid("missing field `dc`"));
+            }
+            let dc = decode_optional_function(decoder, ctx, Expected::Value(Type::F64))?;
+            if !Decoder::field(decoder, "in_port")? {
+                return Err(CodecError::invalid("missing field `in_port`"));
+            }
+            let in_port = decoder.decode::<InternalNet, C>(ctx)?;
+            if !Decoder::field(decoder, "out_port")? {
+                return Err(CodecError::invalid("missing field `out_port`"));
+            }
+            let out_port = decoder.decode::<InternalNet, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::Source {
                 form,
                 dc,
                 in_port,
                 out_port,
-            } => {
-                4u8.encode(sink)?;
-                form.encode(sink)?;
-                dc.encode(sink)?;
-                in_port.encode(sink)?;
-                out_port.encode(sink)
+            });
+        }
+        if Decoder::variant(decoder, "generator")?.is_some() {
+            Decoder::begin_struct(decoder, "Generator")?;
+            if !Decoder::field(decoder, "ports")? {
+                return Err(CodecError::invalid("missing field `ports`"));
             }
-            ElementPrimitive::Generator { ports, args } => {
-                5u8.encode(sink)?;
-                encode_net_pairs(ports, sink)?;
-                args.encode(sink)
+            let ports = decoder.decode::<Vec<(InternalNet, InternalNet)>, C>(ctx)?;
+            if !Decoder::field(decoder, "args")? {
+                return Err(CodecError::invalid("missing field `args`"));
             }
-            ElementPrimitive::Vsc {
+            let args = decoder.decode::<GeneratorArgs, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::Generator { ports, args });
+        }
+        if Decoder::variant(decoder, "vsc")?.is_some() {
+            Decoder::begin_struct(decoder, "Vsc")?;
+            if !Decoder::field(decoder, "ac_ports")? {
+                return Err(CodecError::invalid("missing field `ac_ports`"));
+            }
+            let ac_ports = decoder.decode::<Vec<(InternalNet, InternalNet)>, C>(ctx)?;
+            if !Decoder::field(decoder, "dc_port")? {
+                return Err(CodecError::invalid("missing field `dc_port`"));
+            }
+            let dc_port = decoder.decode::<(InternalNet, InternalNet), C>(ctx)?;
+            if !Decoder::field(decoder, "args")? {
+                return Err(CodecError::invalid("missing field `args`"));
+            }
+            let args = decoder.decode::<VscArgs, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::Vsc {
                 ac_ports,
                 dc_port,
                 args,
-            } => {
-                6u8.encode(sink)?;
-                encode_net_pairs(ac_ports, sink)?;
-                dc_port.0.encode(sink)?;
-                dc_port.1.encode(sink)?;
-                args.encode(sink)
+            });
+        }
+        if Decoder::variant(decoder, "lcc")?.is_some() {
+            Decoder::begin_struct(decoder, "Lcc")?;
+            if !Decoder::field(decoder, "ac_ports")? {
+                return Err(CodecError::invalid("missing field `ac_ports`"));
             }
-            ElementPrimitive::Lcc {
+            let ac_ports = decoder.decode::<Vec<(InternalNet, InternalNet)>, C>(ctx)?;
+            if !Decoder::field(decoder, "dc_port")? {
+                return Err(CodecError::invalid("missing field `dc_port`"));
+            }
+            let dc_port = decoder.decode::<(InternalNet, InternalNet), C>(ctx)?;
+            if !Decoder::field(decoder, "args")? {
+                return Err(CodecError::invalid("missing field `args`"));
+            }
+            let args = decoder.decode::<LccArgs, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::Lcc {
                 ac_ports,
                 dc_port,
                 args,
-            } => {
-                7u8.encode(sink)?;
-                encode_net_pairs(ac_ports, sink)?;
-                dc_port.0.encode(sink)?;
-                dc_port.1.encode(sink)?;
-                args.encode(sink)
+            });
+        }
+        if Decoder::variant(decoder, "ground")?.is_some() {
+            Decoder::begin_struct(decoder, "Ground")?;
+            if !Decoder::field(decoder, "resistance")? {
+                return Err(CodecError::invalid("missing field `resistance`"));
             }
-            ElementPrimitive::Ground { resistance, net } => {
-                8u8.encode(sink)?;
-                resistance.encode(sink)?;
-                net.encode(sink)
+            let resistance = decode_args_function(decoder, ctx, Expected::Value(Type::F64))?;
+            if !Decoder::field(decoder, "net")? {
+                return Err(CodecError::invalid("missing field `net`"));
             }
+            let net = decoder.decode::<InternalNet, C>(ctx)?;
+            Decoder::end_struct(decoder)?;
+            Decoder::end_enum(decoder)?;
+            return Ok(ElementPrimitive::Ground { resistance, net });
         }
+        Decoder::end_enum(decoder)?;
+        Err(CodecError::invalid("unknown ElementPrimitive variant"))
     }
 }
 
-impl ccineud_util::io::Decode for ElementPrimitive {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        match u8::decode(source)? {
-            0 => Ok(ElementPrimitive::Resistor {
-                r: Function::decode(source)?,
-                in_port: InternalNet::decode(source)?,
-                out_port: InternalNet::decode(source)?,
-            }),
-            1 => Ok(ElementPrimitive::Capacitor {
-                c: Function::decode(source)?,
-                in_port: InternalNet::decode(source)?,
-                out_port: InternalNet::decode(source)?,
-            }),
-            2 => Ok(ElementPrimitive::MutualNetwork {
-                ports: decode_net_pairs(source)?,
-                l0: Function::decode(source)?,
-                l0_mat: Function::decode(source)?,
-            }),
-            3 => Ok(ElementPrimitive::ResistorNetwork {
-                ports: decode_net_pairs(source)?,
-                r: Function::decode(source)?,
-            }),
-            4 => Ok(ElementPrimitive::Source {
-                form: SourceForm::decode(source)?,
-                dc: Option::<Function>::decode(source)?,
-                in_port: InternalNet::decode(source)?,
-                out_port: InternalNet::decode(source)?,
-            }),
-            5 => Ok(ElementPrimitive::Generator {
-                ports: decode_net_pairs(source)?,
-                args: GeneratorArgs::decode(source)?,
-            }),
-            6 => Ok(ElementPrimitive::Vsc {
-                ac_ports: decode_net_pairs(source)?,
-                dc_port: (InternalNet::decode(source)?, InternalNet::decode(source)?),
-                args: VscArgs::decode(source)?,
-            }),
-            7 => Ok(ElementPrimitive::Lcc {
-                ac_ports: decode_net_pairs(source)?,
-                dc_port: (InternalNet::decode(source)?, InternalNet::decode(source)?),
-                args: LccArgs::decode(source)?,
-            }),
-            8 => Ok(ElementPrimitive::Ground {
-                resistance: Function::decode(source)?,
-                net: InternalNet::decode(source)?,
-            }),
-            _ => Err(CodecError::Malformed),
+impl<C: FunctionContext + RegistryContext + ContentContext + ?Sized> Decode<C> for ElementDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "ElementDef")?;
+        if !Decoder::field(decoder, "bounding_box")? {
+            return Err(CodecError::invalid("missing field `bounding_box`"));
         }
-    }
-}
-
-/// Encodes the internal networks through [`PortDef::sorted_nets`] so the byte
-/// form does not depend on hash iteration order.
-impl ccineud_util::io::Encode for PortDef {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.sorted_nets().encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for PortDef {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        let nets = Vec::<InternalNet>::decode(source)?;
-        let mut set = HashSet::with_capacity(nets.len());
-        for net in nets {
-            set.insert(net);
+        let bounding_box = decoder.decode::<BoundingBox, C>(ctx)?;
+        if !Decoder::field(decoder, "tags")? {
+            return Err(CodecError::invalid("missing field `tags`"));
         }
-        Ok(PortDef { nets: set })
-    }
-}
-
-/// Encoded in declaration order: `bounding_box`, `tags`, `ports`,
-/// `waypoint_count`, `primitives`, `params`, `outputs`.
-impl ccineud_util::io::Encode for ElementDef {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.bounding_box.encode(sink)?;
-        self.tags.encode(sink)?;
-        self.ports.encode(sink)?;
-        self.waypoint_count.encode(sink)?;
-        self.primitives.encode(sink)?;
-        self.params.encode(sink)?;
-        self.outputs.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for ElementDef {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
+        let tags = decoder.decode::<TagSet, C>(ctx)?;
+        if !Decoder::field(decoder, "ports")? {
+            return Err(CodecError::invalid("missing field `ports`"));
+        }
+        let ports = decoder.decode::<Vec<PortDef>, C>(ctx)?;
+        if !Decoder::field(decoder, "waypoint_count")? {
+            return Err(CodecError::invalid("missing field `waypoint_count`"));
+        }
+        let waypoint_count = decoder.decode::<u32, C>(ctx)?;
+        if !Decoder::field(decoder, "params")? {
+            return Err(CodecError::invalid("missing field `params`"));
+        }
+        let params = decoder.decode::<Vec<ParamDef>, C>(ctx)?;
+        let saved = ctx.replace_params_scope(&params, true);
+        let result =
+            (|| -> Result<(Vec<ElementPrimitive>, Vec<OutputDef>), CodecError<D::Source>> {
+                if !Decoder::field(decoder, "primitives")? {
+                    return Err(CodecError::invalid("missing field `primitives`"));
+                }
+                let primitives = decoder.decode::<Vec<ElementPrimitive>, C>(ctx)?;
+                if !Decoder::field(decoder, "outputs")? {
+                    return Err(CodecError::invalid("missing field `outputs`"));
+                }
+                let outputs = decoder.decode::<Vec<OutputDef>, C>(ctx)?;
+                Ok((primitives, outputs))
+            })();
+        ctx.restore_scope(saved);
+        let (primitives, outputs) = result?;
+        Decoder::end_struct(decoder)?;
         Ok(ElementDef {
-            bounding_box: BoundingBox::decode(source)?,
-            tags: TagSet::decode(source)?,
-            ports: Vec::<PortDef>::decode(source)?,
-            waypoint_count: u32::decode(source)?,
-            primitives: Vec::<ElementPrimitive>::decode(source)?,
-            params: Vec::<ParamDef>::decode(source)?,
-            outputs: Vec::<OutputDef>::decode(source)?,
+            bounding_box,
+            tags,
+            ports,
+            waypoint_count,
+            params,
+            primitives,
+            outputs,
         })
     }
-}
-
-/// Encoded in declaration order: `name`, `desc`, `one_line_model`, `model`.
-impl ccineud_util::io::Encode for ElementMeta {
-    fn encode<W: ccineud_util::io::Write + ?Sized>(
-        &self,
-        sink: &mut W,
-    ) -> Result<(), ccineud_util::io::Error<W::Err>> {
-        self.name.encode(sink)?;
-        self.desc.encode(sink)?;
-        self.one_line_model.encode(sink)?;
-        self.model.encode(sink)
-    }
-}
-
-impl ccineud_util::io::Decode for ElementMeta {
-    fn decode<R: ccineud_util::io::Read + ?Sized>(
-        source: &mut R,
-    ) -> Result<Self, ccineud_util::io::Error<R::Err>> {
-        Ok(ElementMeta {
-            name: RegistryId::<L10nKey>::decode(source)?,
-            desc: RegistryId::<L10nKey>::decode(source)?,
-            one_line_model: Option::decode(source)?,
-            model: Option::decode(source)?,
-        })
-    }
-}
-
-/// Encodes a `Vec<(InternalNet, InternalNet)>`: a `u32` count followed by the
-/// pairs in order. Like the other tuple vectors it has no tuple codec in
-/// `ccineud_util`, so the layout is spelled out here.
-fn encode_net_pairs<W: Write + ?Sized>(
-    pairs: &[(InternalNet, InternalNet)],
-    sink: &mut W,
-) -> Result<(), CodecError<W::Err>> {
-    let count = u32::try_from(pairs.len()).map_err(|_| CodecError::Unsupported)?;
-    count.encode(sink)?;
-    for (first, second) in pairs {
-        first.encode(sink)?;
-        second.encode(sink)?;
-    }
-    Ok(())
-}
-
-/// Reads a pair vector written by [`encode_net_pairs`].
-fn decode_net_pairs<R: Read + ?Sized>(
-    source: &mut R,
-) -> Result<Vec<(InternalNet, InternalNet)>, CodecError<R::Err>> {
-    let count = u32::decode(source)? as usize;
-    let mut pairs = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        pairs.push((InternalNet::decode(source)?, InternalNet::decode(source)?));
-    }
-    Ok(pairs)
 }
