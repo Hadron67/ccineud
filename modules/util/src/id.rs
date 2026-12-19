@@ -5,7 +5,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 
 /// A typed slot index into a [`Slab`](crate::Slab).
 ///
@@ -17,8 +17,11 @@ use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error};
 /// one would expect of an integer (`Copy`, `Ord`, `Hash`, …) are implemented
 /// by hand and hold for every `T`.
 #[repr(transparent)]
+#[derive(DeriveEncode, DeriveDecode)]
+#[codec(transparent)]
 pub struct Id<T> {
     index: u32,
+    #[codec(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -91,18 +94,6 @@ impl<T> fmt::Debug for Id<T> {
     }
 }
 
-impl<T, C: ?Sized> Encode<C> for Id<T> {
-    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
-        self.index.encode(encoder, ctx)
-    }
-}
-
-impl<T, C: ?Sized> Decode<C> for Id<T> {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
-        Ok(Id::new(u32::decode(decoder, ctx)?))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +136,14 @@ mod tests {
     #[test]
     fn debug_prints_the_index() {
         assert_eq!(format!("{:?}", Id::<Marker>::new(3)), "Id(3)");
+    }
+
+    #[test]
+    fn the_wire_form_is_the_raw_u32_index() {
+        use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+        let id = Id::<Marker>::new(7);
+        let bytes = id.to_bytes().expect("id encodes");
+        assert_eq!(bytes, 7u32.to_bytes().expect("u32 encodes"));
+        assert_eq!(Id::<Marker>::from_bytes(&bytes).expect("id decodes"), id);
     }
 }

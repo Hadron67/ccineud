@@ -8,11 +8,10 @@
 //! pack's model anchors.
 
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
-use ccineud_codec_macros::Encode as DeriveEncode;
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::registry::RegistryContext;
 
-use crate::expression::compile::Expected;
-use crate::expression::{Function, FunctionContext};
+use crate::expression::{Expected, Function, Scope, Type};
 use crate::load::ContentContext;
 
 use super::output::OutputDef;
@@ -34,17 +33,22 @@ use super::RegistryKey;
 /// [`crate::expression::ParamSource::LineLength`], which is the line length in
 /// metres. It can then return `length * coefficient`, or a constant; the engine
 /// does not require the result to be physically length-dependent.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: Scope)]
 pub struct Characteristics {
     /// Total series resistance, in ohm.
+    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub resistance: Function,
     /// Total series inductance, in henry.
+    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub l: Function,
     /// Total shunt capacitance, in farad.
+    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub shunt_capacitance: Function,
     /// Grounding resistance of each shunt-capacitor reference terminal, in ohm.
     ///
     /// Both endpoints use the same value.
+    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub grounding_resistance: Function,
 }
 
@@ -71,39 +75,7 @@ pub struct LineDef {
     pub characteristics: Characteristics,
 }
 
-impl<C: FunctionContext + ?Sized> Decode<C> for Characteristics {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_struct(decoder, "Characteristics")?;
-        if !Decoder::field(decoder, "resistance")? {
-            return Err(CodecError::invalid("missing field `resistance`"));
-        }
-        let resistance =
-            ctx.decode_function(decoder, Expected::Value(crate::expression::Type::F64))?;
-        if !Decoder::field(decoder, "l")? {
-            return Err(CodecError::invalid("missing field `l`"));
-        }
-        let l = ctx.decode_function(decoder, Expected::Value(crate::expression::Type::F64))?;
-        if !Decoder::field(decoder, "shunt_capacitance")? {
-            return Err(CodecError::invalid("missing field `shunt_capacitance`"));
-        }
-        let shunt_capacitance =
-            ctx.decode_function(decoder, Expected::Value(crate::expression::Type::F64))?;
-        if !Decoder::field(decoder, "grounding_resistance")? {
-            return Err(CodecError::invalid("missing field `grounding_resistance`"));
-        }
-        let grounding_resistance =
-            ctx.decode_function(decoder, Expected::Value(crate::expression::Type::F64))?;
-        Decoder::end_struct(decoder)?;
-        Ok(Characteristics {
-            resistance,
-            l,
-            shunt_capacitance,
-            grounding_resistance,
-        })
-    }
-}
-
-impl<C: FunctionContext + RegistryContext + ContentContext + ?Sized> Decode<C> for LineDef {
+impl<C: RegistryContext + ContentContext + ?Sized> Decode<C> for LineDef {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         Decoder::begin_struct(decoder, "LineDef")?;
         if !Decoder::field(decoder, "name")? {

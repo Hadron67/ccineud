@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::registry::{RegistryContext, RegistryId};
 
@@ -28,7 +27,8 @@ pub struct TagDef {
 /// Iteration order is insertion-defined and therefore not stable; code that
 /// hashes or serializes a tag set must sort the handles by index first
 /// ([`TagSet::sorted`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: RegistryContext)]
 pub struct TagSet(HashSet<RegistryId<TagDef>>);
 
 impl TagSet {
@@ -63,33 +63,5 @@ impl TagSet {
         let mut tags: Vec<RegistryId<TagDef>> = self.0.iter().copied().collect();
         tags.sort_by_key(|tag| tag.index());
         tags
-    }
-}
-
-impl<C: ?Sized> Encode<C> for TagSet {
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        ctx: &mut C,
-    ) -> Result<(), CodecError<E::Source>> {
-        let tags = self.sorted();
-        encoder.begin_seq(tags.len())?;
-        for tag in tags {
-            tag.encode(encoder, ctx)?;
-        }
-        encoder.end_seq()
-    }
-}
-
-impl<C: RegistryContext + ?Sized> Decode<C> for TagSet {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        let len = decoder.begin_seq()?;
-        let mut set = TagSet::new();
-        for _ in 0..len {
-            let tag = decoder.decode::<RegistryId<TagDef>, C>(ctx)?;
-            set.insert(tag);
-        }
-        decoder.end_seq()?;
-        Ok(set)
     }
 }

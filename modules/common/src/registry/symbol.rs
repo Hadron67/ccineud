@@ -18,15 +18,13 @@
 //! When a port group is merged, all its ports resolve to the anchor and
 //! direction of the main port; unmerged ports keep their own anchors.
 
-use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::registry::{RegistryContext, RegistryId};
 use ccineud_resources::shape::SymbolShape;
 use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
-use crate::expression::compile::Expected;
-use crate::expression::{Function, FunctionContext, Type};
+use crate::expression::{Expected, Function, Scope, Type};
 use crate::registry::model::ModelParam;
 
 use super::L10nKey;
@@ -37,7 +35,8 @@ use super::L10nKey;
 /// parts resolve through the localized table, and expression parts are
 /// evaluated and formatted. The expression language therefore never
 /// concatenates strings by itself.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: Scope + RegistryContext)]
 pub enum TextPart {
     /// Literal text.
     Literal(Str),
@@ -46,6 +45,7 @@ pub enum TextPart {
     /// Numeric expression formatted with a fixed number of decimals.
     Number {
         /// Single-output numeric program.
+        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
         expr: Function,
         /// Digits after the decimal point.
         decimals: u8,
@@ -53,6 +53,7 @@ pub enum TextPart {
     /// Text expression, inserted unchanged.
     Text {
         /// Single-output [`crate::expression::Value::Text`] program.
+        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::Text)))]
         expr: Function,
     },
 }
@@ -89,7 +90,9 @@ pub struct PortGroupDef {
 }
 
 /// One single-line diagram model of a [`crate::registry::ResourcePack`].
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(check = self.check_decode())]
 pub struct OneLineModelDef {
     /// Drawing table slot of this model's [`SymbolShape`].
     pub drawing: RegistryId<SymbolShape>,
@@ -107,122 +110,39 @@ pub struct OneLineModelDef {
     pub port_group_def: Vec<PortGroupDef>,
 }
 
-impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for TextPart {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_enum(decoder, "TextPart")?;
-        if Decoder::variant(decoder, "literal")?.is_some() {
-            let text = decoder.decode::<Str, C>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(TextPart::Literal(text));
+impl OneLineModelDef {
+    fn check_decode(&self) -> Result<(), &'static str> {
+        if self.ports.len() != self.port_group.len() || self.port_group_def.len() > self.ports.len()
+        {
+            return Err("port group table does not match the port list");
         }
-        if Decoder::variant(decoder, "l10n")?.is_some() {
-            let id = decoder.decode::<RegistryId<L10nKey>, C>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(TextPart::L10n(id));
-        }
-        if Decoder::variant(decoder, "number")?.is_some() {
-            Decoder::begin_struct(decoder, "Number")?;
-            if !Decoder::field(decoder, "expr")? {
-                return Err(CodecError::invalid("missing field `expr`"));
-            }
-            let expr = ctx.decode_function(decoder, Expected::Value(Type::F64))?;
-            if !Decoder::field(decoder, "decimals")? {
-                return Err(CodecError::invalid("missing field `decimals`"));
-            }
-            let decimals = decoder.decode::<u8, C>(ctx)?;
-            Decoder::end_struct(decoder)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(TextPart::Number { expr, decimals });
-        }
-        if Decoder::variant(decoder, "text")?.is_some() {
-            Decoder::begin_struct(decoder, "Text")?;
-            if !Decoder::field(decoder, "expr")? {
-                return Err(CodecError::invalid("missing field `expr`"));
-            }
-            let expr = ctx.decode_function(decoder, Expected::Value(Type::Text))?;
-            Decoder::end_struct(decoder)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(TextPart::Text { expr });
-        }
-        Decoder::end_enum(decoder)?;
-        Err(CodecError::invalid("unknown TextPart variant"))
-    }
-}
-
-impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for OneLineModelDef {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_struct(decoder, "OneLineModelDef")?;
-        if !Decoder::field(decoder, "drawing")? {
-            return Err(CodecError::invalid("missing field `drawing`"));
-        }
-        let drawing = decoder.decode::<RegistryId<SymbolShape>, C>(ctx)?;
-        if !Decoder::field(decoder, "labels")? {
-            return Err(CodecError::invalid("missing field `labels`"));
-        }
-        let labels = decoder.decode::<Vec<(Box<str>, TextLabel)>, C>(ctx)?;
-        if !Decoder::field(decoder, "ports")? {
-            return Err(CodecError::invalid("missing field `ports`"));
-        }
-        let ports = decoder.decode::<Vec<SymbolPort>, C>(ctx)?;
-        if !Decoder::field(decoder, "bounds")? {
-            return Err(CodecError::invalid("missing field `bounds`"));
-        }
-        let bounds = decoder.decode::<Rect, C>(ctx)?;
-        if !Decoder::field(decoder, "params")? {
-            return Err(CodecError::invalid("missing field `params`"));
-        }
-        let params = decoder.decode::<Vec<ModelParam>, C>(ctx)?;
-        if !Decoder::field(decoder, "port_group")? {
-            return Err(CodecError::invalid("missing field `port_group`"));
-        }
-        let port_group = decoder.decode::<Vec<u16>, C>(ctx)?;
-        if !Decoder::field(decoder, "port_group_def")? {
-            return Err(CodecError::invalid("missing field `port_group_def`"));
-        }
-        let port_group_def = decoder.decode::<Vec<PortGroupDef>, C>(ctx)?;
-        Decoder::end_struct(decoder)?;
-        if ports.len() != port_group.len() || port_group_def.len() > ports.len() {
-            return Err(CodecError::invalid(
-                "port group table does not match the port list",
-            ));
-        }
-        let mut used = vec![false; port_group_def.len()];
-        for (port_index, group) in port_group.iter().enumerate() {
+        let mut used = vec![false; self.port_group_def.len()];
+        for (port_index, group) in self.port_group.iter().enumerate() {
             let index = usize::from(*group);
-            if index >= port_group_def.len() {
-                return Err(CodecError::invalid("port group index is out of range"));
+            if index >= self.port_group_def.len() {
+                return Err("port group index is out of range");
             }
             used[index] = true;
-            if port_index == usize::from(port_group_def[index].main_port) {
+            if port_index == usize::from(self.port_group_def[index].main_port) {
                 continue;
             }
-            let main = usize::from(port_group_def[index].main_port);
-            if main >= ports.len() || port_group[main] != *group {
-                return Err(CodecError::invalid("port group main port is inconsistent"));
+            let main = usize::from(self.port_group_def[index].main_port);
+            if main >= self.ports.len() || self.port_group[main] != *group {
+                return Err("port group main port is inconsistent");
             }
         }
         if used.iter().any(|used| !used) {
-            return Err(CodecError::invalid("port group is unused"));
+            return Err("port group is unused");
         }
-        let mut names: Vec<&str> = Vec::with_capacity(params.len());
-        for param in &params {
+        let mut names: Vec<&str> = Vec::with_capacity(self.params.len());
+        for param in &self.params {
             if param.name.as_str().is_empty()
                 || names.iter().any(|name| *name == param.name.as_str())
             {
-                return Err(CodecError::invalid(
-                    "model parameter name is empty or duplicated",
-                ));
+                return Err("model parameter name is empty or duplicated");
             }
             names.push(param.name.as_str());
         }
-        Ok(OneLineModelDef {
-            drawing,
-            labels,
-            ports,
-            bounds,
-            params,
-            port_group,
-            port_group_def,
-        })
+        Ok(())
     }
 }

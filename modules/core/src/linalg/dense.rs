@@ -6,9 +6,11 @@
 //! analysis of mutual networks, interface Jacobians and `H_y`.
 
 use crate::field::Scalar;
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 
 /// Owned dense matrix, row-major and compact.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, DeriveEncode, DeriveDecode)]
+#[codec(check = self.check_shape())]
 pub struct Mat {
     /// Row count.
     pub(crate) rows: u32,
@@ -68,6 +70,15 @@ impl Mat {
             Some(Mat { rows, cols, data })
         } else {
             None
+        }
+    }
+
+    /// Checks that the stored data length matches the declared shape.
+    fn check_shape(&self) -> Result<(), &'static str> {
+        if self.data.len() == Mat::len_of(self.rows, self.cols).unwrap_or(usize::MAX) {
+            Ok(())
+        } else {
+            Err("matrix dimensions do not match its data")
         }
     }
 

@@ -35,7 +35,6 @@
 //! region additions or removals travel as ordinary `DocumentUpdate` values and
 //! are applied in order.
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::str::Str;
 
@@ -306,7 +305,8 @@ pub struct Frame {
 /// A column carries no severity: per-object tinting uses the separate
 /// [`ServerToClient::Diagnostics`] stream, which addresses the same objects and
 /// carries the severity.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(check = self.check_values())]
 pub struct FrameColumn {
     /// Object the values belong to.
     pub target: FrameTarget,
@@ -375,51 +375,11 @@ pub struct DiagnosticWire {
     pub target: Option<FrameTarget>,
 }
 
-/// Decodes `target`, `terminal_count` and `values` in declaration order and
-/// rejects a value list that is not six entries per terminal.
-impl<C: ?Sized> Decode<C> for FrameColumn {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        decoder.begin_struct("FrameColumn")?;
-        if !decoder.field("target")? {
-            return Err(CodecError::invalid("missing field `target`"));
+impl FrameColumn {
+    fn check_values(&self) -> Result<(), &'static str> {
+        if u64::from(self.terminal_count) * 6 != self.values.len() as u64 {
+            return Err("frame column values must be six per terminal");
         }
-        let target = decoder.decode::<FrameTarget, C>(ctx)?;
-        if !decoder.field("terminal_count")? {
-            return Err(CodecError::invalid("missing field `terminal_count`"));
-        }
-        let terminal_count = decoder.decode::<u32, C>(ctx)?;
-        if !decoder.field("values")? {
-            return Err(CodecError::invalid("missing field `values`"));
-        }
-        let values = decoder.decode::<Vec<f64>, C>(ctx)?;
-        decoder.end_struct()?;
-        if u64::from(terminal_count) * 6 != values.len() as u64 {
-            return Err(CodecError::invalid(
-                "frame column values must be six per terminal",
-            ));
-        }
-        Ok(FrameColumn {
-            target,
-            terminal_count,
-            values,
-        })
-    }
-}
-
-/// The codec has no blanket implementation for `Box<T>`; the frame payload
-/// field is boxed, so forward it to the inner [`Frame`].
-impl<C: ?Sized> Encode<C> for Box<Frame> {
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        ctx: &mut C,
-    ) -> Result<(), CodecError<E::Source>> {
-        self.as_ref().encode(encoder, ctx)
-    }
-}
-
-impl<C: ?Sized> Decode<C> for Box<Frame> {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Ok(Box::new(decoder.decode::<Frame, C>(ctx)?))
+        Ok(())
     }
 }

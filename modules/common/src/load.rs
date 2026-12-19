@@ -13,8 +13,7 @@ use ccineud_resources::registry::{
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::{Rect, Vec2};
 
-use crate::expression::compile::{self, Variable};
-use crate::expression::{decode_function_source, Function, FunctionContext, ParamSource, Type};
+use crate::expression::{Expected, ParamSource, Scope, ScopeView, Type, Variable};
 use crate::math::{BoundingBox, Vec3};
 use crate::registry::element::{ElementDef, ElementMeta};
 use crate::registry::line::LineDef;
@@ -195,33 +194,39 @@ impl RegistryContext for ResourceContext {
     }
 }
 
-impl FunctionContext for BehaviorContext {
-    fn decode_function<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        expected: compile::Expected,
-    ) -> Result<Function, CodecError<D::Source>> {
-        let scope = compile::Scope {
+impl Scope for BehaviorContext {
+    fn view(&self) -> ScopeView<'_> {
+        ScopeView {
             variables: &self.scope.variables,
             line_length: self.scope.line_length,
             merged: false,
-        };
-        decode_function_source(decoder, scope, expected)
+        }
+    }
+
+    fn is_source(&self) -> bool {
+        true
+    }
+
+    fn expected(&self) -> Option<Expected> {
+        None
     }
 }
 
-impl FunctionContext for ResourceContext {
-    fn decode_function<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        expected: compile::Expected,
-    ) -> Result<Function, CodecError<D::Source>> {
-        let scope = compile::Scope {
+impl Scope for ResourceContext {
+    fn view(&self) -> ScopeView<'_> {
+        ScopeView {
             variables: &self.scope.variables,
             line_length: self.scope.line_length,
             merged: false,
-        };
-        decode_function_source(decoder, scope, expected)
+        }
+    }
+
+    fn is_source(&self) -> bool {
+        true
+    }
+
+    fn expected(&self) -> Option<Expected> {
+        None
     }
 }
 
@@ -232,7 +237,7 @@ pub(crate) struct SavedScope {
 
 /// Context operations used while decoding content definitions whose
 /// expression fields see their own parameter declarations.
-pub(crate) trait ContentContext: FunctionContext {
+pub(crate) trait ContentContext: Scope {
     fn replace_params_scope(&mut self, params: &[ParamDef], line_length: bool) -> SavedScope;
     fn restore_scope(&mut self, saved: SavedScope);
 }

@@ -23,14 +23,14 @@
 //! [`crate::registry::bindings::ResourceBindings`] maps each model parameter to
 //! the owning element definition's parameter by name and type.
 
-use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::registry::{RegistryContext, RegistryId};
+use ccineud_resources::registry::RegistryId;
 use ccineud_util::str::Str;
 
 use crate::expression::Type;
 use crate::math::{BoundingBox, Vec3};
+use crate::registry::RegistryContext;
 
 /// One parameter declared by a model.
 ///
@@ -75,7 +75,9 @@ impl ModelPortId {
 }
 
 /// One 3D model metadata entry.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: RegistryContext)]
+#[codec(check = self.check_decode())]
 pub struct Model3DDef {
     /// Geometry table slot of this model's expanded mesh.
     pub geometry: RegistryId<ModelGeometry>,
@@ -107,62 +109,27 @@ impl Model3DDef {
     }
 }
 
-impl<C: RegistryContext + ?Sized> Decode<C> for Model3DDef {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_struct(decoder, "Model3DDef")?;
-        if !Decoder::field(decoder, "geometry")? {
-            return Err(CodecError::invalid("missing field `geometry`"));
-        }
-        let geometry = decoder.decode::<RegistryId<ModelGeometry>, C>(ctx)?;
-        if !Decoder::field(decoder, "port_defs")? {
-            return Err(CodecError::invalid("missing field `port_defs`"));
-        }
-        let port_defs = decoder.decode::<Vec<ModelPort>, C>(ctx)?;
-        if !Decoder::field(decoder, "external_ports")? {
-            return Err(CodecError::invalid("missing field `external_ports`"));
-        }
-        let external_ports = decoder.decode::<Vec<ModelPortId>, C>(ctx)?;
-        if !Decoder::field(decoder, "waypoint_ports")? {
-            return Err(CodecError::invalid("missing field `waypoint_ports`"));
-        }
-        let waypoint_ports = decoder.decode::<Vec<(ModelPortId, ModelPortId)>, C>(ctx)?;
-        if !Decoder::field(decoder, "params")? {
-            return Err(CodecError::invalid("missing field `params`"));
-        }
-        let params = decoder.decode::<Vec<ModelParam>, C>(ctx)?;
-        if !Decoder::field(decoder, "bounds")? {
-            return Err(CodecError::invalid("missing field `bounds`"));
-        }
-        let bounds = decoder.decode::<BoundingBox, C>(ctx)?;
-        Decoder::end_struct(decoder)?;
-
-        let port_count = port_defs.len();
+impl Model3DDef {
+    fn check_decode(&self) -> Result<(), &'static str> {
+        let port_count = self.port_defs.len();
         let valid = |id: &ModelPortId| (id.index() as usize) < port_count;
-        if !external_ports.iter().all(valid)
-            || !waypoint_ports
+        if !self.external_ports.iter().all(valid)
+            || !self
+                .waypoint_ports
                 .iter()
                 .all(|(input, output)| valid(input) && valid(output))
         {
-            return Err(CodecError::invalid("model port index is out of range"));
+            return Err("model port index is out of range");
         }
-        let mut names: Vec<&str> = Vec::with_capacity(params.len());
-        for param in &params {
+        let mut names: Vec<&str> = Vec::with_capacity(self.params.len());
+        for param in &self.params {
             if param.name.as_str().is_empty()
                 || names.iter().any(|name| *name == param.name.as_str())
             {
-                return Err(CodecError::invalid(
-                    "model parameter name is empty or duplicated",
-                ));
+                return Err("model parameter name is empty or duplicated");
             }
             names.push(param.name.as_str());
         }
-        Ok(Model3DDef {
-            geometry,
-            port_defs,
-            external_ports,
-            waypoint_ports,
-            params,
-            bounds,
-        })
+        Ok(())
     }
 }

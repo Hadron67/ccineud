@@ -4,7 +4,6 @@
 //! literals only. Expressions and localized text parts belong to the content
 //! layer and are attached to variants by their text element identities.
 
-use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::{Rgba, Vec2};
 
@@ -89,7 +88,8 @@ pub enum DrawInst {
 }
 
 /// The drawing content of one SVG file.
-#[derive(Clone, Debug, Default, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(check = self.check_branches())]
 pub struct SymbolShape {
     /// Instructions in replay order.
     pub draw_insts: Vec<DrawInst>,
@@ -128,20 +128,13 @@ fn branches_are_forward_at_boundaries(draw_insts: &[DrawInst]) -> bool {
     true
 }
 
-impl<C: ?Sized> Decode<C> for SymbolShape {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_struct(decoder, "SymbolShape")?;
-        if !Decoder::field(decoder, "draw_insts")? {
-            return Err(CodecError::invalid("missing field `draw_insts`"));
+impl SymbolShape {
+    fn check_branches(&self) -> Result<(), &'static str> {
+        if branches_are_forward_at_boundaries(&self.draw_insts) {
+            Ok(())
+        } else {
+            Err("conditional branch jumps outside a forward instruction boundary")
         }
-        let draw_insts = decoder.decode::<Vec<DrawInst>, C>(ctx)?;
-        Decoder::end_struct(decoder)?;
-        if !branches_are_forward_at_boundaries(&draw_insts) {
-            return Err(CodecError::invalid(
-                "conditional branch jumps outside a forward instruction boundary",
-            ));
-        }
-        Ok(SymbolShape { draw_insts })
     }
 }
 

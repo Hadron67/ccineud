@@ -16,12 +16,13 @@
 //! same way.
 
 use crate::field::Complex64;
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 
 use super::spec::{ElementPlan, ElementSpec, PlanCtx, SourceColumn, StampCtx, TerminalSpec};
 use super::{Channel, Coefficients};
 
 /// Whether an independent source imposes a voltage or a current.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum SourceForm {
     /// Ideal voltage source: $V(a) - V(b) = z$.
     Voltage,

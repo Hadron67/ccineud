@@ -43,6 +43,7 @@
 //! element knows the node of each of its terminals. The edit layer maintains
 //! both, and the structural check verifies they agree.
 
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 pub mod ctx;
 pub mod element;
 pub mod interface;
@@ -144,7 +145,9 @@ pub(crate) mod test_support {
 /// The DC channel is the AC channel with $\omega = 0$ restricted to the reals.
 /// Both channels exist for every island; a block that is structurally zero can
 /// be skipped (see the compilation layer).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, DeriveEncode, DeriveDecode,
+)]
 #[repr(u8)]
 pub enum Channel {
     /// Real-valued DC channel.

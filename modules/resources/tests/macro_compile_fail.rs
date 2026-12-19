@@ -44,14 +44,15 @@ fn rejected_types_and_attributes_fail_to_compile() {
             "empty tuple structs have no unambiguous structure",
         ),
         ("union.rs", "do not support unions"),
+        ("duplicate_ctx.rs", "duplicate `codec(encode_ctx)` option"),
+        ("ctx_conflict.rs", "conflicting `codec(ctx)`"),
         (
-            "duplicate_ctx.rs",
-            "duplicate or conflicting context attribute",
+            "transparent_multiple.rs",
+            "transparent struct requires exactly one non-skipped field",
         ),
-        (
-            "ctx_conflict.rs",
-            "duplicate or conflicting context attribute",
-        ),
+        ("skip_without_default.rs", "Default"),
+        ("check_not_result.rs", "mismatched types"),
+        ("duplicate_check.rs", "duplicate `codec(check)` option"),
     ];
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (name, expected) in cases {

@@ -100,8 +100,86 @@ impl Type {
     }
 }
 
+/// One visible name an expression may read.
+#[derive(Clone, Debug)]
+pub struct Variable {
+    /// Name as written in source.
+    pub name: Box<str>,
+    /// Static type of the value.
+    pub typ: Type,
+    /// Where the owner gets the value from.
+    pub source: ParamSource,
+}
+
+/// Names and special forms visible to one expression field.
+pub struct ScopeView<'a> {
+    /// Ordinary names, in lookup order.
+    pub variables: &'a [Variable],
+    /// Whether the line length is visible as `length`.
+    pub line_length: bool,
+    /// Whether `merged(group)` is a legal predicate form.
+    pub merged: bool,
+}
+
+/// Result type the owner's field expects.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Expected {
+    /// A particular scalar, matrix-free field type.
+    Value(Type),
+    /// Any single real matrix.
+    Matrix,
+}
+
+/// A scope an expression field is decoded in.
+///
+/// The trait is implemented by the content loading contexts. Binary contexts
+/// use `()`, which declares itself as not reading source text.
+pub trait Scope {
+    /// Current visible variables, `length` and `merged` flags.
+    fn view(&self) -> ScopeView<'_>;
+    /// Whether [`Function`] is encoded as source text (YAML); otherwise it is
+    /// a compiled program (binary).
+    fn is_source(&self) -> bool;
+    /// Expected result type for a source expression; binary contexts do not
+    /// provide one.
+    fn expected(&self) -> Option<Expected>;
+}
+
+impl Scope for () {
+    fn view(&self) -> ScopeView<'_> {
+        ScopeView {
+            variables: &[],
+            line_length: false,
+            merged: false,
+        }
+    }
+
+    fn is_source(&self) -> bool {
+        false
+    }
+
+    fn expected(&self) -> Option<Expected> {
+        None
+    }
+}
+
+impl<C: Scope + ?Sized> Scope for (&mut C, Expected) {
+    fn view(&self) -> ScopeView<'_> {
+        self.0.view()
+    }
+
+    fn is_source(&self) -> bool {
+        self.0.is_source()
+    }
+
+    fn expected(&self) -> Option<Expected> {
+        Some(self.1)
+    }
+}
+
 /// One runtime value an expression can produce or read.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(check = self.check_matrix())]
 pub enum Value {
     /// Double-precision real.
     F64(f64),
@@ -149,6 +227,19 @@ impl Value {
             Value::U32(value) => Some(f64::from(*value)),
             Value::Bool(_) | Value::Text(_) | Value::Matrix { .. } => None,
         }
+    }
+
+    /// Checks the matrix payload length against the declared shape.
+    fn check_matrix(&self) -> Result<(), &'static str> {
+        if let Value::Matrix { rows, cols, data } = self {
+            let expected = usize::from(*rows)
+                .checked_mul(usize::from(*cols))
+                .ok_or("matrix shape overflows usize")?;
+            if data.len() != expected {
+                return Err("matrix data length does not match its shape");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1315,85 +1406,8 @@ impl fmt::Display for ExprError {
     }
 }
 
-impl<C: ?Sized> Decode<C> for Value {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_enum(decoder, "Value")?;
-        if Decoder::variant(decoder, "f64")?.is_some() {
-            let value = decoder.decode::<f64, C>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(Value::F64(value));
-        }
-        if Decoder::variant(decoder, "i32")?.is_some() {
-            let value = decoder.decode::<i32, C>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(Value::I32(value));
-        }
-        if Decoder::variant(decoder, "u32")?.is_some() {
-            let value = decoder.decode::<u32, C>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(Value::U32(value));
-        }
-        if Decoder::variant(decoder, "bool")?.is_some() {
-            let value = decoder.decode::<bool, C>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(Value::Bool(value));
-        }
-        if Decoder::variant(decoder, "text")?.is_some() {
-            let value = decoder.decode::<Box<str>, C>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(Value::Text(value));
-        }
-        if Decoder::variant(decoder, "matrix")?.is_some() {
-            Decoder::begin_struct(decoder, "Matrix")?;
-            if !Decoder::field(decoder, "rows")? {
-                return Err(CodecError::invalid("missing field `rows`"));
-            }
-            let rows = decoder.decode::<u16, C>(ctx)?;
-            if !Decoder::field(decoder, "cols")? {
-                return Err(CodecError::invalid("missing field `cols`"));
-            }
-            let cols = decoder.decode::<u16, C>(ctx)?;
-            if !Decoder::field(decoder, "data")? {
-                return Err(CodecError::invalid("missing field `data`"));
-            }
-            let data = decoder.decode::<Vec<f64>, C>(ctx)?;
-            Decoder::end_struct(decoder)?;
-            Decoder::end_enum(decoder)?;
-            let expected = usize::from(rows)
-                .checked_mul(usize::from(cols))
-                .ok_or_else(|| CodecError::invalid("matrix shape overflows usize"))?;
-            if data.len() != expected {
-                return Err(CodecError::invalid(
-                    "matrix data length does not match its shape",
-                ));
-            }
-            return Ok(Value::Matrix { rows, cols, data });
-        }
-        Decoder::end_enum(decoder)?;
-        Err(CodecError::invalid("unknown Value variant"))
-    }
-}
-
-/// Context-specific decoding of an expression field.
-pub(crate) trait FunctionContext {
-    /// Reads one expression in the context's scope with the expected result.
-    fn decode_function<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        expected: compile::Expected,
-    ) -> Result<Function, CodecError<D::Source>>;
-}
-
-pub(crate) fn decode_function_source<D: Decoder>(
-    decoder: &mut D,
-    scope: compile::Scope<'_>,
-    expected: compile::Expected,
-) -> Result<Function, CodecError<D::Source>> {
-    let source = decoder.str()?;
-    compile::compile(&source, scope, expected).map_err(|error| CodecError::invalid(error.message))
-}
-
-pub(crate) fn decode_compiled_function<D: Decoder>(
+/// Reads a compiled [`Function`] program from the backend.
+fn decode_compiled_function<D: Decoder>(
     decoder: &mut D,
 ) -> Result<Function, CodecError<D::Source>> {
     Decoder::begin_struct(decoder, "Function")?;
@@ -1414,12 +1428,17 @@ pub(crate) fn decode_compiled_function<D: Decoder>(
     Ok(function)
 }
 
-impl FunctionContext for () {
-    fn decode_function<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        _expected: compile::Expected,
-    ) -> Result<Function, CodecError<D::Source>> {
-        decode_compiled_function(decoder)
+impl<C: Scope + ?Sized> Decode<C> for Function {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        if ctx.is_source() {
+            let expected = ctx
+                .expected()
+                .ok_or_else(|| CodecError::invalid("expression is missing an expected type"))?;
+            let source = decoder.str()?;
+            compile::compile(&source, ctx.view(), expected)
+                .map_err(|error| CodecError::invalid(error.message))
+        } else {
+            decode_compiled_function(decoder)
+        }
     }
 }

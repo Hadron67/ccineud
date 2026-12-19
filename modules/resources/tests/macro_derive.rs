@@ -140,9 +140,9 @@ impl Decode<Outer> for OuterLeaf {
 }
 
 #[derive(DeriveEncode)]
-#[encode_context(Outer)]
+#[codec(encode_ctx = Outer)]
 struct EncodeWithContext {
-    #[encode_ctx(Inner = { ctx.log.push("first"); &mut ctx.inner })]
+    #[codec(encode_ctx = ctx => { ctx.log.push("first"); &mut ctx.inner })]
     first: InnerLeaf,
     second: OuterLeaf,
 }
@@ -165,10 +165,10 @@ fn encode_context_is_scoped_to_the_field_and_mutations_are_visible() {
 }
 
 #[derive(DeriveDecode)]
-#[decode_context(Outer)]
+#[codec(decode_ctx = Outer)]
 #[allow(dead_code)]
 struct DecodeWithContext {
-    #[decode_ctx(Inner = { ctx.log.push("first"); &mut ctx.inner })]
+    #[codec(decode_ctx = ctx => { ctx.log.push("first"); &mut ctx.inner })]
     first: InnerLeaf,
     second: OuterLeaf,
 }
@@ -199,10 +199,10 @@ fn decode_context_is_scoped_to_the_field_and_mutations_are_visible() {
 }
 
 #[derive(DeriveEncode, DeriveDecode)]
-#[encode_context(Outer)]
-#[decode_context(Outer)]
+#[codec(encode_ctx = Outer)]
+#[codec(decode_ctx = Outer)]
 struct Shorthand {
-    #[ctx(Inner = { ctx.log.push("first"); &mut ctx.inner })]
+    #[codec(ctx = ctx => { ctx.log.push("first"); &mut ctx.inner })]
     first: InnerLeaf,
     second: OuterLeaf,
 }
@@ -234,11 +234,11 @@ fn ctx_shorthand_applies_to_both_directions() {
 }
 
 #[derive(DeriveEncode, DeriveDecode)]
-#[encode_context(Outer)]
-#[decode_context(Outer)]
+#[codec(encode_ctx = Outer)]
+#[codec(decode_ctx = Outer)]
 struct SeparateContexts {
-    #[encode_ctx(Inner = { ctx.log.push("first"); &mut ctx.inner })]
-    #[decode_ctx(Inner = { ctx.log.push("first"); &mut ctx.inner })]
+    #[codec(encode_ctx = ctx => { ctx.log.push("first"); &mut ctx.inner })]
+    #[codec(decode_ctx = ctx => { ctx.log.push("first"); &mut ctx.inner })]
     first: InnerLeaf,
     second: OuterLeaf,
 }
@@ -307,10 +307,11 @@ impl Decode<DecInner> for DualLeaf {
 }
 
 #[derive(DeriveEncode, DeriveDecode)]
-#[encode_context(DualOuter)]
-#[decode_context(DualOuter)]
+#[codec(encode_ctx = DualOuter)]
+#[codec(decode_ctx = DualOuter)]
 struct ShorthandDual {
-    #[ctx(EncInner = { ctx.log.push("enc-expr"); &mut ctx.enc }; DecInner = { ctx.log.push("dec-expr"); &mut ctx.dec })]
+    #[codec(encode_ctx = ctx => { ctx.log.push("enc-expr"); &mut ctx.enc })]
+    #[codec(decode_ctx = ctx => { ctx.log.push("dec-expr"); &mut ctx.dec })]
     leaf: DualLeaf,
 }
 

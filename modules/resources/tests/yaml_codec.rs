@@ -26,13 +26,13 @@ struct Basic {
 #[derive(Debug, PartialEq, DeriveDecode)]
 struct WithDefault {
     present: u32,
-    #[default(41)]
+    #[codec(default = 41)]
     absent: u32,
 }
 
 #[derive(Debug, PartialEq, DeriveDecode)]
 struct WithOption {
-    #[default(None)]
+    #[codec(default = None)]
     optional: Option<String>,
 }
 

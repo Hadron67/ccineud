@@ -1,5 +1,7 @@
 //! Implementations for primitive scalars and common containers.
 
+use std::collections::HashSet;
+
 use crate::{Decode, Decoder, Encode, Encoder, Error};
 
 macro_rules! scalar_impl {
@@ -52,9 +54,15 @@ impl<C: ?Sized> Decode<C> for String {
     }
 }
 
-impl<C: ?Sized> Encode<C> for Box<str> {
-    fn encode<E: Encoder>(&self, encoder: &mut E, _ctx: &mut C) -> Result<(), Error<E::Source>> {
-        encoder.str(self)
+impl<C: ?Sized, T: Encode<C> + ?Sized> Encode<C> for Box<T> {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        (**self).encode(encoder, ctx)
+    }
+}
+
+impl<C: ?Sized, T: Decode<C>> Decode<C> for Box<T> {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        Ok(Box::new(decoder.decode::<T, C>(ctx)?))
     }
 }
 
@@ -161,15 +169,33 @@ impl<C: ?Sized, T: Decode<C>, const N: usize> Decode<C> for [T; N] {
     }
 }
 
-impl<C: ?Sized, T: Encode<C>> Encode<C> for Box<[T]> {
-    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
-        self.as_ref().encode(encoder, ctx)
-    }
-}
-
 impl<C: ?Sized, T: Decode<C>> Decode<C> for Box<[T]> {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
         Ok(Vec::<T>::decode(decoder, ctx)?.into_boxed_slice())
+    }
+}
+
+impl<C: ?Sized, T: Encode<C> + Eq + std::hash::Hash + Ord> Encode<C> for HashSet<T> {
+    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
+        let mut items: Vec<&T> = self.iter().collect();
+        items.sort();
+        encoder.begin_seq(items.len())?;
+        for item in items {
+            item.encode(encoder, ctx)?;
+        }
+        encoder.end_seq()
+    }
+}
+
+impl<C: ?Sized, T: Decode<C> + Eq + std::hash::Hash> Decode<C> for HashSet<T> {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, Error<D::Source>> {
+        let len = decoder.begin_seq()?;
+        let mut items = HashSet::with_capacity(len.min(4096));
+        for _ in 0..len {
+            items.insert(decoder.decode::<T, C>(ctx)?);
+        }
+        decoder.end_seq()?;
+        Ok(items)
     }
 }
 

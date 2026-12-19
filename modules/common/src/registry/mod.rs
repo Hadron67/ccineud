@@ -60,7 +60,7 @@ use symbol::OneLineModelDef;
 use tag::{TagDef, TagSet};
 use tile::{MapPreset, MapRegion, TileRegistry, TileSource};
 
-use crate::expression::{Function, FunctionContext, ParamSource, Type};
+use crate::expression::{Function, ParamSource, Scope, Type};
 use crate::load::ContentContext;
 
 /// Version of the [`BehaviorPack`] schema. It is bumped whenever a table layout
@@ -101,10 +101,13 @@ impl L10nKey {
 /// while a [`RegistryId`] index is only meaningful inside one built registry.
 /// Equality, ordering and hashing use the text of the key, so a static key and a
 /// decoded key with the same text are interchangeable.
+#[derive(DeriveEncode)]
+#[codec(transparent)]
 pub struct RegistryKey<T> {
     /// Stable key string.
     key: Str,
     /// Type tag only; ownership is the registry's.
+    #[codec(skip)]
     _marker: PhantomData<T>,
 }
 
@@ -330,7 +333,9 @@ impl ContentHasher {
 /// lines, tags, tiles, presets, parameters and outputs) through [`RegistryKey`].
 /// These are opaque stable strings here: the server never resolves them against a
 /// [`ResourcePack`].
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: RegistryContext + ContentContext)]
+#[codec(check = self.check_decode())]
 pub struct BehaviorPack {
     /// Behavior-pack schema version.
     pub schema: u16,
@@ -1142,7 +1147,9 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// `one_line_model`/`model` references, which must exist in those tables.
 /// Resource loading never reads a behavior pack or constructs
 /// [`bindings::ResourceBindings`].
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(check = self.check_decode())]
 pub struct ResourcePack {
     /// Localization entries referenced by behavior definitions and element
     /// metadata.
@@ -1162,65 +1169,21 @@ pub struct ResourcePack {
     pub model_geometry: Registry<ModelGeometry>,
 }
 
-impl<C: FunctionContext + RegistryContext + ContentContext + ?Sized> Decode<C> for BehaviorPack
-where
-    TileSource: Decode<C>,
-{
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_struct(decoder, "BehaviorPack")?;
-        if !Decoder::field(decoder, "schema")? {
-            return Err(CodecError::invalid("missing field `schema`"));
+impl BehaviorPack {
+    fn check_decode(&self) -> Result<(), &'static str> {
+        if self.schema != SCHEMA_VERSION {
+            return Err("behavior pack schema version does not match");
         }
-        let schema = decoder.decode::<u16, C>(ctx)?;
-        if !Decoder::field(decoder, "content_hash")? {
-            return Err(CodecError::invalid("missing field `content_hash`"));
-        }
-        let content_hash = decoder.decode::<ContentHash, C>(ctx)?;
-        if !Decoder::field(decoder, "tag")? {
-            return Err(CodecError::invalid("missing field `tag`"));
-        }
-        let tag = decoder.decode::<Registry<TagDef>, C>(ctx)?;
-        if !Decoder::field(decoder, "tiles")? {
-            return Err(CodecError::invalid("missing field `tiles`"));
-        }
-        let tiles = decoder.decode::<TileRegistry, C>(ctx)?;
-        if !Decoder::field(decoder, "map_preset")? {
-            return Err(CodecError::invalid("missing field `map_preset`"));
-        }
-        let map_preset = decoder.decode::<Registry<MapPreset>, C>(ctx)?;
-        if !Decoder::field(decoder, "element_def")? {
-            return Err(CodecError::invalid("missing field `element_def`"));
-        }
-        let element_def = decoder.decode::<Registry<ElementDef>, C>(ctx)?;
-        if !Decoder::field(decoder, "line_def")? {
-            return Err(CodecError::invalid("missing field `line_def`"));
-        }
-        let line_def = decoder.decode::<Registry<LineDef>, C>(ctx)?;
-        Decoder::end_struct(decoder)?;
-        if schema != SCHEMA_VERSION {
-            return Err(CodecError::invalid(
-                "behavior pack schema version does not match",
-            ));
-        }
-        let pack = BehaviorPack {
-            schema,
-            content_hash,
-            tag,
-            tiles,
-            map_preset,
-            element_def,
-            line_def,
-        };
-        let tag_count = pack.tag.len() as u32;
+        let tag_count = self.tag.len() as u32;
         let tags_ok = |set: &TagSet| set.sorted().iter().all(|id| id.index() < tag_count);
-        let mut valid = pack.tiles.iter().all(|(_, tile)| tags_ok(&tile.def.tags));
-        valid &= pack
+        let mut valid = self.tiles.iter().all(|(_, tile)| tags_ok(&tile.def.tags));
+        valid &= self
             .element_def
             .iter()
             .all(|(_, element)| tags_ok(&element.tags));
-        valid &= pack.line_def.iter().all(|(_, line)| tags_ok(&line.tags));
-        let state_count = pack.tiles.state_count();
-        for (_, preset) in pack.map_preset.iter() {
+        valid &= self.line_def.iter().all(|(_, line)| tags_ok(&line.tags));
+        let state_count = self.tiles.state_count();
+        for (_, preset) in self.map_preset.iter() {
             for region in &preset.regions {
                 if let TileSource::Fixed(state) = region.source {
                     valid &= state.index() < state_count;
@@ -1228,67 +1191,31 @@ where
             }
         }
         if !valid {
-            return Err(CodecError::invalid(
-                "behavior pack references are inconsistent",
-            ));
+            return Err("behavior pack references are inconsistent");
         }
-        Ok(pack)
+        Ok(())
     }
 }
 
-impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for ResourcePack {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_struct(decoder, "ResourcePack")?;
-        if !Decoder::field(decoder, "l10n")? {
-            return Err(CodecError::invalid("missing field `l10n`"));
-        }
-        let l10n = decoder.decode::<Registry<L10nKey>, C>(ctx)?;
-        if !Decoder::field(decoder, "element_meta")? {
-            return Err(CodecError::invalid("missing field `element_meta`"));
-        }
-        let element_meta = decoder.decode::<Registry<ElementMeta>, C>(ctx)?;
-        if !Decoder::field(decoder, "one_line_model")? {
-            return Err(CodecError::invalid("missing field `one_line_model`"));
-        }
-        let one_line_model = decoder.decode::<Registry<OneLineModelDef>, C>(ctx)?;
-        if !Decoder::field(decoder, "model")? {
-            return Err(CodecError::invalid("missing field `model`"));
-        }
-        let model = decoder.decode::<Registry<Model3DDef>, C>(ctx)?;
-        if !Decoder::field(decoder, "symbol_shape")? {
-            return Err(CodecError::invalid("missing field `symbol_shape`"));
-        }
-        let symbol_shape = decoder.decode::<Registry<SymbolShape>, C>(ctx)?;
-        if !Decoder::field(decoder, "model_geometry")? {
-            return Err(CodecError::invalid("missing field `model_geometry`"));
-        }
-        let model_geometry = decoder.decode::<Registry<ModelGeometry>, C>(ctx)?;
-        Decoder::end_struct(decoder)?;
-        let pack = ResourcePack {
-            l10n,
-            element_meta,
-            one_line_model,
-            model,
-            symbol_shape,
-            model_geometry,
-        };
-        let l10n_len = pack.l10n.len() as u32;
-        let shape_len = pack.symbol_shape.len() as u32;
-        let geometry_len = pack.model_geometry.len() as u32;
+impl ResourcePack {
+    fn check_decode(&self) -> Result<(), &'static str> {
+        let l10n_len = self.l10n.len() as u32;
+        let shape_len = self.symbol_shape.len() as u32;
+        let geometry_len = self.model_geometry.len() as u32;
         let l10n_ok = |id: RegistryId<L10nKey>| id.index() < l10n_len;
         let mut valid = true;
-        for (_, meta) in pack.element_meta.iter() {
+        for (_, meta) in self.element_meta.iter() {
             valid &= l10n_ok(meta.name) && l10n_ok(meta.desc);
             if let Some(key) = &meta.one_line_model {
-                valid &= pack.one_line_model.find(key.as_str()).is_some();
+                valid &= self.one_line_model.find(key.as_str()).is_some();
             }
             if let Some(key) = &meta.model {
-                valid &= pack.model.find(key.as_str()).is_some();
+                valid &= self.model.find(key.as_str()).is_some();
             }
         }
-        for (_, model) in pack.one_line_model.iter() {
+        for (_, model) in self.one_line_model.iter() {
             valid &= model.drawing.index() < shape_len;
-            let Some(shape) = pack.symbol_shape.get(model.drawing) else {
+            let Some(shape) = self.symbol_shape.get(model.drawing) else {
                 valid = false;
                 continue;
             };
@@ -1310,15 +1237,13 @@ impl<C: FunctionContext + RegistryContext + ?Sized> Decode<C> for ResourcePack {
                 _ => true,
             });
         }
-        for (_, model) in pack.model.iter() {
+        for (_, model) in self.model.iter() {
             valid &= model.geometry.index() < geometry_len;
         }
         if !valid {
-            return Err(CodecError::invalid(
-                "resource pack references are inconsistent",
-            ));
+            return Err("resource pack references are inconsistent");
         }
-        Ok(pack)
+        Ok(())
     }
 }
 
@@ -1352,16 +1277,6 @@ pub enum ContentIssueCode {
     BadPreset,
     /// The content hash does not match a freshly recomputed one.
     HashMismatch,
-}
-
-impl<T, C: ?Sized> Encode<C> for RegistryKey<T> {
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        _ctx: &mut C,
-    ) -> Result<(), CodecError<E::Source>> {
-        encoder.str(self.as_str())
-    }
 }
 
 impl<T, C: RegistryContext + ?Sized> Decode<C> for RegistryKey<T> {
@@ -1679,6 +1594,25 @@ mod tests {
             primitive,
             ElementPrimitive::Ground { net, .. } if *net == InternalNet::new(3)
         )));
+    }
+
+    #[test]
+    fn port_defs_and_tag_sets_round_trip_with_sorted_wire_order() {
+        use super::element::{InternalNet, PortDef};
+        use ccineud_resources::registry::RegistryId;
+
+        let mut port = PortDef::default();
+        port.nets.insert(InternalNet::new(5));
+        port.nets.insert(InternalNet::new(1));
+        let bytes = port.to_bytes().expect("port encodes");
+        assert_eq!(PortDef::from_bytes(&bytes).expect("port decodes"), port);
+
+        let mut tags = TagSet::new();
+        tags.insert(RegistryId::new(4));
+        tags.insert(RegistryId::new(0));
+        let bytes = tags.to_bytes().expect("tags encode");
+        assert_eq!(TagSet::from_bytes(&bytes).expect("tags decode"), tags);
+        assert_eq!(bytes, vec![2, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
     }
 
     #[test]

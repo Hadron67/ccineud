@@ -101,6 +101,7 @@
 //! own netlist is compacted through
 //! [`Circuit::compact`](crate::world::Circuit::compact).
 
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
 use ccineud_util::set::Set;
 use ccineud_util::slab::Slab;
@@ -109,7 +110,7 @@ use super::element::{ElementData, ElementOp};
 use super::spec::ElementSpec;
 
 /// One node of the netlist.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Node {
     /// Terminals attached to this node, in ascending `(element, terminal)` order.
     pub terminals: Set<ElementTerminal>,
@@ -128,7 +129,7 @@ impl Default for Node {
 }
 
 /// One element of the netlist.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, DeriveEncode, DeriveDecode)]
 pub struct Element {
     /// Node of each terminal; `None` means "not connected yet" and is only
     /// legal between edits (the compiler instantiates a private node).
@@ -148,7 +149,7 @@ impl Element {
 ///
 /// `terminal_id` is the index into `Element::terminals`; it is the identity of
 /// the terminal inside its element.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, DeriveEncode, DeriveDecode)]
 pub struct ElementTerminal {
     /// Element the terminal belongs to.
     pub element_id: Id<Element>,
@@ -189,7 +190,7 @@ impl Remap {
 }
 
 /// The editable netlist.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, DeriveEncode, DeriveDecode)]
 pub struct Netlist {
     /// Node arena.
     pub(crate) nodes: Slab<Node>,

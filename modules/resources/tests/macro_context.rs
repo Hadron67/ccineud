@@ -57,13 +57,14 @@ impl Decode<OuterCtx> for OuterVal {
 }
 
 #[derive(DeriveDecode)]
-#[decode_context(OuterCtx)]
+#[codec(decode_ctx = OuterCtx)]
 #[allow(dead_code)]
 struct ContextRecord {
-    #[decode_ctx(InnerCtx = { ctx.log.push("expr"); &mut ctx.inner })]
+    #[codec(decode_ctx = ctx => { ctx.log.push("expr"); &mut ctx.inner })]
     first: InnerVal,
     second: OuterVal,
-    #[default({ ctx.defaults += 1; ctx.log.push("default"); 55 })]
+    #[codec(decode_ctx = ctx => &mut *ctx)]
+    #[codec(default = { ctx.defaults += 1; ctx.log.push("default"); 55 })]
     third: u32,
 }
 
@@ -120,10 +121,10 @@ impl Decode<DualOuter> for DualVal {
 }
 
 #[derive(DeriveDecode)]
-#[decode_context(DualOuter)]
+#[codec(decode_ctx = DualOuter)]
 #[allow(dead_code)]
 struct DualRecord {
-    #[decode_ctx(DualOuter = { ctx.log.push("dual"); ctx })]
+    #[codec(decode_ctx = ctx => { ctx.log.push("dual"); ctx })]
     value: DualVal,
 }
 
@@ -138,7 +139,7 @@ fn decode_ctx_can_reborrow_the_outer_context() {
 fn option_missing_without_default_fails_but_default_none_succeeds() {
     #[derive(Debug, DeriveDecode)]
     struct OptDefault {
-        #[default(None)]
+        #[codec(default = None)]
         value: Option<u32>,
     }
     let mut ctx = ();

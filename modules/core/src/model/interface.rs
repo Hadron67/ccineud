@@ -63,6 +63,7 @@
 //! Jacobians are analytic; the unit tests in [`crate::interface`] compare them
 //! with central differences.
 
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use std::f64::consts::TAU;
 
 use crate::field::Complex64;
@@ -225,7 +226,7 @@ fn real_at(buffer: &[f64], index: usize) -> f64 {
 /// $\theta_k = -2\pi k/n$. `freq_weight` only weights this machine in the
 /// reference-frequency average. Output columns are `delta`, `Omega`, `omega_e`,
 /// `P_e` and `Q_e`, with `P_e` measured as power leaving the machine.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Generator {
     /// Number of stator phases.
     pub n: u32,
@@ -564,7 +565,7 @@ pub(super) fn generator_outputs<'a>(generator: &Generator, ctx: OutputCtx<'a>) -
 /// $z_k = -\operatorname{sat}(2S_k^{\ast}/U_k^{\ast}, i_{\max})$ with $S_k = P/n + jQ_{\text{ref}}/n$; the DC
 /// row is $i_{\text{dc}} = -(P - P_{\text{loss}})/U_{\text{dc}}$. Output columns are `P`, `Q`, `U_dc`,
 /// `I_d` and `x_I`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Vsc {
     /// Number of AC phases.
     pub n: u32,
@@ -889,7 +890,7 @@ fn ratio_sensitivities(
 /// $Q_{\text{ac}} = -|U_d I_d|\tan\varphi < 0$; a converter always absorbs
 /// reactive power. Output columns are $\alpha$, $\gamma$, $U_d$, $I_d$,
 /// $P_{\text{ac}}$ and $Q_{\text{ac}}$.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Lcc {
     /// Number of valve-side phases.
     pub n: u32,

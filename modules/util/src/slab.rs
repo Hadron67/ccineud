@@ -6,6 +6,8 @@
 
 use core::fmt;
 
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+
 /// One slot of a [`Slab`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry<T> {
@@ -318,6 +320,48 @@ impl<T> Slab<T> {
         self.free_head = None;
         self.len = next;
         map
+    }
+}
+
+impl<T, C: ?Sized> Encode<C> for Slab<T>
+where
+    T: Encode<C>,
+{
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        let count = u32::try_from(self.capacity())
+            .map_err(|_| CodecError::unsupported("slab capacity exceeds u32"))?;
+        encoder.begin_seq(count as usize)?;
+        for index in 0..count {
+            let slot = match self.entry(index) {
+                Some(Entry::Occupied { value }) => Some(value),
+                Some(Entry::Vacant { .. }) => None,
+                None => return Err(CodecError::invalid("slab slot is missing")),
+            };
+            slot.encode(encoder, ctx)?;
+        }
+        encoder.end_seq()
+    }
+}
+
+impl<T, C: ?Sized> Decode<C> for Slab<T>
+where
+    T: Decode<C>,
+{
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        let count = decoder.begin_seq()?;
+        let mut entries = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            match decoder.decode::<Option<T>, C>(ctx)? {
+                Some(value) => entries.push(Entry::Occupied { value }),
+                None => entries.push(Entry::Vacant { next: None }),
+            }
+        }
+        decoder.end_seq()?;
+        Ok(Slab::from_entries(entries))
     }
 }
 

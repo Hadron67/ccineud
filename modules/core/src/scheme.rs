@@ -11,8 +11,9 @@
 //! residuals use the same `alpha`/`beta`, so a scheme change alters values
 //! only, never the numbering or the plan.
 
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 /// Time integration scheme.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default, DeriveEncode, DeriveDecode)]
 #[repr(u8)]
 pub enum Scheme {
     /// Trapezoidal rule: second order, but rings on stiff modes.

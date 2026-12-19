@@ -127,7 +127,9 @@ pub struct TileState {
 /// Invariants: entries are sorted by stable key; `TileId(index)` is the entry at
 /// that position; `first_state` values are strictly ascending and the state range
 /// of an entry is exactly `def.tile_states` long.
-#[derive(Clone, Debug, Default, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(decode_where = C: RegistryContext)]
+#[codec(check = self.check_decode())]
 pub struct TileRegistry {
     /// Entries in stable-key order.
     tiles: Vec<RegisteredTile>,
@@ -374,33 +376,26 @@ fn mix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-impl<C: RegistryContext + ?Sized> Decode<C> for TileRegistry {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_struct(decoder, "TileRegistry")?;
-        if !Decoder::field(decoder, "tiles")? {
-            return Err(CodecError::invalid("missing field `tiles`"));
-        }
-        let tiles = decoder.decode::<Vec<RegisteredTile>, C>(ctx)?;
-        Decoder::end_struct(decoder)?;
+impl TileRegistry {
+    fn check_decode(&self) -> Result<(), &'static str> {
         let mut first_state = 0u32;
         let mut previous_key: Option<&str> = None;
-        for (index, tile) in tiles.iter().enumerate() {
-            let slot = u32::try_from(index)
-                .map_err(|_| CodecError::invalid("tile entry index exceeds u32"))?;
+        for (index, tile) in self.tiles.iter().enumerate() {
+            let slot = u32::try_from(index).map_err(|_| "tile entry index exceeds u32")?;
             if tile.key.is_empty()
                 || tile.def.tile_states == 0
                 || tile.id != TileId::new(slot)
                 || tile.first_state.index() != first_state
                 || previous_key.is_some_and(|previous| previous >= tile.key.as_ref())
             {
-                return Err(CodecError::invalid("tile registry invariants are violated"));
+                return Err("tile registry invariants are violated");
             }
             first_state = first_state
                 .checked_add(tile.def.tile_states)
-                .ok_or_else(|| CodecError::invalid("tile state count overflows u32"))?;
+                .ok_or("tile state count overflows u32")?;
             previous_key = Some(tile.key.as_ref());
         }
-        Ok(TileRegistry { tiles })
+        Ok(())
     }
 }
 

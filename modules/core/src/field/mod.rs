@@ -24,6 +24,7 @@
 //! * complex quantities cross the boundary as adjacent real slots (real part
 //!   first), and `H_y` uses 2x2 real blocks.
 
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// Complex number with the layout `#[repr(C)] { re, im }`.
@@ -31,7 +32,7 @@ use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 /// Only `Complex<f64>` is instantiated in practice; the generic parameter is
 /// kept so that the operator impls can follow `doc/rust.md`.
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug, PartialEq)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Complex<T> {
     /// Real part.
     pub re: T,

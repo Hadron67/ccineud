@@ -39,10 +39,11 @@
 
 use crate::field::Complex64;
 use crate::model::{Channel, Element, Node};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
 
 /// How the sensitivity matrix is stored.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, DeriveEncode, DeriveDecode)]
 pub enum HMode {
     /// Store only the measurement rows (`H_y`), the default.
     ///
@@ -63,7 +64,7 @@ pub enum HMode {
 /// `index` is the real slot index inside the segment; a complex quantity is
 /// given by two entries with adjacent indices (real part first). Keeping one
 /// scalar per entry keeps the table flat and unambiguous.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct InitialValue {
     /// Channel of an `x` value; `None` only for interface unknowns.
     pub channel: Option<Channel>,
@@ -78,7 +79,7 @@ pub struct InitialValue {
 }
 
 /// Target of an initial value.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub enum InitTarget {
     /// A node.
     Node(Id<Node>),
@@ -87,7 +88,7 @@ pub enum InitTarget {
 }
 
 /// Segment of an initial value.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub enum Segment {
     /// Node voltage (index must be 0).
     NodeVoltage,
@@ -100,7 +101,7 @@ pub enum Segment {
 }
 
 /// Initial-value plan.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct InitialPlan {
     /// Per channel: whether the channel may carry a non-zero initial value.
     /// The block-skip criterion reads this.
@@ -110,7 +111,7 @@ pub struct InitialPlan {
 }
 
 /// Simulation configuration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Config {
     /// Newton absolute tolerance.
     pub atol: f64,

@@ -9,7 +9,7 @@
 //! documents; the `Encode`/`Decode` implementations are kept for that global
 //! settings file.
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_core::config::Config;
 
 use crate::world::StepControl;
@@ -18,7 +18,8 @@ use crate::world::StepControl;
 ///
 /// Future game-wide settings live here rather than as free-standing fields on
 /// [`crate::game::Game`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(check = self.check_decode())]
 pub struct Settings {
     /// Core simulation configuration used by documents created with these
     /// settings.
@@ -59,48 +60,10 @@ impl From<&Settings> for StepControl {
     }
 }
 
-/// Encoded in declaration order: `config`, `transient_window_s`,
-/// `max_dt_attempts`.
-impl Encode<()> for Settings {
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        ctx: &mut (),
-    ) -> Result<(), CodecError<E::Source>> {
-        encoder.begin_struct("Settings")?;
-        encoder.field("config")?;
-        self.config.encode(encoder, ctx)?;
-        encoder.field("transient_window_s")?;
-        self.transient_window_s.encode(encoder, ctx)?;
-        encoder.field("max_dt_attempts")?;
-        self.max_dt_attempts.encode(encoder, ctx)?;
-        encoder.end_struct()
-    }
-}
-
-impl Decode<()> for Settings {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut ()) -> Result<Self, CodecError<D::Source>> {
-        decoder.begin_struct("Settings")?;
-        if !decoder.field("config")? {
-            return Err(CodecError::invalid("missing field `config`"));
-        }
-        let config = Config::decode(decoder, ctx)?;
-        if config.validate().is_err() {
-            return Err(CodecError::invalid("invalid simulation configuration"));
-        }
-        if !decoder.field("transient_window_s")? {
-            return Err(CodecError::invalid("missing field `transient_window_s`"));
-        }
-        let transient_window_s = decoder.decode::<f64, ()>(ctx)?;
-        if !decoder.field("max_dt_attempts")? {
-            return Err(CodecError::invalid("missing field `max_dt_attempts`"));
-        }
-        let max_dt_attempts = decoder.decode::<u32, ()>(ctx)?;
-        decoder.end_struct()?;
-        Ok(Settings {
-            config,
-            transient_window_s,
-            max_dt_attempts,
-        })
+impl Settings {
+    fn check_decode(&self) -> Result<(), &'static str> {
+        self.config
+            .validate()
+            .map_err(|_| "invalid simulation configuration")
     }
 }

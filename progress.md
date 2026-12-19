@@ -1,5 +1,35 @@
 # 实施进度
 
+## 本轮：手写 Encode/Decode 清理
+
+### 状态
+
+按 `doc/manual-codec-cleanup.md` 实现完毕：
+
+- `ccineud-codec-macros`：派生宏只注册 `#[codec(...)]` 辅助属性，每个属性一个选项；支持字段 `encode_ctx`/`decode_ctx`/`ctx` 的 `binding => expression`、`default`、`skip`，容器 `encode_ctx`/`decode_ctx`、`encode_where`/`decode_where`、`check`、`transparent`；重复/冲突选项编译期拒绝；容器上下文泛型按需命名为 `C`；`check` 在令牌层把 `self` 替换为刚构造的值并用 `Error::invalid(error.to_string())` 转换错误。
+- 公共容器实现：`ccineud-codec` 增加 `HashSet<T>`（按 `T: Ord` 排序编码）与通用 `Box<T>` 的 `Encode`/`Decode`，删除 `Box<str>`/`Box<[T]>`/`Box<Frame>` 单独转发；`ccineud-util` 增加 `Slab<T>` 编解码并移入原 `common/src/world/mod.rs` 的槽位序列逻辑；`Id<T>` 改用 `transparent` + 跳过 `PhantomData`。
+- `Scope`：`expression::compile::Scope` 改名并提升为 `expression::ScopeView`，`Variable`/`Expected` 一并提升；删除 `FunctionContext`、`decode_function_source`；新增 `pub trait Scope`，为 `()`、`(&mut C, Expected)`、`BehaviorContext`、`ResourceContext` 实现；`Function` 自实现 `Decode<C: Scope>`；`ContentContext` 以 `Scope` 为超 trait，继续负责 `ElementDef`/`LineDef` 的参数作用域替换。
+- 迁移类型：core 的 `Complex<T>`、`Scheme`/`Channel`/`HMode`/`Segment`/`SourceForm`、`ElementTerminal`/`InitialValue`/`InitialPlan`/`Config`/`InitTarget`、`Generator`/`Vsc`/`Lcc`、`Node`/`Element`/`Netlist`、`State`、`Mat`（`check` 形状）；common 的 `RequestId`/`ObjId`、`RegistryKey` Encode、`RegistryId` Encode、`PortDef`、`TagSet`、`WorldData`、`World`（`check_invariants`）、`Value`（矩阵形状 `check`）、`GeneratorArgs`/`VscArgs`/`LccArgs`/`ElementPrimitive`/`Characteristics`/`TextPart`/`OutputDef`（字段级 `decode_ctx` 与期望类型）、`ParamDef`/`Model3DDef`/`OneLineModelDef`/`TileRegistry`/`BehaviorPack`/`ResourcePack`（`check` 保留原错误文案）；resources 的 `SymbolShape`（分支边界 `check`）；main 的 `Settings`（`check` 调用 `config.validate()`）；proto 的 `FrameColumn`（`check`）。
+- 保留手写：`Str`、`Set::Decode`、`Registry`/`RegistryId::Decode`/`RegistryKey::Decode`、`ContentHash`、`TileSource`、`MutualNetwork`、`ElementData`、`Terrain`/`TerrainRegion`、`ElementDef`/`LineDef`；`core`/`main` 均增加 `ccineud-codec-macros` 依赖。
+- 测试：迁移旧属性语法测试与编译失败夹具；新增透明新类型/跳过字段/`check`/已解字段 `decode_ctx` 的宏测试，以及 `Id`/`ObjId`/`RequestId`/`PortDef`/`TagSet` 的字节布局测试；补充 `check_not_result`、`transparent_multiple`、`skip_without_default`、`duplicate_check` 编译失败用例。
+
+### 已验证
+
+- `cargo test --workspace`：通过。
+- `cargo check --workspace --all-targets`：通过（仅保留既有未使用代码告警）。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown`、`cargo check -p ccineud-wasm --no-default-features --features server`：通过。
+- `cargo fmt --all --check`：通过。
+- `cargo xtask build`：通过；`node web/smoke.mjs` 输出 `smoke ok`。
+
+### 与文档的偏移/实现细节
+
+1. 派生宏的容器上下文泛型优先使用 `C`（若输入标识符已占用则加下划线前缀），因此文档示例中的 `#[codec(decode_where = C: Scope)]` 可直接使用。
+2. 字段缺失/跳过且带 `decode_ctx` 时，`default` 表达式在包装后的当前上下文绑定下求值；不额外执行 `decode_ctx` 的右侧上下文表达式（目标上下文没有默认求值副作用）。解码到字段时仍照常求值该表达式。
+3. `Settings` 的 `check` 私有方法把 `Config::validate()` 的错误统一映射为原解码文案 `invalid simulation configuration`，保持迁移前错误语义。
+4. `Value`、`ParamDef`、`Model3DDef`、`OneLineModelDef`、`TileRegistry`、`BehaviorPack`、`ResourcePack`、`SymbolShape`、`FrameColumn`、`Mat` 的校验逻辑保留为同模块私有 `check_decode`/`check_*` 方法，由 `#[codec(check = self....())]` 调用；`ParamDef::check_decode` 返回 `Box<str>` 以保留 `validate_identifier` 的动态错误文案。
+5. `TileRegistry` 与 `Model3DDef`/`ParamDef`/`OneLineModelDef`/`TagSet` 等保留 `C: RegistryContext`（及需要时的 `Scope`/`ContentContext`）约束；`BehaviorPack` 使用 `RegistryContext + ContentContext`，`ResourcePack` 使用 `Scope + RegistryContext`。
+6. 表达式派生字段直接通过 `Decoder::decode` 入口解码，以保留 YAML 后端的节点定位；透明容器（含单字段元组与 `#[codec(transparent)]`）直接调用字段类型的 `Decode` 实现，避免与 YAML 的顶层值栈帧冲突。
+
 ## 本轮：基于状态机的统一 codec
 
 ### 状态

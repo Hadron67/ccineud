@@ -1,36 +1,8 @@
 //! Compiles expression source text into a [`Function`].
 
-use super::{FormalArg, Function, FunctionType, Inst, ParamSource, Type};
-
-/// One visible name an expression may read.
-#[derive(Clone, Debug)]
-pub struct Variable {
-    /// Name as written in source.
-    pub name: Box<str>,
-    /// Static type of the value.
-    pub typ: Type,
-    /// Where the owner gets the value from.
-    pub source: ParamSource,
-}
-
-/// Names and special forms visible to one expression field.
-pub struct Scope<'a> {
-    /// Ordinary names, in lookup order.
-    pub variables: &'a [Variable],
-    /// Whether the line length is visible as `length`.
-    pub line_length: bool,
-    /// Whether `merged(group)` is a legal predicate form.
-    pub merged: bool,
-}
-
-/// Result type the owner's field expects.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Expected {
-    /// A particular scalar, matrix-free field type.
-    Value(Type),
-    /// Any single real matrix.
-    Matrix,
-}
+use super::{
+    Expected, FormalArg, Function, FunctionType, Inst, ParamSource, ScopeView, Type, Variable,
+};
 
 /// Failure to parse or type-check one expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,7 +135,7 @@ impl Ty {
 /// Compiles `source` against `scope` into a single-output [`Function`].
 pub fn compile(
     source: &str,
-    scope: Scope<'_>,
+    scope: ScopeView<'_>,
     expected: Expected,
 ) -> Result<Function, CompileError> {
     let mut parser = Parser {
@@ -1346,11 +1318,11 @@ fn arithmetic_inst(op: BinaryOp) -> Inst {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, Expected, Scope, Variable};
+    use super::{compile, Expected, ScopeView, Variable};
     use crate::expression::{ParamSource, Type, Value};
 
-    fn scope(variables: &[Variable]) -> Scope<'_> {
-        Scope {
+    fn scope(variables: &[Variable]) -> ScopeView<'_> {
+        ScopeView {
             variables,
             line_length: false,
             merged: false,
@@ -1452,7 +1424,7 @@ mod tests {
         let vars = [var("k", Type::F64, 0)];
         let function = compile(
             "length * k",
-            Scope {
+            ScopeView {
                 variables: &vars,
                 line_length: true,
                 merged: false,
@@ -1468,7 +1440,7 @@ mod tests {
 
         let function = compile(
             "merged(3)",
-            Scope {
+            ScopeView {
                 variables: &[var("k", Type::F64, 0)],
                 line_length: false,
                 merged: true,

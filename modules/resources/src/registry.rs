@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
 use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec_macros::Encode as DeriveEncode;
 
 use crate::error::PackError;
 use crate::loader::{Loader, NodeId};
@@ -19,10 +20,13 @@ use crate::loader::{Loader, NodeId};
 /// preserves the indices, rebuilding content from the same source reproduces
 /// them, but a different content source may reuse an index for a different
 /// entry.
+#[derive(DeriveEncode)]
+#[codec(transparent)]
 pub struct RegistryId<T> {
     /// Slot index.
     index: u32,
     /// Type tag only; ownership is the registry's.
+    #[codec(skip)]
     _marker: PhantomData<T>,
 }
 
@@ -329,16 +333,6 @@ impl<T> RegistryBuilder<T> {
         }
         let (keys, elems) = entries.into_iter().unzip();
         Ok(Registry { elems, keys })
-    }
-}
-
-impl<T, C: ?Sized> Encode<C> for RegistryId<T> {
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        _ctx: &mut C,
-    ) -> Result<(), CodecError<E::Source>> {
-        encoder.u32(self.index)
     }
 }
 

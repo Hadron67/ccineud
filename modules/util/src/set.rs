@@ -7,10 +7,12 @@
 
 use core::iter::FromIterator;
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error};
+use ccineud_codec::{Decode, Decoder, Error};
+use ccineud_codec_macros::Encode as DeriveEncode;
 
 /// Sorted set backed by a `Vec`; iteration order is ascending.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, DeriveEncode)]
+#[codec(transparent)]
 pub struct Set<T> {
     items: Vec<T>,
 }
@@ -83,16 +85,6 @@ impl<T: Ord> Set<T> {
     pub fn sort(&mut self) {
         self.items.sort();
         self.items.dedup();
-    }
-}
-
-impl<T: Encode<C> + Ord, C: ?Sized> Encode<C> for Set<T> {
-    fn encode<E: Encoder>(&self, encoder: &mut E, ctx: &mut C) -> Result<(), Error<E::Source>> {
-        encoder.begin_seq(self.items.len())?;
-        for item in &self.items {
-            item.encode(encoder, ctx)?;
-        }
-        encoder.end_seq()
     }
 }
 

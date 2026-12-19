@@ -48,7 +48,6 @@
 
 use std::{collections::HashMap, marker::PhantomData};
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
 
@@ -74,7 +73,7 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// user action into a request and the server echoes it in the single reply.
 /// Main never stores or deduplicates request ids: a duplicated request is
 /// applied twice, so clients must not retry automatically.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, DeriveEncode, DeriveDecode)]
 pub struct RequestId(u64);
 
 impl RequestId {
@@ -88,22 +87,6 @@ impl RequestId {
     #[inline]
     pub const fn index(self) -> u64 {
         self.0
-    }
-}
-
-impl<C: ?Sized> Encode<C> for RequestId {
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        _ctx: &mut C,
-    ) -> Result<(), CodecError<E::Source>> {
-        encoder.u64(self.0)
-    }
-}
-
-impl<C: ?Sized> Decode<C> for RequestId {
-    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Ok(RequestId::new(decoder.u64()?))
     }
 }
 
@@ -177,8 +160,11 @@ pub struct CreatedObject {
 ///
 /// `T` is only a type tag: it neither owns nor borrows the object and imposes no
 /// bounds on it.
+#[derive(DeriveEncode, DeriveDecode)]
+#[codec(transparent)]
 pub struct ObjId<T> {
     index: u64,
+    #[codec(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -241,22 +227,6 @@ impl<T> std::hash::Hash for ObjId<T> {
 impl<T> std::fmt::Debug for ObjId<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("ObjId").field(&self.index).finish()
-    }
-}
-
-impl<T, C: ?Sized> Encode<C> for ObjId<T> {
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        _ctx: &mut C,
-    ) -> Result<(), CodecError<E::Source>> {
-        encoder.u64(self.index)
-    }
-}
-
-impl<T, C: ?Sized> Decode<C> for ObjId<T> {
-    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        Ok(ObjId::new(decoder.u64()?))
     }
 }
 
@@ -443,13 +413,25 @@ impl DocumentIds {
 
 #[cfg(test)]
 mod tests {
-    use super::RequestId;
+    use super::{ObjId, RequestId};
     use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
 
     #[test]
     fn request_ids_round_trip() {
         let bytes = RequestId::new(42).to_bytes().unwrap();
         assert_eq!(RequestId::from_bytes(&bytes).unwrap(), RequestId::new(42));
+        assert_eq!(bytes, 42u64.to_bytes().unwrap());
+    }
+
+    #[test]
+    fn object_ids_keep_the_raw_u64_wire_form() {
+        let id = ObjId::<crate::world::Element>::new(9);
+        let bytes = id.to_bytes().unwrap();
+        assert_eq!(bytes, 9u64.to_bytes().unwrap());
+        assert_eq!(
+            ObjId::<crate::world::Element>::from_bytes(&bytes).unwrap(),
+            id
+        );
     }
 }
 

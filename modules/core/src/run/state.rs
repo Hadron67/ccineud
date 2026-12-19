@@ -68,10 +68,11 @@ use crate::config::{Config, InitTarget, InitialPlan, Segment};
 use crate::diag::{Diagnostic, Diagnostics, IssueCode};
 use crate::field::Complex64;
 use crate::model::{Channel, Element, Node, Remap, UnknownKind};
+use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
 
 /// Simulation state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, DeriveEncode, DeriveDecode)]
 pub struct State {
     /// DC-channel solution.
     pub x_dc: Vec<f64>,

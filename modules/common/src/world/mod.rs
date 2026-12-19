@@ -61,12 +61,11 @@ pub mod terrain;
 
 use std::fmt;
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
 use ccineud_util::math::Vec2;
 use ccineud_util::palette::PalettedContainer;
-use ccineud_util::slab::{Entry, Slab};
+use ccineud_util::slab::Slab;
 use ccineud_util::str::Str;
 
 use crate::expression::Value;
@@ -307,7 +306,8 @@ impl fmt::Display for WorldError {
 ///
 /// [`World`] is encoded as its behavior pack, then its finite terrain, then its
 /// [`SimState`], then the object arenas (nets, elements and lines).
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(check = self.check_invariants())]
 pub struct World {
     /// Behavior pack this world was created against; immutable for its lifetime.
     pack: BehaviorPack,
@@ -320,7 +320,7 @@ impl World {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct WorldData {
     /// Finite terrain regions of the document.
     pub terrain: Terrain,
@@ -1658,122 +1658,6 @@ fn union_sets(parent: &mut [usize], left: usize, right: usize) {
 /// Writes a slab as a sequence of optional slots: each slot is encoded as
 /// [`Option<T>`] in index order, so the vacant/occupied tag and the value
 /// travel together and the free list is rebuilt on decode.
-fn encode_slab<T, C: ?Sized, E: Encoder>(
-    slab: &Slab<T>,
-    encoder: &mut E,
-    ctx: &mut C,
-) -> Result<(), CodecError<E::Source>>
-where
-    T: Encode<C>,
-{
-    let count = u32::try_from(slab.capacity())
-        .map_err(|_| CodecError::unsupported("slab capacity exceeds u32"))?;
-    encoder.begin_seq(count as usize)?;
-    for index in 0..count {
-        let slot = match slab.entry(index) {
-            Some(Entry::Occupied { value }) => Some(value),
-            Some(Entry::Vacant { .. }) => None,
-            None => return Err(CodecError::invalid("slab slot is missing")),
-        };
-        slot.encode(encoder, ctx)?;
-    }
-    encoder.end_seq()
-}
-
-/// Reads a slab written by [`encode_slab`]; the free list is rebuilt by
-/// [`Slab::from_entries`].
-fn decode_slab<T, C: ?Sized, D: Decoder>(
-    decoder: &mut D,
-    ctx: &mut C,
-) -> Result<Slab<T>, CodecError<D::Source>>
-where
-    T: Decode<C>,
-{
-    let count = decoder.begin_seq()?;
-    let mut entries = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        match decoder.decode::<Option<T>, C>(ctx)? {
-            Some(value) => entries.push(Entry::Occupied { value }),
-            None => entries.push(Entry::Vacant { next: None }),
-        }
-    }
-    decoder.end_seq()?;
-    Ok(Slab::from_entries(entries))
-}
-
-/// Encodes the world's data in declaration order: `terrain`, `sim`, `nets`,
-/// `elements`, `lines`.
-impl<C: ?Sized> Encode<C> for WorldData
-where
-    Terrain: Encode<C>,
-    SimState: Encode<C>,
-    Net: Encode<C>,
-    Element: Encode<C>,
-    Line: Encode<C>,
-{
-    fn encode<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        ctx: &mut C,
-    ) -> Result<(), CodecError<E::Source>> {
-        encoder.begin_struct("WorldData")?;
-        encoder.field("terrain")?;
-        self.terrain.encode(encoder, ctx)?;
-        encoder.field("sim")?;
-        self.sim.encode(encoder, ctx)?;
-        encoder.field("nets")?;
-        encode_slab(&self.nets, encoder, ctx)?;
-        encoder.field("elements")?;
-        encode_slab(&self.elements, encoder, ctx)?;
-        encoder.field("lines")?;
-        encode_slab(&self.lines, encoder, ctx)?;
-        encoder.end_struct()
-    }
-}
-
-/// Decodes the world's data in declaration order; the world-level checks run
-/// after [`World`] has decoded its behavior pack and data together.
-impl<C: ?Sized> Decode<C> for WorldData
-where
-    Terrain: Decode<C>,
-    SimState: Decode<C>,
-    Net: Decode<C>,
-    Element: Decode<C>,
-    Line: Decode<C>,
-{
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        decoder.begin_struct("WorldData")?;
-        if !decoder.field("terrain")? {
-            return Err(CodecError::invalid("missing field `terrain`"));
-        }
-        let terrain = decoder.decode::<Terrain, C>(ctx)?;
-        if !decoder.field("sim")? {
-            return Err(CodecError::invalid("missing field `sim`"));
-        }
-        let sim = decoder.decode::<SimState, C>(ctx)?;
-        if !decoder.field("nets")? {
-            return Err(CodecError::invalid("missing field `nets`"));
-        }
-        let nets = decode_slab::<Net, C, D>(decoder, ctx)?;
-        if !decoder.field("elements")? {
-            return Err(CodecError::invalid("missing field `elements`"));
-        }
-        let elements = decode_slab::<Element, C, D>(decoder, ctx)?;
-        if !decoder.field("lines")? {
-            return Err(CodecError::invalid("missing field `lines`"));
-        }
-        let lines = decode_slab::<Line, C, D>(decoder, ctx)?;
-        decoder.end_struct()?;
-        Ok(WorldData {
-            terrain,
-            sim,
-            nets,
-            elements,
-            lines,
-        })
-    }
-}
-
 /// Decodes a world written by its [`Encode`] implementation.
 ///
 /// The behavior pack is decoded first and its schema is checked by the pack's
@@ -1782,30 +1666,6 @@ where
 /// that pack. A corrupted save is rejected here; it is never silently
 /// reinterpreted against the platform's current content. The resource pack
 /// takes no part in the save.
-impl<C: ?Sized> Decode<C> for World
-where
-    BehaviorPack: Decode<C>,
-    WorldData: Decode<C>,
-{
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        decoder.begin_struct("World")?;
-        if !decoder.field("pack")? {
-            return Err(CodecError::invalid("missing field `pack`"));
-        }
-        let pack = decoder.decode::<BehaviorPack, C>(ctx)?;
-        if !decoder.field("data")? {
-            return Err(CodecError::invalid("missing field `data`"));
-        }
-        let data = decoder.decode::<WorldData, C>(ctx)?;
-        decoder.end_struct()?;
-        let world = World { pack, data };
-        world
-            .check_invariants()
-            .map_err(|error| CodecError::invalid(error.to_string()))?;
-        Ok(world)
-    }
-}
-
 /// Simulation phase of one document, mirrored to render for the tab and the
 /// view chrome.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]

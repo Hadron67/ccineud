@@ -38,7 +38,8 @@ use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::Rect;
 use ccineud_util::str::Str;
 
-use crate::expression::compile::{self, Expected, Variable};
+use crate::expression::compile;
+use crate::expression::{Expected, ScopeView, Variable};
 use crate::expression::{Function, ParamSource, Type};
 use crate::load::{model_bounds, parse_type, symbol_bounds, validate_identifier};
 use crate::math::{BoundingBox, Vec3};
@@ -521,7 +522,7 @@ fn compile_model_expression(
     expected: Type,
     location: &Location,
 ) -> Result<Function, PackError> {
-    let scope = compile::Scope {
+    let scope = ScopeView {
         variables,
         line_length: false,
         merged: true,
