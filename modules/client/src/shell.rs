@@ -3626,6 +3626,7 @@ mod tests {
             tag: Registry::default(),
             tiles: TileRegistry::default(),
             map_preset: Registry::default(),
+            default_preset: None,
             element_def,
             line_def,
         }
@@ -3638,6 +3639,7 @@ mod tests {
             tag: Registry::default(),
             tiles: TileRegistry::default(),
             map_preset: Registry::default(),
+            default_preset: None,
             element_def: Registry::default(),
             line_def: Registry::default(),
         }
@@ -3713,6 +3715,7 @@ mod tests {
             tag: Registry::default(),
             tiles: TileRegistry::default(),
             map_preset: Registry::default(),
+            default_preset: None,
             element_def: elements.finish().expect("unique element keys"),
             line_def: Registry::default(),
         }
@@ -6928,5 +6931,41 @@ mod tests {
             .get(element.index())
             .expect("the element exists");
         assert_eq!(instance.params[0], Value::Bool(true));
+    }
+
+    #[test]
+    fn a_content_catalog_update_keeps_an_open_document_behavior_pack() {
+        let mut shell = Shell::new();
+        shell.state.read_only = false;
+        shell
+            .on_server_message(new_document(1, behavior_pack()))
+            .expect("the document opens");
+        let doc = DocId::new(1);
+        let original = shell
+            .game(doc)
+            .expect("the page exists")
+            .data
+            .world
+            .behavior_pack()
+            .clone();
+
+        shell
+            .on_server_message(ServerToClient::ContentCatalog {
+                packs: vec![ContentPackInfo {
+                    name: "replacement".into(),
+                    default_preset: None,
+                }],
+            })
+            .expect("the catalog update applies");
+
+        assert_eq!(
+            shell
+                .game(doc)
+                .expect("the document stays open")
+                .data
+                .world
+                .behavior_pack(),
+            &original
+        );
     }
 }

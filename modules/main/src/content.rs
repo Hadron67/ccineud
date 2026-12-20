@@ -1,8 +1,10 @@
 //! Loaded behavior packs and the content provider seam.
 //!
 //! A [`ContentProvider`] returns the complete list of behavior packs once;
-//! calling it again reloads the list. Each pack owns a [`BehaviorPack`] value, and
-//! every world created from that pack owns a clone of it.
+//! calling it again reloads the list. Each loaded entry has a stable pack name
+//! and owns a [`BehaviorPack`] value; validation seals them into a
+//! [`Registry<BehaviorPack>`] keyed by that name, and every world created from
+//! an entry owns a clone of its behavior pack.
 //!
 //! The list is validated as a whole before it becomes visible to sessions:
 //! schema, cross-table validation, content hash and pack-name uniqueness. A
@@ -13,30 +15,14 @@
 
 use ccineud_common::load::{decode_behavior_pack, BehaviorContext};
 use ccineud_common::proto::{ContentCatalog, ContentPackInfo, PresetInfo};
-use ccineud_common::registry::tile::MapPreset;
 use ccineud_common::registry::{
     BehaviorPack, ContentHash, ContentIssue, ContentIssueCode, SCHEMA_VERSION,
 };
 use ccineud_resources::error::PackError;
 use ccineud_resources::loader::{Loader, NodeId};
-use ccineud_resources::registry::RegistryId;
+use ccineud_resources::registry::{Registry, RegistryBuildError, RegistryBuilder};
 use ccineud_resources::zip::Limits;
 use ccineud_resources::{DEFAULT_MEMBER_SIZE, DEFAULT_TOTAL_SIZE};
-
-/// One named behavior pack.
-#[derive(Clone, Debug)]
-pub struct ContentPack {
-    /// Stable pack name; document creation addresses packs by this name.
-    pub name: Box<str>,
-    /// Behavior tables the pack owns.
-    pub behavior: BehaviorPack,
-    /// Preset used when [`WorkspaceCommand::NewDocument`](ccineud_common::proto::c2s::WorkspaceCommand::NewDocument)
-    /// does not name one.
-    ///
-    /// The handle is resolved against [`ContentPack::behavior`] and is checked
-    /// by [`validate_packs`] on load.
-    pub default_preset: Option<RegistryId<MapPreset>>,
-}
 
 /// Failure to load or validate the content pack list.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +40,8 @@ pub enum ContentLoadError {
     },
     /// Two packs share one name.
     DuplicatePack(Box<str>),
+    /// A pack has an empty name.
+    EmptyPackName,
 }
 
 impl core::fmt::Display for ContentLoadError {
@@ -67,6 +55,7 @@ impl core::fmt::Display for ContentLoadError {
             ContentLoadError::DuplicatePack(name) => {
                 write!(f, "duplicate content pack `{name}`")
             }
+            ContentLoadError::EmptyPackName => f.write_str("content pack name is empty"),
         }
     }
 }
@@ -78,16 +67,15 @@ impl core::fmt::Display for ContentLoadError {
 /// document, and it does not produce resource packs.
 pub trait ContentProvider {
     /// Loads the complete behavior pack list.
-    fn load(&mut self) -> Result<Vec<ContentPack>, ContentLoadError>;
+    fn load(&mut self) -> Result<Vec<BehaviorPackFile>, ContentLoadError>;
 }
 
-/// A loaded behavior pack manifest: its identity and default preset plus the
-/// five behavior tables.
+/// A loaded behavior pack manifest: its stable name plus the five behavior
+/// tables, including the pack's own default preset.
+#[derive(Clone, Debug)]
 pub struct BehaviorPackFile {
     /// Stable pack name.
     pub name: Box<str>,
-    /// Default preset handle, resolved against [`BehaviorPack::map_preset`].
-    pub default_preset: Option<RegistryId<MapPreset>>,
     /// Behavior tables.
     pub behavior: BehaviorPack,
 }
@@ -167,7 +155,7 @@ pub fn load_behavior_pack_file(
         None => None,
     };
     let view = loader.mapping_subset(node, &BEHAVIOR_TABLE_FIELDS)?;
-    let behavior = decode_behavior_pack(loader, view, ctx)?;
+    let mut behavior = decode_behavior_pack(loader, view, ctx)?;
     let default_preset = match (default_key, default_node) {
         (Some(key), Some(node)) => match behavior.map_preset.find(&key) {
             Some(id) => Some(id),
@@ -180,9 +168,18 @@ pub fn load_behavior_pack_file(
         },
         _ => None,
     };
+    behavior.default_preset = default_preset;
+    behavior.content_hash = behavior.recompute_hash();
+    if let Err(issues) = behavior.validate() {
+        let mut message = String::from("behavior pack is invalid:");
+        for issue in issues {
+            message.push_str(" ");
+            message.push_str(&issue.message);
+        }
+        return Err(loader.error(node, message));
+    }
     Ok(BehaviorPackFile {
         name: name.into_boxed_str(),
-        default_preset,
         behavior,
     })
 }
@@ -207,7 +204,7 @@ impl PackProvider {
 }
 
 impl ContentProvider for PackProvider {
-    fn load(&mut self) -> Result<Vec<ContentPack>, ContentLoadError> {
+    fn load(&mut self) -> Result<Vec<BehaviorPackFile>, ContentLoadError> {
         let mut packs = Vec::with_capacity(self.archives.len());
         for bytes in &self.archives {
             let mut loader = Loader::new(
@@ -222,24 +219,27 @@ impl ContentProvider for PackProvider {
             let mut ctx = BehaviorContext::new();
             let entry = load_behavior_pack_file(&mut loader, root, &mut ctx)
                 .map_err(ContentLoadError::Pack)?;
-            packs.push(ContentPack {
-                name: entry.name,
-                behavior: entry.behavior,
-                default_preset: entry.default_preset,
-            });
+            packs.push(entry);
         }
         Ok(packs)
     }
 }
 
-/// Validates one loaded pack list and returns the catalog.
+/// Validates one loaded pack list and seals it into the content registry.
 ///
 /// The checks run in a fixed order so the first reported error is stable. A
-/// pack's [`ContentPack::default_preset`] must resolve inside its own behavior
-/// pack; an unknown handle is a load failure, not a silent fallback.
-pub fn validate_packs(packs: &[ContentPack]) -> Result<ContentCatalog, ContentLoadError> {
+/// pack's [`BehaviorPack::default_preset`] must resolve inside its own behavior
+/// pack; that check and the behavior-pack validation happen before the
+/// entries are placed in the registry. The registry keys are the pack names;
+/// duplicates and empty names are rejected by the registry builder.
+pub fn validate_packs(
+    packs: &[BehaviorPackFile],
+) -> Result<Registry<BehaviorPack>, ContentLoadError> {
     let mut names: Vec<&str> = Vec::with_capacity(packs.len());
     for pack in packs {
+        if pack.name.is_empty() {
+            return Err(ContentLoadError::EmptyPackName);
+        }
         if names.contains(&pack.name.as_ref()) {
             return Err(ContentLoadError::DuplicatePack(pack.name.clone()));
         }
@@ -267,37 +267,35 @@ pub fn validate_packs(packs: &[ContentPack]) -> Result<ContentCatalog, ContentLo
                 computed,
             });
         }
-        if let Some(preset) = pack.default_preset {
-            if pack.behavior.map_preset.get(preset).is_none() {
-                return Err(ContentLoadError::Invalid(vec![ContentIssue {
-                    code: ContentIssueCode::MissingReference,
-                    message: format!(
-                        "pack `{}`: default preset handle {} is not in the map preset table",
-                        pack.name,
-                        preset.index()
-                    )
-                    .into_boxed_str(),
-                }]));
-            }
-        }
     }
 
-    Ok(catalog(packs))
+    let mut builder = RegistryBuilder::with_capacity(packs.len());
+    for pack in packs {
+        builder.add(&pack.name, pack.behavior.clone());
+    }
+    builder.finish().map_err(|error| match error {
+        RegistryBuildError::DuplicateKey(name) => ContentLoadError::DuplicatePack(name),
+        RegistryBuildError::EmptyKey => ContentLoadError::EmptyPackName,
+        RegistryBuildError::Invalid(reason) => ContentLoadError::Invalid(vec![ContentIssue {
+            code: ContentIssueCode::MissingReference,
+            message: reason.into(),
+        }]),
+    })
 }
 
-/// The catalog of a loaded pack list.
+/// The catalog of the loaded content registry.
 ///
 /// The default preset is resolved to its stable key here; a pack whose handle
 /// no longer resolves has already been rejected by [`validate_packs`].
-pub fn catalog(packs: &[ContentPack]) -> ContentCatalog {
+pub fn catalog(packs: &Registry<BehaviorPack>) -> ContentCatalog {
     ContentCatalog {
         packs: packs
             .iter()
-            .map(|pack| ContentPackInfo {
-                name: pack.name.clone(),
-                default_preset: pack
+            .map(|(id, behavior)| ContentPackInfo {
+                name: packs.key_of(id).unwrap_or("").into(),
+                default_preset: behavior
                     .default_preset
-                    .and_then(|preset| pack.behavior.map_preset.key_of(preset))
+                    .and_then(|preset| behavior.map_preset.key_of(preset))
                     .map(Box::from),
             })
             .collect(),
@@ -323,9 +321,9 @@ pub fn preset_infos(behavior: &BehaviorPack) -> Vec<PresetInfo> {
         .collect()
 }
 
-/// Finds one pack by its stable name.
-pub fn find_pack<'a>(packs: &'a [ContentPack], name: &str) -> Option<&'a ContentPack> {
-    packs.iter().find(|pack| pack.name.as_ref() == name)
+/// Finds one behavior pack by its stable name.
+pub fn find_pack<'a>(packs: &'a Registry<BehaviorPack>, name: &str) -> Option<&'a BehaviorPack> {
+    packs.resolve(name)
 }
 
 #[cfg(test)]
@@ -333,9 +331,12 @@ mod tests {
     use ccineud_common::registry::{ContentHash, ContentIssueCode, SCHEMA_VERSION};
     use ccineud_resources::registry::RegistryId;
 
-    use super::{preset_infos, validate_packs, ContentLoadError, ContentProvider, PackProvider};
+    use super::{
+        catalog, preset_infos, validate_packs, BehaviorPackFile, ContentLoadError, ContentProvider,
+        PackProvider,
+    };
 
-    fn builtin_packs() -> Vec<super::ContentPack> {
+    fn builtin_packs() -> Vec<BehaviorPackFile> {
         let mut provider = PackProvider::single(crate::test_support::builtin_behavior_zip());
         provider.load().expect("the built-in pack builds")
     }
@@ -343,7 +344,8 @@ mod tests {
     #[test]
     fn the_builtin_pack_validates_and_catalogues_its_default_preset() {
         let packs = builtin_packs();
-        let catalog = validate_packs(&packs).expect("the built-in pack is valid");
+        let registry = validate_packs(&packs).expect("the built-in pack is valid");
+        let catalog = catalog(&registry);
 
         assert_eq!(catalog.packs.len(), 1);
         assert_eq!(catalog.packs[0].name.as_ref(), "builtin");
@@ -356,7 +358,8 @@ mod tests {
     #[test]
     fn every_builtin_numeric_element_parameter_has_a_range_containing_its_default() {
         let packs = builtin_packs();
-        let pack = &packs[0].behavior;
+        let registry = validate_packs(&packs).expect("the built-in pack is valid");
+        let pack = registry.resolve("builtin").expect("builtin pack");
         for (id, element) in pack.element_def.iter() {
             let key = pack.element_def.key_of(id).unwrap_or("?");
             for param in &element.params {
@@ -393,7 +396,8 @@ mod tests {
     #[test]
     fn preset_infos_follow_slot_order_and_carry_the_resource_key() {
         let packs = builtin_packs();
-        let presets = preset_infos(&packs[0].behavior);
+        let registry = validate_packs(&packs).expect("the built-in pack is valid");
+        let presets = preset_infos(registry.resolve("builtin").expect("builtin pack"));
         let flat = presets
             .iter()
             .find(|preset| preset.key.as_ref() == "preset.flat")
@@ -446,7 +450,7 @@ mod tests {
     #[test]
     fn a_default_preset_outside_its_own_pack_is_rejected() {
         let mut packs = builtin_packs();
-        packs[0].default_preset = Some(RegistryId::new(999));
+        packs[0].behavior.default_preset = Some(RegistryId::new(999));
 
         match validate_packs(&packs) {
             Err(ContentLoadError::Invalid(issues)) => {

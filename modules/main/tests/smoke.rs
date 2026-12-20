@@ -80,15 +80,13 @@ fn game_loads_the_builtin_pack_and_starts_empty() {
 
     let packs = h.game().packs();
     assert_eq!(packs.len(), 1, "exactly the built-in pack is loaded");
-    let pack = &packs[0];
-    assert_eq!(pack.name.as_ref(), PACK);
+    let pack = packs
+        .resolve(PACK)
+        .expect("the built-in pack is loaded under its stable name");
     let default_preset = pack
         .default_preset
         .expect("the built-in pack declares a default preset");
-    assert_eq!(
-        pack.behavior.map_preset.key_of(default_preset),
-        Some(PRESET_FLAT)
-    );
+    assert_eq!(pack.map_preset.key_of(default_preset), Some(PRESET_FLAT));
 
     h.idle_tick();
     assert!(

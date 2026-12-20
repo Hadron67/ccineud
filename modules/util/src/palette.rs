@@ -2,39 +2,29 @@
 //!
 //! [`PackedIntArray`] stores fixed-width unsigned integers tightly packed into
 //! 64-bit words, low bits first; an item may straddle a word boundary. A
-//! [`PalettedContainer`] wraps such an array with a palette and stores each
-//! element either as an index into the palette or, once the palette overflows,
-//! as the raw value.
+//! [`PalettedContainer`] wraps such an array with a palette and always stores
+//! each element as an index into that palette; there is no direct-value mode.
 //!
-//! A container has three representations:
+//! A container has two representations:
 //!
 //! * single value: `bits == 0` and a one-entry palette, so every cell reads
 //!   back the same element without touching the packed words;
-//! * local palette: `bits` is `ceil(log2(palette.len()))`, clamped to at least
-//!   one, and every cell holds an index into the palette; new values are
-//!   appended in first-appearance order;
-//! * direct mode: the palette is empty and every cell holds the raw `u32`
-//!   value.
+//! * local palette: `bits` is `ceil(log2(palette.len()))` and every cell holds
+//!   an index into the palette; new values are appended in first-appearance
+//!   order.
 //!
-//! A write looks the value up in the palette first. When a local palette would
-//! need a 257th entry, the container converts as a whole to direct mode; if a
-//! later value needs more bits, the packed array grows. [`PalettedContainer::compact`]
-//! normalises a container for export or byte-wise comparison: used values are
-//! sorted ascending into the palette, unused palette entries are dropped, a
-//! single-value container collapses to `bits == 0`, and direct mode shrinks to
-//! the bits its largest value needs.
+//! A write looks the value up in the palette first and appends new values as
+//! needed. The packed index width grows with the palette and may exceed eight
+//! bits, up to 32 bits. [`PalettedContainer::compact`] normalises a container
+//! for export or byte-wise comparison: used values are sorted ascending into
+//! the palette, unused palette entries are dropped, and a single-value
+//! container collapses to `bits == 0`.
 
 use core::fmt;
 use core::marker::PhantomData;
 use std::collections::HashMap;
 
 use crate::id::Id;
-
-/// Maximum number of entries in a local palette.
-///
-/// Palette indices must fit in the eight index bits of the local-palette form;
-/// a 257th distinct value switches the container to direct mode.
-pub const MAX_PALETTE_SIZE: usize = 256;
 
 /// A fixed-width packed array of `u32` values.
 ///
@@ -210,9 +200,8 @@ impl PackedIntArray {
 
 /// Maps element values to dense palette indices.
 ///
-/// A palette is either empty (direct mode, no lookup table) or holds up to
-/// [`MAX_PALETTE_SIZE`] distinct values in insertion order. The two
-/// directions of the mapping are kept in sync by all mutating methods.
+/// A palette holds distinct values in insertion order. The two directions of
+/// the mapping are kept in sync by all mutating methods.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
     data_to_palette: HashMap<u32, u32>,
@@ -232,8 +221,7 @@ impl Palette {
     fn from_sorted(values: &[u32]) -> Self {
         let mut palette = Palette::new();
         for &value in values {
-            let inserted = palette.insert(value);
-            debug_assert!(inserted.is_some(), "sorted palette fits the capacity");
+            palette.insert(value);
         }
         palette
     }
@@ -244,8 +232,7 @@ impl Palette {
         self.palette_to_data.len()
     }
 
-    /// Whether the palette is empty, which means the container is in direct
-    /// mode.
+    /// Whether the palette is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.palette_to_data.is_empty()
@@ -264,33 +251,20 @@ impl Palette {
     }
 
     /// Returns the index of `value`, appending it when it is new.
-    ///
-    /// Returns `None` when the value is new and the palette already holds
-    /// [`MAX_PALETTE_SIZE`] entries; the palette is left unchanged in that
-    /// case.
-    pub fn insert(&mut self, value: u32) -> Option<u32> {
+    pub fn insert(&mut self, value: u32) -> u32 {
         if let Some(&index) = self.data_to_palette.get(&value) {
-            return Some(index);
-        }
-        if self.palette_to_data.len() >= MAX_PALETTE_SIZE {
-            return None;
+            return index;
         }
         let index = self.palette_to_data.len() as u32;
         self.palette_to_data.push(value);
         self.data_to_palette.insert(value, index);
-        Some(index)
+        index
     }
 
     /// Palette values in index order.
     #[inline]
     pub fn values(&self) -> &[u32] {
         &self.palette_to_data
-    }
-
-    /// Removes every entry, switching the owner to direct mode.
-    pub fn clear(&mut self) {
-        self.data_to_palette.clear();
-        self.palette_to_data.clear();
     }
 }
 
@@ -384,7 +358,7 @@ impl<T> PalettedContainerElem for Id<T> {
 
 /// A fixed-length array of `T` stored through a palette and packed indices.
 ///
-/// See the [module documentation](self) for the three representations. Cells
+/// See the [module documentation](self) for the two representations. Cells
 /// are indexed by `u32` in `0..len`; reads and writes panic on an out-of-range
 /// index.
 ///
@@ -433,8 +407,7 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
     pub fn new(len: u32, initial: T) -> Self {
         let mut palette = Palette::new();
         if len > 0 {
-            let inserted = palette.insert(initial.as_u32());
-            debug_assert!(inserted.is_some(), "an empty palette accepts a value");
+            palette.insert(initial.as_u32());
         }
         PalettedContainer {
             palette,
@@ -481,14 +454,7 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
         self.data.bits()
     }
 
-    /// Whether the container is in direct mode, where cells hold raw values
-    /// instead of palette indices.
-    #[inline]
-    pub fn is_direct(&self) -> bool {
-        self.palette.is_empty()
-    }
-
-    /// Palette of the container, empty in direct mode.
+    /// Palette of the container; empty only for an empty container.
     #[inline]
     pub fn palette(&self) -> &Palette {
         &self.palette
@@ -511,9 +477,8 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
 
     /// Writes `value` to the cell at `index`.
     ///
-    /// Appends the value to the palette when needed, widens the packed array
-    /// when the palette grows, and converts the whole container to direct mode
-    /// when the palette is full.
+    /// Appends the value to the palette when needed and widens the packed
+    /// array when the palette grows.
     ///
     /// # Panics
     ///
@@ -526,17 +491,6 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
             self.data.len()
         );
 
-        if self.palette.is_empty() {
-            // Direct mode: widen the packed array if the value needs more
-            // bits, then store it as is.
-            let needed = value_bits(value);
-            if needed > self.data.bits() {
-                self.data.resize_bits(needed);
-            }
-            self.data.set(index, value);
-            return;
-        }
-
         if self.data.bits() == 0 {
             // Single-value container: a second distinct value turns it into a
             // one-bit local palette.
@@ -547,10 +501,7 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
             if first == value {
                 return;
             }
-            let second = self
-                .palette
-                .insert(value)
-                .expect("a one-entry palette accepts a second value");
+            let second = self.palette.insert(value);
             self.data.resize_bits(1);
             self.data.set(index, second);
             return;
@@ -561,16 +512,12 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
             self.data.set(index, palette_index);
             return;
         }
-        match self.palette.insert(value) {
-            Some(palette_index) => {
-                let bits = palette_bits(self.palette.len());
-                if bits > self.data.bits() {
-                    self.data.resize_bits(bits);
-                }
-                self.data.set(index, palette_index);
-            }
-            None => self.convert_to_direct(index, value),
+        let palette_index = self.palette.insert(value);
+        let bits = palette_bits(self.palette.len());
+        if bits > self.data.bits() {
+            self.data.resize_bits(bits);
         }
+        self.data.set(index, palette_index);
     }
 
     /// Sets every cell to `value`, collapsing the container to the
@@ -583,8 +530,7 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
         self.data = PackedIntArray::new(0, len);
         self.palette = Palette::new();
         if len > 0 {
-            let inserted = self.palette.insert(value);
-            debug_assert!(inserted.is_some(), "an empty palette accepts a value");
+            self.palette.insert(value);
         }
     }
 
@@ -596,11 +542,10 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
     /// Rewrites the container into its canonical representation.
     ///
     /// Only the values currently in use are kept, the palette is sorted
-    /// ascending by value, a container whose cells are all equal collapses to
-    /// `bits == 0`, and direct mode keeps only the bits its largest value
-    /// needs. The element sequence is unchanged. Running `compact` twice gives
-    /// the same representation, so compacted containers of equal contents are
-    /// equal and export to the same bytes.
+    /// ascending by value, and a container whose cells are all equal collapses
+    /// to `bits == 0`. The element sequence is unchanged. Running `compact`
+    /// twice gives the same representation, so compacted containers of equal
+    /// contents are equal and export to the same bytes.
     pub fn compact(&mut self) {
         let len = self.data.len();
         if len == 0 {
@@ -617,66 +562,25 @@ impl<T: PalettedContainerElem> PalettedContainer<T> {
         distinct.sort_unstable();
         distinct.dedup();
 
-        if distinct.len() <= MAX_PALETTE_SIZE {
-            let bits = palette_bits(distinct.len());
-            let palette = Palette::from_sorted(&distinct);
-            let mut data = PackedIntArray::new(bits, len);
-            for (index, &value) in raw.iter().enumerate() {
-                let palette_index = palette
-                    .get_index(value)
-                    .expect("every used value is in the compacted palette");
-                data.set(index as u32, palette_index);
-            }
-            self.palette = palette;
-            self.data = data;
-        } else {
-            let bits = value_bits(*distinct.last().expect("distinct is non-empty"));
-            let mut data = PackedIntArray::new(bits, len);
-            for (index, &value) in raw.iter().enumerate() {
-                data.set(index as u32, value);
-            }
-            self.palette = Palette::new();
-            self.data = data;
+        let bits = palette_bits(distinct.len());
+        let palette = Palette::from_sorted(&distinct);
+        let mut data = PackedIntArray::new(bits, len);
+        for (index, &value) in raw.iter().enumerate() {
+            let palette_index = palette
+                .get_index(value)
+                .expect("every used value is in the compacted palette");
+            data.set(index as u32, palette_index);
         }
+        self.palette = palette;
+        self.data = data;
     }
 
     /// Raw value stored at `index`, resolved through the palette.
     fn raw_value(&self, index: u32) -> u32 {
         let raw = self.data.get(index);
-        if self.palette.is_empty() {
-            raw
-        } else {
-            self.palette
-                .value(raw)
-                .expect("packed cell holds a valid palette index")
-        }
-    }
-
-    /// Converts a full local palette to direct mode and writes one cell.
-    ///
-    /// The packed array is rebuilt at the width its largest value needs, so
-    /// the resulting representation is canonical for the concrete values.
-    fn convert_to_direct(&mut self, index: u32, value: u32) {
-        let len = self.data.len();
-        let mut max = value;
-        for cell in 0..len {
-            let stored = self.raw_value(cell);
-            if stored > max {
-                max = stored;
-            }
-        }
-        let bits = value_bits(max);
-        let mut data = PackedIntArray::new(bits, len);
-        for cell in 0..len {
-            let stored = if cell == index {
-                value
-            } else {
-                self.raw_value(cell)
-            };
-            data.set(cell, stored);
-        }
-        self.palette = Palette::new();
-        self.data = data;
+        self.palette
+            .value(raw)
+            .expect("packed cell holds a valid palette index")
     }
 }
 
@@ -706,16 +610,10 @@ fn value_mask(bits: u8) -> u64 {
     }
 }
 
-/// Number of bits needed to represent `value`; zero for zero.
-#[inline]
-fn value_bits(value: u32) -> u8 {
-    (32 - value.leading_zeros()) as u8
-}
-
 /// Number of bits needed to index `len` palette entries.
 ///
 /// A palette with zero or one entry needs no index bits; otherwise this is
-/// `ceil(log2(len))`, capped at 8 by [`MAX_PALETTE_SIZE`].
+/// `ceil(log2(len))`, up to 32 bits.
 #[inline]
 fn palette_bits(len: usize) -> u8 {
     if len <= 1 {
@@ -727,7 +625,7 @@ fn palette_bits(len: usize) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PackedIntArray, Palette, PalettedContainer, MAX_PALETTE_SIZE};
+    use super::{PackedIntArray, Palette, PalettedContainer};
     use crate::id::Id;
 
     #[test]
@@ -812,23 +710,21 @@ mod tests {
     }
 
     #[test]
-    fn palette_keeps_insertion_order_and_rejects_overflow() {
+    fn palette_keeps_insertion_order() {
         let mut palette = Palette::new();
-        assert_eq!(palette.insert(7), Some(0));
-        assert_eq!(palette.insert(3), Some(1));
-        assert_eq!(palette.insert(7), Some(0));
+        assert_eq!(palette.insert(7), 0);
+        assert_eq!(palette.insert(3), 1);
+        assert_eq!(palette.insert(7), 0);
         assert_eq!(palette.get_index(3), Some(1));
         assert_eq!(palette.value(0), Some(7));
         assert_eq!(palette.value(1), Some(3));
         assert_eq!(palette.values(), &[7, 3]);
 
-        let mut full = Palette::new();
-        for value in 0..MAX_PALETTE_SIZE as u32 {
-            assert_eq!(full.insert(value), Some(value));
+        let mut large = Palette::new();
+        for value in 0..300u32 {
+            assert_eq!(large.insert(value), value);
         }
-        assert_eq!(full.len(), MAX_PALETTE_SIZE);
-        assert_eq!(full.insert(1000), None);
-        assert_eq!(full.len(), MAX_PALETTE_SIZE);
+        assert_eq!(large.len(), 300);
     }
 
     #[test]
@@ -836,7 +732,6 @@ mod tests {
         let container = PalettedContainer::new(16u32, 5u8);
         assert_eq!(container.len(), 16);
         assert_eq!(container.bits(), 0);
-        assert!(!container.is_direct());
         assert_eq!(container.palette().values(), &[5]);
         for index in 0..16 {
             assert_eq!(container.get(index), 5);
@@ -864,21 +759,23 @@ mod tests {
     }
 
     #[test]
-    fn container_converts_to_direct_mode() {
-        // 300 distinct values exceed the 256-entry palette.
+    fn container_palette_grows_past_256_entries() {
+        // 300 distinct values used to switch to direct mode; the palette now
+        // keeps all of them and widens the packed indices past 8 bits.
         let mut container = PalettedContainer::new(300u32, 0u16);
         for index in 0..300u32 {
             container.set(index, (index * 3) as u16);
         }
-        assert!(container.is_direct());
-        assert_eq!(container.palette().len(), 0);
+        assert_eq!(container.palette().len(), 300);
+        assert_eq!(container.bits(), 9);
         for index in 0..300u32 {
             assert_eq!(container.get(index), (index * 3) as u16);
         }
 
-        // A larger value widens the direct array without losing cells.
+        // A new distinct value extends the palette without losing cells.
         container.set(0, u16::MAX);
-        assert_eq!(container.bits(), 16);
+        assert_eq!(container.palette().len(), 301);
+        assert_eq!(container.bits(), 9);
         assert_eq!(container.get(0), u16::MAX);
         assert_eq!(container.get(1), 3);
         assert_eq!(container.get(299), (299 * 3) as u16);
@@ -896,7 +793,6 @@ mod tests {
 
         container.compact();
         assert_eq!(container.palette().values(), &[2, 5, 9]);
-        assert!(!container.is_direct());
         let expected = [9, 9, 2, 5, 9, 5, 5, 5];
         for (index, &value) in expected.iter().enumerate() {
             assert_eq!(container.get(index as u32), value);
@@ -924,26 +820,30 @@ mod tests {
     }
 
     #[test]
-    fn container_compact_shrinks_direct_mode() {
-        // 300 distinct large values need 16 bits in direct mode.
+    fn container_compact_sorts_and_keeps_all_entries() {
+        // 300 distinct values need 9 palette index bits.
         let mut container = PalettedContainer::new(300u32, 0u16);
         for index in 0..300u32 {
             container.set(index, 60000 + index as u16);
         }
-        assert!(container.is_direct());
-        assert_eq!(container.bits(), 16);
+        // The initial value 0 remains in the palette along with the 300
+        // values written afterwards.
+        assert_eq!(container.palette().len(), 301);
+        assert_eq!(container.bits(), 9);
 
-        // Overwriting every cell with 0..=299 keeps 300 distinct values, so
-        // the container stays direct but only needs 9 bits.
+        // Overwriting every cell with 0..=299 adds those values to the palette.
         for index in 0..300u32 {
             container.set(index, index as u16);
         }
-        assert_eq!(container.bits(), 16);
         let before: Vec<u16> = container.iter().collect();
+        assert_eq!(container.palette().len(), 600);
         container.compact();
-        assert!(container.is_direct());
-        assert_eq!(container.palette().len(), 0);
+        assert_eq!(container.palette().len(), 300);
         assert_eq!(container.bits(), 9);
+        assert_eq!(
+            container.palette().values(),
+            (0..300u32).collect::<Vec<_>>()
+        );
         let after: Vec<u16> = container.iter().collect();
         assert_eq!(before, after);
     }
@@ -961,14 +861,14 @@ mod tests {
         let container = PalettedContainer::<u8>::from_fn(0, |_| unreachable!());
         assert!(container.is_empty());
         assert_eq!(container.len(), 0);
-        assert!(container.is_direct());
+        assert_eq!(container.palette().len(), 0);
 
         let mut container = PalettedContainer::new(0u32, 5u8);
         assert!(container.is_empty());
-        assert!(container.is_direct());
+        assert_eq!(container.palette().len(), 0);
         container.fill(7);
         assert!(container.is_empty());
-        assert!(container.is_direct());
+        assert_eq!(container.palette().len(), 0);
         container.compact();
         assert!(container.is_empty());
     }
@@ -987,8 +887,8 @@ mod tests {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            // The first half draws from a small alphabet (local palette), the
-            // second half from a wide one (direct mode).
+            // The first half draws from a small alphabet, the second half from
+            // a wide one that grows the palette past 256 entries.
             let value = if step < 10_000 {
                 ((state >> 40) % 8) as u16
             } else {
@@ -1001,7 +901,7 @@ mod tests {
                 assert_eq!(got, model, "after step {step}");
             }
         }
-        assert!(container.is_direct());
+        assert!(container.palette().len() > 256);
         let got: Vec<u16> = container.iter().collect();
         assert_eq!(got, model);
 

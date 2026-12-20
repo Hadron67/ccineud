@@ -56,7 +56,7 @@ pub enum ServerToClient {
     /// only; the map presets of one pack are requested with
     /// [`crate::proto::c2s::ClientToServer::ListPresets`].
     ContentCatalog {
-        /// Loaded content packs, in provider order.
+        /// Loaded content packs, in registry key order.
         packs: Vec<ContentPackInfo>,
     },
     /// Map presets of one content pack.
@@ -86,8 +86,11 @@ pub enum ServerToClient {
         doc: DocId,
         /// Behavior pack of this document, copied from `world.behavior_pack()`.
         ///
-        /// The replica uses it to build its own world; the same pack is also
-        /// encoded in the world's save format.
+        /// The replica uses it to build its own world and keeps it for the
+        /// document's lifetime. A save stores only the pack's stable key; the
+        /// world data it contains uses stable definition keys, parameter names
+        /// and stable tile references, while the protocol messages that follow
+        /// keep using document-scoped handles.
         behavior: BehaviorPack,
         /// Complete finite terrain of this document.
         ///

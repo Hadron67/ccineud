@@ -82,6 +82,7 @@ fn test_behavior_pack(entries: Vec<(&str, ElementDef)>) -> BehaviorPack {
         tag: Registry::default(),
         tiles: TileRegistry::default(),
         map_preset: Registry::default(),
+        default_preset: None,
         element_def: elements.finish().expect("the test keys are unique"),
         line_def: lines.finish().expect("the test key is unique"),
     }

@@ -8,7 +8,6 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
 use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
-use ccineud_codec_macros::Encode as DeriveEncode;
 
 use crate::error::PackError;
 use crate::loader::{Loader, NodeId};
@@ -20,13 +19,10 @@ use crate::loader::{Loader, NodeId};
 /// preserves the indices, rebuilding content from the same source reproduces
 /// them, but a different content source may reuse an index for a different
 /// entry.
-#[derive(DeriveEncode)]
-#[codec(transparent)]
 pub struct RegistryId<T> {
     /// Slot index.
     index: u32,
     /// Type tag only; ownership is the registry's.
-    #[codec(skip)]
     _marker: PhantomData<T>,
 }
 
@@ -342,12 +338,35 @@ impl<T: 'static, C: RegistryContext + ?Sized> Decode<C> for RegistryId<T> {
     }
 }
 
+impl<T: 'static, C: RegistryContext + ?Sized> Encode<C> for RegistryId<T> {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        ctx.encode_registry_id::<T, E>(encoder, *self)
+    }
+}
+
 /// Context-provided decoding of registry identifiers and stable keys.
 ///
 /// Binary decoding reads the stored index/key text directly through the unit
 /// context. Structured YAML contexts parse `@key:<key>` references and resolve
 /// them against the tables already collected for the parent container.
 pub trait RegistryContext {
+    /// Encodes one registry identifier.
+    ///
+    /// The default is the non-stable representation: the raw slot index as a
+    /// `u32`. Stable contexts override it and write the entry's stable key text
+    /// instead.
+    fn encode_registry_id<T: 'static, E: Encoder>(
+        &mut self,
+        encoder: &mut E,
+        id: RegistryId<T>,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.u32(id.index())
+    }
+
     /// Decodes one registry identifier.
     fn decode_registry_id<T: 'static, D: Decoder>(
         &mut self,

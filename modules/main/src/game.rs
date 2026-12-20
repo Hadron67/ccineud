@@ -1,7 +1,7 @@
 //! Main-side composition root and the single tick.
 //!
 //! [`Game`] owns every main-side member: the loop clock and target rate
-//! ([`TickRateManager`]), the loaded [`ContentPack`] list, the authoritative
+//! ([`TickRateManager`]), the loaded behavior-pack registry, the authoritative
 //! [`ServerWorkspace`], the [`ConnectionManager`] and the [`FileIoManager`]
 //! shared by the members. The host drives it by calling [`Game::main_loop`] once
 //! per loop iteration with the host and file-system events of that iteration.
@@ -45,12 +45,13 @@
 //!
 //! ## Content lifecycle
 //!
-//! [`Game`] loads a complete [`ContentPack`] list once and keeps it. Every
-//! document created from a pack owns a clone of that pack's behavior pack and
-//! never consults the provider again. [`Game::reload_content`] replaces the list
-//! only when the whole load succeeds and broadcasts the new catalog; opened
-//! documents keep their behavior packs. Resource packs are client-owned and
-//! global; the server never loads, stores or sends them.
+//! [`Game`] loads a complete behavior-pack list once and seals it into a
+//! [`Registry<BehaviorPack>`] keyed by stable pack name. Every document created
+//! from a pack owns a clone of that pack's behavior pack and never consults the
+//! provider or the registry again. [`Game::reload_content`] replaces the
+//! registry only when the whole load succeeds and broadcasts the new catalog;
+//! opened documents keep their behavior packs. Resource packs are client-owned
+//! and global; the server never loads, stores or sends them.
 //!
 //! ## Failure policy
 //!
@@ -63,10 +64,12 @@
 use ccineud_common::fs::{FsApi, FsEvent};
 use ccineud_common::proto::buffer::PacketLimits;
 use ccineud_common::proto::s2c::ServerToClient;
+use ccineud_common::registry::BehaviorPack;
+use ccineud_resources::registry::Registry;
 
 use crate::clock::TickRateManager;
 use crate::connection::ConnectionManager;
-use crate::content::{catalog, validate_packs, ContentLoadError, ContentPack, ContentProvider};
+use crate::content::{catalog, validate_packs, ContentLoadError, ContentProvider};
 use crate::document::ServerWorkspace;
 use crate::host::{FileIoManager, Host, HostEvent};
 use crate::settings::Settings;
@@ -86,8 +89,8 @@ pub struct Game<R> {
     clock: TickRateManager,
     /// Source of the content pack list, kept for reloads.
     reg_provider: R,
-    /// Loaded content packs.
-    packs: Vec<ContentPack>,
+    /// Loaded behavior packs keyed by stable pack name.
+    packs: Registry<BehaviorPack>,
     /// Game-level settings; `settings.config` is the initial configuration of a
     /// new document. Opened documents take their configuration from the save.
     settings: Settings,
@@ -115,8 +118,7 @@ impl<R: ContentProvider> Game<R> {
     /// loaded game. The workspace starts empty, the session table has no
     /// connections and the loop clock is unset until the first clock event.
     pub fn new(mut source: R, settings: Settings) -> Result<Self, ContentLoadError> {
-        let packs = source.load()?;
-        validate_packs(&packs)?;
+        let packs = validate_packs(&source.load()?)?;
         Ok(Game {
             clock: TickRateManager::default(),
             reg_provider: source,
@@ -143,11 +145,12 @@ impl<R: ContentProvider> Game<R> {
     /// Reloads the content pack list from the provider.
     ///
     /// Existing documents keep the behavior packs they were created with; the
-    /// new list is used by later document creation and is announced to every
-    /// ready session. The client reloads its resource pack independently.
+    /// candidate registry is assembled and validated before it replaces the
+    /// current one; the new registry is used by later document creation and
+    /// reopening saves and is announced to every ready session. A failed load
+    /// leaves the old registry and every document untouched.
     pub fn reload_content(&mut self) -> Result<(), ContentLoadError> {
-        let packs = self.reg_provider.load()?;
-        validate_packs(&packs)?;
+        let packs = validate_packs(&self.reg_provider.load()?)?;
         let content = catalog(&packs);
         self.packs = packs;
         for (_, session) in self.connections.iter_mut() {
@@ -165,8 +168,8 @@ impl<R: ContentProvider> Game<R> {
         self.clock.set_target_tps(target_tps)
     }
 
-    /// The loaded content packs.
-    pub fn packs(&self) -> &[ContentPack] {
+    /// The loaded behavior packs, keyed by stable pack name.
+    pub fn packs(&self) -> &Registry<BehaviorPack> {
         &self.packs
     }
 
@@ -245,5 +248,160 @@ impl<R: ContentProvider> Game<R> {
         self.pending.clear();
         self.pending_fs.clear();
         self.connections.shutdown(host);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use ccineud_common::proto::c2s::WorkspaceCommand;
+    use ccineud_common::proto::s2c::ServerToClient;
+    use ccineud_common::registry::BehaviorPack;
+    use ccineud_common::world::DocId;
+    use ccineud_resources::registry::RegistryBuilder;
+
+    use super::Game;
+    use crate::content::{BehaviorPackFile, ContentLoadError, ContentProvider};
+    use crate::settings::Settings;
+
+    struct Batches {
+        batches: VecDeque<Result<Vec<BehaviorPackFile>, ContentLoadError>>,
+    }
+
+    impl ContentProvider for Batches {
+        fn load(&mut self) -> Result<Vec<BehaviorPackFile>, ContentLoadError> {
+            self.batches.pop_front().expect("a scripted batch")
+        }
+    }
+
+    fn entry(behavior: BehaviorPack) -> Vec<BehaviorPackFile> {
+        vec![BehaviorPackFile {
+            name: Box::from("builtin"),
+            behavior,
+        }]
+    }
+
+    fn extended_pack(pack: &BehaviorPack) -> BehaviorPack {
+        let mut builder = RegistryBuilder::new();
+        for (id, definition) in pack.element_def.iter() {
+            builder.add(pack.element_def.key_of(id).unwrap(), definition.clone());
+        }
+        builder.add(
+            "element.extra",
+            pack.element_def
+                .resolve("element.bus")
+                .expect("bus exists")
+                .clone(),
+        );
+        let mut extended = pack.clone();
+        extended.element_def = builder.finish().expect("unique element keys");
+        extended.content_hash = extended.recompute_hash();
+        extended
+    }
+
+    fn document_behavior(messages: &[ServerToClient], doc: DocId) -> BehaviorPack {
+        messages
+            .iter()
+            .find_map(|message| match message {
+                ServerToClient::NewDocument {
+                    doc: introduced,
+                    behavior,
+                    ..
+                } if *introduced == doc => Some(behavior.clone()),
+                _ => None,
+            })
+            .expect("the document is introduced")
+    }
+
+    fn new_document(game: &mut Game<Batches>) -> DocId {
+        game.workspace
+            .apply_command(
+                WorkspaceCommand::NewDocument {
+                    name: None,
+                    pack: Box::from("builtin"),
+                    preset: Some(Box::from("preset.flat")),
+                },
+                &game.packs,
+                &game.settings,
+            )
+            .expect("the document is created")
+            .doc
+            .expect("the document identity")
+    }
+
+    #[test]
+    fn content_reload_replaces_only_the_registry_and_keeps_opened_documents() {
+        let old_pack = crate::test_support::builtin_behavior_pack();
+        let new_pack = extended_pack(&old_pack);
+        let provider = Batches {
+            batches: VecDeque::from([
+                Ok(entry(old_pack.clone())),
+                Ok(entry(new_pack.clone())),
+                Ok(vec![
+                    BehaviorPackFile {
+                        name: Box::from("builtin"),
+                        behavior: new_pack.clone(),
+                    },
+                    BehaviorPackFile {
+                        name: Box::from("builtin"),
+                        behavior: new_pack.clone(),
+                    },
+                ]),
+                Ok(Vec::new()),
+            ]),
+        };
+        let mut game = Game::new(provider, Settings::default()).expect("the content loads");
+        let opened = new_document(&mut game);
+        let before = game.workspace.snapshot();
+        assert!(!document_behavior(&before, opened)
+            .element_def
+            .keys()
+            .any(|key| key == "element.extra"));
+
+        game.reload_content().expect("the new registry loads");
+        assert!(game
+            .packs()
+            .resolve("builtin")
+            .expect("the pack stays loaded")
+            .element_def
+            .resolve("element.extra")
+            .is_some());
+        let after = game.workspace.snapshot();
+        assert_eq!(
+            document_behavior(&after, opened),
+            old_pack,
+            "the opened document keeps its own behavior pack"
+        );
+
+        let created = new_document(&mut game);
+        let created_snapshot = game.workspace.snapshot();
+        let created_pack = document_behavior(&created_snapshot, created);
+        assert!(created_pack.element_def.resolve("element.extra").is_some());
+
+        assert_eq!(
+            game.reload_content(),
+            Err(ContentLoadError::DuplicatePack(Box::from("builtin")))
+        );
+        assert!(game
+            .packs()
+            .resolve("builtin")
+            .expect("a failed reload keeps the old registry")
+            .element_def
+            .resolve("element.extra")
+            .is_some());
+        assert_eq!(
+            document_behavior(&game.workspace.snapshot(), opened),
+            old_pack
+        );
+
+        game.reload_content()
+            .expect("an empty registry replaces the catalog");
+        assert!(game.packs().is_empty());
+        assert_eq!(
+            document_behavior(&game.workspace.snapshot(), opened),
+            old_pack,
+            "deleting the pack key leaves the opened document untouched"
+        );
     }
 }

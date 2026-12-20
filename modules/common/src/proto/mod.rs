@@ -106,7 +106,7 @@ pub struct ContentPackInfo {
 /// The content packs a server can create documents from.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
 pub struct ContentCatalog {
-    /// Packs in provider order.
+    /// Packs in registry key order.
     pub packs: Vec<ContentPackInfo>,
 }
 

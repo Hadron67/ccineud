@@ -479,6 +479,7 @@ pub fn decode_behavior_pack(
         tag,
         tiles,
         map_preset,
+        default_preset: None,
         element_def,
         line_def,
     };

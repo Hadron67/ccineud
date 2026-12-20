@@ -4060,6 +4060,7 @@ mod tests {
             tag: RegistryBuilder::new().finish().expect("empty tag table"),
             tiles: TileRegistry::default(),
             map_preset: RegistryBuilder::new().finish().expect("empty presets"),
+            default_preset: None,
             element_def: elements.finish().expect("element table"),
             line_def: RegistryBuilder::new().finish().expect("empty lines"),
         }

@@ -20,6 +20,18 @@
 //! * `#[codec(decode_ctx = binding => expression)]` does the same while
 //!   decoding. The expression may also use fields decoded earlier, by name.
 //! * `#[codec(ctx = binding => expression)]` writes both directions at once.
+//! * `#[codec(encode_with = binding => expression)]` replaces the value
+//!   encoding of a field with `expression`, which receives the encoder as
+//!   `encoder` and the current context as `binding` and returns
+//!   `Result<(), Error<...>>`. The enclosing record still declares the field.
+//! * `#[codec(decode_with = binding => expression)]` replaces the value
+//!   decoding of a field with `expression`, which receives the decoder as
+//!   `decoder` and the current context as `binding` and returns the decoded
+//!   value wrapped in `Result`.
+//! * `#[codec(encode_when = binding => expression)]` encodes the field (both
+//!   its declaration and its value) only when `expression` is true.
+//! * `#[codec(decode_when = binding => expression)]` reads the field only when
+//!   `expression` is true; otherwise it takes the field's default value.
 //! * `#[codec(default = expression)]` supplies the value of a missing (or
 //!   skipped) field while decoding. It is evaluated once, only when needed.
 //! * `#[codec(skip)]` excludes a field from encoding and from the input.
@@ -78,6 +90,10 @@ struct CtxBinding {
 struct FieldAttrs {
     encode_ctx: Option<CtxBinding>,
     decode_ctx: Option<CtxBinding>,
+    encode_with: Option<CtxBinding>,
+    decode_with: Option<CtxBinding>,
+    encode_when: Option<CtxBinding>,
+    decode_when: Option<CtxBinding>,
     default: Option<Expr>,
     skip: bool,
 }
@@ -191,7 +207,7 @@ fn expand_encode(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     for field in active_fields(&model) {
-        if field.attrs.encode_ctx.is_some() {
+        if field.attrs.encode_ctx.is_some() || field.attrs.encode_with.is_some() {
             continue;
         }
         let ty = &field.ty;
@@ -245,7 +261,7 @@ fn expand_decode(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     for field in active_fields(&model) {
-        if field.attrs.decode_ctx.is_some() {
+        if field.attrs.decode_ctx.is_some() || field.attrs.decode_with.is_some() {
             continue;
         }
         let ty = &field.ty;
@@ -288,6 +304,16 @@ fn expand_decode(input: DeriveInput) -> syn::Result<TokenStream2> {
 }
 
 fn validate_container(model: &Model, attrs: &ContainerAttrs) -> syn::Result<()> {
+    for field in active_fields(model) {
+        if (field.attrs.encode_when.is_some() || field.attrs.decode_when.is_some())
+            && field.ident.is_none()
+        {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "`codec(encode_when)`/`codec(decode_when)` require named fields",
+            ));
+        }
+    }
     if matches!(model.kind, ModelKind::NamedEnum) {
         if attrs.transparent {
             return Err(syn::Error::new_spanned(
@@ -554,7 +580,7 @@ fn parse_container_attrs(attrs: &[Attribute]) -> syn::Result<ContainerAttrs> {
                 }
                 parsed.transparent = true;
             }
-            "skip" | "default" => {
+            "skip" | "default" | "encode_with" | "decode_with" | "encode_when" | "decode_when" => {
                 return Err(syn::Error::new_spanned(
                     attr,
                     format!("`codec({name})` is only valid on fields"),
@@ -574,6 +600,10 @@ fn parse_container_attrs(attrs: &[Attribute]) -> syn::Result<ContainerAttrs> {
 fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
     let mut encode_ctx: Option<CtxBinding> = None;
     let mut decode_ctx: Option<CtxBinding> = None;
+    let mut encode_with: Option<CtxBinding> = None;
+    let mut decode_with: Option<CtxBinding> = None;
+    let mut encode_when: Option<CtxBinding> = None;
+    let mut decode_when: Option<CtxBinding> = None;
     let mut used_ctx = false;
     let mut default = None;
     let mut skip = false;
@@ -588,7 +618,7 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
                     syn::Error::new_spanned(attr, "`codec(encode_ctx)` requires `binding => expr`")
                 })?;
                 let binding = parse_ctx_binding(rhs, attr)?;
-                if used_ctx {
+                if used_ctx || encode_with.is_some() {
                     return Err(conflict(attr));
                 }
                 if encode_ctx.is_some() {
@@ -604,7 +634,7 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
                     syn::Error::new_spanned(attr, "`codec(decode_ctx)` requires `binding => expr`")
                 })?;
                 let binding = parse_ctx_binding(rhs, attr)?;
-                if used_ctx {
+                if used_ctx || decode_with.is_some() {
                     return Err(conflict(attr));
                 }
                 if decode_ctx.is_some() {
@@ -620,12 +650,75 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
                     syn::Error::new_spanned(attr, "`codec(ctx)` requires `binding => expr`")
                 })?;
                 let binding = parse_ctx_binding(rhs, attr)?;
-                if used_ctx || encode_ctx.is_some() || decode_ctx.is_some() {
+                if used_ctx
+                    || encode_ctx.is_some()
+                    || decode_ctx.is_some()
+                    || encode_with.is_some()
+                    || decode_with.is_some()
+                {
                     return Err(conflict(attr));
                 }
                 encode_ctx = Some(binding.clone());
                 decode_ctx = Some(binding);
                 used_ctx = true;
+            }
+            "encode_with" => {
+                let rhs = rhs.ok_or_else(|| {
+                    syn::Error::new_spanned(attr, "`codec(encode_with)` requires `binding => expr`")
+                })?;
+                let binding = parse_ctx_binding(rhs, attr)?;
+                if used_ctx || encode_ctx.is_some() {
+                    return Err(conflict(attr));
+                }
+                if encode_with.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "duplicate `codec(encode_with)` option",
+                    ));
+                }
+                encode_with = Some(binding);
+            }
+            "decode_with" => {
+                let rhs = rhs.ok_or_else(|| {
+                    syn::Error::new_spanned(attr, "`codec(decode_with)` requires `binding => expr`")
+                })?;
+                let binding = parse_ctx_binding(rhs, attr)?;
+                if used_ctx || decode_ctx.is_some() {
+                    return Err(conflict(attr));
+                }
+                if decode_with.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "duplicate `codec(decode_with)` option",
+                    ));
+                }
+                decode_with = Some(binding);
+            }
+            "encode_when" => {
+                let rhs = rhs.ok_or_else(|| {
+                    syn::Error::new_spanned(attr, "`codec(encode_when)` requires `binding => expr`")
+                })?;
+                let binding = parse_ctx_binding(rhs, attr)?;
+                if encode_when.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "duplicate `codec(encode_when)` option",
+                    ));
+                }
+                encode_when = Some(binding);
+            }
+            "decode_when" => {
+                let rhs = rhs.ok_or_else(|| {
+                    syn::Error::new_spanned(attr, "`codec(decode_when)` requires `binding => expr`")
+                })?;
+                let binding = parse_ctx_binding(rhs, attr)?;
+                if decode_when.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "duplicate `codec(decode_when)` option",
+                    ));
+                }
+                decode_when = Some(binding);
             }
             "default" => {
                 let rhs = rhs.ok_or_else(|| {
@@ -668,6 +761,10 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
     Ok(FieldAttrs {
         encode_ctx,
         decode_ctx,
+        encode_with,
+        decode_with,
+        encode_when,
+        decode_when,
         default,
         skip,
     })
@@ -800,10 +897,24 @@ fn encode_body(
                 let member = field.ident.as_ref().unwrap();
                 let encoded =
                     encode_one(field, quote! { &self.#member }, encoder, ctx, names, ctx_ty)?;
-                ops.push(quote! {
-                    ::ccineud_codec::Encoder::field(#encoder, #key)?;
-                    #encoded
-                });
+                if let Some(spec) = &field.attrs.encode_when {
+                    let binding = &spec.binding;
+                    let expr = &spec.expr;
+                    ops.push(quote! {
+                        if {
+                            let #binding = &mut *#ctx;
+                            #expr
+                        } {
+                            ::ccineud_codec::Encoder::field(#encoder, #key)?;
+                            #encoded
+                        }
+                    });
+                } else {
+                    ops.push(quote! {
+                        ::ccineud_codec::Encoder::field(#encoder, #key)?;
+                        #encoded
+                    });
+                }
             }
             Ok(quote! {
                 ::ccineud_codec::Encoder::begin_struct(#encoder, #name_lit)?;
@@ -1003,10 +1114,24 @@ fn encode_named_pattern_fields(
         let value_ident = Ident::new(&format!("__value_{i}"), Span::call_site());
         let key = field.key.as_ref().unwrap();
         let encoded = encode_one(field, quote! { #value_ident }, encoder, ctx, names, ctx_ty)?;
-        ops.push(quote! {
-            ::ccineud_codec::Encoder::field(#encoder, #key)?;
-            #encoded
-        });
+        if let Some(spec) = &field.attrs.encode_when {
+            let binding = &spec.binding;
+            let expr = &spec.expr;
+            ops.push(quote! {
+                if {
+                    let #binding = &mut *#ctx;
+                    #expr
+                } {
+                    ::ccineud_codec::Encoder::field(#encoder, #key)?;
+                    #encoded
+                }
+            });
+        } else {
+            ops.push(quote! {
+                ::ccineud_codec::Encoder::field(#encoder, #key)?;
+                #encoded
+            });
+        }
     }
     Ok(quote! { #(#ops)* })
 }
@@ -1020,6 +1145,17 @@ fn encode_one(
     ctx_ty: &TokenStream2,
 ) -> syn::Result<TokenStream2> {
     let ty = &field.ty;
+    if let Some(spec) = &field.attrs.encode_with {
+        let binding = &spec.binding;
+        let expr = &spec.expr;
+        return Ok(quote! {
+            {
+                let #binding = &mut *#ctx;
+                let encoder = &mut *#encoder;
+                #expr?;
+            }
+        });
+    }
     if let Some(spec) = &field.attrs.encode_ctx {
         let binding = &spec.binding;
         let expr = &spec.expr;
@@ -1388,13 +1524,28 @@ fn decode_field_local(
     let key = field.key.as_ref().unwrap();
     let present = decode_one(field, decoder, ctx, names, ctx_ty)?;
     let missing = missing_tokens(field, &key.value(), ctx, names);
-    Ok(quote! {
-        let #var = if ::ccineud_codec::Decoder::field(#decoder, #key)? {
-            #present
-        } else {
-            #missing
-        };
-    })
+    if let Some(spec) = &field.attrs.decode_when {
+        let binding = &spec.binding;
+        let expr = &spec.expr;
+        Ok(quote! {
+            let #var = if {
+                let #binding = &mut *#ctx;
+                #expr
+            } && ::ccineud_codec::Decoder::field(#decoder, #key)? {
+                #present
+            } else {
+                #missing
+            };
+        })
+    } else {
+        Ok(quote! {
+            let #var = if ::ccineud_codec::Decoder::field(#decoder, #key)? {
+                #present
+            } else {
+                #missing
+            };
+        })
+    }
 }
 
 fn decode_sequence_field_local(
@@ -1442,8 +1593,13 @@ fn default_value(field: &FieldInfo, ctx: &Ident, _names: &Names) -> TokenStream2
 }
 
 fn default_tokens(field: &FieldInfo, default: &Expr, ctx: &Ident) -> TokenStream2 {
-    if let Some(spec) = &field.attrs.decode_ctx {
-        let binding = &spec.binding;
+    let binding = field
+        .attrs
+        .decode_when
+        .as_ref()
+        .map(|spec| &spec.binding)
+        .or_else(|| field.attrs.decode_ctx.as_ref().map(|spec| &spec.binding));
+    if let Some(binding) = binding {
         quote! {
             {
                 let #binding = &mut *#ctx;
@@ -1499,6 +1655,17 @@ fn decode_one(
 ) -> syn::Result<TokenStream2> {
     let ty = &field.ty;
     let decoder_ty = &names.decoder_ty;
+    if let Some(spec) = &field.attrs.decode_with {
+        let binding = &spec.binding;
+        let expr = &spec.expr;
+        return Ok(quote! {
+            {
+                let #binding = &mut *#ctx;
+                let decoder = &mut *#decoder;
+                (#expr)?
+            }
+        });
+    }
     if let Some(spec) = &field.attrs.decode_ctx {
         let binding = &spec.binding;
         let expr = &spec.expr;

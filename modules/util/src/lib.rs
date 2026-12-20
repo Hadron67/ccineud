@@ -12,7 +12,7 @@
 //!   result, used where determinism must not depend on hashing;
 //! * [`palette`]: the [`palette::PackedIntArray`] bit packer and
 //!   [`palette::PalettedContainer`], which store chunk terrain as a palette
-//!   plus packed indices (or raw values in direct mode);
+//!   plus packed indices;
 //! * [`math`]: plain geometric and colour value types (vectors, rectangles
 //!   and colours) shared by the simulation and the renderer;
 //! * [`input`]: the platform-neutral pointer and keyboard vocabulary of the

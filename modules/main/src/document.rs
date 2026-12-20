@@ -76,18 +76,20 @@ use ccineud_common::proto::s2c::{
 };
 use ccineud_common::proto::{CreatedObject, DocumentIds, ObjId, ObjRef, RequestId};
 use ccineud_common::registry::element::ElementPort;
+use ccineud_common::registry::{BehaviorPack, RegistryKey};
 use ccineud_common::world::terrain::TerrainError;
 use ccineud_common::world::{
     DocId, Document, DocumentStatus, Element, ElementPortRef, Line, Net, SharedDocumentPart,
     WaypointPortRef, Workspace, World, WorldError,
 };
 use ccineud_core::diag::Diagnostics;
+use ccineud_resources::registry::Registry;
 use ccineud_util::id::Id;
 use ccineud_util::str::Str;
 
 use crate::clock::{TickInfo, TickRateManager};
 use crate::connection::{ConnectionManager, FileIntent};
-use crate::content::{find_pack, ContentPack};
+use crate::content::find_pack;
 use crate::host::{ConnectionId, FileIoManager, HostEvent};
 use crate::settings::Settings;
 use crate::world::{AdvanceError, CircuitBuildError, StepControl, WorldCircuit};
@@ -118,6 +120,11 @@ use crate::world::{AdvanceError, CircuitBuildError, StepControl, WorldCircuit};
 #[derive(Debug)]
 pub struct ServerDocumentPart {
     circuit: WorldCircuit,
+    /// Stable key of the behavior pack this document was created with or
+    /// opened against. Used only to address the pack when saving and when
+    /// locating a candidate pack on reopen; runtime edits never consult the
+    /// content registry.
+    pack_key: RegistryKey<BehaviorPack>,
     /// Simulation time requested by a paused `Step` and not yet stepped.
     ///
     /// Cleared by `Run`, `Pause`, `CancelStep` and when the document faults.
@@ -143,9 +150,13 @@ impl ServerDocumentPart {
     /// The document's configuration lives in the circuit; `Settings` is
     /// game-level and is not copied per document. The first tick produces a
     /// frame even while paused (`frame_requested` starts `true`).
-    pub fn new(circuit: WorldCircuit) -> Result<ServerDocumentPart, WorkspaceError> {
+    pub fn new(
+        circuit: WorldCircuit,
+        pack_key: RegistryKey<BehaviorPack>,
+    ) -> Result<ServerDocumentPart, WorkspaceError> {
         Ok(ServerDocumentPart {
             circuit,
+            pack_key,
             pending_sim_time: 0.0,
             frame_requested: true,
             diagnostics: Vec::new(),
@@ -279,6 +290,10 @@ impl ServerDocumentPart {
         shared
             .world
             .check_invariants()
+            .map_err(WorkspaceError::from)?;
+        shared
+            .world
+            .check_content(shared.world.behavior_pack())
             .map_err(WorkspaceError::from)?;
         self.circuit
             .check_invariants(&shared.world)
@@ -1879,10 +1894,11 @@ fn storage_error_code(error: &StorageError) -> u16 {
     match error {
         StorageError::Malformed => 1,
         StorageError::VersionMismatch { .. } => 2,
-        StorageError::ContentMismatch => 3,
-        StorageError::InvalidConfig => 4,
-        StorageError::StateMismatch => 5,
-        StorageError::Encode => 6,
+        StorageError::MissingPack(_) => 3,
+        StorageError::ContentMismatch(_) => 4,
+        StorageError::InvalidConfig => 5,
+        StorageError::StateMismatch => 6,
+        StorageError::Encode => 7,
     }
 }
 
@@ -2144,9 +2160,10 @@ impl ServerWorkspace {
     /// by this function: [`ServerWorkspace::tick`] turns it into the correlated
     /// `CommandResult` reply for the originating session.
     ///
-    /// `packs` supplies the behavior packs for a newly created document; an
-    /// opened document decodes its own behavior pack from the save. `settings`
-    /// is the game-level settings: `config` and the step control
+    /// `packs` is the content registry used to copy the behavior pack of a
+    /// newly created document; an opened document looks its pack up in the same
+    /// registry by the save's stable pack key. `settings` is the game-level
+    /// settings: `config` and the step control
     /// ([`StepControl`](crate::world::StepControl)) are the initial values of a
     /// new document.
     ///
@@ -2157,27 +2174,25 @@ impl ServerWorkspace {
     pub fn apply_command(
         &mut self,
         command: WorkspaceCommand,
-        packs: &[ContentPack],
+        packs: &Registry<BehaviorPack>,
         settings: &Settings,
     ) -> Result<CommandOutcome, WorkspaceError> {
         match command {
             WorkspaceCommand::NewDocument { name, pack, preset } => {
-                let content =
+                let behavior =
                     find_pack(packs, &pack).ok_or(WorkspaceError::BadParameter("pack"))?;
                 let preset = match preset {
-                    Some(key) => content
-                        .behavior
+                    Some(key) => behavior
                         .map_preset
                         .find(&key)
-                        .and_then(|id| content.behavior.map_preset.get(id))
+                        .and_then(|id| behavior.map_preset.get(id))
                         .ok_or(WorkspaceError::BadParameter("preset"))?
                         .clone(),
                     None => {
-                        let id = content
+                        let id = behavior
                             .default_preset
                             .ok_or(WorkspaceError::BadParameter("preset"))?;
-                        content
-                            .behavior
+                        behavior
                             .map_preset
                             .get(id)
                             .ok_or(WorkspaceError::BadParameter("preset"))?
@@ -2188,7 +2203,7 @@ impl ServerWorkspace {
                     .config
                     .validate()
                     .map_err(|_| WorkspaceError::BadParameter("settings.config"))?;
-                let mut world = World::new(content.behavior.clone());
+                let mut world = World::new(behavior.clone());
                 world
                     .apply_preset(&preset)
                     .map_err(WorkspaceError::Terrain)?;
@@ -2200,7 +2215,7 @@ impl ServerWorkspace {
                             }
                             other => WorkspaceError::Core(other.to_string().into_boxed_str()),
                         })?;
-                let extra = ServerDocumentPart::new(circuit)?;
+                let extra = ServerDocumentPart::new(circuit, RegistryKey::from_str(&pack))?;
                 let title = name.unwrap_or_else(|| {
                     Str::Dynamic(format!("untitled {}", self.next_doc + 1).into_boxed_str())
                 });
@@ -2384,7 +2399,7 @@ impl ServerWorkspace {
         clock: &TickRateManager,
         conn: &mut ConnectionManager,
         file_io: &mut FileIoManager,
-        packs: &[ContentPack],
+        packs: &Registry<BehaviorPack>,
         settings: &Settings,
     ) {
         let mut disconnected: Vec<ConnectionId> = Vec::new();
@@ -2407,7 +2422,7 @@ impl ServerWorkspace {
         for event in fs_events {
             match event {
                 FsEvent::Read { request, result } => {
-                    self.apply_file_read(*request, result, conn, settings);
+                    self.apply_file_read(*request, result, conn, packs, settings);
                 }
                 FsEvent::Written { request, result } => {
                     self.apply_file_written(*request, result, conn);
@@ -2579,6 +2594,7 @@ impl ServerWorkspace {
         id: FileRequestId,
         result: &Result<Box<[u8]>, FsError>,
         conn: &mut ConnectionManager,
+        packs: &Registry<BehaviorPack>,
         settings: &Settings,
     ) {
         let Some(pending) = self.pending_files.get(&id) else {
@@ -2611,7 +2627,7 @@ impl ServerWorkspace {
                 return;
             }
         };
-        let mut document = match storage::decode(bytes, StepControl::from(settings)) {
+        let mut document = match storage::decode(bytes, packs, StepControl::from(settings)) {
             Ok(document) => document,
             Err(error) => {
                 send_message(
@@ -3084,8 +3100,12 @@ pub enum StorageError {
         /// Version supported by this build.
         expected: u16,
     },
-    /// The behavior pack's schema or content hash does not match its tables.
-    ContentMismatch,
+    /// The save names a behavior pack that is not in the current content
+    /// registry.
+    MissingPack(Box<str>),
+    /// The referenced behavior pack is loaded, but the saved world references
+    /// definitions, parameters or instance structure that it no longer has.
+    ContentMismatch(Box<str>),
     /// The saved core configuration fails `Config::validate`.
     InvalidConfig,
     /// The core state does not match the configuration or the rebuilt netlist.
@@ -3104,8 +3124,11 @@ impl core::fmt::Display for StorageError {
                     "save version {found} is not supported (expected {expected})"
                 )
             }
-            StorageError::ContentMismatch => {
-                f.write_str("document behavior pack does not match its saved hash")
+            StorageError::MissingPack(key) => {
+                write!(f, "behavior pack `{key}` is not loaded")
+            }
+            StorageError::ContentMismatch(message) => {
+                write!(f, "document content is incompatible: {message}")
             }
             StorageError::InvalidConfig => f.write_str("document core configuration is invalid"),
             StorageError::StateMismatch => {
@@ -3118,20 +3141,26 @@ impl core::fmt::Display for StorageError {
 
 /// Codec module of one whole document file.
 ///
-/// Layout, in order: a 16-byte magic, the [`storage::VERSION`], the
-/// shared document part (which encodes the behavior pack, terrain, simulation
-/// state and object arenas), and [`WorldCircuit::save`] (core configuration and
-/// run state). `Settings` is game-level and is not part of a document file.
+/// Layout, in order: a 16-byte magic, the [`storage::VERSION`], the stable key
+/// of the document's behavior pack, the content hash of that pack at write
+/// time (kept only for error attribution), the shared document part encoded
+/// with stable definition/parameter/tile references and the behavior pack
+/// omitted, and [`WorldCircuit::save`] (core configuration and run state). A
+/// behavior pack's bytes are never written to the file; `Settings` is
+/// game-level and is not part of a document file.
 ///
-/// A decode checks the magic and the version before reading any table, checks
-/// the behavior pack's schema and content hash, and lets
-/// [`WorldCircuit::load`] reject an invalid configuration, an invalid rebuilt
-/// netlist or a state that does not match it; the workspace is never handed a
-/// half-decoded document.
+/// A decode checks the magic and the version before reading any table, looks
+/// the pack key up in the current content registry, copies the pack into the
+/// world and decodes the stable world data against it. A missing pack, a
+/// content incompatibility, a malformed file, an invalid configuration and a
+/// damaged core state are reported as distinct errors; the workspace is never
+/// handed a half-decoded document.
 pub mod storage {
     use ccineud_codec::binary::{BinaryDecoder, BinaryEncoder};
-    use ccineud_codec::{Decode, Encode};
-    use ccineud_common::world::{Document, DocumentStatus, SharedDocumentPart};
+    use ccineud_codec::{Decode, Decoder, Encode, Encoder, ErrorKind};
+    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey};
+    use ccineud_common::world::{Document, DocumentStatus, SharedDocumentPart, StableContext};
+    use ccineud_resources::registry::Registry;
 
     use crate::world::{CircuitLoadError, StepControl, WorldCircuit};
 
@@ -3141,10 +3170,11 @@ pub mod storage {
     pub const MAGIC: [u8; 16] = *b"__CCINEUD_SAVE__";
 
     /// Save-format version. Pre-alpha: the layout changes without migration.
-    pub const VERSION: u16 = 4;
+    pub const VERSION: u16 = 5;
 
     /// Encodes one document file.
     pub fn encode(document: &Document<ServerDocumentPart>) -> Result<Vec<u8>, StorageError> {
+        let pack = document.shared.world.behavior_pack();
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
         {
@@ -3152,9 +3182,16 @@ pub mod storage {
             VERSION
                 .encode(&mut encoder, &mut ())
                 .map_err(|_| StorageError::Encode)?;
+            encoder
+                .str(document.extra.pack_key.as_str())
+                .map_err(|_| StorageError::Encode)?;
+            pack.content_hash
+                .encode(&mut encoder, &mut ())
+                .map_err(|_| StorageError::Encode)?;
+            let mut ctx = StableContext::new(pack);
             document
                 .shared
-                .encode(&mut encoder, &mut ())
+                .encode(&mut encoder, &mut ctx)
                 .map_err(|_| StorageError::Encode)?;
         }
         document
@@ -3165,20 +3202,21 @@ pub mod storage {
         Ok(bytes)
     }
 
-    /// Decodes one document file.
+    /// Decodes one document file against the current content registry.
     ///
     /// [`StepControl`](crate::world::StepControl) is game-level and not saved,
     /// so the caller passes the current one; the restored circuit starts in the
     /// trapezoidal scheme with the window closed.
     ///
-    /// A malformed file, a mismatching magic or version, a behavior pack whose
-    /// hash does not match its tables, a core configuration that fails
-    /// validation, a rebuilt netlist the core rejects and a state that does not
-    /// fit it are all rejected. The mapping from
-    /// [`WorldCircuit::load`](crate::world::WorldCircuit::load) failures is:
-    /// `Codec → Malformed`, `Config → InvalidConfig`,
-    /// `Core(_) → StateMismatch`. On success the runtime is built and the wire
-    /// identities are assigned before the document is returned.
+    /// A malformed file, a missing pack, a pack whose content no longer fits
+    /// the saved world, a core configuration that fails validation, a rebuilt
+    /// netlist the core rejects and a state that does not fit it are all
+    /// rejected. The mapping from [`WorldCircuit::load`](crate::world::WorldCircuit::load)
+    /// failures is: `Codec → Malformed`, `Config → InvalidConfig`, and
+    /// `Core(_)` is `ContentMismatch` when the saved pack hash differs from
+    /// the current pack's hash and `StateMismatch` otherwise. On success the
+    /// runtime is built and the wire identities are assigned before the
+    /// document is returned.
     ///
     /// Opening normalizes the run state: `sim.time` is the main-owned value from
     /// the save (the core carries no absolute time), the status becomes `Paused`
@@ -3186,13 +3224,14 @@ pub mod storage {
     /// `true` so the first tick produces a frame.
     pub fn decode(
         bytes: &[u8],
+        packs: &Registry<BehaviorPack>,
         step: StepControl,
     ) -> Result<Document<ServerDocumentPart>, StorageError> {
         if bytes.len() < MAGIC.len() || bytes[..MAGIC.len()] != MAGIC[..] {
             return Err(StorageError::Malformed);
         }
         let mut source = &bytes[MAGIC.len()..];
-        let shared = {
+        let (shared, pack_key, saved_hash) = {
             let mut decoder = BinaryDecoder::new(&mut source);
             let version =
                 u16::decode(&mut decoder, &mut ()).map_err(|_| StorageError::Malformed)?;
@@ -3202,20 +3241,51 @@ pub mod storage {
                     expected: VERSION,
                 });
             }
-            SharedDocumentPart::decode(&mut decoder, &mut ())
-                .map_err(|_| StorageError::Malformed)?
+            let pack_key = decoder.str().map_err(|_| StorageError::Malformed)?;
+            let saved_hash =
+                ContentHash::decode(&mut decoder, &mut ()).map_err(|_| StorageError::Malformed)?;
+            let Some(pack) = packs.resolve(&pack_key) else {
+                return Err(StorageError::MissingPack(pack_key.into_boxed_str()));
+            };
+            let mut ctx = StableContext::new(pack);
+            let shared =
+                SharedDocumentPart::decode(&mut decoder, &mut ctx).map_err(|error| match error
+                    .kind()
+                {
+                    ErrorKind::Unsupported => {
+                        StorageError::ContentMismatch(Box::from(error.message()))
+                    }
+                    ErrorKind::Backend | ErrorKind::Protocol | ErrorKind::Invalid => {
+                        StorageError::Malformed
+                    }
+                })?;
+            (shared, pack_key, saved_hash)
         };
-        let behavior = shared.world.behavior_pack();
-        if behavior.content_hash != behavior.recompute_hash() {
-            return Err(StorageError::ContentMismatch);
-        }
+        shared
+            .world
+            .check_invariants()
+            .map_err(|_| StorageError::Malformed)?;
+        shared
+            .world
+            .check_content(shared.world.behavior_pack())
+            .map_err(|error| StorageError::ContentMismatch(error.to_string().into_boxed_str()))?;
+        let current_hash = shared.world.behavior_pack().content_hash;
         let circuit =
             WorldCircuit::load(&shared.world, &mut source, step).map_err(|error| match error {
                 CircuitLoadError::Codec(_) => StorageError::Malformed,
                 CircuitLoadError::Config(_) => StorageError::InvalidConfig,
-                CircuitLoadError::Core(_) => StorageError::StateMismatch,
+                CircuitLoadError::Core(_) => {
+                    if saved_hash != current_hash {
+                        StorageError::ContentMismatch(Box::from(
+                            "the saved circuit state was built against different behavior pack content",
+                        ))
+                    } else {
+                        StorageError::StateMismatch
+                    }
+                }
             })?;
-        let extra = ServerDocumentPart::new(circuit).map_err(|_| StorageError::Malformed)?;
+        let extra = ServerDocumentPart::new(circuit, RegistryKey::from_str(&pack_key))
+            .map_err(|_| StorageError::Malformed)?;
         let mut document = Document { shared, extra };
         document.shared.world.data.sim.status = DocumentStatus::Paused;
         document.extra.frame_requested = true;
@@ -3228,13 +3298,19 @@ pub mod storage {
 mod tests {
     use std::collections::BTreeMap;
 
-    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode, BinaryEncoder};
+    use ccineud_codec::Encode;
+    use ccineud_common::expression::{
+        FormalArg, Function, FunctionType, Inst, ParamSource, Type, Value,
+    };
     use ccineud_common::math::{SchematicPlacement, Transform, Vec3};
     use ccineud_common::proto::c2s::{ClientToServer, SimCommand, WorkspaceCommand};
     use ccineud_common::proto::element::{WorldUpdate, WorldUpdateRequest};
     use ccineud_common::proto::s2c::{CommandResult, DocumentDelta, SaveOutcome, ServerToClient};
     use ccineud_common::proto::{DocumentIds, ObjId, ObjRef, RequestId, PROTOCOL_VERSION};
-    use ccineud_common::registry::element::{ElementDef, ElementPort};
+    use ccineud_common::registry::element::{ElementDef, ElementPort, InternalNet};
+    use ccineud_common::registry::line::LineDef;
+    use ccineud_common::registry::param::ParamDef;
     use ccineud_common::world::terrain::TerrainError;
     use ccineud_common::world::{
         DocId, Document, DocumentStatus, ElementPortRef, SharedDocumentPart, WaypointPortRef,
@@ -3249,13 +3325,17 @@ mod tests {
 
     use crate::clock::{TickInfo, TickRateManager};
     use crate::connection::ConnectionManager;
-    use crate::content::{ContentPack, ContentProvider, PackProvider};
+    use crate::content::{validate_packs, ContentProvider, PackProvider};
     use crate::host::{ConnectionId, FileIoManager, Host, HostEvent};
     use crate::settings::Settings;
     use crate::world::{StepControl, WorldCircuit};
     use ccineud_common::fs::{FileRequestId, FsApi, FsError, FsEvent};
+    use ccineud_common::registry::{BehaviorPack, L10nKey, RegistryKey};
+    use ccineud_resources::registry::Registry;
 
-    use super::{storage, FreshIds, ServerDocumentPart, ServerWorkspace, WorkspaceError};
+    use super::{
+        storage, FreshIds, ServerDocumentPart, ServerWorkspace, StorageError, WorkspaceError,
+    };
 
     type TestDocument = Document<ServerDocumentPart>;
 
@@ -3273,7 +3353,8 @@ mod tests {
                 path: None,
                 dirty: false,
             },
-            extra: ServerDocumentPart::new(circuit).expect("document runtime"),
+            extra: ServerDocumentPart::new(circuit, RegistryKey::from_str("builtin"))
+                .expect("document runtime"),
         }
     }
 
@@ -3615,8 +3696,10 @@ mod tests {
         assert!(anchor > new_line, "the anchor follows the line creation");
 
         let bytes = storage::encode(&doc).expect("the document saves");
+        let packs = builtin_packs();
         let decoded = storage::decode(
             &bytes,
+            &packs,
             StepControl {
                 max_dt_attempts: 0,
                 transient_window_s: 0.0,
@@ -3914,7 +3997,7 @@ mod tests {
         conn: ConnectionManager,
         clock: TickRateManager,
         file_io: FileIoManager,
-        packs: Vec<ContentPack>,
+        packs: Registry<BehaviorPack>,
         settings: Settings,
         host: TestHost,
         clock_millis: u64,
@@ -4036,9 +4119,10 @@ mod tests {
         }
     }
 
-    fn builtin_packs() -> Vec<ContentPack> {
+    fn builtin_packs() -> Registry<BehaviorPack> {
         let mut provider = PackProvider::single(crate::test_support::builtin_behavior_zip());
-        provider.load().expect("the builtin pack loads")
+        let loaded = provider.load().expect("the builtin pack loads");
+        validate_packs(&loaded).expect("the builtin pack validates")
     }
 
     fn command_result(messages: &[ServerToClient], request: RequestId) -> Option<&CommandResult> {
@@ -4183,13 +4267,17 @@ mod tests {
         let client = server.connect_ready();
         let doc = server.new_document(client, RequestId::new(0));
 
-        let bus = server.packs[0]
-            .behavior
+        let bus = server
+            .packs
+            .resolve("builtin")
+            .expect("the builtin pack is loaded")
             .element_def
             .find("element.bus")
             .expect("the builtin pack defines a bus");
-        let line = server.packs[0]
-            .behavior
+        let line = server
+            .packs
+            .resolve("builtin")
+            .expect("the builtin pack is loaded")
             .line_def
             .find("line.overhead")
             .expect("the builtin pack defines a line");
@@ -4369,7 +4457,7 @@ mod tests {
 
         // The bytes decode back into the same terrain, simulation time and
         // object set.
-        let decoded = storage::decode(&bytes, StepControl::from(&server.settings))
+        let decoded = storage::decode(&bytes, &server.packs, StepControl::from(&server.settings))
             .expect("the saved bytes decode");
         let live = server
             .workspace
@@ -4437,8 +4525,15 @@ mod tests {
             Err(WorkspaceError::BadParameter("preset"))
         );
 
-        let mut no_default = packs.clone();
-        no_default[0].default_preset = None;
+        let mut builder = RegistryBuilder::new();
+        for (id, pack) in packs.iter() {
+            let mut pack = pack.clone();
+            if packs.key_of(id) == Some("builtin") {
+                pack.default_preset = None;
+            }
+            builder.add(packs.key_of(id).expect("every pack has a key"), pack);
+        }
+        let no_default = builder.finish().expect("unique pack keys");
         assert_eq!(
             workspace.apply_command(
                 WorkspaceCommand::NewDocument {
@@ -4518,8 +4613,9 @@ mod tests {
             .expect("the close succeeds");
         assert!(workspace.snapshot().is_empty());
 
-        let bus = packs[0]
-            .behavior
+        let bus = packs
+            .resolve("builtin")
+            .expect("the builtin pack is loaded")
             .element_def
             .find("element.bus")
             .expect("the builtin pack defines a bus");
@@ -4562,8 +4658,10 @@ mod tests {
         let client = server.connect_ready();
         let doc = server.new_document(client, RequestId::new(0));
 
-        let bus = server.packs[0]
-            .behavior
+        let bus = server
+            .packs
+            .resolve("builtin")
+            .expect("the builtin pack is loaded")
             .element_def
             .find("element.bus")
             .expect("the builtin pack defines a bus");
@@ -4696,5 +4794,302 @@ mod tests {
             server.workspace.snapshot().is_empty(),
             "no half-decoded document is inserted"
         );
+    }
+
+    fn registry_with(pack: BehaviorPack) -> Registry<BehaviorPack> {
+        let mut builder = RegistryBuilder::new();
+        builder.add("builtin", pack);
+        builder.finish().expect("unique pack keys")
+    }
+
+    fn document_with_element(key: &str) -> TestDocument {
+        let mut doc = document();
+        let proto = element_proto(&doc, key);
+        let outcome = ServerDocumentPart::apply_requests(&mut doc, &[placed_element(proto, 0.0)]);
+        assert!(outcome.partial.is_none(), "the element is placed");
+        doc
+    }
+
+    fn edit_element_pack(
+        pack: &BehaviorPack,
+        key: &str,
+        mut edit: impl FnMut(&mut ElementDef),
+    ) -> BehaviorPack {
+        let mut builder = RegistryBuilder::new();
+        for (id, definition) in pack.element_def.iter() {
+            let entry_key = pack.element_def.key_of(id).expect("element key");
+            let mut definition = definition.clone();
+            if entry_key == key {
+                edit(&mut definition);
+            }
+            builder.add(entry_key, definition);
+        }
+        let mut pack = pack.clone();
+        pack.element_def = builder.finish().expect("unique element keys");
+        pack.content_hash = pack.recompute_hash();
+        pack
+    }
+
+    fn remove_element_pack(pack: &BehaviorPack, key: &str) -> BehaviorPack {
+        let mut builder = RegistryBuilder::new();
+        for (id, definition) in pack.element_def.iter() {
+            let entry_key = pack.element_def.key_of(id).expect("element key");
+            if entry_key != key {
+                builder.add(entry_key, definition.clone());
+            }
+        }
+        let mut pack = pack.clone();
+        pack.element_def = builder.finish().expect("unique element keys");
+        pack.content_hash = pack.recompute_hash();
+        pack
+    }
+
+    fn edit_line_pack(
+        pack: &BehaviorPack,
+        key: &str,
+        mut edit: impl FnMut(&mut LineDef),
+    ) -> BehaviorPack {
+        let mut builder = RegistryBuilder::new();
+        for (id, definition) in pack.line_def.iter() {
+            let entry_key = pack.line_def.key_of(id).expect("line key");
+            let mut definition = definition.clone();
+            if entry_key == key {
+                edit(&mut definition);
+            }
+            builder.add(entry_key, definition);
+        }
+        let mut pack = pack.clone();
+        pack.line_def = builder.finish().expect("unique line keys");
+        pack.content_hash = pack.recompute_hash();
+        pack
+    }
+
+    fn storage_step() -> StepControl {
+        StepControl {
+            max_dt_attempts: 0,
+            transient_window_s: 0.0,
+        }
+    }
+
+    #[test]
+    fn storage_decode_distinguishes_missing_packs_format_and_version() {
+        let doc = document();
+        let bytes = storage::encode(&doc).expect("the document saves");
+        assert!(matches!(
+            storage::decode(&bytes, &Registry::default(), storage_step()),
+            Err(StorageError::MissingPack(key)) if key.as_ref() == "builtin"
+        ));
+        let pack = crate::test_support::builtin_behavior_pack();
+        let packs = registry_with(pack);
+        assert!(storage::decode(&bytes, &packs, storage_step()).is_ok());
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(matches!(
+            storage::decode(&bad_magic, &packs, storage_step()),
+            Err(StorageError::Malformed)
+        ));
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(matches!(
+            storage::decode(&truncated, &packs, storage_step()),
+            Err(StorageError::Malformed)
+        ));
+        let mut old_version = bytes.clone();
+        old_version[storage::MAGIC.len()..storage::MAGIC.len() + 2]
+            .copy_from_slice(&(storage::VERSION - 1).to_le_bytes());
+        assert!(matches!(
+            storage::decode(&old_version, &packs, storage_step()),
+            Err(StorageError::VersionMismatch { found, expected })
+                if found == storage::VERSION - 1 && expected == storage::VERSION
+        ));
+    }
+
+    #[test]
+    fn storage_decode_accepts_an_unrelated_pack_change_but_rejects_removed_definitions() {
+        let doc = document_with_element("element.bus");
+        let bytes = storage::encode(&doc).expect("the document saves");
+        let pack = crate::test_support::builtin_behavior_pack();
+
+        let mut extended = pack.clone();
+        let mut elements = RegistryBuilder::new();
+        for (id, definition) in pack.element_def.iter() {
+            elements.add(pack.element_def.key_of(id).unwrap(), definition.clone());
+        }
+        elements.add(
+            "element.extra",
+            pack.element_def
+                .resolve("element.bus")
+                .expect("bus exists")
+                .clone(),
+        );
+        extended.element_def = elements.finish().expect("unique element keys");
+        extended.content_hash = extended.recompute_hash();
+        let opened = storage::decode(&bytes, &registry_with(extended.clone()), storage_step())
+            .expect("compatible content opens with the new pack");
+        assert_eq!(opened.shared.world.behavior_pack(), &extended);
+
+        let removed = remove_element_pack(&pack, "element.bus");
+        assert!(matches!(
+            storage::decode(&bytes, &registry_with(removed), storage_step()),
+            Err(StorageError::ContentMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn storage_decode_matches_parameters_by_name_and_defaults_new_parameters() {
+        let doc = document_with_element("element.breaker");
+        let bytes = storage::encode(&doc).expect("the document saves");
+        let pack = crate::test_support::builtin_behavior_pack();
+        let extended = edit_element_pack(&pack, "element.breaker", |definition| {
+            definition.params.push(ParamDef {
+                name: Str::Dynamic("extra".into()),
+                display_name: RegistryKey::<L10nKey>::from_lit("l10n.param.extra"),
+                typ: Type::F64,
+                default: Value::F64(3.0),
+                min: None,
+                max: None,
+                unit: None,
+            });
+        });
+        let opened = storage::decode(&bytes, &registry_with(extended), storage_step())
+            .expect("added parameters are filled with their defaults");
+        let instance = opened.shared.world.data.elements.iter().next().unwrap().1;
+        assert_eq!(instance.params, vec![Value::Bool(true), Value::F64(3.0)]);
+
+        let removed = edit_element_pack(&pack, "element.breaker", |definition| {
+            definition.params.clear();
+        });
+        let renamed = edit_element_pack(&pack, "element.breaker", |definition| {
+            definition.params[0].name = Str::Dynamic("other".into());
+        });
+        let retyped = edit_element_pack(&pack, "element.breaker", |definition| {
+            definition.params[0].typ = Type::F64;
+            definition.params[0].default = Value::F64(1.0);
+        });
+        for modified in [removed, renamed, retyped] {
+            assert!(matches!(
+                storage::decode(&bytes, &registry_with(modified), storage_step()),
+                Err(StorageError::ContentMismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn storage_decode_rejects_incompatible_instance_structure() {
+        let doc = document_with_element("element.bus");
+        let bytes = storage::encode(&doc).expect("the document saves");
+        let pack = crate::test_support::builtin_behavior_pack();
+
+        let waypoint_changed = edit_element_pack(&pack, "element.bus", |definition| {
+            definition.waypoint_count = 1;
+        });
+        let port_changed = edit_element_pack(&pack, "element.bus", |definition| {
+            let port = definition.ports[0].clone();
+            definition.ports.push(port);
+        });
+        let layout_changed = edit_element_pack(&pack, "element.bus", |definition| {
+            definition.ports[0].nets = std::collections::HashSet::from([InternalNet::new(1)]);
+        });
+        for modified in [waypoint_changed, port_changed, layout_changed] {
+            assert!(matches!(
+                storage::decode(&bytes, &registry_with(modified), storage_step()),
+                Err(StorageError::ContentMismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn storage_decode_classifies_pack_driven_and_plain_core_state_mismatches() {
+        let mut doc = document_with_element("element.bus");
+        let bus = element_proto(&doc, "element.bus");
+        let placed = ServerDocumentPart::apply_requests(&mut doc, &[placed_element(bus, 5.0)]);
+        assert!(placed.partial.is_none());
+        let first = doc
+            .extra
+            .ids
+            .identity_element(Id::new(0))
+            .expect("first element identity");
+        let second_element = doc
+            .extra
+            .ids
+            .identity_element(Id::new(1))
+            .expect("second element identity");
+        let line_proto = line_proto(&doc, "line.overhead");
+        let line = ServerDocumentPart::apply_requests(
+            &mut doc,
+            &[WorldUpdateRequest::NewLine {
+                proto: line_proto,
+                from_element: first,
+                from_port: 0,
+                to_element: second_element,
+                to_port: 0,
+                waypoints: Vec::new(),
+                params: Vec::new(),
+                name: None,
+            }],
+        );
+        assert!(line.partial.is_none());
+        let bytes = storage::encode(&doc).expect("the document saves");
+        let pack = crate::test_support::builtin_behavior_pack();
+
+        let changed = edit_line_pack(&pack, "line.overhead", |definition| {
+            definition.characteristics.resistance = Function::new(
+                FunctionType {
+                    formal_args: vec![FormalArg {
+                        typ: Type::F64,
+                        source: ParamSource::Param(0),
+                    }],
+                    outputs: vec![Type::F64],
+                },
+                vec![Inst::PushF64(1.0)],
+            );
+        });
+        let changed_result = storage::decode(&bytes, &registry_with(changed), storage_step());
+        assert!(
+            matches!(changed_result, Err(StorageError::ContentMismatch(_))),
+            "{changed_result:?}"
+        );
+
+        let second = document_with_element("element.generator");
+        let mut core_first = Vec::new();
+        doc.extra
+            .circuit
+            .save(&mut core_first)
+            .expect("first core encodes");
+        let mut core_second = Vec::new();
+        second
+            .extra
+            .circuit
+            .save(&mut core_second)
+            .expect("second core encodes");
+        let prefix = bytes.len() - core_first.len();
+        let mut mixed = bytes[..prefix].to_vec();
+        mixed.extend_from_slice(&core_second);
+        assert!(matches!(
+            storage::decode(&mixed, &registry_with(pack.clone()), storage_step()),
+            Err(StorageError::StateMismatch)
+        ));
+
+        let original_config = Config::default();
+        let mut config_bytes = Vec::new();
+        original_config
+            .encode(&mut BinaryEncoder::new(&mut config_bytes), &mut ())
+            .expect("default config encodes");
+        let invalid_config = Config {
+            max_iter: 0,
+            ..Config::default()
+        };
+        let mut invalid_bytes = Vec::new();
+        invalid_config
+            .encode(&mut BinaryEncoder::new(&mut invalid_bytes), &mut ())
+            .expect("invalid config encodes");
+        let mut bad_config = bytes[..prefix].to_vec();
+        bad_config.extend_from_slice(&invalid_bytes);
+        bad_config.extend_from_slice(&core_first[config_bytes.len()..]);
+        assert!(matches!(
+            storage::decode(&bad_config, &registry_with(pack), storage_step()),
+            Err(StorageError::InvalidConfig)
+        ));
     }
 }

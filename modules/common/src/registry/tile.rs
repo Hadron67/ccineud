@@ -195,6 +195,23 @@ impl TileRegistry {
     pub fn contains_state(&self, state: TileStateId) -> bool {
         self.resolve(state).is_some()
     }
+
+    /// Resolves one stable tile key and variant index to its flat state.
+    pub fn state_by_key_variant(&self, key: &str, variant: u32) -> Option<TileStateId> {
+        let id = self.find(key)?;
+        let tile = self.get(id)?;
+        if variant >= tile.def.tile_states {
+            return None;
+        }
+        Some(TileStateId::new(tile.first_state.index() + variant))
+    }
+
+    /// Stable key and variant index of one flat state.
+    pub fn state_key_variant(&self, state: TileStateId) -> Option<(&str, u32)> {
+        let resolved = self.resolve(state)?;
+        let tile = self.get(resolved.tile)?;
+        Some((tile.key.as_ref(), resolved.variant))
+    }
 }
 
 /// Collects tile types by stable key and seals them into a [`TileRegistry`].

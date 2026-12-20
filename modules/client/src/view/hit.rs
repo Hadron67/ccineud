@@ -390,6 +390,7 @@ mod tests {
             tag: Registry::default(),
             tiles: TileRegistry::default(),
             map_preset: Registry::default(),
+            default_preset: None,
             element_def: Registry::default(),
             line_def: Registry::default(),
         }
@@ -571,6 +572,7 @@ mod tests {
             tag: Registry::default(),
             tiles: tiles.finish().expect("the test tile key is unique"),
             map_preset: Registry::default(),
+            default_preset: None,
             element_def: elements.finish().expect("the test element key is unique"),
             line_def: lines.finish().expect("the test line key is unique"),
         }

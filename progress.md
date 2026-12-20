@@ -1,5 +1,38 @@
 # 实施进度
 
+## 本轮：World 与 BehaviorPack 解耦
+
+### 状态
+
+按 `doc/no-bp-in-world.md` 实现完毕：
+
+- 内容注册表：`Game::packs` 改为 `Registry<BehaviorPack>`，删除 `ContentPack`；`default_preset` 移入 `BehaviorPack`，由 `BehaviorPack::validate` 校验并计入 `recompute_hash`；`ContentProvider` 返回 `Vec<BehaviorPackFile>`，`validate_packs` 校验后按包名装配注册表并返回；`ContentCatalog` 按注册表键顺序生成；新增 `ContentLoadError::EmptyPackName` 和 `ContentIssueCode::DuplicateParameter`，`BehaviorPack::validate` 校验元件/线路定义内参数名唯一。
+- 行为包副本：`ServerDocumentPart` 保存 `RegistryKey<BehaviorPack>`（仅用于存档与重开定位）；新建文档按请求键从注册表复制行为包构造 `World`，打开存档按存档头包键从当前注册表复制行为包，重新计算稳定世界数据并校验；内容重载只替换注册表并广播目录，失败保留旧注册表，不触碰已打开文档。
+- 编解码上下文：`RegistryContext` 增加编码侧 `encode_registry_id`，`RegistryId<T>` 改为手写 context-aware `Encode`/`Decode` 并委托上下文；common 增加 `WorldCodecContext`、非稳定 `RawContext<'a>` 与稳定 `StableContext<'a>`，`()` 作为协议非稳定上下文；`StableContext` 按 `TypeId` 在元件/线路/标签/预设表间做槽位与稳定键互换，参数按名字读写并补齐新增参数默认值，地块状态按 `(地块键, 变体号)` 读写。
+- 单份结构编解码：`Element`/`Line`/`WorldData`/`SharedDocumentPart`/`World` 仍使用 derive，只增加 `C: WorldCodecContext` 约束及参数、地块字段的字段级钩子；`World.pack` 在稳定上下文中不写出且解码由上下文提供副本，在非稳定上下文中沿用包字段行为；`Terrain`/`TerrainRegion` 保留为单份 `C: WorldCodecContext` 泛型手写实现，调色板项经上下文 helper 写出。
+- 派生宏：在现有字段 `ctx` 基础上增加字段级 `encode_with`/`decode_with`（自定义值编解码）和 `encode_when`/`decode_when`（按上下文条件省略字段并取默认值），用于参数列表钩子与 `World.pack` 的条件省略。
+- 校验分层：`World::check_invariants` 只检查不依赖行为包的结构、地形几何与仿真状态；新增 `World::check_content(&BehaviorPack)` 检查定义键、参数、端口/内部网/节点布局、挂点数与地块状态；文档运行时同时执行两层校验，存档解码将 `Unsupported` 与内容校验失败归为内容不兼容。
+- 调色板：删除 `MAX_PALETTE_SIZE` 和直接值模式，`Palette::insert` 始终扩展，`PalettedContainer` 始终有调色板，索引位宽可超过 8 位直到 32 位；`compact` 始终排序保留全部使用项。
+- 存档：`storage::VERSION` 升到 5；格式为 magic、版本、行为包稳定键、写入时行为包内容哈希、稳定世界数据、核心配置与状态，不再写入 `BehaviorPack` 字节；`storage::encode` 从文档运行时取包键并用文档自身行为包构造稳定上下文，`storage::decode` 接收当前 `Registry<BehaviorPack>`；新增 `StorageError::MissingPack`，`ContentMismatch` 表示内容不兼容；`Core(_)` 错误在存档哈希与当前包哈希不同时归为内容不兼容，否则为 `StateMismatch`。
+- 测试：common 增加稳定上下文下超过 256 个地块状态往返、协议地形往返、未知地块键/越界变体/调色板下标拒绝、参数按名映射/补齐默认值/删除/改名/改类型/未知定义拒绝；main 增加存档错误分类、无关包变化可打开、缺少定义/参数/实例结构拒绝、核心状态不匹配分类和内容重载保留已打开文档的用例；client 增加内容目录更新保留已打开文档行为包的用例。
+
+### 已验证
+
+- `cargo test --workspace`：通过。
+- `cargo fmt --all --check`：通过。
+- `cargo check --workspace --all-targets`：通过（仅保留既有未使用代码告警）。
+- `cargo check -p ccineud-wasm --target wasm32-unknown-unknown`、`cargo check -p ccineud-wasm --no-default-features --features server --target wasm32-unknown-unknown`：通过。
+
+### 与文档的偏移/实现细节
+
+1. 为参数列表自定义编解码和字段条件省略，派生宏新增 `encode_with`/`decode_with`/`encode_when`/`decode_when` 四个字段选项；参数列表仍以 `params: Vec<Value>` 内存类型通过字段钩子委托 `WorldCodecContext`。
+2. `Terrain`/`TerrainRegion` 仍是一份对 `C: WorldCodecContext` 泛型的手写实现（未改成 derive），以保留原有 `Terrain` 的 region 值序列布局和 compact/长度校验逻辑；地形调色板项经 `encode_tile_state`/`decode_tile_state`。
+3. 稳定地块编码使用普通键文本加 `u32` 变体，与 `RegistryKey<TileDef>` 文本编码字节等价，但未额外构造 `RegistryKey<TileDef>` 值。
+4. `StorageError` 错误码重排为：`Malformed = 1`、`VersionMismatch = 2`、`MissingPack = 3`、`ContentMismatch = 4`、`InvalidConfig = 5`、`StateMismatch = 6`、`Encode = 7`；保存失败中的 `Encode` 与打开失败中的文件错误码仍分属不同回复类型。
+5. `validate_packs` 返回已装配的 `Registry<BehaviorPack>`；`BehaviorPackFile` 保留包名与行为包两部分，注册表键最终承担包名，`validate_packs` 在构建前也先拒绝空/重复包名并返回相应 `ContentLoadError`。
+6. `StorageError::ContentMismatch` 改为字段 `(Box<str>)` 携带兼容性说明；未新增 `WorkspaceError` 变体，打开失败经 `OpenFailed` 的 `storage_error_code` 与消息返回，客户端继续直接显示服务端消息。
+7. 按用户要求未修改或提交 `doc/` 下的计划文档；未重新运行 `cargo xtask build`。
+
 ## 本轮：手写 Encode/Decode 清理
 
 ### 状态

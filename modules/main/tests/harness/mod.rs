@@ -40,9 +40,10 @@ use ccineud_common::proto::s2c::{
 use ccineud_common::proto::{ContentPackInfo, CreatedObject, RequestId, PROTOCOL_VERSION};
 use ccineud_common::registry::element::ElementDef;
 use ccineud_common::registry::line::LineDef;
+use ccineud_common::registry::BehaviorPack;
 use ccineud_common::world::terrain::Terrain;
 use ccineud_common::world::{DocId, SimState};
-use ccineud_main::content::{ContentPack, PackProvider};
+use ccineud_main::content::PackProvider;
 use ccineud_main::game::Game;
 use ccineud_main::host::{ConnectionId, HostEvent};
 use ccineud_main::settings::Settings;
@@ -447,7 +448,6 @@ impl Harness {
     /// turn into a skipped assertion.
     pub fn element(&self, key: &str) -> RegistryId<ElementDef> {
         self.pack()
-            .behavior
             .element_def
             .find(key)
             .unwrap_or_else(|| panic!("the built-in pack defines `{key}`"))
@@ -456,7 +456,6 @@ impl Harness {
     /// Definition handle of one built-in line key.
     pub fn line(&self, key: &str) -> RegistryId<LineDef> {
         self.pack()
-            .behavior
             .line_def
             .find(key)
             .unwrap_or_else(|| panic!("the built-in pack defines `{key}`"))
@@ -478,11 +477,10 @@ impl Harness {
         )
     }
 
-    fn pack(&self) -> &ContentPack {
+    fn pack(&self) -> &BehaviorPack {
         self.game
             .packs()
-            .iter()
-            .find(|pack| pack.name.as_ref() == PACK)
+            .resolve(PACK)
             .expect("the built-in pack is loaded")
     }
 

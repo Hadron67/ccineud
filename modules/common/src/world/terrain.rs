@@ -25,9 +25,11 @@ use ccineud_codec::bytes::{Read, Write};
 use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::Vec2;
-use ccineud_util::palette::{PalettedContainer, MAX_PALETTE_SIZE};
+use ccineud_util::palette::{PalettedContainer, PalettedContainerElem};
 
 use crate::registry::tile::TileStateId;
+
+use super::WorldCodecContext;
 
 /// Position of one tile in the infinite map.
 ///
@@ -237,7 +239,7 @@ impl Terrain {
     }
 }
 
-impl<C: ?Sized> Encode<C> for Terrain {
+impl<C: WorldCodecContext + ?Sized> Encode<C> for Terrain {
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
@@ -256,7 +258,7 @@ impl<C: ?Sized> Encode<C> for Terrain {
     }
 }
 
-impl<C: ?Sized> Decode<C> for Terrain {
+impl<C: WorldCodecContext + ?Sized> Decode<C> for Terrain {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         decoder.begin_struct("Terrain")?;
         if !decoder.field("tile_size_m")? {
@@ -334,7 +336,7 @@ impl fmt::Display for TerrainError {
 /// Encoded in declaration order: `origin`, `size`, `tiles`. The palette
 /// container is written in its compacted form so equal cells produce equal
 /// bytes.
-impl<C: ?Sized> Encode<C> for TerrainRegion {
+impl<C: WorldCodecContext + ?Sized> Encode<C> for TerrainRegion {
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
@@ -353,7 +355,7 @@ impl<C: ?Sized> Encode<C> for TerrainRegion {
     }
 }
 
-impl<C: ?Sized> Decode<C> for TerrainRegion {
+impl<C: WorldCodecContext + ?Sized> Decode<C> for TerrainRegion {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         decoder.begin_struct("TerrainRegion")?;
         if !decoder.field("origin")? {
@@ -413,6 +415,15 @@ fn packed_word_count(len: u32, bits: u8) -> usize {
     (u64::from(len) * u64::from(bits)).div_ceil(64) as usize
 }
 
+/// Number of bits needed to index `len` palette entries.
+fn palette_bits(len: usize) -> u8 {
+    if len <= 1 {
+        0
+    } else {
+        (usize::BITS - (len - 1).leading_zeros()) as u8
+    }
+}
+
 /// Reads one item from a packed word stream, low bits first.
 ///
 /// The caller guarantees `bits <= 32` and that the stream covers `len` items.
@@ -438,18 +449,24 @@ fn packed_value(words: &[u64], bits: u8, index: u32) -> u32 {
 }
 
 /// Writes a palette container in its compacted form: the palette, the packed
-/// cell width and the packed words.
-fn encode_tiles<C: ?Sized, E: Encoder>(
+/// cell width and the packed words. Palette entries go through the codec
+/// context so the stable representation uses `(tile key, variant)` pairs.
+fn encode_tiles<C: WorldCodecContext + ?Sized, E: Encoder>(
     tiles: &PalettedContainer<TileStateId>,
     encoder: &mut E,
     ctx: &mut C,
 ) -> Result<(), CodecError<E::Source>> {
-    let palette = tiles.palette().values();
+    let palette: Vec<TileStateId> = tiles
+        .palette()
+        .values()
+        .iter()
+        .map(|value| TileStateId::from_u32(*value))
+        .collect();
     encoder.begin_struct("PalettedContainer")?;
     encoder.field("palette")?;
     encoder.begin_seq(palette.len())?;
-    for value in palette {
-        value.encode(encoder, ctx)?;
+    for value in &palette {
+        ctx.encode_tile_state(encoder, *value)?;
     }
     encoder.end_seq()?;
     encoder.field("bits")?;
@@ -465,7 +482,7 @@ fn encode_tiles<C: ?Sized, E: Encoder>(
 }
 
 /// Reads a palette container written by [`encode_tiles`] for `len` cells.
-fn decode_tiles<C: ?Sized, D: Decoder>(
+fn decode_tiles<C: WorldCodecContext + ?Sized, D: Decoder>(
     decoder: &mut D,
     len: u32,
     ctx: &mut C,
@@ -475,20 +492,37 @@ fn decode_tiles<C: ?Sized, D: Decoder>(
         return Err(CodecError::invalid("missing field `palette`"));
     }
     let palette_len = decoder.begin_seq()?;
-    if palette_len > MAX_PALETTE_SIZE {
-        return Err(CodecError::invalid("palette exceeds maximum size"));
+    if palette_len > len as usize {
+        return Err(CodecError::invalid(
+            "palette has more entries than region cells",
+        ));
     }
-    let mut palette = Vec::with_capacity(palette_len);
+    let mut palette: Vec<TileStateId> = Vec::with_capacity(palette_len);
     for _ in 0..palette_len {
-        palette.push(decoder.decode::<u32, C>(ctx)?);
+        palette.push(ctx.decode_tile_state(decoder)?);
     }
     decoder.end_seq()?;
     if !decoder.field("bits")? {
         return Err(CodecError::invalid("missing field `bits`"));
     }
     let bits = decoder.decode::<u8, C>(ctx)?;
-    if bits > 32 || (!palette.is_empty() && bits > 8) {
+    if bits > 32 {
         return Err(CodecError::invalid("invalid packed cell width"));
+    }
+    if bits != palette_bits(palette_len) {
+        return Err(CodecError::invalid(
+            "packed cell width does not match the palette size",
+        ));
+    }
+    if len > 0 && palette.is_empty() {
+        return Err(CodecError::invalid(
+            "a non-empty region palette must not be empty",
+        ));
+    }
+    if len == 0 && palette_len != 0 {
+        return Err(CodecError::invalid(
+            "an empty region must not carry palette entries",
+        ));
     }
     if !decoder.field("words")? {
         return Err(CodecError::invalid("missing field `words`"));
@@ -509,27 +543,26 @@ fn decode_tiles<C: ?Sized, D: Decoder>(
     if len == 0 {
         return Ok(PalettedContainer::new(0, TileStateId::new(0)));
     }
-    if bits == 0 {
-        let value = if palette.is_empty() { 0 } else { palette[0] };
-        let mut tiles = PalettedContainer::<TileStateId>::new(len, TileStateId::new(value));
-        tiles.compact();
-        return Ok(tiles);
+    let mut sorted: Vec<u32> = palette.iter().map(|state| state.index()).collect();
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(CodecError::invalid("palette contains a duplicate entry"));
+        }
     }
-    if palette.is_empty() {
-        let mut tiles = PalettedContainer::<TileStateId>::from_fn(len, |index| {
-            TileStateId::new(packed_value(&words, bits, index))
-        });
+    if bits == 0 {
+        let mut tiles = PalettedContainer::<TileStateId>::new(len, palette[0]);
         tiles.compact();
         return Ok(tiles);
     }
 
     for index in 0..len {
         if packed_value(&words, bits, index) as usize >= palette.len() {
-            return Err(CodecError::invalid("palette index is out of range"));
+            return Err(ctx.content_error("palette index is out of range"));
         }
     }
     let mut tiles = PalettedContainer::<TileStateId>::from_fn(len, |index| {
-        TileStateId::new(palette[packed_value(&words, bits, index) as usize])
+        palette[packed_value(&words, bits, index) as usize]
     });
     tiles.compact();
     Ok(tiles)

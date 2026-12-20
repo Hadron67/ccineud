@@ -27,7 +27,7 @@
 //!   [`clock::TickRateManager`], and the [`clock::TickInfo`] every member reads;
 //! * [`connection`] — the session table keyed by connection id, handshake,
 //!   intents and the single outbox sending point;
-//! * [`content`] — loaded content packs and the provider seam;
+//! * [`content`] — the loaded behavior-pack registry and the provider seam;
 //! * [`settings`] — main-only settings shared by documents;
 //! * [`document`] — the authoritative workspace, its per-document runtime and the
 //!   in-flight document file requests;

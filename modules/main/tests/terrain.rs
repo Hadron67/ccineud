@@ -273,7 +273,13 @@ fn an_unknown_tile_state_is_rejected() {
 
     let client = h.connect_ready();
     let doc = h.new_document(client, PACK, Some(PRESET_FLAT));
-    let states = h.game().packs()[0].behavior.tiles.state_count();
+    let states = h
+        .game()
+        .packs()
+        .resolve(PACK)
+        .expect("the built-in pack is loaded")
+        .tiles
+        .state_count();
     assert_eq!(states, 2, "the built-in pack declares two tile states");
     let before = late_terrain(&mut h, doc);
 

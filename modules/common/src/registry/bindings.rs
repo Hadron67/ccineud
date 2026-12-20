@@ -384,6 +384,7 @@ mod tests {
             tag: Registry::default(),
             tiles: Default::default(),
             map_preset: Registry::default(),
+            default_preset: None,
             element_def: element_builder.finish().expect("unique element keys"),
             line_def: Registry::default(),
         };

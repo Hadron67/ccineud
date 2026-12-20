@@ -3,11 +3,13 @@
 //!
 //! A [`BehaviorPack`] describes *what content exists* (element and line
 //! definitions, tags, tiles with their state ranges, terrain presets); it
-//! contains no runtime state. `ccineud-main` obtains one only when it creates a
-//! new, blank [`crate::world::World`]; that world becomes the sole authority of
-//! the pack and it is immutable for the world's lifetime. Two worlds may hold
-//! different behavior packs. A world's codec encodes its own behavior pack, and
-//! [`crate::proto::s2c::ServerToClient::NewDocument`] carries a copy, so
+//! contains no runtime state. `ccineud-main` keeps the loaded packs in a
+//! registry keyed by stable pack name and copies one into each new
+//! [`crate::world::World`]; that world becomes the sole authority of its copy,
+//! which is immutable for the world's lifetime. Two worlds may hold different
+//! behavior packs, and a content reload only changes the registry. A save
+//! stores the pack's stable key rather than its bytes, while
+//! [`crate::proto::s2c::ServerToClient::NewDocument`] still carries a copy so
 //! `ccineud-render` receives the tables together with the document that uses
 //! them.
 //!
@@ -334,6 +336,7 @@ impl ContentHasher {
 /// These are opaque stable strings here: the server never resolves them against a
 /// [`ResourcePack`].
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[codec(encode_where = C: RegistryContext)]
 #[codec(decode_where = C: RegistryContext + ContentContext)]
 #[codec(check = self.check_decode())]
 pub struct BehaviorPack {
@@ -347,6 +350,9 @@ pub struct BehaviorPack {
     pub tiles: TileRegistry,
     /// Terrain presets offered when a new document is created.
     pub map_preset: Registry<MapPreset>,
+    /// Preset used when a new document does not name one; resolved against
+    /// [`BehaviorPack::map_preset`].
+    pub default_preset: Option<RegistryId<MapPreset>>,
     /// Element definitions (electrical behaviour + parameters).
     pub element_def: Registry<ElementDef>,
     /// Line (branch) definitions.
@@ -372,6 +378,8 @@ impl BehaviorPack {
         fold_encoded(&mut hasher, &self.element_def);
         hasher.write_u32(4);
         fold_encoded(&mut hasher, &self.line_def);
+        hasher.write_u32(5);
+        fold_encoded(&mut hasher, &self.default_preset);
         hasher.finish()
     }
 
@@ -492,6 +500,19 @@ impl BehaviorPack {
             }
         }
 
+        if let Some(preset) = self.default_preset {
+            if self.map_preset.get(preset).is_none() {
+                push_issue(
+                    &mut issues,
+                    ContentIssueCode::MissingReference,
+                    format!(
+                        "default preset handle {} is not in the map preset table",
+                        preset.index()
+                    ),
+                );
+            }
+        }
+
         for (id, def) in self.element_def.iter() {
             let Some(key) = self.element_def.key_of(id) else {
                 continue;
@@ -511,6 +532,7 @@ impl BehaviorPack {
                 outputs: def.outputs.len(),
                 allows_line_length: false,
             };
+            check_param_names("element", key, &def.params, &mut issues);
             let net_count = def.internal_net_count();
             for (port_index, port) in def.ports.iter().enumerate() {
                 if port.nets.is_empty() {
@@ -722,6 +744,7 @@ impl BehaviorPack {
                 outputs: def.outputs.len(),
                 allows_line_length: true,
             };
+            check_param_names("line", key, &def.params, &mut issues);
             for (name, function) in [
                 ("resistance", &def.characteristics.resistance),
                 ("l", &def.characteristics.l),
@@ -844,6 +867,27 @@ fn check_tag_set(
                     tag.index()
                 ),
             );
+        }
+    }
+}
+
+fn check_param_names(
+    table: &str,
+    key: &str,
+    params: &[crate::registry::param::ParamDef],
+    issues: &mut Vec<ContentIssue>,
+) {
+    let mut names: Vec<&str> = Vec::with_capacity(params.len());
+    for param in params {
+        let name = param.name.as_str();
+        if names.contains(&name) {
+            push_issue(
+                issues,
+                ContentIssueCode::DuplicateParameter,
+                format!("{table} `{key}`: duplicate parameter name `{name}`"),
+            );
+        } else {
+            names.push(name);
         }
     }
 }
@@ -1190,6 +1234,9 @@ impl BehaviorPack {
                 }
             }
         }
+        if let Some(preset) = self.default_preset {
+            valid &= self.map_preset.get(preset).is_some();
+        }
         if !valid {
             return Err("behavior pack references are inconsistent");
         }
@@ -1269,6 +1316,8 @@ pub enum ContentIssueCode {
     BadExpression,
     /// A parameter default violates its own type or bounds.
     BadDefault,
+    /// A definition declares two parameters with the same name.
+    DuplicateParameter,
     /// An element's bounding box has non-finite corners or no positive extent.
     BadBoundingBox,
     /// A tile has no states, or a state range is inconsistent.
@@ -1317,9 +1366,9 @@ mod tests {
         MapPreset, MapRegion, TileDef, TileId, TileRegistry, TileRegistryBuilder, TileSource,
         TileState, TileStateId,
     };
-    use super::{L10nKey, Registry, RegistryKey, TagDef};
+    use super::{ContentIssueCode, L10nKey, Registry, RegistryKey, TagDef};
     use crate::registry::tag::TagSet;
-    use ccineud_resources::registry::{RegistryBuildError, RegistryBuilder};
+    use ccineud_resources::registry::{RegistryBuildError, RegistryBuilder, RegistryId};
 
     use crate::registry::{BehaviorPack, ContentHash};
 
@@ -1539,6 +1588,30 @@ mod tests {
                 "missing {code:?} in {issues:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_default_preset_is_part_of_the_content_hash() {
+        let mut pack = crate::testing::builtin_behavior_pack();
+        let without_default = pack.recompute_hash();
+        pack.default_preset = Some(RegistryId::new(0));
+        assert_ne!(pack.recompute_hash(), without_default);
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_parameter_names() {
+        let mut pack = crate::testing::builtin_behavior_pack();
+        pack.element_def = rebuild_registry(&pack.element_def, |key, definition| {
+            if key == "element.breaker" {
+                let mut duplicate = definition.params[0].clone();
+                duplicate.display_name = RegistryKey::<L10nKey>::from_lit("l10n.param.duplicate");
+                definition.params.push(duplicate);
+            }
+        });
+        let issues = pack.validate().expect_err("duplicate names are invalid");
+        assert!(issues
+            .iter()
+            .any(|issue| issue.code == ContentIssueCode::DuplicateParameter));
     }
 
     #[test]

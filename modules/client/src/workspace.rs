@@ -445,6 +445,7 @@ mod tests {
             tag: Registry::default(),
             tiles,
             map_preset: Registry::default(),
+            default_preset: None,
             element_def,
             line_def,
         };

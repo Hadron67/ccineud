@@ -40,9 +40,11 @@ use ccineud_common::proto::buffer::{ChannelBuffer, ChannelError, PacketLimits};
 use ccineud_common::proto::c2s::{ClientToServer, WorkspaceCommand};
 use ccineud_common::proto::s2c::ServerToClient;
 use ccineud_common::proto::{ContentCatalog, RequestId, PROTOCOL_VERSION};
+use ccineud_common::registry::BehaviorPack;
 use ccineud_common::world::DocId;
+use ccineud_resources::registry::Registry;
 
-use crate::content::{catalog, find_pack, preset_infos, ContentPack};
+use crate::content::{catalog, find_pack, preset_infos};
 use crate::document::ServerWorkspace;
 use crate::host::{ConnectionId, Host, HostEvent};
 
@@ -357,7 +359,7 @@ impl ConnectionManager {
         &mut self,
         events: &[HostEvent],
         workspace: &ServerWorkspace,
-        packs: &[ContentPack],
+        packs: &Registry<BehaviorPack>,
         host: &mut dyn Host,
     ) {
         self.intents.clear();
@@ -460,7 +462,7 @@ impl ConnectionManager {
         intents: &mut Vec<SessionIntent>,
         file_intents: &mut Vec<FileIntent>,
         workspace: &ServerWorkspace,
-        packs: &[ContentPack],
+        packs: &Registry<BehaviorPack>,
     ) -> Result<(), ConnectionError> {
         if session.closed() {
             return Ok(());
@@ -477,7 +479,7 @@ impl ConnectionManager {
                         Some(found) => ServerToClient::PresetList {
                             request,
                             pack,
-                            presets: preset_infos(&found.behavior),
+                            presets: preset_infos(found),
                             error: None,
                         },
                         None => {
@@ -622,7 +624,7 @@ impl ConnectionManager {
     }
 
     /// The content catalog of the currently loaded packs.
-    pub fn catalog(packs: &[ContentPack]) -> ContentCatalog {
+    pub fn catalog(packs: &Registry<BehaviorPack>) -> ContentCatalog {
         catalog(packs)
     }
 }
@@ -641,6 +643,7 @@ mod tests {
     use ccineud_common::proto::c2s::ClientToServer;
     use ccineud_common::proto::s2c::ServerToClient;
     use ccineud_common::proto::PROTOCOL_VERSION;
+    use ccineud_resources::registry::Registry;
     use ccineud_util::packet::{write_packet, Splitter};
 
     use super::{ClientConnection, ConnectionError, ConnectionManager, OutboxError};
@@ -749,7 +752,7 @@ mod tests {
                 },
             ],
             &workspace,
-            &[],
+            &Registry::default(),
             &mut host,
         );
 
@@ -780,7 +783,7 @@ mod tests {
                 },
             ],
             &workspace,
-            &[],
+            &Registry::default(),
             &mut host,
         );
 
@@ -811,7 +814,7 @@ mod tests {
                 HostEvent::Connected { connection },
             ],
             &workspace,
-            &[],
+            &Registry::default(),
             &mut host,
         );
 

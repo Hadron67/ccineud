@@ -84,6 +84,7 @@ fn behavior_pack() -> BehaviorPack {
         tag: Registry::default(),
         tiles: TileRegistry::default(),
         map_preset: Registry::default(),
+        default_preset: None,
         element_def: elements.finish().expect("unique element key"),
         line_def: lines.finish().expect("unique line key"),
     }
