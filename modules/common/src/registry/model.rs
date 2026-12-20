@@ -25,7 +25,7 @@
 
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::registry::RegistryId;
+use ccineud_resources::registry::{RegistryId, RegistryType};
 use ccineud_util::str::Str;
 
 use crate::expression::Type;
@@ -91,6 +91,10 @@ pub struct Model3DDef {
     pub params: Vec<ModelParam>,
     /// Bounding box computed from the referenced geometry and the port points.
     pub bounds: BoundingBox,
+}
+
+impl RegistryType for Model3DDef {
+    const TYPE_NAME: &'static str = "Model3DDef";
 }
 
 impl Model3DDef {

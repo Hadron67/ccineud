@@ -1,6 +1,5 @@
 //! Deterministic, immutable content tables and their stable handles.
 
-use std::any::{type_name, TypeId};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -11,6 +10,15 @@ use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 
 use crate::error::PackError;
 use crate::loader::{Loader, NodeId};
+
+/// Type-level identity of one registry entry type.
+///
+/// [`TYPE_NAME`](RegistryType::TYPE_NAME) is only used in diagnostic text; it
+/// never determines type equality, table lookup or hashing.
+pub trait RegistryType {
+    /// Diagnostic name of the entry type.
+    const TYPE_NAME: &'static str;
+}
 
 /// Identifier of one entry of a [`Registry`].
 ///
@@ -332,35 +340,32 @@ impl<T> RegistryBuilder<T> {
     }
 }
 
-impl<T: 'static, C: RegistryContext + ?Sized> Decode<C> for RegistryId<T> {
+impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> Decode<C> for RegistryId<T> {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        ctx.decode_registry_id::<T, D>(decoder)
+        ctx.decode_registry_id(decoder)
     }
 }
 
-impl<T: 'static, C: RegistryContext + ?Sized> Encode<C> for RegistryId<T> {
+impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> Encode<C> for RegistryId<T> {
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
         ctx: &mut C,
     ) -> Result<(), CodecError<E::Source>> {
-        ctx.encode_registry_id::<T, E>(encoder, *self)
+        ctx.encode_registry_id(encoder, *self)
     }
 }
 
-/// Context-provided decoding of registry identifiers and stable keys.
+/// Per-entry-type registry handle codec implemented by a context.
 ///
-/// Binary decoding reads the stored index/key text directly through the unit
-/// context. Structured YAML contexts parse `@key:<key>` references and resolve
-/// them against the tables already collected for the parent container.
-pub trait RegistryContext {
+/// The default implementation is the non-stable representation: slot indices
+/// as `u32`. Stable and structured contexts override the methods for the entry
+/// types they can resolve; that choice is made by trait implementation, not by
+/// inspecting `T` at run time.
+pub trait RegistryCodec<T: RegistryType> {
     /// Encodes one registry identifier.
-    ///
-    /// The default is the non-stable representation: the raw slot index as a
-    /// `u32`. Stable contexts override it and write the entry's stable key text
-    /// instead.
-    fn encode_registry_id<T: 'static, E: Encoder>(
-        &mut self,
+    fn encode_registry_id<E: Encoder>(
+        &self,
         encoder: &mut E,
         id: RegistryId<T>,
     ) -> Result<(), CodecError<E::Source>> {
@@ -368,11 +373,20 @@ pub trait RegistryContext {
     }
 
     /// Decodes one registry identifier.
-    fn decode_registry_id<T: 'static, D: Decoder>(
-        &mut self,
+    fn decode_registry_id<D: Decoder>(
+        &self,
         decoder: &mut D,
-    ) -> Result<RegistryId<T>, CodecError<D::Source>>;
+    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
+        Ok(RegistryId::new(decoder.u32()?))
+    }
+}
 
+/// Context-provided decoding of registry key texts.
+///
+/// Binary decoding reads the stored key text directly through the unit
+/// context. Structured YAML contexts parse `@key:<key>` references and resolve
+/// them against the tables already collected for the parent container.
+pub trait RegistryContext {
     /// Decodes the text of one `@key:` reference (without the prefix).
     fn decode_registry_key<D: Decoder>(
         &mut self,
@@ -395,13 +409,6 @@ pub fn read_registry_key<D: Decoder>(decoder: &mut D) -> Result<String, CodecErr
 }
 
 impl RegistryContext for () {
-    fn decode_registry_id<T: 'static, D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        Ok(RegistryId::new(decoder.u32()?))
-    }
-
     fn decode_registry_key<D: Decoder>(
         &mut self,
         decoder: &mut D,
@@ -410,32 +417,7 @@ impl RegistryContext for () {
     }
 }
 
-impl RegistryContext for RegistryIdMap {
-    fn decode_registry_id<T: 'static, D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        let key = read_registry_key(decoder)?;
-        match self.resolve::<T>(&key) {
-            Ok(id) => Ok(id),
-            Err(RegistryResolveError::UnknownTable(target)) => Err(CodecError::invalid(format!(
-                "cannot resolve `@key:{key}`: no registry of type `{target}` is available in this container"
-            ))),
-            Err(RegistryResolveError::MissingKey { table, key }) => {
-                Err(CodecError::invalid(format!(
-                    "`@key:{key}` does not name an entry of registry `{table}`"
-                )))
-            }
-        }
-    }
-
-    fn decode_registry_key<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        Ok(read_registry_key(decoder)?.into_boxed_str())
-    }
-}
+impl<T: RegistryType> RegistryCodec<T> for () {}
 
 /// Collects the stable keys and value nodes of one registry table without
 /// loading any value.
@@ -544,24 +526,16 @@ pub fn check_registry_keys<T>(
     }
 }
 
-/// Stable-key to slot-index mapping for the registry tables of one parent
-/// container.
-#[derive(Clone, Debug, Default)]
-pub struct RegistryIdMap {
-    tables: BTreeMap<TypeId, RegistryTableIds>,
-}
-
+/// Stable-key to slot-index mapping for one registry table.
 #[derive(Clone, Debug)]
-struct RegistryTableIds {
+pub struct RegistryTableIds {
     name: Box<str>,
     slots: BTreeMap<Box<str>, u32>,
 }
 
-/// Failure of resolving one `@key:` reference in a parent container.
+/// Failure of resolving one `@key:` reference in a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegistryResolveError {
-    /// The context carries no registry for the target type.
-    UnknownTable(&'static str),
     /// The target table exists but has no entry with the key.
     MissingKey {
         /// Name of the target table.
@@ -571,57 +545,29 @@ pub enum RegistryResolveError {
     },
 }
 
-impl RegistryIdMap {
-    /// An empty map.
-    pub fn new() -> RegistryIdMap {
-        RegistryIdMap::default()
-    }
-
-    /// Registers the sorted stable keys of one target table with the given
-    /// diagnostic name.
-    pub fn insert<T: 'static>(&mut self, table: &str, keys: &[Box<str>]) {
+impl RegistryTableIds {
+    /// Builds the mapping of the sorted stable keys of one target table.
+    ///
+    /// `table` is only the diagnostic name used when a key is missing.
+    pub fn new(table: &str, keys: &[Box<str>]) -> RegistryTableIds {
         let mut slots = BTreeMap::new();
         for (index, key) in keys.iter().enumerate() {
             slots.insert(key.clone(), index as u32);
         }
-        self.tables.insert(
-            TypeId::of::<T>(),
-            RegistryTableIds {
-                name: Box::from(table),
-                slots,
-            },
-        );
+        RegistryTableIds {
+            name: Box::from(table),
+            slots,
+        }
     }
 
     /// Resolves `key` to a slot of the table of type `T`.
-    pub fn resolve<T: 'static>(&self, key: &str) -> Result<RegistryId<T>, RegistryResolveError> {
-        let Some(table) = self.tables.get(&TypeId::of::<T>()) else {
-            return Err(RegistryResolveError::UnknownTable(type_name::<T>()));
-        };
-        match table.slots.get(key) {
+    pub fn resolve<T>(&self, key: &str) -> Result<RegistryId<T>, RegistryResolveError> {
+        match self.slots.get(key) {
             Some(index) => Ok(RegistryId::new(*index)),
             None => Err(RegistryResolveError::MissingKey {
-                table: table.name.clone(),
+                table: self.name.clone(),
                 key: Box::from(key),
             }),
         }
-    }
-}
-
-/// Target-type lookup capability used by structured contexts for [`RegistryId`] fields.
-pub trait RegistryResolver {
-    /// Resolves a stable key to a slot of the registry holding `T`.
-    fn resolve_registry<T: 'static>(
-        &self,
-        key: &str,
-    ) -> Result<RegistryId<T>, RegistryResolveError>;
-}
-
-impl RegistryResolver for RegistryIdMap {
-    fn resolve_registry<T: 'static>(
-        &self,
-        key: &str,
-    ) -> Result<RegistryId<T>, RegistryResolveError> {
-        self.resolve(key)
     }
 }

@@ -1,7 +1,10 @@
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::Decode as DeriveDecode;
 use ccineud_resources::error::PackError;
-use ccineud_resources::registry::RegistryIdMap;
+use ccineud_resources::registry::{
+    read_registry_key, RegistryCodec, RegistryContext, RegistryId, RegistryResolveError,
+    RegistryTableIds, RegistryType,
+};
 use ccineud_resources::zip::write_stored;
 
 fn archive(files: &[(&str, &str)]) -> Vec<u8> {
@@ -301,13 +304,47 @@ fn registry_ids_resolve_in_the_parent_context() {
     #[derive(Debug, PartialEq)]
     struct Marker;
 
+    impl RegistryType for Marker {
+        const TYPE_NAME: &'static str = "Marker";
+    }
+
     #[derive(Debug, PartialEq, DeriveDecode)]
     struct RefRoot {
         target: ccineud_resources::registry::RegistryId<Marker>,
     }
 
-    let mut map = RegistryIdMap::new();
-    map.insert::<Marker>("things", &[Box::from("a"), Box::from("b")]);
+    #[derive(Clone)]
+    struct Context {
+        things: RegistryTableIds,
+    }
+
+    impl RegistryContext for Context {
+        fn decode_registry_key<D: Decoder>(
+            &mut self,
+            decoder: &mut D,
+        ) -> Result<Box<str>, CodecError<D::Source>> {
+            Ok(read_registry_key(decoder)?.into_boxed_str())
+        }
+    }
+
+    impl RegistryCodec<Marker> for Context {
+        fn decode_registry_id<D: Decoder>(
+            &self,
+            decoder: &mut D,
+        ) -> Result<RegistryId<Marker>, CodecError<D::Source>> {
+            let key = read_registry_key(decoder)?;
+            match self.things.resolve::<Marker>(&key) {
+                Ok(id) => Ok(id),
+                Err(RegistryResolveError::MissingKey { table, key }) => Err(CodecError::invalid(
+                    format!("`@key:{key}` does not name an entry of registry `{table}`"),
+                )),
+            }
+        }
+    }
+
+    let map = Context {
+        things: RegistryTableIds::new("things", &[Box::from("a"), Box::from("b")]),
+    };
     let bytes = archive(&[("pack.yml", "target: \"@key:b\"\n")]);
     let root: RefRoot = ccineud_resources::load(&bytes, map.clone()).expect("resolves");
     assert_eq!(root.target.index(), 1);

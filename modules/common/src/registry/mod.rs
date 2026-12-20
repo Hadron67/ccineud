@@ -50,7 +50,7 @@ pub mod tile;
 use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::registry::{Registry, RegistryContext, RegistryId};
+use ccineud_resources::registry::{Registry, RegistryContext, RegistryId, RegistryType};
 use ccineud_resources::shape::SymbolShape;
 use ccineud_util::str::Str;
 use element::{
@@ -79,6 +79,10 @@ pub const SCHEMA_VERSION: u16 = 2;
 /// keys, so the resource pack can be rebuilt without invalidating translations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
 pub struct L10nKey(Str);
+
+impl RegistryType for L10nKey {
+    const TYPE_NAME: &'static str = "L10nKey";
+}
 
 impl L10nKey {
     /// Builds an entry from its default text.

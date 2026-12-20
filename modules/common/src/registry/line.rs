@@ -9,14 +9,14 @@
 
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::RegistryContext;
+use ccineud_resources::registry::{RegistryCodec, RegistryContext, RegistryType};
 
 use crate::expression::{Expected, Function, Scope, Type};
 use crate::load::ContentContext;
 
 use super::output::OutputDef;
 use super::param::ParamDef;
-use super::tag::TagSet;
+use super::tag::{TagDef, TagSet};
 use super::L10nKey;
 use super::RegistryKey;
 
@@ -75,7 +75,11 @@ pub struct LineDef {
     pub characteristics: Characteristics,
 }
 
-impl<C: RegistryContext + ContentContext + ?Sized> Decode<C> for LineDef {
+impl RegistryType for LineDef {
+    const TYPE_NAME: &'static str = "LineDef";
+}
+
+impl<C: RegistryContext + ContentContext + RegistryCodec<TagDef> + ?Sized> Decode<C> for LineDef {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         Decoder::begin_struct(decoder, "LineDef")?;
         if !Decoder::field(decoder, "name")? {

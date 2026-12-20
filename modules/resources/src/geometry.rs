@@ -6,6 +6,8 @@
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::Rgba;
 
+use crate::registry::RegistryType;
+
 /// One flat-coloured triangle in model-local space.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub struct Triangle {
@@ -33,6 +35,10 @@ pub struct ModelGeometry {
     pub triangles: Vec<Triangle>,
     /// Line segments, in source order.
     pub lines: Vec<LineSegment>,
+}
+
+impl RegistryType for ModelGeometry {
+    const TYPE_NAME: &'static str = "ModelGeometry";
 }
 
 /// Validates that every coordinate of `geometry` is finite.

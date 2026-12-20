@@ -33,7 +33,7 @@ use std::collections::HashSet;
 
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryContext, RegistryId};
+use ccineud_resources::registry::{RegistryCodec, RegistryContext, RegistryId, RegistryType};
 
 use crate::expression::{Expected, Function, Scope, Type};
 use crate::load::ContentContext;
@@ -41,7 +41,7 @@ use crate::math::BoundingBox;
 
 use super::output::OutputDef;
 use super::param::ParamDef;
-use super::tag::TagSet;
+use super::tag::{TagDef, TagSet};
 use super::{L10nKey, RegistryKey};
 
 /// Index of an internal electrical network inside one element definition.
@@ -407,6 +407,10 @@ pub struct ElementDef {
     pub outputs: Vec<OutputDef>,
 }
 
+impl RegistryType for ElementDef {
+    const TYPE_NAME: &'static str = "ElementDef";
+}
+
 impl ElementDef {
     /// Number of internal networks the definition declares.
     ///
@@ -513,6 +517,10 @@ pub struct ElementMeta {
     pub model: Option<RegistryKey<super::model::Model3DDef>>,
 }
 
+impl RegistryType for ElementMeta {
+    const TYPE_NAME: &'static str = "ElementMeta";
+}
+
 /// Variants are numbered in declaration order:
 /// `Resistor = 0`, `Capacitor = 1`, `MutualNetwork = 2`,
 /// `ResistorNetwork = 3`, `Source = 4`, `Generator = 5`, `Vsc = 6`,
@@ -521,7 +529,9 @@ pub struct ElementMeta {
 /// Encodes the internal networks through [`PortDef::sorted_nets`] so the byte
 /// form does not depend on hash iteration order.
 
-impl<C: RegistryContext + ContentContext + ?Sized> Decode<C> for ElementDef {
+impl<C: RegistryContext + ContentContext + RegistryCodec<TagDef> + ?Sized> Decode<C>
+    for ElementDef
+{
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         Decoder::begin_struct(decoder, "ElementDef")?;
         if !Decoder::field(decoder, "bounding_box")? {

@@ -18,7 +18,7 @@
 
 use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::RegistryContext;
+use ccineud_resources::registry::{RegistryContext, RegistryType};
 use ccineud_util::math::{Rgba, Vec2};
 use ccineud_util::palette::PalettedContainerElem;
 
@@ -45,6 +45,10 @@ pub struct TileDef {
     pub tile_states: u32,
     /// Tags used by placement rules and editor filters.
     pub tags: TagSet,
+}
+
+impl RegistryType for TileDef {
+    const TYPE_NAME: &'static str = "TileDef";
 }
 
 /// One tile type as registered in a [`TileRegistry`].
@@ -373,6 +377,10 @@ pub struct MapPreset {
     pub tile_size_m: f32,
     /// Finite terrain regions of a new document.
     pub regions: Vec<MapRegion>,
+}
+
+impl RegistryType for MapPreset {
+    const TYPE_NAME: &'static str = "MapPreset";
 }
 
 /// Placeholder procedural rule: a deterministic integer mix of the seed and the

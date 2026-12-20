@@ -7,8 +7,8 @@ use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
 use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::{
-    collect_registry_entries, load_registry_checked, read_registry_key, Registry, RegistryContext,
-    RegistryId, RegistryIdMap, RegistryResolveError, RegistryResolver,
+    collect_registry_entries, load_registry_checked, read_registry_key, Registry, RegistryCodec,
+    RegistryContext, RegistryId, RegistryResolveError, RegistryTableIds, RegistryType,
 };
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::{Rect, Vec2};
@@ -34,8 +34,17 @@ struct ScopeState {
 #[derive(Default)]
 pub struct BehaviorContext {
     tiles: Option<TileRegistry>,
-    ids: RegistryIdMap,
+    ids: BehaviorTables,
     scope: ScopeState,
+}
+
+#[derive(Default)]
+struct BehaviorTables {
+    tag: Option<RegistryTableIds>,
+    tiles: Option<RegistryTableIds>,
+    map_preset: Option<RegistryTableIds>,
+    element_def: Option<RegistryTableIds>,
+    line_def: Option<RegistryTableIds>,
 }
 
 impl BehaviorContext {
@@ -44,7 +53,7 @@ impl BehaviorContext {
         BehaviorContext::default()
     }
 
-    fn set_ids(&mut self, ids: RegistryIdMap) {
+    fn set_ids(&mut self, ids: BehaviorTables) {
         self.ids = ids;
     }
 
@@ -92,24 +101,25 @@ impl BehaviorContext {
     }
 }
 
-impl RegistryResolver for BehaviorContext {
-    fn resolve_registry<T: 'static>(
-        &self,
-        key: &str,
-    ) -> Result<RegistryId<T>, RegistryResolveError> {
-        self.ids.resolve(key)
-    }
-}
-
 /// Loading context for resource packs. Resource loading is independent of any
 /// behavior pack; the context carries only the resource pack's own cross-table
 /// handles and temporary symbol/mesh tables.
 #[derive(Default)]
 pub struct ResourceContext {
-    ids: RegistryIdMap,
+    ids: ResourceTables,
     symbol_shapes: Option<Registry<SymbolShape>>,
     model_geometry: Option<Registry<ModelGeometry>>,
     scope: ScopeState,
+}
+
+#[derive(Default)]
+struct ResourceTables {
+    l10n: Option<RegistryTableIds>,
+    element_meta: Option<RegistryTableIds>,
+    symbol_shape: Option<RegistryTableIds>,
+    model_geometry: Option<RegistryTableIds>,
+    model: Option<RegistryTableIds>,
+    one_line_model: Option<RegistryTableIds>,
 }
 
 impl ResourceContext {
@@ -118,7 +128,7 @@ impl ResourceContext {
         ResourceContext::default()
     }
 
-    fn set_ids(&mut self, ids: RegistryIdMap) {
+    fn set_ids(&mut self, ids: ResourceTables) {
         self.ids = ids;
     }
 
@@ -137,25 +147,19 @@ impl ResourceContext {
     }
 }
 
-impl RegistryResolver for ResourceContext {
-    fn resolve_registry<T: 'static>(
-        &self,
-        key: &str,
-    ) -> Result<RegistryId<T>, RegistryResolveError> {
-        self.ids.resolve(key)
-    }
-}
-
-fn resolve_registry_id<T: 'static, D: Decoder, C: RegistryResolver + ?Sized>(
-    ctx: &C,
+fn resolve_registry_id<T: RegistryType, D: Decoder>(
+    table: Option<&RegistryTableIds>,
     decoder: &mut D,
 ) -> Result<RegistryId<T>, CodecError<D::Source>> {
     let key = read_registry_key(decoder)?;
-    match ctx.resolve_registry::<T>(&key) {
+    let Some(table) = table else {
+        return Err(CodecError::invalid(format!(
+            "cannot resolve `@key:{key}`: no registry of type `{}` is available in this container",
+            T::TYPE_NAME
+        )));
+    };
+    match table.resolve::<T>(&key) {
         Ok(id) => Ok(id),
-        Err(RegistryResolveError::UnknownTable(target)) => Err(CodecError::invalid(format!(
-            "cannot resolve `@key:{key}`: no registry of type `{target}` is available in this container"
-        ))),
         Err(RegistryResolveError::MissingKey { table, key }) => Err(CodecError::invalid(format!(
             "`@key:{key}` does not name an entry of registry `{table}`"
         ))),
@@ -163,13 +167,6 @@ fn resolve_registry_id<T: 'static, D: Decoder, C: RegistryResolver + ?Sized>(
 }
 
 impl RegistryContext for BehaviorContext {
-    fn decode_registry_id<T: 'static, D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        resolve_registry_id::<T, D, _>(self, decoder)
-    }
-
     fn decode_registry_key<D: Decoder>(
         &mut self,
         decoder: &mut D,
@@ -179,18 +176,110 @@ impl RegistryContext for BehaviorContext {
 }
 
 impl RegistryContext for ResourceContext {
-    fn decode_registry_id<T: 'static, D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        resolve_registry_id::<T, D, _>(self, decoder)
-    }
-
     fn decode_registry_key<D: Decoder>(
         &mut self,
         decoder: &mut D,
     ) -> Result<Box<str>, CodecError<D::Source>> {
         Ok(read_registry_key(decoder)?.into_boxed_str())
+    }
+}
+
+impl RegistryCodec<TagDef> for BehaviorContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<TagDef>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.tag.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<TileDef> for BehaviorContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<TileDef>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.tiles.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<MapPreset> for BehaviorContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<MapPreset>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.map_preset.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<ElementDef> for BehaviorContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<ElementDef>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.element_def.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<LineDef> for BehaviorContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<LineDef>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.line_def.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<L10nKey> for ResourceContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<L10nKey>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.l10n.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<ElementMeta> for ResourceContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<ElementMeta>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.element_meta.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<SymbolShape> for ResourceContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<SymbolShape>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.symbol_shape.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<ModelGeometry> for ResourceContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<ModelGeometry>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.model_geometry.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<Model3DDef> for ResourceContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<Model3DDef>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.model.as_ref(), decoder)
+    }
+}
+
+impl RegistryCodec<OneLineModelDef> for ResourceContext {
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<OneLineModelDef>, CodecError<D::Source>> {
+        resolve_registry_id(self.ids.one_line_model.as_ref(), decoder)
     }
 }
 
@@ -443,12 +532,13 @@ pub fn decode_behavior_pack(
     let element_keys = keys_from_entries(&element_entries);
     let line_keys = keys_from_entries(&line_entries);
 
-    let mut ids = RegistryIdMap::new();
-    ids.insert::<TagDef>("tag", &tag_keys);
-    ids.insert::<TileDef>("tiles", &tile_keys);
-    ids.insert::<MapPreset>("map_preset", &preset_keys);
-    ids.insert::<ElementDef>("element_def", &element_keys);
-    ids.insert::<LineDef>("line_def", &line_keys);
+    let ids = BehaviorTables {
+        tag: Some(RegistryTableIds::new("tag", &tag_keys)),
+        tiles: Some(RegistryTableIds::new("tiles", &tile_keys)),
+        map_preset: Some(RegistryTableIds::new("map_preset", &preset_keys)),
+        element_def: Some(RegistryTableIds::new("element_def", &element_keys)),
+        line_def: Some(RegistryTableIds::new("line_def", &line_keys)),
+    };
     ctx.set_ids(ids);
 
     let tag = load_registry_checked::<BehaviorContext, TagDef>(loader, tag_node, ctx, &tag_keys)?;
@@ -522,13 +612,14 @@ pub fn decode_resource_pack(
     let shape_keys: Vec<Box<str>> = shapes.registry.keys().map(Box::from).collect();
     let geometry_keys: Vec<Box<str>> = geometries.registry.keys().map(Box::from).collect();
 
-    let mut ids = RegistryIdMap::new();
-    ids.insert::<L10nKey>("l10n", &l10n_keys);
-    ids.insert::<ElementMeta>("element_meta", &meta_keys);
-    ids.insert::<SymbolShape>("symbol_shape", &shape_keys);
-    ids.insert::<ModelGeometry>("model_geometry", &geometry_keys);
-    ids.insert::<Model3DDef>("model", &geometry_keys);
-    ids.insert::<OneLineModelDef>("one_line_model", &shape_keys);
+    let ids = ResourceTables {
+        l10n: Some(RegistryTableIds::new("l10n", &l10n_keys)),
+        element_meta: Some(RegistryTableIds::new("element_meta", &meta_keys)),
+        symbol_shape: Some(RegistryTableIds::new("symbol_shape", &shape_keys)),
+        model_geometry: Some(RegistryTableIds::new("model_geometry", &geometry_keys)),
+        model: Some(RegistryTableIds::new("model", &geometry_keys)),
+        one_line_model: Some(RegistryTableIds::new("one_line_model", &shape_keys)),
+    };
     ctx.set_ids(ids);
     ctx.model_geometry = Some(geometries.registry.clone());
 

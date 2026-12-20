@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryContext, RegistryId};
+use ccineud_resources::registry::{RegistryContext, RegistryId, RegistryType};
 
 use crate::registry::{L10nKey, RegistryKey};
 
@@ -20,6 +20,10 @@ use crate::registry::{L10nKey, RegistryKey};
 pub struct TagDef {
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,
+}
+
+impl RegistryType for TagDef {
+    const TYPE_NAME: &'static str = "TagDef";
 }
 
 /// An unordered set of tag handles.

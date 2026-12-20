@@ -19,7 +19,7 @@
 //! direction of the main port; unmerged ports keep their own anchors.
 
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryContext, RegistryId};
+use ccineud_resources::registry::{RegistryContext, RegistryId, RegistryType};
 use ccineud_resources::shape::SymbolShape;
 use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
@@ -108,6 +108,10 @@ pub struct OneLineModelDef {
     pub port_group: Vec<u16>,
     /// Merge groups and main ports of the port groups, indexed by group index.
     pub port_group_def: Vec<PortGroupDef>,
+}
+
+impl RegistryType for OneLineModelDef {
+    const TYPE_NAME: &'static str = "OneLineModelDef";
 }
 
 impl OneLineModelDef {

@@ -59,7 +59,6 @@
 pub mod geometry;
 pub mod terrain;
 
-use std::any::{type_name, TypeId};
 use std::fmt;
 
 use ccineud_codec::{Decoder, Encode, Encoder, Error as CodecError};
@@ -78,7 +77,7 @@ use crate::registry::param::ParamDef;
 use crate::registry::tag::TagDef;
 use crate::registry::tile::{MapPreset, TileSource, TileStateId};
 use crate::registry::BehaviorPack;
-use ccineud_resources::registry::{RegistryContext, RegistryId};
+use ccineud_resources::registry::{RegistryCodec, RegistryContext, RegistryId, RegistryType};
 
 use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 
@@ -455,13 +454,6 @@ impl<'a> RawContext<'a> {
 }
 
 impl RegistryContext for RawContext<'_> {
-    fn decode_registry_id<T: 'static, D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        <() as RegistryContext>::decode_registry_id::<T, D>(&mut (), decoder)
-    }
-
     fn decode_registry_key<D: Decoder>(
         &mut self,
         decoder: &mut D,
@@ -469,6 +461,8 @@ impl RegistryContext for RawContext<'_> {
         <() as RegistryContext>::decode_registry_key::<D>(&mut (), decoder)
     }
 }
+
+impl<T: RegistryType> RegistryCodec<T> for RawContext<'_> {}
 
 impl WorldCodecContext for RawContext<'_> {
     fn behavior_pack(&self) -> Option<&BehaviorPack> {
@@ -491,102 +485,7 @@ impl<'a> StableContext<'a> {
     }
 }
 
-impl StableContext<'_> {
-    fn key_of<T: 'static>(&self, id: RegistryId<T>) -> Option<&str> {
-        if TypeId::of::<T>() == TypeId::of::<ElementDef>() {
-            self.pack
-                .element_def
-                .key_of(RegistryId::<ElementDef>::new(id.index()))
-        } else if TypeId::of::<T>() == TypeId::of::<LineDef>() {
-            self.pack
-                .line_def
-                .key_of(RegistryId::<LineDef>::new(id.index()))
-        } else if TypeId::of::<T>() == TypeId::of::<TagDef>() {
-            self.pack.tag.key_of(RegistryId::<TagDef>::new(id.index()))
-        } else if TypeId::of::<T>() == TypeId::of::<MapPreset>() {
-            self.pack
-                .map_preset
-                .key_of(RegistryId::<MapPreset>::new(id.index()))
-        } else {
-            None
-        }
-    }
-
-    fn find<T: 'static>(&self, key: &str) -> Option<RegistryId<T>> {
-        if TypeId::of::<T>() == TypeId::of::<ElementDef>() {
-            self.pack
-                .element_def
-                .find(key)
-                .map(|id| RegistryId::new(id.index()))
-        } else if TypeId::of::<T>() == TypeId::of::<LineDef>() {
-            self.pack
-                .line_def
-                .find(key)
-                .map(|id| RegistryId::new(id.index()))
-        } else if TypeId::of::<T>() == TypeId::of::<TagDef>() {
-            self.pack
-                .tag
-                .find(key)
-                .map(|id| RegistryId::new(id.index()))
-        } else if TypeId::of::<T>() == TypeId::of::<MapPreset>() {
-            self.pack
-                .map_preset
-                .find(key)
-                .map(|id| RegistryId::new(id.index()))
-        } else {
-            None
-        }
-    }
-
-    fn has_registry<T: 'static>() -> bool {
-        TypeId::of::<T>() == TypeId::of::<ElementDef>()
-            || TypeId::of::<T>() == TypeId::of::<LineDef>()
-            || TypeId::of::<T>() == TypeId::of::<TagDef>()
-            || TypeId::of::<T>() == TypeId::of::<MapPreset>()
-    }
-}
-
 impl RegistryContext for StableContext<'_> {
-    fn encode_registry_id<T: 'static, E: Encoder>(
-        &mut self,
-        encoder: &mut E,
-        id: RegistryId<T>,
-    ) -> Result<(), CodecError<E::Source>> {
-        if !Self::has_registry::<T>() {
-            return Err(CodecError::unsupported(format!(
-                "no stable registry of type `{}`",
-                type_name::<T>()
-            )));
-        }
-        match self.key_of(id) {
-            Some(key) => encoder.str(key),
-            None => Err(CodecError::unsupported(format!(
-                "registry id {} of `{}` is not in the behavior pack",
-                id.index(),
-                type_name::<T>()
-            ))),
-        }
-    }
-
-    fn decode_registry_id<T: 'static, D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        if !Self::has_registry::<T>() {
-            return Err(CodecError::unsupported(format!(
-                "no stable registry of type `{}`",
-                type_name::<T>()
-            )));
-        }
-        let key = decoder.str()?;
-        self.find::<T>(&key).ok_or_else(|| {
-            CodecError::unsupported(format!(
-                "`{key}` is not an entry of the behavior pack's `{}` registry",
-                type_name::<T>()
-            ))
-        })
-    }
-
     fn decode_registry_key<D: Decoder>(
         &mut self,
         decoder: &mut D,
@@ -594,6 +493,45 @@ impl RegistryContext for StableContext<'_> {
         Ok(decoder.str()?.into_boxed_str())
     }
 }
+
+macro_rules! impl_stable_registry_codec {
+    ($ty:ty, $field:ident) => {
+        impl RegistryCodec<$ty> for StableContext<'_> {
+            fn encode_registry_id<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+            ) -> Result<(), CodecError<E::Source>> {
+                let key = self.pack.$field.key_of(id).ok_or_else(|| {
+                    CodecError::unsupported(format!(
+                        "registry id {} of `{}` is not in the behavior pack",
+                        id.index(),
+                        <$ty as RegistryType>::TYPE_NAME
+                    ))
+                })?;
+                encoder.str(key)
+            }
+
+            fn decode_registry_id<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
+                let key = decoder.str()?;
+                self.pack.$field.find(&key).ok_or_else(|| {
+                    CodecError::unsupported(format!(
+                        "`{key}` is not an entry of the behavior pack's `{}` registry",
+                        <$ty as RegistryType>::TYPE_NAME
+                    ))
+                })
+            }
+        }
+    };
+}
+
+impl_stable_registry_codec!(ElementDef, element_def);
+impl_stable_registry_codec!(LineDef, line_def);
+impl_stable_registry_codec!(TagDef, tag);
+impl_stable_registry_codec!(MapPreset, map_preset);
 
 impl WorldCodecContext for StableContext<'_> {
     fn is_stable(&self) -> bool {

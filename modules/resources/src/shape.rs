@@ -7,6 +7,8 @@
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::{Rgba, Vec2};
 
+use crate::registry::RegistryType;
+
 /// Horizontal alignment of a text element.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum TextAlign {
@@ -93,6 +95,10 @@ pub enum DrawInst {
 pub struct SymbolShape {
     /// Instructions in replay order.
     pub draw_insts: Vec<DrawInst>,
+}
+
+impl RegistryType for SymbolShape {
+    const TYPE_NAME: &'static str = "SymbolShape";
 }
 
 /// Whether every conditional branch jumps forward to an instruction boundary.
