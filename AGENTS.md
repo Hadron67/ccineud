@@ -13,4 +13,19 @@
 * 尽量避免使用下列struct或函数或特性，如确需使用需要向用户确认：
     * 智能指针`Rc`和`Arc`
     * `Cell`，`RefCell`，`UnsafeCell`
+    * `std::any`中的任何成员
     * `unsafe`代码
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as local markdown files under `.scratch/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role triage vocabulary. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/agents/domain.md`.
