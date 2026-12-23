@@ -8,10 +8,14 @@
 //! pack's model anchors.
 
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryCodec, RegistryType};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::PackError;
+use ccineud_resources::registry::{Registry, RegistryCodec, RegistryType};
 
-use crate::expression::Function;
+use crate::expression::{parameter_variables, Expected, Function, Type, Variable};
 
 use super::output::OutputDef;
 use super::param::ParamDef;
@@ -32,7 +36,7 @@ use super::RegistryKey;
 /// [`crate::expression::ParamSource::LineLength`], which is the line length in
 /// metres. It can then return `length * coefficient`, or a constant; the engine
 /// does not require the result to be physically length-dependent.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct Characteristics {
     /// Total series resistance, in ohm.
     pub resistance: Function,
@@ -46,13 +50,46 @@ pub struct Characteristics {
     pub grounding_resistance: Function,
 }
 
+impl Characteristics {
+    /// Loads one characteristics record.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        variables: &[Variable],
+        line_length: bool,
+    ) -> Result<Characteristics, PackError> {
+        let (resistance, l, shunt_capacitance, grounding_resistance) = record_fields!(
+            node,
+            path,
+            required [resistance, l, shunt_capacitance, grounding_resistance],
+            optional []
+        )?;
+        let field = |node: &NodeCursor<'_>, name: &str| {
+            Function::load(
+                node,
+                &format!("{path}.{name}"),
+                variables,
+                line_length,
+                false,
+                Expected::Value(Type::F64),
+            )
+        };
+        Ok(Characteristics {
+            resistance: field(&resistance, "resistance")?,
+            l: field(&l, "l")?,
+            shunt_capacitance: field(&shunt_capacitance, "shunt_capacitance")?,
+            grounding_resistance: field(&grounding_resistance, "grounding_resistance")?,
+        })
+    }
+}
+
 /// One line definition.
 ///
 /// An expression in this definition may read the derived line length through a
 /// formal argument with [`crate::expression::ParamSource::LineLength`]; the
 /// other formal arguments are [`LineDef::params`] in order. Line length is not
 /// writable through the parameter API.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveSemanticHash)]
 pub struct LineDef {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,
@@ -67,6 +104,61 @@ pub struct LineDef {
     pub outputs: Vec<OutputDef>,
     /// Per-length electrical characteristics derived from the formal arguments.
     pub characteristics: Characteristics,
+}
+
+impl LineDef {
+    /// Loads one line definition record. Expressions see the definition's
+    /// parameters and the derived line length.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        tags: Option<&Registry<TagDef>>,
+    ) -> Result<LineDef, PackError> {
+        let (name, desc, tag_set, params, outputs, characteristics) = record_fields!(
+            node,
+            path,
+            required [name, desc, tags, params, outputs, characteristics],
+            optional []
+        )?;
+        let name = super::load_registry_key(&name, &format!("{path}.name"))?;
+        let desc = super::load_registry_key(&desc, &format!("{path}.desc"))?;
+        let tags = super::tag::load_tag_set(&tag_set, &format!("{path}.tags"), tags)?;
+        let param_nodes = crate::read_at(&params, &format!("{path}.params"), params.sequence())?;
+        let mut loaded_params = Vec::with_capacity(param_nodes.len());
+        for (index, item) in param_nodes.iter().enumerate() {
+            loaded_params.push(ParamDef::load(item, &format!("{path}.params[{index}]"))?);
+        }
+        let variables = parameter_variables(
+            loaded_params
+                .iter()
+                .map(|param| (param.name.as_str(), param.typ)),
+        );
+        let output_nodes =
+            crate::read_at(&outputs, &format!("{path}.outputs"), outputs.sequence())?;
+        let mut loaded_outputs = Vec::with_capacity(output_nodes.len());
+        for (index, item) in output_nodes.iter().enumerate() {
+            loaded_outputs.push(OutputDef::load(
+                item,
+                &format!("{path}.outputs[{index}]"),
+                &variables,
+                true,
+            )?);
+        }
+        let characteristics = Characteristics::load(
+            &characteristics,
+            &format!("{path}.characteristics"),
+            &variables,
+            true,
+        )?;
+        Ok(LineDef {
+            name,
+            desc,
+            tags,
+            params: loaded_params,
+            outputs: loaded_outputs,
+            characteristics,
+        })
+    }
 }
 
 impl RegistryType for LineDef {

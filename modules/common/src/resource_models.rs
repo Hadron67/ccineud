@@ -49,11 +49,12 @@ use ccineud_util::math::Vec2;
 use ccineud_util::str::Str;
 
 use crate::expression::compile;
+use crate::expression::parse_type;
 use crate::expression::{Expected, Variable};
 use crate::expression::{Function, ParamSource, Type};
-use crate::load::{parse_type, validate_identifier};
 use crate::math::Vec3;
 use crate::registry::model::{Model3DDef, ModelParam, ModelPort, ModelPortId};
+use crate::registry::param::validate_identifier;
 use crate::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort, TextLabel, TextPart};
 use crate::registry::L10nKey;
 

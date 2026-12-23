@@ -1224,9 +1224,7 @@ mod tests {
     use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack};
     use ccineud_common::world::terrain::TerrainRegion;
     use ccineud_common::world::{ElementPortRef, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
@@ -1282,7 +1280,6 @@ mod tests {
     /// A behaviour pack with the given tile table and no objects.
     fn pack(tiles: TileRegistry, element_def: Registry<ElementDef>) -> BehaviorPack {
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles,

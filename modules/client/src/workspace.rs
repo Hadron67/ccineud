@@ -324,9 +324,7 @@ mod tests {
     use ccineud_common::registry::param::ParamDef;
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistryBuilder, TileStateId};
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, RegistryKey, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey};
     use ccineud_common::world::terrain::{TerrainError, TerrainRegion, TileEdit, TilePos};
     use ccineud_common::world::{
         Element, ElementPortRef, Line, Net, WaypointNodeRef, WaypointPortRef, World, WorldError,
@@ -440,7 +438,6 @@ mod tests {
         let load = element_def.find("test.load").unwrap();
         let line = line_def.find("test.line").unwrap();
         let pack = BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles,

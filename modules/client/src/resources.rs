@@ -103,10 +103,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
-    use ccineud_common::load::{decode_behavior_pack, BehaviorContext};
+    use ccineud_common::manifest::BehaviorManifest;
     use ccineud_common::registry::symbol::TextPart;
-    use ccineud_common::registry::BehaviorPack;
-    use ccineud_common::registry::ResourcePack;
+    use ccineud_common::registry::{BehaviorPack, ResourcePack};
+    use ccineud_resources::archive::NodeTree;
     use ccineud_resources::error::{ErrorLocation, PackError};
     use ccineud_resources::shape::DrawInst;
     use ccineud_resources::zip::write_stored;
@@ -153,19 +153,10 @@ mod tests {
 
     fn behavior_pack() -> BehaviorPack {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/behavior");
-        let manifest = b"tag: \"@file:tags.yml\"\ntiles: \"@file:tiles.yml\"\nmap_preset: \"@file:presets.yml\"\nelement_def: \"@file:elements.yml\"\nline_def: \"@file:lines.yml\"\n";
-        let bytes = pack_entries(&root, &[("pack.yml", Some(manifest))]);
-        let mut loader = ccineud_resources::loader::Loader::new(
-            &bytes,
-            ccineud_resources::zip::Limits {
-                max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
-                max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
-            },
-        )
-        .expect("behavior archive is valid");
-        let node = loader.pack_root().expect("manifest exists");
-        let mut context = BehaviorContext::new();
-        decode_behavior_pack(&mut loader, node, &mut context).expect("behavior pack loads")
+        let bytes = pack_entries(&root, &[]);
+        let tree = NodeTree::load(&bytes).expect("behavior archive is valid");
+        let manifest = BehaviorManifest::load(&tree.root()).expect("manifest exists");
+        BehaviorPack::load(&manifest.record).expect("behavior pack loads")
     }
 
     fn resource_archive() -> Box<[u8]> {

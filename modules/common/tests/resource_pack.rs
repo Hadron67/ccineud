@@ -236,22 +236,26 @@ model:
     ];
     let tree = tree(&files).expect("archive loads");
     let root = tree.root();
-    let l10n: Registry<L10nKey> =
-        load_registry_records(&field(&root, "l10n"), |_, value| L10nKey::load(&value))
-            .expect("l10n table");
+    let l10n: Registry<L10nKey> = load_registry_records(&field(&root, "l10n"), |key, value| {
+        L10nKey::load(&value, &format!("l10n.{key}"))
+    })
+    .expect("l10n table");
     let one_line_models: Registry<OneLineModelDef> =
-        load_registry_records(&field(&root, "one_line_model"), |_, value| {
-            OneLineModelDef::load(&value, &l10n)
+        load_registry_records(&field(&root, "one_line_model"), |key, value| {
+            OneLineModelDef::load(&value, &format!("one_line_model.{key}"), &l10n)
         })
         .expect("one line models");
     let models: Registry<Model3DDef> =
-        load_registry_records(&field(&root, "model"), |_, value| Model3DDef::load(&value))
-            .expect("models");
+        load_registry_records(&field(&root, "model"), |key, value| {
+            Model3DDef::load(&value, &format!("model.{key}"))
+        })
+        .expect("models");
     let meta_entries: Vec<(Box<str>, NodeCursor<'_>)> = field(&root, "element_meta")
         .records()
         .expect("meta records");
     let (key, node) = meta_entries.first().expect("meta entry");
-    let meta = ElementMeta::load(node, &l10n, &one_line_models, &models).expect("meta loads");
+    let meta = ElementMeta::load(node, "element_meta", &l10n, &one_line_models, &models)
+        .expect("meta loads");
     assert_eq!(key.as_ref(), "element.sample");
     assert!(meta.one_line_model.is_none());
     assert!(meta.model.is_none());
@@ -266,11 +270,11 @@ fn record_fields_report_paths_and_locations() {
     let files: [(&str, &[u8]); 2] = [("pack.yml", manifest), ("models.yml", unknown)];
     let error = load_pack(&files).expect_err("unknown record field is rejected");
     assert!(
-        error.message.contains("one_line_model `broken`"),
+        error.message.contains("one_line_model.broken"),
         "{}",
         error.message
     );
-    assert!(error.message.contains("field `bogus`"), "{}", error.message);
+    assert!(error.message.contains("bogus"), "{}", error.message);
     assert!(error.message.contains("unknown field"), "{}", error.message);
     assert_eq!(node_location(&error), ("models.yml", 9, 10));
     assert!(!error.chain.is_empty());
@@ -279,7 +283,7 @@ fn record_fields_report_paths_and_locations() {
     let files: [(&str, &[u8]); 2] = [("pack.yml", manifest), ("models.yml", missing)];
     let error = load_pack(&files).expect_err("missing record field is rejected");
     assert!(
-        error.message.contains("one_line_model `broken`"),
+        error.message.contains("one_line_model.broken"),
         "{}",
         error.message
     );
@@ -295,7 +299,7 @@ fn record_fields_report_paths_and_locations() {
     let files: [(&str, &[u8]); 2] = [("pack.yml", manifest), ("models.yml", structure)];
     let error = load_pack(&files).expect_err("model structure is checked");
     assert!(
-        error.message.contains("one_line_model `broken`"),
+        error.message.contains("one_line_model.broken"),
         "{}",
         error.message
     );
@@ -307,12 +311,12 @@ fn record_fields_report_paths_and_locations() {
     let files: [(&str, &[u8]); 2] = [("pack.yml", manifest), ("models.yml", label)];
     let error = load_pack(&files).expect_err("missing label l10n key is checked");
     assert!(
-        error.message.contains("one_line_model `broken`"),
+        error.message.contains("one_line_model.broken"),
         "{}",
         error.message
     );
     assert!(error.message.contains("missing.key"), "{}", error.message);
-    assert!(error.message.contains("localization"), "{}", error.message);
+    assert!(error.message.contains("l10n"), "{}", error.message);
     assert_eq!(node_location(&error).0, "models.yml");
     assert!(!error.chain.is_empty());
 }

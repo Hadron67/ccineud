@@ -14,15 +14,59 @@
 //! edited in a world. The displayed name is a [`crate::registry::RegistryKey`]
 //! into the client resource pack.
 
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::PackError;
 use ccineud_util::str::Str;
 
-use crate::expression::{Function, Type};
+use crate::expression::{Expected, Function, Type, Variable};
 
 use super::{L10nKey, RegistryKey};
 
+impl OutputDef {
+    /// Loads one output column record. The expression is compiled with the
+    /// definition's explicit variables and the caller's line-length setting.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        variables: &[Variable],
+        line_length: bool,
+    ) -> Result<OutputDef, PackError> {
+        let (name, typ, expr, unit) = record_fields!(
+            node,
+            path,
+            required [name, typ, expr],
+            optional [unit]
+        )?;
+        let name = super::load_registry_key(&name, &format!("{path}.name"))?;
+        let typ = Type::load(&typ, &format!("{path}.typ"))?;
+        let unit = match unit {
+            Some(unit) => crate::load_option(&unit, &format!("{path}.unit"), |node, path| {
+                super::load_str(node, path)
+            })?,
+            None => None,
+        };
+        let expr = Function::load(
+            &expr,
+            &format!("{path}.expr"),
+            variables,
+            line_length,
+            false,
+            Expected::Value(typ),
+        )?;
+        Ok(OutputDef {
+            name,
+            unit,
+            typ,
+            expr,
+        })
+    }
+}
+
 /// One output column of an element or line definition.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct OutputDef {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,

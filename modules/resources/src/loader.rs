@@ -5,8 +5,8 @@
 //!   resolve from the referencing file, a missing `.yml` extension is added,
 //!   and `@@file:` escapes a literal `@file:` text. Cycles and archive escapes
 //!   are errors. File references are dereferenced transparently while decoding
-//!   a value unless a field requires the raw form (manifest `format` and
-//!   `@dir:` fields reject `@file:` references).
+//!   a value unless a field requires the raw form (manifest `format`
+//!   rejects `@file:` references).
 //! * `@key:<stable-key>` is a reference to an entry of another table in the
 //!   same parent container; it is preserved as a reference key or resolved to a
 //!   [`crate::registry::RegistryId`] when the target table is known to the

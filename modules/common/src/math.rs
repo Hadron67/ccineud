@@ -14,15 +14,32 @@
 
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_util::math::{Scalar, Vec2};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::PackError;
+
+use crate::read_at;
+use ccineud_util::math::{Rgba, Scalar, Vec2};
 
 /// A point or direction in the world frame, in metres.
 ///
 /// The z component is the elevation above the reference plane; this type is only
 /// used by objects and models.
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode,
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    DeriveEncode,
+    DeriveDecode,
+    DeriveSemanticHash,
 )]
 pub struct Vec3<T> {
     /// East component.
@@ -155,7 +172,9 @@ impl<T: Copy + Sub<Output = T>> SubAssign for Vec3<T> {
 /// An axis-aligned bounding box.
 ///
 /// The box spans from `lower` to `upper`; it need not be centred on the origin.
-#[derive(Copy, Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash,
+)]
 pub struct BoundingBox {
     /// Lower corner.
     pub lower: Vec3<f32>,
@@ -164,6 +183,20 @@ pub struct BoundingBox {
 }
 
 impl BoundingBox {
+    /// Loads a bounding box record with `lower` and `upper` corners.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<BoundingBox, PackError> {
+        let (lower, upper) = record_fields!(
+            node,
+            path,
+            required [lower, upper],
+            optional []
+        )?;
+        Ok(BoundingBox {
+            lower: load_vec3_f32(&lower, &format!("{path}.lower"))?,
+            upper: load_vec3_f32(&upper, &format!("{path}.upper"))?,
+        })
+    }
+
     /// An empty box (inverted bounds) that can be grown by
     /// [`BoundingBox::union_point`].
     pub const EMPTY: BoundingBox = BoundingBox {
@@ -274,4 +307,52 @@ impl SchematicPlacement {
         pos: Vec2::ZERO,
         yaw: 0.0,
     };
+}
+
+/// Loads a `Vec3<f32>` record with fields `x`, `y` and `z`.
+pub(crate) fn load_vec3_f32(node: &NodeCursor<'_>, path: &str) -> Result<Vec3<f32>, PackError> {
+    let (x, y, z) = record_fields!(node, path, required [x, y, z], optional [])?;
+    Ok(Vec3::new(
+        read_at(&x, &format!("{path}.x"), x.f32())?,
+        read_at(&y, &format!("{path}.y"), y.f32())?,
+        read_at(&z, &format!("{path}.z"), z.f32())?,
+    ))
+}
+
+/// Loads a `Vec2<f32>` record with fields `x` and `y`.
+pub(crate) fn load_vec2_f32(node: &NodeCursor<'_>, path: &str) -> Result<Vec2<f32>, PackError> {
+    let (x, y) = record_fields!(node, path, required [x, y], optional [])?;
+    Ok(Vec2::new(
+        read_at(&x, &format!("{path}.x"), x.f32())?,
+        read_at(&y, &format!("{path}.y"), y.f32())?,
+    ))
+}
+
+/// Loads a `Vec2<i32>` record with fields `x` and `y`.
+pub(crate) fn load_vec2_i32(node: &NodeCursor<'_>, path: &str) -> Result<Vec2<i32>, PackError> {
+    let (x, y) = record_fields!(node, path, required [x, y], optional [])?;
+    Ok(Vec2::new(
+        read_at(&x, &format!("{path}.x"), x.i32())?,
+        read_at(&y, &format!("{path}.y"), y.i32())?,
+    ))
+}
+
+/// Loads a `Vec2<u32>` record with fields `x` and `y`.
+pub(crate) fn load_vec2_u32(node: &NodeCursor<'_>, path: &str) -> Result<Vec2<u32>, PackError> {
+    let (x, y) = record_fields!(node, path, required [x, y], optional [])?;
+    Ok(Vec2::new(
+        read_at(&x, &format!("{path}.x"), x.u32())?,
+        read_at(&y, &format!("{path}.y"), y.u32())?,
+    ))
+}
+
+/// Loads an `Rgba` record with `r`, `g`, `b` and `a` channels.
+pub(crate) fn load_rgba(node: &NodeCursor<'_>, path: &str) -> Result<Rgba, PackError> {
+    let (r, g, b, a) = record_fields!(node, path, required [r, g, b, a], optional [])?;
+    Ok(Rgba {
+        r: read_at(&r, &format!("{path}.r"), r.u8())?,
+        g: read_at(&g, &format!("{path}.g"), g.u8())?,
+        b: read_at(&b, &format!("{path}.b"), b.u8())?,
+        a: read_at(&a, &format!("{path}.a"), a.u8())?,
+    })
 }

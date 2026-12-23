@@ -115,6 +115,13 @@ impl<T: SemanticHash, const N: usize> SemanticHash for [T; N] {
     }
 }
 
+impl<A: SemanticHash, B: SemanticHash> SemanticHash for (A, B) {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.0.semantic_hash(state);
+        self.1.semantic_hash(state);
+    }
+}
+
 impl<T: SemanticHash> SemanticHash for Option<T> {
     fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
         match self {

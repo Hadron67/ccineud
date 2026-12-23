@@ -31,14 +31,16 @@
 
 use std::collections::HashSet;
 
-use ccineud_codec::{Decode, Decoder, Error as CodecError};
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_codec::{Decode, Decoder, Error as CodecError, SemanticHash, SemanticHasher};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
 use ccineud_resources::archive::NodeCursor;
 use ccineud_resources::error::PackError;
 use ccineud_resources::node::NodeKind;
 use ccineud_resources::registry::{Registry, RegistryCodec, RegistryId, RegistryType};
 
-use crate::expression::Function;
+use crate::expression::{parameter_variables, Expected, Function, Type, Variable};
 use crate::math::BoundingBox;
 
 use super::model::Model3DDef;
@@ -53,7 +55,19 @@ use super::{L10nKey, RegistryKey};
 /// Structural primitives wire external ports and device primitives together
 /// through internal networks; the casing of the device (which terminals are
 /// galvanically tied) is thus expressed in content, not in main.
-#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Hash,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    DeriveEncode,
+    DeriveDecode,
+    DeriveSemanticHash,
+)]
 pub struct InternalNet(u16);
 
 impl InternalNet {
@@ -69,7 +83,9 @@ impl InternalNet {
 }
 
 /// Whether a source primitive drives a voltage or a current.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode, DeriveSemanticHash,
+)]
 pub enum SourceForm {
     /// Ideal voltage source.
     Voltage,
@@ -85,7 +101,7 @@ pub enum SourceForm {
 /// vector into the content layer. The phase count is not an argument: it is the
 /// number of terminal pairs the primitive declares. `p` must produce a `U32`
 /// value; the remaining fields produce `F64` values.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct GeneratorArgs {
     /// Flux amplitude.
     pub flux: Function,
@@ -112,7 +128,7 @@ pub struct GeneratorArgs {
 ///
 /// The phase count is not an argument: it is the number of AC terminal pairs
 /// the primitive declares. Every field produces an `F64` value.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct VscArgs {
     /// Proportional gain of the DC-voltage loop.
     pub beta: Function,
@@ -140,7 +156,7 @@ pub struct VscArgs {
 /// The valve-side phase count is not an argument: it is the number of AC
 /// terminal pairs the primitive declares. `n_bridges` must produce a `U32`
 /// value, `inverter` a `Bool` value and the remaining fields `F64` values.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct LccArgs {
     /// Number of series bridges.
     pub n_bridges: Function,
@@ -194,7 +210,7 @@ pub struct LccArgs {
 /// port (for example the neutral of a star generator), a neutral may stay
 /// entirely inside the enclosure, and one terminal pair may reference the same
 /// internal net on both sides (for example a generator winding).
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub enum ElementPrimitive {
     /// Ideal resistor between two internal ports.
     Resistor {
@@ -293,6 +309,334 @@ pub enum ElementPrimitive {
     },
 }
 
+impl ElementPrimitive {
+    /// Loads one primitive variant record. Function fields are compiled with
+    /// the owning definition's explicit variables, without line length or
+    /// merge predicates.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        variables: &[Variable],
+    ) -> Result<ElementPrimitive, PackError> {
+        let (variant, payload) = crate::load_enum_variant(node, path, "ElementPrimitive")?;
+        let variant_path = format!("{path}.{variant}");
+        let scalar = |node: &NodeCursor<'_>, path: &str, expected: Type| {
+            Function::load(
+                node,
+                path,
+                variables,
+                false,
+                false,
+                Expected::Value(expected),
+            )
+        };
+        match variant.as_ref() {
+            "resistor" => {
+                let (r, in_port, out_port) = record_fields!(
+                    &payload,
+                    &variant_path,
+                    required [r, in_port, out_port],
+                    optional []
+                )?;
+                Ok(ElementPrimitive::Resistor {
+                    r: scalar(&r, &format!("{variant_path}.r"), Type::F64)?,
+                    in_port: load_internal_net(&in_port, &format!("{variant_path}.in_port"))?,
+                    out_port: load_internal_net(&out_port, &format!("{variant_path}.out_port"))?,
+                })
+            }
+            "capacitor" => {
+                let (c, in_port, out_port) = record_fields!(
+                    &payload,
+                    &variant_path,
+                    required [c, in_port, out_port],
+                    optional []
+                )?;
+                Ok(ElementPrimitive::Capacitor {
+                    c: scalar(&c, &format!("{variant_path}.c"), Type::F64)?,
+                    in_port: load_internal_net(&in_port, &format!("{variant_path}.in_port"))?,
+                    out_port: load_internal_net(&out_port, &format!("{variant_path}.out_port"))?,
+                })
+            }
+            "mutual_network" => {
+                let (ports, l0, l0_mat) = record_fields!(
+                    &payload,
+                    &variant_path,
+                    required [ports, l0, l0_mat],
+                    optional []
+                )?;
+                Ok(ElementPrimitive::MutualNetwork {
+                    ports: load_net_pairs(&ports, &format!("{variant_path}.ports"))?,
+                    l0: scalar(&l0, &format!("{variant_path}.l0"), Type::F64)?,
+                    l0_mat: Function::load(
+                        &l0_mat,
+                        &format!("{variant_path}.l0_mat"),
+                        variables,
+                        false,
+                        false,
+                        Expected::Matrix,
+                    )?,
+                })
+            }
+            "resistor_network" => {
+                let (ports, r) =
+                    record_fields!(&payload, &variant_path, required [ports, r], optional [])?;
+                Ok(ElementPrimitive::ResistorNetwork {
+                    ports: load_net_pairs(&ports, &format!("{variant_path}.ports"))?,
+                    r: Function::load(
+                        &r,
+                        &format!("{variant_path}.r"),
+                        variables,
+                        false,
+                        false,
+                        Expected::Matrix,
+                    )?,
+                })
+            }
+            "source" => {
+                let (form, dc, in_port, out_port) = record_fields!(
+                    &payload,
+                    &variant_path,
+                    required [form, dc, in_port, out_port],
+                    optional []
+                )?;
+                Ok(ElementPrimitive::Source {
+                    form: SourceForm::load(&form, &format!("{variant_path}.form"))?,
+                    dc: crate::load_option(&dc, &format!("{variant_path}.dc"), |node, path| {
+                        Function::load(
+                            node,
+                            path,
+                            variables,
+                            false,
+                            false,
+                            Expected::Value(Type::F64),
+                        )
+                    })?,
+                    in_port: load_internal_net(&in_port, &format!("{variant_path}.in_port"))?,
+                    out_port: load_internal_net(&out_port, &format!("{variant_path}.out_port"))?,
+                })
+            }
+            "generator" => {
+                let (ports, args) =
+                    record_fields!(&payload, &variant_path, required [ports, args], optional [])?;
+                Ok(ElementPrimitive::Generator {
+                    ports: load_net_pairs(&ports, &format!("{variant_path}.ports"))?,
+                    args: GeneratorArgs::load(&args, &format!("{variant_path}.args"), variables)?,
+                })
+            }
+            "vsc" => {
+                let (ac_ports, dc_port, args) = record_fields!(
+                    &payload,
+                    &variant_path,
+                    required [ac_ports, dc_port, args],
+                    optional []
+                )?;
+                Ok(ElementPrimitive::Vsc {
+                    ac_ports: load_net_pairs(&ac_ports, &format!("{variant_path}.ac_ports"))?,
+                    dc_port: load_net_pair(&dc_port, &format!("{variant_path}.dc_port"))?,
+                    args: VscArgs::load(&args, &format!("{variant_path}.args"), variables)?,
+                })
+            }
+            "lcc" => {
+                let (ac_ports, dc_port, args) = record_fields!(
+                    &payload,
+                    &variant_path,
+                    required [ac_ports, dc_port, args],
+                    optional []
+                )?;
+                Ok(ElementPrimitive::Lcc {
+                    ac_ports: load_net_pairs(&ac_ports, &format!("{variant_path}.ac_ports"))?,
+                    dc_port: load_net_pair(&dc_port, &format!("{variant_path}.dc_port"))?,
+                    args: LccArgs::load(&args, &format!("{variant_path}.args"), variables)?,
+                })
+            }
+            "ground" => {
+                let (resistance, net) = record_fields!(
+                    &payload,
+                    &variant_path,
+                    required [resistance, net],
+                    optional []
+                )?;
+                Ok(ElementPrimitive::Ground {
+                    resistance: scalar(
+                        &resistance,
+                        &format!("{variant_path}.resistance"),
+                        Type::F64,
+                    )?,
+                    net: load_internal_net(&net, &format!("{variant_path}.net"))?,
+                })
+            }
+            _ => Err(node.error(format!(
+                "{path}: unknown variant `{variant}` of `ElementPrimitive`"
+            ))),
+        }
+    }
+}
+
+fn load_net_pair(
+    node: &NodeCursor<'_>,
+    path: &str,
+) -> Result<(InternalNet, InternalNet), PackError> {
+    let items = crate::read_at(node, path, node.sequence())?;
+    if items.len() != 2 {
+        return Err(node.error(format!(
+            "{path}: expected a two-element sequence of internal nets"
+        )));
+    }
+    Ok((
+        load_internal_net(&items[0], &format!("{path}[0]"))?,
+        load_internal_net(&items[1], &format!("{path}[1]"))?,
+    ))
+}
+
+impl GeneratorArgs {
+    /// Loads one generator argument record.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        variables: &[Variable],
+    ) -> Result<GeneratorArgs, PackError> {
+        let (flux, p, j, d, k_g, p_m, t_max, omega_ref, freq_weight) = record_fields!(
+            node,
+            path,
+            required [flux, p, j, d, k_g, p_m, t_max, omega_ref, freq_weight],
+            optional []
+        )?;
+        let f64_field = |node: &NodeCursor<'_>, name: &str| {
+            Function::load(
+                node,
+                &format!("{path}.{name}"),
+                variables,
+                false,
+                false,
+                Expected::Value(Type::F64),
+            )
+        };
+        Ok(GeneratorArgs {
+            flux: f64_field(&flux, "flux")?,
+            p: Function::load(
+                &p,
+                &format!("{path}.p"),
+                variables,
+                false,
+                false,
+                Expected::Value(Type::U32),
+            )?,
+            j: f64_field(&j, "j")?,
+            d: f64_field(&d, "d")?,
+            k_g: f64_field(&k_g, "k_g")?,
+            p_m: f64_field(&p_m, "p_m")?,
+            t_max: f64_field(&t_max, "t_max")?,
+            omega_ref: f64_field(&omega_ref, "omega_ref")?,
+            freq_weight: f64_field(&freq_weight, "freq_weight")?,
+        })
+    }
+}
+
+impl VscArgs {
+    /// Loads one VSC argument record.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        variables: &[Variable],
+    ) -> Result<VscArgs, PackError> {
+        let (beta, k_i, tau_i, p_max, i_max, p_loss, u_dc_ref, q_ref, k_aw) = record_fields!(
+            node,
+            path,
+            required [beta, k_i, tau_i, p_max, i_max, p_loss, u_dc_ref, q_ref, k_aw],
+            optional []
+        )?;
+        let field = |node: &NodeCursor<'_>, name: &str| {
+            Function::load(
+                node,
+                &format!("{path}.{name}"),
+                variables,
+                false,
+                false,
+                Expected::Value(Type::F64),
+            )
+        };
+        Ok(VscArgs {
+            beta: field(&beta, "beta")?,
+            k_i: field(&k_i, "k_i")?,
+            tau_i: field(&tau_i, "tau_i")?,
+            p_max: field(&p_max, "p_max")?,
+            i_max: field(&i_max, "i_max")?,
+            p_loss: field(&p_loss, "p_loss")?,
+            u_dc_ref: field(&u_dc_ref, "u_dc_ref")?,
+            q_ref: field(&q_ref, "q_ref")?,
+            k_aw: field(&k_aw, "k_aw")?,
+        })
+    }
+}
+
+impl LccArgs {
+    /// Loads one LCC argument record.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        variables: &[Variable],
+    ) -> Result<LccArgs, PackError> {
+        let (
+            n_bridges,
+            alpha_min,
+            alpha_max,
+            i_max,
+            p_loss,
+            gamma_ref,
+            i_d_ref,
+            k_r,
+            beta_r,
+            k_aw,
+            inverter,
+        ) = record_fields!(
+            node,
+            path,
+            required [
+                n_bridges, alpha_min, alpha_max, i_max, p_loss, gamma_ref, i_d_ref, k_r, beta_r,
+                k_aw, inverter
+            ],
+            optional []
+        )?;
+        let f64_field = |node: &NodeCursor<'_>, name: &str| {
+            Function::load(
+                node,
+                &format!("{path}.{name}"),
+                variables,
+                false,
+                false,
+                Expected::Value(Type::F64),
+            )
+        };
+        Ok(LccArgs {
+            n_bridges: Function::load(
+                &n_bridges,
+                &format!("{path}.n_bridges"),
+                variables,
+                false,
+                false,
+                Expected::Value(Type::U32),
+            )?,
+            alpha_min: f64_field(&alpha_min, "alpha_min")?,
+            alpha_max: f64_field(&alpha_max, "alpha_max")?,
+            i_max: f64_field(&i_max, "i_max")?,
+            p_loss: f64_field(&p_loss, "p_loss")?,
+            gamma_ref: f64_field(&gamma_ref, "gamma_ref")?,
+            i_d_ref: f64_field(&i_d_ref, "i_d_ref")?,
+            k_r: f64_field(&k_r, "k_r")?,
+            beta_r: f64_field(&beta_r, "beta_r")?,
+            k_aw: f64_field(&k_aw, "k_aw")?,
+            inverter: Function::load(
+                &inverter,
+                &format!("{path}.inverter"),
+                variables,
+                false,
+                false,
+                Expected::Value(Type::Bool),
+            )?,
+        })
+    }
+}
+
 /// One external connection group of an element: the set of internal networks that
 /// are galvanically tied together at one terminal.
 ///
@@ -314,6 +658,65 @@ impl PortDef {
         nets.sort_by_key(|net| net.index());
         nets
     }
+}
+
+impl SemanticHash for PortDef {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.sorted_nets().semantic_hash(state);
+    }
+}
+
+impl PortDef {
+    /// Loads one port record. `nets` is a sequence of internal-net indices.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<PortDef, PackError> {
+        let (nets,) = record_fields!(node, path, required [nets], optional [])?;
+        let nets_path = format!("{path}.nets");
+        let items = crate::read_at(&nets, &nets_path, nets.sequence())?;
+        let mut set = HashSet::new();
+        for (index, item) in items.iter().enumerate() {
+            let item_path = format!("{nets_path}[{index}]");
+            set.insert(load_internal_net(item, &item_path)?);
+        }
+        Ok(PortDef { nets: set })
+    }
+}
+
+impl SourceForm {
+    /// Loads one source form variant name.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<SourceForm, PackError> {
+        let text = crate::read_at(node, path, node.string())?;
+        match text {
+            "voltage" => Ok(SourceForm::Voltage),
+            "current" => Ok(SourceForm::Current),
+            _ => Err(node.error(format!("{path}: unknown variant `{text}` of `SourceForm`"))),
+        }
+    }
+}
+
+fn load_internal_net(node: &NodeCursor<'_>, path: &str) -> Result<InternalNet, PackError> {
+    Ok(InternalNet::new(crate::read_at(node, path, node.u16())?))
+}
+
+fn load_net_pairs(
+    node: &NodeCursor<'_>,
+    path: &str,
+) -> Result<Vec<(InternalNet, InternalNet)>, PackError> {
+    let items = crate::read_at(node, path, node.sequence())?;
+    let mut pairs = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{index}]");
+        let pair = crate::read_at(item, &item_path, item.sequence())?;
+        if pair.len() != 2 {
+            return Err(item.error(format!(
+                "{item_path}: expected a two-element sequence of internal nets"
+            )));
+        }
+        pairs.push((
+            load_internal_net(&pair[0], &format!("{item_path}[0]"))?,
+            load_internal_net(&pair[1], &format!("{item_path}[1]"))?,
+        ));
+    }
+    Ok(pairs)
 }
 
 /// Index of one external port of an [`ElementDef`], in declaration order.
@@ -348,7 +751,7 @@ impl ElementPort {
 /// count is a different definition; the phase count of a per-phase primitive is
 /// the number of terminal pairs it declares. A bus that needs more taps is built
 /// by chaining several fixed-port bus elements with wires or a tie breaker.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveSemanticHash)]
 pub struct ElementDef {
     /// Local-space volume occupied by the element; it need not be centred on the
     /// element origin. It is content, not a rendering boundary, and is scaled,
@@ -369,6 +772,87 @@ pub struct ElementDef {
     /// Output columns declared by the definition; content metadata in the first
     /// version, not part of frame evaluation.
     pub outputs: Vec<OutputDef>,
+}
+
+impl ElementDef {
+    /// Loads one element definition record. Parameter declarations are read
+    /// before expressions so the expression variables follow declaration
+    /// order regardless of the written field order.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        tags: Option<&Registry<TagDef>>,
+    ) -> Result<ElementDef, PackError> {
+        let (bounding_box, tag_set, ports, waypoint_count, params, primitives, outputs) = record_fields!(
+            node,
+            path,
+            required [
+                bounding_box,
+                tags,
+                ports,
+                waypoint_count,
+                params,
+                primitives,
+                outputs
+            ],
+            optional []
+        )?;
+        let bounding_box = BoundingBox::load(&bounding_box, &format!("{path}.bounding_box"))?;
+        let tags = super::tag::load_tag_set(&tag_set, &format!("{path}.tags"), tags)?;
+        let port_nodes = crate::read_at(&ports, &format!("{path}.ports"), ports.sequence())?;
+        let mut loaded_ports = Vec::with_capacity(port_nodes.len());
+        for (index, item) in port_nodes.iter().enumerate() {
+            loaded_ports.push(PortDef::load(item, &format!("{path}.ports[{index}]"))?);
+        }
+        let waypoint_count = crate::read_at(
+            &waypoint_count,
+            &format!("{path}.waypoint_count"),
+            waypoint_count.u32(),
+        )?;
+        let param_nodes = crate::read_at(&params, &format!("{path}.params"), params.sequence())?;
+        let mut loaded_params = Vec::with_capacity(param_nodes.len());
+        for (index, item) in param_nodes.iter().enumerate() {
+            loaded_params.push(ParamDef::load(item, &format!("{path}.params[{index}]"))?);
+        }
+        let variables = parameter_variables(
+            loaded_params
+                .iter()
+                .map(|param| (param.name.as_str(), param.typ)),
+        );
+        let primitive_nodes = crate::read_at(
+            &primitives,
+            &format!("{path}.primitives"),
+            primitives.sequence(),
+        )?;
+        let mut loaded_primitives = Vec::with_capacity(primitive_nodes.len());
+        for (index, item) in primitive_nodes.iter().enumerate() {
+            loaded_primitives.push(ElementPrimitive::load(
+                item,
+                &format!("{path}.primitives[{index}]"),
+                &variables,
+            )?);
+        }
+        let output_nodes =
+            crate::read_at(&outputs, &format!("{path}.outputs"), outputs.sequence())?;
+        let mut loaded_outputs = Vec::with_capacity(output_nodes.len());
+        for (index, item) in output_nodes.iter().enumerate() {
+            loaded_outputs.push(OutputDef::load(
+                item,
+                &format!("{path}.outputs[{index}]"),
+                &variables,
+                false,
+            )?);
+        }
+        Ok(ElementDef {
+            bounding_box,
+            tags,
+            ports: loaded_ports,
+            waypoint_count,
+            params: loaded_params,
+            primitives: loaded_primitives,
+            outputs: loaded_outputs,
+        })
+    }
 }
 
 impl RegistryType for ElementDef {
@@ -521,21 +1005,56 @@ impl ElementMeta {
     /// Loads one element metadata entry from a record node.
     pub fn load(
         node: &NodeCursor<'_>,
+        path: &str,
         l10n: &Registry<L10nKey>,
         one_line_model: &Registry<OneLineModelDef>,
         model: &Registry<Model3DDef>,
     ) -> Result<ElementMeta, PackError> {
-        let fields = node.records()?;
-        let (name, desc, one_line_model_key, model_key) = record!(node, fields, {
-            name => |field| load_l10n_id(field, l10n),
-            desc => |field| load_l10n_id(field, l10n),
-            one_line_model = None => |field| load_model_key(field),
-            model = None => |field| load_model_key(field),
-        });
+        let (name_node, desc_node, one_line_model_node, model_node) = record_fields!(
+            node,
+            path,
+            required [name, desc],
+            optional [one_line_model, model]
+        )?;
+        let name = super::load_registry_id::<L10nKey>(
+            &name_node,
+            &format!("{path}.name"),
+            Some(l10n),
+            "l10n",
+        )?;
+        let desc = super::load_registry_id::<L10nKey>(
+            &desc_node,
+            &format!("{path}.desc"),
+            Some(l10n),
+            "l10n",
+        )?;
+        let one_line_model_key = match &one_line_model_node {
+            Some(cursor) => load_optional_model_key(cursor, &format!("{path}.one_line_model"))?,
+            None => None,
+        };
+        let model_key = match &model_node {
+            Some(cursor) => load_optional_model_key(cursor, &format!("{path}.model"))?,
+            None => None,
+        };
         let meta = ElementMeta::finish(name, desc, one_line_model_key, model_key)
-            .map_err(|message| node.error(message))?;
-        meta.check(l10n, one_line_model, model)
-            .map_err(|(field, message)| error_at_field(node, field, message))?;
+            .map_err(|message| node.error(format!("{path}: {message}")))?;
+        if let Err((field, message)) = meta.check(l10n, one_line_model, model) {
+            let message = match field {
+                Some(field) => format!("{path}.{field}: {message}"),
+                None => format!("{path}: {message}"),
+            };
+            let error_node = match field {
+                Some("name") => Some(&name_node),
+                Some("desc") => Some(&desc_node),
+                Some("one_line_model") => one_line_model_node.as_ref(),
+                Some("model") => model_node.as_ref(),
+                _ => None,
+            };
+            return Err(match error_node {
+                Some(cursor) => cursor.error(message),
+                None => node.error(message),
+            });
+        }
         Ok(meta)
     }
 
@@ -603,61 +1122,36 @@ impl ElementMeta {
     }
 }
 
-fn load_l10n_id(
+fn load_optional_model_key<T>(
     node: &NodeCursor<'_>,
-    l10n: &Registry<L10nKey>,
-) -> Result<RegistryId<L10nKey>, PackError> {
-    let key = node.string()?;
-    l10n.find(key)
-        .ok_or_else(|| node.error(format!("unknown l10n key `{key}`")))
-}
-
-fn load_model_key<T>(node: &NodeCursor<'_>) -> Result<Option<RegistryKey<T>>, PackError> {
+    path: &str,
+) -> Result<Option<RegistryKey<T>>, PackError> {
     match node.kind() {
         NodeKind::Str => {
-            let text = node.string()?;
+            let text = super::load_string(node, path)?;
             if text == "none" {
                 Ok(None)
+            } else if text.is_empty() {
+                Err(node.error(format!("{path}: registry key is empty")))
             } else {
                 Ok(Some(RegistryKey::from_str(text)))
             }
         }
         NodeKind::Records => {
-            let fields = node.records()?;
-            if fields.len() != 1 {
-                return Err(node.error(format!(
-                    "expected a single-key `some` or `none` mapping, found {} fields",
-                    fields.len()
-                )));
-            }
-            let (variant, payload) = fields.into_iter().next().expect("one field");
+            let (variant, payload) = crate::load_enum_variant(node, path, "Option")?;
             match variant.as_ref() {
-                "some" => Ok(Some(RegistryKey::from_str(payload.string()?))),
+                "some" => Ok(Some(super::load_registry_key(
+                    &payload,
+                    &format!("{path}.some"),
+                )?)),
                 "none" => Ok(None),
-                other => Err(node.error(format!("unknown `Option` variant `{other}`"))),
+                other => Err(node.error(format!("{path}: unknown variant `{other}` of `Option`"))),
             }
         }
-        other => Err(node.error(format!(
-            "expected a model key string, `none` or a single-key mapping, found {other}"
+        _ => Err(node.error(format!(
+            "{path}: expected a model key string, `none` or a single-key `Option` mapping"
         ))),
     }
-}
-
-fn error_at_field(
-    node: &NodeCursor<'_>,
-    field: Option<&str>,
-    message: impl Into<Box<str>>,
-) -> PackError {
-    let message = message.into();
-    if let Some(field) = field {
-        if let Ok(fields) = node.records() {
-            if let Some((_, cursor)) = fields.into_iter().find(|(key, _)| key.as_ref() == field) {
-                return cursor.error(format!("field `{field}`: {message}"));
-            }
-        }
-        return node.error(format!("field `{field}`: {message}"));
-    }
-    node.error(message)
 }
 
 /// Variants are numbered in declaration order:

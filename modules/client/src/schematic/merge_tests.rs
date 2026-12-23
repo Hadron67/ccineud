@@ -12,9 +12,7 @@ use ccineud_common::registry::line::{Characteristics, LineDef};
 use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
 use ccineud_common::registry::tag::TagSet;
 use ccineud_common::registry::tile::TileRegistry;
-use ccineud_common::registry::{
-    BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-};
+use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_util::id::Id;
@@ -77,7 +75,6 @@ fn test_behavior_pack(entries: Vec<(&str, ElementDef)>) -> BehaviorPack {
     let mut lines: RegistryBuilder<LineDef> = RegistryBuilder::new();
     lines.add("line.test", test_line_def());
     BehaviorPack {
-        schema: SCHEMA_VERSION,
         content_hash: ContentHash::ZERO,
         tag: Registry::default(),
         tiles: TileRegistry::default(),

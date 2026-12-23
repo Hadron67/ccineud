@@ -27,10 +27,12 @@ use ccineud_resources::error::{PackError, SourceSpan};
 use ccineud_resources::node::NodeKind;
 use ccineud_resources::registry::{Registry, RegistryCodec, RegistryId, RegistryType};
 use ccineud_resources::shape::{DrawInst, StrokeStyle, SymbolShape, TextAlign};
-use ccineud_util::math::{Rect, Rgba, Vec2};
+use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
-use crate::expression::{compile, Expected, Function, Type, Variable};
+use crate::expression::{Expected, Function, Type, Variable};
+use crate::math::{load_rgba, load_vec2_f32};
+use crate::read_at;
 use crate::registry::model::ModelParam;
 
 use super::L10nKey;
@@ -162,43 +164,85 @@ impl OneLineModelDef {
     /// reference check, and conversion results are never cached.
     pub fn load(
         node: &NodeCursor<'_>,
+        path: &str,
         l10n: &Registry<L10nKey>,
     ) -> Result<OneLineModelDef, PackError> {
-        let model = match node.kind() {
+        let (model, labels_node) = match node.kind() {
             NodeKind::Svg => {
                 let svg = node.svg()?;
-                crate::resource_models::one_line_model_from_svg(svg, l10n).map_err(|error| {
-                    node.error_at(
-                        SourceSpan {
-                            start: error.offset,
-                            length: 0,
-                        },
-                        error.message,
-                    )
-                })?
+                let model = crate::resource_models::one_line_model_from_svg(svg, l10n).map_err(
+                    |error| {
+                        node.error_at(
+                            SourceSpan {
+                                start: error.offset,
+                                length: 0,
+                            },
+                            format!("{path}: {}", error.message),
+                        )
+                    },
+                )?;
+                (model, None)
             }
             NodeKind::Records => {
-                let fields = node.records()?;
-                let (drawing, params, labels, ports, port_group, port_group_def) = record!(node, fields, {
-                    drawing => |field| load_symbol_shape(field),
-                    params => |field| load_sequence(field, ModelParam::load),
-                    labels => |field| load_labels(field, &params, l10n),
-                    ports => |field| load_sequence(field, load_symbol_port),
-                    port_group => |field| load_sequence(field, |item| item.u16()),
-                    port_group_def => |field| load_sequence(field, load_port_group_def),
-                });
-                OneLineModelDef::finish(drawing, params, labels, ports, port_group, port_group_def)
-                    .map_err(|message| node.error(message))?
+                let (
+                    drawing_node,
+                    params_node,
+                    labels_node,
+                    ports_node,
+                    port_group_node,
+                    port_group_def_node,
+                ) = record_fields!(
+                    node,
+                    path,
+                    required [drawing, params, labels, ports, port_group, port_group_def],
+                    optional []
+                )?;
+                let drawing = load_symbol_shape(&drawing_node, &format!("{path}.drawing"))?;
+                let params = super::load_sequence(
+                    &params_node,
+                    &format!("{path}.params"),
+                    ModelParam::load,
+                )?;
+                let labels = load_labels(&labels_node, &format!("{path}.labels"), &params, l10n)?;
+                let ports =
+                    super::load_sequence(&ports_node, &format!("{path}.ports"), load_symbol_port)?;
+                let port_group = super::load_sequence(
+                    &port_group_node,
+                    &format!("{path}.port_group"),
+                    |item, item_path| read_at(item, item_path, item.u16()),
+                )?;
+                let port_group_def = super::load_sequence(
+                    &port_group_def_node,
+                    &format!("{path}.port_group_def"),
+                    load_port_group_def,
+                )?;
+                let model = OneLineModelDef::finish(
+                    drawing,
+                    params,
+                    labels,
+                    ports,
+                    port_group,
+                    port_group_def,
+                )
+                .map_err(|message| node.error(format!("{path}: {message}")))?;
+                (model, Some(labels_node))
             }
             other => {
                 return Err(node.error(format!(
-                    "expected an SVG node or a record for `OneLineModelDef`, found {other}"
+                    "{path}: expected an SVG node or a record for `OneLineModelDef`, found {other}"
                 )))
             }
         };
-        model
-            .check_references(l10n)
-            .map_err(|(field, message)| error_at_field(node, field, message))?;
+        if let Err((field, message)) = model.check_references(l10n) {
+            let message = match field {
+                Some(field) => format!("{path}.{field}: {message}"),
+                None => format!("{path}: {message}"),
+            };
+            return Err(match (field, labels_node) {
+                (Some("labels"), Some(cursor)) => cursor.error(message),
+                _ => node.error(message),
+            });
+        }
         Ok(model)
     }
 
@@ -326,289 +370,226 @@ impl OneLineModelDef {
     }
 }
 
-fn error_at_field(
-    node: &NodeCursor<'_>,
-    field: Option<&str>,
-    message: impl Into<Box<str>>,
-) -> PackError {
-    let message = message.into();
-    if let Some(field) = field {
-        if let Ok(fields) = node.records() {
-            if let Some((_, cursor)) = fields.into_iter().find(|(key, _)| key.as_ref() == field) {
-                return cursor.error(format!("field `{field}`: {message}"));
-            }
-        }
-        return node.error(format!("field `{field}`: {message}"));
-    }
-    node.error(message)
+fn load_stroke_style(node: &NodeCursor<'_>, path: &str) -> Result<StrokeStyle, PackError> {
+    let (color, width) = record_fields!(node, path, required [color, width], optional [])?;
+    Ok(StrokeStyle {
+        color: load_rgba(&color, &format!("{path}.color"))?,
+        width: read_at(&width, &format!("{path}.width"), width.f32())?,
+    })
 }
 
-fn load_sequence<T>(
-    node: &NodeCursor<'_>,
-    mut load: impl FnMut(&NodeCursor<'_>) -> Result<T, PackError>,
-) -> Result<Vec<T>, PackError> {
-    let items = node.sequence()?;
-    let mut values = Vec::with_capacity(items.len());
-    for item in &items {
-        values.push(load(item)?);
-    }
-    Ok(values)
-}
-
-fn enum_variant<'a>(
-    node: &NodeCursor<'a>,
-    name: &str,
-) -> Result<(Box<str>, NodeCursor<'a>), PackError> {
-    let fields = node.records()?;
-    if fields.len() != 1 {
-        return Err(node.error(format!(
-            "expected a single-key mapping for a `{name}` variant, found {} keys",
-            fields.len()
-        )));
-    }
-    Ok(fields.into_iter().next().expect("one field"))
-}
-
-fn load_option<T>(
-    node: &NodeCursor<'_>,
-    mut load: impl FnMut(&NodeCursor<'_>) -> Result<T, PackError>,
-) -> Result<Option<T>, PackError> {
-    if node.kind() == NodeKind::Str && node.string()? == "none" {
-        return Ok(None);
-    }
-    if node.kind() == NodeKind::Records {
-        let fields = node.records()?;
-        if fields.len() == 1 {
-            let (variant, payload) = fields.into_iter().next().expect("one field");
-            if variant.as_ref() == "some" {
-                return load(&payload).map(Some);
-            }
-            if variant.as_ref() == "none" {
-                return Ok(None);
-            }
-        }
-    }
-    load(node).map(Some)
-}
-
-fn load_vec2(node: &NodeCursor<'_>) -> Result<Vec2<f32>, PackError> {
-    let fields = node.records()?;
-    let (x, y) = record!(node, fields, {
-        x => |field| field.f32(),
-        y => |field| field.f32(),
-    });
-    Ok(Vec2::new(x, y))
-}
-
-fn load_rgba(node: &NodeCursor<'_>) -> Result<Rgba, PackError> {
-    let fields = node.records()?;
-    let (r, g, b, a) = record!(node, fields, {
-        r => |field| field.u8(),
-        g => |field| field.u8(),
-        b => |field| field.u8(),
-        a => |field| field.u8(),
-    });
-    Ok(Rgba { r, g, b, a })
-}
-
-fn load_stroke_style(node: &NodeCursor<'_>) -> Result<StrokeStyle, PackError> {
-    let fields = node.records()?;
-    let (color, width) = record!(node, fields, {
-        color => |field| load_rgba(field),
-        width => |field| field.f32(),
-    });
-    Ok(StrokeStyle { color, width })
-}
-
-fn load_text_align(node: &NodeCursor<'_>) -> Result<TextAlign, PackError> {
-    match node.string()? {
+fn load_text_align(node: &NodeCursor<'_>, path: &str) -> Result<TextAlign, PackError> {
+    let text = super::load_string(node, path)?;
+    match text {
         "left" => Ok(TextAlign::Left),
         "center" => Ok(TextAlign::Center),
         "right" => Ok(TextAlign::Right),
-        other => Err(node.error(format!("unknown text alignment `{other}`"))),
+        other => Err(node.error(format!("{path}: unknown variant `{other}` of `TextAlign`"))),
     }
 }
 
-fn load_symbol_shape(node: &NodeCursor<'_>) -> Result<SymbolShape, PackError> {
-    let fields = node.records()?;
-    let (draw_insts,) = record!(node, fields, {
-        draw_insts => |field| load_sequence(field, load_draw_inst),
-    });
-    SymbolShape::finish(draw_insts).map_err(|message| node.error(message))
+fn load_symbol_shape(node: &NodeCursor<'_>, path: &str) -> Result<SymbolShape, PackError> {
+    let (draw_insts,) = record_fields!(node, path, required [draw_insts], optional [])?;
+    let draw_insts =
+        super::load_sequence(&draw_insts, &format!("{path}.draw_insts"), load_draw_inst)?;
+    SymbolShape::finish(draw_insts).map_err(|message| node.error(format!("{path}: {message}")))
 }
 
-fn load_draw_inst(node: &NodeCursor<'_>) -> Result<DrawInst, PackError> {
+fn load_draw_inst(node: &NodeCursor<'_>, path: &str) -> Result<DrawInst, PackError> {
     if node.kind() == NodeKind::Str {
-        return match node.string()? {
+        let text = super::load_string(node, path)?;
+        return match text {
             "end_path" => Ok(DrawInst::EndPath),
-            other => Err(node.error(format!("unknown `DrawInst` variant `{other}`"))),
+            other => Err(node.error(format!("{path}: unknown variant `{other}` of `DrawInst`"))),
         };
     }
-    let (variant, payload) = enum_variant(node, "DrawInst")?;
+    let (variant, payload) = crate::load_enum_variant(node, path, "DrawInst")?;
+    let variant_path = format!("{path}.{variant}");
     match variant.as_ref() {
         "br_if" => {
-            let fields = payload.records()?;
-            let (condition, target) = record!(payload, fields, {
-                condition => |field| field.u16(),
-                target => |field| field.u32(),
-            });
-            Ok(DrawInst::BrIf { condition, target })
+            let (condition, target) = record_fields!(
+                &payload,
+                &variant_path,
+                required [condition, target],
+                optional []
+            )?;
+            Ok(DrawInst::BrIf {
+                condition: read_at(
+                    &condition,
+                    &format!("{variant_path}.condition"),
+                    condition.u16(),
+                )?,
+                target: read_at(&target, &format!("{variant_path}.target"), target.u32())?,
+            })
         }
         "begin_path" => {
-            let fields = payload.records()?;
-            let (stroke, fill) = record!(payload, fields, {
-                stroke => |field| load_option(field, load_stroke_style),
-                fill => |field| load_option(field, load_rgba),
-            });
-            Ok(DrawInst::BeginPath { stroke, fill })
+            let (stroke, fill) = record_fields!(
+                &payload,
+                &variant_path,
+                required [stroke, fill],
+                optional []
+            )?;
+            Ok(DrawInst::BeginPath {
+                stroke: crate::load_option(
+                    &stroke,
+                    &format!("{variant_path}.stroke"),
+                    load_stroke_style,
+                )?,
+                fill: crate::load_option(&fill, &format!("{variant_path}.fill"), load_rgba)?,
+            })
         }
-        "move_to" => Ok(DrawInst::MoveTo(load_vec2(&payload)?)),
-        "line_to" => Ok(DrawInst::LineTo(load_vec2(&payload)?)),
+        "move_to" => Ok(DrawInst::MoveTo(load_vec2_f32(&payload, &variant_path)?)),
+        "line_to" => Ok(DrawInst::LineTo(load_vec2_f32(&payload, &variant_path)?)),
         "circle" => {
-            let fields = payload.records()?;
-            let (centre, radius, stroke, fill) = record!(payload, fields, {
-                centre => |field| load_vec2(field),
-                radius => |field| field.f32(),
-                stroke => |field| load_option(field, load_stroke_style),
-                fill => |field| load_option(field, load_rgba),
-            });
+            let (centre, radius, stroke, fill) = record_fields!(
+                &payload,
+                &variant_path,
+                required [centre, radius, stroke, fill],
+                optional []
+            )?;
             Ok(DrawInst::Circle {
-                centre,
-                radius,
-                stroke,
-                fill,
+                centre: load_vec2_f32(&centre, &format!("{variant_path}.centre"))?,
+                radius: read_at(&radius, &format!("{variant_path}.radius"), radius.f32())?,
+                stroke: crate::load_option(
+                    &stroke,
+                    &format!("{variant_path}.stroke"),
+                    load_stroke_style,
+                )?,
+                fill: crate::load_option(&fill, &format!("{variant_path}.fill"), load_rgba)?,
             })
         }
         "text" => {
-            let fields = payload.records()?;
-            let (pos, size, align, id, text, color) = record!(payload, fields, {
-                pos => |field| load_vec2(field),
-                size => |field| field.f32(),
-                align => |field| load_text_align(field),
-                id => |field| load_option(field, |node| Ok(Box::from(node.string()?))),
-                text => |field| Ok(Box::from(field.string()?)),
-                color => |field| load_rgba(field),
-            });
+            let (pos, size, align, id, text, color) = record_fields!(
+                &payload,
+                &variant_path,
+                required [pos, size, align, id, text, color],
+                optional []
+            )?;
             Ok(DrawInst::Text {
-                pos,
-                size,
-                align,
-                id,
-                text,
-                color,
+                pos: load_vec2_f32(&pos, &format!("{variant_path}.pos"))?,
+                size: read_at(&size, &format!("{variant_path}.size"), size.f32())?,
+                align: load_text_align(&align, &format!("{variant_path}.align"))?,
+                id: crate::load_option(&id, &format!("{variant_path}.id"), |node, path| {
+                    Ok(Box::from(super::load_string(node, path)?))
+                })?,
+                text: Box::from(super::load_string(&text, &format!("{variant_path}.text"))?),
+                color: load_rgba(&color, &format!("{variant_path}.color"))?,
             })
         }
-        other => Err(node.error(format!("unknown `DrawInst` variant `{other}`"))),
+        other => Err(node.error(format!("{path}: unknown variant `{other}` of `DrawInst`"))),
     }
-}
-
-fn load_function(
-    node: &NodeCursor<'_>,
-    variables: &[Variable],
-    expected: Type,
-) -> Result<Function, PackError> {
-    let source = node.string()?;
-    compile::compile(source, variables, false, true, Expected::Value(expected)).map_err(|error| {
-        node.error_at(
-            SourceSpan {
-                start: node.span().start.saturating_add(error.offset),
-                length: 0,
-            },
-            error.message,
-        )
-    })
 }
 
 fn load_text_part(
     node: &NodeCursor<'_>,
+    path: &str,
     variables: &[Variable],
     l10n: &Registry<L10nKey>,
 ) -> Result<TextPart, PackError> {
-    let (variant, payload) = enum_variant(node, "TextPart")?;
+    let (variant, payload) = crate::load_enum_variant(node, path, "TextPart")?;
+    let variant_path = format!("{path}.{variant}");
     match variant.as_ref() {
         "literal" => Ok(TextPart::Literal(Str::Dynamic(Box::from(
-            payload.string()?,
+            super::load_string(&payload, &variant_path)?,
         )))),
-        "l10n" => {
-            let key = payload.string()?;
-            let id = l10n
-                .find(key)
-                .ok_or_else(|| payload.error(format!("unknown localization key `{key}`")))?;
-            Ok(TextPart::L10n(id))
-        }
+        "l10n" => Ok(TextPart::L10n(super::load_registry_id::<L10nKey>(
+            &payload,
+            &variant_path,
+            Some(l10n),
+            "l10n",
+        )?)),
         "number" => {
-            let fields = payload.records()?;
-            let (expr, decimals) = record!(payload, fields, {
-                expr => |field| load_function(field, variables, Type::F64),
-                decimals => |field| field.u8(),
-            });
-            Ok(TextPart::Number { expr, decimals })
+            let (expr, decimals) =
+                record_fields!(&payload, &variant_path, required [expr, decimals], optional [])?;
+            Ok(TextPart::Number {
+                expr: Function::load(
+                    &expr,
+                    &format!("{variant_path}.expr"),
+                    variables,
+                    false,
+                    true,
+                    Expected::Value(Type::F64),
+                )?,
+                decimals: read_at(
+                    &decimals,
+                    &format!("{variant_path}.decimals"),
+                    decimals.u8(),
+                )?,
+            })
         }
         "text" => {
-            let fields = payload.records()?;
-            let (expr,) = record!(payload, fields, {
-                expr => |field| load_function(field, variables, Type::Text),
-            });
-            Ok(TextPart::Text { expr })
+            let (expr,) = record_fields!(&payload, &variant_path, required [expr], optional [])?;
+            Ok(TextPart::Text {
+                expr: Function::load(
+                    &expr,
+                    &format!("{variant_path}.expr"),
+                    variables,
+                    false,
+                    true,
+                    Expected::Value(Type::Text),
+                )?,
+            })
         }
-        other => Err(node.error(format!("unknown `TextPart` variant `{other}`"))),
+        other => Err(node.error(format!("{path}: unknown variant `{other}` of `TextPart`"))),
     }
 }
 
 fn load_text_label(
     node: &NodeCursor<'_>,
+    path: &str,
     variables: &[Variable],
     l10n: &Registry<L10nKey>,
 ) -> Result<TextLabel, PackError> {
-    let fields = node.records()?;
-    let (parts,) = record!(node, fields, {
-        parts => |field| load_sequence(field, |item| load_text_part(item, variables, l10n)),
-    });
+    let (parts,) = record_fields!(node, path, required [parts], optional [])?;
+    let parts = super::load_sequence(&parts, &format!("{path}.parts"), |item, item_path| {
+        load_text_part(item, item_path, variables, l10n)
+    })?;
     Ok(TextLabel { parts })
 }
 
 fn load_labels(
     node: &NodeCursor<'_>,
+    path: &str,
     params: &[ModelParam],
     l10n: &Registry<L10nKey>,
 ) -> Result<Vec<(Box<str>, TextLabel)>, PackError> {
     let variables: Vec<Variable> = crate::expression::parameter_variables(
         params.iter().map(|param| (param.name.as_str(), param.typ)),
     );
-    let mut labels = load_sequence(node, |item| {
-        let pair = item.sequence()?;
+    let mut labels = super::load_sequence(node, path, |item, item_path| {
+        let pair = read_at(item, item_path, item.sequence())?;
         if pair.len() != 2 {
             return Err(item.error(format!(
-                "expected a two-element sequence for a label, found {} elements",
+                "{item_path}: expected a two-element sequence for a label, found {} elements",
                 pair.len()
             )));
         }
-        let id: Box<str> = Box::from(pair[0].string()?);
-        let label = load_text_label(&pair[1], &variables, l10n)?;
+        let id: Box<str> = Box::from(super::load_string(&pair[0], &format!("{item_path}[0]"))?);
+        let label = load_text_label(&pair[1], &format!("{item_path}[1]"), &variables, l10n)?;
         Ok((id, label))
     })?;
     labels.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(labels)
 }
 
-fn load_symbol_port(node: &NodeCursor<'_>) -> Result<SymbolPort, PackError> {
-    let fields = node.records()?;
-    let (pos, direction) = record!(node, fields, {
-        pos => |field| load_vec2(field),
-        direction => |field| load_vec2(field),
-    });
-    Ok(SymbolPort { pos, direction })
+fn load_symbol_port(node: &NodeCursor<'_>, path: &str) -> Result<SymbolPort, PackError> {
+    let (pos, direction) = record_fields!(node, path, required [pos, direction], optional [])?;
+    Ok(SymbolPort {
+        pos: load_vec2_f32(&pos, &format!("{path}.pos"))?,
+        direction: load_vec2_f32(&direction, &format!("{path}.direction"))?,
+    })
 }
 
-fn load_port_group_def(node: &NodeCursor<'_>) -> Result<PortGroupDef, PackError> {
-    let fields = node.records()?;
-    let (merge_group, main_port) = record!(node, fields, {
-        merge_group => |field| field.u16(),
-        main_port => |field| field.u16(),
-    });
+fn load_port_group_def(node: &NodeCursor<'_>, path: &str) -> Result<PortGroupDef, PackError> {
+    let (merge_group, main_port) =
+        record_fields!(node, path, required [merge_group, main_port], optional [])?;
     Ok(PortGroupDef {
-        merge_group,
-        main_port,
+        merge_group: read_at(
+            &merge_group,
+            &format!("{path}.merge_group"),
+            merge_group.u16(),
+        )?,
+        main_port: read_at(&main_port, &format!("{path}.main_port"), main_port.u16())?,
     })
 }
 
