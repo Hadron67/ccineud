@@ -32,3 +32,9 @@ impl<C: ?Sized> ccineud_codec::Decode<C> for Str {
         Ok(Str::Dynamic(decoder.str()?.into_boxed_str()))
     }
 }
+
+impl ccineud_codec::SemanticHash for Str {
+    fn semantic_hash<H: ccineud_codec::SemanticHasher + ?Sized>(&self, state: &mut H) {
+        <str as ccineud_codec::SemanticHash>::semantic_hash(self.as_str(), state);
+    }
+}

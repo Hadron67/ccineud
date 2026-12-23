@@ -6,7 +6,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec::{
+    Decode, Decoder, Encode, Encoder, Error as CodecError, SemanticHash, SemanticHasher,
+};
 
 use crate::error::PackError;
 use crate::loader::{Loader, NodeId};
@@ -92,6 +94,22 @@ impl<T> fmt::Debug for RegistryId<T> {
     /// Prints the index without requiring `T: Debug`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "RegistryId({})", self.index)
+    }
+}
+
+impl<T: SemanticHash> SemanticHash for Registry<T> {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        state.write(&(self.elems.len() as u64).to_le_bytes());
+        for (key, value) in self.keys.iter().zip(self.elems.iter()) {
+            key.as_ref().semantic_hash(state);
+            value.semantic_hash(state);
+        }
+    }
+}
+
+impl<T> SemanticHash for RegistryId<T> {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.index.semantic_hash(state);
     }
 }
 
@@ -252,7 +270,7 @@ pub enum RegistryBuildError {
     EmptyKey,
     /// A table-specific invariant was violated (for example a tile without
     /// states, or a state range that overflows).
-    Invalid(&'static str),
+    Invalid(Box<str>),
 }
 
 impl fmt::Display for RegistryBuildError {

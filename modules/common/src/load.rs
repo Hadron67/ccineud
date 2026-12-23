@@ -21,7 +21,7 @@ use crate::registry::model::{Model3DDef, ModelPort};
 use crate::registry::param::ParamDef;
 use crate::registry::symbol::{OneLineModelDef, SymbolPort, SymbolShapeEntry};
 use crate::registry::tag::TagDef;
-use crate::registry::tile::{MapPreset, TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
+use crate::registry::tile::{MapPreset, TileDef, TileRegistry, TileStateId};
 use crate::registry::{L10nKey, ResourcePack, SCHEMA_VERSION};
 
 #[derive(Clone, Default)]
@@ -491,16 +491,7 @@ fn build_tile_registry(
     node: NodeId,
     defs: Registry<TileDef>,
 ) -> Result<TileRegistry, PackError> {
-    let mut builder = TileRegistryBuilder::new();
-    for (id, def) in defs.iter() {
-        let key = defs
-            .key_of(id)
-            .ok_or_else(|| loader.error(node, "tile table entry has no key"))?;
-        builder.add(key, def.clone());
-    }
-    builder
-        .finish()
-        .map_err(|error| loader.error(node, error.to_string()))
+    TileRegistry::finish(defs).map_err(|error| loader.error(node, error.to_string()))
 }
 
 /// Loads one behavior pack from a YAML node with resource-layer registry

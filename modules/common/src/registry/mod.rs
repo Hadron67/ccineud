@@ -47,8 +47,12 @@ pub mod symbol;
 pub mod tag;
 pub mod tile;
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_codec::{
+    Decode, Decoder, Encode, Encoder, Error as CodecError, SemanticHash, SemanticHasher,
+};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
 use ccineud_resources::geometry::ModelGeometry;
 use ccineud_resources::registry::{Registry, RegistryContext, RegistryId, RegistryType};
 use ccineud_resources::shape::DrawInst;
@@ -77,7 +81,18 @@ pub const SCHEMA_VERSION: u16 = 2;
 /// `"l10n.element.bus.name"`); the payload is the default Simplified Chinese
 /// text. Renderers keep their own translation tables keyed by the same stable
 /// keys, so the resource pack can be rebuilt without invalidating translations.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    DeriveEncode,
+    DeriveDecode,
+    DeriveSemanticHash,
+)]
 pub struct L10nKey(Str);
 
 impl RegistryType for L10nKey {
@@ -185,6 +200,13 @@ impl<T> Hash for RegistryKey<T> {
     /// Hashes the key text only.
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.key.as_str().hash(state);
+    }
+}
+
+impl<T> SemanticHash for RegistryKey<T> {
+    /// Hashes the key text only.
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.key.as_str().semantic_hash(state);
     }
 }
 
@@ -320,6 +342,12 @@ impl ContentHasher {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         ContentHash(bytes)
+    }
+}
+
+impl SemanticHasher for ContentHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        ContentHasher::write(self, bytes);
     }
 }
 

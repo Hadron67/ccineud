@@ -7,7 +7,10 @@
 
 use std::collections::HashSet;
 
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_codec::{SemanticHash, SemanticHasher};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
 use ccineud_resources::registry::{RegistryContext, RegistryId, RegistryType};
 
 use crate::registry::{L10nKey, RegistryKey};
@@ -16,7 +19,7 @@ use crate::registry::{L10nKey, RegistryKey};
 ///
 /// Tags are the only dispatch mechanism rules and the UI may use; the engine
 /// never branches on the element type.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct TagDef {
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,
@@ -67,5 +70,11 @@ impl TagSet {
         let mut tags: Vec<RegistryId<TagDef>> = self.0.iter().copied().collect();
         tags.sort_by_key(|tag| tag.index());
         tags
+    }
+}
+
+impl SemanticHash for TagSet {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.sorted().semantic_hash(state);
     }
 }
