@@ -1,10 +1,10 @@
 //! Single-line diagram models: drawing metadata, port anchors and labels.
 //!
 //! A model belongs to the client's [`crate::registry::ResourcePack`] and is
-//! keyed by the SVG file stem. The drawing instructions live in the resource
-//! layer's `symbol_shape` table parsed from the same SVG file; the model holds
-//! the drawing slot, text label overrides, port anchors, parameter declarations
-//! and port grouping.
+//! keyed by the SVG file stem. Each model directly owns its guarded drawing
+//! instructions in the game frame, its text label overrides, port anchors,
+//! parameter declarations and port grouping; the file syntax is interpreted by
+//! `crate::resource_models`.
 //!
 //! A model is self-describing: its `params` list declares the behavior
 //! parameters its label expressions may read, in the model's own order. Labels
@@ -18,9 +18,11 @@
 //! When a port group is merged, all its ports resolve to the anchor and
 //! direction of the main port; unmerged ports keep their own anchors.
 
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_codec_macros::{
+    Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
+};
 use ccineud_resources::registry::{RegistryId, RegistryType};
-use ccineud_resources::shape::SymbolShape;
+use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
@@ -100,19 +102,24 @@ pub struct PortGroupDef {
 }
 
 /// One single-line diagram model of a [`crate::registry::ResourcePack`].
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+///
+/// Only the non-derived fields are stored and encoded; `params` is laid out
+/// before the label expressions that read it, and `bounds` is rebuilt from the
+/// embedded drawing and port anchors after every decode.
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveComputed)]
 #[codec(check = self.check_decode())]
 pub struct OneLineModelDef {
-    /// Drawing table slot of this model's [`SymbolShape`].
-    pub drawing: RegistryId<SymbolShapeEntry>,
+    /// Guarded drawing instructions in the game model frame.
+    pub drawing: SymbolShape,
+    /// Behavior parameters the model's expressions read, in model order.
+    pub params: Vec<ModelParam>,
     /// Text part overrides keyed by SVG text element `id`, sorted by `id`.
     pub labels: Vec<(Box<str>, TextLabel)>,
     /// Port anchors, one per declared port, ordered by port index.
     pub ports: Vec<SymbolPort>,
-    /// Bounding box computed from the referenced drawing and the port anchors.
+    /// Bounding box computed from the embedded drawing and the port anchors.
+    #[codec(computed = symbol_bounds(&drawing, &ports))]
     pub bounds: Rect,
-    /// Behavior parameters the model's expressions read, in model order.
-    pub params: Vec<ModelParam>,
     /// Port group index of each external port, in port order.
     pub port_group: Vec<u16>,
     /// Merge groups and main ports of the port groups, indexed by group index.
@@ -124,6 +131,29 @@ impl RegistryType for OneLineModelDef {
 }
 
 impl OneLineModelDef {
+    /// Builds a model from its stored fields, recomputes the derived boundary
+    /// and runs the semantic checks; handwritten loaders call this instead of
+    /// reconstructing `bounds` themselves.
+    pub(crate) fn finish(
+        drawing: SymbolShape,
+        params: Vec<ModelParam>,
+        labels: Vec<(Box<str>, TextLabel)>,
+        ports: Vec<SymbolPort>,
+        port_group: Vec<u16>,
+        port_group_def: Vec<PortGroupDef>,
+    ) -> Result<OneLineModelDef, Box<str>> {
+        let value = OneLineModelDef::compute_fields(
+            drawing,
+            params,
+            labels,
+            ports,
+            port_group,
+            port_group_def,
+        )?;
+        value.check_decode().map_err(Box::from)?;
+        Ok(value)
+    }
+
     fn check_decode(&self) -> Result<(), &'static str> {
         if self.ports.len() != self.port_group.len() || self.port_group_def.len() > self.ports.len()
         {
@@ -147,6 +177,13 @@ impl OneLineModelDef {
         if used.iter().any(|used| !used) {
             return Err("port group is unused");
         }
+        for inst in &self.drawing.draw_insts {
+            if let DrawInst::BrIf { condition, .. } = inst {
+                if usize::from(*condition) >= self.port_group_def.len() {
+                    return Err("conditional drawing references an unknown port group");
+                }
+            }
+        }
         let mut names: Vec<&str> = Vec::with_capacity(self.params.len());
         for param in &self.params {
             if param.name.as_str().is_empty()
@@ -158,4 +195,52 @@ impl OneLineModelDef {
         }
         Ok(())
     }
+}
+
+/// Bounding box of the embedded drawing and its port anchors.
+fn symbol_bounds(shape: &SymbolShape, ports: &[SymbolPort]) -> Result<Rect, Box<str>> {
+    let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+    let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut any = false;
+    let mut grow = |x: f32, y: f32| -> Result<(), Box<str>> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(Box::from("drawing contains a non-finite coordinate"));
+        }
+        any = true;
+        min.x = min.x.min(x);
+        min.y = min.y.min(y);
+        max.x = max.x.max(x);
+        max.y = max.y.max(y);
+        Ok(())
+    };
+    for inst in &shape.draw_insts {
+        match inst {
+            DrawInst::BeginPath { .. } | DrawInst::EndPath => {}
+            DrawInst::BrIf { .. } => {}
+            DrawInst::MoveTo(point) | DrawInst::LineTo(point) => grow(point.x, point.y)?,
+            DrawInst::Circle { centre, radius, .. } => {
+                if !radius.is_finite() || *radius < 0.0 {
+                    return Err(Box::from("circle radius must be finite and non-negative"));
+                }
+                grow(centre.x - radius, centre.y - radius)?;
+                grow(centre.x + radius, centre.y + radius)?;
+            }
+            DrawInst::Text { pos, size, .. } => {
+                if !size.is_finite() || *size < 0.0 {
+                    return Err(Box::from("text size must be finite and non-negative"));
+                }
+                grow(pos.x - size, pos.y - size)?;
+                grow(pos.x + size, pos.y + size)?;
+            }
+        }
+    }
+    for port in ports {
+        grow(port.pos.x, port.pos.y)?;
+        grow(port.direction.x, port.direction.y)?;
+    }
+    if !any || !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite()
+    {
+        return Err(Box::from("drawing and ports produce no finite bounds"));
+    }
+    Ok(Rect { min, max })
 }

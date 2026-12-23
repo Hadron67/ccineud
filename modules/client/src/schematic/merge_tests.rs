@@ -131,7 +131,7 @@ fn test_model(
         })
         .collect();
     OneLineModelDef {
-        drawing: RegistryId::new(0),
+        drawing: ccineud_resources::shape::SymbolShape::default(),
         labels: Vec::new(),
         ports,
         bounds: test_bounds(),

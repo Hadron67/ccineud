@@ -495,7 +495,7 @@ mod tests {
     /// ports sit inside the projected body rectangle.
     fn test_model() -> Model3DDef {
         Model3DDef {
-            geometry: RegistryId::new(0),
+            geometry: ccineud_resources::geometry::ModelGeometry::default(),
             port_defs: vec![
                 ModelPort {
                     position: Vec3::new(0.2, 0.0, 0.0),
@@ -523,7 +523,7 @@ mod tests {
     /// bounds rectangle.
     fn test_symbol() -> OneLineModelDef {
         OneLineModelDef {
-            drawing: RegistryId::new(0),
+            drawing: ccineud_resources::shape::SymbolShape::default(),
             labels: Vec::new(),
             ports: vec![
                 SymbolPort {

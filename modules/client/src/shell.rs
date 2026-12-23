@@ -3403,7 +3403,7 @@ mod tests {
             models.add(
                 key,
                 OneLineModelDef {
-                    drawing: RegistryId::new(0),
+                    drawing: ccineud_resources::shape::SymbolShape::default(),
                     labels: Vec::new(),
                     ports: vec![
                         SymbolPort {
