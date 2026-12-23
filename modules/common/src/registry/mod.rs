@@ -51,14 +51,14 @@ use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::geometry::ModelGeometry;
 use ccineud_resources::registry::{Registry, RegistryContext, RegistryId, RegistryType};
-use ccineud_resources::shape::SymbolShape;
+use ccineud_resources::shape::DrawInst;
 use ccineud_util::str::Str;
 use element::{
     ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, VscArgs,
 };
 use line::LineDef;
 use model::Model3DDef;
-use symbol::OneLineModelDef;
+use symbol::{OneLineModelDef, SymbolShapeEntry};
 use tag::{TagDef, TagSet};
 use tile::{MapPreset, MapRegion, TileRegistry, TileSource};
 
@@ -1212,7 +1212,7 @@ pub struct ResourcePack {
     /// element definition's stable key.
     pub model: Registry<Model3DDef>,
     /// Drawing content parsed from SVG files, keyed by file stem.
-    pub symbol_shape: Registry<SymbolShape>,
+    pub symbol_shape: Registry<SymbolShapeEntry>,
     /// Expanded meshes parsed from GLB files, keyed by file stem.
     pub model_geometry: Registry<ModelGeometry>,
 }
@@ -1266,10 +1266,11 @@ impl ResourcePack {
         }
         for (_, model) in self.one_line_model.iter() {
             valid &= model.drawing.index() < shape_len;
-            let Some(shape) = self.symbol_shape.get(model.drawing) else {
+            let Some(entry) = self.symbol_shape.get(model.drawing) else {
                 valid = false;
                 continue;
             };
+            let shape = &entry.0;
             for (label_id, label) in &model.labels {
                 let text_exists = shape.draw_insts.iter().any(|inst| {
                     matches!(inst, ccineud_resources::shape::DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
@@ -1282,8 +1283,8 @@ impl ResourcePack {
                 }
             }
             valid &= shape.draw_insts.iter().all(|inst| match inst {
-                ccineud_resources::shape::DrawInst::BrIfMerged { cond, .. } => {
-                    usize::from(*cond) < model.port_group_def.len()
+                DrawInst::BrIf { condition, .. } => {
+                    usize::from(*condition) < model.port_group_def.len()
                 }
                 _ => true,
             });
