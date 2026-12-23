@@ -19,6 +19,15 @@ impl fmt::Display for Location {
     }
 }
 
+/// Zero-based byte range of one value in its source file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SourceSpan {
+    /// Byte offset of the first byte of the value.
+    pub start: usize,
+    /// Length in bytes of the value.
+    pub length: usize,
+}
+
 /// Failure to parse one file, located within that file.
 ///
 /// The offset is a zero-based byte offset in the source file; archive paths

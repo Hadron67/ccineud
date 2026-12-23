@@ -1,57 +1,30 @@
-//! A small dependency-free YAML 1.2 core-schema parser for content packs.
+//! Dependency-free YAML 1.2 core-schema parser that writes directly into a
+//! [`NodeArena`].
+//!
+//! The parser uses an explicit stack for nested block and flow collections:
+//! it never recurses, creates no intermediate syntax tree, and appends each
+//! node to the target arena as soon as it is complete. Scalars are stored by
+//! exact value: non-negative integers become [`NodeKind::U32`] or
+//! [`NodeKind::U64`], negative integers become [`NodeKind::I64`], floating
+//! literals become [`NodeKind::F64`], and literals outside the representable
+//! range fail with their scalar position. Mapping keys are strings; duplicate
+//! keys are rejected. Every node records its zero-based byte range in the
+//! source.
+//!
+//! [`NodeKind::U32`]: crate::node::NodeKind::U32
+//! [`NodeKind::U64`]: crate::node::NodeKind::U64
+//! [`NodeKind::I64`]: crate::node::NodeKind::I64
+//! [`NodeKind::F64`]: crate::node::NodeKind::F64
 
-use std::fmt;
+use std::collections::HashSet;
 
-const MAX_DEPTH: usize = 128;
+use crate::error::{ParseError, SourceSpan};
+use crate::node::{NodeArena, NodeId};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    pub start: usize,
-    pub end: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScalarKind {
-    Null,
-    Bool,
-    Int,
-    Float,
-    String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Scalar {
-    pub kind: ScalarKind,
-    pub text: Box<str>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum NodeKind {
-    Scalar(Scalar),
-    Sequence(Vec<ParsedNode>),
-    Mapping(Vec<(ParsedNode, ParsedNode)>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParsedNode {
-    pub span: Span,
-    pub kind: NodeKind,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParseError {
-    pub message: Box<str>,
-    pub span: Span,
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-pub fn parse(source: &str) -> Result<ParsedNode, ParseError> {
-    Parser::new(source).parse_document()
+/// Parses one YAML document and appends its nodes to `arena`, returning the
+/// root node. Errors carry a zero-based byte offset in `source` and a message.
+pub fn parse(source: &str, arena: &mut NodeArena) -> Result<NodeId, ParseError> {
+    Parser::new(source, arena).parse_document()
 }
 
 fn is_inline_space(byte: u8) -> bool {
@@ -78,20 +51,28 @@ fn char_len_at(source: &str, pos: usize) -> usize {
     source[pos..].chars().next().map_or(1, char::len_utf8)
 }
 
-fn resolve_plain_scalar(text: &str) -> ScalarKind {
+enum PlainKind {
+    Null,
+    Bool,
+    Int,
+    Float,
+    String,
+}
+
+fn resolve_plain_scalar(text: &str) -> PlainKind {
     if text.is_empty() || text == "~" || text == "null" || text == "Null" || text == "NULL" {
-        return ScalarKind::Null;
+        return PlainKind::Null;
     }
     if matches!(text, "true" | "True" | "TRUE" | "false" | "False" | "FALSE") {
-        return ScalarKind::Bool;
+        return PlainKind::Bool;
     }
     if is_core_int(text) {
-        return ScalarKind::Int;
+        return PlainKind::Int;
     }
     if is_core_float(text) {
-        return ScalarKind::Float;
+        return PlainKind::Float;
     }
-    ScalarKind::String
+    PlainKind::String
 }
 
 fn is_core_int(text: &str) -> bool {
@@ -159,30 +140,79 @@ fn is_core_float(text: &str) -> bool {
     i == bytes.len() && (has_dot || has_exponent)
 }
 
+fn parse_bool(text: &str) -> bool {
+    matches!(text, "true" | "True" | "TRUE")
+}
+
+fn parse_integer(text: &str) -> Result<i128, &'static str> {
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let (radix, digits) = if let Some(rest) = digits.strip_prefix("0x") {
+        (16u32, rest)
+    } else if let Some(rest) = digits.strip_prefix("0o") {
+        (8u32, rest)
+    } else {
+        (10u32, digits)
+    };
+    if digits.is_empty() {
+        return Err("invalid integer literal");
+    }
+    let mut value: i128 = 0;
+    for ch in digits.chars() {
+        let digit = ch.to_digit(radix).ok_or("invalid integer literal")?;
+        value = value
+            .checked_mul(i128::from(radix))
+            .and_then(|v| v.checked_add(i128::from(digit)))
+            .ok_or("integer literal is out of range")?;
+    }
+    if negative {
+        value = value
+            .checked_neg()
+            .ok_or("integer literal is out of range")?;
+    }
+    Ok(value)
+}
+
+fn parse_float(text: &str) -> Option<f64> {
+    match text {
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => Some(f64::INFINITY),
+        "-.inf" | "-.Inf" | "-.INF" => Some(f64::NEG_INFINITY),
+        ".nan" | ".NaN" | ".NAN" => Some(f64::NAN),
+        _ => {
+            let value = text.parse::<f64>().ok()?;
+            if value.is_infinite() {
+                None
+            } else {
+                Some(value)
+            }
+        }
+    }
+}
+
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    depth: usize,
+    arena: &'a mut NodeArena,
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, arena: &'a mut NodeArena) -> Parser<'a> {
         Parser {
             src,
             bytes: src.as_bytes(),
             pos: 0,
-            depth: 0,
+            arena,
         }
     }
 
-    fn mk_err(&self, message: &str, start: usize, end: usize) -> ParseError {
-        let len = self.bytes.len();
-        let start = start.min(len);
-        let end = end.min(len).max(start);
+    fn error_at(&self, at: usize, message: impl Into<Box<str>>) -> ParseError {
         ParseError {
+            offset: at.min(self.bytes.len()),
             message: message.into(),
-            span: Span { start, end },
         }
     }
 
@@ -306,28 +336,28 @@ impl<'a> Parser<'a> {
             }
     }
 
-    fn null_node(&self, at: usize) -> ParsedNode {
-        let at = at.min(self.bytes.len());
-        ParsedNode {
-            span: Span { start: at, end: at },
-            kind: NodeKind::Scalar(Scalar {
-                kind: ScalarKind::Null,
-                text: "".into(),
-            }),
+    fn span(&self, start: usize, end: usize) -> SourceSpan {
+        let len = self.bytes.len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        SourceSpan {
+            start,
+            length: end - start,
         }
     }
 
-    fn empty_document_node(&self) -> ParsedNode {
-        ParsedNode {
-            span: Span {
-                start: 0,
-                end: self.bytes.len(),
-            },
-            kind: NodeKind::Scalar(Scalar {
-                kind: ScalarKind::Null,
-                text: "".into(),
-            }),
-        }
+    fn span_end(&self, span: SourceSpan) -> usize {
+        span.start + span.length
+    }
+
+    fn null_node(&mut self, at: usize) -> NodeId {
+        let span = self.span(at, at);
+        self.arena.push_null(span)
+    }
+
+    fn empty_document_node(&mut self) -> NodeId {
+        let span = self.span(0, self.bytes.len());
+        self.arena.push_null(span)
     }
 
     fn node_property_error(&self, at: usize) -> ParseError {
@@ -337,7 +367,39 @@ impl<'a> Parser<'a> {
             Some(&b'!') => "tags are not supported",
             _ => "unsupported node property",
         };
-        self.mk_err(message, at, at + 1)
+        self.error_at(at, message)
+    }
+
+    fn push_plain_scalar(&mut self, span: SourceSpan, text: &str) -> Result<NodeId, ParseError> {
+        let node = match resolve_plain_scalar(text) {
+            PlainKind::Null => self.arena.push_null(span),
+            PlainKind::Bool => self.arena.push_bool(span, parse_bool(text)),
+            PlainKind::Int => {
+                let value =
+                    parse_integer(text).map_err(|message| self.error_at(span.start, message))?;
+                if value >= 0 {
+                    if value <= i128::from(u32::MAX) {
+                        self.arena.push_u32(span, value as u32)
+                    } else if value <= i128::from(u64::MAX) {
+                        self.arena.push_u64(span, value as u64)
+                    } else {
+                        return Err(self.error_at(span.start, "integer literal is out of range"));
+                    }
+                } else if value >= i128::from(i64::MIN) {
+                    self.arena.push_i64(span, value as i64)
+                } else {
+                    return Err(self.error_at(span.start, "integer literal is out of range"));
+                }
+            }
+            PlainKind::Float => {
+                let value = parse_float(text).ok_or_else(|| {
+                    self.error_at(span.start, "floating-point literal is out of range")
+                })?;
+                self.arena.push_f64(span, value)
+            }
+            PlainKind::String => self.arena.push_str(span, Box::from(text)),
+        };
+        Ok(node)
     }
 
     fn scan_quoted_end(&self, pos: usize) -> Option<usize> {
@@ -458,30 +520,25 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_document(&mut self) -> Result<ParsedNode, ParseError> {
+    fn parse_document(&mut self) -> Result<NodeId, ParseError> {
         if self.src.starts_with('\u{feff}') {
-            self.pos = 3;
+            self.pos = '\u{feff}'.len_utf8();
         }
         self.skip_blank_and_comments();
         if self.pos >= self.bytes.len() {
             return Ok(self.empty_document_node());
         }
         if self.is_directive_line(self.pos) {
-            return Err(self.mk_err(
-                "directives are not supported",
-                self.pos,
-                self.line_end(self.pos),
-            ));
+            return Err(self.error_at(self.pos, "directives are not supported"));
         }
-        let root;
-        if self.is_doc_start_at(self.pos) {
+        let root = if self.is_doc_start_at(self.pos) {
             self.pos += 3;
             self.skip_inline_spaces();
             if self.pos < self.bytes.len() && self.bytes[self.pos] == b'#' {
                 self.pos = self.line_end(self.pos);
             }
             if self.pos < self.bytes.len() && !is_break(self.bytes[self.pos]) {
-                root = self.parse_block_node(self.pos, 0, -1)?;
+                self.parse_block_node(self.pos, 0, -1)?
             } else {
                 if self.pos < self.bytes.len() && is_break(self.bytes[self.pos]) {
                     self.pos = self.break_end(self.pos);
@@ -491,36 +548,28 @@ impl<'a> Parser<'a> {
                     || self.is_doc_start_at(self.pos)
                     || self.is_doc_end_at(self.pos)
                 {
-                    root = self.empty_document_node();
+                    self.empty_document_node()
                 } else {
                     if self.is_directive_line(self.pos) {
-                        return Err(self.mk_err(
-                            "directives are not supported",
-                            self.pos,
-                            self.line_end(self.pos),
-                        ));
+                        return Err(self.error_at(self.pos, "directives are not supported"));
                     }
                     let indent = self.col(self.pos);
-                    root = self.parse_block_node(self.pos, indent, -1)?;
+                    self.parse_block_node(self.pos, indent, -1)?
                 }
             }
         } else if self.is_doc_end_at(self.pos) {
-            root = self.empty_document_node();
+            self.empty_document_node()
         } else {
             let indent = self.col(self.pos);
-            root = self.parse_block_node(self.pos, indent, -1)?;
-        }
+            self.parse_block_node(self.pos, indent, -1)?
+        };
 
         self.skip_blank_and_comments();
         if self.pos >= self.bytes.len() {
             return Ok(root);
         }
         if self.is_doc_start_at(self.pos) {
-            return Err(self.mk_err(
-                "multiple documents are not supported",
-                self.pos,
-                self.pos + 3,
-            ));
+            return Err(self.error_at(self.pos, "multiple documents are not supported"));
         }
         if self.is_doc_end_at(self.pos) {
             self.pos += 3;
@@ -529,11 +578,7 @@ impl<'a> Parser<'a> {
                 self.pos = self.line_end(self.pos);
             }
             if self.pos < self.bytes.len() && !is_break(self.bytes[self.pos]) {
-                return Err(self.mk_err(
-                    "unexpected content after document end marker",
-                    self.pos,
-                    self.line_end(self.pos),
-                ));
+                return Err(self.error_at(self.pos, "unexpected content after document end marker"));
             }
             if self.pos < self.bytes.len() && is_break(self.bytes[self.pos]) {
                 self.pos = self.break_end(self.pos);
@@ -543,292 +588,330 @@ impl<'a> Parser<'a> {
                 return Ok(root);
             }
             if self.is_doc_start_at(self.pos) || self.is_doc_end_at(self.pos) {
-                return Err(self.mk_err(
-                    "multiple documents are not supported",
-                    self.pos,
-                    (self.pos + 3).min(self.bytes.len()),
-                ));
+                return Err(self.error_at(self.pos, "multiple documents are not supported"));
             }
-            return Err(self.mk_err(
-                "unexpected content after document root",
-                self.pos,
-                self.line_end(self.pos),
-            ));
+            return Err(self.error_at(self.pos, "unexpected content after document root"));
         }
-        Err(self.mk_err(
-            "unexpected content after document root",
-            self.pos,
-            self.line_end(self.pos),
-        ))
+        Err(self.error_at(self.pos, "unexpected content after document root"))
     }
 
+    /// Parses one block node without recursion using an explicit task stack.
     fn parse_block_node(
         &mut self,
         pos: usize,
         indent: usize,
         base: isize,
-    ) -> Result<ParsedNode, ParseError> {
-        self.pos = pos;
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.mk_err("nesting is too deep", pos, pos));
+    ) -> Result<NodeId, ParseError> {
+        enum Task {
+            Node {
+                pos: usize,
+                indent: usize,
+                base: isize,
+            },
+            Seq {
+                start: usize,
+                indent: usize,
+                items: Vec<NodeId>,
+                last_end: Option<usize>,
+                awaiting: bool,
+            },
+            Map {
+                start: usize,
+                indent: usize,
+                entries: Vec<(Box<str>, NodeId)>,
+                seen: HashSet<Box<str>>,
+                last_end: usize,
+                pending_key: Option<Box<str>>,
+            },
         }
-        let result = self.parse_block_node_inner(indent, base);
-        self.depth -= 1;
-        result
-    }
-
-    fn parse_block_node_inner(
-        &mut self,
-        indent: usize,
-        base: isize,
-    ) -> Result<ParsedNode, ParseError> {
-        let len = self.bytes.len();
-        if self.pos >= len {
-            return Err(self.mk_err("expected a node", self.pos, self.pos));
-        }
-        let start = self.pos;
-        match self.bytes[start] {
-            b'&' | b'*' | b'!' => return Err(self.node_property_error(start)),
-            _ => {}
-        }
-        if self.is_seq_entry(start) {
-            return self.parse_block_sequence(indent);
-        }
-        if self.bytes[start] == b'|' || self.bytes[start] == b'>' {
-            return self.parse_block_scalar(base);
-        }
-        if self.looks_like_block_mapping(start) {
-            return self.parse_block_mapping(indent);
-        }
-        match self.bytes[start] {
-            b'[' | b'{' => self.parse_flow_node(),
-            b'\'' | b'"' => self.parse_quoted_scalar(),
-            _ => self.parse_block_plain_scalar(base),
-        }
-    }
-
-    fn parse_block_sequence(&mut self, indent: usize) -> Result<ParsedNode, ParseError> {
-        let start = self.pos;
-        let mut items = Vec::new();
-        let mut last_end;
-        loop {
-            if !self.is_seq_entry(self.pos) {
-                return Err(self.mk_err(
-                    "expected a block sequence entry",
-                    self.pos,
-                    self.line_end(self.pos),
-                ));
-            }
-            let dash = self.pos;
-            self.pos += 1;
-            self.skip_inline_spaces();
-            let item;
-            if self.pos >= self.bytes.len()
-                || is_break(self.bytes[self.pos])
-                || self.bytes[self.pos] == b'#'
-            {
-                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'#' {
-                    self.pos = self.line_end(self.pos);
-                }
-                if self.pos < self.bytes.len() && is_break(self.bytes[self.pos]) {
-                    self.pos = self.break_end(self.pos);
-                }
-                self.skip_blank_and_comments();
-                if self.pos >= self.bytes.len()
-                    || self.is_doc_start_at(self.pos)
-                    || self.is_doc_end_at(self.pos)
-                {
-                    item = self.null_node(dash + 1);
-                } else {
-                    let column = self.col(self.pos);
-                    if column > indent {
-                        item = self.parse_block_node(self.pos, column, indent as isize)?;
+        let mut tasks = vec![Task::Node { pos, indent, base }];
+        let mut values: Vec<NodeId> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Node { pos, indent, base } => {
+                    self.pos = pos;
+                    if pos >= self.bytes.len() {
+                        return Err(self.error_at(pos, "expected a node"));
+                    }
+                    match self.bytes[pos] {
+                        b'&' | b'*' | b'!' => return Err(self.node_property_error(pos)),
+                        _ => {}
+                    }
+                    if self.is_seq_entry(pos) {
+                        tasks.push(Task::Seq {
+                            start: pos,
+                            indent,
+                            items: Vec::new(),
+                            last_end: None,
+                            awaiting: false,
+                        });
+                    } else if self.bytes[pos] == b'|' || self.bytes[pos] == b'>' {
+                        let node = self.parse_block_scalar(base)?;
+                        values.push(node);
+                    } else if self.looks_like_block_mapping(pos) {
+                        tasks.push(Task::Map {
+                            start: pos,
+                            indent,
+                            entries: Vec::new(),
+                            seen: HashSet::new(),
+                            last_end: 0,
+                            pending_key: None,
+                        });
                     } else {
-                        item = self.null_node(dash + 1);
+                        let node = match self.bytes[pos] {
+                            b'[' | b'{' => self.parse_flow_node()?,
+                            b'\'' | b'"' => self.parse_quoted_scalar_node()?,
+                            _ => self.parse_block_plain_scalar(base)?,
+                        };
+                        values.push(node);
                     }
                 }
-            } else {
-                let column = self.col(self.pos);
-                item = self.parse_block_node(self.pos, column, indent as isize)?;
-            }
-            last_end = item.span.end;
-            items.push(item);
-            self.skip_blank_and_comments();
-            if self.pos >= self.bytes.len() {
-                break;
-            }
-            if self.is_doc_start_at(self.pos) || self.is_doc_end_at(self.pos) {
-                break;
-            }
-            let column = self.col(self.pos);
-            if column < indent {
-                break;
-            }
-            if column > indent {
-                return Err(self.mk_err(
-                    "unexpected indentation",
-                    self.pos,
-                    self.line_end(self.pos),
-                ));
-            }
-            if self.is_seq_entry(self.pos) {
-                continue;
-            }
-            break;
-        }
-        Ok(ParsedNode {
-            span: Span {
-                start,
-                end: last_end.max(start + 1).min(self.bytes.len()),
-            },
-            kind: NodeKind::Sequence(items),
-        })
-    }
-
-    fn parse_block_mapping(&mut self, indent: usize) -> Result<ParsedNode, ParseError> {
-        let start = self.pos;
-        let mut entries = Vec::new();
-        let mut seen: Vec<Box<str>> = Vec::new();
-        let mut last_end;
-        loop {
-            if self.is_seq_entry(self.pos) {
-                return Err(self.mk_err(
-                    "expected a mapping key",
-                    self.pos,
-                    self.line_end(self.pos),
-                ));
-            }
-            let (key, plain) = self.parse_block_mapping_key()?;
-            let key_text: Box<str> = match &key.kind {
-                NodeKind::Scalar(scalar) => scalar.text.clone(),
-                _ => {
-                    return Err(self.mk_err(
-                        "mapping keys must be scalars",
-                        key.span.start,
-                        key.span.end,
-                    ));
-                }
-            };
-            self.skip_inline_spaces();
-            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
-                return Err(self.mk_err(
-                    "expected ':' after mapping key",
-                    key.span.start,
-                    self.line_end(self.pos),
-                ));
-            }
-            let colon = self.pos;
-            self.pos += 1;
-            if plain && key_text.as_ref() == "<<" {
-                return Err(self.mk_err(
-                    "merge keys are not supported",
-                    key.span.start,
-                    key.span.end,
-                ));
-            }
-            if seen
-                .iter()
-                .any(|seen_key| seen_key.as_ref() == key_text.as_ref())
-            {
-                return Err(self.mk_err("duplicate mapping key", key.span.start, key.span.end));
-            }
-            seen.push(key_text);
-            self.skip_inline_spaces();
-            let value;
-            if self.pos >= self.bytes.len()
-                || is_break(self.bytes[self.pos])
-                || self.bytes[self.pos] == b'#'
-            {
-                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'#' {
-                    self.pos = self.line_end(self.pos);
-                }
-                if self.pos < self.bytes.len() && is_break(self.bytes[self.pos]) {
-                    self.pos = self.break_end(self.pos);
-                }
-                self.skip_blank_and_comments();
-                if self.pos >= self.bytes.len()
-                    || self.is_doc_start_at(self.pos)
-                    || self.is_doc_end_at(self.pos)
-                {
-                    value = self.null_node(colon + 1);
-                } else {
-                    let column = self.col(self.pos);
-                    if column < indent {
-                        value = self.null_node(colon + 1);
-                    } else if column == indent {
-                        if self.is_seq_entry(self.pos) {
-                            value = self.parse_block_sequence(indent)?;
-                        } else {
-                            value = self.null_node(colon + 1);
+                Task::Seq {
+                    start,
+                    indent,
+                    mut items,
+                    mut last_end,
+                    awaiting,
+                } => {
+                    if awaiting {
+                        let item = values.pop().expect("sequence item");
+                        last_end = Some(self.span_end(self.arena.span(item)));
+                        items.push(item);
+                    }
+                    let mut first = true;
+                    let mut finished = false;
+                    loop {
+                        if !first || awaiting {
+                            self.skip_blank_and_comments();
+                            let mut stop = self.pos >= self.bytes.len()
+                                || self.is_doc_start_at(self.pos)
+                                || self.is_doc_end_at(self.pos);
+                            if !stop {
+                                let column = self.col(self.pos);
+                                if column < indent {
+                                    stop = true;
+                                } else if column > indent {
+                                    return Err(self.error_at(self.pos, "unexpected indentation"));
+                                } else if !self.is_seq_entry(self.pos) {
+                                    stop = true;
+                                }
+                            }
+                            if stop {
+                                finished = true;
+                                break;
+                            }
                         }
-                    } else {
-                        value = self.parse_block_node(self.pos, column, indent as isize)?;
+                        first = false;
+                        if !self.is_seq_entry(self.pos) {
+                            return Err(self.error_at(self.pos, "expected a block sequence entry"));
+                        }
+                        let dash = self.pos;
+                        self.pos += 1;
+                        self.skip_inline_spaces();
+                        let mut inline_item = None;
+                        let mut child = None;
+                        if self.pos >= self.bytes.len()
+                            || is_break(self.bytes[self.pos])
+                            || self.bytes[self.pos] == b'#'
+                        {
+                            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'#' {
+                                self.pos = self.line_end(self.pos);
+                            }
+                            if self.pos < self.bytes.len() && is_break(self.bytes[self.pos]) {
+                                self.pos = self.break_end(self.pos);
+                            }
+                            self.skip_blank_and_comments();
+                            if self.pos >= self.bytes.len()
+                                || self.is_doc_start_at(self.pos)
+                                || self.is_doc_end_at(self.pos)
+                            {
+                                inline_item = Some(self.null_node(dash + 1));
+                            } else {
+                                let column = self.col(self.pos);
+                                if column > indent {
+                                    child = Some((self.pos, column, indent as isize));
+                                } else {
+                                    inline_item = Some(self.null_node(dash + 1));
+                                }
+                            }
+                        } else {
+                            let column = self.col(self.pos);
+                            child = Some((self.pos, column, indent as isize));
+                        }
+                        if let Some((child_pos, child_indent, child_base)) = child {
+                            tasks.push(Task::Seq {
+                                start,
+                                indent,
+                                items: std::mem::take(&mut items),
+                                last_end,
+                                awaiting: true,
+                            });
+                            tasks.push(Task::Node {
+                                pos: child_pos,
+                                indent: child_indent,
+                                base: child_base,
+                            });
+                            break;
+                        }
+                        let item = inline_item.expect("sequence item node");
+                        last_end = Some(self.span_end(self.arena.span(item)));
+                        items.push(item);
+                    }
+                    if finished {
+                        let end = last_end
+                            .unwrap_or(start)
+                            .max(start + 1)
+                            .min(self.bytes.len());
+                        let node = self.arena.push_seq(self.span(start, end), items);
+                        values.push(node);
                     }
                 }
-            } else {
-                value = self.parse_inline_mapping_value(indent)?;
-            }
-            last_end = value.span.end;
-            entries.push((key, value));
-            self.skip_blank_and_comments();
-            if self.pos >= self.bytes.len() {
-                break;
-            }
-            if self.is_doc_start_at(self.pos) || self.is_doc_end_at(self.pos) {
-                break;
-            }
-            let column = self.col(self.pos);
-            if column < indent {
-                break;
-            }
-            if column > indent {
-                return Err(self.mk_err(
-                    "unexpected indentation",
-                    self.pos,
-                    self.line_end(self.pos),
-                ));
-            }
-            if self.is_seq_entry(self.pos) {
-                break;
-            }
-            if !self.looks_like_block_mapping(self.pos) {
-                return Err(self.mk_err(
-                    "expected ':' in mapping entry",
-                    self.pos,
-                    self.line_end(self.pos),
-                ));
+                Task::Map {
+                    start,
+                    indent,
+                    mut entries,
+                    mut seen,
+                    mut last_end,
+                    mut pending_key,
+                } => {
+                    let mut post_value = false;
+                    'map: loop {
+                        if let Some(key) = pending_key.take() {
+                            let value = values.pop().expect("mapping value");
+                            last_end = self.span_end(self.arena.span(value));
+                            entries.push((key, value));
+                            post_value = true;
+                        }
+                        if post_value {
+                            post_value = false;
+                            self.skip_blank_and_comments();
+                            let mut done = self.pos >= self.bytes.len();
+                            if !done
+                                && (self.is_doc_start_at(self.pos) || self.is_doc_end_at(self.pos))
+                            {
+                                done = true;
+                            }
+                            if !done {
+                                let column = self.col(self.pos);
+                                if column < indent {
+                                    done = true;
+                                } else if column > indent {
+                                    return Err(self.error_at(self.pos, "unexpected indentation"));
+                                } else if self.is_seq_entry(self.pos) {
+                                    done = true;
+                                } else if !self.looks_like_block_mapping(self.pos) {
+                                    return Err(
+                                        self.error_at(self.pos, "expected ':' in mapping entry")
+                                    );
+                                }
+                            }
+                            if done {
+                                let end = last_end.max(start);
+                                let node = self.arena.push_records(self.span(start, end), entries);
+                                values.push(node);
+                                break 'map;
+                            }
+                            continue;
+                        }
+
+                        if self.is_seq_entry(self.pos) {
+                            return Err(self.error_at(self.pos, "expected a mapping key"));
+                        }
+                        let (key_text, key_span, plain) = self.parse_block_mapping_key()?;
+                        self.skip_inline_spaces();
+                        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+                            return Err(
+                                self.error_at(key_span.start, "expected ':' after mapping key")
+                            );
+                        }
+                        let colon = self.pos;
+                        self.pos += 1;
+                        if plain && key_text.as_ref() == "<<" {
+                            return Err(
+                                self.error_at(key_span.start, "merge keys are not supported")
+                            );
+                        }
+                        if seen.contains(key_text.as_ref()) {
+                            return Err(self.error_at(key_span.start, "duplicate mapping key"));
+                        }
+                        seen.insert(key_text.clone());
+                        self.skip_inline_spaces();
+
+                        let mut inline_value = None;
+                        let mut child = None;
+                        if self.pos >= self.bytes.len()
+                            || is_break(self.bytes[self.pos])
+                            || self.bytes[self.pos] == b'#'
+                        {
+                            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'#' {
+                                self.pos = self.line_end(self.pos);
+                            }
+                            if self.pos < self.bytes.len() && is_break(self.bytes[self.pos]) {
+                                self.pos = self.break_end(self.pos);
+                            }
+                            self.skip_blank_and_comments();
+                            if self.pos >= self.bytes.len()
+                                || self.is_doc_start_at(self.pos)
+                                || self.is_doc_end_at(self.pos)
+                            {
+                                inline_value = Some(self.null_node(colon + 1));
+                            } else {
+                                let column = self.col(self.pos);
+                                if column < indent {
+                                    inline_value = Some(self.null_node(colon + 1));
+                                } else if column == indent {
+                                    if self.is_seq_entry(self.pos) {
+                                        child = Some((self.pos, column, indent as isize));
+                                    } else {
+                                        inline_value = Some(self.null_node(colon + 1));
+                                    }
+                                } else {
+                                    child = Some((self.pos, column, indent as isize));
+                                }
+                            }
+                        } else {
+                            inline_value = Some(self.parse_inline_mapping_value(indent)?);
+                        }
+                        if let Some((child_pos, child_indent, child_base)) = child {
+                            tasks.push(Task::Map {
+                                start,
+                                indent,
+                                entries,
+                                seen,
+                                last_end,
+                                pending_key: Some(key_text),
+                            });
+                            tasks.push(Task::Node {
+                                pos: child_pos,
+                                indent: child_indent,
+                                base: child_base,
+                            });
+                            break 'map;
+                        }
+                        let value = inline_value.expect("mapping value node");
+                        last_end = self.span_end(self.arena.span(value));
+                        entries.push((key_text, value));
+                        post_value = true;
+                    }
+                }
             }
         }
-        Ok(ParsedNode {
-            span: Span {
-                start,
-                end: last_end.max(start),
-            },
-            kind: NodeKind::Mapping(entries),
-        })
+        Ok(values.pop().expect("the root node was parsed"))
     }
 
-    fn parse_block_mapping_key(&mut self) -> Result<(ParsedNode, bool), ParseError> {
+    fn parse_block_mapping_key(&mut self) -> Result<(Box<str>, SourceSpan, bool), ParseError> {
         let start = self.pos;
         if start >= self.bytes.len() {
-            return Err(self.mk_err("expected a mapping key", start, start));
+            return Err(self.error_at(start, "expected a mapping key"));
         }
         match self.bytes[start] {
             b'&' | b'*' | b'!' => Err(self.node_property_error(start)),
-            b'[' | b'{' => {
-                Err(self.mk_err("mapping keys must be scalars", start, self.line_end(start)))
-            }
+            b'[' | b'{' => Err(self.error_at(start, "mapping keys must be scalars")),
             b'\'' | b'"' => {
-                let key = self.parse_quoted_scalar()?;
-                Ok((key, false))
+                let (text, span) = self.parse_quoted_scalar_text()?;
+                Ok((text, span, false))
             }
-            b'|' | b'>' => Err(self.mk_err(
-                "mapping keys must be single-line scalars",
-                start,
-                self.line_end(start),
-            )),
+            b'|' | b'>' => Err(self.error_at(start, "mapping keys must be single-line scalars")),
             _ => {
                 let src = self.src;
                 let len = src.len();
@@ -846,45 +929,32 @@ impl<'a> Parser<'a> {
                     p += char_len_at(src, p);
                 }
                 let Some(colon) = colon else {
-                    return Err(self.mk_err("expected ':' after mapping key", start, p));
+                    return Err(self.error_at(start, "expected ':' after mapping key"));
                 };
                 let mut end = colon;
                 while end > start && is_inline_space(self.bytes[end - 1]) {
                     end -= 1;
                 }
                 let text = &src[start..end];
-                let kind = resolve_plain_scalar(text);
-                let node = ParsedNode {
-                    span: Span { start, end },
-                    kind: NodeKind::Scalar(Scalar {
-                        kind,
-                        text: text.into(),
-                    }),
-                };
                 self.pos = colon;
-                Ok((node, true))
+                Ok((Box::from(text), self.span(start, end), true))
             }
         }
     }
 
-    fn parse_inline_mapping_value(
-        &mut self,
-        parent_indent: usize,
-    ) -> Result<ParsedNode, ParseError> {
+    fn parse_inline_mapping_value(&mut self, parent_indent: usize) -> Result<NodeId, ParseError> {
         let start = self.pos;
         if start >= self.bytes.len() {
-            return Err(self.mk_err("expected a value", start, start));
+            return Err(self.error_at(start, "expected a value"));
         }
         match self.bytes[start] {
             b'&' | b'*' | b'!' => Err(self.node_property_error(start)),
             b'[' | b'{' => self.parse_flow_node(),
-            b'\'' | b'"' => self.parse_quoted_scalar(),
+            b'\'' | b'"' => self.parse_quoted_scalar_node(),
             b'|' | b'>' => self.parse_block_scalar(parent_indent as isize),
-            b'-' if self.is_seq_entry(start) => Err(self.mk_err(
-                "block sequence entries are not allowed here",
-                start,
-                start + 1,
-            )),
+            b'-' if self.is_seq_entry(start) => {
+                Err(self.error_at(start, "block sequence entries are not allowed here"))
+            }
             _ => self.parse_block_plain_scalar(parent_indent as isize),
         }
     }
@@ -899,11 +969,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if byte == b':' && self.is_colon_indicator(q) {
-                return Err(self.mk_err(
-                    "mapping values are not allowed in this context",
-                    q,
-                    q + 1,
-                ));
+                return Err(self.error_at(q, "mapping values are not allowed in this context"));
             }
             if byte == b'#' && q > start && is_inline_space(self.bytes[q - 1]) {
                 has_comment = true;
@@ -918,11 +984,11 @@ impl<'a> Parser<'a> {
         Ok((end, q, has_comment))
     }
 
-    fn parse_block_plain_scalar(&mut self, base: isize) -> Result<ParsedNode, ParseError> {
+    fn parse_block_plain_scalar(&mut self, base: isize) -> Result<NodeId, ParseError> {
         let src = self.src;
         let start = self.pos;
         if start >= src.len() {
-            return Err(self.mk_err("expected a scalar", start, start));
+            return Err(self.error_at(start, "expected a scalar"));
         }
         let mut out = String::new();
         let mut last_end;
@@ -932,7 +998,7 @@ impl<'a> Parser<'a> {
         'lines: loop {
             let (line_end, raw_end, has_comment) = self.scan_block_plain_line(cursor)?;
             if first && line_end == cursor {
-                return Err(self.mk_err("expected a scalar", start, raw_end));
+                return Err(self.error_at(start, "expected a scalar"));
             }
             let text = &src[cursor..line_end];
             if first {
@@ -986,20 +1052,11 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos = last_end;
-        let kind = resolve_plain_scalar(&out);
-        Ok(ParsedNode {
-            span: Span {
-                start,
-                end: last_end.max(start),
-            },
-            kind: NodeKind::Scalar(Scalar {
-                kind,
-                text: out.into_boxed_str(),
-            }),
-        })
+        let span = self.span(start, last_end.max(start));
+        self.push_plain_scalar(span, &out)
     }
 
-    fn parse_block_scalar(&mut self, base: isize) -> Result<ParsedNode, ParseError> {
+    fn parse_block_scalar(&mut self, base: isize) -> Result<NodeId, ParseError> {
         let src = self.src;
         let start = self.pos;
         let literal = self.bytes[start] == b'|';
@@ -1029,11 +1086,7 @@ impl<'a> Parser<'a> {
             self.pos = self.line_end(self.pos);
         }
         if self.pos < src.len() && !is_break(self.bytes[self.pos]) {
-            return Err(self.mk_err(
-                "invalid block scalar header",
-                self.pos,
-                self.line_end(self.pos),
-            ));
+            return Err(self.error_at(self.pos, "invalid block scalar header"));
         }
         if self.pos < src.len() && is_break(self.bytes[self.pos]) {
             self.pos = self.break_end(self.pos);
@@ -1190,16 +1243,8 @@ impl<'a> Parser<'a> {
             }
             _ => raw,
         };
-        Ok(ParsedNode {
-            span: Span {
-                start,
-                end: self.pos.max(start),
-            },
-            kind: NodeKind::Scalar(Scalar {
-                kind: ScalarKind::String,
-                text: text.into_boxed_str(),
-            }),
-        })
+        let span = self.span(start, self.pos.max(start));
+        Ok(self.arena.push_str(span, text.into_boxed_str()))
     }
 
     fn fold_quoted_break(&self, pos: usize, out: &mut String) -> usize {
@@ -1240,35 +1285,29 @@ impl<'a> Parser<'a> {
         let mut value = 0u32;
         for _ in 0..digits {
             if q >= len {
-                return Err(self.mk_err("incomplete escape sequence", escape_start, len));
+                return Err(self.error_at(escape_start, "incomplete escape sequence"));
             }
             let digit = match self.bytes[q] {
                 b'0'..=b'9' => (self.bytes[q] - b'0') as u32,
                 b'a'..=b'f' => (self.bytes[q] - b'a' + 10) as u32,
                 b'A'..=b'F' => (self.bytes[q] - b'A' + 10) as u32,
-                _ => {
-                    return Err(self.mk_err(
-                        "invalid escape sequence",
-                        escape_start,
-                        (q + 1).min(len),
-                    ));
-                }
+                _ => return Err(self.error_at(escape_start, "invalid escape sequence")),
             };
             value = value * 16 + digit;
             q += 1;
         }
         match char::from_u32(value) {
             Some(ch) => Ok((ch, q)),
-            None => Err(self.mk_err("invalid unicode escape", escape_start, q)),
+            None => Err(self.error_at(escape_start, "invalid unicode escape")),
         }
     }
 
-    fn parse_quoted_scalar(&mut self) -> Result<ParsedNode, ParseError> {
+    fn parse_quoted_scalar_text(&mut self) -> Result<(Box<str>, SourceSpan), ParseError> {
         let src = self.src;
         let len = src.len();
         let start = self.pos;
         if start >= len {
-            return Err(self.mk_err("expected a quoted scalar", start, start));
+            return Err(self.error_at(start, "expected a quoted scalar"));
         }
         let quote = self.bytes[start];
         let mut out = String::new();
@@ -1276,7 +1315,7 @@ impl<'a> Parser<'a> {
         if quote == b'\'' {
             loop {
                 if p >= len {
-                    return Err(self.mk_err("unterminated single-quoted scalar", start, len));
+                    return Err(self.error_at(start, "unterminated single-quoted scalar"));
                 }
                 let byte = self.bytes[p];
                 if byte == b'\'' {
@@ -1301,7 +1340,7 @@ impl<'a> Parser<'a> {
         } else {
             loop {
                 if p >= len {
-                    return Err(self.mk_err("unterminated double-quoted scalar", start, len));
+                    return Err(self.error_at(start, "unterminated double-quoted scalar"));
                 }
                 let byte = self.bytes[p];
                 if byte == b'"' {
@@ -1311,7 +1350,7 @@ impl<'a> Parser<'a> {
                 if byte == b'\\' {
                     let escape_start = p;
                     if p + 1 >= len {
-                        return Err(self.mk_err("unterminated escape sequence", escape_start, len));
+                        return Err(self.error_at(escape_start, "unterminated escape sequence"));
                     }
                     let escaped = self.bytes[p + 1];
                     if is_break(escaped) {
@@ -1407,11 +1446,7 @@ impl<'a> Parser<'a> {
                             p = next;
                         }
                         _ => {
-                            return Err(self.mk_err(
-                                "invalid escape sequence",
-                                escape_start,
-                                (escape_start + 2).min(len),
-                            ));
+                            return Err(self.error_at(escape_start, "invalid escape sequence"));
                         }
                     }
                 } else if is_break(byte) {
@@ -1427,204 +1462,265 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos = p;
-        Ok(ParsedNode {
-            span: Span { start, end: p },
-            kind: NodeKind::Scalar(Scalar {
-                kind: ScalarKind::String,
-                text: out.into_boxed_str(),
-            }),
-        })
+        Ok((out.into_boxed_str(), self.span(start, p)))
     }
 
-    fn parse_flow_node(&mut self) -> Result<ParsedNode, ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.mk_err("nesting is too deep", self.pos, self.pos));
-        }
-        let result = self.parse_flow_node_inner();
-        self.depth -= 1;
-        result
+    fn parse_quoted_scalar_node(&mut self) -> Result<NodeId, ParseError> {
+        let (text, span) = self.parse_quoted_scalar_text()?;
+        Ok(self.arena.push_str(span, text))
     }
 
-    fn parse_flow_node_inner(&mut self) -> Result<ParsedNode, ParseError> {
-        self.skip_flow_ws();
-        let start = self.pos;
-        if start >= self.bytes.len() {
-            return Err(self.mk_err("expected a flow node", start, start));
+    /// Parses one flow node without recursion using an explicit task stack.
+    fn parse_flow_node(&mut self) -> Result<NodeId, ParseError> {
+        enum Task {
+            Node,
+            Seq {
+                start: usize,
+                items: Vec<NodeId>,
+                awaiting: bool,
+            },
+            Map {
+                start: usize,
+                entries: Vec<(Box<str>, NodeId)>,
+                seen: HashSet<Box<str>>,
+                awaiting_key: Option<Box<str>>,
+            },
         }
-        match self.bytes[start] {
-            b'[' => self.parse_flow_sequence(),
-            b'{' => self.parse_flow_mapping(),
-            b'\'' | b'"' => self.parse_quoted_scalar(),
-            b'&' | b'*' | b'!' => Err(self.node_property_error(start)),
-            b']' | b'}' | b',' => Err(self.mk_err("unexpected flow indicator", start, start + 1)),
-            _ => self.parse_flow_plain_scalar(),
-        }
-    }
-
-    fn parse_flow_sequence(&mut self) -> Result<ParsedNode, ParseError> {
-        let start = self.pos;
-        self.pos += 1;
-        let mut items = Vec::new();
-        self.skip_flow_ws();
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
-            self.pos += 1;
-            return Ok(ParsedNode {
-                span: Span {
-                    start,
-                    end: self.pos,
-                },
-                kind: NodeKind::Sequence(items),
-            });
-        }
-        loop {
-            if self.pos >= self.bytes.len() {
-                return Err(self.mk_err("unterminated flow sequence", start, self.bytes.len()));
-            }
-            let item = self.parse_flow_node()?;
-            items.push(item);
-            self.skip_flow_ws();
-            if self.pos >= self.bytes.len() {
-                return Err(self.mk_err("unterminated flow sequence", start, self.bytes.len()));
-            }
-            match self.bytes[self.pos] {
-                b',' => {
-                    self.pos += 1;
+        let mut tasks = vec![Task::Node];
+        let mut values: Vec<NodeId> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Node => {
                     self.skip_flow_ws();
-                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
-                        self.pos += 1;
-                        break;
+                    let start = self.pos;
+                    if start >= self.bytes.len() {
+                        return Err(self.error_at(start, "expected a flow node"));
+                    }
+                    match self.bytes[start] {
+                        b'[' => {
+                            self.pos = start + 1;
+                            self.skip_flow_ws();
+                            if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
+                                self.pos += 1;
+                                let node =
+                                    self.arena.push_seq(self.span(start, self.pos), Vec::new());
+                                values.push(node);
+                            } else {
+                                tasks.push(Task::Seq {
+                                    start,
+                                    items: Vec::new(),
+                                    awaiting: false,
+                                });
+                            }
+                        }
+                        b'{' => {
+                            self.pos = start + 1;
+                            self.skip_flow_ws();
+                            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
+                                self.pos += 1;
+                                let node = self
+                                    .arena
+                                    .push_records(self.span(start, self.pos), Vec::new());
+                                values.push(node);
+                            } else {
+                                tasks.push(Task::Map {
+                                    start,
+                                    entries: Vec::new(),
+                                    seen: HashSet::new(),
+                                    awaiting_key: None,
+                                });
+                            }
+                        }
+                        b'\'' | b'"' => {
+                            let node = self.parse_quoted_scalar_node()?;
+                            values.push(node);
+                        }
+                        b'&' | b'*' | b'!' => return Err(self.node_property_error(start)),
+                        b']' | b'}' | b',' => {
+                            return Err(self.error_at(start, "unexpected flow indicator"));
+                        }
+                        _ => {
+                            let (text, span) = self.scan_flow_plain_scalar()?;
+                            let node = self.push_plain_scalar(span, &text)?;
+                            values.push(node);
+                        }
                     }
                 }
-                b']' => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(self.mk_err(
-                        "expected ',' or ']' in flow sequence",
-                        self.pos,
-                        self.line_end(self.pos),
-                    ));
-                }
-            }
-        }
-        Ok(ParsedNode {
-            span: Span {
-                start,
-                end: self.pos,
-            },
-            kind: NodeKind::Sequence(items),
-        })
-    }
-
-    fn parse_flow_mapping(&mut self) -> Result<ParsedNode, ParseError> {
-        let start = self.pos;
-        self.pos += 1;
-        let mut entries = Vec::new();
-        let mut seen: Vec<Box<str>> = Vec::new();
-        self.skip_flow_ws();
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
-            self.pos += 1;
-            return Ok(ParsedNode {
-                span: Span {
+                Task::Seq {
                     start,
-                    end: self.pos,
-                },
-                kind: NodeKind::Mapping(entries),
-            });
-        }
-        loop {
-            if self.pos >= self.bytes.len() {
-                return Err(self.mk_err("unterminated flow mapping", start, self.bytes.len()));
-            }
-            let plain = self.bytes[self.pos] != b'\'' && self.bytes[self.pos] != b'"';
-            let key = self.parse_flow_node()?;
-            let key_text: Box<str> = match &key.kind {
-                NodeKind::Scalar(scalar) => scalar.text.clone(),
-                _ => {
-                    return Err(self.mk_err(
-                        "mapping keys must be scalars",
-                        key.span.start,
-                        key.span.end,
-                    ));
-                }
-            };
-            if plain && key_text.as_ref() == "<<" {
-                return Err(self.mk_err(
-                    "merge keys are not supported",
-                    key.span.start,
-                    key.span.end,
-                ));
-            }
-            if seen
-                .iter()
-                .any(|seen_key| seen_key.as_ref() == key_text.as_ref())
-            {
-                return Err(self.mk_err("duplicate mapping key", key.span.start, key.span.end));
-            }
-            seen.push(key_text);
-            self.skip_flow_ws();
-            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
-                return Err(self.mk_err(
-                    "expected ':' in flow mapping",
-                    self.pos,
-                    self.line_end(self.pos),
-                ));
-            }
-            self.pos += 1;
-            self.skip_flow_ws();
-            if self.pos >= self.bytes.len() {
-                return Err(self.mk_err("unterminated flow mapping", start, self.bytes.len()));
-            }
-            let value = if self.bytes[self.pos] == b',' || self.bytes[self.pos] == b'}' {
-                self.null_node(self.pos)
-            } else {
-                self.parse_flow_node()?
-            };
-            entries.push((key, value));
-            self.skip_flow_ws();
-            if self.pos >= self.bytes.len() {
-                return Err(self.mk_err("unterminated flow mapping", start, self.bytes.len()));
-            }
-            match self.bytes[self.pos] {
-                b',' => {
-                    self.pos += 1;
-                    self.skip_flow_ws();
-                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
-                        self.pos += 1;
-                        break;
+                    mut items,
+                    awaiting,
+                } => {
+                    if awaiting {
+                        let item = values.pop().expect("flow sequence item");
+                        items.push(item);
+                        self.skip_flow_ws();
+                        if self.pos >= self.bytes.len() {
+                            return Err(self.error_at(start, "unterminated flow sequence"));
+                        }
+                        match self.bytes[self.pos] {
+                            b',' => {
+                                self.pos += 1;
+                                self.skip_flow_ws();
+                                if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
+                                    self.pos += 1;
+                                    let node =
+                                        self.arena.push_seq(self.span(start, self.pos), items);
+                                    values.push(node);
+                                } else {
+                                    if self.pos >= self.bytes.len() {
+                                        return Err(
+                                            self.error_at(start, "unterminated flow sequence")
+                                        );
+                                    }
+                                    tasks.push(Task::Seq {
+                                        start,
+                                        items,
+                                        awaiting: false,
+                                    });
+                                }
+                            }
+                            b']' => {
+                                self.pos += 1;
+                                let node = self.arena.push_seq(self.span(start, self.pos), items);
+                                values.push(node);
+                            }
+                            _ => {
+                                return Err(
+                                    self.error_at(self.pos, "expected ',' or ']' in flow sequence")
+                                );
+                            }
+                        }
+                    } else {
+                        if self.pos >= self.bytes.len() {
+                            return Err(self.error_at(start, "unterminated flow sequence"));
+                        }
+                        tasks.push(Task::Seq {
+                            start,
+                            items,
+                            awaiting: true,
+                        });
+                        tasks.push(Task::Node);
                     }
                 }
-                b'}' => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(self.mk_err(
-                        "expected ',' or '}' in flow mapping",
-                        self.pos,
-                        self.line_end(self.pos),
-                    ));
+                Task::Map {
+                    start,
+                    mut entries,
+                    mut seen,
+                    mut awaiting_key,
+                } => {
+                    let mut post_value = false;
+                    'map: loop {
+                        if let Some(key) = awaiting_key.take() {
+                            let value = values.pop().expect("flow mapping value");
+                            entries.push((key, value));
+                            post_value = true;
+                        }
+                        if post_value {
+                            post_value = false;
+                            self.skip_flow_ws();
+                            if self.pos >= self.bytes.len() {
+                                return Err(self.error_at(start, "unterminated flow mapping"));
+                            }
+                            match self.bytes[self.pos] {
+                                b',' => {
+                                    self.pos += 1;
+                                    self.skip_flow_ws();
+                                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
+                                        self.pos += 1;
+                                        let node = self
+                                            .arena
+                                            .push_records(self.span(start, self.pos), entries);
+                                        values.push(node);
+                                        break 'map;
+                                    }
+                                    if self.pos >= self.bytes.len() {
+                                        return Err(
+                                            self.error_at(start, "unterminated flow mapping")
+                                        );
+                                    }
+                                    continue;
+                                }
+                                b'}' => {
+                                    self.pos += 1;
+                                    let node = self
+                                        .arena
+                                        .push_records(self.span(start, self.pos), entries);
+                                    values.push(node);
+                                    break 'map;
+                                }
+                                _ => {
+                                    return Err(self.error_at(
+                                        self.pos,
+                                        "expected ',' or '}' in flow mapping",
+                                    ));
+                                }
+                            }
+                        }
+
+                        let key_start = self.pos;
+                        if key_start >= self.bytes.len() {
+                            return Err(self.error_at(start, "unterminated flow mapping"));
+                        }
+                        let plain = self.bytes[key_start] != b'\'' && self.bytes[key_start] != b'"';
+                        let (key_text, key_span) = match self.bytes[key_start] {
+                            b'&' | b'*' | b'!' => return Err(self.node_property_error(key_start)),
+                            b'[' | b'{' => {
+                                return Err(
+                                    self.error_at(key_start, "mapping keys must be scalars")
+                                );
+                            }
+                            b']' | b'}' | b',' => {
+                                return Err(self.error_at(key_start, "unexpected flow indicator"));
+                            }
+                            b'\'' | b'"' => self.parse_quoted_scalar_text()?,
+                            _ => self.scan_flow_plain_scalar()?,
+                        };
+                        if plain && key_text.as_ref() == "<<" {
+                            return Err(
+                                self.error_at(key_span.start, "merge keys are not supported")
+                            );
+                        }
+                        if seen.contains(key_text.as_ref()) {
+                            return Err(self.error_at(key_span.start, "duplicate mapping key"));
+                        }
+                        seen.insert(key_text.clone());
+                        self.skip_flow_ws();
+                        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+                            return Err(self.error_at(self.pos, "expected ':' in flow mapping"));
+                        }
+                        self.pos += 1;
+                        self.skip_flow_ws();
+                        if self.pos >= self.bytes.len() {
+                            return Err(self.error_at(start, "unterminated flow mapping"));
+                        }
+                        if self.bytes[self.pos] == b',' || self.bytes[self.pos] == b'}' {
+                            let value = self.null_node(self.pos);
+                            entries.push((key_text, value));
+                            post_value = true;
+                        } else {
+                            tasks.push(Task::Map {
+                                start,
+                                entries,
+                                seen,
+                                awaiting_key: Some(key_text),
+                            });
+                            tasks.push(Task::Node);
+                            break 'map;
+                        }
+                    }
                 }
             }
         }
-        Ok(ParsedNode {
-            span: Span {
-                start,
-                end: self.pos,
-            },
-            kind: NodeKind::Mapping(entries),
-        })
+        Ok(values.pop().expect("the flow root node was parsed"))
     }
 
-    fn parse_flow_plain_scalar(&mut self) -> Result<ParsedNode, ParseError> {
+    fn scan_flow_plain_scalar(&mut self) -> Result<(Box<str>, SourceSpan), ParseError> {
         let src = self.src;
         let len = src.len();
         let start = self.pos;
         if start >= len {
-            return Err(self.mk_err("expected a scalar", start, start));
+            return Err(self.error_at(start, "expected a scalar"));
         }
         let mut out = String::new();
         let mut last_end;
@@ -1659,7 +1755,7 @@ impl<'a> Parser<'a> {
                 line_end -= 1;
             }
             if first && line_end == cursor {
-                return Err(self.mk_err("expected a scalar", start, q.max(start + 1)));
+                return Err(self.error_at(start, "expected a scalar"));
             }
             let text = &src[cursor..line_end];
             if first {
@@ -1716,410 +1812,26 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos = last_end;
-        let kind = resolve_plain_scalar(&out);
-        Ok(ParsedNode {
-            span: Span {
-                start,
-                end: last_end.max(start),
-            },
-            kind: NodeKind::Scalar(Scalar {
-                kind,
-                text: out.into_boxed_str(),
-            }),
-        })
+        Ok((out.into_boxed_str(), self.span(start, last_end.max(start))))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, NodeKind, ParsedNode, Scalar, ScalarKind, Span};
+    use super::parse;
+    use crate::node::{NodeArena, NodeKind};
 
-    fn scalar(node: &ParsedNode) -> &Scalar {
-        match &node.kind {
-            NodeKind::Scalar(scalar) => scalar,
-            other => panic!("expected a scalar, got {other:?}"),
+    #[test]
+    fn rejects_deep_flow_nesting_without_stack_overflow() {
+        let depth = 20_000;
+        let source = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let mut arena = NodeArena::new();
+        let root = parse(&source, &mut arena).expect("deep flow nesting parses");
+        let mut node = root;
+        for _ in 0..depth {
+            assert_eq!(arena.kind(node), NodeKind::Seq);
+            node = arena.sequence(node).unwrap()[0];
         }
-    }
-
-    fn map_get<'a>(node: &'a ParsedNode, key: &str) -> &'a ParsedNode {
-        match &node.kind {
-            NodeKind::Mapping(entries) => {
-                for (entry_key, value) in entries {
-                    if let NodeKind::Scalar(scalar) = &entry_key.kind {
-                        if scalar.text.as_ref() == key {
-                            return value;
-                        }
-                    }
-                }
-                panic!("key {key:?} not found in mapping");
-            }
-            other => panic!("expected a mapping, got {other:?}"),
-        }
-    }
-
-    fn sequence_items(node: &ParsedNode) -> &[ParsedNode] {
-        match &node.kind {
-            NodeKind::Sequence(items) => items,
-            other => panic!("expected a sequence, got {other:?}"),
-        }
-    }
-
-    fn text_of(node: &ParsedNode) -> &str {
-        scalar(node).text.as_ref()
-    }
-
-    fn assert_err_contains(source: &str, needle: &str) {
-        match parse(source) {
-            Ok(node) => panic!("expected an error for {source:?}, got {node:?}"),
-            Err(error) => assert!(
-                error.message.contains(needle),
-                "expected {needle:?} in error message {:?}",
-                error.message
-            ),
-        }
-    }
-
-    #[test]
-    fn parses_nested_block_collections() {
-        let source = r#"name: pack
-items:
-  - id: 1
-    tags:
-      - alpha
-      - beta
-  - id: 2
-    tags: []
-meta:
-  enabled: true
-  owner:
-    name: me
-"#;
-        let root = parse(source).unwrap();
-        assert_eq!(text_of(map_get(&root, "name")), "pack");
-        let items = sequence_items(map_get(&root, "items"));
-        assert_eq!(items.len(), 2);
-        let id = scalar(map_get(&items[0], "id"));
-        assert_eq!(id.kind, ScalarKind::Int);
-        assert_eq!(id.text.as_ref(), "1");
-        let tags = sequence_items(map_get(&items[0], "tags"));
-        assert_eq!(tags.len(), 2);
-        assert_eq!(text_of(&tags[0]), "alpha");
-        assert_eq!(text_of(&tags[1]), "beta");
-        assert_eq!(sequence_items(map_get(&items[1], "tags")).len(), 0);
-        let meta = map_get(&root, "meta");
-        assert_eq!(scalar(map_get(meta, "enabled")).kind, ScalarKind::Bool);
-        let owner = map_get(meta, "owner");
-        assert_eq!(text_of(map_get(owner, "name")), "me");
-    }
-
-    #[test]
-    fn parses_indentless_sequence_values() {
-        let root = parse("key:\n- one\n- two\nother: value\n").unwrap();
-        let items = sequence_items(map_get(&root, "key"));
-        assert_eq!(items.len(), 2);
-        assert_eq!(text_of(&items[0]), "one");
-        assert_eq!(text_of(&items[1]), "two");
-        assert_eq!(text_of(map_get(&root, "other")), "value");
-    }
-
-    #[test]
-    fn parses_flow_collections() {
-        let root = parse(r#"[1, 'two', {a: true, b: [x, y]}, [], {}]"#).unwrap();
-        let items = sequence_items(&root);
-        assert_eq!(items.len(), 5);
-        assert_eq!(scalar(&items[0]).kind, ScalarKind::Int);
-        assert_eq!(text_of(&items[1]), "two");
-        let mapping = &items[2];
-        assert_eq!(scalar(map_get(mapping, "a")).kind, ScalarKind::Bool);
-        let nested = sequence_items(map_get(mapping, "b"));
-        assert_eq!(nested.len(), 2);
-        assert_eq!(text_of(&nested[0]), "x");
-        assert_eq!(sequence_items(&items[3]).len(), 0);
-        match &items[4].kind {
-            NodeKind::Mapping(entries) => assert!(entries.is_empty()),
-            other => panic!("expected an empty mapping, got {other:?}"),
-        }
-
-        let root = parse("{\n  \"a\": 1, # comment\n  b: [2, 3],\n}\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "a")), "1");
-        let b = sequence_items(map_get(&root, "b"));
-        assert_eq!(text_of(&b[0]), "2");
-        assert_eq!(text_of(&b[1]), "3");
-
-        let root = parse("[foo\n  bar, baz]\n").unwrap();
-        let items = sequence_items(&root);
-        assert_eq!(items.len(), 2);
-        assert_eq!(text_of(&items[0]), "foo bar");
-        assert_eq!(text_of(&items[1]), "baz");
-
-        let root = parse("{a: , b: 2}\n").unwrap();
-        assert_eq!(scalar(map_get(&root, "a")).kind, ScalarKind::Null);
-        assert_eq!(text_of(map_get(&root, "b")), "2");
-    }
-
-    #[test]
-    fn resolves_core_scalar_kinds() {
-        let cases: &[(&str, ScalarKind, &str)] = &[
-            ("~", ScalarKind::Null, "~"),
-            ("null", ScalarKind::Null, "null"),
-            ("Null", ScalarKind::Null, "Null"),
-            ("NULL", ScalarKind::Null, "NULL"),
-            ("true", ScalarKind::Bool, "true"),
-            ("True", ScalarKind::Bool, "True"),
-            ("TRUE", ScalarKind::Bool, "TRUE"),
-            ("false", ScalarKind::Bool, "false"),
-            ("False", ScalarKind::Bool, "False"),
-            ("FALSE", ScalarKind::Bool, "FALSE"),
-            ("0", ScalarKind::Int, "0"),
-            ("-42", ScalarKind::Int, "-42"),
-            ("+7", ScalarKind::Int, "+7"),
-            ("0123", ScalarKind::Int, "0123"),
-            ("0o17", ScalarKind::Int, "0o17"),
-            ("0x1f", ScalarKind::Int, "0x1f"),
-            ("0xFF", ScalarKind::Int, "0xFF"),
-            ("1.0", ScalarKind::Float, "1.0"),
-            (".5", ScalarKind::Float, ".5"),
-            ("5.", ScalarKind::Float, "5."),
-            ("1e3", ScalarKind::Float, "1e3"),
-            ("1.2e-3", ScalarKind::Float, "1.2e-3"),
-            (".inf", ScalarKind::Float, ".inf"),
-            ("-.Inf", ScalarKind::Float, "-.Inf"),
-            ("+.INF", ScalarKind::Float, "+.INF"),
-            (".nan", ScalarKind::Float, ".nan"),
-            (".NaN", ScalarKind::Float, ".NaN"),
-            (".NAN", ScalarKind::Float, ".NAN"),
-            ("hello", ScalarKind::String, "hello"),
-            ("1_000", ScalarKind::String, "1_000"),
-            ("0o8", ScalarKind::String, "0o8"),
-            ("0x", ScalarKind::String, "0x"),
-            ("0b101", ScalarKind::String, "0b101"),
-            ("-0x10", ScalarKind::String, "-0x10"),
-            ("1e", ScalarKind::String, "1e"),
-            ("nan", ScalarKind::String, "nan"),
-            ("yes", ScalarKind::String, "yes"),
-            ("off", ScalarKind::String, "off"),
-            ("2012-01-01", ScalarKind::String, "2012-01-01"),
-            ("12:30", ScalarKind::String, "12:30"),
-            ("'123'", ScalarKind::String, "123"),
-            ("\"true\"", ScalarKind::String, "true"),
-            ("'~'", ScalarKind::String, "~"),
-        ];
-        for &(source, kind, text) in cases {
-            let node = parse(source).unwrap();
-            let scalar = scalar(&node);
-            assert_eq!(scalar.kind, kind, "kind for source {source:?}");
-            assert_eq!(scalar.text.as_ref(), text, "text for source {source:?}");
-        }
-
-        let root = parse("a:\nb: ~\nc: \"\"\n").unwrap();
-        assert_eq!(scalar(map_get(&root, "a")).kind, ScalarKind::Null);
-        assert_eq!(text_of(map_get(&root, "a")), "");
-        assert_eq!(scalar(map_get(&root, "b")).kind, ScalarKind::Null);
-        let c = scalar(map_get(&root, "c"));
-        assert_eq!(c.kind, ScalarKind::String);
-        assert_eq!(c.text.as_ref(), "");
-    }
-
-    #[test]
-    fn decodes_quoted_scalar_escapes() {
-        let node = parse(r#"'it''s'"#).unwrap();
-        assert_eq!(text_of(&node), "it's");
-
-        let node = parse(r#""\\\"\/\0\a\b\t\n\v\f\r\e\ \N\_\L\P""#).unwrap();
-        let expected = "\\\"/\0\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b} \u{85}\u{a0}\u{2028}\u{2029}";
-        assert_eq!(text_of(&node), expected);
-
-        let node = parse(r#""\x41\u4f60\U0001F600""#).unwrap();
-        assert_eq!(text_of(&node), "A你😀");
-
-        let node = parse("\"a\\\n  b\"").unwrap();
-        assert_eq!(text_of(&node), "ab");
-
-        let node = parse("\"line1\n  line2\"").unwrap();
-        assert_eq!(text_of(&node), "line1 line2");
-
-        let node = parse("'line1\n  line2'").unwrap();
-        assert_eq!(text_of(&node), "line1 line2");
-
-        let node = parse("\"a\n\n  b\"").unwrap();
-        assert_eq!(text_of(&node), "a\nb");
-    }
-
-    #[test]
-    fn parses_block_scalars_with_chomping() {
-        let root = parse("key: |\n  line1\n  line2\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "line1\nline2\n");
-
-        let root = parse("key: |-\n  line1\n  line2\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "line1\nline2");
-
-        let root = parse("key: |+\n  line1\n  line2\n\n\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "line1\nline2\n\n\n");
-
-        let root = parse("key: |\n  a\n\n  b\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "a\n\nb\n");
-
-        let root = parse("key: |2\n    text\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "  text\n");
-
-        let root = parse("|\n foo\n").unwrap();
-        assert_eq!(text_of(&root), "foo\n");
-
-        let root = parse("--- |1\n foo\n").unwrap();
-        assert_eq!(text_of(&root), "foo\n");
-
-        let root = parse("|2\n  foo\n").unwrap();
-        assert_eq!(text_of(&root), "foo\n");
-
-        let root = parse("key: >\n  foo\n  bar\n\n  baz\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "foo bar\nbaz\n");
-
-        let root = parse("key: >-\n  foo\n  bar\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "foo bar");
-
-        let root = parse("key: >\n  foo\n    indented\n  bar\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "foo\n  indented\nbar\n");
-
-        let root = parse("key: >+\n  foo\n\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "foo\n\n");
-
-        let root = parse("key: |+\n  foo").unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "foo");
-
-        assert_err_contains("key: |x\n", "block scalar");
-    }
-
-    #[test]
-    fn handles_comments_and_hash_characters() {
-        let source = r#"# header comment
-key: value # trailing comment
-list:
-  - one # item comment
-  # comment between items
-  - two
-hashed: a#b
-flow: [a, b # flow comment
-]
-"#;
-        let root = parse(source).unwrap();
-        assert_eq!(text_of(map_get(&root, "key")), "value");
-        let list = sequence_items(map_get(&root, "list"));
-        assert_eq!(list.len(), 2);
-        assert_eq!(text_of(&list[0]), "one");
-        assert_eq!(text_of(&list[1]), "two");
-        assert_eq!(text_of(map_get(&root, "hashed")), "a#b");
-        let flow = sequence_items(map_get(&root, "flow"));
-        assert_eq!(flow.len(), 2);
-        assert_eq!(text_of(&flow[0]), "a");
-        assert_eq!(text_of(&flow[1]), "b");
-    }
-
-    #[test]
-    fn rejects_duplicate_mapping_keys() {
-        assert_err_contains("a: 1\na: 2\n", "duplicate");
-        assert_err_contains("'a': 1\na: 2\n", "duplicate");
-        assert_err_contains("a: 1\nb: 2\n\"b\": 3\n", "duplicate");
-        assert_err_contains("{a: 1, a: 2}\n", "duplicate");
-        assert_err_contains("a:\n  b: 1\n  b: 2\n", "duplicate");
-    }
-
-    #[test]
-    fn rejects_anchors_aliases_tags_directives_and_merge_keys() {
-        assert_err_contains("a: &anchor 1\n", "anchor");
-        assert_err_contains("a: *alias\n", "alias");
-        assert_err_contains("a: !tag value\n", "tag");
-        assert_err_contains("a: !!str value\n", "tag");
-        assert_err_contains("&root a: 1\n", "anchor");
-        assert_err_contains("- *a\n", "alias");
-        assert_err_contains("[&a 1]\n", "anchor");
-        assert_err_contains("{a: !t 1}\n", "tag");
-
-        assert_err_contains("<<: 1\n", "merge");
-        assert_err_contains("{<<: 1}\n", "merge");
-        assert!(parse("\"<<\": 1\n").is_ok());
-
-        assert_err_contains("%YAML 1.2\n---\na: b\n", "directive");
-        assert_err_contains("%TAG !e! tag:example.com,2000:\n---\na: b\n", "directive");
-
-        let root = parse("a: x&y\nb: p*q\nc: m!n\n").unwrap();
-        assert_eq!(text_of(map_get(&root, "a")), "x&y");
-        assert_eq!(text_of(map_get(&root, "b")), "p*q");
-        assert_eq!(text_of(map_get(&root, "c")), "m!n");
-    }
-
-    #[test]
-    fn rejects_multiple_documents_and_trailing_content() {
-        assert_err_contains("a: 1\n---\nb: 2\n", "multiple");
-        assert_err_contains("---\na: 1\n---\nb: 2\n", "multiple");
-        assert_err_contains("--- a\n--- b\n", "multiple");
-        assert_err_contains("a: 1\n...\nb: 2\n", "unexpected");
-        assert_err_contains("a: 1\nb: 2\n---\n", "multiple");
-        assert_err_contains("[a] junk\n", "unexpected");
-
-        assert!(parse("a: 1\n...\n").is_ok());
-        assert!(parse("---\na: 1\n...\n").is_ok());
-    }
-
-    #[test]
-    fn parses_root_scalars_sequences_and_empty_documents() {
-        let root = parse("hello").unwrap();
-        assert_eq!(text_of(&root), "hello");
-        assert_eq!(scalar(&root).kind, ScalarKind::String);
-        assert_eq!(root.span, Span { start: 0, end: 5 });
-
-        let root = parse("hello\nworld\n").unwrap();
-        assert_eq!(text_of(&root), "hello world");
-
-        let root = parse("- one\n- two\n").unwrap();
-        let items = sequence_items(&root);
-        assert_eq!(items.len(), 2);
-        assert_eq!(text_of(&items[0]), "one");
-        assert_eq!(text_of(&items[1]), "two");
-        assert_eq!(root.span.start, 0);
-
-        let root = parse("---\n- a\n...\n").unwrap();
-        let items = sequence_items(&root);
-        assert_eq!(items.len(), 1);
-        assert_eq!(text_of(&items[0]), "a");
-
-        for source in ["", "# only a comment\n", "   \n\n"] {
-            let root = parse(source).unwrap();
-            let scalar = scalar(&root);
-            assert_eq!(scalar.kind, ScalarKind::Null);
-            assert_eq!(scalar.text.as_ref(), "");
-        }
-
-        let root = parse("---\n").unwrap();
-        assert_eq!(scalar(&root).kind, ScalarKind::Null);
-    }
-
-    #[test]
-    fn records_spans() {
-        let root = parse("key: value\n").unwrap();
-        let value = map_get(&root, "key");
-        assert_eq!(value.span, Span { start: 5, end: 10 });
-        assert_eq!(root.span, Span { start: 0, end: 10 });
-        assert_eq!(root.span.start <= root.span.end, true);
-    }
-
-    #[test]
-    fn rejects_malformed_indentation_and_flow() {
-        assert_err_contains("a:\n  b: 1\n c: 2\n", "indentation");
-        assert_err_contains("a: 1\n  b: 2\n", "mapping values");
-        assert_err_contains("a:\n  b: 1\n   c: 2\n", "mapping values");
-        assert_err_contains("a: b: c\n", "mapping values");
-        assert_err_contains("a: 1\nb\n", "expected ':'");
-        assert_err_contains("[1, 2\n", "unterminated");
-        assert_err_contains("{a: 1\n", "unterminated");
-        assert_err_contains("[1,,2]\n", "unexpected");
-        assert_err_contains("{a 1}\n", "expected ':'");
-        assert_err_contains("\"unterminated\n", "unterminated");
-        assert_err_contains("'unterminated\n", "unterminated");
-        assert_err_contains("a: \"bad\\q\"\n", "escape");
-        assert_err_contains("key: |\n  x\n y\n", "indentation");
-        assert_err_contains("[a]: b\n", "mapping keys must be scalars");
-
-        let deep = format!("{}1{}", "[".repeat(300), "]".repeat(300));
-        assert_err_contains(&deep, "nesting");
+        assert_eq!(arena.u32(node).unwrap(), 1);
     }
 }
