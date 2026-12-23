@@ -33,7 +33,7 @@ use std::collections::HashSet;
 
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryCodec, RegistryContext, RegistryId, RegistryType};
+use ccineud_resources::registry::{RegistryCodec, RegistryId, RegistryType};
 
 use crate::expression::{Expected, Function, Scope, Type};
 use crate::load::ContentContext;
@@ -529,7 +529,7 @@ impl RegistryType for ElementMeta {
 /// Encodes the internal networks through [`PortDef::sorted_nets`] so the byte
 /// form does not depend on hash iteration order.
 
-impl<C: RegistryContext + ContentContext + RegistryCodec<TagDef> + ?Sized> Decode<C>
+impl<C: ContentContext + RegistryCodec<TagDef> + RegistryCodec<L10nKey> + ?Sized> Decode<C>
     for ElementDef
 {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {

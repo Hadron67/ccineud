@@ -19,7 +19,7 @@
 //! direction of the main port; unmerged ports keep their own anchors.
 
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryContext, RegistryId, RegistryType};
+use ccineud_resources::registry::{RegistryId, RegistryType};
 use ccineud_resources::shape::SymbolShape;
 use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
@@ -49,7 +49,7 @@ impl RegistryType for SymbolShapeEntry {
 /// evaluated and formatted. The expression language therefore never
 /// concatenates strings by itself.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(decode_where = C: Scope)]
 pub enum TextPart {
     /// Literal text.
     Literal(Str),
@@ -104,7 +104,7 @@ pub struct PortGroupDef {
 
 /// One single-line diagram model of a [`crate::registry::ResourcePack`].
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(decode_where = C: Scope)]
 #[codec(check = self.check_decode())]
 pub struct OneLineModelDef {
     /// Drawing table slot of this model's [`SymbolShape`].

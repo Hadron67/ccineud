@@ -23,7 +23,7 @@ use ccineud_codec_macros::{
     Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
     SemanticHash as DeriveSemanticHash,
 };
-use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryContext, RegistryType};
+use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryType};
 use ccineud_util::math::{Rgba, Vec2};
 use ccineud_util::palette::PalettedContainerElem;
 
@@ -31,9 +31,7 @@ use crate::registry::tag::TagSet;
 
 use ccineud_resources::registry::RegistryBuildError;
 
-use crate::load::BehaviorContext;
-
-use super::{L10nKey, RegistryKey};
+use super::{BehaviorPack, L10nKey, RegistryKey};
 
 /// One terrain type.
 ///
@@ -95,7 +93,7 @@ impl TileId {
 ///
 /// States of all tile types are numbered consecutively; [`TileRegistry::resolve`]
 /// maps a state id back to its tile type and variant index.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TileStateId(u32);
 
 impl TileStateId {
@@ -107,6 +105,89 @@ impl TileStateId {
     /// Raw index.
     pub const fn index(self) -> u32 {
         self.0
+    }
+}
+
+/// Per-context representation of one [`TileStateId`].
+///
+/// The default implementation is the flat state number used by the unit
+/// context. A context carrying content tile tables writes a stable tile key and
+/// variant instead and resolves them back through its table.
+pub trait TileCodec {
+    /// Encodes one tile state.
+    fn encode_tile_state<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        state: TileStateId,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.u32(state.index())
+    }
+
+    /// Decodes one tile state.
+    fn decode_tile_state<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<TileStateId, CodecError<D::Source>> {
+        Ok(TileStateId::new(decoder.u32()?))
+    }
+}
+
+impl TileCodec for () {}
+
+impl<C: TileCodec + ?Sized> Encode<C> for TileStateId {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        ctx.encode_tile_state(encoder, *self)
+    }
+}
+
+impl<C: TileCodec + ?Sized> Decode<C> for TileStateId {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        ctx.decode_tile_state(decoder)
+    }
+}
+
+impl TileCodec for BehaviorPack {
+    fn encode_tile_state<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        state: TileStateId,
+    ) -> Result<(), CodecError<E::Source>> {
+        let (key, variant) = self.tiles.state_key_variant(state).ok_or_else(|| {
+            CodecError::unsupported(format!(
+                "tile state {} is not in the behavior pack",
+                state.index()
+            ))
+        })?;
+        encoder.begin_seq(2)?;
+        encoder.str(key)?;
+        encoder.u32(variant)?;
+        encoder.end_seq()
+    }
+
+    fn decode_tile_state<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<TileStateId, CodecError<D::Source>> {
+        let len = decoder.begin_seq()?;
+        if len != 2 {
+            return Err(CodecError::invalid(
+                "tile state entry must contain a key and a variant",
+            ));
+        }
+        let key = decoder.str()?;
+        let variant = decoder.u32()?;
+        decoder.end_seq()?;
+        self.tiles
+            .state_by_key_variant(&key, variant)
+            .ok_or_else(|| {
+                CodecError::unsupported(format!(
+                    "tile `{key}` variant {variant} is not in the behavior pack"
+                ))
+            })
     }
 }
 
@@ -147,7 +228,6 @@ pub struct TileState {
 #[derive(
     Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode, DeriveComputed, DeriveSemanticHash,
 )]
-#[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct TileRegistry {
     /// Definitions in stable-key order.
@@ -445,7 +525,7 @@ impl TileRegistry {
     }
 }
 
-impl<C: ?Sized> Encode<C> for TileSource {
+impl<C: TileCodec + ?Sized> Encode<C> for TileSource {
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
@@ -466,54 +546,16 @@ impl<C: ?Sized> Encode<C> for TileSource {
     }
 }
 
-impl Decode<()> for TileSource {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut ()) -> Result<Self, CodecError<D::Source>> {
+impl<C: TileCodec + ?Sized> Decode<C> for TileSource {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         Decoder::begin_enum(decoder, "TileSource")?;
         if Decoder::variant(decoder, "fixed")?.is_some() {
-            let state = decoder.decode::<TileStateId, ()>(ctx)?;
+            let state = decoder.decode::<TileStateId, C>(ctx)?;
             Decoder::end_enum(decoder)?;
             return Ok(TileSource::Fixed(state));
         }
         if Decoder::variant(decoder, "procedural")?.is_some() {
-            let seed = decoder.decode::<u64, ()>(ctx)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(TileSource::Procedural { seed });
-        }
-        Decoder::end_enum(decoder)?;
-        Err(CodecError::invalid("unknown TileSource variant"))
-    }
-}
-
-impl Decode<BehaviorContext> for TileSource {
-    fn decode<D: Decoder>(
-        decoder: &mut D,
-        ctx: &mut BehaviorContext,
-    ) -> Result<Self, CodecError<D::Source>> {
-        Decoder::begin_enum(decoder, "TileSource")?;
-        if Decoder::variant(decoder, "fixed")?.is_some() {
-            Decoder::begin_struct(decoder, "Fixed")?;
-            if !Decoder::field(decoder, "key")? {
-                return Err(CodecError::invalid("missing field `key`"));
-            }
-            let key = decoder.decode::<RegistryKey<TileDef>, BehaviorContext>(ctx)?;
-            if !Decoder::field(decoder, "variant")? {
-                return Err(CodecError::invalid("missing field `variant`"));
-            }
-            let variant = decoder.decode::<u32, BehaviorContext>(ctx)?;
-            Decoder::end_struct(decoder)?;
-            let state = ctx
-                .tile_state(key.as_str(), variant)
-                .map_err(CodecError::invalid)?;
-            Decoder::end_enum(decoder)?;
-            return Ok(TileSource::Fixed(state));
-        }
-        if Decoder::variant(decoder, "procedural")?.is_some() {
-            Decoder::begin_struct(decoder, "Procedural")?;
-            if !Decoder::field(decoder, "seed")? {
-                return Err(CodecError::invalid("missing field `seed`"));
-            }
-            let seed = decoder.decode::<u64, BehaviorContext>(ctx)?;
-            Decoder::end_struct(decoder)?;
+            let seed = decoder.decode::<u64, C>(ctx)?;
             Decoder::end_enum(decoder)?;
             return Ok(TileSource::Procedural { seed });
         }

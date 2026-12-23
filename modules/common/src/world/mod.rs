@@ -75,9 +75,9 @@ use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
 use crate::registry::param::ParamDef;
 use crate::registry::tag::TagDef;
-use crate::registry::tile::{MapPreset, TileSource, TileStateId};
+use crate::registry::tile::{MapPreset, TileCodec, TileSource, TileStateId};
 use crate::registry::BehaviorPack;
-use ccineud_resources::registry::{RegistryCodec, RegistryContext, RegistryId, RegistryType};
+use ccineud_resources::registry::{RegistryCodec, RegistryId, RegistryType};
 
 use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 
@@ -366,7 +366,7 @@ pub struct WorldData {
 /// states stay flat state numbers. [`RawContext`] adds a borrowed behavior pack
 /// to the same representation for world-level non-stable codecs. [`StableContext`]
 /// writes registry keys, parameter names and stable tile references instead.
-pub trait WorldCodecContext: RegistryContext {
+pub trait WorldCodecContext {
     /// Whether this context writes and reads the stable save representation.
     fn is_stable(&self) -> bool {
         false
@@ -453,16 +453,9 @@ impl<'a> RawContext<'a> {
     }
 }
 
-impl RegistryContext for RawContext<'_> {
-    fn decode_registry_key<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        <() as RegistryContext>::decode_registry_key::<D>(&mut (), decoder)
-    }
-}
-
 impl<T: RegistryType> RegistryCodec<T> for RawContext<'_> {}
+
+impl TileCodec for RawContext<'_> {}
 
 impl WorldCodecContext for RawContext<'_> {
     fn behavior_pack(&self) -> Option<&BehaviorPack> {
@@ -482,15 +475,6 @@ impl<'a> StableContext<'a> {
     /// Wraps the behavior pack that supplies the stable keys.
     pub fn new(pack: &'a BehaviorPack) -> StableContext<'a> {
         StableContext { pack }
-    }
-}
-
-impl RegistryContext for StableContext<'_> {
-    fn decode_registry_key<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        Ok(decoder.str()?.into_boxed_str())
     }
 }
 
@@ -532,6 +516,23 @@ impl_stable_registry_codec!(ElementDef, element_def);
 impl_stable_registry_codec!(LineDef, line_def);
 impl_stable_registry_codec!(TagDef, tag);
 impl_stable_registry_codec!(MapPreset, map_preset);
+
+impl TileCodec for StableContext<'_> {
+    fn encode_tile_state<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        state: TileStateId,
+    ) -> Result<(), CodecError<E::Source>> {
+        <BehaviorPack as TileCodec>::encode_tile_state(self.pack, encoder, state)
+    }
+
+    fn decode_tile_state<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<TileStateId, CodecError<D::Source>> {
+        <BehaviorPack as TileCodec>::decode_tile_state(self.pack, decoder)
+    }
+}
 
 impl WorldCodecContext for StableContext<'_> {
     fn is_stable(&self) -> bool {
