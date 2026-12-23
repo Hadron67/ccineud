@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use ccineud_codec::{Decode, Decoder, Error as CodecError, ErrorKind};
 
-use crate::error::{Location, PackError};
+use crate::error::{ErrorLocation, Location, PackError};
 use crate::yaml_legacy::{NodeKind as YamlNodeKind, ParsedNode, ScalarKind, Span};
 use crate::zip::{Archive, Limits, ZipError};
 
@@ -989,7 +989,7 @@ impl<'a> YamlDecoder<'a> {
         chain: &[Box<str>],
     ) -> CodecError<PackError> {
         if pack.location.is_none() {
-            pack.location = Some(self.loader.location(node));
+            pack.location = Some(ErrorLocation::from(self.loader.location(node)));
         }
         if !chain.is_empty() {
             pack.prepend_chain(chain);
@@ -1007,7 +1007,7 @@ impl<'a> YamlDecoder<'a> {
         match source {
             Some(mut pack) => {
                 if pack.location.is_none() {
-                    pack.location = Some(self.loader.location(node));
+                    pack.location = Some(ErrorLocation::from(self.loader.location(node)));
                     if !chain.is_empty() {
                         pack.prepend_chain(chain);
                     }

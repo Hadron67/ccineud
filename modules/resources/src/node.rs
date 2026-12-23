@@ -21,6 +21,11 @@ impl NodeId {
     pub const fn index(self) -> u32 {
         self.0
     }
+
+    /// Arena id of a node at `index`.
+    pub(crate) const fn from_index(index: u32) -> NodeId {
+        NodeId(index)
+    }
 }
 
 /// Kind discriminant of one node.
@@ -486,6 +491,30 @@ impl NodeArena {
     #[allow(dead_code)]
     pub(crate) fn push_glb(&mut self, span: SourceSpan, glb: Glb) -> NodeId {
         self.push(span, Value::Glb(Box::new(glb)))
+    }
+
+    /// Replaces the text of a string node while archive loading rewrites
+    /// escaped references.
+    pub(crate) fn set_str(&mut self, node: NodeId, text: Box<str>) {
+        if let Value::Str(slot) = &mut self.nodes[node.0 as usize].value {
+            *slot = text;
+        }
+    }
+
+    /// Replaces one item of a sequence while archive loading inlines file
+    /// references.
+    pub(crate) fn set_sequence_item(&mut self, node: NodeId, index: usize, item: NodeId) {
+        if let Value::Seq(items) = &mut self.nodes[node.0 as usize].value {
+            items[index] = item;
+        }
+    }
+
+    /// Replaces one value of a record while archive loading inlines file
+    /// references.
+    pub(crate) fn set_record_value(&mut self, node: NodeId, index: usize, value: NodeId) {
+        if let Value::Records(entries) = &mut self.nodes[node.0 as usize].value {
+            entries[index].1 = value;
+        }
     }
 }
 
