@@ -53,6 +53,14 @@ fn rejected_types_and_attributes_fail_to_compile() {
         ("skip_without_default.rs", "Default"),
         ("check_not_result.rs", "mismatched types"),
         ("duplicate_check.rs", "duplicate `codec(check)` option"),
+        (
+            "computed_other_field.rs",
+            "cannot find value `first` in this scope",
+        ),
+        (
+            "computed_binding_decode.rs",
+            "must implement `Decode` manually",
+        ),
     ];
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (name, expected) in cases {

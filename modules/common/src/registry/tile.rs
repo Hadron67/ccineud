@@ -16,9 +16,14 @@
 //! terrain initialization is configured, and a [`MapPreset`] bundles a named set
 //! of finite regions for the "new document" menu.
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryContext, RegistryType};
+use ccineud_codec::{
+    Decode, Decoder, Encode, Encoder, Error as CodecError, SemanticHash, SemanticHasher,
+};
+use ccineud_codec_macros::{
+    Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
+    SemanticHash as DeriveSemanticHash,
+};
+use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryContext, RegistryType};
 use ccineud_util::math::{Rgba, Vec2};
 use ccineud_util::palette::PalettedContainerElem;
 
@@ -35,7 +40,7 @@ use super::{L10nKey, RegistryKey};
 /// The stable key of the entry is its identifier (for example `tile.grassland`);
 /// `tile_states` is the number of visual variants the generator may pick from for
 /// one tile. A tile type with zero states is a content error.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct TileDef {
     /// Displayed name.
     pub display_name: RegistryKey<L10nKey>,
@@ -117,6 +122,12 @@ impl PalettedContainerElem for TileStateId {
     }
 }
 
+impl SemanticHash for TileStateId {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.0.semantic_hash(state);
+    }
+}
+
 /// A state id resolved back to its tile type and variant.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TileState {
@@ -128,18 +139,36 @@ pub struct TileState {
 
 /// The immutable, deterministic table of tile types and their state ranges.
 ///
-/// Invariants: entries are sorted by stable key; `TileId(index)` is the entry at
-/// that position; `first_state` values are strictly ascending and the state range
-/// of an entry is exactly `def.tile_states` long.
-#[derive(Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
+/// Only `defs` is stored and encoded; `tiles` is derived from it in declaration
+/// order and rebuilt after decoding. Invariants: entries are sorted by stable
+/// key; `TileId(index)` is the entry at that position; `first_state` values are
+/// strictly ascending and the state range of an entry is exactly
+/// `def.tile_states` long.
+#[derive(
+    Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode, DeriveComputed, DeriveSemanticHash,
+)]
 #[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct TileRegistry {
-    /// Entries in stable-key order.
+    /// Definitions in stable-key order.
+    defs: Registry<TileDef>,
+    /// Entries rebuilt from the definitions.
+    #[codec(computed = tile_entries(&defs))]
     tiles: Vec<RegisteredTile>,
 }
 
 impl TileRegistry {
+    /// Rebuilds the shared value from its definitions and runs the semantic
+    /// check; handwritten loaders use this instead of reconstructing the
+    /// derived entries themselves.
+    pub(crate) fn finish(defs: Registry<TileDef>) -> Result<TileRegistry, RegistryBuildError> {
+        let value = TileRegistry::compute_fields(defs).map_err(RegistryBuildError::Invalid)?;
+        value
+            .check_decode()
+            .map_err(|message| RegistryBuildError::Invalid(Box::from(message)))?;
+        Ok(value)
+    }
+
     /// Number of registered tile types.
     pub fn len(&self) -> usize {
         self.tiles.len()
@@ -218,6 +247,32 @@ impl TileRegistry {
     }
 }
 
+/// Rebuilds the entries, handles and contiguous state ranges of one
+/// definitions table; keys are already sorted and unique in the registry.
+fn tile_entries(defs: &Registry<TileDef>) -> Result<Vec<RegisteredTile>, Box<str>> {
+    let mut tiles = Vec::with_capacity(defs.len());
+    let mut first_state = 0u32;
+    for (id, def) in defs.iter() {
+        let key = defs
+            .key_of(id)
+            .ok_or_else(|| Box::from("tile table entry has no key"))?;
+        if def.tile_states == 0 {
+            return Err(Box::from("a tile type declares no visual states"));
+        }
+        let next = first_state
+            .checked_add(def.tile_states)
+            .ok_or_else(|| Box::from("the tile state count overflows u32"))?;
+        tiles.push(RegisteredTile {
+            key: Box::from(key),
+            def: def.clone(),
+            id: TileId::new(id.index()),
+            first_state: TileStateId::new(first_state),
+        });
+        first_state = next;
+    }
+    Ok(tiles)
+}
+
 /// Collects tile types by stable key and seals them into a [`TileRegistry`].
 ///
 /// Like the generic registry builder, handles only exist after `finish`: it sorts
@@ -262,45 +317,11 @@ impl TileRegistryBuilder {
     /// The state count must not overflow `u32`; a table that large is a content
     /// error rather than a wrapping range.
     pub fn finish(self) -> Result<TileRegistry, RegistryBuildError> {
-        let mut entries = self.entries;
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        for entry in &entries {
-            if entry.0.is_empty() {
-                return Err(RegistryBuildError::EmptyKey);
-            }
+        let mut builder = RegistryBuilder::with_capacity(self.entries.len());
+        for (key, def) in self.entries {
+            builder.add(&key, def);
         }
-        for pair in entries.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(RegistryBuildError::DuplicateKey(pair[0].0.clone()));
-            }
-        }
-        if entries.iter().any(|entry| entry.1.tile_states == 0) {
-            return Err(RegistryBuildError::Invalid(
-                "a tile type declares no visual states",
-            ));
-        }
-
-        let mut tiles = Vec::with_capacity(entries.len());
-        let mut first_state = 0u32;
-        for (index, (key, def)) in entries.into_iter().enumerate() {
-            let id = u32::try_from(index)
-                .map(TileId::new)
-                .map_err(|_| RegistryBuildError::Invalid("too many tile types"))?;
-            let next =
-                first_state
-                    .checked_add(def.tile_states)
-                    .ok_or(RegistryBuildError::Invalid(
-                        "the tile state count overflows u32",
-                    ))?;
-            tiles.push(RegisteredTile {
-                key,
-                def,
-                id,
-                first_state: TileStateId::new(first_state),
-            });
-            first_state = next;
-        }
-        Ok(TileRegistry { tiles })
+        TileRegistry::finish(builder.finish()?)
     }
 }
 

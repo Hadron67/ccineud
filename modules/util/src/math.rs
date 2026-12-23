@@ -9,7 +9,9 @@
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
 
 /// Scalar type the metric helpers ([`Vec2::length`], [`Vec2::lerp`], …) are
 /// generic over.
@@ -58,7 +60,18 @@ impl Scalar for f64 {
 /// terrain region coordinates; the operations that need a metric are only
 /// implemented for [`Scalar`] types.
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveDecode,
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    DeriveEncode,
+    DeriveDecode,
+    DeriveSemanticHash,
 )]
 pub struct Vec2<T> {
     /// East component.
@@ -184,7 +197,9 @@ impl<T: Copy + Sub<Output = T>> SubAssign for Vec2<T> {
 
 /// An axis-aligned rectangle in the symbol plane, used as the hit box of one
 /// single-line symbol variant.
-#[derive(Copy, Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash,
+)]
 pub struct Rect {
     /// Lower-left corner.
     pub min: Vec2<f32>,
@@ -222,7 +237,9 @@ impl Rect {
 }
 
 /// Straight non-premultiplied RGBA colour; render-facing data only.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode, DeriveSemanticHash,
+)]
 pub struct Rgba {
     /// Red channel.
     pub r: u8,

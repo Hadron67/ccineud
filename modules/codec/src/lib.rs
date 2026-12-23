@@ -35,6 +35,27 @@ pub mod binary;
 pub mod bytes;
 mod impls;
 pub mod map;
+pub mod semantic;
+
+/// Byte sink of a semantic hash.
+pub trait SemanticHasher {
+    /// Folds one byte slice into the state.
+    fn write(&mut self, bytes: &[u8]);
+}
+
+/// A value with a backend-independent semantic hash.
+///
+/// Implementations fold the semantic value of the type without consulting an
+/// [`Encoder`], a [`Decoder`] or a context. Structs fold their fields in
+/// declaration order and skip `computed` fields, enums fold the variant
+/// declaration index followed by the payload fields, sequences fold their
+/// length followed by the items, options fold a presence marker, and floats
+/// fold their IEEE bit pattern with `-0.0` normalized to `0.0`. Lengths are
+/// little-endian `u64` values.
+pub trait SemanticHash {
+    /// Folds the semantic value of `self` into `state`.
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H);
+}
 
 /// Category of a codec failure.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

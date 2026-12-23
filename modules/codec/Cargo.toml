@@ -8,3 +8,6 @@ license.workspace = true
 
 [lib]
 name = "ccineud_codec"
+
+[dev-dependencies]
+ccineud-codec-macros = { path = "../codec-macros" }
