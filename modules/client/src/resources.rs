@@ -197,8 +197,9 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use ccineud_common::load::{decode_behavior_pack, BehaviorContext};
+    use ccineud_common::manifest::BehaviorManifest;
     use ccineud_common::registry::BehaviorPack;
+    use ccineud_resources::archive::NodeTree;
     use ccineud_resources::zip::write_stored;
 
     use ccineud_common::load::ResourceContext;
@@ -243,19 +244,10 @@ mod tests {
 
     fn behavior_pack() -> BehaviorPack {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/behavior");
-        let manifest = b"tag: \"@file:tags.yml\"\ntiles: \"@file:tiles.yml\"\nmap_preset: \"@file:presets.yml\"\nelement_def: \"@file:elements.yml\"\nline_def: \"@file:lines.yml\"\n";
-        let bytes = pack_entries(&root, Some(("pack.yml", manifest.to_vec())));
-        let mut loader = Loader::new(
-            &bytes,
-            Limits {
-                max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
-                max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
-            },
-        )
-        .expect("behavior archive is valid");
-        let node = loader.pack_root().expect("manifest exists");
-        let mut context = BehaviorContext::new();
-        decode_behavior_pack(&mut loader, node, &mut context).expect("behavior pack loads")
+        let bytes = pack_entries(&root, None);
+        let tree = NodeTree::load(&bytes).expect("behavior archive is valid");
+        let manifest = BehaviorManifest::load(&tree.root()).expect("manifest exists");
+        BehaviorPack::load(&manifest.record).expect("behavior pack loads")
     }
 
     fn resource_archive() -> Box<[u8]> {

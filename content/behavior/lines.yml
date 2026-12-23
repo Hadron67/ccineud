@@ -1,6 +1,6 @@
 line.overhead:
-  name: "@key:l10n.line.overhead.name"
-  desc: "@key:l10n.line.overhead.desc"
+  name: "l10n.line.overhead.name"
+  desc: "l10n.line.overhead.desc"
   tags: []
   params: []
   outputs: []

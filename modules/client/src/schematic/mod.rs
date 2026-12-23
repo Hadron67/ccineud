@@ -764,9 +764,7 @@ mod tests {
     use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
@@ -846,7 +844,6 @@ mod tests {
             lines.add("line.test", line);
         }
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
