@@ -259,9 +259,7 @@ mod tests {
     use crate::registry::param::ParamDef;
     use crate::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use crate::registry::tag::TagSet;
-    use crate::registry::{
-        BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack};
 
     fn param(name: &'static str, typ: Type) -> ParamDef {
         ParamDef {
@@ -307,7 +305,7 @@ mod tests {
 
     fn one_line(params: Vec<ModelParam>, ports: usize) -> OneLineModelDef {
         OneLineModelDef {
-            drawing: RegistryId::new(0),
+            drawing: ccineud_resources::shape::SymbolShape::default(),
             labels: Vec::new(),
             ports: (0..ports)
                 .map(|index| SymbolPort {
@@ -329,7 +327,7 @@ mod tests {
 
     fn model(params: Vec<ModelParam>, ports: usize, waypoints: usize) -> Model3DDef {
         Model3DDef {
-            geometry: RegistryId::new(0),
+            geometry: ccineud_resources::geometry::ModelGeometry::default(),
             port_defs: Vec::new(),
             external_ports: (0..ports)
                 .map(|index| ModelPortId::new(index as u16))
@@ -379,7 +377,6 @@ mod tests {
             model_builder.add(key, value);
         }
         let behavior = BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: Default::default(),
@@ -393,8 +390,6 @@ mod tests {
             element_meta: meta_builder.finish().expect("unique meta keys"),
             one_line_model: one_line_builder.finish().expect("unique one-line keys"),
             model: model_builder.finish().expect("unique model keys"),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         };
         (behavior, resources)
     }

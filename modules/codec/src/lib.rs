@@ -10,7 +10,12 @@
 //! Records are opened with [`Encoder::begin_struct`], declared field by field
 //! with [`Encoder::field`], and closed with [`Encoder::end_struct`]. Sequences
 //! carry their item count in [`Encoder::begin_seq`] and every item ends with
-//! [`Encoder::end_seq`]. Enums declare a variant with its declaration index and
+//! [`Encoder::end_seq`]. Maps are opened with [`Encoder::begin_map`], declare
+//! each string key with the same [`Encoder::field`] call, and are closed with
+//! [`Encoder::end_map`]; decoders get the entry count from
+//! [`Decoder::begin_map`], read one key at a time with
+//! [`Decoder::next_entry`] before each value, and close with
+//! [`Decoder::end_map`]. Enums declare a variant with its declaration index and
 //! name through [`Encoder::variant`]; a payload may follow, and
 //! [`Encoder::end_enum`] closes the value. Decoders query a supported variant
 //! by name with [`Decoder::variant`] and receive its declaration index when it
@@ -29,6 +34,28 @@ use std::fmt;
 pub mod binary;
 pub mod bytes;
 mod impls;
+pub mod map;
+pub mod semantic;
+
+/// Byte sink of a semantic hash.
+pub trait SemanticHasher {
+    /// Folds one byte slice into the state.
+    fn write(&mut self, bytes: &[u8]);
+}
+
+/// A value with a backend-independent semantic hash.
+///
+/// Implementations fold the semantic value of the type without consulting an
+/// [`Encoder`], a [`Decoder`] or a context. Structs fold their fields in
+/// declaration order and skip `computed` fields, enums fold the variant
+/// declaration index followed by the payload fields, sequences fold their
+/// length followed by the items, options fold a presence marker, and floats
+/// fold their IEEE bit pattern with `-0.0` normalized to `0.0`. Lengths are
+/// little-endian `u64` values.
+pub trait SemanticHash {
+    /// Folds the semantic value of `self` into `state`.
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H);
+}
 
 /// Category of a codec failure.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -49,33 +76,17 @@ pub struct Error<E> {
     kind: ErrorKind,
     message: Box<str>,
     source: Option<E>,
+    location: Option<usize>,
 }
 
 impl<E> Error<E> {
-    /// Rebuilds an error from its category, description and backend detail.
-    pub fn from_parts(
-        kind: ErrorKind,
-        message: impl Into<Box<str>>,
-        source: Option<E>,
-    ) -> Error<E> {
-        Error {
-            kind,
-            message: message.into(),
-            source,
-        }
-    }
-
-    /// Splits the error into its category, description and backend detail.
-    pub fn into_parts(self) -> (ErrorKind, Box<str>, Option<E>) {
-        (self.kind, self.message, self.source)
-    }
-
     /// A failure reported by the backend itself.
     pub fn backend(source: E) -> Error<E> {
         Error {
             kind: ErrorKind::Backend,
             message: Box::from(""),
             source: Some(source),
+            location: None,
         }
     }
 
@@ -85,6 +96,7 @@ impl<E> Error<E> {
             kind: ErrorKind::Backend,
             message: message.into(),
             source: Some(source),
+            location: None,
         }
     }
 
@@ -94,6 +106,7 @@ impl<E> Error<E> {
             kind: ErrorKind::Protocol,
             message: message.into(),
             source: None,
+            location: None,
         }
     }
 
@@ -103,6 +116,7 @@ impl<E> Error<E> {
             kind: ErrorKind::Invalid,
             message: message.into(),
             source: None,
+            location: None,
         }
     }
 
@@ -112,6 +126,7 @@ impl<E> Error<E> {
             kind: ErrorKind::Unsupported,
             message: message.into(),
             source: None,
+            location: None,
         }
     }
 
@@ -138,6 +153,19 @@ impl<E> Error<E> {
     /// Consumes the error and returns its backend-provided source/detail value.
     pub fn into_source(self) -> Option<E> {
         self.source
+    }
+
+    /// Position within the source file as a zero-based byte offset, when known.
+    pub fn location(&self) -> Option<usize> {
+        self.location
+    }
+
+    /// Attaches a source-file byte offset if none is present yet.
+    pub fn with_location(mut self, location: usize) -> Error<E> {
+        if self.location.is_none() {
+            self.location = Some(location);
+        }
+        self
     }
 
     /// Attaches a backend-provided detail if none is present.
@@ -174,6 +202,7 @@ impl<E> Error<E> {
             kind: self.kind,
             message: self.message,
             source: self.source.map(f),
+            location: self.location,
         }
     }
 }
@@ -189,6 +218,9 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
         f.write_str(label)?;
         if !self.message.is_empty() {
             write!(f, ": {}", self.message)?;
+        }
+        if let Some(location) = self.location {
+            write!(f, " (at byte offset {location})")?;
         }
         if let Some(source) = &self.source {
             write!(f, ": {source}")?;
@@ -210,11 +242,25 @@ pub trait Encoder: Sized {
     /// Opens a named record.
     fn begin_struct(&mut self, name: &str) -> Result<(), Error<Self::Source>>;
 
-    /// Declares the next field of the open record; the value follows.
+    /// Declares the next field of the open record or the string key of the
+    /// next map entry; the value follows.
     fn field(&mut self, name: &str) -> Result<(), Error<Self::Source>>;
 
     /// Closes the open record.
     fn end_struct(&mut self) -> Result<(), Error<Self::Source>>;
+
+    /// Opens a map of `len` entries.
+    ///
+    /// Each entry declares its string key with [`Encoder::field`] and writes
+    /// its value next; [`Encoder::end_map`] closes the map.
+    fn begin_map(&mut self, _len: usize) -> Result<(), Error<Self::Source>> {
+        Err(Error::unsupported("this encoder does not support maps"))
+    }
+
+    /// Closes the open map.
+    fn end_map(&mut self) -> Result<(), Error<Self::Source>> {
+        Err(Error::unsupported("this encoder does not support maps"))
+    }
 
     /// Opens a sequence of `len` items.
     fn begin_seq(&mut self, len: usize) -> Result<(), Error<Self::Source>>;
@@ -287,6 +333,24 @@ pub trait Decoder: Sized {
 
     /// Closes the open record, rejecting unconsumed or unknown fields.
     fn end_struct(&mut self) -> Result<(), Error<Self::Source>>;
+
+    /// Opens a map and returns its number of entries.
+    ///
+    /// Each entry reads its key with [`Decoder::next_entry`] before its value;
+    /// [`Decoder::end_map`] closes the map.
+    fn begin_map(&mut self) -> Result<usize, Error<Self::Source>> {
+        Err(Error::unsupported("this decoder does not support maps"))
+    }
+
+    /// Returns the key of the next entry of the open map; its value follows.
+    fn next_entry(&mut self) -> Result<String, Error<Self::Source>> {
+        Err(Error::unsupported("this decoder does not support maps"))
+    }
+
+    /// Closes the open map.
+    fn end_map(&mut self) -> Result<(), Error<Self::Source>> {
+        Err(Error::unsupported("this decoder does not support maps"))
+    }
 
     /// Opens a sequence and returns the number of items.
     fn begin_seq(&mut self) -> Result<usize, Error<Self::Source>>;

@@ -7,19 +7,52 @@
 
 use std::collections::HashSet;
 
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryContext, RegistryId, RegistryType};
+use ccineud_codec::{Decode, Decoder, Error as CodecError, SemanticHash, SemanticHasher};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::PackError;
+use ccineud_resources::registry::{Registry, RegistryId, RegistryType};
 
-use crate::registry::{L10nKey, RegistryKey};
+use crate::registry::{L10nKey, RegistryCodec, RegistryKey};
 
 /// Tag definition: a stable key plus its displayed description.
 ///
 /// Tags are the only dispatch mechanism rules and the UI may use; the engine
 /// never branches on the element type.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveSemanticHash)]
 pub struct TagDef {
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,
+}
+
+impl TagDef {
+    /// Loads one tag definition record.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<TagDef, PackError> {
+        let (desc,) = record_fields!(node, path, required [desc], optional [])?;
+        Ok(TagDef::finish(super::load_registry_key(
+            &desc,
+            &format!("{path}.desc"),
+        )?))
+    }
+
+    /// Shared construction of the handwritten loader and the binary decoder.
+    pub(crate) fn finish(desc: RegistryKey<L10nKey>) -> TagDef {
+        TagDef { desc }
+    }
+}
+
+impl<C: RegistryCodec<L10nKey> + ?Sized> Decode<C> for TagDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "TagDef")?;
+        if !Decoder::field(decoder, "desc")? {
+            return Err(CodecError::invalid("missing field `desc`"));
+        }
+        let desc = decoder.decode::<RegistryKey<L10nKey>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
+        Ok(TagDef::finish(desc))
+    }
 }
 
 impl RegistryType for TagDef {
@@ -32,7 +65,6 @@ impl RegistryType for TagDef {
 /// hashes or serializes a tag set must sort the handles by index first
 /// ([`TagSet::sorted`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: RegistryContext)]
 pub struct TagSet(HashSet<RegistryId<TagDef>>);
 
 impl TagSet {
@@ -68,4 +100,26 @@ impl TagSet {
         tags.sort_by_key(|tag| tag.index());
         tags
     }
+}
+
+impl SemanticHash for TagSet {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.sorted().semantic_hash(state);
+    }
+}
+
+/// Loads a `TagSet` written as a sequence of stable tag keys.
+pub(crate) fn load_tag_set(
+    node: &NodeCursor<'_>,
+    path: &str,
+    tags: Option<&Registry<TagDef>>,
+) -> Result<TagSet, PackError> {
+    let items = crate::read_at(node, path, node.sequence())?;
+    let mut set = TagSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{index}]");
+        let id = super::load_registry_id::<TagDef>(item, &item_path, tags, "tag")?;
+        set.insert(id);
+    }
+    Ok(set)
 }

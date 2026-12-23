@@ -7,22 +7,18 @@
 //! an entry owns a clone of its behavior pack.
 //!
 //! The list is validated as a whole before it becomes visible to sessions:
-//! schema, cross-table validation, content hash and pack-name uniqueness. A
-//! failed load leaves the previously loaded list untouched.
+//! cross-table validation, content hash and pack-name uniqueness. A failed load
+//! leaves the previously loaded list untouched.
 //!
 //! Resource packs (localization, element metadata, symbols and models) are owned
 //! by the client and are never loaded, held, validated or sent by the server.
 
-use ccineud_common::load::{decode_behavior_pack, BehaviorContext};
+use ccineud_common::manifest::BehaviorManifest;
 use ccineud_common::proto::{ContentCatalog, ContentPackInfo, PresetInfo};
-use ccineud_common::registry::{
-    BehaviorPack, ContentHash, ContentIssue, ContentIssueCode, SCHEMA_VERSION,
-};
+use ccineud_common::registry::{BehaviorPack, ContentHash, ContentIssue, ContentIssueCode};
+use ccineud_resources::archive::{NodeCursor, NodeTree};
 use ccineud_resources::error::PackError;
-use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::{Registry, RegistryBuildError, RegistryBuilder};
-use ccineud_resources::zip::Limits;
-use ccineud_resources::{DEFAULT_MEMBER_SIZE, DEFAULT_TOTAL_SIZE};
 
 /// Failure to load or validate the content pack list.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,106 +76,12 @@ pub struct BehaviorPackFile {
     pub behavior: BehaviorPack,
 }
 
-const BEHAVIOR_PACK_FIELDS: [&str; 8] = [
-    "format",
-    "name",
-    "default_preset",
-    "tag",
-    "tiles",
-    "map_preset",
-    "element_def",
-    "line_def",
-];
-
-const BEHAVIOR_TABLE_FIELDS: [&str; 5] = ["tag", "tiles", "map_preset", "element_def", "line_def"];
-
-fn manifest_field(
-    loader: &Loader,
-    node: NodeId,
-    fields: &[(Box<str>, NodeId)],
-    name: &str,
-) -> Result<NodeId, PackError> {
-    fields
-        .iter()
-        .find(|(key, _)| key.as_ref() == name)
-        .map(|(_, value)| *value)
-        .ok_or_else(|| loader.error(node, format!("missing field `{name}`")))
-}
-
-fn require_direct(loader: &Loader, node: NodeId, name: &str) -> Result<(), PackError> {
-    if loader.file_ref_path(node).is_some() {
-        return Err(loader.error(
-            node,
-            format!("manifest field `{name}` must be written directly, not as a file reference"),
-        ));
-    }
-    Ok(())
-}
-
 /// Loads one behavior pack manifest from a `pack.yml` root node.
-pub fn load_behavior_pack_file(
-    loader: &mut Loader,
-    node: NodeId,
-    ctx: &mut BehaviorContext,
-) -> Result<BehaviorPackFile, PackError> {
-    let fields = loader.mapping(node)?;
-    for (key, value) in &fields {
-        if !BEHAVIOR_PACK_FIELDS.contains(&key.as_ref()) {
-            return Err(loader.error(*value, format!("unknown manifest field `{key}`")));
-        }
-    }
-    let format_node = manifest_field(loader, node, &fields, "format")?;
-    require_direct(loader, format_node, "format")?;
-    let format = loader.u32(format_node)?;
-    if format != 1 {
-        return Err(loader.error(
-            format_node,
-            format!("unsupported behavior pack format {format}; expected 1"),
-        ));
-    }
-    let name_node = manifest_field(loader, node, &fields, "name")?;
-    require_direct(loader, name_node, "name")?;
-    let name = loader.string(name_node)?;
-    if name.is_empty() {
-        return Err(loader.error(name_node, "pack name must not be empty"));
-    }
-    let default_node = fields
-        .iter()
-        .find(|(key, _)| key.as_ref() == "default_preset")
-        .map(|(_, value)| *value);
-    let default_key = match default_node {
-        Some(node) => {
-            require_direct(loader, node, "default_preset")?;
-            Some(loader.key_reference(node)?)
-        }
-        None => None,
-    };
-    let view = loader.mapping_subset(node, &BEHAVIOR_TABLE_FIELDS)?;
-    let mut behavior = decode_behavior_pack(loader, view, ctx)?;
-    let default_preset = match (default_key, default_node) {
-        (Some(key), Some(node)) => match behavior.map_preset.find(&key) {
-            Some(id) => Some(id),
-            None => {
-                return Err(loader.error(
-                    node,
-                    format!("default preset `{key}` is not in the map preset table"),
-                ))
-            }
-        },
-        _ => None,
-    };
-    behavior.default_preset = default_preset;
-    behavior.content_hash = behavior.recompute_hash();
-    if let Err(issues) = behavior.validate() {
-        let mut message = String::from("behavior pack is invalid:");
-        for issue in issues {
-            message.push_str(" ");
-            message.push_str(&issue.message);
-        }
-        return Err(loader.error(node, message));
-    }
+pub fn load_behavior_pack_file(root: &NodeCursor<'_>) -> Result<BehaviorPackFile, PackError> {
+    let manifest = BehaviorManifest::load(root)?;
+    let behavior = BehaviorPack::load(&manifest.record)?;
     Ok(BehaviorPackFile {
-        name: name.into_boxed_str(),
+        name: manifest.name,
         behavior,
     })
 }
@@ -207,18 +109,8 @@ impl ContentProvider for PackProvider {
     fn load(&mut self) -> Result<Vec<BehaviorPackFile>, ContentLoadError> {
         let mut packs = Vec::with_capacity(self.archives.len());
         for bytes in &self.archives {
-            let mut loader = Loader::new(
-                bytes,
-                Limits {
-                    max_total_size: DEFAULT_TOTAL_SIZE,
-                    max_member_size: DEFAULT_MEMBER_SIZE,
-                },
-            )
-            .map_err(ContentLoadError::Pack)?;
-            let root = loader.pack_root().map_err(ContentLoadError::Pack)?;
-            let mut ctx = BehaviorContext::new();
-            let entry = load_behavior_pack_file(&mut loader, root, &mut ctx)
-                .map_err(ContentLoadError::Pack)?;
+            let tree = NodeTree::load(bytes).map_err(ContentLoadError::Pack)?;
+            let entry = load_behavior_pack_file(&tree.root()).map_err(ContentLoadError::Pack)?;
             packs.push(entry);
         }
         Ok(packs)
@@ -247,16 +139,6 @@ pub fn validate_packs(
     }
 
     for pack in packs {
-        if pack.behavior.schema != SCHEMA_VERSION {
-            return Err(ContentLoadError::Invalid(vec![ContentIssue {
-                code: ContentIssueCode::HashMismatch,
-                message: format!(
-                    "pack `{}`: schema {} does not match {SCHEMA_VERSION}",
-                    pack.name, pack.behavior.schema
-                )
-                .into_boxed_str(),
-            }]));
-        }
         if let Err(issues) = pack.behavior.validate() {
             return Err(ContentLoadError::Invalid(issues));
         }
@@ -328,7 +210,7 @@ pub fn find_pack<'a>(packs: &'a Registry<BehaviorPack>, name: &str) -> Option<&'
 
 #[cfg(test)]
 mod tests {
-    use ccineud_common::registry::{ContentHash, ContentIssueCode, SCHEMA_VERSION};
+    use ccineud_common::registry::{ContentHash, ContentIssueCode};
     use ccineud_resources::registry::RegistryId;
 
     use super::{
@@ -420,20 +302,6 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_mismatch_is_reported_as_an_invalid_pack() {
-        let mut packs = builtin_packs();
-        packs[0].behavior.schema = SCHEMA_VERSION + 1;
-
-        match validate_packs(&packs) {
-            Err(ContentLoadError::Invalid(issues)) => {
-                assert_eq!(issues.len(), 1);
-                assert!(issues[0].message.contains("schema"));
-            }
-            other => panic!("a schema mismatch must be invalid, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_stale_content_hash_is_reported_with_both_values() {
         let mut packs = builtin_packs();
         packs[0].behavior.content_hash = ContentHash::ZERO;
@@ -463,42 +331,30 @@ mod tests {
 
     #[test]
     fn equivalent_table_splits_produce_the_same_content_hash() {
-        use ccineud_common::load::BehaviorContext;
-        use ccineud_resources::loader::Loader;
-        use ccineud_resources::zip::Limits;
-        use ccineud_resources::{DEFAULT_MEMBER_SIZE, DEFAULT_TOTAL_SIZE};
-
         let element_body = "bounding_box:\n  lower: {x: -0.5, y: -0.5, z: 0.0}\n  upper: {x: 0.5, y: 0.5, z: 1.0}\ntags: []\nports: []\nwaypoint_count: 0\nprimitives: []\nparams: []\noutputs: []\n";
         let mut inline_manifest = String::from(
-            "format: 1\nname: builtin\ntag: []\ntiles: []\nmap_preset: []\nelement_def:\n  element.a:\n",
+            "format: 1\nname: builtin\ntag: {}\ntiles:\n  defs: {}\nmap_preset: {}\nelement_def:\n  element.a:\n",
         );
         for line in element_body.lines() {
             inline_manifest.push_str("    ");
             inline_manifest.push_str(line);
             inline_manifest.push('\n');
         }
-        inline_manifest.push_str("line_def: []\n");
-        let split_manifest = "format: 1\nname: builtin\ntag: []\ntiles: []\nmap_preset: []\nelement_def:\n  - \"@file:elements/element.a.yml\"\nline_def: []\n";
+        inline_manifest.push_str("line_def: {}\n");
+        let split_elements = format!("element.a:\n{}", indent(element_body));
+        let split_manifest = "format: 1\nname: builtin\ntag: {}\ntiles:\n  defs: {}\nmap_preset: {}\nelement_def: \"@file:elements.yml\"\nline_def: {}\n";
         let inline =
             ccineud_resources::zip::write_stored(&[("pack.yml", inline_manifest.as_bytes())])
                 .expect("inline archive");
         let split = ccineud_resources::zip::write_stored(&[
             ("pack.yml", split_manifest.as_bytes()),
-            ("elements/element.a.yml", element_body.as_bytes()),
+            ("elements.yml", split_elements.as_bytes()),
         ])
         .expect("split archive");
         let load =
             |bytes: &[u8]| -> Result<super::BehaviorPackFile, ccineud_resources::error::PackError> {
-                let mut loader = Loader::new(
-                    bytes,
-                    Limits {
-                        max_total_size: DEFAULT_TOTAL_SIZE,
-                        max_member_size: DEFAULT_MEMBER_SIZE,
-                    },
-                )?;
-                let root = loader.pack_root()?;
-                let mut ctx = BehaviorContext::new();
-                super::load_behavior_pack_file(&mut loader, root, &mut ctx)
+                let tree = ccineud_resources::archive::NodeTree::load(bytes)?;
+                super::load_behavior_pack_file(&tree.root())
             };
         let first = load(&inline).expect("inline pack loads");
         let second = load(&split).expect("split pack loads");
@@ -511,5 +367,15 @@ mod tests {
             second.behavior.element_def.keys().collect::<Vec<_>>(),
             vec!["element.a"]
         );
+    }
+
+    fn indent(body: &str) -> String {
+        let mut out = String::new();
+        for line in body.lines() {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
     }
 }

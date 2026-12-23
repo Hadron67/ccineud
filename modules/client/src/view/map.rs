@@ -484,7 +484,7 @@ fn draw_elements(
             .filter(|binding| binding.model_error.is_none())
             .and_then(|binding| binding.model)
             .and_then(|id| resources.model_at(id));
-        let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
+        let geometry = model.map(|model| &model.geometry);
         draw_element_model(host, element.transform, model, geometry);
     }
 }
@@ -527,7 +527,7 @@ fn draw_placement_preview(
         .filter(|binding| binding.model_error.is_none())
         .and_then(|binding| binding.model)
         .and_then(|id| resources.model_at(id));
-    let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
+    let geometry = model.map(|model| &model.geometry);
 
     host.set_transform(projection);
     host.set_depth_test(false);
@@ -1224,9 +1224,7 @@ mod tests {
     use ccineud_common::registry::model::{Model3DDef, ModelPort, ModelPortId};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack};
     use ccineud_common::world::terrain::TerrainRegion;
     use ccineud_common::world::{ElementPortRef, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
@@ -1282,7 +1280,6 @@ mod tests {
     /// A behaviour pack with the given tile table and no objects.
     fn pack(tiles: TileRegistry, element_def: Registry<ElementDef>) -> BehaviorPack {
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles,
@@ -1345,8 +1342,6 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -1388,7 +1383,7 @@ mod tests {
         models.add(
             "test.unit",
             Model3DDef {
-                geometry: RegistryId::new(0),
+                geometry: ccineud_resources::geometry::ModelGeometry::default(),
                 port_defs: vec![ModelPort {
                     position: Vec3::new(0.3, 0.1, 1.5),
                     normal: Vec3::new(1.0, 0.0, 0.0),
@@ -1418,8 +1413,6 @@ mod tests {
             element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: Registry::default(),
             model: models.finish().expect("the test model key is unique"),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         });
         let port = ElementPortRef {
             element,

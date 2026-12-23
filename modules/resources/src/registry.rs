@@ -1,15 +1,16 @@
 //! Deterministic, immutable content tables and their stable handles.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
-use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
+use ccineud_codec::{
+    Decode, Decoder, Encode, Encoder, Error as CodecError, SemanticHash, SemanticHasher,
+};
 
+use crate::archive::NodeCursor;
 use crate::error::PackError;
-use crate::loader::{Loader, NodeId};
 
 /// Type-level identity of one registry entry type.
 ///
@@ -95,49 +96,50 @@ impl<T> fmt::Debug for RegistryId<T> {
     }
 }
 
+impl<T: SemanticHash> SemanticHash for Registry<T> {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        state.write(&(self.elems.len() as u64).to_le_bytes());
+        for (key, value) in self.keys.iter().zip(self.elems.iter()) {
+            key.as_ref().semantic_hash(state);
+            value.semantic_hash(state);
+        }
+    }
+}
+
+impl<T> SemanticHash for RegistryId<T> {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        self.index.semantic_hash(state);
+    }
+}
+
 impl<T: Encode<C>, C: ?Sized> Encode<C> for Registry<T> {
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
         ctx: &mut C,
     ) -> Result<(), CodecError<E::Source>> {
-        encoder.begin_seq(self.keys.len())?;
+        encoder.begin_map(self.keys.len())?;
         for (key, value) in self.keys.iter().zip(self.elems.iter()) {
-            encoder.begin_seq(2)?;
-            encoder.str(key.as_ref())?;
+            encoder.field(key.as_ref())?;
             value.encode(encoder, ctx)?;
-            encoder.end_seq()?;
         }
-        encoder.end_seq()
+        encoder.end_map()
     }
 }
 
 impl<T: Decode<C>, C: ?Sized> Decode<C> for Registry<T> {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        let count = decoder.begin_seq()?;
-        let mut keys: Vec<Box<str>> = Vec::with_capacity(count.min(4096));
-        let mut elems: Vec<T> = Vec::with_capacity(count.min(4096));
+        let count = decoder.begin_map()?;
+        let mut builder = RegistryBuilder::with_capacity(count.min(4096));
         for _ in 0..count {
-            let entry_len = decoder.begin_seq()?;
-            if entry_len != 2 {
-                return Err(CodecError::invalid(
-                    "registry entry must contain a key and a value",
-                ));
-            }
-            let key = decoder.str()?.into_boxed_str();
-            if let Some(previous) = keys.last() {
-                if previous.as_ref() >= key.as_ref() {
-                    return Err(CodecError::invalid(
-                        "registry keys are not strictly ascending",
-                    ));
-                }
-            }
-            keys.push(key);
-            elems.push(decoder.decode::<T, C>(ctx)?);
-            decoder.end_seq()?;
+            let key = decoder.next_entry()?;
+            let value = decoder.decode::<T, C>(ctx)?;
+            builder.add(&key, value);
         }
-        decoder.end_seq()?;
-        Ok(Registry { elems, keys })
+        decoder.end_map()?;
+        builder
+            .finish()
+            .map_err(|error| CodecError::invalid(error.to_string()))
     }
 }
 
@@ -252,7 +254,7 @@ pub enum RegistryBuildError {
     EmptyKey,
     /// A table-specific invariant was violated (for example a tile without
     /// states, or a state range that overflows).
-    Invalid(&'static str),
+    Invalid(Box<str>),
 }
 
 impl fmt::Display for RegistryBuildError {
@@ -356,13 +358,47 @@ impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> Encode<C> for RegistryId<T> 
     }
 }
 
-/// Per-entry-type registry handle codec implemented by a context.
+/// Wire representation of one registry identifier, chosen by a context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryReference<T> {
+    /// Slot index used by the unit context.
+    Slot(RegistryId<T>),
+    /// Stable key text used by contexts that carry the target table.
+    Key(Box<str>),
+}
+
+/// Per-entry-type registry reference codec implemented by a context.
 ///
-/// The default implementation is the non-stable representation: slot indices
-/// as `u32`. Stable and structured contexts override the methods for the entry
-/// types they can resolve; that choice is made by trait implementation, not by
-/// inspecting `T` at run time.
+/// The default implementation is the non-stable slot representation: stable
+/// keys and identifiers are reference text, and identifiers are `u32` slot
+/// indices. Stable contexts override the identifier methods for the entry types
+/// whose tables they carry and resolve them against those tables; that choice
+/// is made by trait implementation, not by inspecting `T` at run time.
+///
+/// A context that wraps another context forwards the outer representation: a
+/// decode context reads the raw representation with
+/// [`RegistryCodec::decode_registry_id_reference`] and resolves it in its own
+/// table, while an encode context finds the local entry's key and hands both
+/// the slot and the key to [`RegistryCodec::encode_registry_id_with_key`] so
+/// the outer context can write the representation it selected.
 pub trait RegistryCodec<T: RegistryType> {
+    /// Encodes the stable key text of one reference.
+    fn encode_registry_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.str(key)
+    }
+
+    /// Decodes the stable key text of one reference.
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        Ok(decoder.str()?.into_boxed_str())
+    }
+
     /// Encodes one registry identifier.
     fn encode_registry_id<E: Encoder>(
         &self,
@@ -377,197 +413,112 @@ pub trait RegistryCodec<T: RegistryType> {
         &self,
         decoder: &mut D,
     ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        Ok(RegistryId::new(decoder.u32()?))
+        match self.decode_registry_id_reference(decoder)? {
+            RegistryReference::Slot(id) => Ok(id),
+            RegistryReference::Key(_) => Err(CodecError::unsupported(
+                "this context does not resolve stable-key identifiers",
+            )),
+        }
     }
-}
 
-/// Context-provided decoding of registry key texts.
-///
-/// Binary decoding reads the stored key text directly through the unit
-/// context. Structured YAML contexts parse `@key:<key>` references and resolve
-/// them against the tables already collected for the parent container.
-pub trait RegistryContext {
-    /// Decodes the text of one `@key:` reference (without the prefix).
-    fn decode_registry_key<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>>;
-}
-
-/// Reads a scalar string that must carry the `@key:` prefix.
-pub fn read_registry_key<D: Decoder>(decoder: &mut D) -> Result<String, CodecError<D::Source>> {
-    let text = decoder.str()?;
-    let Some(key) = text.strip_prefix("@key:") else {
-        return Err(CodecError::invalid(format!(
-            "expected a `@key:<key>` registry reference, found `{text}`"
-        )));
-    };
-    if key.is_empty() {
-        return Err(CodecError::invalid("registry reference key is empty"));
+    /// Encodes one identifier with its entry's slot and stable key.
+    ///
+    /// Contexts that represent identifiers by slot use `id`; contexts that
+    /// represent them by stable key use `key` even when `id` belongs to a
+    /// different table instance (for example a wrapped pack being encoded).
+    fn encode_registry_id_with_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        id: RegistryId<T>,
+        _key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        self.encode_registry_id(encoder, id)
     }
-    Ok(key.to_owned())
-}
 
-impl RegistryContext for () {
-    fn decode_registry_key<D: Decoder>(
-        &mut self,
+    /// Decodes the raw identifier representation without resolving it against
+    /// a table.
+    fn decode_registry_id_reference<D: Decoder>(
+        &self,
         decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        Ok(decoder.str()?.into_boxed_str())
+    ) -> Result<RegistryReference<T>, CodecError<D::Source>> {
+        Ok(RegistryReference::Slot(RegistryId::new(decoder.u32()?)))
     }
 }
 
 impl<T: RegistryType> RegistryCodec<T> for () {}
 
-/// Collects the stable keys and value nodes of one registry table without
-/// loading any value.
-///
-/// Mapping keys and the file names of registry arrays are checked for emptiness
-/// and duplicates; the result is sorted by stable key, which is the slot order
-/// of the finished [`Registry`].
-pub fn collect_registry_entries(
-    loader: &mut Loader,
-    node: NodeId,
-) -> Result<Vec<(Box<str>, NodeId)>, PackError> {
-    let mut entries: Vec<(Box<str>, NodeId)> = Vec::new();
-    if loader.is_mapping(node)? {
-        for (key, value) in loader.mapping(node)? {
-            if key.is_empty() {
-                return Err(loader.error(value, "registry key is empty"));
-            }
-            entries.push((key, value));
-        }
-    } else if loader.is_sequence(node)? {
-        for item in loader.sequence(node)? {
-            let Some(path) = loader.file_ref_path(item) else {
-                return Err(loader.error(item, "a registry array may contain only file references"));
-            };
-            let file_name = path.rsplit('/').next().unwrap_or(path);
-            let key = file_name.strip_suffix(".yml").unwrap_or(file_name);
-            if key.is_empty() {
-                return Err(loader.error(item, "registry entry file name is empty"));
-            }
-            entries.push((Box::from(key), item));
-        }
-    } else {
-        return Err(loader.error(
-            node,
-            "a registry is written as a mapping or as an array of file references",
-        ));
+/// A borrowed context keeps the representation of the context it borrows.
+impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> RegistryCodec<T> for &C {
+    fn encode_registry_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as RegistryCodec<T>>::encode_registry_key(*self, encoder, key)
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for pair in entries.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(loader.error(pair[1].1, format!("duplicate registry key `{}`", pair[0].0)));
-        }
+
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        <C as RegistryCodec<T>>::decode_registry_key(*self, decoder)
     }
-    Ok(entries)
+
+    fn encode_registry_id<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        id: RegistryId<T>,
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as RegistryCodec<T>>::encode_registry_id(*self, encoder, id)
+    }
+
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
+        <C as RegistryCodec<T>>::decode_registry_id(*self, decoder)
+    }
+
+    fn encode_registry_id_with_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        id: RegistryId<T>,
+        key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as RegistryCodec<T>>::encode_registry_id_with_key(*self, encoder, id, key)
+    }
+
+    fn decode_registry_id_reference<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryReference<T>, CodecError<D::Source>> {
+        <C as RegistryCodec<T>>::decode_registry_id_reference(*self, decoder)
+    }
 }
 
-/// Loads the values of entries collected by [`collect_registry_entries`] into
-/// a sorted registry. `origin` locates table-wide errors such as a duplicate
-/// key found while sealing the table.
-pub fn load_registry_entries<C: ?Sized, T: Decode<C>>(
-    loader: &mut Loader,
-    entries: Vec<(Box<str>, NodeId)>,
-    ctx: &mut C,
-    origin: NodeId,
+/// Loads one registry table from a node record.
+///
+/// Every record field becomes one entry whose stable key is the field name and
+/// whose value is loaded by `load_entry`. The helper does not collect or scan
+/// keys ahead of the values and does not interpret the keys or values: a plain
+/// mapping, a `@file:` target that is a mapping and a `@dir:` record all load
+/// the same way, and the closure decides what a plain string field means. Empty
+/// keys are rejected at the record edge, duplicate keys and ordering are handled
+/// by [`RegistryBuilder`].
+pub fn load_registry_records<'a, T>(
+    node: &NodeCursor<'a>,
+    mut load_entry: impl FnMut(&str, NodeCursor<'a>) -> Result<T, PackError>,
 ) -> Result<Registry<T>, PackError> {
-    let mut builder = RegistryBuilder::with_capacity(entries.len());
-    for (key, value) in entries {
-        let value = loader.with_key(&key, |loader| loader.decode::<T, C>(value, ctx))?;
-        builder.add(&key, value);
+    let records = node.records()?;
+    let mut builder = RegistryBuilder::with_capacity(records.len());
+    for (key, value) in records {
+        if key.is_empty() {
+            return Err(value.error("registry key is empty"));
+        }
+        let loaded = load_entry(&key, value)?;
+        builder.add(&key, loaded);
     }
     builder
         .finish()
-        .map_err(|error| loader.error(origin, error.to_string()))
-}
-
-/// Collects and loads one registry table.
-pub fn load_registry<C: ?Sized, T: Decode<C>>(
-    loader: &mut Loader,
-    node: NodeId,
-    ctx: &mut C,
-) -> Result<Registry<T>, PackError> {
-    let entries = collect_registry_entries(loader, node)?;
-    load_registry_entries(loader, entries, ctx, node)
-}
-
-/// Loads one registry table and checks that its actual key set still equals
-/// the keys collected during parent-container precollection.
-pub fn load_registry_checked<C: ?Sized, T: Decode<C>>(
-    loader: &mut Loader,
-    node: NodeId,
-    ctx: &mut C,
-    expected_keys: &[Box<str>],
-) -> Result<Registry<T>, PackError> {
-    let registry = load_registry(loader, node, ctx)?;
-    check_registry_keys(loader, node, &registry, expected_keys)?;
-    Ok(registry)
-}
-
-/// Verifies that a loaded table's stable keys equal the precollected keys in
-/// order.
-pub fn check_registry_keys<T>(
-    loader: &Loader,
-    node: NodeId,
-    registry: &Registry<T>,
-    expected_keys: &[Box<str>],
-) -> Result<(), PackError> {
-    let same = registry.len() == expected_keys.len()
-        && registry
-            .keys()
-            .zip(expected_keys.iter())
-            .all(|(actual, expected)| actual == expected.as_ref());
-    if same {
-        Ok(())
-    } else {
-        Err(loader.error(node, "the registry key set changed after precollection"))
-    }
-}
-
-/// Stable-key to slot-index mapping for one registry table.
-#[derive(Clone, Debug)]
-pub struct RegistryTableIds {
-    name: Box<str>,
-    slots: BTreeMap<Box<str>, u32>,
-}
-
-/// Failure of resolving one `@key:` reference in a table.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RegistryResolveError {
-    /// The target table exists but has no entry with the key.
-    MissingKey {
-        /// Name of the target table.
-        table: Box<str>,
-        /// Referenced stable key.
-        key: Box<str>,
-    },
-}
-
-impl RegistryTableIds {
-    /// Builds the mapping of the sorted stable keys of one target table.
-    ///
-    /// `table` is only the diagnostic name used when a key is missing.
-    pub fn new(table: &str, keys: &[Box<str>]) -> RegistryTableIds {
-        let mut slots = BTreeMap::new();
-        for (index, key) in keys.iter().enumerate() {
-            slots.insert(key.clone(), index as u32);
-        }
-        RegistryTableIds {
-            name: Box::from(table),
-            slots,
-        }
-    }
-
-    /// Resolves `key` to a slot of the table of type `T`.
-    pub fn resolve<T>(&self, key: &str) -> Result<RegistryId<T>, RegistryResolveError> {
-        match self.slots.get(key) {
-            Some(index) => Ok(RegistryId::new(*index)),
-            None => Err(RegistryResolveError::MissingKey {
-                table: self.name.clone(),
-                key: Box::from(key),
-            }),
-        }
-    }
+        .map_err(|error| node.error(error.to_string()))
 }

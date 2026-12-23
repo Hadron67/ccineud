@@ -7,8 +7,6 @@
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::{Rgba, Vec2};
 
-use crate::registry::RegistryType;
-
 /// Horizontal alignment of a text element.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
 pub enum TextAlign {
@@ -32,18 +30,18 @@ pub struct StrokeStyle {
 /// One drawing instruction replayed by the client renderer.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 pub enum DrawInst {
-    /// Skips a block of instructions while a port group is merged.
+    /// Skips a block of instructions while `condition` is true.
     ///
-    /// `cond` is a port group index of the model using this drawing; the jump
-    /// is taken when that group is currently in an effective merged state.
-    /// `target` is an absolute instruction index; `draw_insts.len()` ends the
-    /// replay. Targets are forward only and both the branch and its target
-    /// must lie outside an open path, so a branch never cuts through a
-    /// `BeginPath`..`EndPath` sequence or forms a loop. The jump leaves path,
-    /// stroke and fill accumulation untouched.
-    BrIfMerged {
-        /// Port group whose merged state selects the jump.
-        cond: u16,
+    /// The meaning of `condition` belongs to the content layer; the resource
+    /// layer only requires it to fit in a `u16`. `target` is an absolute
+    /// instruction index; `draw_insts.len()` ends the replay. Targets are
+    /// forward only and both the branch and its target must lie outside an
+    /// open path, so a branch never cuts through a `BeginPath`..`EndPath`
+    /// sequence or forms a loop. The jump leaves path, stroke and fill
+    /// accumulation untouched.
+    BrIf {
+        /// Content-defined condition selecting the jump.
+        condition: u16,
         /// Absolute instruction index to continue at.
         target: u32,
     },
@@ -97,10 +95,6 @@ pub struct SymbolShape {
     pub draw_insts: Vec<DrawInst>,
 }
 
-impl RegistryType for SymbolShape {
-    const TYPE_NAME: &'static str = "SymbolShape";
-}
-
 /// Whether every conditional branch jumps forward to an instruction boundary.
 ///
 /// A boundary is a position outside any `BeginPath`..`EndPath` sequence, or
@@ -118,7 +112,7 @@ fn branches_are_forward_at_boundaries(draw_insts: &[DrawInst]) -> bool {
     }
     boundary[draw_insts.len()] = !open;
     for (index, inst) in draw_insts.iter().enumerate() {
-        let DrawInst::BrIfMerged { target, .. } = inst else {
+        let DrawInst::BrIf { target, .. } = inst else {
             continue;
         };
         let Ok(target) = usize::try_from(*target) else {
@@ -135,6 +129,14 @@ fn branches_are_forward_at_boundaries(draw_insts: &[DrawInst]) -> bool {
 }
 
 impl SymbolShape {
+    /// Builds a shape from its instruction list and validates the conditional
+    /// branch contract; handwritten loaders call this shared finish method.
+    pub fn finish(draw_insts: Vec<DrawInst>) -> Result<SymbolShape, Box<str>> {
+        let shape = SymbolShape { draw_insts };
+        shape.check_branches().map_err(Box::from)?;
+        Ok(shape)
+    }
+
     fn check_branches(&self) -> Result<(), &'static str> {
         if branches_are_forward_at_boundaries(&self.draw_insts) {
             Ok(())
@@ -175,9 +177,12 @@ mod tests {
     }
 
     #[test]
-    fn merged_branch_round_trips_and_skips_complete_paths() {
+    fn conditional_branch_round_trips_and_skips_complete_paths() {
         let insts = vec![
-            DrawInst::BrIfMerged { cond: 2, target: 3 },
+            DrawInst::BrIf {
+                condition: 2,
+                target: 3,
+            },
             begin(),
             DrawInst::EndPath,
             circle(),
@@ -187,9 +192,12 @@ mod tests {
     }
 
     #[test]
-    fn merged_branch_may_jump_to_the_end() {
+    fn conditional_branch_may_jump_to_the_end() {
         let insts = vec![
-            DrawInst::BrIfMerged { cond: 0, target: 3 },
+            DrawInst::BrIf {
+                condition: 0,
+                target: 3,
+            },
             begin(),
             DrawInst::EndPath,
         ];
@@ -197,20 +205,38 @@ mod tests {
     }
 
     #[test]
-    fn merged_branch_rejects_invalid_targets_and_path_boundaries() {
-        let out_of_range = vec![DrawInst::BrIfMerged { cond: 0, target: 4 }, circle()];
+    fn conditional_branch_rejects_invalid_targets_and_path_boundaries() {
+        let out_of_range = vec![
+            DrawInst::BrIf {
+                condition: 0,
+                target: 4,
+            },
+            circle(),
+        ];
         assert!(shape(out_of_range).is_err());
-        let backwards = vec![DrawInst::BrIfMerged { cond: 0, target: 0 }, circle()];
+        let backwards = vec![
+            DrawInst::BrIf {
+                condition: 0,
+                target: 0,
+            },
+            circle(),
+        ];
         assert!(shape(backwards).is_err());
         let branch_inside_path = vec![
             begin(),
-            DrawInst::BrIfMerged { cond: 0, target: 3 },
+            DrawInst::BrIf {
+                condition: 0,
+                target: 3,
+            },
             DrawInst::EndPath,
             circle(),
         ];
         assert!(shape(branch_inside_path).is_err());
         let target_inside_path = vec![
-            DrawInst::BrIfMerged { cond: 0, target: 2 },
+            DrawInst::BrIf {
+                condition: 0,
+                target: 2,
+            },
             begin(),
             DrawInst::EndPath,
         ];

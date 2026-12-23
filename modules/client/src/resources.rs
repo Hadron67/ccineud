@@ -1,21 +1,18 @@
 //! The client-owned resource pack and its loader.
 //!
 //! The resource pack is not part of the world and never reaches main. It is
-//! loaded in a single mode from the format-3 archive the host supplies; loading
-//! is independent of any behavior pack and produces the complete resource pack.
+//! loaded in a single mode from the archive the host supplies; loading is
+//! independent of any behavior pack and produces the complete resource pack.
 //! Replacing the archive replaces the whole pack and increments its generation.
 
-use ccineud_common::load::{decode_resource_pack, ResourceContext};
+use ccineud_common::manifest::ResourceManifest;
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::Model3DDef;
 use ccineud_common::registry::symbol::OneLineModelDef;
 use ccineud_common::registry::{L10nKey, RegistryKey, ResourcePack};
+use ccineud_resources::archive::NodeTree;
 use ccineud_resources::error::PackError;
-use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::RegistryId;
-use ccineud_resources::shape::SymbolShape;
-use ccineud_resources::zip::Limits;
 
 /// The current resource pack.
 pub struct Resources {
@@ -77,11 +74,6 @@ impl Resources {
         self.pack.one_line_model.get(id)
     }
 
-    /// Drawing data addressed by a model's `drawing` handle.
-    pub fn symbol_shape(&self, id: RegistryId<SymbolShape>) -> Option<&SymbolShape> {
-        self.pack.symbol_shape.get(id)
-    }
-
     /// 3D model addressed by its model key (the GLB file stem).
     pub fn model(&self, key: &str) -> Option<&Model3DDef> {
         self.pack.model.resolve(key)
@@ -91,117 +83,18 @@ impl Resources {
     pub fn model_at(&self, id: RegistryId<Model3DDef>) -> Option<&Model3DDef> {
         self.pack.model.get(id)
     }
-
-    /// Expanded mesh addressed by a model's `geometry` handle.
-    pub fn model_geometry(&self, id: RegistryId<ModelGeometry>) -> Option<&ModelGeometry> {
-        self.pack.model_geometry.get(id)
-    }
-}
-
-/// The resource pack manifest entry type.
-///
-/// `pack.yml` is the authoritative manifest format specification. It is a YAML
-/// mapping with exactly these fields:
-///
-/// * `format`: written directly as the integer `3`; any other value is an
-///   error and older formats are not accepted;
-/// * `l10n`: `@file:` reference to the localization table;
-/// * `element_meta`: `@file:` reference to the element metadata table;
-/// * `symbol_shape`: written directly as `@dir:<path>` naming the directory of
-///   `.svg` single-line model files;
-/// * `model_geometry`: written directly as `@dir:<path>` naming the directory
-///   of `.glb` 3D model files.
-///
-/// Unknown or missing fields, file references for `format`, `@file:`
-/// references for the two directory fields, and directory entries other than
-/// direct files with the expected extension are errors. Model metadata tables
-/// no longer exist in the manifest; both model tables are assembled from the
-/// files' own annotations while loading.
-pub struct ResourcePackFile {
-    /// Loaded tables.
-    pub pack: ResourcePack,
-}
-
-const RESOURCE_PACK_FIELDS: [&str; 5] = [
-    "format",
-    "l10n",
-    "element_meta",
-    "symbol_shape",
-    "model_geometry",
-];
-
-const RESOURCE_TABLE_FIELDS: [&str; 4] = ["l10n", "element_meta", "symbol_shape", "model_geometry"];
-
-fn manifest_field(
-    loader: &Loader,
-    node: NodeId,
-    fields: &[(Box<str>, NodeId)],
-    name: &str,
-) -> Result<NodeId, PackError> {
-    fields
-        .iter()
-        .find(|(key, _)| key.as_ref() == name)
-        .map(|(_, value)| *value)
-        .ok_or_else(|| loader.error(node, format!("missing field `{name}`")))
-}
-
-/// Loads a resource pack manifest node, enforcing the manifest field rules
-/// before handing the table fields to the resource loader.
-pub fn load_resource_pack_file(
-    loader: &mut Loader,
-    node: NodeId,
-    ctx: &mut ResourceContext,
-) -> Result<ResourcePackFile, PackError> {
-    let fields = loader.mapping(node)?;
-    for (key, value) in &fields {
-        if !RESOURCE_PACK_FIELDS.contains(&key.as_ref()) {
-            return Err(loader.error(*value, format!("unknown manifest field `{key}`")));
-        }
-    }
-    let format_node = manifest_field(loader, node, &fields, "format")?;
-    if loader.file_ref_path(format_node).is_some() {
-        return Err(loader.error(
-            format_node,
-            "manifest field `format` must be written directly, not as a file reference",
-        ));
-    }
-    let format = loader.u32(format_node)?;
-    if format != 3 {
-        return Err(loader.error(
-            format_node,
-            format!("unsupported resource pack format {format}; expected 3"),
-        ));
-    }
-    for name in RESOURCE_TABLE_FIELDS {
-        let node = manifest_field(loader, node, &fields, name)?;
-        if matches!(name, "symbol_shape" | "model_geometry") && loader.file_ref_path(node).is_some()
-        {
-            return Err(loader.error(
-                node,
-                format!(
-                    "manifest field `{name}` must be written directly as `@dir:...`, not as a file reference"
-                ),
-            ));
-        }
-    }
-    let view = loader.mapping_subset(node, &RESOURCE_TABLE_FIELDS)?;
-    let pack = decode_resource_pack(loader, view, ctx)?;
-    Ok(ResourcePackFile { pack })
 }
 
 /// Loads the complete resource pack from an archive.
+///
+/// The resource manifest owns `format` (version 4); the remaining record is
+/// handed to [`ResourcePack::load`], which reads the `l10n`, `element_meta`,
+/// `one_line_model` and `model` tables in any written order and rejects unknown
+/// fields such as `name`.
 pub fn load_resource_pack(bytes: &[u8]) -> Result<ResourcePack, PackError> {
-    let mut loader = Loader::new(
-        bytes,
-        Limits {
-            max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
-            max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
-        },
-    )?;
-    let node = loader.pack_root()?;
-    let mut context = ResourceContext::new();
-    let file = load_resource_pack_file(&mut loader, node, &mut context)?;
-    Ok(file.pack)
+    let tree = NodeTree::load(bytes)?;
+    let manifest = ResourceManifest::load(&tree.root())?;
+    ResourcePack::load(&manifest.record)
 }
 
 #[cfg(test)]
@@ -209,42 +102,47 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use ccineud_common::load::{decode_behavior_pack, BehaviorContext};
-    use ccineud_common::registry::BehaviorPack;
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+    use ccineud_common::manifest::BehaviorManifest;
+    use ccineud_common::registry::symbol::TextPart;
+    use ccineud_common::registry::{BehaviorPack, ResourcePack};
+    use ccineud_resources::archive::NodeTree;
+    use ccineud_resources::error::{ErrorLocation, PackError};
+    use ccineud_resources::shape::DrawInst;
     use ccineud_resources::zip::write_stored;
+    use ccineud_util::math::Rgba;
 
-    use ccineud_common::load::ResourceContext;
-    use ccineud_resources::loader::Loader;
-    use ccineud_resources::zip::Limits;
-
-    use super::{load_resource_pack, load_resource_pack_file};
+    use super::load_resource_pack;
     use crate::resources::Resources;
 
-    fn pack_entries(root: &Path, extra: Option<(&str, Vec<u8>)>) -> Box<[u8]> {
-        fn collect(root: &Path, current: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
-            let mut children: Vec<PathBuf> = fs::read_dir(root.join(current))
-                .expect("content directory is readable")
-                .map(|entry| entry.expect("directory entry").path())
-                .collect();
-            children.sort();
-            for path in children {
-                let relative = path
-                    .strip_prefix(root)
-                    .expect("entry lies under root")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if path.is_dir() {
-                    collect(root, Path::new(&relative), entries);
-                } else {
-                    entries.push((relative, fs::read(&path).expect("content file")));
-                }
+    fn collect(root: &Path, current: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
+        let mut children: Vec<PathBuf> = fs::read_dir(root.join(current))
+            .expect("content directory is readable")
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        children.sort();
+        for path in children {
+            let relative = path
+                .strip_prefix(root)
+                .expect("entry lies under root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                collect(root, Path::new(&relative), entries);
+            } else {
+                entries.push((relative, fs::read(&path).expect("content file")));
             }
         }
+    }
+
+    fn pack_entries(root: &Path, overrides: &[(&str, Option<&[u8]>)]) -> Box<[u8]> {
         let mut entries = Vec::new();
         collect(root, Path::new(""), &mut entries);
-        if let Some((name, data)) = extra {
+        for (name, data) in overrides {
             entries.retain(|(key, _)| key != name);
-            entries.push((name.to_owned(), data));
+            if let Some(data) = data {
+                entries.push(((*name).to_owned(), data.to_vec()));
+            }
         }
         let borrowed: Vec<(&str, &[u8])> = entries
             .iter()
@@ -255,104 +153,215 @@ mod tests {
 
     fn behavior_pack() -> BehaviorPack {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/behavior");
-        let manifest = b"tag: \"@file:tags.yml\"\ntiles: \"@file:tiles.yml\"\nmap_preset: \"@file:presets.yml\"\nelement_def: \"@file:elements.yml\"\nline_def: \"@file:lines.yml\"\n";
-        let bytes = pack_entries(&root, Some(("pack.yml", manifest.to_vec())));
-        let mut loader = Loader::new(
-            &bytes,
-            Limits {
-                max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
-                max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
-            },
-        )
-        .expect("behavior archive is valid");
-        let node = loader.pack_root().expect("manifest exists");
-        let mut context = BehaviorContext::new();
-        decode_behavior_pack(&mut loader, node, &mut context).expect("behavior pack loads")
+        let bytes = pack_entries(&root, &[]);
+        let tree = NodeTree::load(&bytes).expect("behavior archive is valid");
+        let manifest = BehaviorManifest::load(&tree.root()).expect("manifest exists");
+        BehaviorPack::load(&manifest.record).expect("behavior pack loads")
     }
 
     fn resource_archive() -> Box<[u8]> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
-        pack_entries(&root, None)
+        pack_entries(&root, &[])
+    }
+
+    fn node_location(error: &PackError) -> (&str, u32, u32) {
+        match error.location.as_ref().expect("location") {
+            ErrorLocation::Node {
+                file, line, column, ..
+            }
+            | ErrorLocation::File { file, line, column } => (file, *line, *column),
+        }
     }
 
     #[test]
     fn resource_tables_load_without_a_behavior_pack() {
         let bytes = resource_archive();
-        let pack = load_resource_pack(&bytes).expect("resource pack loads");
+        let pack: ResourcePack = load_resource_pack(&bytes).expect("resource pack loads");
         assert!(!pack.l10n.is_empty());
         assert!(!pack.element_meta.is_empty());
         assert!(!pack.one_line_model.is_empty());
         assert!(!pack.model.is_empty());
-        assert!(!pack.symbol_shape.is_empty());
-        assert!(!pack.model_geometry.is_empty());
+        assert!(pack
+            .one_line_model
+            .iter()
+            .all(|(_, model)| !model.drawing.draw_insts.is_empty()));
+        assert!(pack
+            .model
+            .iter()
+            .all(|(_, model)| model.geometry.primitive_count() > 0));
         let behavior = behavior_pack();
         for key in behavior.element_def.keys() {
             assert!(pack.element_meta.find(key).is_some(), "meta for {key}");
         }
         for (meta_id, meta) in pack.element_meta.iter() {
-            let key = pack.element_meta.key_of(meta_id).expect("meta key");
+            let key = pack
+                .element_meta
+                .key_of(meta_id)
+                .expect("meta key")
+                .to_owned();
             if let Some(model_key) = &meta.one_line_model {
                 assert!(pack.one_line_model.find(model_key.as_str()).is_some());
             }
             if let Some(model_key) = &meta.model {
                 assert!(pack.model.find(model_key.as_str()).is_some());
             }
-            let _ = key;
+            assert!(!key.is_empty());
         }
         let mut resources = Resources::new(pack.clone());
         let generation = resources.generation();
-        resources.replace(pack);
+        resources.replace(pack.clone());
         assert_ne!(resources.generation(), generation);
+
+        let decoded = ResourcePack::from_bytes(&pack.to_bytes().expect("pack encodes"))
+            .expect("pack decodes");
+        assert_eq!(decoded, pack);
     }
 
     #[test]
-    fn resource_manifest_requires_format_three_and_direct_asset_directories() {
+    fn resource_manifest_is_format_four_with_reordered_tables_and_file_metadata() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
-        let format_two = b"format: 2\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\nsymbol_shape: \"@dir:symbols\"\nmodel_geometry: \"@dir:meshes\"\n";
-        let bytes = pack_entries(&root, Some(("pack.yml", format_two.to_vec())));
-        let error = load_resource_pack(&bytes).expect_err("format 2 is rejected");
-        assert!(error.message.contains("expected 3"));
+        let builtin = load_resource_pack(&resource_archive()).expect("builtin loads");
 
-        let removed_field = b"format: 3\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@file:one-line.yml\"\nsymbol_shape: \"@dir:symbols\"\nmodel_geometry: \"@dir:meshes\"\n";
-        let bytes = pack_entries(&root, Some(("pack.yml", removed_field.to_vec())));
-        let error = load_resource_pack(&bytes).expect_err("removed manifest field is rejected");
-        assert!(error.message.contains("unknown manifest field"));
+        let reordered = b"format: 4\nmodel: \"@dir:meshes\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@dir:symbols\"\nl10n: \"@file:l10n.yml\"\n";
+        let bytes = pack_entries(&root, &[("pack.yml", Some(reordered))]);
+        let pack = load_resource_pack(&bytes).expect("reordered tables load");
+        assert_eq!(pack, builtin);
 
-        let file_ref = b"format: 3\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\nsymbol_shape: \"@file:symbols.yml\"\nmodel_geometry: \"@dir:meshes\"\n";
-        let bytes = pack_entries(&root, Some(("pack.yml", file_ref.to_vec())));
-        let error = load_resource_pack(&bytes).expect_err("@dir field cannot be a file reference");
-        assert!(error.message.contains("directly"));
+        let file_format = b"format: \"@file:meta/format.yml\"\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@dir:symbols\"\nmodel: \"@dir:meshes\"\n";
+        let bytes = pack_entries(
+            &root,
+            &[
+                ("pack.yml", Some(file_format)),
+                ("meta/format.yml", Some(b"4\n")),
+            ],
+        );
+        assert_eq!(
+            load_resource_pack(&bytes).expect("@file: format loads"),
+            builtin
+        );
 
-        let bad_extension = pack_entries(&root, Some(("symbols/bad.png", b"not an svg".to_vec())));
-        let error = load_resource_pack(&bad_extension).expect_err("unknown extension is rejected");
-        assert!(error.message.contains(".svg"));
+        for format in [2u32, 3, 5] {
+            let manifest = format!(
+                "format: {format}\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@dir:symbols\"\nmodel: \"@dir:meshes\"\n"
+            );
+            let bytes = pack_entries(&root, &[("pack.yml", Some(manifest.as_bytes()))]);
+            let error = load_resource_pack(&bytes).expect_err("other formats are rejected");
+            assert!(error.message.contains("format"));
+            assert!(error.message.contains("expected 4"));
+        }
 
-        let nested = pack_entries(&root, Some(("symbols/sub/nested.svg", b"<svg/>".to_vec())));
-        let error = load_resource_pack(&nested).expect_err("subdirectory is rejected");
-        assert!(error.message.contains("subdirectory"));
+        let unknown = b"format: 4\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@dir:symbols\"\nmodel: \"@dir:meshes\"\nsymbol_shape: {}\n";
+        let bytes = pack_entries(&root, &[("pack.yml", Some(unknown))]);
+        let error = load_resource_pack(&bytes).expect_err("unknown field is rejected");
+        assert!(error.message.contains("symbol_shape"));
+        assert_eq!(node_location(&error), ("pack.yml", 6, 15));
+
+        let named = b"format: 4\nname: demo\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@dir:symbols\"\nmodel: \"@dir:meshes\"\n";
+        let bytes = pack_entries(&root, &[("pack.yml", Some(named))]);
+        let error = load_resource_pack(&bytes).expect_err("resource manifest has no name");
+        assert!(error.message.contains("name"));
+        assert_eq!(node_location(&error), ("pack.yml", 2, 7));
+
+        let missing = b"format: 4\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\none_line_model: \"@dir:symbols\"\n";
+        let bytes = pack_entries(&root, &[("pack.yml", Some(missing))]);
+        let error = load_resource_pack(&bytes).expect_err("missing table is rejected");
+        assert!(error.message.contains("model"));
+        assert!(error.message.contains("missing"));
+        assert_eq!(node_location(&error), ("pack.yml", 1, 1));
     }
 
     #[test]
-    fn resource_metadata_missing_l10n_target_fails_at_load() {
+    fn resource_metadata_missing_l10n_target_fails_at_field_with_chain() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
-        let meta = "element.breaker:\n  name: \"@key:l10n.missing.entry\"\n  desc: \"@key:l10n.element.breaker.desc\"\n";
-        let bytes = pack_entries(&root, Some(("element-meta.yml", meta.as_bytes().to_vec())));
+        let meta = "element.breaker:\n  name: \"l10n.missing.entry\"\n  desc: \"l10n.element.breaker.desc\"\n  one_line_model: \"element.breaker\"\n  model: \"element.breaker\"\n";
+        let bytes = pack_entries(&root, &[("element-meta.yml", Some(meta.as_bytes()))]);
         let error = load_resource_pack(&bytes).expect_err("missing localization target fails");
-        assert!(error.message.contains("l10n.missing.entry"));
-        assert!(error.message.contains("l10n"));
+        assert!(
+            error.message.contains("element.breaker"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("l10n.missing.entry"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("name"), "{}", error.message);
+        assert_eq!(node_location(&error), ("element-meta.yml", 2, 9));
+        assert!(!error.chain.is_empty());
+    }
+
+    #[test]
+    fn resource_metadata_missing_model_reference_fails_at_field() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
+        for (field, value, key) in [
+            ("one_line_model", "missing-symbol", "single-line model"),
+            ("model", "missing-model", "3D model"),
+        ] {
+            let meta = format!(
+                "element.breaker:\n  name: \"l10n.element.breaker.name\"\n  desc: \"l10n.element.breaker.desc\"\n  {field}: \"{value}\"\n"
+            );
+            let bytes = pack_entries(&root, &[("element-meta.yml", Some(meta.as_bytes()))]);
+            let error = load_resource_pack(&bytes).expect_err("missing model reference fails");
+            assert!(
+                error.message.contains("element.breaker"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains(field), "{}", error.message);
+            assert!(error.message.contains(value), "{}", error.message);
+            assert!(error.message.contains(key), "{}", error.message);
+            let expected_column = if field == "one_line_model" { 19 } else { 10 };
+            assert_eq!(
+                node_location(&error),
+                ("element-meta.yml", 4, expected_column)
+            );
+            assert!(!error.chain.is_empty());
+        }
+    }
+
+    #[test]
+    fn resource_field_order_and_unknown_or_missing_entry_fields_are_checked() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
+        let builtin = load_resource_pack(&resource_archive()).expect("builtin loads");
+        let reordered = "element.breaker:\n  model: \"element.breaker\"\n  one_line_model: \"element.breaker\"\n  desc: \"l10n.element.breaker.desc\"\n  name: \"l10n.element.breaker.name\"\n";
+        let bytes = pack_entries(&root, &[("element-meta.yml", Some(reordered.as_bytes()))]);
+        let pack = load_resource_pack(&bytes).expect("reordered entry fields load");
+        assert_eq!(
+            pack.element_meta.resolve("element.breaker"),
+            builtin.element_meta.resolve("element.breaker")
+        );
+
+        let missing_field = "element.breaker:\n  name: \"l10n.element.breaker.name\"\n  one_line_model: \"element.breaker\"\n  model: \"element.breaker\"\n";
+        let bytes = pack_entries(
+            &root,
+            &[("element-meta.yml", Some(missing_field.as_bytes()))],
+        );
+        let error = load_resource_pack(&bytes).expect_err("missing required field is rejected");
+        assert!(error.message.contains("desc"), "{}", error.message);
+        assert!(error.message.contains("missing"), "{}", error.message);
+        assert_eq!(node_location(&error), ("element-meta.yml", 2, 3));
+
+        let unknown_field = "element.breaker:\n  name: \"l10n.element.breaker.name\"\n  desc: \"l10n.element.breaker.desc\"\n  one_line_model: \"element.breaker\"\n  model: \"element.breaker\"\n  extra: 1\n";
+        let bytes = pack_entries(
+            &root,
+            &[("element-meta.yml", Some(unknown_field.as_bytes()))],
+        );
+        let error = load_resource_pack(&bytes).expect_err("unknown field is rejected");
+        assert!(error.message.contains("extra"), "{}", error.message);
+        assert_eq!(node_location(&error), ("element-meta.yml", 6, 10));
+
+        let duplicate = "element.breaker:\n  name: \"l10n.element.breaker.name\"\n  name: \"l10n.element.breaker.name\"\n  desc: \"l10n.element.breaker.desc\"\n";
+        let bytes = pack_entries(&root, &[("element-meta.yml", Some(duplicate.as_bytes()))]);
+        let error = load_resource_pack(&bytes).expect_err("duplicate field is rejected");
+        assert!(error.message.contains("duplicate"), "{}", error.message);
+        assert_eq!(node_location(&error), ("element-meta.yml", 3, 3));
     }
 
     #[test]
     fn migrated_builtin_assets_keep_bounds_labels_and_geometry() {
-        use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
-        use ccineud_common::registry::symbol::TextPart;
-        use ccineud_resources::shape::DrawInst;
-        use ccineud_util::math::Rgba;
-
         let bytes = resource_archive();
         let pack = load_resource_pack(&bytes).expect("pack loads");
-        assert_eq!(pack.symbol_shape.len(), 9);
-        assert_eq!(pack.model_geometry.len(), 9);
 
         let breaker = pack
             .one_line_model
@@ -374,13 +383,9 @@ mod tests {
                 .one_line_model
                 .resolve(key)
                 .expect("multi-port model exists");
-            let shape = pack
-                .symbol_shape
-                .get(model.drawing)
-                .expect("model drawing exists");
             let mut hidden = Vec::new();
-            for pair in shape.draw_insts.windows(2) {
-                if let DrawInst::BrIfMerged { cond, .. } = &pair[0] {
+            for pair in model.drawing.draw_insts.windows(2) {
+                if let DrawInst::BrIf { condition, .. } = &pair[0] {
                     assert!(
                         matches!(
                             &pair[1],
@@ -391,7 +396,7 @@ mod tests {
                         ),
                         "the guarded port path draws the visible arm"
                     );
-                    hidden.push(*cond);
+                    hidden.push(*condition);
                 }
             }
             assert_eq!(hidden, hidden_groups, "guarded port paths of `{key}`");
@@ -401,11 +406,8 @@ mod tests {
             .one_line_model
             .resolve("element.generator")
             .expect("generator symbol");
-        let shape = pack
-            .symbol_shape
-            .get(generator.drawing)
-            .expect("drawing exists");
-        let text = shape
+        let text = generator
+            .drawing
             .draw_insts
             .iter()
             .find_map(|inst| match inst {
@@ -429,10 +431,7 @@ mod tests {
         let model = pack.model.resolve("element.breaker").expect("model");
         assert!((model.bounds.lower.z).abs() < 1e-5);
         assert!((model.bounds.upper.z - 1.61).abs() < 1e-4);
-        let geometry = pack
-            .model_geometry
-            .get(model.geometry)
-            .expect("geometry exists");
+        let geometry = &model.geometry;
         assert_eq!(geometry.triangles.len(), 176);
         assert!(geometry
             .triangles
@@ -457,10 +456,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(-0.65, 0.0, 3.0), (0.0, 0.0, 3.0), (0.65, 0.0, 3.0)]
         );
-        let workshop_geometry = pack
-            .model_geometry
-            .get(workshop.geometry)
-            .expect("workshop geometry");
+        let workshop_geometry = &workshop.geometry;
         assert!(workshop_geometry.triangles.len() > 10_000);
         let top_vertices: Vec<_> = workshop_geometry
             .triangles
@@ -495,31 +491,34 @@ mod tests {
         assert!(pack.model.resolve("element.generator.star").is_none());
 
         let encoded = pack.to_bytes().expect("resource pack encodes");
-        let decoded = ccineud_common::registry::ResourcePack::from_bytes(&encoded)
-            .expect("resource pack decodes");
+        let decoded = ResourcePack::from_bytes(&encoded).expect("resource pack decodes");
         assert_eq!(decoded, pack);
     }
 
     #[test]
-    fn resource_manifest_rejects_file_references_for_format() {
+    fn resource_model_file_errors_keep_node_position_and_chain() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/resource");
-        let manifest = b"format: \"@file:other.yml\"\nl10n: \"@file:l10n.yml\"\nelement_meta: \"@file:element-meta.yml\"\nsymbol_shape: \"@dir:symbols\"\nmodel_geometry: \"@dir:meshes\"\n";
-        let bytes = pack_entries(&root, Some(("pack.yml", manifest.to_vec())));
-        let mut loader = Loader::new(
-            &bytes,
-            Limits {
-                max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
-                max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
-            },
-        )
-        .expect("archive is valid");
-        let node = loader.pack_root().expect("manifest exists");
-        let mut context = ResourceContext::new();
-        let result = load_resource_pack_file(&mut loader, node, &mut context);
-        let error = match result {
-            Ok(_) => panic!("format cannot be a reference"),
-            Err(error) => error,
-        };
-        assert!(error.message.contains("written directly"));
+        let broken = b"<svg xmlns=\"http://www.w3.org/2000/svg\">\n  <path data-port=\"0\" data-port-group=\"0\" d=\"M 0 0 L 1 0\" data-unknown=\"x\"/>\n</svg>\n";
+        let bytes = pack_entries(&root, &[("symbols/element.breaker.svg", Some(broken))]);
+        let error = load_resource_pack(&bytes).expect_err("unknown SVG attribute is rejected");
+        assert!(error.message.contains("data-unknown"), "{}", error.message);
+        assert_eq!(
+            node_location(&error),
+            ("symbols/element.breaker.svg", 2, 59)
+        );
+        assert!(!error.chain.is_empty());
+
+        let wrong_kind = pack_entries(
+            &root,
+            &[(
+                "symbols/bad.glb",
+                Some(include_bytes!(
+                    "../../../content/resource/meshes/element.breaker.glb"
+                )),
+            )],
+        );
+        let error = load_resource_pack(&wrong_kind).expect_err("GLB in symbol table is rejected");
+        assert!(error.message.contains("GLB"), "{}", error.message);
+        assert!(!error.chain.is_empty());
     }
 }

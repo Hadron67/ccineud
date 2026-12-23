@@ -1,4 +1,5 @@
-//! Derive macros for `ccineud_codec::Encode` and `ccineud_codec::Decode`.
+//! Derive macros for `ccineud_codec::Encode`, `ccineud_codec::Decode`,
+//! `ccineud_codec::SemanticHash` and computed fields.
 //!
 //! The same structural rules are used by both directions:
 //! * a named struct is a record (`begin_struct`, named `field`s, `end_struct`);
@@ -35,6 +36,24 @@
 //! * `#[codec(default = expression)]` supplies the value of a missing (or
 //!   skipped) field while decoding. It is evaluated once, only when needed.
 //! * `#[codec(skip)]` excludes a field from encoding and from the input.
+//! * `#[codec(computed = expression)]` or `#[codec(computed = |binding: Type,
+//!   ...| expression)]` marks a derived field of a named struct. It is never
+//!   declared or written, and never read from the input; a structured input
+//!   that contains its name is rejected as an unknown field. The `Computed`
+//!   derive generates an associated function `compute_fields` that receives
+//!   every non-computed field by value and the declared bindings, evaluates the
+//!   expressions in declaration order (each must return
+//!   `Result<T, Box<str>>`), and constructs the value. The function lives in
+//!   the type's own crate (`pub(crate)`) so the shared finish method of the
+//!   type calls it after every non-computed field is known. A type with
+//!   computed fields must also derive `Computed`; its derived `Decode` calls
+//!   `compute_fields` after the record is closed, and types whose expressions
+//!   take bindings implement `Decode` manually and call the shared finish
+//!   method. `computed` fields cannot be combined with other field options,
+//!   unnamed fields, enums or `transparent`.
+//! * `#[derive(SemanticHash)]` implements `ccineud_codec::SemanticHash` for
+//!   structs and enums. Struct fields fold in declaration order and skip
+//!   `computed` fields; an enum folds its variant index and payload fields.
 //! * `#[codec(transparent)]` on a container with exactly one non-skipped field
 //!   forwards the codec directly to that field.
 //! * `#[codec(encode_ctx = Type)]` / `#[codec(decode_ctx = Type)]` on a
@@ -81,9 +100,39 @@ pub fn derive_decode(input: TokenStream) -> TokenStream {
     }
 }
 
+#[proc_macro_derive(Computed, attributes(codec))]
+pub fn derive_computed(input: TokenStream) -> TokenStream {
+    let input = match syn::parse::<DeriveInput>(input) {
+        Ok(input) => input,
+        Err(error) => return error.to_compile_error().into(),
+    };
+    match expand_computed(input) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_derive(SemanticHash, attributes(codec))]
+pub fn derive_semantic_hash(input: TokenStream) -> TokenStream {
+    let input = match syn::parse::<DeriveInput>(input) {
+        Ok(input) => input,
+        Err(error) => return error.to_compile_error().into(),
+    };
+    match expand_semantic_hash(input) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
 #[derive(Clone)]
 struct CtxBinding {
     binding: Ident,
+    expr: Expr,
+}
+
+#[derive(Clone)]
+struct ComputedExpr {
+    params: Vec<(Ident, Type)>,
     expr: Expr,
 }
 
@@ -96,6 +145,7 @@ struct FieldAttrs {
     decode_when: Option<CtxBinding>,
     default: Option<Expr>,
     skip: bool,
+    computed: Option<ComputedExpr>,
 }
 
 #[derive(Default)]
@@ -303,7 +353,253 @@ fn expand_decode(input: DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
+fn expand_computed(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let model = build_model(&input)?;
+    validate_computed_positions(&model)?;
+    let computed = computed_fields(&model);
+    if computed.is_empty() {
+        return Ok(TokenStream2::new());
+    }
+    let first = computed[0]
+        .attrs
+        .computed
+        .as_ref()
+        .expect("computed field has its expression");
+    let params = &first.params;
+    for field in &computed[1..] {
+        let spec = field
+            .attrs
+            .computed
+            .as_ref()
+            .expect("computed field has its expression");
+        let same_signature = spec.params.len() == params.len()
+            && spec.params.iter().zip(params.iter()).all(|(left, right)| {
+                let (left_name, left_ty) = left;
+                let (right_name, right_ty) = right;
+                left_name == right_name
+                    && quote!(#left_ty).to_string() == quote!(#right_ty).to_string()
+            });
+        if !same_signature {
+            return Err(syn::Error::new_spanned(
+                &model.ident,
+                "every `codec(computed)` field must declare the same binding list",
+            ));
+        }
+    }
+    let mut reserved: HashSet<String> = HashSet::new();
+    for field in &model.fields {
+        if !reserved.insert(field.ident.as_ref().unwrap().to_string()) {
+            return Err(syn::Error::new_spanned(
+                &model.ident,
+                "duplicate field name in computed type",
+            ));
+        }
+    }
+    for (binding, _) in params {
+        if !reserved.insert(binding.to_string()) {
+            return Err(syn::Error::new_spanned(
+                &model.ident,
+                "a `codec(computed)` binding may not shadow a field name",
+            ));
+        }
+    }
+    let mut parameters = Vec::new();
+    for field in &model.fields {
+        if field.attrs.computed.is_some() {
+            continue;
+        }
+        let ident = field.ident.as_ref().unwrap();
+        let ty = &field.ty;
+        parameters.push(quote! { #ident: #ty });
+    }
+    for (binding, ty) in params {
+        parameters.push(quote! { #binding: #ty });
+    }
+    let mut computed_names = Vec::new();
+    let mut expressions = Vec::new();
+    for field in &computed {
+        let ident = field.ident.as_ref().unwrap();
+        let spec = field
+            .attrs
+            .computed
+            .as_ref()
+            .expect("computed field has its expression");
+        let expr = &spec.expr;
+        let ty = &field.ty;
+        let value_ident = Ident::new(
+            &format!("__ccineud_computed_value_{}", field.index),
+            Span::call_site(),
+        );
+        computed_names.push(quote! { #ident });
+        expressions.push(quote! {
+            {
+                let #value_ident: ::core::result::Result<
+                    #ty,
+                    ::std::boxed::Box<::std::primitive::str>,
+                > = { #expr };
+                #value_ident?
+            }
+        });
+    }
+    let field_names: Vec<TokenStream2> = model
+        .fields
+        .iter()
+        .map(|field| {
+            let ident = field.ident.as_ref().unwrap();
+            quote! { #ident }
+        })
+        .collect();
+    let ident = &model.ident;
+    let generics = input.generics.clone();
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
+    let (_, type_generics, _) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #impl_generics #ident #type_generics #where_clause {
+            #[allow(dead_code)]
+            pub(crate) fn compute_fields(
+                #(#parameters),*
+            ) -> ::core::result::Result<Self, ::std::boxed::Box<::std::primitive::str>> {
+                let (#(#computed_names,)*) = (#(#expressions,)*);
+                ::core::result::Result::Ok(Self { #(#field_names),* })
+            }
+        }
+    })
+}
+
+fn expand_semantic_hash(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let model = build_model(&input)?;
+    validate_computed_positions(&model)?;
+    let mut generics = input.generics.clone();
+    for field in all_fields(&model) {
+        if field.attrs.computed.is_some() {
+            continue;
+        }
+        let ty = &field.ty;
+        generics
+            .make_where_clause()
+            .predicates
+            .push(syn::parse_quote! { #ty: ::ccineud_codec::SemanticHash });
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    collect_idents(input.to_token_stream(), &mut used);
+    let hasher = fresh_ident(&mut used, "__ccineud_hasher");
+    let state = fresh_ident(&mut used, "__ccineud_state");
+    let body = semantic_hash_body(&model, &state);
+    let ident = &model.ident;
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
+    let (_, type_generics, _) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #impl_generics ::ccineud_codec::SemanticHash for #ident #type_generics #where_clause {
+            fn semantic_hash<#hasher: ::ccineud_codec::SemanticHasher + ?Sized>(
+                &self,
+                #state: &mut #hasher,
+            ) {
+                #body
+            }
+        }
+    })
+}
+
+fn semantic_hash_body(model: &Model, state: &Ident) -> TokenStream2 {
+    match model.kind {
+        ModelKind::NamedStruct => {
+            let mut ops = Vec::new();
+            for field in &model.fields {
+                if field.attrs.computed.is_some() {
+                    continue;
+                }
+                let ident = field.ident.as_ref().unwrap();
+                ops.push(quote! {
+                    ::ccineud_codec::SemanticHash::semantic_hash(&self.#ident, #state);
+                });
+            }
+            quote! { #(#ops)* }
+        }
+        ModelKind::TupleSingle | ModelKind::TupleMany => {
+            let mut ops = Vec::new();
+            for field in &model.fields {
+                let index = syn::Index::from(field.index);
+                ops.push(quote! {
+                    ::ccineud_codec::SemanticHash::semantic_hash(&self.#index, #state);
+                });
+            }
+            quote! { #(#ops)* }
+        }
+        ModelKind::NamedEnum => {
+            let mut arms = Vec::new();
+            for variant in &model.variants {
+                let variant_ident = &variant.ident;
+                let index = variant.index;
+                let pattern = match variant.kind {
+                    VariantKind::Unit => quote! { Self::#variant_ident },
+                    VariantKind::EmptyTuple => quote! { Self::#variant_ident() },
+                    VariantKind::TupleSingle | VariantKind::TupleMany => {
+                        let idents: Vec<TokenStream2> = variant
+                            .fields
+                            .iter()
+                            .map(|field| {
+                                let ident = Ident::new(
+                                    &format!("__ccineud_value_{}", field.index),
+                                    Span::call_site(),
+                                );
+                                quote! { #ident }
+                            })
+                            .collect();
+                        quote! { Self::#variant_ident(#(#idents),*) }
+                    }
+                    VariantKind::Named => {
+                        let bindings: Vec<TokenStream2> = variant
+                            .fields
+                            .iter()
+                            .map(|field| {
+                                let name = field.ident.as_ref().unwrap();
+                                let ident = Ident::new(
+                                    &format!("__ccineud_value_{}", field.index),
+                                    Span::call_site(),
+                                );
+                                quote! { #name: #ident }
+                            })
+                            .collect();
+                        quote! { Self::#variant_ident { #(#bindings),* } }
+                    }
+                };
+                let payloads: Vec<TokenStream2> = variant
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let ident = Ident::new(
+                            &format!("__ccineud_value_{}", field.index),
+                            Span::call_site(),
+                        );
+                        quote! {
+                            ::ccineud_codec::SemanticHash::semantic_hash(#ident, #state);
+                        }
+                    })
+                    .collect();
+                arms.push(quote! {
+                    #pattern => {
+                        ::ccineud_codec::SemanticHash::semantic_hash(&#index, #state);
+                        #(#payloads)*
+                    }
+                });
+            }
+            quote! {
+                match self {
+                    #(#arms),*
+                }
+            }
+        }
+    }
+}
+
 fn validate_container(model: &Model, attrs: &ContainerAttrs) -> syn::Result<()> {
+    validate_computed_positions(model)?;
+    if attrs.transparent && all_fields(model).iter().any(|f| f.attrs.computed.is_some()) {
+        return Err(syn::Error::new_spanned(
+            &model.ident,
+            "`codec(computed)` cannot be used with `codec(transparent)`",
+        ));
+    }
     for field in active_fields(model) {
         if (field.attrs.encode_when.is_some() || field.attrs.decode_when.is_some())
             && field.ident.is_none()
@@ -326,7 +622,7 @@ fn validate_container(model: &Model, attrs: &ContainerAttrs) -> syn::Result<()> 
     let active = model
         .fields
         .iter()
-        .filter(|field| !field.attrs.skip)
+        .filter(|field| is_wire_field(field))
         .count();
     if attrs.transparent || matches!(model.kind, ModelKind::TupleSingle) {
         if active != 1 {
@@ -337,6 +633,39 @@ fn validate_container(model: &Model, attrs: &ContainerAttrs) -> syn::Result<()> 
         }
     }
     Ok(())
+}
+
+fn is_wire_field(field: &FieldInfo) -> bool {
+    !field.attrs.skip && field.attrs.computed.is_none()
+}
+
+fn validate_computed_positions(model: &Model) -> syn::Result<()> {
+    for field in all_fields(model) {
+        if field.attrs.computed.is_some() && field.ident.is_none() {
+            return Err(syn::Error::new_spanned(
+                &model.ident,
+                "`codec(computed)` requires named fields",
+            ));
+        }
+    }
+    if matches!(model.kind, ModelKind::NamedEnum)
+        && all_fields(model)
+            .iter()
+            .any(|field| field.attrs.computed.is_some())
+    {
+        return Err(syn::Error::new_spanned(
+            &model.ident,
+            "`codec(computed)` is only valid on named structs",
+        ));
+    }
+    Ok(())
+}
+
+fn computed_fields(model: &Model) -> Vec<&FieldInfo> {
+    all_fields(model)
+        .into_iter()
+        .filter(|field| field.attrs.computed.is_some())
+        .collect()
 }
 
 fn build_model(input: &DeriveInput) -> syn::Result<Model> {
@@ -464,7 +793,7 @@ fn all_fields(model: &Model) -> Vec<&FieldInfo> {
 fn active_fields(model: &Model) -> Vec<&FieldInfo> {
     all_fields(model)
         .into_iter()
-        .filter(|field| !field.attrs.skip)
+        .filter(|field| is_wire_field(field))
         .collect()
 }
 
@@ -580,7 +909,8 @@ fn parse_container_attrs(attrs: &[Attribute]) -> syn::Result<ContainerAttrs> {
                 }
                 parsed.transparent = true;
             }
-            "skip" | "default" | "encode_with" | "decode_with" | "encode_when" | "decode_when" => {
+            "skip" | "default" | "computed" | "encode_with" | "decode_with" | "encode_when"
+            | "decode_when" => {
                 return Err(syn::Error::new_spanned(
                     attr,
                     format!("`codec({name})` is only valid on fields"),
@@ -607,6 +937,7 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
     let mut used_ctx = false;
     let mut default = None;
     let mut skip = false;
+    let mut computed = None;
     for attr in attrs {
         if attr.path().get_ident().map(|i| i.to_string()).as_deref() != Some("codec") {
             continue;
@@ -720,6 +1051,22 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
                 }
                 decode_when = Some(binding);
             }
+            "computed" => {
+                let rhs = rhs.ok_or_else(|| {
+                    syn::Error::new_spanned(
+                        attr,
+                        "`codec(computed)` requires an expression or `|binding: Type| expression`",
+                    )
+                })?;
+                let parsed = parse_computed(rhs, attr)?;
+                if computed.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "duplicate `codec(computed)` option",
+                    ));
+                }
+                computed = Some(parsed);
+            }
             "default" => {
                 let rhs = rhs.ok_or_else(|| {
                     syn::Error::new_spanned(attr, "`codec(default)` requires an expression")
@@ -758,6 +1105,21 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
             }
         }
     }
+    if computed.is_some()
+        && (skip
+            || default.is_some()
+            || encode_ctx.is_some()
+            || decode_ctx.is_some()
+            || encode_with.is_some()
+            || decode_with.is_some()
+            || encode_when.is_some()
+            || decode_when.is_some())
+    {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "`codec(computed)` cannot be combined with other field options",
+        ));
+    }
     Ok(FieldAttrs {
         encode_ctx,
         decode_ctx,
@@ -767,6 +1129,65 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
         decode_when,
         default,
         skip,
+        computed,
+    })
+}
+
+fn parse_computed(tokens: TokenStream2, attr: &Attribute) -> syn::Result<ComputedExpr> {
+    let starts_with_pipe = matches!(
+        tokens.clone().into_iter().next(),
+        Some(TokenTree::Punct(ref punct)) if punct.as_char() == '|'
+    );
+    if !starts_with_pipe {
+        let expr: Expr = syn::parse2(tokens).map_err(|_| {
+            syn::Error::new_spanned(attr, "`codec(computed)` expects an expression")
+        })?;
+        return Ok(ComputedExpr {
+            params: Vec::new(),
+            expr,
+        });
+    }
+    let closure: syn::ExprClosure = syn::parse2(tokens).map_err(|_| {
+        syn::Error::new_spanned(
+            attr,
+            "`codec(computed)` expects `|binding: Type, ...| expression`",
+        )
+    })?;
+    if closure.movability.is_some()
+        || closure.constness.is_some()
+        || closure.asyncness.is_some()
+        || closure.capture.is_some()
+    {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`codec(computed)` bindings cannot be `move`, `async`, `const` or `static`",
+        ));
+    }
+    let mut params = Vec::with_capacity(closure.inputs.len());
+    for input in &closure.inputs {
+        let syn::Pat::Type(typed) = input else {
+            return Err(syn::Error::new_spanned(
+                input,
+                "`codec(computed)` bindings must be `name: Type`",
+            ));
+        };
+        let syn::Pat::Ident(ident) = typed.pat.as_ref() else {
+            return Err(syn::Error::new_spanned(
+                input,
+                "`codec(computed)` bindings must be plain identifiers",
+            ));
+        };
+        if ident.by_ref.is_some() || ident.mutability.is_some() || ident.subpat.is_some() {
+            return Err(syn::Error::new_spanned(
+                input,
+                "`codec(computed)` bindings must be plain `name: Type` parameters",
+            ));
+        }
+        params.push((ident.ident.clone(), (*typed.ty).clone()));
+    }
+    Ok(ComputedExpr {
+        params,
+        expr: *closure.body,
     })
 }
 
@@ -890,7 +1311,7 @@ fn encode_body(
             }
             let mut ops = Vec::new();
             for field in &model.fields {
-                if field.attrs.skip {
+                if !is_wire_field(field) {
                     continue;
                 }
                 let key = field.key.as_ref().unwrap();
@@ -1108,7 +1529,7 @@ fn encode_named_pattern_fields(
 ) -> syn::Result<TokenStream2> {
     let mut ops = Vec::new();
     for (i, field) in fields.iter().enumerate() {
-        if field.attrs.skip {
+        if !is_wire_field(field) {
             continue;
         }
         let value_ident = Ident::new(&format!("__value_{i}"), Span::call_site());
@@ -1211,7 +1632,7 @@ fn decode_body(
                     let #value = Self { #(#fields),* };
                     #finish
                 })
-            } else {
+            } else if computed_fields(model).is_empty() {
                 let mut ops = Vec::new();
                 for field in &model.fields {
                     let ident = field.ident.as_ref().unwrap();
@@ -1238,6 +1659,46 @@ fn decode_body(
                     #(#ops)*
                     ::ccineud_codec::Decoder::end_struct(#decoder)?;
                     let #value = Self { #(#fields),* };
+                    #finish
+                })
+            } else {
+                let computed = computed_fields(model);
+                if computed.iter().any(|field| {
+                    field
+                        .attrs
+                        .computed
+                        .as_ref()
+                        .is_some_and(|spec| !spec.params.is_empty())
+                }) {
+                    return Err(syn::Error::new_spanned(
+                        &model.ident,
+                        "a type with `codec(computed)` bindings must implement `Decode` manually and call the shared finish method",
+                    ));
+                }
+                let mut ops = Vec::new();
+                let mut args = Vec::new();
+                for field in &model.fields {
+                    if field.attrs.computed.is_some() {
+                        continue;
+                    }
+                    let ident = field.ident.as_ref().unwrap();
+                    ops.push(decode_field_local(
+                        field,
+                        quote! { #ident },
+                        decoder,
+                        ctx,
+                        names,
+                        ctx_ty,
+                    )?);
+                    args.push(quote! { #ident });
+                }
+                let finish = finish_tokens(value, check, &names.error);
+                Ok(quote! {
+                    ::ccineud_codec::Decoder::begin_struct(#decoder, #name_lit)?;
+                    #(#ops)*
+                    ::ccineud_codec::Decoder::end_struct(#decoder)?;
+                    let #value = Self::compute_fields(#(#args),*)
+                        .map_err(::ccineud_codec::Error::invalid)?;
                     #finish
                 })
             }

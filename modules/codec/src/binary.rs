@@ -6,6 +6,7 @@
 //! directly and never convert between widths; an unknown enum index, a boolean
 //! byte other than 0 or 1, truncation and trailing bytes are data errors.
 
+use std::collections::HashSet;
 use std::io;
 
 use crate::bytes;
@@ -16,6 +17,7 @@ const UNKNOWN_VARIANT: &str = "unknown enum variant";
 
 enum EncFrame {
     Struct { field: bool },
+    Map { remaining: usize, key_written: bool },
     Seq { remaining: usize },
     Enum { variant: bool, payload: bool },
 }
@@ -28,6 +30,13 @@ impl EncFrame {
                     return Err(Error::protocol("a record field value was not declared"));
                 }
                 *field = false;
+                Ok(())
+            }
+            EncFrame::Map { key_written, .. } => {
+                if !*key_written {
+                    return Err(Error::protocol("a map entry value was not declared"));
+                }
+                *key_written = false;
                 Ok(())
             }
             EncFrame::Seq { remaining } => {
@@ -99,7 +108,7 @@ impl<W: Write + ?Sized> Encoder for BinaryEncoder<'_, W> {
         Ok(())
     }
 
-    fn field(&mut self, _name: &str) -> Result<(), Error<Self::Source>> {
+    fn field(&mut self, name: &str) -> Result<(), Error<Self::Source>> {
         match self.frames.last_mut() {
             Some(EncFrame::Struct { field }) if !*field => {
                 *field = true;
@@ -108,7 +117,28 @@ impl<W: Write + ?Sized> Encoder for BinaryEncoder<'_, W> {
             Some(EncFrame::Struct { .. }) => Err(Error::protocol(
                 "a record field value must be written before the next field",
             )),
-            _ => Err(Error::protocol("field declared outside a record")),
+            Some(EncFrame::Map {
+                remaining,
+                key_written,
+            }) if !*key_written => {
+                if *remaining == 0 {
+                    return Err(Error::protocol("a map received too many entries"));
+                }
+                if name.is_empty() {
+                    return Err(Error::invalid("map key must not be empty"));
+                }
+                let len = u32::try_from(name.len())
+                    .map_err(|_| Error::unsupported("map key exceeds u32"))?;
+                bytes::write_u32(self.sink, len).map_err(Error::backend)?;
+                bytes::write_bytes(self.sink, name.as_bytes()).map_err(Error::backend)?;
+                *remaining -= 1;
+                *key_written = true;
+                Ok(())
+            }
+            Some(EncFrame::Map { .. }) => Err(Error::protocol(
+                "a map entry value must be written before the next field",
+            )),
+            _ => Err(Error::protocol("field declared outside a record or map")),
         }
     }
 
@@ -126,6 +156,45 @@ impl<W: Write + ?Sized> Encoder for BinaryEncoder<'_, W> {
                 Err(Error::protocol("end_struct does not close the open value"))
             }
             None => Err(Error::protocol("end_struct without an open record")),
+        }
+    }
+
+    fn begin_map(&mut self, len: usize) -> Result<(), Error<Self::Source>> {
+        let len = u32::try_from(len).map_err(|_| Error::unsupported("map length exceeds u32"))?;
+        self.take_value()?;
+        self.write_u32(len)?;
+        self.frames.push(EncFrame::Map {
+            remaining: len as usize,
+            key_written: false,
+        });
+        Ok(())
+    }
+
+    fn end_map(&mut self) -> Result<(), Error<Self::Source>> {
+        match self.frames.pop() {
+            Some(EncFrame::Map {
+                remaining: 0,
+                key_written: false,
+            }) => Ok(()),
+            Some(EncFrame::Map {
+                remaining,
+                key_written,
+            }) => {
+                self.frames.push(EncFrame::Map {
+                    remaining,
+                    key_written,
+                });
+                Err(if key_written {
+                    Error::protocol("a map ended before its last entry value")
+                } else {
+                    Error::protocol("a map ended before all entries")
+                })
+            }
+            Some(other) => {
+                self.frames.push(other);
+                Err(Error::protocol("end_map does not close the open value"))
+            }
+            None => Err(Error::protocol("end_map without an open map")),
         }
     }
 
@@ -275,6 +344,11 @@ enum DecFrame {
     Struct {
         field: bool,
     },
+    Map {
+        remaining: usize,
+        pending: bool,
+        seen: HashSet<Box<str>>,
+    },
     Seq {
         remaining: usize,
     },
@@ -294,6 +368,13 @@ impl DecFrame {
                     return Err(Error::protocol("a record field value was not declared"));
                 }
                 *field = false;
+                Ok(())
+            }
+            DecFrame::Map { pending, .. } => {
+                if !*pending {
+                    return Err(Error::protocol("a map entry value was not declared"));
+                }
+                *pending = false;
                 Ok(())
             }
             DecFrame::Seq { remaining } => {
@@ -401,6 +482,73 @@ impl<R: Read + ?Sized> Decoder for BinaryDecoder<'_, R> {
                 Err(Error::protocol("end_struct does not close the open value"))
             }
             None => Err(Error::protocol("end_struct without an open record")),
+        }
+    }
+
+    fn begin_map(&mut self) -> Result<usize, Error<Self::Source>> {
+        self.take_value()?;
+        let len = bytes::read_u32(self.source).map_err(Error::backend)? as usize;
+        self.frames.push(DecFrame::Map {
+            remaining: len,
+            pending: false,
+            seen: HashSet::new(),
+        });
+        Ok(len)
+    }
+
+    fn next_entry(&mut self) -> Result<String, Error<Self::Source>> {
+        match self.frames.last_mut() {
+            Some(DecFrame::Map {
+                remaining,
+                pending,
+                seen,
+            }) => {
+                if *pending {
+                    return Err(Error::protocol(
+                        "a map entry value must be read before the next entry",
+                    ));
+                }
+                if *remaining == 0 {
+                    return Err(Error::protocol(
+                        "a map requested more entries than declared",
+                    ));
+                }
+                let len = bytes::read_u32(self.source).map_err(Error::backend)? as usize;
+                let raw = bytes::read_vec(self.source, len).map_err(Error::backend)?;
+                let key = String::from_utf8(raw)
+                    .map_err(|_| Error::invalid("map key is not valid UTF-8"))?;
+                if key.is_empty() {
+                    return Err(Error::invalid("map key must not be empty"));
+                }
+                if !seen.insert(key.clone().into_boxed_str()) {
+                    return Err(Error::invalid(format!("duplicate map key `{key}`")));
+                }
+                *remaining -= 1;
+                *pending = true;
+                Ok(key)
+            }
+            _ => Err(Error::protocol("entry requested outside a map")),
+        }
+    }
+
+    fn end_map(&mut self) -> Result<(), Error<Self::Source>> {
+        match self.frames.last() {
+            Some(DecFrame::Map {
+                remaining: 0,
+                pending: false,
+                ..
+            }) => {
+                self.frames.pop();
+                Ok(())
+            }
+            Some(DecFrame::Map { pending: true, .. }) => Err(Error::protocol(
+                "a map entry value was not read before the map ended",
+            )),
+            Some(DecFrame::Map { .. }) => {
+                Err(Error::protocol("a map ended before all entries were read"))
+            }
+            Some(_) => Err(Error::protocol("end_map does not close the open value")),
+            None => Err(Error::protocol("end_map without an open map")),
         }
     }
 

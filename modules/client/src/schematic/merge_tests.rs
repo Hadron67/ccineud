@@ -12,9 +12,7 @@ use ccineud_common::registry::line::{Characteristics, LineDef};
 use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
 use ccineud_common::registry::tag::TagSet;
 use ccineud_common::registry::tile::TileRegistry;
-use ccineud_common::registry::{
-    BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-};
+use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
 use ccineud_common::world::{Element, ElementPortRef, Line, World};
 use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_util::id::Id;
@@ -77,7 +75,6 @@ fn test_behavior_pack(entries: Vec<(&str, ElementDef)>) -> BehaviorPack {
     let mut lines: RegistryBuilder<LineDef> = RegistryBuilder::new();
     lines.add("line.test", test_line_def());
     BehaviorPack {
-        schema: SCHEMA_VERSION,
         content_hash: ContentHash::ZERO,
         tag: Registry::default(),
         tiles: TileRegistry::default(),
@@ -131,7 +128,7 @@ fn test_model(
         })
         .collect();
     OneLineModelDef {
-        drawing: RegistryId::new(0),
+        drawing: ccineud_resources::shape::SymbolShape::default(),
         labels: Vec::new(),
         ports,
         bounds: test_bounds(),
@@ -170,8 +167,6 @@ fn test_resource_pack(entries: Vec<(&str, OneLineModelDef)>) -> ResourcePack {
         element_meta: metas.finish().expect("the test keys are unique"),
         one_line_model: models.finish().expect("the test keys are unique"),
         model: Registry::default(),
-        symbol_shape: Registry::default(),
-        model_geometry: Registry::default(),
     }
 }
 

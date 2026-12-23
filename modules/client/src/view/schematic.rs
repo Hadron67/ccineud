@@ -354,14 +354,11 @@ fn draw_symbol(
     merged: &dyn Fn(u16) -> bool,
     resources: &Resources,
 ) {
-    let Some(shape) = resources.symbol_shape(model.drawing) else {
-        return;
-    };
     replay_shape(
         host,
         projection,
         placement,
-        &shape.draw_insts,
+        &model.drawing.draw_insts,
         model,
         params,
         param_map,
@@ -437,7 +434,7 @@ fn draw_placement_preview(
 /// new subpath, the subpaths are filled with a fan and stroked segment by
 /// segment, and a path left open by malformed content is dropped. `Circle` and
 /// `Text` are self-contained and are drawn where they appear. Instructions
-/// execute in order until `BrIfMerged` jumps forward to a target outside an
+/// execute in order until `BrIf` jumps forward to a target outside an
 /// open path while its port group is merged; the jump keeps the path, stroke
 /// and fill state so conditional blocks always enclose complete elements.
 fn replay_shape(
@@ -461,8 +458,8 @@ fn replay_shape(
     while pc < draw_insts.len() {
         let inst = &draw_insts[pc];
         match inst {
-            DrawInst::BrIfMerged { cond, target } => {
-                if merged(*cond) {
+            DrawInst::BrIf { condition, target } => {
+                if merged(*condition) {
                     pc = usize::try_from(*target).unwrap_or(draw_insts.len());
                 } else {
                     pc += 1;
@@ -1065,9 +1062,7 @@ mod tests {
     };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack};
     use ccineud_common::world::{ElementPortRef, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_resources::shape::{
@@ -1177,20 +1172,10 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
     fn resources_with_symbol(key: &str, symbol: OneLineModelDef) -> Resources {
-        resources_with_symbol_and_shapes(key, symbol, Vec::new())
-    }
-
-    fn resources_with_symbol_and_shapes(
-        key: &str,
-        symbol: OneLineModelDef,
-        shapes: Vec<SymbolShape>,
-    ) -> Resources {
         let mut symbols = RegistryBuilder::new();
         symbols.add(key, symbol);
         let mut metas = RegistryBuilder::new();
@@ -1203,19 +1188,11 @@ mod tests {
                 model: None,
             },
         );
-        let mut shape_table = RegistryBuilder::new();
-        for (index, shape) in shapes.into_iter().enumerate() {
-            shape_table.add(&index.to_string(), shape);
-        }
         Resources::new(ResourcePack {
             l10n: Registry::default(),
             element_meta: metas.finish().expect("the test key is unique"),
             one_line_model: symbols.finish().expect("the test key is unique"),
             model: Registry::default(),
-            symbol_shape: shape_table
-                .finish()
-                .expect("the test shape keys are unique"),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -1247,7 +1224,6 @@ mod tests {
             lines.add("line.test", line);
         }
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -1293,7 +1269,7 @@ mod tests {
 
     fn simple_symbol() -> OneLineModelDef {
         OneLineModelDef {
-            drawing: RegistryId::new(0),
+            drawing: ccineud_resources::shape::SymbolShape::default(),
             labels: Vec::new(),
             ports: vec![
                 symbol_port(-1.0, Vec2::new(-1.0, 0.0)),
@@ -1410,8 +1386,9 @@ mod tests {
                 },
             ],
         };
-        let resources =
-            resources_with_symbol_and_shapes("element.test", simple_symbol(), vec![shape]);
+        let mut symbol = simple_symbol();
+        symbol.drawing = shape;
+        let resources = resources_with_symbol("element.test", symbol);
         let ids = DocumentIds::new();
         let mut api = RecordingApi::default();
         render(
@@ -1609,7 +1586,7 @@ mod tests {
             }],
         };
         let symbol = OneLineModelDef {
-            drawing: RegistryId::new(0),
+            drawing: shape,
             labels: vec![(Box::from("text0"), label)],
             ports: vec![symbol_port(5.0, Vec2::new(1.0, 0.0))],
             bounds: Rect::from_corners(Vec2::new(-2.0, -2.0), Vec2::new(2.0, 2.0)),
@@ -1623,7 +1600,7 @@ mod tests {
                 main_port: 0,
             }],
         };
-        let resources = resources_with_symbol_and_shapes("element.test", symbol, vec![shape]);
+        let resources = resources_with_symbol("element.test", symbol);
 
         let mut view = view();
         view.tool = Tool::PlaceElement(RegistryId::new(0));
@@ -1669,7 +1646,10 @@ mod tests {
     fn merged_groups_skip_the_guarded_drawing_and_continue_at_the_target() {
         let shape = SymbolShape {
             draw_insts: vec![
-                DrawInst::BrIfMerged { cond: 0, target: 6 },
+                DrawInst::BrIf {
+                    condition: 0,
+                    target: 6,
+                },
                 DrawInst::BeginPath {
                     stroke: None,
                     fill: Some(Rgba::rgb(10, 20, 30)),

@@ -158,20 +158,10 @@ fn package_content() -> Result<(), String> {
     let root = root();
     let behavior = pack_directory(&root.join("content/behavior"))?;
     let resource = pack_directory(&root.join("content/resource"))?;
-    let mut loader = ccineud_resources::loader::Loader::new(
-        &behavior,
-        ccineud_resources::zip::Limits {
-            max_total_size: ccineud_resources::DEFAULT_TOTAL_SIZE,
-            max_member_size: ccineud_resources::DEFAULT_MEMBER_SIZE,
-        },
-    )
-    .map_err(|error| format!("behavior pack: {error}"))?;
-    let root_node = loader
-        .pack_root()
+    let tree = ccineud_resources::archive::NodeTree::load(&behavior)
         .map_err(|error| format!("behavior pack: {error}"))?;
-    let mut context = ccineud_common::load::BehaviorContext::new();
     let _file: ccineud_main::content::BehaviorPackFile =
-        ccineud_main::content::load_behavior_pack_file(&mut loader, root_node, &mut context)
+        ccineud_main::content::load_behavior_pack_file(&tree.root())
             .map_err(|error| format!("behavior pack: {error}"))?;
     ccineud_client::resources::load_resource_pack(&resource)
         .map_err(|error| format!("resource pack: {error}"))?;

@@ -27,9 +27,7 @@ use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::math::Vec2;
 use ccineud_util::palette::{PalettedContainer, PalettedContainerElem};
 
-use crate::registry::tile::TileStateId;
-
-use super::WorldCodecContext;
+use crate::registry::tile::{TileCodec, TileStateId};
 
 /// Position of one tile in the infinite map.
 ///
@@ -218,10 +216,9 @@ impl Terrain {
     /// Encodes the terrain.
     ///
     /// Layout: the `tile_size_m` bits, a `u32` region count, then every region
-    /// in key order: its `i32` origin, its `u32` size, and its cells. The tile
-    /// registry is not written here: `World`'s codec writes the document's
-    /// behavior pack before the terrain, and tile state validity is a world
-    /// check.
+    /// in key order: its `i32` origin, its `u32` size, and its cells. Tile
+    /// states use the flat representation of the unit context; stable tile
+    /// references come from a pack context passed to the codec directly.
     pub fn save<W: Write + ?Sized>(&self, sink: &mut W) -> Result<(), CodecError<W::Err>> {
         let mut encoder = BinaryEncoder::new(sink);
         <Terrain as Encode<()>>::encode(self, &mut encoder, &mut ())
@@ -239,7 +236,7 @@ impl Terrain {
     }
 }
 
-impl<C: WorldCodecContext + ?Sized> Encode<C> for Terrain {
+impl<C: TileCodec + ?Sized> Encode<C> for Terrain {
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
@@ -258,7 +255,7 @@ impl<C: WorldCodecContext + ?Sized> Encode<C> for Terrain {
     }
 }
 
-impl<C: WorldCodecContext + ?Sized> Decode<C> for Terrain {
+impl<C: TileCodec + ?Sized> Decode<C> for Terrain {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         decoder.begin_struct("Terrain")?;
         if !decoder.field("tile_size_m")? {
@@ -336,7 +333,7 @@ impl fmt::Display for TerrainError {
 /// Encoded in declaration order: `origin`, `size`, `tiles`. The palette
 /// container is written in its compacted form so equal cells produce equal
 /// bytes.
-impl<C: WorldCodecContext + ?Sized> Encode<C> for TerrainRegion {
+impl<C: TileCodec + ?Sized> Encode<C> for TerrainRegion {
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
@@ -355,7 +352,7 @@ impl<C: WorldCodecContext + ?Sized> Encode<C> for TerrainRegion {
     }
 }
 
-impl<C: WorldCodecContext + ?Sized> Decode<C> for TerrainRegion {
+impl<C: TileCodec + ?Sized> Decode<C> for TerrainRegion {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         decoder.begin_struct("TerrainRegion")?;
         if !decoder.field("origin")? {
@@ -451,7 +448,7 @@ fn packed_value(words: &[u64], bits: u8, index: u32) -> u32 {
 /// Writes a palette container in its compacted form: the palette, the packed
 /// cell width and the packed words. Palette entries go through the codec
 /// context so the stable representation uses `(tile key, variant)` pairs.
-fn encode_tiles<C: WorldCodecContext + ?Sized, E: Encoder>(
+fn encode_tiles<C: TileCodec + ?Sized, E: Encoder>(
     tiles: &PalettedContainer<TileStateId>,
     encoder: &mut E,
     ctx: &mut C,
@@ -482,7 +479,7 @@ fn encode_tiles<C: WorldCodecContext + ?Sized, E: Encoder>(
 }
 
 /// Reads a palette container written by [`encode_tiles`] for `len` cells.
-fn decode_tiles<C: WorldCodecContext + ?Sized, D: Decoder>(
+fn decode_tiles<C: TileCodec + ?Sized, D: Decoder>(
     decoder: &mut D,
     len: u32,
     ctx: &mut C,
@@ -558,7 +555,7 @@ fn decode_tiles<C: WorldCodecContext + ?Sized, D: Decoder>(
 
     for index in 0..len {
         if packed_value(&words, bits, index) as usize >= palette.len() {
-            return Err(ctx.content_error("palette index is out of range"));
+            return Err(CodecError::unsupported("palette index is out of range"));
         }
     }
     let mut tiles = PalettedContainer::<TileStateId>::from_fn(len, |index| {

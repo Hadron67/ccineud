@@ -3179,7 +3179,7 @@ mod tests {
     };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{BehaviorPack, ContentHash, SCHEMA_VERSION};
+    use ccineud_common::registry::{BehaviorPack, ContentHash};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
     use ccineud_core::config::Config;
     use ccineud_core::diag::{Diagnostic, IssueCode};
@@ -4055,7 +4055,6 @@ mod tests {
 
     fn pack_with(elements: RegistryBuilder<ElementDef>) -> BehaviorPack {
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: RegistryBuilder::new().finish().expect("empty tag table"),
             tiles: TileRegistry::default(),

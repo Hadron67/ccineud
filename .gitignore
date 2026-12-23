@@ -1,3 +1,7 @@
 /target
 Cargo.lock
 web/pkg/
+.scratch
+
+.worktrees/
+.worktrees-target/

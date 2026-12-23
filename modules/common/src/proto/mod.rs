@@ -873,6 +873,40 @@ mod wire_tests {
         check_round_trip(&message);
     }
 
+    /// The protocol embeds the behavior pack with unit-context slots: the
+    /// embedded bytes are exactly the pack's unit-context encoding.
+    #[test]
+    fn new_document_embeds_behavior_pack_with_unit_slots() {
+        use crate::world::terrain::Terrain;
+
+        let behavior = crate::testing::builtin_behavior_pack();
+        let pack_bytes = behavior.to_bytes().expect("pack encodes with unit slots");
+        let message = ServerToClient::NewDocument {
+            doc: DocId::new(0),
+            behavior,
+            terrain: Terrain::new(10.0),
+            sim: SimState::new(),
+            title: text("untitled 1"),
+            path: None,
+            dirty: false,
+        };
+        let bytes = message.to_bytes().expect("message encodes");
+        assert!(
+            bytes
+                .windows(pack_bytes.len())
+                .any(|window| window == pack_bytes.as_slice()),
+            "the embedded behavior pack uses the unit-context slot encoding"
+        );
+        let decoded = ServerToClient::from_bytes(&bytes).expect("message decodes");
+        let ServerToClient::NewDocument { behavior, .. } = decoded else {
+            panic!("the message is a NewDocument");
+        };
+        assert_eq!(
+            behavior.to_bytes().expect("decoded pack re-encodes"),
+            pack_bytes
+        );
+    }
+
     /// [`TerrainRegion`]s travel in world updates and in region requests.
     #[test]
     fn terrain_region_updates_round_trip() {

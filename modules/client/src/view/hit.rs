@@ -320,9 +320,7 @@ mod tests {
     use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
     use ccineud_common::world::geometry::{element_port_anchor, line_route};
     use ccineud_common::world::terrain::{TerrainRegion, TilePos};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
@@ -385,7 +383,6 @@ mod tests {
 
     fn empty_behavior_pack() -> BehaviorPack {
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -402,8 +399,6 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -427,8 +422,6 @@ mod tests {
             element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: models.finish().expect("the test model key is unique"),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -495,7 +488,7 @@ mod tests {
     /// ports sit inside the projected body rectangle.
     fn test_model() -> Model3DDef {
         Model3DDef {
-            geometry: RegistryId::new(0),
+            geometry: ccineud_resources::geometry::ModelGeometry::default(),
             port_defs: vec![
                 ModelPort {
                     position: Vec3::new(0.2, 0.0, 0.0),
@@ -523,7 +516,7 @@ mod tests {
     /// bounds rectangle.
     fn test_symbol() -> OneLineModelDef {
         OneLineModelDef {
-            drawing: RegistryId::new(0),
+            drawing: ccineud_resources::shape::SymbolShape::default(),
             labels: Vec::new(),
             ports: vec![
                 SymbolPort {
@@ -567,7 +560,6 @@ mod tests {
             },
         );
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: tiles.finish().expect("the test tile key is unique"),

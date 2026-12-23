@@ -1,10 +1,11 @@
-tile.grassland:
-  display_name: "@key:l10n.tile.grassland.name"
-  color: {r: 96, g: 140, b: 72, a: 255}
-  tile_states: 1
-  tags: []
-tile.water:
-  display_name: "@key:l10n.tile.water.name"
-  color: {r: 64, g: 112, b: 176, a: 255}
-  tile_states: 1
-  tags: []
+defs:
+  tile.grassland:
+    display_name: "l10n.tile.grassland.name"
+    color: {r: 96, g: 140, b: 72, a: 255}
+    tile_states: 1
+    tags: []
+  tile.water:
+    display_name: "l10n.tile.water.name"
+    color: {r: 64, g: 112, b: 176, a: 255}
+    tile_states: 1
+    tags: []

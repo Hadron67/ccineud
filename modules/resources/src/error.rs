@@ -2,20 +2,83 @@
 
 use std::fmt;
 
-/// One position in a YAML file of the archive.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Location {
-    /// Archive path of the file.
-    pub file: Box<str>,
-    /// One-based line number.
-    pub line: u32,
-    /// One-based column number in characters.
-    pub column: u32,
+use crate::node::NodeId;
+
+/// Zero-based byte range of one value in its source file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SourceSpan {
+    /// Byte offset of the first byte of the value.
+    pub start: usize,
+    /// Length in bytes of the value.
+    pub length: usize,
 }
 
-impl fmt::Display for Location {
+/// Failure to parse one file, located within that file.
+///
+/// The offset is a zero-based byte offset in the source file; archive paths
+/// and line/column numbers are attached by the caller that owns the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    /// Zero-based byte offset of the failure in the file.
+    pub offset: usize,
+    /// Human-readable explanation.
+    pub message: Box<str>,
+}
+
+impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.file, self.line, self.column)
+        write!(f, "{} (at byte offset {})", self.message, self.offset)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Location of a loading failure: either a node of the loaded tree or a
+/// source file that has no node (for example a failed manifest or YAML parse
+/// before any node exists).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ErrorLocation {
+    /// A node of the loaded tree.
+    Node {
+        /// Node whose value or reference failed.
+        node: NodeId,
+        /// Zero-based byte range of the failing value in its source file.
+        span: SourceSpan,
+        /// Archive path of the source file.
+        file: Box<str>,
+        /// One-based line number, computed from the source bytes.
+        line: u32,
+        /// One-based column number in characters.
+        column: u32,
+    },
+    /// A position in a source file without a corresponding node.
+    File {
+        /// Archive path of the source file.
+        file: Box<str>,
+        /// One-based line number, computed from the source bytes.
+        line: u32,
+        /// One-based column number in characters.
+        column: u32,
+    },
+}
+
+impl ErrorLocation {
+    /// Archive path of the source file.
+    pub fn file(&self) -> &str {
+        match self {
+            ErrorLocation::Node { file, .. } | ErrorLocation::File { file, .. } => file,
+        }
+    }
+}
+
+impl fmt::Display for ErrorLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ErrorLocation::Node {
+                file, line, column, ..
+            }
+            | ErrorLocation::File { file, line, column } => write!(f, "{file}:{line}:{column}"),
+        }
     }
 }
 
@@ -24,9 +87,9 @@ impl fmt::Display for Location {
 pub struct PackError {
     /// Human-readable explanation.
     pub message: Box<str>,
-    /// Location in a YAML file, when the failure has one.
-    pub location: Option<Location>,
-    /// Paths of the files traversed by file references, from the outer
+    /// Position of the failure, when it has one.
+    pub location: Option<ErrorLocation>,
+    /// Resolved archive paths traversed by references, from the outer
     /// reference to the inner one.
     pub chain: Vec<Box<str>>,
 }
@@ -39,35 +102,6 @@ impl PackError {
             location: None,
             chain: Vec::new(),
         }
-    }
-
-    /// Builds the missing-field error of a decoder.
-    pub fn missing(field: &str) -> PackError {
-        PackError::new(format!("missing field `{field}`"))
-    }
-
-    /// Attaches a location unless the error already has one.
-    pub fn at(mut self, location: Location) -> PackError {
-        if self.location.is_none() {
-            self.location = Some(location);
-        }
-        self
-    }
-
-    /// Prepends the outer part of a reference chain.
-    pub fn prepend_chain(&mut self, paths: &[Box<str>]) {
-        if paths.is_empty() {
-            return;
-        }
-        let mut chain = Vec::with_capacity(paths.len() + self.chain.len());
-        chain.extend(paths.iter().cloned());
-        chain.extend(self.chain.drain(..));
-        self.chain = chain;
-    }
-
-    /// Prepends one reference path.
-    pub fn prepend_path(&mut self, path: &str) {
-        self.chain.insert(0, Box::from(path));
     }
 }
 

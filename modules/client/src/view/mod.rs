@@ -1603,9 +1603,7 @@ mod tests {
     use ccineud_common::registry::symbol::OneLineModelDef;
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
     use ccineud_util::id::Id;
@@ -1675,7 +1673,6 @@ mod tests {
 
     fn empty_world() -> World {
         World::new(BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -1731,8 +1728,6 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -1755,7 +1750,6 @@ mod tests {
             },
         );
         let pack = BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -1779,7 +1773,7 @@ mod tests {
         symbols.add(
             "test.element",
             OneLineModelDef {
-                drawing: RegistryId::new(0),
+                drawing: ccineud_resources::shape::SymbolShape::default(),
                 labels: Vec::new(),
                 ports: Vec::new(),
                 bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),
@@ -1803,8 +1797,6 @@ mod tests {
             element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         });
         (world, resources, element)
     }

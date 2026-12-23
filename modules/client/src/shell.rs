@@ -3344,9 +3344,7 @@ mod tests {
     use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
     use ccineud_common::world::terrain::Terrain;
     use ccineud_common::world::{
         DocId, DocumentStatus, Element, ElementPortRef, Line, SimState, World,
@@ -3391,8 +3389,6 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         }
     }
 
@@ -3403,7 +3399,7 @@ mod tests {
             models.add(
                 key,
                 OneLineModelDef {
-                    drawing: RegistryId::new(0),
+                    drawing: ccineud_resources::shape::SymbolShape::default(),
                     labels: Vec::new(),
                     ports: vec![
                         SymbolPort {
@@ -3445,8 +3441,6 @@ mod tests {
             element_meta: metas.finish().expect("unique test keys"),
             one_line_model: models.finish().expect("unique test keys"),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -3621,7 +3615,6 @@ mod tests {
         );
         let line_def = lines.finish().expect("unique line key");
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -3634,7 +3627,6 @@ mod tests {
 
     fn empty_behavior_pack() -> BehaviorPack {
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -3710,7 +3702,6 @@ mod tests {
             },
         );
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
