@@ -3344,9 +3344,7 @@ mod tests {
     use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
     use ccineud_common::world::terrain::Terrain;
     use ccineud_common::world::{
         DocId, DocumentStatus, Element, ElementPortRef, Line, SimState, World,
@@ -3621,7 +3619,6 @@ mod tests {
         );
         let line_def = lines.finish().expect("unique line key");
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -3634,7 +3631,6 @@ mod tests {
 
     fn empty_behavior_pack() -> BehaviorPack {
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -3710,7 +3706,6 @@ mod tests {
             },
         );
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),

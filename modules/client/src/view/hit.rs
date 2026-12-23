@@ -320,9 +320,7 @@ mod tests {
     use ccineud_common::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
-    use ccineud_common::registry::{
-        BehaviorPack, ContentHash, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey, ResourcePack};
     use ccineud_common::world::geometry::{element_port_anchor, line_route};
     use ccineud_common::world::terrain::{TerrainRegion, TilePos};
     use ccineud_common::world::{Element, ElementPortRef, Line, World};
@@ -385,7 +383,6 @@ mod tests {
 
     fn empty_behavior_pack() -> BehaviorPack {
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -567,7 +564,6 @@ mod tests {
             },
         );
         BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: tiles.finish().expect("the test tile key is unique"),

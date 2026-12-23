@@ -30,7 +30,11 @@
 use std::fmt;
 
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
+use ccineud_codec_macros::{
+    Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
+};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::{PackError, SourceSpan};
 
 pub mod compile;
 
@@ -43,7 +47,9 @@ pub mod compile;
 /// Arithmetic does not widen implicitly either: [`Inst::Add`] and its siblings
 /// require both operands to have the same numeric type. A program that needs a
 /// different result type uses [`Inst::Convert`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode, DeriveSemanticHash,
+)]
 pub enum Type {
     /// Double-precision real.
     F64,
@@ -105,6 +111,49 @@ impl Type {
     }
 }
 
+impl Type {
+    /// Loads a type from its textual name.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<Type, PackError> {
+        let text = crate::read_at(node, path, node.string())?;
+        parse_type(text).map_err(|message| node.error(format!("{path}: {message}")))
+    }
+}
+
+/// Parses a textual type name: `f64`, `i32`, `u32`, `bool`, `text` or
+/// `matrix(rows, cols)`.
+pub(crate) fn parse_type(text: &str) -> Result<Type, Box<str>> {
+    match text {
+        "f64" => Ok(Type::F64),
+        "i32" => Ok(Type::I32),
+        "u32" => Ok(Type::U32),
+        "bool" => Ok(Type::Bool),
+        "text" => Ok(Type::Text),
+        _ => {
+            let Some(inner) = text
+                .strip_prefix("matrix(")
+                .and_then(|rest| rest.strip_suffix(')'))
+            else {
+                return Err(format!("unknown type `{text}`").into_boxed_str());
+            };
+            let Some((rows, cols)) = inner.split_once(',') else {
+                return Err(format!("invalid matrix type `{text}`").into_boxed_str());
+            };
+            let rows: u16 = rows
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid matrix rows in `{text}`").into_boxed_str())?;
+            let cols: u16 = cols
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid matrix columns in `{text}`").into_boxed_str())?;
+            if rows == 0 || cols == 0 {
+                return Err(format!("matrix type `{text}` has a zero dimension").into_boxed_str());
+            }
+            Ok(Type::Matrix { rows, cols })
+        }
+    }
+}
+
 /// One visible name an expression may read.
 #[derive(Clone, Debug)]
 pub struct Variable {
@@ -141,7 +190,7 @@ pub enum Expected {
 }
 
 /// One runtime value an expression can produce or read.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 #[codec(check = self.check_matrix())]
 pub enum Value {
     /// Double-precision real.
@@ -191,8 +240,72 @@ impl Value {
             Value::Bool(_) | Value::Text(_) | Value::Matrix { .. } => None,
         }
     }
+}
 
-    /// Checks the matrix payload length against the declared shape.
+impl Value {
+    /// Loads a value written as a single-key mapping of its variant.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<Value, PackError> {
+        let (variant, payload) = crate::load_enum_variant(node, path, "Value")?;
+        let value = match variant.as_ref() {
+            "f64" => Value::F64(crate::read_at(
+                &payload,
+                &format!("{path}.f64"),
+                payload.f64(),
+            )?),
+            "i32" => Value::I32(crate::read_at(
+                &payload,
+                &format!("{path}.i32"),
+                payload.i32(),
+            )?),
+            "u32" => Value::U32(crate::read_at(
+                &payload,
+                &format!("{path}.u32"),
+                payload.u32(),
+            )?),
+            "bool" => Value::Bool(crate::read_at(
+                &payload,
+                &format!("{path}.bool"),
+                payload.bool(),
+            )?),
+            "text" => Value::Text(Box::from(crate::read_at(
+                &payload,
+                &format!("{path}.text"),
+                payload.string(),
+            )?)),
+            "matrix" => {
+                let matrix_path = format!("{path}.matrix");
+                let (rows, cols, data) = record_fields!(
+                    &payload,
+                    &matrix_path,
+                    required [rows, cols, data],
+                    optional []
+                )?;
+                let rows = crate::read_at(&rows, &format!("{matrix_path}.rows"), rows.u16())?;
+                let cols = crate::read_at(&cols, &format!("{matrix_path}.cols"), cols.u16())?;
+                let data_path = format!("{matrix_path}.data");
+                let items = crate::read_at(&data, &data_path, data.sequence())?;
+                let mut values = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    values.push(crate::read_at(
+                        item,
+                        &format!("{data_path}[{index}]"),
+                        item.f64(),
+                    )?);
+                }
+                Value::Matrix {
+                    rows,
+                    cols,
+                    data: values,
+                }
+            }
+            _ => return Err(node.error(format!("{path}: unknown variant `{variant}` of `Value`"))),
+        };
+        value
+            .check_matrix()
+            .map_err(|message| node.error(format!("{path}: {message}")))?;
+        Ok(value)
+    }
+
     fn check_matrix(&self) -> Result<(), &'static str> {
         if let Value::Matrix { rows, cols, data } = self {
             let expected = usize::from(*rows)
@@ -218,7 +331,7 @@ impl Value {
 /// remaining variant pops its operands and pushes its result. Operands are
 /// popped in reverse source order, so with `a` and `b` pushed in that order the
 /// top of the stack is `b`.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub enum Inst {
     /// Push a real literal.
     PushF64(f64),
@@ -409,7 +522,7 @@ impl Inst {
 }
 
 /// One formal argument of an [`Function`].
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct FormalArg {
     /// Type of the value passed for this argument.
     pub typ: Type,
@@ -423,7 +536,7 @@ pub struct FormalArg {
 /// expression itself only sees a positional argument. A symbol is validated
 /// against every element definition that references it, so all of them must
 /// expose a compatible source layout.
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub enum ParamSource {
     /// Index into the owning definition's parameter list.
     Param(u32),
@@ -447,7 +560,7 @@ pub enum ParamSource {
 /// * `outputs` is not empty;
 /// * a valid program leaves exactly `outputs.len()` values on the stack, in
 ///   declaration order.
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct FunctionType {
     /// Declared arguments, in [`Inst::Param`] index order.
     pub formal_args: Vec<FormalArg>,
@@ -462,7 +575,7 @@ pub struct FunctionType {
 /// underflows. [`Function::validate`] checks the stack balance, the result types,
 /// every formal argument index and the shape of every matrix instruction; the
 /// owner of the program checks [`ParamSource`] against its own declarations.
-#[derive(Clone, Debug, PartialEq, DeriveEncode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveSemanticHash)]
 pub struct Function {
     typ: FunctionType,
     insts: Box<[Inst]>,
@@ -1366,6 +1479,28 @@ impl fmt::Display for ExprError {
                 write!(f, "invalid matrix shape {rows}x{cols}")
             }
         }
+    }
+}
+
+impl Function {
+    /// Compiles one source-string expression field with explicit variables,
+    /// line-length and merge-predicate availability and expected result.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        variables: &[Variable],
+        line_length: bool,
+        merged: bool,
+        expected: Expected,
+    ) -> Result<Function, PackError> {
+        let source = crate::read_at(node, path, node.string())?;
+        compile::compile(source, variables, line_length, merged, expected).map_err(|error| {
+            let start = node.span().start.saturating_add(error.offset);
+            node.error_at(
+                SourceSpan { start, length: 0 },
+                format!("{path}: {}", error.message),
+            )
+        })
     }
 }
 

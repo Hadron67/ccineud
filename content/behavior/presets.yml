@@ -1,10 +1,10 @@
 preset.flat:
-  name: "@key:l10n.preset.flat.name"
+  name: "l10n.preset.flat.name"
   tile_size_m: 10.0
   regions:
     - origin: {x: 0, y: 0}
       size: {x: 16, y: 16}
       source:
         fixed:
-          key: "@key:tile.grassland"
+          key: "tile.grassland"
           variant: 0

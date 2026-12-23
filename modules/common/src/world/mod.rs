@@ -2055,9 +2055,9 @@ fn union_sets(parent: &mut [usize], left: usize, right: usize) {
 /// travel together and the free list is rebuilt on decode.
 /// Decodes a world written by its [`Encode`] implementation.
 ///
-/// The behavior pack is decoded first and its schema is checked by the pack's
-/// own decoder; any mismatch is rejected before the tables are reinterpreted.
-/// The decoded terrain, tile states and object references are validated against
+/// The behavior pack is decoded first and its derived content hash is
+/// recomputed from the decoded tables; the decoded terrain, tile states and
+/// object references are validated against
 /// that pack. A corrupted save is rejected here; it is never silently
 /// reinterpreted against the platform's current content. The resource pack
 /// takes no part in the save.
@@ -2301,12 +2301,11 @@ mod tests {
     use crate::registry::param::ParamDef;
     use crate::registry::tag::TagSet;
     use crate::registry::tile::{TileDef, TileRegistry, TileRegistryBuilder, TileStateId};
-    use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, SCHEMA_VERSION};
+    use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey};
     use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 
     fn empty_behavior_pack() -> BehaviorPack {
-        BehaviorPack {
-            schema: SCHEMA_VERSION,
+        let mut pack = BehaviorPack {
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -2314,7 +2313,9 @@ mod tests {
             default_preset: None,
             element_def: Registry::default(),
             line_def: Registry::default(),
-        }
+        };
+        pack.content_hash = pack.recompute_hash();
+        pack
     }
 
     fn box_world(
@@ -2336,8 +2337,7 @@ mod tests {
         );
         let element_def = elements.finish().unwrap();
         let proto = element_def.find("test.box").unwrap();
-        let pack = BehaviorPack {
-            schema: SCHEMA_VERSION,
+        let mut pack = BehaviorPack {
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -2346,6 +2346,7 @@ mod tests {
             element_def,
             line_def: Registry::default(),
         };
+        pack.content_hash = pack.recompute_hash();
         (World::new(pack), proto)
     }
 
@@ -2624,10 +2625,12 @@ mod tests {
     fn tile_pack(key: &str, states: u32) -> BehaviorPack {
         let mut tiles = TileRegistryBuilder::new();
         tiles.add(key, tile_def(states));
-        BehaviorPack {
+        let mut pack = BehaviorPack {
             tiles: tiles.finish().expect("tile table"),
             ..empty_behavior_pack()
-        }
+        };
+        pack.content_hash = pack.recompute_hash();
+        pack
     }
 
     fn encode_world_stable(world: &World, pack: &BehaviorPack) -> Vec<u8> {
@@ -2681,10 +2684,12 @@ mod tests {
                 outputs: Vec::new(),
             },
         );
-        BehaviorPack {
+        let mut pack = BehaviorPack {
             element_def: elements.finish().expect("element table"),
             ..empty_behavior_pack()
-        }
+        };
+        pack.content_hash = pack.recompute_hash();
+        pack
     }
 
     #[test]
@@ -2903,7 +2908,7 @@ mod edit_tests {
     use crate::registry::line::{Characteristics, LineDef};
     use crate::registry::tag::TagSet;
     use crate::registry::tile::{TileRegistry, TileStateId};
-    use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, SCHEMA_VERSION};
+    use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey};
     use crate::world::terrain::{TerrainError, TerrainRegion, TileEdit, TilePos};
     use ccineud_resources::registry::{Registry, RegistryBuilder};
 
@@ -3257,8 +3262,7 @@ mod edit_tests {
         let line_def = lines.finish().unwrap();
         let element = element_def.find("test.element").unwrap();
         let line = line_def.find("test.line").unwrap();
-        let pack = BehaviorPack {
-            schema: SCHEMA_VERSION,
+        let mut pack = BehaviorPack {
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: TileRegistry::default(),
@@ -3267,6 +3271,7 @@ mod edit_tests {
             element_def,
             line_def,
         };
+        pack.content_hash = pack.recompute_hash();
         (World::new(pack), element, line)
     }
 }

@@ -11,7 +11,9 @@ use ccineud_codec::{SemanticHash, SemanticHasher};
 use ccineud_codec_macros::{
     Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
 };
-use ccineud_resources::registry::{RegistryId, RegistryType};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::PackError;
+use ccineud_resources::registry::{Registry, RegistryId, RegistryType};
 
 use crate::registry::{L10nKey, RegistryKey};
 
@@ -23,6 +25,16 @@ use crate::registry::{L10nKey, RegistryKey};
 pub struct TagDef {
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,
+}
+
+impl TagDef {
+    /// Loads one tag definition record.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<TagDef, PackError> {
+        let (desc,) = record_fields!(node, path, required [desc], optional [])?;
+        Ok(TagDef {
+            desc: super::load_registry_key(&desc, &format!("{path}.desc"))?,
+        })
+    }
 }
 
 impl RegistryType for TagDef {
@@ -76,4 +88,20 @@ impl SemanticHash for TagSet {
     fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
         self.sorted().semantic_hash(state);
     }
+}
+
+/// Loads a `TagSet` written as a sequence of stable tag keys.
+pub(crate) fn load_tag_set(
+    node: &NodeCursor<'_>,
+    path: &str,
+    tags: Option<&Registry<TagDef>>,
+) -> Result<TagSet, PackError> {
+    let items = crate::read_at(node, path, node.sequence())?;
+    let mut set = TagSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{index}]");
+        let id = super::load_registry_id::<TagDef>(item, &item_path, tags, "tag")?;
+        set.insert(id);
+    }
+    Ok(set)
 }

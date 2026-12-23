@@ -23,11 +23,15 @@ use ccineud_codec_macros::{
     Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
     SemanticHash as DeriveSemanticHash,
 };
-use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryType};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::PackError;
+use ccineud_resources::registry::{
+    load_registry_records, Registry, RegistryBuilder, RegistryCodec, RegistryType,
+};
 use ccineud_util::math::{Rgba, Vec2};
 use ccineud_util::palette::PalettedContainerElem;
 
-use crate::registry::tag::TagSet;
+use crate::registry::tag::{load_tag_set, TagDef, TagSet};
 
 use ccineud_resources::registry::RegistryBuildError;
 
@@ -48,6 +52,33 @@ pub struct TileDef {
     pub tile_states: u32,
     /// Tags used by placement rules and editor filters.
     pub tags: TagSet,
+}
+
+impl TileDef {
+    /// Loads one tile definition record. Its `tags` are resolved against the
+    /// already loaded tag table.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        tags: Option<&Registry<TagDef>>,
+    ) -> Result<TileDef, PackError> {
+        let (display_name, color, tile_states, tag_set) = record_fields!(
+            node,
+            path,
+            required [display_name, color, tile_states, tags],
+            optional []
+        )?;
+        Ok(TileDef {
+            display_name: super::load_registry_key(&display_name, &format!("{path}.display_name"))?,
+            color: crate::math::load_rgba(&color, &format!("{path}.color"))?,
+            tile_states: crate::read_at(
+                &tile_states,
+                &format!("{path}.tile_states"),
+                tile_states.u32(),
+            )?,
+            tags: load_tag_set(&tag_set, &format!("{path}.tags"), tags)?,
+        })
+    }
 }
 
 impl RegistryType for TileDef {
@@ -225,10 +256,7 @@ pub struct TileState {
 /// key; `TileId(index)` is the entry at that position; `first_state` values are
 /// strictly ascending and the state range of an entry is exactly
 /// `def.tile_states` long.
-#[derive(
-    Clone, Debug, Default, PartialEq, DeriveEncode, DeriveDecode, DeriveComputed, DeriveSemanticHash,
-)]
-#[codec(check = self.check_decode())]
+#[derive(Clone, Debug, Default, PartialEq, DeriveEncode, DeriveComputed, DeriveSemanticHash)]
 pub struct TileRegistry {
     /// Definitions in stable-key order.
     defs: Registry<TileDef>,
@@ -238,6 +266,21 @@ pub struct TileRegistry {
 }
 
 impl TileRegistry {
+    /// Loads a tile registry record from its `defs` table and rebuilds the
+    /// derived entries, handles and state ranges.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        tags: Option<&Registry<TagDef>>,
+    ) -> Result<TileRegistry, PackError> {
+        let (defs_node,) = record_fields!(node, path, required [defs], optional [])?;
+        let defs_path = format!("{path}.defs");
+        let defs = load_registry_records(&defs_node, |key, value| {
+            TileDef::load(&value, &format!("{defs_path}.{key}"), tags)
+        })?;
+        TileRegistry::finish(defs).map_err(|error| node.error(format!("{path}: {error}")))
+    }
+
     /// Rebuilds the shared value from its definitions and runs the semantic
     /// check; handwritten loaders use this instead of reconstructing the
     /// derived entries themselves.
@@ -410,7 +453,7 @@ impl TileRegistryBuilder {
 /// The source belongs to content: a new document materializes its finite
 /// regions once, and the generated cells are stored in the document's world, so
 /// loading needs no content-side preset lookup.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, DeriveSemanticHash)]
 pub enum TileSource {
     /// Every cell of a virgin region has this state.
     Fixed(TileStateId),
@@ -451,7 +494,7 @@ impl TileSource {
 /// `origin` and `size` describe an axis-aligned rectangle in absolute map
 /// coordinates; `source` initializes its cells. The runtime world stores the
 /// generated cells, not the source.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct MapRegion {
     /// Absolute map position of the region's `(0, 0)` cell.
     pub origin: Vec2<i32>,
@@ -467,7 +510,7 @@ pub struct MapRegion {
 /// only the finite terrain regions come from the preset. Presets are registry
 /// entries so that the "new document" menu is content-driven and every region
 /// source is validated against the tile table.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
 pub struct MapPreset {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,
@@ -478,6 +521,109 @@ pub struct MapPreset {
     pub tile_size_m: f32,
     /// Finite terrain regions of a new document.
     pub regions: Vec<MapRegion>,
+}
+
+impl MapPreset {
+    /// Loads one map preset record.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        tiles: Option<&TileRegistry>,
+    ) -> Result<MapPreset, PackError> {
+        let (name, tile_size_m, regions) =
+            record_fields!(node, path, required [name, tile_size_m, regions], optional [])?;
+        let name = super::load_registry_key(&name, &format!("{path}.name"))?;
+        let tile_size_m = crate::read_at(
+            &tile_size_m,
+            &format!("{path}.tile_size_m"),
+            tile_size_m.f32(),
+        )?;
+        let region_items =
+            crate::read_at(&regions, &format!("{path}.regions"), regions.sequence())?;
+        let mut loaded = Vec::with_capacity(region_items.len());
+        for (index, item) in region_items.iter().enumerate() {
+            loaded.push(MapRegion::load(
+                item,
+                &format!("{path}.regions[{index}]"),
+                tiles,
+            )?);
+        }
+        Ok(MapPreset {
+            name,
+            tile_size_m,
+            regions: loaded,
+        })
+    }
+}
+
+impl MapRegion {
+    /// Loads one terrain region record.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        tiles: Option<&TileRegistry>,
+    ) -> Result<MapRegion, PackError> {
+        let (origin, size, source) =
+            record_fields!(node, path, required [origin, size, source], optional [])?;
+        Ok(MapRegion {
+            origin: crate::math::load_vec2_i32(&origin, &format!("{path}.origin"))?,
+            size: crate::math::load_vec2_u32(&size, &format!("{path}.size"))?,
+            source: TileSource::load(&source, &format!("{path}.source"), tiles)?,
+        })
+    }
+}
+
+impl TileSource {
+    /// Loads one terrain source variant.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        tiles: Option<&TileRegistry>,
+    ) -> Result<TileSource, PackError> {
+        let (variant, payload) = crate::load_enum_variant(node, path, "TileSource")?;
+        match variant.as_ref() {
+            "fixed" => {
+                let fixed_path = format!("{path}.fixed");
+                let (key, variant) =
+                    record_fields!(&payload, &fixed_path, required [key, variant], optional [])?;
+                let state = load_tile_state_id(&key, &variant, &fixed_path, tiles)?;
+                Ok(TileSource::Fixed(state))
+            }
+            "procedural" => {
+                let procedural_path = format!("{path}.procedural");
+                let (seed,) =
+                    record_fields!(&payload, &procedural_path, required [seed], optional [])?;
+                Ok(TileSource::Procedural {
+                    seed: crate::read_at(&seed, &format!("{procedural_path}.seed"), seed.u64())?,
+                })
+            }
+            _ => Err(node.error(format!(
+                "{path}: unknown variant `{variant}` of `TileSource`"
+            ))),
+        }
+    }
+}
+
+/// Loads a fixed terrain state from its stable tile key and variant index.
+pub(crate) fn load_tile_state_id(
+    key_node: &NodeCursor<'_>,
+    variant_node: &NodeCursor<'_>,
+    path: &str,
+    tiles: Option<&TileRegistry>,
+) -> Result<TileStateId, PackError> {
+    let key = super::load_string(key_node, &format!("{path}.key"))?;
+    let variant = crate::read_at(variant_node, &format!("{path}.variant"), variant_node.u32())?;
+    let Some(tiles) = tiles else {
+        return Err(key_node.error(format!("{path}: the `tile` table is not loaded")));
+    };
+    if key.is_empty() {
+        return Err(key_node.error(format!("{path}: tile key is empty")));
+    }
+    tiles.state_by_key_variant(key, variant).ok_or_else(|| {
+        key_node.error(format!(
+            "{path}: tile `{key}` variant {variant} is not in the tile table"
+        ))
+    })
 }
 
 impl RegistryType for MapPreset {
@@ -500,6 +646,18 @@ fn mix64(mut value: u64) -> u64 {
     value ^= value >> 27;
     value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)
+}
+
+impl<C: ?Sized + RegistryCodec<TagDef> + RegistryCodec<L10nKey>> Decode<C> for TileRegistry {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "TileRegistry")?;
+        if !Decoder::field(decoder, "defs")? {
+            return Err(CodecError::invalid("missing field `defs`"));
+        }
+        let defs = decoder.decode::<Registry<TileDef>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
+        TileRegistry::finish(defs).map_err(|error| CodecError::invalid(error.to_string()))
+    }
 }
 
 impl TileRegistry {

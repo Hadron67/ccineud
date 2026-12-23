@@ -46,11 +46,13 @@ use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
 use crate::expression::compile;
+use crate::expression::parse_type;
 use crate::expression::{Expected, Variable};
 use crate::expression::{Function, ParamSource, Type};
-use crate::load::{model_bounds, parse_type, symbol_bounds, validate_identifier};
+use crate::load::{model_bounds, symbol_bounds};
 use crate::math::{BoundingBox, Vec3};
 use crate::registry::model::{Model3DDef, ModelGeometrySlot, ModelParam, ModelPort, ModelPortId};
+use crate::registry::param::validate_identifier;
 use crate::registry::symbol::{
     OneLineModelDef, PortGroupDef, SymbolPort, SymbolShapeEntry, TextLabel, TextPart,
 };

@@ -259,9 +259,7 @@ mod tests {
     use crate::registry::param::ParamDef;
     use crate::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort};
     use crate::registry::tag::TagSet;
-    use crate::registry::{
-        BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION,
-    };
+    use crate::registry::{BehaviorPack, ContentHash, L10nKey, RegistryKey, ResourcePack};
 
     fn param(name: &'static str, typ: Type) -> ParamDef {
         ParamDef {
@@ -379,7 +377,6 @@ mod tests {
             model_builder.add(key, value);
         }
         let behavior = BehaviorPack {
-            schema: SCHEMA_VERSION,
             content_hash: ContentHash::ZERO,
             tag: Registry::default(),
             tiles: Default::default(),
