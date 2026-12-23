@@ -1,14 +1,13 @@
 //! 3D map models and their terminal anchors.
 //!
-//! A model definition is assembled from one GLB file and carries the expanded
-//! mesh slot, its parameter declarations, its port attachment points and the
-//! mapping of external ports and waypoints to those ports. It is part of the
-//! client's [`crate::registry::ResourcePack`], keyed by the GLB file stem; the
-//! actual geometry lives in the `model_geometry` registry parsed from the same
-//! GLB files. The file itself carries port markers as scene nodes and optional
-//! default-scene `extras.params` declarations; resource-level validation and
-//! conversion live in `ccineud-resources::glb`, and the game semantics of the
-//! annotation live in `ccineud-common`'s resource pack loader.
+//! A model definition is assembled from one GLB file and directly owns its
+//! expanded mesh geometry, parameter declarations, port attachment points and
+//! the mapping of external ports and waypoints to those ports. It is part of
+//! the client's [`crate::registry::ResourcePack`], keyed by the GLB file stem.
+//! The file itself carries port markers as scene nodes and optional
+//! default-scene `extras.params` declarations; the resource layer only parses
+//! the GLB syntax, while the game semantics of the file are converted into
+//! this value by `crate::resource_models`.
 //!
 //! Anchor contract: `external_ports[i]` is the model port of external port `i`,
 //! and there is exactly one entry per external port of the owning definition.
@@ -23,8 +22,11 @@
 //! [`crate::registry::bindings::ResourceBindings`] maps each model parameter to
 //! the owning element definition's parameter by name and type.
 
-use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::{RegistryId, RegistryType};
+use ccineud_codec_macros::{
+    Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
+};
+use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
+use ccineud_resources::registry::RegistryType;
 use ccineud_util::str::Str;
 
 use crate::expression::Type;
@@ -72,23 +74,16 @@ impl ModelPortId {
     }
 }
 
-/// Registry identity of one expanded geometry table slot.
+/// One 3D model definition with its expanded geometry and terminal anchors.
 ///
-/// The geometry value type is not a content-table type; this temporary marker
-/// keeps the legacy table handle encodable until models embed their geometry.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ModelGeometrySlot;
-
-impl RegistryType for ModelGeometrySlot {
-    const TYPE_NAME: &'static str = "ModelGeometry";
-}
-
-/// One 3D model metadata entry.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+/// Only the non-derived fields are stored and encoded; `bounds` is rebuilt
+/// from the embedded geometry and ports after every decode by the shared model
+/// boundary helper.
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveComputed)]
 #[codec(check = self.check_decode())]
 pub struct Model3DDef {
-    /// Geometry table slot of this model's expanded mesh.
-    pub geometry: RegistryId<ModelGeometrySlot>,
+    /// Expanded mesh in model-local metres.
+    pub geometry: ModelGeometry,
     /// Attachment points referenced by `external_ports` and `waypoint_ports`.
     pub port_defs: Vec<ModelPort>,
     /// Model port of each external port, in terminal order.
@@ -97,7 +92,8 @@ pub struct Model3DDef {
     pub waypoint_ports: Vec<(ModelPortId, ModelPortId)>,
     /// Behavior parameters the model reads, in the model's own layout.
     pub params: Vec<ModelParam>,
-    /// Bounding box computed from the referenced geometry and the port points.
+    /// Bounding box computed from the embedded geometry and the port points.
+    #[codec(computed = model_bounds(&geometry, &port_defs))]
     pub bounds: BoundingBox,
 }
 
@@ -122,6 +118,27 @@ impl Model3DDef {
 }
 
 impl Model3DDef {
+    /// Builds a model from its stored fields, recomputes the derived boundary
+    /// and runs the semantic checks; handwritten loaders call this instead of
+    /// reconstructing `bounds` themselves.
+    pub(crate) fn finish(
+        geometry: ModelGeometry,
+        port_defs: Vec<ModelPort>,
+        external_ports: Vec<ModelPortId>,
+        waypoint_ports: Vec<(ModelPortId, ModelPortId)>,
+        params: Vec<ModelParam>,
+    ) -> Result<Model3DDef, Box<str>> {
+        let value = Model3DDef::compute_fields(
+            geometry,
+            port_defs,
+            external_ports,
+            waypoint_ports,
+            params,
+        )?;
+        value.check_decode().map_err(Box::from)?;
+        Ok(value)
+    }
+
     fn check_decode(&self) -> Result<(), &'static str> {
         let port_count = self.port_defs.len();
         let valid = |id: &ModelPortId| (id.index() as usize) < port_count;
@@ -144,4 +161,57 @@ impl Model3DDef {
         }
         Ok(())
     }
+}
+
+/// Bounding box of the embedded geometry and its port attachment points.
+fn model_bounds(geometry: &ModelGeometry, ports: &[ModelPort]) -> Result<BoundingBox, Box<str>> {
+    if !geometry_is_finite(geometry) {
+        return Err(Box::from("model geometry contains a non-finite coordinate"));
+    }
+    let mut lower = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut upper = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut any = false;
+    let mut grow = |point: Vec3<f32>| -> Result<(), Box<str>> {
+        if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
+            return Err(Box::from("model geometry contains a non-finite coordinate"));
+        }
+        any = true;
+        lower.x = lower.x.min(point.x);
+        lower.y = lower.y.min(point.y);
+        lower.z = lower.z.min(point.z);
+        upper.x = upper.x.max(point.x);
+        upper.y = upper.y.max(point.y);
+        upper.z = upper.z.max(point.z);
+        Ok(())
+    };
+    for triangle in &geometry.triangles {
+        for corner in triangle.corners {
+            grow(Vec3::new(corner[0], corner[1], corner[2]))?;
+        }
+    }
+    for line in &geometry.lines {
+        grow(Vec3::new(line.from[0], line.from[1], line.from[2]))?;
+        grow(Vec3::new(line.to[0], line.to[1], line.to[2]))?;
+    }
+    for port in ports {
+        for point in [port.position, port.normal, port.direction] {
+            if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
+                return Err(Box::from("model port contains a non-finite coordinate"));
+            }
+        }
+        grow(port.position)?;
+    }
+    if !any
+        || !lower.x.is_finite()
+        || !lower.y.is_finite()
+        || !lower.z.is_finite()
+        || !upper.x.is_finite()
+        || !upper.y.is_finite()
+        || !upper.z.is_finite()
+    {
+        return Err(Box::from(
+            "model geometry and ports produce no finite bounds",
+        ));
+    }
+    Ok(BoundingBox { lower, upper })
 }

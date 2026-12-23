@@ -1,4 +1,4 @@
-//! Assembly of single-line models and 3D models from parsed model files.
+//! Interpretation of parsed SVG and GLB model files into model values.
 //!
 //! This module implements the content-layer semantics of the model file
 //! formats. The resource layer (`ccineud_resources::svg` and
@@ -6,8 +6,8 @@
 //! coordinate system: SVG files become their complete XML element tree plus
 //! source-coordinate drawing instructions, while GLB files expose their complete
 //! scene, node and mesh syntax together with source-coordinate geometry and
-//! file positions. Here those parse results are interpreted and converted into
-//! [`OneLineModelDef`] and [`Model3DDef`] values:
+//! file positions. The independent conversion functions here interpret those
+//! parse results and return [`OneLineModelDef`] and [`Model3DDef`] values:
 //!
 //! * SVG: the complete syntax is read for `<ccineud:param>` declarations
 //!   (the model parameter list in document order), `data-port` elements
@@ -26,54 +26,110 @@
 //!   model parameter list and marker nodes provide the model ports in
 //!   traversal order, mapping roles to external ports and waypoints.
 //!
-//! Model expressions are compiled once at resource-pack load time. Parameter
-//! compatibility with a concrete behavior element definition is checked later
-//! by [`crate::registry::bindings::ResourceBindings`].
+//! Conversion functions return [`ParseError`] with a zero-based byte offset in
+//! the source file and do not know archive paths; caller loaders attach the
+//! source node, file path, reference chain and line/column. Conversion results
+//! are not cached: each use of a parsed file re-runs the conversion.
+//!
+//! Both model types recompute their derived `bounds` and run their structural
+//! checks through the shared `finish` method of their defining module.
 
 use std::collections::{BTreeMap, HashSet};
 
 use ccineud_resources::asset::ResourceAsset;
-use ccineud_resources::error::{Location, PackError};
-use ccineud_resources::geometry::ModelGeometry;
+use ccineud_resources::error::{Location, PackError, ParseError};
+use ccineud_resources::geometry::{LineSegment, ModelGeometry, Triangle};
 use ccineud_resources::glb::{
-    self, Glb, GlbPrimitive, GlbPrimitiveMode, GlbTransform, RawJson as GlbRawJson,
+    Glb, GlbPrimitive, GlbPrimitiveMode, GlbScene, GlbTransform, RawJson as GlbRawJson,
     RawJsonKind as GlbRawJsonKind,
 };
 use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_resources::svg::{Svg, SvgAttribute, SvgContent, SvgElement};
-use ccineud_util::math::{Rect, Vec2};
+use ccineud_util::math::Vec2;
 use ccineud_util::str::Str;
 
 use crate::expression::compile;
 use crate::expression::{Expected, Variable};
 use crate::expression::{Function, ParamSource, Type};
-use crate::load::{model_bounds, parse_type, symbol_bounds, validate_identifier};
-use crate::math::{BoundingBox, Vec3};
-use crate::registry::model::{Model3DDef, ModelGeometrySlot, ModelParam, ModelPort, ModelPortId};
-use crate::registry::symbol::{
-    OneLineModelDef, PortGroupDef, SymbolPort, SymbolShapeEntry, TextLabel, TextPart,
-};
+use crate::load::{parse_type, validate_identifier};
+use crate::math::Vec3;
+use crate::registry::model::{Model3DDef, ModelParam, ModelPort, ModelPortId};
+use crate::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort, TextLabel, TextPart};
 use crate::registry::L10nKey;
 
-/// One SVG file loaded through the resource layer's byte parser.
+/// One SVG file loaded through the legacy resource-layer directory loader.
 ///
-/// The archive path and source text are kept only so that content-level
-/// errors can still name a file and line/column until the node-tree loader
-/// owns error positioning.
-pub struct SvgFile {
-    pub(crate) path: Box<str>,
-    pub(crate) source: Box<str>,
-    pub(crate) svg: Svg,
+/// The archive path and source text are kept only so that conversion errors can
+/// be located in the file until the node-tree loader owns positioning.
+pub(crate) struct SvgAsset {
+    path: Box<str>,
+    source: Box<str>,
+    svg: Svg,
 }
 
-impl SvgFile {
-    fn location(&self, offset: usize) -> Location {
-        location_in_bytes(self.path.as_ref(), self.source.as_bytes(), offset)
+impl SvgAsset {
+    fn error(&self, error: ParseError) -> PackError {
+        PackError::new(error.message).at(location_in_bytes(
+            &self.path,
+            self.source.as_bytes(),
+            error.offset,
+        ))
     }
+}
 
-    fn error(&self, offset: usize, message: impl Into<Box<str>>) -> PackError {
-        PackError::new(message).at(self.location(offset))
+impl ResourceAsset for SvgAsset {
+    const EXTENSION: &'static str = ".svg";
+    type Annotation = ();
+
+    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, ()), PackError> {
+        let svg = ccineud_resources::svg::parse(bytes).map_err(|error| {
+            PackError::new(error.message).at(location_in_bytes(path, bytes, error.offset))
+        })?;
+        let source = std::str::from_utf8(bytes)
+            .map_err(|_| PackError::new("SVG file is not valid UTF-8"))?
+            .to_owned()
+            .into_boxed_str();
+        Ok((
+            SvgAsset {
+                path: Box::from(path),
+                source,
+                svg,
+            },
+            (),
+        ))
+    }
+}
+
+/// One GLB file loaded through the legacy resource-layer directory loader.
+pub(crate) struct GlbAsset {
+    path: Box<str>,
+    source: Box<[u8]>,
+    glb: Glb,
+}
+
+impl GlbAsset {
+    fn error(&self, error: ParseError) -> PackError {
+        PackError::new(error.message).at(location_in_bytes(&self.path, &self.source, error.offset))
+    }
+}
+
+impl ResourceAsset for GlbAsset {
+    const EXTENSION: &'static str = ".glb";
+    type Annotation = ();
+
+    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, ()), PackError> {
+        let glb = ccineud_resources::glb::parse(bytes).map_err(|error| {
+            PackError::new(error.message).at(location_in_bytes(path, bytes, error.offset))
+        })?;
+        Ok((
+            GlbAsset {
+                path: Box::from(path),
+                source: Box::from(bytes),
+                glb,
+            },
+            (),
+        ))
     }
 }
 
@@ -98,103 +154,11 @@ fn location_in_bytes(path: &str, bytes: &[u8], offset: usize) -> Location {
     }
 }
 
-impl ResourceAsset for SymbolShapeEntry {
-    const EXTENSION: &'static str = ".svg";
-    type Annotation = SvgFile;
-
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, SvgFile), PackError> {
-        let svg = ccineud_resources::svg::parse(bytes).map_err(|error| {
-            PackError::new(error.message).at(location_in_bytes(path, bytes, error.offset))
-        })?;
-        let source = std::str::from_utf8(bytes)
-            .map_err(|_| PackError::new("SVG file is not valid UTF-8"))?
-            .to_owned()
-            .into_boxed_str();
-        Ok((
-            SymbolShapeEntry(svg.shape.clone()),
-            SvgFile {
-                path: Box::from(path),
-                source,
-                svg,
-            },
-        ))
+fn parse_error(offset: usize, message: impl Into<Box<str>>) -> ParseError {
+    ParseError {
+        offset,
+        message: message.into(),
     }
-}
-
-fn at(location: &Location, message: impl Into<Box<str>>) -> PackError {
-    PackError::new(message).at(location.clone())
-}
-
-/// One role key of a GLB port marker node.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GlbRole {
-    /// External port index.
-    Port,
-    /// Waypoint input port index.
-    WaypointIn,
-    /// Waypoint output port index.
-    WaypointOut,
-}
-
-/// One GLB marker node with its derived model-space attachment data.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GlbMarker {
-    /// Location of the marker node.
-    pub(crate) location: Location,
-    /// Position in the game model frame.
-    pub(crate) position: [f32; 3],
-    /// Normalized normal in the game model frame.
-    pub(crate) normal: [f32; 3],
-    /// Normalized direction in the game model frame, or zero.
-    pub(crate) direction: [f32; 3],
-    /// Role assignments in the node's `extras`.
-    pub(crate) roles: Vec<(GlbRole, u32)>,
-}
-
-/// A raw JSON value with the source location of each node.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RawJson {
-    /// Location of this JSON value.
-    pub(crate) location: Location,
-    /// Value payload.
-    pub(crate) kind: RawJsonKind,
-}
-
-/// Payload of one [`RawJson`].
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RawJsonKind {
-    /// `null`.
-    Null,
-    /// Boolean.
-    Bool(bool),
-    /// Finite JSON number.
-    Number(f64),
-    /// JSON string.
-    String(Box<str>),
-    /// JSON array.
-    Array(Vec<RawJson>),
-    /// JSON object with keys in source order.
-    Object(Vec<RawJsonField>),
-}
-
-/// One key/value pair of a raw JSON object.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RawJsonField {
-    /// Key text.
-    pub(crate) name: Box<str>,
-    /// Location of the key token.
-    pub(crate) location: Location,
-    /// Field value.
-    pub(crate) value: RawJson,
-}
-
-/// GLB model metadata interpreted from a parsed file.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GlbAnnotation {
-    /// Marker nodes reachable from the default scene in traversal order.
-    pub(crate) markers: Vec<GlbMarker>,
-    /// Raw default-scene `extras.params` value, when the field is present.
-    pub(crate) params: Option<RawJson>,
 }
 
 fn is_xml_whitespace_text(text: &str) -> bool {
@@ -209,7 +173,7 @@ fn attr<'a>(element: &'a SvgElement, name: &str) -> Option<&'a SvgAttribute> {
         .find(|attribute| attribute.name.as_ref() == name)
 }
 
-fn unknown_data_error(file: &SvgFile, attribute: &SvgAttribute) -> PackError {
+fn unknown_data_error(attribute: &SvgAttribute) -> ParseError {
     let name = attribute.name.as_ref();
     let message = match name {
         "data-element" | "data-name" | "data-order" | "data-predicate" => {
@@ -217,13 +181,13 @@ fn unknown_data_error(file: &SvgFile, attribute: &SvgAttribute) -> PackError {
         }
         _ => format!("unknown model attribute `{name}`"),
     };
-    file.error(attribute.offset, message)
+    parse_error(attribute.offset, message)
 }
 
-fn parse_u32(file: &SvgFile, attribute: &SvgAttribute, what: &str) -> Result<u32, PackError> {
+fn parse_u32(attribute: &SvgAttribute, what: &str) -> Result<u32, ParseError> {
     let text = attribute.value.as_ref();
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(file.error(
+        return Err(parse_error(
             attribute.offset,
             format!(
                 "attribute `{}` must be a non-negative integer, found `{text}`",
@@ -233,31 +197,24 @@ fn parse_u32(file: &SvgFile, attribute: &SvgAttribute, what: &str) -> Result<u32
     }
     let value = text
         .parse::<u32>()
-        .map_err(|_| file.error(attribute.offset, format!("{what} is too large")))?;
+        .map_err(|_| parse_error(attribute.offset, format!("{what} is too large")))?;
     Ok(value)
 }
 
-fn parse_u16_attribute(
-    file: &SvgFile,
-    attribute: &SvgAttribute,
-    what: &str,
-) -> Result<u16, PackError> {
-    let value = parse_u32(file, attribute, what)?;
+fn parse_u16_attribute(attribute: &SvgAttribute, what: &str) -> Result<u16, ParseError> {
+    let value = parse_u32(attribute, what)?;
     u16::try_from(value)
-        .map_err(|_| file.error(attribute.offset, format!("{what} {value} is too large")))
+        .map_err(|_| parse_error(attribute.offset, format!("{what} {value} is too large")))
 }
 
-fn parse_identifier_attribute(
-    file: &SvgFile,
-    attribute: &SvgAttribute,
-) -> Result<Box<str>, PackError> {
+fn parse_identifier_attribute(attribute: &SvgAttribute) -> Result<Box<str>, ParseError> {
     validate_identifier(attribute.value.as_ref(), true)
-        .map_err(|message| file.error(attribute.offset, message))?;
+        .map_err(|message| parse_error(attribute.offset, message))?;
     Ok(Box::from(attribute.value.as_ref()))
 }
 
-fn parse_model_type(file: &SvgFile, attribute: &SvgAttribute) -> Result<Type, PackError> {
-    parse_type(attribute.value.as_ref()).map_err(|message| file.error(attribute.offset, message))
+fn parse_model_type(attribute: &SvgAttribute) -> Result<Type, ParseError> {
+    parse_type(attribute.value.as_ref()).map_err(|message| parse_error(attribute.offset, message))
 }
 
 fn is_port_element(element: &SvgElement) -> bool {
@@ -304,22 +261,32 @@ fn allowed_svg_attribute(element_name: &str, attribute: &str) -> bool {
     }
 }
 
-fn validate_svg_syntax(file: &SvgFile) -> Result<(), PackError> {
-    let root = file
-        .svg
+fn validate_svg_syntax(svg: &Svg) -> Result<(), ParseError> {
+    let root = svg
         .elements
         .first()
         .filter(|element| element.name.as_ref() == "svg")
-        .ok_or_else(|| PackError::new("SVG model has no root `<svg>` element"))?;
+        .ok_or_else(|| {
+            parse_error(
+                svg.elements
+                    .first()
+                    .map(|element| element.offset)
+                    .unwrap_or(0),
+                "SVG model has no root `<svg>` element",
+            )
+        })?;
     let root_ccineud = root
         .attributes
         .iter()
         .any(|attribute| attribute.name.as_ref() == "xmlns:ccineud");
-    for element in &file.svg.elements {
+    for element in &svg.elements {
         let name = element.name.as_ref();
         if name.contains(':') {
             if !(name == "ccineud:param" && root_ccineud) {
-                return Err(file.error(element.offset, format!("unsupported element `<{name}>`")));
+                return Err(parse_error(
+                    element.offset,
+                    format!("unsupported element `<{name}>`"),
+                ));
             }
         } else if !matches!(
             name,
@@ -334,7 +301,10 @@ fn validate_svg_syntax(file: &SvgFile) -> Result<(), PackError> {
                 | "text"
                 | "tspan"
         ) {
-            return Err(file.error(element.offset, format!("unsupported element `<{name}>`")));
+            return Err(parse_error(
+                element.offset,
+                format!("unsupported element `<{name}>`"),
+            ));
         }
         if name == "tspan" || name == "ccineud:param" {
             continue;
@@ -349,13 +319,13 @@ fn validate_svg_syntax(file: &SvgFile) -> Result<(), PackError> {
                 if is_root && attribute_name == "xmlns:ccineud" {
                     continue;
                 }
-                return Err(file.error(
+                return Err(parse_error(
                     attribute.offset,
                     format!("unsupported attribute `{attribute_name}` on `<{name}>`"),
                 ));
             }
             if !allowed_svg_attribute(name, attribute_name) {
-                return Err(file.error(
+                return Err(parse_error(
                     attribute.offset,
                     format!("unsupported attribute `{attribute_name}` on `<{name}>`"),
                 ));
@@ -363,7 +333,7 @@ fn validate_svg_syntax(file: &SvgFile) -> Result<(), PackError> {
         }
     }
     let mut text_ids: HashSet<Box<str>> = HashSet::new();
-    for element in &file.svg.elements {
+    for element in &svg.elements {
         if !is_text_element(element) {
             continue;
         }
@@ -371,10 +341,13 @@ fn validate_svg_syntax(file: &SvgFile) -> Result<(), PackError> {
             continue;
         };
         if id.value.is_empty() {
-            return Err(file.error(id.offset, "text element `id` must not be empty"));
+            return Err(parse_error(
+                id.offset,
+                "text element `id` must not be empty",
+            ));
         }
         if !text_ids.insert(id.value.clone()) {
-            return Err(file.error(
+            return Err(parse_error(
                 id.offset,
                 format!("duplicate text element id `{}`", id.value),
             ));
@@ -383,8 +356,8 @@ fn validate_svg_syntax(file: &SvgFile) -> Result<(), PackError> {
     Ok(())
 }
 
-fn validate_data_attributes(file: &SvgFile) -> Result<(), PackError> {
-    for element in &file.svg.elements {
+fn validate_data_attributes(svg: &Svg) -> Result<(), ParseError> {
+    for element in &svg.elements {
         for attribute in &element.attributes {
             if !attribute.name.starts_with("data-") {
                 continue;
@@ -396,25 +369,25 @@ fn validate_data_attributes(file: &SvgFile) -> Result<(), PackError> {
                         attribute.name.as_ref(),
                         "data-port" | "data-port-group" | "data-merge-group" | "data-main-port"
                     ) {
-                        return Err(unknown_data_error(file, attribute));
+                        return Err(unknown_data_error(attribute));
                     }
                 }
-                _ => return Err(unknown_data_error(file, attribute)),
+                _ => return Err(unknown_data_error(attribute)),
             }
         }
     }
     Ok(())
 }
 
-fn collect_params(file: &SvgFile, root: usize) -> Result<Vec<ModelParam>, PackError> {
+fn collect_params(svg: &Svg, root: usize) -> Result<Vec<ModelParam>, ParseError> {
     let mut params = Vec::new();
     let mut names: HashSet<Box<str>> = HashSet::new();
-    for element in &file.svg.elements {
+    for element in &svg.elements {
         if !is_param_element(element) {
             continue;
         }
         if element.parent != Some(root) {
-            return Err(file.error(
+            return Err(parse_error(
                 element.offset,
                 "`<ccineud:param>` must be a direct child of the root `<svg>` element",
             ));
@@ -422,13 +395,13 @@ fn collect_params(file: &SvgFile, root: usize) -> Result<Vec<ModelParam>, PackEr
         for content in &element.content {
             match content {
                 SvgContent::Child(_) => {
-                    return Err(file.error(
+                    return Err(parse_error(
                         element.offset,
                         "`<ccineud:param>` must not contain child elements",
                     ))
                 }
                 SvgContent::Text(text) if !is_xml_whitespace_text(text) => {
-                    return Err(file.error(
+                    return Err(parse_error(
                         element.offset,
                         "`<ccineud:param>` must not contain character data",
                     ))
@@ -443,13 +416,13 @@ fn collect_params(file: &SvgFile, root: usize) -> Result<Vec<ModelParam>, PackEr
                 "name" if name.is_none() => name = Some(attribute),
                 "type" if typ.is_none() => typ = Some(attribute),
                 "name" | "type" => {
-                    return Err(file.error(
+                    return Err(parse_error(
                         attribute.offset,
                         format!("duplicate parameter attribute `{}`", attribute.name),
                     ))
                 }
                 other => {
-                    return Err(file.error(
+                    return Err(parse_error(
                         attribute.offset,
                         format!("`<ccineud:param>` does not accept attribute `{other}`"),
                     ))
@@ -457,25 +430,25 @@ fn collect_params(file: &SvgFile, root: usize) -> Result<Vec<ModelParam>, PackEr
             }
         }
         let name = name.ok_or_else(|| {
-            file.error(
+            parse_error(
                 element.offset,
                 "parameter declaration is missing the `name` attribute",
             )
         })?;
         let typ = typ.ok_or_else(|| {
-            file.error(
+            parse_error(
                 element.offset,
                 "parameter declaration is missing the `type` attribute",
             )
         })?;
-        let name_box = parse_identifier_attribute(file, name)?;
+        let name_box = parse_identifier_attribute(name)?;
         if !names.insert(name_box.clone()) {
-            return Err(file.error(
+            return Err(parse_error(
                 name.offset,
-                format!("duplicate model parameter name `{}`", name_box),
+                format!("duplicate model parameter name `{name_box}`"),
             ));
         }
-        let typ = parse_model_type(file, typ)?;
+        let typ = parse_model_type(typ)?;
         params.push(ModelParam {
             name: Str::Dynamic(name_box),
             typ,
@@ -491,9 +464,9 @@ struct PortInfo {
     merge: u32,
     main: bool,
     port: SymbolPort,
-    port_location: Location,
-    merge_location: Location,
-    main_location: Option<Location>,
+    port_offset: usize,
+    merge_offset: usize,
+    main_offset: Option<usize>,
 }
 
 fn shape_port_anchor(insts: &[DrawInst]) -> Option<(Vec2<f32>, Vec2<f32>)> {
@@ -527,15 +500,20 @@ fn shape_port_anchor(insts: &[DrawInst]) -> Option<(Vec2<f32>, Vec2<f32>)> {
 }
 
 fn collect_ports(
-    file: &SvgFile,
+    svg: &Svg,
     shape: &SymbolShape,
-) -> Result<(Vec<PortInfo>, Vec<PortGroupDef>), PackError> {
+) -> Result<(Vec<PortInfo>, Vec<PortGroupDef>), ParseError> {
+    let root_offset = svg
+        .elements
+        .first()
+        .map(|element| element.offset)
+        .unwrap_or(0);
     let mut ports: Vec<PortInfo> = Vec::new();
-    for (element_index, element) in file.svg.elements.iter().enumerate() {
+    for (element_index, element) in svg.elements.iter().enumerate() {
         let Some(port_attr) = attr(element, "data-port") else {
             for name in ["data-port-group", "data-merge-group", "data-main-port"] {
                 if let Some(attribute) = attr(element, name) {
-                    return Err(file.error(
+                    return Err(parse_error(
                         attribute.offset,
                         format!("attribute `{name}` requires `data-port` on the same element"),
                     ));
@@ -544,37 +522,37 @@ fn collect_ports(
             continue;
         };
         if !is_port_element(element) {
-            return Err(file.error(
+            return Err(parse_error(
                 port_attr.offset,
                 "`data-port` is only allowed on `<path>`, `<line>` and `<polyline>` elements",
             ));
         }
-        let port_index = parse_u32(file, port_attr, "port index")?;
+        let port_index = parse_u32(port_attr, "port index")?;
         if port_index > u32::from(u16::MAX) {
-            return Err(file.error(
+            return Err(parse_error(
                 port_attr.offset,
                 format!("port index {port_index} is too large"),
             ));
         }
         let group_attr = attr(element, "data-port-group").ok_or_else(|| {
-            file.error(
+            parse_error(
                 element.offset,
                 "a `data-port` element must declare `data-port-group`",
             )
         })?;
         let merge_attr = attr(element, "data-merge-group").ok_or_else(|| {
-            file.error(
+            parse_error(
                 element.offset,
                 "a `data-port` element must declare `data-merge-group`",
             )
         })?;
-        let group = u32::from(parse_u16_attribute(file, group_attr, "port group")?);
-        let merge = u32::from(parse_u16_attribute(file, merge_attr, "merge group")?);
+        let group = u32::from(parse_u16_attribute(group_attr, "port group")?);
+        let merge = u32::from(parse_u16_attribute(merge_attr, "merge group")?);
         let main_attr = attr(element, "data-main-port");
         let main = match main_attr {
             Some(attribute) => {
                 if attribute.value.as_ref() != "true" {
-                    return Err(file.error(
+                    return Err(parse_error(
                         attribute.offset,
                         "`data-main-port` must be `true` when present",
                     ));
@@ -588,7 +566,7 @@ fn collect_ports(
             .get(element.drawing.clone())
             .and_then(shape_port_anchor)
         else {
-            return Err(file.error(
+            return Err(parse_error(
                 element.offset,
                 "port element has no computable endpoint or direction",
             ));
@@ -598,7 +576,10 @@ fn collect_ports(
             || !direction.x.is_finite()
             || !direction.y.is_finite()
         {
-            return Err(file.error(element.offset, "port position or direction is not finite"));
+            return Err(parse_error(
+                element.offset,
+                "port position or direction is not finite",
+            ));
         }
         ports.push(PortInfo {
             element: element_index,
@@ -610,16 +591,16 @@ fn collect_ports(
                 pos: position,
                 direction,
             },
-            port_location: file.location(port_attr.offset),
-            merge_location: file.location(merge_attr.offset),
-            main_location: main_attr.map(|attribute| file.location(attribute.offset)),
+            port_offset: port_attr.offset,
+            merge_offset: merge_attr.offset,
+            main_offset: main_attr.map(|attribute| attribute.offset),
         });
     }
     ports.sort_by_key(|port| port.port_index);
     for (expected, port) in ports.iter().enumerate() {
         if port.port_index as usize > expected {
-            return Err(at(
-                &port.port_location,
+            return Err(parse_error(
+                port.port_offset,
                 format!(
                     "port indices must be contiguous from 0; expected {expected}, found {}",
                     port.port_index
@@ -627,8 +608,8 @@ fn collect_ports(
             ));
         }
         if port.port_index as usize != expected {
-            return Err(at(
-                &port.port_location,
+            return Err(parse_error(
+                port.port_offset,
                 format!("duplicate port index {}", port.port_index),
             ));
         }
@@ -644,12 +625,8 @@ fn collect_ports(
     }
     for (group, members) in group_ports.iter().enumerate() {
         if members.is_empty() {
-            return Err(file.error(
-                file.svg
-                    .elements
-                    .first()
-                    .map(|element| element.offset)
-                    .expect("root exists"),
+            return Err(parse_error(
+                root_offset,
                 format!("port groups must be contiguous from 0; group {group} has no ports"),
             ));
         }
@@ -659,8 +636,8 @@ fn collect_ports(
         let merge = ports[members[0]].merge;
         for &port_index in &members[1..] {
             if ports[port_index].merge != merge {
-                return Err(at(
-                    &ports[port_index].merge_location,
+                return Err(parse_error(
+                    ports[port_index].merge_offset,
                     format!(
                         "ports of group {group} declare different merge groups ({} and {})",
                         merge, ports[port_index].merge
@@ -672,10 +649,11 @@ fn collect_ports(
         for &port_index in members {
             if ports[port_index].main {
                 if let Some(previous) = explicit_main {
-                    let first = ports[previous].main_location.as_ref().unwrap();
-                    let second = ports[port_index].main_location.as_ref().unwrap();
-                    let _ = first;
-                    return Err(at(
+                    let _ = ports[previous].main_offset;
+                    let second = ports[port_index]
+                        .main_offset
+                        .unwrap_or(ports[port_index].port_offset);
+                    return Err(parse_error(
                         second,
                         format!("port group {group} declares more than one main port"),
                     ));
@@ -689,7 +667,6 @@ fn collect_ports(
             main_port: main_port as u16,
         });
     }
-    let _ = &ports;
     Ok((ports, definitions))
 }
 
@@ -698,31 +675,28 @@ enum TspanKind {
     Number {
         source: Box<str>,
         decimals: u8,
-        location: Location,
+        offset: usize,
     },
     Text {
         source: Box<str>,
-        location: Location,
+        offset: usize,
     },
 }
 
-fn parse_tspans(
-    file: &SvgFile,
-    l10n: &Registry<L10nKey>,
-) -> Result<Vec<Option<TspanKind>>, PackError> {
-    let mut result: Vec<Option<TspanKind>> = (0..file.svg.elements.len()).map(|_| None).collect();
-    for (index, element) in file.svg.elements.iter().enumerate() {
+fn parse_tspans(svg: &Svg, l10n: &Registry<L10nKey>) -> Result<Vec<Option<TspanKind>>, ParseError> {
+    let mut result: Vec<Option<TspanKind>> = (0..svg.elements.len()).map(|_| None).collect();
+    for (index, element) in svg.elements.iter().enumerate() {
         if !is_tspan_element(element) {
             continue;
         }
         let Some(parent) = element.parent else {
-            return Err(file.error(
+            return Err(parse_error(
                 element.offset,
                 "`<tspan>` must be a direct child of `<text>`",
             ));
         };
-        if !is_text_element(&file.svg.elements[parent]) {
-            return Err(file.error(
+        if !is_text_element(&svg.elements[parent]) {
+            return Err(parse_error(
                 element.offset,
                 "`<tspan>` must be a direct child of `<text>`",
             ));
@@ -732,7 +706,10 @@ fn parse_tspans(
             .iter()
             .any(|content| matches!(content, SvgContent::Child(_)))
         {
-            return Err(file.error(element.offset, "`<tspan>` must not contain child elements"));
+            return Err(parse_error(
+                element.offset,
+                "`<tspan>` must not contain child elements",
+            ));
         }
         let mut l10n_attr: Option<&SvgAttribute> = None;
         let mut number_attr: Option<&SvgAttribute> = None;
@@ -745,7 +722,7 @@ fn parse_tspans(
                 "data-decimals" if decimals_attr.is_none() => decimals_attr = Some(attribute),
                 "data-text" if text_attr.is_none() => text_attr = Some(attribute),
                 other => {
-                    return Err(file.error(
+                    return Err(parse_error(
                         attribute.offset,
                         format!("`<tspan>` does not accept attribute `{other}`"),
                     ))
@@ -754,14 +731,14 @@ fn parse_tspans(
         }
         let kind = if let Some(attribute) = l10n_attr {
             if number_attr.is_some() || decimals_attr.is_some() || text_attr.is_some() {
-                return Err(file.error(
+                return Err(parse_error(
                     attribute.offset,
                     "`<tspan>` must carry exactly one of data-l10n, data-number/data-decimals or data-text",
                 ));
             }
             let key = attribute.value.as_ref();
             let Some(id) = l10n.find(key) else {
-                return Err(file.error(
+                return Err(parse_error(
                     attribute.offset,
                     format!("localization key `{key}` does not exist"),
                 ));
@@ -769,7 +746,7 @@ fn parse_tspans(
             TspanKind::L10n(id)
         } else if let (Some(number), Some(decimals)) = (number_attr, decimals_attr) {
             if text_attr.is_some() {
-                return Err(file.error(
+                return Err(parse_error(
                     number.offset,
                     "`<tspan>` must carry exactly one of data-l10n, data-number/data-decimals or data-text",
                 ));
@@ -778,13 +755,13 @@ fn parse_tspans(
             let decimals = if decimals_text.is_empty()
                 || !decimals_text.bytes().all(|byte| byte.is_ascii_digit())
             {
-                return Err(file.error(
+                return Err(parse_error(
                     decimals.offset,
                     format!("`data-decimals` must be an unsigned integer, found `{decimals_text}`"),
                 ));
             } else {
                 decimals_text.parse::<u8>().map_err(|_| {
-                    file.error(
+                    parse_error(
                         decimals.offset,
                         format!("`data-decimals` value `{decimals_text}` is too large"),
                     )
@@ -793,21 +770,21 @@ fn parse_tspans(
             TspanKind::Number {
                 source: Box::from(number.value.as_ref()),
                 decimals,
-                location: file.location(number.offset),
+                offset: number.offset,
             }
         } else if let Some(attribute) = text_attr {
             if number_attr.is_some() || decimals_attr.is_some() {
-                return Err(file.error(
+                return Err(parse_error(
                     attribute.offset,
                     "`<tspan>` must carry exactly one of data-l10n, data-number/data-decimals or data-text",
                 ));
             }
             TspanKind::Text {
                 source: Box::from(attribute.value.as_ref()),
-                location: file.location(attribute.offset),
+                offset: attribute.offset,
             }
         } else {
-            return Err(file.error(
+            return Err(parse_error(
                 element.offset,
                 "`<tspan>` must carry exactly one of data-l10n, data-number/data-decimals or data-text",
             ));
@@ -821,10 +798,10 @@ fn compile_model_expression(
     source: &str,
     variables: &[Variable],
     expected: Type,
-    location: &Location,
-) -> Result<Function, PackError> {
+    offset: usize,
+) -> Result<Function, ParseError> {
     compile::compile(source, variables, false, true, Expected::Value(expected))
-        .map_err(|error| at(location, error.message))
+        .map_err(|error| parse_error(offset, error.message))
 }
 
 fn params_to_variables(params: &[ModelParam]) -> Vec<Variable> {
@@ -836,13 +813,13 @@ fn params_to_variables(params: &[ModelParam]) -> Vec<Variable> {
 fn validate_merged_groups(
     function: &Function,
     group_count: usize,
-    location: &Location,
-) -> Result<(), PackError> {
+    offset: usize,
+) -> Result<(), ParseError> {
     for formal in &function.typ().formal_args {
         if let ParamSource::PortGroupMerged(group) = formal.source {
             if group as usize >= group_count {
-                return Err(at(
-                    location,
+                return Err(parse_error(
+                    offset,
                     format!("`merged({group})` references an unknown port group"),
                 ));
             }
@@ -851,39 +828,110 @@ fn validate_merged_groups(
     Ok(())
 }
 
-pub(crate) fn build_one_line_models(
-    files: &[(Box<str>, SvgFile)],
-    shapes: &Registry<SymbolShapeEntry>,
+fn compile_labels(
+    svg: &Svg,
+    params: &[ModelParam],
+    port_group_def: &[PortGroupDef],
     l10n: &Registry<L10nKey>,
-) -> Result<(Registry<OneLineModelDef>, Registry<SymbolShapeEntry>), PackError> {
-    let mut shape_builder = RegistryBuilder::with_capacity(files.len());
-    let mut prepared = Vec::with_capacity(files.len());
-    for (key, file) in files {
-        let drawing = shapes.find(key).ok_or_else(|| {
-            PackError::new(format!(
-                "`{key}`: single-line model has no matching symbol shape"
-            ))
-        })?;
-        let source = &shapes.get(drawing).expect("shape slot resolves").0;
-        let shape = to_game_frame(source);
-        validate_svg_syntax(file)?;
-        let (ports, definitions) = collect_ports(file, &shape)?;
-        let guarded = guard_port_drawings(file, &shape, &ports, &definitions)?;
-        shape_builder.add(key, SymbolShapeEntry(guarded));
-        prepared.push((ports, definitions));
+) -> Result<Vec<(Box<str>, TextLabel)>, ParseError> {
+    let tspan_defs = parse_tspans(svg, l10n)?;
+    let variables = params_to_variables(params);
+    let mut compiled_tspans: Vec<Option<TextPart>> =
+        (0..svg.elements.len()).map(|_| None).collect();
+    for (index, definition) in tspan_defs.iter().enumerate() {
+        let Some(definition) = definition else {
+            continue;
+        };
+        let part = match definition {
+            TspanKind::L10n(id) => TextPart::L10n(*id),
+            TspanKind::Number {
+                source,
+                decimals,
+                offset,
+            } => {
+                let expr = compile_model_expression(source, &variables, Type::F64, *offset)?;
+                validate_merged_groups(&expr, port_group_def.len(), *offset)?;
+                TextPart::Number {
+                    expr,
+                    decimals: *decimals,
+                }
+            }
+            TspanKind::Text { source, offset } => {
+                let expr = compile_model_expression(source, &variables, Type::Text, *offset)?;
+                validate_merged_groups(&expr, port_group_def.len(), *offset)?;
+                TextPart::Text { expr }
+            }
+        };
+        compiled_tspans[index] = Some(part);
     }
-    let shapes = shape_builder
-        .finish()
-        .map_err(|error| PackError::new(error.to_string()))?;
-    let mut builder = RegistryBuilder::with_capacity(files.len());
-    for ((key, file), (ports, definitions)) in files.iter().zip(prepared) {
-        let model = build_one_line_model(key, file, &shapes, l10n, ports, definitions)?;
+    let mut labels: Vec<(Box<str>, TextLabel)> = Vec::new();
+    for element in &svg.elements {
+        if !is_text_element(element) {
+            continue;
+        }
+        let has_tspan = element
+            .content
+            .iter()
+            .any(|content| matches!(content, SvgContent::Child(_)));
+        if !has_tspan {
+            continue;
+        }
+        let Some(id_attr) = attr(element, "id") else {
+            return Err(parse_error(
+                element.offset,
+                "a text element with `<tspan>` children must have a non-empty `id`",
+            ));
+        };
+        if id_attr.value.is_empty() {
+            return Err(parse_error(
+                id_attr.offset,
+                "a text element with `<tspan>` children must have a non-empty `id`",
+            ));
+        }
+        let mut parts = Vec::new();
+        for content in &element.content {
+            match content {
+                SvgContent::Text(text) => {
+                    if !text.is_empty() {
+                        parts.push(TextPart::Literal(Str::Dynamic(text.clone())));
+                    }
+                }
+                SvgContent::Child(child) => {
+                    let part = compiled_tspans
+                        .get(*child)
+                        .and_then(|part| part.clone())
+                        .ok_or_else(|| {
+                            parse_error(
+                                svg.elements[*child].offset,
+                                "`<tspan>` could not be compiled",
+                            )
+                        })?;
+                    parts.push(part);
+                }
+            }
+        }
+        labels.push((id_attr.value.clone(), TextLabel { parts }));
+    }
+    labels.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(labels)
+}
+
+pub(crate) fn build_one_line_models(
+    assets: &Registry<SvgAsset>,
+    l10n: &Registry<L10nKey>,
+) -> Result<Registry<OneLineModelDef>, PackError> {
+    let mut builder = RegistryBuilder::with_capacity(assets.len());
+    for (id, asset) in assets.iter() {
+        let key = assets
+            .key_of(id)
+            .ok_or_else(|| PackError::new("single-line model entry has no key"))?;
+        let model =
+            one_line_model_from_svg(&asset.svg, l10n).map_err(|error| asset.error(error))?;
         builder.add(key, model);
     }
-    let models = builder
+    builder
         .finish()
-        .map_err(|error| PackError::new(error.to_string()))?;
-    Ok((models, shapes))
+        .map_err(|error| PackError::new(error.to_string()))
 }
 
 fn flip_svg_position(position: Vec2<f32>) -> Vec2<f32> {
@@ -939,11 +987,12 @@ fn to_game_frame(shape: &SymbolShape) -> SymbolShape {
 /// stream is rebuilt in one pass with each branch target pointing just past
 /// its element's original range.
 fn guard_port_drawings(
-    file: &SvgFile,
+    svg: &Svg,
     shape: &SymbolShape,
     ports: &[PortInfo],
     definitions: &[PortGroupDef],
-) -> Result<SymbolShape, PackError> {
+    root_offset: usize,
+) -> Result<SymbolShape, ParseError> {
     struct Guard {
         start: usize,
         end: usize,
@@ -955,7 +1004,7 @@ fn guard_port_drawings(
         if port.port_index == u32::from(definition.main_port) {
             continue;
         }
-        let drawing = &file.svg.elements[port.element].drawing;
+        let drawing = &svg.elements[port.element].drawing;
         if drawing.start < drawing.end {
             guards.push(Guard {
                 start: drawing.start,
@@ -977,7 +1026,7 @@ fn guard_port_drawings(
         });
         draw_insts.extend(shape.draw_insts[guard.start..guard.end].iter().cloned());
         let target = u32::try_from(draw_insts.len())
-            .map_err(|_| PackError::new("single-line drawing is too long"))?;
+            .map_err(|_| parse_error(root_offset, "single-line drawing is too long"))?;
         draw_insts[branch] = DrawInst::BrIf {
             condition: guard.group,
             target,
@@ -988,215 +1037,107 @@ fn guard_port_drawings(
     Ok(SymbolShape { draw_insts })
 }
 
-fn build_one_line_model(
-    key: &str,
-    file: &SvgFile,
-    shapes: &Registry<SymbolShapeEntry>,
+/// Converts one parsed SVG file into a single-line model value.
+///
+/// The conversion parses parameters, ports, port groups and labels, converts
+/// the drawing to the game frame, guards port drawings by merged state and
+/// compiles label expressions with the model's parameters and
+/// `merged(group)` enabled. Label expressions use merged state.
+pub(crate) fn one_line_model_from_svg(
+    svg: &Svg,
     l10n: &Registry<L10nKey>,
-    port_infos: Vec<PortInfo>,
-    port_group_def: Vec<PortGroupDef>,
-) -> Result<OneLineModelDef, PackError> {
-    let root = file
-        .svg
+) -> Result<OneLineModelDef, ParseError> {
+    validate_svg_syntax(svg)?;
+    validate_data_attributes(svg)?;
+    let root = svg
         .elements
         .first()
-        .filter(|element| element.name.as_ref() == "svg")
-        .ok_or_else(|| PackError::new(format!("`{key}`: SVG model has no root `<svg>` element")))?;
-    validate_data_attributes(file)?;
-    let params = collect_params(file, 0)?;
-    let ports: Vec<SymbolPort> = port_infos.iter().map(|info| info.port.clone()).collect();
-    let port_group: Vec<u16> = port_infos.iter().map(|info| info.group as u16).collect();
-    let tspan_defs = parse_tspans(file, l10n)?;
-    let variables = params_to_variables(&params);
-    let mut compiled_tspans: Vec<Option<TextPart>> =
-        (0..file.svg.elements.len()).map(|_| None).collect();
-    for (index, definition) in tspan_defs.iter().enumerate() {
-        let Some(definition) = definition else {
-            continue;
-        };
-        let part = match definition {
-            TspanKind::L10n(id) => TextPart::L10n(*id),
-            TspanKind::Number {
-                source,
-                decimals,
-                location,
-            } => {
-                let expr = compile_model_expression(source, &variables, Type::F64, location)?;
-                validate_merged_groups(&expr, port_group_def.len(), location)?;
-                TextPart::Number {
-                    expr,
-                    decimals: *decimals,
-                }
-            }
-            TspanKind::Text { source, location } => {
-                let expr = compile_model_expression(source, &variables, Type::Text, location)?;
-                validate_merged_groups(&expr, port_group_def.len(), location)?;
-                TextPart::Text { expr }
-            }
-        };
-        compiled_tspans[index] = Some(part);
-    }
-    let mut labels: Vec<(Box<str>, TextLabel)> = Vec::new();
-    for element in &file.svg.elements {
-        if !is_text_element(element) {
-            continue;
-        }
-        let has_tspan = element
-            .content
-            .iter()
-            .any(|content| matches!(content, SvgContent::Child(_)));
-        if !has_tspan {
-            continue;
-        }
-        let Some(id_attr) = attr(element, "id") else {
-            return Err(file.error(
-                element.offset,
-                "a text element with `<tspan>` children must have a non-empty `id`",
-            ));
-        };
-        if id_attr.value.is_empty() {
-            return Err(file.error(
-                id_attr.offset,
-                "a text element with `<tspan>` children must have a non-empty `id`",
-            ));
-        }
-        let mut parts = Vec::new();
-        for content in &element.content {
-            match content {
-                SvgContent::Text(text) => {
-                    if !text.is_empty() {
-                        parts.push(TextPart::Literal(Str::Dynamic(text.clone())));
-                    }
-                }
-                SvgContent::Child(child) => {
-                    let part = compiled_tspans
-                        .get(*child)
-                        .and_then(|part| part.clone())
-                        .ok_or_else(|| {
-                            file.error(
-                                file.svg.elements[*child].offset,
-                                "`<tspan>` could not be compiled",
-                            )
-                        })?;
-                    parts.push(part);
-                }
-            }
-        }
-        labels.push((id_attr.value.clone(), TextLabel { parts }));
-    }
-    labels.sort_by(|left, right| left.0.cmp(&right.0));
-    let drawing = shapes.find(key).ok_or_else(|| {
-        PackError::new(format!(
-            "`{key}`: single-line model has no matching symbol shape"
-        ))
-    })?;
-    let shape = &shapes.get(drawing).expect("shape slot resolves").0;
-    for inst in &shape.draw_insts {
-        if let DrawInst::BrIf { condition, .. } = inst {
-            if usize::from(*condition) >= port_group_def.len() {
-                return Err(file.error(
-                    root.offset,
-                    format!("conditional drawing references unknown port group {condition}"),
-                ));
-            }
-        }
-    }
-    let bounds: Rect =
-        symbol_bounds(shape, &ports).map_err(|message| file.error(root.offset, message))?;
-    Ok(OneLineModelDef {
-        drawing,
-        labels,
-        ports,
-        bounds,
-        params,
-        port_group,
-        port_group_def,
-    })
+        .expect("validated SVG has a root element");
+    let shape = to_game_frame(&svg.shape);
+    let (ports_info, port_group_def) = collect_ports(svg, &shape)?;
+    let params = collect_params(svg, 0)?;
+    let labels = compile_labels(svg, &params, &port_group_def, l10n)?;
+    let ports: Vec<SymbolPort> = ports_info.iter().map(|info| info.port.clone()).collect();
+    let port_group: Vec<u16> = ports_info.iter().map(|info| info.group as u16).collect();
+    let drawing = guard_port_drawings(svg, &shape, &ports_info, &port_group_def, root.offset)?;
+    OneLineModelDef::finish(drawing, params, labels, ports, port_group, port_group_def)
+        .map_err(|message| parse_error(root.offset, message))
 }
 
-fn raw_params(raw: Option<&RawJson>, key: &str) -> Result<Vec<ModelParam>, PackError> {
+fn raw_params(raw: Option<&GlbRawJson>) -> Result<Vec<ModelParam>, ParseError> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    let RawJsonKind::Array(items) = &raw.kind else {
-        return Err(at(
-            &raw.location,
-            format!("`{key}`: default scene `extras.params` must be an array"),
+    let GlbRawJsonKind::Array(items) = &raw.kind else {
+        return Err(parse_error(
+            raw.offset,
+            "default scene `extras.params` must be an array",
         ));
     };
     let mut params = Vec::with_capacity(items.len());
     let mut names: HashSet<Box<str>> = HashSet::new();
     for item in items {
-        let RawJsonKind::Object(fields) = &item.kind else {
-            return Err(at(
-                &item.location,
-                format!("`{key}`: a parameter declaration must be an object"),
+        let GlbRawJsonKind::Object(fields) = &item.kind else {
+            return Err(parse_error(
+                item.offset,
+                "a parameter declaration must be an object",
             ));
         };
-        let mut name: Option<(&RawJson, &Location)> = None;
-        let mut typ: Option<&RawJson> = None;
+        let mut name: Option<(&GlbRawJson, usize)> = None;
+        let mut typ: Option<&GlbRawJson> = None;
         for field in fields {
             match field.name.as_ref() {
                 "name" => {
                     if name.is_some() {
-                        return Err(at(
-                            &field.location,
-                            format!("`{key}`: duplicate parameter field `name`"),
+                        return Err(parse_error(
+                            field.offset,
+                            "duplicate parameter field `name`",
                         ));
                     }
-                    name = Some((&field.value, &field.location));
+                    name = Some((&field.value, field.offset));
                 }
                 "typ" => {
                     if typ.is_some() {
-                        return Err(at(
-                            &field.location,
-                            format!("`{key}`: duplicate parameter field `typ`"),
-                        ));
+                        return Err(parse_error(field.offset, "duplicate parameter field `typ`"));
                     }
                     typ = Some(&field.value);
                 }
                 other => {
-                    return Err(at(
-                        &field.location,
-                        format!("`{key}`: unknown parameter field `{other}`"),
+                    return Err(parse_error(
+                        field.offset,
+                        format!("unknown parameter field `{other}`"),
                     ))
                 }
             }
         }
-        let (name_value, name_location) = name.ok_or_else(|| {
-            at(
-                &item.location,
-                format!("`{key}`: parameter declaration is missing field `name`"),
-            )
+        let (name_value, name_offset) = name.ok_or_else(|| {
+            parse_error(item.offset, "parameter declaration is missing field `name`")
         })?;
         let typ_value = typ.ok_or_else(|| {
-            at(
-                &item.location,
-                format!("`{key}`: parameter declaration is missing field `typ`"),
-            )
+            parse_error(item.offset, "parameter declaration is missing field `typ`")
         })?;
-        let RawJsonKind::String(name_text) = &name_value.kind else {
-            return Err(at(
-                &name_value.location,
-                format!("`{key}`: parameter field `name` must be a string"),
+        let GlbRawJsonKind::String(name_text) = &name_value.kind else {
+            return Err(parse_error(
+                name_value.offset,
+                "parameter field `name` must be a string",
             ));
         };
         validate_identifier(name_text.as_ref(), true)
-            .map_err(|message| at(&name_value.location, message))?;
+            .map_err(|message| parse_error(name_value.offset, message))?;
         if !names.insert(name_text.clone()) {
-            return Err(at(
-                name_location,
-                format!("`{key}`: duplicate model parameter name `{name_text}`"),
+            return Err(parse_error(
+                name_offset,
+                format!("duplicate model parameter name `{name_text}`"),
             ));
         }
-        let RawJsonKind::String(typ_text) = &typ_value.kind else {
-            return Err(at(
-                &typ_value.location,
-                format!("`{key}`: parameter field `typ` must be a string"),
+        let GlbRawJsonKind::String(typ_text) = &typ_value.kind else {
+            return Err(parse_error(
+                typ_value.offset,
+                "parameter field `typ` must be a string",
             ));
         };
-        let typ =
-            parse_type(typ_text.as_ref()).map_err(|message| at(&typ_value.location, message))?;
+        let typ = parse_type(typ_text.as_ref())
+            .map_err(|message| parse_error(typ_value.offset, message))?;
         params.push(ModelParam {
             name: Str::Dynamic(name_text.clone()),
             typ,
@@ -1205,110 +1146,32 @@ fn raw_params(raw: Option<&RawJson>, key: &str) -> Result<Vec<ModelParam>, PackE
     Ok(params)
 }
 
-fn role_map(
-    markers: &[GlbMarker],
-    role: GlbRole,
-    key: &str,
-) -> Result<BTreeMap<u32, usize>, PackError> {
-    let mut map = BTreeMap::new();
-    for (marker_index, marker) in markers.iter().enumerate() {
-        for (assigned, index) in &marker.roles {
-            if *assigned != role {
-                continue;
-            }
-            if map.insert(*index, marker_index).is_some() {
-                return Err(at(
-                    &marker.location,
-                    format!("`{key}`: duplicate {:?} role index {index}", role),
-                ));
-            }
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Role {
+    Port,
+    WaypointIn,
+    WaypointOut,
+}
+
+impl Role {
+    fn key(self) -> &'static str {
+        match self {
+            Role::Port => "port",
+            Role::WaypointIn => "waypoint_in",
+            Role::WaypointOut => "waypoint_out",
         }
     }
-    for (expected, index) in map.keys().enumerate() {
-        if *index as usize != expected {
-            return Err(
-                markers
-                    .first()
-                    .map(|marker| {
-                        at(
-                            &marker.location,
-                            format!(
-                                "`{key}`: {:?} role indices must be contiguous from 0; expected {expected}, found {index}",
-                                role
-                            ),
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        PackError::new(format!(
-                            "`{key}`: {:?} role indices must be contiguous from 0",
-                            role
-                        ))
-                    }),
-            );
-        }
-    }
-    Ok(map)
 }
 
-/// One GLB model file loaded from a model directory, retaining its expanded
-/// runtime geometry while the marker and parameter metadata are handed to
-/// [`build_models`].
-pub(crate) struct GlbModelFile {
-    pub(crate) geometry: ModelGeometry,
+struct Marker {
+    offset: usize,
+    position: [f32; 3],
+    normal: [f32; 3],
+    direction: [f32; 3],
+    roles: Vec<(Role, u32)>,
 }
 
-impl ResourceAsset for GlbModelFile {
-    const EXTENSION: &'static str = ".glb";
-    type Annotation = GlbAnnotation;
-
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, Self::Annotation), PackError> {
-        let parsed = glb::parse(bytes).map_err(|error| {
-            at(
-                &pack_location(path),
-                format!("{} (byte offset {})", error.message, error.offset),
-            )
-        })?;
-        let (geometry, annotation) = glb_model_annotation(&parsed, path)?;
-        Ok((GlbModelFile { geometry }, annotation))
-    }
-}
-
-fn pack_location(path: &str) -> Location {
-    Location {
-        file: Box::from(path),
-        line: 1,
-        column: 1,
-    }
-}
-
-fn model_location(path: &str, _offset: usize) -> Location {
-    pack_location(path)
-}
-
-fn glb_model_annotation(
-    glb: &Glb,
-    path: &str,
-) -> Result<(ModelGeometry, GlbAnnotation), PackError> {
-    let Some(scene_index) = glb.default_scene else {
-        return Err(at(
-            &pack_location(path),
-            "missing default scene (`scene` field is absent)",
-        ));
-    };
-    let scene = &glb.scenes[scene_index];
-    let params = scene_params(scene);
-    let (geometry, markers) = expand_model(glb, scene, path)?;
-    validate_roles(&markers, path)?;
-    Ok((
-        geometry,
-        GlbAnnotation {
-            markers,
-            params: params.map(|raw| legacy_raw_json(raw, path)),
-        },
-    ))
-}
-
-fn scene_params(scene: &ccineud_resources::glb::GlbScene) -> Option<&GlbRawJson> {
+fn scene_params(scene: &GlbScene) -> Option<&GlbRawJson> {
     let extras = scene.extras.as_ref()?;
     if !matches!(extras.kind, GlbRawJsonKind::Object(_)) {
         return None;
@@ -1326,62 +1189,29 @@ fn glb_json_field<'a>(value: &'a GlbRawJson, name: &str) -> Option<&'a GlbRawJso
     }
 }
 
-fn glb_json_integer(value: &GlbRawJson, what: &str, path: &str) -> Result<u64, PackError> {
-    let location = model_location(path, value.offset);
+fn glb_json_integer(value: &GlbRawJson, what: &str) -> Result<u64, ParseError> {
     match &value.kind {
         GlbRawJsonKind::Number(number) if number.is_finite() => {
             if *number < 0.0 || number.fract() != 0.0 || *number > 9_007_199_254_740_991.0 {
-                Err(at(
-                    &location,
+                Err(parse_error(
+                    value.offset,
                     format!("{what} must be a non-negative integer"),
                 ))
             } else {
                 Ok(*number as u64)
             }
         }
-        GlbRawJsonKind::Number(_) => Err(at(&location, format!("{what} must be finite"))),
-        _ => Err(at(&location, format!("{what} must be a number"))),
+        GlbRawJsonKind::Number(_) => {
+            Err(parse_error(value.offset, format!("{what} must be finite")))
+        }
+        _ => Err(parse_error(
+            value.offset,
+            format!("{what} must be a number"),
+        )),
     }
 }
 
-fn legacy_raw_json(source: &GlbRawJson, path: &str) -> RawJson {
-    let kind = match &source.kind {
-        GlbRawJsonKind::Null => RawJsonKind::Null,
-        GlbRawJsonKind::Bool(value) => RawJsonKind::Bool(*value),
-        GlbRawJsonKind::Number(value) => RawJsonKind::Number(*value),
-        GlbRawJsonKind::String(value) => RawJsonKind::String(value.clone()),
-        GlbRawJsonKind::Array(items) => RawJsonKind::Array(
-            items
-                .iter()
-                .map(|item| legacy_raw_json(item, path))
-                .collect(),
-        ),
-        GlbRawJsonKind::Object(fields) => RawJsonKind::Object(
-            fields
-                .iter()
-                .map(|field| RawJsonField {
-                    name: field.name.clone(),
-                    location: model_location(path, field.offset),
-                    value: legacy_raw_json(&field.value, path),
-                })
-                .collect(),
-        ),
-    };
-    RawJson {
-        location: model_location(path, source.offset),
-        kind,
-    }
-}
-
-fn role_key(role: GlbRole) -> &'static str {
-    match role {
-        GlbRole::Port => "port",
-        GlbRole::WaypointIn => "waypoint_in",
-        GlbRole::WaypointOut => "waypoint_out",
-    }
-}
-
-fn node_roles(glb: &Glb, node_index: usize, path: &str) -> Result<Vec<(GlbRole, u32)>, PackError> {
+fn node_roles(glb: &Glb, node_index: usize) -> Result<Vec<(Role, u32)>, ParseError> {
     let node = &glb.nodes[node_index];
     let Some(extras) = node.extras.as_ref() else {
         return Ok(Vec::new());
@@ -1390,24 +1220,18 @@ fn node_roles(glb: &Glb, node_index: usize, path: &str) -> Result<Vec<(GlbRole, 
         return Ok(Vec::new());
     }
     let mut roles = Vec::new();
-    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
-        let Some(value) = glb_json_field(extras, role_key(role)) else {
+    for role in [Role::Port, Role::WaypointIn, Role::WaypointOut] {
+        let key = role.key();
+        let Some(value) = glb_json_field(extras, key) else {
             continue;
         };
-        let number = glb_json_integer(value, role_key(role), path)?;
-        let index = u32::try_from(number).map_err(|_| {
-            at(
-                &model_location(path, value.offset),
-                format!("{} index {number} is too large", role_key(role)),
-            )
-        })?;
+        let number = glb_json_integer(value, key)?;
+        let index = u32::try_from(number)
+            .map_err(|_| parse_error(value.offset, format!("{key} index {number} is too large")))?;
         if index > u32::from(u16::MAX) {
-            return Err(at(
-                &model_location(path, value.offset),
-                format!(
-                    "{} index {index} does not fit in a model port id",
-                    role_key(role)
-                ),
+            return Err(parse_error(
+                value.offset,
+                format!("{key} index {index} does not fit in a model port id"),
             ));
         }
         roles.push((role, index));
@@ -1522,7 +1346,7 @@ struct Visit {
     world: Mat4,
 }
 
-fn collect_visits(glb: &Glb, roots: &[usize], path: &str) -> Result<Vec<Visit>, PackError> {
+fn collect_visits(glb: &Glb, roots: &[usize]) -> Result<Vec<Visit>, ParseError> {
     enum Task {
         Enter { node: usize, parent: Mat4 },
         Exit(usize),
@@ -1542,8 +1366,8 @@ fn collect_visits(glb: &Glb, roots: &[usize], path: &str) -> Result<Vec<Visit>, 
         match task {
             Task::Enter { node, parent } => {
                 if active[node] {
-                    return Err(at(
-                        &model_location(path, glb.nodes[node].offset),
+                    return Err(parse_error(
+                        glb.nodes[node].offset,
                         format!("node graph contains a cycle through node {node}"),
                     ));
                 }
@@ -1552,15 +1376,15 @@ fn collect_visits(glb: &Glb, roots: &[usize], path: &str) -> Result<Vec<Visit>, 
                 let local = local_matrix(&data.transform);
                 let world = parent.multiply(&local);
                 if !world.is_finite() {
-                    return Err(at(
-                        &model_location(path, data.offset),
+                    return Err(parse_error(
+                        data.offset,
                         format!("node {node} produces a non-finite world transform"),
                     ));
                 }
                 visits += 1;
                 if visits > max_visits {
-                    return Err(at(
-                        &model_location(path, data.offset),
+                    return Err(parse_error(
+                        data.offset,
                         "node graph expands to too many node instances",
                     ));
                 }
@@ -1600,43 +1424,39 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn expand_model(
-    glb: &Glb,
-    scene: &ccineud_resources::glb::GlbScene,
-    path: &str,
-) -> Result<(ModelGeometry, Vec<GlbMarker>), PackError> {
-    let visits = collect_visits(glb, &scene.nodes, path)?;
+fn expand_model(glb: &Glb, scene: &GlbScene) -> Result<(ModelGeometry, Vec<Marker>), ParseError> {
+    let visits = collect_visits(glb, &scene.nodes)?;
     let mut mesh_marker = vec![false; glb.meshes.len()];
     let mut mesh_render = vec![false; glb.meshes.len()];
     let mut geometry = ModelGeometry::default();
     let mut markers = Vec::new();
     for visit in &visits {
         let data = &glb.nodes[visit.node];
-        let roles = node_roles(glb, visit.node, path)?;
+        let roles = node_roles(glb, visit.node)?;
         if !roles.is_empty() {
             if !data.children.is_empty() {
-                return Err(at(
-                    &model_location(path, data.offset),
+                return Err(parse_error(
+                    data.offset,
                     format!("port marker node {} must not have child nodes", visit.node),
                 ));
             }
             let Some(mesh_index) = data.mesh else {
-                return Err(at(
-                    &model_location(path, data.offset),
+                return Err(parse_error(
+                    data.offset,
                     format!("port marker node {} does not reference a mesh", visit.node),
                 ));
             };
             let mesh = &glb.meshes[mesh_index];
             if mesh.primitives.len() != 1 {
-                return Err(at(
-                    &model_location(path, data.offset),
+                return Err(parse_error(
+                    data.offset,
                     format!("port marker mesh {mesh_index} must contain exactly one primitive"),
                 ));
             }
             let primitive = &mesh.primitives[0];
             if primitive.mode != GlbPrimitiveMode::LineStrip {
-                return Err(at(
-                    &model_location(path, data.offset),
+                return Err(parse_error(
+                    data.offset,
                     format!("port marker mesh {mesh_index} must have a LINE_STRIP primitive"),
                 ));
             }
@@ -1648,8 +1468,8 @@ fn expand_model(
                 None => primitive.positions.clone(),
             };
             if local.len() != 3 {
-                return Err(at(
-                    &model_location(path, data.offset),
+                return Err(parse_error(
+                    data.offset,
                     format!("port marker mesh {mesh_index} must expand to exactly three vertices"),
                 ));
             }
@@ -1657,47 +1477,47 @@ fn expand_model(
             for (slot, vertex) in local.iter().enumerate() {
                 let point = axial_point(visit.world.transform_point(*vertex));
                 if point.iter().any(|value| !value.is_finite()) {
-                    return Err(at(
-                        &model_location(path, data.offset),
+                    return Err(parse_error(
+                        data.offset,
                         format!("port marker node {} has a non-finite position", visit.node),
                     ));
                 }
                 points[slot] = point;
             }
             let direction = normalize(sub3(points[2], points[1])).ok_or_else(|| {
-                at(
-                    &model_location(path, data.offset),
+                parse_error(
+                    data.offset,
                     format!("port marker node {} has a non-finite direction", visit.node),
                 )
             })?;
             let normal = normalize(sub3(points[1], points[0])).ok_or_else(|| {
-                at(
-                    &model_location(path, data.offset),
+                parse_error(
+                    data.offset,
                     format!("port marker node {} has a non-finite normal", visit.node),
                 )
             })?;
             if normal == [0.0, 0.0, 0.0] {
-                return Err(at(
-                    &model_location(path, data.offset),
+                return Err(parse_error(
+                    data.offset,
                     format!(
                         "port marker node {} has a zero-length normal segment",
                         visit.node
                     ),
                 ));
             }
-            let to_f32 = |value: [f64; 3]| -> Result<[f32; 3], PackError> {
+            let to_f32 = |value: [f64; 3]| -> Result<[f32; 3], ParseError> {
                 let converted = [value[0] as f32, value[1] as f32, value[2] as f32];
                 if converted.iter().any(|component| !component.is_finite()) {
-                    Err(at(
-                        &model_location(path, data.offset),
+                    Err(parse_error(
+                        data.offset,
                         format!("port marker node {} has a non-finite value", visit.node),
                     ))
                 } else {
                     Ok(converted)
                 }
             };
-            markers.push(GlbMarker {
-                location: model_location(path, data.offset),
+            markers.push(Marker {
+                offset: data.offset,
                 position: to_f32(points[2])?,
                 normal: to_f32(normal)?,
                 direction: to_f32(direction)?,
@@ -1711,22 +1531,22 @@ fn expand_model(
             let mesh = &glb.meshes[mesh_index];
             for primitive in &mesh.primitives {
                 if primitive.mode == GlbPrimitiveMode::LineStrip {
-                    return Err(at(
-                        &model_location(path, data.offset),
+                    return Err(parse_error(
+                        data.offset,
                         format!(
                             "node {} references LINE_STRIP mesh {mesh_index}; LINE_STRIP is only allowed in port marker meshes",
                             visit.node
                         ),
                     ));
                 }
-                append_primitive(&mut geometry, primitive, &visit.world, path, data.offset)?;
+                append_primitive(&mut geometry, primitive, &visit.world, data.offset)?;
             }
         }
     }
     for (index, mesh) in glb.meshes.iter().enumerate() {
         if mesh_marker[index] && mesh_render[index] {
-            return Err(at(
-                &model_location(path, mesh.offset),
+            return Err(parse_error(
+                mesh.offset,
                 format!(
                     "mesh {index} is used by both port marker nodes and ordinary rendering nodes"
                 ),
@@ -1736,63 +1556,69 @@ fn expand_model(
     Ok((geometry, markers))
 }
 
-fn validate_roles(markers: &[GlbMarker], path: &str) -> Result<(), PackError> {
-    let mut in_count = 0usize;
-    let mut out_count = 0usize;
-    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
-        let mut seen: BTreeMap<u32, &Location> = BTreeMap::new();
-        for marker in markers {
-            for (assigned_role, index) in &marker.roles {
-                if *assigned_role != role {
-                    continue;
-                }
-                if seen.insert(*index, &marker.location).is_some() {
-                    return Err(at(
-                        &marker.location,
-                        format!("duplicate {} role index {index}", role_key(role)),
-                    ));
-                }
+fn role_map(markers: &[Marker], role: Role) -> Result<BTreeMap<u32, usize>, ParseError> {
+    let mut map = BTreeMap::new();
+    for (marker_index, marker) in markers.iter().enumerate() {
+        for (assigned, index) in &marker.roles {
+            if *assigned != role {
+                continue;
             }
-        }
-        for (expected, (index, location)) in seen.iter().enumerate() {
-            if *index as usize != expected {
-                return Err(at(
-                    location,
-                    format!(
-                        "{} role indices must be contiguous from 0; expected {expected}, found {index}",
-                        role_key(role)
-                    ),
+            if map.insert(*index, marker_index).is_some() {
+                return Err(parse_error(
+                    marker.offset,
+                    format!("duplicate {} role index {index}", role.key()),
                 ));
             }
         }
-        match role {
-            GlbRole::WaypointIn => in_count = seen.len(),
-            GlbRole::WaypointOut => out_count = seen.len(),
-            GlbRole::Port => {}
+    }
+    for (expected, index) in map.keys().enumerate() {
+        if *index as usize != expected {
+            let offset = markers[map[index]].offset;
+            return Err(parse_error(
+                offset,
+                format!(
+                    "{} role indices must be contiguous from 0; expected {expected}, found {index}",
+                    role.key()
+                ),
+            ));
         }
     }
-    if in_count != out_count {
-        let location = markers
-            .first()
-            .map(|marker| marker.location.clone())
-            .unwrap_or_else(|| pack_location(path));
-        return Err(at(
-            &location,
+    Ok(map)
+}
+
+fn validate_roles(
+    markers: &[Marker],
+) -> Result<
+    (
+        BTreeMap<u32, usize>,
+        BTreeMap<u32, usize>,
+        BTreeMap<u32, usize>,
+    ),
+    ParseError,
+> {
+    let ports = role_map(markers, Role::Port)?;
+    let inputs = role_map(markers, Role::WaypointIn)?;
+    let outputs = role_map(markers, Role::WaypointOut)?;
+    if inputs.len() != outputs.len() {
+        let offset = markers.first().map(|marker| marker.offset).unwrap_or(0);
+        return Err(parse_error(
+            offset,
             format!(
-                "waypoint_in and waypoint_out roles must have the same count ({in_count} vs {out_count})"
+                "waypoint_in and waypoint_out roles must have the same count ({} vs {})",
+                inputs.len(),
+                outputs.len()
             ),
         ));
     }
-    Ok(())
+    Ok((ports, inputs, outputs))
 }
 
 fn append_primitive(
     geometry: &mut ModelGeometry,
     primitive: &GlbPrimitive,
     world: &Mat4,
-    path: &str,
     node_offset: usize,
-) -> Result<(), PackError> {
+) -> Result<(), ParseError> {
     if primitive.positions.is_empty() {
         return Ok(());
     }
@@ -1810,8 +1636,8 @@ fn append_primitive(
         let y = -world_point[2] as f32;
         let z = world_point[1] as f32;
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return Err(at(
-                &model_location(path, node_offset),
+            return Err(parse_error(
+                node_offset,
                 "transformed geometry contains a non-finite coordinate",
             ));
         }
@@ -1821,54 +1647,46 @@ fn append_primitive(
         GlbPrimitiveMode::Triangles => {
             if let Some(indices) = &primitive.indices {
                 for triangle in indices.chunks_exact(3) {
-                    geometry
-                        .triangles
-                        .push(ccineud_resources::geometry::Triangle {
-                            corners: [
-                                transformed[triangle[0] as usize],
-                                transformed[triangle[1] as usize],
-                                transformed[triangle[2] as usize],
-                            ],
-                            color: primitive.color,
-                        });
+                    geometry.triangles.push(Triangle {
+                        corners: [
+                            transformed[triangle[0] as usize],
+                            transformed[triangle[1] as usize],
+                            transformed[triangle[2] as usize],
+                        ],
+                        color: primitive.color,
+                    });
                 }
             } else {
                 for corners in transformed.chunks_exact(3) {
-                    geometry
-                        .triangles
-                        .push(ccineud_resources::geometry::Triangle {
-                            corners: [corners[0], corners[1], corners[2]],
-                            color: primitive.color,
-                        });
+                    geometry.triangles.push(Triangle {
+                        corners: [corners[0], corners[1], corners[2]],
+                        color: primitive.color,
+                    });
                 }
             }
         }
         GlbPrimitiveMode::Lines => {
             if let Some(indices) = &primitive.indices {
                 for pair in indices.chunks_exact(2) {
-                    geometry
-                        .lines
-                        .push(ccineud_resources::geometry::LineSegment {
-                            from: transformed[pair[0] as usize],
-                            to: transformed[pair[1] as usize],
-                            color: primitive.color,
-                        });
+                    geometry.lines.push(LineSegment {
+                        from: transformed[pair[0] as usize],
+                        to: transformed[pair[1] as usize],
+                        color: primitive.color,
+                    });
                 }
             } else {
                 for pair in transformed.chunks_exact(2) {
-                    geometry
-                        .lines
-                        .push(ccineud_resources::geometry::LineSegment {
-                            from: pair[0],
-                            to: pair[1],
-                            color: primitive.color,
-                        });
+                    geometry.lines.push(LineSegment {
+                        from: pair[0],
+                        to: pair[1],
+                        color: primitive.color,
+                    });
                 }
             }
         }
         GlbPrimitiveMode::LineStrip => {
-            return Err(at(
-                &model_location(path, node_offset),
+            return Err(parse_error(
+                node_offset,
                 "LINE_STRIP primitives are only allowed in port marker meshes",
             ));
         }
@@ -1876,90 +1694,65 @@ fn append_primitive(
     Ok(())
 }
 
-pub(crate) fn build_models(
-    annotations: &[(Box<str>, GlbAnnotation)],
-    geometries: &Registry<ModelGeometry>,
-) -> Result<Registry<Model3DDef>, PackError> {
-    let mut builder = RegistryBuilder::with_capacity(annotations.len());
-    for (key, annotation) in annotations {
-        let geometry = geometries
-            .find(key)
-            .map(|id| RegistryId::<ModelGeometrySlot>::new(id.index()))
-            .ok_or_else(|| {
-                PackError::new(format!("`{key}`: 3D model has no matching model geometry"))
-            })?;
-        let params = raw_params(annotation.params.as_ref(), key)?;
-        let port_defs: Vec<ModelPort> = annotation
-            .markers
-            .iter()
-            .map(|marker| ModelPort {
-                position: Vec3::new(marker.position[0], marker.position[1], marker.position[2]),
-                normal: Vec3::new(marker.normal[0], marker.normal[1], marker.normal[2]),
-                direction: Vec3::new(
-                    marker.direction[0],
-                    marker.direction[1],
-                    marker.direction[2],
-                ),
-            })
-            .collect();
-        let ports = role_map(&annotation.markers, GlbRole::Port, key)?;
-        let inputs = role_map(&annotation.markers, GlbRole::WaypointIn, key)?;
-        let outputs = role_map(&annotation.markers, GlbRole::WaypointOut, key)?;
-        let external_ports: Vec<ModelPortId> = ports
-            .values()
-            .map(|marker_index| {
-                u16::try_from(*marker_index)
-                    .map(ModelPortId::new)
-                    .map_err(|_| PackError::new(format!("`{key}`: too many model ports")))
-            })
-            .collect::<Result<Vec<_>, PackError>>()?;
-        if inputs.len() != outputs.len() {
-            let location = annotation
-                .markers
-                .first()
-                .map(|marker| marker.location.clone())
-                .unwrap_or_else(|| Location {
-                    file: Box::from(key.as_ref()),
-                    line: 1,
-                    column: 1,
-                });
-            return Err(at(
-                &location,
-                format!("`{key}`: waypoint_in and waypoint_out roles must have the same count"),
-            ));
-        }
-        let mut waypoint_ports = Vec::with_capacity(inputs.len());
-        for index in 0..inputs.len() as u32 {
-            let Some(input) = inputs.get(&index) else {
-                continue;
-            };
-            let Some(output) = outputs.get(&index) else {
-                continue;
-            };
-            let input = u16::try_from(*input)
-                .map_err(|_| PackError::new(format!("`{key}`: too many model ports")))?;
-            let output = u16::try_from(*output)
-                .map_err(|_| PackError::new(format!("`{key}`: too many model ports")))?;
-            waypoint_ports.push((ModelPortId::new(input), ModelPortId::new(output)));
-        }
-        let bounds: BoundingBox = model_bounds(
-            geometries
-                .get(RegistryId::new(geometry.index()))
-                .expect("geometry slot resolves"),
-            &port_defs,
-        )
-        .map_err(|message| PackError::new(format!("`{key}`: {message}")))?;
-        builder.add(
-            key,
-            Model3DDef {
-                geometry,
-                port_defs,
-                external_ports,
-                waypoint_ports,
-                params,
-                bounds,
-            },
-        );
+/// Converts one parsed GLB file into a 3D model value.
+///
+/// The conversion expands the default scene with node transforms, converts
+/// coordinates to the game frame, parses `extras.params` and port marker role
+/// assignments, and builds the model with its derived boundary.
+pub(crate) fn model3d_from_glb(glb: &Glb) -> Result<Model3DDef, ParseError> {
+    let scene_index = glb
+        .default_scene
+        .ok_or_else(|| parse_error(0, "missing default scene (`scene` field is absent)"))?;
+    let scene = glb
+        .scenes
+        .get(scene_index)
+        .ok_or_else(|| parse_error(0, "default scene index is out of range"))?;
+    let params = raw_params(scene_params(scene))?;
+    let (geometry, markers) = expand_model(glb, scene)?;
+    let (ports, inputs, outputs) = validate_roles(&markers)?;
+    let port_defs: Vec<ModelPort> = markers
+        .iter()
+        .map(|marker| ModelPort {
+            position: Vec3::new(marker.position[0], marker.position[1], marker.position[2]),
+            normal: Vec3::new(marker.normal[0], marker.normal[1], marker.normal[2]),
+            direction: Vec3::new(
+                marker.direction[0],
+                marker.direction[1],
+                marker.direction[2],
+            ),
+        })
+        .collect();
+    let to_port_id = |marker_index: usize| -> Result<ModelPortId, ParseError> {
+        u16::try_from(marker_index)
+            .map(ModelPortId::new)
+            .map_err(|_| parse_error(scene.offset, "too many model ports"))
+    };
+    let external_ports: Vec<ModelPortId> = ports
+        .values()
+        .map(|marker_index| to_port_id(*marker_index))
+        .collect::<Result<Vec<_>, ParseError>>()?;
+    let mut waypoint_ports = Vec::with_capacity(inputs.len());
+    for index in 0..inputs.len() as u32 {
+        let Some(input) = inputs.get(&index) else {
+            continue;
+        };
+        let Some(output) = outputs.get(&index) else {
+            continue;
+        };
+        waypoint_ports.push((to_port_id(*input)?, to_port_id(*output)?));
+    }
+    Model3DDef::finish(geometry, port_defs, external_ports, waypoint_ports, params)
+        .map_err(|message| parse_error(scene.offset, message))
+}
+
+pub(crate) fn build_models(assets: &Registry<GlbAsset>) -> Result<Registry<Model3DDef>, PackError> {
+    let mut builder = RegistryBuilder::with_capacity(assets.len());
+    for (id, asset) in assets.iter() {
+        let key = assets
+            .key_of(id)
+            .ok_or_else(|| PackError::new("3D model entry has no key"))?;
+        let model = model3d_from_glb(&asset.glb).map_err(|error| asset.error(error))?;
+        builder.add(key, model);
     }
     builder
         .finish()
@@ -1968,55 +1761,103 @@ pub(crate) fn build_models(
 
 #[cfg(test)]
 mod tests {
-    use ccineud_resources::registry::RegistryBuilder;
-    use ccineud_resources::svg::parse;
+    use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+    use ccineud_resources::error::ParseError;
+    use ccineud_resources::registry::{Registry, RegistryBuilder};
+    use ccineud_resources::shape::DrawInst;
     use ccineud_util::math::Vec2;
+    use ccineud_util::str::Str;
 
-    use super::build_one_line_models;
-    use super::*;
+    use super::{model3d_from_glb, one_line_model_from_svg};
     use crate::expression::{ParamSource, Type};
+    use crate::math::{BoundingBox, Vec3};
+    use crate::registry::model::{Model3DDef, ModelPortId};
+    use crate::registry::symbol::{OneLineModelDef, TextPart};
+    use crate::registry::L10nKey;
 
-    fn model_from_svg(
-        source: &str,
-    ) -> Result<crate::registry::symbol::OneLineModelDef, ccineud_resources::error::PackError> {
-        Ok(model_and_drawing_from_svg(source)?.0)
+    fn l10n(entries: &[&str]) -> Registry<L10nKey> {
+        let mut builder = RegistryBuilder::new();
+        for key in entries {
+            builder.add(key, L10nKey::new(Str::Static("text")));
+        }
+        builder.finish().expect("unique l10n keys")
     }
 
-    fn model_and_drawing_from_svg(
+    fn parse_svg(source: &str) -> ccineud_resources::svg::Svg {
+        ccineud_resources::svg::parse(source.as_bytes()).expect("SVG syntax parses")
+    }
+
+    fn model_from_svg(source: &str) -> Result<OneLineModelDef, ParseError> {
+        one_line_model_from_svg(&parse_svg(source), &Registry::default())
+    }
+
+    fn model_from_svg_with_l10n(
         source: &str,
-    ) -> Result<
-        (
-            crate::registry::symbol::OneLineModelDef,
-            ccineud_resources::shape::SymbolShape,
-        ),
-        ccineud_resources::error::PackError,
-    > {
-        let svg = parse(source.as_bytes())
-            .map_err(|error| ccineud_resources::error::PackError::new(error.message))?;
-        let shape = svg.shape.clone();
-        let file = SvgFile {
-            path: Box::from("symbols/test.svg"),
-            source: Box::from(source),
-            svg,
-        };
-        let mut shapes = RegistryBuilder::new();
-        shapes.add("test", SymbolShapeEntry(shape));
-        let shapes = shapes.finish().expect("shape table");
-        let l10n = ccineud_resources::registry::Registry::default();
-        let files = vec![(Box::from("test"), file)];
-        let (registry, shapes) = build_one_line_models(&files, &shapes, &l10n)?;
-        let model = registry.resolve("test").expect("model").clone();
-        let drawing = shapes
-            .get(model.drawing)
-            .expect("guarded drawing exists")
-            .0
-            .clone();
-        Ok((model, drawing))
+        l10n: &Registry<L10nKey>,
+    ) -> Result<OneLineModelDef, ParseError> {
+        one_line_model_from_svg(&parse_svg(source), l10n)
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    fn glb_bytes(json: &str, bin: &[u8]) -> Vec<u8> {
+        const JSON_CHUNK: u32 = 0x4E4F534A;
+        const BIN_CHUNK: u32 = 0x004E4942;
+        let mut json_bytes = json.as_bytes().to_vec();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&JSON_CHUNK.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        if !bin.is_empty() {
+            let mut bin_bytes = bin.to_vec();
+            while bin_bytes.len() % 4 != 0 {
+                bin_bytes.push(0);
+            }
+            out.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&BIN_CHUNK.to_le_bytes());
+            out.extend_from_slice(&bin_bytes);
+        }
+        let length = (out.len() as u32).to_le_bytes();
+        out[8..12].copy_from_slice(&length);
+        out
+    }
+
+    fn model_from_glb(json: &str, bin: &[u8]) -> Result<Model3DDef, ParseError> {
+        let parsed =
+            ccineud_resources::glb::parse(&glb_bytes(json, bin)).expect("GLB syntax parses");
+        model3d_from_glb(&parsed)
+    }
+
+    const TRIANGLE_JSON: &str = r#"{
+  "asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 36}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "nodes": [{"mesh": 0}],
+  "scenes": [{"nodes": [0], "extras": {"params": [{"name": "closed", "typ": "bool"}]}}],
+  "scene": 0
+}"#;
+
+    fn triangle_bin() -> Vec<u8> {
+        f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
     }
 
     #[test]
     fn non_main_port_drawings_are_guarded_by_the_group_state() {
-        let (model, shape) = model_and_drawing_from_svg(
+        let model = model_from_svg(
             r##"<svg xmlns="http://www.w3.org/2000/svg">
   <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0" stroke="#000" stroke-width="0.1"/>
   <path data-port="1" data-port-group="0" data-merge-group="0" data-main-port="true" d="M 0 0 L 0 1" stroke="#000" stroke-width="0.1"/>
@@ -2024,16 +1865,20 @@ mod tests {
         )
         .expect("model loads");
         assert_eq!(model.port_group_def[0].main_port, 1);
-        assert_eq!(shape.draw_insts.len(), 9);
+        assert_eq!(model.drawing.draw_insts.len(), 9);
         assert_eq!(
-            shape.draw_insts[0],
+            model.drawing.draw_insts[0],
             DrawInst::BrIf {
                 condition: 0,
                 target: 5,
             }
         );
-        assert!(matches!(shape.draw_insts[5], DrawInst::BeginPath { .. }));
-        assert!(shape
+        assert!(matches!(
+            model.drawing.draw_insts[5],
+            DrawInst::BeginPath { .. }
+        ));
+        assert!(model
+            .drawing
             .draw_insts
             .iter()
             .enumerate()
@@ -2042,7 +1887,7 @@ mod tests {
 
     #[test]
     fn the_default_main_port_keeps_its_drawing_and_single_port_groups_are_unguarded() {
-        let (model, shape) = model_and_drawing_from_svg(
+        let model = model_from_svg(
             r#"<svg xmlns="http://www.w3.org/2000/svg">
   <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
   <path data-port="1" data-port-group="0" data-merge-group="0" d="M 0 0 L 0 1"/>
@@ -2050,25 +1895,32 @@ mod tests {
         )
         .expect("model loads");
         assert_eq!(model.port_group_def[0].main_port, 0);
-        assert_eq!(shape.draw_insts.len(), 9);
+        assert_eq!(model.drawing.draw_insts.len(), 9);
         assert_eq!(
-            shape.draw_insts[4],
+            model.drawing.draw_insts[4],
             DrawInst::BrIf {
                 condition: 0,
                 target: 9,
             }
         );
-        assert!(matches!(shape.draw_insts[0], DrawInst::BeginPath { .. }));
-        assert!(matches!(shape.draw_insts[5], DrawInst::BeginPath { .. }));
+        assert!(matches!(
+            model.drawing.draw_insts[0],
+            DrawInst::BeginPath { .. }
+        ));
+        assert!(matches!(
+            model.drawing.draw_insts[5],
+            DrawInst::BeginPath { .. }
+        ));
 
-        let (_, single) = model_and_drawing_from_svg(
+        let single = model_from_svg(
             r#"<svg xmlns="http://www.w3.org/2000/svg">
   <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
 </svg>"#,
         )
         .expect("single-port model loads");
-        assert_eq!(single.draw_insts.len(), 4);
+        assert_eq!(single.drawing.draw_insts.len(), 4);
         assert!(single
+            .drawing
             .draw_insts
             .iter()
             .all(|inst| !matches!(inst, DrawInst::BrIf { .. })));
@@ -2099,7 +1951,7 @@ mod tests {
         assert_eq!(model.labels[0].0.as_ref(), "value");
         let part = &model.labels[0].1.parts[0];
         match part {
-            crate::registry::symbol::TextPart::Number { expr, decimals } => {
+            TextPart::Number { expr, decimals } => {
                 assert_eq!(*decimals, 1);
                 assert_eq!(expr.typ().formal_args[0].source, ParamSource::Param(0));
             }
@@ -2147,8 +1999,7 @@ mod tests {
 </svg>"#,
         )
         .expect("model loads");
-        let crate::registry::symbol::TextPart::Number { expr, .. } = &model.labels[0].1.parts[0]
-        else {
+        let TextPart::Number { expr, .. } = &model.labels[0].1.parts[0] else {
             panic!("label is a number expression");
         };
         let sources: Vec<ParamSource> = expr
@@ -2161,112 +2012,239 @@ mod tests {
         assert!(sources.contains(&ParamSource::PortGroupMerged(0)));
     }
 
-    fn location(line: u32) -> ccineud_resources::error::Location {
-        ccineud_resources::error::Location {
-            file: Box::from("models/test.glb"),
-            line,
-            column: 1,
-        }
-    }
+    #[test]
+    fn svg_model_bounds_are_derived_and_not_stored() {
+        let model = model_from_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+</svg>"#,
+        )
+        .expect("model loads");
+        assert_eq!(model.bounds.min, Vec2::new(0.0, 0.0));
+        assert_eq!(model.bounds.max, Vec2::new(1.0, 0.0));
 
-    fn raw_object(fields: Vec<(&str, RawJson)>) -> RawJson {
-        RawJson {
-            location: location(1),
-            kind: RawJsonKind::Object(
-                fields
-                    .into_iter()
-                    .map(|(name, value)| RawJsonField {
-                        name: Box::from(name),
-                        location: location(1),
-                        value,
-                    })
-                    .collect(),
-            ),
-        }
-    }
-
-    fn raw_string(value: &str) -> RawJson {
-        RawJson {
-            location: location(1),
-            kind: RawJsonKind::String(Box::from(value)),
-        }
-    }
-
-    fn marker(port: u32) -> GlbMarker {
-        GlbMarker {
-            location: location(1),
-            position: [1.0, 2.0, 3.0],
-            normal: [1.0, 0.0, 0.0],
-            direction: [0.0, 1.0, 0.0],
-            roles: vec![(GlbRole::Port, port)],
-        }
-    }
-
-    fn build_model_from_annotation(
-        annotation: GlbAnnotation,
-    ) -> Result<crate::registry::model::Model3DDef, ccineud_resources::error::PackError> {
-        let mut geometries = RegistryBuilder::new();
-        geometries.add("test", ModelGeometry::default());
-        let geometries = geometries.finish().expect("geometry table");
-        let annotations = vec![(Box::from("test"), annotation)];
-        let registry = super::build_models(&annotations, &geometries)?;
-        Ok(registry.resolve("test").expect("model").clone())
+        let mut tampered = model.clone();
+        tampered.bounds = ccineud_util::math::Rect {
+            min: Vec2::new(-9.0, -9.0),
+            max: Vec2::new(-8.0, -8.0),
+        };
+        let bytes = tampered.to_bytes().expect("model record encodes");
+        let decoded = OneLineModelDef::from_bytes(&bytes).expect("model record decodes");
+        assert_eq!(
+            decoded.bounds,
+            ccineud_util::math::Rect {
+                min: Vec2::new(0.0, 0.0),
+                max: Vec2::new(1.0, 0.0),
+            }
+        );
+        assert_eq!(decoded, model);
     }
 
     #[test]
-    fn glb_model_params_and_marker_roles_are_assembled() {
-        let params = RawJson {
-            location: location(1),
-            kind: RawJsonKind::Array(vec![raw_object(vec![
-                ("name", raw_string("closed")),
-                ("typ", raw_string("bool")),
-            ])]),
-        };
-        let model = build_model_from_annotation(GlbAnnotation {
-            markers: vec![marker(0), marker(1)],
-            params: Some(params),
-        })
-        .expect("model builds");
+    fn one_line_model_record_decodes_without_an_l10n_provider_and_matches_the_file_value() {
+        let l10n = l10n(&["l10n.glyph"]);
+        let model = model_from_svg_with_l10n(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:ccineud="urn:ccineud">
+  <ccineud:param name="ratio" type="f64"/>
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+  <text id="value" x="0" y="0"><tspan data-l10n="l10n.glyph"/><tspan data-number="ratio * 2.0" data-decimals="1">0</tspan></text>
+</svg>"#,
+            &l10n,
+        )
+        .expect("model loads");
+        assert!(matches!(model.labels[0].1.parts[0], TextPart::L10n(_)));
+        let bytes = model.to_bytes().expect("model record encodes");
+        let decoded =
+            OneLineModelDef::from_bytes(&bytes).expect("record decodes with `()` context");
+        assert_eq!(decoded, model);
+    }
+
+    #[test]
+    fn svg_conditional_drawing_condition_must_name_a_port_group() {
+        let model = model_from_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+</svg>"#,
+        )
+        .expect("model loads");
+        let mut broken = model.clone();
+        broken.drawing.draw_insts = vec![
+            DrawInst::BrIf {
+                condition: 1,
+                target: 2,
+            },
+            DrawInst::Circle {
+                centre: Vec2::ZERO,
+                radius: 1.0,
+                stroke: None,
+                fill: None,
+            },
+            DrawInst::Circle {
+                centre: Vec2::ZERO,
+                radius: 2.0,
+                stroke: None,
+                fill: None,
+            },
+        ];
+        let bytes = broken.to_bytes().expect("broken model record encodes");
+        assert!(OneLineModelDef::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn svg_conversion_errors_carry_the_source_offset() {
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+  <text id="value" x="0" y="0"><tspan data-number="1 +" data-decimals="0">0</tspan></text>
+</svg>"#;
+        let error = model_from_svg(source).expect_err("invalid expression is rejected");
+        assert_eq!(
+            error.offset,
+            source.find("data-number=").expect("attribute occurs")
+        );
+        let undefined = r#"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+  <text id="value" x="0" y="0"><tspan data-number="merged(9) ? 1.0 : 0.0" data-decimals="0">0</tspan></text>
+</svg>"#;
+        let error = model_from_svg(undefined).expect_err("unknown group is rejected");
+        assert_eq!(
+            error.offset,
+            undefined.find("data-number=").expect("attribute occurs")
+        );
+    }
+
+    #[test]
+    fn glb_model_embeds_geometry_params_and_derived_bounds() {
+        let model = model_from_glb(TRIANGLE_JSON, &triangle_bin()).expect("model loads");
         assert_eq!(model.params.len(), 1);
         assert_eq!(model.params[0].name.as_str(), "closed");
         assert_eq!(model.params[0].typ, Type::Bool);
-        assert_eq!(model.port_defs.len(), 2);
-        assert_eq!(model.external_ports.len(), 2);
+        assert_eq!(model.geometry.triangles.len(), 1);
+        assert_eq!(
+            model.geometry.triangles[0].corners,
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+        );
+        assert_eq!(model.bounds.lower, Vec3::new(0.0, 0.0, 0.0));
+        assert_eq!(model.bounds.upper, Vec3::new(1.0, 0.0, 1.0));
+
+        let mut tampered = model.clone();
+        tampered.bounds = BoundingBox {
+            lower: Vec3::new(-9.0, -9.0, -9.0),
+            upper: Vec3::new(-8.0, -8.0, -8.0),
+        };
+        let bytes = tampered.to_bytes().expect("model record encodes");
+        let decoded = Model3DDef::from_bytes(&bytes).expect("model record decodes");
+        assert_eq!(decoded.bounds.lower, Vec3::new(0.0, 0.0, 0.0));
+        assert_eq!(decoded.bounds.upper, Vec3::new(1.0, 0.0, 1.0));
+        assert_eq!(decoded, model);
+    }
+
+    #[test]
+    fn glb_marker_nodes_define_model_ports_in_game_coordinates() {
+        let json = r#"{
+  "asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 36}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 3}]}],
+  "nodes": [{"mesh": 0, "extras": {"port": 0}}],
+  "scenes": [{"nodes": [0]}],
+  "scene": 0
+}"#;
+        let bin = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, -1.0]);
+        let model = model_from_glb(json, &bin).expect("marker model loads");
+        assert_eq!(model.port_defs.len(), 1);
+        assert_eq!(model.external_ports, vec![ModelPortId::new(0)]);
+        assert_eq!(model.port_defs[0].position, Vec3::new(1.0, 1.0, 0.0));
+        assert_eq!(model.port_defs[0].normal, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(model.port_defs[0].direction, Vec3::new(0.0, 1.0, 0.0));
+        assert!(model.geometry.triangles.is_empty());
+        let bytes = model.to_bytes().expect("model record encodes");
+        let decoded = Model3DDef::from_bytes(&bytes).expect("model record decodes");
+        assert_eq!(decoded, model);
     }
 
     #[test]
     fn glb_model_params_reject_unknown_fields_and_bad_types() {
         for (name, typ) in [("bad field", "bool"), ("closed", "f32")] {
-            let params = RawJson {
-                location: location(1),
-                kind: RawJsonKind::Array(vec![raw_object(vec![
-                    ("name", raw_string(name)),
-                    ("typ", raw_string(typ)),
-                ])]),
-            };
-            assert!(build_model_from_annotation(GlbAnnotation {
-                markers: Vec::new(),
-                params: Some(params),
-            })
-            .is_err());
+            let json = format!(
+                r#"{{
+  "asset": {{"version": "2.0"}},
+  "buffers": [{{"byteLength": 36}}],
+  "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": 36}}],
+  "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}}],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}}}]}}],
+  "nodes": [{{"mesh": 0}}],
+  "scenes": [{{"nodes": [0], "extras": {{"params": [{{"name": "{name}", "typ": "{typ}"}}]}}}}],
+  "scene": 0
+}}"#
+            );
+            assert!(model_from_glb(&json, &triangle_bin()).is_err());
         }
-        let duplicate = RawJson {
-            location: location(1),
-            kind: RawJsonKind::Array(vec![
-                raw_object(vec![
-                    ("name", raw_string("closed")),
-                    ("typ", raw_string("bool")),
-                ]),
-                raw_object(vec![
-                    ("name", raw_string("closed")),
-                    ("typ", raw_string("bool")),
-                ]),
-            ]),
-        };
-        assert!(build_model_from_annotation(GlbAnnotation {
-            markers: Vec::new(),
-            params: Some(duplicate),
-        })
-        .is_err());
+        let duplicate = r#"{
+  "asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 36}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "nodes": [{"mesh": 0}],
+  "scenes": [{"nodes": [0], "extras": {"params": [{"name": "closed", "typ": "bool"}, {"name": "closed", "typ": "bool"}]}}],
+  "scene": 0
+}"#;
+        assert!(model_from_glb(duplicate, &triangle_bin()).is_err());
+    }
+
+    #[test]
+    fn glb_conversion_errors_carry_the_source_offset() {
+        let json = r#"{
+  "asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 36}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "nodes": [{"mesh": 0}],
+  "scenes": [{"nodes": [0], "extras": {"params": [{"name": "closed", "typ": "f32"}]}}],
+  "scene": 0
+}"#;
+        let error = model_from_glb(json, &triangle_bin()).expect_err("invalid type is rejected");
+        let bytes = glb_bytes(json, &triangle_bin());
+        assert!(error.offset < bytes.len());
+        let needle = br#""f32""#;
+        assert!(bytes[error.offset..].starts_with(needle));
+    }
+    #[test]
+    fn model_records_reject_non_finite_coordinates_and_bad_port_structure() {
+        let model = model_from_glb(TRIANGLE_JSON, &triangle_bin()).expect("model loads");
+        let mut non_finite = model.clone();
+        non_finite.geometry.triangles[0].corners[0][0] = f32::NAN;
+        let bytes = non_finite.to_bytes().expect("model record encodes");
+        assert!(Model3DDef::from_bytes(&bytes).is_err());
+
+        let mut bad_port = model.clone();
+        bad_port.external_ports = vec![ModelPortId::new(0)];
+        let bytes = bad_port.to_bytes().expect("model record encodes");
+        assert!(Model3DDef::from_bytes(&bytes).is_err());
+
+        let symbol = model_from_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+</svg>"#,
+        )
+        .expect("symbol loads");
+        let mut non_finite = symbol.clone();
+        let mut changed = false;
+        for inst in &mut non_finite.drawing.draw_insts {
+            if let DrawInst::MoveTo(point) = inst {
+                point.x = f32::INFINITY;
+                changed = true;
+            }
+        }
+        assert!(changed, "drawing contains a move instruction");
+        let bytes = non_finite.to_bytes().expect("symbol record encodes");
+        assert!(OneLineModelDef::from_bytes(&bytes).is_err());
+
+        let mut bad_group = symbol;
+        bad_group.port_group = vec![0, 0];
+        let bytes = bad_group.to_bytes().expect("symbol record encodes");
+        assert!(OneLineModelDef::from_bytes(&bytes).is_err());
     }
 }

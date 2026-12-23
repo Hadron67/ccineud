@@ -2,31 +2,28 @@
 //! expression-bearing content definitions and pack orchestration for behavior
 //! and resource packs.
 
+use crate::math::BoundingBox;
 use ccineud_codec::{Decoder, Encoder, Error as CodecError};
 use ccineud_resources::asset::load_directory_assets;
 use ccineud_resources::error::PackError;
-use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
 use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::{
     check_registry_keys, collect_registry_entries, load_registry_checked, Registry,
     RegistryBuilder, RegistryCodec, RegistryId, RegistryResolveError, RegistryTableIds,
     RegistryType,
 };
-use ccineud_resources::shape::{DrawInst, SymbolShape};
-use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
 use crate::expression::{compile, Expected, Function, Type, Variable};
-use crate::math::{BoundingBox, Vec3};
 use crate::registry::element::{
     ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, PortDef,
     SourceForm, VscArgs,
 };
 use crate::registry::line::{Characteristics, LineDef};
-use crate::registry::model::{Model3DDef, ModelGeometrySlot, ModelPort};
+use crate::registry::model::Model3DDef;
 use crate::registry::output::OutputDef;
 use crate::registry::param::ParamDef;
-use crate::registry::symbol::{OneLineModelDef, SymbolPort, SymbolShapeEntry};
+use crate::registry::symbol::OneLineModelDef;
 use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::tile::{MapPreset, TileCodec, TileDef, TileRegistry, TileStateId};
 use crate::registry::{L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION};
@@ -89,20 +86,16 @@ impl BehaviorContext {
 
 /// Loading context for resource packs. Resource loading is independent of any
 /// behavior pack; the context carries only the resource pack's own cross-table
-/// handles and temporary symbol/mesh tables.
+/// handles.
 #[derive(Default)]
 pub struct ResourceContext {
     ids: ResourceTables,
-    symbol_shapes: Option<Registry<SymbolShapeEntry>>,
-    model_geometry: Option<Registry<ModelGeometry>>,
 }
 
 #[derive(Default)]
 struct ResourceTables {
     l10n: Option<RegistryTableIds>,
     element_meta: Option<RegistryTableIds>,
-    symbol_shape: Option<RegistryTableIds>,
-    model_geometry: Option<RegistryTableIds>,
     model: Option<RegistryTableIds>,
     one_line_model: Option<RegistryTableIds>,
 }
@@ -277,38 +270,6 @@ impl RegistryCodec<ElementMeta> for ResourceContext {
         decoder: &mut D,
     ) -> Result<RegistryId<ElementMeta>, CodecError<D::Source>> {
         resolve_registry_id(self.ids.element_meta.as_ref(), decoder)
-    }
-}
-
-impl RegistryCodec<SymbolShapeEntry> for ResourceContext {
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        read_legacy_key(decoder)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<SymbolShapeEntry>, CodecError<D::Source>> {
-        resolve_registry_id(self.ids.symbol_shape.as_ref(), decoder)
-    }
-}
-
-impl RegistryCodec<ModelGeometrySlot> for ResourceContext {
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        read_legacy_key(decoder)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<ModelGeometrySlot>, CodecError<D::Source>> {
-        resolve_registry_id(self.ids.model_geometry.as_ref(), decoder)
     }
 }
 
@@ -1449,42 +1410,24 @@ pub fn decode_resource_pack(
     let l10n_keys = keys_from_entries(&l10n_entries);
     let meta_keys = keys_from_entries(&meta_entries);
 
-    let shapes = load_directory_assets::<SymbolShapeEntry>(loader, shape_node)?;
-    let models =
-        load_directory_assets::<crate::resource_models::GlbModelFile>(loader, geometry_node)?;
+    let shapes = load_directory_assets::<crate::resource_models::SvgAsset>(loader, shape_node)?;
+    let geometries =
+        load_directory_assets::<crate::resource_models::GlbAsset>(loader, geometry_node)?;
     let shape_keys: Vec<Box<str>> = shapes.registry.keys().map(Box::from).collect();
-    let mut geometry_builder = RegistryBuilder::with_capacity(models.registry.len());
-    for (id, file) in models.registry.iter() {
-        geometry_builder.add(
-            models.registry.key_of(id).expect("registry id has a key"),
-            file.geometry.clone(),
-        );
-    }
-    let geometries = geometry_builder
-        .finish()
-        .map_err(|error| loader.error(geometry_node, error.to_string()))?;
-    let geometry_keys: Vec<Box<str>> = geometries.keys().map(Box::from).collect();
+    let geometry_keys: Vec<Box<str>> = geometries.registry.keys().map(Box::from).collect();
 
     let ids = ResourceTables {
         l10n: Some(RegistryTableIds::new("l10n", &l10n_keys)),
         element_meta: Some(RegistryTableIds::new("element_meta", &meta_keys)),
-        symbol_shape: Some(RegistryTableIds::new("symbol_shape", &shape_keys)),
-        model_geometry: Some(RegistryTableIds::new("model_geometry", &geometry_keys)),
         model: Some(RegistryTableIds::new("model", &geometry_keys)),
         one_line_model: Some(RegistryTableIds::new("one_line_model", &shape_keys)),
     };
     ctx.set_ids(ids);
-    ctx.model_geometry = Some(geometries.clone());
 
     let l10n =
         load_registry_checked::<ResourceContext, L10nKey>(loader, l10n_node, ctx, &l10n_keys)?;
-    let model = crate::resource_models::build_models(&models.annotations, &geometries)?;
-    let (one_line_model, symbol_shape) = crate::resource_models::build_one_line_models(
-        &shapes.annotations,
-        &shapes.registry,
-        &l10n,
-    )?;
-    ctx.symbol_shapes = Some(symbol_shape);
+    let one_line_model = crate::resource_models::build_one_line_models(&shapes.registry, &l10n)?;
+    let model = crate::resource_models::build_models(&geometries.registry)?;
 
     let mut metas: Vec<(Box<str>, ElementMeta)> = Vec::with_capacity(meta_entries.len());
     for (key, value) in meta_entries {
@@ -1522,122 +1465,12 @@ pub fn decode_resource_pack(
     let element_meta = builder
         .finish()
         .map_err(|error| loader.error(meta_node, error.to_string()))?;
-    let symbol_shape = ctx
-        .symbol_shapes
-        .take()
-        .ok_or_else(|| loader.error(node, "symbol shape table was lost while loading"))?;
-    let model_geometry = ctx
-        .model_geometry
-        .take()
-        .ok_or_else(|| loader.error(node, "model geometry table was lost while loading"))?;
     Ok(ResourcePack {
         l10n,
         element_meta,
         one_line_model,
         model,
-        symbol_shape,
-        model_geometry,
+        symbol_shape: Registry::default(),
+        model_geometry: Registry::default(),
     })
-}
-
-pub(crate) fn symbol_bounds(shape: &SymbolShape, ports: &[SymbolPort]) -> Result<Rect, Box<str>> {
-    let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
-    let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-    let mut any = false;
-    let mut grow = |x: f32, y: f32| -> Result<(), Box<str>> {
-        if !x.is_finite() || !y.is_finite() {
-            return Err(Box::from("drawing contains a non-finite coordinate"));
-        }
-        any = true;
-        min.x = min.x.min(x);
-        min.y = min.y.min(y);
-        max.x = max.x.max(x);
-        max.y = max.y.max(y);
-        Ok(())
-    };
-    for inst in &shape.draw_insts {
-        match inst {
-            DrawInst::BeginPath { .. } | DrawInst::EndPath => {}
-            DrawInst::BrIf { .. } => {}
-            DrawInst::MoveTo(point) | DrawInst::LineTo(point) => grow(point.x, point.y)?,
-            DrawInst::Circle { centre, radius, .. } => {
-                if !radius.is_finite() || *radius < 0.0 {
-                    return Err(Box::from("circle radius must be finite and non-negative"));
-                }
-                grow(centre.x - radius, centre.y - radius)?;
-                grow(centre.x + radius, centre.y + radius)?;
-            }
-            DrawInst::Text { pos, size, .. } => {
-                if !size.is_finite() || *size < 0.0 {
-                    return Err(Box::from("text size must be finite and non-negative"));
-                }
-                grow(pos.x - size, pos.y - size)?;
-                grow(pos.x + size, pos.y + size)?;
-            }
-        }
-    }
-    for port in ports {
-        grow(port.pos.x, port.pos.y)?;
-        grow(port.direction.x, port.direction.y)?;
-    }
-    if !any || !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite()
-    {
-        return Err(Box::from("drawing and ports produce no finite bounds"));
-    }
-    Ok(Rect { min, max })
-}
-
-pub(crate) fn model_bounds(
-    geometry: &ModelGeometry,
-    ports: &[ModelPort],
-) -> Result<BoundingBox, Box<str>> {
-    if !geometry_is_finite(geometry) {
-        return Err(Box::from("model geometry contains a non-finite coordinate"));
-    }
-    let mut lower = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
-    let mut upper = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    let mut any = false;
-    let mut grow = |point: Vec3<f32>| -> Result<(), Box<str>> {
-        if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
-            return Err(Box::from("model geometry contains a non-finite coordinate"));
-        }
-        any = true;
-        lower.x = lower.x.min(point.x);
-        lower.y = lower.y.min(point.y);
-        lower.z = lower.z.min(point.z);
-        upper.x = upper.x.max(point.x);
-        upper.y = upper.y.max(point.y);
-        upper.z = upper.z.max(point.z);
-        Ok(())
-    };
-    for triangle in &geometry.triangles {
-        for corner in triangle.corners {
-            grow(Vec3::new(corner[0], corner[1], corner[2]))?;
-        }
-    }
-    for line in &geometry.lines {
-        grow(Vec3::new(line.from[0], line.from[1], line.from[2]))?;
-        grow(Vec3::new(line.to[0], line.to[1], line.to[2]))?;
-    }
-    for port in ports {
-        for point in [port.position, port.normal, port.direction] {
-            if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
-                return Err(Box::from("model port contains a non-finite coordinate"));
-            }
-        }
-        grow(port.position)?;
-    }
-    if !any
-        || !lower.x.is_finite()
-        || !lower.y.is_finite()
-        || !lower.z.is_finite()
-        || !upper.x.is_finite()
-        || !upper.y.is_finite()
-        || !upper.z.is_finite()
-    {
-        return Err(Box::from(
-            "model geometry and ports produce no finite bounds",
-        ));
-    }
-    Ok(BoundingBox { lower, upper })
 }
