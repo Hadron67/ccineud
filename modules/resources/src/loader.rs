@@ -21,7 +21,7 @@ use std::ops::Range;
 use ccineud_codec::{Decode, Decoder, Error as CodecError, ErrorKind};
 
 use crate::error::{Location, PackError};
-use crate::yaml::{NodeKind as YamlNodeKind, ParsedNode, ScalarKind, Span};
+use crate::yaml_legacy::{NodeKind as YamlNodeKind, ParsedNode, ScalarKind, Span};
 use crate::zip::{Archive, Limits, ZipError};
 
 /// Index of one node in the loader's arena.
@@ -636,7 +636,7 @@ impl Loader {
         };
         let text = String::from_utf8(bytes)
             .map_err(|_| PackError::new(format!("file `{path}` is not valid UTF-8")))?;
-        let parsed = crate::yaml::parse(&text).map_err(|error| {
+        let parsed = crate::yaml_legacy::parse(&text).map_err(|error| {
             let source_index = self.sources.len() as u32;
             let location = location_for_text(path, &text, error.span.start);
             let _ = source_index;

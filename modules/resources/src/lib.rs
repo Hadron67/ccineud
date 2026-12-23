@@ -1,8 +1,9 @@
 //! Resource-layer archive, YAML and model-file loading for ccineud.
 //!
 //! This crate owns all resource file format knowledge: the dependency-free
-//! YAML core parser, read-only STORED ZIP reader, `@file:`/`@key:` reference
-//! handling, the structured YAML [`loader::Loader`] and deterministic [`registry::Registry`]
+//! YAML core parser and direct-to-[`node::NodeArena`] parser, read-only STORED
+//! ZIP reader, the legacy `@file:`/`@key:` reference handling, the structured
+//! YAML [`loader::Loader`] and deterministic [`registry::Registry`]
 //! tables, plus the read-only SVG/XML and GLB/JSON parsers and the
 //! resource-layer [`shape::SymbolShape`] / [`geometry::ModelGeometry`] types.
 //! The SVG parser returns the complete XML element tree and source-coordinate
@@ -18,10 +19,12 @@ pub mod error;
 pub mod geometry;
 pub mod glb;
 pub mod loader;
+pub mod node;
 pub mod registry;
 pub mod shape;
 pub mod svg;
 pub mod yaml;
+mod yaml_legacy;
 pub mod zip;
 
 /// Default total uncompressed content budget of one archive.
