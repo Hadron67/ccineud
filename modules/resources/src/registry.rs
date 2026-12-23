@@ -405,6 +405,39 @@ pub trait RegistryCodec<T: RegistryType> {
 
 impl<T: RegistryType> RegistryCodec<T> for () {}
 
+/// A borrowed context keeps the representation of the context it borrows.
+impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> RegistryCodec<T> for &C {
+    fn encode_registry_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as RegistryCodec<T>>::encode_registry_key(*self, encoder, key)
+    }
+
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        <C as RegistryCodec<T>>::decode_registry_key(*self, decoder)
+    }
+
+    fn encode_registry_id<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        id: RegistryId<T>,
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as RegistryCodec<T>>::encode_registry_id(*self, encoder, id)
+    }
+
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryId<T>, CodecError<D::Source>> {
+        <C as RegistryCodec<T>>::decode_registry_id(*self, decoder)
+    }
+}
+
 /// Loads one registry table from a node record.
 ///
 /// Every record field becomes one entry whose stable key is the field name and

@@ -3143,24 +3143,25 @@ impl core::fmt::Display for StorageError {
 ///
 /// Layout, in order: a 16-byte magic, the [`storage::VERSION`], the stable key
 /// of the document's behavior pack, the content hash of that pack at write
-/// time (kept only for error attribution), the shared document part encoded
-/// with stable definition/parameter/tile references and the behavior pack
-/// omitted, and [`WorldCircuit::save`] (core configuration and run state). A
-/// behavior pack's bytes are never written to the file; `Settings` is
-/// game-level and is not part of a document file.
+/// time (kept only for error attribution), the [`WorldData`] encoded with the
+/// pack as stable-key context, the tab metadata (title, path and dirty flag),
+/// and [`WorldCircuit::save`] (core configuration and run state). A behavior
+/// pack's bytes are never written to the file; `Settings` is game-level and is
+/// not part of a document file.
 ///
 /// A decode checks the magic and the version before reading any table, looks
-/// the pack key up in the current content registry, copies the pack into the
-/// world and decodes the stable world data against it. A missing pack, a
-/// content incompatibility, a malformed file, an invalid configuration and a
-/// damaged core state are reported as distinct errors; the workspace is never
-/// handed a half-decoded document.
+/// the pack key up in the current content registry, decodes the stable world
+/// data against a clone of that pack and installs the clone in the world. A
+/// missing pack, a content incompatibility, a malformed file, an invalid
+/// configuration and a damaged core state are reported as distinct errors; the
+/// workspace is never handed a half-decoded document.
 pub mod storage {
     use ccineud_codec::binary::{BinaryDecoder, BinaryEncoder};
     use ccineud_codec::{Decode, Decoder, Encode, Encoder, ErrorKind};
     use ccineud_common::registry::{BehaviorPack, ContentHash, RegistryKey};
-    use ccineud_common::world::{Document, DocumentStatus, SharedDocumentPart, StableContext};
+    use ccineud_common::world::{Document, DocumentStatus, SharedDocumentPart, World, WorldData};
     use ccineud_resources::registry::Registry;
+    use ccineud_util::str::Str;
 
     use crate::world::{CircuitLoadError, StepControl, WorldCircuit};
 
@@ -3170,11 +3171,12 @@ pub mod storage {
     pub const MAGIC: [u8; 16] = *b"__CCINEUD_SAVE__";
 
     /// Save-format version. Pre-alpha: the layout changes without migration.
-    pub const VERSION: u16 = 5;
+    pub const VERSION: u16 = 6;
 
     /// Encodes one document file.
     pub fn encode(document: &Document<ServerDocumentPart>) -> Result<Vec<u8>, StorageError> {
-        let pack = document.shared.world.behavior_pack();
+        let world = &document.shared.world;
+        let pack = world.behavior_pack();
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
         {
@@ -3188,10 +3190,25 @@ pub mod storage {
             pack.content_hash
                 .encode(&mut encoder, &mut ())
                 .map_err(|_| StorageError::Encode)?;
-            let mut ctx = StableContext::new(pack);
+            let mut ctx = pack;
+            world
+                .data
+                .encode(&mut encoder, &mut ctx)
+                .map_err(|_| StorageError::Encode)?;
             document
                 .shared
-                .encode(&mut encoder, &mut ctx)
+                .title
+                .encode(&mut encoder, &mut ())
+                .map_err(|_| StorageError::Encode)?;
+            document
+                .shared
+                .path
+                .encode(&mut encoder, &mut ())
+                .map_err(|_| StorageError::Encode)?;
+            document
+                .shared
+                .dirty
+                .encode(&mut encoder, &mut ())
                 .map_err(|_| StorageError::Encode)?;
         }
         document
@@ -3244,14 +3261,12 @@ pub mod storage {
             let pack_key = decoder.str().map_err(|_| StorageError::Malformed)?;
             let saved_hash =
                 ContentHash::decode(&mut decoder, &mut ()).map_err(|_| StorageError::Malformed)?;
-            let Some(pack) = packs.resolve(&pack_key) else {
+            let Some(current) = packs.resolve(&pack_key) else {
                 return Err(StorageError::MissingPack(pack_key.into_boxed_str()));
             };
-            let mut ctx = StableContext::new(pack);
-            let shared =
-                SharedDocumentPart::decode(&mut decoder, &mut ctx).map_err(|error| match error
-                    .kind()
-                {
+            let mut pack = current.clone();
+            let data =
+                WorldData::decode(&mut decoder, &mut pack).map_err(|error| match error.kind() {
                     ErrorKind::Unsupported => {
                         StorageError::ContentMismatch(Box::from(error.message()))
                     }
@@ -3259,6 +3274,18 @@ pub mod storage {
                         StorageError::Malformed
                     }
                 })?;
+            let title = Str::decode(&mut decoder, &mut ()).map_err(|_| StorageError::Malformed)?;
+            let path = Option::<Str>::decode(&mut decoder, &mut ())
+                .map_err(|_| StorageError::Malformed)?;
+            let dirty = bool::decode(&mut decoder, &mut ()).map_err(|_| StorageError::Malformed)?;
+            let mut world = World::new(pack);
+            world.data = data;
+            let shared = SharedDocumentPart {
+                world,
+                title,
+                path,
+                dirty,
+            };
             (shared, pack_key, saved_hash)
         };
         shared
@@ -4934,6 +4961,38 @@ mod tests {
             storage::decode(&bytes, &registry_with(removed), storage_step()),
             Err(StorageError::ContentMismatch(_))
         ));
+    }
+
+    #[test]
+    fn storage_decode_resolves_stable_keys_when_pack_slots_shift() {
+        let doc = document_with_element("element.bus");
+        let bytes = storage::encode(&doc).expect("the document saves");
+        let pack = crate::test_support::builtin_behavior_pack();
+        let bus = pack
+            .element_def
+            .resolve("element.bus")
+            .expect("bus exists")
+            .clone();
+
+        let mut extended = pack.clone();
+        let mut elements = RegistryBuilder::new();
+        elements.add("aaa.element", bus);
+        for (id, definition) in pack.element_def.iter() {
+            elements.add(pack.element_def.key_of(id).unwrap(), definition.clone());
+        }
+        extended.element_def = elements.finish().expect("unique element keys");
+        extended.content_hash = extended.recompute_hash();
+        let bus_slot = extended.element_def.find("element.bus").unwrap();
+
+        let opened = storage::decode(&bytes, &registry_with(extended.clone()), storage_step())
+            .expect("stable keys resolve against the modified pack");
+        assert_eq!(opened.shared.world.behavior_pack(), &extended);
+        let instance = opened.shared.world.data.elements.iter().next().unwrap().1;
+        assert_eq!(instance.proto, bus_slot);
+        assert_eq!(
+            extended.element_def.key_of(instance.proto),
+            Some("element.bus")
+        );
     }
 
     #[test]
