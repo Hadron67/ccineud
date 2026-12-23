@@ -29,7 +29,6 @@ use ccineud_util::str::Str;
 
 use crate::expression::Type;
 use crate::math::{BoundingBox, Vec3};
-use crate::registry::RegistryContext;
 
 /// One parameter declared by a model.
 ///
@@ -86,7 +85,6 @@ impl RegistryType for ModelGeometrySlot {
 
 /// One 3D model metadata entry.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct Model3DDef {
     /// Geometry table slot of this model's expanded mesh.

@@ -11,7 +11,6 @@
 //! form can render the right widget and a save can round-trip exactly.
 
 use ccineud_codec_macros::Decode as DeriveDecode;
-use ccineud_resources::registry::RegistryContext;
 use ccineud_util::str::Str;
 
 use crate::expression::{Type, Value};
@@ -21,7 +20,6 @@ use ccineud_codec_macros::Encode as DeriveEncode;
 
 /// Declaration of one parameter of a content definition.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct ParamDef {
     pub name: Str,

@@ -1,15 +1,14 @@
 //! Content loading contexts, expression-context integration and YAML
 //! orchestration for behavior and resource packs.
 
-use ccineud_codec::{Decoder, Error as CodecError};
+use ccineud_codec::{Decoder, Encoder, Error as CodecError};
 use ccineud_resources::asset::load_directory_assets;
 use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
 use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::{
-    collect_registry_entries, load_registry_checked, read_registry_key, Registry, RegistryBuilder,
-    RegistryCodec, RegistryContext, RegistryId, RegistryResolveError, RegistryTableIds,
-    RegistryType,
+    collect_registry_entries, load_registry_checked, Registry, RegistryBuilder, RegistryCodec,
+    RegistryId, RegistryResolveError, RegistryTableIds, RegistryType,
 };
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::{Rect, Vec2};
@@ -22,7 +21,7 @@ use crate::registry::model::{Model3DDef, ModelGeometrySlot, ModelPort};
 use crate::registry::param::ParamDef;
 use crate::registry::symbol::{OneLineModelDef, SymbolPort, SymbolShapeEntry};
 use crate::registry::tag::TagDef;
-use crate::registry::tile::{MapPreset, TileDef, TileRegistry, TileStateId};
+use crate::registry::tile::{MapPreset, TileCodec, TileDef, TileRegistry, TileStateId};
 use crate::registry::{L10nKey, ResourcePack, SCHEMA_VERSION};
 
 #[derive(Clone, Default)]
@@ -152,7 +151,7 @@ fn resolve_registry_id<T: RegistryType, D: Decoder>(
     table: Option<&RegistryTableIds>,
     decoder: &mut D,
 ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-    let key = read_registry_key(decoder)?;
+    let key = read_legacy_key(decoder)?;
     let Some(table) = table else {
         return Err(CodecError::invalid(format!(
             "cannot resolve `@key:{key}`: no registry of type `{}` is available in this container",
@@ -167,25 +166,45 @@ fn resolve_registry_id<T: RegistryType, D: Decoder>(
     }
 }
 
-impl RegistryContext for BehaviorContext {
-    fn decode_registry_key<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        Ok(read_registry_key(decoder)?.into_boxed_str())
+fn read_legacy_key<D: Decoder>(decoder: &mut D) -> Result<Box<str>, CodecError<D::Source>> {
+    let text = decoder.str()?;
+    let Some(key) = text.strip_prefix("@key:") else {
+        return Err(CodecError::invalid(format!(
+            "expected a `@key:<key>` registry reference, found `{text}`"
+        )));
+    };
+    if key.is_empty() {
+        return Err(CodecError::invalid("registry reference key is empty"));
     }
+    Ok(Box::from(key))
 }
 
-impl RegistryContext for ResourceContext {
+impl RegistryCodec<L10nKey> for BehaviorContext {
     fn decode_registry_key<D: Decoder>(
-        &mut self,
+        &self,
         decoder: &mut D,
     ) -> Result<Box<str>, CodecError<D::Source>> {
-        Ok(read_registry_key(decoder)?.into_boxed_str())
+        read_legacy_key(decoder)
+    }
+
+    fn decode_registry_id<D: Decoder>(
+        &self,
+        _decoder: &mut D,
+    ) -> Result<RegistryId<L10nKey>, CodecError<D::Source>> {
+        Err(CodecError::unsupported(
+            "the behavior pack has no `L10nKey` table",
+        ))
     }
 }
 
 impl RegistryCodec<TagDef> for BehaviorContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -195,6 +214,13 @@ impl RegistryCodec<TagDef> for BehaviorContext {
 }
 
 impl RegistryCodec<TileDef> for BehaviorContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -204,6 +230,13 @@ impl RegistryCodec<TileDef> for BehaviorContext {
 }
 
 impl RegistryCodec<MapPreset> for BehaviorContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -213,6 +246,13 @@ impl RegistryCodec<MapPreset> for BehaviorContext {
 }
 
 impl RegistryCodec<ElementDef> for BehaviorContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -222,6 +262,13 @@ impl RegistryCodec<ElementDef> for BehaviorContext {
 }
 
 impl RegistryCodec<LineDef> for BehaviorContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -231,6 +278,13 @@ impl RegistryCodec<LineDef> for BehaviorContext {
 }
 
 impl RegistryCodec<L10nKey> for ResourceContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -240,6 +294,13 @@ impl RegistryCodec<L10nKey> for ResourceContext {
 }
 
 impl RegistryCodec<ElementMeta> for ResourceContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -249,6 +310,13 @@ impl RegistryCodec<ElementMeta> for ResourceContext {
 }
 
 impl RegistryCodec<SymbolShapeEntry> for ResourceContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -258,6 +326,13 @@ impl RegistryCodec<SymbolShapeEntry> for ResourceContext {
 }
 
 impl RegistryCodec<ModelGeometrySlot> for ResourceContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -267,6 +342,13 @@ impl RegistryCodec<ModelGeometrySlot> for ResourceContext {
 }
 
 impl RegistryCodec<Model3DDef> for ResourceContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -276,11 +358,60 @@ impl RegistryCodec<Model3DDef> for ResourceContext {
 }
 
 impl RegistryCodec<OneLineModelDef> for ResourceContext {
+    fn decode_registry_key<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<Box<str>, CodecError<D::Source>> {
+        read_legacy_key(decoder)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
     ) -> Result<RegistryId<OneLineModelDef>, CodecError<D::Source>> {
         resolve_registry_id(self.ids.one_line_model.as_ref(), decoder)
+    }
+}
+
+impl TileCodec for BehaviorContext {
+    fn encode_tile_state<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        state: TileStateId,
+    ) -> Result<(), CodecError<E::Source>> {
+        let tiles = self
+            .tiles
+            .as_ref()
+            .ok_or_else(|| CodecError::unsupported("the tile table is not available"))?;
+        let resolved = tiles
+            .resolve(state)
+            .ok_or_else(|| CodecError::unsupported("tile state is not in the tile table"))?;
+        let tile = tiles
+            .get(resolved.tile)
+            .ok_or_else(|| CodecError::unsupported("tile handle is invalid"))?;
+        encoder.begin_struct("Fixed")?;
+        encoder.field("key")?;
+        encoder.str(&format!("@key:{}", tile.key))?;
+        encoder.field("variant")?;
+        encoder.u32(resolved.variant)?;
+        encoder.end_struct()
+    }
+
+    fn decode_tile_state<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<TileStateId, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "Fixed")?;
+        if !Decoder::field(decoder, "key")? {
+            return Err(CodecError::invalid("missing field `key`"));
+        }
+        let key = read_legacy_key(decoder)?;
+        if !Decoder::field(decoder, "variant")? {
+            return Err(CodecError::invalid("missing field `variant`"));
+        }
+        let variant = decoder.u32()?;
+        Decoder::end_struct(decoder)?;
+        self.tile_state(&key, variant).map_err(CodecError::invalid)
     }
 }
 

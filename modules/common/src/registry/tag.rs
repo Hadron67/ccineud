@@ -11,7 +11,7 @@ use ccineud_codec::{SemanticHash, SemanticHasher};
 use ccineud_codec_macros::{
     Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
 };
-use ccineud_resources::registry::{RegistryContext, RegistryId, RegistryType};
+use ccineud_resources::registry::{RegistryId, RegistryType};
 
 use crate::registry::{L10nKey, RegistryKey};
 
@@ -35,7 +35,6 @@ impl RegistryType for TagDef {
 /// hashes or serializes a tag set must sort the handles by index first
 /// ([`TagSet::sorted`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: RegistryContext)]
 pub struct TagSet(HashSet<RegistryId<TagDef>>);
 
 impl TagSet {

@@ -2,8 +2,7 @@ use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::Decode as DeriveDecode;
 use ccineud_resources::error::PackError;
 use ccineud_resources::registry::{
-    read_registry_key, RegistryCodec, RegistryContext, RegistryId, RegistryResolveError,
-    RegistryTableIds, RegistryType,
+    RegistryCodec, RegistryId, RegistryResolveError, RegistryTableIds, RegistryType,
 };
 use ccineud_resources::zip::write_stored;
 
@@ -318,25 +317,16 @@ fn registry_ids_resolve_in_the_parent_context() {
         things: RegistryTableIds,
     }
 
-    impl RegistryContext for Context {
-        fn decode_registry_key<D: Decoder>(
-            &mut self,
-            decoder: &mut D,
-        ) -> Result<Box<str>, CodecError<D::Source>> {
-            Ok(read_registry_key(decoder)?.into_boxed_str())
-        }
-    }
-
     impl RegistryCodec<Marker> for Context {
         fn decode_registry_id<D: Decoder>(
             &self,
             decoder: &mut D,
         ) -> Result<RegistryId<Marker>, CodecError<D::Source>> {
-            let key = read_registry_key(decoder)?;
+            let key = decoder.str()?;
             match self.things.resolve::<Marker>(&key) {
                 Ok(id) => Ok(id),
                 Err(RegistryResolveError::MissingKey { table, key }) => Err(CodecError::invalid(
-                    format!("`@key:{key}` does not name an entry of registry `{table}`"),
+                    format!("`{key}` does not name an entry of registry `{table}`"),
                 )),
             }
         }
@@ -345,17 +335,11 @@ fn registry_ids_resolve_in_the_parent_context() {
     let map = Context {
         things: RegistryTableIds::new("things", &[Box::from("a"), Box::from("b")]),
     };
-    let bytes = archive(&[("pack.yml", "target: \"@key:b\"\n")]);
+    let bytes = archive(&[("pack.yml", "target: \"b\"\n")]);
     let root: RefRoot = ccineud_resources::load(&bytes, map.clone()).expect("resolves");
     assert_eq!(root.target.index(), 1);
 
-    let bytes = archive(&[("pack.yml", "target: \"b\"\n")]);
-    let error = ccineud_resources::load::<_, RefRoot>(&bytes, map.clone())
-        .expect_err("plain string is not a reference");
-    assert!(error.message.contains("@key:"));
-    assert!(error.location.is_some());
-
-    let bytes = archive(&[("pack.yml", "target: \"@key:missing\"\n")]);
+    let bytes = archive(&[("pack.yml", "target: \"missing\"\n")]);
     let error =
         ccineud_resources::load::<_, RefRoot>(&bytes, map).expect_err("missing key is rejected");
     assert!(error.message.contains("things"));

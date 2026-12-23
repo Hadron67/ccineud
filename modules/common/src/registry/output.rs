@@ -15,7 +15,6 @@
 //! into the client resource pack.
 
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::registry::RegistryContext;
 use ccineud_util::str::Str;
 
 use crate::expression::{Expected, Function, Scope, Type};
@@ -24,7 +23,7 @@ use super::{L10nKey, RegistryKey};
 
 /// One output column of an element or line definition.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(decode_where = C: Scope)]
 pub struct OutputDef {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,
