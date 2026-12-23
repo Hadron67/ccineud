@@ -1345,8 +1345,6 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -1418,8 +1416,6 @@ mod tests {
             element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: Registry::default(),
             model: models.finish().expect("the test model key is unique"),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         });
         let port = ElementPortRef {
             element,

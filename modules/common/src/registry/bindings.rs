@@ -393,8 +393,6 @@ mod tests {
             element_meta: meta_builder.finish().expect("unique meta keys"),
             one_line_model: one_line_builder.finish().expect("unique one-line keys"),
             model: model_builder.finish().expect("unique model keys"),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         };
         (behavior, resources)
     }

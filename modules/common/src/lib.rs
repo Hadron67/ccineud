@@ -46,6 +46,8 @@ pub mod load;
 pub mod manifest;
 pub mod math;
 pub mod proto;
+#[macro_use]
+mod record;
 pub mod registry;
 mod resource_models;
 pub mod world;

@@ -18,7 +18,6 @@
 //! `ccineud-common` and performs no filesystem or network I/O.
 
 pub mod archive;
-pub mod asset;
 pub mod error;
 pub mod geometry;
 pub mod glb;

@@ -22,11 +22,16 @@
 //! [`crate::registry::bindings::ResourceBindings`] maps each model parameter to
 //! the owning element definition's parameter by name and type.
 
+use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{
     Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
 };
-use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::{PackError, SourceSpan};
+use ccineud_resources::geometry::{geometry_is_finite, LineSegment, ModelGeometry, Triangle};
+use ccineud_resources::node::NodeKind;
 use ccineud_resources::registry::RegistryType;
+use ccineud_util::math::Rgba;
 use ccineud_util::str::Str;
 
 use crate::expression::Type;
@@ -79,8 +84,7 @@ impl ModelPortId {
 /// Only the non-derived fields are stored and encoded; `bounds` is rebuilt
 /// from the embedded geometry and ports after every decode by the shared model
 /// boundary helper.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveComputed)]
-#[codec(check = self.check_decode())]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveComputed)]
 pub struct Model3DDef {
     /// Expanded mesh in model-local metres.
     pub geometry: ModelGeometry,
@@ -101,7 +105,86 @@ impl RegistryType for Model3DDef {
     const TYPE_NAME: &'static str = "Model3DDef";
 }
 
+impl<C: ?Sized> Decode<C> for Model3DDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "Model3DDef")?;
+        if !Decoder::field(decoder, "geometry")? {
+            return Err(CodecError::invalid("missing field `geometry`"));
+        }
+        let geometry = decoder.decode::<ModelGeometry, C>(ctx)?;
+        if !Decoder::field(decoder, "port_defs")? {
+            return Err(CodecError::invalid("missing field `port_defs`"));
+        }
+        let port_defs = decoder.decode::<Vec<ModelPort>, C>(ctx)?;
+        if !Decoder::field(decoder, "external_ports")? {
+            return Err(CodecError::invalid("missing field `external_ports`"));
+        }
+        let external_ports = decoder.decode::<Vec<ModelPortId>, C>(ctx)?;
+        if !Decoder::field(decoder, "waypoint_ports")? {
+            return Err(CodecError::invalid("missing field `waypoint_ports`"));
+        }
+        let waypoint_ports = decoder.decode::<Vec<(ModelPortId, ModelPortId)>, C>(ctx)?;
+        if !Decoder::field(decoder, "params")? {
+            return Err(CodecError::invalid("missing field `params`"));
+        }
+        let params = decoder.decode::<Vec<ModelParam>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
+        Model3DDef::finish(geometry, port_defs, external_ports, waypoint_ports, params)
+            .map_err(CodecError::invalid)
+    }
+}
+
 impl Model3DDef {
+    /// Loads one 3D model from a `Glb` node or a record node.
+    ///
+    /// File nodes run the independent GLB conversion; record nodes load their
+    /// fields with handwritten field loading. Both inputs go through
+    /// [`Model3DDef::finish`], and conversion results are never cached.
+    pub fn load(node: &NodeCursor<'_>) -> Result<Model3DDef, PackError> {
+        match node.kind() {
+            NodeKind::Glb => {
+                let glb = node.glb()?;
+                crate::resource_models::model3d_from_glb(glb).map_err(|error| {
+                    node.error_at(
+                        SourceSpan {
+                            start: error.offset,
+                            length: 0,
+                        },
+                        error.message,
+                    )
+                })
+            }
+            NodeKind::Records => {
+                let fields = node.records()?;
+                let (geometry, port_defs, external_ports, waypoint_ports, params) = record!(node, fields, {
+                    geometry => |field| load_model_geometry(field),
+                    port_defs => |field| load_sequence(field, load_model_port),
+                    external_ports => |field| {
+                        load_sequence(field, |item| Ok(ModelPortId::new(item.u16()?)))
+                    },
+                    waypoint_ports => |field| {
+                        load_sequence(field, |item| {
+                            let pair = item.sequence()?;
+                            if pair.len() != 2 {
+                                return Err(item.error(format!(
+                                    "expected a two-element sequence for a waypoint port pair, found {} elements",
+                                    pair.len()
+                                )));
+                            }
+                            Ok((ModelPortId::new(pair[0].u16()?), ModelPortId::new(pair[1].u16()?)))
+                        })
+                    },
+                    params => |field| load_sequence(field, ModelParam::load),
+                });
+                Model3DDef::finish(geometry, port_defs, external_ports, waypoint_ports, params)
+                    .map_err(|message| node.error(message))
+            }
+            other => Err(node.error(format!(
+                "expected a GLB node or a record for `Model3DDef`, found {other}"
+            ))),
+        }
+    }
+
     /// Attachment point of one external port, by external port index.
     pub fn external_port(&self, index: usize) -> Option<&ModelPort> {
         let id = self.external_ports.get(index)?;
@@ -139,7 +222,7 @@ impl Model3DDef {
         Ok(value)
     }
 
-    fn check_decode(&self) -> Result<(), &'static str> {
+    pub(crate) fn check_decode(&self) -> Result<(), &'static str> {
         let port_count = self.port_defs.len();
         let valid = |id: &ModelPortId| (id.index() as usize) < port_count;
         if !self.external_ports.iter().all(valid)
@@ -161,6 +244,159 @@ impl Model3DDef {
         }
         Ok(())
     }
+}
+
+impl ModelParam {
+    pub(crate) fn load(node: &NodeCursor<'_>) -> Result<ModelParam, PackError> {
+        let fields = node.records()?;
+        let (name, typ) = record!(node, fields, {
+            name => |field| Ok(Str::Dynamic(Box::from(field.string()?))),
+            typ => |field| load_type(field),
+        });
+        Ok(ModelParam { name, typ })
+    }
+}
+
+fn load_type(node: &NodeCursor<'_>) -> Result<Type, PackError> {
+    match node.kind() {
+        NodeKind::Str => {
+            let text = node.string()?;
+            crate::load::parse_type(text).map_err(|message| node.error(message))
+        }
+        NodeKind::Records => {
+            let (variant, payload) = {
+                let fields = node.records()?;
+                if fields.len() != 1 {
+                    return Err(node.error(format!(
+                        "expected a type name or a single-key `matrix` mapping, found {} fields",
+                        fields.len()
+                    )));
+                }
+                fields.into_iter().next().expect("one field")
+            };
+            if variant.as_ref() != "matrix" {
+                return Err(node.error(format!("unknown expression type variant `{variant}`")));
+            }
+            let fields = payload.records()?;
+            let (rows, cols) = record!(&payload, fields, {
+                rows => |field| field.u16(),
+                cols => |field| field.u16(),
+            });
+            if rows == 0 || cols == 0 {
+                return Err(payload.error("matrix type has a zero dimension"));
+            }
+            Ok(Type::Matrix { rows, cols })
+        }
+        other => Err(node.error(format!(
+            "expected a type name or a matrix mapping, found {other}"
+        ))),
+    }
+}
+
+fn load_sequence<T>(
+    node: &NodeCursor<'_>,
+    mut load: impl FnMut(&NodeCursor<'_>) -> Result<T, PackError>,
+) -> Result<Vec<T>, PackError> {
+    let items = node.sequence()?;
+    let mut values = Vec::with_capacity(items.len());
+    for item in &items {
+        values.push(load(item)?);
+    }
+    Ok(values)
+}
+
+fn load_vec3(node: &NodeCursor<'_>) -> Result<Vec3<f32>, PackError> {
+    let fields = node.records()?;
+    let (x, y, z) = record!(node, fields, {
+        x => |field| field.f32(),
+        y => |field| field.f32(),
+        z => |field| field.f32(),
+    });
+    Ok(Vec3::new(x, y, z))
+}
+
+fn load_rgba(node: &NodeCursor<'_>) -> Result<Rgba, PackError> {
+    let fields = node.records()?;
+    let (r, g, b, a) = record!(node, fields, {
+        r => |field| field.u8(),
+        g => |field| field.u8(),
+        b => |field| field.u8(),
+        a => |field| field.u8(),
+    });
+    Ok(Rgba { r, g, b, a })
+}
+
+fn load_f32_array<const N: usize>(
+    node: &NodeCursor<'_>,
+    what: &str,
+) -> Result<[f32; N], PackError> {
+    let items = node.sequence()?;
+    if items.len() != N {
+        return Err(node.error(format!(
+            "expected {N} `{what}` components, found {}",
+            items.len()
+        )));
+    }
+    let mut values = [0.0f32; N];
+    for (slot, item) in values.iter_mut().zip(items.iter()) {
+        *slot = item.f32()?;
+    }
+    Ok(values)
+}
+
+fn load_model_geometry(node: &NodeCursor<'_>) -> Result<ModelGeometry, PackError> {
+    let fields = node.records()?;
+    let (triangles, lines) = record!(node, fields, {
+        triangles => |field| load_sequence(field, load_triangle),
+        lines => |field| load_sequence(field, load_line_segment),
+    });
+    Ok(ModelGeometry { triangles, lines })
+}
+
+fn load_triangle(node: &NodeCursor<'_>) -> Result<Triangle, PackError> {
+    let fields = node.records()?;
+    let (corners, color) = record!(node, fields, {
+        corners => |field| {
+            let items = field.sequence()?;
+            if items.len() != 3 {
+                return Err(field.error(format!(
+                    "expected 3 triangle corners, found {}",
+                    items.len()
+                )));
+            }
+            Ok([
+                load_f32_array::<3>(&items[0], "triangle corner")?,
+                load_f32_array::<3>(&items[1], "triangle corner")?,
+                load_f32_array::<3>(&items[2], "triangle corner")?,
+            ])
+        },
+        color => |field| load_rgba(field),
+    });
+    Ok(Triangle { corners, color })
+}
+
+fn load_line_segment(node: &NodeCursor<'_>) -> Result<LineSegment, PackError> {
+    let fields = node.records()?;
+    let (from, to, color) = record!(node, fields, {
+        from => |field| load_f32_array::<3>(field, "line endpoint"),
+        to => |field| load_f32_array::<3>(field, "line endpoint"),
+        color => |field| load_rgba(field),
+    });
+    Ok(LineSegment { from, to, color })
+}
+
+fn load_model_port(node: &NodeCursor<'_>) -> Result<ModelPort, PackError> {
+    let fields = node.records()?;
+    let (position, normal, direction) = record!(node, fields, {
+        position => |field| load_vec3(field),
+        normal => |field| load_vec3(field),
+        direction => |field| load_vec3(field),
+    });
+    Ok(ModelPort {
+        position,
+        normal,
+        direction,
+    })
 }
 
 /// Bounding box of the embedded geometry and its port attachment points.

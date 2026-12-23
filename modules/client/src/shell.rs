@@ -3391,8 +3391,6 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         }
     }
 
@@ -3445,8 +3443,6 @@ mod tests {
             element_meta: metas.finish().expect("unique test keys"),
             one_line_model: models.finish().expect("unique test keys"),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 

@@ -4,7 +4,6 @@
 
 use crate::math::BoundingBox;
 use ccineud_codec::{Decoder, Encoder, Error as CodecError};
-use ccineud_resources::asset::load_directory_assets;
 use ccineud_resources::error::PackError;
 use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::{
@@ -16,17 +15,14 @@ use ccineud_util::str::Str;
 
 use crate::expression::{compile, Expected, Function, Type, Variable};
 use crate::registry::element::{
-    ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, PortDef,
-    SourceForm, VscArgs,
+    ElementDef, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, PortDef, SourceForm, VscArgs,
 };
 use crate::registry::line::{Characteristics, LineDef};
-use crate::registry::model::Model3DDef;
 use crate::registry::output::OutputDef;
 use crate::registry::param::ParamDef;
-use crate::registry::symbol::OneLineModelDef;
 use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::tile::{MapPreset, TileCodec, TileDef, TileRegistry, TileStateId};
-use crate::registry::{L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION};
+use crate::registry::{L10nKey, RegistryKey, SCHEMA_VERSION};
 
 /// Loading context for behavior packs.
 #[derive(Default)]
@@ -81,33 +77,6 @@ impl BehaviorContext {
             .into_boxed_str());
         }
         Ok(TileStateId::new(tile.first_state.index() + variant))
-    }
-}
-
-/// Loading context for resource packs. Resource loading is independent of any
-/// behavior pack; the context carries only the resource pack's own cross-table
-/// handles.
-#[derive(Default)]
-pub struct ResourceContext {
-    ids: ResourceTables,
-}
-
-#[derive(Default)]
-struct ResourceTables {
-    l10n: Option<RegistryTableIds>,
-    element_meta: Option<RegistryTableIds>,
-    model: Option<RegistryTableIds>,
-    one_line_model: Option<RegistryTableIds>,
-}
-
-impl ResourceContext {
-    /// Builds an empty resource loading context.
-    pub fn new() -> ResourceContext {
-        ResourceContext::default()
-    }
-
-    fn set_ids(&mut self, ids: ResourceTables) {
-        self.ids = ids;
     }
 }
 
@@ -238,70 +207,6 @@ impl RegistryCodec<LineDef> for BehaviorContext {
         decoder: &mut D,
     ) -> Result<RegistryId<LineDef>, CodecError<D::Source>> {
         resolve_registry_id(self.ids.line_def.as_ref(), decoder)
-    }
-}
-
-impl RegistryCodec<L10nKey> for ResourceContext {
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        read_legacy_key(decoder)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<L10nKey>, CodecError<D::Source>> {
-        resolve_registry_id(self.ids.l10n.as_ref(), decoder)
-    }
-}
-
-impl RegistryCodec<ElementMeta> for ResourceContext {
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        read_legacy_key(decoder)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<ElementMeta>, CodecError<D::Source>> {
-        resolve_registry_id(self.ids.element_meta.as_ref(), decoder)
-    }
-}
-
-impl RegistryCodec<Model3DDef> for ResourceContext {
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        read_legacy_key(decoder)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<Model3DDef>, CodecError<D::Source>> {
-        resolve_registry_id(self.ids.model.as_ref(), decoder)
-    }
-}
-
-impl RegistryCodec<OneLineModelDef> for ResourceContext {
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        read_legacy_key(decoder)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<OneLineModelDef>, CodecError<D::Source>> {
-        resolve_registry_id(self.ids.one_line_model.as_ref(), decoder)
     }
 }
 
@@ -1386,91 +1291,4 @@ pub fn decode_behavior_pack(
         return Err(loader.error(node, message));
     }
     Ok(pack)
-}
-
-/// Loads one resource pack from a YAML node with resource-layer registry
-/// collection, asset directory parsing and model assembly.
-pub fn decode_resource_pack(
-    loader: &mut Loader,
-    node: NodeId,
-    ctx: &mut ResourceContext,
-) -> Result<ResourcePack, PackError> {
-    let fields = mapping_fields(
-        loader,
-        node,
-        &["l10n", "element_meta", "symbol_shape", "model_geometry"],
-    )?;
-    let l10n_node = required_field(loader, node, &fields, "l10n")?;
-    let meta_node = required_field(loader, node, &fields, "element_meta")?;
-    let shape_node = required_field(loader, node, &fields, "symbol_shape")?;
-    let geometry_node = required_field(loader, node, &fields, "model_geometry")?;
-
-    let l10n_entries = collect_registry_entries(loader, l10n_node)?;
-    let meta_entries = collect_registry_entries(loader, meta_node)?;
-    let l10n_keys = keys_from_entries(&l10n_entries);
-    let meta_keys = keys_from_entries(&meta_entries);
-
-    let shapes = load_directory_assets::<crate::resource_models::SvgAsset>(loader, shape_node)?;
-    let geometries =
-        load_directory_assets::<crate::resource_models::GlbAsset>(loader, geometry_node)?;
-    let shape_keys: Vec<Box<str>> = shapes.registry.keys().map(Box::from).collect();
-    let geometry_keys: Vec<Box<str>> = geometries.registry.keys().map(Box::from).collect();
-
-    let ids = ResourceTables {
-        l10n: Some(RegistryTableIds::new("l10n", &l10n_keys)),
-        element_meta: Some(RegistryTableIds::new("element_meta", &meta_keys)),
-        model: Some(RegistryTableIds::new("model", &geometry_keys)),
-        one_line_model: Some(RegistryTableIds::new("one_line_model", &shape_keys)),
-    };
-    ctx.set_ids(ids);
-
-    let l10n =
-        load_registry_checked::<ResourceContext, L10nKey>(loader, l10n_node, ctx, &l10n_keys)?;
-    let one_line_model = crate::resource_models::build_one_line_models(&shapes.registry, &l10n)?;
-    let model = crate::resource_models::build_models(&geometries.registry)?;
-
-    let mut metas: Vec<(Box<str>, ElementMeta)> = Vec::with_capacity(meta_entries.len());
-    for (key, value) in meta_entries {
-        let meta = loader.with_key(&key, |loader| {
-            loader.decode::<ElementMeta, ResourceContext>(value, ctx)
-        })?;
-        if let Some(model_key) = &meta.one_line_model {
-            if one_line_model.find(model_key.as_str()).is_none() {
-                return Err(loader.error(
-                    value,
-                    format!(
-                        "element `{key}` references missing single-line model `{}`",
-                        model_key.as_str()
-                    ),
-                ));
-            }
-        }
-        if let Some(model_key) = &meta.model {
-            if model.find(model_key.as_str()).is_none() {
-                return Err(loader.error(
-                    value,
-                    format!(
-                        "element `{key}` references missing 3D model `{}`",
-                        model_key.as_str()
-                    ),
-                ));
-            }
-        }
-        metas.push((key, meta));
-    }
-    let mut builder = ccineud_resources::registry::RegistryBuilder::with_capacity(metas.len());
-    for (key, meta) in metas {
-        builder.add(&key, meta);
-    }
-    let element_meta = builder
-        .finish()
-        .map_err(|error| loader.error(meta_node, error.to_string()))?;
-    Ok(ResourcePack {
-        l10n,
-        element_meta,
-        one_line_model,
-        model,
-        symbol_shape: Registry::default(),
-        model_geometry: Registry::default(),
-    })
 }
