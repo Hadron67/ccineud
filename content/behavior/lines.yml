@@ -7,5 +7,5 @@ line.overhead:
   characteristics:
     resistance: "(length * 0.0001)"
     l: "(length * 1e-6)"
-    shunt_capacitance: "0.0"
+    shunt_capacitance: "(length * 1e-9)"
     grounding_resistance: "0.0"

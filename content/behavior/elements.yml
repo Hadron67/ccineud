@@ -225,7 +225,7 @@ element.generator.workshop:
           k_g: "k_g"
           p_m: "p_m"
           t_max: "t_max"
-          omega_ref: "omega_ref"
+          omega_ref: "f_ref * 6.28"
           freq_weight: "freq_weight"
     - ground:
         resistance: "0.0"
@@ -273,8 +273,8 @@ element.generator.workshop:
       default: {f64: 0.0}
       min: {some: {f64: 0.0}}
       max: {some: {f64: 10.0}}
-    - name: "omega_ref"
-      display_name: "l10n.param.generator.omega_ref"
+    - name: "f_ref"
+      display_name: "l10n.param.generator.f_ref"
       typ: "f64"
       default: {f64: 0.0}
       min: {some: {f64: 0.0}}
