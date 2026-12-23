@@ -283,3 +283,72 @@ fn binary_field_claims_always_exist_and_never_use_defaults() {
     let error = Defaulted::decode(&mut decoder, &mut ()).expect_err("must not default");
     assert_eq!(error.kind(), ErrorKind::Backend);
 }
+
+#[test]
+fn u64_roundtrips_over_the_full_range() {
+    for value in [
+        0u64,
+        1,
+        u64::from(u32::MAX),
+        0x0123_4567_89ab_cdef,
+        u64::MAX,
+    ] {
+        let bytes = value.to_bytes().unwrap();
+        assert_eq!(bytes, value.to_le_bytes());
+        assert_eq!(u64::from_bytes(&bytes).unwrap(), value);
+    }
+
+    let mut sink = Vec::new();
+    let mut encoder = BinaryEncoder::new(&mut sink);
+    encoder.u64(u64::MAX).unwrap();
+    assert_eq!(sink, u64::MAX.to_le_bytes());
+    let mut input: &[u8] = &sink;
+    let mut decoder = BinaryDecoder::new(&mut input);
+    assert_eq!(decoder.u64().unwrap(), u64::MAX);
+    decoder.finish().unwrap();
+}
+
+#[test]
+fn error_location_survives_source_operations_and_mapping() {
+    let error = ccineud_codec::Error::<u8>::invalid("bad value").with_location(17);
+    assert_eq!(error.location(), Some(17));
+    assert_eq!(error.kind(), ErrorKind::Invalid);
+    assert_eq!(error.message(), "bad value");
+
+    let error = error.with_source(3);
+    assert_eq!(error.location(), Some(17));
+    assert_eq!(error.source(), Some(&3));
+
+    let mut error = error;
+    error.set_source(4);
+    assert_eq!(error.location(), Some(17));
+    assert_eq!(error.source(), Some(&4));
+
+    let error = error.replace_source(5);
+    assert_eq!(error.location(), Some(17));
+    assert_eq!(error.source(), Some(&5));
+
+    let mapped = error.map_source(|source| u16::from(source) + 1);
+    assert_eq!(mapped.location(), Some(17));
+    assert_eq!(mapped.source(), Some(&6));
+
+    let error = mapped.with_message("changed");
+    assert_eq!(error.location(), Some(17));
+    assert_eq!(error.message(), "changed");
+
+    let error = error.with_location(99);
+    assert_eq!(error.location(), Some(17));
+
+    let mut error = ccineud_codec::Error::<u8>::invalid("bad");
+    assert_eq!(error.location(), None);
+    error.set_location(9);
+    assert_eq!(error.location(), Some(9));
+}
+
+#[test]
+fn error_display_without_location_is_unchanged() {
+    let error = ccineud_codec::Error::<u8>::invalid("bad");
+    assert_eq!(error.to_string(), "invalid data: bad");
+    let located = error.with_location(17);
+    assert!(located.to_string().contains("17"));
+}
