@@ -17,6 +17,8 @@
 //!   types with their state ranges, terrain presets) with their deterministic
 //!   content hash, and the client-owned resource tables (localization, element
 //!   metadata, symbols and 3D models);
+//! * [`manifest`]: pack manifest metadata filtering; reads `format`/`name` and
+//!   hands the remaining pack record to the pack's handwritten loader;
 //! * [`world`]: the object model (elements, nets, lines and waypoints), the
 //!   finite terrain regions, the behavior pack and the mirrored simulation run
 //!   state owned by each world;
@@ -41,6 +43,7 @@
 pub mod expression;
 pub mod fs;
 pub mod load;
+pub mod manifest;
 pub mod math;
 pub mod proto;
 pub mod registry;

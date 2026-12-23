@@ -832,7 +832,10 @@ impl<'a> Parser<'a> {
                             );
                         }
                         if seen.contains(key_text.as_ref()) {
-                            return Err(self.error_at(key_span.start, "duplicate mapping key"));
+                            return Err(self.error_at(
+                                key_span.start,
+                                format!("duplicate mapping key `{key_text}`"),
+                            ));
                         }
                         seen.insert(key_text.clone());
                         self.skip_inline_spaces();
@@ -1682,7 +1685,10 @@ impl<'a> Parser<'a> {
                             );
                         }
                         if seen.contains(key_text.as_ref()) {
-                            return Err(self.error_at(key_span.start, "duplicate mapping key"));
+                            return Err(self.error_at(
+                                key_span.start,
+                                format!("duplicate mapping key `{key_text}`"),
+                            ));
                         }
                         seen.insert(key_text.clone());
                         self.skip_flow_ws();
