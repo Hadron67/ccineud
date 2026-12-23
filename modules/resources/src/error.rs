@@ -4,23 +4,6 @@ use std::fmt;
 
 use crate::node::NodeId;
 
-/// One position in a YAML file of the archive.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Location {
-    /// Archive path of the file.
-    pub file: Box<str>,
-    /// One-based line number.
-    pub line: u32,
-    /// One-based column number in characters.
-    pub column: u32,
-}
-
-impl fmt::Display for Location {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.file, self.line, self.column)
-    }
-}
-
 /// Zero-based byte range of one value in its source file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SourceSpan {
@@ -88,16 +71,6 @@ impl ErrorLocation {
     }
 }
 
-impl From<Location> for ErrorLocation {
-    fn from(location: Location) -> ErrorLocation {
-        ErrorLocation::File {
-            file: location.file,
-            line: location.line,
-            column: location.column,
-        }
-    }
-}
-
 impl fmt::Display for ErrorLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -129,35 +102,6 @@ impl PackError {
             location: None,
             chain: Vec::new(),
         }
-    }
-
-    /// Builds the missing-field error of a decoder.
-    pub fn missing(field: &str) -> PackError {
-        PackError::new(format!("missing field `{field}`"))
-    }
-
-    /// Attaches a source-file location unless the error already has one.
-    pub fn at(mut self, location: Location) -> PackError {
-        if self.location.is_none() {
-            self.location = Some(location.into());
-        }
-        self
-    }
-
-    /// Prepends the outer part of a reference chain.
-    pub fn prepend_chain(&mut self, paths: &[Box<str>]) {
-        if paths.is_empty() {
-            return;
-        }
-        let mut chain = Vec::with_capacity(paths.len() + self.chain.len());
-        chain.extend(paths.iter().cloned());
-        chain.extend(self.chain.drain(..));
-        self.chain = chain;
-    }
-
-    /// Prepends one reference path.
-    pub fn prepend_path(&mut self, path: &str) {
-        self.chain.insert(0, Box::from(path));
     }
 }
 

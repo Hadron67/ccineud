@@ -939,14 +939,14 @@ impl ElementDef {
 /// `element-meta.yml` table; each entry has the following fields, all written
 /// as YAML:
 ///
-/// * `name` (required): `@key:` reference to a localization entry;
-/// * `desc` (required): `@key:` reference to a localization entry;
-/// * `one_line_model` (optional; absent decodes as `None`, a present value uses
-///   the `Option` `some` branch with a `@key:` reference): reference to the
+/// * `name` (required): stable key of a localization entry;
+/// * `desc` (required): stable key of a localization entry;
+/// * `one_line_model` (optional; absent loads as `None`, a present value uses
+///   the `Option` `some` branch holding the stable key): reference to the
 ///   single-line model table; the reference must name an existing SVG model;
-/// * `model` (optional; absent decodes as `None`, a present value uses the
-///   `Option` `some` branch with a `@key:` reference): reference to the 3D
-///   model table; the reference must name an existing GLB model.
+/// * `model` (optional; absent loads as `None`, a present value uses the
+///   `Option` `some` branch holding the stable key): reference to the 3D model
+///   table; the reference must name an existing GLB model.
 ///
 /// References are validated when the resource pack is loaded; parameter, port
 /// and waypoint compatibility is checked only when a document's

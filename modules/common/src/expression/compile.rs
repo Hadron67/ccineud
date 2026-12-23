@@ -1499,11 +1499,11 @@ mod tests {
             crate::expression::Function::from_bytes(&bytes).expect("compiled program decodes");
         assert_eq!(decoded, function);
 
-        let yaml: &[u8] = b"\"k * 2.0\"\n";
-        let archive = ccineud_resources::zip::write_stored(&[("pack.yml", yaml)]).expect("archive");
-        let error = ccineud_resources::load::<(), crate::expression::Function>(&archive, ())
-            .expect_err("source text is not compiled by a codec context");
-        assert!(!error.message.is_empty());
+        let source: &[u8] = b"\"k * 2.0\"\n";
+        assert!(
+            crate::expression::Function::from_bytes(source).is_err(),
+            "source text is not a compiled binary program"
+        );
     }
 
     #[test]
