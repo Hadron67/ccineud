@@ -69,11 +69,6 @@ impl<T> Map<T> {
     pub fn entries(&self) -> &[(Box<str>, T)] {
         &self.entries
     }
-
-    /// Consumes the map and returns its entries in their stored order.
-    pub fn into_entries(self) -> Vec<(Box<str>, T)> {
-        self.entries
-    }
 }
 
 impl<T> Default for Map<T> {

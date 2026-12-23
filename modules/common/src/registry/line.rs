@@ -150,14 +150,33 @@ impl LineDef {
             &variables,
             true,
         )?;
-        Ok(LineDef {
+        Ok(LineDef::finish(
             name,
             desc,
             tags,
-            params: loaded_params,
-            outputs: loaded_outputs,
+            loaded_params,
+            loaded_outputs,
             characteristics,
-        })
+        ))
+    }
+
+    /// Shared construction of the handwritten loader and the binary decoder.
+    pub(crate) fn finish(
+        name: RegistryKey<L10nKey>,
+        desc: RegistryKey<L10nKey>,
+        tags: TagSet,
+        params: Vec<ParamDef>,
+        outputs: Vec<OutputDef>,
+        characteristics: Characteristics,
+    ) -> LineDef {
+        LineDef {
+            name,
+            desc,
+            tags,
+            params,
+            outputs,
+            characteristics,
+        }
     }
 }
 
@@ -193,13 +212,13 @@ impl<C: RegistryCodec<TagDef> + RegistryCodec<L10nKey> + ?Sized> Decode<C> for L
         }
         let characteristics = decoder.decode::<Characteristics, C>(ctx)?;
         Decoder::end_struct(decoder)?;
-        Ok(LineDef {
+        Ok(LineDef::finish(
             name,
             desc,
             tags,
             params,
             outputs,
             characteristics,
-        })
+        ))
     }
 }

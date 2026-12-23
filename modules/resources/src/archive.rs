@@ -22,7 +22,7 @@
 //! This module attaches the failing node (or source file when no node exists),
 //! its source file and line/column, and the full reference chain.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
 use crate::error::{ErrorLocation, PackError, SourceSpan};
@@ -90,6 +90,22 @@ impl NodeTree {
     }
 }
 
+/// Forwards the arena's exact scalar readers through the cursor, wrapping
+/// read failures with the current source location and reference chain.
+macro_rules! scalar_readers {
+    ($(
+        $(#[$meta:meta])*
+        fn $name:ident() -> $ty:ty;
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $name(&self) -> Result<$ty, PackError> {
+                self.tree.arena.$name(self.node).map_err(|error| self.wrap(error))
+            }
+        )*
+    };
+}
+
 /// Cursor at one node of a [`NodeTree`].
 ///
 /// The cursor carries the current node and the complete reference chain that
@@ -119,64 +135,35 @@ impl<'a> NodeCursor<'a> {
         self.tree.arena.span(self.node)
     }
 
-    /// Whether the current node is null.
-    pub fn is_null(&self) -> bool {
-        self.tree.arena.is_null(self.node)
+    /// Source byte offset of an offset into the current node's decoded string
+    /// text.
+    pub fn source_offset(&self, text_offset: usize) -> usize {
+        self.tree.arena.source_offset(self.node, text_offset)
     }
 
-    /// Exact boolean value.
-    pub fn bool(&self) -> Result<bool, PackError> {
-        self.tree.arena.bool(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `u8` value.
-    pub fn u8(&self) -> Result<u8, PackError> {
-        self.tree.arena.u8(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `u16` value.
-    pub fn u16(&self) -> Result<u16, PackError> {
-        self.tree.arena.u16(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `u32` value.
-    pub fn u32(&self) -> Result<u32, PackError> {
-        self.tree.arena.u32(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `u64` value.
-    pub fn u64(&self) -> Result<u64, PackError> {
-        self.tree.arena.u64(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `i8` value.
-    pub fn i8(&self) -> Result<i8, PackError> {
-        self.tree.arena.i8(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `i16` value.
-    pub fn i16(&self) -> Result<i16, PackError> {
-        self.tree.arena.i16(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `i32` value.
-    pub fn i32(&self) -> Result<i32, PackError> {
-        self.tree.arena.i32(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `i64` value.
-    pub fn i64(&self) -> Result<i64, PackError> {
-        self.tree.arena.i64(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `f32` value.
-    pub fn f32(&self) -> Result<f32, PackError> {
-        self.tree.arena.f32(self.node).map_err(|e| self.wrap(e))
-    }
-
-    /// Exact `f64` value.
-    pub fn f64(&self) -> Result<f64, PackError> {
-        self.tree.arena.f64(self.node).map_err(|e| self.wrap(e))
+    scalar_readers! {
+        /// Exact boolean value.
+        fn bool() -> bool;
+        /// Exact `u8` value.
+        fn u8() -> u8;
+        /// Exact `u16` value.
+        fn u16() -> u16;
+        /// Exact `u32` value.
+        fn u32() -> u32;
+        /// Exact `u64` value.
+        fn u64() -> u64;
+        /// Exact `i8` value.
+        fn i8() -> i8;
+        /// Exact `i16` value.
+        fn i16() -> i16;
+        /// Exact `i32` value.
+        fn i32() -> i32;
+        /// Exact `i64` value.
+        fn i64() -> i64;
+        /// Exact `f32` value.
+        fn f32() -> f32;
+        /// Exact `f64` value.
+        fn f64() -> f64;
     }
 
     /// Text of a string node.
@@ -377,6 +364,34 @@ impl Builder {
             let node = NodeId::from_index(top.next);
             let source = top.info.source;
             frames.last_mut().expect("frame exists").next += 1;
+
+            if self.arena.kind(node) == NodeKind::Records {
+                let chain = frames.last().expect("frame exists").chain.clone();
+                let entries = self.arena.records(node).expect("node kind is records");
+                let mut seen: BTreeSet<Box<str>> = BTreeSet::new();
+                let mut keys = Vec::with_capacity(entries.len());
+                let mut changed = false;
+                for (key, _) in entries {
+                    let unescaped = if key.starts_with("@@file:") || key.starts_with("@@dir:") {
+                        changed = true;
+                        Box::from(&key[1..])
+                    } else {
+                        key.clone()
+                    };
+                    if !seen.insert(unescaped.clone()) {
+                        return Err(self.node_error(
+                            node,
+                            &chain,
+                            format!("duplicate key `{unescaped}` after unescaping"),
+                        ));
+                    }
+                    keys.push(unescaped);
+                }
+                if changed {
+                    self.arena.set_record_keys(node, keys);
+                }
+                continue;
+            }
 
             let text = match self.arena.string(node) {
                 Ok(text) => text.to_owned(),

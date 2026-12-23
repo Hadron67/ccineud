@@ -80,25 +80,6 @@ pub struct Error<E> {
 }
 
 impl<E> Error<E> {
-    /// Rebuilds an error from its category, description and backend detail.
-    pub fn from_parts(
-        kind: ErrorKind,
-        message: impl Into<Box<str>>,
-        source: Option<E>,
-    ) -> Error<E> {
-        Error {
-            kind,
-            message: message.into(),
-            source,
-            location: None,
-        }
-    }
-
-    /// Splits the error into its category, description and backend detail.
-    pub fn into_parts(self) -> (ErrorKind, Box<str>, Option<E>) {
-        (self.kind, self.message, self.source)
-    }
-
     /// A failure reported by the backend itself.
     pub fn backend(source: E) -> Error<E> {
         Error {
@@ -185,11 +166,6 @@ impl<E> Error<E> {
             self.location = Some(location);
         }
         self
-    }
-
-    /// Sets the source-file byte offset.
-    pub fn set_location(&mut self, location: usize) {
-        self.location = Some(location);
     }
 
     /// Attaches a backend-provided detail if none is present.

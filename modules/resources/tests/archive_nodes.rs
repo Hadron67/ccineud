@@ -156,6 +156,39 @@ fn escaped_references_stay_literal_text() {
 }
 
 #[test]
+fn escaped_references_in_mapping_keys_stay_literal_text() {
+    let tree = tree(files![(
+        "pack.yml",
+        b"@@file:x: 1\n@@dir:y: 2\nnested:\n  @@file:z: 3\nplain: 4\n",
+    )]);
+    let root = tree.root();
+    let entries = root.records().unwrap();
+    let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_ref()).collect();
+    assert_eq!(keys, ["@file:x", "@dir:y", "nested", "plain"]);
+    let nested = field(&root, "nested");
+    assert_eq!(
+        nested
+            .records()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.as_ref())
+            .collect::<Vec<_>>(),
+        ["@file:z"]
+    );
+}
+
+#[test]
+fn unescaping_mapping_keys_rejects_duplicate_keys() {
+    let error = reject(files![("pack.yml", b"@@file:x: 1\n@file:x: 2\n",)]);
+    assert!(
+        error.message.contains("duplicate key `@file:x`"),
+        "{}",
+        error.message
+    );
+    assert_eq!(node_location(&error).0, "pack.yml");
+}
+
+#[test]
 fn file_extensions_select_node_kinds_and_only_reachable_files_load() {
     let glb = triangle_glb();
     let tree = tree(files![

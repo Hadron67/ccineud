@@ -358,6 +358,15 @@ impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> Encode<C> for RegistryId<T> 
     }
 }
 
+/// Wire representation of one registry identifier, chosen by a context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryReference<T> {
+    /// Slot index used by the unit context.
+    Slot(RegistryId<T>),
+    /// Stable key text used by contexts that carry the target table.
+    Key(Box<str>),
+}
+
 /// Per-entry-type registry reference codec implemented by a context.
 ///
 /// The default implementation is the non-stable slot representation: stable
@@ -365,6 +374,13 @@ impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> Encode<C> for RegistryId<T> 
 /// indices. Stable contexts override the identifier methods for the entry types
 /// whose tables they carry and resolve them against those tables; that choice
 /// is made by trait implementation, not by inspecting `T` at run time.
+///
+/// A context that wraps another context forwards the outer representation: a
+/// decode context reads the raw representation with
+/// [`RegistryCodec::decode_registry_id_reference`] and resolves it in its own
+/// table, while an encode context finds the local entry's key and hands both
+/// the slot and the key to [`RegistryCodec::encode_registry_id_with_key`] so
+/// the outer context can write the representation it selected.
 pub trait RegistryCodec<T: RegistryType> {
     /// Encodes the stable key text of one reference.
     fn encode_registry_key<E: Encoder>(
@@ -397,7 +413,35 @@ pub trait RegistryCodec<T: RegistryType> {
         &self,
         decoder: &mut D,
     ) -> Result<RegistryId<T>, CodecError<D::Source>> {
-        Ok(RegistryId::new(decoder.u32()?))
+        match self.decode_registry_id_reference(decoder)? {
+            RegistryReference::Slot(id) => Ok(id),
+            RegistryReference::Key(_) => Err(CodecError::unsupported(
+                "this context does not resolve stable-key identifiers",
+            )),
+        }
+    }
+
+    /// Encodes one identifier with its entry's slot and stable key.
+    ///
+    /// Contexts that represent identifiers by slot use `id`; contexts that
+    /// represent them by stable key use `key` even when `id` belongs to a
+    /// different table instance (for example a wrapped pack being encoded).
+    fn encode_registry_id_with_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        id: RegistryId<T>,
+        _key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        self.encode_registry_id(encoder, id)
+    }
+
+    /// Decodes the raw identifier representation without resolving it against
+    /// a table.
+    fn decode_registry_id_reference<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryReference<T>, CodecError<D::Source>> {
+        Ok(RegistryReference::Slot(RegistryId::new(decoder.u32()?)))
     }
 }
 
@@ -433,6 +477,22 @@ impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> RegistryCodec<T> for &C {
         decoder: &mut D,
     ) -> Result<RegistryId<T>, CodecError<D::Source>> {
         <C as RegistryCodec<T>>::decode_registry_id(*self, decoder)
+    }
+
+    fn encode_registry_id_with_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        id: RegistryId<T>,
+        key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as RegistryCodec<T>>::encode_registry_id_with_key(*self, encoder, id, key)
+    }
+
+    fn decode_registry_id_reference<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryReference<T>, CodecError<D::Source>> {
+        <C as RegistryCodec<T>>::decode_registry_id_reference(*self, decoder)
     }
 }
 

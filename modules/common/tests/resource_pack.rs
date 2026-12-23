@@ -1,4 +1,5 @@
-use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+use ccineud_codec::binary::{BinaryDecode, BinaryDecoder, BinaryEncode, BinaryEncoder};
+use ccineud_codec::{Decode, Encode};
 use ccineud_common::manifest::ResourceManifest;
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::Model3DDef;
@@ -6,7 +7,7 @@ use ccineud_common::registry::symbol::{OneLineModelDef, TextPart};
 use ccineud_common::registry::{L10nKey, ResourcePack};
 use ccineud_resources::archive::{NodeCursor, NodeTree};
 use ccineud_resources::error::{ErrorLocation, PackError};
-use ccineud_resources::registry::{load_registry_records, Registry};
+use ccineud_resources::registry::{load_registry_records, Registry, RegistryBuilder, RegistryId};
 use ccineud_resources::zip::write_stored;
 
 fn tree(files: &[(&str, &[u8])]) -> Result<NodeTree, PackError> {
@@ -214,6 +215,77 @@ model:
     assert_eq!(decoded, pack);
 }
 
+const MINIMAL_PACK: &str = "format: 4
+l10n:
+  l10n.key: \"text\"
+element_meta:
+  element.sample:
+    name: l10n.key
+    desc: l10n.key
+one_line_model: {}
+model: {}
+";
+
+fn encode_unit(pack: &ResourcePack) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = BinaryEncoder::new(&mut bytes);
+    pack.encode(&mut encoder, &mut ()).expect("unit encode");
+    bytes
+}
+
+fn encode_stable(pack: &ResourcePack, ctx: &mut ResourcePack) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = BinaryEncoder::new(&mut bytes);
+    pack.encode(&mut encoder, ctx).expect("stable encode");
+    bytes
+}
+
+fn decode_unit(bytes: &[u8]) -> ResourcePack {
+    let mut source = bytes;
+    let mut decoder = BinaryDecoder::new(&mut source);
+    ResourcePack::decode(&mut decoder, &mut ()).expect("unit decode")
+}
+
+fn decode_stable(bytes: &[u8], ctx: &mut ResourcePack) -> ResourcePack {
+    let mut source = bytes;
+    let mut decoder = BinaryDecoder::new(&mut source);
+    ResourcePack::decode(&mut decoder, ctx).expect("stable decode")
+}
+
+#[test]
+fn resource_pack_round_trips_under_unit_and_stable_contexts() {
+    let pack = load_pack(&[("pack.yml", MINIMAL_PACK.as_bytes())]).expect("pack loads");
+    let mut outer = pack.clone();
+    let mut l10n = RegistryBuilder::new();
+    l10n.add("aaa.key", L10nKey::from_lit("other"));
+    l10n.add("l10n.key", L10nKey::from_lit("text"));
+    outer.l10n = l10n.finish().expect("unique l10n keys");
+    assert_eq!(pack.l10n.find("l10n.key"), Some(RegistryId::new(0)));
+    assert_eq!(outer.l10n.find("l10n.key"), Some(RegistryId::new(1)));
+
+    let unit = encode_unit(&pack);
+    let mut stable_ctx = pack.clone();
+    let stable = encode_stable(&pack, &mut stable_ctx);
+    assert_ne!(
+        unit, stable,
+        "unit and stable contexts use different representations"
+    );
+
+    assert_eq!(decode_unit(&unit), pack);
+    let mut stable_ctx = pack.clone();
+    assert_eq!(decode_stable(&stable, &mut stable_ctx), pack);
+
+    // A stable outer pack whose key-to-slot mapping differs must not redirect
+    // the decoded references to the wrong entries.
+    let mut outer_ctx = outer.clone();
+    assert_eq!(decode_stable(&stable, &mut outer_ctx), pack);
+    let mut outer_ctx = outer.clone();
+    let encoded_with_outer = encode_stable(&pack, &mut outer_ctx);
+    assert_eq!(encoded_with_outer, stable);
+    let mut outer_ctx = outer;
+    assert_eq!(decode_stable(&encoded_with_outer, &mut outer_ctx), pack);
+}
+
 #[test]
 fn public_handwritten_type_loaders_read_individual_nodes() {
     let glb = triangle_glb();
@@ -254,8 +326,9 @@ model:
         .records()
         .expect("meta records");
     let (key, node) = meta_entries.first().expect("meta entry");
-    let meta = ElementMeta::load(node, "element_meta", &l10n, &one_line_models, &models)
-        .expect("meta loads");
+    assert!(one_line_models.resolve("model").is_some());
+    assert!(models.resolve("model").is_some());
+    let meta = ElementMeta::load(node, "element_meta", &l10n).expect("meta loads");
     assert_eq!(key.as_ref(), "element.sample");
     assert!(meta.one_line_model.is_none());
     assert!(meta.model.is_none());

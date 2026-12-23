@@ -843,15 +843,36 @@ impl ElementDef {
                 false,
             )?);
         }
-        Ok(ElementDef {
+        Ok(ElementDef::finish(
             bounding_box,
             tags,
-            ports: loaded_ports,
+            loaded_ports,
             waypoint_count,
-            params: loaded_params,
-            primitives: loaded_primitives,
-            outputs: loaded_outputs,
-        })
+            loaded_params,
+            loaded_primitives,
+            loaded_outputs,
+        ))
+    }
+
+    /// Shared construction of the handwritten loader and the binary decoder.
+    pub(crate) fn finish(
+        bounding_box: BoundingBox,
+        tags: TagSet,
+        ports: Vec<PortDef>,
+        waypoint_count: u32,
+        params: Vec<ParamDef>,
+        primitives: Vec<ElementPrimitive>,
+        outputs: Vec<OutputDef>,
+    ) -> ElementDef {
+        ElementDef {
+            bounding_box,
+            tags,
+            ports,
+            waypoint_count,
+            params,
+            primitives,
+            outputs,
+        }
     }
 }
 
@@ -1007,8 +1028,6 @@ impl ElementMeta {
         node: &NodeCursor<'_>,
         path: &str,
         l10n: &Registry<L10nKey>,
-        one_line_model: &Registry<OneLineModelDef>,
-        model: &Registry<Model3DDef>,
     ) -> Result<ElementMeta, PackError> {
         let (name_node, desc_node, one_line_model_node, model_node) = record_fields!(
             node,
@@ -1036,29 +1055,16 @@ impl ElementMeta {
             Some(cursor) => load_optional_model_key(cursor, &format!("{path}.model"))?,
             None => None,
         };
-        let meta = ElementMeta::finish(name, desc, one_line_model_key, model_key)
-            .map_err(|message| node.error(format!("{path}: {message}")))?;
-        if let Err((field, message)) = meta.check(l10n, one_line_model, model) {
-            let message = match field {
-                Some(field) => format!("{path}.{field}: {message}"),
-                None => format!("{path}: {message}"),
-            };
-            let error_node = match field {
-                Some("name") => Some(&name_node),
-                Some("desc") => Some(&desc_node),
-                Some("one_line_model") => one_line_model_node.as_ref(),
-                Some("model") => model_node.as_ref(),
-                _ => None,
-            };
-            return Err(match error_node {
-                Some(cursor) => cursor.error(message),
-                None => node.error(message),
-            });
-        }
-        Ok(meta)
+        // The l10n slots and model keys of every entry are checked by the
+        // owning ResourcePack finish so both loading paths share one check.
+        ElementMeta::finish(name, desc, one_line_model_key, model_key)
+            .map_err(|message| node.error(format!("{path}: {message}")))
     }
 
     /// Shared construction and derived-field finish of one metadata entry.
+    ///
+    /// The entry has no derived fields or self-contained checks; its l10n slots
+    /// and model references are checked by the owning `ResourcePack` finish.
     pub(crate) fn finish(
         name: RegistryId<L10nKey>,
         desc: RegistryId<L10nKey>,
@@ -1194,7 +1200,7 @@ impl<C: RegistryCodec<TagDef> + RegistryCodec<L10nKey> + ?Sized> Decode<C> for E
         }
         let outputs = decoder.decode::<Vec<OutputDef>, C>(ctx)?;
         Decoder::end_struct(decoder)?;
-        Ok(ElementDef {
+        Ok(ElementDef::finish(
             bounding_box,
             tags,
             ports,
@@ -1202,6 +1208,6 @@ impl<C: RegistryCodec<TagDef> + RegistryCodec<L10nKey> + ?Sized> Decode<C> for E
             params,
             primitives,
             outputs,
-        })
+        ))
     }
 }

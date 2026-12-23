@@ -186,7 +186,7 @@ fn resolves_exact_scalar_kinds_and_boundaries() {
     let (arena, root) = parse_scalar(".nan");
     assert!(arena.f64(root).unwrap().is_nan());
     let (arena, root) = parse_scalar("~");
-    assert!(arena.is_null(root));
+    assert_eq!(arena.kind(root), NodeKind::Null);
     let (arena, root) = parse_scalar("'123'");
     assert_eq!(arena.string(root).unwrap(), "123");
 }
@@ -268,7 +268,7 @@ fn reads_node_kinds_strictly_and_converts_only_exactly() {
     assert_eq!(arena.f64(d).unwrap(), 1.5);
     assert!(arena.bool(e).unwrap());
     assert_eq!(arena.string(f).unwrap(), "text");
-    assert!(arena.is_null(g));
+    assert_eq!(arena.kind(g), NodeKind::Null);
     assert_eq!(arena.sequence(h).unwrap().len(), 1);
     assert_eq!(arena.records(i).unwrap().len(), 1);
 
@@ -447,7 +447,7 @@ fn parses_flow_collections() {
     assert_eq!(text_of(&arena, items[1]), "baz");
 
     let (arena, root) = parse_document("{a: , b: 2}\n");
-    assert!(arena.is_null(*record_field(&arena, root, "a")));
+    assert_eq!(arena.kind(*record_field(&arena, root, "a")), NodeKind::Null);
     assert_eq!(arena.u32(*record_field(&arena, root, "b")).unwrap(), 2);
 }
 
@@ -599,10 +599,10 @@ fn parses_root_scalars_sequences_and_empty_documents() {
     for source in ["", "# only a comment\n", "   \n\n"] {
         let (arena, root) = parse_document(source);
         assert_eq!(arena.kind(root), NodeKind::Null);
-        assert!(arena.is_null(root));
+        assert_eq!(arena.kind(root), NodeKind::Null);
     }
     let (arena, root) = parse_document("---\n");
-    assert!(arena.is_null(root));
+    assert_eq!(arena.kind(root), NodeKind::Null);
 }
 
 #[test]
@@ -822,7 +822,7 @@ fn records_flow_and_null_node_spans() {
 
     let (arena, root) = parse_document("a:\n");
     let value = *record_field(&arena, root, "a");
-    assert!(arena.is_null(value));
+    assert_eq!(arena.kind(value), NodeKind::Null);
     assert_eq!(
         arena.span(value),
         SourceSpan {

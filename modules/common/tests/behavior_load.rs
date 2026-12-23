@@ -1,5 +1,5 @@
 use ccineud_codec::binary::{BinaryDecoder, BinaryEncoder};
-use ccineud_codec::{Decode, Encode, SemanticHash};
+use ccineud_codec::{Decode, Encode, Encoder, SemanticHash};
 use ccineud_common::manifest::BehaviorManifest;
 use ccineud_common::registry::tag::TagDef;
 use ccineud_common::registry::tile::{TileDef, TileRegistryBuilder};
@@ -193,6 +193,114 @@ fn yaml_loading_and_binary_decoding_share_the_same_value_and_hash() {
 }
 
 #[test]
+fn stable_context_decoding_resolves_references_against_the_decoded_pack() {
+    let outer = load_pack_yaml(PACK).expect("pack loads");
+    let mut inner = outer.clone();
+    let preset = outer
+        .map_preset
+        .resolve("p")
+        .expect("preset exists")
+        .clone();
+    let mut presets = RegistryBuilder::new();
+    presets.add("aaa.preset", preset.clone());
+    presets.add("p", preset);
+    inner.map_preset = presets.finish().expect("unique preset keys");
+    inner.default_preset = inner.map_preset.find("p");
+    inner.content_hash = inner.recompute_hash();
+
+    assert_eq!(outer.map_preset.find("p"), Some(RegistryId::new(0)));
+    assert_eq!(inner.map_preset.find("p"), Some(RegistryId::new(1)));
+
+    let mut bytes = Vec::new();
+    let mut encoder = BinaryEncoder::new(&mut bytes);
+    let mut outer_ctx = outer.clone();
+    inner
+        .encode(&mut encoder, &mut outer_ctx)
+        .expect("inner pack encodes in the outer stable context");
+
+    let mut source = bytes.as_slice();
+    let mut decoder = BinaryDecoder::new(&mut source);
+    let mut outer_ctx = outer.clone();
+    let decoded = BehaviorPack::decode(&mut decoder, &mut outer_ctx)
+        .expect("inner pack decodes in the outer stable context");
+    decoder.finish().expect("all bytes consumed");
+    assert_eq!(decoded, inner);
+    assert_eq!(
+        decoded
+            .default_preset
+            .and_then(|preset| decoded.map_preset.key_of(preset)),
+        Some("p")
+    );
+}
+
+#[test]
+fn stable_context_decoding_resolves_tile_states_against_the_decoded_pack() {
+    let outer = load_pack_yaml(PACK).expect("pack loads");
+    let mut inner = outer.clone();
+    let tile_def = outer
+        .tiles
+        .get(outer.tiles.find("tile.a").expect("tile exists"))
+        .expect("tile entry")
+        .def
+        .clone();
+    let mut tiles = TileRegistryBuilder::new();
+    tiles.add("aaa.tile", tile_def.clone());
+    tiles.add("tile.a", tile_def);
+    inner.tiles = tiles.finish().expect("valid tile table");
+    assert_eq!(
+        outer.tiles.find("tile.a"),
+        Some(ccineud_common::registry::tile::TileId::new(0))
+    );
+    assert_eq!(
+        inner.tiles.find("tile.a"),
+        Some(ccineud_common::registry::tile::TileId::new(1))
+    );
+    let fixed = inner
+        .tiles
+        .state_by_key_variant("tile.a", 1)
+        .expect("tile.a variant 1 exists");
+    assert_eq!(fixed.index(), 3);
+
+    let mut presets = RegistryBuilder::new();
+    let mut preset = outer
+        .map_preset
+        .resolve("p")
+        .expect("preset exists")
+        .clone();
+    for region in &mut preset.regions {
+        if matches!(
+            region.source,
+            ccineud_common::registry::tile::TileSource::Fixed(_)
+        ) {
+            region.source = ccineud_common::registry::tile::TileSource::Fixed(fixed);
+        }
+    }
+    presets.add("p", preset);
+    inner.map_preset = presets.finish().expect("unique preset keys");
+    inner.default_preset = inner.map_preset.find("p");
+    inner.content_hash = inner.recompute_hash();
+
+    let mut bytes = Vec::new();
+    let mut encoder = BinaryEncoder::new(&mut bytes);
+    let mut outer_ctx = outer.clone();
+    inner
+        .encode(&mut encoder, &mut outer_ctx)
+        .expect("inner pack encodes in the outer stable context");
+    let mut source = bytes.as_slice();
+    let mut decoder = BinaryDecoder::new(&mut source);
+    let mut outer_ctx = outer.clone();
+    let decoded = BehaviorPack::decode(&mut decoder, &mut outer_ctx)
+        .expect("inner pack decodes in the outer stable context");
+    decoder.finish().expect("all bytes consumed");
+    assert_eq!(decoded, inner);
+    let preset = decoded.map_preset.resolve("p").expect("preset");
+    let ccineud_common::registry::tile::TileSource::Fixed(state) = &preset.regions[0].source else {
+        panic!("fixed source");
+    };
+    assert_eq!(decoded.tiles.state_key_variant(*state), Some(("tile.a", 1)));
+}
+
+#[test]
 fn content_hash_is_derived_and_not_written() {
     let loaded = load_pack_yaml(PACK).expect("pack loads");
     let mut first = Vec::new();
@@ -264,6 +372,28 @@ fn unit_context_uses_slots_and_pack_context_uses_stable_keys() {
 }
 
 #[test]
+fn binary_registry_keys_reject_empty_keys() {
+    let empty = RegistryKey::<L10nKey>::from_lit("");
+    let mut bytes = Vec::new();
+    let mut encoder = BinaryEncoder::new(&mut bytes);
+    let error = empty
+        .encode(&mut encoder, &mut ())
+        .expect_err("empty key is rejected on encode");
+    assert_eq!(error.kind(), ccineud_codec::ErrorKind::Invalid);
+    assert!(error.message().contains("empty"), "{}", error.message());
+
+    let mut wire = Vec::new();
+    let mut encoder = BinaryEncoder::new(&mut wire);
+    encoder.str("").expect("empty string encodes");
+    let mut source = wire.as_slice();
+    let mut decoder = BinaryDecoder::new(&mut source);
+    let error = RegistryKey::<L10nKey>::decode(&mut decoder, &mut ())
+        .expect_err("empty key is rejected on decode");
+    assert_eq!(error.kind(), ccineud_codec::ErrorKind::Invalid);
+    assert!(error.message().contains("empty"), "{}", error.message());
+}
+
+#[test]
 fn missing_default_preset_loads_as_none() {
     let pack = PACK.replace("default_preset: p\n", "");
     let loaded = load_pack_yaml(&pack).expect("pack without default preset loads");
@@ -302,6 +432,44 @@ fn id_references_require_their_target_table_while_keys_do_not() {
     let tag_node = load_tree(&[("pack.yml", b"desc: l10n.tag\n")]).expect("tag tree");
     let tag = TagDef::load(&tag_node.root(), "tag.a").expect("key reference needs no table");
     assert_eq!(tag.desc.as_str(), "l10n.tag");
+}
+
+fn source_position(source: &str, needle: &str) -> (u32, u32) {
+    let offset = source.find(needle).expect("needle is in the source");
+    let before = &source[..offset];
+    let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
+    let column = before
+        .rsplit_once('\n')
+        .map_or(before, |(_, tail)| tail)
+        .chars()
+        .count() as u32
+        + 1;
+    (line, column)
+}
+
+#[test]
+fn expression_errors_point_at_the_source_spelling() {
+    let cases = [
+        ("plain quoted", "\"(1.0 + nope)\"", "nope"),
+        ("escaped quote", "\"\\u0031.0 + nope\"", "nope"),
+        ("block scalar", ">-\n            (1.0 + nope)", "nope"),
+    ];
+    for (name, expression, needle) in cases {
+        let source = PACK.replace("\"(1.0 + 2.0)\"", expression);
+        let (line, column) = source_position(&source, needle);
+        let error = load_pack_yaml(&source).expect_err(name);
+        assert!(
+            error.message.contains("unknown name `nope`"),
+            "{name}: {}",
+            error.message
+        );
+        assert_eq!(
+            node_location(&error),
+            ("pack.yml", line, column),
+            "{name}: {}",
+            error.message
+        );
+    }
 }
 
 #[test]

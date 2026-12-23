@@ -339,10 +339,8 @@ fn error_location_survives_source_operations_and_mapping() {
     let error = error.with_location(99);
     assert_eq!(error.location(), Some(17));
 
-    let mut error = ccineud_codec::Error::<u8>::invalid("bad");
+    let error = ccineud_codec::Error::<u8>::invalid("bad");
     assert_eq!(error.location(), None);
-    error.set_location(9);
-    assert_eq!(error.location(), Some(9));
 }
 
 #[test]

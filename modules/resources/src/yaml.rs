@@ -51,6 +51,54 @@ fn char_len_at(source: &str, pos: usize) -> usize {
     source[pos..].chars().next().map_or(1, char::len_utf8)
 }
 
+/// Decoded scalar text together with the source byte offset of every decoded
+/// byte, so content loaders can report errors at the original spelling.
+struct DecodedText {
+    text: String,
+    points: Vec<u32>,
+}
+
+impl DecodedText {
+    fn new() -> DecodedText {
+        DecodedText {
+            text: String::new(),
+            points: Vec::new(),
+        }
+    }
+
+    /// Appends a source slice unchanged.
+    fn push_source(&mut self, source: &str, source_start: usize) {
+        self.text.push_str(source);
+        for offset in 0..source.len() {
+            self.points.push((source_start + offset) as u32);
+        }
+    }
+
+    /// Appends one decoded character mapped to `at`.
+    fn push_char_at(&mut self, ch: char, at: usize) {
+        self.text.push(ch);
+        for _ in 0..ch.len_utf8() {
+            self.points.push(at as u32);
+        }
+    }
+
+    /// Removes the last decoded character and its map entries.
+    fn pop_char(&mut self) {
+        if let Some(ch) = self.text.pop() {
+            for _ in 0..ch.len_utf8() {
+                self.points.pop();
+            }
+        }
+    }
+
+    /// Finishes the text with a sentinel mapping the end offset to `source_end`.
+    fn into_parts(mut self, source_end: usize) -> (Box<str>, Box<[u32]>) {
+        self.points.truncate(self.text.len());
+        self.points.push(source_end as u32);
+        (self.text.into_boxed_str(), self.points.into_boxed_slice())
+    }
+}
+
 enum PlainKind {
     Null,
     Bool,
@@ -370,7 +418,12 @@ impl<'a> Parser<'a> {
         self.error_at(at, message)
     }
 
-    fn push_plain_scalar(&mut self, span: SourceSpan, text: &str) -> Result<NodeId, ParseError> {
+    fn push_plain_scalar(
+        &mut self,
+        span: SourceSpan,
+        decoded: DecodedText,
+    ) -> Result<NodeId, ParseError> {
+        let text = decoded.text.as_str();
         let node = match resolve_plain_scalar(text) {
             PlainKind::Null => self.arena.push_null(span),
             PlainKind::Bool => self.arena.push_bool(span, parse_bool(text)),
@@ -397,11 +450,13 @@ impl<'a> Parser<'a> {
                 })?;
                 self.arena.push_f64(span, value)
             }
-            PlainKind::String => self.arena.push_str(span, Box::from(text)),
+            PlainKind::String => {
+                let (text, points) = decoded.into_parts(span.start + span.length);
+                self.arena.push_str(span, text, points)
+            }
         };
         Ok(node)
     }
-
     fn scan_quoted_end(&self, pos: usize) -> Option<usize> {
         let len = self.bytes.len();
         let quote = *self.bytes.get(pos)?;
@@ -911,8 +966,8 @@ impl<'a> Parser<'a> {
             b'&' | b'*' | b'!' => Err(self.node_property_error(start)),
             b'[' | b'{' => Err(self.error_at(start, "mapping keys must be scalars")),
             b'\'' | b'"' => {
-                let (text, span) = self.parse_quoted_scalar_text()?;
-                Ok((text, span, false))
+                let (decoded, span) = self.parse_quoted_scalar_text()?;
+                Ok((decoded.text.into_boxed_str(), span, false))
             }
             b'|' | b'>' => Err(self.error_at(start, "mapping keys must be single-line scalars")),
             _ => {
@@ -993,7 +1048,7 @@ impl<'a> Parser<'a> {
         if start >= src.len() {
             return Err(self.error_at(start, "expected a scalar"));
         }
-        let mut out = String::new();
+        let mut out = DecodedText::new();
         let mut last_end;
         let mut first = true;
         let mut pending_blanks = 0usize;
@@ -1005,17 +1060,17 @@ impl<'a> Parser<'a> {
             }
             let text = &src[cursor..line_end];
             if first {
-                out.push_str(text);
+                out.push_source(text, cursor);
                 first = false;
             } else {
                 if pending_blanks > 0 {
                     for _ in 0..pending_blanks {
-                        out.push('\n');
+                        out.push_char_at('\n', cursor);
                     }
                 } else {
-                    out.push(' ');
+                    out.push_char_at(' ', cursor);
                 }
-                out.push_str(text);
+                out.push_source(text, cursor);
             }
             last_end = line_end;
             if has_comment || raw_end >= src.len() || !is_break(self.bytes[raw_end]) {
@@ -1056,7 +1111,7 @@ impl<'a> Parser<'a> {
         }
         self.pos = last_end;
         let span = self.span(start, last_end.max(start));
-        self.push_plain_scalar(span, &out)
+        self.push_plain_scalar(span, out)
     }
 
     fn parse_block_scalar(&mut self, base: isize) -> Result<NodeId, ParseError> {
@@ -1122,7 +1177,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let mut lines: Vec<(&str, bool)> = Vec::new();
+        let mut lines: Vec<(&str, usize, bool, usize)> = Vec::new();
         let mut scan = content_start;
         while scan < src.len() {
             if self.is_doc_start_at(scan) || self.is_doc_end_at(scan) {
@@ -1135,7 +1190,7 @@ impl<'a> Parser<'a> {
                 indent += 1;
             }
             if scan + indent == line_end {
-                lines.push(("", had_break));
+                lines.push(("", scan, had_break, line_end));
                 scan = if had_break {
                     self.break_end(line_end)
                 } else {
@@ -1149,7 +1204,7 @@ impl<'a> Parser<'a> {
             if indent < ci {
                 break;
             }
-            lines.push((&src[scan + ci..line_end], had_break));
+            lines.push((&src[scan + ci..line_end], scan + ci, had_break, line_end));
             scan = if had_break {
                 self.break_end(line_end)
             } else {
@@ -1158,25 +1213,23 @@ impl<'a> Parser<'a> {
         }
         self.pos = scan;
 
-        let raw = if literal {
-            let mut raw = String::new();
-            for (text, had_break) in &lines {
-                raw.push_str(text);
+        let mut raw = DecodedText::new();
+        if literal {
+            for (text, source_start, had_break, break_pos) in &lines {
+                raw.push_source(text, *source_start);
                 if *had_break {
-                    raw.push('\n');
+                    raw.push_char_at('\n', *break_pos);
                 }
             }
-            raw
         } else {
             let mut core_end = lines.len();
             while core_end > 0 && lines[core_end - 1].0.is_empty() {
                 core_end -= 1;
             }
-            let mut raw = String::new();
             if core_end == 0 {
-                for (_, had_break) in &lines {
+                for (_, _, had_break, break_pos) in &lines {
                     if *had_break {
-                        raw.push('\n');
+                        raw.push_char_at('\n', *break_pos);
                     }
                 }
             } else {
@@ -1184,12 +1237,12 @@ impl<'a> Parser<'a> {
                 while first < core_end && lines[first].0.is_empty() {
                     first += 1;
                 }
-                for (_, had_break) in &lines[..first] {
+                for (_, _, had_break, break_pos) in &lines[..first] {
                     if *had_break {
-                        raw.push('\n');
+                        raw.push_char_at('\n', *break_pos);
                     }
                 }
-                raw.push_str(lines[first].0);
+                raw.push_source(lines[first].0, lines[first].1);
                 let mut i = first + 1;
                 while i < core_end {
                     if lines[i].0.is_empty() {
@@ -1202,41 +1255,40 @@ impl<'a> Parser<'a> {
                         let next_more = is_more_indented(lines[i].0);
                         let newlines = blanks + usize::from(prev_more || next_more);
                         for _ in 0..newlines {
-                            raw.push('\n');
+                            raw.push_char_at('\n', lines[i - 1].3);
                         }
-                        raw.push_str(lines[i].0);
+                        raw.push_source(lines[i].0, lines[i].1);
                         i += 1;
                     } else {
                         let prev_more = is_more_indented(lines[i - 1].0);
                         let cur_more = is_more_indented(lines[i].0);
                         if prev_more || cur_more {
-                            raw.push('\n');
+                            raw.push_char_at('\n', lines[i].1);
                         } else {
-                            raw.push(' ');
+                            raw.push_char_at(' ', lines[i].1);
                         }
-                        raw.push_str(lines[i].0);
+                        raw.push_source(lines[i].0, lines[i].1);
                         i += 1;
                     }
                 }
-                if lines[core_end - 1].1 {
-                    raw.push('\n');
+                if lines[core_end - 1].2 {
+                    raw.push_char_at('\n', lines[core_end - 1].3);
                 }
-                for (_, had_break) in &lines[core_end..] {
+                for (_, _, had_break, break_pos) in &lines[core_end..] {
                     if *had_break {
-                        raw.push('\n');
+                        raw.push_char_at('\n', *break_pos);
                     }
                 }
             }
-            raw
-        };
+        }
 
         let text = match chomp {
-            -1 => raw.trim_end_matches('\n').to_string(),
+            -1 => raw.text.trim_end_matches('\n').to_string(),
             0 => {
-                let trimmed = raw.trim_end_matches('\n');
+                let trimmed = raw.text.trim_end_matches('\n');
                 if trimmed.is_empty() {
                     String::new()
-                } else if raw.ends_with('\n') {
+                } else if raw.text.ends_with('\n') {
                     let mut clipped = trimmed.to_string();
                     clipped.push('\n');
                     clipped
@@ -1244,15 +1296,17 @@ impl<'a> Parser<'a> {
                     trimmed.to_string()
                 }
             }
-            _ => raw,
+            _ => raw.text.clone(),
         };
+        raw.text = text;
         let span = self.span(start, self.pos.max(start));
-        Ok(self.arena.push_str(span, text.into_boxed_str()))
+        let (text, points) = raw.into_parts(self.span_end(span));
+        Ok(self.arena.push_str(span, text, points))
     }
 
-    fn fold_quoted_break(&self, pos: usize, out: &mut String) -> usize {
-        while out.ends_with(' ') || out.ends_with('\t') {
-            out.pop();
+    fn fold_quoted_break(&self, pos: usize, out: &mut DecodedText) -> usize {
+        while out.text.ends_with(' ') || out.text.ends_with('\t') {
+            out.pop_char();
         }
         let mut q = self.break_end(pos);
         let mut blanks = 0usize;
@@ -1268,10 +1322,10 @@ impl<'a> Parser<'a> {
             }
         }
         if blanks == 0 {
-            out.push(' ');
+            out.push_char_at(' ', pos);
         } else {
             for _ in 0..blanks {
-                out.push('\n');
+                out.push_char_at('\n', pos);
             }
         }
         q
@@ -1305,7 +1359,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_quoted_scalar_text(&mut self) -> Result<(Box<str>, SourceSpan), ParseError> {
+    fn parse_quoted_scalar_text(&mut self) -> Result<(DecodedText, SourceSpan), ParseError> {
         let src = self.src;
         let len = src.len();
         let start = self.pos;
@@ -1313,7 +1367,7 @@ impl<'a> Parser<'a> {
             return Err(self.error_at(start, "expected a quoted scalar"));
         }
         let quote = self.bytes[start];
-        let mut out = String::new();
+        let mut out = DecodedText::new();
         let mut p = start + 1;
         if quote == b'\'' {
             loop {
@@ -1323,7 +1377,7 @@ impl<'a> Parser<'a> {
                 let byte = self.bytes[p];
                 if byte == b'\'' {
                     if p + 1 < len && self.bytes[p + 1] == b'\'' {
-                        out.push('\'');
+                        out.push_char_at('\'', p);
                         p += 2;
                     } else {
                         p += 1;
@@ -1336,7 +1390,7 @@ impl<'a> Parser<'a> {
                         Some(ch) => ch,
                         None => break,
                     };
-                    out.push(ch);
+                    out.push_char_at(ch, p);
                     p += ch.len_utf8();
                 }
             }
@@ -1371,71 +1425,71 @@ impl<'a> Parser<'a> {
                     }
                     match escaped {
                         b'0' => {
-                            out.push('\0');
+                            out.push_char_at('\0', escape_start);
                             p += 2;
                         }
                         b'a' => {
-                            out.push('\u{7}');
+                            out.push_char_at('\u{7}', escape_start);
                             p += 2;
                         }
                         b'b' => {
-                            out.push('\u{8}');
+                            out.push_char_at('\u{8}', escape_start);
                             p += 2;
                         }
                         b't' => {
-                            out.push('\t');
+                            out.push_char_at('\t', escape_start);
                             p += 2;
                         }
                         b'n' => {
-                            out.push('\n');
+                            out.push_char_at('\n', escape_start);
                             p += 2;
                         }
                         b'v' => {
-                            out.push('\u{b}');
+                            out.push_char_at('\u{b}', escape_start);
                             p += 2;
                         }
                         b'f' => {
-                            out.push('\u{c}');
+                            out.push_char_at('\u{c}', escape_start);
                             p += 2;
                         }
                         b'r' => {
-                            out.push('\r');
+                            out.push_char_at('\r', escape_start);
                             p += 2;
                         }
                         b'e' => {
-                            out.push('\u{1b}');
+                            out.push_char_at('\u{1b}', escape_start);
                             p += 2;
                         }
                         b' ' => {
-                            out.push(' ');
+                            out.push_char_at(' ', escape_start);
                             p += 2;
                         }
                         b'"' => {
-                            out.push('"');
+                            out.push_char_at('"', escape_start);
                             p += 2;
                         }
                         b'/' => {
-                            out.push('/');
+                            out.push_char_at('/', escape_start);
                             p += 2;
                         }
                         b'\\' => {
-                            out.push('\\');
+                            out.push_char_at('\\', escape_start);
                             p += 2;
                         }
                         b'N' => {
-                            out.push('\u{85}');
+                            out.push_char_at('\u{85}', escape_start);
                             p += 2;
                         }
                         b'_' => {
-                            out.push('\u{a0}');
+                            out.push_char_at('\u{a0}', escape_start);
                             p += 2;
                         }
                         b'L' => {
-                            out.push('\u{2028}');
+                            out.push_char_at('\u{2028}', escape_start);
                             p += 2;
                         }
                         b'P' => {
-                            out.push('\u{2029}');
+                            out.push_char_at('\u{2029}', escape_start);
                             p += 2;
                         }
                         b'x' | b'u' | b'U' => {
@@ -1445,7 +1499,7 @@ impl<'a> Parser<'a> {
                                 _ => 8,
                             };
                             let (ch, next) = self.parse_hex_escape(p + 2, digits, escape_start)?;
-                            out.push(ch);
+                            out.push_char_at(ch, escape_start);
                             p = next;
                         }
                         _ => {
@@ -1459,21 +1513,21 @@ impl<'a> Parser<'a> {
                         Some(ch) => ch,
                         None => break,
                     };
-                    out.push(ch);
+                    out.push_char_at(ch, p);
                     p += ch.len_utf8();
                 }
             }
         }
         self.pos = p;
-        Ok((out.into_boxed_str(), self.span(start, p)))
+        Ok((out, self.span(start, p)))
     }
 
     fn parse_quoted_scalar_node(&mut self) -> Result<NodeId, ParseError> {
-        let (text, span) = self.parse_quoted_scalar_text()?;
-        Ok(self.arena.push_str(span, text))
+        let (decoded, span) = self.parse_quoted_scalar_text()?;
+        let (text, points) = decoded.into_parts(self.span_end(span));
+        Ok(self.arena.push_str(span, text, points))
     }
 
-    /// Parses one flow node without recursion using an explicit task stack.
     fn parse_flow_node(&mut self) -> Result<NodeId, ParseError> {
         enum Task {
             Node,
@@ -1543,8 +1597,8 @@ impl<'a> Parser<'a> {
                             return Err(self.error_at(start, "unexpected flow indicator"));
                         }
                         _ => {
-                            let (text, span) = self.scan_flow_plain_scalar()?;
-                            let node = self.push_plain_scalar(span, &text)?;
+                            let (decoded, span) = self.scan_flow_plain_scalar()?;
+                            let node = self.push_plain_scalar(span, decoded)?;
                             values.push(node);
                         }
                     }
@@ -1676,8 +1730,14 @@ impl<'a> Parser<'a> {
                             b']' | b'}' | b',' => {
                                 return Err(self.error_at(key_start, "unexpected flow indicator"));
                             }
-                            b'\'' | b'"' => self.parse_quoted_scalar_text()?,
-                            _ => self.scan_flow_plain_scalar()?,
+                            b'\'' | b'"' => {
+                                let (decoded, span) = self.parse_quoted_scalar_text()?;
+                                (decoded.text.into_boxed_str(), span)
+                            }
+                            _ => {
+                                let (decoded, span) = self.scan_flow_plain_scalar()?;
+                                (decoded.text.into_boxed_str(), span)
+                            }
                         };
                         if plain && key_text.as_ref() == "<<" {
                             return Err(
@@ -1721,14 +1781,14 @@ impl<'a> Parser<'a> {
         Ok(values.pop().expect("the flow root node was parsed"))
     }
 
-    fn scan_flow_plain_scalar(&mut self) -> Result<(Box<str>, SourceSpan), ParseError> {
+    fn scan_flow_plain_scalar(&mut self) -> Result<(DecodedText, SourceSpan), ParseError> {
         let src = self.src;
         let len = src.len();
         let start = self.pos;
         if start >= len {
             return Err(self.error_at(start, "expected a scalar"));
         }
-        let mut out = String::new();
+        let mut out = DecodedText::new();
         let mut last_end;
         let mut first = true;
         let mut pending_blanks = 0usize;
@@ -1765,17 +1825,17 @@ impl<'a> Parser<'a> {
             }
             let text = &src[cursor..line_end];
             if first {
-                out.push_str(text);
+                out.push_source(text, cursor);
                 first = false;
             } else {
                 if pending_blanks > 0 {
                     for _ in 0..pending_blanks {
-                        out.push('\n');
+                        out.push_char_at('\n', cursor);
                     }
                 } else {
-                    out.push(' ');
+                    out.push_char_at(' ', cursor);
                 }
-                out.push_str(text);
+                out.push_source(text, cursor);
             }
             last_end = line_end;
             if stopped || has_comment || q >= len || !is_break(self.bytes[q]) {
@@ -1818,7 +1878,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos = last_end;
-        Ok((out.into_boxed_str(), self.span(start, last_end.max(start))))
+        Ok((out, self.span(start, last_end.max(start))))
     }
 }
 
