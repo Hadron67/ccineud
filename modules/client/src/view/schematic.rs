@@ -437,7 +437,7 @@ fn draw_placement_preview(
 /// new subpath, the subpaths are filled with a fan and stroked segment by
 /// segment, and a path left open by malformed content is dropped. `Circle` and
 /// `Text` are self-contained and are drawn where they appear. Instructions
-/// execute in order until `BrIfMerged` jumps forward to a target outside an
+/// execute in order until `BrIf` jumps forward to a target outside an
 /// open path while its port group is merged; the jump keeps the path, stroke
 /// and fill state so conditional blocks always enclose complete elements.
 fn replay_shape(
@@ -461,8 +461,8 @@ fn replay_shape(
     while pc < draw_insts.len() {
         let inst = &draw_insts[pc];
         match inst {
-            DrawInst::BrIfMerged { cond, target } => {
-                if merged(*cond) {
+            DrawInst::BrIf { condition, target } => {
+                if merged(*condition) {
                     pc = usize::try_from(*target).unwrap_or(draw_insts.len());
                 } else {
                     pc += 1;
@@ -1061,7 +1061,7 @@ mod tests {
     use ccineud_common::registry::model::ModelParam;
     use ccineud_common::registry::param::ParamDef;
     use ccineud_common::registry::symbol::{
-        OneLineModelDef, PortGroupDef, SymbolPort, TextLabel, TextPart,
+        OneLineModelDef, PortGroupDef, SymbolPort, SymbolShapeEntry, TextLabel, TextPart,
     };
     use ccineud_common::registry::tag::TagSet;
     use ccineud_common::registry::tile::TileRegistry;
@@ -1205,7 +1205,7 @@ mod tests {
         );
         let mut shape_table = RegistryBuilder::new();
         for (index, shape) in shapes.into_iter().enumerate() {
-            shape_table.add(&index.to_string(), shape);
+            shape_table.add(&index.to_string(), SymbolShapeEntry(shape));
         }
         Resources::new(ResourcePack {
             l10n: Registry::default(),
@@ -1669,7 +1669,10 @@ mod tests {
     fn merged_groups_skip_the_guarded_drawing_and_continue_at_the_target() {
         let shape = SymbolShape {
             draw_insts: vec![
-                DrawInst::BrIfMerged { cond: 0, target: 6 },
+                DrawInst::BrIf {
+                    condition: 0,
+                    target: 6,
+                },
                 DrawInst::BeginPath {
                     stroke: None,
                     fill: Some(Rgba::rgb(10, 20, 30)),
