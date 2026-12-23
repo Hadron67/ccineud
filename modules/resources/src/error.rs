@@ -19,6 +19,26 @@ impl fmt::Display for Location {
     }
 }
 
+/// Failure to parse one file, located within that file.
+///
+/// The offset is a zero-based byte offset in the source file; archive paths
+/// and line/column numbers are attached by the caller that owns the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    /// Zero-based byte offset of the failure in the file.
+    pub offset: usize,
+    /// Human-readable explanation.
+    pub message: Box<str>,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (at byte offset {})", self.message, self.offset)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
 /// Failure to load a content pack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackError {

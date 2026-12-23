@@ -19,7 +19,7 @@ use crate::registry::element::{ElementDef, ElementMeta};
 use crate::registry::line::LineDef;
 use crate::registry::model::{Model3DDef, ModelPort};
 use crate::registry::param::ParamDef;
-use crate::registry::symbol::{OneLineModelDef, SymbolPort};
+use crate::registry::symbol::{OneLineModelDef, SymbolPort, SymbolShapeEntry};
 use crate::registry::tag::TagDef;
 use crate::registry::tile::{MapPreset, TileDef, TileRegistry, TileStateId};
 use crate::registry::{L10nKey, ResourcePack, SCHEMA_VERSION};
@@ -107,7 +107,7 @@ impl BehaviorContext {
 #[derive(Default)]
 pub struct ResourceContext {
     ids: ResourceTables,
-    symbol_shapes: Option<Registry<SymbolShape>>,
+    symbol_shapes: Option<Registry<SymbolShapeEntry>>,
     model_geometry: Option<Registry<ModelGeometry>>,
     scope: ScopeState,
 }
@@ -247,11 +247,11 @@ impl RegistryCodec<ElementMeta> for ResourceContext {
     }
 }
 
-impl RegistryCodec<SymbolShape> for ResourceContext {
+impl RegistryCodec<SymbolShapeEntry> for ResourceContext {
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
-    ) -> Result<RegistryId<SymbolShape>, CodecError<D::Source>> {
+    ) -> Result<RegistryId<SymbolShapeEntry>, CodecError<D::Source>> {
         resolve_registry_id(self.ids.symbol_shape.as_ref(), decoder)
     }
 }
@@ -598,7 +598,7 @@ pub fn decode_resource_pack(
     let l10n_keys = keys_from_entries(&l10n_entries);
     let meta_keys = keys_from_entries(&meta_entries);
 
-    let shapes = load_directory_assets::<SymbolShape>(loader, shape_node)?;
+    let shapes = load_directory_assets::<SymbolShapeEntry>(loader, shape_node)?;
     let geometries = load_directory_assets::<ModelGeometry>(loader, geometry_node)?;
     let shape_keys: Vec<Box<str>> = shapes.registry.keys().map(Box::from).collect();
     let geometry_keys: Vec<Box<str>> = geometries.registry.keys().map(Box::from).collect();
@@ -697,7 +697,7 @@ pub(crate) fn symbol_bounds(shape: &SymbolShape, ports: &[SymbolPort]) -> Result
     for inst in &shape.draw_insts {
         match inst {
             DrawInst::BeginPath { .. } | DrawInst::EndPath => {}
-            DrawInst::BrIfMerged { .. } => {}
+            DrawInst::BrIf { .. } => {}
             DrawInst::MoveTo(point) | DrawInst::LineTo(point) => grow(point.x, point.y)?,
             DrawInst::Circle { centre, radius, .. } => {
                 if !radius.is_finite() || *radius < 0.0 {

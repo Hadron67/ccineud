@@ -5,6 +5,8 @@
 //! handling, the structured YAML [`loader::Loader`] and deterministic [`registry::Registry`]
 //! tables, plus the read-only SVG/XML and GLB/JSON parsers and the
 //! resource-layer [`shape::SymbolShape`] / [`geometry::ModelGeometry`] types.
+//! The SVG parser returns the complete XML element tree and source-coordinate
+//! drawing instructions; it never interprets game metadata.
 //!
 //! It holds resource-layer data and generic loading machinery only; game
 //! logic, expressions, behavior content and world rules belong to

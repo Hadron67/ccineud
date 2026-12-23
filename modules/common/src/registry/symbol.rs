@@ -29,6 +29,19 @@ use crate::registry::model::ModelParam;
 
 use super::L10nKey;
 
+/// Temporary content-table entry holding one single-line drawing.
+///
+/// The resource layer's [`SymbolShape`] is a generic drawing value and no
+/// longer carries registry entry type identity. Until a model embeds its
+/// drawing directly, the resource pack keeps its drawings in a table of these
+/// entries and the model's `drawing` field addresses a slot.
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+pub struct SymbolShapeEntry(pub SymbolShape);
+
+impl RegistryType for SymbolShapeEntry {
+    const TYPE_NAME: &'static str = "SymbolShape";
+}
+
 /// One part of a symbol text label.
 ///
 /// A label is composed at draw time: literals are copied unchanged, localized
@@ -95,7 +108,7 @@ pub struct PortGroupDef {
 #[codec(check = self.check_decode())]
 pub struct OneLineModelDef {
     /// Drawing table slot of this model's [`SymbolShape`].
-    pub drawing: RegistryId<SymbolShape>,
+    pub drawing: RegistryId<SymbolShapeEntry>,
     /// Text part overrides keyed by SVG text element `id`, sorted by `id`.
     pub labels: Vec<(Box<str>, TextLabel)>,
     /// Port anchors, one per declared port, ordered by port index.
