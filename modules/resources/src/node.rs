@@ -4,7 +4,9 @@
 //! Every node knows its zero-based byte range in the source file it came from
 //! and its kind. Child nodes are referenced by [`NodeId`]. Parsers and archive
 //! loading write nodes through crate-private constructors; content loaders
-//! receive only the read accessors of [`NodeArena`].
+//! receive [`NodeCursor`](crate::archive::NodeCursor) values, which add the
+//! source file, reference chain and error construction around the arena's read
+//! accessors.
 
 use std::fmt;
 
@@ -119,6 +121,11 @@ fn integer_fits_float(value: i128, precision: u32) -> bool {
 struct Node {
     span: SourceSpan,
     value: Value,
+    /// For string values whose decoded text differs from the source spelling
+    /// (quoted, escaped, folded or block scalars), the source byte offset of
+    /// every decoded byte boundary, including one past the last byte. Plain
+    /// single-line strings have `None`, meaning `span.start + offset`.
+    source_points: Option<Box<[u32]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,14 +194,27 @@ impl NodeArena {
         self.nodes[node.0 as usize].span
     }
 
+    /// Source byte offset of `text_offset`, a byte offset into the decoded
+    /// text of a string node.
+    ///
+    /// Quoted, escaped, folded and block scalars map each decoded byte back
+    /// through the offsets recorded while parsing; plain strings map linearly
+    /// from the node start.
+    pub fn source_offset(&self, node: NodeId, text_offset: usize) -> usize {
+        let entry = &self.nodes[node.0 as usize];
+        match entry.source_points.as_deref() {
+            Some(points) => points
+                .get(text_offset)
+                .copied()
+                .or_else(|| points.last().copied())
+                .unwrap_or(entry.span.start as u32) as usize,
+            None => entry.span.start.saturating_add(text_offset),
+        }
+    }
+
     /// Kind discriminant of `node`.
     pub fn kind(&self, node: NodeId) -> NodeKind {
         self.nodes[node.0 as usize].value.kind()
-    }
-
-    /// Whether `node` is a null node.
-    pub fn is_null(&self, node: NodeId) -> bool {
-        matches!(self.nodes[node.0 as usize].value, Value::Null)
     }
 
     /// Boolean value of a boolean node.
@@ -431,7 +451,21 @@ impl NodeArena {
 
     fn push(&mut self, span: SourceSpan, value: Value) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(Node { span, value });
+        self.nodes.push(Node {
+            span,
+            value,
+            source_points: None,
+        });
+        id
+    }
+
+    fn push_mapped(&mut self, span: SourceSpan, value: Value, source_points: Box<[u32]>) -> NodeId {
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(Node {
+            span,
+            value,
+            source_points: Some(source_points),
+        });
         id
     }
 
@@ -459,8 +493,26 @@ impl NodeArena {
         self.push(span, Value::F64(value))
     }
 
-    pub(crate) fn push_str(&mut self, span: SourceSpan, text: Box<str>) -> NodeId {
-        self.push(span, Value::Str(text))
+    /// Appends a string node with its decoded-text to source-byte map.
+    ///
+    /// Maps that coincide with the linear mapping from the node start are not
+    /// stored; plain single-line scalars therefore keep no per-byte map.
+    pub(crate) fn push_str(
+        &mut self,
+        span: SourceSpan,
+        text: Box<str>,
+        source_points: Box<[u32]>,
+    ) -> NodeId {
+        let identity = source_points.len() == text.len() + 1
+            && source_points
+                .iter()
+                .enumerate()
+                .all(|(offset, point)| *point as usize == span.start + offset);
+        if identity {
+            self.push(span, Value::Str(text))
+        } else {
+            self.push_mapped(span, Value::Str(text), source_points)
+        }
     }
 
     pub(crate) fn push_seq(&mut self, span: SourceSpan, items: Vec<NodeId>) -> NodeId {
@@ -494,6 +546,16 @@ impl NodeArena {
     pub(crate) fn set_str(&mut self, node: NodeId, text: Box<str>) {
         if let Value::Str(slot) = &mut self.nodes[node.0 as usize].value {
             *slot = text;
+        }
+    }
+
+    /// Replaces every key of a record while archive loading resolves
+    /// `@@file:`/`@@dir:` escapes in mapping keys.
+    pub(crate) fn set_record_keys(&mut self, node: NodeId, keys: Vec<Box<str>>) {
+        if let Value::Records(entries) = &mut self.nodes[node.0 as usize].value {
+            for (entry, key) in entries.iter_mut().zip(keys) {
+                entry.0 = key;
+            }
         }
     }
 

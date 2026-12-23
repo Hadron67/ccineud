@@ -1495,7 +1495,7 @@ impl Function {
     ) -> Result<Function, PackError> {
         let source = crate::read_at(node, path, node.string())?;
         compile::compile(source, variables, line_length, merged, expected).map_err(|error| {
-            let start = node.span().start.saturating_add(error.offset);
+            let start = node.source_offset(error.offset);
             node.error_at(
                 SourceSpan { start, length: 0 },
                 format!("{path}: {}", error.message),

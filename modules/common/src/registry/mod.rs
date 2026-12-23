@@ -35,6 +35,19 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+/// Turns a resource parser failure into a pack error at the failing node,
+/// keeping the node, its source file, the reference chain and the file-internal
+/// byte offset reported by SVG/GLB conversion.
+pub(crate) fn conversion_error(node: &NodeCursor<'_>, path: &str, error: ParseError) -> PackError {
+    node.error_at(
+        SourceSpan {
+            start: error.offset,
+            length: 0,
+        },
+        format!("{path}: {}", error.message),
+    )
+}
+
 /// Reads one string field or scalar with its field path in error messages.
 pub(crate) fn load_string<'a>(node: &NodeCursor<'a>, path: &str) -> Result<&'a str, PackError> {
     read_at(node, path, node.string())
@@ -111,9 +124,9 @@ use ccineud_codec_macros::{
     Computed as DeriveComputed, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
 };
 use ccineud_resources::archive::NodeCursor;
-use ccineud_resources::error::PackError;
+use ccineud_resources::error::{PackError, ParseError, SourceSpan};
 use ccineud_resources::registry::{
-    load_registry_records, Registry, RegistryCodec, RegistryId, RegistryType,
+    load_registry_records, Registry, RegistryCodec, RegistryId, RegistryReference, RegistryType,
 };
 use ccineud_util::str::Str;
 use element::{
@@ -125,6 +138,7 @@ use symbol::OneLineModelDef;
 use tag::{TagDef, TagSet};
 use tile::{
     MapPreset, MapRegion, TileCodec, TileDef, TileId, TileRegistry, TileSource, TileStateId,
+    TileStateReference,
 };
 
 use crate::expression::{Function, ParamSource, Type};
@@ -331,12 +345,13 @@ impl fmt::Display for ContentHash {
 /// * identical byte sequences produce identical hashes on every platform and
 ///   every run; the implementation must not use the standard library's randomly
 ///   seeded `HashMap` hasher, the wall clock or address values;
-/// * the caller encodes content in a fixed order (tables in slot order, fields
-///   in declaration order);
-/// * floats are written through [`ContentHasher::write_f64`], which uses the
-///   bit pattern after normalizing `-0.0` to `0.0`. Non-finite values are a
-///   content error caught by validation, so the hasher does not special-case
-///   them.
+/// * the caller folds content in a fixed order through
+///   [`SemanticHash`](ccineud_codec::SemanticHash): struct fields in
+///   declaration order with derived fields skipped, tables by ascending stable
+///   key, and floats by IEEE bit pattern with `-0.0` normalized to `0.0`. The
+///   hasher only accepts bytes, so it has no knowledge of those rules.
+///   Non-finite values are a content error caught by validation, so semantic
+///   hashing does not special-case them.
 pub struct ContentHasher {
     /// Running accumulator.
     acc: [u64; 4],
@@ -374,27 +389,6 @@ impl ContentHasher {
         }
     }
 
-    /// Folds a `u32` (little-endian, independent of the platform's endianness).
-    pub fn write_u32(&mut self, value: u32) {
-        self.write(&value.to_le_bytes());
-    }
-
-    /// Folds a `u64` (little-endian).
-    pub fn write_u64(&mut self, value: u64) {
-        self.write(&value.to_le_bytes());
-    }
-
-    /// Folds an `f64` by bit pattern; `-0.0` is normalized to `0.0` so that
-    /// numerically equal content hashes equally.
-    pub fn write_f64(&mut self, value: f64) {
-        let bits = if value == 0.0 {
-            0.0f64.to_bits()
-        } else {
-            value.to_bits()
-        };
-        self.write_u64(bits);
-    }
-
     /// Finishes the hash.
     pub fn finish(self) -> ContentHash {
         let mut bytes = [0u8; 32];
@@ -428,7 +422,7 @@ impl SemanticHasher for ContentHasher {
 /// lines, tags, tiles, presets, parameters and outputs) through [`RegistryKey`].
 /// These are opaque stable strings here: the server never resolves them against a
 /// [`ResourcePack`].
-#[derive(Clone, Debug, PartialEq, DeriveComputed, DeriveSemanticHash)]
+#[derive(Clone, Debug, PartialEq, DeriveComputed)]
 pub struct BehaviorPack {
     /// Tags used by rules and by the UI.
     pub tag: Registry<TagDef>,
@@ -444,33 +438,50 @@ pub struct BehaviorPack {
     /// Line (branch) definitions.
     pub line_def: Registry<LineDef>,
     /// Hash of every table above, derived from the semantic value.
-    #[codec(computed = Ok(behavior_hash(
-        &tag,
-        &tiles,
-        &map_preset,
-        &default_preset,
-        &element_def,
-        &line_def
-    )))]
+    #[codec(computed = Ok(behavior_hash(&BehaviorTables {
+        tag: &tag,
+        tiles: &tiles,
+        map_preset: &map_preset,
+        default_preset: &default_preset,
+        element_def: &element_def,
+        line_def: &line_def,
+    })))]
     pub content_hash: ContentHash,
 }
 
-fn behavior_hash(
-    tag: &Registry<TagDef>,
-    tiles: &TileRegistry,
-    map_preset: &Registry<MapPreset>,
-    default_preset: &Option<RegistryId<MapPreset>>,
-    element_def: &Registry<ElementDef>,
-    line_def: &Registry<LineDef>,
-) -> ContentHash {
+/// Borrowed view of every hashed behavior table.
+///
+/// The field declaration order is the single authority for the order in which
+/// tables enter the content hash; both `BehaviorPack::recompute_hash` and the
+/// `SemanticHash` implementation fold through this type.
+#[derive(DeriveSemanticHash)]
+struct BehaviorTables<'a> {
+    tag: &'a Registry<TagDef>,
+    tiles: &'a TileRegistry,
+    map_preset: &'a Registry<MapPreset>,
+    default_preset: &'a Option<RegistryId<MapPreset>>,
+    element_def: &'a Registry<ElementDef>,
+    line_def: &'a Registry<LineDef>,
+}
+
+fn behavior_hash(tables: &BehaviorTables<'_>) -> ContentHash {
     let mut hasher = ContentHasher::new();
-    tag.semantic_hash(&mut hasher);
-    tiles.semantic_hash(&mut hasher);
-    map_preset.semantic_hash(&mut hasher);
-    default_preset.semantic_hash(&mut hasher);
-    element_def.semantic_hash(&mut hasher);
-    line_def.semantic_hash(&mut hasher);
+    tables.semantic_hash(&mut hasher);
     hasher.finish()
+}
+
+impl SemanticHash for BehaviorPack {
+    fn semantic_hash<H: SemanticHasher + ?Sized>(&self, state: &mut H) {
+        BehaviorTables {
+            tag: &self.tag,
+            tiles: &self.tiles,
+            map_preset: &self.map_preset,
+            default_preset: &self.default_preset,
+            element_def: &self.element_def,
+            line_def: &self.line_def,
+        }
+        .semantic_hash(state);
+    }
 }
 
 impl BehaviorPack {
@@ -480,14 +491,14 @@ impl BehaviorPack {
     /// afterwards) and by validation tests; it must not be used as a cache.
     /// Resources are not part of this hash.
     pub fn recompute_hash(&self) -> ContentHash {
-        behavior_hash(
-            &self.tag,
-            &self.tiles,
-            &self.map_preset,
-            &self.default_preset,
-            &self.element_def,
-            &self.line_def,
-        )
+        behavior_hash(&BehaviorTables {
+            tag: &self.tag,
+            tiles: &self.tiles,
+            map_preset: &self.map_preset,
+            default_preset: &self.default_preset,
+            element_def: &self.element_def,
+            line_def: &self.line_def,
+        })
     }
 
     /// Shared finish of the handwritten loader and the binary decoder:
@@ -1323,7 +1334,7 @@ fn check_lcc_args(
 
 /// Whether two preset rectangles share at least one cell; touching edges do not
 /// overlap.
-fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
+pub(crate) fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
     let left_min_x = i64::from(left.origin.x);
     let left_max_x = left_min_x + i64::from(left.size.x);
     let left_min_y = i64::from(left.origin.y);
@@ -1394,26 +1405,59 @@ impl ResourcePack {
             Model3DDef::load(&value, &format!("{path}.model.{key}"))
         })?;
         let element_meta = load_registry_records(&element_meta_node, |key, value| {
-            ElementMeta::load(
-                &value,
-                &format!("{path}.element_meta.{key}"),
-                &l10n,
-                &one_line_model,
-                &model,
-            )
+            ElementMeta::load(&value, &format!("{path}.element_meta.{key}"), &l10n)
         })?;
-        ResourcePack::finish(l10n, element_meta, one_line_model, model)
-            .map_err(|message| record.node().error(format!("{path}: {message}")))
+        let tables = [
+            ("l10n", &l10n_node),
+            ("element_meta", &element_meta_node),
+            ("one_line_model", &one_line_model_node),
+            ("model", &model_node),
+        ];
+        ResourcePack::finish(l10n, element_meta, one_line_model, model).map_err(|issue| {
+            let table = tables
+                .iter()
+                .find(|(name, _)| *name == issue.table)
+                .map(|(_, node)| *node);
+            let entry = table
+                .and_then(|node| node.records().ok())
+                .and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|(key, _)| key.as_ref() == issue.key.as_ref())
+                        .map(|(_, value)| value)
+                });
+            let target = entry.and_then(|entry| match issue.field {
+                Some(field) => entry
+                    .records()
+                    .ok()
+                    .and_then(|fields| {
+                        fields
+                            .into_iter()
+                            .find(|(key, _)| key.as_ref() == field)
+                            .map(|(_, value)| value)
+                    })
+                    .or(Some(entry)),
+                None => Some(entry),
+            });
+            let subject = match issue.field {
+                Some(field) => format!("{path}.{}.{}.{field}", issue.table, issue.key),
+                None => format!("{path}.{}.{}", issue.table, issue.key),
+            };
+            match target {
+                Some(node) => node.error(format!("{subject}: {}", issue.message)),
+                None => record.node().error(format!("{subject}: {}", issue.message)),
+            }
+        })
     }
 
     /// Shared finish of handwritten loading and binary decoding: constructs the
     /// pack from its four tables and runs the cross-table checks.
-    pub(crate) fn finish(
+    fn finish(
         l10n: Registry<L10nKey>,
         element_meta: Registry<ElementMeta>,
         one_line_model: Registry<OneLineModelDef>,
         model: Registry<Model3DDef>,
-    ) -> Result<ResourcePack, Box<str>> {
+    ) -> Result<ResourcePack, ResourceIssue> {
         let pack = ResourcePack {
             l10n,
             element_meta,
@@ -1424,63 +1468,106 @@ impl ResourcePack {
         Ok(pack)
     }
 
-    fn check(&self) -> Result<(), Box<str>> {
+    fn check(&self) -> Result<(), ResourceIssue> {
         for (id, meta) in self.element_meta.iter() {
             let key = self
                 .element_meta
                 .key_of(id)
-                .ok_or_else(|| Box::from("element_meta entry has no key"))?;
+                .ok_or_else(|| ResourceIssue::bare("element_meta entry has no key"))?;
             meta.check(&self.l10n, &self.one_line_model, &self.model)
-                .map_err(|(field, message)| check_error("element_meta", key, field, message))?;
+                .map_err(|(field, message)| ResourceIssue {
+                    table: "element_meta",
+                    key: Box::from(key),
+                    field,
+                    message,
+                })?;
         }
         for (id, model) in self.one_line_model.iter() {
             let key = self
                 .one_line_model
                 .key_of(id)
-                .ok_or_else(|| Box::from("one_line_model entry has no key"))?;
-            model
-                .check_decode()
-                .map_err(|message| check_error("one_line_model", key, None, Box::from(message)))?;
+                .ok_or_else(|| ResourceIssue::bare("one_line_model entry has no key"))?;
+            model.check_decode().map_err(|message| ResourceIssue {
+                table: "one_line_model",
+                key: Box::from(key),
+                field: None,
+                message: Box::from(message),
+            })?;
             model
                 .check_references(&self.l10n)
-                .map_err(|(field, message)| check_error("one_line_model", key, field, message))?;
+                .map_err(|(field, message)| ResourceIssue {
+                    table: "one_line_model",
+                    key: Box::from(key),
+                    field,
+                    message,
+                })?;
         }
         for (id, model) in self.model.iter() {
             let key = self
                 .model
                 .key_of(id)
-                .ok_or_else(|| Box::from("model entry has no key"))?;
-            model
-                .check_decode()
-                .map_err(|message| check_error("model", key, None, Box::from(message)))?;
+                .ok_or_else(|| ResourceIssue::bare("model entry has no key"))?;
+            model.check_decode().map_err(|message| ResourceIssue {
+                table: "model",
+                key: Box::from(key),
+                field: None,
+                message: Box::from(message),
+            })?;
         }
         Ok(())
     }
 }
 
-fn check_error(table: &str, key: &str, field: Option<&str>, message: Box<str>) -> Box<str> {
-    let mut text = format!("{table} `{key}`: ");
-    if let Some(field) = field {
-        text.push_str(&format!("field `{field}`: "));
-    }
-    text.push_str(&message);
-    text.into_boxed_str()
+/// One cross-table check failure of a [`ResourcePack`], kept structured so the
+/// handwritten loader can point at the entry and field node while the binary
+/// decoder formats the same failure as a codec error.
+struct ResourceIssue {
+    table: &'static str,
+    key: Box<str>,
+    field: Option<&'static str>,
+    message: Box<str>,
 }
 
-struct ResourceEncodeContext<'a> {
+impl ResourceIssue {
+    fn bare(message: &str) -> ResourceIssue {
+        ResourceIssue {
+            table: "",
+            key: Box::from(""),
+            field: None,
+            message: Box::from(message),
+        }
+    }
+
+    fn into_message(self) -> Box<str> {
+        if self.table.is_empty() {
+            return self.message;
+        }
+        let mut text = format!("{} `{}`: ", self.table, self.key);
+        if let Some(field) = self.field {
+            text.push_str(&format!("field `{field}`: "));
+        }
+        text.push_str(&self.message);
+        text.into_boxed_str()
+    }
+}
+
+struct ResourceEncodeContext<'a, C: ?Sized> {
+    outer: &'a mut C,
     pack: &'a ResourcePack,
 }
 
-struct ResourceDecodeContext {
+struct ResourceDecodeContext<'a, C: ?Sized> {
+    outer: &'a mut C,
     l10n: Option<Registry<L10nKey>>,
     element_meta: Option<Registry<ElementMeta>>,
     one_line_model: Option<Registry<OneLineModelDef>>,
     model: Option<Registry<Model3DDef>>,
 }
 
-impl ResourceDecodeContext {
-    fn new() -> ResourceDecodeContext {
+impl<'a, C: ?Sized> ResourceDecodeContext<'a, C> {
+    fn new(outer: &'a mut C) -> ResourceDecodeContext<'a, C> {
         ResourceDecodeContext {
+            outer,
             l10n: None,
             element_meta: None,
             one_line_model: None,
@@ -1490,14 +1577,21 @@ impl ResourceDecodeContext {
 }
 
 macro_rules! impl_resource_encode_context {
-    ($ty:ty) => {
-        impl RegistryCodec<$ty> for ResourceEncodeContext<'_> {
+    ($ty:ty, $field:ident, $name:literal) => {
+        impl<C: ?Sized + RegistryCodec<$ty>> RegistryCodec<$ty> for ResourceEncodeContext<'_, C> {
             fn encode_registry_key<E: Encoder>(
                 &self,
                 encoder: &mut E,
                 key: &str,
             ) -> Result<(), CodecError<E::Source>> {
-                <ResourcePack as RegistryCodec<$ty>>::encode_registry_key(self.pack, encoder, key)
+                self.outer.encode_registry_key(encoder, key)
+            }
+
+            fn decode_registry_key<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<Box<str>, CodecError<D::Source>> {
+                self.outer.decode_registry_key(decoder)
             }
 
             fn encode_registry_id<E: Encoder>(
@@ -1505,118 +1599,215 @@ macro_rules! impl_resource_encode_context {
                 encoder: &mut E,
                 id: RegistryId<$ty>,
             ) -> Result<(), CodecError<E::Source>> {
-                <ResourcePack as RegistryCodec<$ty>>::encode_registry_id(self.pack, encoder, id)
-            }
-
-            fn decode_registry_key<D: Decoder>(
-                &self,
-                decoder: &mut D,
-            ) -> Result<Box<str>, CodecError<D::Source>> {
-                <ResourcePack as RegistryCodec<$ty>>::decode_registry_key(self.pack, decoder)
+                let key = self.pack.$field.key_of(id).ok_or_else(|| {
+                    CodecError::unsupported(format!(
+                        "registry id {} of `{}` is not in the `{}` table",
+                        id.index(),
+                        <$ty as RegistryType>::TYPE_NAME,
+                        $name
+                    ))
+                })?;
+                self.outer.encode_registry_id_with_key(encoder, id, key)
             }
 
             fn decode_registry_id<D: Decoder>(
                 &self,
                 decoder: &mut D,
             ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
-                <ResourcePack as RegistryCodec<$ty>>::decode_registry_id(self.pack, decoder)
+                self.outer.decode_registry_id(decoder)
+            }
+
+            fn encode_registry_id_with_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_id_with_key(encoder, id, key)
+            }
+
+            fn decode_registry_id_reference<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryReference<$ty>, CodecError<D::Source>> {
+                self.outer.decode_registry_id_reference(decoder)
             }
         }
     };
 }
 
 macro_rules! impl_resource_decode_context {
-    ($ty:ty, $field:ident) => {
-        impl RegistryCodec<$ty> for ResourceDecodeContext {
+    ($ty:ty, $field:ident, $name:literal) => {
+        impl<C: ?Sized + RegistryCodec<$ty>> RegistryCodec<$ty> for ResourceDecodeContext<'_, C> {
+            fn encode_registry_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_key(encoder, key)
+            }
+
+            fn decode_registry_key<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<Box<str>, CodecError<D::Source>> {
+                self.outer.decode_registry_key(decoder)
+            }
+
+            fn encode_registry_id<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_id(encoder, id)
+            }
+
             fn decode_registry_id<D: Decoder>(
                 &self,
                 decoder: &mut D,
             ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
-                let key = decoder.str()?;
-                let table = self.$field.as_ref().ok_or_else(|| {
-                    CodecError::<D::Source>::unsupported(format!(
-                        "the `{}` table is not loaded yet",
-                        <$ty as RegistryType>::TYPE_NAME
-                    ))
-                })?;
-                table.find(&key).ok_or_else(|| {
-                    CodecError::unsupported(format!(
-                        "`{key}` is not an entry of the `{}` registry",
-                        <$ty as RegistryType>::TYPE_NAME
-                    ))
-                })
+                match self.outer.decode_registry_id_reference(decoder)? {
+                    RegistryReference::Slot(id) => {
+                        let table = self.$field.as_ref().ok_or_else(|| {
+                            CodecError::<D::Source>::invalid(concat!(
+                                "the `",
+                                $name,
+                                "` table is not loaded"
+                            ))
+                        })?;
+                        if table.get(id).is_none() {
+                            return Err(CodecError::invalid(format!(
+                                "registry id {} is not in the `{}` table",
+                                id.index(),
+                                $name
+                            )));
+                        }
+                        Ok(id)
+                    }
+                    RegistryReference::Key(key) => {
+                        let table = self.$field.as_ref().ok_or_else(|| {
+                            CodecError::<D::Source>::invalid(concat!(
+                                "the `",
+                                $name,
+                                "` table is not loaded"
+                            ))
+                        })?;
+                        table.find(&key).ok_or_else(|| {
+                            CodecError::invalid(format!(
+                                "`{key}` is not an entry of the `{}` table",
+                                $name
+                            ))
+                        })
+                    }
+                }
+            }
+
+            fn encode_registry_id_with_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_id_with_key(encoder, id, key)
+            }
+
+            fn decode_registry_id_reference<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryReference<$ty>, CodecError<D::Source>> {
+                self.outer.decode_registry_id_reference(decoder)
             }
         }
     };
 }
 
-impl_resource_encode_context!(L10nKey);
-impl_resource_encode_context!(ElementMeta);
-impl_resource_encode_context!(OneLineModelDef);
-impl_resource_encode_context!(Model3DDef);
-impl_resource_decode_context!(L10nKey, l10n);
-impl_resource_decode_context!(ElementMeta, element_meta);
-impl_resource_decode_context!(OneLineModelDef, one_line_model);
-impl_resource_decode_context!(Model3DDef, model);
+impl_resource_encode_context!(L10nKey, l10n, "l10n");
+impl_resource_encode_context!(ElementMeta, element_meta, "element_meta");
+impl_resource_encode_context!(OneLineModelDef, one_line_model, "one_line_model");
+impl_resource_encode_context!(Model3DDef, model, "model");
+impl_resource_decode_context!(L10nKey, l10n, "l10n");
+impl_resource_decode_context!(ElementMeta, element_meta, "element_meta");
+impl_resource_decode_context!(OneLineModelDef, one_line_model, "one_line_model");
+impl_resource_decode_context!(Model3DDef, model, "model");
 
-impl<C: ?Sized> Encode<C> for ResourcePack {
+impl<C> Encode<C> for ResourcePack
+where
+    C: ?Sized
+        + RegistryCodec<L10nKey>
+        + RegistryCodec<ElementMeta>
+        + RegistryCodec<OneLineModelDef>
+        + RegistryCodec<Model3DDef>,
+{
     fn encode<E: Encoder>(
         &self,
         encoder: &mut E,
-        _ctx: &mut C,
+        ctx: &mut C,
     ) -> Result<(), CodecError<E::Source>> {
-        let mut ctx = ResourceEncodeContext { pack: self };
+        let mut wrapper = ResourceEncodeContext {
+            outer: ctx,
+            pack: self,
+        };
         encoder.begin_struct("ResourcePack")?;
         encoder.field("l10n")?;
-        self.l10n.encode(encoder, &mut ctx)?;
+        self.l10n.encode(encoder, &mut wrapper)?;
         encoder.field("element_meta")?;
-        self.element_meta.encode(encoder, &mut ctx)?;
+        self.element_meta.encode(encoder, &mut wrapper)?;
         encoder.field("one_line_model")?;
-        self.one_line_model.encode(encoder, &mut ctx)?;
+        self.one_line_model.encode(encoder, &mut wrapper)?;
         encoder.field("model")?;
-        self.model.encode(encoder, &mut ctx)?;
+        self.model.encode(encoder, &mut wrapper)?;
         encoder.end_struct()
     }
 }
 
-impl<C: ?Sized> Decode<C> for ResourcePack {
-    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        let mut ctx = ResourceDecodeContext::new();
+impl<C> Decode<C> for ResourcePack
+where
+    C: ?Sized
+        + RegistryCodec<L10nKey>
+        + RegistryCodec<ElementMeta>
+        + RegistryCodec<OneLineModelDef>
+        + RegistryCodec<Model3DDef>,
+{
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        let mut wrapper = ResourceDecodeContext::new(ctx);
         Decoder::begin_struct(decoder, "ResourcePack")?;
         if !Decoder::field(decoder, "l10n")? {
             return Err(CodecError::invalid("missing field `l10n`"));
         }
-        let l10n = decoder.decode::<Registry<L10nKey>, _>(&mut ctx)?;
-        ctx.l10n = Some(l10n);
+        let l10n = decoder.decode::<Registry<L10nKey>, _>(&mut wrapper)?;
+        wrapper.l10n = Some(l10n);
         if !Decoder::field(decoder, "element_meta")? {
             return Err(CodecError::invalid("missing field `element_meta`"));
         }
-        let element_meta = decoder.decode::<Registry<ElementMeta>, _>(&mut ctx)?;
-        ctx.element_meta = Some(element_meta);
+        let element_meta = decoder.decode::<Registry<ElementMeta>, _>(&mut wrapper)?;
+        wrapper.element_meta = Some(element_meta);
         if !Decoder::field(decoder, "one_line_model")? {
             return Err(CodecError::invalid("missing field `one_line_model`"));
         }
-        let one_line_model = decoder.decode::<Registry<OneLineModelDef>, _>(&mut ctx)?;
-        ctx.one_line_model = Some(one_line_model);
+        let one_line_model = decoder.decode::<Registry<OneLineModelDef>, _>(&mut wrapper)?;
+        wrapper.one_line_model = Some(one_line_model);
         if !Decoder::field(decoder, "model")? {
             return Err(CodecError::invalid("missing field `model`"));
         }
-        let model = decoder.decode::<Registry<Model3DDef>, _>(&mut ctx)?;
-        ctx.model = Some(model);
+        let model = decoder.decode::<Registry<Model3DDef>, _>(&mut wrapper)?;
+        wrapper.model = Some(model);
         Decoder::end_struct(decoder)?;
-        let l10n = ctx
-            .l10n
-            .ok_or_else(|| CodecError::<D::Source>::invalid("missing `l10n` table"))?;
-        let element_meta = ctx
-            .element_meta
+        let ResourceDecodeContext {
+            outer: _,
+            l10n,
+            element_meta,
+            one_line_model,
+            model,
+        } = wrapper;
+        let l10n = l10n.ok_or_else(|| CodecError::<D::Source>::invalid("missing `l10n` table"))?;
+        let element_meta = element_meta
             .ok_or_else(|| CodecError::<D::Source>::invalid("missing `element_meta` table"))?;
-        let one_line_model = ctx
-            .one_line_model
+        let one_line_model = one_line_model
             .ok_or_else(|| CodecError::<D::Source>::invalid("missing `one_line_model` table"))?;
-        let model = ctx
-            .model
-            .ok_or_else(|| CodecError::<D::Source>::invalid("missing `model` table"))?;
-        ResourcePack::finish(l10n, element_meta, one_line_model, model).map_err(CodecError::invalid)
+        let model =
+            model.ok_or_else(|| CodecError::<D::Source>::invalid("missing `model` table"))?;
+        ResourcePack::finish(l10n, element_meta, one_line_model, model)
+            .map_err(|issue| CodecError::invalid(issue.into_message()))
     }
 }
 
@@ -1639,6 +1830,15 @@ macro_rules! impl_pack_registry_table {
                 encoder.str(key)
             }
 
+            fn encode_registry_id_with_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                _id: RegistryId<$ty>,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                encoder.str(key)
+            }
+
             fn decode_registry_id<D: Decoder>(
                 &self,
                 decoder: &mut D,
@@ -1650,6 +1850,13 @@ macro_rules! impl_pack_registry_table {
                         <$ty as RegistryType>::TYPE_NAME
                     ))
                 })
+            }
+
+            fn decode_registry_id_reference<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryReference<$ty>, CodecError<D::Source>> {
+                Ok(RegistryReference::Key(decoder.str()?.into_boxed_str()))
             }
         }
     };
@@ -1679,6 +1886,15 @@ impl RegistryCodec<TileDef> for BehaviorPack {
         encoder.str(&tile.key)
     }
 
+    fn encode_registry_id_with_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        _id: RegistryId<TileDef>,
+        key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        encoder.str(key)
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
@@ -1693,6 +1909,13 @@ impl RegistryCodec<TileDef> for BehaviorPack {
                 ))
             })
     }
+
+    fn decode_registry_id_reference<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<RegistryReference<TileDef>, CodecError<D::Source>> {
+        Ok(RegistryReference::Key(decoder.str()?.into_boxed_str()))
+    }
 }
 
 impl RegistryCodec<L10nKey> for BehaviorPack {
@@ -1706,10 +1929,30 @@ impl RegistryCodec<L10nKey> for BehaviorPack {
         ))
     }
 
+    fn encode_registry_id_with_key<E: Encoder>(
+        &self,
+        _encoder: &mut E,
+        _id: RegistryId<L10nKey>,
+        _key: &str,
+    ) -> Result<(), CodecError<E::Source>> {
+        Err(CodecError::unsupported(
+            "the behavior pack has no `L10nKey` table",
+        ))
+    }
+
     fn decode_registry_id<D: Decoder>(
         &self,
         _decoder: &mut D,
     ) -> Result<RegistryId<L10nKey>, CodecError<D::Source>> {
+        Err(CodecError::unsupported(
+            "the behavior pack has no `L10nKey` table",
+        ))
+    }
+
+    fn decode_registry_id_reference<D: Decoder>(
+        &self,
+        _decoder: &mut D,
+    ) -> Result<RegistryReference<L10nKey>, CodecError<D::Source>> {
         Err(CodecError::unsupported(
             "the behavior pack has no `L10nKey` table",
         ))
@@ -1756,13 +1999,20 @@ impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> Encode<C> for RegistryKey<T>
         encoder: &mut E,
         ctx: &mut C,
     ) -> Result<(), CodecError<E::Source>> {
-        ctx.encode_registry_key(encoder, self.key.as_str())
+        let key = self.key.as_str();
+        if key.is_empty() {
+            return Err(CodecError::invalid("registry key is empty"));
+        }
+        ctx.encode_registry_key(encoder, key)
     }
 }
 
 impl<T: RegistryType, C: RegistryCodec<T> + ?Sized> Decode<C> for RegistryKey<T> {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         let key = ctx.decode_registry_key(decoder)?;
+        if key.is_empty() {
+            return Err(CodecError::invalid("registry key is empty"));
+        }
         Ok(RegistryKey::new(Str::Dynamic(key)))
     }
 }
@@ -1857,18 +2107,56 @@ macro_rules! impl_decode_registry_codec {
                 &self,
                 decoder: &mut D,
             ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
-                let id = self.outer.decode_registry_id(decoder)?;
-                let table = self.$field.as_ref().ok_or_else(|| {
-                    CodecError::invalid(concat!("the `", $name, "` table is not loaded"))
-                })?;
-                if table.get(id).is_none() {
-                    return Err(CodecError::invalid(format!(
-                        "registry id {} is not in the `{}` table",
-                        id.index(),
-                        $name
-                    )));
+                match self.outer.decode_registry_id_reference(decoder)? {
+                    RegistryReference::Slot(id) => {
+                        let table = self.$field.as_ref().ok_or_else(|| {
+                            CodecError::<D::Source>::invalid(concat!(
+                                "the `",
+                                $name,
+                                "` table is not loaded"
+                            ))
+                        })?;
+                        if table.get(id).is_none() {
+                            return Err(CodecError::invalid(format!(
+                                "registry id {} is not in the `{}` table",
+                                id.index(),
+                                $name
+                            )));
+                        }
+                        Ok(id)
+                    }
+                    RegistryReference::Key(key) => {
+                        let table = self.$field.as_ref().ok_or_else(|| {
+                            CodecError::<D::Source>::invalid(concat!(
+                                "the `",
+                                $name,
+                                "` table is not loaded"
+                            ))
+                        })?;
+                        table.find(&key).ok_or_else(|| {
+                            CodecError::invalid(format!(
+                                "`{key}` is not an entry of the `{}` table",
+                                $name
+                            ))
+                        })
+                    }
                 }
-                Ok(id)
+            }
+
+            fn encode_registry_id_with_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_id_with_key(encoder, id, key)
+            }
+
+            fn decode_registry_id_reference<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryReference<$ty>, CodecError<D::Source>> {
+                self.outer.decode_registry_id_reference(decoder)
             }
         }
     };
@@ -1897,14 +2185,14 @@ macro_rules! impl_encode_registry_codec {
                 encoder: &mut E,
                 id: RegistryId<$ty>,
             ) -> Result<(), CodecError<E::Source>> {
-                if self.$field.get(id).is_none() {
-                    return Err(CodecError::unsupported(format!(
+                let key = self.$field.key_of(id).ok_or_else(|| {
+                    CodecError::unsupported(format!(
                         "registry id {} is not in the `{}` table",
                         id.index(),
                         $name
-                    )));
-                }
-                self.outer.encode_registry_id(encoder, id)
+                    ))
+                })?;
+                self.outer.encode_registry_id_with_key(encoder, id, key)
             }
 
             fn decode_registry_id<D: Decoder>(
@@ -1912,6 +2200,22 @@ macro_rules! impl_encode_registry_codec {
                 decoder: &mut D,
             ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
                 self.outer.decode_registry_id(decoder)
+            }
+
+            fn encode_registry_id_with_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_id_with_key(encoder, id, key)
+            }
+
+            fn decode_registry_id_reference<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryReference<$ty>, CodecError<D::Source>> {
+                self.outer.decode_registry_id_reference(decoder)
             }
         }
     };
@@ -1926,69 +2230,60 @@ impl_encode_registry_codec!(MapPreset, map_preset, "map_preset");
 impl_encode_registry_codec!(ElementDef, element_def, "element_def");
 impl_encode_registry_codec!(LineDef, line_def, "line_def");
 
-impl<C: ?Sized + RegistryCodec<L10nKey>> RegistryCodec<L10nKey> for PackDecodeContext<'_, C> {
-    fn encode_registry_key<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        key: &str,
-    ) -> Result<(), CodecError<E::Source>> {
-        self.outer.encode_registry_key(encoder, key)
-    }
+macro_rules! impl_forward_registry_codec {
+    ($ctx:ty, $ty:ty) => {
+        impl<C: ?Sized + RegistryCodec<$ty>> RegistryCodec<$ty> for $ctx {
+            fn encode_registry_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_key(encoder, key)
+            }
 
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        self.outer.decode_registry_key(decoder)
-    }
+            fn decode_registry_key<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<Box<str>, CodecError<D::Source>> {
+                self.outer.decode_registry_key(decoder)
+            }
 
-    fn encode_registry_id<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        id: RegistryId<L10nKey>,
-    ) -> Result<(), CodecError<E::Source>> {
-        self.outer.encode_registry_id(encoder, id)
-    }
+            fn encode_registry_id<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_id(encoder, id)
+            }
 
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<L10nKey>, CodecError<D::Source>> {
-        self.outer.decode_registry_id(decoder)
-    }
+            fn decode_registry_id<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
+                self.outer.decode_registry_id(decoder)
+            }
+
+            fn encode_registry_id_with_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                self.outer.encode_registry_id_with_key(encoder, id, key)
+            }
+
+            fn decode_registry_id_reference<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryReference<$ty>, CodecError<D::Source>> {
+                self.outer.decode_registry_id_reference(decoder)
+            }
+        }
+    };
 }
 
-impl<C: ?Sized + RegistryCodec<L10nKey>> RegistryCodec<L10nKey> for PackEncodeContext<'_, C> {
-    fn encode_registry_key<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        key: &str,
-    ) -> Result<(), CodecError<E::Source>> {
-        self.outer.encode_registry_key(encoder, key)
-    }
-
-    fn decode_registry_key<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<Box<str>, CodecError<D::Source>> {
-        self.outer.decode_registry_key(decoder)
-    }
-
-    fn encode_registry_id<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        id: RegistryId<L10nKey>,
-    ) -> Result<(), CodecError<E::Source>> {
-        self.outer.encode_registry_id(encoder, id)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<L10nKey>, CodecError<D::Source>> {
-        self.outer.decode_registry_id(decoder)
-    }
-}
+impl_forward_registry_codec!(PackDecodeContext<'_, C>, L10nKey);
+impl_forward_registry_codec!(PackEncodeContext<'_, C>, L10nKey);
 
 impl<C: ?Sized + TileCodec> TileCodec for PackDecodeContext<'_, C> {
     fn encode_tile_state<E: Encoder>(
@@ -2003,18 +2298,47 @@ impl<C: ?Sized + TileCodec> TileCodec for PackDecodeContext<'_, C> {
         &self,
         decoder: &mut D,
     ) -> Result<TileStateId, CodecError<D::Source>> {
-        let state = self.outer.decode_tile_state(decoder)?;
+        let reference = self.outer.decode_tile_state_reference(decoder)?;
         let tiles = self
             .tiles
             .as_ref()
-            .ok_or_else(|| CodecError::invalid("the `tile` table is not loaded"))?;
-        if !tiles.contains_state(state) {
-            return Err(CodecError::invalid(format!(
-                "tile state {} is not in the behavior pack",
-                state.index()
-            )));
+            .ok_or_else(|| CodecError::<D::Source>::invalid("the `tile` table is not loaded"))?;
+        match reference {
+            TileStateReference::Slot(state) => {
+                if !tiles.contains_state(state) {
+                    return Err(CodecError::invalid(format!(
+                        "tile state {} is not in the behavior pack",
+                        state.index()
+                    )));
+                }
+                Ok(state)
+            }
+            TileStateReference::Key { key, variant } => {
+                tiles.state_by_key_variant(&key, variant).ok_or_else(|| {
+                    CodecError::invalid(format!(
+                        "tile `{key}` variant {variant} is not in the behavior pack"
+                    ))
+                })
+            }
         }
-        Ok(state)
+    }
+
+    fn encode_tile_state_with_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        state: TileStateId,
+        key: &str,
+        variant: u32,
+    ) -> Result<(), CodecError<E::Source>> {
+        self.outer
+            .encode_tile_state_with_key(encoder, state, key, variant)
+    }
+
+    fn decode_tile_state_reference<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<TileStateReference, CodecError<D::Source>> {
+        self.outer.decode_tile_state_reference(decoder)
     }
 }
 
@@ -2024,13 +2348,14 @@ impl<C: ?Sized + TileCodec> TileCodec for PackEncodeContext<'_, C> {
         encoder: &mut E,
         state: TileStateId,
     ) -> Result<(), CodecError<E::Source>> {
-        if !self.tiles.contains_state(state) {
-            return Err(CodecError::unsupported(format!(
+        let (key, variant) = self.tiles.state_key_variant(state).ok_or_else(|| {
+            CodecError::unsupported(format!(
                 "tile state {} is not in the behavior pack",
                 state.index()
-            )));
-        }
-        self.outer.encode_tile_state(encoder, state)
+            ))
+        })?;
+        self.outer
+            .encode_tile_state_with_key(encoder, state, key, variant)
     }
 
     fn decode_tile_state<D: Decoder>(
@@ -2038,6 +2363,24 @@ impl<C: ?Sized + TileCodec> TileCodec for PackEncodeContext<'_, C> {
         decoder: &mut D,
     ) -> Result<TileStateId, CodecError<D::Source>> {
         self.outer.decode_tile_state(decoder)
+    }
+
+    fn encode_tile_state_with_key<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        state: TileStateId,
+        key: &str,
+        variant: u32,
+    ) -> Result<(), CodecError<E::Source>> {
+        self.outer
+            .encode_tile_state_with_key(encoder, state, key, variant)
+    }
+
+    fn decode_tile_state_reference<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<TileStateReference, CodecError<D::Source>> {
+        self.outer.decode_tile_state_reference(decoder)
     }
 }
 

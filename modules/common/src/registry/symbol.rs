@@ -23,7 +23,7 @@ use ccineud_codec_macros::{
     Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
 };
 use ccineud_resources::archive::NodeCursor;
-use ccineud_resources::error::{PackError, SourceSpan};
+use ccineud_resources::error::PackError;
 use ccineud_resources::node::NodeKind;
 use ccineud_resources::registry::{Registry, RegistryCodec, RegistryId, RegistryType};
 use ccineud_resources::shape::{DrawInst, StrokeStyle, SymbolShape, TextAlign};
@@ -160,28 +160,19 @@ impl OneLineModelDef {
     ///
     /// File nodes run the independent SVG conversion with the localization
     /// table; record nodes load their fields with handwritten field loading.
-    /// Both inputs go through [`OneLineModelDef::finish`] and the shared
-    /// reference check, and conversion results are never cached.
+    /// Both inputs go through [`OneLineModelDef::finish`], and conversion
+    /// results are never cached. Cross-table references are checked by the
+    /// owning [`crate::registry::ResourcePack`] finish.
     pub fn load(
         node: &NodeCursor<'_>,
         path: &str,
         l10n: &Registry<L10nKey>,
     ) -> Result<OneLineModelDef, PackError> {
-        let (model, labels_node) = match node.kind() {
+        match node.kind() {
             NodeKind::Svg => {
                 let svg = node.svg()?;
-                let model = crate::resource_models::one_line_model_from_svg(svg, l10n).map_err(
-                    |error| {
-                        node.error_at(
-                            SourceSpan {
-                                start: error.offset,
-                                length: 0,
-                            },
-                            format!("{path}: {}", error.message),
-                        )
-                    },
-                )?;
-                (model, None)
+                crate::resource_models::one_line_model_from_svg(svg, l10n)
+                    .map_err(|error| super::conversion_error(node, path, error))
             }
             NodeKind::Records => {
                 let (
@@ -216,34 +207,13 @@ impl OneLineModelDef {
                     &format!("{path}.port_group_def"),
                     load_port_group_def,
                 )?;
-                let model = OneLineModelDef::finish(
-                    drawing,
-                    params,
-                    labels,
-                    ports,
-                    port_group,
-                    port_group_def,
-                )
-                .map_err(|message| node.error(format!("{path}: {message}")))?;
-                (model, Some(labels_node))
+                OneLineModelDef::finish(drawing, params, labels, ports, port_group, port_group_def)
+                    .map_err(|message| node.error(format!("{path}: {message}")))
             }
-            other => {
-                return Err(node.error(format!(
-                    "{path}: expected an SVG node or a record for `OneLineModelDef`, found {other}"
-                )))
-            }
-        };
-        if let Err((field, message)) = model.check_references(l10n) {
-            let message = match field {
-                Some(field) => format!("{path}.{field}: {message}"),
-                None => format!("{path}: {message}"),
-            };
-            return Err(match (field, labels_node) {
-                (Some("labels"), Some(cursor)) => cursor.error(message),
-                _ => node.error(message),
-            });
+            other => Err(node.error(format!(
+                "{path}: expected an SVG node or a record for `OneLineModelDef`, found {other}"
+            ))),
         }
-        Ok(model)
     }
 
     /// Cross-table reference check shared by handwritten loading and binary
@@ -282,8 +252,9 @@ impl OneLineModelDef {
         Ok(())
     }
     /// Builds a model from its stored fields, recomputes the derived boundary
-    /// and runs the semantic checks; handwritten loaders call this instead of
-    /// reconstructing `bounds` themselves.
+    /// and runs the self-contained semantic checks; handwritten loaders call
+    /// this instead of reconstructing `bounds` themselves. The cross-table
+    /// l10n check is run by the owning `ResourcePack` finish.
     pub(crate) fn finish(
         drawing: SymbolShape,
         params: Vec<ModelParam>,

@@ -371,7 +371,6 @@ fn full_h_mode_matches_the_second_solve() {
 fn grid_scale_smoke() {
     // `nb=80` (6400 unknowns) is the largest grid covered so far; the static
     // MNA-ordered sparse LU stays stable well beyond the old tableau matching.
-    // See `progress.md`.
     let nb: usize = std::env::var("CCINEUD_GRID")
         .ok()
         .and_then(|value| value.parse().ok())

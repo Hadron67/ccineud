@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use ccineud_codec::{SemanticHash, SemanticHasher};
+use ccineud_codec::{Decode, Decoder, Error as CodecError, SemanticHash, SemanticHasher};
 use ccineud_codec_macros::{
     Decode as DeriveDecode, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
 };
@@ -15,13 +15,13 @@ use ccineud_resources::archive::NodeCursor;
 use ccineud_resources::error::PackError;
 use ccineud_resources::registry::{Registry, RegistryId, RegistryType};
 
-use crate::registry::{L10nKey, RegistryKey};
+use crate::registry::{L10nKey, RegistryCodec, RegistryKey};
 
 /// Tag definition: a stable key plus its displayed description.
 ///
 /// Tags are the only dispatch mechanism rules and the UI may use; the engine
 /// never branches on the element type.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveSemanticHash)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveSemanticHash)]
 pub struct TagDef {
     /// Displayed description.
     pub desc: RegistryKey<L10nKey>,
@@ -31,9 +31,27 @@ impl TagDef {
     /// Loads one tag definition record.
     pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<TagDef, PackError> {
         let (desc,) = record_fields!(node, path, required [desc], optional [])?;
-        Ok(TagDef {
-            desc: super::load_registry_key(&desc, &format!("{path}.desc"))?,
-        })
+        Ok(TagDef::finish(super::load_registry_key(
+            &desc,
+            &format!("{path}.desc"),
+        )?))
+    }
+
+    /// Shared construction of the handwritten loader and the binary decoder.
+    pub(crate) fn finish(desc: RegistryKey<L10nKey>) -> TagDef {
+        TagDef { desc }
+    }
+}
+
+impl<C: RegistryCodec<L10nKey> + ?Sized> Decode<C> for TagDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "TagDef")?;
+        if !Decoder::field(decoder, "desc")? {
+            return Err(CodecError::invalid("missing field `desc`"));
+        }
+        let desc = decoder.decode::<RegistryKey<L10nKey>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
+        Ok(TagDef::finish(desc))
     }
 }
 

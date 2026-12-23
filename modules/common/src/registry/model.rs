@@ -27,7 +27,7 @@ use ccineud_codec_macros::{
     Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
 };
 use ccineud_resources::archive::NodeCursor;
-use ccineud_resources::error::{PackError, SourceSpan};
+use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::{geometry_is_finite, LineSegment, ModelGeometry, Triangle};
 use ccineud_resources::node::NodeKind;
 use ccineud_resources::registry::RegistryType;
@@ -144,15 +144,8 @@ impl Model3DDef {
         match node.kind() {
             NodeKind::Glb => {
                 let glb = node.glb()?;
-                crate::resource_models::model3d_from_glb(glb).map_err(|error| {
-                    node.error_at(
-                        SourceSpan {
-                            start: error.offset,
-                            length: 0,
-                        },
-                        format!("{path}: {}", error.message),
-                    )
-                })
+                crate::resource_models::model3d_from_glb(glb)
+                    .map_err(|error| super::conversion_error(node, path, error))
             }
             NodeKind::Records => {
                 let (geometry, port_defs, external_ports, waypoint_ports, params) = record_fields!(
