@@ -122,7 +122,6 @@ struct Node {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 enum Value {
     Null,
     Bool(bool),
@@ -478,17 +477,14 @@ impl NodeArena {
         self.push(span, Value::Records(entries.into_boxed_slice()))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn push_bytes(&mut self, span: SourceSpan, bytes: Vec<u8>) -> NodeId {
         self.push(span, Value::Bytes(bytes.into_boxed_slice()))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn push_svg(&mut self, span: SourceSpan, svg: Svg) -> NodeId {
         self.push(span, Value::Svg(Box::new(svg)))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn push_glb(&mut self, span: SourceSpan, glb: Glb) -> NodeId {
         self.push(span, Value::Glb(Box::new(glb)))
     }
