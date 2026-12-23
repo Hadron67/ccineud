@@ -1,11 +1,10 @@
-//! Assembly of single-line models and 3D models from raw SVG/GLB annotations.
+//! Assembly of single-line models and 3D models from parsed SVG/GLB files.
 //!
 //! This module implements the content-layer semantics of the model file
 //! formats. The resource layer (`ccineud_resources::svg` and
-//! `ccineud_resources::glb`) parses syntax, computes geometry summaries and
-//! retains raw attributes, nesting, text parts, marker nodes and raw JSON
-//! parameter declarations. Here those annotations are validated and converted
-//! into [`OneLineModelDef`] and [`Model3DDef`] values:
+//! `ccineud_resources::glb`) parses syntax and source-coordinate drawing or
+//! geometry; here those results are interpreted and converted into
+//! [`OneLineModelDef`] and [`Model3DDef`] values:
 //!
 //! * SVG: `<ccineud:param>` declarations define the model parameter list in
 //!   document order; `data-port` elements (`path`, `line`, `polyline`) define
@@ -17,9 +16,10 @@
 //!   and `<tspan data-number>`/`<tspan data-text>` compile expressions against
 //!   the model's own parameter list with `merged(group)` enabled. Labels are
 //!   generated for text elements that have `tspan` children.
-//! * GLB: default-scene `extras.params` declares the model parameter list;
-//!   marker nodes provide the model ports in default-scene traversal order and
-//!   map roles to external ports and waypoints.
+//! * GLB: the default scene is expanded with composed node transforms and
+//!   converted to the game frame; default-scene `extras.params` declares the
+//!   model parameter list and marker nodes provide the model ports in
+//!   traversal order, mapping roles to external ports and waypoints.
 //!
 //! Model expressions are compiled once at resource-pack load time. Parameter
 //! compatibility with a concrete behavior element definition is checked later
@@ -28,11 +28,15 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ccineud_resources::annotation::{
-    GlbAnnotation, GlbMarker, GlbRole, RawAttribute, RawContent, RawJson, RawJsonKind,
-    SvgAnnotation, SvgElement, SvgElementKind,
+    RawAttribute, RawContent, SvgAnnotation, SvgElement, SvgElementKind,
 };
-use ccineud_resources::error::{Location, PackError};
+use ccineud_resources::asset::ResourceAsset;
+use ccineud_resources::error::{Location, PackError, SourceSpan};
 use ccineud_resources::geometry::ModelGeometry;
+use ccineud_resources::glb::{
+    self, Glb, GlbPrimitive, GlbPrimitiveMode, GlbTransform, RawJson as GlbRawJson,
+    RawJsonKind as GlbRawJsonKind,
+};
 use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::Rect;
@@ -43,12 +47,84 @@ use crate::expression::{Expected, ScopeView, Variable};
 use crate::expression::{Function, ParamSource, Type};
 use crate::load::{model_bounds, parse_type, symbol_bounds, validate_identifier};
 use crate::math::{BoundingBox, Vec3};
-use crate::registry::model::{Model3DDef, ModelParam, ModelPort, ModelPortId};
+use crate::registry::model::{Model3DDef, ModelGeometrySlot, ModelParam, ModelPort, ModelPortId};
 use crate::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort, TextLabel, TextPart};
 use crate::registry::L10nKey;
 
 fn at(location: &Location, message: impl Into<Box<str>>) -> PackError {
     PackError::new(message).at(location.clone())
+}
+
+/// One role key of a GLB port marker node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GlbRole {
+    /// External port index.
+    Port,
+    /// Waypoint input port index.
+    WaypointIn,
+    /// Waypoint output port index.
+    WaypointOut,
+}
+
+/// One GLB marker node with its derived model-space attachment data.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GlbMarker {
+    /// Location of the marker node.
+    pub(crate) location: Location,
+    /// Position in the game model frame.
+    pub(crate) position: [f32; 3],
+    /// Normalized normal in the game model frame.
+    pub(crate) normal: [f32; 3],
+    /// Normalized direction in the game model frame, or zero.
+    pub(crate) direction: [f32; 3],
+    /// Role assignments in the node's `extras`.
+    pub(crate) roles: Vec<(GlbRole, u32)>,
+}
+
+/// A raw JSON value with the source location of each node.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RawJson {
+    /// Location of this JSON value.
+    pub(crate) location: Location,
+    /// Value payload.
+    pub(crate) kind: RawJsonKind,
+}
+
+/// Payload of one [`RawJson`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RawJsonKind {
+    /// `null`.
+    Null,
+    /// Boolean.
+    Bool(bool),
+    /// Finite JSON number.
+    Number(f64),
+    /// JSON string.
+    String(Box<str>),
+    /// JSON array.
+    Array(Vec<RawJson>),
+    /// JSON object with keys in source order.
+    Object(Vec<RawJsonField>),
+}
+
+/// One key/value pair of a raw JSON object.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RawJsonField {
+    /// Key text.
+    pub(crate) name: Box<str>,
+    /// Location of the key token.
+    pub(crate) location: Location,
+    /// Field value.
+    pub(crate) value: RawJson,
+}
+
+/// GLB model metadata interpreted from a parsed file.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GlbAnnotation {
+    /// Marker nodes reachable from the default scene in traversal order.
+    pub(crate) markers: Vec<GlbMarker>,
+    /// Raw default-scene `extras.params` value, when the field is present.
+    pub(crate) params: Option<RawJson>,
 }
 
 fn is_xml_whitespace_text(text: &str) -> bool {
@@ -908,15 +984,644 @@ fn role_map(
     Ok(map)
 }
 
+/// One GLB model file loaded from a model directory, retaining its expanded
+/// runtime geometry while the marker and parameter metadata are handed to
+/// [`build_models`].
+pub(crate) struct GlbModelFile {
+    pub(crate) geometry: ModelGeometry,
+}
+
+impl ResourceAsset for GlbModelFile {
+    const EXTENSION: &'static str = ".glb";
+    type Annotation = GlbAnnotation;
+
+    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, Self::Annotation), PackError> {
+        let parsed = glb::parse(bytes).map_err(|error| {
+            at(
+                &pack_location(path),
+                format!("{} (byte offset {})", error.message, error.span.start),
+            )
+        })?;
+        let (geometry, annotation) = glb_model_annotation(&parsed, path)?;
+        Ok((GlbModelFile { geometry }, annotation))
+    }
+}
+
+fn pack_location(path: &str) -> Location {
+    Location {
+        file: Box::from(path),
+        line: 1,
+        column: 1,
+    }
+}
+
+fn model_location(path: &str, _span: SourceSpan) -> Location {
+    pack_location(path)
+}
+
+fn glb_model_annotation(
+    glb: &Glb,
+    path: &str,
+) -> Result<(ModelGeometry, GlbAnnotation), PackError> {
+    let Some(scene_index) = glb.default_scene else {
+        return Err(at(
+            &pack_location(path),
+            "missing default scene (`scene` field is absent)",
+        ));
+    };
+    let scene = &glb.scenes[scene_index];
+    let params = scene_params(scene);
+    let (geometry, markers) = expand_model(glb, scene, path)?;
+    validate_roles(&markers, path)?;
+    Ok((
+        geometry,
+        GlbAnnotation {
+            markers,
+            params: params.map(|raw| legacy_raw_json(raw, path)),
+        },
+    ))
+}
+
+fn scene_params(scene: &ccineud_resources::glb::GlbScene) -> Option<&GlbRawJson> {
+    let extras = scene.extras.as_ref()?;
+    if !matches!(extras.kind, GlbRawJsonKind::Object(_)) {
+        return None;
+    }
+    glb_json_field(extras, "params")
+}
+
+fn glb_json_field<'a>(value: &'a GlbRawJson, name: &str) -> Option<&'a GlbRawJson> {
+    match &value.kind {
+        GlbRawJsonKind::Object(fields) => fields
+            .iter()
+            .find(|field| field.name.as_ref() == name)
+            .map(|field| &field.value),
+        _ => None,
+    }
+}
+
+fn glb_json_integer(value: &GlbRawJson, what: &str, path: &str) -> Result<u64, PackError> {
+    let location = model_location(path, value.span);
+    match &value.kind {
+        GlbRawJsonKind::Number(number) if number.is_finite() => {
+            if *number < 0.0 || number.fract() != 0.0 || *number > 9_007_199_254_740_991.0 {
+                Err(at(
+                    &location,
+                    format!("{what} must be a non-negative integer"),
+                ))
+            } else {
+                Ok(*number as u64)
+            }
+        }
+        GlbRawJsonKind::Number(_) => Err(at(&location, format!("{what} must be finite"))),
+        _ => Err(at(&location, format!("{what} must be a number"))),
+    }
+}
+
+fn legacy_raw_json(source: &GlbRawJson, path: &str) -> RawJson {
+    let kind = match &source.kind {
+        GlbRawJsonKind::Null => RawJsonKind::Null,
+        GlbRawJsonKind::Bool(value) => RawJsonKind::Bool(*value),
+        GlbRawJsonKind::Number(value) => RawJsonKind::Number(*value),
+        GlbRawJsonKind::String(value) => RawJsonKind::String(value.clone()),
+        GlbRawJsonKind::Array(items) => RawJsonKind::Array(
+            items
+                .iter()
+                .map(|item| legacy_raw_json(item, path))
+                .collect(),
+        ),
+        GlbRawJsonKind::Object(fields) => RawJsonKind::Object(
+            fields
+                .iter()
+                .map(|field| RawJsonField {
+                    name: field.name.clone(),
+                    location: model_location(path, field.span),
+                    value: legacy_raw_json(&field.value, path),
+                })
+                .collect(),
+        ),
+    };
+    RawJson {
+        location: model_location(path, source.span),
+        kind,
+    }
+}
+
+fn role_key(role: GlbRole) -> &'static str {
+    match role {
+        GlbRole::Port => "port",
+        GlbRole::WaypointIn => "waypoint_in",
+        GlbRole::WaypointOut => "waypoint_out",
+    }
+}
+
+fn node_roles(glb: &Glb, node_index: usize, path: &str) -> Result<Vec<(GlbRole, u32)>, PackError> {
+    let node = &glb.nodes[node_index];
+    let Some(extras) = node.extras.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if !matches!(extras.kind, GlbRawJsonKind::Object(_)) {
+        return Ok(Vec::new());
+    }
+    let mut roles = Vec::new();
+    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
+        let Some(value) = glb_json_field(extras, role_key(role)) else {
+            continue;
+        };
+        let number = glb_json_integer(value, role_key(role), path)?;
+        let index = u32::try_from(number).map_err(|_| {
+            at(
+                &model_location(path, value.span),
+                format!("{} index {number} is too large", role_key(role)),
+            )
+        })?;
+        if index > u32::from(u16::MAX) {
+            return Err(at(
+                &model_location(path, value.span),
+                format!(
+                    "{} index {index} does not fit in a model port id",
+                    role_key(role)
+                ),
+            ));
+        }
+        roles.push((role, index));
+    }
+    Ok(roles)
+}
+
+#[derive(Copy, Clone)]
+struct Mat4 {
+    m: [f64; 16],
+}
+
+impl Mat4 {
+    const IDENTITY: Mat4 = Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+    };
+
+    fn is_finite(&self) -> bool {
+        self.m.iter().all(|value| value.is_finite())
+    }
+
+    fn multiply(&self, rhs: &Mat4) -> Mat4 {
+        let mut result = [0.0f64; 16];
+        for column in 0..4 {
+            for row in 0..4 {
+                let mut sum = 0.0f64;
+                for k in 0..4 {
+                    sum += self.m[k * 4 + row] * rhs.m[column * 4 + k];
+                }
+                result[column * 4 + row] = sum;
+            }
+        }
+        Mat4 { m: result }
+    }
+
+    fn transform_point(&self, point: [f32; 3]) -> [f64; 3] {
+        let x = f64::from(point[0]);
+        let y = f64::from(point[1]);
+        let z = f64::from(point[2]);
+        let m = &self.m;
+        let tx = m[0] * x + m[4] * y + m[8] * z + m[12];
+        let ty = m[1] * x + m[5] * y + m[9] * z + m[13];
+        let tz = m[2] * x + m[6] * y + m[10] * z + m[14];
+        let tw = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if tw == 1.0 {
+            [tx, ty, tz]
+        } else if tw == 0.0 || !tw.is_finite() {
+            [f64::NAN, f64::NAN, f64::NAN]
+        } else {
+            [tx / tw, ty / tw, tz / tw]
+        }
+    }
+}
+
+fn trs_matrix(translation: [f64; 3], rotation: [f64; 4], scale: [f64; 3]) -> Mat4 {
+    let [x, y, z, w] = rotation;
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+    Mat4 {
+        m: [
+            (1.0 - 2.0 * (yy + zz)) * scale[0],
+            (2.0 * (xy + wz)) * scale[0],
+            (2.0 * (xz - wy)) * scale[0],
+            0.0,
+            (2.0 * (xy - wz)) * scale[1],
+            (1.0 - 2.0 * (xx + zz)) * scale[1],
+            (2.0 * (yz + wx)) * scale[1],
+            0.0,
+            (2.0 * (xz + wy)) * scale[2],
+            (2.0 * (yz - wx)) * scale[2],
+            (1.0 - 2.0 * (xx + yy)) * scale[2],
+            0.0,
+            translation[0],
+            translation[1],
+            translation[2],
+            1.0,
+        ],
+    }
+}
+
+fn local_matrix(transform: &GlbTransform) -> Mat4 {
+    match transform {
+        GlbTransform::Matrix(matrix) => Mat4 { m: *matrix },
+        GlbTransform::Trs {
+            translation,
+            rotation,
+            scale,
+        } => {
+            let [x, y, z, w] = *rotation;
+            let norm = (x * x + y * y + z * z + w * w).sqrt();
+            let rotation = if norm == 0.0 || !norm.is_finite() {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [x / norm, y / norm, z / norm, w / norm]
+            };
+            trs_matrix(*translation, rotation, *scale)
+        }
+    }
+}
+
+struct Visit {
+    node: usize,
+    world: Mat4,
+}
+
+fn collect_visits(glb: &Glb, roots: &[usize], path: &str) -> Result<Vec<Visit>, PackError> {
+    enum Task {
+        Enter { node: usize, parent: Mat4 },
+        Exit(usize),
+    }
+    let mut stack: Vec<Task> = Vec::new();
+    for &root in roots.iter().rev() {
+        stack.push(Task::Enter {
+            node: root,
+            parent: Mat4::IDENTITY,
+        });
+    }
+    let mut active = vec![false; glb.nodes.len()];
+    let mut visits_out = Vec::new();
+    let max_visits = glb.nodes.len().saturating_mul(1024).saturating_add(1024);
+    let mut visits = 0usize;
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter { node, parent } => {
+                if active[node] {
+                    return Err(at(
+                        &model_location(path, glb.nodes[node].span),
+                        format!("node graph contains a cycle through node {node}"),
+                    ));
+                }
+                active[node] = true;
+                let data = &glb.nodes[node];
+                let local = local_matrix(&data.transform);
+                let world = parent.multiply(&local);
+                if !world.is_finite() {
+                    return Err(at(
+                        &model_location(path, data.span),
+                        format!("node {node} produces a non-finite world transform"),
+                    ));
+                }
+                visits += 1;
+                if visits > max_visits {
+                    return Err(at(
+                        &model_location(path, data.span),
+                        "node graph expands to too many node instances",
+                    ));
+                }
+                visits_out.push(Visit { node, world });
+                stack.push(Task::Exit(node));
+                for &child in data.children.iter().rev() {
+                    stack.push(Task::Enter {
+                        node: child,
+                        parent: world,
+                    });
+                }
+            }
+            Task::Exit(node) => {
+                active[node] = false;
+            }
+        }
+    }
+    Ok(visits_out)
+}
+
+fn axial_point(point: [f64; 3]) -> [f64; 3] {
+    [point[0], -point[2], point[1]]
+}
+
+fn normalize(value: [f64; 3]) -> Option<[f64; 3]> {
+    let length = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
+    if !length.is_finite() {
+        return None;
+    }
+    if length == 0.0 {
+        return Some([0.0, 0.0, 0.0]);
+    }
+    Some([value[0] / length, value[1] / length, value[2] / length])
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn expand_model(
+    glb: &Glb,
+    scene: &ccineud_resources::glb::GlbScene,
+    path: &str,
+) -> Result<(ModelGeometry, Vec<GlbMarker>), PackError> {
+    let visits = collect_visits(glb, &scene.nodes, path)?;
+    let mut mesh_marker = vec![false; glb.meshes.len()];
+    let mut mesh_render = vec![false; glb.meshes.len()];
+    let mut geometry = ModelGeometry::default();
+    let mut markers = Vec::new();
+    for visit in &visits {
+        let data = &glb.nodes[visit.node];
+        let roles = node_roles(glb, visit.node, path)?;
+        if !roles.is_empty() {
+            if !data.children.is_empty() {
+                return Err(at(
+                    &model_location(path, data.span),
+                    format!("port marker node {} must not have child nodes", visit.node),
+                ));
+            }
+            let Some(mesh_index) = data.mesh else {
+                return Err(at(
+                    &model_location(path, data.span),
+                    format!("port marker node {} does not reference a mesh", visit.node),
+                ));
+            };
+            let mesh = &glb.meshes[mesh_index];
+            if mesh.primitives.len() != 1 {
+                return Err(at(
+                    &model_location(path, data.span),
+                    format!("port marker mesh {mesh_index} must contain exactly one primitive"),
+                ));
+            }
+            let primitive = &mesh.primitives[0];
+            if primitive.mode != GlbPrimitiveMode::LineStrip {
+                return Err(at(
+                    &model_location(path, data.span),
+                    format!("port marker mesh {mesh_index} must have a LINE_STRIP primitive"),
+                ));
+            }
+            let local: Vec<[f32; 3]> = match &primitive.indices {
+                Some(indices) => indices
+                    .iter()
+                    .map(|index| primitive.positions[*index as usize])
+                    .collect(),
+                None => primitive.positions.clone(),
+            };
+            if local.len() != 3 {
+                return Err(at(
+                    &model_location(path, data.span),
+                    format!("port marker mesh {mesh_index} must expand to exactly three vertices"),
+                ));
+            }
+            let mut points = [[0.0f64; 3]; 3];
+            for (slot, vertex) in local.iter().enumerate() {
+                let point = axial_point(visit.world.transform_point(*vertex));
+                if point.iter().any(|value| !value.is_finite()) {
+                    return Err(at(
+                        &model_location(path, data.span),
+                        format!("port marker node {} has a non-finite position", visit.node),
+                    ));
+                }
+                points[slot] = point;
+            }
+            let direction = normalize(sub3(points[2], points[1])).ok_or_else(|| {
+                at(
+                    &model_location(path, data.span),
+                    format!("port marker node {} has a non-finite direction", visit.node),
+                )
+            })?;
+            let normal = normalize(sub3(points[1], points[0])).ok_or_else(|| {
+                at(
+                    &model_location(path, data.span),
+                    format!("port marker node {} has a non-finite normal", visit.node),
+                )
+            })?;
+            if normal == [0.0, 0.0, 0.0] {
+                return Err(at(
+                    &model_location(path, data.span),
+                    format!(
+                        "port marker node {} has a zero-length normal segment",
+                        visit.node
+                    ),
+                ));
+            }
+            let to_f32 = |value: [f64; 3]| -> Result<[f32; 3], PackError> {
+                let converted = [value[0] as f32, value[1] as f32, value[2] as f32];
+                if converted.iter().any(|component| !component.is_finite()) {
+                    Err(at(
+                        &model_location(path, data.span),
+                        format!("port marker node {} has a non-finite value", visit.node),
+                    ))
+                } else {
+                    Ok(converted)
+                }
+            };
+            markers.push(GlbMarker {
+                location: model_location(path, data.span),
+                position: to_f32(points[2])?,
+                normal: to_f32(normal)?,
+                direction: to_f32(direction)?,
+                roles,
+            });
+            mesh_marker[mesh_index] = true;
+            continue;
+        }
+        if let Some(mesh_index) = data.mesh {
+            mesh_render[mesh_index] = true;
+            let mesh = &glb.meshes[mesh_index];
+            for primitive in &mesh.primitives {
+                if primitive.mode == GlbPrimitiveMode::LineStrip {
+                    return Err(at(
+                        &model_location(path, data.span),
+                        format!(
+                            "node {} references LINE_STRIP mesh {mesh_index}; LINE_STRIP is only allowed in port marker meshes",
+                            visit.node
+                        ),
+                    ));
+                }
+                append_primitive(&mut geometry, primitive, &visit.world, path, data.span)?;
+            }
+        }
+    }
+    for (index, mesh) in glb.meshes.iter().enumerate() {
+        if mesh_marker[index] && mesh_render[index] {
+            return Err(at(
+                &model_location(path, mesh.span),
+                format!(
+                    "mesh {index} is used by both port marker nodes and ordinary rendering nodes"
+                ),
+            ));
+        }
+    }
+    Ok((geometry, markers))
+}
+
+fn validate_roles(markers: &[GlbMarker], path: &str) -> Result<(), PackError> {
+    let mut in_count = 0usize;
+    let mut out_count = 0usize;
+    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
+        let mut seen: BTreeMap<u32, &Location> = BTreeMap::new();
+        for marker in markers {
+            for (assigned_role, index) in &marker.roles {
+                if *assigned_role != role {
+                    continue;
+                }
+                if seen.insert(*index, &marker.location).is_some() {
+                    return Err(at(
+                        &marker.location,
+                        format!("duplicate {} role index {index}", role_key(role)),
+                    ));
+                }
+            }
+        }
+        for (expected, (index, location)) in seen.iter().enumerate() {
+            if *index as usize != expected {
+                return Err(at(
+                    location,
+                    format!(
+                        "{} role indices must be contiguous from 0; expected {expected}, found {index}",
+                        role_key(role)
+                    ),
+                ));
+            }
+        }
+        match role {
+            GlbRole::WaypointIn => in_count = seen.len(),
+            GlbRole::WaypointOut => out_count = seen.len(),
+            GlbRole::Port => {}
+        }
+    }
+    if in_count != out_count {
+        let location = markers
+            .first()
+            .map(|marker| marker.location.clone())
+            .unwrap_or_else(|| pack_location(path));
+        return Err(at(
+            &location,
+            format!(
+                "waypoint_in and waypoint_out roles must have the same count ({in_count} vs {out_count})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn append_primitive(
+    geometry: &mut ModelGeometry,
+    primitive: &GlbPrimitive,
+    world: &Mat4,
+    path: &str,
+    node_span: SourceSpan,
+) -> Result<(), PackError> {
+    if primitive.positions.is_empty() {
+        return Ok(());
+    }
+    let sequence_count = primitive
+        .indices
+        .as_ref()
+        .map_or(primitive.positions.len(), |indices| indices.len());
+    if sequence_count == 0 {
+        return Ok(());
+    }
+    let mut transformed = Vec::with_capacity(primitive.positions.len());
+    for &position in &primitive.positions {
+        let world_point = world.transform_point(position);
+        let x = world_point[0] as f32;
+        let y = -world_point[2] as f32;
+        let z = world_point[1] as f32;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(at(
+                &model_location(path, node_span),
+                "transformed geometry contains a non-finite coordinate",
+            ));
+        }
+        transformed.push([x, y, z]);
+    }
+    match primitive.mode {
+        GlbPrimitiveMode::Triangles => {
+            if let Some(indices) = &primitive.indices {
+                for triangle in indices.chunks_exact(3) {
+                    geometry
+                        .triangles
+                        .push(ccineud_resources::geometry::Triangle {
+                            corners: [
+                                transformed[triangle[0] as usize],
+                                transformed[triangle[1] as usize],
+                                transformed[triangle[2] as usize],
+                            ],
+                            color: primitive.color,
+                        });
+                }
+            } else {
+                for corners in transformed.chunks_exact(3) {
+                    geometry
+                        .triangles
+                        .push(ccineud_resources::geometry::Triangle {
+                            corners: [corners[0], corners[1], corners[2]],
+                            color: primitive.color,
+                        });
+                }
+            }
+        }
+        GlbPrimitiveMode::Lines => {
+            if let Some(indices) = &primitive.indices {
+                for pair in indices.chunks_exact(2) {
+                    geometry
+                        .lines
+                        .push(ccineud_resources::geometry::LineSegment {
+                            from: transformed[pair[0] as usize],
+                            to: transformed[pair[1] as usize],
+                            color: primitive.color,
+                        });
+                }
+            } else {
+                for pair in transformed.chunks_exact(2) {
+                    geometry
+                        .lines
+                        .push(ccineud_resources::geometry::LineSegment {
+                            from: pair[0],
+                            to: pair[1],
+                            color: primitive.color,
+                        });
+                }
+            }
+        }
+        GlbPrimitiveMode::LineStrip => {
+            return Err(at(
+                &model_location(path, node_span),
+                "LINE_STRIP primitives are only allowed in port marker meshes",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn build_models(
     annotations: &[(Box<str>, GlbAnnotation)],
     geometries: &Registry<ModelGeometry>,
 ) -> Result<Registry<Model3DDef>, PackError> {
     let mut builder = RegistryBuilder::with_capacity(annotations.len());
     for (key, annotation) in annotations {
-        let geometry = geometries.find(key).ok_or_else(|| {
-            PackError::new(format!("`{key}`: 3D model has no matching model geometry"))
-        })?;
+        let geometry = geometries
+            .find(key)
+            .map(|id| RegistryId::<ModelGeometrySlot>::new(id.index()))
+            .ok_or_else(|| {
+                PackError::new(format!("`{key}`: 3D model has no matching model geometry"))
+            })?;
         let params = raw_params(annotation.params.as_ref(), key)?;
         let port_defs: Vec<ModelPort> = annotation
             .markers
@@ -972,7 +1677,9 @@ pub(crate) fn build_models(
             waypoint_ports.push((ModelPortId::new(input), ModelPortId::new(output)));
         }
         let bounds: BoundingBox = model_bounds(
-            geometries.get(geometry).expect("geometry slot resolves"),
+            geometries
+                .get(RegistryId::new(geometry.index()))
+                .expect("geometry slot resolves"),
             &port_defs,
         )
         .map_err(|message| PackError::new(format!("`{key}`: {message}")))?;
@@ -995,7 +1702,6 @@ pub(crate) fn build_models(
 
 #[cfg(test)]
 mod tests {
-    use ccineud_resources::annotation::RawJsonField;
     use ccineud_resources::registry::RegistryBuilder;
     use ccineud_resources::svg::parse_svg_annotation;
     use ccineud_util::math::Vec2;
@@ -1182,8 +1888,8 @@ mod tests {
         }
     }
 
-    fn marker(port: u32) -> ccineud_resources::annotation::GlbMarker {
-        ccineud_resources::annotation::GlbMarker {
+    fn marker(port: u32) -> GlbMarker {
+        GlbMarker {
             location: location(1),
             position: [1.0, 2.0, 3.0],
             normal: [1.0, 0.0, 0.0],
@@ -1193,7 +1899,7 @@ mod tests {
     }
 
     fn build_model_from_annotation(
-        annotation: ccineud_resources::annotation::GlbAnnotation,
+        annotation: GlbAnnotation,
     ) -> Result<crate::registry::model::Model3DDef, ccineud_resources::error::PackError> {
         let mut geometries = RegistryBuilder::new();
         geometries.add("test", ModelGeometry::default());
@@ -1212,7 +1918,7 @@ mod tests {
                 ("typ", raw_string("bool")),
             ])]),
         };
-        let model = build_model_from_annotation(ccineud_resources::annotation::GlbAnnotation {
+        let model = build_model_from_annotation(GlbAnnotation {
             markers: vec![marker(0), marker(1)],
             params: Some(params),
         })
@@ -1234,13 +1940,11 @@ mod tests {
                     ("typ", raw_string(typ)),
                 ])]),
             };
-            assert!(
-                build_model_from_annotation(ccineud_resources::annotation::GlbAnnotation {
-                    markers: Vec::new(),
-                    params: Some(params),
-                })
-                .is_err()
-            );
+            assert!(build_model_from_annotation(GlbAnnotation {
+                markers: Vec::new(),
+                params: Some(params),
+            })
+            .is_err());
         }
         let duplicate = RawJson {
             location: location(1),
@@ -1255,12 +1959,10 @@ mod tests {
                 ]),
             ]),
         };
-        assert!(
-            build_model_from_annotation(ccineud_resources::annotation::GlbAnnotation {
-                markers: Vec::new(),
-                params: Some(duplicate),
-            })
-            .is_err()
-        );
+        assert!(build_model_from_annotation(GlbAnnotation {
+            markers: Vec::new(),
+            params: Some(duplicate),
+        })
+        .is_err());
     }
 }

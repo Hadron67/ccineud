@@ -7,8 +7,9 @@ use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
 use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::{
-    collect_registry_entries, load_registry_checked, read_registry_key, Registry, RegistryCodec,
-    RegistryContext, RegistryId, RegistryResolveError, RegistryTableIds, RegistryType,
+    collect_registry_entries, load_registry_checked, read_registry_key, Registry, RegistryBuilder,
+    RegistryCodec, RegistryContext, RegistryId, RegistryResolveError, RegistryTableIds,
+    RegistryType,
 };
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::{Rect, Vec2};
@@ -17,7 +18,7 @@ use crate::expression::{Expected, ParamSource, Scope, ScopeView, Type, Variable}
 use crate::math::{BoundingBox, Vec3};
 use crate::registry::element::{ElementDef, ElementMeta};
 use crate::registry::line::LineDef;
-use crate::registry::model::{Model3DDef, ModelPort};
+use crate::registry::model::{Model3DDef, ModelGeometrySlot, ModelPort};
 use crate::registry::param::ParamDef;
 use crate::registry::symbol::{OneLineModelDef, SymbolPort};
 use crate::registry::tag::TagDef;
@@ -256,11 +257,11 @@ impl RegistryCodec<SymbolShape> for ResourceContext {
     }
 }
 
-impl RegistryCodec<ModelGeometry> for ResourceContext {
+impl RegistryCodec<ModelGeometrySlot> for ResourceContext {
     fn decode_registry_id<D: Decoder>(
         &self,
         decoder: &mut D,
-    ) -> Result<RegistryId<ModelGeometry>, CodecError<D::Source>> {
+    ) -> Result<RegistryId<ModelGeometrySlot>, CodecError<D::Source>> {
         resolve_registry_id(self.ids.model_geometry.as_ref(), decoder)
     }
 }
@@ -608,9 +609,20 @@ pub fn decode_resource_pack(
     let meta_keys = keys_from_entries(&meta_entries);
 
     let shapes = load_directory_assets::<SymbolShape>(loader, shape_node)?;
-    let geometries = load_directory_assets::<ModelGeometry>(loader, geometry_node)?;
+    let models =
+        load_directory_assets::<crate::resource_models::GlbModelFile>(loader, geometry_node)?;
     let shape_keys: Vec<Box<str>> = shapes.registry.keys().map(Box::from).collect();
-    let geometry_keys: Vec<Box<str>> = geometries.registry.keys().map(Box::from).collect();
+    let mut geometry_builder = RegistryBuilder::with_capacity(models.registry.len());
+    for (id, file) in models.registry.iter() {
+        geometry_builder.add(
+            models.registry.key_of(id).expect("registry id has a key"),
+            file.geometry.clone(),
+        );
+    }
+    let geometries = geometry_builder
+        .finish()
+        .map_err(|error| loader.error(geometry_node, error.to_string()))?;
+    let geometry_keys: Vec<Box<str>> = geometries.keys().map(Box::from).collect();
 
     let ids = ResourceTables {
         l10n: Some(RegistryTableIds::new("l10n", &l10n_keys)),
@@ -621,12 +633,11 @@ pub fn decode_resource_pack(
         one_line_model: Some(RegistryTableIds::new("one_line_model", &shape_keys)),
     };
     ctx.set_ids(ids);
-    ctx.model_geometry = Some(geometries.registry.clone());
+    ctx.model_geometry = Some(geometries.clone());
 
     let l10n =
         load_registry_checked::<ResourceContext, L10nKey>(loader, l10n_node, ctx, &l10n_keys)?;
-    let model =
-        crate::resource_models::build_models(&geometries.annotations, &geometries.registry)?;
+    let model = crate::resource_models::build_models(&models.annotations, &geometries)?;
     let (one_line_model, symbol_shape) = crate::resource_models::build_one_line_models(
         &shapes.annotations,
         &shapes.registry,

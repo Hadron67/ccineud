@@ -2,6 +2,15 @@
 
 use std::fmt;
 
+/// A byte range inside one source file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceSpan {
+    /// 0-based byte offset of the first byte.
+    pub start: usize,
+    /// Length of the range in bytes.
+    pub length: usize,
+}
+
 /// One position in a YAML file of the archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
