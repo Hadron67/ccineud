@@ -24,7 +24,6 @@
 //! the owning element definition's parameter by name and type.
 
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
-use ccineud_resources::geometry::ModelGeometry;
 use ccineud_resources::registry::{RegistryId, RegistryType};
 use ccineud_util::str::Str;
 
@@ -74,13 +73,24 @@ impl ModelPortId {
     }
 }
 
+/// Registry identity of one expanded geometry table slot.
+///
+/// The geometry value type is not a content-table type; this temporary marker
+/// keeps the legacy table handle encodable until models embed their geometry.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ModelGeometrySlot;
+
+impl RegistryType for ModelGeometrySlot {
+    const TYPE_NAME: &'static str = "ModelGeometry";
+}
+
 /// One 3D model metadata entry.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 #[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct Model3DDef {
     /// Geometry table slot of this model's expanded mesh.
-    pub geometry: RegistryId<ModelGeometry>,
+    pub geometry: RegistryId<ModelGeometrySlot>,
     /// Attachment points referenced by `external_ports` and `waypoint_ports`.
     pub port_defs: Vec<ModelPort>,
     /// Model port of each external port, in terminal order.

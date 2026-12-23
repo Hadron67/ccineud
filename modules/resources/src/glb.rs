@@ -1,34 +1,21 @@
-//! Read-only glTF 2.0 binary (GLB) loading into expanded model geometry and
-//! raw port annotations.
+//! Read-only glTF 2.0 binary (GLB) parsing into full syntax, source-coordinate
+//! geometry and file-relative positions.
 //!
-//! Only the subset used by ccineud models is accepted: a single embedded
-//! buffer, dense accessors with standard positive component types, triangle
-//! (`TRIANGLES`), line (`LINES`) and marker (`LINE_STRIP`) primitives, flat
-//! base colours and a default scene whose node graph is expanded into
-//! model-local geometry. Errors carry the archive path and either the GLB byte
-//! offset or the JSON line and column.
+//! Only the subset representable by the generic geometry IR is accepted: a
+//! single embedded buffer, dense accessors with standard positive component
+//! types, flat base colours and triangle (`TRIANGLES`), line (`LINES`) and line
+//! strip (`LINE_STRIP`) primitives. Primitive modes the IR cannot represent
+//! (points, line loops, triangle strips and triangle fans) are rejected with
+//! their file position.
 //!
-//! Port markers are nodes reachable from the default scene whose `extras`
-//! contain one or more of the role keys `port`, `waypoint_in` and
-//! `waypoint_out` with non-negative integer values. A marker node must have no
-//! children and must reference a mesh containing exactly one `LINE_STRIP`
-//! primitive with exactly three expanded vertices. The three points are
-//! `v0 = position - direction - normal`, `v1 = position - direction` and
-//! `v2 = position`: the last vertex is the attachment position, the last
-//! segment gives the direction and the first segment gives the normal. Both
-//! directions are transformed by the linear part of the node world transform
-//! and the `(x, y, z) -> (x, -z, y)` glTF-to-game axis conversion, then
-//! normalized; a zero-length direction means unconstrained, while a
-//! zero-length normal is an error. Marker meshes are excluded from the
-//! expanded [`ModelGeometry`] and may not be shared with ordinary nodes.
-//!
-//! The default scene object's `extras.params` entry is retained verbatim as raw
-//! JSON for the content layer, which validates parameter names and types.
-//! Other scene `extras` keys and all other object `extras` are ignored.
+//! The result keeps the complete supported syntax: every scene with its full
+//! `extras`, every node with its children, local transform, mesh reference and
+//! full `extras`, and every mesh primitive with its mode, vertices, indices,
+//! colour and position. Nodes are not traversed, the default scene is not
+//! required and no world transform or axis conversion is applied; geometry is
+//! emitted in source coordinates for every mesh.
 
-use crate::annotation::{GlbAnnotation, GlbMarker, GlbRole, RawJson, RawJsonField, RawJsonKind};
-use crate::asset::ResourceAsset;
-use crate::error::{Location, PackError};
+use crate::error::ParseError;
 use crate::geometry::{LineSegment, ModelGeometry, Triangle};
 use ccineud_util::math::Rgba;
 
@@ -36,22 +23,144 @@ const GLB_MAGIC: &[u8; 4] = b"glTF";
 const CHUNK_TYPE_JSON: u32 = 0x4E4F534A;
 const CHUNK_TYPE_BIN: u32 = 0x004E4942;
 
-/// Parses one GLB model file whose archive path is `path`.
-pub fn parse_model_geometry(bytes: &[u8], path: &str) -> Result<ModelGeometry, PackError> {
-    Ok(parse_glb_annotation(bytes, path)?.0)
+/// One raw JSON value with the file position of its syntax.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawJson {
+    /// Zero-based byte offset of the value in the file.
+    pub offset: usize,
+    /// Value payload.
+    pub kind: RawJsonKind,
 }
 
-/// Parses one GLB model file into its rendering geometry and raw annotation.
-pub fn parse_glb_annotation(
-    bytes: &[u8],
-    path: &str,
-) -> Result<(ModelGeometry, GlbAnnotation), PackError> {
-    let container = parse_container(bytes, path)?;
-    let json_text = decode_json_chunk(container.json, path)?;
-    let doc = parse_json(json_text, path)?;
+/// Payload of one [`RawJson`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum RawJsonKind {
+    /// `null`.
+    Null,
+    /// Boolean.
+    Bool(bool),
+    /// Finite JSON number.
+    Number(f64),
+    /// JSON string.
+    String(Box<str>),
+    /// JSON array.
+    Array(Vec<RawJson>),
+    /// JSON object with keys in source order.
+    Object(Vec<RawJsonField>),
+}
+
+/// One key/value pair of a raw JSON object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawJsonField {
+    /// Key text.
+    pub name: Box<str>,
+    /// Zero-based byte offset of the value in the file.
+    pub offset: usize,
+    /// Field value.
+    pub value: RawJson,
+}
+
+/// One scene of a parsed GLB file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbScene {
+    /// Root node indices of the scene, in source order.
+    pub nodes: Vec<usize>,
+    /// Complete `extras` value, when present.
+    pub extras: Option<RawJson>,
+    /// Zero-based byte offset of the scene object in the file.
+    pub offset: usize,
+}
+
+/// Local transform of one node, in source syntax.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GlbTransform {
+    /// Column-major 4x4 matrix.
+    Matrix([f64; 16]),
+    /// Translation, rotation quaternion and scale.
+    Trs {
+        /// Translation vector.
+        translation: [f64; 3],
+        /// Rotation quaternion in `(x, y, z, w)` order.
+        rotation: [f64; 4],
+        /// Scale vector.
+        scale: [f64; 3],
+    },
+}
+
+/// One node of a parsed GLB file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbNode {
+    /// Referenced mesh index, when the node has a mesh.
+    pub mesh: Option<usize>,
+    /// Child node indices, in source order.
+    pub children: Vec<usize>,
+    /// Local transform of the node.
+    pub transform: GlbTransform,
+    /// Complete `extras` value, when present.
+    pub extras: Option<RawJson>,
+    /// Zero-based byte offset of the node object in the file.
+    pub offset: usize,
+}
+
+/// One mesh primitive after accessor expansion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbPrimitive {
+    /// Primitive mode.
+    pub mode: GlbPrimitiveMode,
+    /// Source vertex positions.
+    pub positions: Vec<[f32; 3]>,
+    /// Index sequence, when present.
+    pub indices: Option<Vec<u32>>,
+    /// Flat primitive colour.
+    pub color: Rgba,
+    /// Zero-based byte offset of the primitive object in the file.
+    pub offset: usize,
+}
+
+/// Primitive mode representable by [`ModelGeometry`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GlbPrimitiveMode {
+    /// Independent triangles.
+    Triangles,
+    /// Independent line segments.
+    Lines,
+    /// A connected sequence of line segments.
+    LineStrip,
+}
+
+/// One mesh of a parsed GLB file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbMesh {
+    /// Primitives in source order.
+    pub primitives: Vec<GlbPrimitive>,
+    /// Zero-based byte offset of the mesh object in the file.
+    pub offset: usize,
+}
+
+/// One parsed GLB file: the complete supported syntax, its source-coordinate
+/// geometry and file-relative positions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Glb {
+    /// All scenes, in source order.
+    pub scenes: Vec<GlbScene>,
+    /// Index of the default scene (`scene`), when present.
+    pub default_scene: Option<usize>,
+    /// All nodes, in source order.
+    pub nodes: Vec<GlbNode>,
+    /// All meshes, in source order.
+    pub meshes: Vec<GlbMesh>,
+    /// Source-coordinate geometry of every mesh primitive.
+    pub geometry: ModelGeometry,
+}
+
+/// Parses one GLB file from its bytes.
+pub fn parse(bytes: &[u8]) -> Result<Glb, ParseError> {
+    let container = parse_container(bytes)?;
+    let json_text = decode_json_chunk(container.json, container.json_offset)?;
+    let doc = parse_json(json_text, container.json_offset)?;
     let root = doc.root;
     let ctx = Context {
-        path,
+        base: container.json_offset,
         json_text,
         doc: &doc,
         bin: container.bin,
@@ -73,47 +182,40 @@ pub fn parse_glb_annotation(
     let materials = parse_materials(&ctx)?;
     let meshes = parse_meshes(&ctx, &accessors, &views, &materials)?;
     let nodes = parse_nodes(&ctx, meshes.len())?;
-    let scene = parse_default_scene(&ctx, nodes.len())?;
-    let params = scene_params(&ctx, scene.scene);
-    let (geometry, markers) = expand_model(&ctx, &nodes, &meshes, &scene.roots)?;
-    validate_roles(&ctx, &markers)?;
-    Ok((geometry, GlbAnnotation { markers, params }))
-}
-
-impl ResourceAsset for ModelGeometry {
-    const EXTENSION: &'static str = ".glb";
-    type Annotation = GlbAnnotation;
-
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, Self::Annotation), PackError> {
-        parse_glb_annotation(bytes, path)
-    }
+    let (scenes, default_scene) = parse_scenes(&ctx, nodes.len())?;
+    let geometry = source_geometry(&meshes);
+    Ok(Glb {
+        scenes,
+        default_scene,
+        nodes,
+        meshes,
+        geometry,
+    })
 }
 
 struct Container<'a> {
     json: &'a [u8],
     bin: Option<&'a [u8]>,
+    json_offset: usize,
 }
 
-fn binary_error(path: &str, offset: usize, message: impl Into<Box<str>>) -> PackError {
-    let message = message.into();
-    PackError::new(format!("{message} at offset {offset}")).at(Location {
-        file: Box::from(path),
-        line: 1,
-        column: 1,
-    })
+fn binary_error(offset: usize, message: impl Into<Box<str>>) -> ParseError {
+    ParseError {
+        offset,
+        message: message.into(),
+    }
 }
 
-fn parse_container<'a>(bytes: &'a [u8], path: &str) -> Result<Container<'a>, PackError> {
+fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, ParseError> {
     if bytes.len() < 12 {
-        return Err(binary_error(path, 0, "truncated GLB header"));
+        return Err(binary_error(0, "truncated GLB header"));
     }
     if &bytes[0..4] != GLB_MAGIC {
-        return Err(binary_error(path, 0, "invalid GLB magic (expected `glTF`)"));
+        return Err(binary_error(0, "invalid GLB magic (expected `glTF`)"));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if version != 2 {
         return Err(binary_error(
-            path,
             4,
             format!("unsupported GLB version {version} (expected 2)"),
         ));
@@ -121,7 +223,6 @@ fn parse_container<'a>(bytes: &'a [u8], path: &str) -> Result<Container<'a>, Pac
     let declared_length = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     if declared_length != bytes.len() {
         return Err(binary_error(
-            path,
             8,
             format!(
                 "GLB header length {declared_length} does not match file length {}",
@@ -132,10 +233,11 @@ fn parse_container<'a>(bytes: &'a [u8], path: &str) -> Result<Container<'a>, Pac
     let mut position = 12usize;
     let mut json: Option<&[u8]> = None;
     let mut bin: Option<&[u8]> = None;
+    let mut json_offset = None;
     let mut first_chunk = true;
     while position < bytes.len() {
         if bytes.len() - position < 8 {
-            return Err(binary_error(path, position, "truncated GLB chunk header"));
+            return Err(binary_error(position, "truncated GLB chunk header"));
         }
         let chunk_length = u32::from_le_bytes([
             bytes[position],
@@ -153,21 +255,15 @@ fn parse_container<'a>(bytes: &'a [u8], path: &str) -> Result<Container<'a>, Pac
         let data_start = chunk_header + 8;
         if chunk_length % 4 != 0 {
             return Err(binary_error(
-                path,
                 chunk_header,
                 format!("GLB chunk length {chunk_length} is not 4-byte aligned"),
             ));
         }
         let Some(data_end) = data_start.checked_add(chunk_length) else {
-            return Err(binary_error(
-                path,
-                chunk_header,
-                "GLB chunk length overflows",
-            ));
+            return Err(binary_error(chunk_header, "GLB chunk length overflows"));
         };
         if data_end > bytes.len() {
             return Err(binary_error(
-                path,
                 chunk_header,
                 format!("GLB chunk of {chunk_length} bytes extends beyond the end of the file"),
             ));
@@ -175,26 +271,25 @@ fn parse_container<'a>(bytes: &'a [u8], path: &str) -> Result<Container<'a>, Pac
         match chunk_type {
             CHUNK_TYPE_JSON => {
                 if json.is_some() {
-                    return Err(binary_error(path, chunk_header + 4, "duplicate JSON chunk"));
+                    return Err(binary_error(chunk_header + 4, "duplicate JSON chunk"));
                 }
                 if !first_chunk {
                     return Err(binary_error(
-                        path,
                         chunk_header + 4,
                         "the JSON chunk must be the first GLB chunk",
                     ));
                 }
                 json = Some(&bytes[data_start..data_end]);
+                json_offset = Some(data_start);
             }
             CHUNK_TYPE_BIN => {
                 if bin.is_some() {
-                    return Err(binary_error(path, chunk_header + 4, "duplicate BIN chunk"));
+                    return Err(binary_error(chunk_header + 4, "duplicate BIN chunk"));
                 }
                 bin = Some(&bytes[data_start..data_end]);
             }
             other => {
                 return Err(binary_error(
-                    path,
                     chunk_header + 4,
                     format!("unknown GLB chunk type 0x{other:08X}"),
                 ));
@@ -204,21 +299,24 @@ fn parse_container<'a>(bytes: &'a [u8], path: &str) -> Result<Container<'a>, Pac
         position = data_end;
     }
     let Some(json) = json else {
-        return Err(binary_error(path, 12, "GLB has no JSON chunk"));
+        return Err(binary_error(12, "GLB has no JSON chunk"));
     };
-    Ok(Container { json, bin })
+    Ok(Container {
+        json,
+        bin,
+        json_offset: json_offset.expect("the JSON chunk records its offset"),
+    })
 }
 
-fn decode_json_chunk<'a>(chunk: &'a [u8], path: &str) -> Result<&'a str, PackError> {
+fn decode_json_chunk<'a>(chunk: &'a [u8], json_offset: usize) -> Result<&'a str, ParseError> {
     match std::str::from_utf8(chunk) {
         Ok(text) => Ok(text),
         Err(error) => {
             let valid = error.valid_up_to();
-            let prefix = std::str::from_utf8(&chunk[..valid]).unwrap_or("");
-            Err(PackError::new(format!(
-                "GLB JSON chunk is not valid UTF-8 (invalid byte at chunk offset {valid})"
+            Err(binary_error(
+                json_offset + valid,
+                "GLB JSON chunk is not valid UTF-8",
             ))
-            .at(text_location(path, prefix, valid)))
         }
     }
 }
@@ -242,32 +340,11 @@ enum JsonKind {
     Object(Vec<(String, usize)>),
 }
 
-fn text_location(path: &str, text: &str, offset: usize) -> Location {
-    let mut offset = offset.min(text.len());
-    while offset > 0 && !text.is_char_boundary(offset) {
-        offset -= 1;
+fn json_error(base: usize, _text: &str, offset: usize, message: impl Into<Box<str>>) -> ParseError {
+    ParseError {
+        offset: base + offset,
+        message: message.into(),
     }
-    let mut line = 1u32;
-    let mut line_start = 0usize;
-    for (index, byte) in text.as_bytes().iter().enumerate() {
-        if index >= offset {
-            break;
-        }
-        if *byte == b'\n' {
-            line += 1;
-            line_start = index + 1;
-        }
-    }
-    let column = text[line_start..offset].chars().count() + 1;
-    Location {
-        file: Box::from(path),
-        line,
-        column: column as u32,
-    }
-}
-
-fn json_error(path: &str, text: &str, offset: usize, message: impl Into<Box<str>>) -> PackError {
-    PackError::new(message).at(text_location(path, text, offset))
 }
 
 fn skip_whitespace(bytes: &[u8], position: &mut usize) {
@@ -313,7 +390,7 @@ enum ParseAction {
     Fail(&'static str),
 }
 
-fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
+fn parse_json(text: &str, base: usize) -> Result<JsonDoc, ParseError> {
     let bytes = text.as_bytes();
     let mut position = 0usize;
     let mut nodes: Vec<JsonNode> = Vec::new();
@@ -330,7 +407,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
                 }) => {
                     let Some((key, key_offset)) = pending_key.take() else {
                         return Err(json_error(
-                            path,
+                            base,
                             text,
                             position,
                             "internal JSON parser error: object value without key",
@@ -338,7 +415,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
                     };
                     if entries.iter().any(|(existing, _)| existing == &key) {
                         return Err(json_error(
-                            path,
+                            base,
                             text,
                             key_offset,
                             format!("duplicate object key `{key}`"),
@@ -350,7 +427,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
                     skip_whitespace(bytes, &mut position);
                     if position != bytes.len() {
                         return Err(json_error(
-                            path,
+                            base,
                             text,
                             position,
                             "trailing characters after JSON value",
@@ -364,7 +441,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
         if stack.is_empty() {
             if position >= bytes.len() {
                 return Err(json_error(
-                    path,
+                    base,
                     text,
                     position,
                     "unexpected end of JSON input",
@@ -373,7 +450,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
             parse_value(
                 bytes,
                 text,
-                path,
+                base,
                 &mut position,
                 &mut nodes,
                 &mut stack,
@@ -480,7 +557,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
                 parse_value(
                     bytes,
                     text,
-                    path,
+                    base,
                     &mut position,
                     &mut nodes,
                     &mut stack,
@@ -489,7 +566,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
             }
             ParseAction::ReadKey => {
                 let key_offset = position;
-                let key = parse_json_string(bytes, text, path, &mut position)?;
+                let key = parse_json_string(bytes, text, base, &mut position)?;
                 if let Some(Frame::Object {
                     pending_key, state, ..
                 }) = stack.last_mut()
@@ -501,7 +578,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
             ParseAction::CloseArray => {
                 let Some(Frame::Array { start, items, .. }) = stack.pop() else {
                     return Err(json_error(
-                        path,
+                        base,
                         text,
                         position,
                         "internal JSON parser error: array frame mismatch",
@@ -518,7 +595,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
             ParseAction::CloseObject => {
                 let Some(Frame::Object { start, entries, .. }) = stack.pop() else {
                     return Err(json_error(
-                        path,
+                        base,
                         text,
                         position,
                         "internal JSON parser error: object frame mismatch",
@@ -533,7 +610,7 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
                 pending = Some(id);
             }
             ParseAction::Fail(message) => {
-                return Err(json_error(path, text, position, message));
+                return Err(json_error(base, text, position, message));
             }
         }
     }
@@ -542,15 +619,15 @@ fn parse_json(text: &str, path: &str) -> Result<JsonDoc, PackError> {
 fn parse_value(
     bytes: &[u8],
     text: &str,
-    path: &str,
+    base: usize,
     position: &mut usize,
     nodes: &mut Vec<JsonNode>,
     stack: &mut Vec<Frame>,
     pending: &mut Option<usize>,
-) -> Result<(), PackError> {
+) -> Result<(), ParseError> {
     if *position >= bytes.len() {
         return Err(json_error(
-            path,
+            base,
             text,
             *position,
             "unexpected end of JSON input",
@@ -576,7 +653,7 @@ fn parse_value(
             });
         }
         b'"' => {
-            let value = parse_json_string(bytes, text, path, position)?;
+            let value = parse_json_string(bytes, text, base, position)?;
             let id = nodes.len();
             nodes.push(JsonNode {
                 kind: JsonKind::String(value),
@@ -585,27 +662,27 @@ fn parse_value(
             *pending = Some(id);
         }
         b't' => {
-            expect_literal(bytes, text, path, position, b"true")?;
+            expect_literal(bytes, text, base, position, b"true")?;
             push_scalar(nodes, pending, JsonKind::Bool(true), start);
         }
         b'f' => {
-            expect_literal(bytes, text, path, position, b"false")?;
+            expect_literal(bytes, text, base, position, b"false")?;
             push_scalar(nodes, pending, JsonKind::Bool(false), start);
         }
         b'n' => {
-            expect_literal(bytes, text, path, position, b"null")?;
+            expect_literal(bytes, text, base, position, b"null")?;
             push_scalar(nodes, pending, JsonKind::Null, start);
         }
         b'-' | b'0'..=b'9' => {
-            let value = parse_json_number(bytes, text, path, position)?;
+            let value = parse_json_number(bytes, text, base, position)?;
             push_scalar(nodes, pending, JsonKind::Number(value), start);
         }
         b']' | b'}' => {
-            return Err(json_error(path, text, start, "unexpected closing bracket"));
+            return Err(json_error(base, text, start, "unexpected closing bracket"));
         }
         b',' | b':' => {
             return Err(json_error(
-                path,
+                base,
                 text,
                 start,
                 "unexpected `,` or `:` in JSON value",
@@ -614,7 +691,7 @@ fn parse_value(
         _ => {
             let ch = text[start..].chars().next().unwrap_or('?');
             return Err(json_error(
-                path,
+                base,
                 text,
                 start,
                 format!("unexpected character `{ch}` in JSON"),
@@ -638,14 +715,14 @@ fn push_scalar(
 fn expect_literal(
     bytes: &[u8],
     text: &str,
-    path: &str,
+    base: usize,
     position: &mut usize,
     word: &[u8],
-) -> Result<(), PackError> {
+) -> Result<(), ParseError> {
     let start = *position;
     if !bytes[start..].starts_with(word) {
         return Err(json_error(
-            path,
+            base,
             text,
             start,
             format!(
@@ -656,7 +733,7 @@ fn expect_literal(
     }
     let end = start + word.len();
     if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-        return Err(json_error(path, text, start, "invalid literal"));
+        return Err(json_error(base, text, start, "invalid literal"));
     }
     *position = end;
     Ok(())
@@ -665,22 +742,22 @@ fn expect_literal(
 fn parse_json_number(
     bytes: &[u8],
     text: &str,
-    path: &str,
+    base: usize,
     position: &mut usize,
-) -> Result<f64, PackError> {
+) -> Result<f64, ParseError> {
     let start = *position;
     if bytes[*position] == b'-' {
         *position += 1;
     }
     if *position >= bytes.len() {
-        return Err(json_error(path, text, start, "invalid number"));
+        return Err(json_error(base, text, start, "invalid number"));
     }
     match bytes[*position] {
         b'0' => {
             *position += 1;
             if *position < bytes.len() && bytes[*position].is_ascii_digit() {
                 return Err(json_error(
-                    path,
+                    base,
                     text,
                     *position,
                     "invalid number: leading zeros are not allowed",
@@ -692,13 +769,13 @@ fn parse_json_number(
                 *position += 1;
             }
         }
-        _ => return Err(json_error(path, text, start, "invalid number")),
+        _ => return Err(json_error(base, text, start, "invalid number")),
     }
     if *position < bytes.len() && bytes[*position] == b'.' {
         *position += 1;
         if *position >= bytes.len() || !bytes[*position].is_ascii_digit() {
             return Err(json_error(
-                path,
+                base,
                 text,
                 start,
                 "invalid number: expected digits after decimal point",
@@ -715,7 +792,7 @@ fn parse_json_number(
         }
         if *position >= bytes.len() || !bytes[*position].is_ascii_digit() {
             return Err(json_error(
-                path,
+                base,
                 text,
                 start,
                 "invalid number: expected digits in exponent",
@@ -727,24 +804,24 @@ fn parse_json_number(
     }
     text[start..*position]
         .parse::<f64>()
-        .map_err(|_| json_error(path, text, start, "invalid number"))
+        .map_err(|_| json_error(base, text, start, "invalid number"))
 }
 
 fn parse_json_string(
     bytes: &[u8],
     text: &str,
-    path: &str,
+    base: usize,
     position: &mut usize,
-) -> Result<String, PackError> {
+) -> Result<String, ParseError> {
     let start = *position;
     if *position >= bytes.len() || bytes[*position] != b'"' {
-        return Err(json_error(path, text, start, "expected a JSON string"));
+        return Err(json_error(base, text, start, "expected a JSON string"));
     }
     *position += 1;
     let mut out = String::new();
     loop {
         if *position >= bytes.len() {
-            return Err(json_error(path, text, start, "unterminated JSON string"));
+            return Err(json_error(base, text, start, "unterminated JSON string"));
         }
         let byte = bytes[*position];
         match byte {
@@ -756,7 +833,7 @@ fn parse_json_string(
                 *position += 1;
                 if *position >= bytes.len() {
                     return Err(json_error(
-                        path,
+                        base,
                         text,
                         start,
                         "unterminated escape sequence",
@@ -774,7 +851,7 @@ fn parse_json_string(
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let quad = parse_hex_quad(bytes, text, path, *position, start)?;
+                        let quad = parse_hex_quad(bytes, text, base, *position, start)?;
                         *position += 4;
                         let scalar = if (0xD800..=0xDBFF).contains(&quad) {
                             if *position + 2 > bytes.len()
@@ -782,18 +859,18 @@ fn parse_json_string(
                                 || bytes[*position + 1] != b'u'
                             {
                                 return Err(json_error(
-                                    path,
+                                    base,
                                     text,
                                     start,
                                     "unpaired high surrogate in JSON string",
                                 ));
                             }
                             *position += 2;
-                            let low = parse_hex_quad(bytes, text, path, *position, start)?;
+                            let low = parse_hex_quad(bytes, text, base, *position, start)?;
                             *position += 4;
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return Err(json_error(
-                                    path,
+                                    base,
                                     text,
                                     start,
                                     "invalid low surrogate in JSON string",
@@ -804,7 +881,7 @@ fn parse_json_string(
                                 + (u32::from(low) - 0xDC00)
                         } else if (0xDC00..=0xDFFF).contains(&quad) {
                             return Err(json_error(
-                                path,
+                                base,
                                 text,
                                 start,
                                 "unpaired low surrogate in JSON string",
@@ -814,7 +891,7 @@ fn parse_json_string(
                         };
                         let Some(ch) = char::from_u32(scalar) else {
                             return Err(json_error(
-                                path,
+                                base,
                                 text,
                                 start,
                                 "invalid Unicode scalar in JSON string",
@@ -824,7 +901,7 @@ fn parse_json_string(
                     }
                     _ => {
                         return Err(json_error(
-                            path,
+                            base,
                             text,
                             *position - 1,
                             "invalid escape sequence in JSON string",
@@ -834,7 +911,7 @@ fn parse_json_string(
             }
             0x00..=0x1f => {
                 return Err(json_error(
-                    path,
+                    base,
                     text,
                     *position,
                     "unescaped control character in JSON string",
@@ -847,7 +924,7 @@ fn parse_json_string(
             _ => {
                 let Some(ch) = text[*position..].chars().next() else {
                     return Err(json_error(
-                        path,
+                        base,
                         text,
                         *position,
                         "invalid UTF-8 in JSON string",
@@ -863,16 +940,16 @@ fn parse_json_string(
 fn parse_hex_quad(
     bytes: &[u8],
     text: &str,
-    path: &str,
+    base: usize,
     position: usize,
     string_start: usize,
-) -> Result<u16, PackError> {
+) -> Result<u16, ParseError> {
     if position
         .checked_add(4)
         .map_or(true, |end| end > bytes.len())
     {
         return Err(json_error(
-            path,
+            base,
             text,
             string_start,
             "incomplete unicode escape in JSON string",
@@ -886,7 +963,7 @@ fn parse_hex_quad(
             b'A'..=b'F' => bytes[position + index] - b'A' + 10,
             _ => {
                 return Err(json_error(
-                    path,
+                    base,
                     text,
                     position + index,
                     "invalid unicode escape in JSON string",
@@ -899,7 +976,7 @@ fn parse_hex_quad(
 }
 
 struct Context<'a> {
-    path: &'a str,
+    base: usize,
     json_text: &'a str,
     doc: &'a JsonDoc,
     bin: Option<&'a [u8]>,
@@ -907,12 +984,16 @@ struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    fn err(&self, offset: usize, message: impl Into<Box<str>>) -> PackError {
-        json_error(self.path, self.json_text, offset, message)
+    fn err(&self, offset: usize, message: impl Into<Box<str>>) -> ParseError {
+        json_error(self.base, self.json_text, offset, message)
     }
 
     fn offset(&self, id: usize) -> usize {
         self.doc.nodes[id].offset
+    }
+
+    fn file_offset(&self, id: usize) -> usize {
+        self.base + self.doc.nodes[id].offset
     }
 
     fn kind(&self, id: usize) -> &JsonKind {
@@ -938,7 +1019,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn require_field(&self, id: usize, key: &str, what: &str) -> Result<usize, PackError> {
+    fn require_field(&self, id: usize, key: &str, what: &str) -> Result<usize, ParseError> {
         self.field(id, key).ok_or_else(|| {
             self.err(
                 self.offset(id),
@@ -947,35 +1028,35 @@ impl<'a> Context<'a> {
         })
     }
 
-    fn expect_object(&self, id: usize, what: &str) -> Result<&[(String, usize)], PackError> {
+    fn expect_object(&self, id: usize, what: &str) -> Result<&[(String, usize)], ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Object(entries) => Ok(entries),
             _ => Err(self.err(self.offset(id), format!("{what} must be a JSON object"))),
         }
     }
 
-    fn expect_array(&self, id: usize, what: &str) -> Result<&[usize], PackError> {
+    fn expect_array(&self, id: usize, what: &str) -> Result<&[usize], ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Array(items) => Ok(items),
             _ => Err(self.err(self.offset(id), format!("{what} must be a JSON array"))),
         }
     }
 
-    fn expect_string<'b>(&'b self, id: usize, what: &str) -> Result<&'b str, PackError> {
+    fn expect_string<'b>(&'b self, id: usize, what: &str) -> Result<&'b str, ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::String(value) => Ok(value),
             _ => Err(self.err(self.offset(id), format!("{what} must be a string"))),
         }
     }
 
-    fn expect_bool(&self, id: usize, what: &str) -> Result<bool, PackError> {
+    fn expect_bool(&self, id: usize, what: &str) -> Result<bool, ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Bool(value) => Ok(*value),
             _ => Err(self.err(self.offset(id), format!("{what} must be a boolean"))),
         }
     }
 
-    fn number(&self, id: usize, what: &str) -> Result<f64, PackError> {
+    fn number(&self, id: usize, what: &str) -> Result<f64, ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Number(value) if value.is_finite() => Ok(*value),
             JsonKind::Number(_) => Err(self.err(self.offset(id), format!("{what} must be finite"))),
@@ -983,7 +1064,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn integer(&self, id: usize, what: &str) -> Result<u64, PackError> {
+    fn integer(&self, id: usize, what: &str) -> Result<u64, ParseError> {
         let value = self.number(id, what)?;
         if value < 0.0 || value.fract() != 0.0 || value > 9_007_199_254_740_991.0 {
             return Err(self.err(
@@ -994,7 +1075,7 @@ impl<'a> Context<'a> {
         Ok(value as u64)
     }
 
-    fn index(&self, id: usize, len: usize, what: &str) -> Result<usize, PackError> {
+    fn index(&self, id: usize, len: usize, what: &str) -> Result<usize, ParseError> {
         let value = self.integer(id, what)?;
         let index = usize::try_from(value).map_err(|_| {
             self.err(
@@ -1012,7 +1093,7 @@ impl<'a> Context<'a> {
     }
 }
 
-fn usize_from_integer(ctx: &Context<'_>, id: usize, what: &str) -> Result<usize, PackError> {
+fn usize_from_integer(ctx: &Context<'_>, id: usize, what: &str) -> Result<usize, ParseError> {
     let value = ctx.integer(id, what)?;
     usize::try_from(value).map_err(|_| ctx.err(ctx.offset(id), format!("{what} is too large")))
 }
@@ -1021,7 +1102,7 @@ fn number_array<const N: usize>(
     ctx: &Context<'_>,
     id: usize,
     what: &str,
-) -> Result<[f64; N], PackError> {
+) -> Result<[f64; N], ParseError> {
     let items = ctx.expect_array(id, what)?;
     if items.len() != N {
         return Err(ctx.err(ctx.offset(id), format!("{what} must contain {N} numbers")));
@@ -1033,7 +1114,7 @@ fn number_array<const N: usize>(
     Ok(values)
 }
 
-fn check_top_level_extensions(ctx: &Context<'_>) -> Result<(), PackError> {
+fn check_top_level_extensions(ctx: &Context<'_>) -> Result<(), ParseError> {
     if let Some(required_id) = ctx.field_non_null(ctx.root, "extensionsRequired") {
         let items = ctx.expect_array(required_id, "`extensionsRequired`")?;
         if let Some(&first) = items.first() {
@@ -1063,7 +1144,7 @@ struct BufferInfo {
     byte_length: usize,
 }
 
-fn parse_buffers(ctx: &Context<'_>) -> Result<Vec<BufferInfo>, PackError> {
+fn parse_buffers(ctx: &Context<'_>) -> Result<Vec<BufferInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "buffers") else {
         return Ok(Vec::new());
     };
@@ -1114,7 +1195,7 @@ struct BufferViewInfo {
 fn parse_buffer_views(
     ctx: &Context<'_>,
     buffers: &[BufferInfo],
-) -> Result<Vec<BufferViewInfo>, PackError> {
+) -> Result<Vec<BufferViewInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "bufferViews") else {
         return Ok(Vec::new());
     };
@@ -1213,7 +1294,7 @@ struct AccessorInfo {
 fn parse_accessors(
     ctx: &Context<'_>,
     views: &[BufferViewInfo],
-) -> Result<Vec<AccessorInfo>, PackError> {
+) -> Result<Vec<AccessorInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "accessors") else {
         return Ok(Vec::new());
     };
@@ -1348,7 +1429,7 @@ struct MaterialInfo {
     color: Rgba,
 }
 
-fn parse_materials(ctx: &Context<'_>) -> Result<Vec<MaterialInfo>, PackError> {
+fn parse_materials(ctx: &Context<'_>) -> Result<Vec<MaterialInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "materials") else {
         return Ok(Vec::new());
     };
@@ -1428,31 +1509,12 @@ fn rgba_from_linear(values: [f64; 4]) -> Rgba {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum PrimitiveMode {
-    Triangles,
-    Lines,
-    LineStrip,
-}
-
-struct PrimitiveData {
-    mode: PrimitiveMode,
-    positions: Vec<[f32; 3]>,
-    indices: Option<Vec<u32>>,
-    color: Rgba,
-}
-
-struct MeshData {
-    primitives: Vec<PrimitiveData>,
-    offset: usize,
-}
-
 fn parse_meshes(
     ctx: &Context<'_>,
     accessors: &[AccessorInfo],
     views: &[BufferViewInfo],
     materials: &[MaterialInfo],
-) -> Result<Vec<MeshData>, PackError> {
+) -> Result<Vec<GlbMesh>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "meshes") else {
         return Ok(Vec::new());
     };
@@ -1498,9 +1560,9 @@ fn parse_meshes(
                 Some(mode_id) => {
                     let mode = ctx.integer(mode_id, "primitive mode")?;
                     match mode {
-                        1 => PrimitiveMode::Lines,
-                        3 => PrimitiveMode::LineStrip,
-                        4 => PrimitiveMode::Triangles,
+                        1 => GlbPrimitiveMode::Lines,
+                        3 => GlbPrimitiveMode::LineStrip,
+                        4 => GlbPrimitiveMode::Triangles,
                         _ => {
                             return Err(ctx.err(
                                 ctx.offset(mode_id),
@@ -1511,7 +1573,7 @@ fn parse_meshes(
                         }
                     }
                 }
-                None => PrimitiveMode::Triangles,
+                None => GlbPrimitiveMode::Triangles,
             };
             let attributes_id = ctx.require_field(primitive_id, "attributes", "primitive")?;
             ctx.expect_object(attributes_id, "primitive attributes")?;
@@ -1573,7 +1635,7 @@ fn parse_meshes(
                 .as_ref()
                 .map_or(positions.len(), |values| values.len());
             match mode {
-                PrimitiveMode::Triangles => {
+                GlbPrimitiveMode::Triangles => {
                     if sequence_count != 0 && (sequence_count < 3 || sequence_count % 3 != 0) {
                         return Err(ctx.err(
                             ctx.offset(primitive_id),
@@ -1583,7 +1645,7 @@ fn parse_meshes(
                         ));
                     }
                 }
-                PrimitiveMode::Lines => {
+                GlbPrimitiveMode::Lines => {
                     if sequence_count % 2 != 0 {
                         return Err(ctx.err(
                             ctx.offset(primitive_id),
@@ -1593,16 +1655,7 @@ fn parse_meshes(
                         ));
                     }
                 }
-                PrimitiveMode::LineStrip => {
-                    if sequence_count != 3 {
-                        return Err(ctx.err(
-                            ctx.offset(primitive_id),
-                            format!(
-                                "LINE_STRIP primitive {primitive_index} of mesh {mesh_index} has {sequence_count} vertices; expected exactly 3"
-                            ),
-                        ));
-                    }
-                }
+                GlbPrimitiveMode::LineStrip => {}
             }
             let color = match ctx.field_non_null(primitive_id, "material") {
                 Some(material_id) => {
@@ -1611,16 +1664,17 @@ fn parse_meshes(
                 }
                 None => Rgba::WHITE,
             };
-            primitives.push(PrimitiveData {
+            primitives.push(GlbPrimitive {
                 mode,
                 positions,
                 indices,
                 color,
+                offset: ctx.file_offset(primitive_id),
             });
         }
-        meshes.push(MeshData {
+        meshes.push(GlbMesh {
             primitives,
-            offset: ctx.offset(mesh_id),
+            offset: ctx.file_offset(mesh_id),
         });
     }
     Ok(meshes)
@@ -1631,7 +1685,7 @@ fn read_positions(
     accessor: &AccessorInfo,
     views: &[BufferViewInfo],
     accessor_index: usize,
-) -> Result<Vec<[f32; 3]>, PackError> {
+) -> Result<Vec<[f32; 3]>, ParseError> {
     let Some(bin) = ctx.bin else {
         return Err(ctx.err(
             accessor.offset,
@@ -1687,7 +1741,7 @@ fn read_indices(
     accessor: &AccessorInfo,
     views: &[BufferViewInfo],
     accessor_index: usize,
-) -> Result<Vec<u32>, PackError> {
+) -> Result<Vec<u32>, ParseError> {
     let Some(bin) = ctx.bin else {
         return Err(ctx.err(
             accessor.offset,
@@ -1744,97 +1798,7 @@ fn read_indices(
     Ok(indices)
 }
 
-#[derive(Copy, Clone)]
-struct Mat4 {
-    m: [f64; 16],
-}
-
-impl Mat4 {
-    const IDENTITY: Mat4 = Mat4 {
-        m: [
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ],
-    };
-
-    fn is_finite(&self) -> bool {
-        self.m.iter().all(|value| value.is_finite())
-    }
-
-    fn multiply(&self, rhs: &Mat4) -> Mat4 {
-        let mut result = [0.0f64; 16];
-        for column in 0..4 {
-            for row in 0..4 {
-                let mut sum = 0.0f64;
-                for k in 0..4 {
-                    sum += self.m[k * 4 + row] * rhs.m[column * 4 + k];
-                }
-                result[column * 4 + row] = sum;
-            }
-        }
-        Mat4 { m: result }
-    }
-
-    fn transform_point(&self, point: [f32; 3]) -> [f64; 3] {
-        let x = f64::from(point[0]);
-        let y = f64::from(point[1]);
-        let z = f64::from(point[2]);
-        let m = &self.m;
-        let tx = m[0] * x + m[4] * y + m[8] * z + m[12];
-        let ty = m[1] * x + m[5] * y + m[9] * z + m[13];
-        let tz = m[2] * x + m[6] * y + m[10] * z + m[14];
-        let tw = m[3] * x + m[7] * y + m[11] * z + m[15];
-        if tw == 1.0 {
-            [tx, ty, tz]
-        } else if tw == 0.0 || !tw.is_finite() {
-            [f64::NAN, f64::NAN, f64::NAN]
-        } else {
-            [tx / tw, ty / tw, tz / tw]
-        }
-    }
-}
-
-fn trs_matrix(translation: [f64; 3], rotation: [f64; 4], scale: [f64; 3]) -> Mat4 {
-    let [x, y, z, w] = rotation;
-    let xx = x * x;
-    let yy = y * y;
-    let zz = z * z;
-    let xy = x * y;
-    let xz = x * z;
-    let yz = y * z;
-    let wx = w * x;
-    let wy = w * y;
-    let wz = w * z;
-    Mat4 {
-        m: [
-            (1.0 - 2.0 * (yy + zz)) * scale[0],
-            (2.0 * (xy + wz)) * scale[0],
-            (2.0 * (xz - wy)) * scale[0],
-            0.0,
-            (2.0 * (xy - wz)) * scale[1],
-            (1.0 - 2.0 * (xx + zz)) * scale[1],
-            (2.0 * (yz + wx)) * scale[1],
-            0.0,
-            (2.0 * (xz + wy)) * scale[2],
-            (2.0 * (yz - wx)) * scale[2],
-            (1.0 - 2.0 * (xx + yy)) * scale[2],
-            0.0,
-            translation[0],
-            translation[1],
-            translation[2],
-            1.0,
-        ],
-    }
-}
-
-struct NodeData {
-    local: Mat4,
-    mesh: Option<usize>,
-    children: Vec<usize>,
-    extras: Option<usize>,
-    offset: usize,
-}
-
-fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<NodeData>, PackError> {
+fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<GlbNode>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "nodes") else {
         return Ok(Vec::new());
     };
@@ -1879,12 +1843,12 @@ fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<NodeData>, Pa
         };
         let extras = ctx
             .field_non_null(item, "extras")
-            .filter(|id| matches!(ctx.kind(*id), JsonKind::Object(_)));
+            .map(|extras_id| raw_json(ctx, extras_id));
         let matrix_field = ctx.field_non_null(item, "matrix");
         let translation_field = ctx.field_non_null(item, "translation");
         let rotation_field = ctx.field_non_null(item, "rotation");
         let scale_field = ctx.field_non_null(item, "scale");
-        let local = if let Some(matrix_id) = matrix_field {
+        let transform = if let Some(matrix_id) = matrix_field {
             if translation_field.is_some() || rotation_field.is_some() || scale_field.is_some() {
                 return Err(ctx.err(
                     ctx.offset(item),
@@ -1893,71 +1857,58 @@ fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<NodeData>, Pa
                     ),
                 ));
             }
-            let matrix = number_array::<16>(ctx, matrix_id, "node matrix")?;
-            let local = Mat4 { m: matrix };
-            if !local.is_finite() {
-                return Err(ctx.err(
-                    ctx.offset(matrix_id),
-                    format!("node {index} has a non-finite matrix"),
-                ));
-            }
-            local
+            GlbTransform::Matrix(number_array::<16>(ctx, matrix_id, "node matrix")?)
         } else {
             let translation = match translation_field {
                 Some(id) => number_array::<3>(ctx, id, "node translation")?,
                 None => [0.0, 0.0, 0.0],
             };
-            let mut rotation = match rotation_field {
-                Some(id) => number_array::<4>(ctx, id, "node rotation")?,
+            let rotation = match rotation_field {
+                Some(id) => {
+                    let rotation = number_array::<4>(ctx, id, "node rotation")?;
+                    let norm = (rotation[0] * rotation[0]
+                        + rotation[1] * rotation[1]
+                        + rotation[2] * rotation[2]
+                        + rotation[3] * rotation[3])
+                        .sqrt();
+                    if norm == 0.0 || !norm.is_finite() {
+                        return Err(ctx.err(
+                            ctx.offset(id),
+                            format!(
+                                "node {index} has a rotation quaternion that cannot be normalized"
+                            ),
+                        ));
+                    }
+                    rotation
+                }
                 None => [0.0, 0.0, 0.0, 1.0],
             };
-            if let Some(rotation_id) = rotation_field {
-                let norm = (rotation[0] * rotation[0]
-                    + rotation[1] * rotation[1]
-                    + rotation[2] * rotation[2]
-                    + rotation[3] * rotation[3])
-                    .sqrt();
-                if norm == 0.0 || !norm.is_finite() {
-                    return Err(ctx.err(
-                        ctx.offset(rotation_id),
-                        format!("node {index} has a rotation quaternion that cannot be normalized"),
-                    ));
-                }
-                for component in &mut rotation {
-                    *component /= norm;
-                }
-            }
             let scale = match scale_field {
                 Some(id) => number_array::<3>(ctx, id, "node scale")?,
                 None => [1.0, 1.0, 1.0],
             };
-            let local = trs_matrix(translation, rotation, scale);
-            if !local.is_finite() {
-                return Err(ctx.err(
-                    ctx.offset(item),
-                    format!("node {index} has a non-finite transform"),
-                ));
+            GlbTransform::Trs {
+                translation,
+                rotation,
+                scale,
             }
-            local
         };
-        nodes.push(NodeData {
-            local,
+        nodes.push(GlbNode {
             mesh,
             children,
+            transform,
             extras,
-            offset: ctx.offset(item),
+            offset: ctx.file_offset(item),
         });
     }
     Ok(nodes)
 }
 
-struct DefaultScene {
-    roots: Vec<usize>,
-    scene: usize,
-}
-
-fn parse_default_scene(ctx: &Context<'_>, node_count: usize) -> Result<DefaultScene, PackError> {
-    let mut scenes: Vec<(usize, Vec<usize>)> = Vec::new();
+fn parse_scenes(
+    ctx: &Context<'_>,
+    node_count: usize,
+) -> Result<(Vec<GlbScene>, Option<usize>), ParseError> {
+    let mut scenes = Vec::new();
     if let Some(field) = ctx.field_non_null(ctx.root, "scenes") {
         let items = ctx.expect_array(field, "`scenes`")?;
         scenes.reserve(items.len());
@@ -1971,110 +1922,44 @@ fn parse_default_scene(ctx: &Context<'_>, node_count: usize) -> Result<DefaultSc
                     scene_nodes.push(ctx.index(node, node_count, "scene node")?);
                 }
             }
-            scenes.push((item, scene_nodes));
+            let extras = ctx
+                .field_non_null(item, "extras")
+                .map(|extras_id| raw_json(ctx, extras_id));
+            scenes.push(GlbScene {
+                nodes: scene_nodes,
+                extras,
+                offset: ctx.file_offset(item),
+            });
         }
     }
-    let Some(scene_id) = ctx.field_non_null(ctx.root, "scene") else {
-        return Err(ctx.err(
-            ctx.offset(ctx.root),
-            "missing default scene (`scene` field is absent)",
-        ));
-    };
-    let scene_value = ctx.integer(scene_id, "default scene index")?;
-    let scene_index = usize::try_from(scene_value).map_err(|_| {
-        ctx.err(
-            ctx.offset(scene_id),
-            format!("default scene index {scene_value} is out of range"),
-        )
-    })?;
-    let Some(scene) = scenes.get(scene_index) else {
-        return Err(ctx.err(
-            ctx.offset(scene_id),
-            format!(
-                "default scene index {scene_index} is out of range (scene count {})",
-                scenes.len()
-            ),
-        ));
-    };
-    Ok(DefaultScene {
-        roots: scene.1.clone(),
-        scene: scene.0,
-    })
-}
-
-struct Visit {
-    node: usize,
-    world: Mat4,
-}
-
-fn collect_visits(
-    ctx: &Context<'_>,
-    nodes: &[NodeData],
-    roots: &[usize],
-) -> Result<Vec<Visit>, PackError> {
-    enum Task {
-        Enter { node: usize, parent: Mat4 },
-        Exit(usize),
-    }
-    let mut stack: Vec<Task> = Vec::new();
-    for &root in roots.iter().rev() {
-        stack.push(Task::Enter {
-            node: root,
-            parent: Mat4::IDENTITY,
-        });
-    }
-    let mut active = vec![false; nodes.len()];
-    let mut visits_out = Vec::new();
-    let max_visits = nodes.len().saturating_mul(1024).saturating_add(1024);
-    let mut visits = 0usize;
-    while let Some(task) = stack.pop() {
-        match task {
-            Task::Enter { node, parent } => {
-                if active[node] {
-                    return Err(ctx.err(
-                        nodes[node].offset,
-                        format!("node graph contains a cycle through node {node}"),
-                    ));
-                }
-                active[node] = true;
-                let data = &nodes[node];
-                let world = parent.multiply(&data.local);
-                if !world.is_finite() {
-                    return Err(ctx.err(
-                        data.offset,
-                        format!("node {node} produces a non-finite world transform"),
-                    ));
-                }
-                visits += 1;
-                if visits > max_visits {
-                    return Err(
-                        ctx.err(data.offset, "node graph expands to too many node instances")
-                    );
-                }
-                visits_out.push(Visit { node, world });
-                stack.push(Task::Exit(node));
-                for &child in data.children.iter().rev() {
-                    stack.push(Task::Enter {
-                        node: child,
-                        parent: world,
-                    });
-                }
+    let default_scene = match ctx.field_non_null(ctx.root, "scene") {
+        Some(scene_id) => {
+            let scene_value = ctx.integer(scene_id, "default scene index")?;
+            let scene_index = usize::try_from(scene_value).map_err(|_| {
+                ctx.err(
+                    ctx.offset(scene_id),
+                    format!("default scene index {scene_value} is out of range"),
+                )
+            })?;
+            if scene_index >= scenes.len() {
+                return Err(ctx.err(
+                    ctx.offset(scene_id),
+                    format!(
+                        "default scene index {scene_index} is out of range (scene count {})",
+                        scenes.len()
+                    ),
+                ));
             }
-            Task::Exit(node) => {
-                active[node] = false;
-            }
+            Some(scene_index)
         }
-    }
-    Ok(visits_out)
-}
-
-fn json_location(ctx: &Context<'_>, offset: usize) -> Location {
-    text_location(ctx.path, ctx.json_text, offset)
+        None => None,
+    };
+    Ok((scenes, default_scene))
 }
 
 fn raw_json(ctx: &Context<'_>, id: usize) -> RawJson {
     let node = &ctx.doc.nodes[id];
-    let location = json_location(ctx, node.offset);
+    let offset = ctx.file_offset(id);
     let kind = match &node.kind {
         JsonKind::Null => RawJsonKind::Null,
         JsonKind::Bool(value) => RawJsonKind::Bool(*value),
@@ -2090,373 +1975,70 @@ fn raw_json(ctx: &Context<'_>, id: usize) -> RawJson {
                     let value_json = raw_json(ctx, *value);
                     RawJsonField {
                         name: Box::from(name.as_str()),
-                        location: value_json.location.clone(),
+                        offset: value_json.offset,
                         value: value_json,
                     }
                 })
                 .collect(),
         ),
     };
-    RawJson { location, kind }
+    RawJson { offset, kind }
 }
 
-fn scene_params(ctx: &Context<'_>, scene: usize) -> Option<RawJson> {
-    let extras = ctx.field_non_null(scene, "extras")?;
-    if !matches!(ctx.kind(extras), JsonKind::Object(_)) {
-        return None;
-    }
-    let params = ctx.field(extras, "params")?;
-    Some(raw_json(ctx, params))
-}
-
-fn role_key(role: GlbRole) -> &'static str {
-    match role {
-        GlbRole::Port => "port",
-        GlbRole::WaypointIn => "waypoint_in",
-        GlbRole::WaypointOut => "waypoint_out",
-    }
-}
-
-fn node_roles(
-    ctx: &Context<'_>,
-    node: usize,
-    data: &NodeData,
-) -> Result<Vec<(GlbRole, u32)>, PackError> {
-    let Some(extras) = data.extras else {
-        return Ok(Vec::new());
-    };
-    let mut roles = Vec::new();
-    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
-        let Some(value) = ctx.field(extras, role_key(role)) else {
-            continue;
-        };
-        let number = ctx.integer(value, role_key(role))?;
-        let index = u32::try_from(number).map_err(|_| {
-            ctx.err(
-                ctx.offset(value),
-                format!("{} index {number} is too large", role_key(role)),
-            )
-        })?;
-        if index > u32::from(u16::MAX) {
-            return Err(ctx.err(
-                ctx.offset(value),
-                format!(
-                    "{} index {index} does not fit in a model port id",
-                    role_key(role)
-                ),
-            ));
-        }
-        roles.push((role, index));
-    }
-    let _ = node;
-    Ok(roles)
-}
-
-fn axial_point(point: [f64; 3]) -> [f64; 3] {
-    [point[0], -point[2], point[1]]
-}
-
-fn normalize(value: [f64; 3]) -> Option<[f64; 3]> {
-    let length = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
-    if !length.is_finite() {
-        return None;
-    }
-    if length == 0.0 {
-        return Some([0.0, 0.0, 0.0]);
-    }
-    Some([value[0] / length, value[1] / length, value[2] / length])
-}
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn expand_model(
-    ctx: &Context<'_>,
-    nodes: &[NodeData],
-    meshes: &[MeshData],
-    roots: &[usize],
-) -> Result<(ModelGeometry, Vec<GlbMarker>), PackError> {
-    let visits = collect_visits(ctx, nodes, roots)?;
-    let mut mesh_marker = vec![false; meshes.len()];
-    let mut mesh_render = vec![false; meshes.len()];
+fn source_geometry(meshes: &[GlbMesh]) -> ModelGeometry {
     let mut geometry = ModelGeometry::default();
-    let mut markers = Vec::new();
-    for visit in &visits {
-        let data = &nodes[visit.node];
-        let roles = node_roles(ctx, visit.node, data)?;
-        if !roles.is_empty() {
-            if !data.children.is_empty() {
-                return Err(ctx.err(
-                    data.offset,
-                    format!("port marker node {} must not have child nodes", visit.node),
-                ));
+    for mesh in meshes {
+        for primitive in &mesh.primitives {
+            if primitive.positions.is_empty() {
+                continue;
             }
-            let Some(mesh_index) = data.mesh else {
-                return Err(ctx.err(
-                    data.offset,
-                    format!("port marker node {} does not reference a mesh", visit.node),
-                ));
-            };
-            let mesh = &meshes[mesh_index];
-            if mesh.primitives.len() != 1 {
-                return Err(ctx.err(
-                    data.offset,
-                    format!("port marker mesh {mesh_index} must contain exactly one primitive"),
-                ));
-            }
-            let primitive = &mesh.primitives[0];
-            if primitive.mode != PrimitiveMode::LineStrip {
-                return Err(ctx.err(
-                    data.offset,
-                    format!("port marker mesh {mesh_index} must have a LINE_STRIP primitive"),
-                ));
-            }
-            let local: Vec<[f32; 3]> = match &primitive.indices {
+            let sequence: Vec<[f32; 3]> = match &primitive.indices {
                 Some(indices) => indices
                     .iter()
                     .map(|index| primitive.positions[*index as usize])
                     .collect(),
                 None => primitive.positions.clone(),
             };
-            if local.len() != 3 {
-                return Err(ctx.err(
-                    data.offset,
-                    format!("port marker mesh {mesh_index} must expand to exactly three vertices"),
-                ));
-            }
-            let mut points = [[0.0f64; 3]; 3];
-            for (slot, vertex) in local.iter().enumerate() {
-                let point = axial_point(visit.world.transform_point(*vertex));
-                if point.iter().any(|value| !value.is_finite()) {
-                    return Err(ctx.err(
-                        data.offset,
-                        format!("port marker node {} has a non-finite position", visit.node),
-                    ));
+            match primitive.mode {
+                GlbPrimitiveMode::Triangles => {
+                    for corners in sequence.chunks_exact(3) {
+                        geometry.triangles.push(Triangle {
+                            corners: [corners[0], corners[1], corners[2]],
+                            color: primitive.color,
+                        });
+                    }
                 }
-                points[slot] = point;
-            }
-            let direction = normalize(sub3(points[2], points[1])).ok_or_else(|| {
-                ctx.err(
-                    data.offset,
-                    format!("port marker node {} has a non-finite direction", visit.node),
-                )
-            })?;
-            let normal = normalize(sub3(points[1], points[0])).ok_or_else(|| {
-                ctx.err(
-                    data.offset,
-                    format!("port marker node {} has a non-finite normal", visit.node),
-                )
-            })?;
-            if normal == [0.0, 0.0, 0.0] {
-                return Err(ctx.err(
-                    data.offset,
-                    format!(
-                        "port marker node {} has a zero-length normal segment",
-                        visit.node
-                    ),
-                ));
-            }
-            let to_f32 = |value: [f64; 3]| -> Result<[f32; 3], PackError> {
-                let converted = [value[0] as f32, value[1] as f32, value[2] as f32];
-                if converted.iter().any(|component| !component.is_finite()) {
-                    Err(ctx.err(
-                        data.offset,
-                        format!("port marker node {} has a non-finite value", visit.node),
-                    ))
-                } else {
-                    Ok(converted)
+                GlbPrimitiveMode::Lines => {
+                    for pair in sequence.chunks_exact(2) {
+                        geometry.lines.push(LineSegment {
+                            from: pair[0],
+                            to: pair[1],
+                            color: primitive.color,
+                        });
+                    }
                 }
-            };
-            markers.push(GlbMarker {
-                location: json_location(ctx, data.offset),
-                position: to_f32(points[2])?,
-                normal: to_f32(normal)?,
-                direction: to_f32(direction)?,
-                roles,
-            });
-            mesh_marker[mesh_index] = true;
-            continue;
-        }
-        if let Some(mesh_index) = data.mesh {
-            mesh_render[mesh_index] = true;
-            let mesh = &meshes[mesh_index];
-            for primitive in &mesh.primitives {
-                if primitive.mode == PrimitiveMode::LineStrip {
-                    return Err(ctx.err(
-                        data.offset,
-                        format!(
-                            "node {} references LINE_STRIP mesh {mesh_index}; LINE_STRIP is only allowed in port marker meshes",
-                            visit.node
-                        ),
-                    ));
-                }
-                append_primitive(&mut geometry, primitive, &visit.world, ctx, data.offset)?;
-            }
-        }
-    }
-    for (index, mesh) in meshes.iter().enumerate() {
-        if mesh_marker[index] && mesh_render[index] {
-            return Err(ctx.err(
-                mesh.offset,
-                format!(
-                    "mesh {index} is used by both port marker nodes and ordinary rendering nodes"
-                ),
-            ));
-        }
-    }
-    Ok((geometry, markers))
-}
-
-fn validate_roles(ctx: &Context<'_>, markers: &[GlbMarker]) -> Result<(), PackError> {
-    let mut in_count = 0usize;
-    let mut out_count = 0usize;
-    for role in [GlbRole::Port, GlbRole::WaypointIn, GlbRole::WaypointOut] {
-        let mut seen: std::collections::BTreeMap<u32, &Location> =
-            std::collections::BTreeMap::new();
-        for marker in markers {
-            for (assigned_role, index) in &marker.roles {
-                if *assigned_role != role {
-                    continue;
-                }
-                if let Some(previous) = seen.insert(*index, &marker.location) {
-                    let _ = previous;
-                    return Err(PackError::new(format!(
-                        "duplicate {} role index {index}",
-                        role_key(role)
-                    ))
-                    .at(marker.location.clone()));
+                GlbPrimitiveMode::LineStrip => {
+                    for pair in sequence.windows(2) {
+                        geometry.lines.push(LineSegment {
+                            from: pair[0],
+                            to: pair[1],
+                            color: primitive.color,
+                        });
+                    }
                 }
             }
         }
-        for (expected, (index, location)) in seen.iter().enumerate() {
-            if *index as usize != expected {
-                return Err(PackError::new(format!(
-                    "{} role indices must be contiguous from 0; expected {expected}, found {index}",
-                    role_key(role)
-                ))
-                .at((*location).clone()));
-            }
-        }
-        match role {
-            GlbRole::WaypointIn => in_count = seen.len(),
-            GlbRole::WaypointOut => out_count = seen.len(),
-            GlbRole::Port => {}
-        }
     }
-    if in_count != out_count {
-        let location = markers
-            .first()
-            .map(|marker| marker.location.clone())
-            .or_else(|| {
-                Some(Location {
-                    file: Box::from(ctx.path),
-                    line: 1,
-                    column: 1,
-                })
-            })
-            .expect("location");
-        return Err(PackError::new(format!(
-            "waypoint_in and waypoint_out roles must have the same count ({in_count} vs {out_count})"
-        ))
-        .at(location));
-    }
-    Ok(())
-}
-
-fn append_primitive(
-    geometry: &mut ModelGeometry,
-    primitive: &PrimitiveData,
-    world: &Mat4,
-    ctx: &Context<'_>,
-    node_offset: usize,
-) -> Result<(), PackError> {
-    if primitive.positions.is_empty() {
-        return Ok(());
-    }
-    let sequence_count = primitive
-        .indices
-        .as_ref()
-        .map_or(primitive.positions.len(), |indices| indices.len());
-    if sequence_count == 0 {
-        return Ok(());
-    }
-    let mut transformed = Vec::with_capacity(primitive.positions.len());
-    for &position in &primitive.positions {
-        let world_point = world.transform_point(position);
-        let x = world_point[0] as f32;
-        let y = -world_point[2] as f32;
-        let z = world_point[1] as f32;
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return Err(ctx.err(
-                node_offset,
-                "transformed geometry contains a non-finite coordinate",
-            ));
-        }
-        transformed.push([x, y, z]);
-    }
-    match primitive.mode {
-        PrimitiveMode::Triangles => {
-            if let Some(indices) = &primitive.indices {
-                for triangle in indices.chunks_exact(3) {
-                    geometry.triangles.push(Triangle {
-                        corners: [
-                            transformed[triangle[0] as usize],
-                            transformed[triangle[1] as usize],
-                            transformed[triangle[2] as usize],
-                        ],
-                        color: primitive.color,
-                    });
-                }
-            } else {
-                for corners in transformed.chunks_exact(3) {
-                    geometry.triangles.push(Triangle {
-                        corners: [corners[0], corners[1], corners[2]],
-                        color: primitive.color,
-                    });
-                }
-            }
-        }
-        PrimitiveMode::Lines => {
-            if let Some(indices) = &primitive.indices {
-                for pair in indices.chunks_exact(2) {
-                    geometry.lines.push(LineSegment {
-                        from: transformed[pair[0] as usize],
-                        to: transformed[pair[1] as usize],
-                        color: primitive.color,
-                    });
-                }
-            } else {
-                for pair in transformed.chunks_exact(2) {
-                    geometry.lines.push(LineSegment {
-                        from: pair[0],
-                        to: pair[1],
-                        color: primitive.color,
-                    });
-                }
-            }
-        }
-        PrimitiveMode::LineStrip => {
-            return Err(ctx.err(
-                node_offset,
-                "LINE_STRIP primitives are only allowed in port marker meshes",
-            ));
-        }
-    }
-    Ok(())
+    geometry
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_model_geometry;
-    use crate::asset::ResourceAsset;
-    use crate::error::PackError;
-    use crate::geometry::ModelGeometry;
+    use super::{parse, Glb, GlbPrimitiveMode, GlbTransform, ParseError, RawJson, RawJsonKind};
     use ccineud_util::math::Rgba;
 
     const JSON_CHUNK: u32 = 0x4E4F534A;
     const BIN_CHUNK: u32 = 0x004E4942;
-    const PATH: &str = "models/test.glb";
 
     const PRIMITIVE: &str = r#"{"attributes": {"POSITION": 0}}"#;
     const ACCESSOR: &str =
@@ -2534,28 +2116,18 @@ mod tests {
         bin
     }
 
-    fn parse(bytes: &[u8]) -> ModelGeometry {
-        parse_model_geometry(bytes, PATH).expect("GLB should parse")
+    fn parse_ok(bytes: &[u8]) -> Glb {
+        parse(bytes).expect("GLB should parse")
     }
 
-    fn expect_error(bytes: &[u8], path: &str) -> PackError {
-        match parse_model_geometry(bytes, path) {
-            Ok(geometry) => panic!("expected an error, parsed {geometry:?}"),
+    fn expect_error(bytes: &[u8]) -> ParseError {
+        match parse(bytes) {
+            Ok(glb) => panic!("expected an error, parsed {glb:?}"),
             Err(error) => error,
         }
     }
 
-    fn assert_has_path(error: &PackError, path: &str) {
-        let location = error
-            .location
-            .as_ref()
-            .expect("error should carry a location");
-        assert_eq!(location.file.as_ref(), path);
-        assert!(location.line >= 1);
-        assert!(location.column >= 1);
-    }
-
-    fn assert_error_contains(error: &PackError, needle: &str) {
+    fn assert_error_contains(error: &ParseError, needle: &str) {
         assert!(
             error.message.contains(needle),
             "message {:?} does not contain {:?}",
@@ -2564,44 +2136,183 @@ mod tests {
         );
     }
 
-    fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
-        for index in 0..3 {
-            assert!(
-                (actual[index] - expected[index]).abs() < 1e-5,
-                "coordinate {actual:?} differs from {expected:?}"
-            );
+    fn offset_of(bytes: &[u8], needle: &[u8]) -> usize {
+        bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("needle occurs in the GLB bytes")
+    }
+
+    fn json_field<'a>(value: &'a RawJson, name: &str) -> Option<&'a RawJson> {
+        match &value.kind {
+            RawJsonKind::Object(fields) => fields
+                .iter()
+                .find(|field| field.name.as_ref() == name)
+                .map(|field| &field.value),
+            _ => None,
+        }
+    }
+
+    fn number(value: &RawJson) -> f64 {
+        match value.kind {
+            RawJsonKind::Number(number) => number,
+            ref other => panic!("expected a number, found {other:?}"),
+        }
+    }
+
+    fn string(value: &RawJson) -> &str {
+        match &value.kind {
+            RawJsonKind::String(text) => text,
+            other => panic!("expected a string, found {other:?}"),
         }
     }
 
     #[test]
-    fn resource_asset_uses_glb_extension() {
-        assert_eq!(<ModelGeometry as ResourceAsset>::EXTENSION, ".glb");
-        let (geometry, _) = <ModelGeometry as ResourceAsset>::parse_asset(
-            &glb(TRIANGLE_JSON, &triangle_bin()),
-            PATH,
-        )
-        .unwrap();
-        assert_eq!(geometry.triangles.len(), 1);
-    }
-
-    #[test]
-    fn non_indexed_triangle_is_translated_and_converted_to_z_up() {
-        let json = TRIANGLE_JSON.replace(NODE, r#"{"mesh": 0, "translation": [1, 2, 3]}"#);
-        let geometry = parse(&glb(&json, &triangle_bin()));
-        assert_eq!(geometry.lines.len(), 0);
-        assert_eq!(geometry.triangles.len(), 1);
-        assert_eq!(geometry.triangles[0].color, Rgba::WHITE);
-        let corners = geometry.triangles[0].corners;
-        assert_close(corners[0], [1.0, -3.0, 2.0]);
-        assert_close(corners[1], [2.0, -3.0, 2.0]);
-        assert_close(corners[2], [1.0, -3.0, 3.0]);
-    }
-
-    #[test]
-    fn indexed_triangle_reads_material_colour_and_ignores_extras() {
+    fn retains_all_scenes_nodes_and_extras_beyond_the_default_scene() {
         let json = r#"{
   "asset": {"version": "2.0"},
-  "extras": {"name": "must not be read as model metadata"},
+  "buffers": [{"byteLength": 36}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "nodes": [
+    {"mesh": 0, "translation": [1, 2, 3], "extras": {"port": 0, "label": "a"}},
+    {"mesh": 0, "children": [0], "rotation": [0, 0, 0, 1], "scale": [2, 2, 2], "extras": {"waypoint_in": 1}},
+    {"mesh": 0, "extras": {"unreachable": true}}
+  ],
+  "scenes": [
+    {"nodes": [0], "extras": {"params": [{"name": "closed", "typ": "bool"}]}},
+    {"nodes": [1], "extras": {"other": {"nested": [1, true, null, "x"]}}}
+  ],
+  "scene": 1
+}"#;
+        let bytes = glb(json, &triangle_bin());
+        let parsed = parse_ok(&bytes);
+        assert_eq!(parsed.default_scene, Some(1));
+        assert_eq!(parsed.scenes.len(), 2);
+        assert_eq!(parsed.scenes[0].nodes, vec![0]);
+        assert_eq!(parsed.scenes[1].nodes, vec![1]);
+        assert_eq!(parsed.nodes.len(), 3);
+        assert_eq!(parsed.meshes.len(), 1);
+        assert_eq!(parsed.geometry.triangles.len(), 1);
+
+        let node0 = &parsed.nodes[0];
+        assert_eq!(node0.mesh, Some(0));
+        assert_eq!(
+            node0.transform,
+            GlbTransform::Trs {
+                translation: [1.0, 2.0, 3.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            }
+        );
+        let node0_extras = node0.extras.as_ref().expect("node 0 extras");
+        assert_eq!(number(json_field(node0_extras, "port").unwrap()), 0.0);
+        assert_eq!(string(json_field(node0_extras, "label").unwrap()), "a");
+        let extras_text = br#"{"port": 0, "label": "a"}"#;
+        assert_eq!(
+            node0_extras.offset,
+            offset_of(&bytes, extras_text),
+            "extras position is relative to the GLB file"
+        );
+
+        let node1 = &parsed.nodes[1];
+        assert_eq!(node1.children, vec![0]);
+        assert_eq!(
+            node1.transform,
+            GlbTransform::Trs {
+                translation: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [2.0, 2.0, 2.0],
+            }
+        );
+        assert_eq!(
+            node1.extras.as_ref().unwrap().offset,
+            offset_of(&bytes, br#"{"waypoint_in": 1}"#)
+        );
+
+        let node2 = &parsed.nodes[2];
+        assert_eq!(node2.mesh, Some(0));
+        assert!(matches!(
+            json_field(node2.extras.as_ref().unwrap(), "unreachable")
+                .unwrap()
+                .kind,
+            RawJsonKind::Bool(true)
+        ));
+
+        let scene_params = json_field(
+            parsed.scenes[0].extras.as_ref().expect("scene 0 extras"),
+            "params",
+        )
+        .expect("params");
+        let RawJsonKind::Array(params) = &scene_params.kind else {
+            panic!("params is an array");
+        };
+        assert_eq!(params.len(), 1);
+        assert_eq!(string(json_field(&params[0], "name").unwrap()), "closed");
+        assert_eq!(string(json_field(&params[0], "typ").unwrap()), "bool");
+
+        let scene1_extras = parsed.scenes[1].extras.as_ref().expect("scene 1 extras");
+        let other = json_field(scene1_extras, "other").expect("other");
+        let nested = json_field(other, "nested").expect("nested");
+        let RawJsonKind::Array(items) = &nested.kind else {
+            panic!("nested is an array");
+        };
+        assert!(matches!(items[1].kind, RawJsonKind::Bool(true)));
+        assert!(matches!(items[2].kind, RawJsonKind::Null));
+        assert_eq!(string(&items[3]), "x");
+        assert_eq!(
+            parsed.scenes[0].extras.as_ref().unwrap().offset,
+            offset_of(
+                &bytes,
+                br#"{"params": [{"name": "closed", "typ": "bool"}]}"#
+            )
+        );
+    }
+
+    #[test]
+    fn local_transforms_stay_separate_from_source_coordinate_geometry() {
+        let json = TRIANGLE_JSON
+            .replace(
+                r#""nodes": [{"mesh": 0}]"#,
+                r#""nodes": [
+                  {"mesh": 0, "matrix": [0, 2, 0, 0, -2, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 1]},
+                  {"mesh": 0, "translation": [10, 20, 30], "rotation": [0, 0, 0.5, 0.5], "scale": [2, 3, 4]}
+                ]"#,
+            )
+            .replace(
+                r#""scenes": [{"nodes": [0]}]"#,
+                r#""scenes": [{"nodes": [0, 1]}]"#,
+            );
+        let parsed = parse_ok(&glb(&json, &triangle_bin()));
+        assert_eq!(
+            parsed.nodes[0].transform,
+            GlbTransform::Matrix([
+                0.0, 2.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 1.0, 2.0, 3.0, 1.0
+            ])
+        );
+        assert_eq!(
+            parsed.nodes[1].transform,
+            GlbTransform::Trs {
+                translation: [10.0, 20.0, 30.0],
+                rotation: [0.0, 0.0, 0.5, 0.5],
+                scale: [2.0, 3.0, 4.0],
+            }
+        );
+        assert_eq!(parsed.geometry.triangles.len(), 1);
+        let triangle = &parsed.geometry.triangles[0];
+        assert_eq!(
+            triangle.corners,
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "source geometry keeps glTF Y-up coordinates and ignores node transforms"
+        );
+        assert_eq!(triangle.color, Rgba::WHITE);
+    }
+
+    #[test]
+    fn expands_supported_modes_in_source_coordinates() {
+        let json = r#"{
+  "asset": {"version": "2.0"},
   "buffers": [{"byteLength": 60}],
   "bufferViews": [
     {"buffer": 0, "byteOffset": 0, "byteLength": 48},
@@ -2612,14 +2323,14 @@ mod tests {
     {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}
   ],
   "materials": [
-    {"extras": {"name": "ignored"}, "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.25, 0.0, 0.5]}}
+    {"pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.25, 0.0, 0.5]}}
   ],
   "meshes": [
-    {"extras": {"name": "ignored"}, "primitives": [
-      {"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 1, "material": 0}
+    {"primitives": [
+      {"attributes": {"POSITION": 0, "NORMAL": 0}, "indices": 1, "material": 0}
     ]}
   ],
-  "nodes": [{"mesh": 0, "extras": {"ignored": true}}],
+  "nodes": [{"mesh": 0}],
   "scenes": [{"nodes": [0]}],
   "scene": 0
 }"#;
@@ -2629,68 +2340,69 @@ mod tests {
             &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
         );
         push_u16(&mut bin, &[0, 1, 2, 0, 2, 3]);
-        let geometry = parse(&glb(json, &bin));
-        assert_eq!(geometry.triangles.len(), 2);
-        assert_eq!(geometry.lines.len(), 0);
-        let color = Rgba {
-            r: 188,
-            g: 137,
-            b: 0,
-            a: 128,
-        };
-        assert_eq!(geometry.triangles[0].color, color);
-        assert_eq!(geometry.triangles[1].color, color);
+        let bytes = glb(json, &bin);
+        let parsed = parse_ok(&bytes);
+        assert_eq!(parsed.meshes.len(), 1);
+        assert_eq!(parsed.meshes[0].primitives.len(), 1);
+        let primitive = &parsed.meshes[0].primitives[0];
+        assert_eq!(primitive.mode, GlbPrimitiveMode::Triangles);
         assert_eq!(
-            geometry.triangles[0].corners,
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]]
+            primitive.positions,
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0]
+            ]
+        );
+        assert_eq!(primitive.indices, Some(vec![0, 1, 2, 0, 2, 3]));
+        assert_eq!(
+            primitive.color,
+            Rgba {
+                r: 188,
+                g: 137,
+                b: 0,
+                a: 128,
+            }
         );
         assert_eq!(
-            geometry.triangles[1].corners,
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
+            primitive.offset,
+            offset_of(
+                &bytes,
+                br#"{"attributes": {"POSITION": 0, "NORMAL": 0}, "indices": 1, "material": 0}"#
+            )
         );
+
+        assert_eq!(parsed.geometry.triangles.len(), 2);
+        assert_eq!(parsed.geometry.lines.len(), 0);
+        assert_eq!(
+            parsed.geometry.triangles[0].corners,
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]
+        );
+        assert_eq!(
+            parsed.geometry.triangles[1].corners,
+            [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+        );
+        assert_eq!(parsed.geometry.triangles[0].color, primitive.color);
     }
 
     #[test]
-    fn indexed_lines_use_u8_indices_and_default_white() {
+    fn expands_lines_and_line_strips_in_source_coordinates() {
         let json = r#"{
   "asset": {"version": "2.0"},
-  "buffers": [{"byteLength": 40}],
+  "buffers": [{"byteLength": 52}],
   "bufferViews": [
-    {"buffer": 0, "byteOffset": 0, "byteLength": 36},
-    {"buffer": 0, "byteOffset": 36, "byteLength": 4}
+    {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+    {"buffer": 0, "byteOffset": 48, "byteLength": 4}
   ],
   "accessors": [
-    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
     {"bufferView": 1, "componentType": 5121, "count": 4, "type": "SCALAR"}
   ],
   "meshes": [{"primitives": [
-    {"attributes": {"POSITION": 0}, "indices": 1, "mode": 1}
+    {"attributes": {"POSITION": 0}, "indices": 1, "mode": 1},
+    {"attributes": {"POSITION": 0}, "mode": 3}
   ]}],
-  "nodes": [{"mesh": 0}],
-  "scenes": [{"nodes": [0]}],
-  "scene": 0
-}"#;
-        let mut bin = Vec::new();
-        push_f32(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
-        bin.extend_from_slice(&[0, 1, 2, 0]);
-        let geometry = parse(&glb(json, &bin));
-        assert_eq!(geometry.triangles.len(), 0);
-        assert_eq!(geometry.lines.len(), 2);
-        assert_eq!(geometry.lines[0].color, Rgba::WHITE);
-        assert_eq!(geometry.lines[0].from, [0.0, 0.0, 0.0]);
-        assert_eq!(geometry.lines[0].to, [1.0, 0.0, 0.0]);
-        assert_eq!(geometry.lines[1].from, [2.0, 0.0, 0.0]);
-        assert_eq!(geometry.lines[1].to, [0.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn non_indexed_lines_are_converted_to_z_up() {
-        let json = r#"{
-  "asset": {"version": "2.0"},
-  "buffers": [{"byteLength": 48}],
-  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48}],
-  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}],
-  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 1}]}],
   "nodes": [{"mesh": 0}],
   "scenes": [{"nodes": [0]}],
   "scene": 0
@@ -2698,235 +2410,216 @@ mod tests {
         let mut bin = Vec::new();
         push_f32(
             &mut bin,
-            &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 2.0, 1.0, 0.0],
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 1.0, 0.0],
         );
-        let geometry = parse(&glb(json, &bin));
-        assert_eq!(geometry.triangles.len(), 0);
-        assert_eq!(geometry.lines.len(), 2);
-        assert_eq!(geometry.lines[0].from, [0.0, 0.0, 0.0]);
-        assert_eq!(geometry.lines[0].to, [0.0, 0.0, 1.0]);
-        assert_eq!(geometry.lines[1].from, [2.0, 0.0, 0.0]);
-        assert_eq!(geometry.lines[1].to, [2.0, 0.0, 1.0]);
+        bin.extend_from_slice(&[0, 1, 2, 0]);
+        let parsed = parse_ok(&glb(json, &bin));
+        let lines = &parsed.meshes[0].primitives[0];
+        assert_eq!(lines.mode, GlbPrimitiveMode::Lines);
+        assert_eq!(lines.indices, Some(vec![0, 1, 2, 0]));
+        let strip = &parsed.meshes[0].primitives[1];
+        assert_eq!(strip.mode, GlbPrimitiveMode::LineStrip);
+        assert_eq!(strip.indices, None);
+        assert_eq!(parsed.geometry.triangles.len(), 0);
+        assert_eq!(parsed.geometry.lines.len(), 2 + 3);
+        assert_eq!(parsed.geometry.lines[0].from, [0.0, 0.0, 0.0]);
+        assert_eq!(parsed.geometry.lines[0].to, [1.0, 0.0, 0.0]);
+        assert_eq!(parsed.geometry.lines[1].from, [2.0, 0.0, 0.0]);
+        assert_eq!(parsed.geometry.lines[1].to, [0.0, 0.0, 0.0]);
+        assert_eq!(parsed.geometry.lines[2].from, [0.0, 0.0, 0.0]);
+        assert_eq!(parsed.geometry.lines[2].to, [1.0, 0.0, 0.0]);
+        assert_eq!(parsed.geometry.lines[3].to, [2.0, 0.0, 0.0]);
+        assert_eq!(parsed.geometry.lines[4].to, [3.0, 1.0, 0.0]);
+        assert!(parsed
+            .geometry
+            .lines
+            .iter()
+            .all(|line| line.color == Rgba::WHITE));
     }
 
     #[test]
-    fn node_trs_and_matrix_produce_the_same_world_geometry() {
+    fn marker_like_extras_and_line_strips_are_not_interpreted() {
         let json = r#"{
   "asset": {"version": "2.0"},
   "buffers": [{"byteLength": 36}],
   "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
   "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
-  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 3}]}],
   "nodes": [
-    {
-      "mesh": 0,
-      "translation": [1, 2, 3],
-      "rotation": [0, 0, 0.7071067811865476, 0.7071067811865476],
-      "scale": [2, 2, 2]
-    },
-    {
-      "mesh": 0,
-      "matrix": [0, 2, 0, 0, -2, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 1]
-    }
+    {"extras": {"port": 0, "waypoint_in": 0, "waypoint_out": 0}},
+    {"mesh": 0, "children": [], "extras": {"port": 1}}
   ],
-  "scenes": [{"nodes": [0, 1]}],
+  "scenes": [{"nodes": [0, 1], "extras": {"params": [{"name": "closed", "typ": "bool"}]}}],
   "scene": 0
 }"#;
-        let geometry = parse(&glb(json, &triangle_bin()));
-        assert_eq!(geometry.triangles.len(), 2);
-        let expected = [[1.0, -3.0, 2.0], [1.0, -3.0, 4.0], [-1.0, -3.0, 2.0]];
-        for triangle in &geometry.triangles {
-            for (corner, expected_corner) in triangle.corners.iter().zip(expected.iter()) {
-                assert_close(*corner, *expected_corner);
-            }
-        }
-        assert_eq!(geometry.triangles[0].color, Rgba::WHITE);
-    }
-
-    #[test]
-    fn default_scene_selects_its_nodes() {
-        let json = TRIANGLE_JSON
-            .replace(
-                r#""nodes": [{"mesh": 0}]"#,
-                r#""nodes": [{"mesh": 0}, {"mesh": 0, "translation": [10, 0, 0]}]"#,
-            )
-            .replace(
-                r#""scenes": [{"nodes": [0]}]"#,
-                r#""scenes": [{"nodes": [0]}, {"nodes": [1]}]"#,
-            )
-            .replace(r#""scene": 0"#, r#""scene": 1"#);
-        let geometry = parse(&glb(&json, &triangle_bin()));
-        assert_eq!(geometry.triangles.len(), 1);
-        assert_eq!(geometry.triangles[0].corners[0], [10.0, 0.0, 0.0]);
-        assert_eq!(geometry.triangles[0].corners[1], [11.0, 0.0, 0.0]);
-        assert_eq!(geometry.triangles[0].corners[2], [10.0, 0.0, 1.0]);
-    }
-
-    #[test]
-    fn nested_node_transforms_compose_from_parent_to_child() {
-        let json = TRIANGLE_JSON.replace(
-            r#""nodes": [{"mesh": 0}]"#,
-            r#""nodes": [{"children": [1], "translation": [1, 2, 3]}, {"mesh": 0, "scale": [2, 2, 2]}]"#,
+        let bytes = glb(json, &triangle_bin());
+        let parsed = parse_ok(&bytes);
+        assert_eq!(parsed.nodes[0].mesh, None);
+        assert_eq!(parsed.nodes[0].children, Vec::<usize>::new());
+        let port0 = json_field(parsed.nodes[0].extras.as_ref().unwrap(), "port").unwrap();
+        assert_eq!(number(port0), 0.0);
+        assert_eq!(parsed.nodes[1].mesh, Some(0));
+        assert_eq!(
+            parsed.geometry.lines.len(),
+            2,
+            "line strip geometry is kept, not excluded as a marker mesh"
         );
-        let geometry = parse(&glb(&json, &triangle_bin()));
-        assert_eq!(geometry.triangles.len(), 1);
-        let corners = geometry.triangles[0].corners;
-        assert_close(corners[0], [1.0, -3.0, 2.0]);
-        assert_close(corners[1], [3.0, -3.0, 2.0]);
-        assert_close(corners[2], [1.0, -3.0, 4.0]);
+        assert!(parsed.geometry.triangles.is_empty());
+        let params = json_field(parsed.scenes[0].extras.as_ref().unwrap(), "params").unwrap();
+        assert!(matches!(params.kind, RawJsonKind::Array(_)));
+        assert_eq!(
+            parsed.meshes[0].primitives[0].offset,
+            offset_of(&bytes, br#"{"attributes": {"POSITION": 0}, "mode": 3}"#)
+        );
     }
 
     #[test]
-    fn legal_byte_stride_is_respected() {
+    fn unreferenced_meshes_are_part_of_source_geometry() {
+        let json = TRIANGLE_JSON
+            .replace(MESH, r#"{"primitives": [{"attributes": {"POSITION": 0}}]}"#)
+            .replace(
+                r#""meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]"#,
+                r#""meshes": [
+                  {"primitives": [{"attributes": {"POSITION": 0}}]},
+                  {"primitives": [{"attributes": {"POSITION": 0}}]}
+                ]"#,
+            );
+        let parsed = parse_ok(&glb(&json, &triangle_bin()));
+        assert_eq!(parsed.meshes.len(), 2);
+        assert_eq!(parsed.geometry.triangles.len(), 2);
+        assert_eq!(
+            parsed.geometry.triangles[0].corners,
+            parsed.geometry.triangles[1].corners
+        );
+    }
+
+    #[test]
+    fn does_not_require_a_default_scene_or_traverse_the_node_graph() {
         let json = r#"{
   "asset": {"version": "2.0"},
-  "buffers": [{"byteLength": 48}],
-  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48, "byteStride": 16}],
-  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
-  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
-  "nodes": [{"mesh": 0}],
-  "scenes": [{"nodes": [0]}],
-  "scene": 0
+  "nodes": [
+    {"children": [1], "extras": {"port": 0}},
+    {"children": [0]}
+  ],
+  "scenes": [{"nodes": [0]}]
 }"#;
-        let mut bin = Vec::new();
-        for x in [0.0f32, 1.0, 2.0] {
-            push_f32(&mut bin, &[x, 0.0, 0.0, 12345.0]);
+        let parsed = parse_ok(&glb(json, &[]));
+        assert_eq!(parsed.default_scene, None);
+        assert_eq!(parsed.scenes.len(), 1);
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.nodes[0].children, vec![1]);
+        assert_eq!(parsed.nodes[1].children, vec![0]);
+        assert!(parsed.geometry.triangles.is_empty());
+        assert!(parsed.geometry.lines.is_empty());
+    }
+
+    #[test]
+    fn rejects_unsupported_primitive_modes_at_their_file_position() {
+        for mode in [0u32, 2, 5, 6] {
+            let json = TRIANGLE_JSON.replace(
+                PRIMITIVE,
+                &format!(r#"{{"attributes": {{"POSITION": 0}}, "mode": {mode}}}"#),
+            );
+            let bytes = glb(&json, &triangle_bin());
+            let error = expect_error(&bytes);
+            assert_error_contains(&error, "unsupported mode");
+            let needle = format!(r#""mode": {mode}"#);
+            assert_eq!(
+                error.offset,
+                offset_of(&bytes, needle.as_bytes()) + r#""mode": "#.len(),
+                "mode {mode} is reported at its value offset"
+            );
         }
-        let geometry = parse(&glb(json, &bin));
-        assert_eq!(geometry.triangles.len(), 1);
-        assert_eq!(
-            geometry.triangles[0].corners,
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
-        );
     }
 
     #[test]
-    fn material_clamps_base_colour_channels() {
-        let json = TRIANGLE_JSON.replace(
-            r#""meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]"#,
-            r#""materials": [{"pbrMetallicRoughness": {"baseColorFactor": [2.0, -1.0, 0.5, 2.0]}}],
-  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}]"#,
-        );
-        let geometry = parse(&glb(&json, &triangle_bin()));
-        assert_eq!(
-            geometry.triangles[0].color,
-            Rgba {
-                r: 255,
-                g: 0,
-                b: 188,
-                a: 255,
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_glb_container() {
+    fn json_and_container_errors_are_file_relative() {
         let bin = triangle_bin();
-        let valid = glb(TRIANGLE_JSON, &bin);
-        let path = "broken/container.glb";
-
-        let mut bad = valid.clone();
-        bad[0] = b'x';
-        let error = expect_error(&bad, path);
-        assert_has_path(&error, path);
-        assert!(error.message.contains("offset"));
-
-        let mut bad = valid.clone();
-        bad[4] = 3;
-        let error = expect_error(&bad, path);
-        assert!(error.message.contains("version"));
-        assert!(error.message.contains("offset"));
-
-        let mut bad = valid.clone();
-        bad.push(0);
-        let error = expect_error(&bad, path);
-        assert!(error.message.contains("length"));
-
-        let mut bad = valid.clone();
-        let wrong = (valid.len() as u32 - 4).to_le_bytes();
-        bad[8..12].copy_from_slice(&wrong);
-        let error = expect_error(&bad, path);
-        assert!(error.message.contains("length"));
-
-        let mut bad = valid.clone();
-        bad[16..20].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        let error = expect_error(&bad, path);
-        assert!(error.message.contains("chunk type"));
-        assert!(error.message.contains("offset"));
-
-        let mut bad = valid.clone();
-        bad[12..16].copy_from_slice(&1u32.to_le_bytes());
-        let error = expect_error(&bad, path);
-        assert!(error.message.contains("aligned"));
-        assert!(error.message.contains("offset"));
-
-        let duplicate_json = glb_chunks(&[(JSON_CHUNK, b"{}  "), (JSON_CHUNK, b"{}  ")]);
-        let error = expect_error(&duplicate_json, path);
-        assert!(error.message.contains("duplicate"));
-        assert!(error.message.contains("offset"));
-
-        let bin_first = glb_chunks(&[(BIN_CHUNK, &[0, 0, 0, 0]), (JSON_CHUNK, b"{}  ")]);
-        let error = expect_error(&bin_first, path);
-        assert!(error.message.contains("first"));
-
-        let no_json = glb_chunks(&[(BIN_CHUNK, &[0, 0, 0, 0])]);
-        let error = expect_error(&no_json, path);
-        assert!(error.message.contains("no JSON chunk"));
-    }
-
-    #[test]
-    fn json_errors_carry_line_and_column() {
-        let bin = triangle_bin();
-        let path = "broken/json.glb";
-        let error = expect_error(
-            &glb(
-                "{\n  \"asset\": {\"version\": \"2.0\"},\n  \"buffers\": [1,]\n}",
-                &bin,
-            ),
-            path,
-        );
-        assert_has_path(&error, path);
-        let location = error.location.as_ref().unwrap();
-        assert_eq!(location.line, 3);
+        let error = expect_error(&glb(
+            "{\n  \"asset\": {\"version\": \"2.0\"},\n  \"buffers\": [1,]\n}",
+            &bin,
+        ));
         assert_error_contains(&error, "trailing comma");
+        assert!(error.offset > 20, "JSON spans are relative to the GLB file");
 
-        let error = expect_error(&glb("{\"scene\": 0} trailing", &bin), path);
+        let bytes = glb("{\"scene\": 0} trailing", &bin);
+        let error = expect_error(&bytes);
         assert_error_contains(&error, "trailing characters");
-        assert_has_path(&error, path);
+        assert_eq!(error.offset, offset_of(&bytes, b"trailing"));
 
-        let error = expect_error(&glb("{\"a\": 1, \"a\": 2}", &bin), path);
+        let error = expect_error(&glb("{\"a\": 1, \"a\": 2}", &bin));
         assert_error_contains(&error, "duplicate");
 
         let invalid_utf8 = glb_chunks(&[(JSON_CHUNK, &[b'{', 0xff, b'}', b' '])]);
-        let error = expect_error(&invalid_utf8, path);
-        assert_has_path(&error, path);
-        assert!(error.message.contains("UTF-8"));
+        let error = expect_error(&invalid_utf8);
+        assert_error_contains(&error, "UTF-8");
+        assert_eq!(error.offset, 20 + 1);
+
+        let valid = glb(TRIANGLE_JSON, &bin);
+        let mut bad = valid.clone();
+        bad[0] = b'x';
+        let error = expect_error(&bad);
+        assert_eq!(error.offset, 0);
+        assert_error_contains(&error, "magic");
+
+        let mut bad = valid.clone();
+        bad[4] = 3;
+        let error = expect_error(&bad);
+        assert_eq!(error.offset, 4);
+        assert_error_contains(&error, "version");
+
+        let mut bad = valid.clone();
+        bad.push(0);
+        let error = expect_error(&bad);
+        assert_error_contains(&error, "length");
+
+        let mut bad = valid.clone();
+        bad[16..20].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let error = expect_error(&bad);
+        assert_eq!(error.offset, 16);
+        assert_error_contains(&error, "chunk type");
+
+        let mut bad = valid.clone();
+        bad[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let error = expect_error(&bad);
+        assert_eq!(error.offset, 12);
+        assert_error_contains(&error, "aligned");
+
+        let duplicate_json = glb_chunks(&[(JSON_CHUNK, b"{}  "), (JSON_CHUNK, b"{}  ")]);
+        let error = expect_error(&duplicate_json);
+        assert_error_contains(&error, "duplicate");
+        assert_eq!(error.offset, 12 + 8 + 4 + 4);
+
+        let no_json = glb_chunks(&[(BIN_CHUNK, &[0, 0, 0, 0])]);
+        let error = expect_error(&no_json);
+        assert_error_contains(&error, "no JSON chunk");
+        assert_eq!(error.offset, 12);
+
+        let bin_first = glb_chunks(&[(BIN_CHUNK, &[0, 0, 0, 0]), (JSON_CHUNK, b"{}  ")]);
+        let error = expect_error(&bin_first);
+        assert_error_contains(&error, "first");
     }
 
     #[test]
     fn rejects_external_buffer_uri_but_accepts_null_uri() {
-        let path = "models/uri.glb";
         let uri_json = TRIANGLE_JSON.replace(BUFFER, r#"{"byteLength": 36, "uri": "model.bin"}"#);
-        let error = expect_error(&glb(&uri_json, &triangle_bin()), path);
-        assert_has_path(&error, path);
+        let error = expect_error(&glb(&uri_json, &triangle_bin()));
         assert_error_contains(&error, "external URI");
 
         let null_uri_json = TRIANGLE_JSON.replace(BUFFER, r#"{"byteLength": 36, "uri": null}"#);
-        assert!(parse_model_geometry(&glb(&null_uri_json, &triangle_bin()), path).is_ok());
+        assert!(parse(&glb(&null_uri_json, &triangle_bin())).is_ok());
     }
 
     #[test]
     fn rejects_extensions() {
         let bin = triangle_bin();
-        let path = "models/extensions.glb";
 
         let required = TRIANGLE_JSON.replace(
             r#""asset": {"version": "2.0"},"#,
             r#""asset": {"version": "2.0"},
   "extensionsRequired": ["KHR_draco_mesh_compression"],"#,
         );
-        let error = expect_error(&glb(&required, &bin), path);
-        assert_has_path(&error, path);
+        let error = expect_error(&glb(&required, &bin));
         assert_error_contains(&error, "required extension");
 
         let compression = TRIANGLE_JSON.replace(
@@ -2934,7 +2627,7 @@ mod tests {
             r#""asset": {"version": "2.0"},
   "extensionsUsed": ["EXT_meshopt_compression"],"#,
         );
-        let error = expect_error(&glb(&compression, &bin), path);
+        let error = expect_error(&glb(&compression, &bin));
         assert_error_contains(&error, "compression extension");
 
         let unused_optional = TRIANGLE_JSON.replace(
@@ -2942,27 +2635,27 @@ mod tests {
             r#""asset": {"version": "2.0"},
   "extensionsUsed": ["KHR_materials_unlit"],"#,
         );
-        assert!(parse_model_geometry(&glb(&unused_optional, &bin), path).is_ok());
+        assert!(parse(&glb(&unused_optional, &bin)).is_ok());
 
         let primitive_extension = TRIANGLE_JSON.replace(
             PRIMITIVE,
             r#"{"attributes": {"POSITION": 0}, "extensions": {"KHR_draco_mesh_compression": {}}}"#,
         );
-        let error = expect_error(&glb(&primitive_extension, &bin), path);
+        let error = expect_error(&glb(&primitive_extension, &bin));
         assert_error_contains(&error, "extension");
 
         let buffer_view_extension = TRIANGLE_JSON.replace(
             BUFFER_VIEW,
             r#"{"buffer": 0, "byteOffset": 0, "byteLength": 36, "extensions": {"EXT_meshopt_compression": {}}}"#,
         );
-        let error = expect_error(&glb(&buffer_view_extension, &bin), path);
+        let error = expect_error(&glb(&buffer_view_extension, &bin));
         assert_error_contains(&error, "extension");
 
         let accessor_extension = TRIANGLE_JSON.replace(
             ACCESSOR,
             r#"{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "extensions": {}}"#,
         );
-        let error = expect_error(&glb(&accessor_extension, &bin), path);
+        let error = expect_error(&glb(&accessor_extension, &bin));
         assert_error_contains(&error, "extension");
 
         let material_extension = TRIANGLE_JSON.replace(
@@ -2970,109 +2663,99 @@ mod tests {
             r#""materials": [{"extensions": {"KHR_materials_unlit": {}}}],
   "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}]"#,
         );
-        let error = expect_error(&glb(&material_extension, &bin), path);
+        let error = expect_error(&glb(&material_extension, &bin));
         assert_error_contains(&error, "extension");
 
         let node_extension = TRIANGLE_JSON.replace(
             NODE,
             r#"{"mesh": 0, "extensions": {"KHR_lights_punctual": {}}}"#,
         );
-        let error = expect_error(&glb(&node_extension, &bin), path);
+        let error = expect_error(&glb(&node_extension, &bin));
         assert_error_contains(&error, "extension");
     }
 
     #[test]
     fn rejects_skinning_and_morph_targets() {
         let bin = triangle_bin();
-        let path = "models/unsupported.glb";
 
         let skin = TRIANGLE_JSON.replace(NODE, r#"{"mesh": 0, "skin": 0}"#);
-        let error = expect_error(&glb(&skin, &bin), path);
-        assert_has_path(&error, path);
+        let error = expect_error(&glb(&skin, &bin));
         assert_error_contains(&error, "skinning");
 
         let node_weights = TRIANGLE_JSON.replace(NODE, r#"{"mesh": 0, "weights": [1.0]}"#);
-        let error = expect_error(&glb(&node_weights, &bin), path);
+        let error = expect_error(&glb(&node_weights, &bin));
         assert_error_contains(&error, "morph");
 
         let targets = TRIANGLE_JSON.replace(
             PRIMITIVE,
             r#"{"attributes": {"POSITION": 0}, "targets": [{"POSITION": 0}]}"#,
         );
-        let error = expect_error(&glb(&targets, &bin), path);
+        let error = expect_error(&glb(&targets, &bin));
         assert_error_contains(&error, "morph");
 
         let mesh_weights = TRIANGLE_JSON.replace(
             MESH,
             r#"{"primitives": [{"attributes": {"POSITION": 0}}], "weights": [1.0]}"#,
         );
-        let error = expect_error(&glb(&mesh_weights, &bin), path);
+        let error = expect_error(&glb(&mesh_weights, &bin));
         assert_error_contains(&error, "morph");
     }
 
     #[test]
     fn rejects_invalid_primitives_and_accessors() {
         let bin = triangle_bin();
-        let path = "models/invalid.glb";
-
-        let mode =
-            TRIANGLE_JSON.replace(PRIMITIVE, r#"{"attributes": {"POSITION": 0}, "mode": 0}"#);
-        let error = expect_error(&glb(&mode, &bin), path);
-        assert_has_path(&error, path);
-        assert_error_contains(&error, "unsupported mode");
 
         let odd_lines =
             TRIANGLE_JSON.replace(PRIMITIVE, r#"{"attributes": {"POSITION": 0}, "mode": 1}"#);
-        let error = expect_error(&glb(&odd_lines, &bin), path);
+        let error = expect_error(&glb(&odd_lines, &bin));
         assert_error_contains(&error, "LINES");
 
         let missing_position = TRIANGLE_JSON.replace(r#"{"POSITION": 0}"#, r#"{"NORMAL": 0}"#);
-        let error = expect_error(&glb(&missing_position, &bin), path);
+        let error = expect_error(&glb(&missing_position, &bin));
         assert_error_contains(&error, "POSITION");
 
         let sparse = TRIANGLE_JSON.replace(
             ACCESSOR,
             r#"{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "sparse": {}}"#,
         );
-        let error = expect_error(&glb(&sparse, &bin), path);
+        let error = expect_error(&glb(&sparse, &bin));
         assert_error_contains(&error, "sparse");
 
         let missing_view = TRIANGLE_JSON.replace(
             ACCESSOR,
             r#"{"componentType": 5126, "count": 3, "type": "VEC3"}"#,
         );
-        let error = expect_error(&glb(&missing_view, &bin), path);
+        let error = expect_error(&glb(&missing_view, &bin));
         assert_error_contains(&error, "sparse");
 
         let normalized = TRIANGLE_JSON.replace(
             ACCESSOR,
             r#"{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "normalized": true}"#,
         );
-        let error = expect_error(&glb(&normalized, &bin), path);
+        let error = expect_error(&glb(&normalized, &bin));
         assert_error_contains(&error, "normalized");
 
         let out_of_bounds = TRIANGLE_JSON.replace(r#""count": 3"#, r#""count": 4"#);
-        let error = expect_error(&glb(&out_of_bounds, &bin), path);
+        let error = expect_error(&glb(&out_of_bounds, &bin));
         assert_error_contains(&error, "bufferView bounds");
 
         let bad_stride = TRIANGLE_JSON.replace(
             BUFFER_VIEW,
             r#"{"buffer": 0, "byteOffset": 0, "byteLength": 36, "byteStride": 2}"#,
         );
-        let error = expect_error(&glb(&bad_stride, &bin), path);
+        let error = expect_error(&glb(&bad_stride, &bin));
         assert_error_contains(&error, "byteStride");
 
         let bad_position_type = TRIANGLE_JSON.replace(
             ACCESSOR,
             r#"{"bufferView": 0, "componentType": 5123, "count": 3, "type": "VEC3"}"#,
         );
-        let error = expect_error(&glb(&bad_position_type, &bin), path);
+        let error = expect_error(&glb(&bad_position_type, &bin));
         assert_error_contains(&error, "VEC3 FLOAT");
     }
 
     #[test]
     fn rejects_out_of_range_indices_and_references() {
-        let path = "models/ranges.glb";
         let json = r#"{
   "asset": {"version": "2.0"},
   "buffers": [{"byteLength": 48}],
@@ -3093,127 +2776,48 @@ mod tests {
 }"#;
         let mut bin = triangle_bin();
         push_u32(&mut bin, &[0, 1, 3]);
-        let error = expect_error(&glb(json, &bin), path);
-        assert_has_path(&error, path);
+        let error = expect_error(&glb(json, &bin));
         assert_error_contains(&error, "out of range");
 
         let bin = triangle_bin();
         let bad_child = TRIANGLE_JSON.replace(NODE, r#"{"mesh": 0, "children": [5]}"#);
-        let error = expect_error(&glb(&bad_child, &bin), path);
+        let error = expect_error(&glb(&bad_child, &bin));
         assert_error_contains(&error, "out of range");
 
         let bad_scene_node = TRIANGLE_JSON.replace(SCENE, r#"{"nodes": [5]}"#);
-        let error = expect_error(&glb(&bad_scene_node, &bin), path);
+        let error = expect_error(&glb(&bad_scene_node, &bin));
         assert_error_contains(&error, "out of range");
 
         let bad_scene = TRIANGLE_JSON.replace(r#""scene": 0"#, r#""scene": 2"#);
-        let error = expect_error(&glb(&bad_scene, &bin), path);
-        assert_has_path(&error, path);
+        let error = expect_error(&glb(&bad_scene, &bin));
         assert_error_contains(&error, "default scene");
 
         let bad_mesh = TRIANGLE_JSON.replace(NODE, r#"{"mesh": 3}"#);
-        let error = expect_error(&glb(&bad_mesh, &bin), path);
+        let error = expect_error(&glb(&bad_mesh, &bin));
         assert_error_contains(&error, "out of range");
     }
 
     #[test]
-    fn rejects_cycles_missing_scene_and_non_finite_transforms() {
+    fn rejects_invalid_node_transforms_and_non_finite_positions() {
         let bin = triangle_bin();
-        let path = "models/structure.glb";
-
-        let cycle = TRIANGLE_JSON.replace(
-            r#""nodes": [{"mesh": 0}]"#,
-            r#""nodes": [{"mesh": 0, "children": [1]}, {"children": [0]}]"#,
-        );
-        let error = expect_error(&glb(&cycle, &bin), path);
-        assert_has_path(&error, path);
-        assert_error_contains(&error, "cycle");
-
-        let missing_scene = TRIANGLE_JSON.replace(r#""scene": 0"#, r#""extras": {}"#);
-        let error = expect_error(&glb(&missing_scene, &bin), path);
-        assert_has_path(&error, path);
-        assert_error_contains(&error, "missing default scene");
 
         let both_transforms = TRIANGLE_JSON.replace(
             NODE,
             r#"{"mesh": 0, "translation": [0, 0, 0], "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}"#,
         );
-        let error = expect_error(&glb(&both_transforms, &bin), path);
+        let error = expect_error(&glb(&both_transforms, &bin));
         assert_error_contains(&error, "both");
 
         let zero_rotation = TRIANGLE_JSON.replace(NODE, r#"{"mesh": 0, "rotation": [0, 0, 0, 0]}"#);
-        let error = expect_error(&glb(&zero_rotation, &bin), path);
+        let error = expect_error(&glb(&zero_rotation, &bin));
         assert_error_contains(&error, "rotation");
-
-        let huge_translation =
-            TRIANGLE_JSON.replace(NODE, r#"{"mesh": 0, "translation": [1e308, 0, 0]}"#);
-        let error = expect_error(&glb(&huge_translation, &bin), path);
-        assert_has_path(&error, path);
-        assert_error_contains(&error, "non-finite");
 
         let mut non_finite_position = Vec::new();
         push_f32(
             &mut non_finite_position,
             &[f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         );
-        let error = expect_error(&glb(TRIANGLE_JSON, &non_finite_position), path);
-        assert_has_path(&error, path);
+        let error = expect_error(&glb(TRIANGLE_JSON, &non_finite_position));
         assert_error_contains(&error, "non-finite");
-    }
-
-    #[test]
-    fn marker_nodes_derive_ports_and_default_scene_params_stay_raw() {
-        use super::parse_glb_annotation;
-
-        let json = r#"{
-  "asset": {"version": "2.0"},
-  "buffers": [{"byteLength": 36}],
-  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
-  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
-  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 3}]}],
-  "nodes": [{"mesh": 0, "extras": {"port": 0}}],
-  "scenes": [{"nodes": [0], "extras": {"params": [{"name": "closed", "typ": "bool"}]}}],
-  "scene": 0
-}"#;
-        let mut bin = Vec::new();
-        // Game points v0=(0,0,0), v1=(0,1,0), v2=(0,1,1); glTF (x, y, z) -> game (x, -z, y).
-        push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, -1.0]);
-        let (geometry, annotation) =
-            parse_glb_annotation(&glb(json, &bin), PATH).expect("GLB parses");
-        assert!(geometry.triangles.is_empty());
-        assert!(geometry.lines.is_empty());
-        assert_eq!(annotation.markers.len(), 1);
-        let marker = &annotation.markers[0];
-        assert_eq!(marker.position, [0.0, 1.0, 1.0]);
-        assert_eq!(marker.normal, [0.0, 1.0, 0.0]);
-        assert_eq!(marker.direction, [0.0, 0.0, 1.0]);
-        assert_eq!(marker.roles.len(), 1);
-        assert!(annotation.params.is_some());
-    }
-
-    #[test]
-    fn marker_nodes_reject_missing_meshes_and_zero_normals() {
-        use super::parse_glb_annotation;
-
-        let missing = r#"{
-  "asset": {"version": "2.0"},
-  "nodes": [{"extras": {"port": 0}}],
-  "scenes": [{"nodes": [0]}],
-  "scene": 0
-}"#;
-        assert!(parse_glb_annotation(&glb(missing, &[]), PATH).is_err());
-        let zero_normal = r#"{
-  "asset": {"version": "2.0"},
-  "buffers": [{"byteLength": 36}],
-  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
-  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
-  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 3}]}],
-  "nodes": [{"mesh": 0, "extras": {"port": 0}}],
-  "scenes": [{"nodes": [0]}],
-  "scene": 0
-}"#;
-        let mut bin = Vec::new();
-        push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        assert!(parse_glb_annotation(&glb(zero_normal, &bin), PATH).is_err());
     }
 }

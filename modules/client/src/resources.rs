@@ -7,7 +7,7 @@
 
 use ccineud_common::load::{decode_resource_pack, ResourceContext};
 use ccineud_common::registry::element::ElementMeta;
-use ccineud_common::registry::model::Model3DDef;
+use ccineud_common::registry::model::{Model3DDef, ModelGeometrySlot};
 use ccineud_common::registry::symbol::{OneLineModelDef, SymbolShapeEntry};
 use ccineud_common::registry::{L10nKey, RegistryKey, ResourcePack};
 use ccineud_resources::error::PackError;
@@ -93,8 +93,8 @@ impl Resources {
     }
 
     /// Expanded mesh addressed by a model's `geometry` handle.
-    pub fn model_geometry(&self, id: RegistryId<ModelGeometry>) -> Option<&ModelGeometry> {
-        self.pack.model_geometry.get(id)
+    pub fn model_geometry(&self, id: RegistryId<ModelGeometrySlot>) -> Option<&ModelGeometry> {
+        self.pack.model_geometry.get(RegistryId::new(id.index()))
     }
 }
 
@@ -433,7 +433,9 @@ mod tests {
         assert!((model.bounds.upper.z - 1.61).abs() < 1e-4);
         let geometry = pack
             .model_geometry
-            .get(model.geometry)
+            .get(ccineud_resources::registry::RegistryId::new(
+                model.geometry.index(),
+            ))
             .expect("geometry exists");
         assert_eq!(geometry.triangles.len(), 176);
         assert!(geometry
@@ -461,7 +463,9 @@ mod tests {
         );
         let workshop_geometry = pack
             .model_geometry
-            .get(workshop.geometry)
+            .get(ccineud_resources::registry::RegistryId::new(
+                workshop.geometry.index(),
+            ))
             .expect("workshop geometry");
         assert!(workshop_geometry.triangles.len() > 10_000);
         let top_vertices: Vec<_> = workshop_geometry
