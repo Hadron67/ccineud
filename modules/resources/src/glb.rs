@@ -15,9 +15,7 @@
 //! required and no world transform or axis conversion is applied; geometry is
 //! emitted in source coordinates for every mesh.
 
-use std::fmt;
-
-use crate::error::SourceSpan;
+use crate::error::ParseError;
 use crate::geometry::{LineSegment, ModelGeometry, Triangle};
 use ccineud_util::math::Rgba;
 
@@ -25,28 +23,11 @@ const GLB_MAGIC: &[u8; 4] = b"glTF";
 const CHUNK_TYPE_JSON: u32 = 0x4E4F534A;
 const CHUNK_TYPE_BIN: u32 = 0x004E4942;
 
-/// Failure to parse one GLB file, with its position relative to that file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GlbError {
-    /// Human-readable explanation.
-    pub message: Box<str>,
-    /// Byte range of the offending input.
-    pub span: SourceSpan,
-}
-
-impl fmt::Display for GlbError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at byte offset {}", self.message, self.span.start)
-    }
-}
-
-impl std::error::Error for GlbError {}
-
 /// One raw JSON value with the file position of its syntax.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawJson {
-    /// Byte range of the value.
-    pub span: SourceSpan,
+    /// Zero-based byte offset of the value in the file.
+    pub offset: usize,
     /// Value payload.
     pub kind: RawJsonKind,
 }
@@ -73,8 +54,8 @@ pub enum RawJsonKind {
 pub struct RawJsonField {
     /// Key text.
     pub name: Box<str>,
-    /// Byte range of the value.
-    pub span: SourceSpan,
+    /// Zero-based byte offset of the value in the file.
+    pub offset: usize,
     /// Field value.
     pub value: RawJson,
 }
@@ -86,8 +67,8 @@ pub struct GlbScene {
     pub nodes: Vec<usize>,
     /// Complete `extras` value, when present.
     pub extras: Option<RawJson>,
-    /// Byte range of the scene object.
-    pub span: SourceSpan,
+    /// Zero-based byte offset of the scene object in the file.
+    pub offset: usize,
 }
 
 /// Local transform of one node, in source syntax.
@@ -117,8 +98,8 @@ pub struct GlbNode {
     pub transform: GlbTransform,
     /// Complete `extras` value, when present.
     pub extras: Option<RawJson>,
-    /// Byte range of the node object.
-    pub span: SourceSpan,
+    /// Zero-based byte offset of the node object in the file.
+    pub offset: usize,
 }
 
 /// One mesh primitive after accessor expansion.
@@ -132,8 +113,8 @@ pub struct GlbPrimitive {
     pub indices: Option<Vec<u32>>,
     /// Flat primitive colour.
     pub color: Rgba,
-    /// Byte range of the primitive object.
-    pub span: SourceSpan,
+    /// Zero-based byte offset of the primitive object in the file.
+    pub offset: usize,
 }
 
 /// Primitive mode representable by [`ModelGeometry`].
@@ -152,8 +133,8 @@ pub enum GlbPrimitiveMode {
 pub struct GlbMesh {
     /// Primitives in source order.
     pub primitives: Vec<GlbPrimitive>,
-    /// Byte range of the mesh object.
-    pub span: SourceSpan,
+    /// Zero-based byte offset of the mesh object in the file.
+    pub offset: usize,
 }
 
 /// One parsed GLB file: the complete supported syntax, its source-coordinate
@@ -173,7 +154,7 @@ pub struct Glb {
 }
 
 /// Parses one GLB file from its bytes.
-pub fn parse(bytes: &[u8]) -> Result<Glb, GlbError> {
+pub fn parse(bytes: &[u8]) -> Result<Glb, ParseError> {
     let container = parse_container(bytes)?;
     let json_text = decode_json_chunk(container.json, container.json_offset)?;
     let doc = parse_json(json_text, container.json_offset)?;
@@ -218,24 +199,23 @@ struct Container<'a> {
     json_offset: usize,
 }
 
-fn binary_error(start: usize, length: usize, message: impl Into<Box<str>>) -> GlbError {
-    GlbError {
+fn binary_error(offset: usize, message: impl Into<Box<str>>) -> ParseError {
+    ParseError {
+        offset,
         message: message.into(),
-        span: SourceSpan { start, length },
     }
 }
 
-fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, GlbError> {
+fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, ParseError> {
     if bytes.len() < 12 {
-        return Err(binary_error(0, bytes.len(), "truncated GLB header"));
+        return Err(binary_error(0, "truncated GLB header"));
     }
     if &bytes[0..4] != GLB_MAGIC {
-        return Err(binary_error(0, 4, "invalid GLB magic (expected `glTF`)"));
+        return Err(binary_error(0, "invalid GLB magic (expected `glTF`)"));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if version != 2 {
         return Err(binary_error(
-            4,
             4,
             format!("unsupported GLB version {version} (expected 2)"),
         ));
@@ -244,7 +224,6 @@ fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, GlbError> {
     if declared_length != bytes.len() {
         return Err(binary_error(
             8,
-            4,
             format!(
                 "GLB header length {declared_length} does not match file length {}",
                 bytes.len()
@@ -258,11 +237,7 @@ fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, GlbError> {
     let mut first_chunk = true;
     while position < bytes.len() {
         if bytes.len() - position < 8 {
-            return Err(binary_error(
-                position,
-                bytes.len() - position,
-                "truncated GLB chunk header",
-            ));
+            return Err(binary_error(position, "truncated GLB chunk header"));
         }
         let chunk_length = u32::from_le_bytes([
             bytes[position],
@@ -281,29 +256,26 @@ fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, GlbError> {
         if chunk_length % 4 != 0 {
             return Err(binary_error(
                 chunk_header,
-                4,
                 format!("GLB chunk length {chunk_length} is not 4-byte aligned"),
             ));
         }
         let Some(data_end) = data_start.checked_add(chunk_length) else {
-            return Err(binary_error(chunk_header, 8, "GLB chunk length overflows"));
+            return Err(binary_error(chunk_header, "GLB chunk length overflows"));
         };
         if data_end > bytes.len() {
             return Err(binary_error(
                 chunk_header,
-                8,
                 format!("GLB chunk of {chunk_length} bytes extends beyond the end of the file"),
             ));
         }
         match chunk_type {
             CHUNK_TYPE_JSON => {
                 if json.is_some() {
-                    return Err(binary_error(chunk_header + 4, 4, "duplicate JSON chunk"));
+                    return Err(binary_error(chunk_header + 4, "duplicate JSON chunk"));
                 }
                 if !first_chunk {
                     return Err(binary_error(
                         chunk_header + 4,
-                        4,
                         "the JSON chunk must be the first GLB chunk",
                     ));
                 }
@@ -312,14 +284,13 @@ fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, GlbError> {
             }
             CHUNK_TYPE_BIN => {
                 if bin.is_some() {
-                    return Err(binary_error(chunk_header + 4, 4, "duplicate BIN chunk"));
+                    return Err(binary_error(chunk_header + 4, "duplicate BIN chunk"));
                 }
                 bin = Some(&bytes[data_start..data_end]);
             }
             other => {
                 return Err(binary_error(
                     chunk_header + 4,
-                    4,
                     format!("unknown GLB chunk type 0x{other:08X}"),
                 ));
             }
@@ -328,11 +299,7 @@ fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, GlbError> {
         position = data_end;
     }
     let Some(json) = json else {
-        return Err(binary_error(
-            12,
-            bytes.len().saturating_sub(12),
-            "GLB has no JSON chunk",
-        ));
+        return Err(binary_error(12, "GLB has no JSON chunk"));
     };
     Ok(Container {
         json,
@@ -341,14 +308,13 @@ fn parse_container<'a>(bytes: &'a [u8]) -> Result<Container<'a>, GlbError> {
     })
 }
 
-fn decode_json_chunk<'a>(chunk: &'a [u8], json_offset: usize) -> Result<&'a str, GlbError> {
+fn decode_json_chunk<'a>(chunk: &'a [u8], json_offset: usize) -> Result<&'a str, ParseError> {
     match std::str::from_utf8(chunk) {
         Ok(text) => Ok(text),
         Err(error) => {
             let valid = error.valid_up_to();
             Err(binary_error(
                 json_offset + valid,
-                1,
                 "GLB JSON chunk is not valid UTF-8",
             ))
         }
@@ -363,7 +329,6 @@ struct JsonDoc {
 struct JsonNode {
     kind: JsonKind,
     offset: usize,
-    end: usize,
 }
 
 enum JsonKind {
@@ -375,13 +340,10 @@ enum JsonKind {
     Object(Vec<(String, usize)>),
 }
 
-fn json_error(base: usize, _text: &str, offset: usize, message: impl Into<Box<str>>) -> GlbError {
-    GlbError {
+fn json_error(base: usize, _text: &str, offset: usize, message: impl Into<Box<str>>) -> ParseError {
+    ParseError {
+        offset: base + offset,
         message: message.into(),
-        span: SourceSpan {
-            start: base + offset,
-            length: 1,
-        },
     }
 }
 
@@ -428,7 +390,7 @@ enum ParseAction {
     Fail(&'static str),
 }
 
-fn parse_json(text: &str, base: usize) -> Result<JsonDoc, GlbError> {
+fn parse_json(text: &str, base: usize) -> Result<JsonDoc, ParseError> {
     let bytes = text.as_bytes();
     let mut position = 0usize;
     let mut nodes: Vec<JsonNode> = Vec::new();
@@ -627,7 +589,6 @@ fn parse_json(text: &str, base: usize) -> Result<JsonDoc, GlbError> {
                 nodes.push(JsonNode {
                     kind: JsonKind::Array(items),
                     offset: start,
-                    end: position,
                 });
                 pending = Some(id);
             }
@@ -645,7 +606,6 @@ fn parse_json(text: &str, base: usize) -> Result<JsonDoc, GlbError> {
                 nodes.push(JsonNode {
                     kind: JsonKind::Object(entries),
                     offset: start,
-                    end: position,
                 });
                 pending = Some(id);
             }
@@ -664,7 +624,7 @@ fn parse_value(
     nodes: &mut Vec<JsonNode>,
     stack: &mut Vec<Frame>,
     pending: &mut Option<usize>,
-) -> Result<(), GlbError> {
+) -> Result<(), ParseError> {
     if *position >= bytes.len() {
         return Err(json_error(
             base,
@@ -698,25 +658,24 @@ fn parse_value(
             nodes.push(JsonNode {
                 kind: JsonKind::String(value),
                 offset: start,
-                end: *position,
             });
             *pending = Some(id);
         }
         b't' => {
             expect_literal(bytes, text, base, position, b"true")?;
-            push_scalar(nodes, pending, JsonKind::Bool(true), start, *position);
+            push_scalar(nodes, pending, JsonKind::Bool(true), start);
         }
         b'f' => {
             expect_literal(bytes, text, base, position, b"false")?;
-            push_scalar(nodes, pending, JsonKind::Bool(false), start, *position);
+            push_scalar(nodes, pending, JsonKind::Bool(false), start);
         }
         b'n' => {
             expect_literal(bytes, text, base, position, b"null")?;
-            push_scalar(nodes, pending, JsonKind::Null, start, *position);
+            push_scalar(nodes, pending, JsonKind::Null, start);
         }
         b'-' | b'0'..=b'9' => {
             let value = parse_json_number(bytes, text, base, position)?;
-            push_scalar(nodes, pending, JsonKind::Number(value), start, *position);
+            push_scalar(nodes, pending, JsonKind::Number(value), start);
         }
         b']' | b'}' => {
             return Err(json_error(base, text, start, "unexpected closing bracket"));
@@ -747,10 +706,9 @@ fn push_scalar(
     pending: &mut Option<usize>,
     kind: JsonKind,
     offset: usize,
-    end: usize,
 ) {
     let id = nodes.len();
-    nodes.push(JsonNode { kind, offset, end });
+    nodes.push(JsonNode { kind, offset });
     *pending = Some(id);
 }
 
@@ -760,7 +718,7 @@ fn expect_literal(
     base: usize,
     position: &mut usize,
     word: &[u8],
-) -> Result<(), GlbError> {
+) -> Result<(), ParseError> {
     let start = *position;
     if !bytes[start..].starts_with(word) {
         return Err(json_error(
@@ -786,7 +744,7 @@ fn parse_json_number(
     text: &str,
     base: usize,
     position: &mut usize,
-) -> Result<f64, GlbError> {
+) -> Result<f64, ParseError> {
     let start = *position;
     if bytes[*position] == b'-' {
         *position += 1;
@@ -854,7 +812,7 @@ fn parse_json_string(
     text: &str,
     base: usize,
     position: &mut usize,
-) -> Result<String, GlbError> {
+) -> Result<String, ParseError> {
     let start = *position;
     if *position >= bytes.len() || bytes[*position] != b'"' {
         return Err(json_error(base, text, start, "expected a JSON string"));
@@ -985,7 +943,7 @@ fn parse_hex_quad(
     base: usize,
     position: usize,
     string_start: usize,
-) -> Result<u16, GlbError> {
+) -> Result<u16, ParseError> {
     if position
         .checked_add(4)
         .map_or(true, |end| end > bytes.len())
@@ -1026,7 +984,7 @@ struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    fn err(&self, offset: usize, message: impl Into<Box<str>>) -> GlbError {
+    fn err(&self, offset: usize, message: impl Into<Box<str>>) -> ParseError {
         json_error(self.base, self.json_text, offset, message)
     }
 
@@ -1034,12 +992,8 @@ impl<'a> Context<'a> {
         self.doc.nodes[id].offset
     }
 
-    fn span(&self, id: usize) -> SourceSpan {
-        let node = &self.doc.nodes[id];
-        SourceSpan {
-            start: self.base + node.offset,
-            length: node.end.saturating_sub(node.offset),
-        }
+    fn file_offset(&self, id: usize) -> usize {
+        self.base + self.doc.nodes[id].offset
     }
 
     fn kind(&self, id: usize) -> &JsonKind {
@@ -1065,7 +1019,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn require_field(&self, id: usize, key: &str, what: &str) -> Result<usize, GlbError> {
+    fn require_field(&self, id: usize, key: &str, what: &str) -> Result<usize, ParseError> {
         self.field(id, key).ok_or_else(|| {
             self.err(
                 self.offset(id),
@@ -1074,35 +1028,35 @@ impl<'a> Context<'a> {
         })
     }
 
-    fn expect_object(&self, id: usize, what: &str) -> Result<&[(String, usize)], GlbError> {
+    fn expect_object(&self, id: usize, what: &str) -> Result<&[(String, usize)], ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Object(entries) => Ok(entries),
             _ => Err(self.err(self.offset(id), format!("{what} must be a JSON object"))),
         }
     }
 
-    fn expect_array(&self, id: usize, what: &str) -> Result<&[usize], GlbError> {
+    fn expect_array(&self, id: usize, what: &str) -> Result<&[usize], ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Array(items) => Ok(items),
             _ => Err(self.err(self.offset(id), format!("{what} must be a JSON array"))),
         }
     }
 
-    fn expect_string<'b>(&'b self, id: usize, what: &str) -> Result<&'b str, GlbError> {
+    fn expect_string<'b>(&'b self, id: usize, what: &str) -> Result<&'b str, ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::String(value) => Ok(value),
             _ => Err(self.err(self.offset(id), format!("{what} must be a string"))),
         }
     }
 
-    fn expect_bool(&self, id: usize, what: &str) -> Result<bool, GlbError> {
+    fn expect_bool(&self, id: usize, what: &str) -> Result<bool, ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Bool(value) => Ok(*value),
             _ => Err(self.err(self.offset(id), format!("{what} must be a boolean"))),
         }
     }
 
-    fn number(&self, id: usize, what: &str) -> Result<f64, GlbError> {
+    fn number(&self, id: usize, what: &str) -> Result<f64, ParseError> {
         match &self.doc.nodes[id].kind {
             JsonKind::Number(value) if value.is_finite() => Ok(*value),
             JsonKind::Number(_) => Err(self.err(self.offset(id), format!("{what} must be finite"))),
@@ -1110,7 +1064,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn integer(&self, id: usize, what: &str) -> Result<u64, GlbError> {
+    fn integer(&self, id: usize, what: &str) -> Result<u64, ParseError> {
         let value = self.number(id, what)?;
         if value < 0.0 || value.fract() != 0.0 || value > 9_007_199_254_740_991.0 {
             return Err(self.err(
@@ -1121,7 +1075,7 @@ impl<'a> Context<'a> {
         Ok(value as u64)
     }
 
-    fn index(&self, id: usize, len: usize, what: &str) -> Result<usize, GlbError> {
+    fn index(&self, id: usize, len: usize, what: &str) -> Result<usize, ParseError> {
         let value = self.integer(id, what)?;
         let index = usize::try_from(value).map_err(|_| {
             self.err(
@@ -1139,7 +1093,7 @@ impl<'a> Context<'a> {
     }
 }
 
-fn usize_from_integer(ctx: &Context<'_>, id: usize, what: &str) -> Result<usize, GlbError> {
+fn usize_from_integer(ctx: &Context<'_>, id: usize, what: &str) -> Result<usize, ParseError> {
     let value = ctx.integer(id, what)?;
     usize::try_from(value).map_err(|_| ctx.err(ctx.offset(id), format!("{what} is too large")))
 }
@@ -1148,7 +1102,7 @@ fn number_array<const N: usize>(
     ctx: &Context<'_>,
     id: usize,
     what: &str,
-) -> Result<[f64; N], GlbError> {
+) -> Result<[f64; N], ParseError> {
     let items = ctx.expect_array(id, what)?;
     if items.len() != N {
         return Err(ctx.err(ctx.offset(id), format!("{what} must contain {N} numbers")));
@@ -1160,7 +1114,7 @@ fn number_array<const N: usize>(
     Ok(values)
 }
 
-fn check_top_level_extensions(ctx: &Context<'_>) -> Result<(), GlbError> {
+fn check_top_level_extensions(ctx: &Context<'_>) -> Result<(), ParseError> {
     if let Some(required_id) = ctx.field_non_null(ctx.root, "extensionsRequired") {
         let items = ctx.expect_array(required_id, "`extensionsRequired`")?;
         if let Some(&first) = items.first() {
@@ -1190,7 +1144,7 @@ struct BufferInfo {
     byte_length: usize,
 }
 
-fn parse_buffers(ctx: &Context<'_>) -> Result<Vec<BufferInfo>, GlbError> {
+fn parse_buffers(ctx: &Context<'_>) -> Result<Vec<BufferInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "buffers") else {
         return Ok(Vec::new());
     };
@@ -1241,7 +1195,7 @@ struct BufferViewInfo {
 fn parse_buffer_views(
     ctx: &Context<'_>,
     buffers: &[BufferInfo],
-) -> Result<Vec<BufferViewInfo>, GlbError> {
+) -> Result<Vec<BufferViewInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "bufferViews") else {
         return Ok(Vec::new());
     };
@@ -1340,7 +1294,7 @@ struct AccessorInfo {
 fn parse_accessors(
     ctx: &Context<'_>,
     views: &[BufferViewInfo],
-) -> Result<Vec<AccessorInfo>, GlbError> {
+) -> Result<Vec<AccessorInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "accessors") else {
         return Ok(Vec::new());
     };
@@ -1475,7 +1429,7 @@ struct MaterialInfo {
     color: Rgba,
 }
 
-fn parse_materials(ctx: &Context<'_>) -> Result<Vec<MaterialInfo>, GlbError> {
+fn parse_materials(ctx: &Context<'_>) -> Result<Vec<MaterialInfo>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "materials") else {
         return Ok(Vec::new());
     };
@@ -1560,7 +1514,7 @@ fn parse_meshes(
     accessors: &[AccessorInfo],
     views: &[BufferViewInfo],
     materials: &[MaterialInfo],
-) -> Result<Vec<GlbMesh>, GlbError> {
+) -> Result<Vec<GlbMesh>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "meshes") else {
         return Ok(Vec::new());
     };
@@ -1715,12 +1669,12 @@ fn parse_meshes(
                 positions,
                 indices,
                 color,
-                span: ctx.span(primitive_id),
+                offset: ctx.file_offset(primitive_id),
             });
         }
         meshes.push(GlbMesh {
             primitives,
-            span: ctx.span(mesh_id),
+            offset: ctx.file_offset(mesh_id),
         });
     }
     Ok(meshes)
@@ -1731,7 +1685,7 @@ fn read_positions(
     accessor: &AccessorInfo,
     views: &[BufferViewInfo],
     accessor_index: usize,
-) -> Result<Vec<[f32; 3]>, GlbError> {
+) -> Result<Vec<[f32; 3]>, ParseError> {
     let Some(bin) = ctx.bin else {
         return Err(ctx.err(
             accessor.offset,
@@ -1787,7 +1741,7 @@ fn read_indices(
     accessor: &AccessorInfo,
     views: &[BufferViewInfo],
     accessor_index: usize,
-) -> Result<Vec<u32>, GlbError> {
+) -> Result<Vec<u32>, ParseError> {
     let Some(bin) = ctx.bin else {
         return Err(ctx.err(
             accessor.offset,
@@ -1844,7 +1798,7 @@ fn read_indices(
     Ok(indices)
 }
 
-fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<GlbNode>, GlbError> {
+fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<GlbNode>, ParseError> {
     let Some(field) = ctx.field_non_null(ctx.root, "nodes") else {
         return Ok(Vec::new());
     };
@@ -1944,7 +1898,7 @@ fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<GlbNode>, Glb
             children,
             transform,
             extras,
-            span: ctx.span(item),
+            offset: ctx.file_offset(item),
         });
     }
     Ok(nodes)
@@ -1953,7 +1907,7 @@ fn parse_nodes(ctx: &Context<'_>, mesh_count: usize) -> Result<Vec<GlbNode>, Glb
 fn parse_scenes(
     ctx: &Context<'_>,
     node_count: usize,
-) -> Result<(Vec<GlbScene>, Option<usize>), GlbError> {
+) -> Result<(Vec<GlbScene>, Option<usize>), ParseError> {
     let mut scenes = Vec::new();
     if let Some(field) = ctx.field_non_null(ctx.root, "scenes") {
         let items = ctx.expect_array(field, "`scenes`")?;
@@ -1974,7 +1928,7 @@ fn parse_scenes(
             scenes.push(GlbScene {
                 nodes: scene_nodes,
                 extras,
-                span: ctx.span(item),
+                offset: ctx.file_offset(item),
             });
         }
     }
@@ -2005,7 +1959,7 @@ fn parse_scenes(
 
 fn raw_json(ctx: &Context<'_>, id: usize) -> RawJson {
     let node = &ctx.doc.nodes[id];
-    let span = ctx.span(id);
+    let offset = ctx.file_offset(id);
     let kind = match &node.kind {
         JsonKind::Null => RawJsonKind::Null,
         JsonKind::Bool(value) => RawJsonKind::Bool(*value),
@@ -2021,14 +1975,14 @@ fn raw_json(ctx: &Context<'_>, id: usize) -> RawJson {
                     let value_json = raw_json(ctx, *value);
                     RawJsonField {
                         name: Box::from(name.as_str()),
-                        span: value_json.span,
+                        offset: value_json.offset,
                         value: value_json,
                     }
                 })
                 .collect(),
         ),
     };
-    RawJson { span, kind }
+    RawJson { offset, kind }
 }
 
 fn source_geometry(meshes: &[GlbMesh]) -> ModelGeometry {
@@ -2080,7 +2034,7 @@ fn source_geometry(meshes: &[GlbMesh]) -> ModelGeometry {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, Glb, GlbError, GlbPrimitiveMode, GlbTransform, RawJson, RawJsonKind};
+    use super::{parse, Glb, GlbPrimitiveMode, GlbTransform, ParseError, RawJson, RawJsonKind};
     use ccineud_util::math::Rgba;
 
     const JSON_CHUNK: u32 = 0x4E4F534A;
@@ -2166,14 +2120,14 @@ mod tests {
         parse(bytes).expect("GLB should parse")
     }
 
-    fn expect_error(bytes: &[u8]) -> GlbError {
+    fn expect_error(bytes: &[u8]) -> ParseError {
         match parse(bytes) {
             Ok(glb) => panic!("expected an error, parsed {glb:?}"),
             Err(error) => error,
         }
     }
 
-    fn assert_error_contains(error: &GlbError, needle: &str) {
+    fn assert_error_contains(error: &ParseError, needle: &str) {
         assert!(
             error.message.contains(needle),
             "message {:?} does not contain {:?}",
@@ -2257,11 +2211,10 @@ mod tests {
         assert_eq!(string(json_field(node0_extras, "label").unwrap()), "a");
         let extras_text = br#"{"port": 0, "label": "a"}"#;
         assert_eq!(
-            node0_extras.span.start,
+            node0_extras.offset,
             offset_of(&bytes, extras_text),
             "extras position is relative to the GLB file"
         );
-        assert_eq!(node0_extras.span.length, extras_text.len());
 
         let node1 = &parsed.nodes[1];
         assert_eq!(node1.children, vec![0]);
@@ -2274,7 +2227,7 @@ mod tests {
             }
         );
         assert_eq!(
-            node1.extras.as_ref().unwrap().span.start,
+            node1.extras.as_ref().unwrap().offset,
             offset_of(&bytes, br#"{"waypoint_in": 1}"#)
         );
 
@@ -2309,7 +2262,7 @@ mod tests {
         assert!(matches!(items[2].kind, RawJsonKind::Null));
         assert_eq!(string(&items[3]), "x");
         assert_eq!(
-            parsed.scenes[0].extras.as_ref().unwrap().span.start,
+            parsed.scenes[0].extras.as_ref().unwrap().offset,
             offset_of(
                 &bytes,
                 br#"{"params": [{"name": "closed", "typ": "bool"}]}"#
@@ -2413,15 +2366,11 @@ mod tests {
             }
         );
         assert_eq!(
-            primitive.span.start,
+            primitive.offset,
             offset_of(
                 &bytes,
                 br#"{"attributes": {"POSITION": 0, "NORMAL": 0}, "indices": 1, "material": 0}"#
             )
-        );
-        assert_eq!(
-            primitive.span.length,
-            br#"{"attributes": {"POSITION": 0, "NORMAL": 0}, "indices": 1, "material": 0}"#.len()
         );
 
         assert_eq!(parsed.geometry.triangles.len(), 2);
@@ -2519,7 +2468,7 @@ mod tests {
         let params = json_field(parsed.scenes[0].extras.as_ref().unwrap(), "params").unwrap();
         assert!(matches!(params.kind, RawJsonKind::Array(_)));
         assert_eq!(
-            parsed.meshes[0].primitives[0].span.start,
+            parsed.meshes[0].primitives[0].offset,
             offset_of(&bytes, br#"{"attributes": {"POSITION": 0}, "mode": 3}"#)
         );
     }
@@ -2576,11 +2525,10 @@ mod tests {
             assert_error_contains(&error, "unsupported mode");
             let needle = format!(r#""mode": {mode}"#);
             assert_eq!(
-                error.span.start,
+                error.offset,
                 offset_of(&bytes, needle.as_bytes()) + r#""mode": "#.len(),
                 "mode {mode} is reported at its value offset"
             );
-            assert_eq!(error.span.length, 1);
         }
     }
 
@@ -2592,15 +2540,12 @@ mod tests {
             &bin,
         ));
         assert_error_contains(&error, "trailing comma");
-        assert!(
-            error.span.start > 20,
-            "JSON spans are relative to the GLB file"
-        );
+        assert!(error.offset > 20, "JSON spans are relative to the GLB file");
 
         let bytes = glb("{\"scene\": 0} trailing", &bin);
         let error = expect_error(&bytes);
         assert_error_contains(&error, "trailing characters");
-        assert_eq!(error.span.start, offset_of(&bytes, b"trailing"));
+        assert_eq!(error.offset, offset_of(&bytes, b"trailing"));
 
         let error = expect_error(&glb("{\"a\": 1, \"a\": 2}", &bin));
         assert_error_contains(&error, "duplicate");
@@ -2608,19 +2553,19 @@ mod tests {
         let invalid_utf8 = glb_chunks(&[(JSON_CHUNK, &[b'{', 0xff, b'}', b' '])]);
         let error = expect_error(&invalid_utf8);
         assert_error_contains(&error, "UTF-8");
-        assert_eq!(error.span.start, 20 + 1);
+        assert_eq!(error.offset, 20 + 1);
 
         let valid = glb(TRIANGLE_JSON, &bin);
         let mut bad = valid.clone();
         bad[0] = b'x';
         let error = expect_error(&bad);
-        assert_eq!(error.span.start, 0);
+        assert_eq!(error.offset, 0);
         assert_error_contains(&error, "magic");
 
         let mut bad = valid.clone();
         bad[4] = 3;
         let error = expect_error(&bad);
-        assert_eq!(error.span.start, 4);
+        assert_eq!(error.offset, 4);
         assert_error_contains(&error, "version");
 
         let mut bad = valid.clone();
@@ -2631,24 +2576,24 @@ mod tests {
         let mut bad = valid.clone();
         bad[16..20].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         let error = expect_error(&bad);
-        assert_eq!(error.span.start, 16);
+        assert_eq!(error.offset, 16);
         assert_error_contains(&error, "chunk type");
 
         let mut bad = valid.clone();
         bad[12..16].copy_from_slice(&1u32.to_le_bytes());
         let error = expect_error(&bad);
-        assert_eq!(error.span.start, 12);
+        assert_eq!(error.offset, 12);
         assert_error_contains(&error, "aligned");
 
         let duplicate_json = glb_chunks(&[(JSON_CHUNK, b"{}  "), (JSON_CHUNK, b"{}  ")]);
         let error = expect_error(&duplicate_json);
         assert_error_contains(&error, "duplicate");
-        assert_eq!(error.span.start, 12 + 8 + 4 + 4);
+        assert_eq!(error.offset, 12 + 8 + 4 + 4);
 
         let no_json = glb_chunks(&[(BIN_CHUNK, &[0, 0, 0, 0])]);
         let error = expect_error(&no_json);
         assert_error_contains(&error, "no JSON chunk");
-        assert_eq!(error.span.start, 12);
+        assert_eq!(error.offset, 12);
 
         let bin_first = glb_chunks(&[(BIN_CHUNK, &[0, 0, 0, 0]), (JSON_CHUNK, b"{}  ")]);
         let error = expect_error(&bin_first);

@@ -8,7 +8,7 @@
 use ccineud_common::load::{decode_resource_pack, ResourceContext};
 use ccineud_common::registry::element::ElementMeta;
 use ccineud_common::registry::model::{Model3DDef, ModelGeometrySlot};
-use ccineud_common::registry::symbol::OneLineModelDef;
+use ccineud_common::registry::symbol::{OneLineModelDef, SymbolShapeEntry};
 use ccineud_common::registry::{L10nKey, RegistryKey, ResourcePack};
 use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::ModelGeometry;
@@ -78,8 +78,8 @@ impl Resources {
     }
 
     /// Drawing data addressed by a model's `drawing` handle.
-    pub fn symbol_shape(&self, id: RegistryId<SymbolShape>) -> Option<&SymbolShape> {
-        self.pack.symbol_shape.get(id)
+    pub fn symbol_shape(&self, id: RegistryId<SymbolShapeEntry>) -> Option<&SymbolShape> {
+        self.pack.symbol_shape.get(id).map(|entry| &entry.0)
     }
 
     /// 3D model addressed by its model key (the GLB file stem).
@@ -374,13 +374,14 @@ mod tests {
                 .one_line_model
                 .resolve(key)
                 .expect("multi-port model exists");
-            let shape = pack
+            let shape = &pack
                 .symbol_shape
                 .get(model.drawing)
-                .expect("model drawing exists");
+                .expect("model drawing exists")
+                .0;
             let mut hidden = Vec::new();
             for pair in shape.draw_insts.windows(2) {
-                if let DrawInst::BrIfMerged { cond, .. } = &pair[0] {
+                if let DrawInst::BrIf { condition, .. } = &pair[0] {
                     assert!(
                         matches!(
                             &pair[1],
@@ -391,7 +392,7 @@ mod tests {
                         ),
                         "the guarded port path draws the visible arm"
                     );
-                    hidden.push(*cond);
+                    hidden.push(*condition);
                 }
             }
             assert_eq!(hidden, hidden_groups, "guarded port paths of `{key}`");
@@ -401,10 +402,11 @@ mod tests {
             .one_line_model
             .resolve("element.generator")
             .expect("generator symbol");
-        let shape = pack
+        let shape = &pack
             .symbol_shape
             .get(generator.drawing)
-            .expect("drawing exists");
+            .expect("drawing exists")
+            .0;
         let text = shape
             .draw_insts
             .iter()
