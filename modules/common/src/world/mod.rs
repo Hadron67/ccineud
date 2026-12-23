@@ -17,10 +17,11 @@
 //! Terrain and the behavior pack are part of the world: the map is infinite,
 //! but each document stores only a finite set of finite terrain regions
 //! ([`terrain::Terrain`]); outside them there is no terrain but objects may still
-//! be placed there. Terrain is bounded and the behavior pack the world owns is
-//! immutable, so both are mirrored and saved with the rest of the object graph.
-//! The client's global resource pack (localization, element metadata, symbols and
-//! models) is not part of the world and is never saved or mirrored.
+//! be placed there. Terrain is bounded and mirrored and saved with the rest of
+//! the world data. The behavior pack the world owns is immutable and is
+//! transmitted with the document; saves store only its stable key. The client's
+//! global resource pack (localization, element metadata, symbols and models) is
+//! not part of the world and is never saved or mirrored.
 //!
 //! There are two kinds of objects:
 //! * **Elements** are placed, occupy map tiles and never move on their own. They
@@ -61,7 +62,6 @@ pub mod terrain;
 
 use std::fmt;
 
-use ccineud_codec::{Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::id::Id;
 use ccineud_util::math::Vec2;
@@ -73,11 +73,10 @@ use crate::expression::Value;
 use crate::math::{SchematicPlacement, Transform};
 use crate::registry::element::{ElementDef, ElementPort, InternalNet};
 use crate::registry::line::LineDef;
-use crate::registry::param::ParamDef;
-use crate::registry::tag::TagDef;
-use crate::registry::tile::{MapPreset, TileCodec, TileSource, TileStateId};
+use crate::registry::param::ParamCodec;
+use crate::registry::tile::{MapPreset, TileCodec, TileSource};
 use crate::registry::BehaviorPack;
-use ccineud_resources::registry::{RegistryCodec, RegistryId, RegistryType};
+use ccineud_resources::registry::RegistryId;
 
 use terrain::{Terrain, TerrainError, TerrainRegion, TileEdit, TilePos};
 
@@ -176,8 +175,8 @@ pub struct ElementInternalNet {
 /// share that port's node; an internal network only used inside the device gets
 /// a node of its own. [`Element::node_count`] is the resulting node count.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(encode_where = C: WorldCodecContext)]
-#[codec(decode_where = C: WorldCodecContext)]
+#[codec(encode_where = C: ParamCodec)]
+#[codec(decode_where = C: ParamCodec)]
 pub struct Element {
     /// Definition.
     pub proto: RegistryId<ElementDef>,
@@ -208,8 +207,8 @@ pub struct Element {
 /// The endpoints are normalized so that `from_port <= to_port`; the electrical
 /// model is symmetric, so the order only exists to make the stored form unique.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(encode_where = C: WorldCodecContext)]
-#[codec(decode_where = C: WorldCodecContext)]
+#[codec(encode_where = C: ParamCodec)]
+#[codec(decode_where = C: ParamCodec)]
 pub struct Line {
     /// Definition.
     pub proto: RegistryId<LineDef>,
@@ -315,24 +314,12 @@ impl fmt::Display for WorldError {
 /// pass through element waypoints. Neither placement is restricted by the
 /// terrain regions: objects may sit outside every region.
 ///
-/// In the non-stable codec [`World`] is encoded as its behavior pack, then its
-/// finite terrain, then its [`SimState`], then the object arenas (nets,
-/// elements and lines). The stable save codec omits the pack field and takes
-/// the pack from its [`StableContext`] instead.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(encode_where = C: WorldCodecContext)]
-#[codec(decode_where = C: WorldCodecContext)]
-#[codec(check = self.check_invariants())]
+/// The behavior pack is not part of the encoded [`WorldData`]: a save stores
+/// the pack's stable key and encodes the data against the current pack as its
+/// stable-key codec context.
+#[derive(Clone, Debug, PartialEq)]
 pub struct World {
     /// Behavior pack this world was created against; immutable for its lifetime.
-    #[codec(encode_when = ctx => !ctx.is_stable())]
-    #[codec(encode_ctx = _ctx => &mut ())]
-    #[codec(decode_when = ctx => !ctx.is_stable())]
-    #[codec(decode_ctx = _ctx => &mut ())]
-    #[codec(default = ctx
-        .behavior_pack()
-        .expect("a stable world codec context carries a behavior pack")
-        .clone())]
     pack: BehaviorPack,
     pub data: WorldData,
 }
@@ -344,8 +331,8 @@ impl World {
 }
 
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(encode_where = C: WorldCodecContext)]
-#[codec(decode_where = C: WorldCodecContext)]
+#[codec(encode_where = C: TileCodec + ParamCodec)]
+#[codec(decode_where = C: TileCodec + ParamCodec)]
 pub struct WorldData {
     /// Finite terrain regions of the document.
     pub terrain: Terrain,
@@ -357,350 +344,6 @@ pub struct WorldData {
     pub elements: Slab<Element>,
     /// Line instances.
     pub lines: Slab<Line>,
-}
-
-/// Context of the world, terrain and element/line parameter codecs.
-///
-/// The non-stable implementation used by protocol messages is [`()`]: registry
-/// identifiers are slot indices, parameter values stay positional and tile
-/// states stay flat state numbers. [`RawContext`] adds a borrowed behavior pack
-/// to the same representation for world-level non-stable codecs. [`StableContext`]
-/// writes registry keys, parameter names and stable tile references instead.
-pub trait WorldCodecContext {
-    /// Whether this context writes and reads the stable save representation.
-    fn is_stable(&self) -> bool {
-        false
-    }
-
-    /// The behavior pack carried by a stable context.
-    fn behavior_pack(&self) -> Option<&BehaviorPack> {
-        None
-    }
-
-    /// Builds an error for data that is valid on its own but incompatible with
-    /// the current content. Stable contexts classify it as content mismatch.
-    fn content_error<E>(&self, message: impl Into<Box<str>>) -> CodecError<E> {
-        CodecError::invalid(message)
-    }
-
-    /// Encodes the parameter values of one element instance.
-    fn encode_element_params<E: Encoder>(
-        &mut self,
-        encoder: &mut E,
-        _proto: RegistryId<ElementDef>,
-        params: &[Value],
-    ) -> Result<(), CodecError<E::Source>> {
-        params.encode(encoder, &mut ())
-    }
-
-    /// Decodes the parameter values of one element instance.
-    fn decode_element_params<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        _proto: RegistryId<ElementDef>,
-    ) -> Result<Vec<Value>, CodecError<D::Source>> {
-        decoder.decode::<Vec<Value>, ()>(&mut ())
-    }
-
-    /// Encodes the parameter values of one line instance.
-    fn encode_line_params<E: Encoder>(
-        &mut self,
-        encoder: &mut E,
-        _proto: RegistryId<LineDef>,
-        params: &[Value],
-    ) -> Result<(), CodecError<E::Source>> {
-        params.encode(encoder, &mut ())
-    }
-
-    /// Decodes the parameter values of one line instance.
-    fn decode_line_params<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        _proto: RegistryId<LineDef>,
-    ) -> Result<Vec<Value>, CodecError<D::Source>> {
-        decoder.decode::<Vec<Value>, ()>(&mut ())
-    }
-
-    /// Encodes one terrain palette entry.
-    fn encode_tile_state<E: Encoder>(
-        &mut self,
-        encoder: &mut E,
-        state: TileStateId,
-    ) -> Result<(), CodecError<E::Source>> {
-        encoder.u32(state.index())
-    }
-
-    /// Decodes one terrain palette entry.
-    fn decode_tile_state<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<TileStateId, CodecError<D::Source>> {
-        Ok(TileStateId::new(decoder.u32()?))
-    }
-}
-
-impl WorldCodecContext for () {}
-
-/// Non-stable world codec context carrying the document's behavior pack.
-pub struct RawContext<'a> {
-    pack: &'a BehaviorPack,
-}
-
-impl<'a> RawContext<'a> {
-    /// Wraps one behavior pack.
-    pub fn new(pack: &'a BehaviorPack) -> RawContext<'a> {
-        RawContext { pack }
-    }
-}
-
-impl<T: RegistryType> RegistryCodec<T> for RawContext<'_> {}
-
-impl TileCodec for RawContext<'_> {}
-
-impl WorldCodecContext for RawContext<'_> {
-    fn behavior_pack(&self) -> Option<&BehaviorPack> {
-        Some(self.pack)
-    }
-}
-
-/// Stable save codec context bound to the current behavior pack.
-///
-/// Registry handles are written and read as stable keys, parameters as
-/// `(name, value)` pairs and tile palette entries as `(tile key, variant)`.
-pub struct StableContext<'a> {
-    pack: &'a BehaviorPack,
-}
-
-impl<'a> StableContext<'a> {
-    /// Wraps the behavior pack that supplies the stable keys.
-    pub fn new(pack: &'a BehaviorPack) -> StableContext<'a> {
-        StableContext { pack }
-    }
-}
-
-macro_rules! impl_stable_registry_codec {
-    ($ty:ty, $field:ident) => {
-        impl RegistryCodec<$ty> for StableContext<'_> {
-            fn encode_registry_id<E: Encoder>(
-                &self,
-                encoder: &mut E,
-                id: RegistryId<$ty>,
-            ) -> Result<(), CodecError<E::Source>> {
-                let key = self.pack.$field.key_of(id).ok_or_else(|| {
-                    CodecError::unsupported(format!(
-                        "registry id {} of `{}` is not in the behavior pack",
-                        id.index(),
-                        <$ty as RegistryType>::TYPE_NAME
-                    ))
-                })?;
-                encoder.str(key)
-            }
-
-            fn decode_registry_id<D: Decoder>(
-                &self,
-                decoder: &mut D,
-            ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
-                let key = decoder.str()?;
-                self.pack.$field.find(&key).ok_or_else(|| {
-                    CodecError::unsupported(format!(
-                        "`{key}` is not an entry of the behavior pack's `{}` registry",
-                        <$ty as RegistryType>::TYPE_NAME
-                    ))
-                })
-            }
-        }
-    };
-}
-
-impl_stable_registry_codec!(ElementDef, element_def);
-impl_stable_registry_codec!(LineDef, line_def);
-impl_stable_registry_codec!(TagDef, tag);
-impl_stable_registry_codec!(MapPreset, map_preset);
-
-impl TileCodec for StableContext<'_> {
-    fn encode_tile_state<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        state: TileStateId,
-    ) -> Result<(), CodecError<E::Source>> {
-        <BehaviorPack as TileCodec>::encode_tile_state(self.pack, encoder, state)
-    }
-
-    fn decode_tile_state<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<TileStateId, CodecError<D::Source>> {
-        <BehaviorPack as TileCodec>::decode_tile_state(self.pack, decoder)
-    }
-}
-
-impl WorldCodecContext for StableContext<'_> {
-    fn is_stable(&self) -> bool {
-        true
-    }
-
-    fn behavior_pack(&self) -> Option<&BehaviorPack> {
-        Some(self.pack)
-    }
-
-    fn content_error<E>(&self, message: impl Into<Box<str>>) -> CodecError<E> {
-        CodecError::unsupported(message)
-    }
-
-    fn encode_element_params<E: Encoder>(
-        &mut self,
-        encoder: &mut E,
-        proto: RegistryId<ElementDef>,
-        params: &[Value],
-    ) -> Result<(), CodecError<E::Source>> {
-        let definition = self.pack.element_def.get(proto).ok_or_else(|| {
-            CodecError::unsupported("element definition is not in the behavior pack")
-        })?;
-        encode_named_params(encoder, &definition.params, params)
-    }
-
-    fn decode_element_params<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        proto: RegistryId<ElementDef>,
-    ) -> Result<Vec<Value>, CodecError<D::Source>> {
-        let definition = self.pack.element_def.get(proto).ok_or_else(|| {
-            CodecError::unsupported("element definition is not in the behavior pack")
-        })?;
-        decode_named_params(decoder, &definition.params)
-    }
-
-    fn encode_line_params<E: Encoder>(
-        &mut self,
-        encoder: &mut E,
-        proto: RegistryId<LineDef>,
-        params: &[Value],
-    ) -> Result<(), CodecError<E::Source>> {
-        let definition = self.pack.line_def.get(proto).ok_or_else(|| {
-            CodecError::unsupported("line definition is not in the behavior pack")
-        })?;
-        encode_named_params(encoder, &definition.params, params)
-    }
-
-    fn decode_line_params<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-        proto: RegistryId<LineDef>,
-    ) -> Result<Vec<Value>, CodecError<D::Source>> {
-        let definition = self.pack.line_def.get(proto).ok_or_else(|| {
-            CodecError::unsupported("line definition is not in the behavior pack")
-        })?;
-        decode_named_params(decoder, &definition.params)
-    }
-
-    fn encode_tile_state<E: Encoder>(
-        &mut self,
-        encoder: &mut E,
-        state: TileStateId,
-    ) -> Result<(), CodecError<E::Source>> {
-        let (key, variant) = self.pack.tiles.state_key_variant(state).ok_or_else(|| {
-            CodecError::unsupported(format!(
-                "tile state {} is not in the behavior pack",
-                state.index()
-            ))
-        })?;
-        encoder.begin_seq(2)?;
-        encoder.str(key)?;
-        encoder.u32(variant)?;
-        encoder.end_seq()
-    }
-
-    fn decode_tile_state<D: Decoder>(
-        &mut self,
-        decoder: &mut D,
-    ) -> Result<TileStateId, CodecError<D::Source>> {
-        let len = decoder.begin_seq()?;
-        if len != 2 {
-            return Err(CodecError::invalid(
-                "tile state entry must contain a key and a variant",
-            ));
-        }
-        let key = decoder.str()?;
-        let variant = decoder.u32()?;
-        decoder.end_seq()?;
-        self.pack
-            .tiles
-            .state_by_key_variant(&key, variant)
-            .ok_or_else(|| {
-                CodecError::unsupported(format!(
-                    "tile `{key}` variant {variant} is not in the behavior pack"
-                ))
-            })
-    }
-}
-
-fn encode_named_params<E: Encoder>(
-    encoder: &mut E,
-    defs: &[ParamDef],
-    values: &[Value],
-) -> Result<(), CodecError<E::Source>> {
-    if defs.len() != values.len() {
-        return Err(CodecError::unsupported(format!(
-            "parameter count {} does not match the definition's {}",
-            values.len(),
-            defs.len()
-        )));
-    }
-    encoder.begin_seq(defs.len())?;
-    for (param, value) in defs.iter().zip(values) {
-        encoder.begin_seq(2)?;
-        encoder.str(param.name.as_str())?;
-        value.encode(encoder, &mut ())?;
-        encoder.end_seq()?;
-    }
-    encoder.end_seq()
-}
-
-fn decode_named_params<D: Decoder>(
-    decoder: &mut D,
-    defs: &[ParamDef],
-) -> Result<Vec<Value>, CodecError<D::Source>> {
-    let count = decoder.begin_seq()?;
-    let mut values: Vec<Option<Value>> = vec![None; defs.len()];
-    for _ in 0..count {
-        let entry_len = decoder.begin_seq()?;
-        if entry_len != 2 {
-            return Err(CodecError::invalid(
-                "parameter entry must contain a name and a value",
-            ));
-        }
-        let name = decoder.str()?;
-        let value = decoder.decode::<Value, ()>(&mut ())?;
-        decoder.end_seq()?;
-        let Some(index) = defs
-            .iter()
-            .position(|param| param.name.as_str() == name.as_str())
-        else {
-            return Err(CodecError::unsupported(format!(
-                "parameter `{name}` is not declared by the current definition"
-            )));
-        };
-        if values[index].is_some() {
-            return Err(CodecError::unsupported(format!(
-                "parameter `{name}` is stored more than once"
-            )));
-        }
-        if !defs[index].typ.accepts(&value) {
-            return Err(CodecError::unsupported(format!(
-                "parameter `{name}` has a value of the wrong type"
-            )));
-        }
-        values[index] = Some(value);
-    }
-    decoder.end_seq()?;
-    let mut params = Vec::with_capacity(defs.len());
-    for (index, param) in defs.iter().enumerate() {
-        match values[index].take() {
-            Some(value) => params.push(value),
-            None => params.push(param.default.clone()),
-        }
-    }
-    Ok(params)
 }
 
 /// Structural result of [`World::connect`].
@@ -2050,17 +1693,6 @@ fn union_sets(parent: &mut [usize], left: usize, right: usize) {
     }
 }
 
-/// Writes a slab as a sequence of optional slots: each slot is encoded as
-/// [`Option<T>`] in index order, so the vacant/occupied tag and the value
-/// travel together and the free list is rebuilt on decode.
-/// Decodes a world written by its [`Encode`] implementation.
-///
-/// The behavior pack is decoded first and its derived content hash is
-/// recomputed from the decoded tables; the decoded terrain, tile states and
-/// object references are validated against
-/// that pack. A corrupted save is rejected here; it is never silently
-/// reinterpreted against the platform's current content. The resource pack
-/// takes no part in the save.
 /// Simulation phase of one document, mirrored to render for the tab and the
 /// view chrome.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, DeriveEncode, DeriveDecode)]
@@ -2132,14 +1764,13 @@ impl Default for SimState {
 /// [`Document::extra`] on top and never sends it.
 ///
 /// The behavior pack inside [`SharedDocumentPart::world`] belongs to that world.
-/// It is encoded by the world's own codec and travels in
-/// [`crate::proto::s2c::ServerToClient::NewDocument`] when the document is
-/// introduced; a replica builds its world from the same pack. It is never a
-/// session-wide value and never changes after the world is created. The client's
-/// global resource pack is not part of the shared document.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(encode_where = C: WorldCodecContext)]
-#[codec(decode_where = C: WorldCodecContext)]
+/// It travels in [`crate::proto::s2c::ServerToClient::NewDocument`] when the
+/// document is introduced; a replica builds its world from the same pack. It is
+/// never a session-wide value and never changes after the world is created. A
+/// save stores only the pack's stable key and encodes the world data against
+/// the current pack. The client's global resource pack is not part of the
+/// shared document.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SharedDocumentPart {
     /// The document's electrical object world, its terrain and its simulation
     /// run state.
@@ -2294,7 +1925,7 @@ mod tests {
     use ccineud_util::str::Str;
 
     use super::terrain::{Terrain, TerrainRegion, TilePos};
-    use super::{DocumentStatus, SimState, StableContext, World, WorldCodecContext, WorldError};
+    use super::{DocumentStatus, SimState, World, WorldData, WorldError};
     use crate::expression::{Type, Value};
     use crate::math::{SchematicPlacement, Transform};
     use crate::registry::element::ElementDef;
@@ -2455,17 +2086,16 @@ mod tests {
 
     #[test]
     fn an_empty_world_round_trips_byte_for_byte() {
-        let world = World::new(empty_behavior_pack());
-        let bytes = world.to_bytes().unwrap();
-        let decoded = World::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded, world);
-        assert_eq!(decoded.check_invariants(), Ok(()));
+        let data = World::new(empty_behavior_pack()).data;
+        let bytes = data.to_bytes().unwrap();
+        let decoded = WorldData::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, data);
         assert_eq!(decoded.to_bytes().unwrap(), bytes);
     }
 
     #[test]
     fn a_damaged_object_arena_is_rejected() {
-        let mut truncated = empty_behavior_pack().to_bytes().unwrap();
+        let mut truncated = Vec::new();
         {
             let mut encoder = BinaryEncoder::new(&mut truncated);
             Terrain::default().encode(&mut encoder, &mut ()).unwrap();
@@ -2473,11 +2103,11 @@ mod tests {
             2u32.encode(&mut encoder, &mut ()).unwrap();
         }
         assert_eq!(
-            World::from_bytes(&truncated).unwrap_err().kind(),
+            WorldData::from_bytes(&truncated).unwrap_err().kind(),
             ErrorKind::Backend
         );
 
-        let mut bad_tag = empty_behavior_pack().to_bytes().unwrap();
+        let mut bad_tag = Vec::new();
         {
             let mut encoder = BinaryEncoder::new(&mut bad_tag);
             Terrain::default().encode(&mut encoder, &mut ()).unwrap();
@@ -2486,21 +2116,21 @@ mod tests {
             2u8.encode(&mut encoder, &mut ()).unwrap();
         }
         assert_eq!(
-            World::from_bytes(&bad_tag).unwrap_err().kind(),
+            WorldData::from_bytes(&bad_tag).unwrap_err().kind(),
             ErrorKind::Invalid
         );
 
-        let mut world_bytes = World::new(empty_behavior_pack()).to_bytes().unwrap();
+        let mut world_bytes = World::new(empty_behavior_pack()).data.to_bytes().unwrap();
         world_bytes.pop();
         assert_eq!(
-            World::from_bytes(&world_bytes).unwrap_err().kind(),
+            WorldData::from_bytes(&world_bytes).unwrap_err().kind(),
             ErrorKind::Backend
         );
 
-        let mut trailing = World::new(empty_behavior_pack()).to_bytes().unwrap();
+        let mut trailing = World::new(empty_behavior_pack()).data.to_bytes().unwrap();
         trailing.push(0);
         assert_eq!(
-            World::from_bytes(&trailing).unwrap_err().kind(),
+            WorldData::from_bytes(&trailing).unwrap_err().kind(),
             ErrorKind::Invalid
         );
 
@@ -2526,10 +2156,12 @@ mod tests {
             world.check_content(world.behavior_pack()),
             Err(WorldError::Invariant(_))
         ));
-        let bytes = world.to_bytes().unwrap();
-        let decoded = World::from_bytes(&bytes).unwrap();
+        let bytes = world.data.to_bytes().unwrap();
+        let decoded = WorldData::from_bytes(&bytes).unwrap();
+        let mut decoded_world = World::new(world.behavior_pack().clone());
+        decoded_world.data = decoded;
         assert!(matches!(
-            decoded.check_content(decoded.behavior_pack()),
+            decoded_world.check_content(decoded_world.behavior_pack()),
             Err(WorldError::Invariant(_))
         ));
     }
@@ -2585,14 +2217,26 @@ mod tests {
         world.set_line_merge_anchor(line, true).unwrap();
         assert_eq!(world.check_invariants(), Ok(()));
 
-        let bytes = world.to_bytes().unwrap();
-        let decoded = World::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.check_invariants(), Ok(()));
-        assert_eq!(decoded.data.elements.len(), 2);
-        assert_eq!(decoded.data.nets.len(), 2);
-        assert_eq!(decoded.data.lines.len(), 1);
-        assert!(decoded.data.lines.get(line.index()).unwrap().merge_anchor);
-        assert_eq!(decoded.to_bytes().unwrap(), bytes);
+        let bytes = encode_world_stable(&world.data, world.behavior_pack());
+        let decoded = decode_world_stable(&bytes, world.behavior_pack()).unwrap();
+        let mut decoded_world = World::new(world.behavior_pack().clone());
+        decoded_world.data = decoded;
+        assert_eq!(decoded_world.check_invariants(), Ok(()));
+        assert_eq!(decoded_world.data.elements.len(), 2);
+        assert_eq!(decoded_world.data.nets.len(), 2);
+        assert_eq!(decoded_world.data.lines.len(), 1);
+        assert!(
+            decoded_world
+                .data
+                .lines
+                .get(line.index())
+                .unwrap()
+                .merge_anchor
+        );
+        assert_eq!(
+            encode_world_stable(&decoded_world.data, decoded_world.behavior_pack()),
+            bytes
+        );
     }
 
     #[test]
@@ -2633,12 +2277,11 @@ mod tests {
         pack
     }
 
-    fn encode_world_stable(world: &World, pack: &BehaviorPack) -> Vec<u8> {
+    fn encode_world_stable(data: &WorldData, pack: &BehaviorPack) -> Vec<u8> {
         let mut bytes = Vec::new();
         let mut encoder = BinaryEncoder::new(&mut bytes);
-        let mut ctx = StableContext::new(pack);
-        world
-            .encode(&mut encoder, &mut ctx)
+        let mut ctx = pack;
+        data.encode(&mut encoder, &mut ctx)
             .expect("stable world encodes");
         bytes
     }
@@ -2646,11 +2289,11 @@ mod tests {
     fn decode_world_stable(
         bytes: &[u8],
         pack: &BehaviorPack,
-    ) -> Result<World, ccineud_codec::Error<std::io::Error>> {
+    ) -> Result<WorldData, ccineud_codec::Error<std::io::Error>> {
         let mut source = bytes;
         let mut decoder = BinaryDecoder::new(&mut source);
-        let mut ctx = StableContext::new(pack);
-        let world = World::decode(&mut decoder, &mut ctx)?;
+        let mut ctx = pack;
+        let world = WorldData::decode(&mut decoder, &mut ctx)?;
         decoder.finish()?;
         Ok(world)
     }
@@ -2693,7 +2336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stable_world_keeps_more_than_256_tile_states_and_clones_its_pack() {
+    fn a_stable_world_data_keeps_more_than_256_tile_states() {
         let pack = tile_pack("tile.test", 300);
         let mut world = World::new(pack.clone());
         world
@@ -2708,12 +2351,10 @@ mod tests {
         assert_eq!(world.check_invariants(), Ok(()));
         assert_eq!(world.check_content(&pack), Ok(()));
 
-        let bytes = encode_world_stable(&world, &pack);
+        let bytes = encode_world_stable(&world.data, &pack);
         let decoded = decode_world_stable(&bytes, &pack).expect("stable world opens");
-        assert_eq!(decoded.behavior_pack(), &pack);
-        assert_eq!(decoded.data.terrain, world.data.terrain);
+        assert_eq!(decoded.terrain, world.data.terrain);
         let region = decoded
-            .data
             .terrain
             .regions
             .get(&TilePos::new(-1, 2))
@@ -2754,7 +2395,7 @@ mod tests {
                 tiles: PalettedContainer::from_fn(3, |index| TileStateId::new(index)),
             })
             .unwrap();
-        let bytes = encode_world_stable(&world, &pack);
+        let bytes = encode_world_stable(&world.data, &pack);
 
         let renamed = tile_pack("tile.other", 3);
         let error = decode_world_stable(&bytes, &renamed).unwrap_err();
@@ -2771,7 +2412,7 @@ mod tests {
         let mut bytes = Vec::new();
         {
             let mut encoder = BinaryEncoder::new(&mut bytes);
-            let mut ctx = StableContext::new(&pack);
+            let mut ctx = &pack;
             encoder.begin_struct("TerrainRegion").unwrap();
             encoder.field("origin").unwrap();
             TilePos::new(0, 0).encode(&mut encoder, &mut ()).unwrap();
@@ -2782,7 +2423,8 @@ mod tests {
             encoder.field("palette").unwrap();
             encoder.begin_seq(3).unwrap();
             for state in 0..3u32 {
-                ctx.encode_tile_state(&mut encoder, TileStateId::new(state))
+                TileStateId::new(state)
+                    .encode(&mut encoder, &mut ctx)
                     .unwrap();
             }
             encoder.end_seq().unwrap();
@@ -2798,7 +2440,7 @@ mod tests {
 
         let mut source = &bytes[..];
         let mut decoder = BinaryDecoder::new(&mut source);
-        let mut ctx = StableContext::new(&pack);
+        let mut ctx = &pack;
         let error = TerrainRegion::decode(&mut decoder, &mut ctx).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
@@ -2826,7 +2468,7 @@ mod tests {
         world
             .set_element_param_at(element, 1, Value::I32(9))
             .unwrap();
-        let bytes = encode_world_stable(&world, &original);
+        let bytes = encode_world_stable(&world.data, &original);
 
         let extended = param_pack(
             "element.test",
@@ -2837,13 +2479,15 @@ mod tests {
             ],
         );
         let decoded = decode_world_stable(&bytes, &extended).expect("compatible content opens");
-        assert_eq!(decoded.behavior_pack(), &extended);
-        let instance = decoded.data.elements.get(element.index()).unwrap();
+        let mut decoded_world = World::new(extended.clone());
+        decoded_world.data = decoded;
+        assert_eq!(decoded_world.behavior_pack(), &extended);
+        let instance = decoded_world.data.elements.get(element.index()).unwrap();
         assert_eq!(
             instance.params,
             vec![Value::I32(9), Value::F64(5.0), Value::U32(7)]
         );
-        assert_eq!(decoded.check_content(&extended), Ok(()));
+        assert_eq!(decoded_world.check_content(&extended), Ok(()));
     }
 
     #[test]
@@ -2863,7 +2507,7 @@ mod tests {
         world
             .add_element(proto, Transform::IDENTITY, SchematicPlacement::IDENTITY)
             .unwrap();
-        let bytes = encode_world_stable(&world, &original);
+        let bytes = encode_world_stable(&world.data, &original);
 
         let removed = param_pack("element.test", vec![param("a", Type::F64, Value::F64(1.0))]);
         let renamed = param_pack(

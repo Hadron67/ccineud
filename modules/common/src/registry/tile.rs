@@ -165,6 +165,24 @@ pub trait TileCodec {
 
 impl TileCodec for () {}
 
+/// A borrowed context keeps the representation of the context it borrows.
+impl<C: TileCodec + ?Sized> TileCodec for &C {
+    fn encode_tile_state<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        state: TileStateId,
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as TileCodec>::encode_tile_state(*self, encoder, state)
+    }
+
+    fn decode_tile_state<D: Decoder>(
+        &self,
+        decoder: &mut D,
+    ) -> Result<TileStateId, CodecError<D::Source>> {
+        <C as TileCodec>::decode_tile_state(*self, decoder)
+    }
+}
+
 impl<C: TileCodec + ?Sized> Encode<C> for TileStateId {
     fn encode<E: Encoder>(
         &self,

@@ -10,14 +10,17 @@
 //! variants so that a
 //! form can render the right widget and a save can round-trip exactly.
 
-use ccineud_codec::{Decode, Decoder, Error as CodecError};
+use ccineud_codec::{Decode, Decoder, Encode, Encoder, Error as CodecError};
 use ccineud_codec_macros::{Encode as DeriveEncode, SemanticHash as DeriveSemanticHash};
 use ccineud_resources::archive::NodeCursor;
 use ccineud_resources::error::PackError;
+use ccineud_resources::registry::{RegistryCodec, RegistryId};
 use ccineud_util::str::Str;
 
 use crate::expression::{Type, Value};
-use crate::registry::{L10nKey, RegistryKey};
+use crate::registry::element::ElementDef;
+use crate::registry::line::LineDef;
+use crate::registry::{BehaviorPack, L10nKey, RegistryKey};
 
 pub(crate) fn validate_identifier(name: &str, allow_length: bool) -> Result<(), Box<str>> {
     let mut chars = name.chars();
@@ -142,7 +145,7 @@ impl ParamDef {
     }
 }
 
-impl<C: ?Sized + ccineud_resources::registry::RegistryCodec<L10nKey>> Decode<C> for ParamDef {
+impl<C: ?Sized + RegistryCodec<L10nKey>> Decode<C> for ParamDef {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         Decoder::begin_struct(decoder, "ParamDef")?;
         if !Decoder::field(decoder, "name")? {
@@ -185,4 +188,205 @@ impl<C: ?Sized + ccineud_resources::registry::RegistryCodec<L10nKey>> Decode<C> 
         })
         .map_err(CodecError::invalid)
     }
+}
+
+/// Per-context representation of element and line instance parameter values.
+///
+/// The default implementation writes the parameter values positionally. A
+/// context carrying the definition tables writes the declared parameter names
+/// and matches decoded values against the current definitions.
+pub trait ParamCodec {
+    /// Encodes the parameter values of one element instance.
+    fn encode_element_params<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        _proto: RegistryId<ElementDef>,
+        params: &[Value],
+    ) -> Result<(), CodecError<E::Source>> {
+        params.encode(encoder, &mut ())
+    }
+
+    /// Decodes the parameter values of one element instance.
+    fn decode_element_params<D: Decoder>(
+        &self,
+        decoder: &mut D,
+        _proto: RegistryId<ElementDef>,
+    ) -> Result<Vec<Value>, CodecError<D::Source>> {
+        decoder.decode::<Vec<Value>, ()>(&mut ())
+    }
+
+    /// Encodes the parameter values of one line instance.
+    fn encode_line_params<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        _proto: RegistryId<LineDef>,
+        params: &[Value],
+    ) -> Result<(), CodecError<E::Source>> {
+        params.encode(encoder, &mut ())
+    }
+
+    /// Decodes the parameter values of one line instance.
+    fn decode_line_params<D: Decoder>(
+        &self,
+        decoder: &mut D,
+        _proto: RegistryId<LineDef>,
+    ) -> Result<Vec<Value>, CodecError<D::Source>> {
+        decoder.decode::<Vec<Value>, ()>(&mut ())
+    }
+}
+
+impl ParamCodec for () {}
+
+/// A borrowed context keeps the representation of the context it borrows.
+impl<C: ParamCodec + ?Sized> ParamCodec for &C {
+    fn encode_element_params<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        proto: RegistryId<ElementDef>,
+        params: &[Value],
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as ParamCodec>::encode_element_params(*self, encoder, proto, params)
+    }
+
+    fn decode_element_params<D: Decoder>(
+        &self,
+        decoder: &mut D,
+        proto: RegistryId<ElementDef>,
+    ) -> Result<Vec<Value>, CodecError<D::Source>> {
+        <C as ParamCodec>::decode_element_params(*self, decoder, proto)
+    }
+
+    fn encode_line_params<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        proto: RegistryId<LineDef>,
+        params: &[Value],
+    ) -> Result<(), CodecError<E::Source>> {
+        <C as ParamCodec>::encode_line_params(*self, encoder, proto, params)
+    }
+
+    fn decode_line_params<D: Decoder>(
+        &self,
+        decoder: &mut D,
+        proto: RegistryId<LineDef>,
+    ) -> Result<Vec<Value>, CodecError<D::Source>> {
+        <C as ParamCodec>::decode_line_params(*self, decoder, proto)
+    }
+}
+
+impl ParamCodec for BehaviorPack {
+    fn encode_element_params<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        proto: RegistryId<ElementDef>,
+        params: &[Value],
+    ) -> Result<(), CodecError<E::Source>> {
+        let definition = self.element_def.get(proto).ok_or_else(|| {
+            CodecError::unsupported("element definition is not in the behavior pack")
+        })?;
+        encode_named_params(encoder, &definition.params, params)
+    }
+
+    fn decode_element_params<D: Decoder>(
+        &self,
+        decoder: &mut D,
+        proto: RegistryId<ElementDef>,
+    ) -> Result<Vec<Value>, CodecError<D::Source>> {
+        let definition = self.element_def.get(proto).ok_or_else(|| {
+            CodecError::unsupported("element definition is not in the behavior pack")
+        })?;
+        decode_named_params(decoder, &definition.params)
+    }
+
+    fn encode_line_params<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        proto: RegistryId<LineDef>,
+        params: &[Value],
+    ) -> Result<(), CodecError<E::Source>> {
+        let definition = self.line_def.get(proto).ok_or_else(|| {
+            CodecError::unsupported("line definition is not in the behavior pack")
+        })?;
+        encode_named_params(encoder, &definition.params, params)
+    }
+
+    fn decode_line_params<D: Decoder>(
+        &self,
+        decoder: &mut D,
+        proto: RegistryId<LineDef>,
+    ) -> Result<Vec<Value>, CodecError<D::Source>> {
+        let definition = self.line_def.get(proto).ok_or_else(|| {
+            CodecError::unsupported("line definition is not in the behavior pack")
+        })?;
+        decode_named_params(decoder, &definition.params)
+    }
+}
+
+fn encode_named_params<E: Encoder>(
+    encoder: &mut E,
+    defs: &[ParamDef],
+    values: &[Value],
+) -> Result<(), CodecError<E::Source>> {
+    if defs.len() != values.len() {
+        return Err(CodecError::unsupported(format!(
+            "parameter count {} does not match the definition's {}",
+            values.len(),
+            defs.len()
+        )));
+    }
+    encoder.begin_seq(defs.len())?;
+    for (param, value) in defs.iter().zip(values) {
+        encoder.begin_seq(2)?;
+        encoder.str(param.name.as_str())?;
+        value.encode(encoder, &mut ())?;
+        encoder.end_seq()?;
+    }
+    encoder.end_seq()
+}
+
+fn decode_named_params<D: Decoder>(
+    decoder: &mut D,
+    defs: &[ParamDef],
+) -> Result<Vec<Value>, CodecError<D::Source>> {
+    let count = decoder.begin_seq()?;
+    let mut values: Vec<Option<Value>> = vec![None; defs.len()];
+    for _ in 0..count {
+        let entry_len = decoder.begin_seq()?;
+        if entry_len != 2 {
+            return Err(CodecError::invalid(
+                "parameter entry must contain a name and a value",
+            ));
+        }
+        let name = decoder.str()?;
+        let value = decoder.decode::<Value, ()>(&mut ())?;
+        decoder.end_seq()?;
+        let Some(index) = defs
+            .iter()
+            .position(|param| param.name.as_str() == name.as_str())
+        else {
+            return Err(CodecError::unsupported(format!(
+                "parameter `{name}` is not declared by the current definition"
+            )));
+        };
+        if values[index].is_some() {
+            return Err(CodecError::unsupported(format!(
+                "parameter `{name}` is stored more than once"
+            )));
+        }
+        if !defs[index].typ.accepts(&value) {
+            return Err(CodecError::unsupported(format!(
+                "parameter `{name}` has a value of the wrong type"
+            )));
+        }
+        values[index] = Some(value);
+    }
+    decoder.end_seq()?;
+    let mut params = Vec::with_capacity(defs.len());
+    for (index, param) in defs.iter().enumerate() {
+        match values[index].take() {
+            Some(value) => params.push(value),
+            None => params.push(param.default.clone()),
+        }
+    }
+    Ok(params)
 }

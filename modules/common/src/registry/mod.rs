@@ -2521,6 +2521,38 @@ mod tests {
     }
 
     #[test]
+    fn behavior_pack_codec_forwards_the_outer_representation() {
+        let pack = crate::testing::builtin_behavior_pack();
+        let slot_bytes = pack
+            .to_bytes()
+            .expect("behavior pack encodes with unit slots");
+
+        let mut stable_bytes = Vec::new();
+        {
+            let mut encoder = BinaryEncoder::new(&mut stable_bytes);
+            let mut ctx = &pack;
+            pack.encode(&mut encoder, &mut ctx)
+                .expect("behavior pack encodes with a pack context");
+        }
+        assert_ne!(slot_bytes, stable_bytes);
+        assert_eq!(
+            BehaviorPack::from_bytes(&slot_bytes)
+                .expect("slot bytes decode")
+                .to_bytes()
+                .expect("decoded pack re-encodes"),
+            slot_bytes
+        );
+
+        let mut source = stable_bytes.as_slice();
+        let mut decoder = BinaryDecoder::new(&mut source);
+        let mut ctx = &pack;
+        let decoded =
+            BehaviorPack::decode(&mut decoder, &mut ctx).expect("stable pack bytes decode");
+        decoder.finish().expect("no trailing bytes");
+        assert_eq!(decoded, pack);
+    }
+
+    #[test]
     fn builtin_pack_hash_is_deterministic() {
         let first = crate::testing::builtin_behavior_pack();
         let second = crate::testing::builtin_behavior_pack();
