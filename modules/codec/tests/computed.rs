@@ -349,6 +349,33 @@ fn check_runs_after_all_computed_fields() {
     assert_eq!(error.message(), "zero left operand");
 }
 
+#[derive(Debug, PartialEq, DeriveDecode, DeriveComputed)]
+struct LeadingComputed {
+    #[codec(computed = Ok(base * 2))]
+    doubled: u32,
+    base: u32,
+}
+
+#[test]
+fn computed_fields_may_precede_their_inputs() {
+    let mut decoder = StructuredDecoder::new(record(vec![("base", Value::U32(21))]));
+    let value = LeadingComputed::decode(&mut decoder, &mut ()).unwrap();
+    assert_eq!(
+        value,
+        LeadingComputed {
+            doubled: 42,
+            base: 21
+        }
+    );
+
+    let mut decoder = StructuredDecoder::new(record(vec![
+        ("doubled", Value::U32(0)),
+        ("base", Value::U32(21)),
+    ]));
+    let error = LeadingComputed::decode(&mut decoder, &mut ()).unwrap_err();
+    assert!(error.message().contains("unknown field `doubled`"));
+}
+
 #[test]
 fn computed_fields_evaluate_in_declaration_order_with_explicit_bindings() {
     let log = Log::new(Vec::new());

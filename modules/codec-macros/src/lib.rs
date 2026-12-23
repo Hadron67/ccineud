@@ -43,10 +43,14 @@
 //!   derive generates an associated function `compute_fields` that receives
 //!   every non-computed field by value and the declared bindings, evaluates the
 //!   expressions in declaration order (each must return
-//!   `Result<T, Box<str>>`), and constructs the value. The function lives in the type's
-//!   own crate (`pub(crate)`) so the shared finish method of the type calls it
-//!   after every non-computed field is known. `Computed` fields cannot be
-//!   combined with other field options, unnamed fields, enums or `transparent`.
+//!   `Result<T, Box<str>>`), and constructs the value. The function lives in
+//!   the type's own crate (`pub(crate)`) so the shared finish method of the
+//!   type calls it after every non-computed field is known. A type with
+//!   computed fields must also derive `Computed`; its derived `Decode` calls
+//!   `compute_fields` after the record is closed, and types whose expressions
+//!   take bindings implement `Decode` manually and call the shared finish
+//!   method. `computed` fields cannot be combined with other field options,
+//!   unnamed fields, enums or `transparent`.
 //! * `#[derive(SemanticHash)]` implements `ccineud_codec::SemanticHash` for
 //!   structs and enums. Struct fields fold in declaration order and skip
 //!   `computed` fields; an enum folds its variant index and payload fields.
