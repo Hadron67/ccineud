@@ -7,14 +7,12 @@
 
 use ccineud_common::load::{decode_resource_pack, ResourceContext};
 use ccineud_common::registry::element::ElementMeta;
-use ccineud_common::registry::model::{Model3DDef, ModelGeometrySlot};
-use ccineud_common::registry::symbol::{OneLineModelDef, SymbolShapeEntry};
+use ccineud_common::registry::model::Model3DDef;
+use ccineud_common::registry::symbol::OneLineModelDef;
 use ccineud_common::registry::{L10nKey, RegistryKey, ResourcePack};
 use ccineud_resources::error::PackError;
-use ccineud_resources::geometry::ModelGeometry;
 use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::RegistryId;
-use ccineud_resources::shape::SymbolShape;
 use ccineud_resources::zip::Limits;
 
 /// The current resource pack.
@@ -77,11 +75,6 @@ impl Resources {
         self.pack.one_line_model.get(id)
     }
 
-    /// Drawing data addressed by a model's `drawing` handle.
-    pub fn symbol_shape(&self, id: RegistryId<SymbolShapeEntry>) -> Option<&SymbolShape> {
-        self.pack.symbol_shape.get(id).map(|entry| &entry.0)
-    }
-
     /// 3D model addressed by its model key (the GLB file stem).
     pub fn model(&self, key: &str) -> Option<&Model3DDef> {
         self.pack.model.resolve(key)
@@ -90,11 +83,6 @@ impl Resources {
     /// 3D model addressed by its table slot.
     pub fn model_at(&self, id: RegistryId<Model3DDef>) -> Option<&Model3DDef> {
         self.pack.model.get(id)
-    }
-
-    /// Expanded mesh addressed by a model's `geometry` handle.
-    pub fn model_geometry(&self, id: RegistryId<ModelGeometrySlot>) -> Option<&ModelGeometry> {
-        self.pack.model_geometry.get(RegistryId::new(id.index()))
     }
 }
 
@@ -275,8 +263,16 @@ mod tests {
         assert!(!pack.element_meta.is_empty());
         assert!(!pack.one_line_model.is_empty());
         assert!(!pack.model.is_empty());
-        assert!(!pack.symbol_shape.is_empty());
-        assert!(!pack.model_geometry.is_empty());
+        assert!(pack.symbol_shape.is_empty());
+        assert!(pack.model_geometry.is_empty());
+        assert!(pack
+            .one_line_model
+            .iter()
+            .all(|(_, model)| !model.drawing.draw_insts.is_empty()));
+        assert!(pack
+            .model
+            .iter()
+            .all(|(_, model)| model.geometry.primitive_count() > 0));
         let behavior = behavior_pack();
         for key in behavior.element_def.keys() {
             assert!(pack.element_meta.find(key).is_some(), "meta for {key}");
@@ -343,8 +339,8 @@ mod tests {
 
         let bytes = resource_archive();
         let pack = load_resource_pack(&bytes).expect("pack loads");
-        assert_eq!(pack.symbol_shape.len(), 9);
-        assert_eq!(pack.model_geometry.len(), 9);
+        assert!(pack.symbol_shape.is_empty());
+        assert!(pack.model_geometry.is_empty());
 
         let breaker = pack
             .one_line_model
@@ -366,13 +362,8 @@ mod tests {
                 .one_line_model
                 .resolve(key)
                 .expect("multi-port model exists");
-            let shape = &pack
-                .symbol_shape
-                .get(model.drawing)
-                .expect("model drawing exists")
-                .0;
             let mut hidden = Vec::new();
-            for pair in shape.draw_insts.windows(2) {
+            for pair in model.drawing.draw_insts.windows(2) {
                 if let DrawInst::BrIf { condition, .. } = &pair[0] {
                     assert!(
                         matches!(
@@ -394,12 +385,8 @@ mod tests {
             .one_line_model
             .resolve("element.generator")
             .expect("generator symbol");
-        let shape = &pack
-            .symbol_shape
-            .get(generator.drawing)
-            .expect("drawing exists")
-            .0;
-        let text = shape
+        let text = generator
+            .drawing
             .draw_insts
             .iter()
             .find_map(|inst| match inst {
@@ -423,12 +410,7 @@ mod tests {
         let model = pack.model.resolve("element.breaker").expect("model");
         assert!((model.bounds.lower.z).abs() < 1e-5);
         assert!((model.bounds.upper.z - 1.61).abs() < 1e-4);
-        let geometry = pack
-            .model_geometry
-            .get(ccineud_resources::registry::RegistryId::new(
-                model.geometry.index(),
-            ))
-            .expect("geometry exists");
+        let geometry = &model.geometry;
         assert_eq!(geometry.triangles.len(), 176);
         assert!(geometry
             .triangles
@@ -453,12 +435,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(-0.65, 0.0, 3.0), (0.0, 0.0, 3.0), (0.65, 0.0, 3.0)]
         );
-        let workshop_geometry = pack
-            .model_geometry
-            .get(ccineud_resources::registry::RegistryId::new(
-                workshop.geometry.index(),
-            ))
-            .expect("workshop geometry");
+        let workshop_geometry = &workshop.geometry;
         assert!(workshop_geometry.triangles.len() > 10_000);
         let top_vertices: Vec<_> = workshop_geometry
             .triangles

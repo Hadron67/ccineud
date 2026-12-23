@@ -484,7 +484,7 @@ fn draw_elements(
             .filter(|binding| binding.model_error.is_none())
             .and_then(|binding| binding.model)
             .and_then(|id| resources.model_at(id));
-        let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
+        let geometry = model.map(|model| &model.geometry);
         draw_element_model(host, element.transform, model, geometry);
     }
 }
@@ -527,7 +527,7 @@ fn draw_placement_preview(
         .filter(|binding| binding.model_error.is_none())
         .and_then(|binding| binding.model)
         .and_then(|id| resources.model_at(id));
-    let geometry = model.and_then(|model| resources.model_geometry(model.geometry));
+    let geometry = model.map(|model| &model.geometry);
 
     host.set_transform(projection);
     host.set_depth_test(false);
@@ -1385,7 +1385,7 @@ mod tests {
         models.add(
             "test.unit",
             Model3DDef {
-                geometry: RegistryId::new(0),
+                geometry: ccineud_resources::geometry::ModelGeometry::default(),
                 port_defs: vec![ModelPort {
                     position: Vec3::new(0.3, 0.1, 1.5),
                     normal: Vec3::new(1.0, 0.0, 0.0),

@@ -1775,7 +1775,7 @@ mod tests {
         symbols.add(
             "test.element",
             OneLineModelDef {
-                drawing: RegistryId::new(0),
+                drawing: ccineud_resources::shape::SymbolShape::default(),
                 labels: Vec::new(),
                 ports: Vec::new(),
                 bounds: Rect::from_corners(Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0)),

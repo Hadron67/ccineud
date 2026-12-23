@@ -305,7 +305,7 @@ mod tests {
 
     fn one_line(params: Vec<ModelParam>, ports: usize) -> OneLineModelDef {
         OneLineModelDef {
-            drawing: RegistryId::new(0),
+            drawing: ccineud_resources::shape::SymbolShape::default(),
             labels: Vec::new(),
             ports: (0..ports)
                 .map(|index| SymbolPort {
@@ -327,7 +327,7 @@ mod tests {
 
     fn model(params: Vec<ModelParam>, ports: usize, waypoints: usize) -> Model3DDef {
         Model3DDef {
-            geometry: RegistryId::new(0),
+            geometry: ccineud_resources::geometry::ModelGeometry::default(),
             port_defs: Vec::new(),
             external_ports: (0..ports)
                 .map(|index| ModelPortId::new(index as u16))

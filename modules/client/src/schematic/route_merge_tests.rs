@@ -92,7 +92,7 @@ fn resources() -> Resources {
     models.add(
         "test.two",
         OneLineModelDef {
-            drawing: RegistryId::new(0),
+            drawing: ccineud_resources::shape::SymbolShape::default(),
             labels: Vec::new(),
             ports: vec![
                 SymbolPort {

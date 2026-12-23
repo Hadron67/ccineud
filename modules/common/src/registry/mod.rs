@@ -107,7 +107,7 @@ use element::{
     ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, VscArgs,
 };
 use line::LineDef;
-use model::{Model3DDef, ModelGeometrySlot};
+use model::Model3DDef;
 use symbol::{OneLineModelDef, SymbolShapeEntry};
 use tag::{TagDef, TagSet};
 use tile::{
@@ -1326,15 +1326,15 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// so a reload invalidates no reference even though the local [`RegistryId`]
 /// indices change.
 ///
-/// The resource pack is loaded from a format-3 `pack.yml` with `l10n` and
-/// `element_meta` YAML tables plus the `symbol_shape` and `model_geometry`
-/// asset directories. Both model tables are assembled unconditionally from
-/// each SVG/GLB file's own annotations: the model key is the file stem, the
-/// file declares its parameters and (for SVG) labels, ports and port groups or
-/// (for GLB) port marker nodes. `element_meta` entries carry optional
+/// The resource pack holds four content tables: `l10n`, `element_meta`,
+/// `one_line_model` and `model`. Both model tables are assembled from each
+/// SVG/GLB file's own contents; each model value directly owns its drawing or
+/// geometry, parameters and ports. `element_meta` entries carry optional
 /// `one_line_model`/`model` references, which must exist in those tables.
 /// Resource loading never reads a behavior pack or constructs
-/// [`bindings::ResourceBindings`].
+/// [`bindings::ResourceBindings`]. The legacy `symbol_shape`/`model_geometry`
+/// table fields remain only for the transitional old loading binary shape and
+/// are no longer read by the client.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 #[codec(check = self.check_decode())]
 pub struct ResourcePack {
@@ -1350,17 +1350,15 @@ pub struct ResourcePack {
     /// 3D map models with terminal and waypoint anchors, keyed by the owning
     /// element definition's stable key.
     pub model: Registry<Model3DDef>,
-    /// Drawing content parsed from SVG files, keyed by file stem.
+    /// Legacy drawing table retained for transition; models embed drawings.
     pub symbol_shape: Registry<SymbolShapeEntry>,
-    /// Expanded meshes parsed from GLB files, keyed by file stem.
+    /// Legacy geometry table retained for transition; models embed geometry.
     pub model_geometry: Registry<ModelGeometry>,
 }
 
 impl ResourcePack {
     fn check_decode(&self) -> Result<(), &'static str> {
         let l10n_len = self.l10n.len() as u32;
-        let shape_len = self.symbol_shape.len() as u32;
-        let geometry_len = self.model_geometry.len() as u32;
         let l10n_ok = |id: RegistryId<L10nKey>| id.index() < l10n_len;
         let mut valid = true;
         for (_, meta) in self.element_meta.iter() {
@@ -1373,15 +1371,9 @@ impl ResourcePack {
             }
         }
         for (_, model) in self.one_line_model.iter() {
-            valid &= model.drawing.index() < shape_len;
-            let Some(entry) = self.symbol_shape.get(model.drawing) else {
-                valid = false;
-                continue;
-            };
-            let shape = &entry.0;
             for (label_id, label) in &model.labels {
-                let text_exists = shape.draw_insts.iter().any(|inst| {
-                    matches!(inst, ccineud_resources::shape::DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
+                let text_exists = model.drawing.draw_insts.iter().any(|inst| {
+                    matches!(inst, DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
                 });
                 valid &= text_exists;
                 for part in &label.parts {
@@ -1390,15 +1382,6 @@ impl ResourcePack {
                     }
                 }
             }
-            valid &= shape.draw_insts.iter().all(|inst| match inst {
-                DrawInst::BrIf { condition, .. } => {
-                    usize::from(*condition) < model.port_group_def.len()
-                }
-                _ => true,
-            });
-        }
-        for (_, model) in self.model.iter() {
-            valid &= model.geometry.index() < geometry_len;
         }
         if !valid {
             return Err("resource pack references are inconsistent");
@@ -1450,7 +1433,6 @@ impl_pack_registry_table!(ResourcePack, L10nKey, l10n);
 impl_pack_registry_table!(ResourcePack, ElementMeta, element_meta);
 impl_pack_registry_table!(ResourcePack, OneLineModelDef, one_line_model);
 impl_pack_registry_table!(ResourcePack, Model3DDef, model);
-impl_pack_registry_table!(ResourcePack, SymbolShapeEntry, symbol_shape);
 
 impl RegistryCodec<TileDef> for BehaviorPack {
     fn encode_registry_id<E: Encoder>(
@@ -1501,40 +1483,6 @@ impl RegistryCodec<L10nKey> for BehaviorPack {
         Err(CodecError::unsupported(
             "the behavior pack has no `L10nKey` table",
         ))
-    }
-}
-
-impl RegistryCodec<ModelGeometrySlot> for ResourcePack {
-    fn encode_registry_id<E: Encoder>(
-        &self,
-        encoder: &mut E,
-        id: RegistryId<ModelGeometrySlot>,
-    ) -> Result<(), CodecError<E::Source>> {
-        let key = self
-            .model_geometry
-            .key_of(RegistryId::new(id.index()))
-            .ok_or_else(|| {
-                CodecError::unsupported(format!(
-                    "registry id {} of `ModelGeometry` is not in the resource pack",
-                    id.index()
-                ))
-            })?;
-        encoder.str(key)
-    }
-
-    fn decode_registry_id<D: Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> Result<RegistryId<ModelGeometrySlot>, CodecError<D::Source>> {
-        let key = decoder.str()?;
-        self.model_geometry
-            .find(&key)
-            .map(|geometry| RegistryId::new(geometry.index()))
-            .ok_or_else(|| {
-                CodecError::unsupported(format!(
-                    "`{key}` is not an entry of the `ModelGeometry` registry"
-                ))
-            })
     }
 }
 
