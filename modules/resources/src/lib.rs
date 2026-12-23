@@ -2,10 +2,13 @@
 //!
 //! This crate owns all resource file format knowledge: the dependency-free
 //! YAML core parser and direct-to-[`node::NodeArena`] parser, read-only STORED
-//! ZIP reader, the legacy `@file:`/`@key:` reference handling, the structured
-//! YAML [`loader::Loader`] and deterministic [`registry::Registry`]
-//! tables, plus the read-only SVG/XML and GLB/JSON parsers and the
-//! resource-layer [`shape::SymbolShape`] / [`geometry::ModelGeometry`] types.
+//! ZIP reader, the [`archive::NodeTree`] loader that expands `pack.yml` into an
+//! immutable node tree with shared file nodes, directory records, reference
+//! chains and source-located errors, the legacy `@file:`/`@key:` reference
+//! handling, the structured YAML [`loader::Loader`] and deterministic
+//! [`registry::Registry`] tables, plus the read-only SVG/XML and GLB/JSON
+//! parsers and the resource-layer [`shape::SymbolShape`] /
+//! [`geometry::ModelGeometry`] types.
 //! The SVG parser returns the complete XML element tree and source-coordinate
 //! drawing instructions; it never interprets game metadata.
 //!
@@ -14,6 +17,7 @@
 //! `ccineud-common`, which depends on this crate. This crate never depends on
 //! `ccineud-common` and performs no filesystem or network I/O.
 
+pub mod archive;
 pub mod asset;
 pub mod error;
 pub mod geometry;

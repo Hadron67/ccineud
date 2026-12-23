@@ -408,7 +408,7 @@ fn semantic_errors_from_child_types_get_node_location_and_reference_chain() {
         ccineud_resources::load::<(), SemanticRoot>(&bytes, ()).expect_err("child semantic error");
     assert!(error.message.contains("semantic rejection"));
     let location = error.location.expect("child node location");
-    assert_eq!(location.file.as_ref(), "nested/bad.yml");
+    assert_eq!(location.file(), "nested/bad.yml");
     assert!(error
         .chain
         .iter()
