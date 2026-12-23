@@ -17,13 +17,12 @@
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_util::str::Str;
 
-use crate::expression::{Expected, Function, Scope, Type};
+use crate::expression::{Function, Type};
 
 use super::{L10nKey, RegistryKey};
 
 /// One output column of an element or line definition.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope)]
 pub struct OutputDef {
     /// Displayed name.
     pub name: RegistryKey<L10nKey>,
@@ -37,6 +36,5 @@ pub struct OutputDef {
     ///
     /// It may read parameters and, for a line, the derived length. It must not
     /// read another output, so the output list has no evaluation cycle.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(typ)))]
     pub expr: Function,
 }

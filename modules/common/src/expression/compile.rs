@@ -1,8 +1,6 @@
 //! Compiles expression source text into a [`Function`].
 
-use super::{
-    Expected, FormalArg, Function, FunctionType, Inst, ParamSource, ScopeView, Type, Variable,
-};
+use super::{Expected, FormalArg, Function, FunctionType, Inst, ParamSource, Type, Variable};
 
 /// Failure to parse or type-check one expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,10 +130,16 @@ impl Ty {
     }
 }
 
-/// Compiles `source` against `scope` into a single-output [`Function`].
+/// Compiles `source` into a single-output [`Function`].
+///
+/// `variables` are the ordinary names visible to the expression;
+/// `line_length` enables the `length` name and `merged` enables the
+/// `merged(group)` predicate form.
 pub fn compile(
     source: &str,
-    scope: ScopeView<'_>,
+    variables: &[Variable],
+    line_length: bool,
+    merged: bool,
     expected: Expected,
 ) -> Result<Function, CompileError> {
     let mut parser = Parser {
@@ -153,9 +157,9 @@ pub fn compile(
     }
 
     let mut compiler = Compiler {
-        variables: scope.variables.to_vec(),
-        line_length: scope.line_length,
-        merged: scope.merged,
+        variables: variables.to_vec(),
+        line_length,
+        merged,
         formals: Vec::new(),
     };
     let hint = match expected {
@@ -1318,15 +1322,15 @@ fn arithmetic_inst(op: BinaryOp) -> Inst {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, Expected, ScopeView, Variable};
+    use super::{compile, Expected, Variable};
     use crate::expression::{ParamSource, Type, Value};
 
-    fn scope(variables: &[Variable]) -> ScopeView<'_> {
-        ScopeView {
-            variables,
-            line_length: false,
-            merged: false,
-        }
+    fn compile_plain(
+        source: &str,
+        variables: &[Variable],
+        expected: Expected,
+    ) -> Result<crate::expression::Function, super::CompileError> {
+        compile(source, variables, false, false, expected)
     }
 
     fn var(name: &str, typ: Type, index: u32) -> Variable {
@@ -1351,7 +1355,7 @@ mod tests {
     fn compiles_arithmetic_with_parameters() {
         let vars = [var("a", Type::F64, 0), var("b", Type::F64, 1)];
         let function =
-            compile("a * 2.0 + b", scope(&vars), Expected::Value(Type::F64)).expect("compiles");
+            compile_plain("a * 2.0 + b", &vars, Expected::Value(Type::F64)).expect("compiles");
         assert_eq!(function.typ().formal_args.len(), 2);
         assert_eq!(
             eval(&function, &[Value::F64(3.0), Value::F64(1.0)]),
@@ -1362,11 +1366,10 @@ mod tests {
     #[test]
     fn integer_literals_follow_integer_context() {
         let vars = [var("n", Type::U32, 0)];
-        let function =
-            compile("n + 2", scope(&vars), Expected::Value(Type::U32)).expect("compiles");
+        let function = compile_plain("n + 2", &vars, Expected::Value(Type::U32)).expect("compiles");
         assert_eq!(function.typ().outputs, vec![Type::U32]);
         assert_eq!(eval(&function, &[Value::U32(3)]), Value::U32(5));
-        let error = compile("n + 2", scope(&vars), Expected::Value(Type::F64))
+        let error = compile_plain("n + 2", &vars, Expected::Value(Type::F64))
             .expect_err("u32 arithmetic is not f64");
         assert!(error.message.contains("expected"));
     }
@@ -1376,7 +1379,9 @@ mod tests {
         let vars = [var("closed", Type::Bool, 0)];
         let function = compile(
             "closed ? 1e-6 : 1e12",
-            scope(&vars),
+            &vars,
+            false,
+            false,
             Expected::Value(Type::F64),
         )
         .expect("compiles");
@@ -1389,14 +1394,18 @@ mod tests {
         let vars = [var("x", Type::I32, 0)];
         let function = compile(
             "f64(abs(f64(i32(x))))",
-            scope(&vars),
+            &vars,
+            false,
+            false,
             Expected::Value(Type::F64),
         )
         .expect("compiles");
         assert_eq!(eval(&function, &[Value::I32(-3)]), Value::F64(3.0));
         let function = compile(
             "min(f64(x), 2.0, 3.0)",
-            scope(&vars),
+            &vars,
+            false,
+            false,
             Expected::Value(Type::F64),
         )
         .expect("min has f64 args");
@@ -1408,7 +1417,9 @@ mod tests {
         let vars = [var("s", Type::F64, 0)];
         let function = compile(
             "[[1.0, 2.0], [3.0, 4.0]] * s",
-            scope(&vars),
+            &vars,
+            false,
+            false,
             Expected::Matrix,
         )
         .expect("compiles");
@@ -1422,16 +1433,8 @@ mod tests {
     #[test]
     fn line_length_and_merged_sources_are_formal_arguments() {
         let vars = [var("k", Type::F64, 0)];
-        let function = compile(
-            "length * k",
-            ScopeView {
-                variables: &vars,
-                line_length: true,
-                merged: false,
-            },
-            Expected::Value(Type::F64),
-        )
-        .expect("compiles");
+        let function = compile("length * k", &vars, true, false, Expected::Value(Type::F64))
+            .expect("compiles");
         assert_eq!(function.typ().formal_args.len(), 2);
         assert_eq!(
             function.typ().formal_args[0].source,
@@ -1440,11 +1443,9 @@ mod tests {
 
         let function = compile(
             "merged(3)",
-            ScopeView {
-                variables: &[var("k", Type::F64, 0)],
-                line_length: false,
-                merged: true,
-            },
+            &[var("k", Type::F64, 0)],
+            false,
+            true,
             Expected::Value(Type::Bool),
         )
         .expect("compiles");
@@ -1452,6 +1453,57 @@ mod tests {
             function.typ().formal_args[0].source,
             ParamSource::PortGroupMerged(3)
         );
+    }
+
+    #[test]
+    fn hidden_sources_are_rejected() {
+        let vars = [var("k", Type::F64, 0)];
+        let length = compile_plain("length * k", &vars, Expected::Value(Type::F64))
+            .expect_err("length is hidden");
+        assert!(length.message.contains("length"));
+        let merged = compile_plain("merged(0)", &vars, Expected::Value(Type::Bool))
+            .expect_err("merged is hidden");
+        assert!(merged.message.contains("merged"));
+    }
+
+    #[test]
+    fn expected_result_type_mismatch_is_rejected() {
+        let vars = [var("k", Type::F64, 0)];
+        let error = compile_plain("k > 1.0", &vars, Expected::Value(Type::F64))
+            .expect_err("bool result does not fit f64");
+        assert!(error.message.contains("expected"));
+        assert_eq!(error.offset, 0);
+        let error = compile_plain("k", &vars, Expected::Value(Type::Bool))
+            .expect_err("f64 result does not fit bool");
+        assert!(error.message.contains("expected"));
+        let error = compile_plain("k", &vars, Expected::Matrix)
+            .expect_err("f64 result does not fit matrix");
+        assert!(error.message.contains("expected"));
+    }
+
+    #[test]
+    fn compiled_programs_round_trip_only_as_programs() {
+        use ccineud_codec::binary::{BinaryDecode, BinaryEncode};
+
+        let vars = [var("k", Type::F64, 0)];
+        let function = compile(
+            "k * 2.0 + length",
+            &vars,
+            true,
+            false,
+            Expected::Value(Type::F64),
+        )
+        .expect("compiles");
+        let bytes = function.to_bytes().expect("encodes");
+        let decoded =
+            crate::expression::Function::from_bytes(&bytes).expect("compiled program decodes");
+        assert_eq!(decoded, function);
+
+        let yaml: &[u8] = b"\"k * 2.0\"\n";
+        let archive = ccineud_resources::zip::write_stored(&[("pack.yml", yaml)]).expect("archive");
+        let error = ccineud_resources::load::<(), crate::expression::Function>(&archive, ())
+            .expect_err("source text is not compiled by a codec context");
+        assert!(!error.message.is_empty());
     }
 
     #[test]
@@ -1471,7 +1523,7 @@ mod tests {
             "1 + 1.0",
         ] {
             assert!(
-                compile(source, scope(&vars), Expected::Value(Type::F64)).is_err(),
+                compile_plain(source, &vars, Expected::Value(Type::F64)).is_err(),
                 "`{source}` must be rejected"
             );
         }
