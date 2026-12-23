@@ -11,8 +11,7 @@ use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::registry::{RegistryCodec, RegistryContext, RegistryType};
 
-use crate::expression::{Expected, Function, Scope, Type};
-use crate::load::ContentContext;
+use crate::expression::Function;
 
 use super::output::OutputDef;
 use super::param::ParamDef;
@@ -34,21 +33,16 @@ use super::RegistryKey;
 /// metres. It can then return `length * coefficient`, or a constant; the engine
 /// does not require the result to be physically length-dependent.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope)]
 pub struct Characteristics {
     /// Total series resistance, in ohm.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub resistance: Function,
     /// Total series inductance, in henry.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub l: Function,
     /// Total shunt capacitance, in farad.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub shunt_capacitance: Function,
     /// Grounding resistance of each shunt-capacitor reference terminal, in ohm.
     ///
     /// Both endpoints use the same value.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub grounding_resistance: Function,
 }
 
@@ -79,7 +73,7 @@ impl RegistryType for LineDef {
     const TYPE_NAME: &'static str = "LineDef";
 }
 
-impl<C: RegistryContext + ContentContext + RegistryCodec<TagDef> + ?Sized> Decode<C> for LineDef {
+impl<C: RegistryContext + RegistryCodec<TagDef> + ?Sized> Decode<C> for LineDef {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         Decoder::begin_struct(decoder, "LineDef")?;
         if !Decoder::field(decoder, "name")? {
@@ -98,20 +92,14 @@ impl<C: RegistryContext + ContentContext + RegistryCodec<TagDef> + ?Sized> Decod
             return Err(CodecError::invalid("missing field `params`"));
         }
         let params = decoder.decode::<Vec<ParamDef>, C>(ctx)?;
-        let saved = ctx.replace_params_scope(&params, true);
-        let result = (|| -> Result<(Vec<OutputDef>, Characteristics), CodecError<D::Source>> {
-            if !Decoder::field(decoder, "outputs")? {
-                return Err(CodecError::invalid("missing field `outputs`"));
-            }
-            let outputs = decoder.decode::<Vec<OutputDef>, C>(ctx)?;
-            if !Decoder::field(decoder, "characteristics")? {
-                return Err(CodecError::invalid("missing field `characteristics`"));
-            }
-            let characteristics = decoder.decode::<Characteristics, C>(ctx)?;
-            Ok((outputs, characteristics))
-        })();
-        ctx.restore_scope(saved);
-        let (outputs, characteristics) = result?;
+        if !Decoder::field(decoder, "outputs")? {
+            return Err(CodecError::invalid("missing field `outputs`"));
+        }
+        let outputs = decoder.decode::<Vec<OutputDef>, C>(ctx)?;
+        if !Decoder::field(decoder, "characteristics")? {
+            return Err(CodecError::invalid("missing field `characteristics`"));
+        }
+        let characteristics = decoder.decode::<Characteristics, C>(ctx)?;
         Decoder::end_struct(decoder)?;
         Ok(LineDef {
             name,

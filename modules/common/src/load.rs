@@ -1,5 +1,6 @@
-//! Content loading contexts, expression-context integration and YAML
-//! orchestration for behavior and resource packs.
+//! Legacy content loading contexts, hand-written YAML field loading for
+//! expression-bearing content definitions and pack orchestration for behavior
+//! and resource packs.
 
 use ccineud_codec::{Decoder, Error as CodecError};
 use ccineud_resources::asset::load_directory_assets;
@@ -7,36 +8,34 @@ use ccineud_resources::error::PackError;
 use ccineud_resources::geometry::{geometry_is_finite, ModelGeometry};
 use ccineud_resources::loader::{Loader, NodeId};
 use ccineud_resources::registry::{
-    collect_registry_entries, load_registry_checked, read_registry_key, Registry, RegistryBuilder,
-    RegistryCodec, RegistryContext, RegistryId, RegistryResolveError, RegistryTableIds,
-    RegistryType,
+    check_registry_keys, collect_registry_entries, load_registry_checked, read_registry_key,
+    Registry, RegistryBuilder, RegistryCodec, RegistryContext, RegistryId, RegistryResolveError,
+    RegistryTableIds, RegistryType,
 };
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_util::math::{Rect, Vec2};
+use ccineud_util::str::Str;
 
-use crate::expression::{Expected, ParamSource, Scope, ScopeView, Type, Variable};
+use crate::expression::{compile, Expected, Function, Type, Variable};
 use crate::math::{BoundingBox, Vec3};
-use crate::registry::element::{ElementDef, ElementMeta};
-use crate::registry::line::LineDef;
+use crate::registry::element::{
+    ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, PortDef,
+    SourceForm, VscArgs,
+};
+use crate::registry::line::{Characteristics, LineDef};
 use crate::registry::model::{Model3DDef, ModelGeometrySlot, ModelPort};
+use crate::registry::output::OutputDef;
 use crate::registry::param::ParamDef;
 use crate::registry::symbol::{OneLineModelDef, SymbolPort, SymbolShapeEntry};
-use crate::registry::tag::TagDef;
+use crate::registry::tag::{TagDef, TagSet};
 use crate::registry::tile::{MapPreset, TileDef, TileRegistry, TileStateId};
-use crate::registry::{L10nKey, ResourcePack, SCHEMA_VERSION};
-
-#[derive(Clone, Default)]
-struct ScopeState {
-    variables: Vec<Variable>,
-    line_length: bool,
-}
+use crate::registry::{L10nKey, RegistryKey, ResourcePack, SCHEMA_VERSION};
 
 /// Loading context for behavior packs.
 #[derive(Default)]
 pub struct BehaviorContext {
     tiles: Option<TileRegistry>,
     ids: BehaviorTables,
-    scope: ScopeState,
 }
 
 #[derive(Default)]
@@ -64,20 +63,6 @@ impl BehaviorContext {
 
     fn take_tiles(&mut self) -> Option<TileRegistry> {
         self.tiles.take()
-    }
-
-    fn replace_scope(&mut self, variables: Vec<Variable>, line_length: bool) -> ScopeState {
-        std::mem::replace(
-            &mut self.scope,
-            ScopeState {
-                variables,
-                line_length,
-            },
-        )
-    }
-
-    fn restore_scope(&mut self, previous: ScopeState) {
-        self.scope = previous;
     }
 
     pub(crate) fn tile_state(&self, key: &str, variant: u32) -> Result<TileStateId, Box<str>> {
@@ -110,7 +95,6 @@ pub struct ResourceContext {
     ids: ResourceTables,
     symbol_shapes: Option<Registry<SymbolShapeEntry>>,
     model_geometry: Option<Registry<ModelGeometry>>,
-    scope: ScopeState,
 }
 
 #[derive(Default)]
@@ -131,20 +115,6 @@ impl ResourceContext {
 
     fn set_ids(&mut self, ids: ResourceTables) {
         self.ids = ids;
-    }
-
-    fn replace_scope(&mut self, variables: Vec<Variable>, line_length: bool) -> ScopeState {
-        std::mem::replace(
-            &mut self.scope,
-            ScopeState {
-                variables,
-                line_length,
-            },
-        )
-    }
-
-    fn restore_scope(&mut self, previous: ScopeState) {
-        self.scope = previous;
     }
 }
 
@@ -284,98 +254,17 @@ impl RegistryCodec<OneLineModelDef> for ResourceContext {
     }
 }
 
-impl Scope for BehaviorContext {
-    fn view(&self) -> ScopeView<'_> {
-        ScopeView {
-            variables: &self.scope.variables,
-            line_length: self.scope.line_length,
-            merged: false,
-        }
-    }
-
-    fn is_source(&self) -> bool {
-        true
-    }
-
-    fn expected(&self) -> Option<Expected> {
-        None
-    }
-}
-
-impl Scope for ResourceContext {
-    fn view(&self) -> ScopeView<'_> {
-        ScopeView {
-            variables: &self.scope.variables,
-            line_length: self.scope.line_length,
-            merged: false,
-        }
-    }
-
-    fn is_source(&self) -> bool {
-        true
-    }
-
-    fn expected(&self) -> Option<Expected> {
-        None
-    }
-}
-
-/// Saves the previous expression scope while decoding a definition body.
-pub(crate) struct SavedScope {
-    previous: Option<ScopeState>,
-}
-
-/// Context operations used while decoding content definitions whose
-/// expression fields see their own parameter declarations.
-pub(crate) trait ContentContext: Scope {
-    fn replace_params_scope(&mut self, params: &[ParamDef], line_length: bool) -> SavedScope;
-    fn restore_scope(&mut self, saved: SavedScope);
-}
-
-impl ContentContext for () {
-    fn replace_params_scope(&mut self, _params: &[ParamDef], _line_length: bool) -> SavedScope {
-        SavedScope { previous: None }
-    }
-
-    fn restore_scope(&mut self, _saved: SavedScope) {}
-}
-
-impl ContentContext for BehaviorContext {
-    fn replace_params_scope(&mut self, params: &[ParamDef], line_length: bool) -> SavedScope {
-        let previous = self.replace_scope(param_variables(params), line_length);
-        SavedScope {
-            previous: Some(previous),
-        }
-    }
-
-    fn restore_scope(&mut self, saved: SavedScope) {
-        if let Some(previous) = saved.previous {
-            self.restore_scope(previous);
-        }
-    }
-}
-
-impl ContentContext for ResourceContext {
-    fn replace_params_scope(&mut self, params: &[ParamDef], line_length: bool) -> SavedScope {
-        let previous = self.replace_scope(param_variables(params), line_length);
-        SavedScope {
-            previous: Some(previous),
-        }
-    }
-
-    fn restore_scope(&mut self, saved: SavedScope) {
-        if let Some(previous) = saved.previous {
-            self.restore_scope(previous);
-        }
-    }
-}
-
 fn mapping_fields(
     loader: &mut Loader,
     node: NodeId,
     known: &[&str],
 ) -> Result<Vec<(Box<str>, NodeId)>, PackError> {
     let fields = loader.mapping(node)?;
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if fields[..index].iter().any(|(previous, _)| previous == key) {
+            return Err(loader.error(*value, format!("duplicate field `{key}`")));
+        }
+    }
     for (key, value) in &fields {
         if !known.contains(&key.as_ref()) {
             return Err(loader.error(*value, format!("unknown field `{key}`")));
@@ -472,19 +361,821 @@ pub(crate) fn validate_identifier(name: &str, allow_length: bool) -> Result<(), 
 }
 
 fn param_variables(params: &[ParamDef]) -> Vec<Variable> {
-    params
-        .iter()
-        .enumerate()
-        .map(|(index, param)| Variable {
-            name: Box::from(param.name.as_str()),
-            typ: param.typ,
-            source: ParamSource::Param(index as u32),
-        })
-        .collect()
+    crate::expression::parameter_variables(
+        params.iter().map(|param| (param.name.as_str(), param.typ)),
+    )
 }
 
 fn keys_from_entries(entries: &[(Box<str>, NodeId)]) -> Vec<Box<str>> {
     entries.iter().map(|(key, _)| key.clone()).collect()
+}
+
+fn compile_field(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+    line_length: bool,
+    merged: bool,
+    expected: Expected,
+) -> Result<Function, PackError> {
+    let source = loader.string(node)?;
+    compile::compile(&source, variables, line_length, merged, expected)
+        .map_err(|error| loader.error_in_text(node, error.offset, error.message))
+}
+
+fn decode_field<C: ?Sized, T: ccineud_codec::Decode<C>>(
+    loader: &mut Loader,
+    parent: NodeId,
+    fields: &[(Box<str>, NodeId)],
+    name: &str,
+    ctx: &mut C,
+) -> Result<T, PackError> {
+    let node = required_field(loader, parent, fields, name)?;
+    loader.decode::<T, C>(node, ctx)
+}
+
+fn compile_named(
+    loader: &mut Loader,
+    parent: NodeId,
+    fields: &[(Box<str>, NodeId)],
+    name: &str,
+    variables: &[Variable],
+    line_length: bool,
+    expected: Expected,
+) -> Result<Function, PackError> {
+    let node = required_field(loader, parent, fields, name)?;
+    compile_field(loader, node, variables, line_length, false, expected)
+}
+
+fn load_optional_function(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+    expected: Expected,
+) -> Result<Option<Function>, PackError> {
+    if loader.is_scalar(node)? {
+        let text = loader.string(node)?;
+        if text == "none" {
+            return Ok(None);
+        }
+        return Err(loader.error(
+            node,
+            format!("expected `none` or a single-key `some` mapping, found `{text}`"),
+        ));
+    }
+    if loader.is_mapping(node)? {
+        let fields = loader.mapping(node)?;
+        if fields.len() != 1 {
+            return Err(loader.error(
+                node,
+                format!(
+                    "expected a single-key mapping for an enum variant, found {} keys",
+                    fields.len()
+                ),
+            ));
+        }
+        let (variant, payload) = fields.into_iter().next().expect("one field");
+        if variant.as_ref() == "some" {
+            return compile_field(loader, payload, variables, false, false, expected).map(Some);
+        }
+        return Err(loader.error(node, format!("unknown variant `{variant}` of `Option`")));
+    }
+    Err(loader.error(
+        node,
+        "expected a string or a single-key mapping for an enum variant",
+    ))
+}
+
+fn enum_variant(
+    loader: &mut Loader,
+    node: NodeId,
+    name: &str,
+) -> Result<(Box<str>, NodeId), PackError> {
+    if !loader.is_mapping(node)? {
+        return Err(loader.error(
+            node,
+            format!("expected a single-key mapping for variant of `{name}`"),
+        ));
+    }
+    let entries = loader.mapping(node)?;
+    if entries.len() != 1 {
+        return Err(loader.error(
+            node,
+            format!(
+                "expected a single-key mapping for an enum variant, found {} keys",
+                entries.len()
+            ),
+        ));
+    }
+    Ok(entries.into_iter().next().expect("one entry"))
+}
+
+fn load_output_def<C: RegistryContext + ?Sized>(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+    line_length: bool,
+    ctx: &mut C,
+) -> Result<OutputDef, PackError> {
+    let fields = mapping_fields(loader, node, &["name", "unit", "typ", "expr"])?;
+    let name = decode_field::<C, RegistryKey<L10nKey>>(loader, node, &fields, "name", ctx)?;
+    let unit = match find_field(&fields, "unit") {
+        Some(unit_node) => loader.decode::<Option<Str>, C>(unit_node, ctx)?,
+        None => None,
+    };
+    let typ = decode_field::<C, Type>(loader, node, &fields, "typ", ctx)?;
+    let expr_node = required_field(loader, node, &fields, "expr")?;
+    let expr = compile_field(
+        loader,
+        expr_node,
+        variables,
+        line_length,
+        false,
+        Expected::Value(typ),
+    )?;
+    Ok(OutputDef {
+        name,
+        unit,
+        typ,
+        expr,
+    })
+}
+
+fn load_characteristics(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+) -> Result<Characteristics, PackError> {
+    let fields = mapping_fields(
+        loader,
+        node,
+        &[
+            "resistance",
+            "l",
+            "shunt_capacitance",
+            "grounding_resistance",
+        ],
+    )?;
+    let resistance = compile_named(
+        loader,
+        node,
+        &fields,
+        "resistance",
+        variables,
+        true,
+        Expected::Value(Type::F64),
+    )?;
+    let l = compile_named(
+        loader,
+        node,
+        &fields,
+        "l",
+        variables,
+        true,
+        Expected::Value(Type::F64),
+    )?;
+    let shunt_capacitance = compile_named(
+        loader,
+        node,
+        &fields,
+        "shunt_capacitance",
+        variables,
+        true,
+        Expected::Value(Type::F64),
+    )?;
+    let grounding_resistance = compile_named(
+        loader,
+        node,
+        &fields,
+        "grounding_resistance",
+        variables,
+        true,
+        Expected::Value(Type::F64),
+    )?;
+    Ok(Characteristics {
+        resistance,
+        l,
+        shunt_capacitance,
+        grounding_resistance,
+    })
+}
+
+fn load_generator_args(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+) -> Result<GeneratorArgs, PackError> {
+    let fields = mapping_fields(
+        loader,
+        node,
+        &[
+            "flux",
+            "p",
+            "j",
+            "d",
+            "k_g",
+            "p_m",
+            "t_max",
+            "omega_ref",
+            "freq_weight",
+        ],
+    )?;
+    let flux = compile_named(
+        loader,
+        node,
+        &fields,
+        "flux",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let p = compile_named(
+        loader,
+        node,
+        &fields,
+        "p",
+        variables,
+        false,
+        Expected::Value(Type::U32),
+    )?;
+    let j = compile_named(
+        loader,
+        node,
+        &fields,
+        "j",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let d = compile_named(
+        loader,
+        node,
+        &fields,
+        "d",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let k_g = compile_named(
+        loader,
+        node,
+        &fields,
+        "k_g",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let p_m = compile_named(
+        loader,
+        node,
+        &fields,
+        "p_m",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let t_max = compile_named(
+        loader,
+        node,
+        &fields,
+        "t_max",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let omega_ref = compile_named(
+        loader,
+        node,
+        &fields,
+        "omega_ref",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let freq_weight = compile_named(
+        loader,
+        node,
+        &fields,
+        "freq_weight",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    Ok(GeneratorArgs {
+        flux,
+        p,
+        j,
+        d,
+        k_g,
+        p_m,
+        t_max,
+        omega_ref,
+        freq_weight,
+    })
+}
+
+fn load_vsc_args(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+) -> Result<VscArgs, PackError> {
+    let fields = mapping_fields(
+        loader,
+        node,
+        &[
+            "beta", "k_i", "tau_i", "p_max", "i_max", "p_loss", "u_dc_ref", "q_ref", "k_aw",
+        ],
+    )?;
+    let beta = compile_named(
+        loader,
+        node,
+        &fields,
+        "beta",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let k_i = compile_named(
+        loader,
+        node,
+        &fields,
+        "k_i",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let tau_i = compile_named(
+        loader,
+        node,
+        &fields,
+        "tau_i",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let p_max = compile_named(
+        loader,
+        node,
+        &fields,
+        "p_max",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let i_max = compile_named(
+        loader,
+        node,
+        &fields,
+        "i_max",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let p_loss = compile_named(
+        loader,
+        node,
+        &fields,
+        "p_loss",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let u_dc_ref = compile_named(
+        loader,
+        node,
+        &fields,
+        "u_dc_ref",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let q_ref = compile_named(
+        loader,
+        node,
+        &fields,
+        "q_ref",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let k_aw = compile_named(
+        loader,
+        node,
+        &fields,
+        "k_aw",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    Ok(VscArgs {
+        beta,
+        k_i,
+        tau_i,
+        p_max,
+        i_max,
+        p_loss,
+        u_dc_ref,
+        q_ref,
+        k_aw,
+    })
+}
+
+fn load_lcc_args(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+) -> Result<LccArgs, PackError> {
+    let fields = mapping_fields(
+        loader,
+        node,
+        &[
+            "n_bridges",
+            "alpha_min",
+            "alpha_max",
+            "i_max",
+            "p_loss",
+            "gamma_ref",
+            "i_d_ref",
+            "k_r",
+            "beta_r",
+            "k_aw",
+            "inverter",
+        ],
+    )?;
+    let n_bridges = compile_named(
+        loader,
+        node,
+        &fields,
+        "n_bridges",
+        variables,
+        false,
+        Expected::Value(Type::U32),
+    )?;
+    let alpha_min = compile_named(
+        loader,
+        node,
+        &fields,
+        "alpha_min",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let alpha_max = compile_named(
+        loader,
+        node,
+        &fields,
+        "alpha_max",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let i_max = compile_named(
+        loader,
+        node,
+        &fields,
+        "i_max",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let p_loss = compile_named(
+        loader,
+        node,
+        &fields,
+        "p_loss",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let gamma_ref = compile_named(
+        loader,
+        node,
+        &fields,
+        "gamma_ref",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let i_d_ref = compile_named(
+        loader,
+        node,
+        &fields,
+        "i_d_ref",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let k_r = compile_named(
+        loader,
+        node,
+        &fields,
+        "k_r",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let beta_r = compile_named(
+        loader,
+        node,
+        &fields,
+        "beta_r",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let k_aw = compile_named(
+        loader,
+        node,
+        &fields,
+        "k_aw",
+        variables,
+        false,
+        Expected::Value(Type::F64),
+    )?;
+    let inverter = compile_named(
+        loader,
+        node,
+        &fields,
+        "inverter",
+        variables,
+        false,
+        Expected::Value(Type::Bool),
+    )?;
+    Ok(LccArgs {
+        n_bridges,
+        alpha_min,
+        alpha_max,
+        i_max,
+        p_loss,
+        gamma_ref,
+        i_d_ref,
+        k_r,
+        beta_r,
+        k_aw,
+        inverter,
+    })
+}
+
+fn load_element_primitive<C: ?Sized>(
+    loader: &mut Loader,
+    node: NodeId,
+    variables: &[Variable],
+    ctx: &mut C,
+) -> Result<ElementPrimitive, PackError> {
+    let (variant, payload) = enum_variant(loader, node, "ElementPrimitive")?;
+    match variant.as_ref() {
+        "resistor" => {
+            let fields = mapping_fields(loader, payload, &["r", "in_port", "out_port"])?;
+            let r = compile_named(
+                loader,
+                payload,
+                &fields,
+                "r",
+                variables,
+                false,
+                Expected::Value(Type::F64),
+            )?;
+            let in_port = decode_field::<C, InternalNet>(loader, payload, &fields, "in_port", ctx)?;
+            let out_port =
+                decode_field::<C, InternalNet>(loader, payload, &fields, "out_port", ctx)?;
+            Ok(ElementPrimitive::Resistor {
+                r,
+                in_port,
+                out_port,
+            })
+        }
+        "capacitor" => {
+            let fields = mapping_fields(loader, payload, &["c", "in_port", "out_port"])?;
+            let c = compile_named(
+                loader,
+                payload,
+                &fields,
+                "c",
+                variables,
+                false,
+                Expected::Value(Type::F64),
+            )?;
+            let in_port = decode_field::<C, InternalNet>(loader, payload, &fields, "in_port", ctx)?;
+            let out_port =
+                decode_field::<C, InternalNet>(loader, payload, &fields, "out_port", ctx)?;
+            Ok(ElementPrimitive::Capacitor {
+                c,
+                in_port,
+                out_port,
+            })
+        }
+        "mutual_network" => {
+            let fields = mapping_fields(loader, payload, &["ports", "l0", "l0_mat"])?;
+            let ports = decode_field::<C, Vec<(InternalNet, InternalNet)>>(
+                loader, payload, &fields, "ports", ctx,
+            )?;
+            let l0 = compile_named(
+                loader,
+                payload,
+                &fields,
+                "l0",
+                variables,
+                false,
+                Expected::Value(Type::F64),
+            )?;
+            let l0_mat = compile_named(
+                loader,
+                payload,
+                &fields,
+                "l0_mat",
+                variables,
+                false,
+                Expected::Matrix,
+            )?;
+            Ok(ElementPrimitive::MutualNetwork { ports, l0, l0_mat })
+        }
+        "resistor_network" => {
+            let fields = mapping_fields(loader, payload, &["ports", "r"])?;
+            let ports = decode_field::<C, Vec<(InternalNet, InternalNet)>>(
+                loader, payload, &fields, "ports", ctx,
+            )?;
+            let r = compile_named(
+                loader,
+                payload,
+                &fields,
+                "r",
+                variables,
+                false,
+                Expected::Matrix,
+            )?;
+            Ok(ElementPrimitive::ResistorNetwork { ports, r })
+        }
+        "source" => {
+            let fields = mapping_fields(loader, payload, &["form", "dc", "in_port", "out_port"])?;
+            let form = decode_field::<C, SourceForm>(loader, payload, &fields, "form", ctx)?;
+            let dc_node = required_field(loader, payload, &fields, "dc")?;
+            let dc =
+                load_optional_function(loader, dc_node, variables, Expected::Value(Type::F64))?;
+            let in_port = decode_field::<C, InternalNet>(loader, payload, &fields, "in_port", ctx)?;
+            let out_port =
+                decode_field::<C, InternalNet>(loader, payload, &fields, "out_port", ctx)?;
+            Ok(ElementPrimitive::Source {
+                form,
+                dc,
+                in_port,
+                out_port,
+            })
+        }
+        "generator" => {
+            let fields = mapping_fields(loader, payload, &["ports", "args"])?;
+            let ports = decode_field::<C, Vec<(InternalNet, InternalNet)>>(
+                loader, payload, &fields, "ports", ctx,
+            )?;
+            let args_node = required_field(loader, payload, &fields, "args")?;
+            let args = load_generator_args(loader, args_node, variables)?;
+            Ok(ElementPrimitive::Generator { ports, args })
+        }
+        "vsc" => {
+            let fields = mapping_fields(loader, payload, &["ac_ports", "dc_port", "args"])?;
+            let ac_ports = decode_field::<C, Vec<(InternalNet, InternalNet)>>(
+                loader, payload, &fields, "ac_ports", ctx,
+            )?;
+            let dc_port = decode_field::<C, (InternalNet, InternalNet)>(
+                loader, payload, &fields, "dc_port", ctx,
+            )?;
+            let args_node = required_field(loader, payload, &fields, "args")?;
+            let args = load_vsc_args(loader, args_node, variables)?;
+            Ok(ElementPrimitive::Vsc {
+                ac_ports,
+                dc_port,
+                args,
+            })
+        }
+        "lcc" => {
+            let fields = mapping_fields(loader, payload, &["ac_ports", "dc_port", "args"])?;
+            let ac_ports = decode_field::<C, Vec<(InternalNet, InternalNet)>>(
+                loader, payload, &fields, "ac_ports", ctx,
+            )?;
+            let dc_port = decode_field::<C, (InternalNet, InternalNet)>(
+                loader, payload, &fields, "dc_port", ctx,
+            )?;
+            let args_node = required_field(loader, payload, &fields, "args")?;
+            let args = load_lcc_args(loader, args_node, variables)?;
+            Ok(ElementPrimitive::Lcc {
+                ac_ports,
+                dc_port,
+                args,
+            })
+        }
+        "ground" => {
+            let fields = mapping_fields(loader, payload, &["resistance", "net"])?;
+            let resistance = compile_named(
+                loader,
+                payload,
+                &fields,
+                "resistance",
+                variables,
+                false,
+                Expected::Value(Type::F64),
+            )?;
+            let net = decode_field::<C, InternalNet>(loader, payload, &fields, "net", ctx)?;
+            Ok(ElementPrimitive::Ground { resistance, net })
+        }
+        _ => Err(loader.error(node, "unknown variant of `ElementPrimitive`")),
+    }
+}
+
+fn load_element_def<C: RegistryContext + RegistryCodec<TagDef> + ?Sized>(
+    loader: &mut Loader,
+    node: NodeId,
+    ctx: &mut C,
+) -> Result<ElementDef, PackError> {
+    let fields = mapping_fields(
+        loader,
+        node,
+        &[
+            "bounding_box",
+            "tags",
+            "ports",
+            "waypoint_count",
+            "params",
+            "primitives",
+            "outputs",
+        ],
+    )?;
+    let bounding_box = decode_field::<C, BoundingBox>(loader, node, &fields, "bounding_box", ctx)?;
+    let tags = decode_field::<C, TagSet>(loader, node, &fields, "tags", ctx)?;
+    let ports = decode_field::<C, Vec<PortDef>>(loader, node, &fields, "ports", ctx)?;
+    let waypoint_count = decode_field::<C, u32>(loader, node, &fields, "waypoint_count", ctx)?;
+    let params = decode_field::<C, Vec<ParamDef>>(loader, node, &fields, "params", ctx)?;
+    let variables = param_variables(&params);
+    let primitives_node = required_field(loader, node, &fields, "primitives")?;
+    let primitive_nodes = loader.sequence(primitives_node)?;
+    let mut primitives = Vec::with_capacity(primitive_nodes.len());
+    for primitive_node in primitive_nodes {
+        primitives.push(load_element_primitive(
+            loader,
+            primitive_node,
+            &variables,
+            ctx,
+        )?);
+    }
+    let outputs_node = required_field(loader, node, &fields, "outputs")?;
+    let output_nodes = loader.sequence(outputs_node)?;
+    let mut outputs = Vec::with_capacity(output_nodes.len());
+    for output_node in output_nodes {
+        outputs.push(load_output_def(
+            loader,
+            output_node,
+            &variables,
+            false,
+            ctx,
+        )?);
+    }
+    Ok(ElementDef {
+        bounding_box,
+        tags,
+        ports,
+        waypoint_count,
+        params,
+        primitives,
+        outputs,
+    })
+}
+
+fn load_line_def<C: RegistryContext + RegistryCodec<TagDef> + ?Sized>(
+    loader: &mut Loader,
+    node: NodeId,
+    ctx: &mut C,
+) -> Result<LineDef, PackError> {
+    let fields = mapping_fields(
+        loader,
+        node,
+        &[
+            "name",
+            "desc",
+            "tags",
+            "params",
+            "outputs",
+            "characteristics",
+        ],
+    )?;
+    let name = decode_field::<C, RegistryKey<L10nKey>>(loader, node, &fields, "name", ctx)?;
+    let desc = decode_field::<C, RegistryKey<L10nKey>>(loader, node, &fields, "desc", ctx)?;
+    let tags = decode_field::<C, TagSet>(loader, node, &fields, "tags", ctx)?;
+    let params = decode_field::<C, Vec<ParamDef>>(loader, node, &fields, "params", ctx)?;
+    let variables = param_variables(&params);
+    let outputs_node = required_field(loader, node, &fields, "outputs")?;
+    let output_nodes = loader.sequence(outputs_node)?;
+    let mut outputs = Vec::with_capacity(output_nodes.len());
+    for output_node in output_nodes {
+        outputs.push(load_output_def(loader, output_node, &variables, true, ctx)?);
+    }
+    let characteristics_node = required_field(loader, node, &fields, "characteristics")?;
+    let characteristics = load_characteristics(loader, characteristics_node, &variables)?;
+    Ok(LineDef {
+        name,
+        desc,
+        tags,
+        params,
+        outputs,
+        characteristics,
+    })
 }
 
 fn build_tile_registry(
@@ -493,6 +1184,26 @@ fn build_tile_registry(
     defs: Registry<TileDef>,
 ) -> Result<TileRegistry, PackError> {
     TileRegistry::finish(defs).map_err(|error| loader.error(node, error.to_string()))
+}
+
+fn load_registry_with<C: ?Sized, T>(
+    loader: &mut Loader,
+    entries: Vec<(Box<str>, NodeId)>,
+    origin: NodeId,
+    expected_keys: &[Box<str>],
+    ctx: &mut C,
+    mut load: impl FnMut(&mut Loader, NodeId, &mut C) -> Result<T, PackError>,
+) -> Result<Registry<T>, PackError> {
+    let mut builder = RegistryBuilder::with_capacity(entries.len());
+    for (key, node) in entries {
+        let value = loader.with_key(&key, |loader| load(loader, node, ctx))?;
+        builder.add(&key, value);
+    }
+    let registry = builder
+        .finish()
+        .map_err(|error| loader.error(origin, error.to_string()))?;
+    check_registry_keys(loader, origin, &registry, expected_keys)?;
+    Ok(registry)
 }
 
 /// Loads one behavior pack from a YAML node with resource-layer registry
@@ -544,14 +1255,22 @@ pub fn decode_behavior_pack(
         ctx,
         &preset_keys,
     )?;
-    let element_def = load_registry_checked::<BehaviorContext, ElementDef>(
+    let element_def = load_registry_with(
         loader,
+        element_entries,
         element_def_node,
-        ctx,
         &element_keys,
+        ctx,
+        |loader, node, ctx| load_element_def(loader, node, ctx),
     )?;
-    let line_def =
-        load_registry_checked::<BehaviorContext, LineDef>(loader, line_def_node, ctx, &line_keys)?;
+    let line_def = load_registry_with(
+        loader,
+        line_entries,
+        line_def_node,
+        &line_keys,
+        ctx,
+        |loader, node, ctx| load_line_def(loader, node, ctx),
+    )?;
     let tiles = ctx
         .take_tiles()
         .ok_or_else(|| loader.error(node, "tile table was lost while loading"))?;

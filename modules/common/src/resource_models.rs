@@ -46,7 +46,7 @@ use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
 use crate::expression::compile;
-use crate::expression::{Expected, ScopeView, Variable};
+use crate::expression::{Expected, Variable};
 use crate::expression::{Function, ParamSource, Type};
 use crate::load::{model_bounds, parse_type, symbol_bounds, validate_identifier};
 use crate::math::{BoundingBox, Vec3};
@@ -823,25 +823,14 @@ fn compile_model_expression(
     expected: Type,
     location: &Location,
 ) -> Result<Function, PackError> {
-    let scope = ScopeView {
-        variables,
-        line_length: false,
-        merged: true,
-    };
-    compile::compile(source, scope, Expected::Value(expected))
+    compile::compile(source, variables, false, true, Expected::Value(expected))
         .map_err(|error| at(location, error.message))
 }
 
 fn params_to_variables(params: &[ModelParam]) -> Vec<Variable> {
-    params
-        .iter()
-        .enumerate()
-        .map(|(index, param)| Variable {
-            name: Box::from(param.name.as_str()),
-            typ: param.typ,
-            source: ParamSource::Param(index as u32),
-        })
-        .collect()
+    crate::expression::parameter_variables(
+        params.iter().map(|param| (param.name.as_str(), param.typ)),
+    )
 }
 
 fn validate_merged_groups(
@@ -2146,6 +2135,30 @@ mod tests {
 </svg>"#,
         );
         assert!(broken.is_err());
+    }
+
+    #[test]
+    fn svg_label_expressions_see_model_params_and_merged_groups() {
+        let model = model_from_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:ccineud="urn:ccineud">
+  <ccineud:param name="ratio" type="f64"/>
+  <path data-port="0" data-port-group="0" data-merge-group="0" d="M 0 0 L 1 0"/>
+  <text id="value" x="0" y="0"><tspan data-number="merged(0) ? ratio : 0.0" data-decimals="1">0</tspan></text>
+</svg>"#,
+        )
+        .expect("model loads");
+        let crate::registry::symbol::TextPart::Number { expr, .. } = &model.labels[0].1.parts[0]
+        else {
+            panic!("label is a number expression");
+        };
+        let sources: Vec<ParamSource> = expr
+            .typ()
+            .formal_args
+            .iter()
+            .map(|formal| formal.source.clone())
+            .collect();
+        assert!(sources.contains(&ParamSource::Param(0)));
+        assert!(sources.contains(&ParamSource::PortGroupMerged(0)));
     }
 
     fn location(line: u32) -> ccineud_resources::error::Location {

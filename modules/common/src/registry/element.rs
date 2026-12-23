@@ -35,8 +35,7 @@ use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 use ccineud_resources::registry::{RegistryCodec, RegistryContext, RegistryId, RegistryType};
 
-use crate::expression::{Expected, Function, Scope, Type};
-use crate::load::ContentContext;
+use crate::expression::Function;
 use crate::math::BoundingBox;
 
 use super::output::OutputDef;
@@ -82,34 +81,24 @@ pub enum SourceForm {
 /// number of terminal pairs the primitive declares. `p` must produce a `U32`
 /// value; the remaining fields produce `F64` values.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope)]
 pub struct GeneratorArgs {
     /// Flux amplitude.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub flux: Function,
     /// Pole pairs.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::U32)))]
     pub p: Function,
     /// Rotor inertia.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub j: Function,
     /// Damping coefficient.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub d: Function,
     /// Governor droop.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub k_g: Function,
     /// Mechanical power order.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub p_m: Function,
     /// Maximum mechanical torque.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub t_max: Function,
     /// Governor reference mechanical speed.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub omega_ref: Function,
     /// Weight of this machine in the reference-frequency average.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub freq_weight: Function,
 }
 
@@ -119,34 +108,24 @@ pub struct GeneratorArgs {
 /// The phase count is not an argument: it is the number of AC terminal pairs
 /// the primitive declares. Every field produces an `F64` value.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope)]
 pub struct VscArgs {
     /// Proportional gain of the DC-voltage loop.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub beta: Function,
     /// Integral gain of the DC-voltage loop.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub k_i: Function,
     /// Power-filter time constant.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub tau_i: Function,
     /// Active-power limit.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub p_max: Function,
     /// Per-phase current limit.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub i_max: Function,
     /// Converter losses.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub p_loss: Function,
     /// DC-voltage reference.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub u_dc_ref: Function,
     /// Reactive-power set point.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub q_ref: Function,
     /// Anti-windup gain.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub k_aw: Function,
 }
 
@@ -157,40 +136,28 @@ pub struct VscArgs {
 /// terminal pairs the primitive declares. `n_bridges` must produce a `U32`
 /// value, `inverter` a `Bool` value and the remaining fields `F64` values.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope)]
 pub struct LccArgs {
     /// Number of series bridges.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::U32)))]
     pub n_bridges: Function,
     /// Minimum firing angle.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub alpha_min: Function,
     /// Maximum firing angle.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub alpha_max: Function,
     /// Per-phase AC current limit.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub i_max: Function,
     /// Converter losses.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub p_loss: Function,
     /// Extinction-angle reference.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub gamma_ref: Function,
     /// DC current reference.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub i_d_ref: Function,
     /// Integral gain of the rectifier current loop.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub k_r: Function,
     /// Proportional gain of the rectifier current loop.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub beta_r: Function,
     /// Anti-windup gain.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
     pub k_aw: Function,
     /// Whether the converter is the inverter side.
-    #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::Bool)))]
     pub inverter: Function,
 }
 
@@ -223,12 +190,10 @@ pub struct LccArgs {
 /// entirely inside the enclosure, and one terminal pair may reference the same
 /// internal net on both sides (for example a generator winding).
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope)]
 pub enum ElementPrimitive {
     /// Ideal resistor between two internal ports.
     Resistor {
         /// Resistance in ohm.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
         r: Function,
         /// First internal port.
         in_port: InternalNet,
@@ -238,7 +203,6 @@ pub enum ElementPrimitive {
     /// Ideal capacitor between two internal ports.
     Capacitor {
         /// Capacitance in farad.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
         c: Function,
         /// First internal port.
         in_port: InternalNet,
@@ -250,10 +214,8 @@ pub enum ElementPrimitive {
         /// Internal port pairs.
         ports: Vec<(InternalNet, InternalNet)>,
         /// The param `l0`.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
         l0: Function,
         /// The matrix param `L0`, in row-major.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Matrix))]
         l0_mat: Function,
     },
     /// `n`-port resistor network; the same primitive `ccineud-core` exposes.
@@ -261,7 +223,6 @@ pub enum ElementPrimitive {
         /// Internal port pairs.
         ports: Vec<(InternalNet, InternalNet)>,
         /// Resistor matrix, in row-major.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Matrix))]
         r: Function,
     },
     /// Independent source.
@@ -276,7 +237,6 @@ pub enum ElementPrimitive {
         /// Voltage or current.
         form: SourceForm,
         /// DC-channel value expression; absent means a zero right-hand side.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
         dc: Option<Function>,
         /// Positive internal port.
         in_port: InternalNet,
@@ -322,7 +282,6 @@ pub enum ElementPrimitive {
         ///
         /// The expression produces an `F64`; out-of-range values are rejected
         /// when the primitive is expanded.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
         resistance: Function,
         /// Internal network being grounded.
         net: InternalNet,
@@ -529,9 +488,7 @@ impl RegistryType for ElementMeta {
 /// Encodes the internal networks through [`PortDef::sorted_nets`] so the byte
 /// form does not depend on hash iteration order.
 
-impl<C: RegistryContext + ContentContext + RegistryCodec<TagDef> + ?Sized> Decode<C>
-    for ElementDef
-{
+impl<C: RegistryContext + RegistryCodec<TagDef> + ?Sized> Decode<C> for ElementDef {
     fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
         Decoder::begin_struct(decoder, "ElementDef")?;
         if !Decoder::field(decoder, "bounding_box")? {
@@ -554,21 +511,14 @@ impl<C: RegistryContext + ContentContext + RegistryCodec<TagDef> + ?Sized> Decod
             return Err(CodecError::invalid("missing field `params`"));
         }
         let params = decoder.decode::<Vec<ParamDef>, C>(ctx)?;
-        let saved = ctx.replace_params_scope(&params, true);
-        let result =
-            (|| -> Result<(Vec<ElementPrimitive>, Vec<OutputDef>), CodecError<D::Source>> {
-                if !Decoder::field(decoder, "primitives")? {
-                    return Err(CodecError::invalid("missing field `primitives`"));
-                }
-                let primitives = decoder.decode::<Vec<ElementPrimitive>, C>(ctx)?;
-                if !Decoder::field(decoder, "outputs")? {
-                    return Err(CodecError::invalid("missing field `outputs`"));
-                }
-                let outputs = decoder.decode::<Vec<OutputDef>, C>(ctx)?;
-                Ok((primitives, outputs))
-            })();
-        ctx.restore_scope(saved);
-        let (primitives, outputs) = result?;
+        if !Decoder::field(decoder, "primitives")? {
+            return Err(CodecError::invalid("missing field `primitives`"));
+        }
+        let primitives = decoder.decode::<Vec<ElementPrimitive>, C>(ctx)?;
+        if !Decoder::field(decoder, "outputs")? {
+            return Err(CodecError::invalid("missing field `outputs`"));
+        }
+        let outputs = decoder.decode::<Vec<OutputDef>, C>(ctx)?;
         Decoder::end_struct(decoder)?;
         Ok(ElementDef {
             bounding_box,

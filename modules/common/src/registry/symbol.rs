@@ -24,7 +24,7 @@ use ccineud_resources::shape::SymbolShape;
 use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
-use crate::expression::{Expected, Function, Scope, Type};
+use crate::expression::Function;
 use crate::registry::model::ModelParam;
 
 use super::L10nKey;
@@ -49,7 +49,7 @@ impl RegistryType for SymbolShapeEntry {
 /// evaluated and formatted. The expression language therefore never
 /// concatenates strings by itself.
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(decode_where = C: RegistryContext)]
 pub enum TextPart {
     /// Literal text.
     Literal(Str),
@@ -58,7 +58,6 @@ pub enum TextPart {
     /// Numeric expression formatted with a fixed number of decimals.
     Number {
         /// Single-output numeric program.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::F64)))]
         expr: Function,
         /// Digits after the decimal point.
         decimals: u8,
@@ -66,7 +65,6 @@ pub enum TextPart {
     /// Text expression, inserted unchanged.
     Text {
         /// Single-output [`crate::expression::Value::Text`] program.
-        #[codec(decode_ctx = ctx => &mut (&mut *ctx, Expected::Value(Type::Text)))]
         expr: Function,
     },
 }
@@ -104,7 +102,7 @@ pub struct PortGroupDef {
 
 /// One single-line diagram model of a [`crate::registry::ResourcePack`].
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct OneLineModelDef {
     /// Drawing table slot of this model's [`SymbolShape`].

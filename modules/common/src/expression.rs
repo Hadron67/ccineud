@@ -10,6 +10,11 @@
 //! of the program (an element definition, a line definition or a symbol) decides
 //! which actual value feeds each formal argument through [`ParamSource`].
 //!
+//! Source text is compiled explicitly through [`compile::compile`]: the caller
+//! passes the visible [`Variable`]s, whether `length` and `merged(group)` are
+//! visible, and the expected result. A [`Function`] codec only reads and writes
+//! compiled programs; it never interprets source text.
+//!
 //! Contract:
 //! * evaluation has no side effects and reads nothing but the [`EvalScope`]; the
 //!   result storage is supplied by the caller, so a numeric expression does not
@@ -27,7 +32,7 @@ use std::fmt;
 use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{Decode as DeriveDecode, Encode as DeriveEncode};
 
-pub(crate) mod compile;
+pub mod compile;
 
 /// Static type of a value, a parameter declaration or an expression result.
 ///
@@ -111,14 +116,19 @@ pub struct Variable {
     pub source: ParamSource,
 }
 
-/// Names and special forms visible to one expression field.
-pub struct ScopeView<'a> {
-    /// Ordinary names, in lookup order.
-    pub variables: &'a [Variable],
-    /// Whether the line length is visible as `length`.
-    pub line_length: bool,
-    /// Whether `merged(group)` is a legal predicate form.
-    pub merged: bool,
+/// Builds the positional parameter variables of one definition.
+pub(crate) fn parameter_variables<'a>(
+    params: impl IntoIterator<Item = (&'a str, Type)>,
+) -> Vec<Variable> {
+    params
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, typ))| Variable {
+            name: Box::from(name),
+            typ,
+            source: ParamSource::Param(index as u32),
+        })
+        .collect()
 }
 
 /// Result type the owner's field expects.
@@ -128,53 +138,6 @@ pub enum Expected {
     Value(Type),
     /// Any single real matrix.
     Matrix,
-}
-
-/// A scope an expression field is decoded in.
-///
-/// The trait is implemented by the content loading contexts. Binary contexts
-/// use `()`, which declares itself as not reading source text.
-pub trait Scope {
-    /// Current visible variables, `length` and `merged` flags.
-    fn view(&self) -> ScopeView<'_>;
-    /// Whether [`Function`] is encoded as source text (YAML); otherwise it is
-    /// a compiled program (binary).
-    fn is_source(&self) -> bool;
-    /// Expected result type for a source expression; binary contexts do not
-    /// provide one.
-    fn expected(&self) -> Option<Expected>;
-}
-
-impl Scope for () {
-    fn view(&self) -> ScopeView<'_> {
-        ScopeView {
-            variables: &[],
-            line_length: false,
-            merged: false,
-        }
-    }
-
-    fn is_source(&self) -> bool {
-        false
-    }
-
-    fn expected(&self) -> Option<Expected> {
-        None
-    }
-}
-
-impl<C: Scope + ?Sized> Scope for (&mut C, Expected) {
-    fn view(&self) -> ScopeView<'_> {
-        self.0.view()
-    }
-
-    fn is_source(&self) -> bool {
-        self.0.is_source()
-    }
-
-    fn expected(&self) -> Option<Expected> {
-        Some(self.1)
-    }
 }
 
 /// One runtime value an expression can produce or read.
@@ -1428,17 +1391,8 @@ fn decode_compiled_function<D: Decoder>(
     Ok(function)
 }
 
-impl<C: Scope + ?Sized> Decode<C> for Function {
-    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
-        if ctx.is_source() {
-            let expected = ctx
-                .expected()
-                .ok_or_else(|| CodecError::invalid("expression is missing an expected type"))?;
-            let source = decoder.str()?;
-            compile::compile(&source, ctx.view(), expected)
-                .map_err(|error| CodecError::invalid(error.message))
-        } else {
-            decode_compiled_function(decoder)
-        }
+impl<C: ?Sized> Decode<C> for Function {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        decode_compiled_function(decoder)
     }
 }

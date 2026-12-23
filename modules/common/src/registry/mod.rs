@@ -66,8 +66,7 @@ use symbol::{OneLineModelDef, SymbolShapeEntry};
 use tag::{TagDef, TagSet};
 use tile::{MapPreset, MapRegion, TileRegistry, TileSource};
 
-use crate::expression::{Function, ParamSource, Scope, Type};
-use crate::load::ContentContext;
+use crate::expression::{Function, ParamSource, Type};
 
 /// Version of the [`BehaviorPack`] schema. It is bumped whenever a table layout
 /// or a definition changes in a way that makes old saves or message payloads
@@ -369,7 +368,7 @@ impl SemanticHasher for ContentHasher {
 /// [`ResourcePack`].
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
 #[codec(encode_where = C: RegistryContext)]
-#[codec(decode_where = C: RegistryContext + ContentContext)]
+#[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct BehaviorPack {
     /// Behavior-pack schema version.
@@ -1224,7 +1223,7 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// Resource loading never reads a behavior pack or constructs
 /// [`bindings::ResourceBindings`].
 #[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(decode_where = C: Scope + RegistryContext)]
+#[codec(decode_where = C: RegistryContext)]
 #[codec(check = self.check_decode())]
 pub struct ResourcePack {
     /// Localization entries referenced by behavior definitions and element
