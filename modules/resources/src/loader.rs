@@ -5,15 +5,12 @@
 //!   resolve from the referencing file, a missing `.yml` extension is added,
 //!   and `@@file:` escapes a literal `@file:` text. Cycles and archive escapes
 //!   are errors. File references are dereferenced transparently while decoding
-//!   a value unless a field requires the raw form (manifest `format` and
-//!   `@dir:` fields reject `@file:` references).
+//!   a value unless a field requires the raw form (manifest `format`
+//!   rejects `@file:` references).
 //! * `@key:<stable-key>` is a reference to an entry of another table in the
 //!   same parent container; it is preserved as a reference key or resolved to a
 //!   [`crate::registry::RegistryId`] when the target table is known to the
 //!   loading context.
-//! * `@dir:<path>` names an archive directory for an asset table. The field
-//!   must be written directly; see [`crate::asset::load_directory_assets`] for
-//!   the directory entry rules.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -368,73 +365,6 @@ impl Loader {
             return Err(self.error(node, "registry reference key is empty"));
         }
         Ok(key.to_owned())
-    }
-
-    /// Reads an `@dir:<archive-directory>` manifest field. The directive must
-    /// be written directly (not through `@file:`) and names a relative archive
-    /// directory.
-    pub fn directory_path(&mut self, node: NodeId) -> Result<Box<str>, PackError> {
-        if self.file_ref_path(node).is_some() {
-            return Err(self.error(
-                node,
-                "asset directory field must be written directly, not as a file reference",
-            ));
-        }
-        let text = self.string(node)?;
-        let Some(dir) = text.strip_prefix("@dir:") else {
-            return Err(self.error(
-                node,
-                format!("expected an `@dir:<directory>` field, found `{text}`"),
-            ));
-        };
-        if dir.is_empty()
-            || dir.starts_with('/')
-            || dir.ends_with('/')
-            || dir.contains('\\')
-            || dir.contains('*')
-            || dir.contains('?')
-            || dir.contains('#')
-            || dir
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == "..")
-        {
-            return Err(self.error(node, format!("invalid asset directory `{dir}`")));
-        }
-        Ok(Box::from(dir))
-    }
-
-    /// Reads every direct file of one archive directory. Entries are sorted by
-    /// file name so the caller's registry order does not depend on archive
-    /// storage order. A missing directory, a subdirectory or a CRC mismatch is
-    /// an error.
-    pub fn directory_files(&self, dir: &str) -> Result<Vec<(Box<str>, Vec<u8>)>, PackError> {
-        let archive = Archive::parse(&self.bytes, self.limits)
-            .map_err(|error| PackError::new(error.to_string()))?;
-        let prefix = format!("{dir}/");
-        let mut files: Vec<(Box<str>, Vec<u8>)> = Vec::new();
-        let mut found = false;
-        for name in archive.entries() {
-            let Some(rest) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            found = true;
-            if rest.contains('/') {
-                return Err(PackError::new(format!(
-                    "asset directory `{dir}` contains subdirectory entry `{name}`"
-                )));
-            }
-            let bytes = archive
-                .read(name)
-                .map_err(|error| PackError::new(format!("could not read `{name}`: {error}")))?;
-            files.push((Box::from(rest), bytes.to_vec()));
-        }
-        if !found {
-            return Err(PackError::new(format!(
-                "asset directory `{dir}` is missing"
-            )));
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(files)
     }
 
     /// Builds a new mapping node containing only the entries whose keys are in

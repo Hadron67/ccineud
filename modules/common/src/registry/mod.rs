@@ -14,16 +14,15 @@
 //! them.
 //!
 //! A [`ResourcePack`] holds the rendering resources: localization entries,
-//! element metadata, single-line models, 3D models, SVG symbol shapes and
-//! expanded model geometry. It is owned globally by the client, may be rebuilt
-//! or reloaded at any time, and is never part of a world, a save or the server
-//! protocol. Definitions address resources through [`RegistryKey`] stable keys
-//! across containers, or through [`RegistryId`] slots inside one loaded
-//! resource pack. Model tables are keyed by the stems of their SVG/GLB files
-//! and codec slots point at the corresponding drawing/geometry tables. Element
-//! definitions reference models only through their `element_meta` entry; a
-//! document's [`bindings::ResourceBindings`] resolves those references and
-//! checks compatibility.
+//! element metadata, single-line models and 3D models. Each model value embeds
+//! its own drawing or geometry. It is owned globally by the client, may be
+//! rebuilt or reloaded at any time, and is never part of a world, a save or the
+//! server protocol. Definitions address resources through [`RegistryKey`]
+//! stable keys across containers, or through [`RegistryId`] slots inside one
+//! loaded resource pack. Model tables are keyed by the stems of their SVG/GLB
+//! files. Element definitions reference models only through their
+//! `element_meta` entry; a document's [`bindings::ResourceBindings`] resolves
+//! those references and checks compatibility.
 //!
 //! Determinism contract: every table is keyed by a stable ASCII key and stored
 //! in ascending key order, so the same content source always produces the same
@@ -80,6 +79,21 @@ pub(crate) fn load_registry_id<T: RegistryType>(
     })
 }
 
+/// Loads a sequence node by applying `load` to every item with its indexed
+/// field path.
+pub(crate) fn load_sequence<T>(
+    node: &NodeCursor<'_>,
+    path: &str,
+    mut load: impl FnMut(&NodeCursor<'_>, &str) -> Result<T, PackError>,
+) -> Result<Vec<T>, PackError> {
+    let items = read_at(node, path, node.sequence())?;
+    let mut values = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        values.push(load(item, &format!("{path}[{index}]"))?);
+    }
+    Ok(values)
+}
+
 pub mod bindings;
 pub mod element;
 pub mod line;
@@ -94,21 +108,20 @@ use ccineud_codec::{
     Decode, Decoder, Encode, Encoder, Error as CodecError, SemanticHash, SemanticHasher,
 };
 use ccineud_codec_macros::{
-    Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
-    SemanticHash as DeriveSemanticHash,
+    Computed as DeriveComputed, Encode as DeriveEncode, SemanticHash as DeriveSemanticHash,
 };
 use ccineud_resources::archive::NodeCursor;
 use ccineud_resources::error::PackError;
-use ccineud_resources::geometry::ModelGeometry;
-use ccineud_resources::registry::{Registry, RegistryCodec, RegistryId, RegistryType};
-use ccineud_resources::shape::DrawInst;
+use ccineud_resources::registry::{
+    load_registry_records, Registry, RegistryCodec, RegistryId, RegistryType,
+};
 use ccineud_util::str::Str;
 use element::{
     ElementDef, ElementMeta, ElementPrimitive, GeneratorArgs, InternalNet, LccArgs, VscArgs,
 };
 use line::LineDef;
 use model::Model3DDef;
-use symbol::{OneLineModelDef, SymbolShapeEntry};
+use symbol::OneLineModelDef;
 use tag::{TagDef, TagSet};
 use tile::{
     MapPreset, MapRegion, TileCodec, TileDef, TileId, TileRegistry, TileSource, TileStateId,
@@ -124,18 +137,7 @@ use crate::read_at;
 /// `"l10n.element.bus.name"`); the payload is the default Simplified Chinese
 /// text. Renderers keep their own translation tables keyed by the same stable
 /// keys, so the resource pack can be rebuilt without invalidating translations.
-#[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    DeriveEncode,
-    DeriveDecode,
-    DeriveSemanticHash,
-)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, DeriveEncode, DeriveSemanticHash)]
 pub struct L10nKey(Str);
 
 impl RegistryType for L10nKey {
@@ -155,6 +157,24 @@ impl L10nKey {
     /// Default text.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// Loads one localization entry from a string node.
+    pub fn load(node: &NodeCursor<'_>, path: &str) -> Result<L10nKey, PackError> {
+        let text = load_str(node, path)?;
+        L10nKey::finish(text).map_err(|message| node.error(format!("{path}: {message}")))
+    }
+
+    /// Shared finish of handwritten loading and binary decoding.
+    pub(crate) fn finish(text: Str) -> Result<L10nKey, Box<str>> {
+        Ok(L10nKey(text))
+    }
+}
+
+impl<C: ?Sized> Decode<C> for L10nKey {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        let text = decoder.str()?;
+        L10nKey::finish(Str::Dynamic(text.into_boxed_str())).map_err(CodecError::invalid)
     }
 }
 
@@ -1332,11 +1352,8 @@ fn regions_overlap(left: &MapRegion, right: &MapRegion) -> bool {
 /// geometry, parameters and ports. `element_meta` entries carry optional
 /// `one_line_model`/`model` references, which must exist in those tables.
 /// Resource loading never reads a behavior pack or constructs
-/// [`bindings::ResourceBindings`]. The legacy `symbol_shape`/`model_geometry`
-/// table fields remain only for the transitional old loading binary shape and
-/// are no longer read by the client.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-#[codec(check = self.check_decode())]
+/// [`bindings::ResourceBindings`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResourcePack {
     /// Localization entries referenced by behavior definitions and element
     /// metadata.
@@ -1350,43 +1367,256 @@ pub struct ResourcePack {
     /// 3D map models with terminal and waypoint anchors, keyed by the owning
     /// element definition's stable key.
     pub model: Registry<Model3DDef>,
-    /// Legacy drawing table retained for transition; models embed drawings.
-    pub symbol_shape: Registry<SymbolShapeEntry>,
-    /// Legacy geometry table retained for transition; models embed geometry.
-    pub model_geometry: Registry<ModelGeometry>,
 }
 
 impl ResourcePack {
-    fn check_decode(&self) -> Result<(), &'static str> {
-        let l10n_len = self.l10n.len() as u32;
-        let l10n_ok = |id: RegistryId<L10nKey>| id.index() < l10n_len;
-        let mut valid = true;
-        for (_, meta) in self.element_meta.iter() {
-            valid &= l10n_ok(meta.name) && l10n_ok(meta.desc);
-            if let Some(key) = &meta.one_line_model {
-                valid &= self.one_line_model.find(key.as_str()).is_some();
-            }
-            if let Some(key) = &meta.model {
-                valid &= self.model.find(key.as_str()).is_some();
-            }
+    /// Loads one resource pack from the manifest-filtered package record.
+    ///
+    /// Field order in the manifest does not matter; the four tables are loaded
+    /// in dependency order (`l10n` before models and metadata). Each table may
+    /// be a mapping, an `@file:` record or an `@dir:` record.
+    pub fn load(record: &FilteredRecord<'_>) -> Result<ResourcePack, PackError> {
+        let path = "resource pack";
+        let (l10n_node, element_meta_node, one_line_model_node, model_node) = record_fields!(
+            @fields record.fields(),
+            record.node(),
+            path,
+            required [l10n, element_meta, one_line_model, model],
+            optional []
+        )?;
+        let l10n = load_registry_records(&l10n_node, |key, value| {
+            L10nKey::load(&value, &format!("{path}.l10n.{key}"))
+        })?;
+        let one_line_model = load_registry_records(&one_line_model_node, |key, value| {
+            OneLineModelDef::load(&value, &format!("{path}.one_line_model.{key}"), &l10n)
+        })?;
+        let model = load_registry_records(&model_node, |key, value| {
+            Model3DDef::load(&value, &format!("{path}.model.{key}"))
+        })?;
+        let element_meta = load_registry_records(&element_meta_node, |key, value| {
+            ElementMeta::load(
+                &value,
+                &format!("{path}.element_meta.{key}"),
+                &l10n,
+                &one_line_model,
+                &model,
+            )
+        })?;
+        ResourcePack::finish(l10n, element_meta, one_line_model, model)
+            .map_err(|message| record.node().error(format!("{path}: {message}")))
+    }
+
+    /// Shared finish of handwritten loading and binary decoding: constructs the
+    /// pack from its four tables and runs the cross-table checks.
+    pub(crate) fn finish(
+        l10n: Registry<L10nKey>,
+        element_meta: Registry<ElementMeta>,
+        one_line_model: Registry<OneLineModelDef>,
+        model: Registry<Model3DDef>,
+    ) -> Result<ResourcePack, Box<str>> {
+        let pack = ResourcePack {
+            l10n,
+            element_meta,
+            one_line_model,
+            model,
+        };
+        pack.check()?;
+        Ok(pack)
+    }
+
+    fn check(&self) -> Result<(), Box<str>> {
+        for (id, meta) in self.element_meta.iter() {
+            let key = self
+                .element_meta
+                .key_of(id)
+                .ok_or_else(|| Box::from("element_meta entry has no key"))?;
+            meta.check(&self.l10n, &self.one_line_model, &self.model)
+                .map_err(|(field, message)| check_error("element_meta", key, field, message))?;
         }
-        for (_, model) in self.one_line_model.iter() {
-            for (label_id, label) in &model.labels {
-                let text_exists = model.drawing.draw_insts.iter().any(|inst| {
-                    matches!(inst, DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
-                });
-                valid &= text_exists;
-                for part in &label.parts {
-                    if let crate::registry::symbol::TextPart::L10n(id) = part {
-                        valid &= l10n_ok(*id);
-                    }
-                }
-            }
+        for (id, model) in self.one_line_model.iter() {
+            let key = self
+                .one_line_model
+                .key_of(id)
+                .ok_or_else(|| Box::from("one_line_model entry has no key"))?;
+            model
+                .check_decode()
+                .map_err(|message| check_error("one_line_model", key, None, Box::from(message)))?;
+            model
+                .check_references(&self.l10n)
+                .map_err(|(field, message)| check_error("one_line_model", key, field, message))?;
         }
-        if !valid {
-            return Err("resource pack references are inconsistent");
+        for (id, model) in self.model.iter() {
+            let key = self
+                .model
+                .key_of(id)
+                .ok_or_else(|| Box::from("model entry has no key"))?;
+            model
+                .check_decode()
+                .map_err(|message| check_error("model", key, None, Box::from(message)))?;
         }
         Ok(())
+    }
+}
+
+fn check_error(table: &str, key: &str, field: Option<&str>, message: Box<str>) -> Box<str> {
+    let mut text = format!("{table} `{key}`: ");
+    if let Some(field) = field {
+        text.push_str(&format!("field `{field}`: "));
+    }
+    text.push_str(&message);
+    text.into_boxed_str()
+}
+
+struct ResourceEncodeContext<'a> {
+    pack: &'a ResourcePack,
+}
+
+struct ResourceDecodeContext {
+    l10n: Option<Registry<L10nKey>>,
+    element_meta: Option<Registry<ElementMeta>>,
+    one_line_model: Option<Registry<OneLineModelDef>>,
+    model: Option<Registry<Model3DDef>>,
+}
+
+impl ResourceDecodeContext {
+    fn new() -> ResourceDecodeContext {
+        ResourceDecodeContext {
+            l10n: None,
+            element_meta: None,
+            one_line_model: None,
+            model: None,
+        }
+    }
+}
+
+macro_rules! impl_resource_encode_context {
+    ($ty:ty) => {
+        impl RegistryCodec<$ty> for ResourceEncodeContext<'_> {
+            fn encode_registry_key<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                key: &str,
+            ) -> Result<(), CodecError<E::Source>> {
+                <ResourcePack as RegistryCodec<$ty>>::encode_registry_key(self.pack, encoder, key)
+            }
+
+            fn encode_registry_id<E: Encoder>(
+                &self,
+                encoder: &mut E,
+                id: RegistryId<$ty>,
+            ) -> Result<(), CodecError<E::Source>> {
+                <ResourcePack as RegistryCodec<$ty>>::encode_registry_id(self.pack, encoder, id)
+            }
+
+            fn decode_registry_key<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<Box<str>, CodecError<D::Source>> {
+                <ResourcePack as RegistryCodec<$ty>>::decode_registry_key(self.pack, decoder)
+            }
+
+            fn decode_registry_id<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
+                <ResourcePack as RegistryCodec<$ty>>::decode_registry_id(self.pack, decoder)
+            }
+        }
+    };
+}
+
+macro_rules! impl_resource_decode_context {
+    ($ty:ty, $field:ident) => {
+        impl RegistryCodec<$ty> for ResourceDecodeContext {
+            fn decode_registry_id<D: Decoder>(
+                &self,
+                decoder: &mut D,
+            ) -> Result<RegistryId<$ty>, CodecError<D::Source>> {
+                let key = decoder.str()?;
+                let table = self.$field.as_ref().ok_or_else(|| {
+                    CodecError::<D::Source>::unsupported(format!(
+                        "the `{}` table is not loaded yet",
+                        <$ty as RegistryType>::TYPE_NAME
+                    ))
+                })?;
+                table.find(&key).ok_or_else(|| {
+                    CodecError::unsupported(format!(
+                        "`{key}` is not an entry of the `{}` registry",
+                        <$ty as RegistryType>::TYPE_NAME
+                    ))
+                })
+            }
+        }
+    };
+}
+
+impl_resource_encode_context!(L10nKey);
+impl_resource_encode_context!(ElementMeta);
+impl_resource_encode_context!(OneLineModelDef);
+impl_resource_encode_context!(Model3DDef);
+impl_resource_decode_context!(L10nKey, l10n);
+impl_resource_decode_context!(ElementMeta, element_meta);
+impl_resource_decode_context!(OneLineModelDef, one_line_model);
+impl_resource_decode_context!(Model3DDef, model);
+
+impl<C: ?Sized> Encode<C> for ResourcePack {
+    fn encode<E: Encoder>(
+        &self,
+        encoder: &mut E,
+        _ctx: &mut C,
+    ) -> Result<(), CodecError<E::Source>> {
+        let mut ctx = ResourceEncodeContext { pack: self };
+        encoder.begin_struct("ResourcePack")?;
+        encoder.field("l10n")?;
+        self.l10n.encode(encoder, &mut ctx)?;
+        encoder.field("element_meta")?;
+        self.element_meta.encode(encoder, &mut ctx)?;
+        encoder.field("one_line_model")?;
+        self.one_line_model.encode(encoder, &mut ctx)?;
+        encoder.field("model")?;
+        self.model.encode(encoder, &mut ctx)?;
+        encoder.end_struct()
+    }
+}
+
+impl<C: ?Sized> Decode<C> for ResourcePack {
+    fn decode<D: Decoder>(decoder: &mut D, _ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        let mut ctx = ResourceDecodeContext::new();
+        Decoder::begin_struct(decoder, "ResourcePack")?;
+        if !Decoder::field(decoder, "l10n")? {
+            return Err(CodecError::invalid("missing field `l10n`"));
+        }
+        let l10n = decoder.decode::<Registry<L10nKey>, _>(&mut ctx)?;
+        ctx.l10n = Some(l10n);
+        if !Decoder::field(decoder, "element_meta")? {
+            return Err(CodecError::invalid("missing field `element_meta`"));
+        }
+        let element_meta = decoder.decode::<Registry<ElementMeta>, _>(&mut ctx)?;
+        ctx.element_meta = Some(element_meta);
+        if !Decoder::field(decoder, "one_line_model")? {
+            return Err(CodecError::invalid("missing field `one_line_model`"));
+        }
+        let one_line_model = decoder.decode::<Registry<OneLineModelDef>, _>(&mut ctx)?;
+        ctx.one_line_model = Some(one_line_model);
+        if !Decoder::field(decoder, "model")? {
+            return Err(CodecError::invalid("missing field `model`"));
+        }
+        let model = decoder.decode::<Registry<Model3DDef>, _>(&mut ctx)?;
+        ctx.model = Some(model);
+        Decoder::end_struct(decoder)?;
+        let l10n = ctx
+            .l10n
+            .ok_or_else(|| CodecError::<D::Source>::invalid("missing `l10n` table"))?;
+        let element_meta = ctx
+            .element_meta
+            .ok_or_else(|| CodecError::<D::Source>::invalid("missing `element_meta` table"))?;
+        let one_line_model = ctx
+            .one_line_model
+            .ok_or_else(|| CodecError::<D::Source>::invalid("missing `one_line_model` table"))?;
+        let model = ctx
+            .model
+            .ok_or_else(|| CodecError::<D::Source>::invalid("missing `model` table"))?;
+        ResourcePack::finish(l10n, element_meta, one_line_model, model).map_err(CodecError::invalid)
     }
 }
 

@@ -18,31 +18,24 @@
 //! When a port group is merged, all its ports resolve to the anchor and
 //! direction of the main port; unmerged ports keep their own anchors.
 
+use ccineud_codec::{Decode, Decoder, Error as CodecError};
 use ccineud_codec_macros::{
     Computed as DeriveComputed, Decode as DeriveDecode, Encode as DeriveEncode,
 };
-use ccineud_resources::registry::{RegistryId, RegistryType};
-use ccineud_resources::shape::{DrawInst, SymbolShape};
+use ccineud_resources::archive::NodeCursor;
+use ccineud_resources::error::{PackError, SourceSpan};
+use ccineud_resources::node::NodeKind;
+use ccineud_resources::registry::{Registry, RegistryCodec, RegistryId, RegistryType};
+use ccineud_resources::shape::{DrawInst, StrokeStyle, SymbolShape, TextAlign};
 use ccineud_util::math::{Rect, Vec2};
 use ccineud_util::str::Str;
 
-use crate::expression::Function;
+use crate::expression::{Expected, Function, Type, Variable};
+use crate::math::{load_rgba, load_vec2_f32};
+use crate::read_at;
 use crate::registry::model::ModelParam;
 
 use super::L10nKey;
-
-/// Temporary content-table entry holding one single-line drawing.
-///
-/// The resource layer's [`SymbolShape`] is a generic drawing value and no
-/// longer carries registry entry type identity. Until a model embeds its
-/// drawing directly, the resource pack keeps its drawings in a table of these
-/// entries and the model's `drawing` field addresses a slot.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
-pub struct SymbolShapeEntry(pub SymbolShape);
-
-impl RegistryType for SymbolShapeEntry {
-    const TYPE_NAME: &'static str = "SymbolShape";
-}
 
 /// One part of a symbol text label.
 ///
@@ -106,8 +99,7 @@ pub struct PortGroupDef {
 /// Only the non-derived fields are stored and encoded; `params` is laid out
 /// before the label expressions that read it, and `bounds` is rebuilt from the
 /// embedded drawing and port anchors after every decode.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode, DeriveComputed)]
-#[codec(check = self.check_decode())]
+#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveComputed)]
 pub struct OneLineModelDef {
     /// Guarded drawing instructions in the game model frame.
     pub drawing: SymbolShape,
@@ -130,7 +122,165 @@ impl RegistryType for OneLineModelDef {
     const TYPE_NAME: &'static str = "OneLineModelDef";
 }
 
+impl<C: RegistryCodec<L10nKey> + ?Sized> Decode<C> for OneLineModelDef {
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "OneLineModelDef")?;
+        if !Decoder::field(decoder, "drawing")? {
+            return Err(CodecError::invalid("missing field `drawing`"));
+        }
+        let drawing = decoder.decode::<SymbolShape, C>(ctx)?;
+        if !Decoder::field(decoder, "params")? {
+            return Err(CodecError::invalid("missing field `params`"));
+        }
+        let params = decoder.decode::<Vec<ModelParam>, C>(ctx)?;
+        if !Decoder::field(decoder, "labels")? {
+            return Err(CodecError::invalid("missing field `labels`"));
+        }
+        let labels = decoder.decode::<Vec<(Box<str>, TextLabel)>, C>(ctx)?;
+        if !Decoder::field(decoder, "ports")? {
+            return Err(CodecError::invalid("missing field `ports`"));
+        }
+        let ports = decoder.decode::<Vec<SymbolPort>, C>(ctx)?;
+        if !Decoder::field(decoder, "port_group")? {
+            return Err(CodecError::invalid("missing field `port_group`"));
+        }
+        let port_group = decoder.decode::<Vec<u16>, C>(ctx)?;
+        if !Decoder::field(decoder, "port_group_def")? {
+            return Err(CodecError::invalid("missing field `port_group_def`"));
+        }
+        let port_group_def = decoder.decode::<Vec<PortGroupDef>, C>(ctx)?;
+        Decoder::end_struct(decoder)?;
+        OneLineModelDef::finish(drawing, params, labels, ports, port_group, port_group_def)
+            .map_err(CodecError::invalid)
+    }
+}
+
 impl OneLineModelDef {
+    /// Loads one single-line model from an `Svg` node or a record node.
+    ///
+    /// File nodes run the independent SVG conversion with the localization
+    /// table; record nodes load their fields with handwritten field loading.
+    /// Both inputs go through [`OneLineModelDef::finish`] and the shared
+    /// reference check, and conversion results are never cached.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        l10n: &Registry<L10nKey>,
+    ) -> Result<OneLineModelDef, PackError> {
+        let (model, labels_node) = match node.kind() {
+            NodeKind::Svg => {
+                let svg = node.svg()?;
+                let model = crate::resource_models::one_line_model_from_svg(svg, l10n).map_err(
+                    |error| {
+                        node.error_at(
+                            SourceSpan {
+                                start: error.offset,
+                                length: 0,
+                            },
+                            format!("{path}: {}", error.message),
+                        )
+                    },
+                )?;
+                (model, None)
+            }
+            NodeKind::Records => {
+                let (
+                    drawing_node,
+                    params_node,
+                    labels_node,
+                    ports_node,
+                    port_group_node,
+                    port_group_def_node,
+                ) = record_fields!(
+                    node,
+                    path,
+                    required [drawing, params, labels, ports, port_group, port_group_def],
+                    optional []
+                )?;
+                let drawing = load_symbol_shape(&drawing_node, &format!("{path}.drawing"))?;
+                let params = super::load_sequence(
+                    &params_node,
+                    &format!("{path}.params"),
+                    ModelParam::load,
+                )?;
+                let labels = load_labels(&labels_node, &format!("{path}.labels"), &params, l10n)?;
+                let ports =
+                    super::load_sequence(&ports_node, &format!("{path}.ports"), load_symbol_port)?;
+                let port_group = super::load_sequence(
+                    &port_group_node,
+                    &format!("{path}.port_group"),
+                    |item, item_path| read_at(item, item_path, item.u16()),
+                )?;
+                let port_group_def = super::load_sequence(
+                    &port_group_def_node,
+                    &format!("{path}.port_group_def"),
+                    load_port_group_def,
+                )?;
+                let model = OneLineModelDef::finish(
+                    drawing,
+                    params,
+                    labels,
+                    ports,
+                    port_group,
+                    port_group_def,
+                )
+                .map_err(|message| node.error(format!("{path}: {message}")))?;
+                (model, Some(labels_node))
+            }
+            other => {
+                return Err(node.error(format!(
+                    "{path}: expected an SVG node or a record for `OneLineModelDef`, found {other}"
+                )))
+            }
+        };
+        if let Err((field, message)) = model.check_references(l10n) {
+            let message = match field {
+                Some(field) => format!("{path}.{field}: {message}"),
+                None => format!("{path}: {message}"),
+            };
+            return Err(match (field, labels_node) {
+                (Some("labels"), Some(cursor)) => cursor.error(message),
+                _ => node.error(message),
+            });
+        }
+        Ok(model)
+    }
+
+    /// Cross-table reference check shared by handwritten loading and binary
+    /// decoding: every label names a drawing text element and every localized
+    /// label part addresses an entry of `l10n`.
+    pub(crate) fn check_references(
+        &self,
+        l10n: &Registry<L10nKey>,
+    ) -> Result<(), (Option<&'static str>, Box<str>)> {
+        for (label_id, label) in &self.labels {
+            let text_exists = self.drawing.draw_insts.iter().any(|inst| {
+                matches!(inst, DrawInst::Text { id: Some(id), .. } if id.as_ref() == label_id.as_ref())
+            });
+            if !text_exists {
+                return Err((
+                    Some("labels"),
+                    format!("label `{label_id}` does not name a text element of the drawing")
+                        .into_boxed_str(),
+                ));
+            }
+            for part in &label.parts {
+                if let TextPart::L10n(id) = part {
+                    if l10n.get(*id).is_none() {
+                        return Err((
+                            Some("labels"),
+                            format!(
+                                "label `{label_id}` references localization slot {} outside the l10n table",
+                                id.index()
+                            )
+                            .into_boxed_str(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     /// Builds a model from its stored fields, recomputes the derived boundary
     /// and runs the semantic checks; handwritten loaders call this instead of
     /// reconstructing `bounds` themselves.
@@ -154,7 +304,7 @@ impl OneLineModelDef {
         Ok(value)
     }
 
-    fn check_decode(&self) -> Result<(), &'static str> {
+    pub(crate) fn check_decode(&self) -> Result<(), &'static str> {
         if self.ports.len() != self.port_group.len() || self.port_group_def.len() > self.ports.len()
         {
             return Err("port group table does not match the port list");
@@ -184,6 +334,29 @@ impl OneLineModelDef {
                 }
             }
         }
+        for (_, label) in &self.labels {
+            for part in &label.parts {
+                let expr = match part {
+                    TextPart::Number { expr, .. } | TextPart::Text { expr } => expr,
+                    TextPart::Literal(_) | TextPart::L10n(_) => continue,
+                };
+                for formal in &expr.typ().formal_args {
+                    match formal.source {
+                        crate::expression::ParamSource::Param(index)
+                            if index as usize >= self.params.len() =>
+                        {
+                            return Err("label expression references an unknown model parameter");
+                        }
+                        crate::expression::ParamSource::PortGroupMerged(group)
+                            if group as usize >= self.port_group_def.len() =>
+                        {
+                            return Err("label expression references an unknown port group");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let mut names: Vec<&str> = Vec::with_capacity(self.params.len());
         for param in &self.params {
             if param.name.as_str().is_empty()
@@ -195,6 +368,229 @@ impl OneLineModelDef {
         }
         Ok(())
     }
+}
+
+fn load_stroke_style(node: &NodeCursor<'_>, path: &str) -> Result<StrokeStyle, PackError> {
+    let (color, width) = record_fields!(node, path, required [color, width], optional [])?;
+    Ok(StrokeStyle {
+        color: load_rgba(&color, &format!("{path}.color"))?,
+        width: read_at(&width, &format!("{path}.width"), width.f32())?,
+    })
+}
+
+fn load_text_align(node: &NodeCursor<'_>, path: &str) -> Result<TextAlign, PackError> {
+    let text = super::load_string(node, path)?;
+    match text {
+        "left" => Ok(TextAlign::Left),
+        "center" => Ok(TextAlign::Center),
+        "right" => Ok(TextAlign::Right),
+        other => Err(node.error(format!("{path}: unknown variant `{other}` of `TextAlign`"))),
+    }
+}
+
+fn load_symbol_shape(node: &NodeCursor<'_>, path: &str) -> Result<SymbolShape, PackError> {
+    let (draw_insts,) = record_fields!(node, path, required [draw_insts], optional [])?;
+    let draw_insts =
+        super::load_sequence(&draw_insts, &format!("{path}.draw_insts"), load_draw_inst)?;
+    SymbolShape::finish(draw_insts).map_err(|message| node.error(format!("{path}: {message}")))
+}
+
+fn load_draw_inst(node: &NodeCursor<'_>, path: &str) -> Result<DrawInst, PackError> {
+    if node.kind() == NodeKind::Str {
+        let text = super::load_string(node, path)?;
+        return match text {
+            "end_path" => Ok(DrawInst::EndPath),
+            other => Err(node.error(format!("{path}: unknown variant `{other}` of `DrawInst`"))),
+        };
+    }
+    let (variant, payload) = crate::load_enum_variant(node, path, "DrawInst")?;
+    let variant_path = format!("{path}.{variant}");
+    match variant.as_ref() {
+        "br_if" => {
+            let (condition, target) = record_fields!(
+                &payload,
+                &variant_path,
+                required [condition, target],
+                optional []
+            )?;
+            Ok(DrawInst::BrIf {
+                condition: read_at(
+                    &condition,
+                    &format!("{variant_path}.condition"),
+                    condition.u16(),
+                )?,
+                target: read_at(&target, &format!("{variant_path}.target"), target.u32())?,
+            })
+        }
+        "begin_path" => {
+            let (stroke, fill) = record_fields!(
+                &payload,
+                &variant_path,
+                required [stroke, fill],
+                optional []
+            )?;
+            Ok(DrawInst::BeginPath {
+                stroke: crate::load_option(
+                    &stroke,
+                    &format!("{variant_path}.stroke"),
+                    load_stroke_style,
+                )?,
+                fill: crate::load_option(&fill, &format!("{variant_path}.fill"), load_rgba)?,
+            })
+        }
+        "move_to" => Ok(DrawInst::MoveTo(load_vec2_f32(&payload, &variant_path)?)),
+        "line_to" => Ok(DrawInst::LineTo(load_vec2_f32(&payload, &variant_path)?)),
+        "circle" => {
+            let (centre, radius, stroke, fill) = record_fields!(
+                &payload,
+                &variant_path,
+                required [centre, radius, stroke, fill],
+                optional []
+            )?;
+            Ok(DrawInst::Circle {
+                centre: load_vec2_f32(&centre, &format!("{variant_path}.centre"))?,
+                radius: read_at(&radius, &format!("{variant_path}.radius"), radius.f32())?,
+                stroke: crate::load_option(
+                    &stroke,
+                    &format!("{variant_path}.stroke"),
+                    load_stroke_style,
+                )?,
+                fill: crate::load_option(&fill, &format!("{variant_path}.fill"), load_rgba)?,
+            })
+        }
+        "text" => {
+            let (pos, size, align, id, text, color) = record_fields!(
+                &payload,
+                &variant_path,
+                required [pos, size, align, id, text, color],
+                optional []
+            )?;
+            Ok(DrawInst::Text {
+                pos: load_vec2_f32(&pos, &format!("{variant_path}.pos"))?,
+                size: read_at(&size, &format!("{variant_path}.size"), size.f32())?,
+                align: load_text_align(&align, &format!("{variant_path}.align"))?,
+                id: crate::load_option(&id, &format!("{variant_path}.id"), |node, path| {
+                    Ok(Box::from(super::load_string(node, path)?))
+                })?,
+                text: Box::from(super::load_string(&text, &format!("{variant_path}.text"))?),
+                color: load_rgba(&color, &format!("{variant_path}.color"))?,
+            })
+        }
+        other => Err(node.error(format!("{path}: unknown variant `{other}` of `DrawInst`"))),
+    }
+}
+
+fn load_text_part(
+    node: &NodeCursor<'_>,
+    path: &str,
+    variables: &[Variable],
+    l10n: &Registry<L10nKey>,
+) -> Result<TextPart, PackError> {
+    let (variant, payload) = crate::load_enum_variant(node, path, "TextPart")?;
+    let variant_path = format!("{path}.{variant}");
+    match variant.as_ref() {
+        "literal" => Ok(TextPart::Literal(Str::Dynamic(Box::from(
+            super::load_string(&payload, &variant_path)?,
+        )))),
+        "l10n" => Ok(TextPart::L10n(super::load_registry_id::<L10nKey>(
+            &payload,
+            &variant_path,
+            Some(l10n),
+            "l10n",
+        )?)),
+        "number" => {
+            let (expr, decimals) =
+                record_fields!(&payload, &variant_path, required [expr, decimals], optional [])?;
+            Ok(TextPart::Number {
+                expr: Function::load(
+                    &expr,
+                    &format!("{variant_path}.expr"),
+                    variables,
+                    false,
+                    true,
+                    Expected::Value(Type::F64),
+                )?,
+                decimals: read_at(
+                    &decimals,
+                    &format!("{variant_path}.decimals"),
+                    decimals.u8(),
+                )?,
+            })
+        }
+        "text" => {
+            let (expr,) = record_fields!(&payload, &variant_path, required [expr], optional [])?;
+            Ok(TextPart::Text {
+                expr: Function::load(
+                    &expr,
+                    &format!("{variant_path}.expr"),
+                    variables,
+                    false,
+                    true,
+                    Expected::Value(Type::Text),
+                )?,
+            })
+        }
+        other => Err(node.error(format!("{path}: unknown variant `{other}` of `TextPart`"))),
+    }
+}
+
+fn load_text_label(
+    node: &NodeCursor<'_>,
+    path: &str,
+    variables: &[Variable],
+    l10n: &Registry<L10nKey>,
+) -> Result<TextLabel, PackError> {
+    let (parts,) = record_fields!(node, path, required [parts], optional [])?;
+    let parts = super::load_sequence(&parts, &format!("{path}.parts"), |item, item_path| {
+        load_text_part(item, item_path, variables, l10n)
+    })?;
+    Ok(TextLabel { parts })
+}
+
+fn load_labels(
+    node: &NodeCursor<'_>,
+    path: &str,
+    params: &[ModelParam],
+    l10n: &Registry<L10nKey>,
+) -> Result<Vec<(Box<str>, TextLabel)>, PackError> {
+    let variables: Vec<Variable> = crate::expression::parameter_variables(
+        params.iter().map(|param| (param.name.as_str(), param.typ)),
+    );
+    let mut labels = super::load_sequence(node, path, |item, item_path| {
+        let pair = read_at(item, item_path, item.sequence())?;
+        if pair.len() != 2 {
+            return Err(item.error(format!(
+                "{item_path}: expected a two-element sequence for a label, found {} elements",
+                pair.len()
+            )));
+        }
+        let id: Box<str> = Box::from(super::load_string(&pair[0], &format!("{item_path}[0]"))?);
+        let label = load_text_label(&pair[1], &format!("{item_path}[1]"), &variables, l10n)?;
+        Ok((id, label))
+    })?;
+    labels.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(labels)
+}
+
+fn load_symbol_port(node: &NodeCursor<'_>, path: &str) -> Result<SymbolPort, PackError> {
+    let (pos, direction) = record_fields!(node, path, required [pos, direction], optional [])?;
+    Ok(SymbolPort {
+        pos: load_vec2_f32(&pos, &format!("{path}.pos"))?,
+        direction: load_vec2_f32(&direction, &format!("{path}.direction"))?,
+    })
+}
+
+fn load_port_group_def(node: &NodeCursor<'_>, path: &str) -> Result<PortGroupDef, PackError> {
+    let (merge_group, main_port) =
+        record_fields!(node, path, required [merge_group, main_port], optional [])?;
+    Ok(PortGroupDef {
+        merge_group: read_at(
+            &merge_group,
+            &format!("{path}.merge_group"),
+            merge_group.u16(),
+        )?,
+        main_port: read_at(&main_port, &format!("{path}.main_port"), main_port.u16())?,
+    })
 }
 
 /// Bounding box of the embedded drawing and its port anchors.

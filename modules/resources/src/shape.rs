@@ -129,6 +129,14 @@ fn branches_are_forward_at_boundaries(draw_insts: &[DrawInst]) -> bool {
 }
 
 impl SymbolShape {
+    /// Builds a shape from its instruction list and validates the conditional
+    /// branch contract; handwritten loaders call this shared finish method.
+    pub fn finish(draw_insts: Vec<DrawInst>) -> Result<SymbolShape, Box<str>> {
+        let shape = SymbolShape { draw_insts };
+        shape.check_branches().map_err(Box::from)?;
+        Ok(shape)
+    }
+
     fn check_branches(&self) -> Result<(), &'static str> {
         if branches_are_forward_at_boundaries(&self.draw_insts) {
             Ok(())

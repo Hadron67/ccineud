@@ -650,8 +650,6 @@ mod tests {
             element_meta: Registry::<ElementMeta>::default(),
             one_line_model: Registry::<OneLineModelDef>::default(),
             model: Registry::<Model3DDef>::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 

@@ -128,8 +128,6 @@ fn resources() -> Resources {
         element_meta: metas.finish().expect("unique meta key"),
         one_line_model: models.finish().expect("unique model key"),
         model: Registry::default(),
-        symbol_shape: Registry::default(),
-        model_geometry: Registry::default(),
     })
 }
 

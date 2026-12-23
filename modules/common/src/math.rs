@@ -319,6 +319,15 @@ pub(crate) fn load_vec3_f32(node: &NodeCursor<'_>, path: &str) -> Result<Vec3<f3
     ))
 }
 
+/// Loads a `Vec2<f32>` record with fields `x` and `y`.
+pub(crate) fn load_vec2_f32(node: &NodeCursor<'_>, path: &str) -> Result<Vec2<f32>, PackError> {
+    let (x, y) = record_fields!(node, path, required [x, y], optional [])?;
+    Ok(Vec2::new(
+        read_at(&x, &format!("{path}.x"), x.f32())?,
+        read_at(&y, &format!("{path}.y"), y.f32())?,
+    ))
+}
+
 /// Loads a `Vec2<i32>` record with fields `x` and `y`.
 pub(crate) fn load_vec2_i32(node: &NodeCursor<'_>, path: &str) -> Result<Vec2<i32>, PackError> {
     let (x, y) = record_fields!(node, path, required [x, y], optional [])?;

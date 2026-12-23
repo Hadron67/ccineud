@@ -163,7 +163,6 @@ fn load_string_value<'a>(node: &NodeCursor<'a>, path: &str) -> Result<&'a str, P
 
 pub mod expression;
 pub mod fs;
-pub mod load;
 pub mod manifest;
 pub mod math;
 pub mod proto;

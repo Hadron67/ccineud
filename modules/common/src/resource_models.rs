@@ -36,14 +36,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use ccineud_resources::asset::ResourceAsset;
-use ccineud_resources::error::{Location, PackError, ParseError};
+use ccineud_resources::error::ParseError;
 use ccineud_resources::geometry::{LineSegment, ModelGeometry, Triangle};
 use ccineud_resources::glb::{
     Glb, GlbPrimitive, GlbPrimitiveMode, GlbScene, GlbTransform, RawJson as GlbRawJson,
     RawJsonKind as GlbRawJsonKind,
 };
-use ccineud_resources::registry::{Registry, RegistryBuilder, RegistryId};
+use ccineud_resources::registry::{Registry, RegistryId};
 use ccineud_resources::shape::{DrawInst, SymbolShape};
 use ccineud_resources::svg::{Svg, SvgAttribute, SvgContent, SvgElement};
 use ccineud_util::math::Vec2;
@@ -58,102 +57,6 @@ use crate::registry::model::{Model3DDef, ModelParam, ModelPort, ModelPortId};
 use crate::registry::param::validate_identifier;
 use crate::registry::symbol::{OneLineModelDef, PortGroupDef, SymbolPort, TextLabel, TextPart};
 use crate::registry::L10nKey;
-
-/// One SVG file loaded through the legacy resource-layer directory loader.
-///
-/// The archive path and source text are kept only so that conversion errors can
-/// be located in the file until the node-tree loader owns positioning.
-pub(crate) struct SvgAsset {
-    path: Box<str>,
-    source: Box<str>,
-    svg: Svg,
-}
-
-impl SvgAsset {
-    fn error(&self, error: ParseError) -> PackError {
-        PackError::new(error.message).at(location_in_bytes(
-            &self.path,
-            self.source.as_bytes(),
-            error.offset,
-        ))
-    }
-}
-
-impl ResourceAsset for SvgAsset {
-    const EXTENSION: &'static str = ".svg";
-    type Annotation = ();
-
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, ()), PackError> {
-        let svg = ccineud_resources::svg::parse(bytes).map_err(|error| {
-            PackError::new(error.message).at(location_in_bytes(path, bytes, error.offset))
-        })?;
-        let source = std::str::from_utf8(bytes)
-            .map_err(|_| PackError::new("SVG file is not valid UTF-8"))?
-            .to_owned()
-            .into_boxed_str();
-        Ok((
-            SvgAsset {
-                path: Box::from(path),
-                source,
-                svg,
-            },
-            (),
-        ))
-    }
-}
-
-/// One GLB file loaded through the legacy resource-layer directory loader.
-pub(crate) struct GlbAsset {
-    path: Box<str>,
-    source: Box<[u8]>,
-    glb: Glb,
-}
-
-impl GlbAsset {
-    fn error(&self, error: ParseError) -> PackError {
-        PackError::new(error.message).at(location_in_bytes(&self.path, &self.source, error.offset))
-    }
-}
-
-impl ResourceAsset for GlbAsset {
-    const EXTENSION: &'static str = ".glb";
-    type Annotation = ();
-
-    fn parse_asset(bytes: &[u8], path: &str) -> Result<(Self, ()), PackError> {
-        let glb = ccineud_resources::glb::parse(bytes).map_err(|error| {
-            PackError::new(error.message).at(location_in_bytes(path, bytes, error.offset))
-        })?;
-        Ok((
-            GlbAsset {
-                path: Box::from(path),
-                source: Box::from(bytes),
-                glb,
-            },
-            (),
-        ))
-    }
-}
-
-fn location_in_bytes(path: &str, bytes: &[u8], offset: usize) -> Location {
-    let offset = offset.min(bytes.len());
-    let mut line = 1u32;
-    let mut line_start = 0usize;
-    for (index, byte) in bytes[..offset].iter().enumerate() {
-        if *byte == b'\n' {
-            line += 1;
-            line_start = index + 1;
-        }
-    }
-    let column = String::from_utf8_lossy(&bytes[line_start..offset])
-        .chars()
-        .count()
-        + 1;
-    Location {
-        file: Box::from(path),
-        line,
-        column: column as u32,
-    }
-}
 
 fn parse_error(offset: usize, message: impl Into<Box<str>>) -> ParseError {
     ParseError {
@@ -915,24 +818,6 @@ fn compile_labels(
     }
     labels.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(labels)
-}
-
-pub(crate) fn build_one_line_models(
-    assets: &Registry<SvgAsset>,
-    l10n: &Registry<L10nKey>,
-) -> Result<Registry<OneLineModelDef>, PackError> {
-    let mut builder = RegistryBuilder::with_capacity(assets.len());
-    for (id, asset) in assets.iter() {
-        let key = assets
-            .key_of(id)
-            .ok_or_else(|| PackError::new("single-line model entry has no key"))?;
-        let model =
-            one_line_model_from_svg(&asset.svg, l10n).map_err(|error| asset.error(error))?;
-        builder.add(key, model);
-    }
-    builder
-        .finish()
-        .map_err(|error| PackError::new(error.to_string()))
 }
 
 fn flip_svg_position(position: Vec2<f32>) -> Vec2<f32> {
@@ -1744,20 +1629,6 @@ pub(crate) fn model3d_from_glb(glb: &Glb) -> Result<Model3DDef, ParseError> {
     }
     Model3DDef::finish(geometry, port_defs, external_ports, waypoint_ports, params)
         .map_err(|message| parse_error(scene.offset, message))
-}
-
-pub(crate) fn build_models(assets: &Registry<GlbAsset>) -> Result<Registry<Model3DDef>, PackError> {
-    let mut builder = RegistryBuilder::with_capacity(assets.len());
-    for (id, asset) in assets.iter() {
-        let key = assets
-            .key_of(id)
-            .ok_or_else(|| PackError::new("3D model entry has no key"))?;
-        let model = model3d_from_glb(&asset.glb).map_err(|error| asset.error(error))?;
-        builder.add(key, model);
-    }
-    builder
-        .finish()
-        .map_err(|error| PackError::new(error.to_string()))
 }
 
 #[cfg(test)]

@@ -37,13 +37,16 @@ use ccineud_codec_macros::{
 };
 use ccineud_resources::archive::NodeCursor;
 use ccineud_resources::error::PackError;
+use ccineud_resources::node::NodeKind;
 use ccineud_resources::registry::{Registry, RegistryCodec, RegistryId, RegistryType};
 
 use crate::expression::{parameter_variables, Expected, Function, Type, Variable};
 use crate::math::BoundingBox;
 
+use super::model::Model3DDef;
 use super::output::OutputDef;
 use super::param::ParamDef;
+use super::symbol::OneLineModelDef;
 use super::tag::{TagDef, TagSet};
 use super::{L10nKey, RegistryKey};
 
@@ -948,7 +951,7 @@ impl ElementDef {
 /// References are validated when the resource pack is loaded; parameter, port
 /// and waypoint compatibility is checked only when a document's
 /// [`crate::registry::bindings::ResourceBindings`] is built.
-#[derive(Clone, Debug, PartialEq, DeriveEncode, DeriveDecode)]
+#[derive(Clone, Debug, PartialEq, DeriveEncode)]
 pub struct ElementMeta {
     /// Displayed name.
     pub name: RegistryId<L10nKey>,
@@ -964,6 +967,191 @@ pub struct ElementMeta {
 
 impl RegistryType for ElementMeta {
     const TYPE_NAME: &'static str = "ElementMeta";
+}
+
+impl<
+        C: RegistryCodec<L10nKey>
+            + RegistryCodec<OneLineModelDef>
+            + RegistryCodec<Model3DDef>
+            + ?Sized,
+    > Decode<C> for ElementMeta
+{
+    fn decode<D: Decoder>(decoder: &mut D, ctx: &mut C) -> Result<Self, CodecError<D::Source>> {
+        Decoder::begin_struct(decoder, "ElementMeta")?;
+        if !Decoder::field(decoder, "name")? {
+            return Err(CodecError::invalid("missing field `name`"));
+        }
+        let name = decoder.decode::<RegistryId<L10nKey>, C>(ctx)?;
+        if !Decoder::field(decoder, "desc")? {
+            return Err(CodecError::invalid("missing field `desc`"));
+        }
+        let desc = decoder.decode::<RegistryId<L10nKey>, C>(ctx)?;
+        let one_line_model = if Decoder::field(decoder, "one_line_model")? {
+            decoder.decode::<Option<RegistryKey<OneLineModelDef>>, C>(ctx)?
+        } else {
+            None
+        };
+        let model = if Decoder::field(decoder, "model")? {
+            decoder.decode::<Option<RegistryKey<Model3DDef>>, C>(ctx)?
+        } else {
+            None
+        };
+        Decoder::end_struct(decoder)?;
+        ElementMeta::finish(name, desc, one_line_model, model).map_err(CodecError::invalid)
+    }
+}
+
+impl ElementMeta {
+    /// Loads one element metadata entry from a record node.
+    pub fn load(
+        node: &NodeCursor<'_>,
+        path: &str,
+        l10n: &Registry<L10nKey>,
+        one_line_model: &Registry<OneLineModelDef>,
+        model: &Registry<Model3DDef>,
+    ) -> Result<ElementMeta, PackError> {
+        let (name_node, desc_node, one_line_model_node, model_node) = record_fields!(
+            node,
+            path,
+            required [name, desc],
+            optional [one_line_model, model]
+        )?;
+        let name = super::load_registry_id::<L10nKey>(
+            &name_node,
+            &format!("{path}.name"),
+            Some(l10n),
+            "l10n",
+        )?;
+        let desc = super::load_registry_id::<L10nKey>(
+            &desc_node,
+            &format!("{path}.desc"),
+            Some(l10n),
+            "l10n",
+        )?;
+        let one_line_model_key = match &one_line_model_node {
+            Some(cursor) => load_optional_model_key(cursor, &format!("{path}.one_line_model"))?,
+            None => None,
+        };
+        let model_key = match &model_node {
+            Some(cursor) => load_optional_model_key(cursor, &format!("{path}.model"))?,
+            None => None,
+        };
+        let meta = ElementMeta::finish(name, desc, one_line_model_key, model_key)
+            .map_err(|message| node.error(format!("{path}: {message}")))?;
+        if let Err((field, message)) = meta.check(l10n, one_line_model, model) {
+            let message = match field {
+                Some(field) => format!("{path}.{field}: {message}"),
+                None => format!("{path}: {message}"),
+            };
+            let error_node = match field {
+                Some("name") => Some(&name_node),
+                Some("desc") => Some(&desc_node),
+                Some("one_line_model") => one_line_model_node.as_ref(),
+                Some("model") => model_node.as_ref(),
+                _ => None,
+            };
+            return Err(match error_node {
+                Some(cursor) => cursor.error(message),
+                None => node.error(message),
+            });
+        }
+        Ok(meta)
+    }
+
+    /// Shared construction and derived-field finish of one metadata entry.
+    pub(crate) fn finish(
+        name: RegistryId<L10nKey>,
+        desc: RegistryId<L10nKey>,
+        one_line_model: Option<RegistryKey<OneLineModelDef>>,
+        model: Option<RegistryKey<Model3DDef>>,
+    ) -> Result<ElementMeta, Box<str>> {
+        Ok(ElementMeta {
+            name,
+            desc,
+            one_line_model,
+            model,
+        })
+    }
+
+    /// Shared cross-table check of the localization slots and model
+    /// references. The field names identify where a handwritten loader should
+    /// attach the error.
+    pub(crate) fn check(
+        &self,
+        l10n: &Registry<L10nKey>,
+        one_line_model: &Registry<OneLineModelDef>,
+        model: &Registry<Model3DDef>,
+    ) -> Result<(), (Option<&'static str>, Box<str>)> {
+        if l10n.get(self.name).is_none() {
+            return Err((
+                Some("name"),
+                format!(
+                    "localization slot {} is outside the l10n table",
+                    self.name.index()
+                )
+                .into_boxed_str(),
+            ));
+        }
+        if l10n.get(self.desc).is_none() {
+            return Err((
+                Some("desc"),
+                format!(
+                    "localization slot {} is outside the l10n table",
+                    self.desc.index()
+                )
+                .into_boxed_str(),
+            ));
+        }
+        if let Some(key) = &self.one_line_model {
+            if one_line_model.find(key.as_str()).is_none() {
+                return Err((
+                    Some("one_line_model"),
+                    format!("missing single-line model `{}`", key.as_str()).into_boxed_str(),
+                ));
+            }
+        }
+        if let Some(key) = &self.model {
+            if model.find(key.as_str()).is_none() {
+                return Err((
+                    Some("model"),
+                    format!("missing 3D model `{}`", key.as_str()).into_boxed_str(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_optional_model_key<T>(
+    node: &NodeCursor<'_>,
+    path: &str,
+) -> Result<Option<RegistryKey<T>>, PackError> {
+    match node.kind() {
+        NodeKind::Str => {
+            let text = super::load_string(node, path)?;
+            if text == "none" {
+                Ok(None)
+            } else if text.is_empty() {
+                Err(node.error(format!("{path}: registry key is empty")))
+            } else {
+                Ok(Some(RegistryKey::from_str(text)))
+            }
+        }
+        NodeKind::Records => {
+            let (variant, payload) = crate::load_enum_variant(node, path, "Option")?;
+            match variant.as_ref() {
+                "some" => Ok(Some(super::load_registry_key(
+                    &payload,
+                    &format!("{path}.some"),
+                )?)),
+                "none" => Ok(None),
+                other => Err(node.error(format!("{path}: unknown variant `{other}` of `Option`"))),
+            }
+        }
+        _ => Err(node.error(format!(
+            "{path}: expected a model key string, `none` or a single-key `Option` mapping"
+        ))),
+    }
 }
 
 /// Variants are numbered in declaration order:

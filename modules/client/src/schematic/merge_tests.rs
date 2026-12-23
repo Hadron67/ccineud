@@ -167,8 +167,6 @@ fn test_resource_pack(entries: Vec<(&str, OneLineModelDef)>) -> ResourcePack {
         element_meta: metas.finish().expect("the test keys are unique"),
         one_line_model: models.finish().expect("the test keys are unique"),
         model: Registry::default(),
-        symbol_shape: Registry::default(),
-        model_geometry: Registry::default(),
     }
 }
 

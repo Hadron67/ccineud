@@ -1728,8 +1728,6 @@ mod tests {
             element_meta: Registry::default(),
             one_line_model: Registry::default(),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         })
     }
 
@@ -1799,8 +1797,6 @@ mod tests {
             element_meta: metas.finish().expect("the test meta key is unique"),
             one_line_model: symbols.finish().expect("the test symbol key is unique"),
             model: Registry::default(),
-            symbol_shape: Registry::default(),
-            model_geometry: Registry::default(),
         });
         (world, resources, element)
     }
