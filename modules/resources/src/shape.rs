@@ -41,6 +41,10 @@ pub enum DrawInst {
     /// must lie outside an open path, so a branch never cuts through a
     /// `BeginPath`..`EndPath` sequence or forms a loop. The jump leaves path,
     /// stroke and fill accumulation untouched.
+    ///
+    /// XXX: this instruction is game-logic-specific, while this crate should be
+    /// agnostic of any game logic. Move this into ccineud-common, or use another instruction,
+    /// like BrIf.
     BrIfMerged {
         /// Port group whose merged state selects the jump.
         cond: u16,
